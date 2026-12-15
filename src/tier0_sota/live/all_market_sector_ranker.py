@@ -33,6 +33,7 @@ from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final, Literal
+from zoneinfo import ZoneInfo
 
 import duckdb
 import polars as pl
@@ -41,6 +42,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from tier0_sota.live import ranking_contract as rc
 from tier0_sota.live.stage_manifest import extract_scan_code_digest, resolve_running_code_digest
 
+_NY_TZ = ZoneInfo("America/New_York")
 SCHEMA_VERSION: Final[str] = "tier0.all-market-sector-rank.v1"
 LIVE_5PILLAR_PARQUET_FILENAME: Final[str] = "all_market_5pillar_live.parquet"
 LIVE_SECTOR_BOARD_PARQUET_FILENAME: Final[str] = "sector_rotation_live.parquet"
@@ -143,6 +145,9 @@ RANKED_OUTPUT_COLUMNS: Final[tuple[str, ...]] = (
     "natr_pct",
     "vwap_dist_pct",
     "avwap_dist_pct",
+    "avwap_provenance",
+    "as_of_utc",
+    "scenario_cohort",
     "mtf_aligned_intervals",
     "wick_rejection_ratio",
     "catalyst_score",
@@ -235,6 +240,16 @@ class AllMarket5PillarRow(BaseModel):
     natr_pct: float = Field(gt=0.0)
     vwap_dist_pct: float
     avwap_dist_pct: float
+    avwap_provenance: Literal["OBSERVED_ANCHORED_VWAP", "SESSION_VWAP_PROXY", "ABSENT"]
+    as_of_utc: str = ""
+    scenario_cohort: Literal[
+        "HIGH_TECH_META_TREND",
+        "MORNING_SURGE_0930_1030",
+        "EOD_SURGE_1500_1600",
+        "COMPULSORY_TRIM_1550_GUARD",
+        "EXTENDED_24X5",
+        "STANDARD_RTH",
+    ]
     mtf_aligned_intervals: int = Field(ge=0, le=5)
     wick_rejection_ratio: float = Field(ge=0.0, le=1.0)
     catalyst_score: float = Field(ge=0.0, le=100.0)
@@ -702,6 +717,9 @@ def _empty_canonical_input_df() -> pl.DataFrame:
             "natr_pct": pl.Float64,
             "vwap_dist_pct": pl.Float64,
             "avwap_dist_pct": pl.Float64,
+            "avwap_provenance": pl.String,
+            "as_of_utc": pl.String,
+            "_minute_et": pl.Int64,
             "mtf_aligned_intervals": pl.Int64,
             "wick_rejection_ratio": pl.Float64,
             "catalyst_score": pl.Float64,
@@ -744,6 +762,9 @@ def _empty_ranked_df() -> pl.DataFrame:
             "natr_pct": pl.Float64,
             "vwap_dist_pct": pl.Float64,
             "avwap_dist_pct": pl.Float64,
+            "avwap_provenance": pl.String,
+            "as_of_utc": pl.String,
+            "scenario_cohort": pl.String,
             "mtf_aligned_intervals": pl.Int64,
             "wick_rejection_ratio": pl.Float64,
             "catalyst_score": pl.Float64,
@@ -769,6 +790,34 @@ def _empty_ranked_df() -> pl.DataFrame:
             "schema_version": pl.String,
         }
     )
+
+
+def _parse_manifest_timestamp(raw: Any) -> datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if text.endswith("Z"):
+        text = f"{text[:-1]}+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _scenario_timestamp(raw: Mapping[str, Any]) -> datetime | None:
+    """Use only the source observation clock, never wall time or file modification time."""
+    for key in ("as_of_utc", "bar_close_utc", "timestamp_utc", "timestamp", "generated_at_utc"):
+        value = raw.get(key)
+        if isinstance(value, datetime):
+            return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
+        if (stamp := _parse_manifest_timestamp(value)) is not None:
+            return stamp
+    return None
 
 
 def prepare_canonical_input_frame(
@@ -881,12 +930,37 @@ def prepare_canonical_input_frame(
 
         measured_vwap = _safe_opt_float(raw.get("vwap_dist_pct"))
         measured_vwap_natr = _safe_opt_float(rev.get("vwap_dist_natr"))
+        if measured_vwap is None and measured_vwap_natr is None and last_px_val > 0:
+            session_vwap = _safe_float(raw.get("session_vwap") or raw.get("vwap"))
+            if session_vwap > 0:
+                measured_vwap = (last_px_val / session_vwap - 1.0) * 100.0
         measured_avwap = _safe_opt_float(raw.get("avwap_dist_pct"))
+
+        # Ranked rows always carry numeric distances, even when imputed. Never upgrade
+        # those values on a second pass or when merging duplicate manifest pools.
+        prior = raw.get("avwap_provenance")
+        anchor_kind = str(raw.get("vwap_anchor_kind") or "").upper()
+        if prior == "ABSENT":
+            measured_vwap = measured_vwap_natr = measured_avwap = None
+        elif (
+            raw.get("is_true_anchored_vwap") is False
+            or anchor_kind.startswith("SESSION_VWAP")
+            or (prior is not None and prior != "OBSERVED_ANCHORED_VWAP")
+            or (is_canonical_row and prior is None)
+        ):
+            if measured_vwap is None and measured_vwap_natr is None:
+                measured_vwap = measured_avwap
+            measured_avwap = None
+        elif measured_avwap is None and raw.get("is_true_anchored_vwap") is True:
+            anchor = _safe_float(raw.get("avwap_price") or raw.get("avwap_trigger_price"))
+            if anchor > 0 and last_px_val > 0:
+                measured_avwap = (last_px_val / anchor - 1.0) * 100.0
 
         mtf_raw = raw.get("mtf_aligned_intervals")
         if mtf_raw is None:
             mtf_raw = mtf.get("aligned_intervals_count")
-        mtf_val = int(min(5, max(0, int(_safe_float(mtf_raw, 0.0)))))
+        count = _safe_float(mtf_raw)
+        mtf_val = int(count) if 0 <= count <= 5 and count.is_integer() else 0
 
         wick_raw = _safe_opt_float(raw.get("wick_rejection_ratio"))
         if wick_raw is None:
@@ -973,6 +1047,9 @@ def prepare_canonical_input_frame(
             "vol_buildup_ratio": vol_buildup_val,
             "hidden_volume_ratio": hidden_vol_val,
             "darkpool_trf_ratio": darkpool_val,
+            "_timestamp": _scenario_timestamp(raw),
+            "_scan_id": str(raw.get("scan_id") or "").strip(),
+            "_has_bar_close": _parse_manifest_timestamp(raw.get("bar_close_utc")) is not None,
             "_measured_natr": measured_natr,
             "_ps_natr": ps_natr,
             "_measured_vwap": measured_vwap,
@@ -1056,13 +1133,40 @@ def prepare_canonical_input_frame(
         rec["natr_pct"] = final_natr
         rec["vwap_dist_pct"] = final_vwap
         rec["avwap_dist_pct"] = final_avwap
+        rec["avwap_provenance"] = (
+            "OBSERVED_ANCHORED_VWAP"
+            if m_avwap is not None
+            else "SESSION_VWAP_PROXY"
+            if m_vwap is not None or m_vwap_natr is not None
+            else "ABSENT"
+        )
+        stamp = rec.pop("_timestamp")
+        rec.pop("_scan_id", None)
+        rec.pop("_has_bar_close", None)
+        rec["as_of_utc"] = stamp.isoformat() if stamp else ""
+        et = stamp.astimezone(_NY_TZ) if stamp else None
+        rec["_minute_et"] = et.hour * 60 + et.minute if et else -1
         ordered.append(rec)
     return pl.DataFrame(ordered, schema=_empty_canonical_input_df().schema)
 
 
 def _merge_canonical_rows(base: dict[str, Any], incoming: dict[str, Any]) -> dict[str, Any]:
     """Deterministically merge duplicate symbol records from multiple manifest pools."""
+    # A newer snapshot replaces the old one across distinct scans, while records
+    # from the same scan (matching scan_id) merge enrichment cleanly despite
+    # second-level skew between sweep now_utc and enriched bar_close_utc.
+    base_scan = str(base.get("_scan_id") or "").strip()
+    inc_scan = str(incoming.get("_scan_id") or "").strip()
+    same_scan = bool(base_scan and inc_scan and base_scan == inc_scan)
+    previous, current = base["_timestamp"], incoming["_timestamp"]
+    if not same_scan and previous is not None and current is not None and previous != current:
+        return incoming if current > previous else base
     merged = dict(base)
+    if merged["_timestamp"] is None or (
+        same_scan and incoming.get("_has_bar_close") and not merged.get("_has_bar_close")
+    ):
+        merged["_timestamp"] = incoming["_timestamp"]
+        merged["_has_bar_close"] = bool(incoming.get("_has_bar_close"))
     for str_key in (
         "exchange",
         "company_name",
@@ -1374,12 +1478,35 @@ def compute_all_market_5pillar_polars(
             "_comp_sort_key"
         ),
     )
+    minute = pl.col("_minute_et")
+    extended = (pl.col("session").str.to_uppercase() != "RTH") | (
+        (minute >= 0) & ~minute.is_between(570, 960, closed="left")
+    )
+    meta_trend = (
+        (pl.col("mtf_aligned_intervals") == 5)
+        & (pl.col("sigma_breakout").abs() >= 2.0)
+        & (pl.col("avwap_provenance") == "OBSERVED_ANCHORED_VWAP")
+    )
+    cohort = (
+        pl.when(extended)
+        .then(pl.lit("EXTENDED_24X5"))
+        .when(minute >= 950)
+        .then(pl.lit("COMPULSORY_TRIM_1550_GUARD"))
+        .when(meta_trend)
+        .then(pl.lit("HIGH_TECH_META_TREND"))
+        .when(minute.is_between(570, 630, closed="left"))
+        .then(pl.lit("MORNING_SURGE_0930_1030"))
+        .when(minute >= 900)
+        .then(pl.lit("EOD_SURGE_1500_1600"))
+        .otherwise(pl.lit("STANDARD_RTH"))
+    )
     df = df.sort(
         ["_comp_sort_key", "_abs_chg", "symbol"],
         descending=[True, True, False],
     ).with_columns(
         (pl.int_range(1, pl.len() + 1).cast(pl.Int64)).alias("market_rank"),
         (pl.int_range(1, pl.len() + 1).over("sector_code").cast(pl.Int64)).alias("sector_rank"),
+        cohort.alias("scenario_cohort"),
         pl.lit(False).alias("order_eligible"),
         pl.lit(SCHEMA_VERSION).alias("schema_version"),
     )
@@ -1619,6 +1746,18 @@ SELECT
     natr_pct,
     vwap_dist_pct,
     avwap_dist_pct,
+    avwap_provenance,
+    as_of_utc,
+    CASE
+        WHEN UPPER(session) <> 'RTH' OR _minute_et BETWEEN 0 AND 569 OR _minute_et >= 960
+            THEN 'EXTENDED_24X5'
+        WHEN _minute_et >= 950 THEN 'COMPULSORY_TRIM_1550_GUARD'
+        WHEN mtf_aligned_intervals = 5 AND ABS(sigma_breakout) >= 2.0
+            AND avwap_provenance = 'OBSERVED_ANCHORED_VWAP' THEN 'HIGH_TECH_META_TREND'
+        WHEN _minute_et BETWEEN 570 AND 629 THEN 'MORNING_SURGE_0930_1030'
+        WHEN _minute_et >= 900 THEN 'EOD_SURGE_1500_1600'
+        ELSE 'STANDARD_RTH'
+    END AS scenario_cohort,
     mtf_aligned_intervals,
     wick_rejection_ratio,
     catalyst_score,
@@ -1671,6 +1810,21 @@ def compute_all_market_5pillar_duckdb(
     if isinstance(out, pl.Series):
         return _empty_ranked_df()
     return out.select(list(RANKED_OUTPUT_COLUMNS))
+
+
+def summarize_scenario_cohorts(ranked_df: pl.DataFrame) -> pl.DataFrame:
+    """Count offline snapshot membership and anchor coverage, without inferring returns."""
+    return (
+        ranked_df.group_by("scenario_cohort")
+        .agg(
+            pl.len().alias("symbol_count"),
+            (pl.col("avwap_provenance") == "OBSERVED_ANCHORED_VWAP").sum().alias("observed_count"),
+            (pl.col("avwap_provenance") == "SESSION_VWAP_PROXY").sum().alias("proxy_count"),
+            (pl.col("avwap_provenance") == "ABSENT").sum().alias("absent_count"),
+        )
+        .with_columns(pl.lit(False).alias("order_eligible"))
+        .sort("scenario_cohort")
+    )
 
 
 def build_sector_rotation_board(ranked_df: pl.DataFrame) -> pl.DataFrame:
@@ -2033,6 +2187,7 @@ def _commit(
     board: pl.DataFrame,
     *,
     price_times: dict[str, str | None],
+    measurements: dict[str, dict[str, float]],
     now_utc: datetime | None = None,
     deadline: float | None = None,
     previous: bytes | None = None,
@@ -2065,6 +2220,7 @@ def _commit(
             tags = dict(metadata)
             if name == LIVE_5PILLAR_PARQUET_FILENAME:
                 tags["price_observed_at_utc"] = json.dumps(price_times, sort_keys=True)
+                tags["measurements"] = json.dumps(measurements, sort_keys=True, allow_nan=False)
             frame.write_parquet(stage / name, metadata=tags)
             receipt[name] = hashlib.sha256((stage / name).read_bytes()).hexdigest()
         (stage / _RECEIPT).write_text(json.dumps(receipt, sort_keys=True), encoding="utf-8")
@@ -2112,6 +2268,75 @@ def _commit(
     }
 
 
+def _observed_measurements(
+    rows: Sequence[Mapping[str, Any]], ranked: pl.DataFrame
+) -> dict[str, dict[str, float]]:
+    """977/e34124–26. Keep source observations separate from offline imputations."""
+    observed: dict[str, dict[str, float]] = {sym: {} for sym in ranked["symbol"]}
+    enriched = {r["symbol"] for r in rows if rc._parse_utc_instant(r.get("bar_close_utc"))}
+    for row in rows:
+        sym = row["symbol"]
+        fields = observed[sym]
+        # Grand-ranking volume and reversal summaries can contain fallback
+        # values. Only an actual bar enrichment can supply their measurements.
+        if sym in enriched:
+            for group, key, name in (
+                ("mtf_mega_trend", "aligned_intervals_count", "mtf_aligned_intervals"),
+                ("reversal_convergence", "wick_rejection_ratio", "wick_rejection_ratio"),
+            ):
+                nested = row.get(group)
+                if (
+                    isinstance(nested, Mapping)
+                    and (value := _safe_opt_float(nested.get(key))) is not None
+                ):
+                    fields.setdefault(name, value)
+        if isinstance(row.get("disarm_reasons"), list):
+            fields.setdefault("disarm_count", len(row["disarm_reasons"]))
+        if _safe_opt_float(row.get("last_price")) is None:
+            continue
+        for key in (
+            "intraday_from_open_pct",
+            "tod_rvol",
+            "dollar_vol",
+            "spread_bps",
+            "vol_buildup_ratio",
+            "hidden_volume_ratio",
+            "darkpool_trf_ratio",
+            "vwap_dist_pct",
+            "mtf_aligned_intervals",
+            "wick_rejection_ratio",
+            "disarm_count",
+        ):
+            if (value := _safe_opt_float(row.get(key))) is not None:
+                fields.setdefault(key, value)
+        for key in ("daily_chg_pct", "daily_change_pct", "change_pct", "session_move_pct"):
+            if (value := _safe_opt_float(row.get(key))) is not None:
+                fields.setdefault("daily_chg_pct", value)
+                break
+        if (value := _safe_opt_float(row.get("rvol"))) is not None:
+            fields.setdefault("tod_rvol", value)
+        if (natr := _safe_opt_float(row.get("natr_pct"))) is not None and natr > 0:
+            fields.setdefault("natr_pct", natr)
+        if (
+            row.get("is_true_anchored_vwap") is True
+            and (value := _safe_opt_float(row.get("avwap_dist_pct"))) is not None
+        ):
+            fields.setdefault("avwap_dist_pct", value)
+
+    for record in ranked.iter_rows(named=True):
+        fields = observed[record["symbol"]]
+        if record["avwap_provenance"] != "OBSERVED_ANCHORED_VWAP":
+            fields.pop("avwap_dist_pct", None)
+        # Retain the ranker's units and measured values. Its duplicate merge
+        # can otherwise replace an observed zero with a fallback or a later move.
+        for key in fields:
+            if fields[key] != 0 and key != "vol_buildup_ratio":
+                fields[key] = record[key]
+        if "natr_pct" in fields and fields.get("daily_chg_pct") == record["daily_chg_pct"]:
+            fields["sigma_breakout"] = record["sigma_breakout"]
+    return observed
+
+
 def write_all_market_5pillar_parquets(
     rows: Sequence[Mapping[str, Any]],
     manifest_dir: Path,
@@ -2144,6 +2369,7 @@ def write_all_market_5pillar_parquets(
         )
         or any(
             not _has_valid_symbol(r)
+            or r.get("scan_id", identity["scan_id"]) != identity["scan_id"]
             or r.get("scan_code_digest", identity["scan_code_digest"])
             != identity["scan_code_digest"]
             or r.get("generated_at_utc", source["generated_at_utc"]) != source["generated_at_utc"]
@@ -2157,7 +2383,10 @@ def write_all_market_5pillar_parquets(
     identity["below_sweep_floor"] = sum(
         row["last_price"] < identity["sweep_floor_usd"] for row in snapshots.values()
     )
-    ranked = compute_all_market_5pillar_polars(rows)
+    # #423. Pair the sweep, entries and both ranking sources with one verified scan.
+    ranked = compute_all_market_5pillar_polars(
+        [{**r, "scan_id": identity["scan_id"]} for r in rows]
+    )
     _validate_members(source, identity, ranked)
     # 977/e34124. The ranker keeps the first positive price. Sweep rows come
     # first, followed by entries (closed bars), then the other snapshot pools.
@@ -2181,6 +2410,7 @@ def write_all_market_5pillar_parquets(
         ranked,
         build_sector_rotation_board(ranked),
         price_times=price_times,
+        measurements=_observed_measurements(rows, ranked),
         now_utc=now_utc,
         deadline=deadline,
     )
@@ -2243,8 +2473,23 @@ def load_live_all_market_5pillar_snapshot(
         if not rc._json_strict_equal(record, expected):
             return result
         _validate_members(doc, identity, ranked)
-        price_times = json.loads(pl.read_parquet_metadata(content[0])["price_observed_at_utc"])
-        if not isinstance(price_times, dict) or set(price_times) != set(ranked["symbol"]):
+        tags = pl.read_parquet_metadata(content[0])
+        price_times = json.loads(tags["price_observed_at_utc"])
+        measurements = json.loads(tags["measurements"])
+        if (
+            not isinstance(price_times, dict)
+            or set(price_times) != set(ranked["symbol"])
+            or not isinstance(measurements, dict)
+            or measurements.keys() != price_times.keys()
+            or any(
+                not isinstance(fields, dict)
+                or any(
+                    type(value) not in (int, float) or not math.isfinite(value)
+                    for value in fields.values()
+                )
+                for fields in measurements.values()
+            )
+        ):
             return result
         expected_board = build_sector_rotation_board(ranked)
         if (
@@ -2280,13 +2525,21 @@ def load_live_all_market_5pillar_snapshot(
         # advance the price clock, including across a BOATS/SIP handoff.
         read_at = now_utc or datetime.now(UTC)
         price_status: dict[str, str] = {}
-        for symbol, raw_time in price_times.items():
+        for symbol, row_time in ranked.select("symbol", "as_of_utc").iter_rows():
+            raw_time = price_times[symbol]
             stamp = rc._parse_utc_instant(raw_time)
             if raw_time is not None and stamp is None:
                 return result
             state, _ = evaluate_feed_clock_freshness(stamp, read_at)
-            if stamp is not None and stamp > instant:
+            row_stamp = rc._parse_utc_instant(row_time)
+            if row_stamp is None or row_stamp > instant or (stamp is not None and stamp > instant):
                 state = "UNAVAILABLE"
+            elif state == "CURRENT" and (
+                (read_at - row_stamp).total_seconds()
+                >= min(max_parquet_age_seconds, DEFAULT_MAX_PARQUET_AGE_SECONDS)
+                or _session_feed(row_stamp) != (identity["session"], doc["market_data_feed"])
+            ):
+                state = "STALE"
             if (
                 stamp is not None
                 and state == "CURRENT"
@@ -2294,10 +2547,15 @@ def load_live_all_market_5pillar_snapshot(
             ):
                 state = "STALE"
             price_status[symbol] = state
+        exceptions = doc["full_market_sweep_summary"]["quote_exception_counts"]
         result.update(
             source_path="PARQUET_LIVE_EMPTY" if ranked.is_empty() else "PARQUET_LIVE",
             price_observed_at_utc=price_times,
             price_status=price_status,
+            measurements=measurements,
+            stale_trade_count=rc._nonneg_int(exceptions.get("STALE_TRADE")),
+            stale_quote_count=rc._nonneg_int(exceptions.get("STALE_QUOTE")),
+            halted_count=rc._nonneg_int(exceptions.get("LULD_HALTED")),
             stale_count=sum(state == "STALE" for state in price_status.values()),
             unavailable_price_count=sum(state == "UNAVAILABLE" for state in price_status.values()),
             below_sweep_floor_count=below,
@@ -2361,6 +2619,9 @@ _ALL_EXACT_NONNULL_PARITY_COLUMNS: Final[tuple[str, ...]] = (
     "stage",
     "side",
     "session",
+    "avwap_provenance",
+    "as_of_utc",
+    "scenario_cohort",
     "mtf_aligned_intervals",
     "disarm_count",
     "historical_edge_tier",
@@ -2373,7 +2634,7 @@ _ALL_EXACT_NONNULL_PARITY_COLUMNS: Final[tuple[str, ...]] = (
 
 
 def compute_polars_duckdb_max_abs_diff(polars_df: pl.DataFrame, duckdb_df: pl.DataFrame) -> float:
-    """Return max abs float diff across ALL 51 output cols, or `inf` on schema/rank/NaN/null."""
+    """Return max abs float diff across all ranked columns, or `inf` on schema/rank/NaN/null."""
     expected_schema = _empty_ranked_df().schema
     if polars_df.schema != expected_schema or duckdb_df.schema != expected_schema:
         return math.inf
@@ -2504,6 +2765,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ranked_df,
                 board_df,
                 price_times=snap["price_observed_at_utc"],
+                measurements=snap["measurements"],
                 previous=snap["_receipt"],
             )
         except (OSError, ValueError, pl.exceptions.PolarsError):

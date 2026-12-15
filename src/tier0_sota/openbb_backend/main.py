@@ -9025,6 +9025,7 @@ def get_finos_all_market_5pillar(
         for key in ("source_path", "as_of_utc", "parquet_age_seconds", "feed_source", "session")
     }
     status.update(
+        scan_generated_at_utc=snap["as_of_utc"],
         order_eligible=False,
         below_sweep_floor_count=snap.get("below_sweep_floor_count"),
         sweep_floor_usd=snap.get("sweep_floor_usd"),
@@ -9034,7 +9035,9 @@ def get_finos_all_market_5pillar(
         type_unknown_count=None,
         stale_count=snap.get("stale_count"),
         unavailable_price_count=snap.get("unavailable_price_count"),
-        halted_count=None,
+        stale_trade_count=snap.get("stale_trade_count"),
+        stale_quote_count=snap.get("stale_quote_count"),
+        halted_count=snap.get("halted_count"),
         missing_prior_close_count=None,
         capped_count=None,
     )
@@ -9044,15 +9047,17 @@ def get_finos_all_market_5pillar(
     # Mask before filtering, ordering or limiting. No stale value may decide
     # whether a symbol passes a price filter or appears above another symbol.
     clocks = snap["price_status"]
-    current = pl.col("symbol").is_in([sym for sym, state in clocks.items() if state == "CURRENT"])
-    df = df.with_columns(
-        pl.when(current).then(pl.col(column)).otherwise(None).alias(column)
-        for column in _SYMBOL_MEASUREMENTS
-        if column not in {"symbol", "exchange"}
+    measured = [
+        {**snap["measurements"][s], "last_price": price} if clocks[s] == "CURRENT" else {}
+        for s, price in df.select("symbol", "last_price").iter_rows()
+    ]
+    fields = [key for key in _SYMBOL_MEASUREMENTS if key not in {"symbol", "exchange"}]
+    df = df.select("symbol", "exchange", "is_etf", "as_of_utc").hstack(
+        pl.DataFrame(measured, schema=df.select(fields).schema)
     )
     floor = max(0.0, min_price) if math.isfinite(min_price) else 0.0
     # Counts cover the observed pool and can overlap. Absence of an ETF tag
-    # does not establish stock type. Halt and prior-close gaps are not observed.
+    # does not establish stock type. Unobserved reasons stay unknown.
     status.update(
         below_floor_count=df.filter(pl.col("last_price") < floor).height,
         not_stock_count=df.filter(pl.col("is_etf")).height,
@@ -9063,7 +9068,7 @@ def get_finos_all_market_5pillar(
     if floor:
         df = df.filter(pl.col("last_price") >= floor)
     status["capped_count"] = max(0, df.height - limit) if limit > 0 else 0
-    df = df.select(_SYMBOL_MEASUREMENTS).sort(
+    df = df.select(*_SYMBOL_MEASUREMENTS, "as_of_utc").sort(
         ["daily_chg_pct", "symbol"], descending=[True, False], nulls_last=True
     )
     if limit > 0:
@@ -9075,6 +9080,7 @@ def get_finos_all_market_5pillar(
             {
                 **status,
                 **row,
+                "as_of_utc": row["as_of_utc"] or None,
                 "source_path": status["source_path"] if clocks[sym] == "CURRENT" else clocks[sym],
                 "price_observed_at_utc": snap["price_observed_at_utc"][sym],
             }

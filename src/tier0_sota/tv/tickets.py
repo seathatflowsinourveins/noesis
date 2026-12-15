@@ -26,6 +26,7 @@ from tier0_sota.tv.bridge import (
     DEFAULT_MANIFEST_DIR,
     MAX_INPUT_AGE_MS,
     TvAlertV1,
+    build_session_broker_metadata,
     compute_session_initial_stop,
     load_tv_audit_summary,
     persist_tv_presets_duckdb,
@@ -292,7 +293,7 @@ SESSION_EXECUTION_MECHANISMS: dict[str, tuple[str, str, str]] = {
     "OVERNIGHT": (
         "SYNTHETIC_BOATS_COLLARED_LIMIT",
         "LIMIT_OVERNIGHT_COLLARED",
-        "OVERNIGHT: STOP_LIMIT / LIMIT 50bp Synthetic BOATS",
+        "20:00-21:00 BOATS-ONLY / 21:00-04:00 SIP 23x5 ET · STOP_LIMIT / LIMIT 50bp",
     ),
 }
 
@@ -613,16 +614,20 @@ def resolve_venue_profile(
         return env_vp, vu
     if vu == "IBKR":
         return "IBKR_PAPER_4002", "IBKR"
-    raw_rpm = os.environ.get("TIER0_ALPACA_RPM", "").strip().upper()
-    if raw_rpm == "ALPACA_PAPER_1000":
-        return "ALPACA_PAPER_1000", "ALPACA"
-    if raw_rpm == "ALPACA_PAPER_200":
-        return "ALPACA_PAPER_200", "ALPACA"
-    if raw_rpm:
-        with contextlib.suppress(ValueError):
-            if 200 < int(raw_rpm) <= 1000:
-                return "ALPACA_PAPER_1000", "ALPACA"
-    return "ALPACA_PAPER_200", "ALPACA"
+    from tier0_sota.live.paper_farm import (
+        ALPACA_PAPER_STANDARD_MAX_RPM,
+        resolve_alpaca_paper_venue_profile,
+    )
+
+    # Standalone tickets opt down when unset. The launchers explicitly supply 1000.
+    configured = os.environ.get("TIER0_ALPACA_RPM", "").strip()
+    try:
+        profile, _ = resolve_alpaca_paper_venue_profile(
+            None if configured else ALPACA_PAPER_STANDARD_MAX_RPM
+        )
+    except ValueError:
+        profile, _ = resolve_alpaca_paper_venue_profile(ALPACA_PAPER_STANDARD_MAX_RPM)
+    return profile, vu
 
 
 def resolve_venue_order_handle(
@@ -667,8 +672,21 @@ def _json_safe_value(val: Any) -> Any:
     return val
 
 
+def _ticket_timestamp(doc: Mapping[str, Any]) -> datetime | None:
+    raw = doc.get("generated_at_et") or doc.get("generated_at_utc")
+    if isinstance(raw, str):
+        with contextlib.suppress(ValueError):
+            dt = datetime.fromisoformat(raw)
+            if dt.tzinfo is not None:
+                return dt.astimezone(UTC)
+    return None
+
+
 def _execution_mechanism_details(
-    session: str, execution_mechanism: str | None = None
+    session: str,
+    execution_mechanism: str | None = None,
+    *,
+    ts_utc: datetime | None = None,
 ) -> tuple[str, str, str]:
     sess_u = str(session or "OVERNIGHT").strip().upper()
     default_mech, default_exit, default_label = SESSION_EXECUTION_MECHANISMS.get(
@@ -682,12 +700,20 @@ def _execution_mechanism_details(
     mech = str(execution_mechanism or default_mech).strip().upper() or default_mech
     if mech == "NATIVE_BROKER_STOP_MARKET_RATCHET":
         return mech, "STOP_MARKET", "RTH: STOP_MARKET 0bp Native Ratchet"
-    if mech == "SYNTHETIC_BOATS_COLLARED_LIMIT":
-        return (
-            mech,
-            "LIMIT_OVERNIGHT_COLLARED",
-            "OVERNIGHT: STOP_LIMIT / LIMIT 50bp Synthetic BOATS",
-        )
+    if sess_u == "OVERNIGHT":
+        # A preset is a scheduled display. Only an observed feed can attest actual data.
+        if ts_utc is not None and current_et_session(ts_utc) == "OVERNIGHT":
+            metadata = build_session_broker_metadata(
+                sess_u, ts_utc_ms=int(ts_utc.timestamp() * 1000)
+            )
+            mech = metadata["execution_mechanism"]
+        if mech == "SYNTHETIC_SIP_23X5_COLLARED_LIMIT":
+            window = "21:00-04:00 SIP 23x5"
+        elif ts_utc is not None and ts_utc.astimezone(NY_TZ).date() < _eng.SIP_23X5_CUTOVER_DATE:
+            window = "20:00-04:00 BOATS"
+        else:
+            window = "20:00-21:00 BOATS-ONLY"
+        return mech, default_exit, f"OVERNIGHT {window} ET · STOP_LIMIT / LIMIT 50bp"
     if mech == "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT":
         return (
             mech,
@@ -697,6 +723,18 @@ def _execution_mechanism_details(
     if mech == "SESSION_CLOSED_HOLD_GTC_STOP":
         return mech, "GTC_STOP_HOLD", "CLOSED: GTC Stop Hold (Fail-Closed)"
     return mech, default_exit, default_label
+
+
+def _session_mechanisms(ts_utc: datetime | None) -> dict[str, dict[str, str]]:
+    result = {}
+    for session in SESSION_EXECUTION_MECHANISMS:
+        mech, broker_exit, label = _execution_mechanism_details(session, ts_utc=ts_utc)
+        result[session] = {
+            "execution_mechanism": mech,
+            "broker_exit_order": broker_exit,
+            "label": label,
+        }
+    return result
 
 
 def resolve_non_noise_min_trail_spec(
@@ -709,6 +747,7 @@ def resolve_non_noise_min_trail_spec(
     spread_bps: Decimal = Decimal("5"),
     archetype: str = "EARLY_EP_MOMENTUM_BURST",
     venue_profile: str = "ALPACA_PAPER_1000",
+    ts_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Compute JSON-safe 24/5 non-noise min-trail spec strictly via engine SSOT."""
     sym = str(symbol).strip().upper()
@@ -740,6 +779,7 @@ def resolve_non_noise_min_trail_spec(
     mech, default_broker_exit, mech_label = _execution_mechanism_details(
         eff_sess,
         str(raw_spec.get("execution_mechanism") or "") or None,
+        ts_utc=ts_utc,
     )
     non_noise_f = _opt_float(raw_spec.get("non_noise_min_trail_pct"), min_val=0.0)
     if non_noise_f is None or non_noise_f <= 0.0:
@@ -781,7 +821,9 @@ def resolve_non_noise_min_trail_spec(
         "order_type": str(raw_spec.get("order_type") or prof.order_mode),
         "broker_exit_order": str(raw_spec.get("broker_exit_order") or default_broker_exit),
         "execution_mechanism": mech,
-        "execution_mechanism_label": str(raw_spec.get("execution_mechanism_label") or mech_label),
+        "execution_mechanism_label": mech_label
+        if eff_sess == "OVERNIGHT"
+        else str(raw_spec.get("execution_mechanism_label") or mech_label),
         "collar_bps": collar_f,
         "extended_hours": bool(raw_spec.get("extended_hours", prof.outside_rth)),
         "non_noise_min_trail_pct": round(non_noise_f, 6),
@@ -807,6 +849,7 @@ def _ensure_symbol_session_order_presets(
     calibrated_min_trailing_pct: float | None = None,
     archetype: str = "EARLY_EP_MOMENTUM_BURST",
     venue_profile: str = "ALPACA_PAPER_1000",
+    ts_utc: datetime | None = None,
     pair_symbol: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build or complete 4-session 24/5 lossless trailing presets via upstream paper_farm SSOT."""
@@ -828,6 +871,8 @@ def _ensure_symbol_session_order_presets(
         alpaca_max_rpm=alp_rpm,
         inverse_hedge_symbol=pair_symbol,
     )
+    mech, _, label = _execution_mechanism_details("OVERNIGHT", ts_utc=ts_utc)
+    canonical["OVERNIGHT"].update(execution_mechanism=mech, execution_mechanism_label=label)
     if not isinstance(existing, Mapping):
         return canonical
     merged: dict[str, dict[str, Any]] = {}
@@ -1852,6 +1897,7 @@ def _build_order_level_row(
         Decimal(str(round(raw_spread_bps, 2))) if raw_spread_bps is not None else Decimal("5")
     )
     trail_spec = resolve_non_noise_min_trail_spec(
+        ts_utc=now_utc,
         symbol=sym,
         entry_price=px,
         side=r_side,
@@ -2170,6 +2216,7 @@ def _build_order_level_row(
     )
     card_session_presets = _ensure_symbol_session_order_presets(
         e.get("session_order_presets") or b_row.get("session_order_presets"),
+        ts_utc=now_utc,
         symbol=sym,
         side=r_side,
         ref_price=px,
@@ -3038,8 +3085,10 @@ def render_tickets_markdown(doc: Mapping[str, Any]) -> str:
         "`PRE/AH: STOP_LIMIT / LIMIT 35bp Synthetic Tick-Supervised` "
         "(`SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT`, `35 bps` collar) · SL `<= 1.25%` (`tight`) / "
         "`<= 1.50%` (`baseline`/`wide`) · Extended Hours `ON`\n"
-        "- **OVERNIGHT (20:00–04:00 ET):** `OVERNIGHT: STOP_LIMIT / LIMIT 50bp Synthetic BOATS` "
-        "(`SYNTHETIC_BOATS_COLLARED_LIMIT`, `50 bps` collar) · SL `<= 1.00%` · "
+        "- **OVERNIGHT (20:00–04:00 ET):** `20:00-21:00 BOATS-ONLY / "
+        "21:00-04:00 SIP 23x5 ET · STOP_LIMIT / LIMIT 50bp` "
+        "(`SYNTHETIC_BOATS_COLLARED_LIMIT` / `SYNTHETIC_SIP_23X5_COLLARED_LIMIT`, "
+        "`50 bps` collar) · SL `<= 1.00%` · "
         "Extended Hours `ON` · `qty=1` (`semi_auto_confirmed=false`) · "
         "Alpaca SHORT blocked → `INVERSE_HEDGE_SOXS_SQQQ` or `IBKR`\n"
         "- **Non-Noise Min-Trail, Peak-Climax Auto-Reverse & 1000 rpm Rapid Re-Entry:** "
@@ -4032,6 +4081,7 @@ def _build_symbol_order_card(
     coord_by_sym: Mapping[str, Mapping[str, Any]] | None = None,
     exchange_map: Mapping[str, str] | None = None,
     regime_int: int = 0,
+    ts_utc: datetime | None = None,
 ) -> dict[str, Any]:
     sess = str(row.get("active_session") or row.get("session") or "RTH").strip().upper()
     sym = str(row["symbol"]).strip().upper()
@@ -4084,6 +4134,14 @@ def _build_symbol_order_card(
             archetype=arch,
             venue_profile=vp,
         )
+    if sess == "OVERNIGHT":
+        mech, _, label = _execution_mechanism_details(
+            sess, row.get("execution_mechanism"), ts_utc=ts_utc
+        )
+        trail_spec.update(execution_mechanism=mech, execution_mechanism_label=label)
+    else:
+        mech = str(row.get("execution_mechanism") or trail_spec["execution_mechanism"])
+        label = str(row.get("execution_mechanism_label") or trail_spec["execution_mechanism_label"])
     raw_collar_val = (
         row.get("collar_now_bps")
         if row.get("collar_now_bps") is not None
@@ -4373,12 +4431,8 @@ def _build_symbol_order_card(
         "session": sess,
         "extended_hours": sess != "RTH",
         "order_type": str(row.get("order_type_now") or row.get("order_type") or "STOP_LIMIT"),
-        "execution_mechanism": str(
-            row.get("execution_mechanism") or trail_spec["execution_mechanism"]
-        ),
-        "execution_mechanism_label": str(
-            row.get("execution_mechanism_label") or trail_spec["execution_mechanism_label"]
-        ),
+        "execution_mechanism": mech,
+        "execution_mechanism_label": label,
         "broker_exit_order": str(row.get("broker_exit_order") or trail_spec["broker_exit_order"]),
         "limit_collar_bps": (
             collar_bps_opt if collar_bps_opt is not None else float(levels["collar_bps"])
@@ -4499,6 +4553,7 @@ def _build_symbol_order_card(
         "early_detection": card_early_det,
         "session_order_presets": _ensure_symbol_session_order_presets(
             card_sop,
+            ts_utc=ts_utc,
             symbol=sym,
             side=r_side,
             ref_price=entry_px_dec,
@@ -4822,11 +4877,12 @@ def build_tv_order_presets(
             if isinstance(item, Mapping) and item.get("symbol"):
                 symbol_context_by_sym[str(item["symbol"]).strip().upper()] = item
 
+    ts_utc = _ticket_timestamp(doc)
     session_matrix: dict[str, dict[str, dict[str, Any]]] = {}
     for sched_name, sess_map in _eng.POOLED_TRAILING_SCHEDULES.items():
         session_matrix[sched_name] = {}
         for sess_name, prof in sess_map.items():
-            mech, broker_exit, mech_label = _execution_mechanism_details(sess_name)
+            mech, broker_exit, mech_label = _execution_mechanism_details(sess_name, ts_utc=ts_utc)
             session_matrix[sched_name][sess_name] = {
                 "order_mode": prof.order_mode,
                 "broker_exit_order": broker_exit,
@@ -4852,6 +4908,7 @@ def build_tv_order_presets(
             cards.append(
                 _build_symbol_order_card(
                     t,
+                    ts_utc=ts_utc,
                     card_kind=tk_kind,
                     venue=venue,
                     venue_profile=vp,
@@ -4869,6 +4926,7 @@ def build_tv_order_presets(
             cards.append(
                 _build_symbol_order_card(
                     p,
+                    ts_utc=ts_utc,
                     card_kind="PINE_STAGED",
                     venue=venue,
                     venue_profile=vp,
@@ -4886,6 +4944,7 @@ def build_tv_order_presets(
             cards.append(
                 _build_symbol_order_card(
                     s,
+                    ts_utc=ts_utc,
                     card_kind="STANDBY_REFERENCE",
                     venue=venue,
                     venue_profile=vp,
@@ -4974,14 +5033,7 @@ def build_tv_order_presets(
         "prior_session_cards_count": prior_cards_n,
         "extreme_mover_confirmed_count": int(doc.get("extreme_mover_confirmed_count") or 0),
         "session_early_ignition_count": int(doc.get("session_early_ignition_count") or 0),
-        "lossless_24x5_mechanisms": {
-            sess_k: {
-                "execution_mechanism": vals[0],
-                "broker_exit_order": vals[1],
-                "label": vals[2],
-            }
-            for sess_k, vals in SESSION_EXECUTION_MECHANISMS.items()
-        },
+        "lossless_24x5_mechanisms": _session_mechanisms(ts_utc),
         "venue_order_handles": build_venue_order_handles(
             alpaca_venue_profile=alp_vp, session=active_sess
         ),
@@ -5411,7 +5463,7 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
             (
                 "| `OVERNIGHT` | `20:00–04:00 ET` | `STOP_LIMIT` | `50 bps` | `ON` | `1` "
                 "| `1.00% / 1.00% / 1.00%` | `BE+10bp -> +1R:+0.45R -> +2R:+1.35R -> +3R:+2.35R` "
-                "| `SYNTHETIC_BOATS_COLLARED_LIMIT` "
+                "| `20:00-21:00 BOATS-ONLY` / `21:00-04:00 SIP 23x5` "
                 "| `IBKR_PAPER_4002 or SOXS/SQQQ (Alpaca SHORT blocked)` |"
             ),
             "",
@@ -7177,7 +7229,9 @@ def build_tv_compounding_manifest(
     cloud_sum = _summarize_tv_cloud_mcp_sync(tv_cloud_sync)
     frontier_sum = _summarize_starred_frontier_landscape(starred_frontier)
     l15_sum = _summarize_l15_formal_audit(l15_formal_audit)
-    mech, broker_exit, mech_label = _execution_mechanism_details(active_sess)
+    mech, broker_exit, mech_label = _execution_mechanism_details(
+        active_sess, ts_utc=_ticket_timestamp(doc)
+    )
     return {
         "schema_version": "tier0.tv-compounding-manifest.v1",
         "generated_at_et": doc.get("generated_at_et"),
@@ -9021,6 +9075,9 @@ def build_tv_layout_blueprints(
         exchange_map=exchange_map,
         grand_ranking=grand_ranking,
     )
+    overnight_mech, _, overnight_label = _execution_mechanism_details(
+        "OVERNIGHT", ts_utc=_ticket_timestamp(doc)
+    )
     local_mcp = _detect_local_mcp_parity({})
     naut_tools_n = int((local_mcp.get("nautilus_engine") or {}).get("tools_count") or 0)
     recommended_layout = (
@@ -9146,7 +9203,7 @@ def build_tv_layout_blueprints(
             },
             {
                 "layout_id": "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE",
-                "name": "2-Pane 24/5 Overnight Monitor (20:00-04:00 ET, IBKR/BOATS)",
+                "name": "2-Pane Overnight (20:00-21:00 BOATS-ONLY / 21:00-04:00 SIP 23x5 ET)",
                 "panes": [
                     {
                         "slot": "Left (65%)",
@@ -9208,8 +9265,8 @@ def build_tv_layout_blueprints(
                 "preset_name": "T0_OVERNIGHT_24X5_50BP",
                 "session": "OVERNIGHT",
                 "order_type": "STOP_LIMIT",
-                "execution_mechanism": "SYNTHETIC_BOATS_COLLARED_LIMIT",
-                "execution_mechanism_label": "OVERNIGHT: STOP_LIMIT / LIMIT 50bp Synthetic BOATS",
+                "execution_mechanism": overnight_mech,
+                "execution_mechanism_label": overnight_label,
                 "limit_collar_bps": 50,
                 "extended_hours": True,
                 "stop_loss_cap_pct": "1.00% (all schedules)",
@@ -9264,14 +9321,7 @@ def build_tv_layout_blueprints(
                 "combined_paper_farm_exit_reserve_rpm"
             ),
         },
-        "lossless_24x5_mechanisms": {
-            sess_k: {
-                "execution_mechanism": vals[0],
-                "broker_exit_order": vals[1],
-                "label": vals[2],
-            }
-            for sess_k, vals in SESSION_EXECUTION_MECHANISMS.items()
-        },
+        "lossless_24x5_mechanisms": _session_mechanisms(_ticket_timestamp(doc)),
         "early_mover_tuning_summary": _summarize_early_mover_tuning(
             early_mover_tuning, historical_audit=historical_audit
         ),

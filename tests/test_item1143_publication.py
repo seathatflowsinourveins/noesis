@@ -265,15 +265,123 @@ def test_replay_count_clock_and_schema_fail_closed(directory, monkeypatch):
     assert load(directory.parent, now_utc=now)["source_path"] == "UNAVAILABLE"
 
 
+def test_legacy_pair_rejection_and_same_scan_observations(directory, monkeypatch, capsys):
+    # #421 and #423 share a schema version, but only the current 54-column
+    # file and its matching observations may be rewritten. 977/e34124–26.
+    instant = NOW + timedelta(seconds=3)
+    observed = instant - timedelta(seconds=1)
+    monkeypatch.setattr(ranker.datetime, "now", classmethod(lambda cls, tz=None: instant))
+    scan = _offline_scanner(directory, instant)
+    assert scan.data_client is not None
+    original = scan.data_client.get_stock_snapshot
+
+    def current(req):
+        snaps = original(req)
+        for snap in snaps.values():
+            snap.latest_trade.timestamp = observed
+            snap.latest_quote.timestamp = instant
+        return snaps
+
+    monkeypatch.setattr(scan.data_client, "get_stock_snapshot", current)
+    doc = scan.scan(now_utc=instant, output_path=directory / MOVERS)
+    entry = next(row for row in doc["entries"] if row["symbol"] == "CBRS")
+    assert entry["bar_close_utc"] == NOW.isoformat()
+    paths = [directory / name for name in (RANKED, BOARD)]
+    client = TestClient(backend.app)
+    load = ranker.load_live_all_market_5pillar_snapshot
+    args = ["--data-root", str(directory.parent), "--write-parquets"]
+    modes = ([], ["--engine", "duckdb", "--verify-parity"])
+    for mode in modes:
+        for path in paths:
+            os.utime(path, (1, 1))
+        snap = load(directory.parent)
+        frame = snap["ranked_df"]
+        assert frame.width == 54 and frame.height > 0
+        assert snap["as_of_utc"] == instant.isoformat()
+        enriched = frame.filter(pl.col("symbol") == "CBRS").row(0, named=True)
+        assert enriched["as_of_utc"] == entry["bar_close_utc"]
+        assert enriched["avwap_provenance"] == "OBSERVED_ANCHORED_VWAP"
+        rows = client.get(GET).json()
+        row = next(r for r in rows if r["symbol"] == "CBRS")
+        assert row["scan_generated_at_utc"] == instant.isoformat()
+        assert row["as_of_utc"] == entry["bar_close_utc"]
+        assert row["price_observed_at_utc"] == observed.isoformat()
+        assert row["last_price"] == 117 and row["daily_chg_pct"] == 4.46
+        assert row["avwap_dist_pct"] == enriched["avwap_dist_pct"] != 0
+        assert row["vwap_dist_pct"] == 0
+        assert row["vol_buildup_ratio"] == entry["vol_buildup_ratio"] == 0
+        assert row["natr_pct"] == enriched["natr_pct"]
+        assert row["sigma_breakout"] == enriched["sigma_breakout"]
+        assert "scenario_cohort" not in row and "avwap_provenance" not in row
+        assert ranker.main([*args, *mode]) == 0
+        assert client.get(GET).json() == rows
+
+    # SPY is entry-only. Its selected price is from the closed bar, not
+    # from a newer quote or trade. The captured CBRS trade is still fresh.
+    later = NOW + timedelta(seconds=MAX_ALLOWED_STALENESS_SEC + 1)
+    with monkeypatch.context() as mp:
+        mp.setattr(ranker.datetime, "now", classmethod(lambda cls, tz=None: later))
+        by_symbol = {r["symbol"]: r for r in client.get(GET).json()}
+        assert by_symbol["CBRS"]["last_price"] == 117
+        assert by_symbol["SPY"]["source_path"] == "STALE"
+        assert by_symbol["SPY"]["price_observed_at_utc"] == NOW.isoformat()
+        assert by_symbol["SPY"]["last_price"] is None
+
+    legacy = frame.drop("as_of_utc", "scenario_cohort", "avwap_provenance")
+    assert legacy.width == 51 and legacy.height > 0
+    # A current file timestamp and an updated digest cannot repair an old
+    # row clock or make the legacy schema a current publication.
+    receipt = directory / ranker._RECEIPT
+    record = json.loads(receipt.read_bytes())
+    tags = pl.read_parquet_metadata(paths[0])
+    metadata = {key: tags[key] for key in ("generation", "measurements", "price_observed_at_utc")}
+    for stamp, expected in (
+        ("2020-05-01T14:30:00+00:00", "STALE"),
+        ("", "UNAVAILABLE"),
+        ((instant + timedelta(seconds=1)).isoformat(), "UNAVAILABLE"),
+    ):
+        frame.with_columns(
+            pl.when(pl.col("symbol") == "CBRS")
+            .then(pl.lit(stamp))
+            .otherwise(pl.col("as_of_utc"))
+            .alias("as_of_utc")
+        ).write_parquet(paths[0], metadata=metadata)
+        record[RANKED] = hashlib.sha256(paths[0].read_bytes()).hexdigest()
+        receipt.write_text(json.dumps(record))
+        altered = next(row for row in client.get(GET).json() if row["symbol"] == "CBRS")
+        assert altered["source_path"] == expected and altered["last_price"] is None
+        assert altered["as_of_utc"] == (stamp or None)
+        assert altered["price_observed_at_utc"] == observed.isoformat()
+    legacy.write_parquet(paths[0], metadata=metadata)
+    record[RANKED] = hashlib.sha256(paths[0].read_bytes()).hexdigest()
+    receipt.write_text(json.dumps(record))
+    assert load(directory.parent)["source_path"] == "UNAVAILABLE"
+    legacy.write_parquet(paths[0])
+    ranker.build_sector_rotation_board(legacy).write_parquet(paths[1])
+    receipt.unlink()
+    prior = [path.read_bytes() for path in paths]
+    assert load(directory.parent)["source_path"] == "UNAVAILABLE"
+    (status,) = client.get(GET).json()
+    assert status["source_path"] == "UNAVAILABLE" and "symbol" not in status
+    for mode in modes:
+        capsys.readouterr()
+        assert ranker.main([*args, *mode]) == 1
+        rejection = json.loads(capsys.readouterr().out)
+        assert rejection["parity_ok"] is rejection["written"] is None
+        assert prior == [path.read_bytes() for path in paths]
+        assert not (directory / ranker._RECEIPT).exists()
+
+
 def test_full_pre_slice_publication(directory, monkeypatch):
     scan = _offline_scanner(directory, NOW)
     universe = {f"QUAL{i:02d}": "NASDAQ" for i in range(40)}
+    universe["REJECT"] = "NASDAQ"
     monkeypatch.setattr(scanner.ExtremeMoverScanner, "_load_nms_universe", lambda *a: universe)
     assert scan.data_client is not None
     original = scan.data_client.get_stock_snapshot
     # 977/e34124. A current quote must not freshen an old or undated trade.
     stamps = {
-        "QUAL00": NOW - timedelta(minutes=20),
+        "QUAL00": NOW - timedelta(seconds=MAX_ALLOWED_STALENESS_SEC + 1),
         "QUAL01": None,
         "QUAL02": NOW - timedelta(seconds=1),
         "QUAL03": NOW + timedelta(minutes=1),
@@ -284,9 +392,16 @@ def test_full_pre_slice_publication(directory, monkeypatch):
         for sym in req.symbol_or_symbols:
             if sym in universe:
                 snaps[sym] = SimpleNamespace(
-                    latest_trade=SimpleNamespace(price=110.0, timestamp=stamps.get(sym, NOW)),
-                    latest_quote=SimpleNamespace(bid_price=109.99, ask_price=110.01, timestamp=NOW),
-                    daily_bar=SimpleNamespace(open=100, close=110, vwap=108, volume=2e6),
+                    latest_trade=SimpleNamespace(
+                        price=110.0,
+                        timestamp=NOW - timedelta(minutes=20)
+                        if sym == "REJECT"
+                        else stamps.get(sym, NOW),
+                    ),
+                    latest_quote=SimpleNamespace(bid_price=110, ask_price=110, timestamp=NOW),
+                    daily_bar=SimpleNamespace(
+                        open=110, close=110, vwap=None if sym == "QUAL04" else 108, volume=2e6
+                    ),
                     previous_daily_bar=SimpleNamespace(close=100, volume=3e5),
                 )
         return snaps
@@ -294,11 +409,12 @@ def test_full_pre_slice_publication(directory, monkeypatch):
     monkeypatch.setattr(scan.data_client, "get_stock_snapshot", expanded)
     manifest = scan.scan(now_utc=NOW, output_path=directory / MOVERS)
     assert manifest["full_market_sweep_summary"]["qualifying_movers_count"] == 40
+    assert manifest["full_market_sweep_summary"]["quote_exception_counts"]["STALE_TRADE"] == 1
     assert len(manifest["full_market_top_movers"]) == 25
     for filename in (MOVERS, scanner.DEFAULT_GRAND_MARKET_RANKING_FILENAME):
         assert b"price_observed_at_utc" not in (directory / filename).read_bytes()
     frame = pl.read_parquet(directory / RANKED)
-    assert set(universe) <= set(frame["symbol"])
+    assert set(universe) - {"REJECT"} <= set(frame["symbol"])
     assert not frame["order_eligible"].any()
     rows = TestClient(backend.app).get(GET, params={"limit": 0}).json()
     assert {r["symbol"] for r in rows} == set(frame["symbol"])
@@ -307,6 +423,22 @@ def test_full_pre_slice_publication(directory, monkeypatch):
     live = by_symbol["QUAL02"]
     assert live["source_path"] == "PARQUET_LIVE" and live["last_price"] == 110.0
     assert live["daily_chg_pct"] == 10.0
+    assert live["vwap_dist_pct"] is not None
+    assert live["avwap_dist_pct"] is None
+    assert live["spread_bps"] == live["intraday_from_open_pct"] == 0
+    assert live["stale_trade_count"] == 1
+    assert by_symbol["QUAL04"]["vwap_dist_pct"] is by_symbol["QUAL04"]["avwap_dist_pct"] is None
+    assert "REJECT" not in by_symbol or by_symbol["REJECT"]["last_price"] is None
+    for field in (
+        "natr_pct",
+        "sigma_breakout",
+        "vol_buildup_ratio",
+        "hidden_volume_ratio",
+        "darkpool_trf_ratio",
+        "wick_rejection_ratio",
+        "mtf_aligned_intervals",
+    ):
+        assert live[field] is None, field
     assert by_symbol["QUAL00"]["source_path"] == "STALE"
     assert by_symbol["QUAL01"]["source_path"] == "UNAVAILABLE"
     assert by_symbol["QUAL03"]["source_path"] == "UNAVAILABLE"

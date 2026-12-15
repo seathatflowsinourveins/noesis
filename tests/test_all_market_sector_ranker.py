@@ -917,6 +917,19 @@ def test_finos_wave21_three_endpoints_filters_sorting_and_advisory_invariants(
         [
             {"symbol": "ZZZ", "daily_change_pct": 80, "last_price": 30},
             {"symbol": "AAA", "daily_change_pct": 80, "last_price": 30},
+            {
+                "symbol": "NOCHANGE",
+                "daily_change_pct": 0,
+                "last_price": 30,
+                "is_true_anchored_vwap": True,
+                "avwap_dist_pct": 0.0,
+            },
+            {
+                "symbol": "UNMEASURED",
+                "last_price": 30,
+                "is_true_anchored_vwap": False,
+                "avwap_dist_pct": 0.0,
+            },
         ]
     )
     df = ranker.compute_all_market_5pillar_polars(sample_rows).sort("symbol", descending=True)
@@ -931,6 +944,7 @@ def test_finos_wave21_three_endpoints_filters_sorting_and_advisory_invariants(
             "session": "OVERNIGHT",
             "total_symbols_ranked": df.height,
             "price_status": dict.fromkeys(df["symbol"], "CURRENT"),
+            "measurements": ranker._observed_measurements(sample_rows, df),
             "price_observed_at_utc": dict.fromkeys(df["symbol"], "2026-12-08T01:01:00+00:00"),
             "ranked_df": df,
         },
@@ -948,6 +962,12 @@ def test_finos_wave21_three_endpoints_filters_sorting_and_advisory_invariants(
     rows = client.get(route, params={"limit": 0}).json()
     assert len(rows) == df.height
     assert [r["symbol"] for r in rows[:2]] == ["AAA", "ZZZ"]
+    assert [(r["symbol"], r["daily_chg_pct"]) for r in rows[-3:]] == [
+        ("NOCHANGE", 0.0),
+        ("JPM", -2.5),
+        ("UNMEASURED", None),
+    ]
+    assert rows[-3]["avwap_dist_pct"] == 0.0 and rows[-1]["avwap_dist_pct"] is None
     assert all(r["order_eligible"] is False for r in rows)
     for key in rows[0]:
         assert not any(

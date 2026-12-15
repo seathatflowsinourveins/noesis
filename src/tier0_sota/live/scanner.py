@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 import weakref
-from collections import deque
+from collections import Counter, deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
@@ -2589,7 +2589,8 @@ def _compute_symbol_technicals(
         if vwap is not None and vwap > 0.0 and px > 0.0
         else None
     )
-    eff_avwap = round(avwap, 4) if avwap is not None and avwap > 0.0 else vwap
+    has_true_avwap = avwap is not None and avwap > 0.0
+    eff_avwap = round(avwap, 4) if has_true_avwap else vwap
     eff_avwap_dist = (
         round(avwap_dist_pct, 3)
         if avwap_dist_pct is not None
@@ -2613,6 +2614,7 @@ def _compute_symbol_technicals(
         "avwap": eff_avwap,
         "avwap_dist_pct": eff_avwap_dist,
         "above_avwap": bool(eff_avwap is not None and px > eff_avwap),
+        "is_true_anchored_vwap": has_true_avwap,
         "atr_14": round(atr_val, 6) if atr_val is not None else None,
         "natr_pct": float(natr) if natr is not None else None,
         "session_high": round(max(highs), 4) if highs else None,
@@ -4937,6 +4939,81 @@ def _parse_utc_iso_opt(raw: Any) -> datetime | None:
     if dt.tzinfo is None or dt.utcoffset() is None:
         return None
     return dt.astimezone(UTC)
+
+
+def _snapshot_time(raw: Any) -> datetime | None:
+    # The SDK also supplies naive UTC datetimes on some historical fixtures.
+    if isinstance(raw, datetime) and raw.tzinfo is None:
+        return raw.replace(tzinfo=UTC)
+    return _parse_utc_iso_opt(raw)
+
+
+def _snapshot_quote_state(
+    snap: Any,
+    bid: float,
+    ask: float,
+    quote_time: datetime | None,
+    trade_time: datetime | None,
+    now_utc: datetime,
+) -> str:
+    """Check the book against the sweep clock, independently of momentum and spread."""
+    quote, trade = _ga(snap, "latest_quote"), _ga(snap, "latest_trade")
+    for record in (snap, quote, trade):
+        status = _ga(record, "trading_status")
+        if (
+            _ga(record, "halted")
+            or _ga(record, "luld_halted")
+            or (
+                status is not None
+                and str(getattr(status, "value", status)).strip().lower() != "active"
+            )
+        ):
+            return "LULD_HALTED"
+    if bid <= 0 and ask <= 0:
+        return "ABSENT_QUOTE"
+    if bid <= 0:
+        return "ASK_ONLY"
+    if ask <= 0:
+        return "BID_ONLY"
+    if ask < bid:
+        return "CROSSED"
+    for kind, tick, stamp, max_age in (
+        ("quote", quote, quote_time, 10),
+        ("trade", trade, trade_time, 60),
+    ):
+        if (
+            _ga(snap, f"{kind}_stale")
+            or _ga(snap, f"stale_{kind}")
+            or _ga(tick, "stale")
+            or _ga(tick, "is_stale")
+            or (stamp is None and _ga(tick, "timestamp") is not None)
+            or (stamp is not None and (now_utc - stamp).total_seconds() > max_age)
+        ):
+            return f"STALE_{kind.upper()}"
+    return "LOCKED" if bid == ask else "TWO_SIDED_VALID"
+
+
+def _signed_mover_diagnostics(parsed: Mapping[str, dict[str, Any]]) -> dict[str, Any]:
+    """Rank signed moves before any liquidity, RVOL, book or spread admission."""
+    result: dict[str, Any] = {"universe_with_price_count": len(parsed)}
+    for group, sign in (("gainers", 1), ("losers", -1)):
+        symbols = sorted(
+            (sym for sym, rec in parsed.items() if sign * rec["daily_pct"] > 0),
+            key=lambda sym: (-sign * parsed[sym]["daily_pct"], sym),
+        )
+        result[f"total_{group}_count"] = len(symbols)
+        result[f"top_{group}"] = [
+            {
+                "rank": rank,
+                "symbol": sym,
+                "daily_change_pct": round(parsed[sym]["daily_pct"], 2),
+                "quote_book_state": parsed[sym]["quote_book_state"],
+                "quote_reject_reason": parsed[sym]["quote_reject_reason"],
+                "order_eligible": False,
+            }
+            for rank, sym in enumerate(symbols[:50], 1)
+        ]
+    return result
 
 
 def _is_within_prewall_utc_cutoff(raw_ts: Any) -> bool:
@@ -7804,6 +7881,9 @@ class ExtremeMoverScanner:
             "parabolic_climax_count": 0,
             "split_adjusted_count": 0,
             "spread_filtered_count": 0,
+            "quote_exception_counts": {},
+            "quote_rejected_count": 0,
+            "pure_signed_pct_movers": _signed_mover_diagnostics({}),
             "adv20_covered_count": 0,
             "min_price_usd": float(self.early_mover_min_price),
             "min_dollar_vol_usd": float(self.early_mover_min_dollar_vol),
@@ -7851,6 +7931,7 @@ class ExtremeMoverScanner:
             with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(chunks)))) as pool:
                 parts = list(pool.map(_fetch_chunk, chunks))
 
+        quote_exceptions: Counter[str] = Counter()
         parsed_all: dict[str, dict[str, Any]] = {}
         adv_targets: set[str] = (
             {p.strip().upper() for p in self.pin_symbols if p and p.strip()}
@@ -7889,42 +7970,24 @@ class ExtremeMoverScanner:
                     if mid > 0.0:
                         spread_bps = round(((ask - bid) / mid) * 10_000.0, 1)
 
-                def _iso_utc(raw_ts: Any) -> str | None:
-                    if isinstance(raw_ts, datetime):
-                        dt_utc = (
-                            raw_ts.replace(tzinfo=UTC)
-                            if raw_ts.tzinfo is None
-                            else raw_ts.astimezone(UTC)
-                        )
-                        return dt_utc.isoformat()
-                    if isinstance(raw_ts, str):
-                        text = raw_ts.strip()
-                        if not text:
-                            return None
-                        try:
-                            parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-                        except ValueError:
-                            return None
-                        if parsed.tzinfo is None:
-                            return None
-                        return parsed.astimezone(UTC).isoformat()
-                    return None
-
-                lt_ts_utc = _iso_utc(_ga(lt, "timestamp") if lt is not None else None)
-                lq_ts_utc = _iso_utc(_ga(lq, "timestamp") if lq is not None else None)
-                mb_ts_utc = _iso_utc(_ga(mb, "timestamp") if mb is not None else None)
-                db_ts_utc = _iso_utc(_ga(db, "timestamp") if db is not None else None)
-                pdb_ts = _ga(pdb, "timestamp") if pdb is not None else None
-                pdb_ts_utc = _iso_utc(pdb_ts)
+                lt_time = _snapshot_time(_ga(lt, "timestamp"))
+                lq_time = _snapshot_time(_ga(lq, "timestamp"))
+                book_state = _snapshot_quote_state(snap, bid, ask, lq_time, lt_time, now_utc)
+                reject = None if book_state in {"TWO_SIDED_VALID", "LOCKED"} else book_state
+                if reject:
+                    quote_exceptions[reject] += 1
+                mb_time = _snapshot_time(_ga(mb, "timestamp"))
+                db_time = _snapshot_time(_ga(db, "timestamp"))
+                price_time = lt_time if price_from_trade else db_time
+                pdb_ts = _ga(pdb, "timestamp")
+                pdb_time = _snapshot_time(pdb_ts)
                 pdb_day: str | None = None
                 if isinstance(pdb_ts, datetime):
                     pdb_day = pdb_ts.astimezone(_NY_TZ).date().isoformat()
                 elif isinstance(pdb_ts, date):
                     pdb_day = pdb_ts.isoformat()
-                elif pdb_ts_utc is not None:
-                    pdb_day = (
-                        datetime.fromisoformat(pdb_ts_utc).astimezone(_NY_TZ).date().isoformat()
-                    )
+                elif pdb_time is not None:
+                    pdb_day = pdb_time.astimezone(_NY_TZ).date().isoformat()
 
                 split_adjusted = False
                 split_factor = 1.0
@@ -7991,7 +8054,7 @@ class ExtremeMoverScanner:
                     and (spread_bps is None or float(spread_bps) <= 300.0)
                     and dvol >= 50_000.0
                 )
-                if is_qual or is_first_hint_probe or is_extreme_rvol_probe:
+                if not reject and (is_qual or is_first_hint_probe or is_extreme_rvol_probe):
                     adv_targets.add(sym)
                 parsed_all[sym] = {
                     "px": px,
@@ -8007,14 +8070,16 @@ class ExtremeMoverScanner:
                     "split_adjusted": split_adjusted,
                     "split_factor": split_factor,
                     "tv_ex": universe[sym],
+                    "quote_book_state": book_state,
+                    "quote_reject_reason": reject,
                     "is_qual": is_qual,
                     "is_large_cap_liquid": is_large_cap_liquid,
-                    "latest_trade_timestamp_utc": lt_ts_utc,
-                    "price_observed_at_utc": lt_ts_utc if price_from_trade else db_ts_utc,
-                    "latest_quote_timestamp_utc": lq_ts_utc,
-                    "minute_bar_timestamp_utc": mb_ts_utc,
-                    "daily_bar_timestamp_utc": db_ts_utc,
-                    "pdb_timestamp_utc": pdb_ts_utc,
+                    "latest_trade_timestamp_utc": lt_time.isoformat() if lt_time else None,
+                    "price_observed_at_utc": price_time.isoformat() if price_time else None,
+                    "latest_quote_timestamp_utc": lq_time.isoformat() if lq_time else None,
+                    "minute_bar_timestamp_utc": mb_time.isoformat() if mb_time else None,
+                    "daily_bar_timestamp_utc": db_time.isoformat() if db_time else None,
+                    "pdb_timestamp_utc": pdb_time.isoformat() if pdb_time else None,
                     "pdb_session_date": pdb_day,
                 }
 
@@ -8068,7 +8133,14 @@ class ExtremeMoverScanner:
                 )
             )
 
+            admission = {
+                "quote_book_state": rec["quote_book_state"],
+                "quote_reject_reason": rec["quote_reject_reason"],
+                "order_eligible": False,
+                "as_of_utc": now_utc.isoformat(),
+            }
             snap_meta[sym] = {
+                **admission,
                 "symbol": sym,
                 "feed": str(getattr(feed, "value", feed)).strip().lower() or None,
                 "is_large_cap_liquid": bool(rec.get("is_large_cap_liquid")),
@@ -8122,7 +8194,7 @@ class ExtremeMoverScanner:
             }
             if split_adjusted:
                 split_adjusted_count += 1
-            if not rec["is_qual"]:
+            if rec["quote_reject_reason"] or not rec["is_qual"]:
                 continue
             if adv20_val is not None and adv20_val > 0.0:
                 adv20_covered_count += 1
@@ -8152,6 +8224,7 @@ class ExtremeMoverScanner:
                 stage in {"PARABOLIC_CLIMAX_SURGE", "ACTIVE_EXTREME_EXPANSION"} and tod_rvol < 1.0
             )
             row = {
+                **admission,
                 "symbol": sym,
                 "exchange": tv_ex,
                 "tv_symbol": f"{tv_ex}:{sym}",
@@ -8200,7 +8273,7 @@ class ExtremeMoverScanner:
             if abs(daily_pct) >= 3.0 or is_large_cap_liquid:
                 qualifying.append(row)
 
-            spread_ok_early = spread_bps is None or float(spread_bps) <= max_early_spread_bps
+            spread_ok_early = spread_bps is not None and float(spread_bps) <= max_early_spread_bps
             vwap_aligned = (
                 vwap_dist_pct is None
                 or (daily_pct > 0.0 and -2.5 <= vwap_dist_pct <= 12.0)
@@ -8267,7 +8340,7 @@ class ExtremeMoverScanner:
             qualifying_out.extend(qualifying)
 
         top_full_pool = [
-            r for r in qualifying if r["spread_bps"] is None or float(r["spread_bps"]) <= 500.0
+            r for r in qualifying if r["spread_bps"] is not None and float(r["spread_bps"]) <= 500.0
         ]
         top_full_pool.sort(
             key=lambda r: (
@@ -8330,6 +8403,9 @@ class ExtremeMoverScanner:
             ),
             "split_adjusted_count": split_adjusted_count,
             "spread_filtered_count": spread_filtered_count,
+            "quote_exception_counts": dict(quote_exceptions),
+            "quote_rejected_count": quote_exceptions.total(),
+            "pure_signed_pct_movers": _signed_mover_diagnostics(parsed_all),
             "adv20_covered_count": adv20_covered_count,
             "min_price_usd": float(self.early_mover_min_price),
             "min_dollar_vol_usd": float(self.early_mover_min_dollar_vol),
@@ -9653,14 +9729,14 @@ class ExtremeMoverScanner:
                     ),
                     "vwap_anchor_kind": (
                         "ANCHORED_VWAP_1M_BARS"
-                        if technicals.get("avwap") is not None
+                        if bool(technicals.get("is_true_anchored_vwap"))
                         else (
                             "SESSION_VWAP_DAILY_BAR"
                             if (technicals.get("vwap") is not None or sm.get("vwap") is not None)
                             else None
                         )
                     ),
-                    "is_true_anchored_vwap": bool(technicals.get("avwap") is not None),
+                    "is_true_anchored_vwap": bool(technicals.get("is_true_anchored_vwap")),
                     "entry_trigger_price": trigger_points["entry_trigger_price"],
                     "avwap_trigger_price": trigger_points["avwap_trigger_price"],
                     "reversal_trigger_price": trigger_points["reversal_trigger_price"],
