@@ -10461,6 +10461,12 @@ class ExtremeMoverScanner:
                         source_path=output_path,
                         serialized=serialized,
                         snapshots=sweep_snap_meta,
+                        previous_closes=prev_closes,
+                        bar_closes={
+                            row["symbol"]: float(bars[-1].close)
+                            for row in entries
+                            if (bars := bars_map.get(row["symbol"]))
+                        },
                         qualifying_count=len(full_qualifying_capture),
                         now_utc=now_utc,
                         deadline=started + 2.0,

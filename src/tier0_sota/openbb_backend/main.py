@@ -9076,6 +9076,8 @@ def get_finos_all_market_5pillar(
     rows = []
     for row in df.to_dicts():
         sym = row["symbol"]
+        if row["daily_chg_pct"] is not None:
+            row["daily_chg_pct"] = round(row["daily_chg_pct"], 2)
         rows.append(
             {
                 **status,

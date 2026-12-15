@@ -2345,6 +2345,8 @@ def write_all_market_5pillar_parquets(
     source_path: Path,
     serialized: str,
     snapshots: Mapping[str, Any],
+    previous_closes: Mapping[str, float],
+    bar_closes: Mapping[str, float],
     qualifying_count: int,
     now_utc: datetime | None,
     deadline: float,
@@ -2393,16 +2395,28 @@ def write_all_market_5pillar_parquets(
     captured = {row["symbol"] for row in rows[:qualifying_count]}
     entries = {row["symbol"]: row for row in source["entries"]}
     price_times: dict[str, str | None] = {}
+    measurements = _observed_measurements(rows, ranked)
     for symbol, price in ranked.select("symbol", "last_price").iter_rows():
         entry = entries.get(symbol)
         snapshot = snapshots.get(symbol, {})
         stamp = None
+        selected = None
         if price > 0 and symbol not in captured and entry is not None:
             if price == entry.get("last_price"):
                 stamp = entry.get("bar_close_utc")
+                selected = bar_closes.get(symbol)
         elif price > 0 and price == round(snapshot.get("last_price", 0), 4):
             stamp = snapshot.get("price_observed_at_utc")
+            selected = snapshot["last_price"]
         price_times[symbol] = stamp
+        # Mac 487/e22130. Match the scanner's signed move from the actual
+        # selected price and adjusted prior close, before presentation rounding.
+        prior = previous_closes.get(symbol)
+        if selected is not None and prior is not None and prior > 0:
+            measurements[symbol]["daily_chg_pct"] = ((selected / prior) - 1.0) * 100.0
+        else:
+            measurements[symbol].pop("daily_chg_pct", None)
+            measurements[symbol].pop("sigma_breakout", None)
     return _commit(
         manifest_dir,
         raw,
@@ -2410,7 +2424,7 @@ def write_all_market_5pillar_parquets(
         ranked,
         build_sector_rotation_board(ranked),
         price_times=price_times,
-        measurements=_observed_measurements(rows, ranked),
+        measurements=measurements,
         now_utc=now_utc,
         deadline=deadline,
     )

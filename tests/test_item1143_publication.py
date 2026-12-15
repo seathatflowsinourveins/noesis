@@ -466,6 +466,65 @@ def test_full_pre_slice_publication(directory, monkeypatch):
     )
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    ("a_price", "z_price", "last"),
+    [(1040.01, 1040.04, "ZZZZ"), (959.96, 959.99, "ZZZZ"), (1040.01, 1040.01, "AAAA")],
+)
+def test_signed_change_at_display_limit(directory, monkeypatch, a_price, z_price, last, reverse):
+    # Mac 487/e22130, desk 977/e34123–26. Compare before presentation rounding.
+    prices = {f"H{i:03d}": 1100.0 for i in range(249)}
+    prices.update(AAAA=a_price, ZZZZ=z_price)
+    symbols = list(prices)
+    if reverse:
+        symbols.reverse()
+    scan = replace(_offline_scanner(directory, NOW), pin_symbols=())
+    monkeypatch.setattr(scanner.ExtremeMoverScanner, "_discover_raw", lambda *a, **kw: {})
+    monkeypatch.setattr(
+        scanner.ExtremeMoverScanner,
+        "_load_nms_universe",
+        lambda *a: dict.fromkeys(symbols, "NASDAQ"),
+    )
+
+    def snapshots(req):
+        return {
+            sym: SimpleNamespace(
+                latest_trade=SimpleNamespace(price=prices[sym], timestamp=NOW),
+                latest_quote=SimpleNamespace(
+                    bid_price=prices[sym] - 0.01, ask_price=prices[sym] + 0.01, timestamp=NOW
+                ),
+                daily_bar=SimpleNamespace(open=1000, close=prices[sym], volume=2e6),
+                previous_daily_bar=SimpleNamespace(close=1000, volume=3e5),
+            )
+            for sym in req.symbol_or_symbols
+            if sym in prices
+        }
+
+    monkeypatch.setattr(scan.data_client, "get_stock_snapshot", snapshots)
+    doc = scan.scan(now_utc=NOW, output_path=directory / MOVERS)
+    assert doc["full_market_sweep_summary"]["qualifying_movers_count"] == 251
+    assert len(doc["full_market_top_movers"]) == 25
+    shared = [directory / MOVERS, directory / scanner.DEFAULT_GRAND_MARKET_RANKING_FILENAME]
+    before = [path.read_bytes() for path in shared]
+    snap = ranker.load_live_all_market_5pillar_snapshot(directory.parent)
+    assert snap["source_path"] == "PARQUET_LIVE" and snap["total_symbols_ranked"] == 251
+    for symbol in ("AAAA", "ZZZZ"):
+        assert snap["measurements"][symbol]["daily_chg_pct"] == pytest.approx(
+            (prices[symbol] - 1000) / 10
+        )
+    pair = snap["ranked_df"].filter(pl.col("symbol").is_in(["AAAA", "ZZZZ"]))
+    rounded = 4.0 if a_price > 1000 else -4.0
+    assert pair["daily_chg_pct"].to_list() == [rounded, rounded]
+    client = TestClient(backend.app)
+    rows = client.get(GET).json()
+    assert len(rows) == 250 and rows[-1]["capped_count"] == 1
+    assert rows[-1]["symbol"] == last
+    assert rows[-1]["daily_chg_pct"] == rounded and not rows[-1]["order_eligible"]
+    assert ranker.main(["--data-root", str(directory.parent), "--write-parquets"]) == 0
+    assert client.get(GET).json() == rows
+    assert [path.read_bytes() for path in shared] == before
+
+
 def test_observed_zero_then_expiry(directory, monkeypatch, capsys):
     scan = replace(_offline_scanner(directory, NOW), pin_symbols=())
     monkeypatch.setattr(scanner.ExtremeMoverScanner, "_discover_raw", lambda *a, **kw: {})
