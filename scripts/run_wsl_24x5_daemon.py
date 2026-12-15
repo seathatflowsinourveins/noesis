@@ -971,6 +971,80 @@ def fetch_alpaca_sip_bars(
     return bars_df, sip_bars
 
 
+def _fetch_pending_grading_sip_bars(
+    pending_symbols: Sequence[str],
+    *,
+    now_utc: datetime,
+    earliest_bar_utc: datetime,
+    client: Any,
+    max_bars: int = ALPACA_MAX_BARS,
+    chunk_size: int = 10,
+) -> list[SipBar]:
+    """Fetch bounded historical SIP bars strictly for pending grading symbols.
+
+    Keeps multi-day pending backlog recovery isolated from the active 100-symbol universe
+    so wide historical spans never exhaust `ALPACA_MAX_BARS` on the main ranking fetch.
+    """
+    from alpaca.common.enums import Sort
+    from alpaca.data.enums import Adjustment, DataFeed
+    from alpaca.data.requests import StockBarsRequest
+    from alpaca.data.timeframe import TimeFrame
+
+    universe = tuple(
+        dict.fromkeys(str(s).strip().upper() for s in pending_symbols if str(s).strip())
+    )
+    if not universe:
+        return []
+    now = _normalize_bar_ts_utc(now_utc)
+    earliest_norm = _normalize_bar_ts_utc(earliest_bar_utc)
+    start = min(now - timedelta(minutes=5), earliest_norm - timedelta(minutes=5))
+    out: list[SipBar] = []
+    step = max(1, int(chunk_size))
+    for i in range(0, len(universe), step):
+        batch = universe[i : i + step]
+        request = StockBarsRequest(
+            symbol_or_symbols=list(batch),
+            timeframe=TimeFrame.Minute,
+            start=start,
+            end=now,
+            limit=max_bars,
+            feed=DataFeed.SIP,
+            adjustment=Adjustment.RAW,
+            sort=Sort.ASC,
+        )
+        raw_bars = client.get_stock_bars(request)
+        if not isinstance(raw_bars, Mapping):
+            raise AlpacaSipBarsError(
+                f"Alpaca pending SIP bars response is not a mapping: {type(raw_bars).__name__}"
+            )
+        batch_set = set(batch)
+        batch_total = 0
+        for raw_sym, items in raw_bars.items():
+            sym = str(raw_sym).strip().upper()
+            if sym not in batch_set:
+                raise AlpacaSipBarsError(f"Alpaca returned unrequested pending symbol {raw_sym!r}")
+            if not isinstance(items, list):
+                raise AlpacaSipBarsError(f"Alpaca pending bars for {sym} are not a list")
+            batch_total += len(items)
+            for item in items:
+                if not isinstance(item, Mapping):
+                    raise AlpacaSipBarsError(f"Alpaca pending bar for {sym} is not an object")
+                bar_ts = _parse_alpaca_ts(item.get("t"))
+                if bar_ts > now:
+                    raise AlpacaSipBarsError(
+                        f"Alpaca pending bar {sym} at {bar_ts} is after now={now}"
+                    )
+                close_px = _positive_price(item, "c", sym)
+                out.append(SipBar(symbol=sym, bar_ts_utc=bar_ts, close=Decimal(str(close_px))))
+        if batch_total >= max_bars:
+            raise AlpacaSipBarsError(
+                f"Alpaca pending SIP bars batch reached the {max_bars}-bar cap; "
+                "result may be truncated"
+            )
+    out.sort(key=lambda b: (b.symbol, b.bar_ts_utc))
+    return out
+
+
 def _compact_utc_stamp(ts_utc: datetime) -> str:
     """Return compact UTC timestamp safe for SQLite checkpoint workflow_id and case_id keys."""
     return _normalize_bar_ts_utc(ts_utc).strftime("%Y%m%dT%H%M%SZ")
@@ -2253,11 +2327,16 @@ class AppendOnlyAlertLedger:
                     if prev_no_v_json != curr_no_v_json:
                         raise RuntimeError(f"conflicting alert replay for {event.case_id}")
                     if curr_verdict != prior_effective_verdict:
-                        # Strictly monotone durable governance downgrade (never BLOCK -> ADMIT).
-                        if (
-                            prior_effective_verdict != "BLOCK_GOVERNANCE_OR_PIT_VIOLATION"
-                            and curr_verdict == "BLOCK_GOVERNANCE_OR_PIT_VIOLATION"
-                        ):
+                        # Strictly monotone durable downgrade (e.g. ADMIT -> SUPPRESS on wide
+                        # spread replay or ADMIT/SUPPRESS -> BLOCK_GOVERNANCE_OR_PIT_VIOLATION;
+                        # never permissive flip such as SUPPRESS/BLOCK -> ADMIT).
+                        from tier0_sota.live.durable_alert_grader import _VERDICT_RESTRICTIVENESS
+
+                        prior_rank = _VERDICT_RESTRICTIVENESS.get(
+                            str(prior_effective_verdict or ""), -1
+                        )
+                        curr_rank = _VERDICT_RESTRICTIVENESS.get(str(curr_verdict or ""), -1)
+                        if prior_rank >= 0 and curr_rank > prior_rank:
                             con.execute(
                                 "UPDATE alert_grading_queue SET effective_verdict = ? "
                                 "WHERE case_id = ?",
@@ -4254,12 +4333,12 @@ def main(argv: list[str] | None = None) -> int:
             args.enriched_nms_rows = active_enriched
             args.universe_source = active_universe_source
 
-            fetch_symbols = list(active_symbols)
             existing_ledger_path = _resolve_alert_ledger_path(
                 alert_ledger_db_path=args.alert_ledger_db,
                 manifest_dir=args.manifest_dir,
                 feed=args.bars_source,
             )
+            pending_syms: tuple[str, ...] = ()
             earliest_pending_ts: datetime | None = None
             if existing_ledger_path.exists() or existing_ledger_path.is_symlink():
                 try:
@@ -4277,24 +4356,34 @@ def main(argv: list[str] | None = None) -> int:
                         state="DATA_ERROR",
                         reason="alert_ledger_unavailable",
                     ) from exc
-                for ps in pending_syms:
-                    if ps not in fetch_symbols:
-                        fetch_symbols.append(ps)
             old_handler = signal.signal(signal.SIGALRM, _bars_deadline)
             try:
                 signal.alarm(35)
-                fetched_bars_df, external_sip_bars = fetch_alpaca_sip_bars(
-                    tuple(fetch_symbols),
+                # Keep active-universe fetch strictly bounded to the current session window so
+                # multi-day pending backlogs never inflate 100 active symbols over the 200k bar cap.
+                external_bars_df, external_sip_bars = fetch_alpaca_sip_bars(
+                    tuple(active_symbols),
                     now_utc=now,
                     bars_client_factory=_capturing_client_factory,
                     previous_close=previous,
-                    earliest_bar_utc=earliest_pending_ts,
+                    earliest_bar_utc=None,
                     max_bar_age_sec=args.max_bar_age_sec,
                     publication=publication,
                 )
-                external_bars_df = fetched_bars_df.filter(
-                    pl.col("symbol").is_in(list(active_symbols))
-                )
+                if pending_syms and earliest_pending_ts is not None and captured_clients:
+                    pending_sip_bars = _fetch_pending_grading_sip_bars(
+                        pending_syms,
+                        now_utc=now,
+                        earliest_bar_utc=earliest_pending_ts,
+                        client=captured_clients[-1],
+                    )
+                    if pending_sip_bars:
+                        by_key = {(b.symbol, b.bar_ts_utc): b for b in external_sip_bars}
+                        for pb in pending_sip_bars:
+                            by_key[(pb.symbol, pb.bar_ts_utc)] = pb
+                        external_sip_bars = sorted(
+                            by_key.values(), key=lambda b: (b.symbol, b.bar_ts_utc)
+                        )
                 if captured_clients:
                     external_nbbo_spreads, external_quote_ts = fetch_alpaca_sip_nbbo_quotes(
                         active_symbols,

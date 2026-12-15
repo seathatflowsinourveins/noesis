@@ -5839,3 +5839,179 @@ def test_pr398_codex_threads_reversal_disarmed_replay_spread_and_multiday_recove
     )
     assert "SMCI" in all_pending and "NVDA" in all_pending
     assert earliest_ts == datetime(2026, 12, 7, 20, 50, tzinfo=UTC)
+
+    # Astra R1 P2-1: Spread refresh ADMIT -> SUPPRESS is accepted as monotone downgrade,
+    # whereas a permissive SUPPRESS -> ADMIT flip is rejected fail-closed.
+    wide_spread_row = {
+        **base_row,
+        "spread_bps": 151.0,
+        "graded_verdict": "SUPPRESS_EXHAUSTION_OR_MICROSTRUCTURE_TRAP",
+    }
+    assert (
+        ledger.append_alerts(
+            records=[(ev, wide_spread_row)],
+            mode="prospective_paper",
+            feed="alpaca_sip",
+            scan_code_digest="a" * 64,
+            emitted_at_utc=datetime(2026, 12, 8, 15, 5, 25, tzinfo=UTC),
+        )
+        == 0
+    )
+    with pytest.raises(RuntimeError, match="non-monotone governance"):
+        ledger.append_alerts(
+            records=[(ev, base_row)],
+            mode="prospective_paper",
+            feed="alpaca_sip",
+            scan_code_digest="a" * 64,
+            emitted_at_utc=datetime(2026, 12, 8, 15, 5, 35, tzinfo=UTC),
+        )
+
+    # Astra R1 P2-2: _fetch_pending_grading_sip_bars fetches strictly for pending symbols in chunks
+    # without inflating the active 100-symbol universe.
+    from scripts.run_wsl_24x5_daemon import _fetch_pending_grading_sip_bars
+
+    captured_batches: list[list[str]] = []
+
+    class _FakePendingClient:
+        def get_stock_bars(self, req: Any) -> dict[str, list[dict[str, Any]]]:
+            syms = list(req.symbol_or_symbols)
+            captured_batches.append(syms)
+            return {
+                s: [
+                    {
+                        "t": "2026-12-07T20:55:00Z",
+                        "o": 42.0,
+                        "h": 42.5,
+                        "l": 41.8,
+                        "c": 42.2,
+                        "v": 1000,
+                    }
+                ]
+                for s in syms
+            }
+
+    p_bars = _fetch_pending_grading_sip_bars(
+        ("SMCI", "NVDA", "AMD"),
+        now_utc=datetime(2026, 12, 8, 15, 30, tzinfo=UTC),
+        earliest_bar_utc=datetime(2026, 12, 7, 20, 50, tzinfo=UTC),
+        client=_FakePendingClient(),
+        chunk_size=2,
+    )
+    assert captured_batches == [["SMCI", "NVDA"], ["AMD"]]
+    assert {b.symbol for b in p_bars} == {"SMCI", "NVDA", "AMD"}
+
+    # Astra R1 P1: Ordinary SELL row routed LONG without peak_confirmed=True must NOT bypass
+    # side-aware SHORT quarantine in resolve_lane_entry_plan or _plan_situation.
+    from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
+    from tests.test_execution_auto_reverse_reentry import _make_farm
+    from tests.test_paper_lane_strategy_assignment import signal as _pf_signal
+
+    from tier0_sota.live.paper_farm import resolve_lane_entry_plan
+
+    quarantine_policy = {
+        "schema_version": compounding_feedback.COMPOUNDING_FEEDBACK_SCHEMA,
+        "symbol_rules": {
+            "IBM": {
+                "status": "NEUTRAL",
+                "notional_multiplier": "1.0",
+                "auto_leverage_allowed": True,
+                "side_overrides": {"LONG": "NEUTRAL", "SHORT": "QUARANTINED"},
+                "lane_overrides": {},
+            }
+        },
+        "lane_rules": {},
+    }
+    farm = _make_farm(tmp_path)[0]
+    (tmp_path / "compounding_feedback_policy.json").write_text(
+        json.dumps(quarantine_policy), encoding="utf-8"
+    )
+    conflict_row = {
+        **MOVER_ADMISSION_EVIDENCE,
+        "symbol": "IBM",
+        "side": "SELL",
+        "peak_confirmed": False,
+        "last_price": Decimal("200"),
+        "natr_pct": Decimal("0.025"),
+        "min_trailing_pct": Decimal("0.008"),
+        "spread_bps": Decimal("4"),
+        "dollar_vol_20d_usd": Decimal("5000000000"),
+        "session": "RTH",
+        "extreme_mover_eligible": True,
+        "compounding_feedback_policy": quarantine_policy,
+    }
+    plan_conflict = resolve_lane_entry_plan(
+        farm.lanes,
+        symbol="IBM",
+        side="LONG",
+        session="RTH",
+        market_rows={"IBM": conflict_row},
+        signal=_pf_signal("IBM", side="LONG"),
+        symbol_lock=farm.symbol_lock,
+        manifest_dir=tmp_path,
+        environment="PAPER",
+    )
+    assert plan_conflict is not None
+    assert plan_conflict.compounding_feedback_status == "QUARANTINED"
+    assert plan_conflict.compounding_feedback_observational_would_block is True
+
+    confirmed_rev_row = dict(conflict_row) | {"peak_confirmed": True}
+    plan_confirmed_rev = resolve_lane_entry_plan(
+        farm.lanes,
+        symbol="IBM",
+        side="LONG",
+        session="RTH",
+        market_rows={"IBM": confirmed_rev_row},
+        signal=_pf_signal("IBM", side="LONG"),
+        symbol_lock=farm.symbol_lock,
+        manifest_dir=tmp_path,
+        environment="PAPER",
+    )
+    assert plan_confirmed_rev is not None
+    assert plan_confirmed_rev.compounding_feedback_status == "NEUTRAL"
+    assert plan_confirmed_rev.compounding_feedback_observational_would_block is False
+
+    # Same invariant in _plan_situation -> evaluate_mtf_decisive_entry: unconfirmed conflict
+    # preserves row side='SELL' (tripping side-quarantine would_block), whereas peak_confirmed=True
+    # reconciles the reversal to LONG.
+    buy_item = {
+        **conflict_row,
+        "side": "BUY",
+        "conviction_signal": _pf_signal("IBM", side="LONG").model_dump(),
+    }
+    captured_decisive_rows: list[dict[str, Any]] = []
+    orig_eval_mtf = paper_farm.evaluate_mtf_decisive_entry
+
+    def _spy_eval_mtf(row_in: dict[str, Any], *args: Any, **kwargs: Any) -> dict[str, Any]:
+        captured_decisive_rows.append(dict(row_in))
+        return orig_eval_mtf(row_in, *args, **kwargs)
+
+    import unittest.mock
+
+    with unittest.mock.patch.object(paper_farm, "evaluate_mtf_decisive_entry", _spy_eval_mtf):
+        farm._plan_situation(
+            buy_item,
+            {"IBM": conflict_row},
+            macro_regime=1,
+            session="RTH",
+            fallback_index=0,
+            ibkr_ready=False,
+            now_s=100.0,
+            adverse_watch_symbols=None,
+            market_indicator_mtf_sync=None,
+            entry_collar_override=None,
+        )
+        farm._plan_situation(
+            buy_item,
+            {"IBM": confirmed_rev_row},
+            macro_regime=1,
+            session="RTH",
+            fallback_index=0,
+            ibkr_ready=False,
+            now_s=100.0,
+            adverse_watch_symbols=None,
+            market_indicator_mtf_sync=None,
+            entry_collar_override=None,
+        )
+    assert len(captured_decisive_rows) == 2
+    assert captured_decisive_rows[0]["side"] == "SELL"
+    assert captured_decisive_rows[1]["side"] == "LONG"

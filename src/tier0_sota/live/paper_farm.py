@@ -5889,17 +5889,7 @@ def resolve_lane_entry_plan(
         "SHORT",
         "SELL_SHORT",
     }
-    is_resolved_reversal = bool(
-        row_side_valid
-        and (
-            row.get("peak_confirmed") is True
-            or (
-                isinstance(decisive_decision, Mapping)
-                and str(decisive_decision.get("side") or "").strip().upper()
-                in {effective_side, "BUY" if effective_side == "LONG" else "SELL"}
-            )
-        )
-    )
+    is_resolved_reversal = bool(row_side_valid and row.get("peak_confirmed") is True)
     plan_side_inputs = (
         (effective_side,)
         if ((row_sym_plan and target != row_sym_plan) or is_resolved_reversal)
@@ -10356,7 +10346,12 @@ class PaperFarmCoordinator:
         }
         decisive_row_input = (
             quality_row | {"side": side}
-            if ("side" not in quality_row or q_side_valid)
+            if (
+                "side" not in quality_row
+                or (
+                    q_side_valid and (target != source or quality_row.get("peak_confirmed") is True)
+                )
+            )
             else quality_row
         )
         decisive = evaluate_mtf_decisive_entry(
