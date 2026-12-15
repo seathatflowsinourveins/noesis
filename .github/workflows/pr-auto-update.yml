@@ -1,7 +1,7 @@
 # Upstream directives:
 #   - https://docs.github.com/en/rest/pulls/pulls#update-a-pull-request-branch
 #   - https://github.com/step-security/harden-runner
-# Keeps open, non-draft, mergeable same-repo PRs up to date with `main` via GitHub's native
+# Advances one eligible same-repo PR per run, lowest PR number first, via GitHub's native
 # update-branch merge API when a scoped GitHub App/PAT token (`secrets.PR_AUTO_UPDATE_TOKEN`) is
 # configured. Refuses default `GITHUB_TOKEN` (which suppresses required PR workflows on updated
 # PRs), never force-pushes, cleanly skips conflicting/draft/fork PRs & 422 head races, and fails
@@ -68,7 +68,7 @@ jobs:
           done
 
           # Materialize TSV rows explicitly so any jq error fails closed under set -euo pipefail.
-          pr_rows="$(jq -r '.[] | [.number, .isDraft, .isCrossRepository, .mergeable, .mergeStateStatus, .headRefName, .headRefOid] | @tsv' <<< "$prs_json")"
+          pr_rows="$(jq -r 'sort_by(.number)[] | [.number, .isDraft, .isCrossRepository, .mergeable, .mergeStateStatus, .headRefName, .headRefOid] | @tsv' <<< "$prs_json")"
 
           updated=0
           failed=0
@@ -100,13 +100,17 @@ jobs:
             elif [[ "$mergeable" == "CONFLICTING" || "$state" == "DIRTY" ]]; then
               skipped_conflict=$((skipped_conflict + 1))
               action="skipped (conflicting)"
+            elif [[ "$mergeable" == "MERGEABLE" && "$state" == "BEHIND" ]] && (( updated + failed + skipped_race > 0 )); then
+              # A race or an ambiguous API failure also consumes the one update attempt.
+              skipped_other=$((skipped_other + 1))
+              action="deferred (one update per run)"
             elif [[ "$mergeable" == "MERGEABLE" && "$state" == "BEHIND" ]]; then
               put_rc=0
               gh api -i -X PUT "repos/${REPO}/pulls/${pr_num}/update-branch" \
                 -f "expected_head_sha=${head_sha}" \
                 >"$tmp_dir/put.out" 2>"$tmp_dir/put.err" || put_rc=$?
               http_status="$(awk '
-                /^HTTP\/[0-9.]+[[:space:]]+[0-9]{3}/ { code = $2 }
+                /^HTTP\/[0-9.]+[[:space:]]+[0-9]{3}[[:space:]]/ { code = substr($2, 1, 3) }
                 END { if (code != "") print code }
               ' "$tmp_dir/put.out")"
               if [[ -z "$http_status" ]]; then

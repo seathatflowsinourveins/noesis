@@ -2975,6 +2975,14 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         f"fi\n",
     )
 
+    # macOS lacks procfs. Model the fixture checkout's native mount as in the
+    # ext4/9p controls below, while Linux continues to test its actual mountinfo.
+    mount_env: dict[str, str] = {}
+    if sys.platform == "darwin":
+        mountinfo = tmp_path / "mountinfo"
+        mountinfo.write_text("22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n", encoding="utf-8")
+        mount_env["TIER0_MOUNTINFO_PATH"] = str(mountinfo)
+
     def run_sync(
         mode: str, *, pgrep_rc: int, docker_up_fails: int
     ) -> subprocess.CompletedProcess[str]:
@@ -2982,6 +2990,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         pgrep_rc_file.write_text(f"{pgrep_rc}\n", encoding="utf-8")
         fail_count_file.write_text(f"{docker_up_fails}\n", encoding="utf-8")
         env = {
+            **mount_env,
             "HOME": str(fake_home),
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
@@ -3147,6 +3156,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     need_reload_file.write_text("yes\n", encoding="utf-8")
     show_rc_file.write_text("0\n", encoding="utf-8")
     env_e = {
+        **mount_env,
         "HOME": str(fake_home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "TIER0_PROD_SYNC_RETRY_SLEEP": "0",

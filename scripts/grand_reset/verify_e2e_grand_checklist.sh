@@ -1857,7 +1857,7 @@ PY
     printf '  [DETAIL] launchctl list failed on Mac; failing closed\n' >&2
     return 1
   fi
-  if printf '%s\n' "$launch_list" | grep -qiE 'omniroute|consumer-oauth-relay|oauth-relay'; then
+  if grep -qiE 'omniroute|consumer-oauth-relay|oauth-relay' <<< "$launch_list"; then
     printf '  [DETAIL] Legacy omniroute or consumer-OAuth relay LaunchAgent still registered on Mac\n' >&2
     return 1
   fi
@@ -3644,7 +3644,8 @@ agy --version >/dev/null
 agy acp --help >/dev/null
 
 # Verify 0 retired/banned global binaries on PATH.
-for b in omp rtk muse dsh omc omx qmd oh-my-codex oh-my-claude-sisyphus ruflo claude-flow hcom bmad-method; do
+# The remote doctor requires omp (can1357/oh-my-pi), the standalone CLI in LLM_HARNESS_MANIFEST.json.
+for b in rtk muse dsh omc omx qmd oh-my-codex oh-my-claude-sisyphus ruflo claude-flow hcom bmad-method; do
   if hit="$(command -v "$b" 2>/dev/null)"; then
     echo "FAIL: banned/retired binary present on WSL PATH: $b -> $hit" >&2
     exit 1

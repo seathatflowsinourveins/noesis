@@ -28,6 +28,11 @@ env:
 jobs:
   change-scope:
     name: Detect PR Change Scope
+    # The queue proof must succeed before the required quality gate can accept this scope.
+    needs: [merge-group-lock-and-compose-proof]
+    if: >-
+      ${{ !cancelled() && (github.event_name != 'merge_group' ||
+          needs.merge-group-lock-and-compose-proof.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -455,6 +460,47 @@ jobs:
             caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 \
             caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
+      # Keep optional dependencies out of the five duration-tracked default shards.
+      - name: Credential-free workflow and governance contracts
+        shell: bash
+        run: |
+          uv run --frozen --isolated --group off-hot-path-llm python -m pytest -p no:xdist \
+            -q -rs --junitxml="$RUNNER_TEMP/llm.xml" \
+            tests/test_edgar_catalyst_workflow.py tests/test_item827_google_meter_and_jobs.py \
+            tests/test_item827_edgar_google_sdk.py tests/test_wave24_github_governance.py
+
+      - name: Read-only MCP 2 and GitHub review loopback contracts
+        shell: bash
+        env:
+          TIER0_DATA_ROOT: ${{ runner.temp }}/mcp-data
+          TIER0_STATE_ROOT: ${{ runner.temp }}/mcp-state
+        run: |
+          set -euo pipefail
+          # The native GitHub MCP fixture serves a synthetic GitHub API on loopback.
+          curl --fail --silent --show-error --location --proto '=https' \
+            https://github.com/github/github-mcp-server/releases/download/v2.3.0/github-mcp-server_Linux_x86_64.tar.gz \
+            -o "$RUNNER_TEMP/github-mcp-server.tar.gz"
+          echo "c420926e6a59bf29b18eb80c36f0f48fafb733c3c008bb1d487c294f4d3c6fd7  $RUNNER_TEMP/github-mcp-server.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/github-mcp-server.tar.gz" -C "$RUNNER_TEMP" github-mcp-server
+          export GITHUB_MCP_SERVER_BIN="$RUNNER_TEMP/github-mcp-server"
+          uv run --frozen --isolated --no-group research --group readonly-mcp python -m pytest \
+            -p no:xdist -q -rs --junitxml="$RUNNER_TEMP/mcp.xml" \
+            tests/test_mcp_server.py tests/test_github_review_mcp_controls.py
+
+      - name: Reject skipped or empty SDK contract reports
+        shell: bash
+        run: |
+          python3 -I - <<'PY'
+          import os
+          from pathlib import Path
+          from xml.etree import ElementTree
+
+          for suite in ("llm", "mcp"):
+              report = ElementTree.parse(Path(os.environ["RUNNER_TEMP"]) / f"{suite}.xml")
+              if not report.findall(".//testcase") or report.find(".//skipped") is not None:
+                  raise SystemExit(f"{suite} contracts missing or skipped")
+          PY
+
   docs-governance-pytest:
     name: Docs-Governance Pytest Fast Path
     needs: [change-scope]
@@ -668,6 +714,9 @@ jobs:
           fi
           echo "CI_GATE_OK=1 mode=full_suite changed=${CHANGED_COUNT}"
 
+  # protect-main requires this PR check and the aggregate quality gate. uv lock --check
+  # is a step here. Dependency Review (pull_request) and Live Surface Policy (base-anchored)
+  # (pull_request_target) remain separate advisory workflows without merge-group contexts.
   pr-lock-and-compose-proof:
     name: Lockfile No-Downgrade & Compose Config Proof
     if: github.event_name == 'pull_request'
@@ -675,7 +724,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-    steps:
+    steps: &lock-and-compose-steps
       - name: Harden runner (egress audit)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
@@ -703,15 +752,24 @@ jobs:
           enable-cache: true
           cache-dependency-glob: "uv.lock"
 
+      - name: Verify lockfile is current
+        run: uv lock --check
+
       - name: Sync locked dev environment
         run: uv sync --frozen --only-group dev --no-install-project --no-progress
 
-      - name: Verify uv.lock has zero package downgrades vs PR base
+      - name: Verify uv.lock has zero package downgrades vs event base
         shell: bash
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          MERGE_GROUP_BASE_SHA: ${{ github.event.merge_group.base_sha }}
         run: |
           set -euo pipefail
+          BASE_SHA="${BASE_SHA:-$MERGE_GROUP_BASE_SHA}"
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+            echo "::error::Missing or invalid lockfile base commit"
+            exit 1
+          fi
           rc=0
           out="$(uv run --no-sync python - "$BASE_SHA" 2>&1 <<'PYEOF'
           import json
@@ -791,6 +849,15 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
           printf '%s\n' "$out"
           exit "$rc"
+
+  merge-group-lock-and-compose-proof:
+    name: Merge Group Lockfile & Compose Config Proof
+    if: github.event_name == 'merge_group'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps: *lock-and-compose-steps
 
   upstream-drift-and-compose-audit:
     name: Upstream Drift, Watch Triggers & Compose Config Audit

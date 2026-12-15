@@ -59,8 +59,8 @@ jobs:
       - name: Scan scoped changes with gitleaks
         run: |
           $zip = Join-Path $env:RUNNER_TEMP 'gitleaks.zip'
-          Invoke-WebRequest -Uri 'https://github.com/gitleaks/gitleaks/releases/download/v8.28.0/gitleaks_8.28.0_windows_x64.zip' -OutFile $zip
-          if ((Get-FileHash $zip).Hash -ne 'da6458e8864af553807de1c46a7a8eac0880bd6b99ba56288e87e86a45af884f') { throw 'Digest mismatch' }
+          Invoke-WebRequest -Uri 'https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_windows_x64.zip' -OutFile $zip
+          if ((Get-FileHash $zip -Algorithm SHA256).Hash -ne 'd29144deff3a68aa93ced33dddf84b7fdc26070add4aa0f4513094c8332afc4e') { throw 'Digest mismatch' }
           $bin = Join-Path $env:RUNNER_TEMP 'scanner'
           Expand-Archive -LiteralPath $zip -DestinationPath $bin
           foreach ($path in 'scripts/windows_hardening','tests/windows_hardening','.github/workflows/windows-hardening-ps-ci.yml') {
