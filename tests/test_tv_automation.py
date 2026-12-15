@@ -7236,6 +7236,11 @@ def test_detect_local_mcp_parity_no_unmeasured_verified_pass_d2a02(
     if contradictory["edgartools"]["version"] != "not_installed":
         assert contradictory["edgartools"]["status"] == "FAILED"
 
+    explicit_pine_fail = tv_tickets._detect_local_mcp_parity(
+        {"ok": True, "status": "FAILED", "valid_count": 48, "invalid_count": 0}
+    )
+    assert explicit_pine_fail["pinescript_mcp"]["status"] == "FAILED"
+
     # 3. Real unmodified scripts/nautilus_mcp_server.py::run_smoke_check() payload promotes cleanly.
     live_smoke = nautilus_mcp_server.run_smoke_check()
     assert live_smoke["ok"] is True

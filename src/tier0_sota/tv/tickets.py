@@ -7610,14 +7610,14 @@ def _detect_local_mcp_parity(
             if pine_status_raw and pine_status_upper not in pass_status_tokens
             else "FAILED"
         )
+    elif pine_status_raw and pine_status_upper not in pass_status_tokens:
+        pine_status = pine_status_raw
     elif (
         pine_valid > 0
         and pine_invalid == 0
         and (pine_ok is True or pine_status_upper in pass_status_tokens)
     ):
         pine_status = "VERIFIED_PASS"
-    elif pine_status_raw and pine_status_upper not in pass_status_tokens:
-        pine_status = pine_status_raw
     elif pine_invalid > 0:
         pine_status = "FAILED"
     else:
