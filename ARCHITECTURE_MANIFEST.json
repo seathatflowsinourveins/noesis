@@ -1756,6 +1756,7 @@
     "tests/test_wave16_native_cli_and_review_parity.py",
     "tests/test_wave1a_early_alert_calibration_quarantine_daemon.py",
     "tests/test_wave22_tv_quote_integrity_and_scenarios.py",
+    "tests/test_wave23_paper_admission_churn_ttl.py",
     "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py",
     "tests/test_workstation_guard.py",
     "tests/test_xerj_ollama_config.py",

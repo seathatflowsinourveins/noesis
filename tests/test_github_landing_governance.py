@@ -4832,23 +4832,27 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "command": (
             "export TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 "
             "OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
-            "RAYON_NUM_THREADS=1; base=$TMPDIR/w22-p2fix-delta; env -u INSPECT_LOG_DIR "
+            "RAYON_NUM_THREADS=1; base=$TMPDIR/w23-pr1-delta; env -u INSPECT_LOG_DIR "
             "-u TIER0_MARKET_DATA_ROOT TIER0_DATA_ROOT=$base/data "
             "SOTA_DATA_ROOT=$base/data TIER0_STATE_ROOT=$base/state nice -n 19 "
             "$HOME/noesis/.venv/bin/python -m pytest -p no:xdist --basetemp=$base -p "
             "no:cacheprovider --junitxml=.github/test-durations-delta.xml "
             "tests/test_item1027_observer_feed_boundary.py "
             "tests/test_wave22_tv_quote_integrity_and_scenarios.py "
+            "tests/test_wave23_paper_admission_churn_ttl.py "
             "-q --tb=short && sed -i '' -E 's/ hostname=\"[^\"]*\"//' "
             ".github/test-durations-delta.xml"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T20:23:01Z",
+        "measured_at": "2026-12-15T20:53:06Z",
         "base_pair_count": 9705,
         "base_pairs_sha256": "1e3f7f14acedcf4540d539598ffaf800aa4db17541dd683f67ac9f23d4064621",
         "unchanged_pair_count": 9705,
         "added_node_ids": [
-            "tests/test_item1027_observer_feed_boundary.py::test_boundary_preserves_preset_bundle",
+            (
+                "tests/test_item1027_observer_feed_boundary.py::"
+                "test_boundary_preserves_preset_bundle"
+            ),
             (
                 "tests/test_item1027_observer_feed_boundary.py::"
                 "test_boundary_requires_a_completed_bars_request"
@@ -5050,15 +5054,94 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
                 "test_wave22_accepted_adrs_pins_and_risk_digest"
             ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_decisive_admission_requires_clear_structural_checks"
+                "[evidence0-65-LOW_VOLUME_CONVICTION]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_decisive_admission_requires_clear_structural_checks"
+                "[evidence1-80-NEGATIVE_PREWALL_EDGE]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_decisive_admission_requires_clear_structural_checks"
+                "[evidence2-95-WIDE_SPREAD]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_decisive_admission_requires_clear_structural_checks"
+                "[evidence3-65-None]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_decisive_admission_requires_clear_structural_checks"
+                "[evidence4-78-None]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_final_repeg_keeps_original_deadline_and_collar"
+                "[full-FILLED]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_final_repeg_keeps_original_deadline_and_collar"
+                "[none-TTL_CANCELED_UNFILLED]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_final_repeg_keeps_original_deadline_and_collar"
+                "[partial-TTL_CANCELED_PARTIAL]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_only_current_ny_session_reversal_can_waive_third_entry_cap"
+                "[short_close0-2-None]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_only_current_ny_session_reversal_can_waive_third_entry_cap"
+                "[short_close1-0-TREND_ALIGNED_LONG]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_only_current_ny_session_reversal_can_waive_third_entry_cap"
+                "[short_close2-0-TREND_ALIGNED_LONG_AUTO_REVERSE]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_only_current_ny_session_reversal_can_waive_third_entry_cap"
+                "[short_close3-2-None]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_only_current_ny_session_reversal_can_waive_third_entry_cap"
+                "[short_close4-1-None]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_only_current_ny_session_reversal_can_waive_third_entry_cap"
+                "[short_close5-1-TREND_ALIGNED_LONG_AUTO_REVERSE]"
+            ),
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_passive_steps_never_move_original_expiry"
+            ),
+            "tests/test_wave23_paper_admission_churn_ttl.py::test_risk_kernel_unchanged",
+            (
+                "tests/test_wave23_paper_admission_churn_ttl.py::"
+                "test_unchanged_final_price_does_not_waive_ttl"
+            ),
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "2fa476a1effceeea153a37a345fce6cfe5fa449b3b8628ac3b2ac8e70c35b5b7",
-        "delta_pairs_sha256": "197721e4d5ab5f812e5da00c88550b68c86eab5dc49dc32b551c9c7d2304a6a0",
+        "junit_xml_sha256": "5726c8308b2990ee43e7c856cf7a23cc7530ae8e64d5e087a0e9e552160333d2",
+        "delta_pairs_sha256": "bfdb82decd806b2ebaff345c1a1fb553a5df4e18f9b48e8f7147ff54b7280f29",
     },
-    "pair_count": 9749,
-    "pairs_sha256": "b6cbac3d1dcd221a9f3b5f7b38a4d512ceecdd1f9b0341b01fb0099f1b2e62d1",
-    "provenance_sha256": "40bc244ab1a6b9a1ab985905134aec26a418aac6899d6900dc9db807f0eec0b4",
+    "pair_count": 9766,
+    "pairs_sha256": "84373d88280b3998568474ee668f28531cbddd985a1a3ce179f6d3a2388cd856",
+    "provenance_sha256": "81230fdee82671826ac50467936053907c7fe10411ba2427c988d57ea4893938",
 }
 
 
