@@ -1706,9 +1706,14 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
         "mcp__alpaca-live__cancel_*",
         "mcp__alpaca-live__close_*",
         "mcp__alpaca-live__exercise_*",
-        "Bash(*python*/.claude/skills/*)",
+        "mcp__alpaca-live__do_not_exercise_*",
+        "mcp__alpaca-live__update_*",
+        "Bash(*python*.claude/skills/*)",
+        "Bash(*.claude/skills/*.py*)",
         "Bash(*skills/*/scripts/*)",
         "Bash(*uv run*.claude/skills/*)",
+        "PowerShell(*python*.claude/skills/*)",
+        "PowerShell(*.claude/skills/*.py*)",
     ):
         assert required_deny in deny_rules
         assert required_deny not in ask_rules

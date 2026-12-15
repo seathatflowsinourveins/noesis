@@ -7241,6 +7241,34 @@ def test_detect_local_mcp_parity_no_unmeasured_verified_pass_d2a02(
     )
     assert explicit_pine_fail["pinescript_mcp"]["status"] == "FAILED"
 
+    # Pine status string alone without ok=True cannot forge VERIFIED_PASS; malformed counts fail.
+    pine_no_ok = tv_tickets._detect_local_mcp_parity(
+        {"status": "VERIFIED_PASS", "valid_count": 48, "invalid_count": 0}
+    )
+    assert pine_no_ok["pinescript_mcp"]["status"] == "UNVERIFIED"
+    assert pine_no_ok["pinescript_mcp"]["valid_functions"] == 48
+    for bad_pine in (
+        {"ok": True, "valid_count": 48, "invalid_count": True},
+        {"ok": True, "valid_count": 48, "invalid_count": -1},
+        {"ok": True, "valid_count": 48.5, "invalid_count": 0},
+        {"ok": True, "valid_count": 48, "validated_functions_count": 12, "invalid_count": 0},
+    ):
+        bad_pine_res = tv_tickets._detect_local_mcp_parity(bad_pine)
+        assert bad_pine_res["pinescript_mcp"]["status"] == "FAILED", bad_pine
+
+    # Malformed or contradictory Nautilus smoke receipts MUST fail closed even when ok=True.
+    for bad_naut in (
+        {"ok": True, "tools_verified": -1, "tools_count": 12},
+        {"ok": True, "tools_verified": True, "tools_count": 12},
+        {"ok": True, "tools_count": 1.5},
+        {"ok": True, "tools_verified": 1, "tools_count": 0},
+        {"ok": True, "tools_count": 12, "tools": []},
+        {"ok": True, "tools_verified": 12, "passed_tools": 6},
+    ):
+        bad_naut_res = tv_tickets._detect_local_mcp_parity({}, nautilus_smoke=bad_naut)
+        assert bad_naut_res["nautilus_engine"]["status"] == "FAILED", bad_naut
+        assert bad_naut_res["nautilus_engine"]["tools_verified"] == 0, bad_naut
+
     # 3. Real unmodified scripts/nautilus_mcp_server.py::run_smoke_check() payload promotes cleanly.
     live_smoke = nautilus_mcp_server.run_smoke_check()
     assert live_smoke["ok"] is True
