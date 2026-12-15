@@ -615,10 +615,76 @@ def test_scanner_scan_emits_and_embeds_grand_market_ranking(
     assert gmr["summary"]["primary_focus_symbol"] == "NVDA"
     assert json.loads(grand_file.read_text(encoding="utf-8")) == gmr
 
-    # Consume the scan as written: neither the rank nor its macro evidence is patched in.
-    rows = paper_farm._paper_scanner_rows(doc, {})
-    assert rows["NVDA"]["grand_rank"] == 1
-    assert rows["NVDA"]["crash_detected"] is False
+    # Wave 2 shared ranking gate: synthetic now_utc produces host_clock_read=False -> fails closed!
+    rows_unverified = paper_farm._paper_scanner_rows(doc, {})
+    assert rows_unverified["NVDA"]["grand_rank"] == 1
+    assert rows_unverified["NVDA"]["crash_detected"] is False
+    assert rows_unverified["NVDA"]["shared_ranking_gate_source_available"] is False
+    assert (
+        rows_unverified["NVDA"]["shared_ranking_gate_source_reason"]
+        == "UNAVAILABLE_CLOCK_UNVERIFIED"
+    )
+    assert rows_unverified["NVDA"]["extreme_mover_eligible"] is False
+
+    # With OS-independent verified same-timebase clock evidence, paper routing admits NVDA.
+    from tier0_sota.live import ranking_contract as rc_mod
+
+    live_dt = datetime.now(UTC) - timedelta(seconds=10)
+    obs_dt = live_dt + timedelta(seconds=2)
+    live_gen = live_dt.isoformat()
+    boot_id = "00000000-0000-4000-8000-000000000001"
+    timebase = f"linux-boottime:{boot_id}"
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    ld, od = live_dt - epoch, obs_dt - epoch
+    live_wall_ns = ((ld.days * 86_400 + ld.seconds) * 1_000_000 + ld.microseconds) * 1_000
+    obs_wall_ns = ((od.days * 86_400 + od.seconds) * 1_000_000 + od.microseconds) * 1_000
+    verified_clock = {
+        "generated_at_utc": live_gen,
+        "scan_code_digest": gmr["scan_code_digest"],
+        "wall_utc": live_gen,
+        "wall_ns": live_wall_ns,
+        "boot_id": boot_id,
+        "boottime_ns": 10_000_000_000,
+        "monotonic_ns": 10_000_000_000,
+        "clock_resolution_us": 1,
+        "timebase_id": timebase,
+        "relative_error_bound_us": None,
+        "bound_provenance": None,
+        "bound_measured_at_utc": None,
+        "bound_valid_for_seconds": None,
+        "bound_expires_at_utc": None,
+        "host_clock_read": True,
+    }
+    det_obs = {
+        "observer_id": "test_grand_market_ranking_observer",
+        "wall_utc": obs_dt.isoformat(),
+        "wall_ns": obs_wall_ns,
+        "boot_id": boot_id,
+        "boottime_ns": 12_000_000_000,
+        "monotonic_ns": 12_000_000_000,
+        "clock_resolution_us": 1,
+        "timebase_id": timebase,
+        "relative_error_bound_us": None,
+        "bound_provenance": None,
+        "bound_measured_at_utc": None,
+        "bound_valid_for_seconds": None,
+        "bound_expires_at_utc": None,
+        "host_clock_read": True,
+    }
+    monkeypatch.setattr(rc_mod, "capture_observer_clock_evidence", lambda **_k: det_obs)
+    doc_verified = {
+        **doc,
+        "generated_at_utc": live_gen,
+        "scan_clock_evidence": verified_clock,
+        "grand_market_ranking": {
+            **gmr,
+            "generated_at_utc": live_gen,
+            "scan_clock_evidence": verified_clock,
+        },
+    }
+    rows = paper_farm._paper_scanner_rows(doc_verified, {})
+    assert rows["NVDA"]["shared_ranking_gate_source_available"] is True
+    assert rows["NVDA"]["extreme_mover_eligible"] is True
     clients = {
         acct: FaultInjectingAlpacaSim(start=now_utc) for acct in paper_farm.ALPACA_LANE_PROFILES
     }

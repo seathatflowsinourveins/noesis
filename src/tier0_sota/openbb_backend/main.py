@@ -22,12 +22,14 @@ import json
 import math
 import os
 import re
+import secrets
 import socket
+import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
@@ -37,7 +39,7 @@ try:
 except ImportError:
     duckdb = None  # type: ignore[assignment]
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
 
@@ -306,6 +308,132 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "endpoint": "tier0/finos-live-movers",
         "data": {"streamEndpoint": "/ws/finos_live_movers"},
         "gridData": {"w": 40, "h": 14},
+    },
+    "tier0_finos_live_after_alert_rank": {
+        "name": "After-Alert Performance & Live Symbol Ranking (aggrid-livegrid)",
+        "description": "Live keyed leaderboard over Valkey pub/sub (tier0:live:after_alert_rank) joining shared-gate live rank, open-alert MTM bps, and DuckLake 1.1 mature scorecard.",  # noqa: E501
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-livegrid",
+        "endpoint": "tier0/finos-live-after-alert-rank",
+        "data": {"streamEndpoint": "/ws/finos_live_after_alert_rank"},
+        "gridData": {"w": 40, "h": 14},
+    },
+    "tier0_629b_tv_paper_order_entry": {
+        "name": "ADR-0038 629B Governed Paper Order Entry (Native type=form)",
+        "description": "Read-only GET staged presets -> POST PREVIEW (0 broker calls) -> explicit human type=form confirm calling submit_confirmed_tv_preset_paper. NEVER POST+runButton.",  # noqa: E501
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-table",
+        "endpoint": "tier0/629b-paper-order/staged",
+        "refetchInterval": 15000,
+        "params": [
+            {
+                "paramName": "preview_paper_order_form",
+                "label": "Step 1: Preview Staged Paper Order (0 Broker Calls)",
+                "description": "Computes Rule-612 stop via immutable risk.py and mints a single-preset preview_token.",  # noqa: E501
+                "type": "form",
+                "endpoint": "tier0/629b-paper-order/preview",
+                "method": "POST",
+                "inputParams": [
+                    {
+                        "paramName": "alert_id",
+                        "label": "Staged Alert ID",
+                        "type": "text",
+                        "value": "",
+                    },
+                    {
+                        "paramName": "qty",
+                        "label": "Paper Share Qty (>= 1)",
+                        "type": "number",
+                        "value": 1,
+                    },
+                    {
+                        "paramName": "target_account",
+                        "label": "Alpaca Paper Lane",
+                        "type": "text",
+                        "value": "ALPACA_PA1",
+                        "options": [
+                            {"label": "ALPACA_PA1", "value": "ALPACA_PA1"},
+                            {"label": "ALPACA_PA2", "value": "ALPACA_PA2"},
+                            {"label": "ALPACA_PA3", "value": "ALPACA_PA3"},
+                        ],
+                    },
+                    {
+                        "paramName": "dry_run",
+                        "label": "Dry-Run Verification Only",
+                        "type": "boolean",
+                        "value": True,
+                    },
+                    {
+                        "paramName": "submit_preview",
+                        "label": "Preview Paper Order (0 Broker Calls)",
+                        "type": "button",
+                    },
+                ],
+            },
+            {
+                "paramName": "confirm_paper_order_form",
+                "label": "Step 2: Submit Confirmed Paper Preset (Human Gate)",
+                "description": "Requires valid preview_token from Step 1 and explicit CONFIRM PAPER ORDER phrase. LIVE_EXECUTION_ENABLED=false enforced.",  # noqa: E501
+                "type": "form",
+                "endpoint": "tier0/629b-paper-order/submit",
+                "method": "POST",
+                "inputParams": [
+                    {
+                        "paramName": "alert_id",
+                        "label": "Staged Alert ID",
+                        "type": "text",
+                        "value": "",
+                    },
+                    {
+                        "paramName": "qty",
+                        "label": "Paper Share Qty (>= 1)",
+                        "type": "number",
+                        "value": 1,
+                    },
+                    {
+                        "paramName": "target_account",
+                        "label": "Alpaca Paper Lane",
+                        "type": "text",
+                        "value": "ALPACA_PA1",
+                        "options": [
+                            {"label": "ALPACA_PA1", "value": "ALPACA_PA1"},
+                            {"label": "ALPACA_PA2", "value": "ALPACA_PA2"},
+                            {"label": "ALPACA_PA3", "value": "ALPACA_PA3"},
+                        ],
+                    },
+                    {
+                        "paramName": "preview_token",
+                        "label": "Preview Token (from Step 1)",
+                        "type": "text",
+                        "value": "",
+                    },
+                    {
+                        "paramName": "confirm_paper_only",
+                        "label": "Confirm PAPER-ONLY execution (LIVE_EXECUTION_ENABLED=false)",
+                        "type": "boolean",
+                        "value": False,
+                    },
+                    {
+                        "paramName": "human_confirm_phrase",
+                        "label": "Type CONFIRM PAPER ORDER",
+                        "type": "text",
+                        "value": "",
+                    },
+                    {
+                        "paramName": "dry_run",
+                        "label": "Dry-Run Verification Only",
+                        "type": "boolean",
+                        "value": True,
+                    },
+                    {
+                        "paramName": "submit_confirm",
+                        "label": "Submit Confirmed Paper Preset",
+                        "type": "button",
+                    },
+                ],
+            },
+        ],
+        "gridData": {"w": 40, "h": 13},
     },
     "tier0_paper_farm_status": {
         "name": "4-Account Paper Farm & Stage-5 Firewall",
@@ -7869,6 +7997,811 @@ async def ws_finos_live_tier1(websocket: WebSocket) -> None:
         ),
         sanitize_tier1=True,
     )
+
+
+_FINOS_AFTER_ALERT_RANK_COLS: list[dict[str, Any]] = [
+    {"field": "symbol", "headerName": "Symbol", "pinned": "left", "width": 100},
+    {"field": "side", "headerName": "Side", "width": 85},
+    {"field": "grand_rank", "headerName": "Rank", "width": 80},
+    {"field": "grand_rank_score", "headerName": "Grand Score", "width": 115},
+    {"field": "xs_pct_rank_1m", "headerName": "XS Pct 1m", "width": 105},
+    {"field": "xs_rank_jump_3m", "headerName": "XS Jump 3m", "width": 110},
+    {"field": "h128_advisory_band", "headerName": "H128 Band", "width": 150},
+    {"field": "mtf_alignment_ratio", "headerName": "MTF 5/5", "width": 95},
+    {"field": "det_pregate_verdict", "headerName": "DetPreGate", "width": 165},
+    {"field": "vpin", "headerName": "VPIN", "width": 90},
+    {"field": "shared_gate_eligible", "headerName": "Gate Elig", "width": 100},
+    {"field": "shared_gate_disarmed", "headerName": "Disarmed", "width": 95},
+    {"field": "open_alert_mtm_bps", "headerName": "Open MTM bps", "width": 125},
+    {"field": "mature_alert_count", "headerName": "Mature N", "width": 95},
+    {"field": "mfe_bps", "headerName": "MFE bps", "width": 105},
+    {"field": "mae_bps", "headerName": "MAE bps", "width": 105},
+    {"field": "net_expectancy_bps", "headerName": "Net Exp bps", "width": 120},
+    {"field": "profit_factor", "headerName": "PF", "width": 85},
+    {"field": "rule612_survival", "headerName": "R612 Surv", "width": 105},
+    {"field": "tca_shortfall_bps", "headerName": "TCA bps", "width": 100},
+    {"field": "compounding_verdict", "headerName": "Verdict", "width": 135},
+    {"field": "calibration_pin", "headerName": "Cal Pin", "width": 140},
+    {"field": "watched_alert_identity", "headerName": "Watched ID", "width": 200},
+    {"field": "ducklake_snapshot_version", "headerName": "DL Ver", "width": 85},
+]
+
+_FINOS_629B_CONFIRM_PHRASE = "CONFIRM PAPER ORDER"
+_FINOS_629B_PREVIEW_TTL_SECONDS = 120
+_FINOS_629B_LOCK = threading.Lock()
+_FINOS_629B_PREVIEW_CACHE: dict[str, dict[str, Any]] = {}
+_FINOS_629B_CONSUMED_EXPIRY: dict[str, datetime] = {}
+_FINOS_629B_LATEST_PREVIEW_BY_ALERT: dict[str, str] = {}
+_FINOS_629B_SUBMIT_RECEIPTS: dict[str, dict[str, Any]] = {}
+
+
+def _prune_629b_preview_cache_locked(now: datetime) -> None:
+    """Evict expired active previews and expired consumed token digests (bounded retention)."""
+    expired_tokens = [
+        tok
+        for tok, rec in _FINOS_629B_PREVIEW_CACHE.items()
+        if rec.get("consumed") is True or datetime.fromisoformat(rec["expires_at_utc"]) <= now
+    ]
+    for tok in expired_tokens:
+        _FINOS_629B_PREVIEW_CACHE.pop(tok, None)
+    stale_alerts = [
+        aid
+        for aid, tok in _FINOS_629B_LATEST_PREVIEW_BY_ALERT.items()
+        if tok not in _FINOS_629B_PREVIEW_CACHE
+    ]
+    for aid in stale_alerts:
+        _FINOS_629B_LATEST_PREVIEW_BY_ALERT.pop(aid, None)
+    expired_consumed = [dig for dig, exp in _FINOS_629B_CONSUMED_EXPIRY.items() if exp <= now]
+    for dig in expired_consumed:
+        _FINOS_629B_CONSUMED_EXPIRY.pop(dig, None)
+
+
+def _inspect_json_mapping_file(path: Path) -> tuple[bool, bool, dict[str, Any] | None]:
+    """Return (exists, is_valid_nonempty_dict, payload) without conflating missing vs malformed."""
+    exists = path.exists() or path.is_symlink()
+    if not exists:
+        return False, False, None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return True, False, None
+    if isinstance(loaded, dict) and bool(loaded):
+        return True, True, loaded
+    return True, False, None
+
+
+def _resolve_watched_sqlite_path() -> Path:
+    """Prefer PR #374 private OpenBB display_store path; fallback to MANIFEST_DIR."""
+    primary = display_store.DISPLAY_ROOT / display_store.DATABASE
+    if primary.is_file():
+        return primary
+    return MANIFEST_DIR / display_store.DATABASE
+
+
+def _resolve_alert_ledger_sqlite_path() -> Path:
+    """Resolve the daemon's SQLite alert/outcome ledger path (env override or MANIFEST_DIR)."""
+    env_p = os.environ.get("TIER0_WSL_ALERT_LEDGER_DB", "").strip()
+    if env_p:
+        return Path(env_p)
+    return MANIFEST_DIR / "wsl_24x5_alert_ledger.sqlite3"
+
+
+def _build_live_after_alert_rank_rows(
+    *, source: str = "rest_snapshot", channel: str = "tier0:live:after_alert_rank"
+) -> list[dict[str, Any]]:
+    """Build live keyed leaderboard rows enforcing evaluate_shared_ranking_gate fail-closed."""
+    from tier0_sota.live.after_alert_manifest import (
+        AFTER_ALERT_LIVE_RANK_SCHEMA,
+        AFTER_ALERT_MANIFEST_FILENAME,
+        _inspect_watched_identity,
+        _parse_strict_utc_iso,
+        _validate_doc_temporal_bounds,
+        build_after_alert_performance_live_rank_manifest,
+        evaluate_shared_ranking_gate_unified,
+        load_mature_outcomes_from_alert_ledger,
+        load_watched_sqlite_alerts,
+        parse_canonical_scan_id,
+        parse_shared_ranking_gate_result,
+    )
+    from tier0_sota.live.ranking_contract import (
+        capture_observer_clock_evidence,
+    )
+    from tier0_sota.live.sip_outcome_grader import assert_sip_timestamp_allowed
+
+    manifest_doc = _load_json(MANIFEST_DIR / AFTER_ALERT_MANIFEST_FILENAME, {})
+    standalone_exists, has_standalone, standalone_ranking_doc = _inspect_json_mapping_file(
+        MANIFEST_DIR / "grand_market_ranking_manifest.json"
+    )
+    # P1-1: Malformed/truncated/null/[]/{}/bad-UTF8 standalone file MUST fail closed, never ignored.
+    standalone_malformed = standalone_exists and not has_standalone
+    movers_exists, has_movers, movers_doc = _inspect_json_mapping_file(
+        MANIFEST_DIR / "live_whole_market_movers_manifest.json"
+    )
+    movers_malformed = movers_exists and not has_movers
+    embedded_ranking = (
+        movers_doc.get("grand_market_ranking")
+        if has_movers
+        and movers_doc is not None
+        and isinstance(movers_doc.get("grand_market_ranking"), dict)
+        else None
+    )
+    has_embedded = isinstance(embedded_ranking, dict) and bool(embedded_ranking)
+    ranking_doc: dict[str, Any] = (
+        embedded_ranking
+        if has_embedded and embedded_ranking is not None
+        else (
+            standalone_ranking_doc if has_standalone and standalone_ranking_doc is not None else {}
+        )
+    )
+    standalone_arg: dict[str, Any] | None = (
+        standalone_ranking_doc
+        if (has_embedded and has_standalone and standalone_ranking_doc is not None)
+        else None
+    )
+    has_ranking = has_embedded or has_standalone
+    disk_file_invalid = standalone_malformed or movers_malformed
+
+    # R24: Capture observer clock FIRST, then validate with allow_occurrence_context=False
+    # alongside all live docs BEFORE gate evaluation OR cached leaderboard reuse.
+    obs_clock = (
+        capture_observer_clock_evidence()
+        if has_ranking and isinstance(ranking_doc.get("scan_clock_evidence"), dict)
+        else None
+    )
+    now_live = datetime.now(UTC)
+    obs_clock_temporally_ok = True
+    if obs_clock is not None:
+        if not isinstance(obs_clock, dict) or (
+            obs_clock.get("wall_utc") is None and obs_clock.get("captured_at_utc") is None
+        ):
+            obs_clock_temporally_ok = False
+        else:
+            obs_clock_temporally_ok = _validate_doc_temporal_bounds(
+                obs_clock,
+                mode="prospective_paper",
+                as_of_utc=now_live,
+                allow_occurrence_context=False,
+            )
+
+    # R9 #2 + R24: Apply document-level, row-level, & observer-clock temporal causality validation
+    # before evaluating the live gate or reusing ANY cached leaderboard data.
+    live_docs_temporally_ok = (
+        obs_clock_temporally_ok
+        and _validate_doc_temporal_bounds(
+            ranking_doc if has_ranking else None,
+            mode="prospective_paper",
+            as_of_utc=now_live,
+        )
+        and _validate_doc_temporal_bounds(
+            movers_doc if has_movers else None,
+            mode="prospective_paper",
+            as_of_utc=now_live,
+        )
+        and _validate_doc_temporal_bounds(
+            standalone_arg,
+            mode="prospective_paper",
+            as_of_utc=now_live,
+        )
+    )
+
+    # Enforce evaluate_shared_ranking_gate comparing embedded vs standalone scans.
+    live_view: dict[str, Any] | None = None
+    if has_ranking and live_docs_temporally_ok:
+        raw_cal = ranking_doc.get("calibration_pin")
+        cal_pin_arg = raw_cal if isinstance(raw_cal, dict) else None
+        raw_gate = evaluate_shared_ranking_gate_unified(
+            ranking_doc=ranking_doc,
+            movers_doc=movers_doc if has_movers else None,
+            standalone_ranking_doc=standalone_arg,
+            observed_clock=obs_clock,
+            calibration_pin=cal_pin_arg,
+        )
+        live_view = parse_shared_ranking_gate_result(raw_gate)
+
+    # P2-3 + R8 #6 + R9 #2/#4: Strictly validate cached manifest mode, strict RFC3339 timestamps
+    # (no +00:60 / OverflowError), UNCONDITIONAL <=180s freshness, row-level temporal validity,
+    # and complete matching live scan identity (scan_id + digest + ranking_generated_at_utc).
+    cached_manifest_valid = False
+    if (
+        live_docs_temporally_ok
+        and isinstance(manifest_doc, dict)
+        and manifest_doc.get("schema_version") == AFTER_ALERT_LIVE_RANK_SCHEMA
+        and isinstance(manifest_doc.get("rows"), list)
+        and manifest_doc.get("mode") == "prospective_paper"
+    ):
+        cached_gen_dt = _parse_strict_utc_iso(manifest_doc.get("generated_at_utc"))
+        if cached_gen_dt is not None:
+            try:
+                assert_sip_timestamp_allowed(
+                    cached_gen_dt, mode="prospective_paper", context="cached_leaderboard_manifest"
+                )
+                cached_temporal_ok = (
+                    cached_gen_dt <= now_live
+                    and (now_live - cached_gen_dt) <= timedelta(seconds=180)
+                    and _validate_doc_temporal_bounds(
+                        manifest_doc,
+                        mode="prospective_paper",
+                        as_of_utc=cached_gen_dt,
+                        allow_occurrence_context=False,
+                    )
+                )
+            except ValueError:
+                cached_temporal_ok = False
+        else:
+            cached_temporal_ok = False
+
+        if cached_temporal_ok and cached_gen_dt is not None:
+            from tier0_sota.live.ranking_contract import is_valid_sha256_hex
+
+            identity_ok = True
+            cached_scan_id = manifest_doc.get("scan_id")
+            cached_digest = manifest_doc.get("ranking_scan_code_digest")
+            raw_cached_rank_gen = manifest_doc.get("ranking_generated_at_utc")
+            cached_rank_gen_dt: datetime | None = None
+
+            # R10 #5 + R11 #3/#4: Strictly validate zero-offset UTC timestamps, canonical
+            # "<64-hex>@<utc>" scan_id format, and generation ordering independently of live files.
+            if raw_cached_rank_gen is not None:
+                cached_rank_gen_dt = _parse_strict_utc_iso(raw_cached_rank_gen)
+                if cached_rank_gen_dt is None or cached_rank_gen_dt > cached_gen_dt:
+                    identity_ok = False
+                else:
+                    try:
+                        assert_sip_timestamp_allowed(
+                            cached_rank_gen_dt,
+                            mode="prospective_paper",
+                            context="cached_leaderboard_ranking_generated_at",
+                        )
+                    except ValueError:
+                        identity_ok = False
+            if cached_digest is not None and not is_valid_sha256_hex(cached_digest):
+                identity_ok = False
+
+            if cached_scan_id is not None:
+                parsed_sid = parse_canonical_scan_id(
+                    cached_scan_id,
+                    mode="prospective_paper",
+                    as_of_utc=cached_gen_dt,
+                    context="cached_leaderboard_scan_id",
+                )
+                if parsed_sid is None:
+                    identity_ok = False
+                else:
+                    sid_digest, sid_dt = parsed_sid
+                    if cached_digest is not None and sid_digest != cached_digest:
+                        identity_ok = False
+                    if cached_rank_gen_dt is not None and sid_dt != cached_rank_gen_dt:
+                        identity_ok = False
+
+            # R12 #6 + R13 #7 + R16 #4: Validate every cached row scan_id AND watched_alert_identity
+            # (with effective scan_id) before accepting cached rows.
+            if identity_ok:
+                for raw_row in manifest_doc["rows"]:
+                    if not isinstance(raw_row, dict):
+                        continue
+                    row_sid = raw_row.get("scan_id")
+                    if row_sid is not None and (
+                        parse_canonical_scan_id(
+                            row_sid,
+                            mode="prospective_paper",
+                            as_of_utc=cached_gen_dt,
+                            context="cached_leaderboard_row_scan_id",
+                        )
+                        is None
+                    ):
+                        identity_ok = False
+                        break
+                    w_ident = raw_row.get("watched_alert_identity")
+                    if w_ident is not None:
+                        if not isinstance(w_ident, str) or not w_ident.strip():
+                            identity_ok = False
+                            break
+                        w_ok, eff_w_sid = _inspect_watched_identity(
+                            identity=w_ident,
+                            symbol=str(raw_row.get("symbol") or ""),
+                            feed=str(raw_row.get("feed") or ""),
+                            pool=str(raw_row.get("pool") or ""),
+                            stage=(
+                                str(raw_row.get("stage"))
+                                if raw_row.get("stage") is not None
+                                else None
+                            ),
+                            scan_id=row_sid if isinstance(row_sid, str) else None,
+                        )
+                        if not w_ok or (
+                            eff_w_sid is not None
+                            and parse_canonical_scan_id(
+                                eff_w_sid,
+                                mode="prospective_paper",
+                                as_of_utc=cached_gen_dt,
+                                context="cached_leaderboard_watched_scan_id",
+                            )
+                            is None
+                        ):
+                            identity_ok = False
+                            break
+
+            if identity_ok and has_ranking:
+                live_scan_id = live_view["scan_id"] if live_view is not None else None
+                live_digest = ranking_doc.get("scan_code_digest")
+                live_rank_gen_dt = _parse_strict_utc_iso(ranking_doc.get("generated_at_utc"))
+                # Require COMPLETE matching identity on ranked cache reuse.
+                if (
+                    not live_scan_id
+                    or cached_scan_id != live_scan_id
+                    or not isinstance(live_digest, str)
+                    or not live_digest.strip()
+                    or cached_digest != live_digest
+                    or live_rank_gen_dt is None
+                    or cached_rank_gen_dt is None
+                    or cached_rank_gen_dt != live_rank_gen_dt
+                    or cached_gen_dt < live_rank_gen_dt
+                ):
+                    identity_ok = False
+            cached_manifest_valid = identity_ok
+
+    if cached_manifest_valid:
+        dl_ver = manifest_doc.get("ducklake_snapshot_version")
+        live_available = (
+            bool(live_view["source_available"]) and not disk_file_invalid
+            if live_view is not None
+            else False
+        )
+        live_disarmed: set[str] = (
+            set(live_view["disarmed_symbols"]) if live_view is not None else set()
+        )
+        live_rows_map: dict[str, Any] = (
+            dict(live_view["rows_by_sym"]) if live_view is not None else {}
+        )
+
+        out: list[dict[str, Any]] = []
+        for raw in manifest_doc["rows"]:
+            if not isinstance(raw, dict):
+                continue
+            row = dict(raw)
+            sym = str(row.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+            if live_view is not None and not disk_file_invalid:
+                g_row = live_rows_map.get(sym)
+                is_disarmed = sym in live_disarmed or (
+                    isinstance(g_row, dict) and bool(g_row.get("disarmed"))
+                )
+                is_eligible = (
+                    live_available
+                    and isinstance(g_row, dict)
+                    and bool(g_row.get("eligible"))
+                    and not is_disarmed
+                )
+                raw_auth = (
+                    g_row.get("entry_authorized_by_side") if isinstance(g_row, dict) else None
+                )
+                auth_map = raw_auth if isinstance(raw_auth, dict) else {}
+                row["shared_gate_disarmed"] = is_disarmed
+                row["shared_gate_eligible"] = is_eligible
+                row["shared_gate_entry_authorized_long"] = (
+                    live_available and bool(auth_map.get("LONG", False)) and not is_disarmed
+                )
+                row["shared_gate_entry_authorized_short"] = (
+                    live_available and bool(auth_map.get("SHORT", False)) and not is_disarmed
+                )
+                if is_disarmed:
+                    row["compounding_verdict"] = "QUARANTINE"
+            else:
+                # Fail-closed: malformed standalone/movers OR missing live gate clears eligibility.
+                row["shared_gate_eligible"] = False
+                row["shared_gate_entry_authorized_long"] = False
+                row["shared_gate_entry_authorized_short"] = False
+            row["ducklake_snapshot_version"] = dl_ver
+            row["stream_source"] = source
+            row["stream_channel"] = channel
+            out.append(row)
+        return out
+
+    watched_alerts = load_watched_sqlite_alerts(_resolve_watched_sqlite_path())
+    mature_outcomes = load_mature_outcomes_from_alert_ledger(
+        _resolve_alert_ledger_sqlite_path(),
+        mode="prospective_paper",
+        as_of_utc=now_live,
+    )
+    if not has_ranking and not watched_alerts and not mature_outcomes:
+        return []
+
+    built = build_after_alert_performance_live_rank_manifest(
+        ranking_doc=ranking_doc if has_ranking else {},
+        movers_doc=movers_doc if has_movers else None,
+        standalone_ranking_doc=standalone_arg,
+        mature_outcomes=mature_outcomes,
+        watched_alerts=watched_alerts,
+        observed_clock=obs_clock,
+        now_utc=now_live,
+    )
+    dumped = built.model_dump(mode="json")
+    rows_out: list[dict[str, Any]] = []
+    for item in dumped.get("rows") or []:
+        row = dict(item)
+        if disk_file_invalid or not live_docs_temporally_ok:
+            # P1-1: Malformed standalone or movers JSON on disk forces fail-closed eligibility.
+            row["shared_gate_eligible"] = False
+            row["shared_gate_entry_authorized_long"] = False
+            row["shared_gate_entry_authorized_short"] = False
+        row["ducklake_snapshot_version"] = dumped.get("ducklake_snapshot_version")
+        row["stream_source"] = source
+        row["stream_channel"] = channel
+        rows_out.append(row)
+    return rows_out
+
+
+@app.get("/tier0/finos-live-after-alert-rank")
+def finos_live_after_alert_rank() -> dict[str, Any]:
+    """FINOS ag-grid@2.3.0 aggrid-livegrid snapshot for after-alert performance & live rank."""
+    rows = _build_live_after_alert_rank_rows(
+        source="rest_snapshot", channel="tier0:live:after_alert_rank"
+    )
+    return {
+        "columnDefs": _FINOS_AFTER_ALERT_RANK_COLS,
+        "rowData": _with_finos_id(rows, "symbol"),
+        "gridOptions": {},
+    }
+
+
+@app.websocket("/ws/finos_live_after_alert_rank")
+async def ws_finos_live_after_alert_rank(websocket: WebSocket) -> None:
+    """FINOS ag-grid@2.3.0 WebSocket ({op: snapshot|upsert|remove}) over Valkey pub/sub."""
+    from tier0_sota.live.after_alert_manifest import (
+        AFTER_ALERT_MANIFEST_FILENAME,
+        VALKEY_AFTER_ALERT_RANK_CHANNEL,
+    )
+
+    watch_paths: tuple[Path, ...] = (
+        MANIFEST_DIR / AFTER_ALERT_MANIFEST_FILENAME,
+        MANIFEST_DIR / "grand_market_ranking_manifest.json",
+        MANIFEST_DIR / "live_whole_market_movers_manifest.json",
+        _resolve_watched_sqlite_path(),
+        _resolve_alert_ledger_sqlite_path(),
+    )
+    await _stream_finos_aggrid_ws(
+        websocket,
+        channel=VALKEY_AFTER_ALERT_RANK_CHANNEL,
+        row_id_col="symbol",
+        watch_paths=watch_paths,
+        initial_fn=lambda: _build_live_after_alert_rank_rows(
+            source="initial_snapshot", channel=VALKEY_AFTER_ALERT_RANK_CHANNEL
+        ),
+        delta_fn=lambda: _build_live_after_alert_rank_rows(
+            source="manifest_mtime_delta", channel=VALKEY_AFTER_ALERT_RANK_CHANNEL
+        ),
+    )
+
+
+def _find_staged_629b_preset(alert_id: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Delegate strictly to execution._load_staged_tv_preset so preview == submit SSOT."""
+    from tier0_sota.live.execution import _load_staged_tv_preset
+
+    clean_id = alert_id.strip()
+    if not clean_id:
+        return None, None
+    try:
+        preset, path = _load_staged_tv_preset(MANIFEST_DIR, clean_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError:
+        return None, None
+    return preset, path.name
+
+
+def _preset_payload_sha256(preset: dict[str, Any]) -> str:
+    canonical = json.dumps(dict(preset), sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _parse_629b_positive_int_qty(raw_qty: Any) -> int:
+    """Strictly parse positive integer share quantity (rejects bools and fractional numbers)."""
+    if isinstance(raw_qty, bool):
+        raise HTTPException(status_code=400, detail="qty must be a positive integer")
+    if isinstance(raw_qty, int):
+        qty = raw_qty
+    elif isinstance(raw_qty, str) and re.fullmatch(r"[0-9]+", raw_qty.strip()):
+        qty = int(raw_qty.strip())
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="qty must be an exact positive integer (fractional quantities rejected)",
+        )
+    if qty < 1:
+        raise HTTPException(status_code=400, detail="qty must be >= 1")
+    return qty
+
+
+def _assert_629b_paper_only_account(target_account: str) -> str:
+    from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES
+
+    if os.environ.get("LIVE_EXECUTION_ENABLED", "").strip().lower() == "true":
+        raise HTTPException(
+            status_code=403,
+            detail="Refused 629B order action while LIVE_EXECUTION_ENABLED=true",
+        )
+    acct = target_account.strip().upper()
+    if acct not in ALPACA_LANE_PROFILES:
+        allowed = ", ".join(sorted(ALPACA_LANE_PROFILES))
+        raise HTTPException(
+            status_code=403,
+            detail=f"Refused non-paper target_account={target_account!r}; allowed: {allowed}",
+        )
+    return acct
+
+
+@app.get("/tier0/629b-paper-order/staged")
+def finos_629b_staged_presets() -> list[dict[str, Any]]:
+    """Read-only GET listing staged paper presets plus active 629B preview/submit state."""
+    base_rows = tv_staged_presets()
+    now = datetime.now(UTC)
+    enriched: list[dict[str, Any]] = []
+    with _FINOS_629B_LOCK:
+        _prune_629b_preview_cache_locked(now)
+        for row in base_rows:
+            item = dict(row)
+            aid = str(item.get("alert_id") or "").strip()
+            latest_tok = _FINOS_629B_LATEST_PREVIEW_BY_ALERT.get(aid.lower())
+            preview = _FINOS_629B_PREVIEW_CACHE.get(latest_tok) if latest_tok else None
+            active_preview = (
+                preview
+                if preview is not None
+                and not preview.get("consumed", False)
+                and datetime.fromisoformat(preview["expires_at_utc"]) > now
+                else None
+            )
+            receipt = _FINOS_629B_SUBMIT_RECEIPTS.get(aid.lower())
+            # P2-4: Never disclose active single-use preview_token via read-only staged GET!
+            item["preview_active"] = active_preview is not None
+            item["preview_expires_at_utc"] = (
+                active_preview["expires_at_utc"] if active_preview else None
+            )
+            item["preview_rule612_stop"] = (
+                active_preview["rule612_stop_price"] if active_preview else None
+            )
+            item["preview_target_account"] = (
+                active_preview["target_account"] if active_preview else ""
+            )
+            item["preview_dry_run"] = active_preview["dry_run"] if active_preview else None
+            item["submit_status"] = (
+                str(receipt.get("status") or "SUBMITTED")
+                if receipt
+                else ("PREVIEWED" if active_preview else "STAGED_AWAITING_PREVIEW")
+            )
+            item["paper_only"] = True
+            item["live_execution_enabled"] = False
+            enriched.append(item)
+    return enriched
+
+
+@app.post("/tier0/629b-paper-order/preview")
+def finos_629b_preview_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
+    """Step 1 (ADR-0038 629B): Read-only POST preview (0 broker calls) issuing single-use token."""
+    from tier0_sota import risk as _risk
+    from tier0_sota.live.ranking_contract import RISK_KERNEL_SHA256
+    from tier0_sota.tv.bridge import refuse_live_endpoints
+
+    alert_id = str(payload.get("alert_id") or "").strip()
+    qty = _parse_629b_positive_int_qty(payload.get("qty", 1))
+
+    if "dry_run" not in payload or not isinstance(payload.get("dry_run"), bool):
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit boolean dry_run is required on 629B preview",
+        )
+    dry_run: bool = payload["dry_run"]
+
+    target_account = _assert_629b_paper_only_account(
+        str(payload.get("target_account") or "ALPACA_PA1")
+    )
+    preset, source_file = _find_staged_629b_preset(alert_id)
+    if preset is None:
+        raise HTTPException(status_code=404, detail=f"Staged preset not found: {alert_id!r}")
+    if preset.get("semi_auto_confirmed") is not False:
+        raise HTTPException(
+            status_code=403, detail="Staged preset must retain semi_auto_confirmed=False"
+        )
+    try:
+        refuse_live_endpoints(preset)
+    except Exception as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    raw_side = str(preset.get("side") or "BUY").strip().upper()
+    risk_side: Literal["LONG", "SHORT"] = "SHORT" if raw_side in ("SELL", "SHORT") else "LONG"
+    raw_px = preset.get("trigger_price") or preset.get("price") or preset.get("entry_price")
+    try:
+        entry_dec = Decimal(str(raw_px))
+        if not entry_dec.is_finite() or entry_dec <= Decimal("0"):
+            raise ValueError("trigger_price must be positive")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid trigger_price in preset: {raw_px!r}"
+        ) from exc
+
+    raw_stop = preset.get("stop_price")
+    desired_stop: Decimal | None = None
+    if raw_stop is not None:
+        try:
+            cand = Decimal(str(raw_stop))
+            if (
+                cand.is_finite()
+                and cand > Decimal("0")
+                and (
+                    (risk_side == "LONG" and cand < entry_dec)
+                    or (risk_side == "SHORT" and cand > entry_dec)
+                )
+            ):
+                desired_stop = cand
+        except Exception:
+            desired_stop = None
+
+    rule612_stop = _risk.compute_capped_stop_price(entry_dec, risk_side, desired_stop=desired_stop)
+    now = datetime.now(UTC)
+    expires = now + timedelta(seconds=_FINOS_629B_PREVIEW_TTL_SECONDS)
+    token = secrets.token_hex(16)
+    preset_sha = _preset_payload_sha256(preset)
+    preview_doc = {
+        "schema_version": "tier0.finos-629b-paper-preview.v1",
+        "alert_id": alert_id,
+        "symbol": str(preset.get("symbol") or "").strip().upper(),
+        "side": raw_side,
+        "qty": qty,
+        "target_account": target_account,
+        "dry_run": dry_run,
+        "source_file": source_file,
+        "entry_price": str(entry_dec),
+        "rule612_stop_price": str(rule612_stop),
+        "preview_token": token,
+        "preset_sha256": preset_sha,
+        "risk_kernel_sha256": RISK_KERNEL_SHA256,
+        "broker_calls": 0,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "confirm_phrase_required": _FINOS_629B_CONFIRM_PHRASE,
+        "previewed_at_utc": now.isoformat(),
+        "expires_at_utc": expires.isoformat(),
+        "consumed": False,
+        "message": (
+            f"Paper preview ready for {preset.get('symbol')} qty={qty} on {target_account} "
+            f"(dry_run={dry_run}, Rule-612 stop={rule612_stop}, 0 broker calls, "
+            f"TTL={_FINOS_629B_PREVIEW_TTL_SECONDS}s). Single-use token: {token}"
+        ),
+    }
+    with _FINOS_629B_LOCK:
+        _prune_629b_preview_cache_locked(now)
+        _FINOS_629B_PREVIEW_CACHE[token] = dict(preview_doc)
+        _FINOS_629B_LATEST_PREVIEW_BY_ALERT[alert_id.strip().lower()] = token
+    # Return public view without internal mutable flag
+    resp_doc = dict(preview_doc)
+    resp_doc.pop("consumed", None)
+    return resp_doc
+
+
+@app.post("/tier0/629b-paper-order/submit")
+def finos_629b_submit_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
+    """Step 2 (ADR-0038 629B): Single-use, expiry-bound, mode-bound paper submission."""
+    from tier0_sota.live.execution import submit_confirmed_tv_preset_paper
+    from tier0_sota.live.ranking_contract import RISK_KERNEL_SHA256
+
+    alert_id = str(payload.get("alert_id") or "").strip()
+    qty = _parse_629b_positive_int_qty(payload.get("qty", 1))
+
+    if "dry_run" not in payload or not isinstance(payload.get("dry_run"), bool):
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit boolean dry_run is required on 629B submit (never defaults to live)",
+        )
+    dry_run: bool = payload["dry_run"]
+
+    target_account = _assert_629b_paper_only_account(
+        str(payload.get("target_account") or "ALPACA_PA1")
+    )
+    if payload.get("confirm_paper_only") is not True:
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit confirm_paper_only=true checkbox confirmation is required",
+        )
+    phrase = str(payload.get("human_confirm_phrase") or "").strip()
+    if phrase != _FINOS_629B_CONFIRM_PHRASE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Human confirmation phrase must equal {_FINOS_629B_CONFIRM_PHRASE!r}",
+        )
+
+    preset, _source_file = _find_staged_629b_preset(alert_id)
+    if preset is None:
+        raise HTTPException(status_code=404, detail=f"Staged preset not found: {alert_id!r}")
+    current_preset_sha = _preset_payload_sha256(preset)
+    supplied_token = str(payload.get("preview_token") or "").strip()
+    now = datetime.now(UTC)
+
+    tok_digest = (
+        hashlib.sha256(supplied_token.encode("utf-8")).hexdigest() if supplied_token else ""
+    )
+    with _FINOS_629B_LOCK:
+        # Check expiry/consumed state BEFORE evicting so caller gets accurate 409 reason.
+        record = _FINOS_629B_PREVIEW_CACHE.get(supplied_token) if supplied_token else None
+        consumed_exp = _FINOS_629B_CONSUMED_EXPIRY.get(tok_digest) if tok_digest else None
+        if record is None:
+            _prune_629b_preview_cache_locked(now)
+            if consumed_exp is not None and consumed_exp > now:
+                raise HTTPException(
+                    status_code=409,
+                    detail="preview_token already consumed (single-use confirmation enforced)",
+                )
+            raise HTTPException(
+                status_code=409,
+                detail="Unknown preview_token; run Step 1 POST /tier0/629b-paper-order/preview first",  # noqa: E501
+            )
+        rec_expiry = datetime.fromisoformat(record["expires_at_utc"])
+        if record.get("consumed") is True:
+            _prune_629b_preview_cache_locked(now)
+            raise HTTPException(
+                status_code=409,
+                detail="preview_token already consumed (single-use confirmation enforced)",
+            )
+        if rec_expiry <= now:
+            _FINOS_629B_PREVIEW_CACHE.pop(supplied_token, None)
+            _prune_629b_preview_cache_locked(now)
+            raise HTTPException(
+                status_code=409,
+                detail="preview_token expired; re-run Step 1 preview",
+            )
+        if (
+            str(record.get("alert_id") or "").strip().lower() != alert_id.strip().lower()
+            or record.get("qty") != qty
+            or record.get("target_account") != target_account
+            or record.get("dry_run") is not dry_run
+            or record.get("preset_sha256") != current_preset_sha
+            or record.get("risk_kernel_sha256") != RISK_KERNEL_SHA256
+        ):
+            _prune_629b_preview_cache_locked(now)
+            raise HTTPException(
+                status_code=409,
+                detail="preview_token binding mismatch (alert_id/qty/account/dry_run/preset changed)",  # noqa: E501
+            )
+        # Single-use: evict active token immediately BEFORE invoking submission choke point
+        # and retain only its SHA-256 digest until original TTL expires.
+        _FINOS_629B_PREVIEW_CACHE.pop(supplied_token, None)
+        if _FINOS_629B_LATEST_PREVIEW_BY_ALERT.get(alert_id.strip().lower()) == supplied_token:
+            _FINOS_629B_LATEST_PREVIEW_BY_ALERT.pop(alert_id.strip().lower(), None)
+        _FINOS_629B_CONSUMED_EXPIRY[tok_digest] = rec_expiry
+        _prune_629b_preview_cache_locked(now)
+
+    try:
+        receipt = submit_confirmed_tv_preset_paper(
+            MANIFEST_DIR,
+            alert_id=alert_id,
+            qty=qty,
+            dry_run=dry_run,
+            target_account=target_account,
+            expected_preset_sha256=current_preset_sha,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    out = {
+        "schema_version": "tier0.finos-629b-paper-submit.v1",
+        "alert_id": alert_id,
+        "qty": qty,
+        "target_account": target_account,
+        "dry_run": dry_run,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "status": "DRY_RUN_VERIFIED" if dry_run else "SUBMITTED_PAPER",
+        "receipt": receipt,
+        "submitted_at_utc": datetime.now(UTC).isoformat(),
+        "message": (
+            f"629B paper preset {'dry-run verified' if dry_run else 'submitted'} "
+            f"for {alert_id} (qty={qty}, account={target_account})"
+        ),
+    }
+    with _FINOS_629B_LOCK:
+        _FINOS_629B_SUBMIT_RECEIPTS[alert_id.strip().lower()] = out
+    return out
 
 
 def _load_finos_catalyst_schedule() -> dict[str, Any]:

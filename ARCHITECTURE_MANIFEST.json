@@ -461,7 +461,7 @@
     },
     "fitness_bound_accepted_ratio": "43/43",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "1434e7164e2a98bbd679f48d229106f1e7af55324aec8ea4a600d8e180c7dbbd"
+    "corpus_sha256": "f82dfa949b3e2c8801f1de4c6cf124fe0d84ce4c402725110e75fd0e6c76e858"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -471,7 +471,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "56/56",
+    "src_files_mapped_ratio": "57/57",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 58,
@@ -538,6 +538,7 @@
       "winners": [
         "polars",
         "duckdb",
+        "duckdb/ducklake",
         "pandera",
         "pydantic",
         "exchange_calendars",
@@ -546,9 +547,7 @@
         "fredapi",
         "sqlglot"
       ],
-      "watches": [
-        "duckdb/ducklake"
-      ],
+      "watches": [],
       "rejected_overlaps": [
         "pandas-datareader",
         "yfinance",
@@ -782,6 +781,7 @@
         "hypothesis",
         "pytest",
         "pytest-xdist",
+        "pytest-split",
         "reviewdog",
         "prek",
         "z3-solver",
@@ -1426,6 +1426,7 @@
     "src/tier0_sota/discovery.py",
     "src/tier0_sota/engine.py",
     "src/tier0_sota/live/__init__.py",
+    "src/tier0_sota/live/after_alert_manifest.py",
     "src/tier0_sota/live/alert_pregate.py",
     "src/tier0_sota/live/compounding_feedback.py",
     "src/tier0_sota/live/durable_alert_grader.py",
@@ -1734,6 +1735,7 @@
     "tests/test_wave15_ssr_and_ibkr_routing.py",
     "tests/test_wave16_native_cli_and_review_parity.py",
     "tests/test_wave1a_early_alert_calibration_quarantine_daemon.py",
+    "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py",
     "tests/test_workstation_guard.py",
     "tests/test_xerj_ollama_config.py",
     "tests/test_zero_self_invention_strategies.py",

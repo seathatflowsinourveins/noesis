@@ -348,10 +348,107 @@
       ]
     },
     "receipt_status": {
-      "const": "UNAVAILABLE"
+      "enum": [
+        "UNAVAILABLE",
+        "PARTIAL",
+        "AVAILABLE"
+      ]
     },
     "receipt_status_reason": {
-      "const": "NO_RECEIPT_SOURCE"
+      "enum": [
+        null,
+        "NO_RECEIPT_SOURCE",
+        "PUBLICATION_ONLY",
+        "INTAKE_ONLY",
+        "RECEIPT_INVALID"
+      ]
+    },
+    "receipt_counts": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "publication_receipts_present",
+        "publication_receipts_invalid",
+        "publication_alerts_total",
+        "publication_suppressed_total",
+        "publication_observed_at_utc_max",
+        "intake_table_present",
+        "intake_receipts_total",
+        "intake_actionable_emitted_total",
+        "intake_receipts_by_disposition",
+        "intake_received_at_utc_max"
+      ],
+      "properties": {
+        "publication_receipts_present": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "publication_receipts_invalid": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "publication_alerts_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "publication_suppressed_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "publication_observed_at_utc_max": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\+00:00$"
+        },
+        "intake_table_present": {
+          "type": "boolean"
+        },
+        "intake_receipts_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "intake_actionable_emitted_total": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "intake_receipts_by_disposition": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "ENTRY",
+            "DIAGNOSTIC",
+            "unset",
+            "other"
+          ],
+          "properties": {
+            "ENTRY": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "DIAGNOSTIC": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "unset": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "other": {
+              "type": "integer",
+              "minimum": 0
+            }
+          }
+        },
+        "intake_received_at_utc_max": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{6}\\+00:00$"
+        }
+      }
     }
   },
   "allOf": [

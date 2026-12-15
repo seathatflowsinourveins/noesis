@@ -21,6 +21,7 @@ then C32 resolves and contains every path strictly inside `<root>/manifests` bef
 from __future__ import annotations
 
 import importlib
+import json
 import os
 import re
 import stat
@@ -112,18 +113,38 @@ _BRIDGE_STORED_INSTANT = re.compile(
     r"(?:\.([0-9]{1,6}))?(Z|[+-][0-9]{2}:[0-9]{2})"
 )
 
+_PUB_RECEIPT_SCHEMA = "tier0.tv-publication-receipt.v1"
+_PUB_RECEIPT_FILENAMES = (
+    "tier0_sota_tv_watchlists_live.txt.receipt.json",
+    "tv_watchlist_sync_payload.json.receipt.json",
+    "live_tv_alert_manifest.json.receipt.json",
+    "live_meta_trend_manifest.json.receipt.json",
+)
+_INTAKE_DB_FILENAME = "tv_decision11_intake.duckdb"
+_INTAKE_RECEIPTS_TABLE = "tv_intake_receipts"
+_INTAKE_DISPOSITION_LABELS = ("ENTRY", "DIAGNOSTIC")
+_INTAKE_SELECT_RECEIPTS = (
+    "SELECT event_disposition, actionable_preset_emitted, received_at_utc FROM tv_intake_receipts"
+)
+_INTAKE_RECEIPT_TYPES = {
+    "event_disposition": "VARCHAR",
+    "actionable_preset_emitted": "BOOLEAN",
+    "received_at_utc": "VARCHAR",
+}
+
 
 @dataclass(frozen=True, slots=True)
 class BridgeAuditSource:
     """The projection's source class, fixed when the server object is built (509 C1).
 
-    Built with `synthetic_root`, the server is in the ORIGINAL_SYNTHETIC class over that root;
-    that argument is the opt-in, never a request field or `TIER0_DATA_ROOT`. Built without it,
-    the server is in the LOCAL_BRIDGE_AUDIT class, which v1 ships with no activation switch
-    (C3): it answers UNAVAILABLE_UNAUTHORIZED without examining anything.
+    Built with `synthetic_root`, the server is in the ORIGINAL_SYNTHETIC class over that root.
+    Built without `synthetic_root`, the server is in the LOCAL_BRIDGE_AUDIT class, which stays
+    fail-closed (UNAVAILABLE_UNAUTHORIZED) by default unless constructed via explicit operator
+    opt-in `opt_in_local_bridge_audit_source()` (`local_bridge_audit_opt_in=True`).
     """
 
     synthetic_root: Path | None = None
+    local_bridge_audit_opt_in: bool = False
 
     @property
     def source_class(self) -> str:
@@ -219,6 +240,11 @@ def synthetic_bridge_audit_source(data_root: Path) -> BridgeAuditSource:
     return BridgeAuditSource(data_root)
 
 
+def opt_in_local_bridge_audit_source() -> BridgeAuditSource:
+    """Explicit operator opt-in activating LOCAL_BRIDGE_AUDIT on loopback :16906."""
+    return BridgeAuditSource(synthetic_root=None, local_bridge_audit_opt_in=True)
+
+
 def _bridge_result(
     source: BridgeAuditSource, release: ReleaseIdentity, **fields: Any
 ) -> dict[str, Any]:
@@ -254,10 +280,13 @@ def _bridge_result(
         "receipt_status": "UNAVAILABLE",
         "receipt_status_reason": "NO_RECEIPT_SOURCE",
     }
+    receipt_counts = fields.pop("receipt_counts", None)
     unknown = set(fields) - set(result)
     if unknown:
         raise KeyError(f"unknown bridge audit fields: {sorted(unknown)}")
     result.update(fields)
+    if receipt_counts is not None:
+        result["receipt_counts"] = receipt_counts
     return result
 
 
@@ -474,6 +503,203 @@ def _open_store(path: Path) -> Any:
     )
 
 
+def _try_resolve(path: Path) -> tuple[Path, bool] | None:
+    try:
+        return _resolve(path)
+    except Exception:
+        return None
+
+
+def _try_probe(path: Path) -> os.stat_result | None:
+    try:
+        return _probe(path)
+    except Exception:
+        return None
+
+
+def _try_read_intake_db(real_db: Path) -> list[Sequence[Any]] | None:
+    try:
+        with _open_store(real_db) as iconn:
+            for statement in _BRIDGE_SESSION_LOCKDOWN:
+                iconn.execute(statement)
+            itables = {str(row[0]) for row in iconn.execute(_BRIDGE_BASE_TABLES_SQL).fetchall()}
+            if _INTAKE_RECEIPTS_TABLE in itables and _has_typed_columns(
+                _bridge_columns(iconn, _INTAKE_RECEIPTS_TABLE), _INTAKE_RECEIPT_TYPES
+            ):
+                return list(iconn.execute(_INTAKE_SELECT_RECEIPTS).fetchall())
+    except Exception:
+        return None
+    return None
+
+
+def _read_content_free_receipts(
+    *,
+    root: Path,
+    store_dir: Path,
+    observed: datetime,
+    inline_intake_rows: Sequence[Sequence[Any]] | None = None,
+    inline_intake_present: bool = False,
+) -> tuple[str, str | None, dict[str, Any] | None]:
+    """Read real content-free publisher receipts + Decision-11 tv_intake_receipts.
+
+    Strictly contained under `<root>/manifests`; returns only integer counts, fixed enum
+    labels, and bounded UTC instants — zero symbols, alert IDs, prices, paths, or errors.
+    """
+    try:
+        allowed, allowed_exists = _resolve(root / "manifests")
+    except Exception:
+        return "UNAVAILABLE", "NO_RECEIPT_SOURCE", None
+    if not allowed_exists or not _strictly_inside(allowed, root):
+        return "UNAVAILABLE", "NO_RECEIPT_SOURCE", None
+
+    search_dirs: list[Path] = []
+    for cand_dir in (store_dir, allowed / "tv_sota_pack", allowed):
+        resolved_dir = _try_resolve(cand_dir)
+        if resolved_dir is None:
+            continue
+        real_dir, exists = resolved_dir
+        if (
+            exists
+            and (real_dir == allowed or _strictly_inside(real_dir, allowed))
+            and real_dir not in search_dirs
+        ):
+            search_dirs.append(real_dir)
+
+    # 1. Read publisher.py `*.receipt.json` files (strictly contained, regular, st_nlink == 1)
+    pub_present = 0
+    pub_invalid = 0
+    pub_alerts_total = 0
+    pub_suppressed_total = 0
+    pub_instants: list[datetime] = []
+    seen_receipt_names: set[str] = set()
+
+    for directory in search_dirs:
+        for fname in _PUB_RECEIPT_FILENAMES:
+            if fname in seen_receipt_names:
+                continue
+            resolved_f = _try_resolve(directory / fname)
+            if resolved_f is None:
+                continue
+            real_f, f_exists = resolved_f
+            if not f_exists or not _strictly_inside(real_f, allowed):
+                continue
+            st = _try_probe(real_f)
+            if not _is_regular(st) or st is None or st.st_nlink != 1:
+                continue
+            seen_receipt_names.add(fname)
+            try:
+                from tier0_sota.tv.publisher import _pinned_receipt
+
+                raw_doc = json.loads(real_f.read_bytes().decode("utf-8"))
+                expected_output = fname.removesuffix(".receipt.json")
+                if not isinstance(raw_doc, dict):
+                    pub_invalid += 1
+                    continue
+                # R8 #7: Delegate strictly to canonical publisher._pinned_receipt validator
+                # (enforces schema pins, readback==document digest, ranking_status, counts, etc.).
+                receipt = _pinned_receipt(raw_doc)
+                pub_dt = _usable_instant(receipt.published_at_utc, observed)
+                conf_dt = _usable_instant(receipt.confirmed_at_utc, observed)
+                if (
+                    receipt.output != expected_output
+                    or pub_dt is None
+                    or conf_dt is None
+                    or conf_dt < pub_dt
+                ):
+                    pub_invalid += 1
+                    continue
+                pub_present += 1
+                pub_instants.append(pub_dt)
+                if receipt.alert_counts is not None:
+                    pub_alerts_total += receipt.alert_counts.alerts
+                    pub_suppressed_total += (
+                        receipt.alert_counts.suppressed_unavailable
+                        + receipt.alert_counts.suppressed_disarmed
+                        + receipt.alert_counts.suppressed_uncalibrated
+                        + receipt.alert_counts.suppressed_payload_changed
+                    )
+            except Exception:
+                pub_invalid += 1
+
+    # 2. Read Decision-11 `tv_intake_receipts` (inline in audit store or contained intake DuckDB)
+    intake_present = bool(inline_intake_present)
+    intake_rows: list[Sequence[Any]] = list(inline_intake_rows or ())
+    if not intake_present:
+        for directory in search_dirs:
+            resolved_db = _try_resolve(directory / _INTAKE_DB_FILENAME)
+            if resolved_db is None:
+                continue
+            real_db, db_exists = resolved_db
+            if not db_exists or not _strictly_inside(real_db, allowed):
+                continue
+            st = _try_probe(real_db)
+            if not _is_regular(st) or st is None or st.st_nlink != 1:
+                continue
+            fetched_intake = _try_read_intake_db(real_db)
+            if fetched_intake is not None:
+                intake_present = True
+                intake_rows = fetched_intake
+                break
+
+    if pub_present == 0 and pub_invalid == 0 and not intake_present:
+        return "UNAVAILABLE", "NO_RECEIPT_SOURCE", None
+
+    valid_intake_rows: list[Sequence[Any]] = []
+    intake_instants: list[datetime] = []
+    intake_invalid_rows = 0
+    for row in intake_rows:
+        inst = _usable_instant(row[2], observed)
+        if inst is None or not isinstance(row[0], str) or not isinstance(row[1], bool):
+            intake_invalid_rows += 1
+            continue
+        valid_intake_rows.append(row)
+        intake_instants.append(inst)
+
+    intake_valid = intake_present and intake_invalid_rows == 0
+    counts: dict[str, Any] = {
+        "publication_receipts_present": pub_present,
+        "publication_receipts_invalid": pub_invalid,
+        "publication_alerts_total": pub_alerts_total,
+        "publication_suppressed_total": pub_suppressed_total,
+        "publication_observed_at_utc_max": (
+            _utc_instant(max(pub_instants)) if pub_instants else None
+        ),
+        "intake_table_present": intake_present,
+        "intake_receipts_total": len(valid_intake_rows),
+        "intake_actionable_emitted_total": sum(1 for row in valid_intake_rows if row[1] is True),
+        "intake_receipts_by_disposition": _label_counts(
+            [row[0] for row in valid_intake_rows], _INTAKE_DISPOSITION_LABELS
+        ),
+        "intake_received_at_utc_max": (
+            _utc_instant(max(intake_instants)) if intake_instants else None
+        ),
+    }
+
+    if pub_present > 0 and intake_valid and pub_invalid == 0:
+        return "AVAILABLE", None, counts
+    if pub_present > 0 and not intake_present and pub_invalid == 0:
+        return "PARTIAL", "PUBLICATION_ONLY", counts
+    if intake_valid and pub_present == 0 and pub_invalid == 0:
+        return "PARTIAL", "INTAKE_ONLY", counts
+    if pub_present > 0 or len(valid_intake_rows) > 0:
+        return "PARTIAL", "RECEIPT_INVALID", counts
+    return "UNAVAILABLE", "RECEIPT_INVALID", counts
+
+
+def _locate_production_root(roots: ProductionRootsProvider) -> tuple[Path, bool] | None:
+    """Resolve the engine's own production data root (roots()[0]) safely for opt-in audit."""
+    try:
+        prod_roots = list(roots())
+        if not prod_roots:
+            return None
+        candidate = Path(prod_roots[0])
+        if not candidate.is_absolute():
+            return None
+        return _resolve(candidate)
+    except Exception:
+        return None
+
+
 def project_tv_bridge_audit_status(
     source: BridgeAuditSource,
     release: ReleaseIdentity,
@@ -502,11 +728,16 @@ def project_tv_bridge_audit_status(
         )
 
     # (1) Class and authorisation, before anything is looked at.
-    if source.synthetic_root is None:  # C3: the production class has no activation switch in v1
-        return refuse("UNAVAILABLE_UNAUTHORIZED")
-    gate = _synthetic_gate(source.synthetic_root, production_roots)  # C31, replaces C2
-    if gate is None:
-        return refuse("UNAVAILABLE_UNAUTHORIZED")
+    if source.synthetic_root is None:
+        if not source.local_bridge_audit_opt_in:
+            return refuse("UNAVAILABLE_UNAUTHORIZED")
+        gate = _locate_production_root(production_roots)
+        if gate is None:
+            return refuse("UNAVAILABLE_UNAUTHORIZED")
+    else:
+        gate = _synthetic_gate(source.synthetic_root, production_roots)  # C31, replaces C2
+        if gate is None:
+            return refuse("UNAVAILABLE_UNAUTHORIZED")
     # (2)-(4) Resolve and contain before any probe (C32); a failure refuses (C33).
     try:
         reason, located, store = _locate_synthetic_store(*gate)
@@ -543,6 +774,13 @@ def project_tv_bridge_audit_status(
                     contract_rows = (
                         conn.execute(_BRIDGE_SELECT_CONTRACTS).fetchall() if has_contracts else []
                     )
+                    inline_intake_present = False
+                    inline_intake_rows: list[Any] = []
+                    if _INTAKE_RECEIPTS_TABLE in base_tables and _has_typed_columns(
+                        _bridge_columns(conn, _INTAKE_RECEIPTS_TABLE), _INTAKE_RECEIPT_TYPES
+                    ):
+                        inline_intake_present = True
+                        inline_intake_rows = conn.execute(_INTAKE_SELECT_RECEIPTS).fetchall()
                     if _unique_ids(rows) and _unique_ids(contract_rows):
                         invalid = {}
     except Exception:
@@ -561,11 +799,24 @@ def project_tv_bridge_audit_status(
     updated = [
         instant for row in contracted if (instant := _usable_instant(row[3], at)) is not None
     ]
+    try:
+        receipt_status, receipt_reason, receipt_counts = _read_content_free_receipts(
+            root=gate[0],
+            store_dir=store.parent,
+            observed=at,
+            inline_intake_rows=inline_intake_rows,
+            inline_intake_present=inline_intake_present,
+        )
+    except Exception:
+        receipt_status, receipt_reason, receipt_counts = "UNAVAILABLE", "RECEIPT_INVALID", None
     return _bridge_result(
         source,
         release,
         ok=True,
         observed_at_utc=_utc_instant(at),
+        receipt_status=receipt_status,
+        receipt_status_reason=receipt_reason,
+        receipt_counts=receipt_counts,
         **located,
         tables_present=tables_present,
         column_count=len(preset_columns),

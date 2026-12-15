@@ -1827,7 +1827,7 @@ def test_tv_ecosystem_convergence_widget(tmp_path: Path, monkeypatch: pytest.Mon
     assert conv_resp.status_code == 200
     conv_rows = {r["component"]: r for r in conv_resp.json()}
     assert conv_rows["NAUTILUS_ENGINE_MCP"]["count"] == 12
-    assert conv_rows["OPENBB_COCKPIT"]["count"] == 29
+    assert conv_rows["OPENBB_COCKPIT"]["count"] == 31
     assert conv_rows["TV_ALERT_AND_SCREENER_BLUEPRINTS"]["count"] == 2
     assert conv_rows["STAGED_TV_PRESETS"]["count"] == 1
     assert conv_rows["DECISIVE_MTF_DISARMER"]["count"] == 1
@@ -1911,7 +1911,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     widgets_resp = client.get("/widgets.json")
     assert widgets_resp.status_code == 200
     widgets = widgets_resp.json()
-    assert len(widgets) == 29
+    assert len(widgets) == 31
     for wid in (
         "tier0_catalyst_timeline_lwc",
         "tier0_catalyst_schedule",

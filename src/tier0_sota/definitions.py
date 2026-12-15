@@ -142,7 +142,9 @@ def _evaluate_upstream_watch_triggers(*, today_utc: date | None = None) -> dict[
             "check_kind": "calendar_review_timer",
             "upstream": "duckdb/ducklake",
             "owner": "DuckDB Foundation",
-            "layer": "L11",
+            "layer": "L1",
+            "status": "graduated_L1",
+            "ducklake_format_version": "1.1",
             "spdx_license": "MIT",
             "duckdb_version": duckdb_ver,
             "pilot_helper": "tier0_sota.provenance:DuckLakeSnapshotLedger",
@@ -151,7 +153,7 @@ def _evaluate_upstream_watch_triggers(*, today_utc: date | None = None) -> dict[
             "cadence_days": _DUCKLAKE_AUDIT_CADENCE_DAYS,
             "days_since_audit": ducklake_days,
             "review_due": ducklake_due,
-            "adr_ref": "ADR-0018",
+            "adr_ref": "ADR-0028",
         },
     }
 
