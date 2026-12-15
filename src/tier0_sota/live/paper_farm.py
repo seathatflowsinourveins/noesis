@@ -1826,13 +1826,19 @@ class CrossLaneSymbolLock:
 
     def retain_entry(self, symbol: str, account: str, cid: str) -> None:
         """A temporarily empty broker snapshot cannot release an uncertain submission."""
+        symbol, account = symbol.strip().upper(), account.strip().upper()
         with self._lock:
+            if self._owners.get(symbol, account) != account:
+                raise PermissionError("Conflicting symbol owner")
             if self._pending.setdefault(symbol, (account, cid)) != (account, cid):
                 raise PermissionError("Conflicting entry generations")
             self._owners.setdefault(symbol, account)
 
     def settle_entry(self, symbol: str, account: str, cid: str) -> None:
+        symbol, account = symbol.strip().upper(), account.strip().upper()
         with self._lock:
+            if self._owners.get(symbol, account) != account:
+                raise PermissionError("Conflicting symbol owner")
             if self._pending.get(symbol) == (account, cid):
                 del self._pending[symbol]
 
@@ -1856,9 +1862,13 @@ class CrossLaneSymbolLock:
 
     def reconcile(self, verified_owners: dict[str, str]) -> None:
         with self._lock:
-            self._owners = dict(verified_owners)
+            owners = {
+                sym.strip().upper(): acct.strip().upper() for sym, acct in verified_owners.items()
+            }
             for symbol, (account, _) in self._pending.items():
-                self._owners.setdefault(symbol, account)
+                if owners.setdefault(symbol, account) != account:
+                    raise PermissionError("Conflicting pending symbol owner")
+            self._owners = owners
 
 
 _ALLOWED_SHORT_BORROW_STATUSES: frozenset[str] = frozenset({"ETB", "EASY_TO_BORROW"})

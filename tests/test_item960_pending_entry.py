@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -14,6 +15,7 @@ import pytest
 from alpaca.common.exceptions import RetryException
 from alpaca.common.rest import RESTClient
 from alpaca.data.enums import DataFeed
+from tests import test_item835_exit_ladder_reads as reads
 from tests import test_live_tiers as tiers
 from tests.alpaca_sim import FaultInjectingAlpacaSim as Sim
 from tests.test_item960_coverage_admission import _flat
@@ -131,6 +133,7 @@ def test_owner_reverse_partial_without_another_print(tmp_path: Path, fault: str)
         ),
     ):
         _dispatch(args)
+    assert not args["pending_reverses"]
     guard = args["guards"]["NVDA"]
     assert guard.client_id == sent[0].client_order_id
     assert guard.entry_origin == "OWNER_LINEAGE_DIRECT_SHORT_ETB_AUTO_REVERSE"
@@ -304,3 +307,204 @@ def test_paper_reverse_sdk_retry_same_identity(tmp_path: Path) -> None:
     cid = args["guards"]["NVDA"].client_id
     assert application.call_count == 1
     assert [call.args[2]["json"]["client_order_id"] for call in wire.call_args_list] == [cid, cid]
+    assert not args["pending_reverses"]
+    guard = args["guards"]["NVDA"]
+    assert (
+        ex._pyramid_in_memory_preflight_reason(guard.lane, guard, session="RTH", minute_et=630)[0]
+        == "ENTRY_HANDOFF_PENDING"
+    )
+
+
+@pytest.mark.parametrize("session", ["AFTER_HOURS", "RTH"])
+def test_recovered_terminal_entry_can_exit(tmp_path: Path, session: str) -> None:
+    sim, farm, guard, order = _missing(tmp_path)
+    sim.fill(order.id)
+    sim.set_session(session)
+    tiers._cover(farm, {"NVDA": guard}, session)
+    assert guard.parent.status.value == "filled"
+    assert guard.pending_entry_qty is None
+    for stop in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(stop.id)
+    guard.triggered = True
+    _, schedule = ex.engine.select_pooled_trailing_schedule(guard.natr)
+    guard._run_exit_ladder(
+        Decimal("101"),
+        session,
+        profile=ex.engine.get_session_protection_profile(session, schedule),
+        force_exit=True,
+        now_utc=sim.now,
+    )
+    buys = [
+        c
+        for c in sim.calls("submit_order")
+        if c.payload["side"] == "buy" and c.payload["type"] != "stop"
+    ]
+    assert len(buys) == 1 and Decimal(str(buys[0].payload["qty"])) == Decimal(order.qty)
+
+
+@pytest.mark.parametrize("remaining", [0, 2])
+def test_terminal_inventory_after_intervening_exit(tmp_path: Path, remaining: int) -> None:
+    sim, farm, guard, order = _missing(tmp_path)
+    sim.fill(order.id)
+    for stop in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(stop.id)
+    sim.open_position("NVDA", Decimal(order.qty) - remaining, "100")
+    actions = tiers._cover(farm, {"NVDA": guard}, "RTH")
+    assert guard.pending_entry_qty is None
+    assert not any(tag.endswith(":ENTRY_HANDOFF_PENDING") for tag in actions)
+    assert guard.lifecycle_closed is (remaining == 0)
+    assert tiers._open_ledger_rows(guard.lane) == int(remaining > 0)
+    assert bool(farm.symbol_lock.snapshot()) is bool(remaining)
+    if remaining:
+        assert Decimal(guard.parent.filled_qty) == remaining
+        assert tiers._stop_cover_qty(sim, "NVDA") == remaining
+    else:
+        assert ex.restore_guards(farm, {guard.lane.account: {}}) == {}
+
+
+def test_pending_unfilled_timeout_and_clean_close(tmp_path: Path) -> None:
+    sim, farm, guard, order = _missing(tmp_path)
+    guards = {"NVDA": guard}
+
+    def check() -> list[str]:
+        return ex.ensure_native_protective_stops(farm, guards, session="RTH", now_utc=sim.now)
+
+    sim.advance(59)
+    actions = check()
+    assert not any(tag.endswith(":FLAT") for tag in actions)
+    assert not any(tag.rsplit(":", 1)[1] in ex._REBUILD_ACTIONS for tag in actions)
+    assert not sim.calls("cancel_order_by_id")
+    assert ex._lanes_owed_a_stop_check(guards, fill_events=1) != ex._lanes_owed_a_stop_check(
+        guards, fill_events=2
+    )
+    sim.advance(1)
+    check()
+    assert sim.inspect_order(order.id).status.value == "canceled"
+    assert len(sim.calls("cancel_order_by_id")) == 1
+    actions = check()
+    assert guard.lifecycle_closed and guard.pending_entry_qty is None
+    assert not any(tag.endswith(":ENTRY_HANDOFF_PENDING") for tag in actions)
+    assert not farm.symbol_lock.snapshot()
+    assert not tiers._open_ledger_rows(guard.lane)
+
+
+@pytest.mark.parametrize("missing", [None, ""])
+def test_missing_fill_data_does_not_strand_unfilled_cancel(tmp_path: Path, missing: Any) -> None:
+    sim, _farm, guard, order = _missing(tmp_path)
+    sim.advance(61)
+    for status in ("new", "canceled"):
+        observed = sim.inspect_order(order.id).model_copy(
+            update={"filled_qty": missing, "status": status}
+        )
+        with (
+            mock.patch.object(sim, "get_order_by_client_id", return_value=observed),
+            mock.patch.object(sim, "get_order_by_id", return_value=observed),
+        ):
+            ex._reconcile_entry_handoff(guard, [], [], sim.now)
+    assert len(sim.calls("cancel_order_by_id")) == 1
+    assert guard.lifecycle_closed and guard.pending_entry_qty is None
+
+
+def test_second_read_failure_preserves_guard_and_separates_reserve(tmp_path: Path) -> None:
+    sim, _farm, guard, order = _missing(tmp_path)
+    guard.archetype = "RECOVERY_TEST"
+    guard.macro_regime = 1
+    guard.spread_bps = Decimal("7")
+    guard.parent = order
+    guard._synthetic_parent = False
+    guards = {"NVDA": guard}
+    lane = guard.lane
+    for _ in range(ex.unused_entry_modify_rpm_headroom(lane, sim.now.timestamp())):
+        assert lane.rate_budget.try_consume(sim.now.timestamp(), is_exit=False)
+    sim.fail_next("get_order_by_id", 503)
+    with pytest.raises(ex.APIError):
+        ex._fetch_submitted_guard(guards, "NVDA", sim.now)
+    assert guards["NVDA"] is guard and guard._synthetic_parent
+    assert guard.archetype == "RECOVERY_TEST" and guard.macro_regime == 1 and guard.spread_bps == 7
+    assert lane.counters["entry_recovery_reserve_reads_total"] == 2
+    assert not lane.counters.get("coverage_pass_reserve_reads_total")
+    assert guard.pending_entry_qty is not None
+
+
+@pytest.mark.parametrize("left", [1, 2])
+def test_pending_read_headroom_is_atomic(tmp_path: Path, left: int) -> None:
+    sim, _farm, guard, _order = _missing(tmp_path)
+    lane = guard.lane
+    now = sim.now.timestamp()
+    for _ in range(ex.unused_entry_modify_rpm_headroom(lane, now) - left):
+        assert lane.rate_budget.try_consume(now, is_exit=False)
+    calls = len(sim.calls())
+    ex._reconcile_entry_handoff(guard, [], [], sim.now)
+    assert len(sim.calls()) == calls
+    assert ex.unused_entry_modify_rpm_headroom(lane, now) == left
+    assert lane.rate_budget.try_consume(now, is_exit=True)
+
+
+def test_pending_stop_pass_only_spends_reserve_for_new_fill(tmp_path: Path) -> None:
+    sims = reads._resting_sims()
+    sim = sims[reads._ACCOUNT]
+    sim.set_price("NVDA", "100.00")
+    seen: dict[str, Any] = {}
+
+    def entry(ctx: SimpleNamespace) -> None:
+        lane = ctx.farm.lanes[reads._ACCOUNT]
+        lane.rate_budget = ex.risk.ProtectiveExitRateBudget(180)
+        cid = "noesis-entry-pending-fill"
+        result = lane.submit_guarded_entry(
+            symbol="NVDA",
+            side="LONG",
+            ref_price=Decimal("100"),
+            session="PRE_MARKET",
+            client_order_id=cid,
+            handoff_pending=True,
+        )
+        assert result
+        seen["id"] = result["broker_order_id"]
+        ex._recover_entry_handoff(lane, ctx.guards, cid, datetime.now(UTC))
+
+    def starve(ctx: SimpleNamespace) -> None:
+        assert ctx.guards["NVDA"].pending_entry_qty is not None
+        reads._set_used(ctx.farm.lanes[reads._ACCOUNT], 175)
+        seen["before"] = len(sim.call_log)
+
+    def fill(ctx: SimpleNamespace) -> None:
+        seen["unfilled_reads"] = reads._read_names(sim, seen["before"])
+        sim.fill(seen["id"])
+        order = SimpleNamespace(id=seen["id"], symbol="NVDA", side="buy", status="filled")
+        event = SimpleNamespace(event="fill", order=order, timestamp=datetime.now(UTC))
+        asyncio.run(ctx.drive.trade_updates.handler(event))
+
+    def after(ctx: SimpleNamespace) -> None:
+        counters = ctx.farm.lanes[reads._ACCOUNT].counters
+        seen["rebuild"] = counters.get("rebuild_reserve_reads_total", 0)
+        seen["coverage"] = counters.get("coverage_pass_reserve_reads_total", 0) + counters.get(
+            "coverage_pass_unslotted_reads_total", 0
+        )
+        seen["stop"] = tiers._stop_cover_qty(sim, "NVDA")
+
+    reads._supervise(
+        tmp_path,
+        sims,
+        {3: entry, 5: starve, 8: fill, 10: after},
+        ticks=11,
+        scan=False,
+        trade_updates=True,
+    )
+    assert seen["unfilled_reads"] == [] and seen["rebuild"] == 0
+    assert seen["coverage"] == 2 and seen["stop"] == tiers._position_qty(sim, "NVDA") > 0
+
+
+def test_pending_lock_normalization_and_conflict() -> None:
+    from tier0_sota.live.paper_farm import CrossLaneSymbolLock
+
+    lock = CrossLaneSymbolLock()
+    assert lock.try_claim("nvda", "pa1")
+    with pytest.raises(PermissionError):
+        lock.retain_entry(" Nvda ", "pa2", "foreign")
+    lock.retain_entry(" Nvda ", " pa1 ", "original")
+    lock.settle_entry("NVDA", "PA1", "stale")
+    lock.reconcile({})
+    assert lock.snapshot() == {"NVDA": "PA1"}
+    lock.settle_entry("nvda ", " pa1", "original")
+    lock.release("NVDA", "PA1")
+    assert not lock.snapshot()
