@@ -21,6 +21,7 @@ from tier0_sota.live.execution import (
     PendingEntryRepeg,
     PendingReverseCandidate,
     _lookup_mover_ssr_active,
+    _merge_ssr_until_value,
     execute_house_money_pyramid_tranche,
     reconcile_pending_entry_repeg,
     resolve_reverse_candidate_for_session,
@@ -724,7 +725,13 @@ def test_r2_p1_passive_short_repeg_and_pyramid_addon_blocked_under_ssr(tmp_path:
 
     class _QuoteData:
         def get_stock_latest_quote(self, _req: Any) -> dict[str, Any]:
-            return {"NVDA": SimpleNamespace(bid_price=96.00, ask_price=96.02)}
+            return {
+                "NVDA": SimpleNamespace(
+                    bid_price=96.00,
+                    ask_price=96.02,
+                    timestamp=datetime(2026, 12, 7, 15, 0, tzinfo=UTC),
+                )
+            }
 
     spy = _RepegSpyClient()
     lane = AlpacaPaperLane(
@@ -1011,3 +1018,61 @@ def test_r3_p1_strict_ledger_malformed_expiry_cycle_guard_and_repeg_freshness(
     assert outcome == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
     assert len(broker.replaced) == 0
     assert lane.counters.get("ssr_short_entry_blocks") == 1
+
+    # 5. R4 P1 #1: Missing quote.timestamp under active SSR fails closed (even at $95 bid);
+    #    fresh quote.timestamp with passive limit strictly above NBB ($95.80 > $95.01) admits!
+    class _MissingTsQuoteData:
+        def get_stock_latest_quote(self, _req: Any) -> dict[str, Any]:
+            return {"NVDA": SimpleNamespace(bid_price=95.00, ask_price=95.02)}
+
+    class _FreshQuoteData:
+        def get_stock_latest_quote(self, _req: Any) -> dict[str, Any]:
+            return {
+                "NVDA": SimpleNamespace(
+                    bid_price=95.00,
+                    ask_price=95.02,
+                    timestamp=now_rth - timedelta(seconds=1),
+                )
+            }
+
+    outcome_missing_ts = reconcile_pending_entry_repeg(
+        repeg,
+        data=_MissingTsQuoteData(),
+        feed=DataFeed.SIP,
+        now_mono=20.0,
+        now_s=now_rth.timestamp(),
+        now_utc=now_rth,
+        evidence_dir=shared_ev_dir,
+    )
+    assert outcome_missing_ts == "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
+    assert len(broker.replaced) == 0
+
+    outcome_fresh_passive = reconcile_pending_entry_repeg(
+        repeg,
+        data=_FreshQuoteData(),
+        feed=DataFeed.SIP,
+        now_mono=30.0,
+        now_s=now_rth.timestamp(),
+        now_utc=now_rth,
+        evidence_dir=shared_ev_dir,
+    )
+    assert outcome_fresh_passive == "REPEGGED"
+    assert len(broker.replaced) == 1
+
+    # 6. R4 P1 #2: _merge_ssr_until_value never truncates [:10] or lets valid date overwrite
+    #    a malformed fail-closed entry; non-string values escalate to CORRUPT.
+    merged_bad = _merge_ssr_until_value(None, "2026-12-01bad", treat_empty_as_corrupt=True)
+    assert merged_bad == "2026-12-01bad"
+    assert is_row_ssr_active(
+        None, symbol="NVDA", ssr_active_until_by_symbol={"NVDA": merged_bad}, now_utc=now_rth
+    )
+    assert (
+        _merge_ssr_until_value(merged_bad, "2026-12-01", treat_empty_as_corrupt=True)
+        == "2026-12-01bad"
+    )
+    assert (
+        _merge_ssr_until_value("2026-12-01", "2026-12-01bad", treat_empty_as_corrupt=True)
+        == "2026-12-01bad"
+    )
+    assert _merge_ssr_until_value(None, 12345, treat_empty_as_corrupt=True) == "CORRUPT"
+    assert _merge_ssr_until_value(None, "", treat_empty_as_corrupt=True) == "CORRUPT"

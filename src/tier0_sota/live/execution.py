@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import queue
+import re
 import threading
 import time
 from collections import deque
@@ -1343,15 +1344,22 @@ def reconcile_pending_entry_repeg(
             quotes = data.get_stock_latest_quote(
                 StockLatestQuoteRequest(symbol_or_symbols=repeg.symbol, feed=feed)
             )
+            quote_now = now_utc or (
+                datetime.fromtimestamp(now_epoch, tz=UTC)
+                if now_s is not None
+                else datetime.now(UTC)
+            )
             quote = quotes.get(repeg.symbol) if isinstance(quotes, Mapping) else None
             q_ts = getattr(quote, "timestamp", None)
-            quote_fresh = True
             if isinstance(q_ts, datetime):
                 q_ts_utc = (
                     q_ts.astimezone(UTC) if q_ts.tzinfo is not None else q_ts.replace(tzinfo=UTC)
                 )
-                age_s = (repeg_now_utc - q_ts_utc).total_seconds()
+                age_s = (quote_now - q_ts_utc).total_seconds()
                 quote_fresh = 0.0 <= age_s <= 5.0
+            else:
+                # Active SSR short repeg fails closed on missing or non-datetime quote timestamps.
+                quote_fresh = not ssr_active_now
             if quote_fresh:
                 bid = _parse_positive_decimal(getattr(quote, "bid_price", None))
                 ask = _parse_positive_decimal(getattr(quote, "ask_price", None))
@@ -23356,18 +23364,34 @@ def run_execution(
         for s_u, until_d in persisted_ssr_map.items():
             ssr_active_symbols[s_u] = until_d.isoformat()
         raw_doc_ssr = doc.get("ssr_active_symbols")
-        if isinstance(raw_doc_ssr, Mapping):
+        if raw_doc_ssr is not None and not isinstance(raw_doc_ssr, Mapping):
+            ssr_ledger_corrupt = True
+            ssr_ledger_state["corrupt"] = True
+        elif isinstance(raw_doc_ssr, Mapping):
             for s_k, s_v in raw_doc_ssr.items():
                 s_u = str(s_k or "").strip().upper()
-                if s_u and isinstance(s_v, str) and s_v.strip():
-                    until_iso = s_v.strip()[:10]
-                    prev_iso = ssr_active_symbols.get(s_u)
-                    if prev_iso is None or until_iso > prev_iso:
-                        ssr_active_symbols[s_u] = until_iso
+                if not s_u:
+                    ssr_ledger_corrupt = True
+                    ssr_ledger_state["corrupt"] = True
+                    continue
+                merged_val = _merge_ssr_until_value(
+                    ssr_active_symbols.get(s_u), s_v, treat_empty_as_corrupt=True
+                )
+                if merged_val is not None:
+                    ssr_active_symbols[s_u] = merged_val
         for s_k, s_row in list(rows.items()):
             if is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
-                u_iso = str(s_row.get("ssr_active_until_date") or "").strip()[:10]
-                ssr_active_symbols.setdefault(s_k, u_iso or cur_et_day.isoformat())
+                raw_row_until = s_row.get("ssr_active_until_date")
+                row_cand = (
+                    cur_et_day.isoformat()
+                    if (raw_row_until is None or raw_row_until == "")
+                    else raw_row_until
+                )
+                merged_row_u = _merge_ssr_until_value(
+                    ssr_active_symbols.get(s_k), row_cand, treat_empty_as_corrupt=False
+                )
+                if merged_row_u is not None:
+                    ssr_active_symbols[s_k] = merged_row_u
             row_until = ssr_active_symbols.get(s_k)
             if ssr_ledger_corrupt or (
                 row_until is not None
@@ -23378,9 +23402,11 @@ def run_execution(
                 updated_row = dict(s_row)
                 updated_row["ssr_active"] = True
                 if ssr_ledger_corrupt:
-                    cur_iso = cur_et_day.isoformat()
+                    eff_corrupt_until = _merge_ssr_until_value(
+                        row_until, cur_et_day.isoformat(), treat_empty_as_corrupt=False
+                    )
                     updated_row["ssr_active_until_date"] = (
-                        max(row_until, cur_iso) if row_until is not None else cur_iso
+                        eff_corrupt_until or cur_et_day.isoformat()
                     )
                 elif row_until is not None:
                     updated_row["ssr_active_until_date"] = row_until
@@ -26546,6 +26572,48 @@ def _lookup_mover_prior_close(manifest_dir: Path, symbol: str) -> Decimal | None
         if val.is_finite() and val > 0:
             return val
     return None
+
+
+_SSR_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def _parse_ssr_iso_date_strict(raw: str) -> date | None:
+    if _SSR_STRICT_ISO_DATE_RE.match(raw):
+        try:
+            return date.fromisoformat(raw)
+        except ValueError:
+            return None
+    return None
+
+
+def _merge_ssr_until_value(
+    existing: str | None,
+    raw_val: Any,
+    *,
+    treat_empty_as_corrupt: bool = False,
+) -> str | None:
+    """Merge SSR active-until values fail-closed without [:10] truncation."""
+    cand: str | None
+    if raw_val is None:
+        cand = "CORRUPT" if treat_empty_as_corrupt else None
+    elif isinstance(raw_val, date) and not isinstance(raw_val, datetime):
+        cand = raw_val.isoformat()
+    elif isinstance(raw_val, str):
+        stripped = raw_val.strip()
+        cand = stripped or ("CORRUPT" if treat_empty_as_corrupt else None)
+    else:
+        cand = "CORRUPT"
+    if cand is None:
+        return existing
+    if existing is None:
+        return cand
+    ex_d = _parse_ssr_iso_date_strict(existing)
+    ca_d = _parse_ssr_iso_date_strict(cand)
+    if ex_d is None:
+        return existing  # Never overwrite an existing malformed fail-closed entry.
+    if ca_d is None:
+        return cand  # Escalate malformed incoming value fail-closed.
+    return cand if ca_d > ex_d else existing
 
 
 def _lookup_mover_ssr_active(
