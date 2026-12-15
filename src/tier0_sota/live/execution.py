@@ -13468,6 +13468,27 @@ def _coverage_rows(
                         reason = "CROSSED_STOP_COVER_SHORTFALL"
             synthetic_shares = remainder if not reason else market_covered
             unprotected_shares = remainder - synthetic_shares
+            # Record the process arm independently of price freshness and heartbeat.
+            # A resting GTC is dormant off hours. An arm alone grants no coverage.
+            process_only_armed = 0
+            if (
+                session in {"PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"}
+                and lane_orders is not None
+                and guard is not None
+                and not guard.triggered
+            ):
+                parent_id = str(getattr(guard.parent, "id", "") or guard.client_id)
+                arm = lane.supervised_stops.get(parent_id)
+                if (
+                    arm is not None
+                    and arm.status == "ARMED"
+                    and arm.session == session
+                    and arm.symbol == sym
+                    and arm.side == side
+                    and arm.account == acct
+                    and arm.broker_order_id == parent_id
+                ):
+                    process_only_armed = min(arm.qty, max(0, int(remainder - exit_qty)))
             if whole < 1:
                 owner_held_transition: str | None = "FRACTIONAL_SHARES_NO_GTC_STOP"
             elif native_shares >= whole:
@@ -13517,6 +13538,7 @@ def _coverage_rows(
                     ),
                     "unknown_stop_shares": min(whole, int(unknown_stop_qty)),
                     "synthetically_supervised_shares": synthetic_shares,
+                    "process_only_armed_shares": process_only_armed,
                     "unprotected_shares_count": unprotected_shares,
                     "fractional_unprotected_qty": str(abs_qty - whole),
                     "mode": mode,
@@ -13779,6 +13801,7 @@ def build_lossless_coverage_record(
         "synthetically_supervised_shares": sum(
             row["synthetically_supervised_shares"] for row in rows
         ),
+        "process_only_armed_shares": sum(row["process_only_armed_shares"] for row in rows),
         "unprotected_shares_count": unprotected,
         "fractional_unprotected_qty": str(fractional),
         "fractional_protection_policy": {
@@ -22459,6 +22482,7 @@ def run_execution(
                 "position_shares_total": record["position_shares_total"],
                 "natively_protected_shares": record["natively_protected_shares"],
                 "synthetically_supervised_shares": record["synthetically_supervised_shares"],
+                "process_only_armed_shares": record["process_only_armed_shares"],
                 "unprotected_shares_count": unprotected,
                 "inputs_hash": record["inputs_hash"],
             }

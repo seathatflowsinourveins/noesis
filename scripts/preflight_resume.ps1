@@ -130,6 +130,16 @@ function Write-InfoLine {
     }
 }
 
+function Test-OmniHealthReply {
+    param($Reply)
+    if ($null -ne $Reply -and -not ($Reply -is [array]) -and
+        $Reply -is [System.Management.Automation.PSCustomObject]) {
+        $status = $Reply.PSObject.Properties['status']
+        return ($null -ne $status -and $status.Value -is [string] -and $status.Value -eq "ok")
+    }
+    return $false
+}
+
 function Test-TcpPortOpen {
     param([string]$HostName, [int]$Port, [int]$TimeoutMs = 250)
     $client = [System.Net.Sockets.TcpClient]::new()
@@ -1019,8 +1029,8 @@ $OmniUrl = "http://127.0.0.1:20128/api/health"
 $OmniHealthy = $false
 try {
     $omniResp = Invoke-WebRequest -Uri $OmniUrl -TimeoutSec 3 -UseBasicParsing -ErrorAction Stop
-    $omniBody = $omniResp.Content | ConvertFrom-Json
-    $OmniHealthy = ($omniResp.StatusCode -eq 200 -and $omniBody.status -eq "ok")
+    $omniBody = $omniResp.Content | ConvertFrom-Json -NoEnumerate
+    $OmniHealthy = ($omniResp.StatusCode -eq 200 -and (Test-OmniHealthReply $omniBody))
 } catch {
     $OmniHealthy = $false
 }
@@ -1041,8 +1051,8 @@ if (-not $OmniHealthy -and $Reconcile) {
             Start-Sleep -Seconds 1
             try {
                 $omniResp2 = Invoke-WebRequest -Uri $OmniUrl -TimeoutSec 2 -UseBasicParsing -ErrorAction Stop
-                $omniBody2 = $omniResp2.Content | ConvertFrom-Json
-                if ($omniResp2.StatusCode -eq 200 -and $omniBody2.status -eq "ok") {
+                $omniBody2 = $omniResp2.Content | ConvertFrom-Json -NoEnumerate
+                if ($omniResp2.StatusCode -eq 200 -and (Test-OmniHealthReply $omniBody2)) {
                     $OmniHealthy = $true
                     break
                 }
