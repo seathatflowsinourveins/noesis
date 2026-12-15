@@ -169,7 +169,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
-      contents: read
+      contents: read # checkout repository and read base commit tree for provenance check
+      actions: read # verify .test_durations anchor run, jobs, and JUnit artifacts
     steps:
       - name: Harden runner (egress audit)
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -200,6 +201,49 @@ jobs:
 
       - name: AST rules
         run: uv run --no-sync ast-grep scan --config sgconfig.yml
+
+      - name: Verify .test_durations provenance against GitHub Actions API
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          set -euo pipefail
+          uv run --no-sync python - <<'PYEOF'
+          import os
+          from pathlib import Path
+          from tests.test_github_landing_governance import (
+              _make_github_api_fetchers,
+              _verify_test_durations_with_github_evidence,
+          )
+
+          token = os.environ.get("GH_TOKEN", "").strip()
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          event_name = os.environ.get("GITHUB_EVENT_NAME", "").strip()
+          github_ref = os.environ.get("GITHUB_REF", "").strip()
+          github_sha = os.environ.get("GITHUB_SHA", "").strip()
+          base_sha = os.environ.get("BASE_SHA", "").strip()
+          if not token or not repo:
+              raise SystemExit("Missing GH_TOKEN or GITHUB_REPOSITORY for provenance verification")
+          if base_sha == "0" * 40:
+              base_sha = ""
+          fetch_json, fetch_bytes = _make_github_api_fetchers(token)
+          summary = _verify_test_durations_with_github_evidence(
+              repo_root=Path("."),
+              repo_slug=repo,
+              fetch_json=fetch_json,
+              fetch_bytes=fetch_bytes,
+              base_sha=base_sha or None,
+              event_name=event_name or None,
+              github_ref=github_ref or None,
+              github_sha=github_sha or None,
+          )
+          print("TEST_DURATIONS_GITHUB_PROVENANCE_OK", summary)
+          PYEOF
 
   types-and-dependencies:
     name: Types & Dependencies
@@ -299,7 +343,7 @@ jobs:
         run: systemd-analyze verify --man=no docker/systemd/*.service docker/systemd/*.timer
 
   pytest-shard-1:
-    name: Parallel Pytest (Shard 1/4)
+    name: Parallel Pytest (Shard 1/5)
     needs: [change-scope]
     if: needs.change-scope.outputs.docs_only != 'true'
     permissions:
@@ -307,10 +351,10 @@ jobs:
     uses: ./.github/workflows/_pytest-shard.yml # zizmor: ignore[self-repository]
     with:
       shard_index: 1
-      shard_total: 4
+      shard_total: 5
 
   pytest-shard-2:
-    name: Parallel Pytest (Shard 2/4)
+    name: Parallel Pytest (Shard 2/5)
     needs: [change-scope]
     if: needs.change-scope.outputs.docs_only != 'true'
     permissions:
@@ -318,10 +362,10 @@ jobs:
     uses: ./.github/workflows/_pytest-shard.yml # zizmor: ignore[self-repository]
     with:
       shard_index: 2
-      shard_total: 4
+      shard_total: 5
 
   pytest-shard-3:
-    name: Parallel Pytest (Shard 3/4)
+    name: Parallel Pytest (Shard 3/5)
     needs: [change-scope]
     if: needs.change-scope.outputs.docs_only != 'true'
     permissions:
@@ -329,10 +373,10 @@ jobs:
     uses: ./.github/workflows/_pytest-shard.yml # zizmor: ignore[self-repository]
     with:
       shard_index: 3
-      shard_total: 4
+      shard_total: 5
 
   pytest-shard-4:
-    name: Parallel Pytest (Shard 4/4)
+    name: Parallel Pytest (Shard 4/5)
     needs: [change-scope]
     if: needs.change-scope.outputs.docs_only != 'true'
     permissions:
@@ -340,7 +384,18 @@ jobs:
     uses: ./.github/workflows/_pytest-shard.yml # zizmor: ignore[self-repository]
     with:
       shard_index: 4
-      shard_total: 4
+      shard_total: 5
+
+  pytest-shard-5:
+    name: Parallel Pytest (Shard 5/5)
+    needs: [change-scope]
+    if: needs.change-scope.outputs.docs_only != 'true'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/_pytest-shard.yml # zizmor: ignore[self-repository]
+    with:
+      shard_index: 5
+      shard_total: 5
 
   safety-evals-and-containers:
     name: Safety Evals, Formal Specs & Container Checks
@@ -494,6 +549,7 @@ jobs:
         pytest-shard-2,
         pytest-shard-3,
         pytest-shard-4,
+        pytest-shard-5,
         safety-evals-and-containers,
         docs-governance-pytest,
       ]
@@ -508,7 +564,7 @@ jobs:
         with:
           egress-policy: audit
 
-      - name: Enforce fast gate, 4 independent pytest shards, safety evals and docs-only parity (fail-closed)
+      - name: Enforce fast gate, 5 independent pytest shards, safety evals and docs-only parity (fail-closed)
         shell: bash
         env:
           SCOPE_RESULT: ${{ needs.change-scope.result }}
@@ -522,6 +578,7 @@ jobs:
           PYTEST_SHARD_2_RESULT: ${{ needs.pytest-shard-2.result }}
           PYTEST_SHARD_3_RESULT: ${{ needs.pytest-shard-3.result }}
           PYTEST_SHARD_4_RESULT: ${{ needs.pytest-shard-4.result }}
+          PYTEST_SHARD_5_RESULT: ${{ needs.pytest-shard-5.result }}
           SAFETY_EVALS_RESULT: ${{ needs.safety-evals-and-containers.result }}
           DOCS_PYTEST_RESULT: ${{ needs.docs-governance-pytest.result }}
         run: |
@@ -536,10 +593,11 @@ jobs:
             echo "| \`types-and-dependencies\` | \`${TYPES_RESULT}\` |"
             echo "| \`formal-and-docs\` | \`${FORMAL_RESULT}\` |"
             echo "| \`shell-and-units\` | \`${SHELL_RESULT}\` |"
-            echo "| \`pytest-shard-1\` | \`${PYTEST_SHARD_1_RESULT}\` |"
-            echo "| \`pytest-shard-2\` | \`${PYTEST_SHARD_2_RESULT}\` |"
-            echo "| \`pytest-shard-3\` | \`${PYTEST_SHARD_3_RESULT}\` |"
-            echo "| \`pytest-shard-4\` | \`${PYTEST_SHARD_4_RESULT}\` |"
+            echo "| \`pytest-shard-1\` | \`${PYTEST_SHARD_1_RESULT:-}\` |"
+            echo "| \`pytest-shard-2\` | \`${PYTEST_SHARD_2_RESULT:-}\` |"
+            echo "| \`pytest-shard-3\` | \`${PYTEST_SHARD_3_RESULT:-}\` |"
+            echo "| \`pytest-shard-4\` | \`${PYTEST_SHARD_4_RESULT:-}\` |"
+            echo "| \`pytest-shard-5\` | \`${PYTEST_SHARD_5_RESULT:-}\` |"
             echo "| \`safety-evals-and-containers\` | \`${SAFETY_EVALS_RESULT}\` |"
             echo "| \`docs-governance-pytest\` | \`${DOCS_PYTEST_RESULT}\` |"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -570,7 +628,7 @@ jobs:
               exit 1
             fi
             bad_shards=()
-            for idx in 1 2 3 4; do
+            for idx in 1 2 3 4 5; do
               var="PYTEST_SHARD_${idx}_RESULT"
               val="${!var:-}"
               if [[ "$val" != "skipped" && "$val" != "success" ]]; then
@@ -589,7 +647,7 @@ jobs:
             exit 0
           fi
           bad_shards=()
-          for idx in 1 2 3 4; do
+          for idx in 1 2 3 4 5; do
             var="PYTEST_SHARD_${idx}_RESULT"
             val="${!var:-}"
             if [[ "$val" != "success" ]]; then

@@ -32,6 +32,7 @@ WIN_SERVE_PS1 = REMOTE_DIR / "setup_noesis_windows_tailscale_serve.ps1"
 DOCTOR_SH = REMOTE_DIR / "noesis_remote_doctor.sh"
 
 EXPECTED_ORCA_VERSION = "1.4.288"
+EXPECTED_PREFERRED_ORCA_RUNTIME_VERSION = "1.4.308"
 EXPECTED_ORCA_SHA256 = "a99094e13d24133f0957e1446ae64198d91a93575246da7b5f16bece497deaf6"
 EXPECTED_ORCA_DESKTOP_DEB_SHA256 = (
     "95ae83e58aff9e8dafcebd10c3004b217efcd7a22500bb327aca3b1f60b7da7a"
@@ -7706,14 +7707,105 @@ def test_item57_adr_runbook_and_manifest_convergence() -> None:
     assert practice["wsl_orca_gui_retired"] is True
     assert practice["wsl_orca_gui_network_pairings"] == 0
     assert "--mobile --relay" in practice["wsl_orca_phone_relay_command"]
-    live_orca_ver = manifest["sota_model_and_framework_policy"]["runtime_defaults"]["orca"][
-        "version"
-    ]
-    assert tuple(int(p) for p in live_orca_ver.split(".")) >= tuple(
-        int(p) for p in EXPECTED_ORCA_VERSION.split(".")
+    _assert_llm_manifest_orca_versions(manifest)
+
+
+def _assert_llm_manifest_orca_versions(manifest: dict[str, object]) -> None:
+    """Bind installer-pinned Orca manifest fields strictly to EXPECTED_ORCA_VERSION."""
+    upstream_hooks = manifest["upstream_native_hooks"]
+    assert isinstance(upstream_hooks, dict)
+    hooks_orca = upstream_hooks["orca"]
+    assert isinstance(hooks_orca, dict)
+    hooks_orca_ver = hooks_orca["version"]
+
+    messaging = manifest["cross_session_messaging"]
+    assert isinstance(messaging, dict)
+    tier1_messaging = messaging["tier1_cross_runtime"]
+    assert isinstance(tier1_messaging, dict)
+    messaging_orca_ver = tier1_messaging["version"]
+
+    policy = manifest["sota_model_and_framework_policy"]
+    assert isinstance(policy, dict)
+    runtime_defaults = policy["runtime_defaults"]
+    assert isinstance(runtime_defaults, dict)
+    preferred_orca = runtime_defaults["orca"]
+    assert isinstance(preferred_orca, dict)
+    preferred_orca_ver = preferred_orca["version"]
+
+    assert hooks_orca_ver == EXPECTED_ORCA_VERSION, (
+        "upstream_native_hooks.orca.version drifted: "
+        f"{hooks_orca_ver!r} != {EXPECTED_ORCA_VERSION!r}"
     )
-    assert manifest["upstream_native_hooks"]["orca"]["version"] == live_orca_ver
-    assert manifest["cross_session_messaging"]["tier1_cross_runtime"]["version"] == live_orca_ver
+    assert messaging_orca_ver == EXPECTED_ORCA_VERSION, (
+        "cross_session_messaging.tier1_cross_runtime.version drifted: "
+        f"{messaging_orca_ver!r} != {EXPECTED_ORCA_VERSION!r}"
+    )
+    assert preferred_orca_ver == EXPECTED_PREFERRED_ORCA_RUNTIME_VERSION, (
+        "sota_model_and_framework_policy.runtime_defaults.orca.version drifted: "
+        f"{preferred_orca_ver!r} != {EXPECTED_PREFERRED_ORCA_RUNTIME_VERSION!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("hooks_ver", "messaging_ver", "preferred_ver", "should_pass"),
+    [
+        (
+            EXPECTED_ORCA_VERSION,
+            EXPECTED_ORCA_VERSION,
+            EXPECTED_PREFERRED_ORCA_RUNTIME_VERSION,
+            True,
+        ),
+        (
+            EXPECTED_PREFERRED_ORCA_RUNTIME_VERSION,
+            EXPECTED_ORCA_VERSION,
+            EXPECTED_PREFERRED_ORCA_RUNTIME_VERSION,
+            False,
+        ),
+        (
+            EXPECTED_ORCA_VERSION,
+            EXPECTED_PREFERRED_ORCA_RUNTIME_VERSION,
+            EXPECTED_PREFERRED_ORCA_RUNTIME_VERSION,
+            False,
+        ),
+        (
+            EXPECTED_ORCA_VERSION,
+            EXPECTED_ORCA_VERSION,
+            "99.0.0",
+            False,
+        ),
+        (
+            EXPECTED_PREFERRED_ORCA_RUNTIME_VERSION,
+            EXPECTED_PREFERRED_ORCA_RUNTIME_VERSION,
+            EXPECTED_PREFERRED_ORCA_RUNTIME_VERSION,
+            False,
+        ),
+        (
+            "99.0.0",
+            "99.0.0",
+            "99.0.0",
+            False,
+        ),
+    ],
+)
+def test_item57_llm_manifest_orca_pin_drift_fails_closed(
+    hooks_ver: str,
+    messaging_ver: str,
+    preferred_ver: str,
+    should_pass: bool,
+) -> None:
+    """Exact Orca pin checks reject single-field, dual-installer, and triple-field drift."""
+    synthetic_manifest: dict[str, object] = {
+        "upstream_native_hooks": {"orca": {"version": hooks_ver}},
+        "cross_session_messaging": {"tier1_cross_runtime": {"version": messaging_ver}},
+        "sota_model_and_framework_policy": {
+            "runtime_defaults": {"orca": {"version": preferred_ver}}
+        },
+    }
+    if should_pass:
+        _assert_llm_manifest_orca_versions(synthetic_manifest)
+    else:
+        with pytest.raises(AssertionError):
+            _assert_llm_manifest_orca_versions(synthetic_manifest)
 
 
 @pytest.mark.skipif(

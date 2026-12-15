@@ -429,10 +429,13 @@ def test_paper_farm_entry_planning_wave12a_compatibility_and_grand_ranking_align
     tmp_path: pathlib.Path,
 ) -> None:
     """paper_farm integrates Wave 12A decisive sizing, ADR-0039 auto-leverage, and grand ranking."""
-    from datetime import UTC, datetime, timedelta
-
-    causal_now = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=5)
-    sim = FaultInjectingAlpacaSim(session="PRE_MARKET", start=causal_now)
+    fixed_premarket = datetime(2026, 3, 10, 12, 0, tzinfo=UTC)
+    sim = FaultInjectingAlpacaSim(session="PRE_MARKET", start=fixed_premarket)
+    sim_pa2 = FaultInjectingAlpacaSim(session="PRE_MARKET", start=fixed_premarket)
+    sim_pa3 = FaultInjectingAlpacaSim(session="PRE_MARKET", start=fixed_premarket)
+    assert sim.now == fixed_premarket
+    assert sim_pa2.now == fixed_premarket
+    assert sim_pa3.now == fixed_premarket
     sim.set_account(equity="100000", last_equity="100000", multiplier="4")
     sim.set_asset("NVDA", marginable=True, shortable=True, margin_requirement_long="25")
     sim.set_asset("KRSA", marginable=True, shortable=False, margin_requirement_long="50")
@@ -442,8 +445,8 @@ def test_paper_farm_entry_planning_wave12a_compatibility_and_grand_ranking_align
         paper_dir,
         alpaca_clients={
             "ALPACA_PA1": sim,
-            "ALPACA_PA2": FaultInjectingAlpacaSim(session="PRE_MARKET"),
-            "ALPACA_PA3": FaultInjectingAlpacaSim(session="PRE_MARKET"),
+            "ALPACA_PA2": sim_pa2,
+            "ALPACA_PA3": sim_pa3,
         },
     )
     runner.refresh_accounts(farm, sim.now, "PRE_MARKET", publish=False)
@@ -599,6 +602,26 @@ def test_paper_farm_entry_planning_wave12a_compatibility_and_grand_ranking_align
     bad_doc["grand_market_ranking"]["live_execution_enabled"] = True
     with pytest.raises(PermissionError, match="grand_market_ranking"):
         pf._paper_scanner_rows(bad_doc, {})
+
+    # Genuine future-dated scanner timestamp fails closed on the real temporal guard.
+    future_doc = json.loads(json.dumps(scanner_doc))
+    future_doc["generated_at_utc"] = (datetime.now(UTC) + timedelta(hours=1)).isoformat()
+    future_rows = pf._paper_scanner_rows(future_doc, {"NVDA": 0.008})
+    assert (
+        future_rows["NVDA"]["shared_ranking_gate_source_reason"] == "UNAVAILABLE_TEMPORAL_VIOLATION"
+    )
+    assert future_rows["NVDA"]["shared_ranking_gate_blocked"] is True
+    assert future_rows["NVDA"]["extreme_mover_eligible"] is False
+    future_rows["NVDA"]["conviction_stage"] = "STAGE2_VOL_MARGIN"
+    assert (
+        farm.route_situations(
+            future_rows["NVDA"],
+            future_rows,
+            macro_regime=1,
+            session="PRE_MARKET",
+        )
+        is None
+    )
 
 
 def test_grand_rank_posteriors_are_used_once_and_missing_counts_fail_closed() -> None:

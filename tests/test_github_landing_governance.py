@@ -7,9 +7,13 @@ Offline only: these tests read committed files (workflows, the ruleset snapshot,
 
 from __future__ import annotations
 
+import ast
+import base64
 import copy
 import hashlib
+import io
 import json
+import math
 import os
 import re
 import shlex
@@ -19,7 +23,13 @@ import subprocess
 import sys
 import textwrap
 import tomllib
-from datetime import date
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+import zipfile
+from collections.abc import Callable, Mapping
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -160,6 +170,7 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
                 "pytest-shard-2",
                 "pytest-shard-3",
                 "pytest-shard-4",
+                "pytest-shard-5",
                 "safety-evals-and-containers",
                 "docs-governance-pytest",
             }
@@ -430,6 +441,12 @@ def test_pr_automation_tool_pins_and_parallel_gates() -> None:
     ]
     assert "pytest-xdist>=3.8.0" in groups["dev"]
     assert "pytest-split==0.11.0" in groups["dev"]
+    upstream_map = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    assert "pytest-split" in upstream_map["layers"]["L7"]["winners"]
+    assert upstream_map["files"][".github/workflows/_pytest-shard.yml"]["upstream"] == (
+        "jerry-git/pytest-split"
+    )
+    assert upstream_map["files"][".test_durations"]["upstream"] == "jerry-git/pytest-split"
     thread_vars = {
         "OPENBLAS_NUM_THREADS",
         "OMP_NUM_THREADS",
@@ -533,27 +550,51 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         job = ci_jobs[job_id]
         assert not {"needs", "if", "strategy", "continue-on-error"} & job.keys()
         assert job["runs-on"] == "ubuntu-latest"
-        assert job["permissions"] == {"contents": "read"}
+        expected_perms = (
+            {"contents": "read", "actions": "read"}
+            if job_id == "fast-quality-gate"
+            else {"contents": "read"}
+        )
+        assert job["permissions"] == expected_perms
         steps = job["steps"]
         if job_id != "shell-and-units":
             (setup,) = [s for s in steps if s.get("uses", "").startswith("astral-sh/setup-uv@")]
             assert setup["with"]["save-cache"] is False
             commands = ["uv sync --frozen --no-progress", *commands]
-        assert [s["run"] for s in steps if "run" in s] == commands
+        run_steps = [s for s in steps if "run" in s]
+        if job_id == "fast-quality-gate":
+            assert [s["run"] for s in run_steps[:-1]] == commands
+            verify_step = run_steps[-1]
+            assert (
+                verify_step["name"]
+                == "Verify .test_durations provenance against GitHub Actions API"
+            )
+            assert verify_step.get("shell") == "bash"
+            verify_env = verify_step.get("env", {})
+            assert verify_env.get("GH_TOKEN") == "${{ secrets.GITHUB_TOKEN }}"
+            assert verify_env.get("GITHUB_REPOSITORY") == "${{ github.repository }}"
+            assert verify_env.get("GITHUB_REF") == "${{ github.ref }}"
+            assert verify_env.get("GITHUB_SHA") == "${{ github.sha }}"
+            assert "BASE_SHA" in verify_env
+            assert "_make_github_api_fetchers" in verify_step["run"]
+            assert "_verify_test_durations_with_github_evidence" in verify_step["run"]
+        else:
+            assert [s["run"] for s in run_steps] == commands
         assert all(s.get("name") for s in steps)
         assert all("if" not in s and "continue-on-error" not in s for s in steps)
 
     workflows = _load_workflows()
     ci_jobs = workflows["ci.yml"]["jobs"]
     assert "pytest-shards" not in ci_jobs
-    for shard_idx in range(1, 5):
+    assert "pytest-shard-6" not in ci_jobs
+    for shard_idx in range(1, 6):
         shard_job = ci_jobs[f"pytest-shard-{shard_idx}"]
-        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/4)"
+        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/5)"
         assert shard_job["needs"] == ["change-scope"]
         assert shard_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
         assert shard_job["permissions"] == {"contents": "read"}
         assert shard_job["uses"] == "./.github/workflows/_pytest-shard.yml"
-        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": 4}
+        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": 5}
         assert "strategy" not in shard_job
 
     shard_wf = workflows["_pytest-shard.yml"]
@@ -562,9 +603,17 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     assert wf_inputs["shard_index"]["required"] is True
     assert wf_inputs["shard_total"]["type"] == "number"
     assert wf_inputs["shard_total"]["required"] is True
+    shard_job_def = shard_wf["jobs"]["pytest-shard"]
+    assert shard_job_def["timeout-minutes"] == 15
+    (shard_checkout,) = [
+        s for s in shard_job_def["steps"] if s.get("uses", "").startswith("actions/checkout@")
+    ]
+    assert shard_checkout["with"]["fetch-depth"] == 0
+    assert shard_checkout["with"]["persist-credentials"] is False
     assert "default" not in wf_inputs["shard_total"]
 
     pytest_job = shard_wf["jobs"]["pytest-shard"]
+    assert pytest_job["timeout-minutes"] == 15
     pytest_runs = "\n".join(str(s.get("run", "")) for s in pytest_job["steps"])
     for cmd in (
         "env -u INSPECT_LOG_DIR TMPDIR=/tmp",
@@ -786,48 +835,58 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             )
             assert out_lines["docs_only"] == expected, (label, proc.stdout, out_lines)
 
-        # Exercise the final non-cancelled aggregator gate fail-closed across all 4 shards.
+        # Exercise the final non-cancelled aggregator gate fail-closed across all 5 shards.
         (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
         agg_script = str(agg_step["run"])
         summary_file = tmp_path / "ci_gate_summary.md"
+        for idx in range(1, 6):
+            assert (
+                agg_step["env"][f"PYTEST_SHARD_{idx}_RESULT"]
+                == f"${{{{ needs.pytest-shard-{idx}.result }}}}"
+            )
 
         def _run_agg(
             *,
             scope_r: str,
             docs_only: str,
             fast_r: str,
-            shards: tuple[str, str, str, str],
+            shards: tuple[str, str, str, str, str],
             evals_r: str,
             docs_pytest_r: str,
             static_results: dict[str, str] | None = None,
+            omit_env_keys: tuple[str, ...] = (),
         ) -> subprocess.CompletedProcess[str]:
             summary_file.write_text("", encoding="utf-8")
+            env_map = {
+                "PATH": os.environ["PATH"],
+                "SCOPE_RESULT": scope_r,
+                "DOCS_ONLY": docs_only,
+                "CHANGED_COUNT": "2",
+                "FAST_RESULT": fast_r,
+                "TYPES_RESULT": "success",
+                "FORMAL_RESULT": "success",
+                "SHELL_RESULT": "success",
+                **(static_results or {}),
+                "PYTEST_SHARD_1_RESULT": shards[0],
+                "PYTEST_SHARD_2_RESULT": shards[1],
+                "PYTEST_SHARD_3_RESULT": shards[2],
+                "PYTEST_SHARD_4_RESULT": shards[3],
+                "PYTEST_SHARD_5_RESULT": shards[4],
+                "SAFETY_EVALS_RESULT": evals_r,
+                "DOCS_PYTEST_RESULT": docs_pytest_r,
+                "GITHUB_STEP_SUMMARY": str(summary_file),
+            }
+            for omit_key in omit_env_keys:
+                env_map.pop(omit_key, None)
             return subprocess.run(
                 [bash, "-c", agg_script],
-                env={
-                    "PATH": os.environ["PATH"],
-                    "SCOPE_RESULT": scope_r,
-                    "DOCS_ONLY": docs_only,
-                    "CHANGED_COUNT": "2",
-                    "FAST_RESULT": fast_r,
-                    "TYPES_RESULT": "success",
-                    "FORMAL_RESULT": "success",
-                    "SHELL_RESULT": "success",
-                    **(static_results or {}),
-                    "PYTEST_SHARD_1_RESULT": shards[0],
-                    "PYTEST_SHARD_2_RESULT": shards[1],
-                    "PYTEST_SHARD_3_RESULT": shards[2],
-                    "PYTEST_SHARD_4_RESULT": shards[3],
-                    "SAFETY_EVALS_RESULT": evals_r,
-                    "DOCS_PYTEST_RESULT": docs_pytest_r,
-                    "GITHUB_STEP_SUMMARY": str(summary_file),
-                },
+                env=env_map,
                 capture_output=True,
                 text=True,
             )
 
-        all_ok = ("success", "success", "success", "success")
-        all_skip = ("skipped", "skipped", "skipped", "skipped")
+        all_ok = ("success", "success", "success", "success", "success")
+        all_skip = ("skipped", "skipped", "skipped", "skipped", "skipped")
         for scope_r, docs_only, fast_r, shards, evals_r, docs_pytest_r, expected_rc in (
             ("success", "false", "success", all_ok, "success", "skipped", 0),
             ("success", "true", "success", all_skip, "skipped", "success", 0),
@@ -883,17 +942,24 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     assert proc.returncode == 1, (job_id, result, proc.stdout, proc.stderr)
                     assert job_id in proc.stdout
 
-        # On the code path, ANY single missing/cancelled/failed/skipped shard MUST fail closed
-        # and name the exact offending shard index in the gate error summary.
-        for bad_idx in range(1, 5):
+        # On the code path, ANY single missing/cancelled/failed/skipped shard across 1..5 MUST
+        # fail closed and name the exact offending shard. This explicitly covers the e30493
+        # post-step cancellation mode (PR #393 902s, main 49e9feeb 904s, PR #402 905s): even when
+        # every visible step (setup, pytest, sync_manifest, JUnit upload under !cancelled())
+        # succeeded before timeout-minutes: 15 triggered job cancellation, the aggregate gate MUST
+        # still fail closed on needs.pytest-shard-<N>.result == "cancelled".
+        assert pytest_job["timeout-minutes"] == 15
+        assert junit_upload["if"] == "${{ !cancelled() }}"
+        for bad_idx in range(1, 6):
             for bad_state in ("cancelled", "failure", "skipped", ""):
-                shards_list = ["success", "success", "success", "success"]
+                shards_list = ["success", "success", "success", "success", "success"]
                 shards_list[bad_idx - 1] = bad_state
                 shards_tuple = (
                     shards_list[0],
                     shards_list[1],
                     shards_list[2],
                     shards_list[3],
+                    shards_list[4],
                 )
                 proc = _run_agg(
                     scope_r="success",
@@ -911,16 +977,33 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     proc.stderr,
                 )
 
-        # On the docs-only path, ANY single cancelled/failed shard MUST also fail closed.
-        for bad_idx in range(1, 5):
+        # Completely omitting PYTEST_SHARD_5_RESULT from env MUST fail closed as empty.
+        missing_shard5_proc = _run_agg(
+            scope_r="success",
+            docs_only="false",
+            fast_r="success",
+            shards=all_ok,
+            evals_r="success",
+            docs_pytest_r="skipped",
+            omit_env_keys=("PYTEST_SHARD_5_RESULT",),
+        )
+        assert missing_shard5_proc.returncode == 1, (
+            missing_shard5_proc.stdout,
+            missing_shard5_proc.stderr,
+        )
+        assert "pytest-shard-5=empty" in (missing_shard5_proc.stdout + missing_shard5_proc.stderr)
+
+        # On the docs-only path, ANY single cancelled/failed shard across 1..5 MUST fail closed.
+        for bad_idx in range(1, 6):
             for bad_state in ("cancelled", "failure"):
-                shards_list = ["skipped", "skipped", "skipped", "skipped"]
+                shards_list = ["skipped", "skipped", "skipped", "skipped", "skipped"]
                 shards_list[bad_idx - 1] = bad_state
                 shards_tuple = (
                     shards_list[0],
                     shards_list[1],
                     shards_list[2],
                     shards_list[3],
+                    shards_list[4],
                 )
                 proc = _run_agg(
                     scope_r="success",
@@ -937,6 +1020,8 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     proc.stdout,
                     proc.stderr,
                 )
+
+    _assert_test_durations_governance(tmp_path)
 
 
 def test_parallel_review_uses_read_only_lanes_and_local_artifacts() -> None:
@@ -4646,3 +4731,2334 @@ def test_pr_auto_update_workflow_is_native_safe_and_never_force_pushes(tmp_path:
     bad_tsv = _run_update(prs_payload=bad_tsv_prs)
     assert bad_tsv.returncode != 0
     assert calls_log.read_text(encoding="utf-8") == ""
+
+
+TEST_DURATIONS_PATH = REPO_ROOT / ".test_durations"
+MODE_B_DEFAULT_DELTA_XML_REL = ".github/test-durations-delta.xml"
+SHA256_HEX = re.compile(r"^[0-9a-f]{64}$")
+TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION = "tier0.test-durations-provenance.v2"
+TEST_DURATIONS_MAX_AGE_DAYS = 90
+TEST_DURATIONS_MAX_FUTURE_SKEW_SECONDS = 300
+TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
+    "schema_version": TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+    "source_mode": "main_push_green_plus_local_delta",
+    "base_anchor": {
+        "schema_version": TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+        "source_mode": "main_push_green",
+        "workflow_file": ".github/workflows/ci.yml",
+        "event": "push",
+        "head_branch": "main",
+        "conclusion": "success",
+        "run_id": 49515255029,
+        "run_attempt": 1,
+        "head_sha": "111ad29051fdb1d1d6c0d9f8c2d94a84566821b3",
+        "checkout_sha": "111ad29051fdb1d1d6c0d9f8c2d94a84566821b3",
+        "tree_sha": "3dec159914566bbf40ba0bec3a3358f197fcf468",
+        "completed_at": "2026-12-15T10:23:55Z",
+        "expected_shard_count": 4,
+        "pair_count": 9624,
+        "pairs_sha256": "e6efb54ce9b34ff656f226cec8eaceab83cf9028b217229ef2751499c7c61e97",
+        "junit_artifacts": {
+            "junit-shard-1": {
+                "source_run_id": 49515255029,
+                "shard_index": 1,
+                "job_id": 152440329473,
+                "job_conclusion": "success",
+                "artifact_id": 16866609718,
+                "zip_sha256": ("a95012c3bc1dd1ad02005a1434012035ed48ca3ddd1704e4f84031d9e44904a9"),
+                "xml_sha256": ("4bb0eccd1d991a35538320e3b94e814adecfe99896118e91cf87733434478741"),
+                "classed_node_count": 2397,
+                "shard_pairs_sha256": (
+                    "9be6b4068cd1ce17908d8b5a0324cbe23f21f63bc5f788103d31fb36f48b63d9"
+                ),
+            },
+            "junit-shard-2": {
+                "source_run_id": 49515255029,
+                "shard_index": 2,
+                "job_id": 152440329249,
+                "job_conclusion": "success",
+                "artifact_id": 16866428687,
+                "zip_sha256": ("f03a7cb31dc46b8014b24b8964a9b824a83b52accf49f525770fe96b9d13d78f"),
+                "xml_sha256": ("ba3d3c7ae037c56bc76438040547f8056abfdb7e756d4d26a0b844cfe8e5f453"),
+                "classed_node_count": 2397,
+                "shard_pairs_sha256": (
+                    "38494c8358909cb947d8e6a0fa037b01389e3f922c5db70cf5b5eb2409e25219"
+                ),
+            },
+            "junit-shard-3": {
+                "source_run_id": 49515255029,
+                "shard_index": 3,
+                "job_id": 152440329354,
+                "job_conclusion": "success",
+                "artifact_id": 16866244406,
+                "zip_sha256": ("c60c1d977163c18835ef7e1ceb7fc822ffdb3438a405fdea08ae1c70efec32cd"),
+                "xml_sha256": ("2b26ec3b1ee34a0a30294eaf3e2e1cd72ffe95e84983501a75f30370423b4b3a"),
+                "classed_node_count": 2397,
+                "shard_pairs_sha256": (
+                    "3db71510c2611f948b99d16257e31c5d283c16d521b062fee3560ab3eb881787"
+                ),
+            },
+            "junit-shard-4": {
+                "source_run_id": 49515255029,
+                "shard_index": 4,
+                "job_id": 152440329865,
+                "job_conclusion": "success",
+                "artifact_id": 16868325258,
+                "zip_sha256": ("63f84133200880687c3ef4bb0ac31e908ce96fe87690063c2e0536a5bdc98204"),
+                "xml_sha256": ("cd4545acb6e90d0a4c9b523b85043c5cf2610d3bc807a057da5f5d8335f57f2e"),
+                "classed_node_count": 2433,
+                "shard_pairs_sha256": (
+                    "057165c69c574fbe48ee269f9c44208c60efb40d20ffb9b2b6ddc84c8b67b237"
+                ),
+            },
+        },
+        "provenance_sha256": "903978956f6690abe42574eb5edda5c18d660b6f55be370d64ed277d6b7353b9",
+    },
+    "local_delta": {
+        "attribution": "local_single_process_pytest_junit",
+        "command": (
+            "env -u INSPECT_LOG_DIR nice -n 19 uv run --no-sync pytest -p no:xdist "
+            "-p no:cacheprovider --junitxml=.github/test-durations-delta.xml "
+            "tests/test_dual_machine_remote.py::"
+            "test_item57_llm_manifest_orca_pin_drift_fails_closed "
+            "tests/test_convergence_evidence.py::test_scheduled_codex_model_sota_gate"
+        ),
+        "conclusion": "success",
+        "measured_at": "2026-12-15T11:20:23Z",
+        "base_pair_count": 9624,
+        "base_pairs_sha256": "e6efb54ce9b34ff656f226cec8eaceab83cf9028b217229ef2751499c7c61e97",
+        "unchanged_pair_count": 9624,
+        "added_node_ids": [
+            "tests/test_convergence_evidence.py::test_scheduled_codex_model_sota_gate[gpt-6.2-astra-1-FAIL]",
+            "tests/test_convergence_evidence.py::test_scheduled_codex_model_sota_gate[gpt-6.3-astra-0-PASS]",
+            "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[1.4.288-1.4.288-1.4.308-True]",
+            "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[1.4.288-1.4.288-99.0.0-False]",
+            "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[1.4.288-1.4.308-1.4.308-False]",
+            "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[1.4.308-1.4.288-1.4.308-False]",
+            "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[1.4.308-1.4.308-1.4.308-False]",
+            "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[99.0.0-99.0.0-99.0.0-False]",
+        ],
+        "removed_node_ids": [],
+        "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
+        "junit_xml_sha256": "c6bd3e9e28b25b5d9db47a1267925935ab3c21ab0ce25d0e21c27fa2eb71c0d3",
+        "delta_pairs_sha256": "b3c644dd0fd065321de178b83c177a7d110f29b4e38d837af49c9c57a162ab62",
+    },
+    "pair_count": 9632,
+    "pairs_sha256": "37916fa81b241cbf6e29ef7c230d83ff43a9863442e1270f03a79285f5b78fec",
+    "provenance_sha256": "fb12a620dfbca04b18dcdd89bf8f2db9762681323f71cbaead0ab056f85b98b2",
+}
+
+
+def _canonicalize_duration_float(value: object, label: str) -> float:
+    """Validate finite non-negative duration with canonical <=6-decimal float precision."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(
+            f"Invalid duration type for {label}: expected float, got {type(value).__name__}"
+        )
+    fval = float(value)
+    if not math.isfinite(fval) or fval < 0.0:
+        raise ValueError(
+            f"Invalid duration value for {label}: expected finite non-negative, got {value!r}"
+        )
+    if fval == 0.0:
+        fval = 0.0
+    if fval != round(fval, 6):
+        raise ValueError(
+            f"Non-canonical sub-microsecond precision rejected for {label}: "
+            f"{fval!r} != {round(fval, 6)!r}"
+        )
+    return fval
+
+
+def _validate_test_durations_schema(raw: object) -> dict[str, float]:
+    """Validate .test_durations is a non-empty dict[full_node_id, canonical_6dp_float]."""
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError(".test_durations must be a non-empty JSON object")
+    validated: dict[str, float] = {}
+    for key, value in raw.items():
+        if not isinstance(key, str) or not key or key != key.strip():
+            raise ValueError(f"Invalid .test_durations key (must be non-empty str): {key!r}")
+        file_part, sep, test_part = key.partition("::")
+        if not sep or not file_part.startswith("tests/") or not file_part.endswith(".py"):
+            raise ValueError(f"Invalid .test_durations full node_id key: {key!r}")
+        if not test_part.strip():
+            raise ValueError(f"Invalid .test_durations node_id missing test target: {key!r}")
+        validated[key] = _canonicalize_duration_float(value, repr(key))
+    return validated
+
+
+def _compute_test_durations_pairs_sha256(durations: dict[str, float]) -> str:
+    """Compute canonical SHA-256 over sorted (node_id, exact repr(float)) pairs."""
+    digest = hashlib.sha256()
+    for node_id in sorted(durations):
+        fval = float(durations[node_id])
+        if fval == 0.0:
+            fval = 0.0
+        digest.update(f"{node_id}\0{fval!r}\n".encode())
+    return digest.hexdigest()
+
+
+def _resolve_repo_relative_xml_path(repo_root: Path, raw_path: object) -> Path:
+    """Resolve a Mode B repo-relative JUnit XML path strictly inside repo_root."""
+    if not isinstance(raw_path, str) or not raw_path.strip() or raw_path != raw_path.strip():
+        raise ValueError(f"Invalid Mode B junit_xml_path: {raw_path!r}")
+    if "\\" in raw_path or raw_path.startswith("/") or not raw_path.endswith(".xml"):
+        raise ValueError(
+            f"Mode B junit_xml_path must be a relative POSIX .xml path, got {raw_path!r}"
+        )
+    rel = Path(raw_path)
+    if rel.is_absolute() or ".." in rel.parts or any(part in ("", ".") for part in rel.parts):
+        raise ValueError(f"Unsafe Mode B junit_xml_path traversal rejected: {raw_path!r}")
+    root_resolved = repo_root.resolve()
+    candidate = repo_root / rel
+    if candidate.is_symlink():
+        raise ValueError(f"Symlink Mode B junit_xml_path rejected: {raw_path!r}")
+    resolved = candidate.resolve()
+    if not resolved.is_relative_to(root_resolved) or resolved == root_resolved:
+        raise ValueError(f"Mode B junit_xml_path escapes repo_root: {raw_path!r}")
+    return resolved
+
+
+def _compute_provenance_sha256(provenance: dict[str, Any]) -> str:
+    """Compute canonical SHA-256 over a provenance receipt excluding provenance_sha256."""
+    body = {k: v for k, v in provenance.items() if k != "provenance_sha256"}
+    canonical = json.dumps(body, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def _seal_provenance_receipt(provenance: dict[str, Any]) -> dict[str, Any]:
+    """Return a deep copy of provenance with provenance_sha256 recomputed."""
+    sealed = copy.deepcopy(provenance)
+    sealed["provenance_sha256"] = _compute_provenance_sha256(sealed)
+    return sealed
+
+
+def _parse_utc_timestamp(raw: object, field_name: str, *, now_utc: datetime) -> datetime:
+    """Parse strict ISO-8601 UTC timestamp and enforce freshness and non-future bounds."""
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Invalid {field_name}: expected ISO-8601 UTC string, got {raw!r}")
+    text = raw.strip()
+    if not (text.endswith("Z") or text.endswith("+00:00")):
+        raise ValueError(f"Invalid {field_name}: must be UTC (Z or +00:00), got {raw!r}")
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"Unparseable {field_name}: {raw!r}") from exc
+    if parsed.tzinfo is None:
+        raise ValueError(f"Timezone-naive {field_name}: {raw!r}")
+    parsed_utc = parsed.astimezone(UTC)
+    max_future = now_utc + timedelta(seconds=TEST_DURATIONS_MAX_FUTURE_SKEW_SECONDS)
+    if parsed_utc > max_future:
+        raise ValueError(
+            f"Future {field_name} rejected: {parsed_utc.isoformat()} > {max_future.isoformat()}"
+        )
+    min_fresh = now_utc - timedelta(days=TEST_DURATIONS_MAX_AGE_DAYS)
+    if parsed_utc < min_fresh:
+        raise ValueError(
+            f"Stale {field_name} rejected: {parsed_utc.isoformat()} < {min_fresh.isoformat()}"
+        )
+    return parsed_utc
+
+
+def _build_junit_node_id_map(node_ids: set[str]) -> dict[tuple[str, str], str]:
+    """Map JUnit (classname, name) pairs to exact full pytest node_ids."""
+    mapping: dict[tuple[str, str], str] = {}
+    for nid in sorted(node_ids):
+        parts = nid.split("::")
+        mod = parts[0].removesuffix(".py").replace("/", ".")
+        key = (mod, parts[1]) if len(parts) == 2 else (f"{mod}.{'.'.join(parts[1:-1])}", parts[-1])
+        if key in mapping:
+            raise ValueError(f"Ambiguous JUnit (classname, name) collision for {key!r}")
+        mapping[key] = nid
+    return mapping
+
+
+def _extract_durations_from_junit_xml(
+    xml_bytes: bytes,
+    node_ids: set[str],
+    *,
+    require_all_passed: bool = False,
+) -> dict[str, float]:
+    """Extract full-node_id durations from a JUnit XML document with XXE rejection."""
+    if not xml_bytes or not xml_bytes.strip():
+        raise ValueError("Empty JUnit XML document rejected")
+    if b"<!DOCTYPE" in xml_bytes or b"<!ENTITY" in xml_bytes:
+        raise ValueError("Unsafe DTD/ENTITY declaration rejected in JUnit XML")
+    root = ET.fromstring(xml_bytes)  # noqa: S314
+    if require_all_passed:
+        suites = [root] if root.tag == "testsuite" else list(root.iter("testsuite"))
+        if not suites:
+            raise ValueError("Mode B delta JUnit XML missing <testsuite> element")
+        for suite in suites:
+            for attr in ("failures", "errors"):
+                raw_cnt = suite.attrib.get(attr, "0")
+                if int(raw_cnt) != 0:
+                    raise ValueError(f"Mode B delta JUnit XML requires {attr}==0, got {raw_cnt!r}")
+    key_map = _build_junit_node_id_map(node_ids)
+    extracted: dict[str, float] = {}
+    for tc in root.iter("testcase"):
+        cls = tc.attrib.get("classname", "")
+        name = tc.attrib.get("name", "")
+        if cls == "":
+            if require_all_passed:
+                raise ValueError(f"Mode B delta JUnit XML contains unclassed testcase {name!r}")
+            continue
+        key = (cls, name)
+        if key not in key_map:
+            raise ValueError(f"Unmatched JUnit testcase identity: classname={cls!r} name={name!r}")
+        nid = key_map[key]
+        if nid in extracted:
+            raise ValueError(f"Duplicate JUnit testcase identity: {nid!r}")
+        if require_all_passed:
+            for bad_tag in ("failure", "error", "skipped"):
+                if tc.find(bad_tag) is not None:
+                    raise ValueError(
+                        f"Mode B delta JUnit testcase {nid!r} must pass (found <{bad_tag}>)"
+                    )
+        raw_time = tc.attrib.get("time")
+        if raw_time is None:
+            raise ValueError(f"Missing time attribute for JUnit testcase {nid!r}")
+        extracted[nid] = _canonicalize_duration_float(float(raw_time), f"JUnit {nid!r}")
+    return extracted
+
+
+def _git_blob_oid(data: bytes) -> str:
+    """Compute canonical Git blob SHA-1 OID for byte-identical comparison against GitHub trees."""
+    header = f"blob {len(data)}\0".encode()
+    return hashlib.sha1(header + data, usedforsecurity=False).hexdigest()
+
+
+def _eval_static_ast(node: ast.AST, constants: dict[str, Any]) -> Any:
+    """Safely evaluate literal/dict/list/constant AST expressions without executing code."""
+    if isinstance(node, ast.Constant):
+        return node.value
+    if isinstance(node, ast.Name):
+        if node.id not in constants:
+            raise ValueError(f"Unsupported non-constant name in provenance AST: {node.id!r}")
+        return constants[node.id]
+    if isinstance(node, ast.Dict):
+        out: dict[Any, Any] = {}
+        for key_node, val_node in zip(node.keys, node.values, strict=True):
+            if key_node is None:
+                raise ValueError("Dict unpacking not allowed in provenance AST")
+            out[_eval_static_ast(key_node, constants)] = _eval_static_ast(val_node, constants)
+        return out
+    if isinstance(node, ast.List):
+        return [_eval_static_ast(elt, constants) for elt in node.elts]
+    if isinstance(node, ast.Tuple):
+        return tuple(_eval_static_ast(elt, constants) for elt in node.elts)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        operand = _eval_static_ast(node.operand, constants)
+        if isinstance(operand, bool) or not isinstance(operand, (int, float)):
+            raise ValueError("Unary operator only permitted on numbers in provenance AST")
+        return -operand if isinstance(node.op, ast.USub) else +operand
+    raise ValueError(f"Unsupported AST node in provenance literal: {type(node).__name__}")
+
+
+def _extract_provenance_from_source(py_text: str) -> dict[str, Any] | None:
+    """Safely extract TEST_DURATIONS_PROVENANCE from governance module source via AST."""
+    tree = ast.parse(py_text)
+    constants: dict[str, Any] = {}
+    prov_node: ast.AST | None = None
+    for stmt in tree.body:
+        target_name: str | None = None
+        value_node: ast.AST | None = None
+        if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1:
+            if isinstance(stmt.targets[0], ast.Name):
+                target_name = stmt.targets[0].id
+                value_node = stmt.value
+        elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+            target_name = stmt.target.id
+            value_node = stmt.value
+        if target_name is None or value_node is None:
+            continue
+        if target_name == "TEST_DURATIONS_PROVENANCE":
+            prov_node = value_node
+        elif isinstance(value_node, ast.Constant) and isinstance(
+            value_node.value, (str, int, float, bool)
+        ):
+            constants[target_name] = value_node.value
+    if prov_node is None:
+        return None
+    evaluated = _eval_static_ast(prov_node, constants)
+    if not isinstance(evaluated, dict):
+        raise ValueError("TEST_DURATIONS_PROVENANCE must evaluate to a dict")
+    return evaluated
+
+
+class _StripAuthOnCrossHostRedirect(urllib.request.HTTPRedirectHandler):
+    """Strip Authorization header when GitHub redirects artifact downloads to blob storage."""
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        parsed = urllib.parse.urlsplit(newurl)
+        if parsed.scheme != "https" or not parsed.netloc:
+            raise ValueError(f"Unsafe redirect target rejected: {parsed.scheme}://{parsed.netloc}")
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        orig_host = urllib.parse.urlsplit(req.full_url).netloc
+        if parsed.netloc != orig_host:
+            new_req.remove_header("Authorization")
+            new_req.unredirected_hdrs.pop("Authorization", None)
+        return new_req
+
+
+def _make_github_api_fetchers(
+    token: str,
+) -> tuple[Callable[[str], Any], Callable[[str], bytes]]:
+    """Build stdlib HTTPS-only GitHub REST API JSON and binary artifact fetchers."""
+    if not token or not token.strip():
+        raise ValueError("Non-empty GitHub token is required")
+    opener = urllib.request.build_opener(_StripAuthOnCrossHostRedirect())
+    base_headers = {
+        "Authorization": f"Bearer {token.strip()}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "noesis-tier0-ci-provenance",
+    }
+
+    def _validate_api_url(url: str) -> None:
+        if not url.startswith("https://api.github.com/"):
+            raise ValueError(f"Refusing non-GitHub-API URL: {url!r}")
+
+    def _fetch_json(url: str) -> Any:
+        _validate_api_url(url)
+        req = urllib.request.Request(url, headers=base_headers)  # noqa: S310
+        try:
+            with opener.open(req, timeout=30) as resp:  # noqa: S310
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            raise ValueError(f"GitHub API HTTP {exc.code} for {url}") from None
+        except urllib.error.URLError as exc:
+            raise ValueError(f"GitHub API transport error for {url}: {exc.reason}") from None
+
+    def _fetch_bytes(url: str) -> bytes:
+        _validate_api_url(url)
+        req = urllib.request.Request(url, headers=base_headers)  # noqa: S310
+        try:
+            with opener.open(req, timeout=60) as resp:  # noqa: S310
+                return bytes(resp.read())
+        except urllib.error.HTTPError as exc:
+            raise ValueError(f"GitHub API artifact HTTP {exc.code} for {url}") from None
+        except urllib.error.URLError as exc:
+            raise ValueError(f"GitHub API artifact error for {url}: {exc.reason}") from None
+
+    return _fetch_json, _fetch_bytes
+
+
+def _validate_main_push_green_anchor(
+    anchor: dict[str, Any],
+    *,
+    expected_durations: dict[str, float] | None,
+    now_utc: datetime,
+    repo_root: Path | None = None,
+    verified_commit_tree_sha: str | None = None,
+    base_anchor_min_run_id: int | None = None,
+    junit_zips: Mapping[str, Path | bytes] | None = None,
+    junit_node_universe: set[str] | None = None,
+) -> dict[str, float] | None:
+    """Validate a Mode A (main_push_green) provenance anchor independently of local digests."""
+    if not isinstance(anchor, dict):
+        raise ValueError("Provenance anchor must be a mapping")
+    if anchor.get("schema_version") != TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION:
+        raise ValueError(f"Invalid schema_version: {anchor.get('schema_version')!r}")
+    if anchor.get("source_mode") != "main_push_green":
+        raise ValueError(
+            f"Anchor source_mode must be 'main_push_green', got {anchor.get('source_mode')!r}"
+        )
+    if anchor.get("workflow_file") != ".github/workflows/ci.yml":
+        raise ValueError(f"Invalid workflow_file: {anchor.get('workflow_file')!r}")
+    if anchor.get("event") != "push":
+        raise ValueError(
+            "Main anchor requires event='push' (PR/non-push runs rejected), "
+            f"got {anchor.get('event')!r}"
+        )
+    if anchor.get("head_branch") != "main":
+        raise ValueError(
+            f"Main anchor requires head_branch='main', got {anchor.get('head_branch')!r}"
+        )
+    if anchor.get("conclusion") != "success":
+        raise ValueError(
+            f"Main anchor requires conclusion='success' (cancelled/failed runs rejected), "
+            f"got {anchor.get('conclusion')!r}"
+        )
+    run_id = anchor.get("run_id")
+    if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+        raise ValueError(f"Invalid provenance run_id: {run_id!r}")
+    if base_anchor_min_run_id is not None and run_id < base_anchor_min_run_id:
+        raise ValueError(
+            f"Provenance run_id replay rejected: {run_id} < base floor {base_anchor_min_run_id}"
+        )
+    run_attempt = anchor.get("run_attempt")
+    if isinstance(run_attempt, bool) or not isinstance(run_attempt, int) or run_attempt < 1:
+        raise ValueError(f"Invalid provenance run_attempt: {run_attempt!r}")
+    head_sha = str(anchor.get("head_sha", ""))
+    checkout_sha = str(anchor.get("checkout_sha", ""))
+    tree_sha = str(anchor.get("tree_sha", ""))
+    if not FULL_SHA.fullmatch(head_sha):
+        raise ValueError(f"Invalid provenance head_sha: {head_sha!r}")
+    if checkout_sha != head_sha:
+        raise ValueError(f"Provenance checkout_sha ({checkout_sha!r}) != head_sha ({head_sha!r})")
+    if not FULL_SHA.fullmatch(tree_sha):
+        raise ValueError(f"Invalid provenance tree_sha: {tree_sha!r}")
+
+    if verified_commit_tree_sha is not None:
+        if verified_commit_tree_sha != tree_sha:
+            raise ValueError(
+                f"Provenance tree_sha ({tree_sha}) disagrees with trusted commit tree "
+                f"for {head_sha} ({verified_commit_tree_sha})"
+            )
+    elif repo_root is not None:
+        git = shutil.which("git")
+        if git is None:
+            raise ValueError("git binary unavailable to verify provenance head_sha/tree_sha")
+        probe = subprocess.run(
+            [git, "rev-parse", "--verify", "--quiet", f"{head_sha}^{{tree}}"],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if probe.returncode != 0:
+            raise ValueError(
+                f"Unavailable base commit {head_sha} in local git checkout "
+                "(shallow or unknown commit rejected without trusted GitHub tree proof)"
+            )
+        if probe.stdout.strip() != tree_sha:
+            raise ValueError(
+                f"Provenance tree_sha ({tree_sha}) disagrees with local git tree "
+                f"for {head_sha} ({probe.stdout.strip()})"
+            )
+
+    _parse_utc_timestamp(anchor.get("completed_at"), "completed_at", now_utc=now_utc)
+
+    shard_count = anchor.get("expected_shard_count")
+    if isinstance(shard_count, bool) or not isinstance(shard_count, int) or shard_count < 4:
+        raise ValueError(f"Invalid provenance expected_shard_count: {shard_count!r}")
+    artifacts = anchor.get("junit_artifacts")
+    expected_art_keys = [f"junit-shard-{idx}" for idx in range(1, shard_count + 1)]
+    if not isinstance(artifacts, dict) or sorted(artifacts.keys()) != sorted(expected_art_keys):
+        raise ValueError(
+            f"Provenance junit_artifacts must contain exact contiguous shards {expected_art_keys}"
+        )
+
+    seen_job_ids: set[int] = set()
+    seen_art_ids: set[int] = set()
+    seen_zip_shas: set[str] = set()
+    seen_xml_shas: set[str] = set()
+    seen_shard_pair_shas: set[str] = set()
+    total_classed = 0
+    for idx in range(1, shard_count + 1):
+        art_name = f"junit-shard-{idx}"
+        entry = artifacts[art_name]
+        if not isinstance(entry, dict):
+            raise ValueError(f"Provenance entry {art_name} must be a mapping")
+        if entry.get("source_run_id") != run_id:
+            raise ValueError(
+                f"Mixed-run artifact rejected on {art_name}: "
+                f"source_run_id={entry.get('source_run_id')!r} != run_id={run_id}"
+            )
+        if entry.get("shard_index") != idx:
+            raise ValueError(f"Invalid shard_index for {art_name}: {entry.get('shard_index')!r}")
+        if entry.get("job_conclusion") != "success":
+            raise ValueError(
+                f"Non-success shard rejected on {art_name}: "
+                f"job_conclusion={entry.get('job_conclusion')!r}"
+            )
+        for id_field, seen_set in (("job_id", seen_job_ids), ("artifact_id", seen_art_ids)):
+            val = entry.get(id_field)
+            if isinstance(val, bool) or not isinstance(val, int) or val <= 0:
+                raise ValueError(f"Invalid {id_field} for {art_name}: {val!r}")
+            if val in seen_set:
+                raise ValueError(f"Duplicate {id_field} across shards: {val}")
+            seen_set.add(val)
+        for sha_field, seen_set in (
+            ("zip_sha256", seen_zip_shas),
+            ("xml_sha256", seen_xml_shas),
+            ("shard_pairs_sha256", seen_shard_pair_shas),
+        ):
+            sval = str(entry.get(sha_field, ""))
+            if not SHA256_HEX.fullmatch(sval):
+                raise ValueError(f"Invalid {sha_field} for {art_name}: {sval!r}")
+            if sval in seen_set:
+                raise ValueError(f"Duplicate {sha_field} across shards: {sval}")
+            seen_set.add(sval)
+        classed_cnt = entry.get("classed_node_count")
+        if isinstance(classed_cnt, bool) or not isinstance(classed_cnt, int) or classed_cnt <= 0:
+            raise ValueError(f"Invalid classed_node_count for {art_name}: {classed_cnt!r}")
+        total_classed += classed_cnt
+
+    pair_count = anchor.get("pair_count")
+    if isinstance(pair_count, bool) or not isinstance(pair_count, int) or pair_count <= 0:
+        raise ValueError(f"Invalid provenance pair_count: {pair_count!r}")
+    if total_classed != pair_count:
+        raise ValueError(
+            f"Provenance shard classed_node_count sum ({total_classed}) != "
+            f"pair_count ({pair_count})"
+        )
+    expected_pairs_sha = str(anchor.get("pairs_sha256", ""))
+    if not SHA256_HEX.fullmatch(expected_pairs_sha):
+        raise ValueError(f"Invalid provenance pairs_sha256: {expected_pairs_sha!r}")
+
+    expected_prov_sha = str(anchor.get("provenance_sha256", ""))
+    if not SHA256_HEX.fullmatch(expected_prov_sha):
+        raise ValueError(f"Invalid provenance_sha256: {expected_prov_sha!r}")
+    actual_prov_sha = _compute_provenance_sha256(anchor)
+    if actual_prov_sha != expected_prov_sha:
+        raise ValueError(
+            f"provenance_sha256 mismatch: actual={actual_prov_sha} expected={expected_prov_sha}"
+        )
+
+    if expected_durations is not None:
+        if len(expected_durations) != pair_count:
+            raise ValueError(
+                f".test_durations pair_count mismatch: actual={len(expected_durations)} "
+                f"expected={pair_count}"
+            )
+        actual_pairs_sha = _compute_test_durations_pairs_sha256(expected_durations)
+        if actual_pairs_sha != expected_pairs_sha:
+            raise ValueError(
+                f".test_durations pairs_sha256 mismatch: actual={actual_pairs_sha} "
+                f"expected={expected_pairs_sha}"
+            )
+
+    if junit_zips is None:
+        return None
+
+    node_universe = (
+        junit_node_universe
+        if junit_node_universe is not None
+        else (set(expected_durations) if expected_durations is not None else None)
+    )
+    if node_universe is None:
+        raise ValueError(
+            "junit_zips verification requires expected_durations or junit_node_universe"
+        )
+    if sorted(junit_zips.keys()) != sorted(expected_art_keys):
+        raise ValueError(
+            f"junit_zips keys {sorted(junit_zips.keys())} != expected {expected_art_keys}"
+        )
+    recomputed: dict[str, float] = {}
+    for art_name in expected_art_keys:
+        entry = artifacts[art_name]
+        zip_src = junit_zips[art_name]
+        zip_bytes = zip_src if isinstance(zip_src, bytes) else zip_src.read_bytes()
+        actual_zip_sha = hashlib.sha256(zip_bytes).hexdigest()
+        if actual_zip_sha != entry["zip_sha256"]:
+            raise ValueError(
+                f"{art_name} zip_sha256 mismatch: actual={actual_zip_sha} "
+                f"expected={entry['zip_sha256']}"
+            )
+        with zipfile.ZipFile(io.BytesIO(zip_bytes)) as zf:
+            xml_names = [n for n in zf.namelist() if n.endswith(".xml")]
+            if len(xml_names) != 1:
+                raise ValueError(f"{art_name} ZIP must contain 1 XML, got {xml_names}")
+            xml_bytes = zf.read(xml_names[0])
+        actual_xml_sha = hashlib.sha256(xml_bytes).hexdigest()
+        if actual_xml_sha != entry["xml_sha256"]:
+            raise ValueError(
+                f"{art_name} xml_sha256 mismatch: actual={actual_xml_sha} "
+                f"expected={entry['xml_sha256']}"
+            )
+        shard_durs = _extract_durations_from_junit_xml(xml_bytes, node_universe)
+        if len(shard_durs) != entry["classed_node_count"]:
+            raise ValueError(
+                f"{art_name} classed_node_count mismatch: actual={len(shard_durs)} "
+                f"expected={entry['classed_node_count']}"
+            )
+        actual_shard_sha = _compute_test_durations_pairs_sha256(shard_durs)
+        if actual_shard_sha != entry["shard_pairs_sha256"]:
+            raise ValueError(
+                f"{art_name} shard_pairs_sha256 mismatch: actual={actual_shard_sha} "
+                f"expected={entry['shard_pairs_sha256']}"
+            )
+        overlap = set(recomputed) & set(shard_durs)
+        if overlap:
+            raise ValueError(f"Duplicate node_ids across shard XMLs: {sorted(overlap)[:10]}")
+        recomputed.update(shard_durs)
+    recomputed_sha = _compute_test_durations_pairs_sha256(recomputed)
+    if recomputed_sha != expected_pairs_sha:
+        raise ValueError(
+            f"XML-recomputed pairs_sha256 ({recomputed_sha}) != expected ({expected_pairs_sha})"
+        )
+    if expected_durations is not None:
+        if set(recomputed) != set(expected_durations):
+            raise ValueError("XML-recomputed node_id set disagrees with .test_durations")
+        for nid in sorted(recomputed):
+            if float(expected_durations[nid]) != float(recomputed[nid]):
+                raise ValueError(
+                    f"Exact duration float mismatch for {nid!r}: "
+                    f".test_durations={expected_durations[nid]!r} != xml={recomputed[nid]!r}"
+                )
+    return recomputed
+
+
+def _validate_test_durations_provenance(
+    durations: dict[str, float],
+    provenance: dict[str, Any],
+    *,
+    now_utc: datetime | None = None,
+    repo_root: Path | None = None,
+    verified_commit_tree_sha: str | None = None,
+    base_anchor_min_run_id: int | None = None,
+    junit_zips: Mapping[str, Path | bytes] | None = None,
+    delta_junit_xml: bytes | None = None,
+) -> None:
+    """Validate Mode A (main_push_green) or Mode B (main_push_green_plus_local_delta) receipt."""
+    ref_now = now_utc if now_utc is not None else datetime.now(UTC)
+    durations = _validate_test_durations_schema(durations)
+    if not isinstance(provenance, dict):
+        raise ValueError("Provenance receipt must be a mapping")
+    if provenance.get("schema_version") != TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION:
+        raise ValueError(f"Invalid schema_version: {provenance.get('schema_version')!r}")
+    mode = provenance.get("source_mode")
+    if mode == "main_push_green":
+        if "local_delta" in provenance or "junit_xml_path" in provenance:
+            raise ValueError("Mode A main_push_green receipt must not contain local_delta fields")
+        if repo_root is not None and (repo_root / MODE_B_DEFAULT_DELTA_XML_REL).exists():
+            raise ValueError(
+                f"Leftover Mode B delta XML {MODE_B_DEFAULT_DELTA_XML_REL!r} "
+                "must be removed in Mode A main_push_green"
+            )
+        _validate_main_push_green_anchor(
+            provenance,
+            expected_durations=durations,
+            now_utc=ref_now,
+            repo_root=repo_root,
+            verified_commit_tree_sha=verified_commit_tree_sha,
+            base_anchor_min_run_id=base_anchor_min_run_id,
+            junit_zips=junit_zips,
+        )
+        return
+    if mode != "main_push_green_plus_local_delta":
+        raise ValueError(f"Unsupported provenance source_mode: {mode!r}")
+
+    # Mode B: verified green main push base anchor + honestly attributed local single-process delta.
+    base_anchor = provenance.get("base_anchor")
+    if not isinstance(base_anchor, dict):
+        raise ValueError("Mode B receipt requires valid base_anchor mapping")
+    delta = provenance.get("local_delta")
+    if not isinstance(delta, dict):
+        raise ValueError("Mode B receipt requires local_delta mapping")
+    if delta.get("attribution") != "local_single_process_pytest_junit":
+        raise ValueError(
+            "Mode B local_delta must carry honest attribution='local_single_process_pytest_junit'"
+            f", got {delta.get('attribution')!r}"
+        )
+    cmd = str(delta.get("command", ""))
+    if "pytest" not in cmd or "-p no:xdist" not in cmd or "--junitxml" not in cmd:
+        raise ValueError(
+            f"Mode B local_delta command must use single-process pytest --junitxml: {cmd!r}"
+        )
+    if delta.get("conclusion") != "success":
+        raise ValueError(
+            f"Mode B local_delta requires conclusion='success', got {delta.get('conclusion')!r}"
+        )
+    _parse_utc_timestamp(delta.get("measured_at"), "local_delta.measured_at", now_utc=ref_now)
+    if delta.get("base_pair_count") != base_anchor.get("pair_count"):
+        raise ValueError("Mode B local_delta.base_pair_count != base_anchor.pair_count")
+    if delta.get("base_pairs_sha256") != base_anchor.get("pairs_sha256"):
+        raise ValueError("Mode B local_delta.base_pairs_sha256 != base_anchor.pairs_sha256")
+
+    added = delta.get("added_node_ids")
+    removed = delta.get("removed_node_ids")
+    if not isinstance(added, list) or not isinstance(removed, list):
+        raise ValueError("Mode B local_delta requires added_node_ids and removed_node_ids lists")
+    if added != sorted(set(added)) or removed != sorted(set(removed)):
+        raise ValueError("Mode B added_node_ids and removed_node_ids must be sorted unique lists")
+    if not added and not removed:
+        raise ValueError("Mode B local_delta must declare at least one added or removed node_id")
+    if set(added) & set(removed):
+        raise ValueError("Mode B added_node_ids and removed_node_ids must be disjoint")
+    for nid in added:
+        if nid not in durations:
+            raise ValueError(f"Mode B added node_id missing from .test_durations: {nid!r}")
+    for nid in removed:
+        if nid in durations:
+            raise ValueError(f"Mode B removed node_id still present in .test_durations: {nid!r}")
+
+    base_universe = (set(durations) - set(added)) | set(removed) if junit_zips is not None else None
+    recomputed_base = _validate_main_push_green_anchor(
+        base_anchor,
+        expected_durations=None,
+        now_utc=ref_now,
+        repo_root=repo_root,
+        verified_commit_tree_sha=verified_commit_tree_sha,
+        base_anchor_min_run_id=base_anchor_min_run_id,
+        junit_zips=junit_zips,
+        junit_node_universe=base_universe,
+    )
+
+    expected_unchanged = base_anchor["pair_count"] - len(removed)
+    actual_unchanged = len(durations) - len(added)
+    if (
+        delta.get("unchanged_pair_count") != expected_unchanged
+        or actual_unchanged != expected_unchanged
+    ):
+        raise ValueError(
+            f"Mode B unchanged_pair_count mismatch: actual={actual_unchanged} "
+            f"expected={expected_unchanged} declared={delta.get('unchanged_pair_count')!r}"
+        )
+
+    if recomputed_base is not None:
+        if not set(removed).issubset(set(recomputed_base)):
+            raise ValueError(
+                "Mode B removed_node_ids not present in authentic base_anchor XMLs: "
+                f"{sorted(set(removed) - set(recomputed_base))[:10]}"
+            )
+        if set(added) & set(recomputed_base):
+            raise ValueError(
+                "Mode B added_node_ids already present in authentic base_anchor XMLs: "
+                f"{sorted(set(added) & set(recomputed_base))[:10]}"
+            )
+        unchanged_keys = sorted(set(recomputed_base) - set(removed))
+        for nid in unchanged_keys:
+            if float(durations[nid]) != float(recomputed_base[nid]):
+                raise ValueError(
+                    f"Mode B unchanged base timing float mismatch for {nid!r}: "
+                    f".test_durations={durations[nid]!r} != xml={recomputed_base[nid]!r}"
+                )
+        expected_unchanged_sha = _compute_test_durations_pairs_sha256(
+            {k: recomputed_base[k] for k in unchanged_keys}
+        )
+        actual_unchanged_sha = _compute_test_durations_pairs_sha256(
+            {k: durations[k] for k in unchanged_keys}
+        )
+        if actual_unchanged_sha != expected_unchanged_sha:
+            raise ValueError(
+                "Mode B unchanged base timings diverge from authentic GitHub base_anchor XMLs: "
+                f"actual={actual_unchanged_sha} expected={expected_unchanged_sha}"
+            )
+
+    if added:
+        xml_sha = str(delta.get("junit_xml_sha256", ""))
+        if not SHA256_HEX.fullmatch(xml_sha) or xml_sha == "0" * 64:
+            raise ValueError(
+                f"Mode B local_delta requires valid non-zero junit_xml_sha256, got {xml_sha!r}"
+            )
+        raw_xml_path = delta.get("junit_xml_path")
+        if delta_junit_xml is not None:
+            if repo_root is not None:
+                _resolve_repo_relative_xml_path(repo_root, raw_xml_path)
+            xml_bytes = delta_junit_xml
+        else:
+            if repo_root is None:
+                raise ValueError(
+                    "Mode B added tests require repo_root or delta_junit_xml for XML verification"
+                )
+            xml_path = _resolve_repo_relative_xml_path(repo_root, raw_xml_path)
+            if not xml_path.is_file():
+                raise ValueError(f"Mode B revision-bound JUnit XML file missing: {raw_xml_path!r}")
+            xml_bytes = xml_path.read_bytes()
+        if not xml_bytes or not xml_bytes.strip():
+            raise ValueError(f"Mode B JUnit XML file is empty: {raw_xml_path!r}")
+
+        actual_xml_sha = hashlib.sha256(xml_bytes).hexdigest()
+        if actual_xml_sha != xml_sha:
+            raise ValueError(
+                f"Mode B delta JUnit XML sha256 mismatch: actual={actual_xml_sha} "
+                f"expected={xml_sha}"
+            )
+        xml_durs = _extract_durations_from_junit_xml(xml_bytes, set(added), require_all_passed=True)
+        if set(xml_durs) != set(added):
+            raise ValueError(
+                f"Mode B delta JUnit XML missing measured node_ids: "
+                f"{sorted(set(added) - set(xml_durs))}"
+            )
+        added_durations = {nid: durations[nid] for nid in added}
+        for nid in added:
+            if float(added_durations[nid]) != float(xml_durs[nid]):
+                raise ValueError(
+                    f"Mode B added timing float mismatch for {nid!r}: "
+                    f".test_durations={added_durations[nid]!r} != xml={xml_durs[nid]!r}"
+                )
+        expected_delta_sha = str(delta.get("delta_pairs_sha256", ""))
+        actual_delta_sha = _compute_test_durations_pairs_sha256(added_durations)
+        if actual_delta_sha != expected_delta_sha:
+            raise ValueError(
+                f"Mode B delta_pairs_sha256 mismatch: actual={actual_delta_sha} "
+                f"expected={expected_delta_sha}"
+            )
+        xml_delta_sha = _compute_test_durations_pairs_sha256(xml_durs)
+        if xml_delta_sha != expected_delta_sha:
+            raise ValueError(
+                f"Mode B delta XML-recomputed pairs_sha256 ({xml_delta_sha}) != "
+                f"expected ({expected_delta_sha})"
+            )
+
+    if provenance.get("pair_count") != len(durations):
+        raise ValueError(
+            f"Mode B pair_count mismatch: actual={len(durations)} "
+            f"expected={provenance.get('pair_count')!r}"
+        )
+    expected_pairs_sha = str(provenance.get("pairs_sha256", ""))
+    actual_pairs_sha = _compute_test_durations_pairs_sha256(durations)
+    if actual_pairs_sha != expected_pairs_sha:
+        raise ValueError(
+            f"Mode B pairs_sha256 mismatch: actual={actual_pairs_sha} expected={expected_pairs_sha}"
+        )
+    expected_prov_sha = str(provenance.get("provenance_sha256", ""))
+    actual_prov_sha = _compute_provenance_sha256(provenance)
+    if actual_prov_sha != expected_prov_sha:
+        raise ValueError(
+            "Mode B provenance_sha256 mismatch: "
+            f"actual={actual_prov_sha} expected={expected_prov_sha}"
+        )
+
+
+def _fetch_paginated_github_items(
+    fetch_json: Callable[[str], Any],
+    base_url: str,
+    list_key: str,
+) -> list[dict[str, Any]]:
+    """Fetch all pages of a GitHub Actions list endpoint without silent truncation."""
+    items: list[dict[str, Any]] = []
+    page = 1
+    while True:
+        sep = "&" if "?" in base_url else "?"
+        payload = fetch_json(f"{base_url}{sep}per_page=100&page={page}")
+        if not isinstance(payload, dict) or not isinstance(payload.get(list_key), list):
+            raise ValueError(f"Unexpected GitHub API payload for {base_url} (missing {list_key!r})")
+        batch = payload[list_key]
+        items.extend(batch)
+        total_count = payload.get("total_count", len(items))
+        if not batch or len(items) >= int(total_count):
+            break
+        page += 1
+    return items
+
+
+def _fetch_base_durations_and_provenance(
+    fetch_json: Callable[[str], Any],
+    repo_slug: str,
+    base_sha: str,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """Read base commit .test_durations git blob OID and TEST_DURATIONS_PROVENANCE via Git Data."""
+    base_commit = fetch_json(f"https://api.github.com/repos/{repo_slug}/commits/{base_sha}")
+    base_tree_sha = str(base_commit.get("commit", {}).get("tree", {}).get("sha", ""))
+    if not FULL_SHA.fullmatch(base_tree_sha):
+        raise ValueError(f"Invalid base commit tree SHA for {base_sha}: {base_tree_sha!r}")
+    root_tree = fetch_json(f"https://api.github.com/repos/{repo_slug}/git/trees/{base_tree_sha}")
+    root_entries = {e["path"]: e for e in root_tree.get("tree", []) if isinstance(e, dict)}
+    base_durations_oid = (
+        str(root_entries[".test_durations"]["sha"]) if ".test_durations" in root_entries else None
+    )
+    if "tests" not in root_entries:
+        return base_durations_oid, None
+    tests_tree_sha = str(root_entries["tests"]["sha"])
+    tests_tree = fetch_json(f"https://api.github.com/repos/{repo_slug}/git/trees/{tests_tree_sha}")
+    tests_entries = {e["path"]: e for e in tests_tree.get("tree", []) if isinstance(e, dict)}
+    if "test_github_landing_governance.py" not in tests_entries:
+        return base_durations_oid, None
+    gov_blob_sha = str(tests_entries["test_github_landing_governance.py"]["sha"])
+    gov_blob = fetch_json(f"https://api.github.com/repos/{repo_slug}/git/blobs/{gov_blob_sha}")
+    raw_content = str(gov_blob.get("content", ""))
+    encoding = str(gov_blob.get("encoding", "base64"))
+    if encoding != "base64":
+        raise ValueError(f"Unsupported Git blob encoding for base governance file: {encoding!r}")
+    gov_text = base64.b64decode(raw_content).decode("utf-8")
+    return base_durations_oid, _extract_provenance_from_source(gov_text)
+
+
+def _verify_test_durations_with_github_evidence(
+    *,
+    repo_root: Path,
+    repo_slug: str,
+    fetch_json: Callable[[str], Any],
+    fetch_bytes: Callable[[str], bytes],
+    base_sha: str | None = None,
+    event_name: str | None = None,
+    github_ref: str | None = None,
+    github_sha: str | None = None,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
+    """Verify checked-in .test_durations & provenance against trusted GitHub Actions REST API."""
+    ref_now = now_utc if now_utc is not None else datetime.now(UTC)
+    durations_path = repo_root / ".test_durations"
+    durations_bytes = durations_path.read_bytes()
+    durations = _validate_test_durations_schema(json.loads(durations_bytes.decode("utf-8")))
+    gov_path = repo_root / "tests" / "test_github_landing_governance.py"
+    provenance = _extract_provenance_from_source(gov_path.read_text(encoding="utf-8"))
+    if provenance is None:
+        raise ValueError("Missing TEST_DURATIONS_PROVENANCE in test_github_landing_governance.py")
+
+    mode = provenance.get("source_mode")
+    if mode == "main_push_green":
+        anchor = provenance
+    elif mode == "main_push_green_plus_local_delta":
+        raw_anchor = provenance.get("base_anchor")
+        if not isinstance(raw_anchor, dict):
+            raise ValueError("Mode B provenance missing base_anchor mapping")
+        anchor = raw_anchor
+    else:
+        raise ValueError(f"Unsupported provenance source_mode: {mode!r}")
+
+    run_id = anchor.get("run_id")
+    run_attempt = anchor.get("run_attempt")
+    head_sha = str(anchor.get("head_sha", ""))
+    tree_sha = str(anchor.get("tree_sha", ""))
+    shard_count = anchor.get("expected_shard_count")
+    artifacts_meta = anchor.get("junit_artifacts")
+    if isinstance(run_id, bool) or not isinstance(run_id, int) or run_id <= 0:
+        raise ValueError(f"Invalid anchor run_id: {run_id!r}")
+    if isinstance(run_attempt, bool) or not isinstance(run_attempt, int) or run_attempt < 1:
+        raise ValueError(f"Invalid anchor run_attempt: {run_attempt!r}")
+    if not FULL_SHA.fullmatch(head_sha) or not FULL_SHA.fullmatch(tree_sha):
+        raise ValueError(f"Invalid anchor head_sha/tree_sha: {head_sha!r} / {tree_sha!r}")
+    if isinstance(shard_count, bool) or not isinstance(shard_count, int) or shard_count < 4:
+        raise ValueError(f"Invalid anchor expected_shard_count: {shard_count!r}")
+    expected_art_keys = [f"junit-shard-{idx}" for idx in range(1, shard_count + 1)]
+    if not isinstance(artifacts_meta, dict) or sorted(artifacts_meta) != sorted(expected_art_keys):
+        raise ValueError(
+            f"Anchor junit_artifacts must contain exact contiguous shards {expected_art_keys}"
+        )
+
+    # 1. Trusted GitHub workflow run attempt metadata + live-UTC freshness.
+    run_url = (
+        f"https://api.github.com/repos/{repo_slug}/actions/runs/{run_id}/attempts/{run_attempt}"
+    )
+    run_data = fetch_json(run_url)
+    if run_data.get("id") != run_id:
+        raise ValueError(f"GitHub run id mismatch: api={run_data.get('id')!r} receipt={run_id}")
+    if run_data.get("run_attempt") != run_attempt:
+        raise ValueError(
+            f"GitHub run_attempt mismatch: api={run_data.get('run_attempt')!r} "
+            f"receipt={run_attempt}"
+        )
+    if run_data.get("event") != "push":
+        raise ValueError(f"GitHub run event must be 'push', got {run_data.get('event')!r}")
+    if run_data.get("head_branch") != "main":
+        raise ValueError(
+            f"GitHub run head_branch must be 'main', got {run_data.get('head_branch')!r}"
+        )
+    if run_data.get("status") != "completed" or run_data.get("conclusion") != "success":
+        raise ValueError(
+            f"GitHub run must be completed/success, got "
+            f"status={run_data.get('status')!r} conclusion={run_data.get('conclusion')!r}"
+        )
+    if run_data.get("head_sha") != head_sha:
+        raise ValueError(
+            f"GitHub run head_sha ({run_data.get('head_sha')!r}) != receipt ({head_sha!r})"
+        )
+    if run_data.get("path") not in (None, anchor.get("workflow_file")):
+        raise ValueError(
+            f"GitHub run workflow path ({run_data.get('path')!r}) != "
+            f"receipt ({anchor.get('workflow_file')!r})"
+        )
+    api_created_at = _parse_utc_timestamp(
+        run_data.get("created_at"), "github_run.created_at", now_utc=ref_now
+    )
+    api_updated_at = _parse_utc_timestamp(
+        run_data.get("updated_at"), "github_run.updated_at", now_utc=ref_now
+    )
+    receipt_completed_at = _parse_utc_timestamp(
+        anchor.get("completed_at"), "completed_at", now_utc=ref_now
+    )
+    if receipt_completed_at < api_created_at or receipt_completed_at > (
+        max(api_updated_at, api_created_at) + timedelta(minutes=60)
+    ):
+        raise ValueError(
+            f"Receipt completed_at ({receipt_completed_at.isoformat()}) outside GitHub run window "
+            f"[{api_created_at.isoformat()}, {api_updated_at.isoformat()}]"
+        )
+
+    # 2. Trusted GitHub commit -> tree SHA check (works in fetch-depth: 1 shallow checkouts).
+    commit_data = fetch_json(f"https://api.github.com/repos/{repo_slug}/commits/{head_sha}")
+    if commit_data.get("sha") != head_sha:
+        raise ValueError(
+            f"GitHub commit sha ({commit_data.get('sha')!r}) != receipt ({head_sha!r})"
+        )
+    api_tree_sha = str(commit_data.get("commit", {}).get("tree", {}).get("sha", ""))
+    if not FULL_SHA.fullmatch(api_tree_sha) or api_tree_sha != tree_sha:
+        raise ValueError(
+            f"GitHub commit tree sha ({api_tree_sha!r}) != receipt tree_sha ({tree_sha!r})"
+        )
+
+    # 3. Trusted GitHub shard jobs verification (every shard 1..N concluded success).
+    jobs_url = (
+        f"https://api.github.com/repos/{repo_slug}/actions/runs/{run_id}"
+        f"/attempts/{run_attempt}/jobs"
+    )
+    api_jobs = _fetch_paginated_github_items(fetch_json, jobs_url, "jobs")
+    jobs_by_id = {j.get("id"): j for j in api_jobs if isinstance(j, dict)}
+    for idx in range(1, shard_count + 1):
+        art_name = f"junit-shard-{idx}"
+        entry = artifacts_meta[art_name]
+        job_id = entry.get("job_id")
+        api_job = jobs_by_id.get(job_id)
+        if api_job is None:
+            raise ValueError(f"Shard job {art_name} (job_id={job_id}) not found in run {run_id}")
+        if api_job.get("status") != "completed" or api_job.get("conclusion") != "success":
+            raise ValueError(
+                f"Shard job {art_name} (job_id={job_id}) did not succeed: "
+                f"status={api_job.get('status')!r} conclusion={api_job.get('conclusion')!r}"
+            )
+        expected_shard_label = f"Shard {idx}/{shard_count}"
+        if expected_shard_label not in str(api_job.get("name", "")):
+            raise ValueError(
+                f"Shard job {job_id} name {api_job.get('name')!r} missing {expected_shard_label!r}"
+            )
+
+    # 4. Trusted GitHub artifacts listing (exact contiguous junit-shard-1..N + API digests).
+    arts_url = f"https://api.github.com/repos/{repo_slug}/actions/runs/{run_id}/artifacts"
+    api_artifacts_list = _fetch_paginated_github_items(fetch_json, arts_url, "artifacts")
+    api_junit_arts = {
+        str(a.get("name")): a
+        for a in api_artifacts_list
+        if isinstance(a, dict) and str(a.get("name", "")).startswith("junit-shard-")
+    }
+    if sorted(api_junit_arts.keys()) != sorted(expected_art_keys):
+        raise ValueError(
+            f"GitHub run {run_id} junit artifacts {sorted(api_junit_arts)} != "
+            f"expected contiguous {expected_art_keys}"
+        )
+    for art_name in expected_art_keys:
+        entry = artifacts_meta[art_name]
+        api_art = api_junit_arts[art_name]
+        if api_art.get("id") != entry.get("artifact_id"):
+            raise ValueError(
+                f"{art_name} artifact_id mismatch: api={api_art.get('id')!r} "
+                f"receipt={entry.get('artifact_id')!r}"
+            )
+        wf_run = api_art.get("workflow_run")
+        if isinstance(wf_run, dict) and wf_run.get("id") != run_id:
+            raise ValueError(
+                f"{art_name} workflow_run.id ({wf_run.get('id')!r}) != run_id ({run_id})"
+            )
+        expected_digest = f"sha256:{entry.get('zip_sha256', '')}"
+        if api_art.get("digest") != expected_digest:
+            raise ValueError(
+                f"{art_name} GitHub artifact digest mismatch: "
+                f"api={api_art.get('digest')!r} receipt={expected_digest!r}"
+            )
+
+    # 5. Monotonic non-replay + changed-vs-base detection against base commit (or verified
+    # refs/heads/main tip for schedule/workflow_dispatch without a comparison base).
+    base_anchor_min_run_id: int | None = None
+    changed = True
+    verified_unchanged_main_tip = False
+    if base_sha:
+        base_durations_oid, base_provenance = _fetch_base_durations_and_provenance(
+            fetch_json, repo_slug, base_sha
+        )
+        if base_provenance is not None:
+            base_anchor_obj = (
+                base_provenance
+                if base_provenance.get("source_mode") == "main_push_green"
+                else base_provenance.get("base_anchor")
+            )
+            if isinstance(base_anchor_obj, dict) and isinstance(base_anchor_obj.get("run_id"), int):
+                base_anchor_min_run_id = int(base_anchor_obj["run_id"])
+            local_durations_oid = _git_blob_oid(durations_bytes)
+            changed = (local_durations_oid != base_durations_oid) or (provenance != base_provenance)
+    elif (
+        event_name in {"schedule", "workflow_dispatch"}
+        and mode == "main_push_green"
+        and github_ref == "refs/heads/main"
+        and github_sha is not None
+        and FULL_SHA.fullmatch(github_sha)
+    ):
+        main_ref = fetch_json(f"https://api.github.com/repos/{repo_slug}/git/ref/heads/main")
+        main_tip_sha = str(main_ref.get("object", {}).get("sha", ""))
+        if main_ref.get("ref") == "refs/heads/main" and main_tip_sha == github_sha:
+            main_durations_oid, main_provenance = _fetch_base_durations_and_provenance(
+                fetch_json, repo_slug, main_tip_sha
+            )
+            local_durations_oid = _git_blob_oid(durations_bytes)
+            if (
+                main_provenance is not None
+                and local_durations_oid == main_durations_oid
+                and provenance == main_provenance
+            ):
+                changed = False
+                verified_unchanged_main_tip = True
+
+    # 6. Artifact expiry policy + authentic ZIP download & XML-to-pairs recomputation.
+    expired_shards = [
+        name for name in expected_art_keys if bool(api_junit_arts[name].get("expired"))
+    ]
+    junit_zips: dict[str, Path | bytes] | None = None
+    if expired_shards:
+        if changed:
+            raise ValueError(
+                "Expired GitHub Actions JUnit artifact(s) rejected because .test_durations or "
+                f"TEST_DURATIONS_PROVENANCE changed vs base: {expired_shards}"
+            )
+        if verified_unchanged_main_tip:
+            print(
+                "::warning::Skipping expired JUnit ZIP download on verified unchanged "
+                f"refs/heads/main ({event_name}, run_id={run_id}): {expired_shards}"
+            )
+            zip_download = "skipped_expired_unchanged_main"
+        else:
+            zip_download = "skipped_expired_unchanged"
+    else:
+        junit_zips = {}
+        for art_name in expected_art_keys:
+            art_id = int(artifacts_meta[art_name]["artifact_id"])
+            zip_url = f"https://api.github.com/repos/{repo_slug}/actions/artifacts/{art_id}/zip"
+            junit_zips[art_name] = fetch_bytes(zip_url)
+        zip_download = "verified_xml_recomputed"
+
+    # 7. Run shared provenance & XML-to-pairs recomputation validator.
+    _validate_test_durations_provenance(
+        durations,
+        provenance,
+        now_utc=ref_now,
+        repo_root=repo_root,
+        verified_commit_tree_sha=api_tree_sha,
+        base_anchor_min_run_id=base_anchor_min_run_id,
+        junit_zips=junit_zips,
+    )
+    return {
+        "source_mode": mode,
+        "run_id": run_id,
+        "head_sha": head_sha,
+        "tree_sha": api_tree_sha,
+        "changed": changed,
+        "zip_download": zip_download,
+        "pair_count": len(durations),
+        "base_anchor_min_run_id": base_anchor_min_run_id,
+        "event_name": event_name or "",
+    }
+
+
+def _validate_test_durations_bijection(
+    durations: dict[str, float],
+    collected_node_ids: set[str],
+) -> None:
+    """Enforce strict 0-drift bijection between .test_durations keys and collected node_ids."""
+    duration_keys = set(durations)
+    missing_node_ids = sorted(collected_node_ids - duration_keys)
+    obsolete_keys = sorted(duration_keys - collected_node_ids)
+    if missing_node_ids or obsolete_keys:
+        raise ValueError(
+            ".test_durations strict 0-drift node_id bijection failed: "
+            f"missing_node_ids({len(missing_node_ids)})={missing_node_ids} "
+            f"obsolete_keys({len(obsolete_keys)})={obsolete_keys}"
+        )
+
+
+def _collect_pytest_node_ids(target_root: Path) -> set[str]:
+    """Collect the exact full pytest node_id set under target_root via --collect-only."""
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k
+        not in {
+            "INSPECT_LOG_DIR",
+            "PYTEST_CURRENT_TEST",
+            "PYTEST_XDIST_WORKER",
+            "PYTEST_XDIST_TESTRUNUID",
+            "PYTEST_XDIST_WORKER_COUNT",
+        }
+    }
+    env.update(
+        {
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "MKL_NUM_THREADS": "1",
+            "NUMEXPR_NUM_THREADS": "1",
+            "POLARS_MAX_THREADS": "1",
+            "RAYON_NUM_THREADS": "1",
+        }
+    )
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:xdist",
+            "-p",
+            "no:cacheprovider",
+            "--collect-only",
+            "-q",
+            "--no-header",
+        ],
+        cwd=target_root,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    node_ids = {
+        line.strip()
+        for line in proc.stdout.splitlines()
+        if line.strip().startswith("tests/") and "::" in line
+    }
+    assert node_ids, f"pytest --collect-only returned zero node_ids under {target_root}"
+    return node_ids
+
+
+def _write_mini_provenance_repo(
+    repo_dir: Path,
+    durations: dict[str, float],
+    provenance: dict[str, Any],
+) -> None:
+    """Write .test_durations and a minimal governance module holding TEST_DURATIONS_PROVENANCE."""
+    (repo_dir / ".test_durations").write_text(
+        json.dumps(durations, sort_keys=True, indent=4) + "\n", encoding="utf-8"
+    )
+    gov_path = repo_dir / "tests" / "test_github_landing_governance.py"
+    gov_src = (
+        f"TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION = "
+        f"{TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION!r}\n"
+        f"TEST_DURATIONS_PROVENANCE = {provenance!r}\n"
+    )
+    gov_path.write_text(gov_src, encoding="utf-8")
+
+
+def _assert_test_durations_governance(tmp_path: Path) -> None:
+    """Enforce .test_durations schema, strict 0-drift bijection, and bound provenance integrity."""
+    raw = json.loads(TEST_DURATIONS_PATH.read_text(encoding="utf-8"))
+    durations = _validate_test_durations_schema(raw)
+
+    # 1. Schema negative controls MUST fail closed.
+    for bad_payload in (
+        {},
+        {"tests/test_sample.py::test_neg": -0.001},
+        {"tests/test_sample.py::test_nan": float("nan")},
+        {"tests/test_sample.py::test_inf": float("inf")},
+        {"tests/test_sample.py::test_str": "0.100"},
+        {"tests/test_sample.py::test_bool": True},
+        {"tests/test_sample.py": 0.100},
+    ):
+        with pytest.raises(ValueError):
+            _validate_test_durations_schema(bad_payload)
+
+    # 2. Strict 0-drift full node_id bijection on live repository collection (zero warnings).
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject["tool"]["pytest"]["ini_options"]["testpaths"] == ["tests"]
+    shard_wf = _load_workflows()["_pytest-shard.yml"]["jobs"]["pytest-shard"]
+    (shard_pytest_step,) = [s for s in shard_wf["steps"] if "pytest " in str(s.get("run", ""))]
+    assert "--ignore" not in str(shard_pytest_step["run"])
+    assert "test_github_landing_governance" not in str(shard_pytest_step["run"])
+
+    collected_node_ids = _collect_pytest_node_ids(REPO_ROOT)
+    _validate_test_durations_bijection(durations, collected_node_ids)
+
+    # 3. Normal-path live provenance validation under LIVE UTC (works for Mode A OR Mode B and any
+    # future refreshed run_id — zero frozen clock, zero hardcoded historical run_id assumptions).
+    _validate_test_durations_provenance(
+        durations,
+        TEST_DURATIONS_PROVENANCE,
+        repo_root=REPO_ROOT,
+    )
+
+    # Live value-swap negative control (works identically for Mode A & Mode B because both bind
+    # top-level pairs_sha256); restoring original order passes cleanly under live UTC.
+    zero_keys = [k for k, v in sorted(durations.items()) if v == 0.0]
+    assert zero_keys, "Expected at least one 0.000s test for value-swap negative control"
+    zero_key = zero_keys[0]
+    slow_key = max(durations, key=lambda k: durations[k])
+    assert durations[slow_key] > 1.0, (slow_key, durations[slow_key])
+    swapped = dict(durations)
+    swapped[zero_key], swapped[slow_key] = durations[slow_key], durations[zero_key]
+    assert set(swapped.keys()) == set(durations.keys())
+    assert sorted(swapped.values()) == sorted(durations.values())
+    assert math.isclose(
+        sum(swapped.values()), sum(durations.values()), rel_tol=1e-12, abs_tol=1e-12
+    )
+    with pytest.raises(ValueError, match="pairs_sha256 mismatch"):
+        _validate_test_durations_provenance(swapped, TEST_DURATIONS_PROVENANCE, repo_root=REPO_ROOT)
+    swapped[zero_key], swapped[slow_key] = swapped[slow_key], swapped[zero_key]
+    _validate_test_durations_provenance(swapped, TEST_DURATIONS_PROVENANCE, repo_root=REPO_ROOT)
+
+    # 4. Isolated historical Run 49460894997 (5241fdb4) +31 drift fixture (decoupled from live
+    # wave1a counts so future edits to wave1a tests cannot break this historical regression check).
+    hist_base = {f"tests/test_hist_base.py::test_case_{idx}": 0.01 for idx in range(50)}
+    hist_31_added = {
+        *(f"tests/test_hist_wave1a.py::test_wave1a_{idx}" for idx in range(30)),
+        "tests/test_hist_gov.py::test_pr405_standalone",
+    }
+    assert len(hist_31_added) == 31
+    with pytest.raises(ValueError) as hist_exc:
+        _validate_test_durations_bijection(hist_base, set(hist_base) | hist_31_added)
+    hist_msg = str(hist_exc.value)
+    assert "missing_node_ids(31)" in hist_msg
+    assert "tests/test_hist_gov.py::test_pr405_standalone" in hist_msg
+    assert "tests/test_hist_wave1a.py::test_wave1a_0" in hist_msg
+    assert "obsolete_keys(0)=[]" in hist_msg
+
+    # 5. Self-contained synthetic repository with real git history + genuine git clone --depth=1
+    # shallow checkout + real 4-shard JUnit ZIPs (completely decoupled from live provenance!).
+    git = shutil.which("git")
+    assert git is not None, "git binary required for shallow-checkout provenance controls"
+    live_now = datetime.now(UTC)
+    fresh_created_iso = (live_now - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fresh_completed_iso = (live_now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fresh_measured_iso = (live_now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    mini_repo = tmp_path / "mini_durations_repo"
+    mini_tests = mini_repo / "tests"
+    mini_tests.mkdir(parents=True)
+    (mini_repo / "pyproject.toml").write_text(
+        '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n', encoding="utf-8"
+    )
+    base_file = mini_tests / "test_base.py"
+    base_src = "\n".join(
+        f"def test_base_{idx:02d}() -> None:\n    assert True\n" for idx in range(16)
+    )
+    base_file.write_text(base_src, encoding="utf-8")
+
+    base_collected = _collect_pytest_node_ids(mini_repo)
+    assert len(base_collected) == 16
+    base_sorted = sorted(base_collected)
+    mini_zips: dict[str, Path] = {}
+    mini_zip_bytes: dict[str, bytes] = {}
+    mini_art_meta: dict[str, dict[str, Any]] = {}
+    base_durations: dict[str, float] = {}
+    mini_run_id = 990001
+    for shard_idx in range(1, 5):
+        shard_nodes = base_sorted[(shard_idx - 1) * 4 : shard_idx * 4]
+        xml_path = tmp_path / f"mini-shard-{shard_idx}.xml"
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-p",
+                "no:xdist",
+                "-p",
+                "no:cacheprovider",
+                "-q",
+                f"--junitxml={xml_path}",
+                *shard_nodes,
+            ],
+            cwd=mini_repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        xml_bytes = xml_path.read_bytes()
+        shard_durs = _extract_durations_from_junit_xml(xml_bytes, set(shard_nodes))
+        base_durations.update(shard_durs)
+        zp = tmp_path / f"mini-shard-{shard_idx}.zip"
+        with zipfile.ZipFile(zp, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr(f"junit-shard-{shard_idx}.xml", xml_bytes)
+        zb = zp.read_bytes()
+        mini_zips[f"junit-shard-{shard_idx}"] = zp
+        mini_zip_bytes[f"junit-shard-{shard_idx}"] = zb
+        mini_art_meta[f"junit-shard-{shard_idx}"] = {
+            "source_run_id": mini_run_id,
+            "shard_index": shard_idx,
+            "job_id": 880000 + shard_idx,
+            "job_conclusion": "success",
+            "artifact_id": 770000 + shard_idx,
+            "zip_sha256": hashlib.sha256(zb).hexdigest(),
+            "xml_sha256": hashlib.sha256(xml_bytes).hexdigest(),
+            "classed_node_count": len(shard_durs),
+            "shard_pairs_sha256": _compute_test_durations_pairs_sha256(shard_durs),
+        }
+
+    # Initialize real git history in mini_repo: commit 1 = anchor commit, commit 2 = follow-on HEAD.
+    def _run_git(cwd: Path, *args: str) -> str:
+        proc = subprocess.run(
+            [git, *args],
+            cwd=cwd,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert proc.returncode == 0, f"git {args} failed: {proc.stdout + proc.stderr}"
+        return proc.stdout.strip()
+
+    _run_git(mini_repo, "init", "-b", "main")
+    _run_git(mini_repo, "add", ".")
+    _run_git(
+        mini_repo,
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=Tier0 Test",
+        "-c",
+        "user.email=tier0@example.invalid",
+        "commit",
+        "-m",
+        "anchor commit",
+    )
+    anchor_head_sha = _run_git(mini_repo, "rev-parse", "HEAD")
+    anchor_tree_sha = _run_git(mini_repo, "rev-parse", "HEAD^{tree}")
+
+    mini_anchor = _seal_provenance_receipt(
+        {
+            "schema_version": TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+            "source_mode": "main_push_green",
+            "workflow_file": ".github/workflows/ci.yml",
+            "event": "push",
+            "head_branch": "main",
+            "conclusion": "success",
+            "run_id": mini_run_id,
+            "run_attempt": 1,
+            "head_sha": anchor_head_sha,
+            "checkout_sha": anchor_head_sha,
+            "tree_sha": anchor_tree_sha,
+            "completed_at": fresh_completed_iso,
+            "expected_shard_count": 4,
+            "pair_count": len(base_durations),
+            "pairs_sha256": _compute_test_durations_pairs_sha256(base_durations),
+            "junit_artifacts": mini_art_meta,
+        }
+    )
+    _write_mini_provenance_repo(mini_repo, base_durations, mini_anchor)
+    _run_git(mini_repo, "add", ".")
+    _run_git(
+        mini_repo,
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "user.name=Tier0 Test",
+        "-c",
+        "user.email=tier0@example.invalid",
+        "commit",
+        "-m",
+        "second commit on main",
+    )
+    base_branch_sha = _run_git(mini_repo, "rev-parse", "HEAD")
+    base_branch_tree_sha = _run_git(mini_repo, "rev-parse", "HEAD^{tree}")
+    base_durations_blob_oid = _git_blob_oid((mini_repo / ".test_durations").read_bytes())
+    base_gov_bytes = (mini_repo / "tests" / "test_github_landing_governance.py").read_bytes()
+
+    # Genuine git clone --depth=1 shallow checkout omitting anchor_head_sha from .git/objects!
+    shallow_repo = tmp_path / "shallow_clone"
+    _run_git(tmp_path, "clone", "--depth=1", "--no-local", str(mini_repo), str(shallow_repo))
+    assert _run_git(shallow_repo, "rev-parse", "--is-shallow-repository") == "true"
+    shallow_probe = subprocess.run(
+        [git, "rev-parse", "--verify", "--quiet", f"{anchor_head_sha}^{{tree}}"],
+        cwd=shallow_repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert shallow_probe.returncode != 0, "Expected depth-1 shallow clone to omit ancestor commit"
+
+    # Offline unknownbase control: shallow clone WITHOUT trusted GitHub tree proof MUST fail closed!
+    with pytest.raises(ValueError, match="Unavailable base commit"):
+        _validate_test_durations_provenance(base_durations, mini_anchor, repo_root=shallow_repo)
+    # Full checkout with anchor_head_sha present locally passes cleanly under live UTC.
+    _validate_test_durations_bijection(base_durations, base_collected)
+    _validate_test_durations_provenance(
+        base_durations, mini_anchor, repo_root=mini_repo, junit_zips=mini_zips
+    )
+
+    # Self-contained offline anti-tamper controls (zero coupling to live TEST_DURATIONS_PROVENANCE).
+    cancelled_main = copy.deepcopy(mini_anchor)
+    cancelled_main["run_id"] = 49462900411
+    cancelled_main["conclusion"] = "cancelled"
+    for art in cancelled_main["junit_artifacts"].values():
+        art["source_run_id"] = 49462900411
+    cancelled_main["junit_artifacts"]["junit-shard-2"]["job_conclusion"] = "cancelled"
+    for candidate in (cancelled_main, _seal_provenance_receipt(cancelled_main)):
+        with pytest.raises(ValueError, match="conclusion='success'"):
+            _validate_test_durations_provenance(base_durations, candidate)
+
+    mixed_shard = copy.deepcopy(mini_anchor)
+    mixed_shard["junit_artifacts"]["junit-shard-1"] = {
+        "source_run_id": 49463698403,
+        "shard_index": 1,
+        "job_id": 152266964195,
+        "job_conclusion": "success",
+        "artifact_id": 16844566858,
+        "zip_sha256": "b76f58d78608a3214b265da1acbb6c11f5a24d6d3a6a45d54ea5902bc03fdc51",
+        "xml_sha256": "b67fb3d2d880a71af1e5a9effa7dab778ae95df8f1307e4e212008330fa9bd55",
+        "classed_node_count": 3,
+        "shard_pairs_sha256": "1" * 64,
+    }
+    for candidate in (mixed_shard, _seal_provenance_receipt(mixed_shard)):
+        with pytest.raises(ValueError, match="Mixed-run artifact"):
+            _validate_test_durations_provenance(base_durations, candidate)
+    mixed_forged = copy.deepcopy(mixed_shard)
+    mixed_forged["junit_artifacts"]["junit-shard-1"]["source_run_id"] = mini_run_id
+    with pytest.raises(ValueError, match="classed_node_count sum"):
+        _validate_test_durations_provenance(base_durations, _seal_provenance_receipt(mixed_forged))
+
+    partial_art = copy.deepcopy(mini_anchor)
+    partial_art["junit_artifacts"].pop("junit-shard-4")
+    for candidate in (partial_art, _seal_provenance_receipt(partial_art)):
+        with pytest.raises(ValueError, match="contiguous shards"):
+            _validate_test_durations_provenance(base_durations, candidate)
+
+    pr_run = copy.deepcopy(mini_anchor)
+    pr_run["event"] = "pull_request"
+    pr_run["head_branch"] = "fix/item939-5-shard-ci-rebalance"
+    pr_run["run_id"] = 49460894997
+    for art in pr_run["junit_artifacts"].values():
+        art["source_run_id"] = 49460894997
+    for candidate in (pr_run, _seal_provenance_receipt(pr_run)):
+        with pytest.raises(ValueError, match="event='push'"):
+            _validate_test_durations_provenance(base_durations, candidate)
+
+    stale_ts = _seal_provenance_receipt(
+        {
+            **mini_anchor,
+            "completed_at": (live_now - timedelta(days=91)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    )
+    with pytest.raises(ValueError, match="Stale completed_at"):
+        _validate_test_durations_provenance(base_durations, stale_ts)
+    future_ts = _seal_provenance_receipt(
+        {
+            **mini_anchor,
+            "completed_at": (live_now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        }
+    )
+    with pytest.raises(ValueError, match="Future completed_at"):
+        _validate_test_durations_provenance(base_durations, future_ts)
+
+    bad_seal = {**mini_anchor, "provenance_sha256": "0" * 64}
+    with pytest.raises(ValueError, match="provenance_sha256 mismatch"):
+        _validate_test_durations_provenance(base_durations, bad_seal)
+
+    with pytest.raises(ValueError, match="zip_sha256 mismatch"):
+        _validate_test_durations_provenance(
+            base_durations,
+            mini_anchor,
+            junit_zips={**mini_zips, "junit-shard-1": mini_zips["junit-shard-2"]},
+        )
+
+    # 6. Mandatory ordinary CI GitHub API verification entry:
+    # Helper builds realistic offline GitHub REST API responses matching the real Actions schema.
+    repo_slug = "seathatflowsinourveins/noesis"
+    tests_tree_oid = "c" * 40
+    gov_blob_oid = "d" * 40
+
+    def _make_mock_gh(
+        *,
+        run_id: int = mini_run_id,
+        head_sha: str = anchor_head_sha,
+        tree_sha: str = anchor_tree_sha,
+        run_conclusion: str = "success",
+        run_created_at: str = fresh_created_iso,
+        run_updated_at: str = fresh_completed_iso,
+        art_meta: dict[str, dict[str, Any]] | None = None,
+        zip_map: dict[str, bytes] | None = None,
+        expired: bool = False,
+        drop_shard: str | None = None,
+        unknown_commit: bool = False,
+        base_dur_oid: str = base_durations_blob_oid,
+        base_gov_raw: bytes = base_gov_bytes,
+    ) -> tuple[Callable[[str], Any], Callable[[str], bytes]]:
+        arts_src = art_meta if art_meta is not None else mini_art_meta
+        zips_src = zip_map if zip_map is not None else mini_zip_bytes
+        shard_total = len(arts_src)
+        jobs_list = [
+            {
+                "id": entry["job_id"],
+                "name": (
+                    f"Parallel Pytest (Shard {entry['shard_index']}/{shard_total}) "
+                    "/ Run Pytest Shard"
+                ),
+                "status": "completed",
+                "conclusion": entry["job_conclusion"],
+            }
+            for entry in arts_src.values()
+        ]
+        arts_list = [
+            {
+                "id": entry["artifact_id"],
+                "name": name,
+                "expired": expired,
+                "digest": f"sha256:{entry['zip_sha256']}",
+                "workflow_run": {"id": entry["source_run_id"]},
+            }
+            for name, entry in arts_src.items()
+            if name != drop_shard
+        ]
+        bytes_by_art_id = {
+            int(arts_src[name]["artifact_id"]): zips_src[name]
+            for name in arts_src
+            if name != drop_shard and name in zips_src
+        }
+
+        def _fetch_json(url: str) -> Any:
+            prefix = f"https://api.github.com/repos/{repo_slug}"
+            if url == f"{prefix}/actions/runs/{run_id}/attempts/1":
+                return {
+                    "id": run_id,
+                    "run_attempt": 1,
+                    "event": "push",
+                    "head_branch": "main",
+                    "head_sha": head_sha,
+                    "path": ".github/workflows/ci.yml",
+                    "status": "completed",
+                    "conclusion": run_conclusion,
+                    "created_at": run_created_at,
+                    "updated_at": run_updated_at,
+                }
+            if url == f"{prefix}/commits/{head_sha}":
+                if unknown_commit:
+                    raise ValueError(f"GitHub API HTTP 422 for {url}")
+                return {"sha": head_sha, "commit": {"tree": {"sha": tree_sha}}}
+            if url.startswith(f"{prefix}/actions/runs/{run_id}/attempts/1/jobs"):
+                return {"total_count": len(jobs_list), "jobs": jobs_list}
+            if url.startswith(f"{prefix}/actions/runs/{run_id}/artifacts"):
+                return {"total_count": len(arts_list), "artifacts": arts_list}
+            if url == f"{prefix}/git/ref/heads/main":
+                return {"ref": "refs/heads/main", "object": {"sha": base_branch_sha}}
+            if url == f"{prefix}/commits/{base_branch_sha}":
+                return {
+                    "sha": base_branch_sha,
+                    "commit": {"tree": {"sha": base_branch_tree_sha}},
+                }
+            if url == f"{prefix}/git/trees/{base_branch_tree_sha}":
+                return {
+                    "tree": [
+                        {"path": ".test_durations", "sha": base_dur_oid},
+                        {"path": "tests", "sha": tests_tree_oid},
+                    ]
+                }
+            if url == f"{prefix}/git/trees/{tests_tree_oid}":
+                return {
+                    "tree": [
+                        {"path": "test_github_landing_governance.py", "sha": gov_blob_oid},
+                    ]
+                }
+            if url == f"{prefix}/git/blobs/{gov_blob_oid}":
+                return {
+                    "encoding": "base64",
+                    "content": base64.b64encode(base_gov_raw).decode("ascii"),
+                }
+            raise ValueError(f"Unexpected mock GitHub API URL: {url}")
+
+        def _fetch_bytes(url: str) -> bytes:
+            for art_id, payload in bytes_by_art_id.items():
+                if (
+                    url
+                    == f"https://api.github.com/repos/{repo_slug}/actions/artifacts/{art_id}/zip"
+                ):
+                    return payload
+            raise ValueError(f"Unexpected mock artifact download URL: {url}")
+
+        return _fetch_json, _fetch_bytes
+
+    # Positive (1): Authentic Mode A on genuine git clone --depth=1 shallow checkout PASSES!
+    fj_ok, fb_ok = _make_mock_gh()
+    shallow_summary = _verify_test_durations_with_github_evidence(
+        repo_root=shallow_repo,
+        repo_slug=repo_slug,
+        fetch_json=fj_ok,
+        fetch_bytes=fb_ok,
+        base_sha=base_branch_sha,
+        event_name="pull_request",
+    )
+    assert shallow_summary["zip_download"] == "verified_xml_recomputed"
+    assert shallow_summary["changed"] is False
+
+    # Positive (5): Unchanged unrelated PR AFTER source artifact expiry (expired=True on
+    # base-identical .test_durations + provenance) PASSES skipping ONLY ZIP download!
+    fj_exp_ok, fb_exp_ok = _make_mock_gh(expired=True)
+    expired_unchanged_summary = _verify_test_durations_with_github_evidence(
+        repo_root=shallow_repo,
+        repo_slug=repo_slug,
+        fetch_json=fj_exp_ok,
+        fetch_bytes=fb_exp_ok,
+        base_sha=base_branch_sha,
+        event_name="pull_request",
+    )
+    assert expired_unchanged_summary["changed"] is False
+    assert expired_unchanged_summary["zip_download"] == "skipped_expired_unchanged"
+
+    # P2-1 Positive: schedule & workflow_dispatch on verified refs/heads/main with expired=True
+    # PASS skipping ONLY ZIP download, while non-main ref or mismatched SHA FAILS CLOSED!
+    for sched_ev in ("schedule", "workflow_dispatch"):
+        sched_summary = _verify_test_durations_with_github_evidence(
+            repo_root=shallow_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_exp_ok,
+            fetch_bytes=fb_exp_ok,
+            base_sha=None,
+            event_name=sched_ev,
+            github_ref="refs/heads/main",
+            github_sha=base_branch_sha,
+        )
+        assert sched_summary["changed"] is False
+        assert sched_summary["zip_download"] == "skipped_expired_unchanged_main"
+    with pytest.raises(ValueError, match="Expired GitHub Actions JUnit artifact"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=shallow_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_exp_ok,
+            fetch_bytes=fb_exp_ok,
+            base_sha=None,
+            event_name="workflow_dispatch",
+            github_ref="refs/heads/feature-branch",
+            github_sha=base_branch_sha,
+        )
+    with pytest.raises(ValueError, match="Expired GitHub Actions JUnit artifact"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=shallow_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_exp_ok,
+            fetch_bytes=fb_exp_ok,
+            base_sha=None,
+            event_name="workflow_dispatch",
+            github_ref="refs/heads/main",
+            github_sha="f" * 40,
+        )
+
+    # P1-3b Negative: sub-microsecond mutation (122.633 -> 122.63300009999999) fails closed on
+    # BOTH O (ordinary pytest validator) AND F (Fast Quality Gate GitHub API verifier)!
+    subus_durs = dict(base_durations)
+    subus_durs[base_sorted[0]] = 122.63300009999999
+    subus_prov = _seal_provenance_receipt(
+        {
+            **copy.deepcopy(mini_anchor),
+            "pairs_sha256": _compute_test_durations_pairs_sha256(subus_durs),
+        }
+    )
+    with pytest.raises(ValueError, match="Non-canonical sub-microsecond precision"):
+        _validate_test_durations_provenance(subus_durs, subus_prov, repo_root=mini_repo)
+    subus_repo = tmp_path / "subus_repo"
+    (subus_repo / "tests").mkdir(parents=True)
+    _write_mini_provenance_repo(subus_repo, subus_durs, subus_prov)
+    with pytest.raises(ValueError, match="Non-canonical sub-microsecond precision"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=subus_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_ok,
+            fetch_bytes=fb_ok,
+            base_sha=base_branch_sha,
+        )
+    assert _canonicalize_duration_float(122.633, "canonical") == 122.633
+
+    # Negative R2 controls through the EXACT SAME ordinary CI verification entry (ALL resealed!):
+    neg_repo = tmp_path / "neg_gh_repo"
+    (neg_repo / "tests").mkdir(parents=True)
+
+    # (R2-1) reswap: swap two timings AND reseal pairs_sha256 + shard_pairs_sha256 + provenance!
+    reswap_durs = dict(base_durations)
+    k_a, k_b = base_sorted[0], base_sorted[-1]
+    reswap_durs[k_a] = base_durations[k_b] + 1.25
+    reswap_durs[k_b] = base_durations[k_a] + 0.75
+    reswap_prov = copy.deepcopy(mini_anchor)
+    reswap_prov["pairs_sha256"] = _compute_test_durations_pairs_sha256(reswap_durs)
+    reswap_prov = _seal_provenance_receipt(reswap_prov)
+    _write_mini_provenance_repo(neg_repo, reswap_durs, reswap_prov)
+    with pytest.raises(ValueError, match="XML-recomputed pairs_sha256"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_ok,
+            fetch_bytes=fb_ok,
+            base_sha=base_branch_sha,
+        )
+
+    # (R2-2) forged: forge shard 1 zip_sha256 + reseal provenance!
+    forged_prov = copy.deepcopy(mini_anchor)
+    forged_prov["junit_artifacts"]["junit-shard-1"]["zip_sha256"] = "f" * 64
+    forged_prov = _seal_provenance_receipt(forged_prov)
+    _write_mini_provenance_repo(neg_repo, base_durations, forged_prov)
+    with pytest.raises(ValueError, match="GitHub artifact digest mismatch"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_ok,
+            fetch_bytes=fb_ok,
+            base_sha=base_branch_sha,
+        )
+
+    # (R2-3) sharddigest: forge shard 1 shard_pairs_sha256 + reseal provenance!
+    sharddig_prov = copy.deepcopy(mini_anchor)
+    sharddig_prov["junit_artifacts"]["junit-shard-1"]["shard_pairs_sha256"] = "e" * 64
+    sharddig_prov = _seal_provenance_receipt(sharddig_prov)
+    _write_mini_provenance_repo(neg_repo, base_durations, sharddig_prov)
+    with pytest.raises(ValueError, match="shard_pairs_sha256 mismatch"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_ok,
+            fetch_bytes=fb_ok,
+            base_sha=base_branch_sha,
+        )
+
+    # (R2-4) age: >90d old GitHub run rejected EVEN IF receipt completed_at forged fresh & resealed!
+    _write_mini_provenance_repo(neg_repo, base_durations, mini_anchor)
+    old_iso = (live_now - timedelta(days=95)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    fj_old, fb_old = _make_mock_gh(run_created_at=old_iso, run_updated_at=old_iso)
+    with pytest.raises(ValueError, match="Stale github_run.created_at"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_old,
+            fetch_bytes=fb_old,
+            base_sha=base_branch_sha,
+        )
+
+    # (R2-5) replay: older run_id < base_anchor.run_id resealed -> rejected!
+    replay_run_id = mini_run_id - 10
+    replay_prov = copy.deepcopy(mini_anchor)
+    replay_prov["run_id"] = replay_run_id
+    for art in replay_prov["junit_artifacts"].values():
+        art["source_run_id"] = replay_run_id
+    replay_prov = _seal_provenance_receipt(replay_prov)
+    _write_mini_provenance_repo(neg_repo, base_durations, replay_prov)
+    fj_rep, fb_rep = _make_mock_gh(run_id=replay_run_id, art_meta=replay_prov["junit_artifacts"])
+    with pytest.raises(ValueError, match="run_id replay rejected"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_rep,
+            fetch_bytes=fb_rep,
+            base_sha=base_branch_sha,
+        )
+
+    # (R2-6) unknownbase: unknown/unavailable commit on GitHub API -> rejected!
+    _write_mini_provenance_repo(neg_repo, base_durations, mini_anchor)
+    fj_unk, fb_unk = _make_mock_gh(unknown_commit=True)
+    with pytest.raises(ValueError, match="GitHub API HTTP 422"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_unk,
+            fetch_bytes=fb_unk,
+            base_sha=base_branch_sha,
+        )
+
+    # (R2-7) cancel: cancelled GitHub run 49462900411 EVEN IF receipt claims conclusion='success'!
+    fj_can, fb_can = _make_mock_gh(run_conclusion="cancelled")
+    with pytest.raises(ValueError, match="completed/success"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_can,
+            fetch_bytes=fb_can,
+            base_sha=base_branch_sha,
+        )
+
+    # (R2-8) partial: missing shard 4 artifact on GitHub API -> rejected!
+    fj_part, fb_part = _make_mock_gh(drop_shard="junit-shard-4")
+    with pytest.raises(ValueError, match="expected contiguous"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_part,
+            fetch_bytes=fb_part,
+            base_sha=base_branch_sha,
+        )
+
+    # (R2-9) expired-artifact-on-changed-durations: changed .test_durations with expired=True fails!
+    changed_durs = {**base_durations, k_a: round(base_durations[k_a] + 0.001, 6)}
+    changed_prov = _seal_provenance_receipt(
+        {**mini_anchor, "pairs_sha256": _compute_test_durations_pairs_sha256(changed_durs)}
+    )
+    _write_mini_provenance_repo(neg_repo, changed_durs, changed_prov)
+    with pytest.raises(ValueError, match="Expired GitHub Actions JUnit artifact"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_exp_ok,
+            fetch_bytes=fb_exp_ok,
+            base_sha=base_branch_sha,
+        )
+
+    # Positive (4): Next-main Mode A refresh with new future run_id (99999999999 >= base) PASSES!
+    next_run_id = 99999999999
+    next_prov = copy.deepcopy(mini_anchor)
+    next_prov["run_id"] = next_run_id
+    for art in next_prov["junit_artifacts"].values():
+        art["source_run_id"] = next_run_id
+    next_prov = _seal_provenance_receipt(next_prov)
+    _write_mini_provenance_repo(neg_repo, base_durations, next_prov)
+    fj_next, fb_next = _make_mock_gh(run_id=next_run_id, art_meta=next_prov["junit_artifacts"])
+    next_summary = _verify_test_durations_with_github_evidence(
+        repo_root=neg_repo,
+        repo_slug=repo_slug,
+        fetch_json=fj_next,
+        fetch_bytes=fb_next,
+        base_sha=base_branch_sha,
+    )
+    assert next_summary["run_id"] == next_run_id
+    assert next_summary["zip_download"] == "verified_xml_recomputed"
+
+    # 7. Genuine repo-mutation controls (+1 add, -1 remove, 1 rename, +26 add / -11 remove) AND
+    # Mode B rename + bulk refresh through BOTH offline AND trusted GitHub API verification!
+    # Remove helper governance file from mini_repo so pytest --collect-only sees only test_base.py.
+    (mini_repo / "tests" / "test_github_landing_governance.py").unlink()
+
+    # Genuine repo mutation (a): +1 addition fails closed by exact node_id name.
+    base_file.write_text(
+        base_src + "def test_added_one() -> None:\n    assert True\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError) as add1_exc:
+        _validate_test_durations_bijection(base_durations, _collect_pytest_node_ids(mini_repo))
+    assert "missing_node_ids(1)" in str(add1_exc.value)
+    assert "tests/test_base.py::test_added_one" in str(add1_exc.value)
+
+    # Genuine repo mutation (b): -1 removal fails closed by exact node_id name.
+    base_file.write_text(
+        "\n".join(f"def test_base_{idx:02d}() -> None:\n    assert True\n" for idx in range(15)),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError) as rem1_exc:
+        _validate_test_durations_bijection(base_durations, _collect_pytest_node_ids(mini_repo))
+    assert "obsolete_keys(1)" in str(rem1_exc.value)
+    assert "tests/test_base.py::test_base_15" in str(rem1_exc.value)
+
+    # Genuine repo mutation (c): 1 rename fails closed naming BOTH new & old IDs, then Mode B
+    # rename refresh PASSES through BOTH offline AND trusted GitHub API verification!
+    base_file.write_text(
+        base_src.replace("def test_base_15()", "def test_base_15_renamed()"), encoding="utf-8"
+    )
+    ren_collected = _collect_pytest_node_ids(mini_repo)
+    with pytest.raises(ValueError) as ren1_exc:
+        _validate_test_durations_bijection(base_durations, ren_collected)
+    assert "tests/test_base.py::test_base_15_renamed" in str(ren1_exc.value)
+    assert "tests/test_base.py::test_base_15" in str(ren1_exc.value)
+
+    ren_xml_rel = MODE_B_DEFAULT_DELTA_XML_REL
+    ren_xml_path = mini_repo / ren_xml_rel
+    ren_xml_path.parent.mkdir(parents=True, exist_ok=True)
+    ren_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:xdist",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            f"--junitxml={ren_xml_path}",
+            "tests/test_base.py::test_base_15_renamed",
+        ],
+        cwd=mini_repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert ren_proc.returncode == 0, ren_proc.stdout + ren_proc.stderr
+    ren_xml_bytes = ren_xml_path.read_bytes()
+    ren_added_id = "tests/test_base.py::test_base_15_renamed"
+    ren_removed_id = "tests/test_base.py::test_base_15"
+    ren_added_durs = _extract_durations_from_junit_xml(
+        ren_xml_bytes, {ren_added_id}, require_all_passed=True
+    )
+    ren_durations = {
+        **{k: v for k, v in base_durations.items() if k != ren_removed_id},
+        **ren_added_durs,
+    }
+    ren_mode_b = _seal_provenance_receipt(
+        {
+            "schema_version": TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+            "source_mode": "main_push_green_plus_local_delta",
+            "base_anchor": mini_anchor,
+            "local_delta": {
+                "attribution": "local_single_process_pytest_junit",
+                "command": (
+                    f"pytest -p no:xdist --junitxml={ren_xml_rel} "
+                    "tests/test_base.py::test_base_15_renamed"
+                ),
+                "conclusion": "success",
+                "measured_at": fresh_measured_iso,
+                "base_pair_count": mini_anchor["pair_count"],
+                "base_pairs_sha256": mini_anchor["pairs_sha256"],
+                "unchanged_pair_count": 15,
+                "added_node_ids": [ren_added_id],
+                "removed_node_ids": [ren_removed_id],
+                "junit_xml_path": ren_xml_rel,
+                "junit_xml_sha256": hashlib.sha256(ren_xml_bytes).hexdigest(),
+                "delta_pairs_sha256": _compute_test_durations_pairs_sha256(ren_added_durs),
+            },
+            "pair_count": len(ren_durations),
+            "pairs_sha256": _compute_test_durations_pairs_sha256(ren_durations),
+        }
+    )
+    _validate_test_durations_bijection(ren_durations, ren_collected)
+    # Both O (delta_junit_xml=None -> reads junit_xml_path from repo_root) AND F pass cleanly!
+    _validate_test_durations_provenance(ren_durations, ren_mode_b, repo_root=mini_repo)
+    _write_mini_provenance_repo(neg_repo, ren_durations, ren_mode_b)
+    (neg_repo / ren_xml_rel).parent.mkdir(parents=True, exist_ok=True)
+    (neg_repo / ren_xml_rel).write_bytes(ren_xml_bytes)
+    ren_gh_summary = _verify_test_durations_with_github_evidence(
+        repo_root=neg_repo,
+        repo_slug=repo_slug,
+        fetch_json=fj_ok,
+        fetch_bytes=fb_ok,
+        base_sha=base_branch_sha,
+    )
+    assert ren_gh_summary["source_mode"] == "main_push_green_plus_local_delta"
+    assert ren_gh_summary["zip_download"] == "verified_xml_recomputed"
+
+    # Genuine repo mutation (d): +26 additions and -11 removals fail closed by name before refresh,
+    # then pass strict 0-drift + Mode B provenance (BOTH O and F) after revision-bound XML refresh!
+    kept_src = "\n".join(
+        f"def test_base_{idx:02d}() -> None:\n    assert True\n" for idx in range(5)
+    )
+    base_file.write_text(kept_src, encoding="utf-8")
+    added_file = mini_tests / "test_added_feature.py"
+    added_file.write_text(
+        "\n".join(f"def test_feat_{idx:02d}() -> None:\n    assert True\n" for idx in range(26)),
+        encoding="utf-8",
+    )
+    mutated_collected = _collect_pytest_node_ids(mini_repo)
+    assert len(mutated_collected) == 16 - 11 + 26
+    with pytest.raises(ValueError) as drift_26_11_exc:
+        _validate_test_durations_bijection(base_durations, mutated_collected)
+    drift_26_11_msg = str(drift_26_11_exc.value)
+    assert "missing_node_ids(26)" in drift_26_11_msg
+    assert "obsolete_keys(11)" in drift_26_11_msg
+    assert "tests/test_added_feature.py::test_feat_00" in drift_26_11_msg
+    assert "tests/test_base.py::test_base_15" in drift_26_11_msg
+
+    delta_xml_rel = MODE_B_DEFAULT_DELTA_XML_REL
+    delta_xml_path = mini_repo / delta_xml_rel
+    delta_xml_path.parent.mkdir(parents=True, exist_ok=True)
+    delta_proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-p",
+            "no:xdist",
+            "-p",
+            "no:cacheprovider",
+            "-q",
+            f"--junitxml={delta_xml_path}",
+            "tests/test_added_feature.py",
+        ],
+        cwd=mini_repo,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert delta_proc.returncode == 0, delta_proc.stdout + delta_proc.stderr
+    delta_xml_bytes = delta_xml_path.read_bytes()
+    added_ids = sorted(
+        n for n in mutated_collected if n.startswith("tests/test_added_feature.py::")
+    )
+    removed_ids = sorted(set(base_durations) - mutated_collected)
+    assert len(added_ids) == 26 and len(removed_ids) == 11
+    added_durs = _extract_durations_from_junit_xml(
+        delta_xml_bytes, set(added_ids), require_all_passed=True
+    )
+    refreshed_mode_b_durations = {
+        **{k: v for k, v in base_durations.items() if k not in set(removed_ids)},
+        **added_durs,
+    }
+    mode_b_receipt = _seal_provenance_receipt(
+        {
+            "schema_version": TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+            "source_mode": "main_push_green_plus_local_delta",
+            "base_anchor": mini_anchor,
+            "local_delta": {
+                "attribution": "local_single_process_pytest_junit",
+                "command": (
+                    f"pytest -p no:xdist --junitxml={delta_xml_rel} tests/test_added_feature.py"
+                ),
+                "conclusion": "success",
+                "measured_at": fresh_measured_iso,
+                "base_pair_count": mini_anchor["pair_count"],
+                "base_pairs_sha256": mini_anchor["pairs_sha256"],
+                "unchanged_pair_count": 5,
+                "added_node_ids": added_ids,
+                "removed_node_ids": removed_ids,
+                "junit_xml_path": delta_xml_rel,
+                "junit_xml_sha256": hashlib.sha256(delta_xml_bytes).hexdigest(),
+                "delta_pairs_sha256": _compute_test_durations_pairs_sha256(added_durs),
+            },
+            "pair_count": len(refreshed_mode_b_durations),
+            "pairs_sha256": _compute_test_durations_pairs_sha256(refreshed_mode_b_durations),
+        }
+    )
+    _validate_test_durations_bijection(refreshed_mode_b_durations, mutated_collected)
+    _validate_test_durations_provenance(
+        refreshed_mode_b_durations, mode_b_receipt, repo_root=mini_repo
+    )
+    _write_mini_provenance_repo(neg_repo, refreshed_mode_b_durations, mode_b_receipt)
+    (neg_repo / delta_xml_rel).write_bytes(delta_xml_bytes)
+    bulk_gh_summary = _verify_test_durations_with_github_evidence(
+        repo_root=neg_repo,
+        repo_slug=repo_slug,
+        fetch_json=fj_ok,
+        fetch_bytes=fb_ok,
+        base_sha=base_branch_sha,
+    )
+    assert bulk_gh_summary["source_mode"] == "main_push_green_plus_local_delta"
+    assert bulk_gh_summary["zip_download"] == "verified_xml_recomputed"
+
+    # P1-3a Negative Controls on BOTH O (delta_junit_xml=None) AND F:
+    # (1) Tampering an added test duration (e.g. -> 123.002s) + resealing all hashes MUST fail!
+    tampered_added_durs = dict(refreshed_mode_b_durations)
+    tampered_added_durs[added_ids[0]] = 123.002
+    tampered_added_prov = copy.deepcopy(mode_b_receipt)
+    tampered_added_prov["local_delta"]["delta_pairs_sha256"] = _compute_test_durations_pairs_sha256(
+        {nid: tampered_added_durs[nid] for nid in added_ids}
+    )
+    tampered_added_prov["pairs_sha256"] = _compute_test_durations_pairs_sha256(tampered_added_durs)
+    tampered_added_prov = _seal_provenance_receipt(tampered_added_prov)
+    with pytest.raises(ValueError, match="Mode B added timing float mismatch"):
+        _validate_test_durations_provenance(
+            tampered_added_durs, tampered_added_prov, repo_root=mini_repo
+        )
+    _write_mini_provenance_repo(neg_repo, tampered_added_durs, tampered_added_prov)
+    with pytest.raises(ValueError, match="Mode B added timing float mismatch"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_ok,
+            fetch_bytes=fb_ok,
+            base_sha=base_branch_sha,
+        )
+
+    # (2) All-zero junit_xml_sha256 + resealed hashes MUST fail on BOTH O and F!
+    zero_sha_prov = copy.deepcopy(mode_b_receipt)
+    zero_sha_prov["local_delta"]["junit_xml_sha256"] = "0" * 64
+    zero_sha_prov = _seal_provenance_receipt(zero_sha_prov)
+    with pytest.raises(ValueError, match="non-zero junit_xml_sha256"):
+        _validate_test_durations_provenance(
+            refreshed_mode_b_durations, zero_sha_prov, repo_root=mini_repo
+        )
+    _write_mini_provenance_repo(neg_repo, refreshed_mode_b_durations, zero_sha_prov)
+    with pytest.raises(ValueError, match="non-zero junit_xml_sha256"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_ok,
+            fetch_bytes=fb_ok,
+            base_sha=base_branch_sha,
+        )
+
+    # (3) Missing revision-bound JUnit XML file MUST fail on BOTH O and F!
+    delta_xml_path.unlink()
+    (neg_repo / delta_xml_rel).unlink()
+    _write_mini_provenance_repo(neg_repo, refreshed_mode_b_durations, mode_b_receipt)
+    with pytest.raises(ValueError, match="JUnit XML file missing"):
+        _validate_test_durations_provenance(
+            refreshed_mode_b_durations, mode_b_receipt, repo_root=mini_repo
+        )
+    with pytest.raises(ValueError, match="JUnit XML file missing"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_ok,
+            fetch_bytes=fb_ok,
+            base_sha=base_branch_sha,
+        )
+
+    # (4) Failed XML testcase (failures=1) MUST fail on BOTH O and F even if SHA-256 matches!
+    failed_xml_bytes = delta_xml_bytes.replace(b'failures="0"', b'failures="1"', 1).replace(
+        b"/>", b'><failure message="boom"/></testcase>', 1
+    )
+    failed_xml_prov = copy.deepcopy(mode_b_receipt)
+    failed_xml_prov["local_delta"]["junit_xml_sha256"] = hashlib.sha256(
+        failed_xml_bytes
+    ).hexdigest()
+    failed_xml_prov = _seal_provenance_receipt(failed_xml_prov)
+    delta_xml_path.write_bytes(failed_xml_bytes)
+    (neg_repo / delta_xml_rel).write_bytes(failed_xml_bytes)
+    _write_mini_provenance_repo(neg_repo, refreshed_mode_b_durations, failed_xml_prov)
+    with pytest.raises(ValueError, match="requires failures==0"):
+        _validate_test_durations_provenance(
+            refreshed_mode_b_durations, failed_xml_prov, repo_root=mini_repo
+        )
+    with pytest.raises(ValueError, match="requires failures==0"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_ok,
+            fetch_bytes=fb_ok,
+            base_sha=base_branch_sha,
+        )
+    delta_xml_path.write_bytes(delta_xml_bytes)
+
+    # (5) Path traversal in Mode B junit_xml_path MUST fail closed!
+    trav_prov = copy.deepcopy(mode_b_receipt)
+    trav_prov["local_delta"]["junit_xml_path"] = "../escape.xml"
+    trav_prov = _seal_provenance_receipt(trav_prov)
+    with pytest.raises(ValueError, match="traversal rejected"):
+        _validate_test_durations_provenance(
+            refreshed_mode_b_durations, trav_prov, repo_root=mini_repo
+        )
+
+    # (6) Mode B sub-microsecond tamper (122.63300009999999) fails closed on BOTH O and F!
+    (neg_repo / delta_xml_rel).write_bytes(delta_xml_bytes)
+    subus_b_durs = dict(refreshed_mode_b_durations)
+    subus_b_durs["tests/test_base.py::test_base_00"] = 122.63300009999999
+    subus_b_prov = _seal_provenance_receipt(
+        {
+            **copy.deepcopy(mode_b_receipt),
+            "pairs_sha256": _compute_test_durations_pairs_sha256(subus_b_durs),
+        }
+    )
+    with pytest.raises(ValueError, match="Non-canonical sub-microsecond precision"):
+        _validate_test_durations_provenance(subus_b_durs, subus_b_prov, repo_root=mini_repo)
+    _write_mini_provenance_repo(neg_repo, subus_b_durs, subus_b_prov)
+    with pytest.raises(ValueError, match="Non-canonical sub-microsecond precision"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_ok,
+            fetch_bytes=fb_ok,
+            base_sha=base_branch_sha,
+        )
+
+    # Mode B negative control: tampering with an unchanged base timing + resealing MUST fail closed
+    # under GitHub XML verification!
+    tampered_unchanged = dict(refreshed_mode_b_durations)
+    tampered_unchanged["tests/test_base.py::test_base_00"] = round(
+        tampered_unchanged["tests/test_base.py::test_base_00"] + 5.0, 6
+    )
+    tampered_mode_b = _seal_provenance_receipt(
+        {
+            **mode_b_receipt,
+            "pairs_sha256": _compute_test_durations_pairs_sha256(tampered_unchanged),
+        }
+    )
+    _write_mini_provenance_repo(neg_repo, tampered_unchanged, tampered_mode_b)
+    with pytest.raises(ValueError, match="unchanged base timing float mismatch"):
+        _verify_test_durations_with_github_evidence(
+            repo_root=neg_repo,
+            repo_slug=repo_slug,
+            fetch_json=fj_ok,
+            fetch_bytes=fb_ok,
+            base_sha=base_branch_sha,
+        )
+
+    # Mode B offline negative controls: cancelled local delta, dishonest attribution, tampered XML.
+    bad_delta_cancelled = copy.deepcopy(mode_b_receipt)
+    bad_delta_cancelled["local_delta"]["conclusion"] = "cancelled"
+    with pytest.raises(ValueError, match="conclusion='success'"):
+        _validate_test_durations_provenance(
+            refreshed_mode_b_durations,
+            _seal_provenance_receipt(bad_delta_cancelled),
+            repo_root=mini_repo,
+        )
+    bad_delta_attr = copy.deepcopy(mode_b_receipt)
+    bad_delta_attr["local_delta"]["attribution"] = "main_push_green"
+    with pytest.raises(ValueError, match="honest attribution"):
+        _validate_test_durations_provenance(
+            refreshed_mode_b_durations,
+            _seal_provenance_receipt(bad_delta_attr),
+            repo_root=mini_repo,
+        )
+    with pytest.raises(ValueError, match="delta JUnit XML sha256 mismatch"):
+        _validate_test_durations_provenance(
+            refreshed_mode_b_durations,
+            mode_b_receipt,
+            repo_root=mini_repo,
+            delta_junit_xml=delta_xml_bytes + b" ",
+        )
+
+    # Mode A MUST reject leftover .github/test-durations-delta.xml, and pass once removed!
+    with pytest.raises(ValueError, match="Leftover Mode B delta XML"):
+        _validate_test_durations_provenance(
+            base_durations, mini_anchor, repo_root=mini_repo, junit_zips=mini_zips
+        )
+    delta_xml_path.unlink()
+    added_file.unlink()
+    base_file.write_text(base_src, encoding="utf-8")
+    _validate_test_durations_bijection(base_durations, _collect_pytest_node_ids(mini_repo))
+    _validate_test_durations_provenance(
+        base_durations, mini_anchor, repo_root=mini_repo, junit_zips=mini_zips
+    )
