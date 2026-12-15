@@ -7073,3 +7073,120 @@ def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_pari
     assert smoke["tools_count"] == 12
     assert smoke["live_execution_enabled"] is False
     _ = copy.deepcopy(smoke)
+
+
+def test_operational_fs_check_darwin_native_apfs_vs_linux_mountinfo_9p_refusal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Darwin native /sbin/mount accepts APFS while refusing network FS; Linux stays ext4-only."""
+    from tier0_sota.live import workflow_manifest as wf_mod
+
+    darwin_mounts = "\n".join(
+        [
+            "/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)",
+            "/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse)",
+            "map auto_home on /System/Volumes/Data/home (autofs, automounted, nobrowse)",
+            "//user@nas/share on /Volumes/RemoteSMB (smbfs, nodev, nosuid)",
+            "nas:/export/data on /Volumes/RemoteNFS (nfs, nodev, nosuid)",
+            "drvfs on /Volumes/Wsl9p (9p, nodev, nosuid)",
+        ]
+    )
+    linux_mountinfo = tmp_path / "mountinfo"
+    linux_mountinfo.write_text(
+        "\n".join(
+            [
+                "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw",
+                "44 22 0:38 / /mnt/c rw,noatime - drvfs C:\\ rw",
+                "45 22 0:39 / /mnt/z rw,noatime - 9p drvfs rw",
+                "46 22 0:40 / /mnt/apfs rw,noatime - apfs /dev/disk3s1 rw",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 1. Darwin native path (no mountinfo override): accepts local APFS, refuses smbfs/nfs/9p/autofs
+    monkeypatch.setattr(wf_mod.sys, "platform", "darwin")
+    monkeypatch.delenv("TIER0_MOUNTINFO_PATH", raising=False)
+    monkeypatch.setattr(wf_mod, "_read_darwin_mount_output", lambda: (darwin_mounts, None))
+
+    apfs_ok = wf_mod.validate_operational_data_root_filesystem(tmp_path)
+    assert apfs_ok["ok"] is True
+    assert apfs_ok["fstype"] == "apfs"
+
+    data_vol_ok = wf_mod.validate_operational_data_root_filesystem(
+        "/System/Volumes/Data/tmp/noesis"
+    )
+    assert data_vol_ok["ok"] is True
+    assert data_vol_ok["mount_point"] == "/System/Volumes/Data"
+    assert data_vol_ok["fstype"] == "apfs"
+
+    for bad_path, bad_fs in (
+        ("/Volumes/RemoteSMB/sota-data", "smbfs"),
+        ("/volumes/remotesmb/sota-data", "smbfs"),
+        ("/VOLUMES/RemoteSMB/nested/sota-data", "smbfs"),
+        ("/Volumes/RemoteNFS/sota-data", "nfs"),
+        ("/volumes/remotenfs/sota-data", "nfs"),
+        ("/Volumes/Wsl9p/sota-data", "9p"),
+        ("/volumes/wsl9p/sota-data", "9p"),
+        ("/System/Volumes/Data/home/user", "autofs"),
+        ("/system/volumes/data/HOME/user", "autofs"),
+    ):
+        refused = wf_mod.validate_operational_data_root_filesystem(bad_path)
+        assert refused["ok"] is False
+        assert refused["fstype"] == bad_fs
+        assert refused["reason"] == f"non_native_operational_filesystem:{bad_fs}"
+
+    # Darwin /sbin/mount failure must still fail closed.
+    monkeypatch.setattr(
+        wf_mod,
+        "_read_darwin_mount_output",
+        lambda: (None, "darwin_mount_unreadable:exit=1"),
+    )
+    mount_err = wf_mod.validate_operational_data_root_filesystem(tmp_path)
+    assert mount_err["ok"] is False
+    assert mount_err["reason"] == "darwin_mount_unreadable:exit=1"
+
+    # Explicit mountinfo_path or TIER0_MOUNTINFO_PATH overrides Darwin native check strictly.
+    explicit_ext4 = wf_mod.validate_operational_data_root_filesystem(
+        tmp_path, mountinfo_path=linux_mountinfo
+    )
+    assert explicit_ext4["ok"] is True
+    assert explicit_ext4["fstype"] == "ext4"
+    explicit_9p = wf_mod.validate_operational_data_root_filesystem(
+        "/mnt/z/sota-data", mountinfo_path=linux_mountinfo
+    )
+    assert explicit_9p["ok"] is False
+    assert explicit_9p["reason"] == "non_native_operational_filesystem:9p"
+
+    # 2. Linux/WSL2 path: strict /proc/self/mountinfo preserved (missing mountinfo & /mnt/c & 9p)
+    monkeypatch.setattr(wf_mod.sys, "platform", "linux")
+    monkeypatch.setattr(
+        wf_mod, "_DEFAULT_LINUX_MOUNTINFO_PATH", tmp_path / "missing_proc_mountinfo"
+    )
+    linux_missing = wf_mod.validate_operational_data_root_filesystem(tmp_path)
+    assert linux_missing["ok"] is False
+    assert str(linux_missing["reason"]).startswith("mountinfo_unreadable:")
+
+    monkeypatch.setattr(wf_mod, "_DEFAULT_LINUX_MOUNTINFO_PATH", linux_mountinfo)
+    linux_ext4 = wf_mod.validate_operational_data_root_filesystem(tmp_path)
+    assert linux_ext4["ok"] is True
+    assert linux_ext4["fstype"] == "ext4"
+
+    for wsl_bad_path, expected_fs in (
+        ("/mnt/c/sota-data", "drvfs"),
+        ("/mnt/z/sota-data", "9p"),
+        ("/mnt/apfs/sota-data", "apfs"),
+    ):
+        wsl_refused = wf_mod.validate_operational_data_root_filesystem(wsl_bad_path)
+        assert wsl_refused["ok"] is False
+        assert wsl_refused["fstype"] == expected_fs
+        assert wsl_refused["reason"] == f"non_native_operational_filesystem:{expected_fs}"
+
+    sym_to_mnt_c = tmp_path / "symlink_to_mnt_c"
+    sym_to_mnt_c.symlink_to("/mnt/c/sota-data")
+    sym_refused = wf_mod.validate_operational_data_root_filesystem(sym_to_mnt_c)
+    assert sym_refused["ok"] is False
+    assert sym_refused["fstype"] == "drvfs"
+    assert sym_refused["reason"] == "non_native_operational_filesystem:drvfs"
