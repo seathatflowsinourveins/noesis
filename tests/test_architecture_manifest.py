@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -1422,8 +1423,28 @@ def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None
             assert required_by.get(name), (watched[name], "locked without a requiring package")
 
 
-def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
-    """ADR pin-table pyproject.toml specs & locked versions must match pyproject/uv.lock."""
+_ADR_CANONICAL_EVIDENCE_HEADER = (
+    "| Upstream | Pinned version | Pinned where | Native entry point "
+    "| Code anchor | Fitness check | Verified |"
+)
+_ADR_PIN_VERSION_RE = re.compile(r"^[0-9][0-9A-Za-z.\-]+$")
+_ADR_NO_UV_LOCK_RE = re.compile(
+    r"\b(?:(?:not|none|never)\s+in|outside)\s+`?uv\.lock`?",
+    re.IGNORECASE,
+)
+_ADR_NO_PYPROJECT_RE = re.compile(
+    r"\b(?:(?:not|none|never)\s+(?:in|declared\s+in)|outside)\s+`?pyproject\.toml`?",
+    re.IGNORECASE,
+)
+_ADR_PYPROJECT_SPEC_BLOCK_RE = re.compile(
+    r"pyproject\.toml`(?: `[^`]+` group)? ((?:\(`[^`]+`\)(?:,\s*)?)+)"
+)
+# Non-PyPI upstream items that legitimately share a pin-table row with a uv.lock package
+# (for example the npx Allure Report 3 CLI paired with `allure-pytest`).
+_ADR_MIXED_SOURCE_NON_LOCK_ITEMS: frozenset[str] = frozenset({"allure report 3"})
+
+
+def _load_pyproject_and_lock_pins() -> tuple[set[str], dict[str, set[str]]]:
     pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
     lock = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
     # A package locked in two conflict forks (`[tool.uv] conflicts`) has one entry per version.
@@ -1437,46 +1458,608 @@ def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
     for group_specs in pyproject.get("dependency-groups", {}).values():
         declared_specs.update(spec for spec in group_specs if isinstance(spec, str))
 
-    spec_re = re.compile(r"pyproject\.toml`(?: `[^`]+` group)? \(`([^`]+)`\)")
+    return declared_specs, lock_vers
+
+
+def _iter_adr_canonical_table_rows(
+    lines: list[str],
+) -> tuple[int, list[tuple[int, list[str]]]] | None:
+    """Locate the canonical 7-column evidence table and return rows, normalizing indentation."""
+    header_idx: int | None = None
+    for idx, line in enumerate(lines):
+        if line.lstrip(" \t").rstrip() == _ADR_CANONICAL_EVIDENCE_HEADER:
+            header_idx = idx
+            break
+    if header_idx is None:
+        return None
+    rows: list[tuple[int, list[str]]] = []
+    for lineno, line in enumerate(lines[header_idx + 2 :], start=header_idx + 3):
+        stripped = line.lstrip(" \t")
+        if not stripped.startswith("|"):
+            break
+        cells = [c.strip() for c in stripped.strip().strip("|").split("|")]
+        rows.append((lineno, cells))
+    return header_idx, rows
+
+
+def _split_top_level(text: str, sep: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            buf.append(ch)
+        elif ch == ")":
+            depth = max(0, depth - 1)
+            buf.append(ch)
+        elif ch == sep and depth == 0:
+            parts.append("".join(buf).strip())
+            buf = []
+        else:
+            buf.append(ch)
+    parts.append("".join(buf).strip())
+    return parts
+
+
+def _normalize_lock_pkg_name(raw: str) -> str:
+    return raw.strip().strip("`").lower().replace("_", "-")
+
+
+def _resolve_lock_suffix(
+    base: str,
+    suffix: str,
+    lock_vers: dict[str, set[str]],
+) -> str | None:
+    parts = base.split("-")
+    for idx in range(len(parts), 0, -1):
+        candidate = "-".join(parts[:idx]) + suffix
+        if candidate in lock_vers:
+            return candidate
+    return None
+
+
+def _extract_adr_row_lock_packages(
+    upstream_cell: str,
+    lock_vers: dict[str, set[str]],
+) -> tuple[list[tuple[list[str], bool]], list[str]]:
+    """Extract normalized uv.lock packages per `+` item, failing closed on unknown names."""
+    item_entries: list[tuple[list[str], bool]] = []
+    unresolved: list[str] = []
+    for raw_item in _split_top_level(upstream_cell, "+"):
+        before_paren = raw_item.split("(", 1)[0].strip()
+        backticked = re.findall(r"`([^`]+)`", before_paren)
+        candidates = (
+            [_normalize_lock_pkg_name(tok) for tok in backticked]
+            if backticked
+            else [_normalize_lock_pkg_name(before_paren)]
+        )
+        pkgs = [cand for cand in candidates if cand in lock_vers]
+        paren_match = re.search(r"\((.*)\)", raw_item)
+        if paren_match:
+            inner = paren_match.group(1).strip()
+            if inner.startswith("+") and pkgs:
+                base = pkgs[0]
+                for tok in re.findall(r"`([^`]+)`", inner):
+                    norm_tok = _normalize_lock_pkg_name(tok)
+                    if norm_tok.startswith("-"):
+                        resolved = _resolve_lock_suffix(base, norm_tok, lock_vers)
+                        if resolved is None:
+                            unresolved.append(f"unresolved suffix {tok!r} for {base!r}")
+                        elif resolved not in pkgs:
+                            pkgs.append(resolved)
+                    elif norm_tok in lock_vers and norm_tok not in pkgs:
+                        pkgs.append(norm_tok)
+                    elif norm_tok not in lock_vers:
+                        unresolved.append(f"unknown grouped package {tok!r} for {base!r}")
+            elif not pkgs:
+                for tok in re.findall(r"`([^`]+)`", inner):
+                    cand = _normalize_lock_pkg_name(tok)
+                    if cand in lock_vers and cand not in pkgs:
+                        pkgs.append(cand)
+        if not pkgs:
+            item_label = before_paren.strip("`").strip().lower()
+            if item_label in _ADR_MIXED_SOURCE_NON_LOCK_ITEMS:
+                item_entries.append(([], True))
+            else:
+                unresolved.append(f"unknown or misspelled lock package {raw_item!r}")
+                item_entries.append(([], False))
+        else:
+            item_entries.append((pkgs, False))
+    return item_entries, unresolved
+
+
+def _extract_adr_row_pkg_versions(
+    upstream_cell: str,
+    version_cell: str,
+    lock_vers: dict[str, set[str]],
+) -> tuple[list[tuple[str, str]], list[str]]:
+    """Pair each uv.lock package in an Upstream cell with its version in Pinned version."""
+    item_entries, errors = _extract_adr_row_lock_packages(upstream_cell, lock_vers)
+    all_pkgs = [pkg for pkgs, _is_non_lock in item_entries for pkg in pkgs]
+    if not all_pkgs:
+        if not errors:
+            errors.append(f"no uv.lock packages resolved for {upstream_cell!r}")
+        return [], errors
+
+    segments = _split_top_level(version_cell, "/")
+    if len(segments) == 1:
+        head = segments[0].split("(", 1)[0].strip().strip("`")
+        if _ADR_PIN_VERSION_RE.fullmatch(head):
+            return [(pkg, head) for pkg in all_pkgs], errors
+        errors.append(f"unparsed version cell {version_cell!r} for {all_pkgs}")
+        return [], errors
+
+    # Multi-version cell: prefer explicit `<pkg> <ver>` labels when present.
+    labeled_pairs: list[tuple[str, str]] = []
+    for seg in segments:
+        seg_clean = seg.split("(", 1)[0].strip()
+        tokens = [tok.strip("`") for tok in seg_clean.split() if tok.strip("`")]
+        if len(tokens) >= 2:
+            label = _normalize_lock_pkg_name(tokens[0])
+            ver = tokens[-1]
+            if label in all_pkgs and _ADR_PIN_VERSION_RE.fullmatch(ver):
+                labeled_pairs.append((label, ver))
+    if labeled_pairs:
+        matched_pkgs = {pkg for pkg, _ in labeled_pairs}
+        for pkg in all_pkgs:
+            if pkg not in matched_pkgs:
+                errors.append(f"missing labeled version for {pkg!r} in {version_cell!r}")
+        return labeled_pairs, errors
+
+    # Positional pairing when `/`-separated versions align 1-to-1 with `+`-separated items.
+    if len(segments) == len(item_entries):
+        ordered_pairs: list[tuple[str, str]] = []
+        for (group, is_non_lock), seg in zip(item_entries, segments, strict=True):
+            ver = seg.split("(", 1)[0].strip().strip("`")
+            if not group:
+                if not is_non_lock and not errors:
+                    errors.append(f"unresolved positional item for segment {seg!r}")
+                continue
+            if _ADR_PIN_VERSION_RE.fullmatch(ver):
+                for pkg in group:
+                    ordered_pairs.append((pkg, ver))
+            else:
+                errors.append(f"unparsed positional version {seg!r} for {group}")
+        return ordered_pairs, errors
+
+    errors.append(f"unmatched multi-version cell {version_cell!r} for {all_pkgs}")
+    return [], errors
+
+
+def _audit_adr_pin_table_lines(
+    adr_name: str,
+    lines: list[str],
+    declared_specs: set[str],
+    lock_vers: dict[str, set[str]],
+) -> tuple[int, int, list[tuple[str, str]], list[str]]:
+    """Validate canonical 7-column ADR pin-table rows against pyproject.toml and uv.lock."""
+    from packaging.requirements import InvalidRequirement, Requirement
+
+    table = _iter_adr_canonical_table_rows(lines)
+    if table is None:
+        return 0, 0, [], []
+    _header_idx, rows = table
+
+    checked_specs = 0
+    checked_versions = 0
+    verified_pairs: list[tuple[str, str]] = []
+    mismatches: list[str] = []
+
+    for lineno, cells in rows:
+        if len(cells) < 3:
+            continue
+        upstream_cell, version_cell, where_cell = cells[0], cells[1], cells[2]
+
+        # Declaration checks remain independent of locked-version checks so old `>=` bounds pass.
+        row_declared_pkgs: set[str] = set()
+        if "pyproject.toml" in where_cell:
+            for block_match in _ADR_PYPROJECT_SPEC_BLOCK_RE.finditer(where_cell):
+                for spec in re.findall(r"\(`([^`]+)`\)", block_match.group(1)):
+                    checked_specs += 1
+                    if spec not in declared_specs:
+                        mismatches.append(f"{adr_name}:{lineno} spec {spec!r} not in pyproject")
+                    with contextlib.suppress(InvalidRequirement):
+                        row_declared_pkgs.add(_normalize_lock_pkg_name(Requirement(spec).name))
+
+        # Retain version checks for both `uv.lock`-cited rows and `pyproject.toml`-cited rows
+        # unless the source cell carries an explicit exclusion (e.g. `outside uv.lock`).
+        has_uv_lock = "uv.lock" in where_cell and not _ADR_NO_UV_LOCK_RE.search(where_cell)
+        has_pyproject_pin = (
+            "pyproject.toml" in where_cell
+            and not _ADR_NO_UV_LOCK_RE.search(where_cell)
+            and not _ADR_NO_PYPROJECT_RE.search(where_cell)
+        )
+        if has_uv_lock or has_pyproject_pin:
+            pairs, parse_errors = _extract_adr_row_pkg_versions(
+                upstream_cell, version_cell, lock_vers
+            )
+            for err in parse_errors:
+                mismatches.append(f"{adr_name}:{lineno} {err}")
+            checked_row_pkgs: set[str] = set()
+            for pkg, ver in pairs:
+                checked_versions += 1
+                checked_row_pkgs.add(pkg)
+                verified_pairs.append((pkg, ver))
+                if ver not in lock_vers[pkg]:
+                    mismatches.append(
+                        f"{adr_name}:{lineno} {pkg} "
+                        f"adr={ver} not in uv.lock={sorted(lock_vers[pkg])}"
+                    )
+            for decl_pkg in sorted(row_declared_pkgs):
+                if decl_pkg in lock_vers and decl_pkg not in checked_row_pkgs:
+                    mismatches.append(
+                        f"{adr_name}:{lineno} declared pyproject package {decl_pkg!r} "
+                        f"missing from version checks (checked={sorted(checked_row_pkgs)})"
+                    )
+
+    return checked_specs, checked_versions, verified_pairs, mismatches
+
+
+def test_adr_pinned_upstream_tables_match_pyproject_and_lock() -> None:
+    """ADR pin-table pyproject.toml specs & locked versions must match pyproject/uv.lock."""
+    declared_specs, lock_vers = _load_pyproject_and_lock_pins()
+
     checked_specs = 0
     checked_versions = 0
     mismatches: list[str] = []
 
     for adr_path in sorted((REPO_ROOT / "docs" / "adr").glob("ADR-*.md")):
-        for lineno, line in enumerate(adr_path.read_text(encoding="utf-8").splitlines(), 1):
-            if not line.startswith("| `"):
-                continue
-            cells = [c.strip() for c in line.strip().strip("|").split("|")]
-            if len(cells) < 3 or "pyproject.toml" not in cells[2]:
-                continue
-            pkg_raw = cells[0].strip("`")
-            ver_raw = cells[1].strip("`")
-            where_cell = cells[2]
-            for match in spec_re.finditer(where_cell):
-                checked_specs += 1
-                spec = match.group(1)
-                if spec not in declared_specs:
-                    mismatches.append(f"{adr_path.name}:{lineno} spec {spec!r} not in pyproject")
-            norm = pkg_raw.lower().replace("_", "-")
-            if norm in lock_vers and re.fullmatch(r"[0-9][0-9A-Za-z.\-]+", ver_raw):
-                checked_versions += 1
-                if ver_raw not in lock_vers[norm]:
-                    mismatches.append(
-                        f"{adr_path.name}:{lineno} {pkg_raw} "
-                        f"adr={ver_raw} not in uv.lock={sorted(lock_vers[norm])}"
-                    )
+        lines = adr_path.read_text(encoding="utf-8").splitlines()
+        specs_n, vers_n, _pairs, row_mismatches = _audit_adr_pin_table_lines(
+            adr_path.name, lines, declared_specs, lock_vers
+        )
+        checked_specs += specs_n
+        checked_versions += vers_n
+        mismatches.extend(row_mismatches)
 
     assert checked_specs >= 15, f"Expected >= 15 ADR pyproject specs, checked {checked_specs}"
     assert checked_versions >= 15, f"Expected >= 15 ADR locked versions, checked {checked_versions}"
     assert not mismatches, "ADR pin-table drift detected:\n" + "\n".join(mismatches)
 
 
+def test_adr_pinned_upstream_tables_negative_controls_and_preservations() -> None:
+    """Prove aliased/grouped/multi-version pin rows fail when stale and preserve valid scopes."""
+    declared_specs, lock_vers = _load_pyproject_and_lock_pins()
+
+    # Self-contained fixture lock/specs for historical #383 parser examples (decoupled from live
+    # lock upgrades so routine dependency bumps do not break historical parser unit assertions).
+    fixture_declared_specs = {
+        "shap>=0.54.0",
+        "shapiq>=1.8.0",
+        "sqlglot>=30.35.0",
+        "allure-pytest==2.16.2",
+        "mcp>=1.28.1,<3",
+    }
+    fixture_lock_vers: dict[str, set[str]] = {
+        "shap": {"0.54.1"},
+        "shapiq": {"1.9.0"},
+        "sqlglot": {"30.38.0"},
+        "opentelemetry-exporter-otlp": {"1.46.1"},
+        "opentelemetry-exporter-otlp-proto-http": {"1.46.1"},
+        "opentelemetry-sdk": {"1.46.1"},
+        "allure-pytest": {"2.16.2"},
+        "mcp": {"1.30.0", "2.3.0"},
+    }
+
+    def _run_synthetic_rows(
+        name: str,
+        rows: list[str],
+    ) -> tuple[int, int, list[tuple[str, str]], list[str]]:
+        lines = [_ADR_CANONICAL_EVIDENCE_HEADER, "|---|---|---|---|---|---|---|", *rows]
+        return _audit_adr_pin_table_lines(name, lines, fixture_declared_specs, fixture_lock_vers)
+
+    # 1. Negative controls: the 5 stale B4/PR#383 rows must fail closed, and corrected rows pass.
+    stale_vs_fixed_cases = [
+        (
+            "ADR-0021.md",
+            "| `shap` + `shapiq` | shap `0.54.1` / shapiq `1.8.0` "
+            "| `uv.lock`; `pyproject.toml` `research` group | e | a | f | v |",
+            "| `shap` + `shapiq` | shap `0.54.1` / shapiq `1.9.0` "
+            "| `uv.lock`; `pyproject.toml` `research` group | e | a | f | v |",
+            ["shapiq adr=1.8.0"],
+            [("shap", "0.54.1"), ("shapiq", "1.9.0")],
+        ),
+        (
+            "ADR-0021.md",
+            "| `opentelemetry-exporter-otlp` (+ `-proto-http`, `-sdk`) | `1.45.2` "
+            "| `uv.lock`; `pyproject.toml` `observability` group "
+            "(`opentelemetry-exporter-otlp`, `opentelemetry-sdk`; "
+            "`-proto-http` is transitive, `uv.lock` only) | e | a | f | v |",
+            "| `opentelemetry-exporter-otlp` (+ `-proto-http`, `-sdk`) | `1.46.1` "
+            "| `uv.lock`; `pyproject.toml` `observability` group "
+            "(`opentelemetry-exporter-otlp`, `opentelemetry-sdk`; "
+            "`-proto-http` is transitive, `uv.lock` only) | e | a | f | v |",
+            [
+                "opentelemetry-exporter-otlp adr=1.45.2",
+                "opentelemetry-exporter-otlp-proto-http adr=1.45.2",
+                "opentelemetry-sdk adr=1.45.2",
+            ],
+            [
+                ("opentelemetry-exporter-otlp", "1.46.1"),
+                ("opentelemetry-exporter-otlp-proto-http", "1.46.1"),
+                ("opentelemetry-sdk", "1.46.1"),
+            ],
+        ),
+        (
+            "ADR-0028.md",
+            "| `sqlglot` (`tobymao/sqlglot`) | `30.35.0` "
+            "| `uv.lock`; `pyproject.toml` `research` group (`sqlglot>=30.35.0`) "
+            "| e | a | f | v |",
+            "| `sqlglot` (`tobymao/sqlglot`) | `30.38.0` "
+            "| `uv.lock`; `pyproject.toml` `research` group (`sqlglot>=30.35.0`) "
+            "| e | a | f | v |",
+            ["sqlglot adr=30.35.0"],
+            [("sqlglot", "30.38.0")],
+        ),
+        (
+            "ADR-0028.md",
+            "| `shapiq` (`mmschlk/shapiq`) | `1.8.0` "
+            "| `uv.lock`; `pyproject.toml` `research` group (`shapiq>=1.8.0`) | e | a | f | v |",
+            "| `shapiq` (`mmschlk/shapiq`) | `1.9.0` "
+            "| `uv.lock`; `pyproject.toml` `research` group (`shapiq>=1.8.0`) | e | a | f | v |",
+            ["shapiq adr=1.8.0"],
+            [("shapiq", "1.9.0")],
+        ),
+        (
+            "ADR-0018.md",
+            "| `shap` + `shapiq` | `0.54.1` / `1.8.0` "
+            "| `uv.lock`; `pyproject.toml` `research` group "
+            "(`shap>=0.54.0`), (`shapiq>=1.8.0`) | e | a | f | v |",
+            "| `shap` + `shapiq` | `0.54.1` / `1.9.0` "
+            "| `uv.lock`; `pyproject.toml` `research` group "
+            "(`shap>=0.54.0`), (`shapiq>=1.8.0`) | e | a | f | v |",
+            ["shapiq adr=1.8.0"],
+            [("shap", "0.54.1"), ("shapiq", "1.9.0")],
+        ),
+    ]
+
+    for adr_name, stale_row, fixed_row, expected_err_tokens, expected_pairs in stale_vs_fixed_cases:
+        _specs, _vers, _pairs, stale_mismatches = _run_synthetic_rows(adr_name, [stale_row])
+        assert stale_mismatches, f"Negative control failed to reject stale row in {adr_name}"
+        joined = "\n".join(stale_mismatches)
+        for token in expected_err_tokens:
+            assert token in joined, f"Expected {token!r} in mismatches:\n{joined}"
+
+        _specs, _vers, fixed_pairs, fixed_mismatches = _run_synthetic_rows(adr_name, [fixed_row])
+        assert not fixed_mismatches, f"Corrected row in {adr_name} failed:\n{fixed_mismatches}"
+        assert fixed_pairs == expected_pairs
+
+    # 2. Dated comparisons and measured history outside canonical 7-column tables stay untouched.
+    adr_0003_text = (REPO_ROOT / "docs" / "adr" / "ADR-0003.md").read_text(encoding="utf-8")
+    adr_0013_text = (REPO_ROOT / "docs" / "adr" / "ADR-0013.md").read_text(encoding="utf-8")
+    adr_0016_text = (REPO_ROOT / "docs" / "adr" / "ADR-0016.md").read_text(encoding="utf-8")
+    assert "verified `2026-11-27`" in adr_0003_text
+    assert "verified 2026-11-28" in adr_0013_text
+    assert "`shapiq 1.8.0` k-SII" in adr_0016_text
+    for adr_name in ("ADR-0003.md", "ADR-0013.md", "ADR-0016.md", "ADR-0024.md"):
+        lines = (REPO_ROOT / "docs" / "adr" / adr_name).read_text(encoding="utf-8").splitlines()
+        _specs, _vers, _pairs, mismatches = _audit_adr_pin_table_lines(
+            adr_name, lines, declared_specs, lock_vers
+        )
+        assert not mismatches, f"Unexpected mismatch on dated/measured ADR {adr_name}: {mismatches}"
+
+    # 3. Unrelated packages sharing a version number (allure-pytest 2.16.2) stay unchanged and pass.
+    allure_hits = 0
+    for adr_name in ("ADR-0017.md", "ADR-0018.md", "ADR-0021.md", "ADR-0024.md", "ADR-0025.md"):
+        lines = (REPO_ROOT / "docs" / "adr" / adr_name).read_text(encoding="utf-8").splitlines()
+        _specs, _vers, pairs, mismatches = _audit_adr_pin_table_lines(
+            adr_name, lines, declared_specs, lock_vers
+        )
+        assert not mismatches, f"Unexpected mismatch in {adr_name}: {mismatches}"
+        if any(pkg == "allure-pytest" and ver in lock_vers["allure-pytest"] for pkg, ver in pairs):
+            allure_hits += 1
+    assert allure_hits == 5, f"Expected allure-pytest in 5 ADR tables, found {allure_hits}"
+    _s, _v, _p, bad_allure = _run_synthetic_rows(
+        "ADR-0021.md",
+        [
+            "| Allure Report 3 + `allure-pytest` | allure `3.33.0` (npx) / allure-pytest `2.18.0` "
+            "| `justfile` (`test-report`); `pyproject.toml` `test-reports` group; `uv.lock` "
+            "| e | a | f | v |"
+        ],
+    )
+    assert any("allure-pytest adr=2.18.0" in m for m in bad_allure), bad_allure
+
+    # 4. All 12 conditional MCP rows stay preserved under conflict-fork uv.lock ({1.30.0, 2.3.0}).
+    assert {"1.30.0", "2.3.0"}.issubset(lock_vers["mcp"]), lock_vers["mcp"]
+    expected_mcp_adrs = [
+        "ADR-0012.md",
+        "ADR-0018.md",
+        "ADR-0022.md",
+        "ADR-0025.md",
+        "ADR-0026.md",
+        "ADR-0027.md",
+        "ADR-0033.md",
+        "ADR-0038.md",
+        "ADR-0039.md",
+        "ADR-0042.md",
+        "ADR-0044.md",
+        "ADR-0048.md",
+    ]
+    mcp_rows_verified = 0
+    for adr_name in expected_mcp_adrs:
+        lines = (REPO_ROOT / "docs" / "adr" / adr_name).read_text(encoding="utf-8").splitlines()
+        _specs, _vers, pairs, mismatches = _audit_adr_pin_table_lines(
+            adr_name, lines, declared_specs, lock_vers
+        )
+        assert not mismatches, f"Unexpected mismatch in MCP ADR {adr_name}: {mismatches}"
+        assert ("mcp", "1.30.0") in pairs, f"Missing conditional mcp 1.30.0 check in {adr_name}"
+        mcp_rows_verified += 1
+    assert mcp_rows_verified == 12
+    _s, _v, _p, bad_mcp = _run_synthetic_rows(
+        "ADR-0025.md",
+        [
+            "| `mcp` (`modelcontextprotocol/python-sdk`) | `9.9.9` "
+            "| `uv.lock`; `pyproject.toml` (`mcp>=1.28.1,<3`) | e | a | f | v |"
+        ],
+    )
+    assert any("mcp adr=9.9.9" in m for m in bad_mcp), bad_mcp
+
+
+def test_adr_pin_tables_do_not_truncate_on_leading_indentation(
+    tmp_path: pathlib.Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-1: leading spaces on a table row must never hide that row or later rows."""
+    declared_specs = {"skchange>=0.18.0", "shapiq>=1.8.0", "doubleml>=0.11.4"}
+    lock_vers = {"skchange": {"0.18.0"}, "shapiq": {"1.9.0"}, "doubleml": {"0.11.4"}}
+
+    # 1. Leading space on row 1 must not hide stale doubleml on unindented row 2.
+    indented_before_stale = [
+        _ADR_CANONICAL_EVIDENCE_HEADER,
+        "|---|---|---|---|---|---|---|",
+        " | `skchange` (`NorskRegnesentral/skchange`) | `0.18.0` "
+        "| `uv.lock`; `pyproject.toml` `research` group (`skchange>=0.18.0`) | e | a | f | v |",
+        "| `doubleml` | `0.11.5` "
+        "| `uv.lock`; `pyproject.toml` `research` group (`doubleml>=0.11.4`) | e | a | f | v |",
+    ]
+    _s, _v, _p, mismatches = _audit_adr_pin_table_lines(
+        "ADR-0028.md", indented_before_stale, declared_specs, lock_vers
+    )
+    assert any("doubleml adr=0.11.5" in m for m in mismatches), mismatches
+
+    # 2. Leading space on a stale row itself must still be caught.
+    indented_stale = [
+        _ADR_CANONICAL_EVIDENCE_HEADER,
+        "|---|---|---|---|---|---|---|",
+        " | `shapiq` (`mmschlk/shapiq`) | `1.8.0` "
+        "| `uv.lock`; `pyproject.toml` `research` group (`shapiq>=1.8.0`) | e | a | f | v |",
+    ]
+    _s, _v, _p, stale_indented = _audit_adr_pin_table_lines(
+        "ADR-0028.md", indented_stale, declared_specs, lock_vers
+    )
+    assert any("shapiq adr=1.8.0" in m for m in stale_indented), stale_indented
+
+    # 3. 7-column structure check must also keep scanning past an indented row.
+    adr_dir = tmp_path / "docs" / "adr"
+    shutil.copytree(REPO_ROOT / "docs" / "adr", adr_dir)
+    adr_28 = adr_dir / "ADR-0028.md"
+    lines = adr_28.read_text(encoding="utf-8").splitlines()
+    hdr = lines.index(_ADR_CANONICAL_EVIDENCE_HEADER)
+    # Indent skchange row (offset +4 from header) and break cell count on a later row.
+    lines[hdr + 4] = " " + lines[hdr + 4]
+    lines[hdr + 6] = "| `doubleml` | `0.11.4` | `uv.lock` | e | a | f |"
+    adr_28.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    monkeypatch.setattr(sys.modules[__name__], "REPO_ROOT", tmp_path)
+    with pytest.raises(AssertionError, match=r"expected 7 non-empty cells"):
+        test_all_adrs_carry_7col_pinned_upstream_evidence_tables()
+
+
+def test_adr_pin_tables_keep_pyproject_version_check_without_uv_lock_citation() -> None:
+    """P2-2: omitting uv.lock from a pyproject-cited row must not suppress locked pin checks."""
+    declared_specs = {"sqlglot>=30.35.0"}
+    lock_vers = {"sqlglot": {"30.38.0"}}
+
+    # Reviewer mutation on ADR-0003.md:127: remove `uv.lock` citation and set stale 30.35.0.
+    omitted_lock_row = [
+        _ADR_CANONICAL_EVIDENCE_HEADER,
+        "|---|---|---|---|---|---|---|",
+        "| `sqlglot` | `30.35.0` "
+        "| `pyproject.toml` `research` group (`sqlglot>=30.35.0`) | e | a | f | v |",
+    ]
+    _s, _v, _p, mismatches = _audit_adr_pin_table_lines(
+        "ADR-0003.md", omitted_lock_row, declared_specs, lock_vers
+    )
+    assert any("sqlglot adr=30.35.0" in m for m in mismatches), mismatches
+
+    # Explicit exclusion (`outside uv.lock`) must remain excluded.
+    excluded_row = [
+        _ADR_CANONICAL_EVIDENCE_HEADER,
+        "|---|---|---|---|---|---|---|",
+        "| `aideml` | `0.2.2` (isolated Docker sandbox) "
+        "| `docker/Dockerfile.sandbox` (`aideml==0.2.2`, outside `uv.lock`) | e | a | f | v |",
+    ]
+    _s, _v, _p, excl_mismatches = _audit_adr_pin_table_lines(
+        "ADR-0018.md", excluded_row, declared_specs, lock_vers
+    )
+    assert not excl_mismatches, excl_mismatches
+
+
+def test_adr_pin_tables_reject_unknown_or_misspelled_packages_and_allow_mixed_sources() -> None:
+    """P2-3: unknown/misspelled names must fail closed while mixed-source rows stay explicit."""
+    declared_specs = {
+        "sqlglot>=30.35.0",
+        "shap>=0.54.0",
+        "shapiq>=1.8.0",
+        "allure-pytest==2.16.2",
+    }
+    lock_vers = {
+        "sqlglot": {"30.38.0"},
+        "shap": {"0.54.1"},
+        "shapiq": {"1.9.0"},
+        "allure-pytest": {"2.16.2"},
+    }
+
+    # 1. Misspelled single package (`sqlglott`) with stale version and valid pyproject spec.
+    bad_single = [
+        _ADR_CANONICAL_EVIDENCE_HEADER,
+        "|---|---|---|---|---|---|---|",
+        "| `sqlglott` (`tobymao/sqlglot`) | `30.35.0` "
+        "| `uv.lock`; `pyproject.toml` `research` group (`sqlglot>=30.35.0`) | e | a | f | v |",
+    ]
+    _s, _v, _p, single_mismatches = _audit_adr_pin_table_lines(
+        "ADR-0028.md", bad_single, declared_specs, lock_vers
+    )
+    assert single_mismatches, "Misspelled sqlglott row must fail closed"
+    assert any("sqlglott" in m or "sqlglot" in m for m in single_mismatches), single_mismatches
+
+    # 2. Misspelled positional second package (`shapiqq`) with stale version.
+    bad_positional = [
+        _ADR_CANONICAL_EVIDENCE_HEADER,
+        "|---|---|---|---|---|---|---|",
+        "| `shap` + `shapiqq` | `0.54.1` / `1.8.0` "
+        "| `uv.lock`; `pyproject.toml` `research` group (`shap>=0.54.0`), (`shapiq>=1.8.0`) "
+        "| e | a | f | v |",
+    ]
+    _s, _v, _p, pos_mismatches = _audit_adr_pin_table_lines(
+        "ADR-0018.md", bad_positional, declared_specs, lock_vers
+    )
+    assert pos_mismatches, "Misspelled positional shapiqq row must fail closed"
+    assert any("shapiqq" in m or "shapiq" in m for m in pos_mismatches), pos_mismatches
+
+    # 3. Misspelled labeled second package without inline pyproject spec must still fail closed.
+    bad_labeled = [
+        _ADR_CANONICAL_EVIDENCE_HEADER,
+        "|---|---|---|---|---|---|---|",
+        "| `shap` + `shapiqq` | shap `0.54.1` / shapiqq `1.8.0` "
+        "| `uv.lock`; `pyproject.toml` `research` group | e | a | f | v |",
+    ]
+    _s, _v, _p, labeled_mismatches = _audit_adr_pin_table_lines(
+        "ADR-0021.md", bad_labeled, declared_specs, lock_vers
+    )
+    assert labeled_mismatches, "Misspelled labeled shapiqq row must fail closed"
+
+    # 4. Mixed-source npx Allure CLI + allure-pytest passes when valid and fails when misspelled.
+    good_mixed = [
+        _ADR_CANONICAL_EVIDENCE_HEADER,
+        "|---|---|---|---|---|---|---|",
+        "| Allure Report 3 (`allure-framework/allure3`) + `allure-pytest` "
+        "| `allure@3.33.0` (`npx`) / `allure-pytest` `2.16.2` "
+        "| `justfile`; `uv.lock`; `pyproject.toml` `test-reports` group (`allure-pytest==2.16.2`) "
+        "| e | a | f | v |",
+    ]
+    _s, _v, good_pairs, good_mismatches = _audit_adr_pin_table_lines(
+        "ADR-0018.md", good_mixed, declared_specs, lock_vers
+    )
+    assert not good_mismatches, good_mismatches
+    assert good_pairs == [("allure-pytest", "2.16.2")]
+
+    bad_mixed = [
+        _ADR_CANONICAL_EVIDENCE_HEADER,
+        "|---|---|---|---|---|---|---|",
+        "| Allure Report 3 + `allure-pytestt` "
+        "| allure `3.33.0` (npx) / allure-pytestt `2.16.2` "
+        "| `justfile` (`test-report`); `pyproject.toml` `test-reports` group; `uv.lock` "
+        "| e | a | f | v |",
+    ]
+    _s, _v, _p, bad_mixed_mismatches = _audit_adr_pin_table_lines(
+        "ADR-0021.md", bad_mixed, declared_specs, lock_vers
+    )
+    assert bad_mixed_mismatches, "Misspelled allure-pytestt in mixed-source row must fail closed"
+
+
 def test_all_adrs_carry_7col_pinned_upstream_evidence_tables() -> None:
     """Every ADR (accepted and superseded) must carry a well-formed 7-column evidence table."""
-    canonical_header = (
-        "| Upstream | Pinned version | Pinned where | Native entry point "
-        "| Code anchor | Fitness check | Verified |"
-    )
     adr_paths = sorted((REPO_ROOT / "docs" / "adr").glob("ADR-*.md"))
     assert len(adr_paths) >= 31, f"Expected >= 31 ADRs, found {len(adr_paths)}"
 
@@ -1484,19 +2067,16 @@ def test_all_adrs_carry_7col_pinned_upstream_evidence_tables() -> None:
     total_rows = 0
     for adr_path in adr_paths:
         lines = adr_path.read_text(encoding="utf-8").splitlines()
-        try:
-            idx = lines.index(canonical_header)
-        except ValueError:
+        table = _iter_adr_canonical_table_rows(lines)
+        if table is None:
             issues.append(f"{adr_path.name}: missing canonical 7-column evidence table header")
             continue
-        if idx + 1 >= len(lines) or not lines[idx + 1].startswith("|---"):
+        idx, parsed_rows = table
+        if idx + 1 >= len(lines) or not lines[idx + 1].lstrip(" \t").startswith("|---"):
             issues.append(f"{adr_path.name}: missing markdown separator row after 7-column header")
             continue
         rows = 0
-        for offset, line in enumerate(lines[idx + 2 :], start=idx + 3):
-            if not line.startswith("|"):
-                break
-            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+        for offset, cells in parsed_rows:
             if len(cells) != 7 or any(not c for c in cells):
                 issues.append(
                     f"{adr_path.name}:{offset}: expected 7 non-empty cells, got {len(cells)}"

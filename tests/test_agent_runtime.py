@@ -230,7 +230,7 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
     assert info.get("plugins") == []
     assert "instructions" not in info
     assert "provider" not in info
-    assert info.get("model") == {"providerID": "omniroute", "model": "auto/best-coding"}
+    assert info.get("model") == {"providerID": "google-ai-plan", "model": "gemini-4-neon"}
     providers = info.get("providers")
     assert isinstance(providers, dict) and "omniroute" in providers
     omni = providers["omniroute"]
@@ -239,7 +239,10 @@ def test_opencode_debug_config_compiles_paper_gatekeeper_deny_rules() -> None:
     assert isinstance(omni.get("settings"), dict)
     assert omni["settings"].get("baseURL") == "http://127.0.0.1:20128/v1"
     assert isinstance(omni.get("models"), dict)
-    assert "auto/best-coding" in omni["models"]
+    assert "openai/gpt-6.3-astra" in omni["models"]
+    assert not any(
+        str(k).startswith("auto/") or str(k).startswith("combo/") for k in omni["models"]
+    )
     agents = info.get("agents")
     assert isinstance(agents, dict), f"Missing compiled agents map in opencode debug config: {raw}"
     assert len(agents) == 9
@@ -2168,3 +2171,17 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
         assert "just agy-plugin-validate <plugin_dir>" in doc_txt, doc_rel
         assert 'just agy-parallel "<spec_dir>" 4 plan' not in doc_txt, doc_rel
         assert "just agy-plugin-validate ." not in doc_txt, doc_rel
+
+    # Docs-only fast path (docs-governance-pytest) enforces NB-2 .test_durations runbook tokens.
+    runbook_txt = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
+    for token in (
+        "Hosted Pytest 5-Shard `.test_durations` Regeneration Procedure",
+        "main_push_green",
+        "main_push_green_plus_local_delta",
+        "TEST_DURATIONS_PROVENANCE",
+        "provenance_sha256",
+        "pairs_sha256",
+        "junit-shard-1",
+        "sync_manifest.py --check",
+    ):
+        assert token in runbook_txt, f"AGENT_HARNESS_RUNBOOK missing {token!r}"

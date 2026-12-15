@@ -152,8 +152,7 @@ def test_reporting_is_independent_of_decisions(tmp_path, case, state, reason, en
     assert bool(before["wire"]) != held
     account = "ALPACA_PA1" if environment == "PAPER" else "ALPACA_LIVE1"
     assert after["calls"] == [
-        ("NVDA", account, side, environment)
-        for side in ["BUY", "BUY", *(["LONG" if environment == "PAPER" else None] * 5)]
+        ("NVDA", account, side, environment) for side in ["BUY", "BUY", *(["LONG"] * 5)]
     ]
     if environment == "PAPER":
         for name in ("scanner", "quality", "decision", "sizing", "entry"):

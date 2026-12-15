@@ -81,9 +81,9 @@ def test_sota_tracking_manifest_offline_strict_passes(
     )
     assert payload["sota_model_policy"]["codex"]["service_tier"] == "default"
     assert payload["sota_model_policy"]["claude_code"]["framework"] == "claude-code"
-    assert payload["sota_model_policy"]["claude_code"]["framework_version"] == "2.1.333"
+    assert payload["sota_model_policy"]["claude_code"]["framework_version"] == "2.1.347"
     assert payload["sota_model_policy"]["codex"]["framework"] == "codex"
-    assert payload["sota_model_policy"]["codex"]["framework_version"] == "0.172.0"
+    assert payload["sota_model_policy"]["codex"]["framework_version"] == "0.177.3"
     assert set(payload["sota_model_policy"]) == {
         "claude_code",
         "codex",
@@ -118,13 +118,13 @@ def test_sota_tracking_manifest_offline_strict_passes(
     assert cli_json.is_file()
     md_text = summary_md.read_text(encoding="utf-8")
     assert "Tier-0 SOTA Multi-Runtime & GitHub Automation Scorecard" in md_text
-    assert "`gpt-6.2-astra`" in md_text
-    assert "`claude-fable-5-2`" in md_text
+    assert "`gpt-6.3-astra`" in md_text
+    assert "`claude-opus-5-5`" in md_text
 
 
 def test_sota_tracking_manifest_secret_redaction_firewall() -> None:
     """Secret-redaction firewall blocks private keys, tokens, Orca pair URIs, and emails."""
-    track_mod.assert_no_secret_leaks('{"ok": true, "model": "gpt-6.2-astra"}')
+    track_mod.assert_no_secret_leaks('{"ok": true, "model": "gpt-6.3-astra"}')
     samples = (
         "AGE-" + "SECRET-KEY-1" + "ABCDEFGHJKLMNPQRSTUVWXYZ",
         "sk-" + "ant-api03-" + "a" * 24,
@@ -172,7 +172,7 @@ def test_sota_tracking_manifest_fails_closed_on_policy_violation(
     codex_cfg = tmp_path / ".codex" / "config.toml"
     codex_cfg.write_text(
         codex_cfg.read_text(encoding="utf-8").replace(
-            'model = "gpt-6.2-astra"', 'model = "legacy"'
+            'model = "gpt-6.3-astra"', 'model = "legacy"'
         ),
         encoding="utf-8",
     )
@@ -219,16 +219,24 @@ def test_sota_tracking_manifest_fails_closed_on_policy_violation(
 
 
 def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
-    """multi-model-sota.yml uses SHA-pinned v1.0.296/v1.14, gpt-6.2-astra, effort, and safe env."""
+    """multi-model-sota.yml pins all 3 frontier families (Claude, Codex, Gemini) safely."""
     wf_path = REPO_ROOT / ".github" / "workflows" / "multi-model-sota.yml"
     raw_text = wf_path.read_text(encoding="utf-8")
-    assert "GEMINI_API_KEY" not in raw_text
+    for forbidden in ("GOOGLE_API_KEY", "PALM_API_KEY", "VERTEX_API_KEY"):
+        assert forbidden not in raw_text
 
     doc = yaml.safe_load(raw_text)
     doc["on"] = doc.pop(True, doc.get("on"))
     assert doc["permissions"] == {}
     inputs = doc["on"]["workflow_dispatch"]["inputs"]
     assert inputs["provider"]["default"] == "all-available"
+    assert inputs["provider"]["options"] == [
+        "all-available",
+        "omniroute",
+        "anthropic-banked-sota",
+        "openai-codex",
+        "google-gemini",
+    ]
     assert inputs["effort"]["default"] == "xhigh"
     assert inputs["effort"]["options"] == ["xhigh", "high", "medium"]
 
@@ -236,9 +244,19 @@ def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
         "steps"
     ]
     codex_steps: list[dict[str, Any]] = doc["jobs"]["codex-omniroute-or-openai"]["steps"]
+    gemini_omni_job: dict[str, Any] = doc["jobs"]["gemini-omniroute"]
+    gemini_banked_job: dict[str, Any] = doc["jobs"]["gemini-google-banked"]
+    assert gemini_omni_job["permissions"] == {"contents": "read"}
+    assert gemini_omni_job["environment"] == "sota-automation"
+    assert "GEMINI_API_KEY" not in json.dumps(gemini_omni_job)
+    assert gemini_banked_job["permissions"] == {"contents": "read"}
+    assert gemini_banked_job["environment"] == "sota-evals"
+    assert gemini_banked_job["if"] == "inputs.provider == 'google-gemini'"
     for job in (
         doc["jobs"]["claude-omniroute-or-anthropic-banked"],
         doc["jobs"]["codex-omniroute-or-openai"],
+        gemini_omni_job,
+        gemini_banked_job,
     ):
         for step in job["steps"]:
             if "run" in step:
@@ -270,7 +288,37 @@ def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
         assert "codex-sota-review.md" in step["with"]["output-file"]
     omni_codex_step = next(s for s in codex_action_steps if "OmniRoute" in s["name"])
     assert omni_codex_step["with"]["responses-api-endpoint"] == "${{ secrets.OMNIROUTE_BASE_URL }}"
-    assert "gpt-6.2-astra" in raw_text
+
+    gemini_action_steps = [
+        s
+        for g_job in (gemini_omni_job, gemini_banked_job)
+        for s in g_job["steps"]
+        if str(s.get("uses", "")).startswith("google-github-actions/run-gemini-cli@")
+    ]
+    assert len(gemini_action_steps) == 2
+    for step in gemini_action_steps:
+        assert (
+            step["uses"]
+            == "google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489"
+        )
+        assert step["with"]["gemini_cli_version"] == "0.72.0"
+        assert step["with"]["use_vertex_ai"] == "false"
+        assert step["with"]["use_gemini_code_assist"] == "false"
+        assert step["with"]["upload_artifacts"] == "false"
+        parsed_g_cfg = json.loads(step["with"]["settings"])
+        assert parsed_g_cfg["advanced"]["ignoreLocalEnv"] is True
+        assert parsed_g_cfg["security"]["auth"]["selectedType"] == "gemini-api-key"
+        assert parsed_g_cfg["tools"]["core"] == [
+            "read_file",
+            "list_directory",
+            "glob",
+            "grep_search",
+        ]
+        assert "run_shell_command" in parsed_g_cfg["tools"]["exclude"]
+        assert parsed_g_cfg["mcpServers"] == {}
+    omni_gemini_step = next(s for s in gemini_action_steps if "OmniRoute" in s["name"])
+    assert omni_gemini_step["env"]["GOOGLE_GEMINI_BASE_URL"] == "${{ secrets.OMNIROUTE_BASE_URL }}"
+    assert "gpt-6.3-astra" in raw_text
     assert r"^[A-Za-z0-9._:/\[\]-]+$" in raw_text
     assert any(str(s.get("uses", "")).startswith("actions/upload-artifact@") for s in codex_steps)
 
@@ -1605,7 +1653,7 @@ def test_live_strict_tab_manifest_receipt_validation(
             "worktree": str(worktree_dir),
             "pr": 280,
             "framework": "codex",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "sandbox": "workspace-write",
             "effort": "xhigh",
             "bound_skills": ["verification-before-completion"],
@@ -2286,7 +2334,7 @@ def test_live_strict_tab_manifest_complete_producer_identity_and_git_worktree_bi
             "worktree": str(worktree),
             "pr": 280,
             "framework": "codex",
-            "model": "gpt-6.2-astra",
+            "model": "gpt-6.3-astra",
             "sandbox": "workspace-write",
             "effort": "xhigh",
             "bound_skills": ["verification-before-completion"],

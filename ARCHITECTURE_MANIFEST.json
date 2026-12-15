@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 46,
+    "total_adrs": 47,
     "counts_by_status": {
-      "accepted": 42,
+      "accepted": 43,
       "superseded": 4
     },
     "supersession_edges": [
@@ -223,6 +223,7 @@
         "ADR-0033",
         "ADR-0034",
         "ADR-0041",
+        "ADR-0046",
         "ADR-0048",
         "ADR-0049"
       ],
@@ -239,6 +240,7 @@
         "ADR-0042",
         "ADR-0043",
         "ADR-0044",
+        "ADR-0046",
         "ADR-0048"
       ],
       "L10": [
@@ -330,6 +332,7 @@
         "ADR-0039",
         "ADR-0040",
         "ADR-0042",
+        "ADR-0046",
         "ADR-0048"
       ],
       "L4": [
@@ -355,6 +358,7 @@
         "ADR-0043",
         "ADR-0044",
         "ADR-0045",
+        "ADR-0046",
         "ADR-0047",
         "ADR-0048",
         "ADR-0049"
@@ -421,6 +425,7 @@
         "ADR-0033",
         "ADR-0043",
         "ADR-0044",
+        "ADR-0046",
         "ADR-0048",
         "ADR-0049"
       ],
@@ -454,9 +459,9 @@
         "ADR-0048"
       ]
     },
-    "fitness_bound_accepted_ratio": "42/42",
+    "fitness_bound_accepted_ratio": "43/43",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "153d64dccd835709666d39b222d2d7e04c64621b37c239323f679ceaf8c579b0"
+    "corpus_sha256": "a6af1487c7e96ddfab6a15dd829b6bca8513753c528be4e987df5afe068c8f2d"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -466,7 +471,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "56/56",
+    "src_files_mapped_ratio": "58/58",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 58,
@@ -533,6 +538,7 @@
       "winners": [
         "polars",
         "duckdb",
+        "duckdb/ducklake",
         "pandera",
         "pydantic",
         "exchange_calendars",
@@ -541,9 +547,7 @@
         "fredapi",
         "sqlglot"
       ],
-      "watches": [
-        "duckdb/ducklake"
-      ],
+      "watches": [],
       "rejected_overlaps": [
         "pandas-datareader",
         "yfinance",
@@ -761,6 +765,7 @@
         "docs/adr/ADR-0043.md",
         "docs/adr/ADR-0044.md",
         "docs/adr/ADR-0045.md",
+        "docs/adr/ADR-0046.md",
         "docs/adr/ADR-0047.md",
         "docs/adr/ADR-0048.md",
         "docs/adr/ADR-0049.md"
@@ -776,6 +781,7 @@
         "hypothesis",
         "pytest",
         "pytest-xdist",
+        "pytest-split",
         "reviewdog",
         "prek",
         "z3-solver",
@@ -896,6 +902,7 @@
         "src/tier0_sota/catalyst_research.py",
         "AGENTS.md",
         "CLAUDE.md",
+        "REVIEW.md",
         "LLM_HARNESS_MANIFEST.json",
         "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
         "orca.yaml",
@@ -1068,6 +1075,7 @@
     ".github/dependabot.yml",
     ".github/pull_request_template.md",
     ".github/rulesets/protect-main.json",
+    ".github/test-durations-delta.xml",
     ".github/trivy-license-fs.yaml",
     ".github/trivy-license-rootfs.yaml",
     ".github/workflows/_pytest-shard.yml",
@@ -1108,6 +1116,7 @@
     "LLM_HARNESS_MANIFEST.json",
     "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
     "README.md",
+    "REVIEW.md",
     "SECURITY.md",
     "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
     "UPSTREAM_SKILLS_LOCK.json",
@@ -1227,6 +1236,7 @@
     "docs/adr/ADR-0043.md",
     "docs/adr/ADR-0044.md",
     "docs/adr/ADR-0045.md",
+    "docs/adr/ADR-0046.md",
     "docs/adr/ADR-0047.md",
     "docs/adr/ADR-0048.md",
     "docs/adr/ADR-0049.md",
@@ -1417,6 +1427,7 @@
     "src/tier0_sota/discovery.py",
     "src/tier0_sota/engine.py",
     "src/tier0_sota/live/__init__.py",
+    "src/tier0_sota/live/after_alert_manifest.py",
     "src/tier0_sota/live/alert_pregate.py",
     "src/tier0_sota/live/compounding_feedback.py",
     "src/tier0_sota/live/durable_alert_grader.py",
@@ -1426,6 +1437,7 @@
     "src/tier0_sota/live/merit.py",
     "src/tier0_sota/live/node_data.py",
     "src/tier0_sota/live/node_pilot.py",
+    "src/tier0_sota/live/paper_equity.py",
     "src/tier0_sota/live/paper_farm.py",
     "src/tier0_sota/live/performance.py",
     "src/tier0_sota/live/protection_gap_sampler.py",
@@ -1618,6 +1630,7 @@
     "tests/test_h122_study.py",
     "tests/test_h124_h126_study.py",
     "tests/test_ibkr_paper_native_submitter.py",
+    "tests/test_item1030_paper_sizing.py",
     "tests/test_item291_account_buckets_and_reviewer_pick.py",
     "tests/test_item425_option_a_observability_and_clean_install.py",
     "tests/test_item501_observer_bounded_timeout.py",
@@ -1722,6 +1735,10 @@
     "tests/test_tv_publisher_step2.py",
     "tests/test_tv_publisher_tick.py",
     "tests/test_watched_movers.py",
+    "tests/test_wave15_ssr_and_ibkr_routing.py",
+    "tests/test_wave16_native_cli_and_review_parity.py",
+    "tests/test_wave1a_early_alert_calibration_quarantine_daemon.py",
+    "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py",
     "tests/test_workstation_guard.py",
     "tests/test_xerj_ollama_config.py",
     "tests/test_zero_self_invention_strategies.py",

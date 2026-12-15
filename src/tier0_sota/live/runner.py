@@ -252,12 +252,11 @@ async def _probe_ibkr_paper_session_async(
         )
         .with_logging(LoggerConfig(stdout_level=LogLevel.ERROR, bypass_logging=True))
         .with_reconciliation(False)
-        .with_timeout_connection(timeout_i)
-        .with_timeout_reconciliation(1)
-        .with_timeout_portfolio(1)
+        .with_timeout_connection_secs(timeout_i)
+        .with_timeout_reconciliation_secs(1)
+        .with_timeout_portfolio_secs(1)
         .with_timeout_disconnection_secs(1)
         .with_delay_post_stop_secs(0)
-        .with_delay_shutdown_secs(0)
         .add_exec_client("INTERACTIVE_BROKERS", InteractiveBrokersExecutionClientFactory(), cfg)
         .build()
     )
@@ -291,7 +290,9 @@ async def _probe_ibkr_paper_session_async(
             if not balances:
                 continue
             du_code = _validate_paper_du_account(str(live_acct.id))
-            bal = balances.get(usd) or next(iter(balances.values()))
+            usd_balance = balances.get(usd)
+            bal = usd_balance or next(iter(balances.values()))
+            checked_at = datetime.now(UTC).isoformat()
             equity = round(float(bal.total), 2)
             if equity > 0:
                 return {
@@ -299,6 +300,8 @@ async def _probe_ibkr_paper_session_async(
                     "all_du_paper_accounts": True,
                     "account_id": du_code,
                     "equity": equity,
+                    "probe_checked_at_utc": checked_at,
+                    "equity_is_usd": usd_balance is not None,
                     "tcp_reachable": True,
                     "redacted_account": "DU***",
                 }
@@ -501,23 +504,23 @@ def _persist_ibkr_health_status(
     probe_error: str | None = None,
     probe_checked_at_utc: str | None = None,
     heartbeat_utc: str | None = None,
+    equity_is_usd: bool = True,
 ) -> dict[str, Any]:
-    payload = adapter.write_status(
+    # Commit the value and its probe clock together under the adapter's status lock.
+    stamp = datetime.now(UTC).isoformat()
+    return adapter.write_status(
         gateway_ready=gateway_ready,
         tcp_reachable=tcp_reachable,
         equity=equity if gateway_ready else None,
+        probe={
+            "account_id": account_id if gateway_ready else None,
+            "probe_client_id": _IBKR_HEALTH_CLIENT_ID,
+            "equity_is_usd": equity_is_usd,
+            "probe_error": None if gateway_ready else probe_error,
+            "probe_checked_at_utc": probe_checked_at_utc or stamp,
+            "heartbeat_utc": heartbeat_utc or stamp,
+        },
     )
-    checked_iso = probe_checked_at_utc or str(payload["generated_at_utc"])
-    hb_iso = heartbeat_utc or str(payload["generated_at_utc"])
-    enriched = payload | {
-        "account_id": account_id if gateway_ready else None,
-        "probe_client_id": _IBKR_HEALTH_CLIENT_ID,
-        "probe_error": None if gateway_ready else probe_error,
-        "probe_checked_at_utc": checked_iso,
-        "heartbeat_utc": hb_iso,
-    }
-    _atomic_write_json(adapter.status_path, enriched)
-    return enriched
 
 
 def _try_reuse_ibkr_health_status(adapter: IbkrPaperAdapter, *, now: datetime) -> bool | None:
@@ -525,18 +528,21 @@ def _try_reuse_ibkr_health_status(adapter: IbkrPaperAdapter, *, now: datetime) -
     prev = _read_json_dict(adapter.status_path)
     if (
         prev.get("schema_version") != "tier0.ibkr-paper-lane.v1"
+        or prev.get("account_alias") != IBKR_PAPER_ACCOUNT
+        or prev.get("lane_id") != "IBKR_SMART_24X5"
+        or prev.get("venue_profile") != "IBKR_PAPER_4002"
         or prev.get("paper_only") is not True
         or prev.get("live_execution_enabled") is not False
         or prev.get("endpoint") != f"ibkr://127.0.0.1:{adapter.port}"
     ):
         return None
-    checked_raw = prev.get("probe_checked_at_utc") or prev.get("generated_at_utc")
+    checked_raw = prev.get("probe_checked_at_utc")
     if not isinstance(checked_raw, str) or not checked_raw.strip():
         return None
     try:
         checked_dt = datetime.fromisoformat(checked_raw)
         if checked_dt.tzinfo is None:
-            checked_dt = checked_dt.replace(tzinfo=UTC)
+            return None
     except ValueError:
         return None
     age_secs = (now - checked_dt).total_seconds()
@@ -567,6 +573,7 @@ def _try_reuse_ibkr_health_status(adapter: IbkrPaperAdapter, *, now: datetime) -
             account_id=acct_code,
             probe_error=None,
             probe_checked_at_utc=checked_dt.isoformat(),
+            equity_is_usd=prev.get("equity_is_usd") is True,
             heartbeat_utc=now.isoformat(),
         )
         return True
@@ -703,6 +710,8 @@ def ibkr_health(
         equity=eq_val if gateway_ready else None,
         account_id=verified_acct if gateway_ready else None,
         probe_error=probe_reason,
+        probe_checked_at_utc=res.get("probe_checked_at_utc"),
+        equity_is_usd=res.get("equity_is_usd", True) is True,
     )
     return tcp_ok
 
@@ -4955,15 +4964,45 @@ def reconcile_fills(
                 "error": None,
             },
         )
-    return lane.counters["fills"] - initial
+    recorded = lane.counters["fills"] - initial
+    # A fill amount is not a balance. After the durable checkpoint use at most one
+    # remaining lookup, retaining the previous reading and its clock on deferral.
+    if (
+        recorded > 0
+        and paper_lane
+        and callable(getattr(broker, "get_account", None))
+        and (lookup_budget is None or lookup_budget[0] > 0)
+        and (
+            deadline_mono is None
+            or deadline_mono - time.monotonic() >= _RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS
+        )
+    ):
+        try:
+            account = broker.get_account()
+        except (APIError, ObserverRequestException, TimeoutError) as exc:
+            if _is_fail_closed_auth_error(exc):
+                raise
+            _clear_handled_observer_failure(broker, prior_failures=prior_observer_failures)
+            LOG.warning("Post-fill equity unavailable on %s (%s)", lane.account, type(exc).__name__)
+        else:
+            observed_at = datetime.now(UTC)
+            equity = _positive_decimal(getattr(account, "equity", None))
+            if equity is not None:
+                lane.observe_paper_equity(
+                    equity, observed_at, broker_id=str(getattr(account, "id", "") or "")
+                )
+    return recorded
 
 
-def _fetch_lane_broker_snapshot(lane: AlpacaPaperLane) -> tuple[Any, list[Any], list[Any]]:
+def _fetch_lane_broker_snapshot(
+    lane: AlpacaPaperLane,
+) -> tuple[Any, list[Any], list[Any], datetime]:
     broker = lane.trading_client
     account = broker.get_account()
+    observed_at = datetime.now(UTC)
     positions = broker.get_all_positions()
     orders = broker.get_orders(GetOrdersRequest(limit=OPEN_ORDER_READ_LIMIT))
-    return account, positions, orders
+    return account, positions, orders, observed_at
 
 
 def _finite_decimal(raw: Any) -> Decimal | None:
@@ -5198,9 +5237,12 @@ def _try_refresh_accounts_from_execution_manifests(
     total_lanes = len(lane_items)
     for lane_pos, (acct, lane) in enumerate(lane_items):
         equity, last_equity, synced_dt = lane_snaps[acct]
-        lane.start_equity = equity
+        if lane.environment == "PAPER":
+            lane.observe_paper_equity(equity, synced_dt.astimezone(UTC))
+        else:
+            lane.start_equity = equity
+            lane.broker_equity_synced_at_utc = synced_dt.astimezone(UTC).isoformat()
         lane.broker_last_equity = last_equity
-        lane.broker_equity_synced_at_utc = synced_dt.astimezone(UTC).isoformat()
         lane._refresh_readonly_daily_fuse(now_et, equity, last_equity)
         lane.equity_verified_at = synced_dt.timestamp()
         if publish:
@@ -5393,7 +5435,7 @@ def refresh_accounts(
     inventory = {}
     owners: dict[str, str] = {}
     gates: dict[str, tuple[str, ...]] = {}
-    for lane, (account, positions, orders) in zip(lanes_list, snapshots, strict=True):
+    for lane, (account, positions, orders, _) in zip(lanes_list, snapshots, strict=True):
         if not account.id or account.id in ids:
             raise PermissionError(f"{lane.account} is unavailable, blocked or duplicated")
         ids.add(account.id)
@@ -5417,17 +5459,20 @@ def refresh_accounts(
         rot_idx = _consume_reconcile_rotation_index(farm.manifest_dir, len(lane_snap_pairs))
         lane_snap_pairs = lane_snap_pairs[rot_idx:] + lane_snap_pairs[:rot_idx]
     total_lanes = len(lane_snap_pairs)
-    for lane_pos, (lane, (account, positions, _orders)) in enumerate(lane_snap_pairs):
+    for lane_pos, (lane, (account, positions, _orders, observed_at)) in enumerate(lane_snap_pairs):
         inventory[lane.account] = {p.symbol: p for p in positions}
         lane.margin_snapshot = conviction.extract_broker_margin_snapshot(account)
         lane.margin_snapshot_at = datetime.now(UTC)
         equity = _positive_decimal(account.equity)
         yesterday = _positive_decimal(account.last_equity)
         if equity is not None:
-            lane.start_equity = equity
+            if lane.environment == "PAPER":
+                lane.observe_paper_equity(equity, observed_at, broker_id=str(account.id))
+            else:
+                lane.start_equity = equity
         if yesterday is not None:
             lane.broker_last_equity = yesterday
-        if equity is not None and yesterday is not None:
+        if lane.environment != "PAPER" and equity is not None and yesterday is not None:
             lane.broker_equity_synced_at_utc = now.astimezone(UTC).isoformat()
         if record_fuse:
             with open_bounded_duckdb(lane.duckdb_path) as conn:
@@ -5545,7 +5590,7 @@ def refresh_accounts(
     if raw_snapshots is not None:
         raw_snapshots.update(
             (lane.account, (positions, orders))
-            for lane, (_, positions, orders) in zip(lanes_list, snapshots, strict=True)
+            for lane, (_, positions, orders, _) in zip(lanes_list, snapshots, strict=True)
             if isinstance(positions, list)
             and isinstance(orders, list)
             and len(orders) < OPEN_ORDER_READ_LIMIT

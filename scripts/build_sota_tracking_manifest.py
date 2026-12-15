@@ -534,72 +534,84 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
         "claude_code": SotaModelPolicyEntryV1(
             runtime="claude_code",
             family="anthropic",
-            canonical_model="claude-fable-5-2",
-            allowed_models=["claude-fable-5-2", "opus", "opusplan"],
+            canonical_model="claude-opus-5-5",
+            allowed_models=["claude-opus-5-5", "opus", "opusplan"],
             reasoning_effort="xhigh",
             service_tier="oauth-or-banked-sota",
             framework="claude-code",
-            framework_version="2.1.333",
+            framework_version="2.1.347",
         ),
         "codex": SotaModelPolicyEntryV1(
             runtime="codex",
             family="openai",
-            canonical_model="gpt-6.2-astra",
-            allowed_models=["gpt-6.2-astra"],
+            canonical_model="gpt-6.3-astra",
+            allowed_models=["gpt-6.3-astra"],
             reasoning_effort="xhigh",
             service_tier="default",
             framework="codex",
-            framework_version="0.172.0",
+            framework_version="0.177.3",
         ),
         "antigravity": SotaModelPolicyEntryV1(
             runtime="antigravity",
             family="google",
             canonical_model="gemini-sota",
-            allowed_models=["gemini-sota", "gemini-4-neon"],
+            allowed_models=["gemini-sota", "gemini-4-neon", "gemini-4-hydrogen"],
             reasoning_effort="xhigh",
             service_tier="native-swarm",
             framework="antigravity",
-            framework_version="1.5.20",
+            framework_version="1.5.30",
         ),
         "gemini_cli": SotaModelPolicyEntryV1(
             runtime="gemini_cli",
             family="google",
             canonical_model="gemini-sota",
-            allowed_models=["gemini-sota"],
+            allowed_models=["gemini-sota", "gemini-4-neon"],
             reasoning_effort="high",
             service_tier="native-oauth",
             framework="gemini-cli",
-            framework_version="0.71.1",
+            framework_version="0.72.0",
         ),
         "opencode": SotaModelPolicyEntryV1(
             runtime="opencode",
-            family="multi-family-omniroute",
-            canonical_model="omniroute/auto/best-coding",
-            allowed_models=["omniroute/auto/best-coding", "omniroute/auto/best-reasoning"],
+            family="google",
+            canonical_model="google-ai-plan/gemini-4-neon",
+            allowed_models=[
+                "google-ai-plan/gemini-4-neon",
+                "openai/gpt-6.3-astra",
+                "anthropic/claude-opus-5-5",
+            ],
             reasoning_effort="high",
-            service_tier="loopback-omniroute",
+            service_tier="native-oauth",
             framework="opencode-v2",
-            framework_version="2.4.2",
+            framework_version="2.5.1",
         ),
         "omp": SotaModelPolicyEntryV1(
             runtime="omp",
-            family="multi-family-omniroute",
-            canonical_model="omniroute/auto/best-coding",
-            allowed_models=["omniroute/auto/best-coding", "omniroute/auto/best-reasoning"],
+            family="multi-family-native-oauth",
+            canonical_model="openai/gpt-6.3-astra",
+            allowed_models=[
+                "openai/gpt-6.3-astra",
+                "anthropic/claude-opus-5-5",
+                "google/gemini-4-neon",
+            ],
             reasoning_effort="xhigh",
-            service_tier="loopback-omniroute",
+            service_tier="native-oauth",
             framework="oh-my-pi",
-            framework_version="19.3.0",
+            framework_version="19.6.0",
         ),
         "pi": SotaModelPolicyEntryV1(
             runtime="pi",
-            family="multi-family-omniroute",
-            canonical_model="omniroute/auto/best-coding",
-            allowed_models=["omniroute/auto/best-coding", "omniroute/auto/best-reasoning"],
+            family="multi-family-native-oauth",
+            canonical_model="openai/gpt-6.3-astra",
+            allowed_models=[
+                "openai/gpt-6.3-astra",
+                "anthropic/claude-opus-5-5",
+                "google/gemini-4-neon",
+            ],
             reasoning_effort="high",
-            service_tier="loopback-omniroute",
+            service_tier="native-oauth",
             framework="pi",
-            framework_version="1.7.0",
+            framework_version="1.9.0",
         ),
         "orca": SotaModelPolicyEntryV1(
             runtime="orca",
@@ -609,7 +621,7 @@ def canonical_sota_model_policy() -> dict[str, SotaModelPolicyEntryV1]:
             reasoning_effort="xhigh",
             service_tier="wsl-serve-6768-plus-windows-desktop",
             framework="orca",
-            framework_version="1.4.288",
+            framework_version="1.4.308",
         ),
     }
 
@@ -880,6 +892,124 @@ def _normalize_workflow_triggers(raw_on: Any) -> list[str]:
     return []
 
 
+def _audit_multi_model_gemini_jobs(mm_jobs: Mapping[str, Any] | None) -> list[str]:
+    """Validate Gemini CI job isolation, read-only lockdown, and pre-trust hygiene."""
+    violations: list[str] = []
+
+    def _job_env_name(job_cfg: Any) -> str | None:
+        if not isinstance(job_cfg, Mapping):
+            return None
+        env_val = job_cfg.get("environment")
+        if isinstance(env_val, Mapping):
+            name_val = env_val.get("name")
+            return str(name_val) if isinstance(name_val, str) else None
+        return str(env_val) if isinstance(env_val, str) else None
+
+    gemini_omni_job = mm_jobs.get("gemini-omniroute") if isinstance(mm_jobs, Mapping) else None
+    gemini_banked_job = (
+        mm_jobs.get("gemini-google-banked") if isinstance(mm_jobs, Mapping) else None
+    )
+    if _job_env_name(gemini_omni_job) != "sota-automation":
+        violations.append("multi_model_workflow_missing_gemini_omniroute_job")
+    if (
+        not isinstance(gemini_banked_job, Mapping)
+        or _job_env_name(gemini_banked_job) != "sota-evals"
+        or gemini_banked_job.get("if") != "inputs.provider == 'google-gemini'"
+    ):
+        violations.append("multi_model_workflow_gemini_banked_must_be_explicit_sota_evals")
+    # sota-automation jobs MUST NEVER reference GEMINI_API_KEY.
+    if isinstance(mm_jobs, Mapping):
+        for j_name, j_cfg in mm_jobs.items():
+            if _job_env_name(j_cfg) == "sota-automation" and "GEMINI_API_KEY" in json.dumps(j_cfg):
+                violations.append(f"forbidden_secret_in_sota_automation:{j_name}:GEMINI_API_KEY")
+
+    expected_gemini_ref = (
+        "google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489"
+    )
+    required_core_tools = ["read_file", "list_directory", "glob", "grep_search"]
+    required_excluded_tools = {"run_shell_command", "write_file", "replace", "web_fetch"}
+    required_trust_guards = (
+        "python3 -I -c",
+        "[ -e .env ]",
+        "[ -L .env ]",
+        "[ -L .gemini ]",
+        "[ -e .gemini/.env ]",
+        "[ -L .gemini/.env ]",
+    )
+
+    gemini_jobs_ok = True
+    for g_job in (gemini_omni_job, gemini_banked_job):
+        g_steps = g_job.get("steps") if isinstance(g_job, Mapping) else None
+        if not isinstance(g_steps, Sequence) or isinstance(g_steps, (str, bytes)):
+            gemini_jobs_ok = False
+            break
+        indexed_gemini_steps = [
+            (idx, step)
+            for idx, step in enumerate(g_steps)
+            if isinstance(step, Mapping)
+            and str(step.get("uses") or "").startswith("google-github-actions/run-gemini-cli@")
+        ]
+        if len(indexed_gemini_steps) != 1:
+            gemini_jobs_ok = False
+            break
+        gemini_idx, g_step = indexed_gemini_steps[0]
+        g_with = g_step.get("with")
+        if (
+            str(g_step.get("uses") or "") != expected_gemini_ref
+            or not isinstance(g_with, Mapping)
+            or g_with.get("upload_artifacts") != "false"
+            or g_with.get("use_vertex_ai") != "false"
+            or g_with.get("use_gemini_code_assist") != "false"
+        ):
+            gemini_jobs_ok = False
+            break
+        try:
+            parsed_settings = json.loads(str(g_with.get("settings") or ""))
+        except json.JSONDecodeError:
+            gemini_jobs_ok = False
+            break
+        if not isinstance(parsed_settings, Mapping):
+            gemini_jobs_ok = False
+            break
+        tools_cfg = parsed_settings.get("tools")
+        sec_cfg = parsed_settings.get("security")
+        auth_cfg = sec_cfg.get("auth") if isinstance(sec_cfg, Mapping) else None
+        adv_cfg = parsed_settings.get("advanced")
+        exclude_tools = tools_cfg.get("exclude") if isinstance(tools_cfg, Mapping) else None
+        if (
+            not isinstance(tools_cfg, Mapping)
+            or tools_cfg.get("core") != required_core_tools
+            or not isinstance(exclude_tools, list)
+            or not all(isinstance(t, str) for t in exclude_tools)
+            or not required_excluded_tools.issubset(set(exclude_tools))
+            or parsed_settings.get("mcpServers") != {}
+            or not isinstance(auth_cfg, Mapping)
+            or auth_cfg.get("selectedType") != "gemini-api-key"
+            or not isinstance(adv_cfg, Mapping)
+            or adv_cfg.get("ignoreLocalEnv") is not True
+        ):
+            gemini_jobs_ok = False
+            break
+        trust_steps = [
+            (idx, str(step.get("run") or ""))
+            for idx, step in enumerate(g_steps)
+            if isinstance(step, Mapping) and "trustedFolders.json" in str(step.get("run") or "")
+        ]
+        if len(trust_steps) != 1:
+            gemini_jobs_ok = False
+            break
+        trust_idx, trust_run = trust_steps[0]
+        if trust_idx >= gemini_idx or not all(
+            token in trust_run for token in required_trust_guards
+        ):
+            gemini_jobs_ok = False
+            break
+
+    if not gemini_jobs_ok:
+        violations.append("multi_model_workflow_missing_pinned_readonly_gemini_action")
+    return violations
+
+
 def _audit_github_automation(
     repo_root: Path,
     *,
@@ -947,15 +1077,27 @@ def _audit_github_automation(
     if not multi_model_txt or not isinstance(multi_model_doc, Mapping):
         violations.append("missing_workflow:multi-model-sota.yml")
     else:
-        if "GEMINI_API_KEY" in multi_model_txt:
-            violations.append("forbidden_secret_in_workflow:GEMINI_API_KEY")
+        for forbidden_google_key in ("GOOGLE_API_KEY", "PALM_API_KEY", "VERTEX_API_KEY"):
+            if forbidden_google_key in multi_model_txt:
+                violations.append(f"forbidden_secret_in_workflow:{forbidden_google_key}")
         mm_on = multi_model_doc.get("on")
         dispatch = mm_on.get("workflow_dispatch") if isinstance(mm_on, Mapping) else None
         mm_inputs = dispatch.get("inputs") if isinstance(dispatch, Mapping) else None
         effort_cfg = mm_inputs.get("effort") if isinstance(mm_inputs, Mapping) else None
         if not isinstance(effort_cfg, Mapping) or effort_cfg.get("default") != "xhigh":
             violations.append("multi_model_workflow_missing_xhigh_effort_default")
+        provider_cfg = mm_inputs.get("provider") if isinstance(mm_inputs, Mapping) else None
+        provider_opts = provider_cfg.get("options") if isinstance(provider_cfg, Mapping) else None
+        if (
+            not isinstance(provider_opts, Sequence)
+            or isinstance(provider_opts, (str, bytes))
+            or "google-gemini" not in provider_opts
+        ):
+            violations.append("multi_model_workflow_missing_google_gemini_provider")
         mm_jobs = multi_model_doc.get("jobs")
+        violations.extend(
+            _audit_multi_model_gemini_jobs(mm_jobs if isinstance(mm_jobs, Mapping) else None)
+        )
         codex_job = (
             mm_jobs.get("codex-omniroute-or-openai") if isinstance(mm_jobs, Mapping) else None
         )
@@ -976,11 +1118,11 @@ def _audit_github_automation(
                     direct_model_expr = str(with_map.get("model") or "")
                 if uses_val.startswith("openai/codex-action@") and "OmniRoute" in step_name:
                     omni_endpoint_expr = str(with_map.get("responses-api-endpoint") or "")
-        if "MODEL_INPUT:-gpt-6.2-astra" not in auth_run or (
-            "gpt-6.2-astra" not in direct_model_expr
+        if "MODEL_INPUT:-gpt-6.3-astra" not in auth_run or (
+            "gpt-6.3-astra" not in direct_model_expr
             and "steps.auth-check.outputs.codex_direct_model" not in direct_model_expr
         ):
-            violations.append("multi_model_workflow_missing_sota_codex_default:gpt-6.2-astra")
+            violations.append("multi_model_workflow_missing_sota_codex_default:gpt-6.3-astra")
         if "secrets.OMNIROUTE_BASE_URL" not in omni_endpoint_expr:
             violations.append("multi_model_workflow_missing_codex_responses_api_endpoint")
 
@@ -1858,7 +2000,7 @@ def build_sota_tracking_manifest(
         except tomllib.TOMLDecodeError as exc:
             codex_cfg = {}
             violations.append(f"invalid_codex_config:{exc}")
-        if codex_cfg.get("model") != "gpt-6.2-astra":
+        if codex_cfg.get("model") != "gpt-6.3-astra":
             violations.append(f"codex_model_not_sota:{codex_cfg.get('model')!r}")
         if codex_cfg.get("model_reasoning_effort") != "xhigh":
             violations.append(f"codex_effort_not_xhigh:{codex_cfg.get('model_reasoning_effort')!r}")

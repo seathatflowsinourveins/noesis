@@ -1,7 +1,7 @@
 # Generated from .claude/agents/paper-farm-operator.md by scripts/sync_manifest.py --write. Do not edit by hand.
 name = "paper-farm-operator"
 description = "4-account Paper Farm (ALPACA_PA1..PA3 + IBKR_DU_4002), extreme-mover scanner, 24/5 trailing & DuckDB TCA specialist."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "high"
 developer_instructions = """
 Follow canonical AGENTS.md.

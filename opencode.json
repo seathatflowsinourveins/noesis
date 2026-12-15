@@ -1,8 +1,8 @@
 {
   "$schema": "https://opencode.ai/config.json",
   "model": {
-    "providerID": "omniroute",
-    "model": "auto/best-coding"
+    "providerID": "google-ai-plan",
+    "model": "gemini-4-neon"
   },
   "plugins": [],
   "agents": {
@@ -489,32 +489,32 @@
   ],
   "providers": {
     "omniroute": {
-      "name": "OmniRoute Local Router",
+      "name": "OmniRoute Local Router (API-Key-Only Direct Models)",
       "package": "@opencode/ai/providers/openai-compatible",
       "settings": {
         "encoding": "none",
         "baseURL": "http://127.0.0.1:20128/v1"
       },
       "models": {
-        "auto/best-coding": {
-          "name": "OmniRoute Best Coding",
+        "openai/gpt-6.3-astra": {
+          "name": "OmniRoute Direct GPT-6.3 Astra (API Key)",
           "limit": {
             "context": 200000,
             "output": 64000
           }
         },
-        "auto/best-reasoning": {
-          "name": "OmniRoute Best Reasoning",
+        "anthropic/claude-opus-5-5": {
+          "name": "OmniRoute Direct Claude Opus 5.5 (API Key)",
           "limit": {
             "context": 200000,
             "output": 64000
           }
         },
-        "auto/best-fast": {
-          "name": "OmniRoute Best Fast",
+        "google/gemini-4-neon": {
+          "name": "OmniRoute Direct Gemini 4 Neon (API Key)",
           "limit": {
             "context": 200000,
-            "output": 32000
+            "output": 64000
           }
         }
       }

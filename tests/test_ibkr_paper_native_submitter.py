@@ -215,7 +215,7 @@ class _StubIbkrTransport:
 def test_nautilus_ibkr_capabilities_and_live_node_config(tmp_path: Path) -> None:
     acct = _du_test_account("1234567")
     caps = inspect_nautilus_ibkr_capabilities()
-    assert caps.nautilus_trader_version == "2.0.0rc9"
+    assert caps.nautilus_trader_version == "2.0.0rc10"
     assert "rust-ibapi-5.0.0" in caps.ibapi_backend
     assert caps.supports_include_early is False
     assert caps.supports_include_overnight is True
@@ -223,6 +223,8 @@ def test_nautilus_ibkr_capabilities_and_live_node_config(tmp_path: Path) -> None
     assert caps.early_omit_outside_rth is True
     assert caps.early_supported_order_types == ("LIMIT",)
     assert caps.early_supported_tifs == ("DAY",)
+    assert caps.overnight_route_default == "SMART"
+    assert caps.overnight_ats_destination == "SMART"
     assert caps.live_risk_engine_bypass is False
     assert caps.max_order_submit_rate == "50/00:00:01"
 
@@ -346,7 +348,11 @@ def test_dec6_early_weekday_schedule_friday_refusal_and_per_session_contracts() 
         c_wk_ovn = resolve_ibkr_session_order_contract("OVERNIGHT", now_utc=wk_2105_et)
         assert c_wk_ovn.admitted is True
         assert c_wk_ovn.ibkr_session == "OVERNIGHT"
-        assert c_wk_ovn.ats_destination == "IBEOS"
+        assert c_wk_ovn.venue == "SMART"
+        assert c_wk_ovn.ats_destination == "SMART"
+        assert c_wk_ovn.outside_rth is True
+        assert c_wk_ovn.omit_outside_rth is False
+        assert c_wk_ovn.include_overnight is False
 
     # Friday 20:00-24:00 ET -> NO Friday EARLY / evening OVERNIGHT (CLOSED fail-closed).
     fri_2030_et = datetime(2026, 12, 12, 1, 30, tzinfo=UTC)  # Fri Dec 11 20:30 ET
@@ -380,14 +386,24 @@ def test_dec6_early_weekday_schedule_friday_refusal_and_per_session_contracts() 
             is_exit=True,
         )
 
-    # Sunday Dec 6, 2026 21:05 ET == 2026-12-07T02:05:00Z -> OVERNIGHT/IBEOS.
+    # Sunday Dec 6, 2026 21:05 ET (2026-12-07T02:05Z) -> post-Dec-6 OVERNIGHT via SMART.
     sun_2105_et = datetime(2026, 12, 7, 2, 5, tzinfo=UTC)
     c_ovn = resolve_ibkr_session_order_contract("OVERNIGHT", now_utc=sun_2105_et)
     assert c_ovn.ibkr_session == "OVERNIGHT"
-    assert c_ovn.venue == "OVERNIGHT"
-    assert c_ovn.ats_destination == "IBEOS"
+    assert c_ovn.venue == "SMART"
+    assert c_ovn.ats_destination == "SMART"
+    assert c_ovn.outside_rth is True
+    assert c_ovn.omit_outside_rth is False
+    assert c_ovn.include_overnight is False
     assert c_ovn.resting_stop_supported is False
-    assert c_ovn.omit_outside_rth is True
+    assert any('"outsideRth":true' in t for t in c_ovn.format_nautilus_tags())
+
+    # Deprecated TWS 10.53 includeOvernight opt-in fails closed post-Dec-6.
+    c_ovn_dep = resolve_ibkr_session_order_contract(
+        "OVERNIGHT", now_utc=sun_2105_et, include_overnight_smart=True
+    )
+    assert c_ovn_dep.admitted is False
+    assert c_ovn_dep.refusal_reason == "IBKR_INCLUDE_OVERNIGHT_DEPRECATED_POST_DEC6"
 
     # PRE_MARKET / AFTER_HOURS -> SMART + outsideRth=True + STOP_LIMIT supported.
     c_pre = resolve_ibkr_session_order_contract("PRE_MARKET")
@@ -943,7 +959,7 @@ def _build_empty_offline_sandbox_live_node(
     port: int = 4002,
     client_id: int = IBKR_NATIVE_CLIENT_ID,
 ) -> LiveNode:
-    """Build a real NautilusTrader 2.0.0rc9 SANDBOX LiveNode with zero exec clients."""
+    """Build a real NautilusTrader 2.0.0rc10 SANDBOX LiveNode with zero exec clients."""
     del account_id, host, port
     return (
         LiveNode.builder(
@@ -968,7 +984,7 @@ def _build_offline_sandbox_live_node(
     port: int = 4002,
     client_id: int = IBKR_NATIVE_CLIENT_ID,
 ) -> LiveNode:
-    """Build a real offline NautilusTrader 2.0.0rc9 SANDBOX LiveNode with simulated exec client."""
+    """Build a real offline NautilusTrader 2.0.0rc10 SANDBOX LiveNode with simulated exec client."""
     del host, port
     usd = Currency.from_str("USD")
     sbx = _sbx.SandboxExecutionClientConfig(
@@ -1002,7 +1018,7 @@ cast(Any, _build_offline_sandbox_live_node).registered_exec_clients = ("INTERACT
 def test_real_nautilus_200rc9_strategy_livenode_lifecycle_and_fail_closed_reads(
     tmp_path: Path,
 ) -> None:
-    """Exercise real NautilusTrader 2.0.0rc9 LiveNode/Strategy events, Cache & Portfolio reads."""
+    """Exercise real NautilusTrader 2.0.0rc10 LiveNode/Strategy events, Cache & Portfolio reads."""
     acct = _du_test_account("3344556")
     captured_events: list[dict[str, Any]] = []
     transport = NautilusIbkrPaperTransport(
@@ -1074,7 +1090,7 @@ def test_real_nautilus_200rc9_strategy_livenode_lifecycle_and_fail_closed_reads(
         assert adapter.submitter.last_read_fault == "NAUTILUS_LIVE_NODE_NOT_RUNNING"
         assert adapter.submitter.is_ready() is False
 
-        # 2. Start real NautilusTrader 2.0.0rc9 LiveNode + mounted IbkrPaperBridgeStrategy offline.
+        # 2. Start real NautilusTrader 2.0.0rc10 LiveNode + mounted IbkrPaperBridgeStrategy offline.
         async def _exercise_live_node() -> None:
             started = await transport.start_async(startup_timeout_secs=5.0)
             try:
@@ -1093,7 +1109,7 @@ def test_real_nautilus_200rc9_strategy_livenode_lifecycle_and_fail_closed_reads(
                 assert pos_live.available is True and pos_live.items == ()
                 assert pos_live.portfolio_net_flat is True
 
-                # 3. Drive real typed NautilusTrader 2.0.0rc9 Strategy events:
+                # 3. Drive real typed NautilusTrader 2.0.0rc10 Strategy events:
                 #    SUBMITTED -> ACCEPTED -> FILLED, plus REJECTED, DENIED, CANCELED.
                 strat = transport.strategy
                 trader_id = TraderId(f"TIER0-IBKR-{IBKR_NATIVE_CLIENT_ID:03d}")
@@ -1640,7 +1656,7 @@ def test_single_writer_flock_exclusivity_and_fail_closed_owner_checks(
 def test_real_nautilus_200rc9_livenode_start_in_background_live_read_and_stop(
     tmp_path: Path,
 ) -> None:
-    """P1-A: real Nautilus 2.0.0rc9 LiveNode start_in_background() -> live read -> stop()."""
+    """P1-A: real Nautilus 2.0.0rc10 LiveNode start_in_background() -> live read -> stop()."""
     acct = _du_test_account("5544332")
     transport = NautilusIbkrPaperTransport(
         account_id=acct,
@@ -2184,7 +2200,7 @@ def test_p1d_late_fill_after_zero_fill_cancel_and_expire_reclaims_lock_and_rearm
         cid_nt = ClientOrderId(cid_str)
         vid_nt = VenueOrderId(f"IB-P1D-{mode}")
 
-        # Verify genuine Nautilus 2.0.0rc9 LimitOrder FSM accepts this exact event ordering.
+        # Verify genuine Nautilus 2.0.0rc10 LimitOrder FSM accepts this exact event ordering.
         nt_order = LimitOrder(
             trader_id=tid,
             strategy_id=sid,

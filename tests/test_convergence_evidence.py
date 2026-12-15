@@ -26,7 +26,7 @@ def station(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     (repo / ".codex").mkdir(parents=True)
     (repo / "src").symlink_to(ROOT / "src", target_is_directory=True)
     (repo / ".codex/config.toml").write_text(
-        'model="gpt-6.2-astra"\nmodel_reasoning_effort="xhigh"\nservice_tier="default"\n'
+        'model="gpt-6.3-astra"\nmodel_reasoning_effort="xhigh"\nservice_tier="default"\n'
         "[features]\nfast_mode=false\nultrafast_mode=false\n"
     )
     monkeypatch.setenv("TIER0_STATE_ROOT", str(tmp_path))
@@ -390,6 +390,33 @@ def test_scheduled_release_fields(station, case, state, monkeypatch):
         assert tab["recorded_revision"] == (OLD if case == "historical" else HEAD)
         assert tab["matches_live_head"] is (case != "historical")
     assert len(doc["sota_policy_violations"]) == 0
+
+
+@pytest.mark.parametrize(
+    ("model", "expected_rc", "expected_verdict"),
+    [
+        ("gpt-6.3-astra", 0, "PASS"),
+        ("gpt-6.2-astra", 1, "FAIL"),
+    ],
+)
+def test_scheduled_codex_model_sota_gate(
+    station, monkeypatch, model: str, expected_rc: int, expected_verdict: str
+) -> None:
+    monkeypatch.delenv("INVOCATION_ID", raising=False)
+    (station.repo / ".codex/config.toml").write_text(
+        f'model="{model}"\nmodel_reasoning_effort="xhigh"\nservice_tier="default"\n'
+        "[features]\nfast_mode=false\nultrafast_mode=false\n",
+        encoding="utf-8",
+    )
+    assert scheduled(station, "execution") == expected_rc
+    doc = json.loads((station.repo / tracking.DEFAULT_OUTPUT_PATH.name).read_bytes())
+    assert doc["ok"] is (expected_rc == 0)
+    assert doc["verdict"] == expected_verdict
+    assert doc["exit_code"] == expected_rc
+    if expected_rc == 0:
+        assert doc["sota_policy_violations"] == []
+    else:
+        assert doc["sota_policy_violations"] == [f"codex_model_not_sota:{model!r}"]
 
 
 @pytest.mark.parametrize(

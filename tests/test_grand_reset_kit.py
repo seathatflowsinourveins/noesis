@@ -1169,14 +1169,16 @@ def test_orca_account_failover_and_ci_auth_policy() -> None:
     assert res_empty["active_status"] == "unavailable"
     assert res_empty["needs_switch"] is False
 
-    # 3. CI workflow strictly excludes GEMINI_API_KEY and reserves banked Anthropic for SOTA lane
+    # 3. CI workflow wires all 3 frontier families (Claude, Codex, Gemini) without GOOGLE_API_KEY
     ci_mm = (REPO_ROOT / ".github" / "workflows" / "multi-model-sota.yml").read_text(
         encoding="utf-8"
     )
-    assert "GEMINI_API_KEY" not in ci_mm
+    assert "GOOGLE_API_KEY" not in ci_mm
     assert "anthropic-banked-sota" in ci_mm
+    assert "google-gemini" in ci_mm
     assert "OMNIROUTE_API_KEY" in ci_mm
     assert "OPENAI_API_KEY" in ci_mm
+    assert "GEMINI_API_KEY" in ci_mm
 
 
 def test_compounding_reflection_script_cli_and_docs(tmp_path: Path) -> None:
@@ -1696,8 +1698,28 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     assert "hooks" not in features
 
     claude_cfg = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text("utf-8"))
+    deny_rules = claude_cfg.get("permissions", {}).get("deny", [])
     ask_rules = claude_cfg.get("permissions", {}).get("ask", [])
-    assert "Edit(src/tier0_sota/risk.py)" in ask_rules
+    for required_deny in (
+        "Edit(src/tier0_sota/risk.py)",
+        "Write(src/tier0_sota/risk.py)",
+        "mcp__alpaca-live__place_*",
+        "mcp__alpaca-live__replace_*",
+        "mcp__alpaca-live__cancel_*",
+        "mcp__alpaca-live__close_*",
+        "mcp__alpaca-live__exercise_*",
+        "mcp__alpaca-live__do_not_exercise_*",
+        "mcp__alpaca-live__update_*",
+        "Bash(*python*.claude/skills/*)",
+        "Bash(*.claude/skills/*.py*)",
+        "Bash(*skills/*/scripts/*)",
+        "Bash(*uv run*.claude/skills/*)",
+        "PowerShell(*python*.claude/skills/*)",
+        "PowerShell(*.claude/skills/*.py*)",
+    ):
+        assert required_deny in deny_rules
+        assert required_deny not in ask_rules
+    assert "Edit(/src/tier0_sota/risk.py)" not in deny_rules
     assert "Edit(/src/tier0_sota/risk.py)" not in ask_rules
 
     mise_cfg = tomllib.loads((REPO_ROOT / "mise.toml").read_text("utf-8"))
@@ -2156,7 +2178,7 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         doc = tomllib.loads(raw)
         assert doc["name"] == path.stem
         assert doc["description"].strip()
-        assert doc["model"] == "gpt-6.2-astra"
+        assert doc["model"] == "gpt-6.3-astra"
         assert doc["model_reasoning_effort"] == canonical_fm[path.stem]["effort"]
         assert "AGENTS.md" in doc["developer_instructions"]
         assert not (forbidden_parent_keys & set(doc.keys())), path.name
@@ -2167,14 +2189,16 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
             assert doc.get("features", {}).get("shell_tool") is False
 
     # 2. OpenCode V2 defines the exact same 9 roles with steps, lane denies, default-deny GK,
-    #    and model/providers aligned to local OmniRoute (never stale anthropic/claude-sonnet-5-5).
+    #    native Lane-1 default model, and loopback API-key-only providers.omniroute (zero combos).
     opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
     assert opencode_cfg.get("plugins") == []
-    assert opencode_cfg.get("model") == {"providerID": "omniroute", "model": "auto/best-coding"}
+    assert opencode_cfg.get("model") == {"providerID": "google-ai-plan", "model": "gemini-4-neon"}
     assert (
         opencode_cfg.get("providers", {}).get("omniroute", {}).get("settings", {}).get("baseURL")
         == "http://127.0.0.1:20128/v1"
     )
+    omni_models = opencode_cfg.get("providers", {}).get("omniroute", {}).get("models", {})
+    assert not any(str(k).startswith("auto/") or str(k).startswith("combo/") for k in omni_models)
     assert "plugin" not in opencode_cfg
     assert "provider" not in opencode_cfg
     assert "agent" not in opencode_cfg

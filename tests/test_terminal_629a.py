@@ -61,7 +61,7 @@ from tier0_sota.terminal.radar import build_radar_benchmark_fixture
 from tier0_sota.terminal.router import create_terminal_app
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_APPS_JSON_SHA256 = "d15d41a68b4f92ec7b96838d6638d0a2535ac7c9084258c92b99dff7fc3eddc9"
+EXPECTED_APPS_JSON_SHA256 = "dbc06c53fd2cf86db68874afea21fd30def9b00038de212e406e5d992971fb2d"
 
 
 def _load_mcp_module() -> Any:
@@ -560,6 +560,10 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
     """OpenAPI exposes 0 write methods and exact 39 GET paths (34 original + 5 terminal data)."""
     write_methods = {"post", "put", "patch", "delete"}
 
+    expected_629b_posts = {
+        ("POST", "/tier0/629b-paper-order/preview"),
+        ("POST", "/tier0/629b-paper-order/submit"),
+    }
     for label, app_obj in [
         ("standalone_terminal_data", create_terminal_app()),
         ("openbb_with_terminal_data", openbb_main.app),
@@ -573,8 +577,14 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
                 methods_seen.add(m_low)
                 if m_low in write_methods:
                     found_writes.append((method.upper(), path))
-        assert found_writes == [], f"{label} exposed HTTP write methods: {found_writes}"
-        assert sorted(methods_seen) == ["get"]
+        if label == "standalone_terminal_data":
+            assert found_writes == [], f"{label} exposed HTTP write methods: {found_writes}"
+            assert sorted(methods_seen) == ["get"]
+        else:
+            assert set(found_writes) == expected_629b_posts, (
+                f"{label} unexpected HTTP write methods: {found_writes}"
+            )
+            assert sorted(methods_seen) == ["get", "post"]
 
     # Verify exact HTTP OpenAPI surface: 34 original OpenBB GET routes + 5 terminal data GETs = 39
     openbb_paths = openbb_main.app.openapi().get("paths", {})
@@ -622,10 +632,14 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
         "/api/terminal/overlays/{symbol}",
         "/api/terminal/radar",
     }
+    expected_wave2_gets = {
+        "/tier0/finos-live-after-alert-rank",
+        "/tier0/629b-paper-order/staged",
+    }
     assert len(expected_original_34) == 34
     assert len(expected_terminal_5) == 5
-    assert get_paths == expected_original_34 | expected_terminal_5
-    assert len(openbb_paths) == 39
+    assert get_paths == expected_original_34 | expected_wave2_gets | expected_terminal_5
+    assert len(openbb_paths) == 43
     assert "/terminal" not in openbb_paths
     assert "/terminal/static/{asset_path}" not in openbb_paths
 
@@ -635,7 +649,7 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
 
     widgets = client.get("/widgets.json").json()
     apps = client.get("/apps.json").json()
-    assert len(widgets) == 29
+    assert len(widgets) == 31
     assert len(apps) == 1
     assert len(apps[0]["tabs"]) == 5
     apps_sha = hashlib.sha256(

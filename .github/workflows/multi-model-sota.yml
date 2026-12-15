@@ -1,6 +1,7 @@
 # Upstream directives:
 #   - https://github.com/anthropics/claude-code-action (remote OmniRoute via OMNIROUTE_API_KEY + non-loopback OMNIROUTE_BASE_URL, or automatic fallback to banked ANTHROPIC_API_KEY on GitHub-hosted runners)
 #   - https://github.com/openai/codex-action (remote OmniRoute via OMNIROUTE_API_KEY + non-loopback OMNIROUTE_BASE_URL, or direct OPENAI_API_KEY)
+#   - https://github.com/google-github-actions/run-gemini-cli (remote https:// OmniRoute in sota-automation, or explicit provider=google-gemini direct GEMINI_API_KEY scoped to protected sota-evals)
 
 name: Tier-0 Multi-Model SOTA Automation
 
@@ -8,12 +9,12 @@ on:
   workflow_dispatch:
     inputs:
       provider:
-        description: "Auth/routing tier (all-available default with remote-OmniRoute -> banked fallback, omniroute, anthropic-banked-sota, or openai-codex)"
+        description: "Auth/routing tier (all-available default with remote-OmniRoute -> banked fallback, omniroute, anthropic-banked-sota, openai-codex, or google-gemini)"
         type: choice
-        options: [all-available, omniroute, anthropic-banked-sota, openai-codex]
+        options: [all-available, omniroute, anthropic-banked-sota, openai-codex, google-gemini]
         default: all-available
       model:
-        description: "Optional explicit model override (leave blank for canonical SOTA model: Claude opus / claude-fable-5-2, Codex gpt-6.2-astra, or OmniRoute combo)"
+        description: "Optional explicit model override (leave blank for canonical SOTA model: Claude opus / claude-opus-5-5, Codex gpt-6.3-astra, Gemini gemini-4-neon, or explicit API-key model)"
         type: string
         default: ""
       effort:
@@ -213,7 +214,7 @@ jobs:
                 ;;
             esac
           }
-          codex_direct_model="${MODEL_INPUT:-gpt-6.2-astra}"
+          codex_direct_model="${MODEL_INPUT:-gpt-6.3-astra}"
           codex_omniroute_model="${MODEL_INPUT}"
           {
             echo "codex_effort=${EFFORT_INPUT}"
@@ -291,3 +292,212 @@ jobs:
           path: ${{ runner.temp }}/codex-sota-review.md
           retention-days: 14
           if-no-files-found: ignore
+
+  gemini-omniroute:
+    name: Google Gemini CLI (Remote HTTPS OmniRoute)
+    if: inputs.provider == 'all-available' || inputs.provider == 'omniroute'
+    runs-on: ubuntu-latest
+    environment: sota-automation
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Select Remote HTTPS OmniRoute secret cleanly
+        id: auth-check
+        shell: bash
+        env:
+          PROVIDER_CHOICE: ${{ inputs.provider }}
+          MODEL_INPUT: ${{ inputs.model }}
+          EFFORT_INPUT: ${{ inputs.effort }}
+          OMNIROUTE_API_KEY: ${{ secrets.OMNIROUTE_API_KEY }}
+          OMNIROUTE_BASE_URL: ${{ secrets.OMNIROUTE_BASE_URL }}
+        run: |
+          set -euo pipefail
+          case "$EFFORT_INPUT" in
+            xhigh|high|medium) ;;
+            *)
+              echo "Invalid effort input: $EFFORT_INPUT" >&2
+              exit 2
+              ;;
+          esac
+          if [[ -n "$MODEL_INPUT" ]] && [[ ! "$MODEL_INPUT" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; then
+            echo "Invalid model override characters rejected" >&2
+            exit 2
+          fi
+          is_remote_https_omniroute() {
+            [ -n "$OMNIROUTE_API_KEY" ] || return 1
+            [ -n "$OMNIROUTE_BASE_URL" ] || return 1
+            python3 -I -c '
+          import ipaddress, os, socket, sys, urllib.parse
+          raw = os.environ.get("OMNIROUTE_BASE_URL", "")
+          if not raw or any(c.isspace() for c in raw):
+              sys.exit(1)
+          try:
+              u = urllib.parse.urlsplit(raw)
+              _ = u.port
+          except ValueError:
+              sys.exit(1)
+          if u.scheme.lower() != "https" or u.username is not None or u.password is not None:
+              sys.exit(1)
+          host = (u.hostname or "").strip().lower().rstrip(".")
+          if not host or host == "localhost" or host.endswith(".localhost"):
+              sys.exit(1)
+          ip = None
+          if "[" in u.netloc or "]" in u.netloc or ":" in host:
+              try:
+                  ip = ipaddress.ip_address(host)
+              except ValueError:
+                  sys.exit(1)
+          else:
+              try:
+                  ip = ipaddress.ip_address(host)
+              except ValueError:
+                  try:
+                      ip = ipaddress.IPv4Address(socket.inet_aton(host))
+                  except OSError:
+                      ip = None
+          if ip is None:
+              sys.exit(0)
+          eff = ip.ipv4_mapped if getattr(ip, "ipv4_mapped", None) is not None else ip
+          sys.exit(0 if eff.is_global else 1)
+          '
+          }
+          gemini_omniroute_model="${MODEL_INPUT:-gemini-4-neon}"
+          echo "gemini_omniroute_model=${gemini_omniroute_model}" >> "$GITHUB_OUTPUT"
+          if is_remote_https_omniroute; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+            route_label="remote-https-omniroute (model=${gemini_omniroute_model})"
+          else
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+            route_label="skipped (remote https:// OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY required; use provider=google-gemini for sota-evals)"
+            echo "Skipped Gemini OmniRoute lane cleanly: configure https:// OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY, or dispatch provider=google-gemini (sota-evals)."
+          fi
+          {
+            echo "### Google Gemini CLI SOTA Routing (OmniRoute)"
+            echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
+            echo "- **Selected Route:** \`${route_label}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout repository
+        if: steps.auth-check.outputs.has_key == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Trust checkout workspace for headless Gemini CLI 0.72.0
+        if: steps.auth-check.outputs.has_key == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -e .env ] || [ -L .env ] || [ -L .gemini ] || [ -e .gemini/.env ] || [ -L .gemini/.env ]; then
+            echo "FAIL: repo-local .env / .gemini/.env or symlinked .gemini prohibited before authenticated Gemini CLI execution (fail-closed)." >&2
+            exit 1
+          fi
+          python3 -I -c 'import json, os, pathlib; p = pathlib.Path.home() / ".gemini" / "trustedFolders.json"; p.parent.mkdir(parents=True, exist_ok=True); ws = str(pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()); p.write_text(json.dumps({ws: "TRUST_FOLDER"}, indent=2) + "\n", encoding="utf-8")'
+
+      # Note: run-gemini-cli writes ephemeral runner-local .gemini/ & gemini-artifacts/ files
+      # (never committed or uploaded; upload_artifacts="false", tools.core blocks model-initiated writes/shell/MCP).
+      - name: Run Google Gemini CLI Action (Remote HTTPS OmniRoute, Read-Only Lockdown)
+        if: steps.auth-check.outputs.has_key == 'true'
+        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
+        env:
+          GOOGLE_GEMINI_BASE_URL: ${{ secrets.OMNIROUTE_BASE_URL }}
+        with:
+          gemini_api_key: ${{ secrets.OMNIROUTE_API_KEY }}
+          gemini_cli_version: "0.72.0"
+          gemini_model: ${{ steps.auth-check.outputs.gemini_omniroute_model }}
+          use_vertex_ai: "false"
+          use_gemini_code_assist: "false"
+          upload_artifacts: "false"
+          settings: '{"advanced":{"ignoreLocalEnv":true},"context":{"fileName":["AGENTS.md","GEMINI.md","REVIEW.md"]},"security":{"auth":{"selectedType":"gemini-api-key"}},"tools":{"core":["read_file","list_directory","glob","grep_search"],"exclude":["run_shell_command","write_file","replace","web_fetch"]},"mcpServers":{}}'
+          prompt: ${{ inputs.task }}
+
+  gemini-google-banked:
+    name: Google Gemini CLI (Explicit Banked GEMINI_API_KEY via Protected sota-evals)
+    if: inputs.provider == 'google-gemini'
+    runs-on: ubuntu-latest
+    environment: sota-evals
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Validate explicit sota-evals GEMINI_API_KEY lane
+        id: auth-check
+        shell: bash
+        env:
+          PROVIDER_CHOICE: ${{ inputs.provider }}
+          MODEL_INPUT: ${{ inputs.model }}
+          EFFORT_INPUT: ${{ inputs.effort }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: |
+          set -euo pipefail
+          case "$EFFORT_INPUT" in
+            xhigh|high|medium) ;;
+            *)
+              echo "Invalid effort input: $EFFORT_INPUT" >&2
+              exit 2
+              ;;
+          esac
+          if [[ -n "$MODEL_INPUT" ]] && [[ ! "$MODEL_INPUT" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; then
+            echo "Invalid model override characters rejected" >&2
+            exit 2
+          fi
+          # Default to canonical frontier gemini-4-neon (matching LLM_HARNESS_MANIFEST.json);
+          # pass inputs.model=gemini-3.8-flash for fast-tier runs.
+          gemini_direct_model="${MODEL_INPUT:-gemini-4-neon}"
+          echo "gemini_direct_model=${gemini_direct_model}" >> "$GITHUB_OUTPUT"
+          if [ -n "$GEMINI_API_KEY" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+            route_label="google-gemini via sota-evals (model=${gemini_direct_model})"
+          else
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+            route_label="skipped (sota-evals GEMINI_API_KEY unset)"
+            echo "Skipped explicit Google Gemini CLI lane cleanly: configure GEMINI_API_KEY in protected sota-evals environment."
+          fi
+          {
+            echo "### Google Gemini CLI SOTA Routing (Protected sota-evals)"
+            echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
+            echo "- **Selected Route:** \`${route_label}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout repository
+        if: steps.auth-check.outputs.has_key == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Trust checkout workspace for headless Gemini CLI 0.72.0
+        if: steps.auth-check.outputs.has_key == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -e .env ] || [ -L .env ] || [ -L .gemini ] || [ -e .gemini/.env ] || [ -L .gemini/.env ]; then
+            echo "FAIL: repo-local .env / .gemini/.env or symlinked .gemini prohibited before authenticated Gemini CLI execution (fail-closed)." >&2
+            exit 1
+          fi
+          python3 -I -c 'import json, os, pathlib; p = pathlib.Path.home() / ".gemini" / "trustedFolders.json"; p.parent.mkdir(parents=True, exist_ok=True); ws = str(pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()); p.write_text(json.dumps({ws: "TRUST_FOLDER"}, indent=2) + "\n", encoding="utf-8")'
+
+      # Note: run-gemini-cli writes ephemeral runner-local .gemini/ & gemini-artifacts/ files
+      # (never committed or uploaded; upload_artifacts="false", tools.core blocks model-initiated writes/shell/MCP).
+      - name: Run Google Gemini CLI Action (Direct GEMINI_API_KEY, Read-Only Lockdown)
+        if: steps.auth-check.outputs.has_key == 'true'
+        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          gemini_cli_version: "0.72.0"
+          gemini_model: ${{ steps.auth-check.outputs.gemini_direct_model }}
+          use_vertex_ai: "false"
+          use_gemini_code_assist: "false"
+          upload_artifacts: "false"
+          settings: '{"advanced":{"ignoreLocalEnv":true},"context":{"fileName":["AGENTS.md","GEMINI.md","REVIEW.md"]},"security":{"auth":{"selectedType":"gemini-api-key"}},"tools":{"core":["read_file","list_directory","glob","grep_search"],"exclude":["run_shell_command","write_file","replace","web_fetch"]},"mcpServers":{}}'
+          prompt: ${{ inputs.task }}

@@ -1,7 +1,7 @@
 # Generated from .claude/agents/quant-falsifier.md by scripts/sync_manifest.py --write. Do not edit by hand.
 name = "quant-falsifier"
 description = "NautilusTrader v2, hftbacktest, Optuna & 6-gate falsification specialist for sim-backtest, paper & live lanes."
-model = "gpt-6.2-astra"
+model = "gpt-6.3-astra"
 model_reasoning_effort = "xhigh"
 developer_instructions = """
 Follow canonical AGENTS.md.

@@ -7954,6 +7954,19 @@ def build_tv_watchlist_sync_payload(
     }
 
 
+def _strict_nonneg_int(value: Any) -> int | None:
+    """Parse a strict non-negative integer (rejecting booleans, floats, and negatives)."""
+    if isinstance(value, (bool, float)):
+        return None
+    if isinstance(value, int):
+        return value if value >= 0 else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isascii() and stripped.isdigit():
+            return int(stripped)
+    return None
+
+
 def _detect_local_mcp_parity(
     pine_ref: Mapping[str, Any],
     *,
@@ -7961,6 +7974,7 @@ def _detect_local_mcp_parity(
     edgartools_receipt: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Collect empirical local MCP parity versions/counts (zero unmeasured VERIFIED_PASS)."""
+    pass_status_tokens = frozenset({"VERIFIED_PASS", "PASS", "OK"})
     try:
         edgar_ver = importlib_metadata.version("edgartools")
     except importlib_metadata.PackageNotFoundError:
@@ -7975,63 +7989,161 @@ def _detect_local_mcp_parity(
             if found > 0:
                 nautilus_tools_n = found
 
-    pine_valid = _opt_int(
-        pine_ref.get("valid_count")
-        if pine_ref.get("valid_count") is not None
-        else pine_ref.get("validated_functions_count"),
-        min_val=0,
-    )
-    if pine_valid is None:
+    pine_malformed = False
+    pine_valid_candidates: list[int] = []
+    for key in ("valid_count", "validated_functions_count"):
+        if key in pine_ref and pine_ref.get(key) is not None:
+            parsed = _strict_nonneg_int(pine_ref.get(key))
+            if parsed is None:
+                pine_malformed = True
+            else:
+                pine_valid_candidates.append(parsed)
+    if "validated_functions" in pine_ref and pine_ref.get("validated_functions") is not None:
         raw_fns = pine_ref.get("validated_functions")
-        pine_valid = (
-            len(raw_fns)
-            if isinstance(raw_fns, Sequence) and not isinstance(raw_fns, (str, bytes))
-            else 0
-        )
-    pine_invalid = _opt_int(pine_ref.get("invalid_count"), min_val=0) or 0
+        if isinstance(raw_fns, Sequence) and not isinstance(raw_fns, (str, bytes)):
+            pine_valid_candidates.append(len(raw_fns))
+        else:
+            pine_malformed = True
+    if len(set(pine_valid_candidates)) > 1:
+        pine_malformed = True
+    pine_valid = pine_valid_candidates[0] if (pine_valid_candidates and not pine_malformed) else 0
+
+    pine_invalid = 0
+    if "invalid_count" in pine_ref and pine_ref.get("invalid_count") is not None:
+        parsed_inv = _strict_nonneg_int(pine_ref.get("invalid_count"))
+        if parsed_inv is None:
+            pine_malformed = True
+        else:
+            pine_invalid = parsed_inv
+
+    pine_ok = pine_ref.get("ok")
     pine_status_raw = str(pine_ref.get("status") or "").strip()
-    if pine_status_raw:
+    pine_status_upper = pine_status_raw.upper()
+    if pine_ok is False or pine_malformed:
+        pine_status = (
+            pine_status_raw
+            if pine_status_raw and pine_status_upper not in pass_status_tokens
+            else "FAILED"
+        )
+    elif pine_status_raw and pine_status_upper not in pass_status_tokens:
         pine_status = pine_status_raw
-    elif pine_ref.get("ok") is True and pine_valid > 0 and pine_invalid == 0:
+    elif pine_ok is True and pine_valid > 0 and pine_invalid == 0:
         pine_status = "VERIFIED_PASS"
+    elif pine_invalid > 0:
+        pine_status = "FAILED"
     else:
         pine_status = "UNVERIFIED"
+    pine_pkg = str(pine_ref.get("package") or "").strip() or None
 
     smoke_map: Mapping[str, Any] = nautilus_smoke if isinstance(nautilus_smoke, Mapping) else {}
-    nautilus_verified = _opt_int(
-        smoke_map.get("tools_verified")
-        if smoke_map.get("tools_verified") is not None
-        else smoke_map.get("passed_tools"),
-        min_val=0,
-    )
+    smoke_ok = smoke_map.get("ok")
+    nautilus_malformed = False
+    parsed_smoke_counts: dict[str, int] = {}
+    for key in ("tools_verified", "passed_tools", "tools_count"):
+        if key in smoke_map and smoke_map.get(key) is not None:
+            parsed = _strict_nonneg_int(smoke_map.get(key))
+            if parsed is None:
+                nautilus_malformed = True
+            else:
+                parsed_smoke_counts[key] = parsed
+    smoke_tools_len: int | None = None
+    if "tools" in smoke_map and smoke_map.get("tools") is not None:
+        raw_smoke_tools = smoke_map.get("tools")
+        if isinstance(raw_smoke_tools, Sequence) and not isinstance(raw_smoke_tools, (str, bytes)):
+            smoke_tools_len = len(raw_smoke_tools)
+        else:
+            nautilus_malformed = True
+
+    if (
+        "tools_verified" in parsed_smoke_counts
+        and "passed_tools" in parsed_smoke_counts
+        and parsed_smoke_counts["tools_verified"] != parsed_smoke_counts["passed_tools"]
+    ):
+        nautilus_malformed = True
+    if (
+        "tools_count" in parsed_smoke_counts
+        and smoke_tools_len is not None
+        and parsed_smoke_counts["tools_count"] != smoke_tools_len
+    ):
+        nautilus_malformed = True
+
+    # Accept real unmodified nautilus_mcp_server.py --smoke payload (tools_count / tools).
+    if "tools_verified" in parsed_smoke_counts:
+        candidate_verified: int | None = parsed_smoke_counts["tools_verified"]
+    elif "passed_tools" in parsed_smoke_counts:
+        candidate_verified = parsed_smoke_counts["passed_tools"]
+    elif "tools_count" in parsed_smoke_counts:
+        candidate_verified = parsed_smoke_counts["tools_count"]
+    elif smoke_tools_len is not None:
+        candidate_verified = smoke_tools_len
+    else:
+        candidate_verified = None
+
+    declared_total = parsed_smoke_counts.get("tools_count", smoke_tools_len)
+    if (
+        candidate_verified is not None
+        and declared_total is not None
+        and candidate_verified > declared_total
+    ):
+        nautilus_malformed = True
+    if (
+        candidate_verified is not None
+        and smoke_tools_len is not None
+        and candidate_verified > smoke_tools_len
+    ):
+        nautilus_malformed = True
+
     smoke_status_raw = str(smoke_map.get("status") or "").strip()
-    if smoke_status_raw:
+    smoke_status_upper = smoke_status_raw.upper()
+    if smoke_ok is False or nautilus_malformed:
+        nautilus_verified = 0
+        nautilus_status = (
+            smoke_status_raw
+            if smoke_status_raw and smoke_status_upper not in pass_status_tokens
+            else "FAILED"
+        )
+    elif smoke_status_raw and smoke_status_upper not in pass_status_tokens:
+        nautilus_verified = 0
         nautilus_status = smoke_status_raw
-    elif smoke_map.get("ok") is True and (nautilus_verified or 0) > 0:
+    elif smoke_ok is True and candidate_verified is not None and candidate_verified > 0:
+        nautilus_verified = candidate_verified
         nautilus_status = "VERIFIED_PASS"
     elif not nautilus_script_exists:
+        nautilus_verified = 0
         nautilus_status = "UNAVAILABLE"
     else:
-        nautilus_status = "UNVERIFIED"
-    if nautilus_verified is None:
         nautilus_verified = 0
+        nautilus_status = "UNVERIFIED"
+    smoke_env = str(smoke_map.get("environment") or "").strip() or "UNVERIFIED"
+    smoke_live = smoke_map.get("live_execution_enabled")
+    nautilus_live_enabled: bool | None = smoke_live if isinstance(smoke_live, bool) else None
 
     edgar_map: Mapping[str, Any] = (
         edgartools_receipt if isinstance(edgartools_receipt, Mapping) else {}
     )
+    edgar_ok = edgar_map.get("ok")
     edgar_status_raw = str(edgar_map.get("status") or "").strip()
+    edgar_status_upper = edgar_status_raw.upper()
     if edgar_ver == "not_installed":
         edgar_status = "UNAVAILABLE"
-    elif edgar_status_raw:
+    elif edgar_ok is False:
+        edgar_status = (
+            edgar_status_raw
+            if edgar_status_raw and edgar_status_upper not in pass_status_tokens
+            else "FAILED"
+        )
+    elif edgar_status_raw and edgar_status_upper not in pass_status_tokens:
         edgar_status = edgar_status_raw
-    elif edgar_map.get("ok") is True:
+    elif edgar_ok is True:
         edgar_status = "VERIFIED_PASS"
     else:
         edgar_status = "UNVERIFIED"
+    raw_edgar_pit = edgar_map.get("pit_safe")
+    edgar_pit_safe: bool | None = raw_edgar_pit if isinstance(raw_edgar_pit, bool) else None
 
     return {
         "pinescript_mcp": {
-            "package": str(pine_ref.get("package") or "pinescript-mcp==0.7.7"),
+            "package": pine_pkg,
             "valid_functions": pine_valid,
             "total_functions": pine_valid + pine_invalid,
             "invalid_functions": pine_invalid,
@@ -8040,13 +8152,13 @@ def _detect_local_mcp_parity(
         "nautilus_engine": {
             "tools_count": nautilus_tools_n,
             "tools_verified": nautilus_verified,
-            "environment": "SANDBOX",
-            "live_execution_enabled": False,
+            "environment": smoke_env,
+            "live_execution_enabled": nautilus_live_enabled,
             "status": nautilus_status,
         },
         "edgartools": {
             "version": edgar_ver,
-            "pit_safe": True,
+            "pit_safe": edgar_pit_safe,
             "status": edgar_status,
         },
     }

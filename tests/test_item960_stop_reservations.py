@@ -106,6 +106,13 @@ class _ExitSim(FaultInjectingAlpacaSim):
                 else:
                     self._close(sibling, "canceled")
 
+    def _close(self, order: Any, status: Any) -> None:
+        super()._close(order, status)
+        if status == "canceled" and order.order_class == "oco":
+            for oid in order.leg_ids:
+                if self._orders[oid].status == "new":
+                    super()._close(self._orders[oid], "canceled")
+
 
 def _position(
     root: Path, *, live: bool = False, short: bool = False
@@ -341,6 +348,98 @@ def test_grouped_exit_survives_residual_release(tmp_path: Path) -> None:
     )
     assert not guard._cancel_open_orders_on_side(sim, "sell", preserve_stops=True, open_orders=[tp])
     assert not sim.calls("cancel_order_by_id")
+
+
+@pytest.mark.parametrize("short", [False, True])
+@pytest.mark.parametrize(
+    "case",
+    ["blocked", "nested", "pending", "executable", "unknown", "harness", "unlinked", "successor"],
+)
+def test_residual_exit_releases_only_proven_blocked_foreign_oco(
+    tmp_path: Path, short: bool, case: str
+) -> None:
+    farm, guard, sim = _position(tmp_path, short=short)
+    sign = -1 if short else 1
+    sim.open_position(_SYM, -5 * sign, "100")
+    _repair(farm, guard)
+    (tracked,) = _resting_stops(sim, _SYM)
+    sim.open_position(_SYM, 5 * sign, "100")
+    side = "buy" if short else "sell"
+    # Synthetic foreign OCO. The simulator normally creates market stops only.
+    target = sim._new_order(
+        symbol=_SYM,
+        side=side,
+        order_type="limit",
+        time_in_force="gtc",
+        qty=Decimal(5),
+        client_order_id="oco-owned" if case == "harness" else "foreign-tp",
+        status="new",
+        order_class="oco",
+        group_role="take_profit",
+        limit_price=Decimal(100 + 10 * sign),
+    )
+    target.group_id = uuid4()
+    child = sim._new_order(
+        symbol=_SYM,
+        side=side,
+        order_type="stop_limit",
+        time_in_force="gtc",
+        qty=Decimal(5),
+        client_order_id="foreign-sl",
+        status="new",
+        order_class="oco",
+        group_role="stop_loss",
+        parent=target,
+        stop_price=Decimal(100 - 2 * sign),
+        limit_price=Decimal(100) - Decimal("2.5") * sign,
+    )
+    if case == "unlinked":
+        child.group_id = uuid4()
+    elif case == "pending":
+        sim.defer_cancels(target.id, show_pending_cancel=True)
+    elif case == "successor":
+        child.replaced_by = uuid4()
+    guard.elected_stop_order_ids.add(str(child.id))
+    guard.triggered = guard.deferred_residual_exit = True
+    price = Decimal(100 - 3 * sign) if case != "executable" else Decimal(100 - 2 * sign)
+    sim.set_price(_SYM, "100" if case == "unknown" else price)
+    sim.reset_call_log()
+    if case == "nested":
+        target.group_id = child.group_id = None
+        get_orders = sim.get_orders
+        with patch.object(
+            sim,
+            "get_orders",
+            side_effect=lambda q: get_orders(q.model_copy(update={"nested": True})),
+        ):
+            guard.on_price(price, "RTH")
+    else:
+        guard.on_price(price, "RTH")
+    assert sim.inspect_order(tracked.id).status == OrderStatus.NEW
+    if case not in {"blocked", "nested", "pending"}:
+        assert not sim.mutating_call_count
+        return
+    (cancel,) = sim.calls("cancel_order_by_id")
+    assert str(target.id) in cancel.path
+    if case == "pending":
+        assert not sim.calls("submit_order")
+        assert sim.inspect_order(child.id).status == OrderStatus.NEW
+        return
+    assert sim.inspect_order(child.id).status == OrderStatus.CANCELED
+    (exit_order,) = sim.calls("submit_order")
+    assert exit_order.payload["side"] == side and Decimal(exit_order.payload["qty"]) == 5
+    assert [c.name for c in sim.calls() if cancel.seq < c.seq < exit_order.seq] == [
+        "get_orders",
+        "get_open_position",
+    ]
+    assert guard.protection_fault_code == "DEFERRED_STOP_FILLED_UNCOVERED"
+    sim.fill(sim.get_order_by_client_id(exit_order.payload["client_order_id"]).id)
+    guard.last_exit_check = 0
+    guard.on_price(price, "RTH")
+    assert len(sim.calls("cancel_order_by_id")) == len(sim.calls("submit_order")) == 1
+    assert sim.inspect_order(tracked.id).status == OrderStatus.NEW
+    assert Decimal(sim.get_open_position(_SYM).qty) == 5 * sign
+    assert not guard.deferred_residual_exit and not guard.protection_fault_code
 
 
 def test_growth_patch_cannot_claim_pending_cancel_or_unrelated_limit(tmp_path: Path) -> None:
@@ -1225,10 +1324,66 @@ def test_bracket_refuses_off_tick_target_before_submit(tmp_path: Path) -> None:
     send.assert_not_called()
 
 
-@pytest.mark.parametrize("room", [12, 13])
+@pytest.mark.parametrize("path", ["migration", "patch"])
+@pytest.mark.parametrize("inverted", [True, False])
+def test_exit_reservation_matches_front_eviction(tmp_path: Path, path: str, inverted: bool) -> None:
+    farm, guard, sim = _position(tmp_path)
+    lane = guard.lane
+    sim.open_position("AMD", 1, "100")
+    sim.set_price("AMD", "100")
+    (other,) = ex.adopt_unmanaged_broker_positions(
+        farm, {_SYM: guard}, session="RTH", now_utc=sim.now, attach_stops=False
+    )
+    assert other.lane is lane
+    budget = ex.risk.ProtectiveExitRateBudget(200)
+    lane.rate_budget = budget
+    # A rebuild stamps wall time before a read on the previously captured pass clock.
+    wall, captured = (40.125, 40.0) if inverted else (40.0, 40.125)
+    with patch.object(ex.time, "time", return_value=wall):
+        assert ex._take_last_class_rebuild_slots(farm, 1, "test", lambda *_: pytest.fail())
+    assert ex._consume_read_slot(lane, captured)
+    count = 10 if path == "migration" else 2
+    for _ in range(189 if path == "migration" else 197):
+        assert budget.try_consume(100, is_exit=True)
+    now = datetime.fromtimestamp(100, UTC)
+    if path == "migration":
+        reads = ex._LadderReads(guard, protective=True, now_s=100)
+        assert reads.reserve_exit_slots(count) is not inverted
+        assert reads._prepaid == (0 if inverted else count)
+    else:
+        assert ex._stop_mutation_gate(lane, guard, now, patch=True) == (
+            "DEFERRED_RATE_BUDGET" if inverted else None
+        )
+    if inverted:
+        assert ex._lane_remaining_total_rpm(lane, 100) == count - 1
+        assert ex._lane_remaining_total_rpm(lane, 100.125) == count + 1
+        # Another symbol's actual one-slot protective order must still go out at t=100.
+        ex._ensure_guard_stop_coverage(
+            lane,
+            other,
+            position_qty=Decimal(1),
+            qty_available=Decimal(1),
+            current_price=Decimal(100),
+            open_orders=[],
+            session="RTH",
+            now_utc=now,
+        )
+        assert _stop_cover_qty(sim, "AMD") == 1
+        for _ in range(count - 2):
+            assert budget.try_consume(100, is_exit=True)
+    assert not budget.try_consume(100, is_exit=True)
+    # At the inclusive boundary the newer front and any trapped stamp both expire.
+    for _ in range(2 if inverted else 1):
+        assert budget.try_consume(100.125, is_exit=True)
+    assert not budget.try_consume(100.125, is_exit=True)
+
+
+@pytest.mark.parametrize(
+    ("room", "inverted"), [(12, False), (13, False), (12, True)], ids=["12", "13", "12-inverted"]
+)
 @pytest.mark.parametrize("wall_skew", [0, 120])
 def test_migration_budgets_the_full_refusal_path_before_cancel(
-    tmp_path: Path, room: int, wall_skew: int
+    tmp_path: Path, room: int, wall_skew: int, inverted: bool
 ) -> None:
     farm, guard, sim = _position(tmp_path)
     legacy = sim.submit_order(_limit(10))
@@ -1236,7 +1391,10 @@ def test_migration_budgets_the_full_refusal_path_before_cancel(
     budget = ex.risk.ProtectiveExitRateBudget(200)
     guard.lane.rate_budget = budget
     now = _NOW.timestamp()
-    for _ in range(200 - room):
+    if inverted:
+        assert budget.try_consume(now - 59.875, is_exit=True)
+        assert budget.try_consume(now - 60, is_exit=True)
+    for _ in range(200 - room - (2 if inverted else 0)):
         assert budget.try_consume(now, is_exit=True)
     sim.reset_call_log()
     sim.fail_next("submit_order", 422)
@@ -1257,21 +1415,27 @@ def test_migration_budgets_the_full_refusal_path_before_cancel(
         assert guard.paper_oco_legacy_id is None
 
 
-@pytest.mark.parametrize("room", [0, 1])
+@pytest.mark.parametrize(
+    ("room", "inverted"), [(0, False), (1, False), (1, True)], ids=["0", "1", "1-inverted"]
+)
 def test_ratchet_preserves_modify_slots_and_cadence_on_rate_deferral(
-    tmp_path: Path, room: int
+    tmp_path: Path, room: int, inverted: bool
 ) -> None:
     farm, guard, sim = _position(tmp_path)
     _repair(farm, guard)
     budget = ex.risk.ProtectiveExitRateBudget(200)
     guard.lane.rate_budget = budget
     now = ex.time.time()
-    for _ in range(budget.max_rpm - budget.exit_reserve_rpm - room):
+    if inverted:
+        assert budget.try_consume(now - 59.875, is_exit=False)
+        assert budget.try_consume(now - 60, is_exit=False)
+    for _ in range(budget.max_rpm - budget.exit_reserve_rpm - room - (2 if inverted else 0)):
         assert budget.try_consume(now, is_exit=False)
     prior = guard.last_stop_replace_mono
     sim.set_price(_SYM, "105")
     sim.reset_call_log()
-    guard.on_price(Decimal("105"), "RTH")
+    with patch.object(ex.time, "time", return_value=now):
+        guard.on_price(Decimal("105"), "RTH")
     assert not sim.calls()
     assert guard.last_stop_replace_mono == prior
     assert guard.lane.counters["stop_ratchet_deferred_total"] == 1
