@@ -1174,12 +1174,24 @@ class PendingEntryRepeg:
     submitted_mono: float = 0.0
     ttl_secs: float | None = None
     is_priority_fast_fill: bool = False
+    entry_client_id: str = field(init=False)
 
     def __post_init__(self) -> None:
+        # A replacement changes both wire IDs, never the journaled entry generation.
+        self.entry_client_id = self.client_order_id
         if self.lane.environment == "LIVE":
             self.cadence_secs = LIVE_ENTRY_REPEG_SECS
         if self.submitted_mono <= 0.0 and self.ttl_secs is not None:
             self.submitted_mono = self.last_repeg_mono or time.monotonic()
+
+    def matches_guard(self, guard: Guard | None) -> bool:
+        return (
+            guard is not None
+            and guard.lane is self.lane
+            and guard.client_id == self.entry_client_id
+            and not guard.lifecycle_closed
+            and guard.pending_entry_qty is None
+        )
 
 
 def reconcile_pending_entry_repeg(
@@ -17018,11 +17030,30 @@ def _finish_entry_handoff(guard: Guard) -> None:
         lane.symbol_lock.settle_entry(guard.symbol, lane.account, guard.client_id)
 
 
+def _pending_fill_settled(parent: Any, now: datetime) -> bool:
+    """An empty position read can lag a fill, or omit its still-working OTO leg."""
+    legs = getattr(parent, "legs", None) or ()
+    if any(_order_status_text(leg) not in TERMINAL for leg in legs):
+        return False
+    exit_side = "sell" if _enum_text(parent.side) == "buy" else "buy"
+    if any(
+        _order_status_text(leg) == "filled"
+        and getattr(leg, "symbol", None) == parent.symbol
+        and _enum_text(getattr(leg, "side", None)) == exit_side
+        for leg in legs
+    ):
+        return True
+    filled_at = _as_utc(getattr(parent, "filled_at", None))
+    return filled_at is not None and (now - filled_at).total_seconds() >= _FRESH_FILL_SETTLE_SECS
+
+
 def _reconcile_entry_handoff(
     guard: Guard,
     positions: list[Any],
-    orders: list[Any],
+    orders: list[Any] | None,
     now: datetime,
+    *,
+    original: Any = None,
 ) -> None:
     """Join cumulative parent fills with the current net position, never sum update events."""
     lane, symbol, cid = guard.lane, guard.symbol, guard.client_id
@@ -17033,23 +17064,42 @@ def _reconcile_entry_handoff(
         guard.parent.filled_qty = str(identity[2])
         guard.parent.filled_avg_price = getattr(pos, "avg_entry_price", None)
     entry_side = "buy" if guard.side == "LONG" else "sell"
-    # Reserve the whole sequence before the first lookup. Never hold the lock
-    # across network I/O or borrow the exit reserve for an entry cancellation.
+    # Restore already has the client-id read and needs the open book instead.
+    # Reserve the sequence before I/O. A triggered exit can use two floored
+    # reads to confirm its terminal parent, never to modify a working entry.
     now_s = now.timestamp()
+    exit_reads_only = False
     with lane._budget_lock:
-        if not _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=False, slots=3):
+        if _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=False, slots=3):
+            for _ in range(3):
+                if not _consume_read_slot(lane, now_s):
+                    return
+        elif (
+            guard.triggered
+            and identity
+            and identity[:2] == (symbol, guard.side)
+            and _take_floored_reserve_reads(
+                lane, now_s, 2, counter="entry_handoff_exit_reserve_reads_total"
+            )
+        ):
+            exit_reads_only = True
+        else:
             lane.counters["reads_deferred_total"] = lane.counters.get("reads_deferred_total", 0) + 1
             return
-        for _ in range(3):
-            if not _consume_read_slot(lane, now_s):
-                return
     try:
-        try:
-            original = broker.get_order_by_client_id(cid)
-        except APIError as exc:
-            if exc.status_code != 404:
-                raise
-            original = None
+        if orders is None:
+            if original is None:
+                return
+            orders, complete = _read_open_order_book(broker)
+            if orders is None or not complete:
+                return
+        else:
+            try:
+                original = broker.get_order_by_client_id(cid)
+            except APIError as exc:
+                if exc.status_code != 404:
+                    raise
+                original = None
         # A matching working remainder can be canceled even while the client-id
         # endpoint lags. Its presence alone never establishes terminality.
         listed = [o for o in orders if getattr(o, "client_order_id", None) == cid]
@@ -17081,6 +17131,8 @@ def _reconcile_entry_handoff(
         status = _enum_text(parent.status)
         filled = _parse_finite_decimal(getattr(parent, "filled_qty", None) or "0")
         if status not in TERMINAL:
+            if exit_reads_only:
+                return
             created = _order_created_utc(parent)
             due = created and (now - created).total_seconds() >= ENTRY_UNFILLED_REST_CANCEL_SECS
             if status in _WORKING_ORDER_STATUSES and (
@@ -17096,29 +17148,56 @@ def _reconcile_entry_handoff(
             or guard.pending_entry_qty is None
             or filled > guard.pending_entry_qty
             or filled != _parse_finite_decimal(getattr(original, "filled_qty", None) or "0")
-            or any(o.symbol == symbol and _enum_text(o.side) == entry_side for o in orders)
+            or (status == "filled" and filled == 0)
         ):
             return
         # Preserve the net inventory used to size exits. Only the terminal
         # status belongs to the parent, whose cumulative fill may predate trims.
         guard.parent.status = SimpleNamespace(value=status)
         if filled > 0 and identity and identity[:2] == (symbol, guard.side):
+            if any(o.symbol == symbol and _enum_text(o.side) == entry_side for o in orders):
+                return
             # An opposing entry that previously prevented attachment is now
             # terminal and absent from the book. Retry under the normal budget.
             if not guard.native_stop_waiting_for_price:
                 guard._reset_stop_attach_backoff()
             _finish_entry_handoff(guard)
-        elif pos is None and not any(o.symbol == symbol for o in orders):
-            try:
-                broker.get_open_position(symbol)
-            except APIError as exc:
-                if exc.status_code == 404:
-                    _close_flat_entry_decision(lane, sym=symbol, cid=cid, prev_map={symbol: guard})
-                    guard.lifecycle_closed = True
-                    guard.pending_entry_qty = None
-                    guard.parent.filled_qty = "0"
-                    lane.symbol_lock.settle_entry(symbol, lane.account, cid)
-                    lane.symbol_lock.release(symbol, lane.account)
+            return
+
+        if identity and identity[0] == symbol and identity[1] != guard.side and filled > 0:
+            legs = getattr(parent, "legs", None) or ()
+            _close_flipped_lifecycle(
+                lane,
+                cid,
+                symbol,
+                guard.side,
+                child=legs[0] if legs else guard.child,
+                open_orders=orders,
+                parent=parent,
+            )
+            guard.side_flip_detected = True
+        else:
+            if pos is None:
+                if any(o.symbol == symbol for o in orders):
+                    return
+                if filled > 0 and not _pending_fill_settled(parent, now):
+                    return
+                try:
+                    broker.get_open_position(symbol)
+                except APIError as exc:
+                    if exc.status_code != 404:
+                        raise
+                else:
+                    return
+            elif not identity or filled != 0:
+                return
+            # A terminal zero-fill decision owns none of an unrelated holding.
+            _close_flat_entry_decision(lane, sym=symbol, cid=cid, prev_map={symbol: guard})
+        guard.lifecycle_closed = True
+        guard.pending_entry_qty = None
+        guard.parent.filled_qty = "0"
+        lane.symbol_lock.settle_entry(symbol, lane.account, cid)
+        lane.symbol_lock.release(symbol, lane.account)
     except (APIError, OSError, AttributeError, ArithmeticError, ValueError):
         LOG.warning("Entry handoff unresolved for %s/%s", lane.account, cid, exc_info=True)
 
@@ -17171,6 +17250,8 @@ def _recover_entry_handoff(
         return
     positions, orders = pair
     _reconcile_entry_handoff(guard, positions, orders, now)
+    if guard.lifecycle_closed:
+        return
     for pos in positions:
         held = _parse_position_for_adoption(pos)
         if held and held[:2] == (guard.symbol, guard.side):
@@ -17332,6 +17413,25 @@ def restore_guards(
                         and _parse_finite_decimal(working.qty) == entry_qty
                     ):
                         guard.parent.id = working.id
+                        held = _position_identity(pos)
+                        if (
+                            held
+                            and held[0] == sym
+                            and _order_status_text(working) in TERMINAL
+                            and (
+                                held[1] != side
+                                or _parse_finite_decimal(
+                                    getattr(working, "filled_qty", None) or "0"
+                                )
+                                == 0
+                            )
+                        ):
+                            # Let adoption protect the unrelated inventory in this rebuild.
+                            _reconcile_entry_handoff(
+                                guard, [pos], None, datetime.now(UTC), original=working
+                            )
+                            if guard.lifecycle_closed:
+                                continue
                 guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
                 continue
             is_synthetic_adopted = origin in (
@@ -25314,12 +25414,7 @@ def run_execution(
                                 tick_sess, time.time_ns() + clock_offset_ns
                             )
                             for rp_sym, repeg_item in list(pending_entry_repegs.items()):
-                                current = guards.get(rp_sym)
-                                if (
-                                    current is None
-                                    or current.client_id != repeg_item.client_order_id
-                                    or current.pending_entry_qty is not None
-                                ):
+                                if not repeg_item.matches_guard(guards.get(rp_sym)):
                                     pending_entry_repegs.pop(rp_sym, None)
                                     continue
                                 try:

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -349,7 +349,10 @@ def test_terminal_inventory_after_intervening_exit(tmp_path: Path, remaining: in
     for stop in tiers._resting_stops(sim, "NVDA"):
         sim.external_cancel(stop.id)
     sim.open_position("NVDA", Decimal(order.qty) - remaining, "100")
-    actions = tiers._cover(farm, {"NVDA": guard}, "RTH")
+    sim.advance(ex._FRESH_FILL_SETTLE_SECS)
+    actions = ex.ensure_native_protective_stops(
+        farm, {"NVDA": guard}, session="RTH", now_utc=sim.now
+    )
     assert guard.pending_entry_qty is None
     assert not any(tag.endswith(":ENTRY_HANDOFF_PENDING") for tag in actions)
     assert guard.lifecycle_closed is (remaining == 0)
@@ -360,6 +363,195 @@ def test_terminal_inventory_after_intervening_exit(tmp_path: Path, remaining: in
         assert tiers._stop_cover_qty(sim, "NVDA") == remaining
     else:
         assert ex.restore_guards(farm, {guard.lane.account: {}}) == {}
+
+
+@pytest.mark.parametrize("cold", [False, True])
+@pytest.mark.parametrize("case", ["flip", "canceled", "expired", "rejected"])
+def test_pending_releases_unrelated_inventory(tmp_path: Path, cold: bool, case: str) -> None:
+    sim, farm, guard, order = _missing(tmp_path)
+    if case == "flip":
+        sim.fill(order.id)
+        for stop in tiers._resting_stops(sim, "NVDA"):
+            sim.external_cancel(stop.id)
+        sim.open_position("NVDA", Decimal(order.qty) + 2, "100")
+    else:
+        sim.external_cancel(order.id)
+        sim.open_position("NVDA", -2, "100")
+    terminal = sim.inspect_order(order.id)
+    if case != "flip":
+        terminal = terminal.model_copy(update={"status": case})
+    positions = tiers._broker_positions(sim)
+    with (
+        mock.patch.object(sim, "get_order_by_client_id", return_value=terminal),
+        mock.patch.object(sim, "get_order_by_id", return_value=terminal),
+    ):
+        if cold:
+            farm, lane = tiers._live_farm(tmp_path, sim)
+        else:
+            lane = guard.lane
+            tiers._cover(farm, {"NVDA": guard}, "RTH")
+            assert guard.lifecycle_closed and guard.pending_entry_qty is None
+        guards = ex.restore_guards(farm, positions)
+    assert guards == {} and not tiers._open_ledger_rows(lane)
+    assert farm.symbol_lock.snapshot() == {}
+    (adopted,) = ex.adopt_unmanaged_broker_positions(
+        farm, guards, positions=positions, session="RTH"
+    )
+    assert adopted.client_id != guard.client_id
+    assert adopted.side == ("LONG" if case == "flip" else "SHORT")
+    assert tiers._stop_cover_qty(sim, "NVDA") == 2
+    restored = ex.restore_guards(farm, positions)
+    assert restored["NVDA"].client_id == adopted.client_id
+
+
+@pytest.mark.parametrize("case", ["fresh", "working", "unknown_time", "exit_filled"])
+def test_pending_flat_404_requires_settled_chain(tmp_path: Path, case: str) -> None:
+    sim, farm, guard, order = _missing(tmp_path)
+    sim.fill(order.id)
+    parent = sim.get_order_by_id(order.id, ex.GetOrderByIdRequest(nested=True))
+    child = parent.legs[0]
+    sim.external_cancel(child.id)
+    sim.open_position("NVDA", Decimal(order.qty), "100")
+    if case == "working":
+        sim.advance(ex._FRESH_FILL_SETTLE_SECS + 1)
+    else:
+        status = "filled" if case == "exit_filled" else "canceled"
+        parent.legs = [child.model_copy(update={"status": status})]
+    if case == "unknown_time":
+        parent = parent.model_copy(update={"filled_at": None})
+    with mock.patch.object(sim, "get_order_by_id", return_value=parent):
+        ex._reconcile_entry_handoff(guard, [], [], sim.now)
+    closed = case == "exit_filled"
+    assert guard.lifecycle_closed is closed
+    assert bool(guard.pending_entry_qty) is not closed
+    assert bool(farm.symbol_lock.snapshot()) is not closed
+    assert tiers._open_ledger_rows(guard.lane) == int(not closed)
+    if case == "fresh":
+        ex._reconcile_entry_handoff(
+            guard, [], [], sim.now + timedelta(seconds=ex._FRESH_FILL_SETTLE_SECS)
+        )
+        assert guard.lifecycle_closed and not farm.symbol_lock.snapshot()
+
+
+def test_pending_guard_save_preserves_siblings_on_finish(tmp_path: Path) -> None:
+    _sim, _farm, guard, _order = _missing(tmp_path)
+    guard.reconcile_context = {"observation": "keep", "nested": {"generation": 7}}
+    guard.peak_reverse_armed = True
+    guard.save()
+
+    def payload() -> dict[str, Any]:
+        with ex.open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
+            row = db.execute(
+                "SELECT reconcile_reverse_state FROM paper_entry_decisions WHERE client_order_id=?",
+                [guard.client_id],
+            ).fetchone()
+        assert row
+        return json.loads(row[0])
+
+    assert payload()["pending_entry_cid"] == guard.client_id
+    ex._finish_entry_handoff(guard)
+    saved = payload()
+    assert "pending_entry_cid" not in saved and guard.pending_entry_qty is None
+    assert saved["reconcile_context"] == guard.reconcile_context and saved["peak_reverse_armed"]
+
+
+@pytest.mark.parametrize("expire", [False, True])
+def test_pending_repeg_keeps_lifecycle_across_replacements(tmp_path: Path, expire: bool) -> None:
+    from tier0_sota.live import paper_farm as pf
+
+    sims = tiers._paper_sims()
+    sim = sims["ALPACA_PA1"] = Sim(session="RTH", start=datetime.now(UTC), auto_fill=False)
+    sim.set_price("NVDA", "100.46")
+    farm = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    lane = farm.lanes["ALPACA_PA1"]
+    cid = "noesis-repeg-lifecycle"
+    limit = Decimal("100.25")
+    placed = lane.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal("100.40"),
+        session="RTH",
+        client_order_id=cid,
+        entry_limit_override=limit,
+    )
+    assert placed
+    guard = ex.restore_guards(farm, {acct: {} for acct in farm.lanes})["NVDA"]
+    repeg = ex.PendingEntryRepeg(
+        lane=lane,
+        symbol="NVDA",
+        side="LONG",
+        session="RTH",
+        client_order_id=cid,
+        broker_order_id=placed["broker_order_id"],
+        initial_limit_price=limit,
+        current_limit_price=limit,
+        hard_limit_price=Decimal("100.45"),
+        qty=placed["qty"],
+        submitted_mono=1.0,
+        ttl_secs=15.0 if expire else None,
+    )
+    data = SimpleNamespace(
+        get_stock_latest_quote=lambda _: {
+            "NVDA": SimpleNamespace(bid_price=100.00, ask_price=100.40)
+        }
+    )
+    for step in (1, 2, 3):
+        previous = repeg.client_order_id
+        outcome = ex.reconcile_pending_entry_repeg(
+            repeg, data=data, feed=DataFeed.SIP, now_mono=step * 10.0
+        )
+        if expire and step == 2:
+            assert outcome == "TTL_CANCELED_UNFILLED"
+            assert sim.inspect_order(repeg.broker_order_id).status.value == "canceled"
+            return
+        assert outcome == "REPEGGED"
+        sim.complete_replace()
+        assert repeg.client_order_id != previous and guard.client_id == cid
+        assert repeg.matches_guard(guard)
+    assert repeg.completed and repeg.repeg_count == 3
+    guard.pending_entry_qty = Decimal("1")
+    assert not repeg.matches_guard(guard)
+    guard.pending_entry_qty = None
+    guard.client_id = "other-lifecycle"
+    assert not repeg.matches_guard(guard)
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_triggered_pending_exit_read_reserve(tmp_path: Path, terminal: bool) -> None:
+    sim, _farm, guard, order = _missing(tmp_path)
+    if terminal:
+        sim.fill(order.id)
+    else:
+        sim.fill_partial(order.id, 1)
+    guard.triggered = True
+    lane = guard.lane
+    now = sim.now.timestamp()
+    for _ in range(ex.unused_entry_modify_rpm_headroom(lane, now)):
+        assert lane.rate_budget.try_consume(now, is_exit=False)
+    ex._reconcile_entry_handoff(guard, sim.get_all_positions(), sim.get_orders(), sim.now)
+    assert lane.counters["entry_handoff_exit_reserve_reads_total"] == 2
+    assert lane.rate_budget.try_consume(now, is_exit=True)
+    assert not sim.calls("cancel_order_by_id")
+    assert (guard.pending_entry_qty is None) is terminal
+    assert (guard.parent.status.value == "filled") is terminal
+
+
+def test_cold_flip_needs_matching_terminal_reads(tmp_path: Path) -> None:
+    sim, _farm, original, order = _missing(tmp_path)
+    sim.fill(order.id)
+    for stop in tiers._resting_stops(sim, "NVDA"):
+        sim.external_cancel(stop.id)
+    sim.open_position("NVDA", Decimal(order.qty) + 2, "100")
+    farm, lane = tiers._live_farm(tmp_path, sim)
+    positions = tiers._broker_positions(sim)
+    for method in ("get_orders", "get_order_by_id"):
+        sim.fail_next(method, 503)
+        guards = ex.restore_guards(farm, positions)
+        assert guards["NVDA"].client_id == original.client_id
+        assert guards["NVDA"].pending_entry_qty and tiers._open_ledger_rows(lane) == 1
+        assert farm.symbol_lock.snapshot() == {"NVDA": lane.account}
+    assert ex.restore_guards(farm, positions) == {}
+    assert not farm.symbol_lock.snapshot() and not tiers._open_ledger_rows(lane)
 
 
 def test_pending_unfilled_timeout_and_clean_close(tmp_path: Path) -> None:
