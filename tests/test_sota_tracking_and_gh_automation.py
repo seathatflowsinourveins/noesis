@@ -306,7 +306,15 @@ def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
         assert step["with"]["use_gemini_code_assist"] == "false"
         assert step["with"]["upload_artifacts"] == "false"
         parsed_g_cfg = json.loads(step["with"]["settings"])
+        assert parsed_g_cfg["security"]["auth"]["selectedType"] == "gemini-api-key"
+        assert parsed_g_cfg["tools"]["core"] == [
+            "read_file",
+            "list_directory",
+            "glob",
+            "grep_search",
+        ]
         assert "run_shell_command" in parsed_g_cfg["tools"]["exclude"]
+        assert parsed_g_cfg["mcpServers"] == {}
     omni_gemini_step = next(s for s in gemini_action_steps if "OmniRoute" in s["name"])
     assert omni_gemini_step["env"]["GOOGLE_GEMINI_BASE_URL"] == "${{ secrets.OMNIROUTE_BASE_URL }}"
     assert "gpt-6.3-astra" in raw_text

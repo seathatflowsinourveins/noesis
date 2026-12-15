@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import pathlib
+import shutil
+import subprocess
 import tomllib
 from datetime import UTC, date, datetime
 from decimal import Decimal
@@ -179,6 +182,7 @@ def test_wave16_three_family_ci_workflow_contract() -> None:
             assert len(sha) == 40 and all(c in "0123456789abcdef" for c in sha), ref
         assert any("trustedFolders.json" in str(s.get("run", "")) for s in g_job["steps"])
         parsed_settings = json.loads(gemini_steps[0]["with"]["settings"])
+        assert parsed_settings["security"]["auth"]["selectedType"] == "gemini-api-key"
         assert parsed_settings["tools"]["core"] == [
             "read_file",
             "list_directory",
@@ -189,6 +193,58 @@ def test_wave16_three_family_ci_workflow_contract() -> None:
             parsed_settings["tools"]["exclude"]
         )
         assert parsed_settings["mcpServers"] == {}
+
+    # Verify default frontier model alignment (no deprecated gemini-2.5-pro).
+    banked_auth_run = next(
+        str(s["run"]) for s in gemini_banked["steps"] if s.get("id") == "auth-check"
+    )
+    assert "MODEL_INPUT:-gemini-4-neon" in banked_auth_run
+    assert "gemini-2.5-pro" not in banked_auth_run
+
+    # Execute the actual is_remote_https_omniroute validator from gemini-omniroute auth-check.
+    omni_auth_run = next(str(s["run"]) for s in gemini_omni["steps"] if s.get("id") == "auth-check")
+    fn_start = omni_auth_run.index("is_remote_https_omniroute()")
+    fn_end = omni_auth_run.index("\n}\n", fn_start) + 3
+    validator_fn = omni_auth_run[fn_start:fn_end]
+    rejected_urls = (
+        "http://omniroute.example.com/v1",
+        "https://127.0.0.1:20128/v1",
+        "https://LOCALHOST:20128/v1",
+        "https://sub.localhost/v1",
+        "https://[0:0:0:0:0:0:0:1]:20128/v1",
+        "https://[::ffff:127.0.0.1]/v1",
+        "https://10.0.0.5/v1",
+        "https://192.168.1.10/v1",
+        "https://169.254.169.254/latest",
+        "https://[fc00::1]/v1",
+        "https:///missing-host",
+    )
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    for bad_url in rejected_urls:
+        res = subprocess.run(
+            [bash_bin, "-euo", "pipefail", "-c", f"{validator_fn}\nis_remote_https_omniroute"],
+            env={**os.environ, "OMNIROUTE_API_KEY": "test-key", "OMNIROUTE_BASE_URL": bad_url},
+            check=False,
+        )
+        assert res.returncode != 0, f"Expected rejection for {bad_url}"
+    for good_url in ("https://omniroute.example.com/v1", "https://8.8.8.8/v1"):
+        res = subprocess.run(
+            [bash_bin, "-euo", "pipefail", "-c", f"{validator_fn}\nis_remote_https_omniroute"],
+            env={**os.environ, "OMNIROUTE_API_KEY": "test-key", "OMNIROUTE_BASE_URL": good_url},
+            check=False,
+        )
+        assert res.returncode == 0, f"Expected admission for {good_url}"
+
+    # Verify living ADRs and API_BANK_RUNBOOK reconcile the sota-automation vs sota-evals split.
+    for doc_rel in (
+        "docs/adr/ADR-0012.md",
+        "docs/adr/ADR-0018.md",
+        "docs/API_BANK_RUNBOOK.md",
+    ):
+        doc_text = (REPO_ROOT / doc_rel).read_text(encoding="utf-8")
+        assert "sota-evals" in doc_text, f"{doc_rel} missing sota-evals reconciliation"
+        assert "sota-automation" in doc_text, f"{doc_rel} missing sota-automation reconciliation"
+        assert "zero `GEMINI_API_KEY` in `.github/workflows/multi-model-sota.yml`" not in doc_text
 
 
 def test_wave16_review_md_historical_catch_checklist_live_guards() -> None:
