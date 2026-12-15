@@ -1685,7 +1685,7 @@
         "repos": [
           {
             "repo": "grafana/grafana",
-            "version": "13.3.2",
+            "version": "13.3.3",
             "spdx": "AGPL-3.0-only",
             "deployment_policy": "Unmodified loopback-only on 127.0.0.1:3001 (never imported into src/, never network-exposed)",
             "license_evidence": "https://github.com/grafana/grafana/blob/2036e2ec87f4da921aeca540eb0d74df1b37f81e/LICENSE",
@@ -2386,7 +2386,7 @@
     },
     "active_loopback_docker_agpl_carveout": {
       "repo": "grafana/grafana",
-      "pinned_image_tag": "13.3.2",
+      "pinned_image_tag": "13.3.3",
       "spdx": "AGPL-3.0-only",
       "layer": "L6",
       "isolation": "Unmodified loopback-only (127.0.0.1:3001) Docker container outside src/ Python import graph; companion to L14 watched grafana/{loki,tempo,pyroscope}"
