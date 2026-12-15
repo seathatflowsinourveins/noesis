@@ -1568,8 +1568,30 @@ def paper_side(*values: Any) -> str:
     return (next(iter(sides)) or "UNKNOWN") if len(sides) == 1 else "UNKNOWN"
 
 
+def resolve_feedback_side(*values: Any) -> Literal["LONG", "SHORT"] | None:
+    """Resolve an unambiguous trade side (LONG/SHORT); return None on missing or conflict."""
+    resolved = paper_side(*values)
+    if resolved == "LONG":
+        return "LONG"
+    if resolved == "SHORT":
+        return "SHORT"
+    return None
+
+
+def resolve_feedback_side_strict(*values: Any) -> Literal["LONG", "SHORT", "CONFLICT"] | None:
+    """Resolve trade side while keeping explicit CONFLICT distinct from omitted None."""
+    resolved = paper_side(*values)
+    if resolved == "LONG":
+        return "LONG"
+    if resolved == "SHORT":
+        return "SHORT"
+    if resolved == "CONFLICT":
+        return "CONFLICT"
+    return None
+
+
 def paper_side_kwargs(side: str | None) -> dict[str, Any]:
-    """Preserve the omitted side argument on shared funded calls."""
+    """Forward a resolved trade side keyword argument when present."""
     return {"side": side} if side else {}
 
 
@@ -1994,6 +2016,11 @@ def _evaluate_symbol_feedback_gate_core(
                     disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
                     reasons=[*base_reasons, "INVALID_SIDE_OVERRIDE_VALUE"],
                 )
+            if norm_k in norm_side_overrides and norm_side_overrides[norm_k] != norm_v:
+                return _corrupt_policy_gate(
+                    disarm_reason=f"FEEDBACK_POLICY_RULE_MALFORMED:{sym}",
+                    reasons=[*base_reasons, "CONTRADICTORY_SIDE_OVERRIDE_ALIASES"],
+                )
             norm_side_overrides[norm_k] = norm_v
 
     # 0. Global rule integrity MUST be validated before any lane/side quarantine return so a
@@ -2058,6 +2085,19 @@ def _evaluate_symbol_feedback_gate_core(
             "auto_leverage_allowed": False,
             "disarm_reason": f"FEEDBACK_SIDE_QUARANTINED:{sym}:{norm_side}",
             "reasons": [*base_reasons, f"SIDE_QUARANTINED:{norm_side}"],
+            "policy_present": True,
+        }
+    # 4b. Fail closed when direction is conflicting/unresolved and ANY side is quarantined.
+    if norm_side is None and "QUARANTINED" in norm_side_overrides.values():
+        is_conflict = str(side or "").strip().upper() == "CONFLICT"
+        tag = "SIDE_CONFLICT_WITH_QUARANTINE" if is_conflict else "SIDE_UNRESOLVED_WITH_QUARANTINE"
+        return {
+            "allowed": False,
+            "status": "QUARANTINED",
+            "notional_multiplier": Decimal("0"),
+            "auto_leverage_allowed": False,
+            "disarm_reason": f"FEEDBACK_{tag}:{sym}",
+            "reasons": [*base_reasons, tag],
             "policy_present": True,
         }
 

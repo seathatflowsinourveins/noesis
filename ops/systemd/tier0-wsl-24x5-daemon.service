@@ -25,6 +25,8 @@ IOSchedulingClass=idle
 TimeoutStartSec=60
 CacheDirectory=tier0-wsl-24x5-daemon
 RuntimeDirectory=tier0-wsl-24x5-daemon
+ExecStartPre=/usr/bin/python3 -c 'import hashlib, os, pathlib, sys; root = pathlib.Path(os.environ.get("TIER0_REPO_ROOT") or (pathlib.Path.home() / "noesis")); h = hashlib.sha256((root / "src/tier0_sota/risk.py").read_bytes()).hexdigest(); sys.exit(0 if h == "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" else f"RISK_SHA256_MISMATCH:{h}")'
+ExecStartPre=/usr/bin/python3 -c 'import subprocess, sys; out = subprocess.run(["ss", "-H", "-ltn"], check=True, capture_output=True, text=True).stdout; live = {4001, 7496, 8798, 8796, 9223}; found = sorted({int(ln.split()[3].rsplit(":", 1)[1]) for ln in out.splitlines() if len(ln.split()) >= 4 and ":" in ln.split()[3] and ln.split()[3].rsplit(":", 1)[1].isdigit() and int(ln.split()[3].rsplit(":", 1)[1]) in live}); sys.exit(0 if not found else f"LIVE_BROKER_PORTS_OPEN:{found}")'
 ExecStart=%h/.local/share/mise/shims/fnox exec --profile paper -- %h/noesis/.venv/bin/python %h/noesis/scripts/run_wsl_24x5_daemon.py --once --bars-source alpaca_sip
 
 # fnox can fail before the child has a chance to report. Preserve the original result.
