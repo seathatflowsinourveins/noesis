@@ -26391,6 +26391,113 @@ def _compute_r_lock_levels(
     }
 
 
+def _tv_protection_receipt(
+    lane: AlpacaPaperLane,
+    *,
+    cid: str,
+    broker_id: str,
+    symbol: str,
+    side: risk.Side,
+    qty: int,
+    stop: Decimal,
+    price: Decimal,
+    session: str,
+    now: datetime,
+    acknowledged_fill: Any = None,
+) -> dict[str, Any]:
+    """Read only this confirmed order chain. The entry journal drives supervisor repair."""
+    receipt: dict[str, Any] = {
+        "protection_status": "SUBMITTED",
+        "eligible_qty": 0,
+        "supervised_qty": 0,
+        "unresolved_qty": None,
+        "verified_child_id": None,
+    }
+    # A one-shot command cannot attest the running guard's heartbeat and fresh print.
+    known = _parse_finite_decimal(acknowledged_fill)
+    if known is not None and 0 < known <= qty:
+        receipt.update(protection_status="PROTECTION_PENDING", unresolved_qty=float(known))
+    with lane._budget_lock:
+        if not broker_id or not _consume_read_slot(lane, now.timestamp()):
+            return receipt
+    try:
+        parent = lane.trading_client.get_order_by_id(broker_id, GetOrderByIdRequest(nested=True))
+    except (APIError, OSError, AttributeError, TypeError, ValueError):
+        LOG.warning("TV nested parent unavailable for %s/%s", lane.account, cid, exc_info=True)
+        return receipt
+    if (
+        str(getattr(parent, "id", "")) != broker_id
+        or getattr(parent, "client_order_id", None) != cid
+        or getattr(parent, "symbol", None) != symbol
+        or _enum_text(getattr(parent, "side", None)) != ("buy" if side == "LONG" else "sell")
+        or _parse_finite_decimal(getattr(parent, "qty", None)) != qty
+        or getattr(parent, "replaced_by", None)
+    ):
+        return receipt
+    filled = _parse_finite_decimal(getattr(parent, "filled_qty", None))
+    if filled is None or not 0 <= filled <= qty or (known is not None and filled < known):
+        return receipt
+    if not filled:
+        if _enum_text(getattr(parent, "status", None)) in {"new", "accepted", "pending_new"}:
+            receipt.update(protection_status="AWAITING_FILL", unresolved_qty=0)
+        return receipt
+    receipt.update(protection_status="PROTECTION_PENDING", unresolved_qty=float(filled))
+    legs = getattr(parent, "legs", None) or []
+    if len(legs) != 1 or _enum_text(getattr(parent, "order_class", None)) != "oto":
+        return receipt
+    leg = legs[0]
+    oid = str(getattr(leg, "id", None) or "")
+    with lane._budget_lock:
+        if not oid or oid == broker_id or not _consume_read_slot(lane, now.timestamp()):
+            return receipt
+    try:
+        child = lane.trading_client.get_order_by_id(oid)
+    except (APIError, OSError, AttributeError, TypeError, ValueError):
+        LOG.warning("TV child unavailable for %s/%s", lane.account, cid, exc_info=True)
+        return receipt
+    if str(getattr(child, "id", None)) != oid:
+        return receipt
+    # Require the same cumulative execution count on both observations. A repeated
+    # notification cannot subtract the same execution twice.
+    exited = _parse_finite_decimal(getattr(child, "filled_qty", None))
+    if exited is None or not 0 <= exited <= filled:
+        return receipt
+    eligible = held = filled - exited
+    created = _order_created_utc(parent)
+    for order in (leg, child):
+        parent_id = getattr(order, "parent_order_id", None)
+        child_created = _order_created_utc(order)
+        if (
+            getattr(order, "symbol", None) != symbol
+            or (parent_id is not None and str(parent_id) != broker_id)
+            or (created and child_created and child_created < created)
+            or getattr(order, "replaced_by", None)
+            or getattr(order, "replaces", None)
+            or _enum_text(getattr(order, "side", None)) != ("sell" if side == "LONG" else "buy")
+            or _parse_finite_decimal(getattr(order, "filled_qty", None)) != exited
+        ):
+            return receipt
+        protection = classify_stop_order_protection(
+            order, side=side, session=session, market_price=price, require_gtc=True
+        )
+        if (
+            protection.status not in {"new", "partially_filled"}
+            or protection.order_type != "stop"
+            or not protection.counts_as_executable_cover
+            or protection.stop_price is None
+            or (protection.stop_price < stop if side == "LONG" else protection.stop_price > stop)
+        ):
+            eligible = Decimal(0)
+        eligible = min(eligible, protection.remaining_qty)
+    receipt.update(
+        protection_status="PROTECTED" if eligible == held and held > 0 else "PROTECTION_PENDING",
+        eligible_qty=float(eligible),
+        unresolved_qty=float(held - eligible),
+        verified_child_id=oid if eligible > 0 else None,
+    )
+    return receipt
+
+
 def submit_confirmed_tv_preset_paper(
     manifest_dir: Path,
     *,
@@ -26760,8 +26867,8 @@ def submit_confirmed_tv_preset_paper(
                 "INSERT INTO paper_entry_decisions "
                 "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
                 "annual_rate,prior_close,initial_stop,natr_pct,strategy_assignment,"
-                "taken_under_paper_breaker_override) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "taken_under_paper_breaker_override,entry_qty) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     cid,
                     sym,
@@ -26776,6 +26883,7 @@ def submit_confirmed_tv_preset_paper(
                     natr_d,
                     plan.model_dump_json(),
                     taken_under_override,
+                    qty,
                 ),
             )
         order = lane.broker_submit(request, intent="OPERATOR_CONFIRMED_ENTRY", journaled_entry=True)
@@ -26842,6 +26950,19 @@ def submit_confirmed_tv_preset_paper(
             "client_order_id": cid,
             "broker_status": order_status,
             "submitted_at_utc": now_iso,
+            **_tv_protection_receipt(
+                lane,
+                cid=cid,
+                broker_id=broker_order_id,
+                symbol=sym,
+                side=route_side,
+                qty=qty,
+                stop=stop_price,
+                price=arrival_price,
+                session=session,
+                now=now,
+                acknowledged_fill=getattr(order, "filled_qty", None),
+            ),
         }
 
     if dry_run:
@@ -27231,8 +27352,8 @@ def submit_confirmed_tv_preset_live(
             conn.execute(
                 "INSERT INTO paper_entry_decisions "
                 "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
-                "annual_rate,prior_close,initial_stop,natr_pct,entry_authority) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "annual_rate,prior_close,initial_stop,natr_pct,entry_authority,entry_qty) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     cid,
                     sym,
@@ -27246,6 +27367,7 @@ def submit_confirmed_tv_preset_live(
                     stop_price,
                     natr_d,
                     "OPERATOR_CONFIRMED",
+                    qty,
                 ),
             )
         order = lane.broker_submit(request, intent="OPERATOR_CONFIRMED_ENTRY", journaled_entry=True)
@@ -27298,6 +27420,19 @@ def submit_confirmed_tv_preset_live(
             "client_order_id": cid,
             "broker_status": order_status,
             "submitted_at_utc": now_iso,
+            **_tv_protection_receipt(
+                lane,
+                cid=cid,
+                broker_id=broker_order_id,
+                symbol=sym,
+                side=route_side,
+                qty=qty,
+                stop=stop_price,
+                price=arrival_price,
+                session=session,
+                now=now,
+                acknowledged_fill=getattr(order, "filled_qty", None),
+            ),
         }
 
     if dry_run:
