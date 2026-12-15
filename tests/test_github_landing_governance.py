@@ -4942,7 +4942,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
                 "test_mlflow_refuses_remote_tracking_before_staging"
-                "[\\\\example.invalid\\mlruns]"
+                "[\\\\\\\\example.invalid\\\\mlruns]"
             ),
             (
                 "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
