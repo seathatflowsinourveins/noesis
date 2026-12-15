@@ -4501,7 +4501,6 @@ class PaperLaneEntryPlan(BaseModel):
     natr_pct: Decimal
     min_trailing_pct: Decimal = Field(gt=0, le=rk.MAX_STOP_LOSS_PCT)
     qty: int = Field(gt=0)
-    sizing: dict[str, Any] = Field(default_factory=dict, exclude_if=lambda value: not value)
     auto_leverage: conviction.AutoLeverageResolution | None
     opportunity_leverage: conviction.MaxAutoLeverageDecision | None = None
     auto_leverage_plan: dict[str, Any] | None = None
@@ -4533,6 +4532,15 @@ class PaperLaneEntryPlan(BaseModel):
     excluded_from_fit: bool = True
     paper_only: Literal[True] = True
     live_execution_enabled: Literal[False] = False
+
+    @cached_property
+    def _sizing(self) -> dict[str, Any]:
+        """Keep observation metadata out of the admission journal and model equality."""
+        return {}
+
+    @property
+    def sizing(self) -> dict[str, Any]:
+        return deepcopy(self._sizing)
 
     @cached_property
     def _feedback_policy_tags(self) -> dict[str, Any]:
@@ -6973,20 +6981,6 @@ def resolve_lane_entry_plan(
                 )
                 notional *= min(scale, Decimal("0.50")) if catalyst.event_blackout_active else scale
     plan = PaperLaneEntryPlan(
-        sizing=basis.sizing(
-            plan_time,
-            limit,
-            sizing_stop,
-            risk_pct,
-            notional,
-            qty,
-            feedback_mult=fb_mult,
-            cap="quality"
-            if qty < before_quality
-            else ("opportunity" if opp_leverage else "leverage"),
-        )
-        if eff_env == "PAPER"
-        else {},
         account=account,
         lane_id=lane_id,
         source_symbol=source,
@@ -7032,6 +7026,21 @@ def resolve_lane_entry_plan(
         observational_postwall_paper=True,
         excluded_from_fit=True,
     )
+    if eff_env == "PAPER":
+        plan._sizing.update(
+            basis.sizing(
+                plan_time,
+                limit,
+                sizing_stop,
+                risk_pct,
+                notional,
+                qty,
+                feedback_mult=fb_mult,
+                cap="quality"
+                if qty < before_quality
+                else ("opportunity" if opp_leverage else "leverage"),
+            )
+        )
     plan._feedback_policy_tags.update(
         paper_feedback_policy_tags(
             fb_gate,
@@ -8558,9 +8567,7 @@ class AlpacaPaperLane:
             lineage_depth,
             qty,
             macro_regime,
-            entry_plan.model_copy(update={"sizing": sizing}).model_dump_json()
-            if entry_plan
-            else None,
+            entry_plan.model_dump_json() if entry_plan else None,
             json.dumps(
                 {
                     "reconcile_reverse_decision": reverse_decision,
@@ -11559,6 +11566,7 @@ class PaperFarmCoordinator:
                         "account": plan.account,
                         "lane_id": plan.lane_id,
                         "strategy_assignment": plan.model_dump(mode="json")
+                        | {"sizing": plan.sizing}
                         | plan.feedback_policy_tags(),
                     }
                 )

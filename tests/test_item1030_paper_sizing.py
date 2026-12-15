@@ -219,6 +219,9 @@ def test_funded_reader_unchanged_by_paper_sizing(farm: pf.PaperFarmCoordinator) 
         == {"SYN": {"symbol": "SYN", "last_price": 100, "side": "LONG"}}
     )
     assert plan.sizing.keys().isdisjoint(row)
+    assert "sizing" not in plan.model_dump()
+    assert "sizing" not in pf.PaperLaneEntryPlan.model_json_schema()["properties"]
+    assert pf.PaperLaneEntryPlan.model_validate_json(plan.model_dump_json()).sizing == {}
 
 
 def test_caps_and_blocked_decisions_across_equities(farm: pf.PaperFarmCoordinator) -> None:
