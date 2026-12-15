@@ -5,8 +5,7 @@ costing (uncached input, 1h cache write, 5m cache write, cache read, output), an
 delegation to `src/tier0_sota/live/genai_model_labels.py` without importing `tier0_sota`.
 
 Google (the Gemini Developer API) is priced here too: uncached input, implicitly cached input
-and output, where output includes thinking tokens. Its model labels are validated in this file,
-because the shared label module under `src/tier0_sota/live/` knows only the other two providers.
+and output, where output includes thinking tokens. Google labels also require a price row.
 """
 
 from __future__ import annotations
@@ -401,8 +400,34 @@ _GOOGLE_FLASH_38 = ModelPricing(
 )
 
 # Standard and Batch text rates, verified 2026-12-15 at
-# https://aistudio.google.com/docs/pricing . Carbon and Hydrogen share Neon's implicit
-# caching and 50% batch discount. Embedding 2 is text input only here, never generateContent.
+# https://aistudio.google.com/docs/pricing . Carbon and Hydrogen have flat text rates
+# across the unified input/output window. Implicit caching only, no long decode.
+# https://aistudio.google.com/docs/models/gemini-4-carbon
+# https://aistudio.google.com/docs/models/gemini-4-hydrogen
+_GOOGLE_CARBON_4 = ModelPricing(
+    input_usd_per_1m=Decimal("4.00"),
+    output_usd_per_1m=Decimal("20.00"),
+    cache_read_multiplier=Decimal("0.05"),
+    cache_write_5m_multiplier=Decimal("1.00"),
+    cache_write_1h_multiplier=Decimal("1.00"),
+    batch_discount_multiplier=Decimal("0.50"),
+    long_context_threshold_tokens=None,
+    max_input_tokens=1_048_576,
+    batch_cache_read_usd_per_1m=Decimal("0.10"),
+)
+_GOOGLE_HYDROGEN_4 = ModelPricing(
+    input_usd_per_1m=Decimal("1.50"),
+    output_usd_per_1m=Decimal("7.50"),
+    cache_read_multiplier=Decimal("0.05"),
+    cache_write_5m_multiplier=Decimal("1.00"),
+    cache_write_1h_multiplier=Decimal("1.00"),
+    batch_discount_multiplier=Decimal("0.50"),
+    long_context_threshold_tokens=None,
+    max_input_tokens=1_048_576,
+    batch_cache_read_usd_per_1m=Decimal("0.0375"),
+)
+
+# Embedding 2 is text input only here, never generateContent.
 _GOOGLE_EMBEDDING_MODEL = "gemini-embedding-2"
 _GOOGLE_EMBEDDING_2 = ModelPricing(
     input_usd_per_1m=Decimal("0.20"),
@@ -418,18 +443,8 @@ DEFAULT_GOOGLE_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
         "gemini-3.5-flash-lite": _GOOGLE_FLASH_LITE_35,
         "gemini-3.8-flash": _GOOGLE_FLASH_38,
         "gemini-4-neon": _GOOGLE_NEON_4,
-        "gemini-4-carbon": replace(
-            _GOOGLE_NEON_4,
-            input_usd_per_1m=Decimal("4.00"),
-            output_usd_per_1m=Decimal("20.00"),
-            batch_cache_read_usd_per_1m=Decimal("0.10"),
-        ),
-        "gemini-4-hydrogen": replace(
-            _GOOGLE_NEON_4,
-            input_usd_per_1m=Decimal("1.50"),
-            output_usd_per_1m=Decimal("7.50"),
-            batch_cache_read_usd_per_1m=Decimal("0.0375"),
-        ),
+        "gemini-4-carbon": _GOOGLE_CARBON_4,
+        "gemini-4-hydrogen": _GOOGLE_HYDROGEN_4,
         _GOOGLE_EMBEDDING_MODEL: _GOOGLE_EMBEDDING_2,
     }
 )
@@ -449,6 +464,7 @@ class GoogleOutputBound:
     lowest_thinking_level: str
     output_cap_bounds_thinking: bool
     max_output_tokens_limit: int
+    unified_context: bool = False
 
 
 # Read on 2026-12-11 (3.5 Flash-Lite) and 2026-12-14 (4 Neon, 3.8 Flash) at
@@ -477,8 +493,18 @@ DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL: Mapping[str, GoogleOutputBound] = MappingP
             output_cap_bounds_thinking=True,
             max_output_tokens_limit=65_536,
         ),
-        "gemini-4-carbon": GoogleOutputBound("LOW", True, 65_536),
-        "gemini-4-hydrogen": GoogleOutputBound("LOW", True, 65_536),
+        "gemini-4-carbon": GoogleOutputBound(
+            lowest_thinking_level="LOW",
+            output_cap_bounds_thinking=True,
+            max_output_tokens_limit=65_536,
+            unified_context=True,
+        ),
+        "gemini-4-hydrogen": GoogleOutputBound(
+            lowest_thinking_level="LOW",
+            output_cap_bounds_thinking=True,
+            max_output_tokens_limit=65_536,
+            unified_context=True,
+        ),
     }
 )
 
@@ -543,6 +569,14 @@ def _validate_required_daily_budget_usd(daily_budget_usd: Decimal | None) -> Dec
     return daily_budget_usd
 
 
+def _check_google_context(model: str, pricing: ModelPricing, inputs: int, outputs: int) -> None:
+    bound = DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL.get(_normalize_model_id(model))
+    if bound is None or not bound.unified_context:
+        return
+    if pricing.max_input_tokens is None or inputs + outputs > pricing.max_input_tokens:
+        raise ValueError(f"Input and output bounds exceed the unified context for {model}")
+
+
 def _assert_projected_spend_within_budget(
     *,
     provider: GenAiProvider,
@@ -586,6 +620,8 @@ def _assert_projected_spend_within_budget(
         and (max_output_tokens != 0 or write_1h or write_5m)
     ):
         raise ValueError("Gemini Embedding 2 accepts only text input for this meter")
+    if provider == "google":
+        _check_google_context(model, pricing, total_projected_input, max_output_tokens)
     projected_input = weighted_input * batch_mult * pricing.input_usd_per_1m / _ONE_MILLION
     projected_output = (
         Decimal(max(0, max_output_tokens)) * batch_mult * pricing.output_usd_per_1m / _ONE_MILLION
@@ -646,6 +682,7 @@ def project_google_worst_case_usd(
     input_bound = _validate_positive_int(input_bound_bytes, name="input_bound_bytes")
     output_bound = resolve_google_output_bound_tokens(model, max_output_tokens)
     pricing = resolve_model_pricing("google", model, total_input_tokens=input_bound)
+    _check_google_context(model, pricing, input_bound, output_bound)
     return (
         Decimal(input_bound) * pricing.input_usd_per_1m
         + Decimal(output_bound) * pricing.output_usd_per_1m
@@ -1138,9 +1175,7 @@ def _unmeasured_telemetry(
 
 def _astra_cache_writes(details: Mapping[str, Any]) -> tuple[int, Decimal]:
     """OpenAI writes are included in input. An unsplit write costs the higher rate."""
-    writes = _validate_non_negative_int(
-        details.get("cache_write_tokens", 0), name="cache_write_tokens"
-    )
+    writes = _validate_non_negative_int(details["cache_write_tokens"], name="cache_write_tokens")
     split = details.get("cache_write_tokens_details")
     if split is None:
         return writes, Decimal(writes) * _ASTRA_WRITE_12H
@@ -1313,11 +1348,20 @@ def compute_prompt_cache_telemetry(
         cache_write_obs = write_1h_obs = write_5m_obs = None
         weighted_writes = Decimal("0")
         if _normalize_model_id(model) == OPENAI_ASTRA_MODEL:
-            cache_write_obs, weighted_writes = _astra_cache_writes(details)
-            if cache_write_obs > uncached_input:
-                raise ValueError("OpenAI cached_tokens + cache_write_tokens exceeds total input")
-            uncached_input -= cache_write_obs
-            uncached_obs = uncached_input if cache_read_obs is not None else None
+            if details.get("cache_write_tokens") is None:
+                # Without a write count every non-read could be a 12h write. Price that
+                # bound without reporting an invented split. Batch applies once below.
+                weighted_writes = Decimal(uncached_input) * _ASTRA_WRITE_12H
+                uncached_input = 0
+                uncached_obs = None
+            else:
+                cache_write_obs, weighted_writes = _astra_cache_writes(details)
+                if cache_write_obs > uncached_input:
+                    raise ValueError(
+                        "OpenAI cached_tokens + cache_write_tokens exceeds total input"
+                    )
+                uncached_input -= cache_write_obs
+                uncached_obs = uncached_input if cache_read_obs is not None else None
         pricing = _maybe_pricing(total_input)
     elif provider == "google":
         # `input_tokens` is the whole prompt, implicitly cached tokens included, and
@@ -1461,28 +1505,6 @@ def _load_genai_model_labels_module() -> ModuleType:
     return mod
 
 
-def _canonicalize_google_model_label(mod: ModuleType, model: Any) -> tuple[str, str]:
-    """Google ids are canonical only when a Google price row exists; there is no `other` bucket.
-
-    The shared label module rejects the provider `google` and may not change (it sits under
-    `src/tier0_sota/live/`), so its text rules are applied here: the same low-cardinality
-    pattern and the same refusal of anything that looks like a credential.
-    """
-    if not isinstance(model, str):
-        raise ValueError(f"model must be a non-empty string, got {type(model).__name__}")
-    norm = model.strip().lower()
-    if not norm or not mod.LOW_CARDINALITY_MODEL_RE.match(norm):
-        raise ValueError(
-            f"model {model!r} rejected by low-cardinality GenAI attribute policy "
-            "(expected ^[a-z0-9][a-z0-9._:-]{0,63}$)"
-        )
-    if norm.startswith(mod.FORBIDDEN_MODEL_SECRET_PREFIXES):
-        raise ValueError("model rejected: resembles secret/token material")
-    if norm not in DEFAULT_GOOGLE_PRICING_BY_MODEL:
-        raise ValueError(f"model {norm!r} has no Google price row, so it is not a Google model id")
-    return norm, norm
-
-
 def canonicalize_genai_model_label(
     model: str,
     *,
@@ -1495,7 +1517,9 @@ def canonicalize_genai_model_label(
     """
     mod = _load_genai_model_labels_module()
     if provider == "google":
-        return _canonicalize_google_model_label(mod, model)
+        if isinstance(model, str) and model.strip().lower() not in DEFAULT_GOOGLE_PRICING_BY_MODEL:
+            raise ValueError("Model has no Google price row")
+        allow_other_fallback = False
     return mod.canonicalize_genai_model_label(
         model, provider=provider, allow_other_fallback=allow_other_fallback
     )
@@ -1507,10 +1531,7 @@ def validate_genai_low_cardinality_model(
     provider: GenAiProvider,
 ) -> str:
     """Delegate low-cardinality OTel/Prometheus model label validation to pure-stdlib SSOT."""
-    mod = _load_genai_model_labels_module()
-    if provider == "google":
-        return _canonicalize_google_model_label(mod, model)[1]
-    return str(mod.validate_genai_low_cardinality_model(model, provider=provider))
+    return canonicalize_genai_model_label(model, provider=provider)[1]
 
 
 def resolve_otel_genai_provider_name(provider: GenAiProvider) -> str:

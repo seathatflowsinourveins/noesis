@@ -55,6 +55,10 @@ DATA_ROOT_ENV: str = "TIER0_DATA_ROOT"
 OFF_HOT_PATH_EVAL_SOURCE_ID: str = "item500-catalyst-eval"
 OFF_HOT_PATH_EVAL_SOURCE_KIND: str = "provider_sync_meter"
 
+# Preserve the scheduled jobs' v1 publication policy and skip code for older live
+# readers. The current validator accepts Google receipts for offline round trips.
+GOOGLE_METER_RECEIPT_SKIPPED_REASON: str = "google_provider_not_accepted_by_live_meter_receipt"
+
 # These sets mirror the consumer's allowlists in `tier0_sota.live.performance`. A value outside
 # them makes the consumer report `identity_mismatch` or `invalid_observation`.
 ALLOWED_RECEIPT_SOURCE_IDS: frozenset[str] = frozenset(
@@ -504,6 +508,7 @@ __all__ = [
     "DEFAULT_RECEIPT_MAX_AGE_SECONDS",
     "GENAI_METER_RECEIPT_FILENAME",
     "GENAI_METER_RECEIPT_SCHEMA",
+    "GOOGLE_METER_RECEIPT_SKIPPED_REASON",
     "OFF_HOT_PATH_EVAL_SOURCE_ID",
     "OFF_HOT_PATH_EVAL_SOURCE_KIND",
     "build_genai_meter_observation",

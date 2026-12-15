@@ -2059,12 +2059,10 @@ def _resolve_off_hot_path_model(
     provider: Literal["anthropic", "openai", "google"],
 ) -> str:
     """Resolve explicit/env-configured off-hot-path model; defaults to legacy Google/Anthropic."""
-    from evals.edgar_catalyst_workflow import DEFAULT_GOOGLE_MODEL_ID, DEFAULT_MODEL_ID
+    from evals.edgar_catalyst_workflow import resolve_edgar_catalyst_model
 
     candidate = explicit.strip() or os.environ.get(env_var, "").strip()
-    if candidate:
-        return candidate
-    return DEFAULT_GOOGLE_MODEL_ID if provider == "google" else DEFAULT_MODEL_ID
+    return resolve_edgar_catalyst_model(candidate, provider=provider, env={})
 
 
 def _assert_off_hot_path_banked_api_guards(

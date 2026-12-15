@@ -645,6 +645,37 @@ def test_dbos_steps_and_workflow_are_registered_without_retry_or_recovery(
     assert workflow_kwargs == [{"max_recovery_attempts": 0}]
 
 
+@pytest.mark.parametrize("use_dbos", [False, True])
+def test_cap_refusal_after_preflight_does_not_poison_the_next_filing_run(
+    funded_google_pool: Any,
+    wire: Wire,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dbos: bool,
+) -> None:
+    if use_dbos:
+        pytest.importorskip("dbos")
+    pool = funded_google_pool
+    gate = wf._funded_run_gate
+
+    def spend_after_check(*args: Any, **kwargs: Any) -> wf.WorkflowRunConfig:
+        gated = gate(*args, **kwargs)
+        pool.ledger.reserve(
+            job="other", provider="google", model=MODEL, worst_case_usd=Decimal("1"), now=pool.now
+        )
+        return gated
+
+    with monkeypatch.context() as patch:
+        patch.setenv("TIER0_BANKED_API_POOL_DAILY_CAP_USD", "1")
+        patch.setattr(wf, "_funded_run_gate", spend_after_check)
+        with pytest.raises(PoolLedgerCapExceededError, match="daily cap"):
+            _run(pool, tmp_path, use_dbos=use_dbos)
+    assert not wire.requests and pool.kinds() == ["opening", "reserve"]
+    receipt = _run(pool, tmp_path, use_dbos=use_dbos)
+    assert receipt["status"] == "OK" and len(wire.requests) == 1
+    assert pool.kinds() == ["opening", "reserve", "reserve", "settle"]
+
+
 def test_a_dbos_run_makes_one_request_and_records_its_workflow_id(
     funded_google_pool: Any, wire: Wire, tmp_path: Path
 ) -> None:
@@ -929,7 +960,9 @@ def test_a_completed_filing_is_replayed_without_a_request_a_key_or_a_ledger(
     pool.ledger.path.unlink()
     again = _run(pool, tmp_path)
     assert again["deduplicated"] is True
-    assert again["pool_ledger"] == first["pool_ledger"]
+    assert again["original_receipt"]["pool_ledger"] == first["pool_ledger"]
+    assert again["dedup_cost_usd"] == "0"
+    assert "pool_ledger" not in again and "telemetry" not in again
     assert len(wire.requests) == 1
 
 

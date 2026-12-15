@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -15,14 +16,21 @@ import evals.decimal_meter as dm
 import evals.edgar_catalyst_workflow as wf
 import pytest
 from evals.banked_api_pool_ledger import PoolLedger, PoolLedgerCapExceededError, PoolLedgerError
-from evals.genai_meter_receipt import build_genai_meter_observation
+from evals.genai_meter_receipt import build_genai_meter_observation, build_genai_meter_receipt
 from evals.prompt_cache_bank import SecFilingDigest
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
-from scripts.run_promptfoo_live import emit_promptfoo_telemetry, run_promptfoo_suite
+from scripts.run_promptfoo_live import (
+    emit_promptfoo_telemetry,
+    parse_promptfoo_output,
+    run_promptfoo_suite,
+)
 
 from tier0_sota.catalyst_research import recall_catalyst_memory_docs, run_catalyst_dspy_reflection
-from tier0_sota.live.performance import _validate_genai_base_attributes
+from tier0_sota.live.performance import (
+    _validate_genai_base_attributes,
+    validate_genai_meter_receipt,
+)
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 NOW = datetime(2026, 12, 15, 23, 59, tzinfo=UTC)
@@ -120,6 +128,74 @@ def test_astra_unsplit_sdk_writes_are_reserved_and_metered_conservatively() -> N
         )
 
 
+@pytest.mark.parametrize(("batch", "cost"), [(False, "0.024"), (True, "0.012")])
+def test_astra_missing_writes_are_bounded_without_inventing_usage(batch: bool, cost: str) -> None:
+    model = "gpt-6.3-astra"
+    for usage in (
+        {"input_tokens": 1000, "output_tokens": 100},
+        {
+            "prompt_tokens": 1000,
+            "completion_tokens": 100,
+            "prompt_tokens_details": {"cache_write_tokens": None},
+        },
+        wf.extract_usage_for_decimal_meter(
+            SimpleNamespace(input_tokens=1000, output_tokens=100), provider="openai", model=model
+        ),
+        # RunUsage defaults missing provider writes to zero.
+        wf.extract_usage_for_decimal_meter(
+            SimpleNamespace(input_tokens=1000, output_tokens=100, cache_write_tokens=0),
+            provider="openai",
+            model=model,
+        ),
+    ):
+        measured = dm.compute_prompt_cache_telemetry(
+            usage, provider="openai", model=model, cache_ttl="in_memory", is_batch=batch
+        )
+        assert measured.estimated_total_cost_usd == Decimal(cost)
+        assert measured.cache_creation_input_tokens is None
+        assert measured.uncached_input_tokens is None
+    assert dm._assert_projected_spend_within_budget(
+        provider="openai",
+        model=model,
+        estimated_input_tokens=1000,
+        max_output_tokens=100,
+        daily_budget_usd=Decimal(cost),
+        is_batch=batch,
+    ) == Decimal(cost)
+
+
+@pytest.mark.parametrize(("writes", "cost"), [(0, "0.00562"), (900, "0.01102")])
+def test_astra_batch_writes_discounted_once_with_separate_cached_rate(
+    writes: int, cost: str
+) -> None:
+    usage = {
+        "input_tokens": 1000,
+        "output_tokens": 100,
+        "input_tokens_details": {"cached_tokens": 100, "cache_write_tokens": writes},
+    }
+    measured = dm.compute_prompt_cache_telemetry(
+        usage, provider="openai", model="gpt-6.3-astra", cache_ttl="in_memory", is_batch=True
+    )
+    assert measured.estimated_total_cost_usd == Decimal(cost)
+
+
+def test_promptfoo_astra_writes_remain_in_billed_input() -> None:
+    usage = {
+        "prompt": 1000,
+        "completion": 100,
+        "completionDetails": {"cacheCreationInputTokens": 1000},
+    }
+    row = {"success": True, "response": {"tokenUsage": usage}}
+    result = parse_promptfoo_output(
+        {"results": {"results": [row]}},
+        provider="openai",
+        model="gpt-6.3-astra",
+        daily_budget_usd=Decimal("1"),
+    )
+    assert Decimal(result["telemetry"]["estimated_total_cost_usd"]) == Decimal("0.024")
+    assert result["telemetry"]["cache_creation_input_tokens"] == 1000
+
+
 @pytest.mark.parametrize(
     ("model", "cost"), [("gemini-4-carbon", "0.006"), ("gemini-4-hydrogen", "0.00225")]
 )
@@ -129,6 +205,36 @@ def test_bounded_google_generation(model: str, cost: str) -> None:
     ) == Decimal(cost)
     with pytest.raises(ValueError, match="output limit"):
         dm.resolve_google_output_bound_tokens(model, 65_537)
+
+
+@pytest.mark.parametrize("model", ["gemini-4-carbon", "gemini-4-hydrogen"])
+def test_google_unified_context_reserves_space_for_output(model: str) -> None:
+    assert (
+        dm.project_google_worst_case_usd(
+            model=model, input_bound_bytes=1_048_476, max_output_tokens=100
+        )
+        > 0
+    )
+    with pytest.raises(ValueError, match="context"):
+        dm.project_google_worst_case_usd(
+            model=model, input_bound_bytes=1_048_477, max_output_tokens=100
+        )
+
+
+@pytest.mark.parametrize("candidate", ["gemini-embedding-2", " GOOGLE/GEMINI-EMBEDDING-2 "])
+def test_generation_resolvers_refuse_embedding_model(
+    candidate: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tier0_sota.definitions import _resolve_off_hot_path_model
+
+    monkeypatch.setenv(wf.EDGAR_CATALYST_MODEL_ENV, candidate)
+    for explicit in ("", candidate):
+        with pytest.raises(ValueError, match="embedding"):
+            wf.resolve_edgar_catalyst_model(explicit)
+        with pytest.raises(ValueError, match="embedding"):
+            _resolve_off_hot_path_model(
+                explicit=explicit, env_var=wf.EDGAR_CATALYST_MODEL_ENV, provider="google"
+            )
 
 
 def test_embedding_is_input_only_and_cannot_be_admitted_to_generation() -> None:
@@ -180,6 +286,23 @@ def test_pool_daily_breaker_counts_open_and_settled_calls_across_jobs(tmp_path: 
     reserve("promptfoo", "20", NOW + timedelta(minutes=1))
 
 
+def test_daily_cap_is_bounded_by_monthly_cap_including_overrides(tmp_path: Path) -> None:
+    ledger = PoolLedger.from_env(
+        env={
+            "TIER0_DATA_ROOT": str(tmp_path),
+            "TIER0_BANKED_API_POOL_LABEL": "WSL-G01",
+            "TIER0_BANKED_API_POOL_MONTHLY_CAP_USD": "5",
+            "TIER0_BANKED_API_POOL_DAILY_CAP_USD": "25",
+        }
+    )
+    ledger.open(month_to_date_spend_usd=Decimal("0"), reason="test", now=NOW)
+    assert ledger.pool_daily_cap_usd == Decimal("5")
+    assert ledger.summarize(now=NOW)["pool_daily_cap_usd"] == "5"
+    assert ledger.summarize(now=NOW, monthly_cap_usd=Decimal("3"))["pool_daily_cap_usd"] == "3"
+    with pytest.raises(PoolLedgerCapExceededError, match="daily cap"):
+        ledger.check_daily_cap({}, Decimal("5.01"), pool_daily_cap_usd=Decimal("10"))
+
+
 def test_custom_pool_cap_and_invalid_values(funded_google_pool: Any) -> None:
     pool = funded_google_pool
 
@@ -219,9 +342,10 @@ def test_both_jobs_refuse_at_the_shared_limit_before_any_invocation(
         daily_budget_usd=Decimal("20"),
     )
     digest = SecFilingDigest("acc-001", "AMD", "8-K", "2026-09-24", "Results")
-    with pytest.raises(PoolLedgerCapExceededError, match="daily cap"):
+    with pytest.raises(dm.DailyBudgetExceededError, match="daily cap") as edgar:
         wf.run_edgar_catalyst_workflow(digest, config, clock=lambda: pool.now)
-    with pytest.raises(PoolLedgerCapExceededError, match="daily cap"):
+    assert isinstance(edgar.value, PoolLedgerCapExceededError)
+    with pytest.raises(dm.DailyBudgetExceededError, match="daily cap") as promptfoo:
         run_promptfoo_suite(
             daily_budget_usd=Decimal("20"),
             offline=False,
@@ -232,6 +356,7 @@ def test_both_jobs_refuse_at_the_shared_limit_before_any_invocation(
             promptfoo_bin=str(fake_promptfoo.bin_path),
             clock=lambda: pool.now,
         )
+    assert isinstance(promptfoo.value, PoolLedgerCapExceededError)
     assert fake_promptfoo.invocations() == []
     assert pool.kinds() == ["opening", "reserve"]
 
@@ -255,17 +380,58 @@ def test_filing_identity_survives_model_rotation_and_legacy_run_suffix(tmp_path:
     config = wf.WorkflowRunConfig(
         daily_budget_usd=Decimal("1"), provider="google", model="gemini-4-neon", state_dir=tmp_path
     )
+    assert register.reserve(wf._legacy_invocation_digest(digest, config), {})
+    assert register.find_legacy(digest, config) is None
+    # The stable key still protects an active submission.
+    assert register.reserve(key, {"filing_id": digest.filing_id, "run_id": "active"})
     with pytest.raises(RuntimeError, match="reservation already active"):
         wf.run_edgar_catalyst_workflow(digest, config)
 
 
-def test_dbos_two_run_ids_one_funded_submission(
-    funded_google_pool: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_legacy_scan_skips_malformed_ids_and_reuses_completed_brief(tmp_path: Path) -> None:
+    digest = SecFilingDigest("acc-001", "AMD", "8-K", "2026-09-24", "Results")
+    config = wf.WorkflowRunConfig(daily_budget_usd=Decimal("1"), state_dir=tmp_path)
+    register = wf.IdempotencyRegister(tmp_path / "idempotency_register.sqlite")
+    receipt = {
+        "status": "OK",
+        "brief": {"accession": "acc-001-run-a12345678900"},
+        "advisory_only": True,
+        "order_eligible": False,
+        "telemetry": {"estimated_total_cost_usd": "0.1"},
+    }
+    assert register.reserve("legacy", {})
+    register.mark_completed("legacy", receipt)
+    for i, old_id in enumerate((None, "  ", 123, "-run-123456789abc")):
+        assert register.reserve(str(i), {})
+        register.mark_completed(str(i), {"status": "OK", "filing_id": old_id, "brief": None})
+    replay = wf.run_edgar_catalyst_workflow(digest, config)
+    assert replay["original_receipt"] == receipt
+    assert replay["deduplicated"] is True and replay["dedup_cost_usd"] == "0"
+    assert "telemetry" not in replay
+
+
+def test_workflow_rejects_non_digest_before_state_creation(tmp_path: Path) -> None:
+    config = wf.WorkflowRunConfig(daily_budget_usd=Decimal("1"), state_dir=tmp_path)
+    invalid: Any = SimpleNamespace(filing_id="acc-001")
+    with pytest.raises(TypeError, match="SecFilingDigest"):
+        wf.run_edgar_catalyst_workflow(invalid, config)
+    assert not list(tmp_path.iterdir())
+
+
+def test_edgar_timer_two_run_ids_one_funded_submission(
+    funded_google_pool: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     pytest.importorskip("dbos")
     httpx2 = pytest.importorskip("httpx2")
-    from tests.test_item827_edgar_google_sdk import Wire, _config, _digest
+    from tests.test_item827_edgar_google_sdk import Wire
+    from tests.test_item827_google_meter_and_jobs import (
+        _EDGAR_SERVICE,
+        _job_env,
+        _unit,
+        _unit_inline_python,
+    )
 
+    _job_env(monkeypatch)
     wire = Wire()
     monkeypatch.setattr(
         httpx2,
@@ -274,17 +440,35 @@ def test_dbos_two_run_ids_one_funded_submission(
     )
     exporter = InMemorySpanExporter()
     pool = funded_google_pool
-    config = _config(tmp_path, run_id="schedule-1")
-    first = wf.run_edgar_catalyst_workflow(
-        _digest(), config, span_exporter=exporter, clock=lambda: pool.now
-    )
-    assert first["status"] == "OK" and not first["deduplicated"]
-    replay = wf.run_edgar_catalyst_workflow(
-        _digest(), replace(config, run_id="schedule-2"), clock=lambda: pool.now
-    )
-    assert replay["deduplicated"] and replay["request_count"] == 0
-    assert replay["run_id"] == "schedule-2" and first["run_id"] == "schedule-1"
-    assert replay["filing_id"] == first["filing_id"] == _digest().filing_id
+    run = wf.run_edgar_catalyst_workflow
+
+    def offline_run(
+        digest: SecFilingDigest, config: wf.WorkflowRunConfig, *, use_dbos: bool
+    ) -> dict[str, Any]:
+        assert use_dbos
+        return run(
+            digest,
+            replace(config, emit_live_telemetry=False),
+            span_exporter=exporter,
+            clock=lambda: pool.now,
+        )
+
+    monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", offline_run)
+    code = compile(_unit_inline_python(_unit(_EDGAR_SERVICE)), _EDGAR_SERVICE, "exec")
+    path = pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    exec(code, {})  # noqa: S102
+    first = json.loads(path.read_text())["workflow_receipt"]
+    assert first["status"] == "OK" and first["deduplicated"] is False
+    ledger = pool.ledger.path.read_bytes()
+    exec(code, {})  # noqa: S102
+    replay = json.loads(path.read_text())["workflow_receipt"]
+    assert replay["status"] == "OK" and replay["deduplicated"] is True
+    assert replay["request_count"] == 0 and replay["dedup_cost_usd"] == "0"
+    assert replay["run_id"] != first["run_id"] == replay["original_run_id"]
+    assert replay["filing_id"] == first["filing_id"]
+    assert replay["original_receipt"] == first
+    assert "telemetry" not in replay and "pool_ledger" not in replay
+    assert pool.ledger.path.read_bytes() == ledger
     assert (
         replay["dbos_workflow_id"]
         == first["dbos_workflow_id"]
@@ -295,6 +479,49 @@ def test_dbos_two_run_ids_one_funded_submission(
     (span,) = exporter.get_finished_spans()
     attrs = dict(span.attributes or {})
     assert attrs["gen_ai.provider.name"] == attrs["gen_ai.system"] == "gcp.gemini"
+
+
+@pytest.mark.parametrize(
+    ("provider", "model", "ttl", "otel_provider"),
+    [
+        ("google", "gemini-4-carbon", "implicit", "gcp.gemini"),
+        ("google", "gemini-4-hydrogen", "implicit", "gcp.gemini"),
+        ("google", "gemini-embedding-2", "implicit", "gcp.gemini"),
+        ("openai", "gpt-6.3-astra", "in_memory", "openai"),
+        ("anthropic", "claude-fable-5-2", "5m", "anthropic"),
+    ],
+)
+def test_meter_receipt_round_trip_preserves_provider_and_model(
+    provider: dm.GenAiProvider, model: str, ttl: Any, otel_provider: str
+) -> None:
+    embedding = model == "gemini-embedding-2"
+    usage: dict[str, Any] = {"input_tokens": 100, "output_tokens": 0 if embedding else 25}
+    if provider == "openai":
+        usage["input_tokens_details"] = {"cached_tokens": 10, "cache_write_tokens": 20}
+    telemetry = dm.compute_prompt_cache_telemetry(
+        usage, provider=provider, model=model, cache_ttl=ttl
+    )
+    obs = build_genai_meter_observation(
+        telemetry,
+        workload="sec_catalyst",
+        observation_id="call-1",
+        observed_at_utc=NOW,
+        operation_name="embeddings" if embedding else "chat",
+    )
+    assert dm.resolve_otel_genai_provider_name(provider) == otel_provider
+    assert obs["provider"] == obs["token_telemetry"]["provider"] == provider
+    receipt = build_genai_meter_receipt([obs], source_generated_at_utc=NOW, published_at_utc=NOW)
+    validated = validate_genai_meter_receipt(json.loads(json.dumps(receipt)), now_utc=NOW)
+    assert validated["status"] == "valid", validated["reason"]
+    ((attrs, record),) = validated["observations"]
+    assert record == obs
+    assert attrs == _validate_genai_base_attributes(obs) == obs["attributes"]
+    assert attrs["gen_ai.provider.name"] == attrs["gen_ai.system"] == otel_provider
+    assert attrs["gen_ai.request.model"] == model
+    wrong = "anthropic" if provider != "anthropic" else "gcp.gemini"
+    for key in ("gen_ai.provider.name", "gen_ai.system"):
+        with pytest.raises(ValueError, match="provider mismatch"):
+            _validate_genai_base_attributes({**obs, "attributes": {**attrs, key: wrong}})
 
 
 def test_receipt_and_promptfoo_emit_both_provider_attributes() -> None:

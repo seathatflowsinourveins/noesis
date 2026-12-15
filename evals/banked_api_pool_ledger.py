@@ -40,7 +40,12 @@ from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
-from evals.decimal_meter import DEFAULT_POOL_LABEL, POOL_LABEL_ENV, resolve_pool_label
+from evals.decimal_meter import (
+    DEFAULT_POOL_LABEL,
+    POOL_LABEL_ENV,
+    DailyBudgetExceededError,
+    resolve_pool_label,
+)
 
 try:  # POSIX advisory lock. Without it two writers cannot be serialised, so every use refuses.
     import fcntl as _fcntl
@@ -85,7 +90,7 @@ class PoolLedgerError(RuntimeError):
     """The ledger cannot vouch for the pool, so the paid call is refused."""
 
 
-class PoolLedgerCapExceededError(PoolLedgerError):
+class PoolLedgerCapExceededError(PoolLedgerError, DailyBudgetExceededError):
     """The reserve would exceed the pool's monthly or daily cap or a job's daily budget."""
 
 
@@ -169,9 +174,12 @@ def resolve_pool_monthly_cap_usd(
 
 
 def resolve_pool_daily_cap_usd(
-    env: Mapping[str, str] | None = None, override: Decimal | None = None
+    env: Mapping[str, str] | None = None,
+    override: Decimal | None = None,
+    *,
+    monthly_cap_usd: Decimal | None = None,
 ) -> Decimal:
-    """Shared by every job in a pool. An explicitly invalid cap always refuses."""
+    """Clamp the shared daily allowance to the pool month after validating both caps."""
     source = os.environ if env is None else env
     if override is not None:
         cap = _require_amount(override, what="pool_daily_cap_usd")
@@ -181,7 +189,7 @@ def resolve_pool_daily_cap_usd(
         cap = BANKED_API_POOL_DAILY_CAP_USD
     if cap <= 0:
         raise PoolLedgerError("pool_daily_cap_usd must be a finite positive Decimal")
-    return cap
+    return min(cap, resolve_pool_monthly_cap_usd(env=env, override=monthly_cap_usd))
 
 
 def compute_pool_rotation_telemetry(
@@ -500,7 +508,9 @@ class PoolLedger:
         label = resolve_pool_ledger_label(env=env)
         folder = resolve_pool_ledger_dir(env=env)
         resolved_cap = resolve_pool_monthly_cap_usd(env=env, override=monthly_cap_usd)
-        daily_cap = resolve_pool_daily_cap_usd(env=env, override=pool_daily_cap_usd)
+        daily_cap = resolve_pool_daily_cap_usd(
+            env=env, override=pool_daily_cap_usd, monthly_cap_usd=resolved_cap
+        )
         pinned_cap = resolved_cap if (monthly_cap_usd is not None or env is not None) else None
         return cls(
             path=folder / pool_ledger_filename(label),
@@ -516,11 +526,15 @@ class PoolLedger:
         amount: Decimal,
         *,
         pool_daily_cap_usd: Decimal | None = None,
+        monthly_cap_usd: Decimal | None = None,
     ) -> None:
         """Preflight a suite or call. The locked reserve repeats this with fresh totals."""
-        cap = resolve_pool_daily_cap_usd(override=self.pool_daily_cap_usd)
+        month = self.monthly_cap_usd if monthly_cap_usd is None else monthly_cap_usd
+        cap = resolve_pool_daily_cap_usd(override=self.pool_daily_cap_usd, monthly_cap_usd=month)
         if pool_daily_cap_usd is not None:
-            cap = min(cap, resolve_pool_daily_cap_usd(override=pool_daily_cap_usd))
+            cap = min(
+                cap, resolve_pool_daily_cap_usd(override=pool_daily_cap_usd, monthly_cap_usd=month)
+            )
         projected = sum(totals.values(), Decimal("0")) + amount
         if projected > cap:
             raise PoolLedgerCapExceededError(
@@ -693,7 +707,9 @@ class PoolLedger:
                     f"pool {self.pool}: job {job_name} would reach USD {day_after} today, past "
                     f"its daily budget of USD {day_budget}; the call is refused"
                 )
-            self.check_daily_cap(totals, amount, pool_daily_cap_usd=pool_daily_cap_usd)
+            self.check_daily_cap(
+                totals, amount, pool_daily_cap_usd=pool_daily_cap_usd, monthly_cap_usd=cap
+            )
             line = self._line(
                 _KIND_RESERVE,
                 amount=amount,
@@ -845,7 +861,9 @@ class PoolLedger:
             **rotation,
             "job_day_totals_usd": {job: str(totals[job]) for job in sorted(totals)},
             "pool_day_total_usd": str(sum(totals.values(), Decimal("0"))),
-            "pool_daily_cap_usd": str(resolve_pool_daily_cap_usd(override=self.pool_daily_cap_usd)),
+            "pool_daily_cap_usd": str(
+                resolve_pool_daily_cap_usd(override=self.pool_daily_cap_usd, monthly_cap_usd=cap)
+            ),
             "line_count": len(state.entries),
             "unsettled_reserve_count": len(unsettled),
             "unsettled_reserve_usd": str(sum((e.amount_usd for e in unsettled), Decimal("0"))),

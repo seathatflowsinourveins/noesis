@@ -7,8 +7,8 @@ Strictly off the synchronous NautilusTrader v2 / Decimal risk execution hot path
   `max_recovery_attempts=0`, so an interrupted workflow is never run a second time.
 - The default provider is Google (the Gemini Developer API through Pydantic AI's native Google
   model). A funded Google run reserves its worst case in the monthly pool ledger
-  (`evals.banked_api_pool_ledger`) before the one request it may send, and settles it in the
-  same step: at the cost the provider's usage gives, or at the reserved worst case when the
+  (`evals.banked_api_pool_ledger`) before durable dispatch and settles it in the submission
+  step at the cost the provider's usage gives, or at the reserved worst case when the
   usage is unknown, the request failed, or the response names another model or service tier.
   One request means one: a 402 or 429 is not retried at any layer, and the HTTP client refuses
   a second request, which is what stops the Google SDK from continuing a response.
@@ -39,7 +39,7 @@ import uuid
 import warnings
 from collections.abc import Callable, Mapping
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, is_dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -64,12 +64,14 @@ from evals.banked_api_pool_ledger import (
     USAGE_SOURCE_WORST_CASE,
     PoolLedger,
     PoolLedgerCapExceededError,
+    Reservation,
     UsageSource,
     compute_pool_rotation_telemetry,
     resolve_pool_ledger_dir,
     resolve_pool_monthly_cap_usd,
 )
 from evals.decimal_meter import (
+    _GOOGLE_EMBEDDING_MODEL,
     GOOGLE_IMPLICIT_CACHE,
     OPENAI_ASTRA_MODEL,
     TELEMETRY_FAILED_STATUS,
@@ -94,6 +96,7 @@ from evals.decimal_meter import (
     resolve_google_output_bound_tokens,
 )
 from evals.genai_meter_receipt import (
+    GOOGLE_METER_RECEIPT_SKIPPED_REASON,
     genai_otel_attributes,
     publish_genai_meter_observation,
     resolve_genai_meter_receipt_dir,
@@ -133,9 +136,6 @@ DEFAULT_GOOGLE_API_BASE: str = "https://generativelanguage.googleapis.com"
 # the generation settings and the role markers. The HTTP client refuses a body above the bound
 # the reserve was priced on, so this allowance can only cost a refusal, never an unpriced token.
 GOOGLE_REQUEST_ENVELOPE_BYTES: int = 1024
-# Why Google observations are not written to genai_otel_meter_receipt.v1.json: its consumer,
-# `tier0_sota.live.performance`, rejects a receipt that holds a provider it does not know.
-GOOGLE_METER_RECEIPT_SKIPPED_REASON: str = "google_provider_not_accepted_by_live_meter_receipt"
 STOPPED_STATUS_PREFIX: str = "STOPPED_"
 
 
@@ -176,7 +176,9 @@ def resolve_live_mlflow_tracking_uri(uri: str | None = None) -> str:
 
 def _stable_filing_id(filing_id: str) -> str:
     """Remove only the 12-hex nonce previously appended by the weekday service."""
-    stable = re.sub(r"-run-[0-9a-f]{12}$", "", filing_id.strip())
+    if not isinstance(filing_id, str):
+        raise ValueError("A stable filing_id is required")
+    stable = re.sub(r"-run-[0-9a-f]{12}$", "", filing_id.strip()).strip()
     if not stable:
         raise ValueError("A stable filing_id is required")
     return stable
@@ -254,27 +256,41 @@ class IdempotencyRegister:
     def find_legacy(
         self, digest: SecFilingDigest, config: WorkflowRunConfig
     ) -> dict[str, Any] | None:
-        """Check prior reservations and completed receipts written before stable keys."""
+        """Reuse only completed v1 calls. An abandoned v1 key cannot lock a v2 filing."""
         previous = self.get(_legacy_invocation_digest(digest, config))
-        if previous is not None:
+        if previous is not None and previous["status"] == "COMPLETED":
             return previous
-        # Old scheduled keys included a random suffix. The register kept that id in
-        # reservation metadata and the accession in completed briefs.
+        # Old scheduled keys included a random suffix. Some receipts kept only the brief.
         with sqlite3.connect(self.db_path) as conn:
             rows = conn.execute(
                 "SELECT status, receipt_json FROM edgar_catalyst_idempotency "
-                "WHERE json_extract(receipt_json, '$.run_id') IS NULL "
+                "WHERE status = 'COMPLETED' AND json_extract(receipt_json, '$.run_id') IS NULL "
                 "ORDER BY updated_at_utc DESC"
             )
             for status, raw in rows:
                 receipt = json.loads(raw)
-                old_id = receipt.get("filing_id") or receipt.get("brief", {}).get("accession")
-                if old_id and _stable_filing_id(old_id) == digest.filing_id:
+                brief = receipt.get("brief")
+                old_id = receipt.get("filing_id")
+                if old_id is None and isinstance(brief, Mapping):
+                    old_id = brief.get("accession")
+                if not isinstance(old_id, str) or not old_id.strip():
+                    continue
+                try:
+                    stable_id = _stable_filing_id(old_id)
+                except ValueError:
+                    continue
+                if stable_id == digest.filing_id:
                     return {"status": status, "receipt": receipt}
         return None
 
-    def reserve(self, digest_sha256: str, metadata: Mapping[str, Any]) -> bool:
-        """Atomically reserve digest; return False if already reserved or completed."""
+    def reserve(
+        self,
+        digest_sha256: str,
+        metadata: Mapping[str, Any],
+        *,
+        before_commit: Callable[[], None] | None = None,
+    ) -> bool:
+        """Only the winning insert can reserve funds. A refusal rolls back this insert."""
         now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
         with sqlite3.connect(self.db_path) as conn:
             cur = conn.execute(
@@ -285,8 +301,11 @@ class IdempotencyRegister:
                 """,
                 (digest_sha256, canonical_serialize(dict(metadata)), now),
             )
-            conn.commit()
-            return cur.rowcount == 1
+            if cur.rowcount != 1:
+                return False
+            if before_commit is not None:
+                before_commit()
+            return True
 
     def mark_completed(self, digest_sha256: str, receipt: Mapping[str, Any]) -> None:
         now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
@@ -339,6 +358,8 @@ def resolve_edgar_catalyst_model(
     """Resolve explicit/env-configured EDGAR model; falls back to legacy provider default."""
     source = os.environ if env is None else env
     candidate = explicit.strip() or source.get(EDGAR_CATALYST_MODEL_ENV, "").strip()
+    if _normalize_model_id(candidate) == _GOOGLE_EMBEDDING_MODEL:
+        raise ValueError("An embedding model cannot be used for generation")
     if candidate:
         return candidate
     return DEFAULT_GOOGLE_MODEL_ID if provider == "google" else DEFAULT_MODEL_ID
@@ -526,8 +547,8 @@ def _funded_run_gate(
     It runs after the exits that make no call (a duplicate filing, a run already active).
     Google: the key rules, a full validation of the pool ledger, the daily budget against the
     job's ledger total for the current UTC day, and the monthly cap. The reserve itself is taken
-    in the submit step. Anthropic and OpenAI: pool headroom must be configured, as the Promptfoo
-    run already requires. Returns the config with `prior_daily_spend_usd` taken from the ledger.
+    immediately before dispatch. Anthropic and OpenAI require configured pool headroom.
+    Returns the config with `prior_daily_spend_usd` taken from the ledger.
     """
     resolve_banked_api_transport(
         mode=config.transport,
@@ -820,7 +841,7 @@ def extract_usage_for_decimal_meter(
     in_tok = int(raw_in)
     out_tok = int(raw_out)
     cache_read = int(getattr(usage_obj, "cache_read_tokens", 0) or 0)
-    cache_write = int(getattr(usage_obj, "cache_write_tokens", 0) or 0)
+    cache_write = getattr(usage_obj, "cache_write_tokens", None)
 
     if provider == "google":
         if in_tok <= 0 or out_tok <= 0 or cache_read < 0 or cache_read > in_tok:
@@ -832,6 +853,7 @@ def extract_usage_for_decimal_meter(
         }
 
     if provider == "anthropic":
+        cache_write = int(cache_write or 0)
         uncached_in = max(0, in_tok - cache_read - cache_write)
         usage_dict: dict[str, Any] = {
             "input_tokens": uncached_in,
@@ -860,7 +882,9 @@ def extract_usage_for_decimal_meter(
         return usage_dict
 
     token_details = {"cached_tokens": cache_read}
-    if model is not None and _normalize_model_id(model) == OPENAI_ASTRA_MODEL:
+    # RunUsage defaults absent write counts to zero. Only a positive count is
+    # evidence of a measured aggregate here. Raw wire zeroes remain exact in the meter.
+    if model is not None and _normalize_model_id(model) == OPENAI_ASTRA_MODEL and cache_write:
         token_details["cache_write_tokens"] = cache_write
     return {
         "input_tokens": in_tok,
@@ -1141,6 +1165,7 @@ class _WorkflowRuntimeContext:
     mlflow_logger: Callable[[dict[str, Any]], tuple[str, str]] | None
     use_dbos: bool
     clock: Callable[[], datetime] | None = None
+    google_funding: tuple[PoolLedger, Reservation] | None = None
 
 
 def _utc_now() -> datetime:
@@ -1151,8 +1176,20 @@ _ACTIVE_WORKFLOW_CONTEXTS: dict[str, _WorkflowRuntimeContext] = {}
 _DBOS_REGISTERED_WORKFLOW: Callable[[str], dict[str, Any]] | None = None
 
 
-def _run_preflight_step_impl(run_token: str) -> dict[str, Any]:
-    ctx = _ACTIVE_WORKFLOW_CONTEXTS[run_token]
+def _reserve_filing(ctx: _WorkflowRuntimeContext) -> None:
+    def reserve_google_budget() -> None:
+        ledger = PoolLedger.from_env()
+        reservation = ledger.reserve(
+            job=POOL_LEDGER_JOB,
+            provider="google",
+            model=ctx.config.model,
+            worst_case_usd=Decimal(str(ctx.preflight["projected_worst_case_usd"])),
+            now=(ctx.clock or _utc_now)(),
+            job_daily_budget_usd=ctx.config.daily_budget_usd,
+        )
+        ctx.google_funding = ledger, reservation
+
+    funded_google = ctx.config.provider == "google" and ctx.model_override is None
     if not ctx.register.reserve(
         ctx.idem_digest,
         {
@@ -1161,8 +1198,15 @@ def _run_preflight_step_impl(run_token: str) -> dict[str, Any]:
             "provider": ctx.config.provider,
             "model": ctx.config.model,
         },
+        before_commit=reserve_google_budget if funded_google else None,
     ):
         raise RuntimeError(f"Concurrent idempotency collision for {ctx.idem_digest}")
+
+
+def _run_preflight_step_impl(run_token: str) -> dict[str, Any]:
+    ctx = _ACTIVE_WORKFLOW_CONTEXTS[run_token]
+    if ctx.google_funding is None:
+        _reserve_filing(ctx)
     return ctx.preflight
 
 
@@ -1320,21 +1364,12 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
             "pool_ledger": None,
         }
 
-    # A funded call. Reserve, call and settle all happen in this one step: a recovered workflow
-    # never replays a reserve without its call, and the settle is written before anything after
-    # the call (the daily budget check, telemetry, the receipt) can raise.
+    # The winning filing reservation owns this budget. Settle in the paid step
+    # before any telemetry, budget reporting or receipt handling can fail.
+    if ctx.google_funding is None:
+        raise RuntimeError("Missing funded Google reservation")
+    ledger, reservation = ctx.google_funding
     clock = ctx.clock or _utc_now
-    monthly_cap_usd = resolve_pool_monthly_cap_usd()
-    ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap_usd)
-    reservation = ledger.reserve(
-        job=POOL_LEDGER_JOB,
-        provider="google",
-        model=ctx.config.model,
-        worst_case_usd=Decimal(str(pf["projected_worst_case_usd"])),
-        now=clock(),
-        monthly_cap_usd=monthly_cap_usd,
-        job_daily_budget_usd=ctx.config.daily_budget_usd,
-    )
     settle_usd: Decimal = reservation.amount_usd
     settle_source: UsageSource = USAGE_SOURCE_WORST_CASE
     stop_flags: list[str] = []
@@ -1418,8 +1453,6 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
     # meter receipt goes first: the performance tick reads it. It is written for a live run or
     # when a directory is named explicitly, never for an offline run that names none.
     if ctx.config.provider == "google":
-        # Not published: the consumer of genai_otel_meter_receipt.v1.json rejects a receipt
-        # that holds a provider it does not know. The skip is stated, not left as an absence.
         meter_receipt: dict[str, Any] = {
             "written": False,
             "status": "skipped",
@@ -1542,6 +1575,8 @@ def run_edgar_catalyst_workflow(
     """
     # Fail-closed validation BEFORE opening DBOS or touching any state.
     resolve_live_mlflow_tracking_uri(config.mlflow_tracking_uri)
+    if not isinstance(digest, SecFilingDigest) or not is_dataclass(digest):
+        raise TypeError("Expected a SecFilingDigest dataclass instance")
     digest = replace(digest, filing_id=_stable_filing_id(digest.filing_id))
     if config.run_id is None:
         config = replace(config, run_id=uuid.uuid4().hex)
@@ -1567,13 +1602,25 @@ def run_edgar_catalyst_workflow(
         existing = register.get(idem_digest) or register.find_legacy(digest, config)
         if existing is not None:
             if existing["status"] in {"COMPLETED", "METER_FAILED"}:
-                cached = dict(existing["receipt"])
-                cached["deduplicated"] = True
-                cached["original_run_id"] = cached.get("run_id")
-                cached["run_id"] = config.run_id
-                cached["filing_id"] = digest.filing_id
-                cached["request_count"] = 0
-                return cached
+                # Only the original call owns its usage, ledger settlement and trace.
+                original = existing["receipt"]
+                return {
+                    "schema_version": original.get("schema_version"),
+                    "status": original["status"],
+                    "deduplicated": True,
+                    "original_run_id": original.get("run_id"),
+                    "run_id": config.run_id,
+                    "filing_id": digest.filing_id,
+                    "idempotency_digest_sha256": idem_digest,
+                    "dbos_workflow_id": original.get("dbos_workflow_id"),
+                    "advisory_only": original.get("advisory_only"),
+                    "order_eligible": original.get("order_eligible"),
+                    "brief": original.get("brief"),
+                    "stop_flags": original.get("stop_flags", []),
+                    "request_count": 0,
+                    "dedup_cost_usd": "0",
+                    "original_receipt": original,
+                }
             raise RuntimeError(
                 f"Idempotency reservation already active for {idem_digest}; "
                 "reconcile provider history before retrying (zero double-submit policy)"
@@ -1617,6 +1664,10 @@ def run_edgar_catalyst_workflow(
             dbos_cls(config=dbos_cfg)
             dbos_cls.launch()
             try:
+                # DBOS persists failures under the stable workflow id. A cap refusal
+                # must happen before dispatch so a later timer can still process it.
+                if funded and config.provider == "google":
+                    _reserve_filing(_ACTIVE_WORKFLOW_CONTEXTS[run_token])
                 with set_wf_id(idem_digest):
                     return dbos_wf(run_token)
             finally:

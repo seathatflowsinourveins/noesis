@@ -574,7 +574,7 @@ def test_edgar_gate_passes_on_the_fixture_and_takes_the_day_total_from_the_ledge
         "soft_alert_threshold_usd": "20.00",
         "soft_alert_triggered": False,
     }
-    # The gate reads; the reserve is taken in the submit step.
+    # The gate only reads. The filing reservation takes the budget before dispatch.
     assert pool.kinds() == ["opening", "reserve"]
 
 
@@ -1200,6 +1200,15 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
 
     def fake_workflow(digest: Any, config: Any, *, use_dbos: bool = True) -> dict[str, Any]:
         captured.append((digest, config, use_dbos))
+        if len(captured) == 2:
+            return {
+                "status": "OK",
+                "deduplicated": True,
+                "advisory_only": True,
+                "order_eligible": False,
+                "request_count": 0,
+                "dedup_cost_usd": "0",
+            }
         # The real preflight and gate: the unit's digest and config are ones they accept.
         preflight = wf._preflight_validate(digest, config)
         wf._funded_run_gate(config, preflight, api_key=None, now=pool.now)
@@ -1217,7 +1226,8 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
     capsys.readouterr()
     exec(compile(code, _EDGAR_SERVICE, "exec"), {})  # noqa: S102
     printed = json.loads(capsys.readouterr().out)
-    assert printed["status"] == "OK"
+    assert printed["status"] == "OK" and printed["deduplicated"] is False
+    assert printed["pool_ledger"] == {"settled_usd": "0.000645"}
     digest, config, use_dbos = captured[0]
     assert use_dbos is True
     assert (config.provider, config.model) == ("google", MODEL)
@@ -1239,10 +1249,12 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
     assert receipt["pool_ledger_at_start"]["pool"] == pool.label
     assert receipt["run_id"] == captured[1][1].run_id
     assert receipt["filing_id"] == digest.filing_id
-    assert receipt["workflow_receipt"]["pool_ledger"] == {"settled_usd": "0.000645"}
+    assert receipt["workflow_receipt"]["deduplicated"] is True
+    assert receipt["workflow_receipt"]["request_count"] == 0
+    assert receipt["workflow_receipt"]["dedup_cost_usd"] == "0"
 
 
-def test_edgar_unit_inline_code_exits_non_zero_on_a_stopped_or_replayed_run(
+def test_edgar_unit_inline_code_exits_non_zero_on_a_stopped_or_invalid_run(
     funded_google_pool: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _job_env(monkeypatch)
@@ -1251,7 +1263,9 @@ def test_edgar_unit_inline_code_exits_non_zero_on_a_stopped_or_replayed_run(
     for broken in (
         {**ok, "status": "STOPPED_SERVICE_TIER_NOT_STANDARD"},
         {**ok, "status": "TELEMETRY_FAILED"},
-        {**ok, "deduplicated": True},
+        {**ok, "deduplicated": True, "status": "METER_FAILED"},
+        {**ok, "deduplicated": None},
+        {**ok, "deduplicated": 1},
         {**ok, "order_eligible": True},
     ):
         monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", lambda *_a, _r=broken, **_k: _r)

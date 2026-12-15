@@ -70,6 +70,7 @@ from evals.banked_api_pool_ledger import (  # noqa: E402
 from evals.decimal_meter import (  # noqa: E402
     GOOGLE_API_KEY_ENV,
     GOOGLE_IMPLICIT_CACHE,
+    OPENAI_ASTRA_MODEL,
     TELEMETRY_FAILED_STATUS,
     BankedPoolBalance,
     DailyBudgetExceededError,
@@ -94,6 +95,7 @@ from evals.decimal_meter import (  # noqa: E402
     resolve_model_pricing,
 )
 from evals.genai_meter_receipt import (  # noqa: E402
+    GOOGLE_METER_RECEIPT_SKIPPED_REASON,
     genai_otel_attributes,
     publish_genai_meter_observations,
     resolve_genai_meter_receipt_dir,
@@ -139,7 +141,6 @@ POOL_LEDGER_JOB: str = "promptfoo_regression"
 # its reserve is settled at the worst case. The unit's start timeout covers 40 of these.
 DEFAULT_CASE_TIMEOUT_SECONDS: float = 120.0
 PROMPTFOO_VERSION_PROBE_TIMEOUT_SECONDS: float = 60.0
-GOOGLE_METER_RECEIPT_SKIPPED_REASON: str = "google_provider_not_accepted_by_live_meter_receipt"
 STOPPED_STATUS_PREFIX: str = "STOPPED_"
 # Everything promptfoo is given besides PATH, HOME and one provider key. No retry flag
 # (PROMPTFOO_RETRY_5XX) is among them, and the dotenv names point the bundle's `.env` loader at
@@ -421,9 +422,12 @@ def _case_usage_map(
             "cache_creation_input_tokens": cache_creation,
         }
     return {
-        "prompt_tokens": uncached_input + cache_read,
+        "prompt_tokens": uncached_input + cache_read + cache_creation,
         "completion_tokens": output,
-        "prompt_tokens_details": {"cached_tokens": cache_read},
+        "prompt_tokens_details": {
+            "cached_tokens": cache_read,
+            **({"cache_write_tokens": cache_creation} if cache_creation else {}),
+        },
     }
 
 
@@ -625,13 +629,21 @@ def _parse_promptfoo_output_with_cases(
         total_input = input_tokens + cache_read_tokens + cache_creation_tokens
         ratio = Decimal(cache_read_tokens) / total_input if total_input else Decimal("0")
         effective = input_cost / full_cost if full_cost else Decimal("0")
+        astra = provider == "openai" and _normalize_model_id(model) == OPENAI_ASTRA_MODEL
+        known_writes = provider == "anthropic" or (
+            astra
+            and all(
+                case and "cache_write_tokens" in case["prompt_tokens_details"]
+                for case in case_usages
+            )
+        )
         telemetry = replace(
             telemetry,
-            uncached_input_tokens=input_tokens,
+            uncached_input_tokens=input_tokens if not astra or known_writes else None,
             output_tokens=output_tokens,
             cache_read_input_tokens=cache_read_tokens,
             total_input_tokens=total_input,
-            cache_creation_input_tokens=cache_creation_tokens if provider == "anthropic" else None,
+            cache_creation_input_tokens=cache_creation_tokens if known_writes else None,
             cache_creation_5m_input_tokens=cache_creation_tokens
             if provider == "anthropic"
             else None,
@@ -1464,7 +1476,7 @@ def _run_google_paid_suite(
                 monthly_cap_usd=monthly_cap_usd,
                 job_daily_budget_usd=resolved_budget,
             )
-        except PoolLedgerError as exc:
+        except (PoolLedgerError, DailyBudgetExceededError) as exc:
             stop = {
                 "status": f"{STOPPED_STATUS_PREFIX}POOL_LEDGER_REFUSED",
                 "case_index": index,
@@ -1616,8 +1628,6 @@ def _run_google_paid_suite(
             ),
         },
         "cases": case_records,
-        # Not published: the consumer of genai_otel_meter_receipt.v1.json rejects a receipt that
-        # holds a provider it does not know. The skip is stated, not left as an absence.
         "genai_meter_receipt": {
             "written": False,
             "status": "skipped",
