@@ -7466,13 +7466,63 @@ def test_item1041_seven_display_conditions_pine_readback_and_import_hint_section
             watchlist_payload={"watchlists": {}},
             pine_shas={},
             write=True,
+            require_complete_pine_pack=True,
         )
 
     monkeypatch.setattr(tickets_mod, "_REPO_PINE_DIR", tmp_path / "no_pine_dir")
     monkeypatch.delenv("TIER0_REPO_ROOT", raising=False)
     monkeypatch.chdir(tmp_path)
-    mcp_unknown = tickets_mod._detect_local_mcp_parity({})
-    assert mcp_unknown["pinescript_mcp"]["status"] == "UNKNOWN"
-    assert mcp_unknown["pinescript_mcp"]["valid_functions"] is None
-    assert mcp_unknown["nautilus_engine"]["status"] == "UNKNOWN"
-    assert mcp_unknown["nautilus_engine"]["tools_count"] is None
+    mcp_unverified = tickets_mod._detect_local_mcp_parity({})
+    assert mcp_unverified["pinescript_mcp"]["status"] == "UNVERIFIED"
+    assert mcp_unverified["pinescript_mcp"]["valid_functions"] == 0
+    assert mcp_unverified["nautilus_engine"]["status"] == "UNAVAILABLE"
+    assert mcp_unverified["nautilus_engine"]["tools_count"] == 0
+
+
+def test_detect_local_mcp_parity_no_unmeasured_verified_pass_d2a02(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """D2A-02 (ADR-0048 D3 #1): _detect_local_mcp_parity never emits unmeasured VERIFIED_PASS."""
+    from tier0_sota.tv import tickets as tv_tickets
+
+    # 1. Empty receipts never fabricate VERIFIED_PASS or default 48/12 verified counts.
+    unmeasured = tv_tickets._detect_local_mcp_parity({})
+    assert unmeasured["pinescript_mcp"]["status"] == "UNVERIFIED"
+    assert unmeasured["pinescript_mcp"]["valid_functions"] == 0
+    assert unmeasured["pinescript_mcp"]["total_functions"] == 0
+    assert unmeasured["nautilus_engine"]["tools_count"] == 12
+    assert unmeasured["nautilus_engine"]["tools_verified"] == 0
+    assert unmeasured["nautilus_engine"]["status"] == "UNVERIFIED"
+    assert unmeasured["edgartools"]["status"] in {"UNVERIFIED", "UNAVAILABLE"}
+    for key in ("pinescript_mcp", "nautilus_engine", "edgartools"):
+        assert unmeasured[key]["status"] != "VERIFIED_PASS"
+
+    # 2. Empirical passing receipts promote each component strictly on measured evidence.
+    verified = tv_tickets._detect_local_mcp_parity(
+        {"ok": True, "valid_count": 48, "invalid_count": 0},
+        nautilus_smoke={"ok": True, "tools_verified": 12},
+        edgartools_receipt={"ok": True},
+    )
+    assert verified["pinescript_mcp"]["status"] == "VERIFIED_PASS"
+    assert verified["pinescript_mcp"]["valid_functions"] == 48
+    assert verified["nautilus_engine"]["status"] == "VERIFIED_PASS"
+    assert verified["nautilus_engine"]["tools_verified"] == 12
+    if verified["edgartools"]["version"] != "not_installed":
+        assert verified["edgartools"]["status"] == "VERIFIED_PASS"
+
+    # 3. Missing nautilus script reports 0 tools and UNAVAILABLE (no fabricated 12).
+    fake_pine_dir = tmp_path / "pine"
+    fake_pine_dir.mkdir()
+    monkeypatch.setattr(tv_tickets, "_resolve_repo_pine_dir", lambda: fake_pine_dir)
+    missing_naut = tv_tickets._detect_local_mcp_parity(
+        {},
+        nautilus_smoke={"ok": False, "tools_verified": 0, "status": "SMOKE_FAIL"},
+    )
+    assert missing_naut["nautilus_engine"]["tools_count"] == 0
+    assert missing_naut["nautilus_engine"]["tools_verified"] == 0
+    assert missing_naut["nautilus_engine"]["status"] == "SMOKE_FAIL"
+
+    missing_no_smoke = tv_tickets._detect_local_mcp_parity({})
+    assert missing_no_smoke["nautilus_engine"]["tools_count"] == 0
+    assert missing_no_smoke["nautilus_engine"]["tools_verified"] == 0
+    assert missing_no_smoke["nautilus_engine"]["status"] == "UNAVAILABLE"
