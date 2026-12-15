@@ -4832,7 +4832,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "command": (
             "export TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 "
             "OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
-            "RAYON_NUM_THREADS=1; base=$TMPDIR/w23-pr1-delta; env -u INSPECT_LOG_DIR "
+            "RAYON_NUM_THREADS=1; base=$TMPDIR/w23-pr2-delta; env -u INSPECT_LOG_DIR "
             "-u TIER0_MARKET_DATA_ROOT TIER0_DATA_ROOT=$base/data "
             "SOTA_DATA_ROOT=$base/data TIER0_STATE_ROOT=$base/state nice -n 19 "
             "$HOME/noesis/.venv/bin/python -m pytest -p no:xdist --basetemp=$base -p "
@@ -4840,11 +4840,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1027_observer_feed_boundary.py "
             "tests/test_wave22_tv_quote_integrity_and_scenarios.py "
             "tests/test_wave23_paper_admission_churn_ttl.py "
+            "tests/test_wave23_conformal_sector_risk.py "
             "-q --tb=short && sed -i '' -E 's/ hostname=\"[^\"]*\"//' "
             ".github/test-durations-delta.xml"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T20:53:06Z",
+        "measured_at": "2026-12-15T21:34:42Z",
         "base_pair_count": 9705,
         "base_pairs_sha256": "1e3f7f14acedcf4540d539598ffaf800aa4db17541dd683f67ac9f23d4064621",
         "unchanged_pair_count": 9705,
@@ -5055,6 +5056,159 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "test_wave22_accepted_adrs_pins_and_risk_digest"
             ),
             (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_aggregated_exposure_feeds_cap_without_rounding_above_headroom"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_artifact_replays_and_checks_provenance_and_clocks"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_bad_fit_disarms_even_after_a_valid_fit"
+                "[inf-calibration]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_bad_fit_disarms_even_after_a_valid_fit"
+                "[inf-fit]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_bad_fit_disarms_even_after_a_valid_fit"
+                "[late-calibration]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_bad_fit_disarms_even_after_a_valid_fit"
+                "[late-fit]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_bad_fit_disarms_even_after_a_valid_fit"
+                "[naive-calibration]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_bad_fit_disarms_even_after_a_valid_fit"
+                "[naive-fit]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_bad_fit_disarms_even_after_a_valid_fit"
+                "[nan-calibration]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_bad_fit_disarms_even_after_a_valid_fit"
+                "[nan-fit]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_bad_fit_disarms_even_after_a_valid_fit"
+                "[ragged-calibration]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_bad_fit_disarms_even_after_a_valid_fit"
+                "[ragged-fit]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_bad_fit_disarms_even_after_a_valid_fit"
+                "[short-calibration]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_bad_fit_disarms_even_after_a_valid_fit"
+                "[short-fit]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_earlier_cutoff_is_inclusive_and_checks_split_order"
+            ),
+            "tests/test_wave23_conformal_sector_risk.py::test_exact_mapie_interval_and_cost_gate",
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_garch_volatility_and_cap"
+                "[XLC-STRESS]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_garch_volatility_and_cap"
+                "[XLE-ELEVATED]"
+            ),
+            "tests/test_wave23_conformal_sector_risk.py::test_garch_volatility_and_cap[XLK-CALM]",
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_hrp_matches_bounded_upstream_and_is_column_order_independent"
+            ),
+            "tests/test_wave23_conformal_sector_risk.py::test_immutable_risk_kernel",
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_invalid_panels_never_reuse_previous_budgets"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_invalid_sizing_inputs_block"
+                "[UNMAPPED-gross0-size0]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_invalid_sizing_inputs_block"
+                "[XLK-gross1-size1]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_invalid_sizing_inputs_block"
+                "[XLK-gross2-size2]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_invalid_sizing_inputs_block"
+                "[XLK-gross3-size3]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_invalid_sizing_inputs_block"
+                "[XLK-gross4-size4]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_live_exposure_clips_to_remaining_headroom"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_non_finite_candidates_and_costs_are_disarmed"
+                "[-inf]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_non_finite_candidates_and_costs_are_disarmed"
+                "[inf]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_non_finite_candidates_and_costs_are_disarmed"
+                "[nan]"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_nonconvergent_garch_blocks_new_size"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_polars_duckdb_parity_includes_short_gross_and_separate_dates"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_sector_panel_clocks_enforce_both_walls_and_one_row_per_day"
+            ),
+            (
+                "tests/test_wave23_conformal_sector_risk.py::"
+                "test_wall_cannot_be_relaxed_or_splits_overlap"
+            ),
+            (
                 "tests/test_wave23_paper_admission_churn_ttl.py::"
                 "test_decisive_admission_requires_clear_structural_checks"
                 "[evidence0-65-LOW_VOLUME_CONVICTION]"
@@ -5136,12 +5290,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "5726c8308b2990ee43e7c856cf7a23cc7530ae8e64d5e087a0e9e552160333d2",
-        "delta_pairs_sha256": "bfdb82decd806b2ebaff345c1a1fb553a5df4e18f9b48e8f7147ff54b7280f29",
+        "junit_xml_sha256": "5ec8a9dede4b280618e841dfd56cf518f3f6b65ff3f4d802c4e07ac91a6b11d8",
+        "delta_pairs_sha256": "f3a2a2cd074e3344f9a798b446ea3db73574c0da5ecb332cea5f53824ca1ab37",
     },
-    "pair_count": 9766,
-    "pairs_sha256": "84373d88280b3998568474ee668f28531cbddd985a1a3ce179f6d3a2388cd856",
-    "provenance_sha256": "81230fdee82671826ac50467936053907c7fe10411ba2427c988d57ea4893938",
+    "pair_count": 9801,
+    "pairs_sha256": "80bfb9cd89e3c733a1f0973b4b071490afc312a62e1d72c007c75ccb5e1d600f",
+    "provenance_sha256": "c5133f106820f3d91732435c89112834098866e91f598a772ac61eee5e9fb788",
 }
 
 
