@@ -427,8 +427,16 @@ def test_execution_worker_ratchets_confirmed_oto_and_restores_stop(tmp_path: Pat
     assert order
     initial = Decimal(str(order["stop_price"]))
     child = SimpleNamespace(
-        id="protective", stop_price=str(initial), status=SimpleNamespace(value="new")
+        id="protective",
+        symbol="SPY",
+        side="sell",
+        type="stop",
+        qty="1",
+        filled_qty="0",
+        stop_price=str(initial),
+        status=SimpleNamespace(value="new"),
     )
+    broker.confirmed[child.id] = child
     parent = SimpleNamespace(
         status=SimpleNamespace(value="filled"), filled_qty="1", filled_avg_price="100"
     )
@@ -7080,6 +7088,8 @@ def test_rth_stop_replace_http_422_and_404_reconcile_without_entry_fault(
         def _make_parent(self, child_st: str) -> SimpleNamespace:
             child = SimpleNamespace(
                 id="child-soxl-stop",
+                type="stop",
+                qty="1",
                 status=SimpleNamespace(value=child_st),
                 replaced_by=None,
                 symbol="SOXL",
@@ -7105,7 +7115,8 @@ def test_rth_stop_replace_http_422_and_404_reconcile_without_entry_fault(
 
         def get_order_by_id(self, order_id: str, filter: Any = None) -> SimpleNamespace:
             self.fetch_calls += 1
-            return self._make_parent(self.child_terminal if self.child_filled else "new")
+            parent = self._make_parent(self.child_terminal if self.child_filled else "new")
+            return parent.legs[0] if order_id == parent.legs[0].id else parent
 
         def replace_order_by_id(self, order_id: str, request: Any) -> SimpleNamespace:
             self.replace_calls += 1
@@ -10684,6 +10695,8 @@ def test_wave12e_guard_fast_sell_gain_protect_exit_ratchet_and_status_metrics(
             self.child = SimpleNamespace(
                 id="child-mu-1",
                 symbol="MU",
+                type="stop",
+                qty="10",
                 side=_OrderSide.SELL,
                 status=SimpleNamespace(value="new"),
                 stop_price="98.50",
@@ -11134,6 +11147,8 @@ def test_wave12e_broker_owned_native_stop_fill_and_latest_close_cause_regression
                 id="child-native-1",
                 client_order_id="stop-native-1",
                 symbol="MU",
+                type="stop",
+                qty="10",
                 side=_OrderSide.SELL,
                 status=SimpleNamespace(value="new"),
                 stop_price="98.50",

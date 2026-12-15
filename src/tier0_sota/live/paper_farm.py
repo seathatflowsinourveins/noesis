@@ -49,6 +49,7 @@ from alpaca.trading.requests import (
     GetOrdersRequest,
     LimitOrderRequest,
     StopLossRequest,
+    TakeProfitRequest,
     TrailingStopOrderRequest,
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -713,7 +714,9 @@ _BORROW_DAY_COUNT = Decimal("360")
 _ROUND_LOT = 100
 
 BorrowTier = Literal["NONE", "ETB", "HTB", "INVERSE_ETF"]
-ProtectiveStopMode = Literal["NATIVE_OTO_STOP", "COLLARED_STOP_LIMIT_SUPERVISED"]
+ProtectiveStopMode = Literal[
+    "NATIVE_OTO_STOP", "NATIVE_BRACKET_STOP", "COLLARED_STOP_LIMIT_SUPERVISED"
+]
 TcaSide = Literal["BUY", "SELL"]
 
 ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
@@ -6978,7 +6981,7 @@ class AlpacaPaperLane:
             self.broker_mutation_attempts += 1
             order = self.trading_client.submit_order(request)
         except APIError as exc:
-            self._count_order_call_rate_refusal("submit", exc)
+            self._count_order_call_refusal("submit", exc)
             if journaled_entry and intent in _ENTRY_INTENTS and (code := _entry_refusal_http(exc)):
                 # All entry paths (scanner, reverse, TV and batch) journal before sending.
                 # Commit the outcome before releasing the symbol. Never infer it from a 404.
@@ -7075,7 +7078,7 @@ class AlpacaPaperLane:
         try:
             return self.trading_client.replace_order_by_id(order_id, request)
         except APIError as exc:
-            self._count_order_call_rate_refusal("replace", exc)
+            self._count_order_call_refusal("replace", exc)
             raise
 
     def broker_cancel(self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE") -> Any:
@@ -7085,15 +7088,32 @@ class AlpacaPaperLane:
         try:
             return self.trading_client.cancel_order_by_id(order_id)
         except APIError as exc:
-            self._count_order_call_rate_refusal("cancel", exc)
+            self._count_order_call_refusal("cancel", exc)
             raise
 
-    def _count_order_call_rate_refusal(self, call: str, exc: APIError) -> None:
-        """Count a submit, cancel or replace the broker refused for rate (HTTP 429).
-
-        Apart from every other refusal of an order call, in total and by call
-        (``order_call_rate_refused_total``, ``order_call_rate_refused_<call>``).
-        """
+    def _count_order_call_refusal(self, call: str, exc: APIError) -> None:
+        """Keep bounded PAPER reason labels separate from the existing rate counters."""
+        if self.environment == "PAPER" and exc.status_code in (403, 422):
+            try:
+                raw = str(exc.code)
+            except (ValueError, KeyError, TypeError):
+                raw = ""
+            code = raw if raw.isascii() and raw.isdigit() and len(raw) == 8 else "unknown"
+            message = str(exc).lower()
+            if "held_for_orders" in message:
+                kind = "held_for_orders"
+            elif "current price" in message or "base_price" in message:
+                kind = "crossed_price"
+            elif "increment" in message or "sub-penny" in message:
+                kind = "price_increment"
+            elif "client_order_id" in message and "unique" in message:
+                kind = "duplicate_id"
+            elif "replace" in message or "cancel" in message:
+                kind = "order_state"
+            else:
+                kind = "other"
+            key = f"broker_reason_{call}_{exc.status_code}_{kind}_{code}"
+            self.counters[key] = self.counters.get(key, 0) + 1
         if exc.status_code != 429:
             return
         for key in ("order_call_rate_refused_total", f"order_call_rate_refused_{call}"):
@@ -7287,6 +7307,7 @@ class AlpacaPaperLane:
         reverse_decision: Mapping[str, Any] | None = None,
         entry_plan: PaperLaneEntryPlan | None = None,
         entry_limit_override: Decimal | None = None,
+        take_profit: TakeProfitRequest | None = None,
         asset_margin_policy: conviction.AssetMarginPolicy | None = None,
         confidence_risk_pct: Decimal | None = None,
         confidence_notional_pct: Decimal | None = None,
@@ -7615,10 +7636,28 @@ class AlpacaPaperLane:
         req_kw["client_order_id"] = client_order_id
         protective_stop_mode: ProtectiveStopMode
         stop_limit_d: Decimal | None = None
+        if take_profit is not None:
+            target = Decimal(str(take_profit.limit_price))
+            if (
+                self.environment != "PAPER"
+                or is_ext
+                or not target.is_finite()
+                or target <= 0
+                or target != rk.quantize_rule_612(target, side=side, is_stop=False)
+                or (target - stop_d if side == "LONG" else stop_d - target) < Decimal("0.01")
+            ):
+                raise ValueError(
+                    "Bracket requires PAPER regular hours and a valid take-profit/stop gap"
+                )
+            req_kw["take_profit"] = take_profit
         if not is_ext:
-            req_kw["order_class"] = OrderClass.OTO
+            req_kw["order_class"] = (
+                OrderClass.BRACKET if take_profit is not None else OrderClass.OTO
+            )
             req_kw["stop_loss"] = StopLossRequest(stop_price=float(stop_d))
-            protective_stop_mode = "NATIVE_OTO_STOP"
+            protective_stop_mode = (
+                "NATIVE_BRACKET_STOP" if take_profit is not None else "NATIVE_OTO_STOP"
+            )
         else:
             stop_limit_d = eng.compute_collared_limit_price(stop_d, side, prof.limit_collar_pct)
             protective_stop_mode = "COLLARED_STOP_LIMIT_SUPERVISED"
