@@ -1169,14 +1169,16 @@ def test_orca_account_failover_and_ci_auth_policy() -> None:
     assert res_empty["active_status"] == "unavailable"
     assert res_empty["needs_switch"] is False
 
-    # 3. CI workflow strictly excludes GEMINI_API_KEY and reserves banked Anthropic for SOTA lane
+    # 3. CI workflow wires all 3 frontier families (Claude, Codex, Gemini) without GOOGLE_API_KEY
     ci_mm = (REPO_ROOT / ".github" / "workflows" / "multi-model-sota.yml").read_text(
         encoding="utf-8"
     )
-    assert "GEMINI_API_KEY" not in ci_mm
+    assert "GOOGLE_API_KEY" not in ci_mm
     assert "anthropic-banked-sota" in ci_mm
+    assert "google-gemini" in ci_mm
     assert "OMNIROUTE_API_KEY" in ci_mm
     assert "OPENAI_API_KEY" in ci_mm
+    assert "GEMINI_API_KEY" in ci_mm
 
 
 def test_compounding_reflection_script_cli_and_docs(tmp_path: Path) -> None:
