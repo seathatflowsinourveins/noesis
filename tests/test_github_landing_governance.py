@@ -4817,14 +4817,15 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            "env -u INSPECT_LOG_DIR nice -n 19 uv run --no-sync pytest -p no:xdist "
-            "-p no:cacheprovider --junitxml=.github/test-durations-delta.xml "
-            "tests/test_dual_machine_remote.py::"
-            "test_item57_llm_manifest_orca_pin_drift_fails_closed "
-            "tests/test_convergence_evidence.py::test_scheduled_codex_model_sota_gate"
+            "env -u INSPECT_LOG_DIR NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
+            "RAYON_NUM_THREADS=1 nice -n 19 $HOME/noesis/.venv/bin/python -m pytest -p"
+            " no:xdist --basetemp=$TMPDIR/k1030-measure1 -p no:cacheprovider "
+            "--junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1030_paper_sizing.py # (additional suite appended to preserved "
+            "Mode B suites from 452be902b53e70b996000048f9bc64036da632d3)"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T11:20:23Z",
+        "measured_at": "2026-12-15T12:24:59+00:00",
         "base_pair_count": 9624,
         "base_pairs_sha256": "e6efb54ce9b34ff656f226cec8eaceab83cf9028b217229ef2751499c7c61e97",
         "unchanged_pair_count": 9624,
@@ -4837,15 +4838,32 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[1.4.308-1.4.288-1.4.308-False]",
             "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[1.4.308-1.4.308-1.4.308-False]",
             "tests/test_dual_machine_remote.py::test_item57_llm_manifest_orca_pin_drift_fails_closed[99.0.0-99.0.0-99.0.0-False]",
+            "tests/test_item1030_paper_sizing.py::test_cached_probe_is_not_a_new_balance",
+            "tests/test_item1030_paper_sizing.py::test_caps_and_blocked_decisions_across_equities",
+            "tests/test_item1030_paper_sizing.py::test_cross_lane_missing_and_older_reads",
+            "tests/test_item1030_paper_sizing.py::test_deferred_refresh_retains_original_observation",
+            "tests/test_item1030_paper_sizing.py::test_desk_steps_rounding_and_binding",
+            "tests/test_item1030_paper_sizing.py::test_fill_replay_updates_next_size_without_adding_pnl",
+            "tests/test_item1030_paper_sizing.py::test_fill_sync_replaces_start_equity",
+            "tests/test_item1030_paper_sizing.py::test_funded_reader_unchanged_by_paper_sizing",
+            "tests/test_item1030_paper_sizing.py::test_ibkr_missing_clock_or_non_usd_never_verified",
+            "tests/test_item1030_paper_sizing.py::test_ibkr_probe_survives_observation_and_sizes_submission",
+            "tests/test_item1030_paper_sizing.py::test_ibkr_stale_probe_and_wrong_venue",
+            "tests/test_item1030_paper_sizing.py::test_ibkr_submission_ignores_foreign_equity_cap",
+            "tests/test_item1030_paper_sizing.py::test_missing_equity_and_unobserved_attribution",
+            "tests/test_item1030_paper_sizing.py::test_offline_plan_uses_available_probe",
+            "tests/test_item1030_paper_sizing.py::test_stale_or_failed_followup_keeps_last_observation",
+            "tests/test_item1030_paper_sizing.py::test_supervisor_replay_preserves_read_clock_and_lane",
+            "tests/test_item1030_paper_sizing.py::test_unverified_submission_is_tagged_and_still_permitted",
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "c6bd3e9e28b25b5d9db47a1267925935ab3c21ab0ce25d0e21c27fa2eb71c0d3",
-        "delta_pairs_sha256": "b3c644dd0fd065321de178b83c177a7d110f29b4e38d837af49c9c57a162ab62",
+        "junit_xml_sha256": "db16dc8ca5f26dbf62065b5cdde8f7bf07aa2aaa999c3dfdda5c71425a18e27f",
+        "delta_pairs_sha256": "20f7136f858026facfb66f5f63d2c74a1e7228b0ca2eec54f84f9aded4aa07e9",
     },
-    "pair_count": 9632,
-    "pairs_sha256": "37916fa81b241cbf6e29ef7c230d83ff43a9863442e1270f03a79285f5b78fec",
-    "provenance_sha256": "fb12a620dfbca04b18dcdd89bf8f2db9762681323f71cbaead0ab056f85b98b2",
+    "pair_count": 9649,
+    "pairs_sha256": "a7b5fcdcdebe4bd09d51089326e7d9052d083e9b187885d0165e6694f6e01594",
+    "provenance_sha256": "38f22dc9f5cace6332cd40fbc9fcf44b5fa20dbd58250044acce343c19672b27",
 }
 
 
