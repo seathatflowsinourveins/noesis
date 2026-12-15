@@ -2192,12 +2192,12 @@ dependencies = [
     { name = "pydantic-settings", marker = "extra == 'group-6-noesis-research'" },
     { name = "pyjwt", extra = ["crypto"], marker = "extra == 'group-6-noesis-research'" },
     { name = "python-multipart", marker = "extra == 'group-6-noesis-research'" },
-    { name = "pywin32", marker = "(sys_platform == 'win32' and extra == 'group-6-noesis-research') or (extra == 'group-6-noesis-readonly-mcp' and extra == 'group-6-noesis-research')" },
+    { name = "pywin32", marker = "(sys_platform == 'win32' or extra == 'group-6-noesis-readonly-mcp') and extra == 'group-6-noesis-research'" },
     { name = "sse-starlette", marker = "extra == 'group-6-noesis-research'" },
     { name = "starlette", marker = "extra == 'group-6-noesis-research'" },
     { name = "typing-extensions", marker = "extra == 'group-6-noesis-research'" },
     { name = "typing-inspection", marker = "extra == 'group-6-noesis-research'" },
-    { name = "uvicorn", marker = "(sys_platform != 'emscripten' and extra == 'group-6-noesis-research') or (extra == 'group-6-noesis-readonly-mcp' and extra == 'group-6-noesis-research')" },
+    { name = "uvicorn", marker = "(sys_platform != 'emscripten' or extra == 'group-6-noesis-readonly-mcp') and extra == 'group-6-noesis-research'" },
 ]
 sdist = { url = "https://files.pythonhosted.org/packages/ba/93/0142dc84a666daf8ad51a34268f34c12fd6fda4f3810c4be2504eecc8212/mcp-1.30.0.tar.gz", hash = "sha256:445414625fce5c295faa505bb11bacece661ab6f4028d57c935db57820b7a3e4", size = 680511, upload-time = "2026-09-07T14:34:15.845Z" }
 wheels = [
@@ -2512,14 +2512,14 @@ wheels = [
 
 [[package]]
 name = "nautilus-trader"
-version = "2.0.0rc9"
+version = "2.0.0rc10"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/b1/f4/6ea1e820733c7d71cec6bc59e2c55a37a5f264e85ad36bdf307c37e083e6/nautilus_trader-2.0.0rc9.tar.gz", hash = "sha256:83635baed8cc99c0712247f5747f3251f1476916b96697462d4ef7f3d7e4cf6a", size = 14475150, upload-time = "2026-11-10T20:57:55.374Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2d/bb/e7cd63cea4b0cb94cd1c02e5980fb4d1ac77bbcaee6c8c310faa5d7ba467/nautilus_trader-2.0.0rc10.tar.gz", hash = "sha256:ff3aa1e965ba47e274967db455e78552a5300639281ffc8471fdf645fc7dfc48", size = 15312650, upload-time = "2026-11-30T20:00:51.419Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/7d/8b/fbd8a46eb2a8c334fa2a4957c3d21b9c922a56722b84e5ce256a99563acc/nautilus_trader-2.0.0rc9-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:d78b65db7f92ece16144d9936dc4551b61d16034d1662b8572b2f9e40643502a", size = 67222052, upload-time = "2026-11-10T20:53:38.189Z" },
-    { url = "https://files.pythonhosted.org/packages/0d/0f/0a23091706633a9a910fe3db274212bba5137fe5ad62c5b4e202933aaa52/nautilus_trader-2.0.0rc9-cp313-cp313-manylinux_2_34_aarch64.whl", hash = "sha256:6a2ef16cb975336d1133bb06061edee735b4ced1d7819e375b723ca314779b87", size = 73274896, upload-time = "2026-11-10T20:53:43.964Z" },
-    { url = "https://files.pythonhosted.org/packages/55/35/f214ed77831219a8848eb1497470a43b39b183e27bb08f3330aa15fa584d/nautilus_trader-2.0.0rc9-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "sha256:3adcf277e693657e9a7586b0b21590f29eeeebc46897b3b289afafab63654c8d", size = 78231887, upload-time = "2026-11-10T20:53:49.631Z" },
-    { url = "https://files.pythonhosted.org/packages/4b/91/1c61e71a28ffdbb69853712b146baf25d361e0b036df0822aef8f03cde4b/nautilus_trader-2.0.0rc9-cp313-cp313-win_amd64.whl", hash = "sha256:f921e8b7bdd5613207b0021c84f234d47d597b385e21fbd4ec8f6d3bb2135f9d", size = 72073239, upload-time = "2026-11-10T20:53:55.03Z" },
+    { url = "https://files.pythonhosted.org/packages/09/36/3ab725ca55dcd59fbd54ff395da08c445cf50a69fe55e73bcb99703997d6/nautilus_trader-2.0.0rc10-cp313-cp313-macosx_11_0_arm64.whl", hash = "sha256:c7733121ea820f75a59a2931ddc955e5fe62f6c11223888df322c19ab93d3c05", size = 70351199, upload-time = "2026-11-30T19:54:01.013Z" },
+    { url = "https://files.pythonhosted.org/packages/c3/44/8495b6bc1f73a92513d3e5a941257a0ebc1a5cb3b54b7525166fc605aab1/nautilus_trader-2.0.0rc10-cp313-cp313-manylinux_2_34_aarch64.whl", hash = "sha256:9235e1ca7eda6a5c53222da6aec9944aaff3d9f66db517064ac124e8bb461461", size = 77435391, upload-time = "2026-11-30T19:54:07.073Z" },
+    { url = "https://files.pythonhosted.org/packages/ac/76/646ef2d84a538991c6b2a8a61c12d5b0ea001b61af0ae08755ac47d443ae/nautilus_trader-2.0.0rc10-cp313-cp313-manylinux_2_34_x86_64.whl", hash = "sha256:95a69f10da998add261980d0d9e4555c1c2529561f8b06b9a97eab4ad4273df6", size = 82470915, upload-time = "2026-11-30T19:54:12.267Z" },
+    { url = "https://files.pythonhosted.org/packages/ab/c9/f32e98d6e2c874701e6dade6cc87b8f45d2e0451934d19e355f337763d90/nautilus_trader-2.0.0rc10-cp313-cp313-win_amd64.whl", hash = "sha256:5e9f394fba25e8b6d176bb41276c7ef4ce6ecc6090a2569cffe2013aafbf2944", size = 76168143, upload-time = "2026-11-30T19:54:16.714Z" },
 ]
 
 [[package]]
@@ -2669,7 +2669,7 @@ requires-dist = [
     { name = "ml4t-diagnostic", specifier = ">=0.2.0" },
     { name = "ml4t-engineer", specifier = ">=0.2.0" },
     { name = "mlflow", specifier = ">=3.0.0" },
-    { name = "nautilus-trader", specifier = "==2.0.0rc9" },
+    { name = "nautilus-trader", specifier = "==2.0.0rc10" },
     { name = "numpy", specifier = ">=2.0.0,<2.3" },
     { name = "pandas-market-calendars", specifier = ">=5.7.0" },
     { name = "pandera", specifier = ">=0.35.0" },

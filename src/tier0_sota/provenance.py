@@ -9,6 +9,7 @@ snapshot ledger helper (`AT (VERSION => n)`) with graceful offline DuckDB fallba
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import itertools
 import json
@@ -18,6 +19,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
 import uuid
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
@@ -25,7 +27,7 @@ from decimal import Decimal, InvalidOperation, localcontext
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
-from typing import Annotated, Any, Final, Literal
+from typing import Annotated, Any, ClassVar, Final, Literal
 
 import duckdb
 import polars as pl
@@ -950,6 +952,35 @@ class DuckLakeSnapshotLedger:
     versioned local DuckDB table when offline without the extension.
     """
 
+    _FALLBACK_LOCKS_GUARD: ClassVar[threading.Lock] = threading.Lock()
+    _FALLBACK_LOCKS: ClassVar[dict[Path, threading.Lock]] = {}
+
+    @classmethod
+    def _get_fallback_thread_lock(cls, catalog_dir: Path) -> threading.Lock:
+        resolved = catalog_dir.resolve()
+        with cls._FALLBACK_LOCKS_GUARD:
+            lock = cls._FALLBACK_LOCKS.get(resolved)
+            if lock is None:
+                lock = threading.Lock()
+                cls._FALLBACK_LOCKS[resolved] = lock
+            return lock
+
+    @contextlib.contextmanager
+    def _serialize_fallback_commit(self) -> Any:
+        """Serialize in-process threads & multi-process fallback DuckDB snapshot commits."""
+        lock_file = self.catalog_dir / ".snapshot_ledger_fallback.lock"
+        tlock = self._get_fallback_thread_lock(self.catalog_dir)
+        with tlock:
+            lock_file.parent.mkdir(parents=True, exist_ok=True)
+            with lock_file.open("a+", encoding="utf-8") as fh:
+                if fcntl is not None:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                try:
+                    yield
+                finally:
+                    if fcntl is not None:
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
     def __init__(
         self,
         catalog_dir: Path,
@@ -967,6 +998,7 @@ class DuckLakeSnapshotLedger:
         self.fallback_db_path = self.catalog_dir / "provenance_fallback.duckdb"
         self.backend: Literal["ducklake", "duckdb_fallback"] = "duckdb_fallback"
         self.ducklake_available: bool = False
+        self.ducklake_format_version: str | None = None
         self.fallback_reason: str | None = None
 
     def _open_connection(self) -> duckdb.DuckDBPyConnection:
@@ -991,6 +1023,16 @@ class DuckLakeSnapshotLedger:
                 self.backend = "ducklake"
                 self.ducklake_available = True
                 self.fallback_reason = None
+                try:
+                    ver_row = con.execute(
+                        "SELECT value FROM ducklake_options(?) WHERE option_name = 'version'",
+                        [self.alias],
+                    ).fetchone()
+                    self.ducklake_format_version = (
+                        str(ver_row[0]) if ver_row and ver_row[0] is not None else None
+                    )
+                except duckdb.Error:
+                    self.ducklake_format_version = None
                 return con
             except duckdb.Error as exc:
                 con.close()
@@ -1003,6 +1045,20 @@ class DuckLakeSnapshotLedger:
             self.fallback_reason = "force_fallback"
 
         return duckdb.connect(str(self.fallback_db_path))
+
+    @staticmethod
+    def _ensure_fallback_version_table(con: duckdb.DuckDBPyConnection) -> None:
+        con.execute(
+            "CREATE TABLE IF NOT EXISTS snapshot_ledger_versions ("
+            "snapshot_id BIGINT PRIMARY KEY, "
+            "snapshot_time_utc VARCHAR, "
+            "compounding_run_id VARCHAR)"
+        )
+        # Migrate legacy tables created without a PRIMARY KEY so duplicate snapshot_id is blocked.
+        con.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_snapshot_ledger_versions_snapshot_id "
+            "ON snapshot_ledger_versions (snapshot_id)"
+        )
 
     def _ensure_table(self, con: duckdb.DuckDBPyConnection, table_name: str) -> str:
         ident = _validate_sql_identifier(table_name)
@@ -1021,12 +1077,7 @@ class DuckLakeSnapshotLedger:
                 "manifest_json VARCHAR)"
             )
             return qualified
-        con.execute(
-            "CREATE TABLE IF NOT EXISTS snapshot_ledger_versions ("
-            "snapshot_id BIGINT, "
-            "snapshot_time_utc VARCHAR, "
-            "compounding_run_id VARCHAR)"
-        )
+        self._ensure_fallback_version_table(con)
         con.execute(
             f"CREATE TABLE IF NOT EXISTS {ident} ("
             "snapshot_version BIGINT, "
@@ -1050,6 +1101,19 @@ class DuckLakeSnapshotLedger:
         extra_payload: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Append a `BacktestRunManifestV1` snapshot row and return versioned receipt."""
+        # Always serialize backend detection through commit on this local catalog directory.
+        with self._serialize_fallback_commit():
+            return self._record_snapshot_unlocked(
+                manifest, table_name=table_name, extra_payload=extra_payload
+            )
+
+    def _record_snapshot_unlocked(
+        self,
+        manifest: BacktestRunManifestV1,
+        *,
+        table_name: str,
+        extra_payload: Mapping[str, Any] | None,
+    ) -> dict[str, Any]:
         con = self._open_connection()
         try:
             qualified = self._ensure_table(con, table_name)
@@ -1079,34 +1143,41 @@ class DuckLakeSnapshotLedger:
                 ).fetchone()
                 version = int(row[0]) if row and row[0] is not None else 0
             else:
-                prev_row = con.execute(
-                    "SELECT coalesce(max(snapshot_id), 0) FROM snapshot_ledger_versions"
-                ).fetchone()
-                version = (int(prev_row[0]) if prev_row and prev_row[0] is not None else 0) + 1
                 now_iso = datetime.now(UTC).isoformat()
-                con.execute(
-                    "INSERT INTO snapshot_ledger_versions VALUES (?, ?, ?)",
-                    [version, now_iso, manifest.compounding_run_id],
-                )
-                con.execute(
-                    f"INSERT INTO {qualified} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",  # noqa: S608
-                    [
-                        version,
-                        manifest.compounding_run_id,
-                        manifest.study_id,
-                        manifest.generated_at_utc,
-                        manifest.git_commit,
-                        manifest.dataset_digest,
-                        manifest.cost_table_sha256,
-                        int(manifest.n_trials_cumulative),
-                        manifest.claim_ceiling,
-                        payload_json,
-                    ],
-                )
+                con.execute("BEGIN TRANSACTION")
+                try:
+                    prev_row = con.execute(
+                        "SELECT coalesce(max(snapshot_id), 0) FROM snapshot_ledger_versions"
+                    ).fetchone()
+                    version = (int(prev_row[0]) if prev_row and prev_row[0] is not None else 0) + 1
+                    con.execute(
+                        "INSERT INTO snapshot_ledger_versions VALUES (?, ?, ?)",
+                        [version, now_iso, manifest.compounding_run_id],
+                    )
+                    con.execute(
+                        f"INSERT INTO {qualified} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",  # noqa: S608
+                        [
+                            version,
+                            manifest.compounding_run_id,
+                            manifest.study_id,
+                            manifest.generated_at_utc,
+                            manifest.git_commit,
+                            manifest.dataset_digest,
+                            manifest.cost_table_sha256,
+                            int(manifest.n_trials_cumulative),
+                            manifest.claim_ceiling,
+                            payload_json,
+                        ],
+                    )
+                    con.execute("COMMIT")
+                except Exception:
+                    con.execute("ROLLBACK")
+                    raise
             return {
                 "schema_version": DUCKLAKE_SNAPSHOT_SCHEMA,
                 "backend": self.backend,
                 "ducklake_available": self.ducklake_available,
+                "ducklake_format_version": self.ducklake_format_version,
                 "fallback_reason": self.fallback_reason,
                 "snapshot_version": version,
                 "compounding_run_id": manifest.compounding_run_id,
@@ -1150,6 +1221,252 @@ class DuckLakeSnapshotLedger:
         finally:
             con.close()
 
+    def _ensure_alert_live_rank_table(self, con: duckdb.DuckDBPyConnection, table_name: str) -> str:
+        ident = _validate_sql_identifier(table_name)
+        if self.backend == "ducklake":
+            qualified = f"{self.alias}.{ident}"
+            con.execute(
+                f"CREATE TABLE IF NOT EXISTS {qualified} ("
+                "snapshot_batch_id VARCHAR, "
+                "generated_at_utc VARCHAR, "
+                "mode VARCHAR, "
+                "symbol VARCHAR, "
+                "watched_alert_identity VARCHAR, "
+                "watched_seq BIGINT, "
+                "scan_id VARCHAR, "
+                "feed VARCHAR, "
+                "pool VARCHAR, "
+                "stage VARCHAR, "
+                "case_id VARCHAR, "
+                "side VARCHAR, "
+                "grand_rank_score DOUBLE, "
+                "open_alert_mtm_bps VARCHAR, "
+                "net_expectancy_bps VARCHAR, "
+                "compounding_verdict VARCHAR, "
+                "row_json VARCHAR)"
+            )
+            return qualified
+        self._ensure_fallback_version_table(con)
+        con.execute(
+            f"CREATE TABLE IF NOT EXISTS {ident} ("
+            "snapshot_version BIGINT, "
+            "snapshot_batch_id VARCHAR, "
+            "generated_at_utc VARCHAR, "
+            "mode VARCHAR, "
+            "symbol VARCHAR, "
+            "watched_alert_identity VARCHAR, "
+            "watched_seq BIGINT, "
+            "scan_id VARCHAR, "
+            "feed VARCHAR, "
+            "pool VARCHAR, "
+            "stage VARCHAR, "
+            "case_id VARCHAR, "
+            "side VARCHAR, "
+            "grand_rank_score DOUBLE, "
+            "open_alert_mtm_bps VARCHAR, "
+            "net_expectancy_bps VARCHAR, "
+            "compounding_verdict VARCHAR, "
+            "row_json VARCHAR)"
+        )
+        return ident
+
+    def record_alert_live_rank_snapshot(
+        self,
+        *,
+        snapshot_batch_id: str,
+        generated_at_utc: str,
+        mode: str,
+        rows: Sequence[Mapping[str, Any]],
+        table_name: str = "after_alert_live_rank_snapshots",
+    ) -> dict[str, Any]:
+        """Atomically commit alert/outcome/live-rank rows as one ACID DuckLake 1.1 snapshot."""
+        # Always serialize backend detection through commit on this local catalog directory.
+        with self._serialize_fallback_commit():
+            return self._record_alert_live_rank_snapshot_unlocked(
+                snapshot_batch_id=snapshot_batch_id,
+                generated_at_utc=generated_at_utc,
+                mode=mode,
+                rows=rows,
+                table_name=table_name,
+            )
+
+    def _record_alert_live_rank_snapshot_unlocked(
+        self,
+        *,
+        snapshot_batch_id: str,
+        generated_at_utc: str,
+        mode: str,
+        rows: Sequence[Mapping[str, Any]],
+        table_name: str,
+    ) -> dict[str, Any]:
+        con = self._open_connection()
+        try:
+            qualified = self._ensure_alert_live_rank_table(con, table_name)
+            if self.backend == "ducklake":
+                batches_qualified = f"{qualified}_batches"
+                con.execute(
+                    f"CREATE TABLE IF NOT EXISTS {batches_qualified} ("  # noqa: S608
+                    "snapshot_batch_id VARCHAR, "
+                    "generated_at_utc VARCHAR, "
+                    "mode VARCHAR, "
+                    "row_count BIGINT)"
+                )
+                con.execute("BEGIN TRANSACTION")
+                try:
+                    # Persist batch metadata inside the same DuckLake transaction so even empty
+                    # commits atomically advance snapshot_id monotonically (never reusing prior ID).
+                    con.execute(
+                        f"INSERT INTO {batches_qualified} VALUES (?, ?, ?, ?)",  # noqa: S608
+                        [snapshot_batch_id, generated_at_utc, mode, len(rows)],
+                    )
+                    for row in rows:
+                        con.execute(
+                            f"INSERT INTO {qualified} VALUES "  # noqa: S608
+                            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            [
+                                snapshot_batch_id,
+                                generated_at_utc,
+                                mode,
+                                str(row.get("symbol") or ""),
+                                row.get("watched_alert_identity"),
+                                row.get("watched_seq"),
+                                row.get("scan_id"),
+                                row.get("feed"),
+                                row.get("pool"),
+                                row.get("stage"),
+                                row.get("case_id"),
+                                str(row.get("side") or "LONG"),
+                                (
+                                    float(row["grand_rank_score"])
+                                    if row.get("grand_rank_score") is not None
+                                    else None
+                                ),
+                                (
+                                    str(row["open_alert_mtm_bps"])
+                                    if row.get("open_alert_mtm_bps") is not None
+                                    else None
+                                ),
+                                (
+                                    str(row["net_expectancy_bps"])
+                                    if row.get("net_expectancy_bps") is not None
+                                    else None
+                                ),
+                                str(row.get("compounding_verdict") or "INSUFFICIENT_DATA"),
+                                json.dumps(dict(row), sort_keys=True, default=str),
+                            ],
+                        )
+                    con.execute("COMMIT")
+                except Exception:
+                    con.execute("ROLLBACK")
+                    raise
+                ver_row = con.execute(
+                    "SELECT * FROM ducklake_last_committed_snapshot(?)",
+                    [self.alias],
+                ).fetchone()
+                if not ver_row or ver_row[0] is None:
+                    raise RuntimeError("DuckLake attachment did not report a committed snapshot_id")
+                version = int(ver_row[0])
+            else:
+                con.execute("BEGIN TRANSACTION")
+                try:
+                    prev_row = con.execute(
+                        "SELECT coalesce(max(snapshot_id), 0) FROM snapshot_ledger_versions"
+                    ).fetchone()
+                    version = (int(prev_row[0]) if prev_row and prev_row[0] is not None else 0) + 1
+                    con.execute(
+                        "INSERT INTO snapshot_ledger_versions VALUES (?, ?, ?)",
+                        [version, generated_at_utc, snapshot_batch_id],
+                    )
+                    for row in rows:
+                        con.execute(
+                            f"INSERT INTO {qualified} VALUES "  # noqa: S608
+                            "(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                            [
+                                version,
+                                snapshot_batch_id,
+                                generated_at_utc,
+                                mode,
+                                str(row.get("symbol") or ""),
+                                row.get("watched_alert_identity"),
+                                row.get("watched_seq"),
+                                row.get("scan_id"),
+                                row.get("feed"),
+                                row.get("pool"),
+                                row.get("stage"),
+                                row.get("case_id"),
+                                str(row.get("side") or "LONG"),
+                                (
+                                    float(row["grand_rank_score"])
+                                    if row.get("grand_rank_score") is not None
+                                    else None
+                                ),
+                                (
+                                    str(row["open_alert_mtm_bps"])
+                                    if row.get("open_alert_mtm_bps") is not None
+                                    else None
+                                ),
+                                (
+                                    str(row["net_expectancy_bps"])
+                                    if row.get("net_expectancy_bps") is not None
+                                    else None
+                                ),
+                                str(row.get("compounding_verdict") or "INSUFFICIENT_DATA"),
+                                json.dumps(dict(row), sort_keys=True, default=str),
+                            ],
+                        )
+                    con.execute("COMMIT")
+                except Exception:
+                    con.execute("ROLLBACK")
+                    raise
+            return {
+                "schema_version": DUCKLAKE_SNAPSHOT_SCHEMA,
+                "backend": self.backend,
+                "ducklake_available": self.ducklake_available,
+                "ducklake_format_version": self.ducklake_format_version,
+                "fallback_reason": self.fallback_reason,
+                "snapshot_version": version,
+                "snapshot_batch_id": snapshot_batch_id,
+                "rows_committed": len(rows),
+                "table_name": table_name,
+                "catalog_dir": str(self.catalog_dir),
+            }
+        finally:
+            con.close()
+
+    def query_alert_live_rank_at_version(
+        self,
+        version: int,
+        *,
+        table_name: str = "after_alert_live_rank_snapshots",
+    ) -> list[dict[str, Any]]:
+        """Query alert/outcome/live-rank rows as of snapshot `version` via `AT (VERSION => n)`."""
+        ver_int = int(version)
+        if ver_int < 0:
+            raise ValueError(f"Snapshot version must be >= 0, got {ver_int}")
+        con = self._open_connection()
+        try:
+            qualified = self._ensure_alert_live_rank_table(con, table_name)
+            cols_sql = (
+                "snapshot_batch_id, generated_at_utc, mode, symbol, watched_alert_identity, "
+                "watched_seq, scan_id, feed, pool, stage, case_id, side, grand_rank_score, "
+                "open_alert_mtm_bps, net_expectancy_bps, compounding_verdict, row_json"
+            )
+            if self.backend == "ducklake":
+                cursor = con.execute(
+                    f"SELECT {cols_sql} FROM {qualified} AT (VERSION => {ver_int}) "  # noqa: S608
+                    "ORDER BY generated_at_utc, symbol, coalesce(watched_seq, -1)"
+                )
+            else:
+                cursor = con.execute(
+                    f"SELECT {cols_sql} FROM {qualified} WHERE snapshot_version <= ? "  # noqa: S608
+                    "ORDER BY snapshot_version, symbol, coalesce(watched_seq, -1)",
+                    [ver_int],
+                )
+            cols = [str(d[0]) for d in (cursor.description or ())]
+            return [dict(zip(cols, r, strict=True)) for r in cursor.fetchall()]
+        finally:
+            con.close()
+
     def list_snapshots(self) -> list[dict[str, Any]]:
         """List all recorded snapshot versions and timestamps."""
         con = self._open_connection()
@@ -1163,7 +1480,7 @@ class DuckLakeSnapshotLedger:
             else:
                 con.execute(
                     "CREATE TABLE IF NOT EXISTS snapshot_ledger_versions ("
-                    "snapshot_id BIGINT, "
+                    "snapshot_id BIGINT PRIMARY KEY, "
                     "snapshot_time_utc VARCHAR, "
                     "compounding_run_id VARCHAR)"
                 )

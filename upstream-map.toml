@@ -127,8 +127,8 @@ rejected_overlaps = ["poetry", "pipenv", "conda", "pip-tools", "custom-env-shell
 
 [layers.L1]
 name = "Data, Schema Validation, Calendars & Causal PIT"
-winners = ["polars", "duckdb", "pandera", "pydantic", "exchange_calendars", "pandas_market_calendars", "edgartools", "fredapi", "sqlglot"]
-watches = ["duckdb/ducklake"]
+winners = ["polars", "duckdb", "duckdb/ducklake", "pandera", "pydantic", "exchange_calendars", "pandas_market_calendars", "edgartools", "fredapi", "sqlglot"]
+watches = []
 rejected_overlaps = ["pandas-datareader", "yfinance", "clickhouse-local-server"]
 
 [layers.L2]
@@ -182,7 +182,7 @@ rejected_overlaps = ["streamlit", "dash", "gradio", "nicegui", "custom-react-blo
 [layers.L11]
 name = "High-Volume Data Lake, Multimodal Filings, Versioning & SQL Lint (Earned-Trigger Frontier Watches)"
 winners = []
-watches = ["duckdb/ducklake", "vortex-data/vortex", "apache/iceberg-python", "treeverse/dvc", "lancedb/lancedb", "dlt-hub/dlt"]
+watches = ["vortex-data/vortex", "apache/iceberg-python", "treeverse/dvc", "lancedb/lancedb", "dlt-hub/dlt"]
 rejected_overlaps = ["treeverse/lakeFS"]
 
 [files."src/tier0_sota/__init__.py"]
@@ -315,7 +315,7 @@ why = "Read the files_sha256 defined by scripts/live_release.sh using the Python
 how = "integrate"
 upstream = "dagster"
 secondary_upstreams = ["systemd", "mlflow", "duckdb"]
-feature = "Upstream-native Dagster Definitions, 9-asset compounding graph (pre-wall PIT, risk SHA-256, Paper Farm snapshot, TV cockpit, shadow-replay TCA parity, frontier triggers incl. full prewall-lake subtree measurement, DuckLake L11 watch, starred landscape, L15 audit & Alertmanager :9093) & nonstop_compounding_loop_job timer contract"
+feature = "Upstream-native Dagster Definitions, 9-asset compounding graph (pre-wall PIT, risk SHA-256, Paper Farm snapshot, TV cockpit, shadow-replay TCA parity, frontier triggers incl. full prewall-lake subtree measurement, DuckLake 1.1 L1 ledger, starred landscape, L15 audit & Alertmanager :9093) & nonstop_compounding_loop_job timer contract"
 why = "Exposes a clean Dagster Definitions entrypoint and native schedule/job without duplicating scheduler/UI scaffolding"
 
 [files."src/tier0_sota/live/__init__.py"]
@@ -349,8 +349,8 @@ why = "Uses official alpaca-py data/trading/option/news clients and offline-firs
 how = "integrate"
 upstream = "nautilus_trader"
 secondary_upstreams = ["duckdb"]
-feature = "Native NautilusTrader 2.0.0rc9 IBKR :4002 paper-only order submitter (client_id=101, DU* accounts, FORBIDDEN_LIVE_IBKR_PORTS refused), December 6 02:00 ET / FAQ 377201135 EARLY venue contract (LIMIT+DAY only, outsideRth omitted, armed synthetic collared exit or fail-closed refusal), session-independent routing (EARLY/OVERNIGHT/PRE_MARKET/AFTER_HOURS/RTH), LiveRiskEngineConfig(bypass=False, 50/s), ProtectiveExitRateBudget(3000/300), client_order_id idempotency, reconnect & unique execId fill reconciliation, and error 100/162/201/354/10311 telemetry"
-why = "Wires IBKR paper submission strictly through pinned NautilusTrader 2.0.0rc9 InteractiveBrokersExecutionClientConfig/Factory, LiveNode, and LiveRiskEngineConfig with zero custom broker wire protocols"
+feature = "Native NautilusTrader 2.0.0rc10 IBKR :4002 paper-only order submitter (client_id=101, DU* accounts, FORBIDDEN_LIVE_IBKR_PORTS refused), December 6 02:00 ET / FAQ 377201135 EARLY venue contract (LIMIT+DAY only, outsideRth omitted, armed synthetic collared exit or fail-closed refusal), session-independent routing (EARLY/OVERNIGHT/PRE_MARKET/AFTER_HOURS/RTH), LiveRiskEngineConfig(bypass=False, 50/s), ProtectiveExitRateBudget(3000/300), client_order_id idempotency, reconnect & unique execId fill reconciliation, and error 100/162/201/354/10311 telemetry"
+why = "Wires IBKR paper submission strictly through pinned NautilusTrader 2.0.0rc10 InteractiveBrokersExecutionClientConfig/Factory, LiveNode, and LiveRiskEngineConfig with zero custom broker wire protocols"
 
 [files."src/tier0_sota/live/paper_farm.py"]
 how = "integrate"
@@ -449,6 +449,13 @@ upstream = "pydantic"
 secondary_upstreams = ["decimal"]
 feature = "14-field prospective PAPER schema bridge (AlertTelemetryPacketV3) and fail-closed $0-token dual-mode DetPreGate (prewall_pit <= 2026-10-01 vs prospective_paper >= 2026-12-01) unconditionally hard-blocking the Oct 2-15 sealed holdout with SEC straight-debt/WKSI exemptions and order_eligible=False"
 why = "Delegates strict telemetry validation and exact Decimal risk/drawdown boundary checks to Pydantic v2 and stdlib Decimal before any off-hot-path semantic classifier runs"
+
+[files."src/tier0_sota/live/after_alert_manifest.py"]
+how = "integrate"
+upstream = "duckdb/ducklake"
+secondary_upstreams = ["pydantic", "polars", "duckdb"]
+feature = "Unified tier0.after-alert-performance-live-rank.v1 atomic JSON+Parquet manifest joining shared-gate live symbol rank, PR #374 watched.sqlite3 alert identity, live open-alert MTM bps, and DuckLake 1.1 ACID AT (VERSION => n) rolling mature after-alert scorecard"
+why = "Delegates schema validation, Parquet serialization, and ACID time-travel snapshots strictly to pinned Pydantic v2, Polars, DuckDB, and graduated L1 DuckLake 1.1"
 
 [files."src/tier0_sota/live/sip_outcome_grader.py"]
 how = "integrate"
@@ -835,7 +842,7 @@ verified_date = "2026-11-27"
 alpacahq_active_admitted = ["alpacahq/alpaca-py (Apache-2.0, 0.45.0)", "alpacahq/alpaca-mcp-server (MIT, 2.4.1, off-repo paper-only plugin alpaca-sota-mcp)"]
 alpacahq_watches = ["alpacahq/alpaca-skills (Apache-2.0)", "alpacahq/cli (Apache-2.0)"]
 alpacahq_excluded = ["alpacahq/alpaca-trade-api-python (archived)", "alpacahq/pylivetrader (legacy zipline)", "alpacahq/alpaca-backtrader-api (banned backtrader)", "alpacahq/alpaca-zipline (unlicensed zipline)", "alpacahq/backtrader (archived GPL-3.0)", "alpacahq/Lean (archived)"]
-nautechsystems_active_admitted = ["nautechsystems/nautilus_trader (LGPL-3.0, 2.0.0rc9)"]
+nautechsystems_active_admitted = ["nautechsystems/nautilus_trader (LGPL-3.0, 2.0.0rc10)"]
 nautechsystems_watches = ["nautechsystems/nautilus_agents (LGPL-3.0, off hot path)", "nautechsystems/nautilus_engineering (LGPL-3.0)"]
 nautechsystems_excluded = ["nautechsystems/nautilus_ibapi (archived)", "nautechsystems/nautilus_experiments (archived)"]
 tradingview_active_admitted = ["tradingview/lightweight-charts (Apache-2.0)", "tradingview/fancy-canvas (MIT)", "https://mcp.tradingview.com/mcp (official OAuth 2.1, zero CDP)", "paulieb89/pinescript-mcp (MIT, 0.7.7)", "TradingView/ta/10", "TradingView/TechnicalRating/3", "STD;VWAP"]

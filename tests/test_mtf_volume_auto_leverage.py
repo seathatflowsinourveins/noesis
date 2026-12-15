@@ -429,7 +429,10 @@ def test_paper_farm_entry_planning_wave12a_compatibility_and_grand_ranking_align
     tmp_path: pathlib.Path,
 ) -> None:
     """paper_farm integrates Wave 12A decisive sizing, ADR-0039 auto-leverage, and grand ranking."""
-    sim = FaultInjectingAlpacaSim(session="PRE_MARKET")
+    from datetime import UTC, datetime, timedelta
+
+    causal_now = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=5)
+    sim = FaultInjectingAlpacaSim(session="PRE_MARKET", start=causal_now)
     sim.set_account(equity="100000", last_equity="100000", multiplier="4")
     sim.set_asset("NVDA", marginable=True, shortable=True, margin_requirement_long="25")
     sim.set_asset("KRSA", marginable=True, shortable=False, margin_requirement_long="50")

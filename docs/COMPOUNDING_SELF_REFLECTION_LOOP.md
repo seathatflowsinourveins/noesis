@@ -114,7 +114,7 @@ Orca automation `noesis-weekly-compounding-self-reflection`, branch `reflect/wee
 
    Time-sensitive:
    - `hftbacktest` `2.4.4` (`2025-12-10`, still the PyPI latest) turns `staleness_review_due` on `2026-12-11 UTC`, because the check is a strict `> 365` (`definitions.py:82`). The next **authorized** weekly run (after explicit qualification, fifth-hold confirmation in Item `57`, and owner release of the research freeze) must open that review.
-   - `nautilus_trader` stays pinned at `2.0.0rc9`. `2.0.0rc10` was published `2026-11-30`, no `2.0.0` GA exists, and `ga_reverification_required` stays `true`.
+   - `nautilus_trader` stays pinned at `2.0.0rc10`. `2.0.0rc10` was published `2026-11-30`, no `2.0.0` GA exists, and `ga_reverification_required` stays `true`.
    - `l15_formal_supply_chain_audit` was last generated `2026-11-30`.
 8. **Living ADRs.** Three read-only sweeps of the `40` accepted ADRs found `39` stale claims. Two sweeps hit their `15`-finding cap, so `39` is a lower bound.
    - **Decision-level:**

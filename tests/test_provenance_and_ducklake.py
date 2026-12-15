@@ -373,21 +373,24 @@ def test_ducklake_l11_watch_admission_and_l10_perspective_hygiene() -> None:
         (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
     )
     l11 = sota["earned_trigger_frontier_l11_to_l15"]["L11"]
-    assert "duckdb/ducklake" in l11["unadmitted_watch_candidates"]
-    assert l11["unadmitted_watch_candidates"].index("duckdb/ducklake") < l11[
-        "unadmitted_watch_candidates"
-    ].index("apache/iceberg-python")
+    assert "duckdb/ducklake" in l11["graduated_or_admitted_entries"]
+    assert "duckdb/ducklake" not in l11["unadmitted_watch_candidates"]
+    assert "duckdb/ducklake" in sota["active_winners_by_layer"]["L1"]["winners"]
     dl_cand = next(c for c in l11["candidates"] if c["slug"] == "duckdb/ducklake")
     assert dl_cand["spdx"] == "MIT"
     assert dl_cand["owner"] == "DuckDB Foundation"
+    assert dl_cand["status"] == "graduated"
+    assert dl_cand["graduated_to"] == "L1"
+    assert dl_cand["version"] == "1.1"
 
     # Zero paper-only L10 winner drift: perspective moved to L10 watches in both manifests.
     assert "finos/perspective" not in sota["active_winners_by_layer"]["L10"]["winners"]
     assert "finos/perspective" in sota["active_winners_by_layer"]["L10"]["watches"]
 
     up = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
-    assert "duckdb/ducklake" in up["layers"]["L1"]["watches"]
-    assert "duckdb/ducklake" in up["layers"]["L11"]["watches"]
+    assert "duckdb/ducklake" in up["layers"]["L1"]["winners"]
+    assert "duckdb/ducklake" not in up["layers"]["L1"]["watches"]
+    assert "duckdb/ducklake" not in up["layers"]["L11"]["watches"]
     assert "perspective" not in up["layers"]["L10"]["winners"]
     assert "perspective" in up["layers"]["L10"]["watches"]
 
