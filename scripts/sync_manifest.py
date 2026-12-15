@@ -3006,7 +3006,7 @@ def build_llm_harness_manifest(
             "superpowers_disabled": True,
             "clean_legacy_hooks_script": "scripts/grand_reset/clean_legacy_hooks.sh",
             "orca": {
-                "version": "1.4.308",
+                "version": "1.4.288",
                 "hook_root": "~/.orca/agent-hooks",
                 "claude_hooks_count": 16,
                 "codex_hooks_count": 9,
@@ -3050,7 +3050,7 @@ def build_llm_harness_manifest(
         "cross_session_messaging": {
             "tier1_cross_runtime": {
                 "runtime": "orca",
-                "version": "1.4.308",
+                "version": "1.4.288",
                 "endpoint": "127.0.0.1:16768",
                 "cli": "orca orchestration",
                 "primitives": [
