@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -3870,17 +3871,27 @@ def _fetch_loopback_json_checked(
     expected_type: type[Any] | None = None,
     timeout: float = 1.5,
 ) -> tuple[str, Any, str | None]:
-    """Fetch loopback JSON distinguishing transport refusal from HTTP/JSON/URL failures."""
+    """Fetch loopback JSON distinguishing connect refusal from HTTP/read/JSON/URL failures."""
     if _normalize_loopback_service_url(url) is None:
         return "disallowed_url", None, "non_loopback_or_malformed_url"
     try:
-        with _NO_REDIRECT_OPENER.open(url, timeout=timeout) as resp:  # noqa: S310
-            raw_body = resp.read().decode("utf-8", errors="replace")
+        resp = _NO_REDIRECT_OPENER.open(url, timeout=timeout)  # noqa: S310
     except urllib.error.HTTPError as exc:
         return "http_error", None, f"http_{exc.code}"
-    except (OSError, urllib.error.URLError) as exc:
+    except http.client.HTTPException as exc:
+        return "response_read_error", None, type(exc).__name__
+    except urllib.error.URLError as exc:
         reason = getattr(exc, "reason", exc)
+        if isinstance(reason, http.client.HTTPException):
+            return "response_read_error", None, type(reason).__name__
         return "transport_error", None, type(reason).__name__
+    except (OSError, TimeoutError) as exc:
+        return "transport_error", None, type(exc).__name__
+    try:
+        with resp:
+            raw_body = resp.read().decode("utf-8", errors="replace")
+    except (http.client.HTTPException, OSError, TimeoutError) as exc:
+        return "response_read_error", None, type(exc).__name__
     try:
         parsed = json.loads(raw_body)
     except (json.JSONDecodeError, ValueError):
@@ -3941,6 +3952,22 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
         prom_base, prom_rules, prom_status, prom_detail = _fetch_loopback_json_first(
             prom_candidates, "/api/v1/rules", {}, expected_type=dict
         )
+        if prom_status == "ok":
+            raw_p_status = prom_rules.get("status") if isinstance(prom_rules, dict) else None
+            raw_p_data = prom_rules.get("data") if isinstance(prom_rules, dict) else None
+            if raw_p_status != "success":
+                err_msg = (
+                    prom_rules.get("error") or raw_p_status or "missing_status"
+                    if isinstance(prom_rules, dict)
+                    else "invalid_payload"
+                )
+                prom_status, prom_detail, prom_rules = "api_error", str(err_msg), {}
+            elif not isinstance(raw_p_data, dict) or not isinstance(raw_p_data.get("groups"), list):
+                prom_status, prom_detail, prom_rules = (
+                    "invalid_json",
+                    "missing_or_invalid_data_groups",
+                    {},
+                )
     am_source = _service_source_label("alertmanager", am_base, 19093)
     prom_source = _service_source_label("prometheus", prom_base, 19090)
     prom_ui_base = prom_base or (

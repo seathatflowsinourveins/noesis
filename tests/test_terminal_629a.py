@@ -2569,6 +2569,7 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
         }
     ]
     prom_payload = {
+        "status": "success",
         "data": {
             "groups": [
                 {
@@ -2591,7 +2592,7 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
                     ]
                 }
             ]
-        }
+        },
     }
 
     def _fake_item701(url: str, default: Any, timeout: float = 1.5) -> Any:
@@ -2654,8 +2655,42 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
         {"/api/v2/alerts": (200, "{not-json", {}), "/api/v1/rules": (200, '["wrong-type"]', {})}
     )
     empty_srv, empty_port, _ = _start_stub(
-        {"/api/v2/alerts": (200, "[]", {}), "/api/v1/rules": (200, '{"data":{"groups":[]}}', {})}
+        {
+            "/api/v2/alerts": (200, "[]", {}),
+            "/api/v1/rules": (200, '{"status":"success","data":{"groups":[]}}', {}),
+        }
     )
+    prom_err_srv, prom_err_port, _ = _start_stub(
+        {
+            "/api/v2/alerts": (200, "[]", {}),
+            "/api/v1/rules": (200, '{"status":"error","error":"storage_corrupt"}', {}),
+        }
+    )
+    prom_empty_obj_srv, prom_empty_obj_port, _ = _start_stub(
+        {"/api/v2/alerts": (200, "[]", {}), "/api/v1/rules": (200, "{}", {})}
+    )
+    prom_bad_data_srv, prom_bad_data_port, _ = _start_stub(
+        {
+            "/api/v2/alerts": (200, "[]", {}),
+            "/api/v1/rules": (200, '{"status":"success","data":[1]}', {}),
+        }
+    )
+    trunc_srv_hits: list[str] = []
+
+    class _TruncHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            trunc_srv_hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "500")
+            self.end_headers()
+            self.wfile.write(b'{"partial": true')
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    trunc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TruncHandler)
+    trunc_port = trunc_srv.server_address[1]
+    threading.Thread(target=trunc_srv.serve_forever, daemon=True).start()
     dead_port = _closed_port()
 
     try:
@@ -2734,6 +2769,37 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
         assert leg_am_hits == [] and leg_prom_hits == []
         assert {r["state"] for r in json_err_rows} == {"SOURCE_INVALID_JSON"}
 
+        # 5b. Primary truncated body (IncompleteRead) never falls back (SOURCE_RESPONSE_READ_ERROR).
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{trunc_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{trunc_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        trunc_rows = openbb_main.live_momentum_alerts()
+        assert leg_am_hits == [] and leg_prom_hits == []
+        assert {r["state"] for r in trunc_rows} == {"SOURCE_RESPONSE_READ_ERROR"}
+
+        # 5c. Prometheus error/empty/malformed-data envelopes never masquerade as healthy empty [].
+        monkeypatch.setattr(
+            openbb_main, "_DEFAULT_ALERTMANAGER_URLS", (f"http://127.0.0.1:{empty_port}",)
+        )
+        for srv_port, expected_state in (
+            (prom_err_port, "SOURCE_API_ERROR"),
+            (prom_empty_obj_port, "SOURCE_API_ERROR"),
+            (prom_bad_data_port, "SOURCE_INVALID_JSON"),
+        ):
+            monkeypatch.setattr(
+                openbb_main, "_DEFAULT_PROMETHEUS_URLS", (f"http://127.0.0.1:{srv_port}",)
+            )
+            bad_prom_rows = openbb_main.live_momentum_alerts()
+            assert len(bad_prom_rows) == 1
+            assert bad_prom_rows[0]["state"] == expected_state
+
         # 6. Both sources unavailable never masquerade as healthy empty [].
         monkeypatch.setattr(
             openbb_main, "_DEFAULT_ALERTMANAGER_URLS", (f"http://127.0.0.1:{dead_port}",)
@@ -2773,6 +2839,10 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
             bad_http_srv,
             bad_json_srv,
             empty_srv,
+            prom_err_srv,
+            prom_empty_obj_srv,
+            prom_bad_data_srv,
+            trunc_srv,
         ):
             srv.shutdown()
             srv.server_close()

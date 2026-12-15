@@ -7526,3 +7526,185 @@ def test_detect_local_mcp_parity_no_unmeasured_verified_pass_d2a02(
     assert missing_no_smoke["nautilus_engine"]["tools_count"] == 0
     assert missing_no_smoke["nautilus_engine"]["tools_verified"] == 0
     assert missing_no_smoke["nautilus_engine"]["status"] == "UNAVAILABLE"
+
+
+def test_item1041_astra_r1_adversarial_fit_quickstart_pine_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Adversarial regression matrix for PR #402 Astra R1 findings (P1-1..P1-4, P2-1..P2-2)."""
+    from tier0_sota.tv import tickets as tickets_mod
+
+    valid_fit = {
+        "schema_version": "tier0.early-mover-tuning.v1",
+        "generated_at_utc": "2026-12-14T10:00:00Z",
+        "tuning_run_id": "run-fit-alpha",
+        "cohort_id": "cohort-oct01",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
+        "sessions": {
+            "train_start": "2026-09-08",
+            "train_end": "2026-09-25",
+            "val_start": "2026-09-26",
+            "val_end": "2026-10-01",
+        },
+        "best_weights": {"move_weight": 4.0},
+        "validation_metrics": {"recall_at_top15": 0.72, "top_k": 15},
+        "provenance": {
+            "strict_fit_only": True,
+            "sealed_holdout_2026_10_02_to_2026_10_15_touched": False,
+            "postwall_columns_included": False,
+        },
+    }
+    assert tickets_mod._summarize_early_mover_tuning(valid_fit)["present"] is True
+
+    # P1-1a: Date > 2026-10-01 hidden in a mapping KEY (not value) is rejected.
+    bad_key_date = {**valid_fit, "daily_scores": {"2026-10-08": 0.91}}
+    assert tickets_mod._summarize_early_mover_tuning(bad_key_date)["present"] is False
+
+    # P1-1b: Non-boolean postwall/touched flag at top-level or nested metadata is rejected.
+    bad_top_flag = {**valid_fit, "postwall_columns_included": "false"}
+    assert tickets_mod._summarize_early_mover_tuning(bad_top_flag)["present"] is False
+    bad_nested_flag = {**valid_fit, "metadata": {"holdout_leak_checked": "no"}}
+    assert tickets_mod._summarize_early_mover_tuning(bad_nested_flag)["present"] is False
+
+    # P1-1c: Quarantined Dec-4 SHA prefix nested under metadata is rejected.
+    bad_nested_sha = {**valid_fit, "metadata": {"parent_artifact_sha256": "9769c83ddeadbeef"}}
+    assert tickets_mod._summarize_early_mover_tuning(bad_nested_sha)["present"] is False
+    bad_nested_q = {**valid_fit, "metadata": {"quarantined": True}}
+    assert tickets_mod._summarize_early_mover_tuning(bad_nested_q)["present"] is False
+
+    # P1-2: Cross-file fallback rejects missing cohort or missing weights (never None == None).
+    no_cohort_p = {
+        k: v
+        for k, v in valid_fit.items()
+        if k not in {"cohort_id", "sessions", "validation_metrics"}
+    }
+    no_cohort_p["train_start"] = "2026-09-08"
+    no_cohort_p["train_end"] = "2026-09-25"
+    no_cohort_s = {
+        **no_cohort_p,
+        "val_start": "2026-09-26",
+        "val_end": "2026-10-01",
+        "holdout_metrics": {"calibrated": {"recall_at_k": 0.55, "top_k": 15}},
+    }
+    assert (
+        tickets_mod._documents_match_same_fit_run(
+            no_cohort_p, no_cohort_s, declared_cutoff="2026-10-01"
+        )
+        is False
+    )
+    no_weights_p = {k: v for k, v in valid_fit.items() if k != "best_weights"}
+    no_weights_s = {k: v for k, v in valid_fit.items() if k != "best_weights"}
+    assert (
+        tickets_mod._documents_match_same_fit_run(
+            no_weights_p, no_weights_s, declared_cutoff="2026-10-01"
+        )
+        is False
+    )
+
+    # P1-3: Quickstart rejects legacy unvalidated present=True dicts, never mixes distinct runs,
+    # and _summarize_starred_frontier_landscape never defaults prewall_cutoff to 2026-10-15.
+    qs_legacy = tickets_mod.render_tv_layout_quickstart_markdown(
+        {
+            "active_session": "RTH",
+            "early_mover_tuning_summary": {"present": True, "recall_at_top15": 0.99},
+            "historical_early_mover_audit_summary": {"present": True, "recall_at_top15": 0.88},
+        }
+    )
+    assert "Held back" in qs_legacy
+    assert "99.0%" not in qs_legacy and "88.0%" not in qs_legacy
+
+    qs_diff_runs = tickets_mod.render_tv_layout_quickstart_markdown(
+        {
+            "active_session": "RTH",
+            "historical_early_mover_audit_summary": {
+                "present": True,
+                "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                "declared_fit_cutoff_iso": "2026-09-25",
+                "source_doc_sha256": "a" * 64,
+                "tuning_run_id": "run-audit-1",
+                "recall_at_top15": 0.60,
+                "median_time_to_first_detect_mins": None,
+            },
+            "early_mover_tuning_summary": {
+                "present": True,
+                "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                "declared_fit_cutoff_iso": "2026-10-01",
+                "source_doc_sha256": "b" * 64,
+                "tuning_run_id": "run-tune-2",
+                "recall_at_top15": 0.95,
+                "median_time_to_first_detect_mins": 4.2,
+            },
+        }
+    )
+    assert "60.0%" in qs_diff_runs
+    assert "4.2m" not in qs_diff_runs
+    assert "2026-09-25" in qs_diff_runs
+
+    frontier_no_cutoff = tickets_mod._summarize_starred_frontier_landscape({"schema_version": "v1"})
+    assert frontier_no_cutoff["prewall_cutoff"] == "not declared"
+
+    # P1-4: refresh_tv_mcp_sync_receipt requires passed_sha == disk_sha (empty pine_shas => False)
+    # and refresh_tickets_from_paths detects mid-run tampering against synced_pine_shas.
+    pack_dir = tmp_path / "pack_p1_4"
+    synced = tickets_mod.sync_pine_scripts_to_pack(pack_dir, write=True)
+    assert len(synced) == len(tickets_mod.CANONICAL_PINE_SCRIPTS)
+    (pack_dir / "tv_mcp_sync_receipt.json").write_text(
+        json.dumps({"official_tv_mcp": {"status": "SYNCED"}}), encoding="utf-8"
+    )
+    rec_empty_passed = tickets_mod.refresh_tv_mcp_sync_receipt(
+        out_dir=pack_dir,
+        manifest_dir=tmp_path,
+        doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
+        order_presets={"symbol_order_cards": []},
+        watchlist_payload={"watchlists": {}},
+        pine_shas={},
+        write=False,
+    )
+    assert rec_empty_passed["pine_destination_parity_ok"] is False
+
+    rec_matched = tickets_mod.refresh_tv_mcp_sync_receipt(
+        out_dir=pack_dir,
+        manifest_dir=tmp_path,
+        doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
+        order_presets={"symbol_order_cards": []},
+        watchlist_payload={"watchlists": {}},
+        pine_shas=synced,
+        write=False,
+    )
+    assert rec_matched["pine_destination_parity_ok"] is True
+
+    # Tamper one destination file after sync -> receipt write with require_complete_pine_pack fails.
+    first_pine = pack_dir / tickets_mod.CANONICAL_PINE_SCRIPTS[0]
+    first_pine.write_text("// tampered\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Pine destination hash verification failed"):
+        tickets_mod.refresh_tv_mcp_sync_receipt(
+            out_dir=pack_dir,
+            manifest_dir=tmp_path,
+            doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
+            order_presets={"symbol_order_cards": []},
+            watchlist_payload={"watchlists": {}},
+            pine_shas=synced,
+            write=True,
+            require_complete_pine_pack=True,
+        )
+
+    # P2-1: Contradictory explicit top_k != 15 withholds recall_at_top15 even if key is present.
+    bad_topk_tune = {
+        **valid_fit,
+        "validation_metrics": {"recall_at_top15": 0.81, "top_k": 10},
+    }
+    assert tickets_mod._summarize_early_mover_tuning(bad_topk_tune)["recall_at_top15"] is None
+    bad_topk_hist = {
+        **valid_fit,
+        "prewall_benchmark": {"recall_at_top15": 0.81, "top_k": 10},
+    }
+    assert tickets_mod._summarize_historical_audit(bad_topk_hist)["recall_at_top15"] is None
+
+    # P2-2: Non-native destination directory is rejected fail-closed before mkdir/write,
+    # and _resolve_repo_pine_dir never falls back to a rejected non-native _REPO_PINE_DIR.
+    non_native_dest = tmp_path / "non_native_dest" / "nested"
+    monkeypatch.setattr(tickets_mod, "_is_native_pine_source_dir", lambda _p: False)
+    assert tickets_mod.sync_pine_scripts_to_pack(non_native_dest, write=True) == {}
+    assert not non_native_dest.exists()
+    assert tickets_mod._resolve_repo_pine_dir() == Path("/nonexistent")
