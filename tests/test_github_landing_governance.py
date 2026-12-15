@@ -4830,16 +4830,20 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            'env -u INSPECT_LOG_DIR TMPDIR="$HOME/.cache/pytest-tmp" OMP_NUM_THREADS=1 '
-            "MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
-            "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
-            '"$HOME"/noesis/.venv/bin/python -m pytest -p no:xdist -p no:cacheprovider '
-            '--basetemp="$TMPDIR/k1027b-f800-delta01" '
-            "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_item1027_observer_feed_boundary.py"
+            "export TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 MKL_NUM_THREADS=1 "
+            "OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
+            "RAYON_NUM_THREADS=1; base=$TMPDIR/w22-p2fix-delta; env -u INSPECT_LOG_DIR "
+            "-u TIER0_MARKET_DATA_ROOT TIER0_DATA_ROOT=$base/data "
+            "SOTA_DATA_ROOT=$base/data TIER0_STATE_ROOT=$base/state nice -n 19 "
+            "$HOME/noesis/.venv/bin/python -m pytest -p no:xdist --basetemp=$base -p "
+            "no:cacheprovider --junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1027_observer_feed_boundary.py "
+            "tests/test_wave22_tv_quote_integrity_and_scenarios.py "
+            "-q --tb=short && sed -i '' -E 's/ hostname=\"[^\"]*\"//' "
+            ".github/test-durations-delta.xml"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T18:44:23.393494+00:00",
+        "measured_at": "2026-12-15T20:23:01Z",
         "base_pair_count": 9705,
         "base_pairs_sha256": "1e3f7f14acedcf4540d539598ffaf800aa4db17541dd683f67ac9f23d4064621",
         "unchanged_pair_count": 9705,
@@ -4994,15 +4998,67 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "test_other_empty_bars_raise_for_selected_feed"
                 "[2026-12-24 21:00-CLOSED-SIP]"
             ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_causal_scenario_cohorts_and_avwap_parity"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_enriched_session_vwap_fallback_preserves_proxy_provenance"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_overnight_display_matches_bridge"
+                "[boats]"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_overnight_display_matches_bridge"
+                "[legacy]"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_overnight_display_matches_bridge"
+                "[post-midnight]"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_overnight_display_matches_bridge"
+                "[sip]"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_paper_farm_rpm_resolution_and_tv_fallback"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_pine_bar_close_overnight_badge_and_alert_share_mechanism"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_quote_integrity_preserves_signed_diagnostics"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_same_scan_clock_skew_merges_enrichment_while_cross_scan_replaces"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_scenario_evidence_cannot_cross_observation_times"
+            ),
+            (
+                "tests/test_wave22_tv_quote_integrity_and_scenarios.py::"
+                "test_wave22_accepted_adrs_pins_and_risk_digest"
+            ),
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "c0c26726693d200aeeed7841a126f658dfebc8a96309b8e183566033c3655989",
-        "delta_pairs_sha256": "673d82fb2459bbd7282ff9ec86f84f66d5bc9151982a2f3aa72e9af25300c382",
+        "junit_xml_sha256": "2fa476a1effceeea153a37a345fce6cfe5fa449b3b8628ac3b2ac8e70c35b5b7",
+        "delta_pairs_sha256": "197721e4d5ab5f812e5da00c88550b68c86eab5dc49dc32b551c9c7d2304a6a0",
     },
-    "pair_count": 9737,
-    "pairs_sha256": "16afbce07e65e93d70fd867fe06bfa2cb1e8cfb7f8d55488a50b337826705a9f",
-    "provenance_sha256": "235d164601b7bfe1b18be7a7097d31afff5218db12eb00beb10347972c3ba67b",
+    "pair_count": 9749,
+    "pairs_sha256": "b6cbac3d1dcd221a9f3b5f7b38a4d512ceecdd1f9b0341b01fb0099f1b2e62d1",
+    "provenance_sha256": "40bc244ab1a6b9a1ab985905134aec26a418aac6899d6900dc9db807f0eec0b4",
 }
 
 

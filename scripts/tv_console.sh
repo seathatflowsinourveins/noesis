@@ -223,11 +223,15 @@ tv_watchlist_payload() {
 tv_sync_pine() {
   mkdir -p "${TIER0_PACK_DIR}"
   local f dest sha
+  local -a digest=(sha256sum)
+  if ! command -v sha256sum >/dev/null 2>&1; then
+    digest=(shasum -a 256)
+  fi
   for f in "${TIER0_REPO_ROOT}"/pine/*.pine; do
     [[ -f "$f" ]] || continue
     dest="${TIER0_PACK_DIR}/$(basename "$f")"
     cp -f "$f" "$dest"
-    sha="$(sha256sum "$dest" | awk '{print $1}')"
+    sha="$("${digest[@]}" "$dest" | awk '{print $1}')"
     printf '[PINE-SYNC] %s sha256=%s\n' "$(basename "$f")" "$sha"
   done
 }

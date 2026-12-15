@@ -8,7 +8,7 @@ Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & p
 
 - **Non-Repainting Pine v6:** All 4 scripts in `pine/` enforce `barstate.isconfirmed`, `gaps=barmerge.gaps_off`, and `lookahead=barmerge.lookahead_off`.
 - **Fail-Closed Alert Bridge:** Every inbound alert validates against Draft 2020-12 `src/tier0_sota/tv/schema_v1.json` in `src/tier0_sota/tv/bridge.py` (`TvAlertV1`, `extra="forbid"`) with `qty = 1`, `semi_auto_confirmed = false`, `60s` re-entry cooldown, exact `Decimal` Rule-612 inward stops (`<= 2.00%` cap, Z3-proven in `evals/formal_risk_z3.py`), `MAX_INPUT_AGE_MS = 900_000` (15m) on `--live-intake`, and fail-closed live endpoint refusal (`paper-api` / Paper `:4002` only).
-- **Zero Custom HTTP Server & Zero CDP Boundary:** `rules/zero_self_invention.yml` (`no-custom-dashboard-server`, `no-raw-http-socket-in-src`) prohibits custom Python HTTP webhook servers, and [ADR-0027](adr/ADR-0027.md) blocks TradingView Desktop CDP attachment (`:9223`), unofficial scrapers, and proprietary SaaS webhook relays (including TradersPost's commercial SaaS relay). For official first-party watchlist CRUD, alert management, and Pine v6 compilation/backtesting without CDP, connect TradingView's hosted Streamable HTTP + OAuth 2.1 MCP (`https://mcp.tradingview.com/mcp`) at the user/IDE level (see Section 7). Live auto-refreshing analytics run via upstream `L10` portals (`FINOS Workspace :1420`, `OpenBB :6900`, `Caddy :8793/tv_sota_pack/`, `DuckDB SQL UI :4213`, `Grafana :3001`, `Dagster :3000`).
+- **Zero Custom HTTP Server & Zero CDP Boundary:** `rules/zero_self_invention.yml` (`no-custom-dashboard-server`, `no-raw-http-socket-in-src`) prohibits custom Python HTTP webhook servers, and [ADR-0027](adr/ADR-0027.md) blocks TradingView Desktop CDP attachment (`:9223`), unofficial scrapers, and proprietary SaaS webhook relays (including TradersPost's commercial SaaS relay). For official first-party watchlist CRUD, alert management, and Pine v6 compilation/backtesting without CDP, connect TradingView's hosted Streamable HTTP + OAuth 2.1 MCP (`https://mcp.tradingview.com/mcp`) at the user/IDE level (see Section 7). Live auto-refreshing analytics run via upstream `L10` portals (`FINOS Workspace :1420`, `OpenBB :16902`, `Caddy :8793/tv_sota_pack/`, `DuckDB SQL UI :4213`, `Grafana :3001`, `Dagster :3000`).
 - **Paper-Only Capacity vs Dormant Stage-5 Reference Spec (`src/tier0_sota/engine.py:EXECUTION_VENUE_PROFILES`, [ADR-0020](adr/ADR-0020.md)):**
 
 | Venue Profile | Environment | Rate Limit | Exit Reserve | Status |
@@ -20,14 +20,18 @@ Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & p
 
 ---
 
+TV launchers supply `TIER0_ALPACA_RPM=1000` by default. Standalone tickets use Paper Farm’s standard 200 RPM profile when the setting is missing or invalid. Paper Farm validates configured profile names and numeric limits.
+
 ## 2. Four-Script Non-Repainting Pine v6 Suite (`pine/*.pine`)
+
+The four scripts expose **48 executable `alertcondition()` hooks** in the order below (`26/0/4/18`). Strategy order-fill messages and `alert()` calls are counted separately. The strategy retains `calc_on_order_fills=true` for immediate fill protection and isolates fill recalculations from confirmed-bar decisions. Keep telemetry-only defaults.
 
 | Script | Kind / Pane | Role & Alert Emission |
 |---|---|---|
-| `pine/tier0_omni_sota_24x5.pine` | `indicator()` / Pane 0 | 8 Omni presets (`OMNI_ORDER_PRESET_CATALOG`), `OrderPresetCard` UDT HUD, 4-tier R-lock + VWAP bands, `alert(emit_alert_json(...), alert.freq_once_per_bar_close)` (`script_kind: "indicator"`) + 11 `alertcondition()` hooks. |
-| `pine/tier0_sota_strategy_24x5.pine` | `strategy()` / Pane 0 Tester | Strategy Tester execution parity (`default_qty_value=1`, `0.04%` commission, `-1.50%` `strategy.risk.max_intraday_loss`, flatten-first auto-reverse, `60s` cooldown) emitting `TvAlertV1` JSON (`script_kind: "strategy"`) via `//@strategy_alert_message {{strategy.order.alert_message}}`. |
+| `pine/tier0_omni_sota_24x5.pine` | `indicator()` / Pane 0 | 8 Omni presets (`OMNI_ORDER_PRESET_CATALOG`), `OrderPresetCard` UDT HUD, 4-tier R-lock + VWAP bands, `alert(emit_alert_json(...), alert.freq_once_per_bar_close)` (`script_kind: "indicator"`) + 26 `alertcondition()` hooks. |
+| `pine/tier0_sota_strategy_24x5.pine` | `strategy()` / Pane 0 Tester | 0 `alertcondition()` hooks. Strategy Tester execution parity (`default_qty_value=1`, `0.04%` commission, `-1.50%` `strategy.risk.max_intraday_loss`, flatten-first auto-reverse, `60s` cooldown) emitting `TvAlertV1` JSON (`script_kind: "strategy"`) via `//@strategy_alert_message {{strategy.order.alert_message}}`. |
 | `pine/tier0_market_regime.pine` | `indicator()` / Pane 1 | Multi-feed `SPY`/`QQQ`/`SOXX`/`RSP`/`VIX`/`TLT` 0–100 health gauge, discrete `-1/0/+1` causal regime, `DIRECT_SHORT_ETB` vs `SOXS`/`SQQQ` directive + 4 `alertcondition()` hooks. |
-| `pine/tier0_darkpool_uv_buildup.pine` | `indicator()` / Pane 2 | RVOL Z-score histogram, 3-bar volume velocity ramp (`VBR`), Hidden-Volume Ratio (`HVR`), VWAP-pin absorption, session CVD divergence + 6 `alertcondition()` hooks. |
+| `pine/tier0_darkpool_uv_buildup.pine` | `indicator()` / Pane 2 | RVOL Z-score histogram, 3-bar volume velocity ramp (`VBR`), Hidden-Volume Ratio (`HVR`), VWAP-pin absorption, session CVD divergence + 18 `alertcondition()` hooks. |
 
 ---
 
@@ -40,7 +44,7 @@ Every 60s via WSL2 systemd `tier0-paper-farm-observe.timer` (or on demand via `j
 3. `tv_order_presets.json` + `TV_ORDER_PRESET_CARDS.md` — `3 x 4` NATR×Session matrix, 8 Omni presets, 4-tier R-lock ladder, copy-ready TV Order Panel cards, and venue order-handle parity metadata (`6,000 rpm` Paper Farm with `ALPACA_PAPER_1000` + `IBKR_PAPER_4002` / `3,600 rpm` at `ALPACA_PAPER_200`; `ALPACA_LIVE_PRO_LINE_1000` `1,000 rpm` ADR-0029 Tier 1–2 standing / Tier 3 gated).
 4. `staged_scan_presets.json` — Scanner-owned `tier0.staged-tv-presets.v1` snapshot (isolated from manual history).
 5. `staged_tv_presets.json` — Manual/Pine alert bridge history (`alert_id`-deduplicated, `semi_auto_confirmed = false`, `qty = 1`).
-6. `finos_tv_cockpit.json` — Zero-import live cockpit export (`@finos-workspace/plotly-charts@2.5.0`, `openbb_rows`, `tradingview/lightweight-charts` v5 markers & rungs) consumed by FINOS (`http://localhost:1420/`) and OpenBB (`http://127.0.0.1:6900/widgets.json`).
+6. `finos_tv_cockpit.json` supplies display rows to stock AG Grid / FINOS (`http://127.0.0.1:1420/`). OpenBB serves the catalog at `http://127.0.0.1:16902/widgets.json` with **34 widgets / 6 tabs**. [Tab #6](adr/ADR-0050.md) shows advisory five-pillar ranks and eleven-sector rotation.
 7. `tv_compounding_manifest.json` — Deterministic counts, Paper Farm lane mapping, and 4-script SHA-256 digests feeding `paper_farm_live_performance_manifest.json`, Dagster (`:3000`), Grafana (`:3001`), `nautilus-engine` MCP, and `just reflect` (MLflow/Optuna/DSPy/XERJ).
 8. `tv_half_auto_audit.duckdb` + `tv_staged_presets.parquet` — 30-column DuckDB audit log (incl. `venue_profile` and `status`) + atomic read-only Parquet mirror for DuckDB SQL UI (`http://127.0.0.1:4213/`).
 9. `tier0_omni_sota_24x5.pine`, `tier0_sota_strategy_24x5.pine`, `tier0_market_regime.pine`, `tier0_darkpool_uv_buildup.pine` — SHA-256 synced pack copies.
@@ -64,6 +68,8 @@ Every 60s via WSL2 systemd `tier0-paper-farm-observe.timer` (or on demand via `j
 4. `AMEX:SOXS` (`1m` + `CRASH_DEFENSIVE_INVERSE`) | 5. `NASDAQ:SQQQ` (`1m` + `CRASH_DEFENSIVE_INVERSE`) | 6. Active ETB Leader Short (`1m`)
 
 ### Layout C — 2-Pane 24/5 Overnight Monitor (`20:00–04:00 ET`, IBKR)
+
+From December 6, 2026, the Pine strategy and ticket presets use the bar-close or ticket clock in New York. The overnight badge reads `20:00-21:00 BOATS-ONLY` until 20:59 ET and `21:00-04:00 SIP 23x5` from 21:00 ET. BOATS remains the Alpaca fallback during SIP hours. Before cutover the full overnight window uses BOATS. The schedule cannot verify which feed supplied a quote. See [ADR-0013](adr/ADR-0013.md) and [ADR-0051](adr/ADR-0051.md).
 
 - **Left (`65%`):** Active Mover (`1m`, Ext Hours ON) with `OVERNIGHT_24X5_IBKR` (`<= 1.00%` stop cap, `50 bps` `STOP_LIMIT` collar).
 - **Right (`35%`):** `AMEX:SPY` or `NASDAQ:SOXX` (`5m`) with `T0_MKT_STATUS`.
@@ -140,7 +146,7 @@ tv-presets                                     # Display copy-ready TV Order Pre
 tv-ingest -Clipboard -Venue IBKR -LiveIntake   # Validate & stage TV alert JSON from clipboard
 tv-stage -Symbol NVDA -Side SELL -Price 146.85 -StopPrice 148.68 -NatrPct 0.012
 tv-confirm-paper -AlertId <16-hex-alert-id> -DryRun   # Paper-only fnox --profile paper precheck
-tv-portals                                     # Open FINOS :1420, OpenBB :6900, Grafana :3001, Dagster :3000, DuckDB :4213, Caddy :8793
+tv-portals                                     # Open FINOS :1420, OpenBB :16902, Grafana :3001, Dagster :3000, DuckDB :4213, Caddy :8793
 tv-e2e                                         # Run ruff, ty, and pytest tests/test_tv_automation.py
 ```
 
