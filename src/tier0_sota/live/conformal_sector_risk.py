@@ -11,7 +11,7 @@ import hashlib
 import json
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from decimal import ROUND_DOWN, Decimal, InvalidOperation, localcontext
 from importlib.metadata import version
@@ -25,7 +25,7 @@ import polars as pl
 from tier0_sota.live.all_market_sector_ranker import GICS_SECTORS
 
 if TYPE_CHECKING:
-    from mapie.regression import SplitConformalRegressor
+    from mapie.regression import SplitConformalRegressor, TimeSeriesRegressor
 
 SCHEMA_VERSION: Final = "tier0.conformal-sector-risk.v1"
 FIT_CUTOFF_UTC: Final = datetime(2026, 10, 1, 23, 59, 59, tzinfo=UTC)
@@ -51,6 +51,14 @@ def _canonical(data: Mapping[str, Any]) -> bytes:
     return json.dumps(data, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
 
 
+def roundtrip_cost_from_per_side_bps(per_side_bps: float) -> float:
+    """TCA charges each leg. The conformal hurdle is twice this round trip (4x per side)."""
+    cost = 2 * float(per_side_bps)
+    if isinstance(per_side_bps, bool) or cost < 0 or not math.isfinite(2 * cost):
+        raise ValueError("expected finite non-negative per-side cost and hurdle")
+    return cost
+
+
 @dataclass(frozen=True, slots=True)
 class BreakoutObservation:
     ts_utc: datetime
@@ -71,8 +79,8 @@ class ConformalDisarmVerdict:
     order_eligible: Literal[False] = field(default=False, init=False)
 
 
-class ConformalBreakoutDisarmer:
-    """Split conformal regression on disjoint, ordered FIT and calibration observations."""
+class _ConformalDisarmer:
+    """Shared input validation and advisory cost gate for both MAPIE estimators."""
 
     def __init__(
         self,
@@ -86,19 +94,17 @@ class ConformalBreakoutDisarmer:
         self._cutoff = _cutoff(fit_cutoff_utc)
         self._confidence = float(confidence_level)
         self._minimum = min_samples
-        self._model: SplitConformalRegressor | None = None
-        self._payload: bytes | None = None
         self._calibration_samples = 0
 
-    def _split(
-        self, rows: Sequence[BreakoutObservation]
-    ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
+    def _arrays(
+        self, rows: Sequence[BreakoutObservation], *, strict_clocks: bool = False
+    ) -> tuple[np.ndarray, np.ndarray, list[datetime]]:
         if len(rows) < self._minimum:
             raise ValueError("insufficient fit or calibration samples")
         clocks = [_utc(row.ts_utc) for row in rows]
         if max(clocks) > self._cutoff:
             raise ValueError("observation after fit cutoff")
-        if any(a > b for a, b in pairwise(clocks)):
+        if any(a > b or (strict_clocks and a == b) for a, b in pairwise(clocks)):
             raise ValueError("observations must be chronological")
         x = np.asarray([row.features for row in rows], dtype=float)
         y = np.asarray([row.target_bps for row in rows], dtype=float)
@@ -106,6 +112,66 @@ class ConformalBreakoutDisarmer:
             raise ValueError("expected feature vectors and scalar targets")
         if not np.isfinite(x).all() or not np.isfinite(y).all():
             raise ValueError("non-finite fit or calibration observation")
+        return x, y, clocks
+
+    def _evaluate(
+        self,
+        model: SplitConformalRegressor | TimeSeriesRegressor | None,
+        features: Sequence[float],
+        roundtrip_cost_bps: float,
+    ) -> ConformalDisarmVerdict:
+        floor = 2 * float(roundtrip_cost_bps)
+        x = np.asarray(features, dtype=float)
+        lower = upper = point = None
+        reason = None
+        if not math.isfinite(floor) or not np.isfinite(x).all():
+            reason = "CONFORMAL_NON_FINITE_FEATURES"
+        elif floor < 0:
+            raise ValueError("roundtrip cost must be non-negative")
+        elif model is None:
+            reason = "CONFORMAL_UNCALIBRATED"
+        else:
+            from mapie.regression import TimeSeriesRegressor
+
+            if isinstance(model, TimeSeriesRegressor):
+                # ACI can legitimately widen to an unbounded interval after misses.
+                with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+                    prediction, bounds = model.predict(
+                        x[None, :], confidence_level=self._confidence, allow_infinite_bounds=True
+                    )
+            else:
+                prediction, bounds = model.predict_interval(x[None, :])
+            if bounds[0, 0, 0] == -math.inf and bounds[0, 1, 0] == math.inf:
+                reason = "CONFORMAL_UNBOUNDED_INTERVAL"
+            elif not np.isfinite(prediction).all() or not np.isfinite(bounds).all():
+                reason = "CONFORMAL_NON_FINITE_FEATURES"
+            else:
+                point = float(prediction[0])
+                lower, upper = float(bounds[0, 0, 0]), float(bounds[0, 1, 0])
+                if lower <= floor:
+                    reason = "CONFORMAL_LOWER_BOUND_BELOW_COST"
+        return ConformalDisarmVerdict(
+            lower,
+            upper,
+            point,
+            floor if math.isfinite(floor) else None,
+            reason is not None,
+            reason,
+            self._cutoff,
+            self._calibration_samples,
+        )
+
+
+class ConformalBreakoutDisarmer(_ConformalDisarmer):
+    """Split conformal regression on disjoint, ordered FIT and calibration observations."""
+
+    _model: SplitConformalRegressor | None = None
+    _payload: bytes | None = None
+
+    def _split(
+        self, rows: Sequence[BreakoutObservation]
+    ) -> tuple[np.ndarray, np.ndarray, list[dict[str, Any]]]:
+        x, y, clocks = self._arrays(rows)
         records = [
             {"ts_utc": t.isoformat(), "features": features.tolist(), "target_bps": float(target)}
             for t, features, target in zip(clocks, x, y, strict=True)
@@ -152,35 +218,7 @@ class ConformalBreakoutDisarmer:
     def evaluate_candidate(
         self, features: Sequence[float], *, roundtrip_cost_bps: float
     ) -> ConformalDisarmVerdict:
-        floor = 2 * float(roundtrip_cost_bps)
-        x = np.asarray(features, dtype=float)
-        lower = upper = point = None
-        reason = None
-        if not math.isfinite(floor) or not np.isfinite(x).all():
-            reason = "CONFORMAL_NON_FINITE_FEATURES"
-        elif floor < 0:
-            raise ValueError("roundtrip cost must be non-negative")
-        elif self._model is None:
-            reason = "CONFORMAL_UNCALIBRATED"
-        else:
-            prediction, bounds = self._model.predict_interval(x[None, :])
-            if not np.isfinite(prediction).all() or not np.isfinite(bounds).all():
-                reason = "CONFORMAL_NON_FINITE_FEATURES"
-            else:
-                point = float(prediction[0])
-                lower, upper = float(bounds[0, 0, 0]), float(bounds[0, 1, 0])
-                if lower <= floor:
-                    reason = "CONFORMAL_LOWER_BOUND_BELOW_COST"
-        return ConformalDisarmVerdict(
-            lower,
-            upper,
-            point,
-            floor if math.isfinite(floor) else None,
-            reason is not None,
-            reason,
-            self._cutoff,
-            self._calibration_samples,
-        )
+        return self._evaluate(self._model, features, roundtrip_cost_bps)
 
     def export_artifact(self) -> dict[str, Any]:
         """Hash canonical JSON replay inputs. No pickle or private MAPIE state."""
@@ -220,6 +258,81 @@ class ConformalBreakoutDisarmer:
         if instance.export_artifact()["provenance_sha256"] != digest:
             raise ValueError("incompatible artifact metadata or noncanonical observations")
         return instance
+
+
+class TimeSeriesConformalDisarmer(_ConformalDisarmer):
+    """Block-bootstrap historical scores with MAPIE adaptive conformal inference (ACI).
+
+    Label timestamps are availability times. Each forecast must be strictly later
+    than the last label used. Only update after the new outcome becomes observable.
+    """
+
+    def __init__(
+        self,
+        *,
+        fit_cutoff_utc: datetime = FIT_CUTOFF_UTC,
+        confidence_level: float = 0.80,
+        min_samples: int = 32,
+        gamma: float = 0.02,
+    ) -> None:
+        super().__init__(
+            fit_cutoff_utc=fit_cutoff_utc,
+            confidence_level=confidence_level,
+            min_samples=min_samples,
+        )
+        # MAPIE 1.6 indexes ACI state by alpha rounded to two decimal places.
+        if not 0 < gamma <= 1 or round(self._confidence, 2) != self._confidence:
+            raise ValueError("expected positive ACI rate <= 1 and whole-percent confidence")
+        self._gamma = gamma
+        self._model: TimeSeriesRegressor | None = None
+        self._last_label: datetime | None = None
+
+    def fit(self, history: Sequence[BreakoutObservation]) -> Self:
+        from mapie.regression import TimeSeriesRegressor
+        from mapie.subsample import BlockBootstrap
+
+        self._model = self._last_label = None
+        self._calibration_samples = 0
+        x, y, clocks = self._arrays(history, strict_clocks=True)
+        cv = BlockBootstrap(
+            n_resamplings=60, length=math.isqrt(len(history)), overlapping=True, random_state=24
+        )
+        model = TimeSeriesRegressor(method="aci", cv=cv)
+        # As with HRP, Accelerate may raise spurious matmul flags. Check actual outputs.
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            model.fit(x, y)
+            point, bounds = model.predict(x[:1], confidence_level=self._confidence)
+        if not all(np.isfinite(a).all() for a in (model.conformity_scores, point, bounds)):
+            raise ValueError("non-finite time-series calibration")
+        self._model = model
+        self._last_label = clocks[-1]
+        self._calibration_samples = len(history)
+        return self
+
+    def evaluate_candidate(
+        self, features: Sequence[float], *, as_of_utc: datetime, roundtrip_cost_bps: float
+    ) -> ConformalDisarmVerdict:
+        if self._last_label is not None and _utc(as_of_utc) <= self._last_label:
+            raise ValueError("forecast must follow the last known label")
+        return self._evaluate(self._model, features, roundtrip_cost_bps)
+
+    def update(self, observation: BreakoutObservation) -> Self:
+        """Adapt coverage once, with a single newly available label. Never refit on it."""
+        if self._model is None or self._last_label is None:
+            raise ValueError("uncalibrated model")
+        ts = _utc(observation.ts_utc)
+        if not self._last_label < ts <= self._cutoff:
+            raise ValueError("expected a later label at or before fit cutoff")
+        x = np.asarray([observation.features], dtype=float)
+        y = np.asarray([observation.target_bps], dtype=float)
+        if x.ndim != 2 or y.ndim != 1 or not np.isfinite(x).all() or not np.isfinite(y).all():
+            raise ValueError("invalid sequential observation")
+        with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
+            self._model.adapt_conformal_inference(
+                x, y, gamma=self._gamma, confidence_level=self._confidence
+            )
+        self._last_label = ts
+        return self
 
 
 def _check_clocks(frame: pl.DataFrame, limit: datetime) -> None:
@@ -425,3 +538,131 @@ def aggregate_sector_returns_and_exposure(
     ):
         raise ValueError("Polars and DuckDB sector aggregates disagree")
     return result
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowObservation:
+    """One equal-size proposal with features/exposure known at decision time.
+
+    Only outcome.target_bps (gross realized return) is withheld until outcome.ts_utc.
+    """
+
+    as_of_utc: datetime
+    outcome: BreakoutObservation
+    sector: str
+    per_side_bps: float
+    live_sector_gross_pct: Decimal = _ZERO
+
+
+@dataclass(frozen=True, slots=True)
+class ShadowArmMetrics:
+    accepted_count: int
+    net_expectancy_bps: float
+    empirical_coverage: float
+    false_rejection_cost_bps: float
+    max_drawdown_bps: float
+    sector_concentration: float
+    order_eligible: Literal[False] = field(default=False, init=False)
+
+
+@dataclass(frozen=True, slots=True)
+class FourArmAblationReport:
+    observation_count: int
+    arms: dict[str, ShadowArmMetrics]
+    report_sha256: str
+    live_execution_enabled: Literal[False] = field(default=False, init=False)
+    order_eligible: Literal[False] = field(default=False, init=False)
+
+
+@dataclass(slots=True)
+class _ShadowTotals:
+    accepted: int = 0
+    covered: int = 0
+    pnl: Decimal = _ZERO
+    peak: Decimal = _ZERO
+    drawdown: Decimal = _ZERO
+    missed: Decimal = _ZERO
+    size_by_sector: dict[str, Decimal] = field(default_factory=dict)
+
+    def observe(self, sector: str, size: Decimal, net: Decimal, covered: bool) -> None:
+        self.missed += max(_ZERO, net) * (_ONE - size)
+        if not size:
+            return
+        self.accepted += 1
+        self.covered += int(covered)
+        self.pnl += size * net
+        self.peak = max(self.peak, self.pnl)
+        self.drawdown = max(self.drawdown, self.peak - self.pnl)
+        self.size_by_sector[sector] = self.size_by_sector.get(sector, _ZERO) + size
+
+    def metrics(self) -> ShadowArmMetrics:
+        sizes = self.size_by_sector.values()
+        return ShadowArmMetrics(
+            accepted_count=self.accepted,
+            net_expectancy_bps=float(self.pnl / self.accepted) if self.accepted else 0.0,
+            empirical_coverage=self.covered / self.accepted if self.accepted else 0.0,
+            false_rejection_cost_bps=float(self.missed),
+            max_drawdown_bps=float(self.drawdown),
+            sector_concentration=float(max(sizes) / sum(sizes)) if self.accepted else 0.0,
+        )
+
+
+def run_four_arm_shadow_ablation(
+    history: Sequence[BreakoutObservation],
+    observations: Sequence[ShadowObservation],
+    *,
+    sector_returns: pl.DataFrame,
+    proposed_gross_pct: Decimal = _ONE,
+    fit_cutoff_utc: datetime = FIT_CUTOFF_UTC,
+) -> FourArmAblationReport:
+    """Walk forward once, freezing HRP/GARCH at the first decision and sharing forecasts.
+
+    Expectancy and inclusive interval coverage are per accepted proposal (zero if none).
+    P&L and additive peak-to-trough drawdown are bps of a full proposal, after one
+    round-trip cost and fractional sizing. Missed gains include partial reductions.
+    Concentration is the largest sector's share of total accepted gross.
+    """
+    if not observations or not proposed_gross_pct.is_finite() or proposed_gross_pct <= 0:
+        raise ValueError("expected observations and a positive finite proposal")
+    model = TimeSeriesConformalDisarmer(fit_cutoff_utc=fit_cutoff_utc).fit(history)
+    caps = SectorRiskCapEngine(fit_cutoff_utc=fit_cutoff_utc).fit(
+        sector_returns, as_of_utc=observations[0].as_of_utc
+    )
+    totals = {k: _ShadowTotals() for k in ("baseline", "mapie_only", "sector_cap_only", "combined")}
+    for row in observations:
+        outcome = row.outcome
+        if _utc(outcome.ts_utc) < _utc(row.as_of_utc):
+            raise ValueError("label precedes decision")
+        cost = roundtrip_cost_from_per_side_bps(row.per_side_bps)
+        verdict = model.evaluate_candidate(
+            outcome.features, as_of_utc=row.as_of_utc, roundtrip_cost_bps=cost
+        )
+        cap = caps.evaluate_sector(
+            row.sector,
+            live_sector_gross_pct=row.live_sector_gross_pct,
+            proposed_gross_pct=proposed_gross_pct,
+        ).proposed_size_multiplier
+        # No arm can condition on the outcome. Even rejected proposals update ACI.
+        gate = _ZERO if verdict.disarmed else _ONE
+        model.update(outcome)
+        net = Decimal(str(outcome.target_bps)) - Decimal(str(cost))
+        covered = verdict.disarm_reason == "CONFORMAL_UNBOUNDED_INTERVAL" or (
+            verdict.lower_bound_bps is not None
+            and verdict.upper_bound_bps is not None
+            and verdict.lower_bound_bps <= outcome.target_bps <= verdict.upper_bound_bps
+        )
+        totals["baseline"].observe(row.sector, _ONE, net, covered)
+        totals["mapie_only"].observe(row.sector, gate, net, covered)
+        totals["sector_cap_only"].observe(row.sector, cap, net, covered)
+        totals["combined"].observe(row.sector, gate * cap, net, covered)
+
+    arms = {name: arm.metrics() for name, arm in totals.items()}
+    payload = {
+        "observation_count": len(observations),
+        "arms": {name: asdict(arm) for name, arm in arms.items()},
+        "live_execution_enabled": False,
+        "order_eligible": False,
+    }
+    return FourArmAblationReport(
+        len(observations), arms, hashlib.sha256(_canonical(payload)).hexdigest()
+    )
