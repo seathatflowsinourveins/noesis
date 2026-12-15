@@ -731,6 +731,7 @@ def resolve_session_market_feed(session: str, ts_utc_ns: int) -> DataFeed:
     return DataFeed.SIP
 
 
+FEED_BOUNDARY_FIRST_MINUTE_NO_BARS = "FEED_BOUNDARY_FIRST_MINUTE_NO_BARS"
 ObserverRequestException = RequestException
 
 
@@ -7153,6 +7154,26 @@ class ExtremeMoverScanner:
         budgeter.attach_to_client(self.corp_actions_client)
         return budgeter
 
+    def _resolve_all_market_manifest_dir(self, *, output_path: Path | None = None) -> Path | None:
+        """Resolve manifest output dir for full-market 5-pillar Parquet snapshots (fail-soft)."""
+        for candidate_path in (
+            output_path,
+            self.grand_market_ranking_path,
+            self.persymbol_summary_parquet_path,
+            self.multi_interval_manifest_path,
+            self.universe_cache_path,
+            self.calibration_manifest_path,
+        ):
+            if candidate_path is not None:
+                return candidate_path.parent
+        env_manifest = os.environ.get("TIER0_MANIFEST_DIR", "").strip()
+        if env_manifest:
+            return Path(env_manifest)
+        env_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
+        if env_root:
+            return Path(env_root) / "manifests"
+        return None
+
     @classmethod
     def from_env(cls, account: str = "ALPACA_PA1", **kw: Any) -> ExtremeMoverScanner:
         key, sec = resolve_alpaca_env_creds(account)
@@ -7760,6 +7781,8 @@ class ExtremeMoverScanner:
         feed: DataFeed,
         *,
         max_workers: int = 4,
+        qualifying_out: list[dict[str, Any]] | None = None,
+        persist_all_market_parquets: bool = True,
     ) -> tuple[
         list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], dict[str, dict[str, Any]]
     ]:
@@ -7791,6 +7814,24 @@ class ExtremeMoverScanner:
             return [], [], empty_summary, {}
         universe = self._load_nms_universe(now_utc)
         if not universe:
+            if persist_all_market_parquets:
+                empty_manifest_dir = self._resolve_all_market_manifest_dir()
+                if empty_manifest_dir is not None:
+                    try:
+                        from tier0_sota.live.all_market_sector_ranker import (
+                            write_all_market_5pillar_parquets,
+                        )
+
+                        write_all_market_5pillar_parquets(
+                            [],
+                            empty_manifest_dir,
+                            data_root=empty_manifest_dir.parent,
+                        )
+                    except Exception:
+                        LOG.debug(
+                            "all_market_5pillar empty-universe parquet persistence skipped",
+                            exc_info=True,
+                        )
             return [], [], empty_summary, {}
 
         syms = list(universe)
@@ -8228,6 +8269,25 @@ class ExtremeMoverScanner:
                         "early_stage_score": round(early_score, 2),
                     }
                 )
+
+        # Wave 21: Capture full un-truncated qualifying pool BEFORE [:25]/[:15] slicing.
+        if qualifying_out is not None:
+            qualifying_out.extend(qualifying)
+        if persist_all_market_parquets:
+            all_market_manifest_dir = self._resolve_all_market_manifest_dir()
+            if all_market_manifest_dir is not None:
+                try:
+                    from tier0_sota.live.all_market_sector_ranker import (
+                        write_all_market_5pillar_parquets,
+                    )
+
+                    write_all_market_5pillar_parquets(
+                        qualifying,
+                        all_market_manifest_dir,
+                        data_root=all_market_manifest_dir.parent,
+                    )
+                except Exception:
+                    LOG.debug("all_market_5pillar live parquet persistence skipped", exc_info=True)
 
         top_full_pool = [
             r for r in qualifying if r["spread_bps"] is None or float(r["spread_bps"]) <= 500.0
@@ -8695,8 +8755,16 @@ class ExtremeMoverScanner:
             ),
         )
         feed = resolve_session_market_feed(sess, now_ns)
+        full_qualifying_capture: list[dict[str, Any]] = []
         full_market_top, early_stage_top, sweep_summary, sweep_snap_meta = required(
-            "sweep", lambda: self._sweep_full_market_movers(now, sess, feed)
+            "sweep",
+            lambda: self._sweep_full_market_movers(
+                now,
+                sess,
+                feed,
+                qualifying_out=full_qualifying_capture,
+                persist_all_market_parquets=False,
+            ),
         )
         # Inject liquid (>= min_price) whole-market movers (SHORT, flagship & large-cap)
         # into raw_cands so warrant/micro-cap sweeps never hide flagship leaders like TQQQ.
@@ -8796,9 +8864,9 @@ class ExtremeMoverScanner:
             | (set(overnight_seeds) if sess == "OVERNIGHT" else set())
         )
         cands = self._bound_enrichment_candidates(raw_cands, priority_enrichment)
-        if observer and sess != "CLOSED" and not sweep_snap_meta:
+        if observer and not sweep_snap_meta:
             observer.status["sweep"] = "unavailable"
-            raise RuntimeError("Required whole-market snapshots unavailable")
+            raise RuntimeError(f"Required whole-market snapshots unavailable ({feed.name})")
         bars_map, trf_stats = required(
             "sip",
             lambda: self._enrich_sip(
@@ -8809,9 +8877,28 @@ class ExtremeMoverScanner:
                 priority_symbols=sorted(pins),
             ),
         )
-        if observer and sess != "CLOSED" and not any(bars_map.values()):
+        if observer and not any(bars_map.values()):
+            # The request ends at the previous minute. At the overnight open or
+            # SIP handoff it cannot yet include a closed minute of the new feed.
+            # The selector keeps 21:00 on BOATS before the cutover.
+            local = now.astimezone(_NY_TZ)
+            if (
+                self.data_client is not None
+                and cands
+                and sess == "OVERNIGHT"
+                and local.minute == 0
+                and (local.hour, feed) in ((20, DataFeed.BOATS), (21, DataFeed.SIP))
+            ):
+                observer.status["sip"] = FEED_BOUNDARY_FIRST_MINUTE_NO_BARS
+                return {
+                    "status": "UNAVAILABLE",
+                    "reason": FEED_BOUNDARY_FIRST_MINUTE_NO_BARS,
+                    "session": sess,
+                    "feed": feed.name,
+                    "ranked_count": None,
+                }
             observer.status["sip"] = "unavailable"
-            raise RuntimeError("Required SIP bars unavailable")
+            raise RuntimeError(f"Required {feed.name} bars unavailable")
         # Item 785: upgrade the daily-VWAP proxy to a true causal swing-extreme AVWAP wherever
         # attested CLOSED 1m bars exist; otherwise keep the honest dvwap fallback (False).
         _apply_closed_bar_true_avwap_upgrades(
@@ -10196,6 +10283,30 @@ class ExtremeMoverScanner:
         )
         if observer:
             observer.timings["ranking_and_write"] = time.monotonic() - ranking_started
+        # Wave 21: Persist full un-truncated qualifying + enriched pools atomically (fail-soft).
+        all_market_out_dir = self._resolve_all_market_manifest_dir(output_path=output_path)
+        if all_market_out_dir is not None:
+            try:
+                from tier0_sota.live.all_market_sector_ranker import (
+                    collect_grand_ranking_pools,
+                    write_all_market_5pillar_parquets,
+                )
+
+                enriched_all_market_rows: list[dict[str, Any]] = [
+                    *full_qualifying_capture,
+                    *combined_ranking_candidates,
+                ]
+                if isinstance(grand_market_ranking, Mapping):
+                    enriched_all_market_rows.extend(
+                        collect_grand_ranking_pools(grand_market_ranking)
+                    )
+                write_all_market_5pillar_parquets(
+                    enriched_all_market_rows,
+                    all_market_out_dir,
+                    data_root=all_market_out_dir.parent,
+                )
+            except Exception:
+                LOG.debug("all_market_5pillar enriched parquet persistence skipped", exc_info=True)
         self._ssr_active_until_date.clear()
         self._ssr_active_until_date.update(
             {k: v for k, v in active_ssr_until.items() if cur_et_day <= v}
@@ -12467,7 +12578,7 @@ def scan_extreme_movers(**kw: Any) -> dict[str, Any]:
     acct = str(kw.pop("account", "ALPACA_PA1"))
     top_k, out = int(kw.pop("top_k", 15)), kw.pop("output_path", None)
     doc = ExtremeMoverScanner.from_env(account=acct, **kw).scan(top_k=top_k, output_path=out)
-    if out is not None:
+    if out is not None and doc.get("reason") != FEED_BOUNDARY_FIRST_MINUTE_NO_BARS:
         out_p = Path(out)
         build_live_lane_preset_bundle(
             doc, output_path=out_p.parent / "live_lane_order_preset_bundle.json"
