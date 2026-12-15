@@ -4819,13 +4819,13 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "command": (
             "env -u INSPECT_LOG_DIR NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 "
             "RAYON_NUM_THREADS=1 nice -n 19 $HOME/noesis/.venv/bin/python -m pytest -p"
-            " no:xdist --basetemp=$TMPDIR/k1030-measure2 -p no:cacheprovider "
+            " no:xdist --basetemp=$TMPDIR/k1030-measure3 -p no:cacheprovider "
             "--junitxml=.github/test-durations-delta.xml "
             "tests/test_item1030_paper_sizing.py # (additional suite appended to preserved "
             "Mode B suites from 452be902b53e70b996000048f9bc64036da632d3)"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T12:30:14+00:00",
+        "measured_at": "2026-12-15T12:32:20+00:00",
         "base_pair_count": 9624,
         "base_pairs_sha256": "e6efb54ce9b34ff656f226cec8eaceab83cf9028b217229ef2751499c7c61e97",
         "unchanged_pair_count": 9624,
@@ -4858,12 +4858,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": MODE_B_DEFAULT_DELTA_XML_REL,
-        "junit_xml_sha256": "c9af36dd395d62d059ff05f45579bce05c35ef96278386b870deb4a8af1f6821",
-        "delta_pairs_sha256": "eb2f6d0245fbaae1c4b36e07e9acc684e72a57284edf21d58010b5f2349959eb",
+        "junit_xml_sha256": "fbad4a280e9d81cd1bdbbba356db58dd4e1e8b6f2bb8d143519e702841449fd6",
+        "delta_pairs_sha256": "71db74cca6af1bb3d119bb29ecf646b9e151ee7bb74ffe5adc133c7aaead7370",
     },
     "pair_count": 9649,
-    "pairs_sha256": "2a4bfde3641b1dd6b9e21ed48d7b6ab96be749d722f4cf351f841cfa733a9944",
-    "provenance_sha256": "feb75542d127d4e1a302503fe9053186529bb33e536f6e08ab5454e0d76e9e02",
+    "pairs_sha256": "35cc64bb2d809dc4bf67c107bdbb9caa0f858ba97d3f4f9227cc6d70b32691b8",
+    "provenance_sha256": "fe55a799bad062730370eee655f2fc6adaa8ce1bb4585d87ec18c2878affeb07",
 }
 
 
