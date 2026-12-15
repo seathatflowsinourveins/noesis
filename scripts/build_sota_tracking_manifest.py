@@ -959,15 +959,39 @@ def _audit_github_automation(
     if not multi_model_txt or not isinstance(multi_model_doc, Mapping):
         violations.append("missing_workflow:multi-model-sota.yml")
     else:
-        if "GEMINI_API_KEY" in multi_model_txt:
-            violations.append("forbidden_secret_in_workflow:GEMINI_API_KEY")
+        for forbidden_google_key in ("GOOGLE_API_KEY", "PALM_API_KEY", "VERTEX_API_KEY"):
+            if forbidden_google_key in multi_model_txt:
+                violations.append(f"forbidden_secret_in_workflow:{forbidden_google_key}")
         mm_on = multi_model_doc.get("on")
         dispatch = mm_on.get("workflow_dispatch") if isinstance(mm_on, Mapping) else None
         mm_inputs = dispatch.get("inputs") if isinstance(dispatch, Mapping) else None
         effort_cfg = mm_inputs.get("effort") if isinstance(mm_inputs, Mapping) else None
         if not isinstance(effort_cfg, Mapping) or effort_cfg.get("default") != "xhigh":
             violations.append("multi_model_workflow_missing_xhigh_effort_default")
+        provider_cfg = mm_inputs.get("provider") if isinstance(mm_inputs, Mapping) else None
+        provider_opts = provider_cfg.get("options") if isinstance(provider_cfg, Mapping) else None
+        if not isinstance(provider_opts, Sequence) or "google-gemini" not in provider_opts:
+            violations.append("multi_model_workflow_missing_google_gemini_provider")
         mm_jobs = multi_model_doc.get("jobs")
+        gemini_job = (
+            mm_jobs.get("gemini-omniroute-or-google") if isinstance(mm_jobs, Mapping) else None
+        )
+        gemini_steps = gemini_job.get("steps") if isinstance(gemini_job, Mapping) else None
+        gemini_uses_pinned = False
+        if isinstance(gemini_steps, Sequence):
+            for step in gemini_steps:
+                if not isinstance(step, Mapping):
+                    continue
+                uses_val = str(step.get("uses") or "")
+                with_map = step.get("with") if isinstance(step.get("with"), Mapping) else {}
+                if (
+                    uses_val.startswith("google-github-actions/run-gemini-cli@")
+                    and len(uses_val.rsplit("@", 1)[-1]) == 40
+                    and with_map.get("upload_artifacts") == "false"
+                ):
+                    gemini_uses_pinned = True
+        if not gemini_uses_pinned:
+            violations.append("multi_model_workflow_missing_pinned_gemini_action")
         codex_job = (
             mm_jobs.get("codex-omniroute-or-openai") if isinstance(mm_jobs, Mapping) else None
         )

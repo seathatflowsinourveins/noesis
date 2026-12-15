@@ -212,6 +212,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "src/tier0_sota/catalyst_research.py",
         "AGENTS.md",
         "CLAUDE.md",
+        "REVIEW.md",
         "LLM_HARNESS_MANIFEST.json",
         "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
         "orca.yaml",
@@ -2300,6 +2301,11 @@ def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
         raise ValueError(
             ".codex/config.toml must omit [features].hooks so upstream default preserves Orca hooks"
         )
+    if not isinstance(features, dict) or features.get("guardian_approval") is not True:
+        raise ValueError(
+            ".codex/config.toml must set [features].guardian_approval = true "
+            "(verified native Codex 0.177.3 safety feature)"
+        )
     mcp_servers = codex_cfg.get("mcp_servers")
     if not isinstance(mcp_servers, dict):
         raise ValueError(".codex/config.toml missing [mcp_servers] tables")
@@ -2322,6 +2328,25 @@ def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
             '.codex/config.toml [mcp_servers.xerj] must declare env_vars = ["XERJ_URL"] '
             "for host-neutral Mac (:9200) / WSL2 (:19200) Xerj resolution"
         )
+
+
+def _verify_gemini_project_config(gemini_cfg: dict[str, Any]) -> None:
+    """Verify .gemini/settings.json zero-hooks & 16-tool excludeTools parity with Codex."""
+    if "hooks" in gemini_cfg:
+        raise ValueError(
+            ".gemini/settings.json must omit custom 'hooks' (zero_self_invented_hooks invariant)"
+        )
+    mcp_servers = gemini_cfg.get("mcpServers")
+    if not isinstance(mcp_servers, dict):
+        raise ValueError(".gemini/settings.json missing mcpServers mapping")
+    for server_name, required_tools in _CODEX_REQUIRED_DISABLED_TOOLS.items():
+        srv = mcp_servers.get(server_name)
+        excluded = set(srv.get("excludeTools", [])) if isinstance(srv, dict) else set()
+        missing = sorted(set(required_tools) - excluded)
+        if missing:
+            raise ValueError(
+                f".gemini/settings.json mcpServers.{server_name}.excludeTools omits {missing}"
+            )
 
 
 def _verify_runtime_worker_parity(
@@ -2367,13 +2392,16 @@ def _verify_runtime_worker_parity(
             f"missing_disallowed={missing_disallowed} leaked_allowed={leaked_allowed}"
         )
 
-    # 2. Codex (.codex/agents/*.toml) — generated, zero parent-only keys, shell_tool=false on GK
+    # 2. Codex (.codex/agents/*.toml) & Gemini (.gemini/settings.json) declarative parity
     if codex_cfg is not None:
         _verify_codex_project_config(codex_cfg)
     else:
         codex_cfg_path = repo_root / ".codex" / "config.toml"
         if codex_cfg_path.is_file():
             _verify_codex_project_config(tomllib.loads(codex_cfg_path.read_text(encoding="utf-8")))
+    gemini_cfg_path = repo_root / ".gemini" / "settings.json"
+    if gemini_cfg_path.is_file():
+        _verify_gemini_project_config(json.loads(gemini_cfg_path.read_text(encoding="utf-8")))
     codex_dir = repo_root / ".codex" / "agents"
     if not codex_dir.is_dir():
         raise ValueError("Missing .codex/agents directory for Codex worker parity")

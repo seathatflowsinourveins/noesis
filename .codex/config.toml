@@ -8,6 +8,7 @@ sandbox_mode = "workspace-write"
 [features]
 fast_mode = false
 ultrafast_mode = false
+guardian_approval = true
 multi_agent_v2 = true
 memories = true
 goals = true

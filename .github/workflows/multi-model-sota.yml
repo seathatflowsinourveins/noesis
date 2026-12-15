@@ -1,6 +1,7 @@
 # Upstream directives:
 #   - https://github.com/anthropics/claude-code-action (remote OmniRoute via OMNIROUTE_API_KEY + non-loopback OMNIROUTE_BASE_URL, or automatic fallback to banked ANTHROPIC_API_KEY on GitHub-hosted runners)
 #   - https://github.com/openai/codex-action (remote OmniRoute via OMNIROUTE_API_KEY + non-loopback OMNIROUTE_BASE_URL, or direct OPENAI_API_KEY)
+#   - https://github.com/google-github-actions/run-gemini-cli (remote OmniRoute via OMNIROUTE_API_KEY + non-loopback OMNIROUTE_BASE_URL, or direct GEMINI_API_KEY)
 
 name: Tier-0 Multi-Model SOTA Automation
 
@@ -8,12 +9,12 @@ on:
   workflow_dispatch:
     inputs:
       provider:
-        description: "Auth/routing tier (all-available default with remote-OmniRoute -> banked fallback, omniroute, anthropic-banked-sota, or openai-codex)"
+        description: "Auth/routing tier (all-available default with remote-OmniRoute -> banked fallback, omniroute, anthropic-banked-sota, openai-codex, or google-gemini)"
         type: choice
-        options: [all-available, omniroute, anthropic-banked-sota, openai-codex]
+        options: [all-available, omniroute, anthropic-banked-sota, openai-codex, google-gemini]
         default: all-available
       model:
-        description: "Optional explicit model override (leave blank for canonical SOTA model: Claude opus / claude-opus-5-5, Codex gpt-6.3-astra, or explicit API-key model)"
+        description: "Optional explicit model override (leave blank for canonical SOTA model: Claude opus / claude-opus-5-5, Codex gpt-6.3-astra, Gemini gemini-2.5-pro, or explicit API-key model)"
         type: string
         default: ""
       effort:
@@ -291,3 +292,125 @@ jobs:
           path: ${{ runner.temp }}/codex-sota-review.md
           retention-days: 14
           if-no-files-found: ignore
+
+  gemini-omniroute-or-google:
+    name: Google Gemini CLI (Remote OmniRoute / Direct Gemini API)
+    if: inputs.provider == 'all-available' || inputs.provider == 'omniroute' || inputs.provider == 'google-gemini'
+    runs-on: ubuntu-latest
+    environment: sota-automation
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Select Remote OmniRoute or Direct Gemini API secret cleanly
+        id: auth-check
+        shell: bash
+        env:
+          PROVIDER_CHOICE: ${{ inputs.provider }}
+          MODEL_INPUT: ${{ inputs.model }}
+          EFFORT_INPUT: ${{ inputs.effort }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OMNIROUTE_API_KEY: ${{ secrets.OMNIROUTE_API_KEY }}
+          OMNIROUTE_BASE_URL: ${{ secrets.OMNIROUTE_BASE_URL }}
+        run: |
+          set -euo pipefail
+          case "$EFFORT_INPUT" in
+            xhigh|high|medium) ;;
+            *)
+              echo "Invalid effort input: $EFFORT_INPUT" >&2
+              exit 2
+              ;;
+          esac
+          if [[ -n "$MODEL_INPUT" ]] && [[ ! "$MODEL_INPUT" =~ ^[A-Za-z0-9._:/\[\]-]+$ ]]; then
+            echo "Invalid model override characters rejected" >&2
+            exit 2
+          fi
+          is_remote_omniroute() {
+            [ -n "$OMNIROUTE_API_KEY" ] || return 1
+            [ -n "$OMNIROUTE_BASE_URL" ] || return 1
+            case "$OMNIROUTE_BASE_URL" in
+              http://127.0.0.1*|https://127.0.0.1*|http://localhost*|https://localhost*|http://\[::1\]*|https://\[::1\]*)
+                return 1
+                ;;
+              http://*|https://*)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+          gemini_direct_model="${MODEL_INPUT:-gemini-2.5-pro}"
+          gemini_omniroute_model="${MODEL_INPUT:-gemini-4-neon}"
+          {
+            echo "gemini_direct_model=${gemini_direct_model}"
+            echo "gemini_omniroute_model=${gemini_omniroute_model}"
+          } >> "$GITHUB_OUTPUT"
+          if [ "$PROVIDER_CHOICE" = "google-gemini" ]; then
+            if [ -n "$GEMINI_API_KEY" ]; then
+              echo "has_key=true" >> "$GITHUB_OUTPUT"
+              echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
+              route_label="google-gemini (model=${gemini_direct_model})"
+            else
+              echo "has_key=false" >> "$GITHUB_OUTPUT"
+              echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
+              route_label="skipped (GEMINI_API_KEY unset)"
+              echo "Skipped direct Google Gemini CLI lane cleanly: configure GEMINI_API_KEY in repository secrets."
+            fi
+          elif is_remote_omniroute; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+            echo "use_omniroute=true" >> "$GITHUB_OUTPUT"
+            route_label="remote-omniroute (model=${gemini_omniroute_model})"
+          elif [ -n "$GEMINI_API_KEY" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+            echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
+            route_label="google-gemini fallback (model=${gemini_direct_model})"
+            echo "OmniRoute URL unset or loopback on ubuntu-latest; falling back gracefully to direct GEMINI_API_KEY."
+          else
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+            echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
+            route_label="skipped (no remote OmniRoute or Gemini key)"
+            echo "Skipped Google Gemini CLI lane cleanly: configure a remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY or direct GEMINI_API_KEY."
+          fi
+          {
+            echo "### Google Gemini CLI SOTA Routing"
+            echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
+            echo "- **Selected Route:** \`${route_label}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Checkout repository
+        if: steps.auth-check.outputs.has_key == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Google Gemini CLI Action (OmniRoute)
+        if: steps.auth-check.outputs.has_key == 'true' && steps.auth-check.outputs.use_omniroute == 'true'
+        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
+        env:
+          GOOGLE_GEMINI_BASE_URL: ${{ secrets.OMNIROUTE_BASE_URL }}
+        with:
+          gemini_api_key: ${{ secrets.OMNIROUTE_API_KEY }}
+          gemini_cli_version: "0.72.0"
+          gemini_model: ${{ steps.auth-check.outputs.gemini_omniroute_model }}
+          use_vertex_ai: "false"
+          use_gemini_code_assist: "false"
+          upload_artifacts: "false"
+          prompt: ${{ inputs.task }}
+
+      - name: Run Google Gemini CLI Action (Direct Gemini API)
+        if: steps.auth-check.outputs.has_key == 'true' && steps.auth-check.outputs.use_omniroute == 'false'
+        uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
+        with:
+          gemini_api_key: ${{ secrets.GEMINI_API_KEY }}
+          gemini_cli_version: "0.72.0"
+          gemini_model: ${{ steps.auth-check.outputs.gemini_direct_model }}
+          use_vertex_ai: "false"
+          use_gemini_code_assist: "false"
+          upload_artifacts: "false"
+          prompt: ${{ inputs.task }}

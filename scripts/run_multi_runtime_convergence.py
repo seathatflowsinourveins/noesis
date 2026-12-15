@@ -504,6 +504,14 @@ def probe_omp_mcp_portability(
 _NEON_ORCHESTRATOR_MODEL_ALIASES: frozenset[str] = frozenset(
     {"gemini-pro-orchestrator-neon", "Orchestrator (Neon)"}
 )
+_NEON_DIRECT_MODEL_ALIASES: frozenset[str] = frozenset(
+    {
+        "gemini-4-neon-high",
+        "gemini-4-neon-xhigh",
+        "Gemini 4 Neon (High)",
+        "Gemini 4 Neon (XHigh)",
+    }
+)
 _NEON_PLANNER_MODELS: frozenset[str] = frozenset(
     {
         "gemini-4-neon-low",
@@ -569,6 +577,7 @@ def probe_agy_cli_parity(
     enable_terminal_sandbox: bool | None = None
     allow_non_workspace_access: bool | None = None
     allow_non_workspace_ok = False
+    direct_neon_mode = False
     planner_model = ""
     executor_model = ""
     drift_reasons: list[str] = []
@@ -603,21 +612,34 @@ def probe_agy_cli_parity(
             else:
                 allow_non_workspace_access = None
             allow_non_workspace_ok = allow_non_workspace_access is False
+            has_orchestrator_block = (
+                "orchestrator" in raw_doc and raw_doc.get("orchestrator") is not None
+            )
             orch = _as_mapping(raw_doc.get("orchestrator"))
             planner_model = _extract_orchestrator_role_model(orch.get("planner"))
             executor_model = _extract_orchestrator_role_model(orch.get("executor"))
 
-            if model not in _NEON_ORCHESTRATOR_MODEL_ALIASES:
+            is_direct_neon = model in _NEON_DIRECT_MODEL_ALIASES
+            is_orchestrator_neon = model in _NEON_ORCHESTRATOR_MODEL_ALIASES
+            direct_neon_mode = is_direct_neon and not has_orchestrator_block
+            if not (is_orchestrator_neon or is_direct_neon):
                 drift_reasons.append(f"agy_cli_model_drift:{model or 'unset'}")
-            dual_model_ok = bool(
-                planner_model and executor_model and planner_model.lower() != executor_model.lower()
-            )
-            if not dual_model_ok:
-                drift_reasons.append("agy_orchestrator_planner_executor_not_distinct")
-            if planner_model not in _NEON_PLANNER_MODELS:
-                drift_reasons.append(f"agy_orchestrator_planner_drift:{planner_model or 'unset'}")
-            if executor_model not in _NEON_EXECUTOR_MODELS:
-                drift_reasons.append(f"agy_orchestrator_executor_drift:{executor_model or 'unset'}")
+            if not direct_neon_mode:
+                dual_model_ok = bool(
+                    planner_model
+                    and executor_model
+                    and planner_model.lower() != executor_model.lower()
+                )
+                if not dual_model_ok:
+                    drift_reasons.append("agy_orchestrator_planner_executor_not_distinct")
+                if planner_model not in _NEON_PLANNER_MODELS:
+                    drift_reasons.append(
+                        f"agy_orchestrator_planner_drift:{planner_model or 'unset'}"
+                    )
+                if executor_model not in _NEON_EXECUTOR_MODELS:
+                    drift_reasons.append(
+                        f"agy_orchestrator_executor_drift:{executor_model or 'unset'}"
+                    )
             if enable_terminal_sandbox is not True:
                 drift_reasons.append("agy_cli_sandbox_disabled")
             if not allow_non_workspace_ok:
@@ -640,11 +662,15 @@ def probe_agy_cli_parity(
     if not repo_skills_ok:
         drift_reasons.append("agy_repo_skills_json_missing_or_invalid")
 
-    neon_model_ok = model in _NEON_ORCHESTRATOR_MODEL_ALIASES
-    planner_model_ok = planner_model in _NEON_PLANNER_MODELS
-    executor_model_ok = executor_model in _NEON_EXECUTOR_MODELS
-    dual_model_distinct = bool(
-        planner_model and executor_model and planner_model.lower() != executor_model.lower()
+    neon_model_ok = model in _NEON_ORCHESTRATOR_MODEL_ALIASES or model in _NEON_DIRECT_MODEL_ALIASES
+    planner_model_ok = True if direct_neon_mode else (planner_model in _NEON_PLANNER_MODELS)
+    executor_model_ok = True if direct_neon_mode else (executor_model in _NEON_EXECUTOR_MODELS)
+    dual_model_distinct = (
+        True
+        if direct_neon_mode
+        else bool(
+            planner_model and executor_model and planner_model.lower() != executor_model.lower()
+        )
     )
     parity_ok = len(drift_reasons) == 0
     return {
@@ -654,6 +680,7 @@ def probe_agy_cli_parity(
         "settings_present": settings_present,
         "settings_valid": settings_valid,
         "model": model or None,
+        "direct_neon_mode": direct_neon_mode,
         "neon_model_ok": neon_model_ok,
         "planner_model": planner_model or None,
         "planner_model_ok": planner_model_ok,
