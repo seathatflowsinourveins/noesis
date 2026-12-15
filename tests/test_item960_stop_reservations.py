@@ -1226,27 +1226,165 @@ def test_bracket_refuses_off_tick_target_before_submit(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("room", [12, 13])
-def test_migration_budgets_the_full_refusal_path_before_cancel(tmp_path: Path, room: int) -> None:
+@pytest.mark.parametrize("wall_skew", [0, 120])
+def test_migration_budgets_the_full_refusal_path_before_cancel(
+    tmp_path: Path, room: int, wall_skew: int
+) -> None:
     farm, guard, sim = _position(tmp_path)
     legacy = sim.submit_order(_limit(10))
     snapshot = sim.get_all_positions(), sim.get_orders()
     budget = ex.risk.ProtectiveExitRateBudget(200)
     guard.lane.rate_budget = budget
-    now = ex.time.time()
+    now = _NOW.timestamp()
     for _ in range(200 - room):
         assert budget.try_consume(now, is_exit=True)
     sim.reset_call_log()
     sim.fail_next("submit_order", 422)
-    actions = _repair(farm, guard, snapshot=snapshot)
+    with patch.object(ex.time, "time", return_value=now + wall_skew):
+        actions = _repair(farm, guard, snapshot=snapshot)
     if room == 12:
         assert actions == [f"{guard.lane.account}:{_SYM}:PAPER_OCO_RATE_DEFERRED"]
         assert sim.inspect_order(legacy.id).status == OrderStatus.NEW
         assert not sim.mutating_call_count
+        assert len(sim.calls()) == 3
+        for _ in range(9):
+            assert budget.try_consume(now, is_exit=True)
+        assert not budget.try_consume(now, is_exit=True)
     else:
         assert len(sim.calls()) == room
         assert not budget.try_consume(now, is_exit=True)
         assert _stop_cover_qty(sim, _SYM) == 10
         assert guard.paper_oco_legacy_id is None
+
+
+@pytest.mark.parametrize("room", [0, 1])
+def test_ratchet_preserves_modify_slots_and_cadence_on_rate_deferral(
+    tmp_path: Path, room: int
+) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _repair(farm, guard)
+    budget = ex.risk.ProtectiveExitRateBudget(200)
+    guard.lane.rate_budget = budget
+    now = ex.time.time()
+    for _ in range(budget.max_rpm - budget.exit_reserve_rpm - room):
+        assert budget.try_consume(now, is_exit=False)
+    prior = guard.last_stop_replace_mono
+    sim.set_price(_SYM, "105")
+    sim.reset_call_log()
+    guard.on_price(Decimal("105"), "RTH")
+    assert not sim.calls()
+    assert guard.last_stop_replace_mono == prior
+    assert guard.lane.counters["stop_ratchet_deferred_total"] == 1
+    assert not guard.lane.counters.get("stop_ratchet_unconfirmed_total")
+    assert not guard.lane.counters.get("reads_deferred_total")
+    for _ in range(room):
+        assert budget.try_consume(now, is_exit=False)
+    assert not budget.try_consume(now, is_exit=False)
+    for _ in range(budget.exit_reserve_rpm):
+        assert budget.try_consume(now, is_exit=True)
+
+
+@pytest.mark.parametrize("path", ["resize", "duplicate", "pyramid"])
+@pytest.mark.parametrize("room", [1, 2])
+def test_patch_reserves_both_exit_slots_before_consuming(
+    tmp_path: Path, path: str, room: int
+) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _repair(farm, guard)
+    sim.open_position(_SYM, 5, "100")
+    if path == "duplicate":
+        sim.submit_order(
+            ex.StopOrderRequest(
+                symbol=_SYM,
+                qty=2,
+                side=OrderSide.SELL,
+                time_in_force=TimeInForce.GTC,
+                stop_price=float(guard.stop),
+                client_order_id="stop-duplicate",
+            )
+        )
+    snapshot = sim.get_all_positions(), sim.get_orders()
+    budget = ex.risk.ProtectiveExitRateBudget(200)
+    guard.lane.rate_budget = budget
+    now = _NOW.timestamp()
+    # The tranche reconciler takes its own inventory pair ahead of the PATCH.
+    for _ in range(budget.max_rpm - room - (2 if path == "pyramid" else 0)):
+        assert budget.try_consume(now, is_exit=True)
+    sim.reset_call_log()
+    with patch.object(ex.time, "time", return_value=now):
+        if path == "pyramid":
+            _, fault = ex._pyramid_reconcile(guard, _NOW)
+            if room == 1:
+                assert fault == "PYRAMID_STOP_DEFERRED_RATE_BUDGET"
+        else:
+            actions = _repair(farm, guard, snapshot=snapshot)
+            if room == 1:
+                assert actions == [f"{guard.lane.account}:{_SYM}:DEFERRED_RATE_BUDGET"]
+    if room == 1:
+        assert not sim.calls("get_order_by_id") and not sim.mutating_call_count
+        assert guard.pyramid_protective_cid is None
+        assert budget.try_consume(now, is_exit=True)
+    else:
+        assert len(sim.calls("get_order_by_id")) == len(sim.calls("replace_order_by_id")) == 1
+        assert _stop_cover_qty(sim, _SYM) == 15
+    assert not budget.try_consume(now, is_exit=True)
+
+
+@pytest.mark.parametrize("path", ["collision", "pyramid_422"])
+def test_reconciliation_clock_applies_to_refresh_and_patch_readback(
+    tmp_path: Path, path: str
+) -> None:
+    farm, guard, sim = _position(tmp_path)
+    snapshot = sim.get_all_positions(), sim.get_orders()
+    if path == "collision":
+        sim.submit_order(_limit(4))
+        room = 4  # refused attach, refreshed pair, corrected attach
+    else:
+        _repair(farm, guard)
+        sim.open_position(_SYM, 5, "100")
+        sim.fail_next("replace_order_by_id", 422)
+        room = 5  # current pair, by-ID verification, PATCH and refusal readback
+    now = _NOW.timestamp()
+    budget = ex.risk.ProtectiveExitRateBudget(200)
+    guard.lane.rate_budget = budget
+    for _ in range(budget.max_rpm - room):
+        assert budget.try_consume(now, is_exit=True)
+    sim.reset_call_log()
+    with patch.object(ex.time, "time", return_value=now + 120):
+        if path == "collision":
+            _repair(farm, guard, snapshot=snapshot)
+            assert _stop_cover_qty(sim, _SYM) == 6
+        else:
+            ex._pyramid_reconcile(guard, _NOW)
+            assert len(sim.calls("get_order_by_id")) == 2
+    assert len(sim.calls()) == room
+    assert not budget.try_consume(now, is_exit=True)
+
+
+def test_reconciliation_clock_limits_blank_patch_ack_readback(tmp_path: Path) -> None:
+    farm, guard, sim = _position(tmp_path)
+    _repair(farm, guard)
+    sim.open_position(_SYM, 5, "100")
+    snapshot = sim.get_all_positions(), sim.get_orders()
+    budget = ex.risk.ProtectiveExitRateBudget(200)
+    guard.lane.rate_budget = budget
+    now = _NOW.timestamp()
+    for _ in range(budget.max_rpm - 2):
+        assert budget.try_consume(now, is_exit=True)
+    replace_order = sim.replace_order_by_id
+
+    def blank_price(*args: Any, **kwargs: Any) -> Any:
+        return replace_order(*args, **kwargs).model_copy(update={"stop_price": None})
+
+    sim.reset_call_log()
+    with (
+        patch.object(ex.time, "time", return_value=now + 120),
+        patch.object(sim, "replace_order_by_id", blank_price),
+    ):
+        _repair(farm, guard, snapshot=snapshot)
+    assert [call.name for call in sim.calls()] == ["get_order_by_id", "replace_order_by_id"]
+    assert guard.child.stop_price is None
+    assert not budget.try_consume(now, is_exit=True)
 
 
 def test_oco_refusal_resizes_plain_stop_after_concurrent_add(tmp_path: Path) -> None:

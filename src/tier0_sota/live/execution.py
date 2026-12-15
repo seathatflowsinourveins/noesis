@@ -2769,12 +2769,11 @@ class _LadderReads:
         The budget has no refund operation. Unused slots expire with the minute, and
         never authorize a call on a subsequent run or after a restart.
         """
-        now = time.time()
+        now = time.time() if self._now_s is None else self._now_s
+        if not _reserve_exit_slots(self._guard.lane, now, count):
+            return False
         self._prepaid_until = now + 60
-        for _ in range(count):
-            if not self._guard.lane.rate_budget.try_consume(now, is_exit=True):
-                return False
-            self._prepaid += 1
+        self._prepaid += count
         return True
 
     def take_exit_slot(self) -> bool:
@@ -2782,7 +2781,9 @@ class _LadderReads:
         if self._prepaid and now < self._prepaid_until:
             self._prepaid -= 1
             return True
-        return self._guard.lane.rate_budget.try_consume(now, is_exit=True)
+        lane = self._guard.lane
+        with lane._budget_lock:
+            return lane.rate_budget.try_consume(now, is_exit=True)
 
     def __getattr__(self, name: str) -> Any:
         target = getattr(self._client, name)
@@ -2792,7 +2793,8 @@ class _LadderReads:
 
         def read(*args: Any, **kwargs: Any) -> Any:
             if self._modify:
-                if not _consume_read_slot(guard.lane, time.time()):
+                now = time.time() if self._now_s is None else self._now_s
+                if not _consume_read_slot(guard.lane, now):
                     raise _ExitLadderDeferred(name)
                 return target(*args, **kwargs)
             if self._protective and guard.lane.environment == "PAPER":
@@ -8309,7 +8311,17 @@ class Guard:
                         return  # Per-lane stop-replace cadence; the next print retries.
                     # PAPER stop ratchets consume from the entry/modify pool (is_exit=False),
                     # preserving the 20 RPM exit reserve strictly for real protective exits.
-                    if not _stop_patch_current(self, self.child, ratchet=True):
+                    if is_paper_lane:
+                        # Both calls must fit, but an unrouted child costs only the read.
+                        now_s = time.time()
+                        with self.lane._budget_lock:
+                            can_read = _rate_budget_has_capacity(
+                                self.lane.rate_budget, now_s, is_exit=False, slots=2
+                            ) and self.lane.rate_budget.try_consume(now_s, is_exit=False)
+                        if not can_read:
+                            self._note_stop_ratchet_deferred()
+                            return
+                    if not _stop_patch_current(self, self.child, ratchet=True, read_prepaid=True):
                         self.last_stop_replace_mono = time.monotonic()
                         counters = self.lane.counters
                         counters["stop_ratchet_unconfirmed_total"] = (
@@ -10652,6 +10664,14 @@ def _rate_budget_has_capacity(
     return used + slots <= limit
 
 
+def _reserve_exit_slots(lane: AlpacaPaperLane, now_s: float, count: int) -> bool:
+    """Charge a complete PAPER operation or leave the shared exit reserve untouched."""
+    with lane._budget_lock:
+        if not _rate_budget_has_capacity(lane.rate_budget, now_s, is_exit=True, slots=count):
+            return False
+        return all(lane.rate_budget.try_consume(now_s, is_exit=True) for _ in range(count))
+
+
 type StopProtectionState = Literal[
     "ACCEPTED_PRE_ELECTION",
     "ELECTED_EXECUTABLE",
@@ -11314,6 +11334,7 @@ def _verify_normalized_stop_child(
     *,
     symbol: str,
     exit_side: str,
+    now_s: float,
 ) -> Any:
     """Normalize a broker stop ack without fabricating missing prices; verify by ID when blank."""
     child = _normalize_broker_stop_child(order, symbol=symbol, exit_side=exit_side, stop_price=None)
@@ -11323,7 +11344,8 @@ def _verify_normalized_stop_child(
         and _enum_text(getattr(child, "status", "")) not in TERMINAL
         and hasattr(lane.trading_client, "get_order_by_id")
     ):
-        now_s = time.time()
+        if lane.environment != "PAPER":
+            now_s = time.time()
         can_verify = _consume_read_slot(lane, now_s) or (
             _rate_budget_has_capacity(
                 lane.rate_budget,
@@ -11409,21 +11431,20 @@ def _find_open_broker_stop(
 
 
 def _stop_patch_current(
-    guard: Guard, prior: Any, *, ratchet: bool = False, now_s: float | None = None
+    guard: Guard,
+    prior: Any,
+    *,
+    ratchet: bool = False,
+    read_prepaid: bool = False,
+    now_s: float | None = None,
 ) -> bool:
     """Recheck a PAPER stop by ID around PATCH. Only an unchanged routed stop can move."""
     lane = guard.lane
     if lane.environment != "PAPER":
         return True
-    if ratchet:
-        # Check the modify pool before even resolving the broker method. A
-        # discretionary ratchet cannot spend a slot held for a protective exit.
-        if not _consume_read_slot(lane, time.time()):
-            guard._note_stop_ratchet_deferred()
-            return False
-        broker = lane.trading_client
-    else:
-        broker = _LadderReads(guard, protective=True, now_s=now_s)
+    broker = (
+        lane.trading_client if read_prepaid else _LadderReads(guard, protective=True, now_s=now_s)
+    )
     try:
         current = broker.get_order_by_id(prior.id)
     except (_ExitLadderDeferred, APIError, OSError) as exc:
@@ -11523,14 +11544,24 @@ def _note_stop_fault(
     return "BLOCKED_BY_OPPOSITE_SIDE_ORDER" if opposite_side else f"FAULT_HTTP_{exc.status_code}"
 
 
-def _stop_mutation_gate(lane: AlpacaPaperLane, guard: Guard, now_utc: datetime) -> str | None:
+def _stop_mutation_gate(
+    lane: AlpacaPaperLane, guard: Guard, now_utc: datetime, *, patch: bool = False
+) -> str | None:
     """``None`` when a stop order may be sent for this guard now, else why not (an action tag).
 
     A rate-budget refusal is counted (``stop_attach_deferred_total``) and retried next tick.
     """
     if time.monotonic() < guard.next_stop_attach_mono:
         return "BACKOFF"
-    if not lane.rate_budget.try_consume(now_utc.timestamp(), is_exit=True):
+    # PAPER PATCH requires a by-ID read and the mutation. A 422 readback
+    # takes a separate slot only if the venue actually refuses the PATCH.
+    now_s = now_utc.timestamp()
+    granted = (
+        _reserve_exit_slots(lane, now_s, 2)
+        if patch and lane.environment == "PAPER"
+        else lane.rate_budget.try_consume(now_s, is_exit=True)
+    )
+    if not granted:
         lane.counters["stop_attach_deferred_total"] = (
             lane.counters.get("stop_attach_deferred_total", 0) + 1
         )
@@ -11552,7 +11583,7 @@ def _simple_exit_limit(order: Any, symbol: str, exit_side: str) -> bool:
     )
 
 
-def _paper_pair_legacy_limit(guard: Guard, legacy_id: str) -> str:
+def _paper_pair_legacy_limit(guard: Guard, legacy_id: str, *, now_s: float) -> str:
     """Convert a fully reserved PAPER position to one GTC exit group.
 
     PATCH cannot change order class. Journal the original ID before cancel so a
@@ -11564,7 +11595,7 @@ def _paper_pair_legacy_limit(guard: Guard, legacy_id: str) -> str:
     long = guard.side == "LONG"
     side = OrderSide.SELL if long else OrderSide.BUY
     stop = guard.stop
-    reads = _LadderReads(guard, protective=True)
+    reads = _LadderReads(guard, protective=True, now_s=now_s)
     counters = lane.counters
     cid = f"oco-{legacy_id}"
 
@@ -11838,7 +11869,7 @@ def _ensure_guard_stop_coverage(
         ):
             legacy_id = str(getattr(working[0], "id", "") or "")
         if legacy_id:
-            return [tag + _paper_pair_legacy_limit(guard, legacy_id)]
+            return [tag + _paper_pair_legacy_limit(guard, legacy_id, now_s=now_utc.timestamp())]
         guard.paper_oco_fault = None
     for order in working:
         cid = str(getattr(order, "client_order_id", "") or "")
@@ -11948,7 +11979,9 @@ def _ensure_guard_stop_coverage(
         # The list does not show the stop this guard already knows. Ask for it by id before
         # sending another: a just-accepted order can be missing from the list.
         try:
-            guard._fetch_from(_LadderReads(guard, protective=True))
+            guard._fetch_from(
+                _LadderReads(guard, protective=True, now_s=now_utc.timestamp() if paper else None)
+            )
         except _ExitLadderDeferred as exc:
             LOG.warning(
                 "Stop verification deferred for %s on %s: %s", guard.symbol, lane.account, exc
@@ -12018,7 +12051,7 @@ def _ensure_guard_stop_coverage(
             or guard.regt_trim_target_qty is not None
         ):
             return result
-        reads = _LadderReads(guard, protective=True)
+        reads = _LadderReads(guard, protective=True, now_s=now_utc.timestamp())
         try:
             page, complete = _read_open_order_book(reads, symbol=guard.symbol)
             if page is None or not complete:
@@ -12101,11 +12134,13 @@ def _ensure_guard_stop_coverage(
                 and runner._at_or_through(current_price, replace_px, long=guard.side == "LONG")
             )
             if not crossed_dup and replace_due_dup:
-                if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
+                if (gate := _stop_mutation_gate(lane, guard, now_utc, patch=True)) is not None:
                     return [tag + gate]
                 desired_keep_qty = min(target_own, keep_qty + available)
                 keep_filled = Decimal(str(getattr(keep, "filled_qty", None) or "0"))
-                if not _stop_patch_current(guard, keep, now_s=now_utc.timestamp()):
+                if not _stop_patch_current(
+                    guard, keep, read_prepaid=True, now_s=now_utc.timestamp()
+                ):
                     return [tag + "STOP_REPLACE_UNCONFIRMED"]
                 try:
                     replaced_dup = lane.broker_replace(
@@ -12131,7 +12166,11 @@ def _ensure_guard_stop_coverage(
                 lane.record_rpm_activity("stop_ratchets")
                 if guard._synthetic_parent:
                     guard.child = _verify_normalized_stop_child(
-                        lane, replaced_dup, symbol=guard.symbol, exit_side=exit_side
+                        lane,
+                        replaced_dup,
+                        symbol=guard.symbol,
+                        exit_side=exit_side,
+                        now_s=now_utc.timestamp(),
                     )
                     guard._observe_order_provenance(guard.child, exit_side=exit_side)
                 else:
@@ -12220,7 +12259,11 @@ def _ensure_guard_stop_coverage(
         lane.counters["stop_attaches"] = lane.counters.get("stop_attaches", 0) + 1
         if guard._synthetic_parent:
             guard.child = _verify_normalized_stop_child(
-                lane, submitted_stop, symbol=guard.symbol, exit_side=exit_side
+                lane,
+                submitted_stop,
+                symbol=guard.symbol,
+                exit_side=exit_side,
+                now_s=now_utc.timestamp(),
             )
             guard._observe_order_provenance(guard.child, exit_side=exit_side)
         else:
@@ -12291,10 +12334,10 @@ def _ensure_guard_stop_coverage(
         if new_qty > current_qty:
             guard.crossed_stop_cover_shortfall = True
         return [tag + "STOP_AT_OR_THROUGH_BROKER_PRICE"]
-    if (gate := _stop_mutation_gate(lane, guard, now_utc)) is not None:
+    if (gate := _stop_mutation_gate(lane, guard, now_utc, patch=True)) is not None:
         return [tag + gate]
     filled = Decimal(str(getattr(stop_order, "filled_qty", None) or "0"))
-    if not _stop_patch_current(guard, stop_order, now_s=now_utc.timestamp()):
+    if not _stop_patch_current(guard, stop_order, read_prepaid=True, now_s=now_utc.timestamp()):
         return [tag + "STOP_REPLACE_UNCONFIRMED"]
     try:
         replaced = lane.broker_replace(
@@ -12327,7 +12370,7 @@ def _ensure_guard_stop_coverage(
         # to synthetic protection immediately (preserving the partial-owner rule) so direct
         # transition into after-hours triggers on the first breach without another clear RTH print.
         guard.child = _verify_normalized_stop_child(
-            lane, replaced, symbol=guard.symbol, exit_side=exit_side
+            lane, replaced, symbol=guard.symbol, exit_side=exit_side, now_s=now_utc.timestamp()
         )
         guard._observe_order_provenance(guard.child, exit_side=exit_side)
         verified_px = (
@@ -14101,7 +14144,9 @@ def _replace_fixed_stop_for_regt(
     guard.last_stop_replace_mono = time.monotonic()
     lane.counters["stop_resizes"] = lane.counters.get("stop_resizes", 0) + 1
     if guard._synthetic_parent and assign_harness_id:
-        guard.child = _verify_normalized_stop_child(lane, replaced, symbol=sym, exit_side=exit_side)
+        guard.child = _verify_normalized_stop_child(
+            lane, replaced, symbol=sym, exit_side=exit_side, now_s=now_s
+        )
     if rep_status in ("pending_new", "pending_replace") or (
         lane.environment == "PAPER" and rep_status == "accepted"
     ):
@@ -14117,6 +14162,7 @@ def _attach_fixed_stop_for_regt(
     side: risk.Side,
     sym: str,
     exit_side: str,
+    now_s: float,
     client_order_id: str | None = None,
 ) -> str | None:
     """Attach a fixed GTC protective stop for ``qty`` shares during EOD Reg-T reconciliation."""
@@ -14151,7 +14197,7 @@ def _attach_fixed_stop_for_regt(
     lane.counters["stop_attaches"] = lane.counters.get("stop_attaches", 0) + 1
     if guard._synthetic_parent and client_order_id is None:
         guard.child = _verify_normalized_stop_child(
-            lane, submitted, symbol=sym, exit_side=exit_side
+            lane, submitted, symbol=sym, exit_side=exit_side, now_s=now_s
         )
     if sub_status == "pending_new" or (lane.environment == "PAPER" and sub_status == "accepted"):
         return "REGT_TRIM_STOP_RESIZE_PENDING"
@@ -14400,7 +14446,13 @@ def _reconcile_regt_split_cover(
                         _clear_regt_trim_target(guard)
                         return "REGT_TRIM_DEFERRED_RATE_BUDGET", True
                     attach_tag = _attach_fixed_stop_for_regt(
-                        lane, guard, qty=new_own_qty, side=side, sym=sym, exit_side=exit_side
+                        lane,
+                        guard,
+                        qty=new_own_qty,
+                        side=side,
+                        sym=sym,
+                        exit_side=exit_side,
+                        now_s=now_s,
                     )
                     if attach_tag is not None:
                         return attach_tag, True
@@ -14446,7 +14498,7 @@ def _reconcile_regt_split_cover(
                 return "REGT_TRIM_DEFERRED_RATE_BUDGET", True
             return (
                 _attach_fixed_stop_for_regt(
-                    lane, guard, qty=shortfall, side=side, sym=sym, exit_side=exit_side
+                    lane, guard, qty=shortfall, side=side, sym=sym, exit_side=exit_side, now_s=now_s
                 ),
                 True,
             )
@@ -14544,7 +14596,13 @@ def _reconcile_regt_split_cover(
         )
         if Decimal(anchor_desired) <= avail_split:
             attach_tag = _attach_fixed_stop_for_regt(
-                lane, guard, qty=anchor_desired, side=side, sym=sym, exit_side=exit_side
+                lane,
+                guard,
+                qty=anchor_desired,
+                side=side,
+                sym=sym,
+                exit_side=exit_side,
+                now_s=now_s,
             )
             if attach_tag is not None:
                 return attach_tag, True
@@ -15308,6 +15366,7 @@ def reconcile_eod_regt_trims(
                             side=side,
                             sym=sym,
                             exit_side=exit_side,
+                            now_s=now_s,
                             client_order_id=sup_cid,
                         )
                         if attach_err_tag is None:
@@ -15563,7 +15622,9 @@ def _pyramid_reconcile(
     settles it. A confirmed refusal permits one recovery stop, then a protective exit.
     """
     lane, sym = guard.lane, guard.symbol
-    broker = _LadderReads(guard, protective=True)
+    broker = _LadderReads(
+        guard, protective=True, now_s=now.timestamp() if lane.environment == "PAPER" else None
+    )
     long = guard.side == "LONG"
     side = OrderSide.SELL if long else OrderSide.BUY
     better = max if long else min
@@ -15754,31 +15815,32 @@ def _pyramid_reconcile(
                     guard._clear_pyramid_exit()
             return after, "PYRAMID_PROTECTIVE_EXIT"
 
-        if (gate := _stop_mutation_gate(lane, guard, now)) is not None:
+        prior = book.stops[0] if len(book.stops) == 1 else None
+        use_patch = (
+            attempt == 0
+            and prior is not None
+            and not (lane.environment == "PAPER" and _paired_exit(prior))
+            and _order_status_text(prior) == "new"
+            and (
+                _is_harness_stop(prior)
+                or (
+                    not guard.adopted_external
+                    and str(prior.id) == str(getattr(guard.child, "id", ""))
+                )
+            )
+            and runner._positive_decimal(getattr(prior, "stop_price", None)) is not None
+        )
+        if (gate := _stop_mutation_gate(lane, guard, now, patch=use_patch)) is not None:
             return book, f"PYRAMID_STOP_{gate}"
         # Retain the original id on a corroborated missing acknowledgement so even
         # a late arrival cannot create a second working stop under a different id.
         cid = retry_cid or guard._next_stop_client_id()
         guard.pyramid_protective_cid = cid
         guard._save_pyramid_protective_intent()
-        prior = book.stops[0] if len(book.stops) == 1 else None
         try:
-            if (
-                attempt == 0
-                and prior is not None
-                and not (lane.environment == "PAPER" and _paired_exit(prior))
-                and _order_status_text(prior) == "new"
-                and (
-                    _is_harness_stop(prior)
-                    or (
-                        not guard.adopted_external
-                        and str(prior.id) == str(getattr(guard.child, "id", ""))
-                    )
-                )
-                and runner._positive_decimal(getattr(prior, "stop_price", None)) is not None
-            ):
+            if use_patch:
                 # PATCH leaves the predecessor at the venue until its successor takes over.
-                if not _stop_patch_current(guard, prior):
+                if not _stop_patch_current(guard, prior, read_prepaid=True, now_s=now.timestamp()):
                     guard.pyramid_protective_cid = None
                     guard._save_pyramid_protective_intent()
                     return book, "PYRAMID_STOP_PATCH_UNCONFIRMED"
@@ -15807,7 +15869,7 @@ def _pyramid_reconcile(
             fault = "PYRAMID_STOP_ATTACH_UNCONFIRMED"
             if isinstance(exc, APIError) and _entry_refusal_http(exc):
                 if exc.status_code == 422 and prior is not None:
-                    _stop_patch_current(guard, prior)
+                    _stop_patch_current(guard, prior, now_s=now.timestamp())
                 guard.pyramid_protective_cid = None
                 fault = f"PYRAMID_STOP_ATTACH_HTTP_{exc.status_code}"
             LOG.warning(
@@ -16358,9 +16420,12 @@ def execute_house_money_pyramid_tranche(
     # PAPER can reach a later tranche before the next supervisor pass.
     # Retire a prior terminal exit independently of the new IOC. An ambiguous
     # order keeps its identity and reservation until reconciliation.
+    order_reads = _LadderReads(
+        guard, protective=True, now_s=now_utc.timestamp() if lane.environment == "PAPER" else None
+    )
     prior_exit = guard.pyramid_protective_cid
     if prior_exit and prior_exit.startswith("exit-pyr-"):
-        prior_order, _ = _pyramid_order(_LadderReads(guard, protective=True), prior_exit, sym)
+        prior_order, _ = _pyramid_order(order_reads, prior_exit, sym)
         if guard.pyramid_exit_fill_qty is not None or (
             _order_type_text(prior_order) == "market"
             and _pyramid_terminal_fill(prior_order, exit_side) is not None
@@ -16411,7 +16476,7 @@ def execute_house_money_pyramid_tranche(
 
     ioc_missing = False
     if guard.pyramid_pending_cid:
-        add_order, ioc_missing = _pyramid_order(_LadderReads(guard, protective=True), add_cid, sym)
+        add_order, ioc_missing = _pyramid_order(order_reads, add_cid, sym)
     guard.last_pyramid_mono = time.monotonic()
     guard.last_heartbeat_mono = guard.last_pyramid_mono
     book, fault = _pyramid_reconcile(
