@@ -83,6 +83,11 @@ from tier0_sota.live.ibkr_submitter import (
     validate_ibkr_paper_account_id,
     validate_ibkr_paper_endpoint,
 )
+from tier0_sota.sim_modules import (
+    SsrOrderEvaluation,
+    _effective_rule612_tick,
+    _quantize_price,
+)
 
 _PAPER_FARM_RUNNER_ID = f"paper-farm-{os.getpid()}-{uuid4().hex[:8]}"
 
@@ -187,6 +192,8 @@ __all__ = [
     "run_k3_trading_state_drill",
     "run_k4_broker_flatten_drill",
     "run_three_way_reconciliation_drill",
+    "evaluate_pretrade_ssr_short_entry",
+    "is_row_ssr_active",
     "select_short_or_inverse_fallback",
     "select_situation_lane",
 ]
@@ -3707,6 +3714,100 @@ def resolve_dynamic_confidence_sizing(
     }
 
 
+def is_row_ssr_active(
+    meta: Mapping[str, Any] | None,
+    *,
+    symbol: str | None = None,
+    ssr_active_until_by_symbol: Mapping[str, date | str] | None = None,
+    now_utc: datetime | None = None,
+) -> bool:
+    """Return True if SEC Reg SHO Rule 201 SSR is active today (direct flag or T+1 carry-over)."""
+    cur_et_day = (now_utc or datetime.now(UTC)).astimezone(_NY_TZ).date()
+    if isinstance(meta, Mapping):
+        if meta.get("ssr_active") is True:
+            return True
+        raw_until = meta.get("ssr_active_until_date")
+        if isinstance(raw_until, date) and not isinstance(raw_until, datetime):
+            if cur_et_day <= raw_until:
+                return True
+        elif isinstance(raw_until, str) and raw_until.strip():
+            try:
+                if cur_et_day <= date.fromisoformat(raw_until.strip()[:10]):
+                    return True
+            except ValueError:
+                pass
+        src_row = meta.get("_source_row")
+        if (
+            isinstance(src_row, Mapping)
+            and src_row is not meta
+            and is_row_ssr_active(src_row, symbol=symbol, now_utc=now_utc)
+        ):
+            return True
+    if ssr_active_until_by_symbol and symbol:
+        raw_map_val = ssr_active_until_by_symbol.get(symbol.strip().upper())
+        if isinstance(raw_map_val, date) and not isinstance(raw_map_val, datetime):
+            if cur_et_day <= raw_map_val:
+                return True
+        elif isinstance(raw_map_val, str) and raw_map_val.strip():
+            try:
+                if cur_et_day <= date.fromisoformat(raw_map_val.strip()[:10]):
+                    return True
+            except ValueError:
+                pass
+    return False
+
+
+def evaluate_pretrade_ssr_short_entry(
+    *,
+    symbol: str,
+    side: rk.Side,
+    ssr_active: bool,
+    order_price: Decimal | None = None,
+    best_bid: Decimal | None = None,
+    tick_size: Decimal = Decimal("0.01"),
+    is_market: bool = False,
+    is_exit: bool = False,
+    is_long_close: bool = False,
+    uptick_exempt: bool = False,
+) -> SsrOrderEvaluation:
+    """Fail-closed pre-trade SEC Reg SHO Rule 201 gate for live/paper short entries.
+
+    Reuses ``sim_modules`` Rule 612 tick quantization for exact ``Sim == Paper == Live`` parity:
+    never blocks longs, protective exits, or long-closing orders; while SSR is active, refuses
+    market shorts, unverified-NBBO shorts, and limit shorts at or below NBB unless strictly
+    passive above NBB (``order_price >= best_bid + rule612_tick(best_bid)``) or uptick-exempt.
+    """
+    _ = symbol
+    if side != "SHORT" or is_exit or is_long_close or not ssr_active or uptick_exempt:
+        return SsrOrderEvaluation(allowed=True, repriced_price=None, reason="OK")
+    if (
+        is_market
+        or order_price is None
+        or best_bid is None
+        or not order_price.is_finite()
+        or not best_bid.is_finite()
+        or best_bid <= _DEC_ZERO
+    ):
+        return SsrOrderEvaluation(
+            allowed=False,
+            repriced_price=None,
+            reason="REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB",
+        )
+    tick = _effective_rule612_tick(best_bid, tick_size)
+    uptick_px = _quantize_price(best_bid + tick, tick, round_up=True)
+    if order_price >= uptick_px:
+        return SsrOrderEvaluation(
+            allowed=True,
+            repriced_price=None,
+            reason="REG_SHO_201_PASSIVE_ABOVE_NBB",
+        )
+    return SsrOrderEvaluation(
+        allowed=False,
+        repriced_price=uptick_px,
+        reason="REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB",
+    )
+
+
 def select_short_or_inverse_fallback(
     symbol: str,
     *,
@@ -3717,6 +3818,7 @@ def select_short_or_inverse_fallback(
     ibkr_ready: bool = False,
     mtf_sync: Mapping[str, Any] | None = None,
     market_rows: Mapping[str, Mapping[str, Any]] | None = None,
+    now_utc: datetime | None = None,
 ) -> tuple[str, rk.Side, str] | None:
     """Market-aligned always-short with verified ETB or fail-closed inverse ETF fallback."""
     if session == "CLOSED":
@@ -3760,8 +3862,13 @@ def select_short_or_inverse_fallback(
     ):
         if neutral_short and sym_u in INVERSE_HEDGE_SYMBOLS:
             return None
-        if (is_etb_ibkr and session in ("OVERNIGHT", "EARLY")) or (
-            is_etb_alpaca and session not in ("OVERNIGHT", "EARLY")
+        ssr_blocks_direct_short = (
+            is_row_ssr_active(meta, symbol=sym_u, now_utc=now_utc)
+            and meta.get("ssr_uptick_exempt") is not True
+        )
+        if not ssr_blocks_direct_short and (
+            (is_etb_ibkr and session in ("OVERNIGHT", "EARLY"))
+            or (is_etb_alpaca and session not in ("OVERNIGHT", "EARLY"))
         ):
             return sym_u, "SHORT", "DIRECT_SHORT_ETB"
         explicit_inv = str(meta.get("inverse_hedge_symbol") or "").strip().upper()
@@ -7348,6 +7455,9 @@ class AlpacaPaperLane:
         parameter_provenance: str | None = None,
         observational_postwall_paper: bool | None = None,
         excluded_from_fit: bool | None = None,
+        ssr_active: bool = False,
+        best_bid: Decimal | None = None,
+        ssr_uptick_exempt: bool = False,
     ) -> dict[str, Any] | None:
         """Submit a Rule-612 stop-protected entry if tier, lock, breaker, and RPM allow.
 
@@ -7481,6 +7591,22 @@ class AlpacaPaperLane:
             if ovr_d <= _DEC_ZERO:
                 raise ValueError(f"Invalid entry_limit_override: {entry_limit_override!r}")
             lim_d = min(hard_lim_d, ovr_d) if side == "LONG" else max(hard_lim_d, ovr_d)
+        if side == "SHORT" and ssr_active:
+            ssr_eval = evaluate_pretrade_ssr_short_entry(
+                symbol=sym,
+                side=side,
+                ssr_active=True,
+                order_price=lim_d,
+                best_bid=best_bid,
+                is_market=False,
+                is_exit=False,
+                uptick_exempt=ssr_uptick_exempt,
+            )
+            if not ssr_eval.allowed:
+                self.counters["ssr_short_entry_blocks"] = (
+                    self.counters.get("ssr_short_entry_blocks", 0) + 1
+                )
+                return None
         # Preserve the immutable 2% cap even at the worst permitted entry fill.
         if entry_plan is not None:
             if entry_limit_override is None and lim_d != entry_plan.limit_price:
@@ -9346,6 +9472,9 @@ class IbkrPaperAdapter:
         now_utc: datetime | None = None,
         risk_per_trade_pct: Decimal = Decimal("0.0050"),
         max_notional_pct: Decimal = Decimal("0.20"),
+        ssr_active: bool = False,
+        best_bid: Decimal | None = None,
+        ssr_uptick_exempt: bool = False,
     ) -> dict[str, Any]:
         """Submit a guarded paper order natively through the NautilusTrader IBKR submitter."""
         if not self.paper_only or self.live_execution_enabled:
@@ -9391,6 +9520,27 @@ class IbkrPaperAdapter:
         is_ext = contract.ibkr_session != "RTH"
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         lim_d = eng.compute_collared_entry_limit_price(ref_d, side, entry_collar)
+        if side == "SHORT" and ssr_active:
+            ssr_eval = evaluate_pretrade_ssr_short_entry(
+                symbol=sym,
+                side=side,
+                ssr_active=True,
+                order_price=lim_d,
+                best_bid=best_bid,
+                is_market=False,
+                is_exit=False,
+                uptick_exempt=ssr_uptick_exempt,
+            )
+            if not ssr_eval.allowed:
+                return {
+                    "admitted": False,
+                    "status": "REFUSED",
+                    "reason": ssr_eval.reason,
+                    **_ibkr_policy_tags(entry_plan, ssr_eval.reason),
+                    "account": IBKR_PAPER_ACCOUNT,
+                    "symbol": sym,
+                    "side": side,
+                }
         stop_d = rk.compute_capped_stop_price(
             lim_d,
             side,

@@ -223,6 +223,8 @@ def test_nautilus_ibkr_capabilities_and_live_node_config(tmp_path: Path) -> None
     assert caps.early_omit_outside_rth is True
     assert caps.early_supported_order_types == ("LIMIT",)
     assert caps.early_supported_tifs == ("DAY",)
+    assert caps.overnight_route_default == "SMART"
+    assert caps.overnight_ats_destination == "SMART"
     assert caps.live_risk_engine_bypass is False
     assert caps.max_order_submit_rate == "50/00:00:01"
 
@@ -346,7 +348,11 @@ def test_dec6_early_weekday_schedule_friday_refusal_and_per_session_contracts() 
         c_wk_ovn = resolve_ibkr_session_order_contract("OVERNIGHT", now_utc=wk_2105_et)
         assert c_wk_ovn.admitted is True
         assert c_wk_ovn.ibkr_session == "OVERNIGHT"
-        assert c_wk_ovn.ats_destination == "IBEOS"
+        assert c_wk_ovn.venue == "SMART"
+        assert c_wk_ovn.ats_destination == "SMART"
+        assert c_wk_ovn.outside_rth is True
+        assert c_wk_ovn.omit_outside_rth is False
+        assert c_wk_ovn.include_overnight is False
 
     # Friday 20:00-24:00 ET -> NO Friday EARLY / evening OVERNIGHT (CLOSED fail-closed).
     fri_2030_et = datetime(2026, 12, 12, 1, 30, tzinfo=UTC)  # Fri Dec 11 20:30 ET
@@ -380,14 +386,24 @@ def test_dec6_early_weekday_schedule_friday_refusal_and_per_session_contracts() 
             is_exit=True,
         )
 
-    # Sunday Dec 6, 2026 21:05 ET == 2026-12-07T02:05:00Z -> OVERNIGHT/IBEOS.
+    # Sunday Dec 6, 2026 21:05 ET (2026-12-07T02:05Z) -> post-Dec-6 OVERNIGHT via SMART.
     sun_2105_et = datetime(2026, 12, 7, 2, 5, tzinfo=UTC)
     c_ovn = resolve_ibkr_session_order_contract("OVERNIGHT", now_utc=sun_2105_et)
     assert c_ovn.ibkr_session == "OVERNIGHT"
-    assert c_ovn.venue == "OVERNIGHT"
-    assert c_ovn.ats_destination == "IBEOS"
+    assert c_ovn.venue == "SMART"
+    assert c_ovn.ats_destination == "SMART"
+    assert c_ovn.outside_rth is True
+    assert c_ovn.omit_outside_rth is False
+    assert c_ovn.include_overnight is False
     assert c_ovn.resting_stop_supported is False
-    assert c_ovn.omit_outside_rth is True
+    assert any('"outsideRth":true' in t for t in c_ovn.format_nautilus_tags())
+
+    # Deprecated TWS 10.53 includeOvernight opt-in fails closed post-Dec-6.
+    c_ovn_dep = resolve_ibkr_session_order_contract(
+        "OVERNIGHT", now_utc=sun_2105_et, include_overnight_smart=True
+    )
+    assert c_ovn_dep.admitted is False
+    assert c_ovn_dep.refusal_reason == "IBKR_INCLUDE_OVERNIGHT_DEPRECATED_POST_DEC6"
 
     # PRE_MARKET / AFTER_HOURS -> SMART + outsideRth=True + STOP_LIMIT supported.
     c_pre = resolve_ibkr_session_order_contract("PRE_MARKET")

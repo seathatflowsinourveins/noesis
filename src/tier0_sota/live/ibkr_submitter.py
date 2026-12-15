@@ -10,12 +10,14 @@ primitives (`InteractiveBrokersExecutionClientConfig`, `InteractiveBrokersExecut
 `LiveNode`, `LiveRiskEngineConfig`, `LimitOrder`, `StopLimitOrder`, `StopMarketOrder`).
 
 Empirical protocol verification (nautilus_trader==2.0.0rc9, Rust `ibapi-5.0.0`, IB Gateway
-10.53.1b, IBKR Dec 6 02:00 ET / FAQ 377201135):
+10.53.1c, IBKR Dec 6 02:00 ET / FAQ 377201135):
 - Rust `ibapi-5.0.0` exposes `outside_rth` and `include_overnight`, NOT `include_early`.
 - US EARLY session (Sunday 18:00-21:00 ET and Monday-Thursday 20:00-21:00 ET; NO Friday EARLY)
   allows Early / Early+Day LIMIT orders ONLY and requires OMITTING `outsideRth` on `EARLY`.
-- US OVERNIGHT (`IBEOS`) runs Sunday & Monday-Thursday 21:00-24:00 ET and Monday-Friday
-  00:00-03:50 ET; daily 03:50-04:00 ET is CLOSED.
+- US OVERNIGHT (Sunday & Monday-Thursday 21:00-24:00 ET and Monday-Friday 00:00-03:50 ET;
+  daily 03:50-04:00 ET is CLOSED) routes post-Dec-6 via `SMART` with `outsideRth=True`
+  (IBKR retired the standalone `OVERNIGHT` destination and deprecated `includeOvernight` in
+  TWS API 10.53 after 2026-12-06 02:00 ET).
 - Resting `STOP_LIMIT` orders CANNOT establish executable EARLY or OVERNIGHT protection; both
   require an executable, healthy synthetic supervisor collared-LIMIT exit path or fail-closed
   entry refusal (`unprotected_shares_count == 0`).
@@ -164,8 +166,8 @@ def inspect_nautilus_ibkr_capabilities() -> IbkrAdapterCapabilities:
         early_omit_outside_rth=True,
         early_supported_order_types=("LIMIT",),
         early_supported_tifs=("DAY",),
-        overnight_route_default="OVERNIGHT",
-        overnight_ats_destination="IBEOS",
+        overnight_route_default="SMART",
+        overnight_ats_destination="SMART",
         overnight_supported_order_types=("LIMIT",),
         overnight_supported_tifs=("DAY",),
         pre_after_supported_order_types=("LIMIT", "STOP_LIMIT"),
@@ -526,8 +528,10 @@ def resolve_ibkr_session_order_contract(
       by both API client and gateway; refused if requested without adapter capability),
       LIMIT + DAY only, OMIT `outsideRth`, resting stops UNSUPPORTED -> requires armed
       `SYNTHETIC_SUPERVISOR_COLLARED_EARLY_LIMIT` exit or fail-closed refusal.
-    - OVERNIGHT (Sun & Mon-Thu 21:00-24:00 ET; Mon-Fri 00:00-03:50 ET): venue=`OVERNIGHT`
-      (ATS `IBEOS`), LIMIT + DAY only, OMIT `outsideRth` on direct OVERNIGHT route, resting
+    - OVERNIGHT (Sun & Mon-Thu 21:00-24:00 ET; Mon-Fri 00:00-03:50 ET): post-Dec-6 IBKR 23x5
+      routes via venue=`SMART` with `outsideRth=True` (IBKR retired the standalone `OVERNIGHT`
+      destination and deprecated `includeOvernight` in TWS API 10.53 after 2026-12-06 02:00 ET;
+      passing deprecated `include_overnight_smart=True` fails closed), LIMIT + DAY only, resting
       stops UNSUPPORTED -> requires armed `SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT`
       exit or fail-closed refusal.
     - PRE_MARKET / AFTER_HOURS: venue=`SMART`, `outsideRth=True`, LIMIT + DAY entry,
@@ -597,28 +601,29 @@ def resolve_ibkr_session_order_contract(
             return IbkrSessionRouteContract(
                 ibkr_session="OVERNIGHT",
                 venue="SMART",
-                ats_destination="IBEOS",
-                entry_order_type="LIMIT",
-                tif="DAY",
+                ats_destination="SMART",
+                entry_order_type=None,
+                tif=None,
                 outside_rth=None,
                 omit_outside_rth=True,
                 include_early=False,
-                include_overnight=True,
+                include_overnight=False,
                 resting_stop_supported=False,
-                protective_order_type="LIMIT",
-                protective_exit_mechanism="SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT",
+                protective_order_type=None,
+                protective_exit_mechanism="REFUSED_DEPRECATED_INCLUDE_OVERNIGHT_POST_DEC6",
                 requires_synthetic_supervisor=True,
-                admitted=True,
-                ib_order_tags=(("include_overnight", True),),
+                admitted=False,
+                refusal_reason="IBKR_INCLUDE_OVERNIGHT_DEPRECATED_POST_DEC6",
+                ib_order_tags=(),
             )
         return IbkrSessionRouteContract(
             ibkr_session="OVERNIGHT",
-            venue="OVERNIGHT",
-            ats_destination="IBEOS",
+            venue="SMART",
+            ats_destination="SMART",
             entry_order_type="LIMIT",
             tif="DAY",
-            outside_rth=None,
-            omit_outside_rth=True,
+            outside_rth=True,
+            omit_outside_rth=False,
             include_early=False,
             include_overnight=False,
             resting_stop_supported=False,
@@ -626,7 +631,7 @@ def resolve_ibkr_session_order_contract(
             protective_exit_mechanism="SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT",
             requires_synthetic_supervisor=True,
             admitted=True,
-            ib_order_tags=(),
+            ib_order_tags=(("outsideRth", True),),
         )
     if ibkr_sess in ("PRE_MARKET", "AFTER_HOURS"):
         return IbkrSessionRouteContract(
@@ -812,7 +817,9 @@ def build_nautilus_ibkr_order(
     ts_ns = ts_init_ns if ts_init_ns is not None else int(datetime.now(UTC).timestamp() * 1e9)
     tags = contract.format_nautilus_tags(is_exit=is_exit)
     if contract.omit_outside_rth and any("outsideRth" in t or "outside_rth" in t for t in tags):
-        raise ValueError("Invariant violation: outsideRth must be omitted on EARLY/OVERNIGHT")
+        raise ValueError(
+            "Invariant violation: outsideRth must be omitted when omit_outside_rth=True"
+        )
     init_id = UUID4()
     if eff_type == "LIMIT":
         if limit_price is None or limit_price <= Decimal("0"):

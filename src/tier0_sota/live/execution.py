@@ -117,6 +117,7 @@ from tier0_sota.live.paper_farm import (
     compute_symbol_min_trailing_pct,
     default_live_manifest_dir,
     evaluate_mtf_decisive_entry,
+    evaluate_pretrade_ssr_short_entry,
     has_causal_structural_trigger,
     is_causal_neutral_admission,
     is_confidence_scaled_live_origin,
@@ -125,6 +126,7 @@ from tier0_sota.live.paper_farm import (
     is_live_micro_1share_enabled,
     is_micro_live_origin,
     is_prewall_paper_only_signal,
+    is_row_ssr_active,
     load_adverse_selection_tca_map,
     load_armed_supervised_stops_duckdb,
     open_bounded_duckdb,
@@ -139,12 +141,14 @@ from tier0_sota.live.paper_farm import (
 )
 from tier0_sota.live.runner import refresh_accounts, verify_paper_environment
 from tier0_sota.live.scanner import (
+    DEFAULT_SSR_STATE_FILENAME,
     INVERSE_ETF_ANNUAL_EXPENSE_RATES,
     MTF_SYNC_INTERVAL_NS,
     MTF_SYNC_INTERVALS,
     MTF_SYNC_SCHEMA,
     ExtremeMoverScanner,
     load_extreme_mover_calibration,
+    load_persisted_ssr_active_map,
     lookup_alpaca_paper_borrow,
     resolve_alpaca_env_creds,
     resolve_session_market_feed,
@@ -18813,8 +18817,9 @@ def resolve_reverse_candidate_for_session(
     session: str,
     venue_profile: str,
     borrow_etb: bool | None = None,
+    ssr_active: bool = False,
 ) -> tuple[str, risk.Side, str]:
-    """Resolve reverse target symbol/side/origin for the active session and ETB state."""
+    """Resolve reverse target symbol/side/origin for the active session, ETB, and SSR state."""
     source_sym = str(candidate.get("source_symbol") or "").strip().upper()
     source_side = str(candidate.get("source_side") or "").strip().upper()
     staged_sym = str(candidate.get("reverse_symbol") or source_sym).strip().upper()
@@ -18834,7 +18839,7 @@ def resolve_reverse_candidate_for_session(
         return source_sym, "LONG", "DIRECT_LONG_REVERSAL"
     if session == "OVERNIGHT" and venue_profile.strip().upper().startswith("ALPACA"):
         return fallback_inv, "LONG", f"INVERSE_HEDGE_{fallback_inv}"
-    if borrow_etb is False:
+    if borrow_etb is False or ssr_active or candidate.get("ssr_active") is True:
         return fallback_inv, "LONG", f"INVERSE_HEDGE_{fallback_inv}"
     if "INVERSE_HEDGE_" in staged_origin:
         return staged_sym, "LONG", staged_origin
@@ -19166,6 +19171,7 @@ def admit_pending_reverse_on_tick(
     now_utc: datetime | None = None,
     unprotected_shares_count: int | None = None,
     coverage_snapshot: Mapping[str, Any] | None = None,
+    ssr_active_symbols: Mapping[str, str] | None = None,
 ) -> tuple[bool, str]:
     """Consume a queued flatten-first reverse on a fresh tick with full Tier-0 safety gates."""
     sym = str(getattr(trade, "symbol", "") or "").strip().upper()
@@ -19333,9 +19339,17 @@ def admit_pending_reverse_on_tick(
     ):
         return False, "NOT_CONFIRMED_FLAT"
 
-    # Re-resolve route for the live session (e.g., AFTER_HOURS -> OVERNIGHT inverse substitution).
+    # Re-resolve route for the live session (e.g., AFTER_HOURS -> OVERNIGHT inverse substitution
+    # and SEC Reg SHO Rule 201 SSR short-entry rerouting).
+    rev_ssr_active = is_row_ssr_active(
+        pending_rev.to_dict(),
+        symbol=src_sym,
+        ssr_active_until_by_symbol=ssr_active_symbols,
+        now_utc=now,
+    ) or _lookup_mover_ssr_active(manifest_dir, src_sym, now_utc=now)
     if (
-        ibkr_ready
+        not rev_ssr_active
+        and ibkr_ready
         and lookup_alpaca_paper_borrow([src_sym], pref_lane.trading_client)
         .get(src_sym, {})
         .get("easy_to_borrow")
@@ -19347,6 +19361,7 @@ def admit_pending_reverse_on_tick(
             pending_rev.to_dict(),
             session=session,
             venue_profile=pref_lane.venue_profile,
+            ssr_active=rev_ssr_active,
         )
     if eff_sym != sym:
         pending_reverses.pop(sym, None)
@@ -19457,6 +19472,17 @@ def admit_pending_reverse_on_tick(
                     )
                 return False, f"HTB_REROUTED_TO_{fb_sym}"
             return False, "SHORT_NOT_ETB"
+
+    if eff_side == "SHORT" and (
+        is_row_ssr_active(
+            pending_rev.to_dict(),
+            symbol=eff_sym,
+            ssr_active_until_by_symbol=ssr_active_symbols,
+            now_utc=now,
+        )
+        or _lookup_mover_ssr_active(manifest_dir, eff_sym, now_utc=now)
+    ):
+        return False, "REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB"
 
     quote = data.get_stock_latest_quote(
         StockLatestQuoteRequest(symbol_or_symbols=eff_sym, feed=feed)
@@ -19592,6 +19618,8 @@ def admit_pending_reverse_on_tick(
                 entry_plan=plan,
                 client_order_id=ibkr_cid,
                 now_utc=now,
+                ssr_active=rev_ssr_active and eff_side == "SHORT",
+                best_bid=bid,
             )
             if ibkr_res.get("admitted") is not True:
                 return False, str(ibkr_res.get("reason") or "IBKR_NATIVE_SUBMIT_REFUSED")
@@ -19788,6 +19816,8 @@ def admit_pending_reverse_on_tick(
             confidence_risk_pct=rev_conf_risk_pct,
             confidence_notional_pct=rev_conf_notional_pct,
             symbol_quality_tier=rev_quality_tier,
+            ssr_active=rev_ssr_active and eff_side == "SHORT",
+            best_bid=bid,
         )
     finally:
         # From the first send, the durable entry decision owns reconciliation,
@@ -21367,6 +21397,7 @@ def run_execution(
     candidates: dict[str, tuple[AlpacaPaperLane, dict[str, Any], risk.Side, str]] = {}
     ibkr_candidates: dict[str, tuple[PaperLaneEntryPlan, dict[str, Any], risk.Side, str]] = {}
     paper_candidates: dict[str, PaperLaneEntryPlan] = {}
+    ssr_active_symbols: dict[str, str] = {}
     tick_admission_skips: dict[str, int] = {}
     tca_calibration_block_reason: str | None = None
     pending_reverses: dict[str, PendingReverseCandidate] = {}
@@ -23662,6 +23693,19 @@ def run_execution(
             candidates.setdefault(sym, (lane, target, side, origin))
         raw_macro_doc = doc.get("macro_regime")
         macro_doc: Mapping[str, Any] = raw_macro_doc if isinstance(raw_macro_doc, Mapping) else {}
+        ssr_active_symbols.clear()
+        raw_doc_ssr = doc.get("ssr_active_symbols")
+        if isinstance(raw_doc_ssr, Mapping):
+            for s_k, s_v in raw_doc_ssr.items():
+                s_u = str(s_k or "").strip().upper()
+                if s_u and isinstance(s_v, str) and s_v.strip():
+                    ssr_active_symbols[s_u] = s_v.strip()[:10]
+        for s_k, s_row in rows.items():
+            if is_row_ssr_active(s_row, symbol=s_k, now_utc=now):
+                u_iso = str(s_row.get("ssr_active_until_date") or "").strip()[:10]
+                ssr_active_symbols.setdefault(
+                    s_k, u_iso or now.astimezone(_NY_TZ).date().isoformat()
+                )
         macro_vix = _macro_stress_vix(macro_doc)
         for g_sym, guard in guards.items():
             guard.active_guards_hint = max(1, len(guards))
@@ -23908,6 +23952,7 @@ def run_execution(
                 pending_reverses=pending_reverses,
                 reentry_cooldowns=reentry_cooldowns,
                 coverage_snapshot=coverage_summary,
+                ssr_active_symbols=ssr_active_symbols,
             )
             if dispatched:
                 report("ORDER_ACKNOWLEDGED")
@@ -23977,6 +24022,12 @@ def run_execution(
                 "noesis-ibkr-"
                 + hashlib.sha256(f"{sym}:{ibkr_bar_close}:{ibkr_side}".encode()).hexdigest()[:24]
             )
+            ibkr_ssr_active = is_row_ssr_active(
+                ibkr_row,
+                symbol=sym,
+                ssr_active_until_by_symbol=ssr_active_symbols,
+                now_utc=now,
+            )
             ibkr_res = farm.ibkr.submit_guarded_entry(
                 symbol=sym,
                 side=ibkr_side,
@@ -23987,6 +24038,8 @@ def run_execution(
                 entry_plan=ibkr_plan,
                 client_order_id=ibkr_cid,
                 now_utc=now,
+                ssr_active=ibkr_ssr_active,
+                best_bid=bid,
             )
             if ibkr_res.get("admitted") is True:
                 report("ORDER_ACKNOWLEDGED")
@@ -24657,6 +24710,13 @@ def run_execution(
                 confidence_notional_pct=submit_conf_notional_pct,
                 symbol_quality_tier=submit_quality_tier,
                 now_s=now.timestamp(),
+                ssr_active=is_row_ssr_active(
+                    row,
+                    symbol=sym,
+                    ssr_active_until_by_symbol=ssr_active_symbols,
+                    now_utc=now,
+                ),
+                best_bid=bid,
             )
         except APIError as exc:
             reject_code = _entry_refusal_http(exc)
@@ -26334,6 +26394,29 @@ def _lookup_mover_prior_close(manifest_dir: Path, symbol: str) -> Decimal | None
     return None
 
 
+def _lookup_mover_ssr_active(
+    manifest_dir: Path, symbol: str, *, now_utc: datetime | None = None
+) -> bool:
+    """Resolve active SEC Reg SHO Rule 201 SSR status from persisted ledger and movers manifest."""
+    sym = symbol.strip().upper()
+    if not sym:
+        return False
+    cur_et_day = (now_utc or datetime.now(UTC)).astimezone(_NY_TZ).date()
+    persisted = load_persisted_ssr_active_map(
+        manifest_dir / DEFAULT_SSR_STATE_FILENAME, as_of_date=cur_et_day
+    )
+    if sym in persisted:
+        return True
+    movers_doc = _read_json_mapping(manifest_dir / "whole_market_movers.json")
+    raw_ssr_map = movers_doc.get("ssr_active_symbols") if isinstance(movers_doc, Mapping) else None
+    if isinstance(raw_ssr_map, Mapping) and is_row_ssr_active(
+        None, symbol=sym, ssr_active_until_by_symbol=raw_ssr_map, now_utc=now_utc
+    ):
+        return True
+    row = _lookup_mover_entry(manifest_dir, sym)
+    return is_row_ssr_active(row, symbol=sym, now_utc=now_utc)
+
+
 def _resolve_be_activation_excursion_and_floor(
     manifest_dir: Path | None,
     *,
@@ -26669,6 +26752,25 @@ def submit_confirmed_tv_preset_paper(
         arrival_price = (bid + ask) / Decimal("2")
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         entry_limit = engine.compute_collared_entry_limit_price(ref_price, route_side, entry_collar)
+        if route_side == "SHORT" and (
+            is_row_ssr_active(raw_preset, symbol=sym, now_utc=now)
+            or _lookup_mover_ssr_active(manifest_dir, sym, now_utc=now)
+        ):
+            ssr_eval = evaluate_pretrade_ssr_short_entry(
+                symbol=sym,
+                side=route_side,
+                ssr_active=True,
+                order_price=entry_limit,
+                best_bid=bid,
+                is_market=False,
+                is_exit=False,
+                uptick_exempt=raw_preset.get("ssr_uptick_exempt") is True,
+            )
+            if not ssr_eval.allowed:
+                raise PermissionError(
+                    f"{ssr_eval.reason}: SSR Rule 201 blocks short entry for {sym} "
+                    f"at limit={entry_limit} vs NBB={bid} (uptick_min={ssr_eval.repriced_price})"
+                )
         stop_price = risk.compute_capped_stop_price(
             entry_limit, route_side, max_loss_pct=prof.initial_max_loss_pct
         )
@@ -27149,6 +27251,26 @@ def submit_confirmed_tv_preset_live(
         arrival_price = (bid + ask) / Decimal("2")
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         entry_limit = engine.compute_collared_entry_limit_price(ref_price, route_side, entry_collar)
+        if route_side == "SHORT" and (
+            is_row_ssr_active(raw_preset, symbol=sym, now_utc=now)
+            or _lookup_mover_ssr_active(evidence_dir, sym, now_utc=now)
+        ):
+            ssr_eval_live = evaluate_pretrade_ssr_short_entry(
+                symbol=sym,
+                side=route_side,
+                ssr_active=True,
+                order_price=entry_limit,
+                best_bid=bid,
+                is_market=False,
+                is_exit=False,
+                uptick_exempt=raw_preset.get("ssr_uptick_exempt") is True,
+            )
+            if not ssr_eval_live.allowed:
+                raise PermissionError(
+                    f"{ssr_eval_live.reason}: SSR Rule 201 blocks live short entry for {sym} "
+                    f"at limit={entry_limit} vs NBB={bid} "
+                    f"(uptick_min={ssr_eval_live.repriced_price})"
+                )
         asset_margin_policy = conviction.extract_asset_margin_policy(
             asset, side=route_side, symbol=sym
         )
