@@ -21,6 +21,7 @@ from tests.alpaca_sim import FaultInjectingAlpacaSim as Sim
 from tests.test_item960_coverage_admission import _flat
 
 from tier0_sota.live import execution as ex
+from tier0_sota.live import paper_farm as pf
 
 pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 
@@ -267,8 +268,6 @@ def test_reverse_outcomes(tmp_path: Path, case: str) -> None:
 def test_paper_reverse_sdk_retry_same_identity(tmp_path: Path) -> None:
     from dataclasses import replace
 
-    from tier0_sota.live import paper_farm as pf
-
     sim = Sim(session="RTH", start=datetime.now(UTC))
     args = _reverse(tmp_path, tiers._live_sim(session="RTH", start=sim.now))
     sim.set_price("NVDA", "100")
@@ -455,6 +454,131 @@ def test_pending_partial_flat_404_uses_terminal_time(tmp_path: Path, status: str
         ex._reconcile_entry_handoff(guard, [], [], sim.now)
     assert guard.lifecycle_closed and guard.pending_entry_qty is None
     assert not farm.symbol_lock.snapshot() and not tiers._open_ledger_rows(guard.lane)
+
+
+def _pending_paper(root: Path) -> tuple[dict[str, Sim], ex.Guard]:
+    """Synthetic PAPER clients and a journaled working entry, before its handoff."""
+    sims = reads._resting_sims("RTH")
+    sim = sims[reads._ACCOUNT]
+    sim.set_price("NVDA", "100")
+    farm = pf.PaperFarmCoordinator(root, alpaca_clients=sims)
+    lane = farm.lanes[reads._ACCOUNT]
+    lane.start_equity = Decimal("100000")
+    lane.equity_verified_at = sim.now.timestamp()
+    assert lane.submit_guarded_entry(
+        symbol="NVDA",
+        side="LONG",
+        ref_price=Decimal(100),
+        session="RTH",
+        max_qty=1,
+        client_order_id="noesis-entry-pending",
+        handoff_pending=True,
+        now_s=sim.now.timestamp(),
+    )
+    guard = ex.restore_guards(farm, {})["NVDA"]
+    assert guard.pending_entry_qty == 1
+    return sims, guard
+
+
+@pytest.mark.parametrize("finish_first", [True, False])
+def test_pending_entry_and_legacy_oco_cold_load_and_independent_clear(
+    tmp_path: Path, finish_first: bool
+) -> None:
+    sims, guard = _pending_paper(tmp_path)
+    confirmed = sims[reads._ACCOUNT].now
+    cid = guard.client_id
+    guard.paper_oco_legacy_id = "legacy"
+    guard.paper_oco_confirmed_at = confirmed
+    guard.save()
+
+    def payload() -> dict[str, Any] | None:
+        with ex.open_bounded_duckdb(guard.lane.duckdb_path, read_only=True) as db:
+            row = db.execute(
+                "SELECT reconcile_reverse_state FROM paper_entry_decisions WHERE client_order_id=?",
+                [cid],
+            ).fetchone()
+        assert row
+        return json.loads(row[0]) if row[0] else None
+
+    saved = payload()
+    assert saved and saved["pending_entry_cid"] == cid
+    assert saved["paper_oco_legacy_id"] == "legacy"
+    assert datetime.fromisoformat(saved["paper_oco_confirmed_at"]) == confirmed
+    cold = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    guard = ex.restore_guards(cold, {})["NVDA"]
+    assert guard.client_id == cid and guard.pending_entry_qty == 1
+    assert guard.paper_oco_legacy_id == "legacy" and guard.paper_oco_confirmed_at == confirmed
+    if finish_first:
+        ex._finish_entry_handoff(guard)
+        remaining = payload()
+        assert remaining and "pending_entry_cid" not in remaining
+        assert remaining["paper_oco_legacy_id"] == "legacy"
+        assert remaining["paper_oco_confirmed_at"] == saved["paper_oco_confirmed_at"]
+    guard.paper_oco_legacy_id = guard.paper_oco_confirmed_at = None
+    guard.save()
+    if not finish_first:
+        remaining = payload()
+        assert remaining and remaining["pending_entry_cid"] == cid
+        assert "paper_oco_legacy_id" not in remaining and "paper_oco_confirmed_at" not in remaining
+        ex._finish_entry_handoff(guard)
+        guard.save()
+    assert payload() is None
+
+    with ex.open_bounded_duckdb(guard.lane.duckdb_path) as db:
+        db.execute(
+            "UPDATE paper_entry_decisions SET reconcile_reverse_state=? WHERE client_order_id=?",
+            [json.dumps({"reconcile_context": {"era": "older"}}), cid],
+        )
+    old = ex.restore_guards(pf.PaperFarmCoordinator(tmp_path, alpaca_clients=sims), {})["NVDA"]
+    assert old.reconcile_context == {"era": "older"} and old.pending_entry_qty is None
+    assert old.paper_oco_legacy_id is None and old.paper_oco_confirmed_at is None
+
+
+@pytest.mark.parametrize("triggered", [False, True])
+def test_inverted_pending_read_sequence_preserves_slots(tmp_path: Path, triggered: bool) -> None:
+    sims, guard = _pending_paper(tmp_path)
+    sim, lane = sims[reads._ACCOUNT], guard.lane
+    sim.fill(sim.get_order_by_client_id(guard.client_id).id)
+    guard.triggered = triggered
+    budget = ex.risk.ProtectiveExitRateBudget(200)
+    lane.rate_budget = budget
+    for stamp in [40.125, 40, *([100] * 176)]:
+        assert ex._consume_read_slot(lane, stamp)
+    positions, orders = sim.get_all_positions(), sim.get_orders()
+    sim.reset_call_log()
+    ex._reconcile_entry_handoff(guard, positions, orders, datetime.fromtimestamp(100, UTC))
+    assert not sim.mutating_call_count
+    if triggered:
+        assert lane.counters["entry_handoff_exit_reserve_reads_total"] == 2
+        assert len(sim.calls()) == 2 and guard.pending_entry_qty is None
+    else:
+        assert not sim.calls() and guard.pending_entry_qty == 1
+        assert lane.counters["reads_deferred_total"] == 1
+        for _ in range(2):
+            assert budget.try_consume(100, is_exit=False)
+    assert not budget.try_consume(100, is_exit=False)
+    for _ in range(20):
+        assert budget.try_consume(100, is_exit=True)
+    assert not budget.try_consume(100, is_exit=True)
+
+
+def test_pending_restore_charges_the_paper_pass_clock(tmp_path: Path) -> None:
+    sims, guard = _pending_paper(tmp_path)
+    sim = sims[reads._ACCOUNT]
+    sim.external_cancel(sim.get_order_by_client_id(guard.client_id).id)
+    sim.open_position("NVDA", 2, "100")
+    cold = pf.PaperFarmCoordinator(tmp_path, alpaca_clients=sims)
+    budget = ex.risk.ProtectiveExitRateBudget(200)
+    cold.lanes[reads._ACCOUNT].rate_budget = budget
+    positions = {reads._ACCOUNT: {"NVDA": sim.get_open_position("NVDA")}}
+    assert not ex.restore_guards(cold, positions, now_utc=datetime.fromtimestamp(40, UTC))
+    # All three restore reads expire exactly when the pass reaches t=100.
+    for _ in range(197):
+        assert budget.try_consume(99.999, is_exit=True)
+    assert not budget.try_consume(99.999, is_exit=True)
+    for _ in range(3):
+        assert budget.try_consume(100, is_exit=True)
+    assert not budget.try_consume(100, is_exit=True)
 
 
 def test_pending_guard_save_preserves_siblings_on_finish(tmp_path: Path) -> None:
