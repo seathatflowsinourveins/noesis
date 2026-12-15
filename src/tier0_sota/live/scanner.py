@@ -215,8 +215,9 @@ CALIBRATION_PIN_PATH_ENV = "TIER0_CALIBRATION_PIN_PATH"
 CALIBRATION_PIN_SHA256_ENV = "TIER0_CALIBRATION_PIN_SHA256"
 CALIBRATION_ALLOW_ROLLING_ENV = "TIER0_CALIBRATION_ALLOW_ROLLING_POSTWALL"
 _PROSPECTIVE_ROLLING_MIN_UTC = datetime(2026, 12, 1, 0, 0, 0, tzinfo=UTC)
-_PREWALL_WALL_END_UTC = datetime(2026, 10, 15, 23, 59, 59, 999999, tzinfo=UTC)
-_PREWALL_FIT_END_EXCLUSIVE_MAX_UTC = datetime(2026, 10, 16, 0, 0, 0, tzinfo=UTC)
+_PREWALL_WALL_END_UTC = datetime(2026, 10, 1, 23, 59, 59, 999999, tzinfo=UTC)
+_PREWALL_FIT_END_EXCLUSIVE_MAX_UTC = datetime(2026, 10, 2, 0, 0, 0, tzinfo=UTC)
+_SEALED_HOLDOUT_END_EXCLUSIVE_UTC = datetime(2026, 10, 16, 0, 0, 0, tzinfo=UTC)
 DEFAULT_PERSYMBOL_SUMMARY_PARQUET = (
     disc.DEFAULT_DATA_ROOT / "manifests" / "persymbol_unified_summary.parquet"
 )
@@ -3429,7 +3430,18 @@ def _evaluate_scanner_calibration_gate(
             observed_sha256=gate.get("observed_sha256"),
             diagnostic="CALIBRATION_CUTOFF_FIT_END_INCONSISTENT",
         )
-    in_prewall_replay = as_of_dt is None or as_of_dt < _PREWALL_FIT_END_EXCLUSIVE_MAX_UTC
+    in_prewall_replay = as_of_dt is None or as_of_dt < _SEALED_HOLDOUT_END_EXCLUSIVE_UTC
+    in_sealed_holdout_cutoff = (
+        STRICT_FIT_CUTOFF_ISO < max_cutoff_date <= PREWALL_PIT_WALL_DATE
+        or _PREWALL_FIT_END_EXCLUSIVE_MAX_UTC < eff_fit_end_dt <= _SEALED_HOLDOUT_END_EXCLUSIVE_UTC
+    )
+    if in_sealed_holdout_cutoff:
+        return _calibration_gate_unavailable(
+            "CALIBRATION_EVIDENCE_INVALID",
+            evidence_matches_pin=gate.get("evidence_matches_pin"),
+            observed_sha256=gate.get("observed_sha256"),
+            diagnostic="POST_PREWALL_CUTOFF_VIOLATION",
+        )
     rolling_eligible = (
         allow_rolling_postwall is True
         and not in_prewall_replay
@@ -3437,7 +3449,7 @@ def _evaluate_scanner_calibration_gate(
         and as_of_dt >= _PROSPECTIVE_ROLLING_MIN_UTC
     )
     if (
-        max_cutoff_date > PREWALL_PIT_WALL_DATE
+        max_cutoff_date > STRICT_FIT_CUTOFF_ISO
         or eff_fit_end_dt > _PREWALL_FIT_END_EXCLUSIVE_MAX_UTC
     ) and not rolling_eligible:
         return _calibration_gate_unavailable(
@@ -11013,6 +11025,11 @@ def build_grand_market_ranking(
             "historical_context": hist_ctx,
             "historical_edge_tier": hist_tier,
             "mtf_summary": mtf_sum,
+            **(
+                {"side": eff_side}
+                if (not malformed_explicit_side and eff_side in {"BUY", "SELL"})
+                else {}
+            ),
         }
         dec = evaluate_decisive_moment_and_quality(
             dec_row,

@@ -1169,8 +1169,6 @@
     "docker/systemd/tier0-tv-publisher.timer",
     "docker/systemd/tier0-workstation-sota-guard.service",
     "docker/systemd/tier0-workstation-sota-guard.timer",
-    "docker/systemd/tier0-wsl-24x5-daemon.service",
-    "docker/systemd/tier0-wsl-24x5-daemon.timer",
     "docker/systemd/tier0-wsl-cache-reclaim.service",
     "docker/systemd/tier0-wsl-cache-reclaim.timer",
     "docker/systemd/tier0-wsl-tmp-prune.service",

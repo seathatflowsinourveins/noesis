@@ -5881,10 +5881,29 @@ def resolve_lane_entry_plan(
     raw_fb_policy = row.get("compounding_feedback_policy")
     fb_policy_ovr = raw_fb_policy if isinstance(raw_fb_policy, Mapping) else None
     row_sym_plan = str(row.get("symbol") or "").strip().upper()
+    row_side_raw = row.get("side")
+    row_side_valid = isinstance(row_side_raw, str) and row_side_raw.strip().upper() in {
+        "BUY",
+        "LONG",
+        "SELL",
+        "SHORT",
+        "SELL_SHORT",
+    }
+    is_resolved_reversal = bool(
+        row_side_valid
+        and (
+            row.get("peak_confirmed") is True
+            or (
+                isinstance(decisive_decision, Mapping)
+                and str(decisive_decision.get("side") or "").strip().upper()
+                in {effective_side, "BUY" if effective_side == "LONG" else "SELL"}
+            )
+        )
+    )
     plan_side_inputs = (
         (effective_side,)
-        if (row_sym_plan and target != row_sym_plan)
-        else (effective_side, row.get("side"))
+        if ((row_sym_plan and target != row_sym_plan) or is_resolved_reversal)
+        else (effective_side, row_side_raw)
     )
     fb_gate = evaluate_symbol_feedback_gate(
         manifest_dir,
@@ -6156,8 +6175,13 @@ def resolve_lane_entry_plan(
         )
     )
     if explicit_quality_present:
+        qual_row_for_side = (
+            qual_row | {"side": effective_side}
+            if ((row_sym_plan and target != row_sym_plan) or is_resolved_reversal)
+            else qual_row
+        )
         row_qual = classify_symbol_liquidity_quality(
-            qual_row, environment=eff_env, side=effective_side
+            qual_row_for_side, environment=eff_env, side=effective_side
         )
         if dec_qual_tier is None:
             dec_qual_tier = str(row_qual["symbol_quality_tier"])
@@ -10322,8 +10346,21 @@ class PaperFarmCoordinator:
             playback_dvol = _opt_dec(hist.get("dollar_vol_20d_usd"))
             if playback_dvol is not None and playback_dvol >= _DEC_ZERO:
                 quality_row = merged_row | {"dollar_vol_20d_usd": playback_dvol}
+        raw_q_side = quality_row.get("side")
+        q_side_valid = isinstance(raw_q_side, str) and raw_q_side.strip().upper() in {
+            "BUY",
+            "LONG",
+            "SELL",
+            "SHORT",
+            "SELL_SHORT",
+        }
+        decisive_row_input = (
+            quality_row | {"side": side}
+            if ("side" not in quality_row or q_side_valid)
+            else quality_row
+        )
         decisive = evaluate_mtf_decisive_entry(
-            quality_row,
+            decisive_row_input,
             mtf_sync=market_indicator_mtf_sync,
             market_rows=market_rows,
             side=side,

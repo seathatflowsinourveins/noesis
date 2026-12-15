@@ -774,6 +774,7 @@ def fetch_alpaca_sip_bars(
     bars_client_factory: BarsClientFactory | None = None,
     max_bars: int = ALPACA_MAX_BARS,
     previous_close: datetime | None = None,
+    earliest_bar_utc: datetime | None = None,
     max_bar_age_sec: float = DEFAULT_MAX_BAR_AGE_SEC,
     publication: _SipPublication | None = None,
 ) -> tuple[pl.DataFrame, list[SipBar]]:
@@ -815,6 +816,10 @@ def fetch_alpaca_sip_bars(
             "XNYS previous close unavailable", state="UNKNOWN", reason="calendar_previous_close"
         ) from exc
     start = prev_close_utc - timedelta(minutes=30)
+    if earliest_bar_utc is not None:
+        earliest_norm = _normalize_bar_ts_utc(earliest_bar_utc)
+        if earliest_norm < now:
+            start = min(start, earliest_norm - timedelta(minutes=5))
     request = StockBarsRequest(
         symbol_or_symbols=list(universe),
         timeframe=TimeFrame.Minute,
@@ -1156,6 +1161,32 @@ def load_enriched_nms_rows(
                     if sec_entry is not None and sec_entry not in entries:
                         entries.append(sec_entry)
 
+        def _mark_disarmed_symbols(
+            raw_syms: Any,
+            target: dict[str, dict[str, Any]] = rows_by_sym,
+            gen_iso: str = gen_dt.isoformat(),
+            digest_val: str = doc_digest,
+        ) -> None:
+            if not isinstance(raw_syms, list):
+                return
+            for entry in raw_syms:
+                if not isinstance(entry, str):
+                    continue
+                sym_u = entry.strip().upper()
+                if not sym_u or not _SYMBOL_RE.fullmatch(sym_u):
+                    continue
+                if sym_u in target:
+                    target[sym_u]["_disarmed_candidate"] = True
+                else:
+                    target[sym_u] = {
+                        "symbol": sym_u,
+                        "_disarmed_candidate": True,
+                        "_disarmed_symbol_only": True,
+                        "_manifest_generated_at_utc": gen_iso,
+                        "_manifest_scan_code_digest": digest_val,
+                        "_sec_evidence_entries": [],
+                    }
+
         for key in keys:
             _ingest(doc.get(key))
         tracks = doc.get("tracks")
@@ -1163,6 +1194,7 @@ def load_enriched_nms_rows(
             for track_rows in tracks.values():
                 _ingest(track_rows)
         _ingest(doc.get("disarmed_candidates"), disarmed=True)
+        _mark_disarmed_symbols(doc.get("disarmed_symbols"))
         embedded = doc.get("grand_market_ranking")
         if isinstance(embedded, Mapping):
             for emb_key in (
@@ -1172,6 +1204,7 @@ def load_enriched_nms_rows(
             ):
                 _ingest(embedded.get(emb_key))
             _ingest(embedded.get("disarmed_candidates"), disarmed=True)
+            _mark_disarmed_symbols(embedded.get("disarmed_symbols"))
         if rows_by_sym:
             return rows_by_sym, label
     return {}, "none"
@@ -1430,6 +1463,24 @@ def resolve_pit_sec_flags(
                     .filter(pl.col("symbol").is_in(reqs))
                     .unique(subset=["cik", "symbol"])
                 )
+                max_sec_dt = min(as_of, PREWALL_MAX_UTC) if mode == "prewall_pit" else as_of
+                max_filed_iso = max_sec_dt.date().isoformat()
+                min_filed_iso = (lookback_cutoff - timedelta(days=2)).date().isoformat()
+                filed_date_col = pl.col("filed").str.slice(0, 10)
+                accepted_date_col = pl.col("accepted").str.slice(0, 10)
+                filed_in_bound = (
+                    pl.col("filed").is_null()
+                    | (pl.col("filed").str.strip_chars() == "")
+                    | ((filed_date_col >= min_filed_iso) & (filed_date_col <= max_filed_iso))
+                )
+                accepted_not_future = (
+                    pl.col("accepted").is_null()
+                    | (pl.col("accepted").str.strip_chars() == "")
+                    | (
+                        ~accepted_date_col.str.contains(r"^\d{4}-\d{2}-\d{2}$")
+                        | (accepted_date_col <= max_filed_iso)
+                    )
+                )
                 fil_lf = (
                     pl.scan_parquet(str(filings_pq))
                     .select(
@@ -1439,7 +1490,11 @@ def resolve_pit_sec_flags(
                         pl.col("form").cast(pl.String).str.to_uppercase().alias("form"),
                         pl.col("items").cast(pl.String).fill_null(""),
                     )
-                    .filter(pl.col("form").is_in(sorted(active_forms)))
+                    .filter(
+                        pl.col("form").is_in(sorted(active_forms))
+                        & filed_in_bound
+                        & accepted_not_future
+                    )
                 )
                 joined = fil_lf.join(sym_lf, on="cik", how="inner").collect()
                 full_by_sym: dict[str, list[dict[str, Any]]] = {s: [] for s in reqs}
@@ -1968,16 +2023,19 @@ class AppendOnlyAlertLedger:
         self,
         *,
         mode: PreGateMode,
-        et_date: str,
+        et_date: str | None = None,
         feed: str | None = None,
     ) -> tuple[tuple[str, ...], datetime | None]:
-        """Return symbols with ungraded same-day alerts and earliest pending alert timestamp."""
+        """Return symbols with ungraded alerts and earliest pending alert timestamp."""
         sql = (
             "SELECT symbol, alert_ts_utc FROM alert_grading_queue "
-            "WHERE mode = ? AND et_date = ? "
+            "WHERE mode = ? "
             "AND (horizon_5m_graded = 0 OR horizon_15m_graded = 0 OR horizon_60m_graded = 0)"
         )
-        params: list[Any] = [mode, et_date]
+        params: list[Any] = [mode]
+        if et_date is not None:
+            sql += " AND et_date = ?"
+            params.append(et_date)
         if feed is not None:
             sql += " AND feed = ?"
             params.append(feed)
@@ -2158,7 +2216,18 @@ class AppendOnlyAlertLedger:
                             else None
                         )
                     )
-                    _transient = ("alert_age_sec", "clock_skew_sec")
+                    _transient: tuple[str, ...] = (
+                        "alert_age_sec",
+                        "clock_skew_sec",
+                        "spread_bps",
+                        "spread_bps_source",
+                    )
+                    if (
+                        curr_verdict == "BLOCK_GOVERNANCE_OR_PIT_VIOLATION"
+                        and prev_obj.get("telemetry_complete") is True
+                        and canonical_row.get("telemetry_complete") is False
+                    ):
+                        _transient = (*_transient, "telemetry_complete")
                     prev_no_v = {
                         k: v
                         for k, v in prev_obj.items()
@@ -4191,13 +4260,16 @@ def main(argv: list[str] | None = None) -> int:
                 manifest_dir=args.manifest_dir,
                 feed=args.bars_source,
             )
+            earliest_pending_ts: datetime | None = None
             if existing_ledger_path.exists() or existing_ledger_path.is_symlink():
                 try:
                     existing_ledger = AppendOnlyAlertLedger(existing_ledger_path)
-                    pending_syms, _ = existing_ledger.list_pending_symbols_and_earliest_ts(
-                        mode=args.mode,
-                        et_date=now.astimezone(NY_TZ).date().isoformat(),
-                        feed=args.bars_source,
+                    pending_syms, earliest_pending_ts = (
+                        existing_ledger.list_pending_symbols_and_earliest_ts(
+                            mode=args.mode,
+                            et_date=None,
+                            feed=args.bars_source,
+                        )
                     )
                 except (OSError, sqlite3.Error, ValueError, RuntimeError, OverflowError) as exc:
                     raise AlpacaSipBarsError(
@@ -4216,6 +4288,7 @@ def main(argv: list[str] | None = None) -> int:
                     now_utc=now,
                     bars_client_factory=_capturing_client_factory,
                     previous_close=previous,
+                    earliest_bar_utc=earliest_pending_ts,
                     max_bar_age_sec=args.max_bar_age_sec,
                     publication=publication,
                 )

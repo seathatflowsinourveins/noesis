@@ -1388,11 +1388,14 @@ def test_task4_zero_llm_or_dbos_imports_in_live_package() -> None:
 
 
 def test_task5_docker_systemd_wsl_24x5_daemon_units(tmp_path: Path) -> None:
-    """Tracked docker/systemd units verify risk.py SHA-256 and zero live broker ports."""
-    service = REPO_ROOT / "docker" / "systemd" / "tier0-wsl-24x5-daemon.service"
-    timer = REPO_ROOT / "docker" / "systemd" / "tier0-wsl-24x5-daemon.timer"
+    """Single canonical ops/systemd units verify risk.py SHA-256 & zero live broker ports."""
+    service = REPO_ROOT / "ops" / "systemd" / "tier0-wsl-24x5-daemon.service"
+    timer = REPO_ROOT / "ops" / "systemd" / "tier0-wsl-24x5-daemon.timer"
     assert service.is_file()
     assert timer.is_file()
+    # Zero duplicate docker/systemd unit definitions for the same 24/5 daemon.
+    assert not (REPO_ROOT / "docker" / "systemd" / "tier0-wsl-24x5-daemon.service").exists()
+    assert not (REPO_ROOT / "docker" / "systemd" / "tier0-wsl-24x5-daemon.timer").exists()
 
     svc_text = service.read_text(encoding="utf-8")
     tmr_text = timer.read_text(encoding="utf-8")
@@ -1564,26 +1567,50 @@ def test_wave1a_round2_adversarial_edge_cases(tmp_path: Path) -> None:
     )
     assert dec_ss["side"] == "SHORT"
 
-    # 3. R2-P1-3: Contradictory fit_end_exclusive_utc vs cutoff_utc fails closed;
-    #    Oct 15 data_cutoff_date + Oct 16 00:00:00Z exclusive boundary succeeds cleanly.
+    # 3. R2-P1-3 + Strict FIT boundary:
+    #    Oct 1 data_cutoff_date + Oct 2 00:00:00Z exclusive boundary succeeds cleanly;
+    #    Oct 2..15 exposed/closed holdout cutoffs fail closed even with rolling enabled;
+    #    contradictory fit_end_exclusive_utc vs cutoff_utc fails closed.
     cands = _sample_nms_candidates(include_full_telemetry=True)
-    doc_oct15, raw_oct15, sha_oct15 = _make_calibration_pin(
-        data_cutoff_date="2026-10-15",
-        fit_end_exclusive_utc="2026-10-16T00:00:00+00:00",
+    doc_oct01, raw_oct01, sha_oct01 = _make_calibration_pin(
+        data_cutoff_date="2026-10-01",
+        fit_end_exclusive_utc="2026-10-02T00:00:00+00:00",
         long_qualified=True,
         short_qualified=False,
     )
-    gmr_oct15 = scanner.build_grand_market_ranking(
+    gmr_oct01 = scanner.build_grand_market_ranking(
         cands,
         generated_at_utc="2026-12-08T15:30:10+00:00",
         scan_code_digest="a" * 64,
-        calibration_raw_bytes=raw_oct15,
-        calibration_expected_sha256=sha_oct15,
+        calibration_raw_bytes=raw_oct01,
+        calibration_expected_sha256=sha_oct01,
     )
-    assert gmr_oct15["calibration_gate"]["status"] == "AVAILABLE"
-    assert gmr_oct15["calibration_gate"]["abstain_by_side"] == {"LONG": False, "SHORT": True}
+    assert gmr_oct01["calibration_gate"]["status"] == "AVAILABLE"
+    assert gmr_oct01["calibration_gate"]["abstain_by_side"] == {"LONG": False, "SHORT": True}
 
-    doc_conflict = {**doc_oct15, "cutoff_utc": "2026-11-15T00:00:00+00:00"}
+    for holdout_day, holdout_end in (
+        ("2026-10-02", "2026-10-03T00:00:00+00:00"),
+        ("2026-10-15", "2026-10-16T00:00:00+00:00"),
+    ):
+        _, raw_ho, sha_ho = _make_calibration_pin(
+            data_cutoff_date=holdout_day,
+            fit_end_exclusive_utc=holdout_end,
+            long_qualified=True,
+            short_qualified=False,
+        )
+        for allow_roll in (False, True):
+            gmr_ho = scanner.build_grand_market_ranking(
+                cands,
+                generated_at_utc="2026-12-08T15:30:10+00:00",
+                scan_code_digest="a" * 64,
+                calibration_raw_bytes=raw_ho,
+                calibration_expected_sha256=sha_ho,
+                calibration_allow_rolling_postwall=allow_roll,
+            )
+            assert gmr_ho["calibration_gate"]["status"] == "UNAVAILABLE"
+            assert gmr_ho["calibration_gate"]["diagnostic"] == "POST_PREWALL_CUTOFF_VIOLATION"
+
+    doc_conflict = {**doc_oct01, "cutoff_utc": "2026-11-15T00:00:00+00:00"}
     raw_conflict = json.dumps(doc_conflict, sort_keys=True, separators=(",", ":")).encode("utf-8")
     gmr_alias_bad = scanner.build_grand_market_ranking(
         cands,
@@ -5674,3 +5701,141 @@ def test_wave1a_round23_after_hours_lower_bound_and_persisted_maturity(
         con.commit()
     with pytest.raises(RuntimeError, match="< maturity"):
         ledger2.summarize_committed_outcomes(mode="prospective_paper", feed="alpaca_sip")
+
+
+def test_pr398_codex_threads_reversal_disarmed_replay_spread_and_multiday_recovery(
+    tmp_path: Path,
+) -> None:
+    """Regressions for all 4 Codex threads on PR #398."""
+    # Thread 1 (P1): BUY mover at decisive SHORT reversal must not trip CONFLICTING_EXPLICIT_SIDE.
+    rev_cands = _sample_nms_candidates(include_full_telemetry=True)
+    target_sym = rev_cands[0]["symbol"]
+    rev_cands[0] = {**rev_cands[0], "side": "BUY", "daily_change_pct": 12.5}
+    gmr_rev = scanner.build_grand_market_ranking(
+        rev_cands,
+        generated_at_utc="2026-12-08T15:30:10+00:00",
+        scan_code_digest="a" * 64,
+        reversal_by_symbol={
+            target_sym: {
+                "reversal_stage": "AT_DECISIVE_REVERSAL",
+                "reversal_direction": "SHORT",
+                "confidence": 0.92,
+                "reversal_score": 88.0,
+            }
+        },
+    )
+    all_rows = list(gmr_rev.get("top_candidates") or []) + list(
+        gmr_rev.get("disarmed_candidates") or []
+    )
+    matched = [r for r in all_rows if r.get("symbol") == target_sym]
+    assert matched, "Target symbol must remain ranked or present"
+    assert "CONFLICTING_EXPLICIT_SIDE" not in (matched[0].get("disarm_reasons") or [])
+    assert matched[0]["side"] == "SELL"
+
+    # Thread 2 (P2): Top-level disarmed_symbols excluded even when omitted from disarmed_candidates.
+    mf_dir = tmp_path / "mf_disarm"
+    mf_dir.mkdir()
+    now_dt = datetime(2026, 12, 8, 15, 30, tzinfo=UTC)
+    excluded_fallback = DEFAULT_NMS_FALLBACK_SYMBOLS[0]
+    (mf_dir / "grand_market_ranking_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_dt.isoformat(),
+                "scan_code_digest": "b" * 64,
+                "top_candidates": [
+                    {"symbol": "AAA", "scan_code_digest": "b" * 64},
+                ],
+                "disarmed_candidates": [],
+                "disarmed_symbols": [excluded_fallback],
+            }
+        ),
+        encoding="utf-8",
+    )
+    picked_syms, _, _ = resolve_advisory_symbols(
+        None, scanner_manifest_dir=mf_dir, as_of_utc=now_dt
+    )
+    assert excluded_fallback not in picked_syms
+
+    # Thread 3 (P2): Refreshed NBBO spread (3 -> 4 bps) on idempotent replay succeeds cleanly.
+    ldb = tmp_path / "spread_replay.sqlite3"
+    ledger = AppendOnlyAlertLedger(ldb)
+    ev = SipAlertEvent(
+        case_id="case-spread-replay-1",
+        symbol="NVDA",
+        alert_ts_utc=datetime(2026, 12, 8, 15, 5, tzinfo=UTC),
+        entry_price=Decimal("100.5"),
+        side="LONG",
+    )
+    base_row = {
+        "case_id": ev.case_id,
+        "symbol": "NVDA",
+        "bar_ts_utc": "2026-12-08T15:04:00+00:00",
+        "bar_close_utc": "2026-12-08T15:05:00+00:00",
+        "alert_decision_ts_utc": "2026-12-08T15:05:00+00:00",
+        "bar_confirmed": True,
+        "spread_bps": 3.0,
+        "spread_bps_source": "alpaca_sip_nbbo",
+        "alert_age_sec": 5.0,
+        "clock_skew_sec": 0.2,
+        "telemetry_complete": True,
+        "h128_advisory_band": "CALM_NON_CHASED_ADMIT",
+        "graded_verdict": "ADMIT_HIGH_PF_FOLLOWTHROUGH",
+        "order_eligible": False,
+    }
+    assert (
+        ledger.append_alerts(
+            records=[(ev, base_row)],
+            mode="prospective_paper",
+            feed="alpaca_sip",
+            scan_code_digest="a" * 64,
+            emitted_at_utc=datetime(2026, 12, 8, 15, 5, 5, tzinfo=UTC),
+        )
+        == 1
+    )
+    refreshed_row = {**base_row, "spread_bps": 4.0, "alert_age_sec": 15.0}
+    assert (
+        ledger.append_alerts(
+            records=[(ev, refreshed_row)],
+            mode="prospective_paper",
+            feed="alpaca_sip",
+            scan_code_digest="a" * 64,
+            emitted_at_utc=datetime(2026, 12, 8, 15, 5, 15, tzinfo=UTC),
+        )
+        == 0
+    )
+
+    # Thread 4 (P2): Pending grading work recovered across ET date boundaries with earliest_ts.
+    prior_ev = SipAlertEvent(
+        case_id="case-prior-day-1",
+        symbol="SMCI",
+        alert_ts_utc=datetime(2026, 12, 7, 20, 50, tzinfo=UTC),
+        entry_price=Decimal("42.0"),
+        side="LONG",
+    )
+    assert (
+        ledger.append_alerts(
+            records=[
+                (
+                    prior_ev,
+                    {
+                        **base_row,
+                        "case_id": prior_ev.case_id,
+                        "symbol": "SMCI",
+                        "bar_ts_utc": "2026-12-07T20:49:00+00:00",
+                        "bar_close_utc": "2026-12-07T20:50:00+00:00",
+                        "alert_decision_ts_utc": "2026-12-07T20:50:00+00:00",
+                    },
+                )
+            ],
+            mode="prospective_paper",
+            feed="alpaca_sip",
+            scan_code_digest="a" * 64,
+            emitted_at_utc=datetime(2026, 12, 7, 20, 50, 5, tzinfo=UTC),
+        )
+        == 1
+    )
+    all_pending, earliest_ts = ledger.list_pending_symbols_and_earliest_ts(
+        mode="prospective_paper", et_date=None, feed="alpaca_sip"
+    )
+    assert "SMCI" in all_pending and "NVDA" in all_pending
+    assert earliest_ts == datetime(2026, 12, 7, 20, 50, tzinfo=UTC)
