@@ -2860,10 +2860,23 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
             {
                 "schema_version": "tier0.historical-extreme-mover-calibration.v1",
                 "generated_at_utc": "2026-11-25T14:00:00Z",
-                "prewall_cutoff": "2026-10-15",
+                "prewall_cutoff_iso": "2026-10-01",
+                "prewall_wall_date": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
+                "provenance": {
+                    "strict_fit_only": True,
+                    "sealed_holdout_2026_10_02_to_2026_10_15_touched": False,
+                    "postwall_columns_included": False,
+                },
+                "sessions": {
+                    "train_start": "2026-09-01",
+                    "train_end": "2026-09-25",
+                    "val_start": "2026-09-26",
+                    "val_end": "2026-10-01",
+                },
                 "prewall_benchmark": {"recall_at_top15": 0.82},
                 "nvda_monday_premarket_audit": {
-                    "first_detect_et": "2026-11-23T07:05:00-05:00",
+                    "first_detect_et": "2026-09-28T07:05:00-04:00",
                     "first_detect_px": 141.20,
                     "peak_px": 149.80,
                     "category": "PREMARKET_CATALYST_LEADER",
@@ -3083,7 +3096,19 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
             {
                 "schema_version": "tier0.early-mover-tuning.v1",
                 "generated_at_utc": "2026-11-25T13:00:00Z",
-                "prewall_cutoff": "2026-10-15",
+                "prewall_cutoff_iso": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
+                "provenance": {
+                    "strict_fit_only": True,
+                    "sealed_holdout_2026_10_02_to_2026_10_15_touched": False,
+                    "postwall_columns_included": False,
+                },
+                "sessions": {
+                    "train_start": "2026-09-01",
+                    "train_end": "2026-09-25",
+                    "val_start": "2026-09-26",
+                    "val_end": "2026-10-01",
+                },
                 "study_name": "tier0_early_mover_compounding",
                 "trials_count": 12,
                 "mlflow_run_id": "mlflow-run-phase4-001",
@@ -3102,7 +3127,20 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
             {
                 "schema_version": "tier0.historical-early-mover-audit.v1",
                 "generated_at_utc": "2026-11-25T13:01:00Z",
-                "prewall_cutoff": "2026-10-15",
+                "prewall_cutoff_iso": "2026-10-01",
+                "fit_cutoff_iso": "2026-10-01",
+                "provenance": {
+                    "strict_fit_only": True,
+                    "sealed_holdout_2026_10_02_to_2026_10_15_touched": False,
+                    "postwall_columns_included": False,
+                },
+                "sessions": {
+                    "train_start": "2026-09-01",
+                    "train_end": "2026-09-25",
+                    "val_start": "2026-09-26",
+                    "val_end": "2026-10-01",
+                },
+                "mlflow_run_id": "mlflow-run-phase4-001",
                 "prewall_benchmark": {
                     "recall_at_top15": 0.85,
                     "median_time_to_first_detect_mins": 14.5,
@@ -3110,8 +3148,8 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
                 },
                 "nvda_monday_premarket_audit": {
                     "symbol": "NVDA",
-                    "split_tag": "out_of_sample_recent_replay",
-                    "first_detect_et": "2026-11-23T04:15:00-05:00",
+                    "split_tag": "insample_fit_calibration_only",
+                    "first_detect_et": "2026-09-28T04:15:00-04:00",
                     "first_detect_px": 141.50,
                     "peak_px": 171.50,
                     "category": "PREMARKET_EARLY_IGNITION",
@@ -3119,7 +3157,7 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
                 "first_detection_timeline": [
                     {
                         "symbol": "NVDA",
-                        "date": "2026-10-14",
+                        "date": "2026-09-29",
                         "first_detect_et": "09:35 ET",
                         "first_detect_px": 135.0,
                         "session_high_px": 142.0,
@@ -3776,6 +3814,10 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(tmp_path: Path) -> None:
         ),
         encoding="utf-8",
     )
+    from tier0_sota.tv.tickets import sync_pine_scripts_to_pack
+
+    synced_shas = sync_pine_scripts_to_pack(out_dir, write=True)
+    assert len(synced_shas) == 4
     refreshed = refresh_tv_mcp_sync_receipt(
         out_dir=out_dir,
         manifest_dir=manifest_dir,
@@ -3790,7 +3832,7 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(tmp_path: Path) -> None:
                 "alert_bound": {"symbol_count": 1},
             }
         },
-        pine_shas={"tier0_omni_sota_24x5.pine": "abc"},
+        pine_shas=synced_shas,
         now_utc=datetime(2026, 11, 30, 15, 0, tzinfo=UTC),
     )
     expected_quota_status = "AUTHENTICATED_READ_VERIFIED_APPEND_QUOTA_EXCEEDED"
@@ -6851,9 +6893,17 @@ def test_summarize_early_mover_tuning_supports_prewall_calibration_and_blocks_ex
     prewall_cal = {
         "schema_version": "tier0.prewall-early-mover-calibration.v1",
         "generated_at_utc": "2026-12-08T11:48:17.469044+00:00",
+        "tuning_run_id": "fit-run-20261001",
+        "cohort_id": "fit_cohort_oct01",
         "prewall_cutoff_iso": "2026-10-01",
         "fit_cutoff_iso": "2026-10-01",
         "prewall_wall_date": "2026-10-01",
+        "sessions": {
+            "train_start": "2026-09-08",
+            "train_end": "2026-09-25",
+            "val_start": "2026-09-26",
+            "val_end": "2026-10-01",
+        },
         "optuna": {"n_trials": 40, "complete_trials": 40, "study_name": "fit_study_40"},
         "calibrated_weights": {"move_weight": 4.125, "trf_weight": 12.2314},
         "provenance": {
@@ -6865,9 +6915,18 @@ def test_summarize_early_mover_tuning_supports_prewall_calibration_and_blocks_ex
     hist_prewall = {
         "schema_version": "tier0.historical-extreme-mover-calibration.v1",
         "generated_at_utc": "2026-12-08T11:48:17.469044+00:00",
+        "tuning_run_id": "fit-run-20261001",
+        "cohort_id": "fit_cohort_oct01",
         "prewall_cutoff_iso": "2026-10-01",
         "prewall_wall_date": "2026-10-01",
         "fit_cutoff_iso": "2026-10-01",
+        "sessions": {
+            "train_start": "2026-09-08",
+            "train_end": "2026-09-25",
+            "val_start": "2026-09-26",
+            "val_end": "2026-10-01",
+        },
+        "calibrated_weights": {"move_weight": 4.125, "trf_weight": 12.2314},
         "provenance": {
             "strict_fit_only": True,
             "sealed_holdout_2026_10_02_to_2026_10_15_touched": False,
@@ -7192,6 +7251,234 @@ def test_operational_fs_check_darwin_native_apfs_vs_linux_mountinfo_9p_refusal(
     assert sym_refused["reason"] == "non_native_operational_filesystem:drvfs"
 
 
+def test_item1041_seven_display_conditions_pine_readback_and_import_hint_sections(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Item 1041: 7 FIT display conditions, Dec-4 quarantine, Pine readback, import_hint parity."""
+    import tier0_sota.tv.tickets as tickets_mod
+
+    valid_base: dict[str, Any] = {
+        "schema_version": "tier0.early-mover-tuning.v1",
+        "generated_at_utc": "2026-12-14T12:00:00Z",
+        "tuning_run_id": "fit-run-1041",
+        "cohort_id": "cohort-oct01",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
+        "sessions": {
+            "train_start": "2026-09-01",
+            "train_end": "2026-09-25",
+            "val_start": "2026-09-26",
+            "val_end": "2026-10-01",
+        },
+        "provenance": {
+            "strict_fit_only": True,
+            "sealed_holdout_2026_10_02_to_2026_10_15_touched": False,
+            "postwall_columns_included": False,
+        },
+        "best_weights": {"w_move": 0.4},
+        "trials_count": 20,
+        "study_name": "fit_study_1041",
+        "validation_metrics": {
+            "recall_at_top15": 0.0,
+            "median_time_to_first_detect_mins": 0.0,
+            "mean_post_detect_mfe_capture_pct": 0.0,
+        },
+    }
+
+    # 1. Valid strict FIT <= 2026-10-01 preserves genuine 0.0 metrics, binding hash & caption.
+    ok_sum = tickets_mod._summarize_early_mover_tuning(valid_base)
+    assert ok_sum["present"] is True
+    assert ok_sum["declared_fit_cutoff_iso"] == "2026-10-01"
+    assert ok_sum["recall_at_top15"] == 0.0
+    assert ok_sum["median_time_to_first_detect_mins"] == 0.0
+    assert ok_sum["mean_post_detect_mfe_capture_pct"] == 0.0
+    assert len(ok_sum["source_doc_sha256"]) == 64
+    assert "In-sample FIT calibration only." in ok_sum["fit_calibration_caption"]
+
+    # 2. Every Condition 1-5 rejection suppresses ALL values & identifying fields (Condition 3).
+    rejected_cases = [
+        {k: v for k, v in valid_base.items() if k != "provenance"},
+        {k: v for k, v in valid_base.items() if k not in {"prewall_cutoff_iso", "fit_cutoff_iso"}},
+        {k: v for k, v in valid_base.items() if k != "sessions"},
+        {**valid_base, "fit_cutoff_iso": "2026-09-30"},  # contradictory cutoff aliases
+        {**valid_base, "prewall_cutoff_iso": "2026-10-15", "fit_cutoff_iso": "2026-10-15"},
+        {**valid_base, "unknown_audit_note": "evaluated through 2026-10-08"},
+        {
+            **valid_base,
+            "provenance": {
+                "strict_fit_only": True,
+                "sealed_holdout_2026_10_02_to_2026_10_15_touched": "false",  # non-bool string
+                "postwall_columns_included": False,
+            },
+        },
+        {
+            **valid_base,
+            "provenance": {
+                "strict_fit_only": True,
+                "sealed_holdout_2026_10_02_to_2026_10_15_touched": 0,  # non-bool int
+                "postwall_columns_included": False,
+            },
+        },
+        {**valid_base, "source_sha256": "9769c83ddeadbeef"},  # Dec 4 quarantined output
+        {**valid_base, "provenance": {**valid_base["provenance"], "quarantined": True}},
+    ]
+    for bad_doc in rejected_cases:
+        for fn in (
+            tickets_mod._summarize_early_mover_tuning,
+            tickets_mod._summarize_historical_audit,
+        ):
+            res = fn(bad_doc)
+            assert res["present"] is False, (fn.__name__, bad_doc)
+            assert res["status"] == "HELD_BACK"
+            assert res["prewall_cutoff"] == "not declared"
+            assert "best_weights" not in res
+            assert "trials_count" not in res
+            assert "tuning_run_id" not in res
+            assert "recall_at_top15" not in res
+
+    # 3. Metric definitions stay distinct on historical path & cross-file fallback checks run match.
+    hist_k10 = {
+        **valid_base,
+        "validation_metrics": {},
+        "holdout_metrics": {
+            "calibrated": {
+                "top_k": 10,
+                "recall_at_k": 0.62,
+                "median_lead_minutes_to_peak": 120.0,
+                "median_remaining_move_to_peak_pct": 6.5,
+            }
+        },
+    }
+    hist_sum_k10 = tickets_mod._summarize_historical_audit(hist_k10)
+    assert hist_sum_k10["present"] is True
+    assert hist_sum_k10["recall_at_top15"] is None
+    assert hist_sum_k10["median_time_to_first_detect_mins"] is None
+    assert hist_sum_k10["mean_post_detect_mfe_capture_pct"] is None
+    assert hist_sum_k10["calibrated_recall_at_k"] == pytest.approx(0.62)
+    assert hist_sum_k10["calibrated_median_lead_minutes_to_peak"] == pytest.approx(120.0)
+    assert hist_sum_k10["calibrated_median_remaining_move_to_peak_pct"] == pytest.approx(6.5)
+
+    # Mismatched run_id cross-file fallback must be withheld.
+    base_no_metrics = {k: v for k, v in valid_base.items() if k != "validation_metrics"}
+    hist_other_run = {**hist_k10, "tuning_run_id": "other-run-999"}
+    mixed = tickets_mod._summarize_early_mover_tuning(
+        base_no_metrics, historical_audit=hist_other_run
+    )
+    assert mixed["calibrated_recall_at_k"] is None
+
+    # Quickstart suppresses rejected sources and never invents 2026-10-15 default cutoff.
+    bp_rejected = tickets_mod.build_tv_layout_blueprints(
+        {"active_session": "RTH", "venue": "ALPACA", "tickets": [], "standby_presets": []},
+        early_mover_tuning={**valid_base, "prewall_cutoff_iso": "2026-10-15"},
+        historical_audit={**valid_base, "prewall_cutoff_iso": "2026-10-15"},
+    )
+    qs_md = tickets_mod.render_tv_layout_quickstart_markdown(bp_rejected)
+    assert "2026-10-15" not in qs_md
+    assert "Held back" in qs_md
+
+    # 4. Dec 4 prewall calibration manifest is NEVER loaded by refresh_tickets_from_paths.
+    m_dir = tmp_path / "manifests_1041"
+    p_dir = m_dir / "tv_sota_pack"
+    m_dir.mkdir(parents=True)
+    (m_dir / "prewall_early_mover_calibration_manifest.json").write_text(
+        json.dumps(valid_base), encoding="utf-8"
+    )
+    movers_path = m_dir / "movers.json"
+    movers_path.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-12-14T15:00:00Z",
+                "active_session": "RTH",
+                "entries": [],
+                "grand_market_ranking": {
+                    "mega_trend_top": [{"symbol": "NVDA", "exchange": "NASDAQ"}],
+                    "landscape_extreme_movers": [{"symbol": "TSLA", "exchange": "NASDAQ"}],
+                    "high_liq_mid_large_caps": [{"symbol": "AMD", "exchange": "NASDAQ"}],
+                    "decisive_reversal_watch": [{"symbol": "META", "exchange": "NASDAQ"}],
+                    "summary": {"total_ranked": 4},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    tickets_mod.refresh_tickets_from_paths(
+        movers_path=movers_path,
+        out_dir=p_dir,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        now_utc=datetime(2026, 12, 14, 15, 0, tzinfo=UTC),
+    )
+    comp = json.loads((p_dir / "tv_compounding_manifest.json").read_text(encoding="utf-8"))
+    assert comp["early_mover_tuning_summary"]["present"] is False
+    assert comp["historical_early_mover_audit_summary"]["present"] is False
+
+    # 5. e31560 import_hint_sections matches rendered Wave 3 dual headers & fails closed if empty.
+    wl_text = (p_dir / "tier0_sota_tv_movers_first_live.txt").read_text(encoding="utf-8")
+    rendered_hdrs = [ln.strip() for ln in wl_text.splitlines() if ln.strip().startswith("###")]
+    conv = json.loads(
+        (p_dir / "tv_upstream_sota_convergence_manifest.json").read_text(encoding="utf-8")
+    )
+    wl_step = json.dumps(conv)
+    for expected_hdr in rendered_hdrs[:4]:
+        assert expected_hdr in wl_step
+    assert "###00_GRAND_RANK_TOP_DECISIVE" not in wl_step
+
+    with pytest.raises(ValueError, match="zero ### section headers"):
+        tickets_mod.build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "venue": "ALPACA", "tickets": []},
+            movers_first_watchlist_text="NASDAQ:NVDA\n",
+        )
+
+    # 6. Finding 3 + e31560: empty pine_shas never self-matches 4/4, stale destination fails write,
+    #    and missing MCP evidence reports UNKNOWN instead of 12/48/VERIFIED_PASS.
+    conv_empty_shas = tickets_mod.build_tv_upstream_sota_convergence_manifest(
+        {"active_session": "RTH", "venue": "ALPACA", "tickets": []},
+        pine_shas={},
+        tv_cloud_sync={
+            "pine_cloud_validations": {
+                "tier0_omni_sota_24x5.pine": {
+                    "sha256": "deadbeef",
+                    "sha256_matches_cloud": True,
+                }
+            }
+        },
+    )
+    pine_std = conv_empty_shas["official_tradingview_upstreams"][
+        "official_pine_v6_libraries_and_standards"
+    ]["pinecoders_non_repainting_standards"]
+    assert pine_std["repo_to_pack_sha256_parity"] == "0/4_MISMATCH_OR_UNVERIFIED"
+    cloud_comp = conv_empty_shas["official_tradingview_upstreams"]["tradingview_official_mcp"]
+    assert cloud_comp["cloud_pine_sha256_matches_count"] == 0
+    assert cloud_comp["cloud_pine_all_sha256_matched"] is False
+
+    bad_pack = tmp_path / "pack_missing_pine"
+    bad_pack.mkdir()
+    (bad_pack / "tv_mcp_sync_receipt.json").write_text(
+        json.dumps({"official_tv_mcp": {"status": "SYNCED"}}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Pine destination hash verification failed"):
+        tickets_mod.refresh_tv_mcp_sync_receipt(
+            out_dir=bad_pack,
+            manifest_dir=m_dir,
+            doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
+            order_presets={"symbol_order_cards": []},
+            watchlist_payload={"watchlists": {}},
+            pine_shas={},
+            write=True,
+            require_complete_pine_pack=True,
+        )
+
+    monkeypatch.setattr(tickets_mod, "_REPO_PINE_DIR", tmp_path / "no_pine_dir")
+    monkeypatch.delenv("TIER0_REPO_ROOT", raising=False)
+    monkeypatch.chdir(tmp_path)
+    mcp_unverified = tickets_mod._detect_local_mcp_parity({})
+    assert mcp_unverified["pinescript_mcp"]["status"] == "UNVERIFIED"
+    assert mcp_unverified["pinescript_mcp"]["valid_functions"] == 0
+    assert mcp_unverified["nautilus_engine"]["status"] == "UNAVAILABLE"
+    assert mcp_unverified["nautilus_engine"]["tools_count"] == 0
+
+
 def test_detect_local_mcp_parity_no_unmeasured_verified_pass_d2a02(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -7310,3 +7597,372 @@ def test_detect_local_mcp_parity_no_unmeasured_verified_pass_d2a02(
     assert missing_no_smoke["nautilus_engine"]["tools_count"] == 0
     assert missing_no_smoke["nautilus_engine"]["tools_verified"] == 0
     assert missing_no_smoke["nautilus_engine"]["status"] == "UNAVAILABLE"
+
+
+def test_item1041_astra_r1_adversarial_fit_quickstart_pine_hardening(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Adversarial regression matrix for PR #402 Astra R1 findings (P1-1..P1-4, P2-1..P2-2)."""
+    from tier0_sota.tv import tickets as tickets_mod
+
+    valid_fit = {
+        "schema_version": "tier0.early-mover-tuning.v1",
+        "generated_at_utc": "2026-12-14T10:00:00Z",
+        "tuning_run_id": "run-fit-alpha",
+        "cohort_id": "cohort-oct01",
+        "prewall_cutoff_iso": "2026-10-01",
+        "fit_cutoff_iso": "2026-10-01",
+        "sessions": {
+            "train_start": "2026-09-08",
+            "train_end": "2026-09-25",
+            "val_start": "2026-09-26",
+            "val_end": "2026-10-01",
+        },
+        "best_weights": {"move_weight": 4.0},
+        "validation_metrics": {"recall_at_top15": 0.72, "top_k": 15},
+        "provenance": {
+            "strict_fit_only": True,
+            "sealed_holdout_2026_10_02_to_2026_10_15_touched": False,
+            "postwall_columns_included": False,
+        },
+    }
+    assert tickets_mod._summarize_early_mover_tuning(valid_fit)["present"] is True
+
+    # P1-1a: Date > 2026-10-01 hidden in a mapping KEY (not value) is rejected.
+    bad_key_date = {**valid_fit, "daily_scores": {"2026-10-08": 0.91}}
+    assert tickets_mod._summarize_early_mover_tuning(bad_key_date)["present"] is False
+
+    # P1-1b: Non-boolean postwall/touched flag at top-level or nested metadata is rejected.
+    bad_top_flag = {**valid_fit, "postwall_columns_included": "false"}
+    assert tickets_mod._summarize_early_mover_tuning(bad_top_flag)["present"] is False
+    bad_nested_flag = {**valid_fit, "metadata": {"holdout_leak_checked": "no"}}
+    assert tickets_mod._summarize_early_mover_tuning(bad_nested_flag)["present"] is False
+
+    # P1-1c: Quarantined Dec-4 SHA prefix nested under metadata is rejected.
+    bad_nested_sha = {**valid_fit, "metadata": {"parent_artifact_sha256": "9769c83ddeadbeef"}}
+    assert tickets_mod._summarize_early_mover_tuning(bad_nested_sha)["present"] is False
+    bad_nested_q = {**valid_fit, "metadata": {"quarantined": True}}
+    assert tickets_mod._summarize_early_mover_tuning(bad_nested_q)["present"] is False
+
+    # P1-2: Cross-file fallback rejects missing cohort or missing weights (never None == None).
+    no_cohort_p = {
+        k: v
+        for k, v in valid_fit.items()
+        if k not in {"cohort_id", "sessions", "validation_metrics"}
+    }
+    no_cohort_p["train_start"] = "2026-09-08"
+    no_cohort_p["train_end"] = "2026-09-25"
+    no_cohort_s = {
+        **no_cohort_p,
+        "val_start": "2026-09-26",
+        "val_end": "2026-10-01",
+        "holdout_metrics": {"calibrated": {"recall_at_k": 0.55, "top_k": 15}},
+    }
+    assert (
+        tickets_mod._documents_match_same_fit_run(
+            no_cohort_p, no_cohort_s, declared_cutoff="2026-10-01"
+        )
+        is False
+    )
+    no_weights_p = {k: v for k, v in valid_fit.items() if k != "best_weights"}
+    no_weights_s = {k: v for k, v in valid_fit.items() if k != "best_weights"}
+    assert (
+        tickets_mod._documents_match_same_fit_run(
+            no_weights_p, no_weights_s, declared_cutoff="2026-10-01"
+        )
+        is False
+    )
+
+    # P1-3: Quickstart rejects legacy unvalidated present=True dicts, never mixes distinct runs,
+    # and _summarize_starred_frontier_landscape never defaults prewall_cutoff to 2026-10-15.
+    qs_legacy = tickets_mod.render_tv_layout_quickstart_markdown(
+        {
+            "active_session": "RTH",
+            "early_mover_tuning_summary": {"present": True, "recall_at_top15": 0.99},
+            "historical_early_mover_audit_summary": {"present": True, "recall_at_top15": 0.88},
+        }
+    )
+    assert "Held back" in qs_legacy
+    assert "99.0%" not in qs_legacy and "88.0%" not in qs_legacy
+
+    qs_diff_runs = tickets_mod.render_tv_layout_quickstart_markdown(
+        {
+            "active_session": "RTH",
+            "historical_early_mover_audit_summary": {
+                "present": True,
+                "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                "declared_fit_cutoff_iso": "2026-09-25",
+                "source_doc_sha256": "a" * 64,
+                "tuning_run_id": "run-audit-1",
+                "recall_at_top15": 0.60,
+                "median_time_to_first_detect_mins": None,
+            },
+            "early_mover_tuning_summary": {
+                "present": True,
+                "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                "declared_fit_cutoff_iso": "2026-10-01",
+                "source_doc_sha256": "b" * 64,
+                "tuning_run_id": "run-tune-2",
+                "recall_at_top15": 0.95,
+                "median_time_to_first_detect_mins": 4.2,
+            },
+        }
+    )
+    assert "60.0%" in qs_diff_runs
+    assert "4.2m" not in qs_diff_runs
+    assert "2026-09-25" in qs_diff_runs
+
+    frontier_no_cutoff = tickets_mod._summarize_starred_frontier_landscape({"schema_version": "v1"})
+    assert frontier_no_cutoff["prewall_cutoff"] == "not declared"
+
+    # P1-4: refresh_tv_mcp_sync_receipt requires passed_sha == disk_sha (empty pine_shas => False)
+    # and refresh_tickets_from_paths detects mid-run tampering against synced_pine_shas.
+    pack_dir = tmp_path / "pack_p1_4"
+    synced = tickets_mod.sync_pine_scripts_to_pack(pack_dir, write=True)
+    assert len(synced) == len(tickets_mod.CANONICAL_PINE_SCRIPTS)
+    (pack_dir / "tv_mcp_sync_receipt.json").write_text(
+        json.dumps({"official_tv_mcp": {"status": "SYNCED"}}), encoding="utf-8"
+    )
+    rec_empty_passed = tickets_mod.refresh_tv_mcp_sync_receipt(
+        out_dir=pack_dir,
+        manifest_dir=tmp_path,
+        doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
+        order_presets={"symbol_order_cards": []},
+        watchlist_payload={"watchlists": {}},
+        pine_shas={},
+        write=False,
+    )
+    assert rec_empty_passed["pine_destination_parity_ok"] is False
+
+    rec_matched = tickets_mod.refresh_tv_mcp_sync_receipt(
+        out_dir=pack_dir,
+        manifest_dir=tmp_path,
+        doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
+        order_presets={"symbol_order_cards": []},
+        watchlist_payload={"watchlists": {}},
+        pine_shas=synced,
+        write=False,
+    )
+    assert rec_matched["pine_destination_parity_ok"] is True
+
+    # Tamper one destination file after sync -> receipt write with require_complete_pine_pack fails.
+    first_pine = pack_dir / tickets_mod.CANONICAL_PINE_SCRIPTS[0]
+    first_pine.write_text("// tampered\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Pine destination hash verification failed"):
+        tickets_mod.refresh_tv_mcp_sync_receipt(
+            out_dir=pack_dir,
+            manifest_dir=tmp_path,
+            doc={"active_session": "RTH", "venue_profile": "ALPACA_PAPER_1000"},
+            order_presets={"symbol_order_cards": []},
+            watchlist_payload={"watchlists": {}},
+            pine_shas=synced,
+            write=True,
+            require_complete_pine_pack=True,
+        )
+
+    # P2-1: Contradictory explicit top_k != 15 withholds recall_at_top15 even if key is present.
+    bad_topk_tune = {
+        **valid_fit,
+        "validation_metrics": {"recall_at_top15": 0.81, "top_k": 10},
+    }
+    assert tickets_mod._summarize_early_mover_tuning(bad_topk_tune)["recall_at_top15"] is None
+    bad_topk_hist = {
+        **valid_fit,
+        "prewall_benchmark": {"recall_at_top15": 0.81, "top_k": 10},
+    }
+    assert tickets_mod._summarize_historical_audit(bad_topk_hist)["recall_at_top15"] is None
+
+    # P2-2: Non-native destination directory is rejected fail-closed before mkdir/write,
+    # and _resolve_repo_pine_dir never falls back to a rejected non-native _REPO_PINE_DIR.
+    non_native_dest = tmp_path / "non_native_dest" / "nested"
+    monkeypatch.setattr(tickets_mod, "_is_native_pine_source_dir", lambda _p: False)
+    assert tickets_mod.sync_pine_scripts_to_pack(non_native_dest, write=True) == {}
+    assert not non_native_dest.exists()
+    assert tickets_mod._resolve_repo_pine_dir() == Path("/nonexistent")
+
+    # Astra R2 P2-2: refresh_tickets_from_paths refuses non-native destination BEFORE any writes.
+    movers_nn = tmp_path / "movers_nn.json"
+    movers_nn.write_text(
+        json.dumps(
+            {"generated_at_utc": "2026-12-14T15:00:00Z", "active_session": "RTH", "entries": []}
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="non-native filesystem destination"):
+        tickets_mod.refresh_tickets_from_paths(
+            movers_path=movers_nn,
+            out_dir=non_native_dest,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+        )
+    assert not non_native_dest.exists()
+
+    # Astra R2 P1-1: source_hashes list, filename-keyed digest map, nested status=QUARANTINED,
+    # and post-cutoff date inside non-string timestamp-exempt object are all rejected.
+    assert (
+        tickets_mod._summarize_early_mover_tuning(
+            {**valid_fit, "source_hashes": ["9769c83ddeadbeef"]}
+        )["present"]
+        is False
+    )
+    assert (
+        tickets_mod._summarize_early_mover_tuning(
+            {**valid_fit, "digests": {"cal.json": "b0ba8d1c12345678"}}
+        )["present"]
+        is False
+    )
+    assert (
+        tickets_mod._summarize_early_mover_tuning(
+            {**valid_fit, "metadata": {"status": "QUARANTINED"}}
+        )["present"]
+        is False
+    )
+    assert (
+        tickets_mod._summarize_early_mover_tuning(
+            {**valid_fit, "generated_at_utc": {"holdout": "2026-10-08"}}
+        )["present"]
+        is False
+    )
+
+    # Astra R2 P1-2: Quickstart rejects non-hex SHA ("z"*64) and declared cutoff > 2026-10-01.
+    qs_bad_sha = tickets_mod.render_tv_layout_quickstart_markdown(
+        {
+            "active_session": "RTH",
+            "early_mover_tuning_summary": {
+                "present": True,
+                "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                "declared_fit_cutoff_iso": "2026-10-01",
+                "source_doc_sha256": "z" * 64,
+                "recall_at_top15": 0.91,
+            },
+        }
+    )
+    assert "Held back" in qs_bad_sha and "91.0%" not in qs_bad_sha
+    qs_post_cutoff = tickets_mod.render_tv_layout_quickstart_markdown(
+        {
+            "active_session": "RTH",
+            "early_mover_tuning_summary": {
+                "present": True,
+                "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                "declared_fit_cutoff_iso": "2026-10-08",
+                "source_doc_sha256": "a" * 64,
+                "recall_at_top15": 0.91,
+            },
+        }
+    )
+    assert "Held back" in qs_post_cutoff and "2026-10-08" not in qs_post_cutoff
+
+    # Astra R2 P1-3: Quickstart never mixes metrics across different cohorts/weights even when
+    # tuning_run_id and declared_fit_cutoff_iso match.
+    qs_diff_cohort = tickets_mod.render_tv_layout_quickstart_markdown(
+        {
+            "active_session": "RTH",
+            "historical_early_mover_audit_summary": {
+                "present": True,
+                "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                "declared_fit_cutoff_iso": "2026-10-01",
+                "source_doc_sha256": "a" * 64,
+                "tuning_run_id": "run-same",
+                "cohort_id": "cohort-A",
+                "best_weights": {"move_weight": 4.0},
+                "recall_at_top15": 0.61,
+                "median_time_to_first_detect_mins": None,
+            },
+            "early_mover_tuning_summary": {
+                "present": True,
+                "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                "declared_fit_cutoff_iso": "2026-10-01",
+                "source_doc_sha256": "b" * 64,
+                "tuning_run_id": "run-same",
+                "cohort_id": "cohort-B",
+                "best_weights": {"move_weight": 4.0},
+                "recall_at_top15": 0.95,
+                "median_time_to_first_detect_mins": 4.2,
+            },
+        }
+    )
+    assert "61.0%" in qs_diff_cohort and "4.2m" not in qs_diff_cohort
+
+    # Astra R2 P2-1: Primary top_k=15 never promotes calibrated top_k=10 recall_at_k,
+    # and fractional top_k=15.5 never truncates to 15.
+    primary_k15_no_rec = {
+        **{k: v for k, v in valid_fit.items() if k != "validation_metrics"},
+        "top_k": 15,
+    }
+    hist_cal_k10 = {
+        **{k: v for k, v in valid_fit.items() if k != "validation_metrics"},
+        "holdout_metrics": {"calibrated": {"recall_at_k": 0.61, "top_k": 10}},
+    }
+    cross_k_sum = tickets_mod._summarize_early_mover_tuning(
+        primary_k15_no_rec, historical_audit=hist_cal_k10
+    )
+    assert cross_k_sum["recall_at_top15"] is None
+    assert cross_k_sum["calibrated_recall_at_k"] == pytest.approx(0.61)
+
+    frac_k_sum = tickets_mod._summarize_early_mover_tuning(
+        {**valid_fit, "validation_metrics": {"recall_at_top15": 0.72, "top_k": 15.5}}
+    )
+    assert frac_k_sum["recall_at_top15"] is None
+    frac_hist_sum = tickets_mod._summarize_historical_audit(
+        {**valid_fit, "prewall_benchmark": {"recall_at_k": 0.72, "top_k": 15.5}}
+    )
+    assert frac_hist_sum["recall_at_top15"] is None
+
+    # Astra R3 boundary fixes:
+    # 1. Quickstart rejects whitespace-padded/newline-suffixed SHA digests.
+    for padded_sha in (" " + "a" * 64, "a" * 64 + "\n", "a" * 64 + " "):
+        qs_pad = tickets_mod.render_tv_layout_quickstart_markdown(
+            {
+                "active_session": "RTH",
+                "early_mover_tuning_summary": {
+                    "present": True,
+                    "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                    "declared_fit_cutoff_iso": "2026-10-01",
+                    "source_doc_sha256": padded_sha,
+                    "recall_at_top15": 0.88,
+                },
+            }
+        )
+        assert "Held back" in qs_pad and "88.0%" not in qs_pad
+
+    # 2. Quickstart never mixes when tuning_run_id is None vs "None" or whitespace-only.
+    for a_rid, t_rid in (("None", None), ("   ", "   ")):
+        qs_bad_rid = tickets_mod.render_tv_layout_quickstart_markdown(
+            {
+                "active_session": "RTH",
+                "historical_early_mover_audit_summary": {
+                    "present": True,
+                    "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                    "declared_fit_cutoff_iso": "2026-10-01",
+                    "source_doc_sha256": "a" * 64,
+                    "tuning_run_id": a_rid,
+                    "cohort_id": "cohort-A",
+                    "best_weights": {"move_weight": 4.0},
+                    "recall_at_top15": 0.61,
+                    "median_time_to_first_detect_mins": None,
+                },
+                "early_mover_tuning_summary": {
+                    "present": True,
+                    "status": "ACCEPTED_INSAMPLE_FIT_ONLY",
+                    "declared_fit_cutoff_iso": "2026-10-01",
+                    "source_doc_sha256": "b" * 64,
+                    "tuning_run_id": t_rid,
+                    "cohort_id": "cohort-A",
+                    "best_weights": {"move_weight": 4.0},
+                    "recall_at_top15": 0.95,
+                    "median_time_to_first_detect_mins": 4.2,
+                },
+            }
+        )
+        assert "61.0%" in qs_bad_rid and "4.2m" not in qs_bad_rid
+
+    # 3. _is_connect_unavailable_error rejects FileNotFoundError / ENOENT.
+    import errno as _errno
+
+    from tier0_sota.openbb_backend import main as openbb_main
+
+    assert openbb_main._is_connect_unavailable_error(FileNotFoundError("no such file")) is False
+    assert (
+        openbb_main._is_connect_unavailable_error(OSError(_errno.ENOENT, "no such file")) is False
+    )
+    assert openbb_main._is_connect_unavailable_error(ConnectionRefusedError("refused")) is True

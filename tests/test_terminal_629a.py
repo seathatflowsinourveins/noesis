@@ -2569,6 +2569,7 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
         }
     ]
     prom_payload = {
+        "status": "success",
         "data": {
             "groups": [
                 {
@@ -2591,7 +2592,7 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
                     ]
                 }
             ]
-        }
+        },
     }
 
     def _fake_item701(url: str, default: Any, timeout: float = 1.5) -> Any:
@@ -2602,74 +2603,288 @@ def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_ov
             return prom_payload
         return default
 
-    monkeypatch.setattr(openbb_main, "_fetch_loopback_json", _fake_item701)
-    rows = openbb_main.live_momentum_alerts()
-    assert seen_urls == [
-        "http://127.0.0.1:19093/api/v2/alerts",
-        "http://127.0.0.1:19090/api/v1/rules",
-    ]
-    assert len(rows) == 2
-    assert rows[0]["source"] == "alertmanager:19093"
-    assert rows[0]["source_url"] == "http://127.0.0.1:19090/alerts"
-    assert rows[1]["source"] == "prometheus:19090"
-    assert rows[1]["source_url"] == "http://127.0.0.1:19090/alerts?search=Tier0MomentumRule"
+    # Widget name names both Item 701 (:19093/:19090) and legacy (:9093/:9090) ports.
+    w_name = openbb_main.WIDGETS["tier0_live_momentum_alerts"]["name"]
+    assert ":19093" in w_name and ":19090" in w_name and ":9093" in w_name and ":9090" in w_name
 
-    # Legacy :9093/:9090 fallback activates only when :19093/:19090 fail to respond.
-    seen_urls.clear()
+    # Exercise the REAL HTTP fetch chain via isolated synthetic loopback servers.
+    import http.server
+    import socket
+    import threading
 
-    def _fake_legacy_only(url: str, default: Any, timeout: float = 1.5) -> Any:
-        seen_urls.append(url)
-        if url == "http://127.0.0.1:9093/api/v2/alerts":
-            return am_payload
-        if url == "http://127.0.0.1:9090/api/v1/rules":
-            return prom_payload
-        return default
+    def _start_stub(responses: dict[str, tuple[int, str, dict[str, str]]]):
+        hits: list[str] = []
 
-    monkeypatch.setattr(openbb_main, "_fetch_loopback_json", _fake_legacy_only)
-    legacy_rows = openbb_main.live_momentum_alerts()
-    assert seen_urls == [
-        "http://127.0.0.1:19093/api/v2/alerts",
-        "http://127.0.0.1:9093/api/v2/alerts",
-        "http://127.0.0.1:19090/api/v1/rules",
-        "http://127.0.0.1:9090/api/v1/rules",
-    ]
-    assert legacy_rows[0]["source"] == "alertmanager:9093"
-    assert legacy_rows[1]["source"] == "prometheus:9090"
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                code, body, hdrs = responses.get(self.path, (404, "not found", {}))
+                self.send_response(code)
+                for k, v in hdrs.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body.encode("utf-8"))
 
-    # Explicit loopback env overrides take precedence without probing defaults.
-    seen_urls.clear()
-    monkeypatch.setenv("TIER0_ALERTMANAGER_URL", "http://127.0.0.1:29093/")
-    monkeypatch.setenv("TIER0_PROMETHEUS_URL", "http://localhost:29090/")
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
 
-    def _fake_custom(url: str, default: Any, timeout: float = 1.5) -> Any:
-        seen_urls.append(url)
-        if url == "http://127.0.0.1:29093/api/v2/alerts":
-            return am_payload
-        if url == "http://localhost:29090/api/v1/rules":
-            return prom_payload
-        return default
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, srv.server_address[1], hits
 
-    monkeypatch.setattr(openbb_main, "_fetch_loopback_json", _fake_custom)
-    custom_rows = openbb_main.live_momentum_alerts()
-    assert seen_urls == [
-        "http://127.0.0.1:29093/api/v2/alerts",
-        "http://localhost:29090/api/v1/rules",
-    ]
-    assert custom_rows[0]["source"] == "alertmanager:29093"
-    assert custom_rows[1]["source"] == "prometheus:29090"
-    assert custom_rows[1]["source_url"] == "http://localhost:29090/alerts?search=Tier0MomentumRule"
+    def _closed_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
 
-    # Fail-closed SSRF guard: non-loopback, credentialed, or malformed IPv6 overrides do 0 calls.
-    for bad_am, bad_prom in (
-        ("https://evil.invalid:19093", "http://169.254.169.254:19090"),
-        ("http://user:pass@127.0.0.1:19093", "http://admin:secret@127.0.0.1:19090"),
-        ("http://[::1", "http://127.0.0.1:badport"),
-    ):
-        seen_urls.clear()
-        monkeypatch.setenv("TIER0_ALERTMANAGER_URL", bad_am)
-        monkeypatch.setenv("TIER0_PROMETHEUS_URL", bad_prom)
+    am_srv, am_port, am_hits = _start_stub({"/api/v2/alerts": (200, json.dumps(am_payload), {})})
+    prom_srv, prom_port, prom_hits = _start_stub(
+        {"/api/v1/rules": (200, json.dumps(prom_payload), {})}
+    )
+    leg_am_srv, leg_am_port, leg_am_hits = _start_stub(
+        {"/api/v2/alerts": (200, json.dumps(am_payload), {})}
+    )
+    leg_prom_srv, leg_prom_port, leg_prom_hits = _start_stub(
+        {"/api/v1/rules": (200, json.dumps(prom_payload), {})}
+    )
+    bad_http_srv, bad_http_port, _ = _start_stub(
+        {"/api/v2/alerts": (500, "internal error", {}), "/api/v1/rules": (502, "bad gw", {})}
+    )
+    bad_json_srv, bad_json_port, _ = _start_stub(
+        {"/api/v2/alerts": (200, "{not-json", {}), "/api/v1/rules": (200, '["wrong-type"]', {})}
+    )
+    empty_srv, empty_port, _ = _start_stub(
+        {
+            "/api/v2/alerts": (200, "[]", {}),
+            "/api/v1/rules": (200, '{"status":"success","data":{"groups":[]}}', {}),
+        }
+    )
+    prom_err_srv, prom_err_port, _ = _start_stub(
+        {
+            "/api/v2/alerts": (200, "[]", {}),
+            "/api/v1/rules": (200, '{"status":"error","error":"storage_corrupt"}', {}),
+        }
+    )
+    prom_empty_obj_srv, prom_empty_obj_port, _ = _start_stub(
+        {"/api/v2/alerts": (200, "[]", {}), "/api/v1/rules": (200, "{}", {})}
+    )
+    prom_bad_data_srv, prom_bad_data_port, _ = _start_stub(
+        {
+            "/api/v2/alerts": (200, "[]", {}),
+            "/api/v1/rules": (200, '{"status":"success","data":[1]}', {}),
+        }
+    )
+    trunc_srv_hits: list[str] = []
+
+    class _TruncHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            trunc_srv_hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "500")
+            self.end_headers()
+            self.wfile.write(b'{"partial": true')
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    trunc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TruncHandler)
+    trunc_port = trunc_srv.server_address[1]
+    threading.Thread(target=trunc_srv.serve_forever, daemon=True).start()
+
+    stall_release = threading.Event()
+
+    class _StallBeforeHeadersHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            stall_release.wait(timeout=3.0)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    stall_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StallBeforeHeadersHandler)
+    stall_port = stall_srv.server_address[1]
+    threading.Thread(target=stall_srv.serve_forever, daemon=True).start()
+    dead_port = _closed_port()
+
+    try:
+        # 1. Fresh populated primary serves without touching legacy fallback.
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{am_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{prom_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        rows = openbb_main.live_momentum_alerts()
+        assert len(rows) == 2
+        assert rows[0]["source"] == f"alertmanager:{am_port}"
+        assert rows[1]["source"] == f"prometheus:{prom_port}"
+        assert leg_am_hits == [] and leg_prom_hits == []
+
+        # 2. Valid empty primary returns [] cleanly (distinct from error rows).
+        monkeypatch.setattr(
+            openbb_main, "_DEFAULT_ALERTMANAGER_URLS", (f"http://127.0.0.1:{empty_port}",)
+        )
+        monkeypatch.setattr(
+            openbb_main, "_DEFAULT_PROMETHEUS_URLS", (f"http://127.0.0.1:{empty_port}",)
+        )
         assert openbb_main.live_momentum_alerts() == []
-        assert seen_urls == []
+
+        # 3. Transport refusal on primary falls back to legacy port cleanly.
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{dead_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{dead_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        legacy_rows = openbb_main.live_momentum_alerts()
+        assert len(legacy_rows) == 2
+        assert legacy_rows[0]["source"] == f"alertmanager:{leg_am_port}"
+        assert legacy_rows[1]["source"] == f"prometheus:{leg_prom_port}"
+        assert len(leg_am_hits) == 1 and len(leg_prom_hits) == 1
+
+        # 4. Primary HTTP error NEVER falls back to stale legacy and emits SOURCE_HTTP_ERROR.
+        leg_am_hits.clear()
+        leg_prom_hits.clear()
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{bad_http_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{bad_http_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        err_rows = openbb_main.live_momentum_alerts()
+        assert leg_am_hits == [] and leg_prom_hits == []
+        assert {r["state"] for r in err_rows} == {"SOURCE_HTTP_ERROR"}
+
+        # 5. Primary malformed JSON / wrong type NEVER falls back and emits SOURCE_INVALID_JSON.
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{bad_json_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{bad_json_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        json_err_rows = openbb_main.live_momentum_alerts()
+        assert leg_am_hits == [] and leg_prom_hits == []
+        assert {r["state"] for r in json_err_rows} == {"SOURCE_INVALID_JSON"}
+
+        # 5b. Primary truncated body (IncompleteRead) never falls back (SOURCE_RESPONSE_READ_ERROR).
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{trunc_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{trunc_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        trunc_rows = openbb_main.live_momentum_alerts()
+        assert leg_am_hits == [] and leg_prom_hits == []
+        assert {r["state"] for r in trunc_rows} == {"SOURCE_RESPONSE_READ_ERROR"}
+
+        # 5b2. Primary that accepts TCP but stalls before HTTP headers NEVER falls back to legacy.
+        orig_fetch_checked = openbb_main._fetch_loopback_json_checked
+        monkeypatch.setattr(
+            openbb_main,
+            "_fetch_loopback_json_checked",
+            lambda u, *, expected_type=None, timeout=1.5: orig_fetch_checked(
+                u, expected_type=expected_type, timeout=0.15
+            ),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{stall_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{stall_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        stall_rows = openbb_main.live_momentum_alerts()
+        assert leg_am_hits == [] and leg_prom_hits == []
+        assert {r["state"] for r in stall_rows} == {"SOURCE_RESPONSE_READ_ERROR"}
+        monkeypatch.setattr(openbb_main, "_fetch_loopback_json_checked", orig_fetch_checked)
+
+        # 5c. Prometheus error/empty/malformed-data envelopes never masquerade as healthy empty [].
+        monkeypatch.setattr(
+            openbb_main, "_DEFAULT_ALERTMANAGER_URLS", (f"http://127.0.0.1:{empty_port}",)
+        )
+        for srv_port, expected_state in (
+            (prom_err_port, "SOURCE_API_ERROR"),
+            (prom_empty_obj_port, "SOURCE_API_ERROR"),
+            (prom_bad_data_port, "SOURCE_INVALID_JSON"),
+        ):
+            monkeypatch.setattr(
+                openbb_main, "_DEFAULT_PROMETHEUS_URLS", (f"http://127.0.0.1:{srv_port}",)
+            )
+            bad_prom_rows = openbb_main.live_momentum_alerts()
+            assert len(bad_prom_rows) == 1
+            assert bad_prom_rows[0]["state"] == expected_state
+
+        # 6. Both sources unavailable never masquerade as healthy empty [].
+        monkeypatch.setattr(
+            openbb_main, "_DEFAULT_ALERTMANAGER_URLS", (f"http://127.0.0.1:{dead_port}",)
+        )
+        monkeypatch.setattr(
+            openbb_main, "_DEFAULT_PROMETHEUS_URLS", (f"http://127.0.0.1:{dead_port}",)
+        )
+        unavail_rows = openbb_main.live_momentum_alerts()
+        assert len(unavail_rows) == 2
+        assert {r["state"] for r in unavail_rows} == {"SOURCE_TRANSPORT_ERROR"}
+
+        # 7. Explicit loopback env overrides take precedence without probing defaults.
+        monkeypatch.setenv("TIER0_ALERTMANAGER_URL", f"http://127.0.0.1:{am_port}/")
+        monkeypatch.setenv("TIER0_PROMETHEUS_URL", f"http://localhost:{prom_port}/")
+        custom_rows = openbb_main.live_momentum_alerts()
+        assert len(custom_rows) == 2
+        assert custom_rows[0]["source"] == f"alertmanager:{am_port}"
+        assert custom_rows[1]["source"] == f"prometheus:{prom_port}"
+
+        # 8. Fail-closed SSRF guard: bad env overrides do 0 calls and surface SOURCE_DISALLOWED_URL.
+        for bad_am, bad_prom in (
+            ("https://evil.invalid:19093", "http://169.254.169.254:19090"),
+            ("http://user:pass@127.0.0.1:19093", "http://admin:secret@127.0.0.1:19090"),
+            ("http://[::1", "http://127.0.0.1:badport"),
+        ):
+            monkeypatch.setenv("TIER0_ALERTMANAGER_URL", bad_am)
+            monkeypatch.setenv("TIER0_PROMETHEUS_URL", bad_prom)
+            dis_rows = openbb_main.live_momentum_alerts()
+            assert len(dis_rows) == 2
+            assert {r["state"] for r in dis_rows} == {"SOURCE_DISALLOWED_URL"}
+    finally:
+        stall_release.set()
+        for srv in (
+            am_srv,
+            prom_srv,
+            leg_am_srv,
+            leg_prom_srv,
+            bad_http_srv,
+            bad_json_srv,
+            empty_srv,
+            prom_err_srv,
+            prom_empty_obj_srv,
+            prom_bad_data_srv,
+            trunc_srv,
+            stall_srv,
+        ):
+            srv.shutdown()
+            srv.server_close()
 
 
 def test_live_momentum_alerts_refuses_loopback_redirects_fail_closed() -> None:
