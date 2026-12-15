@@ -50,6 +50,9 @@ except ImportError:  # pragma: no cover - exercised through monkeypatching on PO
 
 POOL_LEDGER_SCHEMA: str = "tier0.banked-api-pool-ledger.v1"
 BANKED_API_POOL_MONTHLY_CAP_USD: Decimal = Decimal("25.00")
+BANKED_API_POOL_FRONTIER_MONTHLY_CAP_USD: Decimal = Decimal("200.00")
+POOL_MONTHLY_CAP_ENV: str = "TIER0_BANKED_API_POOL_MONTHLY_CAP_USD"
+POOL_SOFT_ALERT_RATIO: Decimal = Decimal("0.80")
 DATA_ROOT_ENV: str = "TIER0_DATA_ROOT"
 LEDGER_FILENAME_PREFIX: str = "banked_api_pool_ledger."
 LEDGER_FILENAME_SUFFIX: str = ".jsonl"
@@ -129,6 +132,68 @@ def _require_text(value: Any, *, what: str) -> str:
     return value.strip()
 
 
+def resolve_pool_monthly_cap_usd(
+    env: Mapping[str, str] | None = None,
+    override: Decimal | str | None = None,
+) -> Decimal:
+    """Resolve the UTC monthly pool cap in USD (strict finite positive Decimal).
+
+    Precedence: explicit `override` -> `TIER0_BANKED_API_POOL_MONTHLY_CAP_USD` -> legacy
+    `BANKED_API_POOL_MONTHLY_CAP_USD` (`25.00`). Fails closed on non-positive, NaN, Infinity,
+    bool/float, or unparseable values.
+    """
+    if override is not None:
+        if isinstance(override, bool):
+            raise PoolLedgerError("monthly_cap_usd must be a finite positive Decimal, got bool")
+        if isinstance(override, Decimal):
+            value = override
+        elif isinstance(override, str):
+            cleaned = override.strip()
+            if not cleaned:
+                raise PoolLedgerError("monthly_cap_usd override must not be empty")
+            value = _parse_amount(cleaned, what="monthly_cap_usd")
+        else:
+            raise PoolLedgerError(
+                f"monthly_cap_usd must be a finite positive Decimal, got {override!r}"
+            )
+    else:
+        source = os.environ if env is None else env
+        raw = source.get(POOL_MONTHLY_CAP_ENV)
+        if raw is None or not raw.strip():
+            return BANKED_API_POOL_MONTHLY_CAP_USD
+        value = _parse_amount(raw.strip(), what=POOL_MONTHLY_CAP_ENV)
+    if not value.is_finite() or value <= Decimal("0"):
+        raise PoolLedgerError(f"monthly_cap_usd must be a finite positive Decimal, got {value!r}")
+    return value
+
+
+def compute_pool_rotation_telemetry(
+    *,
+    month_total_usd: Decimal,
+    monthly_cap_usd: Decimal,
+    soft_alert_ratio: Decimal = POOL_SOFT_ALERT_RATIO,
+) -> dict[str, Any]:
+    """Compute non-blocking pool utilization & 80% soft rotation alert telemetry."""
+    total = _require_amount(month_total_usd, what="month_total_usd", allow_negative=True)
+    cap = resolve_pool_monthly_cap_usd(override=monthly_cap_usd)
+    ratio = _require_amount(soft_alert_ratio, what="soft_alert_ratio")
+    if ratio <= Decimal("0") or ratio > Decimal("1"):
+        raise PoolLedgerError(f"soft_alert_ratio must be in (0, 1], got {ratio}")
+    raw_threshold = cap * ratio
+    scaled = raw_threshold * Decimal("100")
+    display_threshold = (
+        raw_threshold.quantize(Decimal("0.01"))
+        if scaled == scaled.to_integral_value()
+        else raw_threshold.normalize()
+    )
+    utilization_pct = ((total / cap) * Decimal("100")).quantize(Decimal("0.01"))
+    return {
+        "utilization_pct": str(utilization_pct),
+        "soft_alert_threshold_usd": str(display_threshold),
+        "soft_alert_triggered": total >= raw_threshold,
+    }
+
+
 @dataclass(frozen=True, slots=True)
 class LedgerEntry:
     """One validated ledger line."""
@@ -161,8 +226,13 @@ class Reservation:
     month_utc: str
     month_total_after_usd: Decimal
     job_day_total_after_usd: Decimal
+    monthly_cap_usd: Decimal = BANKED_API_POOL_MONTHLY_CAP_USD
 
     def to_dict(self) -> dict[str, Any]:
+        rotation = compute_pool_rotation_telemetry(
+            month_total_usd=self.month_total_after_usd,
+            monthly_cap_usd=self.monthly_cap_usd,
+        )
         return {
             "reserve_id": self.entry_id,
             "pool": self.pool,
@@ -172,8 +242,10 @@ class Reservation:
             "reserved_worst_case_usd": str(self.amount_usd),
             "reserved_at_utc": self.ts_utc,
             "month_utc": self.month_utc,
+            "monthly_cap_usd": str(self.monthly_cap_usd),
             "month_total_after_reserve_usd": str(self.month_total_after_usd),
             "job_day_total_after_reserve_usd": str(self.job_day_total_after_usd),
+            **rotation,
         }
 
 
@@ -390,6 +462,7 @@ class PoolLedger:
     path: Path
     pool: str
     lock_timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS
+    monthly_cap_usd: Decimal | None = None
 
     @classmethod
     def from_env(
@@ -397,13 +470,17 @@ class PoolLedger:
         *,
         env: Mapping[str, str] | None = None,
         lock_timeout_seconds: float = DEFAULT_LOCK_TIMEOUT_SECONDS,
+        monthly_cap_usd: Decimal | str | None = None,
     ) -> PoolLedger:
         label = resolve_pool_ledger_label(env=env)
         folder = resolve_pool_ledger_dir(env=env)
+        resolved_cap = resolve_pool_monthly_cap_usd(env=env, override=monthly_cap_usd)
+        pinned_cap = resolved_cap if (monthly_cap_usd is not None or env is not None) else None
         return cls(
             path=folder / pool_ledger_filename(label),
             pool=label,
             lock_timeout_seconds=lock_timeout_seconds,
+            monthly_cap_usd=pinned_cap,
         )
 
     @property
@@ -529,15 +606,16 @@ class PoolLedger:
         model: str,
         worst_case_usd: Decimal,
         now: datetime,
-        monthly_cap_usd: Decimal = BANKED_API_POOL_MONTHLY_CAP_USD,
+        monthly_cap_usd: Decimal | None = None,
         job_daily_budget_usd: Decimal | None = None,
     ) -> Reservation:
         """Gate before one paid call: reserve its worst case, or refuse.
 
         Under the exclusive lock the whole file is validated, the reserve is refused when the
-        month total plus this worst case would pass `monthly_cap_usd` (or the job's day total
-        plus it would pass `job_daily_budget_usd`), and otherwise the reserve line is appended
-        and synced before the lock is released.
+        month total plus this worst case would pass `monthly_cap_usd` (resolved via
+        `resolve_pool_monthly_cap_usd()` when omitted) or the job's day total plus it would pass
+        `job_daily_budget_usd`, and otherwise the reserve line is appended and synced before the
+        lock is released.
         """
         moment = _require_aware_utc(now)
         job_name = _require_text(job, what="job")
@@ -546,7 +624,9 @@ class PoolLedger:
         amount = _require_amount(worst_case_usd, what="worst_case_usd")
         if amount <= Decimal("0"):
             raise PoolLedgerError("worst_case_usd must be above zero for a paid call")
-        cap = _require_amount(monthly_cap_usd, what="monthly_cap_usd")
+        cap = resolve_pool_monthly_cap_usd(
+            override=monthly_cap_usd if monthly_cap_usd is not None else self.monthly_cap_usd
+        )
         day_budget = (
             _require_amount(job_daily_budget_usd, what="job_daily_budget_usd")
             if job_daily_budget_usd is not None
@@ -586,6 +666,7 @@ class PoolLedger:
             month_utc=line["month_utc"],
             month_total_after_usd=month_after,
             job_day_total_after_usd=day_after,
+            monthly_cap_usd=cap,
         )
 
     def settle(
@@ -693,15 +774,17 @@ class PoolLedger:
             self._read_validated()
             self._append(self._line(_KIND_ADJUSTMENT, amount=amount, now=moment, reason=why))
 
-    def summarize(
-        self, *, now: datetime, monthly_cap_usd: Decimal = BANKED_API_POOL_MONTHLY_CAP_USD
-    ) -> dict[str, Any]:
-        """Month total, headroom under the cap and what is still unsettled. Holds no secret."""
+    def summarize(self, *, now: datetime, monthly_cap_usd: Decimal | None = None) -> dict[str, Any]:
+        """Month total, headroom, 80% soft rotation alert, and unsettled reserves. Zero secrets."""
         moment = _require_aware_utc(now)
+        cap = resolve_pool_monthly_cap_usd(
+            override=monthly_cap_usd if monthly_cap_usd is not None else self.monthly_cap_usd
+        )
         state = self._read_validated()
         month_total = state.month_total_usd(moment)
         unsettled = state.unsettled_reserves()
         jobs = sorted({str(entry.job) for entry in state.entries if entry.kind == _KIND_RESERVE})
+        rotation = compute_pool_rotation_telemetry(month_total_usd=month_total, monthly_cap_usd=cap)
         return {
             "schema": POOL_LEDGER_SCHEMA,
             "pool": self.pool,
@@ -709,8 +792,9 @@ class PoolLedger:
             "as_of_utc": _format_ts(moment),
             "month_utc": _month_of(moment),
             "month_total_usd": str(month_total),
-            "monthly_cap_usd": str(monthly_cap_usd),
-            "remaining_under_cap_usd": str(monthly_cap_usd - month_total),
+            "monthly_cap_usd": str(cap),
+            "remaining_under_cap_usd": str(cap - month_total),
+            **rotation,
             "job_day_totals_usd": {job: str(state.job_day_total_usd(job, moment)) for job in jobs},
             "line_count": len(state.entries),
             "unsettled_reserve_count": len(unsettled),
@@ -748,14 +832,42 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
         help="spend already recorded for this key in the current UTC month",
     )
     open_cmd.add_argument("--reason", required=True)
+    open_cmd.add_argument(
+        "--monthly-cap-usd",
+        type=_cli_decimal,
+        default=None,
+        help=(
+            f"override UTC monthly cap in USD (default: {POOL_MONTHLY_CAP_ENV} or "
+            f"{BANKED_API_POOL_MONTHLY_CAP_USD})"
+        ),
+    )
     adjust_cmd = commands.add_parser("adjust", help="append a signed correction")
     adjust_cmd.add_argument("--amount-usd", type=_cli_decimal, required=True)
     adjust_cmd.add_argument("--reason", required=True)
-    commands.add_parser("show", help="print the month total and headroom as JSON")
+    adjust_cmd.add_argument(
+        "--monthly-cap-usd",
+        type=_cli_decimal,
+        default=None,
+        help=(
+            f"override UTC monthly cap in USD (default: {POOL_MONTHLY_CAP_ENV} or "
+            f"{BANKED_API_POOL_MONTHLY_CAP_USD})"
+        ),
+    )
+    show_cmd = commands.add_parser("show", help="print the month total and headroom as JSON")
+    show_cmd.add_argument(
+        "--monthly-cap-usd",
+        type=_cli_decimal,
+        default=None,
+        help=(
+            f"override UTC monthly cap in USD (default: {POOL_MONTHLY_CAP_ENV} or "
+            f"{BANKED_API_POOL_MONTHLY_CAP_USD})"
+        ),
+    )
     args = parser.parse_args(argv)
     moment = datetime.now(UTC) if now is None else now
     try:
-        ledger = PoolLedger.from_env()
+        monthly_cap = resolve_pool_monthly_cap_usd(override=args.monthly_cap_usd)
+        ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap)
         if args.command == "open":
             if args.pool != ledger.pool:
                 raise PoolLedgerError(
@@ -768,7 +880,13 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
             )
         elif args.command == "adjust":
             ledger.adjust(amount_usd=args.amount_usd, reason=args.reason, now=moment)
-        print(json.dumps(ledger.summarize(now=moment), indent=2, sort_keys=True))
+        print(
+            json.dumps(
+                ledger.summarize(now=moment, monthly_cap_usd=monthly_cap),
+                indent=2,
+                sort_keys=True,
+            )
+        )
     except PoolLedgerError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
@@ -777,12 +895,15 @@ def main(argv: list[str] | None = None, *, now: datetime | None = None) -> int:
 
 __all__ = [
     "ALLOWED_USAGE_SOURCES",
+    "BANKED_API_POOL_FRONTIER_MONTHLY_CAP_USD",
     "BANKED_API_POOL_MONTHLY_CAP_USD",
     "DEFAULT_LOCK_TIMEOUT_SECONDS",
     "LEDGER_LOCK_FILENAME",
     "LedgerEntry",
     "LedgerState",
     "POOL_LEDGER_SCHEMA",
+    "POOL_MONTHLY_CAP_ENV",
+    "POOL_SOFT_ALERT_RATIO",
     "PoolLedger",
     "PoolLedgerCapExceededError",
     "PoolLedgerError",
@@ -792,11 +913,13 @@ __all__ = [
     "USAGE_SOURCE_PROVIDER",
     "USAGE_SOURCE_WORST_CASE",
     "UsageSource",
+    "compute_pool_rotation_telemetry",
     "main",
     "parse_pool_ledger_text",
     "pool_ledger_filename",
     "resolve_pool_ledger_dir",
     "resolve_pool_ledger_label",
+    "resolve_pool_monthly_cap_usd",
 ]
 
 

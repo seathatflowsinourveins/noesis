@@ -55,6 +55,19 @@ def test_llm_harness_manifest_allows_google_and_enforces_three_lane_split() -> N
     assert lane2["google_key_env"] == GOOGLE_API_KEY_ENV
     assert tuple(lane2["forbidden_google_key_envs"]) == FORBIDDEN_GOOGLE_KEY_ENV_VARS
     assert "funding.sqlite3" in lane2["funded_sqlite_ledger"]
+    assert lane2["pool_monthly_cap_env"] == "TIER0_BANKED_API_POOL_MONTHLY_CAP_USD"
+    assert lane2["legacy_pool_monthly_cap_usd"] == "25.00"
+    assert lane2["frontier_pool_monthly_cap_usd"] == "200.00"
+    assert lane2["pool_soft_rotation_alert_ratio"] == "0.80"
+    assert lane2["runaway_daily_breaker_usd"] == "20.00"
+    assert lane2["frontier_google_models"] == [
+        "gemini-4-neon",
+        "gemini-3.8-flash",
+        "gemini-3.5-flash-lite",
+    ]
+    assert lane2["default_systemd_google_model"] == "gemini-4-neon"
+    assert lane2["transport_env"] == "BANKED_API_TRANSPORT"
+    assert lane2["default_transport_mode"] == "direct"
     assert lane2["github_actions_environment"] == "sota-evals"
     assert lane2["runbook"] == "docs/API_BANK_RUNBOOK.md"
 
@@ -120,6 +133,13 @@ def test_api_bank_runbook_and_immutable_risk_kernel() -> None:
         "native_login_preserved: true",
         "omniroute-direct",
         "OMNIROUTE_EMERGENCY_FALLBACK=false",
+        "TIER0_BANKED_API_POOL_MONTHLY_CAP_USD",
+        "200.00",
+        "80%",
+        "20.00",
+        "gemini-4-neon",
+        "gemini-3.8-flash",
+        "BANKED_API_TRANSPORT",
     ):
         assert required_token in runbook, f"API_BANK_RUNBOOK.md missing {required_token!r}"
     assert "api-bank" not in runbook
