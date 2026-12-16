@@ -4,7 +4,7 @@
     "img": "",
     "img_dark": "",
     "img_light": "",
-    "description": "100% upstream-native institutional cockpit (31 widgets / 5 tabs): verbatim unmodified NautilusTrader v2 / skfolio CPCV / ml4t-diagnostic / SHAP tearsheets, real Valkey aggrid-livegrid WebSocket blotters, DuckDB/6-Gate/TCA tables, linked Symbol Focus Per-Symbol Performance Cockpit, ADR-0043 Catalyst Schedule & Event Intelligence tab (TradingView LWC v5 timeline + PIT schedule + L/S incentive factors + research RAG), and native FINOS iframe embeds for Optuna (:8080), Allure 3 (:8793), Dagster (:3000), Zensical (:8010), and Grafana (:3001). Zero hand-coded charts, zero React Flow/Mermaid diagrams, zero Markdown walls.",
+    "description": "100% upstream-native institutional cockpit (32 widgets / 6 tabs): verbatim unmodified NautilusTrader v2 / skfolio CPCV / ml4t-diagnostic / SHAP tearsheets, real Valkey aggrid-livegrid WebSocket blotters, DuckDB/6-Gate/TCA tables, linked Symbol Focus Per-Symbol Performance Cockpit, ADR-0043 Catalyst Schedule & Event Intelligence tab (TradingView LWC v5 timeline + PIT schedule + L/S incentive factors + research RAG), All-Market Movers by Daily Change (%), and native FINOS iframe embeds for Optuna (:8080), Allure 3 (:8793), Dagster (:3000), Zensical (:8010), and Grafana (:13001). Zero hand-coded charts, zero React Flow/Mermaid diagrams, zero Markdown walls.",
     "allowCustomization": true,
     "prompts": [
       "Live Tier-1 Lossless Audit (read-only, zero order actions): Inspect tier0_finos_live_tier1 and tier0_finos_live_positions. Verify unprotected_shares == 0 and Rule-612 <= 2.00% compliance.",
@@ -272,6 +272,19 @@
             "y": 44,
             "w": 40,
             "h": 16
+          }
+        ]
+      },
+      "all-market-movers": {
+        "id": "all-market-movers",
+        "name": "All-Market Movers",
+        "layout": [
+          {
+            "i": "tier0_finos_all_market_5pillar_movers",
+            "x": 0,
+            "y": 0,
+            "w": 40,
+            "h": 18
           }
         ]
       }

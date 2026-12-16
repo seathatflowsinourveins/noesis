@@ -7369,6 +7369,7 @@ def test_scanner_full_market_sweep_captures_early_stage_and_smallcap_movers_with
         px: float, prev_c: float, dvol: float, pvol: float, dopen: float, dvwap: float
     ) -> SimpleNamespace:
         return SimpleNamespace(
+            latest_quote=SimpleNamespace(bid_price=px - 0.01, ask_price=px + 0.01),
             latest_trade=SimpleNamespace(price=px),
             daily_bar=SimpleNamespace(open=dopen, close=px, volume=dvol, vwap=dvwap),
             previous_daily_bar=SimpleNamespace(close=prev_c, volume=pvol),

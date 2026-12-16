@@ -782,12 +782,59 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "gridData": {"w": 20, "h": 12},
     },
     "tier0_catalyst_grafana_iframe": {
-        "name": "Grafana Catalyst Intelligence Observability (:3001)",
+        "name": "Grafana Catalyst Intelligence Observability (:13001)",
         "description": "Native Grafana 13 dashboard tracking catalyst feeds and leverage caps.",
         "category": "Tier-0 Catalyst Intelligence",
         "type": "iframe",
-        "endpoint": "http://127.0.0.1:3001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence?kiosk",
+        "endpoint": "http://127.0.0.1:13001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence",
         "gridData": {"w": 40, "h": 16},
+        "params": [
+            {
+                "paramName": "kiosk",
+                "value": "1",
+                "type": "text",
+                "show": False,
+            }
+        ],
+    },
+    # Desk 977/e34120-e34121 remove rotation widgets, routes and linked filters.
+    # 977/e34126 retains the read-only symbol table on Tab 6.
+    "tier0_finos_all_market_5pillar_movers": {
+        "name": "All-Market Movers by Daily Change (%)",
+        "description": (
+            "Observed symbols by daily change (%), highest first. Display only. "
+            "Sweep gaps use observed snapshots. Table gaps use the observed symbol pool "
+            "and can overlap. Blank means unobserved."
+        ),
+        "category": "Tier-0 All-Market",
+        "type": "aggrid-table",
+        "endpoint": "tier0/finos-all-market-5pillar",
+        "refetchInterval": 15000,
+        "gridData": {"w": 40, "h": 18},
+        "params": [
+            {
+                "paramName": "exclude_etf",
+                "value": "false",
+                "label": "Exclude ETFs",
+                "type": "text",
+                "options": [
+                    {"label": "Include ETFs", "value": "false"},
+                    {"label": "Exclude ETFs", "value": "true"},
+                ],
+            },
+            {
+                "paramName": "min_price",
+                "value": "0",
+                "label": "Min Price ($)",
+                "type": "number",
+            },
+            {
+                "paramName": "limit",
+                "value": "250",
+                "label": "Max Rows (0 = All)",
+                "type": "number",
+            },
+        ],
     },
 }
 
@@ -8925,6 +8972,128 @@ def get_catalyst_research_insights() -> list[dict[str, Any]]:
 def get_catalyst_schedule_full() -> dict[str, Any]:
     """Full declarative tier0.finos-catalyst-schedule.v1 payload."""
     return _sanitize_tier1_obj(_load_finos_catalyst_schedule())
+
+
+# Desk 977/e34122 and e34123. Project measurements explicitly, before ordering or slicing.
+_SYMBOL_MEASUREMENTS = (
+    "symbol",
+    "exchange",
+    "last_price",
+    "daily_chg_pct",
+    "intraday_from_open_pct",
+    "tod_rvol",
+    "dollar_vol",
+    "spread_bps",
+    "vol_buildup_ratio",
+    "hidden_volume_ratio",
+    "darkpool_trf_ratio",
+    "natr_pct",
+    "vwap_dist_pct",
+    "avwap_dist_pct",
+    "mtf_aligned_intervals",
+    "wick_rejection_ratio",
+    "disarm_count",
+    "sigma_breakout",
+)
+
+
+def _load_finos_all_market_5pillar_snapshot() -> dict[str, Any]:
+    from tier0_sota.live.all_market_sector_ranker import (
+        load_live_all_market_5pillar_snapshot,
+    )
+
+    return load_live_all_market_5pillar_snapshot(
+        MANIFEST_DIR.parent,
+        manifest_dir=MANIFEST_DIR,
+    )
+
+
+@app.get("/tier0/finos-all-market-5pillar")
+def get_finos_all_market_5pillar(
+    exclude_etf: bool = False,
+    min_price: float = 0.0,
+    limit: int = 250,
+) -> list[dict[str, Any]]:
+    """Observed symbols by daily change (%), descending. Display only."""
+    import polars as pl
+
+    snap = _load_finos_all_market_5pillar_snapshot()
+    # 977/e34124-e34126. Null means unobserved. A status row keeps missing data
+    # distinguishable from an observed empty sweep, even on the table widget.
+    status = {
+        key: snap[key]
+        for key in ("source_path", "as_of_utc", "parquet_age_seconds", "feed_source", "session")
+    }
+    status.update(
+        scan_generated_at_utc=snap["as_of_utc"],
+        price_observed_at_utc=None,
+        price_age_seconds=None,
+        observed_symbol_count=snap.get("observed_symbol_count"),
+        universe_scanned=snap.get("universe_scanned"),
+        observed_snapshot_count=snap.get("observed_snapshot_count"),
+        order_eligible=False,
+        below_sweep_floor_count=snap.get("below_sweep_floor_count"),
+        sweep_floor_usd=snap.get("sweep_floor_usd"),
+        missing_snapshot_count=snap.get("missing_snapshot_count"),
+        below_floor_count=None,
+        not_stock_count=None,
+        type_unknown_count=None,
+        stale_count=snap.get("stale_count"),
+        unavailable_price_count=snap.get("unavailable_price_count"),
+        stale_trade_count=snap.get("stale_trade_count"),
+        stale_quote_count=snap.get("stale_quote_count"),
+        halted_count=snap.get("halted_count"),
+        missing_prior_close_count=None,
+        capped_count=None,
+    )
+    if snap["total_symbols_ranked"] is None:
+        return [status]
+    df = snap["ranked_df"]
+    # Mask before filtering, ordering or limiting. No stale value may decide
+    # whether a symbol passes a price filter or appears above another symbol.
+    clocks = snap["price_status"]
+    measured = [
+        {**snap["measurements"][s], "last_price": price} if clocks[s] == "CURRENT" else {}
+        for s, price in df.select("symbol", "last_price").iter_rows()
+    ]
+    fields = [key for key in _SYMBOL_MEASUREMENTS if key not in {"symbol", "exchange"}]
+    df = df.select("symbol", "exchange", "is_etf", "as_of_utc").hstack(
+        pl.DataFrame(measured, schema=df.select(fields).schema)
+    )
+    floor = max(0.0, min_price) if math.isfinite(min_price) else 0.0
+    # Counts cover the observed pool and can overlap. Absence of an ETF tag
+    # does not establish stock type. Unobserved reasons stay unknown.
+    status.update(
+        below_floor_count=df.filter(pl.col("last_price") < floor).height,
+        not_stock_count=df.filter(pl.col("is_etf")).height,
+        type_unknown_count=df.filter(~pl.col("is_etf")).height,
+    )
+    if exclude_etf:
+        df = df.filter(~pl.col("is_etf"))
+    if floor:
+        df = df.filter(pl.col("last_price") >= floor)
+    status["capped_count"] = max(0, df.height - limit) if limit > 0 else 0
+    df = df.select(*_SYMBOL_MEASUREMENTS, "as_of_utc").sort(
+        ["daily_chg_pct", "symbol"], descending=[True, False], nulls_last=True
+    )
+    if limit > 0:
+        df = df.head(limit)
+    rows = []
+    for row in df.to_dicts():
+        sym = row["symbol"]
+        if row["daily_chg_pct"] is not None:
+            row["daily_chg_pct"] = round(row["daily_chg_pct"], 2)
+        rows.append(
+            {
+                **status,
+                **row,
+                "as_of_utc": row["as_of_utc"] or None,
+                "source_path": status["source_path"] if clocks[sym] == "CURRENT" else clocks[sym],
+                "price_observed_at_utc": snap["price_observed_at_utc"][sym],
+                "price_age_seconds": snap["price_age_seconds"][sym],
+            }
+        )
+    return rows or [status]
 
 
 # --- Item 631: Read-Only 5-TF Terminal Data Plane (/api/terminal/* & /ws/terminal) ---

@@ -1685,7 +1685,7 @@
         "repos": [
           {
             "repo": "grafana/grafana",
-            "version": "13.3.2",
+            "version": "13.3.3",
             "spdx": "AGPL-3.0-only",
             "deployment_policy": "Unmodified loopback-only on 127.0.0.1:3001 (never imported into src/, never network-exposed)",
             "license_evidence": "https://github.com/grafana/grafana/blob/2036e2ec87f4da921aeca540eb0d74df1b37f81e/LICENSE",
@@ -2319,7 +2319,7 @@
     "coverage_metrics": {
       "layers_saturated": "16/16 (L0-L15)",
       "compounding_lanes_saturated": "4/4 (sim-backtest, paper, half-auto-tv, live)",
-      "accepted_adrs_verified_2026_11_28": "43/43 (100%)",
+      "accepted_adrs_verified_2026_11_28": "45/45 (100%)",
       "all_31_adrs_7col_evidence_saturated_2026_11_29": "47/47 (100%: 43 accepted + 4 superseded)",
       "frontier_candidates_spdx_backfilled": "36 backfilled + duckdb/ducklake + 8 verified AGY/plugin OSI entries -> 84/84 (0 missing; stablyai/orca-workflow-skills deferred with NOASSERTION until first-party OSI license)",
       "spdx_license_firewall_preserved_exact_7": true,
@@ -2386,7 +2386,7 @@
     },
     "active_loopback_docker_agpl_carveout": {
       "repo": "grafana/grafana",
-      "pinned_image_tag": "13.3.2",
+      "pinned_image_tag": "13.3.3",
       "spdx": "AGPL-3.0-only",
       "layer": "L6",
       "isolation": "Unmodified loopback-only (127.0.0.1:3001) Docker container outside src/ Python import graph; companion to L14 watched grafana/{loki,tempo,pyroscope}"

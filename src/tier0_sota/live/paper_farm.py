@@ -3338,7 +3338,7 @@ def evaluate_mtf_decisive_entry(
         setup_mode = f"EARLY_RUNNER_SCOUT_{eff_side_out}"
         admitted = True
         quality_tier = _QUALITY_TIER_3
-    elif upstream_disarmed or countertrend_blocked or total_score < Decimal("65"):
+    elif upstream_disarmed or disarm_reasons or total_score < Decimal("65"):
         conf_tier = "DISARMED_FALSE_ALARM"
         setup_mode = "DISARMED_FALSE_ALARM"
         admitted = False

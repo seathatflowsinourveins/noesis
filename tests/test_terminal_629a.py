@@ -61,7 +61,7 @@ from tier0_sota.terminal.radar import build_radar_benchmark_fixture
 from tier0_sota.terminal.router import create_terminal_app
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_APPS_JSON_SHA256 = "dbc06c53fd2cf86db68874afea21fd30def9b00038de212e406e5d992971fb2d"
+EXPECTED_APPS_JSON_SHA256 = "fa05ce6149f5090a0699a90e0f1dddfdbfa91e1e5b0f7ff5790a156c698f490e"
 
 
 def _load_mcp_module() -> Any:
@@ -636,10 +636,16 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
         "/tier0/finos-live-after-alert-rank",
         "/tier0/629b-paper-order/staged",
     }
+    expected_wave21_gets = {
+        "/tier0/finos-all-market-5pillar",
+    }
     assert len(expected_original_34) == 34
     assert len(expected_terminal_5) == 5
-    assert get_paths == expected_original_34 | expected_wave2_gets | expected_terminal_5
-    assert len(openbb_paths) == 43
+    assert (
+        get_paths
+        == expected_original_34 | expected_wave2_gets | expected_wave21_gets | expected_terminal_5
+    )
+    assert len(openbb_paths) == 44
     assert "/terminal" not in openbb_paths
     assert "/terminal/static/{asset_path}" not in openbb_paths
 
@@ -649,9 +655,9 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
 
     widgets = client.get("/widgets.json").json()
     apps = client.get("/apps.json").json()
-    assert len(widgets) == 31
+    assert len(widgets) == 32
     assert len(apps) == 1
-    assert len(apps[0]["tabs"]) == 5
+    assert len(apps[0]["tabs"]) == 6
     apps_sha = hashlib.sha256(
         (REPO_ROOT / "src" / "tier0_sota" / "openbb_backend" / "apps.json").read_bytes()
     ).hexdigest()
