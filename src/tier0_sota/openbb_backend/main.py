@@ -8705,7 +8705,6 @@ def finos_629b_preview_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
         "broker_calls": 0,
         "paper_only": True,
         "live_execution_enabled": False,
-        "confirm_phrase_required": _FINOS_629B_CONFIRM_PHRASE,
         "previewed_at_utc": now.isoformat(),
         "expires_at_utc": expires.isoformat(),
         "consumed": False,
@@ -8723,6 +8722,36 @@ def finos_629b_preview_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
     resp_doc = dict(preview_doc)
     resp_doc.pop("consumed", None)
     return resp_doc
+
+
+def _629b_paper_submit_enabled() -> bool:
+    """ADR-0038 lines 214–216 and 229. Read operator receipt references on each submit."""
+    from tier0_sota.live.stage_manifest import is_valid_sha256_hex
+
+    path = MANIFEST_DIR / "finos_629b_paper_enablement.json"
+    required = {
+        "review_623",
+        "five_fill_match_627",
+        "source_read_627",
+        "clearance_411",
+        "finos_629b_e2e",
+    }
+    try:
+        if not path.is_file(follow_symlinks=False):
+            return False
+    except OSError:
+        return False
+    doc, error = _read_evidence(path)
+    receipts = doc.get("receipt_sha256")
+    return (
+        error is None
+        and doc.keys() == {"schema_version", "enabled", "receipt_sha256"}
+        and doc["schema_version"] == "tier0.finos-629b-paper-enablement.v1"
+        and doc["enabled"] is True
+        and isinstance(receipts, dict)
+        and receipts.keys() == required
+        and all(is_valid_sha256_hex(value) for value in receipts.values())
+    )
 
 
 @app.post("/tier0/629b-paper-order/submit")
@@ -8753,7 +8782,7 @@ def finos_629b_submit_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
     if phrase != _FINOS_629B_CONFIRM_PHRASE:
         raise HTTPException(
             status_code=400,
-            detail=f"Human confirmation phrase must equal {_FINOS_629B_CONFIRM_PHRASE!r}",
+            detail="Type the confirmation phrase shown on the paper order form",
         )
 
     preset, _source_file = _find_staged_629b_preset(alert_id)
@@ -8816,8 +8845,11 @@ def finos_629b_submit_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
         _FINOS_629B_CONSUMED_EXPIRY[tok_digest] = rec_expiry
         _prune_629b_preview_cache_locked(now)
 
+    if not dry_run and not _629b_paper_submit_enabled():
+        raise HTTPException(status_code=403, detail="PAPER_629B_NOT_ENABLED")
+
     try:
-        receipt = submit_confirmed_tv_preset_paper(
+        submit_confirmed_tv_preset_paper(
             MANIFEST_DIR,
             alert_id=alert_id,
             qty=qty,
@@ -8830,6 +8862,7 @@ def finos_629b_submit_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
     except (ValueError, FileNotFoundError) as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    status = "DRY_RUN_VERIFIED" if dry_run else "SUBMITTED_PAPER"
     out = {
         "schema_version": "tier0.finos-629b-paper-submit.v1",
         "alert_id": alert_id,
@@ -8838,8 +8871,8 @@ def finos_629b_submit_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
         "dry_run": dry_run,
         "paper_only": True,
         "live_execution_enabled": False,
-        "status": "DRY_RUN_VERIFIED" if dry_run else "SUBMITTED_PAPER",
-        "receipt": receipt,
+        "status": status,
+        "receipt": {"status": status, "preset_sha256": current_preset_sha},
         "submitted_at_utc": datetime.now(UTC).isoformat(),
         "message": (
             f"629B paper preset {'dry-run verified' if dry_run else 'submitted'} "
