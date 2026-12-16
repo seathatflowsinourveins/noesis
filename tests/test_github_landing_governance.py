@@ -4830,6 +4830,25 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
+            "env -u INSPECT_LOG_DIR TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 "
+            "OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
+            "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
+            "$HOME/noesis/.venv/bin/pytest -p no:xdist -p no:cacheprovider "
+            "--basetemp=$HOME/.cache/pytest-tmp/b36-delta3 -q --tb=short "
+            "--junitxml=$PRIVATE_TMP/delta.xml tests/test_item1184_scan_generation.py && "
+            "env -u INSPECT_LOG_DIR TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 "
+            "OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
+            "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
+            "$HOME/noesis/.venv/bin/pytest -p no:xdist -p no:cacheprovider "
+            "--basetemp=$HOME/.cache/pytest-tmp/b36r1-delta -q --tb=short "
+            "--junitxml=$PRIVATE_TMP/round1/delta.xml "
+            "tests/test_item1184_scan_generation.py::test_reverse_leg_merit "
+            "tests/test_item1184_scan_generation.py::test_ibkr_reverse_ledger "
+            "tests/test_item1184_scan_generation.py::test_restore_legacy_add "
+            "tests/test_item1184_scan_generation.py::test_restore_existing_generation "
+            "tests/test_item1184_scan_generation.py::test_stale_before_broker "
+            "tests/test_item1184_scan_generation.py::test_reverse_crosses_boundary"
+            " && "
             'export PYTHONDONTWRITEBYTECODE=1 TMPDIR="$HOME/.cache/pytest-tmp" '
             "OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 "
             "NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 "
@@ -4853,6 +4872,39 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "base_pairs_sha256": "405f4c173605e1de6b65df4c6aef46a6e4a1eea9714a43ac08a357e040e91fe4",
         "unchanged_pair_count": 9984,
         "added_node_ids": [
+            "tests/test_item1184_scan_generation.py::test_adopted_long_add[False-False]",
+            "tests/test_item1184_scan_generation.py::test_adopted_long_add[False-True]",
+            "tests/test_item1184_scan_generation.py::test_adopted_long_add[True-False]",
+            "tests/test_item1184_scan_generation.py::test_adopted_long_add[True-True]",
+            "tests/test_item1184_scan_generation.py::test_ibkr_reverse_ledger[False]",
+            "tests/test_item1184_scan_generation.py::test_ibkr_reverse_ledger[True]",
+            "tests/test_item1184_scan_generation.py::test_ledger_rebuild_preserves_current_derived_signal",
+            "tests/test_item1184_scan_generation.py::test_rebuild_and_expiry_between_refreshes",
+            "tests/test_item1184_scan_generation.py::test_restore_existing_generation[30]",
+            "tests/test_item1184_scan_generation.py::test_restore_existing_generation[None]",
+            "tests/test_item1184_scan_generation.py::test_restore_legacy_add[False]",
+            "tests/test_item1184_scan_generation.py::test_restore_legacy_add[True]",
+            "tests/test_item1184_scan_generation.py::test_reverse_crosses_boundary",
+            "tests/test_item1184_scan_generation.py::test_reverse_leg_merit[False-False]",
+            "tests/test_item1184_scan_generation.py::test_reverse_leg_merit[False-True]",
+            "tests/test_item1184_scan_generation.py::test_reverse_leg_merit[True-False]",
+            "tests/test_item1184_scan_generation.py::test_reverse_leg_merit[True-True]",
+            "tests/test_item1184_scan_generation.py::test_reverse_scan[False-3600-True]",
+            "tests/test_item1184_scan_generation.py::test_reverse_scan[False-45-True]",
+            "tests/test_item1184_scan_generation.py::test_reverse_scan[False-None-False]",
+            "tests/test_item1184_scan_generation.py::test_reverse_scan[True--1-True]",
+            "tests/test_item1184_scan_generation.py::test_reverse_scan[True-3600-False]",
+            "tests/test_item1184_scan_generation.py::test_reverse_scan[True-3600-True]",
+            "tests/test_item1184_scan_generation.py::test_reverse_scan[True-45-False]",
+            "tests/test_item1184_scan_generation.py::test_reverse_scan[True-45-True]",
+            "tests/test_item1184_scan_generation.py::test_reverse_scan[True-90-True]",
+            "tests/test_item1184_scan_generation.py::test_reverse_scan[True-None-False]",
+            "tests/test_item1184_scan_generation.py::test_reverse_scan[True-bad-True]",
+            "tests/test_item1184_scan_generation.py::test_stale_before_broker",
+            "tests/test_item1184_scan_generation.py::test_supervisor_generation[gone]",
+            "tests/test_item1184_scan_generation.py::test_supervisor_generation[present]",
+            "tests/test_item1184_scan_generation.py::test_supervisor_generation[sparse]",
+            "tests/test_item1184_scan_generation.py::test_supervisor_generation[stopped]",
             "tests/test_workstation_guard.py::test_b26_lane_publication[change0-lane_inventory_timestamp_absent_or_invalid]",
             "tests/test_workstation_guard.py::test_b26_lane_publication[change1-lane_inventory_timestamp_absent_or_invalid]",
             "tests/test_workstation_guard.py::test_b26_lane_publication[change2-inventory_confirmation_pending]",
@@ -4864,12 +4916,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "dd93d18f69fcc011d8c6bd8d8063d2111e7919c36bbd6c76755c7f8485a048ee",
-        "delta_pairs_sha256": "89873d24d37a98952a1be47574b00a34ec57116af5139e8bf797c08ad777de19",
+        "junit_xml_sha256": "e55598d2f66a4c0327fd54459ca4c4b99e8ad45d9e7d2a16749febace1215564",
+        "delta_pairs_sha256": "e92516e47c23d4446f35d3b5da2dd72056e9a211e153a3cfad0980325d37477a",
     },
-    "pair_count": 9992,
-    "pairs_sha256": "2c1b5785a18430de2f38e71514b370af5ef840220e381866058f002fbba5f25f",
-    "provenance_sha256": "b9f4cc188cb3c28342da5e81c13c6788b344e0822bd45dc5f1fd3bcafb4185c7",
+    "pair_count": 10025,
+    "pairs_sha256": "de0c809c4a5aec1339bef7f107d0594b3cb7e1cbc1c2f085a311bdbfd7873297",
+    "provenance_sha256": "fa83ec8e9b06a6ec129b1e29ca20af25841d0202526400ab5613c529a6109080",
 }
 
 
