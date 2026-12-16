@@ -17,30 +17,31 @@ NOW = datetime(2026, 9, 30, 14, 30, tzinfo=UTC)
 
 
 def snapshot(at: datetime, condition: str = "R", symbol: str = "NVDA") -> Snapshot:
+    return Snapshot(symbol, _snapshot_payload(at, condition))
+
+
+def _snapshot_payload(at: datetime, condition: str = "R") -> dict[str, Any]:
     daily = {"n": 20, "o": 135, "h": 145, "l": 130, "c": 144, "v": 5000000, "vw": 140, "t": at}
-    return Snapshot(
-        symbol,
-        {
-            "latestQuote": {
-                "ap": 144,
-                "bp": 144,
-                "as": 1,
-                "bs": 1,
-                "ax": "Q",
-                "bx": "Q",
-                "t": at,
-                "c": [condition],
-                "z": "C",
-            },
-            "latestTrade": {"t": at, "p": 144, "s": 10, "i": 1, "x": "Q", "c": ["@"], "z": "C"},
-            "dailyBar": daily,
-            "prevDailyBar": daily | {"c": 131, "v": 1000000},
+    return {
+        "latestQuote": {
+            "ap": 144,
+            "bp": 144,
+            "as": 1,
+            "bs": 1,
+            "ax": "Q",
+            "bx": "Q",
+            "t": at,
+            "c": [condition],
+            "z": "C",
         },
-    )
+        "latestTrade": {"t": at, "p": 144, "s": 10, "i": 1, "x": "Q", "c": ["@"], "z": "C"},
+        "dailyBar": daily,
+        "prevDailyBar": daily | {"c": 131, "v": 1000000},
+    }
 
 
 def _scan_clock_evidence(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, quote: int | None, trade: int | None
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, quote: float | None, trade: float | None
 ) -> tuple[str | None, bool]:
     # Independent scanners keep the rejection watermark from conflating these cases.
     sc, now = _make_stub_scanner()
@@ -72,6 +73,12 @@ def _scan_clock_evidence(
 def test_scanner_to_paper(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     # When both ticks are invalid the book reports the quote fault first.
     for quote, trade, reason in (
+        (0.000001, 0, "FUTURE_QUOTE"),
+        (0, 0.000001, "FUTURE_TRADE"),
+        (0.000001, 0.000001, "FUTURE_QUOTE"),
+        (-10.000001, 0, "STALE_QUOTE"),
+        (0, -60.000001, "STALE_TRADE"),
+        (-10, -60, None),
         (3600, 3600, "FUTURE_QUOTE"),
         (3600, 0, "FUTURE_QUOTE"),
         (0, 3600, "FUTURE_TRADE"),
@@ -325,3 +332,149 @@ def test_all_rejected_keeps_observations(monkeypatch: pytest.MonkeyPatch, tmp_pa
     pack = build_tv_order_presets(tickets, full_market_sweep_summary=summary)
     assert pack["full_market_sweep_summary"] == summary
     assert not pack["symbol_order_cards"]
+
+
+def test_pair_order_and_replay(
+    monkeypatch: pytest.MonkeyPatch, snapshots: dict[str, Snapshot]
+) -> None:
+    from itertools import permutations, product
+    from types import SimpleNamespace
+
+    def tick(sym: str, change: int, trade: int, quote: int) -> Snapshot:
+        s = snapshot(NOW, symbol=sym)
+        assert s.latest_trade and s.latest_quote and s.previous_daily_bar
+        s.latest_trade.price = 100 + change
+        s.previous_daily_bar.close = 100
+        s.latest_trade.timestamp += timedelta(seconds=trade)
+        s.latest_quote.timestamp += timedelta(seconds=quote)
+        return s
+
+    for sign, split in product((1, -1), (False, True)):
+        symbols = ["AAAA", "BBBB", *([f"S{i}" for i in range(999)] if split else [])]
+        monkeypatch.setattr(
+            ExtremeMoverScanner,
+            "_load_nms_universe",
+            lambda *_, syms=symbols: dict.fromkeys(syms, "NASDAQ"),
+        )
+        first = ("aaaa", tick("aaaa", 4 * sign, -2, 0))
+        cross = ("AAAA", tick("AAAA", 6 * sign, 0, -2))
+        equal = ("AAAA", tick("AAAA", 6 * sign, -2, 0))
+        fresh = ("AaAa", tick("AAAA", 7 * sign, 1, 1))
+        for obs, expected in (
+            ([first, cross], None),
+            ([first, equal], None),
+            ([first, ("AAAA", tick("AAAA", 4 * sign, -2, 0))], 4),
+            ([first, fresh], 7),
+            ([cross, fresh], 7),
+            ([first, cross, fresh], 7),
+            ([first, equal, fresh], 7),
+            ([first, cross, ("AaAa", tick("AAAA", 3 * sign, -3, -3))], None),
+        ):
+            for order in permutations(obs):
+                parts = [dict(order)]
+                if split:
+                    parts = [dict(order[:1]), dict(order[1:])]
+                parts[0]["BBBB"] = tick("BBBB", 5 * sign, 0, 0)
+                client = SimpleNamespace(get_stock_snapshot=lambda _, p=parts: p.pop(0))
+                sc = ExtremeMoverScanner(
+                    data_client=client, snapshot_clock=lambda: NOW + timedelta(seconds=1)
+                )
+                full, _, summary, meta = sc._sweep_full_market_movers(
+                    NOW, "RTH", DataFeed.SIP, max_workers=1
+                )
+                signed = summary["pure_signed_pct_movers"][
+                    "top_gainers" if sign > 0 else "top_losers"
+                ]
+                assert signed[0]["symbol"] == ("AAAA" if expected == 7 else "BBBB")
+                assert all(row["order_eligible"] is False for row in signed)
+                assert len(summary["duplicate_observations"]["AAAA"]) == len(obs)
+                if expected is None:
+                    assert meta["AAAA"]["last_price"] is None
+                    assert meta["AAAA"]["quote_reject_reason"] == "DUPLICATE_CONFLICT"
+                    assert summary["quote_exception_counts"] == {"DUPLICATE_CONFLICT": 1}
+                    assert {row["symbol"] for row in full + signed} == {"BBBB"}
+                else:
+                    assert meta["AAAA"]["last_price"] == 100 + expected * sign
+                    assert meta["AAAA"]["quote_reject_reason"] is None
+                    assert {row["symbol"] for row in full} == {"AAAA", "BBBB"}
+
+
+def test_conflict_needs_two_newer_clocks(snapshots: dict[str, Snapshot]) -> None:
+    second = snapshot(NOW)
+    assert second.latest_trade
+    second.latest_trade.price = 158
+    snapshots["nvda"] = second
+    sc = scanner(snapshots, NOW + timedelta(seconds=2))
+    assert sweep(sc)[0]["quote_reject_reason"] == "DUPLICATE_CONFLICT"
+    del snapshots["nvda"]
+    # A replay and a quote-only update cannot select a price from the conflict.
+    assert sweep(sc)[0]["quote_reject_reason"] == "DUPLICATE_CONFLICT"
+    follow = snapshots["NVDA"]
+    assert follow.latest_quote and follow.latest_trade
+    follow.latest_quote.timestamp += timedelta(seconds=1)
+    assert sweep(sc)[0]["quote_reject_reason"] == "DUPLICATE_CONFLICT"
+    follow.latest_quote.timestamp += timedelta(seconds=1)
+    follow.latest_trade.timestamp += timedelta(seconds=1)
+    assert sweep(sc)[0]["quote_reject_reason"] is None
+
+
+def test_rest_precision_and_sdk_resolution(
+    monkeypatch: pytest.MonkeyPatch, snapshots: dict[str, Snapshot]
+) -> None:
+    from itertools import product
+
+    from alpaca.data.historical.stock import StockHistoricalDataClient
+
+    def wire(price: int, trade: int, quote: int) -> dict[str, Any]:
+        def stamp(offset: int) -> str:
+            sec, ns = divmod(offset, 1_000_000_000)
+            return (NOW + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%S") + f".{ns:09d}Z"
+
+        data = _snapshot_payload(NOW)
+        data["latestTrade"].update(p=price, t=stamp(trade))
+        data["latestQuote"]["t"] = stamp(quote)
+        data["prevDailyBar"]["c"] = 100
+        return data
+
+    response: dict[str, Any] = {}
+
+    def transport(**_: Any) -> dict[str, Any]:
+        return response
+
+    for raw in (True, False):
+        client = StockHistoricalDataClient("offline", "offline", raw_data=raw)
+        monkeypatch.setattr(client, "_get_marketdata", transport)
+
+        def observe(
+            receipt: datetime, client: StockHistoricalDataClient = client
+        ) -> dict[str, Any]:
+            sc = ExtremeMoverScanner(data_client=client, snapshot_clock=lambda: receipt)
+            _, _, _, meta = sc._sweep_full_market_movers(NOW, "RTH", DataFeed.SIP)
+            return meta["NVDA"]
+
+        for ns, (trade, quote) in product((-1, 0, 1, 999, 1000, 1001), ((1, 0), (0, 1), (1, 1))):
+            response = {"NVDA": wire(106, trade * ns, quote * ns)}
+            row = observe(NOW)
+            expected = "FUTURE_QUOTE" if quote else "FUTURE_TRADE"
+            assert row["quote_reject_reason"] == (expected if ns >= (1 if raw else 1000) else None)
+            if raw and ns in (1, 999, 1001):
+                key = "latest_quote_timestamp_utc" if quote else "latest_trade_timestamp_utc"
+                assert row[key].endswith(f".{ns:09d}+00:00")
+        for ns, sign, reverse in product((1, 999, 1000, 1001), (1, -1), (True, False)):
+            pair = [("nvda", wire(100 + 4 * sign, 0, 0)), ("NVDA", wire(100 + 6 * sign, ns, ns))]
+            response = dict(reversed(pair) if reverse else pair)
+            row = observe(NOW + timedelta(microseconds=2))
+            if raw or ns >= 1000:
+                assert row["last_price"] == 100 + 6 * sign and row["quote_reject_reason"] is None
+            else:
+                assert (
+                    row["last_price"] is None and row["quote_reject_reason"] == "DUPLICATE_CONFLICT"
+                )
+        response = {"NVDA": wire(106, -60_000_000_000, -10_000_000_000)}
+        assert observe(NOW)["quote_reject_reason"] is None
+        for trade, quote, reason in (
+            (-60_000_000_001, 0, "STALE_TRADE"),
+            (0, -10_000_000_001, "STALE_QUOTE"),
+        ):
+            response = {"NVDA": wire(106, trade, quote)}
+            assert observe(NOW)["quote_reject_reason"] == reason

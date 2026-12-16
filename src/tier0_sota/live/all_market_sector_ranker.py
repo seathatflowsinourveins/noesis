@@ -2124,6 +2124,7 @@ def _identity(raw: tuple[bytes, bytes], doc: dict[str, Any]) -> dict[str, Any]:
         or not universe
         or qualifying is None
         or not len(doc["full_market_top_movers"]) <= qualifying <= universe
+        or not rc.is_valid_sha256_hex(sweep["membership_sha256"])
         or not observed
         or observed > universe
         or admitted is None
@@ -2131,7 +2132,7 @@ def _identity(raw: tuple[bytes, bytes], doc: dict[str, Any]) -> dict[str, Any]:
         or candidates is None
         or candidates < admitted
         or (not candidates and (observed != universe or ranking["disarmed_symbols"]))
-        or candidates > ranking["universe_scanned"]
+        or ranking["universe_scanned"] != max(universe, candidates)
         or rc._nonneg_int(ranking["summary"]["disarmed_count"]) != len(ranking["disarmed_symbols"])
         or rc._nonneg_int(doc["ranked_count"]) != len(doc["entries"])
         or rc._nonneg_int(ranking["summary"]["top_ranked_count"]) != len(ranking["top_candidates"])
@@ -2404,6 +2405,12 @@ def write_all_market_5pillar_parquets(
         or combined_symbols != combined
         or (combined & snapshots.keys()) - admitted_symbols
         or len(candidates) != identity["candidate_count"]
+        or (
+            not candidates
+            and not rc.evaluate_clock_freshness(
+                identity["scan_clock_evidence"], rc.capture_observer_clock_evidence()
+            )["available"]
+        )
         or any(r["symbol"] not in candidates for r in rows)
         or any(r["symbol"] not in admitted_symbols for r in qualifying)
         or any(
@@ -2431,7 +2438,8 @@ def write_all_market_5pillar_parquets(
     # 977/e34125. The full sweep observes prices even for symbols outside all
     # published pools. Missing snapshots do not identify a halt or a missing close.
     identity["below_sweep_floor"] = sum(
-        row["last_price"] < identity["sweep_floor_usd"] for row in snapshots.values()
+        row["last_price"] is not None and row["last_price"] < identity["sweep_floor_usd"]
+        for row in snapshots.values()
     )
     # #423. Pair the sweep, entries and both ranking sources with one verified scan.
     ranked = compute_all_market_5pillar_polars(

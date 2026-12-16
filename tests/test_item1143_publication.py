@@ -440,6 +440,7 @@ def test_full_pre_slice_publication(directory, monkeypatch):
     commit = ranker._commit
 
     def unavailable_price_times(*args, **kwargs):
+        assert stamps["QUAL03"] is not None
         kwargs["price_times"].update(QUAL01=None, QUAL03=stamps["QUAL03"].isoformat(), QUAL05=None)
         return commit(*args, **kwargs)
 
@@ -657,4 +658,224 @@ def test_cli_parity_and_failed_commit(directory, monkeypatch, capsys):
             directory.parent, now_utc=NOW + timedelta(seconds=6)
         )["source_path"]
         == "UNAVAILABLE"
+    )
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "valid",
+        "one",
+        "mixed",
+        "rejected",
+        "partial",
+        "missing",
+        "conflict",
+        "wrong_set",
+        "wrong_scan",
+        "wrong_raw",
+        "wrong_combined",
+        "unverified",
+        "halt",
+        "resume",
+    ],
+)
+def test_scanner_admission_receipt(directory, monkeypatch, capsys, case):
+    from tests.test_master1150 import snapshot
+
+    from tier0_sota.live.paper_farm import _paper_scanner_rows
+
+    scan = _offline_scanner(directory, NOW)
+    universe = ("CBRS", "SPY", "QQQ", "SOXX", "RSP", "VIXY")
+    monkeypatch.setattr(
+        scanner.ExtremeMoverScanner,
+        "_load_nms_universe",
+        lambda *_: dict.fromkeys(universe, "NASDAQ"),
+    )
+    bad = {
+        "valid": 0,
+        "one": 1,
+        "rejected": 6,
+        "partial": 6,
+        "missing": 6,
+        "conflict": 0,
+        "unverified": 6,
+        "halt": 0,
+        "resume": 0,
+    }.get(case, 3)
+    if case in {"halt", "resume"}:
+        for symbol in universe:
+            halt = case == "halt" and symbol == "CBRS"
+            scan.observe_trading_status(
+                scanner.TradingStatus(
+                    symbol,
+                    {
+                        "sc": "H" if halt else "T",
+                        "sm": "event",
+                        "rc": "T1" if halt else "",
+                        "rm": "",
+                        "z": "C",
+                        "t": NOW - timedelta(seconds=1),
+                    },
+                ),
+                received=NOW,
+            )
+    if case == "unverified":
+        monkeypatch.setattr(ranker.rc, "capture_observer_clock_evidence", lambda: {})
+    source = {s: snapshot(NOW, "L" if i < bad else "R", s) for i, s in enumerate(universe)}
+    if case == "partial":
+        source.pop("VIXY")
+    if case == "missing":
+        source.clear()
+    if case == "conflict":
+        other = snapshot(NOW, symbol="cbrs")
+        assert other.latest_trade
+        other.latest_trade.price = 152
+        source["cbrs"] = other
+    if case == "mixed":
+        for key, field in (("CBRS", "latest_trade"), ("SPY", "latest_quote")):
+            source[key] = snapshot(NOW, symbol=key)
+            getattr(source[key], field).timestamp -= timedelta(seconds=61)
+    monkeypatch.setattr(
+        scan.data_client,
+        "get_stock_snapshot",
+        lambda req: {k: v for k, v in source.items() if k.upper() in req.symbol_or_symbols},
+    )
+    writer = ranker.write_all_market_5pillar_parquets
+    seen = []
+    refused = []
+
+    def capture(*args, **kwargs):
+        raw = kwargs["snapshots"]
+        admitted = kwargs["admitted_symbols"]
+        seen.append(admitted)
+        assert set(raw) == {k.upper() for k in source}
+        assert admitted == {s for s in raw if not raw[s]["quote_reject_reason"]}
+        assert set(kwargs["previous_closes"]) >= set(raw)
+        if case == "wrong_combined":
+            kwargs["combined_symbols"] = (kwargs["combined_symbols"] - {"SOXX"}) | {"CBRS"}
+        if case == "wrong_set":
+            kwargs["admitted_symbols"] = (admitted - {"SOXX"}) | {"CBRS"}
+        if case == "wrong_scan":
+            raw["CBRS"]["scan_id"] = "foreign"
+        if case == "wrong_raw":
+            raw["OTHER"] = dict(raw.pop("CBRS"), symbol="OTHER")
+        try:
+            return writer(*args, **kwargs)
+        except ValueError as exc:
+            refused.append(str(exc))
+            raise
+
+    monkeypatch.setattr(ranker, "write_all_market_5pillar_parquets", capture)
+    doc = scan.scan(now_utc=NOW, output_path=directory / MOVERS)
+    summary = doc["full_market_sweep_summary"]
+    admitted = set(universe[bad:]) - ({"CBRS"} if case in {"conflict", "halt"} else set())
+    assert seen == ([] if case == "missing" else [admitted])
+    assert summary["universe_scanned"] == 6
+    assert (
+        summary["qualifying_movers_count"]
+        == doc["grand_market_ranking"]["summary"]["total_candidates"]
+        == len(admitted)
+    )
+    assert set(_paper_scanner_rows(doc, {})) == admitted
+    if case == "conflict":
+        assert summary["quote_exception_counts"] == {"DUPLICATE_CONFLICT": 1}
+        assert len(summary["duplicate_observations"]["CBRS"]) == 2
+        assert all(r["symbol"] != "CBRS" for r in summary["pure_signed_pct_movers"]["top_gainers"])
+    if case == "rejected":
+        assert summary["quote_exception_counts"] == {"CLOSED_QUOTE": 6}
+        assert len(summary["pure_signed_pct_movers"]["top_gainers"]) == 6
+    ok = case not in {
+        "missing",
+        "partial",
+        "wrong_set",
+        "wrong_scan",
+        "wrong_raw",
+        "wrong_combined",
+        "unverified",
+    }
+    if case == "partial":
+        assert refused == ["Invalid source feed or counts"]
+    elif not ok and case != "missing":
+        assert refused == ["Incomplete or mixed scan"]
+    else:
+        assert not refused
+    live = ranker.load_live_all_market_5pillar_snapshot(directory.parent)
+    rows = TestClient(backend.app).get(GET, params={"limit": 0}).json()
+    if ok:
+        assert live["source_path"] == ("PARQUET_LIVE" if admitted else "PARQUET_LIVE_EMPTY")
+        assert set(live["ranked_df"]["symbol"]) == admitted
+        assert rows[0]["observed_snapshot_count"] == 6
+        assert rows[0]["halted_count"] == {"halt": 1, "resume": 0}.get(case)
+        for key in ("stale_quote_count", "stale_trade_count"):
+            assert rows[0][key] == {"valid": 0, "mixed": 1, "halt": 0, "resume": 0}.get(case)
+        assert {r["symbol"] for r in rows if "symbol" in r} == admitted
+        for sym in admitted:
+            assert live["price_observed_at_utc"][sym] == NOW.isoformat()
+        receipt = json.loads((directory / ranker._RECEIPT).read_bytes())
+        assert receipt["admitted_snapshots"] == len(admitted)
+        assert receipt["membership_sha256"] == summary["membership_sha256"]
+    else:
+        assert live["source_path"] == rows[0]["source_path"] == "UNAVAILABLE"
+        assert not any((directory / f).exists() for f in (RANKED, BOARD, ranker._RECEIPT))
+    for extra in ([], ["--engine", "duckdb", "--verify-parity"]):
+        capsys.readouterr()
+        assert ranker.main(["--data-root", str(directory.parent), "--write-parquets", *extra]) == (
+            0 if ok else 1
+        )
+        assert json.loads(capsys.readouterr().out)["parity_ok"] is (
+            True if ok and admitted and extra else None
+        )
+
+
+def test_preserve_both_schema_generations(directory, monkeypatch, capsys):
+    _scan(directory)
+    ranked, board = (directory / RANKED, directory / BOARD)
+    current = pl.read_parquet(ranked)
+    prior = current.drop("as_of_utc", "scenario_cohort", "avwap_provenance")
+    assert current.height == prior.height > 0
+    original = ranked.read_bytes()
+    movers = directory / MOVERS
+    paired = movers.read_bytes()
+
+    def evidence():
+        return [
+            (pl.read_parquet(p).shape, hashlib.sha256(p.read_bytes()).hexdigest())
+            for p in (ranked, board)
+        ]
+
+    for width in (51, 54):
+        if width == 51:
+            prior.write_parquet(ranked)
+        else:
+            ranked.write_bytes(original)
+        before = evidence()
+        assert before[0][0][1] == width
+        for mode in ("absent", "stale", "mismatch"):
+            movers.write_bytes(paired)
+            with monkeypatch.context() as mp:
+                if mode == "absent":
+                    movers.unlink()
+                if mode == "stale":
+                    mp.setattr(
+                        ranker.datetime,
+                        "now",
+                        classmethod(lambda cls, tz=None: NOW + timedelta(seconds=905)),
+                    )
+                if mode == "mismatch":
+                    movers.write_bytes(paired + b" ")
+                for extra in ([], ["--engine", "duckdb", "--verify-parity"]):
+                    capsys.readouterr()
+                    assert (
+                        ranker.main(
+                            ["--data-root", str(directory.parent), "--write-parquets", *extra]
+                        )
+                        == 1
+                    )
+                    assert json.loads(capsys.readouterr().out)["written"] is None
+                    assert evidence() == before
+    movers.write_bytes(paired)
+    assert (
+        ranker.load_live_all_market_5pillar_snapshot(directory.parent)["source_path"]
+        == "PARQUET_LIVE"
     )

@@ -4949,6 +4949,78 @@ def _snapshot_time(raw: Any) -> datetime | None:
     return _parse_utc_iso_opt(raw)
 
 
+@dataclass(frozen=True, order=True, slots=True)
+class _Tick:
+    """An aware source instant, retaining only precision present on the wire."""
+
+    instant: datetime
+    submicro_ns: int = 0
+
+    @classmethod
+    def parse(cls, raw: Any, *, strict: bool) -> _Tick | None:
+        stamp = _parse_utc_iso_opt(raw) if strict else _snapshot_time(raw)
+        if stamp is None:
+            return None
+        if strict and isinstance(raw, str):
+            match = re.fullmatch(
+                r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.(\d{1,9}))?(?:Z|[+-]\d\d:\d\d)",
+                raw.strip(),
+            )
+            if not match:
+                return None
+            return cls(stamp, int((match[1] or "").ljust(9, "0")[6:]))
+        return cls(stamp)
+
+    def isoformat(self) -> str:
+        if self.submicro_ns:
+            return self.instant.isoformat(timespec="microseconds").replace(
+                "+00:00", f"{self.submicro_ns:03}+00:00"
+            )
+        return self.instant.isoformat()
+
+
+def _raw_snapshot_fields(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """Use Alpaca's REST aliases without coercing raw source clocks to datetime."""
+    from alpaca.data.mappings import BAR_MAPPING, QUOTE_MAPPING, SNAPSHOT_MAPPING, TRADE_MAPPING
+
+    fields = {}
+    for key, value in snapshot.items():
+        name = SNAPSHOT_MAPPING.get(key, key)
+        if isinstance(value, dict):
+            mapping = {"latest_trade": TRADE_MAPPING, "latest_quote": QUOTE_MAPPING}.get(
+                name, BAR_MAPPING
+            )
+            value = {mapping.get(k, k): v for k, v in value.items()}
+        fields[name] = value
+    return fields
+
+
+def _duplicate_evidence(row: Mapping[str, Any], snap: Any) -> dict[str, Any]:
+    """Preserve competing source observations without picking a display price."""
+    from alpaca.data.mappings import BAR_MAPPING, QUOTE_MAPPING, TRADE_MAPPING
+
+    source = {}
+    for key, fields in (
+        ("latest_trade", TRADE_MAPPING),
+        ("latest_quote", QUOTE_MAPPING),
+        ("daily_bar", BAR_MAPPING),
+        ("previous_daily_bar", BAR_MAPPING),
+        ("minute_bar", BAR_MAPPING),
+    ):
+        record = _ga(snap, key)
+        values = {name: _ga(record, name) for name in fields.values()}
+        if key in ("latest_trade", "latest_quote"):
+            values["timestamp"] = row[f"{key}_timestamp_utc"]
+        source[key] = values
+    return {
+        "source": json.loads(json.dumps(source, default=str)),
+        **{k: v for k, v in row.items() if k.startswith("status_") or k == "halt_latched"},
+        "received_at_utc": row["received_at_utc"],
+        "daily_change_pct": row["daily_pct"],
+        "order_eligible": False,
+    }
+
+
 @dataclass
 class _TradingState:
     """Per-scanner evidence only. REST never supplies a status or a connect time."""
@@ -4957,7 +5029,8 @@ class _TradingState:
     halt: TradingStatus | None = None
     resume: TradingStatus | None = None
     gap: datetime | None = None
-    rejected_at: datetime | None = None
+    rejected_at: _Tick | None = None
+    conflict: tuple[_Tick, _Tick] | None = None
 
     @staticmethod
     def action(event: TradingStatus) -> str:
@@ -5013,8 +5086,8 @@ def _snapshot_quote_state(
     snap: Any,
     bid: float,
     ask: float,
-    quote_time: datetime | None,
-    trade_time: datetime | None,
+    quote_time: _Tick | None,
+    trade_time: _Tick | None,
     now_utc: datetime,
     *,
     strict: bool = True,
@@ -5067,7 +5140,7 @@ def _snapshot_quote_state(
     ):
         if strict and stamp is None:
             return f"UNDATED_{kind.upper()}"
-        if strict and stamp is not None and stamp > now_utc:
+        if strict and stamp is not None and stamp > _Tick(now_utc):
             return f"FUTURE_{kind.upper()}"
         if (
             _ga(snap, f"{kind}_stale")
@@ -5075,7 +5148,7 @@ def _snapshot_quote_state(
             or _ga(tick, "stale")
             or _ga(tick, "is_stale")
             or (stamp is None and _ga(tick, "timestamp") is not None)
-            or (stamp is not None and (now_utc - stamp).total_seconds() > max_age)
+            or (stamp is not None and stamp < _Tick(now_utc - timedelta(seconds=max_age)))
         ):
             return f"STALE_{kind.upper()}"
     return "LOCKED" if bid == ask else "TWO_SIDED_VALID"
@@ -5092,6 +5165,7 @@ def sweep_membership_digest(
             row["received_at_utc"],
             row["latest_trade_timestamp_utc"],
             row["latest_quote_timestamp_utc"],
+            row["price_observed_at_utc"],
             row["last_price"],
             row["prev_close"],
         )
@@ -8086,12 +8160,18 @@ class ExtremeMoverScanner:
 
         strict = self.environment != "LIVE"
         conflicts = 0
-        selected: dict[str, tuple[datetime, datetime]] = {}
+        valid: dict[str, list[tuple[_Tick, _Tick, dict[str, Any], Any]]] = {}
         for part, received in parts:
             for raw_sym, snap in part.items():
                 sym = str(raw_sym or "").strip().upper()
                 if not sym or sym not in universe:
                     continue
+                if (
+                    strict
+                    and isinstance(snap, dict)
+                    and ("latestTrade" in snap or "latestQuote" in snap)
+                ):
+                    snap = _raw_snapshot_fields(snap)
                 lt = _ga(snap, "latest_trade")
                 lq = _ga(snap, "latest_quote")
                 mb = _ga(snap, "minute_bar")
@@ -8115,9 +8195,8 @@ class ExtremeMoverScanner:
                     if mid > 0.0:
                         spread_bps = round(((ask - bid) / mid) * 10_000.0, 1)
 
-                parse_clock = _parse_utc_iso_opt if strict else _snapshot_time
-                lt_time = parse_clock(_ga(lt, "timestamp"))
-                lq_time = parse_clock(_ga(lq, "timestamp"))
+                lt_time = _Tick.parse(_ga(lt, "timestamp"), strict=strict)
+                lq_time = _Tick.parse(_ga(lq, "timestamp"), strict=strict)
                 book_state = _snapshot_quote_state(
                     snap, bid, ask, lq_time, lt_time, received if strict else now_utc, strict=strict
                 )
@@ -8137,24 +8216,12 @@ class ExtremeMoverScanner:
                     if strict:
                         watermark = (
                             max(lt_time, lq_time)
-                            if lt_time and lq_time and max(lt_time, lq_time) <= received
-                            else received
+                            if lt_time and lq_time and max(lt_time, lq_time) <= _Tick(received)
+                            else _Tick(received)
                         )
                         state.rejected_at = max(state.rejected_at or watermark, watermark)
                 if px <= 0.0 or prev_close <= 0.0:
                     continue
-                # Keep the strongest complete pair independently of response order. A
-                # rejection in any chunk is reconciled below, even if it arrived last.
-                if strict:
-                    if sym in selected and (
-                        reject
-                        or not lt_time
-                        or not lq_time
-                        or (min(lt_time, lq_time), max(lt_time, lq_time)) <= selected[sym]
-                    ):
-                        continue
-                    if not reject and lt_time and lq_time:
-                        selected[sym] = (min(lt_time, lq_time), max(lt_time, lq_time))
                 mb_time = _snapshot_time(_ga(mb, "timestamp"))
                 db_time = _snapshot_time(_ga(db, "timestamp"))
                 price_time = lt_time if price_from_trade else db_time
@@ -8264,15 +8331,70 @@ class ExtremeMoverScanner:
                     "pdb_session_date": pdb_day,
                 }
 
-        for sym, (oldest, _) in selected.items():
-            cutoff = self._trading_states[sym].rejected_at
-            if cutoff and oldest <= cutoff:
-                parsed_all[sym]["quote_reject_reason"] = "NOT_NEWER_THAN_REJECTION"
+                if strict and not reject and lt_time and lq_time:
+                    valid.setdefault(sym, []).append((lt_time, lq_time, parsed_all[sym], snap))
+
+        # Trade and quote are independent clocks. Compare the complete set so a
+        # third observation can resolve a conflict in either response order.
+        duplicates: dict[str, list[dict[str, Any]]] = {}
+        snap_meta: dict[str, dict[str, Any]] = {}
+        for sym, observations in valid.items():
+            state = self._trading_states[sym]
+            trade, quote, chosen, _ = observations[0]
+            conflict = False
+            if len(observations) > 1:
+                evidence = [_duplicate_evidence(row, snap) for _, _, row, snap in observations]
+                duplicates[sym] = sorted(evidence, key=lambda r: json.dumps(r, sort_keys=True))
+                # The possible maximum must win on both clocks,
+                # or be an exact replay, independently of case and receipt order.
+                best = max(range(len(observations)), key=lambda i: observations[i][:2])
+                trade, quote, chosen, _ = observations[best]
+                conflict = any(
+                    not (trade > t and quote > q)
+                    and evidence[i]["source"] != evidence[best]["source"]
+                    for i, (t, q, _, _) in enumerate(observations)
+                )
+                if not conflict:
+                    chosen = min(
+                        (r for t, q, r, _ in observations if (t, q) == (trade, quote)),
+                        key=lambda r: r["received_at_utc"],
+                    )
+            prior = state.conflict
+            if conflict or (prior and (trade <= prior[0] or quote <= prior[1])):
+                state.conflict = (
+                    max(max(r[0] for r in observations), prior[0] if prior else trade),
+                    max(max(r[1] for r in observations), prior[1] if prior else quote),
+                )
+                if sym not in duplicates:
+                    duplicates[sym] = [_duplicate_evidence(chosen, observations[0][3])]
+                quote_exceptions["DUPLICATE_CONFLICT"] += 1
+                del parsed_all[sym]
+                snap_meta[sym] = {
+                    "symbol": sym,
+                    "session": sess,
+                    "feed": feed.value,
+                    "as_of_utc": now_utc.isoformat(),
+                    "order_eligible": False,
+                    "quote_book_state": "UNAVAILABLE",
+                    "quote_reject_reason": "DUPLICATE_CONFLICT",
+                    "last_price": None,
+                    "prev_close": chosen["prev_close"]
+                    if all(r["prev_close"] == chosen["prev_close"] for _, _, r, _ in observations)
+                    else None,
+                    "price_observed_at_utc": None,
+                    "received_at_utc": None,
+                    "latest_trade_timestamp_utc": None,
+                    "latest_quote_timestamp_utc": None,
+                }
+                continue
+            state.conflict = None
+            parsed_all[sym] = chosen
+            if state.rejected_at and min(trade, quote) <= state.rejected_at:
+                chosen["quote_reject_reason"] = "NOT_NEWER_THAN_REJECTION"
                 quote_exceptions["NOT_NEWER_THAN_REJECTION"] += 1
 
         adv20_map = self._load_or_fetch_adv20(sorted(adv_targets), now_utc, feed)
 
-        snap_meta: dict[str, dict[str, Any]] = {}
         qualifying: list[dict[str, Any]] = []
         early_candidates: list[dict[str, Any]] = []
         split_adjusted_count = 0
@@ -8616,6 +8738,7 @@ class ExtremeMoverScanner:
             "halt_state_conflicts": conflicts,
             "quote_exception_counts": dict(quote_exceptions),
             "quote_rejected_count": quote_exceptions.total(),
+            "duplicate_observations": duplicates,
             "pure_signed_pct_movers": _signed_mover_diagnostics(parsed_all),
             "adv20_covered_count": adv20_covered_count,
             "min_price_usd": float(self.early_mover_min_price),
@@ -9044,7 +9167,7 @@ class ExtremeMoverScanner:
                 # Loss of a source is neither a new price pair nor a trading resumption.
                 for sym in tuple(raw_cands):
                     prior = self._trading_states.get(sym)
-                    if prior and (prior.halt or prior.rejected_at):
+                    if prior and (prior.halt or prior.rejected_at or prior.conflict):
                         del raw_cands[sym]
         # Inject liquid (>= min_price) whole-market movers (SHORT, flagship & large-cap)
         # into raw_cands so warrant/micro-cap sweeps never hide flagship leaders like TQQQ.
