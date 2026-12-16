@@ -4749,83 +4749,83 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49791872447,
+        "run_id": 49826084146,
         "run_attempt": 1,
-        "head_sha": "b29421598ec2624d1640dda9c05d54bf207ed300",
-        "checkout_sha": "b29421598ec2624d1640dda9c05d54bf207ed300",
-        "tree_sha": "3e21bfd6cf58db901b540f2ba034cea818e240a0",
-        "completed_at": "2026-12-16T12:16:23Z",
+        "head_sha": "9a2588fe496f6b2734756c9212e04f55021572c8",
+        "checkout_sha": "9a2588fe496f6b2734756c9212e04f55021572c8",
+        "tree_sha": "d1cec5a10b83de2f86afab7a7fb0779682f7e187",
+        "completed_at": "2026-12-16T15:10:26Z",
         "expected_shard_count": 5,
-        "pair_count": 10025,
-        "pairs_sha256": "347509139329f653e5099dbab34e59de0c56db9716f6e52b343e042f97996ab5",
+        "pair_count": 10035,
+        "pairs_sha256": "10cf87266ad93cdb051f55c721e5194ddb4c4041077892190ab06fd48e566ad3",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49826084146,
                 "shard_index": 1,
-                "job_id": 153401508949,
+                "job_id": 153521603359,
                 "job_conclusion": "success",
-                "artifact_id": 16998316587,
-                "zip_sha256": "0fa00030799cbf7d2e753c9fa23258d4edb3114eaf4266c7c68cadca39bf7e22",
-                "xml_sha256": "99b5d6b3df3a5af604c929701d8580f77b01221fb150d6d705f2d79c86c800f1",
-                "classed_node_count": 2019,
+                "artifact_id": 17014617928,
+                "zip_sha256": "e867fd9077e1087a7f6ad7a86c46c9e425d5544e0e8489080807ac7114b554b5",
+                "xml_sha256": "fb8c61a8929bc1db1971ff862d3e5f3e69f663594e44dac9a1075c6b291d772d",
+                "classed_node_count": 2004,
                 "shard_pairs_sha256": (
-                    "ac562e203903adee3ec952024b0354c4c4a408b1192efb0b09b1d0872f7de698"
+                    "597ca69d75d1828f54a36d931ec19adf812839d93032698fd7c10f1d10776879"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49826084146,
                 "shard_index": 2,
-                "job_id": 153401509066,
+                "job_id": 153521603490,
                 "job_conclusion": "success",
-                "artifact_id": 16997246892,
-                "zip_sha256": "f983cafaa21806b4f62e8fd81be08ae9d4af9dcafe648c5ac68fbddbbdb04674",
-                "xml_sha256": "da3cb89d2116b540f6b4f25abb1e403b3809a1ad4abba8a91b62b6e4244e5faa",
-                "classed_node_count": 2002,
+                "artifact_id": 17015756501,
+                "zip_sha256": "1a8ee49e35afa27f60b668a5de15f2afbf904913de388618a7faf92c68ae3786",
+                "xml_sha256": "808067aee933f00a4b685fa1c1683ec022edd95b2e88497e5a926d745145d85c",
+                "classed_node_count": 2013,
                 "shard_pairs_sha256": (
-                    "657a70fc6a6df820f9ca55de28e72d90953799011fe4a45acb39df5a3ef0f81c"
+                    "b25720726f1bb1736153f9e062e75d8b6a216c35c59ab435d6aeb62be833e8e2"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49826084146,
                 "shard_index": 3,
-                "job_id": 153401508802,
+                "job_id": 153521603538,
                 "job_conclusion": "success",
-                "artifact_id": 16996501772,
-                "zip_sha256": "5f7d1fb72411d99fb8c348dd5e308570b2f5db3d078965ad9d1a274469ec372b",
-                "xml_sha256": "d2df7b951abe2f74f9c8d8626d208283d0a1e402f4f7cf62d8c0d2b2c1d85151",
-                "classed_node_count": 2001,
+                "artifact_id": 17015541056,
+                "zip_sha256": "0369c148508e0ec601b3df14abd61823a0f62c6ddb09e78f600a2ce18abfb4e5",
+                "xml_sha256": "d2bf344f3f2b3f25e2bd2c596e5f9ff32f30ffe4c03c5f8d567caafd82baddfd",
+                "classed_node_count": 2005,
                 "shard_pairs_sha256": (
-                    "b2cf968a7d51a3b999621c9d4a65746b0526815f1b4fda995529285f7505732f"
+                    "de928412909f163e8ba28c589050645d134670130138d1df0e3d60272c76ce3b"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49826084146,
                 "shard_index": 4,
-                "job_id": 153401508936,
+                "job_id": 153521603613,
                 "job_conclusion": "success",
-                "artifact_id": 16997141470,
-                "zip_sha256": "d5b46ea45ce5cef22fd1584e0332ac32e82055c2340002875f718a5eebc7763f",
-                "xml_sha256": "d420baa74835539e5850183801368a0eb66de08fd241c25c1964e7ce5b1d3590",
-                "classed_node_count": 2001,
+                "artifact_id": 17015716113,
+                "zip_sha256": "f36793cb0ca5ccafd53bfd89c249e98601686e57a407d37ce459f5f01efb09e1",
+                "xml_sha256": "cc1dfd99bc0fe2d7b67c22bf26bb921e9b2349672c2cf083fd73fa621b75dd65",
+                "classed_node_count": 2006,
                 "shard_pairs_sha256": (
-                    "f38c37538f8901810713a1f98209f9e1addd3446449c60c839f8b10ca2d025b3"
+                    "34e676edf57dbb74293c831c81a93a3855544f047f39f1d2e1a404fbe407faf0"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49826084146,
                 "shard_index": 5,
-                "job_id": 153401508913,
+                "job_id": 153521603312,
                 "job_conclusion": "success",
-                "artifact_id": 16998330594,
-                "zip_sha256": "e278dd153c6a15f6deadc0297a9c0985f2e01cdaa868775a9abd5c9ec6f8f372",
-                "xml_sha256": "b916d664a0e1d6d7adc42a48f84a49188e2d718a59f076280d1e133f8accb396",
-                "classed_node_count": 2002,
+                "artifact_id": 17013737707,
+                "zip_sha256": "e500966844792d19a48d84cc1ecfdc5882d5715cbac23f5e8d14840e7db7c9b1",
+                "xml_sha256": "c72da63761e26a1f321fa9dbbe267d7a04b74e23c5c523e386f699c0041aaba3",
+                "classed_node_count": 2007,
                 "shard_pairs_sha256": (
-                    "0d4ec5c5379de82065a2fc918f94941463d35ccf28ec5bd450b55399a76c679f"
+                    "9fc30319b6428b3c13a4dd9d7d3db93a6197af3781e622363e9c7c07dd6a33ae"
                 ),
             },
         },
-        "provenance_sha256": "7e89714b3b52c5eba6b508ca7058eca82f7a2062f53c79f54f9f33536aa62c97",
+        "provenance_sha256": "f970260ecca76ed060b12b0483bbbfb50cc32ffef67e960414df55f7f5ef3a22",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
@@ -4836,194 +4836,68 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "_metering_edgar_rag.py"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-16T13:20:13Z",
-        "base_pair_count": 10025,
-        "base_pairs_sha256": "347509139329f653e5099dbab34e59de0c56db9716f6e52b343e042f97996ab5",
-        "unchanged_pair_count": 10024,
+        "measured_at": "2026-12-16T15:44:40Z",
+        "base_pair_count": 10035,
+        "base_pairs_sha256": "10cf87266ad93cdb051f55c721e5194ddb4c4041077892190ab06fd48e566ad3",
+        "unchanged_pair_count": 10034,
         "added_node_ids": [
-            (
-                "tests/test_item827_google_meter_and_jobs.py::test_edgar_unit_inline_code_exits_n"
-                "on_zero_on_a_stopped_or_invalid_run"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_batch_writes_discou"
-                "nted_once_with_separate_cached_rate[0-0.00562]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_batch_writes_discou"
-                "nted_once_with_separate_cached_rate[900-0.01102]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_long_context_and_wr"
-                "ite_costs"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_missing_writes_are_"
-                "bounded_without_inventing_usage[False-0.024]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_missing_writes_are_"
-                "bounded_without_inventing_usage[True-0.012]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_unsplit_sdk_writes_"
-                "are_reserved_and_metered_conservatively"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_both_jobs_refuse_at_the_s"
-                "hared_limit_before_any_invocation"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_bounded_google_generation"
-                "[gemini-4-carbon-0.006]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_bounded_google_generation"
-                "[gemini-4-hydrogen-0.00225]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_causal_recall_filters_bef"
-                "ore_top_k_and_rechecks_xerj_hits"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_custom_pool_cap_and_inval"
-                "id_values"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_daily_cap_is_bounded_by_m"
-                "onthly_cap_including_overrides"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_edgar_timer_two_run_ids_r"
-                "euses_real_sqlite_register_offline"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_embedding_is_input_only_a"
-                "nd_cannot_be_admitted_to_generation"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_filing_identity_survives_"
-                "model_rotation_and_legacy_run_suffix"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_a"
-                "dmission[anthropic-claude-fable-5-2-8-40-0.20]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_a"
-                "dmission[anthropic-claude-opus-5-5-4-20-0.20]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_a"
-                "dmission[anthropic-claude-sonnet-5-5-2-10-0.10]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_a"
-                "dmission[google-gemini-4-carbon-4-20-0.20]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_a"
-                "dmission[google-gemini-4-hydrogen-1.50-7.50-0.075]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_a"
-                "dmission[google-gemini-embedding-2-0.20-0-None]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_a"
-                "dmission[openai-gpt-6.3-astra-8-40-0.40]"
-            ),
+            "tests/test_item827_google_meter_and_jobs.py::test_edgar_unit_inline_code_exits_non_zero_on_a_stopped_or_invalid_run",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_batch_writes_discounted_once_with_separate_cached_rate[0-0.00562]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_batch_writes_discounted_once_with_separate_cached_rate[900-0.01102]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_long_context_and_write_costs",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_missing_writes_are_bounded_without_inventing_usage[False-0.024]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_missing_writes_are_bounded_without_inventing_usage[True-0.012]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_unsplit_sdk_writes_are_reserved_and_metered_conservatively",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_both_jobs_refuse_at_the_shared_limit_before_any_invocation",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_bounded_google_generation[gemini-4-carbon-0.006]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_bounded_google_generation[gemini-4-hydrogen-0.00225]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_causal_recall_filters_before_top_k_and_rechecks_xerj_hits",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_custom_pool_cap_and_invalid_values",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_daily_cap_is_bounded_by_monthly_cap_including_overrides",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_edgar_timer_two_run_ids_reuses_real_sqlite_register_offline",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_embedding_is_input_only_and_cannot_be_admitted_to_generation",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_filing_identity_survives_model_rotation_and_legacy_run_suffix",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_admission[anthropic-claude-fable-5-2-8-40-0.20]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_admission[anthropic-claude-opus-5-5-4-20-0.20]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_admission[anthropic-claude-sonnet-5-5-2-10-0.10]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_admission[google-gemini-4-carbon-4-20-0.20]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_admission[google-gemini-4-hydrogen-1.50-7.50-0.075]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_admission[google-gemini-embedding-2-0.20-0-None]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and_admission[openai-gpt-6.3-astra-8-40-0.40]",
             (
                 "tests/test_wave24_frontier_metering_edgar_rag.py::test_generation_resolvers_refu"
                 "se_embedding_model[ GOOGLE/GEMINI-EMBEDDING-2 ]"
             ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_generation_resolvers_refu"
-                "se_embedding_model[gemini-embedding-2]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_google_unified_context_re"
-                "serves_space_for_output[gemini-4-carbon]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_google_unified_context_re"
-                "serves_space_for_output[gemini-4-hydrogen]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_legacy_meter_failed_rows_"
-                "replay_offline_without_new_reservation_or_call"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_legacy_scan_skips_malform"
-                "ed_ids_and_reuses_completed_brief"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_trip_"
-                "preserves_provider_and_model[anthropic-claude-fable-5-2-5m-anthropic]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_trip_"
-                "preserves_provider_and_model[google-gemini-4-carbon-implicit-gcp.gemini]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_trip_"
-                "preserves_provider_and_model[google-gemini-4-hydrogen-implicit-gcp.gemini]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_trip_"
-                "preserves_provider_and_model[google-gemini-embedding-2-implicit-gcp.gemini]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_trip_"
-                "preserves_provider_and_model[openai-gpt-6.3-astra-in_memory-openai]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_pool_daily_breaker_counts"
-                "_open_and_settled_calls_across_jobs"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_promptfoo_astra_writes_re"
-                "main_in_billed_input"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_receipt_and_promptfoo_emi"
-                "t_both_provider_attributes"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_reflection_uses_one_front"
-                "ier_default_and_preserves_overrides"
-            ),
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_generation_resolvers_refuse_embedding_model[gemini-embedding-2]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_google_unified_context_reserves_space_for_output[gemini-4-carbon]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_google_unified_context_reserves_space_for_output[gemini-4-hydrogen]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_legacy_meter_failed_rows_replay_offline_without_new_reservation_or_call",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_legacy_scan_skips_malformed_ids_and_reuses_completed_brief",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_trip_preserves_provider_and_model[anthropic-claude-fable-5-2-5m-anthropic]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_trip_preserves_provider_and_model[google-gemini-4-carbon-implicit-gcp.gemini]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_trip_preserves_provider_and_model[google-gemini-4-hydrogen-implicit-gcp.gemini]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_trip_preserves_provider_and_model[google-gemini-embedding-2-implicit-gcp.gemini]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_trip_preserves_provider_and_model[openai-gpt-6.3-astra-in_memory-openai]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_pool_daily_breaker_counts_open_and_settled_calls_across_jobs",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_promptfoo_astra_writes_remain_in_billed_input",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_receipt_and_promptfoo_emit_both_provider_attributes",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_reflection_uses_one_frontier_default_and_preserves_overrides",
             "tests/test_wave24_frontier_metering_edgar_rag.py::test_risk_is_unchanged",
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_unknown_model_cannot_spen"
-                "d[anthropic]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_unknown_model_cannot_spen"
-                "d[google]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_unknown_model_cannot_spen"
-                "d[openai]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_workflow_rejects_non_dige"
-                "st_before_state_creation"
-            ),
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_unknown_model_cannot_spend[anthropic]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_unknown_model_cannot_spend[google]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_unknown_model_cannot_spend[openai]",
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_workflow_rejects_non_digest_before_state_creation",
         ],
         "removed_node_ids": [
-            (
-                "tests/test_item827_google_meter_and_jobs.py::test_edgar_unit_inline_code_exits_n"
-                "on_zero_on_a_stopped_or_replayed_run"
-            ),
+            "tests/test_item827_google_meter_and_jobs.py::test_edgar_unit_inline_code_exits_non_zero_on_a_stopped_or_replayed_run"
         ],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "85ca80efe0d43f54311b48fb56f6b30acf9f90a797133fea23b630114aa0ac0a",
-        "delta_pairs_sha256": "efa1445dd00d22f0790669c1b506b7f3bf6ecae1dab87755761dde12f517b0dd",
+        "junit_xml_sha256": "6bcdbaedff162a463a3fb7531076be66b93bf20bd5c1b875568db2f208fbfa42",
+        "delta_pairs_sha256": "6d88c3909869e23afd2cf68c3dafe5f4b978cc899e17cae1a51dfc3691a4b9f1",
     },
-    "pair_count": 10067,
-    "pairs_sha256": "76de8f86a8c0e18987fb2cbbc4cef12a63e54e7c74f853f283774b18e7cc5bc9",
-    "provenance_sha256": "5c5a53b6b6d1c6ecff545bea96e77bebf879ac92681205e6cf5131ee77614d3b",
+    "pair_count": 10077,
+    "pairs_sha256": "87fd9983ce8faae8ae047669b328f262675fc91bcbf0424bf43792aa018a47d9",
+    "provenance_sha256": "6ec5496dedb95ad65e085f963c81a92c4db795512c4c567d3ccf35cfb9dcf2f3",
 }
 
 
