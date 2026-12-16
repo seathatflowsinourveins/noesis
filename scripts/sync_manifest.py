@@ -2355,10 +2355,18 @@ def _verify_nautilus_stager_surface_parity(
     non_ro_set = set(non_readonly_tools)
     ro_set = set(read_only_tools)
 
-    tv_lane_path = repo_root / ".claude" / "mcp-lanes" / "tv.mcp.json"
-    if not tv_lane_path.is_file():
-        raise ValueError("Missing .claude/mcp-lanes/tv.mcp.json for TradingView MCP parity")
-    tv_lane_cfg = json.loads(tv_lane_path.read_text(encoding="utf-8"))
+    lane_surfaces: list[tuple[str, dict[str, Any], bool]] = []
+    for lane_rel in (
+        ".claude/mcp-lanes/sim.mcp.json",
+        ".claude/mcp-lanes/paper.mcp.json",
+        ".claude/mcp-lanes/tv.mcp.json",
+        ".claude/mcp-lanes/gate.mcp.json",
+    ):
+        lane_path = repo_root / lane_rel
+        if not lane_path.is_file():
+            raise ValueError(f"Missing {lane_rel} for scoped lane MCP parity")
+        lane_cfg = json.loads(lane_path.read_text(encoding="utf-8"))
+        lane_surfaces.append((lane_rel, lane_cfg.get("mcpServers") or {}, False))
 
     surfaces: list[tuple[str, dict[str, Any], bool]] = [
         (".mcp.json", root_mcp.get("mcpServers") or {}, False),
@@ -2367,7 +2375,7 @@ def _verify_nautilus_stager_surface_parity(
         (".gemini/settings.json", gemini_cfg.get("mcpServers") or {}, False),
         ("opencode.json", _extract_opencode_mcp_servers(opencode_cfg), True),
         (".pi/mcp.json", pi_cfg.get("mcpServers") or {}, False),
-        (".claude/mcp-lanes/tv.mcp.json", tv_lane_cfg.get("mcpServers") or {}, False),
+        *lane_surfaces,
     ]
     for cfg_name, servers_map, is_opencode in surfaces:
         naut = servers_map.get("nautilus-engine")

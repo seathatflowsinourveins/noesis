@@ -657,10 +657,12 @@ jobs:
           if not isinstance(resp, str) or not resp.strip():
               fail("missing_or_empty_producer_response")
           summary = os.environ.get("GEMINI_SUMMARY", "")
+          expected_summary = resp.rstrip("\n")
           resp_sha = hashlib.sha256(resp.encode("utf-8")).hexdigest()
+          expected_summary_sha = hashlib.sha256(expected_summary.encode("utf-8")).hexdigest()
           summary_sha = hashlib.sha256(summary.encode("utf-8")).hexdigest()
           raw_sha = hashlib.sha256(raw_bytes).hexdigest()
-          if summary != resp or summary_sha != resp_sha:
+          if summary != expected_summary or summary_sha != expected_summary_sha:
               fail("action_summary_producer_mismatch")
           resp_chars = len(resp.strip())
           receipt = {
@@ -890,10 +892,12 @@ jobs:
           if not isinstance(resp, str) or not resp.strip():
               fail("missing_or_empty_producer_response")
           summary = os.environ.get("GEMINI_SUMMARY", "")
+          expected_summary = resp.rstrip("\n")
           resp_sha = hashlib.sha256(resp.encode("utf-8")).hexdigest()
+          expected_summary_sha = hashlib.sha256(expected_summary.encode("utf-8")).hexdigest()
           summary_sha = hashlib.sha256(summary.encode("utf-8")).hexdigest()
           raw_sha = hashlib.sha256(raw_bytes).hexdigest()
-          if summary != resp or summary_sha != resp_sha:
+          if summary != expected_summary or summary_sha != expected_summary_sha:
               fail("action_summary_producer_mismatch")
           resp_chars = len(resp.strip())
           receipt = {

@@ -232,9 +232,6 @@ def test_wave16_cross_cli_declarative_parity_zero_hooks_and_fail_closed() -> Non
     claude_cfg = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
     opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
     pi_cfg = json.loads((REPO_ROOT / ".pi" / "mcp.json").read_text(encoding="utf-8"))
-    tv_lane_cfg = json.loads(
-        (REPO_ROOT / ".claude" / "mcp-lanes" / "tv.mcp.json").read_text(encoding="utf-8")
-    )
 
     # Strict 0-custom-hooks invariant across runtime configs.
     assert "hooks" not in claude_cfg
@@ -256,7 +253,19 @@ def test_wave16_cross_cli_declarative_parity_zero_hooks_and_fail_closed() -> Non
     assert len(read_only_tools) == 11
     assert non_readonly_tools == ("stage_semi_auto_order_preset",)
 
-    # All 7 project surfaces launch nautilus-engine with --read-only (retaining 11 read tools).
+    # All 6 root configs plus all 4 bound lane profiles launch nautilus-engine with --read-only.
+    lane_entries = [
+        (
+            f".claude/mcp-lanes/{lane}.mcp.json",
+            json.loads(
+                (REPO_ROOT / ".claude" / "mcp-lanes" / f"{lane}.mcp.json").read_text(
+                    encoding="utf-8"
+                )
+            )["mcpServers"]["nautilus-engine"],
+            False,
+        )
+        for lane in ("sim", "paper", "tv", "gate")
+    ]
     for label, entry, is_oc in (
         (".mcp.json", root_mcp["mcpServers"]["nautilus-engine"], False),
         (".claude/settings.json", claude_cfg["mcpServers"]["nautilus-engine"], False),
@@ -264,7 +273,7 @@ def test_wave16_cross_cli_declarative_parity_zero_hooks_and_fail_closed() -> Non
         (".gemini/settings.json", gemini_cfg["mcpServers"]["nautilus-engine"], False),
         ("opencode.json", opencode_cfg["mcp"]["servers"]["nautilus-engine"], True),
         (".pi/mcp.json", pi_cfg["mcpServers"]["nautilus-engine"], False),
-        (".claude/mcp-lanes/tv.mcp.json", tv_lane_cfg["mcpServers"]["nautilus-engine"], False),
+        *lane_entries,
     ):
         _cmd, args, _env = sync_mod._normalize_mcp_server_entry(entry, is_opencode=is_oc)
         assert "--read-only" in args, f"{label} missing --read-only on nautilus-engine"
@@ -1367,6 +1376,28 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
                 {"PRE_RUN_EPOCH_NS": str(time.time_ns() - 7_200_000_000_000)},
             ),
             (
+                "changed_trailing_space_mismatch",
+                json.dumps({"session_id": "s1", "response": f"{valid_response} \n", "stats": {}}),
+                0,
+                False,
+                False,
+                {"GEMINI_SUMMARY": valid_response},
+            ),
+            (
+                "changed_internal_content_mismatch",
+                json.dumps(
+                    {
+                        "session_id": "s1",
+                        "response": f"{valid_response.replace('intact', 'altered')}\n",
+                        "stats": {},
+                    }
+                ),
+                0,
+                False,
+                False,
+                {"GEMINI_SUMMARY": valid_response},
+            ),
+            (
                 "bad_run_id",
                 real_producer_payload,
                 0,
@@ -1415,36 +1446,57 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
         )
         assert r_sym.returncode != 0 and not sym_target.exists()
 
-        # Real upstream format positive control on BOTH normal Gemini steps.
-        _reset_producer()
-        summary_file.write_text("", encoding="utf-8")
-        ok = subprocess.run(
-            [bash_bin, "-euo", "pipefail", "-c", verify_run],
-            cwd=git_ws,
-            env=base_env,
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert ok.returncode == 0, f"{job_key} valid verification failed: {ok.stderr}"
-        receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
-        expected_resp_sha = hashlib.sha256(valid_response.encode("utf-8")).hexdigest()
-        expected_raw_sha = hashlib.sha256(real_producer_payload.encode("utf-8")).hexdigest()
-        assert receipt["status"] == "verified"
-        assert receipt["run_id"] == "99887766"
-        assert receipt["run_attempt"] == 2
-        assert receipt["job"] == job_key
-        assert receipt["commit_sha"] == head_sha
-        assert receipt["producer_file"] == "gemini-artifacts/stdout.log"
-        assert receipt["producer_mtime_ns"] >= int(pre_run_ns)
-        assert receipt["producer_raw_sha256"] == expected_raw_sha
-        assert receipt["response_sha256"] == expected_resp_sha
-        assert receipt["summary_sha256"] == expected_resp_sha
-        assert receipt["response_chars"] == len(valid_response)
-        step_summary = summary_file.read_text(encoding="utf-8")
-        assert expected_resp_sha[:16] in step_summary
-        assert expected_raw_sha[:16] in step_summary
-        assert valid_response not in step_summary  # verify-output never echoes raw response text
+        # Real upstream format positive controls on BOTH normal Gemini steps:
+        # zero trailing LF AND Bash $(jq -r ...) stripped final LF / double LF.
+        for suffix in ("", "\n", "\n\n"):
+            resp_with_lf = f"{valid_response}{suffix}"
+            payload_with_lf = json.dumps(
+                {
+                    "session_id": "synth-session-1111",
+                    "response": resp_with_lf,
+                    "stats": {
+                        "models": {
+                            "gemini-4-neon": {
+                                "api": {"totalRequests": 1, "totalErrors": 0},
+                                "tokens": {"prompt": 420, "candidates": 64},
+                            }
+                        }
+                    },
+                },
+                indent=2,
+            )
+            _reset_producer(payload_with_lf)
+            summary_file.write_text("", encoding="utf-8")
+            ok = subprocess.run(
+                [bash_bin, "-euo", "pipefail", "-c", verify_run],
+                cwd=git_ws,
+                env={**base_env, "GEMINI_SUMMARY": resp_with_lf.rstrip("\n")},
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert ok.returncode == 0, f"{job_key} (suffix={suffix!r}) failed: {ok.stderr}"
+            receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+            expected_resp_sha = hashlib.sha256(resp_with_lf.encode("utf-8")).hexdigest()
+            expected_sum_sha = hashlib.sha256(resp_with_lf.rstrip("\n").encode("utf-8")).hexdigest()
+            expected_raw_sha = hashlib.sha256(payload_with_lf.encode("utf-8")).hexdigest()
+            assert receipt["status"] == "verified"
+            assert receipt["run_id"] == "99887766"
+            assert receipt["run_attempt"] == 2
+            assert receipt["job"] == job_key
+            assert receipt["commit_sha"] == head_sha
+            assert receipt["producer_file"] == "gemini-artifacts/stdout.log"
+            assert receipt["producer_mtime_ns"] >= int(pre_run_ns)
+            assert receipt["producer_raw_sha256"] == expected_raw_sha
+            assert receipt["response_sha256"] == expected_resp_sha
+            assert receipt["summary_sha256"] == expected_sum_sha
+            assert receipt["response_chars"] == len(valid_response)
+            step_summary = summary_file.read_text(encoding="utf-8")
+            assert expected_resp_sha[:16] in step_summary
+            assert expected_raw_sha[:16] in step_summary
+            assert (
+                valid_response not in step_summary
+            )  # verify-output never echoes raw response text
 
 
 def test_wave16_review_md_historical_catch_checklist_live_guards() -> None:
