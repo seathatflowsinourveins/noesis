@@ -81,10 +81,10 @@ def _seed_tca_clean(manifest_dir: pathlib.Path) -> None:
 
 
 def _seed_movers_with_sync(
-    manifest_dir: pathlib.Path, *, sync_state: str, macro_regime: int = 1
+    manifest_dir: pathlib.Path, *, now: datetime, sync_state: str, macro_regime: int = 1
 ) -> None:
     manifest_dir.mkdir(parents=True, exist_ok=True)
-    now_iso = datetime.now(UTC).isoformat()
+    now_iso = now.isoformat()
     (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
         json.dumps(
             {
@@ -114,9 +114,9 @@ def test_live_owner_lineage_countertrend_sqqq_reverse_disarmed(
     live_dir = tmp_path / "live" / "manifests"
     live_dir.mkdir(parents=True, exist_ok=True)
     _seed_tca_clean(shared_dir)
-    _seed_movers_with_sync(shared_dir, sync_state="STRONG_LONG", macro_regime=1)
 
     sim = FaultInjectingAlpacaSim(paper=False)
+    _seed_movers_with_sync(shared_dir, now=sim.now, sync_state="STRONG_LONG", macro_regime=1)
     sim.set_account(equity="238000", last_equity="238000", multiplier="4")
     sim.set_price("SQQQ", "44.00")
     sim.set_price("TQQQ", "88.00")

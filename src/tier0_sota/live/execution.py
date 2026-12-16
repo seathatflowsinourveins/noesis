@@ -1486,6 +1486,17 @@ def _parse_iso_utc_safe(raw: Any) -> datetime | None:
     return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
 
 
+def _scan_age_seconds(generation: object, now: datetime) -> float | None:
+    if not isinstance(generation, str):
+        return None
+    try:
+        stamp = datetime.fromisoformat(generation)
+        return (now - stamp).total_seconds()
+    except (TypeError, ValueError, OverflowError):
+        # A naive timestamp cannot establish an age against the UTC decision clock.
+        return None
+
+
 def resolve_entry_bar_freshness(
     row: Mapping[str, Any],
     *,
@@ -3319,10 +3330,15 @@ class Guard:
     macro_regime: int | None = None
     stress_vix_level: Decimal | None = None
     crash_detected: bool = False
+    pyramid_scan_generation: str | None = None
+    # Read-only annotations for pre-generation adds, scoped to one restored lifecycle.
+    legacy_pyramid_orders: tuple[str, ...] = ()
+    row_gone_pyramid_orders: tuple[str, ...] = ()
     conviction_score: Decimal | None = None
     realized_vol_annual: Decimal | None = None
     target_vol_annual: Decimal = Decimal("0.45")
     reconcile_reverse_decision: dict[str, Any] | None = None
+    reverse_scan_decision: dict[str, Any] | None = None
     reconcile_context: dict[str, Any] | None = None
     confidence_tier: str | None = None
     symbol_quality_tier: str | None = None
@@ -4284,6 +4300,7 @@ class Guard:
         if (
             self.pending_entry_qty is None
             and self.reconcile_reverse_decision is None
+            and self.reverse_scan_decision is None
             and self.reverse_candidate is None
             and self.reconcile_context is None
             and not self.reverse_flatten
@@ -4295,6 +4312,11 @@ class Guard:
             return None
         payload: dict[str, Any] = {
             "reconcile_reverse_decision": self.reconcile_reverse_decision,
+            **(
+                {"reverse_scan_decision": self.reverse_scan_decision}
+                if self.reverse_scan_decision
+                else {}
+            ),
             "reverse_candidate": self.reverse_candidate,
             "reverse_flatten": bool(self.reverse_flatten),
             "regime_flip_flatten": self.regime_flip_flatten,
@@ -4354,6 +4376,9 @@ class Guard:
         rev_dec = parsed.get("reconcile_reverse_decision")
         if self.reconcile_reverse_decision is None and isinstance(rev_dec, Mapping):
             self.reconcile_reverse_decision = dict(rev_dec)
+        scan_decision = parsed.get("reverse_scan_decision")
+        if isinstance(scan_decision, Mapping):
+            self.reverse_scan_decision = dict(scan_decision)
         rev_cand = parsed.get("reverse_candidate")
         if self.reverse_candidate is None and isinstance(rev_cand, Mapping):
             self.reverse_candidate = dict(rev_cand)
@@ -4976,6 +5001,16 @@ class Guard:
                 dict(self.reconcile_reverse_decision)
                 if self.reconcile_reverse_decision is not None
                 else None
+            ),
+            **(
+                {"reverse_scan_decision": self.reverse_scan_decision}
+                if self.reverse_scan_decision
+                else {}
+            ),
+            **(
+                {"pyramid_add_tags": {oid: ["row gone"] for oid in self.row_gone_pyramid_orders}}
+                if self.row_gone_pyramid_orders
+                else {}
             ),
             "reentry_eligible_after_utc": self.reentry_eligible_after_utc,
             "rapid_reentry_cooldown_until": self.reentry_eligible_after_utc,
@@ -14000,6 +14035,22 @@ def _get_or_fetch_asset_margin_policy(
     return policy
 
 
+def _clear_guard_pyramid_metadata(guard: Guard) -> None:
+    """Drop row evidence without touching stop, fill, exit or market-wide state."""
+    guard.pyramid_scan_generation = None
+    guard.conviction_score = None
+    guard.realized_vol_annual = None
+    guard.target_vol_annual = Decimal("0.45")
+    guard.confidence_tier = None
+    guard.symbol_quality_tier = None
+    guard.decisive_confidence_score = None
+    guard.mtf_sync_state = None
+    guard.mtf_sync_score = None
+    guard.early_stage_opportunity = False
+    guard.early_second_stage = None
+    guard.auto_leverage_decision = None
+
+
 def _sync_guard_pyramid_metadata(
     guard: Guard,
     *,
@@ -14007,6 +14058,7 @@ def _sync_guard_pyramid_metadata(
     stress_vix_level: Decimal | None = None,
     crash_detected: bool | None = None,
     row_meta: Mapping[str, Any] | None = None,
+    scan_generation: str | None = None,
 ) -> None:
     if macro_regime is not None:
         guard.macro_regime = int(macro_regime)
@@ -14014,39 +14066,49 @@ def _sync_guard_pyramid_metadata(
         guard.crash_detected = bool(crash_detected)
     if stress_vix_level is not None and stress_vix_level.is_finite() and stress_vix_level >= 0:
         guard.stress_vix_level = stress_vix_level
+    # A startup or stale-file rebuild can precede the first actual scan. Only
+    # that first publication establishes whether a restored add's row was gone.
+    if guard.legacy_pyramid_orders and scan_generation is not None:
+        if not isinstance(row_meta, Mapping):
+            guard.row_gone_pyramid_orders = guard.legacy_pyramid_orders
+        guard.legacy_pyramid_orders = ()
+    if not isinstance(row_meta, Mapping):
+        _clear_guard_pyramid_metadata(guard)
+        return
+    if scan_generation != guard.pyramid_scan_generation:
+        _clear_guard_pyramid_metadata(guard)
+        guard.pyramid_scan_generation = scan_generation
     if guard.realized_vol_annual is None and guard.natr.is_finite() and guard.natr > Decimal("0"):
         guard.realized_vol_annual = min(
             Decimal("1.50"), max(Decimal("0.10"), guard.natr * Decimal("15.8745"))
         )
     if (
-        guard.auto_leverage_decision is None
+        scan_generation is None
+        and guard.auto_leverage_decision is None
         and guard.strategy_assignment is not None
         and guard.strategy_assignment.opportunity_leverage is not None
     ):
         guard.auto_leverage_decision = guard.strategy_assignment.opportunity_leverage
-    if isinstance(row_meta, Mapping):
-        raw_opp_lev = row_meta.get("auto_leverage_decision") or row_meta.get("opportunity_leverage")
-        if (
-            isinstance(raw_opp_lev, conviction.MaxAutoLeverageDecision)
-            and raw_opp_lev.symbol == guard.symbol
-            and raw_opp_lev.side == guard.side
-        ):
-            guard.auto_leverage_decision = raw_opp_lev
-        if guard.early_second_stage is None and row_meta.get("early_second_stage"):
-            guard.early_second_stage = str(row_meta["early_second_stage"]).strip() or None
-        if guard.mtf_sync_score is None and row_meta.get("mtf_sync_score") not in (None, ""):
-            try:
-                mtf_d = Decimal(str(row_meta["mtf_sync_score"]))
-                if mtf_d.is_finite():
-                    guard.mtf_sync_score = mtf_d
-            except (InvalidOperation, ValueError):
-                pass
+    raw_opp_lev = row_meta.get("auto_leverage_decision") or row_meta.get("opportunity_leverage")
+    if (
+        isinstance(raw_opp_lev, conviction.MaxAutoLeverageDecision)
+        and raw_opp_lev.symbol == guard.symbol
+        and raw_opp_lev.side == guard.side
+    ):
+        guard.auto_leverage_decision = raw_opp_lev
+    if guard.early_second_stage is None and row_meta.get("early_second_stage"):
+        guard.early_second_stage = str(row_meta["early_second_stage"]).strip() or None
+    if guard.mtf_sync_score is None and row_meta.get("mtf_sync_score") not in (None, ""):
+        try:
+            mtf_d = Decimal(str(row_meta["mtf_sync_score"]))
+            if mtf_d.is_finite():
+                guard.mtf_sync_score = mtf_d
+        except (InvalidOperation, ValueError):
+            pass
     if guard.auto_leverage_decision is not None and guard.conviction_score is None:
         guard.conviction_score = (
             guard.auto_leverage_decision.confidence_score * Decimal("100")
         ).quantize(Decimal("0.01"))
-    if not isinstance(row_meta, Mapping):
-        return
     if "_macro_regime" in row_meta and row_meta["_macro_regime"] is not None:
         guard.macro_regime = int(row_meta["_macro_regime"])
     if "crash_detected" in row_meta and row_meta["crash_detected"] is not None:
@@ -16150,6 +16212,7 @@ def _pyramid_in_memory_preflight_reason(
     unprotected_shares_count: int = 0,
     entry_hold_held: bool = False,
     check_spread: bool = True,
+    scan_generation: str | None = None,
 ) -> tuple[str | None, dict[str, Any]]:
     """Cheap in-memory pyramid eligibility check run BEFORE any DuckDB or broker REST reads."""
     sym = guard.symbol.strip().upper()
@@ -16196,6 +16259,17 @@ def _pyramid_in_memory_preflight_reason(
         return "PYRAMID_DECLINED_WASH_TRADE", {}
     if quote_price is not None and (not quote_price.is_finite() or quote_price <= Decimal("0")):
         return "INVALID_QUOTE_PRICE", {}
+
+    if scan_generation is not None and guard.pyramid_scan_generation != scan_generation:
+        return "PYRAMID_METADATA_UNAVAILABLE", {}
+    if (
+        lane.environment == "LIVE"
+        and guard.pyramid_scan_generation is not None
+        and now_s is not None
+    ):
+        age = _scan_age_seconds(guard.pyramid_scan_generation, datetime.fromtimestamp(now_s, UTC))
+        if age is None or not 0 <= age < PAPER_SCANNER_BAR_FRESHNESS_SECS:
+            return "PYRAMID_METADATA_UNAVAILABLE", {}
 
     eff_macro = macro_regime if macro_regime is not None else guard.macro_regime
     eff_conv = conviction_score if conviction_score is not None else guard.conviction_score
@@ -16829,7 +16903,8 @@ def execute_house_money_pyramid_tranche(
                 session,
                 add_st,
                 0.0,
-            )
+            ),
+            pyramid_scan_generation=guard.pyramid_scan_generation,
         )
     return {
         "ok": True,
@@ -17361,7 +17436,9 @@ def adopt_unmanaged_broker_positions(
     return adopted
 
 
-def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
+def _merge_guard_runtime_state(
+    guard: Guard, prev: Guard | None, *, scan_generation: str | None = None
+) -> Guard:
     """Preserve monotonic in-memory trailing/reverse state across supervisor refreshes."""
     if (
         prev is None
@@ -17371,12 +17448,11 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
         or prev.side != guard.side
     ):
         return guard
+    guard.legacy_pyramid_orders = prev.legacy_pyramid_orders
+    guard.row_gone_pyramid_orders = prev.row_gone_pyramid_orders
     if guard.pending_entry_qty is not None:
         guard.archetype = prev.archetype
         guard.lossless_trailing_profile = prev.lossless_trailing_profile
-        guard.early_second_stage = prev.early_second_stage
-        guard.mtf_sync_score = prev.mtf_sync_score
-        guard.auto_leverage_decision = prev.auto_leverage_decision or guard.auto_leverage_decision
         guard.strategy_assignment = prev.strategy_assignment or guard.strategy_assignment
     better = max if guard.side == "LONG" else min
     guard.stop = better(guard.stop, prev.stop)
@@ -17444,17 +17520,22 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     # survive a rebuild, so a bounded ladder cannot start over on every reconcile.
     if guard.adoption_anchor_price is None:
         guard.adoption_anchor_price = prev.adoption_anchor_price
-    if guard.confidence_tier is None and prev.confidence_tier is not None:
+    # A ledger restores the position, not the scanner's permission to add.
+    if scan_generation is not None and scan_generation == prev.pyramid_scan_generation:
+        guard.pyramid_scan_generation = scan_generation
         guard.confidence_tier = prev.confidence_tier
-    if guard.symbol_quality_tier is None and prev.symbol_quality_tier is not None:
         guard.symbol_quality_tier = prev.symbol_quality_tier
-    if guard.decisive_confidence_score is None and prev.decisive_confidence_score is not None:
         guard.decisive_confidence_score = prev.decisive_confidence_score
-    if guard.mtf_sync_state is None and prev.mtf_sync_state is not None:
         guard.mtf_sync_state = prev.mtf_sync_state
-    guard.early_stage_opportunity = bool(
-        guard.early_stage_opportunity or prev.early_stage_opportunity
-    )
+        guard.early_stage_opportunity = prev.early_stage_opportunity
+        guard.early_second_stage = prev.early_second_stage
+        guard.mtf_sync_score = prev.mtf_sync_score
+        guard.auto_leverage_decision = prev.auto_leverage_decision
+        guard.conviction_score = prev.conviction_score
+        guard.realized_vol_annual = prev.realized_vol_annual
+        guard.target_vol_annual = prev.target_vol_annual
+    else:
+        _clear_guard_pyramid_metadata(guard)
     if (
         guard.pending_entry_qty is None
         and guard.entry_origin != _UNRESOLVED_ADOPTION_ORIGIN
@@ -17489,12 +17570,7 @@ def _merge_guard_runtime_state(guard: Guard, prev: Guard | None) -> Guard:
     if guard.stress_vix_level is None and prev.stress_vix_level is not None:
         guard.stress_vix_level = prev.stress_vix_level
     guard.crash_detected = bool(guard.crash_detected or prev.crash_detected)
-    if guard.conviction_score is None and prev.conviction_score is not None:
-        guard.conviction_score = prev.conviction_score
-    if guard.realized_vol_annual is None and prev.realized_vol_annual is not None:
-        guard.realized_vol_annual = prev.realized_vol_annual
-    if prev.target_vol_annual != Decimal("0.20") and guard.target_vol_annual == Decimal("0.20"):
-        guard.target_vol_annual = prev.target_vol_annual
+    # Spread also drives protective trailing and exit pricing.
     if prev.spread_bps != Decimal("5") and guard.spread_bps == Decimal("5"):
         guard.spread_bps = prev.spread_bps
     if guard.catalyst_factor is None and prev.catalyst_factor is not None:
@@ -18291,16 +18367,48 @@ def _fetch_submitted_guard(guards: dict[str, Guard], symbol: str, now: datetime)
     _finish_entry_handoff(guard)
 
 
+def _legacy_pyramid_orders(
+    db: duckdb.DuckDBPyConnection, account: str
+) -> dict[str, tuple[str, ...]]:
+    """Bind only pre-generation wire orders to currently open entry lifecycles."""
+    columns = {
+        row[0]
+        for row in db.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name='paper_wire_orders'"
+        ).fetchall()
+    }
+    if not {"ts_utc", "account", "broker_order_id", "symbol", "side", "order_type"} <= columns:
+        return {}
+    legacy = (
+        " AND w.pyramid_scan_generation IS NULL" if "pyramid_scan_generation" in columns else ""
+    )
+    return {
+        cid: tuple(ids)
+        for cid, ids in db.execute(
+            "SELECT e.client_order_id, list(w.broker_order_id ORDER BY w.broker_order_id) "
+            "FROM paper_entry_decisions e JOIN paper_wire_orders w "
+            "ON w.symbol=e.symbol AND w.side=e.side "
+            "AND try_cast(w.ts_utc AS TIMESTAMPTZ) >= e.decided_at "
+            "WHERE e.closed_at IS NULL AND w.account=? AND w.order_type='PYRAMID_IOC_LIMIT' "
+            "AND w.broker_order_id IS NOT NULL" + legacy + " GROUP BY e.client_order_id",
+            [account],
+        ).fetchall()
+    }
+
+
 def restore_guards(
     farm: PaperFarmCoordinator,
     positions: dict[str, dict[str, Any]],
     *,
     existing_guards: dict[str, Guard] | None = None,
+    scan_generation: str | None = None,
     cancel_rest: Callable[[AlpacaPaperLane, Any], None] | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Guard]:
     guards: dict[str, Guard] = {}
     prev_map = existing_guards or {}
+    legacy_orders: dict[tuple[str, str], tuple[str, ...]] = {}
     for acct, lane in farm.lanes.items():
         for oid, sup in load_armed_supervised_stops_duckdb(lane.duckdb_path).items():
             lane.supervised_stops.setdefault(oid, sup)
@@ -18319,6 +18427,13 @@ def restore_guards(
                 "FROM paper_entry_decisions WHERE closed_at IS NULL "
                 "ORDER BY decided_at,client_order_id"
             ).fetchall()
+            new_ids = {row[0] for row in rows} - {
+                prev.client_id for prev in prev_map.values() if prev.lane.account == acct
+            }
+            if new_ids:
+                for source_id, ids in _legacy_pyramid_orders(db, acct).items():
+                    if source_id in new_ids:
+                        legacy_orders[acct, source_id] = ids
         lane_open_orders: list[Any] | None = None
         for (
             cid,
@@ -18412,7 +18527,9 @@ def restore_guards(
                             )
                             if guard.lifecycle_closed:
                                 continue
-                guards[sym] = _merge_guard_runtime_state(guard, prev_map.get(sym))
+                guards[sym] = _merge_guard_runtime_state(
+                    guard, prev_map.get(sym), scan_generation=scan_generation
+                )
                 continue
             is_synthetic_adopted = origin in (
                 _ADOPTED_EXTERNAL_ORIGIN,
@@ -18546,7 +18663,9 @@ def restore_guards(
                 # R9 P1-1: Merge warm runtime pending-fill/unresolved-successor identity BEFORE
                 # deciding whether a stop in the open-order list may tighten the guard's stop.
                 prev_adopted = prev_map.get(sym)
-                guard = _merge_guard_runtime_state(guard, prev_adopted)
+                guard = _merge_guard_runtime_state(
+                    guard, prev_adopted, scan_generation=scan_generation
+                )
                 if prev_adopted is None:
                     _recover_guard_corrective_exit_state(
                         guard,
@@ -18777,7 +18896,7 @@ def restore_guards(
             if sym in guards:
                 raise PermissionError("Overlapping managed paper orders")
             prev_managed = prev_map.get(sym)
-            guard = _merge_guard_runtime_state(guard, prev_managed)
+            guard = _merge_guard_runtime_state(guard, prev_managed, scan_generation=scan_generation)
             if (
                 prev_managed is None
                 and held_parsed is not None
@@ -18793,6 +18912,9 @@ def restore_guards(
                     current_price=held_parsed[4],
                 )
             guards[sym] = guard
+    for guard in guards.values():
+        if ids := legacy_orders.get((guard.lane.account, guard.client_id)):
+            guard.legacy_pyramid_orders = ids
     return guards
 
 
@@ -18829,6 +18951,8 @@ class PendingReverseCandidate:
     lossless_trailing_profile: str = "4_TIER_LOSSLESS_PROGRESSIVE"
     auto_leverage_decision: conviction.MaxAutoLeverageDecision | None = None
     journal_account: str | None = None  # Immutable source ledger, even after route changes.
+    source_account: str | None = None  # Also identify non-journaled paper exits after rerouting.
+    reverse_scan_decision: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -18857,6 +18981,11 @@ class PendingReverseCandidate:
                 dict(self.reconcile_reverse_decision)
                 if self.reconcile_reverse_decision is not None
                 else None
+            ),
+            **(
+                {"reverse_scan_decision": self.reverse_scan_decision}
+                if self.reverse_scan_decision
+                else {}
             ),
             "source_symbol": self.source_symbol,
             "source_side": self.source_side,
@@ -19340,6 +19469,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             paper_only=not is_live_lane,
             live_execution_enabled=prev_guard.lane.live_execution_enabled is True,
             journal_account=prev_guard.lane.account if reconcile_rev_meta is not None else None,
+            source_account=prev_guard.lane.account,
             flatten_first=True,
             entry_authority=(
                 "OPERATOR_CONFIRMED"
@@ -19583,6 +19713,32 @@ def admit_pending_reverse_on_tick(
                 )
                 return False, early_reason
 
+    # Read once per venue. Live must prove freshness before spending broker read slots.
+    scan_path = manifest_dir / "live_whole_market_movers_manifest.json"
+    scan_doc = (_read_json_mapping(scan_path) or {}) if is_live_farm else {}
+    # Keep observations separate from reconcile_reverse_decision. Its presence
+    # selects the durable flatten-first journal for a subsequent reverse.
+    scan_decision: dict[str, Any] = {}
+
+    def reverse_scan_held() -> bool:
+        # Production leaves now_utc unset. Sample the clock again after broker reads and scoring.
+        generation = scan_doc.get("generated_at_utc")
+        age = _scan_age_seconds(generation, now_utc or datetime.now(UTC))
+        stale = age is None or not 0 <= age < PAPER_SCANNER_BAR_FRESHNESS_SECS
+        scan_decision.update(
+            generated_at_utc=generation if isinstance(generation, str) else None,
+            scan_age_seconds=age,
+            tags=["scan age"] if stale else [],
+        )
+        if not (is_live_farm and stale):
+            return False
+        scan_decision["reason"] = "REVERSE_SCAN_STALE"
+        pending_reverses[sym] = replace(pending_rev, reverse_scan_decision=scan_decision)
+        return True
+
+    if is_live_farm and reverse_scan_held():
+        return False, "REVERSE_SCAN_STALE"
+
     # Re-verify live broker inventory immediately before admission. The refresh takes its read
     # slots on every lane or is not made (Item 835); without it nothing is admitted.
     if not take_admission_refresh_slots(farm, now.timestamp(), f"the reverse into {sym}"):
@@ -19801,11 +19957,22 @@ def admit_pending_reverse_on_tick(
         is_conf_scaled_live_rev=is_conf_scaled_live_rev,
     )
 
+    if not is_live_farm:
+        scan_doc = _read_json_mapping(scan_path) or {}
+        scan_decision.update(
+            source_account=pending_rev.source_account
+            or pending_rev.journal_account
+            or pending_rev.preferred_account,
+            source_client_id=pending_rev.source_client_id,
+        )
+
     annual_borrow_rate: Decimal | None = None
     prior_close: Decimal | None = None
     if "INVERSE_HEDGE_" in effective_origin:
         annual_borrow_rate = Decimal(str(INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(eff_sym, 0.0)))
-        prior_close = _lookup_mover_prior_close(manifest_dir, eff_sym) or Decimal(str(trade.price))
+        prior_close = _lookup_mover_prior_close(manifest_dir, eff_sym, scan_doc) or Decimal(
+            str(trade.price)
+        )
 
     if not _cost_calibration_allows_runtime_entry(manifest_dir, environment=farm.environment):
         return False, "TCA_RECALIBRATION_REQUIRED"
@@ -19818,7 +19985,7 @@ def admit_pending_reverse_on_tick(
     )
     if not is_live_farm:
         if eff_sym != pending_rev.source_symbol:
-            target_row = _lookup_mover_entry(manifest_dir, eff_sym)
+            target_row = _lookup_mover_entry(manifest_dir, eff_sym, scan_doc)
             raw_target_natr = target_row.get("natr_pct") if target_row is not None else None
             if raw_target_natr is not None and not isinstance(raw_target_natr, bool):
                 parsed_natr = Decimal(str(raw_target_natr))
@@ -19869,6 +20036,7 @@ def admit_pending_reverse_on_tick(
                     f"{pending_rev.source_client_id}:{eff_sym}:{eff_side}:{pending_rev.armed_at_utc}".encode()
                 ).hexdigest()[:24]
             )
+            reverse_scan_held()  # Record age on paper, never hold.
             ibkr_res = farm.ibkr.submit_guarded_entry(
                 symbol=eff_sym,
                 side=eff_side,
@@ -19881,14 +20049,35 @@ def admit_pending_reverse_on_tick(
                 now_utc=now,
                 ssr_active=rev_ssr_active and eff_side == "SHORT",
                 best_bid=bid,
+                reverse_scan_decision=scan_decision,
             )
             if ibkr_res.get("admitted") is not True:
                 return False, str(ibkr_res.get("reason") or "IBKR_NATIVE_SUBMIT_REFUSED")
+            # Tier-3 reads Alpaca ledgers only. Preserve the IBKR observation on the
+            # closed source as well, without replacing its own opening decision.
+            # A repeated client ID returns the decision recorded on the original send.
+            scan_decision = ibkr_res.get("reverse_scan_decision") or scan_decision
+            source_lane = farm.lanes[scan_decision["source_account"]]
+            with open_bounded_duckdb(source_lane.duckdb_path) as db:
+                db.execute(
+                    "UPDATE paper_entry_decisions SET reconcile_reverse_state="
+                    "json_merge_patch(coalesce(reconcile_reverse_state, '{}'), ?) "
+                    "WHERE client_order_id=? AND closed_at IS NOT NULL",
+                    [
+                        json.dumps({"reverse_exit_scan_decision": scan_decision}),
+                        pending_rev.source_client_id,
+                    ],
+                )
             if pending_rev.journal_account is not None:
                 _write_reverse_queue(
                     farm.lanes[pending_rev.journal_account], pending_rev, clear=True
                 )
             pending_reverses.pop(sym, None)
+            LOG.info(
+                "IBKR_NATIVE_ORDER_SUBMITTED %s reverse_scan_decision=%s",
+                ibkr_cid,
+                json.dumps(scan_decision),
+            )
             return True, "IBKR_NATIVE_ORDER_SUBMITTED"
     rev_conf_risk_pct: Decimal | None = None
     rev_conf_notional_pct: Decimal | None = None
@@ -19923,12 +20112,15 @@ def admit_pending_reverse_on_tick(
             if rev_conf_notional_pct <= 0:
                 return False, "FEEDBACK_NOTIONAL_ZERO"
     rev_dec: dict[str, Any] | None = None
+    rev_row: dict[str, Any] | None = None
     rev_mtf_sync: dict[str, Any] | None = None
     rev_macro_regime: int | None = None
     rev_meta: dict[str, Any] = {}
     if is_live_farm:
-        rev_row, rev_mtf_sync, rev_market_rows = _lookup_mover_context(manifest_dir, eff_sym)
-        _, rev_macro_regime = _load_mtf_sync_from_dir(manifest_dir)
+        rev_row, rev_mtf_sync, rev_market_rows = _lookup_mover_context(
+            manifest_dir, eff_sym, scan_doc
+        )
+        _, rev_macro_regime = _load_mtf_sync_from_dir(manifest_dir, scan_doc)
         has_mover_score = rev_row is not None
         reconcile_rev_meta_chk = pending_rev.reconcile_reverse_decision
         explicit_climax_flag = (
@@ -20046,6 +20238,10 @@ def admit_pending_reverse_on_tick(
             )
             if coverage_hold:
                 return False, coverage_hold
+    # Scoring and the coverage read can cross the freshness boundary.
+    # Stamp both venues at admission, holding only live.
+    if reverse_scan_held():
+        return False, "REVERSE_SCAN_STALE"
 
     attempts_before = lane.broker_mutation_attempts
     try:
@@ -20064,6 +20260,7 @@ def admit_pending_reverse_on_tick(
             client_order_id=cid,
             lineage_parent_id=pending_rev.source_client_id if pending_rev.journal_account else None,
             reverse_decision=pending_rev.reconcile_reverse_decision,
+            reverse_scan_decision=scan_decision,
             overnight_tradable=overnight,
             annual_borrow_rate=annual_borrow_rate,
             prior_close=prior_close,
@@ -20097,11 +20294,6 @@ def admit_pending_reverse_on_tick(
         rev_cal_trail = _parse_calibrated_min_trailing_pct(
             _load_calibration_trails_from_dir(manifest_dir).get(eff_sym)
         )
-    reconcile_rev_meta = (
-        dict(pending_rev.reconcile_reverse_decision)
-        if isinstance(pending_rev.reconcile_reverse_decision, Mapping)
-        else None
-    )
     guards[eff_sym] = Guard(
         lane,
         cid,
@@ -20117,7 +20309,12 @@ def admit_pending_reverse_on_tick(
         calibrated_min_trailing_pct=rev_cal_trail,
         strategy_assignment=plan,
         entry_origin=effective_origin,
-        reconcile_reverse_decision=reconcile_rev_meta,
+        reconcile_reverse_decision=(
+            dict(pending_rev.reconcile_reverse_decision)
+            if pending_rev.reconcile_reverse_decision is not None
+            else None
+        ),
+        reverse_scan_decision=scan_decision,
         entry_authority=pending_rev.entry_authority,
         macro_regime=rev_macro_regime,
         lossless_trailing_profile=(
@@ -20146,9 +20343,10 @@ def admit_pending_reverse_on_tick(
             )
         ),
     )
-    if rev_dec is not None or rev_mtf_sync is not None or rev_macro_regime is not None:
+    if is_live_farm and rev_row is not None:
         _sync_guard_pyramid_metadata(
             guards[eff_sym],
+            scan_generation=scan_decision["generated_at_utc"],
             macro_regime=rev_macro_regime,
             row_meta=(
                 rev_meta
@@ -20158,7 +20356,7 @@ def admit_pending_reverse_on_tick(
         )
     _fetch_submitted_guard(guards, eff_sym, now)
     lane.counters["auto_reverses_dispatched"] = lane.counters.get("auto_reverses_dispatched", 0) + 1
-    if reconcile_rev_meta is not None:
+    if pending_rev.reconcile_reverse_decision is not None:
         guards[eff_sym].save()
     init_px = (
         Decimal(str(trade.price))
@@ -22279,6 +22477,11 @@ def run_execution(
         """
         nonlocal cached_ledger_sig, guards, stop_coverage_actions
         prev_guards = dict(guards)
+        row_generation = (
+            cached_scan_doc["generated_at_utc"]
+            if rows_map is not None and cached_scan_doc is not None
+            else None
+        )
         cal_trails = _get_calibration_trails()
         # The ledgers' state is noted before the rebuild reads them, not after: a row that
         # lands while it reads then shows as a change and starts another rebuild.
@@ -22297,6 +22500,7 @@ def run_execution(
                     farm,
                     positions,
                     existing_guards=guards,
+                    scan_generation=row_generation,
                     cancel_rest=cancel_entry_rest,
                     now_utc=now_dt,
                 )
@@ -22358,6 +22562,7 @@ def run_execution(
                             guard.spread_bps = cand_sp
                 _sync_guard_pyramid_metadata(
                     guard,
+                    scan_generation=row_generation,
                     macro_regime=(
                         cached_scan_doc.get("macro_regime", {}).get("regime")
                         if isinstance(cached_scan_doc, Mapping)
@@ -22736,6 +22941,7 @@ def run_execution(
                         farm,
                         positions,
                         existing_guards=guards,
+                        scan_generation=scan_generation,
                         cancel_rest=cancel_entry_rest,
                         now_utc=now_dt,
                     )
@@ -23227,7 +23433,9 @@ def run_execution(
         nonlocal ledger_rebuild_last_mono
         try:
             scan_st = scan_path.stat()
-        except FileNotFoundError:
+        except OSError:
+            for guard in guards.values():
+                _clear_guard_pyramid_metadata(guard)
             cached_scan_sig = None
             paper_scan_evidence.clear()
             cached_scan_doc = None
@@ -23235,8 +23443,15 @@ def run_execution(
             raise
         scan_sig = (scan_st.st_mtime_ns, scan_st.st_size, scan_st.st_ino)
         if scan_sig != cached_scan_sig or cached_scan_doc is None or cached_scan_ts is None:
-            doc = read_json_retry(scan_path)
-            scan_ts = datetime.fromisoformat(doc["generated_at_utc"])
+            try:
+                doc = read_json_retry(scan_path)
+                scan_ts = datetime.fromisoformat(doc["generated_at_utc"])
+                if scan_ts.tzinfo is None:
+                    raise ValueError("Missing scan timestamp timezone")
+            except Exception:
+                for guard in guards.values():
+                    _clear_guard_pyramid_metadata(guard)
+                raise
             cached_scan_sig = scan_sig
             paper_scan_evidence.clear()
             cached_scan_doc = doc
@@ -23262,7 +23477,11 @@ def run_execution(
         # on the next tick, and neither reads on the exit reserve. The one after a ledger
         # change runs no more often than LEDGER_REBUILD_MIN_INTERVAL_SECS. None of the lists
         # a rebuild starts from is read without a slot.
-        if not 0 <= (now - scan_ts).total_seconds() < 90:
+        if not 0 <= (now - scan_ts).total_seconds() < PAPER_SCANNER_BAR_FRESHNESS_SECS:
+            # Paper has no age veto. A changed generation still retires the old rows.
+            if is_live or doc["generated_at_utc"] != scan_generation:
+                for guard in guards.values():
+                    _clear_guard_pyramid_metadata(guard)
             if ledger_changed and ledger_rebuild_has_room():
                 cur_sess = current_session()
                 try:
@@ -23313,6 +23532,9 @@ def run_execution(
                 note_reconcile_recovered()
             return
         nonlocal disarmed_false_alarms_total, scan_deferred_since
+        # Even a deferred or failed rebuild cannot keep the previous signal alive.
+        for guard in guards.values():
+            _clear_guard_pyramid_metadata(guard)
         if not rebuild_read_room("new scanner generation"):
             # Item 835: no room for this generation's account refresh. Nothing is rebuilt, and
             # the candidates of the generation before it are cleared, as for a stale scan: the
@@ -24026,6 +24248,7 @@ def run_execution(
             row_meta = rows.get(g_sym)
             _sync_guard_pyramid_metadata(
                 guard,
+                scan_generation=scan_generation,
                 macro_regime=macro_regime,
                 stress_vix_level=macro_vix,
                 crash_detected=bool(macro_doc.get("crash_detected", False)),
@@ -24166,6 +24389,7 @@ def run_execution(
                     unprotected_shares_count=unprot_cnt,
                     entry_hold_held=bool(entry_hold["held"]),
                     check_spread=False,
+                    scan_generation=scan_generation,
                 )
                 if pre_reason is not None:
                     if pre_reason != "PYRAMID_COOLDOWN_ACTIVE":
@@ -24194,7 +24418,10 @@ def run_execution(
                                     )
                         except Exception:  # noqa: BLE001
                             LOG.debug("Pyramid quote lookup failed for %s", sym)
-                    if pyr_price is None or pyr_spread is None:
+                    if cached_scan_sig != _file_stat_sig(scan_path):
+                        # A scan replaced during the quote lookup awaits the next refresh.
+                        _clear_guard_pyramid_metadata(guard)
+                    elif pyr_price is None or pyr_spread is None:
                         # Asked again no sooner than a blocked add is: the lookup runs under
                         # ``lock`` on the trade path.
                         guard.last_pyramid_mono = time.monotonic()
@@ -25209,6 +25436,7 @@ def run_execution(
                     else None
                 ),
                 auto_leverage_decision=resolved_auto_dec,
+                pyramid_scan_generation=scan_generation,
             )
             macro_doc_entry = (
                 cached_scan_doc.get("macro_regime")
@@ -25218,6 +25446,7 @@ def run_execution(
             )
             _sync_guard_pyramid_metadata(
                 guards[sym],
+                scan_generation=scan_generation,
                 macro_regime=(macro_doc_entry.get("regime") if macro_doc_entry else None),
                 stress_vix_level=_macro_stress_vix(macro_doc_entry),
                 crash_detected=(
@@ -26663,9 +26892,12 @@ def _read_json_mapping(path: Path) -> Mapping[str, Any] | None:
     return loaded if isinstance(loaded, Mapping) else None
 
 
-def _load_mtf_sync_from_dir(manifest_dir: Path) -> tuple[dict[str, Any] | None, int | None]:
+def _load_mtf_sync_from_dir(
+    manifest_dir: Path, doc: Mapping[str, Any] | None = None
+) -> tuple[dict[str, Any] | None, int | None]:
     """Load cached MTF market sync summary and integer macro regime from manifest_dir."""
-    doc = _read_json_mapping(manifest_dir / "live_whole_market_movers_manifest.json")
+    if doc is None:
+        doc = _read_json_mapping(manifest_dir / "live_whole_market_movers_manifest.json")
     if doc is not None:
         raw_sync = doc.get("market_indicator_mtf_sync")
         raw_macro = doc.get("macro_regime")
@@ -26686,10 +26918,11 @@ def _load_mtf_sync_from_dir(manifest_dir: Path) -> tuple[dict[str, Any] | None, 
 
 
 def _lookup_mover_context(
-    manifest_dir: Path, symbol: str
+    manifest_dir: Path, symbol: str, doc: Mapping[str, Any] | None = None
 ) -> tuple[dict[str, Any] | None, dict[str, Any] | None, dict[str, dict[str, Any]] | None]:
     """Read mover entry, market_indicator_mtf_sync, and market rows from manifest_dir."""
-    doc = _read_json_mapping(manifest_dir / "live_whole_market_movers_manifest.json")
+    if doc is None:
+        doc = _read_json_mapping(manifest_dir / "live_whole_market_movers_manifest.json")
     sym_u = symbol.strip().upper()
     market_rows: dict[str, dict[str, Any]] | None = None
     entry_row: dict[str, Any] | None = None
@@ -26709,8 +26942,10 @@ def _lookup_mover_context(
     return entry_row, mtf_sync, market_rows
 
 
-def _lookup_mover_entry(manifest_dir: Path, symbol: str) -> dict[str, Any] | None:
-    row, _, _ = _lookup_mover_context(manifest_dir, symbol)
+def _lookup_mover_entry(
+    manifest_dir: Path, symbol: str, doc: Mapping[str, Any] | None = None
+) -> dict[str, Any] | None:
+    row, _, _ = _lookup_mover_context(manifest_dir, symbol, doc)
     return row
 
 
@@ -26727,8 +26962,10 @@ def _read_unprotected_shares_count(manifest_dir: Path) -> int | None:
     return doc["unprotected_shares_count"]
 
 
-def _lookup_mover_prior_close(manifest_dir: Path, symbol: str) -> Decimal | None:
-    row = _lookup_mover_entry(manifest_dir, symbol)
+def _lookup_mover_prior_close(
+    manifest_dir: Path, symbol: str, doc: Mapping[str, Any] | None = None
+) -> Decimal | None:
+    row = _lookup_mover_entry(manifest_dir, symbol, doc)
     if row is None:
         return None
     raw = row.get("prior_close")

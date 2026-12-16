@@ -593,8 +593,10 @@ def test_cbrs_playback_profile_not_dropped_and_mtf_short_side_not_flipped(
 
     def _snap(px: float, prev: float, dvol: float) -> SimpleNamespace:
         return SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
-            latest_quote=SimpleNamespace(bid_price=px - 0.02, ask_price=px + 0.02),
+            latest_trade=SimpleNamespace(timestamp=now_utc, price=px),
+            latest_quote=SimpleNamespace(
+                timestamp=now_utc, bid_price=px - 0.02, ask_price=px + 0.02
+            ),
             daily_bar=SimpleNamespace(
                 open=prev, high=px + 0.2, low=px - 0.2, close=px, volume=dvol, vwap=px
             ),

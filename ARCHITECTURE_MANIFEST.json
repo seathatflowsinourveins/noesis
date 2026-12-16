@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 49,
+    "total_adrs": 50,
     "counts_by_status": {
-      "accepted": 45,
+      "accepted": 46,
       "superseded": 4
     },
     "supersession_edges": [
@@ -242,8 +242,8 @@
         "ADR-0044",
         "ADR-0046",
         "ADR-0048",
-        "ADR-0050",
-        "ADR-0051"
+        "ADR-0052",
+        "ADR-0053"
       ],
       "L10": [
         "ADR-0001",
@@ -264,7 +264,8 @@
         "ADR-0045",
         "ADR-0049",
         "ADR-0050",
-        "ADR-0051"
+        "ADR-0052",
+        "ADR-0053"
       ],
       "L11": [
         "ADR-0001",
@@ -366,8 +367,8 @@
         "ADR-0047",
         "ADR-0048",
         "ADR-0049",
-        "ADR-0050",
-        "ADR-0051"
+        "ADR-0052",
+        "ADR-0053"
       ],
       "L5": [
         "ADR-0001",
@@ -392,7 +393,8 @@
         "ADR-0044",
         "ADR-0045",
         "ADR-0048",
-        "ADR-0051"
+        "ADR-0050",
+        "ADR-0053"
       ],
       "L6": [
         "ADR-0001",
@@ -414,7 +416,7 @@
         "ADR-0043",
         "ADR-0048",
         "ADR-0049",
-        "ADR-0051"
+        "ADR-0053"
       ],
       "L7": [
         "ADR-0001",
@@ -444,7 +446,8 @@
         "ADR-0024",
         "ADR-0025",
         "ADR-0041",
-        "ADR-0043"
+        "ADR-0043",
+        "ADR-0050"
       ],
       "L9": [
         "ADR-0001",
@@ -464,12 +467,13 @@
         "ADR-0041",
         "ADR-0043",
         "ADR-0044",
-        "ADR-0048"
+        "ADR-0048",
+        "ADR-0050"
       ]
     },
-    "fitness_bound_accepted_ratio": "45/45",
+    "fitness_bound_accepted_ratio": "46/46",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "34f599077c944f4fc066a143a4b12dc8923bf4a261d6b3167b3b87fe9a5d0f12"
+    "corpus_sha256": "c4eb04f9810e83e47b2e1865458fa64ecfda1c5b83e9cd332d52ae9bfa816273"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -479,7 +483,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "60/60",
+    "src_files_mapped_ratio": "61/61",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 58,
@@ -778,7 +782,8 @@
         "docs/adr/ADR-0048.md",
         "docs/adr/ADR-0049.md",
         "docs/adr/ADR-0050.md",
-        "docs/adr/ADR-0051.md"
+        "docs/adr/ADR-0052.md",
+        "docs/adr/ADR-0053.md"
       ]
     },
     "L7": {
@@ -1251,7 +1256,8 @@
     "docs/adr/ADR-0048.md",
     "docs/adr/ADR-0049.md",
     "docs/adr/ADR-0050.md",
-    "docs/adr/ADR-0051.md",
+    "docs/adr/ADR-0052.md",
+    "docs/adr/ADR-0053.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/evidence/prewall-early-entry/data_wall_receipt.json",
@@ -1440,6 +1446,7 @@
     "src/tier0_sota/engine.py",
     "src/tier0_sota/live/__init__.py",
     "src/tier0_sota/live/after_alert_manifest.py",
+    "src/tier0_sota/live/alert_after_manifest.py",
     "src/tier0_sota/live/alert_pregate.py",
     "src/tier0_sota/live/all_market_sector_ranker.py",
     "src/tier0_sota/live/compounding_feedback.py",
@@ -1494,6 +1501,7 @@
     "src/tier0_sota/tv/tickets.py",
     "src/tier0_sota/tv/tv_alert_publication.v1.schema.json",
     "src/tier0_sota/tv/tv_publication_receipt.v1.schema.json",
+    "src/tier0_sota/tv/tv_subminute_alert_receipt.v1.schema.json",
     "src/tier0_sota/tv/tv_watchlist_sync_payload.v2.schema.json",
     "tests/alpaca_sim.py",
     "tests/conftest.py",
@@ -1632,6 +1640,7 @@
     "tests/test_grand_market_ranking.py",
     "tests/test_grand_market_ranking_display_contract.py",
     "tests/test_grand_reset_kit.py",
+    "tests/test_grand_tv_gaps_resolution.py",
     "tests/test_h111_pit_panel.py",
     "tests/test_h112_study.py",
     "tests/test_h113_study.py",
@@ -1649,6 +1658,7 @@
     "tests/test_item1030_paper_sizing.py",
     "tests/test_item1131_external_adoption.py",
     "tests/test_item1143_publication.py",
+    "tests/test_item1184_scan_generation.py",
     "tests/test_item291_account_buckets_and_reviewer_pick.py",
     "tests/test_item425_option_a_observability_and_clean_install.py",
     "tests/test_item501_observer_bounded_timeout.py",
@@ -1693,6 +1703,7 @@
     "tests/test_live_unit_flags.py",
     "tests/test_margin_pyramid_convergence.py",
     "tests/test_marimo_live_movers_panel.py",
+    "tests/test_master1150.py",
     "tests/test_mcp_server.py",
     "tests/test_ml4t_shap_tearsheets.py",
     "tests/test_mover_observations.py",

@@ -355,7 +355,7 @@ why = "Compare BacktestEngine with LiveNode using native sandbox execution and t
 how = "integrate"
 upstream = "alpaca-py"
 secondary_upstreams = ["polars", "edgartools"]
-feature = "Whole-market 24/5 extreme-mover scanner with nine-state quote admission and signed diagnostic rankings (ADR-0051) (Alpaca SIP/BOATS + FINRA TRF Exchange.D block/carryover + OPRA UOA/GEX + news/corp-actions + offline-first edgartools PIT SEC catalysts + UV buildup), PIT-calibrated 5-tier taxonomy/min_trailing_pct & post-selection exchange/ETB lookup"
+feature = "Whole-market 24/5 extreme-mover scanner with per-symbol quote admission and signed diagnostic rankings (ADR-0053) (Alpaca SIP/BOATS + FINRA TRF Exchange.D block/carryover + OPRA UOA/GEX + news/corp-actions + offline-first edgartools PIT SEC catalysts + UV buildup), PIT-calibrated 5-tier taxonomy/min_trailing_pct & post-selection exchange/ETB lookup"
 why = "Uses official alpaca-py data/trading/option/news clients and offline-first causal edgartools SEC catalyst enrichment with zero banned libraries"
 
 [files."src/tier0_sota/live/ibkr_submitter.py"]
@@ -410,9 +410,9 @@ why = "Enforces bounded low-cardinality OTel/Prometheus GenAI model attributes u
 [files."src/tier0_sota/live/tca_parity.py"]
 how = "integrate"
 upstream = "nautilus_trader"
-secondary_upstreams = ["duckdb", "polars", "pydantic"]
-feature = "Shadow-replay live/paper-vs-backtest TCA parity reconciliation replaying Paper Farm fills & tape through NautilusTrader v2 BacktestNode/BacktestEngine -> stratified tca_parity_reconciliation_manifest.json (symbol, session_bucket[PRE/RTH/AFTER/OVN], order_type, leg[LONG/SHORT]) & closed-loop FillModel/BE+fee recommendations"
-why = "Closes the live/paper-to-simulation execution calibration loop directly inside NautilusTrader v2 and read-only per-lane DuckDB ledgers"
+secondary_upstreams = ["duckdb", "polars", "pydantic", "alpaca-py", "mlflow"]
+feature = "NautilusTrader v2 shadow replay and stratified TCA calibration, signed Alpaca activity reconciliation by origin, and advisory ADR-0045 evidence via MlflowClient"
+why = "Compare fills with simulation, distinguish short borrow from account costs, and verify scoped ledger receipts and native artifact readback without publishing raw activities or changing order eligibility"
 
 [files."src/tier0_sota/live/compounding_feedback.py"]
 how = "integrate"
@@ -467,15 +467,15 @@ why = "Delegates cross-sectional window ranking and strict schema validation to 
 how = "integrate"
 upstream = "polars"
 secondary_upstreams = ["duckdb", "pyarrow", "pydantic"]
-feature = "All-Market 5-Pillar Quant & 11-GICS Sector Rotation Ranker (tier0.all-market-sector-rank.v1) with deterministic SEC 4-digit SIC -> 11 GICS sector mapping, direct ETF recognition, Polars/DuckDB SQL exact parity (<1e-9), locked H128 anti-chase ceiling, observed versus proxy AVWAP and offline scenario cohorts (ADR-0050 and ADR-0051), zero-truncation unified live snapshot loader, atomic Parquet persistence, and advisory-only order_eligible=False"
+feature = "All-Market 5-Pillar Quant & 11-GICS Sector Rotation Ranker (tier0.all-market-sector-rank.v1) with deterministic SEC 4-digit SIC -> 11 GICS sector mapping, direct ETF recognition, Polars/DuckDB SQL exact parity (<1e-9), locked H128 anti-chase ceiling, observed versus proxy AVWAP and offline scenario cohorts (ADR-0052 and ADR-0053), offline only, no ranking-derived action or display, order_eligible=False"
 why = "Delegates vectorized cross-sector window ranking, SQL parity verification, atomic Parquet persistence, and Pydantic v2 schema validation to pinned OSI upstreams strictly off the execution order path"
 
 [files."src/tier0_sota/live/conformal_sector_risk.py"]
 how = "integrate"
 upstream = "mapie"
 secondary_upstreams = ["skfolio", "arch", "scikit-learn", "polars", "duckdb"]
-feature = "Causal MAPIE 1.6.0 SplitConformalRegressor false-breakout disarmer (pre-wall FIT_CUTOFF_UTC <= 2026-10-01, canonical SHA-256 JSON replay artifact) and skfolio HierarchicalRiskParity + arch GARCH(1,1) 11-GICS sector volatility shrink-only risk-sizing cap with Polars/DuckDB aggregation parity (atol <= 1e-12) and advisory-only order_eligible=False"
-why = "Delegates split-conformal prediction intervals, hierarchical risk parity sector budgets, conditional volatility estimation, and SQL/DataFrame parity checks to locked OSI upstreams strictly off the execution order path"
+feature = "Causal MAPIE 1.6.0 SplitConformalRegressor with canonical SHA-256 JSON replay, TimeSeriesRegressor ACI with BlockBootstrap and offline four-arm shadow ablation through FIT_CUTOFF_UTC (2026-10-01T23:59:59Z). Shrink-only 11-GICS sizing uses skfolio HierarchicalRiskParity and arch one-step GARCH(1,1) variance with Polars/DuckDB exact Decimal gross and return parity (atol <= 1e-12). Advisory only, order_eligible=False"
+why = "Pinned upstreams provide split and sequential prediction intervals, block resampling, sector budgets, variance forecasts and independent aggregate checks. The offline comparison separates bounded coverage from unconditional ACI coverage and has no execution path."
 
 [files."src/tier0_sota/live/alert_pregate.py"]
 how = "integrate"
@@ -504,6 +504,13 @@ upstream = "pydantic"
 secondary_upstreams = ["sqlite3"]
 feature = "Durable SQLite WAL crash-recovery idempotent batch alert grader pinned to frozen R5 SHA-256 (0f8160b7...) with $0-token DetPreGate short-circuit, zero duplicate classifier calls on resume, order_eligible=False, and zero LLM SDK imports inside src/tier0_sota/live/"
 why = "Provides crash-recoverable off-hot-path post-alert grading checkpoints on stdlib sqlite3 WAL and Pydantic v2 while obeying the no-llm-on-execution-hot-path AST boundary"
+
+[files."src/tier0_sota/live/alert_after_manifest.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["polars", "decimal"]
+feature = "Unified tier0.alert-after-performance-manifest.v1 JSON and Polars Parquet export builder combining DetPreGate, DurableAlertBatchGrader (Frozen R5), and strict-causal SipOutcomeGrader with MFE/MAE, reversal timing, 10:1 false-positive audit, delay/venue attribution, Oct 2-15 holdout hard-block, order_eligible=False, and zero custom HTTP server"
+why = "Delegates typed manifest contracts, exact Decimal excursion/PF arithmetic, and local synthetic Parquet serialization directly to pinned Pydantic v2, Polars, and stdlib Decimal"
 
 [files."scripts/run_wsl_24x5_daemon.py"]
 how = "integrate"
@@ -556,7 +563,7 @@ why = "Pydantic validates the display and preview contracts. DuckDB transactions
 how = "integrate"
 upstream = "pydantic"
 secondary_upstreams = ["nautilus_trader", "pinescript-mcp", "finos-workspace-plugins"]
-feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack with bridge BOATS/SIP 23x5 timing and Paper Farm RPM resolution (ADR-0051), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
+feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack with bridge BOATS/SIP 23x5 timing and Paper Farm RPM resolution (ADR-0053), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
 why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
 
 [files."src/tier0_sota/conviction.py"]
@@ -570,14 +577,14 @@ why = "Bridges general research conviction into active 24/5 scanner ranking, Tra
 how = "build-on"
 upstream = "TradingView/ta/10"
 secondary_upstreams = ["TradingView/TechnicalRating/3", "STD;VWAP", "STD;Supertrend", "STD;Relative%1Volume%1at%1Time", "STD;UP_DOWN_Volume", "STD;Technical%1Ratings"]
-feature = "Pane-0 24/5 display-only indicator gating entries on official TradingView/TechnicalRating/3 tvtr.calcRatingAll(), ta.supertrend(3.0, 10) + 3/5 MTF sync, TradingView/ta/10 RVOL@Time & intrabar CVD, STD;VWAP +/-1s/+/-2s reconcile/EOD-flat exit geometry, Decisive-Moment disarmer, Rule-612 lossless trailing HUD & TvAlertV1 JSON"
+feature = "Pane-0 24/5 display-only indicator with BOATS/SIP schedule parity (ADR-0053) gating signals on official TradingView/TechnicalRating/3 tvtr.calcRatingAll(), ta.supertrend(3.0, 10) + 3/5 MTF sync, TradingView/ta/10 RVOL@Time & intrabar CVD, STD;VWAP +/-1s/+/-2s reconcile/EOD-flat exit geometry, Decisive-Moment disarmer, Rule-612 lossless trailing HUD & TvAlertV1 JSON"
 why = "Delegates RVOL@Time, intrabar CVD, Supertrend, VWAP stdev bands, VWAP-reconcile exit geometry, and technical ratings strictly to official TradingView libraries and pre-wall study thresholds with zero ad-hoc scalp defaults"
 
 [files."pine/tier0_sota_strategy_24x5.pine"]
 how = "build-on"
 upstream = "TradingView/ta/10"
 secondary_upstreams = ["TradingView/TechnicalRating/3", "STD;VWAP", "STD;Supertrend", "STD;Technical%1Ratings%1Strategy"]
-feature = "Pane-0 Strategy Tester & Deep Backtesting script with Dec-6 BOATS/SIP 23x5 badges and fill-linked protection (ADR-0051), mechanically gating strategy.entry() on official TradingView/TechnicalRating/3 tv_rating_all consensus, ta.supertrend(3.0, 10) + 3/5 MTF alignment, Decisive-Moment dec_gate_ok, TradingView/ta/10 RVOL@Time/CVD, STD;VWAP reconcile + RTH EOD-flat exits, and native strategy.risk.max_intraday_loss() with Rule-612 4-tier progressive trailing"
+feature = "Pane-0 Strategy Tester & Deep Backtesting script with Dec-6 BOATS/SIP 23x5 badges and fill-linked protection (ADR-0053), mechanically gating strategy.entry() on official TradingView/TechnicalRating/3 tv_rating_all consensus, ta.supertrend(3.0, 10) + 3/5 MTF alignment, Decisive-Moment dec_gate_ok, TradingView/ta/10 RVOL@Time/CVD, STD;VWAP reconcile + RTH EOD-flat exits, and native strategy.risk.max_intraday_loss() with Rule-612 4-tier progressive trailing"
 why = "Enforces zero-self-invention entry gating and calibrated VWAP-reconcile / EOD-flat exit parity directly inside TradingView's official Pine v6 strategy engine and MCP compiler"
 
 [files."pine/tier0_market_regime.pine"]
