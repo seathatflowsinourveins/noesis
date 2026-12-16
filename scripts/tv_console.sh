@@ -93,17 +93,20 @@ tv_tickets() {
   if [[ -n "$venue_profile" ]]; then
     t_args+=(--venue-profile "$venue_profile")
   fi
-  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${t_args[@]}"
+  TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${t_args[@]}" || return $?
   if [[ -f "${TIER0_PACK_DIR}/LIVE_HALF_AUTO_ORDER_TICKETS.md" ]]; then
     cat "${TIER0_PACK_DIR}/LIVE_HALF_AUTO_ORDER_TICKETS.md"
   fi
 }
 
 tv_handles() {
+  local TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}"
+  export TIER0_ALPACA_RPM
   local py
   py="$(_tier0_python)"
   PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" \
-    "$py" -B -m tier0_sota.tv.tickets --show-handles
+    "$py" -B -m tier0_sota.tv.tickets --show-handles "$@"
 }
 
 tv_presets() {
@@ -221,19 +224,10 @@ tv_watchlist_payload() {
 }
 
 tv_sync_pine() {
-  mkdir -p "${TIER0_PACK_DIR}"
-  local f dest sha
-  local -a digest=(sha256sum)
-  if ! command -v sha256sum >/dev/null 2>&1; then
-    digest=(shasum -a 256)
-  fi
-  for f in "${TIER0_REPO_ROOT}"/pine/*.pine; do
-    [[ -f "$f" ]] || continue
-    dest="${TIER0_PACK_DIR}/$(basename "$f")"
-    cp -f "$f" "$dest"
-    sha="$("${digest[@]}" "$dest" | awk '{print $1}')"
-    printf '[PINE-SYNC] %s sha256=%s\n' "$(basename "$f")" "$sha"
-  done
+  local py
+  py="$(_tier0_python)"
+  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" \
+    "$py" -B -m tier0_sota.tv.tickets --sync-pine "${TIER0_REPO_ROOT}/pine" --out-dir "$TIER0_PACK_DIR"
 }
 
 _tv_copy_pine_file() {
@@ -1040,6 +1034,8 @@ tv_land() {
 tv_e2e() {
   local venue="ALPACA"
   local venue_profile=""
+  local TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}"
+  export TIER0_ALPACA_RPM
   local skip_live_scan="0"
   local skip_tests="0"
   while [[ $# -gt 0 ]]; do
@@ -1074,6 +1070,16 @@ tv_e2e() {
         ;;
     esac
   done
+  case "${venue_profile:-${TIER0_VENUE_PROFILE:-}}" in
+    ALPACA_PAPER_200) TIER0_ALPACA_RPM=200 ;;
+    ALPACA_PAPER_1000) TIER0_ALPACA_RPM=1000 ;;
+  esac
+  case "$TIER0_ALPACA_RPM" in
+    ALPACA_PAPER_200) TIER0_ALPACA_RPM=200 ;;
+    ALPACA_PAPER_1000) TIER0_ALPACA_RPM=1000 ;;
+    200|1000) ;;
+    *) printf '[ERR] Invalid paper RPM profile\n' >&2; return 2 ;;
+  esac
   local py
   py="$(_tier0_python)"
   local key_file="${FNOX_AGE_KEY_FILE:-${HOME}/.config/fnox/age.txt}"
@@ -1098,7 +1104,9 @@ tv_e2e() {
       env "${scan_env[@]}" \
         fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner \
           --observe --manifest-dir "${TIER0_MANIFEST_DIR}"
-    ) || printf '[WARN] Live Paper observation scan failed; continuing with local manifests.\n' >&2
+    ) || { printf '[VERDICT: FAILED] Paper observation scan failed.\n' >&2; return 1; }
+  else
+    skip_live_scan=1
   fi
   local ticket_args=("$venue")
   if [[ -n "$venue_profile" ]]; then
@@ -1106,7 +1114,7 @@ tv_e2e() {
   fi
   tv_tickets "${ticket_args[@]}" >/dev/null
   tv_sync_pine
-  tv_handles >/dev/null
+  tv_handles --venue-profile "ALPACA_PAPER_${TIER0_ALPACA_RPM}" >/dev/null
   tv_audit >/dev/null
   if [[ "$skip_tests" == "0" ]]; then
     (
@@ -1116,7 +1124,11 @@ tv_e2e() {
       "$py" -m pytest -q tests/test_tv_automation.py
     )
   fi
-  printf '[VERDICT: PASS] TV automation pack sync, 1000/3000rpm handles, ruff, ty, Pine parity, and pytest verified.\n'
+  if [[ "$skip_tests" == 1 || "$skip_live_scan" == 1 ]]; then
+    printf '[VERDICT: INCOMPLETE] scan_skipped=%s tests_skipped=%s Alpaca RPM=%s\n' "$skip_live_scan" "$skip_tests" "$TIER0_ALPACA_RPM"
+    return 1
+  fi
+  printf '[VERDICT: PASS] Paper scan, tickets, handles, Pine parity and tests verified. Alpaca RPM=%s\n' "$TIER0_ALPACA_RPM"
 }
 
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then

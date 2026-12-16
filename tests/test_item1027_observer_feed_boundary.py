@@ -312,7 +312,12 @@ def test_boundary_writes_nothing_until_first_closed_bar(tmp_path: Path, monkeypa
     bars.append(
         SimpleNamespace(timestamp=now, open=20.0, high=21.0, low=20.0, close=21.0, volume=50000)
     )
-    scan_at(now + timedelta(minutes=1))
+    # Supply a real second-minute price pair. An unverified empty observation
+    # is not a successful publication after the feed handoff.
+    next_minute = now + timedelta(minutes=1)
+    snapshot.latest_trade.timestamp = next_minute
+    snapshot.latest_quote = SimpleNamespace(timestamp=next_minute, bid_price=20.99, ask_price=21.01)
+    scan_at(next_minute)
     for name in (
         MOVERS,
         ranker.LIVE_5PILLAR_PARQUET_FILENAME,

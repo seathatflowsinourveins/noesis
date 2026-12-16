@@ -6,8 +6,9 @@ import hashlib
 import json
 import math
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
+from fractions import Fraction
 from pathlib import Path
 
 import numpy as np
@@ -36,7 +37,7 @@ def _samples() -> tuple[list[BreakoutObservation], list[BreakoutObservation]]:
     rng = np.random.default_rng(23)
     rows = [
         BreakoutObservation(
-            ts_utc=WALL - timedelta(minutes=127 - i),
+            ts_utc=WALL - timedelta(minutes=128 - i),
             features=(float(x), float(y)),
             target_bps=float(40 * x + 3 * y + noise),
         )
@@ -54,7 +55,7 @@ def test_exact_mapie_interval_and_cost_gate() -> None:
     ).conformalize(np.array([r.features for r in cal]), np.array([r.target_bps for r in cal]))
     for features, weak in [((0.2, 0.0), True), ((2.0, 0.0), False)]:
         point, interval = reference.predict_interval(np.array([features]))
-        result = engine.evaluate_candidate(features, roundtrip_cost_bps=4.0)
+        result = engine.evaluate_candidate(features, as_of_utc=WALL, roundtrip_cost_bps=4.0)
         assert result.point_pred_bps == point[0]
         assert result.lower_bound_bps == interval[0, 0, 0]
         assert result.upper_bound_bps == interval[0, 1, 0]
@@ -66,7 +67,9 @@ def test_exact_mapie_interval_and_cost_gate() -> None:
         assert result.order_eligible is False
 
     # Strict inequality at the threshold, even for a strong candidate.
-    edge = engine.evaluate_candidate((2.0, 0.0), roundtrip_cost_bps=float(interval[0, 0, 0]) / 2)
+    edge = engine.evaluate_candidate(
+        (2.0, 0.0), as_of_utc=WALL, roundtrip_cost_bps=float(interval[0, 0, 0]) / 2
+    )
     assert edge.disarmed and edge.disarm_reason == "CONFORMAL_LOWER_BOUND_BELOW_COST"
 
 
@@ -89,9 +92,10 @@ def test_bad_fit_disarms_even_after_a_valid_fit(which: str, invalid: str) -> Non
         }[invalid]
     with pytest.raises(ValueError):
         engine.fit(train, cal)
-    result = engine.evaluate_candidate((2.0, 0.0), roundtrip_cost_bps=4.0)
+    result = engine.evaluate_candidate((2.0, 0.0), as_of_utc=WALL, roundtrip_cost_bps=4.0)
     assert result.disarmed and result.disarm_reason == "CONFORMAL_UNCALIBRATED"
     assert result.calibration_samples == 0 and result.lower_bound_bps is None
+    assert result.last_label_utc is None
     assert result.order_eligible is False
     with pytest.raises(ValueError):
         engine.export_artifact()
@@ -117,9 +121,12 @@ def test_wall_cannot_be_relaxed_or_splits_overlap() -> None:
 
 def test_earlier_cutoff_is_inclusive_and_checks_split_order() -> None:
     train, cal = _samples()
-    cutoff = cal[-2].ts_utc
+    cutoff = cal[-1].ts_utc
     engine = ConformalBreakoutDisarmer(fit_cutoff_utc=cutoff).fit(train, cal[:-1])
-    assert engine.evaluate_candidate((2.0, 0.0), roundtrip_cost_bps=1).fit_cutoff_utc == cutoff
+    assert (
+        engine.evaluate_candidate((2.0, 0.0), as_of_utc=cutoff, roundtrip_cost_bps=1).fit_cutoff_utc
+        == cutoff
+    )
     train[3], train[4] = train[4], train[3]
     with pytest.raises(ValueError, match="chronological"):
         engine.fit(train, cal[:-1])
@@ -128,16 +135,16 @@ def test_earlier_cutoff_is_inclusive_and_checks_split_order() -> None:
 @pytest.mark.parametrize("value", [math.nan, math.inf, -math.inf])
 def test_non_finite_candidates_and_costs_are_disarmed(value: float) -> None:
     engine = ConformalBreakoutDisarmer()
-    unfit = engine.evaluate_candidate((1.0, 2.0), roundtrip_cost_bps=1.0)
+    unfit = engine.evaluate_candidate((1.0, 2.0), as_of_utc=WALL, roundtrip_cost_bps=1.0)
     assert unfit.disarmed and unfit.disarm_reason == "CONFORMAL_UNCALIBRATED"
     engine.fit(*_samples())
     for features, cost in [((value, 0.0), 1.0), ((1.0, 2.0), value)]:
-        result = engine.evaluate_candidate(features, roundtrip_cost_bps=cost)
+        result = engine.evaluate_candidate(features, as_of_utc=WALL, roundtrip_cost_bps=cost)
         assert result.disarmed and result.disarm_reason == "CONFORMAL_NON_FINITE_FEATURES"
         assert result.point_pred_bps is result.lower_bound_bps is result.upper_bound_bps is None
         assert result.order_eligible is False
     with pytest.raises(ValueError):
-        engine.evaluate_candidate((1.0, 2.0), roundtrip_cost_bps=-1.0)
+        engine.evaluate_candidate((1.0, 2.0), as_of_utc=WALL, roundtrip_cost_bps=-1.0)
 
 
 def _digest(payload: dict) -> str:
@@ -157,8 +164,8 @@ def test_artifact_replays_and_checks_provenance_and_clocks() -> None:
     )
     restored = ConformalBreakoutDisarmer.from_artifact(artifact)
     assert restored.export_artifact() == artifact
-    assert restored.evaluate_candidate((1.0, 2.0), roundtrip_cost_bps=4.0) == (
-        model.evaluate_candidate((1.0, 2.0), roundtrip_cost_bps=4.0)
+    assert restored.evaluate_candidate((1.0, 2.0), as_of_utc=WALL, roundtrip_cost_bps=4.0) == (
+        model.evaluate_candidate((1.0, 2.0), as_of_utc=WALL, roundtrip_cost_bps=4.0)
     )
     digest = artifact.pop("provenance_sha256")
     assert digest == _digest(artifact)
@@ -240,7 +247,9 @@ def test_garch_volatility_and_cap(
         dist="normal",
         rescale=False,
     ).fit(disp="off")
-    expected = float(reference.conditional_volatility[-1]) * math.sqrt(252) / 100
+    expected = (
+        math.sqrt(reference.forecast(horizon=1, method="analytic").variance.iat[0, 0] * 252) / 100
+    )
     assert result.garch_ann_vol == pytest.approx(expected, abs=1e-12)
     assert result.sector == sector and result.hrp_weight == fitted.sector_weights[sector]
     assert result.vol_regime == regime
@@ -379,6 +388,164 @@ def test_polars_duckdb_parity_includes_short_gross_and_separate_dates() -> None:
             )
     with pytest.raises(ValueError):
         aggregate_sector_returns_and_exposure(rows, as_of_utc=earlier)
+
+
+def test_split_replay_clock_and_threshold() -> None:
+    train, cal = _samples()
+    last = cal[-1].ts_utc
+    cutoff = last + timedelta(seconds=30)
+    direct = ConformalBreakoutDisarmer(fit_cutoff_utc=cutoff).fit(train, cal)
+    artifact = direct.export_artifact()
+    offset = timezone(timedelta(hours=-4))
+    row = max(train, key=lambda r: r.target_bps)
+    for model in (direct, ConformalBreakoutDisarmer.from_artifact(artifact)):
+        with pytest.raises(TypeError):
+            model.evaluate_candidate(row.features, roundtrip_cost_bps=1)  # ty: ignore[missing-argument]
+        for invalid in (
+            row.ts_utc,
+            last,
+            last.astimezone(offset),
+            last.replace(tzinfo=None),
+            WALL,
+            AFTER,
+        ):
+            with pytest.raises(ValueError):
+                model.evaluate_candidate(row.features, as_of_utc=invalid, roundtrip_cost_bps=1)
+        ok = model.evaluate_candidate(
+            row.features, as_of_utc=cutoff.astimezone(offset), roundtrip_cost_bps=1
+        )
+        assert not ok.disarmed and not ok.order_eligible
+        assert ok.last_label_utc == last and ok.fit_cutoff_utc == cutoff
+        assert ok.as_of_utc == cutoff and ok.as_of_utc.tzinfo is UTC
+        assert ok.lower_bound_bps is not None
+        edge = model.evaluate_candidate(
+            row.features, as_of_utc=cutoff, roundtrip_cost_bps=ok.lower_bound_bps / 2
+        )
+        assert edge.disarm_reason == "CONFORMAL_LOWER_BOUND_BELOW_COST"
+
+    del artifact["provenance_sha256"]
+    artifact["last_label_utc"] = row.ts_utc.isoformat()
+    with pytest.raises(ValueError, match="metadata"):
+        ConformalBreakoutDisarmer.from_artifact(
+            {**artifact, "provenance_sha256": _digest(artifact)}
+        )
+
+
+def test_last_shock_changes_next_sector_budget(panel: pl.DataFrame) -> None:
+    daily = np.random.default_rng(3).normal(0, 0.005, 256)
+    for shock in (False, True):
+        if shock:
+            daily[-1] = -0.08
+        fit = arch_model(daily * 100, mean="zero", vol="garch", p=1, q=1, rescale=False).fit(
+            disp="off"
+        )
+        omega, alpha, beta = fit.params
+        variance = (
+            omega + alpha * (100 * daily[-1]) ** 2 + beta * fit.conditional_volatility[-1] ** 2
+        )
+        engine = SectorRiskCapEngine().fit(panel.with_columns(XLK=pl.Series(daily)), as_of_utc=WALL)
+        decision = engine.evaluate_sector("XLK", live_sector_gross_pct=ZERO, proposed_gross_pct=ONE)
+        assert decision.garch_ann_vol == pytest.approx(math.sqrt(252 * variance) / 100, abs=1e-12)
+        assert decision.vol_regime == ("STRESS" if shock else "CALM")
+        assert decision.capped is shock and not decision.order_eligible
+
+
+@pytest.mark.parametrize(
+    "variance",
+    [
+        None,
+        [],
+        [[1, 2]],
+        [[0]],
+        [[-1]],
+        [[math.nan]],
+        [[math.inf]],
+        RuntimeError("forecast unavailable"),
+    ],
+    ids=["missing", "empty", "shape", "zero", "negative", "nan", "inf", "unavailable"],
+)
+def test_invalid_variance_blocks_sizing(
+    panel: pl.DataFrame, monkeypatch: pytest.MonkeyPatch, variance: object
+) -> None:
+    from types import SimpleNamespace
+
+    from arch.univariate.base import ARCHModelResult
+
+    def forecast(*args: object, **kwargs: object) -> SimpleNamespace:
+        if isinstance(variance, RuntimeError):
+            raise variance
+        return SimpleNamespace(variance=variance)
+
+    monkeypatch.setattr(ARCHModelResult, "forecast", forecast)
+    engine = SectorRiskCapEngine().fit(panel, as_of_utc=WALL)
+    decision = engine.evaluate_sector("XLK", live_sector_gross_pct=ZERO, proposed_gross_pct=ONE)
+    assert decision.cap_reason == "GARCH_UNAVAILABLE" and decision.proposed_size_multiplier == ZERO
+
+
+def _positions(exposures: list[Decimal]) -> pl.DataFrame:
+    return pl.DataFrame(
+        {
+            "ts_utc": [WALL] * len(exposures),
+            "sector": ["XLK"] * len(exposures),
+            "daily_return": [0.01] * len(exposures),
+            "exposure_pct": exposures,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        (["0.3"] * 3, "0.9"),
+        (["21.9", "0.000000000000001"], "21.900000000000001"),
+        (["0.022"] * 1000, "22"),
+        (["-1e-38"], "1e-38"),
+        (
+            ["21.9", "-0.099999999999999999999999999999999999"],
+            "21.999999999999999999999999999999999999",
+        ),
+    ],
+    ids=["tenths", "fraction", "full", "scale38", "tiny-headroom"],
+)
+def test_exact_sector_gross(values: list[str], expected: str, fitted: SectorRiskCapEngine) -> None:
+    frame = _positions(list(map(Decimal, values)))
+    result = aggregate_sector_returns_and_exposure(frame, as_of_utc=WALL)
+    gross = result["gross_pct"].item()
+    assert isinstance(gross, Decimal) and gross == Decimal(expected)
+    assert result["daily_return"].item() == pytest.approx(0.01, abs=1e-12)
+    for sector in SECTORS:
+        decision = fitted.evaluate_sector(
+            sector, live_sector_gross_pct=gross, proposed_gross_pct=Decimal("3")
+        )
+        cap = decision.max_sector_gross_pct
+        if sector == "XLK":
+            assert cap == 22
+        size = decision.proposed_size_multiplier
+        if gross >= cap:
+            assert size == 0
+        else:
+            assert size > 0 and Fraction(gross) + Fraction(size) * 3 <= Fraction(cap)
+
+
+def test_decimal_limits_fail_closed(fitted: SectorRiskCapEngine) -> None:
+    rows = _positions([Decimal("9e37")] * 2)
+    for bad in (
+        rows,
+        rows.drop("exposure_pct"),
+        rows.drop("sector"),
+        rows.drop("daily_return"),
+        rows.with_columns(exposure_pct=math.inf),
+        rows.with_columns(exposure_pct=None),
+        rows.with_columns(exposure_pct=pl.lit("0.1")),
+        rows.with_columns(exposure_pct=1e-39),
+    ):
+        with pytest.raises(ValueError):
+            aggregate_sector_returns_and_exposure(bad, as_of_utc=WALL)
+    for invalid in (Decimal("1e-39"), Decimal("1e38")):
+        decision = fitted.evaluate_sector(
+            "XLK", live_sector_gross_pct=invalid, proposed_gross_pct=ONE
+        )
+        assert decision.cap_reason == "INVALID_EXPOSURE" and not decision.proposed_size_multiplier
 
 
 def test_immutable_risk_kernel() -> None:

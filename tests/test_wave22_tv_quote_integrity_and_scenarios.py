@@ -25,8 +25,8 @@ NY = ZoneInfo("America/New_York")
 
 def test_quote_integrity_preserves_signed_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
     now = datetime(2026, 10, 14, 14, 0, tzinfo=UTC)
-    quote = {"bid_price": 54.99, "ask_price": 55.01}
-    trade = {"price": 55.0}
+    quote = {"timestamp": now, "bid_price": 54.99, "ask_price": 55.01}
+    trade = {"timestamp": now, "price": 55.0}
     clean = {
         "latest_trade": trade,
         "latest_quote": quote,
@@ -35,7 +35,7 @@ def test_quote_integrity_preserves_signed_diagnostics(monkeypatch: pytest.Monkey
     }
     variants: dict[str, tuple[str, dict[str, Any]]] = {
         "GOOD": ("TWO_SIDED_VALID", {"trading_status": "active"}),
-        "LOCK": ("LOCKED", {"latest_quote": {"bid_price": 55, "ask_price": 55}}),
+        "LOCK": ("LOCKED", {"latest_quote": quote | {"bid_price": 55, "ask_price": 55}}),
         "EDGE": (
             "TWO_SIDED_VALID",
             {
@@ -154,6 +154,28 @@ def test_pine_bar_close_overnight_badge_and_alert_share_mechanism() -> None:
     )
     assert "20:00-21:00 BOATS-ONLY" in pine and "21:00-04:00 SIP 23x5" in pine
     assert "string exec_mech_str = sess_exec_mech" in pine
+    omni = (ROOT / "pine/tier0_omni_sota_24x5.pine").read_text()
+    for prefix in (
+        "ny_year ",
+        "ny_month ",
+        "ny_dom ",
+        "ny_hour ",
+        "ny_min ",
+        "ny_dow ",
+        "ny_mins ",
+        "is_24x5_open ",
+        "is_overnight ",
+        "ny_yyyymmdd ",
+        "is_post_sip_23x5 ",
+        "is_overnight_sip_23x5 ",
+        "overnight_badge ",
+        "sess_order_badge ",
+        "sess_exec_mech ",
+    ):
+        assert (
+            next(line for line in pine.splitlines() if line.startswith(prefix)) in omni.splitlines()
+        )
+    assert "string exec_mech_str = sess_exec_mech" in omni and "strategy.entry(" not in omni
     assert "calc_on_order_fills=true" in pine and "not fill_recalc" in pine
     scripts = ("omni_sota_24x5", "sota_strategy_24x5", "market_regime", "darkpool_uv_buildup")
     counts = [
@@ -211,7 +233,12 @@ def test_causal_scenario_cohorts_and_avwap_parity() -> None:
         }
         for hm in times
     ]
-    trend = {"daily_change_pct": 4.0, "natr_pct": 0.02, "mtf_aligned_intervals": 5}
+    trend = {
+        "as_of_utc": "2026-09-30T15:00:00Z",
+        "daily_change_pct": 4.0,
+        "natr_pct": 0.02,
+        "mtf_aligned_intervals": 5,
+    }
     observed = trend | {"avwap_dist_pct": 0.0, "is_true_anchored_vwap": True}
     rows.extend(
         [
@@ -311,10 +338,10 @@ def test_wave22_accepted_adrs_pins_and_risk_digest() -> None:
     )
 
     adrs = validate_adr_frontmatter_and_sections(ROOT)
-    assert {"ADR-0046", "ADR-0050", "ADR-0051"} <= adrs.keys()
+    assert {"ADR-0046", "ADR-0053", "ADR-0052"} <= adrs.keys()
     validate_adr_catalog_and_zensical_sync(ROOT, adrs)
     specs, locks = _load_pyproject_and_lock_pins()
-    for key in ("ADR-0050", "ADR-0051"):
+    for key in ("ADR-0053", "ADR-0052"):
         fm = adrs[key][0]
         assert fm.schema_version == "tier0.adr.v1" and fm.status == "accepted"
         path = ROOT / "docs/adr" / f"{key}.md"

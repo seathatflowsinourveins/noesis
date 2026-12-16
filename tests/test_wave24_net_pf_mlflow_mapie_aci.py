@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from dataclasses import asdict, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from importlib.metadata import version
 from pathlib import Path
@@ -43,6 +43,7 @@ def _history() -> list[risk.BreakoutObservation]:
 def test_sequential_aci_matches_upstream_before_and_after_miss() -> None:
     rows = _history()
     engine = risk.TimeSeriesConformalDisarmer(gamma=0.05).fit(rows)
+    threshold = risk.TimeSeriesConformalDisarmer(gamma=0.05).fit(rows)
     reference = TimeSeriesRegressor(
         method="aci",
         cv=BlockBootstrap(n_resamplings=60, length=8, overlapping=True, random_state=24),
@@ -62,23 +63,31 @@ def test_sequential_aci_matches_upstream_before_and_after_miss() -> None:
             if previous is not None:
                 assert verdict.lower_bound_bps < previous
             previous = verdict.lower_bound_bps
-            edge = engine.evaluate_candidate((2.0,), as_of_utc=now, roundtrip_cost_bps=previous / 2)
+            edge = threshold.evaluate_candidate(
+                (2.0,), as_of_utc=now, roundtrip_cost_bps=previous / 2
+            )
             assert edge.disarmed and edge.order_eligible is False
             reference.adapt_conformal_inference(
                 np.array([[2.0]]), np.array([-100.0]), gamma=0.05, confidence_level=0.8
             )
-            engine.update(risk.BreakoutObservation(now, (2.0,), -100.0))
+            outcome = risk.BreakoutObservation(now + timedelta(seconds=30), (2.0,), -100.0)
+            engine.update(outcome)
+            threshold.update(outcome)
 
 
 def test_aci_disarms_an_unbounded_forecast_and_recovers() -> None:
     engine = risk.TimeSeriesConformalDisarmer(gamma=0.25).fit(_history())
-    engine.update(risk.BreakoutObservation(START, (2.0,), -100))
+    engine.evaluate_candidate((2.0,), as_of_utc=START, roundtrip_cost_bps=1)
+    engine.update(risk.BreakoutObservation(START + timedelta(seconds=30), (2.0,), -100))
     later = START + timedelta(minutes=1)
     verdict = engine.evaluate_candidate((2.0,), as_of_utc=later, roundtrip_cost_bps=1)
     assert verdict.disarmed and not verdict.order_eligible
     assert verdict.disarm_reason == "CONFORMAL_UNBOUNDED_INTERVAL"
-    engine.update(risk.BreakoutObservation(later, (2.0,), 80))
-    assert not engine.evaluate_candidate((2.0,), as_of_utc=WALL, roundtrip_cost_bps=1).disarmed
+    assert verdict.point_pred_bps is not None and math.isfinite(verdict.point_pred_bps)
+    engine.update(risk.BreakoutObservation(later + timedelta(seconds=30), (2.0,), 80))
+    assert not engine.evaluate_candidate(
+        (2.0,), as_of_utc=WALL - timedelta(seconds=1), roundtrip_cost_bps=1
+    ).disarmed
 
 
 def test_cost_bridge_matches_per_side_tca_and_weak_gate() -> None:
@@ -98,6 +107,9 @@ def test_sequential_clocks_fail_closed_and_reject_refit_leakage() -> None:
     with pytest.raises(ValueError):
         risk.TimeSeriesConformalDisarmer(fit_cutoff_utc=LATE)
     engine = risk.TimeSeriesConformalDisarmer().fit(rows)
+    engine.evaluate_candidate(
+        rows[-1].features, as_of_utc=START - timedelta(seconds=1), roundtrip_cost_bps=1
+    )
     for invalid in (LATE, rows[-1].ts_utc, rows[0].ts_utc, START.replace(tzinfo=None)):
         with pytest.raises(ValueError):
             engine.update(replace(rows[-1], ts_utc=invalid))
@@ -141,6 +153,8 @@ def test_four_arm_walk_forward_metrics_and_digest() -> None:
     repeat = risk.run_four_arm_shadow_ablation(_history(), _shadow(), sector_returns=_panel())
     assert report == repeat and not report.order_eligible
     assert report.unconditional_interval_coverage == 1 / 4
+    assert report.bounded_hits == 1 and report.bounded_count == 4
+    assert report.bounded_coverage == 0.25 and report.unbounded_count == 0
     assert report.config == {
         "gamma": 0.02,
         "confidence_level": 0.8,
@@ -215,7 +229,7 @@ def test_shadow_fractional_size_normalizes_expectancy() -> None:
         _history(), _shadow()[:1], sector_returns=_panel(), proposed_gross_pct=Decimal(100)
     )
     capped = report.arms["sector_cap_only"]
-    assert 0 < capped.net_expectancy_bps < 6
+    assert capped.net_expectancy_bps is not None and 0 < capped.net_expectancy_bps < 6
     assert capped.size_weighted_expectancy_bps == 6
 
 
@@ -252,13 +266,110 @@ def test_shadow_counts_unbounded_coverage_without_admitting_orders() -> None:
         for i in range(12)
     ]
     report = risk.run_four_arm_shadow_ablation(_history(), rows, sector_returns=_panel().head(1))
-    assert report.arms["baseline"].empirical_coverage == 1 / 12
+    baseline = report.arms["baseline"]
+    assert baseline.accepted_count == report.observation_count == 12
+    assert report.unbounded_count == 1
+    assert baseline.bounded_count == report.bounded_count == 11
+    assert baseline.bounded_hits == report.bounded_hits == 0
+    assert baseline.empirical_coverage == report.bounded_coverage == 0.0
+    assert report.arms["mapie_only"].bounded_count == 11
     assert report.unconditional_interval_coverage == 1 / 12
     assert report.arms["mapie_only"].accepted_count == 11
     assert report.arms["mapie_only"].max_drawdown_bps == 1122
     assert report.arms["combined"].accepted_count == 0
-    assert report.arms["combined"].net_expectancy_bps == 0
-    assert report.arms["combined"].size_weighted_expectancy_bps == 0
+    assert report.arms["combined"].net_expectancy_bps is None
+    assert report.arms["combined"].size_weighted_expectancy_bps is None
+    valid = risk.run_four_arm_shadow_ablation(_history(), rows, sector_returns=_panel())
+    assert valid.sector_fit_available
+    assert valid.arms["combined"].accepted_count == 11
+    for arm in valid.arms.values():
+        assert arm.bounded_hits == 0 and arm.bounded_count == 11
+        assert arm.empirical_coverage == 0 and not arm.order_eligible
+
+
+def test_aci_forecast_and_outcome_pairing() -> None:
+    with pytest.raises(ValueError):
+        risk.TimeSeriesConformalDisarmer(gamma=True)
+    cutoff = START + timedelta(minutes=1)
+    offset = timezone(timedelta(hours=3))
+    engine = risk.TimeSeriesConformalDisarmer(fit_cutoff_utc=cutoff)
+    rows = _history()
+    for fitted in (False, True):
+        if fitted:
+            engine.fit(rows)
+        for invalid in (START.replace(tzinfo=None), WALL, LATE):
+            with pytest.raises(ValueError):
+                engine.evaluate_candidate((2.0,), as_of_utc=invalid, roundtrip_cost_bps=1)
+    with pytest.raises(ValueError):
+        engine.evaluate_candidate((2.0,), as_of_utc=cutoff, roundtrip_cost_bps=1)
+    bad_forecast = engine.evaluate_candidate((math.nan,), as_of_utc=START, roundtrip_cost_bps=1)
+    assert bad_forecast.disarmed and not bad_forecast.order_eligible
+    label = risk.BreakoutObservation(cutoff.astimezone(offset), (2.0,), 80.0)
+    with pytest.raises(ValueError):
+        engine.update(label)
+    verdict = engine.evaluate_candidate(
+        (2.0,), as_of_utc=START.astimezone(offset), roundtrip_cost_bps=1
+    )
+    assert verdict.as_of_utc.tzinfo is UTC and verdict.last_label_utc == rows[-1].ts_utc
+    for bad in (START, START - timedelta(seconds=1), START + timedelta(seconds=1)):
+        with pytest.raises(ValueError):
+            engine.evaluate_candidate((2.0,), as_of_utc=bad, roundtrip_cost_bps=1)
+    for invalid_label in (
+        replace(label, features=(1.0,)),
+        replace(label, ts_utc=START.astimezone(offset)),
+        replace(label, ts_utc=START - timedelta(seconds=1)),
+        replace(label, ts_utc=WALL),
+        replace(label, ts_utc=cutoff.replace(tzinfo=None)),
+    ):
+        with pytest.raises(ValueError):
+            engine.update(invalid_label)
+    engine.update(label)
+    with pytest.raises(ValueError):
+        engine.update(label)
+    engine.fit(rows).evaluate_candidate((2.0,), as_of_utc=START, roundtrip_cost_bps=1)
+    engine.fit(rows)
+    with pytest.raises(ValueError):
+        engine.update(label)
+
+
+def test_aci_adaptation_error_clears_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("interrupted adaptation")
+
+    engine = risk.TimeSeriesConformalDisarmer().fit(_history())
+    engine.evaluate_candidate((2.0,), as_of_utc=START, roundtrip_cost_bps=1)
+    monkeypatch.setattr(TimeSeriesRegressor, "adapt_conformal_inference", fail)
+    outcome = risk.BreakoutObservation(START + timedelta(seconds=1), (2.0,), 80.0)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        engine.update(outcome)
+    with pytest.raises(ValueError):
+        engine.update(outcome)
+    verdict = engine.evaluate_candidate((2.0,), as_of_utc=START, roundtrip_cost_bps=1)
+    assert verdict.disarmed and verdict.disarm_reason == "CONFORMAL_UNCALIBRATED"
+    assert verdict.last_label_utc is None and verdict.calibration_samples == 0
+
+
+def test_shadow_empty_arm_is_not_an_observed_miss() -> None:
+    only_unbounded = risk._ShadowTotals()
+    only_unbounded.observe("XLK", Decimal(1), Decimal(-1), None)
+    metrics = only_unbounded.metrics()
+    assert metrics.accepted_count == 1 and metrics.bounded_count == 0
+    assert metrics.empirical_coverage is None
+    for n in (1, 128):
+        report = risk.run_four_arm_shadow_ablation(
+            _history(), _shadow()[:1], sector_returns=_panel().head(n)
+        )
+        assert report.sector_fit_available is (n == 128)
+        assert report.observation_count == report.bounded_count == 1
+        assert report.bounded_hits == report.unbounded_count == 0
+        assert report.arms["baseline"].empirical_coverage == 0.0
+        assert report.arms["sector_cap_only"].accepted_count == int(n == 128)
+        for name in ("mapie_only", "combined"):
+            arm = report.arms[name]
+            assert arm.accepted_count == arm.bounded_count == arm.bounded_hits == 0
+            assert arm.net_expectancy_bps is arm.size_weighted_expectancy_bps is None
+            assert arm.empirical_coverage is arm.sector_concentration is None
+            assert not arm.order_eligible
 
 
 def _trades() -> list[dict[str, object]]:
