@@ -7,7 +7,6 @@ import json
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
-from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -390,7 +389,9 @@ def test_filing_identity_survives_model_rotation_and_legacy_run_suffix(tmp_path:
 
 def test_legacy_scan_skips_malformed_ids_and_reuses_completed_brief(tmp_path: Path) -> None:
     digest = SecFilingDigest("acc-001", "AMD", "8-K", "2026-09-24", "Results")
-    config = wf.WorkflowRunConfig(daily_budget_usd=Decimal("1"), state_dir=tmp_path)
+    config = wf.WorkflowRunConfig(
+        daily_budget_usd=Decimal("1"), provider="google", model="gemini-4-neon", state_dir=tmp_path
+    )
     register = wf.IdempotencyRegister(tmp_path / "idempotency_register.sqlite")
     receipt = {
         "status": "OK",
@@ -411,74 +412,13 @@ def test_legacy_scan_skips_malformed_ids_and_reuses_completed_brief(tmp_path: Pa
 
 
 def test_workflow_rejects_non_digest_before_state_creation(tmp_path: Path) -> None:
-    config = wf.WorkflowRunConfig(daily_budget_usd=Decimal("1"), state_dir=tmp_path)
+    config = wf.WorkflowRunConfig(
+        daily_budget_usd=Decimal("1"), provider="google", model="gemini-4-neon", state_dir=tmp_path
+    )
     invalid: Any = SimpleNamespace(filing_id="acc-001")
     with pytest.raises(TypeError, match="SecFilingDigest"):
         wf.run_edgar_catalyst_workflow(invalid, config)
     assert not list(tmp_path.iterdir())
-
-
-def test_edgar_timer_two_run_ids_one_funded_submission(
-    funded_google_pool: Any, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    pytest.importorskip("dbos")
-    httpx2 = pytest.importorskip("httpx2")
-    from tests.test_item827_edgar_google_sdk import Wire
-    from tests.test_item827_google_meter_and_jobs import (
-        _EDGAR_SERVICE,
-        _job_env,
-        _unit,
-        _unit_inline_python,
-    )
-
-    _job_env(monkeypatch)
-    wire = Wire()
-    monkeypatch.setattr(
-        httpx2,
-        "AsyncClient",
-        partial(httpx2.AsyncClient, transport=httpx2.MockTransport(wire.answer)),
-    )
-    exporter = InMemorySpanExporter()
-    pool = funded_google_pool
-    run = wf.run_edgar_catalyst_workflow
-
-    def offline_run(
-        digest: SecFilingDigest, config: wf.WorkflowRunConfig, *, use_dbos: bool
-    ) -> dict[str, Any]:
-        assert use_dbos
-        return run(
-            digest,
-            replace(config, emit_live_telemetry=False),
-            span_exporter=exporter,
-            clock=lambda: pool.now,
-        )
-
-    monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", offline_run)
-    code = compile(_unit_inline_python(_unit(_EDGAR_SERVICE)), _EDGAR_SERVICE, "exec")
-    path = pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
-    exec(code, {})  # noqa: S102
-    first = json.loads(path.read_text())["workflow_receipt"]
-    assert first["status"] == "OK" and first["deduplicated"] is False
-    ledger = pool.ledger.path.read_bytes()
-    exec(code, {})  # noqa: S102
-    replay = json.loads(path.read_text())["workflow_receipt"]
-    assert replay["status"] == "OK" and replay["deduplicated"] is True
-    assert replay["request_count"] == 0 and replay["dedup_cost_usd"] == "0"
-    assert replay["run_id"] != first["run_id"] == replay["original_run_id"]
-    assert replay["filing_id"] == first["filing_id"]
-    assert replay["original_receipt"] == first
-    assert "telemetry" not in replay and "pool_ledger" not in replay
-    assert pool.ledger.path.read_bytes() == ledger
-    assert (
-        replay["dbos_workflow_id"]
-        == first["dbos_workflow_id"]
-        == first["idempotency_digest_sha256"]
-    )
-    assert pool.kinds() == ["opening", "reserve", "settle"]
-    assert len(wire.requests) == 1
-    (span,) = exporter.get_finished_spans()
-    attrs = dict(span.attributes or {})
-    assert attrs["gen_ai.provider.name"] == attrs["gen_ai.system"] == "gcp.gemini"
 
 
 @pytest.mark.parametrize(

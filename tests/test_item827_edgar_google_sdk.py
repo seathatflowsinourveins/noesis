@@ -986,3 +986,59 @@ def test_google_observation_is_not_published_to_the_meter_receipt(
     assert not receipt_dir.exists()
     assert list(tmp_path.rglob("genai_otel_meter_receipt*")) == []
     assert list(Path(os.environ["TIER0_DATA_ROOT"]).rglob("genai_otel_meter_receipt*")) == []
+
+
+def test_edgar_timer_two_run_ids_one_funded_submission(
+    funded_google_pool: Any, wire: Wire, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from tests.test_item827_google_meter_and_jobs import (
+        _EDGAR_SERVICE,
+        _job_env,
+        _unit,
+        _unit_inline_python,
+    )
+
+    _job_env(monkeypatch)
+    exporter = InMemorySpanExporter()
+    pool = funded_google_pool
+    run = wf.run_edgar_catalyst_workflow
+
+    def offline_run(
+        digest: wf.SecFilingDigest, config: wf.WorkflowRunConfig, *, use_dbos: bool
+    ) -> dict[str, Any]:
+        assert use_dbos
+        return run(
+            digest,
+            replace(config, emit_live_telemetry=False),
+            span_exporter=exporter,
+            clock=lambda: pool.now,
+        )
+
+    monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", offline_run)
+    code = compile(_unit_inline_python(_unit(_EDGAR_SERVICE)), _EDGAR_SERVICE, "exec")
+    path = pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    exec(code, {})  # noqa: S102
+    first = json.loads(path.read_text())["workflow_receipt"]
+    assert first["status"] == "OK" and first["deduplicated"] is False
+    ledger = pool.ledger.path.read_bytes()
+    exec(code, {})  # noqa: S102
+    replay = json.loads(path.read_text())["workflow_receipt"]
+    assert replay["status"] == "OK" and replay["deduplicated"] is True
+    assert replay["request_count"] == 0 and replay["dedup_cost_usd"] == "0"
+    assert replay["run_id"] != first["run_id"] == replay["original_run_id"]
+    assert replay["filing_id"] == first["filing_id"]
+    assert replay["original_receipt"] == first
+    assert "telemetry" not in replay and "pool_ledger" not in replay
+    assert pool.ledger.path.read_bytes() == ledger
+    assert (
+        replay["dbos_workflow_id"]
+        == first["dbos_workflow_id"]
+        == first["idempotency_digest_sha256"]
+    )
+    assert pool.kinds() == ["opening", "reserve", "settle"]
+    assert len(wire.requests) == 1
+    (span,) = exporter.get_finished_spans()
+    attrs = dict(span.attributes or {})
+    assert attrs["gen_ai.provider.name"] == attrs["gen_ai.system"] == "gcp.gemini"
