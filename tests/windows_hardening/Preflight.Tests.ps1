@@ -98,16 +98,29 @@ Describe 'Windows preflight decisions' {
     }
 
     It 'Gate 7 - <case>' -ForEach @(
-        @{ case='User wins over wrong Machine'; userRoot='Z:\sota-data'; machine='other'; session='Z:\sota-data'; persisted='Z:\sota-data'; kind='directory'; result='PASS' }
-        @{ case='whitespace User falls back to Machine'; userRoot='  '; machine='Z:\sota-data'; session='Z:\sota-data'; persisted='Z:\sota-data'; kind='directory'; result='PASS' }
-        @{ case='stale session cannot veto User'; userRoot='Z:\sota-data'; session='stale'; persisted='Z:\sota-data'; kind='directory'; result='PASS' }
-        @{ case='wrong User overrides correct Machine'; userRoot='other'; machine='Z:\sota-data'; session='Z:\sota-data'; persisted='other'; kind='directory'; result='FAIL' }
-        @{ case='process only'; session='Z:\sota-data'; persisted=''; kind='directory'; result='FAIL' }
-        @{ case='unset'; persisted=''; kind='directory'; result='FAIL' }
-        @{ case='absent'; userRoot='Z:\sota-data'; persisted='Z:\sota-data'; kind='absent'; result='FAIL' }
-        @{ case='file'; userRoot='Z:\sota-data'; persisted='Z:\sota-data'; kind='file'; result='FAIL' }
-        @{ case='junction'; userRoot='Z:\sota-data'; persisted='Z:\sota-data'; kind='junction'; result='FAIL' }
-        @{ case='symlink'; userRoot='Z:\sota-data'; persisted='Z:\sota-data'; kind='symlink'; result='FAIL' }
+        @{ case='User wins over wrong Machine'; userRoot='Z:\sota-data'; machine='other'; session='Z:\sota-data'; persisted='Z:\sota-data'; persistedOk=$true; stale=$false; kind='directory'; result='PASS' }
+        @{ case='whitespace User falls back to Machine'; userRoot='  '; machine='Z:\sota-data'; session='Z:\sota-data'; persisted='Z:\sota-data'; persistedOk=$true; stale=$false; kind='directory'; result='PASS' }
+        @{ case='stale session cannot veto User'; userRoot='Z:\sota-data'; session='stale'; persisted='Z:\sota-data'; persistedOk=$true; stale=$true; kind='directory'; result='PASS' }
+        @{ case='wrong User overrides correct Machine'; userRoot='other'; machine='Z:\sota-data'; session='Z:\sota-data'; persisted='other'; persistedOk=$false; stale=$false; kind='directory'; result='FAIL' }
+        @{ case='process only'; session='Z:\sota-data'; persisted=''; persistedOk=$false; stale=$false; kind='directory'; result='FAIL' }
+        @{ case='unset'; persisted=''; persistedOk=$false; stale=$true; kind='directory'; result='FAIL' }
+        @{ case='absent'; userRoot='Z:\sota-data'; persisted='Z:\sota-data'; persistedOk=$true; stale=$true; kind='absent'; result='FAIL' }
+        @{ case='file'; userRoot='Z:\sota-data'; persisted='Z:\sota-data'; persistedOk=$true; stale=$true; kind='file'; result='FAIL' }
+        @{ case='junction'; userRoot='Z:\sota-data'; persisted='Z:\sota-data'; persistedOk=$true; stale=$true; kind='junction'; result='FAIL' }
+        @{ case='symlink'; userRoot='Z:\sota-data'; persisted='Z:\sota-data'; persistedOk=$true; stale=$true; kind='symlink'; result='FAIL' }
+        @{ case='persisted identical'; userRoot='Z:\sota-data'; session='Z:\sota-data'; persisted='Z:\sota-data'; persistedOk=$true; stale=$false; kind='directory'; result='PASS' }
+        @{ case='persisted case only'; userRoot='z:\SOTA-DATA'; session='Z:\sota-data'; persisted='z:\SOTA-DATA'; persistedOk=$true; stale=$false; kind='directory'; result='PASS' }
+        @{ case='persisted trailing ASCII space'; userRoot='Z:\sota-data '; session='Z:\sota-data'; persisted='Z:\sota-data '; persistedOk=$false; stale=$false; kind='directory'; result='FAIL' }
+        @{ case='persisted changed character'; userRoot='Z:\sota-date'; session='Z:\sota-data'; persisted='Z:\sota-date'; persistedOk=$false; stale=$false; kind='directory'; result='FAIL' }
+        @{ case='persisted embedded U+00AD'; userRoot="Z:\sota-$([char]0x00AD)data"; session='Z:\sota-data'; persisted="Z:\sota-$([char]0x00AD)data"; persistedOk=$false; stale=$false; kind='directory'; result='FAIL' }
+        @{ case='persisted embedded U+200B'; userRoot="Z:\sota-$([char]0x200B)data"; session='Z:\sota-data'; persisted="Z:\sota-$([char]0x200B)data"; persistedOk=$false; stale=$false; kind='directory'; result='FAIL' }
+        @{ case='session identical'; userRoot='Z:\sota-data'; session='Z:\sota-data'; persisted='Z:\sota-data'; persistedOk=$true; stale=$false; kind='directory'; result='PASS' }
+        @{ case='session case only'; userRoot='Z:\sota-data'; session='z:\SOTA-DATA'; persisted='Z:\sota-data'; persistedOk=$true; stale=$false; kind='directory'; result='PASS' }
+        @{ case='session trailing ASCII space'; userRoot='Z:\sota-data'; session='Z:\sota-data '; persisted='Z:\sota-data'; persistedOk=$true; stale=$true; kind='directory'; result='PASS' }
+        @{ case='session changed character'; userRoot='Z:\sota-data'; session='Z:\sota-date'; persisted='Z:\sota-data'; persistedOk=$true; stale=$true; kind='directory'; result='PASS' }
+        @{ case='session embedded U+00AD'; userRoot='Z:\sota-data'; session="Z:\sota-$([char]0x00AD)data"; persisted='Z:\sota-data'; persistedOk=$true; stale=$true; kind='directory'; result='PASS' }
+        @{ case='session embedded U+200B'; userRoot='Z:\sota-data'; session="Z:\sota-$([char]0x200B)data"; persisted='Z:\sota-data'; persistedOk=$true; stale=$true; kind='directory'; result='PASS' }
+        @{ case='blank User keeps padded Machine raw'; userRoot='   '; machine='Z:\sota-data '; session='Z:\sota-data'; persisted='Z:\sota-data '; persistedOk=$false; stale=$false; kind='directory'; result='FAIL' }
     ) {
         $fixture = $_
         & {
@@ -131,8 +144,9 @@ Describe 'Windows preflight decisions' {
         $gate.scope | Should -BeExactly 'windows_directory_only'
         $report = $gate.variables.TIER0_DATA_ROOT
         $report.persisted | Should -BeExactly $persisted
+        $report.persisted_ok | Should -Be $persistedOk
         $report.process | Should -BeExactly ([string]$fixture.session)
-        $report.session_stale | Should -Be ($fixture.session -ne 'Z:\sota-data')
+        $report.session_stale | Should -Be $stale
         $report.real_directory | Should -Be ($kind -eq 'directory')
         $report.redirect | Should -Be ($kind -in 'junction','symlink')
     }
