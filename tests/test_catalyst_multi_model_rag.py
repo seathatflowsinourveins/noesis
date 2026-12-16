@@ -5,10 +5,15 @@ from __future__ import annotations
 import ast
 import hashlib
 import json
+import os
+import sys
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any
+from unittest.mock import Mock, call
 
 import dspy
 import inspect_ai
@@ -59,6 +64,63 @@ from tier0_sota.catalysts import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 AS_OF_NS = EFFECTIVE_PREWALL_NS - 3_600_000_000_000
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _isolate_catalyst_tests() -> Iterator[None]:
+    """Block host access before dispatch, including attempts caught by a client."""
+    homes = {Path.home().resolve()}
+    if os.name == "posix":
+        import pwd
+
+        # The launcher may already have redirected HOME.
+        homes.add(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
+
+    blocked: list[str] = []
+    active = True
+
+    def guard(event: str, args: tuple[Any, ...]) -> None:
+        if not active:
+            return
+        if event in {"open", "os.listdir", "os.scandir"}:
+            if not args or not isinstance(args[0], (str, bytes)):
+                return
+            path = Path(os.fsdecode(args[0])).resolve()
+            if path.is_relative_to(REPO_ROOT) or not any(path.is_relative_to(h) for h in homes):
+                return
+            event += " outside workspace under home"
+        elif event == "subprocess.Popen":
+            event += f" {Path(os.fsdecode(args[0])).name}"
+        elif not event.startswith(
+            (
+                "os.exec",
+                "os.posix_spawn",
+                "os.spawn",
+                "os.system",
+                "os.fork",
+                "socket.connect",
+                "socket.getaddrinfo",
+                "socket.gethostby",
+                "socket.sendto",
+                "socket.sendmsg",
+                "urllib.Request",
+                "http.client.connect",
+            )
+        ):
+            return
+        blocked.append(event)
+        pytest.fail(f"Blocked catalyst host access: {event}")
+
+    with TemporaryDirectory(dir=REPO_ROOT) as home, pytest.MonkeyPatch.context() as patch:
+        patch.setenv("HOME", home)
+        patch.setenv("USERPROFILE", home)
+        sys.addaudithook(guard)
+        try:
+            yield
+        finally:
+            # Python audit hooks cannot be removed. Leave this one inert for other modules.
+            active = False
+            assert not blocked, f"Blocked catalyst host access: {blocked}"
 
 
 def _cit(cid: str = "CIT_FDA_01", *, spdx: str = "CC0-1.0", repo: str = "FDA/openfda") -> Any:
@@ -256,6 +318,7 @@ def test_dspy_cache_gepa_metric_and_fail_closed_reflection() -> None:
         "BIOT AdCom catalyst",
         offline=False,
         api_base="http://127.0.0.1:59999/v1",
+        http_transport=lambda *_: (503, {}),
     )
     assert unreachable_res["enable_disk_cache"] is False
     assert unreachable_res["status"] == "omniroute_unreachable"
@@ -477,14 +540,31 @@ def test_operator_checkpoint_replay_peer_resolution_and_factor_adjust(tmp_path: 
     assert {p.adr_or_ref for p in peers} >= {"ADR-0043", "ADR-0039"}
 
 
-def test_live_loopback_xerj_and_omniroute_readonly_smoke() -> None:
-    """Non-destructive read-only smoke probe when local XERJ :9200 / OmniRoute :20128 are up."""
-    if endpoint_reachable("http://127.0.0.1:19200", path="/_cluster/health", timeout=1.0):
-        health = xerj_http_request("GET", "http://127.0.0.1:19200/_cluster/health", timeout=2.0)
-        assert health["status"] in {"green", "yellow"}
-    if endpoint_reachable("http://127.0.0.1:20128/api/health", timeout=1.0):
-        models = omniroute_http_request("GET", "http://127.0.0.1:20128/v1/models", timeout=2.0)
-        assert isinstance(models.get("data"), list)
+def test_loopback_xerj_and_omniroute_readonly_transport() -> None:
+    """Exercise both health checks and catalog reads without running services."""
+    xerj = "http://127.0.0.1:19200"
+    router = "http://127.0.0.1:20128"
+
+    def transport(
+        method: str, url: str, payload: dict[str, Any] | None, timeout: float
+    ) -> tuple[int, Any]:
+        assert method == "GET" and payload is None
+        return 200, {
+            f"{xerj}/_cluster/health": {"status": "green"},
+            f"{router}/api/health": {"status": "ok"},
+            f"{router}/v1/models": {"data": []},
+        }[url]
+
+    assert endpoint_reachable(xerj, path="/_cluster/health", timeout=1.0, http_transport=transport)
+    health = xerj_http_request(
+        "GET", f"{xerj}/_cluster/health", timeout=2.0, http_transport=transport
+    )
+    assert health["status"] in {"green", "yellow"}
+    assert endpoint_reachable(f"{router}/api/health", timeout=1.0, http_transport=transport)
+    models = omniroute_http_request(
+        "GET", f"{router}/v1/models", timeout=2.0, http_transport=transport
+    )
+    assert isinstance(models.get("data"), list)
 
 
 def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
@@ -558,6 +638,8 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
     assert unaligned_res["synthesized_brief"] is None
 
     # Operator synthesis must never adopt rejected/unsafe brief and must fall back to PIT summary.
+    audit = Mock(return_value={"ok": True, "open_gaps_count": 0})
+    monkeypatch.setattr("scripts.run_multi_runtime_convergence.run_convergence_audit", audit)
     stored_docs: list[dict[str, Any]] = []
 
     def xerj_and_omniroute_transport(
@@ -622,6 +704,7 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
     assert safe_synth.synthesized_brief == (
         "BIOT AdCom 11-2 PIT synthesis with PDUFA citation openFDA."
     )
+    assert audit.call_args_list == [call(repo_root=REPO_ROOT, offline=False, output_path=None)] * 2
 
 
 def test_checkpoint_load_rejects_empty_and_omitted_replay_digest(tmp_path: Path) -> None:
