@@ -470,6 +470,13 @@ secondary_upstreams = ["duckdb", "pyarrow", "pydantic"]
 feature = "All-Market 5-Pillar Quant & 11-GICS Sector Rotation Ranker (tier0.all-market-sector-rank.v1) with deterministic SEC 4-digit SIC -> 11 GICS sector mapping, direct ETF recognition, Polars/DuckDB SQL exact parity (<1e-9), locked H128 anti-chase ceiling, observed versus proxy AVWAP and offline scenario cohorts (ADR-0052 and ADR-0053), offline only, no ranking-derived action or display, order_eligible=False"
 why = "Delegates vectorized cross-sector window ranking, SQL parity verification, atomic Parquet persistence, and Pydantic v2 schema validation to pinned OSI upstreams strictly off the execution order path"
 
+[files."src/tier0_sota/live/conformal_sector_risk.py"]
+how = "integrate"
+upstream = "mapie"
+secondary_upstreams = ["skfolio", "arch", "scikit-learn", "polars", "duckdb"]
+feature = "Causal MAPIE 1.6.0 SplitConformalRegressor false-breakout disarmer (pre-wall FIT_CUTOFF_UTC <= 2026-10-01, canonical SHA-256 JSON replay artifact) and skfolio HierarchicalRiskParity + arch GARCH(1,1) 11-GICS sector volatility shrink-only risk-sizing cap with Polars/DuckDB aggregation parity (atol <= 1e-12) and advisory-only order_eligible=False"
+why = "Delegates split-conformal prediction intervals, hierarchical risk parity sector budgets, conditional volatility estimation, and SQL/DataFrame parity checks to locked OSI upstreams strictly off the execution order path"
+
 [files."src/tier0_sota/live/alert_pregate.py"]
 how = "integrate"
 upstream = "pydantic"

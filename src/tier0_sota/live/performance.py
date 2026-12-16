@@ -6354,7 +6354,7 @@ def build_openbb_catalyst_widget_specs() -> dict[str, dict[str, Any]]:
             "params": [
                 {
                     "paramName": "kiosk",
-                    "value": "tv",
+                    "value": "1",
                     "type": "text",
                     "show": False,
                 }
