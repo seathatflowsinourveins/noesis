@@ -78,6 +78,8 @@ class ConformalDisarmVerdict:
     disarm_reason: str | None
     fit_cutoff_utc: datetime
     calibration_samples: int
+    last_label_utc: datetime | None
+    as_of_utc: datetime
     order_eligible: Literal[False] = field(default=False, init=False)
 
 
@@ -97,6 +99,15 @@ class _ConformalDisarmer:
         self._confidence = float(confidence_level)
         self._minimum = min_samples
         self._calibration_samples = 0
+        self._last_label: datetime | None = None
+
+    def _forecast_clock(self, as_of_utc: datetime) -> datetime:
+        clock = _utc(as_of_utc)
+        if clock > self._cutoff:
+            raise ValueError("forecast after fit cutoff")
+        if self._last_label is not None and clock <= self._last_label:
+            raise ValueError("forecast must follow the last known label")
+        return clock
 
     def _arrays(
         self, rows: Sequence[BreakoutObservation], *, strict_clocks: bool = False
@@ -121,6 +132,7 @@ class _ConformalDisarmer:
         model: SplitConformalRegressor | TimeSeriesRegressor | None,
         features: Sequence[float],
         roundtrip_cost_bps: float,
+        clock: datetime,
     ) -> ConformalDisarmVerdict:
         floor = 2 * float(roundtrip_cost_bps)
         x = np.asarray(features, dtype=float)
@@ -143,12 +155,13 @@ class _ConformalDisarmer:
                     )
             else:
                 prediction, bounds = model.predict_interval(x[None, :])
+            if np.isfinite(prediction).all():
+                point = float(prediction[0])
             if bounds[0, 0, 0] == -math.inf and bounds[0, 1, 0] == math.inf:
                 reason = "CONFORMAL_UNBOUNDED_INTERVAL"
             elif not np.isfinite(prediction).all() or not np.isfinite(bounds).all():
                 reason = "CONFORMAL_NON_FINITE_FEATURES"
             else:
-                point = float(prediction[0])
                 lower, upper = float(bounds[0, 0, 0]), float(bounds[0, 1, 0])
                 if lower <= floor:
                     reason = "CONFORMAL_LOWER_BOUND_BELOW_COST"
@@ -161,6 +174,8 @@ class _ConformalDisarmer:
             reason,
             self._cutoff,
             self._calibration_samples,
+            self._last_label,
+            clock,
         )
 
 
@@ -185,7 +200,7 @@ class ConformalBreakoutDisarmer(_ConformalDisarmer):
     ) -> Self:
         from mapie.regression import SplitConformalRegressor
 
-        self._model = self._payload = None
+        self._model = self._payload = self._last_label = None
         self._calibration_samples = 0
         x, y, train = self._split(fit)
         xc, yc, cal = self._split(calibration)
@@ -213,14 +228,17 @@ class ConformalBreakoutDisarmer(_ConformalDisarmer):
                 "order_eligible": False,
             }
         )
+        self._last_label = datetime.fromisoformat(cal[-1]["ts_utc"])
         self._calibration_samples = len(cal)
         self._model = model
         return self
 
     def evaluate_candidate(
-        self, features: Sequence[float], *, roundtrip_cost_bps: float
+        self, features: Sequence[float], *, as_of_utc: datetime, roundtrip_cost_bps: float
     ) -> ConformalDisarmVerdict:
-        return self._evaluate(self._model, features, roundtrip_cost_bps)
+        return self._evaluate(
+            self._model, features, roundtrip_cost_bps, self._forecast_clock(as_of_utc)
+        )
 
     def export_artifact(self) -> dict[str, Any]:
         """Hash canonical JSON replay inputs. No pickle or private MAPIE state."""
@@ -283,11 +301,15 @@ class TimeSeriesConformalDisarmer(_ConformalDisarmer):
             min_samples=min_samples,
         )
         # MAPIE 1.6 indexes ACI state by alpha rounded to two decimal places.
-        if not 0 < gamma <= 1 or round(self._confidence, 2) != self._confidence:
+        if (
+            isinstance(gamma, bool)
+            or not 0 < gamma <= 1
+            or round(self._confidence, 2) != self._confidence
+        ):
             raise ValueError("expected positive ACI rate <= 1 and whole-percent confidence")
         self._gamma = gamma
         self._model: TimeSeriesRegressor | None = None
-        self._last_label: datetime | None = None
+        self._pending: tuple[datetime, tuple[float, ...]] | None = None
 
     @property
     def config(self) -> dict[str, float | str]:
@@ -305,7 +327,7 @@ class TimeSeriesConformalDisarmer(_ConformalDisarmer):
         from mapie.regression import TimeSeriesRegressor
         from mapie.subsample import BlockBootstrap
 
-        self._model = self._last_label = None
+        self._model = self._last_label = self._pending = None
         self._calibration_samples = 0
         x, y, clocks = self._arrays(history, strict_clocks=True)
         cv = BlockBootstrap(
@@ -329,25 +351,43 @@ class TimeSeriesConformalDisarmer(_ConformalDisarmer):
     def evaluate_candidate(
         self, features: Sequence[float], *, as_of_utc: datetime, roundtrip_cost_bps: float
     ) -> ConformalDisarmVerdict:
-        if self._last_label is not None and _utc(as_of_utc) <= self._last_label:
-            raise ValueError("forecast must follow the last known label")
-        return self._evaluate(self._model, features, roundtrip_cost_bps)
+        clock = self._forecast_clock(as_of_utc)
+        if self._pending is not None:
+            raise ValueError("previous forecast still awaits its outcome")
+        if self._model is not None and clock == self._cutoff:
+            raise ValueError("no time for an outcome before fit cutoff")
+        inputs = tuple(features)
+        verdict = self._evaluate(self._model, inputs, roundtrip_cost_bps, clock)
+        # Cost rejections and infinite intervals still need their matching ACI update.
+        if (
+            verdict.point_pred_bps is not None
+            and verdict.disarm_reason != "CONFORMAL_NON_FINITE_FEATURES"
+        ):
+            self._pending = clock, inputs
+        return verdict
 
     def update(self, observation: BreakoutObservation) -> Self:
         """Adapt coverage once, with a single newly available label. Never refit on it."""
-        if self._model is None or self._last_label is None:
-            raise ValueError("uncalibrated model")
+        if self._model is None or self._pending is None:
+            raise ValueError("expected a pending forecast")
+        forecast, features = self._pending
         ts = _utc(observation.ts_utc)
-        if not self._last_label < ts <= self._cutoff:
-            raise ValueError("expected a later label at or before fit cutoff")
+        if not forecast < ts <= self._cutoff or tuple(observation.features) != features:
+            raise ValueError("expected a matching later label at or before fit cutoff")
         x = np.asarray([observation.features], dtype=float)
         y = np.asarray([observation.target_bps], dtype=float)
         if x.ndim != 2 or y.ndim != 1 or not np.isfinite(x).all() or not np.isfinite(y).all():
             raise ValueError("invalid sequential observation")
+        # Never reuse partially adapted state if upstream raises.
+        model = self._model
+        self._model = self._pending = self._last_label = None
+        samples, self._calibration_samples = self._calibration_samples, 0
         with np.errstate(divide="ignore", over="ignore", invalid="ignore"):
-            self._model.adapt_conformal_inference(
+            model.adapt_conformal_inference(
                 x, y, gamma=self._gamma, confidence_level=self._confidence
             )
+        self._model = model
+        self._calibration_samples = samples
         self._last_label = ts
         return self
 
@@ -366,9 +406,9 @@ def _check_clocks(frame: pl.DataFrame, limit: datetime) -> None:
 
 
 def _annual_vol(returns: np.ndarray) -> float | None:
-    from arch import arch_model
-
     try:
+        from arch import arch_model
+
         # Fit in percentage points, then convert daily sigma back to fractional annual vol.
         model = arch_model(
             returns * 100, mean="zero", vol="garch", p=1, q=1, dist="normal", rescale=False
@@ -376,9 +416,24 @@ def _annual_vol(returns: np.ndarray) -> float | None:
         result = model.fit(disp="off", show_warning=False)
         if result.convergence_flag != 0:
             return None
-        sigma = float(result.conditional_volatility[-1]) * math.sqrt(252) / 100
+        # In-sample sigma[t] uses errors through t-1. Size against t+1 instead.
+        variance = np.asarray(result.forecast(horizon=1, method="analytic", reindex=False).variance)
+        if variance.shape != (1, 1) or variance.dtype.kind not in "fiu":
+            return None
+        next_variance = float(variance[0, 0])
+        if not math.isfinite(next_variance) or next_variance <= 0:
+            return None
+        sigma = math.sqrt(next_variance) * math.sqrt(252) / 100
         return sigma if math.isfinite(sigma) and sigma > 0 else None
-    except (ValueError, ArithmeticError, RuntimeError, np.linalg.LinAlgError):
+    except (
+        AttributeError,
+        ImportError,
+        TypeError,
+        ValueError,
+        ArithmeticError,
+        RuntimeError,
+        np.linalg.LinAlgError,
+    ):
         return None
 
 
@@ -393,6 +448,16 @@ class SectorCapDecision:
     capped: bool
     cap_reason: str | None
     order_eligible: Literal[False] = field(default=False, init=False)
+
+
+def _exposure_scale(value: Decimal) -> int:
+    """Polars Decimal128 and DuckDB DECIMAL share a 38-digit limit."""
+    if not value.is_finite():
+        raise ValueError("expected finite exposure")
+    scale = max(0, -int(value.as_tuple().exponent))
+    if scale > 38 or value.adjusted() >= 38 - scale:
+        raise ValueError("unsupported exposure precision")
+    return scale
 
 
 class SectorRiskCapEngine:
@@ -497,9 +562,11 @@ class SectorRiskCapEngine:
         try:
             gross = Decimal(str(live_sector_gross_pct))
             proposed = Decimal(str(proposed_gross_pct))
-        except InvalidOperation:
+            _exposure_scale(gross)
+            _exposure_scale(proposed)
+        except (InvalidOperation, ValueError):
             return block("INVALID_EXPOSURE")
-        if not gross.is_finite() or gross < 0 or not proposed.is_finite() or proposed <= 0:
+        if gross < 0 or proposed <= 0:
             return block("INVALID_EXPOSURE")
 
         regime: Literal["CALM", "ELEVATED", "STRESS"] = "CALM"
@@ -509,6 +576,8 @@ class SectorRiskCapEngine:
             ctx.rounding = ROUND_DOWN
             vol_cap = min(_ONE, Decimal(str(self._target)) / Decimal(str(sigma)))
             budget = Decimal(str(weight)) * 100 * vol_cap
+            # Preserve even the smallest supported gross increment during subtraction.
+            ctx.prec = max(ctx.prec, 76)
             remaining = max(_ZERO, budget - gross)
             multiplier = vol_cap if remaining >= proposed else min(vol_cap, remaining / proposed)
         reason = None
@@ -526,32 +595,61 @@ def aggregate_sector_returns_and_exposure(
 ) -> pl.DataFrame:
     """Cross-check equal-weight returns and absolute gross per timestamp and sector."""
     _check_clocks(rows, _utc(as_of_utc))
-    if rows.is_empty() or not rows["sector"].is_in(_SECTORS).fill_null(False).all():
+    if (
+        rows.is_empty()
+        or "sector" not in rows.columns
+        or not rows["sector"].is_in(_SECTORS).fill_null(False).all()
+    ):
         raise ValueError("expected mapped sector observations")
-    metrics = ["daily_return", "exposure_pct"]
-    values = rows.select("ts_utc", "sector", *metrics).cast(dict.fromkeys(metrics, pl.Float64))
-    if not np.isfinite(values.select(metrics).to_numpy()).all():
-        raise ValueError("expected finite returns and exposures")
     keys = ["ts_utc", "sector"]
-    result = (
-        values.group_by(keys)
-        .agg(pl.col("daily_return").mean(), pl.col("exposure_pct").abs().sum().alias("gross_pct"))
-        .sort(keys)
+    if not {"daily_return", "exposure_pct"} <= set(rows.columns):
+        raise ValueError("missing return or exposure")
+    exposures = rows["exposure_pct"]
+    if (
+        not exposures.dtype.is_numeric()
+        or exposures.null_count()
+        or not rows.schema["daily_return"].is_numeric()
+    ):
+        raise ValueError("expected numeric returns and non-null numeric exposures")
+    if isinstance(exposures.dtype, pl.Decimal):
+        scale = exposures.dtype.scale
+    else:
+        # Use the same decimal interpretation of legacy floats as evaluate_sector.
+        decimals = [Decimal(str(value)) for value in exposures]
+        scale = max(map(_exposure_scale, decimals))
+        if any(value and value.adjusted() >= 38 - scale for value in decimals):
+            raise ValueError("exposures cannot share a lossless decimal scale")
+        exposures = pl.Series("exposure_pct", decimals, dtype=pl.Decimal(38, scale))
+    values = rows.select(
+        *keys, pl.col("daily_return").cast(pl.Float64), exposures.cast(pl.Decimal(38, scale))
     )
-    # Keep full clock precision across DuckDB's TIMESTAMPTZ conversion boundary.
-    with duckdb.connect(":memory:") as db:
-        db.register("positions", values.with_columns(pl.col("ts_utc").cast(pl.Int64)))
-        reference = db.sql("""
-            SELECT ts_utc, sector, avg(daily_return) AS daily_return,
-                   sum(abs(exposure_pct)) AS gross_pct
-            FROM positions GROUP BY ts_utc, sector ORDER BY ts_utc, sector
-        """).pl()
-    columns = ["daily_return", "gross_pct"]
-    actual = result.select(columns).to_numpy()
+    if not np.isfinite(values["daily_return"].to_numpy()).all():
+        raise ValueError("expected finite returns")
+    try:
+        result = (
+            values.group_by(keys)
+            .agg(
+                pl.col("daily_return").mean(), pl.col("exposure_pct").abs().sum().alias("gross_pct")
+            )
+            .sort(keys)
+        )
+        # Keep full clock precision across DuckDB's TIMESTAMPTZ conversion boundary.
+        with duckdb.connect(":memory:", config={"threads": 1}) as db:
+            db.register("positions", values.with_columns(pl.col("ts_utc").cast(pl.Int64)))
+            reference = db.sql("""
+                SELECT ts_utc, sector, avg(daily_return) AS daily_return,
+                       sum(abs(exposure_pct)) AS gross_pct
+                FROM positions GROUP BY ts_utc, sector ORDER BY ts_utc, sector
+            """).pl()
+    except (pl.exceptions.PolarsError, duckdb.Error, OverflowError) as exc:
+        raise ValueError("sector aggregate unavailable or overflowing") from exc
+    actual = result["daily_return"].to_numpy()
     if (
         not result.select(pl.col("ts_utc").cast(pl.Int64), "sector").equals(reference.select(keys))
+        or result["gross_pct"].null_count()
+        or not result["gross_pct"].equals(reference["gross_pct"], check_dtypes=True)
         or not np.isfinite(actual).all()
-        or not np.allclose(actual, reference.select(columns).to_numpy(), rtol=0, atol=1e-12)
+        or not np.allclose(actual, reference["daily_return"].to_numpy(), rtol=0, atol=1e-12)
     ):
         raise ValueError("Polars and DuckDB sector aggregates disagree")
     return result
@@ -574,12 +672,14 @@ class ShadowObservation:
 @dataclass(frozen=True, slots=True)
 class ShadowArmMetrics:
     accepted_count: int
-    net_expectancy_bps: float
-    size_weighted_expectancy_bps: float
-    empirical_coverage: float
+    net_expectancy_bps: float | None
+    size_weighted_expectancy_bps: float | None
+    bounded_count: int
+    bounded_hits: int
+    empirical_coverage: float | None
     false_rejection_cost_bps: float
     max_drawdown_bps: float
-    sector_concentration: float
+    sector_concentration: float | None
     order_eligible: Literal[False] = field(default=False, init=False)
 
 
@@ -587,6 +687,11 @@ class ShadowArmMetrics:
 class FourArmAblationReport:
     observation_count: int
     unconditional_interval_coverage: float
+    unbounded_count: int
+    bounded_count: int
+    bounded_hits: int
+    bounded_coverage: float | None
+    sector_fit_available: bool
     arms: dict[str, ShadowArmMetrics]
     input_digest_sha256: str
     config: dict[str, float | str]
@@ -636,6 +741,7 @@ def _replay_input_digest(
 @dataclass(slots=True)
 class _ShadowTotals:
     accepted: int = 0
+    bounded: int = 0
     covered: int = 0
     pnl: Decimal = _ZERO
     peak: Decimal = _ZERO
@@ -643,14 +749,16 @@ class _ShadowTotals:
     missed: Decimal = _ZERO
     size_by_sector: dict[str, Decimal] = field(default_factory=dict)
 
-    def observe(self, sector: str, size: Decimal, net: Decimal, covered: bool) -> None:
+    def observe(self, sector: str, size: Decimal, net: Decimal, covered: bool | None) -> None:
         if not size.is_finite() or not _ZERO <= size <= _ONE:
             raise ValueError("expected a finite size in [0, 1]")
         self.missed += max(_ZERO, net) * (_ONE - size)
         if not size:
             return
         self.accepted += 1
-        self.covered += int(covered)
+        if covered is not None:
+            self.bounded += 1
+            self.covered += int(covered)
         self.pnl += size * net
         self.peak = max(self.peak, self.pnl)
         self.drawdown = max(self.drawdown, self.peak - self.pnl)
@@ -661,12 +769,14 @@ class _ShadowTotals:
         sum_size = sum(sizes, _ZERO)
         return ShadowArmMetrics(
             accepted_count=self.accepted,
-            net_expectancy_bps=float(self.pnl / self.accepted) if self.accepted else 0.0,
-            size_weighted_expectancy_bps=float(self.pnl / sum_size) if sum_size else 0.0,
-            empirical_coverage=self.covered / self.accepted if self.accepted else 0.0,
+            net_expectancy_bps=float(self.pnl / self.accepted) if self.accepted else None,
+            size_weighted_expectancy_bps=float(self.pnl / sum_size) if sum_size else None,
+            bounded_count=self.bounded,
+            bounded_hits=self.covered,
+            empirical_coverage=self.covered / self.bounded if self.bounded else None,
             false_rejection_cost_bps=float(self.missed),
             max_drawdown_bps=float(self.drawdown),
-            sector_concentration=float(max(sizes) / sum_size) if sum_size else 0.0,
+            sector_concentration=float(max(sizes) / sum_size) if sum_size else None,
         )
 
 
@@ -687,9 +797,10 @@ def run_four_arm_shadow_ablation(
     its decision and before the next. The exogenous live_sector_gross_pct overlay
     is shared by all arms. Simulated acceptances do not change subsequent exposure.
 
-    MAPIE's strict interval coverage is unconditional over all proposals and also
-    reported per arm over accepted rows. Net expectancy divides P&L by accepted
-    count, size-weighted expectancy by total accepted size (both zero if none).
+    Raw unconditional coverage includes MAPIE's infinite intervals. Usable coverage
+    counts strict hits over bounded intervals only, per arm over accepted rows.
+    Net expectancy divides P&L by accepted count, size-weighted expectancy by total
+    accepted size. Ratios with no denominator are undefined (None).
     P&L and additive peak-to-trough drawdown are bps of a full proposal, after one
     round-trip cost and fractional sizing. Missed gains include partial reductions.
     Concentration is the largest sector's share of total accepted gross.
@@ -703,6 +814,8 @@ def run_four_arm_shadow_ablation(
         sector_returns, as_of_utc=observations[0].as_of_utc
     )
     totals = {k: _ShadowTotals() for k in ("baseline", "mapie_only", "sector_cap_only", "combined")}
+    unbounded = 0
+    sector_fit_available = bool(caps.sector_weights)
     for row in observations:
         outcome = row.outcome
         if _utc(outcome.ts_utc) <= _utc(row.as_of_utc):
@@ -711,29 +824,40 @@ def run_four_arm_shadow_ablation(
         verdict = model.evaluate_candidate(
             outcome.features, as_of_utc=row.as_of_utc, roundtrip_cost_bps=cost
         )
-        cap = caps.evaluate_sector(
+        decision = caps.evaluate_sector(
             row.sector,
             live_sector_gross_pct=row.live_sector_gross_pct,
             proposed_gross_pct=proposed_gross_pct,
-        ).proposed_size_multiplier
+        )
+        if decision.cap_reason == "GARCH_UNAVAILABLE":
+            sector_fit_available = False
+        cap = decision.proposed_size_multiplier
         # No arm can condition on the outcome. Even rejected proposals update ACI.
         gate = _ZERO if verdict.disarmed else _ONE
         model.update(outcome)
         net = Decimal(str(outcome.target_bps)) - Decimal(str(cost))
-        covered = verdict.disarm_reason == "CONFORMAL_UNBOUNDED_INTERVAL" or (
-            verdict.lower_bound_bps is not None
-            and verdict.upper_bound_bps is not None
-            and verdict.lower_bound_bps < outcome.target_bps < verdict.upper_bound_bps
-        )
+        covered = None
+        if verdict.disarm_reason == "CONFORMAL_UNBOUNDED_INTERVAL":
+            unbounded += 1
+        elif verdict.lower_bound_bps is not None and verdict.upper_bound_bps is not None:
+            covered = verdict.lower_bound_bps < outcome.target_bps < verdict.upper_bound_bps
+        else:
+            raise ValueError("unavailable shadow interval")
         totals["baseline"].observe(row.sector, _ONE, net, covered)
         totals["mapie_only"].observe(row.sector, gate, net, covered)
         totals["sector_cap_only"].observe(row.sector, cap, net, covered)
-        totals["combined"].observe(row.sector, gate * cap, net, covered)
+        totals["combined"].observe(row.sector, cap if gate else _ZERO, net, covered)
 
     # The baseline observes every proposal at full size, including every ACI rejection.
+    baseline = totals["baseline"]
     return FourArmAblationReport(
         observation_count=len(observations),
-        unconditional_interval_coverage=totals["baseline"].covered / len(observations),
+        unconditional_interval_coverage=(baseline.covered + unbounded) / len(observations),
+        unbounded_count=unbounded,
+        bounded_count=baseline.bounded,
+        bounded_hits=baseline.covered,
+        bounded_coverage=baseline.covered / baseline.bounded if baseline.bounded else None,
+        sector_fit_available=sector_fit_available,
         arms={name: arm.metrics() for name, arm in totals.items()},
         input_digest_sha256=_replay_input_digest(
             history, observations, sector_returns, proposed_gross_pct
