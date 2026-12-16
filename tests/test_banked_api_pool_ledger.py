@@ -20,9 +20,12 @@ from typing import Any
 import evals.banked_api_pool_ledger as pool_ledger
 import pytest
 from evals.banked_api_pool_ledger import (
+    BANKED_API_POOL_FRONTIER_MONTHLY_CAP_USD,
     BANKED_API_POOL_MONTHLY_CAP_USD,
     LEDGER_LOCK_FILENAME,
     POOL_LEDGER_SCHEMA,
+    POOL_MONTHLY_CAP_ENV,
+    POOL_SOFT_ALERT_RATIO,
     USAGE_SOURCE_PROVIDER,
     USAGE_SOURCE_WORST_CASE,
     PoolLedger,
@@ -30,7 +33,9 @@ from evals.banked_api_pool_ledger import (
     PoolLedgerError,
     PoolLedgerLockTimeoutError,
     Reservation,
+    compute_pool_rotation_telemetry,
     parse_pool_ledger_text,
+    resolve_pool_monthly_cap_usd,
 )
 
 JOB = "edgar_catalyst"
@@ -929,3 +934,158 @@ def test_parse_pool_ledger_text_is_pure_and_checks_the_pool(funded_google_pool: 
     assert len(parse_pool_ledger_text(text, pool=funded_google_pool.label).entries) == 1
     with pytest.raises(PoolLedgerError, match="belongs to pool"):
         parse_pool_ledger_text(text, pool="ANOTHER")
+
+
+# --- Configurable monthly cap ($200 frontier / $25 legacy) & 80% soft rotation alert --------------
+
+
+def test_resolve_pool_monthly_cap_usd_precedence_and_fail_closed_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv(POOL_MONTHLY_CAP_ENV, raising=False)
+    assert resolve_pool_monthly_cap_usd() == Decimal("25.00") == BANKED_API_POOL_MONTHLY_CAP_USD
+    assert resolve_pool_monthly_cap_usd(env={}) == Decimal("25.00")
+    assert resolve_pool_monthly_cap_usd(env={POOL_MONTHLY_CAP_ENV: "   "}) == Decimal("25.00")
+    assert (
+        resolve_pool_monthly_cap_usd(env={POOL_MONTHLY_CAP_ENV: "200.00"})
+        == Decimal("200.00")
+        == BANKED_API_POOL_FRONTIER_MONTHLY_CAP_USD
+    )
+    assert resolve_pool_monthly_cap_usd(
+        env={POOL_MONTHLY_CAP_ENV: "200.00"}, override=Decimal("150.00")
+    ) == Decimal("150.00")
+    assert resolve_pool_monthly_cap_usd(
+        env={POOL_MONTHLY_CAP_ENV: "200.00"}, override="175.50"
+    ) == Decimal("175.50")
+
+    for bad_env in ("0", "-1", "-25.00", "NaN", "Infinity", "-Infinity", "abc", "200usd"):
+        with pytest.raises(PoolLedgerError):
+            resolve_pool_monthly_cap_usd(env={POOL_MONTHLY_CAP_ENV: bad_env})
+
+    for bad_override in (
+        Decimal("0"),
+        Decimal("-0.01"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+        "",
+        "  ",
+        "0",
+        "-5",
+        True,
+        200.0,
+    ):
+        with pytest.raises(PoolLedgerError):
+            resolve_pool_monthly_cap_usd(override=bad_override)  # ty: ignore[invalid-argument-type]
+
+
+def test_frontier_200_pool_cap_and_non_blocking_80_pct_soft_rotation_alert(
+    funded_google_pool: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pool = funded_google_pool
+    assert Decimal("0.80") == POOL_SOFT_ALERT_RATIO
+    monkeypatch.setenv(POOL_MONTHLY_CAP_ENV, "200.00")
+
+    # Spend past the legacy $25 cap succeeds under the $200 frontier pool cap.
+    _bring_month_total_to(pool, "159.90")
+    below = pool.ledger.summarize(now=pool.now)
+    assert below["monthly_cap_usd"] == "200.00"
+    assert below["remaining_under_cap_usd"] == "40.10"
+    assert below["utilization_pct"] == "79.95"
+    assert below["soft_alert_threshold_usd"] == "160.00"
+    assert below["soft_alert_triggered"] is False
+
+    # Pre-rounding check: 159.999 is below 160.00 even when 159.999/200*100 rounds to 80.00.
+    just_under = compute_pool_rotation_telemetry(
+        month_total_usd=Decimal("159.999"), monthly_cap_usd=Decimal("200.00")
+    )
+    assert just_under["soft_alert_triggered"] is False
+
+    # Crossing 80% ($160.00) emits non-blocking soft alert telemetry to rotate Pool 1 -> Pool 2.
+    res = _reserve(pool, "0.10")
+    assert res.month_total_after_usd == Decimal("160.00")
+    res_dict = res.to_dict()
+    assert res_dict["monthly_cap_usd"] == "200.00"
+    assert res_dict["utilization_pct"] == "80.00"
+    assert res_dict["soft_alert_threshold_usd"] == "160.00"
+    assert res_dict["soft_alert_triggered"] is True
+
+    # Still non-blocking up to the $200.00 cap; strictly refused past $200.00.
+    _bring_month_total_to(pool, "199.90")
+    at_cap = _reserve(pool, "0.10")
+    assert at_cap.month_total_after_usd == Decimal("200.00")
+    assert at_cap.to_dict()["utilization_pct"] == "100.00"
+    assert at_cap.to_dict()["soft_alert_triggered"] is True
+    with pytest.raises(PoolLedgerCapExceededError, match="past the monthly cap of USD 200.00"):
+        _reserve(pool, "0.01")
+
+
+def test_pool_ledger_from_env_fails_closed_on_invalid_monthly_cap_env(
+    funded_google_pool: Any,
+) -> None:
+    env = {
+        "TIER0_DATA_ROOT": str(funded_google_pool.data_root),
+        "TIER0_BANKED_API_POOL_LABEL": funded_google_pool.label,
+        POOL_MONTHLY_CAP_ENV: "NaN",
+    }
+    with pytest.raises(PoolLedgerError):
+        PoolLedger.from_env(env=env)
+
+
+def test_cli_open_adjust_show_support_monthly_cap_usd_and_rotation_telemetry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _cli_env(monkeypatch, tmp_path / "cli-frontier", "CLI-G02")
+    monkeypatch.delenv(POOL_MONTHLY_CAP_ENV, raising=False)
+    now = datetime(2026, 12, 14, 20, 0, tzinfo=UTC)
+
+    assert (
+        pool_ledger.main(
+            [
+                "open",
+                "--pool",
+                "CLI-G02",
+                "--month-to-date-spend-usd",
+                "100.00",
+                "--monthly-cap-usd",
+                "200.00",
+                "--reason",
+                "open $200 frontier pool",
+            ],
+            now=now,
+        )
+        == 0
+    )
+    opened = json.loads(capsys.readouterr().out)
+    assert opened["monthly_cap_usd"] == "200.00"
+    assert opened["remaining_under_cap_usd"] == "100.00"
+    assert opened["utilization_pct"] == "50.00"
+    assert opened["soft_alert_threshold_usd"] == "160.00"
+    assert opened["soft_alert_triggered"] is False
+
+    assert (
+        pool_ledger.main(
+            [
+                "adjust",
+                "--amount-usd",
+                "60.00",
+                "--monthly-cap-usd",
+                "200.00",
+                "--reason",
+                "reach 80% rotation threshold",
+            ],
+            now=now,
+        )
+        == 0
+    )
+    adjusted = json.loads(capsys.readouterr().out)
+    assert adjusted["utilization_pct"] == "80.00"
+    assert adjusted["soft_alert_triggered"] is True
+
+    assert pool_ledger.main(["show", "--monthly-cap-usd", "200.00"], now=now) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["monthly_cap_usd"] == "200.00"
+    assert shown["soft_alert_triggered"] is True
+
+    # Non-positive CLI override fails closed with exit code 2.
+    assert pool_ledger.main(["show", "--monthly-cap-usd", "0"], now=now) == 2
+    assert "finite positive Decimal" in capsys.readouterr().err

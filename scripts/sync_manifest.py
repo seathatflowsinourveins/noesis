@@ -13,6 +13,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tomllib
@@ -211,6 +212,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
         "src/tier0_sota/catalyst_research.py",
         "AGENTS.md",
         "CLAUDE.md",
+        "REVIEW.md",
         "LLM_HARNESS_MANIFEST.json",
         "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
         "orca.yaml",
@@ -1359,6 +1361,14 @@ def compute_skills_lock_sha256(skills: list[dict[str, Any]]) -> str:
 
 
 SKILL_DESCRIPTION_MAX_CHARS = 1024
+QUARANTINED_NON_EXEC_SKILL_REPOS = frozenset(
+    {
+        "https://github.com/tradermonty/claude-trading-skills",
+    }
+)
+_QUARANTINED_SCRIPT_SUFFIXES = frozenset(
+    {".py", ".sh", ".bash", ".zsh", ".js", ".mjs", ".cjs", ".rb", ".pl", ".ps1"}
+)
 _ALLOWED_SKILL_ORIGINS = frozenset(
     {
         "UPSTREAM_VERBATIM",
@@ -1487,6 +1497,11 @@ def verify_skills_lock(repo_root: Path, skills_lock: dict[str, Any]) -> None:
     if not isinstance(skills, list) or len(skills) != int(skills_lock.get("skills_count", -1)):
         raise ValueError("UPSTREAM_SKILLS_LOCK.json skills list length mismatch")
     skills_dir = repo_root / ".claude" / "skills"
+    if (skills_dir / "__init__.py").exists():
+        raise ValueError(
+            "Quarantine violation (D2A-03 / Issue #778): "
+            ".claude/skills must never contain __init__.py"
+        )
 
     def _verify_one(entry: dict[str, Any]) -> None:
         name = str(entry["skill"])
@@ -1496,6 +1511,17 @@ def verify_skills_lock(repo_root: Path, skills_lock: dict[str, Any]) -> None:
         skill_dir = skills_dir / name
         if not skill_dir.is_dir():
             raise ValueError(f"Missing SKILL.md for locked skill: {name}")
+        if entry.get("upstream_repo") in QUARANTINED_NON_EXEC_SKILL_REPOS:
+            for item in skill_dir.rglob("*"):
+                if item.is_file() and item.suffix.lower() in _QUARANTINED_SCRIPT_SUFFIXES:
+                    mode = stat.S_IMODE(item.stat().st_mode)
+                    if mode & 0o111:
+                        rel_item = item.relative_to(repo_root).as_posix()
+                        raise ValueError(
+                            "Quarantine violation (D2A-03 / Issue #778): "
+                            f"vendored skill script {rel_item} has execute bits set "
+                            f"({oct(mode)})"
+                        )
         actual_dir_sha, actual_skill_sha = _compute_skill_digests(skill_dir)
         if actual_skill_sha is None:
             raise ValueError(f"Missing SKILL.md for locked skill: {name}")
@@ -1831,29 +1857,29 @@ _CODEX_REQUIRED_DISABLED_TOOLS: dict[str, tuple[str, ...]] = {
 }
 _ALLOWED_CLAUDE_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "max"})
 _OPENCODE_DEFAULT_MODEL: dict[str, str] = {
-    "providerID": "omniroute",
-    "model": "auto/best-coding",
+    "providerID": "google-ai-plan",
+    "model": "gemini-4-neon",
 }
 _OPENCODE_DEFAULT_PROVIDERS: dict[str, Any] = {
     "omniroute": {
-        "name": "OmniRoute Local Router",
+        "name": "OmniRoute Local Router (API-Key-Only Direct Models)",
         "package": "@opencode/ai/providers/openai-compatible",
         "settings": {
             "encoding": "none",
             "baseURL": "http://127.0.0.1:20128/v1",
         },
         "models": {
-            "auto/best-coding": {
-                "name": "OmniRoute Best Coding",
+            "openai/gpt-6.3-astra": {
+                "name": "OmniRoute Direct GPT-6.3 Astra (API Key)",
                 "limit": {"context": 200000, "output": 64000},
             },
-            "auto/best-reasoning": {
-                "name": "OmniRoute Best Reasoning",
+            "anthropic/claude-opus-5-5": {
+                "name": "OmniRoute Direct Claude Opus 5.5 (API Key)",
                 "limit": {"context": 200000, "output": 64000},
             },
-            "auto/best-fast": {
-                "name": "OmniRoute Best Fast",
-                "limit": {"context": 200000, "output": 32000},
+            "google/gemini-4-neon": {
+                "name": "OmniRoute Direct Gemini 4 Neon (API Key)",
+                "limit": {"context": 200000, "output": 64000},
             },
         },
     }
@@ -2135,7 +2161,7 @@ def render_generated_runtime_agent_files(repo_root: Path) -> dict[Path, str]:
         if codex_cfg_path.is_file()
         else {}
     )
-    codex_model = str(codex_cfg.get("model") or "gpt-6.2-astra")
+    codex_model = str(codex_cfg.get("model") or "gpt-6.3-astra")
 
     rendered: dict[Path, str] = {}
     for role, fm, body, is_orchestrator, is_read_only in specs:
@@ -2275,12 +2301,22 @@ def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
         raise ValueError(
             ".codex/config.toml must omit [features].hooks so upstream default preserves Orca hooks"
         )
+    if not isinstance(features, dict) or features.get("guardian_approval") is not True:
+        raise ValueError(
+            ".codex/config.toml must set [features].guardian_approval = true "
+            "(verified native Codex 0.177.3 safety feature)"
+        )
     mcp_servers = codex_cfg.get("mcp_servers")
     if not isinstance(mcp_servers, dict):
         raise ValueError(".codex/config.toml missing [mcp_servers] tables")
     for server_name, required_tools in _CODEX_REQUIRED_DISABLED_TOOLS.items():
         srv = mcp_servers.get(server_name)
-        disabled = set(srv.get("disabled_tools", [])) if isinstance(srv, dict) else set()
+        raw_disabled = srv.get("disabled_tools") if isinstance(srv, dict) else None
+        if not isinstance(raw_disabled, list) or not all(isinstance(t, str) for t in raw_disabled):
+            raise ValueError(
+                f".codex/config.toml [mcp_servers.{server_name}].disabled_tools must be a list[str]"
+            )
+        disabled = set(raw_disabled)
         missing = sorted(set(required_tools) - disabled)
         if missing:
             raise ValueError(
@@ -2297,6 +2333,30 @@ def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
             '.codex/config.toml [mcp_servers.xerj] must declare env_vars = ["XERJ_URL"] '
             "for host-neutral Mac (:9200) / WSL2 (:19200) Xerj resolution"
         )
+
+
+def _verify_gemini_project_config(gemini_cfg: dict[str, Any]) -> None:
+    """Verify .gemini/settings.json zero-hooks & 16-tool excludeTools parity with Codex."""
+    if "hooks" in gemini_cfg:
+        raise ValueError(
+            ".gemini/settings.json must omit custom 'hooks' (zero_self_invented_hooks invariant)"
+        )
+    mcp_servers = gemini_cfg.get("mcpServers")
+    if not isinstance(mcp_servers, dict):
+        raise ValueError(".gemini/settings.json missing mcpServers mapping")
+    for server_name, required_tools in _CODEX_REQUIRED_DISABLED_TOOLS.items():
+        srv = mcp_servers.get(server_name)
+        raw_excluded = srv.get("excludeTools") if isinstance(srv, dict) else None
+        if not isinstance(raw_excluded, list) or not all(isinstance(t, str) for t in raw_excluded):
+            raise ValueError(
+                f".gemini/settings.json mcpServers.{server_name}.excludeTools must be a list[str]"
+            )
+        excluded = set(raw_excluded)
+        missing = sorted(set(required_tools) - excluded)
+        if missing:
+            raise ValueError(
+                f".gemini/settings.json mcpServers.{server_name}.excludeTools omits {missing}"
+            )
 
 
 def _verify_runtime_worker_parity(
@@ -2342,13 +2402,16 @@ def _verify_runtime_worker_parity(
             f"missing_disallowed={missing_disallowed} leaked_allowed={leaked_allowed}"
         )
 
-    # 2. Codex (.codex/agents/*.toml) — generated, zero parent-only keys, shell_tool=false on GK
+    # 2. Codex (.codex/agents/*.toml) & Gemini (.gemini/settings.json) declarative parity
     if codex_cfg is not None:
         _verify_codex_project_config(codex_cfg)
     else:
         codex_cfg_path = repo_root / ".codex" / "config.toml"
         if codex_cfg_path.is_file():
             _verify_codex_project_config(tomllib.loads(codex_cfg_path.read_text(encoding="utf-8")))
+    gemini_cfg_path = repo_root / ".gemini" / "settings.json"
+    if gemini_cfg_path.is_file():
+        _verify_gemini_project_config(json.loads(gemini_cfg_path.read_text(encoding="utf-8")))
     codex_dir = repo_root / ".codex" / "agents"
     if not codex_dir.is_dir():
         raise ValueError("Missing .codex/agents directory for Codex worker parity")
@@ -2399,7 +2462,7 @@ def _verify_runtime_worker_parity(
         )
     if opencode_cfg.get("model") != _OPENCODE_DEFAULT_MODEL:
         raise ValueError(
-            f"opencode.json model drifted from OmniRoute default: "
+            f"opencode.json model drifted from canonical default: "
             f"{opencode_cfg.get('model')!r} != {_OPENCODE_DEFAULT_MODEL!r}"
         )
     if opencode_cfg.get("providers") != _OPENCODE_DEFAULT_PROVIDERS:
@@ -2953,21 +3016,27 @@ def build_llm_harness_manifest(
                 "pi_extension_path": "~/.pi/agent/extensions/orca-agent-status.ts",
             },
             "omp": {
-                "version": "19.3.0",
+                "version": "19.6.0",
+                "upstream_package": "can1357/oh-my-pi",
+                "distinct_from_banned_overlays": [
+                    "oh-my-claudecode",
+                    "oh-my-codex",
+                    "oh-my-opencode",
+                ],
                 "repo_hooks_banned": [".omp/hooks*"],
             },
             "opencode": {
-                "version": "2.4.2",
+                "version": "2.5.1",
                 "schema": "v2",
                 "repo_plugins": [],
                 "standalone_cli_inspected": "oh-my-opencode@5.1.86 / omo-ai@5.1.86",
             },
             "pi": {
-                "version": "1.7.0",
+                "version": "1.9.0",
                 "extension": "~/.pi/agent/extensions/orca-agent-status.ts",
             },
             "antigravity": {
-                "cli_version": "1.5.20",
+                "cli_version": "1.5.30",
                 "hooks_config": "~/.gemini/config/hooks.json",
                 "cli_settings_path": "~/.gemini/antigravity-cli/settings.json",
                 "default_model": "gemini-pro-orchestrator-neon",
@@ -3006,14 +3075,14 @@ def build_llm_harness_manifest(
             },
             "tier2_intra_family": {
                 "claude_code": {
-                    "version": "2.1.333",
+                    "version": "2.1.347",
                     "agent_teams_env": "CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1",
                     "subagent_model": claude_cfg["env"]["CLAUDE_CODE_SUBAGENT_MODEL"],
                     "messaging_socket_env": "CLAUDE_CODE_MESSAGING_SOCKET",
                     "teams_dir": "~/.claude/teams",
                 },
                 "codex": {
-                    "version": "0.172.0",
+                    "version": "0.177.3",
                     "feature": "multi_agent_v2",
                 },
                 "antigravity": {
@@ -3024,11 +3093,11 @@ def build_llm_harness_manifest(
                     "workflow_tool": "run_workflow",
                 },
                 "oh_my_pi": {
-                    "version": "19.3.0",
+                    "version": "19.6.0",
                     "primitives": ["task", "wait", "--from-claude", "--from-codex"],
                 },
                 "opencode": {
-                    "version": "2.4.2",
+                    "version": "2.5.1",
                     "cli": "opencode run --agent",
                 },
             },
@@ -3099,12 +3168,28 @@ def build_llm_harness_manifest(
             "by_upstream_source": dict(sorted(skills_by_source.items())),
         },
         "auth_and_routing_policy": {
-            "api_key_providers_allowed": ["anthropic", "openai"],
+            "api_key_providers_allowed": ["anthropic", "openai", "google"],
             "local_automation_router": {
                 "name": "omniroute",
                 "base_url": "http://127.0.0.1:20128",
                 "health_endpoint": "http://127.0.0.1:20128/api/health",
-                "oauth_auto_fallback": True,
+                "oauth_auto_fallback": False,
+                "banked_api_keys_admitted": True,
+                "interactive_oauth_admitted": False,
+                "native_login_preserved": True,
+                "oauth_off_gateway_required": True,
+                "api_key_only": True,
+                "combo_routing_permitted": False,
+                "emergency_fallback_env": "OMNIROUTE_EMERGENCY_FALLBACK=false",
+                "transport_switch_modes": ["direct", "omniroute-direct"],
+                "sota_routing_verdict": (
+                    "Admitted for Lane-2 banked_api workloads over loopback "
+                    "http://127.0.0.1:20128 (binding=omniroute-direct, API-key-only, "
+                    "OMNIROUTE_EMERGENCY_FALLBACK=false, zero combo routing) with seamless "
+                    "direct <-> omniroute-direct switching. Lane-1 interactive consumer OAuth "
+                    "remains 100% native login (interactive_oauth_admitted=false, fail-closed "
+                    "exit=3)."
+                ),
                 "windows_autostart": (
                     "omniroute autostart enable --no-tray (Startup OmniRoute.vbs) + Keep-Up"
                 ),
@@ -3112,7 +3197,7 @@ def build_llm_harness_manifest(
             "claude_code_interactive_auth": {
                 "mode": "native-oauth-only",
                 "available_models_restricted": False,
-                "supported_models": ["claude-fable-5-2", "opus", "sonnet", "haiku", "opusplan"],
+                "supported_models": ["claude-opus-5-5", "opus", "sonnet", "haiku", "opusplan"],
                 "zero_global_api_key_override": True,
             },
             "orca_multi_account_failover": {
@@ -3126,6 +3211,78 @@ def build_llm_harness_manifest(
                 "vault_schema": "sota-anthropic-keybank.v1",
                 "ci_dispatch_provider": "anthropic-banked-sota",
                 "never_override_interactive_cli": True,
+            },
+            "three_lane_auth_split": {
+                "lane_1_interactive_first_party_oauth": {
+                    "scope": (
+                        "Interactive human & agent CLI sessions (Antigravity, Claude Code, "
+                        "Codex, Gemini CLI, OpenCode, Pi)"
+                    ),
+                    "auth_mode": "native-first-party-oauth",
+                    "native_login_preserved": True,
+                    "zero_global_api_key_override": True,
+                    "never_override_interactive_cli": True,
+                    "oauth_off_gateway": True,
+                },
+                "lane_2_programmatic_off_hot_path_sota_frameworks": {
+                    "scope": (
+                        "Programmatic off-hot-path SOTA frameworks (Promptfoo, Inspect AI, "
+                        "DSPy/GEPA, Pydantic AI, DBOS, evals/edgar_catalyst_workflow.py)"
+                    ),
+                    "secret_injection": "fnox exec --profile banked_api --no-defaults -- <cmd>",
+                    "fnox_profile": "banked_api",
+                    "allowed_providers": ["anthropic", "openai", "google"],
+                    "direct_official_sdks_only": ["anthropic", "openai", "google-genai"],
+                    "transport_modes": ["direct", "omniroute-direct"],
+                    "seamless_switch_contract": (
+                        "Explicit per-invocation switch between direct official SDK endpoints "
+                        "and loopback OmniRoute (http://127.0.0.1:20128, binding=omniroute-direct, "
+                        "API-key-only, OMNIROUTE_EMERGENCY_FALLBACK=false, zero combo routing)"
+                    ),
+                    "omniroute_loopback_base_url": "http://127.0.0.1:20128",
+                    "omniroute_api_key_only": True,
+                    "omniroute_combo_routing_permitted": False,
+                    "google_key_env": "GEMINI_API_KEY",
+                    "forbidden_google_key_envs": [
+                        "GOOGLE_API_KEY",
+                        "PALM_API_KEY",
+                        "VERTEX_API_KEY",
+                        "GOOGLE_GENAI_USE_VERTEXAI",
+                    ],
+                    "funded_sqlite_ledger": (
+                        "single WSL2 funding.sqlite3 via "
+                        "dispatch_route.py funded init|reserve|reconcile"
+                    ),
+                    "monthly_pool_ledger": (
+                        "evals.banked_api_pool_ledger (configurable UTC monthly cap via "
+                        "TIER0_BANKED_API_POOL_MONTHLY_CAP_USD; legacy default $25.00, "
+                        "frontier multi-pool $200.00, 80% non-blocking soft rotation alert)"
+                    ),
+                    "pool_monthly_cap_env": "TIER0_BANKED_API_POOL_MONTHLY_CAP_USD",
+                    "legacy_pool_monthly_cap_usd": "25.00",
+                    "frontier_pool_monthly_cap_usd": "200.00",
+                    "pool_soft_rotation_alert_ratio": "0.80",
+                    "runaway_daily_breaker_usd": "20.00",
+                    "frontier_google_models": [
+                        "gemini-4-neon",
+                        "gemini-3.8-flash",
+                        "gemini-3.5-flash-lite",
+                    ],
+                    "default_systemd_google_model": "gemini-4-neon",
+                    "transport_env": "BANKED_API_TRANSPORT",
+                    "default_transport_mode": "direct",
+                    "github_actions_environment": "sota-evals",
+                    "runbook": "docs/API_BANK_RUNBOOK.md",
+                },
+                "lane_3_zero_llm_trading_hot_path": {
+                    "scope": (
+                        "Deterministic market-data scanner, NautilusTrader engine, "
+                        "Paper Farm, and immutable risk kernel"
+                    ),
+                    "llm_calls_permitted": False,
+                    "immutable_risk_kernel": "src/tier0_sota/risk.py",
+                    "live_execution_enabled_default": False,
+                },
             },
             "github_actions_workflow": ".github/workflows/multi-model-sota.yml",
         },
@@ -3142,44 +3299,85 @@ def build_llm_harness_manifest(
             ],
             "runtime_defaults": {
                 "claude_code": {
-                    "model": "claude-fable-5-2",
+                    "model": "claude-opus-5-5",
                     "ci_banked_fallback": "opus",
                     "effort": "xhigh",
-                    "framework": "claude-code@2.1.333",
+                    "framework": "claude-code@2.1.347",
                 },
                 "codex": {
-                    "model": "gpt-6.2-astra",
+                    "model": str(codex_cfg.get("model") or "gpt-6.3-astra"),
                     "effort": "xhigh",
                     "service_tier": codex_cfg["service_tier"],
                     "speed_opt_in": "per invocation",
-                    "framework": "codex@0.172.0",
+                    "framework": "codex@0.177.3",
                 },
                 "opencode": {
-                    "model": "omniroute/auto/best-coding",
+                    "model": "google-ai-plan/gemini-4-neon",
                     "schema": "v2",
-                    "version": "2.4.2",
+                    "version": "2.5.1",
                 },
                 "omp": {
-                    "version": "19.3.0",
+                    "version": "19.6.0",
                     "effort": "xhigh",
+                    "upstream_package": "can1357/oh-my-pi",
+                    "overlay_distinction": (
+                        "Standalone MIT coding CLI (can1357/oh-my-pi); distinct from banned "
+                        "third-party hook overlays oh-my-claudecode, oh-my-codex, oh-my-opencode."
+                    ),
                 },
                 "pi": {
-                    "version": "1.7.0",
+                    "version": "1.9.0",
                 },
                 "gemini_cli": {
-                    "version": "0.71.1",
+                    "version": "0.72.0",
                 },
                 "antigravity": {
-                    "cli_version": "1.5.20",
-                    "desktop_version": "2.35.2",
+                    "cli_version": "1.5.30",
+                    "desktop_version": "2.40.1",
                     "default_model": "gemini-pro-orchestrator-neon",
                     "orchestrator_planner": "gemini-4-neon (xhigh)",
                     "orchestrator_executor": "gemini-4-hydrogen (high)",
                 },
                 "orca": {
-                    "version": "1.4.288",
+                    "version": "1.4.308",
                     "wsl_serve_profile": "~/.config/orca",
                     "wsl_gui_retired": True,
+                },
+            },
+            "multi_model_workhorse_routing": {
+                "owner_rule": "Owner Rule #4 Multi-Model Workhorse & Watermark Policy (2026-12-14)",
+                "primary_dual_workhorses": [
+                    {
+                        "runtime": "antigravity",
+                        "family": "google",
+                        "model": "gemini-4-neon",
+                        "effort": "xhigh",
+                        "usage_posture": "aggressive_primary",
+                    },
+                    {
+                        "runtime": "codex",
+                        "family": "openai",
+                        "framework": "codex@0.177.3",
+                        "model": "gpt-6.3-astra",
+                        "effort": "xhigh",
+                        "usage_posture": (
+                            "aggressive_execution_and_opposite_family_adversarial_verification"
+                        ),
+                    },
+                ],
+                "targeted_selective_usage": {
+                    "runtime": "claude_code",
+                    "family": "anthropic",
+                    "model": "claude-opus-5-5",
+                    "auth_mode": "native-oauth-only",
+                    "native_plugins": ["code-review", "pr-review-toolkit"],
+                    "usage_posture": "selective_targeted_only",
+                    "claude_fable_max_utilization_pct": 50,
+                    "headroom_policy": (
+                        "Strictly cap Claude Fable/Max subscription utilization at <= 50% to "
+                        "preserve headroom rather than draining to 82-100%; does not alter "
+                        "orca_account_failover.py DEFAULT_THRESHOLD_PCT=82.0 mechanical fallback."
+                    ),
                 },
             },
         },

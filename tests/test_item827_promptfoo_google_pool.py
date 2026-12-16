@@ -1250,3 +1250,31 @@ def test_cli_exits_two_on_a_refusal_and_prints_no_key(
     assert "another-key-value" not in captured.err + captured.out
     assert POOL_FIXTURE_GEMINI_KEY not in captured.err + captured.out
     _assert_nothing_was_spent(pool, fake)
+
+
+def test_promptfoo_suite_honors_200_monthly_cap_soft_alert_and_transport_guard(
+    funded_google_pool: Any,
+    fake_promptfoo: Any,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pool, fake = funded_google_pool, fake_promptfoo
+    monkeypatch.setenv("TIER0_BANKED_API_POOL_MONTHLY_CAP_USD", "200.00")
+    # Spend $165.00 (> legacy $25 cap, > 80% soft alert of $160.00, < $200.00 frontier cap).
+    pool.ledger.adjust(amount_usd=Decimal("160.16"), reason="test: 82.5% util", now=pool.now)
+    result = _run(pool, fake, tmp_path)
+    assert result["status"] == "OK"
+    assert result["pool_ledger"]["monthly_cap_usd"] == "200.00"
+    assert result["pool_ledger"]["soft_alert_threshold_usd"] == "160.00"
+    assert result["pool_ledger"]["soft_alert_triggered"] is True
+
+    # Fail closed on omniroute-direct without OMNIROUTE_EMERGENCY_FALLBACK=false.
+    monkeypatch.setenv("BANKED_API_TRANSPORT", "omniroute-direct")
+    monkeypatch.delenv("OMNIROUTE_EMERGENCY_FALLBACK", raising=False)
+    with pytest.raises(PermissionError, match="OMNIROUTE_EMERGENCY_FALLBACK=false"):
+        _run(pool, fake, tmp_path)
+
+    # Even with OMNIROUTE_EMERGENCY_FALLBACK=false, live Promptfoo refuses silent direct fallback.
+    monkeypatch.setenv("OMNIROUTE_EMERGENCY_FALLBACK", "false")
+    with pytest.raises(PermissionError, match="no silent direct fallback"):
+        _run(pool, fake, tmp_path)

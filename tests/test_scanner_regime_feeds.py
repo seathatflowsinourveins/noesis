@@ -161,8 +161,10 @@ def test_flagship_tqqq_preserved_against_microcaps_and_multifeed_fusion_is_pit_s
         dvol = 120_000.0 if sym == "VIXY" else sum(float(b.volume) for b in bars_map[sym])
         pvol = 1_500_000.0 if sym in ("TQQQ", "NVDA") else 600_000.0
         snaps[sym] = SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
-            latest_quote=SimpleNamespace(bid_price=px * 0.9995, ask_price=px * 1.0005),
+            latest_trade=SimpleNamespace(timestamp=now_utc, price=px),
+            latest_quote=SimpleNamespace(
+                timestamp=now_utc, bid_price=px * 0.9995, ask_price=px * 1.0005
+            ),
             daily_bar=SimpleNamespace(open=px * 0.99, close=px, volume=dvol, vwap=px * 0.995),
             previous_daily_bar=SimpleNamespace(close=pc, volume=pvol),
         )
@@ -512,7 +514,9 @@ def test_historical_edge_bridge_pit_and_decision_manifest_e2e(tmp_path: Path) ->
         bars_map[sym] = _make_1m_series(start_ts, [c * scale for c in closes_up], vol=80_000.0)
         snaps[sym] = SimpleNamespace(
             latest_trade=SimpleNamespace(price=px, size=100, timestamp=now_utc),
-            latest_quote=SimpleNamespace(bid_price=px * 0.9995, ask_price=px * 1.0005),
+            latest_quote=SimpleNamespace(
+                timestamp=now_utc, bid_price=px * 0.9995, ask_price=px * 1.0005
+            ),
             minute_bar=bars_map[sym][-1],
             daily_bar=SimpleNamespace(open=px * 0.96, close=px, volume=15_000_000, vwap=px * 0.985),
             previous_daily_bar=SimpleNamespace(close=pc, volume=6_000_000),
@@ -619,7 +623,9 @@ def test_historical_edge_bridge_pit_and_decision_manifest_e2e(tmp_path: Path) ->
         )
         snaps[sym] = SimpleNamespace(
             latest_trade=SimpleNamespace(price=px, size=100, timestamp=same_day_utc),
-            latest_quote=SimpleNamespace(bid_price=px * 0.9995, ask_price=px * 1.0005),
+            latest_quote=SimpleNamespace(
+                timestamp=same_day_utc, bid_price=px * 0.9995, ask_price=px * 1.0005
+            ),
             minute_bar=bars_map[sym][-1],
             daily_bar=SimpleNamespace(open=px * 0.96, close=px, volume=15_000_000, vwap=px * 0.985),
             previous_daily_bar=SimpleNamespace(close=pc, volume=6_000_000),

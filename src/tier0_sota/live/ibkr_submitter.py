@@ -1,21 +1,23 @@
-"""Native NautilusTrader 2.0.0rc9 IBKR :4002 Paper Submitter & Dec 6 EARLY Contract.
+"""Native NautilusTrader 2.0.0rc10 IBKR :4002 Paper Submitter & Dec 6 EARLY Contract.
 
 Strictly paper-only (`paper_only=True`, `live_execution_enabled=False`, loopback
 `127.0.0.1:4002` / `:7497`, `DU*` paper accounts only, `FORBIDDEN_LIVE_IBKR_PORTS`
 hard-refused, dedicated `client_id=101` distinct from probe `client_id=97`).
 
 Zero custom broker wire protocols or raw sockets: every order, execution client config,
-and risk engine throttle is constructed from pinned upstream `nautilus_trader` 2.0.0rc9
+and risk engine throttle is constructed from pinned upstream `nautilus_trader` 2.0.0rc10
 primitives (`InteractiveBrokersExecutionClientConfig`, `InteractiveBrokersExecutionClientFactory`,
 `LiveNode`, `LiveRiskEngineConfig`, `LimitOrder`, `StopLimitOrder`, `StopMarketOrder`).
 
-Empirical protocol verification (nautilus_trader==2.0.0rc9, Rust `ibapi-5.0.0`, IB Gateway
-10.53.1b, IBKR Dec 6 02:00 ET / FAQ 377201135):
+Empirical protocol verification (nautilus_trader==2.0.0rc10, Rust `ibapi-5.0.0`, IB Gateway
+10.53.1c, IBKR Dec 6 02:00 ET / FAQ 377201135):
 - Rust `ibapi-5.0.0` exposes `outside_rth` and `include_overnight`, NOT `include_early`.
 - US EARLY session (Sunday 18:00-21:00 ET and Monday-Thursday 20:00-21:00 ET; NO Friday EARLY)
   allows Early / Early+Day LIMIT orders ONLY and requires OMITTING `outsideRth` on `EARLY`.
-- US OVERNIGHT (`IBEOS`) runs Sunday & Monday-Thursday 21:00-24:00 ET and Monday-Friday
-  00:00-03:50 ET; daily 03:50-04:00 ET is CLOSED.
+- US OVERNIGHT (Sunday & Monday-Thursday 21:00-24:00 ET and Monday-Friday 00:00-03:50 ET;
+  daily 03:50-04:00 ET is CLOSED) routes post-Dec-6 via `SMART` with `outsideRth=True`
+  (IBKR retired the standalone `OVERNIGHT` destination and deprecated `includeOvernight` in
+  TWS API 10.53 after 2026-12-06 02:00 ET).
 - Resting `STOP_LIMIT` orders CANNOT establish executable EARLY or OVERNIGHT protection; both
   require an executable, healthy synthetic supervisor collared-LIMIT exit path or fail-closed
   entry refusal (`unprotected_shares_count == 0`).
@@ -82,7 +84,7 @@ IBKR_PAPER_ACCOUNT = "IBKR_DU_4002"
 IBKR_NATIVE_CLIENT_ID = 101
 IBKR_PROBE_CLIENT_ID = 97
 IBKR_PAPER_ALLOWED_PORTS = frozenset({4002, 7497})
-IBKR_GATEWAY_TARGET_VERSION = "10.53.1b"
+IBKR_GATEWAY_TARGET_VERSION = "10.53.1c"
 IBKR_TRACKED_ERROR_CODES: tuple[int, ...] = (100, 162, 201, 354, 10311)
 
 _NY_TZ = ZoneInfo("America/New_York")
@@ -164,8 +166,8 @@ def inspect_nautilus_ibkr_capabilities() -> IbkrAdapterCapabilities:
         early_omit_outside_rth=True,
         early_supported_order_types=("LIMIT",),
         early_supported_tifs=("DAY",),
-        overnight_route_default="OVERNIGHT",
-        overnight_ats_destination="IBEOS",
+        overnight_route_default="SMART",
+        overnight_ats_destination="SMART",
         overnight_supported_order_types=("LIMIT",),
         overnight_supported_tifs=("DAY",),
         pre_after_supported_order_types=("LIMIT", "STOP_LIMIT"),
@@ -526,8 +528,10 @@ def resolve_ibkr_session_order_contract(
       by both API client and gateway; refused if requested without adapter capability),
       LIMIT + DAY only, OMIT `outsideRth`, resting stops UNSUPPORTED -> requires armed
       `SYNTHETIC_SUPERVISOR_COLLARED_EARLY_LIMIT` exit or fail-closed refusal.
-    - OVERNIGHT (Sun & Mon-Thu 21:00-24:00 ET; Mon-Fri 00:00-03:50 ET): venue=`OVERNIGHT`
-      (ATS `IBEOS`), LIMIT + DAY only, OMIT `outsideRth` on direct OVERNIGHT route, resting
+    - OVERNIGHT (Sun & Mon-Thu 21:00-24:00 ET; Mon-Fri 00:00-03:50 ET): post-Dec-6 IBKR 23x5
+      routes via venue=`SMART` with `outsideRth=True` (IBKR retired the standalone `OVERNIGHT`
+      destination and deprecated `includeOvernight` in TWS API 10.53 after 2026-12-06 02:00 ET;
+      passing deprecated `include_overnight_smart=True` fails closed), LIMIT + DAY only, resting
       stops UNSUPPORTED -> requires armed `SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT`
       exit or fail-closed refusal.
     - PRE_MARKET / AFTER_HOURS: venue=`SMART`, `outsideRth=True`, LIMIT + DAY entry,
@@ -597,28 +601,29 @@ def resolve_ibkr_session_order_contract(
             return IbkrSessionRouteContract(
                 ibkr_session="OVERNIGHT",
                 venue="SMART",
-                ats_destination="IBEOS",
-                entry_order_type="LIMIT",
-                tif="DAY",
+                ats_destination="SMART",
+                entry_order_type=None,
+                tif=None,
                 outside_rth=None,
                 omit_outside_rth=True,
                 include_early=False,
-                include_overnight=True,
+                include_overnight=False,
                 resting_stop_supported=False,
-                protective_order_type="LIMIT",
-                protective_exit_mechanism="SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT",
+                protective_order_type=None,
+                protective_exit_mechanism="REFUSED_DEPRECATED_INCLUDE_OVERNIGHT_POST_DEC6",
                 requires_synthetic_supervisor=True,
-                admitted=True,
-                ib_order_tags=(("include_overnight", True),),
+                admitted=False,
+                refusal_reason="IBKR_INCLUDE_OVERNIGHT_DEPRECATED_POST_DEC6",
+                ib_order_tags=(),
             )
         return IbkrSessionRouteContract(
             ibkr_session="OVERNIGHT",
-            venue="OVERNIGHT",
-            ats_destination="IBEOS",
+            venue="SMART",
+            ats_destination="SMART",
             entry_order_type="LIMIT",
             tif="DAY",
-            outside_rth=None,
-            omit_outside_rth=True,
+            outside_rth=True,
+            omit_outside_rth=False,
             include_early=False,
             include_overnight=False,
             resting_stop_supported=False,
@@ -626,7 +631,7 @@ def resolve_ibkr_session_order_contract(
             protective_exit_mechanism="SYNTHETIC_SUPERVISOR_COLLARED_OVERNIGHT_LIMIT",
             requires_synthetic_supervisor=True,
             admitted=True,
-            ib_order_tags=(),
+            ib_order_tags=(("outsideRth", True),),
         )
     if ibkr_sess in ("PRE_MARKET", "AFTER_HOURS"):
         return IbkrSessionRouteContract(
@@ -695,7 +700,7 @@ def build_nautilus_ibkr_exec_client_config(
     paper_only: bool = True,
     live_execution_enabled: bool = False,
 ) -> tuple[InteractiveBrokersExecutionClientConfig, LiveNodeConfig]:
-    """Construct pinned upstream NautilusTrader 2.0.0rc9 IBKR exec & LiveRiskEngine configs."""
+    """Construct pinned upstream NautilusTrader 2.0.0rc10 IBKR exec & LiveRiskEngine configs."""
     du_acct = validate_ibkr_paper_endpoint(
         host=host,
         port=port,
@@ -734,7 +739,7 @@ def build_nautilus_ibkr_live_node(
     request_timeout: int = 10,
     max_reconnect_attempts: int = 5,
 ) -> LiveNode:
-    """Build a real pinned NautilusTrader 2.0.0rc9 SANDBOX LiveNode wired to IBKR :4002."""
+    """Build a real pinned NautilusTrader 2.0.0rc10 SANDBOX LiveNode wired to IBKR :4002."""
     exec_cfg, node_cfg = build_nautilus_ibkr_exec_client_config(
         account_id=account_id,
         host=host,
@@ -755,9 +760,9 @@ def build_nautilus_ibkr_live_node(
         .with_logging(LoggerConfig(stdout_level=LogLevel.ERROR, bypass_logging=True))
         .with_risk_engine_config(node_cfg.risk_engine)
         .with_reconciliation(True)
-        .with_timeout_connection(connection_timeout)
-        .with_timeout_reconciliation(5)
-        .with_timeout_portfolio(5)
+        .with_timeout_connection_secs(connection_timeout)
+        .with_timeout_reconciliation_secs(5)
+        .with_timeout_portfolio_secs(5)
         .with_timeout_disconnection_secs(3)
         .add_exec_client(
             "INTERACTIVE_BROKERS",
@@ -812,7 +817,9 @@ def build_nautilus_ibkr_order(
     ts_ns = ts_init_ns if ts_init_ns is not None else int(datetime.now(UTC).timestamp() * 1e9)
     tags = contract.format_nautilus_tags(is_exit=is_exit)
     if contract.omit_outside_rth and any("outsideRth" in t or "outside_rth" in t for t in tags):
-        raise ValueError("Invariant violation: outsideRth must be omitted on EARLY/OVERNIGHT")
+        raise ValueError(
+            "Invariant violation: outsideRth must be omitted when omit_outside_rth=True"
+        )
     init_id = UUID4()
     if eff_type == "LIMIT":
         if limit_price is None or limit_price <= Decimal("0"):
@@ -1082,7 +1089,7 @@ def _serialize_nautilus_fill_event(event: Any) -> dict[str, Any] | None:
 
 
 class IbkrPaperBridgeStrategy(Strategy):
-    """Mounted NautilusTrader 2.0.0rc9 Strategy bridging IBKR paper orders & typed events.
+    """Mounted NautilusTrader 2.0.0rc10 Strategy bridging IBKR paper orders & typed events.
 
     Routes orders/cancels strictly via ``Strategy.submit_order`` / ``Strategy.cancel_order``
     and captures typed order & position callbacks so local routing (``SUBMITTED``), broker
@@ -1568,7 +1575,7 @@ _T = TypeVar("_T")
 
 
 class NautilusIbkrPaperTransport:
-    """Concrete upstream NautilusTrader 2.0.0rc9 SANDBOX LiveNode + Strategy IBKR transport.
+    """Concrete upstream NautilusTrader 2.0.0rc10 SANDBOX LiveNode + Strategy IBKR transport.
 
     Strictly paper-only: builds an upstream ``Environment.SANDBOX`` ``LiveNode`` wired to
     ``InteractiveBrokersExecutionClientFactory`` on loopback ``127.0.0.1:4002`` / ``:7497``
@@ -1579,7 +1586,7 @@ class NautilusIbkrPaperTransport:
     ``Strategy.cancel_order``.
 
     PyO3 thread-affinity invariant: ``PyLiveNode``, ``PyStrategy``, ``PyCache``, and
-    ``PyPortfolio`` are unsendable across OS threads in NautilusTrader 2.0.0rc9. This
+    ``PyPortfolio`` are unsendable across OS threads in NautilusTrader 2.0.0rc10. This
     transport therefore constructs, mounts, runs, queries, stops, and disposes the
     ``LiveNode`` and its mounted strategy/cache/portfolio strictly on the SAME owning thread
     (either the dedicated background asyncio thread created by ``start()`` or the caller
@@ -2739,7 +2746,7 @@ def _deterministic_ibkr_cid(
 
 
 class IbkrNativePaperSubmitter:
-    """Fail-closed native IBKR :4002 paper submitter backed by NautilusTrader 2.0.0rc9.
+    """Fail-closed native IBKR :4002 paper submitter backed by NautilusTrader 2.0.0rc10.
 
     Enforces:
     - Paper-only DU* account, loopback 127.0.0.1:4002/:7497, client_id=101 (!= 97).
@@ -4492,7 +4499,7 @@ class IbkrNativePaperSubmitter:
 
         # Never regress an already terminal order back to a non-terminal status,
         # EXCEPT when a late fill increases filled_qty on a terminal non-fill order
-        # (Nautilus 2.0.0rc9 LimitOrder FSM legitimately accepts fills after CANCELED/EXPIRED).
+        # (Nautilus 2.0.0rc10 LimitOrder FSM legitimately accepts fills after CANCELED/EXPIRED).
         if (
             not late_fill_after_terminal
             and prev_status in terminal_all
@@ -4800,8 +4807,15 @@ class IbkrNativePaperSubmitter:
         return -5.0 <= age_s <= self.synthetic_heartbeat_max_age_secs
 
     def _is_synthetic_exit_route_verified_locked(self, ref_now: datetime) -> bool:
+        active_sess = _classify_active_ibkr_session_at_et(ref_now)
+        session_contract = resolve_ibkr_session_order_contract(
+            active_sess,
+            now_utc=ref_now,
+            include_early_supported=self.include_early_supported,
+        )
         return (
-            self._synthetic_supervisor_armed
+            session_contract.admitted
+            and self._synthetic_supervisor_armed
             and self._synthetic_exit_route_enabled
             and callable(getattr(self.transport, "submit_order", None))
             and self.transport.is_connected()
@@ -5703,9 +5717,6 @@ class IbkrNativePaperSubmitter:
                 collar_bps_raw = (
                     stop_src.get("limit_collar_bps") or armed.get("limit_collar_bps") or 50.0
                 )
-                eff_session_default = str(
-                    stop_src.get("session") or armed.get("session") or "OVERNIGHT"
-                )
             else:
                 exit_side_norm = self._normalize_armed_side(armed.get("side"))
                 if exit_side_norm != required_exit_side:
@@ -5722,7 +5733,6 @@ class IbkrNativePaperSubmitter:
                 requested_exit_qty = int(armed.get("synthetic_qty") or armed.get("qty") or 0)
                 stop_d = Decimal(str(armed["stop_price"]))
                 collar_bps_raw = armed.get("limit_collar_bps") or 50.0
-                eff_session_default = str(armed.get("session") or "OVERNIGHT")
 
             exit_qty = min(requested_exit_qty, current_pos_qty)
             if exit_qty < 1:
@@ -5758,7 +5768,9 @@ class IbkrNativePaperSubmitter:
                     ),
                 }
 
-            eff_session = session or eff_session_default
+            eff_session = (
+                session if session is not None else _classify_active_ibkr_session_at_et(ref_now)
+            )
             contract = resolve_ibkr_session_order_contract(
                 eff_session,
                 now_utc=ref_now,

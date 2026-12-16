@@ -1,20 +1,8 @@
-"""Unified Alert-After Performance Manifest & Parquet Export Builder (GAP-TV-09).
+"""Offline, non-executable post-alert diagnostics for original synthetic fixtures.
 
-Unifies existing off-hot-path post-alert grading modules into a single deterministic
-`tier0.alert-after-performance-manifest.v1` JSON + Parquet contract consumed natively by
-upstream L10 portals (Caddy `:8793/tv_sota_pack/`, DuckDB SQL UI `:4213`, OpenBB `:6900`,
-FINOS `:1420`, Grafana `:3001`, Dagster `:3000`) with ZERO custom HTTP servers:
-- `alert_pregate.py`: 14-field `AlertTelemetryPacketV3` + `$0`-token `DetPreGate` +
-  unconditional Oct 2-15, 2026 sealed holdout block (`SEALED_HOLDOUT_VIOLATION`) +
-  SEC straight-debt / WKSI exemptions.
-- `durable_alert_grader.py`: Frozen `R5` SHA-256 (`0f8160b7...`) + SQLite WAL durable
-  idempotent checkpointing (`duplicate_classifier_calls == 0`) or offline deterministic R5.
-- `sip_outcome_grader.py`: Strict-causal (`bar_ts_utc > alert_ts_utc`) exact `Decimal`
-  `+1m/+5m/+15m/+60m` forward returns, `America/New_York` 16:00 RTH clamp, right-censoring,
-  and exact `Decimal` profit factor (`gross_loss == 0 -> None`, never `inf`/`NaN`).
-- Excursion, reversal-timing, 10:1 false-positive audit, and delay/venue attribution rows.
-- Always enforces `order_eligible: False`, `live_execution_enabled: False`, and
-  `holdout_outcome_reads: 0`.
+SIP outcomes retain the upstream RTH clamp. The separate path metrics can
+describe the first hour after an extended-hours event without fabricating a
+SIP grade. The zero read count concerns only this in-memory builder.
 """
 
 from __future__ import annotations
@@ -22,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
+import tempfile
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
@@ -124,7 +112,7 @@ def _positive_decimal(value: Decimal | str | int | float, *, field_name: str) ->
 class AlertAfterBar(BaseModel):
     """Strict-causal OHLC bar used for post-alert MFE/MAE & reversal timing."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     symbol: str = Field(min_length=1)
     bar_ts_utc: datetime
@@ -175,7 +163,7 @@ class AlertAfterBar(BaseModel):
 class AlertAfterEventInput(BaseModel):
     """Input event unifying telemetry packet, reference prices, and delay/venue metadata."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     packet: AlertTelemetryPacketV3 | dict[str, Any]
     side: AlertSide = "LONG"
@@ -183,16 +171,16 @@ class AlertAfterEventInput(BaseModel):
     rule612_stop_ref: Decimal | None = None
     event_id: str | None = None
     bar_timeframe: str = "1m"
-    bar_close_to_scan_ms: int = Field(default=0, ge=0)
-    scan_to_publish_ms: int = Field(default=0, ge=0)
-    publish_to_intake_ms: int = Field(default=0, ge=0)
+    bar_close_to_scan_ms: int | None = Field(default=None, ge=0)
+    scan_to_publish_ms: int | None = Field(default=None, ge=0)
+    publish_to_intake_ms: int | None = Field(default=None, ge=0)
     intake_to_submit_ms: int | None = Field(default=None, ge=0)
     submit_to_fill_ms: int | None = Field(default=None, ge=0)
-    market_data_feed: str = "alpaca_sip"
-    venue_profile: str = "ALPACA_PAPER_1000"
-    session_window: str = "RTH"
-    entry_origin: str = "TV_HALF_AUTO_CONFIRMED"
-    quote_book_state: str = "TWO_SIDED_VALID"
+    market_data_feed: str = "ORIGINAL_SYNTHETIC"
+    venue_profile: str = "UNKNOWN"
+    session_window: str = "UNKNOWN"
+    entry_origin: str = "ORIGINAL_SYNTHETIC"
+    quote_book_state: str = "UNKNOWN"
     disarmed_score_lt_70: bool = False
 
     @field_validator("entry_price_ref", mode="before")
@@ -209,7 +197,7 @@ class AlertAfterEventInput(BaseModel):
 
 
 class HorizonSummaryRow(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     n_graded: int = Field(ge=0)
     mean_bps: str | None = None
@@ -217,7 +205,7 @@ class HorizonSummaryRow(BaseModel):
 
 
 class FalsePositiveAuditSummary(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     admit_high_pf_followthrough: int = Field(ge=0)
     defer_low_pf_noise_filter: int = Field(ge=0)
@@ -233,7 +221,7 @@ class FalsePositiveAuditSummary(BaseModel):
 
 
 class AlertAfterCohortSummary(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     alerts_total: int = Field(ge=0)
     graded_count: int = Field(ge=0)
@@ -243,7 +231,7 @@ class AlertAfterCohortSummary(BaseModel):
 
 
 class ExcursionsAndReturns(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     fwd_1m_bps: str | None = None
     fwd_5m_bps: str | None = None
@@ -263,7 +251,7 @@ class ExcursionsAndReturns(BaseModel):
 
 
 class ReversalTiming(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     time_to_first_reversal_sec: int | None = None
     reversal_trigger_type: ReversalTriggerType = "NONE"
@@ -272,11 +260,11 @@ class ReversalTiming(BaseModel):
 
 
 class DelayAndVenueAttribution(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
-    bar_close_to_scan_ms: int = Field(ge=0)
-    scan_to_publish_ms: int = Field(ge=0)
-    publish_to_intake_ms: int = Field(ge=0)
+    bar_close_to_scan_ms: int | None = Field(ge=0)
+    scan_to_publish_ms: int | None = Field(ge=0)
+    publish_to_intake_ms: int | None = Field(ge=0)
     intake_to_submit_ms: int | None = None
     submit_to_fill_ms: int | None = None
     alert_age_sec: float
@@ -289,13 +277,13 @@ class DelayAndVenueAttribution(BaseModel):
 
 
 class AlertAfterPerformanceRow(BaseModel):
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     case_id: str = Field(min_length=1)
     event_id: str = Field(min_length=64, max_length=64)
     symbol: str = Field(min_length=1)
     side: AlertSide
-    alert_ts_utc: str
+    alert_ts_utc: str | None
     entry_price_ref: str
     rule612_stop_ref: str
     r5_verdict: GradedVerdictLabel
@@ -309,7 +297,7 @@ class AlertAfterPerformanceRow(BaseModel):
 class AlertAfterPerformanceManifest(BaseModel):
     """Unified `tier0.alert-after-performance-manifest.v1` contract (GAP-TV-09)."""
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
     schema_version: Literal["tier0.alert-after-performance-manifest.v1"] = (
         ALERT_AFTER_MANIFEST_SCHEMA
@@ -348,7 +336,7 @@ def _extract_packet_field(packet: AlertTelemetryPacketV3 | Mapping[str, Any], ke
 
 def _compute_excursions_and_reversal(
     *,
-    alert_ts_utc: datetime,
+    alert_ts_utc: datetime | None,
     side: AlertSide,
     entry_price: Decimal,
     stop_price: Decimal,
@@ -358,7 +346,7 @@ def _compute_excursions_and_reversal(
     risk_unit = abs(entry_price - stop_price)
     risk_bps = (risk_unit / entry_price) * BPS_MULTIPLIER if risk_unit > ZERO_DECIMAL else None
 
-    if outcome is None or outcome.right_censored:
+    if alert_ts_utc is None or outcome is None:
         return (
             ExcursionsAndReturns(
                 fwd_1m_bps=_dec_str(outcome.fwd_1m_bps) if outcome else None,
@@ -371,7 +359,9 @@ def _compute_excursions_and_reversal(
         )
 
     rth_close_utc = compute_et_rth_close_utc(alert_ts_utc)
-    window_end = min(alert_ts_utc + _MAX_EXCURSION_WINDOW, rth_close_utc)
+    window_end = alert_ts_utc + _MAX_EXCURSION_WINDOW
+    if alert_ts_utc < rth_close_utc:
+        window_end = min(window_end, rth_close_utc)
     window_bars = [bar for bar in causal_bars if alert_ts_utc < bar.bar_ts_utc <= window_end]
 
     if not window_bars:
@@ -462,7 +452,7 @@ def _compute_excursions_and_reversal(
 
     paired_2m_edge: Decimal | None = None
     two_min_target = alert_ts_utc + _TWO_MIN_CONTROL_DELTA
-    two_min_bars = [b for b in window_bars if b.bar_ts_utc >= two_min_target]
+    two_min_bars = [b for b in window_bars if b.bar_ts_utc == two_min_target]
     if two_min_bars:
         late_entry_px = two_min_bars[0].close
         paired_2m_edge = compute_exact_decimal_return_bps(entry_price, late_entry_px, side=side)
@@ -544,8 +534,15 @@ def build_alert_after_performance_manifest(
         else _ensure_utc_dt(generated_at_utc, field_name="generated_at_utc")
     )
 
-    # Validate EVERY bar fail-closed against Oct 2-15 sealed holdout before any grading.
-    norm_bars: list[AlertAfterBar] = []
+    if r5_sha256 != FROZEN_R5_PROGRAM_SHA256:
+        raise ValueError("unexpected R5 program digest")
+    case_ids = [
+        str(_extract_packet_field(ev.packet, "case_id") or f"CASE_{idx}")
+        for idx, ev in enumerate(events)
+    ]
+    if len(set(case_ids)) != len(case_ids):
+        raise ValueError("duplicate case_id")
+    seen_bars: set[tuple[str, datetime]] = set()
     sip_bars: list[SipBar] = []
     bars_by_sym: dict[str, list[AlertAfterBar]] = defaultdict(list)
     for raw_bar in bars:
@@ -558,7 +555,10 @@ def build_alert_after_performance_manifest(
                 close=raw_bar.close,
             )
         assert_sip_timestamp_allowed(bar.bar_ts_utc, mode=mode, context=f"bar:{bar.symbol}")
-        norm_bars.append(bar)
+        identity = (bar.symbol, bar.bar_ts_utc)
+        if identity in seen_bars or bar.bar_ts_utc > gen_dt:
+            raise ValueError("duplicate or future bar")
+        seen_bars.add(identity)
         sip_bars.append(SipBar(symbol=bar.symbol, bar_ts_utc=bar.bar_ts_utc, close=bar.close))
         bars_by_sym[bar.symbol].append(bar)
     for sym_list in bars_by_sym.values():
@@ -599,20 +599,28 @@ def build_alert_after_performance_manifest(
                 built_verdicts.append(clf(pg.packet))
         verdicts = tuple(built_verdicts)
 
+    if len({v.case_id for v in verdicts}) != len(events):
+        raise ValueError("duplicate case_id after grading")
+
     # Step 3: Build strict-causal SIP outcome events ONLY for non-holdout, parseable alerts.
     sip_alerts: list[SipAlertEvent] = []
     event_ts_by_case: dict[str, datetime] = {}
     for ev, verdict in zip(events, verdicts, strict=True):
+        if verdict.verdict == "BLOCK_GOVERNANCE_OR_PIT_VIOLATION":
+            continue
         raw_bar_ts = _extract_packet_field(ev.packet, "bar_ts_utc")
         raw_filed_ts = _extract_packet_field(ev.packet, "filed_at_utc")
         if raw_bar_ts is None:
             continue
         alert_ts = _ensure_utc_dt(raw_bar_ts, field_name="bar_ts_utc")
-        event_ts_by_case[verdict.case_id] = alert_ts
+        if alert_ts > gen_dt:
+            raise ValueError("future event")
         if is_sealed_holdout_timestamp(alert_ts):
             continue
         if raw_filed_ts is not None:
             filed_ts = _ensure_utc_dt(raw_filed_ts, field_name="filed_at_utc")
+            if filed_ts > gen_dt:
+                raise ValueError("future filing")
             if is_sealed_holdout_timestamp(filed_ts):
                 continue
         if mode == "prewall_pit":
@@ -622,8 +630,7 @@ def build_alert_after_performance_manifest(
                 )
             except SipHoldoutViolationError:
                 continue
-        if verdict.verdict == "BLOCK_GOVERNANCE_OR_PIT_VIOLATION":
-            continue
+        event_ts_by_case[verdict.case_id] = alert_ts
         sym = str(_extract_packet_field(ev.packet, "symbol") or "").strip().upper()
         if not sym:
             continue
@@ -667,13 +674,8 @@ def build_alert_after_performance_manifest(
 
         pkt = ev.packet
         sym = str(_extract_packet_field(pkt, "symbol") or "UNKNOWN").strip().upper()
-        raw_bar_ts = _extract_packet_field(pkt, "bar_ts_utc")
-        alert_ts = event_ts_by_case.get(verdict.case_id) or (
-            _ensure_utc_dt(raw_bar_ts, field_name="bar_ts_utc")
-            if raw_bar_ts is not None
-            else gen_dt
-        )
-        raw_risk_pct = _extract_packet_field(pkt, "rule612_risk_pct")
+        alert_ts = event_ts_by_case.get(verdict.case_id)
+        raw_risk_pct = _extract_packet_field(pkt, "rule612_risk_pct") if alert_ts else None
         risk_pct_dec = (
             raw_risk_pct
             if isinstance(raw_risk_pct, Decimal)
@@ -748,15 +750,19 @@ def build_alert_after_performance_manifest(
             causal_bars=bars_by_sym.get(sym, ()),
         )
 
-        bar_close_ms = int(alert_ts.timestamp() * 1000)
+        bar_close_ms = int(alert_ts.timestamp() * 1000) if alert_ts else None
         wire_side = "BUY" if ev.side == "LONG" else "SELL"
-        event_id = ev.event_id or compute_tv_alert_event_id(
-            alert_type=trigger_family,
-            symbol=sym,
-            side=wire_side,
-            bar_timeframe=ev.bar_timeframe,
-            bar_close_utc_ms=max(0, bar_close_ms),
-            event_disposition="DIAGNOSTIC",
+        event_id = ev.event_id or (
+            hashlib.sha256(f"blocked:{verdict.case_id}".encode()).hexdigest()
+            if bar_close_ms is None
+            else compute_tv_alert_event_id(
+                alert_type=trigger_family,
+                symbol=sym,
+                side=wire_side,
+                bar_timeframe=ev.bar_timeframe,
+                bar_close_utc_ms=max(0, bar_close_ms),
+                event_disposition="DIAGNOSTIC",
+            )
         )
 
         rows.append(
@@ -765,7 +771,7 @@ def build_alert_after_performance_manifest(
                 event_id=event_id,
                 symbol=sym,
                 side=ev.side,
-                alert_ts_utc=alert_ts.isoformat(),
+                alert_ts_utc=alert_ts.isoformat() if alert_ts else None,
                 entry_price_ref=_dec_str(ev.entry_price_ref) or str(ev.entry_price_ref),
                 rule612_stop_ref=_dec_str(stop_ref) or str(stop_ref),
                 r5_verdict=verdict.verdict,
@@ -805,7 +811,7 @@ def build_alert_after_performance_manifest(
     fp_ratio: float | None = (
         round(non_followthrough / true_followthrough, 4) if true_followthrough > 0 else None
     )
-    fp_breach = bool(fp_ratio is not None and fp_ratio > FP_ALARM_CEILING_RATIO)
+    fp_breach = non_followthrough > FP_ALARM_CEILING_RATIO * true_followthrough
 
     manifest = AlertAfterPerformanceManifest(
         mode=mode,
@@ -895,7 +901,10 @@ _PARQUET_SCHEMA: Final[dict[str, pl.DataType]] = {
 def _opt_float_str(val: Any) -> float | None:
     if val is None:
         return None
-    return float(val)
+    result = float(val)
+    if not math.isfinite(result):
+        raise ValueError("non-finite metric")
+    return result
 
 
 def build_alert_after_performance_parquet_frame(manifest: Mapping[str, Any]) -> pl.DataFrame:
@@ -963,30 +972,40 @@ def write_alert_after_performance_artifacts(
     json_filename: str = ALERT_AFTER_MANIFEST_FILENAME,
     parquet_filename: str = ALERT_AFTER_PARQUET_FILENAME,
 ) -> dict[str, Any]:
-    """Atomically write `alert_after_performance_manifest.json` + `.parquet` (zero HTTP server)."""
-    validated = AlertAfterPerformanceManifest.model_validate(manifest)
-    out_path = Path(out_dir)
-    out_path.mkdir(parents=True, exist_ok=True)
+    """Stage both members before replacement. The publisher commits their shared receipt last."""
+    from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
 
+    validated = AlertAfterPerformanceManifest.model_validate(manifest)
+    if (json_filename, parquet_filename) != (
+        ALERT_AFTER_MANIFEST_FILENAME,
+        ALERT_AFTER_PARQUET_FILENAME,
+    ):
+        raise ValueError("unexpected after-alert filenames")
+    out_path = Path(out_dir)
+    if not validate_operational_data_root_filesystem(out_path)["ok"]:
+        raise ValueError("non-native output")
+    out_path.mkdir(parents=True, exist_ok=True)
     json_path = out_path / json_filename
     parquet_path = out_path / parquet_filename
-
-    json_bytes = (json.dumps(validated.model_dump(mode="json"), indent=2) + "\n").encode("utf-8")
-    tmp_json = out_path / f".{json_filename}.{os.getpid()}.tmp"
-    tmp_json.write_bytes(json_bytes)
-    tmp_json.replace(json_path)
-
-    frame = build_alert_after_performance_parquet_frame(validated.model_dump(mode="json"))
-    tmp_pq = out_path / f".{parquet_filename}.{os.getpid()}.tmp.parquet"
-    frame.write_parquet(tmp_pq)
-    tmp_pq.replace(parquet_path)
+    doc = validated.model_dump(mode="json")
+    json_bytes = (json.dumps(doc, indent=2, allow_nan=False) + "\n").encode()
+    frame = build_alert_after_performance_parquet_frame(doc)
+    with tempfile.TemporaryDirectory(dir=out_path) as staging:
+        tmp_json, tmp_pq = Path(staging) / json_filename, Path(staging) / parquet_filename
+        tmp_json.write_bytes(json_bytes)
+        frame.write_parquet(tmp_pq)
+        parquet_bytes = tmp_pq.read_bytes()
+        tmp_pq.replace(parquet_path)
+        tmp_json.replace(json_path)
+    if json_path.read_bytes() != json_bytes or parquet_path.read_bytes() != parquet_bytes:
+        raise ValueError("after-alert readback mismatch")
 
     return {
         "schema_version": ALERT_AFTER_MANIFEST_SCHEMA,
         "json_path": str(json_path),
         "parquet_path": str(parquet_path),
-        "json_sha256": hashlib.sha256(json_path.read_bytes()).hexdigest(),
-        "parquet_sha256": hashlib.sha256(parquet_path.read_bytes()).hexdigest(),
+        "json_sha256": hashlib.sha256(json_bytes).hexdigest(),
+        "parquet_sha256": hashlib.sha256(parquet_bytes).hexdigest(),
         "row_count": len(validated.rows),
         "fp_ratio_breach_10_to_1": (
             validated.cohort_summary.false_positive_audit.fp_ratio_breach_10_to_1

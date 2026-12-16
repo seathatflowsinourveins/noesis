@@ -529,7 +529,7 @@ services:
 
   grafana:
     <<: *hardened
-    image: grafana/grafana:13.3.2@sha256:81556409ba48b2b922e0adb69a2511337d8ba7578f11962eefa6149a2d815101
+    image: grafana/grafana:13.3.3@sha256:0446304a3080a17bd1a795e37471547791d04ca3a72f40279013202e04a61e64
     cpus: "2.0"
     mem_limit: 1g
     pids_limit: 512
@@ -545,6 +545,7 @@ services:
       - GF_AUTH_ANONYMOUS_ENABLED=true
       - GF_AUTH_ANONYMOUS_ORG_ROLE=Viewer
       - GF_AUTH_DISABLE_LOGIN_FORM=true
+      - GF_SECURITY_ALLOW_EMBEDDING=true
       - GF_USERS_ALLOW_SIGN_UP=false
       - GF_ANALYTICS_REPORTING_ENABLED=false
       - GF_ANALYTICS_CHECK_FOR_UPDATES=false
@@ -695,12 +696,12 @@ services:
       - -c
       - "import importlib.metadata as m, aide; print({'aideml': m.version('aideml'), 'network': 'none'})"
 
-  # Optional loopback-only Valkey 9.2.0 streaming broker (BSD-3-Clause, profile streaming).
+  # Optional loopback-only Valkey streaming broker (BSD-3-Clause, profile streaming).
   # Mirrors live host workspace-local-valkey-1 for standalone Compose execution streaming
   # (tier0:live:execution Pub/Sub, ADR-0017/ADR-0021) without colliding with default `compose up`.
   valkey:
     <<: *hardened
-    image: valkey/valkey:9.2.0-alpine@sha256:c8e2d17498838af5d91e12eb7c11220b3434a7b7131a333e3af52ad5e0b80882
+    image: valkey/valkey:9.2.1-alpine@sha256:89a978dab433c98ba6dfcd06cb94a8adb57ccc465306d35e4e03bd3ce5083b66
     profiles:
       - streaming
     cpus: "0.5"

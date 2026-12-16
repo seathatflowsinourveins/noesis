@@ -7,6 +7,7 @@ site_dir = "site"
 nav = [
   { "Overview" = "index.md" },
   { "Agent Harness Runbook" = "AGENT_HARNESS_RUNBOOK.md" },
+  { "Banked API Keys & SOTA Framework Runbook" = "API_BANK_RUNBOOK.md" },
   { "Architecture Layer Manifest (L0..L10)" = "ARCHITECTURE_LAYER_MANIFEST.md" },
   { "Clean Ecosystem Manifest" = "CLEAN_ECOSYSTEM_MANIFEST.md" },
   { "Compounding Self-Reflection Loop" = "COMPOUNDING_SELF_REFLECTION_LOOP.md" },
@@ -59,10 +60,13 @@ nav = [
   { "ADR-0043: Tier-0 SOTA Catalyst Schedule & Event-Intelligence System" = "adr/ADR-0043.md" },
   { "ADR-0044: Grand Market Ranking, Reversal Convergence & Auto-Leverage" = "adr/ADR-0044.md" },
   { "ADR-0045: Live E2E Stage, Automatic Live Sizing & Mechanical Stage Exit" = "adr/ADR-0045.md" },
+  { "ADR-0046: Pre-Wall Sizing Calibration, Stage Provenance & Live RPM/Cancel" = "adr/ADR-0046.md" },
   { "ADR-0047: Bounded Quint Checks for Tier-3 Promotion and Entry Hold" = "adr/ADR-0047.md" },
   { "ADR-0048: Full-Ecosystem Upstream Convergence" = "adr/ADR-0048.md" },
   { "ADR-0049: Noesis V1 Source Release Baseline (2026-12-06)" = "adr/ADR-0049.md" },
-  { "ADR-0050: Unified SOTA Ecosystem Convergence & TV 24/5 Resolution" = "adr/ADR-0050.md" },
+  { "ADR-0050: Offline TradingView display diagnostics and synthetic after-alert evidence" = "adr/ADR-0050.md" },
+  { "ADR-0052: All-Market Five-Pillar Ranking & Eleven-GICS Sector Rotation" = "adr/ADR-0052.md" },
+  { "ADR-0053: Upstream TradingView Automation Convergence, Quote-Integrity Admission & Causal Scenario Compounding" = "adr/ADR-0053.md" },
 ]
 
 [project.theme]

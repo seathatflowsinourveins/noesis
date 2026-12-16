@@ -427,8 +427,16 @@ def test_execution_worker_ratchets_confirmed_oto_and_restores_stop(tmp_path: Pat
     assert order
     initial = Decimal(str(order["stop_price"]))
     child = SimpleNamespace(
-        id="protective", stop_price=str(initial), status=SimpleNamespace(value="new")
+        id="protective",
+        symbol="SPY",
+        side="sell",
+        type="stop",
+        qty="1",
+        filled_qty="0",
+        stop_price=str(initial),
+        status=SimpleNamespace(value="new"),
     )
+    broker.confirmed[child.id] = child
     parent = SimpleNamespace(
         status=SimpleNamespace(value="filled"), filled_qty="1", filled_avg_price="100"
     )
@@ -7080,6 +7088,8 @@ def test_rth_stop_replace_http_422_and_404_reconcile_without_entry_fault(
         def _make_parent(self, child_st: str) -> SimpleNamespace:
             child = SimpleNamespace(
                 id="child-soxl-stop",
+                type="stop",
+                qty="1",
                 status=SimpleNamespace(value=child_st),
                 replaced_by=None,
                 symbol="SOXL",
@@ -7105,7 +7115,8 @@ def test_rth_stop_replace_http_422_and_404_reconcile_without_entry_fault(
 
         def get_order_by_id(self, order_id: str, filter: Any = None) -> SimpleNamespace:
             self.fetch_calls += 1
-            return self._make_parent(self.child_terminal if self.child_filled else "new")
+            parent = self._make_parent(self.child_terminal if self.child_filled else "new")
+            return parent.legs[0] if order_id == parent.legs[0].id else parent
 
         def replace_order_by_id(self, order_id: str, request: Any) -> SimpleNamespace:
             self.replace_calls += 1
@@ -7358,7 +7369,10 @@ def test_scanner_full_market_sweep_captures_early_stage_and_smallcap_movers_with
         px: float, prev_c: float, dvol: float, pvol: float, dopen: float, dvwap: float
     ) -> SimpleNamespace:
         return SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
+            latest_quote=SimpleNamespace(
+                timestamp=now_utc, bid_price=px - 0.01, ask_price=px + 0.01
+            ),
+            latest_trade=SimpleNamespace(timestamp=now_utc, price=px),
             daily_bar=SimpleNamespace(open=dopen, close=px, volume=dvol, vwap=dvwap),
             previous_daily_bar=SimpleNamespace(close=prev_c, volume=pvol),
         )
@@ -8146,9 +8160,14 @@ def test_prewall_ushape_tod_rvol_curve_early_close_and_flat_vs_shock_open(
         )
         return sc.scan(top_k=10, now_utc=scan_utc)
 
-    def _mk_snap(px: float, prev_c: float, dvol: float, pvol: float) -> SimpleNamespace:
+    def _mk_snap(
+        at: datetime, px: float, prev_c: float, dvol: float, pvol: float
+    ) -> SimpleNamespace:
         return SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
+            latest_trade=SimpleNamespace(price=px, size=100, timestamp=at),
+            latest_quote=SimpleNamespace(
+                bid_price=px - 0.01, ask_price=px + 0.01, bid_size=100, ask_size=100, timestamp=at
+            ),
             daily_bar=SimpleNamespace(open=prev_c, close=px, volume=dvol, vwap=(prev_c + px) / 2.0),
             previous_daily_bar=SimpleNamespace(close=prev_c, volume=pvol),
         )
@@ -8176,8 +8195,8 @@ def test_prewall_ushape_tod_rvol_curve_early_close_and_flat_vs_shock_open(
         ],
     }
     reg_snaps = {
-        "FLAT": _mk_snap(51.8, 50.0, flat_daily_vol, 10_000_000.0),
-        "SOXS": _mk_snap(31.8, 30.0, shock_daily_vol, 10_000_000.0),
+        "FLAT": _mk_snap(reg_945_utc, 51.8, 50.0, flat_daily_vol, 10_000_000.0),
+        "SOXS": _mk_snap(reg_945_utc, 31.8, 30.0, shock_daily_vol, 10_000_000.0),
     }
     reg_doc = _run_open15_scan(reg_945_utc, reg_snaps, reg_bars)
     reg_by_sym = {e["symbol"]: e for e in reg_doc["entries"]}
@@ -8200,7 +8219,7 @@ def test_prewall_ushape_tod_rvol_curve_early_close_and_flat_vs_shock_open(
             for i in range(15)
         ]
     }
-    bf_snaps = {"SOXS": _mk_snap(31.6, 30.0, 1_600_000.0, 10_000_000.0)}
+    bf_snaps = {"SOXS": _mk_snap(bf_945_utc, 31.6, 30.0, 1_600_000.0, 10_000_000.0)}
     bf_doc = _run_open15_scan(bf_945_utc, bf_snaps, bf_bars)
     bf_by_sym = {e["symbol"]: e for e in bf_doc["entries"]}
     assert bf_doc["full_market_sweep_summary"]["tod_rvol_early_close"] is True
@@ -8246,8 +8265,8 @@ def test_scanner_reverse_split_spread_gate_adv20_pm_tod_rvol_vwap_cap_and_vixy_p
         ask: float,
     ) -> SimpleNamespace:
         return SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
-            latest_quote=SimpleNamespace(bid_price=bid, ask_price=ask),
+            latest_trade=SimpleNamespace(timestamp=now_rth, price=px),
+            latest_quote=SimpleNamespace(timestamp=now_rth, bid_price=bid, ask_price=ask),
             daily_bar=SimpleNamespace(open=dvwap, close=px, volume=dvol, vwap=dvwap),
             previous_daily_bar=SimpleNamespace(close=prev_c, volume=pvol, timestamp=prior_day),
         )
@@ -9727,8 +9746,9 @@ def test_scanner_early_long_short_avwap_oversold_and_parabolic_reversals_with_tr
     }
     snaps_map = {
         sym: SimpleNamespace(
-            latest_trade=SimpleNamespace(price=float(b_list[-1].close)),
+            latest_trade=SimpleNamespace(timestamp=now_utc, price=float(b_list[-1].close)),
             latest_quote=SimpleNamespace(
+                timestamp=now_utc,
                 bid_price=float(b_list[-1].close) * 0.9995,
                 ask_price=float(b_list[-1].close) * 1.0005,
             ),
@@ -10684,6 +10704,8 @@ def test_wave12e_guard_fast_sell_gain_protect_exit_ratchet_and_status_metrics(
             self.child = SimpleNamespace(
                 id="child-mu-1",
                 symbol="MU",
+                type="stop",
+                qty="10",
                 side=_OrderSide.SELL,
                 status=SimpleNamespace(value="new"),
                 stop_price="98.50",
@@ -11134,6 +11156,8 @@ def test_wave12e_broker_owned_native_stop_fill_and_latest_close_cause_regression
                 id="child-native-1",
                 client_order_id="stop-native-1",
                 symbol="MU",
+                type="stop",
+                qty="10",
                 side=_OrderSide.SELL,
                 status=SimpleNamespace(value="new"),
                 stop_price="98.50",

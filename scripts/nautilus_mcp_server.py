@@ -104,6 +104,7 @@ from tier0_sota.tv.audit_status import (  # noqa: E402
     BridgeAuditSource,
     ReleaseIdentity,
     TvBridgeAuditProjection,
+    opt_in_local_bridge_audit_source,
     production_bridge_audit_source,
     synthetic_bridge_audit_source,
 )
@@ -3118,10 +3119,22 @@ def run_readonly_http(args: argparse.Namespace) -> int:
         if args.synthetic_options_fixture is not None
         else production_options_gex_source()
     )
+    if args.synthetic_bridge_data_root is not None and getattr(
+        args, "allow_local_bridge_audit", False
+    ):
+        print(
+            "--synthetic-bridge-data-root and --allow-local-bridge-audit are mutually exclusive",
+            file=sys.stderr,
+        )
+        return 2
     bridge_source = (
         synthetic_bridge_audit_source(args.synthetic_bridge_data_root)
         if args.synthetic_bridge_data_root is not None
-        else production_bridge_audit_source()
+        else (
+            opt_in_local_bridge_audit_source()
+            if getattr(args, "allow_local_bridge_audit", False)
+            else production_bridge_audit_source()
+        )
     )
     server = build_readonly_http_server(options_source, bridge_source)
     names = sorted(tool.name for tool in asyncio.run(server.list_tools()))
@@ -3289,6 +3302,11 @@ def main(argv: list[str] | None = None) -> int:
         type=Path,
         default=None,
         help="Opt in to an original synthetic TV bridge audit store under this data root",
+    )
+    ap.add_argument(
+        "--allow-local-bridge-audit",
+        action="store_true",
+        help="Explicit operator opt-in activating LOCAL_BRIDGE_AUDIT on loopback :16906",
     )
     ap.add_argument(
         "--list-readonly-tools",

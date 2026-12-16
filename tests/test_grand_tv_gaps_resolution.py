@@ -5,18 +5,23 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import sys
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 from zoneinfo import ZoneInfo
 
 import duckdb
 import pytest
 from alpaca.data.enums import DataFeed
+from alpaca.trading.models import Asset
+from tests.test_master1150 import snapshot
+from tests.test_stage400_ranking_contract_and_scanner_clock import _offline_scanner
+from tests.test_tv_publisher_integration import INSTANT, _observer, _sample
+from tests.test_tv_publisher_integration import frozen_release as frozen_release
 
-from tier0_sota import engine as eng
 from tier0_sota.live import alert_after_manifest as aam
 from tier0_sota.live import ranking_contract as rc
 from tier0_sota.live import scanner
@@ -84,161 +89,6 @@ def _make_packet(
         semi_auto_confirmed=False,
         order_eligible=False,
     )
-
-
-# --------------------------------------------------------------------------------------
-# GAP-TV-03 & GAP-TV-04: Full-universe ranking separation & one-sided quote fail-closed
-# --------------------------------------------------------------------------------------
-
-
-def test_gap_tv_03_and_04_sweep_separates_pure_movers_fails_closed_one_sided_and_partitions_halted(
-    tmp_path: Path,
-) -> None:
-    """Pure signed % movers stay un-conflated, one-sided/crossed fail closed, halted/stale shown."""
-    now_utc = datetime(2026, 12, 14, 15, 30, 0, tzinfo=UTC)  # 10:30 ET RTH
-    fresh_ts = now_utc - timedelta(seconds=2)
-    stale_quote_ts = now_utc - timedelta(seconds=12)
-    stale_trade_ts = now_utc - timedelta(seconds=95)
-
-    def _snap(
-        px: float,
-        prev_c: float,
-        dvol: float,
-        bid: float,
-        ask: float,
-        *,
-        q_ts: datetime = fresh_ts,
-        t_ts: datetime = fresh_ts,
-        luld_halted: bool = False,
-    ) -> SimpleNamespace:
-        return SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px, timestamp=t_ts),
-            latest_quote=SimpleNamespace(bid_price=bid, ask_price=ask, timestamp=q_ts),
-            daily_bar=SimpleNamespace(open=prev_c, close=px, volume=dvol, vwap=px * 0.99),
-            previous_daily_bar=SimpleNamespace(close=prev_c, volume=100_000.0),
-            luld_halted=luld_halted,
-        )
-
-    snaps: dict[str, Any] = {
-        # Clean qualified liquid gainer (+12%, tight two-sided quote)
-        "CLNG": _snap(22.40, 20.00, 1_500_000.0, 22.39, 22.41),
-        # Low dollar-vol pure +80% gainer (excluded from composite is_qual, MUST stay in Stream A)
-        "MICRO": _snap(1.80, 1.00, 10_000.0, 1.79, 1.81),
-        # Pure -40% loser (MUST rank #1 in top_losers)
-        "DROP": _snap(6.00, 10.00, 800_000.0, 5.99, 6.01),
-        # One-sided ask-only quote (bid=0): MUST fail closed from top_full & top_early!
-        "ASKO": _snap(15.00, 10.00, 3_000_000.0, 0.0, 15.05),
-        # One-sided bid-only quote (ask=0): MUST fail closed!
-        "BIDO": _snap(14.00, 10.00, 3_000_000.0, 13.95, 0.0),
-        # Crossed quote (ask < bid): MUST fail closed!
-        "CROS": _snap(13.00, 10.00, 3_000_000.0, 13.20, 12.90),
-        # Stale quote (>5s) and stale trade (>60s)
-        "STLQ": _snap(11.00, 10.00, 500_000.0, 10.99, 11.01, q_ts=stale_quote_ts),
-        "STLT": _snap(10.80, 10.00, 500_000.0, 10.79, 10.81, t_ts=stale_trade_ts),
-        # LULD halted symbol
-        "LULD": _snap(12.00, 10.00, 400_000.0, 11.99, 12.01, luld_halted=True),
-        # Missing prev_close (IPO / missing ref): MUST NOT be silently dropped!
-        "IPOX": SimpleNamespace(
-            latest_trade=SimpleNamespace(price=25.00, timestamp=fresh_ts),
-            latest_quote=SimpleNamespace(bid_price=24.98, ask_price=25.02, timestamp=fresh_ts),
-            daily_bar=SimpleNamespace(open=20.0, close=25.0, volume=1_000_000.0, vwap=23.0),
-            previous_daily_bar=SimpleNamespace(close=0.0, volume=0.0),
-        ),
-    }
-
-    class _Trading:
-        def get_all_assets(self, _req: Any) -> list[SimpleNamespace]:
-            rows = [SimpleNamespace(symbol=s, tradable=True, exchange="NASDAQ") for s in snaps]
-            rows.append(SimpleNamespace(symbol="NTRD", tradable=False, exchange="NYSE"))
-            rows.append(
-                SimpleNamespace(
-                    symbol="OVNH", tradable=True, overnight_halted=True, exchange="NASDAQ"
-                )
-            )
-            return rows
-
-    class _Data:
-        def get_stock_snapshot(self, _req: Any) -> dict[str, Any]:
-            return snaps
-
-        def get_stock_bars(self, _req: Any) -> SimpleNamespace:
-            return SimpleNamespace(data={})
-
-    sc = scanner.ExtremeMoverScanner(
-        data_client=_Data(),
-        trading_client=_Trading(),
-        universe_cache_path=tmp_path / "u.json",
-    )
-    top_full, top_early, summary, snap_meta = sc._sweep_full_market_movers(
-        now_utc, "RTH", DataFeed.SIP
-    )
-
-    full_syms = {r["symbol"] for r in top_full}
-    early_syms = {r["symbol"] for r in top_early}
-
-    # GAP-TV-04: One-sided and crossed quotes MUST fail closed out of composite & early pools!
-    for fault_sym, expected_state in (
-        ("ASKO", "ONE_SIDED_ASK_ONLY"),
-        ("BIDO", "ONE_SIDED_BID_ONLY"),
-        ("CROS", "CROSSED_OR_LOCKED_QUOTE"),
-    ):
-        assert fault_sym not in full_syms
-        assert fault_sym not in early_syms
-        assert snap_meta[fault_sym]["quote_book_state"] == expected_state
-        assert snap_meta[fault_sym]["quote_book_fault"] is True
-        assert snap_meta[fault_sym]["spread_bps"] is None
-
-    assert summary["one_sided_quote_filtered_count"] == 3
-    assert summary["spread_filtered_count"] >= 3
-    assert "CLNG" in full_syms
-
-    # GAP-TV-03: Pure signed % movers include MICRO (+80%) & DROP (-40%) in strict signed order.
-    pure = summary["pure_signed_pct_movers"]
-    gainer_syms = [r["symbol"] for r in pure["top_gainers"]]
-    loser_syms = [r["symbol"] for r in pure["top_losers"]]
-    assert gainer_syms[0] == "MICRO"
-    assert pure["top_gainers"][0]["daily_change_pct"] == pytest.approx(80.0)
-    assert loser_syms[0] == "DROP"
-    assert pure["top_losers"][0]["daily_change_pct"] == pytest.approx(-40.0)
-    assert "MICRO" not in full_syms  # Composite filter did not alter Stream A
-
-    # Stream D explicitly records halted, non-tradable, IPO/missing-prev-close, one-sided & stale.
-    part_by_sym = {r["symbol"]: r["visibility_status"] for r in summary["halted_stale_partition"]}
-    assert part_by_sym["ASKO"] == "ONE_SIDED_ASK_ONLY"
-    assert part_by_sym["BIDO"] == "ONE_SIDED_BID_ONLY"
-    assert part_by_sym["CROS"] == "CROSSED_OR_LOCKED_QUOTE"
-    assert part_by_sym["STLQ"] == "STALE_QUOTE_GT_5S"
-    assert part_by_sym["STLT"] == "STALE_TRADE_GT_60S"
-    assert part_by_sym["LULD"] == "HALTED_LULD"
-    assert part_by_sym["IPOX"] == "MISSING_PREV_CLOSE_OR_IPO"
-    assert part_by_sym["NTRD"] == "NON_TRADABLE"
-    assert part_by_sym["OVNH"] == "OVERNIGHT_HALTED"
-
-    # Contract builder annotates TRF coverage scope cleanly and propagates into tv/tickets.py.
-    contract = scanner.build_full_universe_movers_ranking_contract(
-        generated_at_utc=now_utc.isoformat(),
-        active_session="RTH",
-        market_data_feed="sip",
-        sweep_summary=summary,
-        full_market_top=top_full,
-        early_stage_top=top_early,
-        first_hint_movers=(),
-        entries=(),
-        trf_enriched_symbols={"CLNG"},
-    )
-    assert contract["schema_version"] == "tier0.full-universe-movers-ranking.v1"
-    assert contract["order_eligible"] is False
-    gainers_by_sym = {
-        r["symbol"]: r for r in contract["streams"]["A_PURE_SIGNED_PCT_MOVERS"]["top_gainers"]
-    }
-    assert gainers_by_sym["CLNG"]["trf_coverage_scope"] == "ENRICHED_TOP32"
-    assert gainers_by_sym["MICRO"]["trf_coverage_scope"] == "NOT_IN_TRF_WINDOW"
-
-    extracted = tv_tickets.extract_full_universe_movers_ranking(
-        {"full_universe_movers_ranking": contract}
-    )
-    assert extracted["streams"]["D_HALTED_LULD_AND_STALE_LEDGER"]["never_silently_dropped"] is True
-    assert extracted["streams"]["D_HALTED_LULD_AND_STALE_LEDGER"]["total_count"] == len(part_by_sym)
 
 
 def test_gap_tv_04_subminute_receipts_1s_5s_15s_and_1m_schema_pins_intact(tmp_path: Path) -> None:
@@ -322,83 +172,6 @@ def test_gap_tv_04_subminute_receipts_1s_5s_15s_and_1m_schema_pins_intact(tmp_pa
         event_disposition="DIAGNOSTIC",
     )
     assert fault_receipt.fault_delivery_quarantined is True
-
-
-# --------------------------------------------------------------------------------------
-# GAP-TV-07 & GAP-TV-08: 24/5 overnight split & ALPACA_PAPER_1000 default parity
-# --------------------------------------------------------------------------------------
-
-
-def test_gap_tv_07_overnight_boats_vs_sip_23x5_split_in_pine_and_tickets() -> None:
-    """Pine v6 scripts and tickets.py split 20:00-21:00 BOATS from 21:00-04:00 SIP 23x5."""
-    for fname in ("tier0_omni_sota_24x5.pine", "tier0_sota_strategy_24x5.pine"):
-        src = (REPO_ROOT / "pine" / fname).read_text(encoding="utf-8")
-        assert "is_post_sip_23x5" in src
-        assert "20261206" in src
-        assert "is_overnight_boats_only" in src
-        assert "is_overnight_sip_23x5" in src
-        assert "SYNTHETIC_SIP_23X5_COLLARED_LIMIT" in src
-        assert "SYNTHETIC_BOATS_COLLARED_LIMIT" in src
-        assert "barmerge.lookahead_on" not in src
-
-    # Pre-cutover (2026-12-05 22:00 ET) -> BOATS
-    pre_cutover_utc = datetime(2026, 12, 5, 22, 0, tzinfo=NY_TZ).astimezone(UTC)
-    # Post-cutover 20:30 ET (2026-12-14 20:30 ET) -> BOATS-only maintenance pause
-    boats_window_utc = datetime(2026, 12, 14, 20, 30, tzinfo=NY_TZ).astimezone(UTC)
-    # Post-cutover 21:30 ET (2026-12-14 21:30 ET) -> Consolidated SIP 23x5
-    sip23x5_window_utc = datetime(2026, 12, 14, 21, 30, tzinfo=NY_TZ).astimezone(UTC)
-
-    for ts_utc, expected_mech, expected_sub in (
-        (pre_cutover_utc, "SYNTHETIC_BOATS_COLLARED_LIMIT", "PRE_CUTOVER_BOATS_ONLY"),
-        (boats_window_utc, "SYNTHETIC_BOATS_COLLARED_LIMIT", "BOATS_ONLY_2000_2100_ET"),
-        (sip23x5_window_utc, "SYNTHETIC_SIP_23X5_COLLARED_LIMIT", "SIP_23X5_2100_0400_ET"),
-    ):
-        mech, _exit_ord, _lbl, sub = tv_tickets.resolve_overnight_execution_mechanism(
-            "OVERNIGHT", ts_utc=ts_utc
-        )
-        assert mech == expected_mech
-        assert sub == expected_sub
-        bridge_meta = tv_bridge.build_session_broker_metadata(
-            "OVERNIGHT", venue="ALPACA", ts_utc_ms=int(ts_utc.timestamp() * 1000)
-        )
-        assert mech == bridge_meta["execution_mechanism"]
-        assert eng.is_sip_dark_boats_overnight_window_et(int(ts_utc.timestamp() * 1e9)) == (
-            sub == "BOATS_ONLY_2000_2100_ET"
-        )
-        spec = tv_tickets.resolve_non_noise_min_trail_spec(
-            symbol="NVDA",
-            entry_price=Decimal("140.00"),
-            side="LONG",
-            session="OVERNIGHT",
-            natr_pct=Decimal("0.014"),
-            ts_utc=ts_utc,
-        )
-        assert spec["execution_mechanism"] == expected_mech
-        assert spec["overnight_subwindow"] == expected_sub
-
-
-def test_gap_tv_08_tickets_default_alpaca_1000_rpm_and_explicit_200_opt_down(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Default ALPACA profile is ALPACA_PAPER_1000 (1000/100); TIER0_ALPACA_RPM=200 opts down."""
-    monkeypatch.delenv("TIER0_VENUE_PROFILE", raising=False)
-    monkeypatch.delenv("TIER0_ALPACA_RPM", raising=False)
-
-    assert tv_tickets.resolve_venue_profile("ALPACA") == ("ALPACA_PAPER_1000", "ALPACA")
-    handle = tv_tickets.resolve_venue_order_handle("ALPACA_PAPER_1000", session="RTH")
-    assert handle["max_rpm"] == 1000
-    assert handle["exit_reserve_rpm"] == 100
-
-    monkeypatch.setenv("TIER0_ALPACA_RPM", "200")
-    assert tv_tickets.resolve_venue_profile("ALPACA") == ("ALPACA_PAPER_200", "ALPACA")
-    handles_200 = tv_tickets.build_venue_order_handles(session="RTH")
-    assert handles_200["active_alpaca_profile"] == "ALPACA_PAPER_200"
-    assert handles_200["combined_paper_farm_max_rpm"] == 3600
-
-
-# --------------------------------------------------------------------------------------
-# GAP-TV-09: Unified Alert-After Performance Manifest + Parquet export builder
-# --------------------------------------------------------------------------------------
 
 
 def test_gap_tv_09_alert_after_performance_manifest_and_parquet_export(tmp_path: Path) -> None:
@@ -520,6 +293,7 @@ def test_gap_tv_09_alert_after_performance_manifest_and_parquet_export(tmp_path:
             side="LONG",
             entry_price_ref=Decimal("100.00"),
             rule612_stop_ref=Decimal("98.50"),
+            venue_profile="ALPACA_PAPER_1000",
             bar_close_to_scan_ms=120,
             scan_to_publish_ms=80,
             publish_to_intake_ms=45,
@@ -656,30 +430,425 @@ def test_gap_tv_11_playbook_hooks_adr0013_fix_adr0050_and_immutable_risk() -> No
     assert sum(raw_counts.values()) == 50
 
     playbook = (REPO_ROOT / "docs" / "TV_AUTOMATION_PLAYBOOK.md").read_text(encoding="utf-8")
-    assert "26 executable `alertcondition()`" in playbook
-    assert "18 executable `alertcondition()`" in playbook
-    assert "48` executable display-only `alertcondition()`" in playbook
-    assert "50` total text occurrences" in playbook
-
-    adr13 = (REPO_ROOT / "docs" / "adr" / "ADR-0013.md").read_text(encoding="utf-8")
-    assert "only tests call it today" not in adr13
-    assert "resolve_overnight_execution_mechanism" in adr13
-
-    adr50 = (REPO_ROOT / "docs" / "adr" / "ADR-0050.md").read_text(encoding="utf-8")
-    for required_tok in (
-        "promptfoo/promptfoo",
-        "mlflow/mlflow",
-        "pydantic/pydantic-ai",
-        "arXiv:2609.32160",
-        "ollama/ollama",
-        "tradermonty/claude-trading-skills",
-        "Issue #778",
-        "274",
-        EXPECTED_RISK_SHA256,
-    ):
-        assert required_tok in adr50, f"ADR-0050 missing required token: {required_tok}"
-
+    assert "48 display-only" in playbook
+    assert "26/0/4/18" in playbook
+    adr13 = (REPO_ROOT / "docs" / "adr" / "ADR-0013.md").read_text()
+    assert "At 21:00 ET" in adr13
+    adr50 = (REPO_ROOT / "docs" / "adr" / "ADR-0050.md").read_text()
+    assert "2026-10-01" in adr50 and "exposed" in adr50
+    assert "0.127.0" in adr50
+    assert (
+        'test "$(promptfoo --version)" = "0.127.0"'
+        in (REPO_ROOT / ".github/workflows/t4-promptfoo.yml").read_text()
+    )
     actual_risk_sha = hashlib.sha256(
         (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
     ).hexdigest()
     assert actual_risk_sha == EXPECTED_RISK_SHA256
+
+
+def test_grader_blocked_duplicate_all_losses_and_window() -> None:
+    t = datetime(2026, 12, 8, 15, tzinfo=UTC)
+    pkt = _make_packet(case_id="CASE_A", bar_ts_utc=t)
+    valid = aam.AlertAfterEventInput(packet=pkt, entry_price_ref=Decimal(100))
+    bars = [
+        aam.AlertAfterBar(symbol="NVDA", bar_ts_utc=t + timedelta(minutes=m), close=Decimal(99))
+        for m in (1, 5, 15, 60)
+    ]
+    for field in ("bar_ts_utc", "filed_at_utc"):
+        for stamp in ("malformed", "2026-12-08T15:00:00"):
+            broken = pkt.model_dump(mode="json", by_alias=True) | {field: stamp, "symbol": "AMD"}
+            with pytest.raises(ValueError, match="duplicate case_id"):
+                aam.build_alert_after_performance_manifest(
+                    [valid, valid.model_copy(update={"packet": broken})],
+                    bars,
+                    generated_at_utc=t + timedelta(hours=1),
+                )
+            broken["case_id"] = "CASE_B"
+            doc = aam.build_alert_after_performance_manifest(
+                [valid, valid.model_copy(update={"packet": broken})],
+                bars,
+                generated_at_utc=t + timedelta(hours=1),
+            )
+            assert doc["rows"][1]["alert_ts_utc"] is None
+            assert doc["rows"][1]["excursions_and_returns"]["fwd_5m_bps"] is None
+            assert doc["rows"][0]["reversal_timing"]["paired_2m_late_control_edge_bps"] is None
+            fp = doc["cohort_summary"]["false_positive_audit"]
+            assert (
+                fp["true_followthrough_count"] == 0
+                and fp["non_followthrough_count"] == 1
+                and fp["fp_ratio_breach_10_to_1"]
+            )
+    empty = aam.build_alert_after_performance_manifest([], [], generated_at_utc=t)
+    assert not empty["cohort_summary"]["false_positive_audit"]["fp_ratio_breach_10_to_1"]
+    with pytest.raises(ValueError, match="future filing"):
+        aam.build_alert_after_performance_manifest([valid], [], generated_at_utc=t)
+    with pytest.raises(ValueError, match="future bar"):
+        aam.build_alert_after_performance_manifest([valid], bars, generated_at_utc=t)
+    with pytest.raises(ValueError, match="digest"):
+        aam.build_alert_after_performance_manifest([], [], r5_sha256="0" * 64)
+    with pytest.raises(ValueError):
+        aam.AlertAfterBar(symbol="AMD", bar_ts_utc=t, close=Decimal("NaN"))
+    for hour in (22, 2):
+        at = t.replace(hour=hour)
+        extended = valid.model_copy(
+            update={"packet": _make_packet(case_id="CASE_E", bar_ts_utc=at)}
+        )
+        path = [
+            aam.AlertAfterBar(
+                symbol="NVDA", bar_ts_utc=at + timedelta(minutes=m), close=Decimal(px)
+            )
+            for m, px in ((2, 101), (60, 102), (61, 105))
+        ]
+        row = aam.build_alert_after_performance_manifest(
+            [extended], path, generated_at_utc=at + timedelta(minutes=62)
+        )["rows"][0]
+        assert row["excursions_and_returns"]["mfe_bps"] == "200.00"
+        assert row["reversal_timing"]["paired_2m_late_control_edge_bps"] == "100.00"
+
+
+def test_overnight_nested_scanner_presets(tmp_path, monkeypatch):
+    monkeypatch.setattr(scanner, "_load_persymbol_mtf_playback_lookup", lambda *a, **kw: {})
+    monkeypatch.setattr(scanner, "load_historical_edge_bridge", lambda **kw: ({}, {}))
+    monkeypatch.delenv("TIER0_ALPACA_RPM", raising=False)
+    assert tv_tickets.resolve_venue_profile("ALPACA")[0] == "ALPACA_PAPER_200"
+    for venue in ("ALPACA", "IBKR"):
+        for et in ("20:59", "21:00"):
+            now = datetime.fromisoformat("2026-12-07T" + et + ":00-05:00").astimezone(UTC)
+            scan = _offline_scanner(tmp_path, now).scan(
+                now_utc=now, output_path=tmp_path / "live_whole_market_movers_manifest.json"
+            )
+            row = next(r for r in scan["entries"] if r["symbol"] == "CBRS")
+            assert (
+                row["session_order_presets"]["OVERNIGHT"]["execution_mechanism"]
+                == "SYNTHETIC_BOATS_COLLARED_LIMIT"
+            )
+            doc = tv_tickets.build_half_auto_tickets(
+                {"entries": [row | {"daily_change_pct": 7, "side": "BUY"}]},
+                now_utc=now,
+                venue=venue,
+            )
+            ticket = doc["tickets"][0]
+            expected = tv_bridge.build_session_broker_metadata(
+                "OVERNIGHT", venue=venue, ts_utc_ms=int(now.timestamp() * 1000)
+            )
+            assert expected["market_data_source_policy"]["scheduled_primary_feed"] == (
+                "ibkr_overnight"
+                if venue == "IBKR"
+                else ("alpaca_boats" if et == "20:59" else "alpaca_sip")
+            )
+            pack = tv_tickets.build_tv_order_presets(doc)
+            card = pack["symbol_order_cards"][0]
+            for r in (
+                ticket,
+                card,
+                ticket["session_order_presets"]["OVERNIGHT"],
+                card["session_order_presets"]["OVERNIGHT"],
+            ):
+                assert r["execution_mechanism"] == expected["execution_mechanism"]
+                assert "schedule" in r["execution_mechanism_label"]
+            staged = tv_bridge.validate_tv_alert_payload(ticket["tv_alert_preset"], venue=venue)
+            assert staged["execution_mechanism"] == expected["execution_mechanism"]
+    for pine in (REPO_ROOT / "pine").glob("*24x5.pine"):
+        clock = next(
+            line for line in pine.read_text().splitlines() if line.startswith("display_clock =")
+        )
+        assert clock.endswith(r'calendar unverified)\n"')
+        assert "string exec_mech_str = sess_exec_mech" in pine.read_text()
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["empty", "populated"])
+def test_synthetic_publication_to_refresh(tmp_path, monkeypatch, capsys, frozen_release, populated):
+    release, digest = frozen_release
+    output, state, pack = [tmp_path / name for name in ("private", "state", "pack")]
+    for directory in (output, state):
+        directory.mkdir(mode=0o700)
+    now = INSTANT + timedelta(seconds=1)
+    monkeypatch.setattr(tv_pub, "_wall_now", lambda: now)
+    monkeypatch.setattr(tv_pub, "_capture_publication_clock", lambda gates: _observer())
+    monkeypatch.setattr(scanner, "_load_persymbol_mtf_playback_lookup", lambda *a, **kw: {})
+    monkeypatch.setattr(scanner, "load_historical_edge_bridge", lambda **kw: ({}, {}))
+    monkeypatch.setattr(
+        scanner,
+        "capture_scan_clock_evidence",
+        lambda **kw: rc.capture_scan_clock_evidence(
+            generated_at_utc=kw["generated_at_utc"],
+            scan_code_digest=kw["scan_code_digest"],
+            **_sample(0),
+        ),
+    )
+    path = tmp_path / "live_whole_market_movers_manifest.json"
+    engine = _offline_scanner(tmp_path, INSTANT)
+    engine = replace(engine, snapshot_clock=lambda: INSTANT)
+    assert engine.data_client is not None
+    original = engine.data_client.get_stock_snapshot
+
+    def snapshots(req):
+        snaps = original(req)
+        if "CBRS" in snaps:
+            sdk = snapshot(INSTANT, symbol="CBRS")
+            if not populated:
+                sdk.latest_quote = None
+            snaps["CBRS"] = sdk
+        return snaps
+
+    monkeypatch.setattr(engine.data_client, "get_stock_snapshot", snapshots)
+    scan = engine.scan(now_utc=INSTANT, output_path=path)
+    assert scan["scan_code_digest"] == digest
+    summary = scan["full_market_sweep_summary"]
+    if not populated:
+        assert summary["rejected_observation_sample"][0]["reason"] == "ABSENT_QUOTE"
+        for key in (
+            "entries",
+            "first_hint_unusual_volume_movers",
+            "early_stage_ignition_movers",
+            "full_market_top_movers",
+        ):
+            assert all(r["symbol"] != "CBRS" for r in scan[key])
+    if populated:
+        for mutation in (
+            {"order_eligible": True},
+            {"quote_reject_reason": "STALE_QUOTE"},
+            {"latest_quote_timestamp_utc": None},
+            {"latest_trade_timestamp_utc": (INSTANT + timedelta(seconds=1)).isoformat()},
+            {"halt_latched": True},
+            {"rank": False},
+        ):
+            pool = scan["full_market_top_movers"]
+            corrupted = scan | {"full_market_top_movers": [pool[0] | mutation, *pool[1:]]}
+            with pytest.raises(ValueError):
+                tv_pub._diagnostic_streams(corrupted, [], now)
+    for legacy in (
+        {},
+        summary | {"observed_snapshots": 0},
+        summary | {"pure_signed_pct_movers": {}},
+        summary | {"membership_sha256": None},
+    ):
+        with pytest.raises(ValueError):
+            tv_pub._diagnostic_streams(scan | {"full_market_sweep_summary": legacy}, [], now)
+    rec = tv_pub.build_subminute_alert_receipt(
+        symbol="CBRS",
+        side="BUY",
+        alert_type="EARLY_EXTREME_VOL_BREAKPOINT",
+        bar_timeframe="5s",
+        bar_close_utc=INSTANT,
+        emitted_at_utc=now,
+        session_bucket="RTH_CORE",
+        rvol_at_time=4.0,
+        xs_pct_rank_sec=0.9,
+    )
+    raw = rec.model_dump(mode="json")
+    with pytest.raises(ValueError, match="incomplete"):
+        tv_pub._seconds_receipt({k: v for k, v in raw.items() if k != "schema_version"})
+    assert len(tv_pub._diagnostic_streams(scan, [rec], now)["B_SECONDS_EARLY_MOVERS"]) == int(
+        populated
+    )
+    for invalid in (
+        {"order_eligible": 0},
+        {"event_id": "0" * 64},
+        {"bar_timeframe": "1m"},
+        {"rvol_at_time": float("nan")},
+        {"fault_delivery_quarantined": True},
+    ):
+        with pytest.raises(ValueError):
+            tv_pub.SubMinuteAlertReceipt.model_validate(raw | invalid)
+    with pytest.raises(ValueError, match="stale seconds"):
+        tv_pub._diagnostic_streams(scan, [rec], now + timedelta(seconds=46))
+    with pytest.raises(ValueError, match="inconsistent alert age"):
+        tv_pub.SubMinuteAlertReceipt.model_validate(raw | {"alert_age_sec": 0.0})
+    events = (
+        [
+            aam.AlertAfterEventInput(
+                packet=_make_packet(case_id="CASE_TEST", bar_ts_utc=INSTANT - timedelta(minutes=5)),
+                entry_price_ref=Decimal(100),
+            ).model_dump(mode="json", by_alias=True)
+        ]
+        if populated
+        else []
+    )
+    fixtures = tmp_path / "synthetic.json"
+    fixtures.write_text(
+        json.dumps({"events": events, "bars": [], "seconds": [raw] if populated else []})
+    )
+    auth = tmp_path / "authz-receipt.json"
+
+    def sha(p):
+        return hashlib.sha256(p.read_bytes()).hexdigest()
+
+    auth.write_text(
+        json.dumps(
+            dict(
+                schema_version="tier0.synthetic-authorization.v1",
+                source_kind="ORIGINAL_SYNTHETIC",
+                purpose="offline_ranking_and_after_alert",
+                source_ref="fixture:original",
+                issued_at_utc=INSTANT.isoformat(),
+                expires_at_utc=(now + timedelta(minutes=2)).isoformat(),
+                movers_sha256=sha(path),
+                fixtures_sha256=sha(fixtures),
+            )
+        )
+    )
+    args = [
+        "publish-diagnostics",
+        "--authorization",
+        str(auth),
+        "--movers",
+        str(path),
+        "--fixtures",
+        str(fixtures),
+        "--out-dir",
+        str(output),
+        "--state-dir",
+        str(state),
+        "--release-dir",
+        str(release),
+        "--authorization-sha256",
+        sha(auth),
+    ]
+    with pytest.raises(ValueError, match="authorization pin"):
+        tv_pub.main([*args[:-1], "0" * 64])
+    with monkeypatch.context() as m:
+        m.setattr(tv_pub, "_wall_now", lambda: now + timedelta(minutes=3))
+        with pytest.raises(ValueError, match="expired"):
+            tv_pub.main(args)
+    with monkeypatch.context() as m:
+        m.setattr(tv_pub, "_wall_now", lambda: now + timedelta(seconds=5))
+        with pytest.raises(ValueError, match="clock"):
+            tv_pub.main(args)
+    if populated:
+        original_auth = auth.read_bytes()
+        auth.write_text(json.dumps(json.loads(original_auth) | {"source_kind": "TRADINGVIEW"}))
+        with pytest.raises(ValueError):
+            tv_pub.main([*args[:-1], sha(auth)])
+        auth.write_bytes(original_auth)
+        real = fixtures.read_bytes()
+        fixtures.write_bytes(real + b" ")
+        with pytest.raises(ValueError, match="wrong authorized fixture"):
+            tv_pub.main(args)
+        fixtures.write_bytes(real)
+        mount = tmp_path / "mountinfo"
+        alias = tmp_path / "redirect"
+        alias.symlink_to(output, target_is_directory=True)
+        for fs in ("9p", "drvfs"):
+            mount.write_text(f"1 1 0:1 / / rw - ext4 tmp rw\n2 1 0:2 / {output} rw - {fs} tmp rw\n")
+            with monkeypatch.context() as m:
+                m.setenv("TIER0_MOUNTINFO_PATH", str(mount))
+                with pytest.raises(ValueError, match="redirected"):
+                    tv_pub.main(args)
+                with pytest.raises(ValueError, match="redirected"):
+                    tv_pub._require_native(alias / "member")
+    capsys.readouterr()
+    assert tv_pub.main(args) == 0
+    pin = capsys.readouterr().out.strip()
+    assert pin == sha(output / tv_pub.DIAGNOSTICS_FILE)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "tickets",
+            "--manifest-dir",
+            str(tmp_path),
+            "--out-dir",
+            str(pack),
+            "--diagnostics-dir",
+            str(output),
+            "--diagnostics-sha256",
+            pin,
+        ],
+    )
+    tv_tickets.main()
+    assert "HALF_AUTO_REFRESH_OK=1" in capsys.readouterr().out
+    for filename in (
+        "live_half_auto_tickets.json",
+        "tv_order_presets.json",
+        "finos_tv_cockpit.json",
+    ):
+        diagnostics = json.loads((pack / filename).read_bytes())["offline_diagnostics"]
+        assert diagnostics["receipt_sha256"] == pin
+        assert len(diagnostics["streams"]["B_SECONDS_EARLY_MOVERS"]) == int(populated)
+    export = json.loads((pack / aam.ALERT_AFTER_MANIFEST_FILENAME).read_bytes())
+    assert export["mode"] == "prewall_pit"
+    assert len(export["rows"]) == int(populated)
+    if populated:
+        assert export["rows"][0]["r5_verdict"] != "BLOCK_GOVERNANCE_OR_PIT_VIOLATION"
+        attrs = export["rows"][0]["delay_and_venue_attribution"]
+        assert attrs["venue_profile"] == "UNKNOWN" and attrs["bar_close_to_scan_ms"] is None
+    with monkeypatch.context() as m:
+        m.setattr(tv_pub, "_wall_now", lambda: now + timedelta(seconds=61))
+        with pytest.raises(ValueError):
+            tv_tickets.main()
+    with pytest.raises(ValueError, match="unverified diagnostic artifacts"):
+        tv_tickets.refresh_tickets_from_paths(movers_path=path, out_dir=pack)
+    with pytest.raises(ValueError, match="both directory"):
+        tv_tickets.refresh_tickets_from_paths(
+            movers_path=path, out_dir=pack, diagnostics_dir=output
+        )
+    with pytest.raises(ValueError, match="generation"):
+        tv_pub.verified_diagnostics(output, pin, path.read_bytes() + b" ", now)
+    for name in (*tv_pub._diagnostic_members(), tv_pub.DIAGNOSTICS_FILE):
+        member = output / name
+        original_bytes = member.read_bytes()
+        member.unlink()
+        with pytest.raises(FileNotFoundError):
+            tv_tickets.main()
+        member.write_bytes(b"###LEGACY")
+        with pytest.raises(ValueError):
+            tv_tickets.main()
+        member.write_bytes(original_bytes)
+    assert "HALF_AUTO_REFRESH_OK" not in capsys.readouterr().out
+
+
+def test_sdk_overnight_halt_and_bounded_rejection_sample(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 8, 2, tzinfo=UTC)
+    cache = tmp_path / "universe.json"
+    cache.write_text(
+        json.dumps({"ny_date": "2026-12-07", "symbols": {f"OLD{i}": "NYSE" for i in range(1000)}})
+    )
+    symbols = ["CBRS", *(f"N{chr(65 + i // 26)}{chr(65 + i % 26)}" for i in range(65))]
+    assets = [
+        Asset.model_validate(
+            {
+                "class": "us_equity",
+                "exchange": "NASDAQ",
+                "symbol": sym,
+                "status": "active",
+                "id": "00000000-0000-0000-0000-000000000001",
+                "tradable": True,
+                "marginable": False,
+                "shortable": False,
+                "fractionable": False,
+                "attributes": ["overnight_tradable"]
+                + ([] if sym == "CBRS" else ["overnight_halted"]),
+            }
+        )
+        for sym in symbols
+    ]
+    data = SimpleNamespace(
+        get_stock_snapshot=lambda req: {
+            sym: snapshot(now, symbol=sym) for sym in req.symbol_or_symbols
+        }
+    )
+    monkeypatch.setattr(scanner.ExtremeMoverScanner, "_load_recent_split_factors", lambda *_: {})
+    monkeypatch.setattr(scanner.ExtremeMoverScanner, "_load_or_fetch_adv20", lambda *_: {})
+    sc = scanner.ExtremeMoverScanner(
+        trading_client=SimpleNamespace(get_all_assets=lambda req: assets),
+        data_client=data,
+        universe_cache_path=cache,
+        environment="PAPER",
+    )
+    full, early, summary, meta = sc._sweep_full_market_movers(now, "OVERNIGHT", DataFeed.SIP)
+    assert summary["quote_rejected_count"] == 65
+    assert len(summary["rejected_observation_sample"]) == 50
+    assert all(
+        row["reason"] == "OVERNIGHT_HALTED" for row in summary["rejected_observation_sample"]
+    )
+    assert meta["NAB"]["quote_reject_reason"] == "OVERNIGHT_HALTED"
+    assert meta["CBRS"]["quote_reject_reason"] is None
+    assert {row["symbol"] for row in full + early} == {"CBRS"}
+    assert all(not row["status_observed"] for row in meta.values())
+
+
+def test_schema_bytes_use_current_pydantic_contract():
+    schema = tv_pub.SubMinuteAlertReceipt.model_json_schema()
+    assert schema == json.loads((Path(tv_pub.__file__).parent / tv_pub.SECONDS_SCHEMA).read_bytes())

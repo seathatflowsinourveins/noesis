@@ -142,7 +142,9 @@ def _evaluate_upstream_watch_triggers(*, today_utc: date | None = None) -> dict[
             "check_kind": "calendar_review_timer",
             "upstream": "duckdb/ducklake",
             "owner": "DuckDB Foundation",
-            "layer": "L11",
+            "layer": "L1",
+            "status": "graduated_L1",
+            "ducklake_format_version": "1.1",
             "spdx_license": "MIT",
             "duckdb_version": duckdb_ver,
             "pilot_helper": "tier0_sota.provenance:DuckLakeSnapshotLedger",
@@ -151,7 +153,7 @@ def _evaluate_upstream_watch_triggers(*, today_utc: date | None = None) -> dict[
             "cadence_days": _DUCKLAKE_AUDIT_CADENCE_DAYS,
             "days_since_audit": ducklake_days,
             "review_due": ducklake_due,
-            "adr_ref": "ADR-0018",
+            "adr_ref": "ADR-0028",
         },
     }
 
@@ -2050,14 +2052,30 @@ def _resolve_off_hot_path_otel_endpoints(explicit: str = "") -> tuple[str, str, 
     return base, f"{base}/v1/traces", f"{base}/v1/metrics"
 
 
+def _resolve_off_hot_path_model(
+    *,
+    explicit: str = "",
+    env_var: str,
+    provider: Literal["anthropic", "openai", "google"],
+) -> str:
+    """Resolve explicit/env-configured off-hot-path model; defaults to legacy Google/Anthropic."""
+    from evals.edgar_catalyst_workflow import DEFAULT_GOOGLE_MODEL_ID, DEFAULT_MODEL_ID
+
+    candidate = explicit.strip() or os.environ.get(env_var, "").strip()
+    if candidate:
+        return candidate
+    return DEFAULT_GOOGLE_MODEL_ID if provider == "google" else DEFAULT_MODEL_ID
+
+
 def _assert_off_hot_path_banked_api_guards(
     *,
     provider: Literal["anthropic", "openai", "google"],
     budget_raw: str,
     budget_env_var: str,
     pool_headroom_raw: str = "",
+    model: str | None = None,
 ) -> tuple[Decimal, Decimal | None]:
-    """Enforce fail-closed off-hot-path safety, explicit budget cap, $25 floor, and credentials.
+    """Enforce fail-closed off-hot-path safety, explicit budget cap, transport, and credentials.
 
     The credential is the provider's own: `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, or for Google
     `GEMINI_API_KEY` with none of the variables that would select another Google key. A provider
@@ -2066,6 +2084,7 @@ def _assert_off_hot_path_banked_api_guards(
     from evals.decimal_meter import (
         DailyBudgetExceededError,
         _validate_required_daily_budget_usd,
+        resolve_banked_api_transport,
         resolve_google_api_key,
     )
 
@@ -2075,6 +2094,8 @@ def _assert_off_hot_path_banked_api_guards(
             "Off-hot-path Dagster eval schedules require LIVE_EXECUTION_ENABLED=false "
             f"(got {live_flag!r})"
         )
+
+    resolve_banked_api_transport(model=model)
 
     raw_budget = budget_raw.strip() or os.environ.get(budget_env_var, "").strip()
     if not raw_budget:
@@ -2120,21 +2141,32 @@ def _resolve_off_hot_path_pool_balance(pool_headroom_raw: str = "") -> "BankedPo
     return resolve_banked_api_pool_balance(static_headroom_raw=pool_headroom_raw)
 
 
-def _assert_off_hot_path_pool_ledger() -> dict[str, str]:
+def _assert_off_hot_path_pool_ledger() -> dict[str, Any]:
     """Second layer of the Google pool guard: the monthly pool ledger exists and validates.
 
     The workflow preflight and `run_promptfoo_suite` make the same check and take the reserves;
     this one refuses in the op before anything else runs. Raises `PoolLedgerError`.
     """
-    from evals.banked_api_pool_ledger import BANKED_API_POOL_MONTHLY_CAP_USD, PoolLedger
+    from evals.banked_api_pool_ledger import (
+        PoolLedger,
+        compute_pool_rotation_telemetry,
+        resolve_pool_monthly_cap_usd,
+    )
 
-    ledger = PoolLedger.from_env()
+    monthly_cap_usd = resolve_pool_monthly_cap_usd()
+    ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap_usd)
     state = ledger.read()
+    month_total = state.month_total_usd(datetime.now(UTC))
+    rotation = compute_pool_rotation_telemetry(
+        month_total_usd=month_total,
+        monthly_cap_usd=monthly_cap_usd,
+    )
     return {
         "pool": ledger.pool,
         "ledger_file": ledger.path.name,
-        "monthly_cap_usd": str(BANKED_API_POOL_MONTHLY_CAP_USD),
-        "month_total_usd": str(state.month_total_usd(datetime.now(UTC))),
+        "monthly_cap_usd": str(monthly_cap_usd),
+        "month_total_usd": str(month_total),
+        **rotation,
     }
 
 
@@ -2184,10 +2216,12 @@ class EdgarCatalystScheduleConfig(Config):
     """Config for weekday off-hot-path Pydantic AI + DBOS SEC catalyst triage schedule.
 
     The job runs on Google's Gemini Developer API by default, behind the monthly pool ledger.
+    Leave `model` empty to honor `TIER0_EDGAR_CATALYST_MODEL` (systemd defaults to
+    `gemini-4-neon`; legacy fallback when unset is `gemini-3.5-flash-lite`).
     """
 
     provider: Literal["anthropic", "openai", "google"] = "google"
-    model: str = "gemini-3.5-flash-lite"
+    model: str = ""
     daily_budget_usd: str = ""
     pool_remaining_above_floor_usd: str = ""
     max_output_tokens: int = 1024
@@ -2204,11 +2238,17 @@ def pydantic_dbos_edgar_catalyst_op(
     from evals.edgar_catalyst_workflow import WorkflowRunConfig, run_edgar_catalyst_workflow
     from evals.pit_seal import FIT_END_DATE
 
+    resolved_model = _resolve_off_hot_path_model(
+        explicit=config.model,
+        env_var="TIER0_EDGAR_CATALYST_MODEL",
+        provider=config.provider,
+    )
     daily_budget, pool_headroom = _assert_off_hot_path_banked_api_guards(
         provider=config.provider,
         budget_raw=config.daily_budget_usd,
         budget_env_var="TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD",
         pool_headroom_raw=config.pool_remaining_above_floor_usd,
+        model=resolved_model,
     )
     pool_balance = _resolve_off_hot_path_pool_balance(config.pool_remaining_above_floor_usd)
     pool_ledger = _assert_off_hot_path_pool_ledger() if config.provider == "google" else None
@@ -2226,7 +2266,7 @@ def pydantic_dbos_edgar_catalyst_op(
     wf_cfg = WorkflowRunConfig(
         daily_budget_usd=daily_budget,
         provider=config.provider,
-        model=config.model,
+        model=resolved_model,
         pool_remaining_above_floor_usd=pool_headroom,
         max_output_tokens=config.max_output_tokens,
         allow_postwall_live=False,
@@ -2325,10 +2365,12 @@ class PromptfooRegressionScheduleConfig(Config):
     """Config for weekday off-hot-path Promptfoo regression suite schedule.
 
     The job runs on Google's Gemini Developer API by default, behind the monthly pool ledger.
+    Leave `model` empty to honor `TIER0_PROMPTFOO_MODEL` (systemd defaults to `gemini-4-neon`;
+    legacy fallback when unset is `gemini-3.5-flash-lite`).
     """
 
     provider: Literal["anthropic", "openai", "google"] = "google"
-    model: str = "gemini-3.5-flash-lite"
+    model: str = ""
     daily_budget_usd: str = ""
     pool_remaining_above_floor_usd: str = ""
     mlflow_tracking_uri: str = ""
@@ -2345,11 +2387,17 @@ def promptfoo_regression_op(
     from evals.pit_seal import FIT_END_DATE
     from scripts.run_promptfoo_live import run_promptfoo_suite
 
+    resolved_model = _resolve_off_hot_path_model(
+        explicit=config.model,
+        env_var="TIER0_PROMPTFOO_MODEL",
+        provider=config.provider,
+    )
     daily_budget, pool_headroom = _assert_off_hot_path_banked_api_guards(
         provider=config.provider,
         budget_raw=config.daily_budget_usd,
         budget_env_var="TIER0_PROMPTFOO_DAILY_BUDGET_USD",
         pool_headroom_raw=config.pool_remaining_above_floor_usd,
+        model=resolved_model,
     )
     pool_balance = _resolve_off_hot_path_pool_balance(config.pool_remaining_above_floor_usd)
     # Google: the monthly pool ledger is the pool guard, and it is mandatory. The floor variables
@@ -2388,7 +2436,7 @@ def promptfoo_regression_op(
         dry_run=False,
         output_json_path=eval_output_path,
         provider=config.provider,
-        model=config.model,
+        model=resolved_model,
         mlflow_uri=mlflow_uri,
         otel_traces_url=otel_traces_url,
         otel_metrics_url=otel_metrics_url,

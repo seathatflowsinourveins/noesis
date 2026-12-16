@@ -257,6 +257,57 @@ mutate-risk *args:
 tv-tickets:
     {{uv_run}} python -m tier0_sota.tv.tickets --venue ALPACA
 
+# Run governed TradingView display & alert publisher into private 0700 ext4 out/state dirs (disjoint from tv_sota_pack)
+[positional-arguments]
+[unix]
+tv-publish *args:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    umask 0077
+    risk_sha="$(sha256sum "$PWD/src/tier0_sota/risk.py" | awk '{print $1}')"
+    test "$risk_sha" = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+    export TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}"
+    default_base="$HOME/.local/state/noesis/tv-publisher"
+    if [[ "$TIER0_DATA_ROOT" != "$HOME/sota-data" ]]; then
+      default_base="$TIER0_DATA_ROOT/tv-publisher"
+    fi
+    out_dir="${TIER0_TV_PUBLISHER_OUT_DIR:-$default_base/out}"
+    state_dir="${TIER0_TV_PUBLISHER_STATE_DIR:-$default_base/state}"
+    rel_dir="${TIER0_TV_PUBLISHER_RELEASE_DIR:-$HOME/tier0-live-releases/current}"
+    for d in "$out_dir" "$state_dir"; do
+      if [[ -L "$d" ]]; then
+        echo "[ERR] symlink publisher dir refused: $d" >&2
+        exit 2
+      fi
+      resolved="$(realpath -m "$d" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$d")"
+      case "$resolved" in
+        *tv_sota_pack*) echo "[ERR] publisher out/state dirs must stay disjoint from tv_sota_pack: $resolved" >&2; exit 2 ;;
+      esac
+      install -d -m 0700 "$resolved"
+      if [[ "$(uname -s)" == "Linux" ]]; then
+        fstype="$(stat -f -c '%T' "$resolved" 2>/dev/null || true)"
+        if [[ -n "$fstype" && "$fstype" != "ext2/ext3" && "$fstype" != "ext4" ]]; then
+          echo "[ERR] Linux publisher dir must reside on ext4, got $fstype: $resolved" >&2
+          exit 2
+        fi
+      fi
+      chmod 0700 "$resolved"
+    done
+    pub_args=(
+      publish
+      --movers "$TIER0_DATA_ROOT/manifests/live_whole_market_movers_manifest.json"
+      --out-dir "$out_dir"
+      --state-dir "$state_dir"
+      --release-dir "$rel_dir"
+    )
+    if [[ -n "${TIER0_TV_CALIBRATION_PIN:-}" && -n "${TIER0_TV_CALIBRATION_SHA256:-}" ]]; then
+      pub_args+=(--calibration-pin "$TIER0_TV_CALIBRATION_PIN" --calibration-sha256 "$TIER0_TV_CALIBRATION_SHA256")
+    fi
+    if [[ -n "${TIER0_DATA_ENTITLEMENT_REF:-}" ]]; then
+      pub_args+=(--entitlement-ref "$TIER0_DATA_ENTITLEMENT_REF")
+    fi
+    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$PWD/src" {{uv_run}} python -B -m tier0_sota.tv.publisher "${pub_args[@]}" "$@"
+
 # Run one-shot live SIP scan + preset bundle + tv_sota_pack watchlists & order cards (paper-only, zero 60s gap)
 tv-sync: paper-farm
     @echo 'TV_SYNC_OK=1 watchlist={{env("TIER0_DATA_ROOT", if os_family() == "windows" { "Z:/sota-data" } else { home_directory() / "sota-data" }) / "manifests/tv_sota_pack/tier0_sota_tv_movers_first_live.txt"}}'
@@ -1827,31 +1878,31 @@ cockpit:
       pane_cnt="$(tmux list-panes -t "${target}:${win}" -F '#{pane_id}' | wc -l | tr -d ' ')"
       case "$win" in
         live-ops)
-          if [[ "$pane_cnt" -lt 3 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "4-Lane Compounding Loop"; then
+          if [[ "$pane_cnt" -lt 3 ]] && ! grep -Fq -- "4-Lane Compounding Loop" <<< "$existing_titles"; then
             p_new="$(tmux split-window -h -P -F '#{pane_id}' -t "$anchor_pane" -c "$shell_dir" -- watch -n 15 -x bash -c "$cmd_loop" _ "$cockpit_path" "$shell_dir")"
             tmux select-pane -t "$p_new" -T "4-Lane Compounding Loop"
             anchor_pane="$p_new"
             pane_cnt=$((pane_cnt + 1))
           fi
-          if [[ "$pane_cnt" -lt 3 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "Tier-1 Read-Only Telemetry"; then
+          if [[ "$pane_cnt" -lt 3 ]] && ! grep -Fq -- "Tier-1 Read-Only Telemetry" <<< "$existing_titles"; then
             p_new="$(tmux split-window -h -P -F '#{pane_id}' -t "$anchor_pane" -c "$shell_dir" -- watch -n 15 -x bash -c "$cmd_tier1" _ "$manifests" "$jq_tier1")"
             tmux select-pane -t "$p_new" -T "Tier-1 Read-Only Telemetry"
             anchor_pane="$p_new"
             pane_cnt=$((pane_cnt + 1))
           fi
-          if [[ "$pane_cnt" -lt 3 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "Docker Compose & Systemd Health"; then
+          if [[ "$pane_cnt" -lt 3 ]] && ! grep -Fq -- "Docker Compose & Systemd Health" <<< "$existing_titles"; then
             p_new="$(tmux split-window -v -P -F '#{pane_id}' -t "$anchor_pane" -c "$shell_dir" -- watch -n 15 -x bash -c "$cmd_infra" _ "$cockpit_path" "$shell_dir")"
             tmux select-pane -t "$p_new" -T "Docker Compose & Systemd Health"
           fi
           ;;
         paper-and-tv)
-          if [[ "$pane_cnt" -lt 2 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "Paper Farm Status"; then
+          if [[ "$pane_cnt" -lt 2 ]] && ! grep -Fq -- "Paper Farm Status" <<< "$existing_titles"; then
             p_new="$(tmux split-window -h -P -F '#{pane_id}' -t "$anchor_pane" -c "$reg_dir" -- watch -n 5 -x bash -c "$cmd_paper" _ "$manifests" "$jq_paper")"
             tmux select-pane -t "$p_new" -T "Paper Farm Status"
             anchor_pane="$p_new"
             pane_cnt=$((pane_cnt + 1))
           fi
-          if [[ "$pane_cnt" -lt 2 ]] && ! printf '%s\n' "$existing_titles" | grep -Fq "TradingView Half-Auto Bridge"; then
+          if [[ "$pane_cnt" -lt 2 ]] && ! grep -Fq -- "TradingView Half-Auto Bridge" <<< "$existing_titles"; then
             p_new="$(tmux split-window -h -P -F '#{pane_id}' -t "$anchor_pane" -c "$tv_dir" -- watch -n 10 -x bash -c "$cmd_tv" _ "$manifests" "$jq_tv")"
             tmux select-pane -t "$p_new" -T "TradingView Half-Auto Bridge"
           fi
@@ -1863,7 +1914,7 @@ cockpit:
       existing_wins="$(tmux list-windows -t "$target" -F '#{window_name}')"
       repaired=0
       for win in live-ops operator-shell paper-and-tv backtest-and-regime; do
-        if ! printf '%s\n' "$existing_wins" | grep -Fxq "$win"; then
+        if ! grep -Fxq -- "$win" <<< "$existing_wins"; then
           create_window "$win"
           repaired=1
         fi
@@ -1872,7 +1923,7 @@ cockpit:
       for spec in live-ops:3 operator-shell:1 paper-and-tv:2 backtest-and-regime:1; do
         exp_win="${spec%%:*}"
         exp_panes="${spec##*:}"
-        actual_panes="$(printf '%s\n' "$cur_summary" | awk -F: -v w="$exp_win" '$1 == w { print $2; exit }')"
+        actual_panes="$(awk -F: -v w="$exp_win" '$1 == w { print $2; exit }' <<< "$cur_summary")"
         if [[ -z "$actual_panes" || "$actual_panes" -lt "$exp_panes" ]]; then
           repair_window_panes "$exp_win"
           repaired=1
@@ -1900,7 +1951,12 @@ cockpit:
     for spec in live-ops:3 operator-shell:1 paper-and-tv:2 backtest-and-regime:1; do
       exp_win="${spec%%:*}"
       exp_panes="${spec##*:}"
-      actual_panes="$(printf '%s\n' "$win_summary" | awk -F: -v w="$exp_win" '$1 == w { print $2; exit }')"
+      win_count="$(awk -F: -v w="$exp_win" '$1 == w { c++ } END { print c + 0 }' <<< "$win_summary")"
+      if [[ "$win_count" -ne 1 ]]; then
+        echo "cockpit FAIL: window '${exp_win}' expected exactly 1 instance, found ${win_count}" >&2
+        exit 1
+      fi
+      actual_panes="$(awk -F: -v w="$exp_win" '$1 == w { print $2; exit }' <<< "$win_summary")"
       if [[ -z "$actual_panes" || "$actual_panes" -lt "$exp_panes" ]]; then
         echo "cockpit FAIL: window '${exp_win}' expected >=${exp_panes} pane(s), found '${actual_panes:-missing}'" >&2
         exit 1
@@ -3830,6 +3886,181 @@ paper-farm *args:
 paper-farm *args:
     active=$(ss -Htan '( sport = :4001 or dport = :4001 or sport = :7496 or dport = :7496 or sport = :8798 or dport = :8798 or sport = :8796 or dport = :8796 )'); test -z "$active"
     ibkr_tcp=0; if timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/4002' 2>/dev/null; then ibkr_tcp=1; fi; IBKR_PAPER_TCP_REACHABLE="$ibkr_tcp" FNOX_AGE_KEY_FILE="${FNOX_AGE_KEY_FILE:-$HOME/.config/fnox/age.txt}" PYTHONPATH="$PWD/src" TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-$HOME/sota-data}" TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" fnox exec --profile paper -- uv run --no-sync python -m tier0_sota.live.runner {{if args == "" { "--observe" } else { args }}}
+
+# Keep replay metadata private to these recipes, outside the live launch environment.
+[unix]
+_skill-replay-pin:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    jq -er --arg digest '4a70d4228df4266dae70e0d30f72e10f83760b0948a13c1afeff426a516a47df' '
+      [.skills[] | select(.upstream_repo=="https://github.com/tradermonty/claude-trading-skills") | .commit_sha]
+      | unique | select(length==1) | .[0] | select(test("^[0-9a-f]{40}$")) | [., $digest] | @tsv
+    ' UPSTREAM_SKILLS_LOCK.json
+
+# Cache upstream sources and the Pine reference once, outside the locked skill tree.
+[unix]
+skill-replay-setup:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    pins=$(just _skill-replay-pin)
+    read -r pin digest <<< "$pins"
+    cache={{quote(cache_root)}}/replay
+    mkdir -p "$cache"
+    tmp=$(mktemp "$cache/download.XXXXXXXX")
+    trap 'rm -f "$tmp"' EXIT
+    curl --disable --fail --silent --show-error --proto '=https' --max-time 120 --retry 2 \
+      "https://codeload.github.com/tradermonty/claude-trading-skills/tar.gz/$pin" -o "$tmp"
+    printf '%s  %s\n' "$digest" "$tmp" | shasum -a 256 -c -
+    mv "$tmp" "$cache/$digest.tar.gz"
+    uvx --from pinescript-mcp==0.7.7 python -c 'import pinescript_mcp'
+
+# Execute the pinned swing workflow on fixtures using the project's actual skill scripts.
+[unix]
+skill-replay: manifest-check
+    #!/usr/bin/env bash
+    set -euo pipefail
+    export UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
+    pins=$(just _skill-replay-pin)
+    read -r pin digest <<< "$pins"
+    archive={{quote(cache_root)}}/replay/$digest.tar.gz
+    [[ -f "$archive" ]] || { echo "Run just skill-replay-setup first" >&2; exit 1; }
+    tmp=$(mktemp -d)
+    trap 'rm -rf "$tmp"' EXIT
+    cp "$archive" "$tmp/source.tar.gz"
+    echo "$digest  $tmp/source.tar.gz" | shasum -a 256 -c -
+    prefix="claude-trading-skills-$pin"
+    src="$tmp/$prefix"
+    tar -xzf "$tmp/source.tar.gz" -C "$tmp" \
+      "$prefix"/LICENSE \
+      "$prefix"/scripts/{workflow_replay.py,workflow_replay_pkg,evaluation_coverage.py,validate_provenance.py} \
+      "$prefix"/workflows/swing-opportunity-daily.yaml \
+      "$prefix"/examples/workflows/{swing-opportunity-daily,replay-spec.schema.json} \
+      "$prefix"/examples/workflows/monthly-performance-review/replay-run-full-path/06_rule_changes_for_next_month.yaml \
+      "$prefix"/skills/trader-memory-core/{scripts/{thesis_store.py,thesis_store_parts},schemas/thesis.schema.json}
+    for skill in drawdown-circuit-breaker position-sizer pre-trade-discipline-gate; do
+      mkdir -p "$src/skills/$skill"
+      cp -R ".claude/skills/$skill/scripts" "$src/skills/$skill/"
+      uv run --no-sync python -B -m pytest -q -p no:cacheprovider "$src/skills/$skill/scripts/tests"
+    done
+    cases="$src/examples/workflows/swing-opportunity-daily"
+    for variant in required-only full-path; do
+      expected="$cases/replay-run"
+      if [[ "$variant" == full-path ]]; then expected="$expected-full-path"; fi
+      uv run --no-sync python -B "$src/scripts/workflow_replay.py" run \
+        --spec "$cases/replay.yaml" --variant "$variant" --output-dir "$tmp/$variant" > "$tmp/$variant.json"
+      diff -qr "$expected" "$tmp/$variant"
+      expected_steps=$(uv run --no-sync python -B - "$cases/replay.yaml" "$src/workflows/swing-opportunity-daily.yaml" "$variant" <<'PY'
+    import json, sys, yaml
+    from pathlib import Path
+
+    spec, workflow = (yaml.safe_load(Path(p).read_text(encoding="utf-8")) for p in sys.argv[1:3])
+    enabled = spec["variants"][sys.argv[3]]["enabled_steps"]
+    if not isinstance(enabled, list) or not enabled or not all(type(n) is int for n in enabled):
+        sys.exit("Invalid replay enabled_steps")
+    steps = {s["step"]: s for s in workflow["steps"]}
+    executors = {s["step"]: s["executor"] for s in spec["steps"]}
+    print(json.dumps([
+        [n, steps[n]["skill"], executors[n], sorted(steps[n]["produces"])] for n in enabled
+    ]))
+    PY
+      )
+      jq -se --arg variant "$variant" --argjson expected_steps "$expected_steps" '
+        select(length == 1) | .[0] | select(
+          type == "object" and
+          .schema_version == 1 and
+          .workflow_id == "swing-opportunity-daily" and
+          .variant == $variant and
+          .status == "completed" and
+          .network_policy == "offline-input-required" and
+          (.steps | type == "array" and all(.[];
+            type == "object" and
+            ((has("status") | not) or .status == "completed") and
+            .gate_policy == "continue"
+          ) and map([.step, .skill, .executor, .produced]) == $expected_steps) and
+          .artifact_ids == ([.steps[].produced[]] | sort)
+        ) | {variant, status, steps: (.steps | length)}
+      ' "$tmp/$variant.json"
+    done
+
+# Offline rehearsal only. No production state, broker credentials, or real tickets.
+[unix]
+e2e-offline:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [[ ! "${LIVE_EXECUTION_ENABLED-false}" =~ ^[Ff][Aa][Ll][Ss][Ee]$ ]]; then
+      echo "Refused offline rehearsal: LIVE_EXECUTION_ENABLED must be false or unset" >&2
+      exit 1
+    fi
+    export MAC_BROKER_PORTS=0 UV_OFFLINE=1 PYTHONDONTWRITEBYTECODE=1
+    root=$(cd "$(mktemp -d)" && pwd -P)
+    trap 'rm -rf "$root"' EXIT
+    # Fixtures override the data root. Always derive the two child paths from it.
+    unset TIER0_MANIFEST_DIR TIER0_PACK_DIR TIER0_MARKET_DATA_ROOT
+    unset DUCKDB_TEMP_DIRECTORY TIER0_OPTUNA_STORAGE TIER0_OPTUNA_STORAGE_URL
+    export TIER0_DATA_ROOT="$root" SOTA_DATA_ROOT="$root" TIER0_STATE_ROOT="$root/state"
+    export INSPECT_LOG_DIR="$root/inspect" MLFLOW_TRACKING_URI=http://127.0.0.1:9
+    mkdir -p "$root/manifests"
+    just skill-replay
+    just tv-e2e
+    just pine-ci
+    manifest="$root/manifests/adr0040_sim_e2e_manifest.json"
+    ledger="$root/manifests/adr0040_e2e_ledger.duckdb"
+    [[ "$(cd "$root/manifests" && pwd -P)" == "$root/manifests" ]] || {
+      echo "Invalid SIM output directory" >&2
+      exit 1
+    }
+    for file in "$manifest" "$ledger"; do
+      [[ ! -e "$file" && ! -L "$file" ]] || { echo "Preexisting SIM output: $file" >&2; exit 1; }
+    done
+    started=$(uv run --no-sync python -c 'from datetime import UTC, datetime; print(datetime.now(UTC).isoformat())')
+    just e2e-sim
+    uv run --no-sync python - "$started" "$manifest" "$ledger" <<'PY'
+    import sys
+    from datetime import UTC, datetime, timedelta
+    from pathlib import Path
+
+    finished = datetime.now(UTC)
+    for path in map(Path, sys.argv[2:]):
+        if path.resolve(strict=True) != path or not path.is_file() or not path.stat().st_size:
+            sys.exit(f"Invalid SIM output: {path}")
+
+    from scripts.run_adr0040_real_order_e2e import Adr0040RealOrderE2EManifestV1, _compute_risk_sha256
+
+    receipt = Adr0040RealOrderE2EManifestV1.model_validate_json(
+        Path(sys.argv[2]).read_bytes(), strict=True
+    )
+    started = datetime.fromisoformat(sys.argv[1])
+    generated = datetime.fromisoformat(receipt.generated_at_utc)
+    if generated.utcoffset() != timedelta(0) or not started <= generated <= finished:
+        sys.exit("SIM timestamp outside current UTC run")
+    if receipt.risk_kernel_sha256 != _compute_risk_sha256():
+        sys.exit("SIM risk kernel digest mismatch")
+    PY
+    jq -se --arg ledger "$ledger" '
+      length == 1 and (.[0] | type == "object" and
+        .schema_version == "tier0.adr0040-real-order-e2e-manifest.v1" and
+        .mode == "sim" and
+        .verdict == "PASS" and
+        .paper_only == true and
+        .live_execution_enabled == false and
+        .risk_kernel_sha256_ok == true and
+        .duckdb_ledger_path == $ledger and
+        .orders_placed_count == 0 and
+        .unprotected_shares_count == 0 and
+        .all_shares_protected == true and
+        .target_symbol_flat_after_cleanup == true and
+        (.errors | type == "array" and length == 0))
+    ' "$manifest"
+    just test tests/test_item736_paper_k2_record_only.py tests/test_item785_paper_farm_routing.py \
+      tests/test_paper_lane_strategy_assignment.py tests/test_execution_closed_loop_gates.py \
+      tests/test_tv_8pm_e2e_readiness.py::test_tv_console_sh_symbol_direct_confirm_and_omni_hud_clarity \
+      tests/test_live_automation.py::test_confirmed_tv_preset_paper_multi_situation_24x5_and_fail_closed \
+      tests/test_live_tiers.py::test_tv_confirm_paper_handoff_refuses_a_live_lane \
+      tests/test_adr0040_real_order_e2e.py::test_dagster_mcp_and_compounding_loop_stage4_telemetry_convergence \
+      tests/test_adr0040_real_order_e2e.py::test_sim_e2e_live_branch_fault_injected_lifecycle_and_receipt_determinism \
+      tests/test_adr0040_real_order_e2e.py::test_sim_e2e_live_fails_closed_on_postwall_bars_and_live_flags \
+      tests/test_e2e_1000rpm_ecosystem_resolution.py::test_tier3_f4_f6_persymbol_ingests_synthetic_live_tv_and_paper_duckdb
+    echo "OFFLINE_E2E_OK=1"
 
 # Run deterministic offline ADR-0040 pre-wall playback, auto-leverage & FaultInjectingAlpacaSim E2E proof
 e2e-sim *args:

@@ -34,6 +34,7 @@ from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
+from tests import movers_support
 
 from tier0_sota.live.ranking_contract import MTF_TIMEFRAME_SLOTS, RISK_KERNEL_SHA256
 from tier0_sota.live.terminal_feed_store import (
@@ -60,7 +61,7 @@ from tier0_sota.terminal.radar import build_radar_benchmark_fixture
 from tier0_sota.terminal.router import create_terminal_app
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_APPS_JSON_SHA256 = "d15d41a68b4f92ec7b96838d6638d0a2535ac7c9084258c92b99dff7fc3eddc9"
+EXPECTED_APPS_JSON_SHA256 = "fa05ce6149f5090a0699a90e0f1dddfdbfa91e1e5b0f7ff5790a156c698f490e"
 
 
 def _load_mcp_module() -> Any:
@@ -559,6 +560,10 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
     """OpenAPI exposes 0 write methods and exact 39 GET paths (34 original + 5 terminal data)."""
     write_methods = {"post", "put", "patch", "delete"}
 
+    expected_629b_posts = {
+        ("POST", "/tier0/629b-paper-order/preview"),
+        ("POST", "/tier0/629b-paper-order/submit"),
+    }
     for label, app_obj in [
         ("standalone_terminal_data", create_terminal_app()),
         ("openbb_with_terminal_data", openbb_main.app),
@@ -572,8 +577,14 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
                 methods_seen.add(m_low)
                 if m_low in write_methods:
                     found_writes.append((method.upper(), path))
-        assert found_writes == [], f"{label} exposed HTTP write methods: {found_writes}"
-        assert sorted(methods_seen) == ["get"]
+        if label == "standalone_terminal_data":
+            assert found_writes == [], f"{label} exposed HTTP write methods: {found_writes}"
+            assert sorted(methods_seen) == ["get"]
+        else:
+            assert set(found_writes) == expected_629b_posts, (
+                f"{label} unexpected HTTP write methods: {found_writes}"
+            )
+            assert sorted(methods_seen) == ["get", "post"]
 
     # Verify exact HTTP OpenAPI surface: 34 original OpenBB GET routes + 5 terminal data GETs = 39
     openbb_paths = openbb_main.app.openapi().get("paths", {})
@@ -621,10 +632,20 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
         "/api/terminal/overlays/{symbol}",
         "/api/terminal/radar",
     }
+    expected_wave2_gets = {
+        "/tier0/finos-live-after-alert-rank",
+        "/tier0/629b-paper-order/staged",
+    }
+    expected_wave21_gets = {
+        "/tier0/finos-all-market-5pillar",
+    }
     assert len(expected_original_34) == 34
     assert len(expected_terminal_5) == 5
-    assert get_paths == expected_original_34 | expected_terminal_5
-    assert len(openbb_paths) == 39
+    assert (
+        get_paths
+        == expected_original_34 | expected_wave2_gets | expected_wave21_gets | expected_terminal_5
+    )
+    assert len(openbb_paths) == 44
     assert "/terminal" not in openbb_paths
     assert "/terminal/static/{asset_path}" not in openbb_paths
 
@@ -634,9 +655,9 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
 
     widgets = client.get("/widgets.json").json()
     apps = client.get("/apps.json").json()
-    assert len(widgets) == 29
+    assert len(widgets) == 32
     assert len(apps) == 1
-    assert len(apps[0]["tabs"]) == 5
+    assert len(apps[0]["tabs"]) == 6
     apps_sha = hashlib.sha256(
         (REPO_ROOT / "src" / "tier0_sota" / "openbb_backend" / "apps.json").read_bytes()
     ).hexdigest()
@@ -1439,6 +1460,7 @@ def test_sentinel_638_f3_ws_finos_live_movers_heartbeat_and_authoritative_replac
 ) -> None:
     """Sentinel 638 F3: Unrelated execution-status heartbeat keeps 100->110; authoritative scan
     retires/replaces retained quote."""
+    movers_support.isolate(monkeypatch, tmp_path)
     manifest_dir = tmp_path / "manifests"
     live_dir = tmp_path / "live_manifests"
     manifest_dir.mkdir(parents=True)
@@ -1458,12 +1480,7 @@ def test_sentinel_638_f3_ws_finos_live_movers_heartbeat_and_authoritative_replac
     def _write_movers(rows: list[dict[str, Any]], *, ts: str) -> None:
         _atomic_write_json_638(
             manifest_dir / "live_whole_market_movers_manifest.json",
-            {
-                "generated_at_utc": ts,
-                "session": "RTH",
-                "feed_sources": ["alpaca_sip"],
-                "full_market_top_movers": rows,
-            },
+            movers_support.scanner(rows, ts),
         )
 
     def _write_ranking(rows: list[dict[str, Any]], *, ts: str, scan_id: str) -> None:
@@ -1480,22 +1497,7 @@ def test_sentinel_638_f3_ws_finos_live_movers_heartbeat_and_authoritative_replac
     def _write_feed(rows: list[dict[str, Any]], *, ts: str) -> None:
         _atomic_write_json_638(
             manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME,
-            {
-                "as_of_utc": ts,
-                "subscribed_symbols": [r["symbol"] for r in rows],
-                "feed_last_event_utc": {"sip": ts},
-                "symbols": {
-                    r["symbol"]: {
-                        "symbol": r["symbol"],
-                        "subscribed": True,
-                        "feed": "sip",
-                        "last_trade_utc": ts,
-                        "last_quote_utc": ts,
-                        "last_bar_utc": ts,
-                    }
-                    for r in rows
-                },
-            },
+            movers_support.terminal([r["symbol"] for r in rows], ts),
         )
 
     nvda_100 = {
@@ -1759,40 +1761,40 @@ def test_r3_f3_ws_finos_live_movers_preserves_new_gen_valkey_quote_across_watche
     manifest_dir = tmp_path / "manifests"
     manifest_dir.mkdir(parents=True, exist_ok=True)
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
-    base_dt = datetime.now(UTC).replace(microsecond=0)
+    movers_support.isolate(monkeypatch, tmp_path)
+    base_dt = datetime.now(UTC) - timedelta(seconds=1)
 
-    def _write_scan(*, scan_id: str, nvda_price: float, amd_price: float, offset_sec: int) -> str:
-        ts_iso = (base_dt + timedelta(seconds=offset_sec)).isoformat()
-        doc = {
-            "scan_id": scan_id,
-            "generated_at_utc": ts_iso,
-            "as_of_utc": ts_iso,
-            "feed_sources": ["ALPACA_IEX"],
-            "full_market_top_movers": [
-                {
-                    "symbol": "NVDA",
-                    "exchange": "NASDAQ",
-                    "last_price": nvda_price,
-                    "prior_close": 95.0,
-                    "session_move_pct": 5.0,
-                    "session": "RTH",
-                    "stage": "IGNITION",
-                },
-                {
-                    "symbol": "AMD",
-                    "exchange": "NASDAQ",
-                    "last_price": amd_price,
-                    "prior_close": 190.0,
-                    "session_move_pct": 5.0,
-                    "session": "RTH",
-                    "stage": "IGNITION",
-                },
-            ],
-        }
+    def _write_scan(*, scan_id: str, nvda_price: float, amd_price: float, offset_ms: int) -> str:
+        ts_iso = (base_dt + timedelta(milliseconds=offset_ms)).isoformat()
+        rows = [
+            {
+                "symbol": "NVDA",
+                "exchange": "NASDAQ",
+                "last_price": nvda_price,
+                "prior_close": 95.0,
+                "session_move_pct": 5.0,
+                "session": "RTH",
+                "stage": "IGNITION",
+            },
+            {
+                "symbol": "AMD",
+                "exchange": "NASDAQ",
+                "last_price": amd_price,
+                "prior_close": 190.0,
+                "session_move_pct": 5.0,
+                "session": "RTH",
+                "stage": "IGNITION",
+            },
+        ]
+        doc = movers_support.scanner(rows, ts_iso) | {"scan_id": scan_id}
+        _atomic_write_json_638(
+            manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME,
+            movers_support.terminal(["NVDA", "AMD"], ts_iso),
+        )
         movers_path.write_text(_json.dumps(doc, indent=2), encoding="utf-8")
         return build_terminal_generation_manifest(manifest_dir=manifest_dir).generation_hash
 
-    gen1 = _write_scan(scan_id="scan-001", nvda_price=100.0, amd_price=200.0, offset_sec=0)
+    gen1 = _write_scan(scan_id="scan-001", nvda_price=100.0, amd_price=200.0, offset_ms=0)
 
     # Local RESP2 mock server so _valkey_subscribe_loop runs unmodified over 127.0.0.1.
     server_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -1844,10 +1846,10 @@ def test_r3_f3_ws_finos_live_movers_preserves_new_gen_valkey_quote_across_watche
     watcher_gate.set()
     orig_build_rows = backend_main._build_live_movers_stream_rows
 
-    def _gated_build_rows(*, source: str, channel: str, limit: int = 60) -> list[dict[str, object]]:
+    def _gated_build_rows(*, source: str, channel: str) -> list[dict[str, object]]:
         if source == "manifest_mtime_delta":
             watcher_gate.wait(timeout=5.0)
-        return orig_build_rows(source=source, channel=channel, limit=limit)
+        return orig_build_rows(source=source, channel=channel)
 
     monkeypatch.setattr(backend_main, "MANIFEST_DIR", manifest_dir)
     monkeypatch.setattr(backend_main, "LIVE_MANIFEST_DIR", manifest_dir)
@@ -1871,7 +1873,7 @@ def test_r3_f3_ws_finos_live_movers_preserves_new_gen_valkey_quote_across_watche
 
             # Hold watcher poll so Scan 2 (105) + Valkey quote (110) arrive BEFORE watcher polls.
             watcher_gate.clear()
-            gen2 = _write_scan(scan_id="scan-002", nvda_price=105.0, amd_price=205.0, offset_sec=5)
+            gen2 = _write_scan(scan_id="scan-002", nvda_price=105.0, amd_price=205.0, offset_ms=5)
             assert gen2 != gen1
 
             _publish_valkey(
@@ -1900,7 +1902,7 @@ def test_r3_f3_ws_finos_live_movers_preserves_new_gen_valkey_quote_across_watche
                 assert watcher_by_sym["NVDA"]["last_price"] == 110.0
 
             # Newer authoritative Scan 3 must supersede the Valkey 110 quote.
-            gen3 = _write_scan(scan_id="scan-003", nvda_price=115.0, amd_price=205.0, offset_sec=10)
+            gen3 = _write_scan(scan_id="scan-003", nvda_price=115.0, amd_price=205.0, offset_ms=10)
             assert gen3 != gen2
             scan3_frame = ws.receive_json()
             assert scan3_frame["op"] == "upsert"
@@ -2037,12 +2039,7 @@ def _seed_r4_f3_movers_fixture(
     rows = [nvda_row, aapl_row]
     _atomic_write_json_638(
         manifest_dir / "live_whole_market_movers_manifest.json",
-        {
-            "generated_at_utc": ts,
-            "session": "RTH",
-            "feed_sources": ["alpaca_sip"],
-            "full_market_top_movers": rows,
-        },
+        movers_support.scanner(rows, ts),
     )
     _atomic_write_json_638(
         manifest_dir / "grand_market_ranking_manifest.json",
@@ -2055,22 +2052,7 @@ def _seed_r4_f3_movers_fixture(
     )
     _atomic_write_json_638(
         manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME,
-        {
-            "as_of_utc": ts,
-            "subscribed_symbols": ["NVDA", "AAPL"],
-            "feed_last_event_utc": {"sip": ts},
-            "symbols": {
-                sym: {
-                    "symbol": sym,
-                    "subscribed": True,
-                    "feed": "sip",
-                    "last_trade_utc": ts,
-                    "last_quote_utc": ts,
-                    "last_bar_utc": ts,
-                }
-                for sym in ("NVDA", "AAPL")
-            },
-        },
+        movers_support.terminal(["NVDA", "AAPL"], ts),
     )
     _atomic_write_json_638(
         manifest_dir / "paper_farm_execution_status.json",
@@ -2085,6 +2067,7 @@ def test_r4_f3_ws_finos_live_movers_consecutive_distinct_symbols_persist_across_
     """R4 F3: Two consecutive distinct symbol partial quotes persist with zero rollback across
     the following idle watcher poll while authoritative files stay unchanged, and subsequent
     quotes continue delivering."""
+    movers_support.isolate(monkeypatch, tmp_path)
     manifest_dir = tmp_path / "manifests"
     live_dir = tmp_path / "live_manifests"
     manifest_dir.mkdir(parents=True)
@@ -2176,13 +2159,12 @@ def test_r4_f3_ws_finos_live_movers_movers_only_replacement_converges_both_order
             *,
             source: str = "rest_snapshot",
             channel: str = "tier0:live:movers",
-            limit: int = 60,
             _gate: threading.Event = watcher_gate,
             _orig: Any = orig_build_rows,
         ) -> list[dict[str, Any]]:
             if source == "manifest_mtime_delta":
                 _gate.wait(timeout=5.0)
-            return _orig(source=source, channel=channel, limit=limit)
+            return _orig(source=source, channel=channel)
 
         t0 = (datetime.now(UTC) - timedelta(seconds=0.3)).isoformat()
         t1 = (datetime.now(UTC) - timedelta(seconds=0.1)).isoformat()
@@ -2190,6 +2172,7 @@ def test_r4_f3_ws_finos_live_movers_movers_only_replacement_converges_both_order
         gen_before = build_terminal_generation_manifest(manifest_dir=manifest_dir).generation_hash
 
         with monkeypatch.context() as mp:
+            movers_support.isolate(mp, run_root)
             mp.setattr(openbb_main, "MANIFEST_DIR", manifest_dir)
             mp.setattr(openbb_main, "LIVE_MANIFEST_DIR", live_dir)
             mp.setattr(openbb_main, "VALKEY_HOST", "127.0.0.1")
@@ -2230,12 +2213,7 @@ def test_r4_f3_ws_finos_live_movers_movers_only_replacement_converges_both_order
                     aapl_205 = {**aapl_200, "last_price": 205.0, "session_move_pct": 5.13}
                     _atomic_write_json_638(
                         manifest_dir / "live_whole_market_movers_manifest.json",
-                        {
-                            "generated_at_utc": t1,
-                            "session": "RTH",
-                            "feed_sources": ["alpaca_sip"],
-                            "full_market_top_movers": [nvda_105, aapl_205],
-                        },
+                        movers_support.scanner([nvda_105, aapl_205], t1),
                     )
                     gen_after = build_terminal_generation_manifest(
                         manifest_dir=manifest_dir
@@ -2316,12 +2294,7 @@ def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_cont
     ) -> None:
         _atomic_write_json_638(
             manifest_dir / "live_whole_market_movers_manifest.json",
-            {
-                "generated_at_utc": ts,
-                "session": "RTH",
-                "feed_sources": ["alpaca_sip"],
-                "full_market_top_movers": rows,
-            },
+            movers_support.scanner(rows, ts),
         )
         _atomic_write_json_638(
             manifest_dir / "grand_market_ranking_manifest.json",
@@ -2334,22 +2307,7 @@ def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_cont
         )
         _atomic_write_json_638(
             manifest_dir / TERMINAL_FEED_MANIFEST_FILENAME,
-            {
-                "as_of_utc": ts,
-                "subscribed_symbols": [r["symbol"] for r in rows],
-                "feed_last_event_utc": {"sip": ts},
-                "symbols": {
-                    r["symbol"]: {
-                        "symbol": r["symbol"],
-                        "subscribed": True,
-                        "feed": "sip",
-                        "last_trade_utc": ts,
-                        "last_quote_utc": ts,
-                        "last_bar_utc": ts,
-                    }
-                    for r in rows
-                },
-            },
+            movers_support.terminal([r["symbol"] for r in rows], ts),
         )
 
     modes = ("delayed_torn_read", "delayed_pre_lock", "matched_control_watcher_first")
@@ -2405,7 +2363,6 @@ def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_cont
             *,
             source: str = "rest_snapshot",
             channel: str = "tier0:live:movers",
-            limit: int = 60,
             _mode: str = mode,
             _orig: Any = orig_build_rows,
             _held: threading.Event = watcher_held,
@@ -2415,7 +2372,7 @@ def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_cont
             _reads: list[int] = delta_reads,
             _cond: threading.Condition = read_cond,
         ) -> list[dict[str, Any]]:
-            rows = _orig(source=source, channel=channel, limit=limit)
+            rows = _orig(source=source, channel=channel)
             if source == "manifest_mtime_delta":
                 if _mode == "delayed_torn_read" and not _once.is_set():
                     assert [r["symbol"] for r in rows] == ["NVDA"]
@@ -2479,6 +2436,7 @@ def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_cont
                     _cond.wait(timeout=remaining)
 
         with monkeypatch.context() as mp:
+            movers_support.isolate(mp, run_root)
             mp.setattr(openbb_main, "MANIFEST_DIR", manifest_dir)
             mp.setattr(openbb_main, "LIVE_MANIFEST_DIR", live_dir)
             mp.setattr(openbb_main, "VALKEY_HOST", "127.0.0.1")
@@ -2607,3 +2565,385 @@ def test_r5_f3_ws_finos_live_movers_delayed_watcher_stale_snapshot_race_and_cont
             finally:
                 release_watcher.set()
                 broker.close()
+
+
+def test_live_momentum_alerts_prefers_item701_ports_and_respects_loopback_env_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`/tier0/live-momentum-alerts` defaults to Item-701 :19093/:19090 with loopback env guard."""
+    monkeypatch.delenv("TIER0_ALERTMANAGER_URL", raising=False)
+    monkeypatch.delenv("TIER0_PROMETHEUS_URL", raising=False)
+
+    seen_urls: list[str] = []
+    am_payload = [
+        {
+            "labels": {
+                "alertname": "Tier0CatalystPreBinaryCap",
+                "symbol": "VIP",
+                "category": "catalyst",
+                "severity": "warning",
+            },
+            "annotations": {"summary": "Pre-binary cap active"},
+            "status": {"state": "active"},
+            "startsAt": "2026-12-14T17:00:00Z",
+        }
+    ]
+    prom_payload = {
+        "status": "success",
+        "data": {
+            "groups": [
+                {
+                    "rules": [
+                        {
+                            "name": "Tier0MomentumRule",
+                            "state": "firing",
+                            "health": "ok",
+                            "labels": {"category": "momentum", "severity": "info"},
+                            "annotations": {"summary": "Momentum rule firing"},
+                            "alerts": [
+                                {
+                                    "state": "firing",
+                                    "labels": {"symbol": "NVDA"},
+                                    "annotations": {"summary": "NVDA firing"},
+                                    "activeAt": "2026-12-14T17:05:00Z",
+                                }
+                            ],
+                        }
+                    ]
+                }
+            ]
+        },
+    }
+
+    def _fake_item701(url: str, default: Any, timeout: float = 1.5) -> Any:
+        seen_urls.append(url)
+        if url == "http://127.0.0.1:19093/api/v2/alerts":
+            return am_payload
+        if url == "http://127.0.0.1:19090/api/v1/rules":
+            return prom_payload
+        return default
+
+    # Widget name names both Item 701 (:19093/:19090) and legacy (:9093/:9090) ports.
+    w_name = openbb_main.WIDGETS["tier0_live_momentum_alerts"]["name"]
+    assert ":19093" in w_name and ":19090" in w_name and ":9093" in w_name and ":9090" in w_name
+
+    # Exercise the REAL HTTP fetch chain via isolated synthetic loopback servers.
+    import http.server
+    import socket
+    import threading
+
+    def _start_stub(responses: dict[str, tuple[int, str, dict[str, str]]]):
+        hits: list[str] = []
+
+        class _H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                hits.append(self.path)
+                code, body, hdrs = responses.get(self.path, (404, "not found", {}))
+                self.send_response(code)
+                for k, v in hdrs.items():
+                    self.send_header(k, v)
+                self.end_headers()
+                self.wfile.write(body.encode("utf-8"))
+
+            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                return
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        return srv, srv.server_address[1], hits
+
+    def _closed_port() -> int:
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            s.bind(("127.0.0.1", 0))
+            return int(s.getsockname()[1])
+
+    am_srv, am_port, am_hits = _start_stub({"/api/v2/alerts": (200, json.dumps(am_payload), {})})
+    prom_srv, prom_port, prom_hits = _start_stub(
+        {"/api/v1/rules": (200, json.dumps(prom_payload), {})}
+    )
+    leg_am_srv, leg_am_port, leg_am_hits = _start_stub(
+        {"/api/v2/alerts": (200, json.dumps(am_payload), {})}
+    )
+    leg_prom_srv, leg_prom_port, leg_prom_hits = _start_stub(
+        {"/api/v1/rules": (200, json.dumps(prom_payload), {})}
+    )
+    bad_http_srv, bad_http_port, _ = _start_stub(
+        {"/api/v2/alerts": (500, "internal error", {}), "/api/v1/rules": (502, "bad gw", {})}
+    )
+    bad_json_srv, bad_json_port, _ = _start_stub(
+        {"/api/v2/alerts": (200, "{not-json", {}), "/api/v1/rules": (200, '["wrong-type"]', {})}
+    )
+    empty_srv, empty_port, _ = _start_stub(
+        {
+            "/api/v2/alerts": (200, "[]", {}),
+            "/api/v1/rules": (200, '{"status":"success","data":{"groups":[]}}', {}),
+        }
+    )
+    prom_err_srv, prom_err_port, _ = _start_stub(
+        {
+            "/api/v2/alerts": (200, "[]", {}),
+            "/api/v1/rules": (200, '{"status":"error","error":"storage_corrupt"}', {}),
+        }
+    )
+    prom_empty_obj_srv, prom_empty_obj_port, _ = _start_stub(
+        {"/api/v2/alerts": (200, "[]", {}), "/api/v1/rules": (200, "{}", {})}
+    )
+    prom_bad_data_srv, prom_bad_data_port, _ = _start_stub(
+        {
+            "/api/v2/alerts": (200, "[]", {}),
+            "/api/v1/rules": (200, '{"status":"success","data":[1]}', {}),
+        }
+    )
+    trunc_srv_hits: list[str] = []
+
+    class _TruncHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            trunc_srv_hits.append(self.path)
+            self.send_response(200)
+            self.send_header("Content-Length", "500")
+            self.end_headers()
+            self.wfile.write(b'{"partial": true')
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    trunc_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _TruncHandler)
+    trunc_port = trunc_srv.server_address[1]
+    threading.Thread(target=trunc_srv.serve_forever, daemon=True).start()
+
+    stall_release = threading.Event()
+
+    class _StallBeforeHeadersHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            stall_release.wait(timeout=3.0)
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    stall_srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _StallBeforeHeadersHandler)
+    stall_port = stall_srv.server_address[1]
+    threading.Thread(target=stall_srv.serve_forever, daemon=True).start()
+    dead_port = _closed_port()
+
+    try:
+        # 1. Fresh populated primary serves without touching legacy fallback.
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{am_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{prom_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        rows = openbb_main.live_momentum_alerts()
+        assert len(rows) == 2
+        assert rows[0]["source"] == f"alertmanager:{am_port}"
+        assert rows[1]["source"] == f"prometheus:{prom_port}"
+        assert leg_am_hits == [] and leg_prom_hits == []
+
+        # 2. Valid empty primary returns [] cleanly (distinct from error rows).
+        monkeypatch.setattr(
+            openbb_main, "_DEFAULT_ALERTMANAGER_URLS", (f"http://127.0.0.1:{empty_port}",)
+        )
+        monkeypatch.setattr(
+            openbb_main, "_DEFAULT_PROMETHEUS_URLS", (f"http://127.0.0.1:{empty_port}",)
+        )
+        assert openbb_main.live_momentum_alerts() == []
+
+        # 3. Transport refusal on primary falls back to legacy port cleanly.
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{dead_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{dead_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        legacy_rows = openbb_main.live_momentum_alerts()
+        assert len(legacy_rows) == 2
+        assert legacy_rows[0]["source"] == f"alertmanager:{leg_am_port}"
+        assert legacy_rows[1]["source"] == f"prometheus:{leg_prom_port}"
+        assert len(leg_am_hits) == 1 and len(leg_prom_hits) == 1
+
+        # 4. Primary HTTP error NEVER falls back to stale legacy and emits SOURCE_HTTP_ERROR.
+        leg_am_hits.clear()
+        leg_prom_hits.clear()
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{bad_http_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{bad_http_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        err_rows = openbb_main.live_momentum_alerts()
+        assert leg_am_hits == [] and leg_prom_hits == []
+        assert {r["state"] for r in err_rows} == {"SOURCE_HTTP_ERROR"}
+
+        # 5. Primary malformed JSON / wrong type NEVER falls back and emits SOURCE_INVALID_JSON.
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{bad_json_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{bad_json_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        json_err_rows = openbb_main.live_momentum_alerts()
+        assert leg_am_hits == [] and leg_prom_hits == []
+        assert {r["state"] for r in json_err_rows} == {"SOURCE_INVALID_JSON"}
+
+        # 5b. Primary truncated body (IncompleteRead) never falls back (SOURCE_RESPONSE_READ_ERROR).
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{trunc_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{trunc_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        trunc_rows = openbb_main.live_momentum_alerts()
+        assert leg_am_hits == [] and leg_prom_hits == []
+        assert {r["state"] for r in trunc_rows} == {"SOURCE_RESPONSE_READ_ERROR"}
+
+        # 5b2. Primary that accepts TCP but stalls before HTTP headers NEVER falls back to legacy.
+        orig_fetch_checked = openbb_main._fetch_loopback_json_checked
+        monkeypatch.setattr(
+            openbb_main,
+            "_fetch_loopback_json_checked",
+            lambda u, *, expected_type=None, timeout=1.5: orig_fetch_checked(
+                u, expected_type=expected_type, timeout=0.15
+            ),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_ALERTMANAGER_URLS",
+            (f"http://127.0.0.1:{stall_port}", f"http://127.0.0.1:{leg_am_port}"),
+        )
+        monkeypatch.setattr(
+            openbb_main,
+            "_DEFAULT_PROMETHEUS_URLS",
+            (f"http://127.0.0.1:{stall_port}", f"http://127.0.0.1:{leg_prom_port}"),
+        )
+        stall_rows = openbb_main.live_momentum_alerts()
+        assert leg_am_hits == [] and leg_prom_hits == []
+        assert {r["state"] for r in stall_rows} == {"SOURCE_RESPONSE_READ_ERROR"}
+        monkeypatch.setattr(openbb_main, "_fetch_loopback_json_checked", orig_fetch_checked)
+
+        # 5c. Prometheus error/empty/malformed-data envelopes never masquerade as healthy empty [].
+        monkeypatch.setattr(
+            openbb_main, "_DEFAULT_ALERTMANAGER_URLS", (f"http://127.0.0.1:{empty_port}",)
+        )
+        for srv_port, expected_state in (
+            (prom_err_port, "SOURCE_API_ERROR"),
+            (prom_empty_obj_port, "SOURCE_API_ERROR"),
+            (prom_bad_data_port, "SOURCE_INVALID_JSON"),
+        ):
+            monkeypatch.setattr(
+                openbb_main, "_DEFAULT_PROMETHEUS_URLS", (f"http://127.0.0.1:{srv_port}",)
+            )
+            bad_prom_rows = openbb_main.live_momentum_alerts()
+            assert len(bad_prom_rows) == 1
+            assert bad_prom_rows[0]["state"] == expected_state
+
+        # 6. Both sources unavailable never masquerade as healthy empty [].
+        monkeypatch.setattr(
+            openbb_main, "_DEFAULT_ALERTMANAGER_URLS", (f"http://127.0.0.1:{dead_port}",)
+        )
+        monkeypatch.setattr(
+            openbb_main, "_DEFAULT_PROMETHEUS_URLS", (f"http://127.0.0.1:{dead_port}",)
+        )
+        unavail_rows = openbb_main.live_momentum_alerts()
+        assert len(unavail_rows) == 2
+        assert {r["state"] for r in unavail_rows} == {"SOURCE_TRANSPORT_ERROR"}
+
+        # 7. Explicit loopback env overrides take precedence without probing defaults.
+        monkeypatch.setenv("TIER0_ALERTMANAGER_URL", f"http://127.0.0.1:{am_port}/")
+        monkeypatch.setenv("TIER0_PROMETHEUS_URL", f"http://localhost:{prom_port}/")
+        custom_rows = openbb_main.live_momentum_alerts()
+        assert len(custom_rows) == 2
+        assert custom_rows[0]["source"] == f"alertmanager:{am_port}"
+        assert custom_rows[1]["source"] == f"prometheus:{prom_port}"
+
+        # 8. Fail-closed SSRF guard: bad env overrides do 0 calls and surface SOURCE_DISALLOWED_URL.
+        for bad_am, bad_prom in (
+            ("https://evil.invalid:19093", "http://169.254.169.254:19090"),
+            ("http://user:pass@127.0.0.1:19093", "http://admin:secret@127.0.0.1:19090"),
+            ("http://[::1", "http://127.0.0.1:badport"),
+        ):
+            monkeypatch.setenv("TIER0_ALERTMANAGER_URL", bad_am)
+            monkeypatch.setenv("TIER0_PROMETHEUS_URL", bad_prom)
+            dis_rows = openbb_main.live_momentum_alerts()
+            assert len(dis_rows) == 2
+            assert {r["state"] for r in dis_rows} == {"SOURCE_DISALLOWED_URL"}
+    finally:
+        stall_release.set()
+        for srv in (
+            am_srv,
+            prom_srv,
+            leg_am_srv,
+            leg_prom_srv,
+            bad_http_srv,
+            bad_json_srv,
+            empty_srv,
+            prom_err_srv,
+            prom_empty_obj_srv,
+            prom_bad_data_srv,
+            trunc_srv,
+            stall_srv,
+        ):
+            srv.shutdown()
+            srv.server_close()
+
+
+def test_live_momentum_alerts_refuses_loopback_redirects_fail_closed() -> None:
+    """Real `_fetch_loopback_json` refuses HTTP 302 redirects to external hosts fail-closed."""
+    import http.server
+    import threading
+
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(302)
+            self.send_header("Location", "https://evil.invalid/steal")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return
+
+    fallback = "http://127.0.0.1:19090/alerts"
+    for bad_gen in (
+        "http://user:pass@127.0.0.1:19090/graph?g0.expr=up",
+        "http://127.0.0.1:19090/graph?g0.expr=up&access_token=secret123",
+        "http://127.0.0.1:19090/graph?api_key=secret123",
+        "http://127.0.0.1:19090/graph?password=secret123",
+    ):
+        assert openbb_main._sanitize_loopback_alert_url(bad_gen, fallback) == fallback
+    assert (
+        openbb_main._sanitize_loopback_alert_url(
+            "http://127.0.0.1:19090/graph?g0.expr=up&g0.tab=1", fallback
+        )
+        == "http://127.0.0.1:19090/graph?g0.expr=up&g0.tab=1"
+    )
+
+    server = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.handle_request, daemon=True)
+    thread.start()
+    try:
+        sentinel = object()
+        res = openbb_main._fetch_loopback_json(f"http://127.0.0.1:{port}/api/v1/rules", sentinel)
+        assert res is sentinel
+    finally:
+        thread.join(timeout=2)
+        server.server_close()

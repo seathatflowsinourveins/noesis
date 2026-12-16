@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 47,
+    "total_adrs": 50,
     "counts_by_status": {
-      "accepted": 43,
+      "accepted": 46,
       "superseded": 4
     },
     "supersession_edges": [
@@ -223,9 +223,9 @@
         "ADR-0033",
         "ADR-0034",
         "ADR-0041",
+        "ADR-0046",
         "ADR-0048",
-        "ADR-0049",
-        "ADR-0050"
+        "ADR-0049"
       ],
       "L1": [
         "ADR-0001",
@@ -240,8 +240,10 @@
         "ADR-0042",
         "ADR-0043",
         "ADR-0044",
+        "ADR-0046",
         "ADR-0048",
-        "ADR-0050"
+        "ADR-0052",
+        "ADR-0053"
       ],
       "L10": [
         "ADR-0001",
@@ -261,7 +263,9 @@
         "ADR-0044",
         "ADR-0045",
         "ADR-0049",
-        "ADR-0050"
+        "ADR-0050",
+        "ADR-0052",
+        "ADR-0053"
       ],
       "L11": [
         "ADR-0001",
@@ -333,8 +337,8 @@
         "ADR-0039",
         "ADR-0040",
         "ADR-0042",
-        "ADR-0048",
-        "ADR-0050"
+        "ADR-0046",
+        "ADR-0048"
       ],
       "L4": [
         "ADR-0001",
@@ -359,10 +363,12 @@
         "ADR-0043",
         "ADR-0044",
         "ADR-0045",
+        "ADR-0046",
         "ADR-0047",
         "ADR-0048",
         "ADR-0049",
-        "ADR-0050"
+        "ADR-0052",
+        "ADR-0053"
       ],
       "L5": [
         "ADR-0001",
@@ -387,7 +393,8 @@
         "ADR-0044",
         "ADR-0045",
         "ADR-0048",
-        "ADR-0050"
+        "ADR-0050",
+        "ADR-0053"
       ],
       "L6": [
         "ADR-0001",
@@ -409,7 +416,7 @@
         "ADR-0043",
         "ADR-0048",
         "ADR-0049",
-        "ADR-0050"
+        "ADR-0053"
       ],
       "L7": [
         "ADR-0001",
@@ -428,9 +435,9 @@
         "ADR-0033",
         "ADR-0043",
         "ADR-0044",
+        "ADR-0046",
         "ADR-0048",
-        "ADR-0049",
-        "ADR-0050"
+        "ADR-0049"
       ],
       "L8": [
         "ADR-0001",
@@ -464,9 +471,9 @@
         "ADR-0050"
       ]
     },
-    "fitness_bound_accepted_ratio": "43/43",
+    "fitness_bound_accepted_ratio": "46/46",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "cf865a120736c0729d600c6f36682aade8d1563b384cb23167f0c1482523167d"
+    "corpus_sha256": "c4eb04f9810e83e47b2e1865458fa64ecfda1c5b83e9cd332d52ae9bfa816273"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -476,7 +483,7 @@
     "cross_layer_duplicate_winners": [],
     "zero_pre_commit_overlap": true,
     "spdx_firewall_count": 7,
-    "src_files_mapped_ratio": "54/54",
+    "src_files_mapped_ratio": "61/61",
     "zero_paper_winners_audit": {
       "ok": true,
       "checked_default_packages": 58,
@@ -543,6 +550,7 @@
       "winners": [
         "polars",
         "duckdb",
+        "duckdb/ducklake",
         "pandera",
         "pydantic",
         "exchange_calendars",
@@ -551,9 +559,7 @@
         "fredapi",
         "sqlglot"
       ],
-      "watches": [
-        "duckdb/ducklake"
-      ],
+      "watches": [],
       "rejected_overlaps": [
         "pandas-datareader",
         "yfinance",
@@ -771,10 +777,13 @@
         "docs/adr/ADR-0043.md",
         "docs/adr/ADR-0044.md",
         "docs/adr/ADR-0045.md",
+        "docs/adr/ADR-0046.md",
         "docs/adr/ADR-0047.md",
         "docs/adr/ADR-0048.md",
         "docs/adr/ADR-0049.md",
-        "docs/adr/ADR-0050.md"
+        "docs/adr/ADR-0050.md",
+        "docs/adr/ADR-0052.md",
+        "docs/adr/ADR-0053.md"
       ]
     },
     "L7": {
@@ -787,6 +796,7 @@
         "hypothesis",
         "pytest",
         "pytest-xdist",
+        "pytest-split",
         "reviewdog",
         "prek",
         "z3-solver",
@@ -907,6 +917,7 @@
         "src/tier0_sota/catalyst_research.py",
         "AGENTS.md",
         "CLAUDE.md",
+        "REVIEW.md",
         "LLM_HARNESS_MANIFEST.json",
         "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
         "orca.yaml",
@@ -1079,6 +1090,7 @@
     ".github/dependabot.yml",
     ".github/pull_request_template.md",
     ".github/rulesets/protect-main.json",
+    ".github/test-durations-delta.xml",
     ".github/trivy-license-fs.yaml",
     ".github/trivy-license-rootfs.yaml",
     ".github/workflows/_pytest-shard.yml",
@@ -1119,6 +1131,7 @@
     "LLM_HARNESS_MANIFEST.json",
     "PHILOSOPHY_COMPOUNDING_MANIFEST.json",
     "README.md",
+    "REVIEW.md",
     "SECURITY.md",
     "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
     "UPSTREAM_SKILLS_LOCK.json",
@@ -1176,6 +1189,8 @@
     "docker/systemd/tier0-sota-promptfoo-regression.timer",
     "docker/systemd/tier0-sota-pydantic-dbos-edgar.service",
     "docker/systemd/tier0-sota-pydantic-dbos-edgar.timer",
+    "docker/systemd/tier0-tv-publisher.service",
+    "docker/systemd/tier0-tv-publisher.timer",
     "docker/systemd/tier0-workstation-sota-guard.service",
     "docker/systemd/tier0-workstation-sota-guard.timer",
     "docker/systemd/tier0-wsl-cache-reclaim.service",
@@ -1185,6 +1200,7 @@
     "docker/workspace.yaml",
     "docker/xerj.toml",
     "docs/AGENT_HARNESS_RUNBOOK.md",
+    "docs/API_BANK_RUNBOOK.md",
     "docs/ARCHITECTURE_LAYER_MANIFEST.md",
     "docs/CLEAN_ECOSYSTEM_MANIFEST.md",
     "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md",
@@ -1235,10 +1251,13 @@
     "docs/adr/ADR-0043.md",
     "docs/adr/ADR-0044.md",
     "docs/adr/ADR-0045.md",
+    "docs/adr/ADR-0046.md",
     "docs/adr/ADR-0047.md",
     "docs/adr/ADR-0048.md",
     "docs/adr/ADR-0049.md",
     "docs/adr/ADR-0050.md",
+    "docs/adr/ADR-0052.md",
+    "docs/adr/ADR-0053.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/evidence/prewall-early-entry/data_wall_receipt.json",
@@ -1277,6 +1296,8 @@
     "evals/promptfoo_live/grade_live_harness.cjs",
     "evals/promptfoo_live/offline_provider.cjs",
     "evals/promptfoo_live/promptfooconfig.live.anthropic.yaml",
+    "evals/promptfoo_live/promptfooconfig.live.flash38.yaml",
+    "evals/promptfoo_live/promptfooconfig.live.neon.yaml",
     "evals/promptfoo_live/promptfooconfig.live.yaml",
     "evals/promptfoo_live/promptfooconfig.offline.yaml",
     "evals/symbolic_risk_crosshair.py",
@@ -1424,9 +1445,12 @@
     "src/tier0_sota/discovery.py",
     "src/tier0_sota/engine.py",
     "src/tier0_sota/live/__init__.py",
+    "src/tier0_sota/live/after_alert_manifest.py",
     "src/tier0_sota/live/alert_after_manifest.py",
     "src/tier0_sota/live/alert_pregate.py",
+    "src/tier0_sota/live/all_market_sector_ranker.py",
     "src/tier0_sota/live/compounding_feedback.py",
+    "src/tier0_sota/live/conformal_sector_risk.py",
     "src/tier0_sota/live/durable_alert_grader.py",
     "src/tier0_sota/live/execution.py",
     "src/tier0_sota/live/genai_model_labels.py",
@@ -1434,6 +1458,7 @@
     "src/tier0_sota/live/merit.py",
     "src/tier0_sota/live/node_data.py",
     "src/tier0_sota/live/node_pilot.py",
+    "src/tier0_sota/live/paper_equity.py",
     "src/tier0_sota/live/paper_farm.py",
     "src/tier0_sota/live/performance.py",
     "src/tier0_sota/live/protection_gap_sampler.py",
@@ -1449,7 +1474,10 @@
     "src/tier0_sota/openbb_backend/__init__.py",
     "src/tier0_sota/openbb_backend/apps.json",
     "src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py",
+    "src/tier0_sota/openbb_backend/display_store.py",
     "src/tier0_sota/openbb_backend/main.py",
+    "src/tier0_sota/openbb_backend/movers.py",
+    "src/tier0_sota/openbb_backend/observations.py",
     "src/tier0_sota/provenance.py",
     "src/tier0_sota/release_digest.py",
     "src/tier0_sota/research.py",
@@ -1473,6 +1501,7 @@
     "src/tier0_sota/tv/tickets.py",
     "src/tier0_sota/tv/tv_alert_publication.v1.schema.json",
     "src/tier0_sota/tv/tv_publication_receipt.v1.schema.json",
+    "src/tier0_sota/tv/tv_subminute_alert_receipt.v1.schema.json",
     "src/tier0_sota/tv/tv_watchlist_sync_payload.v2.schema.json",
     "tests/alpaca_sim.py",
     "tests/conftest.py",
@@ -1561,11 +1590,14 @@
     "tests/fixtures/terminal_631_binding_467/fixtures/terminal-P19.json",
     "tests/item827_support.py",
     "tests/live_launch_flags.py",
+    "tests/movers_support.py",
     "tests/test_1000rpm_lossless_workflow_manifest.py",
     "tests/test_adr0040_real_order_e2e.py",
     "tests/test_agent_runtime.py",
     "tests/test_algo_trader_plus_sync.py",
+    "tests/test_all_market_sector_ranker.py",
     "tests/test_alpaca_sim.py",
+    "tests/test_api_bank_scaffolding.py",
     "tests/test_architecture_manifest.py",
     "tests/test_ast_grep_no_handbuilt_plotly_chart.py",
     "tests/test_backtest_node_and_h110.py",
@@ -1622,6 +1654,10 @@
     "tests/test_h122_study.py",
     "tests/test_h124_h126_study.py",
     "tests/test_ibkr_paper_native_submitter.py",
+    "tests/test_item1027_observer_feed_boundary.py",
+    "tests/test_item1030_paper_sizing.py",
+    "tests/test_item1131_external_adoption.py",
+    "tests/test_item1143_publication.py",
     "tests/test_item291_account_buckets_and_reviewer_pick.py",
     "tests/test_item425_option_a_observability_and_clean_install.py",
     "tests/test_item501_observer_bounded_timeout.py",
@@ -1645,8 +1681,12 @@
     "tests/test_item827_promptfoo_google_pool.py",
     "tests/test_item835_exit_ladder_reads.py",
     "tests/test_item835_review_r1.py",
+    "tests/test_item851_trim_close.py",
     "tests/test_item913_paper_feedback_reporting.py",
     "tests/test_item960_coverage_admission.py",
+    "tests/test_item960_pending_entry.py",
+    "tests/test_item960_stop_reservations.py",
+    "tests/test_item960_tv_protection.py",
     "tests/test_live_8pm_transition_drill.py",
     "tests/test_live_alpaca_ws_resilience.py",
     "tests/test_live_automation.py",
@@ -1662,8 +1702,10 @@
     "tests/test_live_unit_flags.py",
     "tests/test_margin_pyramid_convergence.py",
     "tests/test_marimo_live_movers_panel.py",
+    "tests/test_master1150.py",
     "tests/test_mcp_server.py",
     "tests/test_ml4t_shap_tearsheets.py",
+    "tests/test_mover_observations.py",
     "tests/test_mtf_volume_auto_leverage.py",
     "tests/test_multi_runtime_convergence.py",
     "tests/test_node_pilot_offline.py",
@@ -1721,6 +1763,15 @@
     "tests/test_tv_publisher_previews.py",
     "tests/test_tv_publisher_step2.py",
     "tests/test_tv_publisher_tick.py",
+    "tests/test_watched_movers.py",
+    "tests/test_wave15_ssr_and_ibkr_routing.py",
+    "tests/test_wave16_native_cli_and_review_parity.py",
+    "tests/test_wave1a_early_alert_calibration_quarantine_daemon.py",
+    "tests/test_wave22_tv_quote_integrity_and_scenarios.py",
+    "tests/test_wave23_conformal_sector_risk.py",
+    "tests/test_wave23_paper_admission_churn_ttl.py",
+    "tests/test_wave24_net_pf_mlflow_mapie_aci.py",
+    "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py",
     "tests/test_workstation_guard.py",
     "tests/test_xerj_ollama_config.py",
     "tests/test_zero_self_invention_strategies.py",
@@ -1731,6 +1782,7 @@
     "tests/windows_hardening/Evidence.Tests.ps1",
     "tests/windows_hardening/Host.Tests.ps1",
     "tests/windows_hardening/Native.Tests.ps1",
+    "tests/windows_hardening/Preflight.Tests.ps1",
     "tests/windows_hardening/Recovery.Tests.ps1",
     "tests/windows_hardening/Transitions.Tests.ps1",
     "upstream-map.toml",

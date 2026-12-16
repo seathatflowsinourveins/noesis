@@ -15,27 +15,36 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hashlib
+import http.client
 import json
 import math
 import os
 import re
+import secrets
+import socket
+import threading
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 try:
     import duckdb
 except ImportError:
     duckdb = None  # type: ignore[assignment]
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response
+
+from tier0_sota.openbb_backend import display_store, movers
+from tier0_sota.openbb_backend.observations import number
 
 _HTTP_PROBE_ERRORS: tuple[type[BaseException], ...] = (
     urllib.error.URLError,
@@ -280,13 +289,151 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "gridData": {"w": 40, "h": 13},
     },
     "tier0_finos_live_movers": {
-        "name": "FINOS AgGrid Live Extreme Movers Stream (aggrid-livegrid)",
-        "description": "Real-time Valkey (tier0:live:movers) + 1s manifest-mtime upserts via /ws/finos_live_movers.",  # noqa: E501
-        "category": "Tier-0 Live Execution",
+        "name": f"Watched movers · USD {movers.MIN_PRICE_USD:g} floor · display only · no orders",
+        "description": "Watched subset only. Choose absolute movers or signed gainers.",
+        "params": [
+            {
+                "paramName": "view",
+                "label": "Watched ranking",
+                "type": "text",
+                "value": "absolute",
+                "options": [
+                    {"label": "Absolute movers", "value": "absolute"},
+                    {"label": "Signed gainers", "value": "gainers"},
+                ],
+            }
+        ],
+        "category": "Tier-0 Market Data",
         "type": "aggrid-livegrid",
         "endpoint": "tier0/finos-live-movers",
         "data": {"streamEndpoint": "/ws/finos_live_movers"},
         "gridData": {"w": 40, "h": 14},
+    },
+    "tier0_finos_live_after_alert_rank": {
+        "name": "After-Alert Performance & Live Symbol Ranking (aggrid-livegrid)",
+        "description": "Live keyed leaderboard over Valkey pub/sub (tier0:live:after_alert_rank) joining shared-gate live rank, open-alert MTM bps, and DuckLake 1.1 mature scorecard.",  # noqa: E501
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-livegrid",
+        "endpoint": "tier0/finos-live-after-alert-rank",
+        "data": {"streamEndpoint": "/ws/finos_live_after_alert_rank"},
+        "gridData": {"w": 40, "h": 14},
+    },
+    "tier0_629b_tv_paper_order_entry": {
+        "name": "ADR-0038 629B Governed Paper Order Entry (Native type=form)",
+        "description": "Read-only GET staged presets -> POST PREVIEW (0 broker calls) -> explicit human type=form confirm calling submit_confirmed_tv_preset_paper. NEVER POST+runButton.",  # noqa: E501
+        "category": "Tier-0 Live Execution",
+        "type": "aggrid-table",
+        "endpoint": "tier0/629b-paper-order/staged",
+        "refetchInterval": 15000,
+        "params": [
+            {
+                "paramName": "preview_paper_order_form",
+                "label": "Step 1: Preview Staged Paper Order (0 Broker Calls)",
+                "description": "Computes Rule-612 stop via immutable risk.py and mints a single-preset preview_token.",  # noqa: E501
+                "type": "form",
+                "endpoint": "tier0/629b-paper-order/preview",
+                "method": "POST",
+                "inputParams": [
+                    {
+                        "paramName": "alert_id",
+                        "label": "Staged Alert ID",
+                        "type": "text",
+                        "value": "",
+                    },
+                    {
+                        "paramName": "qty",
+                        "label": "Paper Share Qty (>= 1)",
+                        "type": "number",
+                        "value": 1,
+                    },
+                    {
+                        "paramName": "target_account",
+                        "label": "Alpaca Paper Lane",
+                        "type": "text",
+                        "value": "ALPACA_PA1",
+                        "options": [
+                            {"label": "ALPACA_PA1", "value": "ALPACA_PA1"},
+                            {"label": "ALPACA_PA2", "value": "ALPACA_PA2"},
+                            {"label": "ALPACA_PA3", "value": "ALPACA_PA3"},
+                        ],
+                    },
+                    {
+                        "paramName": "dry_run",
+                        "label": "Dry-Run Verification Only",
+                        "type": "boolean",
+                        "value": True,
+                    },
+                    {
+                        "paramName": "submit_preview",
+                        "label": "Preview Paper Order (0 Broker Calls)",
+                        "type": "button",
+                    },
+                ],
+            },
+            {
+                "paramName": "confirm_paper_order_form",
+                "label": "Step 2: Submit Confirmed Paper Preset (Human Gate)",
+                "description": "Requires valid preview_token from Step 1 and explicit CONFIRM PAPER ORDER phrase. LIVE_EXECUTION_ENABLED=false enforced.",  # noqa: E501
+                "type": "form",
+                "endpoint": "tier0/629b-paper-order/submit",
+                "method": "POST",
+                "inputParams": [
+                    {
+                        "paramName": "alert_id",
+                        "label": "Staged Alert ID",
+                        "type": "text",
+                        "value": "",
+                    },
+                    {
+                        "paramName": "qty",
+                        "label": "Paper Share Qty (>= 1)",
+                        "type": "number",
+                        "value": 1,
+                    },
+                    {
+                        "paramName": "target_account",
+                        "label": "Alpaca Paper Lane",
+                        "type": "text",
+                        "value": "ALPACA_PA1",
+                        "options": [
+                            {"label": "ALPACA_PA1", "value": "ALPACA_PA1"},
+                            {"label": "ALPACA_PA2", "value": "ALPACA_PA2"},
+                            {"label": "ALPACA_PA3", "value": "ALPACA_PA3"},
+                        ],
+                    },
+                    {
+                        "paramName": "preview_token",
+                        "label": "Preview Token (from Step 1)",
+                        "type": "text",
+                        "value": "",
+                    },
+                    {
+                        "paramName": "confirm_paper_only",
+                        "label": "Confirm PAPER-ONLY execution (LIVE_EXECUTION_ENABLED=false)",
+                        "type": "boolean",
+                        "value": False,
+                    },
+                    {
+                        "paramName": "human_confirm_phrase",
+                        "label": "Type CONFIRM PAPER ORDER",
+                        "type": "text",
+                        "value": "",
+                    },
+                    {
+                        "paramName": "dry_run",
+                        "label": "Dry-Run Verification Only",
+                        "type": "boolean",
+                        "value": True,
+                    },
+                    {
+                        "paramName": "submit_confirm",
+                        "label": "Submit Confirmed Paper Preset",
+                        "type": "button",
+                    },
+                ],
+            },
+        ],
+        "gridData": {"w": 40, "h": 13},
     },
     "tier0_paper_farm_status": {
         "name": "4-Account Paper Farm & Stage-5 Firewall",
@@ -307,7 +454,7 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "gridData": {"w": 20, "h": 11},
     },
     "tier0_live_momentum_alerts": {
-        "name": "Live Alerts (Alertmanager :9093 + Prometheus :9090)",
+        "name": "Live Alerts (Alertmanager :19093/:9093 + Prometheus :19090/:9090)",
         "description": "Live Prometheus rules and Alertmanager firing/active alerts rendered in FINOS AgGrid.",  # noqa: E501
         "category": "Tier-0 Live Execution",
         "type": "aggrid-table",
@@ -548,12 +695,9 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "gridData": {"w": 40, "h": 13},
     },
     "tier0_first_hint_unusual_volume": {
-        "name": "First-Hint Pre-Parabolic Unusual Volume Ignition",
-        "description": (
-            "Causal First-Hint Unusual Volume pre-parabolic leaders (0.8%-8.0% move, RVOL@Time, "
-            "hidden/buildup ratios, darkpool TRF, VWAP/AVWAP proximity, decisive score & quality tier)."  # noqa: E501
-        ),
-        "category": "Tier-0 Live Execution",
+        "name": "Early scanner alert history · display only · orders disabled",
+        "description": "Latest 250 scanner emissions. Delivery and alert outcomes unknown.",
+        "category": "Tier-0 Market Data",
         "type": "aggrid-table",
         "endpoint": "tier0/first-hint-unusual-volume",
         "refetchInterval": 15000,
@@ -638,12 +782,59 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "gridData": {"w": 20, "h": 12},
     },
     "tier0_catalyst_grafana_iframe": {
-        "name": "Grafana Catalyst Intelligence Observability (:3001)",
+        "name": "Grafana Catalyst Intelligence Observability (:13001)",
         "description": "Native Grafana 13 dashboard tracking catalyst feeds and leverage caps.",
         "category": "Tier-0 Catalyst Intelligence",
         "type": "iframe",
-        "endpoint": "http://127.0.0.1:3001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence?kiosk",
+        "endpoint": "http://127.0.0.1:13001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence",
         "gridData": {"w": 40, "h": 16},
+        "params": [
+            {
+                "paramName": "kiosk",
+                "value": "1",
+                "type": "text",
+                "show": False,
+            }
+        ],
+    },
+    # Desk 977/e34120-e34121 remove rotation widgets, routes and linked filters.
+    # 977/e34126 retains the read-only symbol table on Tab 6.
+    "tier0_finos_all_market_5pillar_movers": {
+        "name": "All-Market Movers by Daily Change (%)",
+        "description": (
+            "Observed symbols by daily change (%), highest first. Display only. "
+            "Sweep gaps use observed snapshots. Table gaps use the observed symbol pool "
+            "and can overlap. Blank means unobserved."
+        ),
+        "category": "Tier-0 All-Market",
+        "type": "aggrid-table",
+        "endpoint": "tier0/finos-all-market-5pillar",
+        "refetchInterval": 15000,
+        "gridData": {"w": 40, "h": 18},
+        "params": [
+            {
+                "paramName": "exclude_etf",
+                "value": "false",
+                "label": "Exclude ETFs",
+                "type": "text",
+                "options": [
+                    {"label": "Include ETFs", "value": "false"},
+                    {"label": "Exclude ETFs", "value": "true"},
+                ],
+            },
+            {
+                "paramName": "min_price",
+                "value": "0",
+                "label": "Min Price ($)",
+                "type": "number",
+            },
+            {
+                "paramName": "limit",
+                "value": "250",
+                "label": "Max Rows (0 = All)",
+                "type": "number",
+            },
+        ],
     },
 }
 
@@ -777,6 +968,10 @@ _FINOS_POS_COLS: list[dict[str, Any]] = [
     {"field": "protection_status", "headerName": "Protection"},
     {"field": "adverse_unprotected_shares", "headerName": "Reported gap (book)"},
     {"field": "adverse_observed_at_utc", "headerName": "Gap observed UTC"},
+    {"field": "adverse_source", "headerName": "Gap source"},
+    {"field": "adverse_report_status", "headerName": "Gap report"},
+    {"field": "adverse_unverified_count", "headerName": "Unverified reports"},
+    {"field": "adverse_unverified_reasons", "headerName": "Gap report issues"},
     {"field": "protection_reason", "headerName": "Protection issue"},
     {"field": "id", "headerName": "Row ID", "pinned": "left"},
     {"field": "row_kind", "headerName": "Kind"},
@@ -805,34 +1000,90 @@ _FINOS_POS_COLS: list[dict[str, Any]] = [
 ]
 
 _FINOS_MOVERS_COLS: list[dict[str, Any]] = [
-    {"field": "protection_reason", "headerName": "Protection issue"},
-    {"field": "rank", "headerName": "Rank", "type": "numericColumn"},
-    {"field": "id", "headerName": "Symbol", "pinned": "left"},
+    {"field": "symbol", "headerName": "Symbol", "pinned": "left"},
+    {"field": "feed_status", "headerName": "Print status", "pinned": "left"},
+    {"field": "ranking_scope", "headerName": "Ranking scope"},
+    {"field": "source_status", "headerName": "Source status"},
+    {"field": "feed_age_s", "headerName": "Print age (s)"},
+    {"field": "feed_source", "headerName": "Active feed"},
+    {"field": "feed_delay_s", "headerName": "Provider delay (s)"},
+    {"field": "coverage_source", "headerName": "Feed scope"},
+    {"field": "boats_first_scan_utc", "headerName": "First BOATS scan observed (UTC)"},
+    {"field": "sip_first_scan_utc", "headerName": "First SIP scan observed (UTC)"},
+    {"field": "symbol_coverage", "headerName": "Symbol coverage"},
+    {"field": "alert_classes", "headerName": "Scanner alerts"},
+    {"field": "emission_status", "headerName": "Emission"},
+    {"field": "delivery_status", "headerName": "Alert delivery"},
+    {"field": "delivered_utc", "headerName": "Delivered UTC"},
+    {"field": "outcome_status", "headerName": "Alert outcome"},
+    {"field": "definition_status", "headerName": "Emission vs. definition"},
+    {"field": "grade_status", "headerName": "Reported grade status"},
+    {"field": "pending_reason", "headerName": "Pending reason"},
+    {"field": "missing_reason", "headerName": "Missing reason"},
+    {"field": "minute_horizons", "headerName": "Post-alert minute horizons"},
+    {"field": "minute_reason", "headerName": "Horizon restriction"},
+    {"field": "minute_outcome", "headerName": "1m observation"},
+    {"field": "rank", "headerName": "Session rank by absolute move", "sort": "asc"},
+    {"field": "rank_signed", "headerName": "Session gainers by signed %", "sort": "asc"},
+    {"field": "scan_price", "headerName": "Rank price ($)"},
+    {"field": "price_source", "headerName": "Price source"},
+    {"field": "session_move_pct", "headerName": "Session Δ (%)"},
+    {"field": "rank_1m", "headerName": "1m rank by absolute move"},
+    {"field": "rank_signed_1m", "headerName": "1m gainers by signed %"},
+    {"field": "move_1m_pct", "headerName": "1m Δ (%)"},
+    {"field": "move_5m_pct", "headerName": "5m Δ (%)"},
+    {"field": "move_15m_pct", "headerName": "15m Δ (%)"},
+    {"field": "minute_end_utc", "headerName": "Minute ending UTC"},
+    {"field": "seconds_status", "headerName": "5s availability"},
+    {"field": "last_price", "headerName": "Price ($)"},
+    {"field": "prior_close", "headerName": "Prior close ($)"},
+    {"field": "prior_close_utc", "headerName": "Prior close UTC"},
+    {"field": "adjustment", "headerName": "Adjustment"},
+    {"field": "prior_source", "headerName": "Prior basis"},
+    {"field": "ranking_status", "headerName": "Scan status"},
+    {"field": "source_age_s", "headerName": "Scan age (s)"},
+    {"field": "drop_reason", "headerName": "Excluded because"},
+    {"field": "set", "headerName": "Set"},
+    {"field": "display_only", "headerName": "Display only"},
+    {"field": "order_eligible", "headerName": "Order eligible"},
+    {"field": "instrument", "headerName": "Instrument"},
+    {"field": "price_floor_usd", "headerName": "Display floor ($)"},
+    {"field": "queried", "headerName": "Watched in session (queried)"},
+    {"field": "loaded", "headerName": "Loaded"},
+    {"field": "eligible", "headerName": "Eligible for session and 1m"},
+    {"field": "observed", "headerName": "Observed current prints"},
+    {"field": "ranked", "headerName": "Session ranked"},
+    {"field": "observed_1m", "headerName": "1m observed"},
+    {"field": "ranked_1m", "headerName": "1m ranked"},
+    {"field": "eligible_5s", "headerName": "5s eligible"},
+    {"field": "observed_5s", "headerName": "5s observed"},
+    {"field": "drops", "headerName": "Exclusions"},
+    {"field": "breadth_pct", "headerName": "Advancing (%)"},
+    {"field": "coverage", "headerName": "Coverage"},
     {"field": "session", "headerName": "Session"},
-    {"field": "feed_source", "headerName": "Feed"},
-    {"field": "stage", "headerName": "Stage"},
-    {"field": "calibrated_category", "headerName": "Category"},
-    {"field": "side", "headerName": "Side"},
-    {"field": "execution_state", "headerName": "Exec State"},
-    {"field": "last_price", "headerName": "Last ($)", "type": "numericColumn"},
-    {"field": "prior_close", "headerName": "Prior Close ($)", "type": "numericColumn"},
-    {"field": "session_move_pct", "headerName": "Move %", "type": "numericColumn"},
-    {"field": "tod_rvol", "headerName": "Pace RVOL", "type": "numericColumn"},
-    {"field": "darkpool_trf_ratio", "headerName": "TRF Ratio", "type": "numericColumn"},
-    {"field": "spread_bps", "headerName": "Spread bps", "type": "numericColumn"},
-    {"field": "score", "headerName": "Score", "type": "numericColumn"},
-    {"field": "last_feed_trade_utc", "headerName": "Feed Trade UTC"},
-    {"field": "generation_hash", "headerName": "Generation Hash"},
-    {"field": "ranking_status", "headerName": "Ranking Status"},
-    {"field": "feed_status", "headerName": "Feed Status"},
-    {"field": "stream_source", "headerName": "Source"},
-    {"field": "stream_ts_utc", "headerName": "Stream UTC"},
+    {"field": "newest_event_utc", "headerName": "Feed event UTC"},
+    {"field": "event_age_s", "headerName": "Event age (s)"},
+    {"field": "terminal_published_utc", "headerName": "Terminal publication UTC"},
+    {"field": "terminal_age_s", "headerName": "Publication age (s)"},
+    {"field": "last_feed_trade_utc", "headerName": "Symbol trade UTC"},
+    {"field": "boats_start_utc", "headerName": "Scheduled BOATS UTC"},
+    {"field": "sip_start_utc", "headerName": "Scheduled SIP UTC"},
+    {"field": "generated_at_utc", "headerName": "Scan UTC"},
+    {"field": "listing", "headerName": "Listing pin"},
+    {"field": "source", "headerName": "Source"},
+    {"field": "generation_hash", "headerName": "Generation"},
+    {"field": "stream_source", "headerName": "Transport"},
+    {"field": "stream_ts_utc", "headerName": "Refresh UTC"},
 ]
 
 _FINOS_TIER1_COLS: list[dict[str, Any]] = [
     {"field": "protection_status", "headerName": "Protection"},
     {"field": "adverse_unprotected_shares", "headerName": "Reported gap (book)"},
     {"field": "adverse_observed_at_utc", "headerName": "Gap observed UTC"},
+    {"field": "adverse_source", "headerName": "Gap source"},
+    {"field": "adverse_report_status", "headerName": "Gap report"},
+    {"field": "adverse_unverified_count", "headerName": "Unverified reports"},
+    {"field": "adverse_unverified_reasons", "headerName": "Gap report issues"},
     {"field": "protection_reason", "headerName": "Protection issue"},
     {"field": "id", "headerName": "Symbol", "pinned": "left"},
     {"field": "active_session", "headerName": "Session"},
@@ -1640,190 +1891,6 @@ def _exec_runtime_summary(
     }
 
 
-def live_movers() -> list[dict[str, Any]]:
-    doc, issue = _read_evidence(MANIFEST_DIR / "live_whole_market_movers_manifest.json")
-    fields = ("full_market_top_movers", "early_stage_ignition_movers", "entries", "ranked_movers")
-    if (
-        issue
-        or not any(k in doc for k in fields)
-        or any(
-            not isinstance(doc.get(k, []), list)
-            or any(not isinstance(r, dict) or not _key(r.get("symbol")) for r in doc.get(k, []))
-            for k in fields
-        )
-    ):
-        return [
-            {
-                "symbol": "UNAVAILABLE",
-                "execution_state": "UNAVAILABLE",
-                "protection_reason": f"MOVERS_{issue or 'INVALID_SHAPE'}",
-            }
-        ]
-    exe, exe_error = _read_evidence(MANIFEST_DIR / _EXECUTION)
-    cov, cov_error = _read_evidence(MANIFEST_DIR / _COVERAGE)
-    reason = None
-    if exe_error:
-        reason = f"EXECUTION_{exe_error}"
-    elif cov_error:
-        reason = f"COVERAGE_{cov_error}"
-    else:
-        try:
-            now = datetime.now(UTC)
-            if not _fresh(doc, now, True) or doc.get("session", cov.get("session")) != cov.get(
-                "session"
-            ):
-                raise _InvalidEvidence("MOVERS_STALE_OR_SESSION_MISMATCH")
-            for lane in _PAPER_ACCOUNTS:
-                _verified_positions(cov, exe, lane, now)
-        except _InvalidEvidence as exc:
-            reason = str(exc)
-    for path in (
-        MANIFEST_DIR / "grand_market_ranking_manifest.json",
-        MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME,
-        LIVE_MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME,
-    ):
-        _, read_error = _read_evidence(path)
-        if read_error:
-            reason = reason or f"{path.stem.upper()}_{read_error}"
-    runtime = _exec_runtime_summary(exe, cov)
-    mv_feeds = [str(f) for f in _as_list(doc.get("feed_sources")) if f]
-    full_rows = [r for r in (doc.get("full_market_top_movers") or []) if isinstance(r, dict)]
-    early_rows = [r for r in (doc.get("early_stage_ignition_movers") or []) if isinstance(r, dict)]
-    inst_rows = [
-        r for r in (doc.get("entries") or doc.get("ranked_movers") or []) if isinstance(r, dict)
-    ]
-    inst_by_sym = {str(r.get("symbol") or "").upper(): r for r in inst_rows if r.get("symbol")}
-    merged: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for r in (*full_rows, *early_rows, *inst_rows):
-        sym = str(r.get("symbol") or "").upper()
-        if not sym or sym in seen:
-            continue
-        seen.add(sym)
-        base = inst_by_sym.get(sym, {})
-        merged.append({**base, **r})
-    out: list[dict[str, Any]] = []
-    for idx, r in enumerate(merged, 1):
-        sym = str(r.get("symbol") or "").upper()
-        sess = str(r.get("session") or runtime["active_session"] or "CLOSED")
-        feed_info = _resolve_feed_telemetry(sess, exe, cov, mv_feeds)
-        active_acct = runtime["pos_by_sym"].get(sym, "")
-        cd = runtime["cooldowns_by_sym"].get(sym)
-        rev = runtime["reverse_by_sym"].get(sym)
-        if active_acct:
-            exec_state = f"ACTIVE_POSITION:{active_acct}"
-        elif cd:
-            exec_state = f"REENTRY_COOLDOWN:{cd['account']}"
-        elif rev:
-            exec_state = f"REVERSE_CANDIDATE:{rev['account']}"
-        elif r.get("extreme_mover_eligible"):
-            exec_state = "ELIGIBLE"
-        else:
-            exec_state = "WATCH"
-        out.append(
-            {
-                "rank": idx,
-                "tv_symbol": str(
-                    r.get("tv_symbol") or f"{r.get('exchange', '')}:{r.get('symbol', '')}"
-                ),
-                "symbol": sym,
-                "exchange": str(r.get("exchange") or ""),
-                "stage": str(r.get("stage") or r.get("watch_tier") or ""),
-                "calibrated_category": str(
-                    r.get("calibrated_category")
-                    or r.get("potential_category")
-                    or r.get("stage")
-                    or ""
-                ),
-                "price_tier": str(
-                    r.get("price_tier")
-                    or (
-                        "INSTITUTIONAL_GE10"
-                        if _num(r.get("last_price"), 2, 0.0) >= 10.0
-                        else "SMALLCAP_EARLY_1_TO_10"
-                    )
-                ),
-                "watch_tier": str(r.get("watch_tier") or r.get("stage") or ""),
-                "potential_category": str(
-                    r.get("potential_category") or r.get("stage") or r.get("setup_archetype") or ""
-                ),
-                "technical_alignment_score": _num(r.get("technical_alignment_score"), 1, 0.0),
-                "premarket_ignition": bool(r.get("premarket_ignition", False)),
-                "early_ignition_detected": bool(r.get("early_ignition_detected", False)),
-                "sudden_volume_surge": bool(r.get("sudden_volume_surge", False)),
-                "setup_archetype": str(r.get("setup_archetype") or r.get("stage") or ""),
-                "side": str(r.get("side") or "BUY"),
-                "session": sess,
-                "feed_source": str(r.get("feed_source") or feed_info["feed_source"]),
-                "last_feed_trade_utc": feed_info["last_feed_trade_utc"],
-                "bar_close_utc": str(r.get("bar_close_utc") or ""),
-                "overnight_tradable": bool(r.get("overnight_tradable", sess == "OVERNIGHT")),
-                "execution_state": "UNAVAILABLE" if reason else exec_state,
-                "protection_reason": reason,
-                "active_account": active_acct,
-                "reentry_cooldown_until_utc": str(cd.get("reentry_eligible_after_utc") or "")
-                if cd
-                else "",
-                "reverse_armed": bool(rev),
-                "last_price": _num(r.get("last_price"), 2, 0.0),
-                "prior_close": _num(r.get("prior_close"), 2, 0.0),
-                "session_move_pct": _num(r.get("session_move_pct"), 2, 0.0),
-                "daily_change_pct": _num(
-                    r.get("daily_change_pct")
-                    if r.get("daily_change_pct") is not None
-                    else r.get("session_move_pct"),
-                    2,
-                    0.0,
-                ),
-                "intraday_window_pct": _num(
-                    r.get("intraday_window_pct")
-                    if r.get("intraday_window_pct") is not None
-                    else r.get("intraday_from_open_pct"),
-                    2,
-                    0.0,
-                ),
-                "tod_rvol": _num(
-                    r.get("tod_rvol")
-                    if r.get("tod_rvol") is not None
-                    else r.get("rvol_normalized"),
-                    2,
-                    0.0,
-                ),
-                "spread_bps": _num(r.get("spread_bps"), 1)
-                if r.get("spread_bps") is not None
-                else None,
-                "adv_20": _num(r.get("adv_20"), 0) if r.get("adv_20") is not None else None,
-                "split_adjusted": bool(r.get("split_adjusted", False)),
-                "split_factor": _num(r.get("split_factor"), 4)
-                if r.get("split_factor") is not None
-                else None,
-                "rvol_baseline_source": str(r.get("rvol_baseline_source") or ""),
-                "daily_volume": _num(r.get("daily_volume"), 0, 0.0),
-                "dollar_vol": _num(r.get("dollar_vol"), 0, 0.0),
-                "vwap_dist_pct": _num(r.get("vwap_dist_pct"), 2, 0.0),
-                "ranking_reason": str(r.get("ranking_reason") or ""),
-                "market_feed_reason": str(r.get("market_feed_reason") or ""),
-                "rvol_normalized": _num(r.get("rvol_normalized") or r.get("tod_rvol"), 2, 0.0),
-                "vol_buildup_ratio": _num(r.get("vol_buildup_ratio"), 2, 0.0),
-                "unusual_volume_buildup": bool(r.get("unusual_volume_buildup", False)),
-                "hidden_volume_ratio": _num(r.get("hidden_volume_ratio"), 3, 0.0),
-                "darkpool_trf_ratio": _num(r.get("darkpool_trf_ratio"), 4, 0.0),
-                "trf_block_ratio": _num(r.get("trf_block_ratio"), 4, 0.0),
-                "darkpool_block_count": _safe_int(r.get("darkpool_block_count")),
-                "darkpool_trf_source": str(r.get("darkpool_trf_source") or ""),
-                "natr_pct": _num(r.get("natr_pct"), 5, 0.0),
-                "min_trailing_pct": _num(r.get("min_trailing_pct"), 5, 0.0),
-                "initial_stop_px": _num(r.get("initial_stop_px"), 2, 0.0),
-                "trailing_schedule": str(r.get("trailing_schedule") or "tight_near_lossless"),
-                "extreme_mover_eligible": bool(r.get("extreme_mover_eligible", False)),
-                "score": _num(r.get("score"), 2, 0.0),
-                "annual_borrow_rate": _num(r.get("annual_borrow_rate"), 4, 0.0),
-                "tuning_run_id": str(r.get("tuning_run_id") or ""),
-            }
-        )
-    return out
-
-
 _LIVE_ACCOUNT = "ALPACA_LIVE1"
 _PAPER_ACCOUNTS = ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002")
 _COVERAGE = "lossless_coverage_manifest.json"
@@ -1834,6 +1901,7 @@ _PERFORMANCE = "paper_farm_live_performance_manifest.json"
 _IBKR = "ibkr_du_4002_live_automation_status.json"
 _OPEN_SESSIONS = ("RTH", "OVERNIGHT", "PRE_MARKET", "AFTER_HOURS")
 _LIVE_FUTURE_SKEW_SECS = 5
+_PAPER_FUTURE_SKEW_SECS = 60
 
 
 class _InvalidEvidence(ValueError):
@@ -1879,7 +1947,7 @@ def _read_evidence(path: Path) -> tuple[dict[str, Any], str | None]:
 def _fresh(doc: dict[str, Any], now: datetime, paper: bool) -> bool:
     age = _parse_utc_age_secs(doc.get("generated_at_utc"), now)
     return age is not None and (
-        -60 <= age <= 180 if paper else -_LIVE_FUTURE_SKEW_SECS <= age <= 60
+        -_PAPER_FUTURE_SKEW_SECS <= age <= 180 if paper else -_LIVE_FUTURE_SKEW_SECS <= age <= 60
     )
 
 
@@ -1982,57 +2050,203 @@ def _gap(doc: dict[str, Any]) -> Decimal:
     )
 
 
-def _observer_gap(observer: dict[str, Any], now: datetime) -> dict[str, Any] | None:
-    """Project only positive reports, independent of the current position payload."""
-    stamp = _parse_utc_iso(observer.get("generated_at_utc"))
-    if stamp is None or (stamp - now).total_seconds() > _LIVE_FUTURE_SKEW_SECS:
-        return None
+def _matches_plane(doc: dict[str, Any], paper: bool) -> bool:
+    environment = "PAPER" if paper else "LIVE"
+    return (
+        doc.get("environment", environment) == environment and doc.get("paper_only", paper) is paper
+    )
 
-    def quantity(value: Any) -> Decimal:
-        if type(value) in (int, float):
-            with contextlib.suppress(_InvalidEvidence):
-                return _quantity(value)
-        return Decimal(0)
+
+def _report_time(
+    doc: dict[str, Any], source: str, now: datetime, paper: bool, issues: list[str]
+) -> datetime | None:
+    if not _matches_plane(doc, paper):
+        issues.append(f"{source}_PLANE_MISMATCH")
+        return None
+    stamp = _parse_utc_iso(doc.get("generated_at_utc"))
+    if stamp is None:
+        issues.append(
+            f"{source}_TIME_INVALID" if "generated_at_utc" in doc else f"{source}_TIME_MISSING"
+        )
+        return None
+    if source == "BROKER":
+        if "native_submitter_wired" in doc and doc.get("native_submitter_wired") is not True:
+            issues.append("BROKER_ORIGINAL_TIME_UNKNOWN")
+            return None
+        # A submitter-less observer tick can re-stamp copied counts (paper_farm.write_status).
+        copied_flag = doc.get("submitter_telemetry_copied")
+        if copied_flag is not None and not isinstance(copied_flag, bool):
+            issues.append("BROKER_ORIGINAL_TIME_UNKNOWN")
+            return None
+        observer_stamp = _parse_utc_iso(doc.get("last_observer_utc"))
+        observed_tick = observer_stamp is not None and stamp == observer_stamp
+        copied = copied_flag if isinstance(copied_flag, bool) else observed_tick
+        original = "unprotected_shares_count_at_utc"
+        if copied or observed_tick or original in doc:
+            count_time = _parse_utc_iso(doc.get(original))
+            if count_time is None or (
+                observed_tick and copied_flag is None and count_time == stamp
+            ):
+                issues.append("BROKER_ORIGINAL_TIME_UNKNOWN")
+                return None
+            stamp = count_time
+    allowance = _PAPER_FUTURE_SKEW_SECS if paper else _LIVE_FUTURE_SKEW_SECS
+    if (stamp - now).total_seconds() > allowance:
+        issues.append(f"{source}_TIME_FUTURE")
+        return None
+    return stamp
+
+
+def _observer_gap(
+    observer: dict[str, Any], now: datetime, issues: list[str]
+) -> dict[str, Any] | None:
+    """Keep valid observer reports independent of current certification."""
+    stamp = _report_time(observer, "OBSERVER", now, False, issues)
+    if stamp is None:
+        return None
 
     # Check identity even when a guard failure prevents certification. A fault
     # on a row must not erase that row's own adverse reading.
     candidates: dict[str, dict[str, Any] | None] = {}
+    if "open_positions" in observer and not isinstance(observer["open_positions"], list):
+        issues.append("OBSERVER_ROWS_INVALID")
     for raw in _as_list(observer.get("open_positions")):
         if not isinstance(raw, dict):
+            issues.append("OBSERVER_ROW_INVALID")
+            continue
+        if not _matches_plane(raw, False):
+            issues.append("OBSERVER_ROW_PLANE_MISMATCH")
             continue
         try:
             symbol = _position_symbol(raw, _LIVE_ACCOUNT, observer=True)
-        except _InvalidEvidence:
+        except _InvalidEvidence as exc:
+            issues.append(f"OBSERVER_ROW_{exc}")
             continue
         if symbol is not None:
-            # No copy of a duplicate is independently identifiable.
-            candidates[symbol] = None if symbol in candidates else raw
+            if symbol in candidates:
+                issues.extend(
+                    ["OBSERVER_ROW_CONFLICT"] * (2 if candidates[symbol] is not None else 1)
+                )
+                candidates[symbol] = None
+            else:
+                candidates[symbol] = raw
 
     positions = []
-    rows_total = Decimal(0)
+    row_gaps = []
     for symbol, row in candidates.items():
         if row is None:
             continue
-        gap = quantity(row.get("unprotected_shares"))
         try:
+            if type(row.get("unprotected_shares")) not in (int, float):
+                raise _InvalidEvidence("INVALID_GAP")
+            gap = _quantity(row["unprotected_shares"])
             qty = _quantity(row.get("qty"))
-        except _InvalidEvidence:
+            if qty < 1 or gap > qty:
+                raise _InvalidEvidence("GAP_OUT_OF_BOUNDS")
+        except _InvalidEvidence as exc:
+            issues.append(f"OBSERVER_ROW_{exc}")
             continue
-        if qty >= 1 and 0 < gap <= qty:
+        row_gaps.append(gap)
+        if gap:
             positions.append(dict(symbol=symbol, unprotected_shares=float(gap)))
-            rows_total += gap
     # The observer and audit repeat the same book. Never add them to the rows.
     audit = _as_dict(observer.get("lossless_coverage_audit"))
-    largest = max(
-        rows_total,
-        quantity(observer.get("live_unprotected_shares_count")),
-        quantity(audit.get("live_unprotected_shares_count")),
-    )
-    if not largest:
+    amounts = [sum(row_gaps)] if row_gaps else []
+    for name, doc in (("OBSERVER", observer), ("OBSERVER_AUDIT", audit)):
+        if "live_unprotected_shares_count" not in doc:
+            continue
+        if not _matches_plane(doc, False):
+            issues.append(f"{name}_PLANE_MISMATCH")
+            continue
+        value = doc["live_unprotected_shares_count"]
+        try:
+            if type(value) not in (int, float):
+                raise _InvalidEvidence("INVALID_QUANTITY")
+            amounts.append(_quantity(value))
+        except _InvalidEvidence:
+            issues.append(f"{name}_INVALID_GAP")
+    if not amounts:
         return None
     return dict(
-        generated_at_utc=stamp.isoformat(), unprotected_shares=float(largest), positions=positions
+        generated_at_utc=stamp.isoformat(),
+        unprotected_shares=float(max(amounts)),
+        positions=positions,
     )
+
+
+def _reported_total(doc: dict[str, Any], source: str, issues: list[str]) -> Decimal | None:
+    """Whole and fractional aggregates are independently reported components."""
+    parts = []
+    for key, reason in (
+        ("unprotected_shares_count", "WHOLE"),
+        ("fractional_unprotected_qty", "FRACTION"),
+    ):
+        if key not in doc:
+            continue
+        try:
+            parts.append(Decimal(_shares(doc[key])) if reason == "WHOLE" else _quantity(doc[key]))
+        except _InvalidEvidence:
+            issues.append(f"{source}_INVALID_{reason}")
+    return sum(parts, Decimal(0)) if parts else None
+
+
+def _reported_row_gap(row: dict[str, Any]) -> Decimal:
+    # We only need the position bound and the reported split. The guard and
+    # supervision mode affect certification, never the existence of a gap.
+    try:
+        gap = _gap(row)
+        fraction = _quantity(row.get("fractional_unprotected_qty", 0))
+        if fraction >= 1:
+            raise _InvalidEvidence("INVALID_FRACTION")
+    except _InvalidEvidence as exc:
+        raise _InvalidEvidence("COVERAGE_ROW_INVALID_AMOUNT") from exc
+    try:
+        bounds = [_quantity(row[key]) for key in ("position_qty", "qty") if key in row]
+        if "whole_shares" in row:
+            bounds.append(_shares(row["whole_shares"]) + fraction)
+    except _InvalidEvidence as exc:
+        raise _InvalidEvidence("COVERAGE_ROW_INVALID_QUANTITY") from exc
+    if not bounds or min(bounds) <= 0 or min(bounds) != max(bounds):
+        raise _InvalidEvidence("COVERAGE_ROW_INVALID_QUANTITY")
+    if gap > bounds[0]:
+        raise _InvalidEvidence("COVERAGE_ROW_GAP_EXCEEDS_QUANTITY")
+    return gap
+
+
+def _reported_rows(rows: Any, paper: bool, issues: list[str]) -> Decimal | None:
+    if not isinstance(rows, list):
+        issues.append("COVERAGE_ROWS_INVALID")
+        return None
+    # The enclosing document fixes the plane. Only identical raw records may
+    # collapse within an account and normalized symbol, regardless of order.
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            issues.append("COVERAGE_ROW_INVALID")
+            continue
+        if not _matches_plane(row, paper):
+            issues.append("COVERAGE_ROW_PLANE_MISMATCH")
+            continue
+        account = row.get("account") if paper else _key(row.get("account"))
+        if account not in (_PAPER_ACCOUNTS if paper else (_LIVE_ACCOUNT,)):
+            issues.append("COVERAGE_ROW_WRONG_ACCOUNT")
+            continue
+        symbol = _key(row.get("symbol"))
+        if not _is_valid_symbol_token(symbol):
+            issues.append("COVERAGE_ROW_INVALID_SYMBOL")
+            continue
+        groups.setdefault((account, symbol), []).append(row)
+    values = []
+    for group in groups.values():
+        # Python object equality alone treats True and 1 as interchangeable.
+        if len(group) > 1 and len({json.dumps(row, sort_keys=True) for row in group}) > 1:
+            issues.extend(["COVERAGE_ROW_IDENTITY_CONFLICT"] * len(group))
+            continue
+        try:
+            values.append(_reported_row_gap(group[0]))
+        except _InvalidEvidence as exc:
+            issues.extend([str(exc)] * len(group))
+    return sum(values, Decimal(0)) if values else None
 
 
 def _adverse_gap(
@@ -2040,39 +2254,87 @@ def _adverse_gap(
     exe: dict[str, Any],
     ibkr: dict[str, Any],
     *,
+    plane: Literal["PAPER", "LIVE"],
+    now: datetime,
+    issues: list[str],
     observer: dict[str, Any] | None = None,
+    broker_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    # Preserve the largest reported gap even if its source cannot certify the book.
-    def reported(doc: dict[str, Any]) -> Decimal:
-        value = Decimal(0)
-        for field in ("unprotected_shares_count", "fractional_unprotected_qty"):
-            with contextlib.suppress(_InvalidEvidence):
-                value += _quantity(doc.get(field, 0))
-        return value
+    """Choose one valid report. Keep exclusions separate from certification."""
+    if plane not in ("PAPER", "LIVE"):
+        raise ValueError(f"Unsupported adverse-gap plane: {plane!r}")
+    is_paper_plane = plane == "PAPER"
+    reports: list[tuple[Decimal, datetime, str]] = []
 
-    # Keep the observation time of the winning source, never the display refresh time.
-    nested = _as_dict(exe.get("lossless_coverage"))
-    rows_total = sum(reported(_as_dict(row)) for row in _as_list(cov.get("share_protection_table")))
-    gaps = [
-        (max(reported(cov), rows_total), cov),
-        (reported(nested), nested),
-        (reported(ibkr), ibkr),
-    ]
+    def add_total(doc: dict[str, Any], source: str, stamp: datetime) -> None:
+        total = _reported_total(doc, source, issues)
+        if total is not None:
+            reports.append((total, stamp, source))
+
+    if cov and (stamp := _report_time(cov, "COVERAGE", now, is_paper_plane, issues)):
+        add_total(cov, "COVERAGE_TOTAL", stamp)
+        if "share_protection_table" in cov:
+            rows_total = _reported_rows(cov["share_protection_table"], is_paper_plane, issues)
+            if rows_total is not None:
+                reports.append((rows_total, stamp, "COVERAGE_ROWS"))
+
+    if "lossless_coverage" in exe:
+        nested = _as_dict(exe["lossless_coverage"])
+        cov_ts = (
+            _parse_utc_iso(cov.get("generated_at_utc"))
+            if cov and _matches_plane(cov, is_paper_plane)
+            else None
+        )
+        nested_ts = _parse_utc_iso(nested.get("generated_at_utc"))
+        if not _matches_plane(exe, is_paper_plane) or exe.get("paper_only") is not is_paper_plane:
+            issues.append("NESTED_EXECUTION_PLANE_MISMATCH")
+        elif nested.get("manifest") != _COVERAGE:
+            issues.append("NESTED_EXECUTION_INVALID_MANIFEST")
+        elif not _key(nested.get("inputs_hash")) or (
+            cov_ts is not None
+            and nested_ts == cov_ts
+            and "inputs_hash" in cov
+            and nested["inputs_hash"] != cov["inputs_hash"]
+        ):
+            issues.append("NESTED_EXECUTION_INVALID_HASH")
+        elif stamp := _report_time(nested, "NESTED_EXECUTION", now, is_paper_plane, issues):
+            add_total(nested, "NESTED_EXECUTION", stamp)
+
+    if ibkr:
+        account_id = ibkr.get("account_id")
+        if not is_paper_plane or not _matches_plane(ibkr, True):
+            issues.append("BROKER_PLANE_MISMATCH")
+        elif "paper_only" not in ibkr and "environment" not in ibkr:
+            issues.append("BROKER_PLANE_MISSING")
+        elif ibkr.get("account_alias") != "IBKR_DU_4002":
+            issues.append("BROKER_WRONG_ACCOUNT")
+        elif "account_id" in ibkr and (
+            not re.fullmatch(r"DU[0-9]{4,}", str(account_id))
+            or (broker_metrics or {}).get("account_id", account_id) != account_id
+        ):
+            issues.append("BROKER_INVALID_IDENTITY")
+        elif stamp := _report_time(ibkr, "BROKER", now, is_paper_plane, issues):
+            add_total(ibkr, "BROKER", stamp)
+
     if observer is not None:
-        gaps.append((Decimal(str(observer["unprotected_shares"])), observer))
-    # Prefer the latest dated observation when multiple sources report the same gap.
-    largest, stamp = max(
-        (
-            (value, _parse_utc_iso(source.get("generated_at_utc")))
-            for value, source in gaps
-            if value
-        ),
-        key=lambda pair: (pair[0], pair[1] or datetime.min.replace(tzinfo=UTC)),
-        default=(None, None),
-    )
+        stamp = _parse_utc_iso(observer["generated_at_utc"])
+        if stamp is not None:
+            reports.append((Decimal(str(observer["unprotected_shares"])), stamp, "OBSERVER"))
+
+    # Stable ties prefer the stated total to its rows. A zero is valid evidence
+    # but the original two fields remain positive-only for existing consumers.
+    amount, stamp, source = max(reports, key=lambda r: (r[0], r[1]), default=(None, None, None))
+    if amount is None:
+        status = "UNVERIFIED" if issues else "UNAVAILABLE"
+    else:
+        status = "REPORTED" if amount else "ZERO"
     return dict(
-        adverse_unprotected_shares=float(largest) if largest else None,
-        adverse_observed_at_utc=stamp.isoformat() if stamp else None,
+        adverse_unprotected_shares=float(amount) if amount else None,
+        adverse_observed_at_utc=stamp.isoformat() if amount and stamp else None,
+        adverse_source=source,
+        adverse_report_status=status,
+        adverse_unverified_count=len(issues),
+        adverse_unverified_reasons=sorted(set(issues)),
     )
 
 
@@ -2401,11 +2663,24 @@ def _paper_snapshot() -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, An
                 gap = sum(row["unprotected_shares_count"] for row in coverage.values())
             except _InvalidEvidence as exc:
                 reason = str(exc)
+        sources = (
+            ("coverage", "execution", "ibkr")
+            if account == "IBKR_DU_4002"
+            else ("coverage", "execution")
+        )
+        issues = [
+            error
+            for key, error in errors.items()
+            if key in sources and not error.endswith("_MISSING")
+        ]
+        metrics = _as_dict(_as_dict(docs["performance"].get("per_lane")).get(account))
         verdicts[account] = dict(
             protection_status="UNAVAILABLE" if reason else "CURRENT",
             protection_reason=reason,
             lossless_unprotected_shares=gap,
-            **_adverse_gap(cov, exe, broker),
+            **_adverse_gap(
+                cov, exe, broker, plane="PAPER", now=now, issues=issues, broker_metrics=metrics
+            ),
             reported_protection_failure=cov.get("all_shares_protected") is False,
         )
     return docs, verdicts
@@ -3472,98 +3747,9 @@ def multi_interval_sota_decisions() -> list[dict[str, Any]]:
 
 
 @app.get("/tier0/first-hint-unusual-volume")
-def first_hint_unusual_volume() -> list[dict[str, Any]]:
-    """Declarative First-Hint pre-parabolic unusual volume leaders & anomalies."""
-    movers_doc = _load_json(MANIFEST_DIR / "live_whole_market_movers_manifest.json", {})
-    if not isinstance(movers_doc, dict):
-        return []
-    bp_doc = _load_json(TV_PACK_DIR / "tv_alert_and_screener_blueprints.json", {})
-    bp_map = bp_doc if isinstance(bp_doc, dict) else {}
-    fh_rows = movers_doc.get("first_hint_unusual_volume_movers")
-    anom_rows = movers_doc.get("unusual_volume_anomalies")
-    fh_summary = _as_dict(movers_doc.get("first_hint_summary"))
-    fh_list = [r for r in (fh_rows if isinstance(fh_rows, list) else []) if isinstance(r, dict)]
-    anom_list = [
-        r for r in (anom_rows if isinstance(anom_rows, list) else []) if isinstance(r, dict)
-    ]
-    raw_disarmed = (
-        fh_summary.get("disarmed_false_alarms_count")
-        if fh_summary.get("disarmed_false_alarms_count") is not None
-        else (
-            movers_doc.get("disarmed_false_alarms_count")
-            if movers_doc.get("disarmed_false_alarms_count") is not None
-            else bp_map.get("disarmed_false_alarms_count")
-        )
-    )
-    summary_disarmed_count = _safe_int(
-        raw_disarmed, _count_disarmed_entries([*fh_list, *anom_list])
-    )
-    seen: set[tuple[str, str]] = set()
-    out: list[dict[str, Any]] = []
-    for row_kind, raw_list in (
-        ("FIRST_HINT_UV", fh_list),
-        ("UNUSUAL_VOL_ANOMALY", anom_list),
-    ):
-        for item in raw_list:
-            sym = str(item.get("symbol") or "").strip().upper()
-            if not sym or (row_kind, sym) in seen:
-                continue
-            seen.add((row_kind, sym))
-            mtf_sub = _as_dict(item.get("mtf_summary"))
-            hist_sub = _as_dict(item.get("historical_context"))
-            out.append(
-                _sanitize_tier1_obj(
-                    {
-                        "row_kind": row_kind,
-                        "symbol": sym,
-                        "side": str(item.get("side") or "LONG").strip().upper(),
-                        "last_price": _num(item.get("last_price"), 4, 0.0),
-                        "daily_change_pct": _num(item.get("daily_change_pct"), 4, 0.0),
-                        "tod_rvol": _num(item.get("tod_rvol"), 4, 0.0),
-                        "vol_buildup_ratio": _num(item.get("vol_buildup_ratio"), 4, 0.0),
-                        "hidden_vol_ratio": _num(
-                            item.get("hidden_volume_ratio")
-                            if item.get("hidden_volume_ratio") is not None
-                            else item.get("hidden_vol_ratio"),
-                            4,
-                            0.0,
-                        ),
-                        "darkpool_trf_ratio": _num(item.get("darkpool_trf_ratio"), 4, 0.0),
-                        "dollar_vol": _num(item.get("dollar_vol"), 2, 0.0),
-                        "spread_bps": _num(item.get("spread_bps"), 2, 0.0),
-                        "vwap_dist_pct": (
-                            _num(item.get("vwap_dist_pct"), 4)
-                            if item.get("vwap_dist_pct") is not None
-                            else None
-                        ),
-                        "mtf_sync_state": str(
-                            mtf_sub.get("mtf_sync_state")
-                            or item.get("mtf_sync_state")
-                            or fh_summary.get("mtf_sync_state")
-                            or "UNAVAILABLE"
-                        ),
-                        "mtf_alignment_score": (
-                            _num(mtf_sub.get("mtf_alignment_score"), 4)
-                            if mtf_sub.get("mtf_alignment_score") is not None
-                            else None
-                        ),
-                        "historical_edge_tier": str(
-                            mtf_sub.get("historical_edge_tier")
-                            or hist_sub.get("historical_edge_tier")
-                            or ""
-                        ),
-                        **_extract_decisive_fields(
-                            item, disarmed_false_alarms_count=summary_disarmed_count
-                        ),
-                        "semi_auto_confirmed": False,
-                        "paper_only": bool(movers_doc.get("paper_only", True)),
-                        "live_execution_enabled": bool(
-                            movers_doc.get("live_execution_enabled", False)
-                        ),
-                    }
-                )
-            )
-    return out
+def first_hint_unusual_volume(before: int | None = None) -> list[dict[str, Any]]:
+    """Newest scanner alerts first. Pass the last seq as before to read an older page."""
+    return _watched_display(history=True, before=before)
 
 
 @app.get("/tier0/tv-ecosystem-convergence")
@@ -3734,19 +3920,282 @@ def tv_ecosystem_convergence() -> list[dict[str, Any]]:
     return [_sanitize_tier1_obj(r) for r in rows]
 
 
-def _fetch_loopback_json(url: str, default: Any, timeout: float = 1.5) -> Any:
+_LOOPBACK_ALERT_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_DEFAULT_ALERTMANAGER_URLS: tuple[str, ...] = (
+    "http://127.0.0.1:19093",
+    "http://127.0.0.1:9093",
+)
+_DEFAULT_PROMETHEUS_URLS: tuple[str, ...] = (
+    "http://127.0.0.1:19090",
+    "http://127.0.0.1:9090",
+)
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Refuse all HTTP redirects fail-closed so loopback probes cannot bounce externally."""
+
+    def redirect_request(  # type: ignore[override]
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> None:
+        raise urllib.error.HTTPError(req.full_url, code, f"Redirect refused: {msg}", headers, fp)
+
+
+_NO_REDIRECT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
+
+
+def _normalize_loopback_service_url(raw: str) -> str | None:
+    """Validate an http/https loopback-only service base URL (fail-closed against SSRF)."""
+    text = raw.strip().rstrip("/")
+    if not text or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
+        return None
     try:
-        with urllib.request.urlopen(url, timeout=timeout) as resp:  # noqa: S310
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-    except (OSError, urllib.error.URLError, json.JSONDecodeError, ValueError):
-        return default
+        parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return None
+    if parsed.scheme not in {"http", "https"}:
+        return None
+    if parsed.username is not None or parsed.password is not None:
+        return None
+    if parsed.query or parsed.fragment:
+        return None
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_ALERT_HOSTS:
+        return None
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    path = parsed.path.rstrip("/")
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, path, "", ""))
+
+
+_ALLOWED_PROM_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "g0.expr",
+        "g0.tab",
+        "g0.stacked",
+        "g0.range_input",
+        "g0.end_input",
+        "g0.step_input",
+        "search",
+    }
+)
+
+
+def _sanitize_loopback_alert_url(raw: Any, fallback: str) -> str:
+    """Allow only credential-free loopback alert generator URLs with safe query keys."""
+    if not isinstance(raw, str):
+        return fallback
+    text = raw.strip()
+    if not text or any(ord(ch) <= 0x20 or ord(ch) == 0x7F for ch in text):
+        return fallback
+    try:
+        parsed = urllib.parse.urlsplit(text)
+        port = parsed.port
+    except ValueError:
+        return fallback
+    if parsed.scheme not in {"http", "https"}:
+        return fallback
+    if parsed.username is not None or parsed.password is not None:
+        return fallback
+    host = (parsed.hostname or "").lower()
+    if host not in _LOOPBACK_ALERT_HOSTS:
+        return fallback
+    safe_query = ""
+    if parsed.query:
+        pairs = urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+        if any(key.lower() not in _ALLOWED_PROM_QUERY_KEYS for key, _ in pairs):
+            return fallback
+        safe_query = urllib.parse.urlencode(pairs)
+    netloc = f"[{host}]" if ":" in host else host
+    if port is not None:
+        netloc = f"{netloc}:{port}"
+    return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, safe_query, ""))
+
+
+def _resolve_loopback_service_urls(
+    env_var: str, defaults: tuple[str, ...]
+) -> tuple[tuple[str, ...], str | None]:
+    raw = os.environ.get(env_var, "").strip()
+    if raw:
+        norm = _normalize_loopback_service_url(raw)
+        if norm is None:
+            return (), f"disallowed_url:{env_var}"
+        return (norm,), None
+    return defaults, None
+
+
+def _service_source_label(service: str, base_url: str | None, fallback_port: int) -> str:
+    if base_url:
+        try:
+            port = urllib.parse.urlsplit(base_url).port
+        except ValueError:
+            port = None
+        if port is not None:
+            return f"{service}:{port}"
+    return f"{service}:{fallback_port}"
+
+
+def _is_connect_unavailable_error(exc: BaseException) -> bool:
+    """Return True strictly for pre-connection transport refusal/unreachable errors."""
+    if isinstance(
+        exc, (TimeoutError, ConnectionResetError, BrokenPipeError, ConnectionAbortedError)
+    ):
+        return False
+    if isinstance(exc, (ConnectionRefusedError, socket.gaierror)):
+        return True
+    if isinstance(exc, OSError):
+        return exc.errno in {
+            errno.ECONNREFUSED,
+            errno.ENETUNREACH,
+            errno.EHOSTUNREACH,
+            errno.EADDRNOTAVAIL,
+        }
+    return False
+
+
+def _fetch_loopback_json_checked(
+    url: str,
+    *,
+    expected_type: type[Any] | None = None,
+    timeout: float = 1.5,
+) -> tuple[str, Any, str | None]:
+    """Fetch loopback JSON distinguishing connect refusal from header/body/HTTP/JSON faults."""
+    if _normalize_loopback_service_url(url) is None:
+        return "disallowed_url", None, "non_loopback_or_malformed_url"
+    try:
+        resp = _NO_REDIRECT_OPENER.open(url, timeout=timeout)  # noqa: S310
+    except urllib.error.HTTPError as exc:
+        return "http_error", None, f"http_{exc.code}"
+    except http.client.HTTPException as exc:
+        return "response_read_error", None, type(exc).__name__
+    except urllib.error.URLError as exc:
+        reason = getattr(exc, "reason", exc)
+        if isinstance(reason, BaseException) and _is_connect_unavailable_error(reason):
+            return "transport_error", None, type(reason).__name__
+        return "response_read_error", None, type(reason).__name__
+    except (OSError, TimeoutError) as exc:
+        if _is_connect_unavailable_error(exc):
+            return "transport_error", None, type(exc).__name__
+        return "response_read_error", None, type(exc).__name__
+    try:
+        with resp:
+            raw_body = resp.read().decode("utf-8", errors="replace")
+    except (http.client.HTTPException, OSError, TimeoutError) as exc:
+        return "response_read_error", None, type(exc).__name__
+    try:
+        parsed = json.loads(raw_body)
+    except (json.JSONDecodeError, ValueError):
+        return "invalid_json", None, "json_decode_error"
+    if expected_type is not None and not isinstance(parsed, expected_type):
+        return "invalid_json", None, f"unexpected_json_type:{type(parsed).__name__}"
+    return "ok", parsed, None
+
+
+def _fetch_loopback_json(url: str, default: Any, timeout: float = 1.5) -> Any:
+    status, parsed, _ = _fetch_loopback_json_checked(url, timeout=timeout)
+    return parsed if status == "ok" else default
+
+
+def _fetch_loopback_json_first(
+    base_urls: tuple[str, ...],
+    path: str,
+    default: Any,
+    *,
+    expected_type: type[Any] | None = None,
+    timeout: float = 1.5,
+) -> tuple[str | None, Any, str, str | None]:
+    """Try candidate loopback URLs, falling back ONLY on transport unavailability."""
+    last_status = "unavailable"
+    last_detail: str | None = "no_candidates"
+    for base in base_urls:
+        status, data, detail = _fetch_loopback_json_checked(
+            f"{base}{path}", expected_type=expected_type, timeout=timeout
+        )
+        if status == "ok":
+            return base, data, "ok", None
+        last_status, last_detail = status, detail
+        # Never mask a responding primary's HTTP/redirect/JSON fault with a stale legacy source.
+        if status != "transport_error":
+            return base, default, status, detail
+    return None, default, last_status, last_detail
 
 
 @app.get("/tier0/live-momentum-alerts")
 def live_momentum_alerts() -> list[dict[str, Any]]:
-    """Live Alertmanager (:9093/api/v2/alerts) + Prometheus (:9090/api/v1/rules) SOTA momentum & trailing alerts."""  # noqa: E501
+    """Live Alertmanager (:19093/:9093) + Prometheus (:19090/:9090) SOTA momentum & trailing alerts."""  # noqa: E501
     rows: list[dict[str, Any]] = []
-    am_alerts = _fetch_loopback_json("http://127.0.0.1:9093/api/v2/alerts", [])
+    am_candidates, am_cfg_err = _resolve_loopback_service_urls(
+        "TIER0_ALERTMANAGER_URL", _DEFAULT_ALERTMANAGER_URLS
+    )
+    prom_candidates, prom_cfg_err = _resolve_loopback_service_urls(
+        "TIER0_PROMETHEUS_URL", _DEFAULT_PROMETHEUS_URLS
+    )
+    if am_cfg_err:
+        am_base, am_alerts, am_status, am_detail = None, [], "disallowed_url", am_cfg_err
+    else:
+        am_base, am_alerts, am_status, am_detail = _fetch_loopback_json_first(
+            am_candidates, "/api/v2/alerts", [], expected_type=list
+        )
+    if prom_cfg_err:
+        prom_base, prom_rules, prom_status, prom_detail = None, {}, "disallowed_url", prom_cfg_err
+    else:
+        prom_base, prom_rules, prom_status, prom_detail = _fetch_loopback_json_first(
+            prom_candidates, "/api/v1/rules", {}, expected_type=dict
+        )
+        if prom_status == "ok":
+            raw_p_status = prom_rules.get("status") if isinstance(prom_rules, dict) else None
+            raw_p_data = prom_rules.get("data") if isinstance(prom_rules, dict) else None
+            if raw_p_status != "success":
+                err_msg = (
+                    prom_rules.get("error") or raw_p_status or "missing_status"
+                    if isinstance(prom_rules, dict)
+                    else "invalid_payload"
+                )
+                prom_status, prom_detail, prom_rules = "api_error", str(err_msg), {}
+            elif not isinstance(raw_p_data, dict) or not isinstance(raw_p_data.get("groups"), list):
+                prom_status, prom_detail, prom_rules = (
+                    "invalid_json",
+                    "missing_or_invalid_data_groups",
+                    {},
+                )
+    am_source = _service_source_label("alertmanager", am_base, 19093)
+    prom_source = _service_source_label("prometheus", prom_base, 19090)
+    prom_ui_base = prom_base or (
+        prom_candidates[0] if prom_candidates else _DEFAULT_PROMETHEUS_URLS[0]
+    )
+    for svc_name, svc_source, svc_status, svc_detail in (
+        ("ALERTMANAGER", am_source, am_status, am_detail),
+        ("PROMETHEUS", prom_source, prom_status, prom_detail),
+    ):
+        if svc_status != "ok":
+            rows.append(
+                {
+                    "source": svc_source,
+                    "alertname": f"{svc_name}_SOURCE_{svc_status.upper()}",
+                    "state": f"SOURCE_{svc_status.upper()}",
+                    "category": "source_health",
+                    "severity": "warning",
+                    "symbol_or_scope": "FARM",
+                    "session": "",
+                    "summary": (
+                        f"{svc_source} probe failed ({svc_status}: {svc_detail or 'unknown'})"
+                    ),
+                    "description": (
+                        "Fail-closed source health row: primary HTTP/JSON errors never fall back "
+                        "to legacy ports; unavailable sources never masquerade as healthy empty."
+                    ),
+                    "starts_at_utc": "",
+                    "source_url": f"{prom_ui_base}/alerts",
+                }
+            )
+
     seen_active: set[tuple[str, str]] = set()
     if isinstance(am_alerts, list):
         for al in am_alerts:
@@ -3760,7 +4209,7 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
             seen_active.add((alertname, sym))
             rows.append(
                 {
-                    "source": "alertmanager:9093",
+                    "source": am_source,
                     "alertname": alertname,
                     "state": str(st.get("state") or "active").upper(),
                     "category": str(labels.get("category") or "risk_ops"),
@@ -3770,11 +4219,12 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                     "summary": str(ann.get("summary") or alertname),
                     "description": str(ann.get("description") or ""),
                     "starts_at_utc": str(al.get("startsAt") or ""),
-                    "source_url": str(al.get("generatorURL") or "http://127.0.0.1:9090/alerts"),
+                    "source_url": _sanitize_loopback_alert_url(
+                        al.get("generatorURL"), f"{prom_ui_base}/alerts"
+                    ),
                 }
             )
 
-    prom_rules = _fetch_loopback_json("http://127.0.0.1:9090/api/v1/rules", {})
     groups = (prom_rules.get("data") or {}).get("groups") if isinstance(prom_rules, dict) else []
     if isinstance(groups, list):
         for grp in groups:
@@ -3801,7 +4251,7 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                         seen_active.add((rname, sym))
                         rows.append(
                             {
-                                "source": "prometheus:9090",
+                                "source": prom_source,
                                 "alertname": rname,
                                 "state": str(al.get("state") or rstate).upper(),
                                 "category": str(
@@ -3819,13 +4269,13 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                                     al_ann.get("description") or rann.get("description") or ""
                                 ),
                                 "starts_at_utc": str(al.get("activeAt") or ""),
-                                "source_url": f"http://127.0.0.1:9090/alerts?search={rname}",
+                                "source_url": f"{prom_ui_base}/alerts?search={rname}",
                             }
                         )
                 elif (rname, "FARM") not in seen_active:
                     rows.append(
                         {
-                            "source": "prometheus:9090",
+                            "source": prom_source,
                             "alertname": rname,
                             "state": f"{rstate} (health={rhealth})",
                             "category": str(rlabels.get("category") or "risk_ops"),
@@ -3835,7 +4285,7 @@ def live_momentum_alerts() -> list[dict[str, Any]]:
                             "summary": str(rann.get("summary") or rname),
                             "description": str(rann.get("description") or ""),
                             "starts_at_utc": str(rule.get("lastEvaluation") or ""),
-                            "source_url": f"http://127.0.0.1:9090/alerts?search={rname}",
+                            "source_url": f"{prom_ui_base}/alerts?search={rname}",
                         }
                     )
     state_rank = {"ACTIVE": 0, "FIRING": 1, "PENDING": 2}
@@ -3866,8 +4316,12 @@ def live_account_tier1_telemetry() -> dict[str, Any]:
     return _observer_snapshot()[0]
 
 
-def _observer_snapshot() -> tuple[dict[str, Any], dict[str, Any] | None]:
+def _observer_snapshot(
+    issues: list[str] | None = None,
+) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """Read once so current validity and adverse history describe the same file."""
+    if issues is None:
+        issues = []
     path = MANIFEST_DIR / _OBSERVER
     doc, reason = _read_evidence(path)
     now = datetime.now(UTC)
@@ -3930,7 +4384,7 @@ def _observer_snapshot() -> tuple[dict[str, Any], dict[str, Any] | None]:
             out = _sanitize_tier1_obj(doc)
             out.pop("protection_reason", None)
             out.update(read_only=True, orders_placed=0, manifest_source=str(path))
-            return out, _observer_gap(out, now)
+            return out, _observer_gap(out, now, issues)
         except _InvalidEvidence as exc:
             reason = str(exc)
     unavailable = dict(
@@ -3946,17 +4400,23 @@ def _observer_snapshot() -> tuple[dict[str, Any], dict[str, Any] | None]:
         open_positions=None,
         open_orders=None,
     )
-    if reason in ("STALE_TELEMETRY", "GUARD_FAULT", "INVALID_GUARD_AGE"):
-        return unavailable, _observer_gap(doc, now)
+    if doc.get("schema_version") == "tier0.live-account-tier1-telemetry.v1":
+        return unavailable, _observer_gap(doc, now, issues)
+    if reason != "MISSING":
+        issues.append(f"OBSERVER_{reason}")
     return unavailable, None
 
 
 def _live_snapshot() -> tuple[
     dict[str, Any], dict[str, Any], dict[str, Any], dict[str, dict[str, Any]], dict[str, Any]
 ]:
-    doc, observation = _observer_snapshot()
+    issues: list[str] = []
+    doc, observation = _observer_snapshot(issues)
     cov, cov_error = _read_evidence(LIVE_MANIFEST_DIR / _COVERAGE)
     exe, exe_error = _read_evidence(LIVE_MANIFEST_DIR / _EXECUTION)
+    for source, error in (("COVERAGE", cov_error), ("EXECUTION", exe_error)):
+        if error and error != "MISSING":
+            issues.append(f"{source}_{error}")
     reason = doc.get("protection_reason")
     coverage: dict[str, dict[str, Any]] = {}
     if not reason:
@@ -3972,9 +4432,13 @@ def _live_snapshot() -> tuple[
     assessment = dict(
         protection_status="UNAVAILABLE" if reason else "CURRENT",
         protection_reason=reason,
-        **_adverse_gap(cov, exe, {}, observer=observation),
+        **_adverse_gap(
+            cov, exe, {}, plane="LIVE", now=datetime.now(UTC), issues=issues, observer=observation
+        ),
         past_observer_gap=observation
-        if doc.get("protection_reason") or reason == "SESSION_CLOCK_MISMATCH"
+        if observation
+        and observation["unprotected_shares"]
+        and (doc.get("protection_reason") or reason == "SESSION_CLOCK_MISMATCH")
         else None,
         reported_protection_failure=cov.get("all_shares_protected") is False,
     )
@@ -5989,95 +6453,62 @@ def _parse_utc_iso(raw_ts: Any) -> datetime | None:
         return None
 
 
-_MOVERS_PARTIAL_PROTECTED_KEYS: frozenset[str] = frozenset(
-    {
-        "id",
-        "symbol",
-        "generation_hash",
-        "ranking_status",
-        "execution_state",
-        "protection_reason",
-        "feed_status",
-        "stream_channel",
-        "stream_source",
-        "stream_ts_utc",
-        "op",
-        "event",
-        "scan_id",
-        "as_of_utc",
-        "asof_utc",
-        "generated_at_utc",
-        "decision_scan_utc",
-    }
-)
+def _read_display_source(path: Path) -> dict[str, Any]:
+    doc = json.loads(
+        display_store.read_bytes(path),
+        object_pairs_hook=_unique_fields,
+        parse_float=_finite_float,
+        parse_constant=_finite_float,
+    )
+    if not isinstance(doc, dict) or not doc:
+        raise ValueError("invalid display source")
+    return doc
 
 
-def _resolve_movers_provenance() -> tuple[str, str, dict[str, str]]:
-    """Resolve shared (generation_hash, ranking_status, per-symbol feed_status) for movers."""
-    from tier0_sota.terminal.manifest import build_terminal_generation_manifest
-
-    manifest = build_terminal_generation_manifest(manifest_dir=MANIFEST_DIR)
-    ranking_status = str(manifest.ranking_status or "UNAVAILABLE")
-    feed_by_sym = {
-        sym: str(clock.feed_status) for sym, clock in manifest.symbol_feed_clocks.items()
-    }
-    return manifest.generation_hash, ranking_status, feed_by_sym
+def _watched_display(*, history: bool = False, before: int | None = None) -> list[dict[str, Any]]:
+    return movers.display(
+        MANIFEST_DIR,
+        [
+            LIVE_MANIFEST_DIR,
+            Path.home() / "sota-data",
+            *(
+                Path(os.environ[key])
+                for key in (
+                    "TIER0_DATA_ROOT",
+                    "TIER0_STATE_ROOT",
+                    "TIER0_MARKET_DATA_ROOT",
+                    "SOTA_DATA_ROOT",
+                )
+                if os.environ.get(key)
+            ),
+        ],
+        _read_display_source,
+        datetime.now(UTC),
+        history=history,
+        before=before,
+    )
 
 
 def _resolve_movers_disk_context(
     *,
     source: str = "valkey_pubsub",
     channel: str = "tier0:live:movers",
-    limit: int = 60,
 ) -> dict[str, Any]:
-    """Load authoritative disk provenance, scan timestamp, and rows for movers."""
-    from tier0_sota.terminal.manifest import build_terminal_generation_manifest
-
-    manifest = build_terminal_generation_manifest(manifest_dir=MANIFEST_DIR)
-    movers_doc = _load_json(MANIFEST_DIR / "live_whole_market_movers_manifest.json", {})
-    if not isinstance(movers_doc, dict):
-        movers_doc = {}
-    ranking_status = str(manifest.ranking_status or "UNAVAILABLE")
-    feed_by_sym = {
-        sym: str(clock.feed_status) for sym, clock in manifest.symbol_feed_clocks.items()
-    }
-    scan_dts = [
-        dt
-        for dt in (
-            _parse_utc_iso(movers_doc.get("generated_at_utc")),
-            _parse_utc_iso(movers_doc.get("as_of_utc")),
-            _parse_utc_iso(manifest.decision_scan_utc),
-        )
-        if dt is not None
-    ]
-    disk_scan_dt = max(scan_dts) if scan_dts else None
+    fields = {col["field"] for col in _FINOS_MOVERS_COLS} | {"scan_id", "history_status", "rank_5s"}
+    rows = _with_finos_id(
+        [{k: v for k, v in row.items() if k in fields} for row in _watched_display()],
+        "symbol",
+    )
     ts = _now_iso_utc()
-    raw_rows = live_movers()[:limit]
-    disk_rows: list[dict[str, Any]] = []
-    disk_by_sym: dict[str, dict[str, Any]] = {}
-    for row in raw_rows:
-        item = dict(row)
-        sym = str(item.get("symbol") or "").strip().upper()
-        if not sym:
-            continue
-        item["symbol"] = sym
-        item["id"] = sym
-        item["generation_hash"] = manifest.generation_hash
-        item["ranking_status"] = ranking_status
-        item["feed_status"] = feed_by_sym.get(sym, "UNAVAILABLE")
-        item["stream_channel"] = channel
-        item["stream_source"] = source
-        item["stream_ts_utc"] = ts
-        disk_rows.append(item)
-        disk_by_sym[sym] = item
+    for row in rows:
+        row.update(stream_channel=channel, stream_source=source, stream_ts_utc=ts)
+    first = rows[0]
     return {
-        "generation_hash": manifest.generation_hash,
-        "scan_id": str(manifest.scan_id or "").strip(),
-        "ranking_status": ranking_status,
-        "feed_by_sym": feed_by_sym,
-        "disk_scan_dt": disk_scan_dt,
-        "disk_rows": disk_rows,
-        "disk_by_sym": disk_by_sym,
+        "generation_hash": first.get("generation_hash"),
+        "scan_id": first.get("scan_id"),
+        "disk_scan_dt": _parse_utc_iso(first.get("generated_at_utc")),
+        "disk_rows": rows,
+        "disk_by_sym": {row["symbol"]: row for row in rows},
     }
 
 
@@ -6108,13 +6539,16 @@ def _is_stale_movers_valkey_payload(
 
 
 def _extract_movers_partial_fields(parsed: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: value
-        for key, value in parsed.items()
-        if key not in _MOVERS_PARTIAL_PROTECTED_KEYS
-        and value is not None
-        and key in {column["field"] for column in _FINOS_MOVERS_COLS}
-    }
+    # Valkey is a quote overlay only. It cannot attest a feed, rank or alert.
+    price = number(parsed.get("last_price"))
+    return {"last_price": price} if price is not None and price > 0 else {}
+
+
+def _with_quote(row: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    if row.get("feed_status") != "CURRENT" or row.get("drop_reason") == "halted":
+        return row
+    quote = _extract_movers_partial_fields(fields)
+    return row | quote | {"price_source": "Valkey quote only"} if quote else row
 
 
 def _normalize_auth_sig(sig: tuple[str, ...] | None) -> tuple[str, ...] | None:
@@ -6212,11 +6646,7 @@ def _apply_movers_partial_overlays(
             norm_ov_sig = _normalize_auth_sig(ov_auth_sig)
             if ov_gen != row_gen or ov_auth_sig != norm_ov_sig:
                 partial_overlays[rid] = (row_gen, ov_fields, norm_ov_sig)
-            merged = dict(row)
-            for key, value in ov_fields.items():
-                if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
-                    merged[key] = value
-            out.append(merged)
+            out.append(_with_quote(row, ov_fields))
         else:
             partial_overlays.pop(rid, None)
             out.append(row)
@@ -6409,31 +6839,26 @@ def _prepare_movers_partial_valkey_update(
         return None
     sym = str(parsed.get("symbol") or parsed.get("id") or "").strip().upper()
     disk_by_sym: dict[str, dict[str, Any]] = ctx["disk_by_sym"]
-    if not sym or sym not in disk_by_sym:
+    if (
+        not sym
+        or sym not in disk_by_sym
+        or not _extract_movers_partial_fields(parsed)
+        or disk_by_sym[sym]["feed_status"] != "CURRENT"
+        or disk_by_sym[sym].get("drop_reason") == "halted"
+        or parsed.get("delayed")
+        or parsed.get("synthetic")
+        or ("feed" in parsed and f"alpaca_{parsed['feed']}" != disk_by_sym[sym]["feed_source"])
+        or parsed.get("feed_source", disk_by_sym[sym]["feed_source"])
+        != disk_by_sym[sym]["feed_source"]
+    ):
         return None
 
     cur_gen = str(ctx["generation_hash"] or "").strip()
     norm_cur_sig = _normalize_auth_sig(current_auth_sig)
-    merged = dict(disk_by_sym[sym])
-    if existing_overlays is not None:
-        prev = existing_overlays.get(sym)
-        if prev is not None and _overlay_matches_authoritative(
-            ov_gen=prev[0],
-            ov_auth_sig=prev[2],
-            row_gen=cur_gen,
-            current_auth_sig=norm_cur_sig,
-            preserve_across_liveness=preserve_across_liveness,
-        ):
-            for key, value in prev[1].items():
-                if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
-                    merged[key] = value
-    for key, value in _extract_movers_partial_fields(parsed).items():
-        merged[key] = value
+    merged = _with_quote(disk_by_sym[sym], parsed)
     merged["symbol"] = sym
     merged["id"] = sym
     merged["generation_hash"] = cur_gen
-    merged["ranking_status"] = ctx["ranking_status"]
-    merged["feed_status"] = ctx["feed_by_sym"].get(sym, "UNAVAILABLE")
     merged["stream_channel"] = channel
     merged["stream_source"] = "valkey_pubsub"
     merged["stream_ts_utc"] = _now_iso_utc()
@@ -6452,11 +6877,7 @@ def _prepare_movers_partial_valkey_update(
                 current_auth_sig=norm_cur_sig,
                 preserve_across_liveness=preserve_across_liveness,
             ):
-                other = dict(row)
-                for key, value in ov_fields.items():
-                    if key not in _MOVERS_PARTIAL_PROTECTED_KEYS and value is not None:
-                        other[key] = value
-                disk_rows_with_overlay.append(other)
+                disk_rows_with_overlay.append(_with_quote(row, ov_fields))
             else:
                 disk_rows_with_overlay.append(row)
         else:
@@ -6468,32 +6889,8 @@ def _build_live_movers_stream_rows(
     *,
     source: str = "rest_snapshot",
     channel: str = "tier0:live:movers",
-    limit: int = 60,
 ) -> list[dict[str, Any]]:
-    ts = _now_iso_utc()
-    rows = live_movers()[:limit]
-    try:
-        gen_hash, ranking_status, feed_by_sym = _resolve_movers_provenance()
-    except (OSError, ValueError, RecursionError, OverflowError, TypeError):
-        return [
-            {
-                "symbol": "UNAVAILABLE",
-                "execution_state": "UNAVAILABLE",
-                "protection_reason": "INVALID_MOVERS_PROVENANCE",
-            }
-        ]
-    out: list[dict[str, Any]] = []
-    for row in rows:
-        item = dict(row)
-        sym = str(item.get("symbol") or "").strip().upper()
-        item["generation_hash"] = gen_hash
-        item["ranking_status"] = ranking_status
-        item["feed_status"] = feed_by_sym.get(sym, "UNAVAILABLE")
-        item["stream_channel"] = channel
-        item["stream_source"] = source
-        item["stream_ts_utc"] = ts
-        out.append(item)
-    return out
+    return _resolve_movers_disk_context(source=source, channel=channel)["disk_rows"]
 
 
 def _parse_utc_age_secs(raw_ts: Any, now_utc: datetime) -> float | None:
@@ -7271,7 +7668,9 @@ def _files_content_signature(paths: tuple[Path, ...]) -> tuple[str, ...]:
     digests: list[str] = []
     for path in paths:
         try:
-            if not path.stat().st_mode & 0o444:
+            if path.name in {movers.MOVERS, movers.RANKING, TERMINAL_FEED_MANIFEST_FILENAME}:
+                digests.append(hashlib.sha256(display_store.read_bytes(path)).hexdigest())
+            elif not path.stat().st_mode & 0o444:
                 digests.append("UNREADABLE")
             else:
                 digests.append(hashlib.sha256(path.read_bytes()).hexdigest())
@@ -7282,7 +7681,9 @@ def _files_content_signature(paths: tuple[Path, ...]) -> tuple[str, ...]:
 
 def _row_diff_fingerprint(row: dict[str, Any]) -> str:
     stable = {
-        k: v
+        k: int(v // 5)
+        if row.get("display_only") and k.endswith("_age_s") and isinstance(v, (int, float))
+        else v
         for k, v in row.items()
         if k not in ("stream_ts_utc", "stream_source", "stream_channel")
     }
@@ -7385,12 +7786,23 @@ def finos_live_positions() -> dict[str, Any]:
     }
 
 
+type MoversView = Literal["absolute", "gainers"]
+
+
+def _movers_view(view: MoversView, source: str) -> list[dict[str, Any]]:
+    rows = _build_live_movers_stream_rows(source=source, channel="tier0:live:movers")
+    if view == "gainers":
+        rows.sort(key=lambda row: (row["rank_signed"] == movers.NA, row["rank_signed"]))
+    return rows
+
+
 @app.get("/tier0/finos-live-movers")
-def finos_live_movers() -> dict[str, Any]:
-    """FINOS ag-grid@2.3.0 aggrid-livegrid initial snapshot for extreme movers."""
+def finos_live_movers(view: MoversView = "absolute") -> dict[str, Any]:
+    """Use separate sort columns so a quote upsert cannot switch the selected ranking."""
+    hidden = {"rank", "rank_1m"} if view == "gainers" else {"rank_signed", "rank_signed_1m"}
     return {
-        "columnDefs": _FINOS_MOVERS_COLS,
-        "rowData": _with_finos_id(_build_live_movers_stream_rows(), "symbol"),
+        "columnDefs": [col for col in _FINOS_MOVERS_COLS if col["field"] not in hidden],
+        "rowData": _movers_view(view, "rest_snapshot"),
         "gridOptions": {},
     }
 
@@ -7462,11 +7874,11 @@ async def _stream_finos_aggrid_ws(
         last_fingerprints[str(row["id"])] = _row_diff_fingerprint(row)
     await websocket.send_json({"op": "snapshot", "rows": initial_rows})
 
-    watched_dirs = {p.parent.resolve() for p in watch_paths}
+    watched_dirs = {p.parent.absolute() for p in watch_paths}
 
     def _on_feed_event(changed_path: Path) -> None:
         with contextlib.suppress(Exception):
-            if changed_path.parent.resolve() in watched_dirs:
+            if changed_path.parent.absolute() in watched_dirs:
                 loop.call_soon_threadsafe(wake_event.set)
 
     unsubscribe_feed = subscribe_terminal_feed_events(_on_feed_event)
@@ -7592,35 +8004,21 @@ async def ws_finos_live_positions(websocket: WebSocket) -> None:
 
 
 @app.websocket("/ws/finos_live_movers")
-async def ws_finos_live_movers(websocket: WebSocket) -> None:
+async def ws_finos_live_movers(websocket: WebSocket, view: MoversView = "absolute") -> None:
     """FINOS ag-grid@2.3.0 aggrid-livegrid WebSocket ({op: snapshot|upsert|remove}) for movers."""
     authoritative_movers_watch: tuple[Path, ...] = (
         MANIFEST_DIR / "live_whole_market_movers_manifest.json",
         MANIFEST_DIR / "grand_market_ranking_manifest.json",
     )
-    movers_watch: list[Path] = [
-        *authoritative_movers_watch,
-        MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME,
-        MANIFEST_DIR / _EXECUTION,
-        MANIFEST_DIR / _COVERAGE,
-    ]
-    live_feed_path = LIVE_MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME
-    if live_feed_path not in movers_watch:
-        movers_watch.append(live_feed_path)
+    movers_watch = (*authoritative_movers_watch, MANIFEST_DIR / TERMINAL_FEED_MANIFEST_FILENAME)
     await _stream_finos_aggrid_ws(
         websocket,
         channel="tier0:live:movers",
         row_id_col="symbol",
         watch_paths=tuple(movers_watch),
         authoritative_watch_paths=authoritative_movers_watch,
-        initial_fn=lambda: _build_live_movers_stream_rows(
-            source="initial_snapshot",
-            channel="tier0:live:movers",
-        ),
-        delta_fn=lambda: _build_live_movers_stream_rows(
-            source="manifest_mtime_delta",
-            channel="tier0:live:movers",
-        ),
+        initial_fn=lambda: _movers_view(view, "initial_snapshot"),
+        delta_fn=lambda: _movers_view(view, "manifest_mtime_delta"),
     )
 
 
@@ -7646,6 +8044,811 @@ async def ws_finos_live_tier1(websocket: WebSocket) -> None:
         ),
         sanitize_tier1=True,
     )
+
+
+_FINOS_AFTER_ALERT_RANK_COLS: list[dict[str, Any]] = [
+    {"field": "symbol", "headerName": "Symbol", "pinned": "left", "width": 100},
+    {"field": "side", "headerName": "Side", "width": 85},
+    {"field": "grand_rank", "headerName": "Rank", "width": 80},
+    {"field": "grand_rank_score", "headerName": "Grand Score", "width": 115},
+    {"field": "xs_pct_rank_1m", "headerName": "XS Pct 1m", "width": 105},
+    {"field": "xs_rank_jump_3m", "headerName": "XS Jump 3m", "width": 110},
+    {"field": "h128_advisory_band", "headerName": "H128 Band", "width": 150},
+    {"field": "mtf_alignment_ratio", "headerName": "MTF 5/5", "width": 95},
+    {"field": "det_pregate_verdict", "headerName": "DetPreGate", "width": 165},
+    {"field": "vpin", "headerName": "VPIN", "width": 90},
+    {"field": "shared_gate_eligible", "headerName": "Gate Elig", "width": 100},
+    {"field": "shared_gate_disarmed", "headerName": "Disarmed", "width": 95},
+    {"field": "open_alert_mtm_bps", "headerName": "Open MTM bps", "width": 125},
+    {"field": "mature_alert_count", "headerName": "Mature N", "width": 95},
+    {"field": "mfe_bps", "headerName": "MFE bps", "width": 105},
+    {"field": "mae_bps", "headerName": "MAE bps", "width": 105},
+    {"field": "net_expectancy_bps", "headerName": "Net Exp bps", "width": 120},
+    {"field": "profit_factor", "headerName": "PF", "width": 85},
+    {"field": "rule612_survival", "headerName": "R612 Surv", "width": 105},
+    {"field": "tca_shortfall_bps", "headerName": "TCA bps", "width": 100},
+    {"field": "compounding_verdict", "headerName": "Verdict", "width": 135},
+    {"field": "calibration_pin", "headerName": "Cal Pin", "width": 140},
+    {"field": "watched_alert_identity", "headerName": "Watched ID", "width": 200},
+    {"field": "ducklake_snapshot_version", "headerName": "DL Ver", "width": 85},
+]
+
+_FINOS_629B_CONFIRM_PHRASE = "CONFIRM PAPER ORDER"
+_FINOS_629B_PREVIEW_TTL_SECONDS = 120
+_FINOS_629B_LOCK = threading.Lock()
+_FINOS_629B_PREVIEW_CACHE: dict[str, dict[str, Any]] = {}
+_FINOS_629B_CONSUMED_EXPIRY: dict[str, datetime] = {}
+_FINOS_629B_LATEST_PREVIEW_BY_ALERT: dict[str, str] = {}
+_FINOS_629B_SUBMIT_RECEIPTS: dict[str, dict[str, Any]] = {}
+
+
+def _prune_629b_preview_cache_locked(now: datetime) -> None:
+    """Evict expired active previews and expired consumed token digests (bounded retention)."""
+    expired_tokens = [
+        tok
+        for tok, rec in _FINOS_629B_PREVIEW_CACHE.items()
+        if rec.get("consumed") is True or datetime.fromisoformat(rec["expires_at_utc"]) <= now
+    ]
+    for tok in expired_tokens:
+        _FINOS_629B_PREVIEW_CACHE.pop(tok, None)
+    stale_alerts = [
+        aid
+        for aid, tok in _FINOS_629B_LATEST_PREVIEW_BY_ALERT.items()
+        if tok not in _FINOS_629B_PREVIEW_CACHE
+    ]
+    for aid in stale_alerts:
+        _FINOS_629B_LATEST_PREVIEW_BY_ALERT.pop(aid, None)
+    expired_consumed = [dig for dig, exp in _FINOS_629B_CONSUMED_EXPIRY.items() if exp <= now]
+    for dig in expired_consumed:
+        _FINOS_629B_CONSUMED_EXPIRY.pop(dig, None)
+
+
+def _inspect_json_mapping_file(path: Path) -> tuple[bool, bool, dict[str, Any] | None]:
+    """Return (exists, is_valid_nonempty_dict, payload) without conflating missing vs malformed."""
+    exists = path.exists() or path.is_symlink()
+    if not exists:
+        return False, False, None
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+        return True, False, None
+    if isinstance(loaded, dict) and bool(loaded):
+        return True, True, loaded
+    return True, False, None
+
+
+def _resolve_watched_sqlite_path() -> Path:
+    """Prefer PR #374 private OpenBB display_store path; fallback to MANIFEST_DIR."""
+    primary = display_store.DISPLAY_ROOT / display_store.DATABASE
+    if primary.is_file():
+        return primary
+    return MANIFEST_DIR / display_store.DATABASE
+
+
+def _resolve_alert_ledger_sqlite_path() -> Path:
+    """Resolve the daemon's SQLite alert/outcome ledger path (env override or MANIFEST_DIR)."""
+    env_p = os.environ.get("TIER0_WSL_ALERT_LEDGER_DB", "").strip()
+    if env_p:
+        return Path(env_p)
+    return MANIFEST_DIR / "wsl_24x5_alert_ledger.sqlite3"
+
+
+def _build_live_after_alert_rank_rows(
+    *, source: str = "rest_snapshot", channel: str = "tier0:live:after_alert_rank"
+) -> list[dict[str, Any]]:
+    """Build live keyed leaderboard rows enforcing evaluate_shared_ranking_gate fail-closed."""
+    from tier0_sota.live.after_alert_manifest import (
+        AFTER_ALERT_LIVE_RANK_SCHEMA,
+        AFTER_ALERT_MANIFEST_FILENAME,
+        _inspect_watched_identity,
+        _parse_strict_utc_iso,
+        _validate_doc_temporal_bounds,
+        build_after_alert_performance_live_rank_manifest,
+        evaluate_shared_ranking_gate_unified,
+        load_mature_outcomes_from_alert_ledger,
+        load_watched_sqlite_alerts,
+        parse_canonical_scan_id,
+        parse_shared_ranking_gate_result,
+    )
+    from tier0_sota.live.ranking_contract import (
+        capture_observer_clock_evidence,
+    )
+    from tier0_sota.live.sip_outcome_grader import assert_sip_timestamp_allowed
+
+    manifest_doc = _load_json(MANIFEST_DIR / AFTER_ALERT_MANIFEST_FILENAME, {})
+    standalone_exists, has_standalone, standalone_ranking_doc = _inspect_json_mapping_file(
+        MANIFEST_DIR / "grand_market_ranking_manifest.json"
+    )
+    # P1-1: Malformed/truncated/null/[]/{}/bad-UTF8 standalone file MUST fail closed, never ignored.
+    standalone_malformed = standalone_exists and not has_standalone
+    movers_exists, has_movers, movers_doc = _inspect_json_mapping_file(
+        MANIFEST_DIR / "live_whole_market_movers_manifest.json"
+    )
+    movers_malformed = movers_exists and not has_movers
+    embedded_ranking = (
+        movers_doc.get("grand_market_ranking")
+        if has_movers
+        and movers_doc is not None
+        and isinstance(movers_doc.get("grand_market_ranking"), dict)
+        else None
+    )
+    has_embedded = isinstance(embedded_ranking, dict) and bool(embedded_ranking)
+    ranking_doc: dict[str, Any] = (
+        embedded_ranking
+        if has_embedded and embedded_ranking is not None
+        else (
+            standalone_ranking_doc if has_standalone and standalone_ranking_doc is not None else {}
+        )
+    )
+    standalone_arg: dict[str, Any] | None = (
+        standalone_ranking_doc
+        if (has_embedded and has_standalone and standalone_ranking_doc is not None)
+        else None
+    )
+    has_ranking = has_embedded or has_standalone
+    disk_file_invalid = standalone_malformed or movers_malformed
+
+    # R24: Capture observer clock FIRST, then validate with allow_occurrence_context=False
+    # alongside all live docs BEFORE gate evaluation OR cached leaderboard reuse.
+    obs_clock = (
+        capture_observer_clock_evidence()
+        if has_ranking and isinstance(ranking_doc.get("scan_clock_evidence"), dict)
+        else None
+    )
+    now_live = datetime.now(UTC)
+    obs_clock_temporally_ok = True
+    if obs_clock is not None:
+        if not isinstance(obs_clock, dict) or (
+            obs_clock.get("wall_utc") is None and obs_clock.get("captured_at_utc") is None
+        ):
+            obs_clock_temporally_ok = False
+        else:
+            obs_clock_temporally_ok = _validate_doc_temporal_bounds(
+                obs_clock,
+                mode="prospective_paper",
+                as_of_utc=now_live,
+                allow_occurrence_context=False,
+            )
+
+    # R9 #2 + R24: Apply document-level, row-level, & observer-clock temporal causality validation
+    # before evaluating the live gate or reusing ANY cached leaderboard data.
+    live_docs_temporally_ok = (
+        obs_clock_temporally_ok
+        and _validate_doc_temporal_bounds(
+            ranking_doc if has_ranking else None,
+            mode="prospective_paper",
+            as_of_utc=now_live,
+        )
+        and _validate_doc_temporal_bounds(
+            movers_doc if has_movers else None,
+            mode="prospective_paper",
+            as_of_utc=now_live,
+        )
+        and _validate_doc_temporal_bounds(
+            standalone_arg,
+            mode="prospective_paper",
+            as_of_utc=now_live,
+        )
+    )
+
+    # Enforce evaluate_shared_ranking_gate comparing embedded vs standalone scans.
+    live_view: dict[str, Any] | None = None
+    if has_ranking and live_docs_temporally_ok:
+        raw_cal = ranking_doc.get("calibration_pin")
+        cal_pin_arg = raw_cal if isinstance(raw_cal, dict) else None
+        raw_gate = evaluate_shared_ranking_gate_unified(
+            ranking_doc=ranking_doc,
+            movers_doc=movers_doc if has_movers else None,
+            standalone_ranking_doc=standalone_arg,
+            observed_clock=obs_clock,
+            calibration_pin=cal_pin_arg,
+        )
+        live_view = parse_shared_ranking_gate_result(raw_gate)
+
+    # P2-3 + R8 #6 + R9 #2/#4: Strictly validate cached manifest mode, strict RFC3339 timestamps
+    # (no +00:60 / OverflowError), UNCONDITIONAL <=180s freshness, row-level temporal validity,
+    # and complete matching live scan identity (scan_id + digest + ranking_generated_at_utc).
+    cached_manifest_valid = False
+    if (
+        live_docs_temporally_ok
+        and isinstance(manifest_doc, dict)
+        and manifest_doc.get("schema_version") == AFTER_ALERT_LIVE_RANK_SCHEMA
+        and isinstance(manifest_doc.get("rows"), list)
+        and manifest_doc.get("mode") == "prospective_paper"
+    ):
+        cached_gen_dt = _parse_strict_utc_iso(manifest_doc.get("generated_at_utc"))
+        if cached_gen_dt is not None:
+            try:
+                assert_sip_timestamp_allowed(
+                    cached_gen_dt, mode="prospective_paper", context="cached_leaderboard_manifest"
+                )
+                cached_temporal_ok = (
+                    cached_gen_dt <= now_live
+                    and (now_live - cached_gen_dt) <= timedelta(seconds=180)
+                    and _validate_doc_temporal_bounds(
+                        manifest_doc,
+                        mode="prospective_paper",
+                        as_of_utc=cached_gen_dt,
+                        allow_occurrence_context=False,
+                    )
+                )
+            except ValueError:
+                cached_temporal_ok = False
+        else:
+            cached_temporal_ok = False
+
+        if cached_temporal_ok and cached_gen_dt is not None:
+            from tier0_sota.live.ranking_contract import is_valid_sha256_hex
+
+            identity_ok = True
+            cached_scan_id = manifest_doc.get("scan_id")
+            cached_digest = manifest_doc.get("ranking_scan_code_digest")
+            raw_cached_rank_gen = manifest_doc.get("ranking_generated_at_utc")
+            cached_rank_gen_dt: datetime | None = None
+
+            # R10 #5 + R11 #3/#4: Strictly validate zero-offset UTC timestamps, canonical
+            # "<64-hex>@<utc>" scan_id format, and generation ordering independently of live files.
+            if raw_cached_rank_gen is not None:
+                cached_rank_gen_dt = _parse_strict_utc_iso(raw_cached_rank_gen)
+                if cached_rank_gen_dt is None or cached_rank_gen_dt > cached_gen_dt:
+                    identity_ok = False
+                else:
+                    try:
+                        assert_sip_timestamp_allowed(
+                            cached_rank_gen_dt,
+                            mode="prospective_paper",
+                            context="cached_leaderboard_ranking_generated_at",
+                        )
+                    except ValueError:
+                        identity_ok = False
+            if cached_digest is not None and not is_valid_sha256_hex(cached_digest):
+                identity_ok = False
+
+            if cached_scan_id is not None:
+                parsed_sid = parse_canonical_scan_id(
+                    cached_scan_id,
+                    mode="prospective_paper",
+                    as_of_utc=cached_gen_dt,
+                    context="cached_leaderboard_scan_id",
+                )
+                if parsed_sid is None:
+                    identity_ok = False
+                else:
+                    sid_digest, sid_dt = parsed_sid
+                    if cached_digest is not None and sid_digest != cached_digest:
+                        identity_ok = False
+                    if cached_rank_gen_dt is not None and sid_dt != cached_rank_gen_dt:
+                        identity_ok = False
+
+            # R12 #6 + R13 #7 + R16 #4: Validate every cached row scan_id AND watched_alert_identity
+            # (with effective scan_id) before accepting cached rows.
+            if identity_ok:
+                for raw_row in manifest_doc["rows"]:
+                    if not isinstance(raw_row, dict):
+                        continue
+                    row_sid = raw_row.get("scan_id")
+                    if row_sid is not None and (
+                        parse_canonical_scan_id(
+                            row_sid,
+                            mode="prospective_paper",
+                            as_of_utc=cached_gen_dt,
+                            context="cached_leaderboard_row_scan_id",
+                        )
+                        is None
+                    ):
+                        identity_ok = False
+                        break
+                    w_ident = raw_row.get("watched_alert_identity")
+                    if w_ident is not None:
+                        if not isinstance(w_ident, str) or not w_ident.strip():
+                            identity_ok = False
+                            break
+                        w_ok, eff_w_sid = _inspect_watched_identity(
+                            identity=w_ident,
+                            symbol=str(raw_row.get("symbol") or ""),
+                            feed=str(raw_row.get("feed") or ""),
+                            pool=str(raw_row.get("pool") or ""),
+                            stage=(
+                                str(raw_row.get("stage"))
+                                if raw_row.get("stage") is not None
+                                else None
+                            ),
+                            scan_id=row_sid if isinstance(row_sid, str) else None,
+                        )
+                        if not w_ok or (
+                            eff_w_sid is not None
+                            and parse_canonical_scan_id(
+                                eff_w_sid,
+                                mode="prospective_paper",
+                                as_of_utc=cached_gen_dt,
+                                context="cached_leaderboard_watched_scan_id",
+                            )
+                            is None
+                        ):
+                            identity_ok = False
+                            break
+
+            if identity_ok and has_ranking:
+                live_scan_id = live_view["scan_id"] if live_view is not None else None
+                live_digest = ranking_doc.get("scan_code_digest")
+                live_rank_gen_dt = _parse_strict_utc_iso(ranking_doc.get("generated_at_utc"))
+                # Require COMPLETE matching identity on ranked cache reuse.
+                if (
+                    not live_scan_id
+                    or cached_scan_id != live_scan_id
+                    or not isinstance(live_digest, str)
+                    or not live_digest.strip()
+                    or cached_digest != live_digest
+                    or live_rank_gen_dt is None
+                    or cached_rank_gen_dt is None
+                    or cached_rank_gen_dt != live_rank_gen_dt
+                    or cached_gen_dt < live_rank_gen_dt
+                ):
+                    identity_ok = False
+            cached_manifest_valid = identity_ok
+
+    if cached_manifest_valid:
+        dl_ver = manifest_doc.get("ducklake_snapshot_version")
+        live_available = (
+            bool(live_view["source_available"]) and not disk_file_invalid
+            if live_view is not None
+            else False
+        )
+        live_disarmed: set[str] = (
+            set(live_view["disarmed_symbols"]) if live_view is not None else set()
+        )
+        live_rows_map: dict[str, Any] = (
+            dict(live_view["rows_by_sym"]) if live_view is not None else {}
+        )
+
+        out: list[dict[str, Any]] = []
+        for raw in manifest_doc["rows"]:
+            if not isinstance(raw, dict):
+                continue
+            row = dict(raw)
+            sym = str(row.get("symbol") or "").strip().upper()
+            if not sym:
+                continue
+            if live_view is not None and not disk_file_invalid:
+                g_row = live_rows_map.get(sym)
+                is_disarmed = sym in live_disarmed or (
+                    isinstance(g_row, dict) and bool(g_row.get("disarmed"))
+                )
+                is_eligible = (
+                    live_available
+                    and isinstance(g_row, dict)
+                    and bool(g_row.get("eligible"))
+                    and not is_disarmed
+                )
+                raw_auth = (
+                    g_row.get("entry_authorized_by_side") if isinstance(g_row, dict) else None
+                )
+                auth_map = raw_auth if isinstance(raw_auth, dict) else {}
+                row["shared_gate_disarmed"] = is_disarmed
+                row["shared_gate_eligible"] = is_eligible
+                row["shared_gate_entry_authorized_long"] = (
+                    live_available and bool(auth_map.get("LONG", False)) and not is_disarmed
+                )
+                row["shared_gate_entry_authorized_short"] = (
+                    live_available and bool(auth_map.get("SHORT", False)) and not is_disarmed
+                )
+                if is_disarmed:
+                    row["compounding_verdict"] = "QUARANTINE"
+            else:
+                # Fail-closed: malformed standalone/movers OR missing live gate clears eligibility.
+                row["shared_gate_eligible"] = False
+                row["shared_gate_entry_authorized_long"] = False
+                row["shared_gate_entry_authorized_short"] = False
+            row["ducklake_snapshot_version"] = dl_ver
+            row["stream_source"] = source
+            row["stream_channel"] = channel
+            out.append(row)
+        return out
+
+    watched_alerts = load_watched_sqlite_alerts(_resolve_watched_sqlite_path())
+    mature_outcomes = load_mature_outcomes_from_alert_ledger(
+        _resolve_alert_ledger_sqlite_path(),
+        mode="prospective_paper",
+        as_of_utc=now_live,
+    )
+    if not has_ranking and not watched_alerts and not mature_outcomes:
+        return []
+
+    built = build_after_alert_performance_live_rank_manifest(
+        ranking_doc=ranking_doc if has_ranking else {},
+        movers_doc=movers_doc if has_movers else None,
+        standalone_ranking_doc=standalone_arg,
+        mature_outcomes=mature_outcomes,
+        watched_alerts=watched_alerts,
+        observed_clock=obs_clock,
+        now_utc=now_live,
+    )
+    dumped = built.model_dump(mode="json")
+    rows_out: list[dict[str, Any]] = []
+    for item in dumped.get("rows") or []:
+        row = dict(item)
+        if disk_file_invalid or not live_docs_temporally_ok:
+            # P1-1: Malformed standalone or movers JSON on disk forces fail-closed eligibility.
+            row["shared_gate_eligible"] = False
+            row["shared_gate_entry_authorized_long"] = False
+            row["shared_gate_entry_authorized_short"] = False
+        row["ducklake_snapshot_version"] = dumped.get("ducklake_snapshot_version")
+        row["stream_source"] = source
+        row["stream_channel"] = channel
+        rows_out.append(row)
+    return rows_out
+
+
+@app.get("/tier0/finos-live-after-alert-rank")
+def finos_live_after_alert_rank() -> dict[str, Any]:
+    """FINOS ag-grid@2.3.0 aggrid-livegrid snapshot for after-alert performance & live rank."""
+    rows = _build_live_after_alert_rank_rows(
+        source="rest_snapshot", channel="tier0:live:after_alert_rank"
+    )
+    return {
+        "columnDefs": _FINOS_AFTER_ALERT_RANK_COLS,
+        "rowData": _with_finos_id(rows, "symbol"),
+        "gridOptions": {},
+    }
+
+
+@app.websocket("/ws/finos_live_after_alert_rank")
+async def ws_finos_live_after_alert_rank(websocket: WebSocket) -> None:
+    """FINOS ag-grid@2.3.0 WebSocket ({op: snapshot|upsert|remove}) over Valkey pub/sub."""
+    from tier0_sota.live.after_alert_manifest import (
+        AFTER_ALERT_MANIFEST_FILENAME,
+        VALKEY_AFTER_ALERT_RANK_CHANNEL,
+    )
+
+    watch_paths: tuple[Path, ...] = (
+        MANIFEST_DIR / AFTER_ALERT_MANIFEST_FILENAME,
+        MANIFEST_DIR / "grand_market_ranking_manifest.json",
+        MANIFEST_DIR / "live_whole_market_movers_manifest.json",
+        _resolve_watched_sqlite_path(),
+        _resolve_alert_ledger_sqlite_path(),
+    )
+    await _stream_finos_aggrid_ws(
+        websocket,
+        channel=VALKEY_AFTER_ALERT_RANK_CHANNEL,
+        row_id_col="symbol",
+        watch_paths=watch_paths,
+        initial_fn=lambda: _build_live_after_alert_rank_rows(
+            source="initial_snapshot", channel=VALKEY_AFTER_ALERT_RANK_CHANNEL
+        ),
+        delta_fn=lambda: _build_live_after_alert_rank_rows(
+            source="manifest_mtime_delta", channel=VALKEY_AFTER_ALERT_RANK_CHANNEL
+        ),
+    )
+
+
+def _find_staged_629b_preset(alert_id: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Delegate strictly to execution._load_staged_tv_preset so preview == submit SSOT."""
+    from tier0_sota.live.execution import _load_staged_tv_preset
+
+    clean_id = alert_id.strip()
+    if not clean_id:
+        return None, None
+    try:
+        preset, path = _load_staged_tv_preset(MANIFEST_DIR, clean_id)
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except ValueError:
+        return None, None
+    return preset, path.name
+
+
+def _preset_payload_sha256(preset: dict[str, Any]) -> str:
+    canonical = json.dumps(dict(preset), sort_keys=True, default=str)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def _parse_629b_positive_int_qty(raw_qty: Any) -> int:
+    """Strictly parse positive integer share quantity (rejects bools and fractional numbers)."""
+    if isinstance(raw_qty, bool):
+        raise HTTPException(status_code=400, detail="qty must be a positive integer")
+    if isinstance(raw_qty, int):
+        qty = raw_qty
+    elif isinstance(raw_qty, str) and re.fullmatch(r"[0-9]+", raw_qty.strip()):
+        qty = int(raw_qty.strip())
+    else:
+        raise HTTPException(
+            status_code=400,
+            detail="qty must be an exact positive integer (fractional quantities rejected)",
+        )
+    if qty < 1:
+        raise HTTPException(status_code=400, detail="qty must be >= 1")
+    return qty
+
+
+def _assert_629b_paper_only_account(target_account: str) -> str:
+    from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES
+
+    if os.environ.get("LIVE_EXECUTION_ENABLED", "").strip().lower() == "true":
+        raise HTTPException(
+            status_code=403,
+            detail="Refused 629B order action while LIVE_EXECUTION_ENABLED=true",
+        )
+    acct = target_account.strip().upper()
+    if acct not in ALPACA_LANE_PROFILES:
+        allowed = ", ".join(sorted(ALPACA_LANE_PROFILES))
+        raise HTTPException(
+            status_code=403,
+            detail=f"Refused non-paper target_account={target_account!r}; allowed: {allowed}",
+        )
+    return acct
+
+
+@app.get("/tier0/629b-paper-order/staged")
+def finos_629b_staged_presets() -> list[dict[str, Any]]:
+    """Read-only GET listing staged paper presets plus active 629B preview/submit state."""
+    base_rows = tv_staged_presets()
+    now = datetime.now(UTC)
+    enriched: list[dict[str, Any]] = []
+    with _FINOS_629B_LOCK:
+        _prune_629b_preview_cache_locked(now)
+        for row in base_rows:
+            item = dict(row)
+            aid = str(item.get("alert_id") or "").strip()
+            latest_tok = _FINOS_629B_LATEST_PREVIEW_BY_ALERT.get(aid.lower())
+            preview = _FINOS_629B_PREVIEW_CACHE.get(latest_tok) if latest_tok else None
+            active_preview = (
+                preview
+                if preview is not None
+                and not preview.get("consumed", False)
+                and datetime.fromisoformat(preview["expires_at_utc"]) > now
+                else None
+            )
+            receipt = _FINOS_629B_SUBMIT_RECEIPTS.get(aid.lower())
+            # P2-4: Never disclose active single-use preview_token via read-only staged GET!
+            item["preview_active"] = active_preview is not None
+            item["preview_expires_at_utc"] = (
+                active_preview["expires_at_utc"] if active_preview else None
+            )
+            item["preview_rule612_stop"] = (
+                active_preview["rule612_stop_price"] if active_preview else None
+            )
+            item["preview_target_account"] = (
+                active_preview["target_account"] if active_preview else ""
+            )
+            item["preview_dry_run"] = active_preview["dry_run"] if active_preview else None
+            item["submit_status"] = (
+                str(receipt.get("status") or "SUBMITTED")
+                if receipt
+                else ("PREVIEWED" if active_preview else "STAGED_AWAITING_PREVIEW")
+            )
+            item["paper_only"] = True
+            item["live_execution_enabled"] = False
+            enriched.append(item)
+    return enriched
+
+
+@app.post("/tier0/629b-paper-order/preview")
+def finos_629b_preview_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
+    """Step 1 (ADR-0038 629B): Read-only POST preview (0 broker calls) issuing single-use token."""
+    from tier0_sota import risk as _risk
+    from tier0_sota.live.ranking_contract import RISK_KERNEL_SHA256
+    from tier0_sota.tv.bridge import refuse_live_endpoints
+
+    alert_id = str(payload.get("alert_id") or "").strip()
+    qty = _parse_629b_positive_int_qty(payload.get("qty", 1))
+
+    if "dry_run" not in payload or not isinstance(payload.get("dry_run"), bool):
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit boolean dry_run is required on 629B preview",
+        )
+    dry_run: bool = payload["dry_run"]
+
+    target_account = _assert_629b_paper_only_account(
+        str(payload.get("target_account") or "ALPACA_PA1")
+    )
+    preset, source_file = _find_staged_629b_preset(alert_id)
+    if preset is None:
+        raise HTTPException(status_code=404, detail=f"Staged preset not found: {alert_id!r}")
+    if preset.get("semi_auto_confirmed") is not False:
+        raise HTTPException(
+            status_code=403, detail="Staged preset must retain semi_auto_confirmed=False"
+        )
+    try:
+        refuse_live_endpoints(preset)
+    except Exception as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    raw_side = str(preset.get("side") or "BUY").strip().upper()
+    risk_side: Literal["LONG", "SHORT"] = "SHORT" if raw_side in ("SELL", "SHORT") else "LONG"
+    raw_px = preset.get("trigger_price") or preset.get("price") or preset.get("entry_price")
+    try:
+        entry_dec = Decimal(str(raw_px))
+        if not entry_dec.is_finite() or entry_dec <= Decimal("0"):
+            raise ValueError("trigger_price must be positive")
+    except Exception as exc:
+        raise HTTPException(
+            status_code=400, detail=f"Invalid trigger_price in preset: {raw_px!r}"
+        ) from exc
+
+    raw_stop = preset.get("stop_price")
+    desired_stop: Decimal | None = None
+    if raw_stop is not None:
+        try:
+            cand = Decimal(str(raw_stop))
+            if (
+                cand.is_finite()
+                and cand > Decimal("0")
+                and (
+                    (risk_side == "LONG" and cand < entry_dec)
+                    or (risk_side == "SHORT" and cand > entry_dec)
+                )
+            ):
+                desired_stop = cand
+        except Exception:
+            desired_stop = None
+
+    rule612_stop = _risk.compute_capped_stop_price(entry_dec, risk_side, desired_stop=desired_stop)
+    now = datetime.now(UTC)
+    expires = now + timedelta(seconds=_FINOS_629B_PREVIEW_TTL_SECONDS)
+    token = secrets.token_hex(16)
+    preset_sha = _preset_payload_sha256(preset)
+    preview_doc = {
+        "schema_version": "tier0.finos-629b-paper-preview.v1",
+        "alert_id": alert_id,
+        "symbol": str(preset.get("symbol") or "").strip().upper(),
+        "side": raw_side,
+        "qty": qty,
+        "target_account": target_account,
+        "dry_run": dry_run,
+        "source_file": source_file,
+        "entry_price": str(entry_dec),
+        "rule612_stop_price": str(rule612_stop),
+        "preview_token": token,
+        "preset_sha256": preset_sha,
+        "risk_kernel_sha256": RISK_KERNEL_SHA256,
+        "broker_calls": 0,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "confirm_phrase_required": _FINOS_629B_CONFIRM_PHRASE,
+        "previewed_at_utc": now.isoformat(),
+        "expires_at_utc": expires.isoformat(),
+        "consumed": False,
+        "message": (
+            f"Paper preview ready for {preset.get('symbol')} qty={qty} on {target_account} "
+            f"(dry_run={dry_run}, Rule-612 stop={rule612_stop}, 0 broker calls, "
+            f"TTL={_FINOS_629B_PREVIEW_TTL_SECONDS}s). Single-use token: {token}"
+        ),
+    }
+    with _FINOS_629B_LOCK:
+        _prune_629b_preview_cache_locked(now)
+        _FINOS_629B_PREVIEW_CACHE[token] = dict(preview_doc)
+        _FINOS_629B_LATEST_PREVIEW_BY_ALERT[alert_id.strip().lower()] = token
+    # Return public view without internal mutable flag
+    resp_doc = dict(preview_doc)
+    resp_doc.pop("consumed", None)
+    return resp_doc
+
+
+@app.post("/tier0/629b-paper-order/submit")
+def finos_629b_submit_paper_order(payload: dict[str, Any]) -> dict[str, Any]:
+    """Step 2 (ADR-0038 629B): Single-use, expiry-bound, mode-bound paper submission."""
+    from tier0_sota.live.execution import submit_confirmed_tv_preset_paper
+    from tier0_sota.live.ranking_contract import RISK_KERNEL_SHA256
+
+    alert_id = str(payload.get("alert_id") or "").strip()
+    qty = _parse_629b_positive_int_qty(payload.get("qty", 1))
+
+    if "dry_run" not in payload or not isinstance(payload.get("dry_run"), bool):
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit boolean dry_run is required on 629B submit (never defaults to live)",
+        )
+    dry_run: bool = payload["dry_run"]
+
+    target_account = _assert_629b_paper_only_account(
+        str(payload.get("target_account") or "ALPACA_PA1")
+    )
+    if payload.get("confirm_paper_only") is not True:
+        raise HTTPException(
+            status_code=400,
+            detail="Explicit confirm_paper_only=true checkbox confirmation is required",
+        )
+    phrase = str(payload.get("human_confirm_phrase") or "").strip()
+    if phrase != _FINOS_629B_CONFIRM_PHRASE:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Human confirmation phrase must equal {_FINOS_629B_CONFIRM_PHRASE!r}",
+        )
+
+    preset, _source_file = _find_staged_629b_preset(alert_id)
+    if preset is None:
+        raise HTTPException(status_code=404, detail=f"Staged preset not found: {alert_id!r}")
+    current_preset_sha = _preset_payload_sha256(preset)
+    supplied_token = str(payload.get("preview_token") or "").strip()
+    now = datetime.now(UTC)
+
+    tok_digest = (
+        hashlib.sha256(supplied_token.encode("utf-8")).hexdigest() if supplied_token else ""
+    )
+    with _FINOS_629B_LOCK:
+        # Check expiry/consumed state BEFORE evicting so caller gets accurate 409 reason.
+        record = _FINOS_629B_PREVIEW_CACHE.get(supplied_token) if supplied_token else None
+        consumed_exp = _FINOS_629B_CONSUMED_EXPIRY.get(tok_digest) if tok_digest else None
+        if record is None:
+            _prune_629b_preview_cache_locked(now)
+            if consumed_exp is not None and consumed_exp > now:
+                raise HTTPException(
+                    status_code=409,
+                    detail="preview_token already consumed (single-use confirmation enforced)",
+                )
+            raise HTTPException(
+                status_code=409,
+                detail="Unknown preview_token; run Step 1 POST /tier0/629b-paper-order/preview first",  # noqa: E501
+            )
+        rec_expiry = datetime.fromisoformat(record["expires_at_utc"])
+        if record.get("consumed") is True:
+            _prune_629b_preview_cache_locked(now)
+            raise HTTPException(
+                status_code=409,
+                detail="preview_token already consumed (single-use confirmation enforced)",
+            )
+        if rec_expiry <= now:
+            _FINOS_629B_PREVIEW_CACHE.pop(supplied_token, None)
+            _prune_629b_preview_cache_locked(now)
+            raise HTTPException(
+                status_code=409,
+                detail="preview_token expired; re-run Step 1 preview",
+            )
+        if (
+            str(record.get("alert_id") or "").strip().lower() != alert_id.strip().lower()
+            or record.get("qty") != qty
+            or record.get("target_account") != target_account
+            or record.get("dry_run") is not dry_run
+            or record.get("preset_sha256") != current_preset_sha
+            or record.get("risk_kernel_sha256") != RISK_KERNEL_SHA256
+        ):
+            _prune_629b_preview_cache_locked(now)
+            raise HTTPException(
+                status_code=409,
+                detail="preview_token binding mismatch (alert_id/qty/account/dry_run/preset changed)",  # noqa: E501
+            )
+        # Single-use: evict active token immediately BEFORE invoking submission choke point
+        # and retain only its SHA-256 digest until original TTL expires.
+        _FINOS_629B_PREVIEW_CACHE.pop(supplied_token, None)
+        if _FINOS_629B_LATEST_PREVIEW_BY_ALERT.get(alert_id.strip().lower()) == supplied_token:
+            _FINOS_629B_LATEST_PREVIEW_BY_ALERT.pop(alert_id.strip().lower(), None)
+        _FINOS_629B_CONSUMED_EXPIRY[tok_digest] = rec_expiry
+        _prune_629b_preview_cache_locked(now)
+
+    try:
+        receipt = submit_confirmed_tv_preset_paper(
+            MANIFEST_DIR,
+            alert_id=alert_id,
+            qty=qty,
+            dry_run=dry_run,
+            target_account=target_account,
+            expected_preset_sha256=current_preset_sha,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    except (ValueError, FileNotFoundError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    out = {
+        "schema_version": "tier0.finos-629b-paper-submit.v1",
+        "alert_id": alert_id,
+        "qty": qty,
+        "target_account": target_account,
+        "dry_run": dry_run,
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "status": "DRY_RUN_VERIFIED" if dry_run else "SUBMITTED_PAPER",
+        "receipt": receipt,
+        "submitted_at_utc": datetime.now(UTC).isoformat(),
+        "message": (
+            f"629B paper preset {'dry-run verified' if dry_run else 'submitted'} "
+            f"for {alert_id} (qty={qty}, account={target_account})"
+        ),
+    }
+    with _FINOS_629B_LOCK:
+        _FINOS_629B_SUBMIT_RECEIPTS[alert_id.strip().lower()] = out
+    return out
 
 
 def _load_finos_catalyst_schedule() -> dict[str, Any]:
@@ -7769,6 +8972,128 @@ def get_catalyst_research_insights() -> list[dict[str, Any]]:
 def get_catalyst_schedule_full() -> dict[str, Any]:
     """Full declarative tier0.finos-catalyst-schedule.v1 payload."""
     return _sanitize_tier1_obj(_load_finos_catalyst_schedule())
+
+
+# Desk 977/e34122 and e34123. Project measurements explicitly, before ordering or slicing.
+_SYMBOL_MEASUREMENTS = (
+    "symbol",
+    "exchange",
+    "last_price",
+    "daily_chg_pct",
+    "intraday_from_open_pct",
+    "tod_rvol",
+    "dollar_vol",
+    "spread_bps",
+    "vol_buildup_ratio",
+    "hidden_volume_ratio",
+    "darkpool_trf_ratio",
+    "natr_pct",
+    "vwap_dist_pct",
+    "avwap_dist_pct",
+    "mtf_aligned_intervals",
+    "wick_rejection_ratio",
+    "disarm_count",
+    "sigma_breakout",
+)
+
+
+def _load_finos_all_market_5pillar_snapshot() -> dict[str, Any]:
+    from tier0_sota.live.all_market_sector_ranker import (
+        load_live_all_market_5pillar_snapshot,
+    )
+
+    return load_live_all_market_5pillar_snapshot(
+        MANIFEST_DIR.parent,
+        manifest_dir=MANIFEST_DIR,
+    )
+
+
+@app.get("/tier0/finos-all-market-5pillar")
+def get_finos_all_market_5pillar(
+    exclude_etf: bool = False,
+    min_price: float = 0.0,
+    limit: int = 250,
+) -> list[dict[str, Any]]:
+    """Observed symbols by daily change (%), descending. Display only."""
+    import polars as pl
+
+    snap = _load_finos_all_market_5pillar_snapshot()
+    # 977/e34124-e34126. Null means unobserved. A status row keeps missing data
+    # distinguishable from an observed empty sweep, even on the table widget.
+    status = {
+        key: snap[key]
+        for key in ("source_path", "as_of_utc", "parquet_age_seconds", "feed_source", "session")
+    }
+    status.update(
+        scan_generated_at_utc=snap["as_of_utc"],
+        price_observed_at_utc=None,
+        price_age_seconds=None,
+        observed_symbol_count=snap.get("observed_symbol_count"),
+        universe_scanned=snap.get("universe_scanned"),
+        observed_snapshot_count=snap.get("observed_snapshot_count"),
+        order_eligible=False,
+        below_sweep_floor_count=snap.get("below_sweep_floor_count"),
+        sweep_floor_usd=snap.get("sweep_floor_usd"),
+        missing_snapshot_count=snap.get("missing_snapshot_count"),
+        below_floor_count=None,
+        not_stock_count=None,
+        type_unknown_count=None,
+        stale_count=snap.get("stale_count"),
+        unavailable_price_count=snap.get("unavailable_price_count"),
+        stale_trade_count=snap.get("stale_trade_count"),
+        stale_quote_count=snap.get("stale_quote_count"),
+        halted_count=snap.get("halted_count"),
+        missing_prior_close_count=None,
+        capped_count=None,
+    )
+    if snap["total_symbols_ranked"] is None:
+        return [status]
+    df = snap["ranked_df"]
+    # Mask before filtering, ordering or limiting. No stale value may decide
+    # whether a symbol passes a price filter or appears above another symbol.
+    clocks = snap["price_status"]
+    measured = [
+        {**snap["measurements"][s], "last_price": price} if clocks[s] == "CURRENT" else {}
+        for s, price in df.select("symbol", "last_price").iter_rows()
+    ]
+    fields = [key for key in _SYMBOL_MEASUREMENTS if key not in {"symbol", "exchange"}]
+    df = df.select("symbol", "exchange", "is_etf", "as_of_utc").hstack(
+        pl.DataFrame(measured, schema=df.select(fields).schema)
+    )
+    floor = max(0.0, min_price) if math.isfinite(min_price) else 0.0
+    # Counts cover the observed pool and can overlap. Absence of an ETF tag
+    # does not establish stock type. Unobserved reasons stay unknown.
+    status.update(
+        below_floor_count=df.filter(pl.col("last_price") < floor).height,
+        not_stock_count=df.filter(pl.col("is_etf")).height,
+        type_unknown_count=df.filter(~pl.col("is_etf")).height,
+    )
+    if exclude_etf:
+        df = df.filter(~pl.col("is_etf"))
+    if floor:
+        df = df.filter(pl.col("last_price") >= floor)
+    status["capped_count"] = max(0, df.height - limit) if limit > 0 else 0
+    df = df.select(*_SYMBOL_MEASUREMENTS, "as_of_utc").sort(
+        ["daily_chg_pct", "symbol"], descending=[True, False], nulls_last=True
+    )
+    if limit > 0:
+        df = df.head(limit)
+    rows = []
+    for row in df.to_dicts():
+        sym = row["symbol"]
+        if row["daily_chg_pct"] is not None:
+            row["daily_chg_pct"] = round(row["daily_chg_pct"], 2)
+        rows.append(
+            {
+                **status,
+                **row,
+                "as_of_utc": row["as_of_utc"] or None,
+                "source_path": status["source_path"] if clocks[sym] == "CURRENT" else clocks[sym],
+                "price_observed_at_utc": snap["price_observed_at_utc"][sym],
+                "price_age_seconds": snap["price_age_seconds"][sym],
+            }
+        )
+    return rows or [status]
 
 
 # --- Item 631: Read-Only 5-TF Terminal Data Plane (/api/terminal/* & /ws/terminal) ---

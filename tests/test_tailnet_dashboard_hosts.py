@@ -1130,3 +1130,189 @@ def test_caddy_tearsheets_forwarded_host_loopback_allow_deny_invariants() -> Non
         f"{TEST_TAILNET_HOST}:18793",
     ):
         assert denied_host not in tailnet_allowed, denied_host
+
+
+def test_finos_tailnet_same_origin_backend_proxy_and_stamp_invalidation(tmp_path: Path) -> None:
+    """FINOS Tailnet overlay routes API calls same-origin via /_backend -> http://backend:8000."""
+    finos_raw = COMPOSE_FINOS_OVERLAY_PATH.read_text(encoding="utf-8")
+    finos_doc = yaml.safe_load(finos_raw.replace("!override", ""))
+    fe_env = finos_doc["services"]["frontend"]["environment"]
+    assert fe_env["VITE_BACKEND_URL"] == "${TIER0_FINOS_BACKEND_PROXY_PREFIX:-/_backend}"
+    assert (
+        fe_env["TIER0_FINOS_BACKEND_PROXY_TARGET"]
+        == "${TIER0_FINOS_BACKEND_PROXY_TARGET:-http://backend:8000}"
+    )
+    fe_cmd = " ".join(str(x) for x in finos_doc["services"]["frontend"]["command"])
+    assert "VITE_BACKEND_URL" in fe_cmd, "Build stamp must hash VITE_BACKEND_URL to rebuild dist/"
+    assert "TIER0_FINOS_BACKEND_PROXY_TARGET" in fe_cmd
+    assert "parseBackendProxyPrefix" in fe_cmd
+    assert "parseBackendProxyTarget" in fe_cmd
+    assert fe_cmd.index("parseBackendProxyPrefix") < fe_cmd.index("npm run build")
+    assert fe_cmd.index("parseBackendProxyTarget") < fe_cmd.index("npm run build")
+    # Ensure failed npm run build cannot be masked by `&&` inside `if` under dash `set -e`.
+    assert "npm run build &&" not in fe_cmd
+    assert "rm -rf dist; npm run build;" in fe_cmd
+
+    node_exe = shutil.which("node")
+    assert node_exe is not None, "node must be installed to evaluate Vite Tailnet config"
+    probe_js = (
+        f"import({json.dumps(FINOS_VITE_OVERLAY_PATH.as_uri())}).then((m) => {{\n"
+        "  const f = m.buildFinosTailnetViteConfig;\n"
+        f"  const dflt = f({{ TIER0_TAILSCALE_HOST: '{TEST_TAILNET_HOST}' }});\n"
+        "  const expectedKey = m.buildBackendProxyKey('/_backend');\n"
+        "  const p = dflt.preview.proxy[expectedKey];\n"
+        "  const re = new RegExp(expectedKey);\n"
+        "  const throwsFor = (e) => { try { f(e); return false; } catch { return true; } };\n"
+        "  const out = {\n"
+        "    expected_key: expectedKey,\n"
+        "    server_keys: Object.keys(dflt.server.proxy || {}),\n"
+        "    preview_keys: Object.keys(dflt.preview.proxy || {}),\n"
+        "    target: p && p.target,\n"
+        "    changeOrigin: p && p.changeOrigin,\n"
+        "    ws: p && p.ws,\n"
+        "    match_exact: re.test('/_backend'),\n"
+        "    match_slash: re.test('/_backend/'),\n"
+        "    match_session: re.test('/_backend/app/session'),\n"
+        "    match_query: re.test('/_backend?next=1'),\n"
+        "    reject_sibling_dash: re.test('/_backend-evil/app/session'),\n"
+        "    reject_sibling_num: re.test('/_backend2/login'),\n"
+        "    reject_reserved_app: re.test('/app/session'),\n"
+        "    rw_session: p && p.rewrite('/_backend/app/session'),\n"
+        "    rw_query: p && p.rewrite('/_backend/app/login?next=1'),\n"
+        "    rw_root_query: p && p.rewrite('/_backend?next=1'),\n"
+        "    rw_root: p && p.rewrite('/_backend'),\n"
+        "    rw_slash: p && p.rewrite('/_backend/'),\n"
+        "    bad_external: throwsFor({\n"
+        "      TIER0_FINOS_BACKEND_PROXY_TARGET: 'https://evil.invalid:8000',\n"
+        "    }),\n"
+        "    bad_broker_port: throwsFor({\n"
+        "      TIER0_FINOS_BACKEND_PROXY_TARGET: 'http://127.0.0.1:4001',\n"
+        "    }),\n"
+        "    bad_cdp_port: throwsFor({\n"
+        "      TIER0_FINOS_BACKEND_PROXY_TARGET: 'http://127.0.0.1:9223',\n"
+        "    }),\n"
+        "    bad_spa_app: throwsFor({ VITE_BACKEND_URL: '/app' }),\n"
+        "    bad_spa_login: throwsFor({ VITE_BACKEND_URL: '/login' }),\n"
+        "    bad_spa_root: throwsFor({ VITE_BACKEND_URL: '/' }),\n"
+        "  };\n"
+        "  console.log(JSON.stringify(out));\n"
+        "});\n"
+    )
+    proc = subprocess.run([node_exe, "-e", probe_js], capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr
+    res = json.loads(proc.stdout)
+    expected_key = r"^/_backend(?:/|\?|$)"
+    assert res["expected_key"] == expected_key
+    assert res["server_keys"] == [expected_key]
+    assert res["preview_keys"] == [expected_key]
+    assert res["target"] == "http://backend:8000"
+    assert res["changeOrigin"] is True
+    assert res["ws"] is True
+    assert res["match_exact"] is True
+    assert res["match_slash"] is True
+    assert res["match_session"] is True
+    assert res["match_query"] is True
+    assert res["reject_sibling_dash"] is False
+    assert res["reject_sibling_num"] is False
+    assert res["reject_reserved_app"] is False
+    assert res["rw_session"] == "/app/session"
+    assert res["rw_query"] == "/app/login?next=1"
+    assert res["rw_root_query"] == "/?next=1"
+    assert res["rw_root"] == "/"
+    assert res["rw_slash"] == "/"
+    for bad_key in (
+        "bad_external",
+        "bad_broker_port",
+        "bad_cdp_port",
+        "bad_spa_app",
+        "bad_spa_login",
+        "bad_spa_root",
+    ):
+        assert res[bad_key] is True, (bad_key, res[bad_key])
+
+    # Real POSIX /bin/sh control: failed rebuild clears stale dist and NEVER starts preview.
+    sh_dir = tmp_path / "finos_rebuild_ctrl"
+    (sh_dir / "src").mkdir(parents=True)
+    (sh_dir / "dist").mkdir(parents=True)
+    (sh_dir / "src" / "main.ts").write_text("export const v = 1;\n", encoding="utf-8")
+    (sh_dir / "dist" / "index.html").write_text("STALE_DIST", encoding="utf-8")
+    (sh_dir / "dist" / ".build-src.sha256").write_text("stale-stamp\n", encoding="utf-8")
+    marker = sh_dir / "preview_started"
+    fail_script = (
+        "set -eu; "
+        'stamp="new-stamp-v2"; '
+        "if [ ! -f dist/index.html ] || [ ! -f dist/.build-src.sha256 ] || "
+        '[ "$(cat dist/.build-src.sha256)" != "$stamp" ]; then '
+        "rm -rf dist; false; printf '%s\\n' \"$stamp\" > dist/.build-src.sha256; fi; "
+        f'printf "started" > "{marker}"'
+    )
+    fail_proc = subprocess.run(
+        ["/bin/sh", "-c", fail_script], cwd=sh_dir, capture_output=True, text=True, check=False
+    )
+    assert fail_proc.returncode != 0
+    assert not marker.exists(), "Failed rebuild must never start vite preview"
+    assert not (sh_dir / "dist" / "index.html").exists(), "Stale dist must be removed on rebuild"
+
+    ok_script = (
+        "set -eu; "
+        'stamp="new-stamp-v2"; '
+        "if [ ! -f dist/index.html ] || [ ! -f dist/.build-src.sha256 ] || "
+        '[ "$(cat dist/.build-src.sha256)" != "$stamp" ]; then '
+        "rm -rf dist; mkdir -p dist; printf 'FRESH_DIST' > dist/index.html; "
+        "printf '%s\\n' \"$stamp\" > dist/.build-src.sha256; fi; "
+        f'printf "started" > "{marker}"'
+    )
+    ok_proc = subprocess.run(
+        ["/bin/sh", "-c", ok_script], cwd=sh_dir, capture_output=True, text=True, check=False
+    )
+    assert ok_proc.returncode == 0, ok_proc.stderr
+    assert marker.read_text(encoding="utf-8") == "started"
+    assert (sh_dir / "dist" / "index.html").read_text(encoding="utf-8") == "FRESH_DIST"
+    assert (sh_dir / "dist" / ".build-src.sha256").read_text(
+        encoding="utf-8"
+    ).strip() == "new-stamp-v2"
+
+    docker_exe = shutil.which("docker")
+    if docker_exe is not None:
+        base_file = tmp_path / "compose.base.yaml"
+        base_file.write_text(
+            "services:\n"
+            "  backend:\n"
+            "    image: finos-synthetic-backend:0.0.0\n"
+            "    ports:\n"
+            '      - "127.0.0.1:8000:8000"\n'
+            "  backend-worker:\n"
+            "    image: finos-synthetic-backend:0.0.0\n"
+            "  frontend:\n"
+            "    image: finos-synthetic-frontend:0.0.0\n"
+            "    environment:\n"
+            "      VITE_BACKEND_URL: http://localhost:8000\n"
+            "    ports:\n"
+            '      - "127.0.0.1:1420:1420"\n',
+            encoding="utf-8",
+        )
+        env = os.environ.copy()
+        env["TIER0_REPO_ROOT"] = str(REPO_ROOT)
+        env["TIER0_TAILSCALE_HOST"] = TEST_TAILNET_HOST
+        rendered = subprocess.run(
+            [
+                docker_exe,
+                "compose",
+                "-f",
+                str(base_file),
+                "-f",
+                str(COMPOSE_FINOS_OVERLAY_PATH),
+                "config",
+            ],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert rendered.returncode == 0, rendered.stderr
+        rendered_doc = yaml.safe_load(rendered.stdout)
+        rendered_fe_env = rendered_doc["services"]["frontend"]["environment"]
+        assert rendered_fe_env["VITE_BACKEND_URL"] == "/_backend"
+        assert rendered_fe_env["TIER0_FINOS_BACKEND_PROXY_TARGET"] == "http://backend:8000"
+        assert "http://localhost:8000" not in rendered_fe_env["VITE_BACKEND_URL"]

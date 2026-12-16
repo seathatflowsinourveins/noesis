@@ -1,6 +1,6 @@
 # `noesis` — Clean-Room Tier-0 SOTA Quantitative Stack (`seathatflowsinourveins/noesis`)
 
-Clean-room Python 3.13 (`uv`) repository operating strictly under **SOTA Upstream Convergence directed by Core Trading Philosophy** and the **5 consolidated foundation pillars** ([`AGENTS.md`](AGENTS.md), [`docs/adr/ADR-0041.md`](docs/adr/ADR-0041.md), [`PHILOSOPHY_COMPOUNDING_MANIFEST.json`](PHILOSOPHY_COMPOUNDING_MANIFEST.json), [`upstream-map.toml`](upstream-map.toml)). Zero Self-Invention is enforced mechanically via upstream gates (`ast-grep` `29` structural rules in `rules/zero_self_invention.yml`: `28` `severity: error` plus `1` `severity: warning`, single-winner OSI `uv.lock`, `deptry`, `ruff`, `ty`, `prek`, `gitleaks`, `trivy`, `zizmor`, `Z3` SMT proofs, immutable `risk.py` SHA-256, and `live_execution_enabled = False`) with zero arbitrary LOC caps.
+Clean-room Python 3.13 (`uv`) repository operating strictly under **SOTA Upstream Convergence directed by Core Trading Philosophy** and the **5 consolidated foundation pillars** ([`AGENTS.md`](AGENTS.md), [`docs/adr/ADR-0041.md`](docs/adr/ADR-0041.md), [`PHILOSOPHY_COMPOUNDING_MANIFEST.json`](PHILOSOPHY_COMPOUNDING_MANIFEST.json), [`upstream-map.toml`](upstream-map.toml)). Zero Self-Invention is enforced mechanically via upstream gates (`ast-grep` `30` `severity: error` structural rules in `rules/zero_self_invention.yml`, single-winner OSI `uv.lock`, `deptry`, `ruff`, `ty`, `prek`, `gitleaks`, `trivy`, `zizmor`, `Z3` SMT proofs, immutable `risk.py` SHA-256, and `live_execution_enabled = False`) with zero arbitrary LOC caps.
 
 ## Architecture & Upstream Modules
 
@@ -28,6 +28,30 @@ just account-status  # Read-only Orca native Claude/Codex OAuth headroom check
 ```
 
 One-command CI gates ([`scripts/check.ps1`](scripts/check.ps1), [`scripts/check.sh`](scripts/check.sh)) mirror [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+
+## Offline trading rehearsal
+
+On macOS or WSL/Linux, use the locked project tools, Bash, curl, jq, tar and shasum.
+On a clean Mac, install the PowerShell parser with `mise install --locked powershell`.
+
+```bash
+just sync                # Frozen Python environment
+just skill-replay-setup  # Online once per pin, caches TraderMonty and the Pine reference
+just e2e-offline         # Repeat without credentials or broker access
+```
+
+`just skill-replay` runs only the skill checks. It verifies the upstream archive
+and the project skill lock, then uses temporary copies of the project's drawdown,
+position sizing and discipline scripts. It compares both replay variants against
+upstream examples byte for byte. The rest of the steps use fictional inputs.
+When updating the TraderMonty commit, verify and refresh the archive SHA-256 in
+`justfile` alongside `UPSTREAM_SKILLS_LOCK.json`.
+
+The full rehearsal adds Pine and TV checks, a simulated order lifecycle, a staged
+ticket handoff to fake paper clients, and live-lane refusal and recovery tests.
+It keeps replay decisions separate from execution and removes temporary outputs
+on exit. `OFFLINE_E2E_OK=1` confirms this rehearsal only. It grants no trading
+permission. The separate `e2e-paper` recipe places orders with a paper broker.
 
 ## Documentation & Living Evolvable ADRs
 

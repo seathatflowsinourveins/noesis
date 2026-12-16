@@ -140,14 +140,16 @@ def test_risk_kernel_sha256_and_systemd_safety_invariants() -> None:
 def test_attempts_add_is_placed_after_external_farm_check_and_before_submit() -> None:
     src = inspect.getsource(execution.run_execution)
     # In the Alpaca candidate admission path, _has_live_external_farm_owner must precede
-    # attempts.add(sym), and attempts.add(sym) must immediately precede lane.submit_guarded_entry.
+    # attempts.add(sym), and attempts.add(sym) must immediately precede supervised submission.
     marker_rapid = 'is_rapid_reentry = reentry_reason == "RAPID_REENTRY_READY"'
     idx_rapid = src.index(marker_rapid)
     idx_ext = src.index(
         "ext_active, ext_owner = _has_live_external_farm_owner(farm, now)", idx_rapid
     )
     idx_attempts = src.index("attempts.add(sym)", idx_rapid)
-    idx_submit = src.index("res = lane.submit_guarded_entry(", idx_rapid)
+    idx_submit = src.index("res, parent = _submit_supervised_entry(", idx_rapid)
+    handoff = inspect.getsource(execution._submit_supervised_entry)
+    assert handoff.count("lane.submit_guarded_entry(") == 1
     assert idx_rapid < idx_ext < idx_attempts < idx_submit
     # Ensure no premature attempts.add(sym) sits between rapid-reentry and external-farm check.
     assert "attempts.add(sym)" not in src[idx_rapid:idx_ext]
@@ -1124,12 +1126,16 @@ def test_paper_fb_policy_does_not_skip_lossless_stop_and_qty_resize_not_throttle
     )
     child = SimpleNamespace(
         id="c-fb",
+        symbol="NVDA",
+        type="stop",
+        side="sell",
         status=OrderStatus.NEW,
         stop_price="98.50",
         client_order_id="stop-fb-1",
         qty="10",
         filled_qty="0",
     )
+    lane.trading_client.get_order_by_id = lambda _oid: child
     guard = execution.Guard(
         lane=lane,
         client_id="noesis-fb-1",
@@ -1169,6 +1175,7 @@ def test_paper_fb_policy_does_not_skip_lossless_stop_and_qty_resize_not_throttle
         filled_qty="0",
         time_in_force="gtc",
     )
+    lane.trading_client.get_order_by_id = lambda _oid: open_stop
     actions = execution._ensure_guard_stop_coverage(
         lane,
         guard,
@@ -1257,7 +1264,9 @@ def test_wildcard_bar_gating_eviction_and_entry_clock_env_wiring() -> None:
     assert 'dict(row, environment="LIVE" if is_live else "PAPER")' in src
     idx_route2 = src.index("entry_plan = farm.route_situations(")
     assert "now_s=now.timestamp()" in src[idx_route2 : idx_route2 + 650]
-    idx_submit = src.index("res = lane.submit_guarded_entry(")
+    idx_submit = src.index("res, parent = _submit_supervised_entry(")
+    handoff = inspect.getsource(execution._submit_supervised_entry)
+    assert "lane.submit_guarded_entry(handoff_pending=True, **params)" in handoff
     idx_submit_end = src.index("except APIError as exc:", idx_submit)
     assert "now_s=now.timestamp()" in src[idx_submit:idx_submit_end]
 

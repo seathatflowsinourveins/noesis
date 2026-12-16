@@ -114,11 +114,11 @@ Orca automation `noesis-weekly-compounding-self-reflection`, branch `reflect/wee
 
    Time-sensitive:
    - `hftbacktest` `2.4.4` (`2025-12-10`, still the PyPI latest) turns `staleness_review_due` on `2026-12-11 UTC`, because the check is a strict `> 365` (`definitions.py:82`). The next **authorized** weekly run (after explicit qualification, fifth-hold confirmation in Item `57`, and owner release of the research freeze) must open that review.
-   - `nautilus_trader` stays pinned at `2.0.0rc9`. `2.0.0rc10` was published `2026-11-30`, no `2.0.0` GA exists, and `ga_reverification_required` stays `true`.
+   - `nautilus_trader` stays pinned at `2.0.0rc10`. `2.0.0rc10` was published `2026-11-30`, no `2.0.0` GA exists, and `ga_reverification_required` stays `true`.
    - `l15_formal_supply_chain_audit` was last generated `2026-11-30`.
 8. **Living ADRs.** Three read-only sweeps of the `40` accepted ADRs found `39` stale claims. Two sweeps hit their `15`-finding cap, so `39` is a lower bound.
    - **Decision-level:**
-     - An `ADR-0046` record does not exist on `main`, in any of the `11` open PRs, or on any fetched branch. Yet `9` merged PRs and `sizing.py`, `calibration.py` and `live/stage_manifest.py` cite it.
+     - An `ADR-0046` record does not exist on `main`, in any of the `11` open PRs, or on any fetched branch. Yet `9` merged PRs and `sizing.py`, `calibration.py` and `live/stage_manifest.py` cite it. *(Resolved `2026-12-14`: canonical MADR 4.0 [ADR-0046](adr/ADR-0046.md) materialized on `main`, registered in `docs/adr/CATALOG.md`, `zensical.toml`, and `ARCHITECTURE_MANIFEST.json`.)*
      - The tier-3 row of `ADR-0029` has no back-reference to the 1-share scanner entries authorized by `ADR-0037` and `ADR-0045`.
      - `ADR-0045:86-87` says micro is on. The installed supervisor drop-in `90-entry-hold-micro-off.conf` turns it off on the host; the repo is unchanged.
      - `ADR-0002` and `ADR-0027` describe always-on schedules, but the research freeze and the `STOPPED` schedules are recorded in no ADR.
@@ -147,5 +147,5 @@ Orca automation `noesis-weekly-compounding-self-reflection`, branch `reflect/wee
    - Run the cross-leg falsification over all loaded cohort symbols so the `LONG` and `SHORT` legs can reach the `16`-trade floor.
 2. **Pine source under a frozen release:** resolve the Pine directory from an explicit setting, write `pine_source_status: MISSING` instead of returning `{}`, and add a test that imports `tv.tickets` from a src-only layout.
 3. **XERJ ADR parity:** give `scripts/sync_manifest.py --check` an optional per-ADR `id` + `sha256` comparison against `tier0-adrs` that skips with a stated reason when `:9200` is down. Alternatively, let XERJ autoindex `docs/adr`.
-4. **ADR amendment PR** after #254 lands: write the missing `ADR-0046` record, resolve the decision-level contradictions above, and replace the hand-kept counts with pointers to the checks that produce them.
+4. **ADR amendment PR** after #254 lands: write the missing `ADR-0046` record *(resolved `2026-12-14` in [ADR-0046](adr/ADR-0046.md))*, resolve the decision-level contradictions above, and replace the hand-kept counts with pointers to the checks that produce them.
 5. **Frontier telemetry:** record peak concurrent multi-day positions instead of a point-in-time sum, state the `hftbacktest` due date explicitly, and diff `earned_trigger_frontier_l11_to_l15` statuses against merged PRs so admissions such as OPA appear in the weekly review.

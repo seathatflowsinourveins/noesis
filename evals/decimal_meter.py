@@ -340,9 +340,42 @@ _GOOGLE_FLASH_LITE_35 = ModelPricing(
     batch_cache_read_usd_per_1m=Decimal("0.015"),
 )
 
+# Gemini 4 Neon on the Gemini Developer API, Standard paid tier, USD per 1M tokens:
+# 3.00 input, 15.00 output "including thinking tokens", 0.15 cached input (0.05x input).
+# Batch tier is half price (1.50 / 7.50 / 0.075). Read on 2026-12-14 at
+# https://ai.google.dev/gemini-api/docs/pricing and https://aistudio.google.com/docs/pricing .
+_GOOGLE_NEON_4 = ModelPricing(
+    input_usd_per_1m=Decimal("3.00"),
+    output_usd_per_1m=Decimal("15.00"),
+    cache_read_multiplier=Decimal("0.05"),
+    cache_write_5m_multiplier=Decimal("1.00"),
+    cache_write_1h_multiplier=Decimal("1.00"),
+    batch_discount_multiplier=Decimal("0.50"),
+    max_input_tokens=1_048_576,
+    batch_cache_read_usd_per_1m=Decimal("0.075"),
+)
+
+# Gemini 3.8 Flash on the Gemini Developer API, conservative Standard paid tier (effective
+# 2027-01-01), USD per 1M tokens: 1.50 input, 7.50 output "including thinking tokens",
+# 0.15 cached input (0.10x input). Batch tier is half price (0.75 / 3.75 / 0.075).
+# Read on 2026-12-14 at https://ai.google.dev/gemini-api/docs/pricing and
+# https://aistudio.google.com/docs/pricing .
+_GOOGLE_FLASH_38 = ModelPricing(
+    input_usd_per_1m=Decimal("1.50"),
+    output_usd_per_1m=Decimal("7.50"),
+    cache_read_multiplier=Decimal("0.10"),
+    cache_write_5m_multiplier=Decimal("1.00"),
+    cache_write_1h_multiplier=Decimal("1.00"),
+    batch_discount_multiplier=Decimal("0.50"),
+    max_input_tokens=1_048_576,
+    batch_cache_read_usd_per_1m=Decimal("0.075"),
+)
+
 DEFAULT_GOOGLE_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
         "gemini-3.5-flash-lite": _GOOGLE_FLASH_LITE_35,
+        "gemini-3.8-flash": _GOOGLE_FLASH_38,
+        "gemini-4-neon": _GOOGLE_NEON_4,
     }
 )
 
@@ -363,16 +396,27 @@ class GoogleOutputBound:
     max_output_tokens_limit: int
 
 
-# Read on 2026-12-11. https://aistudio.google.com/docs/thinking?generate-content=true : the row
-# for gemini-3.5-flash-lite gives the levels minimal, low, medium and high with minimal the
-# default, "Flash-Lite also do not support full thinking-off", and `max_output_tokens` "sets the
-# maximum number of tokens a response can generate, including thought tokens" as "a hard cutoff
-# enforced by the infrastructure". https://aistudio.google.com/docs/models/gemini-3.5-flash-lite :
-# output token limit 65,536. This rests on the documentation: no paid call measured it.
+# Read on 2026-12-11 (3.5 Flash-Lite) and 2026-12-14 (4 Neon, 3.8 Flash) at
+# https://aistudio.google.com/docs/thinking?generate-content=true and
+# https://ai.google.dev/gemini-api/docs/models :
+# - gemini-3.5-flash-lite: minimal/low/medium/high (lowest: MINIMAL), 65,536 output limit.
+# - gemini-4-neon: low/medium/high (lowest: LOW; minimal unsupported), 65,536 output limit.
+# - gemini-3.8-flash: low/medium/high (lowest: LOW; minimal unsupported), 65,536 output limit.
+# For all three, `max_output_tokens` bounds thought tokens and response tokens together.
 DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL: Mapping[str, GoogleOutputBound] = MappingProxyType(
     {
         "gemini-3.5-flash-lite": GoogleOutputBound(
             lowest_thinking_level="MINIMAL",
+            output_cap_bounds_thinking=True,
+            max_output_tokens_limit=65_536,
+        ),
+        "gemini-3.8-flash": GoogleOutputBound(
+            lowest_thinking_level="LOW",
+            output_cap_bounds_thinking=True,
+            max_output_tokens_limit=65_536,
+        ),
+        "gemini-4-neon": GoogleOutputBound(
+            lowest_thinking_level="LOW",
             output_cap_bounds_thinking=True,
             max_output_tokens_limit=65_536,
         ),
@@ -575,6 +619,156 @@ def resolve_google_api_key(
             "(fail-closed; zero paid-card fallback and zero silent fake-green)"
         )
     return key
+
+
+BANKED_API_TRANSPORT_ENV: str = "BANKED_API_TRANSPORT"
+BANKED_API_TRANSPORT_DIRECT: Literal["direct"] = "direct"
+BANKED_API_TRANSPORT_OMNIROUTE_DIRECT: Literal["omniroute-direct"] = "omniroute-direct"
+ALLOWED_BANKED_API_TRANSPORTS: frozenset[str] = frozenset(
+    {BANKED_API_TRANSPORT_DIRECT, BANKED_API_TRANSPORT_OMNIROUTE_DIRECT}
+)
+OMNIROUTE_EMERGENCY_FALLBACK_ENV: str = "OMNIROUTE_EMERGENCY_FALLBACK"
+OMNIROUTE_BASE_URL_ENV: str = "OMNIROUTE_BASE_URL"
+DEFAULT_OMNIROUTE_LOOPBACK_BASE_URL: str = "http://127.0.0.1:20128"
+_FORBIDDEN_TRANSPORT_LIVE_PORTS: frozenset[int] = frozenset({4001, 7496, 8796, 8798})
+_FORBIDDEN_OMNIROUTE_OAUTH_ENVS: tuple[str, ...] = (
+    "OMNIROUTE_USE_OAUTH",
+    "OMNIROUTE_OAUTH_FALLBACK",
+    "OMNIROUTE_AUTH_MODE",
+)
+BankedApiTransportMode = Literal["direct", "omniroute-direct"]
+
+
+@dataclass(frozen=True, slots=True)
+class BankedApiTransport:
+    """Validated Lane-2 banked-API transport (`direct` or loopback `omniroute-direct`)."""
+
+    mode: BankedApiTransportMode
+    base_url: str | None
+    emergency_fallback_disabled: bool
+    api_key_only: bool = True
+    combo_routing_permitted: bool = False
+    interactive_oauth_admitted: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "base_url": self.base_url,
+            "emergency_fallback_disabled": self.emergency_fallback_disabled,
+            "api_key_only": self.api_key_only,
+            "combo_routing_permitted": self.combo_routing_permitted,
+            "interactive_oauth_admitted": self.interactive_oauth_admitted,
+        }
+
+
+def resolve_banked_api_transport(
+    *,
+    mode: str | None = None,
+    model: str | None = None,
+    base_url: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> BankedApiTransport:
+    """Resolve and fail-closed validate Lane-2 `direct` <-> `omniroute-direct` transport.
+
+    When `omniroute-direct` is selected, requires:
+    - `OMNIROUTE_EMERGENCY_FALLBACK=false` (fail-closed against silent OAuth/combo fallback),
+    - strict loopback `127.0.0.1` HTTP(S) origin with explicit non-live-broker port,
+    - zero `combo/*` model or path routing,
+    - zero consumer OAuth overrides (`interactive_oauth_admitted=false`, `api_key_only=true`).
+    """
+    import urllib.parse
+
+    source = os.environ if env is None else env
+    raw_mode = (mode if mode is not None else source.get(BANKED_API_TRANSPORT_ENV, "")).strip()
+    norm_mode = raw_mode.lower() if raw_mode else BANKED_API_TRANSPORT_DIRECT
+    if norm_mode not in ALLOWED_BANKED_API_TRANSPORTS:
+        raise ValueError(
+            f"Unsupported {BANKED_API_TRANSPORT_ENV}={raw_mode!r}; expected one of "
+            f"{sorted(ALLOWED_BANKED_API_TRANSPORTS)}"
+        )
+
+    if model is not None:
+        if not isinstance(model, str):
+            raise ValueError(f"model must be a string, got {type(model).__name__}")
+        norm_model = model.strip().lower()
+        if (
+            norm_model == "combo"
+            or norm_model.startswith("combo/")
+            or "/combo/" in norm_model
+            or ":combo/" in norm_model
+        ):
+            raise PermissionError(
+                f"Combo routing model {model!r} is forbidden on Lane-2 banked_api transport "
+                "(combo_routing_permitted=false)"
+            )
+
+    raw_fallback = source.get(OMNIROUTE_EMERGENCY_FALLBACK_ENV, "").strip().lower()
+    if norm_mode == BANKED_API_TRANSPORT_DIRECT:
+        return BankedApiTransport(
+            mode=BANKED_API_TRANSPORT_DIRECT,
+            base_url=None,
+            emergency_fallback_disabled=(raw_fallback == "false"),
+        )
+
+    # `omniroute-direct` strict fail-closed validation.
+    if raw_fallback != "false":
+        raise PermissionError(
+            f"{BANKED_API_TRANSPORT_ENV}=omniroute-direct requires "
+            f"{OMNIROUTE_EMERGENCY_FALLBACK_ENV}=false "
+            f"(got {source.get(OMNIROUTE_EMERGENCY_FALLBACK_ENV)!r}; fail-closed)"
+        )
+
+    for oauth_env in _FORBIDDEN_OMNIROUTE_OAUTH_ENVS:
+        val = source.get(oauth_env, "").strip().lower()
+        if val and val not in ("0", "false", "no", "off", "api-key", "api_key"):
+            raise PermissionError(
+                f"{BANKED_API_TRANSPORT_ENV}=omniroute-direct forbids consumer OAuth override "
+                f"{oauth_env}={source.get(oauth_env)!r} (interactive_oauth_admitted=false)"
+            )
+
+    raw_url = (base_url if base_url is not None else source.get(OMNIROUTE_BASE_URL_ENV, "")).strip()
+    if base_url is not None and not raw_url:
+        raise ValueError("omniroute_base_url must be a non-empty loopback 127.0.0.1 URL")
+    candidate = raw_url or DEFAULT_OMNIROUTE_LOOPBACK_BASE_URL
+    if any(ch in candidate for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise ValueError(f"Invalid characters in OmniRoute base URL: {candidate!r}")
+    parsed = urllib.parse.urlsplit(candidate)
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("OmniRoute base URL must not contain userinfo")
+    if parsed.query or parsed.fragment:
+        raise ValueError("OmniRoute base URL must not contain query or fragment")
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in {"http", "https"}:
+        raise ValueError(f"OmniRoute base URL must use http(s):// (got {candidate!r})")
+    host = (parsed.hostname or "").lower()
+    if host != "127.0.0.1":
+        raise PermissionError(
+            f"{BANKED_API_TRANSPORT_ENV}=omniroute-direct requires loopback 127.0.0.1 "
+            f"(got host {host!r}; fail-closed)"
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid port in OmniRoute base URL: {candidate!r}") from exc
+    if port is None or port <= 0 or port > 65535:
+        raise ValueError(f"OmniRoute base URL must specify an explicit valid port: {candidate!r}")
+    if port in _FORBIDDEN_TRANSPORT_LIVE_PORTS:
+        raise PermissionError(
+            f"OmniRoute base URL targets forbidden live broker port {port} (fail-closed)"
+        )
+    clean_path = parsed.path.rstrip("/")
+    path_lower = clean_path.lower()
+    if path_lower == "/combo" or "/combo/" in path_lower or path_lower.endswith("/combo"):
+        raise PermissionError(
+            f"Combo routing path is forbidden on {BANKED_API_TRANSPORT_ENV}=omniroute-direct "
+            "(combo_routing_permitted=false)"
+        )
+    normalized_url = f"{scheme}://127.0.0.1:{port}{clean_path}"
+    return BankedApiTransport(
+        mode=BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
+        base_url=normalized_url,
+        emergency_fallback_disabled=True,
+    )
 
 
 BANKED_API_POOL_FLOOR_USD: Decimal = Decimal("25.00")
@@ -1328,14 +1522,21 @@ def count_tokens_o200k(text: str) -> int:
 
 __all__ = [
     "ALLOWED_ANTHROPIC_TTLS",
+    "ALLOWED_BANKED_API_TRANSPORTS",
     "ALLOWED_GOOGLE_CACHE_MODES",
     "ALLOWED_OPENAI_RETENTIONS",
     "BANKED_API_POOL_FLOOR_USD",
+    "BANKED_API_TRANSPORT_DIRECT",
+    "BANKED_API_TRANSPORT_ENV",
+    "BANKED_API_TRANSPORT_OMNIROUTE_DIRECT",
+    "BankedApiTransport",
+    "BankedApiTransportMode",
     "BankedPoolBalance",
     "DEFAULT_ANTHROPIC_PRICING_BY_MODEL",
     "DEFAULT_CACHE_READ_RATIO_ALERT_THRESHOLD",
     "DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL",
     "DEFAULT_GOOGLE_PRICING_BY_MODEL",
+    "DEFAULT_OMNIROUTE_LOOPBACK_BASE_URL",
     "DEFAULT_OPENAI_PRICING_BY_MODEL",
     "DailyBudgetExceededError",
     "FORBIDDEN_GOOGLE_KEY_ENV_VARS",
@@ -1344,6 +1545,8 @@ __all__ = [
     "GenAiProvider",
     "GoogleOutputBound",
     "ModelPricing",
+    "OMNIROUTE_BASE_URL_ENV",
+    "OMNIROUTE_EMERGENCY_FALLBACK_ENV",
     "POOL_METERED_BALANCE_MAX_AGE_SECONDS",
     "POOL_METERED_BALANCE_MAX_FUTURE_SKEW_SECONDS",
     "PromptCacheTelemetry",
@@ -1359,6 +1562,7 @@ __all__ = [
     "is_single_shot_cache_exempt",
     "project_google_worst_case_usd",
     "resolve_banked_api_pool_balance",
+    "resolve_banked_api_transport",
     "resolve_google_api_key",
     "resolve_google_lowest_thinking_level",
     "resolve_google_output_bound_tokens",

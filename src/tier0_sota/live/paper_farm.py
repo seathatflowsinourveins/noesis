@@ -13,6 +13,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 import threading
 import time
@@ -49,6 +50,7 @@ from alpaca.trading.requests import (
     GetOrdersRequest,
     LimitOrderRequest,
     StopLossRequest,
+    TakeProfitRequest,
     TrailingStopOrderRequest,
 )
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
@@ -67,6 +69,7 @@ from tier0_sota.live.compounding_feedback import (
     paper_side,
     paper_side_kwargs,
     read_json_retry,
+    resolve_feedback_side_strict,
 )
 from tier0_sota.live.ibkr_submitter import (
     IBKR_NATIVE_CLIENT_ID,
@@ -80,6 +83,12 @@ from tier0_sota.live.ibkr_submitter import (
     resolve_ibkr_session_permissions_and_supervisor,
     validate_ibkr_paper_account_id,
     validate_ibkr_paper_endpoint,
+)
+from tier0_sota.live.paper_equity import PaperEquity
+from tier0_sota.sim_modules import (
+    SsrOrderEvaluation,
+    _effective_rule612_tick,
+    _quantize_price,
 )
 
 _PAPER_FARM_RUNNER_ID = f"paper-farm-{os.getpid()}-{uuid4().hex[:8]}"
@@ -185,6 +194,8 @@ __all__ = [
     "run_k3_trading_state_drill",
     "run_k4_broker_flatten_drill",
     "run_three_way_reconciliation_drill",
+    "evaluate_pretrade_ssr_short_entry",
+    "is_row_ssr_active",
     "select_short_or_inverse_fallback",
     "select_situation_lane",
 ]
@@ -269,6 +280,7 @@ _IBKR_SUBMITTER_TELEMETRY_KEYS: tuple[str, ...] = (
     "native_covered_shares",
     "enforceable_managed_covered_shares",
     "unprotected_shares_count",
+    "unprotected_shares_count_at_utc",
     "synthetic_supervisor_armed",
     "synthetic_exit_route_verified",
     "synthetic_exit_demonstrated",
@@ -711,7 +723,9 @@ _BORROW_DAY_COUNT = Decimal("360")
 _ROUND_LOT = 100
 
 BorrowTier = Literal["NONE", "ETB", "HTB", "INVERSE_ETF"]
-ProtectiveStopMode = Literal["NATIVE_OTO_STOP", "COLLARED_STOP_LIMIT_SUPERVISED"]
+ProtectiveStopMode = Literal[
+    "NATIVE_OTO_STOP", "NATIVE_BRACKET_STOP", "COLLARED_STOP_LIMIT_SUPERVISED"
+]
 TcaSide = Literal["BUY", "SELL"]
 
 ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
@@ -1822,6 +1836,25 @@ class CrossLaneSymbolLock:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._owners: dict[str, str] = {}
+        self._pending: dict[str, tuple[str, str]] = {}
+
+    def retain_entry(self, symbol: str, account: str, cid: str) -> None:
+        """A temporarily empty broker snapshot cannot release an uncertain submission."""
+        symbol, account = symbol.strip().upper(), account.strip().upper()
+        with self._lock:
+            if self._owners.get(symbol, account) != account:
+                raise PermissionError("Conflicting symbol owner")
+            if self._pending.setdefault(symbol, (account, cid)) != (account, cid):
+                raise PermissionError("Conflicting entry generations")
+            self._owners.setdefault(symbol, account)
+
+    def settle_entry(self, symbol: str, account: str, cid: str) -> None:
+        symbol, account = symbol.strip().upper(), account.strip().upper()
+        with self._lock:
+            if self._owners.get(symbol, account) != account:
+                raise PermissionError("Conflicting symbol owner")
+            if self._pending.get(symbol) == (account, cid):
+                del self._pending[symbol]
 
     def try_claim(self, symbol: str, account: str) -> bool:
         sym, acct = symbol.strip().upper(), account.strip().upper()
@@ -1834,7 +1867,7 @@ class CrossLaneSymbolLock:
     def release(self, symbol: str, account: str) -> None:
         sym, acct = symbol.strip().upper(), account.strip().upper()
         with self._lock:
-            if self._owners.get(sym) == acct:
+            if self._owners.get(sym) == acct and sym not in self._pending:
                 self._owners.pop(sym, None)
 
     def snapshot(self) -> dict[str, str]:
@@ -1843,7 +1876,13 @@ class CrossLaneSymbolLock:
 
     def reconcile(self, verified_owners: dict[str, str]) -> None:
         with self._lock:
-            self._owners = dict(verified_owners)
+            owners = {
+                sym.strip().upper(): acct.strip().upper() for sym, acct in verified_owners.items()
+            }
+            for symbol, (account, _) in self._pending.items():
+                if owners.setdefault(symbol, account) != account:
+                    raise PermissionError("Conflicting pending symbol owner")
+            self._owners = owners
 
 
 _ALLOWED_SHORT_BORROW_STATUSES: frozenset[str] = frozenset({"ETB", "EASY_TO_BORROW"})
@@ -2221,8 +2260,22 @@ def is_large_cap_opening_spike(
     )
     if chg is None or abs(chg) < Decimal("0.8") or rvol is None or rvol < Decimal("2.0"):
         return False
-    raw_side = str(side or row.get("side") or "").strip().upper()
-    eff_side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
+    explicit_side_inputs: list[Any] = []
+    if side is not None:
+        explicit_side_inputs.append(side)
+    if "side" in row:
+        explicit_side_inputs.append(row.get("side"))
+    has_explicit_side = bool(explicit_side_inputs)
+    if has_explicit_side and any(
+        (not isinstance(v, str))
+        or (v.strip().upper() not in {"BUY", "LONG", "SELL", "SHORT", "SELL_SHORT"})
+        for v in explicit_side_inputs
+    ):
+        return False
+    side_scope = resolve_feedback_side_strict(*explicit_side_inputs) if has_explicit_side else None
+    if has_explicit_side and side_scope not in {"LONG", "SHORT"}:
+        return False
+    eff_side = "SHORT" if side_scope == "SHORT" else "LONG"
     raw_mtf = row.get("mtf_summary")
     mtf_map: Mapping[str, Any] = raw_mtf if isinstance(raw_mtf, Mapping) else {}
     aligned_key = "intervals_aligned_long" if eff_side == "LONG" else "intervals_aligned_short"
@@ -2406,7 +2459,26 @@ def classify_symbol_liquidity_quality(
     policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
     eff_lane = lane_account or (str(row.get("lane_account") or "").strip() or None)
     eff_env = _resolve_feedback_env(environment=environment, lane_account=eff_lane, meta=row)
-    scoped_side = paper_side(side, row.get("side")) if eff_env == "PAPER" else None
+    explicit_side_inputs_q: list[Any] = []
+    if side is not None:
+        explicit_side_inputs_q.append(side)
+    if "side" in row:
+        explicit_side_inputs_q.append(row.get("side"))
+    explicit_q_malformed = bool(explicit_side_inputs_q) and any(
+        (not isinstance(v, str))
+        or (v.strip().upper() not in {"BUY", "LONG", "SELL", "SHORT", "SELL_SHORT"})
+        for v in explicit_side_inputs_q
+    )
+    raw_scoped_q = (
+        paper_side(*explicit_side_inputs_q)
+        if eff_env == "PAPER"
+        else resolve_feedback_side_strict(*explicit_side_inputs_q)
+    )
+    scoped_side = (
+        ("UNKNOWN" if eff_env == "PAPER" else "CONFLICT")
+        if (explicit_q_malformed and raw_scoped_q != "CONFLICT")
+        else raw_scoped_q
+    )
     quarantined = False
     fb_status_qual = "NEUTRAL"
     fb_would_block_qual = False
@@ -2567,8 +2639,30 @@ def _resolve_wave3_mega_trend_context(
         )
         or "MEGA_TREND_MTF_UNANIMOUS" in memberships
     )
-    raw_side = str(row.get("side") or "LONG").strip().upper()
-    eff_side: rk.Side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
+    has_explicit_side = "side" in row
+    raw_side_val = row.get("side") if has_explicit_side else None
+    explicit_side_malformed = has_explicit_side and (
+        not isinstance(raw_side_val, str)
+        or raw_side_val.strip().upper() not in {"BUY", "LONG", "SELL", "SHORT", "SELL_SHORT"}
+    )
+    side_scope = (
+        ("UNKNOWN" if environment == "PAPER" else None)
+        if explicit_side_malformed
+        else (
+            paper_side(raw_side_val)
+            if environment == "PAPER"
+            else resolve_feedback_side_strict(raw_side_val)
+        )
+    )
+    eff_side_opt: rk.Side | None = (
+        None
+        if explicit_side_malformed
+        else (
+            "SHORT"
+            if side_scope == "SHORT"
+            else ("LONG" if (side_scope == "LONG" or not has_explicit_side) else None)
+        )
+    )
     raw_iv = row.get("intervals")
     raw_votes = mtf_map.get("per_interval_votes")
     iv_map: Mapping[str, Any] = (
@@ -2582,7 +2676,11 @@ def _resolve_wave3_mega_trend_context(
     daily_aligned = bool(
         mega_map.get("daily_aligned") is True
         or row.get("daily_aligned") is True
-        or (daily_vote is not None and _interval_direction_matches(daily_vote, eff_side))
+        or (
+            eff_side_opt is not None
+            and daily_vote is not None
+            and _interval_direction_matches(daily_vote, eff_side_opt)
+        )
     )
     subst_ok_4 = subst_cnt is None or subst_cnt >= Decimal("4")
     mtf_strong_4_of_5 = bool(
@@ -2605,7 +2703,14 @@ def _resolve_wave3_mega_trend_context(
         or "LANDSCAPE_EXTREME_MOVERS" in memberships
         or arch_u in {"EARLY_MOMENTUM_ROCKET", "RETO_ROCKET"}
     )
-    qual = classify_symbol_liquidity_quality(row, environment=environment)
+    qual_side = (
+        eff_side_opt
+        if eff_side_opt is not None
+        else (side_scope if environment == "PAPER" else "CONFLICT")
+    )
+    qual = classify_symbol_liquidity_quality(
+        row, environment=environment, **paper_side_kwargs(qual_side)
+    )
     dec_qual = (
         str(decisive_decision.get("symbol_quality_tier") or "").strip().upper()
         if isinstance(decisive_decision, Mapping)
@@ -2861,7 +2966,27 @@ def evaluate_mtf_decisive_entry(
     policy_override = raw_policy if isinstance(raw_policy, Mapping) else None
     eff_lane = lane_account or (str(row.get("lane_account") or "").strip() or None)
     eff_env = _resolve_feedback_env(environment=environment, lane_account=eff_lane, meta=row)
-    scoped_side = paper_side(side, row.get("side")) if eff_env == "PAPER" else None
+    explicit_side_inputs: list[Any] = []
+    if side is not None:
+        explicit_side_inputs.append(side)
+    if "side" in row:
+        explicit_side_inputs.append(row.get("side"))
+    has_explicit_side = bool(explicit_side_inputs)
+    explicit_side_malformed = has_explicit_side and any(
+        (not isinstance(v, str))
+        or (v.strip().upper() not in {"BUY", "LONG", "SELL", "SHORT", "SELL_SHORT"})
+        for v in explicit_side_inputs
+    )
+    raw_scoped_side = (
+        paper_side(*explicit_side_inputs)
+        if eff_env == "PAPER"
+        else resolve_feedback_side_strict(*explicit_side_inputs)
+    )
+    scoped_side = (
+        ("UNKNOWN" if eff_env == "PAPER" else "CONFLICT")
+        if (explicit_side_malformed and raw_scoped_side != "CONFLICT")
+        else raw_scoped_side
+    )
     fb_gate = evaluate_symbol_feedback_gate(
         manifest_dir,
         sym,
@@ -2880,9 +3005,20 @@ def evaluate_mtf_decisive_entry(
         "compounding_auto_leverage_allowed": bool(fb_gate["auto_leverage_allowed"]),
         "compounding_feedback_reasons": list(fb_gate.get("reasons") or ()),
     }
-    raw_side = str(side or row.get("side") or "BUY").strip().upper()
+    side_invalid = has_explicit_side and (
+        explicit_side_malformed or scoped_side not in {"LONG", "SHORT"}
+    )
     report_env = eff_env if environment is not None or paper_feedback_reporting else None
-    eff_side: rk.Side = "SHORT" if raw_side in {"SELL", "SHORT"} else "LONG"
+    eff_side_opt: rk.Side | None = (
+        "SHORT"
+        if scoped_side == "SHORT"
+        else ("LONG" if (scoped_side == "LONG" or not has_explicit_side) else None)
+    )
+    eff_side_out: str = (
+        eff_side_opt
+        if eff_side_opt is not None
+        else ("CONFLICT" if raw_scoped_side == "CONFLICT" else "UNKNOWN")
+    )
     qual = classify_symbol_liquidity_quality(
         row,
         manifest_dir=manifest_dir,
@@ -2917,6 +3053,14 @@ def evaluate_mtf_decisive_entry(
         had_only_feedback_upstream_disarm = False
     if fb_blocked and "COMPOUNDING_BLEED_QUARANTINE" not in upstream_disarm:
         upstream_disarm.append("COMPOUNDING_BLEED_QUARANTINE")
+    if side_invalid:
+        side_err = (
+            "CONFLICTING_EXPLICIT_SIDE"
+            if raw_scoped_side == "CONFLICT"
+            else "INVALID_EXPLICIT_SIDE"
+        )
+        if side_err not in upstream_disarm:
+            upstream_disarm.append(side_err)
     upstream_mode = str(row.get("decisive_setup_mode") or "").strip().upper()
     upstream_conf_tier = str(row.get("confidence_tier") or "").strip().upper()
     upstream_score = _opt_dec(row.get("decisive_confidence_score"))
@@ -2962,7 +3106,7 @@ def evaluate_mtf_decisive_entry(
             "confidence_tier": "DISARMED_FALSE_ALARM",
             "symbol_quality_tier": quality_tier,
             "disarm_reasons": fail_reasons,
-            "side": eff_side,
+            "side": eff_side_out,
             **fb_meta,
             **paper_feedback_policy_tags(
                 fb_gate,
@@ -2996,13 +3140,17 @@ def evaluate_mtf_decisive_entry(
             candidate = row.get(key_alt)
         if candidate is not None:
             explicit_iv_seen = True
-            if _interval_direction_matches(candidate, eff_side):
+            if eff_side_opt is not None and _interval_direction_matches(candidate, eff_side_opt):
                 aligned_count += 1
-    if not explicit_iv_seen:
-        aligned_key = "intervals_aligned_long" if eff_side == "LONG" else "intervals_aligned_short"
+    if not explicit_iv_seen and eff_side_opt is not None:
+        aligned_key = (
+            "intervals_aligned_long" if eff_side_opt == "LONG" else "intervals_aligned_short"
+        )
         mega_raw = row.get("mtf_mega_trend")
         mega_m = mega_raw if isinstance(mega_raw, Mapping) else {}
-        mega_dir_ok = _interval_direction_matches(mega_m.get("direction", eff_side), eff_side)
+        mega_dir_ok = _interval_direction_matches(
+            mega_m.get("direction", eff_side_opt), eff_side_opt
+        )
         cnt_dec = _opt_dec(
             mtf_summary.get(aligned_key)
             or row.get("mtf_aligned_count")
@@ -3092,7 +3240,11 @@ def evaluate_mtf_decisive_entry(
     )
     spread_bps = qual["spread_bps"]
     explosive_runner = is_early_stage_explosive_runner(row)
-    opening_spike = is_large_cap_opening_spike(row, mtf_sync=mtf_sync, side=eff_side)
+    opening_spike = (
+        False
+        if eff_side_opt is None
+        else is_large_cap_opening_spike(row, mtf_sync=mtf_sync, side=eff_side_opt)
+    )
     if spread_bps is not None:
         if spread_bps <= Decimal("8"):
             tech_pts += Decimal("8")
@@ -3135,14 +3287,14 @@ def evaluate_mtf_decisive_entry(
     sym_u = str(row.get("symbol") or "").strip().upper()
     countertrend_blocked = bool(
         sync_ctx["block_countertrend_inverse"]
-        and (eff_side == "SHORT" or sym_u in INVERSE_HEDGE_SYMBOLS)
+        and (eff_side_opt == "SHORT" or sym_u in INVERSE_HEDGE_SYMBOLS)
         and row.get("peak_confirmed") is not True
     )
     if countertrend_blocked:
         macro_pts = _DEC_ZERO
         disarm_reasons.append("MTF_GREEN_TAPE_COUNTERTREND")
-    elif (eff_side == "LONG" and sync_ctx["prioritize_longs"]) or (
-        eff_side == "SHORT" and sync_ctx["prioritize_shorts"]
+    elif (eff_side_opt == "LONG" and sync_ctx["prioritize_longs"]) or (
+        eff_side_opt == "SHORT" and sync_ctx["prioritize_shorts"]
     ):
         macro_pts = Decimal("9")
     else:
@@ -3183,10 +3335,10 @@ def evaluate_mtf_decisive_entry(
     ):
         total_score = max(total_score, Decimal("66"))
         conf_tier = "MICRO_WATCH"
-        setup_mode = f"EARLY_RUNNER_SCOUT_{eff_side}"
+        setup_mode = f"EARLY_RUNNER_SCOUT_{eff_side_out}"
         admitted = True
         quality_tier = _QUALITY_TIER_3
-    elif upstream_disarmed or countertrend_blocked or total_score < Decimal("65"):
+    elif upstream_disarmed or disarm_reasons or total_score < Decimal("65"):
         conf_tier = "DISARMED_FALSE_ALARM"
         setup_mode = "DISARMED_FALSE_ALARM"
         admitted = False
@@ -3205,11 +3357,15 @@ def evaluate_mtf_decisive_entry(
             conf_tier = "MICRO_WATCH"
         if is_reverse:
             setup_mode = (
-                "MTF_DECISIVE_REVERSE_LONG" if eff_side == "LONG" else "MTF_DECISIVE_REVERSE_SHORT"
+                "MTF_DECISIVE_REVERSE_LONG"
+                if eff_side_opt == "LONG"
+                else "MTF_DECISIVE_REVERSE_SHORT"
             )
         else:
             setup_mode = (
-                "MTF_CONFIDENT_MOVER_LONG" if eff_side == "LONG" else "MTF_CONFIDENT_MOVER_SHORT"
+                "MTF_CONFIDENT_MOVER_LONG"
+                if eff_side_opt == "LONG"
+                else "MTF_CONFIDENT_MOVER_SHORT"
             )
 
     return {
@@ -3228,7 +3384,7 @@ def evaluate_mtf_decisive_entry(
         "dilution_risk_flag": qual["dilution_risk_flag"],
         "max_leverage_cap": qual["max_leverage_cap"],
         "disarm_reasons": disarm_reasons,
-        "side": eff_side,
+        "side": eff_side_out,
         **fb_meta,
         **paper_feedback_policy_tags(
             fb_gate,
@@ -3295,7 +3451,10 @@ def resolve_dynamic_confidence_sizing(
         and _resolve_feedback_env(environment="PAPER", lane_account=eff_lane, meta=decision)
         == "PAPER"
     )
-    scoped_side = paper_side(side, decision.get("side")) if paper else None
+    decision_sym = str(decision.get("symbol") or "").strip().upper()
+    routed_to_other_instrument = bool(symbol and decision_sym and eff_sym != decision_sym and side)
+    side_inputs = (side,) if routed_to_other_instrument else (side, decision.get("side"))
+    scoped_side = paper_side(*side_inputs) if paper else resolve_feedback_side_strict(*side_inputs)
     fb_gate = None
     if (manifest_dir is not None or eff_policy is not None) and eff_sym:
         fb_gate = evaluate_symbol_feedback_gate(
@@ -3557,6 +3716,155 @@ def resolve_dynamic_confidence_sizing(
     }
 
 
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+
+
+def is_row_ssr_active(
+    meta: Mapping[str, Any] | None,
+    *,
+    symbol: str | None = None,
+    ssr_active_until_by_symbol: Mapping[str, date | str] | None = None,
+    now_utc: datetime | None = None,
+    _visited: set[int] | None = None,
+) -> bool:
+    """Return True if SEC Reg SHO Rule 201 SSR is active today (direct flag or T+1 carry-over)."""
+    cur_et_day = (now_utc or datetime.now(UTC)).astimezone(_NY_TZ).date()
+    visited = _visited if _visited is not None else set()
+    if isinstance(meta, Mapping) and id(meta) not in visited:
+        visited.add(id(meta))
+        raw_until = meta.get("ssr_active_until_date")
+        parsed_until: date | None = None
+        has_explicit_until = False
+        if isinstance(raw_until, date) and not isinstance(raw_until, datetime):
+            parsed_until = raw_until
+            has_explicit_until = True
+        elif isinstance(raw_until, str) and raw_until.strip():
+            has_explicit_until = True
+            clean_until = raw_until.strip()
+            if _STRICT_ISO_DATE_RE.match(clean_until):
+                try:
+                    parsed_until = date.fromisoformat(clean_until)
+                except ValueError:
+                    parsed_until = None
+        elif raw_until is not None and raw_until != "":
+            has_explicit_until = True
+            parsed_until = None
+
+        if has_explicit_until:
+            if parsed_until is None:
+                return True  # Malformed explicit expiry -> fail closed unconditionally.
+            if cur_et_day <= parsed_until:
+                return True
+            # Outer row carries a valid expired date: skip stale _source_row recursion,
+            # while still checking external ssr_active_until_by_symbol for newer re-triggers.
+        else:
+            if meta.get("ssr_active") is True:
+                return True
+            src_row = meta.get("_source_row")
+            if (
+                isinstance(src_row, Mapping)
+                and id(src_row) not in visited
+                and is_row_ssr_active(src_row, symbol=symbol, now_utc=now_utc, _visited=visited)
+            ):
+                return True
+    if ssr_active_until_by_symbol and symbol:
+        raw_map_val = ssr_active_until_by_symbol.get(symbol.strip().upper())
+        if isinstance(raw_map_val, date) and not isinstance(raw_map_val, datetime):
+            if cur_et_day <= raw_map_val:
+                return True
+        elif isinstance(raw_map_val, str) and raw_map_val.strip():
+            clean_map = raw_map_val.strip()
+            if not _STRICT_ISO_DATE_RE.match(clean_map):
+                return True  # Malformed active-until entry in SSR map -> fail closed.
+            try:
+                if cur_et_day <= date.fromisoformat(clean_map):
+                    return True
+            except ValueError:
+                return True
+        elif raw_map_val is not None and raw_map_val != "":
+            return True
+    return False
+
+
+def evaluate_pretrade_ssr_short_entry(
+    *,
+    symbol: str,
+    side: rk.Side,
+    ssr_active: bool,
+    order_price: Decimal | None = None,
+    best_bid: Decimal | None = None,
+    tick_size: Decimal | None = None,
+    is_market: bool = False,
+    is_exit: bool = False,
+    is_long_close: bool = False,
+    uptick_exempt: bool = False,
+) -> SsrOrderEvaluation:
+    """Fail-closed pre-trade SEC Reg SHO Rule 201 gate for live/paper short entries.
+
+    Reuses ``sim_modules`` Rule 612 tick quantization for exact ``Sim == Paper == Live`` parity:
+    never blocks longs, protective exits, or long-closing orders; while SSR is active, refuses
+    market shorts, unverified-NBBO shorts, off-grid Rule 612 prices, and limit shorts at or below
+    NBB unless strictly passive above NBB on the exact Rule 612 grid.
+    """
+    _ = symbol
+    side_u = side.strip().upper() if isinstance(side, str) else ""
+    if side_u not in ("LONG", "SHORT"):
+        return SsrOrderEvaluation(
+            allowed=False,
+            repriced_price=None,
+            reason="REG_SHO_201_SSR_INVALID_SIDE",
+        )
+    if side_u != "SHORT" or is_exit or is_long_close or not ssr_active or uptick_exempt:
+        return SsrOrderEvaluation(allowed=True, repriced_price=None, reason="OK")
+    if (
+        is_market
+        or not isinstance(order_price, Decimal)
+        or not isinstance(best_bid, Decimal)
+        or not order_price.is_finite()
+        or not best_bid.is_finite()
+        or order_price <= _DEC_ZERO
+        or best_bid <= _DEC_ZERO
+    ):
+        return SsrOrderEvaluation(
+            allowed=False,
+            repriced_price=None,
+            reason="REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB",
+        )
+    if tick_size is not None and (
+        not isinstance(tick_size, Decimal) or not tick_size.is_finite() or tick_size <= _DEC_ZERO
+    ):
+        return SsrOrderEvaluation(
+            allowed=False,
+            repriced_price=None,
+            reason="REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB",
+        )
+    sub_dollar_tick = Decimal("0.0001")
+    base_tick = tick_size if tick_size is not None else sub_dollar_tick
+    bid_tick = _effective_rule612_tick(best_bid, base_tick)
+    min_above_bid = best_bid + bid_tick
+    uptick_grid = _effective_rule612_tick(min_above_bid, base_tick)
+    uptick_px = _quantize_price(min_above_bid, uptick_grid, round_up=True)
+    order_grid = _effective_rule612_tick(order_price, base_tick)
+    if (order_price % order_grid) != _DEC_ZERO:
+        regrid_px = max(uptick_px, _quantize_price(order_price, order_grid, round_up=True))
+        return SsrOrderEvaluation(
+            allowed=False,
+            repriced_price=regrid_px,
+            reason="REG_SHO_201_SSR_OFF_GRID_PRICE",
+        )
+    if order_price >= uptick_px:
+        return SsrOrderEvaluation(
+            allowed=True,
+            repriced_price=None,
+            reason="REG_SHO_201_PASSIVE_ABOVE_NBB",
+        )
+    return SsrOrderEvaluation(
+        allowed=False,
+        repriced_price=uptick_px,
+        reason="REG_SHO_201_SSR_REJECT_AT_OR_BELOW_NBB",
+    )
+
+
 def select_short_or_inverse_fallback(
     symbol: str,
     *,
@@ -3567,6 +3875,7 @@ def select_short_or_inverse_fallback(
     ibkr_ready: bool = False,
     mtf_sync: Mapping[str, Any] | None = None,
     market_rows: Mapping[str, Mapping[str, Any]] | None = None,
+    now_utc: datetime | None = None,
 ) -> tuple[str, rk.Side, str] | None:
     """Market-aligned always-short with verified ETB or fail-closed inverse ETF fallback."""
     if session == "CLOSED":
@@ -3610,8 +3919,10 @@ def select_short_or_inverse_fallback(
     ):
         if neutral_short and sym_u in INVERSE_HEDGE_SYMBOLS:
             return None
-        if (is_etb_ibkr and session in ("OVERNIGHT", "EARLY")) or (
-            is_etb_alpaca and session not in ("OVERNIGHT", "EARLY")
+        ssr_blocks_direct_short = is_row_ssr_active(meta, symbol=sym_u, now_utc=now_utc)
+        if not ssr_blocks_direct_short and (
+            (is_etb_ibkr and session in ("OVERNIGHT", "EARLY"))
+            or (is_etb_alpaca and session not in ("OVERNIGHT", "EARLY"))
         ):
             return sym_u, "SHORT", "DIRECT_SHORT_ETB"
         explicit_inv = str(meta.get("inverse_hedge_symbol") or "").strip().upper()
@@ -4223,6 +4534,15 @@ class PaperLaneEntryPlan(BaseModel):
     live_execution_enabled: Literal[False] = False
 
     @cached_property
+    def _sizing(self) -> dict[str, Any]:
+        """Keep observation metadata out of the admission journal and model equality."""
+        return {}
+
+    @property
+    def sizing(self) -> dict[str, Any]:
+        return deepcopy(self._sizing)
+
+    @cached_property
     def _feedback_policy_tags(self) -> dict[str, Any]:
         """Non-field metadata stays out of plan equality, schema and journal JSON."""
         return {}
@@ -4278,10 +4598,33 @@ def _paper_scanner_rows(
     rank_path: Path | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Merge all scanner/ranking pools without 15-entry starvation and sort by priority."""
-    scan_time = datetime.fromisoformat(doc["generated_at_utc"])
-    if scan_time.tzinfo is None:
-        raise ValueError("Scanner generated_at_utc must be timezone-aware")
-    scan_time_ns = int(scan_time.timestamp() * 1_000_000_000)
+    from tier0_sota.live.after_alert_manifest import (
+        UNIFIED_GATE_COLLECTION_KEYS,
+        _normalize_disarm_reasons,
+        _parse_strict_utc_iso,
+        _validate_doc_temporal_bounds,
+        evaluate_shared_ranking_gate_unified,
+        parse_shared_ranking_gate_result,
+    )
+    from tier0_sota.live.ranking_contract import (
+        _parse_utc_instant as _rc_parse_utc_instant,
+    )
+    from tier0_sota.live.ranking_contract import (
+        capture_observer_clock_evidence,
+        is_valid_sha256_hex,
+        resolve_canonical_symbol_identity,
+    )
+
+    _epoch_utc = datetime(1970, 1, 1, tzinfo=UTC)
+    scan_time = _parse_strict_utc_iso(doc.get("generated_at_utc"))
+    scan_time_invalid = scan_time is None
+    if scan_time is not None:
+        _st_delta = scan_time - _epoch_utc
+        scan_time_ns = (
+            (_st_delta.days * 86_400 + _st_delta.seconds) * 1_000_000 + _st_delta.microseconds
+        ) * 1_000
+    else:
+        scan_time_ns = 0
 
     raw_doc_catalysts_val = doc.get("catalyst_factors")
     raw_doc_catalysts: Mapping[str, Any] = (
@@ -4355,6 +4698,10 @@ def _paper_scanner_rows(
 
     def _validate_and_attach_catalyst(row: dict[str, Any], sym: str) -> None:
         raw_cf = row.pop("catalyst_factor", None)
+        if scan_time_invalid:
+            # R14 #6: Never pass sentinel as_of_ns=0 to assert_catalyst_pit_safe; fail closed
+            # cleanly via UNAVAILABLE_INVALID governance rejection below.
+            return
         if raw_cf is None:
             raw_cf = raw_doc_catalysts.get(sym)
         if raw_cf is not None:
@@ -4388,9 +4735,10 @@ def _paper_scanner_rows(
             if existing is None:
                 row = deepcopy(dict(raw_entry))
                 row["symbol"] = sym
-                # Never accept unverified leverage signals directly from raw mover entries.
+                # Never accept unverified leverage signals or spoofed bypasses from raw entries.
                 row.pop("conviction_signal", None)
                 row.pop("conviction_leverage_ceiling", None)
+                row.pop("paper_disarm_bypass_reasons", None)
                 if not is_primary:
                     px_val = _opt_dec(
                         row.get("last_price")
@@ -4430,63 +4778,206 @@ def _paper_scanner_rows(
     _ingest_pool(doc.get("fast_snapshot_top_movers"), pool_name="fast_snapshot_top_movers")
     _ingest_pool(doc.get("mtf_50") or doc.get("mtf_50_candidates"), pool_name="mtf_50")
 
+    # R10 #4 + R11 #4 + R12 #4: Single canonical governance & clock validator enforcing strict
+    # zero-offset UTC on generated_at_utc (independently of clock evidence), digest hex syntax,
+    # scan binding, and exact integer wall_utc <-> wall_ns consistency.
+    def _scan_governance_stamp_invalid(m: Mapping[str, Any]) -> bool:
+        if "scan_code_digest" in m and not is_valid_sha256_hex(m.get("scan_code_digest")):
+            return True
+        if (
+            "generated_at_utc" in m
+            and m.get("generated_at_utc") is not None
+            and _parse_strict_utc_iso(m.get("generated_at_utc")) is None
+        ):
+            return True
+        if "scan_clock_evidence" in m:
+            ev = m.get("scan_clock_evidence")
+            if not isinstance(ev, Mapping) or not ev:
+                return True
+            gen_dt = _parse_strict_utc_iso(ev.get("generated_at_utc"))
+            ev_digest = ev.get("scan_code_digest")
+            host_read = ev.get("host_clock_read")
+            if (
+                gen_dt is None
+                or not is_valid_sha256_hex(ev_digest)
+                or not isinstance(host_read, bool)
+            ):
+                return True
+            if "scan_code_digest" in m and m.get("scan_code_digest") != ev_digest:
+                return True
+            if "generated_at_utc" in m and m.get("generated_at_utc") is not None:
+                doc_gen_dt = _parse_strict_utc_iso(m.get("generated_at_utc"))
+                if doc_gen_dt is None or doc_gen_dt != gen_dt:
+                    return True
+            wall_raw = ev.get("wall_utc")
+            wall_ns_raw = ev.get("wall_ns")
+            wall_dt: datetime | None = None
+            if wall_raw is not None:
+                wall_dt = _parse_strict_utc_iso(wall_raw)
+                if wall_dt is None:
+                    return True
+            elif host_read or wall_ns_raw is not None:
+                return True
+            if wall_ns_raw is not None:
+                if (
+                    isinstance(wall_ns_raw, bool)
+                    or not isinstance(wall_ns_raw, int)
+                    or wall_ns_raw < 0
+                    or wall_dt is None
+                ):
+                    return True
+                delta = wall_dt - _epoch_utc
+                wall_us = (delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds
+                if wall_ns_raw // 1000 != wall_us:
+                    return True
+            for ns_key in ("boottime_ns", "monotonic_ns", "clock_resolution_us"):
+                val = ev.get(ns_key)
+                if val is not None and (
+                    isinstance(val, bool) or not isinstance(val, int) or val < 0
+                ):
+                    return True
+        return False
+
+    def _collection_is_malformed(coll: Any) -> bool:
+        if coll is None:
+            return False
+        if not isinstance(coll, (list, tuple)):
+            return True
+        return any(not isinstance(item, Mapping) for item in coll)
+
+    # R17 #1: Single canonical collection union shared identically across validation,
+    # independent disarm tracking, unstamped enforcement, and unified gate evaluation!
+    _all_outer_pool_keys = UNIFIED_GATE_COLLECTION_KEYS
+    _all_embedded_pool_keys = UNIFIED_GATE_COLLECTION_KEYS
+
+    outer_tracks_raw = doc.get("tracks")
+    outer_tracks_malformed = outer_tracks_raw is not None and (
+        not isinstance(outer_tracks_raw, Mapping)
+        or any(_collection_is_malformed(v) for v in outer_tracks_raw.values())
+    )
+    outer_dis_syms_raw = doc.get("disarmed_symbols")
+    outer_dis_syms_malformed = outer_dis_syms_raw is not None and (
+        not isinstance(outer_dis_syms_raw, (list, tuple))
+        or any(not isinstance(s, str) or not s.strip() for s in outer_dis_syms_raw)
+    )
+    outer_extra_malformed = (
+        scan_time_invalid
+        or outer_tracks_malformed
+        or outer_dis_syms_malformed
+        or any(_collection_is_malformed(doc.get(k)) for k in _all_outer_pool_keys)
+    )
+    embedded_ranking_malformed = grand_rank_raw is not None and valid_grand_rank is None
+
     if valid_grand_rank is not None:
-        tracks_raw = valid_grand_rank.get("tracks")
-        tracks_m = tracks_raw if isinstance(tracks_raw, Mapping) else {}
-        grand_pools: tuple[tuple[str, Any], ...] = (
-            ("grand_top_candidates", valid_grand_rank.get("top_candidates")),
-            ("grand_mega_trend_mtf_unanimous", tracks_m.get("mega_trend_mtf_unanimous")),
-            ("grand_strong_4_of_5_mega_trend", tracks_m.get("strong_4_of_5_mega_trend")),
-            ("grand_early_ignition", tracks_m.get("early_ignition")),
-            ("grand_consec_concession_buyin", tracks_m.get("consec_concession_buyin")),
-            ("grand_landscape_extreme_movers", valid_grand_rank.get("landscape_extreme_movers")),
-            (
-                "grand_lossless_high_liq_mid_large_caps",
-                valid_grand_rank.get("lossless_high_liq_mid_large_caps"),
-            ),
-            (
-                "grand_mtf_50",
-                valid_grand_rank.get("mtf_50") or valid_grand_rank.get("mtf_50_candidates"),
-            ),
+        # R13 #3: Validate EVERY embedded collection, element type, tracks, and disarmed_symbols
+        # BEFORE ingesting or iterating (prevents TypeError on disarmed_candidates=123 and catches
+        # non-mapping items like [False]/[123] or non-list disarmed_symbols="NVDA").
+        embedded_struct_malformed = any(
+            _collection_is_malformed(valid_grand_rank.get(k)) for k in _all_embedded_pool_keys
         )
-        for pool_label, coll in grand_pools:
-            _ingest_pool(coll, pool_name=pool_label)
+        raw_dis_syms = valid_grand_rank.get("disarmed_symbols")
+        if raw_dis_syms is not None and (
+            not isinstance(raw_dis_syms, (list, tuple))
+            or any(not isinstance(s, str) or not s.strip() for s in raw_dis_syms)
+        ):
+            embedded_struct_malformed = True
+        tracks_raw = valid_grand_rank.get("tracks")
+        if tracks_raw is not None and (
+            not isinstance(tracks_raw, Mapping)
+            or any(_collection_is_malformed(v) for v in tracks_raw.values())
+        ):
+            embedded_struct_malformed = True
+
+        # R15 #3: Short-circuit embedded ingestion & enrichment immediately on structural failure
+        # so malformed embedded collections never enrich rows or raise ValidationError on catalysts.
+        if not embedded_struct_malformed:
+            tracks_m = tracks_raw if isinstance(tracks_raw, Mapping) else {}
+            grand_pools: tuple[tuple[str, Any], ...] = (
+                ("grand_top_candidates", valid_grand_rank.get("top_candidates")),
+                ("grand_mega_trend_mtf_unanimous", tracks_m.get("mega_trend_mtf_unanimous")),
+                ("grand_strong_4_of_5_mega_trend", tracks_m.get("strong_4_of_5_mega_trend")),
+                ("grand_early_ignition", tracks_m.get("early_ignition")),
+                ("grand_consec_concession_buyin", tracks_m.get("consec_concession_buyin")),
+                (
+                    "grand_landscape_extreme_movers",
+                    valid_grand_rank.get("landscape_extreme_movers"),
+                ),
+                (
+                    "grand_lossless_high_liq_mid_large_caps",
+                    valid_grand_rank.get("lossless_high_liq_mid_large_caps"),
+                ),
+                (
+                    "grand_mtf_50",
+                    valid_grand_rank.get("mtf_50") or valid_grand_rank.get("mtf_50_candidates"),
+                ),
+            )
+            for pool_label, coll in grand_pools:
+                _ingest_pool(coll, pool_name=pool_label)
 
         # PAPER_NEVER_GATED disarmed_candidates handling: preserve genuine structural disarms
         # (e.g. NEGATIVE_PREWALL_EDGE, DILUTION_RISK) while never starving PAPER on feedback-only
         # quarantine or strong live movers disarmed solely by sparse/score artifacts.
-        for dis_item in valid_grand_rank.get("disarmed_candidates") or ():
+        raw_dis_cands = (
+            () if embedded_struct_malformed else valid_grand_rank.get("disarmed_candidates")
+        )
+        embedded_dc_independent_disarms: set[str] = set()
+        for dis_item in raw_dis_cands if isinstance(raw_dis_cands, (list, tuple)) else ():
             if not isinstance(dis_item, Mapping):
                 continue
-            d_sym = str(dis_item.get("symbol") or "").strip().upper()
+            dis_ident = resolve_canonical_symbol_identity(dis_item)
+            if dis_ident.canonical_symbol is None:
+                for named_sym in dis_ident.named_symbols:
+                    if named_sym:
+                        embedded_dc_independent_disarms.add(named_sym)
+                        if named_sym in rows:
+                            rows[named_sym]["extreme_mover_eligible"] = False
+                continue
+            d_sym = dis_ident.canonical_symbol
+            if bool(dis_item.get("disarmed")) or dis_item.get("extreme_mover_eligible") is False:
+                # R20 #2: Explicit per-row disarmed/ineligible flag in disarmed_candidates is
+                # NEVER bypassable by feedback or strong-live-mover exemptions.
+                embedded_dc_independent_disarms.add(d_sym)
+                if d_sym in rows:
+                    rows[d_sym]["extreme_mover_eligible"] = False
+                continue
+            dis_reasons = {
+                r.upper() for r in _normalize_disarm_reasons(dis_item.get("disarm_reasons"))
+            }
+            if not dis_reasons:
+                # Reasonless embedded implicit quarantine (e.g. {"id":"NVDA"} or {"symbol":"NVDA"})
+                # is NEVER bypassable by feedback exemptions or strong-live-mover exemptions.
+                embedded_dc_independent_disarms.add(d_sym)
+                if d_sym in rows:
+                    rows[d_sym]["extreme_mover_eligible"] = False
+                continue
+            non_feedback_reasons = dis_reasons - set(_paper_feedback_reasons(list(dis_reasons)))
+            has_hard_structural = bool(non_feedback_reasons & _HARD_STRUCTURAL_DISARM_REASONS)
+            if has_hard_structural:
+                embedded_dc_independent_disarms.add(d_sym)
+                if d_sym in rows:
+                    rows[d_sym]["extreme_mover_eligible"] = False
+                continue
             if d_sym not in rows:
+                if non_feedback_reasons:
+                    embedded_dc_independent_disarms.add(d_sym)
                 continue
             target_row = rows[d_sym]
-            dis_reasons = {
-                str(r).strip().upper()
-                for r in (
-                    dis_item.get("disarm_reasons")
-                    if isinstance(dis_item.get("disarm_reasons"), (list, tuple))
-                    else ()
-                )
-                if str(r).strip()
-            }
             if dis_reasons & _PAPER_FEEDBACK_ONLY_DISARM_REASONS or (
                 str(dis_item.get("compounding_feedback_status") or "").strip().upper()
                 == "QUARANTINED"
             ):
                 target_row["compounding_feedback_observational_would_block"] = True
-            non_feedback_reasons = dis_reasons - set(_paper_feedback_reasons(list(dis_reasons)))
-            has_hard_structural = bool(non_feedback_reasons & _HARD_STRUCTURAL_DISARM_REASONS)
-            if has_hard_structural:
-                target_row["extreme_mover_eligible"] = False
-                continue
             if dis_reasons and not non_feedback_reasons:
                 # Feedback-only quarantine on PAPER: strictly observational, never disarm!
-                target_row["paper_disarm_bypass_reasons"] = sorted(dis_reasons)
+                existing_bp = {
+                    str(r).strip().upper()
+                    for r in (target_row.get("paper_disarm_bypass_reasons") or ())
+                    if str(r).strip()
+                }
+                target_row["paper_disarm_bypass_reasons"] = sorted(existing_bp | dis_reasons)
                 continue
             # Strong live mover (e.g., RVOL >= 2.0, dvol >= $5M, spread <= 18 bps, |chg| >= 1%)
-            # disarmed solely by transient score/MTF-sparse artifacts stays eligible on PAPER.
+            # disarmed solely by non-empty sparse/score artifacts stays eligible on PAPER.
             eff_dvol = _effective_liquidity_dollar_vol(target_row)
             eff_rvol = _opt_dec(
                 target_row.get("tod_rvol")
@@ -4505,16 +4996,383 @@ def _paper_scanner_rows(
                 and (eff_spread is None or eff_spread <= Decimal("18"))
                 and (eff_chg is not None and abs(eff_chg) >= Decimal("1.0"))
             )
-            if strong_live_mover and non_feedback_reasons <= {
-                "SCORE_BELOW_65",
-                "HOLD_SPARSE_EVIDENCE",
-                "MTF_CONFLUENCE_WEAK",
-                "UPSTREAM_SCANNER_DISARMED",
-                "LOW_VOLUME_CONVICTION",
-            }:
-                target_row["paper_disarm_bypass_reasons"] = sorted(dis_reasons)
-            elif non_feedback_reasons or not dis_reasons:
+            if (
+                strong_live_mover
+                and bool(non_feedback_reasons)
+                and non_feedback_reasons
+                <= {
+                    "SCORE_BELOW_65",
+                    "HOLD_SPARSE_EVIDENCE",
+                    "MTF_CONFLUENCE_WEAK",
+                    "UPSTREAM_SCANNER_DISARMED",
+                    "LOW_VOLUME_CONVICTION",
+                }
+            ):
+                existing_bp = {
+                    str(r).strip().upper()
+                    for r in (target_row.get("paper_disarm_bypass_reasons") or ())
+                    if str(r).strip()
+                }
+                target_row["paper_disarm_bypass_reasons"] = sorted(existing_bp | dis_reasons)
+            else:
+                embedded_dc_independent_disarms.add(d_sym)
                 target_row["extreme_mover_eligible"] = False
+
+        # R17 #2: Pass clean ranking & movers docs directly to centralized unified gate
+        # WITHOUT injecting embedded extras into movers["entries"] (never manufacturing
+        # affirmative canonical membership from non-canonical pools).
+        extra_pool_malformed = outer_extra_malformed or embedded_struct_malformed
+        _gov_keys = ("scan_clock_evidence", "scan_code_digest")
+        outer_has_gov_key = any(k in doc for k in _gov_keys)
+        embedded_has_gov_key = any(k in valid_grand_rank for k in _gov_keys)
+        outer_scan_digest_raw = doc.get("scan_code_digest")
+        outer_scan_digest: str | None = (
+            outer_scan_digest_raw
+            if isinstance(outer_scan_digest_raw, str) and outer_scan_digest_raw
+            else None
+        )
+        outer_scan_instant = _rc_parse_utc_instant(doc.get("generated_at_utc"))
+        emb_scan_digest_raw = valid_grand_rank.get("scan_code_digest")
+        emb_scan_digest: str | None = (
+            emb_scan_digest_raw
+            if isinstance(emb_scan_digest_raw, str) and emb_scan_digest_raw
+            else None
+        )
+        emb_scan_instant = _rc_parse_utc_instant(valid_grand_rank.get("generated_at_utc"))
+        # R20 #1: Reject conflicting outer vs embedded scan instants or digests unconditionally
+        # (even on unstamped scans without scan_clock_evidence / scan_code_digest).
+        outer_emb_scan_conflict = (
+            "generated_at_utc" in valid_grand_rank
+            and (
+                emb_scan_instant is None
+                or (outer_scan_instant is not None and emb_scan_instant != outer_scan_instant)
+            )
+        ) or (
+            "scan_code_digest" in doc
+            and "scan_code_digest" in valid_grand_rank
+            and doc["scan_code_digest"] != valid_grand_rank["scan_code_digest"]
+        )
+        raw_gov_malformed = (
+            extra_pool_malformed
+            or outer_emb_scan_conflict
+            or any(_scan_governance_stamp_invalid(m) for m in (doc, valid_grand_rank))
+        )
+        governed_scan = outer_has_gov_key or embedded_has_gov_key
+        has_stamped_clock = isinstance(valid_grand_rank.get("scan_clock_evidence"), Mapping)
+        pf_obs_clock = (
+            capture_observer_clock_evidence() if (has_stamped_clock or governed_scan) else None
+        )
+        pf_as_of = (
+            _parse_strict_utc_iso(pf_obs_clock.get("wall_utc"))
+            if isinstance(pf_obs_clock, Mapping)
+            else None
+        ) or datetime.now(UTC)
+        # R12 #2: Apply the shared recursive temporal validator to BOTH scanner & embedded ranking
+        # docs (and observer clock) before granting paper eligibility.
+        pf_temporal_ok = (
+            _validate_doc_temporal_bounds(doc, mode=None, as_of_utc=pf_as_of)
+            and _validate_doc_temporal_bounds(valid_grand_rank, mode=None, as_of_utc=pf_as_of)
+            and (
+                pf_obs_clock is None
+                or _validate_doc_temporal_bounds(
+                    pf_obs_clock, mode=None, as_of_utc=pf_as_of, allow_occurrence_context=False
+                )
+            )
+        )
+        raw_pf_cal = valid_grand_rank.get("calibration_pin")
+        pf_cal_pin: Mapping[str, Any] | None = (
+            raw_pf_cal if isinstance(raw_pf_cal, Mapping) else None
+        )
+        raw_shared_gate = evaluate_shared_ranking_gate_unified(
+            ranking_doc=valid_grand_rank,
+            movers_doc=doc,
+            observed_clock=pf_obs_clock,
+            calibration_pin=pf_cal_pin,
+        )
+        sg_view = parse_shared_ranking_gate_result(raw_shared_gate)
+        sg_source_available: bool = (
+            bool(sg_view["source_available"]) and not raw_gov_malformed and pf_temporal_ok
+        )
+        if raw_gov_malformed:
+            sg_source_reason = "UNAVAILABLE_INVALID"
+        elif not pf_temporal_ok:
+            sg_source_reason = "UNAVAILABLE_TEMPORAL_VIOLATION"
+        else:
+            sg_source_reason = sg_view["source_reason"]
+        sg_rows: Mapping[str, Mapping[str, Any]] = sg_view["rows_by_sym"]
+        sg_disarmed: set[str] = sg_view["disarmed_symbols"]
+
+        # R16 #2 + R18 #1/#2/#3: Preserve independent explicit disarms, malformed identities,
+        # outer tracks, outer disarmed_symbols, and outer disarmed_candidates per occurrence
+        # BEFORE aggregating feedback exemptions!
+        independent_explicit_disarms: set[str] = set(embedded_dc_independent_disarms)
+        if isinstance(outer_dis_syms_raw, (list, tuple)):
+            for ods in outer_dis_syms_raw:
+                if isinstance(ods, str) and ods.strip():
+                    independent_explicit_disarms.add(ods.strip().upper())
+
+        independent_forced_blocks: set[str] = set()
+        _occ_colls: list[tuple[str, str, Any]] = [
+            ("outer", k, doc.get(k)) for k in _all_outer_pool_keys
+        ]
+        if isinstance(outer_tracks_raw, Mapping):
+            _occ_colls.extend(("outer", "outer_track", v) for v in outer_tracks_raw.values())
+        for ek in _all_embedded_pool_keys:
+            if ek != "disarmed_candidates":
+                _occ_colls.append(("embedded", ek, valid_grand_rank.get(ek)))
+        if isinstance(tracks_raw, Mapping):
+            _occ_colls.extend(("embedded", "embedded_track", v) for v in tracks_raw.values())
+
+        for occ_src, occ_key, occ_coll in _occ_colls:
+            if not isinstance(occ_coll, (list, tuple)):
+                continue
+            is_outer_dis_cands = occ_src == "outer" and occ_key == "disarmed_candidates"
+            ref_digest = (
+                outer_scan_digest if occ_src == "outer" else (emb_scan_digest or outer_scan_digest)
+            )
+            ref_instant = (
+                outer_scan_instant
+                if occ_src == "outer"
+                else (emb_scan_instant or outer_scan_instant)
+            )
+            for occ_item in occ_coll:
+                if not isinstance(occ_item, Mapping):
+                    continue
+                ident = resolve_canonical_symbol_identity(occ_item)
+                occ_syms = (
+                    (ident.canonical_symbol,)
+                    if ident.canonical_symbol is not None
+                    else tuple(ident.named_symbols)
+                )
+                occ_reasons = {
+                    r.upper() for r in _normalize_disarm_reasons(occ_item.get("disarm_reasons"))
+                }
+                occ_non_fb = occ_reasons - _PAPER_FEEDBACK_ONLY_DISARM_REASONS
+                is_implicit_outer_dc = is_outer_dis_cands and not (occ_reasons and not occ_non_fb)
+                occ_stamped_other = (
+                    "scan_code_digest" in occ_item
+                    and (
+                        (ref_digest is None and not governed_scan)
+                        or (ref_digest is not None and occ_item["scan_code_digest"] != ref_digest)
+                        or (
+                            emb_scan_digest is not None
+                            and occ_item["scan_code_digest"] != emb_scan_digest
+                        )
+                    )
+                ) or (
+                    "generated_at_utc" in occ_item
+                    and (
+                        ref_instant is None
+                        or _rc_parse_utc_instant(occ_item["generated_at_utc"]) != ref_instant
+                    )
+                )
+                if occ_stamped_other:
+                    for osym in occ_syms:
+                        if osym:
+                            independent_forced_blocks.add(osym)
+                if (
+                    ident.canonical_symbol is None
+                    or bool(occ_item.get("disarmed"))
+                    or occ_item.get("extreme_mover_eligible") is False
+                    or bool(occ_non_fb)
+                    or is_implicit_outer_dc
+                ):
+                    for osym in occ_syms:
+                        if osym:
+                            independent_explicit_disarms.add(osym)
+
+        for sym, target_row in rows.items():
+            raw_g = sg_rows.get(sym)
+            g_row: Mapping[str, Any] = raw_g if isinstance(raw_g, Mapping) else {}
+            is_sg_disarmed = (sym in sg_disarmed) or bool(g_row.get("disarmed"))
+            row_eligible = (
+                sg_source_available and bool(g_row.get("eligible")) and not is_sg_disarmed
+            )
+            target_row["shared_ranking_gate_source_available"] = sg_source_available
+            target_row["shared_ranking_gate_source_reason"] = sg_source_reason
+            target_row["shared_gate_disarmed"] = is_sg_disarmed
+            target_row["shared_gate_eligible"] = row_eligible
+            raw_auth = g_row.get("entry_authorized_by_side")
+            if isinstance(raw_auth, Mapping):
+                target_row["shared_gate_entry_authorized_by_side"] = {
+                    "LONG": (
+                        sg_source_available
+                        and bool(raw_auth.get("LONG", False))
+                        and not is_sg_disarmed
+                    ),
+                    "SHORT": (
+                        sg_source_available
+                        and bool(raw_auth.get("SHORT", False))
+                        and not is_sg_disarmed
+                    ),
+                }
+            raw_bypass = target_row.get("paper_disarm_bypass_reasons")
+            bypass_set = (
+                {str(r).strip().upper() for r in raw_bypass if str(r).strip()}
+                if isinstance(raw_bypass, (list, tuple, set))
+                else set()
+            )
+            sg_reasons_set = {
+                str(r).strip().upper()
+                for r in (g_row.get("disarm_reasons") or ())
+                if str(r).strip()
+            }
+            is_forced_ineligible = bool(
+                (g_row and g_row.get("forced_ineligible") is True)
+                or sym in independent_forced_blocks
+            )
+
+            # 1. Source availability on governed scans, malformed pools/stamps, & independent
+            #    forced_ineligible ALWAYS revoke eligibility BEFORE any feedback exemption!
+            if (
+                (governed_scan and not sg_source_available)
+                or raw_gov_malformed
+                or not pf_temporal_ok
+                or is_forced_ineligible
+            ):
+                target_row["shared_ranking_gate_blocked"] = True
+                target_row["extreme_mover_eligible"] = False
+                continue
+
+            # 2. A PAPER_NEVER_GATED feedback bypass NEVER overrides independent structural disarms.
+            independent_structural = bool(
+                sym in independent_explicit_disarms
+                or (sg_reasons_set - bypass_set) & _HARD_STRUCTURAL_DISARM_REASONS
+                or (
+                    is_sg_disarmed
+                    and bypass_set
+                    and (
+                        bool(sg_reasons_set - bypass_set - _PAPER_FEEDBACK_ONLY_DISARM_REASONS)
+                        or (not sg_reasons_set and sym in sg_disarmed)
+                    )
+                )
+            )
+            has_valid_paper_bypass = bool(bypass_set) and not independent_structural
+            if is_sg_disarmed and not has_valid_paper_bypass:
+                target_row["shared_ranking_gate_blocked"] = True
+                target_row["extreme_mover_eligible"] = False
+                continue
+
+            # 3. Governed scans ALWAYS require affirmative canonical raw eligibility & gate
+            #    membership independently of feedback exemptions (feedback bypass only exempts
+            #    feedback-only disarms on rows that already passed raw canonical eligibility!).
+            has_canonical_raw_elig = bool(g_row) and g_row.get("extreme_mover_eligible") is True
+            if governed_scan and (
+                not has_canonical_raw_elig or (not has_valid_paper_bypass and not row_eligible)
+            ):
+                target_row["shared_ranking_gate_blocked"] = True
+                target_row["extreme_mover_eligible"] = False
+    elif ("scan_clock_evidence" in doc or "scan_code_digest" in doc) or (
+        isinstance(grand_rank_raw, Mapping)
+        and ("scan_clock_evidence" in grand_rank_raw or "scan_code_digest" in grand_rank_raw)
+    ):
+        # P1-3 + R8 #5 + R9 #3 + R10 #4: Validate digest hex, clock structure, wall_utc/wall_ns,
+        # scan binding, and outer extra pools using the single canonical validator before branching.
+        raw_stamps_malformed = outer_extra_malformed or any(
+            _scan_governance_stamp_invalid(m)
+            for m in ((doc, grand_rank_raw) if isinstance(grand_rank_raw, Mapping) else (doc,))
+        )
+        no_emb_temporal_ok = _validate_doc_temporal_bounds(
+            doc, mode=None, as_of_utc=datetime.now(UTC)
+        )
+        if grand_rank_raw is not None or raw_stamps_malformed:
+            fail_reason = "UNAVAILABLE_INVALID"
+        elif not no_emb_temporal_ok:
+            fail_reason = "UNAVAILABLE_TEMPORAL_VIOLATION"
+        else:
+            fail_reason = "UNAVAILABLE_MISSING"
+        for target_row in rows.values():
+            target_row["shared_ranking_gate_source_available"] = False
+            target_row["shared_ranking_gate_source_reason"] = fail_reason
+            target_row["shared_gate_eligible"] = False
+            target_row["shared_ranking_gate_blocked"] = True
+            target_row["extreme_mover_eligible"] = False
+    elif (
+        outer_extra_malformed
+        or embedded_ranking_malformed
+        or not _validate_doc_temporal_bounds(doc, mode=None, as_of_utc=datetime.now(UTC))
+    ):
+        # R11 #1 + R12 #2/#3 + R14 #3: Even without governance stamps, malformed scanner pools,
+        # invalid supplied embedded rankings, or future timestamps fail closed unconditionally.
+        fail_r = (
+            "UNAVAILABLE_INVALID"
+            if (outer_extra_malformed or embedded_ranking_malformed)
+            else "UNAVAILABLE_TEMPORAL_VIOLATION"
+        )
+        for target_row in rows.values():
+            target_row["shared_ranking_gate_source_available"] = False
+            target_row["shared_ranking_gate_source_reason"] = fail_r
+            target_row["shared_gate_eligible"] = False
+            target_row["shared_ranking_gate_blocked"] = True
+            target_row["extreme_mover_eligible"] = False
+    else:
+        # R15 #2 + R16 #1 + R18 #1/#3/#5: Apply explicit structural disarms, outer tracks,
+        # outer disarmed_symbols, outer disarmed_candidates implicit quarantine, and canonical
+        # symbol/id resolution across ALL outer pools independently of governance stamps.
+        if isinstance(outer_dis_syms_raw, (list, tuple)):
+            for ods in outer_dis_syms_raw:
+                if isinstance(ods, str) and ods.strip():
+                    o_sym = ods.strip().upper()
+                    if o_sym in rows:
+                        target_row = rows[o_sym]
+                        target_row["shared_gate_disarmed"] = True
+                        target_row["shared_gate_eligible"] = False
+                        target_row["shared_ranking_gate_blocked"] = True
+                        target_row["extreme_mover_eligible"] = False
+
+        outer_scan_digest_raw = doc.get("scan_code_digest")
+        outer_scan_digest: str | None = (
+            outer_scan_digest_raw
+            if isinstance(outer_scan_digest_raw, str) and outer_scan_digest_raw
+            else None
+        )
+        outer_scan_instant = _rc_parse_utc_instant(doc.get("generated_at_utc"))
+        _unstamped_colls: list[tuple[str, Any]] = [(k, doc.get(k)) for k in _all_outer_pool_keys]
+        if isinstance(outer_tracks_raw, Mapping):
+            _unstamped_colls.extend(("outer_track", v) for v in outer_tracks_raw.values())
+        for pool_key, coll in _unstamped_colls:
+            if not isinstance(coll, (list, tuple)):
+                continue
+            is_dc = pool_key == "disarmed_candidates"
+            for item in coll:
+                if not isinstance(item, Mapping):
+                    continue
+                ident = resolve_canonical_symbol_identity(item)
+                cand_syms = (
+                    (ident.canonical_symbol,)
+                    if ident.canonical_symbol is not None
+                    else tuple(ident.named_symbols)
+                )
+                dr_set = {r.upper() for r in _normalize_disarm_reasons(item.get("disarm_reasons"))}
+                non_fb = dr_set - _PAPER_FEEDBACK_ONLY_DISARM_REASONS
+                stamped_other_scan = (
+                    "scan_code_digest" in item
+                    and (outer_scan_digest is None or item["scan_code_digest"] != outer_scan_digest)
+                ) or (
+                    "generated_at_utc" in item
+                    and (
+                        outer_scan_instant is None
+                        or _rc_parse_utc_instant(item["generated_at_utc"]) != outer_scan_instant
+                    )
+                )
+                is_struct_dis = (
+                    ident.canonical_symbol is None
+                    or bool(item.get("disarmed"))
+                    or bool(non_fb)
+                    or (is_dc and not (dr_set and not non_fb))
+                )
+                is_forced_block = stamped_other_scan or item.get("extreme_mover_eligible") is False
+                if not (is_struct_dis or is_forced_block):
+                    continue
+                for i_sym in cand_syms:
+                    if not i_sym or i_sym not in rows:
+                        continue
+                    target_row = rows[i_sym]
+                    if is_struct_dis or item.get("extreme_mover_eligible") is False:
+                        target_row["shared_gate_disarmed"] = True
+                    target_row["shared_gate_eligible"] = False
+                    target_row["shared_ranking_gate_blocked"] = True
+                    target_row["extreme_mover_eligible"] = False
 
     macro = doc["macro_regime"]
     raw_vix_level = _parse_optional_decimal(macro.get("stress_vix_level"))
@@ -4542,7 +5400,7 @@ def _paper_scanner_rows(
     if rank_raw is None and rank_path is not None and rank_path.is_file():
         rank_raw = read_json_retry(rank_path)
         from_separate_file = True
-    if rank_raw is not None:
+    if rank_raw is not None and not scan_time_invalid:
         rank = conviction.ConvictionUniverseRankV1.model_validate(rank_raw)
         if (
             not rank.paper_only
@@ -5712,11 +6570,13 @@ def resolve_lane_entry_plan(
         ):
             use_ibkr = True
     if use_ibkr and ibkr is not None:
-        ibkr_equity = ibkr.verified_equity(now_utc=ibkr_now)
-        if ibkr_equity is None or ibkr_equity <= 0:
+        # Preserve the original routing check. Probe age only qualifies the evidence.
+        status = ibkr._read_verified_status_doc(now_utc=ibkr_now)
+        if status is None or (_parse_optional_decimal(status.get("equity")) or _DEC_ZERO) <= 0:
             return None
         account, lane_id, venue = IBKR_PAPER_ACCOUNT, "IBKR_SMART_24X5", "IBKR_PAPER_4002"
-        equity, risk_pct, notional = ibkr_equity, Decimal("0.005"), Decimal("0.20")
+        basis = ibkr.paper_equity(status)
+        equity, risk_pct, notional = basis.amount, Decimal("0.005"), Decimal("0.20")
     else:
         if selected_lane is None:
             return None
@@ -5725,8 +6585,9 @@ def resolve_lane_entry_plan(
             selected_lane.profile["lane_id"],
             selected_lane.venue_profile,
         )
+        basis = selected_lane.paper_equity()
         equity, risk_pct, notional = (
-            selected_lane.start_equity,
+            basis.amount,
             selected_lane.profile["risk_per_trade_pct"],
             selected_lane.profile["max_notional_pct"],
         )
@@ -5758,12 +6619,28 @@ def resolve_lane_entry_plan(
     trail = min(rk.MAX_STOP_LOSS_PCT, spec["non_noise_min_trail_pct"])
     raw_fb_policy = row.get("compounding_feedback_policy")
     fb_policy_ovr = raw_fb_policy if isinstance(raw_fb_policy, Mapping) else None
+    row_side_raw = row.get("side")
+    row_side_valid = isinstance(row_side_raw, str) and row_side_raw.strip().upper() in {
+        "BUY",
+        "LONG",
+        "SELL",
+        "SHORT",
+        "SELL_SHORT",
+    }
+    is_resolved_reversal = bool(row_side_valid and row.get("peak_confirmed") is True)
+    plan_side_inputs = (
+        (effective_side,)
+        if (target != source or is_resolved_reversal)
+        else (effective_side, row_side_raw)
+    )
     fb_gate = evaluate_symbol_feedback_gate(
         manifest_dir,
         target,
         lane_account=account,
         **paper_side_kwargs(
-            paper_side(effective_side, row.get("side")) if eff_env == "PAPER" else None
+            paper_side(*plan_side_inputs)
+            if eff_env == "PAPER"
+            else resolve_feedback_side_strict(*plan_side_inputs)
         ),
         policy_override=fb_policy_ovr,
         environment=eff_env,
@@ -5949,6 +6826,8 @@ def resolve_lane_entry_plan(
             desired_stop=desired_opp_stop,
             max_loss_pct=min(prof.initial_max_loss_pct, opp_leverage.session_stop_cap_pct),
         )
+        risk_pct = opp_leverage.risk_per_trade_pct
+        notional = min(_DEC_ONE, opp_leverage.single_tranche_notional_pct)
         qty = min(
             opp_leverage.sized_shares,
             rk.size_position_by_risk(
@@ -5990,6 +6869,7 @@ def resolve_lane_entry_plan(
                 max_notional_pct=notional,
             )
         )
+    before_quality = qty
     qual_row = dict(row)
     if early_second_signal is not None:
         if (
@@ -6026,7 +6906,14 @@ def resolve_lane_entry_plan(
         )
     )
     if explicit_quality_present:
-        row_qual = classify_symbol_liquidity_quality(qual_row, environment=eff_env)
+        qual_row_for_side = (
+            qual_row | {"side": effective_side}
+            if (target != source or is_resolved_reversal)
+            else qual_row
+        )
+        row_qual = classify_symbol_liquidity_quality(
+            qual_row_for_side, environment=eff_env, side=effective_side
+        )
         if dec_qual_tier is None:
             dec_qual_tier = str(row_qual["symbol_quality_tier"])
         if row_qual["live_qty_cap_one"] and (
@@ -6081,6 +6968,18 @@ def resolve_lane_entry_plan(
     )
     prio_score_dec = Decimal(str(compute_potential_priority_score(combined_row)))
     lane_aggr_profile = LANE_AGGRESSIVENESS_PROFILES.get(account)
+    sizing_stop = stop
+    if leverage and not opp_leverage:
+        sizing_stop = leverage.rule_612_stop_price
+        if leverage.leverage_stage == "STAGE2_VOL_MARGIN":
+            notional = min(_DEC_ONE, notional * leverage.leverage_factor)
+        elif leverage.leverage_stage == "STAGE1_ETF_PROXY" and eff_signal is not None:
+            catalyst = eff_signal.catalyst_factor
+            if catalyst is not None and leverage.leverage_factor > 0:
+                scale = min(
+                    _DEC_ONE, catalyst.auto_leverage_multiplier_cap / leverage.leverage_factor
+                )
+                notional *= min(scale, Decimal("0.50")) if catalyst.event_blackout_active else scale
     plan = PaperLaneEntryPlan(
         account=account,
         lane_id=lane_id,
@@ -6127,6 +7026,21 @@ def resolve_lane_entry_plan(
         observational_postwall_paper=True,
         excluded_from_fit=True,
     )
+    if eff_env == "PAPER":
+        plan._sizing.update(
+            basis.sizing(
+                plan_time,
+                limit,
+                sizing_stop,
+                risk_pct,
+                notional,
+                qty,
+                feedback_mult=fb_mult,
+                cap="quality"
+                if qty < before_quality
+                else ("opportunity" if opp_leverage else "leverage"),
+            )
+        )
     plan._feedback_policy_tags.update(
         paper_feedback_policy_tags(
             fb_gate,
@@ -6136,7 +7050,7 @@ def resolve_lane_entry_plan(
             stage="plan",
             inline=fb_policy_ovr is not None,
             admitted=True,
-            side=paper_side(effective_side, row.get("side")),
+            side=paper_side(*plan_side_inputs),
             applied=None if dyn_applied else fb_mult,
             breaker=breaker_evidence,
             at=plan_time,
@@ -6321,6 +7235,8 @@ class AlpacaPaperLane:
     )
     broker_last_equity: Decimal | None = None
     broker_equity_synced_at_utc: str | None = None
+    _paper_balance: PaperEquity | None = field(default=None, init=False, repr=False)
+    _paper_broker_id: str | None = field(default=None, init=False, repr=False)
     margin_snapshot: conviction.BrokerMarginSnapshot | None = None
     # When the account refresh last set the margin snapshot (the snapshot carries no time of
     # its own). The end-of-day trim records the snapshot's age with each trim (Item 835).
@@ -6832,7 +7748,7 @@ class AlpacaPaperLane:
             self.broker_mutation_attempts += 1
             order = self.trading_client.submit_order(request)
         except APIError as exc:
-            self._count_order_call_rate_refusal("submit", exc)
+            self._count_order_call_refusal("submit", exc)
             if journaled_entry and intent in _ENTRY_INTENTS and (code := _entry_refusal_http(exc)):
                 # All entry paths (scanner, reverse, TV and batch) journal before sending.
                 # Commit the outcome before releasing the symbol. Never infer it from a 404.
@@ -6929,7 +7845,7 @@ class AlpacaPaperLane:
         try:
             return self.trading_client.replace_order_by_id(order_id, request)
         except APIError as exc:
-            self._count_order_call_rate_refusal("replace", exc)
+            self._count_order_call_refusal("replace", exc)
             raise
 
     def broker_cancel(self, order_id: Any, *, intent: eng.VenueOrderIntent = "PROTECTIVE") -> Any:
@@ -6939,15 +7855,32 @@ class AlpacaPaperLane:
         try:
             return self.trading_client.cancel_order_by_id(order_id)
         except APIError as exc:
-            self._count_order_call_rate_refusal("cancel", exc)
+            self._count_order_call_refusal("cancel", exc)
             raise
 
-    def _count_order_call_rate_refusal(self, call: str, exc: APIError) -> None:
-        """Count a submit, cancel or replace the broker refused for rate (HTTP 429).
-
-        Apart from every other refusal of an order call, in total and by call
-        (``order_call_rate_refused_total``, ``order_call_rate_refused_<call>``).
-        """
+    def _count_order_call_refusal(self, call: str, exc: APIError) -> None:
+        """Keep bounded PAPER reason labels separate from the existing rate counters."""
+        if self.environment == "PAPER" and exc.status_code in (403, 422):
+            try:
+                raw = str(exc.code)
+            except (ValueError, KeyError, TypeError):
+                raw = ""
+            code = raw if raw.isascii() and raw.isdigit() and len(raw) == 8 else "unknown"
+            message = str(exc).lower()
+            if "held_for_orders" in message:
+                kind = "held_for_orders"
+            elif "current price" in message or "base_price" in message:
+                kind = "crossed_price"
+            elif "increment" in message or "sub-penny" in message:
+                kind = "price_increment"
+            elif "client_order_id" in message and "unique" in message:
+                kind = "duplicate_id"
+            elif "replace" in message or "cancel" in message:
+                kind = "order_state"
+            else:
+                kind = "other"
+            key = f"broker_reason_{call}_{exc.status_code}_{kind}_{code}"
+            self.counters[key] = self.counters.get(key, 0) + 1
         if exc.status_code != 429:
             return
         for key in ("order_call_rate_refused_total", f"order_call_rate_refused_{call}"):
@@ -7139,8 +8072,10 @@ class AlpacaPaperLane:
         lineage_depth: int = 0,
         macro_regime: int | None = None,
         reverse_decision: Mapping[str, Any] | None = None,
+        handoff_pending: bool = False,
         entry_plan: PaperLaneEntryPlan | None = None,
         entry_limit_override: Decimal | None = None,
+        take_profit: TakeProfitRequest | None = None,
         asset_margin_policy: conviction.AssetMarginPolicy | None = None,
         confidence_risk_pct: Decimal | None = None,
         confidence_notional_pct: Decimal | None = None,
@@ -7156,6 +8091,9 @@ class AlpacaPaperLane:
         parameter_provenance: str | None = None,
         observational_postwall_paper: bool | None = None,
         excluded_from_fit: bool | None = None,
+        ssr_active: bool = False,
+        best_bid: Decimal | None = None,
+        ssr_uptick_exempt: bool = False,
     ) -> dict[str, Any] | None:
         """Submit a Rule-612 stop-protected entry if tier, lock, breaker, and RPM allow.
 
@@ -7258,7 +8196,9 @@ class AlpacaPaperLane:
             self.manifest_dir,
             sym,
             lane_account=self.account,
-            **paper_side_kwargs(side if self.environment == "PAPER" else None),
+            **paper_side_kwargs(
+                side if self.environment == "PAPER" else resolve_feedback_side_strict(side)
+            ),
             environment=("PAPER" if self.environment == "PAPER" else "LIVE"),
         )
         fb_status_str = str(fb_gate.get("status") or "NEUTRAL")
@@ -7287,6 +8227,22 @@ class AlpacaPaperLane:
             if ovr_d <= _DEC_ZERO:
                 raise ValueError(f"Invalid entry_limit_override: {entry_limit_override!r}")
             lim_d = min(hard_lim_d, ovr_d) if side == "LONG" else max(hard_lim_d, ovr_d)
+        if side == "SHORT" and ssr_active:
+            ssr_eval = evaluate_pretrade_ssr_short_entry(
+                symbol=sym,
+                side=side,
+                ssr_active=True,
+                order_price=lim_d,
+                best_bid=best_bid,
+                is_market=False,
+                is_exit=False,
+                uptick_exempt=ssr_uptick_exempt,
+            )
+            if not ssr_eval.allowed:
+                self.counters["ssr_short_entry_blocks"] = (
+                    self.counters.get("ssr_short_entry_blocks", 0) + 1
+                )
+                return None
         # Preserve the immutable 2% cap even at the worst permitted entry fill.
         if entry_plan is not None:
             if entry_limit_override is None and lim_d != entry_plan.limit_price:
@@ -7372,6 +8328,7 @@ class AlpacaPaperLane:
                 if confidence_risk_pct is not None
                 else live_risk_bound,
             )
+        fb_mult = _DEC_ONE
         if fb_gate.get("policy_present") and entry_plan is None and confidence_notional_pct is None:
             fb_mult = _to_finite_decimal(
                 fb_gate.get("notional_multiplier", _DEC_ONE), "notional_multiplier"
@@ -7380,8 +8337,9 @@ class AlpacaPaperLane:
                 notional = _feedback_notional(notional, fb_mult)
                 if notional <= _DEC_ZERO:
                     return None
+        basis = self.paper_equity() if self.environment == "PAPER" else None
         qty = rk.size_position_by_risk(
-            equity=self.start_equity,
+            equity=basis.amount if basis else self.start_equity,
             entry_price=lim_d,
             stop_price=stop_d,
             risk_per_trade_pct=risk_per_trade_pct,
@@ -7389,11 +8347,16 @@ class AlpacaPaperLane:
         )
         if entry_plan is not None:
             qty = min(qty, entry_plan.qty)
+        cap = "entry_plan"
         if fraction_d is not None:
+            if fraction_d < _DEC_ONE:
+                cap = "fraction"
             qty = int((Decimal(qty) * fraction_d).to_integral_value(rounding=ROUND_FLOOR))
             if qty < 1:
                 return None
         if max_qty is not None:
+            if max_qty < qty:
+                cap = "max_qty"
             qty = min(qty, max_qty)
         if self.environment == "LIVE" and (
             str(eff_quality_tier or "").strip().upper() == _QUALITY_TIER_3
@@ -7425,6 +8388,7 @@ class AlpacaPaperLane:
                     self.counters.get("margin_affordability_caps", 0) + 1
                 )
                 qty = aff.capped_qty
+                cap = "margin"
             if qty < 1:
                 return None
 
@@ -7440,6 +8404,20 @@ class AlpacaPaperLane:
             else None
         )
         entry_breaker = paper_breaker_observation(self, entry_time) if entry_time else None
+        sizing = (
+            basis.sizing(
+                entry_time or datetime.now(UTC),
+                lim_d,
+                stop_d,
+                risk_per_trade_pct,
+                notional,
+                qty,
+                feedback_mult=fb_mult,
+                cap=cap,
+            )
+            if basis
+            else {}
+        )
         req_kw: dict[str, Any] = {
             "symbol": sym,
             "qty": qty,
@@ -7467,10 +8445,28 @@ class AlpacaPaperLane:
         req_kw["client_order_id"] = client_order_id
         protective_stop_mode: ProtectiveStopMode
         stop_limit_d: Decimal | None = None
+        if take_profit is not None:
+            target = Decimal(str(take_profit.limit_price))
+            if (
+                self.environment != "PAPER"
+                or is_ext
+                or not target.is_finite()
+                or target <= 0
+                or target != rk.quantize_rule_612(target, side=side, is_stop=False)
+                or (target - stop_d if side == "LONG" else stop_d - target) < Decimal("0.01")
+            ):
+                raise ValueError(
+                    "Bracket requires PAPER regular hours and a valid take-profit/stop gap"
+                )
+            req_kw["take_profit"] = take_profit
         if not is_ext:
-            req_kw["order_class"] = OrderClass.OTO
+            req_kw["order_class"] = (
+                OrderClass.BRACKET if take_profit is not None else OrderClass.OTO
+            )
             req_kw["stop_loss"] = StopLossRequest(stop_price=float(stop_d))
-            protective_stop_mode = "NATIVE_OTO_STOP"
+            protective_stop_mode = (
+                "NATIVE_BRACKET_STOP" if take_profit is not None else "NATIVE_OTO_STOP"
+            )
         else:
             stop_limit_d = eng.compute_collared_limit_price(stop_d, side, prof.limit_collar_pct)
             protective_stop_mode = "COLLARED_STOP_LIMIT_SUPERVISED"
@@ -7572,8 +8568,13 @@ class AlpacaPaperLane:
             qty,
             macro_regime,
             entry_plan.model_dump_json() if entry_plan else None,
-            json.dumps({"reconcile_reverse_decision": reverse_decision})
-            if reverse_decision is not None
+            json.dumps(
+                {
+                    "reconcile_reverse_decision": reverse_decision,
+                    **({"pending_entry_cid": client_order_id} if handoff_pending else {}),
+                }
+            )
+            if reverse_decision is not None or handoff_pending
             else None,
             taken_under_override,
             eff_auto_buy_mode,
@@ -7715,6 +8716,7 @@ class AlpacaPaperLane:
         else:
             self._record_order(order_row)
         return {
+            **sizing,
             "broker_order_id": broker_order_id,
             "client_order_id": client_order_id,
             "status": order_status,
@@ -8130,6 +9132,31 @@ class AlpacaPaperLane:
                     return
         self._evaluate_daily_fuse(now_et, equity, last_equity, None)
 
+    def paper_equity(self) -> PaperEquity:
+        balance = self._paper_balance
+        if balance and balance.lane == self.account and balance.venue == self.venue_profile:
+            return balance
+        return PaperEquity(self.account, self.venue_profile, self.start_equity)
+
+    def observe_paper_equity(
+        self, equity: Decimal, observed_at: datetime, *, broker_id: str | None = None
+    ) -> None:
+        """Bind an account read (or its supervisor replay) before updating the sizing mirror."""
+        if self.environment != "PAPER" or not equity.is_finite() or equity <= 0:
+            return
+        if broker_id is not None:
+            if not broker_id or self._paper_broker_id not in (None, broker_id):
+                return
+            self._paper_broker_id = broker_id
+        previous = self._paper_balance
+        if previous and previous.observed_at and observed_at < previous.observed_at:
+            return
+        self._paper_balance = PaperEquity(
+            self.account, self.venue_profile, equity, observed_at, "ALPACA_GET_ACCOUNT"
+        )
+        self.start_equity = equity
+        self.broker_equity_synced_at_utc = observed_at.isoformat()
+
     def sync_broker_fills_and_status(
         self,
         *,
@@ -8142,12 +9169,24 @@ class AlpacaPaperLane:
         self.assert_integrity()
 
         acct_obj = self.trading_client.get_account()
-        equity = Decimal(str(getattr(acct_obj, "equity", self.start_equity) or self.start_equity))
+        if self.environment == "PAPER":
+            observed_at = datetime.now(UTC)
+            stated = _parse_optional_decimal(getattr(acct_obj, "equity", None))
+            if stated is not None:
+                self.observe_paper_equity(
+                    stated, observed_at, broker_id=str(getattr(acct_obj, "id", "") or "")
+                )
+            equity = stated if stated is not None else self.start_equity
+        else:
+            equity = Decimal(
+                str(getattr(acct_obj, "equity", self.start_equity) or self.start_equity)
+            )
         last_equity = Decimal(str(getattr(acct_obj, "last_equity", equity) or equity))
         live_equity = float(equity)
         if last_equity > 0:
             self.broker_last_equity = last_equity
-            self.broker_equity_synced_at_utc = datetime.now(UTC).isoformat()
+            if self.environment != "PAPER":
+                self.broker_equity_synced_at_utc = datetime.now(UTC).isoformat()
             now_et = datetime.now(_NY_TZ)
             held = self.breaker.tripped and self._breaker_day_et in (None, now_et.date())
             self._refresh_readonly_daily_fuse(now_et, equity, last_equity)
@@ -8655,7 +9694,7 @@ def _ibkr_policy_tags(
 
 @dataclass
 class IbkrPaperAdapter:
-    """IBKR :4002 Paper adapter wired to pinned NautilusTrader 2.0.0rc9 native submitter."""
+    """IBKR :4002 Paper adapter wired to pinned NautilusTrader 2.0.0rc10 native submitter."""
 
     manifest_dir: Path
     port: int = 4002
@@ -8738,7 +9777,7 @@ class IbkrPaperAdapter:
         include_early_supported: bool = False,
         synthetic_exit_route_verified: bool = True,
     ) -> IbkrNativePaperSubmitter:
-        """Attach a verified DU* paper-only NautilusTrader 2.0.0rc9 native submitter."""
+        """Attach a verified DU* paper-only NautilusTrader 2.0.0rc10 native submitter."""
         self.submitter = IbkrNativePaperSubmitter(
             manifest_dir=self.manifest_dir,
             duckdb_path=self.duckdb_path,
@@ -8954,6 +9993,33 @@ class IbkrPaperAdapter:
             return "IBKR_GATEWAY_NOT_READY"
         return None
 
+    def _size_entry(
+        self,
+        at: datetime,
+        entry: Decimal,
+        stop: Decimal,
+        risk_pct: Decimal,
+        notional: Decimal,
+        plan: PaperLaneEntryPlan | None,
+        *,
+        is_exit: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        basis = self.paper_equity(
+            None if is_exit else self._read_verified_status_doc(now_utc=at, max_age_secs=math.inf)
+        )
+        if plan:
+            notional = plan.capped_notional_pct(notional)
+        qty = rk.size_position_by_risk(
+            equity=basis.amount,
+            entry_price=entry,
+            stop_price=stop,
+            risk_per_trade_pct=risk_pct,
+            max_notional_pct=notional,
+        )
+        if plan:
+            qty = min(qty, plan.qty)
+        return qty, {} if is_exit else basis.sizing(at, entry, stop, risk_pct, notional, qty)
+
     def plan_guarded_order(
         self,
         *,
@@ -9067,23 +10133,22 @@ class IbkrPaperAdapter:
             if is_ext
             else None
         )
-        qty = rk.size_position_by_risk(
-            equity=self.start_equity,
-            entry_price=lim_d,
-            stop_price=stop_d,
-            risk_per_trade_pct=risk_d,
-            max_notional_pct=entry_plan.capped_notional_pct(max_not_d * prof.max_notional_scale)
-            if entry_plan
-            else max_not_d * prof.max_notional_scale,
+        qty, sizing = self._size_entry(
+            now_utc or datetime.fromtimestamp(ts_s, UTC),
+            lim_d,
+            stop_d,
+            risk_d,
+            max_not_d * prof.max_notional_scale,
+            entry_plan,
+            is_exit=is_exit,
         )
-        if entry_plan is not None:
-            qty = min(qty, entry_plan.qty)
         if qty < 1:
             if not is_exit and entry_plan is None:
                 self.symbol_lock.release(sym, IBKR_PAPER_ACCOUNT)
             return None
         tags = contract.format_nautilus_tags(is_exit=is_exit)
         return {
+            **sizing,
             "account": IBKR_PAPER_ACCOUNT,
             "lane_id": "IBKR_SMART_24X5",
             "endpoint": f"ibkr://127.0.0.1:{self.port}",
@@ -9129,6 +10194,9 @@ class IbkrPaperAdapter:
         now_utc: datetime | None = None,
         risk_per_trade_pct: Decimal = Decimal("0.0050"),
         max_notional_pct: Decimal = Decimal("0.20"),
+        ssr_active: bool = False,
+        best_bid: Decimal | None = None,
+        ssr_uptick_exempt: bool = False,
     ) -> dict[str, Any]:
         """Submit a guarded paper order natively through the NautilusTrader IBKR submitter."""
         if not self.paper_only or self.live_execution_enabled:
@@ -9146,6 +10214,11 @@ class IbkrPaperAdapter:
                 "side": side,
             }
         ref_now = now_utc or datetime.now(UTC)
+        if entry_plan is not None and (
+            entry_plan.account != IBKR_PAPER_ACCOUNT or entry_plan.lane_id != "IBKR_SMART_24X5"
+        ):
+            # A foreign preview must not supply this adapter's quantity cap or stop.
+            entry_plan = None
         sym = symbol.strip().upper()
         ref_d = _to_finite_decimal(ref_price, "ref_price")
         natr_d = _to_finite_decimal(natr_pct, "natr_pct")
@@ -9174,6 +10247,27 @@ class IbkrPaperAdapter:
         is_ext = contract.ibkr_session != "RTH"
         entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
         lim_d = eng.compute_collared_entry_limit_price(ref_d, side, entry_collar)
+        if side == "SHORT" and ssr_active:
+            ssr_eval = evaluate_pretrade_ssr_short_entry(
+                symbol=sym,
+                side=side,
+                ssr_active=True,
+                order_price=lim_d,
+                best_bid=best_bid,
+                is_market=False,
+                is_exit=False,
+                uptick_exempt=ssr_uptick_exempt,
+            )
+            if not ssr_eval.allowed:
+                return {
+                    "admitted": False,
+                    "status": "REFUSED",
+                    "reason": ssr_eval.reason,
+                    **_ibkr_policy_tags(entry_plan, ssr_eval.reason),
+                    "account": IBKR_PAPER_ACCOUNT,
+                    "symbol": sym,
+                    "side": side,
+                }
         stop_d = rk.compute_capped_stop_price(
             lim_d,
             side,
@@ -9185,22 +10279,19 @@ class IbkrPaperAdapter:
             if is_ext
             else None
         )
-        eq_basis = self.verified_equity(now_utc=ref_now) or self.start_equity
-        qty = rk.size_position_by_risk(
-            equity=eq_basis,
-            entry_price=lim_d,
-            stop_price=stop_d,
-            risk_per_trade_pct=risk_d,
-            max_notional_pct=entry_plan.capped_notional_pct(max_not_d * prof.max_notional_scale)
-            if entry_plan
-            else max_not_d * prof.max_notional_scale,
+        qty, sizing = self._size_entry(
+            ref_now,
+            lim_d,
+            stop_d,
+            risk_d,
+            max_not_d * prof.max_notional_scale,
+            entry_plan,
         )
-        if entry_plan is not None:
-            qty = min(qty, entry_plan.qty)
         if qty < 1:
             return {
                 "admitted": False,
                 "status": "REFUSED",
+                **sizing,
                 "reason": "RISK_QTY_ZERO",
                 **_ibkr_policy_tags(entry_plan, "RISK_QTY_ZERO"),
                 "account": IBKR_PAPER_ACCOUNT,
@@ -9240,15 +10331,19 @@ class IbkrPaperAdapter:
                 self.counters["reverses"] += 1
             self.write_status(
                 gateway_ready=self.is_gateway_ready(now_utc=ref_now),
-                equity=float(eq_basis),
+                equity=None,
                 tcp_reachable=True,
                 observation=True,
                 now_utc=ref_now,
             )
-        return res | _ibkr_policy_tags(
-            entry_plan,
-            res.get("reason") if res.get("admitted") is False else None,
-            admitted=res.get("admitted"),
+        return (
+            sizing
+            | res
+            | _ibkr_policy_tags(
+                entry_plan,
+                res.get("reason") if res.get("admitted") is False else None,
+                admitted=res.get("admitted"),
+            )
         )
 
     def submit_guarded_exit(
@@ -9401,6 +10496,7 @@ class IbkrPaperAdapter:
             equity=None,
             observation=True,
             now_utc=now_utc,
+            count_read_available=True,
         )
         return {"reconciled": True, "read_available": True, **summary}
 
@@ -9517,6 +10613,45 @@ class IbkrPaperAdapter:
             return None
         return doc
 
+    def paper_equity(self, doc: Mapping[str, Any] | None) -> PaperEquity:
+        """A heartbeat can retain a probe, but cannot attest to a new balance."""
+        fallback = PaperEquity(IBKR_PAPER_ACCOUNT, "IBKR_PAPER_4002", self.start_equity)
+        if (
+            not doc
+            or doc.get("account_alias") != IBKR_PAPER_ACCOUNT
+            or doc.get("lane_id") != "IBKR_SMART_24X5"
+            or doc.get("venue_profile") != "IBKR_PAPER_4002"
+            or doc.get("endpoint") != f"ibkr://127.0.0.1:{self.port}"
+        ):
+            return fallback
+        amount = _parse_optional_decimal(doc.get("equity"))
+        if amount is None or amount <= 0:
+            return fallback
+        raw = doc.get("probe_checked_at_utc")
+        if not isinstance(raw, str):
+            # Legacy offline previews can supply an explicit amount without a broker clock.
+            if doc.get("account_id") or self.submitter is not None:
+                return fallback
+            return PaperEquity(IBKR_PAPER_ACCOUNT, "IBKR_PAPER_4002", amount)
+        if doc.get("equity_is_usd") is not True:
+            return fallback
+        try:
+            observed = datetime.fromisoformat(raw)
+            account = validate_ibkr_paper_account_id(doc.get("account_id"))
+        except (ValueError, PermissionError):
+            return fallback
+        if observed.tzinfo is None or (
+            self.submitter is not None and self.submitter.account_id != account
+        ):
+            return fallback
+        return PaperEquity(
+            IBKR_PAPER_ACCOUNT,
+            "IBKR_PAPER_4002",
+            amount,
+            observed.astimezone(UTC),
+            "IBKR_USD_NET_LIQUIDATION",
+        )
+
     def verified_equity(
         self,
         *,
@@ -9524,13 +10659,12 @@ class IbkrPaperAdapter:
         now_utc: datetime | None = None,
     ) -> Decimal | None:
         """Return positive broker-verified IBKR DU equity from health status, else None."""
-        doc = self._read_verified_status_doc(max_age_secs=max_age_secs, now_utc=now_utc)
-        if doc is None:
-            return None
-        eq_d = _parse_optional_decimal(doc.get("equity"))
-        if eq_d is None or eq_d <= _DEC_ZERO:
-            return None
-        return eq_d
+        now = now_utc or datetime.now(UTC)
+        basis = self.paper_equity(
+            self._read_verified_status_doc(max_age_secs=math.inf, now_utc=now)
+        )
+        age = basis.age(now)
+        return basis.amount if age is not None and 0 <= age <= max_age_secs else None
 
     def is_gateway_ready(
         self,
@@ -9573,17 +10707,21 @@ class IbkrPaperAdapter:
         *,
         gateway_ready: bool = False,
         equity: float | None = 100000.0,
+        probe: dict[str, Any] | None = None,
         tcp_reachable: bool | None = None,
         observation: bool = False,
         now_utc: datetime | None = None,
+        count_read_available: bool = False,
     ) -> dict[str, Any]:
         with _status_file_lock(self.status_path):
             return self._write_status_locked(
                 gateway_ready=gateway_ready,
                 equity=equity,
+                probe=probe,
                 tcp_reachable=tcp_reachable,
                 observation=observation,
                 now_utc=now_utc,
+                count_read_available=count_read_available,
             )
 
     def _write_status_locked(
@@ -9591,15 +10729,24 @@ class IbkrPaperAdapter:
         *,
         gateway_ready: bool,
         equity: float | None,
+        probe: dict[str, Any] | None,
         tcp_reachable: bool | None,
         observation: bool,
         now_utc: datetime | None,
+        count_read_available: bool = False,
     ) -> dict[str, Any]:
         prior: dict[str, Any] = {}
         if self.status_path.is_file():
             try:
                 raw_prior = json.loads(self.status_path.read_text("utf-8"))
-                if isinstance(raw_prior, dict):
+                if (
+                    isinstance(raw_prior, dict)
+                    and raw_prior.get("paper_only") is True
+                    and raw_prior.get("environment", "PAPER") == "PAPER"
+                    and raw_prior.get("live_execution_enabled", False) is False
+                    and raw_prior.get("account_alias") == IBKR_PAPER_ACCOUNT
+                    and raw_prior.get("endpoint") == f"ibkr://127.0.0.1:{self.port}"
+                ):
                     prior = raw_prior
             except (OSError, json.JSONDecodeError):
                 prior = {}
@@ -9610,6 +10757,9 @@ class IbkrPaperAdapter:
             else None
         )
         eff_equity = prior.get("equity") if (observation and equity is None) else equity
+        if observation and gateway_ready and eff_equity is None and not prior:
+            # Preserve the legacy offline default without manufacturing a probe.
+            eff_equity = float(self.start_equity)
         eff_tcp = (
             prior.get("tcp_reachable") if (observation and tcp_reachable is None) else tcp_reachable
         )
@@ -9688,6 +10838,8 @@ class IbkrPaperAdapter:
             "unprotected_shares_count": (
                 int(sub_snap["unprotected_shares_count"]) if sub_snap is not None else 0
             ),
+            "unprotected_shares_count_at_utc": None,
+            "submitter_telemetry_copied": False,
             "synthetic_supervisor_armed": (
                 bool(sub_snap["synthetic_supervisor_armed"]) if sub_snap is not None else False
             ),
@@ -9710,14 +10862,76 @@ class IbkrPaperAdapter:
             ),
             **merged_counters,
         }
-        if sub_snap is not None and sub_snap.get("account_id"):
-            payload["account_id"] = sub_snap["account_id"]
-        if observation and sub_snap is None:
+        if sub_snap is not None:
+            if sub_snap.get("account_id"):
+                payload["account_id"] = sub_snap["account_id"]
+            else:
+                payload.pop("account_id", None)
+
+        def _prior_authoritative_count_ts() -> str | None:
+            if prior.get("native_submitter_wired") is not True:
+                return None
+            prior_count_ts = prior.get("unprotected_shares_count_at_utc")
+            if isinstance(prior_count_ts, str) and prior_count_ts.strip():
+                return prior_count_ts
+            if (
+                "unprotected_shares_count_at_utc" not in prior
+                and "unprotected_shares_count" in prior
+            ):
+                prior_gen = prior.get("generated_at_utc")
+                prior_obs = prior.get("last_observer_utc")
+                if (
+                    prior.get("submitter_telemetry_copied") is not True
+                    and isinstance(prior_gen, str)
+                    and prior_gen.strip()
+                    and prior_gen != prior_obs
+                ):
+                    return prior_gen
+            return None
+
+        if sub_snap is not None:
+            if count_read_available and not sub_snap.get("last_read_fault"):
+                payload["unprotected_shares_count_at_utc"] = status_ts
+                payload["submitter_telemetry_copied"] = False
+            else:
+                payload["submitter_telemetry_copied"] = True
+                prior_ts = _prior_authoritative_count_ts()
+                if (
+                    prior_ts is not None
+                    and prior.get("account_id") == payload.get("account_id")
+                    and prior.get("unprotected_shares_count") == payload["unprotected_shares_count"]
+                ):
+                    payload["unprotected_shares_count_at_utc"] = prior_ts
+                else:
+                    payload["unprotected_shares_count_at_utc"] = None
+        elif observation:
             # A submitter-less observer tick must never disarm telemetry persisted by the
             # daemon that owns the native submitter (e.g. native_submitter_wired=True).
             for key in _IBKR_SUBMITTER_TELEMETRY_KEYS:
                 if key in prior:
                     payload[key] = prior[key]
+            if "unprotected_shares_count" in prior:
+                payload["submitter_telemetry_copied"] = True
+                payload["unprotected_shares_count_at_utc"] = _prior_authoritative_count_ts()
+            else:
+                payload["submitter_telemetry_copied"] = False
+                payload["unprotected_shares_count_at_utc"] = None
+        if probe:
+            for key in (
+                "account_id",
+                "probe_client_id",
+                "probe_error",
+                "probe_checked_at_utc",
+                "heartbeat_utc",
+                "equity_is_usd",
+            ):
+                payload[key] = probe.get(key)
+        elif observation and (
+            equity is not None or payload.get("account_id") != prior.get("account_id")
+        ):
+            payload.pop("probe_checked_at_utc", None)
+            if payload.get("account_id") != prior.get("account_id"):
+                payload["equity"] = float(self.start_equity) if gateway_ready else None
         _atomic_write_json(self.status_path, payload)
         return payload
 
@@ -9919,7 +11133,9 @@ class PaperFarmCoordinator:
                     data_client=self.data_client, limit=limit
                 )
         if account in ("ALL", IBKR_PAPER_ACCOUNT):
-            synced[IBKR_PAPER_ACCOUNT] = self.ibkr.write_status(gateway_ready=ibkr_gateway_ready)
+            synced[IBKR_PAPER_ACCOUNT] = self.ibkr.write_status(
+                gateway_ready=ibkr_gateway_ready, equity=None, observation=True
+            )
         return synced
 
     def route_situations(
@@ -9978,6 +11194,7 @@ class PaperFarmCoordinator:
             return None
         eff_ibkr_ready = ibkr_ready and (session != "EARLY" or self.ibkr.submitter is not None)
         sig_session = "OVERNIGHT" if session == "EARLY" else session
+        route_now_utc = datetime.fromtimestamp(now_s, tz=UTC) if now_s is not None else None
         route = select_short_or_inverse_fallback(
             source,
             market_regime=macro_regime,
@@ -9986,6 +11203,7 @@ class PaperFarmCoordinator:
             ibkr_ready=eff_ibkr_ready,
             mtf_sync=market_indicator_mtf_sync,
             market_rows=market_rows,
+            now_utc=route_now_utc,
         )
         if route is None:
             return None
@@ -10130,8 +11348,26 @@ class PaperFarmCoordinator:
             playback_dvol = _opt_dec(hist.get("dollar_vol_20d_usd"))
             if playback_dvol is not None and playback_dvol >= _DEC_ZERO:
                 quality_row = merged_row | {"dollar_vol_20d_usd": playback_dvol}
+        raw_q_side = quality_row.get("side")
+        q_side_valid = isinstance(raw_q_side, str) and raw_q_side.strip().upper() in {
+            "BUY",
+            "LONG",
+            "SELL",
+            "SHORT",
+            "SELL_SHORT",
+        }
+        decisive_row_input = (
+            quality_row | {"side": side}
+            if (
+                "side" not in quality_row
+                or (
+                    q_side_valid and (target != source or quality_row.get("peak_confirmed") is True)
+                )
+            )
+            else quality_row
+        )
         decisive = evaluate_mtf_decisive_entry(
-            quality_row,
+            decisive_row_input,
             mtf_sync=market_indicator_mtf_sync,
             market_rows=market_rows,
             side=side,
@@ -10269,6 +11505,14 @@ class PaperFarmCoordinator:
             if not isinstance(plan, PaperLaneEntryPlan):
                 continue
             target = rows[plan.symbol]
+            target_ssr_active = is_row_ssr_active(
+                target, symbol=plan.symbol, now_utc=now_utc
+            ) or is_row_ssr_active(item, symbol=plan.symbol, now_utc=now_utc)
+            target_best_bid = _parse_optional_decimal(
+                target.get("best_bid")
+                if target.get("best_bid") is not None
+                else target.get("bid_price")
+            )
             if plan.account == IBKR_PAPER_ACCOUNT:
                 if self.ibkr.submitter is not None:
                     sub_res = self.ibkr.submit_guarded_entry(
@@ -10280,6 +11524,8 @@ class PaperFarmCoordinator:
                         natr_pct=plan.natr_pct,
                         entry_plan=plan,
                         now_utc=now_utc,
+                        ssr_active=target_ssr_active,
+                        best_bid=target_best_bid,
                     )
                     res = sub_res if sub_res.get("admitted") is True else None
                 else:
@@ -10310,6 +11556,8 @@ class PaperFarmCoordinator:
                     annual_borrow_rate=_parse_optional_decimal(target.get("annual_borrow_rate")),
                     trigger_iv=str(raw_trig_iv) if raw_trig_iv is not None else None,
                     mtf_bar_close_utc=str(raw_bar_close) if raw_bar_close is not None else None,
+                    ssr_active=target_ssr_active,
+                    best_bid=target_best_bid,
                 )
             if res is not None:
                 routed.append(
@@ -10318,6 +11566,7 @@ class PaperFarmCoordinator:
                         "account": plan.account,
                         "lane_id": plan.lane_id,
                         "strategy_assignment": plan.model_dump(mode="json")
+                        | {"sizing": plan.sizing}
                         | plan.feedback_policy_tags(),
                     }
                 )
@@ -10350,8 +11599,14 @@ class PaperFarmCoordinator:
                 if not sym or px <= _DEC_ZERO or item.get("extreme_mover_eligible") is False:
                     rejected += 1
                     continue
+                ts_i = base_ts + idx * 1e-4
+                ts_i_utc = datetime.fromtimestamp(ts_i, tz=UTC)
                 choice = select_short_or_inverse_fallback(
-                    sym, market_regime=macro_regime, borrow_meta=item, session=session
+                    sym,
+                    market_regime=macro_regime,
+                    borrow_meta=item,
+                    session=session,
+                    now_utc=ts_i_utc,
                 )
                 if choice is None:
                     rejected += 1
@@ -10378,7 +11633,14 @@ class PaperFarmCoordinator:
                     natr_d = Decimal("0.015")
                 if natr_d < _DEC_ZERO:
                     natr_d = Decimal("0.015")
-                ts_i = base_ts + idx * 1e-4
+                target_ssr_ht = is_row_ssr_active(
+                    target, symbol=target_sym, now_utc=ts_i_utc
+                ) or is_row_ssr_active(item, symbol=target_sym, now_utc=ts_i_utc)
+                target_bid_ht = _parse_optional_decimal(
+                    target.get("best_bid")
+                    if target.get("best_bid") is not None
+                    else target.get("bid_price")
+                )
                 res: dict[str, Any] | None = None
                 if include_ibkr:
                     res = self.ibkr.plan_guarded_order(
@@ -10413,6 +11675,8 @@ class PaperFarmCoordinator:
                                 if target.get("annual_borrow_rate") is not None
                                 else None
                             ),
+                            ssr_active=target_ssr_ht,
+                            best_bid=target_bid_ht,
                         )
                         if alp_res is not None:
                             res = alp_res | {
@@ -10558,7 +11822,6 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
         now_utc: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Keep scanner entries on the existing live tier gate, never on a paper entry plan."""
-        del now_utc
         routed: list[dict[str, Any]] = []
         if not self.lanes:
             return routed
@@ -10568,7 +11831,11 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
             if not sym or px <= _DEC_ZERO or item.get("extreme_mover_eligible") is False:
                 continue
             choice = select_short_or_inverse_fallback(
-                sym, market_regime=macro_regime, borrow_meta=item, session=session
+                sym,
+                market_regime=macro_regime,
+                borrow_meta=item,
+                session=session,
+                now_utc=now_utc,
             )
             if choice is None:
                 continue
@@ -10594,6 +11861,14 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
             if lane is None:
                 continue
             natr_d = _parse_optional_decimal(target.get("natr_pct"))
+            target_ssr_live = is_row_ssr_active(
+                target, symbol=target_sym, now_utc=now_utc
+            ) or is_row_ssr_active(item, symbol=target_sym, now_utc=now_utc)
+            target_bid_live = _parse_optional_decimal(
+                target.get("best_bid")
+                if target.get("best_bid") is not None
+                else target.get("bid_price")
+            )
             res = lane.submit_guarded_entry(
                 symbol=target_sym,
                 side=side,
@@ -10610,6 +11885,8 @@ class AlpacaLiveVenueCoordinator(PaperFarmCoordinator):
                     if target.get("annual_borrow_rate") is not None
                     else None
                 ),
+                ssr_active=target_ssr_live,
+                best_bid=target_bid_live,
             )
             if res is not None:
                 routed.append(res | {"account": lane.account, "lane_id": lane.profile["lane_id"]})

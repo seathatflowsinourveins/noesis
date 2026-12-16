@@ -3065,7 +3065,12 @@ def _assert_bridge_schema_and_rules(doc: dict[str, Any]) -> None:
         "MANIFEST_DIR",
         "RELEASE_DIGEST_UNAVAILABLE",
         "UNAVAILABLE",
+        "PARTIAL",
+        "AVAILABLE",
         "NO_RECEIPT_SOURCE",
+        "PUBLICATION_ONLY",
+        "INTAKE_ONLY",
+        "RECEIPT_INVALID",
     }
     for text in strings(doc):  # A7 and A10: full matches, no control characters
         assert not any(ord(ch) < 32 or ord(ch) == 127 for ch in text), text

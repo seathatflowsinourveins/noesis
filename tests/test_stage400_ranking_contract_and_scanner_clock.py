@@ -3633,8 +3633,10 @@ def _offline_scanner(tmp_path: Path, now_utc: datetime) -> scanner.ExtremeMoverS
 
     def _snap(px: float, prev: float, volume: float) -> SimpleNamespace:
         return SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
-            latest_quote=SimpleNamespace(bid_price=px - 0.02, ask_price=px + 0.02),
+            latest_trade=SimpleNamespace(timestamp=now_utc, price=px),
+            latest_quote=SimpleNamespace(
+                timestamp=now_utc, bid_price=px - 0.02, ask_price=px + 0.02
+            ),
             daily_bar=SimpleNamespace(
                 open=prev, high=px + 0.2, low=px - 0.2, close=px, volume=volume, vwap=px
             ),

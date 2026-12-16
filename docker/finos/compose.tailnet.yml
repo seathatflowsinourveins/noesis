@@ -17,9 +17,11 @@ services:
     command:
       - sh
       - -c
-      - "set -eu; npm install --ignore-scripts --no-audit --no-fund; stamp=$$( (sha256sum package-lock.json 2>/dev/null || true; find src -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) | sha256sum | cut -d' ' -f1 ); if [ ! -f dist/index.html ] || [ ! -f dist/.build-src.sha256 ] || [ \"$$(cat dist/.build-src.sha256)\" != \"$$stamp\" ]; then npm run build && printf '%s\\n' \"$$stamp\" > dist/.build-src.sha256; fi; exec npx vite preview --config /etc/tier0-finos/vite.tailnet.config.mjs --host 0.0.0.0 --port 1420 --strictPort"
+      - "set -eu; VITE_BACKEND_URL=$$(node -e 'import(\"/etc/tier0-finos/vite.tailnet.config.mjs\").then((m) => { const p = m.parseBackendProxyPrefix(process.env.VITE_BACKEND_URL); if (!p) { console.error(\"Refused invalid VITE_BACKEND_URL\"); process.exit(1); } const t = m.parseBackendProxyTarget(process.env.TIER0_FINOS_BACKEND_PROXY_TARGET); if (!t) { console.error(\"Refused invalid TIER0_FINOS_BACKEND_PROXY_TARGET\"); process.exit(1); } process.stdout.write(p); });'); export VITE_BACKEND_URL; npm install --ignore-scripts --no-audit --no-fund; stamp=$$( (printf 'VITE_BACKEND_URL=%s\\nTIER0_FINOS_BACKEND_PROXY_TARGET=%s\\n' \"$${VITE_BACKEND_URL:-}\" \"$${TIER0_FINOS_BACKEND_PROXY_TARGET:-}\"; sha256sum package-lock.json 2>/dev/null || true; find src -type f -print0 | LC_ALL=C sort -z | xargs -0 sha256sum) | sha256sum | cut -d' ' -f1 ); if [ ! -f dist/index.html ] || [ ! -f dist/.build-src.sha256 ] || [ \"$$(cat dist/.build-src.sha256)\" != \"$$stamp\" ]; then rm -rf dist; npm run build; printf '%s\\n' \"$$stamp\" > dist/.build-src.sha256; fi; exec npx vite preview --config /etc/tier0-finos/vite.tailnet.config.mjs --host 0.0.0.0 --port 1420 --strictPort"
     environment:
       TIER0_TAILSCALE_HOST: "${TIER0_TAILSCALE_HOST:-localhost}"
+      VITE_BACKEND_URL: "${TIER0_FINOS_BACKEND_PROXY_PREFIX:-/_backend}"
+      TIER0_FINOS_BACKEND_PROXY_TARGET: "${TIER0_FINOS_BACKEND_PROXY_TARGET:-http://backend:8000}"
     volumes:
       - ${TIER0_REPO_ROOT:-../..}/docker/finos/vite.tailnet.config.mjs:/etc/tier0-finos/vite.tailnet.config.mjs:ro
     ports: !override

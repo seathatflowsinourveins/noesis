@@ -348,14 +348,14 @@ def test_scanner_live_scoring_reports_truthful_applied_weight_count_and_vwap_lab
     snaps = {
         "NVDA": SimpleNamespace(
             latest_trade=SimpleNamespace(price=125.0, size=200, timestamp=now_utc),
-            latest_quote=SimpleNamespace(bid_price=124.95, ask_price=125.05),
+            latest_quote=SimpleNamespace(timestamp=now_utc, bid_price=124.95, ask_price=125.05),
             minute_bar=bars_nvda[-1],
             daily_bar=SimpleNamespace(open=120.0, close=125.0, volume=18_000_000, vwap=122.75),
             previous_daily_bar=SimpleNamespace(close=118.0, volume=8_000_000),
         ),
         "AMD": SimpleNamespace(
             latest_trade=SimpleNamespace(price=152.0, size=200, timestamp=now_utc),
-            latest_quote=SimpleNamespace(bid_price=151.95, ask_price=152.05),
+            latest_quote=SimpleNamespace(timestamp=now_utc, bid_price=151.95, ask_price=152.05),
             minute_bar=None,
             daily_bar=SimpleNamespace(open=148.0, close=152.0, volume=12_000_000, vwap=150.25),
             previous_daily_bar=SimpleNamespace(close=146.0, volume=7_000_000),
@@ -1192,7 +1192,7 @@ def test_p1_1_probe_k_rejected_cal_does_not_leak_parquet_trailing_floor(
     snaps = {
         "NVDA": SimpleNamespace(
             latest_trade=SimpleNamespace(price=125.0, size=200, timestamp=now_utc),
-            latest_quote=SimpleNamespace(bid_price=124.95, ask_price=125.05),
+            latest_quote=SimpleNamespace(timestamp=now_utc, bid_price=124.95, ask_price=125.05),
             minute_bar=bars_nvda[-1],
             daily_bar=SimpleNamespace(open=120.0, close=125.0, volume=18_000_000, vwap=122.75),
             previous_daily_bar=SimpleNamespace(close=118.0, volume=8_000_000),
@@ -1713,3 +1713,101 @@ def test_r3_postwall_observational_current_week_latency_not_falsely_refused(
     assert nvda_bad["sim_prewall_only"] is True
     assert nvda_bad["calibration_fit_valid"] is False
     assert nvda_bad["rth_min_trailing_pct"] is None
+
+
+def test_d2a01_nautilus_vwap_and_short_history_atr_exact_parity() -> None:
+    """D2A-01: NautilusTrader v2 VWAP & short-history ATR match legacy formulas to 1e-12."""
+    from datetime import UTC, datetime, timedelta
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from tier0_sota.live import scanner
+
+    # Construct 4 RTH bars (14:30..14:33 UTC -> 09:30..09:33 ET on 2026-10-14).
+    t0 = datetime(2026, 10, 14, 14, 30, tzinfo=UTC)
+    bars = [
+        SimpleNamespace(
+            timestamp=t0 + timedelta(minutes=0),
+            open=100.0,
+            high=101.2,
+            low=99.4,
+            close=100.8,
+            volume=15_000.0,
+        ),
+        SimpleNamespace(
+            timestamp=t0 + timedelta(minutes=1),
+            open=100.8,
+            high=102.5,
+            low=100.5,
+            close=102.1,
+            volume=22_000.0,
+        ),
+        SimpleNamespace(
+            timestamp=t0 + timedelta(minutes=2),
+            open=102.1,
+            high=103.0,
+            low=101.8,
+            close=102.9,
+            volume=0.0,  # zero-volume bar must be ignored by VWAP
+        ),
+        SimpleNamespace(
+            timestamp=t0 + timedelta(minutes=3),
+            open=102.9,
+            high=104.2,
+            low=102.6,
+            close=104.0,
+            volume=30_000.0,
+        ),
+    ]
+
+    # 1. _causal_prior_vwap strictly uses bars[:-1] and skips volume <= 0.
+    prior_tps = [((b.high + b.low + b.close) / 3.0, b.volume) for b in bars[:-1] if b.volume > 0]
+    expected_prior_vwap = sum(tp * v for tp, v in prior_tps) / sum(v for _, v in prior_tps)
+    assert scanner._causal_prior_vwap(bars) == pytest.approx(
+        expected_prior_vwap, rel=0.0, abs=1e-12
+    )
+    assert scanner._causal_prior_vwap(bars[:1]) is None
+
+    # 2. _compute_symbol_technicals VWAP matches full-session typical-price VWAP (rounded to 4 dp).
+    full_tps = [((b.high + b.low + b.close) / 3.0, b.volume) for b in bars if b.volume > 0]
+    expected_full_vwap = round(
+        sum(tp * v for tp, v in full_tps) / sum(v for _, v in full_tps),
+        4,
+    )
+    tech = scanner._compute_symbol_technicals(
+        bars, "RTH", px=104.0, atr_val=1.5, natr=Decimal("0.0144")
+    )
+    assert tech["vwap"] == pytest.approx(expected_full_vwap, rel=0.0, abs=1e-12)
+
+    # 3. _detect_technical_breakout_leader detects valid bullish breakout above Nautilus VWAP.
+    assert (
+        scanner._detect_technical_breakout_leader(
+            symbol="NVDA",
+            sess="RTH",
+            bars=bars,
+            mv=4.0,
+            rvol=2.1,
+            vol_buildup_ratio=1.8,
+            atr_val=1.2,
+            dollar_vol=50_000_000.0,
+            min_dollar_vol=5_000_000.0,
+        )
+        is True
+    )
+
+    # 4. _nautilus_short_history_atr matches exact simple mean of True Ranges.
+    expected_trs: list[float] = []
+    prev_c: float | None = None
+    for b in bars:
+        tr = (
+            b.high - b.low
+            if prev_c is None
+            else max(b.high - b.low, abs(b.high - prev_c), abs(b.low - prev_c))
+        )
+        expected_trs.append(tr)
+        prev_c = b.close
+    expected_atr = sum(expected_trs) / len(expected_trs)
+    assert scanner._nautilus_short_history_atr(bars) == pytest.approx(
+        expected_atr, rel=0.0, abs=1e-12
+    )
+    assert scanner._nautilus_short_history_atr(bars[:1]) is None

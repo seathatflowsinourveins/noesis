@@ -3486,3 +3486,273 @@ def test_r5_p1_2_contradictory_receiver_supplied_candidate_slot_refuses(tmp_path
     res = _r5_ingest(rb, envelope, tmp_path / "led", cached=False, candidate=bad)
     assert (res["reason"] or "").startswith("GOVERNING_HELD_TARGET_REF_CONTRADICTION:candidate")
     _assert_durable(res, tmp_path / "led", 1, 0)
+
+
+def test_wave1b_bridge_cli_ingest_decision11_diagnostic_entry_and_fail_closed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """bridge.py --ingest-decision11 accepts valid envelopes, dedupes retries, and fails closed."""
+    intake_db = tmp_path / "tv_decision11_intake.duckdb"
+    staged_path = tmp_path / "staged_tv_presets.json"
+    cal_pin, cal_bytes, cal_sha = _build_calibration_pin(long_qualified=1, short_qualified=0)
+    cal_path = tmp_path / "cal_pin.json"
+    cal_path.write_bytes(cal_bytes)
+
+    # 1. Valid ORIGINAL_SYNTHETIC DIAGNOSTIC envelope -> exit 0, zero staged presets.
+    diag_env = _make_envelope(
+        source_kind="ORIGINAL_SYNTHETIC",
+        transfer_mode="MANUAL",
+        symbol="NVDA",
+        side="BUY",
+        event_disposition="DIAGNOSTIC",
+        alert_type="SYNTHETIC_CLI_DIAG",
+        paper_route="ALPACA_PAPER_1000",
+        lane_profile="ALPACA_PA1",
+    )
+    diag_path = tmp_path / "diag_env.json"
+    diag_path.write_text(json.dumps(diag_env), encoding="utf-8")
+    bridge.main(
+        [
+            "--ingest-decision11",
+            str(diag_path),
+            "--intake-db-path",
+            str(intake_db),
+            "--staged-path",
+            str(staged_path),
+            "--calibration-pin",
+            str(cal_path),
+            "--calibration-sha256",
+            cal_sha,
+        ]
+    )
+    first_out = json.loads(capsys.readouterr().out)
+    assert first_out["ok"] is True
+    assert first_out["accepted_count"] == 1
+    assert first_out["duplicate_count"] == 0
+    assert first_out["staged_count"] == 0
+    assert not staged_path.exists()
+
+    # Byte-identical retry is idempotent.
+    bridge.main(
+        [
+            "--ingest-decision11",
+            str(diag_path),
+            "--intake-db-path",
+            str(intake_db),
+            "--staged-path",
+            str(staged_path),
+            "--calibration-pin",
+            str(cal_path),
+            "--calibration-sha256",
+            cal_sha,
+        ]
+    )
+    retry_out = json.loads(capsys.readouterr().out)
+    assert retry_out["ok"] is True
+    assert retry_out["accepted_count"] == 0
+    assert retry_out["duplicate_count"] == 1
+    assert len(bridge.load_decision11_intake_state(intake_db)["tv_intake_receipts"]) == 1
+
+    # 2. Valid LICENSED_LOCAL ENTRY envelope via CLI -> stages qty=1, semi_auto_confirmed=False.
+    rb = _real_scanner_bundle(_VOL, "BUY", tmp_path / "scan")
+    preview = _real_scanner_preview(rb, _VOL)
+    assert preview is not None
+    entry_env = _adapt_preview(preview, rb)
+    entry_path = tmp_path / "entry_env.json"
+    movers_path = tmp_path / "movers.json"
+    ranking_path = tmp_path / "ranking.json"
+    entry_cal_path = tmp_path / "entry_cal.json"
+    entry_path.write_text(json.dumps(entry_env), encoding="utf-8")
+    movers_path.write_text(json.dumps(rb["movers"]), encoding="utf-8")
+    ranking_path.write_text(json.dumps(rb["ranking"]), encoding="utf-8")
+    entry_cal_path.write_bytes(rb["cal"][1])
+    monkeypatch.setattr(
+        rc, "verify_release_code_digest", lambda release_dir=None: (SCAN_DIGEST, None)
+    )
+    monkeypatch.setattr(
+        rc,
+        "capture_observer_clock_evidence",
+        lambda **kwargs: copy.deepcopy(rb["recv_clock"]),
+    )
+    bridge.main(
+        [
+            "--ingest-decision11",
+            str(entry_path),
+            "--intake-db-path",
+            str(intake_db),
+            "--staged-path",
+            str(staged_path),
+            "--movers-path",
+            str(movers_path),
+            "--ranking-path",
+            str(ranking_path),
+            "--calibration-pin",
+            str(entry_cal_path),
+            "--calibration-sha256",
+            rb["cal"][2],
+        ]
+    )
+    entry_out = json.loads(capsys.readouterr().out)
+    assert entry_out["ok"] is True
+    assert entry_out["accepted_count"] == 1
+    assert entry_out["staged_count"] == 1
+    staged_doc = json.loads(staged_path.read_text(encoding="utf-8"))
+    assert staged_doc["paper_only"] is True
+    assert staged_doc["semi_auto_confirmed"] is False
+    assert staged_doc["live_execution_enabled"] is False
+    assert len(staged_doc["presets"]) == 1
+    assert staged_doc["presets"][0]["qty"] == 1
+    assert staged_doc["presets"][0]["semi_auto_confirmed"] is False
+    aid = staged_doc["presets"][0]["alert_id"]
+    assert staged_doc["preset_contracts_by_alert_id"][aid]["input_form"] == "tv_decision11_intake"
+
+    # 3. Disallowed origin envelope fails closed with SystemExit(1) and stages nothing.
+    bad_env = copy.deepcopy(diag_env)
+    bad_env["source_kind"] = "TV_SCRAPED_UNVERIFIED"
+    bad_path = tmp_path / "bad_env.json"
+    bad_path.write_text(json.dumps(bad_env), encoding="utf-8")
+    with pytest.raises(SystemExit) as exc_info:
+        bridge.main(
+            [
+                "--ingest-decision11",
+                str(bad_path),
+                "--intake-db-path",
+                str(intake_db),
+                "--staged-path",
+                str(staged_path),
+            ]
+        )
+    assert exc_info.value.code == 1
+    bad_out = json.loads(capsys.readouterr().out)
+    assert bad_out["ok"] is False
+    assert bad_out["rejected_count"] == 1
+    assert bad_out["staged_count"] == 0
+
+    # 4. Mixed batch [valid ENTRY, bad origin] fails closed and stages ZERO presets atomically.
+    mixed_staged = tmp_path / "mixed_staged.json"
+    mixed_db = tmp_path / "mixed_intake.duckdb"
+    mixed_path = tmp_path / "mixed_batch.json"
+    mixed_path.write_text(json.dumps([entry_env, bad_env]), encoding="utf-8")
+    with pytest.raises(SystemExit) as mixed_exc:
+        bridge.main(
+            [
+                "--ingest-decision11",
+                str(mixed_path),
+                "--intake-db-path",
+                str(mixed_db),
+                "--staged-path",
+                str(mixed_staged),
+                "--movers-path",
+                str(movers_path),
+                "--ranking-path",
+                str(ranking_path),
+                "--calibration-pin",
+                str(entry_cal_path),
+                "--calibration-sha256",
+                rb["cal"][2],
+            ]
+        )
+    assert mixed_exc.value.code == 1
+    mixed_out = json.loads(capsys.readouterr().out)
+    assert mixed_out["ok"] is False
+    assert mixed_out["rejected_count"] == 1
+    assert mixed_out["staged_count"] == 0
+    assert not mixed_staged.exists()
+
+
+def test_wave1b_bridge_cli_duplicate_recovery_refuses_expired_envelope(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Envelope CLI duplicate recovery refuses staging when the duplicate is no longer fresh."""
+    intake_db = tmp_path / "cli_exp_intake.duckdb"
+    staged_path = tmp_path / "cli_exp_staged.json"
+    rb = _real_scanner_bundle(_VOL, "BUY", tmp_path / "scan")
+    preview = _real_scanner_preview(rb, _VOL)
+    assert preview is not None
+    entry_env = _adapt_preview(preview, rb)
+    entry_path = tmp_path / "entry_env.json"
+    movers_path = tmp_path / "movers.json"
+    ranking_path = tmp_path / "ranking.json"
+    entry_cal_path = tmp_path / "entry_cal.json"
+    entry_path.write_text(json.dumps(entry_env), encoding="utf-8")
+    movers_path.write_text(json.dumps(rb["movers"]), encoding="utf-8")
+    ranking_path.write_text(json.dumps(rb["ranking"]), encoding="utf-8")
+    entry_cal_path.write_bytes(rb["cal"][1])
+
+    monkeypatch.setattr(
+        rc, "verify_release_code_digest", lambda release_dir=None: (SCAN_DIGEST, None)
+    )
+    monkeypatch.setattr(
+        rc,
+        "capture_observer_clock_evidence",
+        lambda **kwargs: copy.deepcopy(rb["recv_clock"]),
+    )
+    # First run: commit intake receipt without staging (--no-stage simulates pre-stage crash).
+    bridge.main(
+        [
+            "--ingest-decision11",
+            str(entry_path),
+            "--intake-db-path",
+            str(intake_db),
+            "--staged-path",
+            str(staged_path),
+            "--movers-path",
+            str(movers_path),
+            "--ranking-path",
+            str(ranking_path),
+            "--calibration-pin",
+            str(entry_cal_path),
+            "--calibration-sha256",
+            rb["cal"][2],
+            "--no-stage",
+        ]
+    )
+    first_out = json.loads(capsys.readouterr().out)
+    assert first_out["ok"] is True
+    assert first_out["accepted_count"] == 1
+    assert first_out["staged_count"] == 0
+    assert not staged_path.exists()
+
+    # Second run 1 hour later: duplicate recovery MUST refuse staging the expired signal.
+    stale_clock = copy.deepcopy(rb["recv_clock"])
+    stale_dt = datetime.fromisoformat(stale_clock["wall_utc"]) + timedelta(hours=1)
+    stale_clock["wall_utc"] = stale_dt.isoformat()
+    stale_clock["boottime_ns"] = int(stale_clock["boottime_ns"]) + 3_600_000_000_000
+    stale_clock["monotonic_ns"] = int(stale_clock["monotonic_ns"]) + 3_600_000_000_000
+    monkeypatch.setattr(
+        rc,
+        "capture_observer_clock_evidence",
+        lambda **kwargs: copy.deepcopy(stale_clock),
+    )
+    bridge.main(
+        [
+            "--ingest-decision11",
+            str(entry_path),
+            "--intake-db-path",
+            str(intake_db),
+            "--staged-path",
+            str(staged_path),
+            "--movers-path",
+            str(movers_path),
+            "--ranking-path",
+            str(ranking_path),
+            "--calibration-pin",
+            str(entry_cal_path),
+            "--calibration-sha256",
+            rb["cal"][2],
+        ]
+    )
+    stale_out = json.loads(capsys.readouterr().out)
+    assert stale_out["ok"] is True
+    assert stale_out["duplicate_count"] == 1
+    assert stale_out["staged_count"] == 0
+    assert stale_out["results"][0]["recovery_eligible"] is False
+    assert (
+        stale_out["results"][0]["recovery_refused_outcome"]
+        == bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
+    )
+    assert not staged_path.exists()

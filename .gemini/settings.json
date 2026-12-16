@@ -8,7 +8,13 @@
   "mcpServers": {
     "codebase-memory": {
       "command": "codebase-memory-mcp",
-      "args": []
+      "args": [],
+      "excludeTools": [
+        "delete_project",
+        "index_repository",
+        "ingest_traces",
+        "manage_adr"
+      ]
     },
     "xerj": {
       "command": "xerj",
@@ -17,7 +23,20 @@
       ],
       "env": {
         "XERJ_DISABLE_FEEDBACK": "true"
-      }
+      },
+      "excludeTools": [
+        "xerj_autoindex_remove",
+        "xerj_brain_link",
+        "xerj_brain_unlink",
+        "xerj_corpus_feedback",
+        "xerj_field_report",
+        "xerj_hub_ask",
+        "xerj_hub_def",
+        "xerj_hybrid_search",
+        "xerj_memory_store",
+        "xerj_search",
+        "xerj_sources"
+      ]
     },
     "nautilus-engine": {
       "command": "uv",
@@ -26,6 +45,9 @@
         "--no-sync",
         "python",
         "scripts/nautilus_mcp_server.py"
+      ],
+      "excludeTools": [
+        "stage_semi_auto_order_preset"
       ]
     },
     "edgartools": {

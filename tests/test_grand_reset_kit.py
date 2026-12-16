@@ -321,7 +321,7 @@ def test_docker_compose_sota_yaml_mounts_and_no_live_ports() -> None:
     assert loki_svc["restart"] == "unless-stopped"
 
     valkey_svc = services["valkey"]
-    assert re.fullmatch(r"valkey/valkey:9\.2\.0-alpine@sha256:[0-9a-f]{64}", valkey_svc["image"]), (
+    assert re.fullmatch(r"valkey/valkey:9\.2\.1-alpine@sha256:[0-9a-f]{64}", valkey_svc["image"]), (
         valkey_svc["image"]
     )
     assert valkey_svc["profiles"] == ["streaming"]
@@ -1169,14 +1169,16 @@ def test_orca_account_failover_and_ci_auth_policy() -> None:
     assert res_empty["active_status"] == "unavailable"
     assert res_empty["needs_switch"] is False
 
-    # 3. CI workflow strictly excludes GEMINI_API_KEY and reserves banked Anthropic for SOTA lane
+    # 3. CI workflow wires all 3 frontier families (Claude, Codex, Gemini) without GOOGLE_API_KEY
     ci_mm = (REPO_ROOT / ".github" / "workflows" / "multi-model-sota.yml").read_text(
         encoding="utf-8"
     )
-    assert "GEMINI_API_KEY" not in ci_mm
+    assert "GOOGLE_API_KEY" not in ci_mm
     assert "anthropic-banked-sota" in ci_mm
+    assert "google-gemini" in ci_mm
     assert "OMNIROUTE_API_KEY" in ci_mm
     assert "OPENAI_API_KEY" in ci_mm
+    assert "GEMINI_API_KEY" in ci_mm
 
 
 def test_compounding_reflection_script_cli_and_docs(tmp_path: Path) -> None:
@@ -1696,8 +1698,28 @@ def test_multi_runtime_configs_and_5x5_mcp_parity(tmp_path: Path) -> None:
     assert "hooks" not in features
 
     claude_cfg = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text("utf-8"))
+    deny_rules = claude_cfg.get("permissions", {}).get("deny", [])
     ask_rules = claude_cfg.get("permissions", {}).get("ask", [])
-    assert "Edit(src/tier0_sota/risk.py)" in ask_rules
+    for required_deny in (
+        "Edit(src/tier0_sota/risk.py)",
+        "Write(src/tier0_sota/risk.py)",
+        "mcp__alpaca-live__place_*",
+        "mcp__alpaca-live__replace_*",
+        "mcp__alpaca-live__cancel_*",
+        "mcp__alpaca-live__close_*",
+        "mcp__alpaca-live__exercise_*",
+        "mcp__alpaca-live__do_not_exercise_*",
+        "mcp__alpaca-live__update_*",
+        "Bash(*python*.claude/skills/*)",
+        "Bash(*.claude/skills/*.py*)",
+        "Bash(*skills/*/scripts/*)",
+        "Bash(*uv run*.claude/skills/*)",
+        "PowerShell(*python*.claude/skills/*)",
+        "PowerShell(*.claude/skills/*.py*)",
+    ):
+        assert required_deny in deny_rules
+        assert required_deny not in ask_rules
+    assert "Edit(/src/tier0_sota/risk.py)" not in deny_rules
     assert "Edit(/src/tier0_sota/risk.py)" not in ask_rules
 
     mise_cfg = tomllib.loads((REPO_ROOT / "mise.toml").read_text("utf-8"))
@@ -2156,7 +2178,7 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
         doc = tomllib.loads(raw)
         assert doc["name"] == path.stem
         assert doc["description"].strip()
-        assert doc["model"] == "gpt-6.2-astra"
+        assert doc["model"] == "gpt-6.3-astra"
         assert doc["model_reasoning_effort"] == canonical_fm[path.stem]["effort"]
         assert "AGENTS.md" in doc["developer_instructions"]
         assert not (forbidden_parent_keys & set(doc.keys())), path.name
@@ -2167,14 +2189,16 @@ def test_7role_multi_runtime_worker_parity_and_read_only_gatekeeper(tmp_path: Pa
             assert doc.get("features", {}).get("shell_tool") is False
 
     # 2. OpenCode V2 defines the exact same 9 roles with steps, lane denies, default-deny GK,
-    #    and model/providers aligned to local OmniRoute (never stale anthropic/claude-sonnet-5-5).
+    #    native Lane-1 default model, and loopback API-key-only providers.omniroute (zero combos).
     opencode_cfg = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
     assert opencode_cfg.get("plugins") == []
-    assert opencode_cfg.get("model") == {"providerID": "omniroute", "model": "auto/best-coding"}
+    assert opencode_cfg.get("model") == {"providerID": "google-ai-plan", "model": "gemini-4-neon"}
     assert (
         opencode_cfg.get("providers", {}).get("omniroute", {}).get("settings", {}).get("baseURL")
         == "http://127.0.0.1:20128/v1"
     )
+    omni_models = opencode_cfg.get("providers", {}).get("omniroute", {}).get("models", {})
+    assert not any(str(k).startswith("auto/") or str(k).startswith("combo/") for k in omni_models)
     assert "plugin" not in opencode_cfg
     assert "provider" not in opencode_cfg
     assert "agent" not in opencode_cfg
@@ -4028,7 +4052,7 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
     # Pin pull_policy: never so cold hosts skip registry pull and build locally from Dockerfile,
     # while warm hosts reuse the cached local tag without unnecessary rebuilds; prod-sync builds
     # explicitly on Dockerfile change.
-    assert svc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+    assert svc.get("image") == "tier0-sota-ibkr-paper:10.53.1c"
     assert svc.get("pull_policy") == "never"
     assert svc.get("pull_policy") not in {None, "build", "always", "missing"}
     assert svc.get("build") == {"context": ".", "dockerfile": "Dockerfile.ibkr-paper"}
@@ -4079,8 +4103,8 @@ def test_ibkr_paper_novnc_loopback_passwordless_x_scripts_contract() -> None:
         "GATEWAY_OR_TWS": "gateway",
         "IBC_COMMAND": "gateway",
         "HOME": "/home/ibgateway",
-        "IB_GATEWAY_VERSION": "10.53.1b",
-        "TWS_MAJOR_VRSN": "10.53.1b",
+        "IB_GATEWAY_VERSION": "10.53.1c",
+        "TWS_MAJOR_VRSN": "10.53.1c",
         "IBC_PATH": "/home/ibgateway/ibc",
         "IBC_INI": "/home/ibgateway/ibc/config.ini",
         "IBC_INI_TMPL": "/home/ibgateway/ibc/config.ini.tmpl",
@@ -4244,8 +4268,8 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
     df_text = df_bytes.decode("utf-8")
 
     expected_base = (
-        "ghcr.io/gnzsnz/ib-gateway:10.53.1b"
-        "@sha256:88c0ea5289518544f50b46af5f121f9d438c0af2d62572b9fc79c2a4f489512b"
+        "ghcr.io/gnzsnz/ib-gateway:10.53.1c"
+        "@sha256:d87c79dc1232803d409c65cb74da5c5696928d18bd95bad80598fbe6b86aa323"
     )
     non_comment_lines = [
         line.strip()
@@ -4296,8 +4320,8 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
         "GATEWAY_OR_TWS": "gateway",
         "IBC_COMMAND": "gateway",
         "HOME": "/home/ibgateway",
-        "IB_GATEWAY_VERSION": "10.53.1b",
-        "TWS_MAJOR_VRSN": "10.53.1b",
+        "IB_GATEWAY_VERSION": "10.53.1c",
+        "TWS_MAJOR_VRSN": "10.53.1c",
         "IBC_PATH": "/home/ibgateway/ibc",
         "IBC_INI": "/home/ibgateway/ibc/config.ini",
         "IBC_INI_TMPL": "/home/ibgateway/ibc/config.ini.tmpl",
@@ -4358,7 +4382,7 @@ def test_ibkr_paper_dockerfile_and_env_file_precedence_contract(tmp_path: Path) 
         svc_doc = rendered_doc["services"]["ibkr-paper"]
         assert "env_file" not in svc_doc
         assert svc_doc.get("pull_policy") == "never"
-        assert svc_doc.get("image") == "tier0-sota-ibkr-paper:10.53.1b"
+        assert svc_doc.get("image") == "tier0-sota-ibkr-paper:10.53.1c"
         assert svc_doc.get("build", {}).get("dockerfile") == "Dockerfile.ibkr-paper"
         rendered_env = svc_doc["environment"]
         assert set(rendered_env.keys()) == allowed_env_keys, (
