@@ -4848,9 +4848,26 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_restore_existing_generation "
             "tests/test_item1184_scan_generation.py::test_stale_before_broker "
             "tests/test_item1184_scan_generation.py::test_reverse_crosses_boundary"
+            " && "
+            'export PYTHONDONTWRITEBYTECODE=1 TMPDIR="$HOME/.cache/pytest-tmp" '
+            "OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 "
+            "NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 "
+            "BLIS_NUM_THREADS=1 UV_CONCURRENT_INSTALLS=1 "
+            'UV_PROJECT_ENVIRONMENT="$PWD/.venv"; unset INSPECT_LOG_DIR '
+            'TIER0_MARKET_DATA_ROOT TIER0_MANIFEST_DIR; export PATH="$(dirname "$(mise which'
+            ' uv)")":"$(dirname "$(mise which pwsh)")":$PATH; d=$(mktemp -d '
+            '"$TMPDIR/b26-test.XXXXXXXX") || exit 1; trap \'rm -r -- "$d"\' EXIT; mkdir -p '
+            '"$d/home"; export HOME="$d/home" TIER0_DATA_ROOT="$d/data" '
+            'SOTA_DATA_ROOT="$d/data" TIER0_STATE_ROOT="$d/state" XDG_CACHE_HOME="$d/cache" '
+            'XDG_CONFIG_HOME="$d/config" XDG_STATE_HOME="$d/state" '
+            'NUMBA_CACHE_DIR="$d/numba" PYTHONPATH="$PWD/src" LIVE_EXECUTION_ENABLED=false '
+            "UV_OFFLINE=1; nice -n 19 uv run --no-sync pytest -p no:xdist -p "
+            'no:cacheprovider --basetemp="$d/base" -q --tb=short '
+            "--junitxml=.github/test-durations-delta.xml tests/test_workstation_guard.py -k "
+            'b26 && sed -i -E \'s/ hostname="[^"]*"//\' .github/test-durations-delta.xml'
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-16T06:46:56.881385Z",
+        "measured_at": "2026-12-16T08:08:13Z",
         "base_pair_count": 9984,
         "base_pairs_sha256": "405f4c173605e1de6b65df4c6aef46a6e4a1eea9714a43ac08a357e040e91fe4",
         "unchanged_pair_count": 9984,
@@ -4888,15 +4905,23 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_supervisor_generation[present]",
             "tests/test_item1184_scan_generation.py::test_supervisor_generation[sparse]",
             "tests/test_item1184_scan_generation.py::test_supervisor_generation[stopped]",
+            "tests/test_workstation_guard.py::test_b26_lane_publication[change0-lane_inventory_timestamp_absent_or_invalid]",
+            "tests/test_workstation_guard.py::test_b26_lane_publication[change1-lane_inventory_timestamp_absent_or_invalid]",
+            "tests/test_workstation_guard.py::test_b26_lane_publication[change2-inventory_confirmation_pending]",
+            "tests/test_workstation_guard.py::test_b26_lane_publication[change3-inventory_confirmation_pending]",
+            "tests/test_workstation_guard.py::test_b26_publication_retry[healthy]",
+            "tests/test_workstation_guard.py::test_b26_publication_retry[held]",
+            "tests/test_workstation_guard.py::test_b26_publication_retry[same]",
+            "tests/test_workstation_guard.py::test_b26_separate_runs",
         ],
         "removed_node_ids": [],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "f8298f623282f7e45f193e78000225cf83761dd19ea92c74bbc42c90a46aaddf",
-        "delta_pairs_sha256": "a1089f1e6f210749d0bc499ec0b7836f2b721fc082321a55a4ba03dc775e2d0f",
+        "junit_xml_sha256": "e55598d2f66a4c0327fd54459ca4c4b99e8ad45d9e7d2a16749febace1215564",
+        "delta_pairs_sha256": "e92516e47c23d4446f35d3b5da2dd72056e9a211e153a3cfad0980325d37477a",
     },
-    "pair_count": 10017,
-    "pairs_sha256": "7996ae2a3436c7e69ee750d0e9d9a92b7e88e1c1be59bcbc584f0ccdb61c4018",
-    "provenance_sha256": "be59d20783e0d9249357256b3205d2a10e5cfdb24d17027e671cd388072ca4e9",
+    "pair_count": 10025,
+    "pairs_sha256": "de0c809c4a5aec1339bef7f107d0594b3cb7e1cbc1c2f085a311bdbfd7873297",
+    "provenance_sha256": "fa83ec8e9b06a6ec129b1e29ca20af25841d0202526400ab5613c529a6109080",
 }
 
 
