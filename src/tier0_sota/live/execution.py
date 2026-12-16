@@ -19081,7 +19081,7 @@ def restore_guards(
                         child_id = guard.child.id
                         released = False
                         try:
-                            lane.broker_cancel(child_id, intent="PROTECTIVE")
+                            lane.broker_cancel(child_id)
                             released = True
                         except APIError as exc:
                             if exc.status_code in (404, 422):
