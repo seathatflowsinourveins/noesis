@@ -7,7 +7,8 @@ import hashlib
 import json
 import os
 import sys
-from collections.abc import Iterator
+import tempfile
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -66,8 +67,43 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 AS_OF_NS = EFFECTIVE_PREWALL_NS - 3_600_000_000_000
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _isolate_catalyst_tests() -> Iterator[None]:
+FORBIDDEN_HOME_CONFIG_DIRS: tuple[str, ...] = (
+    ".gemini",
+    ".pi",
+    ".omp",
+    ".claude",
+    ".codex",
+    ".orca",
+)
+_HOOK_INSTALLED: bool = False
+_ACTIVE_HOST_GUARD: list[Callable[[str, tuple[Any, ...]], None]] = []
+
+
+def _dispatch_catalyst_host_guard(event: str, args: tuple[Any, ...]) -> None:
+    if _ACTIVE_HOST_GUARD:
+        _ACTIVE_HOST_GUARD[-1](event, args)
+
+
+def _select_scratch_home_parent(repo_root: Path) -> str:
+    """Choose a writable scratch parent outside TMPDIR and outside REPO_ROOT."""
+    temp_root = Path(tempfile.gettempdir()).resolve()
+    for candidate in (Path(os.sep, "tmp"), Path(os.sep, "var", "tmp")):
+        if not candidate.is_dir():
+            continue
+        resolved = candidate.resolve()
+        if (
+            resolved == temp_root
+            or resolved.is_relative_to(temp_root)
+            or resolved.is_relative_to(repo_root)
+        ):
+            continue
+        if os.access(resolved, os.W_OK | os.X_OK):
+            return str(resolved)
+    return str(temp_root)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_catalyst_tests(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Block host access before dispatch, including attempts caught by a client."""
     homes = {Path.home().resolve()}
     if os.name == "posix":
@@ -76,50 +112,106 @@ def _isolate_catalyst_tests() -> Iterator[None]:
         # The launcher may already have redirected HOME.
         homes.add(Path(pwd.getpwuid(os.getuid()).pw_dir).resolve())
 
-    blocked: list[str] = []
-    active = True
+    repo_root = REPO_ROOT.resolve()
+    scratch_parent = _select_scratch_home_parent(repo_root)
+    forbidden_config_roots = {h / d for h in homes for d in FORBIDDEN_HOME_CONFIG_DIRS}
 
-    def guard(event: str, args: tuple[Any, ...]) -> None:
-        if not active:
-            return
-        if event in {"open", "os.listdir", "os.scandir"}:
-            if not args or not isinstance(args[0], (str, bytes)):
-                return
-            path = Path(os.fsdecode(args[0])).resolve()
-            if path.is_relative_to(REPO_ROOT) or not any(path.is_relative_to(h) for h in homes):
-                return
-            event += " outside workspace under home"
-        elif event == "subprocess.Popen":
-            event += f" {Path(os.fsdecode(args[0])).name}"
-        elif not event.startswith(
-            (
-                "os.exec",
-                "os.posix_spawn",
-                "os.spawn",
-                "os.system",
-                "os.fork",
-                "socket.connect",
-                "socket.getaddrinfo",
-                "socket.gethostby",
-                "socket.sendto",
-                "socket.sendmsg",
-                "urllib.Request",
-                "http.client.connect",
-            )
+    with TemporaryDirectory(prefix="noesis-catalyst-home-", dir=scratch_parent) as home_str:
+        scratch_home = Path(home_str).resolve()
+        resolved_tmp_path = tmp_path.resolve()
+        monkeypatch.setenv("HOME", str(scratch_home))
+        monkeypatch.setenv("USERPROFILE", str(scratch_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(scratch_home / ".config"))
+        monkeypatch.setenv("XDG_CACHE_HOME", str(scratch_home / ".cache"))
+        monkeypatch.setenv("XDG_DATA_HOME", str(scratch_home / ".local" / "share"))
+        monkeypatch.setenv("TMPDIR", str(resolved_tmp_path))
+        monkeypatch.setenv("TEMP", str(resolved_tmp_path))
+        monkeypatch.setenv("TMP", str(resolved_tmp_path))
+        monkeypatch.setattr(tempfile, "tempdir", str(resolved_tmp_path))
+
+        allowed_roots: set[Path] = {
+            repo_root,
+            scratch_home,
+            resolved_tmp_path,
+        }
+        for root_candidate in (
+            sys.prefix,
+            sys.base_prefix,
+            sys.exec_prefix,
+            sys.base_exec_prefix,
+            str(Path(os.__file__).resolve().parent),
         ):
-            return
-        blocked.append(event)
-        pytest.fail(f"Blocked catalyst host access: {event}")
+            if root_candidate:
+                allowed_roots.add(Path(root_candidate).resolve())
+        exe_root = Path(sys.executable).resolve().parent.parent
+        if exe_root not in homes and exe_root != Path(exe_root.anchor):
+            allowed_roots.add(exe_root)
 
-    with TemporaryDirectory(dir=REPO_ROOT) as home, pytest.MonkeyPatch.context() as patch:
-        patch.setenv("HOME", home)
-        patch.setenv("USERPROFILE", home)
-        sys.addaudithook(guard)
+        blocked: list[str] = []
+        in_guard = False
+
+        def guard(event: str, args: tuple[Any, ...]) -> None:
+            nonlocal in_guard
+            if in_guard:
+                return
+            in_guard = True
+            try:
+                if event in {"open", "os.listdir", "os.scandir"}:
+                    if not args or not isinstance(args[0], (str, bytes, os.PathLike)):
+                        return
+                    raw = os.fsdecode(args[0])
+                    abs_path = Path(os.path.abspath(raw))
+                    res_path = abs_path.resolve()
+                    if any(
+                        abs_path.is_relative_to(r) or res_path.is_relative_to(r)
+                        for r in forbidden_config_roots
+                    ):
+                        event = f"{event} real home config"
+                    elif any(res_path.is_relative_to(h) for h in homes) and not any(
+                        res_path.is_relative_to(a) for a in allowed_roots
+                    ):
+                        event = f"{event} outside workspace under home"
+                    else:
+                        return
+                elif event == "subprocess.Popen":
+                    exe_name = (
+                        Path(os.fsdecode(args[0])).name
+                        if args and isinstance(args[0], (str, bytes, os.PathLike))
+                        else "unknown"
+                    )
+                    event = f"{event} {exe_name}"
+                elif not event.startswith(
+                    (
+                        "os.exec",
+                        "os.posix_spawn",
+                        "os.spawn",
+                        "os.system",
+                        "os.fork",
+                        "socket.connect",
+                        "socket.getaddrinfo",
+                        "socket.gethostby",
+                        "socket.sendto",
+                        "socket.sendmsg",
+                        "urllib.Request",
+                        "http.client.connect",
+                    )
+                ):
+                    return
+                blocked.append(event)
+                raise PermissionError(f"Blocked catalyst host access: {event}")
+            finally:
+                in_guard = False
+
+        global _HOOK_INSTALLED
+        if not _HOOK_INSTALLED:
+            sys.addaudithook(_dispatch_catalyst_host_guard)
+            _HOOK_INSTALLED = True
+
+        _ACTIVE_HOST_GUARD.append(guard)
         try:
             yield
         finally:
-            # Python audit hooks cannot be removed. Leave this one inert for other modules.
-            active = False
+            _ACTIVE_HOST_GUARD.clear()
             assert not blocked, f"Blocked catalyst host access: {blocked}"
 
 
