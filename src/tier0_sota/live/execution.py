@@ -22386,6 +22386,11 @@ def run_execution(
         """
         nonlocal cached_ledger_sig, guards, stop_coverage_actions
         prev_guards = dict(guards)
+        row_generation = (
+            cached_scan_doc["generated_at_utc"]
+            if rows_map is not None and cached_scan_doc is not None
+            else None
+        )
         cal_trails = _get_calibration_trails()
         # The ledgers' state is noted before the rebuild reads them, not after: a row that
         # lands while it reads then shows as a change and starts another rebuild.
@@ -22404,6 +22409,7 @@ def run_execution(
                     farm,
                     positions,
                     existing_guards=guards,
+                    scan_generation=row_generation,
                     cancel_rest=cancel_entry_rest,
                     now_utc=now_dt,
                 )
@@ -22465,9 +22471,7 @@ def run_execution(
                             guard.spread_bps = cand_sp
                 _sync_guard_pyramid_metadata(
                     guard,
-                    scan_generation=cached_scan_doc["generated_at_utc"]
-                    if cached_scan_doc
-                    else None,
+                    scan_generation=row_generation,
                     macro_regime=(
                         cached_scan_doc.get("macro_regime", {}).get("regime")
                         if isinstance(cached_scan_doc, Mapping)

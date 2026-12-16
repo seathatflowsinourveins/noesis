@@ -14,6 +14,7 @@ from alpaca.data.enums import DataFeed
 from tests import test_live_tiers as tiers
 from tests.test_execution_auto_reverse_reentry import _make_farm
 from tests.test_execution_pyramid_protection import _covered
+from tests.test_item736_feed_backlog_honest_liveness import _touch_a_ledger
 from tests.test_item960_coverage_admission import _flat
 
 from tier0_sota.live import execution as ex
@@ -197,6 +198,41 @@ def test_reverse_scan(
     assert decision is not None
     assert decision["scan_age_seconds"] == (age if isinstance(age, int) else None)
     assert ("scan age" in decision.get("tags", [])) is stale
+
+
+def test_ledger_rebuild_preserves_current_derived_signal(tmp_path: Path) -> None:
+    sim = tiers._live_sim(session="RTH")
+    sim.set_price("NVDA", "100")
+    sim.open_position("NVDA", 10, "100")
+    doc = tiers._scan_with_movers("NVDA")
+    previous: list[ex.Guard] = []
+
+    def enrich(ctx: Any) -> None:
+        guard = ctx.guards["NVDA"]
+        previous.append(guard)
+        # Derived after the raw scan was published.
+        guard.conviction_score = Decimal("93")
+        guard.confidence_tier = "DECISIVE_TIER_S"
+        guard.mtf_sync_state = "STRONG_LONG"
+        _touch_a_ledger(ctx)
+
+    def inspect(ctx: Any) -> None:
+        guard = ctx.guards["NVDA"]
+        assert guard is not previous[0]
+        assert guard.pyramid_scan_generation == doc["generated_at_utc"]
+        assert guard.conviction_score == 93
+        assert guard.confidence_tier == "DECISIVE_TIER_S"
+        assert guard.mtf_sync_state == "STRONG_LONG"
+
+    tiers._run_p3_supervisor(
+        tmp_path,
+        sim,
+        session="RTH",
+        ticks=6,
+        scan_doc=doc,
+        script={2: enrich, 5: inspect},
+        constants={"LEDGER_REBUILD_MIN_INTERVAL_SECS": 0.0},
+    )
 
 
 def test_rebuild_and_expiry_between_refreshes(tmp_path: Path) -> None:

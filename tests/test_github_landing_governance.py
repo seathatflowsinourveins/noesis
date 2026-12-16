@@ -4834,11 +4834,11 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
             "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
             "$HOME/noesis/.venv/bin/pytest -p no:xdist -p no:cacheprovider "
-            "--basetemp=$HOME/.cache/pytest-tmp/b36-delta2 -q --tb=short "
+            "--basetemp=$HOME/.cache/pytest-tmp/b36-delta3 -q --tb=short "
             "--junitxml=$PRIVATE_TMP/delta.xml tests/test_item1184_scan_generation.py"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-16T05:33:31.604392Z",
+        "measured_at": "2026-12-16T05:36:29.682561Z",
         "base_pair_count": 9954,
         "base_pairs_sha256": "2c2cdcded1b06f17ce4368929daf108660af3d27a1d158bcf008d8d98865c745",
         "unchanged_pair_count": 9954,
@@ -4847,6 +4847,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_adopted_long_add[False-True]",
             "tests/test_item1184_scan_generation.py::test_adopted_long_add[True-False]",
             "tests/test_item1184_scan_generation.py::test_adopted_long_add[True-True]",
+            "tests/test_item1184_scan_generation.py::test_ledger_rebuild_preserves_current_derived_signal",
             "tests/test_item1184_scan_generation.py::test_rebuild_and_expiry_between_refreshes",
             "tests/test_item1184_scan_generation.py::test_reverse_scan[False-3600-True]",
             "tests/test_item1184_scan_generation.py::test_reverse_scan[False-45-True]",
@@ -4866,12 +4867,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "42aa12d4f3c74dca187acab37f0d6a2e8f624404ce797a5d8aa036256549c93d",
-        "delta_pairs_sha256": "1f333bf51196653b1deff9b5294261f45b3645f061f982c4388c2bb80062a255",
+        "junit_xml_sha256": "3c79096b0827fd8baf08968fe7bb582bdf76c5f7d6569deb1c7036d8d2da05f5",
+        "delta_pairs_sha256": "4a3e411d357eb7d48af3cc35f97a1ac88a9356537d6326c305394e53a6346fd2",
     },
-    "pair_count": 9974,
-    "pairs_sha256": "f242394568d3ddc6a17ba6c82b32fa7660c0d7327af5f51eb8947faf2bd6100b",
-    "provenance_sha256": "b24dc294955972bae3516d1f70ef5ee3c10cbe0389f8e51f3a685cf35818330d",
+    "pair_count": 9975,
+    "pairs_sha256": "20cd72e3b0f82e9ea02817166752c48913c0afe1d82a2cbf4afacb7bad3e2071",
+    "provenance_sha256": "6b7637a6b1f7f4adf46e7c077831b14a6f465dc89f2c15bd6acf6805c75b7644",
 }
 
 
