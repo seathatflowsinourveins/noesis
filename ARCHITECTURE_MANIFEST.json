@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 49,
+    "total_adrs": 50,
     "counts_by_status": {
-      "accepted": 45,
+      "accepted": 46,
       "superseded": 4
     },
     "supersession_edges": [
@@ -243,7 +243,8 @@
         "ADR-0046",
         "ADR-0048",
         "ADR-0050",
-        "ADR-0051"
+        "ADR-0051",
+        "ADR-0054"
       ],
       "L10": [
         "ADR-0001",
@@ -367,7 +368,8 @@
         "ADR-0048",
         "ADR-0049",
         "ADR-0050",
-        "ADR-0051"
+        "ADR-0051",
+        "ADR-0054"
       ],
       "L5": [
         "ADR-0001",
@@ -392,7 +394,8 @@
         "ADR-0044",
         "ADR-0045",
         "ADR-0048",
-        "ADR-0051"
+        "ADR-0051",
+        "ADR-0054"
       ],
       "L6": [
         "ADR-0001",
@@ -414,7 +417,8 @@
         "ADR-0043",
         "ADR-0048",
         "ADR-0049",
-        "ADR-0051"
+        "ADR-0051",
+        "ADR-0054"
       ],
       "L7": [
         "ADR-0001",
@@ -444,7 +448,8 @@
         "ADR-0024",
         "ADR-0025",
         "ADR-0041",
-        "ADR-0043"
+        "ADR-0043",
+        "ADR-0054"
       ],
       "L9": [
         "ADR-0001",
@@ -464,12 +469,13 @@
         "ADR-0041",
         "ADR-0043",
         "ADR-0044",
-        "ADR-0048"
+        "ADR-0048",
+        "ADR-0054"
       ]
     },
-    "fitness_bound_accepted_ratio": "45/45",
+    "fitness_bound_accepted_ratio": "46/46",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "34f599077c944f4fc066a143a4b12dc8923bf4a261d6b3167b3b87fe9a5d0f12"
+    "corpus_sha256": "7b3c8a8e7d785aa4709dc8b13017181ba853cdc909535487c76ec2cad4717a7c"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -778,7 +784,8 @@
         "docs/adr/ADR-0048.md",
         "docs/adr/ADR-0049.md",
         "docs/adr/ADR-0050.md",
-        "docs/adr/ADR-0051.md"
+        "docs/adr/ADR-0051.md",
+        "docs/adr/ADR-0054.md"
       ]
     },
     "L7": {
@@ -1252,6 +1259,7 @@
     "docs/adr/ADR-0049.md",
     "docs/adr/ADR-0050.md",
     "docs/adr/ADR-0051.md",
+    "docs/adr/ADR-0054.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/evidence/prewall-early-entry/data_wall_receipt.json",
