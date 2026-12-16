@@ -668,6 +668,7 @@ def test_cli_parity_and_failed_commit(directory, monkeypatch, capsys):
         "one",
         "mixed",
         "rejected",
+        "rejected_pair",
         "partial",
         "missing",
         "conflict",
@@ -696,6 +697,7 @@ def test_scanner_admission_receipt(directory, monkeypatch, capsys, case):
         "valid": 0,
         "one": 1,
         "rejected": 6,
+        "rejected_pair": 6,
         "partial": 6,
         "missing": 6,
         "conflict": 0,
@@ -727,8 +729,8 @@ def test_scanner_admission_receipt(directory, monkeypatch, capsys, case):
         source.pop("VIXY")
     if case == "missing":
         source.clear()
-    if case == "conflict":
-        other = snapshot(NOW, symbol="cbrs")
+    if case in ("conflict", "rejected_pair"):
+        other = snapshot(NOW, "L" if case == "rejected_pair" else "R", symbol="cbrs")
         assert other.latest_trade
         other.latest_trade.price = 152
         source["cbrs"] = other
@@ -778,8 +780,13 @@ def test_scanner_admission_receipt(directory, monkeypatch, capsys, case):
         == len(admitted)
     )
     assert set(_paper_scanner_rows(doc, {})) == admitted
-    if case == "conflict":
-        assert summary["quote_exception_counts"] == {"DUPLICATE_CONFLICT": 1}
+    if case in ("conflict", "rejected_pair"):
+        reasons = {"DUPLICATE_CONFLICT": 1}
+        if case == "rejected_pair":
+            reasons["CLOSED_QUOTE"] = 7
+            assert summary["quote_rejected_count"] == 7
+            assert len(summary["pure_signed_pct_movers"]["top_gainers"]) == 5
+        assert summary["quote_exception_counts"] == reasons
         assert len(summary["duplicate_observations"]["CBRS"]) == 2
         assert all(r["symbol"] != "CBRS" for r in summary["pure_signed_pct_movers"]["top_gainers"])
     if case == "rejected":

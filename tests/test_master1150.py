@@ -478,3 +478,82 @@ def test_rest_precision_and_sdk_resolution(
         ):
             response = {"NVDA": wire(106, trade, quote)}
             assert observe(NOW)["quote_reject_reason"] == reason
+
+
+def test_rejected_duplicate_display(
+    monkeypatch: pytest.MonkeyPatch, snapshots: dict[str, Snapshot]
+) -> None:
+    from itertools import product
+    from types import SimpleNamespace
+
+    def tick(sym: str, move: int, reason: str | None, seconds: int = 0) -> Snapshot:
+        cond = {"CLOSED_QUOTE": "L", "NON_FIRM": "N"}.get(reason or "", "R")
+        row = snapshot(NOW + timedelta(seconds=seconds), cond, sym)
+        assert row.latest_trade and row.latest_quote and row.previous_daily_bar
+        row.previous_daily_bar.close = 100
+        row.latest_trade.price = 100 + move
+        row.latest_trade.timestamp -= timedelta(seconds=61 if reason == "STALE_TRADE" else 2)
+        if reason == "STALE_QUOTE":
+            row.latest_quote.timestamp -= timedelta(seconds=11)
+        if reason == "UNDATED_QUOTE":
+            row.latest_quote = row.latest_quote.model_copy(update={"timestamp": None})
+        return row
+
+    for sign, split in product((1, -1), (False, True)):
+        universe = ["AAAA", "BBBB", *([f"S{i}" for i in range(999)] if split else [])]
+        monkeypatch.setattr(
+            ExtremeMoverScanner,
+            "_load_nms_universe",
+            lambda *_, u=universe: dict.fromkeys(u, "NASDAQ"),
+        )
+        closed = "CLOSED_QUOTE"
+        for left, right, move, seconds in (
+            (closed, closed, 6, 0),
+            ("STALE_QUOTE", "STALE_QUOTE", 6, 0),
+            ("STALE_TRADE", "STALE_TRADE", 6, 0),
+            (closed, "NON_FIRM", 6, 0),
+            (closed, None, 6, 0),
+            ("UNDATED_QUOTE", closed, 6, 0),
+            ("UNDATED_QUOTE", "UNDATED_QUOTE", 6, 0),
+            (closed, closed, 4, 0),
+            (closed, closed, 6, 3),
+            (closed, None, 6, 3),
+        ):
+            pair = [
+                ("aaaa", tick("aaaa", 4 * sign, left)),
+                ("AAAA", tick("AAAA", move * sign, right, seconds)),
+            ]
+            results = []
+            for order in (pair, pair[::-1]):
+                parts = [dict(order[:1]), dict(order[1:])] if split else [dict(order)]
+                parts[0]["BBBB"] = tick("BBBB", 5 * sign, None)
+                sc = ExtremeMoverScanner(
+                    data_client=SimpleNamespace(get_stock_snapshot=lambda _, p=parts: p.pop(0)),
+                    snapshot_clock=lambda: NOW + timedelta(seconds=3),
+                )
+                full, _, summary, meta = sc._sweep_full_market_movers(
+                    NOW, "RTH", DataFeed.SIP, max_workers=1
+                )
+                signed = summary["pure_signed_pct_movers"][
+                    "top_gainers" if sign > 0 else "top_losers"
+                ]
+                evidence = summary["duplicate_observations"]["AAAA"]
+                reason = meta["AAAA"]["quote_reject_reason"]
+                results.append((signed, evidence, reason, summary["quote_exception_counts"]))
+                assert len(evidence) == 2 and {r["quote_reject_reason"] for r in evidence} == {
+                    left,
+                    right,
+                }
+                assert all(r["order_eligible"] is False for r in signed + evidence)
+                assert {r["source"]["latest_trade"]["price"] for r in evidence} == {
+                    100 + 4 * sign,
+                    100 + move * sign,
+                }
+                if not seconds and move != 4:
+                    assert [r["symbol"] for r in signed] == ["BBBB"]
+                    assert reason == "DUPLICATE_CONFLICT" and meta["AAAA"]["last_price"] is None
+                else:
+                    assert signed[0]["symbol"] == ("AAAA" if seconds else "BBBB")
+                    assert len(signed) == 2 and reason == right
+                assert ("AAAA" in {r["symbol"] for r in full}) == (right is None and seconds == 3)
+            assert results[0] == results[1]

@@ -4853,7 +4853,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ".github/test-durations-delta.xml"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-16T01:55:08Z",
+        "measured_at": "2026-12-16T02:10:45Z",
         "base_pair_count": 9859,
         "base_pairs_sha256": "562eaea0acd44d39f0dac3d66b449a35e982e530a458ef2c860057d20dab61b5",
         "unchanged_pair_count": 9859,
@@ -4866,6 +4866,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1143_publication.py::test_scanner_admission_receipt[one]",
             ("tests/test_item1143_publication.py::test_scanner_admission_receipt[partial]"),
             ("tests/test_item1143_publication.py::test_scanner_admission_receipt[rejected]"),
+            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[rejected_pair]"),
             "tests/test_item1143_publication.py::test_scanner_admission_receipt[resume]",
             ("tests/test_item1143_publication.py::test_scanner_admission_receipt[unverified]"),
             "tests/test_item1143_publication.py::test_scanner_admission_receipt[valid]",
@@ -4878,6 +4879,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_master1150.py::test_delayed_chunks_and_measured_zeros",
             "tests/test_master1150.py::test_no_false_cohort",
             "tests/test_master1150.py::test_pair_order_and_replay",
+            "tests/test_master1150.py::test_rejected_duplicate_display",
             "tests/test_master1150.py::test_rest_precision_and_sdk_resolution",
             "tests/test_master1150.py::test_scanner_to_paper",
             "tests/test_master1150.py::test_sdk_status_latch",
@@ -4888,12 +4890,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "58176ef23458925a48e7a18cdeda8691c147700c078e318fe6765832d0232371",
-        "delta_pairs_sha256": "3e9f7847f9216dd88b84e3d3261f3d54d010a89f078c3544115c8fbe27c27709",
+        "junit_xml_sha256": "6921166a4dfb7c85cb880f4fe4d29a2237e1eb4f6a06890c74c6182e56271d55",
+        "delta_pairs_sha256": "b9de3b1855863f1baffd73b5e3168843e3c1607cc4ae68e07e24307667f37fa8",
     },
-    "pair_count": 9886,
-    "pairs_sha256": "3e7a3b7edf88cddd8a9a243a52c3a66d9dfda64ea0795aba1e4ab4970d0d0935",
-    "provenance_sha256": "6ed5feff9460cd99d1db4e843cd7459c0c36289daf90db784cc35f0b9ac3e75b",
+    "pair_count": 9888,
+    "pairs_sha256": "4d3b2592d4df352626c7c9da0c580e1f22e7335fa719927a11fa92ab94f8ea63",
+    "provenance_sha256": "f56c946b11bda6e4d5df925666606c74b6d68330f4efc7c966b5ce61566bc5c0",
 }
 
 

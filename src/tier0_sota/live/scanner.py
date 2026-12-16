@@ -5010,12 +5010,14 @@ def _duplicate_evidence(row: Mapping[str, Any], snap: Any) -> dict[str, Any]:
         record = _ga(snap, key)
         values = {name: _ga(record, name) for name in fields.values()}
         if key in ("latest_trade", "latest_quote"):
-            values["timestamp"] = row[f"{key}_timestamp_utc"]
+            values["timestamp"] = row[f"{key}_timestamp_utc"] or values["timestamp"]
         source[key] = values
     return {
         "source": json.loads(json.dumps(source, default=str)),
         **{k: v for k, v in row.items() if k.startswith("status_") or k == "halt_latched"},
         "received_at_utc": row["received_at_utc"],
+        "quote_book_state": row["quote_book_state"],
+        "quote_reject_reason": row["quote_reject_reason"],
         "daily_change_pct": row["daily_pct"],
         "order_eligible": False,
     }
@@ -8160,7 +8162,7 @@ class ExtremeMoverScanner:
 
         strict = self.environment != "LIVE"
         conflicts = 0
-        valid: dict[str, list[tuple[_Tick, _Tick, dict[str, Any], Any]]] = {}
+        observed: dict[str, list[tuple[_Tick | None, _Tick | None, dict[str, Any], Any]]] = {}
         for part, received in parts:
             for raw_sym, snap in part.items():
                 sym = str(raw_sym or "").strip().upper()
@@ -8331,28 +8333,35 @@ class ExtremeMoverScanner:
                     "pdb_session_date": pdb_day,
                 }
 
-                if strict and not reject and lt_time and lq_time:
-                    valid.setdefault(sym, []).append((lt_time, lq_time, parsed_all[sym], snap))
+                if strict:
+                    observed.setdefault(sym, []).append((lt_time, lq_time, parsed_all[sym], snap))
 
-        # Trade and quote are independent clocks. Compare the complete set so a
-        # third observation can resolve a conflict in either response order.
+        # Reconcile all priced observations before either signed display or admission.
+        # A rejection still advances its own watermark above, even if superseded here.
         duplicates: dict[str, list[dict[str, Any]]] = {}
         snap_meta: dict[str, dict[str, Any]] = {}
-        for sym, observations in valid.items():
+        rejected_observations = quote_exceptions.total()
+        for sym, observations in observed.items():
             state = self._trading_states[sym]
             trade, quote, chosen, _ = observations[0]
             conflict = False
             if len(observations) > 1:
                 evidence = [_duplicate_evidence(row, snap) for _, _, row, snap in observations]
                 duplicates[sym] = sorted(evidence, key=lambda r: json.dumps(r, sort_keys=True))
-                # The possible maximum must win on both clocks,
-                # or be an exact replay, independently of case and receipt order.
-                best = max(range(len(observations)), key=lambda i: observations[i][:2])
-                trade, quote, chosen, _ = observations[best]
+                # A maximum must beat every different observation on BOTH clocks.
+                # A missing clock cannot prove order. Only exact replays can tie.
+                complete = [(t, q, i) for i, (t, q, _, _) in enumerate(observations) if t and q]
+                if complete:
+                    trade, quote, best = max(complete)
+                else:
+                    best = 0
                 conflict = any(
-                    not (trade > t and quote > q)
-                    and evidence[i]["source"] != evidence[best]["source"]
-                    for i, (t, q, _, _) in enumerate(observations)
+                    not (trade and quote and t and q and trade > t and quote > q)
+                    and (
+                        item["source"] != evidence[best]["source"]
+                        or item["quote_reject_reason"] != evidence[best]["quote_reject_reason"]
+                    )
+                    for item, (t, q, _, _) in zip(evidence, observations, strict=True)
                 )
                 if not conflict:
                     chosen = min(
@@ -8360,11 +8369,22 @@ class ExtremeMoverScanner:
                         key=lambda r: r["received_at_utc"],
                     )
             prior = state.conflict
-            if conflict or (prior and (trade <= prior[0] or quote <= prior[1])):
-                state.conflict = (
-                    max(max(r[0] for r in observations), prior[0] if prior else trade),
-                    max(max(r[1] for r in observations), prior[1] if prior else quote),
-                )
+            if conflict or (prior and trade and quote and (trade <= prior[0] or quote <= prior[1])):
+                valid_pairs = [
+                    (t, q)
+                    for t, q, r, _ in observations
+                    if t and q and not r["quote_reject_reason"]
+                ]
+                # Each rejected tick already has its own reason and watermark.
+                # Retain a separate bound only for unresolved competing valid pairs.
+                rejected_observations += len(valid_pairs)
+                if valid_pairs and (prior or len(valid_pairs) > 1):
+                    if prior:
+                        valid_pairs.append(prior)
+                    state.conflict = (
+                        max(t for t, _ in valid_pairs),
+                        max(q for _, q in valid_pairs),
+                    )
                 if sym not in duplicates:
                     duplicates[sym] = [_duplicate_evidence(chosen, observations[0][3])]
                 quote_exceptions["DUPLICATE_CONFLICT"] += 1
@@ -8383,13 +8403,22 @@ class ExtremeMoverScanner:
                     else None,
                     "price_observed_at_utc": None,
                     "received_at_utc": None,
+                    **{
+                        key: value
+                        for key, value in chosen.items()
+                        if (key.startswith("status_") or key in ("halt_latched", "received_at_utc"))
+                        and all(r[key] == value for _, _, r, _ in observations)
+                    },
                     "latest_trade_timestamp_utc": None,
                     "latest_quote_timestamp_utc": None,
                 }
                 continue
-            state.conflict = None
             parsed_all[sym] = chosen
+            if chosen["quote_reject_reason"] or not trade or not quote:
+                continue
+            state.conflict = None
             if state.rejected_at and min(trade, quote) <= state.rejected_at:
+                rejected_observations += 1
                 chosen["quote_reject_reason"] = "NOT_NEWER_THAN_REJECTION"
                 quote_exceptions["NOT_NEWER_THAN_REJECTION"] += 1
 
@@ -8737,7 +8766,7 @@ class ExtremeMoverScanner:
             "spread_filtered_count": spread_filtered_count,
             "halt_state_conflicts": conflicts,
             "quote_exception_counts": dict(quote_exceptions),
-            "quote_rejected_count": quote_exceptions.total(),
+            "quote_rejected_count": rejected_observations,
             "duplicate_observations": duplicates,
             "pure_signed_pct_movers": _signed_mover_diagnostics(parsed_all),
             "adv20_covered_count": adv20_covered_count,
