@@ -137,6 +137,15 @@ DEFAULT_GOOGLE_API_BASE: str = "https://generativelanguage.googleapis.com"
 # the reserve was priced on, so this allowance can only cost a refusal, never an unpriced token.
 GOOGLE_REQUEST_ENVELOPE_BYTES: int = 1024
 STOPPED_STATUS_PREFIX: str = "STOPPED_"
+DEFAULT_DEDUP_RECEIPT_MAX_AGE_SECONDS: int = 24 * 60 * 60
+DEDUP_RECEIPT_MAX_FUTURE_SKEW_SECONDS: int = 5 * 60
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_IDEMPOTENCY_SCHEMA_COLUMNS: tuple[tuple[str, str, int], ...] = (
+    ("idempotency_digest_sha256", "TEXT", 1),
+    ("status", "TEXT", 0),
+    ("receipt_json", "TEXT", 0),
+    ("updated_at_utc", "TEXT", 0),
+)
 
 
 class PaidRequestLimitError(RuntimeError):
@@ -223,53 +232,352 @@ def _legacy_invocation_digest(digest: SecFilingDigest, config: WorkflowRunConfig
     return canonical_sha256(payload)
 
 
+def _format_utc_timestamp(moment: datetime) -> str:
+    if not isinstance(moment, datetime) or moment.tzinfo is None or moment.utcoffset() is None:
+        raise ValueError("timestamp must be a timezone-aware datetime")
+    return moment.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def _parse_aware_utc_timestamp(raw: Any, *, field_name: str = "updated_at_utc") -> datetime:
+    if not isinstance(raw, str) or not raw.strip():
+        raise RuntimeError(f"Missing or invalid {field_name} in stored EDGAR receipt")
+    text = raw.strip()
+    iso = f"{text[:-1]}+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        parsed = datetime.fromisoformat(iso)
+    except ValueError as exc:
+        raise RuntimeError(
+            f"Malformed {field_name} timestamp {raw!r} in stored EDGAR receipt"
+        ) from exc
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise RuntimeError(f"Naive {field_name} timestamp {raw!r} in stored EDGAR receipt")
+    return parsed.astimezone(UTC)
+
+
+def validate_edgar_reused_receipt_freshness(
+    raw_updated_at: Any,
+    *,
+    now: datetime,
+    max_age_seconds: int = DEFAULT_DEDUP_RECEIPT_MAX_AGE_SECONDS,
+) -> datetime:
+    """Fail closed unless a reused EDGAR record timestamp is well formed and fresh."""
+    if (
+        isinstance(max_age_seconds, bool)
+        or not isinstance(max_age_seconds, int)
+        or max_age_seconds <= 0
+    ):
+        raise ValueError(f"dedup_max_age_seconds must be a positive int, got {max_age_seconds!r}")
+    if not isinstance(now, datetime) or now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be a timezone-aware datetime")
+    parsed = _parse_aware_utc_timestamp(raw_updated_at, field_name="updated_at_utc")
+    age_seconds = (now.astimezone(UTC) - parsed).total_seconds()
+    if age_seconds > max_age_seconds:
+        raise RuntimeError(
+            f"Stale idempotency record ({age_seconds:.1f}s > {max_age_seconds}s max age); "
+            "refusing to publish stale cached EDGAR success without retry"
+        )
+    if age_seconds < -DEDUP_RECEIPT_MAX_FUTURE_SKEW_SECONDS:
+        raise RuntimeError(
+            f"Future-skewed idempotency record timestamp {raw_updated_at!r} "
+            f"(skew {-age_seconds:.1f}s > {DEDUP_RECEIPT_MAX_FUTURE_SKEW_SECONDS}s)"
+        )
+    return parsed
+
+
+def validate_authenticated_brief(
+    brief_raw: Any,
+    *,
+    allow_postwall_live: bool = False,
+) -> CatalystTriageBrief:
+    """Validate that a stored EDGAR brief is a complete, meaningful, advisory-only brief."""
+    if not isinstance(brief_raw, Mapping) or not brief_raw:
+        raise RuntimeError("Stored EDGAR receipt is missing a meaningful brief payload")
+    try:
+        brief = CatalystTriageBrief.model_validate(brief_raw)
+    except Exception as exc:
+        raise RuntimeError(f"Stored EDGAR brief failed contract validation: {exc}") from exc
+    if not brief.cik.strip() or not brief.accession.strip() or not brief.rationale.strip():
+        raise RuntimeError("Stored EDGAR brief contains blank required text fields")
+    if not allow_postwall_live and brief.allow_postwall_live:
+        raise RuntimeError("Stored post-wall EDGAR brief cannot be replayed into a pre-wall run")
+    return brief
+
+
+def _authenticate_existing_record(
+    existing: Mapping[str, Any],
+    *,
+    digest: SecFilingDigest,
+    config: WorkflowRunConfig,
+    expected_idem_digest: str,
+    matched_via: Literal["direct", "legacy"],
+    now: datetime,
+) -> dict[str, Any]:
+    """Authenticate an existing SQLite register row before relabeling or returning it.
+
+    Never overwrites the stored `filing_id` or `idempotency_digest_sha256` with caller inputs.
+    Rejects stale, empty, wrong, missing, unsafe, or conflicting records with RuntimeError so
+    the caller performs no retry, no second reservation, and no charge.
+    """
+    db_status = existing.get("status")
+    if db_status == "RESERVED":
+        raise RuntimeError(
+            f"Idempotency reservation already active for {expected_idem_digest}; "
+            "reconcile provider history before retrying (zero double-submit policy)"
+        )
+    if db_status not in {"COMPLETED", "METER_FAILED"}:
+        raise RuntimeError(
+            f"Corrupt idempotency register status {db_status!r} for {expected_idem_digest}; "
+            "refusing without retry"
+        )
+    row_digest = existing.get("idempotency_digest_sha256")
+    if not isinstance(row_digest, str) or not _SHA256_HEX_RE.fullmatch(row_digest):
+        raise RuntimeError(
+            f"Invalid idempotency register primary key digest {row_digest!r}; "
+            "refusing without retry"
+        )
+    if matched_via == "direct" and row_digest != expected_idem_digest:
+        raise RuntimeError(
+            f"Idempotency register key mismatch: row={row_digest!r} "
+            f"!= expected={expected_idem_digest!r}"
+        )
+    row_updated_at = existing.get("updated_at_utc")
+    _parse_aware_utc_timestamp(row_updated_at, field_name="updated_at_utc")
+
+    original = existing.get("receipt")
+    if not isinstance(original, Mapping):
+        raise RuntimeError(
+            f"Malformed idempotency receipt payload for {row_digest}; refusing without retry"
+        )
+
+    json_status = original.get("status")
+    if not isinstance(json_status, str) or not json_status.strip():
+        raise RuntimeError(f"Missing or invalid status in stored EDGAR receipt for {row_digest}")
+    if db_status == "METER_FAILED":
+        if json_status != "METER_FAILED":
+            raise RuntimeError(
+                f"Conflicting EDGAR register status: db={db_status!r} vs json={json_status!r}"
+            )
+    else:
+        valid_completed_status = (
+            json_status == "OK"
+            or json_status == TELEMETRY_FAILED_STATUS
+            or (
+                json_status.startswith(STOPPED_STATUS_PREFIX)
+                and len(json_status) > len(STOPPED_STATUS_PREFIX)
+            )
+        )
+        if json_status == "METER_FAILED" or not valid_completed_status:
+            raise RuntimeError(
+                f"Conflicting or invalid completed EDGAR receipt status: db={db_status!r} "
+                f"vs json={json_status!r}"
+            )
+
+    orig_digest = original.get("idempotency_digest_sha256")
+    if orig_digest is not None:
+        if not isinstance(orig_digest, str) or not _SHA256_HEX_RE.fullmatch(orig_digest):
+            raise RuntimeError(
+                f"Malformed idempotency_digest_sha256 in stored receipt {row_digest}"
+            )
+        if orig_digest != row_digest:
+            raise RuntimeError(
+                f"Idempotency digest conflict: row={row_digest!r} vs receipt={orig_digest!r}"
+            )
+    elif json_status == "OK":
+        raise RuntimeError(
+            f"Stored OK EDGAR receipt for {row_digest} is missing idempotency_digest_sha256"
+        )
+    record_digest = orig_digest if orig_digest is not None else row_digest
+
+    dbos_wf_id = original.get("dbos_workflow_id")
+    if dbos_wf_id is not None and (not isinstance(dbos_wf_id, str) or dbos_wf_id != record_digest):
+        raise RuntimeError(
+            f"Conflicting dbos_workflow_id {dbos_wf_id!r} vs idempotency digest {record_digest!r}"
+        )
+
+    brief_raw = original.get("brief")
+    orig_filing_id = original.get("filing_id")
+    if orig_filing_id is not None:
+        if not isinstance(orig_filing_id, str) or not orig_filing_id.strip():
+            raise RuntimeError(f"Invalid filing_id {orig_filing_id!r} in stored EDGAR receipt")
+        try:
+            orig_stable_id = _stable_filing_id(orig_filing_id)
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid filing_id in stored EDGAR receipt: {exc}") from exc
+        if orig_stable_id != digest.filing_id:
+            raise RuntimeError(
+                f"Filing identity mismatch: stored={orig_filing_id!r} "
+                f"(stable={orig_stable_id!r}) != requested={digest.filing_id!r}"
+            )
+        record_filing_id = orig_filing_id.strip()
+    elif matched_via == "legacy" and isinstance(brief_raw, Mapping):
+        raw_acc = brief_raw.get("accession")
+        if not isinstance(raw_acc, str) or not raw_acc.strip():
+            raise RuntimeError(f"Stored legacy EDGAR receipt {row_digest} missing filing identity")
+        try:
+            acc_stable = _stable_filing_id(raw_acc)
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid accession in stored legacy EDGAR receipt: {exc}") from exc
+        if acc_stable != digest.filing_id:
+            raise RuntimeError(
+                f"Legacy brief accession mismatch: stored={raw_acc!r} "
+                f"!= requested={digest.filing_id!r}"
+            )
+        record_filing_id = raw_acc.strip()
+    else:
+        raise RuntimeError(f"Stored EDGAR receipt for {row_digest} is missing filing_id")
+
+    advisory_only = original.get("advisory_only")
+    order_eligible = original.get("order_eligible")
+    if advisory_only is not True or order_eligible is not False:
+        raise RuntimeError(
+            "Unsafe advisory boundary flags in stored EDGAR receipt: "
+            f"advisory_only={advisory_only!r}, order_eligible={order_eligible!r}"
+        )
+
+    raw_stop_flags = original.get("stop_flags", [])
+    if not isinstance(raw_stop_flags, list):
+        raise RuntimeError(f"Malformed stop_flags in stored EDGAR receipt for {row_digest}")
+
+    if json_status == "OK":
+        if raw_stop_flags:
+            raise RuntimeError(
+                f"Conflicting stored OK EDGAR receipt carries stop_flags={raw_stop_flags!r}"
+            )
+        if original.get("deduplicated") is True:
+            raise RuntimeError("Stored original EDGAR receipt cannot already be deduplicated")
+        validate_authenticated_brief(brief_raw, allow_postwall_live=config.allow_postwall_live)
+        validate_edgar_reused_receipt_freshness(
+            row_updated_at, now=now, max_age_seconds=config.dedup_max_age_seconds
+        )
+
+    return {
+        "schema_version": original.get("schema_version"),
+        "status": json_status,
+        "deduplicated": True,
+        "original_run_id": original.get("run_id"),
+        "run_id": config.run_id,
+        "filing_id": record_filing_id,
+        "idempotency_digest_sha256": record_digest,
+        "original_updated_at_utc": str(row_updated_at),
+        "dbos_workflow_id": dbos_wf_id,
+        "advisory_only": advisory_only,
+        "order_eligible": order_eligible,
+        "brief": brief_raw,
+        "stop_flags": list(raw_stop_flags),
+        "request_count": 0,
+        "dedup_cost_usd": "0",
+        "original_receipt": dict(original),
+    }
+
+
 class IdempotencyRegister:
     """Local SQLite idempotency register preventing duplicate paid LLM submissions."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        existing_nonempty = self.db_path.exists() and self.db_path.stat().st_size > 0
         with sqlite3.connect(self.db_path) as conn:
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS edgar_catalyst_idempotency (
-                    idempotency_digest_sha256 TEXT PRIMARY KEY,
-                    status TEXT NOT NULL,
-                    receipt_json TEXT NOT NULL,
-                    updated_at_utc TEXT NOT NULL
+            if not existing_nonempty:
+                conn.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS edgar_catalyst_idempotency (
+                        idempotency_digest_sha256 TEXT PRIMARY KEY,
+                        status TEXT NOT NULL,
+                        receipt_json TEXT NOT NULL,
+                        updated_at_utc TEXT NOT NULL
+                    )
+                    """
                 )
-                """
+                conn.commit()
+            self._verify_schema(conn)
+
+    @staticmethod
+    def _verify_schema(conn: sqlite3.Connection) -> None:
+        table_row = conn.execute(
+            "SELECT type FROM sqlite_master WHERE name = 'edgar_catalyst_idempotency'"
+        ).fetchone()
+        if table_row is None or str(table_row[0]).lower() != "table":
+            raise RuntimeError(
+                "Invalid idempotency register SQLite schema: missing table "
+                "'edgar_catalyst_idempotency'"
             )
-            conn.commit()
+        cols = conn.execute("PRAGMA table_info(edgar_catalyst_idempotency)").fetchall()
+        if len(cols) != len(_IDEMPOTENCY_SCHEMA_COLUMNS):
+            raise RuntimeError(
+                "Invalid idempotency register SQLite schema: unexpected column count "
+                f"({len(cols)} != {len(_IDEMPOTENCY_SCHEMA_COLUMNS)})"
+            )
+        for col, (exp_name, exp_type, exp_pk) in zip(
+            cols, _IDEMPOTENCY_SCHEMA_COLUMNS, strict=True
+        ):
+            _, col_name, col_type, notnull, _, pk = col
+            if str(col_name) != exp_name or str(col_type).upper() != exp_type or int(pk) != exp_pk:
+                raise RuntimeError(
+                    "Invalid idempotency register SQLite schema on column "
+                    f"{col_name!r}: expected ({exp_name}, {exp_type}, pk={exp_pk})"
+                )
+            if exp_pk == 0 and int(notnull) != 1:
+                raise RuntimeError(
+                    f"Invalid idempotency register SQLite schema: {exp_name} must be NOT NULL"
+                )
 
     def get(self, digest_sha256: str) -> dict[str, Any] | None:
         with sqlite3.connect(self.db_path) as conn:
+            self._verify_schema(conn)
             row = conn.execute(
-                "SELECT status, receipt_json FROM edgar_catalyst_idempotency "
-                "WHERE idempotency_digest_sha256 = ?",
+                "SELECT idempotency_digest_sha256, status, receipt_json, updated_at_utc "
+                "FROM edgar_catalyst_idempotency WHERE idempotency_digest_sha256 = ?",
                 (digest_sha256,),
             ).fetchone()
         if row is None:
             return None
-        return {"status": str(row[0]), "receipt": json.loads(str(row[1]))}
+        try:
+            receipt = json.loads(str(row[2]))
+        except json.JSONDecodeError as exc:
+            raise RuntimeError(
+                f"Corrupt receipt_json in idempotency register for {row[0]!r}"
+            ) from exc
+        return {
+            "idempotency_digest_sha256": str(row[0]),
+            "status": str(row[1]),
+            "receipt": receipt,
+            "updated_at_utc": str(row[3]),
+        }
 
     def find_legacy(
         self, digest: SecFilingDigest, config: WorkflowRunConfig
     ) -> dict[str, Any] | None:
         """Reuse terminal v1 calls (COMPLETED/METER_FAILED); abandoned RESERVED never locks v2."""
         previous = self.get(_legacy_invocation_digest(digest, config))
-        if previous is not None and previous["status"] in {"COMPLETED", "METER_FAILED"}:
-            return previous
+        if previous is not None:
+            if previous["status"] in {"COMPLETED", "METER_FAILED"}:
+                return previous
+            if previous["status"] != "RESERVED":
+                raise RuntimeError(
+                    f"Corrupt legacy idempotency register status {previous['status']!r}"
+                )
         # Old scheduled keys included a random suffix. Some receipts kept only the brief.
         with sqlite3.connect(self.db_path) as conn:
+            self._verify_schema(conn)
             rows = conn.execute(
-                "SELECT status, receipt_json FROM edgar_catalyst_idempotency "
+                "SELECT idempotency_digest_sha256, status, receipt_json, updated_at_utc "
+                "FROM edgar_catalyst_idempotency "
                 "WHERE status IN ('COMPLETED', 'METER_FAILED') "
                 "AND json_extract(receipt_json, '$.run_id') IS NULL "
                 "ORDER BY updated_at_utc DESC"
             )
-            for status, raw in rows:
-                receipt = json.loads(raw)
+            for row_digest, status, raw, updated_at_utc in rows:
+                try:
+                    receipt = json.loads(str(raw))
+                except json.JSONDecodeError as exc:
+                    raise RuntimeError(
+                        f"Corrupt receipt_json in idempotency register for {row_digest!r}"
+                    ) from exc
+                if not isinstance(receipt, Mapping):
+                    raise RuntimeError(
+                        f"Malformed receipt_json object in idempotency register for {row_digest!r}"
+                    )
                 brief = receipt.get("brief")
                 old_id = receipt.get("filing_id")
                 if old_id is None and isinstance(brief, Mapping):
@@ -281,7 +589,12 @@ class IdempotencyRegister:
                 except ValueError:
                     continue
                 if stable_id == digest.filing_id:
-                    return {"status": status, "receipt": receipt}
+                    return {
+                        "idempotency_digest_sha256": str(row_digest),
+                        "status": str(status),
+                        "receipt": receipt,
+                        "updated_at_utc": str(updated_at_utc),
+                    }
         return None
 
     def reserve(
@@ -290,17 +603,19 @@ class IdempotencyRegister:
         metadata: Mapping[str, Any],
         *,
         before_commit: Callable[[], None] | None = None,
+        now: datetime | None = None,
     ) -> bool:
         """Only the winning insert can reserve funds. A refusal rolls back this insert."""
-        now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        stamp = _format_utc_timestamp(now if now is not None else _utc_now())
         with sqlite3.connect(self.db_path) as conn:
+            self._verify_schema(conn)
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO edgar_catalyst_idempotency
                 (idempotency_digest_sha256, status, receipt_json, updated_at_utc)
                 VALUES (?, 'RESERVED', ?, ?)
                 """,
-                (digest_sha256, canonical_serialize(dict(metadata)), now),
+                (digest_sha256, canonical_serialize(dict(metadata)), stamp),
             )
             if cur.rowcount != 1:
                 return False
@@ -308,17 +623,24 @@ class IdempotencyRegister:
                 before_commit()
             return True
 
-    def mark_completed(self, digest_sha256: str, receipt: Mapping[str, Any]) -> None:
-        now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    def mark_completed(
+        self,
+        digest_sha256: str,
+        receipt: Mapping[str, Any],
+        *,
+        now: datetime | None = None,
+    ) -> None:
+        stamp = _format_utc_timestamp(now if now is not None else _utc_now())
         terminal = "METER_FAILED" if receipt["status"] == "METER_FAILED" else "COMPLETED"
         with sqlite3.connect(self.db_path) as conn:
+            self._verify_schema(conn)
             conn.execute(
                 """
                 UPDATE edgar_catalyst_idempotency
                 SET status = ?, receipt_json = ?, updated_at_utc = ?
                 WHERE idempotency_digest_sha256 = ?
                 """,
-                (terminal, canonical_serialize(dict(receipt)), now, digest_sha256),
+                (terminal, canonical_serialize(dict(receipt)), stamp, digest_sha256),
             )
             conn.commit()
 
@@ -348,6 +670,7 @@ class WorkflowRunConfig:
     transport: str | None = None
     omniroute_base_url: str | None = None
     run_id: str | None = None
+    dedup_max_age_seconds: int = DEFAULT_DEDUP_RECEIPT_MAX_AGE_SECONDS
 
 
 def resolve_edgar_catalyst_model(
@@ -424,6 +747,8 @@ def compute_google_request_bound_bytes(*, system_prompt: str, user_prompt: str) 
 def _preflight_validate(
     digest: SecFilingDigest,
     config: WorkflowRunConfig,
+    *,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Fail-closed PIT/holdout, daily budget, and pool floor preflight check.
 
@@ -486,6 +811,7 @@ def _preflight_validate(
                     model=config.model,
                     input_bound_bytes=est_input_tokens,
                     max_output_tokens=config.max_output_tokens,
+                    as_of=now,
                 )
             ),
         }
@@ -500,6 +826,7 @@ def _preflight_validate(
         is_batch=False,
         daily_budget_usd=resolved_budget,
         prior_daily_spend_usd=config.prior_daily_spend_usd,
+        as_of=now,
     )
     # Resolved before any spend. The configured number is an explicit cap: a metered balance
     # from the environment can tighten it and never loosens it.
@@ -582,6 +909,7 @@ def _funded_run_gate(
         is_batch=False,
         daily_budget_usd=config.daily_budget_usd,
         prior_daily_spend_usd=prior_today,
+        as_of=now,
     )
     month_total = state.month_total_usd(now)
     if month_total + worst_case > monthly_cap_usd:
@@ -1200,6 +1528,7 @@ def _reserve_filing(ctx: _WorkflowRuntimeContext) -> None:
             "model": ctx.config.model,
         },
         before_commit=reserve_google_budget if funded_google else None,
+        now=(ctx.clock or _utc_now)(),
     ):
         raise RuntimeError(f"Concurrent idempotency collision for {ctx.idem_digest}")
 
@@ -1265,6 +1594,7 @@ def _assess_google_response(
     config: WorkflowRunConfig,
     guard: SingleRequestGuard,
     reserved_usd: Decimal,
+    as_of: datetime | None = None,
 ) -> tuple[Decimal, UsageSource, list[str], dict[str, Any] | None, dict[str, Any]]:
     """Decide what a funded Gemini call settles at, and what stops the job after it.
 
@@ -1294,6 +1624,7 @@ def _assess_google_response(
         model=config.model,
         is_batch=False,
         cache_ttl=GOOGLE_IMPLICIT_CACHE,
+        as_of=as_of,
     )
     cost = telemetry.estimated_total_cost_usd
     facts["usage_known"] = bool(telemetry.usage_measured and cost is not None)
@@ -1392,7 +1723,11 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
             if not isinstance(brief, CatalystTriageBrief):
                 brief = CatalystTriageBrief.model_validate(brief)
             settle_usd, settle_source, stop_flags, usage_dict, facts = _assess_google_response(
-                result, config=ctx.config, guard=guard, reserved_usd=reservation.amount_usd
+                result,
+                config=ctx.config,
+                guard=guard,
+                reserved_usd=reservation.amount_usd,
+                as_of=clock(),
             )
         except Exception as exc:
             stop_reason, http_status = classify_paid_call_failure(exc)
@@ -1429,6 +1764,7 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         if ctx.config.provider == "google"
         else "24h"
     )
+    emit_now = (ctx.clock or _utc_now)()
     telemetry = compute_prompt_cache_telemetry(
         sub["usage"],
         provider=ctx.config.provider,
@@ -1438,6 +1774,7 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         is_warmup=ctx.config.is_single_shot_cold_cache,
         daily_budget_usd=ctx.config.daily_budget_usd,
         prior_daily_spend_usd=ctx.config.prior_daily_spend_usd,
+        as_of=emit_now,
     )
     pool_balance = dict(ctx.preflight.get("pool_balance") or {})
     request_count = sub.get("request_count")
@@ -1527,7 +1864,7 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         receipt["pool_ledger_preflight"] = ctx.preflight.get("pool_ledger_preflight")
         receipt["google_response"] = sub.get("google_response")
         receipt["projected_worst_case_usd"] = ctx.preflight.get("projected_worst_case_usd")
-    ctx.register.mark_completed(ctx.idem_digest, receipt)
+    ctx.register.mark_completed(ctx.idem_digest, receipt, now=emit_now)
     if ctx.config.out_receipt_path is not None:
         _write_atomic_readonly_json(ctx.config.out_receipt_path, receipt)
     return receipt
@@ -1581,7 +1918,9 @@ def run_edgar_catalyst_workflow(
     digest = replace(digest, filing_id=_stable_filing_id(digest.filing_id))
     if config.run_id is None:
         config = replace(config, run_id=uuid.uuid4().hex)
-    preflight = _preflight_validate(digest, config)
+    now_fn = clock or _utc_now
+    run_now = now_fn()
+    preflight = _preflight_validate(digest, config, now=run_now)
     idem_digest = str(preflight["idempotency_digest_sha256"])
     funded = model_override is None
 
@@ -1600,36 +1939,24 @@ def run_edgar_catalyst_workflow(
     register = IdempotencyRegister(state_root / "idempotency_register.sqlite")
 
     try:
-        existing = register.get(idem_digest) or register.find_legacy(digest, config)
+        existing = register.get(idem_digest)
+        matched_via: Literal["direct", "legacy"] = "direct"
+        if existing is None:
+            existing = register.find_legacy(digest, config)
+            matched_via = "legacy"
         if existing is not None:
-            if existing["status"] in {"COMPLETED", "METER_FAILED"}:
-                # Only the original call owns its usage, ledger settlement and trace.
-                original = existing["receipt"]
-                return {
-                    "schema_version": original.get("schema_version"),
-                    "status": original["status"],
-                    "deduplicated": True,
-                    "original_run_id": original.get("run_id"),
-                    "run_id": config.run_id,
-                    "filing_id": digest.filing_id,
-                    "idempotency_digest_sha256": idem_digest,
-                    "dbos_workflow_id": original.get("dbos_workflow_id"),
-                    "advisory_only": original.get("advisory_only"),
-                    "order_eligible": original.get("order_eligible"),
-                    "brief": original.get("brief"),
-                    "stop_flags": original.get("stop_flags", []),
-                    "request_count": 0,
-                    "dedup_cost_usd": "0",
-                    "original_receipt": original,
-                }
-            raise RuntimeError(
-                f"Idempotency reservation already active for {idem_digest}; "
-                "reconcile provider history before retrying (zero double-submit policy)"
+            return _authenticate_existing_record(
+                existing,
+                digest=digest,
+                config=config,
+                expected_idem_digest=idem_digest,
+                matched_via=matched_via,
+                now=run_now,
             )
 
         if funded:
-            # After the two exits above, which make no call, and before DBOS opens.
-            config = _funded_run_gate(config, preflight, api_key=api_key, now=(clock or _utc_now)())
+            # After the exit above, which makes no call, and before DBOS opens.
+            config = _funded_run_gate(config, preflight, api_key=api_key, now=now_fn())
 
         run_token = uuid.uuid4().hex
         _ACTIVE_WORKFLOW_CONTEXTS[run_token] = _WorkflowRuntimeContext(
@@ -1684,12 +2011,14 @@ def run_edgar_catalyst_workflow(
 __all__ = [
     "AdvisoryDirective",
     "CatalystTriageBrief",
+    "DEFAULT_DEDUP_RECEIPT_MAX_AGE_SECONDS",
     "DEFAULT_EXPERIMENT_NAME",
     "DEFAULT_GOOGLE_MODEL_ID",
     "DEFAULT_MLFLOW_URI",
     "DEFAULT_MODEL_ID",
     "DEFAULT_OTEL_METRICS_URL",
     "DEFAULT_OTEL_TRACES_URL",
+    "DEDUP_RECEIPT_MAX_FUTURE_SKEW_SECONDS",
     "DailyBudgetExceededError",
     "EDGAR_CATALYST_MODEL_ENV",
     "FRAMEWORK_LABEL",
@@ -1716,4 +2045,6 @@ __all__ = [
     "resolve_edgar_catalyst_model",
     "resolve_live_mlflow_tracking_uri",
     "run_edgar_catalyst_workflow",
+    "validate_authenticated_brief",
+    "validate_edgar_reused_receipt_freshness",
 ]

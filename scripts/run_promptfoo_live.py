@@ -85,6 +85,7 @@ from evals.decimal_meter import (  # noqa: E402
     compute_prefix_digest_sha256,
     compute_prompt_cache_telemetry,
     flush_mlflow_trace_logging,
+    google_cache_write_multiplier,
     is_single_shot_cache_exempt,
     project_google_worst_case_usd,
     resolve_banked_api_pool_balance,
@@ -445,6 +446,7 @@ def parse_promptfoo_output(
     daily_budget_usd: Decimal,
     prior_daily_spend_usd: Decimal = Decimal("0"),
     expected_cases: int | None = None,
+    as_of: datetime | None = None,
 ) -> dict[str, Any]:
     """Extract pass/fail counts and exact Decimal 5-category cost from Promptfoo JSON output."""
     summary, _ = _parse_promptfoo_output_with_cases(
@@ -454,6 +456,7 @@ def parse_promptfoo_output(
         daily_budget_usd=daily_budget_usd,
         prior_daily_spend_usd=prior_daily_spend_usd,
         expected_cases=expected_cases,
+        as_of=as_of,
     )
     return summary
 
@@ -466,6 +469,7 @@ def _parse_promptfoo_output_with_cases(
     daily_budget_usd: Decimal,
     prior_daily_spend_usd: Decimal = Decimal("0"),
     expected_cases: int | None = None,
+    as_of: datetime | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any] | None]]:
     """Return the suite summary and, per result row, its usage map (None when unmeasured)."""
     _validate_required_daily_budget_usd(daily_budget_usd)
@@ -599,6 +603,7 @@ def _parse_promptfoo_output_with_cases(
         cache_ttl=ttl,
         daily_budget_usd=daily_budget_usd,
         prior_daily_spend_usd=prior_daily_spend_usd,
+        as_of=as_of,
     )
     if total_cases and not missing_usage_rows and not malformed:
         input_cost = output_cost = full_cost = Decimal("0")
@@ -612,6 +617,7 @@ def _parse_promptfoo_output_with_cases(
                 cache_ttl=ttl,
                 daily_budget_usd=daily_budget_usd,
                 prior_daily_spend_usd=cumulative,
+                as_of=as_of,
             )
             if (
                 telemetry.estimated_input_cost_usd is None
@@ -630,6 +636,9 @@ def _parse_promptfoo_output_with_cases(
         ratio = Decimal(cache_read_tokens) / total_input if total_input else Decimal("0")
         effective = input_cost / full_cost if full_cost else Decimal("0")
         astra = provider == "openai" and _normalize_model_id(model) == OPENAI_ASTRA_MODEL
+        google_paid_writes = provider == "google" and google_cache_write_multiplier(
+            model, as_of=as_of
+        ) > Decimal("1")
         known_writes = provider == "anthropic" or (
             astra
             and all(
@@ -639,7 +648,9 @@ def _parse_promptfoo_output_with_cases(
         )
         telemetry = replace(
             telemetry,
-            uncached_input_tokens=input_tokens if not astra or known_writes else None,
+            uncached_input_tokens=(
+                input_tokens if (not astra and not google_paid_writes) or known_writes else None
+            ),
             output_tokens=output_tokens,
             cache_read_input_tokens=cache_read_tokens,
             total_input_tokens=total_input,
@@ -1007,7 +1018,9 @@ def _require_exact_keys(cfg: Path, what: str, value: Any, allowed: frozenset[str
         raise _contract_error(cfg, f"{what} has keys outside the paid contract: {extra}")
 
 
-def load_paid_google_suite(cfg: Path, *, model: str) -> PaidGoogleSuite:
+def load_paid_google_suite(
+    cfg: Path, *, model: str, as_of: datetime | None = None
+) -> PaidGoogleSuite:
     """Validate a funded Google config strictly and price every case at its worst.
 
     Only what is listed is allowed. One provider, `google:<model>`, with `maxRetries: 0`, an
@@ -1105,7 +1118,10 @@ def load_paid_google_suite(cfg: Path, *, model: str) -> PaidGoogleSuite:
         bounds.append(bound)
         worst.append(
             project_google_worst_case_usd(
-                model=model, input_bound_bytes=bound, max_output_tokens=max_output_tokens
+                model=model,
+                input_bound_bytes=bound,
+                max_output_tokens=max_output_tokens,
+                as_of=as_of,
             )
         )
     return PaidGoogleSuite(
@@ -1184,6 +1200,7 @@ def _run_one_paid_google_case(
     env: Mapping[str, str],
     promptfoo_bin: str,
     case_timeout_seconds: float,
+    as_of: datetime | None = None,
 ) -> _PaidCaseOutcome:
     """Run one case in its own promptfoo process and decide what its reserve settles at.
 
@@ -1325,6 +1342,7 @@ def _run_one_paid_google_case(
         model=suite.model,
         is_batch=False,
         cache_ttl=GOOGLE_IMPLICIT_CACHE,
+        as_of=as_of,
     ).estimated_total_cost_usd
     if cost is None:
         return _PaidCaseOutcome(
@@ -1380,7 +1398,9 @@ def _run_google_paid_suite(
     """The funded Google suite: refuse early, then reserve, run and settle one case at a time."""
     if not dry_run:
         _require_google_http_status()
-    suite = load_paid_google_suite(cfg, model=model)
+    now = clock or _utc_now
+    started_preflight = now()
+    suite = load_paid_google_suite(cfg, model=model, as_of=started_preflight)
     num_cases = len(suite.cases)
     suite_worst_case = suite.suite_worst_case_usd
     if suite_worst_case > resolved_budget:
@@ -1431,12 +1451,11 @@ def _run_google_paid_suite(
             ),
         }
 
-    now = clock or _utc_now
     api_key = resolve_google_api_key()
     monthly_cap_usd = resolve_pool_monthly_cap_usd()
     ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap_usd)
     state = ledger.read()
-    started = now()
+    started = started_preflight
     totals = state.job_day_totals_usd(started)
     prior_today = totals.get(POOL_LEDGER_JOB, Decimal("0"))
     if prior_today + suite_worst_case > resolved_budget:
@@ -1496,6 +1515,7 @@ def _run_google_paid_suite(
                 env=env,
                 promptfoo_bin=resolved_bin,
                 case_timeout_seconds=case_timeout_seconds,
+                as_of=now(),
             )
         finally:
             # Written before anything later can raise. If the case runner itself raised, the
@@ -1553,6 +1573,7 @@ def _run_google_paid_suite(
         daily_budget_usd=resolved_budget,
         prior_daily_spend_usd=prior_today,
         expected_cases=num_cases,
+        as_of=started,
     )
     request_count = len(case_records)
     run_context: dict[str, Any] = {

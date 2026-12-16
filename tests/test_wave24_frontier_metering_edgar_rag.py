@@ -200,7 +200,7 @@ def test_promptfoo_astra_writes_remain_in_billed_input() -> None:
 )
 def test_bounded_google_generation(model: str, cost: str) -> None:
     assert dm.project_google_worst_case_usd(
-        model=model, input_bound_bytes=1000, max_output_tokens=100
+        model=model, input_bound_bytes=1000, max_output_tokens=100, as_of=NOW
     ) == Decimal(cost)
     with pytest.raises(ValueError, match="output limit"):
         dm.resolve_google_output_bound_tokens(model, 65_537)
@@ -393,20 +393,43 @@ def test_legacy_scan_skips_malformed_ids_and_reuses_completed_brief(tmp_path: Pa
         daily_budget_usd=Decimal("1"), provider="google", model="gemini-4-neon", state_dir=tmp_path
     )
     register = wf.IdempotencyRegister(tmp_path / "idempotency_register.sqlite")
+    legacy_key = "a" * 64
     receipt = {
         "status": "OK",
-        "brief": {"accession": "acc-001-run-a12345678900"},
+        "idempotency_digest_sha256": legacy_key,
+        "brief": {
+            "cik": "0000002488",
+            "accession": "acc-001-run-a12345678900",
+            "filed_at_utc": "2026-09-24T14:00:00+00:00",
+            "dilution_risk_pct": "0",
+            "going_concern": False,
+            "triage_verdict": "CLEAR_PASS",
+            "advisory": {
+                "advisory_only": True,
+                "action": "none",
+                "size_multiplier": "1",
+                "order_eligible": False,
+                "alert_eligible": False,
+                "broker_eligible": False,
+                "live_risk_mutation_allowed": False,
+                "l8_integration_enabled": False,
+            },
+            "rationale": "Clean pre-wall 8-K with no dilution.",
+            "allow_postwall_live": False,
+        },
         "advisory_only": True,
         "order_eligible": False,
         "telemetry": {"estimated_total_cost_usd": "0.1"},
     }
-    assert register.reserve("legacy", {})
-    register.mark_completed("legacy", receipt)
+    assert register.reserve(legacy_key, {})
+    register.mark_completed(legacy_key, receipt)
     for i, old_id in enumerate((None, "  ", 123, "-run-123456789abc")):
         assert register.reserve(str(i), {})
         register.mark_completed(str(i), {"status": "OK", "filing_id": old_id, "brief": None})
     replay = wf.run_edgar_catalyst_workflow(digest, config)
     assert replay["original_receipt"] == receipt
+    assert replay["filing_id"] == "acc-001-run-a12345678900"
+    assert replay["idempotency_digest_sha256"] == legacy_key
     assert replay["deduplicated"] is True and replay["dedup_cost_usd"] == "0"
     assert "telemetry" not in replay
 
@@ -525,11 +548,33 @@ def test_edgar_timer_two_run_ids_reuses_real_sqlite_register_offline(
                 "dbos_workflow_id": idem,
                 "advisory_only": True,
                 "order_eligible": False,
+                "brief": {
+                    "cik": "0001045810",
+                    "accession": digest.filing_id,
+                    "filed_at_utc": "2026-09-24T14:00:00+00:00",
+                    "dilution_risk_pct": "0",
+                    "going_concern": False,
+                    "triage_verdict": "CLEAR_PASS",
+                    "advisory": {
+                        "advisory_only": True,
+                        "action": "none",
+                        "size_multiplier": "1",
+                        "order_eligible": False,
+                        "alert_eligible": False,
+                        "broker_eligible": False,
+                        "live_risk_mutation_allowed": False,
+                        "l8_integration_enabled": False,
+                    },
+                    "rationale": "Clean pre-wall 8-K with zero dilution.",
+                    "allow_postwall_live": False,
+                },
                 "request_count": 1,
                 "telemetry": {"estimated_total_cost_usd": "0.000645"},
             }
-            assert reg.reserve(idem, {"filing_id": digest.filing_id, "run_id": cfg.run_id})
-            reg.mark_completed(idem, first_receipt)
+            assert reg.reserve(
+                idem, {"filing_id": digest.filing_id, "run_id": cfg.run_id}, now=pool.now
+            )
+            reg.mark_completed(idem, first_receipt, now=pool.now)
             first_call_state["receipt"] = first_receipt
             return first_receipt
         # Second timer invocation runs the REAL run_edgar_catalyst_workflow dedup path offline!

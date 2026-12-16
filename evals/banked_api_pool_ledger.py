@@ -179,17 +179,21 @@ def resolve_pool_daily_cap_usd(
     *,
     monthly_cap_usd: Decimal | None = None,
 ) -> Decimal:
-    """Clamp the shared daily allowance to the pool month after validating both caps."""
+    """Clamp the shared UTC-day cap at min($20.00, monthly_cap, any stricter override)."""
     source = os.environ if env is None else env
+    monthly = resolve_pool_monthly_cap_usd(env=env, override=monthly_cap_usd)
+    caps: list[Decimal] = [BANKED_API_POOL_DAILY_CAP_USD, monthly]
+    if POOL_DAILY_CAP_ENV in source:
+        env_cap = _parse_amount(source[POOL_DAILY_CAP_ENV], what=POOL_DAILY_CAP_ENV)
+        if env_cap <= 0:
+            raise PoolLedgerError(f"{POOL_DAILY_CAP_ENV} must be a finite positive Decimal")
+        caps.append(env_cap)
     if override is not None:
-        cap = _require_amount(override, what="pool_daily_cap_usd")
-    elif POOL_DAILY_CAP_ENV in source:
-        cap = _parse_amount(source[POOL_DAILY_CAP_ENV], what=POOL_DAILY_CAP_ENV)
-    else:
-        cap = BANKED_API_POOL_DAILY_CAP_USD
-    if cap <= 0:
-        raise PoolLedgerError("pool_daily_cap_usd must be a finite positive Decimal")
-    return min(cap, resolve_pool_monthly_cap_usd(env=env, override=monthly_cap_usd))
+        override_cap = _require_amount(override, what="pool_daily_cap_usd")
+        if override_cap <= 0:
+            raise PoolLedgerError("pool_daily_cap_usd must be a finite positive Decimal")
+        caps.append(override_cap)
+    return min(caps)
 
 
 def compute_pool_rotation_telemetry(
@@ -496,6 +500,21 @@ class PoolLedger:
     monthly_cap_usd: Decimal | None = None
     pool_daily_cap_usd: Decimal | None = None
 
+    def __post_init__(self) -> None:
+        if self.monthly_cap_usd is not None:
+            resolve_pool_monthly_cap_usd(override=self.monthly_cap_usd)
+        if self.pool_daily_cap_usd is not None:
+            clamped = resolve_pool_daily_cap_usd(
+                env={},
+                override=self.pool_daily_cap_usd,
+                monthly_cap_usd=(
+                    self.monthly_cap_usd
+                    if self.monthly_cap_usd is not None
+                    else BANKED_API_POOL_DAILY_CAP_USD
+                ),
+            )
+            object.__setattr__(self, "pool_daily_cap_usd", clamped)
+
     @classmethod
     def from_env(
         cls,
@@ -529,13 +548,14 @@ class PoolLedger:
         monthly_cap_usd: Decimal | None = None,
     ) -> None:
         """Preflight a suite or call. The locked reserve repeats this with fresh totals."""
+        checked_amount = _require_amount(amount, what="amount")
         month = self.monthly_cap_usd if monthly_cap_usd is None else monthly_cap_usd
         cap = resolve_pool_daily_cap_usd(override=self.pool_daily_cap_usd, monthly_cap_usd=month)
         if pool_daily_cap_usd is not None:
             cap = min(
                 cap, resolve_pool_daily_cap_usd(override=pool_daily_cap_usd, monthly_cap_usd=month)
             )
-        projected = sum(totals.values(), Decimal("0")) + amount
+        projected = sum(totals.values(), Decimal("0")) + checked_amount
         if projected > cap:
             raise PoolLedgerCapExceededError(
                 f"pool {self.pool}: jobs would reach USD {projected} today, "

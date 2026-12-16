@@ -403,10 +403,10 @@ def test_a_rendered_prompt_above_its_priced_bound_stops_the_suite(
     pool, fake = funded_google_pool, fake_promptfoo
     real_load = pf.load_paid_google_suite
 
-    def shrunk(cfg: Path, *, model: str) -> Any:
+    def shrunk(cfg: Path, *, model: str, as_of: Any = None) -> Any:
         from dataclasses import replace
 
-        suite = real_load(cfg, model=model)
+        suite = real_load(cfg, model=model, as_of=as_of)
         return replace(suite, case_input_bound_bytes=tuple(10 for _ in suite.cases))
 
     monkeypatch.setattr(pf, "load_paid_google_suite", shrunk)

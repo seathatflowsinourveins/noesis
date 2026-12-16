@@ -916,7 +916,31 @@ def test_edgar_schedule_marks_reuse_without_republishing_a_charge(
     old = {
         "status": "OK",
         "deduplicated": True,
+        "advisory_only": True,
+        "order_eligible": False,
+        "filing_id": "acc-20260924-scheduled-ref-001",
         "idempotency_digest_sha256": "a" * 64,
+        "original_updated_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "brief": {
+            "cik": "0001045810",
+            "accession": "acc-20260924-scheduled-ref-001",
+            "filed_at_utc": "2026-09-24T14:00:00+00:00",
+            "dilution_risk_pct": "0",
+            "going_concern": False,
+            "triage_verdict": "CLEAR_PASS",
+            "advisory": {
+                "advisory_only": True,
+                "action": "none",
+                "size_multiplier": "1",
+                "order_eligible": False,
+                "alert_eligible": False,
+                "broker_eligible": False,
+                "live_risk_mutation_allowed": False,
+                "l8_integration_enabled": False,
+            },
+            "rationale": "Clean pre-wall 8-K with zero equity dilution.",
+            "allow_postwall_live": False,
+        },
         "pool_ledger": {"settled_usd": "0.000645"},
         "provider_response_id": "prior",
     }
@@ -1269,7 +1293,7 @@ def test_edgar_unit_inline_code_exits_non_zero_on_a_stopped_or_invalid_run(
         {**ok, "order_eligible": True},
     ):
         monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", lambda *_a, _r=broken, **_k: _r)
-        with pytest.raises(AssertionError):
+        with pytest.raises(SystemExit):
             exec(code, {})  # noqa: S102
     receipt = (
         funded_google_pool.data_root
@@ -1342,8 +1366,14 @@ def test_frontier_google_models_pricing_thinking_bounds_and_metering(tmp_path: P
         "output_tokens": 500,
         "input_tokens_details": {"cached_tokens": 1000},
     }
+    pre_cutoff = datetime(2026, 12, 15, 0, 0, tzinfo=UTC)
     neon_tel = dm.compute_prompt_cache_telemetry(
-        usage, provider="google", model="gemini-4-neon", is_batch=False, cache_ttl="implicit"
+        usage,
+        provider="google",
+        model="gemini-4-neon",
+        is_batch=False,
+        cache_ttl="implicit",
+        as_of=pre_cutoff,
     )
     assert (
         neon_tel.estimated_total_cost_usd
@@ -1355,7 +1385,12 @@ def test_frontier_google_models_pricing_thinking_bounds_and_metering(tmp_path: P
         / MILLION
     )
     neon_batch = dm.compute_prompt_cache_telemetry(
-        usage, provider="google", model="gemini-4-neon", is_batch=True, cache_ttl="implicit"
+        usage,
+        provider="google",
+        model="gemini-4-neon",
+        is_batch=True,
+        cache_ttl="implicit",
+        as_of=pre_cutoff,
     )
     assert (
         neon_batch.estimated_total_cost_usd
