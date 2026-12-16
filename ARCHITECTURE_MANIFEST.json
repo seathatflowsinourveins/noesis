@@ -1658,6 +1658,7 @@
     "tests/test_item1030_paper_sizing.py",
     "tests/test_item1131_external_adoption.py",
     "tests/test_item1143_publication.py",
+    "tests/test_item1184_scan_generation.py",
     "tests/test_item291_account_buckets_and_reviewer_pick.py",
     "tests/test_item425_option_a_observability_and_clean_install.py",
     "tests/test_item501_observer_bounded_timeout.py",

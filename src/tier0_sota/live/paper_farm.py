@@ -1362,6 +1362,9 @@ def ensure_wire_table(conn: duckdb.DuckDBPyConnection) -> None:
         "limit_price DOUBLE, stop_price DOUBLE, session VARCHAR, "
         "status VARCHAR, pnl_usd DOUBLE)"
     )
+    conn.execute(
+        "ALTER TABLE paper_wire_orders ADD COLUMN IF NOT EXISTS pyramid_scan_generation VARCHAR"
+    )
 
 
 def ensure_tca_table(conn: duckdb.DuckDBPyConnection) -> None:
@@ -8028,23 +8031,20 @@ class AlpacaPaperLane:
         row: tuple[Any, ...],
         *,
         conn: duckdb.DuckDBPyConnection | None = None,
+        pyramid_scan_generation: str | None = None,
     ) -> None:
+        insert = "INSERT INTO paper_wire_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        values = (*row, pyramid_scan_generation)
         active_conn = conn if conn is not None else self._batch_conn
         if active_conn is not None:
             if active_conn is not self._batch_conn:
                 ensure_wire_table(active_conn)
-            active_conn.execute(
-                "INSERT INTO paper_wire_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                row,
-            )
+            active_conn.execute(insert, values)
             return
         self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
         with open_bounded_duckdb(self.duckdb_path) as owned_conn:
             ensure_wire_table(owned_conn)
-            owned_conn.execute(
-                "INSERT INTO paper_wire_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                row,
-            )
+            owned_conn.execute(insert, values)
 
     def submit_guarded_entry(
         self,
@@ -8072,6 +8072,7 @@ class AlpacaPaperLane:
         lineage_depth: int = 0,
         macro_regime: int | None = None,
         reverse_decision: Mapping[str, Any] | None = None,
+        reverse_scan_decision: Mapping[str, Any] | None = None,
         handoff_pending: bool = False,
         entry_plan: PaperLaneEntryPlan | None = None,
         entry_limit_override: Decimal | None = None,
@@ -8571,10 +8572,15 @@ class AlpacaPaperLane:
             json.dumps(
                 {
                     "reconcile_reverse_decision": reverse_decision,
+                    **(
+                        {"reverse_scan_decision": reverse_scan_decision}
+                        if reverse_scan_decision
+                        else {}
+                    ),
                     **({"pending_entry_cid": client_order_id} if handoff_pending else {}),
                 }
             )
-            if reverse_decision is not None or handoff_pending
+            if reverse_decision is not None or reverse_scan_decision is not None or handoff_pending
             else None,
             taken_under_override,
             eff_auto_buy_mode,
@@ -10197,6 +10203,7 @@ class IbkrPaperAdapter:
         ssr_active: bool = False,
         best_bid: Decimal | None = None,
         ssr_uptick_exempt: bool = False,
+        reverse_scan_decision: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Submit a guarded paper order natively through the NautilusTrader IBKR submitter."""
         if not self.paper_only or self.live_execution_enabled:
@@ -10311,6 +10318,7 @@ class IbkrPaperAdapter:
             now_utc=ref_now,
             trailing_schedule=sched,
             limit_collar_bps=float(prof.limit_collar_bps),
+            reverse_scan_decision=reverse_scan_decision,
         )
         self._sync_submitter_counters()
         if res.get("admitted") is True:

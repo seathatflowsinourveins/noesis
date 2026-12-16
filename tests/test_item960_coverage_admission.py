@@ -104,6 +104,9 @@ def test_uncapped_owner_reverse(tmp_path: Path, case: str) -> None:
     lane.start_equity = Decimal("100000")
     lane.equity_verified_at = sim.now.timestamp()
     (tmp_path / tiers._TCA_MANIFEST).write_text(json.dumps(tiers._MEASURED_TCA_RECEIPT))
+    (tmp_path / tiers._SCAN_MANIFEST).write_text(
+        json.dumps(tiers._scan_with_one_mover("RTH", "SHORT", now_utc=sim.now)[0])
+    )
     doc = _flat(sim.now)
     if case == "partial":
         doc["complete"] = False
@@ -150,7 +153,6 @@ def test_uncapped_owner_reverse(tmp_path: Path, case: str) -> None:
     )
     decision = {"admitted": True, "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID"}
     with (
-        mock.patch.object(exe, "_lookup_mover_context", return_value=({"symbol": "NVDA"}, {}, [])),
         mock.patch.object(exe, "evaluate_mtf_decisive_entry", return_value=decision),
     ):
         result = exe.admit_pending_reverse_on_tick(
