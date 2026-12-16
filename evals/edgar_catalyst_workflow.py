@@ -256,15 +256,16 @@ class IdempotencyRegister:
     def find_legacy(
         self, digest: SecFilingDigest, config: WorkflowRunConfig
     ) -> dict[str, Any] | None:
-        """Reuse only completed v1 calls. An abandoned v1 key cannot lock a v2 filing."""
+        """Reuse terminal v1 calls (COMPLETED/METER_FAILED); abandoned RESERVED never locks v2."""
         previous = self.get(_legacy_invocation_digest(digest, config))
-        if previous is not None and previous["status"] == "COMPLETED":
+        if previous is not None and previous["status"] in {"COMPLETED", "METER_FAILED"}:
             return previous
         # Old scheduled keys included a random suffix. Some receipts kept only the brief.
         with sqlite3.connect(self.db_path) as conn:
             rows = conn.execute(
                 "SELECT status, receipt_json FROM edgar_catalyst_idempotency "
-                "WHERE status = 'COMPLETED' AND json_extract(receipt_json, '$.run_id') IS NULL "
+                "WHERE status IN ('COMPLETED', 'METER_FAILED') "
+                "AND json_extract(receipt_json, '$.run_id') IS NULL "
                 "ORDER BY updated_at_utc DESC"
             )
             for status, raw in rows:

@@ -4837,7 +4837,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_wave24_net_pf_mlflow_mapie_aci.py"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-16T00:22:37.052110+00:00",
+        "measured_at": "2026-12-16T00:44:37.016547+00:00",
         "base_pair_count": 9801,
         "base_pairs_sha256": "a0a620fb9ade5ae7023736a4c37781376c105407085e834549e65485841ee314",
         "unchanged_pair_count": 9800,
@@ -4935,6 +4935,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             (
                 "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_edgar_timer_two_run_ids_reuses_real_sqlite_register_offline"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
                 "test_embedding_is_input_only_and_cannot_be_admitted_to_generation"
             ),
             (
@@ -4985,6 +4989,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_wave24_frontier_metering_edgar_rag.py::"
                 "test_google_unified_context_reserves_space_for_output[gemini-4-hydrogen]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_legacy_meter_failed_rows_replay_offline_without_new_reservation_or_call"
             ),
             (
                 "tests/test_wave24_frontier_metering_edgar_rag.py::"
@@ -5213,12 +5221,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
         ],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "6b5f00f3f0f08ebd05bf2702aefa18034ce752a6a7b3ac037d43ae91d080c46f",
-        "delta_pairs_sha256": "53fc0fef3afede2648fd2ef14d75cf1cd4f673d41af30fc35fa7a20ba49d7aea",
+        "junit_xml_sha256": "9851fb95ad5ab130d7335e3948b9e77727f39b5308fdf73b45f5dd4a1ef2e062",
+        "delta_pairs_sha256": "51f9e8825868dbb8dff2ab45ad70c19e8f0eade75b3744bc2c06fa600923dc6b",
     },
-    "pair_count": 9899,
-    "pairs_sha256": "8e7b63bfae7b73c8d953d0d85829b0c97427463e87cfa2ff451b79bc72ba48b0",
-    "provenance_sha256": "17758cd28f0d9fbcaae2b601022a47f42b26731fd75b739487d5cd08fc75ef20",
+    "pair_count": 9901,
+    "pairs_sha256": "c01ce56a63375cf10ec8910e0b671183a0b6e64704f6c4b602434615b75f09f4",
+    "provenance_sha256": "ba345221507a10ccd3a4904d2c2cd685bb3361e7edf5fc427909381c6731ed7d",
 }
 
 

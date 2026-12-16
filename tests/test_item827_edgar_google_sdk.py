@@ -1042,3 +1042,70 @@ def test_edgar_timer_two_run_ids_one_funded_submission(
     (span,) = exporter.get_finished_spans()
     attrs = dict(span.attributes or {})
     assert attrs["gen_ai.provider.name"] == attrs["gen_ai.system"] == "gcp.gemini"
+
+
+def test_legacy_meter_failed_rows_replay_offline_sdk_with_fresh_control(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pool = funded_google_pool
+    state_dir = tmp_path / "legacy-mf-state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    register = wf.IdempotencyRegister(state_dir / "idempotency_register.sqlite")
+
+    exact_digest = _digest("mf-exact")
+    suffix_digest = _digest("mf-suffix")
+    fresh_digest = _digest("mf-fresh")
+    base_cfg = wf.WorkflowRunConfig(
+        daily_budget_usd=Decimal("0.50"),
+        provider="google",
+        model=MODEL,
+        max_output_tokens=1024,
+        state_dir=state_dir,
+        emit_live_telemetry=False,
+    )
+
+    exact_key = wf._legacy_invocation_digest(exact_digest, base_cfg)
+    exact_receipt = {
+        "schema_version": "tier0.edgar-catalyst-receipt.v1",
+        "status": "METER_FAILED",
+        "filing_id": exact_digest.filing_id,
+        "advisory_only": True,
+        "order_eligible": False,
+        "stop_flags": ["METER_PUBLISH_FAILED"],
+    }
+    assert register.reserve(exact_key, {"filing_id": exact_digest.filing_id})
+    register.mark_completed(exact_key, exact_receipt)
+
+    suffix_key = "d" * 64
+    suffix_receipt = {
+        "schema_version": "tier0.edgar-catalyst-receipt.v1",
+        "status": "METER_FAILED",
+        "filing_id": f"{suffix_digest.filing_id}-run-abcdef012345",
+        "advisory_only": True,
+        "order_eligible": False,
+        "stop_flags": ["METER_PUBLISH_FAILED"],
+    }
+    assert register.reserve(suffix_key, {"filing_id": suffix_receipt["filing_id"]})
+    register.mark_completed(suffix_key, suffix_receipt)
+
+    ledger_before = pool.ledger.path.read_bytes()
+    for target, expected in ((exact_digest, exact_receipt), (suffix_digest, suffix_receipt)):
+        replay = wf.run_edgar_catalyst_workflow(
+            target, base_cfg, use_dbos=True, clock=lambda: pool.now
+        )
+        assert replay["deduplicated"] is True
+        assert replay["status"] == "METER_FAILED"
+        assert replay["request_count"] == 0 and replay["dedup_cost_usd"] == "0"
+        assert replay["original_receipt"] == expected
+        assert "telemetry" not in replay and "pool_ledger" not in replay
+    assert wire.requests == []
+    assert pool.ledger.path.read_bytes() == ledger_before
+    assert pool.kinds() == ["opening"]
+
+    # Fresh filing control makes exactly one offline mocked SDK call and settles normally.
+    fresh = wf.run_edgar_catalyst_workflow(
+        fresh_digest, base_cfg, use_dbos=True, clock=lambda: pool.now
+    )
+    assert fresh["status"] == "OK" and fresh["deduplicated"] is False
+    assert len(wire.requests) == 1
+    assert pool.kinds() == ["opening", "reserve", "settle"]

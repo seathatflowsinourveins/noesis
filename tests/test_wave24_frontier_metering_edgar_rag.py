@@ -421,6 +421,138 @@ def test_workflow_rejects_non_digest_before_state_creation(tmp_path: Path) -> No
     assert not list(tmp_path.iterdir())
 
 
+def test_legacy_meter_failed_rows_replay_offline_without_new_reservation_or_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    exact_digest = SecFilingDigest("acc-mf-exact", "NVDA", "8-K", "2026-09-24", "Exact v1 row")
+    suffix_digest = SecFilingDigest("acc-mf-suffix", "AMD", "8-K", "2026-09-24", "Suffixed v1 row")
+    fresh_digest = SecFilingDigest("acc-mf-fresh", "META", "8-K", "2026-09-24", "Fresh filing")
+    config = wf.WorkflowRunConfig(
+        daily_budget_usd=Decimal("1"), provider="google", model="gemini-4-neon", state_dir=tmp_path
+    )
+    register = wf.IdempotencyRegister(tmp_path / "idempotency_register.sqlite")
+
+    exact_key = wf._legacy_invocation_digest(exact_digest, config)
+    exact_receipt = {
+        "schema_version": "tier0.edgar-catalyst-receipt.v1",
+        "status": "METER_FAILED",
+        "filing_id": exact_digest.filing_id,
+        "advisory_only": True,
+        "order_eligible": False,
+        "stop_flags": ["METER_PUBLISH_FAILED"],
+        "telemetry": {"estimated_total_cost_usd": "0.002"},
+    }
+    assert register.reserve(exact_key, {"filing_id": exact_digest.filing_id})
+    register.mark_completed(exact_key, exact_receipt)
+
+    suffix_key = "c" * 64
+    suffix_receipt = {
+        "schema_version": "tier0.edgar-catalyst-receipt.v1",
+        "status": "METER_FAILED",
+        "filing_id": f"{suffix_digest.filing_id}-run-deadbeef1234",
+        "advisory_only": True,
+        "order_eligible": False,
+        "stop_flags": ["METER_PUBLISH_FAILED"],
+        "telemetry": {"estimated_total_cost_usd": "0.003"},
+    }
+    assert register.reserve(suffix_key, {"filing_id": suffix_receipt["filing_id"]})
+    register.mark_completed(suffix_key, suffix_receipt)
+
+    reserve_calls: list[str] = []
+    orig_reserve = wf.IdempotencyRegister.reserve
+
+    def guarded_reserve(
+        self: wf.IdempotencyRegister, digest_sha256: str, *args: Any, **kwargs: Any
+    ) -> bool:
+        reserve_calls.append(digest_sha256)
+        return orig_reserve(self, digest_sha256, *args, **kwargs)
+
+    monkeypatch.setattr(wf.IdempotencyRegister, "reserve", guarded_reserve)
+
+    for target, expected in ((exact_digest, exact_receipt), (suffix_digest, suffix_receipt)):
+        replay = wf.run_edgar_catalyst_workflow(target, config, use_dbos=False)
+        assert replay["deduplicated"] is True
+        assert replay["status"] == "METER_FAILED"
+        assert replay["request_count"] == 0
+        assert replay["dedup_cost_usd"] == "0"
+        assert replay["original_receipt"] == expected
+        assert "telemetry" not in replay and "pool_ledger" not in replay
+
+    # Zero new reservations or DB rows for either legacy METER_FAILED replay.
+    assert reserve_calls == []
+    with sqlite3.connect(tmp_path / "idempotency_register.sqlite") as conn:
+        assert conn.execute("SELECT COUNT(*) FROM edgar_catalyst_idempotency").fetchone()[0] == 2
+
+    # Fresh filing control does NOT match legacy rows and proceeds cleanly past lookup.
+    assert register.find_legacy(fresh_digest, config) is None
+
+
+def test_edgar_timer_two_run_ids_reuses_real_sqlite_register_offline(
+    funded_google_pool: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.test_item827_google_meter_and_jobs import (
+        _EDGAR_SERVICE,
+        _job_env,
+        _unit,
+        _unit_inline_python,
+    )
+
+    _job_env(monkeypatch)
+    pool = funded_google_pool
+    orig_run = wf.run_edgar_catalyst_workflow
+    first_call_state: dict[str, Any] = {}
+
+    def offline_timer_run(
+        digest: SecFilingDigest, config: wf.WorkflowRunConfig, *, use_dbos: bool = True
+    ) -> dict[str, Any]:
+        assert use_dbos is True
+        state_dir = pool.data_root / "edgar_timer_state"
+        cfg = replace(config, state_dir=state_dir, emit_live_telemetry=False)
+        if not first_call_state:
+            state_dir.mkdir(parents=True, exist_ok=True)
+            preflight = wf._preflight_validate(digest, cfg)
+            idem = str(preflight["idempotency_digest_sha256"])
+            reg = wf.IdempotencyRegister(state_dir / "idempotency_register.sqlite")
+            first_receipt = {
+                "schema_version": "tier0.edgar-catalyst-receipt.v1",
+                "status": "OK",
+                "deduplicated": False,
+                "run_id": cfg.run_id,
+                "filing_id": digest.filing_id,
+                "idempotency_digest_sha256": idem,
+                "dbos_workflow_id": idem,
+                "advisory_only": True,
+                "order_eligible": False,
+                "request_count": 1,
+                "telemetry": {"estimated_total_cost_usd": "0.000645"},
+            }
+            assert reg.reserve(idem, {"filing_id": digest.filing_id, "run_id": cfg.run_id})
+            reg.mark_completed(idem, first_receipt)
+            first_call_state["receipt"] = first_receipt
+            return first_receipt
+        # Second timer invocation runs the REAL run_edgar_catalyst_workflow dedup path offline!
+        return orig_run(digest, cfg, use_dbos=False, clock=lambda: pool.now)
+
+    monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", offline_timer_run)
+    code = compile(_unit_inline_python(_unit(_EDGAR_SERVICE)), _EDGAR_SERVICE, "exec")
+    path = pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    exec(code, {})  # noqa: S102
+    first = json.loads(path.read_text())["workflow_receipt"]
+    assert first["status"] == "OK" and first["deduplicated"] is False
+    ledger_bytes = pool.ledger.path.read_bytes()
+    exec(code, {})  # noqa: S102
+    replay = json.loads(path.read_text())["workflow_receipt"]
+    assert replay["status"] == "OK" and replay["deduplicated"] is True
+    assert replay["request_count"] == 0 and replay["dedup_cost_usd"] == "0"
+    assert replay["run_id"] != first["run_id"] == replay["original_run_id"]
+    assert replay["filing_id"] == first["filing_id"]
+    assert replay["original_receipt"] == first
+    assert "telemetry" not in replay and "pool_ledger" not in replay
+    assert pool.ledger.path.read_bytes() == ledger_bytes
+
+
 @pytest.mark.parametrize(
     ("provider", "model", "ttl", "otel_provider"),
     [
