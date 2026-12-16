@@ -4830,50 +4830,40 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            "export TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 "
-            "MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
-            "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1; B=$(mktemp -d "
-            '"$TMPDIR/1150b.XXXXXXXX"); export TIER0_DATA_ROOT=$B/data '
-            "SOTA_DATA_ROOT=$B/data TIER0_STATE_ROOT=$B/state "
-            "XDG_CACHE_HOME=$B/cache PYTHONPYCACHEPREFIX=$B/pyc HOME=$B/home "
-            "XDG_CONFIG_HOME=$B/config XDG_STATE_HOME=$B/state "
-            "NUMBA_CACHE_DIR=$B/numba PYTHONPATH=$PWD/src "
-            "PATH=$UV_PROJECT_ENVIRONMENT/bin:$PATH UV_OFFLINE=1; env -u "
-            "INSPECT_LOG_DIR -u TIER0_MARKET_DATA_ROOT -u TIER0_MANIFEST_DIR nice"
-            " -n 19 $UV_PROJECT_ENVIRONMENT/bin/python -m pytest -p no:xdist -p "
-            "no:cacheprovider --basetemp=$B/d "
-            "--junitxml=.github/test-durations-delta.xml tests/test_master1150.py"
-            " tests/test_item1143_publication.py::test_scanner_admission_receipt "
-            "tests/test_item1143_publication.py::test_preserve_both_schema_genera"
-            "tions tests/test_tv_automation.py::test_overnight_display_evidence_a"
-            "nd_schedule tests/test_tv_automation.py::test_console_verifies_four_"
-            "current_scripts_before_sync "
-            "tests/test_tv_automation.py::test_console_paper_rpm_and_scan_failure"
-            ' -q --tb=short && sed -i -E \'s/ hostname="[^"]*"//\' '
-            ".github/test-durations-delta.xml"
+            "TZ=UTC TIKTOKEN_CACHE_DIR=/tmp/empty-tiktoken python -m pytest -"
+            "p no:xdist -p no:cacheprovider --junitxml=.github/test-durations"
+            "-delta.xml tests/test_master1150.py tests/test_item1143_publicat"
+            "ion.py::test_scanner_admission_receipt tests/test_item1143_publi"
+            "cation.py::test_preserve_both_schema_generations tests/test_tv_a"
+            "utomation.py::test_overnight_display_evidence_and_schedule tests"
+            "/test_tv_automation.py::test_console_verifies_four_current_scrip"
+            "ts_before_sync tests/test_tv_automation.py::test_console_paper_r"
+            "pm_and_scan_failure tests/test_wave24_lineage_clock_tv_parity.py"
+            " -q --tb=short && sed -i '' -E 's/ hostname=\"[^\"]*\"//' .github/t"
+            "est-durations-delta.xml"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-16T02:27:14Z",
+        "measured_at": "2026-12-16T03:54:10.908008Z",
         "base_pair_count": 9893,
         "base_pairs_sha256": "722e1d2ad5354900977228709cecf2b23c00b8cb24faf256ef40237be7a91e23",
         "unchanged_pair_count": 9893,
         "added_node_ids": [
             "tests/test_item1143_publication.py::test_preserve_both_schema_generations",
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[conflict]"),
+            "tests/test_item1143_publication.py::test_scanner_admission_receipt[conflict]",
             "tests/test_item1143_publication.py::test_scanner_admission_receipt[halt]",
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[missing]"),
+            "tests/test_item1143_publication.py::test_scanner_admission_receipt[missing]",
             "tests/test_item1143_publication.py::test_scanner_admission_receipt[mixed]",
             "tests/test_item1143_publication.py::test_scanner_admission_receipt[one]",
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[partial]"),
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[rejected]"),
+            "tests/test_item1143_publication.py::test_scanner_admission_receipt[partial]",
+            "tests/test_item1143_publication.py::test_scanner_admission_receipt[rejected]",
             ("tests/test_item1143_publication.py::test_scanner_admission_receipt[rejected_pair]"),
             "tests/test_item1143_publication.py::test_scanner_admission_receipt[resume]",
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[unverified]"),
+            "tests/test_item1143_publication.py::test_scanner_admission_receipt[unverified]",
             "tests/test_item1143_publication.py::test_scanner_admission_receipt[valid]",
             ("tests/test_item1143_publication.py::test_scanner_admission_receipt[wrong_combined]"),
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[wrong_raw]"),
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[wrong_scan]"),
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[wrong_set]"),
+            "tests/test_item1143_publication.py::test_scanner_admission_receipt[wrong_raw]",
+            "tests/test_item1143_publication.py::test_scanner_admission_receipt[wrong_scan]",
+            "tests/test_item1143_publication.py::test_scanner_admission_receipt[wrong_set]",
             "tests/test_master1150.py::test_all_rejected_keeps_observations",
             "tests/test_master1150.py::test_conflict_needs_two_newer_clocks",
             "tests/test_master1150.py::test_delayed_chunks_and_measured_zeros",
@@ -4887,15 +4877,285 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_tv_automation.py::test_console_paper_rpm_and_scan_failure",
             ("tests/test_tv_automation.py::test_console_verifies_four_current_scripts_before_sync"),
             "tests/test_tv_automation.py::test_overnight_display_evidence_and_schedule",
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_adoption_neve"
+                "r_claims_current_mover_lineage"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_pap"
+                "er_preset_requires_manifest_corroboration_and_never_borrows_refr"
+                "eshed_scan[forged_hypothesis-original-expected_row2]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_pap"
+                "er_preset_requires_manifest_corroboration_and_never_borrows_refr"
+                "eshed_scan[refreshed_scan-original-expected_row1]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_pap"
+                "er_preset_requires_manifest_corroboration_and_never_borrows_refr"
+                "eshed_scan[same_scan-original-expected_row0]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_pap"
+                "er_preset_requires_manifest_corroboration_and_never_borrows_refr"
+                "eshed_scan[scanless-None-expected_row3]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_"
+                "preset_exact_match_hypothesis_on_both_paths[   -None-False]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_"
+                "preset_exact_match_hypothesis_on_both_paths[   -None-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_"
+                "preset_exact_match_hypothesis_on_both_paths[-None-False]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_"
+                "preset_exact_match_hypothesis_on_both_paths[-None-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_"
+                "preset_exact_match_hypothesis_on_both_paths[None-None-False]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_"
+                "preset_exact_match_hypothesis_on_both_paths[None-None-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_"
+                "preset_exact_match_hypothesis_on_both_paths[exact-hyp-exact-hyp-"
+                "False]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_"
+                "preset_exact_match_hypothesis_on_both_paths[exact-hyp-exact-hyp-"
+                "True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_"
+                "preset_exact_match_hypothesis_on_both_paths[wrong-hyp-None-False"
+                "]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_"
+                "preset_exact_match_hypothesis_on_both_paths[wrong-hyp-None-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requi"
+                "res_its_own_matching_scan[  -dossier]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requi"
+                "res_its_own_matching_scan[  -dossier_binding]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requi"
+                "res_its_own_matching_scan[None-dossier]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requi"
+                "res_its_own_matching_scan[None-dossier_binding]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requi"
+                "res_its_own_matching_scan[original-dossier]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requi"
+                "res_its_own_matching_scan[original-dossier_binding]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requi"
+                "res_its_own_matching_scan[other-dossier]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requi"
+                "res_its_own_matching_scan[other-dossier_binding]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_every_paper_d"
+                "isarm_holds_advice_and_blocks_staging[evidence0-HOLD_SPARSE_EVID"
+                "ENCE]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_every_paper_d"
+                "isarm_holds_advice_and_blocks_staging[evidence1-MTF_CONFLUENCE_W"
+                "EAK]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_every_paper_d"
+                "isarm_holds_advice_and_blocks_staging[evidence2-LOW_VOLUME_CONVI"
+                "CTION]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_every_paper_d"
+                "isarm_holds_advice_and_blocks_staging[evidence3-DILUTION_RISK]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_lazy_tv_scori"
+                "ng_cannot_disarm_admitted_boundary"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_legacy_and_un"
+                "bound_decisions_stay_unqualified"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_mode_b_proven"
+                "ance_rejects_stale_command_and_timestamp_with_matching_digest"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_pending_rever"
+                "se_never_borrows_refreshed_manifest_lineage[None-expected_row0]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_pending_rever"
+                "se_never_borrows_refreshed_manifest_lineage[reconcile_meta1-expe"
+                "cted_row1]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_"
+                "cli_blocks_held_low_evidence_rows_and_admits_control[evidence0-F"
+                "alse]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_"
+                "cli_blocks_held_low_evidence_rows_and_admits_control[evidence1-F"
+                "alse]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_"
+                "cli_blocks_held_low_evidence_rows_and_admits_control[evidence2-F"
+                "alse]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_"
+                "cli_blocks_held_low_evidence_rows_and_admits_control[evidence3-F"
+                "alse]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_"
+                "cli_blocks_held_low_evidence_rows_and_admits_control[evidence4-T"
+                "rue]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_"
+                "distinguishes_bad_inputs_from_receipt_backed_empty_universe[futu"
+                "re-FUTURE_MOVERS_TIMESTAMP]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_"
+                "distinguishes_bad_inputs_from_receipt_backed_empty_universe[mism"
+                "atched-MISMATCHED_BUNDLE_SCAN_ID]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_"
+                "distinguishes_bad_inputs_from_receipt_backed_empty_universe[miss"
+                "ing-UNAVAILABLE_MOVERS_MISSING]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_"
+                "distinguishes_bad_inputs_from_receipt_backed_empty_universe[stal"
+                "e-STALE_MOVERS_TIMESTAMP]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_"
+                "rejects_direct_and_redirected_9p_before_side_effects_and_accepts"
+                "_ext4"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_production_de"
+                "cision_binds_only_the_supplied_hypothesis"
+            ),
+            "tests/test_wave24_lineage_clock_tv_parity.py::test_risk_kernel_unchanged",
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_runner_exempt"
+                "ion_and_explicit_disarms_survive_tv_resolution"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_scanless_cand"
+                "idate_cannot_acquire_lineage_from_another_document"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_scanner_linea"
+                "ge_respects_row_identity_and_missing_binding"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_stage_based_r"
+                "unner_exemption_survives_ticket_to_card[120-False]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_stage_based_r"
+                "unner_exemption_survives_ticket_to_card[121-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_stage_based_r"
+                "unner_exemption_survives_ticket_to_card[30-False]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_sp"
+                "read_admission_matches_tickets_and_cards[False-25-False]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_sp"
+                "read_admission_matches_tickets_and_cards[False-26-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_sp"
+                "read_admission_matches_tickets_and_cards[False-30-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_sp"
+                "read_admission_matches_tickets_and_cards[False-35-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_sp"
+                "read_admission_matches_tickets_and_cards[True-25-False]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_sp"
+                "read_admission_matches_tickets_and_cards[True-26-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_sp"
+                "read_admission_matches_tickets_and_cards[True-30-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_sp"
+                "read_admission_matches_tickets_and_cards[True-35-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_supervisor_ke"
+                "eps_candidate_binding_on_submit"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_tv_spread_com"
+                "parison_respects_decimal_float_trap"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_unrelated_or_"
+                "malformed_binding_never_supplies_merit"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_upstream_hold"
+                "_cannot_be_rearmed_by_tv_routing[held0]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::test_upstream_hold"
+                "_cannot_be_rearmed_by_tv_routing[held1]"
+            ),
         ],
         "removed_node_ids": [],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "792d10139b5dac013adb2e1e7eefbf257b60b3d0a62ab2903a925ad06c0e75b1",
-        "delta_pairs_sha256": "69d795d584e7c79da108692a0ab8614dfe08f1dee0204225d2bc8033a6247ab6",
+        "junit_xml_sha256": "e6b6dd30b05b5d9c7faa4e9cc22b72a2e8a86738f11df96026007731555a2256",
+        "delta_pairs_sha256": "627767f4dc0047878d21f0134242a443445d957c26a362ded81c43e564ddd6a9",
     },
-    "pair_count": 9922,
-    "pairs_sha256": "cac2e9d6d1996dbd572694595ec0aa4829df71cde1d1653a568005000bad5eae",
-    "provenance_sha256": "004da1c676277bd68ceaaa0e6bbdbdf5eaf8d8bc84d564606604741bc33b51c5",
+    "pair_count": 9985,
+    "pairs_sha256": "c6bf6336002f97514cad2d57eeabf48158a396a2418c0c67bc886d51be41828f",
+    "provenance_sha256": "ba2e8cc7db70b4fb2447055ac4cab841512d50c2c2b2ac4e85166e033b61b1e2",
 }
 
 
@@ -6190,7 +6450,6 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
     live_now = datetime.now(UTC)
     fresh_created_iso = (live_now - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
     fresh_completed_iso = (live_now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    fresh_measured_iso = (live_now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     mini_repo = tmp_path / "mini_durations_repo"
     mini_tests = mini_repo / "tests"
@@ -6831,6 +7090,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
         check=False,
     )
     assert ren_proc.returncode == 0, ren_proc.stdout + ren_proc.stderr
+    ren_measured_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     ren_xml_bytes = ren_xml_path.read_bytes()
     ren_added_id = "tests/test_base.py::test_base_15_renamed"
     ren_removed_id = "tests/test_base.py::test_base_15"
@@ -6853,7 +7113,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
                     "tests/test_base.py::test_base_15_renamed"
                 ),
                 "conclusion": "success",
-                "measured_at": fresh_measured_iso,
+                "measured_at": ren_measured_iso,
                 "base_pair_count": mini_anchor["pair_count"],
                 "base_pairs_sha256": mini_anchor["pairs_sha256"],
                 "unchanged_pair_count": 15,
@@ -6926,6 +7186,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
         check=False,
     )
     assert delta_proc.returncode == 0, delta_proc.stdout + delta_proc.stderr
+    delta_measured_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     delta_xml_bytes = delta_xml_path.read_bytes()
     added_ids = sorted(
         n for n in mutated_collected if n.startswith("tests/test_added_feature.py::")
@@ -6950,7 +7211,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
                     f"pytest -p no:xdist --junitxml={delta_xml_rel} tests/test_added_feature.py"
                 ),
                 "conclusion": "success",
-                "measured_at": fresh_measured_iso,
+                "measured_at": delta_measured_iso,
                 "base_pair_count": mini_anchor["pair_count"],
                 "base_pairs_sha256": mini_anchor["pairs_sha256"],
                 "unchanged_pair_count": 5,
