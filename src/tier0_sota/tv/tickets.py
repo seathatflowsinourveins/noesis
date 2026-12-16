@@ -9,6 +9,9 @@ import json
 import math
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
@@ -687,6 +690,7 @@ def _execution_mechanism_details(
     execution_mechanism: str | None = None,
     *,
     ts_utc: datetime | None = None,
+    venue_profile: str = "ALPACA",
 ) -> tuple[str, str, str]:
     sess_u = str(session or "OVERNIGHT").strip().upper()
     default_mech, default_exit, default_label = SESSION_EXECUTION_MECHANISMS.get(
@@ -701,19 +705,34 @@ def _execution_mechanism_details(
     if mech == "NATIVE_BROKER_STOP_MARKET_RATCHET":
         return mech, "STOP_MARKET", "RTH: STOP_MARKET 0bp Native Ratchet"
     if sess_u == "OVERNIGHT":
-        # A preset is a scheduled display. Only an observed feed can attest actual data.
-        if ts_utc is not None and current_et_session(ts_utc) == "OVERNIGHT":
+        # A document time describes a schedule. It cannot attest a row's actual feed.
+        ibkr = venue_profile.startswith("IBKR")
+        known = ts_utc is not None and ts_utc.tzinfo is not None
+        session_at_clock = current_et_session(ts_utc) if known and ts_utc else None
+        if session_at_clock == "CLOSED":
+            return "SESSION_CLOSED_HOLD_GTC_STOP", "GTC_STOP_HOLD", "CLOSED · schedule only"
+        if ibkr:
+            window = "20:00-04:00 ibkr_overnight"
+            mech = "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT"
+        elif ts_utc is None or not known:
+            window = "unknown (missing clock)"
+            mech = "UNKNOWN"
+        elif ts_utc.astimezone(NY_TZ).date() < _eng.SIP_23X5_CUTOVER_DATE:
+            window = "20:00-04:00 BOATS"
+        elif session_at_clock != "OVERNIGHT":
+            window = "20:00-21:00 BOATS-ONLY / 21:00-04:00 SIP 23x5"
+            mech = "UNKNOWN"
+        else:
             metadata = build_session_broker_metadata(
                 sess_u, ts_utc_ms=int(ts_utc.timestamp() * 1000)
             )
             mech = metadata["execution_mechanism"]
-        if mech == "SYNTHETIC_SIP_23X5_COLLARED_LIMIT":
-            window = "21:00-04:00 SIP 23x5"
-        elif ts_utc is not None and ts_utc.astimezone(NY_TZ).date() < _eng.SIP_23X5_CUTOVER_DATE:
-            window = "20:00-04:00 BOATS"
-        else:
-            window = "20:00-21:00 BOATS-ONLY"
-        return mech, default_exit, f"OVERNIGHT {window} ET · STOP_LIMIT / LIMIT 50bp"
+            window = (
+                "21:00-04:00 SIP 23x5"
+                if mech == "SYNTHETIC_SIP_23X5_COLLARED_LIMIT"
+                else "20:00-21:00 BOATS-ONLY"
+            )
+        return mech, default_exit, f"OVERNIGHT schedule {window} ET · STOP_LIMIT / LIMIT 50bp"
     if mech == "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT":
         return (
             mech,
@@ -725,16 +744,36 @@ def _execution_mechanism_details(
     return mech, default_exit, default_label
 
 
-def _session_mechanisms(ts_utc: datetime | None) -> dict[str, dict[str, str]]:
+def _session_mechanisms(ts_utc: datetime | None, venue_profile: str) -> dict[str, dict[str, str]]:
     result = {}
     for session in SESSION_EXECUTION_MECHANISMS:
-        mech, broker_exit, label = _execution_mechanism_details(session, ts_utc=ts_utc)
+        mech, broker_exit, label = _execution_mechanism_details(
+            session, ts_utc=ts_utc, venue_profile=venue_profile
+        )
         result[session] = {
             "execution_mechanism": mech,
             "broker_exit_order": broker_exit,
             "label": label,
         }
     return result
+
+
+def _overnight_row_display(
+    row: Mapping[str, Any], vp: str, ts_utc: datetime | None
+) -> tuple[str, str]:
+    """Keep supplied row evidence separate from a projection of the venue schedule."""
+    nested = row.get("non_noise_trail_spec")
+    spec = nested if isinstance(nested, Mapping) else {}
+    observed = row.get("execution_mechanism") or spec.get("execution_mechanism")
+    if observed:
+        label = row.get("execution_mechanism_label") or (
+            spec.get("execution_mechanism_label")
+            if spec.get("execution_mechanism") == observed
+            else None
+        )
+        return str(observed), str(label or observed)
+    mech, _, label = _execution_mechanism_details("OVERNIGHT", ts_utc=ts_utc, venue_profile=vp)
+    return mech, label
 
 
 def resolve_non_noise_min_trail_spec(
@@ -780,7 +819,11 @@ def resolve_non_noise_min_trail_spec(
         eff_sess,
         str(raw_spec.get("execution_mechanism") or "") or None,
         ts_utc=ts_utc,
+        venue_profile=vp,
     )
+    if eff_sess == "OVERNIGHT" and ts_utc is None:
+        # Preserve the standalone engine's untimed mechanism, without asserting a feed.
+        mech = str(raw_spec.get("execution_mechanism") or mech)
     non_noise_f = _opt_float(raw_spec.get("non_noise_min_trail_pct"), min_val=0.0)
     if non_noise_f is None or non_noise_f <= 0.0:
         non_noise_f = float(prof.min_trail_pct)
@@ -871,7 +914,9 @@ def _ensure_symbol_session_order_presets(
         alpaca_max_rpm=alp_rpm,
         inverse_hedge_symbol=pair_symbol,
     )
-    mech, _, label = _execution_mechanism_details("OVERNIGHT", ts_utc=ts_utc)
+    mech, _, label = _execution_mechanism_details(
+        "OVERNIGHT", ts_utc=ts_utc, venue_profile=venue_profile
+    )
     canonical["OVERNIGHT"].update(execution_mechanism=mech, execution_mechanism_label=label)
     if not isinstance(existing, Mapping):
         return canonical
@@ -879,6 +924,13 @@ def _ensure_symbol_session_order_presets(
     for sess_k, canon_v in canonical.items():
         raw_s = existing.get(sess_k)
         merged[sess_k] = {**dict(raw_s), **canon_v} if isinstance(raw_s, Mapping) else canon_v
+        if (
+            sess_k == "OVERNIGHT"
+            and isinstance(raw_s, Mapping)
+            and raw_s.get("execution_mechanism")
+        ):
+            mech, label = _overnight_row_display(raw_s, venue_profile, ts_utc)
+            merged[sess_k].update(execution_mechanism=mech, execution_mechanism_label=label)
     return merged
 
 
@@ -1948,6 +2000,14 @@ def _build_order_level_row(
         archetype=arch,
         venue_profile=vp,
     )
+    if active_sess == "OVERNIGHT":
+        row_mech, row_label = _overnight_row_display(
+            e if e.get("execution_mechanism") or e.get("non_noise_trail_spec") else b_row,
+            vp,
+            now_utc,
+        )
+        trail_spec.update(execution_mechanism=row_mech, execution_mechanism_label=row_label)
+
     rev_pct_dec = max(
         Decimal("0.0010"),
         Decimal(str(trail_spec["fast_sell_non_noise_reversal_pct"])),
@@ -2962,6 +3022,12 @@ def _render_ticket_row(t: Mapping[str, Any]) -> str:
 
 def render_tickets_markdown(doc: Mapping[str, Any]) -> str:
     """Render concise operator Markdown order ticket table + Pine alerts + standby + engine sync."""
+    _, _, overnight_label = _execution_mechanism_details(
+        "OVERNIGHT",
+        ts_utc=_ticket_timestamp(doc),
+        venue_profile=str(doc.get("venue_profile") or doc.get("venue") or "IBKR"),
+    )
+
     macro, sess = doc.get("macro_regime") or {}, doc.get("active_session", "RTH")
     vp = str(doc.get("venue_profile") or resolve_venue_profile(str(doc.get("venue") or "IBKR"))[0])
     raw_vh = doc.get("venue_order_handle")
@@ -3135,9 +3201,7 @@ def render_tickets_markdown(doc: Mapping[str, Any]) -> str:
         "`PRE/AH: STOP_LIMIT / LIMIT 35bp Synthetic Tick-Supervised` "
         "(`SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT`, `35 bps` collar) · SL `<= 1.25%` (`tight`) / "
         "`<= 1.50%` (`baseline`/`wide`) · Extended Hours `ON`\n"
-        "- **OVERNIGHT (20:00–04:00 ET):** `20:00-21:00 BOATS-ONLY / "
-        "21:00-04:00 SIP 23x5 ET · STOP_LIMIT / LIMIT 50bp` "
-        "(`SYNTHETIC_BOATS_COLLARED_LIMIT` / `SYNTHETIC_SIP_23X5_COLLARED_LIMIT`, "
+        f"- **OVERNIGHT:** `{overnight_label}` ("
         "`50 bps` collar) · SL `<= 1.00%` · "
         "Extended Hours `ON` · `qty=1` (`semi_auto_confirmed=false`) · "
         "Alpaca SHORT blocked → `INVERSE_HEDGE_SOXS_SQQQ` or `IBKR`\n"
@@ -4037,9 +4101,17 @@ def _resolve_repo_pine_dir(repo_pine_dir: Path | None = None) -> Path:
 
 
 def _is_native_pine_target_dir(out_dir: Path) -> bool:
-    """Reject DrvFs/9p/SMB/NFS destination directories before mkdir/write (Item 1041)."""
+    """Reject DrvFs/9p/SMB/NFS destination directories (direct or redirected) before mkdir/write."""
+    try:
+        from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
+
+        res = validate_operational_data_root_filesystem(out_dir)
+        if res.get("ok") is not True:
+            return False
+    except (OSError, RuntimeError, ValueError):
+        return False
     probe = out_dir
-    while not probe.exists() and probe != probe.parent:
+    while (not probe.exists() or not probe.is_dir()) and probe != probe.parent:
         probe = probe.parent
     return _is_native_pine_source_dir(probe)
 
@@ -4078,43 +4150,47 @@ def read_destination_pine_shas(out_dir: Path) -> dict[str, str]:
 
 
 def sync_pine_scripts_to_pack(
-    out_dir: Path, *, repo_pine_dir: Path | None = None, write: bool = True
+    out_dir: Path,
+    *,
+    repo_pine_dir: Path | None = None,
+    write: bool = True,
+    expected_shas: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Sync canonical Pine v6 scripts into out_dir and return verified filename -> SHA-256 map."""
     src_dir = _resolve_repo_pine_dir(repo_pine_dir)
-    if write:
-        if not _is_native_pine_target_dir(out_dir):
+    if not _is_native_pine_source_dir(src_dir) or not _has_complete_canonical_pine_suite(src_dir):
+        return {}
+    for path in (src_dir, out_dir) if write else (src_dir,):
+        if any(parent.is_symlink() for parent in (path, *path.parents)):
             return {}
+        if any(
+            f.is_symlink()
+            or not f.is_file()
+            or f.stat().st_nlink != 1
+            or f.name not in CANONICAL_PINE_SCRIPTS
+            for f in path.glob("*.pine")
+        ):
+            return {}
+    if write and not _is_native_pine_target_dir(out_dir):
+        return {}
+    contents = {name: (src_dir / name).read_bytes() for name in CANONICAL_PINE_SCRIPTS}
+    source_shas = {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}
+    if expected_shas is not None:
+        if source_shas != expected_shas:
+            return {}
+        present = {f.name for f in out_dir.glob("*.pine")}
+        if present and present != set(expected_shas):
+            return {}
+    if write:
         out_dir.mkdir(parents=True, exist_ok=True)
         if not _is_native_pine_source_dir(out_dir):
             return {}
-    if not src_dir.is_dir() or not _is_native_pine_source_dir(src_dir):
-        return {}
-    if not _has_complete_canonical_pine_suite(src_dir):
-        return {}
-    ordered: list[Path] = []
-    seen: set[str] = set()
-    for name in CANONICAL_PINE_SCRIPTS:
-        cand = src_dir / name
-        if cand.is_file() and not cand.is_symlink():
-            ordered.append(cand)
-            seen.add(name)
-    for cand in sorted(src_dir.glob("*.pine")):
-        if cand.name not in seen and cand.is_file() and not cand.is_symlink():
-            ordered.append(cand)
-            seen.add(cand.name)
-    source_shas: dict[str, str] = {}
-    for src_file in ordered:
-        raw_bytes = src_file.read_bytes()
-        digest = hashlib.sha256(raw_bytes).hexdigest()
-        source_shas[src_file.name] = digest
-        if write:
-            dest = out_dir / src_file.name
-            existing_dest_sha = _read_regular_file_sha256(dest)
-            if existing_dest_sha != digest:
-                tmp = dest.with_name(f".{dest.name}.{os.getpid()}.tmp")
-                tmp.write_bytes(raw_bytes)
-                os.replace(tmp, dest)
+        for name, data in contents.items():
+            dest = out_dir / name
+            if _read_regular_file_sha256(dest) != source_shas[name]:
+                with tempfile.NamedTemporaryFile(dir=out_dir, delete=False) as tmp:
+                    tmp.write(data)
+                os.replace(tmp.name, dest)
     if not write:
         return source_shas
     # Independently read back every destination file from disk after write to verify parity.
@@ -4192,9 +4268,7 @@ def _build_symbol_order_card(
             venue_profile=vp,
         )
     if sess == "OVERNIGHT":
-        mech, _, label = _execution_mechanism_details(
-            sess, row.get("execution_mechanism"), ts_utc=ts_utc
-        )
+        mech, label = _overnight_row_display(row, vp, ts_utc)
         trail_spec.update(execution_mechanism=mech, execution_mechanism_label=label)
     else:
         mech = str(row.get("execution_mechanism") or trail_spec["execution_mechanism"])
@@ -4942,7 +5016,9 @@ def build_tv_order_presets(
     for sched_name, sess_map in _eng.POOLED_TRAILING_SCHEDULES.items():
         session_matrix[sched_name] = {}
         for sess_name, prof in sess_map.items():
-            mech, broker_exit, mech_label = _execution_mechanism_details(sess_name, ts_utc=ts_utc)
+            mech, broker_exit, mech_label = _execution_mechanism_details(
+                sess_name, ts_utc=ts_utc, venue_profile=vp
+            )
             session_matrix[sched_name][sess_name] = {
                 "order_mode": prof.order_mode,
                 "broker_exit_order": broker_exit,
@@ -5093,7 +5169,7 @@ def build_tv_order_presets(
         "prior_session_cards_count": prior_cards_n,
         "extreme_mover_confirmed_count": int(doc.get("extreme_mover_confirmed_count") or 0),
         "session_early_ignition_count": int(doc.get("session_early_ignition_count") or 0),
-        "lossless_24x5_mechanisms": _session_mechanisms(ts_utc),
+        "lossless_24x5_mechanisms": _session_mechanisms(ts_utc, vp),
         "venue_order_handles": build_venue_order_handles(
             alpaca_venue_profile=alp_vp, session=active_sess
         ),
@@ -5253,6 +5329,9 @@ def _render_card_webhook_snippet(card: Mapping[str, Any], *, regime_int: int) ->
 
 def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
     """Render copy-ready TradingView Order Panel preset cards Markdown."""
+    overnight_label = (
+        (presets_doc.get("lossless_24x5_mechanisms") or {}).get("OVERNIGHT") or {}
+    ).get("label", "schedule unknown")
     sess = presets_doc.get("active_session", "CLOSED")
     macro = presets_doc.get("macro_regime") or {}
     regime_int = int(macro.get("regime", 0))
@@ -5525,7 +5604,7 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
             (
                 "| `OVERNIGHT` | `20:00–04:00 ET` | `STOP_LIMIT` | `50 bps` | `ON` | `1` "
                 "| `1.00% / 1.00% / 1.00%` | `BE+10bp -> +1R:+0.45R -> +2R:+1.35R -> +3R:+2.35R` "
-                "| `20:00-21:00 BOATS-ONLY` / `21:00-04:00 SIP 23x5` "
+                f"| `{overnight_label}` "
                 "| `IBKR_PAPER_4002 or SOXS/SQQQ (Alpaca SHORT blocked)` |"
             ),
             "",
@@ -7292,7 +7371,7 @@ def build_tv_compounding_manifest(
     frontier_sum = _summarize_starred_frontier_landscape(starred_frontier)
     l15_sum = _summarize_l15_formal_audit(l15_formal_audit)
     mech, broker_exit, mech_label = _execution_mechanism_details(
-        active_sess, ts_utc=_ticket_timestamp(doc)
+        active_sess, ts_utc=_ticket_timestamp(doc), venue_profile=vp
     )
     return {
         "schema_version": "tier0.tv-compounding-manifest.v1",
@@ -9138,7 +9217,7 @@ def build_tv_layout_blueprints(
         grand_ranking=grand_ranking,
     )
     overnight_mech, _, overnight_label = _execution_mechanism_details(
-        "OVERNIGHT", ts_utc=_ticket_timestamp(doc)
+        "OVERNIGHT", ts_utc=_ticket_timestamp(doc), venue_profile=vp
     )
     local_mcp = _detect_local_mcp_parity({})
     naut_tools_n = int((local_mcp.get("nautilus_engine") or {}).get("tools_count") or 0)
@@ -9265,7 +9344,7 @@ def build_tv_layout_blueprints(
             },
             {
                 "layout_id": "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE",
-                "name": "2-Pane Overnight (20:00-21:00 BOATS-ONLY / 21:00-04:00 SIP 23x5 ET)",
+                "name": "2-Pane IBKR Overnight (ibkr_overnight schedule, 20:00-04:00 ET)",
                 "panes": [
                     {
                         "slot": "Left (65%)",
@@ -9383,7 +9462,7 @@ def build_tv_layout_blueprints(
                 "combined_paper_farm_exit_reserve_rpm"
             ),
         },
-        "lossless_24x5_mechanisms": _session_mechanisms(_ticket_timestamp(doc)),
+        "lossless_24x5_mechanisms": _session_mechanisms(_ticket_timestamp(doc), vp),
         "early_mover_tuning_summary": _summarize_early_mover_tuning(
             early_mover_tuning, historical_audit=historical_audit
         ),
@@ -10870,6 +10949,62 @@ def build_tv_upstream_sota_convergence_manifest(
     }
 
 
+def _validate_preset_setup_movers_input(
+    movers_path: Path,
+    bundle_path: Path,
+    *,
+    now_utc: datetime,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Distinguish unavailable/stale/mismatched inputs from a current receipt-backed universe."""
+    from tier0_sota.live.paper_farm import _lineage_id
+
+    if not movers_path.is_file():
+        return False, "UNAVAILABLE_MOVERS_MISSING", {}
+    try:
+        raw_movers = json.loads(movers_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, "UNAVAILABLE_MOVERS_INVALID", {}
+    if not isinstance(raw_movers, Mapping):
+        return False, "UNAVAILABLE_MOVERS_INVALID", {}
+    raw_entries = raw_movers.get("entries")
+    if not isinstance(raw_entries, list):
+        return False, "UNAVAILABLE_MOVERS_INVALID", {}
+
+    gen_raw = raw_movers.get("generated_at_utc")
+    if not isinstance(gen_raw, str) or not gen_raw.strip():
+        return False, "STALE_MOVERS_MISSING_TIMESTAMP", {}
+    try:
+        gen_dt = datetime.fromisoformat(gen_raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return False, "STALE_MOVERS_INVALID_TIMESTAMP", {}
+    if gen_dt.tzinfo is None:
+        return False, "STALE_MOVERS_NAIVE_TIMESTAMP", {}
+    age_ms = (now_utc - gen_dt.astimezone(UTC)).total_seconds() * 1000.0
+    if age_ms < -1000.0:
+        return False, "FUTURE_MOVERS_TIMESTAMP", {}
+    if age_ms > float(MAX_INPUT_AGE_MS):
+        return False, "STALE_MOVERS_TIMESTAMP", {}
+
+    if bundle_path.is_file():
+        try:
+            raw_bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False, "MISMATCHED_BUNDLE_INVALID", {}
+        if not isinstance(raw_bundle, Mapping):
+            return False, "MISMATCHED_BUNDLE_INVALID", {}
+        m_scan = _lineage_id(raw_movers.get("scan_id"))
+        b_scan = _lineage_id(raw_bundle.get("scan_id") or raw_bundle.get("source_scan_id"))
+        if m_scan is not None and b_scan is not None and m_scan != b_scan:
+            return False, "MISMATCHED_BUNDLE_SCAN_ID", {}
+
+    if len(raw_entries) == 0:
+        schema_v = str(raw_movers.get("schema_version") or "").strip()
+        if not schema_v.startswith("tier0.whole-market-movers."):
+            return False, "UNAVAILABLE_EMPTY_UNRECEIPTED", {}
+        return True, "VALID_EMPTY_UNIVERSE", dict(raw_movers)
+    return True, "VALID", dict(raw_movers)
+
+
 def run_preset_setup_automation(
     *,
     manifest_dir: Path = DEFAULT_MANIFEST_DIR,
@@ -10881,22 +11016,27 @@ def run_preset_setup_automation(
     live_intake: bool | None = None,
 ) -> dict[str, Any]:
     """Prune stale/executed alerts, stage fresh unlocked 24/5 presets, and refresh TV SOTA pack."""
-    from tier0_sota.live.paper_farm import _decision_lineage
+    from tier0_sota.live.paper_farm import _decision_lineage, evaluate_mtf_decisive_entry
 
     eff_out_dir = out_dir if out_dir is not None else manifest_dir / "tv_sota_pack"
-    eff_out_dir.mkdir(parents=True, exist_ok=True)
+    staged_path = eff_out_dir / "staged_tv_presets.json"
+    root_staged = manifest_dir / "staged_tv_presets.json"
+    for target_path in (manifest_dir, eff_out_dir, staged_path, root_staged):
+        if not _is_native_pine_target_dir(target_path):
+            raise ValueError(
+                f"Refusing preset setup automation on non-native filesystem path: {target_path}"
+            )
     vp, vu = resolve_venue_profile(venue, venue_profile=venue_profile)
     if vp not in {"IBKR_PAPER_4002", "ALPACA_PAPER_200", "ALPACA_PAPER_1000"}:
         raise ValueError(f"Refused non-paper venue_profile {vp!r} in preset setup automation")
 
+    eff_out_dir.mkdir(parents=True, exist_ok=True)
     ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
     active_sess = current_et_session(ts_utc.astimezone(NY_TZ))
     eff_live_intake = (now_utc is None) if live_intake is None else live_intake
-    staged_path = eff_out_dir / "staged_tv_presets.json"
     audit_db_path = eff_out_dir / "tv_half_auto_audit.duckdb"
 
     # 1. Prune stale cross-session, legacy, and already-executed alerts into DuckDB audit.
-    root_staged = manifest_dir / "staged_tv_presets.json"
     if root_staged.is_file() and root_staged.resolve() != staged_path.resolve():
         prune_and_archive_staged_presets(
             staged_path=root_staged,
@@ -10917,7 +11057,11 @@ def run_preset_setup_automation(
 
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     bundle_path = manifest_dir / "live_lane_order_preset_bundle.json"
-    movers = _read_json_optional(movers_path)
+    input_valid, input_status, movers = _validate_preset_setup_movers_input(
+        movers_path,
+        bundle_path,
+        now_utc=ts_utc,
+    )
     exec_doc = _read_json_optional(manifest_dir / "paper_farm_execution_status.json")
     locked_syms: set[str] = set()
     for sym in exec_doc.get("managed_symbols") or ():
@@ -10987,7 +11131,12 @@ def run_preset_setup_automation(
     target_cap = max(1, int(max_stage))
 
     # 3. Stage top fresh unlocked current-session high-potential movers (qty=1, confirmed=False).
-    if active_sess != "CLOSED" and movers.get("entries") and len(kept_presets) < target_cap:
+    if (
+        input_valid
+        and active_sess != "CLOSED"
+        and movers.get("entries")
+        and len(kept_presets) < target_cap
+    ):
         macro_regime_int = int((movers.get("macro_regime") or {}).get("regime", 0))
         now_ms = int(ts_utc.timestamp() * 1000)
         feeds = movers.get("feed_sources") or ()
@@ -11074,6 +11223,22 @@ def run_preset_setup_automation(
                 peak_confirmed=peak_conf,
                 natr_pct=float(natr_dec),
             )
+            mtf_sync_arg: Mapping[str, Any] | None = None
+            raw_mtf = e.get("mtf_summary")
+            if isinstance(raw_mtf, Mapping) and raw_mtf.get("mtf_sync_state"):
+                mtf_sync_arg = {"mtf_sync_state": raw_mtf["mtf_sync_state"]}
+            elif macro_regime_int == 1:
+                mtf_sync_arg = {"mtf_sync_state": "STRONG_LONG"}
+            elif macro_regime_int == -1:
+                mtf_sync_arg = {"mtf_sync_state": "STRONG_SHORT"}
+            paper_verdict = evaluate_mtf_decisive_entry(
+                e,
+                mtf_sync=mtf_sync_arg,
+                side="SHORT" if r_side in {"SHORT", "SELL", "SELL_SHORT"} else "LONG",
+                environment="PAPER",
+            )
+            if not paper_verdict["admitted"] or paper_verdict["disarm_reasons"]:
+                continue
             if side == "SELL":
                 if vu == "ALPACA" and active_sess == "OVERNIGHT":
                     continue
@@ -11196,9 +11361,9 @@ def run_preset_setup_automation(
             newly_staged.append(staged_row)
             staged_syms.add(sym)
 
-    # 4. Refresh the entire tv_sota_pack/ so presets, cards, tickets & DuckDB are 100% synced.
+    # 4. Refresh the entire tv_sota_pack/ only when movers input is valid and current.
     refreshed_doc: dict[str, Any] | None = None
-    if movers_path.is_file():
+    if input_valid:
         refreshed_doc = refresh_tickets_from_paths(
             movers_path=movers_path,
             bundle_path=bundle_path if bundle_path.is_file() else None,
@@ -11207,9 +11372,19 @@ def run_preset_setup_automation(
             venue_profile=vp,
             now_utc=ts_utc,
         )
+    refreshed = refreshed_doc is not None
+    refresh_status = (
+        ("REFRESHED_EMPTY_UNIVERSE" if input_status == "VALID_EMPTY_UNIVERSE" else "REFRESHED")
+        if refreshed
+        else f"PRUNE_ONLY_{input_status}"
+    )
     final_staged = _read_json_optional(staged_path).get("presets") or []
     return {
-        "ok": True,
+        "ok": refreshed,
+        "prune_ok": True,
+        "refreshed": refreshed,
+        "input_status": input_status,
+        "refresh_status": refresh_status,
         "active_session": active_sess,
         "venue": vu,
         "venue_profile": vp,
@@ -11238,6 +11413,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Tier-0 TV Half-Auto ticket generator")
     p.add_argument("--manifest-dir", type=Path, default=DEFAULT_MANIFEST_DIR)
     p.add_argument("--out-dir", type=Path, help="Defaults to <manifest-dir>/tv_sota_pack")
+    p.add_argument("--sync-pine", type=Path, help="Sync only the committed four-script pack")
     p.add_argument("--venue", default="IBKR")
     p.add_argument(
         "--venue-profile",
@@ -11263,6 +11439,35 @@ def main() -> None:
     )
     a = p.parse_args()
     out_dir = a.out_dir if a.out_dir is not None else a.manifest_dir / "tv_sota_pack"
+    if a.sync_pine is not None:
+        source = a.sync_pine
+        if source.name != "pine" or not _is_native_pine_source_dir(source):
+            p.error("Missing or redirected Pine source")
+        # Pin all four source digests to one local Git tree. Neither file times nor
+        # a previous pack's cloud receipt establish this checkout's identity.
+        git = shutil.which("git")
+        if git is None:
+            p.error("Git is required to verify the local Pine tree")
+        tree = subprocess.check_output(  # noqa: S603 - fixed local Git plumbing, no shell
+            [git, "-C", str(source.parent), "rev-parse", "HEAD^{tree}"], text=True
+        ).strip()
+        expected = {
+            name: hashlib.sha256(
+                subprocess.check_output(  # noqa: S603 - fixed tree and canonical names
+                    [git, "-C", str(source.parent), "show", f"{tree}:pine/{name}"]
+                )
+            ).hexdigest()
+            for name in CANONICAL_PINE_SCRIPTS
+        }
+        if source.absolute() != _REPO_PINE_DIR.absolute():
+            p.error("Pine source belongs to a different checkout")
+        if (
+            sync_pine_scripts_to_pack(out_dir, repo_pine_dir=source, expected_shas=expected)
+            != expected
+        ):
+            p.error("Incomplete, redirected or stale Pine source or destination")
+        print(json.dumps({"tree": tree, "pine_shas": expected}, sort_keys=True))
+        return
     if a.show_handles:
         sess = current_et_session(datetime.now(UTC).astimezone(NY_TZ))
         alp_vp = (
@@ -11285,6 +11490,8 @@ def main() -> None:
             max_stage=a.max_stage,
         )
         print(json.dumps(res, indent=2))
+        if not res.get("ok"):
+            raise SystemExit(1)
         return
     doc = refresh_tickets_from_paths(
         movers_path=a.manifest_dir / "live_whole_market_movers_manifest.json",

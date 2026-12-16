@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, FloatOperation, localcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -540,6 +540,546 @@ def test_runner_exemption_and_explicit_disarms_survive_tv_resolution() -> None:
         assert advice["hold"] is bool(reasons)
         assert advice["suggested_qty"] == (0 if reasons else 1)
         assert advice["disarm_reasons"] == reasons
+
+
+def test_preset_setup_rejects_direct_and_redirected_9p_before_side_effects_and_accepts_ext4(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ninep_root = tmp_path / "mnt_z"
+    ninep_root.mkdir()
+    ext4_root = tmp_path / "ext4_home"
+    ext4_root.mkdir()
+    mountinfo = tmp_path / "mountinfo"
+    mountinfo.write_text(
+        f"22 1 8:16 / / rw - ext4 /dev/sdc rw\n"
+        f"45 22 0:39 / {ninep_root.resolve()} rw - 9p drvfs rw\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("TIER0_MOUNTINFO_PATH", str(mountinfo))
+
+    # Failing control 1: direct non-existent 9p destination rejected before mkdir/prune/write.
+    direct_out = ninep_root / "new_pack_direct"
+    sentinel_staged = ext4_root / "staged_tv_presets.json"
+    sentinel_body = json.dumps({"schema_version": "tier0.staged-tv-presets.v1", "presets": []})
+    sentinel_staged.write_text(sentinel_body, encoding="utf-8")
+    with pytest.raises(ValueError, match="non-native filesystem path"):
+        tickets.run_preset_setup_automation(
+            manifest_dir=ext4_root,
+            out_dir=direct_out,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            now_utc=_NOW,
+            live_intake=False,
+        )
+    assert not direct_out.exists()
+    assert sentinel_staged.read_text(encoding="utf-8") == sentinel_body
+
+    # Failing control 2: symlink-redirected 9p destination rejected before mkdir/prune/write.
+    redirect_out = ext4_root / "redirect_pack"
+    redirect_target = ninep_root / "new_pack_redirect"
+    redirect_out.symlink_to(redirect_target, target_is_directory=True)
+    with pytest.raises(ValueError, match="non-native filesystem path"):
+        tickets.run_preset_setup_automation(
+            manifest_dir=ext4_root,
+            out_dir=redirect_out,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            now_utc=_NOW,
+            live_intake=False,
+        )
+    assert not redirect_target.exists()
+    assert sentinel_staged.read_text(encoding="utf-8") == sentinel_body
+
+    # Passing control: native ext4 destination with genuine current receipt-backed universe.
+    ext4_out = ext4_root / "tv_sota_pack"
+    (ext4_root / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": _NOW.isoformat(),
+                "feed_sources": ["alpaca_sip"],
+                "entries": [],
+                "macro_regime": {"regime": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok_res = tickets.run_preset_setup_automation(
+        manifest_dir=ext4_root,
+        out_dir=ext4_out,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        now_utc=_NOW,
+        live_intake=False,
+    )
+    assert ok_res["ok"] is True
+    assert ok_res["refreshed"] is True
+    assert ok_res["input_status"] == "VALID_EMPTY_UNIVERSE"
+    assert ext4_out.is_dir()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected_status"),
+    [
+        ("missing", "UNAVAILABLE_MOVERS_MISSING"),
+        ("stale", "STALE_MOVERS_TIMESTAMP"),
+        ("future", "FUTURE_MOVERS_TIMESTAMP"),
+        ("mismatched", "MISMATCHED_BUNDLE_SCAN_ID"),
+    ],
+)
+def test_preset_setup_distinguishes_bad_inputs_from_receipt_backed_empty_universe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, expected_status: str
+) -> None:
+    import sys
+
+    manifest_dir = tmp_path / "manifests"
+    out_dir = manifest_dir / "tv_sota_pack"
+    manifest_dir.mkdir(parents=True)
+    if case == "stale":
+        (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "tier0.whole-market-movers.v2",
+                    "generated_at_utc": (_NOW - timedelta(hours=2)).isoformat(),
+                    "entries": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+    elif case == "future":
+        (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "tier0.whole-market-movers.v2",
+                    "generated_at_utc": (_NOW + timedelta(minutes=5)).isoformat(),
+                    "entries": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+    elif case == "mismatched":
+        (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "tier0.whole-market-movers.v2",
+                    "generated_at_utc": _NOW.isoformat(),
+                    "scan_id": "scan-A",
+                    "entries": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        (manifest_dir / "live_lane_order_preset_bundle.json").write_text(
+            json.dumps({"scan_id": "scan-B", "top_potential_symbols": []}),
+            encoding="utf-8",
+        )
+
+    bad = tickets.run_preset_setup_automation(
+        manifest_dir=manifest_dir,
+        out_dir=out_dir,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        now_utc=_NOW,
+        live_intake=False,
+    )
+    assert bad["ok"] is False
+    assert bad["prune_ok"] is True
+    assert bad["refreshed"] is False
+    assert bad["input_status"] == expected_status
+    assert bad["refresh_status"] == f"PRUNE_ONLY_{expected_status}"
+
+    # Verify CLI --preset-setup also fails closed (exit 1) on unavailable/stale/mismatched input.
+    if case == "missing":
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "tickets.py",
+                "--manifest-dir",
+                str(manifest_dir),
+                "--out-dir",
+                str(out_dir),
+                "--venue",
+                "ALPACA",
+                "--venue-profile",
+                "ALPACA_PAPER_1000",
+                "--preset-setup",
+            ],
+        )
+        with pytest.raises(SystemExit) as exc_info:
+            tickets.main()
+        assert exc_info.value.code == 1
+
+    # Passing control: genuine current receipt-backed empty universe succeeds with ok=True.
+    bundle_file = manifest_dir / "live_lane_order_preset_bundle.json"
+    if bundle_file.exists():
+        bundle_file.unlink()
+    (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": _NOW.isoformat(),
+                "scan_id": "scan-empty-ok",
+                "feed_sources": ["alpaca_sip"],
+                "entries": [],
+                "macro_regime": {"regime": 0},
+            }
+        ),
+        encoding="utf-8",
+    )
+    good = tickets.run_preset_setup_automation(
+        manifest_dir=manifest_dir,
+        out_dir=out_dir,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        now_utc=_NOW,
+        live_intake=False,
+    )
+    assert good["ok"] is True
+    assert good["refreshed"] is True
+    assert good["input_status"] == "VALID_EMPTY_UNIVERSE"
+    assert good["refresh_status"] == "REFRESHED_EMPTY_UNIVERSE"
+    assert good["tickets_count"] == 0
+
+
+@pytest.mark.parametrize(
+    ("evidence", "expect_staged"),
+    [
+        ({}, False),
+        (MOVER_ADMISSION_EVIDENCE | {"mtf_aligned_count": 1}, False),
+        (MOVER_ADMISSION_EVIDENCE | {"rvol": 1.2, "vol_buildup_ratio": 1}, False),
+        (MOVER_ADMISSION_EVIDENCE | {"disarm_reasons": ["DILUTION_RISK"]}, False),
+        (MOVER_ADMISSION_EVIDENCE, True),
+    ],
+)
+def test_preset_setup_cli_blocks_held_low_evidence_rows_and_admits_control(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    evidence: dict[str, Any],
+    expect_staged: bool,
+) -> None:
+    import sys
+
+    manifest_dir = tmp_path / "manifests"
+    out_dir = manifest_dir / "tv_sota_pack"
+    manifest_dir.mkdir(parents=True)
+    bar_close = _NOW
+    row = {
+        "symbol": "NVDA",
+        "side": "BUY",
+        "last_price": 100.0,
+        "spread_bps": 4.0,
+        "natr_pct": 0.015,
+        "session_move_pct": 4.0,
+        "rvol": 3.0,
+        "extreme_mover_eligible": True,
+        "bar_close_utc": bar_close.isoformat(),
+        **evidence,
+    }
+    entries = [row]
+    (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": _NOW.isoformat(),
+                "feed_sources": ["alpaca_sip"],
+                "entries": entries,
+                "macro_regime": {"regime": 1},
+            }
+        ),
+        encoding="utf-8",
+    )
+    orig_run = tickets.run_preset_setup_automation
+    monkeypatch.setattr(
+        tickets,
+        "run_preset_setup_automation",
+        lambda **kw: orig_run(**kw, now_utc=_NOW, live_intake=False),
+    )
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "tickets.py",
+            "--manifest-dir",
+            str(manifest_dir),
+            "--out-dir",
+            str(out_dir),
+            "--venue",
+            "ALPACA",
+            "--venue-profile",
+            "ALPACA_PAPER_1000",
+            "--max-stage",
+            "1",
+            "--preset-setup",
+        ],
+    )
+    tickets.main()
+    cli_out = json.loads(capsys.readouterr().out)
+    assert cli_out["ok"] is True
+    assert cli_out["paper_only"] is True
+    assert cli_out["live_execution_enabled"] is False
+
+    tv_staged_path = out_dir / "staged_tv_presets.json"
+    tv_staged = (
+        json.loads(tv_staged_path.read_text(encoding="utf-8"))
+        if tv_staged_path.is_file()
+        else {"presets": []}
+    )
+    scan_staged = json.loads((out_dir / "staged_scan_presets.json").read_text(encoding="utf-8"))
+    tv_syms = [p["symbol"] for p in tv_staged.get("presets") or ()]
+    scan_syms = [p["symbol"] for p in scan_staged.get("presets") or ()]
+    if expect_staged:
+        assert tv_syms == ["NVDA"]
+        assert scan_syms == ["NVDA"]
+    else:
+        assert tv_syms == []
+        assert scan_syms == []
+
+
+@pytest.mark.parametrize("live", [False, True])
+@pytest.mark.parametrize(
+    ("preset_hyp", "expected_hyp"),
+    [
+        (None, None),
+        ("", None),
+        ("   ", None),
+        ("wrong-hyp", None),
+        ("exact-hyp", "exact-hyp"),
+    ],
+)
+def test_confirmed_tv_preset_exact_match_hypothesis_on_both_paths(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    live: bool,
+    preset_hyp: str | None,
+    expected_hyp: str | None,
+) -> None:
+    from unittest import mock
+
+    farm_dir = tmp_path / "farm"
+    farm_dir.mkdir(parents=True)
+    farm = _farm(farm_dir)
+    mover = MOVER_ADMISSION_EVIDENCE | {
+        "symbol": "NVDA",
+        "side": "BUY",
+        "last_price": 100.0,
+        "session_move_pct": 4.0,
+        "rvol": 3.0,
+        "extreme_mover_eligible": True,
+        "bar_close_utc": _NOW.isoformat(),
+        "scan_id": "exact-scan",
+        "dossier_hypothesis_id": "exact-hyp",
+    }
+    doc = {
+        "entries": [mover],
+        "macro_regime": {"regime": 1},
+        "scan_id": "exact-scan",
+        "dossier_hypothesis_id": "exact-hyp",
+    }
+    ticket = tickets.build_half_auto_tickets(doc, now_utc=_NOW, venue="ALPACA")["tickets"][0]
+    reason = dict(ticket["tv_alert_preset"]["momentum_trigger_reason"])
+    reason["scan_id"] = "exact-scan"
+    if preset_hyp is None:
+        reason.pop("dossier_hypothesis_id", None)
+    else:
+        reason["dossier_hypothesis_id"] = preset_hyp
+    preset_payload = dict(ticket["tv_alert_preset"])
+    preset_payload["momentum_trigger_reason"] = reason
+
+    # Direct helper check matches both confirmed execution paths.
+    direct = paper_farm._verified_preset_lineage(reason, mover)
+    assert direct.get("scan_id") == "exact-scan"
+    assert direct.get("dossier_hypothesis_id") == expected_hyp
+
+    shared_dir = tmp_path / "shared"
+    live_dir = tmp_path / "live"
+    shared_dir.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+    staged = bridge.stage_tv_alert_preset(
+        preset_payload,
+        staged_path=shared_dir / "staged_tv_presets.json",
+        watchlist_path=shared_dir / "missing.json",
+        venue="ALPACA",
+    )
+    (shared_dir / "live_whole_market_movers_manifest.json").write_text(json.dumps(doc))
+    (live_dir / "live_whole_market_movers_manifest.json").write_text(json.dumps(doc))
+
+    quote = SimpleNamespace(bid_price=100.0, ask_price=100.01, timestamp=_NOW)
+    data = SimpleNamespace(get_stock_latest_quote=lambda _: {"NVDA": quote})
+    monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
+    monkeypatch.setattr(execution, "PaperFarmCoordinator", lambda _: farm)
+    monkeypatch.setattr(ExtremeMoverScanner, "from_env", lambda: SimpleNamespace(data_client=data))
+
+    if live:
+        sim = tiers._live_sim(session="RTH")
+        sim.set_price("NVDA", "100")
+        farm, _ = tiers._live_farm(live_dir, sim)
+        live_staged = dict(staged)
+        live_staged["venue_profile"] = execution.engine.LIVE_TIERED_VENUE_ID
+        with (
+            mock.patch.object(
+                execution,
+                "_load_staged_tv_preset",
+                return_value=(live_staged, shared_dir / "staged_tv_presets.json"),
+            ),
+            mock.patch.object(execution.runner, "verify_live_environment", return_value=False),
+            mock.patch.object(execution, "cost_calibration_allows_entry", return_value=True),
+        ):
+            result = execution.submit_confirmed_tv_preset_live(
+                shared_dir,
+                live_manifest_dir=live_dir,
+                alert_id=staged["alert_id"],
+                qty=1,
+                now_utc=_NOW,
+                dry_run=False,
+                farm=farm,
+                data_client=data,
+            )
+    else:
+        result = execution.submit_confirmed_tv_preset_paper(
+            shared_dir, alert_id=staged["alert_id"], now_utc=_NOW
+        )
+    assert result["submitted"]
+    db_path = farm.lanes[result["lane_account"]].duckdb_path
+    with paper_farm.open_bounded_duckdb(db_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT dossier_hypothesis_id, scan_id FROM paper_entry_decisions"
+        ).fetchall() == [(expected_hyp, "exact-scan")]
+
+
+def test_mode_b_provenance_rejects_stale_command_and_timestamp_with_matching_digest(
+    tmp_path: Path,
+) -> None:
+    import copy
+
+    from tests import test_github_landing_governance as gov
+
+    fresh_ts = datetime(2026, 12, 16, 3, 30, 0, tzinfo=UTC)
+    stale_ts = datetime(2026, 12, 16, 1, 27, 14, tzinfo=UTC)
+    base_ids = [f"tests/test_base.py::test_b{i}" for i in range(5)]
+    base_durs = {nid: 0.1 for nid in base_ids}
+    added_ids = [
+        "tests/test_item1143_publication.py::test_a",
+        "tests/test_wave24_lineage_clock_tv_parity.py::test_b",
+    ]
+    merged_durs = {**base_durs, added_ids[0]: 0.12, added_ids[1]: 0.34}
+    xml_bytes = (
+        '<?xml version="1.0" encoding="utf-8"?>'
+        f'<testsuites><testsuite name="pytest" tests="2" timestamp="{fresh_ts.isoformat()}">'
+        '<testcase classname="tests.test_item1143_publication" name="test_a" time="0.12"/>'
+        '<testcase classname="tests.test_wave24_lineage_clock_tv_parity" '
+        'name="test_b" time="0.34"/>'
+        "</testsuite></testsuites>"
+    ).encode()
+    xml_rel = ".github/test-durations-delta.xml"
+    (tmp_path / ".github").mkdir(parents=True)
+    (tmp_path / xml_rel).write_bytes(xml_bytes)
+    xml_sha = hashlib.sha256(xml_bytes).hexdigest()
+
+    base_anchor = {
+        "schema_version": gov.TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+        "source_mode": "main_push_green",
+        "workflow_file": ".github/workflows/ci.yml",
+        "event": "push",
+        "head_branch": "main",
+        "conclusion": "success",
+        "run_id": 49699999999,
+        "run_attempt": 1,
+        "head_sha": "a" * 40,
+        "checkout_sha": "a" * 40,
+        "tree_sha": "b" * 40,
+        "completed_at": stale_ts.isoformat(),
+        "expected_shard_count": 5,
+        "pair_count": len(base_durs),
+        "pairs_sha256": gov._compute_test_durations_pairs_sha256(base_durs),
+        "junit_artifacts": {
+            f"junit-shard-{idx}": {
+                "source_run_id": 49699999999,
+                "shard_index": idx,
+                "job_id": 153000000000 + idx,
+                "job_conclusion": "success",
+                "artifact_id": 16940000000 + idx,
+                "zip_sha256": f"{idx:064x}",
+                "xml_sha256": f"{idx + 100:064x}",
+                "classed_node_count": 1,
+                "shard_pairs_sha256": gov._compute_test_durations_pairs_sha256(
+                    {base_ids[idx - 1]: base_durs[base_ids[idx - 1]]}
+                ),
+            }
+            for idx in range(1, 6)
+        },
+    }
+    base_anchor = gov._seal_provenance_receipt(base_anchor)
+
+    def _build_receipt(cmd: str, measured: str) -> dict[str, Any]:
+        prov = {
+            "schema_version": gov.TEST_DURATIONS_PROVENANCE_SCHEMA_VERSION,
+            "source_mode": "main_push_green_plus_local_delta",
+            "base_anchor": copy.deepcopy(base_anchor),
+            "local_delta": {
+                "attribution": "local_single_process_pytest_junit",
+                "command": cmd,
+                "conclusion": "success",
+                "measured_at": measured,
+                "base_pair_count": len(base_durs),
+                "base_pairs_sha256": base_anchor["pairs_sha256"],
+                "unchanged_pair_count": len(base_durs),
+                "added_node_ids": list(added_ids),
+                "removed_node_ids": [],
+                "junit_xml_path": xml_rel,
+                "junit_xml_sha256": xml_sha,
+                "delta_pairs_sha256": gov._compute_test_durations_pairs_sha256(
+                    {nid: merged_durs[nid] for nid in added_ids}
+                ),
+            },
+            "pair_count": len(merged_durs),
+            "pairs_sha256": gov._compute_test_durations_pairs_sha256(merged_durs),
+        }
+        return gov._seal_provenance_receipt(prov)
+
+    # Negative fixture 1: stale command omitting added file (with matching XML & pair digests).
+    stale_cmd_prov = _build_receipt(
+        f"pytest -p no:xdist --junitxml={xml_rel} tests/test_item1143_publication.py",
+        fresh_ts.isoformat(),
+    )
+    with pytest.raises(ValueError, match="omits added test files"):
+        gov._validate_test_durations_provenance(
+            merged_durs,
+            stale_cmd_prov,
+            repo_root=tmp_path,
+            now_utc=fresh_ts + timedelta(seconds=5),
+            verified_commit_tree_sha="b" * 40,
+        )
+
+    # Negative fixture 2: stale timestamp predating XML run (with matching XML & pair digests).
+    stale_time_prov = _build_receipt(
+        f"pytest -p no:xdist --junitxml={xml_rel} "
+        "tests/test_item1143_publication.py tests/test_wave24_lineage_clock_tv_parity.py",
+        stale_ts.isoformat(),
+    )
+    with pytest.raises(ValueError, match="predates JUnit XML testsuite timestamp"):
+        gov._validate_test_durations_provenance(
+            merged_durs,
+            stale_time_prov,
+            repo_root=tmp_path,
+            now_utc=fresh_ts + timedelta(seconds=5),
+            verified_commit_tree_sha="b" * 40,
+        )
+
+    # Positive control: genuine fresh command + fresh timestamp >= XML timestamp.
+    fresh_prov = _build_receipt(
+        f"pytest -p no:xdist --junitxml={xml_rel} "
+        "tests/test_item1143_publication.py tests/test_wave24_lineage_clock_tv_parity.py",
+        (fresh_ts + timedelta(seconds=2)).isoformat(),
+    )
+    gov._validate_test_durations_provenance(
+        merged_durs,
+        fresh_prov,
+        repo_root=tmp_path,
+        now_utc=fresh_ts + timedelta(seconds=5),
+        verified_commit_tree_sha="b" * 40,
+    )
 
 
 def test_risk_kernel_unchanged() -> None:

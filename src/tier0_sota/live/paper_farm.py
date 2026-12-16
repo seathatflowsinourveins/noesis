@@ -1710,7 +1710,7 @@ def _verified_preset_lineage(
         return lineage
     manifest_hyp = manifest_lineage.get("dossier_hypothesis_id")
     preset_hyp = _decision_lineage(preset_reason).get("dossier_hypothesis_id")
-    if manifest_hyp and (preset_hyp is None or preset_hyp == manifest_hyp):
+    if manifest_hyp and preset_hyp == manifest_hyp:
         lineage["dossier_hypothesis_id"] = manifest_hyp
     return lineage
 

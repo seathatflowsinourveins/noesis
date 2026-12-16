@@ -801,6 +801,209 @@ def test_justfile_seamless_e2e_recipes_present() -> None:
     assert "scripts/build_persymbol_mtf_playback_manifest.py" in jf
 
 
+_OFFLINE_JUSTFILE = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
+
+
+def _run_offline_recipe(tmp_path: pathlib.Path, recipe: str, body: str, *, accept: bool) -> None:
+    # Resolve project tools before isolating HOME from mise's shim configuration.
+    path = os.environ["PATH"]
+    if "mise/shims" in path:
+        mise = shutil.which("mise")
+        assert mise
+        bins = subprocess.check_output(
+            [mise, "bin-paths", "just", "uv", "jq"], cwd=REPO_ROOT, text=True
+        )
+        path = os.pathsep.join([*bins.splitlines(), path])
+    just = shutil.which("just", path=path)
+    assert just
+    (tmp_path / "justfile").write_text(
+        f"{recipe}:\n    #!/usr/bin/env bash\n    set -euo pipefail\n{body}\n", encoding="utf-8"
+    )
+    thread_vars = _OFFLINE_JUSTFILE.split('pytest_thread_vars := "', 1)[1].split('"')[0].split()
+    result = subprocess.run(
+        [just, recipe],
+        cwd=tmp_path,
+        env={
+            "PATH": os.pathsep.join((str(pathlib.Path(sys.executable).parent), path)),
+            **dict.fromkeys(thread_vars, "1"),
+            "HOME": str(tmp_path),
+            "TMPDIR": str(tmp_path),
+            "VIRTUAL_ENV": sys.prefix,
+            "PYTHONPATH": os.pathsep.join((str(REPO_ROOT), str(REPO_ROOT / "src"))),
+            "UV_OFFLINE": "1",
+            "LIVE_EXECUTION_ENABLED": "false",
+        },
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    assert (result.returncode == 0) == accept, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(".", id="writer"),
+        pytest.param('.steps[0].status = "completed"', id="completed"),
+        pytest.param('.steps[0].status = "failed"', id="failed"),
+        pytest.param(".steps[0].status = null", id="null-status"),
+        pytest.param(".steps[0].produced = [null]", id="null-produced"),
+        pytest.param('.steps[0].produced = ["other"]', id="wrong-produced"),
+        pytest.param(".artifact_ids = [null]", id="null-artifact"),
+        pytest.param('.artifact_ids = [""]', id="empty-artifact"),
+        pytest.param('.steps[0].skill = "vcp-screener"', id="wrong-skill"),
+        pytest.param('.steps[0].executor = "swing_vcp_screen"', id="wrong-executor"),
+        pytest.param("., .", id="duplicate"),
+    ],
+)
+def test_replay_receipt(tmp_path: pathlib.Path, change: str) -> None:
+    # First required step from the pinned replay, workflow and writer, in isolation.
+    step = {
+        "step": 1,
+        "skill": "drawdown-circuit-breaker",
+        "executor": "swing_circuit_breaker",
+        "executor_mode": "native_cli",
+        "gate_policy": "continue",
+        "consumed": [],
+        "produced": ["circuit_breaker_decision"],
+    }
+    report = {
+        "schema_version": 1,
+        "workflow_id": "swing-opportunity-daily",
+        "variant": "required-only",
+        "network_policy": "offline-input-required",
+        "status": "completed",
+        "steps": [step],
+        "artifact_ids": step["produced"],
+    }
+    (tmp_path / "report").write_text(json.dumps(report))
+    (tmp_path / "replay.yaml").write_text(
+        "variants: {required-only: {enabled_steps: [1]}}\n"
+        "steps:\n  - step: 1\n    executor: swing_circuit_breaker\n"
+        "    output_files:\n      circuit_breaker_decision:\n"
+        "        canonical: 01_circuit_breaker_decision.json\n"
+    )
+    (tmp_path / "workflows").mkdir()
+    (tmp_path / "workflows/swing-opportunity-daily.yaml").write_text(
+        "steps:\n  - step: 1\n    skill: drawdown-circuit-breaker\n"
+        "    produces: [circuit_breaker_decision]\n"
+    )
+    check = _OFFLINE_JUSTFILE.split('diff -qr "$expected" "$tmp/$variant"\n', 1)[1].split(
+        "\n    done", 1
+    )[0]
+    body = f"""    tmp=. cases=. src=. variant=required-only
+    jq '{change}' report > "$variant.json"
+{check}"""
+    _run_offline_recipe(
+        tmp_path, "skill-replay", body, accept=change in (".", '.steps[0].status = "completed"')
+    )
+
+
+@pytest.fixture(scope="module")
+def offline_sim_files(tmp_path_factory: pytest.TempPathFactory) -> pathlib.Path:
+    path = tmp_path_factory.mktemp("sim")
+    with patch.object(e2e, "scan_forbidden_live_ports_ss_and_proc", return_value=[]):
+        e2e.run_adr0040_e2e(
+            mode="sim",
+            output_path=path / "manifest",
+            ledger_path=path / "ledger",
+            playback_manifest_path=path / "synthetic",
+        )
+    return path
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        pytest.param(".", id="writer"),
+        pytest.param("del(.generated_at_utc)", id="missing"),
+        pytest.param('.generated_at_utc = "2000-01-01T00:00:00Z"', id="stale"),
+        pytest.param('.generated_at_utc = "2100-01-01T00:00:00Z"', id="future"),
+        pytest.param('.generated_at_utc = "bad"', id="invalid"),
+        pytest.param('.generated_at_utc |= split("+")[0]', id="naive"),
+        pytest.param('.risk_kernel_sha256 = "bad"', id="risk"),
+        pytest.param(".orders_placed_count = 1", id="orders"),
+        pytest.param(".unprotected_shares_count = 1", id="unprotected"),
+        pytest.param("., .", id="duplicate"),
+    ],
+)
+def test_sim_receipt(tmp_path: pathlib.Path, offline_sim_files: pathlib.Path, change: str) -> None:
+    _check_sim(tmp_path, offline_sim_files, change=change, accept=change == ".")
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        'touch "$ledger"',
+        'ln -s "$HOME/missing" "$ledger"',
+        'ln -s "$HOME/missing" "$manifest"',
+        'mv "$root/manifests" "$HOME/out"; ln -s "$HOME/out" "$root/manifests"',
+    ],
+    ids=["ledger", "dangling-ledger", "dangling-manifest", "parent"],
+)
+def test_preexisting_sim_paths(
+    tmp_path: pathlib.Path, offline_sim_files: pathlib.Path, fault: str
+) -> None:
+    _check_sim(tmp_path, offline_sim_files, before=fault)
+    assert not (tmp_path / "started").exists()
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        pytest.param('rm "$ledger"', id="missing-ledger"),
+        pytest.param(': > "$ledger"', id="empty-ledger"),
+        pytest.param('rm "$ledger"; mkdir "$ledger"', id="directory-ledger"),
+        pytest.param('mv "$ledger" "$HOME/out"; ln -s "$HOME/out" "$ledger"', id="redirect-ledger"),
+        pytest.param(
+            'mv "$manifest" "$HOME/out"; ln -s "$HOME/out" "$manifest"', id="redirect-manifest"
+        ),
+        pytest.param(
+            'mv "$root/manifests" "$HOME/out"; ln -s "$HOME/out" "$root/manifests"', id="parent"
+        ),
+        pytest.param('rm "$manifest"', id="missing-manifest"),
+        pytest.param(': > "$manifest"', id="empty-manifest"),
+        pytest.param('rm "$manifest"; mkdir "$manifest"', id="directory-manifest"),
+    ],
+)
+def test_sim_output_paths(
+    tmp_path: pathlib.Path, offline_sim_files: pathlib.Path, fault: str
+) -> None:
+    _check_sim(tmp_path, offline_sim_files, after=fault)
+
+
+def _check_sim(
+    tmp_path: pathlib.Path,
+    offline_sim_files: pathlib.Path,
+    *,
+    change: str = ".",
+    before: str = ":",
+    after: str = ":",
+    accept: bool = False,
+) -> None:
+    check = _OFFLINE_JUSTFILE.split("    just pine-ci\n", 1)[1].split("    just test ", 1)[0]
+    # Rebind the genuine fixture to this invocation before applying one fault.
+    body = f"""    root=$(cd "$(mktemp -d)" && pwd -P)
+    mkdir "$root/manifests"
+    ledger="$root/manifests/adr0040_e2e_ledger.duckdb"
+    manifest="$root/manifests/adr0040_sim_e2e_manifest.json"
+    {before}
+{check}"""
+    fixture = f"""touch "$HOME/started"
+    cp "{offline_sim_files}/ledger" "$ledger"
+    now=$(python -c 'from datetime import UTC, datetime; print(datetime.now(UTC).isoformat())')
+    jq --arg now "$now" --arg path "$ledger" '
+      .generated_at_utc=$now | .duckdb_ledger_path=$path | ({change})
+    ' "{offline_sim_files}/manifest" > "$manifest"
+    {after}"""
+    assert check.count("    just e2e-sim\n") == 1
+    _run_offline_recipe(
+        tmp_path, "e2e-offline", body.replace("just e2e-sim", fixture), accept=accept
+    )
+    if before == ":":
+        assert (tmp_path / "started").exists()
+
+
 def test_dagster_mcp_and_compounding_loop_stage4_telemetry_convergence(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: pathlib.Path,

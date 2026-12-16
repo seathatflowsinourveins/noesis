@@ -805,18 +805,18 @@ def _parse_manifest_timestamp(raw: Any) -> datetime | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=UTC)
+        return None
     return dt.astimezone(UTC)
 
 
 def _scenario_timestamp(raw: Mapping[str, Any]) -> datetime | None:
     """Use only the source observation clock, never wall time or file modification time."""
-    for key in ("as_of_utc", "bar_close_utc", "timestamp_utc", "timestamp", "generated_at_utc"):
+    for key in ("as_of_utc", "bar_close_utc", "timestamp_utc", "timestamp"):
         value = raw.get(key)
         if isinstance(value, datetime):
-            return value.astimezone(UTC) if value.tzinfo else value.replace(tzinfo=UTC)
-        if (stamp := _parse_manifest_timestamp(value)) is not None:
-            return stamp
+            return value.astimezone(UTC) if value.tzinfo else None
+        if value is not None:
+            return _parse_manifest_timestamp(value)
     return None
 
 
@@ -946,7 +946,7 @@ def prepare_canonical_input_frame(
             raw.get("is_true_anchored_vwap") is False
             or anchor_kind.startswith("SESSION_VWAP")
             or (prior is not None and prior != "OBSERVED_ANCHORED_VWAP")
-            or (is_canonical_row and prior is None)
+            or (prior is None and raw.get("is_true_anchored_vwap") is not True)
         ):
             if measured_vwap is None and measured_vwap_natr is None:
                 measured_vwap = measured_avwap
@@ -1159,8 +1159,15 @@ def _merge_canonical_rows(base: dict[str, Any], incoming: dict[str, Any]) -> dic
     inc_scan = str(incoming.get("_scan_id") or "").strip()
     same_scan = bool(base_scan and inc_scan and base_scan == inc_scan)
     previous, current = base["_timestamp"], incoming["_timestamp"]
-    if not same_scan and previous is not None and current is not None and previous != current:
-        return incoming if current > previous else base
+    if previous is None or current is None:
+        # Undated records can carry static classification, never combine them with
+        # a dated observation or splice technical evidence across unknown clocks.
+        if previous is not None or current is not None:
+            return incoming if current is not None else base
+        if base_scan or inc_scan:
+            return base
+    elif not same_scan and (base_scan or inc_scan or previous != current):
+        return incoming if (current, inc_scan) > (previous, base_scan) else base
     merged = dict(base)
     if merged["_timestamp"] is None or (
         same_scan and incoming.get("_has_bar_close") and not merged.get("_has_bar_close")
@@ -1483,7 +1490,8 @@ def compute_all_market_5pillar_polars(
         (minute >= 0) & ~minute.is_between(570, 960, closed="left")
     )
     meta_trend = (
-        (pl.col("mtf_aligned_intervals") == 5)
+        (minute >= 0)
+        & (pl.col("mtf_aligned_intervals") == 5)
         & (pl.col("sigma_breakout").abs() >= 2.0)
         & (pl.col("avwap_provenance") == "OBSERVED_ANCHORED_VWAP")
     )
@@ -1752,7 +1760,7 @@ SELECT
         WHEN UPPER(session) <> 'RTH' OR _minute_et BETWEEN 0 AND 569 OR _minute_et >= 960
             THEN 'EXTENDED_24X5'
         WHEN _minute_et >= 950 THEN 'COMPULSORY_TRIM_1550_GUARD'
-        WHEN mtf_aligned_intervals = 5 AND ABS(sigma_breakout) >= 2.0
+        WHEN _minute_et >= 0 AND mtf_aligned_intervals = 5 AND ABS(sigma_breakout) >= 2.0
             AND avwap_provenance = 'OBSERVED_ANCHORED_VWAP' THEN 'HIGH_TECH_META_TREND'
         WHEN _minute_et BETWEEN 570 AND 629 THEN 'MORNING_SURGE_0930_1030'
         WHEN _minute_et >= 900 THEN 'EOD_SURGE_1500_1600'
@@ -2105,6 +2113,8 @@ def _identity(raw: tuple[bytes, bytes], doc: dict[str, Any]) -> dict[str, Any]:
     universe = rc._nonneg_int(sweep["universe_scanned"])
     qualifying = rc._nonneg_int(sweep["qualifying_movers_count"])
     candidates = rc._nonneg_int(ranking["summary"]["total_candidates"])
+    observed = rc._nonneg_int(sweep["observed_snapshots"])
+    admitted = rc._nonneg_int(sweep["admitted_snapshots"])
     if (
         session == "CLOSED"
         or session != ranking["active_session"]
@@ -2114,8 +2124,15 @@ def _identity(raw: tuple[bytes, bytes], doc: dict[str, Any]) -> dict[str, Any]:
         or not universe
         or qualifying is None
         or not len(doc["full_market_top_movers"]) <= qualifying <= universe
-        or not candidates
-        or candidates > ranking["universe_scanned"]
+        or not rc.is_valid_sha256_hex(sweep["membership_sha256"])
+        or not observed
+        or observed > universe
+        or admitted is None
+        or not qualifying <= admitted <= observed
+        or candidates is None
+        or candidates < admitted
+        or (not candidates and (observed != universe or ranking["disarmed_symbols"]))
+        or ranking["universe_scanned"] != max(universe, candidates)
         or rc._nonneg_int(ranking["summary"]["disarmed_count"]) != len(ranking["disarmed_symbols"])
         or rc._nonneg_int(doc["ranked_count"]) != len(doc["entries"])
         or rc._nonneg_int(ranking["summary"]["top_ranked_count"]) != len(ranking["top_candidates"])
@@ -2135,6 +2152,9 @@ def _identity(raw: tuple[bytes, bytes], doc: dict[str, Any]) -> dict[str, Any]:
         "sweep_floor_usd": sweep["min_price_usd"],
         "qualifying_count": qualifying,
         "candidate_count": candidates,
+        "admitted_snapshots": admitted,
+        "observed_snapshots": observed,
+        "membership_sha256": sweep["membership_sha256"],
         "movers_sha256": hashlib.sha256(raw[0]).hexdigest(),
         "ranking_sha256": hashlib.sha256(raw[1]).hexdigest(),
     }
@@ -2345,6 +2365,8 @@ def write_all_market_5pillar_parquets(
     source_path: Path,
     serialized: str,
     snapshots: Mapping[str, Any],
+    admitted_symbols: frozenset[str],
+    combined_symbols: frozenset[str],
     previous_closes: Mapping[str, float],
     bar_closes: Mapping[str, float],
     qualifying_count: int,
@@ -2357,12 +2379,46 @@ def write_all_market_5pillar_parquets(
     if source_path != manifest_dir / _MOVERS or raw[0] != serialized.encode():
         raise ValueError("Unmatched scanner source")
     source = json.loads(raw[0])
+    from tier0_sota.live.scanner import sweep_membership_digest
+
     identity = _identity(raw, source)
+    qualifying = rows[:qualifying_count]
+    combined = {
+        row["symbol"]
+        for key in (
+            "entries",
+            "early_stage_ignition_movers",
+            "full_market_top_movers",
+            "first_hint_unusual_volume_movers",
+            "unusual_volume_anomalies",
+        )
+        for row in source[key]
+    }
+    candidates = admitted_symbols | combined_symbols
     if (
         not snapshots
-        or len(snapshots) > identity["universe_scanned"]
-        or len(set(snapshots).union(r["symbol"] for r in rows[qualifying_count:]))
-        != identity["candidate_count"]
+        or len(snapshots) != identity["observed_snapshots"]
+        or sweep_membership_digest(snapshots, qualifying) != identity["membership_sha256"]
+        or admitted_symbols
+        != {s for s, row in snapshots.items() if row["quote_reject_reason"] is None}
+        or len(admitted_symbols) != identity["admitted_snapshots"]
+        or combined_symbols != combined
+        or (combined & snapshots.keys()) - admitted_symbols
+        or len(candidates) != identity["candidate_count"]
+        or (
+            not candidates
+            and not rc.evaluate_clock_freshness(
+                identity["scan_clock_evidence"], rc.capture_observer_clock_evidence()
+            )["available"]
+        )
+        or any(r["symbol"] not in candidates for r in rows)
+        or any(r["symbol"] not in admitted_symbols for r in qualifying)
+        or any(
+            row["symbol"] != key
+            or row["as_of_utc"] != identity["source_generated_at_utc"]
+            or row.get("scan_id", identity["scan_id"]) != identity["scan_id"]
+            for key, row in snapshots.items()
+        )
         or qualifying_count != identity["qualifying_count"]
         or not _current(identity, now_utc or datetime.now(UTC))
         or any(
@@ -2381,9 +2437,9 @@ def write_all_market_5pillar_parquets(
         raise ValueError("Incomplete or mixed scan")
     # 977/e34125. The full sweep observes prices even for symbols outside all
     # published pools. Missing snapshots do not identify a halt or a missing close.
-    identity["observed_snapshots"] = len(snapshots)
     identity["below_sweep_floor"] = sum(
-        row["last_price"] < identity["sweep_floor_usd"] for row in snapshots.values()
+        row["last_price"] is not None and row["last_price"] < identity["sweep_floor_usd"]
+        for row in snapshots.values()
     )
     # #423. Pair the sweep, entries and both ranking sources with one verified scan.
     ranked = compute_all_market_5pillar_polars(
@@ -2473,7 +2529,12 @@ def load_live_all_market_5pillar_snapshot(
         record = json.loads(receipt)
         observed = rc._nonneg_int(record["observed_snapshots"])
         below = rc._nonneg_int(record["below_sweep_floor"])
-        if not observed or below is None or not below <= observed <= identity["universe_scanned"]:
+        if (
+            not observed
+            or observed != identity["observed_snapshots"]
+            or below is None
+            or not below <= observed <= identity["universe_scanned"]
+        ):
             return result
         identity.update(observed_snapshots=observed, below_sweep_floor=below)
         content = [(directory / name).read_bytes() for name in _FILES]

@@ -75,8 +75,10 @@ def _make_stub_scanner() -> tuple[ExtremeMoverScanner, datetime]:
         px = 29.5 if sym == "VIXY" else float(bars_map[sym][-1].close)
         dvol = 120_000.0 if sym == "VIXY" else sum(float(b.volume) for b in bars_map[sym])
         snaps[sym] = SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
-            latest_quote=SimpleNamespace(bid_price=px * 0.9995, ask_price=px * 1.0005),
+            latest_trade=SimpleNamespace(price=px, timestamp=now_utc),
+            latest_quote=SimpleNamespace(
+                timestamp=now_utc, bid_price=px * 0.9995, ask_price=px * 1.0005
+            ),
             daily_bar=SimpleNamespace(open=px * 0.99, close=px, volume=dvol, vwap=px * 0.995),
             previous_daily_bar=SimpleNamespace(close=pc, volume=1_500_000.0),
         )
@@ -927,9 +929,9 @@ def test_installed_wheel_site_packages_layout_resolves_and_scans_offline(tmp_pat
                 "        else sum(float(b.volume) for b in bars_map[sym])",
                 "    )",
                 "    snaps[sym] = SimpleNamespace(",
-                "        latest_trade=SimpleNamespace(price=px),",
+                "        latest_trade=SimpleNamespace(price=px, timestamp=now_utc),",
                 "        latest_quote=SimpleNamespace(",
-                "            bid_price=px * 0.9995, ask_price=px * 1.0005",
+                "            timestamp=now_utc, bid_price=px * 0.9995, ask_price=px * 1.0005",
                 "        ),",
                 "        daily_bar=SimpleNamespace(",
                 "            open=px * 0.99, close=px, volume=dvol, vwap=px * 0.995",

@@ -8,7 +8,7 @@ Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & p
 
 - **Non-Repainting Pine v6:** All 4 scripts in `pine/` enforce `barstate.isconfirmed`, `gaps=barmerge.gaps_off`, and `lookahead=barmerge.lookahead_off`.
 - **Fail-Closed Alert Bridge:** Every inbound alert validates against Draft 2020-12 `src/tier0_sota/tv/schema_v1.json` in `src/tier0_sota/tv/bridge.py` (`TvAlertV1`, `extra="forbid"`) with `qty = 1`, `semi_auto_confirmed = false`, `60s` re-entry cooldown, exact `Decimal` Rule-612 inward stops (`<= 2.00%` cap, Z3-proven in `evals/formal_risk_z3.py`), `MAX_INPUT_AGE_MS = 900_000` (15m) on `--live-intake`, and fail-closed live endpoint refusal (`paper-api` / Paper `:4002` only).
-- **Zero Custom HTTP Server & Zero CDP Boundary:** `rules/zero_self_invention.yml` (`no-custom-dashboard-server`, `no-raw-http-socket-in-src`) prohibits custom Python HTTP webhook servers, and [ADR-0027](adr/ADR-0027.md) blocks TradingView Desktop CDP attachment (`:9223`), unofficial scrapers, and proprietary SaaS webhook relays (including TradersPost's commercial SaaS relay). For official first-party watchlist CRUD, alert management, and Pine v6 compilation/backtesting without CDP, connect TradingView's hosted Streamable HTTP + OAuth 2.1 MCP (`https://mcp.tradingview.com/mcp`) at the user/IDE level (see Section 7). Live auto-refreshing analytics run via upstream `L10` portals (`FINOS Workspace :1420`, `OpenBB :16902`, `Caddy :8793/tv_sota_pack/`, `DuckDB SQL UI :4213`, `Grafana :3001`, `Dagster :3000`).
+- **Zero Custom HTTP Server & Zero CDP Boundary:** `rules/zero_self_invention.yml` (`no-custom-dashboard-server`, `no-raw-http-socket-in-src`) prohibits custom Python HTTP webhook servers, and [ADR-0027](adr/ADR-0027.md) blocks TradingView Desktop CDP attachment (`:9223`), unofficial scrapers, and proprietary SaaS webhook relays (including TradersPost's commercial SaaS relay). For official first-party watchlist CRUD, alert management, and Pine v6 compilation/backtesting without CDP, connect TradingView's hosted Streamable HTTP + OAuth 2.1 MCP (`https://mcp.tradingview.com/mcp`) at the user/IDE level (see Section 7). Live auto-refreshing analytics run via upstream `L10` portals (`FINOS Workspace :11420`, `OpenBB :16900`, `Caddy :18793/tv_sota_pack/`, `DuckDB SQL UI :4213`, `Grafana :13001`, `Dagster :13000`).
 - **Paper-Only Capacity vs Dormant Stage-5 Reference Spec (`src/tier0_sota/engine.py:EXECUTION_VENUE_PROFILES`, [ADR-0020](adr/ADR-0020.md)):**
 
 | Venue Profile | Environment | Rate Limit | Exit Reserve | Status |
@@ -20,11 +20,11 @@ Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & p
 
 ---
 
-TV launchers supply `TIER0_ALPACA_RPM=1000` by default. Standalone tickets use Paper Farm’s standard 200 RPM profile when the setting is missing or invalid. Paper Farm validates configured profile names and numeric limits.
+The shell tickets, handles and E2E launchers supply `TIER0_ALPACA_RPM=1000` by default. Standalone tickets use Paper Farm’s standard 200 RPM profile when the setting is missing or invalid. Paper Farm validates configured profile names and numeric limits.
 
 ## 2. Four-Script Non-Repainting Pine v6 Suite (`pine/*.pine`)
 
-The four scripts expose **48 executable `alertcondition()` hooks** in the order below (`26/0/4/18`). Strategy order-fill messages and `alert()` calls are counted separately. The strategy retains `calc_on_order_fills=true` for immediate fill protection and isolates fill recalculations from confirmed-bar decisions. Keep telemetry-only defaults.
+The four scripts expose **48 display-only `alertcondition()` hooks** in the order below (`26/0/4/18`). Strategy order-fill messages and `alert()` calls are counted separately. The strategy retains `calc_on_order_fills=true` for immediate fill protection and isolates fill recalculations from confirmed-bar decisions. Keep telemetry-only defaults.
 
 | Script | Kind / Pane | Role & Alert Emission |
 |---|---|---|
@@ -37,15 +37,15 @@ The four scripts expose **48 executable `alertcondition()` hooks** in the order 
 
 ## 3. Ticket Pack Outputs & Auto-Synced Portals
 
-Every 60s via WSL2 systemd `tier0-paper-farm-observe.timer` (or on demand via `just tv-sync` / `just paper-farm`), `src/tier0_sota/live/runner.py` invokes `src/tier0_sota/tv/tickets.py:refresh_tickets_from_paths()` and writes the ticket pack into `Z:\sota-data\manifests\tv_sota_pack\` (served read-only at `http://127.0.0.1:8793/tv_sota_pack/`):
+With the configured 45-second WSL2 `tier0-paper-farm-observe.timer` or on demand, `src/tier0_sota/live/runner.py` invokes `src/tier0_sota/tv/tickets.py:refresh_tickets_from_paths()` and writes the ticket pack under the native `$TIER0_DATA_ROOT/manifests/tv_sota_pack/` (configured read-only loopback URL `http://127.0.0.1:18793/tv_sota_pack/`):
 
 1. The ticket pack retains the movers-first, landscape extreme movers and high-liquidity mid/large cap section files. The display publisher owns the private six-section watchlist and v2 sync payload. A reader must verify both files and their matching receipts before using the display.
 2. `live_half_auto_tickets.json` + `LIVE_HALF_AUTO_ORDER_TICKETS.md` — Active extreme-mover tickets (strict `<60s` bar freshness + XNYS session match, `TvAlertV1`-validated) + standby Rule-612 presets + manual Pine staged section.
 3. `tv_order_presets.json` + `TV_ORDER_PRESET_CARDS.md` — `3 x 4` NATR×Session matrix, 8 Omni presets, 4-tier R-lock ladder, copy-ready TV Order Panel cards, and venue order-handle parity metadata (`6,000 rpm` Paper Farm with `ALPACA_PAPER_1000` + `IBKR_PAPER_4002` / `3,600 rpm` at `ALPACA_PAPER_200`; `ALPACA_LIVE_PRO_LINE_1000` `1,000 rpm` ADR-0029 Tier 1–2 standing / Tier 3 gated).
 4. `staged_scan_presets.json` — Scanner-owned `tier0.staged-tv-presets.v1` snapshot (isolated from manual history).
 5. `staged_tv_presets.json` — Manual/Pine alert bridge history (`alert_id`-deduplicated, `semi_auto_confirmed = false`, `qty = 1`).
-6. `finos_tv_cockpit.json` supplies display rows to stock AG Grid / FINOS (`http://127.0.0.1:1420/`). OpenBB serves the catalog at `http://127.0.0.1:16902/widgets.json` with **34 widgets / 6 tabs**. [Tab #6](adr/ADR-0050.md) shows advisory five-pillar ranks and eleven-sector rotation.
-7. `tv_compounding_manifest.json` — Deterministic counts, Paper Farm lane mapping, and 4-script SHA-256 digests feeding `paper_farm_live_performance_manifest.json`, Dagster (`:3000`), Grafana (`:3001`), `nautilus-engine` MCP, and `just reflect` (MLflow/Optuna/DSPy/XERJ).
+6. Keep [five-pillar research](adr/ADR-0052.md) offline. No sector, peer, classification or composite display or rank-derived action is authorized.
+7. `tv_compounding_manifest.json` — Deterministic counts, Paper Farm lane mapping, and 4-script SHA-256 digests feeding `paper_farm_live_performance_manifest.json`, Dagster (`:13000`), Grafana (`:13001`), `nautilus-engine` MCP, and `just reflect` (MLflow/Optuna/DSPy/XERJ).
 8. `tv_half_auto_audit.duckdb` + `tv_staged_presets.parquet` — 30-column DuckDB audit log (incl. `venue_profile` and `status`) + atomic read-only Parquet mirror for DuckDB SQL UI (`http://127.0.0.1:4213/`).
 9. `tier0_omni_sota_24x5.pine`, `tier0_sota_strategy_24x5.pine`, `tier0_market_regime.pine`, `tier0_darkpool_uv_buildup.pine` — SHA-256 synced pack copies.
 
@@ -69,7 +69,7 @@ Every 60s via WSL2 systemd `tier0-paper-farm-observe.timer` (or on demand via `j
 
 ### Layout C — 2-Pane 24/5 Overnight Monitor (`20:00–04:00 ET`, IBKR)
 
-From December 6, 2026, the Pine strategy and ticket presets use the bar-close or ticket clock in New York. The overnight badge reads `20:00-21:00 BOATS-ONLY` until 20:59 ET and `21:00-04:00 SIP 23x5` from 21:00 ET. BOATS remains the Alpaca fallback during SIP hours. Before cutover the full overnight window uses BOATS. The schedule cannot verify which feed supplied a quote. See [ADR-0013](adr/ADR-0013.md) and [ADR-0051](adr/ADR-0051.md).
+`LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE` uses Omni and Darkpool on the left and Regime on the right. The strategy is separate. IBKR schedules `ibkr_overnight` with no BOATS fallback. Omni and Strategy show the bar period separately from the New York close event. A 19:00–20:00 bar ends at the overnight boundary and a 20:00–21:00 bar ends at the SIP boundary. Pine has no XNYS calendar verification. Use the ticket engine for holiday closures. For Alpaca from December 6, 2026, the close event determines the displayed schedule. The overnight badge reads `20:00-21:00 BOATS-ONLY` until 20:59 ET and `21:00-04:00 SIP 23x5` from 21:00 ET. BOATS remains the Alpaca fallback during SIP hours. Before cutover the full overnight window uses BOATS. The schedule cannot verify which feed supplied a quote. See [ADR-0013](adr/ADR-0013.md) and [ADR-0053](adr/ADR-0053.md).
 
 - **Left (`65%`):** Active Mover (`1m`, Ext Hours ON) with `OVERNIGHT_24X5_IBKR` (`<= 1.00%` stop cap, `50 bps` `STOP_LIMIT` collar).
 - **Right (`35%`):** `AMEX:SPY` or `NASDAQ:SOXX` (`5m`) with `T0_MKT_STATUS`.
@@ -129,7 +129,7 @@ bash scripts/tv_console.sh confirm-paper <16-hex-alert-id> --qty 1
 just tv-confirm-live <16-hex-alert-id> --tv-qty 1 --dry-run
 bash scripts/tv_console.sh confirm-live <SYMBOL> --dry-run --qty 1
 
-# 7. Audit DuckDB summary, inspect live portals, and run TV E2E gate
+# 7. Audit the local summary, list configured portals, and run the offline TV checks
 bash scripts/tv_console.sh audit
 bash scripts/tv_console.sh portals
 just tv-e2e
@@ -146,8 +146,8 @@ tv-presets                                     # Display copy-ready TV Order Pre
 tv-ingest -Clipboard -Venue IBKR -LiveIntake   # Validate & stage TV alert JSON from clipboard
 tv-stage -Symbol NVDA -Side SELL -Price 146.85 -StopPrice 148.68 -NatrPct 0.012
 tv-confirm-paper -AlertId <16-hex-alert-id> -DryRun   # Paper-only fnox --profile paper precheck
-tv-portals                                     # Open FINOS :1420, OpenBB :16902, Grafana :3001, Dagster :3000, DuckDB :4213, Caddy :8793
-tv-e2e                                         # Run ruff, ty, and pytest tests/test_tv_automation.py
+tv-portals                                     # Print configured loopback URLs for FINOS :11420, OpenBB :16900, Grafana :13001, Dagster :13000, DuckDB :4213, Caddy :18793
+tv-e2e                                         # Run Ruff, ty and tests/test_tv_automation.py offline
 ```
 
 > **Note:** On Windows, if the checkout's `.venv\Scripts\python.exe` is out of sync, `scripts/tv_console.ps1` automatically falls back to `uv run --no-sync python` or prints actionable repair/WSL2 instructions.
