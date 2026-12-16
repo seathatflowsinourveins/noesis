@@ -5025,14 +5025,14 @@ def test_check_sh_and_precommit_worktree_venv_and_thread_cap_parity(tmp_path: Pa
         (REPO_ROOT / ".pre-commit-config.yaml").read_text(encoding="utf-8")
     )
     all_hook_ids = [hook["id"] for repo in precommit_doc["repos"] for hook in repo["hooks"]]
-    assert len(all_hook_ids) == 14
+    assert len(all_hook_ids) == 15
     local_hooks = {
         hook["id"]: hook
         for repo in precommit_doc["repos"]
         if repo["repo"] == "local"
         for hook in repo["hooks"]
     }
-    for hook_id in ("ty", "ast-grep"):
+    for hook_id in ("ty", "ast-grep", "ast-grep-rules"):
         entry = str(local_hooks[hook_id]["entry"])
         assert "resolve_wsl_uv_project_env" in entry, hook_id
         assert 'for d in "${cands[@]}"' in entry, hook_id

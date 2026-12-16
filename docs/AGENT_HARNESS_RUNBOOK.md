@@ -123,7 +123,7 @@ just orca-fleet-status                         # read-only Orca 1.4.288 fleet st
 just omx-team 4:executor "<task>"              # OMX 0.22.29 parallel team launcher (tmux)
 just omc-interop                               # OMC 5.8.9 + OMX split-pane tmux interop
 just sota-frameworks-audit                     # Orca, Codex speed defaults, OMX (runs `omx doctor`), OMC & skill roots diagnostic audit
-just review-codex origin/main                 # native Codex branch review
+just review-codex-diff origin/main             # read-only Codex branch review (Unix, clean worktree)
 just codex-review /tmp/review.md "<brief>"     # read-only Codex conformance review (--sandbox read-only -o)
 just review-pi "<brief>"                       # read-only Pi JSON review (--exclude-tools blocking 19 write/off-node tools)
 just claude-lane-research                      # Claude Code with opt-in research-plugins.mcp.json (mlflow/optuna/alpaca-paper/tv)
@@ -161,6 +161,8 @@ Use Mode A whenever refreshing `.test_durations` from `main` (never mix JUnit re
    - Map each JUnit `<testcase classname=... name=... time=...>` to its exact full `node_id` (`tests/.../file.py::[Class::]test_name[param]`), ignoring module-level optional-group skips (`classname=""`), enforce canonical `<= 6`-decimal float precision (`float(v) == round(float(v), 6)`), write sorted JSON (`json.dumps(durations, sort_keys=True, indent=4) + "\n"`), compute exact-float `pairs_sha256` (`f"{node_id}\0{float(val)!r}\n"`) and canonical `provenance_sha256`, remove any Mode B delta XML (`.github/test-durations-delta.xml`), update `TEST_DURATIONS_PROVENANCE` in `tests/test_github_landing_governance.py`, verify with `uv run --no-sync pytest -p no:xdist tests/test_github_landing_governance.py -k test_ci_static_gates_are_parallel_and_fail_closed` and `uv run --no-sync python scripts/sync_manifest.py --check`, and remove `/tmp` downloads.
 
 #### Mode B (`main_push_green_plus_local_delta` — Non-Circular Feature PR Refresh When Adding/Removing Tests)
+Keep `base_anchor.expected_shard_count` and its full artifact set tied to the original green push. With `shard_total: 10` in the current workflow, a five-shard anchor still requires jobs labeled `Shard 1/5` through `Shard 5/5` and exactly five matching JUnit artifacts. Switch to ten only when one green ten-shard `main` push supplies all ten jobs and artifacts. Never relabel or combine runs.
+
 Because ordinary CI enforces strict 0-drift bijection without warning-only ceilings, a feature PR that adds or removes tests (e.g. `+26` added / `-11` removed) does **not** wait for a prior green hosted run:
 
 1. **Measure newly added test files locally into a revision-bound repo XML under single-process caps:**

@@ -83,18 +83,20 @@ gitleaks detect --no-git --source . --config .gitleaks.toml --no-banner
 
 ## Native CLI Review & /eval-builder Benchmark Corpus
 
-Use the opposite model family for each PR. The review recipes default to `origin/main`. For stacked work, pass the parent branch as the last argument. The recipes check protected paths and scan the committed review input with Gitleaks before starting a reviewer.
+Use the opposite model family for each PR. These three read-only Unix diff reviews default to `origin/main`. For stacked work, pass the trusted parent branch as the last argument. Before starting a reviewer, each recipe rejects protected paths and runs Gitleaks on the merge base’s `REVIEW.md` and the committed diff through `HEAD`. Changes to the rubric in the PR are part of the patch.
 
 ```bash
 just review-claude
 just review-fable
-just review-codex
-just review-eval-builder
+just review-codex-diff
 ```
 
 - Use `just review-claude` for routine review. Reserve `just review-fable` for critical risk, causality or CI changes. Check usage first and keep total Claude usage **<= 50% of the weekly Fable/Max budget**.
-- Both print reviews pipe the committed `REVIEW.md` and `git diff <base>...HEAD` to `env -u ANTHROPIC_API_KEY claude --model <model> --effort medium --strict-mcp-config --mcp-config '{"mcpServers":{}}' --tools "" --no-session-persistence -p`. The models are `claude-opus-5-5` and `claude-fable-5-2`, respectively. For interactive review, use `/code-review` in Claude Code.
-- For Claude-authored PRs, `just review-codex` runs `codex review --base <base>` with GPT-6.3-Astra and read-only settings. Use `just codex-review <out> <prompt>` for the existing file-output workflow.
-- For benchmark parity, check that `claude --version` reports Claude Code 2.1.347. `just review-eval-builder` uses the interactive CLI on `PATH` via `env -u ANTHROPIC_API_KEY -u DISABLE_TELEMETRY -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC claude --model claude-opus-5-5`. Enter `/eval-builder` and pair each regression with its fix and a failing boundary case.
+- Both print reviews pipe that rubric and diff to `env -u ANTHROPIC_API_KEY claude --model <model> --effort medium --strict-mcp-config --mcp-config '{"mcpServers":{}}' --tools "" --no-session-persistence -p`. The models are `claude-opus-5-5` and `claude-fable-5-2`, respectively. For interactive review, use `/code-review` in Claude Code.
+- For Claude-authored PRs, `just review-codex-diff` requires a clean worktree, including untracked files. It runs native `codex exec` with `-m gpt-6.3-astra`, a read-only sandbox and MCP disabled, using `review --base <base>`. The existing file-output commands remain `just codex-review <out> <prompt>` and its alias `just review-codex <out> <prompt>`.
+
+### Interactive benchmark setup
+
+`just review-eval-builder` opens an interactive Claude Code session on Unix with normal tool permissions. It takes no base and performs no diff review or Gitleaks preflight. For benchmark parity, check that `claude --version` reports Claude Code 2.1.347. The recipe launches `env -u ANTHROPIC_API_KEY -u DISABLE_TELEMETRY -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC claude --model claude-opus-5-5` on `PATH`. Enter `/eval-builder` and pair each regression with its fix and a failing boundary case.
 
 Benchmark PRs are **#403, #406, #408, #415, #418, #421, #423, #425, #427**.

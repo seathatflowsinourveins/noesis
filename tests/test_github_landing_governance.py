@@ -6006,7 +6006,8 @@ def _verify_test_durations_with_github_evidence(
                 f"Shard job {art_name} (job_id={job_id}) did not succeed: "
                 f"status={api_job.get('status')!r} conclusion={api_job.get('conclusion')!r}"
             )
-        expected_shard_label = f"Shard {idx}/{shard_count}"
+        # Match the source run's full denominator (e.g. 5 must not match 50).
+        expected_shard_label = f"(Shard {idx}/{shard_count})"
         if expected_shard_label not in str(api_job.get("name", "")):
             raise ValueError(
                 f"Shard job {job_id} name {api_job.get('name')!r} missing {expected_shard_label!r}"

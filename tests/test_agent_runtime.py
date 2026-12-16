@@ -587,7 +587,7 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     assert "claude-lane" in just_text and "--strict-mcp-config" in just_text
     assert "claude-lane-research" in just_text and "--with-plugins" in just_text
-    assert "codex-review" in just_text and 'review-codex base="origin/main":' in just_text
+    assert "alias review-codex := codex-review" in just_text
     assert (
         "codex exec --sandbox read-only --strict-config -c mcp_servers.edgartools.enabled=false"
         in just_text
@@ -968,7 +968,8 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
         "omp-review prompt *args:",
     ):
         assert just_text.count(recipe_sig) == 2, f"Expected [unix]+[windows] for {recipe_sig}"
-    assert 'review-codex base="origin/main":' in just_text
+    assert "alias review-codex := codex-review" in just_text
+    assert 'review-codex-diff base="origin/main":' in just_text
     assert '[script("uv", "run", "--no-sync", "python")]' in just_text
     assert '[script("bash", "-euo", "pipefail")]' in just_text
     # Ensure zero shell string interpolation of user parameters in the 12 cross-runtime recipes.
