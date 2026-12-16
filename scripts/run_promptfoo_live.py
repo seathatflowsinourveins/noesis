@@ -36,7 +36,7 @@ import tempfile
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -68,6 +68,7 @@ from evals.banked_api_pool_ledger import (  # noqa: E402
     resolve_pool_monthly_cap_usd,
 )
 from evals.decimal_meter import (  # noqa: E402
+    GEMINI_4_CACHE_WRITE_EFFECTIVE_AT_UTC,
     GOOGLE_API_KEY_ENV,
     GOOGLE_IMPLICIT_CACHE,
     OPENAI_ASTRA_MODEL,
@@ -86,6 +87,7 @@ from evals.decimal_meter import (  # noqa: E402
     compute_prompt_cache_telemetry,
     flush_mlflow_trace_logging,
     google_cache_write_multiplier,
+    google_reservation_pricing_as_of,
     is_single_shot_cache_exempt,
     project_google_worst_case_usd,
     resolve_banked_api_pool_balance,
@@ -470,6 +472,7 @@ def _parse_promptfoo_output_with_cases(
     prior_daily_spend_usd: Decimal = Decimal("0"),
     expected_cases: int | None = None,
     as_of: datetime | None = None,
+    case_as_of: Sequence[datetime | None] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any] | None]]:
     """Return the suite summary and, per result row, its usage map (None when unmeasured)."""
     _validate_required_daily_budget_usd(daily_budget_usd)
@@ -608,7 +611,12 @@ def _parse_promptfoo_output_with_cases(
     if total_cases and not missing_usage_rows and not malformed:
         input_cost = output_cost = full_cost = Decimal("0")
         cumulative = prior_daily_spend_usd
-        for case_usage in case_usages:
+        active_as_of: list[datetime | None] = []
+        for idx, case_usage in enumerate(case_usages):
+            row_as_of = (
+                case_as_of[idx] if case_as_of is not None and idx < len(case_as_of) else as_of
+            )
+            active_as_of.append(row_as_of)
             telemetry = compute_prompt_cache_telemetry(
                 case_usage,
                 provider=provider,
@@ -617,7 +625,7 @@ def _parse_promptfoo_output_with_cases(
                 cache_ttl=ttl,
                 daily_budget_usd=daily_budget_usd,
                 prior_daily_spend_usd=cumulative,
-                as_of=as_of,
+                as_of=row_as_of,
             )
             if (
                 telemetry.estimated_input_cost_usd is None
@@ -636,9 +644,10 @@ def _parse_promptfoo_output_with_cases(
         ratio = Decimal(cache_read_tokens) / total_input if total_input else Decimal("0")
         effective = input_cost / full_cost if full_cost else Decimal("0")
         astra = provider == "openai" and _normalize_model_id(model) == OPENAI_ASTRA_MODEL
-        google_paid_writes = provider == "google" and google_cache_write_multiplier(
-            model, as_of=as_of
-        ) > Decimal("1")
+        google_paid_writes = provider == "google" and any(
+            google_cache_write_multiplier(model, as_of=moment) > Decimal("1")
+            for moment in (active_as_of or [as_of])
+        )
         known_writes = provider == "anthropic" or (
             astra
             and all(
@@ -1176,6 +1185,9 @@ def _vars_match(row_vars: Any, case_vars: Any) -> bool:
     return True
 
 
+PROMPTFOO_RESERVATION_BOUNDARY_MARGIN_SECONDS: float = 300.0
+
+
 @dataclass(frozen=True, slots=True)
 class _PaidCaseOutcome:
     """What one funded case settles at and whether it stops the suite."""
@@ -1189,6 +1201,7 @@ class _PaidCaseOutcome:
     usage_known: bool = False
     served_model: str | None = None
     service_tier: str | None = None
+    settled_at: datetime | None = None
 
 
 def _run_one_paid_google_case(
@@ -1201,6 +1214,7 @@ def _run_one_paid_google_case(
     promptfoo_bin: str,
     case_timeout_seconds: float,
     as_of: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> _PaidCaseOutcome:
     """Run one case in its own promptfoo process and decide what its reserve settles at.
 
@@ -1324,10 +1338,14 @@ def _run_one_paid_google_case(
             **facts,
         )
     usage = _google_row_usage(resp.get("tokenUsage"))
+    settled_at = as_of if as_of is not None else (clock or _utc_now)()
     if usage is None:
         # Unknown usage is never zero: the reserve stands in for it, and the suite goes on.
         return _PaidCaseOutcome(
-            settle_usd=reserved_usd, usage_source=USAGE_SOURCE_WORST_CASE, **facts
+            settle_usd=reserved_usd,
+            usage_source=USAGE_SOURCE_WORST_CASE,
+            settled_at=settled_at,
+            **facts,
         )
     uncached, billed_output, cached = usage
     cost = compute_prompt_cache_telemetry(
@@ -1342,14 +1360,21 @@ def _run_one_paid_google_case(
         model=suite.model,
         is_batch=False,
         cache_ttl=GOOGLE_IMPLICIT_CACHE,
-        as_of=as_of,
+        as_of=settled_at,
     ).estimated_total_cost_usd
     if cost is None:
         return _PaidCaseOutcome(
-            settle_usd=reserved_usd, usage_source=USAGE_SOURCE_WORST_CASE, **facts
+            settle_usd=reserved_usd,
+            usage_source=USAGE_SOURCE_WORST_CASE,
+            settled_at=settled_at,
+            **facts,
         )
     return _PaidCaseOutcome(
-        settle_usd=cost, usage_source=USAGE_SOURCE_PROVIDER, usage_known=True, **facts
+        settle_usd=cost,
+        usage_source=USAGE_SOURCE_PROVIDER,
+        usage_known=True,
+        settled_at=settled_at,
+        **facts,
     )
 
 
@@ -1400,8 +1425,39 @@ def _run_google_paid_suite(
         _require_google_http_status()
     now = clock or _utc_now
     started_preflight = now()
-    suite = load_paid_google_suite(cfg, model=model, as_of=started_preflight)
+    single_case_window = max(
+        float(case_timeout_seconds), PROMPTFOO_RESERVATION_BOUNDARY_MARGIN_SECONDS
+    )
+    first_pricing_as_of = google_reservation_pricing_as_of(
+        started_preflight,
+        request_window_seconds=single_case_window + float(PROMPTFOO_VERSION_PROBE_TIMEOUT_SECONDS),
+    )
+    suite = load_paid_google_suite(cfg, model=model, as_of=first_pricing_as_of)
     num_cases = len(suite.cases)
+    suite_pricing_as_of = google_reservation_pricing_as_of(
+        started_preflight,
+        request_window_seconds=(
+            num_cases * float(case_timeout_seconds)
+            + float(PROMPTFOO_VERSION_PROBE_TIMEOUT_SECONDS)
+            + PROMPTFOO_RESERVATION_BOUNDARY_MARGIN_SECONDS
+        ),
+    )
+    if (
+        suite_pricing_as_of >= GEMINI_4_CACHE_WRITE_EFFECTIVE_AT_UTC
+        and first_pricing_as_of < GEMINI_4_CACHE_WRITE_EFFECTIVE_AT_UTC
+    ):
+        suite = replace(
+            suite,
+            case_worst_case_usd=tuple(
+                project_google_worst_case_usd(
+                    model=model,
+                    input_bound_bytes=bound,
+                    max_output_tokens=suite.max_output_tokens,
+                    as_of=suite_pricing_as_of,
+                )
+                for bound in suite.case_input_bound_bytes
+            ),
+        )
     suite_worst_case = suite.suite_worst_case_usd
     if suite_worst_case > resolved_budget:
         raise DailyBudgetExceededError(
@@ -1475,6 +1531,7 @@ def _run_google_paid_suite(
     promptfoo_version = assert_pinned_promptfoo_version(resolved_bin, env=env)
 
     rows: list[Mapping[str, Any]] = []
+    row_settled_at: list[datetime] = []
     case_records: list[dict[str, Any]] = []
     stop: dict[str, Any] | None = None
     reserved_total = Decimal("0")
@@ -1484,14 +1541,26 @@ def _run_google_paid_suite(
         # Stale-output guard, before the reserve: a leftover file is never read as this run's.
         if case_output.exists():
             case_output.unlink()
-        worst_case = suite.case_worst_case_usd[index]
+        reserve_now = now()
+        case_pricing_as_of = google_reservation_pricing_as_of(
+            reserve_now, request_window_seconds=single_case_window
+        )
+        worst_case = max(
+            suite.case_worst_case_usd[index],
+            project_google_worst_case_usd(
+                model=model,
+                input_bound_bytes=suite.case_input_bound_bytes[index],
+                max_output_tokens=suite.max_output_tokens,
+                as_of=case_pricing_as_of,
+            ),
+        )
         try:
             reservation = ledger.reserve(
                 job=POOL_LEDGER_JOB,
                 provider="google",
                 model=model,
                 worst_case_usd=worst_case,
-                now=now(),
+                now=reserve_now,
                 monthly_cap_usd=monthly_cap_usd,
                 job_daily_budget_usd=resolved_budget,
             )
@@ -1506,6 +1575,7 @@ def _run_google_paid_suite(
         outcome = _PaidCaseOutcome(
             settle_usd=reservation.amount_usd, usage_source=USAGE_SOURCE_WORST_CASE
         )
+        settle_now: datetime | None = None
         try:
             outcome = _run_one_paid_google_case(
                 suite=suite,
@@ -1515,22 +1585,24 @@ def _run_google_paid_suite(
                 env=env,
                 promptfoo_bin=resolved_bin,
                 case_timeout_seconds=case_timeout_seconds,
-                as_of=now(),
+                clock=now,
             )
         finally:
-            # Written before anything later can raise. If the case runner itself raised, the
-            # outcome is still the reserved worst case.
+            # Written before anything later can raise. Uses the exact settlement instant
+            # captured when pricing the case so ledger and emitted telemetry never disagree.
+            settle_now = outcome.settled_at if outcome.settled_at is not None else now()
             settlement = ledger.settle(
                 reservation,
                 amount_usd=outcome.settle_usd,
                 usage_source=outcome.usage_source,
-                now=now(),
+                now=settle_now,
             )
         settled_total += settlement.amount_usd
         with contextlib.suppress(OSError):
             case_output.unlink()
         if outcome.row is not None:
             rows.append(outcome.row)
+            row_settled_at.append(settle_now)
         stop_status = outcome.stop_status
         detail = outcome.detail
         if stop_status is None and settlement.above_reserve:
@@ -1573,7 +1645,8 @@ def _run_google_paid_suite(
         daily_budget_usd=resolved_budget,
         prior_daily_spend_usd=prior_today,
         expected_cases=num_cases,
-        as_of=started,
+        as_of=row_settled_at[-1] if row_settled_at else started,
+        case_as_of=row_settled_at,
     )
     request_count = len(case_records)
     run_context: dict[str, Any] = {

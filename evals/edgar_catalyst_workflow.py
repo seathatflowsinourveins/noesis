@@ -87,6 +87,7 @@ from evals.decimal_meter import (
     compute_prompt_cache_telemetry,
     count_tokens_o200k,
     flush_mlflow_trace_logging,
+    google_reservation_pricing_as_of,
     is_single_shot_cache_exempt,
     project_google_worst_case_usd,
     resolve_banked_api_pool_balance,
@@ -139,6 +140,17 @@ GOOGLE_REQUEST_ENVELOPE_BYTES: int = 1024
 STOPPED_STATUS_PREFIX: str = "STOPPED_"
 DEFAULT_DEDUP_RECEIPT_MAX_AGE_SECONDS: int = 24 * 60 * 60
 DEDUP_RECEIPT_MAX_FUTURE_SKEW_SECONDS: int = 5 * 60
+# Conservative boundary-straddle window for pre-call Google worst-case reservations
+# (matches systemd TimeoutStartSec=300 and clock-skew tolerance).
+EDGAR_RESERVATION_BOUNDARY_MARGIN_SECONDS: float = 300.0
+SUPPORTED_EDGAR_RECEIPT_SCHEMA_VERSIONS: frozenset[str] = frozenset(
+    {
+        "tier0.edgar-catalyst-workflow.v1",
+        "tier0.edgar-catalyst-workflow.v2",
+        "tier0.edgar-catalyst-receipt.v1",
+    }
+)
+_SUPPORTED_GENAI_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai", "google"})
 _SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _IDEMPOTENCY_SCHEMA_COLUMNS: tuple[tuple[str, str, int], ...] = (
     ("idempotency_digest_sha256", "TEXT", 1),
@@ -288,6 +300,7 @@ def validate_authenticated_brief(
     brief_raw: Any,
     *,
     allow_postwall_live: bool = False,
+    expected_filing_id: str | None = None,
 ) -> CatalystTriageBrief:
     """Validate that a stored EDGAR brief is a complete, meaningful, advisory-only brief."""
     if not isinstance(brief_raw, Mapping) or not brief_raw:
@@ -300,7 +313,86 @@ def validate_authenticated_brief(
         raise RuntimeError("Stored EDGAR brief contains blank required text fields")
     if not allow_postwall_live and brief.allow_postwall_live:
         raise RuntimeError("Stored post-wall EDGAR brief cannot be replayed into a pre-wall run")
+    if expected_filing_id is not None:
+        try:
+            brief_stable = _stable_filing_id(brief.accession)
+            expected_stable = _stable_filing_id(expected_filing_id)
+        except ValueError as exc:
+            raise RuntimeError(f"Stored EDGAR brief has invalid accession identity: {exc}") from exc
+        if brief_stable != expected_stable:
+            raise RuntimeError(
+                f"Stored EDGAR brief accession mismatch: brief={brief.accession!r} "
+                f"(stable={brief_stable!r}) != expected={expected_filing_id!r} "
+                f"(stable={expected_stable!r})"
+            )
     return brief
+
+
+def _derive_expected_legacy_v1_digest(
+    digest: SecFilingDigest,
+    config: WorkflowRunConfig,
+    *,
+    record_filing_id: str,
+    original: Mapping[str, Any],
+) -> str:
+    """Derive the genuine v1 idempotency digest from the stored legacy record and filing."""
+    telemetry = original.get("telemetry")
+    google_resp = original.get("google_response")
+
+    tel_provider = telemetry.get("provider") if isinstance(telemetry, Mapping) else None
+    tel_model = telemetry.get("model") if isinstance(telemetry, Mapping) else None
+    google_req_model = (
+        google_resp.get("requested_model") if isinstance(google_resp, Mapping) else None
+    )
+
+    if tel_provider is not None and (
+        not isinstance(tel_provider, str) or tel_provider not in _SUPPORTED_GENAI_PROVIDERS
+    ):
+        raise RuntimeError(
+            f"Invalid telemetry.provider {tel_provider!r} in stored legacy EDGAR receipt"
+        )
+    if tel_model is not None and (not isinstance(tel_model, str) or not tel_model.strip()):
+        raise RuntimeError(f"Invalid telemetry.model {tel_model!r} in stored legacy EDGAR receipt")
+    if google_req_model is not None and (
+        not isinstance(google_req_model, str) or not google_req_model.strip()
+    ):
+        raise RuntimeError(
+            f"Invalid google_response.requested_model {google_req_model!r} in stored legacy receipt"
+        )
+
+    if tel_provider is not None and tel_model is not None:
+        if (
+            tel_provider == "google"
+            and google_req_model is not None
+            and google_req_model.strip() != tel_model.strip()
+        ):
+            raise RuntimeError(
+                "Conflicting model identity in stored legacy EDGAR receipt: "
+                f"telemetry.model={tel_model!r} vs google_response.requested_model="
+                f"{google_req_model!r}"
+            )
+        rec_provider = cast(GenAiProvider, tel_provider)
+        rec_model = tel_model.strip()
+    elif tel_provider is None and tel_model is None:
+        if google_req_model is not None:
+            rec_provider = "google"
+            rec_model = google_req_model.strip()
+        else:
+            rec_provider = config.provider
+            rec_model = config.model
+    else:
+        raise RuntimeError(
+            "Incomplete telemetry provider/model identity in stored legacy EDGAR receipt"
+        )
+
+    return _legacy_invocation_digest(
+        replace(digest, filing_id=record_filing_id),
+        replace(config, provider=rec_provider, model=rec_model),
+    )
+
+
+def _edgar_request_window_seconds(config: WorkflowRunConfig) -> float:
+    return max(float(config.timeout_seconds), EDGAR_RESERVATION_BOUNDARY_MARGIN_SECONDS)
 
 
 def _authenticate_existing_record(
@@ -347,6 +439,16 @@ def _authenticate_existing_record(
     if not isinstance(original, Mapping):
         raise RuntimeError(
             f"Malformed idempotency receipt payload for {row_digest}; refusing without retry"
+        )
+
+    schema_version = original.get("schema_version")
+    if (
+        not isinstance(schema_version, str)
+        or schema_version not in SUPPORTED_EDGAR_RECEIPT_SCHEMA_VERSIONS
+    ):
+        raise RuntimeError(
+            f"Missing or unsupported schema_version {schema_version!r} in stored EDGAR receipt "
+            f"for {row_digest}"
         )
 
     json_status = original.get("status")
@@ -438,20 +540,64 @@ def _authenticate_existing_record(
     if not isinstance(raw_stop_flags, list):
         raise RuntimeError(f"Malformed stop_flags in stored EDGAR receipt for {row_digest}")
 
+    if "deduplicated" in original:
+        orig_dedup = original["deduplicated"]
+        if type(orig_dedup) is not bool:
+            raise RuntimeError(
+                f"Stored EDGAR receipt deduplicated flag must be strict bool, got {orig_dedup!r}"
+            )
+        if orig_dedup is True:
+            raise RuntimeError("Stored original EDGAR receipt cannot already be deduplicated")
+    elif json_status == "OK":
+        raise RuntimeError(
+            f"Stored OK EDGAR receipt for {row_digest} is missing required boolean "
+            "deduplicated flag"
+        )
+
     if json_status == "OK":
         if raw_stop_flags:
             raise RuntimeError(
                 f"Conflicting stored OK EDGAR receipt carries stop_flags={raw_stop_flags!r}"
             )
-        if original.get("deduplicated") is True:
-            raise RuntimeError("Stored original EDGAR receipt cannot already be deduplicated")
-        validate_authenticated_brief(brief_raw, allow_postwall_live=config.allow_postwall_live)
+        if matched_via == "legacy":
+            expected_legacy = _derive_expected_legacy_v1_digest(
+                digest,
+                config,
+                record_filing_id=record_filing_id,
+                original=original,
+            )
+            if row_digest != expected_legacy:
+                raise RuntimeError(
+                    f"Unverifiable legacy idempotency digest {row_digest!r}: does not match "
+                    f"v1 digest derived from stored record ({expected_legacy!r}); "
+                    "refusing without retry"
+                )
+        validate_authenticated_brief(
+            brief_raw,
+            allow_postwall_live=config.allow_postwall_live,
+            expected_filing_id=record_filing_id,
+        )
         validate_edgar_reused_receipt_freshness(
             row_updated_at, now=now, max_age_seconds=config.dedup_max_age_seconds
         )
+    elif isinstance(brief_raw, Mapping) and "accession" in brief_raw:
+        raw_non_ok_acc = brief_raw.get("accession")
+        if not isinstance(raw_non_ok_acc, str) or not raw_non_ok_acc.strip():
+            raise RuntimeError(
+                f"Invalid brief.accession {raw_non_ok_acc!r} in stored EDGAR receipt {row_digest}"
+            )
+        try:
+            non_ok_acc_stable = _stable_filing_id(raw_non_ok_acc)
+        except ValueError as exc:
+            raise RuntimeError(f"Invalid brief.accession in stored EDGAR receipt: {exc}") from exc
+        if non_ok_acc_stable != digest.filing_id:
+            raise RuntimeError(
+                f"Stored EDGAR brief accession mismatch: brief={raw_non_ok_acc!r} "
+                f"!= expected={record_filing_id!r}"
+            )
 
     return {
-        "schema_version": original.get("schema_version"),
+        "schema_version": schema_version,
         "status": json_status,
         "deduplicated": True,
         "original_run_id": original.get("run_id"),
@@ -579,16 +725,20 @@ class IdempotencyRegister:
                         f"Malformed receipt_json object in idempotency register for {row_digest!r}"
                     )
                 brief = receipt.get("brief")
-                old_id = receipt.get("filing_id")
-                if old_id is None and isinstance(brief, Mapping):
-                    old_id = brief.get("accession")
-                if not isinstance(old_id, str) or not old_id.strip():
-                    continue
-                try:
-                    stable_id = _stable_filing_id(old_id)
-                except ValueError:
-                    continue
-                if stable_id == digest.filing_id:
+                candidate_ids: list[Any] = [receipt.get("filing_id")]
+                if isinstance(brief, Mapping):
+                    candidate_ids.append(brief.get("accession"))
+                matched = False
+                for candidate in candidate_ids:
+                    if not isinstance(candidate, str) or not candidate.strip():
+                        continue
+                    try:
+                        if _stable_filing_id(candidate) == digest.filing_id:
+                            matched = True
+                            break
+                    except ValueError:
+                        continue
+                if matched:
                     return {
                         "idempotency_digest_sha256": str(row_digest),
                         "status": str(status),
@@ -791,6 +941,9 @@ def _preflight_validate(
     if config.provider == "google":
         # Bytes, not a tokenizer estimate: the whole request priced uncached, plus the output
         # cap with its thinking bound. An unpriced model or a missing cap raises here.
+        pricing_as_of: datetime | None = google_reservation_pricing_as_of(
+            now, request_window_seconds=_edgar_request_window_seconds(config)
+        )
         user_prompt = build_catalyst_user_prompt(
             digest,
             issuer_alias=issuer_alias,
@@ -811,11 +964,12 @@ def _preflight_validate(
                     model=config.model,
                     input_bound_bytes=est_input_tokens,
                     max_output_tokens=config.max_output_tokens,
-                    as_of=now,
+                    as_of=pricing_as_of,
                 )
             ),
         }
     else:
+        pricing_as_of = now
         est_input_tokens = max(256, count_tokens_o200k(sanitized_text) + 256)
         projected_output_tokens = config.max_output_tokens
     projected_total = _assert_projected_spend_within_budget(
@@ -826,7 +980,7 @@ def _preflight_validate(
         is_batch=False,
         daily_budget_usd=resolved_budget,
         prior_daily_spend_usd=config.prior_daily_spend_usd,
-        as_of=now,
+        as_of=pricing_as_of,
     )
     # Resolved before any spend. The configured number is an explicit cap: a metered balance
     # from the environment can tighten it and never loosens it.
@@ -898,7 +1052,19 @@ def _funded_run_gate(
     monthly_cap_usd = resolve_pool_monthly_cap_usd()
     ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap_usd)
     state = ledger.read()
-    worst_case = Decimal(str(preflight["projected_worst_case_usd"]))
+    gate_pricing_as_of = google_reservation_pricing_as_of(
+        now, request_window_seconds=_edgar_request_window_seconds(config)
+    )
+    worst_case = max(
+        Decimal(str(preflight["projected_worst_case_usd"])),
+        project_google_worst_case_usd(
+            model=config.model,
+            input_bound_bytes=int(preflight["google_request_bound_bytes"]),
+            max_output_tokens=config.max_output_tokens,
+            as_of=gate_pricing_as_of,
+        ),
+    )
+    preflight["projected_worst_case_usd"] = str(worst_case)
     totals = state.job_day_totals_usd(now)
     prior_today = max(config.prior_daily_spend_usd, totals.get(POOL_LEDGER_JOB, Decimal("0")))
     _assert_projected_spend_within_budget(
@@ -909,7 +1075,7 @@ def _funded_run_gate(
         is_batch=False,
         daily_budget_usd=config.daily_budget_usd,
         prior_daily_spend_usd=prior_today,
-        as_of=now,
+        as_of=gate_pricing_as_of,
     )
     month_total = state.month_total_usd(now)
     if month_total + worst_case > monthly_cap_usd:
@@ -1506,14 +1672,29 @@ _DBOS_REGISTERED_WORKFLOW: Callable[[str], dict[str, Any]] | None = None
 
 
 def _reserve_filing(ctx: _WorkflowRuntimeContext) -> None:
+    reserve_now = (ctx.clock or _utc_now)()
+
     def reserve_google_budget() -> None:
         ledger = PoolLedger.from_env()
+        reserve_pricing_as_of = google_reservation_pricing_as_of(
+            reserve_now, request_window_seconds=_edgar_request_window_seconds(ctx.config)
+        )
+        worst_case = max(
+            Decimal(str(ctx.preflight["projected_worst_case_usd"])),
+            project_google_worst_case_usd(
+                model=ctx.config.model,
+                input_bound_bytes=int(ctx.preflight["google_request_bound_bytes"]),
+                max_output_tokens=ctx.config.max_output_tokens,
+                as_of=reserve_pricing_as_of,
+            ),
+        )
+        ctx.preflight["projected_worst_case_usd"] = str(worst_case)
         reservation = ledger.reserve(
             job=POOL_LEDGER_JOB,
             provider="google",
             model=ctx.config.model,
-            worst_case_usd=Decimal(str(ctx.preflight["projected_worst_case_usd"])),
-            now=(ctx.clock or _utc_now)(),
+            worst_case_usd=worst_case,
+            now=reserve_now,
             job_daily_budget_usd=ctx.config.daily_budget_usd,
         )
         ctx.google_funding = ledger, reservation
@@ -1528,7 +1709,7 @@ def _reserve_filing(ctx: _WorkflowRuntimeContext) -> None:
             "model": ctx.config.model,
         },
         before_commit=reserve_google_budget if funded_google else None,
-        now=(ctx.clock or _utc_now)(),
+        now=reserve_now,
     ):
         raise RuntimeError(f"Concurrent idempotency collision for {ctx.idem_digest}")
 
@@ -1685,6 +1866,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
         brief = result.output
         if not isinstance(brief, CatalystTriageBrief):
             brief = CatalystTriageBrief.model_validate(brief)
+        settled_at = (ctx.clock or _utc_now)()
         return {
             "brief": brief.model_dump(mode="json"),
             "usage": extract_usage_for_decimal_meter(result.usage, provider="google"),
@@ -1694,6 +1876,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
             ),
             "stop_flags": [],
             "pool_ledger": None,
+            "settled_at_utc": _format_utc_timestamp(settled_at),
         }
 
     # The winning filing reservation owns this budget. Settle in the paid step
@@ -1709,6 +1892,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
     facts: dict[str, Any] = {}
     brief = None
     settlement = None
+    settle_now: datetime | None = None
     try:
         try:
             with warnings.catch_warnings():
@@ -1722,12 +1906,14 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
             brief = result.output
             if not isinstance(brief, CatalystTriageBrief):
                 brief = CatalystTriageBrief.model_validate(brief)
+            # Capture ONE settlement instant for assessment, ledger settlement, and telemetry.
+            settle_now = clock()
             settle_usd, settle_source, stop_flags, usage_dict, facts = _assess_google_response(
                 result,
                 config=ctx.config,
                 guard=guard,
                 reserved_usd=reservation.amount_usd,
-                as_of=clock(),
+                as_of=settle_now,
             )
         except Exception as exc:
             stop_reason, http_status = classify_paid_call_failure(exc)
@@ -1739,8 +1925,10 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
                 http_status=http_status,
             ) from exc
     finally:
+        if settle_now is None:
+            settle_now = clock()
         settlement = ledger.settle(
-            reservation, amount_usd=settle_usd, usage_source=settle_source, now=clock()
+            reservation, amount_usd=settle_usd, usage_source=settle_source, now=settle_now
         )
     if settlement.above_reserve:
         stop_flags.append("settle_above_reserve")
@@ -1751,6 +1939,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
         "google_response": facts,
         "stop_flags": stop_flags,
         "pool_ledger": {**reservation.to_dict(), **settlement.to_dict()},
+        "settled_at_utc": _format_utc_timestamp(settle_now),
     }
 
 
@@ -1764,7 +1953,12 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         if ctx.config.provider == "google"
         else "24h"
     )
-    emit_now = (ctx.clock or _utc_now)()
+    raw_settled_at = sub.get("settled_at_utc")
+    emit_now = (
+        _parse_aware_utc_timestamp(raw_settled_at, field_name="settled_at_utc")
+        if raw_settled_at is not None
+        else (ctx.clock or _utc_now)()
+    )
     telemetry = compute_prompt_cache_telemetry(
         sub["usage"],
         provider=ctx.config.provider,
@@ -2021,6 +2215,7 @@ __all__ = [
     "DEDUP_RECEIPT_MAX_FUTURE_SKEW_SECONDS",
     "DailyBudgetExceededError",
     "EDGAR_CATALYST_MODEL_ENV",
+    "EDGAR_RESERVATION_BOUNDARY_MARGIN_SECONDS",
     "FRAMEWORK_LABEL",
     "FRONTIER_GOOGLE_MODEL_ID",
     "IdempotencyRegister",
@@ -2029,6 +2224,7 @@ __all__ = [
     "PaidCallStoppedError",
     "PaidRequestLimitError",
     "PreWallViolationError",
+    "SUPPORTED_EDGAR_RECEIPT_SCHEMA_VERSIONS",
     "SingleRequestGuard",
     "WorkflowRunConfig",
     "build_catalyst_system_prompt",

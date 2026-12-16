@@ -989,9 +989,13 @@ def test_google_observation_is_not_published_to_the_meter_receipt(
 
 
 def test_edgar_timer_two_run_ids_one_funded_submission(
-    funded_google_pool: Any, wire: Wire, monkeypatch: pytest.MonkeyPatch
+    funded_google_pool: Any,
+    wire: Wire,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from dataclasses import replace
+    from datetime import UTC, datetime
 
     from tests.test_item827_google_meter_and_jobs import (
         _EDGAR_SERVICE,
@@ -1003,6 +1007,7 @@ def test_edgar_timer_two_run_ids_one_funded_submission(
     _job_env(monkeypatch)
     exporter = InMemorySpanExporter()
     pool = funded_google_pool
+    now_wall = datetime.now(UTC)
     run = wf.run_edgar_catalyst_workflow
 
     def offline_run(
@@ -1013,30 +1018,36 @@ def test_edgar_timer_two_run_ids_one_funded_submission(
             digest,
             replace(config, emit_live_telemetry=False),
             span_exporter=exporter,
-            clock=lambda: pool.now,
+            clock=lambda: now_wall,
         )
 
     monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", offline_run)
     code = compile(_unit_inline_python(_unit(_EDGAR_SERVICE)), _EDGAR_SERVICE, "exec")
     path = pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    capsys.readouterr()
     exec(code, {})  # noqa: S102
+    first_stdout = json.loads(capsys.readouterr().out)
+    assert first_stdout["status"] == "OK" and first_stdout["deduplicated"] is False
     first = json.loads(path.read_text())["workflow_receipt"]
     assert first["status"] == "OK" and first["deduplicated"] is False
     ledger = pool.ledger.path.read_bytes()
     exec(code, {})  # noqa: S102
-    replay = json.loads(path.read_text())["workflow_receipt"]
-    assert replay["status"] == "OK" and replay["deduplicated"] is True
+    replay_stdout = json.loads(capsys.readouterr().out)
+    replay_raw = path.read_text()
+    replay = json.loads(replay_raw)
+    assert replay_stdout["status"] == "REUSED" and replay_stdout["deduplicated"] is True
+    assert replay_stdout["request_count"] == 0 and replay_stdout["dedup_cost_usd"] == "0"
+    assert replay["status"] == "REUSED" and replay["deduplicated"] is True
     assert replay["request_count"] == 0 and replay["dedup_cost_usd"] == "0"
     assert replay["run_id"] != first["run_id"] == replay["original_run_id"]
     assert replay["filing_id"] == first["filing_id"]
-    assert replay["original_receipt"] == first
+    assert replay["original_receipt_id"] == first["idempotency_digest_sha256"]
+    assert replay["original_status"] == "OK"
+    assert replay["original_updated_at_utc"] == now_wall.isoformat().replace("+00:00", "Z")
     assert "telemetry" not in replay and "pool_ledger" not in replay
+    assert "settled_usd" not in replay_raw
     assert pool.ledger.path.read_bytes() == ledger
-    assert (
-        replay["dbos_workflow_id"]
-        == first["dbos_workflow_id"]
-        == first["idempotency_digest_sha256"]
-    )
+    assert first["dbos_workflow_id"] == first["idempotency_digest_sha256"]
     assert pool.kinds() == ["opening", "reserve", "settle"]
     assert len(wire.requests) == 1
     (span,) = exporter.get_finished_spans()

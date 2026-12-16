@@ -889,7 +889,12 @@ def test_edgar_job_runs_google_by_default_and_records_the_ledger_it_started_from
         preflight = wf._preflight_validate(digest, config)
         assert Decimal(preflight["projected_worst_case_usd"]) == Decimal("0.0037573")
         wf._funded_run_gate(config, preflight, api_key=None, now=pool.now)
-        return {"status": "OK", "advisory_only": True, "order_eligible": False}
+        return {
+            "status": "OK",
+            "deduplicated": False,
+            "advisory_only": True,
+            "order_eligible": False,
+        }
 
     monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", fake_workflow)
     assert defs.pydantic_dbos_edgar_catalyst_job.execute_in_process().success is True
@@ -914,6 +919,7 @@ def test_edgar_schedule_marks_reuse_without_republishing_a_charge(
 ) -> None:
     _job_env(monkeypatch)
     old = {
+        "schema_version": "tier0.edgar-catalyst-workflow.v2",
         "status": "OK",
         "deduplicated": True,
         "advisory_only": True,
@@ -1222,14 +1228,42 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
     assert "provider='google'" in code and "_resolve_off_hot_path_model" in code
     captured: list[tuple[Any, Any, bool]] = []
 
+    orig_updated_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+
     def fake_workflow(digest: Any, config: Any, *, use_dbos: bool = True) -> dict[str, Any]:
         captured.append((digest, config, use_dbos))
         if len(captured) == 2:
             return {
+                "schema_version": "tier0.edgar-catalyst-workflow.v2",
                 "status": "OK",
                 "deduplicated": True,
                 "advisory_only": True,
                 "order_eligible": False,
+                "filing_id": digest.filing_id,
+                "idempotency_digest_sha256": "a" * 64,
+                "original_updated_at_utc": orig_updated_at,
+                "original_run_id": captured[0][1].run_id,
+                "brief": {
+                    "cik": "0001045810",
+                    "accession": digest.filing_id,
+                    "filed_at_utc": "2026-09-24T14:00:00+00:00",
+                    "dilution_risk_pct": "0",
+                    "going_concern": False,
+                    "triage_verdict": "CLEAR_PASS",
+                    "advisory": {
+                        "advisory_only": True,
+                        "action": "none",
+                        "size_multiplier": "1",
+                        "order_eligible": False,
+                        "alert_eligible": False,
+                        "broker_eligible": False,
+                        "live_risk_mutation_allowed": False,
+                        "l8_integration_enabled": False,
+                    },
+                    "rationale": "Clean pre-wall 8-K with zero dilution.",
+                    "allow_postwall_live": False,
+                },
+                "stop_flags": [],
                 "request_count": 0,
                 "dedup_cost_usd": "0",
             }
@@ -1237,6 +1271,7 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
         preflight = wf._preflight_validate(digest, config)
         wf._funded_run_gate(config, preflight, api_key=None, now=pool.now)
         return {
+            "schema_version": "tier0.edgar-catalyst-workflow.v2",
             "status": "OK",
             "deduplicated": False,
             "advisory_only": True,
@@ -1263,19 +1298,27 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
         digest.filing_id == defs._load_prewall_edgar_digest(pool.data_root / "manifests").filing_id
     )
     exec(compile(code, _EDGAR_SERVICE, "exec"), {})  # noqa: S102
+    reused_stdout = json.loads(capsys.readouterr().out)
+    assert reused_stdout["status"] == "REUSED" and reused_stdout["deduplicated"] is True
+    assert reused_stdout["request_count"] == 0 and reused_stdout["dedup_cost_usd"] == "0"
+    assert reused_stdout["original_receipt_id"] == "a" * 64
+    assert reused_stdout["original_updated_at_utc"] == orig_updated_at
     assert captured[1][0].filing_id == digest.filing_id
     assert config.run_id and captured[1][1].run_id != config.run_id
-    receipt = json.loads(
-        (
-            pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
-        ).read_text()
-    )
+    receipt_text = (
+        pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    ).read_text()
+    receipt = json.loads(receipt_text)
+    assert receipt["status"] == "REUSED" and receipt["deduplicated"] is True
     assert receipt["pool_ledger_at_start"]["pool"] == pool.label
     assert receipt["run_id"] == captured[1][1].run_id
+    assert receipt["original_run_id"] == config.run_id
     assert receipt["filing_id"] == digest.filing_id
-    assert receipt["workflow_receipt"]["deduplicated"] is True
-    assert receipt["workflow_receipt"]["request_count"] == 0
-    assert receipt["workflow_receipt"]["dedup_cost_usd"] == "0"
+    assert receipt["original_receipt_id"] == "a" * 64
+    assert receipt["original_updated_at_utc"] == orig_updated_at
+    assert receipt["request_count"] == 0
+    assert receipt["dedup_cost_usd"] == "0"
+    assert "settled_usd" not in receipt_text
 
 
 def test_edgar_unit_inline_code_exits_non_zero_on_a_stopped_or_invalid_run(

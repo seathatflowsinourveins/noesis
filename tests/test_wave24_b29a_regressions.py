@@ -22,6 +22,10 @@ import pytest
 import scripts.run_promptfoo_live as pf
 from evals.banked_api_pool_ledger import PoolLedger, PoolLedgerCapExceededError, PoolLedgerError
 from evals.prompt_cache_bank import SecFilingDigest
+from tests.item827_support import (
+    install_fake_promptfoo,
+    write_paid_google_suite,
+)
 from tests.test_item827_google_meter_and_jobs import (
     _EDGAR_SERVICE,
     _job_env,
@@ -35,8 +39,10 @@ pytestmark = pytest.mark.usefixtures("no_live_broker_access")
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 MILLION = Decimal("1000000")
+PRE_WINDOW_2027_01_11 = datetime(2027, 1, 11, 12, 0, 0, tzinfo=UTC)
 PRE_2027_01_12 = datetime(2027, 1, 11, 23, 59, 59, tzinfo=UTC)
 POST_2027_01_12 = datetime(2027, 1, 12, 0, 0, 0, tzinfo=UTC)
+POST_2027_01_12_PLUS_1S = datetime(2027, 1, 12, 0, 0, 1, tzinfo=UTC)
 POST_2027_01_12_EST = datetime(2027, 1, 11, 20, 0, 0, tzinfo=timezone(timedelta(hours=-5)))
 NOW = datetime(2026, 12, 16, 12, 0, 0, tzinfo=UTC)
 
@@ -148,8 +154,12 @@ def _run_edgar_unit_under_python_o(
     pool_label: str,
     mock_receipt: Any | None = None,
     use_real_workflow: bool = False,
+    optimize: bool = True,
 ) -> subprocess.CompletedProcess[str]:
-    """Execute the exact inline code from tier0-sota-pydantic-dbos-edgar.service under python -O."""
+    """Execute the exact inline code from tier0-sota-pydantic-dbos-edgar.service.
+
+    When `optimize=True` runs under `python -O`; when `optimize=False` runs under normal `python`.
+    """
     unit_code = _unit_inline_python(_unit(_EDGAR_SERVICE))
     env = {
         "PATH": os.environ.get("PATH", ""),
@@ -178,8 +188,9 @@ def _run_edgar_unit_under_python_o(
             "_wf.run_edgar_catalyst_workflow = lambda *_a, **_k: _mock\n"
             f"exec({unit_code!r}, {{}})\n"
         )
+    argv = [sys.executable, *(["-O"] if optimize else []), "-B", "-c", wrapper]
     return subprocess.run(  # noqa: S603
-        [sys.executable, "-O", "-B", "-c", wrapper],
+        argv,
         cwd=REPO_ROOT,
         env=env,
         capture_output=True,
@@ -278,6 +289,14 @@ def _run_edgar_unit_under_python_o(
             },
         ),
         (
+            "deduplicated_missing",
+            {
+                "status": "OK",
+                "advisory_only": True,
+                "order_eligible": False,
+            },
+        ),
+        (
             "ok_with_stop_flags",
             {
                 "status": "OK",
@@ -293,19 +312,23 @@ def _run_edgar_unit_under_python_o(
 def test_f1_edgar_service_fails_closed_under_python_o(
     funded_google_pool: Any, label: str, broken_receipt: Any
 ) -> None:
-    proc = _run_edgar_unit_under_python_o(
-        data_root=funded_google_pool.data_root,
-        pool_label=funded_google_pool.label,
-        mock_receipt=broken_receipt,
-    )
-    assert proc.returncode != 0, f"{label} unexpectedly exited 0 under python -O: {proc.stdout!r}"
-    assert '"status": "OK"' not in proc.stdout, proc.stdout
     receipt_path = (
         funded_google_pool.data_root
         / "manifests"
         / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
     )
-    assert not receipt_path.exists(), f"{label} must never write an outer OK receipt"
+    for optimize in (False, True):
+        proc = _run_edgar_unit_under_python_o(
+            data_root=funded_google_pool.data_root,
+            pool_label=funded_google_pool.label,
+            mock_receipt=broken_receipt,
+            optimize=optimize,
+        )
+        mode = "python -O" if optimize else "python"
+        assert proc.returncode != 0, f"{label} unexpectedly exited 0 under {mode}: {proc.stdout!r}"
+        assert '"status": "OK"' not in proc.stdout, proc.stdout
+        assert '"status": "REUSED"' not in proc.stdout, proc.stdout
+        assert not receipt_path.exists(), f"{label} must never write an outer receipt under {mode}"
     unit_code = _unit_inline_python(_unit(_EDGAR_SERVICE))
     tree = ast.parse(unit_code)
     assert not any(isinstance(node, ast.Assert) for node in ast.walk(tree)), (
@@ -314,7 +337,13 @@ def test_f1_edgar_service_fails_closed_under_python_o(
 
 
 def test_f1_edgar_service_valid_controls_pass_under_python_o(funded_google_pool: Any) -> None:
+    receipt_path = (
+        funded_google_pool.data_root
+        / "manifests"
+        / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    )
     fresh = {
+        "schema_version": "tier0.edgar-catalyst-workflow.v2",
         "status": "OK",
         "deduplicated": False,
         "advisory_only": True,
@@ -324,34 +353,152 @@ def test_f1_edgar_service_valid_controls_pass_under_python_o(funded_google_pool:
         "observability": {},
         "telemetry": {},
     }
-    proc_fresh = _run_edgar_unit_under_python_o(
-        data_root=funded_google_pool.data_root,
-        pool_label=funded_google_pool.label,
-        mock_receipt=fresh,
-    )
-    assert proc_fresh.returncode == 0, proc_fresh.stderr
-    out_fresh = json.loads(proc_fresh.stdout)
-    assert out_fresh["status"] == "OK" and out_fresh["deduplicated"] is False
-
+    orig_ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     dedup = {
+        "schema_version": "tier0.edgar-catalyst-workflow.v2",
         "status": "OK",
         "deduplicated": True,
         "advisory_only": True,
         "order_eligible": False,
         "filing_id": "acc-20260924-scheduled-ref-001",
         "idempotency_digest_sha256": "a" * 64,
+        "original_updated_at_utc": orig_ts,
+        "original_run_id": "run-orig-f1",
         "brief": _valid_brief("acc-20260924-scheduled-ref-001"),
+        "stop_flags": [],
         "request_count": 0,
         "dedup_cost_usd": "0",
+        "pool_ledger": {"settled_usd": "0.000645"},
+        "provider_response_id": "prior-resp-f1",
     }
-    proc_dedup = _run_edgar_unit_under_python_o(
-        data_root=funded_google_pool.data_root,
-        pool_label=funded_google_pool.label,
-        mock_receipt=dedup,
+    for optimize in (False, True):
+        if receipt_path.exists():
+            receipt_path.unlink()
+        proc_fresh = _run_edgar_unit_under_python_o(
+            data_root=funded_google_pool.data_root,
+            pool_label=funded_google_pool.label,
+            mock_receipt=fresh,
+            optimize=optimize,
+        )
+        assert proc_fresh.returncode == 0, proc_fresh.stderr
+        out_fresh = json.loads(proc_fresh.stdout)
+        manifest_fresh = json.loads(receipt_path.read_text(encoding="utf-8"))
+        assert out_fresh["status"] == "OK" and out_fresh["deduplicated"] is False
+        assert manifest_fresh["status"] == "OK"
+
+        proc_dedup = _run_edgar_unit_under_python_o(
+            data_root=funded_google_pool.data_root,
+            pool_label=funded_google_pool.label,
+            mock_receipt=dedup,
+            optimize=optimize,
+        )
+        assert proc_dedup.returncode == 0, proc_dedup.stderr
+        out_dedup = json.loads(proc_dedup.stdout)
+        manifest_dedup_raw = receipt_path.read_text(encoding="utf-8")
+        manifest_dedup = json.loads(manifest_dedup_raw)
+        assert out_dedup["status"] == "REUSED" and out_dedup["deduplicated"] is True
+        assert out_dedup["request_count"] == 0 and out_dedup["dedup_cost_usd"] == "0"
+        assert out_dedup["filing_id"] == dedup["filing_id"]
+        assert out_dedup["original_receipt_id"] == dedup["idempotency_digest_sha256"]
+        assert out_dedup["original_updated_at_utc"] == orig_ts
+        assert manifest_dedup["status"] == "REUSED" and manifest_dedup["deduplicated"] is True
+        assert manifest_dedup["request_count"] == 0 and manifest_dedup["dedup_cost_usd"] == "0"
+        assert manifest_dedup["filing_id"] == dedup["filing_id"]
+        assert manifest_dedup["original_receipt_id"] == dedup["idempotency_digest_sha256"]
+        assert manifest_dedup["original_updated_at_utc"] == orig_ts
+        assert manifest_dedup["original_status"] == "OK"
+        assert "settled_usd" not in manifest_dedup_raw
+        assert "prior-resp-f1" not in manifest_dedup_raw
+
+
+def test_f1_edgar_service_real_sqlite_replay_reports_reused_both_modes(
+    funded_google_pool: Any,
+) -> None:
+    pool = funded_google_pool
+    manifests_dir = pool.data_root / "manifests"
+    state_dir = manifests_dir / "edgar_catalyst_state"
+    db_path = state_dir / "idempotency_register.sqlite"
+    receipt_path = manifests_dir / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    digest = defs._load_prewall_edgar_digest(manifests_dir)
+    idem = wf.compute_filing_idempotency_digest(
+        digest, provider="google", model="gemini-3.5-flash-lite"
     )
-    assert proc_dedup.returncode == 0, proc_dedup.stderr
-    out_dedup = json.loads(proc_dedup.stdout)
-    assert out_dedup["status"] == "OK" and out_dedup["deduplicated"] is True
+    orig_ts = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    stored_rec = _valid_receipt(
+        filing_id=digest.filing_id,
+        idem_digest=idem,
+        run_id="run-original-sqlite-001",
+    )
+    _seed_sqlite_row(
+        db_path,
+        key=idem,
+        db_status="COMPLETED",
+        receipt_json=json.dumps(stored_rec),
+        updated_at_utc=orig_ts,
+    )
+    ledger_before = pool.ledger.path.read_bytes()
+
+    for optimize in (False, True):
+        if receipt_path.exists():
+            receipt_path.unlink()
+        proc = _run_edgar_unit_under_python_o(
+            data_root=pool.data_root,
+            pool_label=pool.label,
+            use_real_workflow=True,
+            optimize=optimize,
+        )
+        assert proc.returncode == 0, proc.stderr
+        out = json.loads(proc.stdout)
+        manifest = json.loads(receipt_path.read_text(encoding="utf-8"))
+        assert out["status"] == "REUSED" and out["deduplicated"] is True
+        assert out["request_count"] == 0 and out["dedup_cost_usd"] == "0"
+        assert out["filing_id"] == digest.filing_id
+        assert out["original_receipt_id"] == idem
+        assert out["original_updated_at_utc"] == orig_ts
+        assert manifest["status"] == "REUSED" and manifest["deduplicated"] is True
+        assert manifest["request_count"] == 0 and manifest["dedup_cost_usd"] == "0"
+        assert manifest["filing_id"] == digest.filing_id
+        assert manifest["original_receipt_id"] == idem
+        assert manifest["original_updated_at_utc"] == orig_ts
+        assert manifest["original_run_id"] == "run-original-sqlite-001"
+        assert pool.ledger.path.read_bytes() == ledger_before
+        assert pool.kinds() == ["opening"]
+
+
+def test_f1_dagster_rejects_missing_and_non_bool_deduplicated(
+    funded_google_pool: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _job_env(monkeypatch)
+    receipt_path = (
+        funded_google_pool.data_root
+        / "manifests"
+        / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    )
+    bad_payloads: list[dict[str, Any]] = [
+        {"status": "OK", "advisory_only": True, "order_eligible": False},
+        {"status": "OK", "deduplicated": None, "advisory_only": True, "order_eligible": False},
+        {"status": "OK", "deduplicated": 1, "advisory_only": True, "order_eligible": False},
+        {"status": "OK", "deduplicated": 0, "advisory_only": True, "order_eligible": False},
+        {"status": "OK", "deduplicated": "false", "advisory_only": True, "order_eligible": False},
+        {"status": "OK", "deduplicated": "true", "advisory_only": True, "order_eligible": False},
+    ]
+    for bad in bad_payloads:
+        monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", lambda *_a, _b=bad, **_k: _b)
+        with pytest.raises(RuntimeError):
+            defs.pydantic_dbos_edgar_catalyst_job.execute_in_process()
+        assert not receipt_path.exists(), f"Dagster wrote receipt for invalid payload: {bad!r}"
+
+    # Passing control: explicit strict bool False succeeds with status OK.
+    good = {
+        "schema_version": "tier0.edgar-catalyst-workflow.v2",
+        "status": "OK",
+        "deduplicated": False,
+        "advisory_only": True,
+        "order_eligible": False,
+    }
+    monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", lambda *_a, **_k: good)
+    assert defs.pydantic_dbos_edgar_catalyst_job.execute_in_process().success is True
+    assert json.loads(receipt_path.read_text(encoding="utf-8"))["status"] == "OK"
 
 
 # ---------------------------------------------------------------------------
@@ -640,6 +787,7 @@ def test_f2_dagster_dedup_path_enforces_safety_and_never_writes_reused_on_reject
 ) -> None:
     _job_env(monkeypatch)
     base_dedup: dict[str, Any] = {
+        "schema_version": "tier0.edgar-catalyst-workflow.v2",
         "status": "OK",
         "deduplicated": True,
         "filing_id": "acc-20260924-scheduled-ref-001",
@@ -665,6 +813,208 @@ def test_f2_dagster_dedup_path_enforces_safety_and_never_writes_reused_on_reject
     assert funded_google_pool.kinds() == ["opening"]
 
 
+@pytest.mark.parametrize(
+    "bypass",
+    [
+        "different_brief_accession",
+        "missing_schema_version",
+        "bogus_schema_version",
+        "non_str_schema_version",
+        "stored_deduplicated_str_false",
+        "stored_deduplicated_str_true",
+        "stored_deduplicated_int_one",
+        "stored_deduplicated_int_zero",
+        "stored_deduplicated_null",
+        "stored_deduplicated_missing",
+        "arbitrary_matching_legacy_key_exact",
+        "arbitrary_matching_legacy_key_suffixed",
+    ],
+)
+def test_f2_rejects_round2_bypasses_across_workflow_systemd_and_dagster(
+    funded_google_pool: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    bypass: str,
+) -> None:
+    pool = funded_google_pool
+    _job_env(monkeypatch)
+    manifests_dir = pool.data_root / "manifests"
+    state_dir = manifests_dir / "edgar_catalyst_state"
+    db_path = state_dir / "idempotency_register.sqlite"
+    receipt_path = manifests_dir / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    digest = defs._load_prewall_edgar_digest(manifests_dir)
+    cfg = wf.WorkflowRunConfig(
+        daily_budget_usd=Decimal("0.50"),
+        provider="google",
+        model="gemini-3.5-flash-lite",
+        state_dir=state_dir,
+    )
+    v2_idem = wf.compute_filing_idempotency_digest(
+        digest, provider="google", model="gemini-3.5-flash-lite"
+    )
+    now_wall = datetime.now(UTC)
+    updated_at = now_wall.isoformat().replace("+00:00", "Z")
+    row_key = v2_idem
+    rec = _valid_receipt(filing_id=digest.filing_id, idem_digest=v2_idem)
+
+    if bypass == "different_brief_accession":
+        rec["brief"] = _valid_brief("acc-COMPLETELY-OTHER-FILING-999")
+    elif bypass == "missing_schema_version":
+        rec.pop("schema_version")
+    elif bypass == "bogus_schema_version":
+        rec["schema_version"] = "tier0.edgar-catalyst-workflow.v999"
+    elif bypass == "non_str_schema_version":
+        rec["schema_version"] = 2
+    elif bypass == "stored_deduplicated_str_false":
+        rec["deduplicated"] = "false"
+    elif bypass == "stored_deduplicated_str_true":
+        rec["deduplicated"] = "true"
+    elif bypass == "stored_deduplicated_int_one":
+        rec["deduplicated"] = 1
+    elif bypass == "stored_deduplicated_int_zero":
+        rec["deduplicated"] = 0
+    elif bypass == "stored_deduplicated_null":
+        rec["deduplicated"] = None
+    elif bypass == "stored_deduplicated_missing":
+        rec.pop("deduplicated")
+    elif bypass == "arbitrary_matching_legacy_key_exact":
+        row_key = "b" * 64
+        rec = _valid_receipt(filing_id=digest.filing_id, idem_digest=row_key, run_id=None)
+    elif bypass == "arbitrary_matching_legacy_key_suffixed":
+        row_key = "c" * 64
+        rec = _valid_receipt(
+            filing_id=f"{digest.filing_id}-run-abcdef012345",
+            idem_digest=row_key,
+            run_id=None,
+        )
+
+    _seed_sqlite_row(
+        db_path,
+        key=row_key,
+        db_status="COMPLETED",
+        receipt_json=json.dumps(rec),
+        updated_at_utc=updated_at,
+    )
+    ledger_before = pool.ledger.path.read_bytes()
+
+    # 1. Workflow entry must reject with zero reservations, zero charges, zero retries.
+    reserve_calls: list[str] = []
+    orig_reserve = wf.IdempotencyRegister.reserve
+
+    def _spy_reserve(self: wf.IdempotencyRegister, key: str, *a: Any, **k: Any) -> bool:
+        reserve_calls.append(key)
+        return orig_reserve(self, key, *a, **k)
+
+    monkeypatch.setattr(wf.IdempotencyRegister, "reserve", _spy_reserve)
+    monkeypatch.setattr(
+        wf,
+        "_build_live_google_model",
+        lambda *_a, **_k: pytest.fail(f"{bypass}: must never retry or invoke provider"),
+    )
+    with pytest.raises(RuntimeError):
+        wf.run_edgar_catalyst_workflow(digest, cfg, use_dbos=False, clock=lambda: now_wall)
+    assert reserve_calls == []
+    assert pool.ledger.path.read_bytes() == ledger_before
+    assert pool.kinds() == ["opening"]
+    with sqlite3.connect(db_path) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM edgar_catalyst_idempotency").fetchone()[0] == 1
+
+    # 2. Systemd entry must reject under BOTH normal python and python -O.
+    for optimize in (False, True):
+        proc = _run_edgar_unit_under_python_o(
+            data_root=pool.data_root,
+            pool_label=pool.label,
+            use_real_workflow=True,
+            optimize=optimize,
+        )
+        assert proc.returncode != 0, f"{bypass} (optimize={optimize}): {proc.stdout!r}"
+        assert '"status": "OK"' not in proc.stdout
+        assert '"status": "REUSED"' not in proc.stdout
+        assert not receipt_path.exists()
+        assert pool.ledger.path.read_bytes() == ledger_before
+
+    # 3. Dagster entry must reject fail-closed with no receipt and zero charges.
+    with pytest.raises(RuntimeError):
+        defs.pydantic_dbos_edgar_catalyst_job.execute_in_process()
+    assert not receipt_path.exists()
+    assert pool.ledger.path.read_bytes() == ledger_before
+    assert pool.kinds() == ["opening"]
+
+
+@pytest.mark.parametrize(
+    "label",
+    [
+        "different_brief_accession",
+        "missing_schema_version",
+        "bogus_schema_version",
+        "missing_deduplicated",
+        "deduplicated_str_true",
+        "deduplicated_int_one",
+        "deduplicated_null",
+    ],
+)
+def test_f2_dagster_and_systemd_reject_direct_mock_bypasses(
+    funded_google_pool: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    label: str,
+) -> None:
+    _job_env(monkeypatch)
+    receipt_path = (
+        funded_google_pool.data_root
+        / "manifests"
+        / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    )
+    bad: dict[str, Any] = {
+        "schema_version": "tier0.edgar-catalyst-workflow.v2",
+        "status": "OK",
+        "deduplicated": True,
+        "filing_id": "acc-20260924-scheduled-ref-001",
+        "idempotency_digest_sha256": "a" * 64,
+        "original_updated_at_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "advisory_only": True,
+        "order_eligible": False,
+        "brief": _valid_brief("acc-20260924-scheduled-ref-001"),
+        "stop_flags": [],
+        "request_count": 0,
+        "dedup_cost_usd": "0",
+    }
+    if label == "different_brief_accession":
+        bad["brief"] = _valid_brief("acc-MISMATCHED-999")
+    elif label == "missing_schema_version":
+        bad.pop("schema_version", None)
+    elif label == "bogus_schema_version":
+        bad["schema_version"] = "tier0.bogus.v9"
+    elif label == "missing_deduplicated":
+        bad.pop("deduplicated", None)
+    elif label == "deduplicated_str_true":
+        bad["deduplicated"] = "true"
+    elif label == "deduplicated_int_one":
+        bad["deduplicated"] = 1
+    elif label == "deduplicated_null":
+        bad["deduplicated"] = None
+
+    # Dagster rejects without writing receipt.
+    monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", lambda *_a, **_k: bad)
+    with pytest.raises(RuntimeError):
+        defs.pydantic_dbos_edgar_catalyst_job.execute_in_process()
+    assert not receipt_path.exists(), f"Dagster accepted direct mock bypass {label}"
+
+    # Systemd rejects under both normal python and python -O without writing receipt.
+    for optimize in (False, True):
+        proc = _run_edgar_unit_under_python_o(
+            data_root=funded_google_pool.data_root,
+            pool_label=funded_google_pool.label,
+            mock_receipt=bad,
+            optimize=optimize,
+        )
+        assert proc.returncode != 0, (
+            f"systemd accepted {label} (optimize={optimize}): {proc.stdout}"
+        )
+        assert '"status": "OK"' not in proc.stdout
+        assert '"status": "REUSED"' not in proc.stdout
+        assert not receipt_path.exists()
+    assert funded_google_pool.kinds() == ["opening"]
+
+
 def test_f2_never_overwrites_original_filing_id_or_digest_on_legacy_replay(
     tmp_path: Path,
 ) -> None:
@@ -673,19 +1023,19 @@ def test_f2_never_overwrites_original_filing_id_or_digest_on_legacy_replay(
         daily_budget_usd=Decimal("0.50"),
         provider="google",
         model="gemini-4-neon",
-        state_dir=tmp_path,
+        state_dir=tmp_path / "suffixed",
     )
     v2_idem = wf.compute_filing_idempotency_digest(digest, provider="google", model="gemini-4-neon")
-    legacy_key = "b" * 64
-    assert legacy_key != v2_idem
     legacy_filing_id = "acc-legacy-001-run-abcdef012345"
+    legacy_key = wf._legacy_invocation_digest(replace(digest, filing_id=legacy_filing_id), cfg)
+    assert legacy_key != v2_idem
     legacy_receipt = _valid_receipt(
         filing_id=legacy_filing_id,
         idem_digest=legacy_key,
         run_id=None,
     )
     _seed_sqlite_row(
-        tmp_path / "idempotency_register.sqlite",
+        tmp_path / "suffixed" / "idempotency_register.sqlite",
         key=legacy_key,
         db_status="COMPLETED",
         receipt_json=json.dumps(legacy_receipt),
@@ -698,6 +1048,33 @@ def test_f2_never_overwrites_original_filing_id_or_digest_on_legacy_replay(
     assert replay["filing_id"] == legacy_filing_id
     assert replay["idempotency_digest_sha256"] == legacy_key
     assert replay["original_receipt"] == legacy_receipt
+
+    # Valid model-rotated v1 record: original run used gemini-3.5-flash-lite, now gemini-4-neon.
+    old_cfg = replace(cfg, model="gemini-3.5-flash-lite", state_dir=tmp_path / "rotated")
+    rotated_key = wf._legacy_invocation_digest(replace(digest, filing_id=legacy_filing_id), old_cfg)
+    rotated_receipt = _valid_receipt(
+        filing_id=legacy_filing_id,
+        idem_digest=rotated_key,
+        run_id=None,
+    )
+    rotated_receipt["telemetry"] = {
+        "provider": "google",
+        "model": "gemini-3.5-flash-lite",
+        "estimated_total_cost_usd": "0.000645",
+    }
+    _seed_sqlite_row(
+        tmp_path / "rotated" / "idempotency_register.sqlite",
+        key=rotated_key,
+        db_status="COMPLETED",
+        receipt_json=json.dumps(rotated_receipt),
+        updated_at_utc=NOW.isoformat().replace("+00:00", "Z"),
+    )
+    rotated_replay = wf.run_edgar_catalyst_workflow(
+        digest, replace(cfg, state_dir=tmp_path / "rotated"), use_dbos=False, clock=lambda: NOW
+    )
+    assert rotated_replay["deduplicated"] is True and rotated_replay["status"] == "OK"
+    assert rotated_replay["filing_id"] == legacy_filing_id
+    assert rotated_replay["idempotency_digest_sha256"] == rotated_key
 
 
 def test_f2_preserves_meter_failed_reserved_two_tick_and_fresh_controls(
@@ -1134,10 +1511,15 @@ def test_f4_edgar_and_promptfoo_thread_clock_into_gemini4_reserve_and_settle(
         max_output_tokens=1024,
         state_dir=tmp_path,
     )
-    pf_pre = wf._preflight_validate(digest, cfg, now=PRE_2027_01_12)
+    pf_pre = wf._preflight_validate(digest, cfg, now=PRE_WINDOW_2027_01_11)
+    pf_straddle = wf._preflight_validate(digest, cfg, now=PRE_2027_01_12)
     pf_post = wf._preflight_validate(digest, cfg, now=POST_2027_01_12)
     assert Decimal(pf_post["projected_worst_case_usd"]) > Decimal(
         pf_pre["projected_worst_case_usd"]
+    )
+    # A request starting 1s before midnight UTC straddles the 2027-01-12 cutoff and reserves 1.25x.
+    assert Decimal(pf_straddle["projected_worst_case_usd"]) == Decimal(
+        pf_post["projected_worst_case_usd"]
     )
     in_bytes = int(pf_post["google_request_bound_bytes"])
     assert (
@@ -1179,6 +1561,486 @@ def test_f4_edgar_and_promptfoo_thread_clock_into_gemini4_reserve_and_settle(
         pf.FRONTIER_NEON_LIVE_CONFIG, model="gemini-4-neon", as_of=POST_2027_01_12
     )
     assert suite_post.suite_worst_case_usd > suite_pre.suite_worst_case_usd
+
+
+def _install_offline_funded_google_edgar(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    digest: SecFilingDigest,
+    input_tokens: int,
+    output_tokens: int,
+    cached_tokens: int = 0,
+    on_call: Any | None = None,
+) -> list[int]:
+    calls: list[int] = []
+
+    class _FundedSpyAgent:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def run_sync(self, *_a: Any, **_k: Any) -> Any:
+            calls.append(1)
+            if on_call is not None:
+                on_call()
+            return SimpleNamespace(
+                output=wf.CatalystTriageBrief.model_validate(_valid_brief(digest.filing_id)),
+                usage=SimpleNamespace(
+                    requests=1,
+                    input_tokens=input_tokens,
+                    output_tokens=output_tokens,
+                    cache_read_tokens=cached_tokens,
+                    cache_write_tokens=0,
+                    unmeasured_requests=0,
+                    details={"thoughts_tokens": 10},
+                ),
+                response=SimpleNamespace(
+                    model_name="gemini-4-neon",
+                    provider_details={"finish_reason": "STOP", "service_tier": "standard"},
+                    provider_response_id="resp-f4-neon",
+                    timestamp=POST_2027_01_12_PLUS_1S,
+                ),
+            )
+
+    orig_import = wf.importlib.import_module
+    monkeypatch.setattr(
+        wf.importlib,
+        "import_module",
+        lambda name, pkg=None: (
+            SimpleNamespace(
+                Agent=_FundedSpyAgent,
+                PromptedOutput=lambda cls: cls,
+                UsageLimits=lambda **_kw: None,
+                UsageExtractionFailedWarning=UserWarning,
+            )
+            if name == "pydantic_ai"
+            else orig_import(name, pkg)
+        ),
+    )
+    monkeypatch.setattr(
+        wf,
+        "_build_live_google_model",
+        lambda _cfg, _key, *, max_request_bytes: (
+            "offline-funded-neon",
+            wf.SingleRequestGuard(
+                max_request_bytes=max_request_bytes,
+                sent=1,
+                raw_model_version="gemini-4-neon",
+            ),
+        ),
+    )
+    return calls
+
+
+def test_f4_edgar_boundary_straddle_refuses_tight_cap_before_invocation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("TIER0_BANKED_API_POOL_LABEL", "F4-EDGAR")
+    monkeypatch.setenv("TIER0_BANKED_API_POOL_MONTHLY_CAP_USD", "200.00")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key-not-real")
+    ledger = PoolLedger.from_env()
+    ledger.open(
+        month_to_date_spend_usd=Decimal("0"),
+        reason="f4 boundary straddle",
+        now=PRE_WINDOW_2027_01_11,
+    )
+
+    digest = _digest("acc-f4-straddle-refuse")
+    probe_cfg = wf.WorkflowRunConfig(
+        daily_budget_usd=Decimal("5.00"),
+        provider="google",
+        model="gemini-4-neon",
+        max_output_tokens=1024,
+        state_dir=tmp_path / "state-straddle",
+    )
+    in_bytes = int(
+        wf._preflight_validate(digest, probe_cfg, now=PRE_WINDOW_2027_01_11)[
+            "google_request_bound_bytes"
+        ]
+    )
+    pre_only_cap = dm.project_google_worst_case_usd(
+        model="gemini-4-neon",
+        input_bound_bytes=in_bytes,
+        max_output_tokens=1024,
+        as_of=PRE_2027_01_12,
+    )
+    post_bound = dm.project_google_worst_case_usd(
+        model="gemini-4-neon",
+        input_bound_bytes=in_bytes,
+        max_output_tokens=1024,
+        as_of=POST_2027_01_12,
+    )
+    assert post_bound > pre_only_cap
+
+    # 1. Starting at 2027-01-11T23:59:59Z with a 1.00x-only cap MUST refuse before invocation.
+    calls = _install_offline_funded_google_edgar(
+        monkeypatch, digest=digest, input_tokens=in_bytes, output_tokens=1024
+    )
+    ledger_before = ledger.path.read_bytes()
+    tight_cfg = replace(probe_cfg, daily_budget_usd=pre_only_cap)
+    with pytest.raises(dm.DailyBudgetExceededError):
+        wf.run_edgar_catalyst_workflow(
+            digest,
+            tight_cfg,
+            mlflow_logger=lambda _p: ("1", "run-f4"),
+            use_dbos=False,
+            clock=lambda: PRE_2027_01_12,
+        )
+    assert calls == []
+    assert ledger.path.read_bytes() == ledger_before
+
+    # 2. Clock advances from pre-window (12:00Z) at preflight to 23:59:59Z before gate/reserve:
+    #    must still refuse before invocation without leaving a ledger or SQLite reservation.
+    ticks = iter([PRE_WINDOW_2027_01_11, PRE_2027_01_12, PRE_2027_01_12, POST_2027_01_12_PLUS_1S])
+
+    def _advancing_to_gate() -> datetime:
+        return next(ticks, POST_2027_01_12_PLUS_1S)
+
+    with pytest.raises(dm.DailyBudgetExceededError):
+        wf.run_edgar_catalyst_workflow(
+            _digest("acc-f4-advance-at-gate"),
+            replace(tight_cfg, state_dir=tmp_path / "state-advance-gate"),
+            mlflow_logger=lambda _p: ("1", "run-f4"),
+            use_dbos=False,
+            clock=_advancing_to_gate,
+        )
+    assert calls == []
+    assert ledger.path.read_bytes() == ledger_before
+
+    # 3. Genuine control well before cutoff (12:00Z): 1.00x cap succeeds cleanly.
+    ctrl_digest = _digest("acc-f4-pre-window-ctrl")
+    ctrl_calls = _install_offline_funded_google_edgar(
+        monkeypatch, digest=ctrl_digest, input_tokens=in_bytes, output_tokens=1024
+    )
+    ctrl_res = wf.run_edgar_catalyst_workflow(
+        ctrl_digest,
+        replace(tight_cfg, state_dir=tmp_path / "state-pre-ctrl"),
+        mlflow_logger=lambda _p: ("1", "run-f4-ctrl"),
+        use_dbos=False,
+        clock=lambda: PRE_WINDOW_2027_01_11,
+    )
+    assert ctrl_calls == [1]
+    assert ctrl_res["status"] == "OK"
+    assert ctrl_res["pool_ledger"]["settle_above_reserve"] is False
+    assert Decimal(ctrl_res["pool_ledger"]["settled_usd"]) == pre_only_cap
+    assert Decimal(ctrl_res["telemetry"]["estimated_total_cost_usd"]) == pre_only_cap
+
+
+def test_f4_edgar_advancing_clock_settlement_and_telemetry_agree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path))
+    monkeypatch.setenv("TIER0_BANKED_API_POOL_LABEL", "F4-EDGAR-CLOCK")
+    monkeypatch.setenv("TIER0_BANKED_API_POOL_MONTHLY_CAP_USD", "200.00")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key-not-real")
+    ledger = PoolLedger.from_env()
+    ledger.open(
+        month_to_date_spend_usd=Decimal("0"),
+        reason="f4 settlement telemetry consistency",
+        now=PRE_WINDOW_2027_01_11,
+    )
+
+    # Direction A: request starts at 23:59:59Z, provider completes at 00:00:01Z ->
+    # conservative 1.25x reserve covers 1.25x settlement, telemetry matches ledger exactly,
+    # and no uncached/cache_creation counts are invented.
+    digest_a = _digest("acc-f4-straddle-call")
+    cfg_a = wf.WorkflowRunConfig(
+        daily_budget_usd=Decimal("1.00"),
+        provider="google",
+        model="gemini-4-neon",
+        max_output_tokens=1024,
+        state_dir=tmp_path / "state-dir-a",
+    )
+    in_bytes_a = int(
+        wf._preflight_validate(digest_a, cfg_a, now=PRE_WINDOW_2027_01_11)[
+            "google_request_bound_bytes"
+        ]
+    )
+    phase_a = {"now": PRE_2027_01_12}
+
+    def _cross_midnight_during_call() -> None:
+        phase_a["now"] = POST_2027_01_12_PLUS_1S
+
+    _install_offline_funded_google_edgar(
+        monkeypatch,
+        digest=digest_a,
+        input_tokens=in_bytes_a,
+        output_tokens=1024,
+        cached_tokens=0,
+        on_call=_cross_midnight_during_call,
+    )
+    res_a = wf.run_edgar_catalyst_workflow(
+        digest_a,
+        cfg_a,
+        mlflow_logger=lambda _p: ("1", "run-f4-a"),
+        use_dbos=False,
+        clock=lambda: phase_a["now"],
+    )
+    expected_125 = dm.project_google_worst_case_usd(
+        model="gemini-4-neon",
+        input_bound_bytes=in_bytes_a,
+        max_output_tokens=1024,
+        as_of=POST_2027_01_12,
+    )
+    assert res_a["status"] == "OK"
+    assert res_a["pool_ledger"]["settle_above_reserve"] is False
+    assert Decimal(res_a["pool_ledger"]["reserved_worst_case_usd"]) == expected_125
+    assert Decimal(res_a["pool_ledger"]["settled_usd"]) == expected_125
+    assert Decimal(res_a["telemetry"]["estimated_total_cost_usd"]) == expected_125
+    assert res_a["telemetry"]["cache_creation_input_tokens"] is None
+    assert res_a["telemetry"]["uncached_input_tokens"] is None
+
+    # Direction B: request starts and settles at 23:59:59Z (1.00x), THEN clock advances to
+    # 00:00:01Z before emit runs -> telemetry MUST still agree with the 1.00x ledger settlement!
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "data-dir-b"))
+    ledger_b = PoolLedger.from_env()
+    ledger_b.open(
+        month_to_date_spend_usd=Decimal("0"),
+        reason="f4 settlement telemetry consistency dir B",
+        now=PRE_WINDOW_2027_01_11,
+    )
+    digest_b = _digest("acc-f4-straddle-emit")
+    cfg_b = replace(cfg_a, state_dir=tmp_path / "state-dir-b")
+    in_bytes_b = int(
+        wf._preflight_validate(digest_b, cfg_b, now=PRE_WINDOW_2027_01_11)[
+            "google_request_bound_bytes"
+        ]
+    )
+    phase_b = {"now": PRE_2027_01_12}
+    orig_settle = PoolLedger.settle
+
+    def _advance_after_settle(self: PoolLedger, *a: Any, **k: Any) -> Any:
+        settled = orig_settle(self, *a, **k)
+        phase_b["now"] = POST_2027_01_12_PLUS_1S
+        return settled
+
+    monkeypatch.setattr(PoolLedger, "settle", _advance_after_settle)
+    _install_offline_funded_google_edgar(
+        monkeypatch,
+        digest=digest_b,
+        input_tokens=in_bytes_b,
+        output_tokens=1024,
+        cached_tokens=0,
+    )
+    res_b = wf.run_edgar_catalyst_workflow(
+        digest_b,
+        cfg_b,
+        mlflow_logger=lambda _p: ("1", "run-f4-b"),
+        use_dbos=False,
+        clock=lambda: phase_b["now"],
+    )
+    expected_100_b = dm.project_google_worst_case_usd(
+        model="gemini-4-neon",
+        input_bound_bytes=in_bytes_b,
+        max_output_tokens=1024,
+        as_of=PRE_2027_01_12,
+    )
+    expected_125_b = dm.project_google_worst_case_usd(
+        model="gemini-4-neon",
+        input_bound_bytes=in_bytes_b,
+        max_output_tokens=1024,
+        as_of=POST_2027_01_12,
+    )
+    assert res_b["status"] == "OK"
+    assert res_b["pool_ledger"]["settle_above_reserve"] is False
+    assert Decimal(res_b["pool_ledger"]["reserved_worst_case_usd"]) == expected_125_b
+    assert Decimal(res_b["pool_ledger"]["settled_usd"]) == expected_100_b
+    assert Decimal(res_b["telemetry"]["estimated_total_cost_usd"]) == expected_100_b
+    assert res_b["telemetry"]["uncached_input_tokens"] == in_bytes_b
+    assert res_b["telemetry"]["cache_creation_input_tokens"] is None
+
+
+def _write_neon_promptfoo_suite(suite_dir: Path, *, num_cases: int = 2) -> Path:
+    cfg, _ = write_paid_google_suite(
+        suite_dir,
+        num_cases=num_cases,
+        provider_config={
+            "maxRetries": 0,
+            "generationConfig": {
+                "maxOutputTokens": 512,
+                "thinkingConfig": {"thinkingLevel": "LOW"},
+            },
+        },
+    )
+    text = cfg.read_text(encoding="utf-8").replace(
+        "google:gemini-3.5-flash-lite", "google:gemini-4-neon"
+    )
+    cfg.write_text(text, encoding="utf-8")
+    return cfg
+
+
+def test_f4_promptfoo_boundary_straddle_and_single_settlement_clock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "data"))
+    monkeypatch.setenv("TIER0_BANKED_API_POOL_LABEL", "F4-PROMPTFOO")
+    monkeypatch.setenv("TIER0_BANKED_API_POOL_MONTHLY_CAP_USD", "200.00")
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key-not-real")
+    monkeypatch.setattr(pf, "_require_google_http_status", lambda: None)
+    monkeypatch.setattr(
+        pf, "emit_promptfoo_telemetry", lambda *_a, **_k: {"otel_flush_ok": True, "stubbed": True}
+    )
+    ledger = PoolLedger.from_env()
+    ledger.open(
+        month_to_date_spend_usd=Decimal("0"),
+        reason="f4 promptfoo boundary",
+        now=PRE_WINDOW_2027_01_11,
+    )
+
+    neon_cfg = _write_neon_promptfoo_suite(tmp_path / "neon-suite", num_cases=2)
+    fake = install_fake_promptfoo(tmp_path / "fake-bin", config_path=neon_cfg)
+    pre_suite = pf.load_paid_google_suite(neon_cfg, model="gemini-4-neon", as_of=PRE_2027_01_12)
+    post_suite = pf.load_paid_google_suite(neon_cfg, model="gemini-4-neon", as_of=POST_2027_01_12)
+    assert post_suite.suite_worst_case_usd > pre_suite.suite_worst_case_usd
+    # Give each case exact worst-case Gemini 4 usage (prompt == byte bound, output == 512)
+    # so any stale 1.00x reserve would immediately trigger STOPPED_SETTLE_ABOVE_RESERVE!
+    for idx, bound_bytes in enumerate(post_suite.case_input_bound_bytes):
+        fake.behave(
+            idx,
+            mode="ok",
+            usage={
+                "prompt": bound_bytes,
+                "completion": 462,
+                "cached": 0,
+                "total": bound_bytes + 512,
+                "numRequests": 1,
+                "completionDetails": {
+                    "reasoning": 50,
+                    "acceptedPrediction": 0,
+                    "rejectedPrediction": 0,
+                    "cacheReadInputTokens": 0,
+                    "cacheCreationInputTokens": 0,
+                },
+            },
+        )
+
+    # 1. Tight 1.00x cap at 2027-01-11T23:59:59Z MUST refuse BEFORE invoking Promptfoo.
+    ledger_before = ledger.path.read_bytes()
+    with pytest.raises(dm.DailyBudgetExceededError):
+        pf.run_promptfoo_suite(
+            daily_budget_usd=pre_suite.suite_worst_case_usd,
+            offline=False,
+            provider="google",
+            model="gemini-4-neon",
+            config_path=neon_cfg,
+            output_json_path=tmp_path / "out-refuse" / "pf.json",
+            promptfoo_bin=str(fake.bin_path),
+            clock=lambda: PRE_2027_01_12,
+        )
+    assert fake.eval_invocations() == []
+    assert ledger.path.read_bytes() == ledger_before
+
+    # 2. Advancing clock across 23:59:59Z -> 00:00:01Z during case 0:
+    #    - reserves conservatively at 1.25x (zero settle_above_reserve),
+    #    - ledger settlement and summary telemetry agree EXACTLY on the 1.25x total,
+    #    - never invents cache_creation_input_tokens or uncached_input_tokens.
+    phase = {"now": PRE_2027_01_12}
+    real_run = pf.subprocess.run
+
+    def _advance_during_eval(cmd: list[str], **kwargs: Any) -> Any:
+        res = real_run(cmd, **kwargs)
+        if len(cmd) >= 2 and cmd[1] == "eval":
+            phase["now"] = POST_2027_01_12_PLUS_1S
+        return res
+
+    monkeypatch.setattr(pf.subprocess, "run", _advance_during_eval)
+    straddle_out = tmp_path / "out-straddle" / "pf.json"
+    straddle_out.parent.mkdir(parents=True, exist_ok=True)
+    result = pf.run_promptfoo_suite(
+        daily_budget_usd=Decimal("5.00"),
+        offline=False,
+        provider="google",
+        model="gemini-4-neon",
+        config_path=neon_cfg,
+        output_json_path=straddle_out,
+        promptfoo_bin=str(fake.bin_path),
+        clock=lambda: phase["now"],
+    )
+    assert result["status"] == "OK"
+    assert all(not c["settle_above_reserve"] for c in result["cases"])
+    assert Decimal(result["pool_ledger"]["reserved_usd"]) == post_suite.suite_worst_case_usd
+    assert Decimal(result["pool_ledger"]["settled_usd"]) == post_suite.suite_worst_case_usd
+    assert Decimal(result["summary"]["telemetry"]["estimated_total_cost_usd"]) == (
+        post_suite.suite_worst_case_usd
+    )
+    assert result["summary"]["telemetry"]["cache_creation_input_tokens"] is None
+    assert result["summary"]["telemetry"]["uncached_input_tokens"] is None
+
+    # 3. Mixed boundary suite: case 0 settles at 23:59:59Z (1.00x), case 1 settles at 00:00:01Z
+    #    (1.25x) -> ledger total and telemetry total MUST still match to the exact Decimal!
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(tmp_path / "data-mixed"))
+    mixed_ledger = PoolLedger.from_env()
+    mixed_ledger.open(
+        month_to_date_spend_usd=Decimal("0"),
+        reason="f4 promptfoo mixed boundary",
+        now=PRE_WINDOW_2027_01_11,
+    )
+    mixed_now = PRE_2027_01_12
+    mixed_evals = 0
+
+    def _advance_on_second_eval(cmd: list[str], **kwargs: Any) -> Any:
+        nonlocal mixed_now, mixed_evals
+        res = real_run(cmd, **kwargs)
+        if len(cmd) >= 2 and cmd[1] == "eval":
+            mixed_evals += 1
+            if mixed_evals >= 2:
+                mixed_now = POST_2027_01_12_PLUS_1S
+        return res
+
+    monkeypatch.setattr(pf.subprocess, "run", _advance_on_second_eval)
+    mixed_out = tmp_path / "out-mixed" / "pf.json"
+    mixed_out.parent.mkdir(parents=True, exist_ok=True)
+    mixed_result = pf.run_promptfoo_suite(
+        daily_budget_usd=Decimal("5.00"),
+        offline=False,
+        provider="google",
+        model="gemini-4-neon",
+        config_path=neon_cfg,
+        output_json_path=mixed_out,
+        promptfoo_bin=str(fake.bin_path),
+        clock=lambda: mixed_now,
+    )
+    expected_mixed = pre_suite.case_worst_case_usd[0] + post_suite.case_worst_case_usd[1]
+    assert mixed_result["status"] == "OK"
+    assert all(not c["settle_above_reserve"] for c in mixed_result["cases"])
+    assert Decimal(mixed_result["pool_ledger"]["settled_usd"]) == expected_mixed
+    assert Decimal(mixed_result["summary"]["telemetry"]["estimated_total_cost_usd"]) == (
+        expected_mixed
+    )
+    assert mixed_result["summary"]["telemetry"]["cache_creation_input_tokens"] is None
+    assert mixed_result["summary"]["telemetry"]["uncached_input_tokens"] is None
+
+    # 4. Pre-window control (12:00Z): tight 1.00x cap runs cleanly with exact 1.00x agreement.
+    monkeypatch.setattr(pf.subprocess, "run", real_run)
+    ctrl_ledger_dir = tmp_path / "data-ctrl"
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(ctrl_ledger_dir))
+    ctrl_ledger = PoolLedger.from_env()
+    ctrl_ledger.open(
+        month_to_date_spend_usd=Decimal("0"),
+        reason="f4 promptfoo pre-window ctrl",
+        now=PRE_WINDOW_2027_01_11,
+    )
+    ctrl_out = tmp_path / "out-ctrl" / "pf.json"
+    ctrl_out.parent.mkdir(parents=True, exist_ok=True)
+    ctrl_result = pf.run_promptfoo_suite(
+        daily_budget_usd=pre_suite.suite_worst_case_usd,
+        offline=False,
+        provider="google",
+        model="gemini-4-neon",
+        config_path=neon_cfg,
+        output_json_path=ctrl_out,
+        promptfoo_bin=str(fake.bin_path),
+        clock=lambda: PRE_WINDOW_2027_01_11,
+    )
+    assert ctrl_result["status"] == "OK"
+    assert Decimal(ctrl_result["pool_ledger"]["reserved_usd"]) == pre_suite.suite_worst_case_usd
+    assert Decimal(ctrl_result["pool_ledger"]["settled_usd"]) == pre_suite.suite_worst_case_usd
+    assert Decimal(ctrl_result["summary"]["telemetry"]["estimated_total_cost_usd"]) == (
+        pre_suite.suite_worst_case_usd
+    )
+    assert ctrl_result["summary"]["telemetry"]["uncached_input_tokens"] == sum(
+        pre_suite.case_input_bound_bytes
+    )
 
 
 @pytest.mark.parametrize("model", ["gemini-3.5-flash-lite", "gemini-3.8-flash"])

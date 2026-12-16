@@ -393,13 +393,16 @@ def test_legacy_scan_skips_malformed_ids_and_reuses_completed_brief(tmp_path: Pa
         daily_budget_usd=Decimal("1"), provider="google", model="gemini-4-neon", state_dir=tmp_path
     )
     register = wf.IdempotencyRegister(tmp_path / "idempotency_register.sqlite")
-    legacy_key = "a" * 64
+    legacy_filing_id = "acc-001-run-a12345678900"
+    legacy_key = wf._legacy_invocation_digest(replace(digest, filing_id=legacy_filing_id), config)
     receipt = {
+        "schema_version": "tier0.edgar-catalyst-workflow.v1",
         "status": "OK",
+        "deduplicated": False,
         "idempotency_digest_sha256": legacy_key,
         "brief": {
             "cik": "0000002488",
-            "accession": "acc-001-run-a12345678900",
+            "accession": legacy_filing_id,
             "filed_at_utc": "2026-09-24T14:00:00+00:00",
             "dilution_risk_pct": "0",
             "going_concern": False,
@@ -513,7 +516,9 @@ def test_legacy_meter_failed_rows_replay_offline_without_new_reservation_or_call
 
 
 def test_edgar_timer_two_run_ids_reuses_real_sqlite_register_offline(
-    funded_google_pool: Any, monkeypatch: pytest.MonkeyPatch
+    funded_google_pool: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     from tests.test_item827_google_meter_and_jobs import (
         _EDGAR_SERVICE,
@@ -524,6 +529,7 @@ def test_edgar_timer_two_run_ids_reuses_real_sqlite_register_offline(
 
     _job_env(monkeypatch)
     pool = funded_google_pool
+    now_wall = datetime.now(UTC)
     orig_run = wf.run_edgar_catalyst_workflow
     first_call_state: dict[str, Any] = {}
 
@@ -572,29 +578,39 @@ def test_edgar_timer_two_run_ids_reuses_real_sqlite_register_offline(
                 "telemetry": {"estimated_total_cost_usd": "0.000645"},
             }
             assert reg.reserve(
-                idem, {"filing_id": digest.filing_id, "run_id": cfg.run_id}, now=pool.now
+                idem, {"filing_id": digest.filing_id, "run_id": cfg.run_id}, now=now_wall
             )
-            reg.mark_completed(idem, first_receipt, now=pool.now)
+            reg.mark_completed(idem, first_receipt, now=now_wall)
             first_call_state["receipt"] = first_receipt
             return first_receipt
         # Second timer invocation runs the REAL run_edgar_catalyst_workflow dedup path offline!
-        return orig_run(digest, cfg, use_dbos=False, clock=lambda: pool.now)
+        return orig_run(digest, cfg, use_dbos=False, clock=lambda: now_wall)
 
     monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", offline_timer_run)
     code = compile(_unit_inline_python(_unit(_EDGAR_SERVICE)), _EDGAR_SERVICE, "exec")
     path = pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    capsys.readouterr()
     exec(code, {})  # noqa: S102
+    first_stdout = json.loads(capsys.readouterr().out)
+    assert first_stdout["status"] == "OK" and first_stdout["deduplicated"] is False
     first = json.loads(path.read_text())["workflow_receipt"]
     assert first["status"] == "OK" and first["deduplicated"] is False
     ledger_bytes = pool.ledger.path.read_bytes()
     exec(code, {})  # noqa: S102
-    replay = json.loads(path.read_text())["workflow_receipt"]
-    assert replay["status"] == "OK" and replay["deduplicated"] is True
+    replay_stdout = json.loads(capsys.readouterr().out)
+    replay_raw = path.read_text()
+    replay = json.loads(replay_raw)
+    assert replay_stdout["status"] == "REUSED" and replay_stdout["deduplicated"] is True
+    assert replay_stdout["request_count"] == 0 and replay_stdout["dedup_cost_usd"] == "0"
+    assert replay["status"] == "REUSED" and replay["deduplicated"] is True
     assert replay["request_count"] == 0 and replay["dedup_cost_usd"] == "0"
     assert replay["run_id"] != first["run_id"] == replay["original_run_id"]
     assert replay["filing_id"] == first["filing_id"]
-    assert replay["original_receipt"] == first
+    assert replay["original_receipt_id"] == first["idempotency_digest_sha256"]
+    assert replay["original_status"] == "OK"
+    assert replay["original_updated_at_utc"] == now_wall.isoformat().replace("+00:00", "Z")
     assert "telemetry" not in replay and "pool_ledger" not in replay
+    assert "settled_usd" not in replay_raw
     assert pool.ledger.path.read_bytes() == ledger_bytes
 
 

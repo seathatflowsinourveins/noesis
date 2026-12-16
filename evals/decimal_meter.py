@@ -13,12 +13,13 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType, ModuleType
@@ -590,6 +591,33 @@ def _resolve_as_of_utc(as_of: datetime | None) -> datetime:
     if not isinstance(as_of, datetime) or as_of.tzinfo is None or as_of.utcoffset() is None:
         raise ValueError("as_of must be a timezone-aware datetime")
     return as_of.astimezone(UTC)
+
+
+def google_reservation_pricing_as_of(
+    now: datetime | None,
+    *,
+    request_window_seconds: float = 0.0,
+) -> datetime:
+    """Return the conservative UTC pricing timestamp for a request starting at `now`.
+
+    A request starting before a scheduled price increase (such as the Gemini 4 1.25x
+    implicit cache-write surcharge effective 2027-01-12T00:00:00Z) can finish and settle
+    after the cutoff if `now + request_window_seconds` reaches or crosses it. Pricing
+    pre-call budget checks and pool reservations at `now + request_window_seconds` bounds
+    liability conservatively before invocation while keeping point-in-time settlement exact.
+    """
+    moment = _resolve_as_of_utc(now)
+    if (
+        isinstance(request_window_seconds, bool)
+        or not isinstance(request_window_seconds, (int, float))
+        or not math.isfinite(request_window_seconds)
+        or request_window_seconds < 0
+    ):
+        raise ValueError(
+            "request_window_seconds must be a finite non-negative number, got "
+            f"{request_window_seconds!r}"
+        )
+    return moment + timedelta(seconds=float(request_window_seconds))
 
 
 def google_cache_write_multiplier(
@@ -1778,6 +1806,7 @@ __all__ = [
     "count_tokens_o200k",
     "flush_mlflow_trace_logging",
     "google_cache_write_multiplier",
+    "google_reservation_pricing_as_of",
     "is_single_shot_cache_exempt",
     "project_google_worst_case_usd",
     "resolve_banked_api_pool_balance",
