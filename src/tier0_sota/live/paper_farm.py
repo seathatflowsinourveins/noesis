@@ -20,6 +20,7 @@ import time
 from collections import deque
 from collections.abc import Callable, Collection, Generator, Mapping, Sequence
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, date, datetime, timedelta
@@ -47,6 +48,7 @@ from alpaca.data.enums import DataFeed
 from alpaca.data.requests import StockQuotesRequest
 from alpaca.trading.enums import OrderClass, OrderSide, QueryOrderStatus, TimeInForce
 from alpaca.trading.requests import (
+    GetOrderByIdRequest,
     GetOrdersRequest,
     LimitOrderRequest,
     StopLossRequest,
@@ -7174,6 +7176,276 @@ class _InterimEquity:
     broker_close: Decimal
 
 
+_DEFER_CANCEL_422_REFUSAL_COUNT: ContextVar[bool] = ContextVar(
+    "_defer_cancel_422_refusal_count", default=False
+)
+_PAPER_CANCEL_OUTCOMES_MAX = 256
+_PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES = frozenset(
+    {"canceled", "expired", "rejected", "done_for_day"}
+)
+
+
+@dataclass(frozen=True)
+class PaperCancelOutcome:
+    """Resolved state of a PAPER cancel attempt after HTTP 422 read-back (Item 1231)."""
+
+    order_id: str
+    symbol: str | None
+    canceled: bool
+    status_code: int | None
+    outcome: Literal[
+        "canceled",
+        "filled",
+        "partially_filled",
+        "cancel_outcome_unknown",
+        "still_working",
+    ]
+    readback_order: Any | None = None
+    readback_status: str | None = None
+    filled_qty: Decimal | None = None
+    filled_avg_price: Decimal | None = None
+    fill_race: bool = False
+    tag: str | None = None
+    position: Any | None = None
+    position_qty: Decimal | None = None
+    position_avg_price: Decimal | None = None
+    position_read_attempted: bool = False
+    position_read_error: str | None = None
+    refusal_counter_key: str | None = None
+    error: APIError | None = None
+
+
+def cancel_paper_order_with_readback(
+    lane: Any,
+    order_id: Any,
+    *,
+    symbol: str | None = None,
+    nested: bool = False,
+    intent: eng.VenueOrderIntent | None = None,
+    readback_on_404: bool = False,
+    readback_on_success: bool = False,
+) -> PaperCancelOutcome:
+    """Cancel one PAPER order and resolve via read-back (Item 1231, Addenda 1 & 2).
+
+    Works for both ``AlpacaPaperLane`` instances and lightweight fake lanes used in unit
+    tests. LIVE paths remain untouched.
+    """
+    sym = symbol.strip().upper() if symbol else None
+    oid_str = str(order_id)
+    if getattr(lane, "environment", None) != "PAPER":
+        if intent is None:
+            lane.broker_cancel(order_id)
+        else:
+            lane.broker_cancel(order_id, intent=intent)
+        return PaperCancelOutcome(
+            order_id=oid_str,
+            symbol=sym,
+            canceled=True,
+            status_code=None,
+            outcome="canceled",
+        )
+
+    def _record(outcome: PaperCancelOutcome) -> PaperCancelOutcome:
+        recorder = getattr(lane, "_record_paper_cancel_outcome", None)
+        if callable(recorder):
+            return recorder(outcome)
+        return outcome
+
+    def _count_refusal(
+        exc: APIError,
+        *,
+        readback_state: str | None,
+        readback_filled_qty: Decimal | None,
+    ) -> str | None:
+        counter_fn = getattr(lane, "_count_order_call_refusal", None)
+        if callable(counter_fn):
+            return counter_fn(
+                "cancel",
+                exc,
+                readback_state=readback_state,
+                readback_filled_qty=readback_filled_qty,
+            )
+        return None
+
+    counters = getattr(lane, "counters", None)
+    acct = str(getattr(lane, "account", "PAPER"))
+
+    def _resolve_readback(*, canceled: bool, exc: APIError | None) -> PaperCancelOutcome:
+        status_code = exc.status_code if exc is not None else None
+        rb_order: Any | None = None
+        rb_error: Exception | None = None
+        try:
+            if nested:
+                try:
+                    rb_order = lane.trading_client.get_order_by_id(
+                        order_id, GetOrderByIdRequest(nested=True)
+                    )
+                except TypeError:
+                    rb_order = lane.trading_client.get_order_by_id(order_id)
+            else:
+                rb_order = lane.trading_client.get_order_by_id(order_id)
+        except (APIError, OSError, RuntimeError, TimeoutError, ValueError) as read_exc:
+            rb_error = read_exc
+        if rb_error is not None or rb_order is None:
+            counter_key = (
+                _count_refusal(exc, readback_state="unknown", readback_filled_qty=None)
+                if exc is not None and exc.status_code == 422
+                else None
+            )
+            if isinstance(counters, dict):
+                counters["cancel_outcome_unknown_total"] = (
+                    counters.get("cancel_outcome_unknown_total", 0) + 1
+                )
+            pos: Any | None = None
+            pos_qty: Decimal | None = None
+            pos_avg: Decimal | None = None
+            pos_err: str | None = None
+            pos_read_attempted = False
+            get_pos = getattr(lane.trading_client, "get_open_position", None)
+            if sym and callable(get_pos):
+                pos_read_attempted = True
+                try:
+                    pos = get_pos(sym)
+                except APIError as pos_exc:
+                    if pos_exc.status_code == 404:
+                        pos = None
+                        pos_qty = _DEC_ZERO
+                    else:
+                        pos_err = f"APIError({pos_exc.status_code})"
+                except (OSError, RuntimeError, TimeoutError, ValueError) as pos_exc:
+                    pos_err = type(pos_exc).__name__
+                else:
+                    if pos is not None:
+                        raw_pq = _parse_optional_decimal(getattr(pos, "qty", None))
+                        pos_qty = abs(raw_pq) if raw_pq is not None else None
+                        raw_pa = _parse_optional_decimal(getattr(pos, "avg_entry_price", None))
+                        pos_avg = raw_pa if raw_pa is not None and raw_pa > _DEC_ZERO else None
+            logging.getLogger(__name__).warning(
+                "cancel outcome unknown on %s %s (%s): cancel HTTP %s read-back failed (%s); "
+                "position read qty=%s err=%s",
+                acct,
+                sym or "?",
+                oid_str,
+                status_code if status_code is not None else "2xx",
+                type(rb_error).__name__ if rb_error is not None else "empty",
+                pos_qty,
+                pos_err,
+            )
+            return _record(
+                PaperCancelOutcome(
+                    order_id=oid_str,
+                    symbol=sym,
+                    canceled=canceled,
+                    status_code=status_code,
+                    outcome="cancel_outcome_unknown",
+                    readback_order=None,
+                    readback_status="unknown",
+                    filled_qty=(pos_qty if pos_qty is not None and pos_qty > _DEC_ZERO else None),
+                    filled_avg_price=pos_avg,
+                    fill_race=False,
+                    tag="cancel outcome unknown",
+                    position=pos,
+                    position_qty=pos_qty,
+                    position_avg_price=pos_avg,
+                    position_read_attempted=pos_read_attempted,
+                    position_read_error=pos_err,
+                    refusal_counter_key=counter_key,
+                    error=exc,
+                )
+            )
+        raw_status = getattr(rb_order, "status", "")
+        rb_status = str(getattr(raw_status, "value", raw_status) or "").strip().lower()
+        rb_filled_raw = _parse_optional_decimal(getattr(rb_order, "filled_qty", None))
+        rb_filled_qty = rb_filled_raw if rb_filled_raw is not None else _DEC_ZERO
+        rb_avg_raw = _parse_optional_decimal(getattr(rb_order, "filled_avg_price", None))
+        rb_avg_px = rb_avg_raw if rb_avg_raw is not None and rb_avg_raw > _DEC_ZERO else None
+        rb_sym = str(getattr(rb_order, "symbol", None) or sym or "").strip().upper() or None
+        has_fill = rb_status in ("filled", "partially_filled") or rb_filled_qty > _DEC_ZERO
+        counter_key = (
+            _count_refusal(exc, readback_state=rb_status, readback_filled_qty=rb_filled_qty)
+            if exc is not None and exc.status_code == 422
+            else None
+        )
+        outcome_label: Literal[
+            "canceled",
+            "filled",
+            "partially_filled",
+            "cancel_outcome_unknown",
+            "still_working",
+        ]
+        if rb_status == "filled":
+            outcome_label = "filled"
+            fill_race = True
+            tag: str | None = "fill race"
+        elif has_fill:
+            outcome_label = "partially_filled"
+            fill_race = not canceled
+            tag = "fill race" if fill_race else None
+        elif canceled or rb_status in _PAPER_CANCEL_TERMINAL_NO_FILL_STATUSES:
+            outcome_label = "canceled"
+            fill_race = False
+            tag = None
+        else:
+            outcome_label = "still_working"
+            fill_race = False
+            tag = None
+        if fill_race:
+            if isinstance(counters, dict):
+                counters["cancel_fill_race_total"] = counters.get("cancel_fill_race_total", 0) + 1
+            logging.getLogger(__name__).info(
+                "Paper cancel fill race on %s %s (%s): HTTP %s read-back status=%s "
+                "filled_qty=%s avg_price=%s [tag=fill race]",
+                acct,
+                rb_sym or "?",
+                oid_str,
+                status_code if status_code is not None else "2xx",
+                rb_status,
+                rb_filled_qty,
+                rb_avg_px,
+            )
+        return _record(
+            PaperCancelOutcome(
+                order_id=oid_str,
+                symbol=rb_sym,
+                canceled=canceled,
+                status_code=status_code,
+                outcome=outcome_label,
+                readback_order=rb_order,
+                readback_status=rb_status,
+                filled_qty=rb_filled_qty,
+                filled_avg_price=rb_avg_px,
+                fill_race=fill_race,
+                tag=tag,
+                refusal_counter_key=counter_key,
+                error=exc,
+            )
+        )
+
+    token = _DEFER_CANCEL_422_REFUSAL_COUNT.set(True)
+    try:
+        if intent is None:
+            lane.broker_cancel(order_id)
+        else:
+            lane.broker_cancel(order_id, intent=intent)
+    except APIError as exc:
+        if exc.status_code != 422 and not (readback_on_404 and exc.status_code == 404):
+            raise
+        return _resolve_readback(canceled=False, exc=exc)
+    finally:
+        _DEFER_CANCEL_422_REFUSAL_COUNT.reset(token)
+    if readback_on_success:
+        return _resolve_readback(canceled=True, exc=None)
+    return _record(
+        PaperCancelOutcome(
+            order_id=oid_str,
+            symbol=sym,
+            canceled=True,
+            status_code=None,
+            outcome="canceled",
+        )
+    )
+
+
 @dataclass
 class AlpacaPaperLane:
     """Isolated Alpaca Paper lane with DuckDB ledger, TCA & Rule-612 stop protection."""
@@ -7195,6 +7467,7 @@ class AlpacaPaperLane:
     _drawdown_tripped: bool = field(default=False, init=False)
     _account_entries_gated: bool = field(default=False, init=False)
     supervised_stops: dict[str, ExtendedHoursStopSupervision] = field(default_factory=dict)
+    cancel_outcomes: dict[str, PaperCancelOutcome] = field(default_factory=dict, init=False)
     # Tranche declines outlive individual guard rebuilds, but never affect exits.
     pyramid_venue_declined: bool = field(default=False, init=False)
     pyramid_refused_until_mono: dict[str, float] = field(default_factory=dict, init=False)
@@ -7858,34 +8131,87 @@ class AlpacaPaperLane:
         try:
             return self.trading_client.cancel_order_by_id(order_id)
         except APIError as exc:
-            self._count_order_call_refusal("cancel", exc)
+            if not (
+                self.environment == "PAPER"
+                and exc.status_code == 422
+                and _DEFER_CANCEL_422_REFUSAL_COUNT.get()
+            ):
+                self._count_order_call_refusal("cancel", exc)
             raise
 
-    def _count_order_call_refusal(self, call: str, exc: APIError) -> None:
+    def _record_paper_cancel_outcome(self, outcome: PaperCancelOutcome) -> PaperCancelOutcome:
+        self.cancel_outcomes.pop(outcome.order_id, None)
+        self.cancel_outcomes[outcome.order_id] = outcome
+        while len(self.cancel_outcomes) > _PAPER_CANCEL_OUTCOMES_MAX:
+            self.cancel_outcomes.pop(next(iter(self.cancel_outcomes)))
+        return outcome
+
+    def cancel_paper_order_with_readback(
+        self,
+        order_id: Any,
+        *,
+        symbol: str | None = None,
+        nested: bool = False,
+        intent: eng.VenueOrderIntent | None = None,
+        readback_on_404: bool = False,
+        readback_on_success: bool = False,
+    ) -> PaperCancelOutcome:
+        """Cancel one PAPER order and resolve via read-back (Item 1231, Addenda 1 & 2)."""
+        return cancel_paper_order_with_readback(
+            self,
+            order_id,
+            symbol=symbol,
+            nested=nested,
+            intent=intent,
+            readback_on_404=readback_on_404,
+            readback_on_success=readback_on_success,
+        )
+
+    def _count_order_call_refusal(
+        self,
+        call: str,
+        exc: APIError,
+        *,
+        readback_state: str | None = None,
+        readback_filled_qty: Decimal | None = None,
+    ) -> str | None:
         """Keep bounded PAPER reason labels separate from the existing rate counters."""
+        counter_key: str | None = None
         if self.environment == "PAPER" and exc.status_code in (403, 422):
             try:
                 raw = str(exc.code)
             except (ValueError, KeyError, TypeError):
                 raw = ""
             code = raw if raw.isascii() and raw.isdigit() and len(raw) == 8 else "unknown"
-            message = str(exc).lower()
-            if "held_for_orders" in message:
-                kind = "held_for_orders"
-            elif "current price" in message or "base_price" in message:
-                kind = "crossed_price"
-            elif "increment" in message or "sub-penny" in message:
-                kind = "price_increment"
-            elif "client_order_id" in message and "unique" in message:
-                kind = "duplicate_id"
-            elif "replace" in message or "cancel" in message:
-                kind = "order_state"
+            rb_state = (readback_state or "").strip().lower()
+            is_fill_race = (
+                call == "cancel"
+                and exc.status_code == 422
+                and (
+                    rb_state in ("filled", "partially_filled")
+                    or (readback_filled_qty is not None and readback_filled_qty > _DEC_ZERO)
+                )
+            )
+            if is_fill_race:
+                kind = "fill_race"
             else:
-                kind = "other"
-            key = f"broker_reason_{call}_{exc.status_code}_{kind}_{code}"
-            self.counters[key] = self.counters.get(key, 0) + 1
+                message = str(exc).lower()
+                if "held_for_orders" in message:
+                    kind = "held_for_orders"
+                elif "current price" in message or "base_price" in message:
+                    kind = "crossed_price"
+                elif "increment" in message or "sub-penny" in message:
+                    kind = "price_increment"
+                elif "client_order_id" in message and "unique" in message:
+                    kind = "duplicate_id"
+                elif "replace" in message or "cancel" in message:
+                    kind = "order_state"
+                else:
+                    kind = "other"
+            counter_key = f"broker_reason_{call}_{exc.status_code}_{kind}_{code}"
+            self.counters[counter_key] = self.counters.get(counter_key, 0) + 1
         if exc.status_code != 429:
-            return
+            return counter_key
         for key in ("order_call_rate_refused_total", f"order_call_rate_refused_{call}"):
             self.counters[key] = self.counters.get(key, 0) + 1
         logging.getLogger(__name__).warning(
@@ -7893,6 +8219,7 @@ class AlpacaPaperLane:
             self.account,
             call,
         )
+        return counter_key
 
     def broker_flatten(
         self, *, intent: eng.VenueOrderIntent = "PROTECTIVE"
@@ -8849,11 +9176,41 @@ class AlpacaPaperLane:
         if not exit_allowed:
             return None
         state = str(getattr(parent.status, "value", parent.status))
+        position: Any | None = None
         if state not in {"filled", "canceled", "expired"}:
-            if state != "pending_cancel":
+            if state == "pending_cancel":
+                return None
+            if self.environment == "PAPER":
+                cancel_res = self.cancel_paper_order_with_readback(
+                    broker_order_id, symbol=sup.symbol, intent="PROTECTIVE"
+                )
+                if cancel_res.canceled:
+                    return None
+                if cancel_res.outcome == "still_working":
+                    if cancel_res.error is not None:
+                        raise cancel_res.error
+                    return None
+                if cancel_res.outcome == "cancel_outcome_unknown":
+                    if (
+                        cancel_res.position is None
+                        or cancel_res.position_qty is None
+                        or cancel_res.position_qty <= _DEC_ZERO
+                    ):
+                        return None
+                    position = cancel_res.position
+                    filled = cancel_res.position_qty
+                elif cancel_res.readback_status in {"filled", "canceled", "expired"}:
+                    if cancel_res.filled_qty is not None and cancel_res.filled_qty > _DEC_ZERO:
+                        filled = cancel_res.filled_qty
+                    elif cancel_res.outcome == "canceled":
+                        return None
+                else:
+                    return None
+            else:
                 self.broker_cancel(broker_order_id, intent="PROTECTIVE")
-            return None
-        position = self.trading_client.get_open_position(sup.symbol)
+                return None
+        if position is None:
+            position = self.trading_client.get_open_position(sup.symbol)
         position_qty = Decimal(str(position.qty))
         if position_qty <= 0 if sup.side == "LONG" else position_qty >= 0:
             return None

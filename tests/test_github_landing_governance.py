@@ -4749,122 +4749,141 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49791872447,
+        "run_id": 49826084146,
         "run_attempt": 1,
-        "head_sha": "b29421598ec2624d1640dda9c05d54bf207ed300",
-        "checkout_sha": "b29421598ec2624d1640dda9c05d54bf207ed300",
-        "tree_sha": "3e21bfd6cf58db901b540f2ba034cea818e240a0",
-        "completed_at": "2026-12-16T12:16:22Z",
+        "head_sha": "9a2588fe496f6b2734756c9212e04f55021572c8",
+        "checkout_sha": "9a2588fe496f6b2734756c9212e04f55021572c8",
+        "tree_sha": "d1cec5a10b83de2f86afab7a7fb0779682f7e187",
+        "completed_at": "2026-12-16T15:10:26Z",
         "expected_shard_count": 5,
-        "pair_count": 10025,
-        "pairs_sha256": "347509139329f653e5099dbab34e59de0c56db9716f6e52b343e042f97996ab5",
+        "pair_count": 10035,
+        "pairs_sha256": "10cf87266ad93cdb051f55c721e5194ddb4c4041077892190ab06fd48e566ad3",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49826084146,
                 "shard_index": 1,
-                "job_id": 153401508949,
+                "job_id": 153521603359,
                 "job_conclusion": "success",
-                "artifact_id": 16998316587,
-                "zip_sha256": "0fa00030799cbf7d2e753c9fa23258d4edb3114eaf4266c7c68cadca39bf7e22",
-                "xml_sha256": "99b5d6b3df3a5af604c929701d8580f77b01221fb150d6d705f2d79c86c800f1",
-                "classed_node_count": 2019,
+                "artifact_id": 17014617928,
+                "zip_sha256": "e867fd9077e1087a7f6ad7a86c46c9e425d5544e0e8489080807ac7114b554b5",
+                "xml_sha256": "fb8c61a8929bc1db1971ff862d3e5f3e69f663594e44dac9a1075c6b291d772d",
+                "classed_node_count": 2004,
                 "shard_pairs_sha256": (
-                    "ac562e203903adee3ec952024b0354c4c4a408b1192efb0b09b1d0872f7de698"
+                    "597ca69d75d1828f54a36d931ec19adf812839d93032698fd7c10f1d10776879"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49826084146,
                 "shard_index": 2,
-                "job_id": 153401509066,
+                "job_id": 153521603490,
                 "job_conclusion": "success",
-                "artifact_id": 16997246892,
-                "zip_sha256": "f983cafaa21806b4f62e8fd81be08ae9d4af9dcafe648c5ac68fbddbbdb04674",
-                "xml_sha256": "da3cb89d2116b540f6b4f25abb1e403b3809a1ad4abba8a91b62b6e4244e5faa",
-                "classed_node_count": 2002,
+                "artifact_id": 17015756501,
+                "zip_sha256": "1a8ee49e35afa27f60b668a5de15f2afbf904913de388618a7faf92c68ae3786",
+                "xml_sha256": "808067aee933f00a4b685fa1c1683ec022edd95b2e88497e5a926d745145d85c",
+                "classed_node_count": 2013,
                 "shard_pairs_sha256": (
-                    "657a70fc6a6df820f9ca55de28e72d90953799011fe4a45acb39df5a3ef0f81c"
+                    "b25720726f1bb1736153f9e062e75d8b6a216c35c59ab435d6aeb62be833e8e2"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49826084146,
                 "shard_index": 3,
-                "job_id": 153401508802,
+                "job_id": 153521603538,
                 "job_conclusion": "success",
-                "artifact_id": 16996501772,
-                "zip_sha256": "5f7d1fb72411d99fb8c348dd5e308570b2f5db3d078965ad9d1a274469ec372b",
-                "xml_sha256": "d2df7b951abe2f74f9c8d8626d208283d0a1e402f4f7cf62d8c0d2b2c1d85151",
-                "classed_node_count": 2001,
+                "artifact_id": 17015541056,
+                "zip_sha256": "0369c148508e0ec601b3df14abd61823a0f62c6ddb09e78f600a2ce18abfb4e5",
+                "xml_sha256": "d2bf344f3f2b3f25e2bd2c596e5f9ff32f30ffe4c03c5f8d567caafd82baddfd",
+                "classed_node_count": 2005,
                 "shard_pairs_sha256": (
-                    "b2cf968a7d51a3b999621c9d4a65746b0526815f1b4fda995529285f7505732f"
+                    "de928412909f163e8ba28c589050645d134670130138d1df0e3d60272c76ce3b"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49826084146,
                 "shard_index": 4,
-                "job_id": 153401508936,
+                "job_id": 153521603613,
                 "job_conclusion": "success",
-                "artifact_id": 16997141470,
-                "zip_sha256": "d5b46ea45ce5cef22fd1584e0332ac32e82055c2340002875f718a5eebc7763f",
-                "xml_sha256": "d420baa74835539e5850183801368a0eb66de08fd241c25c1964e7ce5b1d3590",
-                "classed_node_count": 2001,
+                "artifact_id": 17015716113,
+                "zip_sha256": "f36793cb0ca5ccafd53bfd89c249e98601686e57a407d37ce459f5f01efb09e1",
+                "xml_sha256": "cc1dfd99bc0fe2d7b67c22bf26bb921e9b2349672c2cf083fd73fa621b75dd65",
+                "classed_node_count": 2006,
                 "shard_pairs_sha256": (
-                    "f38c37538f8901810713a1f98209f9e1addd3446449c60c839f8b10ca2d025b3"
+                    "34e676edf57dbb74293c831c81a93a3855544f047f39f1d2e1a404fbe407faf0"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49826084146,
                 "shard_index": 5,
-                "job_id": 153401508913,
+                "job_id": 153521603312,
                 "job_conclusion": "success",
-                "artifact_id": 16998330594,
-                "zip_sha256": "e278dd153c6a15f6deadc0297a9c0985f2e01cdaa868775a9abd5c9ec6f8f372",
-                "xml_sha256": "b916d664a0e1d6d7adc42a48f84a49188e2d718a59f076280d1e133f8accb396",
-                "classed_node_count": 2002,
+                "artifact_id": 17013737707,
+                "zip_sha256": "e500966844792d19a48d84cc1ecfdc5882d5715cbac23f5e8d14840e7db7c9b1",
+                "xml_sha256": "c72da63761e26a1f321fa9dbbe267d7a04b74e23c5c523e386f699c0041aaba3",
+                "classed_node_count": 2007,
                 "shard_pairs_sha256": (
-                    "0d4ec5c5379de82065a2fc918f94941463d35ccf28ec5bd450b55399a76c679f"
+                    "9fc30319b6428b3c13a4dd9d7d3db93a6197af3781e622363e9c7c07dd6a33ae"
                 ),
             },
         },
-        "provenance_sha256": "d6178c90ef71db0ca2668b1e42af7f15ae0eaee6c21d45e97ed7adb430f30c10",
+        "provenance_sha256": "f970260ecca76ed060b12b0483bbbfb50cc32ffef67e960414df55f7f5ef3a22",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            'env -i PATH="$PWD/.venv/bin:/usr/bin:/bin" HOME="$base" TMPDIR="$TMPDIR" '
-            "LANG=C.UTF-8 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 "
-            "NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 "
-            "VECLIB_MAXIMUM_THREADS=1 NUMBA_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 "
-            "DO_NOT_TRACK=true MLFLOW_DISABLE_TELEMETRY=true "
-            "LITELLM_LOCAL_MODEL_COST_MAP=True nice -n 19 .venv/bin/python -m pytest -p "
-            'no:xdist -p no:cacheprovider --basetemp="$base/pytest" --tb=short -q '
-            "--junitxml=.github/test-durations-delta.xml tests/test_openbb_backend_629b.py "
+            "env -u TIER0_MANIFEST_DIR -u TIER0_PACK_DIR -u TIER0_DATA_ROOT "
+            "-u RUNTIME_DIRECTORY -u CACHE_DIRECTORY -u INSPECT_LOG_DIR "
+            "OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 "
+            "NUMEXPR_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 POLARS_MAX_THREADS=1 "
+            'RAYON_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 TMPDIR="$TMPDIR" '
+            "nice -n 19 uv run --no-sync pytest -p no:xdist -p no:cacheprovider "
+            "--junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1231_paper_cancel_fill_race.py "
             '&& sed -i -E \'s/ hostname="[^"]*"//\' .github/test-durations-delta.xml'
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-16T14:25:04Z",
-        "base_pair_count": 10025,
-        "base_pairs_sha256": "347509139329f653e5099dbab34e59de0c56db9716f6e52b343e042f97996ab5",
-        "unchanged_pair_count": 10025,
+        "measured_at": "2026-12-16T17:08:04Z",
+        "base_pair_count": 10035,
+        "base_pairs_sha256": "10cf87266ad93cdb051f55c721e5194ddb4c4041077892190ab06fd48e566ad3",
+        "unchanged_pair_count": 10035,
         "added_node_ids": [
-            "tests/test_openbb_backend_629b.py::test_enabled_submit_still_requires_bound_confirmation",
-            "tests/test_openbb_backend_629b.py::test_every_receipt_required[clearance_411]",
-            "tests/test_openbb_backend_629b.py::test_every_receipt_required[finos_629b_e2e]",
-            "tests/test_openbb_backend_629b.py::test_every_receipt_required[five_fill_match_627]",
-            "tests/test_openbb_backend_629b.py::test_every_receipt_required[review_623]",
-            "tests/test_openbb_backend_629b.py::test_every_receipt_required[source_read_627]",
-            "tests/test_openbb_backend_629b.py::test_invalid_records_fail_closed",
-            "tests/test_openbb_backend_629b.py::test_preview_omits_phrase",
-            "tests/test_openbb_backend_629b.py::test_receipt_is_public_projection",
-            "tests/test_openbb_backend_629b.py::test_submit_requires_enablement",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_10_closed_guard_with_held_shares_adopted_by_next_coverage_pass",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_11_skipped_adoption_cases_named_as_gaps_in_coverage_record",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_1_passive_entry_ttl_cancel_422_full_fill_records_filled_and_arms_guard",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_2_passive_entry_ttl_cancel_422_partial_fill_records_partial_and_arms_guard",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_3_stale_rest_cancel_entry_rest_422_fill_race_reads_back_no_raise",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_4a_unwrapped_cancel_18190_entry_handoff_422_fill_race_no_fault_control",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_4a_unwrapped_cancel_18190_entry_handoff_422_fill_race_reads_back_state",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_4b_unwrapped_cancel_18889_restore_guards_422_fill_race_no_fault",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_4c_unwrapped_cancel_8854_trigger_supervised_stop_422_fill_race_no_fault",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_5_cancel_422_failed_readback_records_unknown_and_reads_position",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_6_refusal_counter_classifies_fill_race_by_readback_not_message_words",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_7_ttl_cancel_success_reads_back_partial_fill_keeps_lock_and_requests_reconcile",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_8_ttl_cancel_404_reads_back_partial_fill_keeps_lock_and_requests_reconcile",
+            "tests/test_item1231_paper_cancel_fill_race.py::"
+            "test_9_end_lifecycle_when_flat_holds_canceled_partial_fill_without_filled_at_in_settle_window",
+            "tests/test_item1231_paper_cancel_fill_race.py::test_risk_kernel_sha256_unchanged",
         ],
         "removed_node_ids": [],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "551c44d4ab8768c5524deac133be816ebef4aeab7c1edbdce4ff07306c6f88d7",
-        "delta_pairs_sha256": "baef73322744b3a82fe7d7fe726d51fcabc859978d923f8dd0ed24aaea471f0c",
+        "junit_xml_sha256": "dea0f1fb22d110208de7ec01100c3a867e3d04c883d77d2d8c4cd02070c6f353",
+        "delta_pairs_sha256": "66c273c23d1d20c47c274d81ffa0c478a2215e9c7734985798a16746c0bdd1b1",
     },
-    "pair_count": 10035,
-    "pairs_sha256": "cd564b379844a5149d358dd8e75bfb765f6f769c5a220ba04481771a4b103f63",
-    "provenance_sha256": "a8e1cc24804de1e4eda3b22b2df84982b1a83dfff05e5149831b8746c64637c0",
+    "pair_count": 10050,
+    "pairs_sha256": "230eab814f70f9362c15ede6a5d1aacfcd94df826e905a5d1d95273ebf6b95d2",
+    "provenance_sha256": "fa2f42daf986a0740ef18e3423d526e089f4e94b9424fec91259461089c1e1a0",
 }
 
 

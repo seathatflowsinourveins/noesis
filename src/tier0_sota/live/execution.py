@@ -100,6 +100,7 @@ from tier0_sota.live.paper_farm import (
     AlpacaPaperLane,
     EntryAuthority,
     ExtendedHoursStopSupervision,
+    PaperCancelOutcome,
     PaperFarmCoordinator,
     PaperLaneEntryPlan,
     RouteHold,
@@ -113,6 +114,7 @@ from tier0_sota.live.paper_farm import (
     _paper_scanner_rows,
     build_live_venue_coordinator,
     build_symbol_24x5_session_presets,
+    cancel_paper_order_with_readback,
     compute_dynamic_lossless_profit_stop,
     compute_fast_reverse_trigger,
     compute_symbol_min_trailing_pct,
@@ -1196,6 +1198,13 @@ class PendingEntryRepeg:
     ttl_secs: float | None = None
     is_priority_fast_fill: bool = False
     ssr_active: bool = False
+    filled_qty: Decimal | None = None
+    filled_avg_price: Decimal | None = None
+    cancel_outcome: str | None = None
+    fill_race: bool = False
+    fill_tag: str | None = None
+    cancel_position_qty: Decimal | None = None
+    _guard_armed_by_repeg: bool = False
     entry_client_id: str = field(init=False)
 
     def __post_init__(self) -> None:
@@ -1225,6 +1234,121 @@ class PendingEntryRepeg:
         )
 
 
+def _apply_paper_cancel_outcome_to_guard(
+    guard: Guard,
+    res: PaperCancelOutcome,
+    *,
+    now_utc: datetime | None = None,
+) -> None:
+    """Record a PAPER cancel 422 read-back (or unknown position read) onto ``guard``."""
+    guard.last_cancel_outcome = res.tag or res.outcome
+    if res.tag is not None:
+        guard.fill_race_tag = res.tag
+    if res.readback_order is not None:
+        guard.parent = res.readback_order
+        legs = getattr(res.readback_order, "legs", None) or ()
+        stop_leg = next((leg for leg in legs if getattr(leg, "stop_price", None)), None)
+        if stop_leg is not None:
+            guard.child = stop_leg
+        if (
+            res.filled_qty is not None
+            and res.filled_qty > Decimal("0")
+            and guard.first_fill_utc is None
+        ):
+            guard.first_fill_utc = now_utc or datetime.now(UTC)
+    elif (
+        res.outcome == "cancel_outcome_unknown"
+        and res.position is not None
+        and res.position_qty is not None
+        and res.position_qty > Decimal("0")
+    ):
+        guard.parent.filled_qty = str(res.position_qty)
+        if res.position_avg_price is not None:
+            guard.parent.filled_avg_price = str(res.position_avg_price)
+        if guard.first_fill_utc is None:
+            guard.first_fill_utc = now_utc or datetime.now(UTC)
+
+
+def _arm_guard_from_paper_cancel_outcome(
+    lane: AlpacaPaperLane,
+    guard: Guard,
+    res: PaperCancelOutcome,
+    *,
+    session: str,
+    now_utc: datetime,
+) -> list[str]:
+    """Arm ``guard`` from a PAPER cancel 422 read-back fill or fallback position read.
+
+    Uses the existing ``_ensure_guard_stop_coverage`` path with no second arming mechanism.
+    """
+    _apply_paper_cancel_outcome_to_guard(guard, res, now_utc=now_utc)
+    broker = lane.trading_client
+    arm_qty: Decimal | None = None
+    qty_available: Decimal | None = None
+    current_price: Decimal | None = None
+    if res.outcome == "cancel_outcome_unknown":
+        pos = res.position
+        if pos is None or res.position_qty is None or res.position_qty <= Decimal("0"):
+            return []
+        arm_qty = res.position_qty
+        qty_available = _available_qty(pos, long=guard.side == "LONG")
+        current_price = (
+            runner._positive_decimal(getattr(pos, "current_price", None)) or res.position_avg_price
+        )
+    elif (
+        res.outcome in ("filled", "partially_filled")
+        and res.filled_qty is not None
+        and res.filled_qty > Decimal("0")
+    ):
+        pos = None
+        get_pos = getattr(broker, "get_open_position", None)
+        if callable(get_pos):
+            try:
+                pos = get_pos(guard.symbol)
+            except APIError as pos_exc:
+                if pos_exc.status_code != 404:
+                    LOG.warning(
+                        "Fill-race position lookup failed for %s/%s: %s",
+                        lane.account,
+                        guard.symbol,
+                        pos_exc,
+                    )
+            except (OSError, RuntimeError, ValueError) as pos_exc:
+                LOG.warning(
+                    "Fill-race position lookup failed for %s/%s: %s",
+                    lane.account,
+                    guard.symbol,
+                    type(pos_exc).__name__,
+                )
+        pos_id = _position_identity(pos) if pos is not None else None
+        if pos_id is not None and pos_id[:2] == (guard.symbol, guard.side) and pos_id[2] > 0:
+            arm_qty = pos_id[2]
+            qty_available = _available_qty(pos, long=guard.side == "LONG")
+            current_price = (
+                runner._positive_decimal(getattr(pos, "current_price", None))
+                or res.filled_avg_price
+            )
+        else:
+            arm_qty = res.filled_qty
+            qty_available = res.filled_qty
+            current_price = res.filled_avg_price
+    else:
+        return []
+    open_orders = _read_open_orders(broker) if callable(getattr(broker, "get_orders", None)) else []
+    if open_orders is None:
+        return []
+    return _ensure_guard_stop_coverage(
+        lane,
+        guard,
+        position_qty=arm_qty,
+        qty_available=qty_available,
+        current_price=current_price,
+        open_orders=open_orders,
+        session=session,
+        now_utc=now_utc,
+    )
+
+
 def reconcile_pending_entry_repeg(
     repeg: PendingEntryRepeg,
     *,
@@ -1236,6 +1360,7 @@ def reconcile_pending_entry_repeg(
     evidence_dir: Path | None = None,
     ssr_active_symbols: Mapping[str, date | str] | None = None,
     ssr_force_active: bool = False,
+    guard: Guard | None = None,
 ) -> str:
     """Advance one working passive entry order up to 3 bounded steps within hard collar."""
     if repeg.completed:
@@ -1283,6 +1408,9 @@ def reconcile_pending_entry_repeg(
     status = _enum_text(getattr(order, "status", ""))
     if status == "filled":
         repeg.completed = True
+        repeg.filled_qty = runner._finite_decimal(getattr(order, "filled_qty", None))
+        repeg.filled_avg_price = _parse_positive_decimal(getattr(order, "filled_avg_price", None))
+        repeg.cancel_outcome = "filled"
         if repeg.repeg_count == 0 or (
             repeg.current_limit_price < repeg.hard_limit_price
             if repeg.side == "LONG"
@@ -1305,14 +1433,88 @@ def reconcile_pending_entry_repeg(
         and repeg.submitted_mono > 0.0
         and (now_m - repeg.submitted_mono) >= repeg.ttl_secs
     ):
-        filled_qty = runner._finite_decimal(getattr(order, "filled_qty", None)) or Decimal("0")
-        try:
-            repeg.lane.broker_cancel(repeg.broker_order_id)
-        except APIError as exc:
-            if exc.status_code not in (404, 422):
-                raise
-        repeg.completed = True
-        return "TTL_CANCELED_PARTIAL" if filled_qty > Decimal("0") else "TTL_CANCELED_UNFILLED"
+        repeg_ttl_now_utc = now_utc or (
+            datetime.fromtimestamp(now_epoch, tz=UTC) if now_s is not None else datetime.now(UTC)
+        )
+        cancel_res = cancel_paper_order_with_readback(
+            repeg.lane,
+            repeg.broker_order_id,
+            symbol=repeg.symbol,
+            nested=True,
+            readback_on_404=True,
+            readback_on_success=True,
+        )
+        if cancel_res.outcome == "filled":
+            repeg.filled_qty = cancel_res.filled_qty
+            repeg.filled_avg_price = cancel_res.filled_avg_price
+            repeg.cancel_outcome = "filled"
+            repeg.fill_race = cancel_res.fill_race
+            repeg.fill_tag = cancel_res.tag or "fill race"
+            repeg.completed = True
+            if repeg.repeg_count == 0 or (
+                repeg.current_limit_price < repeg.hard_limit_price
+                if repeg.side == "LONG"
+                else repeg.current_limit_price > repeg.hard_limit_price
+            ):
+                repeg.passive_filled = True
+                repeg.lane.counters["passive_entry_fills"] = (
+                    repeg.lane.counters.get("passive_entry_fills", 0) + 1
+                )
+            if guard is not None:
+                _arm_guard_from_paper_cancel_outcome(
+                    repeg.lane,
+                    guard,
+                    cancel_res,
+                    session=repeg.session,
+                    now_utc=repeg_ttl_now_utc,
+                )
+                repeg._guard_armed_by_repeg = True
+            return "FILLED"
+        if cancel_res.outcome == "partially_filled":
+            repeg.filled_qty = cancel_res.filled_qty
+            repeg.filled_avg_price = cancel_res.filled_avg_price
+            repeg.cancel_outcome = "partially_filled"
+            repeg.fill_race = cancel_res.fill_race
+            repeg.fill_tag = cancel_res.tag
+            repeg.completed = True
+            if guard is not None:
+                _arm_guard_from_paper_cancel_outcome(
+                    repeg.lane,
+                    guard,
+                    cancel_res,
+                    session=repeg.session,
+                    now_utc=repeg_ttl_now_utc,
+                )
+                repeg._guard_armed_by_repeg = True
+            return "TTL_CANCELED_PARTIAL"
+        if cancel_res.outcome == "canceled":
+            repeg.filled_qty = Decimal("0")
+            repeg.filled_avg_price = None
+            repeg.cancel_outcome = "canceled"
+            repeg.completed = True
+            if guard is not None and cancel_res.readback_order is not None:
+                _apply_paper_cancel_outcome_to_guard(guard, cancel_res, now_utc=repeg_ttl_now_utc)
+            return "TTL_CANCELED_UNFILLED"
+        if cancel_res.outcome == "cancel_outcome_unknown":
+            repeg.cancel_outcome = "cancel outcome unknown"
+            repeg.fill_tag = "cancel outcome unknown"
+            repeg.cancel_position_qty = cancel_res.position_qty
+            repeg.filled_qty = cancel_res.filled_qty
+            repeg.filled_avg_price = cancel_res.filled_avg_price
+            repeg.completed = True
+            if guard is not None:
+                _arm_guard_from_paper_cancel_outcome(
+                    repeg.lane,
+                    guard,
+                    cancel_res,
+                    session=repeg.session,
+                    now_utc=repeg_ttl_now_utc,
+                )
+                repeg._guard_armed_by_repeg = True
+            return "CANCEL_OUTCOME_UNKNOWN"
+        # Non-fill 422 where order is still working with 0 fills: do not record unfilled.
+        repeg.cancel_outcome = "still_working"
+        return "CANCEL_REFUSED"
     if repeg.repeg_count >= repeg.max_repegs:
         repeg.completed = not repeg.supervises_ttl
         return "MAX_REPEGS_REACHED"
@@ -3112,6 +3314,8 @@ class Guard:
     deferred_late_fill_source_id: str | None = None
     deferred_late_fill_notice_ts: datetime | None = None
     crossed_stop_cover_shortfall: bool = False
+    last_cancel_outcome: str | None = None
+    fill_race_tag: str | None = None
     partial_cover_check_mono: float = 0.0
     last_price: Decimal | None = None
     elected_stop_order_ids: set[str] = field(default_factory=set)
@@ -8837,6 +9041,25 @@ class Guard:
             if self.child and self.child.status.value not in TERMINAL:
                 return
             filled_at = getattr(self.parent, "filled_at", None)
+            if (
+                not isinstance(filled_at, datetime)
+                and self.lane.environment == "PAPER"
+                and (
+                    runner._finite_decimal(getattr(self.parent, "filled_qty", None)) or Decimal("0")
+                )
+                > Decimal("0")
+            ):
+                p_status = _enum_text(getattr(self.parent, "status", ""))
+                for candidate in (
+                    getattr(self.parent, f"{p_status}_at", None)
+                    if p_status in {"canceled", "expired"}
+                    else None,
+                    getattr(self.parent, "updated_at", None),
+                    self.first_fill_utc,
+                ):
+                    if isinstance(candidate, datetime):
+                        filled_at = candidate
+                        break
             if isinstance(filled_at, datetime):
                 filled_utc = (
                     filled_at if filled_at.tzinfo is not None else filled_at.replace(tzinfo=UTC)
@@ -17555,6 +17778,10 @@ def _merge_guard_runtime_state(
         guard.child = prev.child
     if guard.regt_trim_target_qty is None and prev.regt_trim_target_qty is not None:
         guard.regt_trim_target_qty = prev.regt_trim_target_qty
+    if guard.last_cancel_outcome is None and prev.last_cancel_outcome is not None:
+        guard.last_cancel_outcome = prev.last_cancel_outcome
+    if guard.fill_race_tag is None and prev.fill_race_tag is not None:
+        guard.fill_race_tag = prev.fill_race_tag
     if (
         guard.regt_trim_reserved_exit_ts is None
         and prev.regt_trim_reserved_exit_ts is not None
@@ -18187,7 +18414,16 @@ def _reconcile_entry_handoff(
             if status in _WORKING_ORDER_STATUSES and (
                 identity or (filled is not None and filled > 0) or due
             ):
-                lane.broker_cancel(parent.id)
+                if lane.environment == "PAPER":
+                    cancel_res = cancel_paper_order_with_readback(
+                        lane, parent.id, symbol=symbol, nested=True
+                    )
+                    if not cancel_res.canceled:
+                        _apply_paper_cancel_outcome_to_guard(guard, cancel_res, now_utc=now)
+                        if cancel_res.outcome == "still_working" and cancel_res.error is not None:
+                            raise cancel_res.error
+                else:
+                    lane.broker_cancel(parent.id)
             return
         if (
             listed
@@ -18403,7 +18639,7 @@ def restore_guards(
     *,
     existing_guards: dict[str, Guard] | None = None,
     scan_generation: str | None = None,
-    cancel_rest: Callable[[AlpacaPaperLane, Any], None] | None = None,
+    cancel_rest: Callable[..., Any] | None = None,
     now_utc: datetime | None = None,
 ) -> dict[str, Guard]:
     guards: dict[str, Guard] = {}
@@ -18857,10 +19093,35 @@ def restore_guards(
                     if guard.lock_tier >= 1:
                         guard.fast_sell_armed = True
             filled_at = getattr(guard.parent, "filled_at", None)
+            parent_status_val = _enum_text(getattr(guard.parent, "status", ""))
+            parent_filled_dec = runner._finite_decimal(
+                getattr(guard.parent, "filled_qty", None)
+            ) or Decimal("0")
+            if (
+                not isinstance(filled_at, datetime)
+                and lane.environment == "PAPER"
+                and parent_status_val in {"filled", "canceled", "expired"}
+                and parent_filled_dec > Decimal("0")
+            ):
+                for candidate in (
+                    getattr(guard.parent, f"{parent_status_val}_at", None)
+                    if parent_status_val in {"canceled", "expired"}
+                    else None,
+                    getattr(guard.parent, "updated_at", None),
+                    guard.first_fill_utc,
+                ):
+                    if isinstance(candidate, datetime):
+                        filled_at = candidate
+                        break
             freshly_filled = False
             if (
-                guard.parent.status.value == "filled"
-                and Decimal(str(getattr(guard.parent, "filled_qty", "0") or "0")) > Decimal("0")
+                (
+                    parent_status_val == "filled"
+                    or (
+                        lane.environment == "PAPER" and parent_status_val in {"canceled", "expired"}
+                    )
+                )
+                and parent_filled_dec > Decimal("0")
                 and isinstance(filled_at, datetime)
             ):
                 filled_utc = (
@@ -18886,9 +19147,26 @@ def restore_guards(
                 >= ENTRY_UNFILLED_REST_CANCEL_SECS
             ):
                 if cancel_rest is None:
-                    lane.broker_cancel(guard.parent.id)
+                    if lane.environment == "PAPER":
+                        cancel_res = cancel_paper_order_with_readback(
+                            lane, guard.parent.id, symbol=sym, nested=True
+                        )
+                        if not cancel_res.canceled:
+                            _apply_paper_cancel_outcome_to_guard(guard, cancel_res, now_utc=now_utc)
+                            if (
+                                cancel_res.outcome == "still_working"
+                                and cancel_res.error is not None
+                            ):
+                                raise cancel_res.error
+                    else:
+                        lane.broker_cancel(guard.parent.id)
                 else:
-                    cancel_rest(lane, guard.parent.id)
+                    try:
+                        cancel_res = cancel_rest(lane, guard.parent.id, symbol=sym)
+                    except TypeError:
+                        cancel_res = cancel_rest(lane, guard.parent.id)
+                    if isinstance(cancel_res, PaperCancelOutcome) and not cancel_res.canceled:
+                        _apply_paper_cancel_outcome_to_guard(guard, cancel_res, now_utc=now_utc)
             if open_count > 1 and pos is not None:
                 # Preserve parent reconciliation and stale-rest cancellation above. Competing
                 # lifecycles get a single restricted adoption for the actual net holding.
@@ -22332,15 +22610,26 @@ def run_execution(
         ledger_rebuild_last_mono = time.monotonic()
         return True
 
-    def cancel_entry_rest(lane: AlpacaPaperLane, order_id: Any) -> None:
+    def cancel_entry_rest(
+        lane: AlpacaPaperLane, order_id: Any, *, symbol: str | None = None
+    ) -> PaperCancelOutcome | None:
         """All restores visit every lane. Hold and count the order actually reached."""
         key = str(order_id)
         if time.monotonic() < entry_rest_hold_until.get(key, 0.0):
-            return
+            return None
         try:
-            lane.broker_cancel(order_id)
-        except APIError as exc:
-            if exc.status_code == 422:
+            if lane.environment == "PAPER":
+                cancel_res = cancel_paper_order_with_readback(
+                    lane, order_id, symbol=symbol, nested=True
+                )
+                if cancel_res.canceled or cancel_res.outcome in (
+                    "filled",
+                    "partially_filled",
+                    "canceled",
+                    "cancel_outcome_unknown",
+                ):
+                    entry_rest_hold_until[key] = time.monotonic() + REBUILD_RETRY_HOLD_SECS
+                    return cancel_res
                 again = entry_rest_refused.get(key, 0) + 1
                 entry_rest_refused[key] = again
                 for counter in ("exit_cancel_422_total", "exit_cancel_422_entry"):
@@ -22356,9 +22645,33 @@ def run_execution(
                         again,
                         EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS,
                     )
-            raise
-        else:
-            entry_rest_hold_until[key] = time.monotonic() + REBUILD_RETRY_HOLD_SECS
+                if cancel_res.error is not None:
+                    raise cancel_res.error
+                return cancel_res
+            try:
+                lane.broker_cancel(order_id)
+            except APIError as exc:
+                if exc.status_code == 422:
+                    again = entry_rest_refused.get(key, 0) + 1
+                    entry_rest_refused[key] = again
+                    for counter in ("exit_cancel_422_total", "exit_cancel_422_entry"):
+                        lane.counters[counter] = lane.counters.get(counter, 0) + 1
+                    if again >= 2:
+                        entry_rest_hold_until[key] = (
+                            time.monotonic() + EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS
+                        )
+                        LOG.warning(
+                            "exit_cancel_422_hold on %s: entry %s refused %d times, "
+                            "held for %.0f s",
+                            lane.account,
+                            key,
+                            again,
+                            EXIT_ACCEPTED_CANCEL_REPEAT_HOLD_SECS,
+                        )
+                raise
+            else:
+                entry_rest_hold_until[key] = time.monotonic() + REBUILD_RETRY_HOLD_SECS
+                return None
         finally:
             for history in (entry_rest_hold_until, entry_rest_refused):
                 while len(history) > ENDED_ORDER_MEMORY_MAX:
@@ -26769,7 +27082,8 @@ def run_execution(
                                 tick_sess, time.time_ns() + clock_offset_ns
                             )
                             for rp_sym, repeg_item in list(pending_entry_repegs.items()):
-                                if not repeg_item.matches_guard(guards.get(rp_sym)):
+                                guard_obj = guards.get(rp_sym)
+                                if not repeg_item.matches_guard(guard_obj):
                                     pending_entry_repegs.pop(rp_sym, None)
                                     continue
                                 try:
@@ -26780,6 +27094,7 @@ def run_execution(
                                         evidence_dir=evidence_dir,
                                         ssr_active_symbols=ssr_active_symbols,
                                         ssr_force_active=ssr_ledger_state["corrupt"],
+                                        guard=guard_obj,
                                     )
                                 except Exception:
                                     supervision_faults["process"] += 1
@@ -26790,12 +27105,17 @@ def run_execution(
                                     pending_entry_repegs.pop(rp_sym, None)
                                 if rp_outcome == "TTL_CANCELED_UNFILLED":
                                     farm.symbol_lock.release(rp_sym, repeg_item.lane.account)
-                                elif rp_outcome == "TTL_CANCELED_PARTIAL":
-                                    # Retain CrossLaneSymbolLock; resize protective stop now.
+                                elif rp_outcome in (
+                                    "FILLED",
+                                    "TTL_CANCELED_PARTIAL",
+                                    "CANCEL_OUTCOME_UNKNOWN",
+                                ):
+                                    # Retain CrossLaneSymbolLock; verify/resize protective stop now.
                                     reconcile_requested.set()
                                 if (
                                     rp_outcome in ("REPEGGED", "FILLED", "TTL_CANCELED_PARTIAL")
                                     and rp_sym in guards
+                                    and not repeg_item._guard_armed_by_repeg
                                 ):
                                     guard_obj = guards[rp_sym]
                                     guard_obj.fetch()
