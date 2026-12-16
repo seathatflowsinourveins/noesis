@@ -1,0 +1,586 @@
+"""Offline deterministic tests for scripts/sota_upstream_convergence_gate.py & ast-grep rules."""
+
+from __future__ import annotations
+
+import ast
+import json
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from scripts import sota_upstream_convergence_gate as gate
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+REAL_RISK_PY_BYTES = (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
+CONVERGENCE_RULES_YML = REPO_ROOT / "rules" / "sota_convergence_safety.yml"
+
+
+def _write(path: Path, content: str | bytes) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(content, bytes):
+        path.write_bytes(content)
+    else:
+        path.write_text(content, encoding="utf-8")
+    return path
+
+
+def _build_clean_repo(tmp_path: Path, *, with_ast_grep_rules: bool = True) -> Path:
+    """Create a minimal clean repository passing all four convergence checks."""
+    _write(
+        tmp_path / "pyproject.toml",
+        '[project]\nname = "demo"\n\n[tool.uv]\nexclude-newer = "7 days"\n',
+    )
+    _write(
+        tmp_path / "docker" / "prometheus_rules.yml",
+        (
+            "groups:\n"
+            "  - name: tier0_genai_observations\n"
+            "    rules:\n"
+            "      - record: tier0:gen_ai_cost\n"
+            "        expr: |\n"
+            '          gen_ai_client_cost_usd_total{otel_scope_name=~"'
+            'noesis[.](edgar_catalyst_workflow|promptfoo_live)",'
+            'otel_scope_version="1.0.0"}\n'
+            "      - record: tier0:genai_claude_tokens\n"
+            "        expr: |\n"
+            "          claude_code_token_usage_tokens_total{"
+            'otel_scope_name="com.anthropic.claude_code",otel_scope_version!=""}\n'
+            "      - record: tier0:genai_receipt\n"
+            "        expr: |\n"
+            "          tier0_genai_receipt_status_total{"
+            'otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0"}\n'
+        ),
+    )
+    _write(
+        tmp_path / "LLM_HARNESS_MANIFEST.json",
+        json.dumps(
+            {
+                "cross_session_messaging": {
+                    "tier2_intra_family": {
+                        "claude_code": {"version": "2.1.347"},
+                        "codex": {"version": "0.177.3"},
+                    }
+                }
+            },
+            indent=2,
+        ),
+    )
+    _write(
+        tmp_path / "REVIEW.md",
+        f"# Root Review Contract\n\n- risk.py SHA-256 `{gate.EXPECTED_RISK_PY_SHA256}`\n",
+    )
+    _write(
+        tmp_path / "src" / "tier0_sota" / "tv" / "REVIEW.md",
+        f"# TV Review Contract\n\nImmutable risk SHA: `{gate.EXPECTED_RISK_PY_SHA256}`.\n",
+    )
+    _write(
+        tmp_path / "evals" / "REVIEW.md",
+        f"# Evals Review Contract\n\nImmutable risk SHA: `{gate.EXPECTED_RISK_PY_SHA256}`.\n",
+    )
+    _write(tmp_path / "src" / "tier0_sota" / "risk.py", REAL_RISK_PY_BYTES)
+    _write(
+        tmp_path / "ARCHITECTURE_MANIFEST.json",
+        json.dumps(
+            {
+                "risk_kernel": {
+                    "path": "src/tier0_sota/risk.py",
+                    "sha256": gate.EXPECTED_RISK_PY_SHA256,
+                },
+                "safety_invariants": {
+                    "live_execution_enabled": False,
+                    "paper_only": True,
+                },
+            },
+            indent=2,
+        ),
+    )
+    _write(
+        tmp_path / "LIVE_E2E_STAGE_MANIFEST.json",
+        json.dumps(
+            {
+                "schema_version": "tier0.live_e2e_stage.v1",
+                "launch_flags": {"LIVE_EXECUTION_ENABLED": "false"},
+            },
+            indent=2,
+        ),
+    )
+    _write(
+        tmp_path / "docker" / "compose.sota.yml",
+        "services:\n  farm:\n    environment:\n      - LIVE_EXECUTION_ENABLED=false\n",
+    )
+    _write(
+        tmp_path / "evals" / "frontier_eval.py",
+        (
+            'MODELS = ("gemini-4-neon", "gpt-6.3-astra", '
+            '"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2")\n'
+        ),
+    )
+    if with_ast_grep_rules:
+        _write(tmp_path / "sgconfig.yml", "ruleDirs:\n  - rules\n")
+        _write(
+            tmp_path / "rules" / "sota_convergence_safety.yml",
+            CONVERGENCE_RULES_YML.read_text(encoding="utf-8"),
+        )
+    return tmp_path
+
+
+def test_clean_repo_passes_zero_exit_and_structured_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_clean_repo(tmp_path)
+    rc = gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"])
+    assert rc == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["schema_version"] == gate.RECEIPT_SCHEMA_VERSION
+    assert receipt["project_name"] == "demo"
+    assert receipt["status"] == "clean"
+    assert receipt["drift_detected"] is False
+    assert receipt["total_findings"] == 0
+    assert receipt["p0_findings"] == 0
+    assert receipt["as_of_date"] == "2026-12-16"
+    assert receipt["enforced_exit_code"] == 0
+    assert receipt["actual_exit_code"] == 0
+    assert (
+        receipt["checks"]["review_and_safety_invariants"]["metadata"]["ast_grep_safety_scan"]["ran"]
+        is True
+    )
+
+
+def test_cooldown_override_active_before_expiry_and_expired_on_expiry_date(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    _write(
+        repo / "pyproject.toml",
+        (
+            '[project]\nname = "demo"\n\n[tool.uv]\n'
+            'exclude-newer = "7 days"\n'
+            'exclude-newer-package = { anthropic = "2026-12-08T00:00:00Z", '
+            'openai = "2026-12-08T00:00:00Z" }\n'
+        ),
+    )
+
+    assert gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-14", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["total_findings"] == 0
+
+    assert gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-15", "--json"]) == 2
+    findings_on = json.loads(capsys.readouterr().out)["checks"]["expired_cooldown_overrides"][
+        "findings"
+    ]
+    assert len(findings_on) == 1
+    assert findings_on[0]["code"] == "expired_exclude_newer_package"
+    assert findings_on[0]["evidence"]["expires_on"] == "2026-12-15"
+    assert findings_on[0]["evidence"]["packages"] == ["anthropic", "openai"]
+
+    assert gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"]) == 2
+    findings_after = json.loads(capsys.readouterr().out)["checks"]["expired_cooldown_overrides"][
+        "findings"
+    ]
+    assert findings_after[0]["evidence"]["days_past_expiry"] == 1
+
+
+def test_cooldown_override_midday_timestamp_iso_duration_and_overflow(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    _write(
+        repo / "pyproject.toml",
+        (
+            '[project]\nname = "demo"\n\n[tool.uv]\n'
+            'exclude-newer = "P7D"\n'
+            "[tool.uv.exclude-newer-package]\n"
+            'pkg_midday = "2026-12-08T18:00:00Z"\n'
+            'pkg_offset = "2026-12-08T05:00:00+05:00"\n'
+            "pkg_native = 2026-12-08T00:00:00Z\n"
+            "pkg_unbounded = false\n"
+            "pkg_extreme = 9999-12-31T00:00:00Z\n"
+        ),
+    )
+
+    assert gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-15", "--json"]) == 2
+    r15 = json.loads(capsys.readouterr().out)["checks"]["expired_cooldown_overrides"]["findings"]
+    codes = {f["code"] for f in r15}
+    assert {
+        "expired_exclude_newer_package",
+        "unbounded_exclude_newer_package",
+        "invalid_exclude_newer_package_value",
+    } <= codes
+    expired_15 = next(f for f in r15 if f["code"] == "expired_exclude_newer_package")
+    assert expired_15["evidence"]["packages"] == ["pkg_native", "pkg_offset"]
+
+    assert gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"]) == 2
+    r16 = json.loads(capsys.readouterr().out)["checks"]["expired_cooldown_overrides"]["findings"]
+    expired_16_pkgs = sorted(
+        pkg
+        for f in r16
+        if f["code"] == "expired_exclude_newer_package"
+        for pkg in f["evidence"]["packages"]
+    )
+    assert expired_16_pkgs == ["pkg_midday", "pkg_native", "pkg_offset"]
+
+    _write(repo / "pyproject.toml", '[tool.uv]\nexclude-newer = "9999999999 days"\n')
+    assert gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"]) == 2
+    r_ov = json.loads(capsys.readouterr().out)["checks"]["expired_cooldown_overrides"]["findings"]
+    assert r_ov[0]["code"] == "invalid_exclude_newer_spec"
+
+
+def test_stale_otel_scope_version_via_pyyaml_allowlist_and_anchors(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    _write(
+        repo / "docker" / "prometheus_rules.yml",
+        (
+            "groups:\n"
+            "  - name: tier0_genai_observations\n"
+            "    rules:\n"
+            '      # otel_scope_version="2.1.337" inside comment must be ignored\n'
+            "      - record: tier0:genai_claude_tokens_per_second\n"
+            "        expr: |\n"
+            '          claude_code_token_usage_tokens_total{exported_job="claude-code",'
+            'otel_scope_name="com.anthropic.claude_code",'
+            'otel_scope_version="2.1.337"}\n'
+            "      - record: tier0:resilient_major_regex\n"
+            "        expr: |\n"
+            "          claude_code_cost_usage_USD_total{"
+            'otel_scope_name="com.anthropic.claude_code",otel_scope_version=~"2\\..+"}\n'
+            "      - record: tier0:anchor_alias_rule\n"
+            "        annotations:\n"
+            '          summary: &p \'claude_code_cost{otel_scope_name="com.anthropic.claude_code",'
+            'otel_scope_version="2.1.337"}\'\n'
+            "        expr: *p\n"
+            "      - record: tier0:alternation_internal_bypass\n"
+            "        expr: |\n"
+            '          gen_ai_cost{otel_scope_name=~"noesis\\\\.foo|'
+            'com\\\\.anthropic\\\\.claude_code",otel_scope_version="2.1.337"}\n'
+        ),
+    )
+
+    rc = gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"])
+    assert rc == 2
+    receipt = json.loads(capsys.readouterr().out)
+    otel_findings = receipt["checks"]["stale_otel_scope_pins"]["findings"]
+    assert len(otel_findings) == 3
+    rules_flagged = {f["evidence"]["rule"] for f in otel_findings}
+    assert rules_flagged == {
+        "tier0:genai_claude_tokens_per_second",
+        "tier0:anchor_alias_rule",
+        "tier0:alternation_internal_bypass",
+    }
+
+
+def test_target_claude_version_override_still_flags_corrupt_harness_manifest(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    _write(repo / "LLM_HARNESS_MANIFEST.json", "{corrupt json")
+    rc = gate.main(
+        [
+            "--repo-root",
+            str(repo),
+            "--as-of-date",
+            "2026-12-16",
+            "--target-claude-version",
+            "2.1.348",
+            "--json",
+        ]
+    )
+    assert rc == 2
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["configured_cli_versions"]["claude_code"] == "2.1.348"
+    codes = {f["code"] for f in receipt["checks"]["stale_otel_scope_pins"]["findings"]}
+    assert "invalid_harness_manifest" in codes
+
+
+@pytest.mark.parametrize(
+    "legacy_id",
+    [
+        "gemini-3.5-flash-lite",
+        "GEMINI-3.8-FLASH",
+        "gemini-3-pro-preview",
+        "gemini-3-flash",
+        "gpt-6.2-astra",
+        "gpt-6.2",
+        "gpt-5",
+        "gpt-5-mini",
+        "gpt-5-codex",
+        "gpt-5.4",
+        "claude-3-5-haiku-latest",
+        "claude-4-sonnet",
+        "claude-opus-4-6",
+        "claude-sonnet-4-5-20250929",
+        "claude-haiku-4-5",
+        "claude-haiku-4-5-20251001",
+    ],
+)
+def test_banned_legacy_model_ids_detected_including_bare_forms(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], legacy_id: str
+) -> None:
+    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    _write(repo / "evals" / "active_job.py", f'DEFAULT_MODEL = "{legacy_id}"\n')
+    rc = gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"])
+    assert rc == 2
+    receipt = json.loads(capsys.readouterr().out)
+    legacy_findings = receipt["checks"]["banned_legacy_model_ids"]["findings"]
+    assert len(legacy_findings) == 1
+    assert legacy_findings[0]["path"] == "evals/active_job.py"
+    assert legacy_findings[0]["evidence"]["matched_id"].lower() == legacy_id.lower()
+
+
+def test_secret_files_never_opened_and_root_anchored_ignores(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    secret_paths = [
+        _write(repo / ".env", "MODEL=gpt-5-mini\n"),
+        _write(repo / ".env.local", "MODEL=gemini-3-flash\n"),
+        _write(repo / ".envrc", "export MODEL=gpt-5\n"),
+        _write(repo / ".npmrc", "gpt-5.4\n"),
+        _write(repo / "age.txt", "dummy-age-gpt-5.4\n"),
+        _write(repo / "config.json", '{"model":"gpt-6.2-astra"}\n'),
+        _write(repo / "infra" / "vars.tfvars", 'model = "gpt-5"\n'),
+        _write(repo / "certs" / "client.pem", "gpt-5\n"),
+        _write(repo / ".envs" / ".prod", "MODEL=gpt-5\n"),
+        _write(repo / ".ssh" / "id_rsa_deploy", "MODEL=gpt-5\n"),
+        _write(repo / "docker" / "secrets.yml", "LIVE_EXECUTION_ENABLED: true\n"),
+        _write(repo / ".devcontainer" / "config.json", '{"LIVE_EXECUTION_ENABLED":"true"}\n'),
+    ]
+    secret_resolved = {p.resolve() for p in secret_paths}
+    orig_read_bytes = Path.read_bytes
+    orig_read_text = Path.read_text
+
+    def _guard_read_bytes(self: Path) -> bytes:
+        if self.resolve() in secret_resolved:
+            raise AssertionError(f"Secret file was opened: {self.name}")
+        return orig_read_bytes(self)
+
+    def _guard_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.resolve() in secret_resolved:
+            raise AssertionError(f"Secret file was opened: {self.name}")
+        return orig_read_text(self, *args, **kwargs)  # ty: ignore[invalid-argument-type]
+
+    monkeypatch.setattr(Path, "read_bytes", _guard_read_bytes)
+    monkeypatch.setattr(Path, "read_text", _guard_read_text)
+
+    _write(repo / "logs" / "ignored.txt", "gpt-5.4\n")
+    _write(repo / "src" / "tier0_sota" / "jobs" / "frontier.py", 'M = "gpt-5.4"\n')
+    _write(
+        repo / "evals" / "safe_tokens.py",
+        'OK = ("gpt-50", "gemini-30", "haiku-40", "gpt-6.20", "claude-30", "abc_opus-4tail")\n',
+    )
+
+    rc = gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"])
+    assert rc == 2
+    receipt = json.loads(capsys.readouterr().out)
+    legacy_paths = {f["path"] for f in receipt["checks"]["banned_legacy_model_ids"]["findings"]}
+    assert legacy_paths == {"src/tier0_sota/jobs/frontier.py"}
+    secret_surface_paths = {
+        f["path"]
+        for f in receipt["checks"]["review_and_safety_invariants"]["findings"]
+        if f["code"] == "secret_file_on_runtime_surface"
+    }
+    assert secret_surface_paths == {"docker/secrets.yml", ".devcontainer/config.json"}
+
+
+def test_git_ls_files_respects_gitignore_and_ignores_untracked_local_files(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    git_bin = shutil.which("git")
+    assert git_bin is not None
+    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    _write(repo / ".gitignore", "ignored_dir/\nmise.local.toml\n")
+    _write(repo / "ignored_dir" / "legacy.py", 'M = "gpt-5.4"\n')
+    _write(repo / "evals" / "tracked_legacy.py", 'M = "gemini-3-flash"\n')
+    clean_env = gate._clean_git_env()
+    subprocess.run([git_bin, "-C", str(repo), "init", "-q"], check=True, env=clean_env)
+    subprocess.run([git_bin, "-C", str(repo), "add", "."], check=True, env=clean_env)
+
+    untracked_mise = _write(repo / "mise.local.toml", '[env]\nLIVE_EXECUTION_ENABLED = "true"\n')
+    forbidden = {untracked_mise.resolve()}
+    orig_read_text = Path.read_text
+
+    def _guard_text(self: Path, *args: object, **kwargs: object) -> str:
+        if self.resolve() in forbidden:
+            raise AssertionError(f"Untracked local file opened: {self.name}")
+        return orig_read_text(self, *args, **kwargs)  # ty: ignore[invalid-argument-type]
+
+    monkeypatch.setattr(Path, "read_text", _guard_text)
+
+    rc = gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"])
+    assert rc == 2
+    receipt = json.loads(capsys.readouterr().out)
+    paths = {f["path"] for f in receipt["checks"]["banned_legacy_model_ids"]["findings"]}
+    assert paths == {"evals/tracked_legacy.py"}
+    assert receipt["checks"]["review_and_safety_invariants"]["finding_count"] == 0
+
+
+def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=True)
+    # 1. Duplicate-key JSON smuggling in .mcp.json -> P0 strict JSON parse failure
+    _write(
+        repo / ".mcp.json",
+        '{"mcpServers":{"t":{"env":{"LIVE_EXECUTION_ENABLED":"false",'
+        '"LIVE_EXECUTION_ENABLED":"true"}}}}',
+    )
+    # 2. Non-finite JSON float -> P0
+    _write(repo / ".claude" / "settings.json", '{"limit": 1e999}')
+    # 3. Non-UTF-8 compose file -> P0
+    _write(
+        repo / "docker" / "compose.sota.yml",
+        b"services:\n  s:\n    environment:\n      - LIVE_EXECUTION_ENABLED=true  # caf\xe9\n",
+    )
+    # 4. TOML mise.toml live flag -> P0 via stdlib tomllib
+    _write(repo / "mise.toml", '[env]\nLIVE_EXECUTION_ENABLED = "true"\n')
+    # 5. Declarative ast-grep rules catch YAML workflow, JSON config, and Bash script!
+    _write(
+        repo / ".github" / "workflows" / "live_bad.yml",
+        "jobs:\n  j:\n    steps:\n      - run: |\n          export LIVE_EXECUTION_ENABLED=true\n",
+    )
+    _write(repo / "ops" / "bad_runtime.json", '{"LIVE_EXECUTION_ENABLED": "true"}\n')
+    _write(repo / "scripts" / "bad_launch.sh", 'export LIVE_EXECUTION_ENABLED="true"\n')
+
+    rc = gate.main(
+        ["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--report-only", "--json"]
+    )
+    assert rc == 2
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["p0_findings"] >= 6
+    by_path_code = {
+        (f["path"], f["code"], f["severity"])
+        for f in receipt["checks"]["review_and_safety_invariants"]["findings"]
+    }
+    for expected in (
+        (".mcp.json", "invalid_mcp_config", "P0"),
+        (".claude/settings.json", "invalid_mcp_config", "P0"),
+        ("docker/compose.sota.yml", "invalid_runtime_config", "P0"),
+        ("mise.toml", "live_execution_enabled_violation", "P0"),
+        (".github/workflows/live_bad.yml", "live_execution_enabled_violation", "P0"),
+        ("ops/bad_runtime.json", "live_execution_enabled_violation", "P0"),
+        ("scripts/bad_launch.sh", "live_execution_enabled_violation", "P0"),
+    ):
+        assert expected in by_path_code, f"Missing expected P0 finding: {expected}"
+
+
+def test_both_safety_manifests_required_and_review_fence_checked(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    (repo / "LIVE_E2E_STAGE_MANIFEST.json").unlink()
+    (repo / "ARCHITECTURE_MANIFEST.json").unlink()
+    (repo / "ARCHITECTURE_MANIFEST.json").mkdir()
+    _write(
+        repo / "evals" / "REVIEW.md",
+        f"````md\n# Fake Heading\n```\n{gate.EXPECTED_RISK_PY_SHA256}\n````\n",
+    )
+
+    rc = gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"])
+    assert rc == 2
+    receipt = json.loads(capsys.readouterr().out)
+    by_path = {
+        f["path"]: f["code"] for f in receipt["checks"]["review_and_safety_invariants"]["findings"]
+    }
+    assert by_path["LIVE_E2E_STAGE_MANIFEST.json"] == "missing_safety_manifest"
+    assert by_path["ARCHITECTURE_MANIFEST.json"] == "invalid_safety_manifest"
+    assert by_path["evals/REVIEW.md"] == "empty_review_md"
+
+
+def test_report_only_downgrades_p1_only_cli_validation_and_minus_o_subprocess(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    _write(repo / "evals" / "bad.py", 'MODEL = "gpt-6.2-astra"\n')
+    rc = gate.main(
+        ["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--report-only", "--json"]
+    )
+    assert rc == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert receipt["p0_findings"] == 0
+    assert receipt["enforced_exit_code"] == 2
+    assert receipt["actual_exit_code"] == 0
+
+    with pytest.raises(SystemExit) as exc_abbrev:
+        gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--report"])
+    assert exc_abbrev.value.code == 2
+    with pytest.raises(SystemExit) as exc_ver:
+        gate.main(["--repo-root", str(repo), "--target-claude-version", "bad-ver", "--report-only"])
+    assert exc_ver.value.code == 2
+    with pytest.raises(SystemExit) as exc_date:
+        gate.main(
+            ["--repo-root", str(repo), "--as-of-date", "2026-12-16T00:00:00Z", "--report-only"]
+        )
+    assert exc_date.value.code == 2
+
+    # Genuine python -O subprocess check
+    clean_repo = _build_clean_repo(tmp_path / "clean_sub", with_ast_grep_rules=True)
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            str(REPO_ROOT / "scripts" / "sota_upstream_convergence_gate.py"),
+            "--repo-root",
+            str(clean_repo),
+            "--as-of-date",
+            "2026-12-16",
+            "--json",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    sub_receipt = json.loads(proc.stdout)
+    assert sub_receipt["status"] == "clean"
+    assert sub_receipt["total_findings"] == 0
+    assert sub_receipt["p0_findings"] == 0
+
+
+def test_gate_zero_self_invention_stdlib_pyyaml_only_zero_custom_parsers_and_zero_asserts() -> None:
+    """Q1/Q2 audit: thin upstream driver uses stdlib + PyYAML + ast-grep, zero custom parsers."""
+    script_path = REPO_ROOT / "scripts" / "sota_upstream_convergence_gate.py"
+    source = script_path.read_text(encoding="utf-8")
+    tree = ast.parse(source, filename=str(script_path))
+
+    assert [n for n in ast.walk(tree) if isinstance(n, ast.Assert)] == []
+    assert len(source.splitlines()) < 1150
+
+    allowed_top = set(sys.stdlib_module_names) | {"yaml"}
+    assert "pyyaml" in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8").lower()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".", 1)[0] in allowed_top
+        elif isinstance(node, ast.ImportFrom):
+            assert node.level == 0 and node.module is not None
+            assert node.module.split(".", 1)[0] in allowed_top
+
+    # Ensure ALL 7 custom parsers flagged in P1-1 are permanently removed
+    for banned_custom_parser in (
+        "_decode_c_escapes",
+        "_collapse_shell_continuations",
+        "_strip_jsonc",
+        "_extract_promql_selectors",
+        "_strip_promql_comments",
+        "_inspect_dockerfile_live_flags",
+        "_inspect_systemd_live_flags",
+        "_inspect_justfile_tree",
+        "_resolve_just_mod_targets",
+    ):
+        assert banned_custom_parser not in source, (
+            f"Custom parser still present: {banned_custom_parser}"
+        )
+
+    assert CONVERGENCE_RULES_YML.is_file()
+
+
+def test_live_worktree_safety_invariants_hermetic() -> None:
+    """Verify check (d) incl. declarative ast-grep rules directly on REPO_ROOT."""
+    findings, meta = gate._check_review_and_safety_invariants(REPO_ROOT)
+    assert findings == [], f"Unexpected safety invariant findings on REPO_ROOT: {findings}"
+    assert meta["risk_py_sha256_actual"] == gate.EXPECTED_RISK_PY_SHA256
+    assert meta["safety_manifests_verified"] == 2
+    assert meta["ast_grep_safety_scan"] == {"ran": True, "hits": 0}
+    assert all(status == "present" for status in meta["review_file_statuses"].values())
