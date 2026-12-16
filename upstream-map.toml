@@ -410,9 +410,9 @@ why = "Enforces bounded low-cardinality OTel/Prometheus GenAI model attributes u
 [files."src/tier0_sota/live/tca_parity.py"]
 how = "integrate"
 upstream = "nautilus_trader"
-secondary_upstreams = ["duckdb", "polars", "pydantic"]
-feature = "Shadow-replay live/paper-vs-backtest TCA parity reconciliation replaying Paper Farm fills & tape through NautilusTrader v2 BacktestNode/BacktestEngine -> stratified tca_parity_reconciliation_manifest.json (symbol, session_bucket[PRE/RTH/AFTER/OVN], order_type, leg[LONG/SHORT]) & closed-loop FillModel/BE+fee recommendations"
-why = "Closes the live/paper-to-simulation execution calibration loop directly inside NautilusTrader v2 and read-only per-lane DuckDB ledgers"
+secondary_upstreams = ["duckdb", "polars", "pydantic", "alpaca-py", "mlflow"]
+feature = "NautilusTrader v2 shadow replay and stratified TCA calibration, signed Alpaca activity reconciliation by origin, and advisory ADR-0045 evidence via MlflowClient"
+why = "Compare fills with simulation, distinguish short borrow from account costs, and verify scoped ledger receipts and native artifact readback without publishing raw activities or changing order eligibility"
 
 [files."src/tier0_sota/live/compounding_feedback.py"]
 how = "integrate"
@@ -504,6 +504,13 @@ upstream = "pydantic"
 secondary_upstreams = ["sqlite3"]
 feature = "Durable SQLite WAL crash-recovery idempotent batch alert grader pinned to frozen R5 SHA-256 (0f8160b7...) with $0-token DetPreGate short-circuit, zero duplicate classifier calls on resume, order_eligible=False, and zero LLM SDK imports inside src/tier0_sota/live/"
 why = "Provides crash-recoverable off-hot-path post-alert grading checkpoints on stdlib sqlite3 WAL and Pydantic v2 while obeying the no-llm-on-execution-hot-path AST boundary"
+
+[files."src/tier0_sota/live/alert_after_manifest.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["polars", "decimal"]
+feature = "Unified tier0.alert-after-performance-manifest.v1 JSON and Polars Parquet export builder combining DetPreGate, DurableAlertBatchGrader (Frozen R5), and strict-causal SipOutcomeGrader with MFE/MAE, reversal timing, 10:1 false-positive audit, delay/venue attribution, Oct 2-15 holdout hard-block, order_eligible=False, and zero custom HTTP server"
+why = "Delegates typed manifest contracts, exact Decimal excursion/PF arithmetic, and local synthetic Parquet serialization directly to pinned Pydantic v2, Polars, and stdlib Decimal"
 
 [files."scripts/run_wsl_24x5_daemon.py"]
 how = "integrate"

@@ -7415,6 +7415,7 @@ class ExtremeMoverScanner:
     paper_feedback_reporting: bool = False
     paper_feedback_status: dict[str, Any] | None = None
 
+    _overnight_halts: set[str] = field(default_factory=set, init=False, compare=False, repr=False)
     _trading_states: dict[str, _TradingState] = field(
         default_factory=dict, init=False, compare=False, repr=False
     )
@@ -7812,6 +7813,7 @@ class ExtremeMoverScanner:
         if tc is None or not hasattr(tc, "get_all_assets"):
             return {}
         ny_day = now_utc.astimezone(_NY_TZ).date().isoformat()
+        self._overnight_halts.clear()
         cache_p = self.universe_cache_path
         if cache_p is None:
             data_root = _resolve_scanner_data_root()
@@ -7826,7 +7828,15 @@ class ExtremeMoverScanner:
                     and isinstance(cached.get("symbols"), Mapping)
                     and len(cached["symbols"]) >= 1000
                 ):
-                    return {str(k): str(v) for k, v in cached["symbols"].items()}
+                    # A legacy symbol map contains no evidence of asset restrictions.
+                    if self.environment == "LIVE":
+                        return {str(k): str(v) for k, v in cached["symbols"].items()}
+                    halted = cached.get("overnight_halted")
+                    if isinstance(halted, list) and all(
+                        isinstance(sym, str) and sym in cached["symbols"] for sym in halted
+                    ):
+                        self._overnight_halts.update(halted)
+                        return {str(k): str(v) for k, v in cached["symbols"].items()}
             except (OSError, ValueError, TypeError):
                 pass
         try:
@@ -7850,12 +7860,22 @@ class ExtremeMoverScanner:
                 continue
             tv_ex = normalize_tv_exchange(raw_ex) or raw_ex_str
             out[sym] = tv_ex
+            if "overnight_halted" in (_ga(asset, "attributes") or ()):
+                self._overnight_halts.add(sym)
         if cache_p is not None and len(out) >= 1000:
             try:
                 cache_p.parent.mkdir(parents=True, exist_ok=True)
                 tmp = cache_p.with_name(f".{cache_p.name}.{os.getpid()}.tmp")
                 tmp.write_text(
-                    json.dumps({"ny_date": ny_day, "symbols": out}) + "\n", encoding="utf-8"
+                    json.dumps(
+                        {
+                            "ny_date": ny_day,
+                            "symbols": out,
+                            "overnight_halted": sorted(self._overnight_halts),
+                        }
+                    )
+                    + "\n",
+                    encoding="utf-8",
                 )
                 tmp.replace(cache_p)
             except OSError:
@@ -8152,6 +8172,16 @@ class ExtremeMoverScanner:
                 parts = list(pool.map(_fetch_chunk, chunks))
 
         quote_exceptions: Counter[str] = Counter()
+        # Bounded diagnostic sample, including observations without a prior close.
+        rejected_sample: list[dict[str, Any]] = []
+
+        def record_rejection(symbol: str, reason: str) -> None:
+            quote_exceptions[reason] += 1
+            if len(rejected_sample) < 50:
+                rejected_sample.append(
+                    {"symbol": symbol, "reason": reason, "order_eligible": False}
+                )
+
         parsed_all: dict[str, dict[str, Any]] = {}
         adv_targets: set[str] = (
             {p.strip().upper() for p in self.pin_symbols if p and p.strip()}
@@ -8210,11 +8240,13 @@ class ExtremeMoverScanner:
                 ):
                     book_state = "SYMBOL_MISMATCH"
                 reject = None if book_state in {"TWO_SIDED_VALID", "LOCKED"} else book_state
+                if strict and sess == "OVERNIGHT" and sym in self._overnight_halts:
+                    reject = "OVERNIGHT_HALTED"
                 if strict and state.halt:
                     conflicts += int(not reject)
                     reject = "LULD_HALTED"
                 if reject:
-                    quote_exceptions[reject] += 1
+                    record_rejection(sym, reject)
                     if strict:
                         watermark = (
                             max(lt_time, lq_time)
@@ -8387,7 +8419,10 @@ class ExtremeMoverScanner:
                     )
                 if sym not in duplicates:
                     duplicates[sym] = [_duplicate_evidence(chosen, observations[0][3])]
-                quote_exceptions["DUPLICATE_CONFLICT"] += 1
+                if valid_pairs:
+                    record_rejection(sym, "DUPLICATE_CONFLICT")
+                else:
+                    quote_exceptions["DUPLICATE_CONFLICT"] += 1
                 del parsed_all[sym]
                 snap_meta[sym] = {
                     "symbol": sym,
@@ -8420,7 +8455,7 @@ class ExtremeMoverScanner:
             if state.rejected_at and min(trade, quote) <= state.rejected_at:
                 rejected_observations += 1
                 chosen["quote_reject_reason"] = "NOT_NEWER_THAN_REJECTION"
-                quote_exceptions["NOT_NEWER_THAN_REJECTION"] += 1
+                record_rejection(sym, "NOT_NEWER_THAN_REJECTION")
 
         adv20_map = self._load_or_fetch_adv20(sorted(adv_targets), now_utc, feed)
 
@@ -8472,6 +8507,8 @@ class ExtremeMoverScanner:
             )
 
             admission = {
+                "latest_trade_timestamp_utc": rec["latest_trade_timestamp_utc"],
+                "latest_quote_timestamp_utc": rec["latest_quote_timestamp_utc"],
                 **{
                     k: v
                     for k, v in rec.items()
@@ -8526,9 +8563,7 @@ class ExtremeMoverScanner:
                 "intra_open_pct": (
                     round(float(intra_open_pct), 2) if intra_open_pct is not None else None
                 ),
-                "latest_trade_timestamp_utc": rec.get("latest_trade_timestamp_utc"),
                 "price_observed_at_utc": rec["price_observed_at_utc"],
-                "latest_quote_timestamp_utc": rec.get("latest_quote_timestamp_utc"),
                 "minute_bar_timestamp_utc": rec.get("minute_bar_timestamp_utc"),
                 "daily_bar_timestamp_utc": rec.get("daily_bar_timestamp_utc"),
                 "pdb_timestamp_utc": rec.get("pdb_timestamp_utc"),
@@ -8767,6 +8802,7 @@ class ExtremeMoverScanner:
             "halt_state_conflicts": conflicts,
             "quote_exception_counts": dict(quote_exceptions),
             "quote_rejected_count": rejected_observations,
+            "rejected_observation_sample": rejected_sample,
             "duplicate_observations": duplicates,
             "pure_signed_pct_movers": _signed_mover_diagnostics(parsed_all),
             "adv20_covered_count": adv20_covered_count,
