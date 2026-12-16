@@ -1043,7 +1043,8 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
             sota_mod._audit_multi_model_gemini_jobs(mut)
         )
 
-    # Live execution of trust step: blocks .env/symlinks and resists poisoned CWD json.py.
+    # Live execution of trust step: blocks .env/symlinks/pre-existing gemini-artifacts, resists
+    # poisoned CWD json.py, and emits pre_run_epoch_ns to GITHUB_OUTPUT.
     trust_run = next(
         str(s["run"])
         for s in base_jobs["gemini-omniroute"]["steps"]
@@ -1052,8 +1053,10 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
     bash_bin = shutil.which("bash") or "/bin/bash"
     clean_ws = tmp_path / "clean_ws"
     clean_home = tmp_path / "clean_home"
+    clean_out = tmp_path / "trust_clean.out"
     clean_ws.mkdir()
     clean_home.mkdir()
+    clean_out.write_text("", encoding="utf-8")
     (clean_ws / "json.py").write_text("raise RuntimeError('poisoned CWD json.py')\n", "utf-8")
     ok_res = subprocess.run(
         [bash_bin, "-c", trust_run],
@@ -1063,6 +1066,7 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
             "PATH": _isolated_shell_path(),
             "HOME": str(clean_home),
             "GITHUB_WORKSPACE": str(clean_ws),
+            "GITHUB_OUTPUT": str(clean_out),
         },
         capture_output=True,
         text=True,
@@ -1071,6 +1075,7 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
     assert ok_res.returncode == 0, ok_res.stderr
     trusted = json.loads((clean_home / ".gemini" / "trustedFolders.json").read_text("utf-8"))
     assert trusted == {str(clean_ws.resolve()): "TRUST_FOLDER"}
+    assert "pre_run_epoch_ns=" in clean_out.read_text(encoding="utf-8")
 
     for label, setup in (
         ("dot_env", lambda d: (d / ".env").write_text("X=1\n", "utf-8")),
@@ -1090,11 +1095,18 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
                 (d / ".gemini" / ".env").symlink_to(tmp_path / "missing_target"),
             ),
         ),
+        ("preexisting_gemini_artifacts", lambda d: (d / "gemini-artifacts").mkdir()),
+        (
+            "symlink_gemini_artifacts",
+            lambda d: (d / "gemini-artifacts").symlink_to(tmp_path / "missing_artifacts"),
+        ),
     ):
         bad_ws = tmp_path / f"bad_{label}"
         bad_home = tmp_path / f"home_{label}"
+        bad_out = tmp_path / f"out_{label}"
         bad_ws.mkdir()
         bad_home.mkdir()
+        bad_out.write_text("", encoding="utf-8")
         setup(bad_ws)
         fail_res = subprocess.run(
             [bash_bin, "-c", trust_run],
@@ -1104,6 +1116,7 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
                 "PATH": _isolated_shell_path(),
                 "HOME": str(bad_home),
                 "GITHUB_WORKSPACE": str(bad_ws),
+                "GITHUB_OUTPUT": str(bad_out),
             },
             capture_output=True,
             text=True,
@@ -1112,9 +1125,10 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
         assert fail_res.returncode != 0, f"Expected fail-closed rejection for {label}"
         assert not (bad_home / ".gemini" / "trustedFolders.json").exists()
 
-    # Live execution of the normal workflow consumer (verify-output step) on BOTH Gemini jobs
-    # against an isolated synthetic git repo: proves rejection of absent/blank/stale/mismatched/
-    # error-only/legacy receipts AND verified success binding run/commit/job/attempt/digest.
+    # Live execution of the normal trust-workspace + verify-output steps on BOTH Gemini jobs
+    # against an isolated synthetic git repo: verifies producer-bound gemini-artifacts/stdout.log
+    # JSON .response parity, freshness, non-redirected regular file, required RECEIPT_PATH,
+    # run/attempt/job/commit binding, and real upstream format positive controls.
     git_ws = tmp_path / "synth_git_ws"
     git_ws.mkdir()
     git_env = {
@@ -1140,14 +1154,61 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
         text=True,
         check=True,
     ).stdout.strip()
-    now_epoch = str(int(time.time()))
-    valid_summary = (
+    valid_response = (
         "Reviewed synthetic workspace contract: zero P0/P1 invariants violated and risk intact."
     )
+    real_producer_payload = json.dumps(
+        {
+            "session_id": "synth-session-1111",
+            "response": valid_response,
+            "stats": {
+                "models": {
+                    "gemini-4-neon": {
+                        "api": {"totalRequests": 1, "totalErrors": 0},
+                        "tokens": {"prompt": 420, "candidates": 64},
+                    }
+                }
+            },
+        },
+        indent=2,
+    )
+    outside_log = tmp_path / "outside_stdout.log"
+    outside_log.write_text(real_producer_payload, encoding="utf-8")
 
     for job_key in ("gemini-omniroute", "gemini-google-banked"):
+        job_trust_run = next(
+            str(s["run"]) for s in base_jobs[job_key]["steps"] if s.get("id") == "trust-workspace"
+        )
         verify_run = next(
             str(s["run"]) for s in base_jobs[job_key]["steps"] if s.get("id") == "verify-output"
+        )
+        artifacts_dir = git_ws / "gemini-artifacts"
+        if artifacts_dir.is_symlink():
+            artifacts_dir.unlink()
+        elif artifacts_dir.exists():
+            shutil.rmtree(artifacts_dir)
+        job_home = tmp_path / f"verify_home_{job_key}"
+        job_home.mkdir(exist_ok=True)
+        trust_out = tmp_path / f"trust_{job_key}.out"
+        trust_out.write_text("", encoding="utf-8")
+        t_res = subprocess.run(
+            [bash_bin, "-euo", "pipefail", "-c", job_trust_run],
+            cwd=git_ws,
+            env={
+                "PATH": _isolated_shell_path(),
+                "HOME": str(job_home),
+                "GITHUB_WORKSPACE": str(git_ws),
+                "GITHUB_OUTPUT": str(trust_out),
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert t_res.returncode == 0, f"{job_key} trust-workspace failed: {t_res.stderr}"
+        pre_run_ns = next(
+            ln.split("=", 1)[1]
+            for ln in trust_out.read_text(encoding="utf-8").splitlines()
+            if ln.startswith("pre_run_epoch_ns=")
         )
         receipt_file = tmp_path / f"{job_key}.receipt.json"
         summary_file = tmp_path / f"{job_key}.step_summary.md"
@@ -1156,7 +1217,8 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
             "GITHUB_WORKSPACE": str(git_ws),
             "GITHUB_STEP_SUMMARY": str(summary_file),
             "RECEIPT_PATH": str(receipt_file),
-            "GEMINI_SUMMARY": valid_summary,
+            "PRODUCER_LOG_REL": "gemini-artifacts/stdout.log",
+            "GEMINI_SUMMARY": valid_response,
             "GEMINI_ERROR": "",
             "GEMINI_STEP_OUTCOME": "success",
             "EXPECTED_RUN_ID": "99887766",
@@ -1164,31 +1226,171 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
             "EXPECTED_JOB": job_key,
             "EXPECTED_SHA": head_sha,
             "EXPECTED_MODEL": "gemini-4-neon",
-            "STARTED_AT_EPOCH": now_epoch,
+            "PRE_RUN_EPOCH_NS": pre_run_ns,
         }
 
-        # Failing controls (including stale pre-existing legacy receipt on disk!)
-        failing_cases = (
-            ("absent_summary", {"GEMINI_SUMMARY": ""}),
-            ("blank_summary", {"GEMINI_SUMMARY": "   \n\t  "}),
-            ("trivial_junk", {"GEMINI_SUMMARY": "ok"}),
-            ("placeholder_json", {"GEMINI_SUMMARY": "{}"}),
-            ("error_only_summary", {"GEMINI_SUMMARY": "Error: 429 quota exceeded on upstream API"}),
-            ("error_only_json", {"GEMINI_SUMMARY": '{"error": "401 unauthorized api key"}'}),
-            ("non_empty_error_output", {"GEMINI_ERROR": "CLI exited with warning/error"}),
-            ("non_success_outcome", {"GEMINI_STEP_OUTCOME": "failure"}),
-            ("stale_timestamp", {"STARTED_AT_EPOCH": str(int(time.time()) - 7200)}),
-            ("future_timestamp", {"STARTED_AT_EPOCH": str(int(time.time()) + 600)}),
-            ("mismatched_sha", {"EXPECTED_SHA": "0" * 40}),
-            ("bad_run_id", {"EXPECTED_RUN_ID": "not-a-run"}),
+        def _reset_producer(
+            content: str | None = real_producer_payload,
+            *,
+            stale_offset_s: int = 0,
+            symlink_dir: bool = False,
+            symlink_file: bool = False,
+            target_dir: pathlib.Path = artifacts_dir,
+            target_job: str = job_key,
+            anchor_ns: str = pre_run_ns,
+        ) -> None:
+            if target_dir.is_symlink():
+                target_dir.unlink()
+            elif target_dir.exists():
+                shutil.rmtree(target_dir)
+            if symlink_dir:
+                ext_dir = tmp_path / f"ext_artifacts_{target_job}"
+                ext_dir.mkdir(exist_ok=True)
+                (ext_dir / "stdout.log").write_text(real_producer_payload, encoding="utf-8")
+                target_dir.symlink_to(ext_dir)
+                return
+            if content is None and not symlink_file:
+                return
+            target_dir.mkdir()
+            log_file = target_dir / "stdout.log"
+            if symlink_file:
+                log_file.symlink_to(outside_log)
+                return
+            assert content is not None
+            log_file.write_text(content, encoding="utf-8")
+            if stale_offset_s:
+                stale_ns = int(anchor_ns) - stale_offset_s * 1_000_000_000
+                os.utime(log_file, ns=(stale_ns, stale_ns))
+
+        # Failing controls (plausible legacy text, missing/empty .response in valid JSON,
+        # raw fallback stdout, stale/symlink producer log, wrong digest/mismatch, required
+        # RECEIPT_PATH, error fields, mismatched commit/run identity).
+        plausible_legacy = (
+            "Plausible multi-sentence legacy reply from an earlier run. "
+            "All checks look clean with no issues observed."
         )
-        for case_name, overrides in failing_cases:
-            receipt_file.write_text('{"status":"stale_legacy"}\n', encoding="utf-8")
+        failing_cases: tuple[tuple[str, str | None, int, bool, bool, dict[str, str]], ...] = (
+            (
+                "missing_producer_plausible_legacy",
+                None,
+                0,
+                False,
+                False,
+                {"GEMINI_SUMMARY": plausible_legacy},
+            ),
+            (
+                "mismatched_plausible_legacy_digest",
+                real_producer_payload,
+                0,
+                False,
+                False,
+                {"GEMINI_SUMMARY": plausible_legacy},
+            ),
+            ("stale_producer_log", real_producer_payload, 30, False, False, {}),
+            ("symlink_producer_dir", real_producer_payload, 0, True, False, {}),
+            ("symlink_producer_file", real_producer_payload, 0, False, True, {}),
+            (
+                "valid_json_missing_response",
+                json.dumps(
+                    {"session_id": "s1", "stats": {"models": {"gemini-4-neon": {"tokens": 99}}}}
+                ),
+                0,
+                False,
+                False,
+                {},
+            ),
+            (
+                "valid_json_empty_response",
+                json.dumps({"session_id": "s1", "response": "   \n", "stats": {}}),
+                0,
+                False,
+                False,
+                {"GEMINI_SUMMARY": "   \n"},
+            ),
+            (
+                "valid_json_null_response",
+                json.dumps({"session_id": "s1", "response": None, "stats": {}}),
+                0,
+                False,
+                False,
+                {},
+            ),
+            (
+                "raw_non_json_stdout_fallback",
+                valid_response,
+                0,
+                False,
+                False,
+                {"GEMINI_SUMMARY": valid_response},
+            ),
+            (
+                "producer_json_with_error_field",
+                json.dumps(
+                    {"response": valid_response, "error": {"code": 429, "message": "quota"}}
+                ),
+                0,
+                False,
+                False,
+                {},
+            ),
+            (
+                "non_empty_action_error",
+                real_producer_payload,
+                0,
+                False,
+                False,
+                {"GEMINI_ERROR": "CLI warning/error"},
+            ),
+            (
+                "non_success_outcome",
+                real_producer_payload,
+                0,
+                False,
+                False,
+                {"GEMINI_STEP_OUTCOME": "failure"},
+            ),
+            (
+                "missing_required_receipt_path",
+                real_producer_payload,
+                0,
+                False,
+                False,
+                {"RECEIPT_PATH": ""},
+            ),
+            ("mismatched_sha", real_producer_payload, 0, False, False, {"EXPECTED_SHA": "0" * 40}),
+            (
+                "stale_pre_run_epoch_ns",
+                real_producer_payload,
+                0,
+                False,
+                False,
+                {"PRE_RUN_EPOCH_NS": str(time.time_ns() - 7_200_000_000_000)},
+            ),
+            (
+                "bad_run_id",
+                real_producer_payload,
+                0,
+                False,
+                False,
+                {"EXPECTED_RUN_ID": "not-a-run"},
+            ),
+        )
+        for case_name, prod_content, stale_s, sym_dir, sym_file, env_overrides in failing_cases:
+            _reset_producer(
+                prod_content,
+                stale_offset_s=stale_s,
+                symlink_dir=sym_dir,
+                symlink_file=sym_file,
+            )
+            if env_overrides.get("RECEIPT_PATH", str(receipt_file)):
+                receipt_file.write_text('{"status":"stale_legacy"}\n', encoding="utf-8")
+            elif receipt_file.exists():
+                receipt_file.unlink()
             summary_file.write_text("", encoding="utf-8")
             r = subprocess.run(
                 [bash_bin, "-euo", "pipefail", "-c", verify_run],
                 cwd=git_ws,
-                env={**base_env, **overrides},
+                env={**base_env, **env_overrides},
                 capture_output=True,
                 text=True,
                 check=False,
@@ -1196,7 +1398,25 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
             assert r.returncode != 0, f"{job_key}/{case_name} unexpectedly succeeded"
             assert not receipt_file.exists(), f"{job_key}/{case_name} left stale receipt behind"
 
-        # True success control
+        # Symlinked RECEIPT_PATH must also fail closed without writing through the symlink.
+        _reset_producer()
+        sym_target = tmp_path / f"{job_key}.sym_target.json"
+        sym_receipt = tmp_path / f"{job_key}.sym_receipt.json"
+        if sym_receipt.is_symlink() or sym_receipt.exists():
+            sym_receipt.unlink()
+        sym_receipt.symlink_to(sym_target)
+        r_sym = subprocess.run(
+            [bash_bin, "-euo", "pipefail", "-c", verify_run],
+            cwd=git_ws,
+            env={**base_env, "RECEIPT_PATH": str(sym_receipt)},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert r_sym.returncode != 0 and not sym_target.exists()
+
+        # Real upstream format positive control on BOTH normal Gemini steps.
+        _reset_producer()
         summary_file.write_text("", encoding="utf-8")
         ok = subprocess.run(
             [bash_bin, "-euo", "pipefail", "-c", verify_run],
@@ -1208,17 +1428,23 @@ def test_wave17_gemini_ci_negative_controls_and_isolated_trust(tmp_path: pathlib
         )
         assert ok.returncode == 0, f"{job_key} valid verification failed: {ok.stderr}"
         receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
-        expected_digest = hashlib.sha256(valid_summary.encode("utf-8")).hexdigest()
+        expected_resp_sha = hashlib.sha256(valid_response.encode("utf-8")).hexdigest()
+        expected_raw_sha = hashlib.sha256(real_producer_payload.encode("utf-8")).hexdigest()
         assert receipt["status"] == "verified"
         assert receipt["run_id"] == "99887766"
         assert receipt["run_attempt"] == 2
         assert receipt["job"] == job_key
         assert receipt["commit_sha"] == head_sha
-        assert receipt["output_sha256"] == expected_digest
-        assert receipt["output_chars"] == len(valid_summary)
+        assert receipt["producer_file"] == "gemini-artifacts/stdout.log"
+        assert receipt["producer_mtime_ns"] >= int(pre_run_ns)
+        assert receipt["producer_raw_sha256"] == expected_raw_sha
+        assert receipt["response_sha256"] == expected_resp_sha
+        assert receipt["summary_sha256"] == expected_resp_sha
+        assert receipt["response_chars"] == len(valid_response)
         step_summary = summary_file.read_text(encoding="utf-8")
-        assert expected_digest[:16] in step_summary
-        assert valid_summary not in step_summary  # Never leak raw provider markdown/payloads
+        assert expected_resp_sha[:16] in step_summary
+        assert expected_raw_sha[:16] in step_summary
+        assert valid_response not in step_summary  # verify-output never echoes raw response text
 
 
 def test_wave16_review_md_historical_catch_checklist_live_guards() -> None:

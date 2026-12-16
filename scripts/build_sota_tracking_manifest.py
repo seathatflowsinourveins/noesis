@@ -1066,6 +1066,9 @@ def _audit_multi_model_gemini_jobs(mm_jobs: Mapping[str, Any] | None) -> list[st
         "[ -L .gemini ]",
         "[ -e .gemini/.env ]",
         "[ -L .gemini/.env ]",
+        "[ -e gemini-artifacts ]",
+        "[ -L gemini-artifacts ]",
+        "pre_run_epoch_ns",
     )
     required_verify_env_exprs = {
         "GEMINI_SUMMARY": "${{ steps.run-gemini.outputs.summary }}",
@@ -1075,7 +1078,9 @@ def _audit_multi_model_gemini_jobs(mm_jobs: Mapping[str, Any] | None) -> list[st
         "EXPECTED_RUN_ATTEMPT": "${{ github.run_attempt }}",
         "EXPECTED_JOB": "${{ github.job }}",
         "EXPECTED_SHA": "${{ github.sha }}",
-        "STARTED_AT_EPOCH": "${{ steps.auth-check.outputs.started_at_epoch }}",
+        "PRE_RUN_EPOCH_NS": "${{ steps.trust-workspace.outputs.pre_run_epoch_ns }}",
+        "PRODUCER_LOG_REL": "gemini-artifacts/stdout.log",
+        "RECEIPT_PATH": "${{ runner.temp }}/gemini-review-receipt.json",
     }
 
     gemini_jobs_ok = True
@@ -1200,8 +1205,10 @@ def _audit_multi_model_gemini_jobs(mm_jobs: Mapping[str, Any] | None) -> list[st
             gemini_jobs_ok = False
             break
         trust_active = _strip_shell_comments(str(trust_step.get("run") or ""))
-        if trust_step.get("if") != g_step.get("if") or not all(
-            token in trust_active for token in required_trust_guards
+        if (
+            trust_step.get("id") != "trust-workspace"
+            or trust_step.get("if") != g_step.get("if")
+            or not all(token in trust_active for token in required_trust_guards)
         ):
             gemini_jobs_ok = False
             break
@@ -1211,6 +1218,10 @@ def _audit_multi_model_gemini_jobs(mm_jobs: Mapping[str, Any] | None) -> list[st
         if (
             verify_step.get("if") != g_step.get("if")
             or "python3 -I -c" not in verify_active
+            or "O_NOFOLLOW" not in verify_active
+            or "S_ISREG" not in verify_active
+            or "st_mtime_ns" not in verify_active
+            or "action_summary_producer_mismatch" not in verify_active
             or "${{" in verify_run
             or not isinstance(verify_env, Mapping)
             or any(verify_env.get(k) != v for k, v in required_verify_env_exprs.items())

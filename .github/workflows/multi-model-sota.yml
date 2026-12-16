@@ -499,11 +499,7 @@ jobs:
           '
           }
           gemini_omniroute_model="${MODEL_INPUT:-gemini-4-neon}"
-          started_at_epoch="$(date -u +%s)"
-          {
-            echo "gemini_omniroute_model=${gemini_omniroute_model}"
-            echo "started_at_epoch=${started_at_epoch}"
-          } >> "$GITHUB_OUTPUT"
+          echo "gemini_omniroute_model=${gemini_omniroute_model}" >> "$GITHUB_OUTPUT"
           if is_remote_https_omniroute; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
             route_label="remote-https-omniroute (model=${gemini_omniroute_model}; effort input not forwarded by run-gemini-cli@f77273f4)"
@@ -536,22 +532,24 @@ jobs:
 
       # Security invariant: in Gemini CLI 0.72.0, advanced.ignoreLocalEnv=true does NOT suppress
       # .gemini/.env inside trusted folders (nor $HOME/.env). This post-checkout, pre-trust shell
-      # guard is the sole repo-level control preventing .gemini/.env loading and MUST run after
-      # actions/checkout and before writing trustedFolders.json.
+      # guard is the sole repo-level control preventing .gemini/.env loading and pre-existing
+      # gemini-artifacts/ reuse; it MUST run after actions/checkout and before run-gemini-cli.
       - name: Trust checkout workspace for headless Gemini CLI 0.72.0
+        id: trust-workspace
         if: steps.auth-check.outputs.has_key == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          if [ -e .env ] || [ -L .env ] || [ -L .gemini ] || [ -e .gemini/.env ] || [ -L .gemini/.env ]; then
-            echo "FAIL: repo-local .env / .gemini/.env or symlinked .gemini prohibited before authenticated Gemini CLI execution (fail-closed)." >&2
+          if [ -e .env ] || [ -L .env ] || [ -L .gemini ] || [ -e .gemini/.env ] || [ -L .gemini/.env ] || [ -e gemini-artifacts ] || [ -L gemini-artifacts ]; then
+            echo "FAIL: repo-local .env / .gemini/.env, symlinked .gemini, or pre-existing gemini-artifacts prohibited before authenticated Gemini CLI execution (fail-closed)." >&2
             exit 1
           fi
-          python3 -I -c 'import json, os, pathlib; p = pathlib.Path.home() / ".gemini" / "trustedFolders.json"; p.parent.mkdir(parents=True, exist_ok=True); ws = str(pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()); p.write_text(json.dumps({ws: "TRUST_FOLDER"}, indent=2) + "\n", encoding="utf-8")'
+          python3 -I -c 'import json, os, pathlib, time; p = pathlib.Path.home() / ".gemini" / "trustedFolders.json"; p.parent.mkdir(parents=True, exist_ok=True); ws = str(pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()); p.write_text(json.dumps({ws: "TRUST_FOLDER"}, indent=2) + "\n", encoding="utf-8"); pre_ns = min(time.time_ns(), p.stat().st_mtime_ns); open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8").write(f"pre_run_epoch_ns={pre_ns}\n")'
 
-      # Note: run-gemini-cli writes ephemeral runner-local .gemini/settings.json itself, fails on
-      # nonzero CLI exit, and may return plain stdout in outputs.summary without structured JSON.
-      # upload_artifacts="false" keeps artifacts disabled; tools.core/exclude/mcpServers lock read-only.
+      # Note: run-gemini-cli@f77273f4 (L321-359) copies JSON stdout to gemini-artifacts/stdout.log
+      # even when upload_artifacts="false" (falling back to raw stdout if .response is absent), and
+      # upstream L370-403 writes its own job summary (which may include prompt/response text).
+      # tools.core/exclude/mcpServers lock the CLI strictly read-only.
       - name: Run Google Gemini CLI Action (Remote HTTPS OmniRoute, Read-Only Lockdown)
         id: run-gemini
         if: steps.auth-check.outputs.has_key == 'true'
@@ -568,6 +566,9 @@ jobs:
           settings: '{"advanced":{"ignoreLocalEnv":true},"context":{"fileName":["AGENTS.md","GEMINI.md","REVIEW.md"]},"security":{"auth":{"selectedType":"gemini-api-key"}},"tools":{"core":["read_file","list_directory","glob","grep_search"],"exclude":["run_shell_command","write_file","replace","web_fetch"]},"mcpServers":{}}'
           prompt: ${{ inputs.task }}
 
+      # Verify the fresh, regular, non-redirected native gemini-artifacts/stdout.log JSON .response
+      # matches outputs.summary byte-for-byte and bind run/attempt/job/commit/digest without
+      # echoing raw response contents in this step's output or summary.
       - name: Verify Gemini CLI review output and bind provenance receipt
         id: verify-output
         if: steps.auth-check.outputs.has_key == 'true'
@@ -581,19 +582,24 @@ jobs:
           EXPECTED_JOB: ${{ github.job }}
           EXPECTED_SHA: ${{ github.sha }}
           EXPECTED_MODEL: ${{ steps.auth-check.outputs.gemini_omniroute_model }}
-          STARTED_AT_EPOCH: ${{ steps.auth-check.outputs.started_at_epoch }}
+          PRE_RUN_EPOCH_NS: ${{ steps.trust-workspace.outputs.pre_run_epoch_ns }}
+          PRODUCER_LOG_REL: gemini-artifacts/stdout.log
           RECEIPT_PATH: ${{ runner.temp }}/gemini-review-receipt.json
         run: |
           set -euo pipefail
           python3 -I -c '
-          import hashlib, json, os, pathlib, re, subprocess, sys, time
-          raw_receipt = os.environ.get("RECEIPT_PATH", "").strip()
-          receipt_path = pathlib.Path(raw_receipt) if raw_receipt else None
-          if receipt_path is not None and (receipt_path.is_file() or receipt_path.is_symlink()):
-              receipt_path.unlink()
+          import hashlib, json, os, pathlib, re, stat, subprocess, sys, time
           def fail(reason: str) -> None:
               print(f"FAIL: Gemini CI output verification rejected ({reason}).", file=sys.stderr)
               sys.exit(1)
+          raw_receipt = os.environ.get("RECEIPT_PATH", "").strip()
+          if not raw_receipt:
+              fail("missing_receipt_path")
+          receipt_path = pathlib.Path(raw_receipt)
+          if receipt_path.is_symlink() or receipt_path.is_dir() or receipt_path.parent.is_symlink():
+              fail("invalid_receipt_path")
+          if receipt_path.is_file():
+              receipt_path.unlink()
           if os.environ.get("GEMINI_STEP_OUTCOME") != "success":
               fail("non_success_step_outcome")
           if os.environ.get("GEMINI_ERROR", "").strip():
@@ -608,48 +614,55 @@ jobs:
           if not job or not model or not re.fullmatch(r"[0-9a-f]{40}", expected_sha):
               fail("invalid_job_model_or_sha")
           try:
-              started_epoch = int(os.environ.get("STARTED_AT_EPOCH", ""))
+              pre_run_ns = int(os.environ.get("PRE_RUN_EPOCH_NS", ""))
           except ValueError:
-              fail("invalid_started_at_epoch")
-          now_epoch = int(time.time())
-          if started_epoch <= 0 or now_epoch < started_epoch or (now_epoch - started_epoch) > 3600:
-              fail("stale_or_future_started_at_epoch")
-          ws = os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
-          head_proc = subprocess.run(
-              ["git", "-C", ws, "rev-parse", "HEAD"],
-              capture_output=True,
-              text=True,
-              check=False,
-          )
+              fail("invalid_pre_run_epoch_ns")
+          now_ns = time.time_ns()
+          if pre_run_ns <= 0 or pre_run_ns > now_ns + 5_000_000_000 or (now_ns - pre_run_ns) > 3_600_000_000_000:
+              fail("stale_or_future_pre_run_epoch_ns")
+          ws = pathlib.Path(os.environ.get("GITHUB_WORKSPACE") or os.getcwd())
+          ws_real = ws.resolve()
+          head_proc = subprocess.run(["git", "-C", str(ws_real), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
           actual_sha = head_proc.stdout.strip().lower()
           if head_proc.returncode != 0 or actual_sha != expected_sha:
               fail("workspace_head_sha_mismatch")
+          rel = pathlib.PurePosixPath(os.environ.get("PRODUCER_LOG_REL", "").strip())
+          if not rel.parts or rel.is_absolute() or ".." in rel.parts:
+              fail("invalid_producer_log_rel")
+          cur = ws
+          for part in rel.parts:
+              cur = cur / part
+              if cur.is_symlink():
+                  fail("symlink_redirect_producer_path")
+          try:
+              st = os.lstat(cur)
+          except OSError:
+              fail("missing_producer_log")
+          if not stat.S_ISREG(st.st_mode) or not cur.resolve().is_relative_to(ws_real) or st.st_size <= 0:
+              fail("invalid_producer_log_file")
+          if st.st_mtime_ns < pre_run_ns or st.st_mtime_ns > now_ns + 5_000_000_000:
+              fail("stale_or_future_producer_log")
+          try:
+              fd = os.open(cur, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+              with os.fdopen(fd, "rb") as fh:
+                  raw_bytes = fh.read()
+              parsed = json.loads(raw_bytes.decode("utf-8"))
+          except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+              fail("non_json_producer_log")
+          if not isinstance(parsed, dict):
+              fail("non_object_producer_json")
+          if parsed.get("error") or parsed.get("errors"):
+              fail("producer_json_error_present")
+          resp = parsed.get("response")
+          if not isinstance(resp, str) or not resp.strip():
+              fail("missing_or_empty_producer_response")
           summary = os.environ.get("GEMINI_SUMMARY", "")
-          stripped = summary.strip()
-          if len(stripped) < 24:
-              fail("absent_blank_or_trivial_summary")
-          lower = stripped.lower()
-          if lower in {"null", "none", "ok", "true", "false", "{}", "[]", "n/a"}:
-              fail("placeholder_summary")
-          if len(re.findall(r"[A-Za-z0-9]{2,}", stripped)) < 4:
-              fail("insufficient_substantive_tokens")
-          first_line = next((ln.strip().lower() for ln in stripped.splitlines() if ln.strip()), "")
-          err_prefixes = (
-              "error:", "fatal:", "exception:", "traceback (most recent call last)",
-              "api error", "authentication failed", "quota exceeded", "rate limit",
-              "unauthorized", "forbidden", "invalid api key", "http 4", "http 5",
-              "401 ", "403 ", "429 ", "500 ", "502 ", "503 ",
-          )
-          if any(first_line.startswith(p) for p in err_prefixes):
-              fail("error_only_summary_payload")
-          if stripped.startswith("{") and stripped.endswith("}"):
-              try:
-                  parsed = json.loads(stripped)
-              except json.JSONDecodeError:
-                  parsed = None
-              if isinstance(parsed, dict) and ("error" in parsed or "errors" in parsed):
-                  fail("error_only_json_summary")
-          digest = hashlib.sha256(summary.encode("utf-8")).hexdigest()
+          resp_sha = hashlib.sha256(resp.encode("utf-8")).hexdigest()
+          summary_sha = hashlib.sha256(summary.encode("utf-8")).hexdigest()
+          raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+          if summary != resp or summary_sha != resp_sha:
+              fail("action_summary_producer_mismatch")
+          resp_chars = len(resp.strip())
           receipt = {
               "schema_version": "tier0.gemini-ci-review-receipt.v1",
               "status": "verified",
@@ -658,21 +671,25 @@ jobs:
               "job": job,
               "commit_sha": actual_sha,
               "model": model,
-              "started_at_epoch": started_epoch,
-              "verified_at_epoch": now_epoch,
-              "output_sha256": digest,
-              "output_chars": len(stripped),
+              "pre_run_epoch_ns": pre_run_ns,
+              "producer_file": rel.as_posix(),
+              "producer_mtime_ns": st.st_mtime_ns,
+              "producer_raw_sha256": raw_sha,
+              "response_sha256": resp_sha,
+              "summary_sha256": summary_sha,
+              "response_chars": resp_chars,
+              "verified_at_epoch": int(now_ns // 1_000_000_000),
           }
-          if receipt_path:
-              receipt_path.parent.mkdir(parents=True, exist_ok=True)
-              receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          receipt_path.parent.mkdir(parents=True, exist_ok=True)
+          receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
           summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "")
           if summary_file:
               with open(summary_file, "a", encoding="utf-8") as fh:
                   fh.write(
-                      f"- **Verified Output Receipt:** status=verified "
+                      f"- **Verified Output Receipt (metadata-only):** status=verified "
                       f"run={run_id}/{run_attempt} job={job} sha={actual_sha[:12]} "
-                      f"model={model} chars={len(stripped)} sha256={digest[:16]}\n"
+                      f"model={model} chars={resp_chars} "
+                      f"resp_sha256={resp_sha[:16]} raw_sha256={raw_sha[:16]}\n"
                   )
           '
 
@@ -721,11 +738,7 @@ jobs:
           # Default to canonical frontier gemini-4-neon (matching LLM_HARNESS_MANIFEST.json);
           # pass inputs.model=gemini-3.8-flash for fast-tier runs.
           gemini_direct_model="${MODEL_INPUT:-gemini-4-neon}"
-          started_at_epoch="$(date -u +%s)"
-          {
-            echo "gemini_direct_model=${gemini_direct_model}"
-            echo "started_at_epoch=${started_at_epoch}"
-          } >> "$GITHUB_OUTPUT"
+          echo "gemini_direct_model=${gemini_direct_model}" >> "$GITHUB_OUTPUT"
           if [ -n "$GEMINI_API_KEY" ]; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
             route_label="google-gemini via sota-evals (model=${gemini_direct_model}; effort input not forwarded by run-gemini-cli@f77273f4)"
@@ -754,22 +767,24 @@ jobs:
 
       # Security invariant: in Gemini CLI 0.72.0, advanced.ignoreLocalEnv=true does NOT suppress
       # .gemini/.env inside trusted folders (nor $HOME/.env). This post-checkout, pre-trust shell
-      # guard is the sole repo-level control preventing .gemini/.env loading and MUST run after
-      # actions/checkout and before writing trustedFolders.json.
+      # guard is the sole repo-level control preventing .gemini/.env loading and pre-existing
+      # gemini-artifacts/ reuse; it MUST run after actions/checkout and before run-gemini-cli.
       - name: Trust checkout workspace for headless Gemini CLI 0.72.0
+        id: trust-workspace
         if: steps.auth-check.outputs.has_key == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          if [ -e .env ] || [ -L .env ] || [ -L .gemini ] || [ -e .gemini/.env ] || [ -L .gemini/.env ]; then
-            echo "FAIL: repo-local .env / .gemini/.env or symlinked .gemini prohibited before authenticated Gemini CLI execution (fail-closed)." >&2
+          if [ -e .env ] || [ -L .env ] || [ -L .gemini ] || [ -e .gemini/.env ] || [ -L .gemini/.env ] || [ -e gemini-artifacts ] || [ -L gemini-artifacts ]; then
+            echo "FAIL: repo-local .env / .gemini/.env, symlinked .gemini, or pre-existing gemini-artifacts prohibited before authenticated Gemini CLI execution (fail-closed)." >&2
             exit 1
           fi
-          python3 -I -c 'import json, os, pathlib; p = pathlib.Path.home() / ".gemini" / "trustedFolders.json"; p.parent.mkdir(parents=True, exist_ok=True); ws = str(pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()); p.write_text(json.dumps({ws: "TRUST_FOLDER"}, indent=2) + "\n", encoding="utf-8")'
+          python3 -I -c 'import json, os, pathlib, time; p = pathlib.Path.home() / ".gemini" / "trustedFolders.json"; p.parent.mkdir(parents=True, exist_ok=True); ws = str(pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()); p.write_text(json.dumps({ws: "TRUST_FOLDER"}, indent=2) + "\n", encoding="utf-8"); pre_ns = min(time.time_ns(), p.stat().st_mtime_ns); open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8").write(f"pre_run_epoch_ns={pre_ns}\n")'
 
-      # Note: run-gemini-cli writes ephemeral runner-local .gemini/settings.json itself, fails on
-      # nonzero CLI exit, and may return plain stdout in outputs.summary without structured JSON.
-      # upload_artifacts="false" keeps artifacts disabled; tools.core/exclude/mcpServers lock read-only.
+      # Note: run-gemini-cli@f77273f4 (L321-359) copies JSON stdout to gemini-artifacts/stdout.log
+      # even when upload_artifacts="false" (falling back to raw stdout if .response is absent), and
+      # upstream L370-403 writes its own job summary (which may include prompt/response text).
+      # tools.core/exclude/mcpServers lock the CLI strictly read-only.
       - name: Run Google Gemini CLI Action (Direct GEMINI_API_KEY, Read-Only Lockdown)
         id: run-gemini
         if: steps.auth-check.outputs.has_key == 'true'
@@ -784,6 +799,9 @@ jobs:
           settings: '{"advanced":{"ignoreLocalEnv":true},"context":{"fileName":["AGENTS.md","GEMINI.md","REVIEW.md"]},"security":{"auth":{"selectedType":"gemini-api-key"}},"tools":{"core":["read_file","list_directory","glob","grep_search"],"exclude":["run_shell_command","write_file","replace","web_fetch"]},"mcpServers":{}}'
           prompt: ${{ inputs.task }}
 
+      # Verify the fresh, regular, non-redirected native gemini-artifacts/stdout.log JSON .response
+      # matches outputs.summary byte-for-byte and bind run/attempt/job/commit/digest without
+      # echoing raw response contents in this step's output or summary.
       - name: Verify Gemini CLI review output and bind provenance receipt
         id: verify-output
         if: steps.auth-check.outputs.has_key == 'true'
@@ -797,19 +815,24 @@ jobs:
           EXPECTED_JOB: ${{ github.job }}
           EXPECTED_SHA: ${{ github.sha }}
           EXPECTED_MODEL: ${{ steps.auth-check.outputs.gemini_direct_model }}
-          STARTED_AT_EPOCH: ${{ steps.auth-check.outputs.started_at_epoch }}
+          PRE_RUN_EPOCH_NS: ${{ steps.trust-workspace.outputs.pre_run_epoch_ns }}
+          PRODUCER_LOG_REL: gemini-artifacts/stdout.log
           RECEIPT_PATH: ${{ runner.temp }}/gemini-review-receipt.json
         run: |
           set -euo pipefail
           python3 -I -c '
-          import hashlib, json, os, pathlib, re, subprocess, sys, time
-          raw_receipt = os.environ.get("RECEIPT_PATH", "").strip()
-          receipt_path = pathlib.Path(raw_receipt) if raw_receipt else None
-          if receipt_path is not None and (receipt_path.is_file() or receipt_path.is_symlink()):
-              receipt_path.unlink()
+          import hashlib, json, os, pathlib, re, stat, subprocess, sys, time
           def fail(reason: str) -> None:
               print(f"FAIL: Gemini CI output verification rejected ({reason}).", file=sys.stderr)
               sys.exit(1)
+          raw_receipt = os.environ.get("RECEIPT_PATH", "").strip()
+          if not raw_receipt:
+              fail("missing_receipt_path")
+          receipt_path = pathlib.Path(raw_receipt)
+          if receipt_path.is_symlink() or receipt_path.is_dir() or receipt_path.parent.is_symlink():
+              fail("invalid_receipt_path")
+          if receipt_path.is_file():
+              receipt_path.unlink()
           if os.environ.get("GEMINI_STEP_OUTCOME") != "success":
               fail("non_success_step_outcome")
           if os.environ.get("GEMINI_ERROR", "").strip():
@@ -824,48 +847,55 @@ jobs:
           if not job or not model or not re.fullmatch(r"[0-9a-f]{40}", expected_sha):
               fail("invalid_job_model_or_sha")
           try:
-              started_epoch = int(os.environ.get("STARTED_AT_EPOCH", ""))
+              pre_run_ns = int(os.environ.get("PRE_RUN_EPOCH_NS", ""))
           except ValueError:
-              fail("invalid_started_at_epoch")
-          now_epoch = int(time.time())
-          if started_epoch <= 0 or now_epoch < started_epoch or (now_epoch - started_epoch) > 3600:
-              fail("stale_or_future_started_at_epoch")
-          ws = os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
-          head_proc = subprocess.run(
-              ["git", "-C", ws, "rev-parse", "HEAD"],
-              capture_output=True,
-              text=True,
-              check=False,
-          )
+              fail("invalid_pre_run_epoch_ns")
+          now_ns = time.time_ns()
+          if pre_run_ns <= 0 or pre_run_ns > now_ns + 5_000_000_000 or (now_ns - pre_run_ns) > 3_600_000_000_000:
+              fail("stale_or_future_pre_run_epoch_ns")
+          ws = pathlib.Path(os.environ.get("GITHUB_WORKSPACE") or os.getcwd())
+          ws_real = ws.resolve()
+          head_proc = subprocess.run(["git", "-C", str(ws_real), "rev-parse", "HEAD"], capture_output=True, text=True, check=False)
           actual_sha = head_proc.stdout.strip().lower()
           if head_proc.returncode != 0 or actual_sha != expected_sha:
               fail("workspace_head_sha_mismatch")
+          rel = pathlib.PurePosixPath(os.environ.get("PRODUCER_LOG_REL", "").strip())
+          if not rel.parts or rel.is_absolute() or ".." in rel.parts:
+              fail("invalid_producer_log_rel")
+          cur = ws
+          for part in rel.parts:
+              cur = cur / part
+              if cur.is_symlink():
+                  fail("symlink_redirect_producer_path")
+          try:
+              st = os.lstat(cur)
+          except OSError:
+              fail("missing_producer_log")
+          if not stat.S_ISREG(st.st_mode) or not cur.resolve().is_relative_to(ws_real) or st.st_size <= 0:
+              fail("invalid_producer_log_file")
+          if st.st_mtime_ns < pre_run_ns or st.st_mtime_ns > now_ns + 5_000_000_000:
+              fail("stale_or_future_producer_log")
+          try:
+              fd = os.open(cur, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+              with os.fdopen(fd, "rb") as fh:
+                  raw_bytes = fh.read()
+              parsed = json.loads(raw_bytes.decode("utf-8"))
+          except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+              fail("non_json_producer_log")
+          if not isinstance(parsed, dict):
+              fail("non_object_producer_json")
+          if parsed.get("error") or parsed.get("errors"):
+              fail("producer_json_error_present")
+          resp = parsed.get("response")
+          if not isinstance(resp, str) or not resp.strip():
+              fail("missing_or_empty_producer_response")
           summary = os.environ.get("GEMINI_SUMMARY", "")
-          stripped = summary.strip()
-          if len(stripped) < 24:
-              fail("absent_blank_or_trivial_summary")
-          lower = stripped.lower()
-          if lower in {"null", "none", "ok", "true", "false", "{}", "[]", "n/a"}:
-              fail("placeholder_summary")
-          if len(re.findall(r"[A-Za-z0-9]{2,}", stripped)) < 4:
-              fail("insufficient_substantive_tokens")
-          first_line = next((ln.strip().lower() for ln in stripped.splitlines() if ln.strip()), "")
-          err_prefixes = (
-              "error:", "fatal:", "exception:", "traceback (most recent call last)",
-              "api error", "authentication failed", "quota exceeded", "rate limit",
-              "unauthorized", "forbidden", "invalid api key", "http 4", "http 5",
-              "401 ", "403 ", "429 ", "500 ", "502 ", "503 ",
-          )
-          if any(first_line.startswith(p) for p in err_prefixes):
-              fail("error_only_summary_payload")
-          if stripped.startswith("{") and stripped.endswith("}"):
-              try:
-                  parsed = json.loads(stripped)
-              except json.JSONDecodeError:
-                  parsed = None
-              if isinstance(parsed, dict) and ("error" in parsed or "errors" in parsed):
-                  fail("error_only_json_summary")
-          digest = hashlib.sha256(summary.encode("utf-8")).hexdigest()
+          resp_sha = hashlib.sha256(resp.encode("utf-8")).hexdigest()
+          summary_sha = hashlib.sha256(summary.encode("utf-8")).hexdigest()
+          raw_sha = hashlib.sha256(raw_bytes).hexdigest()
+          if summary != resp or summary_sha != resp_sha:
+              fail("action_summary_producer_mismatch")
+          resp_chars = len(resp.strip())
           receipt = {
               "schema_version": "tier0.gemini-ci-review-receipt.v1",
               "status": "verified",
@@ -874,20 +904,24 @@ jobs:
               "job": job,
               "commit_sha": actual_sha,
               "model": model,
-              "started_at_epoch": started_epoch,
-              "verified_at_epoch": now_epoch,
-              "output_sha256": digest,
-              "output_chars": len(stripped),
+              "pre_run_epoch_ns": pre_run_ns,
+              "producer_file": rel.as_posix(),
+              "producer_mtime_ns": st.st_mtime_ns,
+              "producer_raw_sha256": raw_sha,
+              "response_sha256": resp_sha,
+              "summary_sha256": summary_sha,
+              "response_chars": resp_chars,
+              "verified_at_epoch": int(now_ns // 1_000_000_000),
           }
-          if receipt_path:
-              receipt_path.parent.mkdir(parents=True, exist_ok=True)
-              receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          receipt_path.parent.mkdir(parents=True, exist_ok=True)
+          receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
           summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "")
           if summary_file:
               with open(summary_file, "a", encoding="utf-8") as fh:
                   fh.write(
-                      f"- **Verified Output Receipt:** status=verified "
+                      f"- **Verified Output Receipt (metadata-only):** status=verified "
                       f"run={run_id}/{run_attempt} job={job} sha={actual_sha[:12]} "
-                      f"model={model} chars={len(stripped)} sha256={digest[:16]}\n"
+                      f"model={model} chars={resp_chars} "
+                      f"resp_sha256={resp_sha[:16]} raw_sha256={raw_sha[:16]}\n"
                   )
           '
