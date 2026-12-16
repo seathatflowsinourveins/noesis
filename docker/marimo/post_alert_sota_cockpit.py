@@ -1,0 +1,458 @@
+# /// script
+# requires-python = ">=3.11"
+# dependencies = ["marimo[sql]==0.26.0", "duckdb==2.0.1", "polars>=1.32.0", "pydantic>=2.11.0"]
+# ///
+"""Tier-0 SOTA Post-Alert Performance & Whole-Universe Early Meta-Trend Cockpit (Marimo).
+
+Operate-mode read-only workbench backed by ``tier0_sota.tv.post_alert_sota_cockpit`` using
+strictly native upstream Marimo primitives (zero hand-written HTML/JS/CSS, zero Plotly/Altair,
+zero broker connections).
+"""
+
+import marimo  # ty: ignore[import-not-found]  # deptry: ignore
+
+__generated_with = "0.26.0"
+app = marimo.App(
+    width="full",
+    app_title="Tier-0 SOTA Post-Alert & Early Meta-Trend Cockpit",
+)
+
+
+@app.cell
+def _():
+    import os
+    import sys
+    from pathlib import Path
+
+    import marimo as mo  # ty: ignore[import-not-found]  # deptry: ignore
+    import polars as pl
+
+    repo_root = Path(__file__).resolve().parents[2]
+    src_dir = repo_root / "src"
+    if str(src_dir) not in sys.path:
+        sys.path.insert(0, str(src_dir))
+
+    from tier0_sota.tv.post_alert_sota_cockpit import (
+        TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+        TRACK_2_SMALL_CAP_EARLY_EXTREME,
+        build_cockpit_snapshot,
+        filter_early_mover_ranker_df,
+    )
+
+    raw_data_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
+    data_root = Path(raw_data_root) if raw_data_root else None
+    snapshot = build_cockpit_snapshot(data_root=data_root, repo_root=repo_root)
+    return (
+        TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+        TRACK_2_SMALL_CAP_EARLY_EXTREME,
+        filter_early_mover_ranker_df,
+        mo,
+        pl,
+        snapshot,
+    )
+
+
+@app.cell
+def _(
+    TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+    TRACK_2_SMALL_CAP_EARLY_EXTREME,
+    mo,
+    snapshot,
+):
+    _safety = snapshot.safety
+    _t1 = snapshot.track_progress[0]
+    _t2 = snapshot.track_progress[1]
+
+    safety_banner = mo.callout(
+        mo.plain_text(
+            "READ-ONLY PAPER GOVERNANCE COCKPIT | "
+            f"paper_only={_safety.paper_only} | "
+            f"LIVE_EXECUTION_ENABLED={str(_safety.live_execution_enabled).lower()}\n"
+            f"semi_auto_confirmed={str(_safety.semi_auto_confirmed).lower()} | "
+            f"order_eligible={_safety.order_eligible} | "
+            f"MAC_BROKER_PORTS={_safety.mac_broker_ports}\n"
+            f"risk.py={_safety.risk_kernel_sha256[:16]}... (IMMUTABLE VERIFIED) | "
+            f"Data={_safety.data_root_status}"
+        ),
+        kind="warn",
+    )
+
+    _t1_n = snapshot.ranker_df.filter(
+        snapshot.ranker_df["track"] == TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+    ).height
+    _t2_n = snapshot.ranker_df.filter(
+        snapshot.ranker_df["track"] == TRACK_2_SMALL_CAP_EARLY_EXTREME
+    ).height
+    _chase_n = snapshot.ranker_df.filter(
+        snapshot.ranker_df["chase_status"] == "POST_INCENTIVE_CHASE_REJECT"
+    ).height
+
+    _prot_val = (
+        "100% PROTECTED"
+        if (_safety.protection_verified and _safety.all_shares_protected)
+        else ("ALERT: UNPROTECTED" if _safety.protection_verified else "UNVERIFIED (NO DATA)")
+    )
+    _unprot_txt = (
+        str(_safety.unprotected_shares_count)
+        if _safety.protection_verified and _safety.unprotected_shares_count is not None
+        else "UNVERIFIED"
+    )
+    _staged_txt = (
+        f"{_safety.staged_presets_total} (semi_auto_true={_safety.staged_semi_auto_confirmed_true})"
+        if _safety.tv_audit_db_present
+        else "UNAVAILABLE"
+    )
+
+    kpi_grid = mo.vstack(
+        [
+            mo.hstack(
+                [
+                    mo.stat(
+                        value=str(snapshot.ranker_df.height),
+                        label="Universe Candidates",
+                        caption=f"Track 1: {_t1_n} | Track 2: {_t2_n} | Chase Rejects: {_chase_n}",
+                        bordered=True,
+                    ),
+                    mo.stat(
+                        value=_prot_val,
+                        label="Native Stop Coverage",
+                        caption=f"Unprotected: {_unprot_txt} | Staged: {_staged_txt}",
+                        bordered=True,
+                    ),
+                ],
+                widths="equal",
+                gap=0.75,
+            ),
+            mo.hstack(
+                [
+                    mo.stat(
+                        value=f"{_t1.mature_n} / {_t1.mature_target}",
+                        label="Track 1 Mature Gate",
+                        caption=(
+                            f"{_t1.mature_progress_pct}% mature | "
+                            f"NYSE {_t1.nyse_sessions_observed}/{_t1.nyse_sessions_target} | "
+                            f"{_t1.promotion_gate_status}"
+                        ),
+                        bordered=True,
+                    ),
+                    mo.stat(
+                        value=f"{_t2.mature_n} / {_t2.mature_target}",
+                        label="Track 2 Mature Gate",
+                        caption=(
+                            f"{_t2.mature_progress_pct}% mature | "
+                            f"NYSE {_t2.nyse_sessions_observed}/{_t2.nyse_sessions_target} | "
+                            f"{_t2.promotion_gate_status}"
+                        ),
+                        bordered=True,
+                    ),
+                ],
+                widths="equal",
+                gap=0.75,
+            ),
+        ],
+        gap=0.75,
+    )
+
+    track_picker = mo.ui.dropdown(
+        options={
+            "All Tracks": "ALL",
+            "Track 1: Mid/Large": TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+            "Track 2: Small-Cap": TRACK_2_SMALL_CAP_EARLY_EXTREME,
+        },
+        value="All Tracks",
+        label="Track",
+    )
+    hide_chase_switch = mo.ui.switch(
+        value=False,
+        label="Hide Chase Rejects",
+    )
+    symbol_search = mo.ui.text(
+        value="",
+        placeholder="NVDA, MU, MB...",
+        label="Symbol",
+    )
+
+    toolbar = mo.hstack(
+        [track_picker, hide_chase_switch, symbol_search],
+        justify="start",
+        align="end",
+        gap=1.25,
+    )
+
+    _header = [safety_banner, kpi_grid, toolbar]
+    if _safety.degraded_notices:
+        _header.append(
+            mo.callout(
+                mo.plain_text("Read-only source notices:\n" + "\n".join(_safety.degraded_notices)),
+                kind="info",
+            )
+        )
+    mo.output.replace(mo.vstack(_header, gap=0.75))
+    return hide_chase_switch, symbol_search, track_picker
+
+
+@app.cell
+def _(
+    TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+    filter_early_mover_ranker_df,
+    hide_chase_switch,
+    mo,
+    pl,
+    snapshot,
+    symbol_search,
+    track_picker,
+):
+    def _short_track(val: str) -> str:
+        return "T1 Mid/Large" if val == TRACK_1_TECHNICAL_SECTOR_MID_LARGE else "T2 Small-Cap"
+
+    # ── View 1: Early Meta-Trend Universe Ranker ──────────────────────────────
+    _filtered = filter_early_mover_ranker_df(
+        snapshot.ranker_df,
+        track_filter=str(track_picker.value),
+        hide_chase_rejected=bool(hide_chase_switch.value),
+        symbol_query=str(symbol_search.value),
+    )
+    if _filtered.height > 0:
+        _display_ranker = _filtered.select(
+            pl.col("rank"),
+            pl.when(pl.col("track") == TRACK_1_TECHNICAL_SECTOR_MID_LARGE)
+            .then(pl.lit("T1"))
+            .otherwise(pl.lit("T2"))
+            .alias("trk"),
+            pl.col("symbol"),
+            pl.col("side"),
+            pl.col("last_price").round(2).alias("price"),
+            pl.col("daily_chg_pct").round(1).alias("chg_%"),
+            pl.col("rvol").round(1).alias("rvol"),
+            pl.col("ofi_pressure").round(2).alias("ofi"),
+            pl.col("spread_bps").round(1).alias("spr_bp"),
+            pl.when(pl.col("chase_status") == "POST_INCENTIVE_CHASE_REJECT")
+            .then(pl.lit("CHASE_REJECT"))
+            .otherwise(pl.lit("PASS"))
+            .alias("chase"),
+            pl.col("mtf_agreement").alias("mtf_post"),
+            pl.col("session"),
+        )
+        view1_body = mo.vstack(
+            [
+                mo.plain_text(
+                    f"Showing {_filtered.height} of {snapshot.ranker_df.height} ranked symbols "
+                    "(T1 floors: px>=$10, dvol>=$15M, spr<=18bp).\n"
+                    "MTF agreement is strictly post-decision and never delays ignition."
+                ),
+                mo.ui.table(_display_ranker, selection=None, pagination=True, page_size=12),
+            ],
+            gap=0.5,
+        )
+    else:
+        view1_body = mo.callout(
+            mo.plain_text(
+                "No universe movers match the active filters or TIER0_DATA_ROOT is empty.\n"
+                "Clear filters or point TIER0_DATA_ROOT to a read-only manifests folder."
+            ),
+            kind="info",
+        )
+
+    # ── View 2: After-Alert Performance & Compounding Monitor ─────────────────
+    _track_rows = [
+        {
+            "track": _short_track(tp.track),
+            "alerts": tp.total_alerts,
+            "mature_30": f"{tp.mature_n}/{tp.mature_target} ({tp.mature_progress_pct}%)",
+            "nyse_20": f"{tp.nyse_sessions_observed}/{tp.nyse_sessions_target}",
+            "early_ok": tp.true_early_meta_trend,
+            "chase_trap": tp.post_incentive_chase_trap,
+            "false_alm": tp.false_alarm_noise,
+            "pending": tp.pending_outcome,
+            "net_bps": tp.mean_net_bps if tp.mean_net_bps is not None else "N/A",
+            "r_mult": tp.mean_r_multiple if tp.mean_r_multiple is not None else "N/A",
+            "gate": tp.promotion_gate_status,
+        }
+        for tp in snapshot.track_progress
+    ]
+    _track_summary_df = pl.DataFrame(_track_rows)
+
+    _all_insufficient = all(
+        tp.promotion_gate_status == "INSUFFICIENT_SAMPLE" for tp in snapshot.track_progress
+    )
+    _gate_callout = mo.callout(
+        mo.plain_text(
+            "PROMOTION GATE FAIL-CLOSED (INSUFFICIENT_SAMPLE):\n"
+            "Threshold mutation & custom pruning stay locked until >=30 mature real-SIP\n"
+            "outcomes AND >=20 independent NYSE trading sessions accumulate per track."
+            if _all_insufficient
+            else "PROMOTION GATE ELIGIBLE: >=30 mature outcomes and >=20 NYSE sessions met."
+        ),
+        kind="warn" if _all_insufficient else "success",
+    )
+
+    _view2_parts = [
+        _gate_callout,
+        mo.plain_text("Per-Track Post-Alert Outcomes & Promotion-Gate Progress"),
+        mo.ui.table(_track_summary_df, selection=None, pagination=False),
+        mo.plain_text("Optuna Walk-Forward / CPCV PBO Calibration & Falsification Status"),
+        (
+            mo.ui.table(snapshot.optuna_cpcv_df, selection=None, pagination=False)
+            if snapshot.optuna_cpcv_df.height > 0
+            else mo.callout(
+                mo.plain_text(
+                    "No Optuna/CPCV summary found in TIER0_DATA_ROOT\n"
+                    "(expected w28_optuna_e2e_summary.json or sim_prewall_audit.duckdb)."
+                ),
+                kind="info",
+            )
+        ),
+        mo.plain_text("Graded Post-Alert Records (Filtered by Active Track / Symbol)"),
+    ]
+    _rec_df = snapshot.post_alert_records_df
+    if _rec_df.height > 0:
+        if str(track_picker.value) != "ALL":
+            _rec_df = _rec_df.filter(pl.col("track") == str(track_picker.value))
+        _q = str(symbol_search.value).strip().upper()
+        if _q:
+            _rec_df = _rec_df.filter(pl.col("symbol").str.contains(_q, literal=True))
+    if _rec_df.height > 0:
+        _rec_disp = _rec_df.select(
+            pl.col("symbol"),
+            pl.when(pl.col("track") == TRACK_1_TECHNICAL_SECTOR_MID_LARGE)
+            .then(pl.lit("T1"))
+            .otherwise(pl.lit("T2"))
+            .alias("trk"),
+            pl.col("side"),
+            pl.col("classification"),
+            pl.col("entry_price").alias("entry"),
+            pl.col("net_bps").round(1),
+            pl.col("r_multiple").round(2).alias("r_mult"),
+            pl.col("lossless_tier").alias("tier"),
+        )
+        _view2_parts.append(mo.ui.table(_rec_disp, selection=None, pagination=True, page_size=10))
+    else:
+        _view2_parts.append(
+            mo.callout(
+                mo.plain_text("No graded post-alert records match current filters."),
+                kind="info",
+            )
+        )
+    view2_body = mo.vstack(_view2_parts, gap=0.6)
+
+    # ── View 3: Tiered Lossless Symbol Auto-Handle & Safety Telemetry ─────────
+    _safety = snapshot.safety
+    _safety_rows = pl.DataFrame(
+        [
+            {"invariant": "paper_only", "value": str(_safety.paper_only), "authority": "Immutable"},
+            {
+                "invariant": "live_execution_enabled",
+                "value": str(_safety.live_execution_enabled),
+                "authority": "Fail-closed default",
+            },
+            {
+                "invariant": "semi_auto_confirmed",
+                "value": str(_safety.semi_auto_confirmed),
+                "authority": "Staging lock",
+            },
+            {
+                "invariant": "order_eligible",
+                "value": str(_safety.order_eligible),
+                "authority": "Advisory boundary",
+            },
+            {
+                "invariant": "mac_broker_ports",
+                "value": str(_safety.mac_broker_ports),
+                "authority": "Workstation charter",
+            },
+            {
+                "invariant": "risk.py SHA-256",
+                "value": _safety.risk_kernel_sha256[:24] + "...",
+                "authority": "tier0_sota.risk (verified)",
+            },
+            {
+                "invariant": "unprotected_shares",
+                "value": (
+                    str(_safety.unprotected_shares_count)
+                    if _safety.protection_verified
+                    else "UNVERIFIED (NO DATA)"
+                ),
+                "authority": "100% native-stop coverage",
+            },
+            {
+                "invariant": "staged_presets (semi_auto)",
+                "value": (
+                    f"{_safety.staged_presets_total} ({_safety.staged_semi_auto_confirmed_true})"
+                    if _safety.tv_audit_db_present
+                    else "UNAVAILABLE (DB absent)"
+                ),
+                "authority": "tv_half_auto_audit.duckdb",
+            },
+        ]
+    )
+    _tier_df = snapshot.lossless_tier_df
+    if _tier_df.height > 0 and str(track_picker.value) != "ALL":
+        _tier_df = _tier_df.filter(pl.col("track") == str(track_picker.value))
+    if _tier_df.height > 0:
+        _tier_disp = _tier_df.select(
+            pl.col("symbol"),
+            pl.when(pl.col("track") == TRACK_1_TECHNICAL_SECTOR_MID_LARGE)
+            .then(pl.lit("T1"))
+            .otherwise(pl.lit("T2"))
+            .alias("trk"),
+            pl.col("side"),
+            pl.col("session"),
+            pl.col("entry_r612").alias("entry"),
+            pl.col("capped_stop_r612").alias("stop"),
+            pl.col("collared_limit_r612").alias("limit"),
+            pl.col("stop_dist_pct").alias("dist"),
+            pl.col("order_mode").alias("mode"),
+        )
+        _tier_widget = mo.ui.table(_tier_disp, selection=None, pagination=True, page_size=10)
+    else:
+        _tier_widget = mo.callout(
+            mo.plain_text(
+                "No active symbols available for Rule-612 preview.\n"
+                "Load a movers or paper-farm manifest under TIER0_DATA_ROOT."
+            ),
+            kind="info",
+        )
+    view3_body = mo.vstack(
+        [
+            mo.plain_text(
+                "Per-Symbol Read-Only Rule-612 Stop & Collar Preview\n"
+                "(100% delegated to immutable src/tier0_sota/risk.py & tier0_sota.engine)."
+            ),
+            _tier_widget,
+            mo.plain_text("Immutable Safety Locks & Native-Stop Protection Audit"),
+            mo.ui.table(_safety_rows, selection=None, pagination=False),
+        ],
+        gap=0.6,
+    )
+
+    # ── View 4: Pure-Upstream TV Indicator Catalog & ta/14 Upgrade Blueprint ──
+    view4_body = mo.vstack(
+        [
+            mo.plain_text(
+                "Active Pure-Upstream TradingView Pine v6 Companion (111 LOC, 13/16 slots)\n"
+                "+ Official TradingView Built-In Layout Catalog (Zero Self-Invention)"
+            ),
+            mo.ui.table(snapshot.tv_upstream_catalog_df, selection=None, pagination=False),
+            mo.plain_text(
+                "Gated TradingView/ta/14 (+10 Exports) & RelativeValue/3 Upgrade Blueprint\n"
+                "(Separated from Active upstream-map.toml Pins per ADR-0055)"
+            ),
+            mo.ui.table(snapshot.ta14_upgrade_diff_df, selection=None, pagination=False),
+        ],
+        gap=0.6,
+    )
+
+    tabs = mo.ui.tabs(
+        {
+            "Universe Ranker": view1_body,
+            "After-Alert & Gate": view2_body,
+            "Rule-612 & Safety": view3_body,
+            "TV Upstream / ta14": view4_body,
+        }
+    )
+    mo.output.replace(tabs)
+    return
+
+
+if __name__ == "__main__":
+    app.run()
