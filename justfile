@@ -2509,6 +2509,8 @@ review-codex-diff base="origin/main": (_review-guard base)
     [[ -z "$status" ]] || { echo "Codex diff review requires a clean worktree, including untracked files" >&2; exit 2; }
     exec env -u ANTHROPIC_API_KEY codex exec -m gpt-6.3-astra --sandbox read-only --strict-config \
       --ignore-user-config --disable apps --disable plugins --disable skill_mcp_dependency_install \
+      -c mcp_servers.edgartools.enabled=false -c mcp_servers.xerj.enabled=false \
+      -c mcp_servers.nautilus-engine.enabled=false -c mcp_servers.codebase-memory.enabled=false \
       review --base "$1"
 
 # Enter /eval-builder in the interactive Claude Code session.

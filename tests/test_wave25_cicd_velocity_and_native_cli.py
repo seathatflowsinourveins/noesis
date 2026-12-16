@@ -408,6 +408,13 @@ def test_native_review_argv_stdin_and_refusals(repo: Path, recipe: str, model: s
         assert {"--strict-config", "--ignore-user-config"} <= set(argv)
         disabled = {argv[i + 1] for i, a in enumerate(argv) if a == "--disable"}
         assert {"apps", "plugins", "skill_mcp_dependency_install"} <= disabled
+        cfg_overrides = {argv[i + 1] for i, a in enumerate(argv) if a == "-c"}
+        assert {
+            "mcp_servers.edgartools.enabled=false",
+            "mcp_servers.xerj.enabled=false",
+            "mcp_servers.nautilus-engine.enabled=false",
+            "mcp_servers.codebase-memory.enabled=false",
+        } <= cfg_overrides
     capture.unlink()
     if not model:
         dirty = repo / "untracked.txt"
