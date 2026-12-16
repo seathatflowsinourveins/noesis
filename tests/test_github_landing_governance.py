@@ -4835,10 +4835,22 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
             "$HOME/noesis/.venv/bin/pytest -p no:xdist -p no:cacheprovider "
             "--basetemp=$HOME/.cache/pytest-tmp/b36-delta3 -q --tb=short "
-            "--junitxml=$PRIVATE_TMP/delta.xml tests/test_item1184_scan_generation.py"
+            "--junitxml=$PRIVATE_TMP/delta.xml tests/test_item1184_scan_generation.py && "
+            "env -u INSPECT_LOG_DIR TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 "
+            "OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
+            "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 nice -n 19 "
+            "$HOME/noesis/.venv/bin/pytest -p no:xdist -p no:cacheprovider "
+            "--basetemp=$HOME/.cache/pytest-tmp/b36r1-delta -q --tb=short "
+            "--junitxml=$PRIVATE_TMP/round1/delta.xml "
+            "tests/test_item1184_scan_generation.py::test_reverse_leg_merit "
+            "tests/test_item1184_scan_generation.py::test_ibkr_reverse_ledger "
+            "tests/test_item1184_scan_generation.py::test_restore_legacy_add "
+            "tests/test_item1184_scan_generation.py::test_restore_existing_generation "
+            "tests/test_item1184_scan_generation.py::test_stale_before_broker "
+            "tests/test_item1184_scan_generation.py::test_reverse_crosses_boundary"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-16T05:36:29.682561Z",
+        "measured_at": "2026-12-16T06:46:56.881385Z",
         "base_pair_count": 9954,
         "base_pairs_sha256": "2c2cdcded1b06f17ce4368929daf108660af3d27a1d158bcf008d8d98865c745",
         "unchanged_pair_count": 9954,
@@ -4847,8 +4859,19 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_adopted_long_add[False-True]",
             "tests/test_item1184_scan_generation.py::test_adopted_long_add[True-False]",
             "tests/test_item1184_scan_generation.py::test_adopted_long_add[True-True]",
+            "tests/test_item1184_scan_generation.py::test_ibkr_reverse_ledger[False]",
+            "tests/test_item1184_scan_generation.py::test_ibkr_reverse_ledger[True]",
             "tests/test_item1184_scan_generation.py::test_ledger_rebuild_preserves_current_derived_signal",
             "tests/test_item1184_scan_generation.py::test_rebuild_and_expiry_between_refreshes",
+            "tests/test_item1184_scan_generation.py::test_restore_existing_generation[30]",
+            "tests/test_item1184_scan_generation.py::test_restore_existing_generation[None]",
+            "tests/test_item1184_scan_generation.py::test_restore_legacy_add[False]",
+            "tests/test_item1184_scan_generation.py::test_restore_legacy_add[True]",
+            "tests/test_item1184_scan_generation.py::test_reverse_crosses_boundary",
+            "tests/test_item1184_scan_generation.py::test_reverse_leg_merit[False-False]",
+            "tests/test_item1184_scan_generation.py::test_reverse_leg_merit[False-True]",
+            "tests/test_item1184_scan_generation.py::test_reverse_leg_merit[True-False]",
+            "tests/test_item1184_scan_generation.py::test_reverse_leg_merit[True-True]",
             "tests/test_item1184_scan_generation.py::test_reverse_scan[False-3600-True]",
             "tests/test_item1184_scan_generation.py::test_reverse_scan[False-45-True]",
             "tests/test_item1184_scan_generation.py::test_reverse_scan[False-None-False]",
@@ -4860,6 +4883,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1184_scan_generation.py::test_reverse_scan[True-90-True]",
             "tests/test_item1184_scan_generation.py::test_reverse_scan[True-None-False]",
             "tests/test_item1184_scan_generation.py::test_reverse_scan[True-bad-True]",
+            "tests/test_item1184_scan_generation.py::test_stale_before_broker",
             "tests/test_item1184_scan_generation.py::test_supervisor_generation[gone]",
             "tests/test_item1184_scan_generation.py::test_supervisor_generation[present]",
             "tests/test_item1184_scan_generation.py::test_supervisor_generation[sparse]",
@@ -4867,12 +4891,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "3c79096b0827fd8baf08968fe7bb582bdf76c5f7d6569deb1c7036d8d2da05f5",
-        "delta_pairs_sha256": "4a3e411d357eb7d48af3cc35f97a1ac88a9356537d6326c305394e53a6346fd2",
+        "junit_xml_sha256": "f8298f623282f7e45f193e78000225cf83761dd19ea92c74bbc42c90a46aaddf",
+        "delta_pairs_sha256": "a1089f1e6f210749d0bc499ec0b7836f2b721fc082321a55a4ba03dc775e2d0f",
     },
-    "pair_count": 9975,
-    "pairs_sha256": "20cd72e3b0f82e9ea02817166752c48913c0afe1d82a2cbf4afacb7bad3e2071",
-    "provenance_sha256": "6b7637a6b1f7f4adf46e7c077831b14a6f465dc89f2c15bd6acf6805c75b7644",
+    "pair_count": 9987,
+    "pairs_sha256": "27202da6ba17f196515034873a9ff5bfa0e93ced3d218a86efacd531f8b6a561",
+    "provenance_sha256": "3d27da6c13493fb73597aef17d1fda79a4f98522f6cbc5b16fc0c900b606c930",
 }
 
 

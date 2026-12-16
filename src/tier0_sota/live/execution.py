@@ -3331,6 +3331,9 @@ class Guard:
     stress_vix_level: Decimal | None = None
     crash_detected: bool = False
     pyramid_scan_generation: str | None = None
+    # Read-only annotations for pre-generation adds, scoped to one restored lifecycle.
+    legacy_pyramid_orders: tuple[str, ...] = ()
+    row_gone_pyramid_orders: tuple[str, ...] = ()
     conviction_score: Decimal | None = None
     realized_vol_annual: Decimal | None = None
     target_vol_annual: Decimal = Decimal("0.45")
@@ -5002,6 +5005,11 @@ class Guard:
             **(
                 {"reverse_scan_decision": self.reverse_scan_decision}
                 if self.reverse_scan_decision
+                else {}
+            ),
+            **(
+                {"pyramid_add_tags": {oid: ["row gone"] for oid in self.row_gone_pyramid_orders}}
+                if self.row_gone_pyramid_orders
                 else {}
             ),
             "reentry_eligible_after_utc": self.reentry_eligible_after_utc,
@@ -14058,6 +14066,12 @@ def _sync_guard_pyramid_metadata(
         guard.crash_detected = bool(crash_detected)
     if stress_vix_level is not None and stress_vix_level.is_finite() and stress_vix_level >= 0:
         guard.stress_vix_level = stress_vix_level
+    # A startup or stale-file rebuild can precede the first actual scan. Only
+    # that first publication establishes whether a restored add's row was gone.
+    if guard.legacy_pyramid_orders and scan_generation is not None:
+        if not isinstance(row_meta, Mapping):
+            guard.row_gone_pyramid_orders = guard.legacy_pyramid_orders
+        guard.legacy_pyramid_orders = ()
     if not isinstance(row_meta, Mapping):
         _clear_guard_pyramid_metadata(guard)
         return
@@ -16889,7 +16903,8 @@ def execute_house_money_pyramid_tranche(
                 session,
                 add_st,
                 0.0,
-            )
+            ),
+            pyramid_scan_generation=guard.pyramid_scan_generation,
         )
     return {
         "ok": True,
@@ -17433,6 +17448,8 @@ def _merge_guard_runtime_state(
         or prev.side != guard.side
     ):
         return guard
+    guard.legacy_pyramid_orders = prev.legacy_pyramid_orders
+    guard.row_gone_pyramid_orders = prev.row_gone_pyramid_orders
     if guard.pending_entry_qty is not None:
         guard.archetype = prev.archetype
         guard.lossless_trailing_profile = prev.lossless_trailing_profile
@@ -18350,6 +18367,36 @@ def _fetch_submitted_guard(guards: dict[str, Guard], symbol: str, now: datetime)
     _finish_entry_handoff(guard)
 
 
+def _legacy_pyramid_orders(
+    db: duckdb.DuckDBPyConnection, account: str
+) -> dict[str, tuple[str, ...]]:
+    """Bind only pre-generation wire orders to currently open entry lifecycles."""
+    columns = {
+        row[0]
+        for row in db.execute(
+            "SELECT column_name FROM information_schema.columns "
+            "WHERE table_name='paper_wire_orders'"
+        ).fetchall()
+    }
+    if not {"ts_utc", "account", "broker_order_id", "symbol", "side", "order_type"} <= columns:
+        return {}
+    legacy = (
+        " AND w.pyramid_scan_generation IS NULL" if "pyramid_scan_generation" in columns else ""
+    )
+    return {
+        cid: tuple(ids)
+        for cid, ids in db.execute(
+            "SELECT e.client_order_id, list(w.broker_order_id ORDER BY w.broker_order_id) "
+            "FROM paper_entry_decisions e JOIN paper_wire_orders w "
+            "ON w.symbol=e.symbol AND w.side=e.side "
+            "AND try_cast(w.ts_utc AS TIMESTAMPTZ) >= e.decided_at "
+            "WHERE e.closed_at IS NULL AND w.account=? AND w.order_type='PYRAMID_IOC_LIMIT' "
+            "AND w.broker_order_id IS NOT NULL" + legacy + " GROUP BY e.client_order_id",
+            [account],
+        ).fetchall()
+    }
+
+
 def restore_guards(
     farm: PaperFarmCoordinator,
     positions: dict[str, dict[str, Any]],
@@ -18361,6 +18408,7 @@ def restore_guards(
 ) -> dict[str, Guard]:
     guards: dict[str, Guard] = {}
     prev_map = existing_guards or {}
+    legacy_orders: dict[tuple[str, str], tuple[str, ...]] = {}
     for acct, lane in farm.lanes.items():
         for oid, sup in load_armed_supervised_stops_duckdb(lane.duckdb_path).items():
             lane.supervised_stops.setdefault(oid, sup)
@@ -18379,6 +18427,13 @@ def restore_guards(
                 "FROM paper_entry_decisions WHERE closed_at IS NULL "
                 "ORDER BY decided_at,client_order_id"
             ).fetchall()
+            new_ids = {row[0] for row in rows} - {
+                prev.client_id for prev in prev_map.values() if prev.lane.account == acct
+            }
+            if new_ids:
+                for source_id, ids in _legacy_pyramid_orders(db, acct).items():
+                    if source_id in new_ids:
+                        legacy_orders[acct, source_id] = ids
         lane_open_orders: list[Any] | None = None
         for (
             cid,
@@ -18857,6 +18912,9 @@ def restore_guards(
                     current_price=held_parsed[4],
                 )
             guards[sym] = guard
+    for guard in guards.values():
+        if ids := legacy_orders.get((guard.lane.account, guard.client_id)):
+            guard.legacy_pyramid_orders = ids
     return guards
 
 
@@ -18893,6 +18951,7 @@ class PendingReverseCandidate:
     lossless_trailing_profile: str = "4_TIER_LOSSLESS_PROGRESSIVE"
     auto_leverage_decision: conviction.MaxAutoLeverageDecision | None = None
     journal_account: str | None = None  # Immutable source ledger, even after route changes.
+    source_account: str | None = None  # Also identify non-journaled paper exits after rerouting.
     reverse_scan_decision: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -19410,6 +19469,7 @@ def reconcile_closed_guards_for_reverse_and_reentry(
             paper_only=not is_live_lane,
             live_execution_enabled=prev_guard.lane.live_execution_enabled is True,
             journal_account=prev_guard.lane.account if reconcile_rev_meta is not None else None,
+            source_account=prev_guard.lane.account,
             flatten_first=True,
             entry_authority=(
                 "OPERATOR_CONFIRMED"
@@ -19653,6 +19713,32 @@ def admit_pending_reverse_on_tick(
                 )
                 return False, early_reason
 
+    # Read once per venue. Live must prove freshness before spending broker read slots.
+    scan_path = manifest_dir / "live_whole_market_movers_manifest.json"
+    scan_doc = (_read_json_mapping(scan_path) or {}) if is_live_farm else {}
+    # Keep observations separate from reconcile_reverse_decision. Its presence
+    # selects the durable flatten-first journal for a subsequent reverse.
+    scan_decision: dict[str, Any] = {}
+
+    def reverse_scan_held() -> bool:
+        # Production leaves now_utc unset. Sample the clock again after broker reads and scoring.
+        generation = scan_doc.get("generated_at_utc")
+        age = _scan_age_seconds(generation, now_utc or datetime.now(UTC))
+        stale = age is None or not 0 <= age < PAPER_SCANNER_BAR_FRESHNESS_SECS
+        scan_decision.update(
+            generated_at_utc=generation if isinstance(generation, str) else None,
+            scan_age_seconds=age,
+            tags=["scan age"] if stale else [],
+        )
+        if not (is_live_farm and stale):
+            return False
+        scan_decision["reason"] = "REVERSE_SCAN_STALE"
+        pending_reverses[sym] = replace(pending_rev, reverse_scan_decision=scan_decision)
+        return True
+
+    if is_live_farm and reverse_scan_held():
+        return False, "REVERSE_SCAN_STALE"
+
     # Re-verify live broker inventory immediately before admission. The refresh takes its read
     # slots on every lane or is not made (Item 835); without it nothing is admitted.
     if not take_admission_refresh_slots(farm, now.timestamp(), f"the reverse into {sym}"):
@@ -19871,27 +19957,14 @@ def admit_pending_reverse_on_tick(
         is_conf_scaled_live_rev=is_conf_scaled_live_rev,
     )
 
-    # Price, size and grade the same scanner publication whose age we record.
-    scan_doc = _read_json_mapping(manifest_dir / "live_whole_market_movers_manifest.json") or {}
-    generation = scan_doc.get("generated_at_utc")
-    # Keep observations separate from reconcile_reverse_decision. Its presence
-    # selects the durable flatten-first journal for a subsequent reverse.
-    scan_decision: dict[str, Any] = {
-        "generated_at_utc": generation if isinstance(generation, str) else None,
-    }
-
-    def reverse_scan_held() -> bool:
-        age = _scan_age_seconds(generation, now_utc or datetime.now(UTC))
-        stale = age is None or not 0 <= age < PAPER_SCANNER_BAR_FRESHNESS_SECS
-        scan_decision.update(scan_age_seconds=age, tags=["scan age"] if stale else [])
-        if not (is_live_farm and stale):
-            return False
-        scan_decision["reason"] = "REVERSE_SCAN_STALE"
-        pending_reverses[sym] = replace(pending_rev, reverse_scan_decision=scan_decision)
-        return True
-
-    if reverse_scan_held():
-        return False, "REVERSE_SCAN_STALE"
+    if not is_live_farm:
+        scan_doc = _read_json_mapping(scan_path) or {}
+        scan_decision.update(
+            source_account=pending_rev.source_account
+            or pending_rev.journal_account
+            or pending_rev.preferred_account,
+            source_client_id=pending_rev.source_client_id,
+        )
 
     annual_borrow_rate: Decimal | None = None
     prior_close: Decimal | None = None
@@ -19963,6 +20036,7 @@ def admit_pending_reverse_on_tick(
                     f"{pending_rev.source_client_id}:{eff_sym}:{eff_side}:{pending_rev.armed_at_utc}".encode()
                 ).hexdigest()[:24]
             )
+            reverse_scan_held()  # Record age on paper, never hold.
             ibkr_res = farm.ibkr.submit_guarded_entry(
                 symbol=eff_sym,
                 side=eff_side,
@@ -19975,9 +20049,25 @@ def admit_pending_reverse_on_tick(
                 now_utc=now,
                 ssr_active=rev_ssr_active and eff_side == "SHORT",
                 best_bid=bid,
+                reverse_scan_decision=scan_decision,
             )
             if ibkr_res.get("admitted") is not True:
                 return False, str(ibkr_res.get("reason") or "IBKR_NATIVE_SUBMIT_REFUSED")
+            # Tier-3 reads Alpaca ledgers only. Preserve the IBKR observation on the
+            # closed source as well, without replacing its own opening decision.
+            # A repeated client ID returns the decision recorded on the original send.
+            scan_decision = ibkr_res.get("reverse_scan_decision") or scan_decision
+            source_lane = farm.lanes[scan_decision["source_account"]]
+            with open_bounded_duckdb(source_lane.duckdb_path) as db:
+                db.execute(
+                    "UPDATE paper_entry_decisions SET reconcile_reverse_state="
+                    "json_merge_patch(coalesce(reconcile_reverse_state, '{}'), ?) "
+                    "WHERE client_order_id=? AND closed_at IS NOT NULL",
+                    [
+                        json.dumps({"reverse_exit_scan_decision": scan_decision}),
+                        pending_rev.source_client_id,
+                    ],
+                )
             if pending_rev.journal_account is not None:
                 _write_reverse_queue(
                     farm.lanes[pending_rev.journal_account], pending_rev, clear=True
@@ -20148,9 +20238,10 @@ def admit_pending_reverse_on_tick(
             )
             if coverage_hold:
                 return False, coverage_hold
-        # Scoring and the coverage read can cross the freshness boundary.
-        if reverse_scan_held():
-            return False, "REVERSE_SCAN_STALE"
+    # Scoring and the coverage read can cross the freshness boundary.
+    # Stamp both venues at admission, holding only live.
+    if reverse_scan_held():
+        return False, "REVERSE_SCAN_STALE"
 
     attempts_before = lane.broker_mutation_attempts
     try:
@@ -20255,7 +20346,7 @@ def admit_pending_reverse_on_tick(
     if is_live_farm and rev_row is not None:
         _sync_guard_pyramid_metadata(
             guards[eff_sym],
-            scan_generation=generation,
+            scan_generation=scan_decision["generated_at_utc"],
             macro_regime=rev_macro_regime,
             row_meta=(
                 rev_meta

@@ -1272,6 +1272,8 @@ def test_reverse_restart_after_exit_and_during_inflight_order(
     assert reverse.parent.id == orders[0].id and reverse.side == "SHORT"
     assert reverse.reconcile_reverse_decision == guard.reconcile_reverse_decision
     assert reverse.reverse_scan_decision == {
+        "source_account": guard.lane.account,
+        "source_client_id": guard.client_id,
         "generated_at_utc": None,
         "scan_age_seconds": None,
         "tags": ["scan age"],

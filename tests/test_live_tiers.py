@@ -17519,6 +17519,9 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
         }
     )
 
+    (manifest_dir / _SCAN_MANIFEST).write_text(
+        json.dumps({"generated_at_utc": sim.now.isoformat()})
+    )
     # 2. HTB reroute (TQQQ SHORT -> SQQQ LONG) preserves OWNER_CONFIDENCE_SCALED_LIVE_ prefix.
     pending_htb: dict[str, execution.PendingReverseCandidate] = {
         "TQQQ": execution.PendingReverseCandidate(
