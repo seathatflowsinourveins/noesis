@@ -4830,9 +4830,8 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            "python -m pytest -p no:xdist -q --junitxml=.github/test-durations-delta.xml "
-            "tests/test_item1143_publication.py "
-            "tests/test_wave24_net_pf_mlflow_mapie_aci.py"
+            "python -m pytest -p no:xdist -q --junitxml=.github/test-durations-delta.xml tests/t"
+            "est_item1143_publication.py tests/test_wave24_net_pf_mlflow_mapie_aci.py"
         ),
         "conclusion": "success",
         "measured_at": "2026-12-15T23:24:12.560963+00:00",
@@ -4853,7 +4852,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1143_publication.py::test_observed_zero_then_expiry",
             "tests/test_item1143_publication.py::test_post_visibility_publication[1]",
             "tests/test_item1143_publication.py::test_post_visibility_publication[2]",
-            ("tests/test_item1143_publication.py::test_replay_count_clock_and_schema_fail_closed"),
+            "tests/test_item1143_publication.py::test_replay_count_clock_and_schema_fail_closed",
             (
                 "tests/test_item1143_publication.py::"
                 "test_signed_change_at_display_limit[1040.01-1040.01-AAAA-False]"
@@ -4879,6 +4878,181 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "test_signed_change_at_display_limit[959.96-959.99-ZZZZ-True]"
             ),
             "tests/test_item1143_publication.py::test_unavailable_and_cli_preservation",
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_adoption_never_claims_current_mover_lineage"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_confirmed_paper_preset_requires_manifest_corroboration_and_never_borrows_r"
+                "efreshed_scan[forged_hypothesis-original-expected_row2]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_confirmed_paper_preset_requires_manifest_corroboration_and_never_borrows_r"
+                "efreshed_scan[refreshed_scan-original-expected_row1]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_confirmed_paper_preset_requires_manifest_corroboration_and_never_borrows_r"
+                "efreshed_scan[same_scan-original-expected_row0]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_confirmed_paper_preset_requires_manifest_corroboration_and_never_borrows_r"
+                "efreshed_scan[scanless-None-expected_row3]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_dossier_requires_its_own_matching_scan[  -dossier]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_dossier_requires_its_own_matching_scan[  -dossier_binding]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_dossier_requires_its_own_matching_scan[None-dossier]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_dossier_requires_its_own_matching_scan[None-dossier_binding]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_dossier_requires_its_own_matching_scan[original-dossier]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_dossier_requires_its_own_matching_scan[original-dossier_binding]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_dossier_requires_its_own_matching_scan[other-dossier]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_dossier_requires_its_own_matching_scan[other-dossier_binding]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_every_paper_disarm_holds_advice_and_blocks_staging"
+                "[evidence0-HOLD_SPARSE_EVIDENCE]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_every_paper_disarm_holds_advice_and_blocks_staging"
+                "[evidence1-MTF_CONFLUENCE_WEAK]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_every_paper_disarm_holds_advice_and_blocks_staging"
+                "[evidence2-LOW_VOLUME_CONVICTION]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_every_paper_disarm_holds_advice_and_blocks_staging"
+                "[evidence3-DILUTION_RISK]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_lazy_tv_scoring_cannot_disarm_admitted_boundary"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_legacy_and_unbound_decisions_stay_unqualified"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_pending_reverse_never_borrows_refreshed_manifest_lineage"
+                "[None-expected_row0]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_pending_reverse_never_borrows_refreshed_manifest_lineage"
+                "[reconcile_meta1-expected_row1]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_production_decision_binds_only_the_supplied_hypothesis"
+            ),
+            "tests/test_wave24_lineage_clock_tv_parity.py::test_risk_kernel_unchanged",
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_runner_exemption_and_explicit_disarms_survive_tv_resolution"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_scanless_candidate_cannot_acquire_lineage_from_another_document"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_scanner_lineage_respects_row_identity_and_missing_binding"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_stage_based_runner_exemption_survives_ticket_to_card[120-False]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_stage_based_runner_exemption_survives_ticket_to_card[121-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_stage_based_runner_exemption_survives_ticket_to_card[30-False]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_structural_spread_admission_matches_tickets_and_cards[False-25-False]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_structural_spread_admission_matches_tickets_and_cards[False-26-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_structural_spread_admission_matches_tickets_and_cards[False-30-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_structural_spread_admission_matches_tickets_and_cards[False-35-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_structural_spread_admission_matches_tickets_and_cards[True-25-False]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_structural_spread_admission_matches_tickets_and_cards[True-26-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_structural_spread_admission_matches_tickets_and_cards[True-30-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_structural_spread_admission_matches_tickets_and_cards[True-35-True]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_supervisor_keeps_candidate_binding_on_submit"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_tv_spread_comparison_respects_decimal_float_trap"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_unrelated_or_malformed_binding_never_supplies_merit"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_upstream_hold_cannot_be_rearmed_by_tv_routing[held0]"
+            ),
+            (
+                "tests/test_wave24_lineage_clock_tv_parity.py::"
+                "test_upstream_hold_cannot_be_rearmed_by_tv_routing[held1]"
+            ),
             (
                 "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
                 "test_account_costs_without_notionals_and_invalid_attribution"
@@ -4927,10 +5101,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
                 "test_mlflow_permits_local_tracking[https://localhost/mlflow]"
             ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_deleted_experiment"
-            ),
+            "tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_mlflow_refuses_deleted_experiment",
             (
                 "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
                 "test_mlflow_refuses_remote_artifact_store_on_local_tracker"
@@ -4941,8 +5112,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ),
             (
                 "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_remote_tracking_before_staging"
-                "[\\\\\\\\example.invalid\\\\mlruns]"
+                "test_mlflow_refuses_remote_tracking_before_staging[\\\\\\\\example.invalid\\\\mlruns]"
             ),
             (
                 "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
@@ -4977,7 +5147,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
                 "test_mlflow_refuses_remote_tracking_before_staging[s3://bucket/mlruns]"
             ),
-            ("tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_mlflow_undefined_pf_remains_null"),
+            "tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_mlflow_undefined_pf_remains_null",
             (
                 "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
                 "test_net_pf_etb_regulatory_fees_and_origin_reconciliation"
@@ -5019,15 +5189,9 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
                 "test_shadow_rejects_future_labels_and_sector_data"
             ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_shadow_rejects_invalid_size[-0.01]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_shadow_rejects_invalid_size[1.01]"
-            ),
-            ("tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_shadow_rejects_invalid_size[NaN]"),
+            "tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_shadow_rejects_invalid_size[-0.01]",
+            "tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_shadow_rejects_invalid_size[1.01]",
+            "tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_shadow_rejects_invalid_size[NaN]",
             (
                 "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
                 "test_signed_charge_reversals_and_in_kind_cfee[amount]"
@@ -5039,12 +5203,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         ],
         "removed_node_ids": [],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "c868ace9aaeeb0efccfd5a6161501438af3dee8462956154e38ff9083b459833",
-        "delta_pairs_sha256": "abd92c9e8dff9336742dbc365e8b5e4f97cb1e3db47391a80745d6e768c5828c",
+        "junit_xml_sha256": "9de43300c4d04bbc20bd487e8b4e055226d5e2f98bf72855555a0797ecb6a867",
+        "delta_pairs_sha256": "66d534c686157a44033041777fa07b716a2c227949f9ab3474ca332db0c325e3",
     },
-    "pair_count": 9859,
-    "pairs_sha256": "2afc82678049a53c2ebf4a97fd971f6a25692933355d3d5c8dc8e230edf7712d",
-    "provenance_sha256": "1bfccd2344a5ca5e08c56cff3311d4709278caf3d20879aafe51cf2b805f66d4",
+    "pair_count": 9901,
+    "pairs_sha256": "b7dfcec2e4753ab5b56a61bf869c75112df67020b17c76b072747b9aa8be88ea",
+    "provenance_sha256": "ef306a3d357067ad006dae663997c37efdf799d8b34fd08c13bfdf6a62aedce8",
 }
 
 

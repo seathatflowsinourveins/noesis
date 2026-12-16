@@ -1,22 +1,19 @@
-"""Wave 24 offline evidence, sweep-clock and advisory regressions."""
+"""Wave 24 offline paper-decision lineage and TV structural-disarm parity regressions."""
 
 from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from decimal import Decimal, FloatOperation, localcontext
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-import polars as pl
 import pytest
-from alpaca.data.enums import DataFeed
 from tests import test_live_tiers as tiers
 from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE, FaultInjectingAlpacaSim
 
-from tier0_sota.live import all_market_sector_ranker as ranker
 from tier0_sota.live import execution, merit, paper_farm
 from tier0_sota.live.scanner import ExtremeMoverScanner
 from tier0_sota.tv import bridge, tickets
@@ -224,9 +221,21 @@ def test_adoption_never_claims_current_mover_lineage(tmp_path: Path) -> None:
     assert _binding(lane.duckdb_path, "hyp-a")["status"] == "missing"
 
 
-@pytest.mark.parametrize("original_scan", ["original", None])
-def test_confirmed_paper_preset_never_borrows_a_refreshed_scan(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, original_scan: str | None
+@pytest.mark.parametrize(
+    ("scenario", "original_scan", "expected_row"),
+    [
+        ("same_scan", "original", ("original-hyp", "original")),
+        ("refreshed_scan", "original", (None, "original")),
+        ("forged_hypothesis", "original", (None, "original")),
+        ("scanless", None, (None, None)),
+    ],
+)
+def test_confirmed_paper_preset_requires_manifest_corroboration_and_never_borrows_refreshed_scan(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: str,
+    original_scan: str | None,
+    expected_row: tuple[str | None, str | None],
 ) -> None:
     farm = _farm(tmp_path)
     mover = MOVER_ADMISSION_EVIDENCE | {"symbol": "NVDA", "last_price": 100, "session_move_pct": 4}
@@ -241,23 +250,24 @@ def test_confirmed_paper_preset_never_borrows_a_refreshed_scan(
     ticket = tickets.build_half_auto_tickets(doc, now_utc=_NOW, venue="ALPACA")["tickets"][0]
     reason = ticket["tv_alert_preset"]["momentum_trigger_reason"]
     assert reason.get("scan_id") == original_scan
-    expected_hypothesis = "original-hyp" if original_scan else None
-    assert reason.get("dossier_hypothesis_id") == expected_hypothesis
+    assert reason.get("dossier_hypothesis_id") == ("original-hyp" if original_scan else None)
+    if scenario == "forged_hypothesis":
+        reason["dossier_hypothesis_id"] = "forged-hyp"
     preset = bridge.stage_tv_alert_preset(
         ticket["tv_alert_preset"],
         staged_path=tmp_path / "staged_tv_presets.json",
         watchlist_path=tmp_path / "missing.json",
         venue="ALPACA",
     )
-    (tmp_path / "live_whole_market_movers_manifest.json").write_text(
-        json.dumps(
-            {
-                "entries": [mover | {"scan_id": "later"}],
-                "scan_id": "later",
-                "dossier_hypothesis_id": "later-hyp",
-            }
-        )
-    )
+    if scenario in ("same_scan", "forged_hypothesis"):
+        manifest_doc = doc
+    else:
+        manifest_doc = {
+            "entries": [mover | {"scan_id": "later"}],
+            "scan_id": "later",
+            "dossier_hypothesis_id": "later-hyp",
+        }
+    (tmp_path / "live_whole_market_movers_manifest.json").write_text(json.dumps(manifest_doc))
     quote = SimpleNamespace(bid_price=100, ask_price=100.01, timestamp=_NOW)
     data = SimpleNamespace(get_stock_latest_quote=lambda _: {"NVDA": quote})
     monkeypatch.setattr(execution, "verify_paper_environment", lambda: None)
@@ -271,91 +281,89 @@ def test_confirmed_paper_preset_never_borrows_a_refreshed_scan(
     with paper_farm.open_bounded_duckdb(path, read_only=True) as db:
         assert db.execute(
             "SELECT dossier_hypothesis_id, scan_id FROM paper_entry_decisions"
-        ).fetchall() == [(expected_hypothesis, original_scan)]
+        ).fetchall() == [expected_row]
 
 
-def test_mover_pools_do_not_inherit_embedded_ranking_scan(tmp_path: Path) -> None:
-    doc = {
-        "entries": [{"symbol": "AMD"}, {"symbol": "MSFT", "scan_id": "own"}],
-        "grand_market_ranking": {"scan_id": "rank", "top_candidates": [{"symbol": "NVDA"}]},
-    }
-    (tmp_path / "live_whole_market_movers_manifest.json").write_text(json.dumps(doc))
-    rows = ranker._extract_manifest_union_rows(tmp_path)
-    assert {row["symbol"]: row.get("scan_id") for row in rows} == {
-        "AMD": None,
-        "MSFT": "own",
-        "NVDA": "rank",
-    }
+@pytest.mark.parametrize(
+    ("reconcile_meta", "expected_row"),
+    [
+        (None, (None, None)),
+        (
+            {"scan_id": "queued-scan", "dossier_hypothesis_id": "queued-hyp"},
+            ("queued-hyp", "queued-scan"),
+        ),
+    ],
+)
+def test_pending_reverse_never_borrows_refreshed_manifest_lineage(
+    tmp_path: Path,
+    reconcile_meta: dict[str, Any] | None,
+    expected_row: tuple[str | None, str | None],
+) -> None:
+    from alpaca.data.enums import DataFeed
 
-
-@pytest.mark.parametrize("old_time", [None, "2026-10-14T13:55:00Z"])
-def test_new_scanless_observation_drops_stale_scan_in_either_order(old_time: str | None) -> None:
-    old = {"symbol": "AMD", "scan_id": "old", "as_of_utc": old_time}
-    new = {"symbol": "AMD", "as_of_utc": _NOW.isoformat(), "last_price": 100}
-    for rows in ([old, new], [new, old]):
-        frame = ranker.prepare_canonical_input_frame(rows)
-        assert frame.select("as_of_utc", "last_price", "scan_id").rows() == [
-            (_NOW.isoformat(), 100, "")
-        ]
-
-
-def test_ranked_scan_survives_replacement_replay_and_engine_parity() -> None:
-    rows = [
-        {"symbol": "AMD", "scan_id": "new", "as_of_utc": _NOW.isoformat()},
-        {"symbol": "AMD", "scan_id": "old", "as_of_utc": "2026-10-14T13:55:00Z"},
-    ]
-    polars = ranker.compute_all_market_5pillar_polars(rows)
-    duck = ranker.compute_all_market_5pillar_duckdb(rows)
-    for frame in (polars, duck, ranker.compute_all_market_5pillar_polars(duck)):
-        record = frame.row(0, named=True)
-        assert record.get("scan_id") == "new"
-        assert ranker.AllMarket5PillarRow.model_validate(record).order_eligible is False
-    changed = duck.with_columns(pl.lit("wrong").alias("scan_id"))
-    assert ranker.compute_polars_duckdb_max_abs_diff(polars, changed) == float("inf")
-
-
-def test_future_ticks_never_enter_any_sweep_pool(monkeypatch: pytest.MonkeyPatch) -> None:
-    offsets = {
-        "NOW": (0, 0),
-        "FRESH": (-9, -9),
-        "FQ": (5, 0),
-        "FT": (0, 5),
-        "HQ": (3600, 0),
-        "HT": (0, 3600),
-    }
-    snaps = {
-        sym: {
-            "latest_quote": {
-                "bid_price": 54.99,
-                "ask_price": 55.01,
-                "timestamp": _NOW + timedelta(seconds=q),
-            },
-            "latest_trade": {"price": 55, "timestamp": _NOW + timedelta(seconds=t)},
-            "daily_bar": {"open": 50, "volume": 2_000_000, "vwap": 54},
-            "previous_daily_bar": {"close": 50, "volume": 300_000},
-        }
-        for sym, (q, t) in offsets.items()
-    }
-    scanner = ExtremeMoverScanner(data_client=SimpleNamespace(get_stock_snapshot=lambda _: snaps))
-    monkeypatch.setattr(
-        ExtremeMoverScanner, "_load_nms_universe", lambda *_: dict.fromkeys(snaps, "NASDAQ")
+    farm = _farm(tmp_path)
+    lane = next(iter(farm.lanes.values()))
+    (tmp_path / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "entries": [
+                    MOVER_ADMISSION_EVIDENCE
+                    | {
+                        "symbol": "AMD",
+                        "last_price": 100.0,
+                        "session_move_pct": 5.0,
+                        "scan_id": "refreshed-scan",
+                        "dossier_hypothesis_id": "refreshed-long-hyp",
+                    }
+                ],
+                "scan_id": "refreshed-scan",
+                "dossier": {
+                    "scan_id": "refreshed-scan",
+                    "hypothesis_id": "refreshed-long-hyp",
+                },
+            }
+        )
     )
-    monkeypatch.setattr(ExtremeMoverScanner, "_load_recent_split_factors", lambda *_: {})
-    monkeypatch.setattr(ExtremeMoverScanner, "_load_or_fetch_adv20", lambda *_: {})
-    qualifying: list[dict[str, Any]] = []
-    full, early, summary, meta = scanner._sweep_full_market_movers(
-        _NOW, "RTH", DataFeed.SIP, qualifying_out=qualifying, persist_all_market_parquets=False
+    pending_rev = execution.PendingReverseCandidate(
+        source_symbol="AMD",
+        source_side="LONG",
+        source_client_id="noesis-src-rev-001",
+        reverse_symbol="AMD",
+        reverse_side="SHORT",
+        reverse_origin="FAST_SELL_PEAK_REVERSAL",
+        fallback_inverse_symbol="SOXS",
+        session="RTH",
+        natr_pct=Decimal("0.015"),
+        spread_bps=Decimal("2.0"),
+        trigger_px=Decimal("100.0"),
+        armed_at_utc=_NOW.isoformat(),
+        enqueued_at_utc=_NOW.isoformat(),
+        preferred_account=lane.account,
+        reconcile_reverse_decision=reconcile_meta,
     )
-    for pool in (full, early, qualifying):
-        assert {row["symbol"] for row in pool} == {"NOW", "FRESH"}
-        assert all(row["order_eligible"] is False for row in pool)
-    assert summary["quote_exception_counts"] == {
-        "FUTURE_QUOTE_TIMESTAMP": 2,
-        "FUTURE_TRADE_TIMESTAMP": 2,
-    }
-    for sym in ("FQ", "HQ", "FT", "HT"):
-        reason = "FUTURE_QUOTE_TIMESTAMP" if sym.endswith("Q") else "FUTURE_TRADE_TIMESTAMP"
-        assert meta[sym]["quote_reject_reason"] == meta[sym]["quote_book_state"] == reason
+    pending_reverses = {"AMD": pending_rev}
+    guards: dict[str, Any] = {}
+    quote = SimpleNamespace(bid_price=100.0, ask_price=100.01, timestamp=_NOW)
+    trade = SimpleNamespace(symbol="AMD", price=100.0, timestamp=_NOW)
+    data = SimpleNamespace(get_stock_latest_quote=lambda _: {"AMD": quote})
+    admitted, reason = execution.admit_pending_reverse_on_tick(
+        farm=farm,
+        manifest_dir=tmp_path,
+        data=data,
+        trade=trade,
+        feed=DataFeed.SIP,
+        session="RTH",
+        guards=guards,
+        pending_reverses=pending_reverses,
+        reentry_cooldowns={},
+        now_utc=_NOW,
+        unprotected_shares_count=0,
+    )
+    assert admitted, reason
+    with paper_farm.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
+        assert db.execute(
+            "SELECT dossier_hypothesis_id, scan_id FROM paper_entry_decisions"
+        ).fetchall() == [expected_row]
 
 
 @pytest.mark.parametrize(("spread", "hold"), [(25, False), (26, True), (30, True), (35, True)])

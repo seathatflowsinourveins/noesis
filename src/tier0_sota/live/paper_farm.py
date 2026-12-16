@@ -1695,6 +1695,26 @@ def _decision_lineage(
     return lineage
 
 
+def _verified_preset_lineage(
+    preset_reason: Mapping[str, Any], mover: Mapping[str, Any] | None
+) -> _DecisionLineage:
+    """Keep a preset hypothesis only when the manifest confirms the same scan and hypothesis."""
+    scan = _lineage_id(preset_reason.get("scan_id"))
+    if scan is None:
+        return {}
+    lineage: _DecisionLineage = {"scan_id": scan}
+    if mover is None:
+        return lineage
+    manifest_lineage = _decision_lineage(mover)
+    if manifest_lineage.get("scan_id") != scan:
+        return lineage
+    manifest_hyp = manifest_lineage.get("dossier_hypothesis_id")
+    preset_hyp = _decision_lineage(preset_reason).get("dossier_hypothesis_id")
+    if manifest_hyp and (preset_hyp is None or preset_hyp == manifest_hyp):
+        lineage["dossier_hypothesis_id"] = manifest_hyp
+    return lineage
+
+
 def _order_group_key(obj: Any) -> str:
     """The broker's order group id of ``obj`` as a comparable key (``""`` when it has none).
 

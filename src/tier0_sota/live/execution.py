@@ -112,6 +112,7 @@ from tier0_sota.live.paper_farm import (
     _lane_exit_reserve_intact,
     _order_group_key,
     _paper_scanner_rows,
+    _verified_preset_lineage,
     build_live_venue_coordinator,
     build_symbol_24x5_session_presets,
     compute_dynamic_lossless_profit_stop,
@@ -20090,7 +20091,11 @@ def admit_pending_reverse_on_tick(
             symbol_quality_tier=rev_quality_tier,
             ssr_active=rev_ssr_active and eff_side == "SHORT",
             best_bid=bid,
-            **_decision_lineage(rev_meta if is_live_farm else target_row or {}),
+            **_decision_lineage(
+                pending_rev.reconcile_reverse_decision
+                if isinstance(pending_rev.reconcile_reverse_decision, Mapping)
+                else {}
+            ),
         )
     finally:
         # From the first send, the durable entry decision owns reconciliation,
@@ -27411,7 +27416,7 @@ def submit_confirmed_tv_preset_paper(
 
         annual_rate = Decimal(str(INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(sym, 0.0)))
         mover = _lookup_mover_entry(manifest_dir, sym)
-        lineage = _decision_lineage(validated.get("momentum_trigger_reason") or {}, mover)
+        lineage = _verified_preset_lineage(validated.get("momentum_trigger_reason") or {}, mover)
         prior_close = _mover_prior_close(mover)
         if origin.startswith("INVERSE_HEDGE_") and prior_close is None:
             prior_close = Decimal(str(validated["trigger_price"]))
@@ -27932,7 +27937,7 @@ def submit_confirmed_tv_preset_live(
 
         annual_rate = Decimal(str(INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(sym, 0.0)))
         mover = _lookup_mover_entry(evidence_dir, sym)
-        lineage = _decision_lineage(validated.get("momentum_trigger_reason") or {}, mover)
+        lineage = _verified_preset_lineage(validated.get("momentum_trigger_reason") or {}, mover)
         prior_close = _mover_prior_close(mover)
         if origin.startswith("INVERSE_HEDGE_") and prior_close is None:
             prior_close = Decimal(str(validated["trigger_price"]))

@@ -147,7 +147,6 @@ RANKED_OUTPUT_COLUMNS: Final[tuple[str, ...]] = (
     "avwap_dist_pct",
     "avwap_provenance",
     "as_of_utc",
-    "scan_id",
     "scenario_cohort",
     "mtf_aligned_intervals",
     "wick_rejection_ratio",
@@ -243,7 +242,6 @@ class AllMarket5PillarRow(BaseModel):
     avwap_dist_pct: float
     avwap_provenance: Literal["OBSERVED_ANCHORED_VWAP", "SESSION_VWAP_PROXY", "ABSENT"]
     as_of_utc: str = ""
-    scan_id: str = ""
     scenario_cohort: Literal[
         "HIGH_TECH_META_TREND",
         "MORNING_SURGE_0930_1030",
@@ -721,7 +719,6 @@ def _empty_canonical_input_df() -> pl.DataFrame:
             "avwap_dist_pct": pl.Float64,
             "avwap_provenance": pl.String,
             "as_of_utc": pl.String,
-            "scan_id": pl.String,
             "_minute_et": pl.Int64,
             "mtf_aligned_intervals": pl.Int64,
             "wick_rejection_ratio": pl.Float64,
@@ -767,7 +764,6 @@ def _empty_ranked_df() -> pl.DataFrame:
             "avwap_dist_pct": pl.Float64,
             "avwap_provenance": pl.String,
             "as_of_utc": pl.String,
-            "scan_id": pl.String,
             "scenario_cohort": pl.String,
             "mtf_aligned_intervals": pl.Int64,
             "wick_rejection_ratio": pl.Float64,
@@ -1052,7 +1048,7 @@ def prepare_canonical_input_frame(
             "hidden_volume_ratio": hidden_vol_val,
             "darkpool_trf_ratio": darkpool_val,
             "_timestamp": _scenario_timestamp(raw),
-            "scan_id": str(raw.get("scan_id") or "").strip(),
+            "_scan_id": str(raw.get("scan_id") or "").strip(),
             "_has_bar_close": _parse_manifest_timestamp(raw.get("bar_close_utc")) is not None,
             "_measured_natr": measured_natr,
             "_ps_natr": ps_natr,
@@ -1145,6 +1141,7 @@ def prepare_canonical_input_frame(
             else "ABSENT"
         )
         stamp = rec.pop("_timestamp")
+        rec.pop("_scan_id", None)
         rec.pop("_has_bar_close", None)
         rec["as_of_utc"] = stamp.isoformat() if stamp else ""
         et = stamp.astimezone(_NY_TZ) if stamp else None
@@ -1158,20 +1155,13 @@ def _merge_canonical_rows(base: dict[str, Any], incoming: dict[str, Any]) -> dic
     # A newer snapshot replaces the old one across distinct scans, while records
     # from the same scan (matching scan_id) merge enrichment cleanly despite
     # second-level skew between sweep now_utc and enriched bar_close_utc.
-    base_scan = base["scan_id"]
-    inc_scan = incoming["scan_id"]
+    base_scan = str(base.get("_scan_id") or "").strip()
+    inc_scan = str(incoming.get("_scan_id") or "").strip()
     same_scan = bool(base_scan and inc_scan and base_scan == inc_scan)
     previous, current = base["_timestamp"], incoming["_timestamp"]
-    if not same_scan and previous != current:
-        if previous is not None and current is not None:
-            return incoming if current > previous else base
-        if base_scan != inc_scan:
-            # Only the timestamped observation can own the selected snapshot.
-            return incoming if current is not None else base
+    if not same_scan and previous is not None and current is not None and previous != current:
+        return incoming if current > previous else base
     merged = dict(base)
-    if base_scan != inc_scan:
-        # Equal or absent timestamps cannot establish a common scan.
-        merged["scan_id"] = ""
     if merged["_timestamp"] is None or (
         same_scan and incoming.get("_has_bar_close") and not merged.get("_has_bar_close")
     ):
@@ -1758,7 +1748,6 @@ SELECT
     avwap_dist_pct,
     avwap_provenance,
     as_of_utc,
-    scan_id,
     CASE
         WHEN UPPER(session) <> 'RTH' OR _minute_et BETWEEN 0 AND 569 OR _minute_et >= 960
             THEN 'EXTENDED_24X5'
@@ -2656,7 +2645,6 @@ _ALL_EXACT_NONNULL_PARITY_COLUMNS: Final[tuple[str, ...]] = (
     "session",
     "avwap_provenance",
     "as_of_utc",
-    "scan_id",
     "scenario_cohort",
     "mtf_aligned_intervals",
     "disarm_count",
