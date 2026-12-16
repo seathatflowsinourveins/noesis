@@ -4831,14 +4831,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "attribution": "local_single_process_pytest_junit",
         "command": (
             "python -m pytest -p no:xdist -q --junitxml=.github/test-durations-delta.xml "
-            "tests/test_item1143_publication.py "
+            "tests/test_item1143_publication.py tests/test_item827_edgar_google_sdk.py "
+            "tests/test_item827_google_meter_and_jobs.py "
+            "tests/test_wave24_frontier_metering_edgar_rag.py "
             "tests/test_wave24_net_pf_mlflow_mapie_aci.py"
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T23:24:12.560963+00:00",
+        "measured_at": "2026-12-16T00:01:57.799727+00:00",
         "base_pair_count": 9801,
         "base_pairs_sha256": "a0a620fb9ade5ae7023736a4c37781376c105407085e834549e65485841ee314",
-        "unchanged_pair_count": 9801,
+        "unchanged_pair_count": 9800,
         "added_node_ids": [
             "tests/test_item1143_publication.py::test_cli_parity_and_failed_commit",
             "tests/test_item1143_publication.py::test_full_pre_slice_publication",
@@ -4853,7 +4855,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1143_publication.py::test_observed_zero_then_expiry",
             "tests/test_item1143_publication.py::test_post_visibility_publication[1]",
             "tests/test_item1143_publication.py::test_post_visibility_publication[2]",
-            ("tests/test_item1143_publication.py::test_replay_count_clock_and_schema_fail_closed"),
+            "tests/test_item1143_publication.py::test_replay_count_clock_and_schema_fail_closed",
             (
                 "tests/test_item1143_publication.py::"
                 "test_signed_change_at_display_limit[1040.01-1040.01-AAAA-False]"
@@ -4879,6 +4881,429 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "test_signed_change_at_display_limit[959.96-959.99-ZZZZ-True]"
             ),
             "tests/test_item1143_publication.py::test_unavailable_and_cli_preservation",
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_a_completed_filing_is_replayed_without_a_request_a_key_or_a_ledger"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_a_continued_response_is_not_followed_by_a_second_billed_request"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_a_dbos_run_makes_one_request_and_records_its_workflow_id"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_a_request_larger_than_its_priced_bound_is_never_sent"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_a_service_tier_other_than_standard_settles_"
+                "at_the_worst_case_and_stops_the_job"
+                "[flex]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_a_service_tier_other_than_standard_settles_"
+                "at_the_worst_case_and_stops_the_job"
+                "[priority]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_a_stopped_receipt_is_kept_and_replayed_not_called_again"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_a_stopped_run_is_not_repeated_by_dbos_or_by_a_second_start[402]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_a_stopped_run_is_not_repeated_by_dbos_or_by_a_second_start[429]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_a_telemetry_failure_after_the_call_keeps_the_settle_and_is_not_ok"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_a_usage_extraction_warning_is_an_error_and_settles_at_the_worst_case"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_an_error_status_is_one_request_settled_at_the_worst_case"
+                "[402-http_402_payment_required]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_an_error_status_is_one_request_settled_at_the_worst_case[408-http_408]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_an_error_status_is_one_request_settled_at_the_worst_case"
+                "[429-http_429_quota_or_rate_limit]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_an_error_status_is_one_request_settled_at_the_worst_case[500-http_500]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_an_error_status_is_one_request_settled_at_the_worst_case[502-http_502]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_an_error_status_is_one_request_settled_at_the_worst_case[503-http_503]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_an_error_status_is_one_request_settled_at_the_worst_case[504-http_504]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_another_served_model_settles_at_the_worst_case_and_stops_the_job"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_cached_prompt_tokens_are_priced_at_the_cached_rate"
+            ),
+            "tests/test_item827_edgar_google_sdk.py::test_candidate_cannot_hide_an_error[200]",
+            "tests/test_item827_edgar_google_sdk.py::test_candidate_cannot_hide_an_error[402]",
+            "tests/test_item827_edgar_google_sdk.py::test_candidate_cannot_hide_an_error[403]",
+            "tests/test_item827_edgar_google_sdk.py::test_candidate_cannot_hide_an_error[429]",
+            "tests/test_item827_edgar_google_sdk.py::test_candidate_cannot_hide_an_error[500]",
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_cap_refusal_after_preflight_does_not_poison_the_next_filing_run[False]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_cap_refusal_after_preflight_does_not_poison_the_next_filing_run[True]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_dbos_steps_and_workflow_are_registered_without_retry_or_recovery"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_fixture_run_sends_one_request_reserved_before_and_settled_after"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_google_observation_is_not_published_to_the_meter_receipt"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_google_usage_counts_tool_and_thought_tokens_once[1110]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_google_usage_counts_tool_and_thought_tokens_once[1140]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_google_usage_counts_tool_and_thought_tokens_once[1890]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_model_evidence_preserves_the_assessment"
+                "[absent-None-standard-UNKNOWN-gemini-3.5-flash-lite-True-flags2]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_model_evidence_preserves_the_assessment"
+                "[both-other-flex-other-other-False-flags9]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_model_evidence_preserves_the_assessment"
+                "[empty--standard-UNKNOWN-gemini-3.5-flash-lite-True-flags4]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_model_evidence_preserves_the_assessment"
+                "[flex-gemini-3.5-flash-lite-flex-gemini-3.5-flas"
+                "h-lite-gemini-3.5-flash-lite-False-flags7]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_model_evidence_preserves_the_assessment"
+                "[match-gemini-3.5-flash-lite-standard-gemini-3.5"
+                "-flash-lite-gemini-3.5-flash-lite-False-flags0]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_model_evidence_preserves_the_assessment"
+                "[mismatch-other-standard-other-other-False-flags1]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_model_evidence_preserves_the_assessment"
+                "[no_usage-gemini-3.5-flash-lite-standard-gemini-"
+                "3.5-flash-lite-gemini-3.5-flash-lite-False-flags"
+                "8]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_model_evidence_preserves_the_assessment"
+                "[null-None-standard-UNKNOWN-gemini-3.5-flash-lite-True-flags3]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_model_evidence_preserves_the_assessment"
+                "[priority-gemini-3.5-flash-lite-priority-gemini-"
+                "3.5-flash-lite-gemini-3.5-flash-lite-False-flags"
+                "6]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_model_evidence_preserves_the_assessment"
+                "[spaces-  -standard-UNKNOWN-  -False-flags5]"
+            ),
+            "tests/test_item827_edgar_google_sdk.py::test_model_evidence_without_a_raw_hook",
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_no_request_is_sent_when_the_monthly_cap_is_reached"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_no_request_is_sent_with_a_forbidden_key_variable_set[GOOGLE_API_KEY]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_no_request_is_sent_with_a_forbidden_key_variable_set"
+                "[GOOGLE_GENAI_USE_VERTEXAI]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_no_request_is_sent_with_a_forbidden_key_variable_set[PALM_API_KEY]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_no_request_is_sent_with_a_forbidden_key_variable_set[VERTEX_API_KEY]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_settle_is_written_before_the_receipt_step_can_fail"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_settle_is_written_when_the_step_after_the_call_raises"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_the_key_is_passed_explicitly_not_taken_from_the_sdk_environment_lookup"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_the_priced_bound_covers_the_bytes_actually_sent"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_the_request_is_the_native_non_streamed_call"
+                "_with_the_cap_and_lowest_thinking"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_the_sdk_and_the_agent_are_built_for_one_attempt"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_the_second_run_of_a_day_starts_from_the_ledger_day_total"
+            ),
+            "tests/test_item827_edgar_google_sdk.py::test_thinking_tokens_are_billed_as_output",
+            "tests/test_item827_edgar_google_sdk.py::test_timeout_is_not_retried",
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_unknown_usage_settles_at_the_worst_case_not_at_zero[None]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_unknown_usage_settles_at_the_worst_case_not_at_zero[usage1]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_unknown_usage_settles_at_the_worst_case_not_at_zero[usage2]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_unknown_usage_settles_at_the_worst_case_not_at_zero[usage3]"
+            ),
+            (
+                "tests/test_item827_edgar_google_sdk.py::"
+                "test_unknown_usage_settles_at_the_worst_case_not_at_zero[usage4]"
+            ),
+            (
+                "tests/test_item827_google_meter_and_jobs.py::"
+                "test_edgar_unit_inline_code_exits_non_zero_on_a_stopped_or_invalid_run"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_astra_batch_writes_discounted_once_with_separate_cached_rate[0-0.00562]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_astra_batch_writes_discounted_once_with_separate_cached_rate[900-0.01102]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_astra_long_context_and_write_costs"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_astra_missing_writes_are_bounded_without_inventing_usage[False-0.024]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_astra_missing_writes_are_bounded_without_inventing_usage[True-0.012]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_astra_unsplit_sdk_writes_are_reserved_and_metered_conservatively"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_both_jobs_refuse_at_the_shared_limit_before_any_invocation"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_bounded_google_generation[gemini-4-carbon-0.006]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_bounded_google_generation[gemini-4-hydrogen-0.00225]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_causal_recall_filters_before_top_k_and_rechecks_xerj_hits"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_custom_pool_cap_and_invalid_values"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_daily_cap_is_bounded_by_monthly_cap_including_overrides"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_edgar_timer_two_run_ids_one_funded_submission"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_embedding_is_input_only_and_cannot_be_admitted_to_generation"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_filing_identity_survives_model_rotation_and_legacy_run_suffix"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_frontier_text_rates_and_admission[anthropic-claude-fable-5-2-8-40-0.20]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_frontier_text_rates_and_admission[anthropic-claude-opus-5-5-4-20-0.20]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_frontier_text_rates_and_admission[anthropic-claude-sonnet-5-5-2-10-0.10]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_frontier_text_rates_and_admission[google-gemini-4-carbon-4-20-0.20]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_frontier_text_rates_and_admission"
+                "[google-gemini-4-hydrogen-1.50-7.50-0.075]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_frontier_text_rates_and_admission[google-gemini-embedding-2-0.20-0-None]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_frontier_text_rates_and_admission[openai-gpt-6.3-astra-8-40-0.40]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_generation_resolvers_refuse_embedding_model[ GOOGLE/GEMINI-EMBEDDING-2 ]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_generation_resolvers_refuse_embedding_model[gemini-embedding-2]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_google_unified_context_reserves_space_for_output[gemini-4-carbon]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_google_unified_context_reserves_space_for_output[gemini-4-hydrogen]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_legacy_scan_skips_malformed_ids_and_reuses_completed_brief"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_meter_receipt_round_trip_preserves_provider_and_model"
+                "[anthropic-claude-fable-5-2-5m-anthropic]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_meter_receipt_round_trip_preserves_provider_and_model"
+                "[google-gemini-4-carbon-implicit-gcp.gemini]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_meter_receipt_round_trip_preserves_provider_and_model"
+                "[google-gemini-4-hydrogen-implicit-gcp.gemini]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_meter_receipt_round_trip_preserves_provider_and_model"
+                "[google-gemini-embedding-2-implicit-gcp.gemini]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_meter_receipt_round_trip_preserves_provider_and_model"
+                "[openai-gpt-6.3-astra-in_memory-openai]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_pool_daily_breaker_counts_open_and_settled_calls_across_jobs"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_promptfoo_astra_writes_remain_in_billed_input"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_receipt_and_promptfoo_emit_both_provider_attributes"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_reflection_uses_one_frontier_default_and_preserves_overrides"
+            ),
+            "tests/test_wave24_frontier_metering_edgar_rag.py::test_risk_is_unchanged",
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_unknown_model_cannot_spend[anthropic]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_unknown_model_cannot_spend[google]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_unknown_model_cannot_spend[openai]"
+            ),
+            (
+                "tests/test_wave24_frontier_metering_edgar_rag.py::"
+                "test_workflow_rejects_non_digest_before_state_creation"
+            ),
             (
                 "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
                 "test_account_costs_without_notionals_and_invalid_attribution"
@@ -5037,14 +5462,19 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "test_signed_charge_reversals_and_in_kind_cfee[amount_usd]"
             ),
         ],
-        "removed_node_ids": [],
+        "removed_node_ids": [
+            (
+                "tests/test_item827_google_meter_and_jobs.py::"
+                "test_edgar_unit_inline_code_exits_non_zero_on_a_stopped_or_replayed_run"
+            ),
+        ],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "c868ace9aaeeb0efccfd5a6161501438af3dee8462956154e38ff9083b459833",
-        "delta_pairs_sha256": "abd92c9e8dff9336742dbc365e8b5e4f97cb1e3db47391a80745d6e768c5828c",
+        "junit_xml_sha256": "4050cdf0dfdd8cfacc480d75e97324f676bbb078aba88d533577059b2189d25f",
+        "delta_pairs_sha256": "6d6cd9f351cd2654cd67821f4c0e4389ce5c6539e0ec4ec0f47c46538c082cb4",
     },
-    "pair_count": 9859,
-    "pairs_sha256": "2afc82678049a53c2ebf4a97fd971f6a25692933355d3d5c8dc8e230edf7712d",
-    "provenance_sha256": "1bfccd2344a5ca5e08c56cff3311d4709278caf3d20879aafe51cf2b805f66d4",
+    "pair_count": 9963,
+    "pairs_sha256": "8e737cec3eaccbce07544b53947b53b4cbcc04759c5202abd94d2fe1005eab8a",
+    "provenance_sha256": "c03396d9fb8eb934068ddd2d722ff8564848a0f78d2372064df7bded5b0fe144",
 }
 
 
