@@ -318,13 +318,15 @@ def test_console_replays_into_isolated_data_root(
     assert refreshed_audit["by_status"] == {"ACTIVE_STAGED": 1}
 
     # Exercise the operator E2E without the authenticated scan or recursion into pytest.
-    subprocess.run(
+    incomplete = subprocess.run(
         [bash, str(_CONSOLE), "e2e", "--skip-live-scan", "--skip-tests"],
         env=env,
         capture_output=True,
         text=True,
-        check=True,
+        check=False,
     )
+    assert incomplete.returncode != 0 and "[VERDICT: PASS]" not in incomplete.stdout
+    assert "INCOMPLETE" in incomplete.stdout and "Alpaca RPM=1000" in incomplete.stdout
     assert not (pack / "tv_watchlist_sync_payload.json").exists()
     assert not (pack / "tier0_sota_tv_watchlists_live.txt").exists()
     tickets = json.loads((pack / "live_half_auto_tickets.json").read_bytes())
@@ -608,7 +610,10 @@ def test_tv_console_sh_symbol_direct_confirm_and_omni_hud_clarity(tmp_path: Path
         "(2) RTH",
         "(3) AH",
         "(4) ON",
-        "BOATS ",
+        "20:00-21:00 BOATS-ONLY",
+        "21:00-04:00 SIP 23x5",
+        "string exec_mech_str = sess_exec_mech",
+        "is_overnight ? overnight_badge : sess_exec_mech",
         " vs SIP ",
     ):
         assert tok in omni_src

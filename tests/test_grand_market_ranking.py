@@ -510,8 +510,8 @@ def test_scanner_scan_emits_and_embeds_grand_market_ranking(
 
     def _snap(px: float, prev: float, dvol: float, bid: float, ask: float) -> SimpleNamespace:
         return SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
-            latest_quote=SimpleNamespace(bid_price=bid, ask_price=ask),
+            latest_trade=SimpleNamespace(timestamp=now_utc, price=px),
+            latest_quote=SimpleNamespace(timestamp=now_utc, bid_price=bid, ask_price=ask),
             daily_bar=SimpleNamespace(
                 open=prev * 1.01, high=px + 0.2, low=prev, close=px, volume=dvol, vwap=px * 0.99
             ),
@@ -1206,8 +1206,8 @@ def test_scanner_sweep_preserves_reto_rocket_and_quarantines_wide_spread(
         px: float, prev: float, dvol: float, bid: float, ask: float, pvol: float
     ) -> SimpleNamespace:
         return SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
-            latest_quote=SimpleNamespace(bid_price=bid, ask_price=ask),
+            latest_trade=SimpleNamespace(timestamp=now_utc, price=px),
+            latest_quote=SimpleNamespace(timestamp=now_utc, bid_price=bid, ask_price=ask),
             daily_bar=SimpleNamespace(
                 open=prev * 1.01, high=px + 0.1, low=prev, close=px, volume=dvol, vwap=px * 0.96
             ),

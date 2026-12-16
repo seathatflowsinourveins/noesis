@@ -702,8 +702,8 @@ def test_scanner_split_adjustment_spread_gate_adv20_tod_rvol_vwap_cap_and_vixy(
         dopen: float | None = None,
     ) -> SimpleNamespace:
         return SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px),
-            latest_quote=SimpleNamespace(bid_price=bid, ask_price=ask),
+            latest_trade=SimpleNamespace(timestamp=now_utc, price=px),
+            latest_quote=SimpleNamespace(timestamp=now_utc, bid_price=bid, ask_price=ask),
             daily_bar=SimpleNamespace(
                 open=dopen if dopen is not None else prev_c,
                 close=px,
