@@ -71,7 +71,8 @@ function Get-PersistedEnvValue {
     if ([string]::IsNullOrWhiteSpace($val) -and -not $PersistedOnly) {
         $val = [Environment]::GetEnvironmentVariable($Name, "Process")
     }
-    return $(if ($null -eq $val) { "" } else { $val.Trim() })
+    # Gate 7 compares the raw selected value. The $DataRoot default stays trimmed.
+    return $(if ([string]::IsNullOrWhiteSpace($val)) { "" } elseif ($PersistedOnly) { $val } else { $val.Trim() })
 }
 
 if ([string]::IsNullOrWhiteSpace($DataRoot)) {
@@ -783,7 +784,8 @@ foreach ($k in $ExpectedEnv.Keys) {
     }
     $isRedirect = ($null -ne $dirItem -and $dirItem.Attributes.HasFlag([System.IO.FileAttributes]::ReparsePoint))
     $isRealDirectory = ($null -ne $dirItem -and -not $isRedirect)
-    $matchesPersisted = ($persistedVal -eq $expectedVal)
+    # Gate 7 allows only case differences in the persisted path.
+    $matchesPersisted = [string]::Equals($persistedVal, $expectedVal, [System.StringComparison]::OrdinalIgnoreCase)
     if (-not ($matchesPersisted -and $isRealDirectory)) {
         $EnvOk = $false
     }
@@ -794,7 +796,8 @@ foreach ($k in $ExpectedEnv.Keys) {
         real_directory   = $isRealDirectory
         redirect         = $isRedirect
         persisted_ok     = $matchesPersisted
-        session_stale    = ($processVal -ne $expectedVal)
+        # A stale session is reported separately and cannot veto the persisted path.
+        session_stale    = (-not [string]::Equals($processVal, $expectedVal, [System.StringComparison]::OrdinalIgnoreCase))
     }
 }
 $StaleSessionVars = @($EnvReport.Keys | Where-Object { $EnvReport[$_].session_stale })

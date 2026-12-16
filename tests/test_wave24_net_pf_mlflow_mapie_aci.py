@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from dataclasses import asdict, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from importlib.metadata import version
 from pathlib import Path
@@ -43,6 +43,7 @@ def _history() -> list[risk.BreakoutObservation]:
 def test_sequential_aci_matches_upstream_before_and_after_miss() -> None:
     rows = _history()
     engine = risk.TimeSeriesConformalDisarmer(gamma=0.05).fit(rows)
+    threshold = risk.TimeSeriesConformalDisarmer(gamma=0.05).fit(rows)
     reference = TimeSeriesRegressor(
         method="aci",
         cv=BlockBootstrap(n_resamplings=60, length=8, overlapping=True, random_state=24),
@@ -62,23 +63,31 @@ def test_sequential_aci_matches_upstream_before_and_after_miss() -> None:
             if previous is not None:
                 assert verdict.lower_bound_bps < previous
             previous = verdict.lower_bound_bps
-            edge = engine.evaluate_candidate((2.0,), as_of_utc=now, roundtrip_cost_bps=previous / 2)
+            edge = threshold.evaluate_candidate(
+                (2.0,), as_of_utc=now, roundtrip_cost_bps=previous / 2
+            )
             assert edge.disarmed and edge.order_eligible is False
             reference.adapt_conformal_inference(
                 np.array([[2.0]]), np.array([-100.0]), gamma=0.05, confidence_level=0.8
             )
-            engine.update(risk.BreakoutObservation(now, (2.0,), -100.0))
+            outcome = risk.BreakoutObservation(now + timedelta(seconds=30), (2.0,), -100.0)
+            engine.update(outcome)
+            threshold.update(outcome)
 
 
 def test_aci_disarms_an_unbounded_forecast_and_recovers() -> None:
     engine = risk.TimeSeriesConformalDisarmer(gamma=0.25).fit(_history())
-    engine.update(risk.BreakoutObservation(START, (2.0,), -100))
+    engine.evaluate_candidate((2.0,), as_of_utc=START, roundtrip_cost_bps=1)
+    engine.update(risk.BreakoutObservation(START + timedelta(seconds=30), (2.0,), -100))
     later = START + timedelta(minutes=1)
     verdict = engine.evaluate_candidate((2.0,), as_of_utc=later, roundtrip_cost_bps=1)
     assert verdict.disarmed and not verdict.order_eligible
     assert verdict.disarm_reason == "CONFORMAL_UNBOUNDED_INTERVAL"
-    engine.update(risk.BreakoutObservation(later, (2.0,), 80))
-    assert not engine.evaluate_candidate((2.0,), as_of_utc=WALL, roundtrip_cost_bps=1).disarmed
+    assert verdict.point_pred_bps is not None and math.isfinite(verdict.point_pred_bps)
+    engine.update(risk.BreakoutObservation(later + timedelta(seconds=30), (2.0,), 80))
+    assert not engine.evaluate_candidate(
+        (2.0,), as_of_utc=WALL - timedelta(seconds=1), roundtrip_cost_bps=1
+    ).disarmed
 
 
 def test_cost_bridge_matches_per_side_tca_and_weak_gate() -> None:
@@ -98,6 +107,9 @@ def test_sequential_clocks_fail_closed_and_reject_refit_leakage() -> None:
     with pytest.raises(ValueError):
         risk.TimeSeriesConformalDisarmer(fit_cutoff_utc=LATE)
     engine = risk.TimeSeriesConformalDisarmer().fit(rows)
+    engine.evaluate_candidate(
+        rows[-1].features, as_of_utc=START - timedelta(seconds=1), roundtrip_cost_bps=1
+    )
     for invalid in (LATE, rows[-1].ts_utc, rows[0].ts_utc, START.replace(tzinfo=None)):
         with pytest.raises(ValueError):
             engine.update(replace(rows[-1], ts_utc=invalid))
@@ -141,6 +153,8 @@ def test_four_arm_walk_forward_metrics_and_digest() -> None:
     repeat = risk.run_four_arm_shadow_ablation(_history(), _shadow(), sector_returns=_panel())
     assert report == repeat and not report.order_eligible
     assert report.unconditional_interval_coverage == 1 / 4
+    assert report.bounded_hits == 1 and report.bounded_count == 4
+    assert report.bounded_coverage == 0.25 and report.unbounded_count == 0
     assert report.config == {
         "gamma": 0.02,
         "confidence_level": 0.8,
@@ -215,7 +229,7 @@ def test_shadow_fractional_size_normalizes_expectancy() -> None:
         _history(), _shadow()[:1], sector_returns=_panel(), proposed_gross_pct=Decimal(100)
     )
     capped = report.arms["sector_cap_only"]
-    assert 0 < capped.net_expectancy_bps < 6
+    assert capped.net_expectancy_bps is not None and 0 < capped.net_expectancy_bps < 6
     assert capped.size_weighted_expectancy_bps == 6
 
 
@@ -252,13 +266,110 @@ def test_shadow_counts_unbounded_coverage_without_admitting_orders() -> None:
         for i in range(12)
     ]
     report = risk.run_four_arm_shadow_ablation(_history(), rows, sector_returns=_panel().head(1))
-    assert report.arms["baseline"].empirical_coverage == 1 / 12
+    baseline = report.arms["baseline"]
+    assert baseline.accepted_count == report.observation_count == 12
+    assert report.unbounded_count == 1
+    assert baseline.bounded_count == report.bounded_count == 11
+    assert baseline.bounded_hits == report.bounded_hits == 0
+    assert baseline.empirical_coverage == report.bounded_coverage == 0.0
+    assert report.arms["mapie_only"].bounded_count == 11
     assert report.unconditional_interval_coverage == 1 / 12
     assert report.arms["mapie_only"].accepted_count == 11
     assert report.arms["mapie_only"].max_drawdown_bps == 1122
     assert report.arms["combined"].accepted_count == 0
-    assert report.arms["combined"].net_expectancy_bps == 0
-    assert report.arms["combined"].size_weighted_expectancy_bps == 0
+    assert report.arms["combined"].net_expectancy_bps is None
+    assert report.arms["combined"].size_weighted_expectancy_bps is None
+    valid = risk.run_four_arm_shadow_ablation(_history(), rows, sector_returns=_panel())
+    assert valid.sector_fit_available
+    assert valid.arms["combined"].accepted_count == 11
+    for arm in valid.arms.values():
+        assert arm.bounded_hits == 0 and arm.bounded_count == 11
+        assert arm.empirical_coverage == 0 and not arm.order_eligible
+
+
+def test_aci_forecast_and_outcome_pairing() -> None:
+    with pytest.raises(ValueError):
+        risk.TimeSeriesConformalDisarmer(gamma=True)
+    cutoff = START + timedelta(minutes=1)
+    offset = timezone(timedelta(hours=3))
+    engine = risk.TimeSeriesConformalDisarmer(fit_cutoff_utc=cutoff)
+    rows = _history()
+    for fitted in (False, True):
+        if fitted:
+            engine.fit(rows)
+        for invalid in (START.replace(tzinfo=None), WALL, LATE):
+            with pytest.raises(ValueError):
+                engine.evaluate_candidate((2.0,), as_of_utc=invalid, roundtrip_cost_bps=1)
+    with pytest.raises(ValueError):
+        engine.evaluate_candidate((2.0,), as_of_utc=cutoff, roundtrip_cost_bps=1)
+    bad_forecast = engine.evaluate_candidate((math.nan,), as_of_utc=START, roundtrip_cost_bps=1)
+    assert bad_forecast.disarmed and not bad_forecast.order_eligible
+    label = risk.BreakoutObservation(cutoff.astimezone(offset), (2.0,), 80.0)
+    with pytest.raises(ValueError):
+        engine.update(label)
+    verdict = engine.evaluate_candidate(
+        (2.0,), as_of_utc=START.astimezone(offset), roundtrip_cost_bps=1
+    )
+    assert verdict.as_of_utc.tzinfo is UTC and verdict.last_label_utc == rows[-1].ts_utc
+    for bad in (START, START - timedelta(seconds=1), START + timedelta(seconds=1)):
+        with pytest.raises(ValueError):
+            engine.evaluate_candidate((2.0,), as_of_utc=bad, roundtrip_cost_bps=1)
+    for invalid_label in (
+        replace(label, features=(1.0,)),
+        replace(label, ts_utc=START.astimezone(offset)),
+        replace(label, ts_utc=START - timedelta(seconds=1)),
+        replace(label, ts_utc=WALL),
+        replace(label, ts_utc=cutoff.replace(tzinfo=None)),
+    ):
+        with pytest.raises(ValueError):
+            engine.update(invalid_label)
+    engine.update(label)
+    with pytest.raises(ValueError):
+        engine.update(label)
+    engine.fit(rows).evaluate_candidate((2.0,), as_of_utc=START, roundtrip_cost_bps=1)
+    engine.fit(rows)
+    with pytest.raises(ValueError):
+        engine.update(label)
+
+
+def test_aci_adaptation_error_clears_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("interrupted adaptation")
+
+    engine = risk.TimeSeriesConformalDisarmer().fit(_history())
+    engine.evaluate_candidate((2.0,), as_of_utc=START, roundtrip_cost_bps=1)
+    monkeypatch.setattr(TimeSeriesRegressor, "adapt_conformal_inference", fail)
+    outcome = risk.BreakoutObservation(START + timedelta(seconds=1), (2.0,), 80.0)
+    with pytest.raises(RuntimeError, match="interrupted"):
+        engine.update(outcome)
+    with pytest.raises(ValueError):
+        engine.update(outcome)
+    verdict = engine.evaluate_candidate((2.0,), as_of_utc=START, roundtrip_cost_bps=1)
+    assert verdict.disarmed and verdict.disarm_reason == "CONFORMAL_UNCALIBRATED"
+    assert verdict.last_label_utc is None and verdict.calibration_samples == 0
+
+
+def test_shadow_empty_arm_is_not_an_observed_miss() -> None:
+    only_unbounded = risk._ShadowTotals()
+    only_unbounded.observe("XLK", Decimal(1), Decimal(-1), None)
+    metrics = only_unbounded.metrics()
+    assert metrics.accepted_count == 1 and metrics.bounded_count == 0
+    assert metrics.empirical_coverage is None
+    for n in (1, 128):
+        report = risk.run_four_arm_shadow_ablation(
+            _history(), _shadow()[:1], sector_returns=_panel().head(n)
+        )
+        assert report.sector_fit_available is (n == 128)
+        assert report.observation_count == report.bounded_count == 1
+        assert report.bounded_hits == report.unbounded_count == 0
+        assert report.arms["baseline"].empirical_coverage == 0.0
+        assert report.arms["sector_cap_only"].accepted_count == int(n == 128)
+        for name in ("mapie_only", "combined"):
+            arm = report.arms[name]
+            assert arm.accepted_count == arm.bounded_count == arm.bounded_hits == 0
+            assert arm.net_expectancy_bps is arm.size_weighted_expectancy_bps is None
+            assert arm.empirical_coverage is arm.sector_concentration is None
+            assert not arm.order_eligible
 
 
 def _trades() -> list[dict[str, object]]:
@@ -282,7 +393,118 @@ def _trades() -> list[dict[str, object]]:
     ]
 
 
-def _accounting() -> tca.NetProfitFactorSummary:
+def _scope() -> tca.LedgerScope:
+    return tca.LedgerScope(
+        account_sha256=hashlib.sha256(str(UUID(int=1)).encode()).hexdigest(),
+        start=START,
+        end=WALL,
+    )
+
+
+def _receipt(*, empty: bool = False) -> tca.LedgerReceipt:
+    # Build the expected export independently of the computed metrics and counts.
+    trades = [] if empty else _trades()
+    rows = (
+        []
+        if empty
+        else [
+            row.model_dump(mode="json") if isinstance(row, NonTradeActivity) else row
+            for row in _activities()
+        ]
+    )
+    raw = json.dumps(
+        {"scope": _scope().model_dump(mode="json"), "roundtrips": trades, "activities": rows},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return tca.LedgerReceipt(
+        scope=_scope(),
+        captured_at=datetime.now(UTC),
+        complete=True,
+        input_digest_sha256=hashlib.sha256(raw.encode()).hexdigest(),
+        roundtrip_count=len(trades),
+        activity_count=len(rows),
+    )
+
+
+def test_export_receipt_reconciliation(tmp_path: Path) -> None:
+    compute = tca.compute_gross_and_net_profit_factor
+    scope = _scope()
+    empty = compute([], [], scope=scope)
+    receipt = _receipt(empty=True)
+    other = scope.model_copy(update={"account_sha256": "a" * 64})
+    shorter = scope.model_copy(update={"start": START + timedelta(seconds=1)})
+    assert len({compute([], [], scope=s).input_digest_sha256 for s in (scope, other, shorter)}) == 3
+    with pytest.raises(ValueError, match="outside"):
+        compute(_trades(), [_posting("PTC", -1)], scope=other)
+    with pytest.raises(ValueError, match="outside"):
+        compute(_trades(), [{"activity_type": "CSD", "date": "2026-09-30"}], scope=scope)
+    for change in (
+        {"scope": other},
+        {"scope": shorter},
+        {"complete": False},
+        {"activity_count": 1},
+        {"roundtrip_count": 1},
+        {"input_digest_sha256": _accounting().input_digest_sha256},
+        {"captured_at": datetime.now(UTC) - timedelta(hours=1)},
+        {"captured_at": datetime.now(UTC) + timedelta(hours=1)},
+    ):
+        with pytest.raises(ValueError, match="unavailable"):
+            tca.log_adr0045_mlflow_evidence(
+                empty,
+                ledger_receipt=receipt.model_copy(update=change),
+                tracking_uri=(tmp_path / "tracker").as_uri(),
+                experiment_name="invalid",
+                run_name="invalid",
+                artifact_dir=tmp_path / "stage",
+            )
+    assert not list(tmp_path.iterdir())
+
+
+def test_mlflow_unverified_destinations(tmp_path: Path) -> None:
+    for uri in ("mlflow-artifacts:/proxy", "http://127.0.0.1:5000/artifacts"):
+        with pytest.raises(ValueError, match="artifact URI"):
+            tca._require_local_mlflow_uri(uri, artifact=True)
+    for uri in ("file:///mnt/z/stage", "file:///mnt/%63/stage", "/mnt/d/tracker"):
+        with pytest.raises(ValueError, match="native"):
+            tca._require_local_mlflow_uri(uri)
+    with pytest.raises(ValueError, match="native"):
+        tca.log_adr0045_mlflow_evidence(
+            _accounting(),
+            tracking_uri=(tmp_path / "tracker").as_uri(),
+            experiment_name="invalid",
+            run_name="invalid",
+            artifact_dir=Path("//host/share"),
+        )
+    assert not list(tmp_path.iterdir())
+
+
+def test_run_artifact_redirect_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+    from mlflow import MlflowClient
+    from mlflow.entities import RunInfo
+
+    uri = (tmp_path / "tracker").as_uri()
+    client = MlflowClient(tracking_uri=uri)
+    experiment_id = client.create_experiment("redirect")
+    with monkeypatch.context() as patch:
+        patch.setattr(RunInfo, "artifact_uri", property(lambda _: "mlflow-artifacts:/redirect"))
+        with pytest.raises(ValueError, match="artifact URI"):
+            tca.log_adr0045_mlflow_evidence(
+                _accounting(),
+                ledger_receipt=_receipt(),
+                tracking_uri=uri,
+                experiment_name="redirect",
+                run_name="redirect",
+                artifact_dir=tmp_path / "stage",
+            )
+    [run] = client.search_runs([experiment_id])
+    assert run.info.status == "FAILED" and not run.data.metrics
+
+
+def _activities() -> list[dict[str, object] | NonTradeActivity]:
     etb = NonTradeActivity(
         id="etb",
         account_id=UUID(int=1),
@@ -292,19 +514,126 @@ def _accounting() -> tca.NetProfitFactorSummary:
         description="ETB stock borrow fee",
         symbol="ABC",
     )
-    return tca.compute_gross_and_net_profit_factor(
-        _trades(),
-        [
-            etb,
-            {"activity_type": "INT", "net_amount": "-0.25"},
-            {"activity_type": "BORROW", "net_amount": "-0.25", "origin": "scanner"},
-            {"activity_type": "SEC", "net_amount": "-0.40", "roundtrip_id": "b"},
-            {"activity_type": "TAF", "net_amount": "-0.10", "origin": "owner"},
-            {"activity_type": "CFEE", "net_amount": "-0.55", "symbol": "ABC"},
-            {"activity_type": "FEE", "net_amount": "+0.05", "symbol": "ABC"},
-            {"activity_type": "FILL", "net_amount": "-6000"},
-        ],
+    return [
+        etb,
+        {"activity_type": "INT", "net_amount": "-0.25"},
+        {"activity_type": "BORROW", "net_amount": "-0.25", "origin": "scanner"},
+        {"activity_type": "SEC", "net_amount": "-0.40", "roundtrip_id": "b"},
+        {"activity_type": "TAF", "net_amount": "-0.10", "origin": "owner"},
+        {"activity_type": "CFEE", "net_amount": "-0.55", "symbol": "ABC"},
+        {"activity_type": "FEE", "net_amount": "+0.05", "symbol": "ABC"},
+        {"activity_type": "FILL", "net_amount": "-6000"},
+    ]
+
+
+def _accounting() -> tca.NetProfitFactorSummary:
+    return tca.compute_gross_and_net_profit_factor(_trades(), _activities(), scope=_scope())
+
+
+def _posting(kind: str, cash: float, description: str = "") -> NonTradeActivity:
+    return NonTradeActivity(
+        id=f"{kind}-{cash}",
+        account_id=UUID(int=1),
+        activity_type=kind,
+        date=START.date(),
+        net_amount=cash,
+        description=description,
     )
+
+
+@pytest.mark.parametrize("kind", ["PTC", "PTR", "DIVFEE", "INTNRA", "INTTW"])
+def test_signed_alpaca_posting(kind: str) -> None:
+    trades = _trades()
+    trades[0]["realized_pnl_usd"] = 20
+    cash = 2.5 if kind == "PTR" else -2.5
+    result = tca.compute_gross_and_net_profit_factor(trades, [_posting(kind, cash)])
+    assert result.gross_pf == 2
+    assert result.total_fees_usd == -cash
+    assert result.net_pf == pytest.approx((20 + cash * 0.6) / (10 - cash * 0.4))
+    assert result.by_origin["owner"].total_fees_usd == -cash * 0.4
+
+
+@pytest.mark.parametrize(
+    "description", ["HTB locate / short loan fee", "Hard-to-borrow", "Stock loan reversal"]
+)
+def test_short_fee_and_reversal(description: str) -> None:
+    compute = tca.compute_gross_and_net_profit_factor
+    debit = _posting("FEE", -2.5, description)
+    credit = _posting("FEE", 0.5, description)
+    result = compute(_trades(), [debit, credit, _posting("FEE", -1, "regulatory fee")])
+    assert result.total_borrow_usd == result.by_origin["scanner"].total_borrow_usd == 2
+    assert result.by_origin["owner"].total_fees_usd == 0.4
+    with pytest.raises(ValueError, match="attributed"):
+        compute([_trades()[1]], [credit])
+    with pytest.raises(ValueError, match="attributed"):
+        compute(_trades(), [debit.model_copy(update={"symbol": "DEF"})])
+
+
+@pytest.mark.parametrize("kind", ["MISC", "JNLC", "UNMAPPED"])
+def test_uncertain_cash_flow(kind: str) -> None:
+    compute = tca.compute_gross_and_net_profit_factor
+    with pytest.raises(ValueError, match="activity"):
+        compute(_trades(), [{"activity_type": kind, "net_amount": -1}])
+    result = compute(_trades(), [_posting("CSD", 100), _posting("DIV", 2)])
+    assert result.total_fees_usd == 0 and result.net_pf == result.gross_pf
+
+
+def test_unconfirmed_ledger(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+    with pytest.raises(ValueError, match="unavailable"):
+        tca.log_adr0045_mlflow_evidence(
+            tca.compute_gross_and_net_profit_factor([], []),
+            tracking_uri=(tmp_path / "tracker").as_uri(),
+            experiment_name="missing",
+            run_name="empty",
+            artifact_dir=tmp_path / "stage",
+        )
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("target", ["stage", "tracker", "experiment"])
+@pytest.mark.parametrize("redirect", [False, True])
+def test_mlflow_mount_preflight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str, redirect: bool
+) -> None:
+    from mlflow import MlflowClient
+
+    monkeypatch.setenv("MLFLOW_ALLOW_FILE_STORE", "true")
+    foreign = tmp_path / "foreign mount"
+    foreign.mkdir()
+    alias = tmp_path / "alias"
+    alias.symlink_to(foreign, target_is_directory=True)
+    root = alias if redirect else foreign
+    stage = (root if target == "stage" else tmp_path) / "stage"
+    tracker = (root if target == "tracker" else tmp_path) / "tracker"
+    uri = tracker.as_uri()
+    if target == "experiment":
+        client = MlflowClient(tracking_uri=uri)
+        experiment = client.create_experiment("test", artifact_location=(root / "art").as_uri())
+
+    read = Path.read_text
+
+    def mounts(path: Path, *, encoding: str | None = None, errors: str | None = None) -> str:
+        if path == Path("/proc/self/mountinfo"):
+            mount = str(foreign).replace(" ", r"\040")
+            return f"1 0 0:0 / / rw - ext4 dev rw\n2 1 0:1 / {mount} rw - 9p drvfs rw\n"
+        return read(path, encoding=encoding, errors=errors)
+
+    monkeypatch.setattr(Path, "read_text", mounts)
+    with pytest.raises(ValueError, match="native"):
+        tca.log_adr0045_mlflow_evidence(
+            _accounting(),
+            ledger_receipt=_receipt(),
+            tracking_uri=uri,
+            experiment_name="test",
+            run_name="test",
+            artifact_dir=stage,
+        )
+    assert not stage.exists() and not list(foreign.iterdir())
+    if target == "experiment":
+        assert not client.search_runs([experiment])
+    else:
+        assert not tracker.exists()
 
 
 def test_net_pf_etb_regulatory_fees_and_origin_reconciliation() -> None:
@@ -360,7 +689,7 @@ def test_pf_zero_denominators_and_costs_crossing_zero() -> None:
     empty = compute([], [])
     assert empty.roundtrip_count == 0 and empty.by_origin == {}
     assert empty.gross_pf is empty.net_pf is None
-    assert empty.fee_drag_bps == 0 and not empty.order_eligible
+    assert empty.fee_drag_bps is None and not empty.order_eligible
     trades = _trades()
     trades[1]["realized_pnl_usd"] = "0.10"
     result = compute(trades, [{"activity_type": "FEE", "net_amount": "-1"}])
@@ -424,6 +753,7 @@ def test_mlflow_refuses_remote_tracking_before_staging(
     with pytest.raises(ValueError, match="tracking URI"):
         tca.log_adr0045_mlflow_evidence(
             _accounting(),
+            ledger_receipt=_receipt(),
             tracking_uri=uri,
             experiment_name="test",
             run_name="test",
@@ -445,7 +775,9 @@ def test_mlflow_refuses_remote_artifact_store_on_local_tracker(
 
     uri = (tmp_path / "mlruns").as_uri()
     client = MlflowClient(tracking_uri=uri)
-    client.create_experiment("remote", artifact_location="https://example.invalid/data")
+    experiment_id = client.create_experiment(
+        "remote", artifact_location="https://example.invalid/data"
+    )
 
     def unexpected_upload(*args: object, **kwargs: object) -> None:
         pytest.fail("off-host artifact upload attempted")
@@ -454,11 +786,14 @@ def test_mlflow_refuses_remote_artifact_store_on_local_tracker(
     with pytest.raises(ValueError, match="artifact URI"):
         tca.log_adr0045_mlflow_evidence(
             _accounting(),
+            ledger_receipt=_receipt(),
             tracking_uri=uri,
             experiment_name="remote",
             run_name="test",
             artifact_dir=tmp_path / "evidence",
         )
+    assert not (tmp_path / "evidence").exists()
+    assert not client.search_runs([experiment_id])
 
 
 def test_mlflow_refuses_deleted_experiment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -471,6 +806,7 @@ def test_mlflow_refuses_deleted_experiment(tmp_path: Path, monkeypatch: pytest.M
     with pytest.raises(ValueError, match="deleted"):
         tca.log_adr0045_mlflow_evidence(
             _accounting(),
+            ledger_receipt=_receipt(),
             tracking_uri=uri,
             experiment_name="deleted",
             run_name="test",
@@ -501,6 +837,7 @@ def test_mlflow_fails_run_on_artifact_corruption(
     with pytest.raises(ValueError, match="digest"):
         tca.log_adr0045_mlflow_evidence(
             _accounting(),
+            ledger_receipt=_receipt(),
             tracking_uri=uri,
             experiment_name="corrupt",
             run_name="test",
@@ -533,6 +870,7 @@ def test_local_mlflow_run_and_manifest_artifact_pointer(
     for name in ("first", "repeat"):
         receipt = tca.log_adr0045_mlflow_evidence(
             summary,
+            ledger_receipt=_receipt(),
             tracking_uri=uri,
             experiment_name="wave24",
             run_name=name,
@@ -549,6 +887,8 @@ def test_local_mlflow_run_and_manifest_artifact_pointer(
         assert hashlib.sha256(raw).hexdigest() == receipt.artifact_sha256
         assert (tmp_path / "evidence" / receipt.artifact_path).read_bytes() == raw
         payload = json.loads(raw)
+        assert payload["ledger_receipt"] == receipt.ledger_receipt.model_dump(mode="json")
+        assert str(UUID(int=1)).encode() not in raw
         assert payload["schema_version"] == receipt.schema_version
         assert payload["order_eligible"] is payload["live_execution_enabled"] is False
         assert payload["summary"]["by_origin"]["scanner"]["net_profit_usd"] == 8.6
@@ -576,16 +916,18 @@ def test_mlflow_undefined_pf_remains_null(tmp_path: Path, monkeypatch: pytest.Mo
 
     uri = str(tmp_path / "mlruns")
     receipt = tca.log_adr0045_mlflow_evidence(
-        tca.compute_gross_and_net_profit_factor([], []),
+        tca.compute_gross_and_net_profit_factor([], [], scope=_scope()),
+        ledger_receipt=_receipt(empty=True),
         tracking_uri=uri,
         experiment_name="empty",
         run_name="empty",
         artifact_dir=tmp_path,
     )
     run = MlflowClient(tracking_uri=uri).get_run(receipt.mlflow_run_id)
-    assert run.data.metrics == {"roundtrip_count": 0, "fee_drag_bps": 0.0}
+    assert run.data.metrics == {"roundtrip_count": 0}
     summary = json.loads((tmp_path / receipt.artifact_path).read_bytes())["summary"]
-    assert summary["gross_pf"] is summary["net_pf"] is None
+    assert summary["gross_pf"] is summary["net_pf"] is summary["fee_drag_bps"] is None
+    assert receipt.ledger_receipt.complete and receipt.ledger_receipt.activity_count == 0
 
 
 def test_risk_kernel_sha256() -> None:
