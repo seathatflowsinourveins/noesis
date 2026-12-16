@@ -116,7 +116,7 @@ _HARNESS_STOP_ADOPTED_CID_RE = re.compile(
     r"^(?:stop|regt-stop|regt-trail|exit-regt-trim|exit-pyr|exit-frac)-(adopted-[A-Za-z0-9._-]+)-[0-9a-fA-F]{8}$"
 )
 _HARNESS_STOP_DECISION_CID_RE = re.compile(
-    r"^(?:stop|regt-stop|regt-trail|exit-regt-trim|exit-pyr|exit-frac)-([A-Za-z0-9._-]+)-[0-9a-fA-F]{8}$"
+    r"^(?:stop|regt-stop|regt-trail|exit-regt-trim|exit-pyr|exit-frac)-(noesis-[A-Za-z0-9._-]+)-[0-9a-fA-F]{8}$"
 )
 _HARNESS_PYRAMID_ADD_UUID_RE = re.compile(rf"^noesis-pyr-({_UUID_RE_STR})-[0-9a-fA-F]{{8}}$")
 _HARNESS_PYRAMID_ADD_CID_RE = re.compile(r"^noesis-pyr-([A-Za-z0-9._-]+)-[0-9a-fA-F]{8}$")
