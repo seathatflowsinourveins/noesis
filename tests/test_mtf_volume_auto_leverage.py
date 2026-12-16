@@ -1271,6 +1271,11 @@ def test_reverse_restart_after_exit_and_during_inflight_order(
     reverse = guards["NVDA"]
     assert reverse.parent.id == orders[0].id and reverse.side == "SHORT"
     assert reverse.reconcile_reverse_decision == guard.reconcile_reverse_decision
+    assert reverse.reverse_scan_decision == {
+        "generated_at_utc": None,
+        "scan_age_seconds": None,
+        "tags": ["scan age"],
+    }
     reverse.lane.trading_client.fill(orders[0].id, "144")
     reverse.fetch()
     positions = runner.refresh_accounts(farm, now, "RTH", publish=False)

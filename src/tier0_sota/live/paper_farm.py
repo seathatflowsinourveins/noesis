@@ -8072,6 +8072,7 @@ class AlpacaPaperLane:
         lineage_depth: int = 0,
         macro_regime: int | None = None,
         reverse_decision: Mapping[str, Any] | None = None,
+        reverse_scan_decision: Mapping[str, Any] | None = None,
         handoff_pending: bool = False,
         entry_plan: PaperLaneEntryPlan | None = None,
         entry_limit_override: Decimal | None = None,
@@ -8571,10 +8572,15 @@ class AlpacaPaperLane:
             json.dumps(
                 {
                     "reconcile_reverse_decision": reverse_decision,
+                    **(
+                        {"reverse_scan_decision": reverse_scan_decision}
+                        if reverse_scan_decision
+                        else {}
+                    ),
                     **({"pending_entry_cid": client_order_id} if handoff_pending else {}),
                 }
             )
-            if reverse_decision is not None or handoff_pending
+            if reverse_decision is not None or reverse_scan_decision is not None or handoff_pending
             else None,
             taken_under_override,
             eff_auto_buy_mode,

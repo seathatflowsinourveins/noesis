@@ -434,6 +434,7 @@ def test_tier3_off_preserves_owner_flatten_first_reverse_and_60s_reentry(
     (tmp_path / "live_whole_market_movers_manifest.json").write_text(
         json.dumps(
             {
+                "generated_at_utc": sim.now.isoformat(),
                 "entries": [
                     {
                         **MOVER_ADMISSION_EVIDENCE,
@@ -442,7 +443,7 @@ def test_tier3_off_preserves_owner_flatten_first_reverse_and_60s_reentry(
                         "session": "OVERNIGHT",
                         "last_price": 100,
                     }
-                ]
+                ],
             }
         ),
         encoding="utf-8",
