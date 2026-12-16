@@ -13,11 +13,13 @@ import hashlib
 import json
 import logging
 import math
+import re
+import sys
 import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -25,7 +27,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import unquote, urlsplit
 
 import polars as pl
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 from tier0_sota.discovery import BAR_DURATION_NS
 from tier0_sota.engine import (
@@ -168,9 +170,44 @@ class ProfitFactorBreakdown(BaseModel):
     order_eligible: Literal[False] = False
 
 
+class LedgerScope(BaseModel):
+    """Expected account and inclusive reporting window, supplied independently of the export."""
+
+    model_config = ConfigDict(
+        frozen=True, strict=True, extra="forbid", revalidate_instances="always"
+    )
+
+    account_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    start: AwareDatetime
+    end: AwareDatetime
+
+
+class LedgerReceipt(BaseModel):
+    """Trusted exporter's assertion over both complete input sets, including empty sets."""
+
+    model_config = ConfigDict(
+        frozen=True, strict=True, extra="forbid", revalidate_instances="always"
+    )
+
+    scope: LedgerScope
+    input_digest_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    roundtrip_count: int = Field(ge=0)
+    activity_count: int = Field(ge=0)
+    complete: bool
+    captured_at: AwareDatetime
+
+    def require_current(self) -> None:
+        """Use the workflow manifest's five-minute freshness budget for the export."""
+        age = datetime.now(UTC) - self.captured_at
+        if not timedelta(0) <= age <= timedelta(minutes=5):
+            raise ValueError("ledger evidence unavailable: stale or future export")
+
+
 class NetProfitFactorSummary(ProfitFactorBreakdown):
     by_origin: dict[str, ProfitFactorBreakdown]
     input_digest_sha256: str
+    scope: LedgerScope | None = None
+    activity_count: int = 0
     live_execution_enabled: Literal[False] = False
 
 
@@ -200,6 +237,50 @@ def _origin(row: Mapping[str, object]) -> str:
     return str(row.get("origin") or row.get("entry_origin") or "").strip()
 
 
+_FINANCING = {"INT", "INTNRA", "INTTW"}
+_COSTS = _FINANCING | {"FEE", "CFEE", "PTC", "PTR", "DIVFEE", "BORROW", "SEC", "TAF"}
+# Principal, distributions (including dividend withholding), and corporate actions
+# are outside realized trading costs. A cash journal is not evidence of its purpose.
+_NON_COSTS = {
+    "FILL",
+    "ACATC",
+    "ACATS",
+    "CGD",
+    "CSD",
+    "CSW",
+    "DIV",
+    "DIVCGL",
+    "DIVCGS",
+    "DIVFT",
+    "DIVNRA",
+    "DIVROC",
+    "DIVTW",
+    "DIVTXEX",
+    "FOPT",
+    "JNLS",
+    "MA",
+    "NC",
+    "OPASN",
+    "OPCA",
+    "OPCSH",
+    "OPEXC",
+    "OPEXP",
+    "OPTRD",
+    "OPXRC",
+    "REORG",
+    "SC",
+    "SPIN",
+    "SPLIT",
+    "SSO",
+    "SSP",
+}
+_SHORT_CHARGE = re.compile(
+    r"\b(?:HTB|ETB|locate|(?:hard|easy)[ -]to[ -]borrow|(?:short|stock|share|securities)"
+    r"[ -]+(?:borrow(?:ing)?|loan)|borrow[ -]+fee)\b",
+    re.IGNORECASE,
+)
+
+
 def _allocate_cost(trades: Sequence[_Roundtrip], row: Mapping[str, object], kind: str) -> None:
     # Cash flows are positive for credits. Explicit costs are negative for reversals.
     if row.get("net_amount") is not None:
@@ -208,14 +289,14 @@ def _allocate_cost(trades: Sequence[_Roundtrip], row: Mapping[str, object], kind
         amount = row.get("amount_usd")
         if amount is None:
             amount = row.get("amount")
-        if kind == "CFEE" and amount is None and "net_amount" in row:
+        if kind == "CFEE" and amount is None and ("net_amount" in row or "qty" in row):
             return  # In-kind fee with no USD cash flow or supplied USD valuation.
         cost = _money(amount)
     if kind == "CFEE" and not cost:
         return
-    # Alpaca can also post a stock borrow fee as a USD FEE.
     borrow = kind == "BORROW" or (
-        kind == "FEE" and "STOCK BORROW" in str(row.get("description") or "").upper()
+        kind in {"FEE", "PTC", "PTR"}
+        and bool(_SHORT_CHARGE.search(str(row.get("description") or "")))
     )
     identifier = str(row.get("roundtrip_id") or "")
     origin = _origin(row)
@@ -223,7 +304,7 @@ def _allocate_cost(trades: Sequence[_Roundtrip], row: Mapping[str, object], kind
     matches = [
         t
         for t in trades
-        if kind == "INT"
+        if kind in _FINANCING
         or (
             (not identifier or t.identifier == identifier)
             and (not origin or t.origin == origin)
@@ -259,9 +340,7 @@ def _pf_breakdown(trades: Sequence[_Roundtrip]) -> ProfitFactorBreakdown:
         net_loss += max(-net, 0)
         notional += trade.notional or 0
     drag = None
-    if not fees + borrow:
-        drag = 0.0
-    elif notional and all(t.notional is not None for t in trades):
+    if notional and all(t.notional is not None for t in trades):
         drag = float((fees + borrow) * 10_000 / notional)
     return ProfitFactorBreakdown(
         roundtrip_count=len(trades),
@@ -280,13 +359,15 @@ def _pf_breakdown(trades: Sequence[_Roundtrip]) -> ProfitFactorBreakdown:
 def compute_gross_and_net_profit_factor(
     roundtrips: Sequence[Mapping[str, object]],
     activities: Sequence[Mapping[str, object] | BaseActivity],
+    *,
+    scope: LedgerScope | None = None,
 ) -> NetProfitFactorSummary:
     """Reconcile one account/window of pre-charge realized P&L against its activities.
 
-    Use realized_pnl_usd and positive entry notional_usd. Pool account INT across
+    Use realized_pnl_usd and positive entry notional_usd. Pool INT and its withholding across
     all trades as financing in total_fees_usd. Match other charges by roundtrip_id,
     origin and symbol, limiting stock borrow to shorts. Split pooled costs by notional
-    (equally if incomplete). With incomplete notional, nonzero drag in bps is unknown.
+    (equally if incomplete). With incomplete or zero notional, drag in bps is unknown.
     Credits reverse costs. Exclude in-kind CFEE without a USD amount from cash P&L.
     """
     trades: list[_Roundtrip] = []
@@ -321,16 +402,38 @@ def compute_gross_and_net_profit_factor(
         if not isinstance(raw_kind, str) or not raw_kind.strip():
             raise ValueError("missing activity type")
         kind = raw_kind.strip().upper()
-        if kind not in {"FEE", "CFEE", "INT", "BORROW", "SEC", "TAF"}:
-            continue
         activity_id = str(record.get("id") or "")
         if activity_id and activity_id in activity_ids:
             raise ValueError("duplicate account activity")
         activity_ids.add(activity_id)
+        if kind in _NON_COSTS:
+            continue
+        if kind not in _COSTS:
+            raise ValueError("unclassified account activity requires reconciliation")
         _allocate_cost(trades, record, kind)
     # Bind the submitted ledger, including IDs, without persisting the raw rows in MLflow.
+    ledger: dict[str, object] = {
+        "roundtrips": [dict(row) for row in roundtrips],
+        "activities": records,
+    }
+    if scope is not None:
+        scope = LedgerScope.model_validate(scope)
+        if scope.start >= scope.end:
+            raise ValueError("invalid ledger window")
+        for entry in (*roundtrips, *records):
+            account = entry.get("account_id")
+            if (
+                account is not None
+                and hashlib.sha256(str(account).encode()).hexdigest() != scope.account_sha256
+            ):
+                raise ValueError("account outside ledger scope")
+            if entry.get("date") is not None:
+                day = date.fromisoformat(str(entry["date"]))
+                if not scope.start.date() <= day <= scope.end.date():
+                    raise ValueError("date outside ledger scope")
+        ledger["scope"] = scope.model_dump(mode="json")
     inputs = json.dumps(
-        {"roundtrips": [dict(row) for row in roundtrips], "activities": records},
+        ledger,
         sort_keys=True,
         separators=(",", ":"),
         allow_nan=False,
@@ -340,6 +443,8 @@ def compute_gross_and_net_profit_factor(
         **_pf_breakdown(trades).model_dump(),
         by_origin={origin: _pf_breakdown(group) for origin, group in groups.items()},
         input_digest_sha256=hashlib.sha256(inputs.encode()).hexdigest(),
+        scope=scope,
+        activity_count=len(records),
     )
 
 
@@ -357,18 +462,34 @@ class Adr0045EvidenceReceipt(BaseModel):
     input_digest_sha256: str
     artifact_path: str
     artifact_sha256: str
+    ledger_receipt: LedgerReceipt
     schema_version: Literal["tier0.adr0045-evidence.v1"] = _EVIDENCE_SCHEMA
     order_eligible: Literal[False] = False
 
 
-def _require_local_mlflow_uri(uri: str | None, *, artifact: bool = False) -> None:
-    """Allow local paths and exact loopback authorities, including MLflow's local proxy."""
+def _require_native_directory(path: Path) -> None:
+    from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
+
+    raw = str(path)
+    if raw.startswith("//") or "\\" in raw or urlsplit(raw).scheme or raw != raw.strip():
+        raise ValueError("MLflow requires native storage")
+    resolved = path.resolve()
+    if re.match(r"^/mnt/[a-z](?:/|$)", str(resolved), re.IGNORECASE):
+        raise ValueError("MLflow requires native storage")
+    mountinfo = Path("/proc/self/mountinfo") if sys.platform == "linux" else None
+    check = validate_operational_data_root_filesystem(resolved, mountinfo_path=mountinfo)
+    if not check["ok"]:
+        raise ValueError(f"MLflow requires native storage: {check['reason']}")
+
+
+def _require_local_mlflow_uri(uri: str | None, *, artifact: bool = False) -> Path | None:
+    """Validate the client hop. A loopback proxy cannot attest its artifact backing."""
     kind = "artifact" if artifact else "tracking"
-    error = f"MLflow {kind} URI must be a local path, file URI or loopback HTTP(S) URL"
+    error = f"MLflow {kind} URI must be a local path or file URI"
+    if not artifact:
+        error += " or loopback HTTP(S) URL"
     if not uri or uri != uri.strip() or any(ord(c) < 32 for c in uri):
         raise ValueError(error)
-    if len(Path(uri).drive) == 2 and Path(uri).is_absolute():
-        return  # Native Windows drive path, excluding network shares.
     parts = urlsplit(uri)
     path = unquote(parts.path)
     if "\\" in unquote(uri) or path.startswith("//") or parts.query or parts.fragment:
@@ -380,25 +501,25 @@ def _require_local_mlflow_uri(uri: str | None, *, artifact: bool = False) -> Non
         and not uri.startswith("//")
         and "://" not in uri
         and uri not in {"databricks", "databricks-uc", "uc"}
-    ):
-        return
-    if (
+    ) or (
         parts.scheme == "file"
         and parts.netloc.lower() in {"", "localhost", "127.0.0.1"}
         and path.startswith("/")
     ):
-        return
+        from mlflow.utils.file_utils import local_file_uri_to_path
+
+        local = Path(local_file_uri_to_path(uri))
+        _require_native_directory(local)
+        return local
     if (
-        parts.scheme in {"http", "https"}
+        not artifact
+        and parts.scheme in {"http", "https"}
         and parts.hostname in {"localhost", "127.0.0.1"}
         and parts.username is None
         and parts.port != 0
         and not parts.netloc.endswith(":")
     ):
-        return
-    # With no authority, the artifact proxy inherits the validated tracking host.
-    if artifact and parts.scheme == "mlflow-artifacts" and not parts.netloc:
-        return
+        return None
     raise ValueError(error)
 
 
@@ -409,30 +530,51 @@ def log_adr0045_mlflow_evidence(
     experiment_name: str,
     run_name: str,
     artifact_dir: Path,
+    ledger_receipt: LedgerReceipt | None = None,
 ) -> Adr0045EvidenceReceipt:
     """Log advisory evidence without changing the process-wide active run or experiment.
 
     MLflow 3.18 requires MLFLOW_ALLOW_FILE_STORE=true for file tracking. Undefined
     metrics remain JSON null and are omitted from the numeric time series.
+    Supply a separate complete export receipt for the scoped ledger. Its capture
+    time attests to extraction freshness, not the age of the historical trades.
     """
     if not tracking_uri.strip() or not experiment_name.strip() or not run_name.strip():
         raise ValueError("explicit tracking URI, experiment and run names required")
-    _require_local_mlflow_uri(tracking_uri)
+    tracker = _require_local_mlflow_uri(tracking_uri)
+    _require_native_directory(artifact_dir)
+    if ledger_receipt is None or summary.scope is None:
+        raise ValueError("ledger evidence unavailable: missing receipt or scope")
+    ledger_receipt = LedgerReceipt.model_validate(ledger_receipt)
+    ledger_receipt.require_current()
+    if (
+        not ledger_receipt.complete
+        or ledger_receipt.scope != summary.scope
+        or ledger_receipt.input_digest_sha256 != summary.input_digest_sha256
+        or ledger_receipt.roundtrip_count != summary.roundtrip_count
+        or ledger_receipt.activity_count != summary.activity_count
+        or not summary.scope.start < summary.scope.end <= ledger_receipt.captured_at
+    ):
+        raise ValueError("ledger evidence unavailable: incomplete or mismatched receipt")
     from mlflow import MlflowClient
 
     client = MlflowClient(tracking_uri=tracking_uri)
     experiment = client.get_experiment_by_name(experiment_name)
-    if experiment is not None and experiment.lifecycle_stage == "deleted":
+    if experiment is None:
+        experiment = client.get_experiment(client.create_experiment(experiment_name))
+    if experiment.lifecycle_stage != "active":
         raise ValueError("cannot log evidence to a deleted MLflow experiment")
-    experiment_id = (
-        experiment.experiment_id if experiment else client.create_experiment(experiment_name)
-    )
+    experiment_id = experiment.experiment_id
+    if tracker is not None:
+        _require_native_directory(tracker / experiment_id)
+    _require_local_mlflow_uri(experiment.artifact_location, artifact=True)
     payload = {
         "schema_version": _EVIDENCE_SCHEMA,
         "experiment_id": experiment_id,
         "tracking_uri": tracking_uri,
         "input_digest_sha256": summary.input_digest_sha256,
-        "summary": summary.model_dump(),
+        "summary": summary.model_dump(mode="json"),
+        "ledger_receipt": ledger_receipt.model_dump(mode="json"),
         "live_execution_enabled": False,
         "order_eligible": False,
     }
@@ -466,10 +608,11 @@ def log_adr0045_mlflow_evidence(
             if value is not None:
                 client.log_metric(run_id, key, float(value), synchronous=True)
         client.log_artifact(run_id, str(path))
-        with TemporaryDirectory() as destination:
+        with TemporaryDirectory(dir=artifact_dir) as destination:
             downloaded = client.download_artifacts(run_id, path.name, dst_path=destination)
             if hashlib.sha256(Path(downloaded).read_bytes()).hexdigest() != digest:
                 raise ValueError("MLflow artifact digest mismatch")
+        ledger_receipt.require_current()
     except Exception:
         client.set_terminated(run_id, status="FAILED")
         raise
@@ -481,6 +624,7 @@ def log_adr0045_mlflow_evidence(
         input_digest_sha256=summary.input_digest_sha256,
         artifact_path=path.name,
         artifact_sha256=digest,
+        ledger_receipt=ledger_receipt,
     )
 
 

@@ -410,9 +410,9 @@ why = "Enforces bounded low-cardinality OTel/Prometheus GenAI model attributes u
 [files."src/tier0_sota/live/tca_parity.py"]
 how = "integrate"
 upstream = "nautilus_trader"
-secondary_upstreams = ["duckdb", "polars", "pydantic"]
-feature = "Shadow-replay live/paper-vs-backtest TCA parity reconciliation replaying Paper Farm fills & tape through NautilusTrader v2 BacktestNode/BacktestEngine -> stratified tca_parity_reconciliation_manifest.json (symbol, session_bucket[PRE/RTH/AFTER/OVN], order_type, leg[LONG/SHORT]) & closed-loop FillModel/BE+fee recommendations"
-why = "Closes the live/paper-to-simulation execution calibration loop directly inside NautilusTrader v2 and read-only per-lane DuckDB ledgers"
+secondary_upstreams = ["duckdb", "polars", "pydantic", "alpaca-py", "mlflow"]
+feature = "NautilusTrader v2 shadow replay and stratified TCA calibration, signed Alpaca activity reconciliation by origin, and advisory ADR-0045 evidence via MlflowClient"
+why = "Compare fills with simulation, distinguish short borrow from account costs, and verify scoped ledger receipts and native artifact readback without publishing raw activities or changing order eligibility"
 
 [files."src/tier0_sota/live/compounding_feedback.py"]
 how = "integrate"
