@@ -783,6 +783,8 @@ ALPACA_LANE_PROFILES: dict[str, dict[str, Any]] = {
 }
 
 _ENTRY_REJECT_CAUSE_PREFIX = "ENTRY_REJECTED_HTTP_"
+LEDGER_ENTRY_ORDER_NOT_AT_BROKER = "LEDGER_ENTRY_ORDER_NOT_AT_BROKER"
+ORPHAN_STOP_LEG_RELEASED_CAUSE = "ORPHAN_STOP_LEG_RELEASED"
 
 
 def _entry_refusal_http(exc: APIError) -> int | None:
@@ -1684,6 +1686,19 @@ def _ensure_entry_decisions_table(conn: duckdb.DuckDBPyConnection) -> None:
     )
     for add_column in _ENTRY_DECISION_TIER_COLUMN_DDL:
         conn.execute(add_column)
+
+
+def _ensure_entry_decisions_quarantine_table(conn: duckdb.DuckDBPyConnection) -> None:
+    """Quarantine table for paper ledger entry rows whose entry order is 404 and position flat."""
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS paper_entry_decisions_quarantine ("
+        "client_order_id VARCHAR PRIMARY KEY, account VARCHAR, symbol VARCHAR, side VARCHAR, "
+        "session VARCHAR, origin VARCHAR, entry_authority VARCHAR, "
+        "decision_price DECIMAL(18,6), initial_stop DECIMAL(18,6), active_stop DECIMAL(18,6), "
+        "entry_qty DECIMAL(18,6), decided_at TIMESTAMPTZ, "
+        "quarantined_at TIMESTAMPTZ DEFAULT current_timestamp, "
+        "quarantine_reason VARCHAR NOT NULL, row_json VARCHAR)"
+    )
 
 
 def _ensure_supervised_stops_table(conn: duckdb.DuckDBPyConnection) -> None:
@@ -7256,6 +7271,12 @@ class AlpacaPaperLane:
     order_remaining_low: bool = field(default=False, init=False)
     # PAPER-only legacy pacing inputs (not observations; never published as a response).
     _paper_pacing_headers: tuple[int | None, int | None] = field(default=(None, None), init=False)
+    # Item 1228: runtime telemetry for quarantined ghost rows, orphan stop releases, and deferrals.
+    last_ghost_row_quarantine: dict[str, Any] | None = field(default=None, init=False, repr=False)
+    last_orphan_stop_leg_release: dict[str, Any] | None = field(
+        default=None, init=False, repr=False
+    )
+    last_ledger_reconcile_deferral_reason: str | None = field(default=None, init=False, repr=False)
 
     def _attach_ratelimit_header_hook(self) -> None:
         """ADR-0046 S5: pinned private alpaca-py 0.45.0 Session until U1 exposes headers."""
