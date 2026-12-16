@@ -227,6 +227,7 @@ def test_zero_hooks_and_native_uv_mcp_parity_across_5_configs() -> None:
                 "--no-sync",
                 "python",
                 "scripts/nautilus_mcp_server.py",
+                "--read-only",
             ]
             assert section["edgartools"]["command"] == ["uv", "run", "--no-sync", "edgartools-mcp"]
         else:
@@ -236,6 +237,7 @@ def test_zero_hooks_and_native_uv_mcp_parity_across_5_configs() -> None:
                 "--no-sync",
                 "python",
                 "scripts/nautilus_mcp_server.py",
+                "--read-only",
             ]
             assert section["edgartools"]["command"] == "uv"
             assert section["edgartools"]["args"] == ["run", "--no-sync", "edgartools-mcp"]

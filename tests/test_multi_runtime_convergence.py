@@ -302,13 +302,18 @@ def test_antigravity_health_and_run_failover_check_with_omniroute(
 
 
 def test_multi_model_ci_workflow_defaults_away_from_loopback_omniroute() -> None:
-    """R8: multi-model-sota.yml defaults to all-available and falls back from loopback URLs."""
+    """R8: multi-model-sota.yml defaults to all-available and rejects loopback/plaintext URLs."""
+    import os
+    import shutil
+    import subprocess
+    import sys
+
+    import yaml
+
     wf_text = (REPO_ROOT / ".github" / "workflows" / "multi-model-sota.yml").read_text(
         encoding="utf-8"
     )
     assert "default: all-available" in wf_text
-    assert "http://127.0.0.1*" in wf_text
-    assert "http://localhost*" in wf_text
     assert "ANTHROPIC_API_KEY" in wf_text
     assert "OPENAI_API_KEY" in wf_text
     assert "GEMINI_API_KEY" in wf_text
@@ -316,6 +321,58 @@ def test_multi_model_ci_workflow_defaults_away_from_loopback_omniroute() -> None
     assert (
         "google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489" in wf_text
     )
+    doc = yaml.safe_load(wf_text)
+    bash_bin = shutil.which("bash") or "/bin/bash"
+    py_dir = str(pathlib.Path(sys.executable).parent)
+    clean_path = os.pathsep.join(
+        [
+            py_dir,
+            *(p for p in os.environ.get("PATH", "").split(os.pathsep) if "mise/shims" not in p),
+        ]
+    )
+    for job_name in (
+        "claude-omniroute-or-anthropic-banked",
+        "codex-omniroute-or-openai",
+        "gemini-omniroute",
+    ):
+        auth_run = next(
+            str(s["run"]) for s in doc["jobs"][job_name]["steps"] if s.get("id") == "auth-check"
+        )
+        fn_start = auth_run.index("is_remote_https_omniroute()")
+        fn_end = auth_run.index("\n}\n", fn_start) + 3
+        fn = auth_run[fn_start:fn_end]
+        for bad_url in (
+            "http://127.0.0.1:20128/v1",
+            "http://localhost:20128/v1",
+            "http://omniroute.example.com/v1",
+            "https://127.0.0.1:20128/v1",
+        ):
+            r = subprocess.run(
+                [bash_bin, "-euo", "pipefail", "-c", f"{fn}\nis_remote_https_omniroute"],
+                env={
+                    **os.environ,
+                    "PATH": clean_path,
+                    "OMNIROUTE_API_KEY": "synthetic",
+                    "OMNIROUTE_BASE_URL": bad_url,
+                },
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert r.returncode != 0, f"{job_name} unexpectedly admitted {bad_url}"
+        ok = subprocess.run(
+            [bash_bin, "-euo", "pipefail", "-c", f"{fn}\nis_remote_https_omniroute"],
+            env={
+                **os.environ,
+                "PATH": clean_path,
+                "OMNIROUTE_API_KEY": "synthetic",
+                "OMNIROUTE_BASE_URL": "https://omniroute.example.com/v1",
+            },
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ok.returncode == 0, f"{job_name} unexpectedly rejected valid https URL: {ok.stderr}"
 
 
 def test_probe_xerj_version_parity_and_pi_project_trust(

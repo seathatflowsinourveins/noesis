@@ -1,7 +1,7 @@
 # Upstream directives:
-#   - https://github.com/anthropics/claude-code-action (remote OmniRoute via OMNIROUTE_API_KEY + non-loopback OMNIROUTE_BASE_URL, or automatic fallback to banked ANTHROPIC_API_KEY on GitHub-hosted runners)
-#   - https://github.com/openai/codex-action (remote OmniRoute via OMNIROUTE_API_KEY + non-loopback OMNIROUTE_BASE_URL, or direct OPENAI_API_KEY)
-#   - https://github.com/google-github-actions/run-gemini-cli (remote https:// OmniRoute in sota-automation, or explicit provider=google-gemini direct GEMINI_API_KEY scoped to protected sota-evals)
+#   - https://github.com/anthropics/claude-code-action (remote https:// OmniRoute via OMNIROUTE_API_KEY + OMNIROUTE_BASE_URL, or all-available fallback to banked ANTHROPIC_API_KEY on GitHub-hosted runners)
+#   - https://github.com/openai/codex-action (remote https:// OmniRoute via OMNIROUTE_API_KEY + OMNIROUTE_BASE_URL, or direct OPENAI_API_KEY)
+#   - https://github.com/google-github-actions/run-gemini-cli (remote https:// OmniRoute in sota-automation, or explicit provider=google-gemini direct GEMINI_API_KEY scoped to sota-evals)
 
 name: Tier-0 Multi-Model SOTA Automation
 
@@ -18,7 +18,7 @@ on:
         type: string
         default: ""
       effort:
-        description: "Canonical SOTA reasoning effort (xhigh default)"
+        description: "Canonical SOTA reasoning effort (xhigh default; forwarded to Claude and Codex; run-gemini-cli@f77273f4 does not accept an effort input)"
         type: choice
         options: [xhigh, high, medium]
         default: xhigh
@@ -35,7 +35,7 @@ permissions: {}
 
 jobs:
   claude-omniroute-or-anthropic-banked:
-    name: Claude Code (Remote OmniRoute / Banked Anthropic SOTA)
+    name: Claude Code (Remote HTTPS OmniRoute / Banked Anthropic SOTA)
     if: inputs.provider == 'all-available' || inputs.provider == 'omniroute' || inputs.provider == 'anthropic-banked-sota'
     runs-on: ubuntu-latest
     environment: sota-automation
@@ -49,7 +49,7 @@ jobs:
         with:
           egress-policy: audit
 
-      - name: Select Remote OmniRoute or Banked Anthropic SOTA secret cleanly
+      - name: Select Remote HTTPS OmniRoute or Banked Anthropic SOTA secret cleanly
         id: auth-check
         shell: bash
         env:
@@ -61,6 +61,13 @@ jobs:
           OMNIROUTE_BASE_URL: ${{ secrets.OMNIROUTE_BASE_URL }}
         run: |
           set -euo pipefail
+          case "$PROVIDER_CHOICE" in
+            all-available|omniroute|anthropic-banked-sota) ;;
+            *)
+              echo "Invalid provider input for Claude lane: $PROVIDER_CHOICE" >&2
+              exit 2
+              ;;
+          esac
           case "$EFFORT_INPUT" in
             xhigh|high|medium) ;;
             *)
@@ -68,24 +75,53 @@ jobs:
               exit 2
               ;;
           esac
-          if [[ -n "$MODEL_INPUT" ]] && [[ ! "$MODEL_INPUT" =~ ^[A-Za-z0-9._:/\[\]-]+$ ]]; then
+          if [[ -n "$MODEL_INPUT" ]] && [[ ! "$MODEL_INPUT" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; then
             echo "Invalid model override characters rejected" >&2
             exit 2
           fi
-          is_remote_omniroute() {
+          is_remote_https_omniroute() {
             [ -n "$OMNIROUTE_API_KEY" ] || return 1
             [ -n "$OMNIROUTE_BASE_URL" ] || return 1
-            case "$OMNIROUTE_BASE_URL" in
-              http://127.0.0.1*|https://127.0.0.1*|http://localhost*|https://localhost*|http://\[::1\]*|https://\[::1\]*)
-                return 1
-                ;;
-              http://*|https://*)
-                return 0
-                ;;
-              *)
-                return 1
-                ;;
-            esac
+            python3 -I -c '
+          import ipaddress, os, socket, sys, urllib.parse
+          raw = os.environ.get("OMNIROUTE_BASE_URL", "")
+          if (
+              not raw
+              or not raw.isascii()
+              or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in raw)
+              or "%" in raw
+              or "\\" in raw
+          ):
+              sys.exit(1)
+          try:
+              u = urllib.parse.urlsplit(raw)
+              _ = u.port
+          except ValueError:
+              sys.exit(1)
+          if u.scheme.lower() != "https" or u.username is not None or u.password is not None:
+              sys.exit(1)
+          host = (u.hostname or "").strip().lower().rstrip(".")
+          if not host or host == "localhost" or host.endswith(".localhost"):
+              sys.exit(1)
+          ip = None
+          if "[" in u.netloc or "]" in u.netloc or ":" in host:
+              try:
+                  ip = ipaddress.ip_address(host)
+              except ValueError:
+                  sys.exit(1)
+          else:
+              try:
+                  ip = ipaddress.ip_address(host)
+              except ValueError:
+                  try:
+                      ip = ipaddress.IPv4Address(socket.inet_aton(host))
+                  except OSError:
+                      ip = None
+          if ip is None:
+              sys.exit(0)
+          eff = ip.ipv4_mapped if getattr(ip, "ipv4_mapped", None) is not None else ip
+          sys.exit(0 if eff.is_global else 1)
+          '
           }
           if [[ -n "$MODEL_INPUT" ]]; then
             claude_args_omniroute="--model ${MODEL_INPUT} --effort ${EFFORT_INPUT}"
@@ -106,23 +142,46 @@ jobs:
             else
               echo "has_key=false" >> "$GITHUB_OUTPUT"
               echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-              route_label="skipped (ANTHROPIC_API_KEY unset)"
-              echo "Skipped banked Anthropic SOTA lane cleanly: configure ANTHROPIC_API_KEY."
+              route_label="failed (explicit provider=anthropic-banked-sota requires ANTHROPIC_API_KEY)"
+              {
+                echo "### Claude Code SOTA Routing"
+                echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
+                echo "- **Selected Route:** \`${route_label}\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "FAIL: explicit provider=anthropic-banked-sota requires ANTHROPIC_API_KEY (fail-closed)." >&2
+              exit 1
             fi
-          elif is_remote_omniroute; then
+          elif [ "$PROVIDER_CHOICE" = "omniroute" ]; then
+            if is_remote_https_omniroute; then
+              echo "has_key=true" >> "$GITHUB_OUTPUT"
+              echo "use_omniroute=true" >> "$GITHUB_OUTPUT"
+              route_label="remote-https-omniroute (args=${claude_args_omniroute})"
+            else
+              echo "has_key=false" >> "$GITHUB_OUTPUT"
+              echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
+              route_label="failed (explicit provider=omniroute requires valid https:// remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY)"
+              {
+                echo "### Claude Code SOTA Routing"
+                echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
+                echo "- **Selected Route:** \`${route_label}\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "FAIL: explicit provider=omniroute requires valid https:// remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY; no fallback permitted." >&2
+              exit 1
+            fi
+          elif is_remote_https_omniroute; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
             echo "use_omniroute=true" >> "$GITHUB_OUTPUT"
-            route_label="remote-omniroute (args=${claude_args_omniroute})"
+            route_label="remote-https-omniroute (args=${claude_args_omniroute})"
           elif [ -n "$ANTHROPIC_API_KEY" ]; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
             echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
             route_label="anthropic-banked-sota fallback (args=${claude_args_banked})"
-            echo "OmniRoute URL unset or loopback on ubuntu-latest; falling back gracefully to banked ANTHROPIC_API_KEY."
+            echo "OmniRoute URL unset or non-remote on ubuntu-latest; falling back gracefully under all-available to banked ANTHROPIC_API_KEY."
           else
             echo "has_key=false" >> "$GITHUB_OUTPUT"
             echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-            route_label="skipped (no remote OmniRoute or banked Anthropic key)"
-            echo "Skipped Claude lane cleanly: configure a remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY or banked ANTHROPIC_API_KEY."
+            route_label="skipped (all-available: no remote https:// OmniRoute or banked Anthropic key)"
+            echo "Skipped Claude lane cleanly under all-available: configure remote https:// OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY or banked ANTHROPIC_API_KEY."
           fi
           {
             echo "### Claude Code SOTA Routing"
@@ -163,7 +222,7 @@ jobs:
           prompt: ${{ inputs.task }}
 
   codex-omniroute-or-openai:
-    name: OpenAI Codex (Remote OmniRoute / Direct OpenAI)
+    name: OpenAI Codex (Remote HTTPS OmniRoute / Direct OpenAI)
     if: inputs.provider == 'all-available' || inputs.provider == 'omniroute' || inputs.provider == 'openai-codex'
     runs-on: ubuntu-latest
     environment: sota-automation
@@ -176,7 +235,7 @@ jobs:
         with:
           egress-policy: audit
 
-      - name: Select Remote OmniRoute or Direct OpenAI secret cleanly
+      - name: Select Remote HTTPS OmniRoute or Direct OpenAI secret cleanly
         id: auth-check
         shell: bash
         env:
@@ -188,6 +247,13 @@ jobs:
           OMNIROUTE_BASE_URL: ${{ secrets.OMNIROUTE_BASE_URL }}
         run: |
           set -euo pipefail
+          case "$PROVIDER_CHOICE" in
+            all-available|omniroute|openai-codex) ;;
+            *)
+              echo "Invalid provider input for Codex lane: $PROVIDER_CHOICE" >&2
+              exit 2
+              ;;
+          esac
           case "$EFFORT_INPUT" in
             xhigh|high|medium) ;;
             *)
@@ -195,24 +261,53 @@ jobs:
               exit 2
               ;;
           esac
-          if [[ -n "$MODEL_INPUT" ]] && [[ ! "$MODEL_INPUT" =~ ^[A-Za-z0-9._:/\[\]-]+$ ]]; then
+          if [[ -n "$MODEL_INPUT" ]] && [[ ! "$MODEL_INPUT" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; then
             echo "Invalid model override characters rejected" >&2
             exit 2
           fi
-          is_remote_omniroute() {
+          is_remote_https_omniroute() {
             [ -n "$OMNIROUTE_API_KEY" ] || return 1
             [ -n "$OMNIROUTE_BASE_URL" ] || return 1
-            case "$OMNIROUTE_BASE_URL" in
-              http://127.0.0.1*|https://127.0.0.1*|http://localhost*|https://localhost*|http://\[::1\]*|https://\[::1\]*)
-                return 1
-                ;;
-              http://*|https://*)
-                return 0
-                ;;
-              *)
-                return 1
-                ;;
-            esac
+            python3 -I -c '
+          import ipaddress, os, socket, sys, urllib.parse
+          raw = os.environ.get("OMNIROUTE_BASE_URL", "")
+          if (
+              not raw
+              or not raw.isascii()
+              or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in raw)
+              or "%" in raw
+              or "\\" in raw
+          ):
+              sys.exit(1)
+          try:
+              u = urllib.parse.urlsplit(raw)
+              _ = u.port
+          except ValueError:
+              sys.exit(1)
+          if u.scheme.lower() != "https" or u.username is not None or u.password is not None:
+              sys.exit(1)
+          host = (u.hostname or "").strip().lower().rstrip(".")
+          if not host or host == "localhost" or host.endswith(".localhost"):
+              sys.exit(1)
+          ip = None
+          if "[" in u.netloc or "]" in u.netloc or ":" in host:
+              try:
+                  ip = ipaddress.ip_address(host)
+              except ValueError:
+                  sys.exit(1)
+          else:
+              try:
+                  ip = ipaddress.ip_address(host)
+              except ValueError:
+                  try:
+                      ip = ipaddress.IPv4Address(socket.inet_aton(host))
+                  except OSError:
+                      ip = None
+          if ip is None:
+              sys.exit(0)
+          eff = ip.ipv4_mapped if getattr(ip, "ipv4_mapped", None) is not None else ip
+          sys.exit(0 if eff.is_global else 1)
+          '
           }
           codex_direct_model="${MODEL_INPUT:-gpt-6.3-astra}"
           codex_omniroute_model="${MODEL_INPUT}"
@@ -229,23 +324,46 @@ jobs:
             else
               echo "has_key=false" >> "$GITHUB_OUTPUT"
               echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-              route_label="skipped (OPENAI_API_KEY unset)"
-              echo "Skipped direct OpenAI Codex lane cleanly: configure OPENAI_API_KEY in repository secrets."
+              route_label="failed (explicit provider=openai-codex requires OPENAI_API_KEY)"
+              {
+                echo "### OpenAI Codex SOTA Routing"
+                echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
+                echo "- **Selected Route:** \`${route_label}\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "FAIL: explicit provider=openai-codex requires OPENAI_API_KEY (fail-closed)." >&2
+              exit 1
             fi
-          elif is_remote_omniroute; then
+          elif [ "$PROVIDER_CHOICE" = "omniroute" ]; then
+            if is_remote_https_omniroute; then
+              echo "has_key=true" >> "$GITHUB_OUTPUT"
+              echo "use_omniroute=true" >> "$GITHUB_OUTPUT"
+              route_label="remote-https-omniroute (model=${codex_omniroute_model:-default}, effort=${EFFORT_INPUT})"
+            else
+              echo "has_key=false" >> "$GITHUB_OUTPUT"
+              echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
+              route_label="failed (explicit provider=omniroute requires valid https:// remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY)"
+              {
+                echo "### OpenAI Codex SOTA Routing"
+                echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
+                echo "- **Selected Route:** \`${route_label}\`"
+              } >> "$GITHUB_STEP_SUMMARY"
+              echo "FAIL: explicit provider=omniroute requires valid https:// remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY; no fallback permitted." >&2
+              exit 1
+            fi
+          elif is_remote_https_omniroute; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
             echo "use_omniroute=true" >> "$GITHUB_OUTPUT"
-            route_label="remote-omniroute (model=${codex_omniroute_model:-default}, effort=${EFFORT_INPUT})"
+            route_label="remote-https-omniroute (model=${codex_omniroute_model:-default}, effort=${EFFORT_INPUT})"
           elif [ -n "$OPENAI_API_KEY" ]; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
             echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
             route_label="openai-codex fallback (model=${codex_direct_model}, effort=${EFFORT_INPUT})"
-            echo "OmniRoute URL unset or loopback on ubuntu-latest; falling back gracefully to direct OPENAI_API_KEY."
+            echo "OmniRoute URL unset or non-remote on ubuntu-latest; falling back gracefully under all-available to direct OPENAI_API_KEY."
           else
             echo "has_key=false" >> "$GITHUB_OUTPUT"
             echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-            route_label="skipped (no remote OmniRoute or OpenAI key)"
-            echo "Skipped Codex lane cleanly: configure a remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY or direct OPENAI_API_KEY."
+            route_label="skipped (all-available: no remote https:// OmniRoute or OpenAI key)"
+            echo "Skipped Codex lane cleanly under all-available: configure remote https:// OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY or direct OPENAI_API_KEY."
           fi
           {
             echo "### OpenAI Codex SOTA Routing"
@@ -318,6 +436,13 @@ jobs:
           OMNIROUTE_BASE_URL: ${{ secrets.OMNIROUTE_BASE_URL }}
         run: |
           set -euo pipefail
+          case "$PROVIDER_CHOICE" in
+            all-available|omniroute) ;;
+            *)
+              echo "Invalid provider input for Gemini OmniRoute lane: $PROVIDER_CHOICE" >&2
+              exit 2
+              ;;
+          esac
           case "$EFFORT_INPUT" in
             xhigh|high|medium) ;;
             *)
@@ -335,7 +460,13 @@ jobs:
             python3 -I -c '
           import ipaddress, os, socket, sys, urllib.parse
           raw = os.environ.get("OMNIROUTE_BASE_URL", "")
-          if not raw or any(c.isspace() for c in raw):
+          if (
+              not raw
+              or not raw.isascii()
+              or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in raw)
+              or "%" in raw
+              or "\\" in raw
+          ):
               sys.exit(1)
           try:
               u = urllib.parse.urlsplit(raw)
@@ -368,14 +499,28 @@ jobs:
           '
           }
           gemini_omniroute_model="${MODEL_INPUT:-gemini-4-neon}"
-          echo "gemini_omniroute_model=${gemini_omniroute_model}" >> "$GITHUB_OUTPUT"
+          started_at_epoch="$(date -u +%s)"
+          {
+            echo "gemini_omniroute_model=${gemini_omniroute_model}"
+            echo "started_at_epoch=${started_at_epoch}"
+          } >> "$GITHUB_OUTPUT"
           if is_remote_https_omniroute; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
-            route_label="remote-https-omniroute (model=${gemini_omniroute_model})"
+            route_label="remote-https-omniroute (model=${gemini_omniroute_model}; effort input not forwarded by run-gemini-cli@f77273f4)"
+          elif [ "$PROVIDER_CHOICE" = "omniroute" ]; then
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+            route_label="failed (explicit provider=omniroute requires valid https:// remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY)"
+            {
+              echo "### Google Gemini CLI SOTA Routing (OmniRoute)"
+              echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
+              echo "- **Selected Route:** \`${route_label}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "FAIL: explicit provider=omniroute requires valid https:// remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY (fail-closed)." >&2
+            exit 1
           else
             echo "has_key=false" >> "$GITHUB_OUTPUT"
-            route_label="skipped (remote https:// OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY required; use provider=google-gemini for sota-evals)"
-            echo "Skipped Gemini OmniRoute lane cleanly: configure https:// OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY, or dispatch provider=google-gemini (sota-evals)."
+            route_label="skipped (all-available: remote https:// OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY unset; use provider=google-gemini for sota-evals)"
+            echo "Skipped Gemini OmniRoute lane cleanly under all-available: configure https:// OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY, or dispatch provider=google-gemini (sota-evals)."
           fi
           {
             echo "### Google Gemini CLI SOTA Routing (OmniRoute)"
@@ -389,6 +534,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # Security invariant: in Gemini CLI 0.72.0, advanced.ignoreLocalEnv=true does NOT suppress
+      # .gemini/.env inside trusted folders (nor $HOME/.env). This post-checkout, pre-trust shell
+      # guard is the sole repo-level control preventing .gemini/.env loading and MUST run after
+      # actions/checkout and before writing trustedFolders.json.
       - name: Trust checkout workspace for headless Gemini CLI 0.72.0
         if: steps.auth-check.outputs.has_key == 'true'
         shell: bash
@@ -400,9 +549,11 @@ jobs:
           fi
           python3 -I -c 'import json, os, pathlib; p = pathlib.Path.home() / ".gemini" / "trustedFolders.json"; p.parent.mkdir(parents=True, exist_ok=True); ws = str(pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()); p.write_text(json.dumps({ws: "TRUST_FOLDER"}, indent=2) + "\n", encoding="utf-8")'
 
-      # Note: run-gemini-cli writes ephemeral runner-local .gemini/ & gemini-artifacts/ files
-      # (never committed or uploaded; upload_artifacts="false", tools.core blocks model-initiated writes/shell/MCP).
+      # Note: run-gemini-cli writes ephemeral runner-local .gemini/settings.json itself, fails on
+      # nonzero CLI exit, and may return plain stdout in outputs.summary without structured JSON.
+      # upload_artifacts="false" keeps artifacts disabled; tools.core/exclude/mcpServers lock read-only.
       - name: Run Google Gemini CLI Action (Remote HTTPS OmniRoute, Read-Only Lockdown)
+        id: run-gemini
         if: steps.auth-check.outputs.has_key == 'true'
         uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
         env:
@@ -417,8 +568,116 @@ jobs:
           settings: '{"advanced":{"ignoreLocalEnv":true},"context":{"fileName":["AGENTS.md","GEMINI.md","REVIEW.md"]},"security":{"auth":{"selectedType":"gemini-api-key"}},"tools":{"core":["read_file","list_directory","glob","grep_search"],"exclude":["run_shell_command","write_file","replace","web_fetch"]},"mcpServers":{}}'
           prompt: ${{ inputs.task }}
 
+      - name: Verify Gemini CLI review output and bind provenance receipt
+        id: verify-output
+        if: steps.auth-check.outputs.has_key == 'true'
+        shell: bash
+        env:
+          GEMINI_SUMMARY: ${{ steps.run-gemini.outputs.summary }}
+          GEMINI_ERROR: ${{ steps.run-gemini.outputs.error }}
+          GEMINI_STEP_OUTCOME: ${{ steps.run-gemini.outcome }}
+          EXPECTED_RUN_ID: ${{ github.run_id }}
+          EXPECTED_RUN_ATTEMPT: ${{ github.run_attempt }}
+          EXPECTED_JOB: ${{ github.job }}
+          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_MODEL: ${{ steps.auth-check.outputs.gemini_omniroute_model }}
+          STARTED_AT_EPOCH: ${{ steps.auth-check.outputs.started_at_epoch }}
+          RECEIPT_PATH: ${{ runner.temp }}/gemini-review-receipt.json
+        run: |
+          set -euo pipefail
+          python3 -I -c '
+          import hashlib, json, os, pathlib, re, subprocess, sys, time
+          raw_receipt = os.environ.get("RECEIPT_PATH", "").strip()
+          receipt_path = pathlib.Path(raw_receipt) if raw_receipt else None
+          if receipt_path is not None and (receipt_path.is_file() or receipt_path.is_symlink()):
+              receipt_path.unlink()
+          def fail(reason: str) -> None:
+              print(f"FAIL: Gemini CI output verification rejected ({reason}).", file=sys.stderr)
+              sys.exit(1)
+          if os.environ.get("GEMINI_STEP_OUTCOME") != "success":
+              fail("non_success_step_outcome")
+          if os.environ.get("GEMINI_ERROR", "").strip():
+              fail("non_empty_action_error_output")
+          run_id = os.environ.get("EXPECTED_RUN_ID", "").strip()
+          run_attempt = os.environ.get("EXPECTED_RUN_ATTEMPT", "").strip()
+          job = os.environ.get("EXPECTED_JOB", "").strip()
+          expected_sha = os.environ.get("EXPECTED_SHA", "").strip().lower()
+          model = os.environ.get("EXPECTED_MODEL", "").strip()
+          if not run_id.isdigit() or not run_attempt.isdigit() or int(run_attempt) < 1:
+              fail("invalid_run_identity")
+          if not job or not model or not re.fullmatch(r"[0-9a-f]{40}", expected_sha):
+              fail("invalid_job_model_or_sha")
+          try:
+              started_epoch = int(os.environ.get("STARTED_AT_EPOCH", ""))
+          except ValueError:
+              fail("invalid_started_at_epoch")
+          now_epoch = int(time.time())
+          if started_epoch <= 0 or now_epoch < started_epoch or (now_epoch - started_epoch) > 3600:
+              fail("stale_or_future_started_at_epoch")
+          ws = os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
+          head_proc = subprocess.run(
+              ["git", "-C", ws, "rev-parse", "HEAD"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          actual_sha = head_proc.stdout.strip().lower()
+          if head_proc.returncode != 0 or actual_sha != expected_sha:
+              fail("workspace_head_sha_mismatch")
+          summary = os.environ.get("GEMINI_SUMMARY", "")
+          stripped = summary.strip()
+          if len(stripped) < 24:
+              fail("absent_blank_or_trivial_summary")
+          lower = stripped.lower()
+          if lower in {"null", "none", "ok", "true", "false", "{}", "[]", "n/a"}:
+              fail("placeholder_summary")
+          if len(re.findall(r"[A-Za-z0-9]{2,}", stripped)) < 4:
+              fail("insufficient_substantive_tokens")
+          first_line = next((ln.strip().lower() for ln in stripped.splitlines() if ln.strip()), "")
+          err_prefixes = (
+              "error:", "fatal:", "exception:", "traceback (most recent call last)",
+              "api error", "authentication failed", "quota exceeded", "rate limit",
+              "unauthorized", "forbidden", "invalid api key", "http 4", "http 5",
+              "401 ", "403 ", "429 ", "500 ", "502 ", "503 ",
+          )
+          if any(first_line.startswith(p) for p in err_prefixes):
+              fail("error_only_summary_payload")
+          if stripped.startswith("{") and stripped.endswith("}"):
+              try:
+                  parsed = json.loads(stripped)
+              except json.JSONDecodeError:
+                  parsed = None
+              if isinstance(parsed, dict) and ("error" in parsed or "errors" in parsed):
+                  fail("error_only_json_summary")
+          digest = hashlib.sha256(summary.encode("utf-8")).hexdigest()
+          receipt = {
+              "schema_version": "tier0.gemini-ci-review-receipt.v1",
+              "status": "verified",
+              "run_id": run_id,
+              "run_attempt": int(run_attempt),
+              "job": job,
+              "commit_sha": actual_sha,
+              "model": model,
+              "started_at_epoch": started_epoch,
+              "verified_at_epoch": now_epoch,
+              "output_sha256": digest,
+              "output_chars": len(stripped),
+          }
+          if receipt_path:
+              receipt_path.parent.mkdir(parents=True, exist_ok=True)
+              receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if summary_file:
+              with open(summary_file, "a", encoding="utf-8") as fh:
+                  fh.write(
+                      f"- **Verified Output Receipt:** status=verified "
+                      f"run={run_id}/{run_attempt} job={job} sha={actual_sha[:12]} "
+                      f"model={model} chars={len(stripped)} sha256={digest[:16]}\n"
+                  )
+          '
+
   gemini-google-banked:
-    name: Google Gemini CLI (Explicit Banked GEMINI_API_KEY via Protected sota-evals)
+    name: Google Gemini CLI (Explicit Banked GEMINI_API_KEY via sota-evals)
     if: inputs.provider == 'google-gemini'
     runs-on: ubuntu-latest
     environment: sota-evals
@@ -441,6 +700,13 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           set -euo pipefail
+          case "$PROVIDER_CHOICE" in
+            google-gemini) ;;
+            *)
+              echo "Invalid provider input for Gemini direct lane: $PROVIDER_CHOICE" >&2
+              exit 2
+              ;;
+          esac
           case "$EFFORT_INPUT" in
             xhigh|high|medium) ;;
             *)
@@ -455,17 +721,27 @@ jobs:
           # Default to canonical frontier gemini-4-neon (matching LLM_HARNESS_MANIFEST.json);
           # pass inputs.model=gemini-3.8-flash for fast-tier runs.
           gemini_direct_model="${MODEL_INPUT:-gemini-4-neon}"
-          echo "gemini_direct_model=${gemini_direct_model}" >> "$GITHUB_OUTPUT"
+          started_at_epoch="$(date -u +%s)"
+          {
+            echo "gemini_direct_model=${gemini_direct_model}"
+            echo "started_at_epoch=${started_at_epoch}"
+          } >> "$GITHUB_OUTPUT"
           if [ -n "$GEMINI_API_KEY" ]; then
             echo "has_key=true" >> "$GITHUB_OUTPUT"
-            route_label="google-gemini via sota-evals (model=${gemini_direct_model})"
+            route_label="google-gemini via sota-evals (model=${gemini_direct_model}; effort input not forwarded by run-gemini-cli@f77273f4)"
           else
             echo "has_key=false" >> "$GITHUB_OUTPUT"
-            route_label="skipped (sota-evals GEMINI_API_KEY unset)"
-            echo "Skipped explicit Google Gemini CLI lane cleanly: configure GEMINI_API_KEY in protected sota-evals environment."
+            route_label="failed (explicit provider=google-gemini requires GEMINI_API_KEY in sota-evals)"
+            {
+              echo "### Google Gemini CLI SOTA Routing (sota-evals)"
+              echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
+              echo "- **Selected Route:** \`${route_label}\`"
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "FAIL: explicit provider=google-gemini requires GEMINI_API_KEY in sota-evals environment (fail-closed)." >&2
+            exit 1
           fi
           {
-            echo "### Google Gemini CLI SOTA Routing (Protected sota-evals)"
+            echo "### Google Gemini CLI SOTA Routing (sota-evals)"
             echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
             echo "- **Selected Route:** \`${route_label}\`"
           } >> "$GITHUB_STEP_SUMMARY"
@@ -476,6 +752,10 @@ jobs:
         with:
           persist-credentials: false
 
+      # Security invariant: in Gemini CLI 0.72.0, advanced.ignoreLocalEnv=true does NOT suppress
+      # .gemini/.env inside trusted folders (nor $HOME/.env). This post-checkout, pre-trust shell
+      # guard is the sole repo-level control preventing .gemini/.env loading and MUST run after
+      # actions/checkout and before writing trustedFolders.json.
       - name: Trust checkout workspace for headless Gemini CLI 0.72.0
         if: steps.auth-check.outputs.has_key == 'true'
         shell: bash
@@ -487,9 +767,11 @@ jobs:
           fi
           python3 -I -c 'import json, os, pathlib; p = pathlib.Path.home() / ".gemini" / "trustedFolders.json"; p.parent.mkdir(parents=True, exist_ok=True); ws = str(pathlib.Path(os.environ["GITHUB_WORKSPACE"]).resolve()); p.write_text(json.dumps({ws: "TRUST_FOLDER"}, indent=2) + "\n", encoding="utf-8")'
 
-      # Note: run-gemini-cli writes ephemeral runner-local .gemini/ & gemini-artifacts/ files
-      # (never committed or uploaded; upload_artifacts="false", tools.core blocks model-initiated writes/shell/MCP).
+      # Note: run-gemini-cli writes ephemeral runner-local .gemini/settings.json itself, fails on
+      # nonzero CLI exit, and may return plain stdout in outputs.summary without structured JSON.
+      # upload_artifacts="false" keeps artifacts disabled; tools.core/exclude/mcpServers lock read-only.
       - name: Run Google Gemini CLI Action (Direct GEMINI_API_KEY, Read-Only Lockdown)
+        id: run-gemini
         if: steps.auth-check.outputs.has_key == 'true'
         uses: google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489 # v0.1.22
         with:
@@ -501,3 +783,111 @@ jobs:
           upload_artifacts: "false"
           settings: '{"advanced":{"ignoreLocalEnv":true},"context":{"fileName":["AGENTS.md","GEMINI.md","REVIEW.md"]},"security":{"auth":{"selectedType":"gemini-api-key"}},"tools":{"core":["read_file","list_directory","glob","grep_search"],"exclude":["run_shell_command","write_file","replace","web_fetch"]},"mcpServers":{}}'
           prompt: ${{ inputs.task }}
+
+      - name: Verify Gemini CLI review output and bind provenance receipt
+        id: verify-output
+        if: steps.auth-check.outputs.has_key == 'true'
+        shell: bash
+        env:
+          GEMINI_SUMMARY: ${{ steps.run-gemini.outputs.summary }}
+          GEMINI_ERROR: ${{ steps.run-gemini.outputs.error }}
+          GEMINI_STEP_OUTCOME: ${{ steps.run-gemini.outcome }}
+          EXPECTED_RUN_ID: ${{ github.run_id }}
+          EXPECTED_RUN_ATTEMPT: ${{ github.run_attempt }}
+          EXPECTED_JOB: ${{ github.job }}
+          EXPECTED_SHA: ${{ github.sha }}
+          EXPECTED_MODEL: ${{ steps.auth-check.outputs.gemini_direct_model }}
+          STARTED_AT_EPOCH: ${{ steps.auth-check.outputs.started_at_epoch }}
+          RECEIPT_PATH: ${{ runner.temp }}/gemini-review-receipt.json
+        run: |
+          set -euo pipefail
+          python3 -I -c '
+          import hashlib, json, os, pathlib, re, subprocess, sys, time
+          raw_receipt = os.environ.get("RECEIPT_PATH", "").strip()
+          receipt_path = pathlib.Path(raw_receipt) if raw_receipt else None
+          if receipt_path is not None and (receipt_path.is_file() or receipt_path.is_symlink()):
+              receipt_path.unlink()
+          def fail(reason: str) -> None:
+              print(f"FAIL: Gemini CI output verification rejected ({reason}).", file=sys.stderr)
+              sys.exit(1)
+          if os.environ.get("GEMINI_STEP_OUTCOME") != "success":
+              fail("non_success_step_outcome")
+          if os.environ.get("GEMINI_ERROR", "").strip():
+              fail("non_empty_action_error_output")
+          run_id = os.environ.get("EXPECTED_RUN_ID", "").strip()
+          run_attempt = os.environ.get("EXPECTED_RUN_ATTEMPT", "").strip()
+          job = os.environ.get("EXPECTED_JOB", "").strip()
+          expected_sha = os.environ.get("EXPECTED_SHA", "").strip().lower()
+          model = os.environ.get("EXPECTED_MODEL", "").strip()
+          if not run_id.isdigit() or not run_attempt.isdigit() or int(run_attempt) < 1:
+              fail("invalid_run_identity")
+          if not job or not model or not re.fullmatch(r"[0-9a-f]{40}", expected_sha):
+              fail("invalid_job_model_or_sha")
+          try:
+              started_epoch = int(os.environ.get("STARTED_AT_EPOCH", ""))
+          except ValueError:
+              fail("invalid_started_at_epoch")
+          now_epoch = int(time.time())
+          if started_epoch <= 0 or now_epoch < started_epoch or (now_epoch - started_epoch) > 3600:
+              fail("stale_or_future_started_at_epoch")
+          ws = os.environ.get("GITHUB_WORKSPACE") or os.getcwd()
+          head_proc = subprocess.run(
+              ["git", "-C", ws, "rev-parse", "HEAD"],
+              capture_output=True,
+              text=True,
+              check=False,
+          )
+          actual_sha = head_proc.stdout.strip().lower()
+          if head_proc.returncode != 0 or actual_sha != expected_sha:
+              fail("workspace_head_sha_mismatch")
+          summary = os.environ.get("GEMINI_SUMMARY", "")
+          stripped = summary.strip()
+          if len(stripped) < 24:
+              fail("absent_blank_or_trivial_summary")
+          lower = stripped.lower()
+          if lower in {"null", "none", "ok", "true", "false", "{}", "[]", "n/a"}:
+              fail("placeholder_summary")
+          if len(re.findall(r"[A-Za-z0-9]{2,}", stripped)) < 4:
+              fail("insufficient_substantive_tokens")
+          first_line = next((ln.strip().lower() for ln in stripped.splitlines() if ln.strip()), "")
+          err_prefixes = (
+              "error:", "fatal:", "exception:", "traceback (most recent call last)",
+              "api error", "authentication failed", "quota exceeded", "rate limit",
+              "unauthorized", "forbidden", "invalid api key", "http 4", "http 5",
+              "401 ", "403 ", "429 ", "500 ", "502 ", "503 ",
+          )
+          if any(first_line.startswith(p) for p in err_prefixes):
+              fail("error_only_summary_payload")
+          if stripped.startswith("{") and stripped.endswith("}"):
+              try:
+                  parsed = json.loads(stripped)
+              except json.JSONDecodeError:
+                  parsed = None
+              if isinstance(parsed, dict) and ("error" in parsed or "errors" in parsed):
+                  fail("error_only_json_summary")
+          digest = hashlib.sha256(summary.encode("utf-8")).hexdigest()
+          receipt = {
+              "schema_version": "tier0.gemini-ci-review-receipt.v1",
+              "status": "verified",
+              "run_id": run_id,
+              "run_attempt": int(run_attempt),
+              "job": job,
+              "commit_sha": actual_sha,
+              "model": model,
+              "started_at_epoch": started_epoch,
+              "verified_at_epoch": now_epoch,
+              "output_sha256": digest,
+              "output_chars": len(stripped),
+          }
+          if receipt_path:
+              receipt_path.parent.mkdir(parents=True, exist_ok=True)
+              receipt_path.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+          summary_file = os.environ.get("GITHUB_STEP_SUMMARY", "")
+          if summary_file:
+              with open(summary_file, "a", encoding="utf-8") as fh:
+                  fh.write(
+                      f"- **Verified Output Receipt:** status=verified "
+                      f"run={run_id}/{run_attempt} job={job} sha={actual_sha[:12]} "
+                      f"model={model} chars={len(stripped)} sha256={digest[:16]}\n"
+                  )
+          '

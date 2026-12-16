@@ -319,7 +319,9 @@ def test_multi_model_sota_workflow_sota_defaults_and_security() -> None:
     omni_gemini_step = next(s for s in gemini_action_steps if "OmniRoute" in s["name"])
     assert omni_gemini_step["env"]["GOOGLE_GEMINI_BASE_URL"] == "${{ secrets.OMNIROUTE_BASE_URL }}"
     assert "gpt-6.3-astra" in raw_text
-    assert r"^[A-Za-z0-9._:/\[\]-]+$" in raw_text
+    assert r"^[A-Za-z0-9][A-Za-z0-9._:/-]*$" in raw_text
+    assert r"^[A-Za-z0-9._:/\[\]-]+$" not in raw_text
+    assert "REVIEW.md" in parsed_g_cfg["context"]["fileName"]
     assert any(str(s.get("uses", "")).startswith("actions/upload-artifact@") for s in codex_steps)
 
 
