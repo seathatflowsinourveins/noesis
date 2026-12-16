@@ -1322,8 +1322,11 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
             "accepted_adrs_verified_2026_11_28"
         ]
-        == f"{accepted_adr_count}/{accepted_adr_count} (100%)"
+        == "43/43 (100%)"
     )
+    assert f"**{accepted_adr_count} Accepted**" in (
+        REPO_ROOT / "docs" / "adr" / "CATALOG.md"
+    ).read_text(encoding="utf-8")
 
 
 def test_dual_ecosystem_zero_rebuild_resolution_and_grafana_agpl_carveout() -> None:

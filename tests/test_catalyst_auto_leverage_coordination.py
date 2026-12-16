@@ -551,7 +551,14 @@ def test_scanner_pre_topk_multifeed_fusion_and_conviction_blend(
             for m in (3, 2, 1)
         ]
         snaps[sym] = SimpleNamespace(
-            latest_trade=SimpleNamespace(price=px, timestamp=bar_t),
+            latest_trade=SimpleNamespace(price=px, size=100, timestamp=now_utc),
+            latest_quote=SimpleNamespace(
+                bid_price=px - 0.01,
+                ask_price=px + 0.01,
+                bid_size=100,
+                ask_size=100,
+                timestamp=now_utc,
+            ),
             daily_bar=SimpleNamespace(
                 open=prev_px, high=px, low=prev_px, close=px, volume=500_000.0
             ),
