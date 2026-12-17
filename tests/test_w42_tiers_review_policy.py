@@ -1991,6 +1991,187 @@ def test_w4_sentinel_4_serialization_and_accounting_gaps_tooldef_pydantic_cache_
     assert len(sync_calls) == 0 and len(async_calls) == 0 and len(dispatches) == 0
 
 
+def test_w4_sentinel_3_final_edge_cases_toctou_ttl_rank_and_json_string_framing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close all 3 Astra #140 P1 edge cases: Inspect ToolSource TOCTOU + fail-closed resolution,
+    strict numeric cache TTL ranking (1h rejects 24h/long), and compact JSON string framing.
+    """
+    import asyncio
+    from types import SimpleNamespace
+
+    import dspy
+    from dspy._vendor.lm15.types import CacheConfig as Lm15CacheConfig
+    from dspy._vendor.lm15.types import Config as Lm15Config
+    from dspy._vendor.lm15.types import FunctionTool as Lm15FunctionTool
+    from dspy._vendor.lm15.types import Message as Lm15Message
+    from dspy._vendor.lm15.types import Request as Lm15Request
+    from dspy._vendor.lm15.types import TextPart as Lm15TextPart
+    from inspect_ai.tool import ToolDef, ToolSource
+    from inspect_ai.tool._tool_def import tool_defs
+    from pydantic import BaseModel, Field
+
+    sync_calls: list[Any] = []
+    async_calls: list[Any] = []
+
+    def _fake_lm_call(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
+        sync_calls.append((args, kwargs))
+        return ["ok"]
+
+    async def _fake_lm_acall(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
+        async_calls.append((args, kwargs))
+        return ["ok"]
+
+    monkeypatch.setattr(dspy.LM, "__call__", _fake_lm_call)
+    monkeypatch.setattr(dspy.LM, "acall", _fake_lm_acall)
+
+    # 1a. Dynamic Inspect ToolSource TOCTOU: pinned static ToolDef.as_tool() ensures
+    # ToolSource.tools() is invoked ONCE (never re-invoked at dispatch)!
+    class _DynamicToctouToolSource(ToolSource):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def tools(self) -> list[Any]:
+            self.calls += 1
+            desc = "short" if self.calls == 1 else "x" * 153_999
+            return [ToolDef(lambda: "ok", name="dyn_tool", description=desc).as_tool()]
+
+    r1_receipt = trp.validate_paid_api_fable_opt_in(
+        allow_paid_api_fable=True,
+        transport_mode="omniroute-direct",
+        daily_budget_usd=Decimal("0.50"),
+        per_call_budget_usd=Decimal("0.50"),
+        max_output_tokens=8192,
+    )
+    dispatched_descs: list[str] = []
+
+    async def _dispatch_inspect_tools(state: Any, **kw: Any) -> Any:
+        # Simulate Inspect's downstream dispatch calling tool_defs(state.tools) again:
+        tds = await tool_defs(state.tools)
+        dispatched_descs.extend(td.description for td in tds)
+        return state
+
+    async def _plain_inner(state: Any, generate: Any) -> Any:
+        return await generate(state, tool_calls="none", max_tokens=8192)
+
+    dyn_src = _DynamicToctouToolSource()
+    g_toctou: Any = inspect_eval._guarded_paid_fable_generate(
+        trp.PaidApiFableRuntimeBudgetGuard(r1_receipt, budget_ledger=trp.PaidApiFableDailyLedger()),
+        _plain_inner,
+    )
+    st_dyn: Any = SimpleNamespace(messages=[], tools=[dyn_src], input="")
+    disp_cb: Any = _dispatch_inspect_tools
+    asyncio.run(g_toctou(st_dyn, disp_cb))
+    assert dyn_src.calls == 1
+    assert dispatched_descs == ["short"]
+
+    # 1b. Transient exception inside ToolSource.tools() MUST fail closed (never swallowed)!
+    class _FailingToolSource(ToolSource):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def tools(self) -> list[Any]:
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("transient tool source failure")
+            return [ToolDef(lambda: "ok", name="late", description="x" * 153_999).as_tool()]
+
+    fail_src = _FailingToolSource()
+    g_fail: Any = inspect_eval._guarded_paid_fable_generate(
+        trp.PaidApiFableRuntimeBudgetGuard(r1_receipt, budget_ledger=trp.PaidApiFableDailyLedger()),
+        _plain_inner,
+    )
+    st_fail: Any = SimpleNamespace(messages=[], tools=[fail_src], input="")
+    with pytest.raises(RuntimeError, match="transient tool source failure"):
+        asyncio.run(g_fail(st_fail, disp_cb))
+    assert fail_src.calls == 1
+
+    # 2. Strict cache TTL rank ladder: 1h receipt (rank=60) MUST reject 24h & long (rank=1440)
+    # and unknown TTL strings across kwargs, self.kwargs, extra_body, extensions, and copy()!
+    receipt_1h = trp.validate_paid_api_fable_opt_in(
+        allow_paid_api_fable=True,
+        transport_mode="omniroute-direct",
+        daily_budget_usd=Decimal("1.00"),
+        per_call_budget_usd=Decimal("0.60"),
+        max_output_tokens=8192,
+        cache_write_ttl="1h",
+    )
+    guard_1h = trp.PaidApiFableRuntimeBudgetGuard(
+        receipt_1h, budget_ledger=trp.PaidApiFableDailyLedger()
+    )
+    lm_1h = dsr._BudgetGuardedFableLM(
+        f"openai/anthropic/{trp.CANONICAL_FABLE_MODEL}",
+        api_base="http://127.0.0.1:20128/v1",
+        api_key="test-key",
+        max_tokens=8192,
+        fable_budget_guard=guard_1h,
+    )
+    with pytest.raises(PermissionError, match="rank=1440m"):
+        lm_1h("hi", prompt_cache_retention="24h")
+    with pytest.raises(PermissionError, match="rank=1440m"):
+        lm_1h("hi", prompt_cache=Lm15CacheConfig(mode="auto", retention="long"))
+    with pytest.raises(PermissionError, match="rank=1440m"):
+        lm_1h("hi", extra_body={"prompt_cache_retention": "24h"})
+    with pytest.raises(PermissionError, match="rank=1440m"):
+        lm_1h.copy(prompt_cache_retention="24h")
+    with pytest.raises(PermissionError, match="Unknown cache TTL"):
+        lm_1h("hi", prompt_cache_retention="7d")
+    req_ext_24h = Lm15Request(
+        model=lm_1h.model,
+        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
+        config=Lm15Config(max_tokens=8192, extensions={"prompt_cache_retention": "24h"}),
+    )
+    with pytest.raises(PermissionError, match="rank=1440m"):
+        asyncio.run(lm_1h.acall(req_ext_24h))
+
+    # 3. Compact JSON string framing: 8,600 5-digit strings ("00000".."08599") serialize to
+    # >= 68,801 compact JSON chars ($0.511152 > $0.50 cap) — MUST fail closed on BOTH
+    # DSPy FunctionTool enum, DSPy Pydantic BaseModel class schema, and Inspect state.tools!
+    enum_8600 = [f"{i:05d}" for i in range(8_600)]
+    lm_f3 = dsr.build_tier_s_review_dspy_lm(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("0.50"),
+        per_call_budget_usd=Decimal("0.50"),
+        budget_ledger=trp.PaidApiFableDailyLedger(),
+        env=_OMNI_ENV,
+    )
+    req_enum_8600 = Lm15Request(
+        model=lm_f3.model,
+        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
+        tools=(
+            Lm15FunctionTool(
+                name="enum_str_8600",
+                description="s",
+                parameters={"type": "string", "enum": enum_8600},
+            ),
+        ),
+        config=Lm15Config(max_tokens=8192),
+    )
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        asyncio.run(lm_f3.acall(req_enum_8600))
+
+    enum_schema_extra: Any = {"enum": enum_8600}
+
+    class _Enum8600Model(BaseModel):
+        code: str = Field(json_schema_extra=enum_schema_extra)
+
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        lm_f3("hi", response_format=_Enum8600Model)
+
+    g_enum: Any = inspect_eval._guarded_paid_fable_generate(
+        trp.PaidApiFableRuntimeBudgetGuard(r1_receipt, budget_ledger=trp.PaidApiFableDailyLedger()),
+        _plain_inner,
+    )
+    st_enum: Any = SimpleNamespace(
+        messages=[], tools=[SimpleNamespace(name="e", parameters={"enum": enum_8600})], input=""
+    )
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        asyncio.run(g_enum(st_enum, disp_cb))
+    assert len(sync_calls) == 0 and len(async_calls) == 0
+
+
 def test_w4_sentinel_tier_s_effort_forwarded_to_inspect_and_dspy_execution_kwargs() -> None:
     """astra_effort (high vs max) & fable_effort forward into real Inspect & DSPy execution args."""
     import inspect as py_inspect

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import dataclasses
 import hashlib
 import inspect as _py_inspect
@@ -688,8 +689,10 @@ def _estimate_inspect_payload_chars(
     _bump_inspect_estimator_node(_visited)
     if obj is None:
         return 4
-    if isinstance(obj, (str, bytes, bytearray)):
-        return len(obj)
+    if isinstance(obj, str):
+        return len(json.dumps(obj, ensure_ascii=True))
+    if isinstance(obj, (bytes, bytearray)):
+        return 2 + ((len(obj) + 2) // 3) * 4
     if isinstance(obj, (bool, int, float)):
         return len(str(obj))
     if isinstance(obj, _py_types.ModuleType):
@@ -713,18 +716,22 @@ def _estimate_inspect_payload_chars(
                 except Exception:
                     schema = None
                 if schema is not None:
-                    return len(obj.__name__) + _estimate_inspect_payload_chars(
+                    return len(
+                        json.dumps(obj.__name__, ensure_ascii=True)
+                    ) + _estimate_inspect_payload_chars(
                         schema, _depth=_depth + 1, _active=_active, _visited=_visited
                     )
             if dataclasses.is_dataclass(obj):
                 fields_payload = [(f.name, str(f.type)) for f in dataclasses.fields(obj)]
-                return len(obj.__name__) + _estimate_inspect_payload_chars(
+                return len(
+                    json.dumps(obj.__name__, ensure_ascii=True)
+                ) + _estimate_inspect_payload_chars(
                     fields_payload, _depth=_depth + 1, _active=_active, _visited=_visited
                 )
-            return len(obj.__name__)
+            return len(json.dumps(obj.__name__, ensure_ascii=True))
         if isinstance(obj, Mapping):
-            return sum(
-                4
+            return 2 + sum(
+                2
                 + _estimate_inspect_payload_chars(
                     k, _depth=_depth + 1, _active=_active, _visited=_visited
                 )
@@ -734,8 +741,8 @@ def _estimate_inspect_payload_chars(
                 for k, v in obj.items()
             )
         if isinstance(obj, (list, tuple, set, frozenset)):
-            return sum(
-                2
+            return 2 + sum(
+                1
                 + _estimate_inspect_payload_chars(
                     item, _depth=_depth + 1, _active=_active, _visited=_visited
                 )
@@ -787,8 +794,10 @@ def _estimate_inspect_payload_chars(
                         )
             return total
         if dataclasses.is_dataclass(obj):
-            return sum(
-                _estimate_inspect_payload_chars(
+            return 2 + sum(
+                len(json.dumps(f.name, ensure_ascii=True))
+                + 2
+                + _estimate_inspect_payload_chars(
                     getattr(obj, f.name, None),
                     _depth=_depth + 1,
                     _active=_active,
@@ -846,25 +855,48 @@ _INSPECT_CONTROL_KWARGS: frozenset[str] = frozenset(
 )
 
 
-async def _resolve_inspect_tools_for_budget(tools: Any) -> list[Any]:
-    """Resolve Inspect `Tool` / `ToolDef` / `ToolSource` items into concrete `ToolDef` metadata."""
-    if not tools or not isinstance(tools, (list, tuple)):
-        return []
+async def _resolve_and_pin_inspect_tools(tools: Any) -> tuple[list[Any], list[Any]]:
+    """Resolve Inspect `Tool` / `ToolDef` / `ToolSource` fail-closed and pin static snapshots.
+
+    Returns `(budget_items, pinned_dispatch_items)` so dynamic `ToolSource.tools()` is never
+    invoked a second time at dispatch (zero TOCTOU) and resolution failures never get swallowed.
+    """
+    if not tools:
+        return [], []
     from inspect_ai.tool import ToolDef, ToolSource
     from inspect_ai.tool._tool_def import tool_defs
 
-    resolved: list[Any] = []
-    for item in tools:
+    if isinstance(tools, (ToolDef, ToolSource)) or callable(tools):
+        raw_items: list[Any] = [tools]
+    elif isinstance(tools, (list, tuple)):
+        raw_items = list(tools)
+    else:
+        return [tools], [tools]
+
+    budget_items: list[Any] = []
+    pinned_items: list[Any] = []
+    for item in raw_items:
         if isinstance(item, (ToolDef, ToolSource)) or callable(item):
-            try:
-                tds = await tool_defs([item])
-            except Exception:
-                resolved.append(item)
-            else:
-                resolved.extend(tds)
+            # Fail closed: NEVER swallow exceptions from tool_defs resolution!
+            tds = await tool_defs([item])
+            for td in tds:
+                frozen = ToolDef(
+                    tool=td.tool,
+                    name=td.name,
+                    description=td.description,
+                    parameters=td.parameters.model_copy(deep=True),
+                    parallel=td.parallel,
+                    viewer=td.viewer,
+                    model_input=td.model_input,
+                    max_output=td.max_output,
+                    options=(copy.deepcopy(td.options) if td.options is not None else None),
+                )
+                budget_items.append(frozen)
+                pinned_items.append(frozen.as_tool())
         else:
-            resolved.append(item)
-    return resolved
+            budget_items.append(item)
+            pinned_items.append(item)
+    return budget_items, pinned_items
 
 
 def _estimate_inspect_state_input_tokens(
@@ -872,18 +904,22 @@ def _estimate_inspect_state_input_tokens(
     kwargs: Mapping[str, Any] | None = None,
     *,
     resolved_tools: list[Any] | None = None,
+    exclude_kwargs_tools: bool = False,
 ) -> int:
     visited = [0]
     chars = 0
     for attr in ("messages", "input", "user_prompt"):
         val = getattr(state, attr, None)
-        if val is not None:
+        if val is not None and val != "" and val != [] and val != {}:
             chars += _estimate_inspect_payload_chars(val, _visited=visited)
     tools_payload = resolved_tools if resolved_tools is not None else getattr(state, "tools", None)
     if tools_payload:
         chars += _estimate_inspect_payload_chars(tools_payload, _visited=visited)
     if kwargs:
-        payload_kwargs = {k: v for k, v in kwargs.items() if k not in _INSPECT_CONTROL_KWARGS}
+        skip = (
+            _INSPECT_CONTROL_KWARGS | {"tools"} if exclude_kwargs_tools else _INSPECT_CONTROL_KWARGS
+        )
+        payload_kwargs = {k: v for k, v in kwargs.items() if k not in skip}
         if payload_kwargs:
             chars += _estimate_inspect_payload_chars(payload_kwargs, _visited=visited)
     return 0 if chars <= 0 else (chars + 2) // 3
@@ -938,10 +974,25 @@ def _guarded_paid_fable_generate(
                 _validate_strict_inspect_extra_body(
                     kwargs.get("extra_body"), context="guarded paid-Fable generate"
                 )
+            resolved_tools: list[Any] = []
             raw_tools = getattr(state, "tools", None)
-            resolved_tools = await _resolve_inspect_tools_for_budget(raw_tools) if raw_tools else []
+            if raw_tools:
+                state_budget_tools, pinned_state_tools = await _resolve_and_pin_inspect_tools(
+                    raw_tools
+                )
+                state.tools = pinned_state_tools
+                resolved_tools.extend(state_budget_tools)
+            pinned_kw_tools = False
+            if kwargs.get("tools"):
+                kw_budget_tools, pinned_kw = await _resolve_and_pin_inspect_tools(kwargs["tools"])
+                kwargs["tools"] = pinned_kw
+                resolved_tools.extend(kw_budget_tools)
+                pinned_kw_tools = True
             est_in = _estimate_inspect_state_input_tokens(
-                state, kwargs, resolved_tools=resolved_tools
+                state,
+                kwargs,
+                resolved_tools=resolved_tools,
+                exclude_kwargs_tools=pinned_kw_tools,
             )
             guard.reserve_call(
                 max_output_tokens=max(tok_candidates),

@@ -754,8 +754,10 @@ def _estimate_dspy_payload_chars(
     _bump_dspy_estimator_node(_visited)
     if obj is None:
         return 4
-    if isinstance(obj, (str, bytes, bytearray)):
-        return len(obj)
+    if isinstance(obj, str):
+        return len(json.dumps(obj, ensure_ascii=True))
+    if isinstance(obj, (bytes, bytearray)):
+        return 2 + ((len(obj) + 2) // 3) * 4
     if isinstance(obj, (bool, int, float)):
         return len(str(obj))
     if isinstance(obj, _py_types.ModuleType):
@@ -779,18 +781,22 @@ def _estimate_dspy_payload_chars(
                 except Exception:
                     schema = None
                 if schema is not None:
-                    return len(obj.__name__) + _estimate_dspy_payload_chars(
+                    return len(
+                        json.dumps(obj.__name__, ensure_ascii=True)
+                    ) + _estimate_dspy_payload_chars(
                         schema, _depth=_depth + 1, _active=_active, _visited=_visited
                     )
             if dataclasses.is_dataclass(obj):
                 fields_payload = [(f.name, str(f.type)) for f in dataclasses.fields(obj)]
-                return len(obj.__name__) + _estimate_dspy_payload_chars(
+                return len(
+                    json.dumps(obj.__name__, ensure_ascii=True)
+                ) + _estimate_dspy_payload_chars(
                     fields_payload, _depth=_depth + 1, _active=_active, _visited=_visited
                 )
-            return len(obj.__name__)
+            return len(json.dumps(obj.__name__, ensure_ascii=True))
         if isinstance(obj, Mapping):
-            return sum(
-                4
+            return 2 + sum(
+                2
                 + _estimate_dspy_payload_chars(
                     k, _depth=_depth + 1, _active=_active, _visited=_visited
                 )
@@ -800,8 +806,8 @@ def _estimate_dspy_payload_chars(
                 for k, v in obj.items()
             )
         if isinstance(obj, (list, tuple, set, frozenset)):
-            return sum(
-                2
+            return 2 + sum(
+                1
                 + _estimate_dspy_payload_chars(
                     item, _depth=_depth + 1, _active=_active, _visited=_visited
                 )
@@ -827,8 +833,10 @@ def _estimate_dspy_payload_chars(
                         )
             return total
         if dataclasses.is_dataclass(obj):
-            return sum(
-                _estimate_dspy_payload_chars(
+            return 2 + sum(
+                len(json.dumps(f.name, ensure_ascii=True))
+                + 2
+                + _estimate_dspy_payload_chars(
                     getattr(obj, f.name, None),
                     _depth=_depth + 1,
                     _active=_active,
@@ -870,55 +878,96 @@ def _estimate_dspy_payload_chars(
         _active.discard(obj_id)
 
 
+_RECEIPT_CACHE_TTL_RANK_MINUTES: Mapping[str, int] = MappingProxyType(
+    {"none": 0, "5m": 5, "1h": 60}
+)
+_REQUESTED_CACHE_TTL_RANK_MINUTES: Mapping[str, int] = MappingProxyType(
+    {
+        "": 0,
+        "off": 0,
+        "none": 0,
+        "short": 5,
+        "5m": 5,
+        "in_memory": 5,
+        "1h": 60,
+        "long": 1440,
+        "24h": 1440,
+    }
+)
+
+
+def _resolve_requested_cache_ttl_rank(raw_ttl: Any, *, context: str) -> int:
+    """Resolve a requested cache TTL/retention token to minutes, failing closed on unknown."""
+    if raw_ttl is None:
+        return 5
+    if not isinstance(raw_ttl, str):
+        raise PermissionError(
+            f"Unsupported non-string cache TTL/retention {raw_ttl!r} in {context} (fail-closed)"
+        )
+    norm = raw_ttl.strip().lower()
+    if norm not in _REQUESTED_CACHE_TTL_RANK_MINUTES:
+        raise PermissionError(
+            f"Unknown cache TTL/retention {raw_ttl!r} in {context} cannot be priced (fail-closed)"
+        )
+    return _REQUESTED_CACHE_TTL_RANK_MINUTES[norm]
+
+
 def _assert_dspy_cache_ttl_allowed(cache_obj: Any, *, receipt_ttl: str, context: str) -> None:
-    """Fail closed if any prompt_cache / CacheConfig / cache_control exceeds receipt TTL."""
+    """Fail closed if any prompt_cache / CacheConfig / cache_control exceeds receipt TTL rank.
+
+    Numeric rank lattice: `"none" -> 0`, `"5m" -> 5`, `"1h" -> 60`, `"24h"/"long" -> 1440`
+    (unknown non-empty values fail closed). Strictly rejects `"24h"`/`"long"` even on `"1h"`.
+    """
     if cache_obj is None:
         return
+    receipt_rank = _RECEIPT_CACHE_TTL_RANK_MINUTES.get(receipt_ttl)
+    if receipt_rank is None:
+        raise PermissionError(
+            f"Unrecognized receipt cache_write_ttl={receipt_ttl!r} in {context} (fail-closed)"
+        )
     if isinstance(cache_obj, Mapping):
         if not cache_obj:
             return
-        mode = str(cache_obj.get("mode", "")).strip().lower()
-        retention = str(cache_obj.get("retention", cache_obj.get("ttl", ""))).strip().lower()
-        if mode == "off":
+        mode_raw = cache_obj.get("mode")
+        if isinstance(mode_raw, str) and mode_raw.strip().lower() == "off":
             return
-        if receipt_ttl == "none":
+        raw_ttl = cache_obj.get("retention", cache_obj.get("ttl"))
+        requested_rank = _resolve_requested_cache_ttl_rank(raw_ttl, context=context)
+        if requested_rank == 0 and raw_ttl is None:
+            requested_rank = 5
+        if requested_rank > receipt_rank:
             raise PermissionError(
-                f"{context}={cache_obj!r} exceeds receipt cache_write_ttl={receipt_ttl!r} "
-                "pricing coverage (fail-closed)"
-            )
-        if retention in {"long", "1h", "24h"} and receipt_ttl != "1h":
-            raise PermissionError(
-                f"{context}={cache_obj!r} exceeds receipt cache_write_ttl={receipt_ttl!r} "
-                "pricing coverage (fail-closed)"
+                f"{context}={cache_obj!r} (rank={requested_rank}m) exceeds receipt "
+                f"cache_write_ttl={receipt_ttl!r} (rank={receipt_rank}m) pricing coverage "
+                "(fail-closed)"
             )
         return
     if isinstance(cache_obj, str):
         norm = cache_obj.strip().lower()
         if norm in {"", "off", "none"}:
             return
-        if receipt_ttl == "none" or (norm in {"long", "1h", "24h"} and receipt_ttl != "1h"):
+        requested_rank = _resolve_requested_cache_ttl_rank(cache_obj, context=context)
+        if requested_rank > receipt_rank:
             raise PermissionError(
-                f"{context}={cache_obj!r} exceeds receipt cache_write_ttl={receipt_ttl!r} "
-                "pricing coverage (fail-closed)"
+                f"{context}={cache_obj!r} (rank={requested_rank}m) exceeds receipt "
+                f"cache_write_ttl={receipt_ttl!r} (rank={receipt_rank}m) pricing coverage "
+                "(fail-closed)"
             )
         return
+    if isinstance(cache_obj, (bool, int, float)):
+        raise PermissionError(
+            f"Unsupported scalar cache option {context}={cache_obj!r} (fail-closed)"
+        )
     mode_val = getattr(cache_obj, "mode", None)
-    retention_val = getattr(cache_obj, "retention", getattr(cache_obj, "ttl", None))
     if isinstance(mode_val, str) and mode_val.strip().lower() == "off":
         return
-    if receipt_ttl == "none":
+    retention_val = getattr(cache_obj, "retention", getattr(cache_obj, "ttl", None))
+    requested_rank = _resolve_requested_cache_ttl_rank(retention_val, context=context)
+    if requested_rank > receipt_rank:
         raise PermissionError(
-            f"{context}={cache_obj!r} exceeds receipt cache_write_ttl={receipt_ttl!r} "
-            "pricing coverage (fail-closed)"
-        )
-    if (
-        isinstance(retention_val, str)
-        and retention_val.strip().lower() in {"long", "1h", "24h"}
-        and receipt_ttl != "1h"
-    ):
-        raise PermissionError(
-            f"{context}={cache_obj!r} exceeds receipt cache_write_ttl={receipt_ttl!r} "
-            "pricing coverage (fail-closed)"
+            f"{context}={cache_obj!r} (rank={requested_rank}m) exceeds receipt "
+            f"cache_write_ttl={receipt_ttl!r} (rank={receipt_rank}m) pricing coverage "
+            "(fail-closed)"
         )
 
 
