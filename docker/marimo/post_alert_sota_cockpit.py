@@ -37,6 +37,7 @@ def _():
         TRACK_2_SMALL_CAP_EARLY_EXTREME,
         build_cockpit_snapshot,
         filter_early_mover_ranker_df,
+        format_ranker_display_df,
     )
 
     raw_data_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
@@ -46,6 +47,7 @@ def _():
         TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
         TRACK_2_SMALL_CAP_EARLY_EXTREME,
         filter_early_mover_ranker_df,
+        format_ranker_display_df,
         mo,
         pl,
         snapshot,
@@ -195,6 +197,7 @@ def _(
 def _(
     TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
     filter_early_mover_ranker_df,
+    format_ranker_display_df,
     hide_chase_switch,
     mo,
     pl,
@@ -213,26 +216,7 @@ def _(
         symbol_query=str(symbol_search.value),
     )
     if _filtered.height > 0:
-        _display_ranker = _filtered.select(
-            pl.col("rank"),
-            pl.when(pl.col("track") == TRACK_1_TECHNICAL_SECTOR_MID_LARGE)
-            .then(pl.lit("T1"))
-            .otherwise(pl.lit("T2"))
-            .alias("trk"),
-            pl.col("symbol"),
-            pl.col("side"),
-            pl.col("last_price").round(2).alias("price"),
-            pl.col("daily_chg_pct").round(1).alias("chg_%"),
-            pl.col("rvol").round(1).alias("rvol"),
-            pl.col("ofi_pressure").round(2).alias("ofi"),
-            pl.col("spread_bps").round(1).alias("spr_bp"),
-            pl.when(pl.col("chase_status") == "POST_INCENTIVE_CHASE_REJECT")
-            .then(pl.lit("CHASE_REJECT"))
-            .otherwise(pl.lit("PASS"))
-            .alias("chase"),
-            pl.col("mtf_agreement").alias("mtf_post"),
-            pl.col("session"),
-        )
+        _display_ranker, _ranker_widths, _ranker_wrapped = format_ranker_display_df(_filtered)
         view1_body = mo.vstack(
             [
                 mo.plain_text(
@@ -240,7 +224,14 @@ def _(
                     "(T1 floors: px>=$10, dvol>=$15M, spr<=18bp).\n"
                     "MTF agreement is strictly post-decision and never delays ignition."
                 ),
-                mo.ui.table(_display_ranker, selection=None, pagination=True, page_size=12),
+                mo.ui.table(
+                    _display_ranker,
+                    selection=None,
+                    pagination=True,
+                    page_size=12,
+                    wrapped_columns=_ranker_wrapped,
+                    column_widths=_ranker_widths,
+                ),
             ],
             gap=0.5,
         )
@@ -289,10 +280,44 @@ def _(
     _view2_parts = [
         _gate_callout,
         mo.plain_text("Per-Track Post-Alert Outcomes & Promotion-Gate Progress"),
-        mo.ui.table(_track_summary_df, selection=None, pagination=False),
+        mo.ui.table(
+            _track_summary_df,
+            selection=None,
+            pagination=False,
+            wrapped_columns=["track", "mature_30", "gate"],
+            column_widths={
+                "track": 84,
+                "alerts": 50,
+                "mature_30": 88,
+                "nyse_20": 62,
+                "early_ok": 60,
+                "chase_trap": 66,
+                "false_alm": 60,
+                "pending": 58,
+                "net_bps": 64,
+                "r_mult": 54,
+                "gate": 124,
+            },
+        ),
         mo.plain_text("Optuna Walk-Forward / CPCV PBO Calibration & Falsification Status"),
         (
-            mo.ui.table(snapshot.optuna_cpcv_df, selection=None, pagination=False)
+            mo.ui.table(
+                snapshot.optuna_cpcv_df,
+                selection=None,
+                pagination=False,
+                wrapped_columns=["study", "mode", "verdict"],
+                column_widths={
+                    "study": 135,
+                    "mode": 100,
+                    "verdict": 95,
+                    "folds": 52,
+                    "baseline_net_bps": 88,
+                    "optuna_net_bps": 88,
+                    "optuna_pf": 72,
+                    "max_dd_bps": 78,
+                    "falsification_passed": 82,
+                },
+            )
             if snapshot.optuna_cpcv_df.height > 0
             else mo.callout(
                 mo.plain_text(
@@ -325,7 +350,25 @@ def _(
             pl.col("r_multiple").round(2).alias("r_mult"),
             pl.col("lossless_tier").alias("tier"),
         )
-        _view2_parts.append(mo.ui.table(_rec_disp, selection=None, pagination=True, page_size=10))
+        _view2_parts.append(
+            mo.ui.table(
+                _rec_disp,
+                selection=None,
+                pagination=True,
+                page_size=10,
+                wrapped_columns=["classification", "tier"],
+                column_widths={
+                    "symbol": 68,
+                    "trk": 42,
+                    "side": 56,
+                    "classification": 165,
+                    "entry": 72,
+                    "net_bps": 68,
+                    "r_mult": 62,
+                    "tier": 135,
+                },
+            )
+        )
     else:
         _view2_parts.append(
             mo.callout(
@@ -403,7 +446,24 @@ def _(
             pl.col("stop_dist_pct").alias("dist"),
             pl.col("order_mode").alias("mode"),
         )
-        _tier_widget = mo.ui.table(_tier_disp, selection=None, pagination=True, page_size=10)
+        _tier_widget = mo.ui.table(
+            _tier_disp,
+            selection=None,
+            pagination=True,
+            page_size=10,
+            wrapped_columns=["session", "dist", "mode"],
+            column_widths={
+                "symbol": 65,
+                "trk": 40,
+                "side": 54,
+                "session": 82,
+                "entry": 72,
+                "stop": 72,
+                "limit": 72,
+                "dist": 82,
+                "mode": 175,
+            },
+        )
     else:
         _tier_widget = mo.callout(
             mo.plain_text(
@@ -420,24 +480,76 @@ def _(
             ),
             _tier_widget,
             mo.plain_text("Immutable Safety Locks & Native-Stop Protection Audit"),
-            mo.ui.table(_safety_rows, selection=None, pagination=False),
+            mo.ui.table(
+                _safety_rows,
+                selection=None,
+                pagination=False,
+                wrapped_columns=["invariant", "value", "authority"],
+                column_widths={
+                    "invariant": 190,
+                    "value": 225,
+                    "authority": 265,
+                },
+            ),
         ],
         gap=0.6,
     )
 
-    # ── View 4: Pure-Upstream TV Indicator Catalog & ta/14 Upgrade Blueprint ──
+    # ── View 4: Pure-Upstream TV Indicator Catalog & Admitted ta/14 Parity ────
+    _pine = snapshot.pine_companion
+    _loc_red_pct = round((1.0 - (_pine.loc / 2771.0)) * 100.0, 1)
     view4_body = mo.vstack(
         [
             mo.plain_text(
-                "Active Pure-Upstream TradingView Pine v6 Companion (111 LOC, 13/16 slots)\n"
-                "+ Official TradingView Built-In Layout Catalog (Zero Self-Invention)"
+                f"Active Pure-Upstream TradingView Pine v6 Companion "
+                f"({_pine.loc} LOC, {_pine.plot_slots}/{_pine.max_plot_slots} slots, "
+                f"{_pine.admitted_ta_pin}, #462)\n"
+                f"Institutional 2-Pane (>={_pine.min_price_pane_height_pct}% Candles, "
+                f"<={_pine.max_lower_subpanes} Volume delta sub-pane | "
+                f"i_show_card={str(not _pine.show_card_default_false).lower()} | "
+                f"i_plot_vwap={str(not _pine.plot_vwap_default_false).lower()} | "
+                f"clean_status_line={_pine.clean_status_line})"
             ),
-            mo.ui.table(snapshot.tv_upstream_catalog_df, selection=None, pagination=False),
+            mo.ui.table(
+                snapshot.tv_upstream_catalog_df,
+                selection=None,
+                pagination=False,
+                wrapped_columns=["component", "kind", "status", "license", "pane_role", "notes"],
+                column_widths={
+                    "component": 145,
+                    "kind": 92,
+                    "status": 118,
+                    "license": 86,
+                    "pane_role": 182,
+                    "notes": 192,
+                },
+            ),
             mo.plain_text(
-                "Gated TradingView/ta/14 (+10 Exports) & RelativeValue/3 Upgrade Blueprint\n"
-                "(Separated from Active upstream-map.toml Pins per ADR-0055)"
+                "Admitted TradingView/ta/14 (+10 Exports), RelativeValue/3 & "
+                "PineCoders/Time/5 Status\n"
+                "(Derived from tv_indicator_layout_manifest.py & upstream-map.toml per ADR-0055)"
             ),
-            mo.ui.table(snapshot.ta14_upgrade_diff_df, selection=None, pagination=False),
+            mo.ui.table(
+                snapshot.ta14_upgrade_diff_df,
+                selection=None,
+                pagination=False,
+                wrapped_columns=[
+                    "library",
+                    "current_pin",
+                    "target_upgrade",
+                    "delta_summary",
+                    "migration_gate",
+                    "verification_required",
+                ],
+                column_widths={
+                    "library": 130,
+                    "current_pin": 115,
+                    "target_upgrade": 112,
+                    "delta_summary": 172,
+                    "migration_gate": 128,
+                    "verification_required": 165,
+                },
+            ),
         ],
         gap=0.6,
     )
@@ -488,15 +600,23 @@ def _(
             mo.hstack(
                 [
                     mo.stat(
-                        value="2,771 -> 111 / 136",
-                        label="Direct Upstream Pine LOC (V1 / V2)",
-                        caption="-96.0% V1 (ac85d66c) / -95.1% V2 (bf4f0a7b) | 22->0 custom",
+                        value=f"2,771 -> {_pine.loc} LOC",
+                        label="Direct Upstream Pine LOC (#462)",
+                        caption=(
+                            f"-{_loc_red_pct:.1f}% | {_pine.admitted_ta_pin} | "
+                            f"2-pane (>={_pine.min_price_pane_height_pct}% candles, "
+                            f"<={_pine.max_lower_subpanes} sub-pane)"
+                        ),
                         bordered=True,
                     ),
                     mo.stat(
-                        value="142 -> 13 Slots",
-                        label="Plot Slots & Live TV Paper Parity",
-                        caption="-90.85% slots | 0 CDP :9223 | TV Paper ($100k) 4/4 upstream",
+                        value=f"142 -> {_pine.plot_slots} Slots",
+                        label="Plot Slots & Institutional 2-Pane",
+                        caption=(
+                            f"i_show_card={str(not _pine.show_card_default_false).lower()} | "
+                            f"i_plot_vwap={str(not _pine.plot_vwap_default_false).lower()} | "
+                            f"clean_status={_pine.clean_status_line} | 0 CDP"
+                        ),
                         bordered=True,
                     ),
                 ],
@@ -528,8 +648,9 @@ def _(
                 },
             ),
             mo.plain_text(
-                "Direct SOTA Upstream Legacy Retirement & Live TV Paper Parity Scoreboard\n"
-                "(W39E verified 22->0 custom blocks | 0 active CDP :9223 | W39A 4/4 TV)"
+                f"Direct SOTA Upstream Legacy Retirement & Institutional 2-Pane Scoreboard (#462)\n"
+                f"(22->0 custom blocks | 0 active CDP :9223 | {_pine.admitted_ta_pin} | "
+                f"{_pine.loc} LOC)"
             ),
             mo.ui.table(
                 snapshot.upstream_retirement_scoreboard_df,
