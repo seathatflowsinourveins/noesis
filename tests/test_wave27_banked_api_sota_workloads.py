@@ -1040,7 +1040,7 @@ def test_w35_gemini4_output_token_floors_and_wsl_g01_budget_headroom(tmp_path: P
     assert wsl_g01_daily * Decimal("31") <= Decimal("193.36") - BANKED_API_POOL_FLOOR_USD
 
     assert google_all_daily == Decimal("6.01688")
-    assert plan.total_projected_daily_usd == Decimal("8.83696")
+    assert plan.total_projected_daily_usd == Decimal("11.98192")
     assert plan.total_projected_daily_usd < Decimal("20.00")
 
 
