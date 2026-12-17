@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T04:43:37Z",
+        "measured_at": "2026-12-17T04:54:13Z",
         "base_pair_count": 10292,
         "base_pairs_sha256": "433d4805445fc6fb185ec11956a1a9e712c2a0452c73c2113e99ad809312c012",
         "unchanged_pair_count": 10292,
@@ -4970,21 +4970,46 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_zero_new_legacy_mod"
                 "el_ratchet_across_repo"
             ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_corpus_structure_syntax_va"
+                "lidity_and_zero_blinding_leaks"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_mechanism_coupled_grader_r"
+                "ejects_decoy_and_accepts_genuine_catches"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_meter_and_grade_contains_z"
+                "ero_assert_statements"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_review_md_upgrade_patch_do"
+                "c_covers_all_three_target_contracts"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_reviewer_model_policy_bloc"
+                "ks_legacy_fable_combo_low_hydrogen_and_short_output"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_worst_case_decimal_budget_"
+                "guard_mathematically_prevents_overshoot"
+            ),
         ],
         "removed_node_ids": [],
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
             "tests/test_wave36_post_alert_sota_cockpit.py "
-            "tests/test_wave36_zero_legacy_and_eval_builder_ci.py"
+            "tests/test_wave36_zero_legacy_and_eval_builder_ci.py "
+            "tests/test_wave37_unified_diff_eval_corpus.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "5f92aed85ead373634f9d36d5fe8f53177289fce72a8b7be12f0d87d31611e79",
-        "delta_pairs_sha256": "3db5aaef9e7d269382b5463ccdb620e49746403533b59b74588f01b90f53dd85",
+        "junit_xml_sha256": "d25a68bf79cd49aa364ae5c5cecff91375f77d56fd03ce979b1a1c4fc64113e2",
+        "delta_pairs_sha256": "f4387cab17c552129e7b35f486287955b689598c3598f2c210e141da5d40503a",
     },
-    "pair_count": 10308,
-    "pairs_sha256": "c6d2776a6a92ae8c9692576f2c9884a2a3acd4f6d3854a695374b2ad6b0da1b8",
-    "provenance_sha256": "09dab020a826416e05a7a89e4d34037c04acb7f14e16dc1251f2bba9390aaa6d",
+    "pair_count": 10314,
+    "pairs_sha256": "c489d7b61f2e878d78f859248204ea7ddd3c75cabc6fc54b24356848c9550797",
+    "provenance_sha256": "8922715827fe2a98299fb6edec149d055b4cea8fb77b5de56c11883c8a33a652",
 }
 
 
