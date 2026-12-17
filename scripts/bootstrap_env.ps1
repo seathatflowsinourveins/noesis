@@ -406,13 +406,14 @@ def _apply_tier0_runtime_defaults() -> None:
     if _os.environ.get("TIER0_UNBOUNDED_THREADS", "").strip() != "1":
         _burst = _os.environ.get("TIER0_COMPUTE_MODE", "multi").strip().lower() == "burst"
         for _key, _val in (
-            ("POLARS_MAX_THREADS", "32" if _burst else "8"),
-            ("RAYON_NUM_THREADS", "32" if _burst else "8"),
-            ("OMP_NUM_THREADS", "32" if _burst else "8"),
-            ("OPENBLAS_NUM_THREADS", "32" if _burst else "8"),
-            ("MKL_NUM_THREADS", "32" if _burst else "8"),
-            ("NUMEXPR_NUM_THREADS", "32" if _burst else "8"),
-            ("TOKIO_WORKER_THREADS", "32" if _burst else "8"),
+            ("POLARS_MAX_THREADS", "32" if _burst else "12"),
+            ("RAYON_NUM_THREADS", "32" if _burst else "12"),
+            ("OMP_NUM_THREADS", "32" if _burst else "12"),
+            ("OPENBLAS_NUM_THREADS", "32" if _burst else "12"),
+            ("MKL_NUM_THREADS", "32" if _burst else "12"),
+            ("NUMEXPR_NUM_THREADS", "32" if _burst else "12"),
+            ("BLIS_NUM_THREADS", "32" if _burst else "12"),
+            ("TOKIO_WORKER_THREADS", "32" if _burst else "12"),
             ("NUMBA_NUM_THREADS", "24" if _burst else "8"),
             ("TIER0_DUCKDB_THREADS", "16" if _burst else "8"),
             ("TIER0_LGBM_THREADS", "16" if _burst else "8"),

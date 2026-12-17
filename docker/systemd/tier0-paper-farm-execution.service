@@ -27,6 +27,15 @@ Environment=NUMBA_NUM_THREADS=2
 Environment=TOKIO_WORKER_THREADS=2
 Environment=TIER0_DUCKDB_THREADS=2
 Environment=TIER0_DUCKDB_MEMORY_LIMIT=1GB
+# Cgroup v2 priority & memory floors (Item 1220): stays in system.slice alongside
+# docker/systemd/system.slice.d/30-tier0-paper-protection.conf (CPUWeight=400,
+# MemoryMin=512M, MemoryLow=1G) so MemoryMin/MemoryLow are hierarchically active
+# and system.slice beats user.slice (200) 2:1. IOWeight=1000 is best-effort on
+# WSL2 default block schedulers (none/mq-deadline) and active under bfq/io.cost.
+CPUWeight=500
+IOWeight=1000
+MemoryMin=512M
+MemoryLow=1G
 MemoryHigh=2G
 MemoryMax=4G
 CPUQuota=200%

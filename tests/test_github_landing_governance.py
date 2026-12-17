@@ -4901,11 +4901,51 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T13:47:26Z",
+        "measured_at": "2026-12-17T14:00:39Z",
         "base_pair_count": 10751,
         "base_pairs_sha256": "8f5976fd3bc343dad9f47ad934434b945d782783b2e392b6f041cdba4cbb0c3b",
         "unchanged_pair_count": 10751,
         "added_node_ids": [
+            (
+                "tests/test_item1220_workstation_parallel_runtime.py::test_ext4_tmpdir_loopback"
+                "_mac_broker_ports_and_wslconfig_80gb_hold"
+            ),
+            (
+                "tests/test_item1220_workstation_parallel_runtime.py::test_item1220_contract_ch"
+                "ecker_cli_passes_repo_normal_and_optimized"
+            ),
+            (
+                "tests/test_item1220_workstation_parallel_runtime.py::test_item1220_tracked_fil"
+                "es_exist_and_risk_sha_intact"
+            ),
+            (
+                "tests/test_item1220_workstation_parallel_runtime.py::test_orca_serve_dropins_e"
+                "nforce_limits_clean_path_and_loopback"
+            ),
+            (
+                "tests/test_item1220_workstation_parallel_runtime.py::test_paper_farm_execution"
+                "_service_cgroup_v2_protections_and_invariants"
+            ),
+            (
+                "tests/test_item1220_workstation_parallel_runtime.py::test_parallel_pytest_help"
+                "er_dry_run_and_fail_closed_guards"
+            ),
+            (
+                "tests/test_item1220_workstation_parallel_runtime.py::test_profile_d_runtime_sc"
+                "ript_multi_burst_clamping_and_tmpdir"
+            ),
+            (
+                "tests/test_item1220_workstation_parallel_runtime.py::test_systemd_checker_catc"
+                "hes_multi_assignment_quotes_reset_and_dropin_smuggling"
+            ),
+            (
+                "tests/test_item1220_workstation_parallel_runtime.py::test_worker_slot_admissio"
+                "n_4_default_6_burst_and_safety_floors"
+            ),
+            (
+                "tests/test_item1220_workstation_parallel_runtime.py::test_wsl_bootstrap_and_si"
+                "tecustomize_align_to_12_threads_multi_mode"
+            ),
             (
                 "tests/test_w44_ast_diff_context.py::test_ast_diff_context_and_meter_contain_ze"
                 "ro_assert_statements"
@@ -4995,16 +5035,18 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "removed_node_ids": [],
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
-            "--junitxml=.github/test-durations-delta.xml tests/test_w44_ast_diff_context.py "
-            "tests/test_wave3_subsecond_and_post_alert_grader.py"
+            "--junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1220_workstation_parallel_runtime.py "
+            "tests/test_w44_ast_diff_context.py tests/test_wave3_subsecond_and_post_alert_grade"
+            "r.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "8ea34c3ff2ddeded8544f1745e4bbedc270081ef8d75726741df5841c2b8ca60",
-        "delta_pairs_sha256": "f3ef42a1998ad62de3b829d0ec8d185549a2f60243054efb9d33009ef97c6959",
+        "junit_xml_sha256": "b1bdf5f162b328f80054c4fce48dcdd0b5ec87d42c552293cc0f48c6dacaba40",
+        "delta_pairs_sha256": "7fdb807e28ef27e85aa36861fa0aad626e307b15c717e09a06416e1f9675b477",
     },
-    "pair_count": 10773,
-    "pairs_sha256": "68988f9abaa8d1e1117980d95c257b95a1c25641746b519a99dc1c626e8f641f",
-    "provenance_sha256": "883fdb1e61d033e05de3a7a02d5b35fe1d513fffe7926ee487a249b87ba949ad",
+    "pair_count": 10783,
+    "pairs_sha256": "431fa3715bdc3cd4429364240b45c7b0c827c05f04deb3da7070a01d959fd6da",
+    "provenance_sha256": "f701d712748c3be1b88ea1e8ad2f6af8a536367a0f5f2a2ea1fc23259d4988cb",
 }
 
 
