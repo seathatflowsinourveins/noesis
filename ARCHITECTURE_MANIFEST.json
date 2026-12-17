@@ -490,7 +490,7 @@
     },
     "fitness_bound_accepted_ratio": "48/48",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "be8dc6ea4a5ede968f97751fd03ef7ed37c4ec628eb55b868ad6b4034110d96f"
+    "corpus_sha256": "3479e958c9ad4cd36d30b2c05de273e33c337e19ba8e1fe3f12c67fdc45c2054"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -1329,6 +1329,7 @@
     "evals/promptfoo_live/promptfooconfig.live.neon.yaml",
     "evals/promptfoo_live/promptfooconfig.live.yaml",
     "evals/promptfoo_live/promptfooconfig.offline.yaml",
+    "evals/sota_frameworks_power_router.py",
     "evals/symbolic_risk_crosshair.py",
     "evals/t4_promptfoo/README.md",
     "evals/t4_promptfoo/grade.cjs",
@@ -1704,6 +1705,7 @@
     "tests/test_item1217_live_hold_gauge_export.py",
     "tests/test_item1228_paper_ledger_missing_broker.py",
     "tests/test_item1231_paper_cancel_fill_race.py",
+    "tests/test_item1242_edgar_fresh_filing_binding.py",
     "tests/test_item291_account_buckets_and_reviewer_pick.py",
     "tests/test_item425_option_a_observability_and_clean_install.py",
     "tests/test_item501_observer_bounded_timeout.py",
@@ -1785,6 +1787,7 @@
     "tests/test_sim_modules.py",
     "tests/test_sip_23x5_readiness.py",
     "tests/test_sizing_calibration.py",
+    "tests/test_sota_frameworks_api_power_router.py",
     "tests/test_sota_tracking_and_gh_automation.py",
     "tests/test_sota_upstream_convergence_gate.py",
     "tests/test_stage400_decision11_local_intake.py",
