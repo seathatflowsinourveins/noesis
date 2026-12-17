@@ -104,18 +104,14 @@ from evals.genai_meter_receipt import (  # noqa: E402
     resolve_genai_meter_receipt_dir,
 )
 
-# The funded suites on Google's Gemini Developer API (legacy default + quality-first frontier).
+# Funded suites on Google's Gemini Developer API (frontier hydrogen default + neon quality-first).
 DEFAULT_LIVE_CONFIG: Path = REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.yaml"
 FRONTIER_NEON_LIVE_CONFIG: Path = (
     REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.neon.yaml"
 )
-FRONTIER_FLASH38_LIVE_CONFIG: Path = (
-    REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.flash38.yaml"
-)
 DEFAULT_GOOGLE_LIVE_CONFIGS_BY_MODEL: Mapping[str, Path] = {
-    "gemini-3.5-flash-lite": DEFAULT_LIVE_CONFIG,
+    "gemini-4-hydrogen": DEFAULT_LIVE_CONFIG,
     "gemini-4-neon": FRONTIER_NEON_LIVE_CONFIG,
-    "gemini-3.8-flash": FRONTIER_FLASH38_LIVE_CONFIG,
 }
 # The same suite for Anthropic, used when the provider is anthropic and no config is named.
 DEFAULT_ANTHROPIC_LIVE_CONFIG: Path = (
@@ -131,7 +127,7 @@ DEFAULT_EXPERIMENT_NAME: str = "noesis-promptfoo-live-regression"
 FRAMEWORK_LABEL: str = "promptfoo"
 DEFAULT_MODEL_ID: str = "claude-opus-5-5"
 ANTHROPIC_CACHE_TTL: Literal["5m"] = "5m"
-DEFAULT_GOOGLE_MODEL_ID: str = "gemini-3.5-flash-lite"
+DEFAULT_GOOGLE_MODEL_ID: str = "gemini-4-hydrogen"
 FRONTIER_GOOGLE_MODEL_ID: str = "gemini-4-neon"
 PROMPTFOO_MODEL_ENV: str = "TIER0_PROMPTFOO_MODEL"
 # The installed version whose bundle was read for this runner: `--filter-range` is zero-based

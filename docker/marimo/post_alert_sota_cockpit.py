@@ -1,6 +1,6 @@
 # /// script
 # requires-python = ">=3.11"
-# dependencies = ["marimo[sql]==0.26.0", "duckdb==2.0.1", "polars>=1.32.0", "pydantic>=2.11.0"]
+# dependencies = ["marimo[sql]==0.26.1", "duckdb==2.0.1", "polars>=1.32.0", "pydantic>=2.11.0"]
 # ///
 """Tier-0 SOTA Post-Alert Performance & Whole-Universe Early Meta-Trend Cockpit (Marimo).
 
@@ -11,7 +11,7 @@ zero broker connections).
 
 import marimo  # ty: ignore[import-not-found]  # deptry: ignore
 
-__generated_with = "0.26.0"
+__generated_with = "0.26.1"
 app = marimo.App(
     width="full",
     app_title="Tier-0 SOTA Post-Alert & Early Meta-Trend Cockpit",

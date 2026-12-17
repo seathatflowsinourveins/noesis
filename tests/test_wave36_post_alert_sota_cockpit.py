@@ -539,7 +539,7 @@ def test_zero_asserts_ast_hygiene_and_marimo_notebook_contract() -> None:
             assert forbidden not in src, f"Forbidden UI primitive {forbidden!r} in {path}"
 
     app_src = MARIMO_APP.read_text(encoding="utf-8")
-    assert '__generated_with = "0.26.0"' in app_src
+    assert '__generated_with = "0.26.1"' in app_src
     assert "app = marimo.App(" in app_src
     assert 'if __name__ == "__main__":' in app_src
     assert "app.run()" in app_src

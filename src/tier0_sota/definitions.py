@@ -2216,7 +2216,7 @@ class EdgarCatalystScheduleConfig(Config):
 
     The job runs on Google's Gemini Developer API by default, behind the monthly pool ledger.
     Leave `model` empty to honor `TIER0_EDGAR_CATALYST_MODEL` (systemd defaults to
-    `gemini-4-neon`; legacy fallback when unset is `gemini-3.5-flash-lite`).
+    `gemini-4-neon`; frontier fast-tier fallback when unset is `gemini-4-hydrogen`).
     """
 
     provider: Literal["anthropic", "openai", "google"] = "google"
@@ -2573,7 +2573,7 @@ class PromptfooRegressionScheduleConfig(Config):
 
     The job runs on Google's Gemini Developer API by default, behind the monthly pool ledger.
     Leave `model` empty to honor `TIER0_PROMPTFOO_MODEL` (systemd defaults to `gemini-4-neon`;
-    legacy fallback when unset is `gemini-3.5-flash-lite`).
+    frontier fast-tier fallback when unset is `gemini-4-hydrogen`).
     """
 
     provider: Literal["anthropic", "openai", "google"] = "google"
