@@ -15,6 +15,7 @@ from typing import Any
 
 import jsonschema
 import pytest
+from tests.alpaca_sim import MOVER_ADMISSION_EVIDENCE
 from tests.tv_pack_fixtures import refresh_with_payload
 
 from tier0_sota.tv import (
@@ -395,6 +396,7 @@ def test_tickets_strict_extreme_filter_rungs_and_short_routing(tmp_path: Path) -
                 "easy_to_borrow": True,
             },
             {
+                **MOVER_ADMISSION_EVIDENCE,
                 "symbol": "MEME",
                 "exchange": "NYSE",
                 "last_price": 18.50,
@@ -405,6 +407,7 @@ def test_tickets_strict_extreme_filter_rungs_and_short_routing(tmp_path: Path) -
                 "easy_to_borrow": False,
             },
             {
+                **MOVER_ADMISSION_EVIDENCE,
                 "symbol": "SOXS",
                 "last_price": 24.10,
                 "session_move_pct": 4.2,
@@ -510,6 +513,7 @@ def test_live_scan_stages_only_fresh_completed_mover_bars(tmp_path: Path) -> Non
     movers_path = tmp_path / "movers.json"
     out = tmp_path / "tv_sota_pack"
     mover = {
+        **MOVER_ADMISSION_EVIDENCE,
         "symbol": "NVDA",
         "last_price": 100,
         "extreme_mover_eligible": True,
@@ -559,6 +563,7 @@ def test_tv_half_auto_feedback_duckdb_finos_prometheus_and_otel(tmp_path: Path) 
                 "macro_regime": {"regime": 1, "regime_label": "BULL"},
                 "entries": [
                     {
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "NVDA",
                         "last_price": 146.85,
                         "session_move_pct": 4.2,
@@ -716,6 +721,7 @@ def test_xnys_holiday_early_close_and_overnight_alpaca_short_routing(
                 "macro_regime": {"regime": -1, "regime_label": "CRASH_DEFENSIVE"},
                 "entries": [
                     {
+                        **MOVER_ADMISSION_EVIDENCE,
                         **row,
                         "extreme_mover_eligible": True,
                         "bar_close_utc": on_bar,
@@ -835,6 +841,7 @@ def test_live_v2_action_gate_graduation_prior_close_borrow_and_pairs(tmp_path: P
                 "macro_regime": {"regime": 0, "regime_label": "NEUTRAL"},
                 "entries": [
                     {
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "SOXS",
                         "last_price": 60.27,
                         "prior_close": 52.21,
@@ -848,6 +855,7 @@ def test_live_v2_action_gate_graduation_prior_close_borrow_and_pairs(tmp_path: P
                         "easy_to_borrow": False,
                     },
                     {
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "SQQQ",
                         "last_price": 31.50,
                         "prior_close": 29.80,
@@ -861,6 +869,7 @@ def test_live_v2_action_gate_graduation_prior_close_borrow_and_pairs(tmp_path: P
                         "easy_to_borrow": False,
                     },
                     {
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "TQQQ",
                         "last_price": 78.40,
                         "prior_close": 74.10,
@@ -925,6 +934,7 @@ def test_live_v2_action_gate_graduation_prior_close_borrow_and_pairs(tmp_path: P
         "macro_regime": {"regime": -1, "regime_label": "CRASH"},
         "entries": [
             {
+                **MOVER_ADMISSION_EVIDENCE,
                 "symbol": "NVDA",
                 "last_price": 140.0,
                 "prior_close": 146.5,
@@ -938,6 +948,7 @@ def test_live_v2_action_gate_graduation_prior_close_borrow_and_pairs(tmp_path: P
                 "easy_to_borrow": True,
             },
             {
+                **MOVER_ADMISSION_EVIDENCE,
                 "symbol": "MEME",
                 "last_price": 18.0,
                 "session_move_pct": -6.0,
@@ -965,7 +976,8 @@ def test_live_v2_action_gate_graduation_prior_close_borrow_and_pairs(tmp_path: P
         now_utc=rth_now,
         venue="ALPACA",
     )
-    assert held_doc["tickets"][0]["action_gate"] == "HOLD (COOLDOWN)"
+    assert held_doc["tickets"][0]["routing_gate"] == "HOLD (COOLDOWN)"
+    assert held_doc["tickets"][0]["action_gate"] == "HOLD"
 
 
 def test_darkpool_unusual_vol_6section_watchlist_and_compounding_manifest(tmp_path: Path) -> None:
@@ -984,6 +996,7 @@ def test_darkpool_unusual_vol_6section_watchlist_and_compounding_manifest(tmp_pa
                 "macro_regime": {"regime": 0, "regime_label": "NEUTRAL"},
                 "entries": [
                     {
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "PLTR",
                         "score": 81.5,
                         "dollar_vol": 42_500_000.0,
@@ -1004,6 +1017,7 @@ def test_darkpool_unusual_vol_6section_watchlist_and_compounding_manifest(tmp_pa
                         "easy_to_borrow": True,
                     },
                     {
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "AMD",
                         "score": 64.2,
                         "dollar_vol": 29_100_000.0,
@@ -1024,6 +1038,7 @@ def test_darkpool_unusual_vol_6section_watchlist_and_compounding_manifest(tmp_pa
                         "easy_to_borrow": True,
                     },
                     {
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "NVDA",
                         "score": 92.0,
                         "dollar_vol": 120_000_000.0,
@@ -1216,7 +1231,8 @@ def test_watchlist_fallback_standby_presets_and_tv_order_template(tmp_path: Path
     standby = doc["standby_presets"]
     assert [s["symbol"] for s in standby] == ["SOXS", "SOXL"]
     soxs = standby[0]
-    assert soxs["action_gate"] == "MONITOR_ONLY (<EXTREME GATE)"
+    assert soxs["routing_gate"] == "MONITOR_ONLY (<EXTREME GATE)"
+    assert soxs["action_gate"] == "HOLD"
     assert soxs["staged"] is False and soxs["semi_auto_confirmed"] is False and soxs["qty"] == 1
     assert "tv_alert_preset" not in soxs
     assert soxs["order_type_now"] == "STOP_LIMIT" and soxs["collar_now_bps"] == 50
@@ -1575,6 +1591,7 @@ def test_tickets_order_presets_cards_finos_lwc_v5_exchange_watchlist_and_pine_sy
                     },
                     {
                         "rank": 2,
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "SNDK",
                         "exchange": "XNAS",
                         "score": 48.0,
@@ -1598,6 +1615,7 @@ def test_tickets_order_presets_cards_finos_lwc_v5_exchange_watchlist_and_pine_sy
                     },
                     {
                         "rank": 3,
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "SMCI",
                         "exchange": "NASDAQ",
                         "score": 44.0,
@@ -1912,6 +1930,7 @@ def test_bearish_neutral_regime_sell_never_flips_to_buy_or_hedge(tmp_path: Path)
         "entries": [
             {
                 "rank": 1,
+                **MOVER_ADMISSION_EVIDENCE,
                 "symbol": "SQQQ",
                 "exchange": "NASDAQ",
                 "score": 53.78,
@@ -1952,6 +1971,7 @@ def test_bearish_neutral_regime_sell_never_flips_to_buy_or_hedge(tmp_path: Path)
             },
             {
                 "rank": 3,
+                **MOVER_ADMISSION_EVIDENCE,
                 "symbol": "SMCI",
                 "exchange": "NASDAQ",
                 "score": 44.0,
@@ -2014,7 +2034,8 @@ def test_bearish_neutral_regime_sell_never_flips_to_buy_or_hedge(tmp_path: Path)
     assert sqqq["side"] == "SELL"
     assert sqqq["stop_now"] > sqqq["live_price"]
     assert sqqq["lock_at_1r"] < sqqq["live_price"]
-    assert sqqq["action_gate"] == "HOLD (MACRO_REGIME_NEUTRAL)"
+    assert sqqq["routing_gate"] == "HOLD (MACRO_REGIME_NEUTRAL)"
+    assert sqqq["action_gate"] == "HOLD"
     assert "READY_HALF_AUTO" not in sqqq["action_gate"]
     alp_staged = json.loads((alp_dir / "staged_scan_presets.json").read_text(encoding="utf-8"))
     assert alp_staged["presets"] == [] and alp_doc["staged_count"] == 0
@@ -2023,7 +2044,8 @@ def test_bearish_neutral_regime_sell_never_flips_to_buy_or_hedge(tmp_path: Path)
     standby_by_sym = {s["symbol"]: s for s in alp_doc["standby_presets"]}
     assert standby_by_sym["SOXL"]["side"] == "SELL"
     assert standby_by_sym["SOXL"]["stop_now"] > standby_by_sym["SOXL"]["live_price"]
-    assert standby_by_sym["SOXL"]["action_gate"] == "MONITOR_ONLY (<EXTREME GATE)"
+    assert standby_by_sym["SOXL"]["routing_gate"] == "MONITOR_ONLY (<EXTREME GATE)"
+    assert standby_by_sym["SOXL"]["action_gate"] == "HOLD"
 
     # IBKR overnight without bundle: SQQQ STILL fails closed HOLD (never staged),
     # while peak_confirmed=True SMCI still routes SELL / PEAK_REVERSAL / READY_HALF_AUTO.
@@ -2037,7 +2059,8 @@ def test_bearish_neutral_regime_sell_never_flips_to_buy_or_hedge(tmp_path: Path)
     )
     ibkr_by_sym = {t["symbol"]: t for t in ibkr_doc["tickets"]}
     assert ibkr_by_sym["SQQQ"]["side"] == "SELL"
-    assert ibkr_by_sym["SQQQ"]["action_gate"] == "HOLD (BEARISH_UNCONFIRMED_REGIME)"
+    assert ibkr_by_sym["SQQQ"]["routing_gate"] == "HOLD (BEARISH_UNCONFIRMED_REGIME)"
+    assert ibkr_by_sym["SQQQ"]["action_gate"] == "HOLD"
     assert ibkr_by_sym["SMCI"]["side"] == "SELL"
     assert ibkr_by_sym["SMCI"]["archetype"] == "PEAK_REVERSAL"
     assert ibkr_by_sym["SMCI"]["action_gate"] == "READY_HALF_AUTO"
@@ -2045,7 +2068,7 @@ def test_bearish_neutral_regime_sell_never_flips_to_buy_or_hedge(tmp_path: Path)
     assert [p["symbol"] for p in ibkr_staged["presets"]] == ["SMCI"]
     assert all(p["qty"] == 1 and p["semi_auto_confirmed"] is False for p in ibkr_staged["presets"])
 
-    # Crash regime (-1) inverse hedge behavior remains 100% intact.
+    # Crash routing still selects the inverse hedge. A conflicting scanner side blocks it.
     crash_movers = {
         **movers_doc,
         "macro_regime": {"regime": -1, "regime_label": "CRASH"},
@@ -2054,7 +2077,10 @@ def test_bearish_neutral_regime_sell_never_flips_to_buy_or_hedge(tmp_path: Path)
     crash_by_sym = {t["symbol"]: t for t in crash_doc["tickets"]}
     assert crash_by_sym["SQQQ"]["side"] == "BUY"
     assert crash_by_sym["SQQQ"]["archetype"] == "CRASH_ALIGNMENT"
-    assert crash_by_sym["SQQQ"]["action_gate"] == "READY_HALF_AUTO_HEDGE"
+    assert crash_by_sym["SQQQ"]["routing_gate"] == "READY_HALF_AUTO_HEDGE"
+    assert "CONFLICTING_EXPLICIT_SIDE" in crash_by_sym["SQQQ"]["disarm_reasons"]
+    assert crash_by_sym["SQQQ"]["action_gate"] == "HOLD"
+    assert crash_by_sym["SQQQ"]["suggested_qty"] == 0
 
 
 def test_governed_top15_uses_iex_otc_prefixes_and_preserves_separate_manual_preset_file(
@@ -2599,6 +2625,7 @@ def test_engine_coordination_manifest_active_positions_and_1000rpm_pack_sync(
                 "entries": [
                     {
                         "rank": 1,
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "APP",
                         "exchange": "XNAS",
                         "score": 88.0,
@@ -3537,6 +3564,7 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
                 "entries": [
                     {
                         "rank": 1,
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "DRAM",
                         "exchange": "BATS",
                         "score": 54.05,
@@ -3563,6 +3591,7 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
                     },
                     {
                         "rank": 2,
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "TQQQ",
                         "exchange": "NASDAQ",
                         "score": 48.0,
@@ -3584,6 +3613,7 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
                     },
                     {
                         "rank": 3,
+                        **MOVER_ADMISSION_EVIDENCE,
                         "symbol": "NVDL",
                         "exchange": "NASDAQ",
                         "score": 45.2,
@@ -4028,6 +4058,10 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
                         "darkpool_trf_ratio": 0.14,
                         "technical_alignment_score": 68.5,
                         "premarket_ignition": True,
+                        "mtf_aligned_count": 5,
+                        "vol_buildup_ratio": 2.0,
+                        "dollar_vol": 500_000_000,
+                        "vwap_extension_pct": 1.0,
                         "bar_close_utc": "2026-11-27T11:05:00Z",
                     },
                     {
@@ -4042,6 +4076,10 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
                         "darkpool_trf_ratio": 0.24,
                         "technical_alignment_score": 71.2,
                         "premarket_ignition": True,
+                        "mtf_aligned_count": 5,
+                        "vol_buildup_ratio": 2.0,
+                        "dollar_vol": 500_000_000,
+                        "vwap_extension_pct": 1.0,
                         "bar_close_utc": "2026-11-27T11:05:00Z",
                     },
                 ],
@@ -4876,7 +4914,18 @@ def test_sunday_reopen_only_stages_observed_overnight_bars(
 
     now = datetime(2026, 11, 30, 1, 2, 10, tzinfo=UTC)
     rows = [
-        {"symbol": sym, "last_price": 100, "side": "BUY", "bar_close_utc": ts}
+        {
+            "symbol": sym,
+            "last_price": 100,
+            "side": "BUY",
+            "spread_bps": 4.0,
+            "rvol": 3.0,
+            "mtf_aligned_count": 5,
+            "vol_buildup_ratio": 2.0,
+            "dollar_vol": 500_000_000,
+            "vwap_extension_pct": 1.0,
+            "bar_close_utc": ts,
+        }
         for sym, ts in (
             ("STALE", "2026-11-27T17:59:00Z"),
             ("BOUNDARY", "2026-11-30T01:00:00Z"),  # minute began while CLOSED
@@ -5269,6 +5318,8 @@ def test_tv_order_presets_dual_qty1_and_quality_scaled_cards() -> None:
     assert smcp["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
     assert smcp["recommended_qty_25k"] == 1
     assert smcp["recommended_qty_100k"] == 1
+    assert smcp["hold"] is True and smcp["action_gate"] == "HOLD"
+    assert smcp["suggested_qty"] == 0 and smcp["recommended_cash_alloc_pct"] == 0
 
     drift = cards["DRIFT"]
     assert drift["confidence_tier"] == "DISARMED_FALSE_ALARM"
@@ -5286,6 +5337,8 @@ def test_tv_order_presets_dual_qty1_and_quality_scaled_cards() -> None:
     )[0]
     table_lines = [ln for ln in card_sec.splitlines() if ln.startswith("|")]
     assert len(table_lines) >= 3
+    smcp_line = next(line for line in table_lines if "NASDAQ:SMCP" in line)
+    assert "**HOLD**" in smcp_line and "`suggested_qty=0`" in smcp_line
     for ln in table_lines:
         assert ln.count("|") - 1 == 15, f"Expected 15 GFM columns, got: {ln}"
     empty_md = render_order_preset_cards_markdown({"symbol_order_cards": []})

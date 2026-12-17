@@ -28,7 +28,7 @@ from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidO
 from functools import cached_property
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, Literal
+from typing import Any, Literal, TypedDict
 from urllib.parse import urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
@@ -102,6 +102,7 @@ __all__ = [
     "ALPACA_PAPER_DEFAULT_MAX_RPM",
     "ALPACA_PAPER_PRO_LINE_MAX_RPM",
     "ALPACA_PAPER_STANDARD_MAX_RPM",
+    "DECISIVE_MAX_SPREAD_BPS",
     "EXPECTED_RISK_SHA256",
     "HIGH_RVOL_MIN",
     "IBKR_PAPER_ACCOUNT",
@@ -1694,7 +1695,65 @@ _ENTRY_DECISION_TIER_COLUMN_DDL: tuple[str, ...] = (
     # replacements and every stop leg carry the same id, so a stop-leg fill finds its decision
     # without a broker lookup. NULL when the submit response did not state one.
     "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS oto_group_id VARCHAR",
+    # Only prospective decisions with explicit evidence can qualify for dossier merit.
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS dossier_hypothesis_id TEXT",
+    "ALTER TABLE paper_entry_decisions ADD COLUMN IF NOT EXISTS scan_id TEXT",
 )
+
+
+class _DecisionLineage(TypedDict, total=False):
+    dossier_hypothesis_id: str
+    scan_id: str
+
+
+def _lineage_id(value: Any) -> str | None:
+    return (value.strip() or None) if isinstance(value, str) else None
+
+
+def _decision_lineage(
+    candidate: Mapping[str, Any], manifest: Mapping[str, Any] | None = None
+) -> _DecisionLineage:
+    """Only the candidate can identify its scan. Other evidence must match it."""
+    scan = _lineage_id(candidate.get("scan_id"))
+    if scan is None:
+        return {}
+    lineage: _DecisionLineage = {"scan_id": scan}
+    for source in (candidate, manifest):
+        if source is None or _lineage_id(source.get("scan_id")) != scan:
+            continue
+        hypothesis = _lineage_id(source.get("dossier_hypothesis_id"))
+        for key in ("dossier_binding", "dossier"):
+            binding = source.get(key)
+            if isinstance(binding, Mapping) and not hypothesis:
+                if _lineage_id(binding.get("scan_id")) != scan:
+                    continue
+                hypothesis = _lineage_id(binding.get("hypothesis_id")) or _lineage_id(
+                    binding.get("dossier_hypothesis_id")
+                )
+        if hypothesis:
+            lineage["dossier_hypothesis_id"] = hypothesis
+            break
+    return lineage
+
+
+def _verified_preset_lineage(
+    preset_reason: Mapping[str, Any], mover: Mapping[str, Any] | None
+) -> _DecisionLineage:
+    """Keep a preset hypothesis only when the manifest confirms the same scan and hypothesis."""
+    scan = _lineage_id(preset_reason.get("scan_id"))
+    if scan is None:
+        return {}
+    lineage: _DecisionLineage = {"scan_id": scan}
+    if mover is None:
+        return lineage
+    manifest_lineage = _decision_lineage(mover)
+    if manifest_lineage.get("scan_id") != scan:
+        return lineage
+    manifest_hyp = manifest_lineage.get("dossier_hypothesis_id")
+    preset_hyp = _decision_lineage(preset_reason).get("dossier_hypothesis_id")
+    if manifest_hyp and preset_hyp == manifest_hyp:
+        lineage["dossier_hypothesis_id"] = manifest_hyp
+    return lineage
 
 
 def _order_group_key(obj: Any) -> str:
@@ -2168,6 +2227,7 @@ def is_causal_neutral_admission(meta: Mapping[str, Any] | None) -> bool:
 _QUALITY_TIER_1 = "TIER_1_MEGA_FLAGSHIP_LIQUID"
 _QUALITY_TIER_2 = "TIER_2_MID_INSTITUTIONAL_LIQUID"
 _QUALITY_TIER_3 = "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+DECISIVE_MAX_SPREAD_BPS = Decimal("25")
 _MTF_EXPLICIT_KEYS = frozenset(
     {
         "mtf_summary",
@@ -3304,7 +3364,7 @@ def evaluate_mtf_decisive_entry(
             tech_pts += Decimal("8")
         elif spread_bps <= Decimal("18"):
             tech_pts += Decimal("5")
-        elif spread_bps > Decimal("25") and not explosive_runner:
+        elif spread_bps > DECISIVE_MAX_SPREAD_BPS and not explosive_runner:
             disarm_reasons.append("WIDE_SPREAD")
     if (
         has_causal_structural_trigger(row)
@@ -5441,6 +5501,7 @@ def _paper_scanner_rows(
             # Fail-closed <= 1.0x cap when verified stress is missing or VIXY spikes.
             inferred_stress_vix = Decimal("25")
     for sym, row in rows.items():
+        row.update(_decision_lineage(row, doc))
         if row.get("min_trailing_pct") is None:
             row["min_trailing_pct"] = calibration.get(sym)
         if inferred_stress_vix is not None:
@@ -8452,6 +8513,8 @@ class AlpacaPaperLane:
         lineage_root_id: str | None = None,
         lineage_parent_id: str | None = None,
         lineage_depth: int = 0,
+        dossier_hypothesis_id: str | None = None,
+        scan_id: str | None = None,
         macro_regime: int | None = None,
         reverse_decision: Mapping[str, Any] | None = None,
         reverse_scan_decision: Mapping[str, Any] | None = None,
@@ -8976,6 +9039,8 @@ class AlpacaPaperLane:
             eff_excl_fit,
             eff_fb_status,
             eff_fb_would_block,
+            _lineage_id(dossier_hypothesis_id),
+            _lineage_id(scan_id),
         )
         entry_sql = (
             "INSERT INTO paper_entry_decisions "
@@ -8986,9 +9051,9 @@ class AlpacaPaperLane:
             "auto_buy_mode,lane_aggressiveness_profile,mode4_subpattern,buy_vol_source,"
             "consec_buyin_bars,potential_priority_score,parameter_provenance,"
             "observational_postwall_paper,excluded_from_fit,compounding_feedback_status,"
-            "compounding_feedback_observational_would_block) "
+            "compounding_feedback_observational_would_block,dossier_hypothesis_id,scan_id) "
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
         )
         if not self.symbol_lock.try_claim(sym, self.account):
             return None
@@ -11995,6 +12060,7 @@ class PaperFarmCoordinator:
                     mtf_bar_close_utc=str(raw_bar_close) if raw_bar_close is not None else None,
                     ssr_active=target_ssr_active,
                     best_bid=target_best_bid,
+                    **_decision_lineage(target),
                 )
             if res is not None:
                 routed.append(
@@ -12114,6 +12180,7 @@ class PaperFarmCoordinator:
                             ),
                             ssr_active=target_ssr_ht,
                             best_bid=target_bid_ht,
+                            **_decision_lineage(target),
                         )
                         if alp_res is not None:
                             res = alp_res | {

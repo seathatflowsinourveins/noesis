@@ -107,6 +107,7 @@ from tier0_sota.live.paper_farm import (
     PaperLaneEntryPlan,
     RouteHold,
     _atomic_write_json,
+    _decision_lineage,
     _duckdb_filename,
     _ensure_entry_decisions_quarantine_table,
     _ensure_entry_decisions_table,
@@ -115,6 +116,7 @@ from tier0_sota.live.paper_farm import (
     _lane_exit_reserve_intact,
     _order_group_key,
     _paper_scanner_rows,
+    _verified_preset_lineage,
     build_live_venue_coordinator,
     build_symbol_24x5_session_presets,
     cancel_paper_order_with_readback,
@@ -316,6 +318,8 @@ def _merge_scanner_candidate_rows(
             if not natr_ok:
                 item["natr_pct"] = 0.015
             rows[sym] = item
+    for row in rows.values():
+        row.update(_decision_lineage(row, doc))
     return rows
 
 
@@ -17653,12 +17657,14 @@ def adopt_unmanaged_broker_positions(
                     is None
                 )
                 origin = _ADOPTED_EXTERNAL_ORIGIN if independent else _UNRESOLVED_ADOPTION_ORIGIN
+                # Today's mover can inform protection, but did not originate this position.
                 db.execute(
                     "INSERT INTO paper_entry_decisions "
                     "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
                     "annual_rate,prior_close,initial_stop,natr_pct,active_stop,exit_triggered,"
-                    "adopted_external,entry_authority,entry_qty,adoption_anchor_price) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "adopted_external,entry_authority,entry_qty,adoption_anchor_price,"
+                    "dossier_hypothesis_id,scan_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         cid,
                         sym,
@@ -17677,6 +17683,8 @@ def adopt_unmanaged_broker_positions(
                         _OWNER_ADOPTED_AUTHORITY if independent else "AUTONOMOUS",
                         whole_qty,
                         anchor_px,
+                        None,
+                        None,
                     ),
                 )
             if active_session != "RTH":
@@ -20626,11 +20634,14 @@ def admit_pending_reverse_on_tick(
 
     annual_borrow_rate: Decimal | None = None
     prior_close: Decimal | None = None
+    target_row = (
+        _lookup_mover_entry(manifest_dir, eff_sym, scan_doc)
+        if not is_live_farm or "INVERSE_HEDGE_" in effective_origin
+        else None
+    )
     if "INVERSE_HEDGE_" in effective_origin:
         annual_borrow_rate = Decimal(str(INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(eff_sym, 0.0)))
-        prior_close = _lookup_mover_prior_close(manifest_dir, eff_sym, scan_doc) or Decimal(
-            str(trade.price)
-        )
+        prior_close = _mover_prior_close(target_row) or Decimal(str(trade.price))
 
     if not _cost_calibration_allows_runtime_entry(manifest_dir, environment=farm.environment):
         return False, "TCA_RECALIBRATION_REQUIRED"
@@ -20643,7 +20654,6 @@ def admit_pending_reverse_on_tick(
     )
     if not is_live_farm:
         if eff_sym != pending_rev.source_symbol:
-            target_row = _lookup_mover_entry(manifest_dir, eff_sym, scan_doc)
             raw_target_natr = target_row.get("natr_pct") if target_row is not None else None
             if raw_target_natr is not None and not isinstance(raw_target_natr, bool):
                 parsed_natr = Decimal(str(raw_target_natr))
@@ -20934,6 +20944,11 @@ def admit_pending_reverse_on_tick(
             symbol_quality_tier=rev_quality_tier,
             ssr_active=rev_ssr_active and eff_side == "SHORT",
             best_bid=bid,
+            **_decision_lineage(
+                pending_rev.reconcile_reverse_decision
+                if isinstance(pending_rev.reconcile_reverse_decision, Mapping)
+                else {}
+            ),
         )
     finally:
         # From the first send, the durable entry decision owns reconciliation,
@@ -26022,6 +26037,7 @@ def run_execution(
                     now_utc=now,
                 ),
                 best_bid=bid,
+                **_decision_lineage(row),
             )
         except APIError as exc:
             reject_code = _entry_refusal_http(exc)
@@ -27715,10 +27731,7 @@ def _read_unprotected_shares_count(manifest_dir: Path) -> int | None:
     return doc["unprotected_shares_count"]
 
 
-def _lookup_mover_prior_close(
-    manifest_dir: Path, symbol: str, doc: Mapping[str, Any] | None = None
-) -> Decimal | None:
-    row = _lookup_mover_entry(manifest_dir, symbol, doc)
+def _mover_prior_close(row: Mapping[str, Any] | None) -> Decimal | None:
     if row is None:
         return None
     raw = row.get("prior_close")
@@ -27727,6 +27740,12 @@ def _lookup_mover_prior_close(
         if val.is_finite() and val > 0:
             return val
     return None
+
+
+def _lookup_mover_prior_close(
+    manifest_dir: Path, symbol: str, doc: Mapping[str, Any] | None = None
+) -> Decimal | None:
+    return _mover_prior_close(_lookup_mover_entry(manifest_dir, symbol, doc))
 
 
 _SSR_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -28388,7 +28407,9 @@ def submit_confirmed_tv_preset_paper(
             )
 
         annual_rate = Decimal(str(INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(sym, 0.0)))
-        prior_close = _lookup_mover_prior_close(manifest_dir, sym)
+        mover = _lookup_mover_entry(manifest_dir, sym)
+        lineage = _verified_preset_lineage(validated.get("momentum_trigger_reason") or {}, mover)
+        prior_close = _mover_prior_close(mover)
         if origin.startswith("INVERSE_HEDGE_") and prior_close is None:
             prior_close = Decimal(str(validated["trigger_price"]))
 
@@ -28422,8 +28443,8 @@ def submit_confirmed_tv_preset_paper(
                 "INSERT INTO paper_entry_decisions "
                 "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
                 "annual_rate,prior_close,initial_stop,natr_pct,strategy_assignment,"
-                "taken_under_paper_breaker_override,entry_qty) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "taken_under_paper_breaker_override,entry_qty,dossier_hypothesis_id,scan_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     cid,
                     sym,
@@ -28439,6 +28460,8 @@ def submit_confirmed_tv_preset_paper(
                     plan.model_dump_json(),
                     taken_under_override,
                     qty,
+                    lineage.get("dossier_hypothesis_id"),
+                    lineage.get("scan_id"),
                 ),
             )
         order = lane.broker_submit(request, intent="OPERATOR_CONFIRMED_ENTRY", journaled_entry=True)
@@ -28905,7 +28928,9 @@ def submit_confirmed_tv_preset_live(
             )
 
         annual_rate = Decimal(str(INVERSE_ETF_ANNUAL_EXPENSE_RATES.get(sym, 0.0)))
-        prior_close = _lookup_mover_prior_close(evidence_dir, sym)
+        mover = _lookup_mover_entry(evidence_dir, sym)
+        lineage = _verified_preset_lineage(validated.get("momentum_trigger_reason") or {}, mover)
+        prior_close = _mover_prior_close(mover)
         if origin.startswith("INVERSE_HEDGE_") and prior_close is None:
             prior_close = Decimal(str(validated["trigger_price"]))
 
@@ -28929,8 +28954,9 @@ def submit_confirmed_tv_preset_live(
             conn.execute(
                 "INSERT INTO paper_entry_decisions "
                 "(client_order_id,symbol,side,decision_price,arrival_price,session,origin,"
-                "annual_rate,prior_close,initial_stop,natr_pct,entry_authority,entry_qty) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "annual_rate,prior_close,initial_stop,natr_pct,entry_authority,entry_qty,"
+                "dossier_hypothesis_id,scan_id) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     cid,
                     sym,
@@ -28945,6 +28971,8 @@ def submit_confirmed_tv_preset_live(
                     natr_d,
                     "OPERATOR_CONFIRMED",
                     qty,
+                    lineage.get("dossier_hypothesis_id"),
+                    lineage.get("scan_id"),
                 ),
             )
         order = lane.broker_submit(request, intent="OPERATOR_CONFIRMED_ENTRY", journaled_entry=True)

@@ -807,7 +807,7 @@ def test_merit_ledger_columns_and_record_fields_match_main(tmp_path):
     with farm.open_bounded_duckdb(lane.duckdb_path, read_only=True) as db:
         columns = {name: sorted(db.table(name).columns) for name, _ in merit._LEDGER_QUERIES}
     record = merit.compute_live_promotion_merit(tmp_path, now_utc=sim.now)
-    # Frozen from 0bcef80b through the same entry, fuse and fill writers.
+    # Frozen from 0bcef80b, plus Wave 24's two nullable decision lineage columns.
     assert columns == {
         "paper_entry_decisions": [
             "active_stop",
@@ -831,6 +831,7 @@ def test_merit_ledger_columns_and_record_fields_match_main(tmp_path):
             "consec_buyin_bars",
             "decided_at",
             "decision_price",
+            "dossier_hypothesis_id",
             "entry_authority",
             "entry_qty",
             "excluded_from_fit",
@@ -851,6 +852,7 @@ def test_merit_ledger_columns_and_record_fields_match_main(tmp_path):
             "prior_close",
             "reconcile_reverse_state",
             "reverse_queue_state",
+            "scan_id",
             "session",
             "side",
             "strategy_assignment",
