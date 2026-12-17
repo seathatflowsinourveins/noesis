@@ -38,27 +38,14 @@ BANNED_WRAPPER_RE = re.compile(
 FULL_SHA_RE = re.compile(r"@[0-9a-f]{40}$")
 EXPR_INJECTION_RE = re.compile(r"\$\{\{")
 
-# Exact documented transition files held by open sibling PRs (#429/#430/#442/W29) plus
-# intentional historical pricing lookup, telemetry allowlist, and OPA policy testdata.
-# Any OTHER tracked non-test/non-ADR file introducing a legacy model ID fails closed.
+# Intentional historical pricing lookup, telemetry allowlist, and OPA policy testdata.
+# All prior transition exemptions (#429/#430/#442/W29/W41) are purged: ANY other
+# tracked non-test/non-ADR file introducing a legacy model ID fails closed.
 TRANSITION_AND_EXEMPT_LEGACY_FILES = frozenset(
     {
-        # Held by PR #429 (feat/w24-frontier-metering-edgar-rag-otel) + coupled Promptfoo YAMLs
+        # Intentional historical pricing lookup & telemetry allowlist
         "evals/decimal_meter.py",
-        "evals/edgar_catalyst_workflow.py",
-        "evals/promptfoo_live/promptfooconfig.live.yaml",
-        "scripts/run_promptfoo_live.py",
-        "src/tier0_sota/definitions.py",
         "src/tier0_sota/live/genai_model_labels.py",
-        # Held by PR #430 (feat/w25-sota-cicd-velocity-and-native-cli) & PR #442
-        ".github/workflows/multi-model-sota.yml",
-        "docs/AGENT_HARNESS_RUNBOOK.md",
-        # Held by PR #442 (master-1111-gemini-review) & W26 (wt-noesis-w26-eval-cli)
-        "LLM_HARNESS_MANIFEST.json",
-        "scripts/sync_manifest.py",
-        # Already purged on sibling branch W29 (chore/w29-purge-11-legacy-residuals)
-        "evals/catalyst_research_eval.py",
-        "evals/prompt_cache_bank.py",
         # Intentional OPA policy negative-control testdata fixture
         "policy/testdata/launch/justfile",
     }

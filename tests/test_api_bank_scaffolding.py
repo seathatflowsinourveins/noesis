@@ -62,8 +62,8 @@ def test_llm_harness_manifest_allows_google_and_enforces_three_lane_split() -> N
     assert lane2["runaway_daily_breaker_usd"] == "20.00"
     assert lane2["frontier_google_models"] == [
         "gemini-4-neon",
-        "gemini-3.8-flash",
-        "gemini-3.5-flash-lite",
+        "gemini-4-hydrogen",
+        "gemini-4-carbon",
     ]
     assert lane2["default_systemd_google_model"] == "gemini-4-neon"
     assert lane2["transport_env"] == "BANKED_API_TRANSPORT"
