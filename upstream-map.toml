@@ -905,6 +905,13 @@ secondary_upstreams = ["polars", "pydantic", "pandas-market-calendars", "optuna"
 feature = "Single canonical append-only DuckDB/Parquet SQL ASOF JOIN + exact Decimal post-alert forward decay grader (T+5s..T+60m, MFE/MAE, Rule-612 survival, TRUE_EARLY_META_TREND vs POST_INCENTIVE_CHASE_TRAP vs FALSE_ALARM_NOISE, FIT <= 2026-10-01 & sealed holdout 2026-10-02..2026-10-15 enforcement, and fail-closed Optuna/skfolio/MLflow compounding tuner payload)"
 why = "Consolidates scattered post-alert outcome graders into one fail-closed append-only DuckDB ASOF JOIN SSOT with Track 1/Track 2 promotion-gate enforcement"
 
+[files."src/tier0_sota/tv/sip_alert_outcome_capture.py"]
+how = "integrate"
+upstream = "alpaca-py"
+secondary_upstreams = ["duckdb", "polars", "pydantic", "exchange_calendars"]
+feature = "Wave 32/48D real-SIP alert-time NBBO (Sort.DESC limit=1) + attested 1m forward bar capture, Polars +5m/+15m/+30m/+60m windowing, collared STOP_LIMIT exposure, 6/6 Borrow/SSR fail-closed router with narrow XNYS calendar telemetry, synthetic-duplicate promotion ban, and per-track Wilson CI + >=20 NYSE session + monotonic chase-penalized expectancy + CPCV PBO < 0.50 readiness anchored on canonical post_alert_grader (#468)"
+why = "Closes all 5 P0s from the Wave 31 3-Lab stress-test and Wave 47A hardening using strictly pinned alpaca-py, DuckDB, Polars, Pydantic v2, and NYSE session calendars while delegating Rule-612 risk math to immutable risk.py and canonical readiness thresholds to post_alert_grader"
+
 [files."src/tier0_sota/tv/cv_e2e_verifier.py"]
 how = "integrate"
 upstream = "pydantic"
