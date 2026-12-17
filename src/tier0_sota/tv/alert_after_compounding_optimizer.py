@@ -930,14 +930,26 @@ class WalkForwardCalibrationReceipt(BaseModel):
         if self.accepted != self.falsification.passed:
             raise ValueError("accepted must match falsification.passed")
         if self.accepted:
+            eff_min_trades = max(self.falsification_config.min_oos_trades, _DEFAULT_MIN_OOS_TRADES)
+            eff_min_sessions = max(
+                self.falsification_config.min_oos_nyse_sessions, _DEFAULT_MIN_OOS_NYSE_SESSIONS
+            )
+            eff_min_cov = max(
+                self.falsification_config.min_oos_coverage_ratio, _DEFAULT_MIN_OOS_COVERAGE_RATIO
+            )
+            raw_cfg_max_pbo = _validate_strict_cpcv_pbo(self.falsification_config.max_cpcv_pbo)
+            eff_max_pbo = (
+                min(raw_cfg_max_pbo, _DEFAULT_MAX_CPCV_PBO)
+                if (raw_cfg_max_pbo is not None and raw_cfg_max_pbo > 0.0)
+                else 0.0
+            )
             pbo_val = _validate_strict_cpcv_pbo(self.falsification.fold_cpcv_pbo)
             pbo_gate_ok = (
-                (0.0 <= pbo_val < self.falsification_config.max_cpcv_pbo)
-                if pbo_val is not None
-                else (
-                    self.falsification_config.allow_pbo_unavailable
-                    and self.falsification.fold_cpcv_pbo is None
-                )
+                pbo_val is not None
+                and eff_max_pbo > 0.0
+                and 0.0 <= pbo_val < eff_max_pbo
+                and self.falsification_config.allow_pbo_unavailable is False
+                and self.falsification.pbo_unavailable_allowed is False
             )
             if (
                 self.verdict != "ACCEPTED"
@@ -945,11 +957,10 @@ class WalkForwardCalibrationReceipt(BaseModel):
                 or self.falsification.rejection_reasons
                 or not all(self.falsification.checks.values())
                 or not self.falsification.consensus_oos_passed
-                or self.oos_metrics.admitted_trades < self.falsification_config.min_oos_trades
-                or self.falsification.oos_nyse_sessions_observed
-                < self.falsification_config.min_oos_nyse_sessions
-                or self.oos_metrics.coverage_ratio
-                < self.falsification_config.min_oos_coverage_ratio
+                or self.oos_metrics.admitted_trades < eff_min_trades
+                or self.falsification.oos_admitted_trades < eff_min_trades
+                or self.falsification.oos_nyse_sessions_observed < eff_min_sessions
+                or self.oos_metrics.coverage_ratio < eff_min_cov
                 or self.oos_metrics.net_expectancy_bps <= ZERO_DECIMAL
                 or self.oos_metrics.monotonic_optuna_objective_bps is None
                 or self.oos_metrics.monotonic_optuna_objective_bps <= ZERO_DECIMAL
@@ -1687,12 +1698,8 @@ def simulate_record_with_tiered_params(
 
     if exit_price is None or exit_ts is None or exit_bar is None:
         last_bar = causal_bars[-1]
-        last_open = last_bar.effective_open_ts_utc
-        last_span = (
-            (last_bar.bar_ts_utc - last_open) if last_open is not None else timedelta(seconds=60)
-        )
         if observation_cutoff_utc < expected_horizon_end or (
-            expected_horizon_end - last_bar.bar_ts_utc >= last_span
+            last_bar.bar_ts_utc < expected_horizon_end
         ):
             return None
         exit_price = last_bar.close
@@ -2132,14 +2139,19 @@ def _check_cohort_against_oos_bounds(
     beats_base = oos_exp > base_exp or (
         oos_exp == base_exp and cohort.max_drawdown_bps < baseline.max_drawdown_bps
     )
-    min_req = config.min_oos_trades if min_trades_override is None else min_trades_override
+    eff_min_trades = (
+        max(config.min_oos_trades, _DEFAULT_MIN_OOS_TRADES)
+        if min_trades_override is None
+        else max(min_trades_override, _DEFAULT_MIN_CONSENSUS_OOS_TRADES)
+    )
+    eff_min_cov = max(config.min_oos_coverage_ratio, _DEFAULT_MIN_OOS_COVERAGE_RATIO)
     mono_ok = (
         cohort.monotonic_optuna_objective_bps is not None
         and cohort.monotonic_optuna_objective_bps > ZERO_DECIMAL
     )
     return {
-        "min_oos_trades": cohort.admitted_trades >= min_req,
-        "min_oos_coverage": cohort.coverage_ratio >= config.min_oos_coverage_ratio,
+        "min_oos_trades": cohort.admitted_trades >= eff_min_trades,
+        "min_oos_coverage": cohort.coverage_ratio >= eff_min_cov,
         "positive_oos_expectancy": oos_exp >= config.min_oos_net_expectancy_bps
         and oos_exp > ZERO_DECIMAL,
         "positive_oos_monotonic_objective": mono_ok,
@@ -2192,17 +2204,19 @@ def _evaluate_oos_falsification(
         config=config,
     )
     n_folds_total = max(1, len(fold_results))
+    eff_min_oos_trades = max(config.min_oos_trades, _DEFAULT_MIN_OOS_TRADES)
+    eff_min_cons_trades = max(config.min_consensus_oos_trades, _DEFAULT_MIN_CONSENSUS_OOS_TRADES)
     if consensus_unseen_folds < 1:
         consensus_oos_passed = False
     else:
         proportional_cons_min = math.ceil(
-            config.min_oos_trades * consensus_unseen_folds / n_folds_total
+            eff_min_oos_trades * consensus_unseen_folds / n_folds_total
         )
-        cons_floor = min(config.min_oos_trades, config.min_consensus_oos_trades)
+        cons_floor = min(eff_min_oos_trades, eff_min_cons_trades)
         cons_min_trades = (
-            config.min_oos_trades
+            eff_min_oos_trades
             if consensus_unseen_folds >= n_folds_total
-            else min(config.min_oos_trades, max(cons_floor, proportional_cons_min))
+            else min(eff_min_oos_trades, max(cons_floor, proportional_cons_min))
         )
         consensus_checks = _check_cohort_against_oos_bounds(
             cohort=consensus_oos_metrics,
@@ -2218,7 +2232,12 @@ def _evaluate_oos_falsification(
         fr.train_metrics.admitted_trades >= config.min_train_trades_per_fold for fr in fold_results
     )
     valid_pbo = _validate_strict_cpcv_pbo(fold_cpcv_pbo)
-    effective_max_pbo = min(config.max_cpcv_pbo, _DEFAULT_MAX_CPCV_PBO)
+    raw_cfg_max_pbo = _validate_strict_cpcv_pbo(config.max_cpcv_pbo)
+    effective_max_pbo = (
+        min(raw_cfg_max_pbo, _DEFAULT_MAX_CPCV_PBO)
+        if (raw_cfg_max_pbo is not None and raw_cfg_max_pbo > 0.0)
+        else _DEFAULT_MAX_CPCV_PBO
+    )
     if valid_pbo is None:
         # Fail closed unconditionally whenever OOS CPCV PBO is missing or invalid.
         pbo_available_ok = False
@@ -2445,6 +2464,19 @@ def assert_calibration_accepted(receipt: WalkForwardCalibrationReceipt) -> None:
         or receipt.live_execution_enabled is not False
     ):
         raise GovernanceSafetyError("Calibration receipt violates non-executable paper lock")
+    eff_min_trades = max(receipt.falsification_config.min_oos_trades, _DEFAULT_MIN_OOS_TRADES)
+    eff_min_sessions = max(
+        receipt.falsification_config.min_oos_nyse_sessions, _DEFAULT_MIN_OOS_NYSE_SESSIONS
+    )
+    eff_min_cov = max(
+        receipt.falsification_config.min_oos_coverage_ratio, _DEFAULT_MIN_OOS_COVERAGE_RATIO
+    )
+    raw_cfg_max_pbo = _validate_strict_cpcv_pbo(receipt.falsification_config.max_cpcv_pbo)
+    if raw_cfg_max_pbo is None or raw_cfg_max_pbo <= 0.0:
+        raise FalsificationRejectionError(
+            "Calibration rejected by OOS falsification: INVALID_MAX_CPCV_PBO"
+        )
+    eff_max_pbo = min(raw_cfg_max_pbo, _DEFAULT_MAX_CPCV_PBO)
     if (
         not receipt.accepted
         or receipt.verdict != "ACCEPTED"
@@ -2452,10 +2484,12 @@ def assert_calibration_accepted(receipt: WalkForwardCalibrationReceipt) -> None:
         or not receipt.falsification.passed
         or bool(receipt.falsification.rejection_reasons)
         or not receipt.falsification.consensus_oos_passed
-        or receipt.oos_metrics.admitted_trades < receipt.falsification_config.min_oos_trades
-        or receipt.falsification.oos_nyse_sessions_observed
-        < receipt.falsification_config.min_oos_nyse_sessions
-        or receipt.oos_metrics.coverage_ratio < receipt.falsification_config.min_oos_coverage_ratio
+        or receipt.falsification_config.allow_pbo_unavailable is not False
+        or receipt.falsification.pbo_unavailable_allowed is not False
+        or receipt.oos_metrics.admitted_trades < eff_min_trades
+        or receipt.falsification.oos_admitted_trades < eff_min_trades
+        or receipt.falsification.oos_nyse_sessions_observed < eff_min_sessions
+        or receipt.oos_metrics.coverage_ratio < eff_min_cov
         or receipt.oos_metrics.net_expectancy_bps <= ZERO_DECIMAL
         or receipt.oos_metrics.monotonic_optuna_objective_bps is None
         or receipt.oos_metrics.monotonic_optuna_objective_bps <= ZERO_DECIMAL
@@ -2464,14 +2498,10 @@ def assert_calibration_accepted(receipt: WalkForwardCalibrationReceipt) -> None:
         raise FalsificationRejectionError(f"Calibration rejected by OOS falsification: {reasons}")
     valid_pbo = _validate_strict_cpcv_pbo(receipt.falsification.fold_cpcv_pbo)
     if valid_pbo is None:
-        if not (
-            receipt.falsification_config.allow_pbo_unavailable
-            and receipt.falsification.fold_cpcv_pbo is None
-        ):
-            raise FalsificationRejectionError(
-                "Calibration rejected by OOS falsification: CPCV_PBO_UNAVAILABLE"
-            )
-    elif not (0.0 <= valid_pbo < receipt.falsification_config.max_cpcv_pbo):
+        raise FalsificationRejectionError(
+            "Calibration rejected by OOS falsification: CPCV_PBO_UNAVAILABLE"
+        )
+    if not (0.0 <= valid_pbo < eff_max_pbo):
         raise FalsificationRejectionError(
             "Calibration rejected by OOS falsification: CPCV_PBO_OVERFIT_RISK"
         )

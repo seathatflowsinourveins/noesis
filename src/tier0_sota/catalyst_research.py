@@ -714,6 +714,10 @@ def _validate_printable_ascii_api_key(raw_key: Any, source_label: str) -> str:
         raise OmniRouteDirectPolicyError(
             f"{source_label} must contain printable ASCII characters only (fail-closed)"
         )
+    if cleaned.lower() in _PLACEHOLDER_API_KEYS:
+        raise OmniRouteDirectPolicyError(
+            f"{source_label} refuses placeholder/dummy API key {cleaned!r} (fail-closed)"
+        )
     return cleaned
 
 

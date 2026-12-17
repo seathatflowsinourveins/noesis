@@ -963,7 +963,8 @@ def build_compounding_tuner_payload(
         ]
         total_alerts = summary.total_alerts
         mature_n = summary.usable_denominator
-        sessions_n = summary.nyse_sessions_observed
+        summary_sessions_n = summary.nyse_sessions_observed
+        actual_sessions_n = _count_nyse_sessions(manifest.records, track_name)
         actual_counts = {
             "TRUE_EARLY_META_TREND": sum(
                 1 for r in track_recs if r.classification == "TRUE_EARLY_META_TREND"
@@ -976,16 +977,34 @@ def build_compounding_tuner_payload(
             ),
             "PENDING_OUTCOME": sum(1 for r in track_recs if r.classification == "PENDING_OUTCOME"),
         }
+        actual_mean_dec_str = _mean_dec_str(
+            [Decimal(r.net_bps) for r in mature_recs if r.net_bps is not None]
+        )
+        actual_mean_net = _parse_optional_decimal_bps(actual_mean_dec_str)
+        summary_mean_net = _parse_optional_decimal_bps(summary.mean_net_bps)
+        mean_net_matches = (
+            (actual_mean_net is None and summary_mean_net is None)
+            if len(mature_recs) == 0
+            else (
+                actual_mean_net is not None
+                and summary_mean_net is not None
+                and abs(actual_mean_net - summary_mean_net) <= 1e-4
+            )
+        )
+        sessions_match = summary_sessions_n == actual_sessions_n
         counts_consistent = (
             total_alerts >= 0
             and mature_n >= 0
             and mature_n <= total_alerts
-            and sessions_n >= 0
+            and summary_sessions_n >= 0
             and total_alerts == len(track_recs)
             and mature_n == len(mature_recs)
             and len(ret_series) == mature_n
+            and sessions_match
+            and mean_net_matches
             and all(summary.classification_counts.get(k, 0) == v for k, v in actual_counts.items())
         )
+        sessions_n = actual_sessions_n
         coverage_ratio = (
             (mature_n / float(total_alerts)) if (counts_consistent and total_alerts > 0) else 0.0
         )
@@ -996,14 +1015,14 @@ def build_compounding_tuner_payload(
         early_rate: float | None = None
         trap_rate: float | None = None
         noise_rate: float | None = None
-        mean_net: float | None = None
+        mean_net: float | None = actual_mean_net
         obj_bps: float | None = None
 
         if counts_consistent and mature_n > 0:
-            early_cnt = summary.classification_counts.get("TRUE_EARLY_META_TREND", 0)
-            trap_cnt = summary.classification_counts.get("POST_INCENTIVE_CHASE_TRAP", 0)
-            noise_cnt = summary.classification_counts.get("FALSE_ALARM_NOISE", 0)
-            pending_cnt = summary.classification_counts.get("PENDING_OUTCOME", 0)
+            early_cnt = actual_counts["TRUE_EARLY_META_TREND"]
+            trap_cnt = actual_counts["POST_INCENTIVE_CHASE_TRAP"]
+            noise_cnt = actual_counts["FALSE_ALARM_NOISE"]
+            pending_cnt = actual_counts["PENDING_OUTCOME"]
             if (
                 early_cnt < 0
                 or trap_cnt < 0
@@ -1017,13 +1036,14 @@ def build_compounding_tuner_payload(
                 early_rate = early_cnt / float(mature_n)
                 trap_rate = trap_cnt / float(mature_n)
                 noise_rate = noise_cnt / float(mature_n)
-                mean_net = _parse_optional_decimal_bps(summary.mean_net_bps)
-                if mean_net is not None:
-                    obj_bps = compute_monotonic_optuna_objective_bps(mean_net, trap_rate)
+                if actual_mean_net is not None:
+                    obj_bps = compute_monotonic_optuna_objective_bps(actual_mean_net, trap_rate)
 
         refusal_reasons: list[str] = []
         if not counts_consistent:
             refusal_reasons.append("INVALID_SAMPLE_COUNTS")
+        if not sessions_match or not mean_net_matches:
+            refusal_reasons.append("SUMMARY_METRICS_MISMATCH")
         if not ret_series:
             refusal_reasons.append("EMPTY_RETURN_SERIES")
         if manifest.mode != "FIT_PREWALL":

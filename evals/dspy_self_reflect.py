@@ -3215,10 +3215,27 @@ def run_live_dspy_reflection(
         }
 
 
-def verify_dspy_reflection_module() -> dict[str, Any]:
+def verify_dspy_reflection_module(
+    *,
+    model: str = DEFAULT_DIRECT_MODEL,
+    api_base: str | None = None,
+    daily_budget_usd: Decimal | None = DEFAULT_DAILY_BUDGET_USD,
+) -> dict[str, Any]:
     """Offline structural check of DSPy module, GEPA optimizer, and quantitative metric."""
     program = Tier0SelfReflectionProgram()
-    lm = build_direct_dspy_lm()
+    lm = build_direct_dspy_lm(
+        model=model,
+        api_base=api_base,
+        daily_budget_usd=daily_budget_usd,
+    )
+    resolved_api_base = getattr(lm, "api_base", None)
+    if not isinstance(resolved_api_base, str) or not resolved_api_base:
+        if model.startswith("gemini/"):
+            resolved_api_base = DEFAULT_GOOGLE_API_BASE
+        elif model.startswith("openai/"):
+            resolved_api_base = DEFAULT_OPENAI_API_BASE
+        else:
+            resolved_api_base = DEFAULT_DIRECT_API_BASE
     gepa_opt = build_gepa_reflection_optimizer(reflection_lm=lm, max_metric_calls=4)
 
     example = dspy.Example(
@@ -3306,7 +3323,7 @@ def verify_dspy_reflection_module() -> dict[str, Any]:
         "banned_control_score": banned_score,
         "feedback": good_fb,
         "direct_model": lm.model,
-        "direct_api_base": DEFAULT_DIRECT_API_BASE,
+        "direct_api_base": resolved_api_base,
     }
 
 
@@ -3378,7 +3395,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         pricing = resolve_model_pricing(provider, normalized_model)
         transport = resolve_banked_api_transport()
-        verification = verify_dspy_reflection_module()
+        wire_prefix = _OMNIROUTE_WIRE_PREFIX_BY_PROVIDER[provider]
+        wire_model = f"{wire_prefix}/{normalized_model}"
+        verification = verify_dspy_reflection_module(
+            model=wire_model,
+            daily_budget_usd=daily_budget,
+        )
         payload = {
             **verification,
             "mode": "dry_run_offline_wiring_check" if args.dry_run else "offline_wiring_check",

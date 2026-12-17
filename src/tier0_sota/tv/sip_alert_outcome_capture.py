@@ -843,6 +843,17 @@ class EntrySipQuote(BaseModel):
             return None
         return _validate_natr_fractional(value)
 
+    @field_validator("ssr_active", "shortable", "easy_to_borrow", mode="before")
+    @classmethod
+    def _validate_strict_optional_bool(cls, value: Any) -> bool | None:
+        if value is None:
+            return None
+        if type(value) is not bool:
+            raise ValueError(
+                f"Expected strict bool or None, got {type(value).__name__} ({value!r})"
+            )
+        return value
+
     @field_validator("htb_borrow_bps")
     @classmethod
     def _validate_borrow(cls, value: Decimal | None) -> Decimal | None:
@@ -1767,11 +1778,18 @@ class AlpacaSipCaptureAdapter:
                     shortable = pit_shortable
                 if type(pit_etb) is bool:
                     easy_to_borrow = pit_etb
-            elif self._trading_client is not None and now_utc is not None:
-                now_dt = assert_not_sealed_holdout(now_utc, context="borrow_status.now_utc")
-                borrow_lag = abs(_decimal_elapsed_seconds(alert_dt, now_dt))
-                # Only stamp live get_asset() when alert_dt is genuinely live (never historical!)
-                if borrow_lag <= self._max_quote_age_sec:
+            elif self._trading_client is not None:
+                wall_clock_now = datetime.now(UTC)
+                wall_clock_lag = abs(_decimal_elapsed_seconds(alert_dt, wall_clock_now))
+                caller_lag_ok = True
+                if now_utc is not None:
+                    now_dt = assert_not_sealed_holdout(now_utc, context="borrow_status.now_utc")
+                    caller_lag_ok = (
+                        abs(_decimal_elapsed_seconds(alert_dt, now_dt)) <= self._max_quote_age_sec
+                    )
+                # Gate live get_asset() strictly against real wall-clock UTC so historical
+                # alerts can never stamp live borrow flags even if caller passes now_utc=alert_ts.
+                if wall_clock_lag <= self._max_quote_age_sec and caller_lag_ok:
                     self._bucket.acquire()
                     asset = self._trading_client.get_asset(sym)
                     raw_shortable = _extract_attr_or_key(asset, "shortable")
@@ -1957,6 +1975,8 @@ class AlpacaSipCaptureAdapter:
         include_same_day_ssr: bool = True,
         include_borrow_status: bool = True,
         htb_borrow_bps_by_symbol: Mapping[str, Decimal] | None = None,
+        pit_borrow_provider: Callable[[str, datetime], tuple[bool | None, bool | None]]
+        | None = None,
     ) -> dict[str, EntrySipQuote]:
         """Capture live entry NBBO + causal context aligned to each event's ``fired_at_utc``.
 
@@ -2050,6 +2070,7 @@ class AlpacaSipCaptureAdapter:
                             include_borrow_status=include_borrow_status,
                             htb_borrow_bps=sym_htb,
                             now_utc=now_dt,
+                            pit_borrow_provider=pit_borrow_provider,
                         )
                     else:
                         live_obs: list[Decimal] = []
@@ -2071,6 +2092,7 @@ class AlpacaSipCaptureAdapter:
                                 include_borrow_status=include_borrow_status,
                                 alert_observed_prices=live_obs,
                                 now_utc=now_dt,
+                                pit_borrow_provider=pit_borrow_provider,
                             )
                         )
                         out[sym] = validate_entry_nbbo_quote(
@@ -2112,6 +2134,7 @@ class AlpacaSipCaptureAdapter:
                 include_borrow_status=include_borrow_status,
                 htb_borrow_bps=htb_map.get(sym),
                 now_utc=now_dt,
+                pit_borrow_provider=pit_borrow_provider,
             )
         return out
 
@@ -2431,6 +2454,10 @@ class SipCaptureStore:
         self._con = con
         for ddl in _DUCKDB_DDL:
             self._con.execute(ddl)
+        # Idempotent schema migration for pre-existing DuckDB databases lacking `classification`.
+        self._con.execute(
+            "ALTER TABLE alert_sip_outcomes ADD COLUMN IF NOT EXISTS classification VARCHAR"
+        )
 
     def upsert_alert_event(self, event: CanonicalAlertEvent) -> None:
         assert_not_sealed_holdout(event.fired_at_utc, context="store.alert.fired_at_utc")
@@ -4778,15 +4805,35 @@ def evaluate_per_track_readiness(
             if r.get("execution_state") != "REJECTED_EXECUTION_GATE"
             and _parse_optional_bool_flag(r.get("ffill_no_trade"), field_name="ffill_no_trade")
         )
-        tradable_mature = [
+        candidate_mature = [
             (dt, r)
             for dt, r in raw_mature
             if r.get("execution_state") != "REJECTED_EXECUTION_GATE"
             and not _parse_optional_bool_flag(r.get("ffill_no_trade"), field_name="ffill_no_trade")
         ]
+        tradable_mature: list[tuple[datetime, Mapping[str, Any]]] = []
+        premature_or_ungraded_n = 0
+        for dt, r in candidate_mature:
+            raw_graded = r.get("graded_at")
+            if raw_graded is None:
+                premature_or_ungraded_n += 1
+                continue
+            graded_dt = _parse_utc_value(raw_graded, field_name="row.graded_at")
+            _, _, maturity_ts, _ = _compute_horizon_window(dt, horizon)
+            if graded_dt < maturity_ts:
+                premature_or_ungraded_n += 1
+                continue
+            tradable_mature.append((dt, r))
 
         mature_n = len(tradable_mature)
-        eligible_n = mature_n + ffill_excl_n + exec_rej_n + shortfall_n + causal_rej_n
+        eligible_n = (
+            mature_n
+            + premature_or_ungraded_n
+            + ffill_excl_n
+            + exec_rej_n
+            + shortfall_n
+            + causal_rej_n
+        )
         coverage = _q6(Decimal(mature_n) / Decimal(eligible_n)) if eligible_n > 0 else _ZERO
 
         et_dates = {dt.astimezone(_NY_TZ).date() for dt, _ in tradable_mature}
@@ -4797,22 +4844,19 @@ def evaluate_per_track_readiness(
             and r.get("classification") in _VALID_MATURE_CLASSIFICATIONS
             for _, r in tradable_mature
         )
+        # Preserve observed chase/noise counts even when other mature rows lack classification.
+        chase_cnt = sum(
+            1 for _, r in tradable_mature if r.get("classification") == "POST_INCENTIVE_CHASE_TRAP"
+        )
+        noise_cnt = sum(
+            1 for _, r in tradable_mature if r.get("classification") == "FALSE_ALARM_NOISE"
+        )
         if classification_complete:
-            chase_cnt = sum(
-                1
-                for _, r in tradable_mature
-                if r.get("classification") == "POST_INCENTIVE_CHASE_TRAP"
-            )
-            noise_cnt = sum(
-                1 for _, r in tradable_mature if r.get("classification") == "FALSE_ALARM_NOISE"
-            )
             chase_rate = _q6(Decimal(chase_cnt) / Decimal(mature_n))
             chase_lo, chase_hi = compute_wilson_ci(chase_cnt, mature_n)
             noise_rate = _q6(Decimal(noise_cnt) / Decimal(mature_n))
             noise_lo, noise_hi = compute_wilson_ci(noise_cnt, mature_n)
         else:
-            chase_cnt = 0
-            noise_cnt = 0
             chase_rate = chase_lo = chase_hi = None
             noise_rate = noise_lo = noise_hi = None
 
@@ -4838,6 +4882,8 @@ def evaluate_per_track_readiness(
         valid_pbo = _resolve_track_cpcv_pbo(cpcv_pbo_by_track, tid=tid, tname=tname)
 
         failures: list[str] = []
+        if premature_or_ungraded_n > 0:
+            failures.append("MISSING_OR_PREMATURE_GRADED_AT")
         if mature_n < min_mature_n:
             failures.append(f"MATURE_N_BELOW_{min_mature_n}")
         if cal_result.status != "OK":
@@ -5004,8 +5050,10 @@ def evaluate_symbol_quarantines(
         raise ValueError(f"lookback_hours must be >= 1, got {eff_lookback}")
     window_start = now_dt - timedelta(hours=eff_lookback)
 
-    # Deduplicate by event_id for the exact horizon and ban holdout timestamps across all rows
-    deduped_all = _filter_and_dedupe_horizon_rows(outcomes, horizon=horizon)
+    # Deduplicate by event_id for the exact horizon, ban holdout timestamps, and enforce
+    # causal cutoff window_end_utc=now_dt so post-cutoff grades never trigger retrospective
+    # quarantines!
+    deduped_all = _filter_and_dedupe_horizon_rows(outcomes, horizon=horizon, window_end_utc=now_dt)
 
     by_track_symbol: dict[tuple[TrackId, str], list[tuple[str, datetime, Mapping[str, Any]]]] = (
         defaultdict(list)
@@ -5014,6 +5062,13 @@ def evaluate_symbol_quarantines(
         if fired_dt > now_dt or fired_dt < window_start:
             continue
         if row.get("maturity_state") != "MATURE_GRADED":
+            continue
+        raw_graded = row.get("graded_at")
+        if raw_graded is None:
+            continue
+        graded_dt = _parse_utc_value(raw_graded, field_name="row.graded_at")
+        _, _, maturity_ts, _ = _compute_horizon_window(fired_dt, horizon)
+        if graded_dt < maturity_ts or graded_dt > now_dt:
             continue
         if row.get("execution_state") == "REJECTED_EXECUTION_GATE":
             continue
@@ -5047,6 +5102,16 @@ def evaluate_symbol_quarantines(
         noise_cnt = sum(
             1 for _, _, r in sym_tuples if r.get("classification") == "FALSE_ALARM_NOISE"
         )
+        unclassified_loss_cnt = sum(
+            1
+            for _, _, r in sym_tuples
+            if (
+                not isinstance(r.get("classification"), str)
+                or r.get("classification") not in _VALID_MATURE_CLASSIFICATIONS
+            )
+            and r.get("net_return_bps") is not None
+            and _parse_decimal(r["net_return_bps"], field_name="net_return_bps") < _ZERO
+        )
         pre_be_stops = sum(
             1
             for _, _, r in sym_tuples
@@ -5054,13 +5119,15 @@ def evaluate_symbol_quarantines(
                 r.get("stopped_out_before_be"), field_name="stopped_out_before_be"
             )
         )
-        adverse_share = Decimal(chase_cnt + noise_cnt) / Decimal(sym_n)
+        adverse_share = Decimal(chase_cnt + noise_cnt + unclassified_loss_cnt) / Decimal(sym_n)
 
         reasons: list[str] = []
         if chase_cnt >= 2 and mean_net <= Decimal("-100"):
             reasons.append("CHASE_TRAP_DEEP_NEGATIVE_NET_BPS")
         if adverse_share >= Decimal("0.75") and mean_net < Decimal("-50"):
             reasons.append("HIGH_ADVERSE_FAILURE_RATE")
+        if unclassified_loss_cnt >= 2 and mean_net <= Decimal("-100"):
+            reasons.append("UNCLASSIFIED_DEEP_NEGATIVE_NET_BPS")
         if pre_be_stops >= 3:
             reasons.append("REPEATED_PRE_BE_STOPOUTS")
 

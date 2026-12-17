@@ -600,6 +600,7 @@ def test_p1_08_to_13_sip_capture_simulator_ssr_borrow_bools_cutoff_and_classific
             "horizon": "15m",
             "track": 1,
             "fired_at_utc": datetime(2026, 8, 3, 15, 0, tzinfo=UTC) + timedelta(days=i),
+            "graded_at": datetime(2026, 8, 3, 15, 20, tzinfo=UTC) + timedelta(days=i),
             "maturity_state": "MATURE_GRADED",
             "net_return_bps": Decimal("120"),
             # intentionally omit classification!
