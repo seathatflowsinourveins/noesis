@@ -14,6 +14,7 @@ from decimal import Decimal, InvalidOperation
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 import dspy
@@ -21,21 +22,152 @@ from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
 from dspy.utils.callback import BaseCallback
 
 from evals.decimal_meter import (
+    BANKED_API_TRANSPORT_DIRECT,
+    BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
+    DEFAULT_OMNIROUTE_LOOPBACK_BASE_URL,
+    FORBIDDEN_GOOGLE_KEY_ENV_VARS,
+    GOOGLE_IMPLICIT_CACHE,
+    BankedApiTransport,
     DailyBudgetExceededError,
+    GenAiProvider,
+    ModelPricing,
     _validate_required_daily_budget_usd,
     compute_prompt_cache_telemetry,
+    resolve_banked_api_transport,
+    resolve_model_pricing,
 )
 from evals.pit_seal import assert_no_sealed_holdout_evidence
 from evals.prompt_cache_bank import (
     DEFAULT_ANTHROPIC_API_BASE,
     DEFAULT_OPENAI_API_BASE,
+    FORBIDDEN_LIVE_PORTS,
+    EndpointAllowlistError,
     validate_provider_endpoint_url,
 )
 
 DEFAULT_DIRECT_MODEL = "anthropic/claude-opus-5-5"
 DEFAULT_DIRECT_API_BASE = DEFAULT_ANTHROPIC_API_BASE
+DEFAULT_GOOGLE_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_OMNIROUTE_API_BASE = f"{DEFAULT_OMNIROUTE_LOOPBACK_BASE_URL}/v1"
+DEFAULT_OMNIROUTE_FRONTIER_MODEL = "gemini/gemini-4-hydrogen"
+OMNIROUTE_API_KEY_ENV = "OMNIROUTE_API_KEY"
+OMNIROUTE_MASTER_API_KEY_ENV = "OMNIROUTE_MASTER_API_KEY"
+_OMNIROUTE_LOOPBACK_NO_KEY_SENTINEL = "omniroute-loopback-no-key"
+GEMINI4_MIN_MAX_OUTPUT_TOKENS: int = 4096
+GEMINI4_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
+ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS: int = 4096
+OPENAI_OMNIROUTE_DEFAULT_MAX_OUTPUT_TOKENS: int = 4096
 DEFAULT_DAILY_BUDGET_USD = Decimal("2.50")
 DEFAULT_MLFLOW_URL = "http://127.0.0.1:15000"
+
+OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER: Mapping[GenAiProvider, frozenset[str]] = MappingProxyType(
+    {
+        "google": frozenset({"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"}),
+        "openai": frozenset({"gpt-6.3-astra"}),
+        "anthropic": frozenset({"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}),
+    }
+)
+_OMNIROUTE_WIRE_PREFIX_BY_PROVIDER: Mapping[GenAiProvider, str] = MappingProxyType(
+    {
+        "google": "gemini",
+        "openai": "openai",
+        "anthropic": "anthropic",
+    }
+)
+_FORBIDDEN_VIRTUAL_NAMESPACES: frozenset[str] = frozenset(
+    {
+        "combo",
+        "auto",
+        "dva",
+        "cfp",
+        "aihorde",
+        "ddgw",
+        "devin-cli-agentic",
+        "cloudflare-playground",
+        "veoaifree-web",
+        "duckduckgo-web",
+        "minimax-code",
+        "uncloseai",
+    }
+)
+_FORBIDDEN_MODEL_SECRET_PREFIXES: tuple[str, ...] = (
+    "sk-",
+    "sk_",
+    "pk-",
+    "ak-",
+    "rk-",
+    "bearer",
+    "ghp_",
+    "gho_",
+    "aiza",
+)
+_FABLE_MODEL_RE = re.compile(r"(?i)(?:^|[/:_.-])(?:claude-?)?fable(?![a-z])")
+_LEGACY_MODEL_RE = re.compile(
+    r"^(?:gemini-[123](?:[.-]|$)|gpt-(?:3|4|5|6\.[012])(?:[.-]|$)|"
+    r"o[134](?:-|$)|claude-(?:[1234]|(?:opus|sonnet|haiku)-[34])(?:-|$))"
+)
+_FRONTIER_PRICING_FALLBACK: Mapping[tuple[GenAiProvider, str], ModelPricing] = MappingProxyType(
+    {
+        (
+            "google",
+            "gemini-4-hydrogen",
+        ): ModelPricing(
+            input_usd_per_1m=Decimal("1.50"),
+            output_usd_per_1m=Decimal("7.50"),
+            cache_read_multiplier=Decimal("0.05"),
+            cache_write_5m_multiplier=Decimal("1.00"),
+            cache_write_1h_multiplier=Decimal("1.00"),
+            batch_discount_multiplier=Decimal("0.50"),
+            max_input_tokens=1_048_576,
+            batch_cache_read_usd_per_1m=Decimal("0.0375"),
+        ),
+        (
+            "google",
+            "gemini-4-neon",
+        ): ModelPricing(
+            input_usd_per_1m=Decimal("3.00"),
+            output_usd_per_1m=Decimal("15.00"),
+            cache_read_multiplier=Decimal("0.05"),
+            cache_write_5m_multiplier=Decimal("1.00"),
+            cache_write_1h_multiplier=Decimal("1.00"),
+            batch_discount_multiplier=Decimal("0.50"),
+            max_input_tokens=1_048_576,
+            batch_cache_read_usd_per_1m=Decimal("0.075"),
+        ),
+        (
+            "google",
+            "gemini-4-carbon",
+        ): ModelPricing(
+            input_usd_per_1m=Decimal("4.00"),
+            output_usd_per_1m=Decimal("20.00"),
+            cache_read_multiplier=Decimal("0.05"),
+            cache_write_5m_multiplier=Decimal("1.00"),
+            cache_write_1h_multiplier=Decimal("1.00"),
+            batch_discount_multiplier=Decimal("0.50"),
+            max_input_tokens=1_048_576,
+            batch_cache_read_usd_per_1m=Decimal("0.10"),
+        ),
+        (
+            "openai",
+            "gpt-6.3-astra",
+        ): ModelPricing(
+            input_usd_per_1m=Decimal("8.00"),
+            output_usd_per_1m=Decimal("40.00"),
+            cache_read_multiplier=Decimal("0.05"),
+            cache_write_5m_multiplier=Decimal("1.00"),
+            cache_write_1h_multiplier=Decimal("1.00"),
+            batch_discount_multiplier=Decimal("0.50"),
+            long_context_threshold_tokens=272_000,
+            long_context_input_usd_per_1m=Decimal("16.00"),
+            long_context_output_usd_per_1m=Decimal("60.00"),
+            long_context_cache_read_multiplier=Decimal("0.05"),
+            long_context_batch_discount_multiplier=Decimal("0.50"),
+            max_input_tokens=922_000,
+            batch_cache_read_usd_per_1m=Decimal("0.20"),
+            long_context_batch_cache_read_usd_per_1m=Decimal("0.40"),
+        ),
+    }
+)
 
 _OPERATIONAL_METADATA_TIMESTAMP_KEYS: frozenset[str] = frozenset(
     {
@@ -197,11 +329,216 @@ class Tier0SelfReflectionProgram(dspy.Module):
 _ANTHROPIC_DEPRECATED_TEMPERATURE_RE = re.compile(r"^claude-[a-z]+-5(?:[.-]\d+)?(?:-.*)?$")
 
 
-def _resolve_direct_provider(model: str) -> Literal["anthropic", "openai"]:
+def _assert_credits_only_fail_closed(credits_only_fail_closed: Any) -> None:
+    """Enforce $0 card-fallback lock fail-closed (works under both python and python -O)."""
+    if type(credits_only_fail_closed) is not bool or not credits_only_fail_closed:
+        raise PermissionError(
+            "credits_only_fail_closed must be True ($0.00 card fallback policy; fail-closed)"
+        )
+
+
+def _validate_google_direct_endpoint(url: str) -> str:
+    """Validate strict direct HTTPS allowlist for the Gemini Developer API."""
+    if not isinstance(url, str) or not url.strip():
+        raise EndpointAllowlistError("Endpoint rejected [ERR_EMPTY_URL]: URL must be non-empty")
+    cleaned = url.strip()
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise EndpointAllowlistError("Endpoint rejected [ERR_CONTROL_CHAR]: invalid URL characters")
+    parsed = urllib.parse.urlsplit(cleaned)
+    if parsed.username is not None or parsed.password is not None:
+        raise EndpointAllowlistError("Endpoint rejected [ERR_USERINFO]: URL userinfo is forbidden")
+    if parsed.query or parsed.fragment:
+        raise EndpointAllowlistError(
+            "Endpoint rejected [ERR_QUERY_OR_FRAGMENT]: query/fragment forbidden"
+        )
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    except ValueError as exc:
+        raise EndpointAllowlistError("Endpoint rejected [ERR_BAD_PORT]: invalid port") from exc
+    if (scheme, host, port) != ("https", "generativelanguage.googleapis.com", 443):
+        raise EndpointAllowlistError(
+            f"Endpoint rejected [ERR_NOT_ALLOWLISTED]: {scheme}://{host}:{port} "
+            "is not an allowlisted direct google endpoint"
+        )
+    clean_path = parsed.path.rstrip("/")
+    if clean_path not in {"", "/v1beta"}:
+        raise EndpointAllowlistError(
+            f"Endpoint rejected [ERR_BAD_PATH]: unexpected direct Google path {clean_path!r} "
+            "(expected '' or '/v1beta')"
+        )
+    return DEFAULT_GOOGLE_API_BASE
+
+
+def _normalize_omniroute_v1_base_url(base_url: str) -> str:
+    """Normalize a validated loopback OmniRoute URL to strict `http(s)://127.0.0.1:<port>/v1`."""
+    parsed = urllib.parse.urlsplit(base_url)
+    if parsed.port is None or parsed.port <= 0 or parsed.port > 65535:
+        raise ValueError("OmniRoute base URL must specify an explicit valid port (fail-closed)")
+    if parsed.port in FORBIDDEN_LIVE_PORTS:
+        raise PermissionError(
+            f"OmniRoute base URL targets forbidden live broker port {parsed.port} (fail-closed)"
+        )
+    clean_path = parsed.path.rstrip("/")
+    if clean_path not in {"", "/v1"}:
+        raise ValueError(
+            f"OmniRoute base URL path must be empty or '/v1' (got {clean_path!r}; fail-closed)"
+        )
+    return f"{parsed.scheme.lower()}://127.0.0.1:{parsed.port}/v1"
+
+
+def _assert_not_forbidden_broker_port(url: str) -> None:
+    """Refuse live broker ports before any reachability probe or socket attempt."""
+    parsed = urllib.parse.urlsplit(url.strip())
+    try:
+        port = parsed.port
+    except ValueError:
+        return
+    if port in FORBIDDEN_LIVE_PORTS:
+        raise EndpointAllowlistError(
+            f"Endpoint rejected [ERR_FORBIDDEN_LIVE_PORT]: live broker port {port} forbidden"
+        )
+
+
+def _resolve_direct_provider(model: str) -> GenAiProvider:
+    """Resolve canonical provider (`anthropic`, `google`, or `openai`); fail closed on invalid."""
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model must be a non-empty string")
     norm = model.strip().lower()
-    if norm.startswith("anthropic/") or "claude" in norm:
+    if any(ch in norm for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise ValueError("model contains forbidden whitespace/control characters")
+    segments = [seg for seg in re.split(r"[/:]+", norm) if seg]
+    if norm.startswith(_FORBIDDEN_MODEL_SECRET_PREFIXES) or any(
+        seg.startswith(_FORBIDDEN_MODEL_SECRET_PREFIXES) for seg in segments
+    ):
+        raise ValueError("model rejected: resembles secret/token material")
+    for seg in segments:
+        if seg in _FORBIDDEN_VIRTUAL_NAMESPACES:
+            raise PermissionError(
+                f"Virtual/unverified routing namespace {seg!r} in model {model!r} is forbidden "
+                "(fail-closed; explicit paid frontier provider/model required)"
+            )
+    if _FABLE_MODEL_RE.search(norm):
+        raise PermissionError(
+            f"Model {model!r} is forbidden on banked-API / OmniRoute routes (0% Fable policy)"
+        )
+    if "/" in norm:
+        parts = norm.split("/")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(
+                f"model {model!r} must use single '<provider>/<model>' format (fail-closed)"
+            )
+        prefix, bare = parts
+        if prefix == "anthropic":
+            if not bare.startswith("claude-"):
+                raise ValueError(f"Model {bare!r} does not belong to provider 'anthropic'")
+            return "anthropic"
+        if prefix in {"gemini", "google"}:
+            if not bare.startswith("gemini-"):
+                raise ValueError(f"Model {bare!r} does not belong to provider 'google'")
+            return "google"
+        if prefix == "openai":
+            if bare.startswith(("claude-", "gemini-")):
+                raise ValueError(f"Model {bare!r} does not belong to provider 'openai'")
+            return "openai"
+        raise ValueError(
+            f"Unsupported provider prefix {prefix!r} in model {model!r}; "
+            "expected one of ['anthropic', 'gemini', 'google', 'openai']"
+        )
+    if norm.startswith("claude-"):
         return "anthropic"
-    return "openai"
+    if norm.startswith("gemini-"):
+        return "google"
+    if norm.startswith(("gpt-", "o1", "o3", "o4")):
+        return "openai"
+    raise ValueError(f"Cannot resolve canonical GenAI provider for model {model!r}")
+
+
+def validate_frontier_model_and_tokens(
+    model: str,
+    *,
+    transport_mode: str,
+    max_tokens: int | None = None,
+) -> tuple[GenAiProvider, str, str, int | None]:
+    """Validate provider/model, 0% Fable, zero combo/auto/legacy, and >=4096 output floors."""
+    provider = _resolve_direct_provider(model)
+    norm = model.strip().lower()
+    canonical_model = norm.split("/", 1)[1] if "/" in norm else norm
+    enforce_frontier = (
+        transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT or provider == "google"
+    )
+    if enforce_frontier:
+        if _LEGACY_MODEL_RE.match(canonical_model):
+            raise ValueError(
+                f"Legacy model {model!r} is forbidden on Wave 38 frontier routes "
+                "(use Dec-2026 frontier models: gemini-4-*, gpt-6.3-astra, claude-*-5-5)"
+            )
+        allowed = OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER[provider]
+        if canonical_model not in allowed:
+            raise ValueError(
+                f"Model {model!r} is not in the Dec-2026 paid frontier allowlist for "
+                f"provider={provider!r}: {sorted(allowed)}"
+            )
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0
+    ):
+        raise ValueError(f"max_tokens must be a positive int, got {max_tokens!r}")
+
+    resolved_max_tokens = max_tokens
+    if canonical_model.startswith("gemini-4-"):
+        if resolved_max_tokens is None:
+            resolved_max_tokens = GEMINI4_MIN_MAX_OUTPUT_TOKENS
+        elif resolved_max_tokens < GEMINI4_MIN_MAX_OUTPUT_TOKENS:
+            raise ValueError(
+                f"Gemini-4 generative call {model!r} requires max_output_tokens >= "
+                f"{GEMINI4_MIN_MAX_OUTPUT_TOKENS} (got {resolved_max_tokens}; "
+                "prevents thinking-token truncation)"
+            )
+        elif resolved_max_tokens > GEMINI4_MAX_OUTPUT_TOKENS_LIMIT:
+            raise ValueError(
+                f"Gemini-4 generative call {model!r} max_output_tokens={resolved_max_tokens} "
+                f"exceeds model limit ({GEMINI4_MAX_OUTPUT_TOKENS_LIMIT})"
+            )
+    elif transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
+        if provider == "anthropic":
+            if resolved_max_tokens is None:
+                resolved_max_tokens = ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS
+            elif resolved_max_tokens < ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS:
+                raise ValueError(
+                    f"Anthropic frontier OmniRoute call {model!r} requires max_output_tokens >= "
+                    f"{ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS} (got {resolved_max_tokens}; "
+                    "prevents adaptive-thinking truncation)"
+                )
+        elif resolved_max_tokens is None:
+            resolved_max_tokens = OPENAI_OMNIROUTE_DEFAULT_MAX_OUTPUT_TOKENS
+
+    wire_prefix = _OMNIROUTE_WIRE_PREFIX_BY_PROVIDER[provider]
+    return provider, canonical_model, f"{wire_prefix}/{canonical_model}", resolved_max_tokens
+
+
+def _resolve_omniroute_client_key(
+    *,
+    api_key: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> tuple[str, str]:
+    """Resolve OmniRoute client bearer token with least-privilege precedence.
+
+    Precedence: explicit `api_key` -> scoped `OMNIROUTE_API_KEY` -> `OMNIROUTE_MASTER_API_KEY`.
+    When none is configured on loopback, returns a non-secret loopback sentinel so DSPy `lm15`
+    NEVER falls back to ambient `OPENAI_API_KEY` and sends a real provider key to `127.0.0.1`.
+    """
+    if api_key is not None:
+        cleaned = api_key.strip()
+        if not cleaned:
+            raise ValueError("api_key must be non-empty when explicitly provided")
+        return cleaned, "explicit"
+    source = os.environ if env is None else env
+    if scoped := source.get(OMNIROUTE_API_KEY_ENV, "").strip():
+        return scoped, OMNIROUTE_API_KEY_ENV
+    if master := source.get(OMNIROUTE_MASTER_API_KEY_ENV, "").strip():
+        return master, OMNIROUTE_MASTER_API_KEY_ENV
+    return _OMNIROUTE_LOOPBACK_NO_KEY_SENTINEL, "loopback_unauthenticated"
 
 
 def _is_temperature_deprecated_anthropic_model(model: str) -> bool:
@@ -210,39 +547,196 @@ def _is_temperature_deprecated_anthropic_model(model: str) -> bool:
     return _ANTHROPIC_DEPRECATED_TEMPERATURE_RE.match(model_family) is not None
 
 
-def build_direct_dspy_lm(
+def resolve_dspy_transport_plan(
+    *,
     model: str = DEFAULT_DIRECT_MODEL,
     api_base: str | None = None,
     api_key: str | None = None,
-    *,
     daily_budget_usd: Decimal | None = DEFAULT_DAILY_BUDGET_USD,
-) -> dspy.LM:
-    """Construct a direct-SDK DSPy LM (Anthropic/OpenAI HTTPS allowlist, zero OmniRoute)."""
-    from dspy.clients.lm import _is_openai_reasoning_model
-
-    configure_safe_dspy_cache()
+    transport: str | None = None,
+    max_tokens: int | None = None,
+    credits_only_fail_closed: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Validate and resolve a zero-litellm DSPy 3.5.0 transport plan."""
+    _assert_credits_only_fail_closed(credits_only_fail_closed)
     _validate_required_daily_budget_usd(daily_budget_usd)
 
-    provider = _resolve_direct_provider(model)
+    source = os.environ if env is None else env
+    raw_mode = (
+        transport if transport is not None else source.get("BANKED_API_TRANSPORT", "")
+    ).strip()
+    is_omniroute = raw_mode.lower() == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
+
+    transport_info: BankedApiTransport = resolve_banked_api_transport(
+        mode=transport,
+        model=model,
+        base_url=api_base if is_omniroute else None,
+        env=source,
+    )
+    provider, canonical_model, wire_model, resolved_max_tokens = validate_frontier_model_and_tokens(
+        model,
+        transport_mode=transport_info.mode,
+        max_tokens=max_tokens,
+    )
+
+    if transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
+        if transport_info.base_url is None:
+            raise ValueError("OmniRoute transport resolved without a loopback base_url")
+        v1_base_url = _normalize_omniroute_v1_base_url(transport_info.base_url)
+        _, key_source = _resolve_omniroute_client_key(api_key=api_key, env=source)
+        return {
+            "transport_mode": BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
+            "provider": provider,
+            "canonical_model": canonical_model,
+            "wire_model": wire_model,
+            "dspy_model": f"openai/{wire_model}",
+            "model_type": "chat",
+            "engine": "lm15",
+            "api_base": v1_base_url,
+            "api_key_source": key_source,
+            "max_tokens": resolved_max_tokens,
+            "credits_only_fail_closed": True,
+            "emergency_fallback_disabled": transport_info.emergency_fallback_disabled,
+            "api_key_only": transport_info.api_key_only,
+            "combo_routing_permitted": transport_info.combo_routing_permitted,
+            "interactive_oauth_admitted": transport_info.interactive_oauth_admitted,
+            "fable_permitted": False,
+        }
+
+    if provider == "google":
+        present = [name for name in FORBIDDEN_GOOGLE_KEY_ENV_VARS if name in source]
+        if present:
+            raise PermissionError(
+                f"Refusing a paid Google DSPy run while {', '.join(present)} is set: "
+                "only GEMINI_API_KEY of the funded pool may select the key (fail-closed)"
+            )
+        resolved_base = api_base if api_base is not None else DEFAULT_GOOGLE_API_BASE
+        google_base = _validate_google_direct_endpoint(resolved_base)
+        return {
+            "transport_mode": BANKED_API_TRANSPORT_DIRECT,
+            "provider": provider,
+            "canonical_model": canonical_model,
+            "wire_model": wire_model,
+            "dspy_model": wire_model,
+            "model_type": "auto",
+            "engine": "lm15",
+            "api_base": google_base,
+            "api_key_source": "explicit" if api_key is not None else "GEMINI_API_KEY",
+            "max_tokens": resolved_max_tokens,
+            "credits_only_fail_closed": True,
+            "emergency_fallback_disabled": transport_info.emergency_fallback_disabled,
+            "api_key_only": True,
+            "combo_routing_permitted": False,
+            "interactive_oauth_admitted": False,
+            "fable_permitted": False,
+        }
+
     resolved_base = (
         api_base
         if api_base is not None
         else (DEFAULT_ANTHROPIC_API_BASE if provider == "anthropic" else DEFAULT_OPENAI_API_BASE)
     )
     endpoint = validate_provider_endpoint_url(resolved_base, provider=provider)
-    omit_temperature = _is_openai_reasoning_model(model) or (
-        _is_temperature_deprecated_anthropic_model(model)
+    return {
+        "transport_mode": BANKED_API_TRANSPORT_DIRECT,
+        "provider": provider,
+        "canonical_model": canonical_model,
+        "wire_model": wire_model,
+        "dspy_model": model,
+        "model_type": "auto",
+        "engine": "lm15",
+        "api_base": endpoint.v1_base_url,
+        "api_key_source": (
+            "explicit"
+            if api_key is not None
+            else ("ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY")
+        ),
+        "max_tokens": resolved_max_tokens,
+        "credits_only_fail_closed": True,
+        "emergency_fallback_disabled": transport_info.emergency_fallback_disabled,
+        "api_key_only": True,
+        "combo_routing_permitted": False,
+        "interactive_oauth_admitted": False,
+        "fable_permitted": False,
+    }
+
+
+def build_direct_dspy_lm(
+    model: str = DEFAULT_DIRECT_MODEL,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    *,
+    daily_budget_usd: Decimal | None = DEFAULT_DAILY_BUDGET_USD,
+    transport: str | None = BANKED_API_TRANSPORT_DIRECT,
+    max_tokens: int | None = None,
+    credits_only_fail_closed: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> dspy.LM:
+    """Construct a native lm15 (zero-litellm) DSPy LM for direct or loopback omniroute-direct."""
+    from dspy.clients.lm import _is_openai_reasoning_model
+
+    plan = resolve_dspy_transport_plan(
+        model=model,
+        api_base=api_base,
+        api_key=api_key,
+        daily_budget_usd=daily_budget_usd,
+        transport=transport,
+        max_tokens=max_tokens,
+        credits_only_fail_closed=credits_only_fail_closed,
+        env=env,
+    )
+    configure_safe_dspy_cache()
+    omit_temperature = (
+        plan["transport_mode"] == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
+        or plan["provider"] == "google"
+        or _is_openai_reasoning_model(model)
+        or _is_temperature_deprecated_anthropic_model(model)
     )
     kwargs: dict[str, Any] = {
-        "model": model,
-        "api_base": endpoint.v1_base_url,
+        "model": plan["dspy_model"],
+        "api_base": plan["api_base"],
         "num_retries": 0,
+        "engine": "lm15",
     }
+    if plan["model_type"] != "auto":
+        kwargs["model_type"] = plan["model_type"]
+    if plan["max_tokens"] is not None:
+        kwargs["max_tokens"] = plan["max_tokens"]
     if not omit_temperature:
         kwargs["temperature"] = 0.1
-    if api_key is not None:
-        kwargs["api_key"] = api_key
+    if plan["transport_mode"] == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
+        resolved_key, _ = _resolve_omniroute_client_key(api_key=api_key, env=env)
+        kwargs["api_key"] = resolved_key
+    elif api_key is not None:
+        cleaned_key = api_key.strip()
+        if not cleaned_key:
+            raise ValueError("api_key must be non-empty when explicitly provided")
+        kwargs["api_key"] = cleaned_key
     return dspy.LM(**kwargs)
+
+
+def build_omniroute_dspy_lm(
+    model: str = DEFAULT_OMNIROUTE_FRONTIER_MODEL,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    *,
+    daily_budget_usd: Decimal | None = DEFAULT_DAILY_BUDGET_USD,
+    max_tokens: int | None = GEMINI4_MIN_MAX_OUTPUT_TOKENS,
+    credits_only_fail_closed: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> dspy.LM:
+    """Construct a fail-closed loopback `omniroute-direct` DSPy 3.5.0 lm15 LM (0% Fable, >=4096)."""
+    return build_direct_dspy_lm(
+        model=model,
+        api_base=api_base,
+        api_key=api_key,
+        daily_budget_usd=daily_budget_usd,
+        transport=BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
+        max_tokens=max_tokens,
+        credits_only_fail_closed=credits_only_fail_closed,
+        env=env,
+    )
 
 
 def _strip_operational_metadata_timestamps(value: Any) -> Any:
@@ -307,13 +801,13 @@ class DailyBudgetSpendCapCallback(BaseCallback):
     def __init__(
         self,
         *,
-        provider: Literal["anthropic", "openai"],
+        provider: GenAiProvider,
         model: str,
         daily_budget_usd: Decimal,
         prior_daily_spend_usd: Decimal = Decimal("0"),
     ) -> None:
         super().__init__()
-        self.provider: Literal["anthropic", "openai"] = provider
+        self.provider: GenAiProvider = provider
         self.model: str = model.split("/")[-1].strip() or model
         self.daily_budget_usd: Decimal = _validate_required_daily_budget_usd(daily_budget_usd)
         self.cumulative_spend_usd: Decimal = Decimal(str(prior_daily_spend_usd))
@@ -387,7 +881,37 @@ class DailyBudgetSpendCapCallback(BaseCallback):
             if isinstance(usage_dict.get("cache_creation"), Mapping):
                 out["cache_creation"] = dict(usage_dict["cache_creation"])
             return out
+        if self.provider == "google":
+            raw_in = (
+                usage_dict["input_tokens"]
+                if usage_dict.get("input_tokens") is not None
+                else usage_dict.get("prompt_tokens")
+            )
+            raw_out = (
+                usage_dict["output_tokens"]
+                if usage_dict.get("output_tokens") is not None
+                else usage_dict.get("completion_tokens")
+            )
+            if raw_in is None or raw_out is None:
+                return None
+            g_out: dict[str, Any] = {
+                "input_tokens": int(raw_in),
+                "output_tokens": int(raw_out),
+            }
+            details = usage_dict.get("input_tokens_details") or usage_dict.get(
+                "prompt_tokens_details"
+            )
+            if isinstance(details, Mapping) and details.get("cached_tokens") is not None:
+                g_out["input_tokens_details"] = {"cached_tokens": int(details["cached_tokens"])}
+            return g_out
         return usage_dict
+
+    def _resolve_pricing_override(self) -> ModelPricing | None:
+        try:
+            resolve_model_pricing(self.provider, self.model)
+            return None
+        except ValueError:
+            return _FRONTIER_PRICING_FALLBACK.get((self.provider, self.model.lower()))
 
     def _compute_call_cost_usd(
         self,
@@ -404,15 +928,23 @@ class DailyBudgetSpendCapCallback(BaseCallback):
             )
         usage_map = self._extract_usage_mapping(raw_usage)
         if usage_map is not None:
+            cache_ttl: Literal["1h", "5m", "24h", "in_memory", "implicit"] = (
+                "5m"
+                if self.provider == "anthropic"
+                else GOOGLE_IMPLICIT_CACHE
+                if self.provider == "google"
+                else "24h"
+            )
             try:
                 tel = compute_prompt_cache_telemetry(
                     usage_map,
                     provider=self.provider,
                     model=self.model,
                     is_batch=False,
-                    cache_ttl="5m" if self.provider == "anthropic" else "24h",
+                    cache_ttl=cache_ttl,
                     is_warmup=True,
                     daily_budget_usd=None,
+                    pricing_override=self._resolve_pricing_override(),
                 )
                 if tel.estimated_total_cost_usd is not None:
                     return tel.estimated_total_cost_usd
@@ -656,28 +1188,81 @@ def build_gepa_reflection_optimizer(
     )
 
 
-_DIRECT_HTTPS_PROVIDER_HOSTS: frozenset[str] = frozenset({"api.anthropic.com", "api.openai.com"})
+_DIRECT_HTTPS_PROVIDER_HOSTS: frozenset[str] = frozenset(
+    {"api.anthropic.com", "api.openai.com", "generativelanguage.googleapis.com"}
+)
 
 
-def _endpoint_reachable(url: str, timeout: float = 2.0) -> bool:
-    parsed = urllib.parse.urlparse(url)
+def _endpoint_reachable(
+    url: str,
+    timeout: float = 2.0,
+    *,
+    env: Mapping[str, str] | None = None,
+    transport_mode: str = BANKED_API_TRANSPORT_DIRECT,
+) -> bool:
+    parsed = urllib.parse.urlsplit(url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    if parsed.query or parsed.fragment:
+        return False
+    try:
+        port = parsed.port
+    except ValueError:
+        return False
+    if port in FORBIDDEN_LIVE_PORTS:
+        return False
     host = (parsed.hostname or "").lower()
-    is_direct_https_provider = parsed.scheme == "https" and host in _DIRECT_HTTPS_PROVIDER_HOSTS
+    is_direct_https_provider = (
+        transport_mode == BANKED_API_TRANSPORT_DIRECT
+        and parsed.scheme == "https"
+        and host in _DIRECT_HTTPS_PROVIDER_HOSTS
+    )
+    is_loopback_omniroute = (
+        transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
+        and host == "127.0.0.1"
+        and port is not None
+        and port not in FORBIDDEN_LIVE_PORTS
+    )
+    if not is_direct_https_provider and not is_loopback_omniroute:
+        return False
     base_path = parsed.path.rstrip("/")
-    if is_direct_https_provider and not base_path.endswith("/v1"):
-        path = f"{base_path}/v1/models"
+    if is_direct_https_provider:
+        if host == "generativelanguage.googleapis.com":
+            path = (
+                f"{base_path}/models"
+                if base_path.endswith("/v1beta")
+                else f"{base_path}/v1beta/models"
+            )
+        elif not base_path.endswith("/v1"):
+            path = f"{base_path}/v1/models"
+        else:
+            path = f"{base_path}/models"
     else:
-        path = f"{base_path}/models"
+        if base_path not in {"", "/v1"}:
+            return False
+        path = "/v1/models"
 
+    source = os.environ if env is None else env
     headers: dict[str, str] = {}
     if is_direct_https_provider:
         if host == "api.anthropic.com":
-            if key := os.environ.get("ANTHROPIC_API_KEY", "").strip():
+            if key := source.get("ANTHROPIC_API_KEY", "").strip():
                 headers["x-api-key"] = key
             headers["anthropic-version"] = "2023-06-01"
-        elif host == "api.openai.com" and (key := os.environ.get("OPENAI_API_KEY", "").strip()):
+        elif host == "api.openai.com" and (key := source.get("OPENAI_API_KEY", "").strip()):
+            headers["Authorization"] = f"Bearer {key}"
+        elif host == "generativelanguage.googleapis.com" and (
+            key := source.get("GEMINI_API_KEY", "").strip()
+        ):
+            headers["x-goog-api-key"] = key
+    elif is_loopback_omniroute:
+        key = (
+            source.get(OMNIROUTE_API_KEY_ENV, "").strip()
+            or source.get(OMNIROUTE_MASTER_API_KEY_ENV, "").strip()
+        )
+        if key:
             headers["Authorization"] = f"Bearer {key}"
 
     conn_cls = (
@@ -873,17 +1458,61 @@ def compile_gepa_reflection_program(
     *,
     mlflow_url: str = DEFAULT_MLFLOW_URL,
     xerj_url: str = "http://127.0.0.1:19200",
-    api_base: str = DEFAULT_DIRECT_API_BASE,
+    api_base: str | None = None,
     model: str = DEFAULT_DIRECT_MODEL,
     daily_budget_usd: Decimal = DEFAULT_DAILY_BUDGET_USD,
     max_metric_calls: int = 12,
     manifest_path: Path | None = None,
     offline: bool = False,
     seed: int = 42,
+    transport: str | None = BANKED_API_TRANSPORT_DIRECT,
+    max_tokens: int | None = None,
+    credits_only_fail_closed: bool = True,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Compile Tier0SelfReflectionProgram with native dspy.GEPA off execution hot paths."""
     configure_safe_dspy_cache()
+    _assert_credits_only_fail_closed(credits_only_fail_closed)
     _validate_required_daily_budget_usd(daily_budget_usd)
+
+    source = os.environ if env is None else env
+    raw_mode = (
+        transport if transport is not None else source.get("BANKED_API_TRANSPORT", "")
+    ).strip()
+    is_omniroute = raw_mode.lower() == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
+    transport_info = resolve_banked_api_transport(
+        mode=transport,
+        model=model,
+        base_url=api_base if is_omniroute else None,
+        env=source,
+    )
+    resolved_transport_mode = transport_info.mode
+    provider, _, _, resolved_max_tokens = validate_frontier_model_and_tokens(
+        model,
+        transport_mode=resolved_transport_mode,
+        max_tokens=max_tokens,
+    )
+    if resolved_transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
+        plan = resolve_dspy_transport_plan(
+            model=model,
+            api_base=api_base,
+            daily_budget_usd=daily_budget_usd,
+            transport=BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
+            max_tokens=resolved_max_tokens,
+            credits_only_fail_closed=credits_only_fail_closed,
+            env=source,
+        )
+        effective_api_base: str = str(plan["api_base"])
+    elif api_base is not None:
+        _assert_not_forbidden_broker_port(api_base)
+        effective_api_base = api_base
+    elif provider == "google":
+        effective_api_base = DEFAULT_GOOGLE_API_BASE
+    elif provider == "openai":
+        effective_api_base = DEFAULT_OPENAI_API_BASE
+    else:
+        effective_api_base = DEFAULT_DIRECT_API_BASE
+
     examples, source_counts = collect_mlflow_xerj_reflection_examples(
         mlflow_url=mlflow_url,
         xerj_url=xerj_url,
@@ -912,8 +1541,12 @@ def compile_gepa_reflection_program(
         "paper_only": True,
         "live_execution_enabled": False,
         "off_execution_hot_path": True,
-        "api_base": api_base,
+        "transport_mode": resolved_transport_mode,
+        "credits_only_fail_closed": True,
+        "fable_permitted": False,
+        "api_base": effective_api_base,
         "model": model,
+        "max_tokens": resolved_max_tokens,
         "daily_budget_usd": str(daily_budget_usd),
         "max_metric_calls": int(max_metric_calls),
         "source_counts": source_counts,
@@ -929,7 +1562,12 @@ def compile_gepa_reflection_program(
             "compiled_val_score": None,
             "optimized_instructions": {},
         }
-    if not _endpoint_reachable(api_base):
+    is_reachable = (
+        _endpoint_reachable(effective_api_base, env=source, transport_mode=resolved_transport_mode)
+        if (env is not None or resolved_transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT)
+        else _endpoint_reachable(effective_api_base)
+    )
+    if not is_reachable:
         return base_receipt | {
             "compiled": False,
             "status": "endpoint_unreachable",
@@ -939,7 +1577,7 @@ def compile_gepa_reflection_program(
         }
 
     spend_cap_cb = DailyBudgetSpendCapCallback(
-        provider=_resolve_direct_provider(model),
+        provider=provider,
         model=model,
         daily_budget_usd=daily_budget_usd,
     )
@@ -962,9 +1600,18 @@ def compile_gepa_reflection_program(
             details.append({"score": sc, "feedback": fb})
         return (round(sum(scores) / len(scores), 4) if scores else 0.0), details
 
+    lm = build_direct_dspy_lm(
+        model=model,
+        api_base=effective_api_base,
+        daily_budget_usd=daily_budget_usd,
+        transport=resolved_transport_mode,
+        max_tokens=resolved_max_tokens,
+        credits_only_fail_closed=credits_only_fail_closed,
+        env=source,
+    )
+    spend_cap_cb.install_on_lm(lm)
+
     try:
-        lm = build_direct_dspy_lm(model=model, api_base=api_base, daily_budget_usd=daily_budget_usd)
-        spend_cap_cb.install_on_lm(lm)
         student = Tier0SelfReflectionProgram()
         with dspy.context(lm=lm, callbacks=[spend_cap_cb]):
             base_score, base_details = _eval_program(student, valset)
@@ -1146,13 +1793,18 @@ def assess_performance_health(manifest_snapshot: dict[str, Any]) -> dict[str, An
 def run_live_dspy_reflection(
     manifest_snapshot: dict[str, Any],
     *,
-    api_base: str = DEFAULT_DIRECT_API_BASE,
+    api_base: str | None = None,
     model: str = DEFAULT_DIRECT_MODEL,
     daily_budget_usd: Decimal = DEFAULT_DAILY_BUDGET_USD,
     offline: bool = False,
+    transport: str | None = BANKED_API_TRANSPORT_DIRECT,
+    max_tokens: int | None = None,
+    credits_only_fail_closed: bool = True,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Execute live direct-SDK DSPy reflection; never fabricates a synthetic score."""
+    """Execute live native-lm15 DSPy reflection (direct or omniroute-direct); never fabricates."""
     configure_safe_dspy_cache()
+    _assert_credits_only_fail_closed(credits_only_fail_closed)
     _validate_required_daily_budget_usd(daily_budget_usd)
     assert_no_sealed_holdout_evidence(
         manifest_snapshot,
@@ -1160,6 +1812,45 @@ def run_live_dspy_reflection(
         allow_policy_cutoff_mentions=True,
         context="run_live_dspy_reflection.manifest_snapshot",
     )
+
+    source = os.environ if env is None else env
+    raw_mode = (
+        transport if transport is not None else source.get("BANKED_API_TRANSPORT", "")
+    ).strip()
+    is_omniroute = raw_mode.lower() == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
+    transport_info = resolve_banked_api_transport(
+        mode=transport,
+        model=model,
+        base_url=api_base if is_omniroute else None,
+        env=source,
+    )
+    resolved_transport_mode = transport_info.mode
+    provider, _, _, resolved_max_tokens = validate_frontier_model_and_tokens(
+        model,
+        transport_mode=resolved_transport_mode,
+        max_tokens=max_tokens,
+    )
+    if resolved_transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
+        plan = resolve_dspy_transport_plan(
+            model=model,
+            api_base=api_base,
+            daily_budget_usd=daily_budget_usd,
+            transport=BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
+            max_tokens=resolved_max_tokens,
+            credits_only_fail_closed=credits_only_fail_closed,
+            env=source,
+        )
+        effective_api_base: str = str(plan["api_base"])
+    elif api_base is not None:
+        _assert_not_forbidden_broker_port(api_base)
+        effective_api_base = api_base
+    elif provider == "google":
+        effective_api_base = DEFAULT_GOOGLE_API_BASE
+    elif provider == "openai":
+        effective_api_base = DEFAULT_OPENAI_API_BASE
+    else:
+        effective_api_base = DEFAULT_DIRECT_API_BASE
+
     health = assess_performance_health(manifest_snapshot)
     health_fields: dict[str, Any] = {
         "performance_health_status": health["performance_health_status"],
@@ -1169,14 +1860,18 @@ def run_live_dspy_reflection(
         "performance_metrics": health["performance_metrics"],
         "sim_oos_bps": health["sim_oos_bps"],
         "quarantined_symbols": health["quarantined_symbols"],
+        "transport_mode": resolved_transport_mode,
+        "credits_only_fail_closed": True,
+        "fable_permitted": False,
     }
 
     if offline:
         return {
             "executed_live": False,
             "status": "skipped_offline",
-            "api_base": api_base,
+            "api_base": effective_api_base,
             "model": model,
+            "max_tokens": resolved_max_tokens,
             "lesson_summary": None,
             "recommended_action": None,
             "philosophy_aligned": None,
@@ -1184,18 +1879,25 @@ def run_live_dspy_reflection(
             "feedback": "Live LLM reflection skipped in offline mode.",
             **health_fields,
         }
-    if not _endpoint_reachable(api_base):
+    is_reachable = (
+        _endpoint_reachable(effective_api_base, env=source, transport_mode=resolved_transport_mode)
+        if (env is not None or resolved_transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT)
+        else _endpoint_reachable(effective_api_base)
+    )
+    if not is_reachable:
         return {
             "executed_live": False,
             "status": "endpoint_unreachable",
-            "api_base": api_base,
+            "api_base": effective_api_base,
             "model": model,
+            "max_tokens": resolved_max_tokens,
             "lesson_summary": None,
             "recommended_action": None,
             "philosophy_aligned": None,
             "metric_score": None,
             "feedback": (
-                f"Provider endpoint unreachable at {api_base}; no synthetic score substituted."
+                f"Provider endpoint unreachable at {effective_api_base}; "
+                "no synthetic score substituted."
             ),
             **health_fields,
         }
@@ -1237,15 +1939,32 @@ def run_live_dspy_reflection(
         philosophy_aligned=True,
     ).with_inputs("philosophy_charter", "optuna_trial_summary", "paper_farm_snapshot")
 
+    lm = build_direct_dspy_lm(
+        model=model,
+        api_base=effective_api_base,
+        daily_budget_usd=daily_budget_usd,
+        transport=resolved_transport_mode,
+        max_tokens=resolved_max_tokens,
+        credits_only_fail_closed=credits_only_fail_closed,
+        env=source,
+    )
+    spend_cap_cb = DailyBudgetSpendCapCallback(
+        provider=provider,
+        model=model,
+        daily_budget_usd=daily_budget_usd,
+    )
+    spend_cap_cb.install_on_lm(lm)
+
     try:
-        lm = build_direct_dspy_lm(model=model, api_base=api_base, daily_budget_usd=daily_budget_usd)
         program = Tier0SelfReflectionProgram()
-        with dspy.context(lm=lm):
+        with dspy.context(lm=lm, callbacks=[spend_cap_cb]):
+            spend_cap_cb.assert_within_budget(before_call=True)
             pred = program(
                 philosophy_charter=charter,
                 optuna_trial_summary=optuna_summary,
                 paper_farm_snapshot=paper_summary,
             )
+            spend_cap_cb.assert_within_budget(before_call=False)
         score, feedback = philosophy_convergence_metric(ref_example, pred)
         lesson_text = str(getattr(pred, "lesson_summary", "")).strip()
         action_text = str(getattr(pred, "recommended_action", "")).strip()
@@ -1259,22 +1978,28 @@ def run_live_dspy_reflection(
         return {
             "executed_live": True,
             "status": "ok",
-            "api_base": api_base,
+            "api_base": effective_api_base,
             "model": model,
+            "max_tokens": resolved_max_tokens,
             "lesson_summary": lesson_text,
             "recommended_action": action_text,
             "philosophy_aligned": bool(getattr(pred, "philosophy_aligned", False)),
             "metric_score": score,
             "feedback": feedback,
+            "cumulative_spend_usd": str(spend_cap_cb.cumulative_spend_usd),
+            "lm_calls": spend_cap_cb.lm_calls,
             **health_fields,
         }
+    except DailyBudgetExceededError:
+        raise
     except Exception as exc:  # noqa: BLE001
         return {
             "executed_live": False,
             "status": "live_error",
             "error": type(exc).__name__,
-            "api_base": api_base,
+            "api_base": effective_api_base,
             "model": model,
+            "max_tokens": resolved_max_tokens,
             "lesson_summary": None,
             "recommended_action": None,
             "philosophy_aligned": None,
