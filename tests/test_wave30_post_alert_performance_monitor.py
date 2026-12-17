@@ -17,7 +17,9 @@ import polars as pl
 import pytest
 
 from tier0_sota.tv.post_alert_performance_monitor import (
+    DEFAULT_MIN_OPTUNA_USABLE_ALERTS,
     EXPECTED_RISK_KERNEL_SHA256,
+    HOLDOUT_ROWS_OPENED,
     LIVE_EXECUTION_ENABLED,
     MAC_BROKER_PORTS,
     ORDER_ELIGIBLE,
@@ -30,6 +32,7 @@ from tier0_sota.tv.post_alert_performance_monitor import (
     AlertSide,
     CausalGuardViolationError,
     ForwardPriceSnapshot,
+    HoldoutLeakageError,
     RiskKernelImmutabilityError,
     build_post_alert_performance_manifest,
     classify_track,
@@ -43,6 +46,41 @@ from tier0_sota.tv.post_alert_performance_monitor import (
 
 BASE_TS = datetime(2026, 12, 16, 14, 30, 0, tzinfo=UTC)
 FIXED_GENERATED_AT = datetime(2026, 12, 16, 16, 0, 0, tzinfo=UTC)
+FIT_GENERATED_AT = datetime(2026, 10, 1, 20, 0, 0, tzinfo=UTC)
+
+# 25 real NYSE RTH trading sessions strictly <= 2026-10-01 (Labor Day 2026-09-07 skipped)
+_FIT_NYSE_SESSION_DATES: tuple[tuple[int, int, int], ...] = (
+    (2026, 8, 3),
+    (2026, 8, 4),
+    (2026, 8, 5),
+    (2026, 8, 6),
+    (2026, 8, 7),
+    (2026, 8, 10),
+    (2026, 8, 11),
+    (2026, 8, 12),
+    (2026, 8, 13),
+    (2026, 8, 14),
+    (2026, 8, 17),
+    (2026, 8, 18),
+    (2026, 8, 19),
+    (2026, 8, 20),
+    (2026, 8, 21),
+    (2026, 8, 24),
+    (2026, 8, 25),
+    (2026, 8, 26),
+    (2026, 8, 27),
+    (2026, 8, 28),
+    (2026, 8, 31),
+    (2026, 9, 1),
+    (2026, 9, 2),
+    (2026, 9, 3),
+    (2026, 9, 4),
+)
+
+
+def _fit_session_ts(idx: int, *, session_count: int = 20) -> datetime:
+    y, m, d = _FIT_NYSE_SESSION_DATES[idx % session_count]
+    return datetime(y, m, d, 14, 30, 0, tzinfo=UTC) + timedelta(seconds=(idx // session_count) * 10)
 
 
 def _alert(
@@ -171,6 +209,140 @@ def test_causal_lookahead_rejected_fail_closed() -> None:
         assert rec["net_bps"] is None
         assert rec["r_multiple"] is None
         assert rec["highest_lossless_tier_reached"] == "NONE"
+
+    # W49C: Dual UTC + America/New_York sealed-holdout firewall (2026-10-02..2026-10-15)
+    assert manifest["holdout_rows_opened"] == HOLDOUT_ROWS_OPENED == 0
+    assert manifest["sealed_holdout_window"] == "2026-10-02..2026-10-15"
+
+    for bad_ts in (
+        datetime(2026, 10, 2, 14, 30, 0, tzinfo=UTC),  # interior holdout start
+        datetime(2026, 10, 15, 19, 0, 0, tzinfo=UTC),  # interior holdout end
+        datetime(2026, 10, 2, 1, 30, 0, tzinfo=UTC),  # UTC=2026-10-02 (holdout), ET=2026-10-01
+        datetime(2026, 10, 16, 1, 30, 0, tzinfo=UTC),  # UTC=2026-10-16, ET=2026-10-15 (holdout)
+    ):
+        # FIT_PREWALL always raises HoldoutLeakageError; LIVE_RECORD_SHADOW raises when strict.
+        for mode, strict_flag in (("FIT_PREWALL", False), ("LIVE_RECORD_SHADOW", True)):
+            with pytest.raises(HoldoutLeakageError):
+                build_post_alert_performance_manifest(
+                    alerts=[_alert(alert_id="ho-a", symbol="NVDA", alert_ts_utc=bad_ts)],
+                    forward_snapshots=[],
+                    grading_mode=mode,
+                    strict_holdout_raise=strict_flag,
+                    generated_at_utc=FIXED_GENERATED_AT,
+                )
+        with pytest.raises(HoldoutLeakageError):
+            build_post_alert_performance_manifest(
+                alerts=[
+                    _alert(
+                        alert_id="ho-pre",
+                        symbol="NVDA",
+                        alert_ts_utc=datetime(2026, 10, 1, 14, 30, 0, tzinfo=UTC),
+                    )
+                ],
+                forward_snapshots=[
+                    _snap(symbol="NVDA", eval_ts_utc=bad_ts, price=Decimal("101.00"))
+                ],
+                grading_mode="LIVE_RECORD_SHADOW",
+                strict_holdout_raise=True,
+                generated_at_utc=FIXED_GENERATED_AT,
+            )
+
+        # Default LIVE_RECORD_SHADOW (strict_holdout_raise=False, #492 Sentinel contract):
+        # quarantines dual UTC+ET holdout rows ungraded (holdout_rows_opened=0, optuna_ready=False).
+        q_manifest = build_post_alert_performance_manifest(
+            alerts=[_alert(alert_id="ho-q", symbol="NVDA", alert_ts_utc=bad_ts)],
+            forward_snapshots=[
+                _snap(
+                    symbol="NVDA",
+                    eval_ts_utc=bad_ts + timedelta(minutes=5),
+                    price=Decimal("104.00"),
+                )
+            ],
+            grading_mode="LIVE_RECORD_SHADOW",
+            generated_at_utc=FIXED_GENERATED_AT,
+        )
+        assert q_manifest["usable_denominator"] == 0
+        assert q_manifest["causal_rejected_alerts_count"] == 1
+        assert q_manifest["holdout_rows_opened"] == 0
+        assert q_manifest["records"][0]["pending_reason"] == "SEALED_HOLDOUT_WINDOW_REJECTED"
+        q_sig = q_manifest["compounding_tuning_signals"]
+        assert q_sig["optuna_ready"] is False
+        assert q_sig["holdout_contaminated"] is True
+        assert "SEALED_HOLDOUT_CONTAMINATION" in q_sig["optuna_refusal_reasons"]
+
+    # Holdout snapshot bar_open_ts_utc fails closed (strict raises; default quarantines & blocks)
+    ho_open_snap = _snap(
+        symbol="NVDA",
+        eval_ts_utc=datetime(2026, 10, 16, 14, 35, 0, tzinfo=UTC),
+        bar_open_ts_utc=datetime(2026, 10, 15, 19, 59, 0, tzinfo=UTC),
+        price=Decimal("101.00"),
+        high=Decimal("102.00"),
+        low=Decimal("100.00"),
+    )
+    with pytest.raises(HoldoutLeakageError):
+        build_post_alert_performance_manifest(
+            alerts=[_alert(alert_id="ho-open", symbol="NVDA", alert_ts_utc=BASE_TS)],
+            forward_snapshots=[ho_open_snap],
+            grading_mode="LIVE_RECORD_SHADOW",
+            strict_holdout_raise=True,
+            generated_at_utc=FIXED_GENERATED_AT,
+        )
+    q_open = build_post_alert_performance_manifest(
+        alerts=[_alert(alert_id="ho-open-q", symbol="NVDA", alert_ts_utc=BASE_TS)],
+        forward_snapshots=[ho_open_snap],
+        grading_mode="LIVE_RECORD_SHADOW",
+        generated_at_utc=FIXED_GENERATED_AT,
+    )
+    assert q_open["usable_denominator"] == 0
+    assert q_open["holdout_rows_opened"] == 0
+    assert q_open["compounding_tuning_signals"]["holdout_contaminated"] is True
+    assert q_open["compounding_tuning_signals"]["optuna_ready"] is False
+
+    # Non-bool strict_holdout_raise rejected fail-closed
+    for bad_strict in (1, "true", None):
+        with pytest.raises(ValueError, match="strict_holdout_raise"):
+            build_post_alert_performance_manifest(
+                alerts=[],
+                forward_snapshots=[],
+                strict_holdout_raise=cast(Any, bad_strict),
+                generated_at_utc=FIXED_GENERATED_AT,
+            )
+
+    # FIT_PREWALL blocks post-holdout (> 2026-10-01) while allowing <= 2026-10-01
+    with pytest.raises(HoldoutLeakageError):
+        build_post_alert_performance_manifest(
+            alerts=[
+                _alert(
+                    alert_id="fit-post",
+                    symbol="NVDA",
+                    alert_ts_utc=datetime(2026, 10, 16, 14, 30, 0, tzinfo=UTC),
+                )
+            ],
+            forward_snapshots=[],
+            grading_mode="FIT_PREWALL",
+            generated_at_utc=FIXED_GENERATED_AT,
+        )
+    fit_ok = build_post_alert_performance_manifest(
+        alerts=[
+            _alert(
+                alert_id="fit-ok",
+                symbol="NVDA",
+                alert_ts_utc=datetime(2026, 10, 1, 14, 30, 0, tzinfo=UTC),
+            )
+        ],
+        forward_snapshots=[
+            _snap(
+                symbol="NVDA",
+                eval_ts_utc=datetime(2026, 10, 1, 14, 35, 0, tzinfo=UTC),
+                price=Decimal("102.00"),
+            )
+        ],
+        grading_mode="FIT_PREWALL",
+        generated_at_utc=FIT_GENERATED_AT,
+    )
+    assert fit_ok["grading_mode"] == "FIT_PREWALL"
+    assert fit_ok["holdout_rows_opened"] == 0
+    assert fit_ok["usable_denominator"] == 1
 
 
 def test_mixed_lookahead_and_causal_bars_drops_only_lookahead_and_preserves_alert_identity() -> (
@@ -666,26 +838,226 @@ def test_track1_vs_track2_segmentation_and_optuna_tuning_signals() -> None:
     assert tracks[TRACK_2_SMALL_CAP_EARLY_EXTREME]["usable_denominator"] == 2
 
     sig = manifest["compounding_tuning_signals"]
-    assert sig["optuna_ready"] is True
+    # W49C: DEFAULT_MIN_OPTUNA_USABLE_ALERTS raised 3 -> 30; 4 alerts fail closed!
+    assert DEFAULT_MIN_OPTUNA_USABLE_ALERTS == 30
+    assert sig["optuna_ready"] is False
+    assert sig["any_track_optuna_ready"] is False
+    assert sig["min_optuna_sample_size"] == 30
+    assert "INSUFFICIENT_MATURE_ALERTS" in sig["optuna_refusal_reasons"]
+    assert "INSUFFICIENT_NYSE_SESSIONS" in sig["optuna_refusal_reasons"]
+    assert "MISSING_OR_INVALID_CPCV_PBO" in sig["optuna_refusal_reasons"]
     assert Decimal(sig["early_vs_chase_ratio"]) == Decimal("1.0000")
     assert Decimal(sig["false_alarm_rate"]) == Decimal("0.0000")
     assert Decimal(sig["chase_trap_rate"]) == Decimal("0.5000")
     assert "AMD" in sig["toxic_symbol_quarantine_symbols"]
     assert "LIDR" in sig["toxic_symbol_quarantine_symbols"]
     assert "NVDA" not in sig["toxic_symbol_quarantine_symbols"]
-    assert sig["recommended_confirm_window_adjustment"]["direction"] == "TIGHTEN_ANTI_CHASE"
-    assert sig["recommended_confirm_window_adjustment"]["delta_sec"] < 0
-    assert (
-        sig["by_track_signals"][TRACK_1_TECHNICAL_SECTOR_MID_LARGE][
-            "recommended_confirm_window_adjustment"
-        ]["direction"]
-        == "TIGHTEN_ANTI_CHASE"
+    assert sig["recommended_confirm_window_adjustment"]["direction"] == "HOLD_INSUFFICIENT_SAMPLE"
+    assert sig["recommended_confirm_window_adjustment"]["delta_sec"] == 0
+
+    # W49C: Full canonical #468 gate verification (>=30 alerts, >=20 NYSE sessions, >=60% cov,
+    # positive net & monotonic objective, AND 0.0 <= cpcv_pbo < 0.50).
+    def _build_fit_cohort(
+        n_mature: int = 30,
+        *,
+        n_sessions: int = 20,
+        n_pending: int = 0,
+        n_chase: int = 12,
+        win_px: Decimal = Decimal("104.00"),
+        chase_px: Decimal = Decimal("98.50"),
+    ) -> tuple[list[AlertEventRecord], list[ForwardPriceSnapshot]]:
+        c_alerts: list[AlertEventRecord] = []
+        c_snaps: list[ForwardPriceSnapshot] = []
+        for idx in range(n_mature):
+            ts = _fit_session_ts(idx, session_count=n_sessions)
+            sym = f"T1S{idx:02d}"
+            is_chase = idx < n_chase
+            c_alerts.append(
+                _alert(
+                    alert_id=f"fit-{idx}",
+                    symbol=sym,
+                    alert_ts_utc=ts,
+                    entry_price=Decimal("100.00"),
+                    stop_price=Decimal("98.50"),
+                    dollar_vol=Decimal("50000000"),
+                    peak_confirmed=is_chase,
+                )
+            )
+            c_snaps.append(
+                _snap(
+                    symbol=sym,
+                    eval_ts_utc=ts + timedelta(minutes=15),
+                    price=chase_px if is_chase else win_px,
+                    high=Decimal("100.00") if is_chase else win_px,
+                    low=chase_px if is_chase else Decimal("99.80"),
+                )
+            )
+        for pidx in range(n_pending):
+            ts = _fit_session_ts(pidx, session_count=n_sessions)
+            c_alerts.append(
+                _alert(
+                    alert_id=f"pend-{pidx}",
+                    symbol=f"PND{pidx:02d}",
+                    alert_ts_utc=ts,
+                    entry_price=Decimal("100.00"),
+                    stop_price=Decimal("98.50"),
+                    dollar_vol=Decimal("50000000"),
+                )
+            )
+        return c_alerts, c_snaps
+
+    # 1) All 6 canonical #468 gates pass -> optuna_ready=True & TIGHTEN_ANTI_CHASE
+    ok_alerts, ok_snaps = _build_fit_cohort(n_mature=30, n_sessions=20, n_chase=12)
+    m_ok = build_post_alert_performance_manifest(
+        alerts=ok_alerts,
+        forward_snapshots=ok_snaps,
+        cpcv_pbo_by_track={TRACK_1_TECHNICAL_SECTOR_MID_LARGE: 0.25},
+        grading_mode="FIT_PREWALL",
+        generated_at_utc=FIT_GENERATED_AT,
     )
+    sig_ok = m_ok["compounding_tuning_signals"]
+    assert sig_ok["optuna_ready"] is True
+    assert sig_ok["any_track_optuna_ready"] is True
+    assert sig_ok["optuna_refusal_reasons"] == []
+    assert sig_ok["nyse_sessions_observed"] == 20
+    assert sig_ok["coverage_ratio"] == 1.0
+    assert sig_ok["monotonic_optuna_objective_bps"] > 0.0
+    assert sig_ok["cpcv_pbo"] == 0.25
+    assert sig_ok["recommended_confirm_window_adjustment"]["direction"] == "TIGHTEN_ANTI_CHASE"
+    assert sig_ok["recommended_confirm_window_adjustment"]["delta_sec"] < 0
+    assert sig_ok["by_track_signals"][TRACK_1_TECHNICAL_SECTOR_MID_LARGE]["optuna_ready"] is True
+    assert sig_ok["by_track_signals"][TRACK_2_SMALL_CAP_EARLY_EXTREME]["optuna_ready"] is False
+
+    # 2) Missing / bool / NaN / >=0.50 PBO -> fail-closed
+    for bad_pbo, expected_reason in (
+        (None, "MISSING_OR_INVALID_CPCV_PBO"),
+        (True, "MISSING_OR_INVALID_CPCV_PBO"),
+        (float("nan"), "MISSING_OR_INVALID_CPCV_PBO"),
+        (-0.1, "MISSING_OR_INVALID_CPCV_PBO"),
+        (0.50, "CPCV_PBO_ABOVE_THRESHOLD"),
+        (0.75, "CPCV_PBO_ABOVE_THRESHOLD"),
+    ):
+        m_pbo = build_post_alert_performance_manifest(
+            alerts=ok_alerts,
+            forward_snapshots=ok_snaps,
+            cpcv_pbo=cast(Any, bad_pbo),
+            grading_mode="FIT_PREWALL",
+            generated_at_utc=FIT_GENERATED_AT,
+        )
+        assert m_pbo["compounding_tuning_signals"]["optuna_ready"] is False
+        assert expected_reason in m_pbo["compounding_tuning_signals"]["optuna_refusal_reasons"]
+
+    # 3) 29 mature alerts (< 30) -> INSUFFICIENT_MATURE_ALERTS
+    a29, s29 = _build_fit_cohort(n_mature=29, n_sessions=20, n_chase=0)
+    m_29 = build_post_alert_performance_manifest(
+        alerts=a29,
+        forward_snapshots=s29,
+        cpcv_pbo=0.20,
+        grading_mode="FIT_PREWALL",
+        generated_at_utc=FIT_GENERATED_AT,
+    )
+    assert m_29["compounding_tuning_signals"]["optuna_ready"] is False
     assert (
-        sig["by_track_signals"][TRACK_2_SMALL_CAP_EARLY_EXTREME][
-            "recommended_confirm_window_adjustment"
-        ]["direction"]
-        == "TIGHTEN_ANTI_CHASE"
+        "INSUFFICIENT_MATURE_ALERTS" in m_29["compounding_tuning_signals"]["optuna_refusal_reasons"]
+    )
+
+    # 4) 19 NYSE sessions (< 20) -> INSUFFICIENT_NYSE_SESSIONS
+    a19, s19 = _build_fit_cohort(n_mature=30, n_sessions=19, n_chase=0)
+    m_19 = build_post_alert_performance_manifest(
+        alerts=a19,
+        forward_snapshots=s19,
+        cpcv_pbo=0.20,
+        grading_mode="FIT_PREWALL",
+        generated_at_utc=FIT_GENERATED_AT,
+    )
+    assert m_19["compounding_tuning_signals"]["optuna_ready"] is False
+    assert (
+        "INSUFFICIENT_NYSE_SESSIONS" in m_19["compounding_tuning_signals"]["optuna_refusal_reasons"]
+    )
+
+    # 5) Coverage < 0.60 (30 mature + 21 pending = 58.8%) -> LOW_MATURE_COVERAGE
+    acov, scov = _build_fit_cohort(n_mature=30, n_sessions=20, n_pending=21, n_chase=0)
+    m_cov = build_post_alert_performance_manifest(
+        alerts=acov,
+        forward_snapshots=scov,
+        cpcv_pbo=0.20,
+        grading_mode="FIT_PREWALL",
+        generated_at_utc=FIT_GENERATED_AT,
+    )
+    assert m_cov["compounding_tuning_signals"]["optuna_ready"] is False
+    assert "LOW_MATURE_COVERAGE" in m_cov["compounding_tuning_signals"]["optuna_refusal_reasons"]
+
+    # 6) Positive mean net (+3bp) but negative monotonic objective (-7bp) via chase-trap floor!
+    amon, smon = _build_fit_cohort(
+        n_mature=30,
+        n_sessions=20,
+        n_chase=12,
+        win_px=Decimal("101.05"),
+        chase_px=Decimal("98.50"),
+    )
+    m_mon = build_post_alert_performance_manifest(
+        alerts=amon,
+        forward_snapshots=smon,
+        cost_bps_per_side=Decimal("0"),
+        cpcv_pbo=0.20,
+        grading_mode="FIT_PREWALL",
+        generated_at_utc=FIT_GENERATED_AT,
+    )
+    sig_mon = m_mon["compounding_tuning_signals"]
+    assert Decimal(sig_mon["mean_net_bps"]) > Decimal("0")
+    assert sig_mon["monotonic_optuna_objective_bps"] <= 0.0
+    assert sig_mon["optuna_ready"] is False
+    assert "NON_POSITIVE_OPTUNA_OBJECTIVE_BPS" in sig_mon["optuna_refusal_reasons"]
+
+    # 7) Attempts to relax canonical #468 thresholds fail closed with ValueError under FIT_PREWALL
+    for kw in (
+        {"min_optuna_sample_size": 3},
+        {"min_nyse_sessions": 10},
+        {"min_coverage_ratio": 0.40},
+        {"max_cpcv_pbo": 0.60},
+    ):
+        with pytest.raises(ValueError):
+            build_post_alert_performance_manifest(
+                alerts=ok_alerts,
+                forward_snapshots=ok_snaps,
+                grading_mode="FIT_PREWALL",
+                generated_at_utc=FIT_GENERATED_AT,
+                **cast(dict[str, Any], kw),
+            )
+
+    # 8) LIVE_RECORD_SHADOW clamps legacy min_optuna_sample_size<30 upward to 30 (never weaker!)
+    #    and blocks optuna_ready even on a full 30-alert/20-session cohort if holdout-contaminated.
+    m_clamped = build_post_alert_performance_manifest(
+        alerts=ok_alerts[:4],
+        forward_snapshots=ok_snaps[:4],
+        cpcv_pbo=0.20,
+        min_optuna_sample_size=2,
+        grading_mode="LIVE_RECORD_SHADOW",
+        generated_at_utc=FIT_GENERATED_AT,
+    )
+    assert m_clamped["compounding_tuning_signals"]["min_optuna_sample_size"] == 30
+    assert m_clamped["compounding_tuning_signals"]["optuna_ready"] is False
+
+    ho_poison_alert = _alert(
+        alert_id="ho-poison-1",
+        symbol="NVDA",
+        alert_ts_utc=datetime(2026, 10, 6, 14, 30, 0, tzinfo=UTC),
+    )
+    m_poisoned = build_post_alert_performance_manifest(
+        alerts=[*ok_alerts, ho_poison_alert],
+        forward_snapshots=ok_snaps,
+        cpcv_pbo=0.20,
+        grading_mode="LIVE_RECORD_SHADOW",
+        generated_at_utc=datetime(2026, 10, 20, 20, 0, tzinfo=UTC),
+    )
+    sig_poison = m_poisoned["compounding_tuning_signals"]
+    assert m_poisoned["holdout_rows_opened"] == 0
+    assert sig_poison["holdout_contaminated"] is True
+    assert sig_poison["optuna_ready"] is False
+    assert sig_poison["any_track_optuna_ready"] is False
+    assert "SEALED_HOLDOUT_CONTAMINATION" in sig_poison["optuna_refusal_reasons"]
+    assert (
+        sig_poison["by_track_signals"][TRACK_1_TECHNICAL_SECTOR_MID_LARGE]["optuna_ready"] is False
     )
 
 
@@ -752,6 +1124,37 @@ def test_deterministic_sha256_seal_and_safety_invariants(tmp_path: Path) -> None
     resealed_bool_port["mac_broker_ports"] = False
     resealed_bool_port["manifest_sha256"] = compute_manifest_sha256(resealed_bool_port)
     assert verify_manifest_sha256(resealed_bool_port) is False
+
+    # W49C: Tampering holdout_rows_opened (1 or False) fails verification even if resealed
+    for bad_ho in (1, False):
+        resealed_ho = copy.deepcopy(m1)
+        resealed_ho["holdout_rows_opened"] = bad_ho
+        resealed_ho["manifest_sha256"] = compute_manifest_sha256(resealed_ho)
+        assert verify_manifest_sha256(resealed_ho) is False
+
+    # Metadata-only mover row inside sealed holdout fails closed in run_monitor_from_manifest_dir
+    ho_dir = tmp_path / "holdout_mover_dir"
+    ho_dir.mkdir()
+    (ho_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-10-07T15:00:00+00:00",
+                "entries": [
+                    {
+                        "symbol": "NVDA",
+                        "dollar_vol": 200000000.0,
+                        "bar_close_utc": "2026-10-07T14:35:00+00:00",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(HoldoutLeakageError):
+        run_monitor_from_manifest_dir(
+            manifest_dir=ho_dir,
+            generated_at_utc=FIXED_GENERATED_AT,
+        )
 
     # Immutable risk.py SHA-256 check must fail closed on tampering
     assert verify_risk_kernel_sha256() == EXPECTED_RISK_KERNEL_SHA256
@@ -955,7 +1358,11 @@ def test_cli_end_to_end_multi_manifest_fixture(tmp_path: Path) -> None:
     assert persisted["classification_counts"]["PENDING_OUTCOME"] == 3
 
     by_id = {r["alert_id"]: r for r in persisted["records"]}
-    assert by_id["preset-xene"]["track"] == TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+    # W49C: XENE's mover entry is post-alert (OMITTED_POST_ALERT_LOOKAHEAD), so without causal
+    # dollar_vol >= $15M it MUST fail closed to Track 2 (never fail-open into Track 1!).
+    assert by_id["preset-xene"]["track"] == TRACK_2_SMALL_CAP_EARLY_EXTREME
+    assert persisted["holdout_rows_opened"] == 0
+    assert persisted["sealed_holdout_window"] == "2026-10-02..2026-10-15"
     assert by_id["preset-xene"]["highest_lossless_tier_reached"] == "T3_2R_LOCK_135R"
     assert by_id["preset-xene"]["mover_context_status"] == "OMITTED_POST_ALERT_LOOKAHEAD"
     assert by_id["gr-ggr-early"]["track"] == TRACK_2_SMALL_CAP_EARLY_EXTREME
@@ -1150,11 +1557,53 @@ def test_ratchet_stop_locks_profit_after_t2_reversal_and_widen_noise_signal() ->
     assert jbl["classification"] == "TRUE_EARLY_META_TREND"
 
     sig = manifest["compounding_tuning_signals"]
-    assert sig["recommended_confirm_window_adjustment"]["direction"] == "WIDEN_NOISE_FILTER"
-    assert sig["recommended_confirm_window_adjustment"]["delta_sec"] > 0
-    assert sig["recommended_confirm_window_adjustment"]["recommended_track1_confirm_sec"] == 97
-    # Track 2 has 0 usable alerts -> must hold baseline 83s rather than shifting on Track 1 data.
+    # 3 usable alerts < canonical 30-alert floor -> must hold baseline 87/83
+    assert sig["optuna_ready"] is False
+    assert sig["recommended_confirm_window_adjustment"]["direction"] == "HOLD_INSUFFICIENT_SAMPLE"
+    assert sig["recommended_confirm_window_adjustment"]["recommended_track1_confirm_sec"] == 87
     assert sig["recommended_confirm_window_adjustment"]["recommended_track2_confirm_sec"] == 83
+
+    # Full 30-alert / 20-NYSE-session Track 1 high-noise positive-net cohort with valid PBO
+    # triggers WIDEN_NOISE_FILTER (+10s -> 97s) while empty Track 2 keeps baseline 83s.
+    widen_alerts: list[AlertEventRecord] = []
+    widen_snaps: list[ForwardPriceSnapshot] = []
+    for idx in range(30):
+        ts = _fit_session_ts(idx, session_count=20)
+        sym = f"WN{idx:02d}"
+        is_winner = (
+            idx < 12
+        )  # 40% winners (+100bp), 60% noise (+15bp) -> high noise, low chase, net > 0
+        widen_alerts.append(
+            _alert(
+                alert_id=f"widen-{idx}",
+                symbol=sym,
+                alert_ts_utc=ts,
+                entry_price=Decimal("100.00"),
+                stop_price=Decimal("99.00"),
+                dollar_vol=Decimal("50000000"),
+            )
+        )
+        widen_snaps.append(
+            _snap(
+                symbol=sym,
+                eval_ts_utc=ts + timedelta(minutes=5),
+                price=Decimal("101.50") if is_winner else Decimal("100.15"),
+            )
+        )
+    m_widen = build_post_alert_performance_manifest(
+        alerts=widen_alerts,
+        forward_snapshots=widen_snaps,
+        cost_bps_per_side=Decimal("0"),
+        cpcv_pbo_by_track={TRACK_1_TECHNICAL_SECTOR_MID_LARGE: 0.20},
+        grading_mode="FIT_PREWALL",
+        generated_at_utc=FIT_GENERATED_AT,
+    )
+    sig_w = m_widen["compounding_tuning_signals"]
+    assert sig_w["optuna_ready"] is True
+    assert sig_w["recommended_confirm_window_adjustment"]["direction"] == "WIDEN_NOISE_FILTER"
+    assert sig_w["recommended_confirm_window_adjustment"]["delta_sec"] > 0
+    assert sig_w["recommended_confirm_window_adjustment"]["recommended_track1_confirm_sec"] == 97
+    assert sig_w["recommended_confirm_window_adjustment"]["recommended_track2_confirm_sec"] == 83
 
 
 def test_forward_snapshots_file_and_archived_parquet_dedup_vs_collision(tmp_path: Path) -> None:
@@ -2137,6 +2586,28 @@ def test_p1_9_classify_track_honors_explicit_track1_and_track2_opportunity_track
     )
     assert classify_track(low_px_track1) == TRACK_1_TECHNICAL_SECTOR_MID_LARGE
     assert classify_track(high_px_track2) == TRACK_2_SMALL_CAP_EARLY_EXTREME
+
+    # W49C: Fail-closed Track 1 routing aligned with canonical TRACK_1_MIN_PRICE_USD ($10)
+    # and TRACK_1_MIN_DOLLAR_VOL_USD ($15M): missing/below-floor MUST route to Track 2!
+    for px_val, dv_val, expected_trk in (
+        (Decimal("50.00"), None, TRACK_2_SMALL_CAP_EARLY_EXTREME),
+        (Decimal("250.00"), None, TRACK_2_SMALL_CAP_EARLY_EXTREME),
+        (None, Decimal("100000000"), TRACK_2_SMALL_CAP_EARLY_EXTREME),
+        (Decimal("9.99"), Decimal("100000000"), TRACK_2_SMALL_CAP_EARLY_EXTREME),
+        (Decimal("50.00"), Decimal("14999999"), TRACK_2_SMALL_CAP_EARLY_EXTREME),
+        (Decimal("10.00"), Decimal("15000000"), TRACK_1_TECHNICAL_SECTOR_MID_LARGE),
+        (Decimal("50.00"), Decimal("15000000"), TRACK_1_TECHNICAL_SECTOR_MID_LARGE),
+    ):
+        probe = AlertEventRecord(
+            alert_id="trk-probe",
+            symbol="PRB",
+            side="LONG",
+            alert_ts_utc=BASE_TS,
+            entry_price=px_val,
+            stop_price=(px_val - Decimal("0.10")) if px_val is not None else None,
+            dollar_vol=dv_val,
+        )
+        assert classify_track(probe) == expected_trk
 
 
 def test_p1_10_cloud_alert_id_collision_and_skipped_malformed_rows_audited(
@@ -3324,7 +3795,8 @@ def test_reaudit3_p2_all_11_grand_rank_wrapper_gates_parametrized(
             json.dumps({"generated_at_utc": gen_ts, "alerts": [base_alert]}),
             encoding="utf-8",
         )
-        if field == "early_momentum_rocket":
+        if field in {"early_momentum_rocket", "liquidity_tier", "price_tier"}:
+            mover_px = 12.0 if field == "early_momentum_rocket" else entry_px
             (mdir / "live_whole_market_movers_manifest.json").write_text(
                 json.dumps(
                     {
@@ -3332,7 +3804,7 @@ def test_reaudit3_p2_all_11_grand_rank_wrapper_gates_parametrized(
                         "entries": [
                             {
                                 "symbol": "GAT",
-                                "last_price": 12.0,
+                                "last_price": mover_px,
                                 "dollar_vol": 80000000.0,
                                 "bar_close_utc": "2026-12-16T14:34:00+00:00",
                             }
@@ -3356,24 +3828,54 @@ def test_reaudit3_p2_bounds_geometry_cloud_tokens_and_oversized_interval(
     tmp_path: Path,
 ) -> None:
     """Re-audit #3 P2-2/3/4/6: hold empty track bounds, reject bad bar geom, whole-token cloud."""
-    # P2-2: 3 usable Track 1 alerts, 0 Track 2 alerts -> Track 2 keeps static [35, 95] hold bounds.
+    # P2-2 + W49C: 3 usable Track 1 alerts fail closed (< 30), and 30 Track 1 alerts across 20
+    # NYSE sessions with valid Track 1 PBO are optuna_ready while empty Track 2 keeps [35, 95].
+    t1_small_alerts = [
+        _alert(
+            alert_id=f"t1-sm-{i}",
+            symbol=f"SM{i}",
+            entry_price=Decimal("100"),
+            stop_price=Decimal("99"),
+            dollar_vol=Decimal("50000000"),
+        )
+        for i in range(3)
+    ]
+    t1_small_snaps = [
+        _snap(symbol=f"SM{i}", eval_ts_utc=BASE_TS + timedelta(minutes=5), price=Decimal("102"))
+        for i in range(3)
+    ]
+    m_small = build_post_alert_performance_manifest(
+        alerts=t1_small_alerts,
+        forward_snapshots=t1_small_snaps,
+        generated_at_utc=FIXED_GENERATED_AT,
+    )
+    assert m_small["compounding_tuning_signals"]["optuna_ready"] is False
+
     t1_alerts = [
         _alert(
             alert_id=f"t1-{i}",
             symbol=f"S{i}",
+            alert_ts_utc=_fit_session_ts(i, session_count=20),
             entry_price=Decimal("100"),
             stop_price=Decimal("99"),
+            dollar_vol=Decimal("50000000"),
         )
-        for i in range(3)
+        for i in range(30)
     ]
     t1_snaps = [
-        _snap(symbol=f"S{i}", eval_ts_utc=BASE_TS + timedelta(minutes=5), price=Decimal("102"))
-        for i in range(3)
+        _snap(
+            symbol=f"S{i}",
+            eval_ts_utc=_fit_session_ts(i, session_count=20) + timedelta(minutes=5),
+            price=Decimal("102"),
+        )
+        for i in range(30)
     ]
     m_b = build_post_alert_performance_manifest(
         alerts=t1_alerts,
         forward_snapshots=t1_snaps,
-        generated_at_utc=FIXED_GENERATED_AT,
+        cpcv_pbo_by_track={TRACK_1_TECHNICAL_SECTOR_MID_LARGE: 0.25},
+        grading_mode="FIT_PREWALL",
+        generated_at_utc=FIT_GENERATED_AT,
     )
     assert m_b["compounding_tuning_signals"]["optuna_ready"] is True
     assert m_b["compounding_tuning_signals"]["optuna_param_bounds"][

@@ -36,6 +36,7 @@ paper-only diagnostic and compounding calibration feed:
 from __future__ import annotations
 
 import argparse
+import functools
 import hashlib
 import hmac
 import io
@@ -54,9 +55,27 @@ from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo
 
 import duckdb
+import pandas_market_calendars as mcal
 import polars as pl
 
 from tier0_sota import risk as _risk
+from tier0_sota.tv.post_alert_grader import (
+    FIT_CUTOFF_DATE,
+    MAX_CPCV_PBO_EXCLUSIVE,
+    MIN_COVERAGE_RATIO_PER_TRACK,
+    MIN_MATURE_ALERTS_PER_TRACK,
+    MIN_NYSE_SESSIONS_PER_TRACK,
+    SEALED_HOLDOUT_END,
+    SEALED_HOLDOUT_START,
+    GradingMode,
+    HoldoutLeakageError,
+    assert_temporal_wall_allowed,
+    compute_monotonic_optuna_objective_bps,
+)
+from tier0_sota.tv.subsecond_ignition import (
+    TRACK_1_MIN_DOLLAR_VOL_USD,
+    TRACK_1_MIN_PRICE_USD,
+)
 
 SCHEMA_VERSION: Final[Literal["tier0.alert-after-performance.v1"]] = (
     "tier0.alert-after-performance.v1"
@@ -71,18 +90,20 @@ ORDER_ELIGIBLE: Final[Literal[False]] = False
 SEMI_AUTO_CONFIRMED: Final[Literal[False]] = False
 MAC_BROKER_PORTS: Final[Literal[0]] = 0
 
-SEALED_HOLDOUT_START_DATE: Final[date] = date(2026, 10, 2)
-SEALED_HOLDOUT_END_DATE: Final[date] = date(2026, 10, 15)
-_NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
+SEALED_HOLDOUT_START_DATE: Final[date] = SEALED_HOLDOUT_START
+SEALED_HOLDOUT_END_DATE: Final[date] = SEALED_HOLDOUT_END
 
 
 def _is_sealed_holdout_dt(dt: datetime) -> bool:
-    """Return ``True`` if ``dt`` falls inside sealed holdout ``2026-10-02..2026-10-15``."""
+    """Return ``True`` if ``dt`` falls inside sealed holdout ``2026-10-02..2026-10-15`` (UTC/ET)."""
     utc_dt = dt.astimezone(UTC)
     utc_d = utc_dt.date()
-    ny_d = utc_dt.astimezone(_NY_TZ).date()
-    return (SEALED_HOLDOUT_START_DATE <= utc_d <= SEALED_HOLDOUT_END_DATE) or (
-        SEALED_HOLDOUT_START_DATE <= ny_d <= SEALED_HOLDOUT_END_DATE
+    try:
+        ny_d = utc_dt.astimezone(_NY_TZ).date()
+    except (OverflowError, ValueError):
+        ny_d = utc_d
+    return (SEALED_HOLDOUT_START <= utc_d <= SEALED_HOLDOUT_END) or (
+        SEALED_HOLDOUT_START <= ny_d <= SEALED_HOLDOUT_END
     )
 
 
@@ -95,7 +116,7 @@ def _record_touches_sealed_holdout(rec: Mapping[str, Any]) -> bool:
         if isinstance(raw, str) and raw.strip():
             try:
                 parsed = _parse_utc_dt(raw, field_name=ts_key)
-            except ValueError:
+            except (CausalGuardViolationError, ValueError):
                 continue
             if _is_sealed_holdout_dt(parsed):
                 return True
@@ -164,7 +185,19 @@ DEFAULT_COST_BPS_PER_SIDE: Final[Decimal] = Decimal("4.0")
 DEFAULT_MIN_HORIZON_SEC: Final[int] = 60
 DEFAULT_MAX_HORIZON_SEC: Final[int] = 28_800
 DEFAULT_MAX_MOVER_CONTEXT_AGE_SEC: Final[int] = 14_400
-DEFAULT_MIN_OPTUNA_USABLE_ALERTS: Final[int] = 3
+DEFAULT_MIN_OPTUNA_USABLE_ALERTS: Final[int] = MIN_MATURE_ALERTS_PER_TRACK
+DEFAULT_MIN_NYSE_SESSIONS: Final[int] = MIN_NYSE_SESSIONS_PER_TRACK
+DEFAULT_MIN_COVERAGE_RATIO: Final[float] = MIN_COVERAGE_RATIO_PER_TRACK
+DEFAULT_MAX_CPCV_PBO_EXCLUSIVE: Final[float] = MAX_CPCV_PBO_EXCLUSIVE
+DEFAULT_GRADING_MODE: Final[GradingMode] = "LIVE_RECORD_SHADOW"
+HOLDOUT_ROWS_OPENED: Final[Literal[0]] = 0
+
+_NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
+_EPOCH_UTC: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
+_NS_PER_SEC: Final[int] = 1_000_000_000
+_VALID_GRADING_MODES: Final[frozenset[str]] = frozenset({"FIT_PREWALL", "LIVE_RECORD_SHADOW"})
+_CANONICAL_TRACK1_MIN_PRICE_USD: Final[Decimal] = Decimal(str(TRACK_1_MIN_PRICE_USD))
+_CANONICAL_TRACK1_MIN_DOLLAR_VOL_USD: Final[Decimal] = Decimal(str(TRACK_1_MIN_DOLLAR_VOL_USD))
 
 _T1_BE_BPS_THRESHOLD: Final[Decimal] = Decimal("10")
 _T1_BE_LOCK_PCT: Final[Decimal] = Decimal("0.0010")
@@ -456,6 +489,8 @@ def verify_manifest_sha256(manifest: Mapping[str, Any]) -> bool:
         or manifest.get("semi_auto_confirmed") is not SEMI_AUTO_CONFIRMED
         or type(manifest.get("mac_broker_ports")) is not int
         or manifest.get("mac_broker_ports") != MAC_BROKER_PORTS
+        or type(manifest.get("holdout_rows_opened")) is not int
+        or manifest.get("holdout_rows_opened") != HOLDOUT_ROWS_OPENED
         or manifest.get("risk_kernel_immutable_verified") is not True
     ):
         return False
@@ -475,6 +510,8 @@ def verify_manifest_sha256(manifest: Mapping[str, Any]) -> bool:
         or safety_guards.get("semi_auto_confirmed") is not SEMI_AUTO_CONFIRMED
         or type(safety_guards.get("mac_broker_ports")) is not int
         or safety_guards.get("mac_broker_ports") != MAC_BROKER_PORTS
+        or type(safety_guards.get("holdout_rows_opened")) is not int
+        or safety_guards.get("holdout_rows_opened") != HOLDOUT_ROWS_OPENED
         or safety_guards.get("risk_kernel_immutable_verified") is not True
         or safety_guards.get("risk_kernel_sha256") != EXPECTED_RISK_KERNEL_SHA256
     ):
@@ -798,30 +835,31 @@ def classify_track(alert: AlertEventRecord, *, ref_price: Decimal | None = None)
         if alert.entry_price is not None
         else (alert.causal_ref_price if alert.causal_ref_price is not None else ref_price)
     )
-    known_low_dollar_vol = (
-        alert.dollar_vol is not None and alert.dollar_vol < _TRACK2_MAX_DOLLAR_VOL_USD
-    )
-    not_known_high_dollar_vol = (
-        alert.dollar_vol is None or alert.dollar_vol < _TRACK2_MAX_DOLLAR_VOL_USD
+    meets_t1_price = px is not None and px >= _CANONICAL_TRACK1_MIN_PRICE_USD
+    meets_t1_dollar_vol = (
+        alert.dollar_vol is not None and alert.dollar_vol >= _CANONICAL_TRACK1_MIN_DOLLAR_VOL_USD
     )
     low_price = px is not None and px < _TRACK2_MAX_PRICE_USD
 
     if (
         alert.alert_type == "EARLY_EXTREME_VOL_BREAKPOINT" or alert.early_momentum_rocket is True
-    ) and (low_price or known_low_dollar_vol):
+    ) and (not meets_t1_price or not meets_t1_dollar_vol or low_price):
         return TRACK_2_SMALL_CAP_EARLY_EXTREME
 
-    if ("landscape_extreme_movers" in memberships or "early_momentum" in memberships) and low_price:
+    if ("landscape_extreme_movers" in memberships or "early_momentum" in memberships) and (
+        not meets_t1_price or not meets_t1_dollar_vol or low_price
+    ):
         return TRACK_2_SMALL_CAP_EARLY_EXTREME
 
     stage = (alert.stage or "").strip().upper()
-    if stage in _SMALLCAP_STAGES and (low_price or known_low_dollar_vol):
+    if stage in _SMALLCAP_STAGES and (not meets_t1_price or not meets_t1_dollar_vol or low_price):
         return TRACK_2_SMALL_CAP_EARLY_EXTREME
 
-    if low_price and not_known_high_dollar_vol:
-        return TRACK_2_SMALL_CAP_EARLY_EXTREME
+    if meets_t1_price and meets_t1_dollar_vol:
+        return TRACK_1_TECHNICAL_SECTOR_MID_LARGE
 
-    return TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+    # Fail closed to Track 2 whenever canonical Track 1 ($10 price & $15M dollar vol) is unverified.
+    return TRACK_2_SMALL_CAP_EARLY_EXTREME
 
 
 def _is_extended_chase_entry(alert: AlertEventRecord, track: TrackName) -> bool:
@@ -1088,7 +1126,8 @@ def _grade_single_alert(
         "pending_reason": None,
     }
 
-    # 1. Reject alerts inside the sealed holdout window (2026-10-02..2026-10-15) or in the future.
+    # 1. Reject alerts inside the sealed holdout window (2026-10-02..2026-10-15, UTC/ET)
+    #    or timestamped in the future relative to manifest clock.
     if _is_sealed_holdout_dt(alert.alert_ts_utc):
         base_record["causal_rejected"] = True
         base_record["pending_reason"] = "SEALED_HOLDOUT_WINDOW_REJECTED"
@@ -1724,11 +1763,216 @@ def _confirm_adjustment_for_rates(
     }
 
 
+def _validate_grading_mode(mode: Any) -> GradingMode:
+    if not isinstance(mode, str) or mode not in _VALID_GRADING_MODES:
+        raise ValueError(
+            f"grading_mode must be one of {sorted(_VALID_GRADING_MODES)}, got {mode!r}"
+        )
+    return "FIT_PREWALL" if mode == "FIT_PREWALL" else "LIVE_RECORD_SHADOW"
+
+
+def _assert_dual_utc_et_temporal_wall(
+    dt_utc: datetime,
+    *,
+    mode: GradingMode,
+    label: str = "timestamp",
+) -> None:
+    """Enforce dual UTC + America/New_York sealed-holdout firewall (2026-10-02..2026-10-15).
+
+    Always delegates to canonical ``post_alert_grader.assert_temporal_wall_allowed`` for
+    standard epoch timestamps while independently enforcing BOTH UTC and ``America/New_York``
+    calendar dates so UTC/ET midnight boundary rows can never breach the sealed holdout window
+    or the ``FIT_PREWALL <= 2026-10-01`` cutoff.
+    """
+    utc_d = dt_utc.date()
+    if SEALED_HOLDOUT_START <= utc_d <= SEALED_HOLDOUT_END:
+        raise HoldoutLeakageError(
+            f"Refused {label} on sealed holdout UTC date {utc_d.isoformat()} "
+            f"(blocked window {SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
+        )
+    if mode == "FIT_PREWALL" and utc_d > FIT_CUTOFF_DATE:
+        raise HoldoutLeakageError(
+            f"Refused {label} on UTC date {utc_d.isoformat()} under FIT_PREWALL "
+            f"(strict cutoff <= {FIT_CUTOFF_DATE.isoformat()})"
+        )
+
+    if 1970 <= dt_utc.year <= 2200:
+        delta = dt_utc - _EPOCH_UTC
+        ts_ns = (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC + delta.microseconds * 1_000
+        assert_temporal_wall_allowed(ts_ns, mode=mode, label=label)
+        return
+
+    # Extreme out-of-epoch timestamps (e.g. year 9999 stress fixtures): still check ET date safely.
+    try:
+        ny_d = dt_utc.astimezone(_NY_TZ).date()
+    except (OverflowError, ValueError):
+        ny_d = utc_d
+    if SEALED_HOLDOUT_START <= ny_d <= SEALED_HOLDOUT_END:
+        raise HoldoutLeakageError(
+            f"Refused {label} on sealed holdout ET date {ny_d.isoformat()} "
+            f"(blocked window {SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
+        )
+    if mode == "FIT_PREWALL" and ny_d > FIT_CUTOFF_DATE:
+        raise HoldoutLeakageError(
+            f"Refused {label} on ET date {ny_d.isoformat()} under FIT_PREWALL "
+            f"(strict cutoff <= {FIT_CUTOFF_DATE.isoformat()})"
+        )
+
+
+def _coerce_non_bool_finite_float(raw: Any) -> float | None:
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        numeric = float(raw)
+    except (TypeError, ValueError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def _validate_cpcv_pbo(raw_pbo: Any) -> float | None:
+    """Validate out-of-sample CPCV PBO strictly in [0.0, 1.0], rejecting bool/NaN/Inf/None."""
+    val = _coerce_non_bool_finite_float(raw_pbo)
+    if val is None or not (0.0 <= val <= 1.0):
+        return None
+    return val
+
+
+def _normalize_cpcv_pbo_by_track(
+    raw_map: Mapping[str, float | None] | None,
+) -> dict[TrackName, float | None]:
+    if raw_map is None:
+        return {}
+    if not isinstance(raw_map, Mapping):
+        raise ValueError("cpcv_pbo_by_track must be a mapping when provided")
+    normalized: dict[TrackName, float | None] = {}
+    for key, val in raw_map.items():
+        if type(key) is not str or key not in ALL_TRACKS:
+            raise ValueError(f"Unknown or non-string track key in cpcv_pbo_by_track: {key!r}")
+        track_key: TrackName = (
+            TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+            if key == TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+            else TRACK_2_SMALL_CAP_EARLY_EXTREME
+        )
+        normalized[track_key] = _validate_cpcv_pbo(val)
+    return normalized
+
+
+@functools.lru_cache(maxsize=1)
+def _get_nyse_calendar() -> Any:
+    return mcal.get_calendar("NYSE")
+
+
+def _count_nyse_sessions_with_status(
+    usable: Sequence[Mapping[str, Any]],
+) -> tuple[int, Literal["OK", "DEGRADED_CALENDAR_UNAVAILABLE", "DEGRADED_OUT_OF_RANGE"]]:
+    """Count distinct real NYSE trading sessions (America/New_York) via pandas_market_calendars."""
+    mature_dates: set[date] = set()
+    for rec in usable:
+        raw_ts = rec.get("alert_ts_utc")
+        if not isinstance(raw_ts, str) or not raw_ts.strip():
+            continue
+        try:
+            dt = _parse_utc_dt(raw_ts, field_name="record.alert_ts_utc")
+            mature_dates.add(dt.astimezone(_NY_TZ).date())
+        except (CausalGuardViolationError, OverflowError, ValueError):
+            return 0, "DEGRADED_OUT_OF_RANGE"
+    if not mature_dates:
+        return 0, "OK"
+    lo = min(mature_dates)
+    hi = max(mature_dates)
+    if lo.year < 1990 or hi.year > 2099:
+        return 0, "DEGRADED_OUT_OF_RANGE"
+    try:
+        cal = _get_nyse_calendar()
+        valid_days = cal.valid_days(start_date=lo.isoformat(), end_date=hi.isoformat())
+        valid = {ts.date() for ts in valid_days}
+    except (ImportError, ModuleNotFoundError, OSError):
+        return 0, "DEGRADED_CALENDAR_UNAVAILABLE"
+    except (ValueError, KeyError, LookupError, IndexError, OverflowError):
+        return 0, "DEGRADED_OUT_OF_RANGE"
+    return len(mature_dates & valid), "OK"
+
+
+def _evaluate_canonical_optuna_gates(
+    group_records: Sequence[Mapping[str, Any]],
+    *,
+    min_mature_alerts: int,
+    min_nyse_sessions: int,
+    min_coverage_ratio: float,
+    max_cpcv_pbo: float,
+    cpcv_pbo: float | None,
+    holdout_contaminated: bool = False,
+) -> dict[str, Any]:
+    """Evaluate all canonical #468 fail-closed gates on a portfolio or per-track record slice."""
+    total_n = len(group_records)
+    group_holdout_contaminated = holdout_contaminated or any(
+        _record_touches_sealed_holdout(r) for r in group_records
+    )
+    usable = [
+        r
+        for r in group_records
+        if r["classification"] != "PENDING_OUTCOME" and not _record_touches_sealed_holdout(r)
+    ]
+    mature_n = len(usable)
+    coverage_ratio = (mature_n / float(total_n)) if total_n > 0 else 0.0
+    nyse_sessions, nyse_cal_status = _count_nyse_sessions_with_status(usable)
+
+    net_vals = [Decimal(r["net_bps"]) for r in usable if r.get("net_bps") is not None]
+    mean_net_dec = _mean_decimal(net_vals)
+    mean_net_float = _coerce_non_bool_finite_float(mean_net_dec)
+
+    chase_cnt = sum(1 for r in usable if r["classification"] == "POST_INCENTIVE_CHASE_TRAP")
+    chase_rate_float = (chase_cnt / float(mature_n)) if mature_n > 0 else None
+
+    monotonic_obj_bps: float | None = None
+    if mean_net_float is not None and chase_rate_float is not None:
+        monotonic_obj_bps = compute_monotonic_optuna_objective_bps(mean_net_float, chase_rate_float)
+
+    valid_pbo = _validate_cpcv_pbo(cpcv_pbo)
+    refusal_reasons: list[str] = []
+    if group_holdout_contaminated:
+        refusal_reasons.append("SEALED_HOLDOUT_CONTAMINATION")
+    if mature_n < min_mature_alerts:
+        refusal_reasons.append("INSUFFICIENT_MATURE_ALERTS")
+    if nyse_cal_status != "OK":
+        refusal_reasons.append("DEGRADED_NYSE_CALENDAR")
+    if nyse_sessions < min_nyse_sessions:
+        refusal_reasons.append("INSUFFICIENT_NYSE_SESSIONS")
+    if total_n == 0 or coverage_ratio < min_coverage_ratio:
+        refusal_reasons.append("LOW_MATURE_COVERAGE")
+    if mean_net_float is None or mean_net_float <= 0.0:
+        refusal_reasons.append("NON_POSITIVE_MEAN_NET_BPS")
+    if monotonic_obj_bps is None or monotonic_obj_bps <= 0.0:
+        refusal_reasons.append("NON_POSITIVE_OPTUNA_OBJECTIVE_BPS")
+    if valid_pbo is None:
+        refusal_reasons.append("MISSING_OR_INVALID_CPCV_PBO")
+    elif valid_pbo >= max_cpcv_pbo:
+        refusal_reasons.append("CPCV_PBO_ABOVE_THRESHOLD")
+
+    return {
+        "total_alerts": total_n,
+        "mature_n": mature_n,
+        "coverage_ratio": round(coverage_ratio, 6),
+        "nyse_sessions_observed": nyse_sessions,
+        "nyse_calendar_status": nyse_cal_status,
+        "mean_net_bps": _dec_str(mean_net_dec),
+        "monotonic_optuna_objective_bps": monotonic_obj_bps,
+        "cpcv_pbo": round(valid_pbo, 6) if valid_pbo is not None else None,
+        "optuna_ready": len(refusal_reasons) == 0,
+        "optuna_refusal_reasons": refusal_reasons,
+    }
+
+
 def _build_track_tuning_signal(
     track: TrackName,
-    usable: Sequence[Mapping[str, Any]],
+    track_records: Sequence[Mapping[str, Any]],
     *,
     min_track_sample: int,
+    min_nyse_sessions: int,
+    min_coverage_ratio: float,
+    max_cpcv_pbo: float,
+    cpcv_pbo: float | None,
+    holdout_contaminated: bool = False,
 ) -> dict[str, Any]:
     baseline = (
         _TRACK1_BASELINE_CONFIRM_SEC
@@ -1736,6 +1980,20 @@ def _build_track_tuning_signal(
         else _TRACK2_BASELINE_CONFIRM_SEC
     )
     min_bound, max_bound = (45, 120) if track == TRACK_1_TECHNICAL_SECTOR_MID_LARGE else (35, 110)
+    usable = [
+        r
+        for r in track_records
+        if r["classification"] != "PENDING_OUTCOME" and not _record_touches_sealed_holdout(r)
+    ]
+    gate = _evaluate_canonical_optuna_gates(
+        track_records,
+        min_mature_alerts=min_track_sample,
+        min_nyse_sessions=min_nyse_sessions,
+        min_coverage_ratio=min_coverage_ratio,
+        max_cpcv_pbo=max_cpcv_pbo,
+        cpcv_pbo=cpcv_pbo,
+        holdout_contaminated=holdout_contaminated,
+    )
     denom = len(usable)
     if denom == 0:
         adj = _confirm_adjustment_for_rates(
@@ -1748,7 +2006,16 @@ def _build_track_tuning_signal(
             max_sec=max_bound,
         )
         return {
+            "total_alerts": gate["total_alerts"],
             "usable_denominator": 0,
+            "coverage_ratio": gate["coverage_ratio"],
+            "nyse_sessions_observed": gate["nyse_sessions_observed"],
+            "nyse_calendar_status": gate["nyse_calendar_status"],
+            "mean_net_bps": gate["mean_net_bps"],
+            "monotonic_optuna_objective_bps": gate["monotonic_optuna_objective_bps"],
+            "cpcv_pbo": gate["cpcv_pbo"],
+            "optuna_ready": False,
+            "optuna_refusal_reasons": gate["optuna_refusal_reasons"],
             "early_meta_trend_rate": None,
             "extended_entry_winner_rate": None,
             "chase_trap_rate": None,
@@ -1777,8 +2044,30 @@ def _build_track_tuning_signal(
         min_sec=min_bound,
         max_sec=max_bound,
     )
+    if not gate["optuna_ready"]:
+        adj["direction"] = (
+            "HOLD_INSUFFICIENT_SAMPLE"
+            if denom < min_track_sample
+            else "HOLD_CANONICAL_GATE_BLOCKED"
+        )
+        adj["delta_sec"] = 0
+        adj["recommended_confirm_sec"] = baseline
+        adj["sample_size_sufficient"] = False
+        adj["rationale"] = (
+            "Canonical #468 Optuna gates refused promotion "
+            f"({', '.join(gate['optuna_refusal_reasons'])}); hold baseline confirm window."
+        )
     return {
+        "total_alerts": gate["total_alerts"],
         "usable_denominator": denom,
+        "coverage_ratio": gate["coverage_ratio"],
+        "nyse_sessions_observed": gate["nyse_sessions_observed"],
+        "nyse_calendar_status": gate["nyse_calendar_status"],
+        "mean_net_bps": gate["mean_net_bps"],
+        "monotonic_optuna_objective_bps": gate["monotonic_optuna_objective_bps"],
+        "cpcv_pbo": gate["cpcv_pbo"],
+        "optuna_ready": gate["optuna_ready"],
+        "optuna_refusal_reasons": gate["optuna_refusal_reasons"],
         "early_meta_trend_rate": _dec_str(Decimal(early_cnt) / denom_dec),
         "extended_entry_winner_rate": _dec_str(Decimal(ext_win_cnt) / denom_dec),
         "chase_trap_rate": _dec_str(chase_rate),
@@ -1792,6 +2081,11 @@ def _build_compounding_tuning_signals(
     records: Sequence[Mapping[str, Any]],
     *,
     min_optuna_sample_size: int = DEFAULT_MIN_OPTUNA_USABLE_ALERTS,
+    min_nyse_sessions: int = DEFAULT_MIN_NYSE_SESSIONS,
+    min_coverage_ratio: float = DEFAULT_MIN_COVERAGE_RATIO,
+    max_cpcv_pbo: float = DEFAULT_MAX_CPCV_PBO_EXCLUSIVE,
+    cpcv_pbo: float | None = None,
+    cpcv_pbo_by_track: Mapping[str, float | None] | None = None,
     holdout_contaminated: bool = False,
 ) -> dict[str, Any]:
     record_holdout_contaminated = holdout_contaminated or any(
@@ -1803,21 +2097,76 @@ def _build_compounding_tuning_signals(
         if r["classification"] != "PENDING_OUTCOME" and not _record_touches_sealed_holdout(r)
     ]
     denom = len(usable)
-    min_track_sample = max(2, min_optuna_sample_size // 2)
+    normalized_track_pbos = _normalize_cpcv_pbo_by_track(cpcv_pbo_by_track)
+    populated_tracks = [track for track in ALL_TRACKS if any(r["track"] == track for r in usable)]
+
+    effective_track_pbos: dict[TrackName, float | None] = {}
+    for track in ALL_TRACKS:
+        if cpcv_pbo_by_track is not None:
+            effective_track_pbos[track] = normalized_track_pbos.get(track)
+        elif len(populated_tracks) == 1 and populated_tracks[0] == track and cpcv_pbo is not None:
+            effective_track_pbos[track] = _validate_cpcv_pbo(cpcv_pbo)
+        else:
+            effective_track_pbos[track] = None
+
     by_track_signals = {
         track: _build_track_tuning_signal(
             track,
-            [r for r in usable if r["track"] == track],
-            min_track_sample=min_track_sample,
+            [r for r in records if r["track"] == track],
+            min_track_sample=min_optuna_sample_size,
+            min_nyse_sessions=min_nyse_sessions,
+            min_coverage_ratio=min_coverage_ratio,
+            max_cpcv_pbo=max_cpcv_pbo,
+            cpcv_pbo=effective_track_pbos[track],
+            holdout_contaminated=record_holdout_contaminated,
         )
         for track in ALL_TRACKS
     }
 
+    effective_portfolio_pbo: float | None
+    if cpcv_pbo is not None:
+        effective_portfolio_pbo = _validate_cpcv_pbo(cpcv_pbo)
+    elif cpcv_pbo_by_track is not None and populated_tracks:
+        pop_pbos = [effective_track_pbos[t] for t in populated_tracks]
+        effective_portfolio_pbo = (
+            max(p for p in pop_pbos if p is not None)
+            if all(p is not None for p in pop_pbos)
+            else None
+        )
+    else:
+        effective_portfolio_pbo = None
+
+    portfolio_gate = _evaluate_canonical_optuna_gates(
+        records,
+        min_mature_alerts=min_optuna_sample_size,
+        min_nyse_sessions=min_nyse_sessions,
+        min_coverage_ratio=min_coverage_ratio,
+        max_cpcv_pbo=max_cpcv_pbo,
+        cpcv_pbo=effective_portfolio_pbo,
+        holdout_contaminated=record_holdout_contaminated,
+    )
+    any_track_optuna_ready = (
+        False
+        if record_holdout_contaminated
+        else any(bool(by_track_signals[track]["optuna_ready"]) for track in ALL_TRACKS)
+    )
+
     if denom == 0:
         return {
             "optuna_ready": False,
+            "any_track_optuna_ready": False,
+            "holdout_contaminated": record_holdout_contaminated,
+            "optuna_refusal_reasons": portfolio_gate["optuna_refusal_reasons"],
             "min_optuna_sample_size": min_optuna_sample_size,
+            "min_nyse_sessions": min_nyse_sessions,
+            "min_coverage_ratio": min_coverage_ratio,
+            "max_cpcv_pbo": max_cpcv_pbo,
             "usable_denominator": 0,
+            "coverage_ratio": portfolio_gate["coverage_ratio"],
+            "nyse_sessions_observed": 0,
+            "nyse_calendar_status": portfolio_gate["nyse_calendar_status"],
+            "monotonic_optuna_objective_bps": None,
+            "cpcv_pbo": portfolio_gate["cpcv_pbo"],
             "early_vs_chase_ratio": None,
             "early_vs_chase_status": "UNAVAILABLE_ZERO_EVENTS",
             "early_share_of_early_plus_chase": None,
@@ -1957,7 +2306,7 @@ def _build_compounding_tuning_signals(
     delta_sec = int(portfolio_adj["delta_sec"])
     rationale = str(portfolio_adj["rationale"])
 
-    optuna_ready = (denom >= min_optuna_sample_size) and not record_holdout_contaminated
+    optuna_ready = bool(portfolio_gate["optuna_ready"]) and not record_holdout_contaminated
     if optuna_ready:
         t1_adj = by_track_signals[TRACK_1_TECHNICAL_SECTOR_MID_LARGE][
             "recommended_confirm_window_adjustment"
@@ -1969,15 +2318,26 @@ def _build_compounding_tuning_signals(
         rec_t2 = int(t2_adj["recommended_confirm_sec"])
         t1_bounds = (
             [max(35, rec_t1 - 20), min(120, rec_t1 + 20)]
-            if t1_adj.get("sample_size_sufficient")
+            if by_track_signals[TRACK_1_TECHNICAL_SECTOR_MID_LARGE]["optuna_ready"]
             else [45, 110]
         )
         t2_bounds = (
             [max(30, rec_t2 - 20), min(110, rec_t2 + 20)]
-            if t2_adj.get("sample_size_sufficient")
+            if by_track_signals[TRACK_2_SMALL_CAP_EARLY_EXTREME]["optuna_ready"]
             else [35, 95]
         )
     else:
+        direction = (
+            "HOLD_INSUFFICIENT_SAMPLE"
+            if denom < min_optuna_sample_size
+            else "HOLD_CANONICAL_GATE_BLOCKED"
+        )
+        delta_sec = 0
+        rationale = (
+            "Canonical #468 Optuna gates refused promotion "
+            f"({', '.join(portfolio_gate['optuna_refusal_reasons'])}); "
+            "hold baseline confirm windows."
+        )
         rec_t1 = _TRACK1_BASELINE_CONFIRM_SEC
         rec_t2 = _TRACK2_BASELINE_CONFIRM_SEC
         t1_bounds = [45, 110]
@@ -1987,20 +2347,32 @@ def _build_compounding_tuning_signals(
             (TRACK_2_SMALL_CAP_EARLY_EXTREME, _TRACK2_BASELINE_CONFIRM_SEC),
         ):
             track_adj = by_track_signals[track_key]["recommended_confirm_window_adjustment"]
-            if track_adj["direction"] not in {"HOLD_INSUFFICIENT_DATA", "HOLD_INSUFFICIENT_SAMPLE"}:
-                track_adj["direction"] = "HOLD_INSUFFICIENT_SAMPLE"
+            if track_adj["direction"] not in {
+                "HOLD_INSUFFICIENT_DATA",
+                "HOLD_INSUFFICIENT_SAMPLE",
+                "HOLD_CANONICAL_GATE_BLOCKED",
+            }:
+                track_adj["direction"] = direction
                 track_adj["delta_sec"] = 0
                 track_adj["recommended_confirm_sec"] = baseline_val
                 track_adj["sample_size_sufficient"] = False
-                track_adj["rationale"] = (
-                    f"Portfolio usable count {denom} (< minimum {min_optuna_sample_size}); "
-                    "hold baseline confirm window."
-                )
+                track_adj["rationale"] = rationale
 
     return {
         "optuna_ready": optuna_ready,
+        "any_track_optuna_ready": any_track_optuna_ready,
+        "holdout_contaminated": record_holdout_contaminated,
+        "optuna_refusal_reasons": portfolio_gate["optuna_refusal_reasons"],
         "min_optuna_sample_size": min_optuna_sample_size,
+        "min_nyse_sessions": min_nyse_sessions,
+        "min_coverage_ratio": min_coverage_ratio,
+        "max_cpcv_pbo": max_cpcv_pbo,
         "usable_denominator": denom,
+        "coverage_ratio": portfolio_gate["coverage_ratio"],
+        "nyse_sessions_observed": portfolio_gate["nyse_sessions_observed"],
+        "nyse_calendar_status": portfolio_gate["nyse_calendar_status"],
+        "monotonic_optuna_objective_bps": portfolio_gate["monotonic_optuna_objective_bps"],
+        "cpcv_pbo": portfolio_gate["cpcv_pbo"],
         "early_vs_chase_ratio": early_vs_chase_ratio,
         "early_vs_chase_status": early_vs_chase_status,
         "early_share_of_early_plus_chase": early_share,
@@ -2159,6 +2531,13 @@ def build_post_alert_performance_manifest(
     min_horizon_sec: int = DEFAULT_MIN_HORIZON_SEC,
     max_horizon_sec: int = DEFAULT_MAX_HORIZON_SEC,
     min_optuna_sample_size: int = DEFAULT_MIN_OPTUNA_USABLE_ALERTS,
+    min_nyse_sessions: int = DEFAULT_MIN_NYSE_SESSIONS,
+    min_coverage_ratio: float = DEFAULT_MIN_COVERAGE_RATIO,
+    max_cpcv_pbo: float = DEFAULT_MAX_CPCV_PBO_EXCLUSIVE,
+    cpcv_pbo: float | None = None,
+    cpcv_pbo_by_track: Mapping[str, float | None] | None = None,
+    grading_mode: GradingMode = DEFAULT_GRADING_MODE,
+    strict_holdout_raise: bool = False,
     generated_at_utc: datetime | None = None,
     source_provenance: Mapping[str, Any] | None = None,
     ingestion_summary: Mapping[str, Any] | None = None,
@@ -2167,6 +2546,9 @@ def build_post_alert_performance_manifest(
 ) -> dict[str, Any]:
     """Build and SHA-256 seal a ``tier0.alert-after-performance.v1`` manifest."""
     risk_digest = verify_risk_kernel_sha256(risk_kernel_path)
+    validated_mode = _validate_grading_mode(grading_mode)
+    if type(strict_holdout_raise) is not bool:
+        raise ValueError(f"strict_holdout_raise must be a bool, got {strict_holdout_raise!r}")
     cost_dec = _parse_optional_decimal(cost_bps_per_side, field_name="cost_bps_per_side")
     if cost_dec is None or cost_dec < _ZERO:
         raise ValueError(f"cost_bps_per_side must be non-negative, got {cost_bps_per_side!r}")
@@ -2178,18 +2560,71 @@ def build_post_alert_performance_manifest(
         max_horizon_sec, field_name="max_horizon_sec", min_value=1
     )
     validated_min_optuna = _parse_optional_int(
-        min_optuna_sample_size, field_name="min_optuna_sample_size", min_value=1
+        min_optuna_sample_size,
+        field_name="min_optuna_sample_size",
+        min_value=1,
     )
+    if validated_min_optuna is None:
+        raise ValueError(
+            f"min_optuna_sample_size must be a positive int, got {min_optuna_sample_size!r}"
+        )
+    if validated_mode == "FIT_PREWALL" and validated_min_optuna < MIN_MATURE_ALERTS_PER_TRACK:
+        raise ValueError(
+            f"min_optuna_sample_size must be >= {MIN_MATURE_ALERTS_PER_TRACK} under "
+            f"FIT_PREWALL, got {min_optuna_sample_size!r}"
+        )
+    effective_min_optuna = max(MIN_MATURE_ALERTS_PER_TRACK, validated_min_optuna)
+    validated_min_sessions = _parse_optional_int(
+        min_nyse_sessions,
+        field_name="min_nyse_sessions",
+        min_value=MIN_NYSE_SESSIONS_PER_TRACK,
+    )
+    validated_min_cov = _coerce_non_bool_finite_float(min_coverage_ratio)
+    validated_max_pbo = _coerce_non_bool_finite_float(max_cpcv_pbo)
     if (
         validated_min_h is None
         or validated_max_h is None
-        or validated_min_optuna is None
+        or validated_min_sessions is None
         or validated_max_h < validated_min_h
     ):
         raise ValueError(
             f"horizon bounds must satisfy 1 <= min_horizon_sec ({min_horizon_sec}) "
             f"<= max_horizon_sec ({max_horizon_sec})"
         )
+    if validated_min_cov is None or not (MIN_COVERAGE_RATIO_PER_TRACK <= validated_min_cov <= 1.0):
+        raise ValueError(
+            "min_coverage_ratio must be finite non-bool in "
+            f"[{MIN_COVERAGE_RATIO_PER_TRACK}, 1.0], got {min_coverage_ratio!r}"
+        )
+    if validated_max_pbo is None or not (0.0 < validated_max_pbo <= MAX_CPCV_PBO_EXCLUSIVE):
+        raise ValueError(
+            "max_cpcv_pbo must be finite non-bool in "
+            f"(0.0, {MAX_CPCV_PBO_EXCLUSIVE}], got {max_cpcv_pbo!r}"
+        )
+
+    # Dual UTC + America/New_York sealed-holdout firewall BEFORE touching or grading any rows.
+    # FIT_PREWALL and strict_holdout_raise=True raise HoldoutLeakageError immediately;
+    # default LIVE_RECORD_SHADOW quarantines holdout rows ungraded (holdout_rows_opened=0)
+    # and forces optuna_ready=False via holdout_contaminated=True.
+    if validated_mode == "FIT_PREWALL" or strict_holdout_raise:
+        for alert in alerts:
+            _assert_dual_utc_et_temporal_wall(
+                alert.alert_ts_utc,
+                mode=validated_mode,
+                label=f"alert:{alert.alert_id}",
+            )
+        for snap in forward_snapshots:
+            _assert_dual_utc_et_temporal_wall(
+                snap.eval_ts_utc,
+                mode=validated_mode,
+                label=f"forward_snapshot:{snap.symbol}",
+            )
+            if snap.bar_open_ts_utc is not None:
+                _assert_dual_utc_et_temporal_wall(
+                    snap.bar_open_ts_utc,
+                    mode=validated_mode,
+                    label=f"forward_snapshot_open:{snap.symbol}",
+                )
 
     gen_dt = (
         _parse_utc_dt(generated_at_utc, field_name="generated_at_utc")
@@ -2323,7 +2758,12 @@ def build_post_alert_performance_manifest(
     )
     tuning_signals = _build_compounding_tuning_signals(
         records,
-        min_optuna_sample_size=validated_min_optuna,
+        min_optuna_sample_size=effective_min_optuna,
+        min_nyse_sessions=validated_min_sessions,
+        min_coverage_ratio=validated_min_cov,
+        max_cpcv_pbo=validated_max_pbo,
+        cpcv_pbo=cpcv_pbo,
+        cpcv_pbo_by_track=cpcv_pbo_by_track,
         holdout_contaminated=holdout_contaminated,
     )
 
@@ -2385,9 +2825,14 @@ def build_post_alert_performance_manifest(
             f"deduped={exact_duplicates_deduplicated_count}"
         )
 
+    sealed_window_str = f"{SEALED_HOLDOUT_START.isoformat()}..{SEALED_HOLDOUT_END.isoformat()}"
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
         "generated_at_utc": _format_utc(gen_dt),
+        "grading_mode": validated_mode,
+        "fit_cutoff_date": FIT_CUTOFF_DATE.isoformat(),
+        "sealed_holdout_window": sealed_window_str,
+        "holdout_rows_opened": HOLDOUT_ROWS_OPENED,
         "paper_only": PAPER_ONLY,
         "live_execution_enabled": LIVE_EXECUTION_ENABLED,
         "order_eligible": ORDER_ELIGIBLE,
@@ -2401,6 +2846,8 @@ def build_post_alert_performance_manifest(
             "order_eligible": ORDER_ELIGIBLE,
             "semi_auto_confirmed": SEMI_AUTO_CONFIRMED,
             "mac_broker_ports": MAC_BROKER_PORTS,
+            "holdout_rows_opened": HOLDOUT_ROWS_OPENED,
+            "sealed_holdout_window": sealed_window_str,
             "risk_kernel_sha256": risk_digest,
             "risk_kernel_immutable_verified": True,
         },
@@ -2486,6 +2933,8 @@ def _load_json_dict_with_sha256(path: Path) -> tuple[dict[str, Any], str]:
 
 def _parse_movers_manifest(
     path: Path | None,
+    *,
+    grading_mode: GradingMode = DEFAULT_GRADING_MODE,
 ) -> tuple[dict[str, _MoverContext], list[ForwardPriceSnapshot], dict[str, Any]]:
     if path is None:
         return {}, [], {"present": False}
@@ -2573,6 +3022,11 @@ def _parse_movers_manifest(
                 except CausalGuardViolationError:
                     malformed_rows_quarantined += 1
                     continue
+                _assert_dual_utc_et_temporal_wall(
+                    eval_ts,
+                    mode=grading_mode,
+                    label=f"mover:{sym}",
+                )
 
             obs_by_sym[sym].append(
                 _MoverContextObservation(
@@ -3842,15 +4296,27 @@ def run_monitor_from_manifest_dir(
     min_horizon_sec: int = DEFAULT_MIN_HORIZON_SEC,
     max_horizon_sec: int = DEFAULT_MAX_HORIZON_SEC,
     min_optuna_sample_size: int = DEFAULT_MIN_OPTUNA_USABLE_ALERTS,
+    min_nyse_sessions: int = DEFAULT_MIN_NYSE_SESSIONS,
+    min_coverage_ratio: float = DEFAULT_MIN_COVERAGE_RATIO,
+    max_cpcv_pbo: float = DEFAULT_MAX_CPCV_PBO_EXCLUSIVE,
+    cpcv_pbo: float | None = None,
+    cpcv_pbo_by_track: Mapping[str, float | None] | None = None,
+    grading_mode: GradingMode = DEFAULT_GRADING_MODE,
+    strict_holdout_raise: bool = True,
     include_archived_presets: bool = True,
     generated_at_utc: datetime | None = None,
     risk_kernel_path: Path | None = None,
 ) -> dict[str, Any]:
     """Read-only ingestion across TV alert & mover manifests, emitting a sealed manifest."""
+    validated_mode = _validate_grading_mode(grading_mode)
+    if type(strict_holdout_raise) is not bool:
+        raise ValueError(f"strict_holdout_raise must be a bool, got {strict_holdout_raise!r}")
     root = manifest_dir.expanduser().resolve()
 
     movers_path = _resolve_manifest_file(root, "live_whole_market_movers_manifest.json")
-    mover_contexts, mover_snapshots, movers_meta = _parse_movers_manifest(movers_path)
+    mover_contexts, mover_snapshots, movers_meta = _parse_movers_manifest(
+        movers_path, grading_mode=validated_mode
+    )
 
     staged_path = _resolve_manifest_file(root, "staged_tv_presets.json")
     staged_alerts, staged_meta = _ingest_staged_presets_json(staged_path, mover_contexts)
@@ -3949,6 +4415,13 @@ def run_monitor_from_manifest_dir(
         min_horizon_sec=min_horizon_sec,
         max_horizon_sec=max_horizon_sec,
         min_optuna_sample_size=min_optuna_sample_size,
+        min_nyse_sessions=min_nyse_sessions,
+        min_coverage_ratio=min_coverage_ratio,
+        max_cpcv_pbo=max_cpcv_pbo,
+        cpcv_pbo=cpcv_pbo,
+        cpcv_pbo_by_track=cpcv_pbo_by_track,
+        grading_mode=validated_mode,
+        strict_holdout_raise=strict_holdout_raise,
         generated_at_utc=generated_at_utc,
         source_provenance=provenance,
         ingestion_summary=ingestion_summary,
@@ -4034,6 +4507,15 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Disable optional read-only ingestion of archived staged presets parquet/duckdb.",
     )
     parser.add_argument(
+        "--grading-mode",
+        type=str,
+        choices=["LIVE_RECORD_SHADOW", "FIT_PREWALL"],
+        default=DEFAULT_GRADING_MODE,
+        help=(
+            "Temporal firewall mode (unconditionally blocks sealed holdout 2026-10-02..2026-10-15)."
+        ),
+    )
+    parser.add_argument(
         "--generated-at-utc",
         type=str,
         default=None,
@@ -4062,6 +4544,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         cost_bps_per_side=cost_dec,
         min_horizon_sec=args.min_horizon_sec,
         max_horizon_sec=args.max_horizon_sec,
+        grading_mode=_validate_grading_mode(args.grading_mode),
         include_archived_presets=not args.no_archived_presets,
         generated_at_utc=gen_dt,
     )
