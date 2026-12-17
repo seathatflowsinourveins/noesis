@@ -5,6 +5,7 @@ from __future__ import annotations
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import polars as pl
 import pytest
@@ -467,6 +468,9 @@ def test_subsecond_river_adwin_and_skchange_regime_changepoints() -> None:
     )
     assert snap.river_adwin_changepoint is True
     assert snap.skchange_regime_break is True
+    assert snap.skchange_backend_status == "RAN_SKCHANGE"
+    assert snap.skchange_backend_detail is not None
+    assert "skchange=" in snap.skchange_backend_detail
     assert snap.ignition_fired is True
     assert snap.delays_ignition is False
     assert snap.order_eligible is False
@@ -531,16 +535,422 @@ def test_append_only_duckdb_ledger_and_compounding_tuner_promotion_lock(tmp_path
     assert tuner_small.order_eligible is False
 
     full_fit = grader.grade_post_alerts_duckdb(alerts, bars_df, mode="FIT_PREWALL")
-    tuner_full = grader.build_compounding_tuner_payload(full_fit)
+
+    # Missing CPCV PBO must strictly fail closed even when sample/session/expectancy pass
+    tuner_missing_pbo = grader.build_compounding_tuner_payload(full_fit)
+    t1_no_pbo = tuner_missing_pbo.by_track[subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE]
+    assert t1_no_pbo.mature_n == 30
+    assert t1_no_pbo.nyse_sessions_observed == 22
+    assert t1_no_pbo.coverage_ratio == 1.0
+    assert t1_no_pbo.cpcv_pbo is None
+    assert t1_no_pbo.promotion_authorized is False
+    assert "MISSING_OR_INVALID_CPCV_PBO" in t1_no_pbo.promotion_refusal_reasons
+    assert tuner_missing_pbo.any_track_promotion_authorized is False
+    assert tuner_missing_pbo.mlflow_metrics["t1_promotion_authorized"] == 0.0
+
+    # Valid OOS CPCV PBO (< 0.50) unlocks Track 1 while Track 2 remains locked
+    tuner_full = grader.build_compounding_tuner_payload(
+        full_fit,
+        cpcv_pbo_by_track={subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE: 0.25},
+    )
     t1_slice = tuner_full.by_track[subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE]
     t2_slice = tuner_full.by_track[subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME]
     assert t1_slice.mature_n == 30
     assert t1_slice.nyse_sessions_observed == 22
+    assert t1_slice.coverage_ratio == 1.0
+    assert t1_slice.cpcv_pbo == 0.25
     assert t1_slice.promotion_authorized is True
+    assert t1_slice.promotion_refusal_reasons == ()
     assert t1_slice.optuna_objective_bps is not None and t1_slice.optuna_objective_bps > 0.0
     assert len(t1_slice.skfolio_return_series) == 30
     assert t2_slice.promotion_authorized is False
     assert tuner_full.any_track_promotion_authorized is True
     assert tuner_full.mlflow_metrics["t1_promotion_authorized"] == 1.0
+    assert tuner_full.mlflow_metrics["t1_cpcv_pbo"] == 0.25
+    assert tuner_full.mlflow_metrics["t1_coverage_ratio"] == 1.0
     assert tuner_full.mlflow_metrics["t2_promotion_authorized"] == 0.0
     assert tuner_full.order_eligible is False
+
+
+def test_compounding_tuner_monotonic_objective_no_sign_inversion() -> None:
+    """Chase-trap penalty strictly worsens optuna_objective_bps for negative, zero, & positive."""
+    trap_rates = (0.0, 0.2, 0.481, 0.8, 1.0)
+    for mean_net in (-198.94, -50.0, -1.0, 0.0, 10.0, 150.0):
+        scores = [grader.compute_monotonic_optuna_objective_bps(mean_net, tr) for tr in trap_rates]
+        assert scores[0] == round(mean_net, 4)
+        for lo, hi in zip(scores, scores[1:], strict=False):
+            assert hi < lo, f"Expected strictly decreasing objective for mean_net={mean_net}"
+
+    # Verify W46C empirical case (-198.94 bps, 48.1% trap rate): strictly worse than -198.94!
+    w46c_obj = grader.compute_monotonic_optuna_objective_bps(-198.94, 0.481)
+    assert w46c_obj == pytest.approx(-246.7851, abs=1e-4)
+    assert w46c_obj < -198.94
+
+    # Strictly increasing in mean_net_bps across all fixed trap rates
+    means = (-200.0, -50.0, -1.0, 0.0, 1.0, 50.0, 200.0)
+    for tr in (0.0, 0.25, 0.5, 1.0):
+        vals = [grader.compute_monotonic_optuna_objective_bps(m, tr) for m in means]
+        for lo, hi in zip(vals, vals[1:], strict=False):
+            assert hi > lo, f"Expected strictly increasing objective for trap_rate={tr}"
+
+    # Invalid / bool / non-finite / out-of-range inputs fail closed with ValueError
+    for bad_mean in (True, False, float("nan"), float("inf"), float("-inf")):
+        with pytest.raises(ValueError):
+            grader.compute_monotonic_optuna_objective_bps(bad_mean, 0.2)  # type: ignore[arg-type]
+    for bad_trap in (True, False, -0.01, 1.01, float("nan"), float("inf")):
+        with pytest.raises(ValueError):
+            grader.compute_monotonic_optuna_objective_bps(10.0, bad_trap)  # type: ignore[arg-type]
+
+
+def test_compounding_tuner_promotion_gate_fail_closed_matrix() -> None:
+    """Verify every fail-closed promotion gate: expectancy, coverage, CPCV PBO, and FIT mode."""
+    t1 = subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+    t2 = subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
+
+    def _make_manifest(
+        *,
+        mode: grader.GradingMode = "FIT_PREWALL",
+        total_alerts: int = 30,
+        mature_n: int = 30,
+        sessions: int = 22,
+        mean_net_bps: str | None = "120.0000",
+        trap_count: int = 0,
+    ) -> grader.PostAlertGraderManifest:
+        pending_cnt = max(0, total_alerts - mature_n)
+        early_cnt = max(0, mature_n - trap_count)
+        return grader.PostAlertGraderManifest(
+            mode=mode,
+            by_track={
+                t1: grader.TrackGradeSummary(
+                    track=t1,
+                    total_alerts=total_alerts,
+                    usable_denominator=mature_n,
+                    nyse_sessions_observed=sessions,
+                    classification_counts={
+                        "TRUE_EARLY_META_TREND": early_cnt,
+                        "POST_INCENTIVE_CHASE_TRAP": trap_count,
+                        "FALSE_ALARM_NOISE": 0,
+                        "PENDING_OUTCOME": pending_cnt,
+                    },
+                    mean_net_bps=mean_net_bps,
+                    mean_mfe_bps="150.0000" if mature_n > 0 else None,
+                    mean_mae_bps="-20.0000" if mature_n > 0 else None,
+                    mean_r_multiple="0.6000" if mature_n > 0 else None,
+                    promotion_gate_status="ELIGIBLE_FOR_AB_EVALUATION",
+                ),
+                t2: grader.TrackGradeSummary(
+                    track=t2,
+                    total_alerts=0,
+                    usable_denominator=0,
+                    nyse_sessions_observed=0,
+                    classification_counts={
+                        "TRUE_EARLY_META_TREND": 0,
+                        "POST_INCENTIVE_CHASE_TRAP": 0,
+                        "FALSE_ALARM_NOISE": 0,
+                        "PENDING_OUTCOME": 0,
+                    },
+                    mean_net_bps=None,
+                    mean_mfe_bps=None,
+                    mean_mae_bps=None,
+                    mean_r_multiple=None,
+                    promotion_gate_status="INSUFFICIENT_SAMPLE",
+                ),
+            },
+            records=[],
+        )
+
+    # 1. Negative expectancy refused even with 30n, 22 sessions, 100% coverage, PBO=0.15
+    neg = grader.build_compounding_tuner_payload(
+        _make_manifest(mean_net_bps="-198.9400", trap_count=15),
+        cpcv_pbo_by_track={t1: 0.15},
+    )
+    assert neg.by_track[t1].promotion_authorized is False
+    neg_obj = neg.by_track[t1].optuna_objective_bps
+    assert neg_obj is not None and neg_obj < -198.94
+    assert "NON_POSITIVE_MEAN_NET_BPS" in neg.by_track[t1].promotion_refusal_reasons
+    assert "NON_POSITIVE_OPTUNA_OBJECTIVE_BPS" in neg.by_track[t1].promotion_refusal_reasons
+
+    # 2. Small positive mean_net (+10 bps) with 50% chase traps -> negative objective -> refused
+    trapped = grader.build_compounding_tuner_payload(
+        _make_manifest(mean_net_bps="10.0000", trap_count=15),
+        cpcv_pbo_by_track={t1: 0.15},
+    )
+    assert trapped.by_track[t1].optuna_objective_bps == pytest.approx(-2.5, abs=1e-4)
+    assert trapped.by_track[t1].promotion_authorized is False
+    assert "NON_POSITIVE_OPTUNA_OBJECTIVE_BPS" in trapped.by_track[t1].promotion_refusal_reasons
+
+    # 3. Low coverage (30/55 = 54.5% < 60%) refused even with valid PBO & positive expectancy
+    low_cov = grader.build_compounding_tuner_payload(
+        _make_manifest(total_alerts=55, mature_n=30),
+        cpcv_pbo_by_track={t1: 0.15},
+    )
+    assert low_cov.by_track[t1].coverage_ratio == pytest.approx(30.0 / 55.0, abs=1e-5)
+    assert low_cov.by_track[t1].promotion_authorized is False
+    assert "LOW_MATURE_COVERAGE" in low_cov.by_track[t1].promotion_refusal_reasons
+
+    # 4. Exact 60% coverage (30/50) with PBO=0.0 passes
+    exact_cov = grader.build_compounding_tuner_payload(
+        _make_manifest(total_alerts=50, mature_n=30),
+        cpcv_pbo_by_track={t1: 0.0},
+    )
+    assert exact_cov.by_track[t1].promotion_authorized is True
+    assert exact_cov.by_track[t1].cpcv_pbo == 0.0
+
+    # 5. High / boundary / invalid CPCV PBO all fail closed
+    for bad_pbo in (None, 0.50, 0.72, -0.01, 1.05, True, False, float("nan"), float("inf")):
+        res = grader.build_compounding_tuner_payload(
+            _make_manifest(),
+            cpcv_pbo_by_track={t1: bad_pbo},  # type: ignore[dict-item]
+        )
+        assert res.by_track[t1].promotion_authorized is False, f"Should refuse pbo={bad_pbo!r}"
+        assert res.any_track_promotion_authorized is False
+
+    # 6. LIVE_RECORD_SHADOW mode refused even if all numeric metrics pass
+    shadow = grader.build_compounding_tuner_payload(
+        _make_manifest(mode="LIVE_RECORD_SHADOW"),
+        cpcv_pbo_by_track={t1: 0.10},
+    )
+    assert shadow.by_track[t1].promotion_authorized is False
+    assert "NON_FIT_MODE" in shadow.by_track[t1].promotion_refusal_reasons
+
+    # 7. Invalid threshold arguments raise ValueError
+    with pytest.raises(ValueError):
+        grader.build_compounding_tuner_payload(_make_manifest(), min_coverage_ratio=True)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        grader.build_compounding_tuner_payload(_make_manifest(), max_cpcv_pbo=0.0)
+
+
+def test_early_rth_time_of_day_track_routing_and_adv_handling() -> None:
+    """Early-RTH TOD normalization routes liquid >=$10 movers to Track 1 while preserving <$10."""
+    # EDT (UTC-4): 2026-09-25 09:35 EDT == 13:35Z; EST (UTC-5): 2026-12-16 09:35 EST == 14:35Z
+    ts_0935_edt = _utc_ns("2026-09-25T13:35:00Z")
+    ts_0935_est = _utc_ns("2026-12-16T14:35:00Z")
+    ts_093005_edt = _utc_ns("2026-09-25T13:30:05Z")
+    ts_premarket = _utc_ns("2026-09-25T12:30:00Z")  # 08:30 EDT
+    ts_weekend = _utc_ns("2026-09-26T14:00:00Z")  # Saturday
+
+    expected_5m_frac = 5.0 / 390.0
+    assert subsec.compute_rth_elapsed_fraction(ts_0935_edt) == pytest.approx(expected_5m_frac)
+    assert subsec.compute_rth_elapsed_fraction(ts_0935_est) == pytest.approx(expected_5m_frac)
+    # 5-second opening print clamped to 5-minute floor to prevent microsecond inflation
+    assert subsec.compute_rth_elapsed_fraction(ts_093005_edt) == pytest.approx(expected_5m_frac)
+    assert subsec.compute_rth_elapsed_fraction(ts_premarket) == 1.0
+    assert subsec.compute_rth_elapsed_fraction(ts_weekend) == 1.0
+    assert subsec.compute_rth_elapsed_fraction(ts_0935_edt, session="PREMARKET") == 1.0
+
+    # Liquid $140 tech stock at 09:35 ET with $2.5M intraday vol ($195M pace) -> Track 1
+    assert (
+        subsec.classify_symbol_track(
+            last_price=140.0,
+            dollar_vol=2_500_000.0,
+            spread_bps=4.0,
+            as_of_ns=ts_0935_edt,
+        )
+        == subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+    )
+    assert (
+        subsec.classify_symbol_track(
+            last_price=140.0,
+            dollar_vol=2_500_000.0,
+            spread_bps=4.0,
+            as_of_ns=ts_0935_est,
+        )
+        == subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+    )
+
+    # Without as_of_ns or adv_dollar_vol, raw $2.5M remains fail-closed Track 2
+    assert (
+        subsec.classify_symbol_track(last_price=140.0, dollar_vol=2_500_000.0, spread_bps=4.0)
+        == subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
+    )
+
+    # Thin $15 stock at 09:35 ET with $50k vol ($3.9M pace < $15M) stays Track 2
+    assert (
+        subsec.classify_symbol_track(
+            last_price=15.0,
+            dollar_vol=50_000.0,
+            spread_bps=8.0,
+            as_of_ns=ts_0935_edt,
+        )
+        == subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
+    )
+
+    # Sub-$10 small-cap ALWAYS stays Track 2 even with high early-RTH vol or high ADV
+    assert (
+        subsec.classify_symbol_track(
+            last_price=6.50,
+            dollar_vol=5_000_000.0,
+            spread_bps=4.0,
+            adv_dollar_vol=100_000_000.0,
+            as_of_ns=ts_0935_edt,
+        )
+        == subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
+    )
+
+    # Premarket uses adv_dollar_vol cleanly (and fails closed to Track 2 without it)
+    assert (
+        subsec.classify_symbol_track(
+            last_price=140.0,
+            dollar_vol=1_000_000.0,
+            spread_bps=6.0,
+            as_of_ns=ts_premarket,
+            session="PREMARKET",
+        )
+        == subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
+    )
+    assert (
+        subsec.classify_symbol_track(
+            last_price=140.0,
+            dollar_vol=1_000_000.0,
+            spread_bps=6.0,
+            adv_dollar_vol=50_000_000.0,
+            as_of_ns=ts_premarket,
+            session="PREMARKET",
+        )
+        == subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+    )
+
+    # Known low-ADV ($3M) stock with $400k 5m burst stays Track 2 (ADV anchors structural tier)
+    assert (
+        subsec.classify_symbol_track(
+            last_price=12.0,
+            dollar_vol=400_000.0,
+            spread_bps=8.0,
+            adv_dollar_vol=3_000_000.0,
+            as_of_ns=ts_0935_edt,
+        )
+        == subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
+    )
+
+    # End-to-end evaluate_subsecond_ignition at 09:35 EDT routes $140 / $2.5M to Track 1
+    t_early, q_early = _make_buy_burst(
+        ts_0935_edt - 4 * _NS, base_price=140.0, n_trades=8, size=600.0, spread=0.04
+    )
+    snap_early = subsec.evaluate_subsecond_ignition(
+        symbol="NVDA",
+        trades=t_early,
+        quotes=q_early,
+        as_of_ns=ts_0935_edt,
+        baseline_5s_volume=800.0,
+        session_dollar_vol=2_500_000.0,
+        daily_change_pct=2.1,
+        vwap_z=0.6,
+    )
+    assert snap_early.track == subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+    assert snap_early.rth_elapsed_fraction == pytest.approx(expected_5m_frac, abs=1e-5)
+    assert snap_early.ignition_fired is True
+    assert snap_early.order_eligible is False
+
+    # Fail-closed on bool / NaN / negative spread / bad fraction
+    assert (
+        subsec.classify_symbol_track(last_price=True, dollar_vol=50_000_000.0, spread_bps=4.0)
+        == subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
+    )
+    assert (
+        subsec.classify_symbol_track(last_price=140.0, dollar_vol=50_000_000.0, spread_bps=-1.0)
+        == subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
+    )
+    assert (
+        subsec.classify_symbol_track(
+            last_price=140.0,
+            dollar_vol=50_000_000.0,
+            spread_bps=4.0,
+            adv_dollar_vol=float("nan"),
+        )
+        == subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
+    )
+    assert (
+        subsec.classify_symbol_track(
+            last_price=140.0,
+            dollar_vol=2_500_000.0,
+            spread_bps=4.0,
+            rth_elapsed_fraction=0.0,
+        )
+        == subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
+    )
+
+
+def test_skchange_explicit_backend_status_no_silent_import_swallow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Explicit skchange status distinguishes skipped, ran, and unavailable ImportError."""
+    import builtins
+
+    t0 = _utc_ns("2026-09-25T14:00:00Z")
+
+    # 1. Insufficient trades (< 10) reports SKIPPED_INSUFFICIENT_TRADES explicitly
+    t_short, q_short = _make_buy_burst(t0, base_price=140.0, n_trades=8, size=600.0, spread=0.04)
+    snap_short = subsec.evaluate_subsecond_ignition(
+        symbol="NVDA",
+        trades=t_short,
+        quotes=q_short,
+        as_of_ns=t0 + 4 * _NS,
+        baseline_5s_volume=800.0,
+        session_dollar_vol=450_000_000.0,
+    )
+    assert snap_short.skchange_regime_break is False
+    assert snap_short.skchange_backend_status == "SKIPPED_INSUFFICIENT_TRADES"
+    assert snap_short.skchange_backend_detail == "valid_trades=8<min_required=10"
+
+    # 2. Simulate missing skchange ImportError -> explicit UNAVAILABLE_IMPORT_ERROR (never silent!)
+    quotes: list[dict[str, object]] = []
+    trades: list[dict[str, object]] = []
+    for i in range(60):
+        q_ts = t0 + i * 500_000_000
+        t_ts = q_ts + 100_000_000
+        bid = 100.00 + (0.0 if i < 30 else (i - 30) * 0.02)
+        ask = bid + 0.04
+        quotes.append(
+            {
+                "ts_ns": q_ts,
+                "bid": bid,
+                "ask": ask,
+                "bid_size": 500.0 if i < 30 else 1500.0,
+                "ask_size": 1200.0 if i < 30 else 300.0,
+            }
+        )
+        trades.append(
+            {
+                "ts_ns": t_ts,
+                "price": bid if i < 30 else ask,
+                "size": 120.0 if i < 30 else 1800.0,
+            }
+        )
+
+    real_import = builtins.__import__
+
+    def _block_skchange(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "skchange" or name.startswith("skchange."):
+            raise ImportError("No module named 'skchange'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _block_skchange)
+    snap_missing = subsec.evaluate_subsecond_ignition(
+        symbol="NVDA",
+        trades=pl.DataFrame(trades),
+        quotes=pl.DataFrame(quotes),
+        as_of_ns=t0 + 60 * 500_000_000,
+        baseline_5s_volume=800.0,
+        session_dollar_vol=500_000_000.0,
+        daily_change_pct=2.5,
+        vwap_z=0.7,
+    )
+    assert snap_missing.river_adwin_changepoint is True
+    assert snap_missing.skchange_regime_break is False
+    assert snap_missing.skchange_backend_status == "UNAVAILABLE_IMPORT_ERROR"
+    assert snap_missing.skchange_backend_detail is not None
+    assert "ImportError" in snap_missing.skchange_backend_detail
+    assert "skchange" in snap_missing.skchange_backend_detail
+
+    # 3. Invalid bool hyperparameters fail closed with ValueError
+    classified_short = subsec.classify_lee_ready_strict_pit(t_short, q_short)
+    with pytest.raises(ValueError):
+        subsec.detect_subsecond_changepoints_with_status(
+            classified_short,
+            adwin_delta=True,  # type: ignore[arg-type]
+        )
+    with pytest.raises(ValueError):
+        subsec.detect_subsecond_changepoints_with_status(
+            classified_short,
+            skchange_min_segment_length=True,  # type: ignore[arg-type]
+        )
