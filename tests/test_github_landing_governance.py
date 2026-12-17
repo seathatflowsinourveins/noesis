@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T14:00:39Z",
+        "measured_at": "2026-12-17T14:11:31Z",
         "base_pair_count": 10751,
         "base_pairs_sha256": "8f5976fd3bc343dad9f47ad934434b945d782783b2e392b6f041cdba4cbb0c3b",
         "unchanged_pair_count": 10751,
@@ -4945,6 +4945,292 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item1220_workstation_parallel_runtime.py::test_wsl_bootstrap_and_si"
                 "tecustomize_align_to_12_threads_multi_mode"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_api_base_error"
+                "s_redact_embedded_credentials_and_query_tokens"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[anthropic/claude-haiku-4-5-Legacy model]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[anthropic/claude-opus-4-6-Legacy model]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[anthropic/claude-opus-5-5-allowlist]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[anthropic/claude-sonnet-4-5-Legacy model]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[auto/best-reasoning-auto/\\\\*]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[combo/best-reasoning-combo/\\\\*]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[gemini/gemini-2.5-pro-Legacy model]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[gemini/gemini-3.5-flash-lite-Legacy model]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[gemini/gemini-3.8-flash-Legacy model]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[gemini/gemini-4-neon-allowlist]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[openai/auto/best-reasoning-auto/\\\\*]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[openai/combo/fast-combo/\\\\*]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[openai/gpt-5-mini-Legacy model]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[openai/gpt-6.2-Legacy model]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[openai/o3-mini-Legacy model]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_combo_auto_leg"
+                "acy_and_unlisted_models_fail_closed[openai/unknown-model-allowlist]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_credits_only_e"
+                "mergency_fallback_oauth_and_injected_lm_guards"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_least_privileg"
+                "e_api_key_precedence_and_fail_closed_missing_key"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_legacy_backwar"
+                "ds_compatibility_preserves_api_base_and_iterable_models"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[   ]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[ftp://127.0.0.1:20128/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://0.0.0.0:20128/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://10.0.0.1:20128/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1:0/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1:020128/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1:20128/auto/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1:20128/combo/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1:20128/v1#frag]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1:20128/v1/../admin"
+                "]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1:20128/v1?x=1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1:4001/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1:65536/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1:7496/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1:8796/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.1:8798/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.0.0.2:20128/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://127.1:20128/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://192.168.1.50:20128/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://2130706433:20128/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://[0:0:0:0:0:0:0:1]:20128/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://localhost:20128/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http://user:pass@127.0.0.1:20128/v"
+                "1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[http\\u017f://127.0.0.1:20128/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[https://api.openai.com/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_non_loopback_l"
+                "ive_port_and_smuggled_api_bases_fail_closed[https://example.com:20128/v1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[-1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[0]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[1000000000]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[1024]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[2048]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[4095]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[4096.0]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[4096]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[512]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[65537]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[False]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[None]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_output_token_f"
+                "loor_4096_fails_closed[True]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_promptfoo_neon"
+                "_config_5120_thinking_headroom_invariant"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_python_dash_o_"
+                "fail_closed_parity"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_reflection_and"
+                "_operator_three_family_omniroute_direct_mocked_live"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_risk_sha256_ze"
+                "ro_litellm_and_zero_asserts_in_catalyst_research"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_three_family_p"
+                "aid_key_catalog_config_and_lm15_builders"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_zero_percent_c"
+                "laude_fable_hard_blocked_everywhere[ANTHROPIC/CLAUDE-FABLE-5-1]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_zero_percent_c"
+                "laude_fable_hard_blocked_everywhere[anthropic/claude-fable-5-2]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_zero_percent_c"
+                "laude_fable_hard_blocked_everywhere[claude-fable-5-2]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_zero_percent_c"
+                "laude_fable_hard_blocked_everywhere[gemini/fable-preview]"
+            ),
+            (
+                "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py::test_zero_percent_c"
+                "laude_fable_hard_blocked_everywhere[openai/claude-fable-5-2]"
             ),
             (
                 "tests/test_w44_ast_diff_context.py::test_ast_diff_context_and_meter_contain_ze"
@@ -5037,16 +5323,17 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
             "tests/test_item1220_workstation_parallel_runtime.py "
+            "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py "
             "tests/test_w44_ast_diff_context.py tests/test_wave3_subsecond_and_post_alert_grade"
             "r.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "b1bdf5f162b328f80054c4fce48dcdd0b5ec87d42c552293cc0f48c6dacaba40",
-        "delta_pairs_sha256": "7fdb807e28ef27e85aa36861fa0aad626e307b15c717e09a06416e1f9675b477",
+        "junit_xml_sha256": "c8433da69719cf6e6d70461b82b56453f878e10f9a8d43d4897d982ce267e422",
+        "delta_pairs_sha256": "6737c0261b1971ee4628f186e0f467000500499624c25ea33f6dd7dc29731ab5",
     },
-    "pair_count": 10783,
-    "pairs_sha256": "431fa3715bdc3cd4429364240b45c7b0c827c05f04deb3da7070a01d959fd6da",
-    "provenance_sha256": "f701d712748c3be1b88ea1e8ad2f6af8a536367a0f5f2a2ea1fc23259d4988cb",
+    "pair_count": 10854,
+    "pairs_sha256": "6182eeaa04b20763144967c629da31b53b912e6228d77678909a4bbc066396f2",
+    "provenance_sha256": "74c02bbe4f763d08b82f8ae6b7dba905d2acf99a44bf5dc9f9016bf2bdfdb9c3",
 }
 
 
