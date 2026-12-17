@@ -1,0 +1,1296 @@
+{
+  "schema": "tier0.lane-upstream-contract.v1",
+  "spec_version": "2026-12-16.w27",
+  "baseline_refs": {
+    "noesis_main_sha": "25fc43d5",
+    "mac_sota_ecosystem_pr90_sha": "fb08b429",
+    "agy_sota_convergence_pr103_sha": "37d31686",
+    "dot_github_head_sha": "07bd0d0"
+  },
+  "immutable_risk_kernel": {
+    "path": "src/tier0_sota/risk.py",
+    "sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+    "rule": "Immutable pure Decimal Rule-612 risk kernel (stop <= 2.00%, latched -1.50% breaker, >= 10% exit reserve); any mutation or PR touch is refused fail-closed."
+  },
+  "global_clean_merge_gate_rules": {
+    "opposite_family_adversarial_review_required": true,
+    "allowed_review_families": [
+      "google",
+      "openai",
+      "anthropic"
+    ],
+    "primary_dual_workhorses": [
+      {
+        "runtime": "antigravity",
+        "family": "google",
+        "model": "gemini-4-neon",
+        "effort": "xhigh",
+        "cli_version": "1.5.30"
+      },
+      {
+        "runtime": "codex",
+        "family": "openai",
+        "model": "gpt-6.3-astra",
+        "effort": "xhigh",
+        "service_tier": "default",
+        "fast_mode": false,
+        "cli_version": "0.177.3"
+      }
+    ],
+    "targeted_selective_claude": {
+      "runtime": "claude-code",
+      "family": "anthropic",
+      "model": "claude-opus-5-5",
+      "weekly_cap_model": "claude-fable-5-2",
+      "weekly_cap_pct": 50,
+      "fast_mode": false,
+      "noesis_pinned_version": "2.1.347",
+      "peer_wave26_live_version": "2.1.348",
+      "native_workflows": [
+        "/code-review",
+        "/eval-builder"
+      ],
+      "headless_isolation_flag": "--bare",
+      "active_accounts_default": 2,
+      "orca_pool_accounts": 8
+    },
+    "max_p0_findings": 0,
+    "max_p1_findings": 0,
+    "forbid_admin_bypass": true,
+    "forbid_no_verify": true,
+    "require_squash_delete_branch": true,
+    "forbid_legacy_models": true,
+    "forbid_banned_wrappers": true,
+    "require_immutable_risk_sha256": true,
+    "required_github_checks": [
+      "Quality, AST, Formal Risk & Manifest Gate",
+      "Lockfile No-Downgrade & Compose Config Proof",
+      "Secret Scan (gitleaks)",
+      "Filesystem Vulnerability Scan (Trivy)",
+      "Workflow Security Audit (zizmor)"
+    ],
+    "dot_github_org_seal_lock": {
+      "org_repo": "native-agent-stack/.github",
+      "current_head_sha": "07bd0d0",
+      "write_locked": true,
+      "seal_holder": "MASTER Home",
+      "seal_reference": "msg_b5659d23366f",
+      "policy": "Zero direct commits or pushes to native-agent-stack/.github while MASTER Home holds org seal; emit offline single-batch readiness brief only."
+    }
+  },
+  "prohibited_patterns": {
+    "banned_wrapper_tokens": [
+      "OMC",
+      "OMX",
+      "OMO",
+      "oh-my-claudecode",
+      "oh-my-codex",
+      "oh-my-opencode",
+      "OpenClaw",
+      "BMAD-METHOD",
+      "bmad-method"
+    ],
+    "banned_package_names": [
+      "abides",
+      "alphalens-reloaded",
+      "backtrader",
+      "backtesting",
+      "bandit",
+      "black",
+      "cdp-tradingview-mcp",
+      "clearml",
+      "dash",
+      "deepeval",
+      "flake8",
+      "flake8-bugbear",
+      "freqtrade",
+      "gradio",
+      "isort",
+      "mkdocs",
+      "mkdocs-material",
+      "mlfinlab",
+      "mypy",
+      "neptune",
+      "nicegui",
+      "osv-scanner",
+      "pandas-datareader",
+      "pandas_datareader",
+      "pre-commit",
+      "prefect",
+      "py-vollib",
+      "pybroker",
+      "pyportfolioopt",
+      "pyright",
+      "quantstats",
+      "riskfolio-lib",
+      "streamlit",
+      "ta-lib",
+      "talib",
+      "tcapy",
+      "tradingview-scraper",
+      "tradingview-screener",
+      "tradingview-ta",
+      "tradingview_screener",
+      "tradingview_ta",
+      "tvdatafeed",
+      "vectorbt",
+      "vollib",
+      "wandb",
+      "yfinance",
+      "zipline",
+      "zipline-reloaded"
+    ],
+    "legacy_model_prefixes": [
+      "gemini-1.0",
+      "gemini-1.5",
+      "gemini-2.",
+      "gemini-3",
+      "gpt-3.5",
+      "gpt-4",
+      "gpt4o",
+      "gpt-5",
+      "claude-3",
+      "claude-4",
+      "opus-4",
+      "sonnet-4",
+      "haiku-4",
+      "o1",
+      "o1-",
+      "o3",
+      "o3-",
+      "o4-"
+    ],
+    "legacy_model_regexes": [
+      "gpt-6\\.[0-2](?![0-9])",
+      "claude-(?:opus|sonnet|haiku)-[34](?![0-9])"
+    ]
+  },
+  "parity_sources": {
+    "upstream_map_toml": "upstream-map.toml",
+    "pyproject_toml": "pyproject.toml",
+    "uv_lock": "uv.lock",
+    "mise_lock": "mise.lock",
+    "openbb_odp_lock": "ops/openbb-odp/uv.lock",
+    "promptfoo_workflow": ".github/workflows/t4-promptfoo.yml",
+    "harness_manifest": "LLM_HARNESS_MANIFEST.json",
+    "terminal_manifest": "src/tier0_sota/terminal/manifest.py",
+    "architecture_manifest": "docs/ARCHITECTURE_LAYER_MANIFEST.md"
+  },
+  "critical_path_prefixes": [
+    "src/tier0_sota/",
+    "evals/",
+    "pine/",
+    "policy/",
+    ".github/",
+    ".github/workflows/",
+    "scripts/",
+    "ops/",
+    "docker/"
+  ],
+  "lanes": {
+    "harness_agentic_loop": {
+      "title": "Harness, Multi-Runtime CLI, Native Review & Supply-Chain Security",
+      "kind": "harness",
+      "upstream_map_layers": [
+        "L0",
+        "L7",
+        "L9"
+      ],
+      "cross_repo_alignments": {
+        "noesis": [
+          "LLM_HARNESS_MANIFEST.json",
+          "REVIEW.md",
+          "upstream-map.toml#L0,L7,L9",
+          "mise.lock",
+          "pyproject.toml#[dev]"
+        ],
+        "mac_sota_ecosystem": [
+          "UPSTREAM_MAP.toml#M0,M2,M5,M6",
+          "REVIEW.md",
+          "wt-mac-w26-sota-cli@fb08b429"
+        ],
+        "agy_sota_convergence": [
+          "manifest/compounding_manifest.v2.json#L0,L2,L7",
+          "REVIEW.md",
+          "wt-agy-w26-adrs@37d31686"
+        ],
+        "dot_github": [
+          "ECOSYSTEM_ORG_MANIFEST.json",
+          "REVIEW.md",
+          ".pre-commit-config.yaml",
+          "UPSTREAM.md"
+        ]
+      },
+      "path_globs": [
+        ".agents/**",
+        ".claude/**",
+        ".codex/**",
+        ".gemini/**",
+        ".gitleaks.toml",
+        ".mcp.json",
+        ".omp/**",
+        ".opencode/**",
+        ".pi/**",
+        ".pre-commit-config.yaml",
+        ".python-version",
+        "AGENTS.md",
+        "ARCHITECTURE_MANIFEST.json",
+        "CLAUDE.md",
+        "LLM_HARNESS_MANIFEST.json",
+        "REVIEW.md",
+        "SOTA_STARRED_AND_BEYOND_MANIFEST.json",
+        "UPSTREAM_SKILLS_LOCK.json",
+        "docs/AGENT_HARNESS_RUNBOOK.md",
+        "docs/ARCHITECTURE_LAYER_MANIFEST.md",
+        "docs/CLEAN_ECOSYSTEM_MANIFEST.md",
+        "docs/GRAND_RESET_DISK_Z_WSL_RUNBOOK.md",
+        "docs/POST_RESTART_RESUME_PLAYBOOK.md",
+        "fnox.toml",
+        "justfile",
+        "mise.lock",
+        "mise.toml",
+        "opencode.json",
+        "ops/profile.d/99-tier0-sota-runtime.sh",
+        "orca.yaml",
+        "pyproject.toml",
+        "rules/**",
+        "scripts/bootstrap_env.*",
+        "scripts/build_sota_tracking_manifest.py",
+        "scripts/check.ps1",
+        "scripts/check.sh",
+        "scripts/check_workstation_parallel_contract.py",
+        "scripts/launch_clean_lanes.ps1",
+        "scripts/nautilus_mcp_server.py",
+        "scripts/orca_account_failover.py",
+        "scripts/preflight_resume.*",
+        "scripts/run_parallel_pytest_item1220.sh",
+        "scripts/setup_clean_ecosystem.ps1",
+        "scripts/sota_upstream_convergence_gate.py",
+        "scripts/sync_manifest.py",
+        "sgconfig.yml",
+        "upstream-map.toml",
+        "uv.lock"
+      ],
+      "upstream_repos": [
+        {
+          "name": "claude-code",
+          "package": "claude-code",
+          "pinned_version": "2.1.347",
+          "peer_wave26_version": "2.1.348",
+          "upstream_repo_url": "https://github.com/anthropics/claude-code",
+          "upstream_map_layer": "L9",
+          "parity_source": "harness_manifest",
+          "manifest_runtime_key": "claude_code",
+          "manifest_field": "framework",
+          "native_workflow": "/code-review, /eval-builder, --bare headless API-key isolation, <=50% claude-fable-5-2 weekly cap, 2 active OAuth accounts default"
+        },
+        {
+          "name": "codex-cli",
+          "package": "codex",
+          "pinned_version": "0.177.3",
+          "upstream_repo_url": "https://github.com/openai/codex",
+          "upstream_map_layer": "L9",
+          "parity_source": "harness_manifest",
+          "manifest_runtime_key": "codex",
+          "manifest_field": "framework",
+          "native_workflow": "gpt-6.3-astra xhigh Standard service, codex review / codex exec / codex doctor, multi_agent_v2, goals, memories"
+        },
+        {
+          "name": "antigravity",
+          "package": "agy",
+          "pinned_version": "1.5.30",
+          "upstream_repo_url": "https://antigravity.google/docs/swarm.md",
+          "upstream_map_layer": "L9",
+          "parity_source": "harness_manifest",
+          "manifest_runtime_key": "antigravity",
+          "manifest_field": "cli_version",
+          "native_workflow": "/swarm parallel workers + opposite-family verifier, gemini-4-neon / gemini-4-hydrogen"
+        },
+        {
+          "name": "gemini-cli",
+          "package": "gemini-cli",
+          "pinned_version": "0.72.0",
+          "upstream_repo_url": "https://github.com/google-gemini/gemini-cli",
+          "upstream_map_layer": "L9",
+          "parity_source": "harness_manifest",
+          "manifest_runtime_key": "gemini_cli",
+          "manifest_field": "version",
+          "native_workflow": "Native OAuth CLI + gemini-embedding-2 PR and research automation"
+        },
+        {
+          "name": "orca",
+          "package": "orca",
+          "pinned_version": "1.4.308",
+          "upstream_repo_url": "https://github.com/stablyai/orca",
+          "upstream_map_layer": "L9",
+          "parity_source": "harness_manifest",
+          "manifest_runtime_key": "orca",
+          "manifest_field": "version",
+          "native_workflow": "Worktree orchestration serve profile + multi-account pool coordination"
+        },
+        {
+          "name": "uv",
+          "package": "uv",
+          "pinned_version": "0.13.11",
+          "peer_wave26_version": "0.13.12",
+          "upstream_repo_url": "https://github.com/astral-sh/uv",
+          "upstream_map_layer": "L0",
+          "parity_source": "mise_lock",
+          "native_workflow": "uv sync --locked + uv run --no-sync (7-day exclude-newer supply-chain policy)"
+        },
+        {
+          "name": "ruff",
+          "package": "ruff",
+          "pinned_version": "0.17.6",
+          "upstream_repo_url": "https://github.com/astral-sh/ruff",
+          "upstream_map_layer": "L7",
+          "parity_source": "uv_lock",
+          "native_workflow": "ruff format --check + ruff check ."
+        },
+        {
+          "name": "ty",
+          "package": "ty",
+          "pinned_version": "1.2.0",
+          "upstream_repo_url": "https://github.com/astral-sh/ty",
+          "upstream_map_layer": "L7",
+          "parity_source": "uv_lock",
+          "native_workflow": "ty check --python <shared-venv> (sole typechecker)"
+        },
+        {
+          "name": "prek",
+          "package": "prek",
+          "pinned_version": "0.6.0",
+          "peer_wave26_version": "0.6.1",
+          "upstream_repo_url": "https://github.com/j178/prek",
+          "upstream_map_layer": "L7",
+          "parity_source": "mise_lock",
+          "native_workflow": "prek run (native Rust hook runner, zero --no-verify bypass)"
+        },
+        {
+          "name": "ast-grep",
+          "package": "ast-grep-cli",
+          "pinned_version": "0.51.3",
+          "upstream_repo_url": "https://github.com/ast-grep/ast-grep",
+          "upstream_map_layer": "L7",
+          "parity_source": "uv_lock",
+          "native_workflow": "ast-grep scan --config sgconfig.yml (zero_self_invention rules)"
+        },
+        {
+          "name": "gitleaks",
+          "package": "gitleaks",
+          "pinned_version": "8.30.1",
+          "upstream_repo_url": "https://github.com/gitleaks/gitleaks",
+          "upstream_map_layer": "L7",
+          "parity_source": "mise_lock",
+          "native_workflow": "gitleaks detect --config .gitleaks.toml (fail-closed privacy & secret hygiene)"
+        },
+        {
+          "name": "zizmor",
+          "package": "zizmor",
+          "pinned_version": "1.33.1",
+          "upstream_repo_url": "https://github.com/zizmorcore/zizmor",
+          "upstream_map_layer": "L7",
+          "parity_source": "mise_lock",
+          "native_workflow": "zizmor .github/workflows (40-char Action SHA audit)"
+        },
+        {
+          "name": "trivy",
+          "package": "trivy",
+          "pinned_version": "0.77.0",
+          "upstream_repo_url": "https://github.com/aquasecurity/trivy",
+          "upstream_map_layer": "L7",
+          "parity_source": "mise_lock",
+          "native_workflow": "trivy fs vulnerability scan (sole FS scanner)"
+        },
+        {
+          "name": "deptry",
+          "package": "deptry",
+          "pinned_version": "0.25.1",
+          "upstream_repo_url": "https://github.com/osprey-oss/deptry",
+          "upstream_map_layer": "L7",
+          "parity_source": "uv_lock",
+          "native_workflow": "deptry . dependency boundary check"
+        },
+        {
+          "name": "pytest",
+          "package": "pytest",
+          "pinned_version": "9.2.0",
+          "upstream_repo_url": "https://github.com/pytest-dev/pytest",
+          "upstream_map_layer": "L7",
+          "parity_source": "uv_lock",
+          "native_workflow": "pytest + pytest-split==0.11.0 least_duration sharding"
+        },
+        {
+          "name": "codebase-memory-mcp",
+          "package": "codebase-memory-mcp",
+          "pinned_version": "0.12.1",
+          "upstream_repo_url": "https://github.com/DeusData/codebase-memory-mcp",
+          "upstream_map_layer": "L9",
+          "parity_source": "architecture_manifest",
+          "native_workflow": "Shared 6/6 stdio MCP AST/call-graph index"
+        },
+        {
+          "name": "xerj",
+          "package": "xerj",
+          "pinned_version": "1.0.0-rc.105",
+          "upstream_repo_url": "https://github.com/xerj-org/xerj",
+          "upstream_map_layer": "L9",
+          "parity_source": "sota_manifest",
+          "native_workflow": "Shared 6/6 stdio MCP semantic RAG index"
+        }
+      ],
+      "required_native_review_rubric": [
+        "Verify REVIEW.md invariants across all 8 supported runtimes with 0 custom hook blocks.",
+        "Confirm 6/6 stdio MCP parity (codebase-memory, edgartools, nautilus-engine, xerj) and 16/16 disabled write tools.",
+        "Verify canonical SOTA models only (gemini-4-neon, gpt-6.3-astra, claude-opus-5-5; <=50% claude-fable-5-2 cap).",
+        "Reject legacy models, banned third-party wrappers, 7-day cooldown bypasses, and unpinned GitHub Actions."
+      ],
+      "required_ci_gates": [
+        "Quality, AST, Formal Risk & Manifest Gate",
+        "Lockfile No-Downgrade & Compose Config Proof",
+        "Secret Scan (gitleaks)",
+        "Filesystem Vulnerability Scan (Trivy)",
+        "Workflow Security Audit (zizmor)"
+      ],
+      "clean_merge_gate_rules": {
+        "require_opposite_family_review": true,
+        "max_p0_findings": 0,
+        "max_p1_findings": 0,
+        "require_sync_manifest_check": true,
+        "forbid_admin_bypass": true,
+        "forbid_no_verify": true,
+        "require_immutable_risk_sha256": true
+      },
+      "allowed_banked_api_pool_workloads": [
+        "cross_family_eval",
+        "corpus_audit"
+      ]
+    },
+    "eval_and_durable_agent": {
+      "title": "Off-Hot-Path Agent Evals, Durable Workflows, Telemetry & Budget Metering",
+      "kind": "eval",
+      "upstream_map_layers": [
+        "L6",
+        "L7",
+        "L8"
+      ],
+      "cross_repo_alignments": {
+        "noesis": [
+          "pyproject.toml#[evals,observability,off-hot-path-llm]",
+          "uv.lock",
+          ".github/workflows/t4-promptfoo.yml",
+          "evals/"
+        ],
+        "mac_sota_ecosystem": [
+          "UPSTREAM_MAP.toml#M3,M4",
+          "tests/test_wave26_native_cli_sota_convergence.py"
+        ],
+        "agy_sota_convergence": [
+          "manifest/compounding_manifest.v2.json#L6,L9,L10",
+          "docs/adrs/ADR-0008-L6-durable-cloud-workflows-and-frameworks.md",
+          "docs/adrs/ADR-0010",
+          "docs/adrs/ADR-0011"
+        ],
+        "dot_github": [
+          "ECOSYSTEM_ORG_MANIFEST.json",
+          "UPSTREAM.md"
+        ]
+      },
+      "path_globs": [
+        ".github/workflows/t4-promptfoo.yml",
+        "docs/API_BANK_RUNBOOK.md",
+        "docs/COMPOUNDING_SELF_REFLECTION_LOOP.md",
+        "evals/REVIEW.md",
+        "evals/__init__.py",
+        "evals/advisory_contract.py",
+        "evals/banked_api_failover.py",
+        "evals/banked_api_pool_ledger.py",
+        "evals/banked_api_sota/**",
+        "evals/catalyst_research_eval.py",
+        "evals/decimal_meter.py",
+        "evals/dspy_self_reflect.py",
+        "evals/edgar_catalyst_workflow.py",
+        "evals/entry_hold.qnt",
+        "evals/formal_risk_z3.py",
+        "evals/genai_meter_receipt.py",
+        "evals/jev_decision_engine.py",
+        "evals/live_promotion.qnt",
+        "evals/mutants/**",
+        "evals/pit_seal.py",
+        "evals/pr_review_eval/**",
+        "evals/pr_review_eval_v2/**",
+        "evals/prompt_cache_bank.py",
+        "evals/prompt_registry.py",
+        "evals/promptfoo_live/**",
+        "evals/sota_frameworks_power_router.py",
+        "evals/symbolic_risk_crosshair.py",
+        "evals/t4_promptfoo/**",
+        "evals/tier0_inspect_eval.py",
+        "evals/tiers_review_policy.py",
+        "scripts/run_compounding_reflection.py",
+        "scripts/run_promptfoo_live.py",
+        "src/tier0_sota/catalyst_research.py"
+      ],
+      "upstream_repos": [
+        {
+          "name": "pydantic-ai-slim",
+          "package": "pydantic-ai-slim",
+          "pinned_version": "2.79.0",
+          "upstream_repo_url": "https://github.com/pydantic/pydantic-ai",
+          "upstream_map_layer": "L8",
+          "parity_source": "uv_lock",
+          "native_workflow": "Typed PydanticAI v2 agents paired with DBOSDurability + offline TestModel"
+        },
+        {
+          "name": "dbos",
+          "package": "dbos",
+          "pinned_version": "3.7.0",
+          "upstream_repo_url": "https://pypi.org/project/dbos/3.7.0/",
+          "upstream_map_layer": "L6",
+          "parity_source": "uv_lock",
+          "native_workflow": "Sole accepted Postgres/SQLite durable workflow engine (zero Temporal/Restate overlap)"
+        },
+        {
+          "name": "inspect-ai",
+          "package": "inspect-ai",
+          "pinned_version": "0.3.292",
+          "upstream_repo_url": "https://github.com/UKGovernmentBEIS/inspect_ai",
+          "upstream_map_layer": "L8",
+          "parity_source": "uv_lock",
+          "native_workflow": "Trusted/offline dataset sandboxed evals (MockLLM CI gate)",
+          "cooldown_hold": {
+            "target_version": "0.3.297",
+            "clears_at_utc": "2026-12-16T21:02:00Z",
+            "advisory": "GHSA-842h-2m37-r4xw (<0.3.297)",
+            "restriction": "Restrict 0.3.292 to trusted/offline datasets in isolated containers until promotion after 7-day cooldown."
+          }
+        },
+        {
+          "name": "promptfoo",
+          "package": "promptfoo",
+          "pinned_version": "0.127.0",
+          "upstream_repo_url": "https://github.com/promptfoo/promptfoo",
+          "upstream_map_layer": "L8",
+          "parity_source": "workflow_promptfoo",
+          "native_workflow": "Hermetic --offline CI suite + promptfoo_regression banked pool eval with PROMPTFOO_DISABLE_TELEMETRY=1"
+        },
+        {
+          "name": "dspy",
+          "package": "dspy",
+          "pinned_version": "3.5.0",
+          "upstream_repo_url": "https://github.com/stanfordnlp/dspy",
+          "upstream_map_layer": "L8",
+          "parity_source": "uv_lock",
+          "native_workflow": "Off-hot-path reflection (dspy.GEPA with disk cache disabled)"
+        },
+        {
+          "name": "gepa",
+          "package": "gepa",
+          "pinned_version": "0.1.4",
+          "upstream_repo_url": "https://github.com/gepa-ai/gepa",
+          "upstream_map_layer": "L8",
+          "parity_source": "uv_lock",
+          "native_workflow": "Pareto reflective prompt evolution off execution hot paths"
+        },
+        {
+          "name": "opentelemetry-sdk",
+          "package": "opentelemetry-sdk",
+          "pinned_version": "1.46.1",
+          "upstream_repo_url": "https://github.com/open-telemetry/opentelemetry-python",
+          "upstream_map_layer": "L6",
+          "parity_source": "uv_lock",
+          "native_workflow": "OTLP HTTP trace/metric spans strictly on 127.0.0.1:4318"
+        },
+        {
+          "name": "opentelemetry-semantic-conventions",
+          "package": "opentelemetry-semantic-conventions",
+          "pinned_version": "0.67b1",
+          "upstream_repo_url": "https://github.com/open-telemetry/semantic-conventions-genai",
+          "upstream_map_layer": "L6",
+          "parity_source": "uv_lock",
+          "native_workflow": "semantic-conventions-genai@v0.1.0 gen_ai.* span & provider telemetry (gen_ai.provider.name)"
+        },
+        {
+          "name": "mlflow",
+          "package": "mlflow",
+          "pinned_version": "3.18.0",
+          "upstream_repo_url": "https://github.com/mlflow/mlflow",
+          "upstream_map_layer": "L6",
+          "parity_source": "uv_lock",
+          "native_workflow": "Tracked off-hot-path eval & prewall artifact lineage on loopback :15000",
+          "cooldown_hold": {
+            "target_version": "3.18.1",
+            "clears_at_utc": "2026-12-16T06:02:00Z",
+            "advisory": "CVE-2026-134164, CVE-2026-127056, OTel 1.46.0 pyfunc fix",
+            "restriction": "Track as dedicated lockfile promotion PR once 7-day cooldown clears."
+          }
+        },
+        {
+          "name": "z3-solver",
+          "package": "z3-solver",
+          "pinned_version": "5.5.0.0",
+          "upstream_repo_url": "https://github.com/Z3Prover/z3",
+          "upstream_map_layer": "L7",
+          "parity_source": "uv_lock",
+          "native_workflow": "UNSAT formal SMT invariant verification over immutable Rule-612 risk.py"
+        }
+      ],
+      "required_native_review_rubric": [
+        "Verify off-hot-path isolation: evals/ never leak into src/tier0_sota/live/ order execution hot paths.",
+        "Confirm banked_api_pool_ledger pre-reserve + exact Decimal meter accounting and zero parent env inheritance.",
+        "Verify inspect-ai 0.3.292 GHSA-842h-2m37-r4xw trusted/offline-only containment and mlflow 3.18.1 cooldown tracking.",
+        "Confirm CI eval workflows execute --offline with 0 paid calls and semantic-conventions-genai@v0.1.0 compliance."
+      ],
+      "required_ci_gates": [
+        "Quality, AST, Formal Risk & Manifest Gate",
+        "Lockfile No-Downgrade & Compose Config Proof",
+        "Secret Scan (gitleaks)",
+        "Filesystem Vulnerability Scan (Trivy)",
+        "Workflow Security Audit (zizmor)"
+      ],
+      "clean_merge_gate_rules": {
+        "require_opposite_family_review": true,
+        "max_p0_findings": 0,
+        "max_p1_findings": 0,
+        "forbid_live_paid_calls_in_ci": true,
+        "forbid_admin_bypass": true,
+        "forbid_no_verify": true
+      },
+      "allowed_banked_api_pool_workloads": [
+        "sec_catalyst",
+        "cross_family_eval",
+        "corpus_audit",
+        "dspy_reflect",
+        "edgar_catalyst",
+        "promptfoo_regression"
+      ]
+    },
+    "trading_execution_and_risk": {
+      "title": "Single-Engine Sim == Paper == Live Execution, Rule-612 Risk Kernel & Broker Adapters",
+      "kind": "trading",
+      "upstream_map_layers": [
+        "L1",
+        "L3",
+        "L4",
+        "L6"
+      ],
+      "cross_repo_alignments": {
+        "noesis": [
+          "upstream-map.toml#L1,L3,L4,L6",
+          "pyproject.toml#[project.dependencies]",
+          "uv.lock",
+          "policy/live_surface.rego"
+        ],
+        "dot_github": [
+          "ECOSYSTEM_ORG_MANIFEST.json#executionFirewall",
+          "ECOSYSTEM_ORG_MANIFEST.json#compoundingPromotionStages"
+        ]
+      },
+      "path_globs": [
+        "docker/**",
+        "ops/systemd/tier0-ext4-restic-backup.*",
+        "ops/systemd/tier0-wsl-24x5-daemon.*",
+        "policy/**",
+        "scripts/generate_1000rpm_lossless_manifest.py",
+        "scripts/generate_ledger_broker_reconciliation.py",
+        "scripts/live_release.sh",
+        "scripts/refresh_live_tier1_telemetry.py",
+        "scripts/run_adr0040_real_order_e2e.py",
+        "scripts/run_nonstop_compounding_loop.py",
+        "scripts/run_stage4_drills.py",
+        "scripts/run_wsl_24x5_daemon.py",
+        "scripts/sample_protection_gap_history.py",
+        "src/tier0_sota/__init__.py",
+        "src/tier0_sota/conviction.py",
+        "src/tier0_sota/definitions.py",
+        "src/tier0_sota/engine.py",
+        "src/tier0_sota/live/**",
+        "src/tier0_sota/provenance.py",
+        "src/tier0_sota/release_digest.py",
+        "src/tier0_sota/risk.py",
+        "src/tier0_sota/sim_modules.py",
+        "src/tier0_sota/sizing.py"
+      ],
+      "upstream_repos": [
+        {
+          "name": "nautilus-trader",
+          "package": "nautilus-trader",
+          "pinned_version": "2.0.0rc10",
+          "upstream_repo_url": "https://github.com/nautechsystems/nautilus_trader",
+          "upstream_map_layer": "L3",
+          "parity_source": "uv_lock",
+          "native_workflow": "Single-engine BacktestEngine == LiveNode == IBKR :4002 adapter, SimulationModule Reg SHO / LULD / CTB, 4-tier progressive trailing"
+        },
+        {
+          "name": "alpaca-py",
+          "package": "alpaca-py",
+          "pinned_version": "0.45.0",
+          "upstream_repo_url": "https://github.com/alpacahq/alpaca-py",
+          "upstream_map_layer": "L4",
+          "parity_source": "uv_lock",
+          "native_workflow": "Paper-only TradingClient + SIP/BOATS market data streams (ALPACA_PA1..PA3 1000 RPM profiles)"
+        },
+        {
+          "name": "pydantic",
+          "package": "pydantic",
+          "pinned_version": "2.14.4",
+          "upstream_repo_url": "https://github.com/pydantic/pydantic",
+          "upstream_map_layer": "L1",
+          "parity_source": "uv_lock",
+          "native_workflow": "Strict frozen Pydantic v2 contracts (ConfigDict(strict=True, extra='forbid'))"
+        },
+        {
+          "name": "polars",
+          "package": "polars",
+          "pinned_version": "2.2.0",
+          "upstream_repo_url": "https://github.com/pola-rs/polars",
+          "upstream_map_layer": "L1",
+          "parity_source": "uv_lock",
+          "native_workflow": "Vectorized causal scanner / ranking frames with DuckDB parity (<1e-9)"
+        },
+        {
+          "name": "duckdb",
+          "package": "duckdb",
+          "pinned_version": "2.0.1",
+          "upstream_repo_url": "https://github.com/duckdb/duckdb-python",
+          "upstream_map_layer": "L1",
+          "parity_source": "uv_lock",
+          "native_workflow": "Per-account DuckDB ledgers, read-only snapshot guards & DuckLake ACID versioning"
+        },
+        {
+          "name": "exchange-calendars",
+          "package": "exchange-calendars",
+          "pinned_version": "4.13.4",
+          "upstream_repo_url": "https://github.com/gerrymanoim/exchange_calendars",
+          "upstream_map_layer": "L1",
+          "parity_source": "uv_lock",
+          "native_workflow": "XNYS authoritative session clocks & lockup window calendar arithmetic"
+        },
+        {
+          "name": "pandas-market-calendars",
+          "package": "pandas-market-calendars",
+          "pinned_version": "5.7.0",
+          "upstream_repo_url": "https://github.com/rsheftel/pandas_market_calendars",
+          "upstream_map_layer": "L1",
+          "parity_source": "uv_lock",
+          "native_workflow": "Secondary calendar parity cross-check for early-close / extended sessions"
+        },
+        {
+          "name": "dagster",
+          "package": "dagster",
+          "pinned_version": "1.13.31",
+          "upstream_repo_url": "https://github.com/dagster-io/dagster",
+          "upstream_map_layer": "L6",
+          "parity_source": "uv_lock",
+          "native_workflow": "9-asset compounding orchestration + systemd timer single-shot execution"
+        }
+      ],
+      "required_native_review_rubric": [
+        "Confirm src/tier0_sota/risk.py SHA-256 is bitwise immutable (ad8071dc...) and passes Z3 UNSAT + Quint checks.",
+        "Enforce fail-closed SSR / LULD / CTB parity, paper-only broker guards (DU* / PA*), and zero LLM SDKs on live hot paths.",
+        "Verify Oct 2-15 sealed holdout hard-block in DetPreGate / SipOutcomeGrader / AlertAfterPerformance manifests.",
+        "Check single-engine NautilusTrader v2 Sim == Paper parity with zero custom polling loops or raw REST order wrappers."
+      ],
+      "required_ci_gates": [
+        "Quality, AST, Formal Risk & Manifest Gate",
+        "Lockfile No-Downgrade & Compose Config Proof",
+        "Secret Scan (gitleaks)",
+        "Filesystem Vulnerability Scan (Trivy)",
+        "Workflow Security Audit (zizmor)"
+      ],
+      "clean_merge_gate_rules": {
+        "require_opposite_family_review": true,
+        "max_p0_findings": 0,
+        "max_p1_findings": 0,
+        "require_immutable_risk_sha256": true,
+        "require_z3_formal_risk_pass": true,
+        "forbid_admin_bypass": true,
+        "forbid_no_verify": true
+      },
+      "allowed_banked_api_pool_workloads": []
+    },
+    "trading_research_backtest_falsification": {
+      "title": "Causal PIT Discovery, Regime/Drift Analytics & 6-Gate Statistical Falsification",
+      "kind": "trading",
+      "upstream_map_layers": [
+        "L1",
+        "L2",
+        "L3",
+        "L5",
+        "L6"
+      ],
+      "cross_repo_alignments": {
+        "noesis": [
+          "upstream-map.toml#L1,L2,L5,L6",
+          "pyproject.toml#[research,portals]",
+          "uv.lock",
+          "evals/prewall_*_prereg.json"
+        ],
+        "mac_sota_ecosystem": [
+          "UPSTREAM_MAP.toml#M3,M4"
+        ]
+      },
+      "path_globs": [
+        "docs/EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md",
+        "evals/prewall_*_prereg.json",
+        "scripts/backfill_extreme_mover_lake.py",
+        "scripts/build_decision_quality_and_24x5_preset_manifest.py",
+        "scripts/build_persymbol_*.py",
+        "scripts/build_sizing_calibration.py",
+        "scripts/check_sizing_calibration_consumer.py",
+        "scripts/enrich_table2_playback_events.py",
+        "scripts/generate_ml4t_and_shap_tearsheets.py",
+        "scripts/run_early_mover_compounding.py",
+        "scripts/run_grand_reversal_playback_study.py",
+        "scripts/run_h*_study.py",
+        "scripts/run_sim_backtest_tearsheet_suite.py",
+        "src/tier0_sota/calibration.py",
+        "src/tier0_sota/catalyst_feeds.py",
+        "src/tier0_sota/catalysts.py",
+        "src/tier0_sota/decision_quality_calibration.py",
+        "src/tier0_sota/discovery.py",
+        "src/tier0_sota/paper_jev_shadow_advisor.py",
+        "src/tier0_sota/research.py",
+        "src/tier0_sota/table2_event_enrichment.py"
+      ],
+      "upstream_repos": [
+        {
+          "name": "hftbacktest",
+          "package": "hftbacktest",
+          "pinned_version": "2.4.4",
+          "upstream_repo_url": "https://github.com/nkaz001/hftbacktest",
+          "upstream_map_layer": "L3",
+          "parity_source": "uv_lock",
+          "native_workflow": "Gate 1 queue/latency L1 markout sensitivity calibration (min_l1_fills=16)"
+        },
+        {
+          "name": "skfolio",
+          "package": "skfolio",
+          "pinned_version": "1.15.6",
+          "upstream_repo_url": "https://github.com/skfolio/skfolio",
+          "upstream_map_layer": "L5",
+          "parity_source": "uv_lock",
+          "native_workflow": "8/3 CombinatorialPurgedCV (21 OOS paths >=16) & HierarchicalRiskParity portfolio sizing"
+        },
+        {
+          "name": "clarabel",
+          "package": "clarabel",
+          "pinned_version": "0.11.1",
+          "upstream_repo_url": "https://github.com/oxfordcontrol/Clarabel.rs",
+          "upstream_map_layer": "L5",
+          "parity_source": "uv_lock",
+          "native_workflow": "Rust convex conic optimization solver backing skfolio portfolios"
+        },
+        {
+          "name": "mapie",
+          "package": "mapie",
+          "pinned_version": "1.6.0",
+          "upstream_repo_url": "https://github.com/scikit-learn-contrib/MAPIE",
+          "upstream_map_layer": "L5",
+          "parity_source": "uv_lock",
+          "native_workflow": "Distribution-free conformal prediction excursion bounds clipped under immutable <=2.00% Rule-612 cap"
+        },
+        {
+          "name": "optuna",
+          "package": "optuna",
+          "pinned_version": "5.1.0",
+          "upstream_repo_url": "https://github.com/optuna/optuna",
+          "upstream_map_layer": "L6",
+          "parity_source": "uv_lock",
+          "native_workflow": "Pre-wall constrained hyperparameter optimization logged to MLflow 3 + Optuna Dashboard"
+        },
+        {
+          "name": "river",
+          "package": "river",
+          "pinned_version": "0.27.0",
+          "upstream_repo_url": "https://github.com/online-ml/river",
+          "upstream_map_layer": "L2",
+          "parity_source": "uv_lock",
+          "native_workflow": "Streaming concept-drift detection over causal observation streams"
+        },
+        {
+          "name": "ruptures",
+          "package": "ruptures",
+          "pinned_version": "1.1.10",
+          "upstream_repo_url": "https://github.com/deepcharles/ruptures",
+          "upstream_map_layer": "L2",
+          "parity_source": "uv_lock",
+          "native_workflow": "Offline structural break / changepoint segmentation on FIT-only series"
+        },
+        {
+          "name": "stumpy",
+          "package": "stumpy",
+          "pinned_version": "1.14.1",
+          "upstream_repo_url": "https://github.com/stumpy-dev/stumpy",
+          "upstream_map_layer": "L2",
+          "parity_source": "uv_lock",
+          "native_workflow": "Matrix profile motif discovery for intraday structural analogs"
+        },
+        {
+          "name": "ml4t-diagnostic",
+          "package": "ml4t-diagnostic",
+          "pinned_version": "0.2.1",
+          "upstream_repo_url": "https://github.com/ml4t/diagnostic",
+          "upstream_map_layer": "L5",
+          "parity_source": "uv_lock",
+          "native_workflow": "DSR, PBO, Hansen SPA & HAC multiple-testing gates (Gates 2-6)"
+        },
+        {
+          "name": "ml4t-engineer",
+          "package": "ml4t-engineer",
+          "pinned_version": "0.2.2",
+          "upstream_repo_url": "https://github.com/ml4t/engineer",
+          "upstream_map_layer": "L2",
+          "parity_source": "uv_lock",
+          "native_workflow": "Causal PIT feature transforms (sole technical feature library)"
+        },
+        {
+          "name": "polars",
+          "package": "polars",
+          "pinned_version": "2.2.0",
+          "upstream_repo_url": "https://github.com/pola-rs/polars",
+          "upstream_map_layer": "L1",
+          "parity_source": "uv_lock",
+          "native_workflow": "Lazy columnar pre-wall ETL and causal event-time joins"
+        },
+        {
+          "name": "duckdb",
+          "package": "duckdb",
+          "pinned_version": "2.0.1",
+          "upstream_repo_url": "https://github.com/duckdb/duckdb-python",
+          "upstream_map_layer": "L1",
+          "parity_source": "uv_lock",
+          "native_workflow": "Sqlglot-guarded PIT lake queries and reproducible prewall trial ledgers"
+        },
+        {
+          "name": "edgartools",
+          "package": "edgartools",
+          "pinned_version": "6.4.0",
+          "upstream_repo_url": "https://github.com/dgunning/edgartools",
+          "upstream_map_layer": "L1",
+          "parity_source": "uv_lock",
+          "native_workflow": "Offline-first SEC EDGAR filing ingestion strictly bounded by sec_accepted_ns <= as_of_ns"
+        },
+        {
+          "name": "arch",
+          "package": "arch",
+          "pinned_version": "9.0.0",
+          "upstream_repo_url": "https://github.com/bashtage/arch",
+          "upstream_map_layer": "L5",
+          "parity_source": "uv_lock",
+          "native_workflow": "Stationarity, bootstrap SPA inputs & GARCH(1,1) sector volatility estimation"
+        },
+        {
+          "name": "statsmodels",
+          "package": "statsmodels",
+          "pinned_version": "0.15.0",
+          "upstream_repo_url": "https://github.com/statsmodels/statsmodels",
+          "upstream_map_layer": "L5",
+          "parity_source": "uv_lock",
+          "native_workflow": "Newey-West HAC covariance estimation for Gate 6 Bonferroni hurdle"
+        },
+        {
+          "name": "lightgbm",
+          "package": "lightgbm",
+          "pinned_version": "4.7.0",
+          "upstream_repo_url": "https://github.com/lightgbm-org/LightGBM",
+          "upstream_map_layer": "L2",
+          "parity_source": "uv_lock",
+          "native_workflow": "Causal FIT-window gradient boosted ranking baseline"
+        },
+        {
+          "name": "catboost",
+          "package": "catboost",
+          "pinned_version": "1.2.10",
+          "upstream_repo_url": "https://github.com/catboost/catboost",
+          "upstream_map_layer": "L2",
+          "parity_source": "uv_lock",
+          "native_workflow": "Oblivious-tree causal ranking cross-model challenger"
+        },
+        {
+          "name": "shap",
+          "package": "shap",
+          "pinned_version": "0.54.1",
+          "upstream_repo_url": "https://github.com/shap/shap",
+          "upstream_map_layer": "L2",
+          "parity_source": "uv_lock",
+          "native_workflow": "TreeSHAP attribution over prewall FIT cohorts"
+        },
+        {
+          "name": "shapiq",
+          "package": "shapiq",
+          "pinned_version": "1.9.0",
+          "upstream_repo_url": "https://github.com/mmschlk/shapiq",
+          "upstream_map_layer": "L2",
+          "parity_source": "uv_lock",
+          "native_workflow": "k-SII order-2 interaction importance diagnostics"
+        }
+      ],
+      "required_native_review_rubric": [
+        "Enforce strict PIT causality (<= 2026-10-15 prewall ceiling, t_ns+60s, sqlglot PIT guard, zero lookahead).",
+        "Verify all 6 falsification gates (hftbacktest L1, 1x/2x cost parity, skfolio 8/3 CPCV, DSR/PBO, SPA, HAC vs Bonferroni).",
+        "Confirm zero banned legacy market feeds or backtesters.",
+        "Verify cumulative trial accounting K in prewall_trial_ledger.jsonl without silent parameter cherry-picking."
+      ],
+      "required_ci_gates": [
+        "Quality, AST, Formal Risk & Manifest Gate",
+        "Lockfile No-Downgrade & Compose Config Proof",
+        "Secret Scan (gitleaks)",
+        "Filesystem Vulnerability Scan (Trivy)",
+        "Workflow Security Audit (zizmor)"
+      ],
+      "clean_merge_gate_rules": {
+        "require_opposite_family_review": true,
+        "max_p0_findings": 0,
+        "max_p1_findings": 0,
+        "require_pit_prewall_enforcement": true,
+        "forbid_admin_bypass": true,
+        "forbid_no_verify": true
+      },
+      "allowed_banked_api_pool_workloads": []
+    },
+    "tradingview_and_cockpit": {
+      "title": "TradingView Pine v6, Official TV MCP, FINOS/OpenBB Workspace & Local Reactive Cockpit",
+      "kind": "cockpit",
+      "upstream_map_layers": [
+        "L10"
+      ],
+      "cross_repo_alignments": {
+        "noesis": [
+          "upstream-map.toml#L10",
+          "SOTA_STARRED_AND_BEYOND_MANIFEST.json#L10,L14",
+          "ops/openbb-odp/uv.lock",
+          "ops/openbb-mcp/pyproject.toml"
+        ],
+        "mac_sota_ecosystem": [
+          "UPSTREAM_MAP.toml#M4",
+          "marimo 0.26.1 parity note"
+        ]
+      },
+      "path_globs": [
+        "docs/TV_AUTOMATION_PLAYBOOK.md",
+        "ops/openbb-mcp/**",
+        "ops/openbb-odp/**",
+        "ops/systemd/tier0-openbb-*.service",
+        "pine/**",
+        "scripts/configure_paper_farm_ui.sh",
+        "scripts/tv_console.*",
+        "src/tier0_sota/openbb_backend/**",
+        "src/tier0_sota/terminal/**",
+        "src/tier0_sota/tv/**"
+      ],
+      "upstream_repos": [
+        {
+          "name": "pinescript-mcp",
+          "package": "pinescript-mcp",
+          "pinned_version": "0.7.7",
+          "upstream_repo_url": "https://github.com/paulieb89/pinescript-mcp",
+          "upstream_map_layer": "L10",
+          "parity_source": "sota_manifest",
+          "native_workflow": "Pine Script v6 syntax validation paired with official https://mcp.tradingview.com/mcp OAuth 2.1 (zero CDP)"
+        },
+        {
+          "name": "finos-workspace",
+          "package": "finos-workspace",
+          "pinned_version": "1.0.0",
+          "upstream_repo_url": "https://github.com/openbq-org/finos-workspace",
+          "upstream_map_layer": "L10",
+          "parity_source": "architecture_manifest",
+          "native_workflow": "Declarative 29-widget / 5-tab institutional display cockpit (127.0.0.1 loopback only, zero custom HTML/React)"
+        },
+        {
+          "name": "finos-workspace-plugins",
+          "package": "finos-workspace-plugins",
+          "pinned_version": "2.3.0",
+          "upstream_repo_url": "https://github.com/openbq-org/finos-workspace-plugins",
+          "upstream_map_layer": "L10",
+          "parity_source": "sota_manifest",
+          "native_workflow": "Stock aggrid-livegrid (ag-grid@2.3.0) WS delta stream & plotly-charts@2.5.0 declarative visualizations"
+        },
+        {
+          "name": "openbb-core",
+          "package": "openbb-core",
+          "pinned_version": "2.0.1",
+          "upstream_repo_url": "https://github.com/OpenBB-finance/OpenBB",
+          "upstream_map_layer": "L10",
+          "parity_source": "openbb_odp_lock",
+          "native_workflow": "OpenBB ODP :6900 + OpenBB read-only MCP :8001 serving declarative JSON endpoints"
+        },
+        {
+          "name": "openbb-platform-api",
+          "package": "openbb-platform-api",
+          "pinned_version": "2.0.1",
+          "upstream_repo_url": "https://github.com/OpenBB-finance/OpenBB",
+          "upstream_map_layer": "L10",
+          "parity_source": "openbb_odp_lock",
+          "native_workflow": "Loopback FastAPI platform backend serving 39 read-only terminal/cockpit GET routes"
+        },
+        {
+          "name": "lightweight-charts",
+          "package": "lightweight-charts",
+          "pinned_version": "5.3.0",
+          "upstream_repo_url": "https://github.com/tradingview/lightweight-charts",
+          "upstream_map_layer": "L10",
+          "parity_source": "terminal_manifest",
+          "native_workflow": "Apache-2.0 financial chart widget surface (zero proprietary charting_library or custom wrapper)"
+        },
+        {
+          "name": "marimo",
+          "package": "marimo",
+          "pinned_version": "0.26.0",
+          "peer_wave26_version": "0.26.1",
+          "upstream_repo_url": "https://github.com/marimo-team/marimo",
+          "upstream_map_layer": "L10",
+          "parity_source": "sota_manifest",
+          "native_workflow": "Reactive loopback notebook portal (127.0.0.1:2718, pure marimo UI)"
+        }
+      ],
+      "required_native_review_rubric": [
+        "Enforce display-only TV bridge invariant: semi_auto_confirmed=False, order_eligible=False, zero CDP scraping.",
+        "Confirm official TradingView library delegation (TradingView/ta/14, TradingView/TechnicalRating/3, TradingView/RelativeValue/3, PineCoders/Time/5, STD;VWAP) in Pine v6.",
+        "Confirm 127.0.0.1 loopback-only listeners for OpenBB/FINOS/marimo with zero custom HTML/React UI code.",
+        "Validate 29-widget / 39-GET route / aggrid-livegrid WS schema backwards-compatibility."
+      ],
+      "required_ci_gates": [
+        "Quality, AST, Formal Risk & Manifest Gate",
+        "Lockfile No-Downgrade & Compose Config Proof",
+        "Secret Scan (gitleaks)",
+        "Filesystem Vulnerability Scan (Trivy)",
+        "Workflow Security Audit (zizmor)"
+      ],
+      "clean_merge_gate_rules": {
+        "require_opposite_family_review": true,
+        "max_p0_findings": 0,
+        "max_p1_findings": 0,
+        "forbid_cdp_tv_scraping": true,
+        "forbid_custom_ui_frameworks": true,
+        "forbid_admin_bypass": true,
+        "forbid_no_verify": true
+      },
+      "allowed_banked_api_pool_workloads": []
+    },
+    "cross_repo_org_governance": {
+      "title": "Cross-Repo GitHub Automation, ADRs, Action SHAs & Clean Org Merge Gates",
+      "kind": "governance",
+      "upstream_map_layers": [
+        "L6",
+        "L7"
+      ],
+      "cross_repo_alignments": {
+        "noesis": [
+          ".github/workflows/**",
+          "docs/adr/**",
+          "tests/test_github_landing_governance.py",
+          "evals/lane_upstream_wiring/**"
+        ],
+        "mac_sota_ecosystem": [
+          ".github/workflows/ci.yml",
+          "templates/noesis_federation_contract.json",
+          "REVIEW.md"
+        ],
+        "agy_sota_convergence": [
+          ".github/workflows/sota-convergence-gates.yml",
+          "REVIEW.md"
+        ],
+        "dot_github": [
+          "ECOSYSTEM_ORG_MANIFEST.json",
+          ".github/workflows/reusable-sota-gate.yml",
+          ".github/workflows/reusable-multi-model-review.yml",
+          ".github/workflows/reusable-agy-sota-practice.yml",
+          ".github/workflows/reusable-sota-lane-maintenance.yml",
+          ".github/workflows/weekly-upstream-drift.yml",
+          "scripts/merge_gate.py",
+          "scripts/check_upstream_drift.py",
+          "REVIEW.md"
+        ]
+      },
+      "path_globs": [
+        ".github/**",
+        ".test_durations",
+        "README.md",
+        "SECURITY.md",
+        "docs/adr/**",
+        "docs/catalyst_schedule.md",
+        "docs/evidence/**",
+        "docs/index.md",
+        "docs/ops/**",
+        "evals/lane_upstream_wiring/**",
+        "schemas/**",
+        "scripts/archive_worktree_env.sh",
+        "scripts/generate_l15_audit.py",
+        "scripts/grand_reset/**",
+        "scripts/paper_farm_loop_hidden.pyw",
+        "scripts/prune_wsl_tmp.py",
+        "scripts/remote/**",
+        "scripts/resolve_tailnet_host.py",
+        "scripts/run_live_paper_farm.ps1",
+        "scripts/run_multi_runtime_convergence.py",
+        "scripts/tier0_ext4_restic_backup.sh",
+        "scripts/windows_hardening/**",
+        "tests/**",
+        "zensical.toml"
+      ],
+      "upstream_repos": [
+        {
+          "name": "zensical",
+          "package": "zensical",
+          "pinned_version": "0.1.4",
+          "peer_wave26_version": "0.1.5",
+          "upstream_repo_url": "https://github.com/zensical/zensical",
+          "upstream_map_layer": "L6",
+          "parity_source": "uv_lock",
+          "native_workflow": "Static ADR & documentation portal build (sole ADR portal)"
+        },
+        {
+          "name": "pytest-split",
+          "package": "pytest-split",
+          "pinned_version": "0.11.0",
+          "upstream_repo_url": "https://github.com/jerry-git/pytest-split",
+          "upstream_map_layer": "L7",
+          "parity_source": "uv_lock",
+          "native_workflow": "5-shard hosted CI partitioning via .test_durations (--splitting-algorithm least_duration)"
+        },
+        {
+          "name": "opa",
+          "package": "opa",
+          "pinned_version": "1.23.0",
+          "upstream_repo_url": "https://github.com/open-policy-agent/opa",
+          "upstream_map_layer": "L7",
+          "parity_source": "mise_lock",
+          "native_workflow": "Advisory policy-gate.yml evaluation over base Rego invariants"
+        },
+        {
+          "name": "zizmor",
+          "package": "zizmor",
+          "pinned_version": "1.33.1",
+          "upstream_repo_url": "https://github.com/zizmorcore/zizmor",
+          "upstream_map_layer": "L7",
+          "parity_source": "mise_lock",
+          "native_workflow": "40-char Action SHA + workflow privilege & injection static security audit"
+        }
+      ],
+      "required_native_review_rubric": [
+        "Enforce 40-char immutable SHA pins on every GitHub Action and step-security/harden-runner isolation.",
+        "Confirm single-batch org seal discipline: zero direct pushes to native-agent-stack/.github while MASTER Home seal holds.",
+        "Enforce opposite-family PR review (0 P0 / 0 P1), squash-merge with branch deletion, and zero --admin / --no-verify bypasses.",
+        "Verify verify_lane_wiring.py --check passes with 100% upstream-map.toml + pyproject.toml/uv.lock parity."
+      ],
+      "required_ci_gates": [
+        "Quality, AST, Formal Risk & Manifest Gate",
+        "Lockfile No-Downgrade & Compose Config Proof",
+        "Secret Scan (gitleaks)",
+        "Filesystem Vulnerability Scan (Trivy)",
+        "Workflow Security Audit (zizmor)"
+      ],
+      "clean_merge_gate_rules": {
+        "require_opposite_family_review": true,
+        "max_p0_findings": 0,
+        "max_p1_findings": 0,
+        "require_40_char_action_shas": true,
+        "forbid_admin_bypass": true,
+        "forbid_no_verify": true
+      },
+      "allowed_banked_api_pool_workloads": []
+    }
+  }
+}
