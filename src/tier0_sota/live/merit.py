@@ -1073,6 +1073,35 @@ def _merge_tables(
     return columns, rows
 
 
+def _scan_age_exclusions(entries: Sequence[Mapping[str, Any]]) -> set[tuple[str, str]]:
+    """A stale paper reverse is evidence for neither its opening nor the exit it caused."""
+    excluded: set[tuple[str, str]] = set()
+    for row in entries:
+        raw = row.get("reconcile_reverse_state")
+        if not isinstance(raw, str):
+            continue
+        state = _parse_json_object(raw.encode()) or {}
+        for key in ("reverse_scan_decision", "reverse_exit_scan_decision"):
+            decision = state.get(key)
+            if not isinstance(decision, Mapping):
+                continue
+            tags = decision.get("tags")
+            if not isinstance(tags, list) or "scan age" not in tags:
+                continue
+            excluded.add((row[_LEDGER_KEY], row["client_order_id"]))
+            # IBKR is outside PAPER_LEDGERS and stamps its source exit directly.
+            if key == "reverse_scan_decision":
+                account = decision.get("source_account")
+                source = decision.get("source_client_id")
+                if (
+                    isinstance(account, str)
+                    and account in PAPER_LEDGERS
+                    and isinstance(source, str)
+                ):
+                    excluded.add((PAPER_LEDGERS[account], source))
+    return excluded
+
+
 def _ledger_view(
     ledgers: Sequence[_Checked],
     *,
@@ -1101,6 +1130,15 @@ def _ledger_view(
     fill_columns, fills = _merge_tables(
         [(name, tables.get("paper_tca_fills")) for name, tables in per_ledger]
     )
+    if kind == "PAPER" and (excluded := _scan_age_exclusions(entries)):
+        entries = tuple(
+            row for row in entries if (row[_LEDGER_KEY], row.get("client_order_id")) not in excluded
+        )
+        fills = tuple(
+            row
+            for row in fills
+            if (row[_LEDGER_KEY], row.get("entry_client_order_id")) not in excluded
+        )
     fuse_tables = [(name, tables.get("paper_daily_fuse")) for name, tables in per_ledger]
     fuse_columns, _ = _merge_tables(fuse_tables)
     return _LedgerView(
@@ -1138,6 +1176,8 @@ def _shortfall_by_entry(
     """
     out: dict[tuple[Any, str], list[Decimal | None]] = {}
     for fill in view.fills:
+        if fill.get("attribution_status") in {"unattributed", "adopted_external_residual"}:
+            continue
         if forward_audit_freeze is not None:
             fill_ts = _parse_utc(fill.get("ts_utc"))
             if fill_ts is None or fill_ts < forward_audit_freeze:

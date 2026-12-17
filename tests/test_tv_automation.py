@@ -7966,3 +7966,187 @@ def test_item1041_astra_r1_adversarial_fit_quickstart_pine_hardening(
         openbb_main._is_connect_unavailable_error(OSError(_errno.ENOENT, "no such file")) is False
     )
     assert openbb_main._is_connect_unavailable_error(ConnectionRefusedError("refused")) is True
+
+
+def test_overnight_display_evidence_and_schedule() -> None:
+    from tier0_sota.tv import tickets as tv
+
+    for name in ("tier0_sota_strategy_24x5", "tier0_omni_sota_24x5"):
+        pine = (REPO_ROOT / "pine" / f"{name}.pine").read_text()
+        assert (
+            'str.format_time(time, "HH:mm"' in pine
+            and 'str.format_time(time_close, "HH:mm"' in pine
+        )
+        assert "calendar unverified" in pine and "string exec_mech_str = sess_exec_mech" in pine
+        assert "ny_mins >= 1200 and ny_mins < 1260" in pine
+    source = {
+        "entries": [{"symbol": "AMD", "last_price": 100, "daily_change_pct": 6, "side": "BUY"}]
+    }
+    for venue in ("IBKR", "ALPACA"):
+        for stamp, window in (
+            ("2026-12-04T02:00:00Z", "20:00-04:00 BOATS"),
+            ("2026-12-07T01:59:00Z", "20:00-21:00 BOATS-ONLY"),
+            ("2026-12-07T02:00:00Z", "21:00-04:00 SIP 23x5"),
+            ("2026-12-07T05:00:00Z", "21:00-04:00 SIP 23x5"),
+        ):
+            now = datetime.fromisoformat(stamp)
+            doc = tv.build_half_auto_tickets(source, now_utc=now, venue=venue)
+            expected = "ibkr_overnight" if venue == "IBKR" else window
+            pack = tv.build_tv_order_presets(doc)
+            card = pack["symbol_order_cards"][0]
+            bp = tv.build_tv_layout_blueprints(doc)
+            comp = tv.build_tv_compounding_manifest(doc)
+            for value in (
+                doc["tickets"][0],
+                card,
+                card["session_order_presets"]["OVERNIGHT"],
+                comp["lossless_24x5_summary"],
+                *(r["OVERNIGHT"] for r in pack["session_matrix"].values()),
+            ):
+                label = value["execution_mechanism_label"]
+                assert expected in label and "schedule" in label.lower()
+                if venue == "IBKR":
+                    assert "BOATS" not in label
+            assert expected in bp["lossless_24x5_mechanisms"]["OVERNIGHT"]["label"]
+            assert expected in tv.render_tickets_markdown(doc)
+            assert expected in tv.render_order_preset_cards_markdown(pack)
+            assert expected in tv.render_tv_layout_quickstart_markdown(bp)
+    for raw in (None, "invalid", "2026-12-07T15:00:00Z", "2026-12-07T15:00:00"):
+        doc = {"venue": "ALPACA", "generated_at_utc": raw, "tickets": []}
+        overnight = tv.build_tv_order_presets(doc)["lossless_24x5_mechanisms"]["OVERNIGHT"]
+        assert "unknown" in overnight["label"].lower() or "21:00-04:00 SIP" in overnight["label"]
+    holiday = datetime.fromisoformat("2026-12-25T01:00:00Z")
+    assert tv.current_et_session(holiday) == "CLOSED"
+    assert (
+        "CLOSED"
+        in tv.build_tv_order_presets({"venue": "ALPACA", "generated_at_utc": holiday.isoformat()})[
+            "lossless_24x5_mechanisms"
+        ]["OVERNIGHT"]["label"]
+    )
+    sip = datetime.fromisoformat("2026-12-07T02:01:00Z")
+    alert = _valid_alert(
+        venue="ALPACA",
+        session="OVERNIGHT",
+        ts_utc_ms=int(sip.timestamp() * 1000),
+        stop_price=138.6,
+        limit_collar_bps=50,
+        execution_mechanism="SYNTHETIC_SIP_23X5_COLLARED_LIMIT",
+    )
+    assert validate_tv_alert_payload(alert, venue="ALPACA")["semi_auto_confirmed"] is False
+    row = {
+        "execution_mechanism": "SYNTHETIC_BOATS_COLLARED_LIMIT",
+        "execution_mechanism_label": "observed fallback",
+    }
+    doc = tv.build_half_auto_tickets(
+        {"entries": [source["entries"][0] | row]}, now_utc=sip, venue="ALPACA"
+    )
+    for item in (doc["tickets"][0], tv.build_tv_order_presets(doc)["symbol_order_cards"][0]):
+        assert item["execution_mechanism"] == row["execution_mechanism"]
+        assert item["execution_mechanism_label"] == "observed fallback"
+
+
+def test_console_verifies_four_current_scripts_before_sync(tmp_path: Path) -> None:
+    import sys
+
+    from tier0_sota.tv.tickets import CANONICAL_PINE_SCRIPTS
+
+    bash = shutil.which("bash")
+    assert bash
+    console = REPO_ROOT / "scripts/tv_console.sh"
+    pack = tmp_path / "pack"
+    env = {
+        "PATH": os.defpath,
+        "HOME": str(tmp_path),
+        "UV_PROJECT_ENVIRONMENT": sys.prefix,
+        "TIER0_PACK_DIR": str(pack),
+        "TIER0_DATA_ROOT": str(tmp_path / "empty"),
+    }
+
+    def sync(**extra: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [bash, str(console), "sync-pine"], env=env | extra, text=True, capture_output=True
+        )
+
+    pack.mkdir()
+    mount = tmp_path / "mountinfo"
+    for fs in ("9p", "drvfs"):
+        mount.write_text(
+            f"30 1 0:1 / / rw - ext4 /dev/test rw\n31 30 0:2 / {pack} rw - {fs} drvfs rw\n"
+        )
+        assert sync(TIER0_MOUNTINFO_PATH=str(mount)).returncode != 0
+        assert not list(pack.iterdir())
+    redirect = tmp_path / "redirect"
+    redirect.symlink_to(pack, target_is_directory=True)
+    assert sync(TIER0_PACK_DIR=str(redirect)).returncode != 0 and not list(pack.iterdir())
+    sentinel = tmp_path / "sentinel"
+    sentinel.write_text("unchanged")
+    first = pack / CANONICAL_PINE_SCRIPTS[-1]
+    first.symlink_to(sentinel)
+    assert sync().returncode != 0 and first.is_symlink() and sentinel.read_text() == "unchanged"
+    first.unlink()
+    first.write_text("legacy")
+    assert sync().returncode != 0 and list(pack.iterdir()) == [first]
+    first.unlink()
+    current = sync()
+    assert current.returncode == 0, current.stderr
+    shas = json.loads(current.stdout)["pine_shas"]
+    assert set(shas) == set(CANONICAL_PINE_SCRIPTS)
+    for name, digest in shas.items():
+        assert digest == hashlib.sha256((pack / name).read_bytes()).hexdigest()
+        assert digest == hashlib.sha256((REPO_ROOT / "pine" / name).read_bytes()).hexdigest()
+
+    # Isolate a stale checkout. Read-only Git access binds its files to this exact tree.
+    clone = tmp_path / "copy"
+    (clone / "scripts").mkdir(parents=True)
+    shutil.copyfile(console, clone / "scripts" / console.name)
+    shutil.copytree(
+        REPO_ROOT / "src/tier0_sota",
+        clone / "src/tier0_sota",
+        ignore=shutil.ignore_patterns("__pycache__"),
+    )
+    git = shutil.which("git")
+    assert git
+    env["GIT_DIR"] = subprocess.check_output(
+        [git, "-C", str(REPO_ROOT), "rev-parse", "--absolute-git-dir"], text=True
+    ).strip()
+    env["GIT_WORK_TREE"] = str(clone)
+    console = clone / "scripts" / console.name
+    empty = tmp_path / "missing"
+    env["TIER0_PACK_DIR"] = str(empty)
+    assert sync().returncode != 0 and not empty.exists()
+    src = clone / "pine"
+    shutil.copytree(REPO_ROOT / "pine", src)
+    stale = src / CANONICAL_PINE_SCRIPTS[-1]
+    stale.write_text("//@version=5\n")
+    assert sync().returncode != 0 and not empty.exists()
+    stale.unlink()
+    assert sync().returncode != 0 and not empty.exists()
+
+
+def test_console_paper_rpm_and_scan_failure(tmp_path: Path) -> None:
+    import sys
+
+    bash = shutil.which("bash")
+    assert bash
+    cmd = [bash, str(REPO_ROOT / "scripts/tv_console.sh")]
+    env = {
+        "PATH": f"{tmp_path}:{os.defpath}",
+        "HOME": str(tmp_path),
+        "UV_PROJECT_ENVIRONMENT": sys.prefix,
+        "TIER0_DATA_ROOT": str(tmp_path / "empty"),
+    }
+    for rpm in ("", "200"):
+        override = {"TIER0_ALPACA_RPM": rpm} if rpm else {}
+        out = subprocess.check_output([*cmd, "handles"], text=True, env=env | override)
+        assert json.loads(out)["active_alpaca_profile"] == f"ALPACA_PAPER_{rpm or '1000'}"
+    fake = tmp_path / "fnox"
+    fake.write_text('#!/bin/sh\nprintf "%s" "$TIER0_ALPACA_RPM" > "$HOME/rpm"\nexit 7\n')
+    fake.chmod(0o700)
+    env["FNOX_AGE_KEY_FILE"] = str(fake)
+    for args, rpm in (([], "1000"), (["--venue-profile", "ALPACA_PAPER_200"], "200")):
+        failed = subprocess.run(
+            [*cmd, "e2e", "--skip-tests", *args], text=True, capture_output=True, env=env
+        )
+        assert failed.returncode != 0 and "[VERDICT: PASS]" not in failed.stdout
+        assert (tmp_path / "rpm").read_text() == rpm
+        assert not (tmp_path / "empty").exists()

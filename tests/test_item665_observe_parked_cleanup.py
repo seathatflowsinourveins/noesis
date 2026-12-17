@@ -196,13 +196,19 @@ def test_adr0040_flat_sell_is_a_counted_test_row_and_a_later_foreign_fill_gets_n
     assert status["unresolved_parked_fills_count"] == 0
 
     # A later foreign fill without a group: the test row's NULL group matches nothing.
+    # Updated for Item 1027 (B-1027w): the unrecognized foreign fill is now parked as an open
+    # ``unrecognized_fill`` fault (never written to TCA and never misclassified as a test order),
+    # while ``test_order_fills_count`` stays 1.
     broker.orders["ord-man"] = _order("ord-man", "manual-1")
     broker.fills.append(_fill("ex-man", "ord-man"))
     assert runner.reconcile_fills(lane, _QuoteData()) == 0
-    assert set(_parked_rows(lane.duckdb_path)) == {"ex-flat"}
+    rows_after = _parked_rows(lane.duckdb_path)
+    assert set(rows_after) == {"ex-flat", "ex-man"}
+    assert rows_after["ex-man"]["reason"] == paper_farm.UNRECOGNIZED_FILL_PARK_REASON
+    assert rows_after["ex-man"]["resolved_at_utc"] is None
     assert _tca_exec_ids(lane.duckdb_path) == []
-    status = lane.write_status(equity=100000.0, observation=True, reconcile_clean=True)
-    assert status["test_order_fills_count"] == 1 and status["reconcile_status"] == "OK"
+    status = lane.write_status(equity=100000.0, observation=True, reconcile_clean=False)
+    assert status["test_order_fills_count"] == 1 and status["reconcile_status"] == "FAILING"
 
 
 def test_test_bracket_buy_on_a_symbol_with_five_short_decisions_costs_no_lookup(

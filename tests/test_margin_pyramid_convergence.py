@@ -1447,11 +1447,19 @@ def test_oto_pyramid_restore_guards_reconcile_and_restart_preservation(
     guard.fetch()
     assert guard.lock_tier >= 1
 
-    guard.macro_regime = 1
-    guard.conviction_score = Decimal("88")
-    guard.realized_vol_annual = Decimal("0.15")
-    guard.target_vol_annual = Decimal("0.20")
-    guard.stress_vix_level = Decimal("16")
+    generation = sim.now.isoformat()
+    execution._sync_guard_pyramid_metadata(
+        guard,
+        scan_generation=generation,
+        macro_regime=1,
+        stress_vix_level=Decimal("16"),
+        row_meta={
+            "symbol": "NVDA",
+            "research_conviction_score": "88",
+            "realized_vol_annual": "0.15",
+            "target_vol_annual": "0.20",
+        },
+    )
     guard.last_pyramid_mono = 0.0
     guard.last_stop_replace_mono = 0.0
 
@@ -1478,8 +1486,11 @@ def test_oto_pyramid_restore_guards_reconcile_and_restart_preservation(
     # Simulate EOD Reg-T trim target + DuckDB ledger_changed reconcile via restore_guards.
     guard.regt_trim_target_qty = 1200
     positions_after = runner.refresh_accounts(farm, sim.now, "RTH", publish=False)
-    reconciled = execution.restore_guards(farm, positions_after, existing_guards=guards)
+    reconciled = execution.restore_guards(
+        farm, positions_after, existing_guards=guards, scan_generation=generation
+    )
     rec_g = reconciled["NVDA"]
+    assert rec_g.pyramid_scan_generation == generation
     assert rec_g._synthetic_parent is True
     assert str(rec_g.child.id) == pooled_child_id
     assert rec_g.child.status.value in {"new", "accepted"}
@@ -1505,6 +1516,7 @@ def test_oto_pyramid_restore_guards_reconcile_and_restart_preservation(
     # Full process restart (existing_guards=None) must also promote pyramided OTO to synthetic.
     restarted = execution.restore_guards(farm, positions_after, existing_guards=None)
     rst_g = restarted["NVDA"]
+    assert rst_g.pyramid_scan_generation is rst_g.conviction_score is None
     assert rst_g._synthetic_parent is True
     assert int(Decimal(str(rst_g.parent.filled_qty))) == pooled_qty
     assert rst_g.child is not None and str(rst_g.child.id) == ratcheted_child_id

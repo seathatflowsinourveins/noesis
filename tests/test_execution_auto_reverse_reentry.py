@@ -878,6 +878,9 @@ def test_fail_closed_breaker_exit_reserve_tca_quote_and_live_refusal(tmp_path: P
     live_brk_dir = tmp_path / "live_breaker_hard_block"
     live_brk_dir.mkdir(parents=True, exist_ok=True)
     _write_clean_tca_manifest(live_brk_dir, allow=True)
+    (live_brk_dir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps({"generated_at_utc": now.isoformat()})
+    )
     live_sim = FaultInjectingAlpacaSim(paper=False, start=now, equity="250000")
     live_sim._cash = Decimal("246000")
     live_sim._last_equity = Decimal("250000")

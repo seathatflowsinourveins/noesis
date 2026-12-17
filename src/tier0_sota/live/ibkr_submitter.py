@@ -2944,6 +2944,10 @@ class IbkrNativePaperSubmitter:
                 "ALTER TABLE ibkr_paper_orders ADD COLUMN IF NOT EXISTS parent_entry_cid VARCHAR"
             )
             conn.execute(
+                "ALTER TABLE ibkr_paper_orders "
+                "ADD COLUMN IF NOT EXISTS reverse_scan_decision VARCHAR"
+            )
+            conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS ibkr_paper_executions (
                     exec_id VARCHAR PRIMARY KEY,
@@ -2972,7 +2976,7 @@ class IbkrNativePaperSubmitter:
                 "venue, order_type, limit_price, stop_price, is_exit, status, "
                 "protective_mechanism, omit_outside_rth, created_at_utc, updated_at_utc, "
                 "COALESCE(filled_qty, 0.0), stop_limit_price, COALESCE(limit_collar_bps, 50.0), "
-                "parent_entry_cid "
+                "parent_entry_cid, reverse_scan_decision "
                 "FROM ibkr_paper_orders"
             ).fetchall():
                 self._orders_by_cid[str(row[0])] = {
@@ -2991,6 +2995,7 @@ class IbkrNativePaperSubmitter:
                     "stop_limit_price": row[18],
                     "limit_collar_bps": float(row[19] if row[19] is not None else 50.0),
                     "parent_entry_cid": str(row[20]) if row[20] else None,
+                    "reverse_scan_decision": json.loads(row[21]) if row[21] else None,
                     "is_exit": bool(row[11]),
                     "status": str(row[12]),
                     "protective_exit_mechanism": str(row[13]),
@@ -3049,9 +3054,10 @@ class IbkrNativePaperSubmitter:
                     client_order_id, venue_order_id, account_id, symbol, side, qty, session,
                     venue, order_type, limit_price, stop_price, is_exit, status,
                     protective_mechanism, omit_outside_rth, created_at_utc, updated_at_utc,
-                    filled_qty, stop_limit_price, limit_collar_bps, parent_entry_cid
+                    filled_qty, stop_limit_price, limit_collar_bps, parent_entry_cid,
+                    reverse_scan_decision
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 [
@@ -3083,6 +3089,9 @@ class IbkrNativePaperSubmitter:
                         ).strip()
                         or None
                     ),
+                    json.dumps(rec["reverse_scan_decision"])
+                    if rec.get("reverse_scan_decision")
+                    else None,
                 ],
             )
 
@@ -5050,6 +5059,7 @@ class IbkrNativePaperSubmitter:
         now_utc: datetime | None = None,
         trailing_schedule: str = "baseline",
         limit_collar_bps: float = 50.0,
+        reverse_scan_decision: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Submit a guarded IBKR paper entry + executable protection via NautilusTrader adapter."""
         validate_ibkr_paper_endpoint(
@@ -5439,6 +5449,7 @@ class IbkrNativePaperSubmitter:
                 "venue": contract.venue,
                 "ats_destination": contract.ats_destination,
                 "origin": origin,
+                "reverse_scan_decision": reverse_scan_decision,
                 "trailing_schedule": trailing_schedule,
                 "order_type": "LIMIT",
                 "entry_order_type": "LIMIT",

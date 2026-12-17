@@ -348,14 +348,14 @@ def test_scanner_live_scoring_reports_truthful_applied_weight_count_and_vwap_lab
     snaps = {
         "NVDA": SimpleNamespace(
             latest_trade=SimpleNamespace(price=125.0, size=200, timestamp=now_utc),
-            latest_quote=SimpleNamespace(bid_price=124.95, ask_price=125.05),
+            latest_quote=SimpleNamespace(timestamp=now_utc, bid_price=124.95, ask_price=125.05),
             minute_bar=bars_nvda[-1],
             daily_bar=SimpleNamespace(open=120.0, close=125.0, volume=18_000_000, vwap=122.75),
             previous_daily_bar=SimpleNamespace(close=118.0, volume=8_000_000),
         ),
         "AMD": SimpleNamespace(
             latest_trade=SimpleNamespace(price=152.0, size=200, timestamp=now_utc),
-            latest_quote=SimpleNamespace(bid_price=151.95, ask_price=152.05),
+            latest_quote=SimpleNamespace(timestamp=now_utc, bid_price=151.95, ask_price=152.05),
             minute_bar=None,
             daily_bar=SimpleNamespace(open=148.0, close=152.0, volume=12_000_000, vwap=150.25),
             previous_daily_bar=SimpleNamespace(close=146.0, volume=7_000_000),
@@ -1192,7 +1192,7 @@ def test_p1_1_probe_k_rejected_cal_does_not_leak_parquet_trailing_floor(
     snaps = {
         "NVDA": SimpleNamespace(
             latest_trade=SimpleNamespace(price=125.0, size=200, timestamp=now_utc),
-            latest_quote=SimpleNamespace(bid_price=124.95, ask_price=125.05),
+            latest_quote=SimpleNamespace(timestamp=now_utc, bid_price=124.95, ask_price=125.05),
             minute_bar=bars_nvda[-1],
             daily_bar=SimpleNamespace(open=120.0, close=125.0, volume=18_000_000, vwap=122.75),
             previous_daily_bar=SimpleNamespace(close=118.0, volume=8_000_000),

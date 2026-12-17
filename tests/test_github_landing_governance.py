@@ -4755,302 +4755,128 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49657430512,
+        "run_id": 49826084146,
         "run_attempt": 1,
-        "head_sha": "5753b4cbe4687481f5bb37ffefc7bc5ce51e9684",
-        "checkout_sha": "5753b4cbe4687481f5bb37ffefc7bc5ce51e9684",
-        "tree_sha": "c3436f508d7d6b7632b5e3520ed9f79b71b227eb",
-        "completed_at": "2026-12-15T22:10:42Z",
+        "head_sha": "9a2588fe496f6b2734756c9212e04f55021572c8",
+        "checkout_sha": "9a2588fe496f6b2734756c9212e04f55021572c8",
+        "tree_sha": "d1cec5a10b83de2f86afab7a7fb0779682f7e187",
+        "completed_at": "2026-12-16T15:10:26Z",
         "expected_shard_count": 5,
-        "pair_count": 9801,
-        "pairs_sha256": "a0a620fb9ade5ae7023736a4c37781376c105407085e834549e65485841ee314",
+        "pair_count": 10035,
+        "pairs_sha256": "10cf87266ad93cdb051f55c721e5194ddb4c4041077892190ab06fd48e566ad3",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49657430512,
+                "source_run_id": 49826084146,
                 "shard_index": 1,
-                "job_id": 152946743888,
+                "job_id": 153521603359,
                 "job_conclusion": "success",
-                "artifact_id": 16937115766,
-                "zip_sha256": "7da13d07bba3a8dcfb4407647a0e912d05ca43eacf59b137469acc86f5b39326",
-                "xml_sha256": "38f1f4e96e46f2d4fb0ec3079e8f1fd0d8e3ba68b1a792dddb593d497308fa98",
-                "classed_node_count": 1955,
+                "artifact_id": 17014617928,
+                "zip_sha256": "e867fd9077e1087a7f6ad7a86c46c9e425d5544e0e8489080807ac7114b554b5",
+                "xml_sha256": "fb8c61a8929bc1db1971ff862d3e5f3e69f663594e44dac9a1075c6b291d772d",
+                "classed_node_count": 2004,
                 "shard_pairs_sha256": (
-                    "0ae4316fc6369f521d31ae0b5467acec361dd3297f9be11ae878f30efaf7dfb4"
+                    "597ca69d75d1828f54a36d931ec19adf812839d93032698fd7c10f1d10776879"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49657430512,
+                "source_run_id": 49826084146,
                 "shard_index": 2,
-                "job_id": 152946743848,
+                "job_id": 153521603490,
                 "job_conclusion": "success",
-                "artifact_id": 16935162599,
-                "zip_sha256": "53a54e1a1d05f580ec7e30e66f4d2059293cba18f69201a29b0b258077626dca",
-                "xml_sha256": "780f9deba115ab1b37ae4ac0c1a8519437c9e319181febbac45c4ebf0053d78d",
-                "classed_node_count": 1956,
+                "artifact_id": 17015756501,
+                "zip_sha256": "1a8ee49e35afa27f60b668a5de15f2afbf904913de388618a7faf92c68ae3786",
+                "xml_sha256": "808067aee933f00a4b685fa1c1683ec022edd95b2e88497e5a926d745145d85c",
+                "classed_node_count": 2013,
                 "shard_pairs_sha256": (
-                    "52a616f776af76f9846c494ce1e1301b6bcaf0dc77e1cb30b6253c1d4f90db2a"
+                    "b25720726f1bb1736153f9e062e75d8b6a216c35c59ab435d6aeb62be833e8e2"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49657430512,
+                "source_run_id": 49826084146,
                 "shard_index": 3,
-                "job_id": 152946743696,
+                "job_id": 153521603538,
                 "job_conclusion": "success",
-                "artifact_id": 16936625313,
-                "zip_sha256": "503e8317c53af07df293ff5947546525dca1fd556ffe1eef2b9fa5a891e261c6",
-                "xml_sha256": "49866562e3df972a210239b6b03cc0b009dde2542173313d12d453f302a018cf",
-                "classed_node_count": 1957,
+                "artifact_id": 17015541056,
+                "zip_sha256": "0369c148508e0ec601b3df14abd61823a0f62c6ddb09e78f600a2ce18abfb4e5",
+                "xml_sha256": "d2bf344f3f2b3f25e2bd2c596e5f9ff32f30ffe4c03c5f8d567caafd82baddfd",
+                "classed_node_count": 2005,
                 "shard_pairs_sha256": (
-                    "36ec96ce7e603d506625fe1a84b35cd16a03901ec6a855656410474f318ac074"
+                    "de928412909f163e8ba28c589050645d134670130138d1df0e3d60272c76ce3b"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49657430512,
+                "source_run_id": 49826084146,
                 "shard_index": 4,
-                "job_id": 152946743808,
+                "job_id": 153521603613,
                 "job_conclusion": "success",
-                "artifact_id": 16936945765,
-                "zip_sha256": "f843ace0f9150438b947f6d98b78e2559fe25a368962e63a098eafbb076c761f",
-                "xml_sha256": "1cfe578ac045960f8c998d7535c2d66b5ed82409ee4174f864ed8262ab542191",
-                "classed_node_count": 1976,
+                "artifact_id": 17015716113,
+                "zip_sha256": "f36793cb0ca5ccafd53bfd89c249e98601686e57a407d37ce459f5f01efb09e1",
+                "xml_sha256": "cc1dfd99bc0fe2d7b67c22bf26bb921e9b2349672c2cf083fd73fa621b75dd65",
+                "classed_node_count": 2006,
                 "shard_pairs_sha256": (
-                    "46ed0e25737b804f6e281a00d861e39b65ecbc8e588b0fa3079ad5f0a93cabd6"
+                    "34e676edf57dbb74293c831c81a93a3855544f047f39f1d2e1a404fbe407faf0"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49657430512,
+                "source_run_id": 49826084146,
                 "shard_index": 5,
-                "job_id": 152946743680,
+                "job_id": 153521603312,
                 "job_conclusion": "success",
-                "artifact_id": 16936966087,
-                "zip_sha256": "0dc1a7229a308eee7292bc9a9d89365a6a2c92e3003f252da82e7473550af310",
-                "xml_sha256": "e31b4b1b733559bd1f28e7d9782980556207cfe04e7a1a62f9113438334672cc",
-                "classed_node_count": 1957,
+                "artifact_id": 17013737707,
+                "zip_sha256": "e500966844792d19a48d84cc1ecfdc5882d5715cbac23f5e8d14840e7db7c9b1",
+                "xml_sha256": "c72da63761e26a1f321fa9dbbe267d7a04b74e23c5c523e386f699c0041aaba3",
+                "classed_node_count": 2007,
                 "shard_pairs_sha256": (
-                    "a938e0060c54649014e39017aacaa17163bccc7e4f4621aaed220e25641bec15"
+                    "9fc30319b6428b3c13a4dd9d7d3db93a6197af3781e622363e9c7c07dd6a33ae"
                 ),
             },
         },
-        "provenance_sha256": "41548c05e741d8c1813847e166d7b94619b1cc8a8261d08d577160302a46437b",
+        "provenance_sha256": "f970260ecca76ed060b12b0483bbbfb50cc32ffef67e960414df55f7f5ef3a22",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            "python -m pytest -p no:xdist -q --junitxml=.github/test-durations-delta.xml "
-            "tests/test_item1143_publication.py "
-            "tests/test_wave24_net_pf_mlflow_mapie_aci.py"
+            'env -i PATH="$PWD/.venv/bin:/usr/bin:/bin" HOME="$base" TMPDIR="$TMPDIR" '
+            "LANG=C.UTF-8 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 "
+            "NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 "
+            "VECLIB_MAXIMUM_THREADS=1 NUMBA_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 "
+            "DO_NOT_TRACK=true MLFLOW_DISABLE_TELEMETRY=true "
+            "LITELLM_LOCAL_MODEL_COST_MAP=True nice -n 19 .venv/bin/python -m pytest -p "
+            'no:xdist -p no:cacheprovider --basetemp="$base/pytest" --tb=short -q '
+            "--junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py "
+            '&& sed -i -E \'s/ hostname="[^"]*"//\' .github/test-durations-delta.xml'
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-15T23:24:12.560963+00:00",
-        "base_pair_count": 9801,
-        "base_pairs_sha256": "a0a620fb9ade5ae7023736a4c37781376c105407085e834549e65485841ee314",
-        "unchanged_pair_count": 9801,
+        "measured_at": "2026-12-16T22:06:31Z",
+        "base_pair_count": 10035,
+        "base_pairs_sha256": "10cf87266ad93cdb051f55c721e5194ddb4c4041077892190ab06fd48e566ad3",
+        "unchanged_pair_count": 10035,
         "added_node_ids": [
-            "tests/test_item1143_publication.py::test_cli_parity_and_failed_commit",
-            "tests/test_item1143_publication.py::test_full_pre_slice_publication",
-            "tests/test_item1143_publication.py::test_generation_and_boundary_rejection",
-            "tests/test_item1143_publication.py::test_guard_publication_targets",
-            "tests/test_item1143_publication.py::test_handoff_does_not_republish_prior_feed[1]",
-            "tests/test_item1143_publication.py::test_handoff_does_not_republish_prior_feed[2]",
-            (
-                "tests/test_item1143_publication.py::"
-                "test_legacy_pair_rejection_and_same_scan_observations"
-            ),
-            "tests/test_item1143_publication.py::test_observed_zero_then_expiry",
-            "tests/test_item1143_publication.py::test_post_visibility_publication[1]",
-            "tests/test_item1143_publication.py::test_post_visibility_publication[2]",
-            ("tests/test_item1143_publication.py::test_replay_count_clock_and_schema_fail_closed"),
-            (
-                "tests/test_item1143_publication.py::"
-                "test_signed_change_at_display_limit[1040.01-1040.01-AAAA-False]"
-            ),
-            (
-                "tests/test_item1143_publication.py::"
-                "test_signed_change_at_display_limit[1040.01-1040.01-AAAA-True]"
-            ),
-            (
-                "tests/test_item1143_publication.py::"
-                "test_signed_change_at_display_limit[1040.01-1040.04-ZZZZ-False]"
-            ),
-            (
-                "tests/test_item1143_publication.py::"
-                "test_signed_change_at_display_limit[1040.01-1040.04-ZZZZ-True]"
-            ),
-            (
-                "tests/test_item1143_publication.py::"
-                "test_signed_change_at_display_limit[959.96-959.99-ZZZZ-False]"
-            ),
-            (
-                "tests/test_item1143_publication.py::"
-                "test_signed_change_at_display_limit[959.96-959.99-ZZZZ-True]"
-            ),
-            "tests/test_item1143_publication.py::test_unavailable_and_cli_preservation",
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_account_costs_without_notionals_and_invalid_attribution"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_account_input_fingerprint_distinguishes_equal_summaries"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_aci_disarms_an_unbounded_forecast_and_recovers"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_all_long_interest_and_stock_borrow_attribution"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_bad_accounting_evidence_is_rejected"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_cost_bridge_matches_per_side_tca_and_weak_gate"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_four_arm_walk_forward_metrics_and_digest"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_local_mlflow_run_and_manifest_artifact_pointer"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_fails_run_on_artifact_corruption"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_permits_local_tracking[./mlruns]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_permits_local_tracking[http://127.0.0.1:5000]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_permits_local_tracking[https://localhost/mlflow]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_deleted_experiment"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_remote_artifact_store_on_local_tracker"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_remote_tracking_before_staging[//example.invalid/mlruns]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_remote_tracking_before_staging"
-                "[\\\\\\\\example.invalid\\\\mlruns]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_remote_tracking_before_staging[databricks]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_remote_tracking_before_staging"
-                "[file://example.invalid/mlruns]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_remote_tracking_before_staging"
-                "[http://127.0.0.1@example.invalid]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_remote_tracking_before_staging"
-                "[http://localhost.example.invalid]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_remote_tracking_before_staging"
-                "[https://example.invalid/mlflow]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_remote_tracking_before_staging"
-                "[https://example.invalid@localhost]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_mlflow_refuses_remote_tracking_before_staging[s3://bucket/mlruns]"
-            ),
-            ("tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_mlflow_undefined_pf_remains_null"),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_net_pf_etb_regulatory_fees_and_origin_reconciliation"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_pf_zero_denominators_and_costs_crossing_zero"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_report_binds_inputs_and_config_even_with_identical_metrics"
-            ),
-            "tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_risk_kernel_sha256",
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_sequential_aci_matches_upstream_before_and_after_miss"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_sequential_clocks_fail_closed_and_reject_refit_leakage"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_shadow_counts_unbounded_coverage_without_admitting_orders"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_shadow_fractional_size_normalizes_expectancy"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_shadow_interval_endpoints_are_misses[lower_bound_bps]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_shadow_interval_endpoints_are_misses[upper_bound_bps]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_shadow_rejects_future_labels_and_sector_data"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_shadow_rejects_invalid_size[-0.01]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_shadow_rejects_invalid_size[1.01]"
-            ),
-            ("tests/test_wave24_net_pf_mlflow_mapie_aci.py::test_shadow_rejects_invalid_size[NaN]"),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_signed_charge_reversals_and_in_kind_cfee[amount]"
-            ),
-            (
-                "tests/test_wave24_net_pf_mlflow_mapie_aci.py::"
-                "test_signed_charge_reversals_and_in_kind_cfee[amount_usd]"
-            ),
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_adopted_external_position_exit_stays_named_residual_out_of_pnl",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_attributed_fill_on_conflict_do_nothing_never_written_twice",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_backfill_since_anchor_defaults_dry_run_and_reconciles_synthetic_fixture",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_cursor_interruption_between_ledger_and_cursor_both_orders",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_cursor_replay_of_same_page_no_doubled_attribution",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_cursor_same_timestamp_pair_no_lost_or_doubled_attribution",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_cursor_unrecognized_fill_before_recognized_fill_on_same_page",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_entry_hold_recorder_writes_one_record_per_hold",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_matched_publication_shared_generation_refusal_and_pass",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_observer_deferred_publication_avoids_not_checked_during_scan",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_old_format_exit_pyr_and_exit_frac_written_unattributed_in_lane_totals_out_of_per_entry",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_performance_manifest_surfaces_entry_hold_positions_and_unprotected_reason",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_reconcile_fills_attributes_new_exit_pyr_and_exit_frac_and_execution_emits_stem",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_reconcile_fills_attributes_noesis_pyr_add_to_parent_entry",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_unrecognized_fill_parks_as_open_fault_and_cursor_never_passes_unparked",
         ],
         "removed_node_ids": [],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "c868ace9aaeeb0efccfd5a6161501438af3dee8462956154e38ff9083b459833",
-        "delta_pairs_sha256": "abd92c9e8dff9336742dbc365e8b5e4f97cb1e3db47391a80745d6e768c5828c",
+        "junit_xml_sha256": "5a86a449457ba9ccb49689e98e5c12bef3c0a42a198162267c0881f03d3b9a14",
+        "delta_pairs_sha256": "9cb87f4d1273cc43d28c69245e5be3527976cc8923549bb53d5d4b96ffb80754",
     },
-    "pair_count": 9859,
-    "pairs_sha256": "2afc82678049a53c2ebf4a97fd971f6a25692933355d3d5c8dc8e230edf7712d",
-    "provenance_sha256": "1bfccd2344a5ca5e08c56cff3311d4709278caf3d20879aafe51cf2b805f66d4",
+    "pair_count": 10050,
+    "pairs_sha256": "1cbd653feaf9f6b98fa80ea7e59d33b4d32ee14bc002ad9a8f0b3b21e66bbb6d",
+    "provenance_sha256": "f34173a5ccf1b9e34997e2929cf28da058b9433f8837aa5367b07dd84324177f",
 }
 
 

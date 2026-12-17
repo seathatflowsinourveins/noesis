@@ -1066,6 +1066,76 @@ def test_ps1_gate7_green_states_its_scope_and_nothing_more() -> None:
     }
 
 
+# Item 899 path identity: each compared value is the raw selected one, matched against
+# Z:\sota-data with StringComparison.OrdinalIgnoreCase, so only letter case may differ.
+# Expected results are literal, never values computed by the gate under test.
+_GATE7_IDENTITY_VALUES = [
+    _GATE7_ROOT,
+    "z:\\SOTA-DATA",
+    "Z:\\sota-data ",
+    "Z:\\sota-date",
+    "Z:\\sota-\N{SOFT HYPHEN}data",
+    "Z:\\sota-\N{ZERO WIDTH SPACE}data",
+]
+_GATE7_IDENTITY_IDS = [
+    "identical",
+    "case_only",
+    "trailing_ascii_space",
+    "changed_character",
+    "embedded_soft_hyphen",
+    "embedded_zero_width_space",
+]
+
+
+# Each persisted input with a correct process value.
+@pytest.mark.parametrize(
+    ("persisted", "persisted_ok"),
+    list(zip(_GATE7_IDENTITY_VALUES, [True, True, False, False, False, False], strict=True)),
+    ids=_GATE7_IDENTITY_IDS,
+)
+def test_ps1_gate7_persisted_ok_compares_the_raw_value_ignoring_case_only(
+    persisted: str, persisted_ok: bool
+) -> None:
+    (out,) = _gate7(_gate7_scenario(user=persisted, process=_GATE7_ROOT))
+    report = out["gate"]["variables"][_GATE7_VAR]
+    assert report["persisted"] == persisted, out
+    assert report["persisted_ok"] is persisted_ok, out
+    assert report["session_stale"] is False, out
+    assert out["gate"]["ok"] is persisted_ok, out
+
+
+# Each process input with correct persistence and a real directory: reported, never failed.
+@pytest.mark.parametrize(
+    ("process", "session_stale"),
+    list(zip(_GATE7_IDENTITY_VALUES, [False, False, True, True, True, True], strict=True)),
+    ids=_GATE7_IDENTITY_IDS,
+)
+def test_ps1_gate7_session_stale_compares_the_raw_value_and_cannot_veto(
+    process: str, session_stale: bool
+) -> None:
+    (out,) = _gate7(_gate7_scenario(user=_GATE7_ROOT, process=process))
+    report = out["gate"]["variables"][_GATE7_VAR]
+    assert report["process"] == process, out
+    assert report["session_stale"] is session_stale, out
+    assert report["persisted_ok"] is True, out
+    assert report["real_directory"] is True, out
+    assert out["gate"]["ok"] is True, out
+    assert out["failures"] == []
+    assert out["probes"] == [_GATE7_ROOT]
+
+
+# A blank User falls back to Machine, and the selected Machine value is compared raw.
+def test_ps1_gate7_blank_user_keeps_the_padded_machine_value_raw() -> None:
+    padded = "Z:\\sota-data "
+    (out,) = _gate7(_gate7_scenario(user="   ", machine=padded, process=_GATE7_ROOT))
+    report = out["gate"]["variables"][_GATE7_VAR]
+    assert report["persisted"] == padded, out
+    assert report["persisted_ok"] is False, out
+    assert report["session_stale"] is False, out
+    assert report["real_directory"] is True, out
+    assert out["gate"]["ok"] is False, out
+
+
 def test_ps1_names_no_retired_disk_z_checkout_or_workspaces_gate_path() -> None:
     text = PREFLIGHT_PS1.read_text(encoding="utf-8")
     assert "Z:\\noesis" not in text

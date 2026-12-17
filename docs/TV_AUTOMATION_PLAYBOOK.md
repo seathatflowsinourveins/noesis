@@ -6,25 +6,27 @@ Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & p
 
 ## 1. Compliance, Paper-Only & Stage-5 Venue Posture
 
+[ADR-0050](adr/ADR-0050.md) permits personal display only under [TradingView §§3, 12 and 27](https://www.tradingview.com/policies/). The local diagnostics below require independently authorized original synthetic inputs. No extraction, scraping, MCP collection, webhooks, routing, execution or changes to protected lists. The operating commands in section 6 describe existing interfaces outside that scope and grant no permission to run them.
+
 - **Non-Repainting Pine v6:** All 4 scripts in `pine/` enforce `barstate.isconfirmed`, `gaps=barmerge.gaps_off`, and `lookahead=barmerge.lookahead_off`.
 - **Fail-Closed Alert Bridge:** Every inbound alert validates against Draft 2020-12 `src/tier0_sota/tv/schema_v1.json` in `src/tier0_sota/tv/bridge.py` (`TvAlertV1`, `extra="forbid"`) with `qty = 1`, `semi_auto_confirmed = false`, `60s` re-entry cooldown, exact `Decimal` Rule-612 inward stops (`<= 2.00%` cap, Z3-proven in `evals/formal_risk_z3.py`), `MAX_INPUT_AGE_MS = 900_000` (15m) on `--live-intake`, and fail-closed live endpoint refusal (`paper-api` / Paper `:4002` only).
-- **Zero Custom HTTP Server & Zero CDP Boundary:** `rules/zero_self_invention.yml` (`no-custom-dashboard-server`, `no-raw-http-socket-in-src`) prohibits custom Python HTTP webhook servers, and [ADR-0027](adr/ADR-0027.md) blocks TradingView Desktop CDP attachment (`:9223`), unofficial scrapers, and proprietary SaaS webhook relays (including TradersPost's commercial SaaS relay). For official first-party watchlist CRUD, alert management, and Pine v6 compilation/backtesting without CDP, connect TradingView's hosted Streamable HTTP + OAuth 2.1 MCP (`https://mcp.tradingview.com/mcp`) at the user/IDE level (see Section 7). Live auto-refreshing analytics run via upstream `L10` portals (`FINOS Workspace :1420`, `OpenBB :16902`, `Caddy :8793/tv_sota_pack/`, `DuckDB SQL UI :4213`, `Grafana :3001`, `Dagster :3000`).
+- **Zero Custom HTTP Server & Zero CDP Boundary:** `rules/zero_self_invention.yml` (`no-custom-dashboard-server`, `no-raw-http-socket-in-src`) prohibits custom Python HTTP webhook servers, and [ADR-0027](adr/ADR-0027.md) blocks TradingView Desktop CDP attachment (`:9223`), unofficial scrapers, and proprietary SaaS webhook relays (including TradersPost's commercial SaaS relay). Section 7 describes connector restrictions. Configured loopback destinations include (`FINOS Workspace :11420`, `OpenBB :16900`, `Caddy :18793/tv_sota_pack/`, `DuckDB SQL UI :4213`, `Grafana :13001`, `Dagster :13000`).
 - **Paper-Only Capacity vs Dormant Stage-5 Reference Spec (`src/tier0_sota/engine.py:EXECUTION_VENUE_PROFILES`, [ADR-0020](adr/ADR-0020.md)):**
 
 | Venue Profile | Environment | Rate Limit | Exit Reserve | Status |
 |---|---|---:|---:|---|
-| `ALPACA_PAPER_1000` (`PA1..PA3`) | `PAPER` | `1,000 rpm` / `25 rps` / lane (`3,000 rpm` total) | `100 rpm` / lane | Active default (`TIER0_ALPACA_RPM=1000` / `resolve_alpaca_paper_venue_profile()`, `6,000 rpm` combined Paper Farm, `paper_only = true`, `fnox --profile paper`) |
-| `ALPACA_PAPER_200` (`PA1..PA3`) | `PAPER` | `200 rpm` / lane (`600 rpm` total) | `20 rpm` / lane | Explicit opt-down (`TIER0_ALPACA_RPM=200` / `PaperFarmCoordinator(alpaca_rate_budget_max_rpm=None)` backward-compat, `paper_only = true`) |
-| `IBKR_PAPER_4002` (`IBKR_DU_4002`) | `PAPER` | `3,000 rpm` (`50 rps`) | `300 rpm` | Active 24/5 overnight paper (`6,000 rpm` combined with `ALPACA_PAPER_1000` / `3,600 rpm` at `ALPACA_PAPER_200`) |
+| `ALPACA_PAPER_1000` (`PA1..PA3`) | `PAPER` | `1,000 rpm` / `25 rps` / lane (`3,000 rpm` total) | `100 rpm` / lane | Bash launcher default (`TIER0_ALPACA_RPM=1000` / `resolve_alpaca_paper_venue_profile()`, `6,000 rpm` combined Paper Farm, `paper_only = true`, `fnox --profile paper`) |
+| `ALPACA_PAPER_200` (`PA1..PA3`) | `PAPER` | `200 rpm` / lane (`600 rpm` total) | `20 rpm` / lane | Standalone fallback (`TIER0_ALPACA_RPM=200` / `PaperFarmCoordinator(alpaca_rate_budget_max_rpm=None)` backward-compat, `paper_only = true`) |
+| `IBKR_PAPER_4002` (`IBKR_DU_4002`) | `PAPER` | `3,000 rpm` (`50 rps`) | `300 rpm` | Overnight paper profile (`6,000 rpm` combined with `ALPACA_PAPER_1000` / `3,600 rpm` at `ALPACA_PAPER_200`) |
 | `ALPACA_LIVE_PRO_LINE_1000` | `LIVE` ([ADR-0029](adr/ADR-0029.md)) | `1,000 rpm` (`25 rps`) | `100 rpm` | **Tier 1 & Tier 2 standing** (`just live-telemetry`, `just live-up`, `just tv-confirm-live <alert_id>`, `fnox --profile live`); **Tier 3 fail-closed** (`live_execution_enabled = false`, Key A `merit.py` + Key B `LIVE_EXECUTION_ENABLED`). `IBKR_LIVE_3000`, `ALPACA_LIVE_ELITE_SMART_ROUTER`, and `:4001/:7496/:8798/:8796` remain **hard-refused**. |
 
 ---
 
-TV launchers supply `TIER0_ALPACA_RPM=1000` by default. Standalone tickets use Paper Farm’s standard 200 RPM profile when the setting is missing or invalid. Paper Farm validates configured profile names and numeric limits.
+The Bash tickets, handles and E2E launchers supply `TIER0_ALPACA_RPM=1000` by default. Standalone tickets use Paper Farm’s standard 200 RPM profile when the setting is missing or invalid. Paper Farm validates configured profile names and numeric limits.
 
 ## 2. Four-Script Non-Repainting Pine v6 Suite (`pine/*.pine`)
 
-The four scripts expose **48 executable `alertcondition()` hooks** in the order below (`26/0/4/18`). Strategy order-fill messages and `alert()` calls are counted separately. The strategy retains `calc_on_order_fills=true` for immediate fill protection and isolates fill recalculations from confirmed-bar decisions. Keep telemetry-only defaults.
+The four scripts expose **48 display-only `alertcondition()` hooks** in the order below (`26/0/4/18`). Two comments bring the text count to 50. Strategy order-fill messages and `alert()` calls are counted separately. The strategy retains `calc_on_order_fills=true` for immediate fill protection and isolates fill recalculations from confirmed-bar decisions. Keep telemetry-only defaults.
 
 | Script | Kind / Pane | Role & Alert Emission |
 |---|---|---|
@@ -37,17 +39,24 @@ The four scripts expose **48 executable `alertcondition()` hooks** in the order 
 
 ## 3. Ticket Pack Outputs & Auto-Synced Portals
 
-Every 60s via WSL2 systemd `tier0-paper-farm-observe.timer` (or on demand via `just tv-sync` / `just paper-farm`), `src/tier0_sota/live/runner.py` invokes `src/tier0_sota/tv/tickets.py:refresh_tickets_from_paths()` and writes the ticket pack into `Z:\sota-data\manifests\tv_sota_pack\` (served read-only at `http://127.0.0.1:8793/tv_sota_pack/`):
+With the configured 45-second WSL2 `tier0-paper-farm-observe.timer` or on demand, `src/tier0_sota/live/runner.py` invokes `src/tier0_sota/tv/tickets.py:refresh_tickets_from_paths()` and writes the ticket pack under the native `$TIER0_DATA_ROOT/manifests/tv_sota_pack/` (configured read-only loopback URL `http://127.0.0.1:18793/tv_sota_pack/`):
 
 1. The ticket pack retains the movers-first, landscape extreme movers and high-liquidity mid/large cap section files. The display publisher owns the private six-section watchlist and v2 sync payload. A reader must verify both files and their matching receipts before using the display.
 2. `live_half_auto_tickets.json` + `LIVE_HALF_AUTO_ORDER_TICKETS.md` — Active extreme-mover tickets (strict `<60s` bar freshness + XNYS session match, `TvAlertV1`-validated) + standby Rule-612 presets + manual Pine staged section.
 3. `tv_order_presets.json` + `TV_ORDER_PRESET_CARDS.md` — `3 x 4` NATR×Session matrix, 8 Omni presets, 4-tier R-lock ladder, copy-ready TV Order Panel cards, and venue order-handle parity metadata (`6,000 rpm` Paper Farm with `ALPACA_PAPER_1000` + `IBKR_PAPER_4002` / `3,600 rpm` at `ALPACA_PAPER_200`; `ALPACA_LIVE_PRO_LINE_1000` `1,000 rpm` ADR-0029 Tier 1–2 standing / Tier 3 gated).
 4. `staged_scan_presets.json` — Scanner-owned `tier0.staged-tv-presets.v1` snapshot (isolated from manual history).
 5. `staged_tv_presets.json` — Manual/Pine alert bridge history (`alert_id`-deduplicated, `semi_auto_confirmed = false`, `qty = 1`).
-6. `finos_tv_cockpit.json` supplies display rows to stock AG Grid / FINOS (`http://127.0.0.1:1420/`). OpenBB serves the catalog at `http://127.0.0.1:16902/widgets.json` with **34 widgets / 6 tabs**. [Tab #6](adr/ADR-0050.md) shows advisory five-pillar ranks and eleven-sector rotation.
-7. `tv_compounding_manifest.json` — Deterministic counts, Paper Farm lane mapping, and 4-script SHA-256 digests feeding `paper_farm_live_performance_manifest.json`, Dagster (`:3000`), Grafana (`:3001`), `nautilus-engine` MCP, and `just reflect` (MLflow/Optuna/DSPy/XERJ).
+6. Keep [five-pillar research](adr/ADR-0052.md) offline. No sector, peer, classification or composite display or rank-derived action is authorized.
+7. `tv_compounding_manifest.json` — Deterministic counts, Paper Farm lane mapping, and 4-script SHA-256 digests feeding `paper_farm_live_performance_manifest.json`, Dagster (`:13000`), Grafana (`:13001`), `nautilus-engine` MCP, and `just reflect` (MLflow/Optuna/DSPy/XERJ).
 8. `tv_half_auto_audit.duckdb` + `tv_staged_presets.parquet` — 30-column DuckDB audit log (incl. `venue_profile` and `status`) + atomic read-only Parquet mirror for DuckDB SQL UI (`http://127.0.0.1:4213/`).
-9. `tier0_omni_sota_24x5.pine`, `tier0_sota_strategy_24x5.pine`, `tier0_market_regime.pine`, `tier0_darkpool_uv_buildup.pine` — SHA-256 synced pack copies.
+9. `tier0_omni_sota_24x5.pine`, `tier0_sota_strategy_24x5.pine`, `tier0_market_regime.pine`, `tier0_darkpool_uv_buildup.pine` — Local pack copies. The Bash sync checks the four files against the committed Git tree and refuses redirected, incomplete or unexpected Pine sets. A local hash cannot prove cloud parity.
+10. `finos_tv_cockpit.json` contains the local cockpit summary.
+
+### Optional offline diagnostics
+
+[ADR-0050](adr/ADR-0050.md) limits this path to original synthetic fixtures in a separate scratch pack. The ordinary refresh reports unavailable without these inputs. Never point the offline export at an operational pack. No scheduler or collector supplies these fixtures.
+
+In the publisher CLI, `publish-diagnostics` takes `--movers`, `--release-dir`, private `--out-dir` and `--state-dir`, `--fixtures` (explicit arrays named `events`, `bars`, `seconds`), `--authorization` and its independently supplied `--authorization-sha256`. The authorization binds both input hashes, a source reference, the synthetic scope, issue time and expiry. The returned digest pins `tv_diagnostics_receipt.json`. Pass it as `--diagnostics-sha256` with `--diagnostics-dir` to the ticket refresh CLI using the same scan. It verifies `alert_after_performance_manifest.json`, `alert_after_performance.parquet` and `subminute_alert_receipts.json` before listing the files. Empty arrays are explicit measurements only within a verified fixture generation. No delivery or order authority follows.
 
 ---
 
@@ -69,7 +78,7 @@ Every 60s via WSL2 systemd `tier0-paper-farm-observe.timer` (or on demand via `j
 
 ### Layout C — 2-Pane 24/5 Overnight Monitor (`20:00–04:00 ET`, IBKR)
 
-From December 6, 2026, the Pine strategy and ticket presets use the bar-close or ticket clock in New York. The overnight badge reads `20:00-21:00 BOATS-ONLY` until 20:59 ET and `21:00-04:00 SIP 23x5` from 21:00 ET. BOATS remains the Alpaca fallback during SIP hours. Before cutover the full overnight window uses BOATS. The schedule cannot verify which feed supplied a quote. See [ADR-0013](adr/ADR-0013.md) and [ADR-0051](adr/ADR-0051.md).
+`LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE` uses Omni and Darkpool on the left and Regime on the right. The strategy is separate. IBKR schedules `ibkr_overnight` with no BOATS fallback. Omni and Strategy show the bar period separately from the New York close event. A 19:00–20:00 bar ends at the overnight boundary and a 20:00–21:00 bar ends at the SIP boundary. Pine has no XNYS calendar verification. Use the ticket engine for holiday closures. For Alpaca from December 6, 2026, the close event determines the displayed schedule. The overnight badge reads `20:00-21:00 BOATS-ONLY` until 20:59 ET and `21:00-04:00 SIP 23x5` from 21:00 ET. BOATS remains the Alpaca fallback during SIP hours. Before cutover the full overnight window uses BOATS. The schedule cannot verify which feed supplied a quote. See [ADR-0013](adr/ADR-0013.md) and [ADR-0053](adr/ADR-0053.md).
 
 - **Left (`65%`):** Active Mover (`1m`, Ext Hours ON) with `OVERNIGHT_24X5_IBKR` (`<= 1.00%` stop cap, `50 bps` `STOP_LIMIT` collar).
 - **Right (`35%`):** `AMEX:SPY` or `NASDAQ:SOXX` (`5m`) with `T0_MKT_STATUS`.
@@ -99,7 +108,7 @@ From December 6, 2026, the Pine strategy and ticket presets use the bar-close or
 ### WSL2 / Linux (`scripts/tv_console.sh` + `justfile` — Recommended)
 
 ```bash
-# 1. One-shot live SIP scan + preset bundle + full 15-file tv_sota_pack refresh (paper-only, zero 60s gap)
+# 1. Request a scan, preset bundle and local pack refresh. Check source and freshness separately.
 just tv-sync
 
 # 2. Land tv_sota_pack, SHA-sync all 4 Pine scripts, and copy tier0_omni_sota_24x5.pine to clipboard
@@ -129,7 +138,7 @@ bash scripts/tv_console.sh confirm-paper <16-hex-alert-id> --qty 1
 just tv-confirm-live <16-hex-alert-id> --tv-qty 1 --dry-run
 bash scripts/tv_console.sh confirm-live <SYMBOL> --dry-run --qty 1
 
-# 7. Audit DuckDB summary, inspect live portals, and run TV E2E gate
+# 7. Audit the local summary, list configured portals, and run the offline TV checks
 bash scripts/tv_console.sh audit
 bash scripts/tv_console.sh portals
 just tv-e2e
@@ -146,58 +155,16 @@ tv-presets                                     # Display copy-ready TV Order Pre
 tv-ingest -Clipboard -Venue IBKR -LiveIntake   # Validate & stage TV alert JSON from clipboard
 tv-stage -Symbol NVDA -Side SELL -Price 146.85 -StopPrice 148.68 -NatrPct 0.012
 tv-confirm-paper -AlertId <16-hex-alert-id> -DryRun   # Paper-only fnox --profile paper precheck
-tv-portals                                     # Open FINOS :1420, OpenBB :16902, Grafana :3001, Dagster :3000, DuckDB :4213, Caddy :8793
-tv-e2e                                         # Run ruff, ty, and pytest tests/test_tv_automation.py
+tv-portals                                     # Open configured loopback URLs for FINOS :11420, OpenBB :16900, Grafana :13001, Dagster :13000, DuckDB :4213, Caddy :18793
+tv-e2e                                         # May attempt a paper observation and refresh before optional checks
 ```
+
+Bash `portals` prints URLs. PowerShell `tv-portals` opens them. Bash `e2e` reports INCOMPLETE for skipped steps, while `just tv-e2e` runs the offline checks only. PowerShell `tv-e2e` can print PASS after `-SkipTests`, `-SkipLiveScan`, an unavailable key or a failed observation. Check the individual steps. PowerShell leaves the standalone 200 RPM default in effect without explicit configuration. Its `tv-sync-pine` copies every matching Pine file and prints destination hashes without the Bash tree check.
 
 > **Note:** On Windows, if the checkout's `.venv\Scripts\python.exe` is out of sync, `scripts/tv_console.ps1` automatically falls back to `uv run --no-sync python` or prints actionable repair/WSL2 instructions.
 
 ---
 
-## 7. TradingView MCP Connectors (Official OAuth 2.1 + Zero-CDP MIT Companions)
+## 7. TradingView connector restrictions
 
-### 7.1 Official TradingView First-Party MCP (`https://mcp.tradingview.com/mcp`)
-
-- **Transport, Auth & Plan:** Official TradingView hosted **Streamable HTTP + OAuth 2.1** MCP (`https://mcp.tradingview.com/mcp`, **Essential+ paid plans**, **zero CDP**, zero scraping).
-- **Supported Capabilities:**
-  - **Watchlists CRUD:** `list_watchlists`, `get_watchlist`, `get_active_watchlist`, `create_watchlist`, `delete_watchlist`, `add_to_watchlist`, `remove_from_watchlist`, `update_watchlist`.
-  - **Alerts CRUD + Logs:** Create, read, update, delete TradingView alerts and inspect trigger logs.
-  - **Official Pine v6 Compiler & Backtest Lifecycle:** `validate_pine_script`, `run_pine_indicator`, `run_pine_backtest` (including **Deep Backtesting**), `search_pine_scripts`, `get_pine_script_source`, `create_pine_script`, `update_pine_script`.
-- **Explicit Execution & Order-Preset Boundary:** TradingView's official MCP does **NOT** expose native Supercharts Order Panel Presets or direct broker order execution. Executable multi-situation 24/5 lossless trailing order presets therefore remain locked inside our local `nautilus-engine` + `src/tier0_sota/tv/tickets.py` + `src/tier0_sota/live/execution.py` (`paper_only = True`, `live_execution_enabled = False`, `qty = 1`, `semi_auto_confirmed = False`).
-
-### 7.2 Exact 1-Step OAuth Connector Setup (Preserving 4-Stdio-MCP Parity)
-
-> **Parity Guardrail (`6/6` Repo Configs + Preflight):** Never add `https://mcp.tradingview.com/mcp` to `.mcp.json`, `.claude/settings.json`, `.gemini/settings.json`, `opencode.json`, `.codex/config.toml`, `.pi/mcp.json`, or the WSL2 `~/.gemini/config/mcp_config.json` 4-stdio block. All 6 repository agent configs MUST preserve exact `4`-stdio-MCP parity (`codebase-memory`, `edgartools`, `nautilus-engine`, `xerj`), enforced mechanically by `tests/test_architecture_manifest.py` and `scripts/preflight_resume.sh`. Configure TradingView MCP strictly at the **user / IDE OAuth connector** layer:
-
-1. **Antigravity (AGY):** Open **MCP Store / Connectors -> Manage MCP Servers -> Add Remote Server (Streamable HTTP)** -> enter URL `https://mcp.tradingview.com/mcp` (user-level OAuth connector; do not edit repo `.mcp.json` or `~/.gemini/config/mcp_config.json`) -> click **Connect** and approve TradingView OAuth 2.1 in your browser.
-2. **Claude (Claude.ai / Claude Desktop / Claude Code user scope):**
-   - *Claude.ai / Claude Desktop:* **Settings -> Connectors -> Add custom connector** -> URL `https://mcp.tradingview.com/mcp` -> **Connect** -> sign in via TradingView OAuth 2.1.
-   - *Claude Code CLI (user-scoped only; leaves `.mcp.json` and `.claude/settings.json` untouched):*
-
-     ```bash
-     claude mcp add --transport http --scope user tradingview https://mcp.tradingview.com/mcp
-     ```
-
-     Then run `/mcp` in Claude Code and select **Authenticate** to finish TradingView OAuth 2.1.
-3. **Cursor (user-global `~/.cursor/mcp.json`):** Open **Cursor Settings -> Tools & MCP -> Add Custom MCP** (edits user-level `~/.cursor/mcp.json` only) and add:
-
-   ```json
-   {
-     "mcpServers": {
-       "tradingview": {
-         "url": "https://mcp.tradingview.com/mcp"
-       }
-     }
-   }
-   ```
-
-   Then click **Connect / Needs Login** in Cursor's MCP panel to complete TradingView OAuth 2.1.
-
-### 7.3 Zero-CDP MIT Pine v6 Local Companion MCPs (On-Demand)
-
-For offline/local Pine v6 syntax and reference lookup without adding packages to `pyproject.toml` or modifying the 6 repo MCP configs:
-
-| Companion MCP | License | On-Demand Invocation | Scope & SPDX Firewall Rule |
-|---|---|---|---|
-| `paulieb89/pinescript-mcp` | `MIT` | `uvx pinescript-mcp` (PyPI `pinescript-mcp==0.7.7`) | Zero-CDP MIT local Pine v6 docs/syntax lookup companion MCP. |
-| `TradersPost/pine-mcp` | `MIT` | `npx -y pinescript-mcp-server` | Zero-CDP MIT Node Pine v6 **docs MCP ONLY**. TradersPost's proprietary commercial SaaS webhook relay remains **explicitly excluded** under the SPDX OSI firewall ([ADR-0027](adr/ADR-0027.md)). |
+Keep the repository’s four stdio MCP servers unchanged. This workflow has no TradingView connector step and makes no claim about hosted tool availability, compilation, alert delivery or account access. Use local source checks and synthetic fixtures. A local pack or matching digest cannot establish the state of a chart or watchlist.

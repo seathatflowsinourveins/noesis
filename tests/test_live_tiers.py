@@ -16419,6 +16419,8 @@ def test_micro_live_1share_e2e_entry_reentry_reverse_and_zero_gaps(
                 )
             }
         )
+        scan_doc["generated_at_utc"] = sim.now.isoformat()
+        (shared_dir / _SCAN_MANIFEST).write_text(json.dumps(scan_doc))
         ok_rev, reason_rev = execution.admit_pending_reverse_on_tick(
             farm=farm,
             manifest_dir=shared_dir,
@@ -17517,6 +17519,9 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
         }
     )
 
+    (manifest_dir / _SCAN_MANIFEST).write_text(
+        json.dumps({"generated_at_utc": sim.now.isoformat()})
+    )
     # 2. HTB reroute (TQQQ SHORT -> SQQQ LONG) preserves OWNER_CONFIDENCE_SCALED_LIVE_ prefix.
     pending_htb: dict[str, execution.PendingReverseCandidate] = {
         "TQQQ": execution.PendingReverseCandidate(
@@ -17561,6 +17566,7 @@ def test_wave12_p0_live_reverse_htb_reroute_origin_and_disarmer_gate(
     (manifest_dir / "live_whole_market_movers_manifest.json").write_text(
         json.dumps(
             {
+                "generated_at_utc": sim.now.isoformat(),
                 "market_indicator_mtf_sync": {
                     "block_countertrend_inverse": True,
                     "benchmark_daily_pct": {"SPY": 1.4, "QQQ": 2.9, "SOXX": 3.1},

@@ -4005,7 +4005,21 @@ skill-replay: manifest-check
       uv run --no-sync python -B "$src/scripts/workflow_replay.py" run \
         --spec "$cases/replay.yaml" --variant "$variant" --output-dir "$tmp/$variant" > "$tmp/$variant.json"
       diff -qr "$expected" "$tmp/$variant"
-      expected_steps=$(uv run --no-sync python -B -c 'import json, sys, yaml; steps = yaml.safe_load(open(sys.argv[1], encoding="utf-8"))["variants"][sys.argv[2]]["enabled_steps"]; assert isinstance(steps, list) and steps and all(type(s) is int for s in steps); print(json.dumps(steps))' "$cases/replay.yaml" "$variant")
+      expected_steps=$(uv run --no-sync python -B - "$cases/replay.yaml" "$src/workflows/swing-opportunity-daily.yaml" "$variant" <<'PY'
+    import json, sys, yaml
+    from pathlib import Path
+
+    spec, workflow = (yaml.safe_load(Path(p).read_text(encoding="utf-8")) for p in sys.argv[1:3])
+    enabled = spec["variants"][sys.argv[3]]["enabled_steps"]
+    if not isinstance(enabled, list) or not enabled or not all(type(n) is int for n in enabled):
+        sys.exit("Invalid replay enabled_steps")
+    steps = {s["step"]: s for s in workflow["steps"]}
+    executors = {s["step"]: s["executor"] for s in spec["steps"]}
+    print(json.dumps([
+        [n, steps[n]["skill"], executors[n], sorted(steps[n]["produces"])] for n in enabled
+    ]))
+    PY
+      )
       jq -se --arg variant "$variant" --argjson expected_steps "$expected_steps" '
         select(length == 1) | .[0] | select(
           type == "object" and
@@ -4016,13 +4030,10 @@ skill-replay: manifest-check
           .network_policy == "offline-input-required" and
           (.steps | type == "array" and all(.[];
             type == "object" and
-            (.step | type == "number") and
-            (.skill | type == "string" and length > 0) and
-            (.executor | type == "string" and length > 0) and
-            (.gate_policy == "continue") and
-            (.produced | type == "array" and length > 0)
-          ) and ([.[].step] == $expected_steps)) and
-          (.artifact_ids | type == "array" and length > 0)
+            ((has("status") | not) or .status == "completed") and
+            .gate_policy == "continue"
+          ) and map([.step, .skill, .executor, .produced]) == $expected_steps) and
+          .artifact_ids == ([.steps[].produced[]] | sort)
         ) | {variant, status, steps: (.steps | length)}
       ' "$tmp/$variant.json"
     done
@@ -4048,9 +4059,40 @@ e2e-offline:
     just skill-replay
     just tv-e2e
     just pine-ci
-    test ! -e "$root/manifests/adr0040_sim_e2e_manifest.json"
+    manifest="$root/manifests/adr0040_sim_e2e_manifest.json"
+    ledger="$root/manifests/adr0040_e2e_ledger.duckdb"
+    [[ "$(cd "$root/manifests" && pwd -P)" == "$root/manifests" ]] || {
+      echo "Invalid SIM output directory" >&2
+      exit 1
+    }
+    for file in "$manifest" "$ledger"; do
+      [[ ! -e "$file" && ! -L "$file" ]] || { echo "Preexisting SIM output: $file" >&2; exit 1; }
+    done
+    started=$(uv run --no-sync python -c 'from datetime import UTC, datetime; print(datetime.now(UTC).isoformat())')
     just e2e-sim
-    jq -se --arg ledger "$root/manifests/adr0040_e2e_ledger.duckdb" '
+    uv run --no-sync python - "$started" "$manifest" "$ledger" <<'PY'
+    import sys
+    from datetime import UTC, datetime, timedelta
+    from pathlib import Path
+
+    finished = datetime.now(UTC)
+    for path in map(Path, sys.argv[2:]):
+        if path.resolve(strict=True) != path or not path.is_file() or not path.stat().st_size:
+            sys.exit(f"Invalid SIM output: {path}")
+
+    from scripts.run_adr0040_real_order_e2e import Adr0040RealOrderE2EManifestV1, _compute_risk_sha256
+
+    receipt = Adr0040RealOrderE2EManifestV1.model_validate_json(
+        Path(sys.argv[2]).read_bytes(), strict=True
+    )
+    started = datetime.fromisoformat(sys.argv[1])
+    generated = datetime.fromisoformat(receipt.generated_at_utc)
+    if generated.utcoffset() != timedelta(0) or not started <= generated <= finished:
+        sys.exit("SIM timestamp outside current UTC run")
+    if receipt.risk_kernel_sha256 != _compute_risk_sha256():
+        sys.exit("SIM risk kernel digest mismatch")
+    PY
+    jq -se --arg ledger "$ledger" '
       length == 1 and (.[0] | type == "object" and
         .schema_version == "tier0.adr0040-real-order-e2e-manifest.v1" and
         .mode == "sim" and
@@ -4064,7 +4106,7 @@ e2e-offline:
         .all_shares_protected == true and
         .target_symbol_flat_after_cleanup == true and
         (.errors | type == "array" and length == 0))
-    ' "$root/manifests/adr0040_sim_e2e_manifest.json"
+    ' "$manifest"
     just test tests/test_item736_paper_k2_record_only.py tests/test_item785_paper_farm_routing.py \
       tests/test_paper_lane_strategy_assignment.py tests/test_execution_closed_loop_gates.py \
       tests/test_tv_8pm_e2e_readiness.py::test_tv_console_sh_symbol_direct_confirm_and_omni_hud_clarity \
