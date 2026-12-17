@@ -1203,17 +1203,27 @@ def _validate_injected_reflection_lm(
     _assert_omniroute_emergency_fallback_disabled(env)
     dspy_reflect, _decimal_meter, tiers_policy = _load_canonical_banked_api_guards()
     lm_type = type(reflection_lm)
-    allowed_lm_types: tuple[type[Any], ...] = (dspy.LM, dspy_reflect._BudgetGuardedFableLM)
+    allowed_lm_types: tuple[type[Any], ...] = (
+        dspy.LM,
+        dspy_reflect._BudgetGuardedFableLM,
+        dspy_reflect._BudgetGuardedGoogleOmniRouteLM,
+    )
     if lm_type not in allowed_lm_types:
         raise OmniRouteDirectPolicyError(
             "reflection_lm under omniroute-direct must be an exact dspy.LM or canonical "
-            "_BudgetGuardedFableLM instance"
+            "_BudgetGuardedFableLM / _BudgetGuardedGoogleOmniRouteLM instance"
         )
     if lm_type is dspy_reflect._BudgetGuardedFableLM:
         guard = getattr(reflection_lm, "fable_budget_guard", None)
         if not isinstance(guard, tiers_policy.PaidApiFableRuntimeBudgetGuard):
             raise OmniRouteDirectPolicyError(
                 "Guarded reflection_lm must carry a valid PaidApiFableRuntimeBudgetGuard"
+            )
+    if lm_type is dspy_reflect._BudgetGuardedGoogleOmniRouteLM:
+        google_guard = getattr(reflection_lm, "google_budget_guard", None)
+        if not isinstance(google_guard, dspy_reflect._GoogleRuntimeBudgetGuard):
+            raise OmniRouteDirectPolicyError(
+                "Guarded Google reflection_lm must carry a valid _GoogleRuntimeBudgetGuard"
             )
     if getattr(reflection_lm, "model_type", None) != "chat":
         raise OmniRouteDirectPolicyError(

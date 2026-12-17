@@ -12,6 +12,7 @@ import json
 import os
 import re
 import sys
+import threading
 import types as _py_types
 import urllib.parse
 from collections.abc import Iterable, Mapping, Sequence
@@ -34,6 +35,7 @@ if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
 from evals.decimal_meter import (  # noqa: E402
     BANKED_API_TRANSPORT_DIRECT,
     BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
+    DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL,
     DEFAULT_OMNIROUTE_LOOPBACK_BASE_URL,
     FORBIDDEN_GOOGLE_KEY_ENV_VARS,
     GOOGLE_IMPLICIT_CACHE,
@@ -43,6 +45,7 @@ from evals.decimal_meter import (  # noqa: E402
     ModelPricing,
     _validate_required_daily_budget_usd,
     compute_prompt_cache_telemetry,
+    project_google_worst_case_usd,
     resolve_banked_api_transport,
     resolve_model_pricing,
 )
@@ -1386,6 +1389,405 @@ class _BudgetGuardedFableLM(dspy.LM):
         return copied
 
 
+_GOOGLE_TOK_KEYS = ("max_tokens", "max_completion_tokens", "maxOutputTokens")
+_GOOGLE_MULT_KEYS = ("n", "num_generations", "num_choices")
+_PROTECTED_GOOGLE_COPY_ATTRS = frozenset(
+    {
+        "google_budget_guard",
+        "kwargs",
+        "model",
+        "engine",
+        "async_engine",
+        "api_base",
+        "api_key",
+        "model_type",
+        "prompt_cache",
+    }
+)
+
+
+def _validate_google_dspy_output_tokens(
+    raw_tokens: Any, *, canonical_model: str, strict_review: bool = False
+) -> int:
+    if raw_tokens is None or isinstance(raw_tokens, bool) or not isinstance(raw_tokens, int):
+        raise ValueError(f"Google DSPy max_tokens=None or non-int rejected: {raw_tokens!r}")
+    if canonical_model == CANONICAL_CARBON_MODEL:
+        return validate_gemini_carbon_output_tokens(raw_tokens, enforce_8192_floor=strict_review)
+    if not (GEMINI4_MIN_MAX_OUTPUT_TOKENS <= raw_tokens <= GEMINI4_MAX_OUTPUT_TOKENS_LIMIT):
+        raise ValueError(
+            f"Gemini-4 {canonical_model!r} max_output_tokens={raw_tokens} out of bounds"
+        )
+    return raw_tokens
+
+
+def _scan_google_overrides(
+    obj: Any, *, ctx_name: str, model: str, strict: bool = False, nested: bool = False
+) -> list[int]:
+    maps = _collect_nested_mappings(obj) if nested else ([obj] if isinstance(obj, Mapping) else [])
+    caps: list[int] = []
+    for mp in maps:
+        if nested:
+            for bad in _FORBIDDEN_DSPY_SMUGGLING_KEYS:
+                if bad in mp:
+                    raise PermissionError(
+                        f"Forbidden Google DSPy smuggling key {bad!r} in {ctx_name}"
+                    )
+        for mk in _GOOGLE_MULT_KEYS:
+            if mk in mp and (
+                isinstance(mp[mk], bool) or not isinstance(mp[mk], int) or mp[mk] != 1
+            ):
+                raise PermissionError(
+                    f"Google DSPy multi-choice ({ctx_name}[{mk!r}]={mp[mk]!r}) forbidden"
+                )
+        for tk in _GOOGLE_TOK_KEYS:
+            if tk in mp:
+                caps.append(
+                    _validate_google_dspy_output_tokens(
+                        mp[tk], canonical_model=model, strict_review=strict
+                    )
+                )
+    return caps
+
+
+class _GoogleRuntimeBudgetGuard:
+    """Thread-safe pre-call worst-case reservation & post-call settlement guard for Google DSPy."""
+
+    def __init__(
+        self,
+        *,
+        canonical_model: str,
+        daily_budget_usd: Decimal,
+        per_call_budget_usd: Decimal | None,
+        prior_daily_spend_usd: Decimal,
+        default_max_output_tokens: int,
+        strict_review: bool = False,
+    ) -> None:
+        self._lock = threading.Lock()
+        self.canonical_model = canonical_model
+        self.daily_budget_usd = _validate_required_daily_budget_usd(daily_budget_usd)
+        if per_call_budget_usd is not None and (
+            isinstance(per_call_budget_usd, bool)
+            or not isinstance(per_call_budget_usd, Decimal)
+            or not per_call_budget_usd.is_finite()
+            or per_call_budget_usd <= Decimal("0")
+        ):
+            raise ValueError(f"Invalid per_call_budget_usd: {per_call_budget_usd!r}")
+        if (
+            isinstance(prior_daily_spend_usd, bool)
+            or not isinstance(prior_daily_spend_usd, Decimal)
+            or not prior_daily_spend_usd.is_finite()
+            or prior_daily_spend_usd < Decimal("0")
+        ):
+            raise ValueError(f"Invalid prior_daily_spend_usd: {prior_daily_spend_usd!r}")
+        self.per_call_budget_usd = per_call_budget_usd
+        self.default_max_output_tokens = _validate_google_dspy_output_tokens(
+            default_max_output_tokens, canonical_model=canonical_model, strict_review=strict_review
+        )
+        self.strict_review = strict_review
+        self._settled = prior_daily_spend_usd
+        self._inflight = Decimal("0")
+        self._inflight_calls = 0
+        self._overlap_epoch = 0
+        self._claimed_entries: set[str] = set()
+
+    @property
+    def settled_spend_usd(self) -> Decimal:
+        with self._lock:
+            return self._settled
+
+    def reserve_ticket(
+        self, *, input_bound_bytes: int, max_output_tokens: int
+    ) -> tuple[Decimal, int]:
+        eff_out = max(
+            self.default_max_output_tokens,
+            _validate_google_dspy_output_tokens(
+                max_output_tokens,
+                canonical_model=self.canonical_model,
+                strict_review=self.strict_review,
+            ),
+        )
+        wc = project_google_worst_case_usd(
+            model=self.canonical_model,
+            input_bound_bytes=max(1, int(input_bound_bytes)),
+            max_output_tokens=eff_out,
+        )
+        if self.per_call_budget_usd is not None and wc > self.per_call_budget_usd:
+            raise DailyBudgetExceededError(
+                f"Google pre-call USD {wc} > per_call_budget_usd={self.per_call_budget_usd}"
+            )
+        with self._lock, localcontext() as ctx:
+            ctx.prec, ctx.rounding = 50, ROUND_CEILING
+            proj = self._settled + self._inflight + wc
+            if proj > self.daily_budget_usd:
+                raise DailyBudgetExceededError(
+                    f"Google pre-call worst-case reservation rejected: "
+                    f"{proj} > {self.daily_budget_usd}"
+                )
+            if self._inflight_calls > 0:
+                self._overlap_epoch += 1
+            start_epoch = self._overlap_epoch
+            self._inflight_calls += 1
+            self._inflight = self._inflight + wc
+        return wc, start_epoch
+
+    def reserve_call(self, *, input_bound_bytes: int, max_output_tokens: int) -> Decimal:
+        wc, _ = self.reserve_ticket(
+            input_bound_bytes=input_bound_bytes, max_output_tokens=max_output_tokens
+        )
+        return wc
+
+    def settle_call(
+        self,
+        *,
+        reserved_usd: Decimal,
+        measured_cost_usd: Decimal | None,
+        start_epoch: int | None = None,
+        entry_key: str | None = None,
+        raise_on_cap: bool = True,
+    ) -> Decimal:
+        with self._lock, localcontext() as ctx:
+            ctx.prec, ctx.rounding = 50, ROUND_CEILING
+            unambiguous = (
+                start_epoch is not None
+                and entry_key is not None
+                and self._inflight_calls == 1
+                and self._overlap_epoch == start_epoch
+                and entry_key not in self._claimed_entries
+            )
+            stl = (
+                measured_cost_usd
+                if (
+                    unambiguous
+                    and measured_cost_usd is not None
+                    and measured_cost_usd.is_finite()
+                    and measured_cost_usd >= Decimal("0")
+                )
+                else reserved_usd
+            )
+            if unambiguous and entry_key is not None:
+                self._claimed_entries.add(entry_key)
+            self._inflight_calls = max(0, self._inflight_calls - 1)
+            rem = self._inflight - reserved_usd
+            self._inflight = rem if rem > Decimal("0") else Decimal("0")
+            self._settled = self._settled + stl
+            tot = self._settled + self._inflight
+        if raise_on_cap:
+            if self.per_call_budget_usd is not None and stl > self.per_call_budget_usd:
+                raise DailyBudgetExceededError(
+                    f"Google settled USD {stl} > per_call_budget_usd={self.per_call_budget_usd}"
+                )
+            if tot > self.daily_budget_usd:
+                raise DailyBudgetExceededError(
+                    f"Google spend USD {tot} > daily_budget_usd={self.daily_budget_usd}"
+                )
+        return stl
+
+
+def _coerce_bounded_positive_token_int(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if 0 < raw <= 100_000_000 else None
+    if isinstance(raw, str) and raw.isdigit() and len(raw) <= 9:
+        val = int(raw)
+        return val if val > 0 else None
+    return None
+
+
+class _BudgetGuardedGoogleOmniRouteLM(dspy.LM):
+    """Fail-closed dspy.LM subclass enforcing pre-call Google worst-case USD reservations."""
+
+    def __init__(
+        self, *args: Any, google_budget_guard: _GoogleRuntimeBudgetGuard, **kwargs: Any
+    ) -> None:
+        self.google_budget_guard = google_budget_guard
+        super().__init__(*args, **kwargs)
+
+    def _reserve_from_call(
+        self, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> tuple[Decimal, int]:
+        from dspy._vendor.lm15.types import Request
+
+        g = self.google_budget_guard
+        if "model" in kwargs and kwargs["model"] != self.model:
+            raise PermissionError(f"Overriding model={kwargs['model']!r} on guarded Google LM")
+        caps = [g.default_max_output_tokens]
+        for lbl, eb in (
+            ("self.extra_body", self.kwargs.get("extra_body")),
+            ("extra_body", kwargs.get("extra_body")),
+        ):
+            if eb is not None:
+                if not isinstance(eb, Mapping):
+                    raise ValueError(f"{lbl} must be Mapping or None, got {type(eb)!r}")
+                caps.extend(
+                    _scan_google_overrides(
+                        eb,
+                        ctx_name=lbl,
+                        model=g.canonical_model,
+                        strict=g.strict_review,
+                        nested=True,
+                    )
+                )
+        for req in (
+            a
+            for a in (*args, kwargs.get("request"), kwargs.get("prompt"))
+            if isinstance(a, Request)
+        ):
+            if req.model != self.model:
+                raise PermissionError(f"Typed Request.model={req.model!r} != {self.model!r}")
+            ext = getattr(req.config, "extensions", None)
+            if ext is not None:
+                caps.extend(
+                    _scan_google_overrides(
+                        ext,
+                        ctx_name="extensions",
+                        model=g.canonical_model,
+                        strict=g.strict_review,
+                        nested=True,
+                    )
+                )
+            caps.append(
+                _validate_google_dspy_output_tokens(
+                    req.config.max_tokens,
+                    canonical_model=g.canonical_model,
+                    strict_review=g.strict_review,
+                )
+            )
+        for lbl, src in (("self.kwargs", self.kwargs), ("kwargs", kwargs)):
+            caps.extend(
+                _scan_google_overrides(
+                    src, ctx_name=lbl, model=g.canonical_model, strict=g.strict_review, nested=False
+                )
+            )
+        vis = [0]
+        ps = {k: v for k, v in self.kwargs.items() if k not in _DSPY_NON_PAYLOAD_KWARGS}
+        pc = {k: v for k, v in kwargs.items() if k not in _DSPY_NON_PAYLOAD_KWARGS}
+        bound = (
+            (_estimate_dspy_payload_chars(ps, _visited=vis) if ps else 0)
+            + (_estimate_dspy_payload_chars(args, _visited=vis) if args else 0)
+            + (_estimate_dspy_payload_chars(pc, _visited=vis) if pc else 0)
+        )
+        return g.reserve_ticket(input_bound_bytes=max(1, bound), max_output_tokens=max(caps))
+
+    def _settle_from_history(self, reserved: Decimal, start_epoch: int, prev_len: int) -> None:
+        measured: Decimal | None = None
+        entry_key: str | None = None
+        try:
+            hist = getattr(self, "history", None)
+            if (
+                isinstance(hist, list)
+                and len(hist) == prev_len + 1
+                and isinstance(hist[-1], Mapping)
+            ):
+                entry = hist[-1]
+                raw_uuid = entry.get("uuid")
+                entry_key = (
+                    f"uuid:{raw_uuid}"
+                    if isinstance(raw_uuid, str) and raw_uuid.strip()
+                    else f"obj:{id(entry)}"
+                )
+                u = entry.get("usage")
+                if isinstance(u, Mapping):
+                    ri = (
+                        u["input_tokens"]
+                        if u.get("input_tokens") is not None
+                        else u.get("prompt_tokens")
+                    )
+                    ro = (
+                        u["output_tokens"]
+                        if u.get("output_tokens") is not None
+                        else u.get("completion_tokens")
+                    )
+                    it = _coerce_bounded_positive_token_int(ri)
+                    ot = _coerce_bounded_positive_token_int(ro)
+                    if it is not None and ot is not None:
+                        gu: dict[str, Any] = {"input_tokens": it, "output_tokens": ot}
+                        det = u.get("input_tokens_details") or u.get("prompt_tokens_details")
+                        if isinstance(det, Mapping) and det.get("cached_tokens") is not None:
+                            ct = _coerce_bounded_positive_token_int(det["cached_tokens"])
+                            if det["cached_tokens"] == 0 and not isinstance(
+                                det["cached_tokens"], bool
+                            ):
+                                gu["input_tokens_details"] = {"cached_tokens": 0}
+                            elif ct is not None:
+                                gu["input_tokens_details"] = {"cached_tokens": ct}
+                        with localcontext() as ctx:
+                            ctx.prec, ctx.rounding = 50, ROUND_CEILING
+                            measured = compute_prompt_cache_telemetry(
+                                gu,
+                                provider="google",
+                                model=self.google_budget_guard.canonical_model,
+                                is_batch=False,
+                                cache_ttl=GOOGLE_IMPLICIT_CACHE,
+                                is_warmup=True,
+                                daily_budget_usd=None,
+                            ).estimated_total_cost_usd
+        except Exception:
+            measured = None
+            entry_key = None
+        self.google_budget_guard.settle_call(
+            reserved_usd=reserved,
+            measured_cost_usd=measured,
+            start_epoch=start_epoch,
+            entry_key=entry_key,
+            raise_on_cap=True,
+        )
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        reserved, start_epoch = self._reserve_from_call(args, kwargs)
+        hist = getattr(self, "history", None)
+        prev_len = len(hist) if isinstance(hist, list) else 0
+        try:
+            res = super().__call__(*args, **kwargs)
+        except BaseException:
+            self.google_budget_guard.settle_call(
+                reserved_usd=reserved, measured_cost_usd=None, raise_on_cap=False
+            )
+            raise
+        self._settle_from_history(reserved, start_epoch, prev_len)
+        return res
+
+    async def acall(self, *args: Any, **kwargs: Any) -> Any:
+        reserved, start_epoch = self._reserve_from_call(args, kwargs)
+        hist = getattr(self, "history", None)
+        prev_len = len(hist) if isinstance(hist, list) else 0
+        try:
+            res = await super().acall(*args, **kwargs)
+        except BaseException:
+            self.google_budget_guard.settle_call(
+                reserved_usd=reserved, measured_cost_usd=None, raise_on_cap=False
+            )
+            raise
+        self._settle_from_history(reserved, start_epoch, prev_len)
+        return res
+
+    def copy(self, **kwargs: Any) -> Any:
+        g = self.google_budget_guard
+        for k, v in kwargs.items():
+            if not isinstance(k, str) or k.startswith("_") or k in _PROTECTED_GOOGLE_COPY_ATTRS:
+                raise PermissionError(f"Cannot override protected attribute {k!r} via copy()")
+            if k == "extra_body" and v is not None:
+                if not isinstance(v, Mapping):
+                    raise ValueError(f"extra_body must be Mapping or None, got {type(v)!r}")
+                _scan_google_overrides(
+                    v,
+                    ctx_name="extra_body",
+                    model=g.canonical_model,
+                    strict=g.strict_review,
+                    nested=True,
+                )
+        _scan_google_overrides(
+            kwargs, ctx_name="copy", model=g.canonical_model, strict=g.strict_review, nested=False
+        )
+        cp = super().copy(**kwargs)
+        if (
+            type(cp) is not _BudgetGuardedGoogleOmniRouteLM
+            or getattr(cp, "google_budget_guard", None) is not g
+        ):
+            raise PermissionError("Guarded Google DSPy LM copy integrity violation (fail-closed)")
+        return cp
+
+
 def _resolve_dspy_transport_plan_with_receipt(
     *,
     model: str = DEFAULT_DIRECT_MODEL,
@@ -1655,6 +2057,31 @@ def build_direct_dspy_lm(
         return _BudgetGuardedFableLM(
             fable_budget_guard=PaidApiFableRuntimeBudgetGuard(
                 fable_receipt, budget_ledger=budget_ledger
+            ),
+            **kwargs,
+        )
+    if (
+        plan["transport_mode"] == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
+        and plan["provider"] == "google"
+    ):
+        validated_daily = _validate_required_daily_budget_usd(daily_budget_usd)
+        resolved_out = (
+            plan["max_tokens"]
+            if isinstance(plan["max_tokens"], int) and not isinstance(plan["max_tokens"], bool)
+            else (
+                GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS
+                if plan["canonical_model"] == CANONICAL_CARBON_MODEL
+                else GEMINI4_MIN_MAX_OUTPUT_TOKENS
+            )
+        )
+        return _BudgetGuardedGoogleOmniRouteLM(
+            google_budget_guard=_GoogleRuntimeBudgetGuard(
+                canonical_model=str(plan["canonical_model"]),
+                daily_budget_usd=validated_daily,
+                per_call_budget_usd=per_call_budget_usd,
+                prior_daily_spend_usd=prior_daily_spend_usd,
+                default_max_output_tokens=resolved_out,
+                strict_review=bool(tier_s_review),
             ),
             **kwargs,
         )
@@ -1959,6 +2386,8 @@ class DailyBudgetSpendCapCallback(BaseCallback):
         self.exceeded_error: DailyBudgetExceededError | None = None
         self._active_instances: dict[str, tuple[Any, int]] = {}
         self._metered_keys: set[str] = set()
+        self._cb_lock = threading.RLock()
+        self._inflight_google_reservations: dict[str, Decimal] = {}
 
     def assert_within_budget(self, *, before_call: bool = False) -> None:
         if self.exceeded_error is not None:
@@ -2147,12 +2576,59 @@ class DailyBudgetSpendCapCallback(BaseCallback):
         self.assert_within_budget(before_call=False)
         return call_cost
 
+    def _reserve_google_pre_call_worst_case(
+        self, call_id: str, instance: Any, inputs: dict[str, Any]
+    ) -> None:
+        nm = self.model.strip().lower().rsplit("/", 1)[-1]
+        if nm not in DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL:
+            return
+        floor = (
+            GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS
+            if nm == CANONICAL_CARBON_MODEL
+            else GEMINI4_MIN_MAX_OUTPUT_TOKENS
+        )
+        caps = [floor]
+        for src in (
+            getattr(instance, "kwargs", None),
+            inputs,
+            inputs.get("kwargs") if isinstance(inputs, Mapping) else None,
+        ):
+            caps.extend(_scan_google_overrides(src, ctx_name="callback", model=nm, nested=False))
+        wc = project_google_worst_case_usd(
+            model=nm,
+            input_bound_bytes=max(1, _estimate_dspy_payload_chars(inputs, _visited=[0])),
+            max_output_tokens=max(caps),
+        )
+        if self.per_call_budget_usd is not None and wc > self.per_call_budget_usd:
+            self.exceeded_error = err = DailyBudgetExceededError(
+                f"Google pre-call USD {wc} > per_call_budget_usd={self.per_call_budget_usd}"
+            )
+            raise err
+        with self._cb_lock, localcontext() as ctx:
+            ctx.prec, ctx.rounding = 50, ROUND_CEILING
+            if call_id in self._inflight_google_reservations:
+                self.exceeded_error = err = DailyBudgetExceededError(
+                    f"Duplicate in-flight DSPy Google call_id={call_id!r} rejected"
+                )
+                raise err
+            inflight_sum = sum(self._inflight_google_reservations.values(), Decimal("0"))
+            proj = self.cumulative_spend_usd + inflight_sum + wc
+            if proj > self.daily_budget_usd:
+                self.exceeded_error = err = DailyBudgetExceededError(
+                    f"Google pre-call worst-case reservation rejected: "
+                    f"{proj} > {self.daily_budget_usd}"
+                )
+                raise err
+            self._inflight_google_reservations[call_id] = wc
+
     def on_lm_start(self, call_id: str, instance: Any, inputs: dict[str, Any]) -> None:
-        del inputs
-        hist = getattr(instance, "history", None)
-        prev_len = len(hist) if isinstance(hist, list) else 0
-        self._active_instances[call_id] = (instance, prev_len)
-        self.assert_within_budget(before_call=True)
+        with self._cb_lock:
+            hist = getattr(instance, "history", None)
+            prev_len = len(hist) if isinstance(hist, list) else 0
+            self._active_instances[call_id] = (instance, prev_len)
+            self.assert_within_budget(before_call=True)
+            if self.provider == "google":
+                self._reserve_google_pre_call_worst_case(call_id, instance, inputs)
 
     def on_lm_end(
         self,
@@ -2160,18 +2636,42 @@ class DailyBudgetSpendCapCallback(BaseCallback):
         outputs: Any | None,
         exception: BaseException | None = None,
     ) -> None:
-        instance, prev_len = self._active_instances.pop(call_id, (None, 0))
-        if exception is not None:
-            return
-        entry: Mapping[str, Any] | None = None
-        hist = getattr(instance, "history", None) if instance is not None else None
-        if isinstance(hist, list) and len(hist) > prev_len and isinstance(hist[-1], Mapping):
-            entry = hist[-1]
-        self.meter_entry(
-            entry,
-            outputs=outputs,
-            call_key=None if entry is not None else f"call:{call_id}",
-        )
+        with self._cb_lock:
+            instance, prev_len = self._active_instances.pop(call_id, (None, 0))
+            reserved_wc = self._inflight_google_reservations.pop(call_id, Decimal("0"))
+            if exception is not None:
+                if reserved_wc > Decimal("0"):
+                    with localcontext() as ctx:
+                        ctx.prec, ctx.rounding = 50, ROUND_CEILING
+                        self.cumulative_spend_usd = self.cumulative_spend_usd + reserved_wc
+                    if (
+                        self.cumulative_spend_usd > self.daily_budget_usd
+                        and self.exceeded_error is None
+                    ):
+                        self.exceeded_error = DailyBudgetExceededError(
+                            f"DSPy failed Google call conservative reservation breached cap: "
+                            f"{self.cumulative_spend_usd} > {self.daily_budget_usd}"
+                        )
+                return
+            entry: Mapping[str, Any] | None = None
+            hist = getattr(instance, "history", None) if instance is not None else None
+            if (
+                isinstance(hist, list)
+                and len(hist) == prev_len + 1
+                and not self._inflight_google_reservations
+                and isinstance(hist[-1], Mapping)
+            ):
+                entry = hist[-1]
+            metered = self.meter_entry(
+                entry,
+                outputs=outputs,
+                call_key=None if entry is not None else f"call:{call_id}",
+            )
+            if reserved_wc > Decimal("0") and metered == Decimal("0"):
+                with localcontext() as ctx:
+                    ctx.prec, ctx.rounding = 50, ROUND_CEILING
+                    self.cumulative_spend_usd = self.cumulative_spend_usd + reserved_wc
+                self.assert_within_budget(before_call=False)
 
     def install_on_lm(self, lm: Any) -> None:
         """Hook lm.update_history so runtime cap aborts without callback swallowing."""
