@@ -53,6 +53,9 @@ REQUIRED_CHECKS = frozenset(
     }
 )
 GITHUB_ACTIONS_APP_ID = 15368
+# Live fan-out is independent of the shard count sealed in each historical receipt.
+CI_SHARDS = range(1, 11)
+LOCK_PROOF_EVENTS = """contains(fromJSON('["pull_request","merge_group"]'), github.event_name)"""
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>[^\s#]+)(?:\s+#\s*(?P<comment>.*?))?\s*$")
 USES_KEY = re.compile(r"\buses\s*:")
@@ -166,17 +169,13 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
                 "types-and-dependencies",
                 "formal-and-docs",
                 "shell-and-units",
-                "pytest-shard-1",
-                "pytest-shard-2",
-                "pytest-shard-3",
-                "pytest-shard-4",
-                "pytest-shard-5",
+                *(f"pytest-shard-{idx}" for idx in CI_SHARDS),
                 "safety-evals-and-containers",
                 "docs-governance-pytest",
             }
             assert not {"strategy", "continue-on-error"} & set(job), (context, sorted(job))
         elif (file_name, job_id) == ("ci.yml", "pr-lock-and-compose-proof"):
-            assert job.get("if") == "github.event_name == 'pull_request'"
+            assert job.get("if") == LOCK_PROOF_EVENTS
             assert not {"needs", "strategy", "continue-on-error"} & set(job), (
                 context,
                 sorted(job),
@@ -532,7 +531,6 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "fast-quality-gate": [
             "uv run --no-sync ruff check .",
             "uv run --no-sync ruff format --check src tests scripts evals",
-            "uv run --no-sync ast-grep scan --config sgconfig.yml",
         ],
         "types-and-dependencies": ["uv run --no-sync ty check", "uv run --no-sync deptry ."],
         "formal-and-docs": [
@@ -563,7 +561,20 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             commands = ["uv sync --frozen --no-progress", *commands]
         run_steps = [s for s in steps if "run" in s]
         if job_id == "fast-quality-gate":
-            assert [s["run"] for s in run_steps[:-1]] == commands
+            assert [s["run"] for s in run_steps[:-2]] == commands
+            (checkout,) = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+            assert checkout["with"]["fetch-depth"] == 2
+            assert "ref" not in checkout["with"]
+            ast_step = run_steps[-2]
+            assert ast_step["name"] == "AST rules" and ast_step["shell"] == "bash"
+            assert ast_step["env"] == {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"}
+            ast_command = "uv run --no-sync ast-grep scan --config sgconfig.yml --threads 4"
+            assert [
+                line.strip() for line in ast_step["run"].splitlines() if "ast-grep" in line
+            ] == [
+                f"xargs -0 -r {ast_command} --",
+                ast_command,
+            ]
             verify_step = run_steps[-1]
             assert (
                 verify_step["name"]
@@ -586,15 +597,17 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     workflows = _load_workflows()
     ci_jobs = workflows["ci.yml"]["jobs"]
     assert "pytest-shards" not in ci_jobs
-    assert "pytest-shard-6" not in ci_jobs
-    for shard_idx in range(1, 6):
+    assert {k for k in ci_jobs if k.startswith("pytest-shard-")} == {
+        f"pytest-shard-{idx}" for idx in CI_SHARDS
+    }
+    for shard_idx in CI_SHARDS:
         shard_job = ci_jobs[f"pytest-shard-{shard_idx}"]
-        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/5)"
+        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/{len(CI_SHARDS)})"
         assert shard_job["needs"] == ["change-scope"]
         assert shard_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
         assert shard_job["permissions"] == {"contents": "read"}
         assert shard_job["uses"] == "./.github/workflows/_pytest-shard.yml"
-        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": 5}
+        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": len(CI_SHARDS)}
         assert "strategy" not in shard_job
 
     shard_wf = workflows["_pytest-shard.yml"]
@@ -648,6 +661,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "verify_inspect_safety_suite",
         "crosshair check",
         "time just spec",
+        "tests/test_wave25_cicd_velocity_and_native_cli.py",
         "caddy validate",
     ):
         assert cmd in evals_runs
@@ -835,11 +849,11 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             )
             assert out_lines["docs_only"] == expected, (label, proc.stdout, out_lines)
 
-        # Exercise the final non-cancelled aggregator gate fail-closed across all 5 shards.
+        # Exercise the final non-cancelled aggregator gate fail-closed across all 10 shards.
         (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
         agg_script = str(agg_step["run"])
         summary_file = tmp_path / "ci_gate_summary.md"
-        for idx in range(1, 6):
+        for idx in CI_SHARDS:
             assert (
                 agg_step["env"][f"PYTEST_SHARD_{idx}_RESULT"]
                 == f"${{{{ needs.pytest-shard-{idx}.result }}}}"
@@ -850,7 +864,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             scope_r: str,
             docs_only: str,
             fast_r: str,
-            shards: tuple[str, str, str, str, str],
+            shards: tuple[str, ...],
             evals_r: str,
             docs_pytest_r: str,
             static_results: dict[str, str] | None = None,
@@ -867,11 +881,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 "FORMAL_RESULT": "success",
                 "SHELL_RESULT": "success",
                 **(static_results or {}),
-                "PYTEST_SHARD_1_RESULT": shards[0],
-                "PYTEST_SHARD_2_RESULT": shards[1],
-                "PYTEST_SHARD_3_RESULT": shards[2],
-                "PYTEST_SHARD_4_RESULT": shards[3],
-                "PYTEST_SHARD_5_RESULT": shards[4],
+                **{f"PYTEST_SHARD_{i}_RESULT": r for i, r in enumerate(shards, 1)},
                 "SAFETY_EVALS_RESULT": evals_r,
                 "DOCS_PYTEST_RESULT": docs_pytest_r,
                 "GITHUB_STEP_SUMMARY": str(summary_file),
@@ -885,8 +895,8 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 text=True,
             )
 
-        all_ok = ("success", "success", "success", "success", "success")
-        all_skip = ("skipped", "skipped", "skipped", "skipped", "skipped")
+        all_ok = ("success",) * len(CI_SHARDS)
+        all_skip = ("skipped",) * len(CI_SHARDS)
         for scope_r, docs_only, fast_r, shards, evals_r, docs_pytest_r, expected_rc in (
             ("success", "false", "success", all_ok, "success", "skipped", 0),
             ("success", "true", "success", all_skip, "skipped", "success", 0),
@@ -942,7 +952,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     assert proc.returncode == 1, (job_id, result, proc.stdout, proc.stderr)
                     assert job_id in proc.stdout
 
-        # On the code path, ANY single missing/cancelled/failed/skipped shard across 1..5 MUST
+        # On the code path, ANY single missing/cancelled/failed/skipped shard across 1..10 MUST
         # fail closed and name the exact offending shard. This explicitly covers the e30493
         # post-step cancellation mode (PR #393 902s, main 49e9feeb 904s, PR #402 905s): even when
         # every visible step (setup, pytest, sync_manifest, JUnit upload under !cancelled())
@@ -950,22 +960,15 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         # still fail closed on needs.pytest-shard-<N>.result == "cancelled".
         assert pytest_job["timeout-minutes"] == 15
         assert junit_upload["if"] == "${{ !cancelled() }}"
-        for bad_idx in range(1, 6):
+        for bad_idx in CI_SHARDS:
             for bad_state in ("cancelled", "failure", "skipped", ""):
-                shards_list = ["success", "success", "success", "success", "success"]
+                shards_list = list(all_ok)
                 shards_list[bad_idx - 1] = bad_state
-                shards_tuple = (
-                    shards_list[0],
-                    shards_list[1],
-                    shards_list[2],
-                    shards_list[3],
-                    shards_list[4],
-                )
                 proc = _run_agg(
                     scope_r="success",
                     docs_only="false",
                     fast_r="success",
-                    shards=shards_tuple,
+                    shards=tuple(shards_list),
                     evals_r="success",
                     docs_pytest_r="skipped",
                 )
@@ -977,39 +980,32 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     proc.stderr,
                 )
 
-        # Completely omitting PYTEST_SHARD_5_RESULT from env MUST fail closed as empty.
-        missing_shard5_proc = _run_agg(
+        # Completely omitting PYTEST_SHARD_10_RESULT from env MUST fail closed as empty.
+        missing_shard_proc = _run_agg(
             scope_r="success",
             docs_only="false",
             fast_r="success",
             shards=all_ok,
             evals_r="success",
             docs_pytest_r="skipped",
-            omit_env_keys=("PYTEST_SHARD_5_RESULT",),
+            omit_env_keys=("PYTEST_SHARD_10_RESULT",),
         )
-        assert missing_shard5_proc.returncode == 1, (
-            missing_shard5_proc.stdout,
-            missing_shard5_proc.stderr,
+        assert missing_shard_proc.returncode == 1, (
+            missing_shard_proc.stdout,
+            missing_shard_proc.stderr,
         )
-        assert "pytest-shard-5=empty" in (missing_shard5_proc.stdout + missing_shard5_proc.stderr)
+        assert "pytest-shard-10=empty" in (missing_shard_proc.stdout + missing_shard_proc.stderr)
 
-        # On the docs-only path, ANY single cancelled/failed shard across 1..5 MUST fail closed.
-        for bad_idx in range(1, 6):
+        # On the docs-only path, ANY single cancelled/failed shard across 1..10 MUST fail closed.
+        for bad_idx in CI_SHARDS:
             for bad_state in ("cancelled", "failure"):
-                shards_list = ["skipped", "skipped", "skipped", "skipped", "skipped"]
+                shards_list = list(all_skip)
                 shards_list[bad_idx - 1] = bad_state
-                shards_tuple = (
-                    shards_list[0],
-                    shards_list[1],
-                    shards_list[2],
-                    shards_list[3],
-                    shards_list[4],
-                )
                 proc = _run_agg(
                     scope_r="success",
                     docs_only="true",
                     fast_r="success",
-                    shards=shards_tuple,
+                    shards=tuple(shards_list),
                     evals_r="skipped",
                     docs_pytest_r="success",
                 )
@@ -2578,7 +2574,7 @@ def test_lock_proof_catches_downgrades_and_matches_ci(tmp_path: Path) -> None:
     ci_jobs = _load_workflows()["ci.yml"]["jobs"]
     pr_job = ci_jobs["pr-lock-and-compose-proof"]
     assert pr_job["name"] in REQUIRED_CHECKS
-    assert pr_job["if"] == "github.event_name == 'pull_request'"
+    assert pr_job["if"] == LOCK_PROOF_EVENTS
     assert pr_job["permissions"] == {"contents": "read"}
     (checkout_step,) = [
         step
@@ -2975,6 +2971,14 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         f"fi\n",
     )
 
+    # macOS lacks procfs. Model the fixture checkout's native mount as in the
+    # ext4/9p controls below, while Linux continues to test its actual mountinfo.
+    mount_env: dict[str, str] = {}
+    if sys.platform == "darwin":
+        mountinfo = tmp_path / "mountinfo"
+        mountinfo.write_text("22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n", encoding="utf-8")
+        mount_env["TIER0_MOUNTINFO_PATH"] = str(mountinfo)
+
     def run_sync(
         mode: str, *, pgrep_rc: int, docker_up_fails: int
     ) -> subprocess.CompletedProcess[str]:
@@ -2982,6 +2986,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         pgrep_rc_file.write_text(f"{pgrep_rc}\n", encoding="utf-8")
         fail_count_file.write_text(f"{docker_up_fails}\n", encoding="utf-8")
         env = {
+            **mount_env,
             "HOME": str(fake_home),
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
@@ -3147,6 +3152,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     need_reload_file.write_text("yes\n", encoding="utf-8")
     show_rc_file.write_text("0\n", encoding="utf-8")
     env_e = {
+        **mount_env,
         "HOME": str(fake_home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
@@ -5826,7 +5832,8 @@ def _verify_test_durations_with_github_evidence(
                 f"Shard job {art_name} (job_id={job_id}) did not succeed: "
                 f"status={api_job.get('status')!r} conclusion={api_job.get('conclusion')!r}"
             )
-        expected_shard_label = f"Shard {idx}/{shard_count}"
+        # Match the source run's full denominator (e.g. 5 must not match 50).
+        expected_shard_label = f"(Shard {idx}/{shard_count})"
         if expected_shard_label not in str(api_job.get("name", "")):
             raise ValueError(
                 f"Shard job {job_id} name {api_job.get('name')!r} missing {expected_shard_label!r}"
@@ -6116,7 +6123,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
     assert "obsolete_keys(0)=[]" in hist_msg
 
     # 5. Self-contained synthetic repository with real git history + genuine git clone --depth=1
-    # shallow checkout + real 4-shard JUnit ZIPs (completely decoupled from live provenance!).
+    # shallow checkout + real 10-shard JUnit ZIPs (completely decoupled from live provenance!).
     git = shutil.which("git")
     assert git is not None, "git binary required for shallow-checkout provenance controls"
     live_now = datetime.now(UTC)
@@ -6144,8 +6151,8 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
     mini_art_meta: dict[str, dict[str, Any]] = {}
     base_durations: dict[str, float] = {}
     mini_run_id = 990001
-    for shard_idx in range(1, 5):
-        shard_nodes = base_sorted[(shard_idx - 1) * 4 : shard_idx * 4]
+    for shard_idx in CI_SHARDS:
+        shard_nodes = base_sorted[shard_idx - 1 :: len(CI_SHARDS)]
         xml_path = tmp_path / f"mini-shard-{shard_idx}.xml"
         res = subprocess.run(
             [
@@ -6230,7 +6237,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
             "checkout_sha": anchor_head_sha,
             "tree_sha": anchor_tree_sha,
             "completed_at": fresh_completed_iso,
-            "expected_shard_count": 4,
+            "expected_shard_count": len(CI_SHARDS),
             "pair_count": len(base_durations),
             "pairs_sha256": _compute_test_durations_pairs_sha256(base_durations),
             "junit_artifacts": mini_art_meta,
@@ -6309,7 +6316,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
         _validate_test_durations_provenance(base_durations, _seal_provenance_receipt(mixed_forged))
 
     partial_art = copy.deepcopy(mini_anchor)
-    partial_art["junit_artifacts"].pop("junit-shard-4")
+    partial_art["junit_artifacts"].pop("junit-shard-10")
     for candidate in (partial_art, _seal_provenance_receipt(partial_art)):
         with pytest.raises(ValueError, match="contiguous shards"):
             _validate_test_durations_provenance(base_durations, candidate)
