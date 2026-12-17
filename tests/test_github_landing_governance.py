@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T15:03:57Z",
+        "measured_at": "2026-12-17T15:15:40Z",
         "base_pair_count": 10958,
         "base_pairs_sha256": "59c7bbd9eb583797718e9d53f2b6c590936e6d4b5d2eb6cf3b5ca2a8e99a9306",
         "unchanged_pair_count": 10958,
@@ -5029,6 +5029,104 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_sip_alert_outcome_capture.py::test_w48d_zero_legacy_sip_outcome_gra"
                 "der_coupling_and_et_rth_close_parity"
+            ),
+            "tests/test_w45_paper_jev_shadow_advisor.py::test_causal_lookahead_and_track_isolation",
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_concurrent_atomic_jsonl_symli"
+                "nk_defenses_p1_1_p1_2_and_secrets"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_exact_decimal_math_precision_"
+                "p1_4_and_real_pr465_interop_p2_1"
+            ),
+            "tests/test_w45_paper_jev_shadow_advisor.py::test_forged_decision_invariants_p1_3",
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_promotion_lock_and_unforgeabl"
+                "e_gate_p0_1"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_python_optimized_mode_full_gu"
+                "ard_parity_p2_1"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
+                "umerics[1_0]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
+                "umerics[False]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
+                "umerics[NaN]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
+                "umerics[None]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
+                "umerics[True]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
+                "umerics[bad4]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
+                "umerics[bad5]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
+                "umerics[inf]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
+                "umerics[nan]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
+                "ignated_lanes[None]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
+                "ignated_lanes[]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
+                "ignated_lanes[funded_v1]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
+                "ignated_lanes[live]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
+                "ignated_lanes[mainnet_v1]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
+                "ignated_lanes[paper_LIVE_v1]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
+                "ignated_lanes[paper_v2]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
+                "ignated_lanes[prod_v1]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
+                "ignated_lanes[real_v1]"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_paper_false_order_eli"
+                "gible_true_and_env_bypass_p0_2"
+            ),
+            (
+                "tests/test_w45_paper_jev_shadow_advisor.py::test_risk_kernel_sha_and_adr0048_p"
+                "rovenance"
             ),
             (
                 "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_deterministic_s"
@@ -5301,16 +5399,17 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_sip_alert_outcome_capture.py tests/test_wave27_tv_alert_after_and_tiere"
-            "d_optimizer.py tests/test_wave30_post_alert_performance_monitor.py"
+            "tests/test_sip_alert_outcome_capture.py tests/test_w45_paper_jev_shadow_advisor.py"
+            " tests/test_wave27_tv_alert_after_and_tiered_optimizer.py "
+            "tests/test_wave30_post_alert_performance_monitor.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "8e7d257944f6c18ea5b2bcc770e1318858703d7c21a37a3b2671d1c66b34eadf",
-        "delta_pairs_sha256": "18ceaf74af723c1baa5dd201e3c598029711de6679463f97da622db51f466638",
+        "junit_xml_sha256": "bbaf27a6638f69bfbda964e25930e12940bdb37cb5a82d6a1d219aa5f247101d",
+        "delta_pairs_sha256": "b77eaf173e9e9df0c038fcf914f60d306739968cf390076500bf27502f18794c",
     },
-    "pair_count": 11053,
-    "pairs_sha256": "8916fad0002f5e2d5e638b15f0165170eef4f5b183cdb7b265502216ff78505d",
-    "provenance_sha256": "3be4e7ae18c3f63aba400adaa97bc1efafce61073fda8dea3560a7e0e9fb2a39",
+    "pair_count": 11079,
+    "pairs_sha256": "c52feaa9d55e4112d348a47c97f26aab41b291ceea8cc807af7da0fe58b09747",
+    "provenance_sha256": "d860840c51655b6cfd56c5ad56aea5b272dc9264a32afdd805d44bc64576cbd9",
 }
 
 
