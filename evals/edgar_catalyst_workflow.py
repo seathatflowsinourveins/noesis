@@ -120,9 +120,9 @@ from evals.prompt_cache_bank import (
 )
 
 DEFAULT_MODEL_ID: str = "claude-opus-5-5"
-# Legacy backwards-compatible Google default when TIER0_EDGAR_CATALYST_MODEL is unset;
+# Frontier fast-tier Google default when TIER0_EDGAR_CATALYST_MODEL is unset;
 # systemd timers set TIER0_EDGAR_CATALYST_MODEL=gemini-4-neon for quality-first $200/mo pools.
-DEFAULT_GOOGLE_MODEL_ID: str = "gemini-3.5-flash-lite"
+DEFAULT_GOOGLE_MODEL_ID: str = "gemini-4-hydrogen"
 FRONTIER_GOOGLE_MODEL_ID: str = "gemini-4-neon"
 EDGAR_CATALYST_MODEL_ENV: str = "TIER0_EDGAR_CATALYST_MODEL"
 DEFAULT_MLFLOW_URI: str = "http://127.0.0.1:15000"

@@ -5,19 +5,20 @@
 # not listed here (an API key or host, passthrough, streaming, a model-graded assertion) refuses.
 #   - `google:<model>` (two parts) is the id form promptfoo 0.127.0 routes to :generateContent.
 #   - `maxRetries: 0` is one attempt; promptfoo's default is four retries.
-#   - `maxOutputTokens` bounds response and thinking tokens together; MINIMAL is the lowest
-#     thinking level gemini-3.5-flash-lite accepts (it cannot be turned off).
+#   - `maxOutputTokens` bounds response and thinking tokens together; LOW is the lowest
+#     thinking level gemini-4-hydrogen accepts (MINIMAL is unsupported; thinking cannot be turned off).
+#   - Frontier fast-tier default (Gemini 4 Hydrogen); quality-first variant is promptfooconfig.live.neon.yaml.
 # The Anthropic variant of this suite is promptfooconfig.live.anthropic.yaml.
 # CI default (--network none) uses promptfooconfig.offline.yaml and evals/t4_promptfoo/.
 description: "Noesis Wave 13 Live Promptfoo 0.127.0 Pre-Wall SEC, Reflection & Harness Regression"
 providers:
-  - id: google:gemini-3.5-flash-lite
+  - id: google:gemini-4-hydrogen
     config:
       maxRetries: 0
       generationConfig:
         maxOutputTokens: 512
         thinkingConfig:
-          thinkingLevel: MINIMAL
+          thinkingLevel: LOW
 prompts:
   - |
     [

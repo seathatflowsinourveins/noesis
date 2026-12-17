@@ -1,5 +1,9 @@
 """Unified After-Alert Performance & Live Symbol Ranking Manifest (Wave 2).
 
+Consolidation note: forward multi-horizon (T+5s..T+60m) DuckDB ASOF JOIN grading and Track 1 /
+Track 2 attribution are consolidated in ``tier0_sota.tv.post_alert_grader``; this module retains
+the live rank + DuckLake manifest bridge contract.
+
 Emits one atomic manifest `after_alert_performance_live_rank_manifest.json` (+ Parquet)
 under schema `tier0.after-alert-performance-live-rank.v1`, backed by graduated L1
 DuckLake 1.1 (`DuckLakeSnapshotLedger` `AT (VERSION => n)` ACID snapshots) and bridging

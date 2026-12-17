@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T03:14:38Z",
+        "measured_at": "2026-12-17T03:50:58Z",
         "base_pair_count": 10050,
         "base_pairs_sha256": "0d47a7e4aaebda44c1b5db5c40d1d901f92e57d4c03012cd820760dcf552db1d",
         "unchanged_pair_count": 10049,
@@ -5824,6 +5824,54 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave24_lineage_clock_tv_parity.py::test_upstream_hold_cannot_be_rea"
                 "rmed_by_tv_routing[held1]"
             ),
+            (
+                "tests/test_wave3_cv_e2e_verifier.py::test_cv_e2e_verifier_pass_fail_blocked_an"
+                "d_zero_cdp"
+            ),
+            (
+                "tests/test_wave3_cv_e2e_verifier.py::test_cv_e2e_verifier_zero_banned_imports_"
+                "and_risk_kernel_immutable"
+            ),
+            (
+                "tests/test_wave3_subsecond_and_post_alert_grader.py::test_append_only_duckdb_l"
+                "edger_and_compounding_tuner_promotion_lock"
+            ),
+            (
+                "tests/test_wave3_subsecond_and_post_alert_grader.py::test_lee_ready_strict_pit"
+                "_and_bad_quote_rejection"
+            ),
+            (
+                "tests/test_wave3_subsecond_and_post_alert_grader.py::test_post_alert_grader_as"
+                "of_horizons_exact_decimal_and_attribution"
+            ),
+            (
+                "tests/test_wave3_subsecond_and_post_alert_grader.py::test_post_alert_grader_te"
+                "mporal_wall_and_sealed_holdout_refusal"
+            ),
+            (
+                "tests/test_wave3_subsecond_and_post_alert_grader.py::test_subsecond_ignition_t"
+                "rack_split_chase_reject_nonblocking_mtf_and_rank_parity"
+            ),
+            (
+                "tests/test_wave3_subsecond_and_post_alert_grader.py::test_subsecond_river_adwi"
+                "n_and_skchange_regime_changepoints"
+            ),
+            (
+                "tests/test_wave3_tv_console_and_parity.py::test_justfile_tv_tickets_defaults_t"
+                "o_alpaca_paper_1000"
+            ),
+            (
+                "tests/test_wave3_tv_console_and_parity.py::test_tv_console_supports_macos_pbco"
+                "py_pbpaste_and_alpaca_paper_1000"
+            ),
+            (
+                "tests/test_wave3_zero_legacy_and_sentinel_review.py::test_active_off_hot_path_"
+                "defaults_are_dec2026_frontier"
+            ),
+            (
+                "tests/test_wave3_zero_legacy_and_sentinel_review.py::test_sentinel_review_md_a"
+                "nd_risk_kernel_immutability"
+            ),
         ],
         "removed_node_ids": [
             (
@@ -5839,15 +5887,18 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1231_paper_cancel_fill_race.py "
             "tests/test_item827_google_meter_and_jobs.py tests/test_wave24_b29a_regressions.py "
             "tests/test_wave24_frontier_metering_edgar_rag.py "
-            "tests/test_wave24_lineage_clock_tv_parity.py"
+            "tests/test_wave24_lineage_clock_tv_parity.py tests/test_wave3_cv_e2e_verifier.py "
+            "tests/test_wave3_subsecond_and_post_alert_grader.py "
+            "tests/test_wave3_tv_console_and_parity.py "
+            "tests/test_wave3_zero_legacy_and_sentinel_review.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "f4ba0dcc4a8e01f620b1212347c87702a86420ca9f4b395d7cfea8232ff21553",
-        "delta_pairs_sha256": "b0447666555be6341f592b1375d4917cc888c6ce3c20989f8098456b67662f1c",
+        "junit_xml_sha256": "5b2e8b150064c0b30d25a023eb305e905b7ad6226afaf9a837b0d75f7eca220d",
+        "delta_pairs_sha256": "71da48b869f12edfe2089db0149e7b4042602056decdaef7f20cb539d3b4b132",
     },
-    "pair_count": 10280,
-    "pairs_sha256": "c3fb859b9778ff6b4f8e4dfc4daf854b244d50f17d440f869ca63ecb6fb364fe",
-    "provenance_sha256": "d4ea9944707e97331b5af858773d81b51c250cd7cb4960faa9128f140215e1ee",
+    "pair_count": 10292,
+    "pairs_sha256": "236489f80bd3be165252878724c01b2d2c0aaa2ad762740c30ea482ac275cc65",
+    "provenance_sha256": "b27eab1d7eab9ba809cdb577c217d18bb70f34a86cdd564ff5ac8fab87b258eb",
 }
 
 
