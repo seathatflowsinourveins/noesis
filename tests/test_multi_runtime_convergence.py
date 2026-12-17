@@ -187,11 +187,13 @@ def test_omniroute_health_probe_mocked_http_and_loopback_guard(
     assert refused["healthy"] is False
     assert refused["error"] == "non_loopback_base_url_refused"
 
-    # 2. Healthy mocked loopback /v1/models payload with combos.
+    # 2. Healthy mocked loopback /v1/models payload: safe noesis/* combos allowed, auto/* rejected.
     models_payload = json.dumps(
         {
             "object": "list",
             "data": [
+                {"id": "noesis/coding-sota", "owned_by": "combo"},
+                {"id": "noesis/cross-family-eval", "owned_by": "combo"},
                 {"id": "auto/best-coding", "owned_by": "combo"},
                 {"id": "auto/best-reasoning", "owned_by": "combo"},
                 {"id": "anthropic/claude-opus", "owned_by": "anthropic"},
@@ -206,9 +208,10 @@ def test_omniroute_health_probe_mocked_http_and_loopback_guard(
     ok_res = failover_mod.probe_omniroute_health("http://127.0.0.1:20128")
     assert ok_res["reachable"] is True
     assert ok_res["healthy"] is True
-    assert ok_res["total_models"] == 3
+    assert ok_res["total_models"] == 5
     assert ok_res["combo_count"] == 2
-    assert ok_res["combos"] == ["auto/best-coding", "auto/best-reasoning"]
+    assert ok_res["rejected_combo_ids_count"] == 2
+    assert ok_res["combos"] == ["noesis/coding-sota", "noesis/cross-family-eval"]
     assert ok_res["default_coding_combo_available"] is True
     assert ok_res["error"] is None
 
@@ -274,7 +277,7 @@ def test_antigravity_health_and_run_failover_check_with_omniroute(
             "healthy": True,
             "total_models": 592,
             "combo_count": 42,
-            "combos": ["auto/best-coding"],
+            "combos": ["noesis/coding-sota"],
             "default_coding_combo_available": True,
             "latency_ms": 4.2,
             "error": None,

@@ -1874,7 +1874,7 @@ _OPENCODE_DEFAULT_PROVIDERS: dict[str, Any] = {
                 "name": "OmniRoute Direct Claude Opus 5.5 (API Key)",
                 "limit": {"context": 200000, "output": 64000},
             },
-            "google/gemini-4-neon": {
+            "gemini/gemini-4-neon": {
                 "name": "OmniRoute Direct Gemini 4 Neon (API Key)",
                 "limit": {"context": 200000, "output": 64000},
             },

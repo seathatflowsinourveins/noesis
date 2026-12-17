@@ -656,6 +656,16 @@ APPROVED_MODEL_VENDOR: Mapping[str, VendorFamily] = MappingProxyType(
     }
 )
 
+# Antigravity IDE / native CLI effort-suffixed model IDs that are NEVER valid live `:20128`
+# OmniRoute wire slugs (OmniRoute exposes `gemini/gemini-4-neon`, `gemini/gemini-4-hydrogen`,
+# `gemini/gemini-4-carbon`, `openai/gpt-6.3-astra` with wire-parameterized reasoning effort).
+IDE_ONLY_EFFORT_MODEL_IDS: frozenset[str] = frozenset(
+    {
+        "gemini-4-neon-xhigh",
+        "gemini-4-hydrogen-high",
+    }
+)
+
 APPROVED_OMNIROUTE_MODEL_SLUGS: Mapping[str, VendorFamily] = MappingProxyType(
     {
         "gemini/gemini-4-neon": VendorFamily.GOOGLE,
@@ -3243,6 +3253,12 @@ def _select_reviewer_model_for_pool(pool: PoolSpec) -> str | None:
             and not is_fable_model(model)
             and model_vendor_family(model) == pool.provider
         ):
+            if pool.transport == TransportMode.OMNIROUTE_DIRECT:
+                if model in IDE_ONLY_EFFORT_MODEL_IDS:
+                    continue
+                candidate_slug = f"{OMNIROUTE_PROVIDER_PREFIXES[pool.provider.value]}/{model}"
+                if APPROVED_OMNIROUTE_MODEL_SLUGS.get(candidate_slug) != pool.provider:
+                    continue
             return model
     return None
 

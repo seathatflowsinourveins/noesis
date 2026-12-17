@@ -35,6 +35,15 @@ BANNED_WRAPPER_RE = re.compile(
     re.IGNORECASE,
 )
 
+ACTIVE_AUTO_OR_COMBO_SLUG_RE = re.compile(
+    r"""(?:["'])(?:[a-z0-9_.-]+/)?(?:auto|combo)/[a-z0-9][a-z0-9._:-]*(?:["'])""",
+    re.IGNORECASE,
+)
+
+# Verified negative-test / denylist-constant files explicitly exempted from the
+# active `auto/*` / `combo/*` slug ratchet (empty today; add ONLY verified denylists).
+EXEMPT_AUTO_OR_COMBO_DENYLIST_FILES: frozenset[str] = frozenset()
+
 FULL_SHA_RE = re.compile(r"@[0-9a-f]{40}$")
 EXPR_INJECTION_RE = re.compile(r"\$\{\{")
 
@@ -218,6 +227,81 @@ def test_zero_new_legacy_model_ratchet_across_repo() -> None:
         if hits:
             violations.append(f"{rel}: {hits}")
     assert violations == [], f"New active legacy model references detected: {violations}"
+
+
+def test_zero_active_auto_or_combo_routing_defaults_across_repo() -> None:
+    """Fail closed if active src/, evals/, scripts/, or e2e fixtures default to auto/*/combo/*."""
+    # Positive & negative sanity checks on the ratchet regex itself.
+    for banned_sample in (
+        'model: str = "auto/best-reasoning"',
+        'DEFAULT_MODEL = "auto/best-coding"',
+        'slug = "combo/default"',
+        'slug = "openai/auto/best-reasoning"',
+    ):
+        assert ACTIVE_AUTO_OR_COMBO_SLUG_RE.search(banned_sample) is not None, banned_sample
+
+    for allowed_denylist_sample in (
+        'if "combo/" in lowered or "auto/" in lowered:',
+        'if norm_model.startswith("combo/"):',
+        'DEFAULT_MODEL = "gemini/gemini-4-carbon"',
+        'DEFAULT_MODEL = "openai/gpt-6.3-astra"',
+    ):
+        assert ACTIVE_AUTO_OR_COMBO_SLUG_RE.search(allowed_denylist_sample) is None, (
+            allowed_denylist_sample
+        )
+
+    git_exe = shutil.which("git")
+    assert git_exe is not None, "git executable required for auto/combo default ratchet"
+    proc = subprocess.run(
+        [
+            git_exe,
+            "-C",
+            str(REPO_ROOT),
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "src/",
+            "evals/",
+            "scripts/",
+            "tests/e2e_catalyst/fixtures/",
+            "opencode.json",
+            "LLM_HARNESS_MANIFEST.json",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    violations: list[str] = []
+    for rel in proc.stdout.splitlines():
+        if not rel or rel in EXEMPT_AUTO_OR_COMBO_DENYLIST_FILES:
+            continue
+        path = REPO_ROOT / rel
+        if not path.is_file():
+            continue
+        text = path.read_text(encoding="utf-8", errors="replace")
+        hits = sorted(set(ACTIVE_AUTO_OR_COMBO_SLUG_RE.findall(text)))
+        if hits:
+            violations.append(f"{rel}: {hits}")
+    assert violations == [], f"Active auto/* or combo/* default slugs detected: {violations}"
+
+    # Also verify resolved runtime defaults directly (immune to dynamic string construction).
+    import inspect as py_inspect
+
+    from scripts import orca_account_failover as failover_mod
+    from tests.e2e_catalyst.fixtures import judge_rubrics as judge_mod
+
+    judge_default = str(
+        py_inspect.signature(judge_mod.probe_omniroute_llm_judge).parameters["model"].default
+    )
+    assert not judge_default.lower().startswith(("auto/", "combo/")), judge_default
+    assert judge_default in judge_mod.APPROVED_OMNIROUTE_JUDGE_MODELS
+    assert failover_mod.SOTA_STOCK_COMBOS == ()
+    assert not failover_mod._ALLOWLISTED_STOCK_COMBOS
+    opencode_doc = json.loads((REPO_ROOT / "opencode.json").read_text(encoding="utf-8"))
+    for slug in opencode_doc.get("providers", {}).get("omniroute", {}).get("models", {}):
+        assert not str(slug).lower().startswith(("auto/", "combo/")), slug
 
 
 def test_zero_banned_wrappers_in_workflows_and_new_eval_surfaces() -> None:

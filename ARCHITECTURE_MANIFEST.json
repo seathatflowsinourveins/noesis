@@ -1839,6 +1839,7 @@
     "tests/test_w42_tiers_review_policy.py",
     "tests/test_w44_ast_diff_context.py",
     "tests/test_w45_paper_jev_shadow_advisor.py",
+    "tests/test_w50_p1_residuals_and_live_catalog.py",
     "tests/test_watched_movers.py",
     "tests/test_wave15_ssr_and_ibkr_routing.py",
     "tests/test_wave16_native_cli_and_review_parity.py",
