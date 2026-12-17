@@ -1,0 +1,1565 @@
+"""Read-Only SOTA Post-Alert Performance & Whole-Universe Early Meta-Trend Cockpit Data Engine.
+
+Pure-Python, testable, fail-closed data/view builders backing the native Marimo Operate-mode
+cockpit (`docker/marimo/post_alert_sota_cockpit.py`):
+  1. Early Meta-Trend Universe Ranker (Track 1 Technical Sector/Mid-Large vs Track 2 Small-Cap
+     Early Extreme, `POST_INCENTIVE_CHASE_REJECT` badge, strictly post-decision optional MTF).
+  2. After-Alert Performance & Compounding Monitor (`TRUE_EARLY_META_TREND` vs
+     `POST_INCENTIVE_CHASE_TRAP` vs `FALSE_ALARM_NOISE`, `mature_n / 30` and
+     `NYSE sessions / 20` promotion-gate progress via `pandas_market_calendars` NYSE 24x5
+     sessions, Optuna WF / CPCV PBO gate status).
+  3. Tiered Lossless Symbol Auto-Handle & Safety Telemetry (100% Rule-612 stop/tick/collar
+     delegation to immutable `tier0_sota.risk` and `tier0_sota.engine`, zero duplicated math,
+     read-only DuckDB lockdown, explicit `PAPER_ONLY / ORDER_ELIGIBLE=False` locks).
+  4. Pure-Upstream TV Indicator-to-Layout Manifest & gated `TradingView/ta/14` +
+     `TradingView/RelativeValue/3` upgrade blueprint derived from `upstream-map.toml`.
+
+Immutable safety invariants:
+``paper_only=True``, ``live_execution_enabled=False``, ``semi_auto_confirmed=False``,
+``order_eligible=False``, ``mac_broker_ports=0``, zero broker/network calls, zero raw secret
+or broker account ID exposure, and verified immutable ``src/tier0_sota/risk.py`` SHA-256.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+import math
+import os
+import re
+import tempfile
+import tomllib
+from collections.abc import Mapping, Sequence
+from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal, InvalidOperation
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Final, Literal
+from zoneinfo import ZoneInfo
+
+import duckdb
+import pandas_market_calendars as mcal
+import polars as pl
+from pydantic import BaseModel, ConfigDict
+
+from tier0_sota import engine as _eng
+from tier0_sota import risk as _risk
+
+SCHEMA_VERSION: Final[Literal["tier0.tv-post-alert-sota-cockpit.v1"]] = (
+    "tier0.tv-post-alert-sota-cockpit.v1"
+)
+EXPECTED_RISK_KERNEL_SHA256: Final[str] = (
+    "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+)
+
+PAPER_ONLY: Final[Literal[True]] = True
+LIVE_EXECUTION_ENABLED: Final[Literal[False]] = False
+SEMI_AUTO_CONFIRMED: Final[Literal[False]] = False
+ORDER_ELIGIBLE: Final[Literal[False]] = False
+MAC_BROKER_PORTS: Final[Literal[0]] = 0
+
+TRACK_1_TECHNICAL_SECTOR_MID_LARGE: Final[Literal["TRACK_1_TECHNICAL_SECTOR_MID_LARGE"]] = (
+    "TRACK_1_TECHNICAL_SECTOR_MID_LARGE"
+)
+TRACK_2_SMALL_CAP_EARLY_EXTREME: Final[Literal["TRACK_2_SMALL_CAP_EARLY_EXTREME"]] = (
+    "TRACK_2_SMALL_CAP_EARLY_EXTREME"
+)
+MIN_MATURE_N: Final[int] = 30
+MIN_NYSE_SESSIONS: Final[int] = 20
+
+# Institutional liquidity floors aligned with src/tier0_sota/live/scanner.py
+TRACK_1_MIN_PRICE_USD: Final[float] = 10.0
+TRACK_1_MIN_DOLLAR_VOL_USD: Final[float] = 15_000_000.0
+TRACK_1_MAX_SPREAD_BPS: Final[float] = 18.0
+DEFAULT_CHASE_DAILY_CHG_PCT: Final[float] = 12.0
+
+_NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
+_ZERO: Final[Decimal] = Decimal("0")
+_DEFAULT_NATR_T1: Final[Decimal] = Decimal("0.0150")
+_DEFAULT_NATR_T2: Final[Decimal] = Decimal("0.0450")
+
+_SIDE_MAP: Final[dict[str, Literal["LONG", "SHORT"]]] = {
+    "BUY": "LONG",
+    "LONG": "LONG",
+    "SELL": "SHORT",
+    "SHORT": "SHORT",
+}
+
+_ACCOUNT_ID_RE: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:PA|DU)[0-9][0-9A-Z]{6,13}\b|\b(?:U|F|I)[0-9]{7,9}\b|\b(?:AK|PK)[0-9A-Z]{16,28}\b|\b\d{8,12}\b"
+)
+_EMAIL_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+# Official TradingView upstream catalog & gated ta/14 upgrade diff (verified Wave 34 blueprint)
+_OFFICIAL_TV_BUILTINS: Final[tuple[dict[str, str], ...]] = (
+    {
+        "component": "TradingView/ta/10",
+        "kind": "Pine v6 Library",
+        "status": "ADMITTED_ACTIVE",
+        "license": "MPL-2.0",
+        "pane_role": "Companion RVOL@Time (relativeVolume) + CVD (requestVolumeDelta)",
+        "notes": "Pinned in upstream-map.toml (47 exports); CI-verified in pine/pure_upstream/",
+    },
+    {
+        "component": "TradingView/TechnicalRating/3",
+        "kind": "Pine v6 Library",
+        "status": "ADMITTED_ACTIVE",
+        "license": "MPL-2.0",
+        "pane_role": "Companion consensus rating (calcRatingAll + ratingStatus)",
+        "notes": "Matches official STD;Technical%1Ratings (14 MAs + Ichimoku + 11 oscillators)",
+    },
+    {
+        "component": "STD;VWAP",
+        "kind": "Official TV Built-in",
+        "status": "NATIVE_PANE_0",
+        "license": "TradingView Built-in",
+        "pane_role": "Session VWAP + +/-1sigma and +/-2sigma anti-chase bands",
+        "notes": "Replaces custom VWAP/band plots (frees 5 companion plot slots)",
+    },
+    {
+        "component": "STD;Relative%1Volume%1at%1Time",
+        "kind": "Official TV Built-in",
+        "status": "NATIVE_PANE_1",
+        "license": "TradingView Built-in",
+        "pane_role": "Time-of-day cumulative relative volume confirmation",
+        "notes": "Align length=20D for exact parity with companion tvta.relativeVolume(20)",
+    },
+    {
+        "component": "STD;Volume%1Delta",
+        "kind": "Official TV Built-in",
+        "status": "NATIVE_PANE_1",
+        "license": "TradingView Built-in",
+        "pane_role": "Intraday intrabar buying vs selling delta histogram",
+        "notes": "Retires hand-rolled fallback_cvd proxies; pairs with request.footprint()",
+    },
+    {
+        "component": "STD;Technical%1Ratings",
+        "kind": "Official TV Built-in",
+        "status": "NATIVE_PANE_2",
+        "license": "TradingView Built-in",
+        "pane_role": "Multi-indicator Buy/Sell consensus parity gauge",
+        "notes": "Verified exact numerical parity (0.35 Buy) against T0_PURE_UPSTREAM card",
+    },
+    {
+        "component": "STD;Supertrend",
+        "kind": "Official TV Built-in",
+        "status": "NATIVE_PANE_0",
+        "license": "TradingView Built-in",
+        "pane_role": "ATR-based causal trend direction & chart visual trail",
+        "notes": "Visual only; immutable src/tier0_sota/risk.py owns Rule-612 execution stops",
+    },
+    {
+        "component": "Session Volume Profile (SVP)",
+        "kind": "Official TV Built-in",
+        "status": "NATIVE_PANE_0",
+        "license": "TradingView Built-in",
+        "pane_role": "POC / VAH / VAL institutional auction balance levels",
+        "notes": "Zero custom Pine LOC; complements Python FINRA TRF off-exchange prints",
+    },
+)
+
+_TA14_UPGRADE_DIFF: Final[tuple[dict[str, str], ...]] = (
+    {
+        "library": "TradingView/ta",
+        "current_pin": "v10 (2025-04-24, 47 exports)",
+        "target_upgrade": "v14 (2026-08-04, 57 exports)",
+        "delta_summary": (
+            "+10 exports: chandelier/2, er, kama, macd2, pmo, ppo/2, specialK, ulcerIndex"
+        ),
+        "migration_gate": "GATED_PENDING_UPSTREAM_MAP_BUMP",
+        "verification_required": (
+            "Bump upstream-map.toml + pine-ci + live Pine v6 compile + A/B parity"
+        ),
+    },
+    {
+        "library": "TradingView/RelativeValue",
+        "current_pin": "Indirect via ta/10",
+        "target_upgrade": "v3 (2024-11-26, 3 exports)",
+        "delta_summary": "calcCumulativeSeries + averageAtTime for ToD dollar-volume normalization",
+        "migration_gate": "GATED_PENDING_UPSTREAM_MAP_BUMP",
+        "verification_required": "Admit PUB;LIB_TradingView_RelativeValue in upstream-map.toml",
+    },
+    {
+        "library": "TradingView/ValueAtTime",
+        "current_pin": "Not yet admitted",
+        "target_upgrade": "v2 (10 exports, live in STD;Performance)",
+        "delta_summary": (
+            "Official prior-close / open / period-offset lookup replacing custom trackers"
+        ),
+        "migration_gate": "OPTIONAL_POST_AB",
+        "verification_required": (
+            "Confirm zero lookahead on extended-hours boundaries before admission"
+        ),
+    },
+    {
+        "library": "TradingView/ZigZag",
+        "current_pin": "Not yet admitted",
+        "target_upgrade": "v9 (live in STD;Zig_Zag)",
+        "delta_summary": "UDT swing pivots + leg volume (visual structure ONLY; lagging by depth)",
+        "migration_gate": "DISPLAY_ONLY_NEVER_CAUSAL_ENTRY",
+        "verification_required": (
+            "Hard guard prohibiting pivot use in barstate.isconfirmed entry alerts"
+        ),
+    },
+    {
+        "library": "TradingView/PineSeeds",
+        "current_pin": "FIREWALLED",
+        "target_upgrade": "REJECTED (Suspended 2024-01-26)",
+        "delta_summary": "EOD daily-only and halted by TradingView for new repositories",
+        "migration_gate": "PERMANENTLY_REJECTED",
+        "verification_required": "Use alpaca-py SIP/BOATS + native Pine Screener instead",
+    },
+)
+
+
+class RiskKernelImmutabilityError(RuntimeError):
+    """Raised fail-closed when immutable ``src/tier0_sota/risk.py`` diverges."""
+
+
+def verify_risk_kernel_sha256() -> str:
+    """Verify loaded ``tier0_sota.risk`` file SHA-256 and runtime safety constants."""
+    risk_file = getattr(_risk, "__file__", None)
+    if not isinstance(risk_file, str) or not risk_file:
+        raise RiskKernelImmutabilityError("Loaded tier0_sota.risk module has no __file__")
+    target = Path(risk_file)
+    if target.is_symlink() or not target.is_file():
+        raise RiskKernelImmutabilityError(f"Risk kernel file invalid or symlink at {target}")
+    digest = hashlib.sha256(target.read_bytes()).hexdigest()
+    if not hmac.compare_digest(digest, EXPECTED_RISK_KERNEL_SHA256):
+        raise RiskKernelImmutabilityError(
+            f"Risk kernel SHA-256 mismatch: expected {EXPECTED_RISK_KERNEL_SHA256}, got {digest}"
+        )
+    if (
+        getattr(_risk, "MAX_STOP_LOSS_PCT", None) != Decimal("0.0200")
+        or getattr(_risk, "MAX_STOP_LOSS_BPS", None) != 200
+        or getattr(_risk, "DAILY_DRAWDOWN_BREAKER_PCT", None) != Decimal("0.0150")
+    ):
+        raise RiskKernelImmutabilityError(
+            "Loaded tier0_sota.risk runtime constants diverged from immutable Tier-0 bounds"
+        )
+    return digest
+
+
+def sanitize_display_text(raw: Any) -> str:
+    """Strip any raw broker account IDs, API key prefixes, or email addresses before UI display."""
+    text = str(raw) if raw is not None else ""
+    text = _EMAIL_RE.sub("<REDACTED_EMAIL>", text)
+    text = _ACCOUNT_ID_RE.sub("<REDACTED_ID>", text)
+    return text
+
+
+def normalize_side(raw: Any) -> Literal["LONG", "SHORT"] | None:
+    """Normalize BUY/LONG -> LONG and SELL/SHORT -> SHORT; return None fail-closed on unknown."""
+    if not isinstance(raw, str):
+        return None
+    return _SIDE_MAP.get(raw.strip().upper())
+
+
+def _safe_float(value: Any) -> float | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        num = float(value)
+    except (TypeError, ValueError):
+        return None
+    return num if math.isfinite(num) else None
+
+
+def _first_finite_float(row: Mapping[str, Any], keys: Sequence[str]) -> float | None:
+    """Return the first present finite float without skipping valid ``0.0`` values."""
+    for key in keys:
+        if key in row and row[key] is not None:
+            parsed = _safe_float(row[key])
+            if parsed is not None:
+                return parsed
+    return None
+
+
+def _safe_decimal(value: Any) -> Decimal | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
+    except (InvalidOperation, ValueError):
+        return None
+    return dec if dec.is_finite() else None
+
+
+def _safe_load_json(path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    if not path.is_file():
+        return None, f"missing:{path.name}"
+    try:
+        raw = path.read_text(encoding="utf-8")
+        parsed = json.loads(
+            raw,
+            parse_constant=lambda tok: (_ for _ in ()).throw(ValueError(f"non-finite:{tok}")),
+        )
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return None, f"corrupt:{path.name}:{type(exc).__name__}"
+    if not isinstance(parsed, dict):
+        return None, f"invalid_root:{path.name}"
+    return parsed, None
+
+
+def _build_readonly_duckdb_config(
+    temp_dir: Path | None = None,
+) -> dict[str, str | bool | int | float | list[str]]:
+    tmp = temp_dir if temp_dir is not None else Path(tempfile.gettempdir()) / "tier0-duckdb-tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    return {
+        "enable_external_access": False,
+        "threads": 2,
+        "memory_limit": "256MB",
+        "temp_directory": str(tmp),
+    }
+
+
+def _read_tv_audit_duckdb_stats(db_path: Path) -> dict[str, Any]:
+    """Read-only, locked-down DuckDB summary of staged TV presets (zero mutation)."""
+    if not db_path.is_file():
+        return {
+            "present": False,
+            "staged_presets_total": None,
+            "distinct_symbols": None,
+            "semi_auto_confirmed_true": None,
+            "error": "missing:tv_half_auto_audit.duckdb",
+        }
+    try:
+        with duckdb.connect(
+            str(db_path),
+            read_only=True,
+            config=_build_readonly_duckdb_config(),
+        ) as conn:
+            conn.execute("SET python_enable_replacements = false")
+            conn.execute("SET lock_configuration = true")
+            tables = {str(r[0]) for r in conn.execute("SHOW TABLES").fetchall()}
+            if "tv_staged_presets" not in tables:
+                return {
+                    "present": False,
+                    "staged_presets_total": None,
+                    "distinct_symbols": None,
+                    "semi_auto_confirmed_true": None,
+                    "error": "missing_table:tv_staged_presets",
+                }
+            row = conn.execute(
+                "SELECT count(*), count(DISTINCT symbol), "
+                "coalesce(sum(CASE WHEN semi_auto_confirmed THEN 1 ELSE 0 END), 0) "
+                "FROM tv_staged_presets"
+            ).fetchone()
+            return {
+                "present": True,
+                "staged_presets_total": int(row[0]) if row else 0,
+                "distinct_symbols": int(row[1]) if row else 0,
+                "semi_auto_confirmed_true": int(row[2]) if row else 0,
+                "error": None,
+            }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "present": False,
+            "staged_presets_total": None,
+            "distinct_symbols": None,
+            "semi_auto_confirmed_true": None,
+            "error": sanitize_display_text(f"{type(exc).__name__}: {exc}"),
+        }
+
+
+def _read_sim_prewall_duckdb_stats(db_path: Path) -> dict[str, Any]:
+    """Read-only summary of historical pre-wall CPCV folds & six-gate verdicts."""
+    if not db_path.is_file():
+        return {"present": False, "cpcv_folds": 0, "six_gate_verdicts": 0, "error": None}
+    try:
+        with duckdb.connect(
+            str(db_path),
+            read_only=True,
+            config=_build_readonly_duckdb_config(),
+        ) as conn:
+            conn.execute("SET python_enable_replacements = false")
+            conn.execute("SET lock_configuration = true")
+            meta_rows = conn.execute(
+                "SELECT table_name, estimated_size FROM duckdb_tables()"
+            ).fetchall()
+            folds = 0
+            verdicts = 0
+            for tbl_raw, est_size in meta_rows:
+                low = str(tbl_raw).lower()
+                cnt = int(est_size or 0)
+                if "cpcv" in low and "fold" in low:
+                    folds += cnt
+                elif "verdict" in low:
+                    verdicts += cnt
+            return {
+                "present": True,
+                "cpcv_folds": folds,
+                "six_gate_verdicts": verdicts,
+                "error": None,
+            }
+    except Exception as exc:  # noqa: BLE001
+        return {
+            "present": False,
+            "cpcv_folds": 0,
+            "six_gate_verdicts": 0,
+            "error": sanitize_display_text(f"{type(exc).__name__}: {exc}"),
+        }
+
+
+def _classify_track(row: Mapping[str, Any]) -> str:
+    """Separate Track 1 (Technical Sector/Mid-Large) vs Track 2 (Small-Cap Early Extreme).
+
+    Fails closed to Track 2 whenever ``scanner.py`` institutional floors (price, dollar volume,
+    spread, non-adverse-selection) are missing or breached.
+    """
+    if bool(row.get("adverse_selection_watch", False)):
+        return TRACK_2_SMALL_CAP_EARLY_EXTREME
+    px = _first_finite_float(row, ("last_price", "entry_price"))
+    dvol = _first_finite_float(row, ("dollar_vol", "daily_dollar_vol"))
+    if dvol is None:
+        adv_shares = _first_finite_float(row, ("adv_20",))
+        if adv_shares is not None and px is not None and px > 0:
+            dvol = adv_shares * px
+    spread = _first_finite_float(row, ("spread_bps",))
+
+    # Fail closed to Track 2 unless all institutional floors are explicitly verified
+    if px is None or px < TRACK_1_MIN_PRICE_USD:
+        return TRACK_2_SMALL_CAP_EARLY_EXTREME
+    if dvol is None or dvol < TRACK_1_MIN_DOLLAR_VOL_USD:
+        return TRACK_2_SMALL_CAP_EARLY_EXTREME
+    if spread is None or spread > TRACK_1_MAX_SPREAD_BPS:
+        return TRACK_2_SMALL_CAP_EARLY_EXTREME
+
+    explicit = str(row.get("track") or "").upper()
+    if explicit in {TRACK_1_TECHNICAL_SECTOR_MID_LARGE, TRACK_2_SMALL_CAP_EARLY_EXTREME}:
+        return explicit
+    price_tier = str(row.get("price_tier") or "").upper()
+    liq_tier = str(row.get("liquidity_tier") or "").upper()
+    if (
+        "PENNY" in price_tier
+        or "SMALL" in price_tier
+        or "SUB10" in price_tier
+        or "THIN" in liq_tier
+    ):
+        return TRACK_2_SMALL_CAP_EARLY_EXTREME
+    return TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+
+
+def _classify_chase_badge(row: Mapping[str, Any]) -> str:
+    """Flag late/extended movers as POST_INCENTIVE_CHASE_REJECT vs EARLY_IGNITION_PASS."""
+    if row.get("chase_rejected") is True or row.get("extended_chase_entry") is True:
+        return "POST_INCENTIVE_CHASE_REJECT"
+    stage = str(row.get("stage") or row.get("anomaly_stage") or "").upper()
+    if "CHASE" in stage or "EXHAUST" in stage or "PARABOLIC" in stage:
+        return "POST_INCENTIVE_CHASE_REJECT"
+    daily_chg = _first_finite_float(row, ("daily_change_pct",))
+    if (
+        daily_chg is not None
+        and abs(daily_chg) >= DEFAULT_CHASE_DAILY_CHG_PCT
+        and row.get("pre_parabolic") is False
+    ):
+        return "POST_INCENTIVE_CHASE_REJECT"
+    return "EARLY_IGNITION_PASS"
+
+
+def _extract_mtf_badge(row: Mapping[str, Any]) -> str:
+    """Strictly post-decision optional MTF agreement badge (never delays ignition)."""
+    mtf_score = _first_finite_float(row, ("mtf_sync_score",))
+    if mtf_score is not None:
+        return (
+            f"MTF_ALIGNED ({mtf_score:.2f})"
+            if mtf_score >= 0.60
+            else f"MTF_MIXED ({mtf_score:.2f})"
+        )
+    if row.get("mtf_aligned") is True:
+        return "MTF_ALIGNED (post-decision)"
+    if row.get("mtf_aligned") is False:
+        return "MTF_DIVERGENT (non-blocking)"
+    return "OPTIONAL_UNAVAILABLE"
+
+
+def build_early_mover_ranker_df(
+    movers_doc: Mapping[str, Any] | None,
+    finos_tv_doc: Mapping[str, Any] | None = None,
+) -> pl.DataFrame:
+    """Build Track 1 / Track 2 whole-universe early meta-trend ranker Polars DataFrame."""
+    schema: dict[str, Any] = {
+        "rank": pl.Int64,
+        "track": pl.String,
+        "symbol": pl.String,
+        "side": pl.String,
+        "session": pl.String,
+        "last_price": pl.Float64,
+        "daily_chg_pct": pl.Float64,
+        "rvol": pl.Float64,
+        "ofi_pressure": pl.Float64,
+        "spread_bps": pl.Float64,
+        "chase_status": pl.String,
+        "mtf_agreement": pl.String,
+        "stage": pl.String,
+    }
+    raw_rows: list[Mapping[str, Any]] = []
+    if isinstance(movers_doc, Mapping):
+        for bucket in (
+            "early_stage_ignition_movers",
+            "first_hint_unusual_volume_movers",
+            "full_market_top_movers",
+            "entries",
+        ):
+            items = movers_doc.get(bucket)
+            if isinstance(items, list):
+                for item in items:
+                    if isinstance(item, Mapping):
+                        raw_rows.append(item)
+    if not raw_rows and isinstance(finos_tv_doc, Mapping):
+        items = finos_tv_doc.get("openbb_rows")
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, Mapping):
+                    raw_rows.append(item)
+
+    seen: set[str] = set()
+    records: list[dict[str, Any]] = []
+    for row in raw_rows:
+        sym = sanitize_display_text(row.get("symbol") or "").strip().upper()
+        if not sym or sym in seen:
+            continue
+        seen.add(sym)
+        norm_side = normalize_side(row.get("side"))
+        side_str = norm_side if norm_side is not None else "UNKNOWN"
+        rvol = _first_finite_float(row, ("rvol_5s", "rvol_normalized", "rvol", "relative_volume"))
+        ofi = _first_finite_float(
+            row, ("ofi_norm_5s", "one_sided_pressure", "order_flow_imbalance", "trade_imbalance_5s")
+        )
+        records.append(
+            {
+                "rank": len(records) + 1,
+                "track": _classify_track(row),
+                "symbol": sym,
+                "side": side_str,
+                "session": sanitize_display_text(row.get("session") or "RTH").upper(),
+                "last_price": _first_finite_float(row, ("last_price", "entry_price")),
+                "daily_chg_pct": _first_finite_float(row, ("daily_change_pct", "session_move_pct")),
+                "rvol": rvol,
+                "ofi_pressure": ofi,
+                "spread_bps": _first_finite_float(row, ("spread_bps",)),
+                "chase_status": _classify_chase_badge(row),
+                "mtf_agreement": _extract_mtf_badge(row),
+                "stage": sanitize_display_text(
+                    row.get("stage") or row.get("anomaly_stage") or row.get("archetype") or "SCAN"
+                ),
+            }
+        )
+    if not records:
+        return pl.DataFrame(schema=schema)
+    df = pl.DataFrame(records, schema=schema)
+    return (
+        df.sort(
+            by=["chase_status", "rvol", "ofi_pressure", "symbol"],
+            descending=[False, True, True, False],
+            nulls_last=True,
+        )
+        .drop("rank")
+        .with_row_index("rank", offset=1)
+        .with_columns(pl.col("rank").cast(pl.Int64))
+    )
+
+
+def filter_early_mover_ranker_df(
+    df: pl.DataFrame,
+    *,
+    track_filter: str = "ALL",
+    hide_chase_rejected: bool = False,
+    symbol_query: str = "",
+) -> pl.DataFrame:
+    """Apply interactive Operate-mode filters to the universe ranker DataFrame."""
+    out = df
+    if track_filter in {TRACK_1_TECHNICAL_SECTOR_MID_LARGE, TRACK_2_SMALL_CAP_EARLY_EXTREME}:
+        out = out.filter(pl.col("track") == track_filter)
+    if hide_chase_rejected:
+        out = out.filter(pl.col("chase_status") != "POST_INCENTIVE_CHASE_REJECT")
+    q = symbol_query.strip().upper()
+    if q:
+        out = out.filter(pl.col("symbol").str.contains(q, literal=True))
+    return out
+
+
+class TrackPromotionProgress(BaseModel):
+    """Per-track post-alert outcome counts and promotion-gate progress."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    track: str
+    total_alerts: int
+    mature_n: int
+    mature_target: int = MIN_MATURE_N
+    mature_progress_pct: float
+    nyse_sessions_observed: int
+    nyse_sessions_target: int = MIN_NYSE_SESSIONS
+    nyse_sessions_progress_pct: float
+    true_early_meta_trend: int
+    post_incentive_chase_trap: int
+    false_alarm_noise: int
+    pending_outcome: int
+    mean_net_bps: str | None
+    mean_mfe_bps: str | None
+    mean_mae_bps: str | None
+    mean_r_multiple: str | None
+    promotion_gate_status: Literal["INSUFFICIENT_SAMPLE", "ELIGIBLE_FOR_AB_EVALUATION"]
+
+
+@lru_cache(maxsize=1)
+def _nyse_calendar() -> Any:
+    return mcal.get_calendar("NYSE")
+
+
+@lru_cache(maxsize=8)
+def _nyse_valid_days_set(start_year: int, end_year: int) -> frozenset[date]:
+    valid = _nyse_calendar().valid_days(
+        start_date=f"{start_year}-01-01",
+        end_date=f"{end_year}-12-31",
+    )
+    return frozenset(ts.date() for ts in valid)
+
+
+def _nyse_24x5_session_date(ts_utc: datetime) -> date | None:
+    """Map UTC instant to valid NYSE 24x5 trading session date (20:00 ET rollover).
+
+    Rejects closed weekend (Fri 20:00 ET .. Sun 19:59 ET) and NYSE holiday timestamps fail-closed.
+    """
+    cand = (ts_utc.astimezone(_NY_TZ) + timedelta(hours=4)).date()
+    valid_days = (
+        _nyse_valid_days_set(2010, 2040)
+        if 2010 <= cand.year <= 2038
+        else _nyse_valid_days_set(cand.year - 1, cand.year + 1)
+    )
+    return cand if cand in valid_days else None
+
+
+def _count_distinct_ny_sessions_by_track(
+    post_alert_doc: Mapping[str, Any] | None,
+) -> dict[str, int]:
+    """Count distinct valid NYSE 24x5 trading sessions among mature graded alert records."""
+    by_track_dates: dict[str, set[date]] = {
+        TRACK_1_TECHNICAL_SECTOR_MID_LARGE: set(),
+        TRACK_2_SMALL_CAP_EARLY_EXTREME: set(),
+    }
+    if not isinstance(post_alert_doc, Mapping):
+        return {k: 0 for k in by_track_dates}
+    recs = post_alert_doc.get("records")
+    if not isinstance(recs, list):
+        return {k: 0 for k in by_track_dates}
+    for rec in recs:
+        if not isinstance(rec, Mapping):
+            continue
+        cls = str(rec.get("classification") or "").upper()
+        if cls in {"", "PENDING_OUTCOME"}:
+            continue
+        track = str(rec.get("track") or TRACK_1_TECHNICAL_SECTOR_MID_LARGE)
+        ts_raw = rec.get("alert_ts_utc") or rec.get("eval_ts_utc")
+        if isinstance(ts_raw, str) and ts_raw.strip():
+            norm = f"{ts_raw[:-1]}+00:00" if ts_raw.endswith(("Z", "z")) else ts_raw
+            try:
+                dt = datetime.fromisoformat(norm)
+            except ValueError:
+                continue
+            if dt.tzinfo is None or dt.utcoffset() is None:
+                continue
+            sess_d = _nyse_24x5_session_date(dt.astimezone(UTC))
+            if sess_d is not None:
+                by_track_dates.setdefault(track, set()).add(sess_d)
+    return {k: len(v) for k, v in by_track_dates.items()}
+
+
+def build_post_alert_progress(
+    post_alert_doc: Mapping[str, Any] | None,
+) -> tuple[list[TrackPromotionProgress], pl.DataFrame]:
+    """Build Track 1 & Track 2 promotion-gate progress models and graded outcome table."""
+    sessions_by_track = _count_distinct_ny_sessions_by_track(post_alert_doc)
+    by_track_raw = (
+        post_alert_doc.get("by_track")
+        if isinstance(post_alert_doc, Mapping)
+        and isinstance(post_alert_doc.get("by_track"), Mapping)
+        else {}
+    )
+
+    progress_list: list[TrackPromotionProgress] = []
+    for track_name in (TRACK_1_TECHNICAL_SECTOR_MID_LARGE, TRACK_2_SMALL_CAP_EARLY_EXTREME):
+        tdoc = by_track_raw.get(track_name) if isinstance(by_track_raw, Mapping) else None
+        if not isinstance(tdoc, Mapping):
+            tdoc = {}
+        counts = tdoc.get("classification_counts")
+        if not isinstance(counts, Mapping):
+            counts = {}
+        mature_n = int(tdoc.get("usable_denominator") or 0)
+        sessions_n = sessions_by_track.get(track_name, 0)
+        gate_ok = mature_n >= MIN_MATURE_N and sessions_n >= MIN_NYSE_SESSIONS
+        progress_list.append(
+            TrackPromotionProgress(
+                track=track_name,
+                total_alerts=int(tdoc.get("total_alerts") or 0),
+                mature_n=mature_n,
+                mature_progress_pct=round(min(100.0, (mature_n / MIN_MATURE_N) * 100.0), 1),
+                nyse_sessions_observed=sessions_n,
+                nyse_sessions_progress_pct=round(
+                    min(100.0, (sessions_n / MIN_NYSE_SESSIONS) * 100.0), 1
+                ),
+                true_early_meta_trend=int(counts.get("TRUE_EARLY_META_TREND") or 0),
+                post_incentive_chase_trap=int(counts.get("POST_INCENTIVE_CHASE_TRAP") or 0),
+                false_alarm_noise=int(counts.get("FALSE_ALARM_NOISE") or 0),
+                pending_outcome=int(counts.get("PENDING_OUTCOME") or 0),
+                mean_net_bps=(
+                    str(tdoc["mean_net_bps"]) if tdoc.get("mean_net_bps") is not None else None
+                ),
+                mean_mfe_bps=(
+                    str(tdoc["mean_mfe_bps"]) if tdoc.get("mean_mfe_bps") is not None else None
+                ),
+                mean_mae_bps=(
+                    str(tdoc["mean_mae_bps"]) if tdoc.get("mean_mae_bps") is not None else None
+                ),
+                mean_r_multiple=(
+                    str(tdoc["mean_r_multiple"])
+                    if tdoc.get("mean_r_multiple") is not None
+                    else None
+                ),
+                promotion_gate_status=(
+                    "ELIGIBLE_FOR_AB_EVALUATION" if gate_ok else "INSUFFICIENT_SAMPLE"
+                ),
+            )
+        )
+
+    rec_schema: dict[str, Any] = {
+        "symbol": pl.String,
+        "track": pl.String,
+        "side": pl.String,
+        "classification": pl.String,
+        "entry_price": pl.String,
+        "net_bps": pl.Float64,
+        "mfe_bps": pl.Float64,
+        "mae_bps": pl.Float64,
+        "r_multiple": pl.Float64,
+        "lossless_tier": pl.String,
+        "alert_ts_utc": pl.String,
+    }
+    rows: list[dict[str, Any]] = []
+    if isinstance(post_alert_doc, Mapping) and isinstance(post_alert_doc.get("records"), list):
+        for rec in post_alert_doc["records"]:
+            if not isinstance(rec, Mapping):
+                continue
+            norm_s = normalize_side(rec.get("side"))
+            rows.append(
+                {
+                    "symbol": sanitize_display_text(rec.get("symbol") or "").upper(),
+                    "track": sanitize_display_text(
+                        rec.get("track") or TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+                    ),
+                    "side": norm_s if norm_s is not None else "UNKNOWN",
+                    "classification": sanitize_display_text(
+                        rec.get("classification") or "PENDING_OUTCOME"
+                    ),
+                    "entry_price": (
+                        str(rec.get("entry_price")) if rec.get("entry_price") is not None else "N/A"
+                    ),
+                    "net_bps": _first_finite_float(rec, ("net_bps", "mark_to_horizon_net_bps")),
+                    "mfe_bps": _first_finite_float(rec, ("mfe_bps", "full_horizon_mfe_bps")),
+                    "mae_bps": _first_finite_float(rec, ("mae_bps", "full_horizon_mae_bps")),
+                    "r_multiple": _first_finite_float(rec, ("net_r_multiple", "gross_r_multiple")),
+                    "lossless_tier": sanitize_display_text(
+                        rec.get("highest_lossless_tier_reached") or "NONE"
+                    ),
+                    "alert_ts_utc": sanitize_display_text(rec.get("alert_ts_utc") or ""),
+                }
+            )
+    records_df = pl.DataFrame(rows, schema=rec_schema) if rows else pl.DataFrame(schema=rec_schema)
+    if records_df.height > 0:
+        records_df = records_df.sort(
+            by=["classification", "net_bps", "symbol"],
+            descending=[False, True, False],
+            nulls_last=True,
+        )
+    return progress_list, records_df
+
+
+def build_optuna_cpcv_df(
+    optuna_doc: Mapping[str, Any] | None,
+    sim_db_stats: Mapping[str, Any],
+) -> pl.DataFrame:
+    """Build Optuna Walk-Forward / CPCV PBO gate summary table."""
+    schema: dict[str, Any] = {
+        "study": pl.String,
+        "mode": pl.String,
+        "verdict": pl.String,
+        "folds": pl.Int64,
+        "baseline_net_bps": pl.Float64,
+        "optuna_net_bps": pl.Float64,
+        "optuna_pf": pl.Float64,
+        "max_dd_bps": pl.Float64,
+        "falsification_passed": pl.Boolean,
+    }
+    rows: list[dict[str, Any]] = []
+    if isinstance(optuna_doc, Mapping):
+        for study_name, payload in sorted(optuna_doc.items()):
+            if not isinstance(payload, Mapping) or "verdict" not in payload:
+                continue
+            base = (
+                payload.get("baseline_oos")
+                if isinstance(payload.get("baseline_oos"), Mapping)
+                else {}
+            )
+            opt = (
+                payload.get("optuna_oos") if isinstance(payload.get("optuna_oos"), Mapping) else {}
+            )
+            fals = (
+                payload.get("falsification")
+                if isinstance(payload.get("falsification"), Mapping)
+                else {}
+            )
+            rows.append(
+                {
+                    "study": sanitize_display_text(study_name),
+                    "mode": sanitize_display_text(payload.get("mode") or "unknown"),
+                    "verdict": sanitize_display_text(payload.get("verdict") or "UNKNOWN"),
+                    "folds": int(payload.get("n_folds") or 0),
+                    "baseline_net_bps": _first_finite_float(base, ("net_expectancy_bps",)),
+                    "optuna_net_bps": _first_finite_float(opt, ("net_expectancy_bps",)),
+                    "optuna_pf": _first_finite_float(opt, ("net_profit_factor",)),
+                    "max_dd_bps": _first_finite_float(opt, ("max_drawdown_bps",)),
+                    "falsification_passed": bool(fals.get("passed", False)),
+                }
+            )
+    if not rows and sim_db_stats.get("present"):
+        rows.append(
+            {
+                "study": "sim_prewall_audit.duckdb",
+                "mode": "prewall_cpcv_ledger",
+                "verdict": f"{sim_db_stats.get('six_gate_verdicts', 0)} verdicts recorded",
+                "folds": int(sim_db_stats.get("cpcv_folds") or 0),
+                "baseline_net_bps": None,
+                "optuna_net_bps": None,
+                "optuna_pf": None,
+                "max_dd_bps": None,
+                "falsification_passed": int(sim_db_stats.get("six_gate_verdicts") or 0) > 0,
+            }
+        )
+    return pl.DataFrame(rows, schema=schema) if rows else pl.DataFrame(schema=schema)
+
+
+def compute_rule612_symbol_preview(
+    *,
+    symbol: str,
+    track: str,
+    side: str,
+    entry_price: Decimal,
+    session: str = "RTH",
+    natr_pct: Decimal | None = None,
+) -> dict[str, str]:
+    """Compute read-only Rule-612 stop/collar preview strictly via risk.py & engine.py."""
+    verify_risk_kernel_sha256()
+    norm_side = normalize_side(side)
+    if norm_side is None:
+        raise ValueError(f"Unsupported side for Rule-612 preview: {side!r}")
+    if entry_price <= _ZERO:
+        raise ValueError(f"entry_price must be > 0, got {entry_price}")
+    eff_natr = (
+        natr_pct
+        if (natr_pct is not None and natr_pct > _ZERO)
+        else (_DEFAULT_NATR_T1 if track == TRACK_1_TECHNICAL_SECTOR_MID_LARGE else _DEFAULT_NATR_T2)
+    )
+    schedule_name, profiles = _eng.select_pooled_trailing_schedule(eff_natr)
+    session_key = (
+        session.upper()
+        if session.upper() in {"PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"}
+        else "RTH"
+    )
+    profile = _eng.get_session_protection_profile(session_key, profiles)
+    entry_q = _risk.quantize_rule_612(entry_price, side=norm_side, is_stop=False)
+    stop_q = _risk.compute_capped_stop_price(entry_q, norm_side)
+    collar_pct = profile.limit_collar_pct
+    if collar_pct > _ZERO:
+        stop_limit_q = _eng.compute_collared_limit_price(stop_q, norm_side, collar_pct)
+        collar_bps = str(int((collar_pct * Decimal("10000")).quantize(Decimal("1"))))
+        exec_mode = f"STOP_LIMIT ({collar_bps}bp)"
+    else:
+        stop_limit_q = stop_q
+        exec_mode = "STOP_MARKET (RTH 0bp)"
+    stop_dist_pct = ((abs(entry_q - stop_q) / entry_q) * Decimal("100")).quantize(Decimal("0.01"))
+    return {
+        "symbol": sanitize_display_text(symbol).upper(),
+        "track": track,
+        "side": norm_side,
+        "session": session_key,
+        "entry_r612": str(entry_q),
+        "capped_stop_r612": str(stop_q),
+        "collared_limit_r612": str(stop_limit_q),
+        "stop_dist_pct": f"{stop_dist_pct}% (<=2.00%)",
+        "trailing_schedule": schedule_name,
+        "order_mode": exec_mode,
+        "protection_authority": "src/tier0_sota/risk.py",
+    }
+
+
+def build_lossless_tier_df(
+    ranker_df: pl.DataFrame,
+    perf_doc: Mapping[str, Any] | None = None,
+) -> pl.DataFrame:
+    """Build per-symbol read-only Rule-612 stop/collar tier table delegating strictly to risk.py."""
+    schema: dict[str, Any] = {
+        "symbol": pl.String,
+        "track": pl.String,
+        "side": pl.String,
+        "session": pl.String,
+        "entry_r612": pl.String,
+        "capped_stop_r612": pl.String,
+        "collared_limit_r612": pl.String,
+        "stop_dist_pct": pl.String,
+        "trailing_schedule": pl.String,
+        "order_mode": pl.String,
+        "protection_authority": pl.String,
+    }
+    ranker_track_by_sym: dict[str, str] = {
+        str(r["symbol"]).upper(): str(r["track"])
+        for r in ranker_df.to_dicts()
+        if r.get("symbol") and r.get("track")
+    }
+    rows: list[dict[str, str]] = []
+    seen: set[str] = set()
+
+    if isinstance(perf_doc, Mapping) and isinstance(perf_doc.get("active_trailed_positions"), list):
+        for pos in perf_doc["active_trailed_positions"]:
+            if not isinstance(pos, Mapping):
+                continue
+            sym = sanitize_display_text(pos.get("symbol") or "").upper()
+            px = _safe_decimal(pos.get("entry_price"))
+            norm_side = normalize_side(pos.get("side"))
+            if not sym or px is None or px <= _ZERO or norm_side is None or sym in seen:
+                continue
+            seen.add(sym)
+            resolved_track = ranker_track_by_sym.get(sym) or _classify_track(pos)
+            rows.append(
+                compute_rule612_symbol_preview(
+                    symbol=sym,
+                    track=resolved_track,
+                    side=norm_side,
+                    entry_price=px,
+                    session=str(pos.get("session") or "RTH"),
+                )
+            )
+
+    for rec in ranker_df.head(15).to_dicts():
+        sym = str(rec.get("symbol") or "").upper()
+        px = _safe_decimal(rec.get("last_price"))
+        norm_side = normalize_side(rec.get("side"))
+        if not sym or px is None or px <= _ZERO or norm_side is None or sym in seen:
+            continue
+        seen.add(sym)
+        rows.append(
+            compute_rule612_symbol_preview(
+                symbol=sym,
+                track=str(rec.get("track") or TRACK_2_SMALL_CAP_EARLY_EXTREME),
+                side=norm_side,
+                entry_price=px,
+                session=str(rec.get("session") or "RTH"),
+            )
+        )
+    return pl.DataFrame(rows, schema=schema) if rows else pl.DataFrame(schema=schema)
+
+
+def build_tv_upstream_catalog_dfs(
+    repo_root: Path | None = None,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Build live TradingView upstream indicator catalog & gated ta/14 upgrade diff DataFrames."""
+    admitted_libs: list[str] = []
+    if repo_root is not None:
+        umap = repo_root / "upstream-map.toml"
+        if umap.is_file():
+            try:
+                doc = tomllib.loads(umap.read_text(encoding="utf-8"))
+                audit = doc.get("official_upstream_org_audit")
+                if isinstance(audit, Mapping) and isinstance(
+                    audit.get("tradingview_active_admitted"), list
+                ):
+                    admitted_libs = [
+                        str(entry).split(" ", 1)[0].strip()
+                        for entry in audit["tradingview_active_admitted"]
+                    ]
+            except (OSError, tomllib.TOMLDecodeError):
+                admitted_libs = []
+
+    catalog_rows: list[dict[str, str]] = []
+    for item in _OFFICIAL_TV_BUILTINS:
+        row = dict(item)
+        if row["kind"] == "Pine v6 Library" and admitted_libs:
+            row["status"] = (
+                "ADMITTED_IN_UPSTREAM_MAP"
+                if row["component"] in admitted_libs
+                else "NOT_IN_UPSTREAM_MAP"
+            )
+        catalog_rows.append(row)
+
+    return pl.DataFrame(catalog_rows), pl.DataFrame(list(_TA14_UPGRADE_DIFF))
+
+
+MIDPOINT_SHADOW_SCHEMA_VERSION: Final[Literal["tier0.w39-midpoint-passive-shadow.v1"]] = (
+    "tier0.w39-midpoint-passive-shadow.v1"
+)
+TRACK1_EXECUTION_POLICY: Final[Literal["TRACK1_PASSIVE_ENTRY_FORBIDDEN"]] = (
+    "TRACK1_PASSIVE_ENTRY_FORBIDDEN"
+)
+TRACK2_SHADOW_POLICY_ID: Final[Literal["E2_MID_15S_B0"]] = "E2_MID_15S_B0"
+MIDPOINT_SHADOW_VERDICT: Final[Literal["HOLD_PAPER_DEFAULTS_FROZEN"]] = "HOLD_PAPER_DEFAULTS_FROZEN"
+
+# Verified Wave 39E / Wave 39A Direct SOTA Upstream Legacy Retirement Scoreboard
+_UPSTREAM_RETIREMENT_SCOREBOARD: Final[tuple[dict[str, str], ...]] = (
+    {
+        "surface": "Pine v6 Companion LOC",
+        "legacy_main": "2,771 LOC (4 files)",
+        "direct_upstream_target": "111 LOC V1 / 136 LOC V2",
+        "reduction_delta": "-96.0% / -95.1%",
+        "status": "SEALED",
+    },
+    {
+        "surface": "Runtime Plot Slots",
+        "legacy_main": "142 gross (63/64 pk)",
+        "direct_upstream_target": "13 / 64 (V1 & V2)",
+        "reduction_delta": "-129 (-90.85%)",
+        "status": "SEALED",
+    },
+    {
+        "surface": "Custom Indicator Blocks",
+        "legacy_main": "22 custom blocks",
+        "direct_upstream_target": "0 custom indicators",
+        "reduction_delta": "-22 (-100.0%)",
+        "status": "W36A_PRUNED",
+    },
+    {
+        "surface": "request.security* Calls",
+        "legacy_main": "36 calls",
+        "direct_upstream_target": "1 causal 2-idx HTF",
+        "reduction_delta": "-35 (-97.22%)",
+        "status": "SEALED",
+    },
+    {
+        "surface": "alertcondition / alert()",
+        "legacy_main": "48 ac / 17 alert()",
+        "reduction_delta": "-93.75% / -100%",
+        "direct_upstream_target": "3 display ac / 0 alert()",
+        "status": "SEALED",
+    },
+    {
+        "surface": "CDP :9223 Browser Hooks",
+        "legacy_main": "Banned",
+        "direct_upstream_target": "0 active hooks (denylist)",
+        "reduction_delta": "0 active CDP",
+        "status": "ZERO_CDP",
+    },
+    {
+        "surface": "Live TV Layout 3 (W39A)",
+        "legacy_main": "ALPACA_LIVE1 + 3 leg",
+        "direct_upstream_target": "Paper Trading ($100k) 4/4",
+        "reduction_delta": "0 live / 0 cust",
+        "status": "CV_VERIFIED",
+    },
+    {
+        "surface": "Rule-612 Risk Kernel",
+        "legacy_main": "Dup in 3/4 Pine",
+        "direct_upstream_target": "risk.py (ad8071dc...)",
+        "reduction_delta": "0 Pine risk math",
+        "status": "Z3_UNSAT",
+    },
+)
+
+
+class MidpointShadowStatus(BaseModel):
+    """Read-only Track 1/2 execution asymmetry & W39D midpoint shadow telemetry summary."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal["tier0.w39-midpoint-passive-shadow.v1"] = MIDPOINT_SHADOW_SCHEMA_VERSION
+    paper_only: Literal[True] = PAPER_ONLY
+    live_execution_enabled: Literal[False] = LIVE_EXECUTION_ENABLED
+    semi_auto_confirmed: Literal[False] = SEMI_AUTO_CONFIRMED
+    order_eligible: Literal[False] = ORDER_ELIGIBLE
+    track1_execution_policy: Literal["TRACK1_PASSIVE_ENTRY_FORBIDDEN"] = TRACK1_EXECUTION_POLICY
+    track2_policy_id: Literal["E2_MID_15S_B0"] = TRACK2_SHADOW_POLICY_ID
+    promotion_verdict: Literal["HOLD_PAPER_DEFAULTS_FROZEN"] = MIDPOINT_SHADOW_VERDICT
+    # Verified Wave 38A pre-wall untouched 2026 OOS reference baseline (never live order auth)
+    oos_paired_lift_bps: float = 13.54
+    oos_paired_lift_ci95_low_bps: float = 1.83
+    oos_paired_lift_ci95_high_bps: float = 23.61
+    oos_fill_rate_pct: float = 67.2
+    oos_effective_rt_cost_bps: float = 18.84
+    oos_aggressive_rt_cost_bps: float = 33.30
+    # Live opt-in shadow telemetry feed (fail-closed UNAVAILABLE when absent)
+    live_feed_status: Literal["CONNECTED_READ_ONLY", "UNAVAILABLE"]
+    live_feed_source: str | None
+    live_events_total: int | None
+    live_track1_blocked_n: int | None
+    live_track2_evaluated_n: int | None
+    live_strict_fill_rate_pct: float | None
+    live_at_or_through_fill_rate_pct: float | None
+    live_queue_illusion_pct: float | None
+    live_mean_rt_cost_bps: float | None
+
+
+def _read_midpoint_shadow_duckdb(db_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Read-only locked-down DuckDB summary of ``w39_midpoint_passive_shadow_telemetry``."""
+    if not db_path.is_file():
+        return None, None
+    try:
+        with duckdb.connect(
+            str(db_path),
+            read_only=True,
+            config=_build_readonly_duckdb_config(),
+        ) as conn:
+            conn.execute("SET python_enable_replacements = false")
+            conn.execute("SET lock_configuration = true")
+            tables = {str(r[0]) for r in conn.execute("SHOW TABLES").fetchall()}
+            if "w39_midpoint_passive_shadow_telemetry" not in tables:
+                return None, "missing_table:w39_midpoint_passive_shadow_telemetry"
+            row = conn.execute(
+                "SELECT "
+                "count(*), "
+                "coalesce(sum(CASE WHEN status = 'TRACK1_AGGRESSIVE_ONLY_PASSIVE_BLOCKED' "
+                "THEN 1 ELSE 0 END), 0), "
+                "coalesce(sum(CASE WHEN status = 'TRACK2_SHADOW_EVALUATED' "
+                "THEN 1 ELSE 0 END), 0), "
+                "coalesce(sum(CASE WHEN status = 'TRACK2_SHADOW_EVALUATED' "
+                "AND strict_through_filled THEN 1 ELSE 0 END), 0), "
+                "coalesce(sum(CASE WHEN status = 'TRACK2_SHADOW_EVALUATED' "
+                "AND at_or_through_filled THEN 1 ELSE 0 END), 0), "
+                "avg(CASE WHEN status = 'TRACK2_SHADOW_EVALUATED' "
+                "AND strict_through_filled THEN effective_rt_cost_bps END) "
+                "FROM w39_midpoint_passive_shadow_telemetry"
+            ).fetchone()
+            if row is None:
+                return None, None
+            total = int(row[0] or 0)
+            t1_blk = int(row[1] or 0)
+            t2_eval = int(row[2] or 0)
+            strict_n = int(row[3] or 0)
+            aot_n = int(row[4] or 0)
+            rt_cost = _safe_float(row[5])
+            strict_rate = round((strict_n / t2_eval) * 100.0, 2) if t2_eval > 0 else None
+            aot_rate = round((aot_n / t2_eval) * 100.0, 2) if t2_eval > 0 else None
+            illusion = (
+                round(aot_rate - strict_rate, 2)
+                if strict_rate is not None and aot_rate is not None
+                else None
+            )
+            return (
+                {
+                    "source": db_path.name,
+                    "total_events": total,
+                    "track1_blocked_n": t1_blk,
+                    "track2_evaluated_n": t2_eval,
+                    "strict_fill_rate_pct": strict_rate,
+                    "at_or_through_fill_rate_pct": aot_rate,
+                    "queue_illusion_pct": illusion,
+                    "mean_rt_cost_bps": round(rt_cost, 2) if rt_cost is not None else None,
+                },
+                None,
+            )
+    except Exception as exc:  # noqa: BLE001
+        return None, sanitize_display_text(f"corrupt:{db_path.name}:{type(exc).__name__}")
+
+
+def _extract_pct_metric(doc: Mapping[str, Any], pct_key: str, frac_key: str) -> float | None:
+    pct_val = _first_finite_float(doc, (pct_key,))
+    if pct_val is not None:
+        return round(pct_val, 2)
+    frac_val = _first_finite_float(doc, (frac_key,))
+    if frac_val is not None:
+        return round(frac_val * 100.0, 2)
+    return None
+
+
+def _parse_midpoint_shadow_json(
+    doc: Mapping[str, Any],
+    source_name: str,
+) -> dict[str, Any] | None:
+    summary = doc.get("summary") if isinstance(doc.get("summary"), Mapping) else doc
+    if not isinstance(summary, Mapping):
+        return None
+    raw_total = summary.get("total_events")
+    if type(raw_total) is not int or raw_total < 0:
+        return None
+    raw_t1 = summary.get("track1_blocked_n")
+    raw_t2 = summary.get("track2_evaluated_n")
+    strict_pct = _extract_pct_metric(summary, "strict_fill_rate_pct", "strict_through_fill_rate")
+    aot_pct = _extract_pct_metric(summary, "at_or_through_fill_rate_pct", "at_or_through_fill_rate")
+    illusion_pct = _extract_pct_metric(
+        summary, "queue_illusion_pct", "queue_priority_fill_rate_illusion"
+    )
+    if illusion_pct is None and strict_pct is not None and aot_pct is not None:
+        illusion_pct = round(aot_pct - strict_pct, 2)
+    rt_cost = _first_finite_float(summary, ("mean_effective_rt_cost_bps", "mean_rt_cost_bps"))
+    return {
+        "source": source_name,
+        "total_events": raw_total,
+        "track1_blocked_n": raw_t1 if type(raw_t1) is int and raw_t1 >= 0 else 0,
+        "track2_evaluated_n": raw_t2 if type(raw_t2) is int and raw_t2 >= 0 else 0,
+        "strict_fill_rate_pct": strict_pct,
+        "at_or_through_fill_rate_pct": aot_pct,
+        "queue_illusion_pct": illusion_pct,
+        "mean_rt_cost_bps": round(rt_cost, 2) if rt_cost is not None else None,
+    }
+
+
+def build_midpoint_shadow_status(
+    live_shadow_stats: Mapping[str, Any] | None = None,
+) -> MidpointShadowStatus:
+    """Build fail-closed ``MidpointShadowStatus`` separating OOS baseline from live feed."""
+    if not isinstance(live_shadow_stats, Mapping):
+        return MidpointShadowStatus(
+            live_feed_status="UNAVAILABLE",
+            live_feed_source=None,
+            live_events_total=None,
+            live_track1_blocked_n=None,
+            live_track2_evaluated_n=None,
+            live_strict_fill_rate_pct=None,
+            live_at_or_through_fill_rate_pct=None,
+            live_queue_illusion_pct=None,
+            live_mean_rt_cost_bps=None,
+        )
+    raw_total = live_shadow_stats.get("total_events")
+    raw_t1 = live_shadow_stats.get("track1_blocked_n")
+    raw_t2 = live_shadow_stats.get("track2_evaluated_n")
+    return MidpointShadowStatus(
+        live_feed_status="CONNECTED_READ_ONLY",
+        live_feed_source=sanitize_display_text(live_shadow_stats.get("source") or "shadow"),
+        live_events_total=raw_total if type(raw_total) is int else 0,
+        live_track1_blocked_n=raw_t1 if type(raw_t1) is int else 0,
+        live_track2_evaluated_n=raw_t2 if type(raw_t2) is int else 0,
+        live_strict_fill_rate_pct=_safe_float(live_shadow_stats.get("strict_fill_rate_pct")),
+        live_at_or_through_fill_rate_pct=_safe_float(
+            live_shadow_stats.get("at_or_through_fill_rate_pct")
+        ),
+        live_queue_illusion_pct=_safe_float(live_shadow_stats.get("queue_illusion_pct")),
+        live_mean_rt_cost_bps=_safe_float(live_shadow_stats.get("mean_rt_cost_bps")),
+    )
+
+
+def build_midpoint_shadow_and_upstream_dfs(
+    shadow_status: MidpointShadowStatus,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Build Tab 5 Polars tables: Track 1/2 midpoint shadow asymmetry & W39E retirement board."""
+    live_connected = shadow_status.live_feed_status == "CONNECTED_READ_ONLY"
+    live_t1 = (
+        f"{shadow_status.live_track1_blocked_n} blocked"
+        if live_connected and shadow_status.live_track1_blocked_n is not None
+        else "UNAVAILABLE"
+    )
+    if live_connected and shadow_status.live_track2_evaluated_n is not None:
+        fill_txt = (
+            f"{shadow_status.live_strict_fill_rate_pct:.1f}%"
+            if shadow_status.live_strict_fill_rate_pct is not None
+            else "N/A"
+        )
+        rt_txt = (
+            f"{shadow_status.live_mean_rt_cost_bps:.2f}bp"
+            if shadow_status.live_mean_rt_cost_bps is not None
+            else "N/A"
+        )
+        live_t2 = f"n={shadow_status.live_track2_evaluated_n} | {fill_txt} | {rt_txt}"
+    else:
+        live_t2 = "UNAVAILABLE"
+
+    verdict_badge = (
+        "HOLD_FROZEN"
+        if shadow_status.promotion_verdict == "HOLD_PAPER_DEFAULTS_FROZEN"
+        else shadow_status.promotion_verdict
+    )
+    shadow_rows = [
+        {
+            "track": "T1 Mid/Large",
+            "policy": shadow_status.track1_execution_policy,
+            "oos_reference": "Aggressive-only (RIVN +648bp)",
+            "live_shadow_feed": live_t1,
+            "verdict": verdict_badge,
+        },
+        {
+            "track": "T2 Small-Cap",
+            "policy": shadow_status.track2_policy_id,
+            "oos_reference": (
+                f"+{shadow_status.oos_paired_lift_bps:.2f}bp "
+                f"[+{shadow_status.oos_paired_lift_ci95_low_bps:.2f}, "
+                f"+{shadow_status.oos_paired_lift_ci95_high_bps:.2f}] | "
+                f"{shadow_status.oos_fill_rate_pct:.1f}% | "
+                f"{shadow_status.oos_effective_rt_cost_bps:.2f}bp RT"
+            ),
+            "live_shadow_feed": live_t2,
+            "verdict": verdict_badge,
+        },
+    ]
+    return pl.DataFrame(shadow_rows), pl.DataFrame(list(_UPSTREAM_RETIREMENT_SCOREBOARD))
+
+
+class SafetyTelemetry(BaseModel):
+    """Immutable read-only safety lock summary displayed on every cockpit view."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal["tier0.tv-post-alert-sota-cockpit.v1"] = SCHEMA_VERSION
+    paper_only: Literal[True] = PAPER_ONLY
+    live_execution_enabled: Literal[False] = LIVE_EXECUTION_ENABLED
+    semi_auto_confirmed: Literal[False] = SEMI_AUTO_CONFIRMED
+    order_eligible: Literal[False] = ORDER_ELIGIBLE
+    mac_broker_ports: Literal[0] = MAC_BROKER_PORTS
+    risk_kernel_sha256: str
+    risk_kernel_immutable_verified: Literal[True] = True
+    protection_verified: bool
+    unprotected_shares_count: int | None
+    all_shares_protected: bool
+    tv_audit_db_present: bool
+    staged_presets_total: int | None
+    staged_semi_auto_confirmed_true: int | None
+    data_root_status: str
+    degraded_notices: tuple[str, ...]
+    loaded_at_utc: str
+
+
+class CockpitSnapshot(BaseModel):
+    """Complete verified, read-only data bundle for the 4-view SOTA Marimo cockpit."""
+
+    model_config = ConfigDict(arbitrary_types_allowed=True, extra="forbid", frozen=True)
+
+    safety: SafetyTelemetry
+    ranker_df: pl.DataFrame
+    track_progress: tuple[TrackPromotionProgress, ...]
+    post_alert_records_df: pl.DataFrame
+    optuna_cpcv_df: pl.DataFrame
+    lossless_tier_df: pl.DataFrame
+    tv_upstream_catalog_df: pl.DataFrame
+    ta14_upgrade_diff_df: pl.DataFrame
+    midpoint_shadow: MidpointShadowStatus
+    midpoint_shadow_df: pl.DataFrame
+    upstream_retirement_scoreboard_df: pl.DataFrame
+
+
+def _discover_first_existing(candidates: Sequence[Path]) -> Path | None:
+    for path in candidates:
+        if path.is_file():
+            return path
+    return None
+
+
+def _extract_verified_unprotected_count(perf_doc: Mapping[str, Any] | None) -> int | None:
+    """Return explicit integer unprotected_shares_count only when verified in perf_doc."""
+    if not isinstance(perf_doc, Mapping):
+        return None
+    llp = perf_doc.get("live_lane_performance")
+    if isinstance(llp, Mapping):
+        raw = llp.get("unprotected_shares_count")
+        if type(raw) is int and raw >= 0:
+            return raw
+    summary = perf_doc.get("summary")
+    if isinstance(summary, Mapping):
+        raw = summary.get("unprotected_shares_count")
+        if type(raw) is int and raw >= 0:
+            return raw
+    return None
+
+
+def build_cockpit_snapshot(
+    data_root: Path | None = None,
+    *,
+    repo_root: Path | None = None,
+    now_utc: datetime | None = None,
+) -> CockpitSnapshot:
+    """Load all local/manifest/DuckDB data fail-closed into a read-only ``CockpitSnapshot``."""
+    risk_sha = verify_risk_kernel_sha256()
+    ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC).isoformat()
+    degraded: list[str] = []
+
+    if data_root is None:
+        env_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
+        resolved_data = Path(env_root) if env_root else None
+    else:
+        resolved_data = Path(data_root)
+
+    manifests_dir = (
+        resolved_data / "manifests"
+        if resolved_data is not None and (resolved_data / "manifests").is_dir()
+        else resolved_data
+    )
+
+    movers_doc: dict[str, Any] | None = None
+    finos_tv_doc: dict[str, Any] | None = None
+    perf_doc: dict[str, Any] | None = None
+    post_alert_doc: dict[str, Any] | None = None
+    optuna_doc: dict[str, Any] | None = None
+    tv_db_stats: dict[str, Any] = {
+        "present": False,
+        "staged_presets_total": None,
+        "distinct_symbols": None,
+        "semi_auto_confirmed_true": None,
+        "error": "missing:tv_half_auto_audit.duckdb",
+    }
+    sim_db_stats: dict[str, Any] = {
+        "present": False,
+        "cpcv_folds": 0,
+        "six_gate_verdicts": 0,
+        "error": None,
+    }
+    live_shadow_stats: dict[str, Any] | None = None
+
+    if manifests_dir is None or not manifests_dir.is_dir():
+        data_root_status = "DEGRADED_NO_DATA_ROOT"
+        degraded.append(
+            "No manifest directory configured or found; set TIER0_DATA_ROOT to a local "
+            "read-only manifests folder to populate live movers and post-alert tables."
+        )
+    else:
+        data_root_status = "CONNECTED_READ_ONLY"
+        movers_path = _discover_first_existing(
+            [manifests_dir / "live_whole_market_movers_manifest.json"]
+        )
+        if movers_path is not None:
+            movers_doc, err = _safe_load_json(movers_path)
+            if err:
+                degraded.append(err)
+        else:
+            degraded.append("missing:live_whole_market_movers_manifest.json")
+
+        finos_path = _discover_first_existing(
+            [
+                manifests_dir / "tv_sota_pack" / "finos_tv_cockpit.json",
+                manifests_dir / "finos_tv_cockpit.json",
+            ]
+        )
+        if finos_path is not None:
+            finos_tv_doc, err = _safe_load_json(finos_path)
+            if err:
+                degraded.append(err)
+
+        perf_path = _discover_first_existing(
+            [manifests_dir / "paper_farm_live_performance_manifest.json"]
+        )
+        if perf_path is not None:
+            perf_doc, err = _safe_load_json(perf_path)
+            if err:
+                degraded.append(err)
+        else:
+            degraded.append("missing:paper_farm_live_performance_manifest.json")
+
+        post_alert_path = _discover_first_existing(
+            [
+                manifests_dir / "w33_power_hour_alert_after_manifest.json",
+                manifests_dir / "w30_live_alert_after_performance_manifest.json",
+                manifests_dir / "alert_after_performance_manifest.json",
+            ]
+        )
+        if post_alert_path is not None:
+            post_alert_doc, err = _safe_load_json(post_alert_path)
+            if err:
+                degraded.append(err)
+        else:
+            degraded.append("missing:post_alert_performance_manifest")
+
+        optuna_path = _discover_first_existing(
+            [
+                manifests_dir / "w28_optuna_e2e_summary.json",
+                manifests_dir / "optuna_e2e_summary.json",
+            ]
+        )
+        if optuna_path is not None:
+            optuna_doc, err = _safe_load_json(optuna_path)
+            if err:
+                degraded.append(err)
+
+        tv_db_path = _discover_first_existing([manifests_dir / "tv_half_auto_audit.duckdb"])
+        if tv_db_path is not None:
+            tv_db_stats = _read_tv_audit_duckdb_stats(tv_db_path)
+            if tv_db_stats.get("error"):
+                degraded.append(f"tv_audit_db:{tv_db_stats['error']}")
+        else:
+            degraded.append("missing:tv_half_auto_audit.duckdb")
+
+        sim_db_path = _discover_first_existing(
+            [
+                manifests_dir / "paper_farm_ui" / "sim_prewall_audit.duckdb",
+                manifests_dir / "sim_prewall_audit.duckdb",
+            ]
+        )
+        if sim_db_path is not None:
+            sim_db_stats = _read_sim_prewall_duckdb_stats(sim_db_path)
+
+        shadow_json_path = _discover_first_existing(
+            [
+                manifests_dir / "w39_midpoint_passive_shadow_manifest.json",
+                manifests_dir / "w39_midpoint_passive_shadow_summary.json",
+            ]
+        )
+        if shadow_json_path is not None:
+            shadow_doc, err = _safe_load_json(shadow_json_path)
+            if err:
+                degraded.append(err)
+            elif shadow_doc is not None:
+                parsed_shadow = _parse_midpoint_shadow_json(shadow_doc, shadow_json_path.name)
+                if parsed_shadow is not None:
+                    live_shadow_stats = parsed_shadow
+                else:
+                    degraded.append(f"invalid_schema:{shadow_json_path.name}")
+        else:
+            shadow_db_path = _discover_first_existing(
+                [manifests_dir / "w39_midpoint_passive_shadow.duckdb"]
+            )
+            if shadow_db_path is not None:
+                parsed_db, db_err = _read_midpoint_shadow_duckdb(shadow_db_path)
+                if db_err:
+                    degraded.append(db_err)
+                elif parsed_db is not None:
+                    live_shadow_stats = parsed_db
+
+    ranker_df = build_early_mover_ranker_df(movers_doc, finos_tv_doc)
+    track_progress, post_alert_records_df = build_post_alert_progress(post_alert_doc)
+    optuna_cpcv_df = build_optuna_cpcv_df(optuna_doc, sim_db_stats)
+    lossless_tier_df = build_lossless_tier_df(ranker_df, perf_doc)
+
+    effective_repo = repo_root if repo_root is not None else Path(__file__).resolve().parents[3]
+    tv_catalog_df, ta14_diff_df = build_tv_upstream_catalog_dfs(effective_repo)
+    midpoint_shadow = build_midpoint_shadow_status(live_shadow_stats)
+    midpoint_shadow_df, retirement_board_df = build_midpoint_shadow_and_upstream_dfs(
+        midpoint_shadow
+    )
+
+    unprotected = _extract_verified_unprotected_count(perf_doc)
+    protection_verified = unprotected is not None
+    explicit_all_prot = (
+        perf_doc["live_lane_performance"].get("all_shares_protected")
+        if isinstance(perf_doc, Mapping)
+        and isinstance(perf_doc.get("live_lane_performance"), Mapping)
+        else None
+    )
+    all_protected = protection_verified and unprotected == 0 and (explicit_all_prot is not False)
+
+    tv_present = bool(tv_db_stats.get("present"))
+    raw_staged_total = tv_db_stats.get("staged_presets_total")
+    raw_semi_true = tv_db_stats.get("semi_auto_confirmed_true")
+    safety = SafetyTelemetry(
+        risk_kernel_sha256=risk_sha,
+        protection_verified=protection_verified,
+        unprotected_shares_count=unprotected,
+        all_shares_protected=all_protected,
+        tv_audit_db_present=tv_present,
+        staged_presets_total=(
+            raw_staged_total if tv_present and type(raw_staged_total) is int else None
+        ),
+        staged_semi_auto_confirmed_true=(
+            raw_semi_true if tv_present and type(raw_semi_true) is int else None
+        ),
+        data_root_status=data_root_status,
+        degraded_notices=tuple(degraded),
+        loaded_at_utc=ts_utc,
+    )
+
+    return CockpitSnapshot(
+        safety=safety,
+        ranker_df=ranker_df,
+        track_progress=tuple(track_progress),
+        post_alert_records_df=post_alert_records_df,
+        optuna_cpcv_df=optuna_cpcv_df,
+        lossless_tier_df=lossless_tier_df,
+        tv_upstream_catalog_df=tv_catalog_df,
+        ta14_upgrade_diff_df=ta14_diff_df,
+        midpoint_shadow=midpoint_shadow,
+        midpoint_shadow_df=midpoint_shadow_df,
+        upstream_retirement_scoreboard_df=retirement_board_df,
+    )

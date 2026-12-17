@@ -565,6 +565,12 @@ upstream = "pydantic"
 secondary_upstreams = ["nautilus_trader", "pinescript-mcp", "finos-workspace-plugins"]
 feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack with bridge BOATS/SIP 23x5 timing and Paper Farm RPM resolution (ADR-0053), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
 why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
+[files."src/tier0_sota/tv/post_alert_sota_cockpit.py"]
+how = "integrate"
+upstream = "polars"
+secondary_upstreams = ["duckdb", "pydantic", "pandas_market_calendars"]
+feature = "Read-only 5-tab SOTA post-alert performance, early meta-trend universe ranker, Rule-612 safety telemetry, pure-upstream TV catalog, and Track 1/2 midpoint shadow & legacy retirement scoreboard data engine backing the native Marimo Operate-mode cockpit"
+why = "Composes Polars, read-only locked-down DuckDB, Pydantic v2, and NYSE session calendars while delegating all Rule-612 risk math to immutable risk.py without custom HTML/JS or broker calls"
 
 [files."src/tier0_sota/conviction.py"]
 how = "integrate"
