@@ -1530,7 +1530,7 @@ def test_w4_sentinel_adversarial_6_counterexamples_dspy_inspect_ledger_cache_ttl
         ),
         _below_floor_extra_inner,
     )
-    with pytest.raises(ValueError, match="requires max_output_tokens >= 8192"):
+    with pytest.raises(PermissionError, match="extra_body key 'max_tokens' is forbidden"):
         asyncio.run(guarded_floor(fake_state, fake_gen_cb))
     assert len(ce3_dispatches) == 1
 
@@ -1647,6 +1647,191 @@ def test_w4_sentinel_adversarial_6_counterexamples_dspy_inspect_ledger_cache_ttl
         assert p_high["extra_body"] == {"effort": "high"}
         assert p_max["extra_body"] == {"effort": "max"}
         assert p_high != p_max
+
+
+def test_w4_sentinel_residual_3_counterexamples_extrabody_smuggling_and_whole_object_estimator(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close all 3 Astra #134 residual P1 bypasses: Inspect extra_body model/messages smuggling,
+    Inspect state.tools input estimation, and DSPy whole-object FunctionTool/Request estimation.
+    """
+    import asyncio
+    from types import SimpleNamespace
+
+    import dspy
+    from dspy._vendor.lm15.types import CacheConfig as Lm15CacheConfig
+    from dspy._vendor.lm15.types import Config as Lm15Config
+    from dspy._vendor.lm15.types import FunctionTool as Lm15FunctionTool
+    from dspy._vendor.lm15.types import Message as Lm15Message
+    from dspy._vendor.lm15.types import Request as Lm15Request
+    from dspy._vendor.lm15.types import TextPart as Lm15TextPart
+
+    sync_calls: list[Any] = []
+    async_calls: list[Any] = []
+
+    def _fake_lm_call(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
+        sync_calls.append((args, kwargs))
+        return ["ok"]
+
+    async def _fake_lm_acall(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
+        async_calls.append((args, kwargs))
+        return ["ok"]
+
+    monkeypatch.setattr(dspy.LM, "__call__", _fake_lm_call)
+    monkeypatch.setattr(dspy.LM, "acall", _fake_lm_acall)
+
+    # 1. Inspect non-Fable Gemini solver MUST reject extra_body model/max_tokens smuggling!
+    with pytest.raises(PermissionError, match="extra_body key 'model' is forbidden"):
+        inspect_eval.build_optional_live_api_solver(
+            allow_live_api=True,
+            provider="google",
+            model="gemini/gemini-4-hydrogen",
+            transport="omniroute-direct",
+            allow_paid_api_fable=False,
+            extra_body={"model": "anthropic/claude-fable-5-2", "max_tokens": 16384},
+            env=_OMNI_ENV,
+        )
+    # Valid allowlisted extra_body={'effort': 'high'} still passes cleanly.
+    ok_eb = inspect_eval.build_optional_live_api_solver(
+        allow_live_api=True,
+        provider="google",
+        model="gemini/gemini-4-hydrogen",
+        transport="omniroute-direct",
+        allow_paid_api_fable=False,
+        extra_body={"effort": "high"},
+        env=_OMNI_ENV,
+    )
+    assert ok_eb["extra_body"] == {"effort": "high"}
+    assert inspect_eval.resolve_inspect_eval_kwargs(ok_eb)["extra_body"] == {"effort": "high"}
+
+    # Mutating returned config dict before resolve_inspect_eval_kwargs ALSO fails closed!
+    ok_eb["extra_body"] = {"model": "anthropic/claude-fable-5-2"}
+    with pytest.raises(PermissionError, match="extra_body key 'model' is forbidden"):
+        inspect_eval.resolve_inspect_eval_kwargs(ok_eb)
+
+    # 2. Inspect paid-Fable solver MUST reject extra_body['messages'] input smuggling AND
+    # account for state.tools / state.input recursively in the token estimator!
+    r2_receipt = trp.validate_paid_api_fable_opt_in(
+        allow_paid_api_fable=True,
+        transport_mode="omniroute-direct",
+        daily_budget_usd=Decimal("0.50"),
+        per_call_budget_usd=Decimal("0.50"),
+        max_output_tokens=8192,
+    )
+    r2_dispatches: list[Any] = []
+
+    async def _fake_gen(state: Any, **kw: Any) -> Any:
+        r2_dispatches.append(kw)
+        return state
+
+    async def _smuggle_messages_inner(state: Any, generate: Any) -> Any:
+        return await generate(
+            state,
+            tool_calls="none",
+            extra_body={"messages": [{"role": "user", "content": "x" * 153_999}]},
+        )
+
+    g_msg: Any = inspect_eval._guarded_paid_fable_generate(
+        trp.PaidApiFableRuntimeBudgetGuard(r2_receipt, budget_ledger=trp.PaidApiFableDailyLedger()),
+        _smuggle_messages_inner,
+    )
+    fake_gen_cb: Any = _fake_gen
+    empty_state: Any = SimpleNamespace(messages=[], tools=[], input="")
+    with pytest.raises(PermissionError, match="extra_body key 'messages' is forbidden"):
+        asyncio.run(g_msg(empty_state, fake_gen_cb))
+
+    async def _plain_inner(state: Any, generate: Any) -> Any:
+        return await generate(state, tool_calls="none", max_tokens=8192)
+
+    g_tools: Any = inspect_eval._guarded_paid_fable_generate(
+        trp.PaidApiFableRuntimeBudgetGuard(r2_receipt, budget_ledger=trp.PaidApiFableDailyLedger()),
+        _plain_inner,
+    )
+    big_tool_state: Any = SimpleNamespace(
+        messages=[],
+        tools=[SimpleNamespace(name="huge", description="x" * 153_999, parameters={"a": "b"})],
+        input="",
+    )
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        asyncio.run(g_tools(big_tool_state, fake_gen_cb))
+    assert len(r2_dispatches) == 0
+
+    # 3. DSPy async typed Request with 153,999-char FunctionTool.description (plus schema,
+    # response_format, extensions, cache escalation, and smuggling keys) MUST fail closed!
+    lm_r3 = dsr.build_tier_s_review_dspy_lm(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("0.50"),
+        per_call_budget_usd=Decimal("0.50"),
+        budget_ledger=trp.PaidApiFableDailyLedger(),
+        env=_OMNI_ENV,
+    )
+    req_big_tool = Lm15Request(
+        model=lm_r3.model,
+        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
+        tools=(
+            Lm15FunctionTool(
+                name="smuggle_tool",
+                description="x" * 153_999,
+                parameters={"type": "object", "properties": {}},
+            ),
+        ),
+        config=Lm15Config(max_tokens=8192),
+    )
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        asyncio.run(lm_r3.acall(req_big_tool))
+
+    req_big_schema = Lm15Request(
+        model=lm_r3.model,
+        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
+        config=Lm15Config(
+            max_tokens=8192,
+            response_format={
+                "type": "json_schema",
+                "schema": {"type": "object", "description": "y" * 153_999},
+            },
+        ),
+    )
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        asyncio.run(lm_r3.acall(req_big_schema))
+
+    req_ext_smuggle = Lm15Request(
+        model=lm_r3.model,
+        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
+        config=Lm15Config(
+            max_tokens=8192,
+            extensions={"openai": {"model": "anthropic/claude-fable-5-2"}},
+        ),
+    )
+    with pytest.raises(PermissionError, match="smuggling key 'model'"):
+        asyncio.run(lm_r3.acall(req_ext_smuggle))
+
+    req_cache_escalate = Lm15Request(
+        model=lm_r3.model,
+        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
+        config=Lm15Config(
+            max_tokens=8192,
+            cache=Lm15CacheConfig(mode="auto", retention="long"),
+        ),
+    )
+    with pytest.raises(PermissionError, match="cache_write_ttl"):
+        asyncio.run(lm_r3.acall(req_cache_escalate))
+
+    shared_part = Lm15TextPart(text="z" * 2000)
+    req_shared_dag = Lm15Request(
+        model=lm_r3.model,
+        messages=(Lm15Message(role="user", parts=(shared_part,) * 80),),
+        config=Lm15Config(max_tokens=8192),
+    )
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        asyncio.run(lm_r3.acall(req_shared_dag))
+
+    with pytest.raises(PermissionError, match="smuggling key 'messages'"):
+        lm_r3("hi", extra_body={"messages": [{"role": "user", "content": "x" * 100}]})
+    with pytest.raises(PermissionError, match="smuggling key 'model'"):
+        lm_r3.copy(extra_body={"model": "anthropic/claude-fable-5-2"})
+    assert len(sync_calls) == 0 and len(async_calls) == 0
 
 
 def test_w4_sentinel_tier_s_effort_forwarded_to_inspect_and_dspy_execution_kwargs() -> None:

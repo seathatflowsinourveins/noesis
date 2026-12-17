@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import http.client
 import json
@@ -695,44 +696,172 @@ def _validate_optional_dspy_reasoning_effort(reasoning_effort: str | None) -> st
     return norm
 
 
-def _estimate_dspy_payload_chars(obj: Any, *, _depth: int = 0) -> int:
-    if obj is None or _depth > 8:
+_FORBIDDEN_DSPY_SMUGGLING_KEYS: frozenset[str] = frozenset(
+    {"model", "messages", "input", "prompt", "tools"}
+)
+
+
+_MAX_DSPY_ESTIMATOR_DEPTH = 32
+_MAX_DSPY_ESTIMATOR_NODES = 50_000
+
+
+def _estimate_dspy_payload_chars(
+    obj: Any,
+    *,
+    _depth: int = 0,
+    _active: set[int] | None = None,
+    _visited: list[int] | None = None,
+) -> int:
+    """Whole-object recursive payload char counter (DAG-accurate, cycle-safe, fail-closed)."""
+    if obj is None or isinstance(obj, (bool, int, float, type)):
         return 0
-    if isinstance(obj, str):
+    if isinstance(obj, (str, bytes, bytearray)):
         return len(obj)
-    if isinstance(obj, (bytes, bytearray)):
-        return len(obj)
-    if isinstance(obj, Mapping):
-        return sum(
-            _estimate_dspy_payload_chars(k, _depth=_depth + 1)
-            + _estimate_dspy_payload_chars(v, _depth=_depth + 1)
-            for k, v in obj.items()
+    if _depth > _MAX_DSPY_ESTIMATOR_DEPTH:
+        raise ValueError(
+            f"DSPy payload nesting depth exceeds fail-closed limit ({_MAX_DSPY_ESTIMATOR_DEPTH})"
         )
-    if isinstance(obj, (list, tuple, set)):
-        return sum(_estimate_dspy_payload_chars(item, _depth=_depth + 1) for item in obj)
-    total = 0
-    for attr in ("system", "messages", "tools", "parts", "content", "text", "data", "arguments"):
-        val = getattr(obj, attr, None)
-        if val is not None:
-            total += _estimate_dspy_payload_chars(val, _depth=_depth + 1)
-    return total
+    if _active is None:
+        _active = set()
+    if _visited is None:
+        _visited = [0]
+    obj_id = id(obj)
+    if obj_id in _active:
+        return 0
+    _visited[0] += 1
+    if _visited[0] > _MAX_DSPY_ESTIMATOR_NODES:
+        raise ValueError(
+            "DSPy payload object graph exceeds fail-closed node limit "
+            f"({_MAX_DSPY_ESTIMATOR_NODES})"
+        )
+    _active.add(obj_id)
+    try:
+        if isinstance(obj, Mapping):
+            return sum(
+                _estimate_dspy_payload_chars(
+                    k, _depth=_depth + 1, _active=_active, _visited=_visited
+                )
+                + _estimate_dspy_payload_chars(
+                    v, _depth=_depth + 1, _active=_active, _visited=_visited
+                )
+                for k, v in obj.items()
+            )
+        if isinstance(obj, (list, tuple, set, frozenset)):
+            return sum(
+                _estimate_dspy_payload_chars(
+                    item, _depth=_depth + 1, _active=_active, _visited=_visited
+                )
+                for item in obj
+            )
+        if dataclasses.is_dataclass(obj):
+            return sum(
+                _estimate_dspy_payload_chars(
+                    getattr(obj, f.name, None),
+                    _depth=_depth + 1,
+                    _active=_active,
+                    _visited=_visited,
+                )
+                for f in dataclasses.fields(obj)
+            )
+        model_dump = getattr(obj, "model_dump", None)
+        if callable(model_dump):
+            try:
+                dumped = model_dump()
+            except Exception:
+                dumped = None
+            if dumped is not None:
+                return _estimate_dspy_payload_chars(
+                    dumped, _depth=_depth + 1, _active=_active, _visited=_visited
+                )
+        total = 0
+        if hasattr(obj, "__dict__"):
+            for k, v in vars(obj).items():
+                if not k.startswith("_") and not callable(v):
+                    total += _estimate_dspy_payload_chars(
+                        v, _depth=_depth + 1, _active=_active, _visited=_visited
+                    )
+        elif hasattr(type(obj), "__slots__"):
+            slots = type(obj).__slots__
+            slot_names = (slots,) if isinstance(slots, str) else slots
+            for slot in slot_names:
+                if isinstance(slot, str) and not slot.startswith("_"):
+                    val = getattr(obj, slot, None)
+                    if not callable(val):
+                        total += _estimate_dspy_payload_chars(
+                            val, _depth=_depth + 1, _active=_active, _visited=_visited
+                        )
+        return total
+    finally:
+        _active.discard(obj_id)
 
 
-def _extract_extension_mapping(ext: Any) -> dict[str, Any]:
-    if ext is None:
-        return {}
-    if isinstance(ext, Mapping):
-        return dict(ext)
-    out: dict[str, Any] = {}
-    for attr in ("extra", "extra_body", "provider", "openai", "anthropic"):
-        val = getattr(ext, attr, None)
-        if isinstance(val, Mapping):
-            out.update(val)
-    if hasattr(ext, "__dict__"):
-        for k, v in vars(ext).items():
-            if not k.startswith("_") and isinstance(v, Mapping):
-                out.update(v)
-    return out
+def _collect_nested_mappings(
+    obj: Any, *, _depth: int = 0, _seen: set[int] | None = None
+) -> list[Mapping[str, Any]]:
+    """Collect all nested mappings inside extra_body / Request.config.extensions (fail-closed)."""
+    if obj is None or isinstance(obj, (bool, int, float, str, bytes, bytearray, type)):
+        return []
+    if _depth > 16:
+        raise ValueError("DSPy extra_body/extensions nesting depth exceeds fail-closed limit (16)")
+    if _seen is None:
+        _seen = set()
+    obj_id = id(obj)
+    if obj_id in _seen:
+        return []
+    _seen.add(obj_id)
+    found: list[Mapping[str, Any]] = []
+    if isinstance(obj, Mapping):
+        found.append(obj)
+        for v in obj.values():
+            found.extend(_collect_nested_mappings(v, _depth=_depth + 1, _seen=_seen))
+        return found
+    if isinstance(obj, (list, tuple, set, frozenset)):
+        for item in obj:
+            found.extend(_collect_nested_mappings(item, _depth=_depth + 1, _seen=_seen))
+        return found
+    if dataclasses.is_dataclass(obj):
+        for f in dataclasses.fields(obj):
+            found.extend(
+                _collect_nested_mappings(getattr(obj, f.name, None), _depth=_depth + 1, _seen=_seen)
+            )
+        return found
+    if hasattr(obj, "__dict__"):
+        for k, v in vars(obj).items():
+            if not k.startswith("_") and not callable(v):
+                found.extend(_collect_nested_mappings(v, _depth=_depth + 1, _seen=_seen))
+    return found
+
+
+def _validate_dspy_extra_or_extensions(obj: Any, *, context: str, fable_model: str) -> list[int]:
+    """Fail-closed inspection of DSPy `extra_body` or `Request.config.extensions`."""
+    tok_candidates: list[int] = []
+    for mapping in _collect_nested_mappings(obj):
+        for bad_key in _FORBIDDEN_DSPY_SMUGGLING_KEYS:
+            if bad_key in mapping:
+                raise PermissionError(
+                    f"Paid-API Fable smuggling key {bad_key!r} inside {context} is forbidden "
+                    "(fail-closed)"
+                )
+        for mult_key in ("n", "num_generations", "num_choices"):
+            if mult_key in mapping:
+                val = mapping[mult_key]
+                if isinstance(val, bool) or not isinstance(val, int) or val != 1:
+                    raise PermissionError(
+                        f"Paid-API Fable multi-choice dispatch ({context}[{mult_key!r}]={val!r}) "
+                        "is forbidden (fail-closed; only 1 choice permitted)"
+                    )
+        for tok_key in ("max_tokens", "max_completion_tokens"):
+            if tok_key in mapping:
+                tok_val = mapping[tok_key]
+                if tok_val is None:
+                    raise ValueError(
+                        f"Cannot clear {context}[{tok_key!r}]=None on guarded paid-Fable LM "
+                        "(fail-closed)"
+                    )
+                tok_candidates.append(
+                    validate_paid_api_fable_output_tokens(tok_val, fable_model=fable_model)
+                )
+    return tok_candidates
 
 
 class _BudgetGuardedFableLM(dspy.LM):
@@ -750,29 +879,63 @@ class _BudgetGuardedFableLM(dspy.LM):
     def _reserve_from_call(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
         from dspy._vendor.lm15.types import Request
 
-        extra_sources: list[Mapping[str, Any]] = [self.kwargs, kwargs]
-        for src in (self.kwargs.get("extra_body"), kwargs.get("extra_body")):
-            if isinstance(src, Mapping):
-                extra_sources.append(src)
+        fable_model = self.fable_budget_guard.fable_model
+        if "model" in kwargs and kwargs["model"] != self.model:
+            raise PermissionError(
+                f"Overriding model={kwargs['model']!r} on guarded paid-Fable LM is forbidden "
+                "(fail-closed)"
+            )
+
+        token_candidates: list[int] = [self.fable_budget_guard.default_max_output_tokens]
+        for eb_owner, eb_val in (
+            ("self.kwargs.extra_body", self.kwargs.get("extra_body")),
+            ("extra_body", kwargs.get("extra_body")),
+        ):
+            if eb_val is not None:
+                if not isinstance(eb_val, Mapping):
+                    raise ValueError(
+                        f"{eb_owner} must be a Mapping or None on guarded Fable LM, "
+                        f"got {type(eb_val)!r}"
+                    )
+                token_candidates.extend(
+                    _validate_dspy_extra_or_extensions(
+                        eb_val, context=eb_owner, fable_model=fable_model
+                    )
+                )
 
         typed_requests: list[Any] = []
-        if args and isinstance(args[0], Request):
-            typed_requests.append(args[0])
+        for arg in args:
+            if isinstance(arg, Request) and arg not in typed_requests:
+                typed_requests.append(arg)
         for req_key in ("request", "prompt"):
             req_val = kwargs.get(req_key)
             if isinstance(req_val, Request) and req_val not in typed_requests:
                 typed_requests.append(req_val)
-        prompt_or_req = (
-            args[0]
-            if (args and args[0] is not None)
-            else kwargs.get("request", kwargs.get("prompt"))
-        )
-        for req_obj in typed_requests:
-            ext_map = _extract_extension_mapping(getattr(req_obj.config, "extensions", None))
-            if ext_map:
-                extra_sources.append(ext_map)
 
-        for src in extra_sources:
+        for req_obj in typed_requests:
+            if req_obj.model != self.model:
+                raise PermissionError(
+                    f"Typed Request.model={req_obj.model!r} does not match guarded LM "
+                    f"model={self.model!r} (fail-closed)"
+                )
+            req_ext = getattr(req_obj.config, "extensions", None)
+            if req_ext is not None:
+                token_candidates.extend(
+                    _validate_dspy_extra_or_extensions(
+                        req_ext, context="Request.config.extensions", fable_model=fable_model
+                    )
+                )
+            req_cache = getattr(req_obj.config, "cache", None)
+            if req_cache is not None and getattr(req_cache, "mode", "off") != "off":
+                retention = getattr(req_cache, "retention", None)
+                ttl = self.fable_budget_guard.cache_write_ttl
+                if ttl == "none" or (retention == "long" and ttl != "1h"):
+                    raise PermissionError(
+                        f"Typed Request.config.cache={req_cache!r} exceeds receipt "
+                        f"cache_write_ttl={ttl!r} pricing coverage (fail-closed)"
+                    )
+
+        for src in (self.kwargs, kwargs):
             for mult_key in ("n", "num_generations", "num_choices"):
                 if mult_key in src:
                     val = src[mult_key]
@@ -781,9 +944,6 @@ class _BudgetGuardedFableLM(dspy.LM):
                             f"Paid-API Fable multi-choice dispatch ({mult_key}={val!r}) is "
                             "forbidden (fail-closed; only 1 choice permitted)"
                         )
-
-        token_candidates: list[int] = [self.fable_budget_guard.default_max_output_tokens]
-        for src in extra_sources:
             for tok_key in ("max_tokens", "max_completion_tokens"):
                 if tok_key in src:
                     tok_val = src[tok_key]
@@ -791,10 +951,13 @@ class _BudgetGuardedFableLM(dspy.LM):
                         raise ValueError(
                             f"Cannot clear {tok_key}=None on guarded paid-Fable LM (fail-closed)"
                         )
-                    validated = validate_paid_api_fable_output_tokens(
-                        tok_val, fable_model=self.fable_budget_guard.fable_model
+                    if isinstance(tok_val, bool) or not isinstance(tok_val, int):
+                        raise ValueError(
+                            f"{tok_key} must be an int on guarded paid-Fable LM, got {tok_val!r}"
+                        )
+                    token_candidates.append(
+                        validate_paid_api_fable_output_tokens(tok_val, fable_model=fable_model)
                     )
-                    token_candidates.append(validated)
 
         for req_obj in typed_requests:
             req_max = req_obj.config.max_tokens
@@ -804,19 +967,11 @@ class _BudgetGuardedFableLM(dspy.LM):
                     "(fail-closed)"
                 )
             token_candidates.append(
-                validate_paid_api_fable_output_tokens(
-                    req_max, fable_model=self.fable_budget_guard.fable_model
-                )
+                validate_paid_api_fable_output_tokens(req_max, fable_model=fable_model)
             )
 
         effective_max_tokens = max(token_candidates)
-
-        chars = _estimate_dspy_payload_chars(prompt_or_req)
-        for req_obj in typed_requests:
-            if req_obj is not prompt_or_req:
-                chars += _estimate_dspy_payload_chars(req_obj)
-        if "messages" in kwargs:
-            chars += _estimate_dspy_payload_chars(kwargs["messages"])
+        chars = _estimate_dspy_payload_chars((args, kwargs))
         est_input_tokens = 0 if chars <= 0 else (chars + 2) // 3
 
         self.fable_budget_guard.reserve_call(
@@ -873,23 +1028,11 @@ class _BudgetGuardedFableLM(dspy.LM):
                         "extra_body must be a Mapping or None on guarded Fable LM, "
                         f"got {type(val)!r}"
                     )
-                for mk in ("n", "num_generations", "num_choices"):
-                    if mk in val:
-                        mv = val[mk]
-                        if isinstance(mv, bool) or not isinstance(mv, int) or mv != 1:
-                            raise PermissionError(
-                                f"Paid-API Fable extra_body[{mk!r}]={mv!r} is forbidden "
-                                "(fail-closed)"
-                            )
-                for tk in ("max_tokens", "max_completion_tokens"):
-                    if tk in val:
-                        if val[tk] is None:
-                            raise ValueError(
-                                f"Cannot clear extra_body[{tk!r}]=None via dspy.LM.copy()"
-                            )
-                        validate_paid_api_fable_output_tokens(
-                            val[tk], fable_model=self.fable_budget_guard.fable_model
-                        )
+                _validate_dspy_extra_or_extensions(
+                    val,
+                    context="extra_body",
+                    fable_model=self.fable_budget_guard.fable_model,
+                )
         copied = super().copy(**kwargs)
         if type(copied) is not _BudgetGuardedFableLM or (
             getattr(copied, "fable_budget_guard", None) is not self.fable_budget_guard
