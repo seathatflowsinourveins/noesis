@@ -536,6 +536,10 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "formal-and-docs": [
             "uv run --no-sync python evals/formal_risk_z3.py",
             "uv run --no-sync python scripts/sync_manifest.py --check",
+            (
+                "uv run --no-sync python scripts/sota_upstream_convergence_gate.py "
+                "--repo-root . --json"
+            ),
             "uv run --no-sync python scripts/nautilus_mcp_server.py --smoke",
             "uv run --no-sync zensical build --clean --strict",
         ],
@@ -4901,7 +4905,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T19:29:40Z",
+        "measured_at": "2026-12-17T19:41:05Z",
         "base_pair_count": 11177,
         "base_pairs_sha256": "65bea9a7e487af0ee857957b612754927d3ccc431c064f4ffa49a05ebbc7b085",
         "unchanged_pair_count": 11177,
@@ -4909,6 +4913,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_grand_tv_gaps_resolution.py::test_w47b_single_ssot_in_memory_grader"
                 "_parity_and_dead_helper_retirement"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_w50b_live_repo_convergence_"
+                "gate_zero_findings_and_ci_wired"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_w50b_mandatory_banlist_and_"
+                "targeted_contract_json_span"
             ),
             (
                 "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_fable_max_map"
@@ -4979,18 +4991,19 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_grand_tv_gaps_resolution.py tests/test_w50_p1_residuals_and_live_catalo"
-            "g.py tests/test_wave36_zero_legacy_and_eval_builder_ci.py "
+            "tests/test_grand_tv_gaps_resolution.py tests/test_sota_upstream_convergence_gate.p"
+            "y tests/test_w50_p1_residuals_and_live_catalog.py "
+            "tests/test_wave36_zero_legacy_and_eval_builder_ci.py "
             "tests/test_wave39_midpoint_passive_shadow.py "
             "tests/test_wave48_turning_point_meta_trend_manifest.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "2085c25573fe44016d1d9d03f33e58ecf0fbc762b7bf007bb96e68e746037594",
-        "delta_pairs_sha256": "ae942b5897660604696ad16d131b4ae9b6f9b1b74947b234021420d0faa93a37",
+        "junit_xml_sha256": "0c93298a6f8d29d9c4b41620d34aa5d2e84b52e50230bbb35da731baf20422ed",
+        "delta_pairs_sha256": "54e68c8c0b9ca2b586dbf43ff7c4224f515d4c2d68a04d9440774ad05bf525c7",
     },
-    "pair_count": 11194,
-    "pairs_sha256": "2ac2f501ffb19944c051478df9bc43cb2e82069d169d3f2d6250e0a3b0a0d204",
-    "provenance_sha256": "bd09ed37765c8303b5f400e22229fa6371958a52d033be522114655bf04a1646",
+    "pair_count": 11196,
+    "pairs_sha256": "02c525920a97e3e726c672097b3839888b45cd97e65f8fba8e01dfa0a91d68c4",
+    "provenance_sha256": "ce386c618bef7c38367214812cca14b6936ba36e1ee31124b2e6cda29535ecc1",
 }
 
 

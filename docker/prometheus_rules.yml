@@ -351,7 +351,7 @@ groups:
       - record: tier0:genai_claude_tokens_per_second
         expr: |
           max by (model, type) (
-            ((claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance!="",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id!="",model!="",type=~"input|cacheRead|cacheCreation|output"} - claude_code_token_usage_tokens_total offset 5m) > 0)
+            ((claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance!="",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version!="",session_id!="",model!="",type=~"input|cacheRead|cacheCreation|output"} - claude_code_token_usage_tokens_total offset 5m) > 0)
             and (time() - timestamp(claude_code_token_usage_tokens_total) < 30)
             and (timestamp(claude_code_token_usage_tokens_total) - timestamp(claude_code_token_usage_tokens_total offset 5m) == 300)
             and (count_over_time(claude_code_token_usage_tokens_total[5m30s]) == 11)
@@ -364,7 +364,7 @@ groups:
       - record: tier0:genai_claude_estimated_usd_per_second
         expr: |
           max by (model) (
-            ((claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance!="",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id!="",model!=""} - claude_code_cost_usage_USD_total offset 5m) > 0)
+            ((claude_code_cost_usage_USD_total{job="tier0_sota_telemetry",exported_instance!="",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version!="",session_id!="",model!=""} - claude_code_cost_usage_USD_total offset 5m) > 0)
             and (time() - timestamp(claude_code_cost_usage_USD_total) < 30)
             and (timestamp(claude_code_cost_usage_USD_total) - timestamp(claude_code_cost_usage_USD_total offset 5m) == 300)
             and (count_over_time(claude_code_cost_usage_USD_total[5m30s]) == 11)
