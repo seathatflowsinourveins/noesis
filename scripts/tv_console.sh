@@ -30,7 +30,9 @@ _tier0_python() {
 }
 
 _tier0_copy_clipboard() {
-  if command -v clip.exe >/dev/null 2>&1; then
+  if command -v pbcopy >/dev/null 2>&1; then
+    pbcopy
+  elif command -v clip.exe >/dev/null 2>&1; then
     clip.exe
   elif command -v wl-copy >/dev/null 2>&1; then
     wl-copy
@@ -38,19 +40,21 @@ _tier0_copy_clipboard() {
     xclip -selection clipboard
   else
     cat >/dev/null
-    printf '[INFO] No clipboard binary (clip.exe/wl-copy/xclip); file remains ready on disk.\n' >&2
+    printf '[INFO] No clipboard binary (pbcopy/clip.exe/wl-copy/xclip); file remains ready on disk.\n' >&2
   fi
 }
 
 _tier0_read_clipboard() {
-  if command -v powershell.exe >/dev/null 2>&1; then
+  if command -v pbpaste >/dev/null 2>&1; then
+    pbpaste
+  elif command -v powershell.exe >/dev/null 2>&1; then
     powershell.exe -NoProfile -Command 'Get-Clipboard -Raw' | tr -d '\r'
   elif command -v wl-paste >/dev/null 2>&1; then
     wl-paste --no-newline
   elif command -v xclip >/dev/null 2>&1; then
     xclip -o -selection clipboard
   else
-    printf '[ERR] No clipboard reader (powershell.exe/wl-paste/xclip); pass a JSON file to ingest.\n' >&2
+    printf '[ERR] No clipboard reader (pbpaste/powershell.exe/wl-paste/xclip); pass a JSON file to ingest.\n' >&2
     return 1
   fi
 }
@@ -243,6 +247,7 @@ _tv_copy_pine_file() {
 }
 
 tv_copy_omni() { _tv_copy_pine_file "tier0_omni_sota_24x5.pine" "Pine Editor Pane 0"; }
+tv_copy_pure_upstream() { _tv_copy_pine_file "pure_upstream/tier0_pure_upstream_sota_24x5.pine" "Pure Upstream Pane 0 (<150L)"; }
 tv_copy_strategy() { _tv_copy_pine_file "tier0_sota_strategy_24x5.pine" "Strategy Tester"; }
 tv_copy_regime() { _tv_copy_pine_file "tier0_market_regime.pine" "Pane 1 Macro"; }
 tv_copy_darkpool() { _tv_copy_pine_file "tier0_darkpool_uv_buildup.pine" "Pane 2 Darkpool/UV"; }
@@ -318,7 +323,8 @@ tv_ingest() {
   if [[ "$live_flag" == "--live-intake" ]]; then
     args+=(--live-intake)
   fi
-  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${args[@]}"
+  TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${args[@]}"
 }
 
 tv_ingest_clip() {
@@ -358,7 +364,8 @@ tv_ingest_clip() {
     args+=("$live_flag")
   fi
   printf '%s\n' "$raw_json" \
-    | PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${args[@]}"
+    | TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" PYTHONDONTWRITEBYTECODE=1 \
+      PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${args[@]}"
   printf '[OK] Ingested & audited TV alert preset(s) from clipboard (qty=1, semi_auto_confirmed=false).\n'
 }
 
@@ -601,7 +608,7 @@ print(json.dumps(out))
     args+=("$live_flag")
   fi
   local res
-  res="$(printf '%s\n' "$payload" | PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${args[@]}")"
+  res="$(printf '%s\n' "$payload" | TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${args[@]}")"
   printf '%s\n' "$res" | _tier0_copy_clipboard
   printf '%s\n' "$res"
   printf '[OK] Staged & copied to clipboard (qty=1, semi_auto_confirmed=false).\n'
@@ -680,7 +687,8 @@ tv_preset_setup() {
     --venue-profile "${venue_profile}"
     --max-stage "${max_stage}"
   )
-  PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${args[@]}"
+  TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONPATH="${TIER0_REPO_ROOT}/src" "$py" "${args[@]}"
 }
 
 tv_audit() {
@@ -853,7 +861,8 @@ tv_alerts() {
   local py
   py="$(_tier0_python)"
   if [[ -n "$stage_top" ]]; then
-    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" \
+    TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" PYTHONDONTWRITEBYTECODE=1 \
+      PYTHONPATH="${TIER0_REPO_ROOT}/src" \
       "$py" -B -m tier0_sota.tv.bridge \
       --stage-first-hint-top "$stage_top" \
       --staged-path "${TIER0_PACK_DIR}/staged_tv_presets.json" \
@@ -927,7 +936,8 @@ tv_screener() {
   local py
   py="$(_tier0_python)"
   if [[ "$stage_top" == "1" ]]; then
-    PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="${TIER0_REPO_ROOT}/src" \
+    TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" PYTHONDONTWRITEBYTECODE=1 \
+      PYTHONPATH="${TIER0_REPO_ROOT}/src" \
       "$py" -B -m tier0_sota.tv.bridge \
       --stage-first-hint-top "$top_n" \
       --staged-path "${TIER0_PACK_DIR}/staged_tv_presets.json" \
@@ -1145,6 +1155,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     handles|tv-handles) tv_handles "$@" ;;
     sync-pine) tv_sync_pine "$@" ;;
     copy-omni) tv_copy_omni ;;
+    copy-pure-upstream) tv_copy_pure_upstream ;;
     copy-strategy) tv_copy_strategy ;;
     copy-regime) tv_copy_regime ;;
     copy-darkpool) tv_copy_darkpool ;;
@@ -1166,7 +1177,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     portals) tv_portals ;;
     e2e) tv_e2e "$@" ;;
     *)
-      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|pine-ci|handles|sync-pine|copy-omni|copy-strategy|copy-regime|copy-darkpool|watchlist|landscape-watchlist|high-liq-watchlist|ingest|ingest-clip|quote|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|alerts|screener|convergence|audit|portals|e2e}\n' "$0" >&2
+      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|pine-ci|handles|sync-pine|copy-omni|copy-pure-upstream|copy-strategy|copy-regime|copy-darkpool|watchlist|landscape-watchlist|high-liq-watchlist|ingest|ingest-clip|quote|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|alerts|screener|convergence|audit|portals|e2e}\n' "$0" >&2
       exit 2
       ;;
   esac

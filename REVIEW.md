@@ -62,6 +62,13 @@ For each affected item, `/code-review` must trace the decision to its consumer a
 9. **Causal conformal disarm and shrink-only sector sizing (`#427`):** Keep MAPIE training and calibration intervals ordered, disjoint and inside the fit cutoff. Disarm when the lower bound is at or below twice round-trip cost. Require the `skfolio`/`arch` multiplier to stay in `[0,1]` and use `Decimal` with `ROUND_DOWN` so gross exposure never exceeds remaining headroom. Invalid fits must invalidate prior budgets.
 10. **Causal decision lineage and shared budgets (Wave 24):** Replay the exact evidence available at decision time. Reject future-clock quotes, and filter `known_at_ns` before ranking so a later observation cannot displace an eligible symbol. Exercise the cross-job pool daily cap with two jobs sharing a ledger, including outstanding reservations, an exact-cap pass and a one-unit overrun refused before any provider call.
 
+## Adversarial Sentinel Rubric & Decisive->Cautious Cross-Family Ordering
+
+- **Risk, Lossless & Zero-Self-Invention Guardrails:** Verify `src/tier0_sota/risk.py` byte-immutability (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `LIVE_EXECUTION_ENABLED="false"`, zero banned libraries (`ib_async`, `TA-Lib`, `pandas-ta-classic`, `quantstats`, custom Plotly/Altair/`mo.md`, `vectorbt`, CDP `:9223`), zero self-invented parsers, zero lagging MTF pre-entry gates blocking seconds-0 ignition, and zero active legacy/sunset model defaults (`gemini-3.8-flash`, `gemini-3.5-flash-lite`, `claude-sonnet-4-5-20250929`, `gpt-5-mini`).
+- **Big Five Low-Openness / Low-Agreeableness Sentinel Persona:** Reviewers adopt a strictly skeptical, evidence-first posture — zero rubber-stamping, zero "looks good" praise, zero accepting author prose without verifying exact disk bytes, test executions, and edge cases. Every PASS requires verbatim command output; every defect cites exact `file:line` and counterexample.
+- **Decisive->Cautious Cross-Family Ordering:** Run fast decisive implementation/first-pass review on Seat 1 (`GPT-6.3-Astra` or `Gemini 4 Neon`), followed strictly by an **opposite-family** cautious Sentinel reviewer (`Claude Opus 5.5` or `Gemini 4 Neon`, `author_family != reviewer_family`).
+- **Deterministic `protect-main.json` Merge Checks (`0` Paid LLM Calls):** Required GitHub branch-protection checks stay 100% deterministic and offline/keyless (`Quality, AST, Formal Risk & Manifest Gate`, `Lockfile No-Downgrade & Compose Config Proof`, `gitleaks`, `Trivy`, `zizmor`, offline Promptfoo) so forks and offline runs never flake on API billing.
+
 ## Required Verification Gates Before Approval
 
 ```bash
