@@ -915,27 +915,6 @@ def _collect_critical_repo_files(repo_root: Path, prefixes: Sequence[str]) -> li
 
 
 _PROMPTFOO_SHA256_RE_TMPL = r"^ghcr\.io/{pkg}/{pkg}@sha256:[0-9a-f]{{64}}$"
-
-
-def _strip_shell_line_comment(line: str) -> str:
-    """Return the active (uncommented) prefix of a single shell command line."""
-    in_double = False
-    escaped = False
-    for idx, ch in enumerate(line):
-        if escaped:
-            escaped = False
-            continue
-        if ch == "\\" and in_double:
-            escaped = True
-            continue
-        if ch == '"':
-            in_double = not in_double
-            continue
-        if ch == "#" and not in_double and (idx == 0 or line[idx - 1].isspace()):
-            return line[:idx]
-    return line
-
-
 _DOCKER_RUN_FLAGS_WITH_VALUE: frozenset[str] = frozenset(
     {
         "-e",
@@ -968,60 +947,122 @@ _DOCKER_RUN_FLAGS_WITH_VALUE: frozenset[str] = frozenset(
     }
 )
 _ENV_VAR_TOKEN_RE = re.compile(r"^\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))$")
+_SHELL_ASSIGN_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)=(.*)$", re.DOTALL)
+_MUTATING_DICT_METHODS: frozenset[str] = frozenset(
+    {"clear", "pop", "popitem", "update", "setdefault", "__setitem__", "__delitem__"}
+)
 
 
-def _extract_docker_run_image_tokens(active_script: str) -> list[str]:
-    """Return actual image tokens passed to active `docker run` commands (ignores echo/comments)."""
-    joined = re.sub(r"\\\n\s*", " ", active_script)
-    images: list[str] = []
-    for raw_line in joined.splitlines():
-        for seg in re.split(r"(?:&&|\|\||;)", raw_line):
-            seg_clean = seg.strip()
-            if not seg_clean or not re.match(r"^docker\s+run(?:\s|$)", seg_clean):
-                continue
-            try:
-                tokens = shlex.split(seg_clean, posix=True)
-            except ValueError:
-                # Multiline single-quoted `-ec '...'` block spans subsequent lines; parse header.
-                header = seg_clean.split("'", 1)[0]
-                try:
-                    tokens = shlex.split(header, posix=True)
-                except ValueError:
-                    continue
-            idx = 2  # skip ["docker", "run"]
-            while idx < len(tokens):
-                tok = tokens[idx]
-                if tok == "--":
-                    idx += 1
-                    if idx < len(tokens):
-                        images.append(tokens[idx])
-                    break
-                if tok.startswith("-"):
-                    if "=" not in tok and tok in _DOCKER_RUN_FLAGS_WITH_VALUE:
-                        idx += 2
-                    else:
-                        idx += 1
-                    continue
-                images.append(tok)
-                break
-    return images
+def _tokenize_shell_commands(script: str) -> list[list[str]]:
+    """Parse shell script into quote-aware command token lists via `shlex` (no naive `;` split)."""
+    # Join POSIX backslash-newline continuations before tokenizing.
+    normalized = re.sub(r"\\\r?\n", "", script)
+    lex = shlex.shlex(normalized, posix=True, punctuation_chars=";&|\n")
+    lex.whitespace = " \t\r"
+    lex.whitespace_split = True
+    lex.commenters = "#"
+    commands: list[list[str]] = []
+    current: list[str] = []
+    try:
+        for tok in lex:
+            if tok and set(tok) <= {"\n", ";", "&", "|"}:
+                if current:
+                    commands.append(current)
+                    current = []
+            else:
+                current.append(tok)
+    except ValueError:
+        return []
+    if current:
+        commands.append(current)
+    return commands
 
 
-def _has_standalone_version_test(active_script: str, *, package: str, pinned_version: str) -> bool:
-    """Return True iff an active standalone `test "$(pkg --version)" = "ver"` command exists."""
-    version_cmd_rx = re.compile(
-        rf"""^test\s+"?\$\(\s*{re.escape(package)}\s+--version\s*\)"?\s*=\s*"?{re.escape(pinned_version)}"?$"""
-    )
-    for raw_line in active_script.splitlines():
-        for seg in re.split(r"(?:&&|\|\||;)", raw_line):
-            cleaned = seg.strip().strip("'").strip()
-            if version_cmd_rx.fullmatch(cleaned):
-                return True
-    return False
+def _is_standalone_version_test_cmd(
+    cmd: Sequence[str], *, package: str, pinned_version: str
+) -> bool:
+    """Return True iff `cmd` is an unquoted standalone `test`/`[` checking `pkg --version`."""
+    if not cmd:
+        return False
+    # Strip any leading VAR=VAL env assignments before command name.
+    idx = 0
+    while idx < len(cmd) and _SHELL_ASSIGN_RE.fullmatch(cmd[idx]):
+        idx += 1
+    body = list(cmd[idx:])
+    if (len(body) == 4 and body[0] == "test") or (
+        len(body) == 5 and body[0] == "[" and body[4] == "]"
+    ):
+        lhs, op, rhs = body[1], body[2], body[3]
+    else:
+        return False
+    if op not in {"=", "=="}:
+        return False
+    lhs_rx = re.compile(rf"^\$\(\s*{re.escape(package)}\s+--version\s*\)$")
+    return bool(lhs_rx.fullmatch(lhs.strip())) and rhs.strip() == pinned_version
+
+
+def _parse_docker_run_command(
+    cmd: Sequence[str],
+) -> tuple[dict[str, str], str, list[str]] | None:
+    """Extract `(inline_env, image_token, container_args)` from a `docker run` command."""
+    inline_env: dict[str, str] = {}
+    idx = 0
+    while idx < len(cmd):
+        m = _SHELL_ASSIGN_RE.fullmatch(cmd[idx])
+        if not m:
+            break
+        inline_env[m.group(1)] = m.group(2)
+        idx += 1
+    rest = list(cmd[idx:])
+    if len(rest) < 3 or rest[0] != "docker" or rest[1] != "run":
+        return None
+    pos = 2
+    while pos < len(rest):
+        tok = rest[pos]
+        if tok == "--":
+            pos += 1
+            if pos < len(rest):
+                return inline_env, rest[pos], rest[pos + 1 :]
+            return None
+        if tok.startswith("-"):
+            if "=" not in tok and tok in _DOCKER_RUN_FLAGS_WITH_VALUE:
+                pos += 2
+            else:
+                pos += 1
+            continue
+        return inline_env, tok, rest[pos + 1 :]
+    return None
+
+
+def _extract_shell_c_subscripts(container_args: Sequence[str]) -> list[str]:
+    """Return any `-c` / `-ec` / `-ce` shell scripts embedded in `docker run` container args."""
+    subscripts: list[str] = []
+    for idx, tok in enumerate(container_args):
+        if (
+            tok.startswith("-")
+            and not tok.startswith("--")
+            and "c" in tok[1:]
+            and idx + 1 < len(container_args)
+        ):
+            subscripts.append(container_args[idx + 1])
+    return subscripts
+
+
+def _resolve_shell_var_or_literal(
+    tok: str, env_map: Mapping[str, str], tainted_vars: set[str]
+) -> str | None:
+    """Resolve `$VAR` / `${VAR}` against `env_map`, failing closed if `VAR` was tainted."""
+    m = _ENV_VAR_TOKEN_RE.fullmatch(tok)
+    if not m:
+        return tok
+    var_name = m.group(1) or m.group(2)
+    if var_name in tainted_vars:
+        return None
+    return env_map.get(var_name)
 
 
 def _verify_promptfoo_workflow_yaml(wf_text: str, *, package: str, pinned_version: str) -> bool:
-    """Verify active YAML/docker digest pin and standalone CLI version assertion in t4-promptfoo."""
+    """Verify active YAML/docker digest pin and quote-aware standalone CLI version assertion."""
     try:
         parsed = yaml.safe_load(wf_text)
     except yaml.YAMLError:
@@ -1041,6 +1082,7 @@ def _verify_promptfoo_workflow_yaml(wf_text: str, *, package: str, pinned_versio
     digest_rx = re.compile(
         _PROMPTFOO_SHA256_RE_TMPL.format(pkg=re.escape(package)),
     )
+    pkg_image_hint_rx = re.compile(rf"ghcr\.io/{re.escape(package)}/{re.escape(package)}(?:[:@]|$)")
 
     for job in jobs.values():
         if not isinstance(job, Mapping):
@@ -1052,7 +1094,7 @@ def _verify_promptfoo_workflow_yaml(wf_text: str, *, package: str, pinned_versio
         elif isinstance(container_raw, Mapping) and isinstance(container_raw.get("image"), str):
             job_container_image = str(container_raw["image"]).strip()
         if job_container_image is not None and not digest_rx.fullmatch(job_container_image):
-            # Unpinned job-level container `image:` must fail closed even if step echoes a digest.
+            # Unpinned job-level container `image:` fails closed even if step echoes a digest.
             continue
         job_container_pinned = job_container_image is not None and bool(
             digest_rx.fullmatch(job_container_image)
@@ -1080,72 +1122,113 @@ def _verify_promptfoo_workflow_yaml(wf_text: str, *, package: str, pinned_versio
                     if isinstance(v, str):
                         step_env[str(k)] = v.strip()
 
-            active_lines = [
-                cleaned
-                for raw_line in run_script.splitlines()
-                if (cleaned := _strip_shell_line_comment(raw_line).strip())
-            ]
-            active_script = "\n".join(active_lines)
-            if not _has_standalone_version_test(
-                active_script, package=package, pinned_version=pinned_version
-            ):
+            outer_cmds = _tokenize_shell_commands(run_script)
+            if not outer_cmds:
                 continue
 
-            docker_images = _extract_docker_run_image_tokens(active_script)
-            if docker_images:
-                resolved_images: list[str] = []
-                for img_tok in docker_images:
-                    env_match = _ENV_VAR_TOKEN_RE.fullmatch(img_tok)
-                    if env_match:
-                        var_name = env_match.group(1) or env_match.group(2)
-                        resolved_images.append(step_env.get(var_name, ""))
-                    else:
-                        resolved_images.append(img_tok)
-                if all(digest_rx.fullmatch(img) for img in resolved_images):
+            # Track shell variable overrides across the step; any override to a non-digest ref
+            # taints that variable so echoing a digest before overriding to `:latest` fails closed.
+            effective_vars: dict[str, str] = dict(step_env)
+            tainted_vars: set[str] = set()
+            docker_runs_seen = 0
+            verified_docker_run = False
+            outer_version_test_ok = False
+            step_unpinned_override = False
+
+            for cmd in outer_cmds:
+                if not cmd:
+                    continue
+                # Check standalone/export/local/declare/readonly variable assignments.
+                assign_start = 0
+                if cmd[0] in {"export", "local", "readonly", "declare", "typeset"}:
+                    assign_start = 1
+                    while assign_start < len(cmd) and cmd[assign_start].startswith("-"):
+                        assign_start += 1
+                    for tok in cmd[assign_start:]:
+                        am = _SHELL_ASSIGN_RE.fullmatch(tok)
+                        if am:
+                            vname, vval = am.group(1), am.group(2).strip()
+                            effective_vars[vname] = vval
+                            if not digest_rx.fullmatch(vval):
+                                tainted_vars.add(vname)
+                                if pkg_image_hint_rx.search(vval):
+                                    step_unpinned_override = True
+                    continue
+                if cmd[0] == "unset":
+                    for vname in cmd[1:]:
+                        effective_vars.pop(vname, None)
+                        tainted_vars.add(vname)
+                    continue
+                if all(_SHELL_ASSIGN_RE.fullmatch(t) for t in cmd):
+                    for tok in cmd:
+                        am = _SHELL_ASSIGN_RE.fullmatch(tok)
+                        if am:
+                            vname, vval = am.group(1), am.group(2).strip()
+                            effective_vars[vname] = vval
+                            if not digest_rx.fullmatch(vval):
+                                tainted_vars.add(vname)
+                                if pkg_image_hint_rx.search(vval):
+                                    step_unpinned_override = True
+                    continue
+
+                if _is_standalone_version_test_cmd(
+                    cmd, package=package, pinned_version=pinned_version
+                ):
+                    outer_version_test_ok = True
+
+                docker_parsed = _parse_docker_run_command(cmd)
+                if docker_parsed is not None:
+                    docker_runs_seen += 1
+                    inline_env, img_tok, container_args = docker_parsed
+                    cmd_vars = dict(effective_vars)
+                    cmd_tainted = set(tainted_vars)
+                    for vname, vval in inline_env.items():
+                        cleaned_vval = vval.strip()
+                        cmd_vars[vname] = cleaned_vval
+                        if not digest_rx.fullmatch(cleaned_vval):
+                            cmd_tainted.add(vname)
+                    resolved_img = _resolve_shell_var_or_literal(img_tok, cmd_vars, cmd_tainted)
+                    if resolved_img is None or not digest_rx.fullmatch(resolved_img):
+                        step_unpinned_override = True
+                        continue
+                    for sub_script in _extract_shell_c_subscripts(container_args):
+                        inner_cmds = _tokenize_shell_commands(sub_script)
+                        if any(
+                            _is_standalone_version_test_cmd(
+                                ic, package=package, pinned_version=pinned_version
+                            )
+                            for ic in inner_cmds
+                        ):
+                            verified_docker_run = True
+
+            if step_unpinned_override:
+                continue
+            if docker_runs_seen > 0:
+                if verified_docker_run:
                     return True
-            elif job_container_pinned:
+            elif job_container_pinned and outer_version_test_ok:
                 return True
     return False
 
 
+def _ast_root_name(expr: ast.expr) -> str | None:
+    """Walk nested `Subscript`/`Attribute` chains to find the root `ast.Name.id`."""
+    cur: ast.expr = expr
+    while isinstance(cur, (ast.Subscript, ast.Attribute)):
+        cur = cur.value
+    return cur.id if isinstance(cur, ast.Name) else None
+
+
 def _verify_terminal_manifest_ast_pin(src_text: str, *, package: str, pinned_version: str) -> bool:
-    """Verify final unique AST dict binding of ``LOCKED_UPSTREAM_PINS`` (rejects overwrite/del)."""
+    """Verify unique unmutated AST dict binding of ``LOCKED_UPSTREAM_PINS`` (rejects nested del)."""
     try:
         tree = ast.parse(src_text)
     except SyntaxError:
         return False
 
-    assignments_found = 0
-    effective_pins: Mapping[str, Any] | None = None
-
+    top_level_pin_nodes: list[ast.stmt] = []
     for node in tree.body:
-        if isinstance(node, ast.Delete):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and target.id == "LOCKED_UPSTREAM_PINS":
-                    return False
-                if (
-                    isinstance(target, ast.Subscript)
-                    and isinstance(target.value, ast.Name)
-                    and target.value.id == "LOCKED_UPSTREAM_PINS"
-                ):
-                    return False
-        if (
-            isinstance(node, ast.Expr)
-            and isinstance(node.value, ast.Call)
-            and isinstance(node.value.func, ast.Attribute)
-            and isinstance(node.value.func.value, ast.Name)
-            and node.value.func.value.id == "LOCKED_UPSTREAM_PINS"
-        ):
-            return False
-        if isinstance(node, ast.Assign) and any(
-            isinstance(target, ast.Subscript)
-            and isinstance(target.value, ast.Name)
-            and target.value.id == "LOCKED_UPSTREAM_PINS"
-            for target in node.targets
-        ):
-            return False
-
-        is_pin_bind = (
+        is_top_pin = (
             isinstance(node, ast.AnnAssign)
             and isinstance(node.target, ast.Name)
             and node.target.id == "LOCKED_UPSTREAM_PINS"
@@ -1156,26 +1239,46 @@ def _verify_terminal_manifest_ast_pin(src_text: str, *, package: str, pinned_ver
                 for target in node.targets
             )
         )
-        if not is_pin_bind:
-            continue
+        if is_top_pin:
+            top_level_pin_nodes.append(node)
 
-        assignments_found += 1
-        if assignments_found > 1:
-            return False
-        value_node = node.value
-        if value_node is None:
-            return False
-        try:
-            pins = ast.literal_eval(value_node)
-        except (ValueError, TypeError):
-            return False
-        if not isinstance(pins, Mapping):
-            return False
-        effective_pins = pins
-
-    if effective_pins is None:
+    if len(top_level_pin_nodes) != 1:
         return False
-    entry = effective_pins.get(package)
+    sole_binding = top_level_pin_nodes[0]
+
+    # Walk the ENTIRE AST to reject any post-definition rebind, nested subscript assign,
+    # augmented assign, nested delete (`del LOCKED_UPSTREAM_PINS["pkg"]["version"]`), or
+    # mutating dict method call anywhere in the module.
+    for node in ast.walk(tree):
+        if node is sole_binding:
+            continue
+        if isinstance(node, (ast.Delete, ast.Assign)):
+            for target in node.targets:
+                if _ast_root_name(target) == "LOCKED_UPSTREAM_PINS":
+                    return False
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            if _ast_root_name(node.target) == "LOCKED_UPSTREAM_PINS":
+                return False
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and _ast_root_name(node.func.value) == "LOCKED_UPSTREAM_PINS"
+            and node.func.attr in _MUTATING_DICT_METHODS
+        ):
+            return False
+
+    value_node = (
+        sole_binding.value if isinstance(sole_binding, (ast.AnnAssign, ast.Assign)) else None
+    )
+    if value_node is None:
+        return False
+    try:
+        pins = ast.literal_eval(value_node)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(pins, Mapping):
+        return False
+    entry = pins.get(package)
     return isinstance(entry, Mapping) and entry.get("version") == pinned_version
 
 

@@ -271,12 +271,25 @@ def test_r2_p1_02_model_copy_config_bypass_and_tampered_pbo_receipt_rejected() -
     assert report.passed is False
     assert "INSUFFICIENT_OOS_TRADES" in report.rejection_reasons
 
-    # Manipulated receipts with PBO=0.80 or PBO=None MUST be rejected even with tampered config.
+    # Manipulated receipts with PBO=0.80, PBO=None, forged fold totals, or False checks
+    # MUST be rejected by BOTH model validation and assert_calibration_accepted.
     oos_35 = _sample_cohort(admitted=35, expectancy=Decimal("45.0000"))
     base_35 = _sample_cohort(admitted=35, expectancy=Decimal("10.0000"))
     trades_35 = _sample_trades(35)
+    fold_35 = opt.WalkForwardFoldResult(
+        fold=wf_fold,
+        purged_train_count=0,
+        train_records_count=35,
+        val_records_count=35,
+        n_trials=4,
+        best_train_objective=45.0,
+        best_params=opt.DEFAULT_STATIC_TRAILING_PARAMS,
+        train_metrics=oos_35,
+        val_metrics=oos_35,
+        baseline_val_metrics=base_35,
+    )
     ok_report = opt._evaluate_oos_falsification(
-        fold_results=[fold],
+        fold_results=[fold_35],
         oos_metrics=oos_35,
         consensus_oos_metrics=oos_35,
         baseline_consensus_oos_metrics=base_35,
@@ -309,10 +322,31 @@ def test_r2_p1_02_model_copy_config_bypass_and_tampered_pbo_receipt_rejected() -
         consensus_oos_metrics=oos_35,
         baseline_consensus_oos_metrics=base_35,
         baseline_oos_metrics=base_35,
-        fold_results=(fold,),
+        fold_results=(fold_35,),
         falsification=ok_report,
     )
     opt.assert_calibration_accepted(valid_receipt)
+
+    # R3 P1 #1a: Sole 20-trade validation fold claiming 35 admitted trades MUST fail closed
+    # on BOTH JSON/model revalidation AND assert_calibration_accepted!
+    mismatched_fold_payload = valid_receipt.model_dump(mode="json")
+    mismatched_fold_payload["fold_results"] = [fold.model_dump(mode="json")]
+    with pytest.raises(ValidationError, match="ACCEPTED calibration must satisfy"):
+        opt.WalkForwardCalibrationReceipt.model_validate(mismatched_fold_payload)
+    copied_mismatched_fold = valid_receipt.model_copy(update={"fold_results": (fold,)})
+    with pytest.raises(opt.FalsificationRejectionError):
+        opt.assert_calibration_accepted(copied_mismatched_fold)
+
+    # R3 P1 #1b: Copied receipt with checks["min_oos_trades"]=False or cpcv_pbo_credible=False
+    # MUST be rejected by assert_calibration_accepted!
+    for bad_check_key in ("min_oos_trades", "cpcv_pbo_credible"):
+        bad_checks = dict(ok_report.checks)
+        bad_checks[bad_check_key] = False
+        copied_bad_check = valid_receipt.model_copy(
+            update={"falsification": ok_report.model_copy(update={"checks": bad_checks})}
+        )
+        with pytest.raises(opt.FalsificationRejectionError):
+            opt.assert_calibration_accepted(copied_bad_check)
 
     tampered_pbo_80 = valid_receipt.model_copy(
         update={
@@ -803,7 +837,53 @@ def test_r2_p1_10_lane_wiring_rejects_echo_bypass_unpinned_image_and_ast_overwri
         is False
     )
 
-    # Counterexample C: subsequent `LOCKED_UPSTREAM_PINS = {}` reassignment / mutation
+    # Counterexample A2 (R3 P1 #2a): quoted `;` inside echo must not spoof standalone `test`
+    quoted_semicolon_echo_wf = real_wf.replace(
+        'test "$(promptfoo --version)" = "0.127.0"',
+        'echo "skip; test $(promptfoo --version) = 0.127.0 ;"',
+    )
+    assert (
+        _verify_promptfoo_workflow_yaml(
+            quoted_semicolon_echo_wf, package="promptfoo", pinned_version="0.127.0"
+        )
+        is False
+    )
+
+    # Counterexample B2 (R3 P1 #2b): shell override reassigning pinned image variable to `:latest`
+    # after echoing its digest MUST fail closed!
+    reassigned_image_var_wf = (
+        "jobs:\n"
+        "  spoof:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - env:\n"
+        f"          PROMPTFOO_IMAGE: {digest_ref}\n"
+        "        run: |\n"
+        '          echo "$PROMPTFOO_IMAGE"\n'
+        '          PROMPTFOO_IMAGE="ghcr.io/promptfoo/promptfoo:latest"\n'
+        '          docker run --rm --entrypoint /bin/sh "$PROMPTFOO_IMAGE" -ec \'\n'
+        '            test "$(promptfoo --version)" = "0.127.0"\n'
+        "          '\n"
+    )
+    assert (
+        _verify_promptfoo_workflow_yaml(
+            reassigned_image_var_wf, package="promptfoo", pinned_version="0.127.0"
+        )
+        is False
+    )
+
+    export_override_wf = reassigned_image_var_wf.replace(
+        'PROMPTFOO_IMAGE="ghcr.io/promptfoo/promptfoo:latest"',
+        'export PROMPTFOO_IMAGE="ghcr.io/promptfoo/promptfoo:latest"',
+    )
+    assert (
+        _verify_promptfoo_workflow_yaml(
+            export_override_wf, package="promptfoo", pinned_version="0.127.0"
+        )
+        is False
+    )
+
+    # Counterexample C: subsequent `LOCKED_UPSTREAM_PINS = {}`, `.clear()`, or nested `del`
     real_manifest = (REPO_ROOT / "src/tier0_sota/terminal/manifest.py").read_text(encoding="utf-8")
     assert (
         _verify_terminal_manifest_ast_pin(
@@ -811,20 +891,19 @@ def test_r2_p1_10_lane_wiring_rejects_echo_bypass_unpinned_image_and_ast_overwri
         )
         is True
     )
-    overwritten = real_manifest + "\nLOCKED_UPSTREAM_PINS = {}\n"
-    assert (
-        _verify_terminal_manifest_ast_pin(
-            overwritten, package="lightweight-charts", pinned_version="5.3.0"
+    for bad_mutation in (
+        "\nLOCKED_UPSTREAM_PINS = {}\n",
+        "\nLOCKED_UPSTREAM_PINS.clear()\n",
+        '\ndel LOCKED_UPSTREAM_PINS["lightweight-charts"]["version"]\n',
+        '\nLOCKED_UPSTREAM_PINS["lightweight-charts"]["version"] = "0.0.0"\n',
+        '\nLOCKED_UPSTREAM_PINS["lightweight-charts"].pop("version")\n',
+    ):
+        assert (
+            _verify_terminal_manifest_ast_pin(
+                real_manifest + bad_mutation, package="lightweight-charts", pinned_version="5.3.0"
+            )
+            is False
         )
-        is False
-    )
-    cleared = real_manifest + "\nLOCKED_UPSTREAM_PINS.clear()\n"
-    assert (
-        _verify_terminal_manifest_ast_pin(
-            cleared, package="lightweight-charts", pinned_version="5.3.0"
-        )
-        is False
-    )
 
 
 # --- #11 (P2): DSPy CLI verifies the exact requested --provider / --model ----------------------
