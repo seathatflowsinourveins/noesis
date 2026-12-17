@@ -953,29 +953,124 @@ _MUTATING_DICT_METHODS: frozenset[str] = frozenset(
 )
 
 
-def _tokenize_shell_commands(script: str) -> list[list[str]]:
-    """Parse shell script into quote-aware command token lists via `shlex` (no naive `;` split)."""
-    # Join POSIX backslash-newline continuations before tokenizing.
-    normalized = re.sub(r"\\\r?\n", "", script)
-    lex = shlex.shlex(normalized, posix=True, punctuation_chars=";&|\n")
+def _strip_shell_comments_preserving_newlines(script: str) -> str:
+    """Strip unquoted POSIX `#` comments while strictly preserving `\n` command boundaries."""
+    out: list[str] = []
+    in_single = False
+    in_double = False
+    in_comment = False
+    escaped = False
+    idx = 0
+    length = len(script)
+    while idx < length:
+        ch = script[idx]
+        if in_comment:
+            if ch == "\n":
+                in_comment = False
+                out.append("\n")
+            idx += 1
+            continue
+        if in_single:
+            out.append(ch)
+            if ch == "'":
+                in_single = False
+            idx += 1
+            continue
+        if in_double:
+            out.append(ch)
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_double = False
+            idx += 1
+            continue
+        # Outside quotes
+        if escaped:
+            out.append(ch)
+            escaped = False
+            idx += 1
+            continue
+        if ch == "\\":
+            if idx + 1 < length and script[idx + 1] == "\n":
+                # Line continuation outside quotes
+                idx += 2
+                continue
+            if idx + 2 < length and script[idx + 1] == "\r" and script[idx + 2] == "\n":
+                idx += 3
+                continue
+            out.append(ch)
+            escaped = True
+            idx += 1
+            continue
+        if ch == "'":
+            in_single = True
+            out.append(ch)
+            idx += 1
+            continue
+        if ch == '"':
+            in_double = True
+            out.append(ch)
+            idx += 1
+            continue
+        if ch == "#" and (not out or out[-1] in {" ", "\t", "\r", "\n", ";", "&", "|", "("}):
+            in_comment = True
+            idx += 1
+            continue
+        out.append(ch)
+        idx += 1
+    return "".join(out)
+
+
+def _tokenize_shell_commands(script: str) -> list[tuple[list[str], str | None, str | None]]:
+    """Parse shell script into `(tokens, prev_op, next_op)` preserving quote & newline bounds."""
+    stripped = _strip_shell_comments_preserving_newlines(script)
+    lex = shlex.shlex(stripped, posix=True, punctuation_chars=";&|\n")
     lex.whitespace = " \t\r"
     lex.whitespace_split = True
-    lex.commenters = "#"
-    commands: list[list[str]] = []
+    lex.commenters = ""
+    raw_items: list[tuple[list[str], str | None]] = []
     current: list[str] = []
     try:
         for tok in lex:
             if tok and set(tok) <= {"\n", ";", "&", "|"}:
+                op = tok.strip("\n") or "\n"
                 if current:
-                    commands.append(current)
+                    raw_items.append((current, op))
                     current = []
+                elif raw_items and op != "\n" and raw_items[-1][1] == "\n":
+                    prev_cmd, _ = raw_items[-1]
+                    raw_items[-1] = (prev_cmd, op)
             else:
                 current.append(tok)
     except ValueError:
         return []
     if current:
-        commands.append(current)
-    return commands
+        raw_items.append((current, None))
+
+    out: list[tuple[list[str], str | None, str | None]] = []
+    prev_op: str | None = None
+    for cmd_tokens, next_op in raw_items:
+        out.append((cmd_tokens, prev_op, next_op))
+        prev_op = next_op
+    return out
+
+
+def _is_enforced_version_test_cmd(
+    cmd: Sequence[str],
+    *,
+    prev_op: str | None,
+    next_op: str | None,
+    package: str,
+    pinned_version: str,
+) -> bool:
+    """Return True iff `cmd` is an un-neutralized standalone `test`/`[` checking `pkg --version`."""
+    # Reject any fallback/pipe/background operator (`|| true`, `|| :`, `|`, `&`) that suppresses
+    # non-zero exit codes from the version assertion.
+    if next_op in {"||", "|", "&"} or prev_op in {"||", "|"}:
+        return False
+    return _is_standalone_version_test_cmd(cmd, package=package, pinned_version=pinned_version)
 
 
 def _is_standalone_version_test_cmd(
@@ -1135,7 +1230,7 @@ def _verify_promptfoo_workflow_yaml(wf_text: str, *, package: str, pinned_versio
             outer_version_test_ok = False
             step_unpinned_override = False
 
-            for cmd in outer_cmds:
+            for cmd, prev_op, next_op in outer_cmds:
                 if not cmd:
                     continue
                 # Check standalone/export/local/declare/readonly variable assignments.
@@ -1171,8 +1266,12 @@ def _verify_promptfoo_workflow_yaml(wf_text: str, *, package: str, pinned_versio
                                     step_unpinned_override = True
                     continue
 
-                if _is_standalone_version_test_cmd(
-                    cmd, package=package, pinned_version=pinned_version
+                if _is_enforced_version_test_cmd(
+                    cmd,
+                    prev_op=prev_op,
+                    next_op=next_op,
+                    package=package,
+                    pinned_version=pinned_version,
                 ):
                     outer_version_test_ok = True
 
@@ -1194,10 +1293,14 @@ def _verify_promptfoo_workflow_yaml(wf_text: str, *, package: str, pinned_versio
                     for sub_script in _extract_shell_c_subscripts(container_args):
                         inner_cmds = _tokenize_shell_commands(sub_script)
                         if any(
-                            _is_standalone_version_test_cmd(
-                                ic, package=package, pinned_version=pinned_version
+                            _is_enforced_version_test_cmd(
+                                ic,
+                                prev_op=i_prev,
+                                next_op=i_next,
+                                package=package,
+                                pinned_version=pinned_version,
                             )
-                            for ic in inner_cmds
+                            for ic, i_prev, i_next in inner_cmds
                         ):
                             verified_docker_run = True
 
@@ -1211,16 +1314,13 @@ def _verify_promptfoo_workflow_yaml(wf_text: str, *, package: str, pinned_versio
     return False
 
 
-def _ast_root_name(expr: ast.expr) -> str | None:
-    """Walk nested `Subscript`/`Attribute` chains to find the root `ast.Name.id`."""
-    cur: ast.expr = expr
-    while isinstance(cur, (ast.Subscript, ast.Attribute)):
-        cur = cur.value
-    return cur.id if isinstance(cur, ast.Name) else None
+def _expr_references_name(node: ast.AST, name: str) -> bool:
+    """Return True if ANY `ast.Name(id=name)` appears anywhere inside `node`."""
+    return any(isinstance(sub, ast.Name) and sub.id == name for sub in ast.walk(node))
 
 
 def _verify_terminal_manifest_ast_pin(src_text: str, *, package: str, pinned_version: str) -> bool:
-    """Verify unique unmutated AST dict binding of ``LOCKED_UPSTREAM_PINS`` (rejects nested del)."""
+    """Verify unique unmutated AST dict binding of ``LOCKED_UPSTREAM_PINS``."""
     try:
         tree = ast.parse(src_text)
     except SyntaxError:
@@ -1246,26 +1346,37 @@ def _verify_terminal_manifest_ast_pin(src_text: str, *, package: str, pinned_ver
         return False
     sole_binding = top_level_pin_nodes[0]
 
-    # Walk the ENTIRE AST to reject any post-definition rebind, nested subscript assign,
-    # augmented assign, nested delete (`del LOCKED_UPSTREAM_PINS["pkg"]["version"]`), or
-    # mutating dict method call anywhere in the module.
+    # Walk the ENTIRE AST to reject ANY post-definition rebind, tuple/list/starred unpacking,
+    # nested subscript/attribute write, augmented assign, delete, chained `.get().pop()` /
+    # mutating method call, or setattr/delattr/exec/eval touching LOCKED_UPSTREAM_PINS.
     for node in ast.walk(tree):
         if node is sole_binding:
             continue
         if isinstance(node, (ast.Delete, ast.Assign)):
-            for target in node.targets:
-                if _ast_root_name(target) == "LOCKED_UPSTREAM_PINS":
-                    return False
-        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
-            if _ast_root_name(node.target) == "LOCKED_UPSTREAM_PINS":
+            if any(_expr_references_name(t, "LOCKED_UPSTREAM_PINS") for t in node.targets):
                 return False
-        elif (
-            isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and _ast_root_name(node.func.value) == "LOCKED_UPSTREAM_PINS"
-            and node.func.attr in _MUTATING_DICT_METHODS
-        ):
-            return False
+        elif isinstance(node, (ast.AnnAssign, ast.AugAssign)):
+            if _expr_references_name(node.target, "LOCKED_UPSTREAM_PINS"):
+                return False
+        elif isinstance(node, ast.Call):
+            if (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr in _MUTATING_DICT_METHODS
+                and (
+                    _expr_references_name(node.func.value, "LOCKED_UPSTREAM_PINS")
+                    or any(_expr_references_name(arg, "LOCKED_UPSTREAM_PINS") for arg in node.args)
+                )
+            ):
+                return False
+            if (
+                isinstance(node.func, ast.Name)
+                and node.func.id in {"setattr", "delattr", "exec", "eval"}
+                and (
+                    node.func.id in {"exec", "eval"}
+                    or any(_expr_references_name(arg, "LOCKED_UPSTREAM_PINS") for arg in node.args)
+                )
+            ):
+                return False
 
     value_node = (
         sole_binding.value if isinstance(sole_binding, (ast.AnnAssign, ast.Assign)) else None

@@ -960,11 +960,29 @@ class WalkForwardCalibrationReceipt(BaseModel):
             )
             fold_indices = [fr.fold.fold_index for fr in self.fold_results]
             fold_oos_sum = sum(fr.val_metrics.admitted_trades for fr in self.fold_results)
+            fold_val_records_sum = sum(fr.val_records_count for fr in self.fold_results)
+            folds_capacity_ok = all(
+                0
+                <= fr.val_metrics.admitted_trades
+                <= fr.val_metrics.total_records
+                <= fr.val_records_count
+                and 0
+                <= fr.train_metrics.admitted_trades
+                <= fr.train_metrics.total_records
+                <= fr.train_records_count
+                for fr in self.fold_results
+            )
             folds_consistent = (
                 len(self.fold_results) == self.n_folds
                 and len(self.fold_results) >= 1
                 and len(set(fold_indices)) == len(fold_indices)
+                and folds_capacity_ok
                 and fold_oos_sum >= eff_min_trades
+                and fold_val_records_sum >= eff_min_trades
+                and 0
+                <= self.oos_metrics.admitted_trades
+                <= self.oos_metrics.total_records
+                <= fold_val_records_sum
                 and self.oos_metrics.admitted_trades <= fold_oos_sum
                 and self.falsification.oos_admitted_trades == self.oos_metrics.admitted_trades
             )
@@ -2504,11 +2522,26 @@ def assert_calibration_accepted(receipt: WalkForwardCalibrationReceipt) -> None:
     )
     fold_indices = [fr.fold.fold_index for fr in receipt.fold_results]
     fold_oos_sum = sum(fr.val_metrics.admitted_trades for fr in receipt.fold_results)
+    fold_val_records_sum = sum(fr.val_records_count for fr in receipt.fold_results)
+    folds_capacity_ok = all(
+        0 <= fr.val_metrics.admitted_trades <= fr.val_metrics.total_records <= fr.val_records_count
+        and 0
+        <= fr.train_metrics.admitted_trades
+        <= fr.train_metrics.total_records
+        <= fr.train_records_count
+        for fr in receipt.fold_results
+    )
     folds_consistent = (
         len(receipt.fold_results) == receipt.n_folds
         and len(receipt.fold_results) >= 1
         and len(set(fold_indices)) == len(fold_indices)
+        and folds_capacity_ok
         and fold_oos_sum >= eff_min_trades
+        and fold_val_records_sum >= eff_min_trades
+        and 0
+        <= receipt.oos_metrics.admitted_trades
+        <= receipt.oos_metrics.total_records
+        <= fold_val_records_sum
         and receipt.oos_metrics.admitted_trades <= fold_oos_sum
         and receipt.falsification.oos_admitted_trades == receipt.oos_metrics.admitted_trades
     )

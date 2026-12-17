@@ -337,6 +337,20 @@ def test_r2_p1_02_model_copy_config_bypass_and_tampered_pbo_receipt_rejected() -
     with pytest.raises(opt.FalsificationRejectionError):
         opt.assert_calibration_accepted(copied_mismatched_fold)
 
+    # R4 P1 #1: Forged fold capacity (val_metrics.admitted_trades=35 while val_records_count=20
+    # and total_records=20) MUST fail BOTH JSON revalidation and assert_calibration_accepted!
+    forged_val_metrics = oos_35.model_copy(update={"total_records": 20})
+    forged_cap_fold = fold_35.model_copy(
+        update={"val_records_count": 20, "val_metrics": forged_val_metrics}
+    )
+    forged_cap_payload = valid_receipt.model_dump(mode="json")
+    forged_cap_payload["fold_results"] = [forged_cap_fold.model_dump(mode="json")]
+    with pytest.raises(ValidationError, match="ACCEPTED calibration must satisfy"):
+        opt.WalkForwardCalibrationReceipt.model_validate(forged_cap_payload)
+    copied_forged_cap = valid_receipt.model_copy(update={"fold_results": (forged_cap_fold,)})
+    with pytest.raises(opt.FalsificationRejectionError):
+        opt.assert_calibration_accepted(copied_forged_cap)
+
     # R3 P1 #1b: Copied receipt with checks["min_oos_trades"]=False or cpcv_pbo_credible=False
     # MUST be rejected by assert_calibration_accepted!
     for bad_check_key in ("min_oos_trades", "cpcv_pbo_credible"):
@@ -883,7 +897,43 @@ def test_r2_p1_10_lane_wiring_rejects_echo_bypass_unpinned_image_and_ast_overwri
         is False
     )
 
-    # Counterexample C: subsequent `LOCKED_UPSTREAM_PINS = {}`, `.clear()`, or nested `del`
+    # R4 P1 #2a: Trailing comment before variable override MUST preserve newline boundary!
+    comment_before_override_wf = (
+        "jobs:\n"
+        "  spoof:\n"
+        "    runs-on: ubuntu-latest\n"
+        "    steps:\n"
+        "      - env:\n"
+        f"          PROMPTFOO_IMAGE: {digest_ref}\n"
+        "        run: |\n"
+        '          echo "$PROMPTFOO_IMAGE" # log digest\n'
+        '          PROMPTFOO_IMAGE="ghcr.io/promptfoo/promptfoo:latest"\n'
+        '          docker run --rm --entrypoint /bin/sh "$PROMPTFOO_IMAGE" -ec \'\n'
+        '            test "$(promptfoo --version)" = "0.127.0"\n'
+        "          '\n"
+    )
+    assert (
+        _verify_promptfoo_workflow_yaml(
+            comment_before_override_wf, package="promptfoo", pinned_version="0.127.0"
+        )
+        is False
+    )
+
+    # R4 P1 #2b: Appending `|| true` / `|| :` neutralizes the version check -> MUST fail closed!
+    for neutralized_tail in ("|| true", "|| :"):
+        neutralized_wf = real_wf.replace(
+            'test "$(promptfoo --version)" = "0.127.0"',
+            f'test "$(promptfoo --version)" = "0.127.0" {neutralized_tail}',
+        )
+        assert (
+            _verify_promptfoo_workflow_yaml(
+                neutralized_wf, package="promptfoo", pinned_version="0.127.0"
+            )
+            is False
+        )
+
+    # Counterexample C: subsequent `LOCKED_UPSTREAM_PINS = {}`, `.clear()`, nested `del`,
+    # tuple unpacking, and chained `.get().pop()` MUST all fail closed!
     real_manifest = (REPO_ROOT / "src/tier0_sota/terminal/manifest.py").read_text(encoding="utf-8")
     assert (
         _verify_terminal_manifest_ast_pin(
@@ -897,6 +947,8 @@ def test_r2_p1_10_lane_wiring_rejects_echo_bypass_unpinned_image_and_ast_overwri
         '\ndel LOCKED_UPSTREAM_PINS["lightweight-charts"]["version"]\n',
         '\nLOCKED_UPSTREAM_PINS["lightweight-charts"]["version"] = "0.0.0"\n',
         '\nLOCKED_UPSTREAM_PINS["lightweight-charts"].pop("version")\n',
+        '\nLOCKED_UPSTREAM_PINS["lightweight-charts"]["version"], = ("0",)\n',
+        '\nLOCKED_UPSTREAM_PINS.get("lightweight-charts").pop("version")\n',
     ):
         assert (
             _verify_terminal_manifest_ast_pin(
