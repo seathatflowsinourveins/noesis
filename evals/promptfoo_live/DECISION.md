@@ -8,12 +8,36 @@ price all 40 cases. Only synthetic tests exercise the case runner.
 
 ## Why Promptfoo stays blocked
 
-In pinned Promptfoo 0.127.0, `google:gemini-3.5-flash-lite` selects
-`AIStudioChatProvider` and non-streaming `generateContent`. The
+In pinned Promptfoo 0.127.0, every `google:<model>` provider ID (frontier
+`google:gemini-4-neon` in `promptfooconfig.live.neon.yaml` and
+`google:gemini-4-hydrogen` in `promptfooconfig.live.hydrogen.yaml`, as well as
+the retired Dec-13 legacy fixture models) selects `AIStudioChatProvider` and
+non-streaming `generateContent`. The
 [native provider](https://github.com/promptfoo/promptfoo/blob/1f5cf5df0c3820f6b33b5a4eb7e37939a66c5d37/src/providers/google/ai.studio.ts#L381-L421)
 discards the HTTP status returned by its fetch layer. A valid-looking candidate
 can hide a billing failure. Neither the row's success flag nor its usage proves
 the transport succeeded.
+
+### Wave 36B frontier model migration (PR #429 + post-#429 atomic cutover)
+
+Approved active Google frontier suites are strictly
+`promptfooconfig.live.neon.yaml` (`google:gemini-4-neon`, quality-first default)
+and `promptfooconfig.live.hydrogen.yaml` (`google:gemini-4-hydrogen`,
+`maxOutputTokens: 4096`, `thinkingLevel: LOW`). Runtime status:
+
+- On `main`, `load_paid_google_suite(promptfooconfig.live.hydrogen.yaml, model="gemini-4-hydrogen")`
+  fails closed because `evals/decimal_meter.py` does not yet price/bound
+  `gemini-4-hydrogen`.
+- On open PR `#429`, `evals/decimal_meter.py` prices and bounds
+  `gemini-4-hydrogen`, so the suite passes `load_paid_google_suite` **only with
+  explicit `--config evals/promptfoo_live/promptfooconfig.live.hydrogen.yaml`**
+  because `scripts/run_promptfoo_live.py` (`DEFAULT_GOOGLE_LIVE_CONFIGS_BY_MODEL`)
+  does not map `"gemini-4-hydrogen"` yet.
+- The legacy configs `promptfooconfig.live.yaml` and
+  `promptfooconfig.live.flash38.yaml` remain temporarily coupled to
+  `scripts/run_promptfoo_live.py` and the Item 827 unit tests held on open PR
+  `#429`; wire `"gemini-4-hydrogen"` into `DEFAULT_GOOGLE_LIVE_CONFIGS_BY_MODEL`
+  and retire both legacy files atomically in a post-`#429` follow-up.
 
 The e26737 fixture on WSL with Node 24.23.0, isolated networking and mocked
 fetch made one mock POST in each of 12 cases. Eight passed and four failed.
