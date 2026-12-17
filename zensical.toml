@@ -67,6 +67,7 @@ nav = [
   { "ADR-0050: Offline TradingView display diagnostics and synthetic after-alert evidence" = "adr/ADR-0050.md" },
   { "ADR-0052: All-Market Five-Pillar Ranking & Eleven-GICS Sector Rotation" = "adr/ADR-0052.md" },
   { "ADR-0053: Upstream TradingView Automation Convergence, Quote-Integrity Admission & Causal Scenario Compounding" = "adr/ADR-0053.md" },
+  { "ADR-0054: Causal Decision Lineage, Metered Multi-Provider Compounding & Conformal/Sector Risk Governance" = "adr/ADR-0054.md" },
 ]
 
 [project.theme]

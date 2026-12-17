@@ -14108,6 +14108,111 @@ def build_lossless_coverage_record(
     }
 
 
+ENTRY_HOLD_RECORDS_FILENAME = "entry_hold_records.jsonl"
+ENTRY_HOLD_RECORD_SCHEMA = "tier0.entry-hold-record.v1"
+
+
+class EntryHoldRecorder:
+    """Record-only tracker that writes one JSONL record per ENTRY_HELD hold episode.
+
+    Never changes what the hold gates or weakens ``unprotected_shares_count == 0``.
+    """
+
+    def __init__(self, record_path: Path) -> None:
+        self.record_path = Path(record_path)
+        self._active: dict[str, Any] | None = None
+
+    @staticmethod
+    def _source_lanes_from_positions(positions: Collection[str]) -> list[str]:
+        lanes: set[str] = set()
+        for raw in positions:
+            text = str(raw or "").strip()
+            if ":" in text:
+                acct = text.split(":", 1)[0].strip().upper()
+                if acct:
+                    lanes.add(acct)
+        return sorted(lanes)
+
+    def on_hold_active(
+        self,
+        *,
+        now_utc: datetime,
+        cause: str,
+        positions: Collection[str],
+        held_lanes: Collection[str],
+        unprotected_reasons: Mapping[str, str | None] | None = None,
+    ) -> dict[str, Any]:
+        ts_utc = (
+            now_utc.astimezone(UTC) if now_utc.tzinfo is not None else now_utc.replace(tzinfo=UTC)
+        )
+        pos_list = sorted({str(p).strip() for p in positions if str(p).strip()})
+        held_list = sorted({str(a).strip().upper() for a in held_lanes if str(a).strip()})
+        reasons_clean = {
+            str(k).strip(): str(v).strip()
+            for k, v in (unprotected_reasons or {}).items()
+            if str(k).strip() and v is not None and str(v).strip()
+        }
+        if self._active is None:
+            self._active = {
+                "schema_version": ENTRY_HOLD_RECORD_SCHEMA,
+                "start_utc": ts_utc.isoformat(),
+                "_start_dt": ts_utc,
+                "cause": str(cause or "PROTECTION_GAP"),
+                "positions": list(pos_list),
+                "source_lanes": self._source_lanes_from_positions(pos_list),
+                "held_lanes": list(held_list),
+                "unprotected_reasons": dict(sorted(reasons_clean.items())),
+                "skipped_candidates_count": 0,
+                "skipped_pending_reverses_count": 0,
+            }
+        else:
+            merged_pos = sorted(set(self._active["positions"]) | set(pos_list))
+            self._active["positions"] = merged_pos
+            self._active["source_lanes"] = self._source_lanes_from_positions(merged_pos)
+            self._active["held_lanes"] = sorted(set(self._active["held_lanes"]) | set(held_list))
+            merged_reasons = dict(self._active["unprotected_reasons"])
+            merged_reasons.update(reasons_clean)
+            self._active["unprotected_reasons"] = dict(sorted(merged_reasons.items()))
+        return {k: v for k, v in self._active.items() if k != "_start_dt"}
+
+    def record_skip(self, *, candidate: bool = False, pending_reverse: bool = False) -> None:
+        if self._active is None:
+            return
+        if candidate:
+            self._active["skipped_candidates_count"] += 1
+        if pending_reverse:
+            self._active["skipped_pending_reverses_count"] += 1
+
+    def on_hold_cleared(self, *, now_utc: datetime) -> dict[str, Any] | None:
+        if self._active is None:
+            return None
+        ts_utc = (
+            now_utc.astimezone(UTC) if now_utc.tzinfo is not None else now_utc.replace(tzinfo=UTC)
+        )
+        ep = self._active
+        self._active = None
+        start_dt: datetime = ep["_start_dt"]
+        duration_secs = max(0.0, round((ts_utc - start_dt).total_seconds(), 6))
+        record = {
+            "schema_version": ep["schema_version"],
+            "start_utc": ep["start_utc"],
+            "end_utc": ts_utc.isoformat(),
+            "duration_secs": duration_secs,
+            "cause": ep["cause"],
+            "positions": list(ep["positions"]),
+            "source_lanes": list(ep["source_lanes"]),
+            "held_lanes": list(ep["held_lanes"]),
+            "unprotected_reasons": dict(ep["unprotected_reasons"]),
+            "skipped_candidates_count": int(ep["skipped_candidates_count"]),
+            "skipped_pending_reverses_count": int(ep["skipped_pending_reverses_count"]),
+        }
+        self.record_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.record_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, sort_keys=True) + "\n")
+            fh.flush()
+        return record
+
+
 def close_fractional_remainder_rth(
     lane: AlpacaPaperLane,
     symbol: str,
@@ -14116,6 +14221,7 @@ def close_fractional_remainder_rth(
     qty: Decimal,
     session: str,
     client_order_id: str | None = None,
+    parent_stem: str | None = None,
 ) -> dict[str, Any]:
     """Explicit fractional-share protective guard: close a ``0 < qty < 1`` remainder in RTH.
 
@@ -14157,7 +14263,12 @@ def close_fractional_remainder_rth(
             "qty": str(qty_d),
             "session": session,
         }
-    cid = client_order_id or f"{_HARNESS_EXIT_PREFIX}frac-{sym.lower()}-{int(time.time() * 1000)}"
+    stem = str(parent_stem or "").strip()
+    cid = (
+        client_order_id
+        or (f"{_HARNESS_EXIT_PREFIX}frac-{stem}-{uuid4().hex[:8]}" if stem else None)
+        or f"{_HARNESS_EXIT_PREFIX}frac-{sym.lower()}-{int(time.time() * 1000)}"
+    )
     order_side = OrderSide.SELL if side == "LONG" else OrderSide.BUY
     req = MarketOrderRequest(
         symbol=sym,
@@ -16296,7 +16407,7 @@ def _pyramid_reconcile(
         if exit_now:
             if not lane.rate_budget.try_consume(now.timestamp(), is_exit=True):
                 return book, "PYRAMID_EXIT_RATE_DEFERRED"
-            cid = retry_exit_cid or f"exit-pyr-{uuid4().hex}"
+            cid = retry_exit_cid or f"exit-pyr-{guard._order_id_stem()}-{uuid4().hex[:8]}"
             req = MarketOrderRequest(
                 symbol=sym,
                 qty=book.free,
@@ -22208,9 +22319,11 @@ def run_execution(
         "cause": None,
         "since_utc": None,
         "positions": [],
+        "unprotected_reasons": {},
         "holds_total": 0,
         "last_cleared_utc": None,
     }
+    hold_recorder = EntryHoldRecorder(manifest_dir / ENTRY_HOLD_RECORDS_FILENAME)
     entry_rejections: dict[str, int] = {}
     supervision_faults = {
         "process": 0,
@@ -22940,22 +23053,45 @@ def run_execution(
             hold_report_status: str | None = None
             if complete:
                 if gaps:
+                    gap_set = set(gaps)
+                    gap_reasons = {
+                        f"{row['account']}:{row['symbol']}": (
+                            row.get("unprotected_reason")
+                            or row.get("owner_criterion_held_transition")
+                        )
+                        for row in rows
+                        if f"{row['account']}:{row['symbol']}" in gap_set
+                    }
                     newly_held = not entry_hold["held"]
                     if newly_held:
                         entry_hold["holds_total"] += 1
                         entry_hold["since_utc"] = now_dt.isoformat()
                         entry_hold["status_before"] = base_status
                         LOG.warning("Entries held: no working protective order for %s", gaps)
-                    entry_hold.update(held=True, cause="PROTECTION_GAP", positions=gaps)
+                    entry_hold.update(
+                        held=True,
+                        cause="PROTECTION_GAP",
+                        positions=gaps,
+                        unprotected_reasons=gap_reasons,
+                    )
+                    hold_recorder.on_hold_active(
+                        now_utc=now_dt,
+                        cause="PROTECTION_GAP",
+                        positions=gaps,
+                        held_lanes=sorted(farm.lanes),
+                        unprotected_reasons=gap_reasons,
+                    )
                     if newly_held:
                         hold_report_status = "ENTRY_HELD"
                 elif entry_hold["held"]:
                     LOG.warning("Entry hold cleared: every broker position is protected")
+                    hold_recorder.on_hold_cleared(now_utc=now_dt)
                     entry_hold.update(
                         held=False,
                         cause=None,
                         since_utc=None,
                         positions=[],
+                        unprotected_reasons={},
                         last_cleared_utc=now_dt.isoformat(),
                     )
                     entry_hold.pop("status_before", None)
@@ -24764,12 +24900,22 @@ def run_execution(
                             reconcile_requested.set()
                             if is_live and not entry_hold["held"]:
                                 entry_hold["holds_total"] += 1
+                                tranche_key = f"{guard.lane.account}:{sym}"
+                                tranche_reasons = {tranche_key: str(tranche["reason"])}
                                 entry_hold.update(
                                     held=True,
                                     cause=tranche["reason"],
                                     since_utc=now_et_dt.isoformat(),
-                                    positions=[f"{guard.lane.account}:{sym}"],
+                                    positions=[tranche_key],
+                                    unprotected_reasons=tranche_reasons,
                                     status_before=base_status,
+                                )
+                                hold_recorder.on_hold_active(
+                                    now_utc=now_et_dt,
+                                    cause=str(tranche["reason"]),
+                                    positions=[tranche_key],
+                                    held_lanes=sorted(farm.lanes),
+                                    unprotected_reasons=tranche_reasons,
                                 )
             # Item 736: the trade path publishes nothing. A status flush writes the whole state
             # file, the terminal feed snapshot and the Valkey message, and a ratcheting stop
@@ -24791,6 +24937,11 @@ def run_execution(
                 _record_tick_skip("STALE_ENTRY_PRINT")
             return
         if entry_hold["held"] or clock_state["entries_blocked"]:
+            if entry_hold["held"]:
+                hold_recorder.record_skip(
+                    candidate=(sym in candidates or sym in ibkr_candidates),
+                    pending_reverse=(sym in pending_reverses),
+                )
             if sym in candidates or sym in ibkr_candidates:
                 _record_tick_skip("ENTRY_HOLD_OR_CLOCK_BLOCKED")
             return
