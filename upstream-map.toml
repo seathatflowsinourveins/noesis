@@ -248,6 +248,13 @@ secondary_upstreams = ["hashlib", "exchange_calendars", "pandas_market_calendars
 feature = "Pre-wall empirical adverse-excursion sizing evidence and in-process admission"
 why = "Recompute canonical sample proofs against the engine's exchange clock and pinned holdout"
 
+[files."src/tier0_sota/paper_jev_shadow_advisor.py"]
+how = "integrate"
+upstream = "decimal"
+secondary_upstreams = ["hashlib"]
+feature = "Designated paper-lane JEV shadow calibration advisor (ADR-0048) with Track-1/Track-2 isolation, CPCV PBO/DSR promotion lock, duck-typed calibrator adapter, and pinned atomic JSONL receipt writer"
+why = "Pure-stdlib exact-Decimal paper-only shadow calibration, NO_TRADE abstention, and secret-scrubbed audit persistence without live order-path coupling"
+
 [files."src/tier0_sota/decision_quality_calibration.py"]
 how = "integrate"
 upstream = "pydantic"
