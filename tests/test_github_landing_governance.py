@@ -4905,12 +4905,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T22:26:49Z",
+        "measured_at": "2026-12-17T23:13:37Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 11215,
         "added_node_ids": [
-            ("tests/test_w61_pine_isticks_guard.py::test_w61_dash_o_audit_parity"),
+            "tests/test_w61_pine_isticks_guard.py::test_w61_dash_o_audit_parity",
             (
                 "tests/test_w61_pine_isticks_guard.py::test_w61_pine_isticks_guards_r"
                 "equest_volume_delta_and_request_security"
@@ -4951,6 +4951,26 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_pushdown_b"
                 "locks_lowercase_t_and_unparseable_nonempty_before_collect"
             ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_01_week"
+                "_date_plus_1ns_rejected_fail_closed"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_02_malf"
+                "ormed_tz_minutes_rejected_fail_closed"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_03_pola"
+                "rs_basic_iso_z_and_row_order_preserve_s3_veto"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_"
+                "p2_01_malformed_double_colon_and_whitespace_never_collect"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p2_02_hour"
+                "_only_iso_offset_parses_exact_ns_python_and_polars"
+            ),
         ],
         "removed_node_ids": [],
         "command": (
@@ -4973,15 +4993,23 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "cker tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_iso_c"
             "omma_fractional_ns_and_lowercase_t_reject_lookahead tests/test_wave6"
             "_sentinel_r1_12_p1_closure.py::test_w6_r3_pushdown_blocks_lowercase_"
-            "t_and_unparseable_nonempty_before_collect"
+            "t_and_unparseable_nonempty_before_collect tests/test_wave6_sentinel_"
+            "r1_12_p1_closure.py::test_w6_r4_p1_01_week_date_plus_1ns_rejected_fa"
+            "il_closed tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_"
+            "p1_02_malformed_tz_minutes_rejected_fail_closed tests/test_wave6_sen"
+            "tinel_r1_12_p1_closure.py::test_w6_r4_p1_03_polars_basic_iso_z_and_r"
+            "ow_order_preserve_s3_veto tests/test_wave6_sentinel_r1_12_p1_closure"
+            ".py::test_w6_r4_p1_04_and_p2_01_malformed_double_colon_and_whitespac"
+            "e_never_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::test_"
+            "w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_python_and_polars"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "e6b73ca575a4d1e948d0c30f0bb7eaec1b0f18e2b35c9e73dcd6d34bc32a319b",
-        "delta_pairs_sha256": "bb5d32c21752bbfb1ab3c11592ed2ea77c08724803fe98c7cce0dc96aa9e0bd7",
+        "junit_xml_sha256": "4ef0d8b0901b9d20121445881acd87b63a7ad8a08f69fe05f0ef3b421f8e97e7",
+        "delta_pairs_sha256": "3d10b7a68640080dcabb6a0cab02e2800e2054423b5ef4748abac0b93d6f6780",
     },
-    "pair_count": 11226,
-    "pairs_sha256": "12d64b52a7602fe80a7715a9acccbf740e418fd7ece413fd792a437aee4a2115",
-    "provenance_sha256": "9b07621edad361f83221da532c78dbc042fc38a50e1319cb184d0157553affea",
+    "pair_count": 11231,
+    "pairs_sha256": "3814742f8232396543e272fad2cac65926100e4e55b67c7cc459c0bc035e59b5",
+    "provenance_sha256": "4c86484d0313dfc0b6ee8e0b690bbc7698bbb1d495520caa374e3fd8072a955f",
 }
 
 
