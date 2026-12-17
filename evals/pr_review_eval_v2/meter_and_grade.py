@@ -30,7 +30,8 @@ from typing import Any
 MILLION = Decimal("1000000")
 QUANT_8 = Decimal("0.00000001")
 MIN_THINKING_OUTPUT_TOKENS = 4096
-MIN_NEON_HIGH_OUTPUT_TOKENS = 8192
+MIN_NEON_MEDIUM_OUTPUT_TOKENS = 8192
+MIN_NEON_HIGH_OUTPUT_TOKENS = 16384
 
 CASE_ID_OPAQUE_RE = re.compile(r"^(?:case|udiff|eval)-\d{2,4}$")
 CASE_ID_VERDICT_LEAK_RE = re.compile(
@@ -214,7 +215,14 @@ def validate_reviewer_model_policy(
             raise ValueError(
                 f"gemini-4-neon at thinking_level={effort_norm.upper()} requires "
                 f"max_output_tokens >= {MIN_NEON_HIGH_OUTPUT_TOKENS} (got {max_output_tokens}) "
-                "to prevent 100% thought-token starvation (proven in Wave 38B)"
+                "to prevent 100% thought-token starvation (proven at 4096 in W38B and 8192 in W39C)"
+            )
+    elif clean == "gemini-4-neon" and effort_norm == "medium":
+        if max_output_tokens < MIN_NEON_MEDIUM_OUTPUT_TOKENS:
+            raise ValueError(
+                f"gemini-4-neon at thinking_level=MEDIUM requires "
+                f"max_output_tokens >= {MIN_NEON_MEDIUM_OUTPUT_TOKENS} (got {max_output_tokens}) "
+                "for safe headroom above observed 3,095-token PR-review demand (proven in W40A)"
             )
     elif spec.requires_min_output_4096 and max_output_tokens < MIN_THINKING_OUTPUT_TOKENS:
         raise ValueError(

@@ -11,6 +11,7 @@ import pytest
 from evals.pr_review_eval_v2.meter_and_grade import (
     FRONTIER_PRICING,
     MIN_NEON_HIGH_OUTPUT_TOKENS,
+    MIN_NEON_MEDIUM_OUTPUT_TOKENS,
     MIN_THINKING_OUTPUT_TOKENS,
     BudgetExhaustedError,
     WorstCaseDecimalBudgetGuard,
@@ -85,9 +86,11 @@ def test_meter_and_grade_contains_zero_assert_statements() -> None:
 
 
 def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_output() -> None:
+    assert MIN_NEON_MEDIUM_OUTPUT_TOKENS == 8192
+    assert MIN_NEON_HIGH_OUTPUT_TOKENS == 16384
     for model, effort, min_out in (
         ("gemini-4-neon", "high", MIN_NEON_HIGH_OUTPUT_TOKENS),
-        ("gemini-4-neon", "medium", MIN_THINKING_OUTPUT_TOKENS),
+        ("gemini-4-neon", "medium", MIN_NEON_MEDIUM_OUTPUT_TOKENS),
         ("openai/gpt-6.3-astra", "high", MIN_THINKING_OUTPUT_TOKENS),
         ("anthropic/claude-opus-5-5", "adaptive", MIN_THINKING_OUTPUT_TOKENS),
         ("anthropic/claude-opus-5-5-high", "high", MIN_THINKING_OUTPUT_TOKENS),
@@ -97,15 +100,21 @@ def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_
         )
         assert spec == FRONTIER_PRICING[model]
 
-    # Wave 39C regression: gemini-4-neon HIGH MUST reject max_output_tokens=4096 (requires >= 8192).
+    # Wave 40A regression: gemini-4-neon HIGH MUST reject 4096 AND 8192 (requires >= 16384);
+    # gemini-4-neon MEDIUM MUST reject 4096 (requires >= 8192 for headroom above 3,095-token runs).
     for effort in ("high", "xhigh"):
-        with pytest.raises(ValueError, match="8192"):
-            validate_reviewer_model_policy(
-                "gemini-4-neon", max_output_tokens=4096, effort_or_thinking=effort
-            )
+        for short_out in (4096, 8192):
+            with pytest.raises(ValueError, match="16384"):
+                validate_reviewer_model_policy(
+                    "gemini-4-neon", max_output_tokens=short_out, effort_or_thinking=effort
+                )
+
+    with pytest.raises(ValueError, match="8192"):
+        validate_reviewer_model_policy(
+            "gemini-4-neon", max_output_tokens=4096, effort_or_thinking="medium"
+        )
 
     for model, effort in (
-        ("gemini-4-neon", "medium"),
         ("openai/gpt-6.3-astra", "high"),
         ("anthropic/claude-opus-5-5", "adaptive"),
     ):
@@ -136,8 +145,9 @@ def test_worst_case_decimal_budget_guard_mathematically_prevents_overshoot() -> 
     guard = WorstCaseDecimalBudgetGuard(Decimal("0.25000000"))
 
     # P1-1 regression: odd input 1003 * 1.50 = 1504.5 MUST ceiling-round to 1505 (not 1504).
-    # Wave 39C: gemini-4-neon HIGH requires 8192 out (1505*$3 + 8192*$15)/1e6 = $0.12739500.
-    ceiling_guard = WorstCaseDecimalBudgetGuard(Decimal("0.25000000"))
+    # Wave 40A: gemini-4-neon HIGH requires 16384 out (1505*$3 + 16384*$15)/1e6 = $0.25027500;
+    # gemini-4-neon MEDIUM requires 8192 out (1505*$3 + 8192*$15)/1e6 = $0.12739500.
+    ceiling_guard = WorstCaseDecimalBudgetGuard(Decimal("0.35000000"))
     r_ceil = ceiling_guard.reserve(
         "gemini-4-neon",
         estimated_input_tokens=1003,
@@ -145,18 +155,17 @@ def test_worst_case_decimal_budget_guard_mathematically_prevents_overshoot() -> 
         effort_or_thinking="high",
     )
     assert r_ceil.estimated_input_tokens == 1505
-    assert r_ceil.reserved_usd == Decimal("0.12739500")
+    assert r_ceil.reserved_usd == Decimal("0.25027500")
     ceiling_guard.release(r_ceil)
 
-    # Confirm gemini-4-neon MEDIUM at 4096 keeps $0.06595500 ceiling reservation.
     r_med = ceiling_guard.reserve(
         "gemini-4-neon",
         estimated_input_tokens=1003,
-        max_output_tokens=MIN_THINKING_OUTPUT_TOKENS,
+        max_output_tokens=MIN_NEON_MEDIUM_OUTPUT_TOKENS,
         effort_or_thinking="medium",
     )
     assert r_med.estimated_input_tokens == 1505
-    assert r_med.reserved_usd == Decimal("0.06595500")
+    assert r_med.reserved_usd == Decimal("0.12739500")
     ceiling_guard.release(r_med)
 
     # Reserve openai/gpt-6.3-astra: 3000 in ($0.015) + 4096 out ($0.12288) = $0.13788 <= $0.25.
@@ -190,12 +199,12 @@ def test_worst_case_decimal_budget_guard_mathematically_prevents_overshoot() -> 
     assert guard.spent_list_usd == Decimal("0.09000000")
     assert guard.spent_effective_usd < guard.spent_list_usd
 
-    # Drain close to cap and verify gemini-4-neon HIGH (8192) blocks strictly before overshoot.
+    # Drain close to cap and verify gemini-4-neon MEDIUM (8192) blocks strictly before overshoot.
     r3 = guard.reserve(
         "gemini-4-neon",
         estimated_input_tokens=2000,
-        max_output_tokens=MIN_NEON_HIGH_OUTPUT_TOKENS,
-        effort_or_thinking="high",
+        max_output_tokens=MIN_NEON_MEDIUM_OUTPUT_TOKENS,
+        effort_or_thinking="medium",
     )
     guard.settle(r3, prompt_tokens=4000, billed_output_tokens=8000, cached_tokens=0)
     assert guard.spent_list_usd == Decimal("0.22200000")
@@ -203,8 +212,8 @@ def test_worst_case_decimal_budget_guard_mathematically_prevents_overshoot() -> 
         guard.reserve(
             "gemini-4-neon",
             estimated_input_tokens=2000,
-            max_output_tokens=MIN_NEON_HIGH_OUTPUT_TOKENS,
-            effort_or_thinking="high",
+            max_output_tokens=MIN_NEON_MEDIUM_OUTPUT_TOKENS,
+            effort_or_thinking="medium",
         )
     assert guard.spent_list_usd <= guard.cap_usd
 
@@ -307,6 +316,8 @@ def test_review_md_upgrade_patch_doc_covers_all_three_target_contracts() -> None
         "#435",
         "#434",
         "4096",
+        "8192",
+        "16384",
         "gemini-4-hydrogen",
         "WorstCaseDecimalBudgetGuard",
     ):
