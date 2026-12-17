@@ -21,9 +21,11 @@ Governance: ``paper_only=True``, ``live_execution_enabled=False``, ``semi_auto_c
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+import math
+import numbers
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
-from decimal import ROUND_HALF_UP, Decimal
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo
@@ -48,6 +50,9 @@ SEALED_HOLDOUT_END: Final[date] = date(2026, 10, 15)
 
 MIN_MATURE_ALERTS_PER_TRACK: Final[int] = 30
 MIN_NYSE_SESSIONS_PER_TRACK: Final[int] = 20
+MIN_COVERAGE_RATIO_PER_TRACK: Final[float] = 0.60
+MAX_CPCV_PBO_EXCLUSIVE: Final[float] = 0.50
+CHASE_TRAP_FLOOR_PENALTY_BPS: Final[float] = 50.0
 
 HORIZON_SECONDS: Final[dict[str, int]] = {
     "T+5s": 5,
@@ -667,9 +672,14 @@ class TrackCompoundingTunerSlice(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     track: TrackName
+    total_alerts: int = 0
     mature_n: int
+    coverage_ratio: float = 0.0
     nyse_sessions_observed: int
+    cpcv_pbo: float | None = None
     promotion_authorized: bool
+    promotion_refusal_reasons: tuple[str, ...] = ()
+    mean_net_bps: float | None = None
     optuna_objective_bps: float | None
     early_trend_rate: float | None
     chase_trap_rate: float | None
@@ -838,10 +848,98 @@ def append_post_alert_outcomes_duckdb(
     return {"inserted": inserted, "skipped_existing": skipped, "total_rows": total_rows}
 
 
+def _coerce_non_bool_finite_float(value: Any) -> float | None:
+    """Return finite float for non-bool real/Decimal numbers, else None (fail closed)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (numbers.Real, Decimal)):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def compute_monotonic_optuna_objective_bps(
+    mean_net_bps: float,
+    chase_trap_rate: float,
+    *,
+    floor_penalty_bps: float = CHASE_TRAP_FLOOR_PENALTY_BPS,
+) -> float:
+    """Compute chase-trap-penalized objective strictly monotonic across negative/zero/positive edge.
+
+    Uses ``mean_net_bps - 0.5 * max(|mean_net_bps|, floor_penalty_bps) * chase_trap_rate``:
+      - Strictly increasing in ``mean_net_bps`` on all of ``(-inf, +inf)`` for every ``trap_rate``
+        in ``[0, 1]``.
+      - Strictly decreasing in ``chase_trap_rate`` on ``[0, 1]`` for every ``mean_net_bps``
+        (negative, zero, or positive), eliminating sign inversion when ``mean_net_bps <= 0``.
+      - Reduces to exact ``mean_net_bps`` when ``chase_trap_rate == 0``.
+    """
+    mean_val = _coerce_non_bool_finite_float(mean_net_bps)
+    if mean_val is None:
+        raise ValueError(f"mean_net_bps must be a finite non-bool number, got {mean_net_bps!r}")
+    trap_val = _coerce_non_bool_finite_float(chase_trap_rate)
+    if trap_val is None or not (0.0 <= trap_val <= 1.0):
+        raise ValueError(
+            f"chase_trap_rate must be finite non-bool in [0.0, 1.0], got {chase_trap_rate!r}"
+        )
+    floor_val = _coerce_non_bool_finite_float(floor_penalty_bps)
+    if floor_val is None or floor_val <= 0.0:
+        raise ValueError(
+            f"floor_penalty_bps must be positive finite non-bool, got {floor_penalty_bps!r}"
+        )
+    penalty_scale = max(abs(mean_val), floor_val)
+    return round(mean_val - 0.5 * penalty_scale * trap_val, 4)
+
+
+def _validate_cpcv_pbo(raw_pbo: Any) -> float | None:
+    """Validate out-of-sample CPCV PBO strictly in [0.0, 1.0], rejecting bool/NaN/Inf/None."""
+    val = _coerce_non_bool_finite_float(raw_pbo)
+    if val is None or not (0.0 <= val <= 1.0):
+        return None
+    return val
+
+
+def _parse_optional_decimal_bps(raw: str | None) -> float | None:
+    if raw is None or not raw.strip():
+        return None
+    try:
+        dec_val = Decimal(raw)
+    except InvalidOperation:
+        return None
+    return _coerce_non_bool_finite_float(dec_val)
+
+
 def build_compounding_tuner_payload(
     manifest: PostAlertGraderManifest,
+    *,
+    cpcv_pbo_by_track: Mapping[str, float | None] | None = None,
+    min_coverage_ratio: float = MIN_COVERAGE_RATIO_PER_TRACK,
+    max_cpcv_pbo: float = MAX_CPCV_PBO_EXCLUSIVE,
 ) -> CompoundingTunerPayload:
-    """Build fail-closed Optuna / skfolio CPCV / MLflow compounding tuner payload per track."""
+    """Build fail-closed Optuna / skfolio CPCV / MLflow compounding tuner payload per track.
+
+    Parameter promotion strictly fails closed unless ALL gates pass simultaneously:
+      1. ``manifest.mode == "FIT_PREWALL"``
+      2. ``mature_n >= MIN_MATURE_ALERTS_PER_TRACK`` (30)
+      3. ``nyse_sessions_observed >= MIN_NYSE_SESSIONS_PER_TRACK`` (20)
+      4. ``coverage_ratio = mature_n / total_alerts >= min_coverage_ratio`` (default 0.60)
+      5. Strictly positive expectancy: ``mean_net_bps > 0.0`` AND ``optuna_objective_bps > 0.0``
+      6. Verified OOS CPCV PBO supplied and strictly valid: ``0.0 <= cpcv_pbo < max_cpcv_pbo``
+         (default ``< 0.50``; missing/None/bool/NaN/Inf/out-of-range fails closed).
+    """
+    min_cov = _coerce_non_bool_finite_float(min_coverage_ratio)
+    if min_cov is None or not (0.0 < min_cov <= 1.0):
+        raise ValueError(
+            f"min_coverage_ratio must be finite non-bool in (0.0, 1.0], got {min_coverage_ratio!r}"
+        )
+    max_pbo = _coerce_non_bool_finite_float(max_cpcv_pbo)
+    if max_pbo is None or not (0.0 < max_pbo <= 1.0):
+        raise ValueError(
+            f"max_cpcv_pbo must be finite non-bool in (0.0, 1.0], got {max_cpcv_pbo!r}"
+        )
+
     slices: dict[str, TrackCompoundingTunerSlice] = {}
     mlflow_metrics: dict[str, float] = {}
 
@@ -849,42 +947,91 @@ def build_compounding_tuner_payload(
         ("t1", TRACK_1_TECHNICAL_SECTOR_MID_LARGE),
         ("t2", TRACK_2_SMALL_CAP_EARLY_EXTREME),
     ):
-        summary = manifest.by_track[track_name]
+        summary = manifest.by_track.get(track_name)
+        if summary is None:
+            raise ValueError(f"manifest.by_track missing required track: {track_name}")
+
         mature_recs = [
             r
             for r in manifest.records
             if r.track == track_name and r.classification != "PENDING_OUTCOME"
         ]
+        total_alerts = summary.total_alerts
         mature_n = summary.usable_denominator
         sessions_n = summary.nyse_sessions_observed
-        # Parameter promotion strictly requires FIT_PREWALL + >=30 mature + >=20 NYSE sessions
-        promo_ok = (
-            manifest.mode == "FIT_PREWALL"
-            and mature_n >= MIN_MATURE_ALERTS_PER_TRACK
-            and sessions_n >= MIN_NYSE_SESSIONS_PER_TRACK
+        counts_consistent = (
+            total_alerts >= 0 and mature_n >= 0 and mature_n <= total_alerts and sessions_n >= 0
+        )
+        coverage_ratio = (
+            (mature_n / float(total_alerts)) if (counts_consistent and total_alerts > 0) else 0.0
         )
 
-        if mature_n > 0:
-            early_rate = summary.classification_counts["TRUE_EARLY_META_TREND"] / float(mature_n)
-            trap_rate = summary.classification_counts["POST_INCENTIVE_CHASE_TRAP"] / float(mature_n)
-            noise_rate = summary.classification_counts["FALSE_ALARM_NOISE"] / float(mature_n)
-            mean_net = float(Decimal(summary.mean_net_bps)) if summary.mean_net_bps else 0.0
-            # Penalize chase traps in Optuna objective to reward early ignition over late chasing
-            obj_bps = round(mean_net * (1.0 - 0.5 * trap_rate), 4)
-        else:
-            early_rate = None
-            trap_rate = None
-            noise_rate = None
-            obj_bps = None
+        raw_pbo = cpcv_pbo_by_track.get(track_name) if cpcv_pbo_by_track is not None else None
+        valid_pbo = _validate_cpcv_pbo(raw_pbo)
+
+        early_rate: float | None = None
+        trap_rate: float | None = None
+        noise_rate: float | None = None
+        mean_net: float | None = None
+        obj_bps: float | None = None
+
+        if counts_consistent and mature_n > 0:
+            early_cnt = summary.classification_counts.get("TRUE_EARLY_META_TREND", 0)
+            trap_cnt = summary.classification_counts.get("POST_INCENTIVE_CHASE_TRAP", 0)
+            noise_cnt = summary.classification_counts.get("FALSE_ALARM_NOISE", 0)
+            pending_cnt = summary.classification_counts.get("PENDING_OUTCOME", 0)
+            if (
+                early_cnt < 0
+                or trap_cnt < 0
+                or noise_cnt < 0
+                or pending_cnt < 0
+                or (early_cnt + trap_cnt + noise_cnt) != mature_n
+                or (pending_cnt + mature_n) != total_alerts
+            ):
+                counts_consistent = False
+            else:
+                early_rate = early_cnt / float(mature_n)
+                trap_rate = trap_cnt / float(mature_n)
+                noise_rate = noise_cnt / float(mature_n)
+                mean_net = _parse_optional_decimal_bps(summary.mean_net_bps)
+                if mean_net is not None:
+                    obj_bps = compute_monotonic_optuna_objective_bps(mean_net, trap_rate)
+
+        refusal_reasons: list[str] = []
+        if not counts_consistent:
+            refusal_reasons.append("INVALID_SAMPLE_COUNTS")
+        if manifest.mode != "FIT_PREWALL":
+            refusal_reasons.append("NON_FIT_MODE")
+        if mature_n < MIN_MATURE_ALERTS_PER_TRACK:
+            refusal_reasons.append("INSUFFICIENT_MATURE_ALERTS")
+        if sessions_n < MIN_NYSE_SESSIONS_PER_TRACK:
+            refusal_reasons.append("INSUFFICIENT_NYSE_SESSIONS")
+        if coverage_ratio < min_cov:
+            refusal_reasons.append("LOW_MATURE_COVERAGE")
+        if mean_net is None or mean_net <= 0.0:
+            refusal_reasons.append("NON_POSITIVE_MEAN_NET_BPS")
+        if obj_bps is None or obj_bps <= 0.0:
+            refusal_reasons.append("NON_POSITIVE_OPTUNA_OBJECTIVE_BPS")
+        if valid_pbo is None:
+            refusal_reasons.append("MISSING_OR_INVALID_CPCV_PBO")
+        elif valid_pbo >= max_pbo:
+            refusal_reasons.append("CPCV_PBO_ABOVE_THRESHOLD")
+
+        promo_ok = len(refusal_reasons) == 0
 
         ret_series = [
             float(Decimal(r.net_bps) / _BPS_SCALE) for r in mature_recs if r.net_bps is not None
         ]
         slices[track_name] = TrackCompoundingTunerSlice(
             track=track_name,
+            total_alerts=total_alerts,
             mature_n=mature_n,
+            coverage_ratio=round(coverage_ratio, 6),
             nyse_sessions_observed=sessions_n,
+            cpcv_pbo=round(valid_pbo, 6) if valid_pbo is not None else None,
             promotion_authorized=promo_ok,
+            promotion_refusal_reasons=tuple(refusal_reasons),
+            mean_net_bps=round(mean_net, 4) if mean_net is not None else None,
             optuna_objective_bps=obj_bps,
             early_trend_rate=round(early_rate, 6) if early_rate is not None else None,
             chase_trap_rate=round(trap_rate, 6) if trap_rate is not None else None,
@@ -892,9 +1039,15 @@ def build_compounding_tuner_payload(
             skfolio_return_series=ret_series,
         )
 
+        mlflow_metrics[f"{prefix}_total_alerts"] = float(total_alerts)
         mlflow_metrics[f"{prefix}_mature_n"] = float(mature_n)
+        mlflow_metrics[f"{prefix}_coverage_ratio"] = round(coverage_ratio, 6)
         mlflow_metrics[f"{prefix}_nyse_sessions"] = float(sessions_n)
         mlflow_metrics[f"{prefix}_promotion_authorized"] = 1.0 if promo_ok else 0.0
+        if valid_pbo is not None:
+            mlflow_metrics[f"{prefix}_cpcv_pbo"] = round(valid_pbo, 6)
+        if mean_net is not None:
+            mlflow_metrics[f"{prefix}_mean_net_bps"] = round(mean_net, 4)
         if obj_bps is not None:
             mlflow_metrics[f"{prefix}_optuna_objective_bps"] = obj_bps
         if early_rate is not None:

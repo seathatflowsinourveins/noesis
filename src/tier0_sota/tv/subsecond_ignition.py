@@ -21,10 +21,12 @@ immutable ``src/tier0_sota/risk.py``.
 from __future__ import annotations
 
 import math
+import numbers
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, Final, Literal
+from zoneinfo import ZoneInfo
 
 import duckdb
 import polars as pl
@@ -45,11 +47,22 @@ TrackName = Literal[
 ChaseStatus = Literal["EARLY_IGNITION_PASS", "POST_INCENTIVE_CHASE_REJECT", "NO_IGNITION"]
 MtfAgreement = Literal["MTF_ALIGNED", "MTF_DIVERGENT_NONBLOCK", "OPTIONAL_UNAVAILABLE"]
 SignalSide = Literal["LONG", "SHORT", "NONE"]
+SkchangeBackendStatus = Literal[
+    "RAN_SKCHANGE",
+    "SKIPPED_INSUFFICIENT_TRADES",
+    "UNAVAILABLE_IMPORT_ERROR",
+]
 
 TRACK_1_MIN_PRICE_USD: Final[float] = 10.0
 TRACK_1_MIN_DOLLAR_VOL_USD: Final[float] = 15_000_000.0
 TRACK_1_MAX_SPREAD_BPS: Final[float] = 18.0
+RTH_SESSION_MINUTES: Final[float] = 390.0
+MIN_TOD_RTH_ELAPSED_MINUTES: Final[float] = 5.0
+MIN_TOD_RTH_FRACTION: Final[float] = MIN_TOD_RTH_ELAPSED_MINUTES / RTH_SESSION_MINUTES
 
+_NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
+_RTH_OPEN_SECS: Final[float] = float(9 * 3600 + 30 * 60)
+_RTH_CLOSE_SECS: Final[float] = float(16 * 3600)
 _NS_PER_SEC: Final[int] = 1_000_000_000
 _RANK_WEIGHTS: Final[tuple[float, float, float, float, float]] = (0.30, 0.25, 0.20, 0.15, 0.10)
 
@@ -108,6 +121,9 @@ class SubSecondIgnitionSnapshot(BaseModel):
     vpin: float
     river_adwin_changepoint: bool = False
     skchange_regime_break: bool = False
+    skchange_backend_status: SkchangeBackendStatus = "SKIPPED_INSUFFICIENT_TRADES"
+    skchange_backend_detail: str | None = None
+    rth_elapsed_fraction: float = 1.0
     signal_side: SignalSide
     ignition_fired: bool
     chase_status: ChaseStatus
@@ -122,6 +138,55 @@ class SubSecondIgnitionSnapshot(BaseModel):
     order_eligible: Literal[False] = False
 
 
+class SubSecondChangepointResult(BaseModel):
+    """Typed changepoint detection result with explicit skchange backend status telemetry."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    river_adwin_changepoint: bool
+    skchange_regime_break: bool
+    skchange_backend_status: SkchangeBackendStatus
+    skchange_backend_detail: str | None = None
+
+
+def _coerce_non_bool_finite_float(value: Any) -> float | None:
+    """Return finite float for non-bool real/Decimal numbers, else None (fail closed)."""
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (numbers.Real, Decimal)):
+        return None
+    try:
+        numeric = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return numeric if math.isfinite(numeric) else None
+
+
+def compute_rth_elapsed_fraction(as_of_ns: int, *, session: str = "RTH") -> float:
+    """Return elapsed US RTH session fraction in [MIN_TOD_RTH_FRACTION, 1.0], fail-closed 1.0.
+
+    During regular trading hours (09:30..16:00 America/New_York on weekdays), returns
+    ``clamp(elapsed_minutes / 390.0, 5.0 / 390.0, 1.0)`` so early-RTH cumulative dollar volume
+    can be annualized to full-session pace without microsecond opening-print inflation.
+    Outside RTH, on weekends, or for non-RTH sessions, returns ``1.0`` (no intraday inflation).
+    """
+    if isinstance(as_of_ns, bool) or not isinstance(as_of_ns, int) or as_of_ns <= 0:
+        raise ValueError(f"as_of_ns must be a positive non-bool integer, got {as_of_ns!r}")
+    if session.strip().upper() != "RTH":
+        return 1.0
+    dt_et = datetime.fromtimestamp(as_of_ns / _NS_PER_SEC, tz=UTC).astimezone(_NY_TZ)
+    if dt_et.weekday() >= 5:
+        return 1.0
+    secs_since_midnight = (
+        dt_et.hour * 3600.0 + dt_et.minute * 60.0 + dt_et.second + dt_et.microsecond / 1_000_000.0
+    )
+    if secs_since_midnight < _RTH_OPEN_SECS or secs_since_midnight >= _RTH_CLOSE_SECS:
+        return 1.0
+    elapsed_mins = (secs_since_midnight - _RTH_OPEN_SECS) / 60.0
+    clamped_mins = max(elapsed_mins, MIN_TOD_RTH_ELAPSED_MINUTES)
+    return min(clamped_mins / RTH_SESSION_MINUTES, 1.0)
+
+
 def classify_symbol_track(
     *,
     last_price: float | None,
@@ -129,22 +194,64 @@ def classify_symbol_track(
     spread_bps: float | None,
     adverse_selection_watch: bool = False,
     explicit_tier_hint: str | None = None,
+    adv_dollar_vol: float | None = None,
+    as_of_ns: int | None = None,
+    session: str = "RTH",
+    rth_elapsed_fraction: float | None = None,
 ) -> TrackName:
-    """Assign Track 1 (Mid/Large) vs Track 2 (Small-Cap Extreme), failing closed to Track 2."""
+    """Assign Track 1 (Mid/Large) vs Track 2 (Small-Cap Extreme), failing closed to Track 2.
+
+    Supports early-RTH time-of-day normalization (via ``as_of_ns`` or ``rth_elapsed_fraction``)
+    and explicit prior-day/ADV dollar volume (``adv_dollar_vol``) so liquid ``>= $10`` early-RTH
+    movers are not misrouted into Track 2, while strictly keeping ``< $10`` stocks in Track 2.
+    """
     if adverse_selection_watch:
         return TRACK_2_SMALL_CAP_EARLY_EXTREME
-    if last_price is None or not math.isfinite(last_price) or last_price < TRACK_1_MIN_PRICE_USD:
+
+    price_val = _coerce_non_bool_finite_float(last_price)
+    if price_val is None or price_val < TRACK_1_MIN_PRICE_USD:
         return TRACK_2_SMALL_CAP_EARLY_EXTREME
-    if (
-        dollar_vol is None
-        or not math.isfinite(dollar_vol)
-        or dollar_vol < TRACK_1_MIN_DOLLAR_VOL_USD
-    ):
+
+    spread_val = _coerce_non_bool_finite_float(spread_bps)
+    if spread_val is None or spread_val < 0.0 or spread_val > TRACK_1_MAX_SPREAD_BPS:
         return TRACK_2_SMALL_CAP_EARLY_EXTREME
-    if spread_bps is None or not math.isfinite(spread_bps) or spread_bps > TRACK_1_MAX_SPREAD_BPS:
-        return TRACK_2_SMALL_CAP_EARLY_EXTREME
+
     hint = (explicit_tier_hint or "").upper()
     if any(tok in hint for tok in ("PENNY", "SMALL", "SUB10", "THIN")):
+        return TRACK_2_SMALL_CAP_EARLY_EXTREME
+
+    dv_val: float | None = None
+    if dollar_vol is not None:
+        dv_val = _coerce_non_bool_finite_float(dollar_vol)
+        if dv_val is None or dv_val < 0.0:
+            return TRACK_2_SMALL_CAP_EARLY_EXTREME
+
+    adv_val: float | None = None
+    if adv_dollar_vol is not None:
+        adv_val = _coerce_non_bool_finite_float(adv_dollar_vol)
+        if adv_val is None or adv_val < 0.0:
+            return TRACK_2_SMALL_CAP_EARLY_EXTREME
+
+    if dv_val is None and adv_val is None:
+        return TRACK_2_SMALL_CAP_EARLY_EXTREME
+
+    tod_frac = 1.0
+    if rth_elapsed_fraction is not None:
+        frac_val = _coerce_non_bool_finite_float(rth_elapsed_fraction)
+        if frac_val is None or not (0.0 < frac_val <= 1.0):
+            return TRACK_2_SMALL_CAP_EARLY_EXTREME
+        tod_frac = max(frac_val, MIN_TOD_RTH_FRACTION)
+    elif as_of_ns is not None:
+        if isinstance(as_of_ns, bool) or not isinstance(as_of_ns, int) or as_of_ns <= 0:
+            return TRACK_2_SMALL_CAP_EARLY_EXTREME
+        tod_frac = compute_rth_elapsed_fraction(as_of_ns, session=session)
+
+    if adv_val is not None:
+        effective_dollar_vol = max(adv_val, dv_val if dv_val is not None else 0.0)
+    else:
+        effective_dollar_vol = float(dv_val) / tod_frac if dv_val is not None else 0.0
+
+    if not math.isfinite(effective_dollar_vol) or effective_dollar_vol < TRACK_1_MIN_DOLLAR_VOL_USD:
         return TRACK_2_SMALL_CAP_EARLY_EXTREME
     return TRACK_1_TECHNICAL_SECTOR_MID_LARGE
 
@@ -394,22 +501,45 @@ def compute_volume_clock_vpin(classified_trades: pl.DataFrame, *, n_buckets: int
     return max(0.0, min(1.0, vpin))
 
 
-def detect_subsecond_changepoints(
+def detect_subsecond_changepoints_with_status(
     classified_trades: pl.DataFrame,
     *,
     adwin_delta: float = 0.01,
     skchange_min_segment_length: int = 3,
-) -> tuple[bool, bool]:
-    """Detect causal microstructure changepoints via upstream ``river`` ADWIN and ``skchange``.
+) -> SubSecondChangepointResult:
+    """Detect causal microstructure changepoints with explicit ``skchange`` backend telemetry.
 
     Evaluates strictly over valid classified trades already clamped to ``ts_ns <= as_of_ns``.
-    Uses lazy imports so module import stays zero-overhead for heavy scientific libraries.
+    Never silently swallows ``ImportError``: unavailable ``skchange`` is explicitly surfaced as
+    ``skchange_backend_status="UNAVAILABLE_IMPORT_ERROR"`` with diagnostic detail.
     """
+    delta_val = _coerce_non_bool_finite_float(adwin_delta)
+    if delta_val is None or not (0.0 < delta_val < 1.0):
+        raise ValueError(
+            f"adwin_delta must be a finite non-bool float in (0, 1), got {adwin_delta!r}"
+        )
+    if (
+        isinstance(skchange_min_segment_length, bool)
+        or not isinstance(skchange_min_segment_length, int)
+        or skchange_min_segment_length < 1
+    ):
+        raise ValueError(
+            "skchange_min_segment_length must be a positive non-bool integer, "
+            f"got {skchange_min_segment_length!r}"
+        )
+    min_seg = max(2, int(skchange_min_segment_length))
+    min_skchange_trades = max(2 * min_seg, 10)
+
     valid = classified_trades.filter(
         pl.col("quote_valid") & (pl.col("aggressor_sign") != 0) & (pl.col("size") > 0.0)
     ).sort("ts_ns")
     if valid.height < 6:
-        return False, False
+        return SubSecondChangepointResult(
+            river_adwin_changepoint=False,
+            skchange_regime_break=False,
+            skchange_backend_status="SKIPPED_INSUFFICIENT_TRADES",
+            skchange_backend_detail=f"valid_trades={valid.height}<min_required={min_skchange_trades}",
+        )
 
     signed_flow = [
         float(int(s)) * math.log1p(float(sz))
@@ -422,28 +552,59 @@ def detect_subsecond_changepoints(
 
     from river.drift import ADWIN
 
-    adwin = ADWIN(delta=adwin_delta, clock=1, min_window_length=5, grace_period=10)
+    adwin = ADWIN(delta=delta_val, clock=1, min_window_length=5, grace_period=10)
     river_drift = False
     for val in signed_flow:
         adwin.update(val)
         if adwin.drift_detected:
             river_drift = True
 
-    skchange_break = False
-    if len(signed_flow) >= max(2 * skchange_min_segment_length, 10):
-        try:
-            from tier0_sota.discovery import detect_skchange_regime_anomalies
+    if len(signed_flow) < min_skchange_trades:
+        return SubSecondChangepointResult(
+            river_adwin_changepoint=river_drift,
+            skchange_regime_break=False,
+            skchange_backend_status="SKIPPED_INSUFFICIENT_TRADES",
+            skchange_backend_detail=f"valid_trades={len(signed_flow)}<min_required={min_skchange_trades}",
+        )
 
-            sk_res = detect_skchange_regime_anomalies(
-                signed_flow,
-                min_segment_length=skchange_min_segment_length,
-                recent_window=max(skchange_min_segment_length, min(10, len(signed_flow) // 3)),
-            )
-            skchange_break = bool(sk_res.get("latest_regime_break", False))
-        except ImportError:
-            skchange_break = False
+    try:
+        from tier0_sota.discovery import detect_skchange_regime_anomalies
 
-    return river_drift, skchange_break
+        sk_res = detect_skchange_regime_anomalies(
+            signed_flow,
+            min_segment_length=min_seg,
+            recent_window=max(min_seg, min(10, len(signed_flow) // 3)),
+        )
+    except ImportError as exc:
+        return SubSecondChangepointResult(
+            river_adwin_changepoint=river_drift,
+            skchange_regime_break=False,
+            skchange_backend_status="UNAVAILABLE_IMPORT_ERROR",
+            skchange_backend_detail=f"{type(exc).__name__}: {exc}",
+        )
+
+    sk_ver = str(sk_res.get("skchange_version") or "unknown")
+    return SubSecondChangepointResult(
+        river_adwin_changepoint=river_drift,
+        skchange_regime_break=bool(sk_res.get("latest_regime_break", False)),
+        skchange_backend_status="RAN_SKCHANGE",
+        skchange_backend_detail=f"skchange={sk_ver};n={len(signed_flow)}",
+    )
+
+
+def detect_subsecond_changepoints(
+    classified_trades: pl.DataFrame,
+    *,
+    adwin_delta: float = 0.01,
+    skchange_min_segment_length: int = 3,
+) -> tuple[bool, bool]:
+    """Detect causal microstructure changepoints via upstream ``river`` ADWIN and ``skchange``."""
+    res = detect_subsecond_changepoints_with_status(
+        classified_trades,
+        adwin_delta=adwin_delta,
+        skchange_min_segment_length=skchange_min_segment_length,
+    )
+    return res.river_adwin_changepoint, res.skchange_regime_break
 
 
 def _max_one_sided_streaks(signs: Sequence[int]) -> tuple[int, int]:
@@ -487,6 +648,7 @@ def evaluate_subsecond_ignition(
     as_of_ns: int,
     baseline_5s_volume: float,
     session_dollar_vol: float | None = None,
+    adv_dollar_vol: float | None = None,
     daily_change_pct: float = 0.0,
     vwap_z: float | None = None,
     session: str = "RTH",
@@ -536,7 +698,8 @@ def evaluate_subsecond_ignition(
     avg_5s_in_60s = tot_vol_60s / 12.0 if tot_vol_60s > 0.0 else 0.0
     burst_ratio = (tot_vol_5s / avg_5s_in_60s) if avg_5s_in_60s > 0.0 else 0.0
     vpin = compute_volume_clock_vpin(t_60s, n_buckets=cfg.vpin_buckets)
-    river_adwin_cp, skchange_break = detect_subsecond_changepoints(t_60s)
+    cp_result = detect_subsecond_changepoints_with_status(t_60s)
+    rth_frac = compute_rth_elapsed_fraction(as_of_ns, session=session)
 
     last_price = float(t_pit["price"][-1]) if t_pit.height > 0 else 0.0
     spread_bps = (
@@ -550,6 +713,9 @@ def evaluate_subsecond_ignition(
         dollar_vol=session_dollar_vol,
         spread_bps=spread_bps,
         adverse_selection_watch=adverse_selection_watch,
+        adv_dollar_vol=adv_dollar_vol,
+        as_of_ns=as_of_ns,
+        session=session,
     )
 
     is_t1 = track == TRACK_1_TECHNICAL_SECTOR_MID_LARGE
@@ -631,8 +797,11 @@ def evaluate_subsecond_ignition(
         dollar_vol_5s=dollar_vol_5s,
         volume_burst_ratio_5s_vs_60s=burst_ratio,
         vpin=vpin,
-        river_adwin_changepoint=river_adwin_cp,
-        skchange_regime_break=skchange_break,
+        river_adwin_changepoint=cp_result.river_adwin_changepoint,
+        skchange_regime_break=cp_result.skchange_regime_break,
+        skchange_backend_status=cp_result.skchange_backend_status,
+        skchange_backend_detail=cp_result.skchange_backend_detail,
+        rth_elapsed_fraction=round(rth_frac, 6),
         signal_side=signal_side,
         ignition_fired=ignition_fired,
         chase_status=chase_status,
