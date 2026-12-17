@@ -1,0 +1,1093 @@
+"""Offline deterministic SOTA Upstream & Telemetry Convergence Gate (thin upstream driver).
+
+Uses strictly Python stdlib (``tomllib``, ``json``), pinned upstream ``PyYAML``
+(``pyproject.toml`` ``pyyaml>=6.0.2``), and declarative upstream ``ast-grep`` rules
+(``rules/sota_convergence_safety.yml`` + ``rules/zero_self_invention.yml``) to inspect a
+repository root for:
+  (a) Expired dependency cooldown grandfather overrides in ``pyproject.toml`` vs ``--as-of-date``;
+  (b) Hardcoded or stale ``otel_scope_version`` pins in ``docker/prometheus_rules.yml``
+      vs ``LLM_HARNESS_MANIFEST.json`` CLI versions;
+  (c) Banned legacy model IDs outside explicit ban-list, pricing/label-catalog, test,
+      review-policy, or historical ADR contexts (never opening secret paths);
+  (d) Folder-scoped ``REVIEW.md`` presence, immutable ``src/tier0_sota/risk.py`` SHA-256,
+      structured safety manifests/configs, and declarative ``ast-grep`` safety rules.
+
+Zero-Self-Invention parser posture (Q1/Q2):
+  - Zero custom YAML, JSONC, PromQL, C-escape, shell-continuation, Dockerfile, systemd,
+    or justfile parsers.
+  - Structured files are parsed exclusively via ``tomllib``, ``json``, and ``yaml.safe_load_all``.
+  - Code/YAML/JSON/Bash ``LIVE_EXECUTION_ENABLED`` invariants are enforced declaratively via
+    ``ast-grep`` (``rules/zero_self_invention.yml``, ``rules/sota_convergence_safety.yml``);
+    secret scanning is delegated to ``.gitleaks.toml``; PromQL syntax validation belongs to
+    ``promtool test rules`` in container CI.
+
+Exit codes:
+  - ``0``: clean (zero findings), OR ``--report-only`` with zero P0 safety violations.
+  - ``2``: drift / invariant violations, any P0 violation (even under ``--report-only``),
+    or invalid CLI arguments.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import math
+import os
+import re
+import shutil
+import subprocess  # noqa: S404
+import tomllib
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+RECEIPT_SCHEMA_VERSION: str = "tier0.sota-upstream-convergence-gate.v1"
+EXPECTED_RISK_PY_SHA256: str = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+RISK_PY_RELPATH: str = "src/tier0_sota/risk.py"
+REQUIRED_REVIEW_FILES: tuple[str, ...] = (
+    "REVIEW.md",
+    "src/tier0_sota/tv/REVIEW.md",
+    "evals/REVIEW.md",
+)
+
+UNIVERSAL_IGNORED_DIRS: frozenset[str] = frozenset({".git", "__pycache__", "node_modules"})
+ROOT_IGNORED_PREFIXES: tuple[str, ...] = (
+    ".cache/",
+    ".claude/skills/",
+    ".dvc/",
+    ".hypothesis/",
+    ".mypy_cache/",
+    ".omc/",
+    ".omx/",
+    ".pytest_cache/",
+    ".ruff_cache/",
+    ".venv/",
+    "artifacts/",
+    "catboost_info/",
+    "dagster_home/",
+    "jobs/",
+    "logs/",
+    "mlartifacts/",
+    "mlruns/",
+    "site/",
+)
+
+# Secret paths are NEVER opened or read under any circumstances (charter fail-closed hygiene).
+SECRET_BASENAMES: frozenset[str] = frozenset(
+    {
+        ".git-credentials",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".vault-token",
+        "age.txt",
+        "application_default_credentials.json",
+        "config.json",
+        "credentials",
+        "credentials.json",
+        "fnox.local.toml",
+        "id_dsa",
+        "id_ecdsa",
+        "id_ed25519",
+        "id_rsa",
+        "kubeconfig",
+        "secrets.json",
+        "secrets.toml",
+        "secrets.yaml",
+        "secrets.yml",
+    }
+)
+SECRET_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".age",
+        ".asc",
+        ".env",
+        ".gpg",
+        ".jks",
+        ".key",
+        ".keystore",
+        ".ovpn",
+        ".p12",
+        ".p8",
+        ".pem",
+        ".pfx",
+        ".tfvars",
+    }
+)
+SECRET_DIR_PARTS: frozenset[str] = frozenset(
+    {".aws", ".envs", ".gnupg", ".secrets", ".ssh", "private-vault"}
+)
+
+LEGACY_EXEMPT_PREFIXES: tuple[str, ...] = ("tests/", "policy/testdata/", "docs/adr/")
+LEGACY_EXEMPT_BASENAMES: frozenset[str] = frozenset({"REVIEW.md", ".test_durations"})
+LEGACY_EXEMPT_EXACT_PATHS: frozenset[str] = frozenset(
+    {
+        "evals/decimal_meter.py",
+        "src/tier0_sota/live/genai_model_labels.py",
+        "scripts/sota_upstream_convergence_gate.py",
+    }
+)
+BINARY_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".db",
+        ".duckdb",
+        ".gif",
+        ".gz",
+        ".ico",
+        ".jpeg",
+        ".jpg",
+        ".parquet",
+        ".pdf",
+        ".png",
+        ".pyc",
+        ".pyo",
+        ".so",
+        ".sqlite",
+        ".sqlite3",
+        ".tar",
+        ".webp",
+        ".whl",
+        ".zip",
+    }
+)
+_GIT_SCRUB_VARS: frozenset[str] = frozenset(
+    {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    }
+)
+
+_STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
+_CLI_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?$")
+_DURATION_TOKEN_RE = re.compile(
+    r"(\d+)\s*(w|wk|wks|week|weeks|d|day|days|h|hr|hrs|hour|hours)\b", re.IGNORECASE
+)
+_ISO_DURATION_RE = re.compile(r"^\s*P(?:(\d+)W|(?:(\d+)D)?(?:T(?:(\d+)H)?)?)\s*$", re.IGNORECASE)
+_MARKDOWN_HEADING_RE = re.compile(r"^#\s+\S")
+_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+
+# Concise PromQL matcher regexes for otel_scope_version / otel_scope_name drift detection.
+_OTEL_VERSION_MATCHER_RE = re.compile(r"""\botel_scope_version\s*(=~|!~|!=|=)\s*"([^"]*)"\s*""")
+_OTEL_SCOPE_NAME_RE = re.compile(r"""\botel_scope_name\s*(=~|=)\s*"([^"]+)"\s*""")
+_SAFE_VERSION_REGEX_RE = re.compile(
+    r"^\^?(?:\.\+|\.\*|\d+(?:\\\.|\[\.\])(?:\.\+|\.\*|(?:\\d\+|\[0-9\]\+)(?:\\\.|\[\.\])"
+    r"(?:\\d\+|\[0-9\]\+|\.\+|\.\*)))\$?$"
+)
+_INTERNAL_SCOPE_REGEX_RE = re.compile(
+    r"^\^?(?:noesis|tier0_sota)(?:\\\.|\[\.\])(?:[A-Za-z0-9_.+-]+|\([A-Za-z0-9_.|+-]+\))\$?$"
+)
+
+BANNED_LEGACY_MODEL_RE = re.compile(
+    r"(?<![a-z0-9_])("
+    r"(?:gemini-3|gpt-6\.2|gpt-5|claude-3|claude-4|(?:claude-)?(?:opus|sonnet|haiku)-4)"
+    r"(?![a-z0-9])"
+    r"(?:[._-][a-z0-9]{1,16}){0,5}"
+    r")",
+    re.IGNORECASE,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class Finding:
+    """Single deterministic drift or invariant violation."""
+
+    check: str
+    code: str
+    severity: str
+    path: str
+    detail: str
+    line: int | None = None
+    evidence: Mapping[str, Any] | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "check": self.check,
+            "code": self.code,
+            "severity": self.severity,
+            "path": self.path,
+            "line": self.line,
+            "detail": self.detail,
+            "evidence": dict(self.evidence) if self.evidence is not None else {},
+        }
+
+
+def _clean_git_env() -> dict[str, str]:
+    return {k: v for k, v in os.environ.items() if k not in _GIT_SCRUB_VARS}
+
+
+def _is_secret_path(rel_posix: str) -> bool:
+    parts = Path(rel_posix).parts
+    if any(p.lower() in SECRET_DIR_PARTS for p in parts[:-1]):
+        return True
+    name = parts[-1].lower() if parts else ""
+    if name in SECRET_BASENAMES or name.startswith(".env") or name.startswith("id_rsa"):
+        return True
+    return Path(name).suffix.lower() in SECRET_EXTENSIONS
+
+
+def _strict_json_loads(raw_text: str) -> Any:
+    """Parse strict JSON rejecting duplicate keys and non-finite floats (NaN/Infinity)."""
+
+    def _no_dup_pairs(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            if k in out:
+                raise ValueError(f"Duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    def _reject_const(token: str) -> Any:
+        raise ValueError(f"Non-finite JSON constant: {token}")
+
+    def _check_float(token: str) -> float:
+        val = float(token)
+        if not math.isfinite(val):
+            raise ValueError(f"Non-finite JSON float: {token}")
+        return val
+
+    return json.loads(
+        raw_text,
+        object_pairs_hook=_no_dup_pairs,
+        parse_constant=_reject_const,
+        parse_float=_check_float,
+    )
+
+
+def _parse_strict_date(raw: str, *, field_name: str) -> date:
+    if not _STRICT_ISO_DATE_RE.match(raw.strip()):
+        raise ValueError(f"{field_name} must be strict YYYY-MM-DD, got {raw!r}")
+    return date.fromisoformat(raw.strip())
+
+
+def _parse_utc_timestamp(raw: Any, *, field_name: str) -> datetime:
+    if isinstance(raw, datetime):
+        dt = raw
+    elif isinstance(raw, date):
+        return datetime(raw.year, raw.month, raw.day, tzinfo=UTC)
+    elif isinstance(raw, str) and raw.strip():
+        s = raw.strip()
+        if _STRICT_ISO_DATE_RE.match(s):
+            d = date.fromisoformat(s)
+            return datetime(d.year, d.month, d.day, tzinfo=UTC)
+        if s.endswith(("Z", "z")):
+            s = f"{s[:-1]}+00:00"
+        dt = datetime.fromisoformat(s)
+    else:
+        raise ValueError(f"{field_name} must be ISO date/timestamp, got {raw!r}")
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise ValueError(f"{field_name} must be timezone-aware, got {raw!r}")
+    return dt.astimezone(UTC)
+
+
+def _parse_exclude_newer_spec(raw: Any) -> tuple[timedelta | None, datetime | None]:
+    """Parse ``[tool.uv].exclude-newer`` duration (``7 days``, ``P7D``) or absolute timestamp."""
+    if isinstance(raw, (datetime, date)):
+        return (None, _parse_utc_timestamp(raw, field_name="exclude-newer"))
+    if not isinstance(raw, str) or not raw.strip():
+        raise ValueError(f"Unsupported exclude-newer spec: {raw!r}")
+    text = raw.strip()
+    iso_m = _ISO_DURATION_RE.match(text)
+    if iso_m and any(iso_m.groups()):
+        weeks = int(iso_m.group(1) or 0)
+        days = int(iso_m.group(2) or 0)
+        hours = int(iso_m.group(3) or 0)
+        return (timedelta(weeks=weeks, days=days, hours=hours), None)
+    tokens = _DURATION_TOKEN_RE.findall(text)
+    if tokens and _DURATION_TOKEN_RE.sub("", text).strip(" ,") == "":
+        total = timedelta(0)
+        for qty_s, unit in tokens:
+            qty = int(qty_s)
+            u = unit.lower()
+            if u.startswith("w"):
+                total += timedelta(weeks=qty)
+            elif u.startswith("d"):
+                total += timedelta(days=qty)
+            else:
+                total += timedelta(hours=qty)
+        return (total, None)
+    return (None, _parse_utc_timestamp(text, field_name="exclude-newer"))
+
+
+# ── Check (a): Expired uv exclude-newer-package cooldown overrides ────────────
+
+
+def _check_expired_cooldown_overrides(
+    repo_root: Path,
+    as_of_date: date,
+) -> tuple[list[Finding], dict[str, Any]]:
+    findings: list[Finding] = []
+    pyproject_path = repo_root / "pyproject.toml"
+    meta: dict[str, Any] = {"project_name": None, "exclude_newer": None, "override_count": 0}
+    if not pyproject_path.is_file():
+        findings.append(
+            Finding(
+                check="expired_cooldown_overrides",
+                code="missing_pyproject_toml",
+                severity="P1",
+                path="pyproject.toml",
+                detail="Missing pyproject.toml",
+            )
+        )
+        return findings, meta
+
+    try:
+        doc = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        findings.append(
+            Finding(
+                check="expired_cooldown_overrides",
+                code="invalid_pyproject_toml",
+                severity="P1",
+                path="pyproject.toml",
+                detail=f"Failed to parse pyproject.toml: {type(exc).__name__}",
+            )
+        )
+        return findings, meta
+
+    project = doc.get("project")
+    if isinstance(project, Mapping) and isinstance(project.get("name"), str):
+        meta["project_name"] = project["name"]
+
+    uv_cfg = doc.get("tool", {}).get("uv", {}) if isinstance(doc.get("tool"), Mapping) else {}
+    if not isinstance(uv_cfg, Mapping):
+        return findings, meta
+
+    raw_en = uv_cfg.get("exclude-newer")
+    meta["exclude_newer"] = str(raw_en) if raw_en is not None else None
+    cooldown_td: timedelta | None = None
+    global_cutoff: datetime | None = None
+    if raw_en is not None:
+        try:
+            cooldown_td, global_cutoff = _parse_exclude_newer_spec(raw_en)
+        except (ValueError, OverflowError) as exc:
+            findings.append(
+                Finding(
+                    check="expired_cooldown_overrides",
+                    code="invalid_exclude_newer_spec",
+                    severity="P1",
+                    path="pyproject.toml",
+                    detail=f"Invalid [tool.uv].exclude-newer: {exc}",
+                )
+            )
+            return findings, meta
+
+    overrides = uv_cfg.get("exclude-newer-package")
+    if not isinstance(overrides, Mapping) or not overrides:
+        return findings, meta
+    meta["override_count"] = len(overrides)
+
+    as_of_utc = datetime(as_of_date.year, as_of_date.month, as_of_date.day, tzinfo=UTC)
+    expired_by_date: dict[date, list[str]] = {}
+    for pkg, raw_val in sorted(overrides.items()):
+        if raw_val is False:
+            findings.append(
+                Finding(
+                    check="expired_cooldown_overrides",
+                    code="unbounded_exclude_newer_package",
+                    severity="P1",
+                    path="pyproject.toml",
+                    detail=f"Package {pkg!r} disables exclude-newer without an expiry timestamp",
+                    evidence={"package": pkg},
+                )
+            )
+            continue
+        try:
+            pkg_dt = _parse_utc_timestamp(raw_val, field_name=f"exclude-newer-package.{pkg}")
+            if cooldown_td is not None:
+                expires_dt = pkg_dt + cooldown_td
+                expires_on = (
+                    expires_dt.date()
+                    if expires_dt.time() == datetime.min.time()
+                    else (expires_dt + timedelta(days=1)).date()
+                )
+            elif global_cutoff is not None:
+                expires_on = global_cutoff.date()
+            else:
+                continue
+        except (ValueError, OverflowError) as exc:
+            findings.append(
+                Finding(
+                    check="expired_cooldown_overrides",
+                    code="invalid_exclude_newer_package_value",
+                    severity="P1",
+                    path="pyproject.toml",
+                    detail=f"Invalid exclude-newer-package value for {pkg!r}: {exc}",
+                    evidence={"package": pkg},
+                )
+            )
+            continue
+        if as_of_utc >= datetime(expires_on.year, expires_on.month, expires_on.day, tzinfo=UTC):
+            expired_by_date.setdefault(expires_on, []).append(str(pkg))
+
+    for exp_date, pkgs in sorted(expired_by_date.items()):
+        days_past = (as_of_date - exp_date).days
+        findings.append(
+            Finding(
+                check="expired_cooldown_overrides",
+                code="expired_exclude_newer_package",
+                severity="P1",
+                path="pyproject.toml",
+                detail=(
+                    f"{len(pkgs)} exclude-newer-package override(s) expired on "
+                    f"{exp_date.isoformat()} ({days_past}d past expiry)"
+                ),
+                evidence={
+                    "expires_on": exp_date.isoformat(),
+                    "days_past_expiry": days_past,
+                    "packages": sorted(pkgs),
+                },
+            )
+        )
+    return findings, meta
+
+
+# ── Check (b): Stale otel_scope_version pins in Prometheus rules ──────────────
+
+
+def _resolve_cli_versions(
+    repo_root: Path,
+    target_claude_version: str | None,
+    findings: list[Finding],
+) -> dict[str, str | None]:
+    versions: dict[str, str | None] = {"claude_code": None, "codex": None}
+    manifest_path = repo_root / "LLM_HARNESS_MANIFEST.json"
+    if manifest_path.is_file():
+        try:
+            doc = _strict_json_loads(manifest_path.read_text(encoding="utf-8"))
+            t2 = doc.get("cross_session_messaging", {}).get("tier2_intra_family", {})
+            if isinstance(t2, Mapping):
+                for tool_key in ("claude_code", "codex"):
+                    entry = t2.get(tool_key)
+                    if isinstance(entry, Mapping) and isinstance(entry.get("version"), str):
+                        versions[tool_key] = entry["version"].strip()
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            findings.append(
+                Finding(
+                    check="stale_otel_scope_pins",
+                    code="invalid_harness_manifest",
+                    severity="P1",
+                    path="LLM_HARNESS_MANIFEST.json",
+                    detail=f"Failed to parse LLM_HARNESS_MANIFEST.json: {exc}",
+                )
+            )
+    if target_claude_version is not None:
+        versions["claude_code"] = target_claude_version
+    return versions
+
+
+def _check_stale_otel_scope_pins(
+    repo_root: Path,
+    target_claude_version: str | None,
+) -> tuple[list[Finding], dict[str, Any]]:
+    findings: list[Finding] = []
+    versions = _resolve_cli_versions(repo_root, target_claude_version, findings)
+    rules_rel = "docker/prometheus_rules.yml"
+    rules_path = repo_root / rules_rel
+    meta: dict[str, Any] = {"configured_cli_versions": versions, "rules_scanned": 0}
+    if not rules_path.is_file():
+        return findings, meta
+
+    try:
+        docs = list(yaml.safe_load_all(rules_path.read_text(encoding="utf-8")))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        findings.append(
+            Finding(
+                check="stale_otel_scope_pins",
+                code="invalid_prometheus_rules_yaml",
+                severity="P1",
+                path=rules_rel,
+                detail=f"Failed to parse {rules_rel} via PyYAML: {type(exc).__name__}",
+            )
+        )
+        return findings, meta
+
+    for doc in docs:
+        if not isinstance(doc, Mapping):
+            continue
+        for grp in doc.get("groups") or []:
+            if not isinstance(grp, Mapping):
+                continue
+            for rule in grp.get("rules") or []:
+                if not isinstance(rule, Mapping) or not isinstance(rule.get("expr"), str):
+                    continue
+                meta["rules_scanned"] += 1
+                expr = rule["expr"]
+                rule_name = str(rule.get("record") or rule.get("alert") or "unnamed")
+                scope_pairs = _OTEL_SCOPE_NAME_RE.findall(expr)
+                scope_vals = [val for _, val in scope_pairs]
+                is_internal = bool(scope_pairs) and all(
+                    (
+                        val.startswith(("noesis.", "tier0_sota."))
+                        if sop == "="
+                        else bool(_INTERNAL_SCOPE_REGEX_RE.match(val))
+                    )
+                    for sop, val in scope_pairs
+                )
+                for op, ver in _OTEL_VERSION_MATCHER_RE.findall(expr):
+                    if op == "!=" and ver == "":
+                        continue
+                    if op == "=~" and _SAFE_VERSION_REGEX_RE.match(ver):
+                        continue
+                    if is_internal:
+                        continue
+                    findings.append(
+                        Finding(
+                            check="stale_otel_scope_pins",
+                            code="stale_otel_scope_version_pin",
+                            severity="P1",
+                            path=rules_rel,
+                            detail=(
+                                f"Rule {rule_name!r} pins otel_scope_version{op}{ver!r} "
+                                f'(use !="" or major-version regex instead)'
+                            ),
+                            evidence={
+                                "rule": rule_name,
+                                "otel_scope_name": scope_vals[0] if scope_vals else None,
+                                "operator": op,
+                                "pinned_version": ver,
+                                "configured_claude_version": versions.get("claude_code"),
+                            },
+                        )
+                    )
+    return findings, meta
+
+
+# ── Check (c): Banned legacy model IDs ────────────────────────────────────────
+
+
+def _git_tracked_files(repo_root: Path) -> set[str] | None:
+    git_bin = shutil.which("git")
+    if git_bin is None or not (repo_root / ".git").exists():
+        return None
+    proc = subprocess.run(  # noqa: S603
+        [git_bin, "-C", str(repo_root), "ls-files", "-z"],
+        capture_output=True,
+        env=_clean_git_env(),
+        check=False,
+    )
+    if proc.returncode != 0:
+        return None
+    return {
+        raw.decode("utf-8", errors="surrogateescape") for raw in proc.stdout.split(b"\x00") if raw
+    }
+
+
+def _enumerate_repo_files(repo_root: Path) -> list[str]:
+    tracked = _git_tracked_files(repo_root)
+    if tracked is not None:
+        return sorted(tracked)
+    found: list[str] = []
+    for dirpath, dirnames, filenames in os.walk(repo_root):
+        rel_dir = Path(dirpath).relative_to(repo_root).as_posix()
+        rel_prefix = "" if rel_dir == "." else f"{rel_dir}/"
+        dirnames[:] = sorted(
+            d
+            for d in dirnames
+            if d not in UNIVERSAL_IGNORED_DIRS
+            and d.lower() not in SECRET_DIR_PARTS
+            and not any(f"{rel_prefix}{d}/".startswith(p) for p in ROOT_IGNORED_PREFIXES)
+        )
+        for fname in sorted(filenames):
+            found.append(f"{rel_prefix}{fname}")
+    return found
+
+
+def _check_banned_legacy_model_ids(repo_root: Path) -> tuple[list[Finding], dict[str, Any]]:
+    findings: list[Finding] = []
+    scanned = 0
+    for rel_posix in _enumerate_repo_files(repo_root):
+        if _is_secret_path(rel_posix):
+            continue
+        if any(rel_posix.startswith(p) for p in ROOT_IGNORED_PREFIXES):
+            continue
+        if any(rel_posix.startswith(p) for p in LEGACY_EXEMPT_PREFIXES):
+            continue
+        if (
+            rel_posix in LEGACY_EXEMPT_EXACT_PATHS
+            or Path(rel_posix).name in LEGACY_EXEMPT_BASENAMES
+        ):
+            continue
+        if Path(rel_posix).suffix.lower() in BINARY_EXTENSIONS:
+            continue
+        fpath = repo_root / rel_posix
+        if not fpath.is_file():
+            continue
+        try:
+            text = fpath.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        scanned += 1
+        for line_no, line in enumerate(text.splitlines(), 1):
+            m = BANNED_LEGACY_MODEL_RE.search(line)
+            if m:
+                findings.append(
+                    Finding(
+                        check="banned_legacy_model_ids",
+                        code="banned_legacy_model_id",
+                        severity="P1",
+                        path=rel_posix,
+                        line=line_no,
+                        detail=f"Banned legacy model ID {m.group(1)!r} found on active surface",
+                        evidence={"matched_id": m.group(1)},
+                    )
+                )
+    return findings, {"files_scanned": scanned}
+
+
+# ── Check (d): REVIEW.md contract, risk.py SHA-256, structured configs & ast-grep
+
+
+def _has_substantive_review_markdown(content: str) -> tuple[bool, str | None]:
+    has_heading = False
+    has_risk_sha = False
+    in_fence_char: str | None = None
+    in_fence_len = 0
+    for line in content.splitlines():
+        m = _FENCE_OPEN_RE.match(line)
+        if m:
+            tok = m.group(1)
+            if in_fence_char is None:
+                in_fence_char, in_fence_len = tok[0], len(tok)
+                continue
+            if tok[0] == in_fence_char and len(tok) >= in_fence_len and line.strip() == tok:
+                in_fence_char, in_fence_len = None, 0
+                continue
+        if in_fence_char is not None:
+            continue
+        if _MARKDOWN_HEADING_RE.match(line):
+            has_heading = True
+        if EXPECTED_RISK_PY_SHA256 in line:
+            has_risk_sha = True
+    if not has_heading:
+        return (False, "missing non-fenced Markdown H1 heading")
+    if not has_risk_sha:
+        return (False, "missing immutable risk.py SHA-256 reference")
+    return (True, None)
+
+
+def _walk_structured_live_flags(
+    obj: Any,
+    rel_posix: str,
+    findings: list[Finding],
+    key_path: str = "",
+) -> None:
+    """Recursively check parsed JSON/YAML/TOML structures for non-false LIVE_EXECUTION_ENABLED."""
+    if isinstance(obj, Mapping):
+        for k, v in obj.items():
+            ks = str(k)
+            cur = f"{key_path}.{ks}" if key_path else ks
+            if ks.lower() == "live_execution_enabled":
+                if not (v is False or (isinstance(v, str) and v == "false")):
+                    findings.append(
+                        Finding(
+                            check="review_and_safety_invariants",
+                            code="live_execution_enabled_violation",
+                            severity="P0",
+                            path=rel_posix,
+                            detail=f"{cur} must be locked to false, got {v!r}",
+                            evidence={"key_path": cur},
+                        )
+                    )
+            else:
+                _walk_structured_live_flags(v, rel_posix, findings, cur)
+    elif isinstance(obj, list):
+        for idx, item in enumerate(obj):
+            _walk_structured_live_flags(item, rel_posix, findings, f"{key_path}[{idx}]")
+    elif isinstance(obj, str) and "LIVE_EXECUTION_ENABLED=" in obj:
+        for tok in obj.split():
+            if (
+                "LIVE_EXECUTION_ENABLED=" in tok
+                and tok.strip("\"'") != "LIVE_EXECUTION_ENABLED=false"
+            ):
+                findings.append(
+                    Finding(
+                        check="review_and_safety_invariants",
+                        code="live_execution_enabled_violation",
+                        severity="P0",
+                        path=rel_posix,
+                        detail=f"Non-false LIVE_EXECUTION_ENABLED value in {key_path or rel_posix}",
+                        evidence={"key_path": key_path},
+                    )
+                )
+
+
+def _run_declarative_ast_grep_safety(
+    repo_root: Path,
+    findings: list[Finding],
+) -> dict[str, Any]:
+    """Delegate YAML/JSON/Bash LIVE_EXECUTION_ENABLED AST checks to upstream ``ast-grep``."""
+    sg_cfg = repo_root / "sgconfig.yml"
+    conv_rules = repo_root / "rules" / "sota_convergence_safety.yml"
+    ag_bin = shutil.which("ast-grep")
+    if not (sg_cfg.is_file() and conv_rules.is_file() and ag_bin is not None):
+        return {"ran": False, "hits": 0}
+    proc = subprocess.run(  # noqa: S603
+        [
+            ag_bin,
+            "scan",
+            "--config",
+            str(sg_cfg),
+            "--filter",
+            "^no-live-execution-enabled-",
+            "--no-ignore",
+            "hidden",
+            "--threads",
+            "4",
+            "--json=compact",
+            str(repo_root),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if proc.returncode not in (0, 1) or (proc.returncode == 1 and not proc.stdout.strip()):
+        findings.append(
+            Finding(
+                check="review_and_safety_invariants",
+                code="ast_grep_safety_scan_error",
+                severity="P0",
+                path="rules/sota_convergence_safety.yml",
+                detail=f"Upstream ast-grep exited {proc.returncode}: {proc.stderr.strip()[:200]}",
+            )
+        )
+        return {"ran": True, "hits": -1}
+    try:
+        hits = json.loads(proc.stdout or "[]")
+    except ValueError as exc:
+        findings.append(
+            Finding(
+                check="review_and_safety_invariants",
+                code="ast_grep_safety_scan_error",
+                severity="P0",
+                path="rules/sota_convergence_safety.yml",
+                detail=f"Upstream ast-grep emitted invalid JSON: {exc}",
+            )
+        )
+        return {"ran": True, "hits": -1}
+    for hit in hits:
+        raw_file = str(hit.get("file", ""))
+        candidate = Path(raw_file)
+        if not candidate.is_absolute():
+            candidate = repo_root / candidate
+        try:
+            rel_p = candidate.resolve().relative_to(repo_root.resolve()).as_posix()
+        except ValueError:
+            rel_p = Path(raw_file).as_posix()
+        if _is_secret_path(rel_p):
+            continue
+        line_no = int(hit.get("range", {}).get("start", {}).get("line", 0)) + 1
+        findings.append(
+            Finding(
+                check="review_and_safety_invariants",
+                code="live_execution_enabled_violation",
+                severity="P0",
+                path=rel_p,
+                line=line_no,
+                detail=f"ast-grep rule {hit.get('ruleId')!r}: {hit.get('message', '')}",
+                evidence={"rule_id": hit.get("ruleId")},
+            )
+        )
+    return {"ran": True, "hits": len(hits)}
+
+
+def _check_review_and_safety_invariants(repo_root: Path) -> tuple[list[Finding], dict[str, Any]]:
+    findings: list[Finding] = []
+    review_statuses: dict[str, str] = {}
+    for rel in REQUIRED_REVIEW_FILES:
+        rp = repo_root / rel
+        if not rp.is_file():
+            review_statuses[rel] = "missing"
+            findings.append(
+                Finding(
+                    check="review_and_safety_invariants",
+                    code="missing_review_md",
+                    severity="P1",
+                    path=rel,
+                    detail=f"Missing required folder review contract: {rel}",
+                )
+            )
+            continue
+        ok, reason = _has_substantive_review_markdown(
+            rp.read_text(encoding="utf-8", errors="replace")
+        )
+        review_statuses[rel] = "present" if ok else "invalid"
+        if not ok:
+            findings.append(
+                Finding(
+                    check="review_and_safety_invariants",
+                    code="empty_review_md",
+                    severity="P1",
+                    path=rel,
+                    detail=f"Invalid REVIEW.md ({rel}): {reason}",
+                )
+            )
+
+    # Immutable risk.py SHA-256 (P0)
+    risk_path = repo_root / RISK_PY_RELPATH
+    risk_sha: str | None = None
+    if not risk_path.is_file():
+        findings.append(
+            Finding(
+                check="review_and_safety_invariants",
+                code="missing_risk_py",
+                severity="P0",
+                path=RISK_PY_RELPATH,
+                detail="Missing immutable risk kernel src/tier0_sota/risk.py",
+            )
+        )
+    else:
+        risk_sha = hashlib.sha256(risk_path.read_bytes()).hexdigest()
+        if risk_sha != EXPECTED_RISK_PY_SHA256:
+            findings.append(
+                Finding(
+                    check="review_and_safety_invariants",
+                    code="risk_py_sha256_mismatch",
+                    severity="P0",
+                    path=RISK_PY_RELPATH,
+                    detail=(
+                        f"risk.py SHA-256 mismatch: expected {EXPECTED_RISK_PY_SHA256}, "
+                        f"got {risk_sha}"
+                    ),
+                )
+            )
+
+    # Required structured safety manifests (P0)
+    manifests_verified = 0
+    for rel in ("ARCHITECTURE_MANIFEST.json", "LIVE_E2E_STAGE_MANIFEST.json"):
+        mp = repo_root / rel
+        if not mp.exists():
+            findings.append(
+                Finding(
+                    check="review_and_safety_invariants",
+                    code="missing_safety_manifest",
+                    severity="P0",
+                    path=rel,
+                    detail=f"Missing required safety manifest: {rel}",
+                )
+            )
+            continue
+        if not mp.is_file():
+            findings.append(
+                Finding(
+                    check="review_and_safety_invariants",
+                    code="invalid_safety_manifest",
+                    severity="P0",
+                    path=rel,
+                    detail=f"Safety manifest path is not a regular file: {rel}",
+                )
+            )
+            continue
+        try:
+            doc = _strict_json_loads(mp.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
+            findings.append(
+                Finding(
+                    check="review_and_safety_invariants",
+                    code="invalid_safety_manifest",
+                    severity="P0",
+                    path=rel,
+                    detail=f"Failed strict JSON parse on {rel}: {exc}",
+                )
+            )
+            continue
+        manifests_verified += 1
+        _walk_structured_live_flags(doc, rel, findings)
+        if rel == "ARCHITECTURE_MANIFEST.json" and isinstance(doc, Mapping):
+            rk = doc.get("risk_kernel")
+            if isinstance(rk, Mapping) and rk.get("sha256") != EXPECTED_RISK_PY_SHA256:
+                findings.append(
+                    Finding(
+                        check="review_and_safety_invariants",
+                        code="manifest_risk_sha_mismatch",
+                        severity="P0",
+                        path=rel,
+                        detail="ARCHITECTURE_MANIFEST.json risk_kernel.sha256 mismatch",
+                    )
+                )
+
+    # Structured runtime config checks (JSON/YAML/TOML via native upstream parsers ONLY)
+    for rel in _enumerate_repo_files(repo_root):
+        if rel.startswith(("docker/", ".devcontainer/")) and _is_secret_path(rel):
+            findings.append(
+                Finding(
+                    check="review_and_safety_invariants",
+                    code="secret_file_on_runtime_surface",
+                    severity="P0",
+                    path=rel,
+                    detail=f"Secret filename present on runtime surface (not opened): {rel}",
+                )
+            )
+            continue
+        if _is_secret_path(rel):
+            continue
+        fp = repo_root / rel
+        if not fp.is_file():
+            continue
+        if rel in {".mcp.json", ".claude/settings.json"}:
+            try:
+                _walk_structured_live_flags(
+                    _strict_json_loads(fp.read_text(encoding="utf-8")), rel, findings
+                )
+            except (OSError, UnicodeDecodeError, ValueError) as exc:
+                findings.append(
+                    Finding(
+                        check="review_and_safety_invariants",
+                        code="invalid_mcp_config",
+                        severity="P0",
+                        path=rel,
+                        detail=f"Strict JSON parse failure on {rel}: {exc}",
+                    )
+                )
+        elif rel.startswith("docker/compose") and rel.endswith((".yml", ".yaml")):
+            try:
+                for doc in yaml.safe_load_all(fp.read_text(encoding="utf-8")):
+                    _walk_structured_live_flags(doc, rel, findings)
+            except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+                findings.append(
+                    Finding(
+                        check="review_and_safety_invariants",
+                        code="invalid_runtime_config",
+                        severity="P0",
+                        path=rel,
+                        detail=f"PyYAML parse/decode failure on {rel}: {type(exc).__name__}",
+                    )
+                )
+        elif rel == "mise.toml":
+            try:
+                _walk_structured_live_flags(
+                    tomllib.loads(fp.read_text(encoding="utf-8")), rel, findings
+                )
+            except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+                findings.append(
+                    Finding(
+                        check="review_and_safety_invariants",
+                        code="invalid_runtime_config",
+                        severity="P0",
+                        path=rel,
+                        detail=f"TOML parse failure on {rel}: {type(exc).__name__}",
+                    )
+                )
+
+    ast_meta = _run_declarative_ast_grep_safety(repo_root, findings)
+    return findings, {
+        "review_file_statuses": review_statuses,
+        "risk_py_sha256_actual": risk_sha,
+        "safety_manifests_verified": manifests_verified,
+        "ast_grep_safety_scan": ast_meta,
+    }
+
+
+# ── Orchestrator & CLI ────────────────────────────────────────────────────────
+
+
+def run_convergence_gate(
+    repo_root: Path,
+    *,
+    as_of_date: date,
+    target_claude_version: str | None = None,
+    report_only: bool = False,
+) -> dict[str, Any]:
+    resolved_root = repo_root.resolve()
+    c_findings, c_meta = _check_expired_cooldown_overrides(resolved_root, as_of_date)
+    o_findings, o_meta = _check_stale_otel_scope_pins(resolved_root, target_claude_version)
+    l_findings, l_meta = _check_banned_legacy_model_ids(resolved_root)
+    s_findings, s_meta = _check_review_and_safety_invariants(resolved_root)
+
+    all_findings = [*c_findings, *o_findings, *l_findings, *s_findings]
+    p0_count = sum(1 for f in all_findings if f.severity == "P0")
+    enforced_rc = 2 if all_findings else 0
+    actual_rc = 2 if p0_count > 0 else (0 if report_only else enforced_rc)
+
+    return {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "repo_root": str(resolved_root),
+        "project_name": c_meta.get("project_name"),
+        "as_of_date": as_of_date.isoformat(),
+        "report_only": report_only,
+        "status": "clean" if not all_findings else "drift_detected",
+        "drift_detected": bool(all_findings),
+        "total_findings": len(all_findings),
+        "p0_findings": p0_count,
+        "enforced_exit_code": enforced_rc,
+        "actual_exit_code": actual_rc,
+        "configured_cli_versions": o_meta["configured_cli_versions"],
+        "checks": {
+            "expired_cooldown_overrides": {
+                "finding_count": len(c_findings),
+                "metadata": c_meta,
+                "findings": [f.to_dict() for f in c_findings],
+            },
+            "stale_otel_scope_pins": {
+                "finding_count": len(o_findings),
+                "metadata": o_meta,
+                "findings": [f.to_dict() for f in o_findings],
+            },
+            "banned_legacy_model_ids": {
+                "finding_count": len(l_findings),
+                "metadata": l_meta,
+                "findings": [f.to_dict() for f in l_findings],
+            },
+            "review_and_safety_invariants": {
+                "finding_count": len(s_findings),
+                "metadata": s_meta,
+                "findings": [f.to_dict() for f in s_findings],
+            },
+        },
+    }
+
+
+def _build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Offline SOTA Upstream & Telemetry Convergence Gate (thin upstream driver).",
+        allow_abbrev=False,
+    )
+    parser.add_argument("--repo-root", type=Path, default=Path.cwd())
+    parser.add_argument("--as-of-date", type=str, default=datetime.now(UTC).date().isoformat())
+    parser.add_argument("--target-claude-version", type=str, default=None)
+    parser.add_argument("--report-only", action="store_true")
+    parser.add_argument("--json", dest="as_json", action="store_true")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = _build_arg_parser()
+    args = parser.parse_args(argv)
+    try:
+        as_of = _parse_strict_date(args.as_of_date, field_name="--as-of-date")
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.target_claude_version is not None and not _CLI_VERSION_RE.match(
+        args.target_claude_version.strip()
+    ):
+        parser.error(f"--target-claude-version invalid: {args.target_claude_version!r}")
+
+    receipt = run_convergence_gate(
+        args.repo_root,
+        as_of_date=as_of,
+        target_claude_version=(
+            args.target_claude_version.strip() if args.target_claude_version else None
+        ),
+        report_only=args.report_only,
+    )
+    if args.as_json:
+        print(json.dumps(receipt, indent=2, sort_keys=True))
+    else:
+        print(
+            f"[{receipt['status'].upper()}] total={receipt['total_findings']} "
+            f"p0={receipt['p0_findings']} enforced={receipt['enforced_exit_code']} "
+            f"actual={receipt['actual_exit_code']}"
+        )
+    return int(receipt["actual_exit_code"])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
