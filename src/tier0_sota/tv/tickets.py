@@ -15,7 +15,7 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, is_dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from importlib import metadata as importlib_metadata
 from pathlib import Path
 from typing import Any
@@ -45,6 +45,7 @@ NY_TZ = ZoneInfo("America/New_York")
 LOW_EXTREME_HOLD_REASONS = frozenset({"LOW_MOVE_NOT_EXTREME", "LOW_RVOL_NOT_EXTREME"})
 EXTENDED_HOURS_SESSIONS = frozenset({"PRE_MARKET", "AFTER_HOURS", "OVERNIGHT"})
 SESSION_EARLY_IGNITION_MIN_PRICE = Decimal("10.00")
+SESSION_EARLY_IGNITION_TRACK2_MIN_PRICE = Decimal("1.00")
 SESSION_EARLY_IGNITION_MAX_BAR_AGE_MS = 5 * 60_000
 SESSION_EARLY_IGNITION_MAX_MANIFEST_AGE_MS = 15 * 60_000
 HARD_SAFETY_HOLD_MARKERS: tuple[str, ...] = (
@@ -2564,6 +2565,39 @@ def _fresh_mover_bar_ms(raw: Any, now_ms: int, session: str, *, max_age_ms: int)
     return bar_ms
 
 
+def _exact_positive_price_decimal(raw_price: Any) -> Decimal | None:
+    """Return exact finite Decimal price >= $0.0001 without rounding upward across $10.00."""
+    if raw_price is None or isinstance(raw_price, bool):
+        return None
+    try:
+        if isinstance(raw_price, Decimal):
+            px_dec = raw_price
+        elif isinstance(raw_price, int):
+            px_dec = Decimal(raw_price)
+        elif isinstance(raw_price, str):
+            text = raw_price.strip()
+            if not text:
+                return None
+            px_dec = Decimal(text)
+        elif isinstance(raw_price, float):
+            if not math.isfinite(raw_price):
+                return None
+            px_dec = Decimal(str(raw_price))
+        else:
+            return None
+    except (InvalidOperation, ValueError):
+        return None
+    if not px_dec.is_finite() or px_dec < Decimal("0.0001"):
+        return None
+    return px_dec
+
+
+def _is_strictly_below_track1_price(entry: Mapping[str, Any]) -> bool:
+    """Return True iff entry carries an exact positive price strictly below $10.00."""
+    px_dec = _exact_positive_price_decimal(entry.get("last_price"))
+    return px_dec is not None and px_dec < SESSION_EARLY_IGNITION_MIN_PRICE
+
+
 def _is_session_early_ignition_candidate(
     e: Mapping[str, Any],
     *,
@@ -2573,19 +2607,65 @@ def _is_session_early_ignition_candidate(
     vu: str,
     b_row: Mapping[str, Any],
     adoption_by_sym: Mapping[str, Mapping[str, Any]],
+    allow_track2_smallcap_shadow: bool = False,
 ) -> tuple[bool, int, str]:
-    """Return (eligible, bar_ms, archetype) for extended-hours SESSION_EARLY_IGNITION_PRESET."""
+    """Return (eligible, bar_ms, archetype) for extended-hours SESSION_EARLY_IGNITION_PRESET.
+
+    Track-2 (< $10.00) opt-in shadow rows require an attested closed-1m ``bar_close_utc``
+    (never synthesized from snapshot timestamps) and fail closed on sealed holdout
+    (2026-10-02..2026-10-15 UTC or America/New_York) or timezone-naive timestamps.
+    """
     if active_sess not in EXTENDED_HOURS_SESSIONS:
         return False, 0, ""
     sym = str(e.get("symbol") or "").strip().upper()
-    px_f = _opt_float(e.get("last_price"), min_val=0.0001)
-    if not sym or px_f is None or Decimal(str(round(px_f, 4))) < SESSION_EARLY_IGNITION_MIN_PRICE:
+    px_dec = _exact_positive_price_decimal(e.get("last_price"))
+    if not sym or px_dec is None:
         return False, 0, ""
+    is_track2_candidate = px_dec < SESSION_EARLY_IGNITION_MIN_PRICE
+    if is_track2_candidate:
+        if (
+            allow_track2_smallcap_shadow is not True
+            or px_dec < SESSION_EARLY_IGNITION_TRACK2_MIN_PRICE
+        ):
+            return False, 0, ""
+        from tier0_sota.tv.dec16_live_capture_adapter import (
+            Track2EarlyIgnitionPolicy,
+            _is_track2_early_candidate,
+            _parse_utc_timestamp,
+            _reject_sealed_holdout_dt,
+            _reject_sealed_holdout_ns,
+        )
+
+        if not _is_track2_early_candidate(e, Track2EarlyIgnitionPolicy()):
+            return False, 0, ""
+        _reject_sealed_holdout_ns(ts_ms * 1_000_000, field_name="ts_ms")
+        raw_bar_close = e.get("bar_close_utc")
+        if raw_bar_close is not None:
+            _reject_sealed_holdout_dt(
+                _parse_utc_timestamp(raw_bar_close, field_name="bar_close_utc"),
+                field_name="bar_close_utc",
+            )
+        for entry_ts_field in (
+            "as_of_utc",
+            "latest_trade_timestamp_utc",
+            "latest_quote_timestamp_utc",
+        ):
+            raw_entry_ts = e.get(entry_ts_field)
+            if raw_entry_ts is not None:
+                _reject_sealed_holdout_dt(
+                    _parse_utc_timestamp(raw_entry_ts, field_name=entry_ts_field),
+                    field_name=entry_ts_field,
+                )
     bar_ms = _fresh_mover_bar_ms(
         e.get("bar_close_utc"), ts_ms, active_sess, max_age_ms=SESSION_EARLY_IGNITION_MAX_BAR_AGE_MS
     )
     if bar_ms is None:
         return False, 0, ""
+    if is_track2_candidate:
+        from tier0_sota.tv.dec16_live_capture_adapter import _reject_sealed_holdout_ns
+
+        _reject_sealed_holdout_ns(bar_ms * 1_000_000, field_name="bar_close_utc")
+        _reject_sealed_holdout_ns((bar_ms - 60_000) * 1_000_000, field_name="bar_open_utc")
     if _is_hard_safety_hold(b_row.get("entry_hold_reason")):
         return False, 0, ""
 
@@ -2676,12 +2756,27 @@ def build_half_auto_tickets(
     max_tickets: int = 15,
     paper_coordination: Mapping[str, Any] | None = None,
     tv_cloud_sync: Mapping[str, Any] | None = None,
+    allow_track2_smallcap_shadow: bool = False,
 ) -> dict[str, Any]:
     """Build schema-validated Half-Auto extreme-mover & session early-ignition tickets."""
     from tier0_sota.live.paper_farm import _decision_lineage
 
     vp, vu = resolve_venue_profile(venue, venue_profile=venue_profile)
-    ts_utc = now_utc or datetime.now(UTC)
+    ts_utc = now_utc if now_utc is not None else datetime.now(UTC)
+    if allow_track2_smallcap_shadow is True:
+        from tier0_sota.tv.dec16_live_capture_adapter import (
+            _parse_utc_timestamp,
+            _reject_sealed_holdout_dt,
+        )
+
+        _reject_sealed_holdout_dt(ts_utc, field_name="now_utc")
+        for manifest_ts_field in ("generated_at_utc", "as_of_utc"):
+            raw_manifest_ts = movers.get(manifest_ts_field)
+            if raw_manifest_ts is not None:
+                _reject_sealed_holdout_dt(
+                    _parse_utc_timestamp(raw_manifest_ts, field_name=manifest_ts_field),
+                    field_name=manifest_ts_field,
+                )
     now_et = ts_utc.astimezone(NY_TZ)
     active_sess, ts_ms = current_et_session(now_et), int(ts_utc.timestamp() * 1000)
     live_scan = movers.get("schema_version") == "tier0.whole-market-movers.v2"
@@ -2778,6 +2873,12 @@ def build_half_auto_tickets(
             early_pool: list[Mapping[str, Any]] = [
                 e for e in (movers.get("entries") or ()) if isinstance(e, Mapping)
             ]
+            if allow_track2_smallcap_shadow is True:
+                early_pool.extend(
+                    e
+                    for e in (movers.get("early_stage_ignition_movers") or ())
+                    if isinstance(e, Mapping) and _is_strictly_below_track1_price(e)
+                )
             for e_idx, e in enumerate(early_pool, 1):
                 if len(tickets) >= max_tickets:
                     break
@@ -2793,9 +2894,13 @@ def build_half_auto_tickets(
                     vu=vu,
                     b_row=b_row,
                     adoption_by_sym=adoption_by_sym,
+                    allow_track2_smallcap_shadow=allow_track2_smallcap_shadow,
                 )
                 if not cand_ok:
                     continue
+                is_track2_shadow = (
+                    allow_track2_smallcap_shadow is True and _is_strictly_below_track1_price(e)
+                )
                 row, ctx = _build_order_level_row(
                     {**e, **_decision_lineage(e, movers)},
                     rank=len(tickets) + 1,
@@ -2806,15 +2911,28 @@ def build_half_auto_tickets(
                     venue_profile=vp,
                     b_row=b_row,
                     live_eligible=False,
-                    action_gate_override="SESSION_EARLY_IGNITION_PRESET",
+                    action_gate_override=(
+                        "SESSION_EARLY_IGNITION_TRACK2_SHADOW"
+                        if is_track2_shadow
+                        else "SESSION_EARLY_IGNITION_PRESET"
+                    ),
                     now_utc=ts_utc,
                     adoption_by_sym=adoption_by_sym,
                     tv_technicals_by_sym=tv_technicals_by_sym,
                     coord_by_sym=coord_by_sym,
                     preset_tier="SESSION_EARLY_IGNITION_PRESET",
                     extreme_mover_eligible=False,
-                    order_preset_id_override=f"EARLY_IGNITION:{active_sess}:{cand_arch}"[:64],
+                    order_preset_id_override=(
+                        f"EARLY_IGNITION_T2:{active_sess}:{cand_arch}"[:64]
+                        if is_track2_shadow
+                        else f"EARLY_IGNITION:{active_sess}:{cand_arch}"[:64]
+                    ),
                 )
+                if is_track2_shadow:
+                    row["paper_only"] = True
+                    row["order_eligible"] = False
+                    row["semi_auto_confirmed"] = False
+                    row["track2_smallcap_shadow"] = True
                 alert_in = _build_validated_alert_preset(
                     row=row,
                     ctx=ctx,

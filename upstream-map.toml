@@ -586,6 +586,20 @@ secondary_upstreams = ["pinescript-mcp"]
 feature = "Machine-verifiable pure-upstream TradingView indicator-to-layout manifest and Pine v6 (ta/14) static auditor enforcing <150 LOC, <=16/64 plot slots, mtf_delays_ignition=false, 5 Screener Data Window plot contracts, and fail-closed risk.py immutability"
 why = "Enforces strict zero-self-invention admission verification against upstream-map.toml and MIT pinescript-mcp==0.7.7 catalogs with fail-closed paper-only and zero-CDP invariants"
 
+[files."src/tier0_sota/tv/midpoint_passive_shadow.py"]
+how = "integrate"
+upstream = "duckdb"
+secondary_upstreams = ["polars", "pydantic", "numpy"]
+feature = "Opt-in Track-2 midpoint-passive (E2_MID_15S + B0) shadow telemetry adapter and locked-down DuckDB store with strict-through vs at-or-through queue-priority fill illusion tracking, Track-1 fail-closed TRACK1_AGGRESSIVE_ONLY_PASSIVE_BLOCKED enforcement, and sealed holdout firewall (paper_only=True, order_eligible=False)"
+why = "Evaluates Track-2 passive midpoint execution strictly in shadow telemetry using pinned DuckDB, Polars, Pydantic v2, and NumPy without mutating live/paper execution defaults"
+
+[files."src/tier0_sota/tv/dec16_live_capture_adapter.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["polars", "duckdb"]
+feature = "Wave 41D disjoint Dec 16 live capture adapter: Track-2 (< $10) early-ignition slot reservation and non-executable shadow presets, normalized paper TCA causal quote provenance audit, locked-down DuckDB + atomic Polars Parquet 10-field W39D NBBO/shadow sidecar with backward-compatible 30-col LEFT JOIN, and fail-closed read-only WSL 24x5 SQLite alert-ledger durability/pre-#398 regression guard (paper_only=True, order_eligible=False)"
+why = "Closes the three Dec 16 live capture gaps using strictly pinned Pydantic v2, Polars, DuckDB, and stdlib sqlite3/decimal without colliding with open PRs or mutating immutable risk.py"
+
 [files."src/tier0_sota/conviction.py"]
 how = "integrate"
 upstream = "pydantic"

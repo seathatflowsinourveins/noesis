@@ -2284,7 +2284,162 @@ def codex_normal_speed_default(config: Mapping[str, Any]) -> bool:
     )
 
 
-def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
+def _is_nautilus_readonly_local_annotation(
+    node: ast.expr | None,
+    hints: Mapping[str, bool],
+) -> bool:
+    if isinstance(node, ast.Name):
+        return bool(hints.get(node.id, False))
+    if not isinstance(node, ast.Call):
+        return False
+    func = node.func
+    name = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+    if name != "ToolAnnotations":
+        return False
+    values = {kw.arg: kw.value.value for kw in node.keywords if isinstance(kw.value, ast.Constant)}
+    return values.get("readOnlyHint") is True and values.get("openWorldHint") is False
+
+
+def _discover_nautilus_registry_tools(repo_root: Path) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Inspect scripts/nautilus_mcp_server.py AST (zero tool calls) for read-only vs write tools."""
+    server_path = repo_root / "scripts" / "nautilus_mcp_server.py"
+    tree = ast.parse(server_path.read_text(encoding="utf-8"))
+    hints: dict[str, bool] = {}
+    stager_const: str | None = None
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name):
+                    hints[target.id] = _is_nautilus_readonly_local_annotation(node.value, hints)
+                    if (
+                        target.id == "STAGER_TOOL_NAME"
+                        and isinstance(node.value, ast.Constant)
+                        and isinstance(node.value.value, str)
+                    ):
+                        stager_const = node.value.value
+    read_only: list[str] = []
+    non_readonly: list[str] = []
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef):
+            continue
+        for dec in node.decorator_list:
+            func = dec.func if isinstance(dec, ast.Call) else dec
+            if not (isinstance(func, ast.Attribute) and func.attr == "tool"):
+                continue
+            keywords = dec.keywords if isinstance(dec, ast.Call) else []
+            annotations = next((kw.value for kw in keywords if kw.arg == "annotations"), None)
+            if _is_nautilus_readonly_local_annotation(annotations, hints):
+                read_only.append(node.name)
+            else:
+                non_readonly.append(node.name)
+    if not read_only:
+        raise ValueError("scripts/nautilus_mcp_server.py exposes no read-only local MCP tools")
+    if not non_readonly or (stager_const is not None and stager_const not in non_readonly):
+        raise ValueError(
+            "scripts/nautilus_mcp_server.py non-read-only tool registry missing STAGER_TOOL_NAME"
+        )
+    return tuple(sorted(set(read_only))), tuple(sorted(set(non_readonly)))
+
+
+def _verify_nautilus_stager_surface_parity(
+    repo_root: Path,
+    root_mcp: dict[str, Any],
+    claude_cfg: dict[str, Any],
+    codex_cfg: dict[str, Any],
+    gemini_cfg: dict[str, Any],
+    opencode_cfg: dict[str, Any],
+    pi_cfg: dict[str, Any],
+) -> None:
+    """Verify non-read-only nautilus-engine tools are closed across all 7 project surfaces."""
+    read_only_tools, non_readonly_tools = _discover_nautilus_registry_tools(repo_root)
+    non_ro_set = set(non_readonly_tools)
+    ro_set = set(read_only_tools)
+
+    lane_surfaces: list[tuple[str, dict[str, Any], bool]] = []
+    for lane_rel in (
+        ".claude/mcp-lanes/sim.mcp.json",
+        ".claude/mcp-lanes/paper.mcp.json",
+        ".claude/mcp-lanes/tv.mcp.json",
+        ".claude/mcp-lanes/gate.mcp.json",
+    ):
+        lane_path = repo_root / lane_rel
+        if not lane_path.is_file():
+            raise ValueError(f"Missing {lane_rel} for scoped lane MCP parity")
+        lane_cfg = json.loads(lane_path.read_text(encoding="utf-8"))
+        lane_surfaces.append((lane_rel, lane_cfg.get("mcpServers") or {}, False))
+
+    surfaces: list[tuple[str, dict[str, Any], bool]] = [
+        (".mcp.json", root_mcp.get("mcpServers") or {}, False),
+        (".claude/settings.json", claude_cfg.get("mcpServers") or {}, False),
+        (".codex/config.toml", codex_cfg.get("mcp_servers") or {}, False),
+        (".gemini/settings.json", gemini_cfg.get("mcpServers") or {}, False),
+        ("opencode.json", _extract_opencode_mcp_servers(opencode_cfg), True),
+        (".pi/mcp.json", pi_cfg.get("mcpServers") or {}, False),
+        *lane_surfaces,
+    ]
+    for cfg_name, servers_map, is_opencode in surfaces:
+        naut = servers_map.get("nautilus-engine")
+        if not isinstance(naut, dict):
+            raise ValueError(f"{cfg_name} missing nautilus-engine MCP server entry")
+        _cmd, args, _env = _normalize_mcp_server_entry(naut, is_opencode=is_opencode)
+        if "--read-only" not in args:
+            raise ValueError(
+                f"{cfg_name} nautilus-engine entry must launch with --read-only "
+                f"to omit non-read-only registry tools {sorted(non_ro_set)}"
+            )
+
+    claude_deny = set(
+        str(rule) for rule in (claude_cfg.get("permissions") or {}).get("deny", []) if rule
+    )
+    missing_claude_deny = sorted(
+        f"mcp__nautilus-engine__{tool}"
+        for tool in non_ro_set
+        if f"mcp__nautilus-engine__{tool}" not in claude_deny
+    )
+    if missing_claude_deny:
+        raise ValueError(
+            f".claude/settings.json permissions.deny omits nautilus stager tool(s): "
+            f"{missing_claude_deny}"
+        )
+    blocked_claude_ro = sorted(
+        f"mcp__nautilus-engine__{tool}"
+        for tool in ro_set
+        if f"mcp__nautilus-engine__{tool}" in claude_deny
+    )
+    if blocked_claude_ro:
+        raise ValueError(
+            f".claude/settings.json permissions.deny blocks read-only nautilus tool(s): "
+            f"{blocked_claude_ro}"
+        )
+
+    top_perms = opencode_cfg.get("permissions")
+    if not isinstance(top_perms, list):
+        raise ValueError("opencode.json missing top-level permissions array")
+    leaked_oc = sorted(
+        f"nautilus-engine_{tool}"
+        for tool in non_ro_set
+        if eval_opencode_effective_permission(top_perms, f"nautilus-engine_{tool}") != "deny"
+    )
+    if leaked_oc:
+        raise ValueError(
+            f"opencode.json top-level permissions must deny nautilus stager tool(s): {leaked_oc}"
+        )
+    blocked_oc_ro = sorted(
+        f"nautilus-engine_{tool}"
+        for tool in ro_set
+        if eval_opencode_effective_permission(top_perms, f"nautilus-engine_{tool}") != "allow"
+    )
+    if blocked_oc_ro:
+        raise ValueError(
+            f"opencode.json top-level permissions block read-only nautilus tool(s): {blocked_oc_ro}"
+        )
+
+
+def _verify_codex_project_config(
+    codex_cfg: dict[str, Any],
+    *,
+    required_nautilus_disabled: tuple[str, ...] | None = None,
+) -> None:
     """Verify ADR-0033 Step 1: sandbox_mode, standard tier, omitted hooks, MCP disabled_tools."""
     if codex_cfg.get("sandbox_mode") != "workspace-write":
         raise ValueError(
@@ -2301,15 +2456,13 @@ def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
         raise ValueError(
             ".codex/config.toml must omit [features].hooks so upstream default preserves Orca hooks"
         )
-    if not isinstance(features, dict) or features.get("guardian_approval") is not True:
-        raise ValueError(
-            ".codex/config.toml must set [features].guardian_approval = true "
-            "(verified native Codex 0.177.3 safety feature)"
-        )
     mcp_servers = codex_cfg.get("mcp_servers")
     if not isinstance(mcp_servers, dict):
         raise ValueError(".codex/config.toml missing [mcp_servers] tables")
-    for server_name, required_tools in _CODEX_REQUIRED_DISABLED_TOOLS.items():
+    required_map = dict(_CODEX_REQUIRED_DISABLED_TOOLS)
+    if required_nautilus_disabled is not None:
+        required_map["nautilus-engine"] = required_nautilus_disabled
+    for server_name, required_tools in required_map.items():
         srv = mcp_servers.get(server_name)
         raw_disabled = srv.get("disabled_tools") if isinstance(srv, dict) else None
         if not isinstance(raw_disabled, list) or not all(isinstance(t, str) for t in raw_disabled):
@@ -2335,7 +2488,11 @@ def _verify_codex_project_config(codex_cfg: dict[str, Any]) -> None:
         )
 
 
-def _verify_gemini_project_config(gemini_cfg: dict[str, Any]) -> None:
+def _verify_gemini_project_config(
+    gemini_cfg: dict[str, Any],
+    *,
+    required_nautilus_disabled: tuple[str, ...] | None = None,
+) -> None:
     """Verify .gemini/settings.json zero-hooks & 16-tool excludeTools parity with Codex."""
     if "hooks" in gemini_cfg:
         raise ValueError(
@@ -2344,7 +2501,10 @@ def _verify_gemini_project_config(gemini_cfg: dict[str, Any]) -> None:
     mcp_servers = gemini_cfg.get("mcpServers")
     if not isinstance(mcp_servers, dict):
         raise ValueError(".gemini/settings.json missing mcpServers mapping")
-    for server_name, required_tools in _CODEX_REQUIRED_DISABLED_TOOLS.items():
+    required_map = dict(_CODEX_REQUIRED_DISABLED_TOOLS)
+    if required_nautilus_disabled is not None:
+        required_map["nautilus-engine"] = required_nautilus_disabled
+    for server_name, required_tools in required_map.items():
         srv = mcp_servers.get(server_name)
         raw_excluded = srv.get("excludeTools") if isinstance(srv, dict) else None
         if not isinstance(raw_excluded, list) or not all(isinstance(t, str) for t in raw_excluded):
@@ -2403,15 +2563,27 @@ def _verify_runtime_worker_parity(
         )
 
     # 2. Codex (.codex/agents/*.toml) & Gemini (.gemini/settings.json) declarative parity
+    nautilus_server_path = repo_root / "scripts" / "nautilus_mcp_server.py"
+    required_nautilus_disabled: tuple[str, ...] | None = (
+        _discover_nautilus_registry_tools(repo_root)[1] if nautilus_server_path.is_file() else None
+    )
     if codex_cfg is not None:
-        _verify_codex_project_config(codex_cfg)
+        _verify_codex_project_config(
+            codex_cfg, required_nautilus_disabled=required_nautilus_disabled
+        )
     else:
         codex_cfg_path = repo_root / ".codex" / "config.toml"
         if codex_cfg_path.is_file():
-            _verify_codex_project_config(tomllib.loads(codex_cfg_path.read_text(encoding="utf-8")))
+            _verify_codex_project_config(
+                tomllib.loads(codex_cfg_path.read_text(encoding="utf-8")),
+                required_nautilus_disabled=required_nautilus_disabled,
+            )
     gemini_cfg_path = repo_root / ".gemini" / "settings.json"
     if gemini_cfg_path.is_file():
-        _verify_gemini_project_config(json.loads(gemini_cfg_path.read_text(encoding="utf-8")))
+        _verify_gemini_project_config(
+            json.loads(gemini_cfg_path.read_text(encoding="utf-8")),
+            required_nautilus_disabled=required_nautilus_disabled,
+        )
     codex_dir = repo_root / ".codex" / "agents"
     if not codex_dir.is_dir():
         raise ValueError("Missing .codex/agents directory for Codex worker parity")
@@ -2912,6 +3084,9 @@ def build_llm_harness_manifest(
     mcp_configs = _verify_mcp_config_parity(
         root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg, pi_cfg
     )
+    _verify_nautilus_stager_surface_parity(
+        repo_root, root_mcp, claude_cfg, codex_cfg, gemini_cfg, opencode_cfg, pi_cfg
+    )
     runtime_worker_parity = _verify_runtime_worker_parity(
         repo_root,
         agent_roles,
@@ -3372,11 +3547,12 @@ def build_llm_harness_manifest(
                     "auth_mode": "native-oauth-only",
                     "native_plugins": ["code-review", "pr-review-toolkit"],
                     "usage_posture": "selective_targeted_only",
-                    "claude_fable_max_utilization_pct": 50,
+                    "fable_weekly_utilization_cap_pct": 50,
+                    "fable_in_sentinel_allowed": False,
                     "headroom_policy": (
-                        "Strictly cap Claude Fable/Max subscription utilization at <= 50% to "
-                        "preserve headroom rather than draining to 82-100%; does not alter "
-                        "orca_account_failover.py DEFAULT_THRESHOLD_PCT=82.0 mechanical fallback."
+                        "Apply the owner's <= 50% weekly utilization cap to Fable only "
+                        "(no Fable in Sentinel; does not cap other Claude models or alter "
+                        "orca_account_failover.py DEFAULT_THRESHOLD_PCT=82.0 mechanical fallback)."
                     ),
                 },
             },

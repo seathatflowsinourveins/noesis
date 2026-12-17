@@ -709,7 +709,8 @@
           "run",
           "--no-sync",
           "python",
-          "scripts/nautilus_mcp_server.py"
+          "scripts/nautilus_mcp_server.py",
+          "--read-only"
         ]
       },
       "edgartools": {
@@ -986,8 +987,9 @@
           "pr-review-toolkit"
         ],
         "usage_posture": "selective_targeted_only",
-        "claude_fable_max_utilization_pct": 50,
-        "headroom_policy": "Strictly cap Claude Fable/Max subscription utilization at <= 50% to preserve headroom rather than draining to 82-100%; does not alter orca_account_failover.py DEFAULT_THRESHOLD_PCT=82.0 mechanical fallback."
+        "fable_weekly_utilization_cap_pct": 50,
+        "fable_in_sentinel_allowed": false,
+        "headroom_policy": "Apply the owner's <= 50% weekly utilization cap to Fable only (no Fable in Sentinel; does not cap other Claude models or alter orca_account_failover.py DEFAULT_THRESHOLD_PCT=82.0 mechanical fallback)."
       }
     }
   },

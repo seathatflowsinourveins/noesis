@@ -36,7 +36,8 @@
         "run",
         "--no-sync",
         "python",
-        "scripts/nautilus_mcp_server.py"
+        "scripts/nautilus_mcp_server.py",
+        "--read-only"
       ]
     },
     "edgartools": {
@@ -97,7 +98,8 @@
       "mcp__alpaca-live__close_*",
       "mcp__alpaca-live__exercise_*",
       "mcp__alpaca-live__do_not_exercise_*",
-      "mcp__alpaca-live__update_*"
+      "mcp__alpaca-live__update_*",
+      "mcp__nautilus-engine__stage_semi_auto_order_preset"
     ],
     "ask": []
   }

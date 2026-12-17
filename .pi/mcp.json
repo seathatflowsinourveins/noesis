@@ -22,7 +22,8 @@
         "run",
         "--no-sync",
         "python",
-        "scripts/nautilus_mcp_server.py"
+        "scripts/nautilus_mcp_server.py",
+        "--read-only"
       ]
     },
     "edgartools": {
