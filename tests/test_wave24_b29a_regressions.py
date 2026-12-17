@@ -183,9 +183,16 @@ def _run_edgar_unit_under_python_o(
         )
     else:
         wrapper = (
-            "import evals.edgar_catalyst_workflow as _wf\n"
+            "import copy, evals.edgar_catalyst_workflow as _wf\n"
             f"_mock = {mock_receipt!r}\n"
-            "_wf.run_edgar_catalyst_workflow = lambda *_a, **_k: _mock\n"
+            "def _mock_run(_digest, _cfg, *, use_dbos=True):\n"
+            "    if isinstance(_mock, dict):\n"
+            "        rec = copy.deepcopy(_mock)\n"
+            "        if rec.get('run_id') == '__CURRENT_RUN_ID__':\n"
+            "            rec['run_id'] = _cfg.run_id\n"
+            "        return rec\n"
+            "    return _mock\n"
+            "_wf.run_edgar_catalyst_workflow = _mock_run\n"
             f"exec({unit_code!r}, {{}})\n"
         )
     argv = [sys.executable, *(["-O"] if optimize else []), "-B", "-c", wrapper]
@@ -342,6 +349,11 @@ def test_f1_edgar_service_valid_controls_pass_under_python_o(funded_google_pool:
         / "manifests"
         / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
     )
+    fresh_idem = wf.compute_filing_idempotency_digest(
+        _digest("acc-20260924-scheduled-ref-001"),
+        provider="google",
+        model="gemini-3.5-flash-lite",
+    )
     fresh = {
         "schema_version": "tier0.edgar-catalyst-workflow.v2",
         "status": "OK",
@@ -349,6 +361,11 @@ def test_f1_edgar_service_valid_controls_pass_under_python_o(funded_google_pool:
         "advisory_only": True,
         "order_eligible": False,
         "filing_id": "acc-20260924-scheduled-ref-001",
+        "run_id": "__CURRENT_RUN_ID__",
+        "idempotency_digest_sha256": fresh_idem,
+        "dbos_workflow_id": fresh_idem,
+        "brief": _valid_brief("acc-20260924-scheduled-ref-001"),
+        "stop_flags": [],
         "pool_ledger": {"settled_usd": "0.000645"},
         "observability": {},
         "telemetry": {},
@@ -488,15 +505,27 @@ def test_f1_dagster_rejects_missing_and_non_bool_deduplicated(
             defs.pydantic_dbos_edgar_catalyst_job.execute_in_process()
         assert not receipt_path.exists(), f"Dagster wrote receipt for invalid payload: {bad!r}"
 
-    # Passing control: explicit strict bool False succeeds with status OK.
-    good = {
-        "schema_version": "tier0.edgar-catalyst-workflow.v2",
-        "status": "OK",
-        "deduplicated": False,
-        "advisory_only": True,
-        "order_eligible": False,
-    }
-    monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", lambda *_a, **_k: good)
+    # Passing control: explicit strict bool False with bound fresh receipt succeeds with status OK.
+    def _good_fresh(digest: Any, cfg: Any, *, use_dbos: bool = True) -> dict[str, Any]:
+        del use_dbos
+        idem = wf.compute_filing_idempotency_digest(
+            digest, provider=cfg.provider, model=cfg.model, allow_postwall_live=False
+        )
+        return {
+            "schema_version": "tier0.edgar-catalyst-workflow.v2",
+            "status": "OK",
+            "deduplicated": False,
+            "filing_id": digest.filing_id,
+            "run_id": cfg.run_id,
+            "idempotency_digest_sha256": idem,
+            "dbos_workflow_id": idem,
+            "advisory_only": True,
+            "order_eligible": False,
+            "brief": _valid_brief(digest.filing_id),
+            "stop_flags": [],
+        }
+
+    monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", _good_fresh)
     assert defs.pydantic_dbos_edgar_catalyst_job.execute_in_process().success is True
     assert json.loads(receipt_path.read_text(encoding="utf-8"))["status"] == "OK"
 

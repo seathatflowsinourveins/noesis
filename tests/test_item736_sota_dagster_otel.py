@@ -403,13 +403,21 @@ def test_dagster_edgar_and_promptfoo_jobs_passing_and_fail_closed(
         captured_edgar["digest"] = digest
         captured_edgar["config"] = config
         captured_edgar["use_dbos"] = use_dbos
+        expected_idem = wf_mod.compute_filing_idempotency_digest(
+            digest, provider=config.provider, model=config.model, allow_postwall_live=False
+        )
         return {
             "schema_version": "tier0.edgar-catalyst-workflow.v1",
             "status": "OK",
             "deduplicated": False,
-            "idempotency_digest_sha256": "1" * 64,
+            "filing_id": digest.filing_id,
+            "run_id": config.run_id,
+            "idempotency_digest_sha256": expected_idem,
+            "dbos_workflow_id": expected_idem,
             "advisory_only": True,
             "order_eligible": False,
+            "brief": {**_sample_brief_dict(), "accession": digest.filing_id},
+            "stop_flags": [],
             "observability": {
                 "mlflow_tracking_uri": config.mlflow_tracking_uri,
                 "otel_traces_url": config.otel_traces_url,

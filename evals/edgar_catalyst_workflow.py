@@ -205,6 +205,16 @@ def _stable_filing_id(filing_id: str) -> str:
     return stable
 
 
+def compute_v2_filing_idempotency_digest(filing_id: str) -> str:
+    """Canonical v2 idempotency digest derived solely from the normalized filing_id."""
+    return canonical_sha256(
+        {
+            "schema": "tier0.edgar-catalyst-idempotency.v2",
+            "filing_id": _stable_filing_id(filing_id),
+        }
+    )
+
+
 def compute_filing_idempotency_digest(
     digest: SecFilingDigest,
     *,
@@ -217,12 +227,7 @@ def compute_filing_idempotency_digest(
     The provider and model arguments remain for callers of the original public interface.
     """
     assert_pit_holdout_seal(digest.filing_date, allow_postwall_live=allow_postwall_live)
-    return canonical_sha256(
-        {
-            "schema": "tier0.edgar-catalyst-idempotency.v2",
-            "filing_id": _stable_filing_id(digest.filing_id),
-        }
-    )
+    return compute_v2_filing_idempotency_digest(digest.filing_id)
 
 
 def _legacy_invocation_digest(digest: SecFilingDigest, config: WorkflowRunConfig) -> str:
@@ -326,6 +331,140 @@ def validate_authenticated_brief(
                 f"(stable={expected_stable!r})"
             )
     return brief
+
+
+def _validate_fresh_brief_binding(
+    brief_raw: Any,
+    *,
+    allow_postwall_live: bool,
+    expected_filing_id: str,
+) -> tuple[str | None, str | None]:
+    """Validate a freshly produced brief against the requested filing without raising.
+
+    Returns `(stop_flag, error_message)` where both are `None` iff valid. Uses explicit
+    runtime checks (never `assert`) so behavior is identical under `python` and `python -O`.
+    """
+    try:
+        validate_authenticated_brief(
+            brief_raw,
+            allow_postwall_live=allow_postwall_live,
+            expected_filing_id=expected_filing_id,
+        )
+    except (RuntimeError, ValueError) as exc:
+        err = str(exc)
+        raw_acc = brief_raw.get("accession") if isinstance(brief_raw, Mapping) else None
+        if "accession" in err.lower() or (isinstance(raw_acc, str) and not raw_acc.strip()):
+            return "brief_filing_mismatch", err
+        return "brief_authentication_failed", err
+    return None, None
+
+
+def validate_fresh_edgar_workflow_receipt(
+    wf_receipt: Any,
+    *,
+    expected_filing_id: str,
+    expected_idempotency_digest: str | None = None,
+    expected_run_id: str | None = None,
+    allow_postwall_live: bool = False,
+) -> dict[str, Any]:
+    """Fail-closed binding verification for a fresh (`deduplicated == False`) `OK` receipt.
+
+    Enforces all four invariants via runtime `if`/`raise` checks (never `assert`):
+      a. requested filing (`filing_id` matches normalized `expected_filing_id`);
+      b. meaningful authenticated brief bound to `expected_filing_id`;
+      c. expected v2 idempotency digest (and consistent `dbos_workflow_id` if present);
+      d. current invocation (`run_id` is non-empty and matches `expected_run_id`).
+    """
+    if not isinstance(wf_receipt, Mapping):
+        raise RuntimeError("Fresh EDGAR workflow receipt must be a mapping")
+    dedup_raw = wf_receipt.get("deduplicated")
+    if (
+        wf_receipt.get("status") != "OK"
+        or type(dedup_raw) is not bool
+        or dedup_raw is not False
+        or wf_receipt.get("advisory_only") is not True
+        or wf_receipt.get("order_eligible") is not False
+        or bool(wf_receipt.get("stop_flags"))
+    ):
+        raise RuntimeError(
+            "Fresh EDGAR workflow receipt failed fail-closed contract checks: "
+            f"status={wf_receipt.get('status')!r}, "
+            f"deduplicated={dedup_raw!r}, "
+            f"advisory_only={wf_receipt.get('advisory_only')!r}, "
+            f"order_eligible={wf_receipt.get('order_eligible')!r}"
+        )
+    schema_version = wf_receipt.get("schema_version")
+    if (
+        not isinstance(schema_version, str)
+        or schema_version not in SUPPORTED_EDGAR_RECEIPT_SCHEMA_VERSIONS
+    ):
+        raise RuntimeError(
+            f"Fresh EDGAR receipt missing or unsupported schema_version: {schema_version!r}"
+        )
+    try:
+        req_stable_id = _stable_filing_id(expected_filing_id)
+    except ValueError as exc:
+        raise RuntimeError(f"Invalid expected_filing_id for fresh EDGAR receipt: {exc}") from exc
+    rec_filing_id = wf_receipt.get("filing_id")
+    if not isinstance(rec_filing_id, str) or not rec_filing_id.strip():
+        raise RuntimeError("Fresh EDGAR receipt missing valid filing_id")
+    try:
+        rec_stable_id = _stable_filing_id(rec_filing_id)
+    except ValueError as exc:
+        raise RuntimeError(f"Fresh EDGAR receipt has invalid filing_id: {exc}") from exc
+    if rec_stable_id != req_stable_id or rec_filing_id.strip() != req_stable_id:
+        raise RuntimeError(
+            f"Fresh EDGAR receipt filing_id mismatch: {rec_filing_id!r} != {req_stable_id!r}"
+        )
+    validate_authenticated_brief(
+        wf_receipt.get("brief"),
+        allow_postwall_live=allow_postwall_live,
+        expected_filing_id=req_stable_id,
+    )
+    resolved_expected_digest = (
+        expected_idempotency_digest
+        if expected_idempotency_digest is not None
+        else compute_v2_filing_idempotency_digest(req_stable_id)
+    )
+    if not isinstance(resolved_expected_digest, str) or not _SHA256_HEX_RE.fullmatch(
+        resolved_expected_digest
+    ):
+        raise RuntimeError(
+            f"Invalid expected idempotency digest for fresh EDGAR receipt: "
+            f"{resolved_expected_digest!r}"
+        )
+    rec_digest = wf_receipt.get("idempotency_digest_sha256")
+    if not isinstance(rec_digest, str) or not _SHA256_HEX_RE.fullmatch(rec_digest):
+        raise RuntimeError(
+            f"Fresh EDGAR receipt missing valid idempotency_digest_sha256: {rec_digest!r}"
+        )
+    if rec_digest != resolved_expected_digest:
+        raise RuntimeError(
+            f"Fresh EDGAR receipt idempotency_digest_sha256 mismatch: "
+            f"{rec_digest!r} != {resolved_expected_digest!r}"
+        )
+    dbos_wf_id = wf_receipt.get("dbos_workflow_id")
+    if dbos_wf_id is not None and (not isinstance(dbos_wf_id, str) or dbos_wf_id != rec_digest):
+        raise RuntimeError(
+            f"Fresh EDGAR receipt conflicting dbos_workflow_id {dbos_wf_id!r} != {rec_digest!r}"
+        )
+    rec_run_id = wf_receipt.get("run_id")
+    if not isinstance(rec_run_id, str) or not rec_run_id.strip():
+        raise RuntimeError(f"Fresh EDGAR receipt missing valid run_id: {rec_run_id!r}")
+    if expected_run_id is not None:
+        if not isinstance(expected_run_id, str) or not expected_run_id.strip():
+            raise RuntimeError(
+                f"Invalid expected_run_id for fresh EDGAR receipt: {expected_run_id!r}"
+            )
+        if rec_run_id.strip() != expected_run_id.strip():
+            raise RuntimeError(
+                f"Fresh EDGAR receipt run_id mismatch: {rec_run_id!r} != {expected_run_id!r}"
+            )
+    return {
+        "filing_id": rec_filing_id.strip(),
+        "idempotency_digest_sha256": rec_digest,
+        "run_id": rec_run_id.strip(),
+    }
 
 
 def _derive_expected_legacy_v1_digest(
@@ -580,7 +719,14 @@ def _authenticate_existing_record(
         validate_edgar_reused_receipt_freshness(
             row_updated_at, now=now, max_age_seconds=config.dedup_max_age_seconds
         )
-    elif isinstance(brief_raw, Mapping) and "accession" in brief_raw:
+    elif (
+        not (
+            json_status.startswith(STOPPED_STATUS_PREFIX)
+            and "brief_filing_mismatch" in raw_stop_flags
+        )
+        and isinstance(brief_raw, Mapping)
+        and "accession" in brief_raw
+    ):
         raw_non_ok_acc = brief_raw.get("accession")
         if not isinstance(raw_non_ok_acc, str) or not raw_non_ok_acc.strip():
             raise RuntimeError(
@@ -1891,6 +2037,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
     usage_dict = None
     facts: dict[str, Any] = {}
     brief = None
+    brief_validation_error: str | None = None
     settlement = None
     settle_now: datetime | None = None
     try:
@@ -1915,6 +2062,16 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
                 reserved_usd=reservation.amount_usd,
                 as_of=settle_now,
             )
+            brief_flag, brief_validation_error = _validate_fresh_brief_binding(
+                brief.model_dump(mode="json"),
+                allow_postwall_live=ctx.config.allow_postwall_live,
+                expected_filing_id=ctx.digest.filing_id,
+            )
+            if brief_flag is not None:
+                if brief_flag not in stop_flags:
+                    stop_flags.append(brief_flag)
+                settle_usd = reservation.amount_usd
+                settle_source = USAGE_SOURCE_WORST_CASE
         except Exception as exc:
             stop_reason, http_status = classify_paid_call_failure(exc)
             raise PaidCallStoppedError(
@@ -1932,7 +2089,7 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
         )
     if settlement.above_reserve:
         stop_flags.append("settle_above_reserve")
-    return {
+    submit_payload: dict[str, Any] = {
         "brief": brief.model_dump(mode="json"),
         "usage": usage_dict,
         **extract_provider_run_facts(result),
@@ -1941,11 +2098,20 @@ def _run_submit_step_impl(run_token: str, pf: dict[str, Any]) -> dict[str, Any]:
         "pool_ledger": {**reservation.to_dict(), **settlement.to_dict()},
         "settled_at_utc": _format_utc_timestamp(settle_now),
     }
+    if brief_validation_error is not None:
+        submit_payload["brief_validation_error"] = brief_validation_error
+    return submit_payload
 
 
 def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
     ctx = _ACTIVE_WORKFLOW_CONTEXTS[run_token]
     brief = CatalystTriageBrief.model_validate(sub["brief"])
+    brief_dict = brief.model_dump(mode="json")
+    brief_flag, brief_err = _validate_fresh_brief_binding(
+        brief_dict,
+        allow_postwall_live=ctx.config.allow_postwall_live,
+        expected_filing_id=ctx.digest.filing_id,
+    )
     resolved_cache_ttl: Literal["5m", "1h", "24h", "implicit"] = (
         ("5m" if ctx.config.cache_instructions_ttl == "none" else ctx.config.cache_instructions_ttl)
         if ctx.config.provider == "anthropic"
@@ -2026,6 +2192,27 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
     # A stop flag from the paid call outranks a telemetry failure. The status is not OK, so the
     # unit and the Dagster op both exit non-zero, and the call is recorded, never repeated.
     stop_flags = [str(flag) for flag in (sub.get("stop_flags") or [])]
+    if brief_flag is not None and brief_flag not in stop_flags:
+        stop_flags.append(brief_flag)
+    brief_validation_error = sub.get("brief_validation_error") or brief_err
+    if not stop_flags and status == "OK":
+        expected_pf_idem = ctx.preflight.get("idempotency_digest_sha256")
+        if (
+            not isinstance(ctx.idem_digest, str)
+            or not _SHA256_HEX_RE.fullmatch(ctx.idem_digest)
+            or (
+                expected_pf_idem is not None
+                and (
+                    ctx.idem_digest != str(expected_pf_idem)
+                    or ctx.idem_digest != compute_v2_filing_idempotency_digest(ctx.digest.filing_id)
+                )
+            )
+        ):
+            stop_flags.append("idempotency_digest_mismatch")
+        if ctx.config.run_id is not None and (
+            not isinstance(ctx.config.run_id, str) or not ctx.config.run_id.strip()
+        ):
+            stop_flags.append("invalid_run_id")
     if stop_flags:
         status = f"{STOPPED_STATUS_PREFIX}{stop_flags[0].upper()}"
     elif meter_receipt.get("error"):
@@ -2044,7 +2231,7 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         "dbos_workflow_id": ctx.idem_digest if ctx.use_dbos else None,
         "advisory_only": brief.advisory.advisory_only,
         "order_eligible": brief.advisory.order_eligible,
-        "brief": brief.model_dump(mode="json"),
+        "brief": brief_dict,
         "telemetry": telemetry.to_dict(),
         "observability": obs,
         **run_context,
@@ -2058,6 +2245,10 @@ def _run_emit_step_impl(run_token: str, sub: dict[str, Any]) -> dict[str, Any]:
         receipt["pool_ledger_preflight"] = ctx.preflight.get("pool_ledger_preflight")
         receipt["google_response"] = sub.get("google_response")
         receipt["projected_worst_case_usd"] = ctx.preflight.get("projected_worst_case_usd")
+    elif stop_flags:
+        receipt["stop_flags"] = stop_flags
+    if brief_validation_error is not None:
+        receipt["brief_validation_error"] = str(brief_validation_error)
     ctx.register.mark_completed(ctx.idem_digest, receipt, now=emit_now)
     if ctx.config.out_receipt_path is not None:
         _write_atomic_readonly_json(ctx.config.out_receipt_path, receipt)
@@ -2112,6 +2303,12 @@ def run_edgar_catalyst_workflow(
     digest = replace(digest, filing_id=_stable_filing_id(digest.filing_id))
     if config.run_id is None:
         config = replace(config, run_id=uuid.uuid4().hex)
+    elif not isinstance(config.run_id, str) or not config.run_id.strip():
+        raise ValueError(
+            f"WorkflowRunConfig.run_id must be a non-empty string, got {config.run_id!r}"
+        )
+    else:
+        config = replace(config, run_id=config.run_id.strip())
     now_fn = clock or _utc_now
     run_now = now_fn()
     preflight = _preflight_validate(digest, config, now=run_now)
@@ -2171,30 +2368,42 @@ def run_edgar_catalyst_workflow(
             if not use_dbos:
                 pf_res = _run_preflight_step_impl(run_token)
                 sub_res = _run_submit_step_impl(run_token, pf_res)
-                return _run_emit_step_impl(run_token, sub_res)
+                fresh_receipt: Any = _run_emit_step_impl(run_token, sub_res)
+            else:
+                # Register module-level @DBOS.step/@DBOS.workflow BEFORE DBOS.launch().
+                dbos_cls, set_wf_id, dbos_wf = _get_or_register_dbos_workflow()
 
-            # Register module-level @DBOS.step/@DBOS.workflow BEFORE DBOS.launch().
-            dbos_cls, set_wf_id, dbos_wf = _get_or_register_dbos_workflow()
-
-            dbos_sqlite = (state_root / "dbos_edgar_catalyst.sqlite").resolve()
-            dbos_cfg: Any = {
-                "name": "noesis_edgar_catalyst_workflow",
-                "system_database_url": f"sqlite:///{dbos_sqlite}",
-            }
-            with suppress(Exception):
-                dbos_cls.destroy()
-            dbos_cls(config=dbos_cfg)
-            dbos_cls.launch()
-            try:
-                # DBOS persists failures under the stable workflow id. A cap refusal
-                # must happen before dispatch so a later timer can still process it.
-                if funded and config.provider == "google":
-                    _reserve_filing(_ACTIVE_WORKFLOW_CONTEXTS[run_token])
-                with set_wf_id(idem_digest):
-                    return dbos_wf(run_token)
-            finally:
+                dbos_sqlite = (state_root / "dbos_edgar_catalyst.sqlite").resolve()
+                dbos_cfg: Any = {
+                    "name": "noesis_edgar_catalyst_workflow",
+                    "system_database_url": f"sqlite:///{dbos_sqlite}",
+                }
                 with suppress(Exception):
                     dbos_cls.destroy()
+                dbos_cls(config=dbos_cfg)
+                dbos_cls.launch()
+                try:
+                    # DBOS persists failures under the stable workflow id. A cap refusal
+                    # must happen before dispatch so a later timer can still process it.
+                    if funded and config.provider == "google":
+                        _reserve_filing(_ACTIVE_WORKFLOW_CONTEXTS[run_token])
+                    with set_wf_id(idem_digest):
+                        fresh_receipt = dbos_wf(run_token)
+                finally:
+                    with suppress(Exception):
+                        dbos_cls.destroy()
+
+            if not isinstance(fresh_receipt, Mapping):
+                raise RuntimeError("EDGAR workflow fresh execution returned non-mapping receipt")
+            if fresh_receipt.get("status") == "OK":
+                validate_fresh_edgar_workflow_receipt(
+                    fresh_receipt,
+                    expected_filing_id=digest.filing_id,
+                    expected_idempotency_digest=idem_digest,
+                    expected_run_id=config.run_id,
+                    allow_postwall_live=config.allow_postwall_live,
+                )
+            return dict(fresh_receipt)
         finally:
             _ACTIVE_WORKFLOW_CONTEXTS.pop(run_token, None)
     finally:
@@ -2233,6 +2442,7 @@ __all__ = [
     "classify_paid_call_failure",
     "compute_filing_idempotency_digest",
     "compute_google_request_bound_bytes",
+    "compute_v2_filing_idempotency_digest",
     "compute_workflow_prefix_digest",
     "extract_google_response_facts",
     "extract_provider_run_facts",
@@ -2243,4 +2453,5 @@ __all__ = [
     "run_edgar_catalyst_workflow",
     "validate_authenticated_brief",
     "validate_edgar_reused_receipt_freshness",
+    "validate_fresh_edgar_workflow_receipt",
 ]

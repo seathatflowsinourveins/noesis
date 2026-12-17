@@ -7,6 +7,7 @@ import os
 import re
 import sys
 import tomllib
+import uuid
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, date, datetime
@@ -2233,18 +2234,24 @@ def _validate_edgar_workflow_receipt_for_schedule(
     wf_receipt: Any,
     *,
     expected_filing_id: str,
+    expected_idempotency_digest: str | None = None,
+    expected_run_id: str | None = None,
     now_utc: datetime | None = None,
 ) -> tuple[bool, dict[str, Any]]:
     """Fail-closed validation of an EDGAR workflow receipt for Dagster and systemd entries.
 
-    Returns `(is_reused, validated_reused_metadata)`. Never relies on bare `assert` so all
+    Returns `(is_reused, validated_metadata)`. Never relies on bare `assert` so all
     checks remain enforced identically under both normal `python` and `python -O`.
+    For fresh successes (`deduplicated is False`), binds all four invariants via
+    `validate_fresh_edgar_workflow_receipt`: requested filing, meaningful authenticated
+    brief for that filing, expected idempotency digest, and current invocation `run_id`.
     """
     from evals.edgar_catalyst_workflow import (
         SUPPORTED_EDGAR_RECEIPT_SCHEMA_VERSIONS,
         _stable_filing_id,
         validate_authenticated_brief,
         validate_edgar_reused_receipt_freshness,
+        validate_fresh_edgar_workflow_receipt,
     )
 
     if not isinstance(wf_receipt, Mapping):
@@ -2265,7 +2272,14 @@ def _validate_edgar_workflow_receipt_for_schedule(
             f"deduplicated={dedup_raw!r}"
         )
     if dedup_raw is False:
-        return False, {}
+        fresh_meta = validate_fresh_edgar_workflow_receipt(
+            wf_receipt,
+            expected_filing_id=expected_filing_id,
+            expected_idempotency_digest=expected_idempotency_digest,
+            expected_run_id=expected_run_id,
+            allow_postwall_live=False,
+        )
+        return False, fresh_meta
 
     schema_version = wf_receipt.get("schema_version")
     if (
@@ -2291,6 +2305,19 @@ def _validate_edgar_workflow_receipt_for_schedule(
     if orig_stable_id != req_stable_id:
         raise RuntimeError(
             f"Reused EDGAR receipt filing_id mismatch: {orig_filing_id!r} != {expected_filing_id!r}"
+        )
+    reused_run_id = wf_receipt.get("run_id")
+    if (
+        reused_run_id is not None
+        and expected_run_id is not None
+        and (
+            not isinstance(reused_run_id, str)
+            or not reused_run_id.strip()
+            or reused_run_id.strip() != expected_run_id.strip()
+        )
+    ):
+        raise RuntimeError(
+            f"Reused EDGAR receipt run_id mismatch: {reused_run_id!r} != {expected_run_id!r}"
         )
     validate_authenticated_brief(
         wf_receipt.get("brief"),
@@ -2323,6 +2350,7 @@ def _finalize_systemd_edgar_receipt(
     otel_base: str,
     brief_path: Path,
     receipt_path: Path,
+    expected_idempotency_digest: str | None = None,
 ) -> dict[str, Any]:
     """Validate workflow output, write the atomic systemd manifest, and return stdout payload.
 
@@ -2333,8 +2361,11 @@ def _finalize_systemd_edgar_receipt(
     from evals.pit_seal import FIT_END_DATE
 
     try:
-        is_reused, reused_meta = _validate_edgar_workflow_receipt_for_schedule(
-            wf_receipt, expected_filing_id=expected_filing_id
+        is_reused, validated_meta = _validate_edgar_workflow_receipt_for_schedule(
+            wf_receipt,
+            expected_filing_id=expected_filing_id,
+            expected_idempotency_digest=expected_idempotency_digest,
+            expected_run_id=run_id,
         )
     except (RuntimeError, ValueError) as exc:
         sys.exit(
@@ -2359,18 +2390,18 @@ def _finalize_systemd_edgar_receipt(
                 {
                     "schema_version": "tier0.weekday-pydantic-dbos-edgar-catalyst-receipt.v1",
                     "schedule_name": "tier0-sota-pydantic-dbos-edgar.timer",
-                    "generated_at_utc": reused_meta["generated_at_utc"],
+                    "generated_at_utc": validated_meta["generated_at_utc"],
                     "status": "REUSED",
                     "paper_only": True,
                     "live_execution_enabled": False,
                     "advisory_only": True,
                     "order_eligible": False,
-                    "filing_id": reused_meta["filing_id"],
+                    "filing_id": validated_meta["filing_id"],
                     "run_id": run_id,
-                    "original_run_id": reused_meta["original_run_id"],
-                    "original_receipt_id": reused_meta["original_receipt_id"],
-                    "original_status": reused_meta["original_status"],
-                    "original_updated_at_utc": reused_meta["original_updated_at_utc"],
+                    "original_run_id": validated_meta["original_run_id"],
+                    "original_receipt_id": validated_meta["original_receipt_id"],
+                    "original_status": validated_meta["original_status"],
+                    "original_updated_at_utc": validated_meta["original_updated_at_utc"],
                     "model": model,
                     "pool_ledger_at_start": pool_ledger,
                     "deduplicated": True,
@@ -2382,22 +2413,18 @@ def _finalize_systemd_edgar_receipt(
         _write_json_atomic(receipt_path, reused_rec)
         return {
             "status": "REUSED",
-            "filing_id": reused_meta["filing_id"],
+            "filing_id": validated_meta["filing_id"],
             "run_id": run_id,
-            "original_run_id": reused_meta["original_run_id"],
-            "original_receipt_id": reused_meta["original_receipt_id"],
-            "original_updated_at_utc": reused_meta["original_updated_at_utc"],
+            "original_run_id": validated_meta["original_run_id"],
+            "original_receipt_id": validated_meta["original_receipt_id"],
+            "original_updated_at_utc": validated_meta["original_updated_at_utc"],
             "model": model,
             "deduplicated": True,
             "request_count": 0,
             "dedup_cost_usd": "0",
         }
 
-    rec_filing_id = (
-        wf_receipt["filing_id"].strip()
-        if isinstance(wf_receipt.get("filing_id"), str) and wf_receipt["filing_id"].strip()
-        else expected_filing_id
-    )
+    rec_filing_id = str(validated_meta["filing_id"])
     fresh_rec = cast(
         dict[str, Any],
         _sanitize_no_home_leaks(
@@ -2445,6 +2472,7 @@ def pydantic_dbos_edgar_catalyst_op(
     """Run off-hot-path Pydantic AI + DBOS SEC catalyst triage with atomic receipt & OTel export."""
     from evals.edgar_catalyst_workflow import (
         WorkflowRunConfig,
+        compute_filing_idempotency_digest,
         run_edgar_catalyst_workflow,
     )
     from evals.pit_seal import FIT_END_DATE
@@ -2474,7 +2502,15 @@ def pydantic_dbos_edgar_catalyst_op(
     schedule_receipt_path = manifests_dir / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
 
     digest = _load_prewall_edgar_digest(manifests_dir, config.digest_json_path)
+    run_id = uuid.uuid4().hex
+    expected_idem_digest = compute_filing_idempotency_digest(
+        digest,
+        provider=config.provider,
+        model=resolved_model,
+        allow_postwall_live=False,
+    )
     wf_cfg = WorkflowRunConfig(
+        run_id=run_id,
         daily_budget_usd=daily_budget,
         provider=config.provider,
         model=resolved_model,
@@ -2490,22 +2526,27 @@ def pydantic_dbos_edgar_catalyst_op(
         genai_meter_receipt_dir=manifests_dir,
     )
     wf_receipt = run_edgar_catalyst_workflow(digest, wf_cfg, use_dbos=True)
-    is_reused, reused_meta = _validate_edgar_workflow_receipt_for_schedule(
-        wf_receipt, expected_filing_id=digest.filing_id
+    is_reused, validated_meta = _validate_edgar_workflow_receipt_for_schedule(
+        wf_receipt,
+        expected_filing_id=digest.filing_id,
+        expected_idempotency_digest=expected_idem_digest,
+        expected_run_id=run_id,
     )
     if is_reused:
         # Never stamp an old trace, response or settlement as a new completion.
         reused: dict[str, object] = {
             "schema_version": "tier0.weekday-pydantic-dbos-edgar-catalyst-receipt.v1",
             "schedule_name": "weekday_pydantic_dbos_edgar_catalyst_schedule",
-            "generated_at_utc": reused_meta["generated_at_utc"],
+            "generated_at_utc": validated_meta["generated_at_utc"],
             "status": "REUSED",
             "advisory_only": True,
             "order_eligible": False,
-            "filing_id": reused_meta["filing_id"],
-            "original_receipt_id": reused_meta["original_receipt_id"],
-            "original_status": reused_meta["original_status"],
-            "original_updated_at_utc": reused_meta["original_updated_at_utc"],
+            "filing_id": validated_meta["filing_id"],
+            "run_id": run_id,
+            "original_run_id": validated_meta["original_run_id"],
+            "original_receipt_id": validated_meta["original_receipt_id"],
+            "original_status": validated_meta["original_status"],
+            "original_updated_at_utc": validated_meta["original_updated_at_utc"],
             "deduplicated": True,
             "request_count": 0,
             "dedup_cost_usd": "0",
@@ -2526,6 +2567,8 @@ def pydantic_dbos_edgar_catalyst_op(
                 "advisory_only": True,
                 "order_eligible": False,
                 "fit_cutoff_iso": FIT_END_DATE.isoformat(),
+                "filing_id": str(validated_meta["filing_id"]),
+                "run_id": run_id,
                 "daily_budget_usd": str(daily_budget),
                 "pool_floor_usd": str(_BANKED_API_POOL_FLOOR_USD),
                 "pool_balance": pool_balance.to_dict(),
