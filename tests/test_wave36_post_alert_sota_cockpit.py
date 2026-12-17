@@ -270,21 +270,83 @@ def test_full_cockpit_snapshot_tracks_safety_optuna_and_tv_blueprint(tmp_path: P
     assert "STOP_LIMIT" in tier_by_sym["MB"]["order_mode"]
     assert "STOP_MARKET" in tier_by_sym["MU"]["order_mode"]
 
-    # View 4: Pure-upstream TV catalog & gated ta/14 upgrade diff
+    # View 1 display helper: keeps numeric 'ofi' when present, omits 'ofi' when 100% null
+    disp_with_ofi, widths_with_ofi, wrapped_with_ofi = cockpit.format_ranker_display_df(
+        snap.ranker_df
+    )
+    assert "ofi" in disp_with_ofi.columns
+    assert "ofi" in widths_with_ofi
+    assert set(disp_with_ofi.columns) == set(widths_with_ofi.keys())
+    assert {"chase", "mtf_post", "session"} <= set(wrapped_with_ofi)
+
+    null_ofi_ranker = cockpit.build_early_mover_ranker_df(
+        {
+            "early_stage_ignition_movers": [
+                {
+                    "symbol": "NVDA",
+                    "side": "LONG",
+                    "session": "RTH",
+                    "last_price": 142.50,
+                    "daily_change_pct": 3.1,
+                    "rvol_normalized": 2.9,
+                    "spread_bps": 3.0,
+                    "dollar_vol": 900_000_000.0,
+                }
+            ]
+        }
+    )
+    disp_no_ofi, widths_no_ofi, _ = cockpit.format_ranker_display_df(null_ofi_ranker)
+    assert "ofi" not in disp_no_ofi.columns
+    assert "ofi" not in widths_no_ofi
+    assert set(disp_no_ofi.columns) == set(widths_no_ofi.keys())
+
+    # Audit DB discovery prefers manifests/tv_sota_pack/tv_half_auto_audit.duckdb cleanly
+    pack_root = tmp_path / "pack_audit_root"
+    pack_db = pack_root / "manifests" / "tv_sota_pack" / "tv_half_auto_audit.duckdb"
+    pack_db.parent.mkdir(parents=True, exist_ok=True)
+    with duckdb.connect(str(pack_db)) as conn:
+        conn.execute("CREATE TABLE tv_staged_presets (symbol VARCHAR, semi_auto_confirmed BOOLEAN)")
+        conn.executemany(
+            "INSERT INTO tv_staged_presets VALUES (?, ?)",
+            [(f"SYM{i}", False) for i in range(15)],
+        )
+    snap_pack = cockpit.build_cockpit_snapshot(
+        data_root=pack_root, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert snap_pack.safety.tv_audit_db_present is True
+    assert snap_pack.safety.staged_presets_total == 15
+    assert snap_pack.safety.staged_semi_auto_confirmed_true == 0
+    assert "missing:tv_half_auto_audit.duckdb" not in snap_pack.safety.degraded_notices
+
+    # View 4: Pure-upstream TV catalog & admitted #462 ta/14 parity
     catalog_comps = set(snap.tv_upstream_catalog_df["component"].to_list())
     assert {
-        "TradingView/ta/10",
+        "TradingView/ta/14",
+        "TradingView/RelativeValue/3",
         "TradingView/TechnicalRating/3",
+        "PineCoders/Time/5",
         "STD;VWAP",
-        "STD;Relative%1Volume%1at%1Time",
-        "STD;Technical%1Ratings",
+        "STD;Volume",
+        "STD;Volume%1Delta",
     } <= catalog_comps
-    ta10_row = next(
-        r for r in snap.tv_upstream_catalog_df.to_dicts() if r["component"] == "TradingView/ta/10"
+    ta14_row = next(
+        r for r in snap.tv_upstream_catalog_df.to_dicts() if r["component"] == "TradingView/ta/14"
     )
-    assert ta10_row["status"] == "ADMITTED_IN_UPSTREAM_MAP"
-    diff_libs = set(snap.ta14_upgrade_diff_df["library"].to_list())
-    assert {"TradingView/ta", "TradingView/RelativeValue"} <= diff_libs
+    assert ta14_row["status"] == "ADMITTED_IN_UPSTREAM_MAP"
+    diff_by_lib = {r["library"]: r for r in snap.ta14_upgrade_diff_df.to_dicts()}
+    assert {"TradingView/ta", "TradingView/RelativeValue", "PineCoders/Time"} <= set(diff_by_lib)
+    assert diff_by_lib["TradingView/ta"]["migration_gate"] == "ADMITTED_ACTIVE_ON_MAIN"
+    assert diff_by_lib["TradingView/RelativeValue"]["migration_gate"] == "ADMITTED_ACTIVE_ON_MAIN"
+    assert diff_by_lib["PineCoders/Time"]["migration_gate"] == "ADMITTED_ACTIVE_ON_MAIN"
+    assert snap.pine_companion.loc == 141
+    assert snap.pine_companion.plot_slots == 13
+    assert snap.pine_companion.admitted_ta_pin == "TradingView/ta/14"
+    assert snap.pine_companion.show_card_default_false is True
+    assert snap.pine_companion.plot_vwap_default_false is True
+    assert snap.pine_companion.clean_status_line is True
+    assert snap.pine_companion.min_price_pane_height_pct == 65
+    assert snap.pine_companion.max_lower_subpanes == 1
+    assert snap.pine_companion.passes_v2_contract is True
 
 
 def test_empty_missing_and_corrupt_manifests_fail_closed_gracefully(tmp_path: Path) -> None:
@@ -541,10 +603,21 @@ def test_zero_asserts_ast_hygiene_and_marimo_notebook_contract() -> None:
     app_src = MARIMO_APP.read_text(encoding="utf-8")
     assert '__generated_with = "0.26.1"' in app_src
     assert "app = marimo.App(" in app_src
+    assert 'width="full"' in app_src
     assert 'if __name__ == "__main__":' in app_src
     assert "app.run()" in app_src
     assert "UNVERIFIED (NO DATA)" in app_src
-    assert 'pl.col("ofi_pressure").round(2).alias("ofi")' in app_src
+    assert "format_ranker_display_df(" in app_src
+    assert app_src.count("wrapped_columns=") >= 9
+    assert app_src.count("column_widths=") >= 9
+    for stale in (
+        "111 LOC",
+        "111 / 136",
+        "GATED_PENDING_UPSTREAM_MAP_BUMP",
+        "4/4 upstream",
+        "W39A 4/4 TV",
+    ):
+        assert stale not in app_src, f"Stale pre-#462 copy {stale!r} still in {MARIMO_APP}"
     assert '"Midpoint & Upstream": view5_body' in app_src
     assert "TRACK1_PASSIVE_ENTRY_FORBIDDEN" in app_src
 
@@ -811,14 +884,20 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
 
     board = {r["surface"]: r for r in snap.upstream_retirement_scoreboard_df.to_dicts()}
     assert board["Pine v6 Companion LOC"]["legacy_main"] == "2,771 LOC (4 files)"
-    assert "111 LOC V1" in board["Pine v6 Companion LOC"]["direct_upstream_target"]
-    assert "136 LOC V2" in board["Pine v6 Companion LOC"]["direct_upstream_target"]
-    assert board["Pine v6 Companion LOC"]["reduction_delta"] == "-96.0% / -95.1%"
+    assert "141 LOC" in board["Pine v6 Companion LOC"]["direct_upstream_target"]
+    assert "TradingView/ta/14" in board["Pine v6 Companion LOC"]["direct_upstream_target"]
+    assert "-94.9%" in board["Pine v6 Companion LOC"]["reduction_delta"]
     assert board["Runtime Plot Slots"]["reduction_delta"] == "-129 (-90.85%)"
     assert board["Custom Indicator Blocks"]["legacy_main"] == "22 custom blocks"
     assert "0 custom indicators" in board["Custom Indicator Blocks"]["direct_upstream_target"]
     assert "0 active hooks" in board["CDP :9223 Browser Hooks"]["direct_upstream_target"]
-    assert "Paper Trading ($100k)" in board["Live TV Layout 3 (W39A)"]["direct_upstream_target"]
+    assert (
+        "2-Pane (>=65% Candles, <=1 VolDelta)"
+        in (board["Live TV Layout 3 (#462)"]["direct_upstream_target"])
+    )
+    assert "Paper ($100k)" in board["Live TV Layout 3 (#462)"]["direct_upstream_target"]
+    assert "i_show_card=false" in board["Live TV Layout 3 (#462)"]["reduction_delta"]
+    assert "clean_status=True" in board["Live TV Layout 3 (#462)"]["reduction_delta"]
 
 
 def test_tab5_midpoint_shadow_json_duckdb_and_corrupt_fail_closed(tmp_path: Path) -> None:

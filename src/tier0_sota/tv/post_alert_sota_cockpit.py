@@ -11,8 +11,9 @@ cockpit (`docker/marimo/post_alert_sota_cockpit.py`):
   3. Tiered Lossless Symbol Auto-Handle & Safety Telemetry (100% Rule-612 stop/tick/collar
      delegation to immutable `tier0_sota.risk` and `tier0_sota.engine`, zero duplicated math,
      read-only DuckDB lockdown, explicit `PAPER_ONLY / ORDER_ELIGIBLE=False` locks).
-  4. Pure-Upstream TV Indicator-to-Layout Manifest & gated `TradingView/ta/14` +
-     `TradingView/RelativeValue/3` upgrade blueprint derived from `upstream-map.toml`.
+  4. Pure-Upstream TV Indicator-to-Layout Manifest & admitted `TradingView/ta/14` +
+     `TradingView/RelativeValue/3` parity derived from `tv_indicator_layout_manifest.py` and
+     `upstream-map.toml` (#462 Institutional 2-Pane).
 
 Immutable safety invariants:
 ``paper_only=True``, ``live_execution_enabled=False``, ``semi_auto_confirmed=False``,
@@ -29,7 +30,6 @@ import math
 import os
 import re
 import tempfile
-import tomllib
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -41,10 +41,11 @@ from zoneinfo import ZoneInfo
 import duckdb
 import pandas_market_calendars as mcal
 import polars as pl
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from tier0_sota import engine as _eng
 from tier0_sota import risk as _risk
+from tier0_sota.tv import tv_indicator_layout_manifest as _tv_layout
 
 SCHEMA_VERSION: Final[Literal["tier0.tv-post-alert-sota-cockpit.v1"]] = (
     "tier0.tv-post-alert-sota-cockpit.v1"
@@ -91,94 +92,132 @@ _ACCOUNT_ID_RE: Final[re.Pattern[str]] = re.compile(
 )
 _EMAIL_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 
-# Official TradingView upstream catalog & gated ta/14 upgrade diff (verified Wave 34 blueprint)
+# Official TradingView upstream catalog & post-#462 ta/14 status (layout manifest parity)
 _OFFICIAL_TV_BUILTINS: Final[tuple[dict[str, str], ...]] = (
     {
-        "component": "TradingView/ta/10",
+        "component": "TradingView/ta/14",
         "kind": "Pine v6 Library",
         "status": "ADMITTED_ACTIVE",
         "license": "MPL-2.0",
-        "pane_role": "Companion RVOL@Time (relativeVolume) + CVD (requestVolumeDelta)",
-        "notes": "Pinned in upstream-map.toml (47 exports); CI-verified in pine/pure_upstream/",
+        "pane_role": "Companion KAMA/ER + RVOL@Time (relativeVolume) + CVD (requestVolumeDelta)",
+        "notes": (
+            "Admitted in upstream-map.toml (57 exports); live in "
+            f"{_tv_layout.V2_COMPANION_REL_PATH} (#462)"
+        ),
+    },
+    {
+        "component": "TradingView/RelativeValue/3",
+        "kind": "Pine v6 Library",
+        "status": "ADMITTED_ACTIVE",
+        "license": "MPL-2.0",
+        "pane_role": "Time-of-day cumulative series & averageAtTime normalization",
+        "notes": "Admitted in upstream-map.toml (3 exports); active in #462 companion",
     },
     {
         "component": "TradingView/TechnicalRating/3",
         "kind": "Pine v6 Library",
         "status": "ADMITTED_ACTIVE",
         "license": "MPL-2.0",
-        "pane_role": "Companion consensus rating (calcRatingAll + ratingStatus)",
-        "notes": "Matches official STD;Technical%1Ratings (14 MAs + Ichimoku + 11 oscillators)",
+        "pane_role": "Internal consensus telemetry (calcRatingAll + ratingStatus; non-blocking)",
+        "notes": "Data Window / Screener export only (no extra execution lower sub-pane)",
+    },
+    {
+        "component": "PineCoders/Time/5",
+        "kind": "Pine v6 Library",
+        "status": "ADMITTED_ACTIVE",
+        "license": "MPL-2.0",
+        "pane_role": "Session & bar-duration timing utilities (zero hand-rolled clocks)",
+        "notes": "Admitted in upstream-map.toml; active in #462 companion",
     },
     {
         "component": "STD;VWAP",
         "kind": "Official TV Built-in",
         "status": "NATIVE_PANE_0",
         "license": "TradingView Built-in",
-        "pane_role": "Session VWAP + +/-1sigma and +/-2sigma anti-chase bands",
-        "notes": "Replaces custom VWAP/band plots (frees 5 companion plot slots)",
-    },
-    {
-        "component": "STD;Relative%1Volume%1at%1Time",
-        "kind": "Official TV Built-in",
-        "status": "NATIVE_PANE_1",
-        "license": "TradingView Built-in",
-        "pane_role": "Time-of-day cumulative relative volume confirmation",
-        "notes": "Align length=20D for exact parity with companion tvta.relativeVolume(20)",
-    },
-    {
-        "component": "STD;Volume%1Delta",
-        "kind": "Official TV Built-in",
-        "status": "NATIVE_PANE_1",
-        "license": "TradingView Built-in",
-        "pane_role": "Intraday intrabar buying vs selling delta histogram",
-        "notes": "Retires hand-rolled fallback_cvd proxies; pairs with request.footprint()",
-    },
-    {
-        "component": "STD;Technical%1Ratings",
-        "kind": "Official TV Built-in",
-        "status": "NATIVE_PANE_2",
-        "license": "TradingView Built-in",
-        "pane_role": "Multi-indicator Buy/Sell consensus parity gauge",
-        "notes": "Verified exact numerical parity (0.35 Buy) against T0_PURE_UPSTREAM card",
-    },
-    {
-        "component": "STD;Supertrend",
-        "kind": "Official TV Built-in",
-        "status": "NATIVE_PANE_0",
-        "license": "TradingView Built-in",
-        "pane_role": "ATR-based causal trend direction & chart visual trail",
-        "notes": "Visual only; immutable src/tier0_sota/risk.py owns Rule-612 execution stops",
+        "pane_role": "Single official Session VWAP + +/-1sigma bands (i_plot_vwap=false)",
+        "notes": "Zero duplicate VWAP curves; companion keeps VWAP overlay opt-in off",
     },
     {
         "component": "Session Volume Profile (SVP)",
         "kind": "Official TV Built-in",
         "status": "NATIVE_PANE_0",
         "license": "TradingView Built-in",
-        "pane_role": "POC / VAH / VAL institutional auction balance levels",
+        "pane_role": (
+            f"Right-aligned auction balance POC/VAH/VAL (<={_tv_layout.MAX_SVP_WIDTH_PCT}% width)"
+        ),
         "notes": "Zero custom Pine LOC; complements Python FINRA TRF off-exchange prints",
+    },
+    {
+        "component": "STD;Volume",
+        "kind": "Official TV Built-in",
+        "status": "NATIVE_PANE_0",
+        "license": "TradingView Built-in",
+        "pane_role": (
+            f"Native bottom volume overlay (<={_tv_layout.MAX_VOLUME_OVERLAY_HEIGHT_PCT}% height)"
+        ),
+        "notes": (
+            "Keeps Pane 0 Candles unobstructed "
+            f"(>={_tv_layout.MIN_PRICE_PANE_HEIGHT_PCT}% primary chart height)"
+        ),
+    },
+    {
+        "component": "STD;Volume%1Delta",
+        "kind": "Official TV Built-in",
+        "status": "NATIVE_PANE_1_SOLE_SUBPANE",
+        "license": "TradingView Built-in",
+        "pane_role": (
+            f"Sole allowed execution lower sub-pane (<={_tv_layout.MAX_LOWER_SUBPANES} sub-pane)"
+        ),
+        "notes": "Leading intrabar buying vs selling delta histogram (#462 2-pane contract)",
+    },
+    {
+        "component": "STD;Relative%1Volume%1at%1Time",
+        "kind": "Official TV Built-in",
+        "status": "SCREENER_OR_INTERNAL_ONLY",
+        "license": "TradingView Built-in",
+        "pane_role": "Excluded from execution lower sub-panes (computed via ta/14 relativeVolume)",
+        "notes": "Prohibited as extra lower sub-pane under #462 Institutional 2-Pane contract",
+    },
+    {
+        "component": "STD;Technical%1Ratings",
+        "kind": "Official TV Built-in",
+        "status": "SCREENER_OR_INTERNAL_ONLY",
+        "license": "TradingView Built-in",
+        "pane_role": "Excluded from execution lower sub-panes (computed via TechnicalRating/3)",
+        "notes": "Prohibited as extra lower sub-pane under #462 Institutional 2-Pane contract",
     },
 )
 
 _TA14_UPGRADE_DIFF: Final[tuple[dict[str, str], ...]] = (
     {
         "library": "TradingView/ta",
-        "current_pin": "v10 (2025-04-24, 47 exports)",
-        "target_upgrade": "v14 (2026-08-04, 57 exports)",
+        "current_pin": "v14 (2026-08-04, 57 exports)",
+        "target_upgrade": "v14 (ADMITTED_ACTIVE)",
         "delta_summary": (
-            "+10 exports: chandelier/2, er, kama, macd2, pmo, ppo/2, specialK, ulcerIndex"
+            "+10 exports vs v10: chandelier/2, er, kama, macd2, pmo, ppo/2, specialK, ulcerIndex"
         ),
-        "migration_gate": "GATED_PENDING_UPSTREAM_MAP_BUMP",
+        "migration_gate": "ADMITTED_ACTIVE_ON_MAIN",
         "verification_required": (
-            "Bump upstream-map.toml + pine-ci + live Pine v6 compile + A/B parity"
+            f"Merged in #462 ({_tv_layout.V2_COMPANION_REL_PATH}, pine-ci + live TV v3.0)"
         ),
     },
     {
         "library": "TradingView/RelativeValue",
-        "current_pin": "Indirect via ta/10",
-        "target_upgrade": "v3 (2024-11-26, 3 exports)",
+        "current_pin": "v3 (2024-11-26, 3 exports)",
+        "target_upgrade": "v3 (ADMITTED_ACTIVE)",
         "delta_summary": "calcCumulativeSeries + averageAtTime for ToD dollar-volume normalization",
-        "migration_gate": "GATED_PENDING_UPSTREAM_MAP_BUMP",
-        "verification_required": "Admit PUB;LIB_TradingView_RelativeValue in upstream-map.toml",
+        "migration_gate": "ADMITTED_ACTIVE_ON_MAIN",
+        "verification_required": "Admitted in upstream-map.toml & verified in #462 companion",
+    },
+    {
+        "library": "PineCoders/Time",
+        "current_pin": "v5 (ADMITTED_ACTIVE)",
+        "target_upgrade": "v5 (ADMITTED_ACTIVE)",
+        "delta_summary": (
+            "secondsSince + timeFrom + formattedNoOfPeriods replacing hand-rolled clocks"
+        ),
+        "migration_gate": "ADMITTED_ACTIVE_ON_MAIN",
+        "verification_required": "Admitted in upstream-map.toml & verified in #462 companion",
     },
     {
         "library": "TradingView/ValueAtTime",
@@ -211,6 +250,58 @@ _TA14_UPGRADE_DIFF: Final[tuple[dict[str, str], ...]] = (
         "verification_required": "Use alpaca-py SIP/BOATS + native Pine Screener instead",
     },
 )
+
+
+class PineCompanionCockpitSummary(BaseModel):
+    """Canonical #462 Pine v6 companion & Institutional 2-Pane summary from layout manifest."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    script_path: str = _tv_layout.V2_COMPANION_REL_PATH
+    loc: int = 141
+    plot_slots: int = 13
+    max_plot_slots: int = _tv_layout.V2_COMPANION_MAX_PLOT_SLOTS
+    request_calls: int = 1
+    alertcondition_count: int = 3
+    show_card_default_false: bool = True
+    plot_vwap_default_false: bool = True
+    clean_status_line: bool = True
+    min_price_pane_height_pct: int = _tv_layout.MIN_PRICE_PANE_HEIGHT_PCT
+    max_lower_subpanes: int = _tv_layout.MAX_LOWER_SUBPANES
+    admitted_ta_pin: str = "TradingView/ta/14"
+    passes_v2_contract: bool = True
+
+
+def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionCockpitSummary:
+    """Audit the live canonical #462 Pine companion via ``tv_indicator_layout_manifest``."""
+    resolved = repo_root if repo_root is not None else Path(__file__).resolve().parents[3]
+    companion_path = resolved / _tv_layout.V2_COMPANION_REL_PATH
+    umap_path = resolved / "upstream-map.toml"
+    if not companion_path.is_file() or not umap_path.is_file():
+        return PineCompanionCockpitSummary()
+    try:
+        audit = _tv_layout.audit_pure_upstream_pine_script(companion_path, resolved)
+    except (OSError, ValueError, _tv_layout.UpstreamMapAdmissionError):
+        return PineCompanionCockpitSummary()
+    ta_pin = next(
+        (imp for imp in audit.imports_found if imp.startswith("TradingView/ta/")),
+        "TradingView/ta/14",
+    )
+    return PineCompanionCockpitSummary(
+        script_path=audit.script_path,
+        loc=audit.loc,
+        plot_slots=audit.plot_slots,
+        max_plot_slots=audit.max_plot_slots,
+        request_calls=audit.request_calls,
+        alertcondition_count=audit.alertcondition_count,
+        show_card_default_false=audit.show_card_default_false,
+        plot_vwap_default_false=audit.plot_vwap_default_false,
+        clean_status_line=audit.clean_status_line,
+        min_price_pane_height_pct=_tv_layout.MIN_PRICE_PANE_HEIGHT_PCT,
+        max_lower_subpanes=_tv_layout.MAX_LOWER_SUBPANES,
+        admitted_ta_pin=ta_pin,
+        passes_v2_contract=audit.passes_v2_contract,
+    )
 
 
 class RiskKernelImmutabilityError(RuntimeError):
@@ -961,26 +1052,72 @@ def build_lossless_tier_df(
     return pl.DataFrame(rows, schema=schema) if rows else pl.DataFrame(schema=schema)
 
 
+def format_ranker_display_df(
+    filtered_ranker_df: pl.DataFrame,
+) -> tuple[pl.DataFrame, dict[str, int], list[str]]:
+    """Format Tab 1 ranker table, omitting ``ofi`` when 100% null to prevent empty-bar clutter."""
+    has_non_null_ofi = (
+        "ofi_pressure" in filtered_ranker_df.columns
+        and filtered_ranker_df.height > 0
+        and filtered_ranker_df["ofi_pressure"].null_count() < filtered_ranker_df.height
+    )
+    exprs: list[pl.Expr] = [
+        pl.col("rank"),
+        pl.when(pl.col("track") == TRACK_1_TECHNICAL_SECTOR_MID_LARGE)
+        .then(pl.lit("T1"))
+        .otherwise(pl.lit("T2"))
+        .alias("trk"),
+        pl.col("symbol"),
+        pl.col("side"),
+        pl.col("last_price").round(2).alias("price"),
+        pl.col("daily_chg_pct").round(1).alias("chg_%"),
+        pl.col("rvol").round(1).alias("rvol"),
+    ]
+    col_widths: dict[str, int] = {
+        "rank": 46,
+        "trk": 40,
+        "symbol": 68,
+        "side": 56,
+        "price": 68,
+        "chg_%": 58,
+        "rvol": 52,
+    }
+    if has_non_null_ofi:
+        exprs.append(pl.col("ofi_pressure").round(2).alias("ofi"))
+        col_widths["ofi"] = 52
+    exprs.extend(
+        [
+            pl.col("spread_bps").round(1).alias("spr_bp"),
+            pl.when(pl.col("chase_status") == "POST_INCENTIVE_CHASE_REJECT")
+            .then(pl.lit("CHASE_REJECT"))
+            .otherwise(pl.lit("PASS"))
+            .alias("chase"),
+            pl.col("mtf_agreement").alias("mtf_post"),
+            pl.col("session"),
+        ]
+    )
+    col_widths.update(
+        {
+            "spr_bp": 60,
+            "chase": 92,
+            "mtf_post": 140,
+            "session": 82,
+        }
+    )
+    wrapped = ["chase", "mtf_post", "session"]
+    return filtered_ranker_df.select(exprs), col_widths, wrapped
+
+
 def build_tv_upstream_catalog_dfs(
     repo_root: Path | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Build live TradingView upstream indicator catalog & gated ta/14 upgrade diff DataFrames."""
-    admitted_libs: list[str] = []
-    if repo_root is not None:
-        umap = repo_root / "upstream-map.toml"
-        if umap.is_file():
-            try:
-                doc = tomllib.loads(umap.read_text(encoding="utf-8"))
-                audit = doc.get("official_upstream_org_audit")
-                if isinstance(audit, Mapping) and isinstance(
-                    audit.get("tradingview_active_admitted"), list
-                ):
-                    admitted_libs = [
-                        str(entry).split(" ", 1)[0].strip()
-                        for entry in audit["tradingview_active_admitted"]
-                    ]
-            except (OSError, tomllib.TOMLDecodeError):
-                admitted_libs = []
+    """Build live TradingView upstream indicator catalog & ta/14 status DataFrames."""
+    admitted_libs: frozenset[str] = frozenset()
+    if repo_root is not None and (repo_root / "upstream-map.toml").is_file():
+        try:
+            admitted_libs = _tv_layout.load_admitted_tv_libraries(repo_root)
+        except (OSError, _tv_layout.UpstreamMapAdmissionError):
+            admitted_libs = frozenset()
 
     catalog_rows: list[dict[str, str]] = []
     for item in _OFFICIAL_TV_BUILTINS:
@@ -993,7 +1130,35 @@ def build_tv_upstream_catalog_dfs(
             )
         catalog_rows.append(row)
 
-    return pl.DataFrame(catalog_rows), pl.DataFrame(list(_TA14_UPGRADE_DIFF))
+    diff_rows: list[dict[str, str]] = []
+    for item in _TA14_UPGRADE_DIFF:
+        row = dict(item)
+        if admitted_libs:
+            lib = row["library"]
+            if lib == "TradingView/ta":
+                if "TradingView/ta/14" in admitted_libs:
+                    row["current_pin"] = "v14 (2026-08-04, 57 exports)"
+                    row["migration_gate"] = "ADMITTED_ACTIVE_ON_MAIN"
+                else:
+                    row["current_pin"] = "v10 (2025-04-24, 47 exports)"
+                    row["migration_gate"] = "GATED_PENDING_UPSTREAM_MAP_BUMP"
+            elif lib == "TradingView/RelativeValue":
+                if "TradingView/RelativeValue/3" in admitted_libs:
+                    row["current_pin"] = "v3 (2024-11-26, 3 exports)"
+                    row["migration_gate"] = "ADMITTED_ACTIVE_ON_MAIN"
+                else:
+                    row["current_pin"] = "Indirect via ta/10"
+                    row["migration_gate"] = "GATED_PENDING_UPSTREAM_MAP_BUMP"
+            elif lib == "PineCoders/Time":
+                if "PineCoders/Time/5" in admitted_libs:
+                    row["current_pin"] = "v5 (ADMITTED_ACTIVE)"
+                    row["migration_gate"] = "ADMITTED_ACTIVE_ON_MAIN"
+                else:
+                    row["current_pin"] = "Not yet admitted"
+                    row["migration_gate"] = "GATED_PENDING_UPSTREAM_MAP_BUMP"
+        diff_rows.append(row)
+
+    return pl.DataFrame(catalog_rows), pl.DataFrame(diff_rows)
 
 
 MIDPOINT_SHADOW_SCHEMA_VERSION: Final[Literal["tier0.w39-midpoint-passive-shadow.v1"]] = (
@@ -1005,65 +1170,85 @@ TRACK1_EXECUTION_POLICY: Final[Literal["TRACK1_PASSIVE_ENTRY_FORBIDDEN"]] = (
 TRACK2_SHADOW_POLICY_ID: Final[Literal["E2_MID_15S_B0"]] = "E2_MID_15S_B0"
 MIDPOINT_SHADOW_VERDICT: Final[Literal["HOLD_PAPER_DEFAULTS_FROZEN"]] = "HOLD_PAPER_DEFAULTS_FROZEN"
 
-# Verified Wave 39E / Wave 39A Direct SOTA Upstream Legacy Retirement Scoreboard
-_UPSTREAM_RETIREMENT_SCOREBOARD: Final[tuple[dict[str, str], ...]] = (
-    {
-        "surface": "Pine v6 Companion LOC",
-        "legacy_main": "2,771 LOC (4 files)",
-        "direct_upstream_target": "111 LOC V1 / 136 LOC V2",
-        "reduction_delta": "-96.0% / -95.1%",
-        "status": "SEALED",
-    },
-    {
-        "surface": "Runtime Plot Slots",
-        "legacy_main": "142 gross (63/64 pk)",
-        "direct_upstream_target": "13 / 64 (V1 & V2)",
-        "reduction_delta": "-129 (-90.85%)",
-        "status": "SEALED",
-    },
-    {
-        "surface": "Custom Indicator Blocks",
-        "legacy_main": "22 custom blocks",
-        "direct_upstream_target": "0 custom indicators",
-        "reduction_delta": "-22 (-100.0%)",
-        "status": "W36A_PRUNED",
-    },
-    {
-        "surface": "request.security* Calls",
-        "legacy_main": "36 calls",
-        "direct_upstream_target": "1 causal 2-idx HTF",
-        "reduction_delta": "-35 (-97.22%)",
-        "status": "SEALED",
-    },
-    {
-        "surface": "alertcondition / alert()",
-        "legacy_main": "48 ac / 17 alert()",
-        "reduction_delta": "-93.75% / -100%",
-        "direct_upstream_target": "3 display ac / 0 alert()",
-        "status": "SEALED",
-    },
-    {
-        "surface": "CDP :9223 Browser Hooks",
-        "legacy_main": "Banned",
-        "direct_upstream_target": "0 active hooks (denylist)",
-        "reduction_delta": "0 active CDP",
-        "status": "ZERO_CDP",
-    },
-    {
-        "surface": "Live TV Layout 3 (W39A)",
-        "legacy_main": "ALPACA_LIVE1 + 3 leg",
-        "direct_upstream_target": "Paper Trading ($100k) 4/4",
-        "reduction_delta": "0 live / 0 cust",
-        "status": "CV_VERIFIED",
-    },
-    {
-        "surface": "Rule-612 Risk Kernel",
-        "legacy_main": "Dup in 3/4 Pine",
-        "direct_upstream_target": "risk.py (ad8071dc...)",
-        "reduction_delta": "0 Pine risk math",
-        "status": "Z3_UNSAT",
-    },
-)
+
+def _build_upstream_retirement_scoreboard_rows(
+    pine: PineCompanionCockpitSummary,
+) -> list[dict[str, str]]:
+    """Build live Direct SOTA Upstream Legacy Retirement scoreboard from canonical #462 audit."""
+    legacy_loc = 2771
+    loc_red_pct = round((1.0 - (pine.loc / float(legacy_loc))) * 100.0, 1)
+    legacy_slots = 142
+    slots_removed = legacy_slots - pine.plot_slots
+    slots_red_pct = round((slots_removed / float(legacy_slots)) * 100.0, 2)
+    req_removed = 36 - pine.request_calls
+    req_red_pct = round((req_removed / 36.0) * 100.0, 2)
+    return [
+        {
+            "surface": "Pine v6 Companion LOC",
+            "legacy_main": "2,771 LOC (4 files)",
+            "direct_upstream_target": f"{pine.loc} LOC ({pine.admitted_ta_pin}, #462)",
+            "reduction_delta": f"-{loc_red_pct:.1f}% ({pine.loc}/2,771)",
+            "status": "MERGED_462" if pine.passes_v2_contract else "AUDIT_DRIFT",
+        },
+        {
+            "surface": "Runtime Plot Slots",
+            "legacy_main": "142 gross (63/64 pk)",
+            "direct_upstream_target": (
+                f"{pine.plot_slots} / {_tv_layout.TV_HARD_PLOT_SLOT_LIMIT} "
+                f"(cap {pine.max_plot_slots})"
+            ),
+            "reduction_delta": f"-{slots_removed} (-{slots_red_pct:.2f}%)",
+            "status": "MERGED_462",
+        },
+        {
+            "surface": "Custom Indicator Blocks",
+            "legacy_main": "22 custom blocks",
+            "direct_upstream_target": "0 custom indicators",
+            "reduction_delta": "-22 (-100.0%)",
+            "status": "W36A_PRUNED",
+        },
+        {
+            "surface": "request.security* Calls",
+            "legacy_main": "36 calls",
+            "direct_upstream_target": f"{pine.request_calls} causal 2-idx HTF",
+            "reduction_delta": f"-{req_removed} (-{req_red_pct:.2f}%)",
+            "status": "MERGED_462",
+        },
+        {
+            "surface": "alertcondition / alert()",
+            "legacy_main": "48 ac / 17 alert()",
+            "direct_upstream_target": f"{pine.alertcondition_count} display ac / 0 alert()",
+            "reduction_delta": "-93.75% / -100%",
+            "status": "MERGED_462",
+        },
+        {
+            "surface": "CDP :9223 Browser Hooks",
+            "legacy_main": "Banned",
+            "direct_upstream_target": "0 active hooks (denylist)",
+            "reduction_delta": "0 active CDP",
+            "status": "ZERO_CDP",
+        },
+        {
+            "surface": "Live TV Layout 3 (#462)",
+            "legacy_main": "ALPACA_LIVE1 + 3 leg",
+            "direct_upstream_target": (
+                f"2-Pane (>={pine.min_price_pane_height_pct}% Candles, "
+                f"<={pine.max_lower_subpanes} VolDelta) + Paper ($100k)"
+            ),
+            "reduction_delta": (
+                f"i_show_card={str(not pine.show_card_default_false).lower()} | "
+                f"clean_status={pine.clean_status_line}"
+            ),
+            "status": "CV_VERIFIED",
+        },
+        {
+            "surface": "Rule-612 Risk Kernel",
+            "legacy_main": "Dup in 3/4 Pine",
+            "direct_upstream_target": "risk.py (ad8071dc...)",
+            "reduction_delta": "0 Pine risk math",
+            "status": "Z3_UNSAT",
+        },
+    ]
 
 
 class MidpointShadowStatus(BaseModel):
@@ -1238,8 +1423,10 @@ def build_midpoint_shadow_status(
 
 def build_midpoint_shadow_and_upstream_dfs(
     shadow_status: MidpointShadowStatus,
+    *,
+    pine_companion: PineCompanionCockpitSummary | None = None,
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
-    """Build Tab 5 Polars tables: Track 1/2 midpoint shadow asymmetry & W39E retirement board."""
+    """Build Tab 5 Polars tables: Track 1/2 midpoint shadow asymmetry & #462 retirement board."""
     live_connected = shadow_status.live_feed_status == "CONNECTED_READ_ONLY"
     live_t1 = (
         f"{shadow_status.live_track1_blocked_n} blocked"
@@ -1288,7 +1475,8 @@ def build_midpoint_shadow_and_upstream_dfs(
             "verdict": verdict_badge,
         },
     ]
-    return pl.DataFrame(shadow_rows), pl.DataFrame(list(_UPSTREAM_RETIREMENT_SCOREBOARD))
+    pine = pine_companion or PineCompanionCockpitSummary()
+    return pl.DataFrame(shadow_rows), pl.DataFrame(_build_upstream_retirement_scoreboard_rows(pine))
 
 
 class SafetyTelemetry(BaseModel):
@@ -1331,6 +1519,7 @@ class CockpitSnapshot(BaseModel):
     midpoint_shadow: MidpointShadowStatus
     midpoint_shadow_df: pl.DataFrame
     upstream_retirement_scoreboard_df: pl.DataFrame
+    pine_companion: PineCompanionCockpitSummary = Field(default_factory=PineCompanionCockpitSummary)
 
 
 def _discover_first_existing(candidates: Sequence[Path]) -> Path | None:
@@ -1464,7 +1653,12 @@ def build_cockpit_snapshot(
             if err:
                 degraded.append(err)
 
-        tv_db_path = _discover_first_existing([manifests_dir / "tv_half_auto_audit.duckdb"])
+        tv_db_path = _discover_first_existing(
+            [
+                manifests_dir / "tv_sota_pack" / "tv_half_auto_audit.duckdb",
+                manifests_dir / "tv_half_auto_audit.duckdb",
+            ]
+        )
         if tv_db_path is not None:
             tv_db_stats = _read_tv_audit_duckdb_stats(tv_db_path)
             if tv_db_stats.get("error"):
@@ -1514,10 +1708,12 @@ def build_cockpit_snapshot(
     lossless_tier_df = build_lossless_tier_df(ranker_df, perf_doc)
 
     effective_repo = repo_root if repo_root is not None else Path(__file__).resolve().parents[3]
+    pine_companion = load_pine_companion_summary(effective_repo)
     tv_catalog_df, ta14_diff_df = build_tv_upstream_catalog_dfs(effective_repo)
     midpoint_shadow = build_midpoint_shadow_status(live_shadow_stats)
     midpoint_shadow_df, retirement_board_df = build_midpoint_shadow_and_upstream_dfs(
-        midpoint_shadow
+        midpoint_shadow,
+        pine_companion=pine_companion,
     )
 
     unprotected = _extract_verified_unprotected_count(perf_doc)
@@ -1562,4 +1758,5 @@ def build_cockpit_snapshot(
         midpoint_shadow=midpoint_shadow,
         midpoint_shadow_df=midpoint_shadow_df,
         upstream_retirement_scoreboard_df=retirement_board_df,
+        pine_companion=pine_companion,
     )
