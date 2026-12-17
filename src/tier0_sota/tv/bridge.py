@@ -385,6 +385,178 @@ class TvAlertV1(BaseModel):
         return s
 
 
+TV_DISPLAY_ALERT_SCHEMA_VERSION = "tier0.tv-display-alert.v1"
+_DisplayAlertSignal = Literal[
+    "PURE_UPSTREAM_EARLY_IGNITION_LONG",
+    "PURE_UPSTREAM_EARLY_IGNITION_SHORT",
+    "PURE_UPSTREAM_CHASE_EXHAUSTION_WARN",
+]
+_DISPLAY_SIGNAL_EXPECTED_SIDE: dict[str, str] = {
+    "PURE_UPSTREAM_EARLY_IGNITION_LONG": "BUY",
+    "PURE_UPSTREAM_EARLY_IGNITION_SHORT": "SELL",
+    "PURE_UPSTREAM_CHASE_EXHAUSTION_WARN": "NONE",
+}
+
+
+class TvDisplayAlertV1(BaseModel):
+    """Strict fail-closed read-only contract for tier0.tv-display-alert.v1 display alerts.
+
+    Matches the 3 confirmed-bar `alertcondition()` payloads emitted by
+    `pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine`. Strictly non-executing and
+    non-stageable (`paper_only=True`, `semi_auto_confirmed=False`, `order_eligible=False`).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_explicit_null_fields(cls, value: Any) -> Any:
+        if not isinstance(value, Mapping):
+            return value
+        null_keys = [str(k) for k, v in value.items() if v is None and str(k) in cls.model_fields]
+        if null_keys:
+            joined = ", ".join(sorted(null_keys))
+            raise ValueError(
+                f"Explicit null is not allowed in TvDisplayAlertV1 payload fields: {joined}"
+            )
+        return value
+
+    schema_version: Literal["tier0.tv-display-alert.v1"]
+    signal: _DisplayAlertSignal
+    symbol: str = Field(min_length=1, max_length=16)
+    bar_confirmed: Literal[True]
+    side: Literal["BUY", "SELL", "NONE"]
+    trigger_price: Decimal = Field(gt=0, lt=Decimal("1e9"))
+    qty: Literal[1]
+    paper_only: Literal[True]
+    semi_auto_confirmed: Literal[False]
+    order_eligible: Literal[False]
+    data_source: Literal["tradingview_pine_v6"]
+
+    @field_validator("qty", mode="before")
+    @classmethod
+    def _require_integer_qty(cls, value: Any) -> Any:
+        if type(value) is not int:
+            raise ValueError("qty must be the integer 1")
+        return value
+
+    @field_validator(
+        "bar_confirmed",
+        "paper_only",
+        "semi_auto_confirmed",
+        "order_eligible",
+        mode="before",
+    )
+    @classmethod
+    def _require_strict_bool(cls, value: Any) -> Any:
+        if type(value) is not bool:
+            raise ValueError("display alert safety flag must be a strict boolean")
+        return value
+
+    @field_validator("trigger_price", mode="before")
+    @classmethod
+    def _require_finite_non_bool_price(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("trigger_price must not be bool")
+        if isinstance(value, float):
+            if not math.isfinite(value):
+                raise ValueError("trigger_price must be finite")
+            return str(value)
+        if isinstance(value, Decimal) and not value.is_finite():
+            raise ValueError("trigger_price must be finite")
+        return value
+
+    @field_validator("symbol", mode="before")
+    @classmethod
+    def _clean_symbol(cls, value: Any) -> str:
+        if not isinstance(value, str):
+            raise ValueError(f"Invalid symbol type: {type(value).__name__}")
+        s = value.strip().upper()
+        if not s or not s.replace(".", "").replace("-", "").isalnum():
+            raise ValueError(f"Invalid symbol: {value!r}")
+        return s
+
+    @model_validator(mode="after")
+    def _verify_signal_side_parity(self) -> TvDisplayAlertV1:
+        expected_side = _DISPLAY_SIGNAL_EXPECTED_SIDE[self.signal]
+        if self.side != expected_side:
+            raise ValueError(
+                f"Display alert signal {self.signal!r} requires side={expected_side!r}, "
+                f"got {self.side!r}"
+            )
+        return self
+
+
+def is_tv_display_alert_payload(payload: Any) -> bool:
+    """Return True when payload declares read-only schema tier0.tv-display-alert.v1."""
+    return (
+        isinstance(payload, Mapping)
+        and payload.get("schema_version") == TV_DISPLAY_ALERT_SCHEMA_VERSION
+    )
+
+
+def validate_tv_display_alert_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a read-only tier0.tv-display-alert.v1 payload fail-closed (never stageable)."""
+    if not isinstance(payload, Mapping):
+        raise ValueError("Display alert payload must be a mapping")
+    refuse_live_endpoints(payload)
+    try:
+        m = TvDisplayAlertV1.model_validate(dict(payload))
+    except ValidationError as exc:
+        raise ValueError(f"Invalid TV display alert schema: {exc}") from exc
+
+    trig_exact = format(m.trigger_price.normalize(), "f")
+    trig_float = float(m.trigger_price)
+    if not math.isfinite(trig_float) or trig_float <= 0.0 or trig_float >= 1e9:
+        raise ValueError(
+            f"trigger_price {trig_exact!r} cannot be represented within (0, 1e9) without "
+            "float underflow or upper-bound overflow"
+        )
+    digest_src = (
+        f"{TV_DISPLAY_ALERT_SCHEMA_VERSION}:{m.signal}:{m.symbol}:{m.side}:{trig_exact}:{m.qty}"
+    )
+    display_alert_id = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16]
+    return {
+        "display_alert_id": display_alert_id,
+        "schema_version": TV_DISPLAY_ALERT_SCHEMA_VERSION,
+        "signal": m.signal,
+        "symbol": m.symbol,
+        "bar_confirmed": True,
+        "side": m.side,
+        "trigger_price": trig_float,
+        "trigger_price_decimal": trig_exact,
+        "qty": 1,
+        "paper_only": True,
+        "semi_auto_confirmed": False,
+        "order_eligible": False,
+        "live_execution_enabled": False,
+        "read_only_display": True,
+        "stageable": False,
+        "data_source": m.data_source,
+    }
+
+
+def _build_read_only_display_alert_receipt(items: Sequence[Any]) -> dict[str, Any]:
+    """Validate a non-empty batch of display alerts and build a canonical non-executing receipt."""
+    if not items:
+        raise ValueError("Display alert input list must not be empty")
+    validated_display = [
+        validate_tv_display_alert_payload(cast(Mapping[str, Any], item)) for item in items
+    ]
+    return {
+        "ok": True,
+        "mode": "read_only_display_alert",
+        "staged_count": 0,
+        "presets": [],
+        "display_alert_count": len(validated_display),
+        "display_alerts": validated_display,
+        "paper_only": True,
+        "semi_auto_confirmed": False,
+        "order_eligible": False,
+        "live_execution_enabled": False,
+    }
+
+
 def _is_forbidden_decimal(val: Decimal) -> bool:
     return (
         val.is_finite()
@@ -7095,6 +7267,14 @@ def main(argv: Sequence[str] | None = None) -> None:
     src.add_argument("--ingest-file", type=Path)
     src.add_argument("--ingest-stdin", action="store_true")
     src.add_argument(
+        "--validate-display-alert",
+        metavar="PATH_OR_DASH",
+        help=(
+            "Validate read-only tier0.tv-display-alert.v1 JSON from file or '-' (stdin) "
+            "without staging or touching DuckDB (order_eligible=False, paper_only=True)."
+        ),
+    )
+    src.add_argument(
         "--ingest-decision11",
         metavar="PATH_OR_DASH",
         help=(
@@ -7392,9 +7572,42 @@ def main(argv: Sequence[str] | None = None) -> None:
             return
         print(json.dumps(res, indent=2))
         return
-    if a.ingest_stdin:
-        raw = json.loads(sys.stdin.read())
+    if a.validate_display_alert is not None:
+        if a.live_intake:
+            raise ValueError(
+                "tier0.tv-display-alert.v1 is strictly read-only display telemetry and "
+                "cannot enter --live-intake"
+            )
+        if a.validate_display_alert == "-":
+            raw_disp = json.loads(sys.stdin.read())
+        else:
+            raw_disp = json.loads(
+                _read_regular_bytes_nofollow(Path(a.validate_display_alert)).decode("utf-8")
+            )
+        disp_items = raw_disp if isinstance(raw_disp, list) else [raw_disp]
+        print(json.dumps(_build_read_only_display_alert_receipt(disp_items), indent=2))
+        return
+    if a.ingest_stdin or a.ingest_file is not None:
+        if a.ingest_stdin:
+            raw = json.loads(sys.stdin.read())
+        else:
+            raw = json.loads(_read_regular_bytes_nofollow(a.ingest_file).decode("utf-8"))
         items = raw if isinstance(raw, list) else [raw]
+        has_display = any(is_tv_display_alert_payload(item) for item in items)
+        if has_display:
+            if a.live_intake:
+                raise ValueError(
+                    "tier0.tv-display-alert.v1 is strictly read-only display telemetry and "
+                    "cannot enter --live-intake"
+                )
+            if not all(is_tv_display_alert_payload(item) for item in items):
+                raise ValueError(
+                    "Cannot mix read-only tier0.tv-display-alert.v1 with stageable "
+                    "tier0.tv-alert.v1 payloads in one batch"
+                )
+            print(json.dumps(_build_read_only_display_alert_receipt(items), indent=2))
+            return
+        # Stage the exact already-parsed immutable batch (zero file-reopen TOCTOU).
         staged = [
             stage_tv_alert_preset(
                 cast(Mapping[str, Any], item),
@@ -7405,14 +7618,6 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
             for item in items
         ]
-    else:
-        staged = ingest_alerts_file(
-            a.ingest_file,
-            staged_path=a.staged_path,
-            watchlist_path=a.watchlist_path,
-            venue=a.venue,
-            live_intake=a.live_intake,
-        )
     print(json.dumps({"ok": True, "staged_count": len(staged), "presets": staged}, indent=2))
 
 

@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T19:17:33Z",
+        "measured_at": "2026-12-17T19:29:40Z",
         "base_pair_count": 11177,
         "base_pairs_sha256": "65bea9a7e487af0ee857957b612754927d3ccc431c064f4ffa49a05ebbc7b085",
         "unchanged_pair_count": 11177,
@@ -4909,6 +4909,42 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_grand_tv_gaps_resolution.py::test_w47b_single_ssot_in_memory_grader"
                 "_parity_and_dead_helper_retirement"
+            ),
+            (
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_fable_max_map"
+                "s_to_live_xhigh_wire_slug_across_policy_dspy_and_inspect"
+            ),
+            (
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_opencode_and_"
+                "sync_manifest_use_live_gemini_prefix_for_20128"
+            ),
+            (
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_power_router_"
+                "separates_ide_effort_aliases_from_omniroute_wire_slugs"
+            ),
+            (
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_repo_1_judge_rubrics"
+                "_defaults_to_frontier_carbon_and_rejects_auto_combo"
+            ),
+            (
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_repo_2_orca_failover"
+                "_rejects_banned_auto_and_combo_slugs"
+            ),
+            (
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_tv_1_and_tv_3_tv_con"
+                "sole_executable_ports_and_env_overrides"
+            ),
+            (
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_tv_4_display_alert_v"
+                "1_validates_all_pine_templates_and_stays_non_executing"
+            ),
+            (
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_w50_zero_runtime_asserts"
+                "_and_immutable_risk_kernel_sha256"
+            ),
+            (
+                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_zero_active_auto_or"
+                "_combo_routing_defaults_across_repo"
             ),
             (
                 "tests/test_wave39_midpoint_passive_shadow.py::test_adr0026_cold_import_stays_f"
@@ -4943,16 +4979,18 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_grand_tv_gaps_resolution.py tests/test_wave39_midpoint_passive_shadow.p"
-            "y tests/test_wave48_turning_point_meta_trend_manifest.py"
+            "tests/test_grand_tv_gaps_resolution.py tests/test_w50_p1_residuals_and_live_catalo"
+            "g.py tests/test_wave36_zero_legacy_and_eval_builder_ci.py "
+            "tests/test_wave39_midpoint_passive_shadow.py "
+            "tests/test_wave48_turning_point_meta_trend_manifest.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "7ac1c422fcc63ef23912dc9c9c34465e37e2cbde951bd013f1390fced603ddb5",
-        "delta_pairs_sha256": "6a496b18942c8977714db3aa36edaaf5427a1ea3c05d332b8b84a14d106f32e6",
+        "junit_xml_sha256": "2085c25573fe44016d1d9d03f33e58ecf0fbc762b7bf007bb96e68e746037594",
+        "delta_pairs_sha256": "ae942b5897660604696ad16d131b4ae9b6f9b1b74947b234021420d0faa93a37",
     },
-    "pair_count": 11185,
-    "pairs_sha256": "fcb57b257d4bf6a425baa9d699a7ea833aeeb83174107df5222629e38f9e156f",
-    "provenance_sha256": "46ff0001e9da72059837a0510e827e91bff8979fab06aeefdd5513b578c0f13f",
+    "pair_count": 11194,
+    "pairs_sha256": "2ac2f501ffb19944c051478df9bc43cb2e82069d169d3f2d6250e0a3b0a0d204",
+    "provenance_sha256": "bd09ed37765c8303b5f400e22229fa6371958a52d033be522114655bf04a1646",
 }
 
 

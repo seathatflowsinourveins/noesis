@@ -6499,8 +6499,9 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
     assert res_full["healthy"] is True
     assert res_full["banked_anthropic_ready"] is True
     assert res_full["banked_openai_ready"] is True
+    assert res_full["rejected_combo_ids_count"] == 1
+    assert res_full["default_coding_combo_available"] is True
     assert res_full["sota_combos_present"] == [
-        "auto/best-coding",
         "noesis/anthropic-cached-1h",
         "noesis/coding-sota",
         "noesis/cross-family-eval",
@@ -7378,6 +7379,7 @@ def test_p1_6_zero_untrusted_reset_description_and_catalog_canary_leak(
         {
             "object": "list",
             "data": [
+                {"id": "noesis/coding-sota", "owned_by": "combo"},
                 {"id": "auto/best-coding", "owned_by": "combo"},
                 {"id": f"noesis/{lower_key_canary}", "owned_by": "combo"},
                 {"id": f"auto/evil-{key_canary}", "owned_by": "combo"},
@@ -7413,9 +7415,9 @@ def test_p1_6_zero_untrusted_reset_description_and_catalog_canary_leak(
     expected_iso = failover._format_utc_ms(reset_ts_ms)
     assert parsed["agents"]["codex"]["active_resets_at_utc"] == expected_iso
     assert parsed["agents"]["codex"]["active_reset_description"] == expected_iso
-    assert parsed["omniroute"]["combos"] == ["auto/best-coding"]
-    assert parsed["omniroute"]["sota_combos_present"] == ["auto/best-coding"]
-    assert parsed["omniroute"]["rejected_combo_ids_count"] == 2
+    assert parsed["omniroute"]["combos"] == ["noesis/coding-sota"]
+    assert parsed["omniroute"]["sota_combos_present"] == ["noesis/coding-sota"]
+    assert parsed["omniroute"]["rejected_combo_ids_count"] == 3
     assert parsed["omniroute"]["provider_model_counts"].get("invalid_owner") == 1
 
     for blob in (human_out, json_out, manifest_text):

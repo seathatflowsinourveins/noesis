@@ -314,16 +314,65 @@ def evaluate_r2_sota_rubric(
     )
 
 
+DEFAULT_OMNIROUTE_JUDGE_MODEL: str = "gemini/gemini-4-carbon"
+DEFAULT_OMNIROUTE_JUDGE_MAX_TOKENS: int = 8192
+# Exact verified live `:20128` non-Fable frontier wire IDs allowed for live LLM-as-judge calls.
+APPROVED_OMNIROUTE_JUDGE_MODELS: frozenset[str] = frozenset(
+    {
+        "gemini/gemini-4-carbon",
+        "gemini/gemini-4-neon",
+        "gemini/gemini-4-hydrogen",
+        "openai/gpt-6.3-astra",
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-sonnet-5-5",
+        "anthropic/claude-haiku-5-5",
+    }
+)
+_BANNED_JUDGE_MODEL_SEGMENTS: tuple[str, ...] = ("auto/", "combo/")
+
+
+def _validate_omniroute_judge_model(model: str) -> str:
+    """Enforce exact live `:20128` non-Fable frontier allowlist fail-closed for live judge."""
+    if not isinstance(model, str):
+        raise ValueError(f"OmniRoute judge model must be a non-empty string, got {model!r}")
+    cleaned = model.strip()
+    if not cleaned:
+        raise ValueError("OmniRoute judge model must be non-empty")
+    lowered = cleaned.lower()
+    if (
+        lowered in {"auto", "combo"}
+        or lowered.startswith(_BANNED_JUDGE_MODEL_SEGMENTS)
+        or any(
+            token in lowered
+            for token in ("/auto/", "/combo/", ":auto/", ":combo/", "auto:", "combo:")
+        )
+    ):
+        raise ValueError(
+            f"Banned auto/* or combo/* model slug rejected fail-closed for live judge: {model!r}; "
+            f"use an explicit frontier model such as {DEFAULT_OMNIROUTE_JUDGE_MODEL!r}."
+        )
+    if cleaned not in APPROVED_OMNIROUTE_JUDGE_MODELS:
+        raise ValueError(
+            f"Unapproved OmniRoute `:20128` judge model rejected fail-closed: {model!r}; "
+            f"allowed={sorted(APPROVED_OMNIROUTE_JUDGE_MODELS)}."
+        )
+    return cleaned
+
+
 def probe_omniroute_llm_judge(
     rubric_summary: Mapping[str, Any],
     *,
     live_enabled: bool,
     host: str = "127.0.0.1",
     port: int = 20128,
-    model: str = "auto/best-reasoning",
+    model: str = DEFAULT_OMNIROUTE_JUDGE_MODEL,
+    max_tokens: int = DEFAULT_OMNIROUTE_JUDGE_MAX_TOKENS,
     timeout_s: float = 15.0,
 ) -> OmniRouteJudgeResponse:
     """Optionally invoke live loopback OmniRoute LLM-as-judge; fail-closed offline."""
+    validated_model = _validate_omniroute_judge_model(model)
+    if isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0:
+        raise ValueError(f"max_tokens must be a positive int, got {max_tokens!r}")
     if not live_enabled:
         return OmniRouteJudgeResponse(
             status="skipped_offline",
@@ -338,8 +387,9 @@ def probe_omniroute_llm_judge(
         headers["Authorization"] = f"Bearer {auth_header}"
 
     payload = {
-        "model": model,
+        "model": validated_model,
         "temperature": 0.0,
+        "max_tokens": max_tokens,
         "messages": [
             {
                 "role": "system",
@@ -361,7 +411,7 @@ def probe_omniroute_llm_judge(
             return OmniRouteJudgeResponse(
                 status="omniroute_unreachable",
                 llm_score=None,
-                model=model,
+                model=validated_model,
                 rationale=f"HTTP {resp.status} from OmniRoute loopback",
             )
         parsed = json.loads(raw)
@@ -370,7 +420,7 @@ def probe_omniroute_llm_judge(
             return OmniRouteJudgeResponse(
                 status="omniroute_empty_response",
                 llm_score=None,
-                model=model,
+                model=validated_model,
                 rationale="choices empty",
             )
         text = str(choices[0].get("message", {}).get("content", "")).strip()
@@ -379,14 +429,14 @@ def probe_omniroute_llm_judge(
         return OmniRouteJudgeResponse(
             status="scored_live",
             llm_score=score_val,
-            model=str(parsed.get("model", model)),
+            model=str(parsed.get("model", validated_model)),
             rationale=str(verdict.get("rationale", "")),
         )
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError) as exc:
         return OmniRouteJudgeResponse(
             status="omniroute_unreachable",
             llm_score=None,
-            model=model,
+            model=validated_model,
             rationale=f"fail-closed OmniRoute error: {exc}",
         )
     finally:

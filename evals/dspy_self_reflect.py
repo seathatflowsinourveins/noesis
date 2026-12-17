@@ -520,8 +520,12 @@ def _validate_frontier_model_and_tokens_with_receipt(
     strict_review = validate_strict_bool(tier_s_review, name="tier_s_review")
     provider = _resolve_direct_provider(model, allow_paid_api_fable=opt_in_fable)
     norm = model.strip().lower()
-    canonical_model = norm.split("/", 1)[1] if "/" in norm else norm
-    is_fable_model = canonical_model in PAID_API_OPT_IN_FABLE_MODELS
+    if _FABLE_MODEL_RE.search(norm):
+        canonical_model = normalize_paid_api_fable_model(norm)
+        is_fable_model = True
+    else:
+        canonical_model = norm.split("/", 1)[1] if "/" in norm else norm
+        is_fable_model = False
 
     if max_tokens is not None and (
         isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0

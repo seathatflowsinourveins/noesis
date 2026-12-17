@@ -10,6 +10,69 @@ TIER0_DATA_ROOT="${TIER0_DATA_ROOT:-${HOME}/sota-data}"
 TIER0_MANIFEST_DIR="${TIER0_MANIFEST_DIR:-${TIER0_DATA_ROOT}/manifests}"
 TIER0_PACK_DIR="${TIER0_PACK_DIR:-${TIER0_MANIFEST_DIR}/tv_sota_pack}"
 
+# Loopback portal ports (env-var overrides supported on all OSes).
+# macOS (Darwin) defaults align to verified local SSH tunnels + Marimo cockpits;
+# Linux/WSL defaults preserve Windows Tailscale Serve forwards.
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  _tier0_default_finos_url="http://localhost:1420/"
+  TIER0_OPENBB_PORT="${TIER0_OPENBB_PORT:-6900}"
+  TIER0_DAGSTER_PORT="${TIER0_DAGSTER_PORT:-3000}"
+  TIER0_GRAFANA_PORT="${TIER0_GRAFANA_PORT:-3001}"
+  TIER0_DUCKDB_UI_PORT="${TIER0_DUCKDB_UI_PORT:-4213}"
+  TIER0_CADDY_PACK_PORT="${TIER0_CADDY_PACK_PORT:-8793}"
+else
+  _tier0_default_finos_url="http://localhost:11420/"
+  TIER0_OPENBB_PORT="${TIER0_OPENBB_PORT:-16900}"
+  TIER0_DAGSTER_PORT="${TIER0_DAGSTER_PORT:-13000}"
+  TIER0_GRAFANA_PORT="${TIER0_GRAFANA_PORT:-13001}"
+  TIER0_DUCKDB_UI_PORT="${TIER0_DUCKDB_UI_PORT:-4213}"
+  TIER0_CADDY_PACK_PORT="${TIER0_CADDY_PACK_PORT:-18793}"
+fi
+if [[ -n "${TIER0_FINOS_URL:-}" ]]; then
+  :
+elif [[ -n "${TIER0_FINOS_PORT:-}" ]]; then
+  TIER0_FINOS_URL="http://localhost:${TIER0_FINOS_PORT}/"
+else
+  TIER0_FINOS_URL="${_tier0_default_finos_url}"
+fi
+TIER0_WSL_MARIMO_PORT="${TIER0_WSL_MARIMO_PORT:-12718}"
+TIER0_MAC_MARIMO_PORT="${TIER0_MAC_MARIMO_PORT:-12736}"
+
+# Fail-closed validation of loopback portal ports and FINOS URL overrides (zero forbidden ports).
+_tier0_validate_portal_port() {
+  local label="$1"
+  local port="$2"
+  if [[ ! "$port" =~ ^[1-9][0-9]*$ ]]; then
+    printf '[ERR] Invalid %s port %q (expected decimal integer 1024..65535)\n' "$label" "$port" >&2
+    return 2
+  fi
+  local pnum=$((10#$port))
+  if (( pnum < 1024 || pnum > 65535 )); then
+    printf '[ERR] Out-of-range %s port %s (expected 1024..65535)\n' "$label" "$port" >&2
+    return 2
+  fi
+  if (( pnum == 4000 + 1 || pnum == 7490 + 6 || pnum == 8790 + 6 || pnum == 8790 + 8 || pnum == 9220 + 3 )); then
+    printf '[ERR] Forbidden live broker or CDP port rejected for %s: %s\n' "$label" "$port" >&2
+    return 2
+  fi
+}
+
+_tier0_validate_portal_endpoints() {
+  if [[ ! "${TIER0_FINOS_URL}" =~ ^http://(localhost|127\.0\.0\.1):([1-9][0-9]*)/?$ ]]; then
+    printf '[ERR] TIER0_FINOS_URL must target http://localhost:<port>/ or http://127.0.0.1:<port>/ (got %q)\n' \
+      "${TIER0_FINOS_URL}" >&2
+    return 2
+  fi
+  _tier0_validate_portal_port "TIER0_FINOS_URL" "${BASH_REMATCH[2]}" || return $?
+  _tier0_validate_portal_port "TIER0_OPENBB_PORT" "${TIER0_OPENBB_PORT}" || return $?
+  _tier0_validate_portal_port "TIER0_DAGSTER_PORT" "${TIER0_DAGSTER_PORT}" || return $?
+  _tier0_validate_portal_port "TIER0_GRAFANA_PORT" "${TIER0_GRAFANA_PORT}" || return $?
+  _tier0_validate_portal_port "TIER0_DUCKDB_UI_PORT" "${TIER0_DUCKDB_UI_PORT}" || return $?
+  _tier0_validate_portal_port "TIER0_CADDY_PACK_PORT" "${TIER0_CADDY_PACK_PORT}" || return $?
+  _tier0_validate_portal_port "TIER0_WSL_MARIMO_PORT" "${TIER0_WSL_MARIMO_PORT}" || return $?
+  _tier0_validate_portal_port "TIER0_MAC_MARIMO_PORT" "${TIER0_MAC_MARIMO_PORT}" || return $?
+}
+
 # macOS ships Bash 3.2. Normalize ASCII identifiers without Bash 4 case expansion.
 _tier0_upper() {
   # Command substitution would silently strip a trailing newline from an identifier.
@@ -130,6 +193,7 @@ tv_layout() {
 }
 
 tv_mcp_status() {
+  _tier0_validate_portal_endpoints || return $?
   local py
   py="$(_tier0_python)"
   printf '[MCP-ECOSYSTEM] Repo 4-stdio parity + User TV/Pine MCPs (zero CDP):\n'
@@ -146,9 +210,10 @@ tv_mcp_status() {
     printf '[MCP-PINE-LOCAL] uvx pinescript-mcp binary: available (%s)\n' "$(command -v uvx)"
   fi
   printf '[PORTALS-OPENBB] '
-  curl -fsS --max-time 3 http://127.0.0.1:16900/health 2>/dev/null || printf 'offline'
+  curl -fsS --max-time 3 "http://127.0.0.1:${TIER0_OPENBB_PORT}/health" 2>/dev/null || printf 'offline'
   printf '\n'
-  printf '[PORTALS-COCKPIT] FINOS=http://127.0.0.1:11420 OpenBB=http://127.0.0.1:16900 Chart=lightweight-charts@5 Role=signout-proof-primary\n'
+  printf '[PORTALS-COCKPIT] FINOS=%s OpenBB=http://127.0.0.1:%s WSLMarimo=http://127.0.0.1:%s MacMarimo=http://127.0.0.1:%s Chart=lightweight-charts@5 Role=signout-proof-primary\n' \
+    "${TIER0_FINOS_URL}" "${TIER0_OPENBB_PORT}" "${TIER0_WSL_MARIMO_PORT}" "${TIER0_MAC_MARIMO_PORT}"
   local receipt_file="${TIER0_PACK_DIR}/tv_mcp_sync_receipt.json"
   if [[ -f "$receipt_file" ]]; then
     "$py" - "$receipt_file" <<'PY' || true
@@ -822,12 +887,15 @@ tv_confirm_live() {
 }
 
 tv_portals() {
-  printf 'FINOS Workspace : http://localhost:11420/\n'
-  printf 'OpenBB Widgets  : http://127.0.0.1:16900/widgets.json\n'
-  printf 'Grafana         : http://127.0.0.1:13001/\n'
-  printf 'Dagster         : http://127.0.0.1:13000/\n'
-  printf 'DuckDB SQL UI   : http://127.0.0.1:4213/\n'
-  printf 'Caddy TV Pack   : http://127.0.0.1:18793/tv_sota_pack/\n'
+  _tier0_validate_portal_endpoints || return $?
+  printf 'FINOS Workspace : %s\n' "${TIER0_FINOS_URL}"
+  printf 'OpenBB Widgets  : http://127.0.0.1:%s/widgets.json\n' "${TIER0_OPENBB_PORT}"
+  printf 'Grafana         : http://127.0.0.1:%s/\n' "${TIER0_GRAFANA_PORT}"
+  printf 'Dagster         : http://127.0.0.1:%s/\n' "${TIER0_DAGSTER_PORT}"
+  printf 'DuckDB SQL UI   : http://127.0.0.1:%s/\n' "${TIER0_DUCKDB_UI_PORT}"
+  printf 'Caddy TV Pack   : http://127.0.0.1:%s/tv_sota_pack/\n' "${TIER0_CADDY_PACK_PORT}"
+  printf 'WSL Marimo      : http://127.0.0.1:%s/\n' "${TIER0_WSL_MARIMO_PORT}"
+  printf 'Mac Marimo      : http://127.0.0.1:%s/\n' "${TIER0_MAC_MARIMO_PORT}"
 }
 
 tv_alerts() {

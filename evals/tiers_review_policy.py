@@ -126,12 +126,36 @@ OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER: Mapping[ProviderFamily, frozenset[str]] =
     }
 )
 
+# Live OmniRoute :20128 exposes claude-fable-5-2 up to `-xhigh` (no `-max` wire ID).
+OMNIROUTE_LIVE_FABLE_WIRE_MODELS: frozenset[str] = frozenset(
+    {
+        f"anthropic/{CANONICAL_FABLE_MODEL}",
+        f"anthropic/{CANONICAL_FABLE_MODEL}-low",
+        f"anthropic/{CANONICAL_FABLE_MODEL}-medium",
+        f"anthropic/{CANONICAL_FABLE_MODEL}-high",
+        f"anthropic/{CANONICAL_FABLE_MODEL}-xhigh",
+    }
+)
+_OMNIROUTE_FABLE_WIRE_ALIAS_MAP: Mapping[str, str] = MappingProxyType(
+    {
+        f"{CANONICAL_FABLE_MODEL}-max": f"{CANONICAL_FABLE_MODEL}-xhigh",
+    }
+)
+
 # Explicit opt-in paid-API Fable allowlist (only unlocked when allow_paid_api_fable=True).
+# `-max` effort requests map deterministically onto live `:20128` `-xhigh` wire slug while
+# preserving the 16384 output-token floor and payload `effort="max"` forwarding.
 PAID_API_OPT_IN_FABLE_HIGH_VARIANTS: frozenset[str] = frozenset(
     {
         f"{CANONICAL_FABLE_MODEL}-high",
         f"{CANONICAL_FABLE_MODEL}-xhigh",
-        f"{CANONICAL_FABLE_MODEL}-max",
+    }
+)
+_PAID_API_OPT_IN_FABLE_ACCEPTED_ALIASES: frozenset[str] = frozenset(
+    {
+        CANONICAL_FABLE_MODEL,
+        *PAID_API_OPT_IN_FABLE_HIGH_VARIANTS,
+        *_OMNIROUTE_FABLE_WIRE_ALIAS_MAP.keys(),
     }
 )
 PAID_API_OPT_IN_FABLE_MODELS: frozenset[str] = (
@@ -683,7 +707,7 @@ def resolve_provider_family(identifier: str) -> ProviderFamily:
         return _FAMILY_ALIASES[norm]
 
     all_frontier_anthropic = (
-        OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER["anthropic"] | PAID_API_OPT_IN_FABLE_MODELS
+        OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER["anthropic"] | _PAID_API_OPT_IN_FABLE_ACCEPTED_ALIASES
     )
     all_frontier_by_provider: dict[ProviderFamily, frozenset[str]] = {
         "google": OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER["google"],
@@ -830,7 +854,7 @@ def evaluate_consumer_fable_cap(
 
 
 def normalize_paid_api_fable_model(fable_model: str = CANONICAL_FABLE_MODEL) -> str:
-    """Validate and return canonical opt-in paid-API Fable slug; fail closed on non-allowlisted."""
+    """Validate and return canonical live `:20128` paid-API Fable slug; fail closed otherwise."""
     norm = _validate_raw_identifier_hygiene(fable_model, name="fable_model")
     if "/" in norm:
         parts = norm.split("/")
@@ -842,12 +866,12 @@ def normalize_paid_api_fable_model(fable_model: str = CANONICAL_FABLE_MODEL) -> 
         bare = parts[1]
     else:
         bare = norm
-    if bare not in PAID_API_OPT_IN_FABLE_MODELS:
+    if bare not in _PAID_API_OPT_IN_FABLE_ACCEPTED_ALIASES:
         raise PermissionError(
             f"Only allowlisted Anthropic Fable models {sorted(PAID_API_OPT_IN_FABLE_MODELS)} "
             f"are admitted when allow_paid_api_fable=True (got {fable_model!r}; fail-closed)"
         )
-    return bare
+    return _OMNIROUTE_FABLE_WIRE_ALIAS_MAP.get(bare, bare)
 
 
 def resolve_paid_api_fable_min_output_tokens(fable_model: str = CANONICAL_FABLE_MODEL) -> int:
@@ -1149,14 +1173,19 @@ def resolve_tier_s_review_plan(
         )
 
     # Validate output token floors up-front (fail-closed regardless of active channel/branch).
-    fable_canonical = (
+    raw_fable_canonical = (
         CANONICAL_FABLE_MODEL
         if fable_effort == "default"
         else f"{CANONICAL_FABLE_MODEL}-{fable_effort}"
     )
-    fable_min_floor = resolve_paid_api_fable_min_output_tokens(fable_canonical)
+    fable_canonical = (
+        normalize_paid_api_fable_model(raw_fable_canonical)
+        if channel == "paid_api_omniroute"
+        else raw_fable_canonical
+    )
+    fable_min_floor = resolve_paid_api_fable_min_output_tokens(raw_fable_canonical)
     validated_fable_tokens = validate_paid_api_fable_output_tokens(
-        fable_max_output_tokens, fable_model=fable_canonical
+        fable_max_output_tokens, fable_model=raw_fable_canonical
     )
     validated_carbon_tokens = validate_gemini_carbon_output_tokens(
         carbon_max_output_tokens, enforce_8192_floor=True
@@ -1367,6 +1396,7 @@ __all__ = [
     "MAX_PAID_API_FABLE_PER_CALL_BUDGET_USD_CEILING",
     "NoDisjointReviewerFamilyError",
     "OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER",
+    "OMNIROUTE_LIVE_FABLE_WIRE_MODELS",
     "OMNIROUTE_WIRE_PREFIX_BY_PROVIDER",
     "OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT",
     "OPENAI_ASTRA_MIN_MAX_OUTPUT_TOKENS",

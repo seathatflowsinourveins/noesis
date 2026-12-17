@@ -174,20 +174,12 @@ _REVIEWER_PICK_ERROR_CODES: frozenset[str] = frozenset(
 )
 CACHED_MANIFEST_SOURCE = "cached_manifest_readonly"
 _ACCOUNT_ID_PREFIX_LEN = 8
-SOTA_STOCK_COMBOS: tuple[str, ...] = (
-    "auto/best-coding",
-    "auto/pro-coding",
-    "auto/best-reasoning",
-)
-_ALLOWLISTED_STOCK_COMBOS: frozenset[str] = frozenset(
-    {
-        *SOTA_STOCK_COMBOS,
-        "auto/best-free",
-        "auto/best-fast",
-        "auto/best-vision",
-    }
-)
+# Zero banned `auto/*` or `combo/*` stock slugs in active defaults/allowlists.
+SOTA_STOCK_COMBOS: tuple[str, ...] = ()
+_ALLOWLISTED_STOCK_COMBOS: frozenset[str] = frozenset()
+_BANNED_COMBO_PREFIXES: tuple[str, ...] = ("auto/", "combo/")
 NOESIS_SOTA_COMBO_PREFIX = "noesis/"
+DEFAULT_NOESIS_CODING_COMBO = "noesis/coding-sota"
 PLAYGROUND_FREE_PROVIDERS: frozenset[str] = frozenset(
     {
         "aihorde",
@@ -472,6 +464,9 @@ def _is_safe_noesis_combo(combo_id: str) -> bool:
 
 
 def _is_allowlisted_combo_id(combo_id: str) -> bool:
+    lowered = combo_id.strip().lower()
+    if not lowered or lowered in {"auto", "combo"} or lowered.startswith(_BANNED_COMBO_PREFIXES):
+        return False
     if combo_id in _ALLOWLISTED_STOCK_COMBOS:
         return True
     return _is_safe_noesis_combo(combo_id)
@@ -3156,10 +3151,8 @@ def probe_bifrost_health(
 
     combos = sorted(combos)
     provider_model_counts = dict(sorted(raw_provider_counts.items()))
-    sota_combos_present = sorted(
-        c for c in combos if c in SOTA_STOCK_COMBOS or _is_safe_noesis_combo(c)
-    )
-    noesis_combos_present = sorted(c for c in combos if _is_safe_noesis_combo(c))
+    sota_combos_present = sorted(c for c in combos if _is_safe_noesis_combo(c))
+    noesis_combos_present = list(sota_combos_present)
 
     non_combo_providers = {
         provider
@@ -3236,7 +3229,7 @@ def probe_bifrost_health(
         "rejected_combo_ids_count": rejected_combo_ids_count,
         "combo_count": combo_count,
         "combos": combos,
-        "default_coding_combo_available": "auto/best-coding" in combos,
+        "default_coding_combo_available": DEFAULT_NOESIS_CODING_COMBO in noesis_combos_present,
         "provider_model_counts": provider_model_counts,
         "verified_paid_providers": verified_paid_providers,
         "local_self_hosted_providers": local_self_hosted_providers,
