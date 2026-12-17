@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T18:55:18Z",
+        "measured_at": "2026-12-17T19:17:33Z",
         "base_pair_count": 11177,
         "base_pairs_sha256": "65bea9a7e487af0ee857957b612754927d3ccc431c064f4ffa49a05ebbc7b085",
         "unchanged_pair_count": 11177,
@@ -4922,21 +4922,37 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave39_midpoint_passive_shadow.py::test_pandera_polars_schema_valid"
                 "ation_fail_closed"
             ),
+            (
+                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_adr0026_cold_impo"
+                "rt_and_zero_src_asserts"
+            ),
+            (
+                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_build_turning_poi"
+                "nt_manifest_scenarios_regimes_and_rule612_parity"
+            ),
+            (
+                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_exhaustion_revers"
+                "al_warn_and_neutral_regimes_never_stage_orders"
+            ),
+            (
+                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_sealed_holdout_ut"
+                "c_and_et_and_pandera_fail_closed"
+            ),
         ],
         "removed_node_ids": [],
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
             "tests/test_grand_tv_gaps_resolution.py tests/test_wave39_midpoint_passive_shadow.p"
-            "y"
+            "y tests/test_wave48_turning_point_meta_trend_manifest.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "44d4f5f4aa162470ecbce527f630c02d039970ea679f049687ec2d7680e89355",
-        "delta_pairs_sha256": "90a6ce9de225bd385f31f152d24fb73a6dcdd9ab6c321e9823ca57c6780f3ca8",
+        "junit_xml_sha256": "7ac1c422fcc63ef23912dc9c9c34465e37e2cbde951bd013f1390fced603ddb5",
+        "delta_pairs_sha256": "6a496b18942c8977714db3aa36edaaf5427a1ea3c05d332b8b84a14d106f32e6",
     },
-    "pair_count": 11181,
-    "pairs_sha256": "fd715b9e1e1ced7c28f705125f35d1da1c5e2a222954ed0b5cd6cedd0bf85c12",
-    "provenance_sha256": "3653babaa845e76d6c034dea02fdb695bc2e49aedc07c3e1ed6d27699eeb8c63",
+    "pair_count": 11185,
+    "pairs_sha256": "fcb57b257d4bf6a425baa9d699a7ea833aeeb83174107df5222629e38f9e156f",
+    "provenance_sha256": "46ff0001e9da72059837a0510e827e91bff8979fab06aeefdd5513b578c0f13f",
 }
 
 

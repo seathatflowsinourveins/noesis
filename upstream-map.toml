@@ -607,6 +607,13 @@ secondary_upstreams = ["polars", "duckdb"]
 feature = "Wave 41D disjoint Dec 16 live capture adapter: Track-2 (< $10) early-ignition slot reservation and non-executable shadow presets, normalized paper TCA causal quote provenance audit, locked-down DuckDB + atomic Polars Parquet 10-field W39D NBBO/shadow sidecar with backward-compatible 30-col LEFT JOIN, and fail-closed read-only WSL 24x5 SQLite alert-ledger durability/pre-#398 regression guard (paper_only=True, order_eligible=False)"
 why = "Closes the three Dec 16 live capture gaps using strictly pinned Pydantic v2, Polars, DuckDB, and stdlib sqlite3/decimal without colliding with open PRs or mutating immutable risk.py"
 
+[files."src/tier0_sota/tv/turning_point_meta_trend_manifest.py"]
+how = "integrate"
+upstream = "pandera"
+secondary_upstreams = ["polars", "duckdb", "pydantic", "river", "skchange", "pinescript-mcp"]
+feature = "Wave 48B pure-upstream TurningPointMetaTrendManifest strictly composing subsecond_ignition.py (river ADWIN + skchange PELT/CUSUM + Lee-Ready/CKS-OFI/VPIN/sweep + #468 early-RTH TOD Track 1/2 + SkchangeBackendStatus) and tv_indicator_layout_manifest.py (TradingView/ta/14, STD;VWAP, SVP, STD;Volume, STD;Volume%1Delta) with lazy Pandera Polars validation, 6 explicit TurningPointRegime states, post-decision-only MTF telemetry (mtf_delays_ignition=false), 5-scenario Rule-612 lossless order-preset routing via immutable risk.py, and UTC+ET sealed holdout firewall (paper_only=True, order_eligible=False)"
+why = "Unifies sub-second turning-point/one-sided-pressure detection, official TradingView upstream layout verification, and immutable Rule-612 scenario routing via pinned Pandera, Polars, DuckDB, Pydantic v2, river, and skchange with zero custom indicator re-invention"
+
 [files."src/tier0_sota/conviction.py"]
 how = "integrate"
 upstream = "pydantic"
