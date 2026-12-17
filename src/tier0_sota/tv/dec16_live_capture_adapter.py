@@ -52,7 +52,7 @@ import os
 import sqlite3
 from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal
@@ -170,9 +170,36 @@ def _parse_utc_timestamp(raw: str | datetime, *, field_name: str) -> datetime:
         if not text:
             raise ValueError(f"{field_name} must be a non-empty ISO-8601 UTC timestamp")
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValueError(f"{field_name} must be timezone-aware UTC: {raw!r}")
     return parsed.astimezone(UTC)
+
+
+def _parse_exact_positive_decimal(raw: Any) -> Decimal | None:
+    """Parse a finite positive numeric value into exact Decimal without rounding across tiers."""
+    if raw is None or isinstance(raw, bool):
+        return None
+    try:
+        if isinstance(raw, Decimal):
+            val = raw
+        elif isinstance(raw, int):
+            val = Decimal(raw)
+        elif isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                return None
+            val = Decimal(text)
+        elif isinstance(raw, float):
+            if not math.isfinite(raw):
+                return None
+            val = Decimal(str(raw))
+        else:
+            return None
+    except (InvalidOperation, ValueError):
+        return None
+    if not val.is_finite() or val <= Decimal("0"):
+        return None
+    return val
 
 
 def _parse_finite_float(val: Any) -> float | None:
@@ -209,6 +236,8 @@ def _is_sealed_holdout_dt(ts_utc: datetime) -> bool:
 
 
 def _reject_sealed_holdout_dt(ts_utc: datetime, *, field_name: str) -> None:
+    if ts_utc.tzinfo is None or ts_utc.utcoffset() is None:
+        raise ValueError(f"{field_name} must be timezone-aware UTC: {ts_utc!r}")
     if _is_sealed_holdout_dt(ts_utc):
         raise ValueError(
             f"Sealed holdout violation on {field_name}: {ts_utc.isoformat()} "
@@ -296,10 +325,9 @@ class Track2EarlyIgnitionShadowPreset(BaseModel):
 def _is_track2_early_candidate(row: Mapping[str, Any], policy: Track2EarlyIgnitionPolicy) -> bool:
     """Return True strictly for non-parabolic Track-2 (< $10) early-ignition movers."""
     tier = str(row.get("price_tier") or "").strip().upper()
-    px_f = _parse_finite_float(row.get("last_price"))
-    if px_f is None or px_f <= 0.0:
+    px = _parse_exact_positive_decimal(row.get("last_price"))
+    if px is None:
         return False
-    px = Decimal(str(round(px_f, 6)))
     if not (policy.min_price_usd <= px < policy.max_price_usd_exclusive):
         return False
     if tier and tier != "SMALLCAP_EARLY_1_TO_10":
