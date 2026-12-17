@@ -607,6 +607,15 @@ def test_compounding_tuner_promotion_gate_fail_closed_matrix() -> None:
     t1 = subsec.TRACK_1_TECHNICAL_SECTOR_MID_LARGE
     t2 = subsec.TRACK_2_SMALL_CAP_EARLY_EXTREME
 
+    import pandas_market_calendars as mcal
+
+    valid_nyse_days = [
+        ts.date()
+        for ts in mcal.get_calendar("NYSE").valid_days(
+            start_date="2026-08-03", end_date="2026-09-30"
+        )
+    ]
+
     def _make_manifest(
         *,
         mode: grader.GradingMode = "FIT_PREWALL",
@@ -618,15 +627,19 @@ def test_compounding_tuner_promotion_gate_fail_closed_matrix() -> None:
     ) -> grader.PostAlertGraderManifest:
         pending_cnt = max(0, total_alerts - mature_n)
         early_cnt = max(0, mature_n - trap_count)
+        sess_days = valid_nyse_days[: max(1, sessions)]
         recs: list[grader.PostAlertGradedOutcome] = []
+        mature_idx = 0
         for idx in range(early_cnt):
+            day = sess_days[mature_idx % len(sess_days)]
+            mature_idx += 1
             recs.append(
                 grader.PostAlertGradedOutcome(
                     alert_id=f"m_early_{idx}",
                     symbol="NVDA",
                     track=t1,
                     side="LONG",
-                    alert_ts_utc="2026-09-15T14:30:00+00:00",
+                    alert_ts_utc=f"{day.isoformat()}T14:30:00+00:00",
                     entry_price="100.00",
                     rule612_stop_price="98.00",
                     rule612_survived=True,
@@ -642,13 +655,15 @@ def test_compounding_tuner_promotion_gate_fail_closed_matrix() -> None:
                 )
             )
         for idx in range(trap_count):
+            day = sess_days[mature_idx % len(sess_days)]
+            mature_idx += 1
             recs.append(
                 grader.PostAlertGradedOutcome(
                     alert_id=f"m_trap_{idx}",
                     symbol="NVDA",
                     track=t1,
                     side="LONG",
-                    alert_ts_utc="2026-09-15T14:35:00+00:00",
+                    alert_ts_utc=f"{day.isoformat()}T14:35:00+00:00",
                     entry_price="100.00",
                     rule612_stop_price="98.00",
                     rule612_survived=False,

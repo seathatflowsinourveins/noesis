@@ -1617,6 +1617,7 @@ def test_p0_4_wilson_ci_horizon_deduped_readiness_and_holdout_rejection() -> Non
             "track": 1,
             "horizon": h,
             "fired_at_utc": base_ts + timedelta(minutes=i),
+            "graded_at": base_ts + timedelta(minutes=i + 65),
             "maturity_state": "MATURE_GRADED",
             "classification": "POST_INCENTIVE_CHASE_TRAP",
         }
@@ -1651,14 +1652,14 @@ def test_p0_4_wilson_ci_horizon_deduped_readiness_and_holdout_rejection() -> Non
     rows: list[dict[str, Any]] = []
     for i in range(30):
         sess_day = nyse_20_sessions[i % 20]
+        fired_dt = datetime(sess_day.year, sess_day.month, sess_day.day, 15, i, 0, tzinfo=UTC)
         rows.append(
             {
                 "event_id": _make_event_id(f"T1|M|{i}"),
                 "track": 1,
                 "horizon": "15m",
-                "fired_at_utc": datetime(
-                    sess_day.year, sess_day.month, sess_day.day, 15, i, 0, tzinfo=UTC
-                ),
+                "fired_at_utc": fired_dt,
+                "graded_at": fired_dt + timedelta(minutes=20),
                 "maturity_state": "MATURE_GRADED",
                 "classification": (
                     "POST_INCENTIVE_CHASE_TRAP" if i < 20 else "TRUE_EARLY_META_TREND"
@@ -1733,6 +1734,7 @@ def test_p0_4_p0_1_quarantine_non_self_renewing_per_track_and_live_lane_first_bl
             "track": 1,
             "horizon": "15m",
             "fired_at_utc": t0,
+            "graded_at": t0 + timedelta(minutes=20),
             "maturity_state": "MATURE_GRADED",
             "classification": "POST_INCENTIVE_CHASE_TRAP",
             "net_return_bps": Decimal("-185"),
@@ -1744,6 +1746,7 @@ def test_p0_4_p0_1_quarantine_non_self_renewing_per_track_and_live_lane_first_bl
             "track": 1,
             "horizon": "15m",
             "fired_at_utc": t0 + timedelta(minutes=10),
+            "graded_at": t0 + timedelta(minutes=30),
             "maturity_state": "MATURE_GRADED",
             "classification": "POST_INCENTIVE_CHASE_TRAP",
             "net_return_bps": Decimal("-140"),
@@ -1755,6 +1758,7 @@ def test_p0_4_p0_1_quarantine_non_self_renewing_per_track_and_live_lane_first_bl
             "track": 2,
             "horizon": "15m",
             "fired_at_utc": t0 + timedelta(minutes=20),
+            "graded_at": t0 + timedelta(minutes=40),
             "maturity_state": "MATURE_GRADED",
             "classification": "POST_INCENTIVE_CHASE_TRAP",
             "net_return_bps": Decimal("-200"),
@@ -1767,6 +1771,7 @@ def test_p0_4_p0_1_quarantine_non_self_renewing_per_track_and_live_lane_first_bl
                 "track": 1,
                 "horizon": "15m",
                 "fired_at_utc": t0 + timedelta(minutes=i * 5),
+                "graded_at": t0 + timedelta(minutes=i * 5 + 20),
                 "maturity_state": "MATURE_GRADED",
                 "classification": "POST_INCENTIVE_CHASE_TRAP",
                 "net_return_bps": Decimal("-190"),
@@ -2160,6 +2165,7 @@ def test_r2_p1_3_live_intake_clock_alignment_feeds_evaluator_without_lookahead_p
         include_same_day_ssr=True,
         include_borrow_status=True,
         htb_borrow_bps_by_symbol={"META": Decimal("30"), "AMD": Decimal("30")},
+        pit_borrow_provider=lambda _sym, _dt: (True, True),
     )
     assert live_fresh["NVDA"].quote_book_state == "CLOCK_SKEW_CLAMPED"
     assert live_fresh["NVDA"].quote_age_sec == Decimal("-1.0000")
@@ -4231,11 +4237,13 @@ def test_w48d_readiness_fail_closed_sessions_expectancy_chase_penalty_and_cpcv_p
         out: list[dict[str, Any]] = []
         for i in range(n_rows):
             d = session_days[i % len(session_days)]
+            fired_dt = datetime(d.year, d.month, d.day, 15, i % 60, 0, tzinfo=UTC)
             row: dict[str, Any] = {
                 "event_id": _make_event_id(f"W48D|{d.isoformat()}|{i}|{chase_count}"),
                 "track": 1,
                 "horizon": "15m",
-                "fired_at_utc": datetime(d.year, d.month, d.day, 15, i % 60, 0, tzinfo=UTC),
+                "fired_at_utc": fired_dt,
+                "graded_at": fired_dt + timedelta(minutes=20),
                 "maturity_state": "MATURE_GRADED",
                 "classification": (
                     "POST_INCENTIVE_CHASE_TRAP" if i < chase_count else "TRUE_EARLY_META_TREND"

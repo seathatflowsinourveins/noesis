@@ -639,7 +639,7 @@ def test_p1_reproducers_bounds_consensus_pbo_and_future_clocks(tmp_path: Path) -
     )
     post_bar = opt.AlertBarSnapshot(
         symbol="NVDA",
-        bar_ts_utc=datetime(2026, 9, 5, 14, 32, 0, tzinfo=UTC),
+        bar_ts_utc=datetime(2026, 9, 5, 14, 32, 30, tzinfo=UTC),
         bar_interval_sec=60,
         open=Decimal("100.20"),
         high=Decimal("101.00"),
@@ -895,8 +895,8 @@ def test_r1_to_r4_fail_closed_bar_bounds_partial_pbo_and_receipt_keys(tmp_path: 
     )
     five_min_causal = opt.AlertBarSnapshot(
         symbol="NVDA",
-        bar_open_ts_utc=rec_ts + timedelta(minutes=3),
-        bar_ts_utc=rec_ts + timedelta(minutes=8),
+        bar_open_ts_utc=rec_ts + timedelta(minutes=5),
+        bar_ts_utc=rec_ts + timedelta(minutes=10),
         open=Decimal("100.10"),
         high=Decimal("101.20"),
         low=Decimal("99.90"),

@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T16:27:54Z",
+        "measured_at": "2026-12-17T17:21:13Z",
         "base_pair_count": 10958,
         "base_pairs_sha256": "59c7bbd9eb583797718e9d53f2b6c590936e6d4b5d2eb6cf3b5ca2a8e99a9306",
         "unchanged_pair_count": 10958,
@@ -5694,6 +5694,80 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_cli_reject_invalid_budget_or_model"
             ),
             (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_01_forged_su"
+                "mmary_same_day_negative_returns_rejected"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_02_model_cop"
+                "y_config_bypass_and_tampered_pbo_receipt_rejected"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_03_single_45"
+                "m_bar_on_60m_horizon_returns_none"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_04_historica"
+                "l_alert_with_caller_now_utc_refuses_live_get_asset"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_05_entry_sip"
+                "_quote_rejects_non_bool_coercion[easy_to_borrow-true]"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_05_entry_sip"
+                "_quote_rejects_non_bool_coercion[shortable-1_0]"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_05_entry_sip"
+                "_quote_rejects_non_bool_coercion[shortable-1_1]"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_05_entry_sip"
+                "_quote_rejects_non_bool_coercion[ssr_active-0]"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_06_missing_o"
+                "r_premature_graded_at_and_retrospective_quarantine_blocked"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_07_mixed_cla"
+                "ssification_preserves_chase_and_quarantines_unclassified_losses"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_08_duckdb_le"
+                "gacy_table_migrates_classification_column_idempotently"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_09_explicit_"
+                "omniroute_direct_rejects_placeholder_keys[changeme]"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_09_explicit_"
+                "omniroute_direct_rejects_placeholder_keys[dummy]"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_09_explicit_"
+                "omniroute_direct_rejects_placeholder_keys[omniroute]"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_09_explicit_"
+                "omniroute_direct_rejects_placeholder_keys[placeholder]"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_10_lane_wiri"
+                "ng_rejects_echo_bypass_unpinned_image_and_ast_overwrite"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p2_11_dspy_cli_"
+                "verifies_requested_provider_and_model[anthropic-claude-sonnet-5-5-anthropic/cl"
+                "aude-sonnet-5-5-https://api.anthropic.com]"
+            ),
+            (
+                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p2_11_dspy_cli_"
+                "verifies_requested_provider_and_model[google-gemini-4-hydrogen-gemini/gemini-4"
+                "-hydrogen-https://generativelanguage.googleapis.com/v1beta]"
+            ),
+            (
                 "tests/test_wave5_sentinel_tv_jev_pit_hardening.py::test_p1_01_jev_advisor_enfo"
                 "rces_fit_cutoff_and_sealed_holdout_exclusion"
             ),
@@ -5723,15 +5797,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py "
             "tests/test_wave30_post_alert_performance_monitor.py "
             "tests/test_wave5_sentinel_catalyst_planner_wiring.py "
+            "tests/test_wave5_sentinel_r2_adversarial_hardening.py "
             "tests/test_wave5_sentinel_tv_jev_pit_hardening.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "71142b21533e1c1a44f3fcd8d34d0209c261b808f3be55d7e8663b674c2d6117",
-        "delta_pairs_sha256": "84b94275c303232192e06baeebf5a0960f4369da3faa512db661081897bcb817",
+        "junit_xml_sha256": "c1c6ec9db1e1d555a774e519492d4c637b10856c5be0851339b2957e245c818d",
+        "delta_pairs_sha256": "3ab6cb934e41ff1be888a46f4127bebe9db4fcb07ad1c2c9f8b86ef27b670c1b",
     },
-    "pair_count": 11159,
-    "pairs_sha256": "81c38dc08671d9531c5e02f6af7ab82acd4183c4fbbd72df08d3efd6ffd318b0",
-    "provenance_sha256": "26752f597a09767672c65dba45569b233d447538ac8ac55e11fcf931d75870b8",
+    "pair_count": 11177,
+    "pairs_sha256": "f709742eb90741a5e66950dae4b066fd7116706559fe9bb8f24136151b2f078d",
+    "provenance_sha256": "e67adc93355c1703d291c3417aa50e6ae0de6ae18234771ec52d2b4364a2112f",
 }
 
 
