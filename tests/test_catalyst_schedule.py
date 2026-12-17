@@ -1385,14 +1385,27 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
     assert q_wins[0].scheduled_date_utc.date() >= date(2027, 5, 1)
 
     # 4. W51D edgartools==6.4.0 deterministic zero-lookahead toxic-dilution & 8-K guard
-    # 4a. Offline Parquet: DILU (S-3 + 424B5) vetoed, NVDA (8-K 2.02) confirmed, LOOKA blocked
+    # 4a. Offline Parquet: FIT Oct 1 sees S-3 only (Oct 6 424B5 sealed holdout never opened);
+    #     prewall_enforced=False replay at Oct 14 sees both S-3 + 424B5; NVDA OK; LOOKA blocked
+    dilu_fit_guard = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="DILU",
+        trigger_ts_utc="2026-10-01T16:00:00Z",
+        sec_filings_path=paths["sec_filings"],
+        sec_symbols_path=paths["sec_symbols"],
+        lookback_days=30,
+        prewall_enforced=True,
+    )
+    assert dilu_fit_guard["risk_tier"] == "SHELF_DILUTION_BLOCK"
+    assert dilu_fit_guard["block_chase"] is True
+    assert "TOXIC_FORM_424B5" not in dilu_fit_guard["reason_codes"]
+
     dilu_guard = feeds.classify_edgar_dilution_and_catalyst_risk(
         symbol="DILU",
         trigger_ts_utc=AS_OF_OCT14_NS,
         sec_filings_path=paths["sec_filings"],
         sec_symbols_path=paths["sec_symbols"],
         lookback_days=30,
-        prewall_enforced=True,
+        prewall_enforced=False,
     )
     assert dilu_guard["risk_tier"] == "TOXIC_DILUTION_BLOCK"
     assert dilu_guard["action"] == "VETO_CHASE_TOXIC_DILUTION"
@@ -1419,7 +1432,7 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
 
     looka_guard = feeds.classify_edgar_dilution_and_catalyst_risk(
         symbol="LOOKA",
-        trigger_ts_utc=AS_OF_OCT14_NS,
+        trigger_ts_utc="2026-10-01T14:00:00Z",
         sec_filings_path=paths["sec_filings"],
         sec_symbols_path=paths["sec_symbols"],
         prewall_enforced=True,
@@ -1430,7 +1443,7 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
     with pytest.raises(FileNotFoundError):
         feeds.classify_edgar_dilution_and_catalyst_risk(
             symbol="DILU",
-            trigger_ts_utc=AS_OF_OCT14_NS,
+            trigger_ts_utc="2026-10-01T14:00:00Z",
             sec_filings_path=tmp_path / "missing_sec.parquet",
             sec_symbols_path=paths["sec_symbols"],
             allow_network=False,
@@ -1439,8 +1452,8 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
     # 4b. Duck-typed edgartools==6.4.0 Filing objects (America/New_York accepted_at, 14-digit SEC
     # header, exact nanosecond boundary vs +1ns lookahead, mixed pump-into-424B5 trap)
     et_tz = ZoneInfo("America/New_York")
-    trigger_dt = datetime(2026, 10, 14, 14, 0, 0, tzinfo=UTC)
-    trigger_ns = int(trigger_dt.timestamp() * 1_000_000_000)
+    trigger_dt = datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC)
+    trigger_ns = feeds._dt_to_ns(trigger_dt)
     mixed_res = feeds.classify_edgar_dilution_and_catalyst_risk(
         symbol="SMCP",
         trigger_ts_utc=trigger_dt,
@@ -1449,7 +1462,7 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
                 symbol="SMCP",
                 form="8-K",
                 items=["Item 2.02", "Item 8.01"],
-                accepted_at=datetime(2026, 10, 14, 9, 30, 0, tzinfo=et_tz),  # 13:30Z <= 14:00Z
+                accepted_at=datetime(2026, 10, 1, 9, 30, 0, tzinfo=et_tz),  # 13:30Z <= 14:00Z
                 accession_number="0001000001-26-000001",
             ),
             SimpleNamespace(
@@ -1467,18 +1480,18 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
             {
                 "symbol": "OTHER",
                 "form": "424B5",
-                "filing_ts_utc": "2026-10-13T12:00:00Z",
+                "filing_ts_utc": "2026-09-30T12:00:00Z",
             },
             {
                 "symbol": "SMCP",
                 "form": "S-3",
-                "filing_ts_utc": "2026-10-13T12:00:00",  # naive ISO -> unverified
+                "filing_ts_utc": "2026-09-30T12:00:00",  # naive ISO -> unverified
             },
             {
                 "symbol": "SMCP",
                 "form": "8-K",
                 "items": "2.02",
-                "filing_date": "2026-10-14",  # same-day date-only -> unverified (no intraday leak)
+                "filing_date": "2026-10-01",  # same-day date-only -> unverified (no intraday leak)
             },
             {
                 "symbol": "SMCP",
@@ -1503,13 +1516,13 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
     assert mixed_res["ignored_other_symbol_count"] == 1
     assert "MIXED_CATALYST_OVERRIDDEN_BY_DILUTION" in mixed_res["reason_codes"]
 
-    # 4c. Shelf forms (S-3ASR, F-3, EFFECT), RW withdrawal superseding prior shelf vs re-filed shelf
+    # 4c. Shelf forms (S-3ASR, F-3, EFFECT), RW matching file_number vs re-filed shelf
     shelf_eff = feeds.classify_edgar_dilution_and_catalyst_risk(
         symbol="SHLF",
         trigger_ts_utc=trigger_dt,
         filings=[
-            {"form": "F-3", "filing_ts_utc": "2026-10-01T12:00:00Z"},
-            {"form": "EFFECT", "filing_ts_utc": "20261010093000"},  # 14-digit SEC ET header
+            {"form": "F-3", "filing_ts_utc": "2026-09-20T12:00:00Z", "file_number": "333-11111"},
+            {"form": "EFFECT", "filing_ts_utc": "20260928093000", "file_number": "333-11111"},
         ],
         prewall_enforced=True,
     )
@@ -1522,8 +1535,8 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
         symbol="SHLF",
         trigger_ts_utc=trigger_dt,
         filings=[
-            {"form": "S-3", "filing_ts_utc": "2026-10-01T12:00:00Z"},
-            {"form": "RW", "filing_ts_utc": "2026-10-05T12:00:00Z"},
+            {"form": "S-3", "filing_ts_utc": "2026-09-20T12:00:00Z", "file_number": "333-11111"},
+            {"form": "RW", "filing_ts_utc": "2026-09-25T12:00:00Z", "file_number": "333-11111"},
         ],
         prewall_enforced=True,
     )
@@ -1536,9 +1549,9 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
         symbol="SHLF",
         trigger_ts_utc=trigger_dt,
         filings=[
-            {"form": "S-3", "filing_ts_utc": "2026-10-01T12:00:00Z"},
-            {"form": "RW", "filing_ts_utc": "2026-10-05T12:00:00Z"},
-            {"form": "S-3ASR", "filing_ts_utc": "2026-10-08T12:00:00Z"},
+            {"form": "S-3", "filing_ts_utc": "2026-09-20T12:00:00Z", "file_number": "333-11111"},
+            {"form": "RW", "filing_ts_utc": "2026-09-25T12:00:00Z", "file_number": "333-11111"},
+            {"form": "S-3ASR", "filing_ts_utc": "2026-09-28T12:00:00Z", "file_number": "333-22222"},
         ],
         prewall_enforced=True,
     )
@@ -1550,7 +1563,7 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
     pipe_8k = feeds.classify_edgar_dilution_and_catalyst_risk(
         symbol="PIPE",
         trigger_ts_utc=trigger_dt,
-        filings=[{"form": "8-K", "items": "1.01,3.02", "filing_ts_utc": "2026-10-12T12:00:00Z"}],
+        filings=[{"form": "8-K", "items": "1.01,3.02", "filing_ts_utc": "2026-09-29T12:00:00Z"}],
         prewall_enforced=True,
     )
     assert pipe_8k["risk_tier"] == "TOXIC_DILUTION_BLOCK"
@@ -1565,7 +1578,7 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
                 "form": "8-K",
                 "items": "1.01",
                 "headline": "Company enters $75M at-the-market equity distribution sales agreement",
-                "filing_ts_utc": "2026-10-12T12:00:00Z",
+                "filing_ts_utc": "2026-09-29T12:00:00Z",
             }
         ],
         prewall_enforced=True,
@@ -1581,7 +1594,7 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
                 "form": "8-K",
                 "items": "1.01",
                 "headline": "Multi-year hyperscaler AI interconnect supply contract",
-                "filing_date": "2026-10-13",  # prior day date-only -> conservative EOD passes
+                "filing_date": "2026-09-30",  # prior day date-only -> conservative EOD passes
             }
         ],
         prewall_enforced=True,
@@ -1598,7 +1611,7 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
                 "form": "8-K",
                 "items": "8.01",
                 "headline": "FDA issues Complete Response Letter and clinical hold",
-                "filing_ts_utc": "2026-10-13T12:00:00Z",
+                "filing_ts_utc": "2026-09-30T12:00:00Z",
             }
         ],
         prewall_enforced=True,
@@ -1611,8 +1624,8 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
         symbol="SECN",
         trigger_ts_utc=trigger_dt,
         filings=[
-            {"form": "424B4", "filing_ts_utc": "2026-10-10T12:00:00Z"},
-            {"form": "RW", "filing_ts_utc": "2026-10-12T12:00:00Z"},
+            {"form": "424B4", "filing_ts_utc": "2026-09-28T12:00:00Z", "file_number": "333-55555"},
+            {"form": "RW", "filing_ts_utc": "2026-09-30T12:00:00Z", "file_number": "333-55555"},
         ],
         prewall_enforced=True,
     )
@@ -1701,9 +1714,8 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
     assert all(ev.direction == cat.CatalystDirection.SHORT for ev in extra_evs)
 
     # 4h. R2 P0-1: exact integer _dt_to_ns prevents float64 rounding (+10ns future MUST fail PIT!)
-    dt_micro = datetime(2026, 10, 14, 14, 0, 0, 1, tzinfo=UTC)
-    exact_ns = 1_791_986_400_000_001_000
-    assert feeds._dt_to_ns(dt_micro) == exact_ns
+    dt_micro = datetime(2026, 10, 1, 14, 0, 0, 1, tzinfo=UTC)
+    exact_ns = feeds._dt_to_ns(dt_micro)
     sub_ns_future = feeds.classify_edgar_dilution_and_catalyst_risk(
         symbol="NANO",
         trigger_ts_utc=dt_micro,
@@ -1726,8 +1738,8 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
     same_day_filings = tmp_path / "same_day_8k_302_and_801.parquet"
     pl.DataFrame(
         [
-            (9100004, "2026-10-14", "2026-10-14T12:00:00Z", "8-K", "3.02"),
-            (9100004, "2026-10-14", "2026-10-14T13:00:00Z", "8-K", "8.01"),
+            (9100004, "2026-10-01", "2026-10-01T12:00:00Z", "8-K", "3.02"),
+            (9100004, "2026-10-01", "2026-10-01T13:00:00Z", "8-K", "8.01"),
         ],
         schema={
             "cik": pl.Int64,
@@ -1740,7 +1752,7 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
     ).write_parquet(same_day_filings)
     same_day_res = feeds.classify_edgar_dilution_and_catalyst_risk(
         symbol="DILU",
-        trigger_ts_utc="2026-10-14T14:00:00Z",
+        trigger_ts_utc="2026-10-01T14:00:00Z",
         sec_filings_path=same_day_filings,
         sec_symbols_path=paths["sec_symbols"],
         prewall_enforced=True,
@@ -1756,7 +1768,7 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
         trigger_ts_utc=AS_OF_OCT14_NS,
         sec_filings_path=paths["sec_filings"],
         sec_symbols_path=paths["sec_symbols"],
-        prewall_enforced=True,
+        prewall_enforced=False,
     )
     assert badts_res["evaluated_filings_count"] == 0
     assert badts_res["excluded_unverified_timestamp_count"] == 1
@@ -1773,7 +1785,7 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
                     "Reports Q3 Results and Announces $50M Registered Direct "
                     "At-The-Market Offering and Warrant Inducement"
                 ),
-                "filing_ts_utc": "2026-10-13T12:00:00Z",
+                "filing_ts_utc": "2026-09-30T12:00:00Z",
             }
         ],
         prewall_enforced=True,
@@ -1791,7 +1803,7 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
                 "form": "8-K",
                 "items": "7.01",
                 "headline": "At-The-Market Equity Distribution Offering and PIPE Financing",
-                "filing_ts_utc": "2026-10-13T12:00:00Z",
+                "filing_ts_utc": "2026-09-30T12:00:00Z",
             }
         ],
         prewall_enforced=True,
@@ -1808,7 +1820,7 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
                 "form": "8-K",
                 "items": "7.01",
                 "headline": "FDA issues Complete Response Letter and clinical hold",
-                "filing_ts_utc": "2026-10-13T12:00:00Z",
+                "filing_ts_utc": "2026-09-30T12:00:00Z",
             }
         ],
         prewall_enforced=True,

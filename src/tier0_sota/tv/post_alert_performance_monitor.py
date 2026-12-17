@@ -1129,6 +1129,19 @@ def _grade_single_alert(
     # 1. Reject alerts inside the sealed holdout window (2026-10-02..2026-10-15, UTC/ET)
     #    or timestamped in the future relative to manifest clock.
     if _is_sealed_holdout_dt(alert.alert_ts_utc):
+        # Strip all sealed-holdout price/stop/return/signal fields so holdout_rows_opened=0
+        # truly retains zero sealed-holdout market data inside the emitted manifest.
+        base_record["entry_price"] = None
+        base_record["stop_price"] = None
+        base_record["rejected_stop_price"] = None
+        base_record["stop_source"] = None
+        base_record["stage"] = None
+        base_record["early_ignition_detected"] = False
+        base_record["peak_confirmed"] = False
+        base_record["daily_change_pct"] = None
+        base_record["confirm_delay_sec"] = None
+        base_record["mover_context_status"] = "SEALED_HOLDOUT_REDACTED"
+        base_record["extended_chase_entry"] = False
         base_record["causal_rejected"] = True
         base_record["pending_reason"] = "SEALED_HOLDOUT_WINDOW_REJECTED"
         return base_record, rejected_bars_count, False, True

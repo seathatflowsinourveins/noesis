@@ -347,6 +347,17 @@ class SipTradeEvent(BaseModel):
     price: Decimal
     size: Decimal
     conditions: tuple[str, ...] = ()
+    symbol: str | None = Field(default=None, min_length=1, max_length=32)
+
+    @field_validator("symbol")
+    @classmethod
+    def _normalize_optional_symbol(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip().upper()
+        if not cleaned:
+            raise ValueError("SIP trade symbol must be non-empty when supplied")
+        return cleaned
 
     @field_validator("price", "size")
     @classmethod
@@ -615,7 +626,9 @@ def _sip_trades_pandera_schema() -> Any:
     )
 
 
-def _validate_and_extract_sip_trades_polars(trades_df: pl.DataFrame) -> list[SipTradeEvent]:
+def _validate_and_extract_sip_trades_polars(
+    trades_df: pl.DataFrame, *, expected_symbol: str | None = None
+) -> list[SipTradeEvent]:
     """Validate SIP trades DataFrame via pinned Pandera Polars and coerce to typed events."""
     from pandera.errors import SchemaError, SchemaErrors
 
@@ -624,16 +637,36 @@ def _validate_and_extract_sip_trades_polars(trades_df: pl.DataFrame) -> list[Sip
     except (SchemaError, SchemaErrors) as exc:
         raise ValueError(f"Pandera SIP trades DataFrame schema validation failed: {exc}") from exc
 
+    norm_expected = expected_symbol.strip().upper() if expected_symbol is not None else None
     has_conds = "conditions" in validated_df.columns
+    sym_col = (
+        "symbol"
+        if "symbol" in validated_df.columns
+        else ("ticker" if "ticker" in validated_df.columns else None)
+    )
     events: list[SipTradeEvent] = []
     for row in validated_df.iter_rows(named=True):
         conds = row["conditions"] if has_conds else ()
+        row_sym: str | None = None
+        if sym_col is not None:
+            raw_sym = row[sym_col]
+            if not isinstance(raw_sym, str) or not raw_sym.strip():
+                raise ValueError(
+                    f"SIP trades DataFrame contains missing/invalid {sym_col!r} value: {raw_sym!r}"
+                )
+            row_sym = raw_sym.strip().upper()
+            if norm_expected is not None and row_sym != norm_expected:
+                raise ValueError(
+                    f"Cross-symbol contamination in SIP trades: expected {norm_expected!r}, "
+                    f"observed {row_sym!r}"
+                )
         events.append(
             SipTradeEvent(
                 ts_ns=int(row["ts_ns"]),
                 price=Decimal(str(row["price"])),
                 size=Decimal(str(row["size"])),
                 conditions=conds,
+                symbol=row_sym,
             )
         )
     return events
@@ -970,6 +1003,11 @@ class MidpointPassiveShadowAdapter:
         touch_fill: MidpointFillModeOutcome | None = None
 
         for tr in trades:
+            if tr.symbol is not None and tr.symbol != plan.symbol:
+                raise ValueError(
+                    f"Cross-symbol contamination in SIP trades: expected {plan.symbol!r}, "
+                    f"observed {tr.symbol!r}"
+                )
             if tr.ts_ns < prev_ts_ns:
                 raise ValueError(
                     f"SIP trades must be non-decreasing in timestamp: {tr.ts_ns} < {prev_ts_ns}"
@@ -1090,7 +1128,7 @@ class MidpointPassiveShadowAdapter:
         touch_realized_net_bps: float | None = None,
     ) -> MidpointFillEvaluation:
         """Ingest a Pandera-validated Polars SIP trade DataFrame."""
-        events = _validate_and_extract_sip_trades_polars(trades_df)
+        events = _validate_and_extract_sip_trades_polars(trades_df, expected_symbol=plan.symbol)
         return self.evaluate_sip_trades(
             plan,
             events,
@@ -1162,7 +1200,7 @@ class MidpointPassiveShadowAdapter:
             raise ValueError(f"taker_fee_rate must be finite and >= 0.0, got {taker_fee_rate!r}")
 
         events: Sequence[SipTradeEvent] = (
-            _validate_and_extract_sip_trades_polars(trades)
+            _validate_and_extract_sip_trades_polars(trades, expected_symbol=plan.symbol)
             if isinstance(trades, pl.DataFrame)
             else trades
         )
