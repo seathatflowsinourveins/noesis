@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T07:47:17Z",
+        "measured_at": "2026-12-17T08:10:52Z",
         "base_pair_count": 10342,
         "base_pairs_sha256": "c111ba2b599c57f2b3a6a090efdaa54ef10e181d50431a34b7eeed6000bdfb81",
         "unchanged_pair_count": 10342,
@@ -5404,6 +5404,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
                 "ected_including_bare_forms[gemini-2.5-pro]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_legacy_detector_catches_jso"
+                "n_escaped_quotes_and_same_line_banlist_bypass"
             ),
             (
                 "tests/test_sota_upstream_convergence_gate.py::test_legacy_detector_excludes_ba"
@@ -6161,12 +6165,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_wave41_dec16_live_capture_fixes.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "deb1006e46f6799fccc26da1dc399752acbae160db998cee0d8a4adbc99bd719",
-        "delta_pairs_sha256": "d8ea1d46f6a614ff4231a478d315374889cfc75a7f0e9571437c562e107f8f68",
+        "junit_xml_sha256": "f38ae464e29fc2904a75c7d82b3bc94f7cfcc1373547e2e59e0369707917c6b6",
+        "delta_pairs_sha256": "65998f006552fbbb97d29df42e8bbe5298c5d1c6798f1754ef55f7d661adf1b6",
     },
-    "pair_count": 10634,
-    "pairs_sha256": "d30326cf299ad6641d71d8ed72a5742c7bb78676637bcc590d5cce1eb0d8e3fc",
-    "provenance_sha256": "c521d30438d8efc42a88589770f40169f47e739e946ec70b99a1e8a872f2c947",
+    "pair_count": 10635,
+    "pairs_sha256": "1d59c8556447345d8bbf3ffd2e21a09e178a93fbc2f46f38c13d8499b197c4cb",
+    "provenance_sha256": "0ef69cd3e8dab8a7a8773cd013d8ab31cc9d870ad92a29eb1b4cf1670a869d5f",
 }
 
 
