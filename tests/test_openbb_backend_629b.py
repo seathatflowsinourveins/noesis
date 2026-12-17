@@ -1,0 +1,190 @@
+"""Fixture-only ADR-0038 controls through the FINOS paper order routes."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
+
+import pytest
+from fastapi.testclient import TestClient
+
+from tier0_sota.live import execution
+from tier0_sota.openbb_backend import main
+
+pytestmark = pytest.mark.usefixtures("no_live_broker_access")
+
+PREVIEW = "/tier0/629b-paper-order/preview"
+SUBMIT = "/tier0/629b-paper-order/submit"
+PHRASE = "CONFIRM PAPER ORDER"
+RECEIPTS = (
+    "review_623",
+    "five_fill_match_627",
+    "source_read_627",
+    "clearance_411",
+    "finos_629b_e2e",
+)
+
+
+def _record() -> dict[str, Any]:
+    return {
+        "schema_version": "tier0.finos-629b-paper-enablement.v1",
+        "enabled": True,
+        "receipt_sha256": {key: hashlib.sha256(key.encode()).hexdigest() for key in RECEIPTS},
+    }
+
+
+@pytest.fixture
+def recorder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Mock:
+    monkeypatch.setattr(main, "MANIFEST_DIR", tmp_path)
+    for cache in (
+        "_FINOS_629B_PREVIEW_CACHE",
+        "_FINOS_629B_CONSUMED_EXPIRY",
+        "_FINOS_629B_LATEST_PREVIEW_BY_ALERT",
+        "_FINOS_629B_SUBMIT_RECEIPTS",
+    ):
+        monkeypatch.setattr(main, cache, {})
+    preset = {
+        "alert_id": "fixture",
+        "symbol": "TEST",
+        "side": "BUY",
+        "trigger_price": 100,
+        "semi_auto_confirmed": False,
+        "paper_only": True,
+    }
+    (tmp_path / "staged_tv_presets.json").write_text(json.dumps({"presets": [preset]}))
+    submit = Mock(
+        return_value={
+            "broker_order_id": "private-broker",
+            "client_order_id": "private-client",
+            "lane_account": "private-lane",
+            "nested": {"broker_order_id": "private-nested"},
+        }
+    )
+    monkeypatch.setattr(execution, "submit_confirmed_tv_preset_paper", submit)
+    return submit
+
+
+def _preview(client: TestClient, *, dry_run: bool = False) -> dict[str, Any]:
+    order = {"alert_id": "fixture", "qty": 1, "dry_run": dry_run}
+    response = client.post(PREVIEW, json=order)
+    assert response.status_code == 200
+    doc = response.json()
+    assert doc["broker_calls"] == 0
+    return {
+        **order,
+        "preview_token": doc["preview_token"],
+        "confirm_paper_only": True,
+        "human_confirm_phrase": PHRASE,
+    }
+
+
+def test_submit_requires_enablement(recorder: Mock) -> None:
+    client = TestClient(main.app)
+    response = client.post(SUBMIT, json=_preview(client))
+    assert (response.status_code, response.json().get("status"), recorder.call_count) == (
+        403,
+        None,
+        0,
+    )
+    assert response.json()["detail"] == "PAPER_629B_NOT_ENABLED"
+
+
+def test_preview_omits_phrase(recorder: Mock) -> None:
+    client = TestClient(main.app)
+    response = client.post(PREVIEW, json={"alert_id": "fixture", "dry_run": False})
+    assert response.status_code == 200
+    assert response.json()["preview_token"]
+    assert "confirm_phrase_required" not in response.json()
+    assert PHRASE not in response.text
+    recorder.assert_not_called()
+
+
+def test_receipt_is_public_projection(recorder: Mock) -> None:
+    client = TestClient(main.app)
+    order = _preview(client, dry_run=True)
+    response = client.post(SUBMIT, json=order)
+    assert response.status_code == 200
+    assert recorder.call_args.kwargs["dry_run"] is True
+    assert (
+        not {"broker_order_id", "client_order_id", "lane_account"}
+        & response.json()["receipt"].keys()
+    )
+    assert "private-" not in response.text
+    assert response.json()["receipt"] == {
+        "status": "DRY_RUN_VERIFIED",
+        "preset_sha256": recorder.call_args.kwargs["expected_preset_sha256"],
+    }
+
+
+@pytest.mark.parametrize("missing", RECEIPTS)
+def test_every_receipt_required(tmp_path: Path, recorder: Mock, missing: str) -> None:
+    client = TestClient(main.app)
+    doc = _record()
+    del doc["receipt_sha256"][missing]
+    (tmp_path / "finos_629b_paper_enablement.json").write_text(json.dumps(doc))
+    response = client.post(SUBMIT, json={**_preview(client), **_record()})
+    assert response.status_code == 403
+    assert response.json()["detail"] == "PAPER_629B_NOT_ENABLED"
+    recorder.assert_not_called()
+
+
+def test_invalid_records_fail_closed(tmp_path: Path, recorder: Mock) -> None:
+    client = TestClient(main.app)
+    path = tmp_path / "finos_629b_paper_enablement.json"
+    doc = _record()
+    for invalid in (
+        "{",
+        "[]",
+        json.dumps({**doc, "enabled": False}),
+        json.dumps({**doc, "enabled": 1}),
+        json.dumps({**doc, "schema_version": "unknown"}),
+        json.dumps({**doc, "receipt_sha256": []}),
+        json.dumps({**doc, "receipt_sha256": {**doc["receipt_sha256"], "review_623": " "}}),
+        json.dumps(doc).replace('"enabled": true', '"enabled": false, "enabled": true'),
+    ):
+        path.write_text(invalid)
+        response = client.post(SUBMIT, json=_preview(client))
+        assert response.status_code == 403
+        assert response.json()["detail"] == "PAPER_629B_NOT_ENABLED"
+    recorder.assert_not_called()
+
+
+def test_enabled_submit_still_requires_bound_confirmation(tmp_path: Path, recorder: Mock) -> None:
+    client = TestClient(main.app)
+    path = tmp_path / "finos_629b_paper_enablement.json"
+    path.write_text(json.dumps(_record()))
+    order = _preview(client)
+    wrong = client.post(SUBMIT, json={**order, "human_confirm_phrase": "wrong"})
+    assert wrong.status_code == 400
+    assert PHRASE not in wrong.text
+    assert client.post(SUBMIT, json={**order, "confirm_paper_only": False}).status_code == 400
+    assert client.post(SUBMIT, json={**order, "qty": 2}).status_code == 409
+    assert client.post(SUBMIT, json={**order, "dry_run": True}).status_code == 409
+    recorder.assert_not_called()
+
+    response = client.post(SUBMIT, json=order)
+    assert response.status_code == 200
+    assert recorder.call_args.kwargs["dry_run"] is False
+    assert response.json()["receipt"] == {
+        "status": "SUBMITTED_PAPER",
+        "preset_sha256": recorder.call_args.kwargs["expected_preset_sha256"],
+    }
+    assert "private-" not in response.text
+    assert client.post(SUBMIT, json=order).status_code == 409
+
+    expired = _preview(client)
+    main._FINOS_629B_PREVIEW_CACHE[expired["preview_token"]]["expires_at_utc"] = (
+        datetime.now(UTC) - timedelta(seconds=1)
+    ).isoformat()
+    assert client.post(SUBMIT, json=expired).status_code == 409
+
+    pending = _preview(client)
+    path.unlink()
+    assert client.post(SUBMIT, json=pending).status_code == 403
+    path.write_text(json.dumps(_record()))
+    assert client.post(SUBMIT, json=pending).status_code == 409
+    recorder.assert_called_once()

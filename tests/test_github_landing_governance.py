@@ -53,6 +53,9 @@ REQUIRED_CHECKS = frozenset(
     }
 )
 GITHUB_ACTIONS_APP_ID = 15368
+# Live fan-out is independent of the shard count sealed in each historical receipt.
+CI_SHARDS = range(1, 11)
+LOCK_PROOF_EVENTS = """contains(fromJSON('["pull_request","merge_group"]'), github.event_name)"""
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>[^\s#]+)(?:\s+#\s*(?P<comment>.*?))?\s*$")
 USES_KEY = re.compile(r"\buses\s*:")
@@ -166,17 +169,13 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
                 "types-and-dependencies",
                 "formal-and-docs",
                 "shell-and-units",
-                "pytest-shard-1",
-                "pytest-shard-2",
-                "pytest-shard-3",
-                "pytest-shard-4",
-                "pytest-shard-5",
+                *(f"pytest-shard-{idx}" for idx in CI_SHARDS),
                 "safety-evals-and-containers",
                 "docs-governance-pytest",
             }
             assert not {"strategy", "continue-on-error"} & set(job), (context, sorted(job))
         elif (file_name, job_id) == ("ci.yml", "pr-lock-and-compose-proof"):
-            assert job.get("if") == "github.event_name == 'pull_request'"
+            assert job.get("if") == LOCK_PROOF_EVENTS
             assert not {"needs", "strategy", "continue-on-error"} & set(job), (
                 context,
                 sorted(job),
@@ -532,7 +531,6 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "fast-quality-gate": [
             "uv run --no-sync ruff check .",
             "uv run --no-sync ruff format --check src tests scripts evals",
-            "uv run --no-sync ast-grep scan --config sgconfig.yml",
         ],
         "types-and-dependencies": ["uv run --no-sync ty check", "uv run --no-sync deptry ."],
         "formal-and-docs": [
@@ -563,7 +561,20 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             commands = ["uv sync --frozen --no-progress", *commands]
         run_steps = [s for s in steps if "run" in s]
         if job_id == "fast-quality-gate":
-            assert [s["run"] for s in run_steps[:-1]] == commands
+            assert [s["run"] for s in run_steps[:-2]] == commands
+            (checkout,) = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+            assert checkout["with"]["fetch-depth"] == 2
+            assert "ref" not in checkout["with"]
+            ast_step = run_steps[-2]
+            assert ast_step["name"] == "AST rules" and ast_step["shell"] == "bash"
+            assert ast_step["env"] == {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"}
+            ast_command = "uv run --no-sync ast-grep scan --config sgconfig.yml --threads 4"
+            assert [
+                line.strip() for line in ast_step["run"].splitlines() if "ast-grep" in line
+            ] == [
+                f"xargs -0 -r {ast_command} --",
+                ast_command,
+            ]
             verify_step = run_steps[-1]
             assert (
                 verify_step["name"]
@@ -586,15 +597,17 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     workflows = _load_workflows()
     ci_jobs = workflows["ci.yml"]["jobs"]
     assert "pytest-shards" not in ci_jobs
-    assert "pytest-shard-6" not in ci_jobs
-    for shard_idx in range(1, 6):
+    assert {k for k in ci_jobs if k.startswith("pytest-shard-")} == {
+        f"pytest-shard-{idx}" for idx in CI_SHARDS
+    }
+    for shard_idx in CI_SHARDS:
         shard_job = ci_jobs[f"pytest-shard-{shard_idx}"]
-        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/5)"
+        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/{len(CI_SHARDS)})"
         assert shard_job["needs"] == ["change-scope"]
         assert shard_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
         assert shard_job["permissions"] == {"contents": "read"}
         assert shard_job["uses"] == "./.github/workflows/_pytest-shard.yml"
-        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": 5}
+        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": len(CI_SHARDS)}
         assert "strategy" not in shard_job
 
     shard_wf = workflows["_pytest-shard.yml"]
@@ -648,6 +661,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "verify_inspect_safety_suite",
         "crosshair check",
         "time just spec",
+        "tests/test_wave25_cicd_velocity_and_native_cli.py",
         "caddy validate",
     ):
         assert cmd in evals_runs
@@ -835,11 +849,11 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             )
             assert out_lines["docs_only"] == expected, (label, proc.stdout, out_lines)
 
-        # Exercise the final non-cancelled aggregator gate fail-closed across all 5 shards.
+        # Exercise the final non-cancelled aggregator gate fail-closed across all 10 shards.
         (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
         agg_script = str(agg_step["run"])
         summary_file = tmp_path / "ci_gate_summary.md"
-        for idx in range(1, 6):
+        for idx in CI_SHARDS:
             assert (
                 agg_step["env"][f"PYTEST_SHARD_{idx}_RESULT"]
                 == f"${{{{ needs.pytest-shard-{idx}.result }}}}"
@@ -850,7 +864,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             scope_r: str,
             docs_only: str,
             fast_r: str,
-            shards: tuple[str, str, str, str, str],
+            shards: tuple[str, ...],
             evals_r: str,
             docs_pytest_r: str,
             static_results: dict[str, str] | None = None,
@@ -867,11 +881,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 "FORMAL_RESULT": "success",
                 "SHELL_RESULT": "success",
                 **(static_results or {}),
-                "PYTEST_SHARD_1_RESULT": shards[0],
-                "PYTEST_SHARD_2_RESULT": shards[1],
-                "PYTEST_SHARD_3_RESULT": shards[2],
-                "PYTEST_SHARD_4_RESULT": shards[3],
-                "PYTEST_SHARD_5_RESULT": shards[4],
+                **{f"PYTEST_SHARD_{i}_RESULT": r for i, r in enumerate(shards, 1)},
                 "SAFETY_EVALS_RESULT": evals_r,
                 "DOCS_PYTEST_RESULT": docs_pytest_r,
                 "GITHUB_STEP_SUMMARY": str(summary_file),
@@ -885,8 +895,8 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 text=True,
             )
 
-        all_ok = ("success", "success", "success", "success", "success")
-        all_skip = ("skipped", "skipped", "skipped", "skipped", "skipped")
+        all_ok = ("success",) * len(CI_SHARDS)
+        all_skip = ("skipped",) * len(CI_SHARDS)
         for scope_r, docs_only, fast_r, shards, evals_r, docs_pytest_r, expected_rc in (
             ("success", "false", "success", all_ok, "success", "skipped", 0),
             ("success", "true", "success", all_skip, "skipped", "success", 0),
@@ -942,7 +952,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     assert proc.returncode == 1, (job_id, result, proc.stdout, proc.stderr)
                     assert job_id in proc.stdout
 
-        # On the code path, ANY single missing/cancelled/failed/skipped shard across 1..5 MUST
+        # On the code path, ANY single missing/cancelled/failed/skipped shard across 1..10 MUST
         # fail closed and name the exact offending shard. This explicitly covers the e30493
         # post-step cancellation mode (PR #393 902s, main 49e9feeb 904s, PR #402 905s): even when
         # every visible step (setup, pytest, sync_manifest, JUnit upload under !cancelled())
@@ -950,22 +960,15 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         # still fail closed on needs.pytest-shard-<N>.result == "cancelled".
         assert pytest_job["timeout-minutes"] == 15
         assert junit_upload["if"] == "${{ !cancelled() }}"
-        for bad_idx in range(1, 6):
+        for bad_idx in CI_SHARDS:
             for bad_state in ("cancelled", "failure", "skipped", ""):
-                shards_list = ["success", "success", "success", "success", "success"]
+                shards_list = list(all_ok)
                 shards_list[bad_idx - 1] = bad_state
-                shards_tuple = (
-                    shards_list[0],
-                    shards_list[1],
-                    shards_list[2],
-                    shards_list[3],
-                    shards_list[4],
-                )
                 proc = _run_agg(
                     scope_r="success",
                     docs_only="false",
                     fast_r="success",
-                    shards=shards_tuple,
+                    shards=tuple(shards_list),
                     evals_r="success",
                     docs_pytest_r="skipped",
                 )
@@ -977,39 +980,32 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     proc.stderr,
                 )
 
-        # Completely omitting PYTEST_SHARD_5_RESULT from env MUST fail closed as empty.
-        missing_shard5_proc = _run_agg(
+        # Completely omitting PYTEST_SHARD_10_RESULT from env MUST fail closed as empty.
+        missing_shard_proc = _run_agg(
             scope_r="success",
             docs_only="false",
             fast_r="success",
             shards=all_ok,
             evals_r="success",
             docs_pytest_r="skipped",
-            omit_env_keys=("PYTEST_SHARD_5_RESULT",),
+            omit_env_keys=("PYTEST_SHARD_10_RESULT",),
         )
-        assert missing_shard5_proc.returncode == 1, (
-            missing_shard5_proc.stdout,
-            missing_shard5_proc.stderr,
+        assert missing_shard_proc.returncode == 1, (
+            missing_shard_proc.stdout,
+            missing_shard_proc.stderr,
         )
-        assert "pytest-shard-5=empty" in (missing_shard5_proc.stdout + missing_shard5_proc.stderr)
+        assert "pytest-shard-10=empty" in (missing_shard_proc.stdout + missing_shard_proc.stderr)
 
-        # On the docs-only path, ANY single cancelled/failed shard across 1..5 MUST fail closed.
-        for bad_idx in range(1, 6):
+        # On the docs-only path, ANY single cancelled/failed shard across 1..10 MUST fail closed.
+        for bad_idx in CI_SHARDS:
             for bad_state in ("cancelled", "failure"):
-                shards_list = ["skipped", "skipped", "skipped", "skipped", "skipped"]
+                shards_list = list(all_skip)
                 shards_list[bad_idx - 1] = bad_state
-                shards_tuple = (
-                    shards_list[0],
-                    shards_list[1],
-                    shards_list[2],
-                    shards_list[3],
-                    shards_list[4],
-                )
                 proc = _run_agg(
                     scope_r="success",
                     docs_only="true",
                     fast_r="success",
-                    shards=shards_tuple,
+                    shards=tuple(shards_list),
                     evals_r="skipped",
                     docs_pytest_r="success",
                 )
@@ -2578,7 +2574,7 @@ def test_lock_proof_catches_downgrades_and_matches_ci(tmp_path: Path) -> None:
     ci_jobs = _load_workflows()["ci.yml"]["jobs"]
     pr_job = ci_jobs["pr-lock-and-compose-proof"]
     assert pr_job["name"] in REQUIRED_CHECKS
-    assert pr_job["if"] == "github.event_name == 'pull_request'"
+    assert pr_job["if"] == LOCK_PROOF_EVENTS
     assert pr_job["permissions"] == {"contents": "read"}
     (checkout_step,) = [
         step
@@ -2975,6 +2971,14 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         f"fi\n",
     )
 
+    # macOS lacks procfs. Model the fixture checkout's native mount as in the
+    # ext4/9p controls below, while Linux continues to test its actual mountinfo.
+    mount_env: dict[str, str] = {}
+    if sys.platform == "darwin":
+        mountinfo = tmp_path / "mountinfo"
+        mountinfo.write_text("22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n", encoding="utf-8")
+        mount_env["TIER0_MOUNTINFO_PATH"] = str(mountinfo)
+
     def run_sync(
         mode: str, *, pgrep_rc: int, docker_up_fails: int
     ) -> subprocess.CompletedProcess[str]:
@@ -2982,6 +2986,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         pgrep_rc_file.write_text(f"{pgrep_rc}\n", encoding="utf-8")
         fail_count_file.write_text(f"{docker_up_fails}\n", encoding="utf-8")
         env = {
+            **mount_env,
             "HOME": str(fake_home),
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
@@ -3147,6 +3152,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     need_reload_file.write_text("yes\n", encoding="utf-8")
     show_rc_file.write_text("0\n", encoding="utf-8")
     env_e = {
+        **mount_env,
         "HOME": str(fake_home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
@@ -4749,153 +4755,128 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49698749729,
+        "run_id": 49826084146,
         "run_attempt": 1,
-        "head_sha": "489b4b74fdd10269e596b10e2370d7c440fc77c5",
-        "checkout_sha": "489b4b74fdd10269e596b10e2370d7c440fc77c5",
-        "tree_sha": "0e268ceabd60d6af1e776140eb6ac54e7d080308",
-        "completed_at": "2026-12-16T02:19:58Z",
+        "head_sha": "9a2588fe496f6b2734756c9212e04f55021572c8",
+        "checkout_sha": "9a2588fe496f6b2734756c9212e04f55021572c8",
+        "tree_sha": "d1cec5a10b83de2f86afab7a7fb0779682f7e187",
+        "completed_at": "2026-12-16T15:10:26Z",
         "expected_shard_count": 5,
-        "pair_count": 9893,
-        "pairs_sha256": "722e1d2ad5354900977228709cecf2b23c00b8cb24faf256ef40237be7a91e23",
+        "pair_count": 10035,
+        "pairs_sha256": "10cf87266ad93cdb051f55c721e5194ddb4c4041077892190ab06fd48e566ad3",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49698749729,
+                "source_run_id": 49826084146,
                 "shard_index": 1,
-                "job_id": 153090637870,
+                "job_id": 153521603359,
                 "job_conclusion": "success",
-                "artifact_id": 16953094948,
-                "zip_sha256": "7577602336075d76807e4fcff2714c646b3bb52e736e5a707906e237af6bdfdb",
-                "xml_sha256": "180100b4b40146984b0892d99a7a05e34829d9e0a97b229ce758c0a2358f5845",
-                "classed_node_count": 1975,
+                "artifact_id": 17014617928,
+                "zip_sha256": "e867fd9077e1087a7f6ad7a86c46c9e425d5544e0e8489080807ac7114b554b5",
+                "xml_sha256": "fb8c61a8929bc1db1971ff862d3e5f3e69f663594e44dac9a1075c6b291d772d",
+                "classed_node_count": 2004,
                 "shard_pairs_sha256": (
-                    "e47095d191065c5da245397a0d5cfe1894abfd6b20845a0619bdc72c0c7ba4d0"
+                    "597ca69d75d1828f54a36d931ec19adf812839d93032698fd7c10f1d10776879"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49698749729,
+                "source_run_id": 49826084146,
                 "shard_index": 2,
-                "job_id": 153090637800,
+                "job_id": 153521603490,
                 "job_conclusion": "success",
-                "artifact_id": 16955366217,
-                "zip_sha256": "d5e526bd908c34b22d6081a1c76c0fad9dcf3c97fc79e62402a6b0c66ae3b9a0",
-                "xml_sha256": "9ef5e1f6f0dd08fa32e92af2b03d6532220de0c63d26499a655595cb032ab3e3",
-                "classed_node_count": 1974,
+                "artifact_id": 17015756501,
+                "zip_sha256": "1a8ee49e35afa27f60b668a5de15f2afbf904913de388618a7faf92c68ae3786",
+                "xml_sha256": "808067aee933f00a4b685fa1c1683ec022edd95b2e88497e5a926d745145d85c",
+                "classed_node_count": 2013,
                 "shard_pairs_sha256": (
-                    "e66de9bfa69cbcea8c915f78d26cf44ee370035b14d8022c66dd6f82750258c8"
+                    "b25720726f1bb1736153f9e062e75d8b6a216c35c59ab435d6aeb62be833e8e2"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49698749729,
+                "source_run_id": 49826084146,
                 "shard_index": 3,
-                "job_id": 153090637822,
+                "job_id": 153521603538,
                 "job_conclusion": "success",
-                "artifact_id": 16954203415,
-                "zip_sha256": "3b6fc4bd62ae24f556667dceddbc62e1b103b9bd3462e860ef5b5ac38008905f",
-                "xml_sha256": "0fa9fdb8031cb876c838031af3983e11ccfe98e288c897b08985849248b76750",
-                "classed_node_count": 1974,
+                "artifact_id": 17015541056,
+                "zip_sha256": "0369c148508e0ec601b3df14abd61823a0f62c6ddb09e78f600a2ce18abfb4e5",
+                "xml_sha256": "d2bf344f3f2b3f25e2bd2c596e5f9ff32f30ffe4c03c5f8d567caafd82baddfd",
+                "classed_node_count": 2005,
                 "shard_pairs_sha256": (
-                    "71e61f6d0082ac105127122d37017f6dc0d61ba8966ccb85c8433079367f33b5"
+                    "de928412909f163e8ba28c589050645d134670130138d1df0e3d60272c76ce3b"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49698749729,
+                "source_run_id": 49826084146,
                 "shard_index": 4,
-                "job_id": 153090637891,
+                "job_id": 153521603613,
                 "job_conclusion": "success",
-                "artifact_id": 16955022615,
-                "zip_sha256": "c774f9b75f3f632ba7e39d60c626b47e324c748ea4a77a611b4cf5fe35bd2b41",
-                "xml_sha256": "c9f3b4fc146a24d50530f9e94c39acfdd3a381fb364226387630f2d937fe848c",
-                "classed_node_count": 1975,
+                "artifact_id": 17015716113,
+                "zip_sha256": "f36793cb0ca5ccafd53bfd89c249e98601686e57a407d37ce459f5f01efb09e1",
+                "xml_sha256": "cc1dfd99bc0fe2d7b67c22bf26bb921e9b2349672c2cf083fd73fa621b75dd65",
+                "classed_node_count": 2006,
                 "shard_pairs_sha256": (
-                    "b5ab48e9e9ddc30d597eef999e93296fcebd8203e84db376f38a874f9bce5bf2"
+                    "34e676edf57dbb74293c831c81a93a3855544f047f39f1d2e1a404fbe407faf0"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49698749729,
+                "source_run_id": 49826084146,
                 "shard_index": 5,
-                "job_id": 153090637867,
+                "job_id": 153521603312,
                 "job_conclusion": "success",
-                "artifact_id": 16954123891,
-                "zip_sha256": "a6e15e8e6d49142697714b77d4268ba42b77a1908304c053ad1a540d64aa7840",
-                "xml_sha256": "e11de6f4907ee2e0ed642e7776ffefe4b0980569aa445033af0c59dc2a9dd4d4",
-                "classed_node_count": 1995,
+                "artifact_id": 17013737707,
+                "zip_sha256": "e500966844792d19a48d84cc1ecfdc5882d5715cbac23f5e8d14840e7db7c9b1",
+                "xml_sha256": "c72da63761e26a1f321fa9dbbe267d7a04b74e23c5c523e386f699c0041aaba3",
+                "classed_node_count": 2007,
                 "shard_pairs_sha256": (
-                    "42a887203fdbee428e3f8cb09a399e8ef4a540f3ae464672ea1ddd07d55f5d88"
+                    "9fc30319b6428b3c13a4dd9d7d3db93a6197af3781e622363e9c7c07dd6a33ae"
                 ),
             },
         },
-        "provenance_sha256": "743fa66a83ef4f46bb8fae5022fbcc137390a598d76594ccf87db8d2c129667c",
+        "provenance_sha256": "f970260ecca76ed060b12b0483bbbfb50cc32ffef67e960414df55f7f5ef3a22",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            "export TMPDIR=$HOME/.cache/pytest-tmp OMP_NUM_THREADS=1 "
-            "MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 "
-            "POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1; B=$(mktemp -d "
-            '"$TMPDIR/1150b.XXXXXXXX"); export TIER0_DATA_ROOT=$B/data '
-            "SOTA_DATA_ROOT=$B/data TIER0_STATE_ROOT=$B/state "
-            "XDG_CACHE_HOME=$B/cache PYTHONPYCACHEPREFIX=$B/pyc HOME=$B/home "
-            "XDG_CONFIG_HOME=$B/config XDG_STATE_HOME=$B/state "
-            "NUMBA_CACHE_DIR=$B/numba PYTHONPATH=$PWD/src "
-            "PATH=$UV_PROJECT_ENVIRONMENT/bin:$PATH UV_OFFLINE=1; env -u "
-            "INSPECT_LOG_DIR -u TIER0_MARKET_DATA_ROOT -u TIER0_MANIFEST_DIR nice"
-            " -n 19 $UV_PROJECT_ENVIRONMENT/bin/python -m pytest -p no:xdist -p "
-            "no:cacheprovider --basetemp=$B/d "
-            "--junitxml=.github/test-durations-delta.xml tests/test_master1150.py"
-            " tests/test_item1143_publication.py::test_scanner_admission_receipt "
-            "tests/test_item1143_publication.py::test_preserve_both_schema_genera"
-            "tions tests/test_tv_automation.py::test_overnight_display_evidence_a"
-            "nd_schedule tests/test_tv_automation.py::test_console_verifies_four_"
-            "current_scripts_before_sync "
-            "tests/test_tv_automation.py::test_console_paper_rpm_and_scan_failure"
-            ' -q --tb=short && sed -i -E \'s/ hostname="[^"]*"//\' '
-            ".github/test-durations-delta.xml"
+            'env -i PATH="$PWD/.venv/bin:/usr/bin:/bin" HOME="$base" TMPDIR="$TMPDIR" '
+            "LANG=C.UTF-8 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 "
+            "NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 "
+            "VECLIB_MAXIMUM_THREADS=1 NUMBA_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 "
+            "DO_NOT_TRACK=true MLFLOW_DISABLE_TELEMETRY=true "
+            "LITELLM_LOCAL_MODEL_COST_MAP=True nice -n 19 .venv/bin/python -m pytest -p "
+            'no:xdist -p no:cacheprovider --basetemp="$base/pytest" --tb=short -q '
+            "--junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py "
+            '&& sed -i -E \'s/ hostname="[^"]*"//\' .github/test-durations-delta.xml'
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-16T02:27:14Z",
-        "base_pair_count": 9893,
-        "base_pairs_sha256": "722e1d2ad5354900977228709cecf2b23c00b8cb24faf256ef40237be7a91e23",
-        "unchanged_pair_count": 9893,
+        "measured_at": "2026-12-16T22:06:31Z",
+        "base_pair_count": 10035,
+        "base_pairs_sha256": "10cf87266ad93cdb051f55c721e5194ddb4c4041077892190ab06fd48e566ad3",
+        "unchanged_pair_count": 10035,
         "added_node_ids": [
-            "tests/test_item1143_publication.py::test_preserve_both_schema_generations",
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[conflict]"),
-            "tests/test_item1143_publication.py::test_scanner_admission_receipt[halt]",
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[missing]"),
-            "tests/test_item1143_publication.py::test_scanner_admission_receipt[mixed]",
-            "tests/test_item1143_publication.py::test_scanner_admission_receipt[one]",
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[partial]"),
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[rejected]"),
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[rejected_pair]"),
-            "tests/test_item1143_publication.py::test_scanner_admission_receipt[resume]",
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[unverified]"),
-            "tests/test_item1143_publication.py::test_scanner_admission_receipt[valid]",
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[wrong_combined]"),
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[wrong_raw]"),
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[wrong_scan]"),
-            ("tests/test_item1143_publication.py::test_scanner_admission_receipt[wrong_set]"),
-            "tests/test_master1150.py::test_all_rejected_keeps_observations",
-            "tests/test_master1150.py::test_conflict_needs_two_newer_clocks",
-            "tests/test_master1150.py::test_delayed_chunks_and_measured_zeros",
-            "tests/test_master1150.py::test_no_false_cohort",
-            "tests/test_master1150.py::test_pair_order_and_replay",
-            "tests/test_master1150.py::test_rejected_duplicate_display",
-            "tests/test_master1150.py::test_rest_precision_and_sdk_resolution",
-            "tests/test_master1150.py::test_scanner_to_paper",
-            "tests/test_master1150.py::test_sdk_status_latch",
-            "tests/test_master1150.py::test_source_clocks_and_duplicate_rejection",
-            "tests/test_tv_automation.py::test_console_paper_rpm_and_scan_failure",
-            ("tests/test_tv_automation.py::test_console_verifies_four_current_scripts_before_sync"),
-            "tests/test_tv_automation.py::test_overnight_display_evidence_and_schedule",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_adopted_external_position_exit_stays_named_residual_out_of_pnl",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_attributed_fill_on_conflict_do_nothing_never_written_twice",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_backfill_since_anchor_defaults_dry_run_and_reconciles_synthetic_fixture",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_cursor_interruption_between_ledger_and_cursor_both_orders",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_cursor_replay_of_same_page_no_doubled_attribution",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_cursor_same_timestamp_pair_no_lost_or_doubled_attribution",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_cursor_unrecognized_fill_before_recognized_fill_on_same_page",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_entry_hold_recorder_writes_one_record_per_hold",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_matched_publication_shared_generation_refusal_and_pass",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_observer_deferred_publication_avoids_not_checked_during_scan",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_old_format_exit_pyr_and_exit_frac_written_unattributed_in_lane_totals_out_of_per_entry",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_performance_manifest_surfaces_entry_hold_positions_and_unprotected_reason",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_reconcile_fills_attributes_new_exit_pyr_and_exit_frac_and_execution_emits_stem",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_reconcile_fills_attributes_noesis_pyr_add_to_parent_entry",
+            "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py::test_unrecognized_fill_parks_as_open_fault_and_cursor_never_passes_unparked",
         ],
         "removed_node_ids": [],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "792d10139b5dac013adb2e1e7eefbf257b60b3d0a62ab2903a925ad06c0e75b1",
-        "delta_pairs_sha256": "69d795d584e7c79da108692a0ab8614dfe08f1dee0204225d2bc8033a6247ab6",
+        "junit_xml_sha256": "5a86a449457ba9ccb49689e98e5c12bef3c0a42a198162267c0881f03d3b9a14",
+        "delta_pairs_sha256": "9cb87f4d1273cc43d28c69245e5be3527976cc8923549bb53d5d4b96ffb80754",
     },
-    "pair_count": 9922,
-    "pairs_sha256": "cac2e9d6d1996dbd572694595ec0aa4829df71cde1d1653a568005000bad5eae",
-    "provenance_sha256": "004da1c676277bd68ceaaa0e6bbdbdf5eaf8d8bc84d564606604741bc33b51c5",
+    "pair_count": 10050,
+    "pairs_sha256": "1cbd653feaf9f6b98fa80ea7e59d33b4d32ee14bc002ad9a8f0b3b21e66bbb6d",
+    "provenance_sha256": "f34173a5ccf1b9e34997e2929cf28da058b9433f8837aa5367b07dd84324177f",
 }
 
 
@@ -5851,7 +5832,8 @@ def _verify_test_durations_with_github_evidence(
                 f"Shard job {art_name} (job_id={job_id}) did not succeed: "
                 f"status={api_job.get('status')!r} conclusion={api_job.get('conclusion')!r}"
             )
-        expected_shard_label = f"Shard {idx}/{shard_count}"
+        # Match the source run's full denominator (e.g. 5 must not match 50).
+        expected_shard_label = f"(Shard {idx}/{shard_count})"
         if expected_shard_label not in str(api_job.get("name", "")):
             raise ValueError(
                 f"Shard job {job_id} name {api_job.get('name')!r} missing {expected_shard_label!r}"
@@ -6141,7 +6123,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
     assert "obsolete_keys(0)=[]" in hist_msg
 
     # 5. Self-contained synthetic repository with real git history + genuine git clone --depth=1
-    # shallow checkout + real 4-shard JUnit ZIPs (completely decoupled from live provenance!).
+    # shallow checkout + real 10-shard JUnit ZIPs (completely decoupled from live provenance!).
     git = shutil.which("git")
     assert git is not None, "git binary required for shallow-checkout provenance controls"
     live_now = datetime.now(UTC)
@@ -6169,8 +6151,8 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
     mini_art_meta: dict[str, dict[str, Any]] = {}
     base_durations: dict[str, float] = {}
     mini_run_id = 990001
-    for shard_idx in range(1, 5):
-        shard_nodes = base_sorted[(shard_idx - 1) * 4 : shard_idx * 4]
+    for shard_idx in CI_SHARDS:
+        shard_nodes = base_sorted[shard_idx - 1 :: len(CI_SHARDS)]
         xml_path = tmp_path / f"mini-shard-{shard_idx}.xml"
         res = subprocess.run(
             [
@@ -6255,7 +6237,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
             "checkout_sha": anchor_head_sha,
             "tree_sha": anchor_tree_sha,
             "completed_at": fresh_completed_iso,
-            "expected_shard_count": 4,
+            "expected_shard_count": len(CI_SHARDS),
             "pair_count": len(base_durations),
             "pairs_sha256": _compute_test_durations_pairs_sha256(base_durations),
             "junit_artifacts": mini_art_meta,
@@ -6334,7 +6316,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
         _validate_test_durations_provenance(base_durations, _seal_provenance_receipt(mixed_forged))
 
     partial_art = copy.deepcopy(mini_anchor)
-    partial_art["junit_artifacts"].pop("junit-shard-4")
+    partial_art["junit_artifacts"].pop("junit-shard-10")
     for candidate in (partial_art, _seal_provenance_receipt(partial_art)):
         with pytest.raises(ValueError, match="contiguous shards"):
             _validate_test_durations_provenance(base_durations, candidate)

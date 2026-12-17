@@ -170,7 +170,9 @@ def test_micro_404_restart_preserves_stage_through_late_parent_and_flat_close(
     assert candidate.entry_authority == "OPERATOR_CONFIRMED"
     assert pf.is_micro_live_origin(candidate.reverse_origin)
     # A tier-one score avoids the independent missing-score and tier-three clamps.
-    monkeypatch.setattr(ex, "_lookup_mover_context", lambda *_: ({"symbol": "NVDA"}, None, []))
+    (tmp_path / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps({"generated_at_utc": sim.now.isoformat(), "entries": [{"symbol": "NVDA"}]})
+    )
     monkeypatch.setattr(
         ex,
         "evaluate_mtf_decisive_entry",

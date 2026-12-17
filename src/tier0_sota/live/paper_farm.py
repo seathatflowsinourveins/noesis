@@ -94,6 +94,7 @@ from tier0_sota.sim_modules import (
 _PAPER_FARM_RUNNER_ID = f"paper-farm-{os.getpid()}-{uuid4().hex[:8]}"
 
 __all__ = [
+    "ADOPTED_EXTERNAL_RESIDUAL_STATUS",
     "ALPACA_LANE_PROFILES",
     "ALPACA_LIVE_LANE_PROFILES",
     "ALPACA_PAPER_DEFAULT_MAX_RPM",
@@ -120,6 +121,9 @@ __all__ = [
     "TIER0_LIVE_DYNAMIC_CONFIDENCE_SIZING_ENABLED",
     "TIER0_LIVE_MICRO_1SHARE_ENABLED",
     "TIGHT_NATR_MAX",
+    "UNATTRIBUTED_LEGACY_EXIT_QUOTE_STATUS",
+    "UNATTRIBUTED_LEGACY_EXIT_STATUS",
+    "UNRECOGNIZED_FILL_PARK_REASON",
     "WIDE_NATR_MIN",
     "AlpacaLiveClients",
     "AlpacaLiveVenueCoordinator",
@@ -943,6 +947,8 @@ class TcaFillRecord(BaseModel):
     execution_id: str | None = None
     taken_under_paper_breaker_override: bool = False
     causal_quote_status: str | None = None
+    attribution_status: str | None = None
+    owner_client_order_id: str | None = None
 
 
 def _to_finite_decimal(value: Decimal | float | int | str, name: str) -> Decimal:
@@ -1061,6 +1067,8 @@ def compute_tca_record(
     execution_id: str | None = None,
     taken_under_paper_breaker_override: bool = False,
     causal_quote_status: str | None = None,
+    attribution_status: str | None = None,
+    owner_client_order_id: str | None = None,
 ) -> TcaFillRecord:
     """Compute an exact Decimal Perold (1988) TCA record for a confirmed fill.
 
@@ -1173,6 +1181,16 @@ def compute_tca_record(
         execution_id=execution_id.strip() if execution_id and execution_id.strip() else None,
         taken_under_paper_breaker_override=bool(taken_under_paper_breaker_override),
         causal_quote_status=quote_status,
+        attribution_status=(
+            attribution_status.strip()
+            if attribution_status and attribution_status.strip()
+            else None
+        ),
+        owner_client_order_id=(
+            owner_client_order_id.strip()
+            if owner_client_order_id and owner_client_order_id.strip()
+            else None
+        ),
     )
 
 
@@ -1362,6 +1380,9 @@ def ensure_wire_table(conn: duckdb.DuckDBPyConnection) -> None:
         "limit_price DOUBLE, stop_price DOUBLE, session VARCHAR, "
         "status VARCHAR, pnl_usd DOUBLE)"
     )
+    conn.execute(
+        "ALTER TABLE paper_wire_orders ADD COLUMN IF NOT EXISTS pyramid_scan_generation VARCHAR"
+    )
 
 
 def ensure_tca_table(conn: duckdb.DuckDBPyConnection) -> None:
@@ -1387,6 +1408,10 @@ def ensure_tca_table(conn: duckdb.DuckDBPyConnection) -> None:
     # NULL for every fill with a causal arrival quote; ``MISSING_CAUSAL_QUOTE_AFTER_GRACE`` for an
     # owned fill recorded without one (its arrival price and IS figures are NULL, never zero).
     conn.execute("ALTER TABLE paper_tca_fills ADD COLUMN IF NOT EXISTS causal_quote_status VARCHAR")
+    conn.execute("ALTER TABLE paper_tca_fills ADD COLUMN IF NOT EXISTS attribution_status VARCHAR")
+    conn.execute(
+        "ALTER TABLE paper_tca_fills ADD COLUMN IF NOT EXISTS owner_client_order_id VARCHAR"
+    )
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS paper_fill_execution "
         "ON paper_tca_fills(account, execution_id)"
@@ -1458,6 +1483,15 @@ INTEGRITY_ERROR_PARK_REASON = "integrity_error_parked"
 # The ``paper_tca_fills.causal_quote_status`` of an owned fill recorded after the bounded wait for
 # a causal arrival quote ran out and the broker still holds none.
 MISSING_CAUSAL_QUOTE_AFTER_GRACE = "MISSING_CAUSAL_QUOTE_AFTER_GRACE"
+
+# Item 1027: open fault reason when a broker fill remains unrecognized after attribution.
+UNRECOGNIZED_FILL_PARK_REASON = "unrecognized_fill"
+# Item 1027: attribution_status values for old-format exit-pyr-/exit-frac- fills (counted in lane
+# totals, excluded from per-arm/per-entry figures) and adopted external position exits (named
+# residuals excluded from P&L).
+UNATTRIBUTED_LEGACY_EXIT_STATUS = "unattributed"
+UNATTRIBUTED_LEGACY_EXIT_QUOTE_STATUS = "UNATTRIBUTED_LEGACY_EXIT_ID"
+ADOPTED_EXTERNAL_RESIDUAL_STATUS = "adopted_external_residual"
 
 
 def _apply_inventory_parity_status(
@@ -1560,10 +1594,11 @@ def persist_tca_record_duckdb(
             "fill_price, horizon_price, delay_bps, execution_bps, implementation_shortfall_bps, "
             "commission_usd, commission_bps, borrow_fee_usd, borrow_bps, opportunity_bps, "
             "total_net_cost_bps, total_is_usd, borrow_tier, borrow_days, markout_60s_bps, "
-            "execution_id, taken_under_paper_breaker_override, causal_quote_status"
+            "execution_id, taken_under_paper_breaker_override, causal_quote_status, "
+            "attribution_status, owner_client_order_id"
             ") VALUES ("
             "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, "
-            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+            "?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
             " ON CONFLICT (account, execution_id) DO NOTHING RETURNING broker_order_id",
             (
                 record.ts_utc,
@@ -1597,6 +1632,8 @@ def persist_tca_record_duckdb(
                 record.execution_id,
                 bool(record.taken_under_paper_breaker_override),
                 record.causal_quote_status,
+                record.attribution_status,
+                record.owner_client_order_id,
             ),
         )
         inserted = conn.fetchone() is not None
@@ -8028,23 +8065,20 @@ class AlpacaPaperLane:
         row: tuple[Any, ...],
         *,
         conn: duckdb.DuckDBPyConnection | None = None,
+        pyramid_scan_generation: str | None = None,
     ) -> None:
+        insert = "INSERT INTO paper_wire_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
+        values = (*row, pyramid_scan_generation)
         active_conn = conn if conn is not None else self._batch_conn
         if active_conn is not None:
             if active_conn is not self._batch_conn:
                 ensure_wire_table(active_conn)
-            active_conn.execute(
-                "INSERT INTO paper_wire_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                row,
-            )
+            active_conn.execute(insert, values)
             return
         self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
         with open_bounded_duckdb(self.duckdb_path) as owned_conn:
             ensure_wire_table(owned_conn)
-            owned_conn.execute(
-                "INSERT INTO paper_wire_orders VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                row,
-            )
+            owned_conn.execute(insert, values)
 
     def submit_guarded_entry(
         self,
@@ -8072,6 +8106,7 @@ class AlpacaPaperLane:
         lineage_depth: int = 0,
         macro_regime: int | None = None,
         reverse_decision: Mapping[str, Any] | None = None,
+        reverse_scan_decision: Mapping[str, Any] | None = None,
         handoff_pending: bool = False,
         entry_plan: PaperLaneEntryPlan | None = None,
         entry_limit_override: Decimal | None = None,
@@ -8571,10 +8606,15 @@ class AlpacaPaperLane:
             json.dumps(
                 {
                     "reconcile_reverse_decision": reverse_decision,
+                    **(
+                        {"reverse_scan_decision": reverse_scan_decision}
+                        if reverse_scan_decision
+                        else {}
+                    ),
                     **({"pending_entry_cid": client_order_id} if handoff_pending else {}),
                 }
             )
-            if reverse_decision is not None or handoff_pending
+            if reverse_decision is not None or reverse_scan_decision is not None or handoff_pending
             else None,
             taken_under_override,
             eff_auto_buy_mode,
@@ -8928,6 +8968,8 @@ class AlpacaPaperLane:
         taken_under_paper_breaker_override: bool | None = None,
         lock_attempts: int | None = None,
         causal_quote_status: str | None = None,
+        attribution_status: str | None = None,
+        owner_client_order_id: str | None = None,
     ) -> TcaFillRecord:
         """Confirm a broker fill, increment confirmed fill counter, and persist TCA to DuckDB.
 
@@ -8976,6 +9018,8 @@ class AlpacaPaperLane:
             ts_utc=ts_utc,
             taken_under_paper_breaker_override=eff_override,
             causal_quote_status=causal_quote_status,
+            attribution_status=attribution_status,
+            owner_client_order_id=owner_client_order_id,
         )
         if execution_id:
             record = record.model_copy(update={"execution_id": execution_id})
@@ -9435,6 +9479,7 @@ class AlpacaPaperLane:
         reconcile_parked_fills_count: int | None = None,
         reconcile_cycle: Mapping[str, Any] | None = None,
         inventory_parity: Mapping[str, Any] | None = None,
+        publication_generation_id: str | None = None,
     ) -> dict[str, Any]:
         with _status_file_lock(self.status_path):
             return self._write_status_locked(
@@ -9447,6 +9492,7 @@ class AlpacaPaperLane:
                 reconcile_parked_fills_count=reconcile_parked_fills_count,
                 reconcile_cycle=reconcile_cycle,
                 inventory_parity=inventory_parity,
+                publication_generation_id=publication_generation_id,
             )
 
     def _write_status_locked(
@@ -9461,6 +9507,7 @@ class AlpacaPaperLane:
         reconcile_parked_fills_count: int | None,
         reconcile_cycle: Mapping[str, Any] | None,
         inventory_parity: Mapping[str, Any] | None = None,
+        publication_generation_id: str | None = None,
     ) -> dict[str, Any]:
         eq_val = float(equity if equity is not None else self.start_equity)
         prior: dict[str, Any] = {}
@@ -9631,6 +9678,10 @@ class AlpacaPaperLane:
             payload["integrity_error_parked_fills_count"] = integrity_parked["total"]
             payload["integrity_error_parked_unresolved_count"] = integrity_parked["unresolved"]
             _apply_inventory_parity_status(payload, inventory_parity)
+            if isinstance(publication_generation_id, str) and publication_generation_id.strip():
+                payload["publication_generation_id"] = publication_generation_id.strip()
+            elif inventory_parity is None:
+                payload.pop("publication_generation_id", None)
         effective_clean = False if eff_parked_count > 0 else reconcile_clean
         if effective_clean is True:
             payload["reconcile_faults"] = 0
@@ -9652,7 +9703,11 @@ class AlpacaPaperLane:
         return payload
 
     def stamp_inventory_parity(
-        self, inventory_parity: Mapping[str, Any], *, expected_observer_utc: str | None = None
+        self,
+        inventory_parity: Mapping[str, Any],
+        *,
+        expected_observer_utc: str | None = None,
+        publication_generation_id: str | None = None,
     ) -> dict[str, Any]:
         """Write a broker-vs-ledger inventory check into the lane status this cycle wrote.
 
@@ -9674,6 +9729,8 @@ class AlpacaPaperLane:
             ):
                 return {}
             _apply_inventory_parity_status(doc, inventory_parity)
+            if isinstance(publication_generation_id, str) and publication_generation_id.strip():
+                doc["publication_generation_id"] = publication_generation_id.strip()
             _atomic_write_json(self.status_path, doc)
             return doc
 
@@ -10197,6 +10254,7 @@ class IbkrPaperAdapter:
         ssr_active: bool = False,
         best_bid: Decimal | None = None,
         ssr_uptick_exempt: bool = False,
+        reverse_scan_decision: Mapping[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Submit a guarded paper order natively through the NautilusTrader IBKR submitter."""
         if not self.paper_only or self.live_execution_enabled:
@@ -10311,6 +10369,7 @@ class IbkrPaperAdapter:
             now_utc=ref_now,
             trailing_schedule=sched,
             limit_collar_bps=float(prof.limit_collar_bps),
+            reverse_scan_decision=reverse_scan_decision,
         )
         self._sync_submitter_counters()
         if res.get("admitted") is True:

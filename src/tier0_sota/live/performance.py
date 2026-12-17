@@ -50,12 +50,14 @@ from tier0_sota.live.genai_model_labels import (
 )
 from tier0_sota.live.paper_farm import (
     _NY_TZ,
+    ADOPTED_EXTERNAL_RESIDUAL_STATUS,
     ALPACA_LANE_PROFILES,
     IBKR_PAPER_ACCOUNT,
     INTEGRITY_ERROR_PARK_REASON,
     NON_TCA_PARKED_RESOLUTION_REASONS,
     TEST_ORDER_FILL_RESOLUTION_REASONS,
     UNATTRIBUTABLE_FILL_RESOLUTION_REASONS,
+    UNATTRIBUTED_LEGACY_EXIT_STATUS,
     _duckdb_filename,
     count_non_tca_resolved_parked_fills,
     daily_fuse_tripped,
@@ -414,6 +416,7 @@ PRE_ANCHOR_NO_FILLS = "NO_PRE_ANCHOR_FILLS"
 PRE_ANCHOR_NO_FLAT_ANCHOR = "NO_FLAT_ANCHOR"
 ANCHORED_CLASSIFIED_TEST_FILL = "classified_test_fill"
 ANCHORED_ADOPTED_TEST_EXIT_RESIDUAL = "adopted_test_exit_residual"
+ANCHORED_ADOPTED_EXTERNAL_RESIDUAL = "adopted_external_residual"
 # Share deltas at or below this are floating-point dust, not a divergence.
 INVENTORY_PARITY_DUST_SHARES = Decimal("0.000001")
 # A naive ledger timestamp carries no offset; it is placed before the anchor only when it is
@@ -636,6 +639,17 @@ def compute_anchored_lane_accounting(
                 else:
                     partial_exclusion_match = True
                 break
+        if (
+            classification is None
+            and not partial_exclusion_match
+            and (
+                str(row.get("attribution_status") or "").strip().lower()
+                == ADOPTED_EXTERNAL_RESIDUAL_STATUS
+                or str(row.get("owner_client_order_id") or "").strip().startswith("adopted-")
+            )
+        ):
+            classification = ANCHORED_ADOPTED_EXTERNAL_RESIDUAL
+            audit_ref = "ITEM-1027"
         if (
             classification is None
             and not partial_exclusion_match
@@ -971,6 +985,8 @@ _ANCHOR_LEDGER_COLUMNS: tuple[str, ...] = (
     "fill_price",
     "commission_usd",
     "borrow_fee_usd",
+    "attribution_status",
+    "owner_client_order_id",
 )
 
 
@@ -1319,23 +1335,41 @@ def _populate_duckdb_counts(
             ovr_flag = bool(_col(row, "taken_under_paper_breaker_override", False))
             if ovr_flag:
                 override_fills_n += 1
-            fill_details.append(
-                {
-                    "ts_utc": str(_col(row, "ts_utc") or ""),
-                    "account": str(_col(row, "account", "") or ""),
-                    "broker_order_id": str(_col(row, "broker_order_id") or ""),
-                    "symbol": str(_col(row, "symbol") or "").strip().upper(),
-                    "side": str(_col(row, "side") or "").strip().upper(),
-                    "filled_qty": _to_dec(qty_v) if qty_v is not None else Decimal("1"),
-                    "fill_price": _to_dec(fpx_v) if fpx_v is not None else _DEC_ZERO,
-                    "execution_bps": _to_dec(exec_v) if exec_v is not None else _DEC_ZERO,
-                    "delay_bps": _to_dec(delay_v) if delay_v is not None else _DEC_ZERO,
-                    "commission_usd": _to_dec(comm_v) if comm_v is not None else _DEC_ZERO,
-                    "borrow_fee_usd": _to_dec(borrow_v) if borrow_v is not None else _DEC_ZERO,
-                    "is_bps": is_d,
-                    "taken_under_paper_breaker_override": ovr_flag,
-                }
+            attr_status_raw = _col(row, "attribution_status")
+            attr_status = (
+                str(attr_status_raw).strip().lower()
+                if isinstance(attr_status_raw, str) and attr_status_raw.strip()
+                else None
             )
+            owner_cid_raw = _col(row, "owner_client_order_id")
+            owner_cid = (
+                str(owner_cid_raw).strip()
+                if isinstance(owner_cid_raw, str) and owner_cid_raw.strip()
+                else None
+            )
+            is_adopted_residual = attr_status == ADOPTED_EXTERNAL_RESIDUAL_STATUS or (
+                owner_cid is not None and owner_cid.startswith("adopted-")
+            )
+            if not is_adopted_residual:
+                fill_details.append(
+                    {
+                        "ts_utc": str(_col(row, "ts_utc") or ""),
+                        "account": str(_col(row, "account", "") or ""),
+                        "broker_order_id": str(_col(row, "broker_order_id") or ""),
+                        "symbol": str(_col(row, "symbol") or "").strip().upper(),
+                        "side": str(_col(row, "side") or "").strip().upper(),
+                        "filled_qty": _to_dec(qty_v) if qty_v is not None else Decimal("1"),
+                        "fill_price": _to_dec(fpx_v) if fpx_v is not None else _DEC_ZERO,
+                        "execution_bps": _to_dec(exec_v) if exec_v is not None else _DEC_ZERO,
+                        "delay_bps": _to_dec(delay_v) if delay_v is not None else _DEC_ZERO,
+                        "commission_usd": _to_dec(comm_v) if comm_v is not None else _DEC_ZERO,
+                        "borrow_fee_usd": _to_dec(borrow_v) if borrow_v is not None else _DEC_ZERO,
+                        "is_bps": is_d,
+                        "taken_under_paper_breaker_override": ovr_flag,
+                        "attribution_status": attr_status,
+                        "unattributed_legacy_exit": attr_status == UNATTRIBUTED_LEGACY_EXIT_STATUS,
+                    }
+                )
             anchor_rows.append({name: _col(row, name) for name in _ANCHOR_LEDGER_COLUMNS})
         out["anchor_ledger_rows"] = anchor_rows
         out["tca_null_is_fills_count"] = null_is_n
@@ -2421,6 +2455,122 @@ def build_combined_realized_pnl_completeness(
     }
 
 
+def verify_matched_publication_pair(
+    manifest_dir: Path,
+    *,
+    accounts: Sequence[str] = tuple(ALPACA_LANE_PROFILES),
+) -> dict[str, Any]:
+    """Verify that the performance manifest and every lane status share one generation id.
+
+    Fail-closed: refuses whenever ``publication_generation_id`` is missing, empty, or
+    disagrees between ``paper_farm_live_performance_manifest.json``, any lane status file,
+    or its ``per_lane[acct]`` mirror.
+    """
+    base = Path(manifest_dir)
+    perf = _read_json_safe(base / "paper_farm_live_performance_manifest.json")
+    perf_gen_raw = perf.get("publication_generation_id")
+    perf_gen = (
+        perf_gen_raw.strip() if isinstance(perf_gen_raw, str) and perf_gen_raw.strip() else None
+    )
+    if perf_gen is None:
+        return {
+            "ok": False,
+            "reason": "publication_generation_missing",
+            "publication_generation_id": None,
+            "mismatched_lanes": list(accounts),
+        }
+    per_lane = perf.get("per_lane")
+    per_lane_map = per_lane if isinstance(per_lane, Mapping) else {}
+    mismatched: list[str] = []
+    missing_lanes: list[str] = []
+    for acct in accounts:
+        lane_doc = _read_json_safe(base / f"{acct.lower()}_live_automation_status.json")
+        lane_gen_raw = lane_doc.get("publication_generation_id")
+        lane_gen = (
+            lane_gen_raw.strip() if isinstance(lane_gen_raw, str) and lane_gen_raw.strip() else None
+        )
+        proof_doc = per_lane_map.get(acct)
+        proof_gen_raw = (
+            proof_doc.get("publication_generation_id") if isinstance(proof_doc, Mapping) else None
+        )
+        proof_gen = (
+            proof_gen_raw.strip()
+            if isinstance(proof_gen_raw, str) and proof_gen_raw.strip()
+            else None
+        )
+        if lane_gen is None or proof_gen is None:
+            missing_lanes.append(acct)
+            mismatched.append(acct)
+        elif lane_gen != perf_gen or proof_gen != perf_gen:
+            mismatched.append(acct)
+    if mismatched:
+        reason = (
+            "publication_generation_missing"
+            if len(missing_lanes) == len(mismatched)
+            else "publication_generation_mismatch"
+        )
+        return {
+            "ok": False,
+            "reason": reason,
+            "publication_generation_id": perf_gen,
+            "mismatched_lanes": mismatched,
+        }
+    return {
+        "ok": True,
+        "reason": "ok",
+        "publication_generation_id": perf_gen,
+        "mismatched_lanes": [],
+    }
+
+
+def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> dict[str, Any]:
+    """Surface ``entry_hold.positions`` and ``unprotected_reason`` from supervisor & coverage."""
+    raw_eh = worker.get("entry_hold")
+    eh = raw_eh if isinstance(raw_eh, Mapping) else {}
+    positions: list[str] = [str(p).strip() for p in (eh.get("positions") or ()) if str(p).strip()]
+    reasons_by_pos: dict[str, str] = {}
+    raw_reasons = eh.get("unprotected_reasons")
+    if isinstance(raw_reasons, Mapping):
+        for k, v in raw_reasons.items():
+            key_s = str(k).strip()
+            val_s = str(v).strip() if v is not None else ""
+            if key_s and val_s:
+                reasons_by_pos[key_s] = val_s
+    coverage = _read_json_safe(manifest_dir / "lossless_coverage_manifest.json")
+    if not positions and isinstance(coverage.get("entry_hold_positions"), list):
+        positions = [str(p).strip() for p in coverage["entry_hold_positions"] if str(p).strip()]
+    pos_set = set(positions)
+    table = coverage.get("share_protection_table")
+    if isinstance(table, list):
+        for row in table:
+            if not isinstance(row, Mapping):
+                continue
+            key_s = (
+                f"{str(row.get('account') or '').strip()}:{str(row.get('symbol') or '').strip()}"
+            )
+            if pos_set and key_s not in pos_set:
+                continue
+            raw_r = row.get("unprotected_reason") or row.get("owner_criterion_held_transition")
+            if raw_r is not None and str(raw_r).strip() and key_s not in reasons_by_pos:
+                reasons_by_pos[key_s] = str(raw_r).strip()
+    unique_reasons = sorted(set(reasons_by_pos.values()))
+    summary_reason: str | None = (
+        unique_reasons[0]
+        if len(unique_reasons) == 1
+        else (", ".join(unique_reasons) if unique_reasons else None)
+    )
+    return {
+        "held": bool(eh.get("held") is True),
+        "cause": eh.get("cause"),
+        "since_utc": eh.get("since_utc"),
+        "positions": positions,
+        "unprotected_reason": summary_reason,
+        "unprotected_reasons": dict(sorted(reasons_by_pos.items())),
+        "holds_total": int(eh.get("holds_total") or 0),
+        "last_cleared_utc": eh.get("last_cleared_utc"),
+    }
+
+
 def verify_lane_inventory_parity(
     duckdb_path: Path,
     account: str,
@@ -2831,6 +2981,7 @@ class PaperPerformanceAggregator:
         live_positions_checked_at_utc: Mapping[str, datetime | str] | None = None,
         flat_anchors: Mapping[str, datetime | str | None] | None = None,
         anchored_exclusions: Sequence[AnchoredFillExclusion] | None = None,
+        publication_generation_id: str | None = None,
     ) -> dict[str, Any]:
         metrics, samples = self._collect_lane_with_samples(
             account,
@@ -2860,6 +3011,7 @@ class PaperPerformanceAggregator:
         live_positions_checked_at_utc: Mapping[str, datetime | str] | None = None,
         flat_anchors: Mapping[str, datetime | str | None] | None = None,
         anchored_exclusions: Sequence[AnchoredFillExclusion] | None = None,
+        publication_generation_id: str | None = None,
     ) -> dict[str, Any]:
         """Aggregate the lanes into the performance manifest and the FINOS export.
 
@@ -3230,8 +3382,15 @@ class PaperPerformanceAggregator:
         # Audit 799: anchored accounting, broker-vs-ledger inventory parity and the fail-closed
         # completeness verdict, per lane and combined. Additive: every figure above keeps its
         # meaning (the whole ledger, pre-anchor rows included).
+        resolved_pub_gen = (
+            publication_generation_id.strip()
+            if isinstance(publication_generation_id, str) and publication_generation_id.strip()
+            else None
+        )
         for acct, block in completeness_blocks.items():
             lanes[acct].update(_public_completeness_fields(block))
+            if resolved_pub_gen is not None and acct in ALPACA_LANE_PROFILES:
+                lanes[acct]["publication_generation_id"] = resolved_pub_gen
         combined_completeness = build_combined_realized_pnl_completeness(completeness_blocks)
         combined.update(combined_completeness)
         if combined_completeness["realized_pnl_completeness_verified"] is not True:
@@ -3291,14 +3450,23 @@ class PaperPerformanceAggregator:
             expected_source_ids=eff_source_ids,
             expected_content_sha256=eff_expected_sha,
         )
+        entry_hold_surface = _build_entry_hold_surface(self.manifest_dir, worker)
         manifest: dict[str, Any] = {
             "schema_version": "tier0.paper-farm-live-performance.v1",
             "generated_at_utc": now_iso,
+            **(
+                {"publication_generation_id": resolved_pub_gen}
+                if resolved_pub_gen is not None
+                else {}
+            ),
             "paper_only": True,
             "live_execution_enabled": False,
             "paper_live_deployed": deployed,
             "paper_live_deployed_blockers": deployed_blockers,
             "execution_status": worker.get("status"),
+            "entry_hold": entry_hold_surface,
+            "entry_hold_positions": list(entry_hold_surface["positions"]),
+            "unprotected_reason": entry_hold_surface["unprotected_reason"],
             "alpaca_venue_profile": alpaca_vp,
             "combined_max_rpm": combined_max_rpm,
             "configured_max_rpm": configured_max_rpm,
@@ -6065,6 +6233,7 @@ def aggregate_paper_farm_performance(
     live_positions_checked_at_utc: Mapping[str, datetime | str] | None = None,
     flat_anchors: Mapping[str, datetime | str | None] | None = None,
     anchored_exclusions: Sequence[AnchoredFillExclusion] | None = None,
+    publication_generation_id: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate Paper Farm performance manifest, TCA summary, FINOS/OpenBB & telemetry."""
     return PaperPerformanceAggregator(manifest_dir, duckdb_glob=duckdb_glob).aggregate(
@@ -6082,6 +6251,7 @@ def aggregate_paper_farm_performance(
         live_positions_checked_at_utc=live_positions_checked_at_utc,
         flat_anchors=flat_anchors,
         anchored_exclusions=anchored_exclusions,
+        publication_generation_id=publication_generation_id,
     )
 
 

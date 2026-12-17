@@ -1396,26 +1396,39 @@ def _observe_farm(tmp_path: Path, positions: dict[str, Any]) -> paper_farm.Paper
 def test_item1027_unclaimed_fill_advances_cursor_but_fails_inventory(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Updated for Item 1027 (B-1027w): unrecognized fills park as open faults before cursor move.
+
+    Previously this test encoded the old skip behavior (reconcile_clean=True, no parked row).
+    Under Item 1027 an unrecognized fill still logs ``unclaimed_fill`` and never writes to
+    ``paper_tca_fills``, but is parked as an open ``unrecognized_fill`` fault atomically with
+    the cursor advance so ``reconcile_clean`` is False and ``reconcile_status`` is FAILING.
+    """
     order = _order("external", "unclaimed", symbol="SYN", side="buy", at=T0)
     fill = _fill("event", order.id, symbol="SYN", side="buy", at=T0)
     lane = _lane(tmp_path, _Broker({order.id: order}, [fill]), PA3)
     _seed_decisions(lane.duckdb_path, [("unrelated", "OTHER", "LONG")])
     assert runner.reconcile_fills(lane, _Quotes()) == 0
     outcome = runner.last_reconcile_outcome(lane)
-    assert outcome and outcome["reconcile_clean"] and outcome["reconcile_caught_up"]
+    assert outcome and not outcome["reconcile_clean"] and outcome["reconcile_caught_up"]
+    assert outcome["reconcile_parked_fills_count"] == 1
     cursor = _cursor(lane.duckdb_path, PA3)
     assert cursor and cursor[0] == fill["id"]
-    assert not _parked(lane.duckdb_path) and not _tca_ids(lane.duckdb_path)
+    parked = _parked(lane.duckdb_path)
+    assert set(parked) == {fill["id"]}
+    assert parked[fill["id"]]["reason"] == paper_farm.UNRECOGNIZED_FILL_PARK_REASON
+    assert parked[fill["id"]]["resolved_at_utc"] is None
+    assert not _tca_ids(lane.duckdb_path)
     parity = runner._observe_lane_inventory_parity(
         lane, {"SYN": Decimal(1)}, checked_at=T0, inventory_checks={}
     )
     status = lane.write_status(
         observation=True,
         reconcile_clean=outcome["reconcile_clean"],
+        reconcile_parked_fills_count=outcome["reconcile_parked_fills_count"],
         reconcile_cycle=outcome,
         inventory_parity=parity,
     )
-    assert status["reconcile_status"] == "OK" and status["reconcile_faults"] == 0
+    assert status["reconcile_status"] == "FAILING" and status["reconcile_faults"] >= 1
     assert (
         not status["inventory_parity_ok"] and status["inventory_parity_reason"] == "share_mismatch"
     )
