@@ -4905,7 +4905,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T20:17:01Z",
+        "measured_at": "2026-12-17T21:09:32Z",
         "base_pair_count": 11177,
         "base_pairs_sha256": "65bea9a7e487af0ee857957b612754927d3ccc431c064f4ffa49a05ebbc7b085",
         "unchanged_pair_count": 11177,
@@ -4998,6 +4998,50 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave48_turning_point_meta_trend_manifest.py::test_sealed_holdout_ut"
                 "c_and_et_and_pandera_fail_closed"
             ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_01_catalyst_exact_ns"
+                "_pit_rejects_plus_1ns_lookahead"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_02_catalyst_sealed_h"
+                "oldout_excluded_before_materialization"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_03_rw_withdrawal_req"
+                "uires_exact_matching_file_number"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_04_sec_schedule_pres"
+                "erves_same_day_item_302_and_item_202"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_05_allow_network_fal"
+                "se_never_touches_eightk_items_or_html"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_06_and_07_catalyst_b"
+                "udget_and_injected_lm_guards"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_08_convergence_gate_"
+                "rejects_executable_banlist_call"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_09_monitor_strips_se"
+                "aled_holdout_market_fields"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_10_and_11_turning_po"
+                "int_clock_and_cross_symbol_isolation"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_11_midpoint_shadow_r"
+                "ejects_foreign_symbol_prints"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_12_tv_console_reject"
+                "s_all_banned_broker_and_cdp_ports"
+            ),
         ],
         "removed_node_ids": [],
         "command": (
@@ -5008,15 +5052,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_w53_dec17_eval_builder_and_adrs.py "
             "tests/test_wave36_zero_legacy_and_eval_builder_ci.py "
             "tests/test_wave39_midpoint_passive_shadow.py "
-            "tests/test_wave48_turning_point_meta_trend_manifest.py"
+            "tests/test_wave48_turning_point_meta_trend_manifest.py "
+            "tests/test_wave6_sentinel_r1_12_p1_closure.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "5fc8619264685ece863bfbd76395e76c81ff3cbd63c3c616362b8434a7fa7b3c",
-        "delta_pairs_sha256": "95f8612930ce2db0ac0f66f04f3bb3baf275105568a3273a02a2227b9772913a",
+        "junit_xml_sha256": "04f52982f1e3b1e9e8a7fc2b6ff10aacf619e269d8146bfffc621f2edcc8b2a3",
+        "delta_pairs_sha256": "7ae12f2324f9518a83406640bf4ccb164d3999d3b1f874352feae1f1fb1c43e1",
     },
-    "pair_count": 11199,
-    "pairs_sha256": "593f299ef6025f3ba28e978da12f9d2f2fedfed84851e725a7eb87b1ae514a24",
-    "provenance_sha256": "286a3d4b0a98796df722eca4340b704e5958145b0933678b5f2cba4a738a5b34",
+    "pair_count": 11210,
+    "pairs_sha256": "0164ffd643e2abe0dd52dc091e9c6f3f45611ec7876db16bf39f11686b4d3b70",
+    "provenance_sha256": "ea964e4830d12bba5fd105133250f43ae9ac158ab3c8a2b3beb82f9398cef3f0",
 }
 
 

@@ -888,6 +888,38 @@ def manifest_entries_to_polars(manifest: TurningPointMetaTrendManifest) -> pl.Da
     return validated
 
 
+def _utc_datetime_to_ns(dt: datetime) -> int:
+    dt_utc = dt.astimezone(UTC)
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    delta = dt_utc - epoch
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1_000
+
+
+def _assert_frame_symbol_matches(df: pl.DataFrame, *, expected_symbol: str, label: str) -> None:
+    """Fail closed if a SIP trade/quote DataFrame carries any foreign/blank symbol column rows."""
+    for col_name in ("symbol", "ticker"):
+        if col_name not in df.columns:
+            continue
+        for raw_val in df.get_column(col_name).to_list():
+            if not isinstance(raw_val, str) or raw_val.strip().upper() != expected_symbol:
+                raise ValueError(
+                    f"Cross-symbol contamination on {label}.{col_name}: "
+                    f"expected {expected_symbol!r}, observed {raw_val!r}"
+                )
+
+
+def _assert_frame_not_after_manifest_clock(df: pl.DataFrame, *, max_ts_ns: int, label: str) -> None:
+    """Fail closed if any SIP observation is timestamped after manifest generated_at_utc."""
+    if df.is_empty() or "ts_ns" not in df.columns:
+        return
+    max_obs = df.get_column("ts_ns").max()
+    if isinstance(max_obs, int) and max_obs > max_ts_ns:
+        raise ValueError(
+            f"Causal clock violation on {label}: observation ts_ns={max_obs} "
+            f"exceeds manifest generated_at_utc ns={max_ts_ns}"
+        )
+
+
 def build_turning_point_meta_trend_manifest(
     inputs: Sequence[TurningPointSymbolInput],
     *,
@@ -901,6 +933,11 @@ def build_turning_point_meta_trend_manifest(
     risk_sha = verify_risk_kernel_sha256()
     tv_surface = build_tv_upstream_turning_point_surface(repo_root=repo_root)
 
+    gen_dt = generated_at_utc if generated_at_utc is not None else datetime.now(UTC)
+    if gen_dt.tzinfo is None or gen_dt.utcoffset() is None:
+        raise ValueError("generated_at_utc must be timezone-aware")
+    gen_ns = _utc_datetime_to_ns(gen_dt)
+
     seen_symbols: set[str] = set()
     snapshots_by_symbol: dict[str, SubSecondIgnitionSnapshot] = {}
 
@@ -909,8 +946,25 @@ def build_turning_point_meta_trend_manifest(
             raise ValueError(f"Duplicate symbol in turning-point manifest inputs: {item.symbol!r}")
         seen_symbols.add(item.symbol)
 
+        if item.as_of_ns > gen_ns:
+            raise ValueError(
+                f"Causal clock violation for {item.symbol!r}: as_of_ns={item.as_of_ns} "
+                f"exceeds manifest generated_at_utc ns={gen_ns}"
+            )
         assert_not_in_sealed_holdout_ns(item.as_of_ns, label=f"{item.symbol}:as_of_ns")
         v_trades, v_quotes = validate_sip_inputs_pandera(item.trades, item.quotes)
+        _assert_frame_symbol_matches(
+            v_trades, expected_symbol=item.symbol, label=f"{item.symbol}:trades"
+        )
+        _assert_frame_symbol_matches(
+            v_quotes, expected_symbol=item.symbol, label=f"{item.symbol}:quotes"
+        )
+        _assert_frame_not_after_manifest_clock(
+            v_trades, max_ts_ns=gen_ns, label=f"{item.symbol}:trades.ts_ns"
+        )
+        _assert_frame_not_after_manifest_clock(
+            v_quotes, max_ts_ns=gen_ns, label=f"{item.symbol}:quotes.ts_ns"
+        )
         _assert_frame_timestamps_not_in_holdout(v_trades, label=f"{item.symbol}:trades.ts_ns")
         _assert_frame_timestamps_not_in_holdout(v_quotes, label=f"{item.symbol}:quotes.ts_ns")
 
@@ -994,10 +1048,6 @@ def build_turning_point_meta_trend_manifest(
         )
         regime_counts[regime] = regime_counts.get(regime, 0) + 1
         scenario_counts[route.scenario_id] = scenario_counts.get(route.scenario_id, 0) + 1
-
-    gen_dt = generated_at_utc if generated_at_utc is not None else datetime.now(UTC)
-    if gen_dt.tzinfo is None or gen_dt.utcoffset() is None:
-        raise ValueError("generated_at_utc must be timezone-aware")
 
     manifest = TurningPointMetaTrendManifest(
         generated_at_utc=gen_dt.astimezone(UTC).isoformat(),

@@ -865,6 +865,126 @@ def _resolve_legacy_omniroute_api_key(
     return key
 
 
+def _enforce_paid_model_budget_and_pool_admission(
+    *,
+    canonical_models: Sequence[str],
+    max_tokens: int,
+    daily_budget_usd: Decimal,
+    per_call_budget_usd: Decimal | None,
+    prior_daily_spend_usd: Decimal,
+    estimated_input_tokens: int,
+    enforce_pool_balance: bool,
+    cache_control: Any | None,
+    cache_write_ttl: str,
+    env: Mapping[str, str],
+    context: str,
+) -> tuple[Decimal, Any, Decimal]:
+    """Fail-closed daily/per-call budget & pool-balance admission for ALL paid models."""
+    dspy_reflect, decimal_meter, _tiers_policy = _load_canonical_banked_api_guards()
+    validated_daily_budget = decimal_meter._validate_required_daily_budget_usd(daily_budget_usd)
+    if isinstance(prior_daily_spend_usd, bool) or not isinstance(
+        prior_daily_spend_usd, (Decimal, int, float, str)
+    ):
+        raise OmniRouteDirectPolicyError(
+            "prior_daily_spend_usd must be a finite non-negative Decimal, "
+            f"got {prior_daily_spend_usd!r}"
+        )
+    try:
+        prior_spend = Decimal(str(prior_daily_spend_usd))
+    except Exception as exc:
+        raise OmniRouteDirectPolicyError(
+            f"prior_daily_spend_usd is not a valid Decimal: {prior_daily_spend_usd!r}"
+        ) from exc
+    if not prior_spend.is_finite() or prior_spend < Decimal("0"):
+        raise OmniRouteDirectPolicyError(
+            f"prior_daily_spend_usd must be finite and >= 0, got {prior_daily_spend_usd!r}"
+        )
+
+    validated_per_call: Decimal | None = None
+    if per_call_budget_usd is not None:
+        if isinstance(per_call_budget_usd, bool) or not isinstance(
+            per_call_budget_usd, (Decimal, int, float, str)
+        ):
+            raise OmniRouteDirectPolicyError(
+                "per_call_budget_usd must be a finite positive Decimal, "
+                f"got {per_call_budget_usd!r}"
+            )
+        try:
+            validated_per_call = Decimal(str(per_call_budget_usd))
+        except Exception as exc:
+            raise OmniRouteDirectPolicyError(
+                f"per_call_budget_usd is not a valid Decimal: {per_call_budget_usd!r}"
+            ) from exc
+        if not validated_per_call.is_finite() or validated_per_call <= Decimal("0"):
+            raise OmniRouteDirectPolicyError(
+                f"per_call_budget_usd must be finite and > 0, got {per_call_budget_usd!r}"
+            )
+
+    if isinstance(estimated_input_tokens, bool) or not isinstance(estimated_input_tokens, int):
+        raise OmniRouteDirectPolicyError(
+            f"estimated_input_tokens must be a non-negative int, got {estimated_input_tokens!r}"
+        )
+    if estimated_input_tokens < 0:
+        raise OmniRouteDirectPolicyError(
+            f"estimated_input_tokens must be >= 0, got {estimated_input_tokens!r}"
+        )
+
+    pool_balance = decimal_meter.resolve_banked_api_pool_balance(env=env)
+    if enforce_pool_balance and pool_balance.remaining_above_floor_usd is None:
+        raise OmniRouteDirectPolicyError(
+            "enforce_pool_balance=True requires configured banked-API pool balance headroom "
+            "above the USD 25.00 floor (fail-closed)"
+        )
+    if (
+        pool_balance.remaining_above_floor_usd is not None
+        and validated_daily_budget > pool_balance.remaining_above_floor_usd
+    ):
+        raise decimal_meter.DailyBudgetExceededError(
+            f"daily_budget_usd={validated_daily_budget} exceeds banked-API pool headroom "
+            f"{pool_balance.remaining_above_floor_usd} above USD 25.00 floor (fail-closed)"
+        )
+    if cache_control is not None:
+        dspy_reflect._assert_dspy_cache_ttl_allowed(
+            cache_control,
+            receipt_ttl=cache_write_ttl,
+            context=context,
+        )
+
+    total_projected_usd = Decimal("0")
+    for canonical in canonical_models:
+        provider_prefix, bare_model = canonical.split("/", 1)
+        if provider_prefix == "gemini":
+            pricing = decimal_meter.resolve_model_pricing("google", bare_model)
+        elif provider_prefix == "openai":
+            pricing = decimal_meter.resolve_model_pricing("openai", bare_model)
+        elif provider_prefix == "anthropic":
+            pricing = decimal_meter.resolve_model_pricing("anthropic", bare_model)
+        else:
+            raise OmniRouteDirectPolicyError(
+                f"Unsupported model family {provider_prefix!r} for {canonical!r} (fail-closed)"
+            )
+        projected_usd = (
+            Decimal(estimated_input_tokens) * pricing.input_usd_per_1m
+            + Decimal(max_tokens) * pricing.output_usd_per_1m
+        ) / Decimal("1000000")
+        if validated_per_call is not None and projected_usd > validated_per_call:
+            raise OmniRouteDirectPolicyError(
+                f"Projected call cost USD {projected_usd} for {canonical!r} exceeds "
+                f"per_call_budget_usd={validated_per_call} (fail-closed)"
+            )
+        total_projected_usd += projected_usd
+
+    if (
+        prior_spend >= validated_daily_budget
+        or (prior_spend + total_projected_usd) > validated_daily_budget
+    ):
+        raise OmniRouteDirectPolicyError(
+            f"Daily budget exceeded (fail-closed): prior_daily_spend_usd={prior_spend} + "
+            f"projected_usd={total_projected_usd} > daily_budget_usd={validated_daily_budget}"
+        )
+    return validated_daily_budget, pool_balance, total_projected_usd
+
+
 def resolve_omniroute_direct_config(
     *,
     models: Sequence[str] | None = None,
@@ -931,39 +1051,22 @@ def resolve_omniroute_direct_config(
 
     dspy_reflect, decimal_meter, _tiers_policy = _load_canonical_banked_api_guards()
     try:
-        validated_daily_budget = decimal_meter._validate_required_daily_budget_usd(daily_budget_usd)
-        pool_balance = decimal_meter.resolve_banked_api_pool_balance(env=env_snapshot)
-        if enforce_pool_balance and pool_balance.remaining_above_floor_usd is None:
-            raise OmniRouteDirectPolicyError(
-                "enforce_pool_balance=True requires configured banked-API pool balance headroom "
-                "above the USD 25.00 floor (fail-closed)"
-            )
-        if (
-            pool_balance.remaining_above_floor_usd is not None
-            and validated_daily_budget > pool_balance.remaining_above_floor_usd
-        ):
-            raise decimal_meter.DailyBudgetExceededError(
-                f"daily_budget_usd={validated_daily_budget} exceeds banked-API pool headroom "
-                f"{pool_balance.remaining_above_floor_usd} above USD 25.00 floor (fail-closed)"
-            )
-        if cache_control is not None:
-            dspy_reflect._assert_dspy_cache_ttl_allowed(
-                cache_control,
-                receipt_ttl=cache_write_ttl,
+        validated_daily_budget, pool_balance, _projected_usd = (
+            _enforce_paid_model_budget_and_pool_admission(
+                canonical_models=canonical_models,
+                max_tokens=validated_max_tokens,
+                daily_budget_usd=daily_budget_usd,
+                per_call_budget_usd=per_call_budget_usd,
+                prior_daily_spend_usd=prior_daily_spend_usd,
+                estimated_input_tokens=estimated_input_tokens,
+                enforce_pool_balance=enforce_pool_balance,
+                cache_control=cache_control,
+                cache_write_ttl=cache_write_ttl,
+                env=env_snapshot,
                 context="catalyst_research.resolve_omniroute_direct_config",
             )
+        )
         for canonical in canonical_models:
-            provider_prefix, bare_model = canonical.split("/", 1)
-            if provider_prefix == "gemini":
-                decimal_meter.resolve_model_pricing("google", bare_model)
-            elif provider_prefix == "openai":
-                decimal_meter.resolve_model_pricing("openai", bare_model)
-            elif provider_prefix == "anthropic":
-                decimal_meter.resolve_model_pricing("anthropic", bare_model)
-            else:
-                raise OmniRouteDirectPolicyError(
-                    f"Unsupported model family {provider_prefix!r} for {canonical!r} (fail-closed)"
-                )
             decimal_meter.resolve_banked_api_transport(
                 mode=OMNIROUTE_DIRECT_TRANSPORT_MODE,
                 model=canonical,
@@ -1269,6 +1372,28 @@ def build_catalyst_gepa_optimizer(
         _validate_injected_reflection_lm(
             reflection_lm, transport_mode=effective_mode, env=env_snapshot
         )
+        inj_inner = str(getattr(reflection_lm, "model", "")).strip()[len("openai/") :]
+        _inj_fam, inj_canonical = validate_omniroute_direct_model(inj_inner)
+        inj_kwargs = getattr(reflection_lm, "kwargs", {})
+        inj_max_tokens = int(inj_kwargs["max_tokens"])
+        try:
+            _enforce_paid_model_budget_and_pool_admission(
+                canonical_models=(inj_canonical,),
+                max_tokens=inj_max_tokens,
+                daily_budget_usd=daily_budget_usd,
+                per_call_budget_usd=per_call_budget_usd,
+                prior_daily_spend_usd=prior_daily_spend_usd,
+                estimated_input_tokens=estimated_input_tokens,
+                enforce_pool_balance=enforce_pool_balance,
+                cache_control=cache_control,
+                cache_write_ttl=cache_write_ttl,
+                env=env_snapshot,
+                context="catalyst_research.build_catalyst_gepa_optimizer",
+            )
+        except OmniRouteDirectPolicyError:
+            raise
+        except (ValueError, PermissionError) as exc:
+            raise OmniRouteDirectPolicyError(str(exc)) from exc
         lm = reflection_lm
     else:
         lm = build_omniroute_direct_dspy_lm(
@@ -1498,8 +1623,23 @@ def run_catalyst_dspy_reflection(
     safety_rejections: list[str] = []
     errors: list[str] = []
 
+    cumulative_prior_spend = Decimal(str(prior_daily_spend_usd))
     for model_name in resolved_models:
         try:
+            model_start_spend = cumulative_prior_spend
+            _val_daily, _pool_bal, model_proj_usd = _enforce_paid_model_budget_and_pool_admission(
+                canonical_models=(model_name,),
+                max_tokens=direct_cfg.max_tokens,
+                daily_budget_usd=daily_budget_usd,
+                per_call_budget_usd=per_call_budget_usd,
+                prior_daily_spend_usd=model_start_spend,
+                estimated_input_tokens=estimated_input_tokens,
+                enforce_pool_balance=enforce_pool_balance,
+                cache_control=cache_control,
+                cache_write_ttl=cache_write_ttl,
+                env=env_snapshot,
+                context="catalyst_research.run_catalyst_dspy_reflection",
+            )
             lm = build_omniroute_direct_dspy_lm(
                 model=model_name,
                 api_base=direct_cfg.api_base,
@@ -1508,7 +1648,7 @@ def run_catalyst_dspy_reflection(
                 credits_only_fail_closed=direct_cfg.credits_only_fail_closed,
                 daily_budget_usd=daily_budget_usd,
                 per_call_budget_usd=per_call_budget_usd,
-                prior_daily_spend_usd=prior_daily_spend_usd,
+                prior_daily_spend_usd=model_start_spend,
                 estimated_input_tokens=estimated_input_tokens,
                 cache_control=cache_control,
                 cache_write_ttl=cache_write_ttl,
@@ -1516,6 +1656,7 @@ def run_catalyst_dspy_reflection(
                 budget_ledger=budget_ledger,
                 env=env_snapshot,
             )
+            cumulative_prior_spend += model_proj_usd
             program = CatalystResearchProgram()
             with dspy.context(lm=lm):
                 if use_gepa:
@@ -1528,7 +1669,7 @@ def run_catalyst_dspy_reflection(
                         credits_only_fail_closed=credits_only_fail_closed,
                         daily_budget_usd=daily_budget_usd,
                         per_call_budget_usd=per_call_budget_usd,
-                        prior_daily_spend_usd=prior_daily_spend_usd,
+                        prior_daily_spend_usd=model_start_spend,
                         estimated_input_tokens=estimated_input_tokens,
                         cache_control=cache_control,
                         cache_write_ttl=cache_write_ttl,

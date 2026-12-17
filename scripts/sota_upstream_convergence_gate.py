@@ -61,28 +61,18 @@ SECRET_DIR_PARTS: frozenset[str] = frozenset(
 
 LEGACY_EXEMPT_PREFIXES: tuple[str, ...] = ("tests/", "policy/testdata/", "docs/adr/")
 LEGACY_EXEMPT_BASENAMES: frozenset[str] = frozenset({"REVIEW.md", ".test_durations"})
-LEGACY_EXEMPT_EXACT_PATHS: frozenset[str] = frozenset(
-    {
-        ".github/test-durations-delta.xml",
-        "evals/decimal_meter.py",
-        "src/tier0_sota/live/genai_model_labels.py",
-        "scripts/sota_upstream_convergence_gate.py",
-    }
-)
+LEGACY_EXEMPT_EXACT_PATHS: frozenset[str] = frozenset({
+    ".github/test-durations-delta.xml", "evals/decimal_meter.py",
+    "src/tier0_sota/live/genai_model_labels.py", "scripts/sota_upstream_convergence_gate.py",
+})  # fmt: skip
 BINARY_EXTENSIONS: frozenset[str] = frozenset({
     ".db", ".duckdb", ".gif", ".gz", ".ico", ".jpeg", ".jpg", ".parquet", ".pdf", ".png",
     ".pyc", ".pyo", ".so", ".sqlite", ".sqlite3", ".tar", ".webp", ".whl", ".zip",
 })  # fmt: skip
-_GIT_SCRUB_VARS: frozenset[str] = frozenset(
-    {
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    }
-)
+_GIT_SCRUB_VARS: frozenset[str] = frozenset({
+    "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+})  # fmt: skip
 
 _STRICT_ISO_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _CLI_VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+(?:\.[0-9A-Za-z._-]+)?$")
@@ -525,8 +515,60 @@ def _enumerate_repo_files(repo_root: Path) -> list[str]:
     return found
 
 
+_PURE_BANLIST_FUNCS: frozenset[str] = frozenset({"frozenset", "set", "tuple", "list"})
+_RE_FLAGS: frozenset[str] = frozenset({
+    "A", "ASCII", "DOTALL", "I", "IGNORECASE", "M",
+    "MULTILINE", "S", "U", "UNICODE", "VERBOSE", "X",
+})  # fmt: skip
+
+
+def _is_pure_re_flags(e: ast.expr) -> bool:
+    if isinstance(e, ast.Constant):
+        return isinstance(e.value, int) and not isinstance(e.value, bool)
+    if isinstance(e, ast.Attribute) and isinstance(e.value, ast.Name):
+        return e.value.id == "re" and e.attr in _RE_FLAGS
+    if isinstance(e, ast.BinOp) and isinstance(e.op, ast.BitOr):
+        return _is_pure_re_flags(e.left) and _is_pure_re_flags(e.right)
+    return False
+
+
+def _is_pure_banlist_literal(e: ast.expr | None) -> bool:
+    """Return True iff e is pure literal/regex/container banlist data (no arbitrary calls)."""
+    if isinstance(e, ast.Constant):
+        return isinstance(e.value, (str, bytes, int, float, bool, type(None)))
+    if isinstance(e, (ast.Tuple, ast.List, ast.Set)):
+        return all(_is_pure_banlist_literal(x) for x in e.elts)
+    if isinstance(e, ast.Dict):
+        return all(
+            k is not None and _is_pure_banlist_literal(k) and _is_pure_banlist_literal(v)
+            for k, v in zip(e.keys, e.values, strict=True)
+        )
+    if isinstance(e, ast.Name):
+        return bool(_BANLIST_VAR_NAME_RE.match(e.id))
+    if isinstance(e, ast.Call):
+        fn = e.func
+        if isinstance(fn, ast.Name) and fn.id in _PURE_BANLIST_FUNCS:
+            return (
+                not e.keywords
+                and len(e.args) <= 1
+                and all(_is_pure_banlist_literal(a) for a in e.args)
+            )
+        is_re = (
+            isinstance(fn, ast.Attribute)
+            and isinstance(fn.value, ast.Name)
+            and fn.value.id == "re"
+            and fn.attr == "compile"
+        )
+        if is_re and 1 <= len(e.args) <= 2 and isinstance(e.args[0], ast.Constant):
+            pat_ok = isinstance(e.args[0].value, (str, bytes))
+            f_ok = len(e.args) == 1 or _is_pure_re_flags(e.args[1])
+            kw_ok = all(kw.arg == "flags" and _is_pure_re_flags(kw.value) for kw in e.keywords)
+            return pat_ok and f_ok and kw_ok
+    return False
+
+
 def _python_banlist_spans(text: str) -> list[tuple[int, int, int, int]]:
-    """Return AST (lineno, col, end_lineno, end_col) UTF-8 spans of top-level ban-list constants."""
+    """Return AST (lineno, col, end_lineno, end_col) UTF-8 spans of pure-data ban-list constants."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -535,13 +577,16 @@ def _python_banlist_spans(text: str) -> list[tuple[int, int, int, int]]:
     for node in tree.body:
         if node.end_lineno is None or node.end_col_offset is None:
             continue
-        targets = (
-            node.targets
-            if isinstance(node, ast.Assign)
-            else ([node.target] if isinstance(node, ast.AnnAssign) else [])
-        )
-        if targets and all(
-            isinstance(t, ast.Name) and _BANLIST_VAR_NAME_RE.match(t.id) for t in targets
+        if isinstance(node, ast.Assign):
+            targets = node.targets
+        elif isinstance(node, ast.AnnAssign):
+            targets = [node.target]
+        else:
+            continue
+        if (
+            targets
+            and all(isinstance(t, ast.Name) and _BANLIST_VAR_NAME_RE.match(t.id) for t in targets)
+            and _is_pure_banlist_literal(node.value)
         ):
             spans.append((node.lineno, node.col_offset, node.end_lineno, node.end_col_offset))
     return spans
