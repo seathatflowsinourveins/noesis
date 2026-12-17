@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T15:15:40Z",
+        "measured_at": "2026-12-17T15:28:31Z",
         "base_pair_count": 10958,
         "base_pairs_sha256": "59c7bbd9eb583797718e9d53f2b6c590936e6d4b5d2eb6cf3b5ca2a8e99a9306",
         "unchanged_pair_count": 10958,
@@ -5127,6 +5127,239 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_w45_paper_jev_shadow_advisor.py::test_risk_kernel_sha_and_adr0048_p"
                 "rovenance"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_cli_module_execution_produces_"
+                "clean_deterministic_json"
+            ),
+            "tests/test_wave27_lane_upstream_wiring.py::test_contract_schema_and_full_repo_parity",
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[BMAD-METHOD]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[OMC]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[OMO]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[OMX]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[OpenClaw]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[backtrader]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[bandit]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[mkdocs]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[mlfinlab]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[oh-my-claudecode]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[omc]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[omo]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[omx]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[ta-lib]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[wandb]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
+                "d_wrappers_and_excluded_pkgs[yfinance]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_dropp"
+                "ed_engine_glob"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_floor"
+                "_neutering_and_schema_hardening_bypasses"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[anthropic.claude-3-5-sonnet]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[claude-4-sonnet]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[gemini-1.5-pro]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[gemini-2.0-flash]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[gemini-2.5-pro]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[gemini-3-pro]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[gpt-4o]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[gpt-5.4]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[gpt-6.2]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[gpt4o]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[o1]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[o3-mini]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[o3]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
+                "y_models_values_and_keys[us.anthropic.claude-opus-4-1]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_missi"
+                "ng_or_insecure_upstream_url[]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_missi"
+                "ng_or_insecure_upstream_url[http://github.com/stanfordnlp/dspy]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_missi"
+                "ng_or_insecure_upstream_url[not-a-url]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_risk_"
+                "py_mutation"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_risk_"
+                "py_touch_variants[SRC/tier0_sota/risk.py]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_risk_"
+                "py_touch_variants[src/./tier0_sota/risk.py]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_risk_"
+                "py_touch_variants[src//tier0_sota/risk.py]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_risk_"
+                "py_touch_variants[src/tier0_sota/risk.py]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_risk_"
+                "py_touch_variants[src\\\\tier0_sota\\\\risk.py]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unmap"
+                "ped_critical_paths[evals/rogue_eval.py]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unmap"
+                "ped_critical_paths[ops/rogue_daemon.service]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unmap"
+                "ped_critical_paths[ops/systemd/rogue.service]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unmap"
+                "ped_critical_paths[scripts/order_router.py]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unmap"
+                "ped_critical_paths[src/tier0_sota/rogue_unmapped_trading_module.py]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
+                "ned_upstream_versions[*]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
+                "ned_upstream_versions[>1]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
+                "ned_upstream_versions[>=1.0.0]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
+                "ned_upstream_versions[HEAD]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
+                "ned_upstream_versions[]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
+                "ned_upstream_versions[latest]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
+                "ned_upstream_versions[main]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
+                "ned_upstream_versions[v5]"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_resolve_lanes_for_files_and_cr"
+                "oss_lane_workload_firewall"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_structured_cooldown_holds_and_"
+                "org_seal_rules"
+            ),
+            (
+                "tests/test_wave27_lane_upstream_wiring.py::test_trading_and_cockpit_lanes_forb"
+                "id_banked_llm_workloads"
             ),
             (
                 "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_deterministic_s"
@@ -5400,16 +5633,17 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
             "tests/test_sip_alert_outcome_capture.py tests/test_w45_paper_jev_shadow_advisor.py"
-            " tests/test_wave27_tv_alert_after_and_tiered_optimizer.py "
+            " tests/test_wave27_lane_upstream_wiring.py "
+            "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py "
             "tests/test_wave30_post_alert_performance_monitor.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "bbaf27a6638f69bfbda964e25930e12940bdb37cb5a82d6a1d219aa5f247101d",
-        "delta_pairs_sha256": "b77eaf173e9e9df0c038fcf914f60d306739968cf390076500bf27502f18794c",
+        "junit_xml_sha256": "f9c28e01ef2f44af66d1025495bc1b59f767cb13d0d622a6c35f68a72bf8ac44",
+        "delta_pairs_sha256": "7ef761e829f089037536e5df6e623f08fd24bf3149069b9210fcf02701056f27",
     },
-    "pair_count": 11079,
-    "pairs_sha256": "c52feaa9d55e4112d348a47c97f26aab41b291ceea8cc807af7da0fe58b09747",
-    "provenance_sha256": "d860840c51655b6cfd56c5ad56aea5b272dc9264a32afdd805d44bc64576cbd9",
+    "pair_count": 11138,
+    "pairs_sha256": "9cdad29f16e9c5e53e216199923d40949a85c062896abf395dd41aaef9d25f82",
+    "provenance_sha256": "af649ded5a067f951ac8e10db12fea6f5909246de722a76d04ae28ee88bd7df3",
 }
 
 
