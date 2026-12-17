@@ -4901,11 +4901,80 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T13:36:00Z",
+        "measured_at": "2026-12-17T13:47:26Z",
         "base_pair_count": 10751,
         "base_pairs_sha256": "8f5976fd3bc343dad9f47ad934434b945d782783b2e392b6f041cdba4cbb0c3b",
         "unchanged_pair_count": 10751,
         "added_node_ids": [
+            (
+                "tests/test_w44_ast_diff_context.py::test_ast_diff_context_and_meter_contain_ze"
+                "ro_assert_statements"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_astra_p1_1_symlink_loop_and_runtime_e"
+                "rror_fail_closed"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_astra_p1_2_unparse_recursion_error_in"
+                "_signature_fallback"
+            ),
+            "tests/test_w44_ast_diff_context.py::test_astra_p1_3_single_large_hunk_parses_linearly",
+            (
+                "tests/test_w44_ast_diff_context.py::test_astra_p1_4_truncation_cannot_recreate"
+                "_blinding_word_boundary"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_astra_p2_oversized_hunk_int_and_decor"
+                "ated_first_method"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_binary_syntax_error_oversized_and_mis"
+                "sing_files_fail_closed"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_deterministic_char_budget_truncation_"
+                "and_blinding_sanitizer"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_hermetic_multifile_parent_resolution_"
+                "depth_reexport_and_async"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_opt_in_prompt_backwards_compatibility"
+                "_and_zero_corpus_blinding_leaks"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_path_traversal_and_symlink_escapes_re"
+                "jected_fail_closed"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_real_repo_udiff05_extracts_conformal_"
+                "disarmer_parent_and_helpers"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_relative_and_module_qualified_imports"
+                "_plus_cycle_and_diamond_safety"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_strict_parameter_validation_and_pytho"
+                "n_dash_o_parity"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_w45_astra_p1_falsy_and_malformed_corp"
+                "us_rejected_normal_and_dash_o"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_w45_astra_p2_empty_corpus_validates_a"
+                "st_limits_and_decouples_system_leaks"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_w45_invalid_review_prompt_profile_rej"
+                "ected_and_dash_o_parity"
+            ),
+            (
+                "tests/test_w44_ast_diff_context.py::test_w45_review_prompt_profiles_legacy_byt"
+                "e_identity_ast_contract_v3_and_blinding"
+            ),
             (
                 "tests/test_wave3_subsecond_and_post_alert_grader.py::test_compounding_tuner_mo"
                 "notonic_objective_no_sign_inversion"
@@ -4926,16 +4995,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "removed_node_ids": [],
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
-            "--junitxml=.github/test-durations-delta.xml "
+            "--junitxml=.github/test-durations-delta.xml tests/test_w44_ast_diff_context.py "
             "tests/test_wave3_subsecond_and_post_alert_grader.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "6edb43782417f056c365aca69f4be56bec6deb61685e2d2df7a988319c6e2f05",
-        "delta_pairs_sha256": "bc0e5cae42a1b542c68e643bf451d08522d3a5f70cb7cbbf66dacd82c87f52d3",
+        "junit_xml_sha256": "8ea34c3ff2ddeded8544f1745e4bbedc270081ef8d75726741df5841c2b8ca60",
+        "delta_pairs_sha256": "f3ef42a1998ad62de3b829d0ec8d185549a2f60243054efb9d33009ef97c6959",
     },
-    "pair_count": 10755,
-    "pairs_sha256": "1b912b1b1e1fffc02347196eb74c61ddbebd7699cd903927b24636ef578c2bd2",
-    "provenance_sha256": "14a83c1e8ef12dc588d11d23e1f1eeb3bfe5d13afa6dd109cc482717eb8a0f66",
+    "pair_count": 10773,
+    "pairs_sha256": "68988f9abaa8d1e1117980d95c257b95a1c25641746b519a99dc1c626e8f641f",
+    "provenance_sha256": "883fdb1e61d033e05de3a7a02d5b35fe1d513fffe7926ee487a249b87ba949ad",
 }
 
 
