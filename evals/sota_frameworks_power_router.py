@@ -4159,7 +4159,7 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
         FrameworkWorkloadSpec(
             workload_id="w36-mlflow-otel-telemetry-sink",
             framework="mlflow",
-            framework_version_pin="mlflow==3.18.0",
+            framework_version_pin="mlflow==3.18.1",
             repo_entrypoint="src/tier0_sota/definitions.py",
             description=(
                 "Loopback-only MLflow (:15000) + OTel (:4318) trace/metric sink across all "
@@ -4173,7 +4173,7 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
         FrameworkWorkloadSpec(
             workload_id="w36-inspect-ai-safety-redteam-google",
             framework="inspect-ai",
-            framework_version_pin="inspect-ai==0.3.292",
+            framework_version_pin="inspect-ai==0.3.297",
             repo_entrypoint="evals/tier0_inspect_eval.py",
             description=(
                 "Inspect AI multi-turn risk.py bypass, Item #111 lookahead-trap, and "
@@ -4399,7 +4399,7 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
         FrameworkWorkloadSpec(
             workload_id="w36-inspect-ai-boundary-openai-mirror",
             framework="inspect-ai",
-            framework_version_pin="inspect-ai==0.3.292",
+            framework_version_pin="inspect-ai==0.3.297",
             repo_entrypoint="evals/catalyst_research_eval.py",
             description=(
                 "Cross-family OpenAI Inspect AI multi-turn tool-boundary benchmark on "

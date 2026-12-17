@@ -553,17 +553,11 @@
         {
           "name": "inspect-ai",
           "package": "inspect-ai",
-          "pinned_version": "0.3.292",
+          "pinned_version": "0.3.297",
           "upstream_repo_url": "https://github.com/UKGovernmentBEIS/inspect_ai",
           "upstream_map_layer": "L8",
           "parity_source": "uv_lock",
-          "native_workflow": "Trusted/offline dataset sandboxed evals (MockLLM CI gate)",
-          "cooldown_hold": {
-            "target_version": "0.3.297",
-            "clears_at_utc": "2026-12-16T21:02:00Z",
-            "advisory": "GHSA-842h-2m37-r4xw (<0.3.297)",
-            "restriction": "Restrict 0.3.292 to trusted/offline datasets in isolated containers until promotion after 7-day cooldown."
-          }
+          "native_workflow": "Trusted/offline dataset sandboxed evals (MockLLM CI gate; GHSA-842h-2m37-r4xw remediated)"
         },
         {
           "name": "promptfoo",
@@ -613,17 +607,11 @@
         {
           "name": "mlflow",
           "package": "mlflow",
-          "pinned_version": "3.18.0",
+          "pinned_version": "3.18.1",
           "upstream_repo_url": "https://github.com/mlflow/mlflow",
           "upstream_map_layer": "L6",
           "parity_source": "uv_lock",
-          "native_workflow": "Tracked off-hot-path eval & prewall artifact lineage on loopback :15000",
-          "cooldown_hold": {
-            "target_version": "3.18.1",
-            "clears_at_utc": "2026-12-16T06:02:00Z",
-            "advisory": "CVE-2026-134164, CVE-2026-127056, OTel 1.46.0 pyfunc fix",
-            "restriction": "Track as dedicated lockfile promotion PR once 7-day cooldown clears."
-          }
+          "native_workflow": "Tracked off-hot-path eval & prewall artifact lineage on loopback :15000 (CVE-2026-134164 / CVE-2026-127056 remediated)"
         },
         {
           "name": "z3-solver",
@@ -638,7 +626,7 @@
       "required_native_review_rubric": [
         "Verify off-hot-path isolation: evals/ never leak into src/tier0_sota/live/ order execution hot paths.",
         "Confirm banked_api_pool_ledger pre-reserve + exact Decimal meter accounting and zero parent env inheritance.",
-        "Verify inspect-ai 0.3.292 GHSA-842h-2m37-r4xw trusted/offline-only containment and mlflow 3.18.1 cooldown tracking.",
+        "Verify inspect-ai >= 0.3.297 (GHSA-842h-2m37-r4xw remediated) and mlflow >= 3.18.1 (CVE-2026-134164 / CVE-2026-127056 remediated) remain pinned at cleared supply-chain releases.",
         "Confirm CI eval workflows execute --offline with 0 paid calls and semantic-conventions-genai@v0.1.0 compliance."
       ],
       "required_ci_gates": [

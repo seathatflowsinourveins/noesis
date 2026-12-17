@@ -25,7 +25,7 @@ Antigravity-only non-authoritative companion to root `AGENTS.md`. Root `AGENTS.m
   - Protect secrets and account or email identifiers,
   - Run `gitleaks`,
   - Test both passing and rejecting behavior.
-- Preserve immutable `src/tier0_sota/risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `docs/adr/ADR-0002.md` (`d2f2f203ac1d5221144c3159edc8e3821e92c9e6932029db8ca10850e2552532`), source entitlements, the FIT/holdout boundary (`<= 2026-10-15`), the USD 25 floor in each credit pool, and zero card liability.
+- Preserve immutable `src/tier0_sota/risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `docs/adr/ADR-0002.md` (`d7736ff5789aeb6d6cd54daa8d12c037e9a1d3c904009eb2c0fe5ae9f368668e`), source entitlements, the FIT/holdout boundary (`<= 2026-10-15`), the USD 25 floor in each credit pool, and zero card liability.
 - Respect installed trading exclusions and the owner's declared attended or maintenance exclusion windows.
 - Hold a change only on a real functional failure; reuse valid evidence, resolve routine timing exceptions within owner authority, and land qualified source through the existing serial PR slot.
 
@@ -60,11 +60,11 @@ Verify supported versions before adoption or upgrade and record whether each cap
 | Orchestration | Orca | `1.4.288` (`127.0.0.1:6768`) | `exercised` | `orca.yaml`, `LLM_HARNESS_MANIFEST.json` |
 | Typed Workflows | Pydantic AI / DBOS | `pydantic 2.14.4` (`pydantic-ai` / `dbos` unpinned) | `staged` | `SOTA_STARRED_AND_BEYOND_MANIFEST.json` |
 | Evals (Prompt/Red-Team) | Promptfoo | MIT watch (90d audit; unpinned in `uv.lock`) | `staged` | `SOTA_STARRED_AND_BEYOND_MANIFEST.json` |
-| Evals (Benchmark/Safety) | Inspect AI | `inspect-ai 0.3.292` | `exercised` | `uv.lock`, `evals/tier0_inspect_eval.py` |
+| Evals (Benchmark/Safety) | Inspect AI | `inspect-ai 0.3.297` | `exercised` | `uv.lock`, `evals/tier0_inspect_eval.py` |
 | Prompt Optimization | DSPy / GEPA | `dspy 3.5.0`, `gepa 0.1.4` | `exercised` | `uv.lock`, `evals/dspy_self_reflect.py` |
 | Observability | OTel | `opentelemetry-sdk 1.45.2`, `otel-collector-contrib 0.166.0` | `exercised` | `uv.lock`, `docker/compose.sota.yml` |
-| Observability | MLflow | `mlflow 3.18.0` (`:5000`) | `exercised` | `uv.lock`, `docker/compose.sota.yml` |
-| Observability | Inspect View | `inspect-ai 0.3.292` (`:7575`) | `exercised` | `docker/compose.sota.yml` |
+| Observability | MLflow | `mlflow 3.18.1` (`:5000`) | `exercised` | `uv.lock`, `docker/compose.sota.yml` |
+| Observability | Inspect View | `inspect-ai 0.3.297` (`:7575`) | `exercised` | `docker/compose.sota.yml` |
 | Trading & Replay | NautilusTrader v2 | `nautilus-trader 2.0.0rc10` | `exercised` | `pyproject.toml`, `src/tier0_sota/engine.py` |
 | Trading & Replay | hftbacktest | `hftbacktest 2.4.4` | `exercised` | `uv.lock`, `src/tier0_sota/engine.py` |
 | Data | DuckDB / Polars | `duckdb 2.0.1` (`mise 2.0`), `polars 2.2.0` | `exercised` | `uv.lock`, `mise.toml` |
