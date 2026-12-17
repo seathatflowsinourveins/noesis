@@ -68,6 +68,7 @@ nav = [
   { "ADR-0052: All-Market Five-Pillar Ranking & Eleven-GICS Sector Rotation" = "adr/ADR-0052.md" },
   { "ADR-0053: Upstream TradingView Automation Convergence, Quote-Integrity Admission & Causal Scenario Compounding" = "adr/ADR-0053.md" },
   { "ADR-0054: Causal Decision Lineage, Metered Multi-Provider Compounding & Conformal/Sector Risk Governance" = "adr/ADR-0054.md" },
+  { "ADR-0055: Wave 26-44 SOTA Convergence: Pure-Upstream TV (ta/14), Sub-Second Ignition & Multi-Account/Banked API" = "adr/ADR-0055.md" },
 ]
 
 [project.theme]
