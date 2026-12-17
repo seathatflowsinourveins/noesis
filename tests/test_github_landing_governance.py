@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T05:52:21Z",
+        "measured_at": "2026-12-17T06:05:06Z",
         "base_pair_count": 10342,
         "base_pairs_sha256": "c111ba2b599c57f2b3a6a090efdaa54ef10e181d50431a34b7eeed6000bdfb81",
         "unchanged_pair_count": 10342,
@@ -5512,21 +5512,58 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_v2_pine_companion_loc_s"
                 "lots_imports_causality_and_alerts"
             ),
+            (
+                "tests/test_wave39_midpoint_passive_shadow.py::test_causality_plus_1ns_pre_aler"
+                "t_post_ttl_and_unsorted_rejection"
+            ),
+            (
+                "tests/test_wave39_midpoint_passive_shadow.py::test_duckdb_lockdown_sql_check_c"
+                "onstraints_and_polars_roundtrip"
+            ),
+            (
+                "tests/test_wave39_midpoint_passive_shadow.py::test_polars_adverse_selection_an"
+                "d_queue_illusion_summary"
+            ),
+            (
+                "tests/test_wave39_midpoint_passive_shadow.py::test_risk_kernel_sha256_tamper_b"
+                "lock_and_zero_asserts_in_src"
+            ),
+            (
+                "tests/test_wave39_midpoint_passive_shadow.py::test_sealed_holdout_utc_and_amer"
+                "ica_new_york_boundaries"
+            ),
+            (
+                "tests/test_wave39_midpoint_passive_shadow.py::test_sip_excluded_conditions_and"
+                "_polars_ingestion"
+            ),
+            (
+                "tests/test_wave39_midpoint_passive_shadow.py::test_strict_through_vs_at_or_thr"
+                "ough_and_rivn_subpenny_regression"
+            ),
+            (
+                "tests/test_wave39_midpoint_passive_shadow.py::test_track1_passive_blocked_fail"
+                "_closed_and_config_locks"
+            ),
+            (
+                "tests/test_wave39_midpoint_passive_shadow.py::test_track2_rule612_penny_and_su"
+                "bpenny_midpoint_quantization_and_stops"
+            ),
         ],
         "removed_node_ids": [],
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml tests/test_upstream_vs_custom_ab.py "
             "tests/test_w38_omniroute_13key_framework_wiring.py "
-            "tests/test_wave38_tv_ta14_and_layout_manifest.py"
+            "tests/test_wave38_tv_ta14_and_layout_manifest.py "
+            "tests/test_wave39_midpoint_passive_shadow.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "84bf70b8375c8ce3e0beeb8d0261ae9958e224318a391af499b8d939db983042",
-        "delta_pairs_sha256": "e1297c92a19f67ba450479752a8a22f56fbecb6843a9cf57c795cce2ed9b08ba",
+        "junit_xml_sha256": "4679d233b2b4c46b015f09dc120ab860c2913effe0aab52eee116b1251f2dbc7",
+        "delta_pairs_sha256": "942854c81fff301f0bbd71e92a1ec5fd50a242a82df99f2aa67048812a478b15",
     },
-    "pair_count": 10481,
-    "pairs_sha256": "53baf6c2195d711b2eeadb1f6de79c40f9a3d240da96c4a7d3c44bcac94ec750",
-    "provenance_sha256": "3c6b9d296632bbb813237c3abd814a8c3b7f2414687ec118873be56cc18a4579",
+    "pair_count": 10490,
+    "pairs_sha256": "573a16b2e2f7d5107ff892a3f87b80f2c441719ca4b0188bb508893c0baa874c",
+    "provenance_sha256": "40b31ce44cb1f4909d021ee641cee3f27b4b41c7e96728d7aae6777be0366258",
 }
 
 
