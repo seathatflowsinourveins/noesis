@@ -44,6 +44,8 @@ import json
 import math
 import os
 import re
+import stat
+import sys
 import tempfile
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -191,6 +193,15 @@ DEFAULT_MIN_COVERAGE_RATIO: Final[float] = MIN_COVERAGE_RATIO_PER_TRACK
 DEFAULT_MAX_CPCV_PBO_EXCLUSIVE: Final[float] = MAX_CPCV_PBO_EXCLUSIVE
 DEFAULT_GRADING_MODE: Final[GradingMode] = "LIVE_RECORD_SHADOW"
 HOLDOUT_ROWS_OPENED: Final[Literal[0]] = 0
+DEFAULT_FORWARD_SNAPSHOTS_FILENAME: Final[str] = "forward_snapshots.jsonl"
+FORWARD_SNAPSHOT_RECORD_SCHEMA: Final[str] = "tier0.sip-forward-snapshot.v1"
+
+_ISO_UTC_NS_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<date>\d{4}-\d{2}-\d{2}|\d{8})[Tt ](?P<time>\d{2}:\d{2}:\d{2}|\d{6})"
+    r"(?:[.,](?P<frac>\d+))?(?P<tz>Z|z|[+-]\d{2}:?\d{2})$"
+)
+_MAX_EPOCH_NS: Final[int] = 9_999_999_999 * 1_000_000_000
+_MIN_EPOCH_NS: Final[int] = 1_000_000_000_000_000
 
 _NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _EPOCH_UTC: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
@@ -284,8 +295,55 @@ def _file_sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _is_macos_private_root_alias(ancestor: Path) -> bool:
+    return (
+        len(ancestor.parts) == 2
+        and ancestor.is_symlink()
+        and str(ancestor.resolve()) == f"/private{ancestor}"
+    )
+
+
+def _assert_no_symlink_path(path: Path, *, field_name: str) -> None:
+    """Reject symlinks on target path and non-OS ancestor directories fail-closed."""
+    expanded = path.expanduser()
+    if expanded.is_symlink():
+        raise CausalGuardViolationError(f"{field_name} cannot be a symlink: {expanded}")
+    for ancestor in expanded.parents:
+        if ancestor == Path("/") or _is_macos_private_root_alias(ancestor):
+            continue
+        if ancestor.is_symlink():
+            raise CausalGuardViolationError(
+                f"{field_name} parent directory cannot be a symlink: {ancestor}"
+            )
+
+
+def _read_regular_file_bytes_nofollow(path: Path, *, field_name: str) -> bytes:
+    """Read an existing regular file with O_NOFOLLOW + S_ISREG hygiene."""
+    _assert_no_symlink_path(path, field_name=field_name)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise CausalGuardViolationError(
+            f"Unable to safely open {field_name} ({path}): {exc}"
+        ) from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise CausalGuardViolationError(f"{field_name} must be a regular file: {path}")
+        chunks: list[bytes] = []
+        while True:
+            block = os.read(fd, 65536)
+            if not block:
+                break
+            chunks.append(block)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
 def _read_bytes_and_sha256(path: Path) -> tuple[bytes, str]:
-    raw = path.read_bytes()
+    raw = _read_regular_file_bytes_nofollow(path, field_name="input_file")
     return raw, hashlib.sha256(raw).hexdigest()
 
 
@@ -663,6 +721,8 @@ class ForwardPriceSnapshot:
     bar_open_ts_utc: datetime | None = None
     bar_interval_sec: int | None = None
     source: str = "forward_snapshot"
+    bid: Decimal | None = None
+    ask: Decimal | None = None
 
     def __post_init__(self) -> None:
         sym, _ = _normalize_symbol(self.symbol)
@@ -714,6 +774,12 @@ class ForwardPriceSnapshot:
         op = _parse_optional_decimal(self.open, field_name="open", strictly_positive=True)
         hi = _parse_optional_decimal(self.high, field_name="high", strictly_positive=True)
         lo = _parse_optional_decimal(self.low, field_name="low", strictly_positive=True)
+        bid_px = _parse_optional_decimal(self.bid, field_name="bid", strictly_positive=True)
+        ask_px = _parse_optional_decimal(self.ask, field_name="ask", strictly_positive=True)
+        if bid_px is not None and ask_px is not None and bid_px > ask_px:
+            raise CausalGuardViolationError(
+                f"Inverted NBBO quote for {sym}: bid ({bid_px}) > ask ({ask_px})"
+            )
         if hi is not None and lo is not None and hi < lo:
             raise ValueError(f"ForwardPriceSnapshot.high ({hi}) cannot be below low ({lo})")
         if hi is not None and hi < px:
@@ -727,6 +793,8 @@ class ForwardPriceSnapshot:
         object.__setattr__(self, "open", op)
         object.__setattr__(self, "high", hi)
         object.__setattr__(self, "low", lo)
+        object.__setattr__(self, "bid", bid_px)
+        object.__setattr__(self, "ask", ask_px)
         if (
             open_dt is not None
             and open_dt == eval_dt
@@ -2925,6 +2993,442 @@ def build_post_alert_performance_manifest(
     return manifest
 
 
+def _normalize_forward_snapshot_payload(
+    item: ForwardPriceSnapshot | Mapping[str, Any],
+    *,
+    default_source: str,
+    grading_mode: GradingMode,
+) -> dict[str, Any]:
+    if isinstance(item, ForwardPriceSnapshot):
+        raw_sym = item.symbol
+        eval_dt, eval_ns = _parse_exact_utc_dt_and_ns(item.eval_ts_utc, field_name="eval_ts_utc")
+        open_dt: datetime | None = item.bar_open_ts_utc
+        open_ns: int | None = (
+            _exact_dt_to_ns(open_dt, field_name="bar_open_ts_utc") if open_dt is not None else None
+        )
+        interval_sec = item.bar_interval_sec
+        px_dec: Decimal | None = item.price
+        op_dec = item.open
+        hi_dec = item.high
+        lo_dec = item.low
+        bid_dec = item.bid
+        ask_dec = item.ask
+        source_val = str(item.source or default_source).strip() or default_source
+    elif isinstance(item, Mapping):
+        raw_sym = item.get("symbol") or item.get("tv_symbol")
+        if not isinstance(raw_sym, str) or not raw_sym.strip():
+            raise CausalGuardViolationError("Forward snapshot record requires non-empty symbol")
+        if "paper_only" in item and item["paper_only"] is not True:
+            raise CausalGuardViolationError(
+                f"Forward snapshot paper_only must be True, got {item['paper_only']!r}"
+            )
+        if "order_eligible" in item and item["order_eligible"] is not False:
+            raise CausalGuardViolationError(
+                f"Forward snapshot order_eligible must be False, got {item['order_eligible']!r}"
+            )
+        if "live_execution_enabled" in item and item["live_execution_enabled"] is not False:
+            raise CausalGuardViolationError(
+                "Forward snapshot live_execution_enabled must be False, "
+                f"got {item['live_execution_enabled']!r}"
+            )
+        if "semi_auto_confirmed" in item and item["semi_auto_confirmed"] is not False:
+            raise CausalGuardViolationError(
+                "Forward snapshot semi_auto_confirmed must be False, "
+                f"got {item['semi_auto_confirmed']!r}"
+            )
+        ts_raw = (
+            item.get("eval_ts_utc")
+            if item.get("eval_ts_utc") is not None
+            else (
+                item.get("bar_close_utc")
+                if item.get("bar_close_utc") is not None
+                else (
+                    item.get("bar_close_ts_utc")
+                    if item.get("bar_close_ts_utc") is not None
+                    else (
+                        item.get("quote_ts_utc")
+                        if item.get("quote_ts_utc") is not None
+                        else item.get("ts_utc")
+                    )
+                )
+            )
+        )
+        eval_dt, eval_ns = _parse_exact_utc_dt_and_ns(
+            ts_raw,
+            field_name="eval_ts_utc",
+            explicit_ns=item.get("eval_ts_ns"),
+        )
+        open_ts_raw = (
+            item.get("bar_open_ts_utc")
+            if item.get("bar_open_ts_utc") is not None
+            else (
+                item.get("bar_start_utc")
+                if item.get("bar_start_utc") is not None
+                else item.get("bar_open_utc")
+            )
+        )
+        open_ns_raw = item.get("bar_open_ts_ns")
+        interval_raw = (
+            item.get("bar_interval_sec")
+            if item.get("bar_interval_sec") is not None
+            else (
+                item.get("interval_sec")
+                if item.get("interval_sec") is not None
+                else item.get("resolution_sec")
+            )
+        )
+        interval_sec = _parse_optional_int(interval_raw, field_name="bar_interval_sec", min_value=1)
+        if (open_ts_raw is not None and open_ts_raw != "") or (
+            open_ns_raw is not None and open_ns_raw != ""
+        ):
+            open_dt, open_ns = _parse_exact_utc_dt_and_ns(
+                open_ts_raw,
+                field_name="bar_open_ts_utc",
+                explicit_ns=open_ns_raw,
+            )
+        elif interval_sec is not None:
+            open_ns = eval_ns - interval_sec * _NS_PER_SEC
+            if open_ns <= 0:
+                raise CausalGuardViolationError(
+                    f"bar_interval_sec out of range for eval_ts_ns: {interval_sec}"
+                )
+            open_dt = eval_dt - timedelta(seconds=interval_sec)
+        else:
+            open_dt, open_ns = None, None
+
+        px_raw = (
+            item.get("price")
+            if item.get("price") is not None
+            else (item.get("close") if item.get("close") is not None else item.get("last_price"))
+        )
+        px_dec = _parse_optional_decimal(px_raw, field_name="price", strictly_positive=True)
+        if px_dec is None:
+            raise CausalGuardViolationError("Forward snapshot price must be strictly positive")
+        op_dec = _parse_optional_decimal(
+            item.get("open"), field_name="open", strictly_positive=True
+        )
+        hi_dec = _parse_optional_decimal(
+            item.get("high"), field_name="high", strictly_positive=True
+        )
+        lo_dec = _parse_optional_decimal(item.get("low"), field_name="low", strictly_positive=True)
+        bid_dec = _parse_optional_decimal(item.get("bid"), field_name="bid", strictly_positive=True)
+        ask_dec = _parse_optional_decimal(item.get("ask"), field_name="ask", strictly_positive=True)
+        raw_src = item.get("source")
+        source_val = str(raw_src).strip() if raw_src is not None else default_source
+        if not source_val:
+            source_val = default_source
+    else:
+        raise CausalGuardViolationError(
+            f"Unsupported forward snapshot record type: {type(item).__name__}"
+        )
+
+    if open_ns is not None:
+        if open_ns > eval_ns:
+            raise CausalGuardViolationError(
+                f"bar_open_ts_ns ({open_ns}) cannot exceed eval_ts_ns ({eval_ns})"
+            )
+        if interval_sec is not None and (eval_ns - open_ns) != interval_sec * _NS_PER_SEC:
+            raise CausalGuardViolationError(
+                f"bar_open_ts_ns ({open_ns}) and eval_ts_ns ({eval_ns}) disagree with "
+                f"bar_interval_sec={interval_sec}"
+            )
+
+    if _is_sealed_holdout_dt(eval_dt):
+        raise HoldoutLeakageError(
+            f"Sealed holdout timestamp refused in forward snapshot ({raw_sym} "
+            f"{_format_utc_ns(eval_ns)}; blocked {SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
+        )
+    if open_dt is not None and _is_sealed_holdout_dt(open_dt):
+        raise HoldoutLeakageError(
+            f"Sealed holdout bar_open timestamp refused in forward snapshot ({raw_sym} "
+            f"{_format_utc(open_dt)}; blocked {SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
+        )
+
+    if grading_mode == "FIT_PREWALL":
+        assert_temporal_wall_allowed(
+            eval_ns, mode=grading_mode, label=f"append_forward_snapshot:{raw_sym}"
+        )
+        if open_ns is not None:
+            assert_temporal_wall_allowed(
+                open_ns, mode=grading_mode, label=f"append_forward_snapshot_open:{raw_sym}"
+            )
+
+    validated = ForwardPriceSnapshot(
+        symbol=raw_sym,
+        eval_ts_utc=eval_dt,
+        price=px_dec,
+        open=op_dec,
+        high=hi_dec,
+        low=lo_dec,
+        bar_open_ts_utc=open_dt,
+        bar_interval_sec=interval_sec,
+        source=source_val,
+        bid=bid_dec,
+        ask=ask_dec,
+    )
+    if (
+        open_ns is not None
+        and open_ns == eval_ns
+        and validated.has_ohlc
+        and validated.effective_high != validated.effective_low
+    ):
+        raise CausalGuardViolationError(
+            "zero-duration OHLC bar (bar_open_ts_ns == eval_ts_ns) cannot carry a price range"
+        )
+
+    payload: dict[str, Any] = {
+        "schema_version": FORWARD_SNAPSHOT_RECORD_SCHEMA,
+        "symbol": validated.symbol,
+        "eval_ts_utc": _format_utc_ns(eval_ns),
+        "eval_ts_ns": eval_ns,
+        "price": _canonical_decimal_str(validated.price),
+        "source": validated.source,
+        "paper_only": PAPER_ONLY,
+        "order_eligible": ORDER_ELIGIBLE,
+        "live_execution_enabled": LIVE_EXECUTION_ENABLED,
+    }
+    if validated.open is not None:
+        payload["open"] = _canonical_decimal_str(validated.open)
+    if validated.high is not None:
+        payload["high"] = _canonical_decimal_str(validated.high)
+    if validated.low is not None:
+        payload["low"] = _canonical_decimal_str(validated.low)
+    if validated.bid is not None:
+        payload["bid"] = _canonical_decimal_str(validated.bid)
+    if validated.ask is not None:
+        payload["ask"] = _canonical_decimal_str(validated.ask)
+    if open_ns is not None:
+        payload["bar_open_ts_utc"] = _format_utc_ns(open_ns)
+        payload["bar_open_ts_ns"] = open_ns
+    if validated.bar_interval_sec is not None:
+        payload["bar_interval_sec"] = validated.bar_interval_sec
+    payload["record_sha256"] = hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+    return payload
+
+
+def _snapshot_dedup_key(row: Mapping[str, Any]) -> str:
+    rec_sha = row.get("record_sha256")
+    if isinstance(rec_sha, str) and len(rec_sha) == 64:
+        return rec_sha
+    unsigned = {k: v for k, v in row.items() if k != "record_sha256"}
+    return hashlib.sha256(_canonical_json_bytes(unsigned)).hexdigest()
+
+
+def append_forward_snapshot_records(
+    *,
+    records: Sequence[ForwardPriceSnapshot | Mapping[str, Any]],
+    out_path: Path,
+    default_source: str = "alpaca_sip",
+    grading_mode: GradingMode = DEFAULT_GRADING_MODE,
+    deduplicate: bool = True,
+    risk_kernel_path: Path | None = None,
+) -> dict[str, Any]:
+    """Validate and atomically append integer-ns SIP forward snapshots to JSONL.
+
+    Enforces dual UTC + ``America/New_York`` sealed-holdout firewall
+    (``2026-10-02..2026-10-15``), strict positive finite Decimal pricing and
+    ``bid <= ask`` invariants, exact integer-ns timestamps, symlink/``O_NOFOLLOW``
+    regular-file hygiene, immutable ``risk.py`` verification, and atomic temp+fsync
+    ``os.replace`` persistence with ``paper_only=True`` and ``order_eligible=False``.
+    """
+    validated_mode = _validate_grading_mode(grading_mode)
+    if type(deduplicate) is not bool:
+        raise CausalGuardViolationError(f"deduplicate must be a bool, got {deduplicate!r}")
+    clean_source = str(default_source).strip()
+    if not clean_source:
+        raise CausalGuardViolationError("default_source must be non-empty")
+
+    risk_sha = verify_risk_kernel_sha256(risk_kernel_path)
+    expanded = Path(out_path).expanduser()
+    _assert_no_symlink_path(expanded, field_name="out_path")
+    target_parent = expanded.parent.resolve()
+    target = target_parent / expanded.name
+
+    normalized_new = [
+        _normalize_forward_snapshot_payload(
+            rec,
+            default_source=clean_source,
+            grading_mode=validated_mode,
+        )
+        for rec in records
+    ]
+
+    existing_lines: list[str] = []
+    seen_keys: set[str] = set()
+    if target.exists() or target.is_symlink():
+        raw_existing = _read_regular_file_bytes_nofollow(target, field_name="out_path")
+        for idx, raw_line in enumerate(raw_existing.decode("utf-8").splitlines(), start=1):
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                parsed_existing = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise CausalGuardViolationError(
+                    f"Existing JSONL line {idx} in {target} is malformed JSON"
+                ) from exc
+            if not isinstance(parsed_existing, Mapping):
+                raise CausalGuardViolationError(
+                    f"Existing JSONL line {idx} in {target} must be a JSON object"
+                )
+            existing_eval_raw = (
+                parsed_existing.get("eval_ts_utc")
+                if parsed_existing.get("eval_ts_utc") is not None
+                else (
+                    parsed_existing.get("bar_close_utc")
+                    if parsed_existing.get("bar_close_utc") is not None
+                    else (
+                        parsed_existing.get("bar_close_ts_utc")
+                        if parsed_existing.get("bar_close_ts_utc") is not None
+                        else (
+                            parsed_existing.get("quote_ts_utc")
+                            if parsed_existing.get("quote_ts_utc") is not None
+                            else parsed_existing.get("ts_utc")
+                        )
+                    )
+                )
+            )
+            existing_eval_dt, existing_eval_ns = _parse_exact_utc_dt_and_ns(
+                existing_eval_raw,
+                field_name=f"existing[{idx}].eval_ts_utc",
+                explicit_ns=parsed_existing.get("eval_ts_ns"),
+            )
+            if _is_sealed_holdout_dt(existing_eval_dt):
+                raise HoldoutLeakageError(
+                    f"Existing JSONL line {idx} in {target} violates sealed holdout "
+                    f"({SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
+                )
+            existing_open_raw = (
+                parsed_existing.get("bar_open_ts_utc")
+                if parsed_existing.get("bar_open_ts_utc") is not None
+                else (
+                    parsed_existing.get("bar_start_utc")
+                    if parsed_existing.get("bar_start_utc") is not None
+                    else parsed_existing.get("bar_open_utc")
+                )
+            )
+            existing_open_ns_raw = parsed_existing.get("bar_open_ts_ns")
+            existing_open_ns: int | None = None
+            if (existing_open_raw is not None and existing_open_raw != "") or (
+                existing_open_ns_raw is not None and existing_open_ns_raw != ""
+            ):
+                existing_open_dt, existing_open_ns = _parse_exact_utc_dt_and_ns(
+                    existing_open_raw,
+                    field_name=f"existing[{idx}].bar_open_ts_utc",
+                    explicit_ns=existing_open_ns_raw,
+                )
+                if _is_sealed_holdout_dt(existing_open_dt):
+                    raise HoldoutLeakageError(
+                        f"Existing JSONL line {idx} bar_open in {target} violates sealed holdout "
+                        f"({SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
+                    )
+            if validated_mode == "FIT_PREWALL":
+                assert_temporal_wall_allowed(
+                    existing_eval_ns,
+                    mode=validated_mode,
+                    label=f"existing_forward_snapshot[{idx}]",
+                )
+                if existing_open_ns is not None:
+                    assert_temporal_wall_allowed(
+                        existing_open_ns,
+                        mode=validated_mode,
+                        label=f"existing_forward_snapshot_open[{idx}]",
+                    )
+            existing_lines.append(stripped)
+            seen_keys.add(_snapshot_dedup_key(parsed_existing))
+
+    appended_lines: list[str] = []
+    skipped_duplicate_count = 0
+    for rec in normalized_new:
+        key = _snapshot_dedup_key(rec)
+        if deduplicate and key in seen_keys:
+            skipped_duplicate_count += 1
+            continue
+        seen_keys.add(key)
+        appended_lines.append(_canonical_json_bytes(rec).decode("utf-8"))
+
+    all_lines = [*existing_lines, *appended_lines]
+    rendered_bytes = ("\n".join(all_lines) + "\n").encode("utf-8") if all_lines else b""
+
+    target_parent.mkdir(parents=True, exist_ok=True)
+    _assert_no_symlink_path(target, field_name="out_path")
+    fd, tmp_name = tempfile.mkstemp(
+        dir=str(target_parent),
+        prefix=f".{target.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(rendered_bytes)
+            handle.flush()
+            os.fsync(handle.fileno())
+        _assert_no_symlink_path(target, field_name="out_path")
+        os.replace(tmp_path, target)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+    file_sha = hashlib.sha256(rendered_bytes).hexdigest()
+    return {
+        "schema_version": FORWARD_SNAPSHOT_RECORD_SCHEMA,
+        "out_path": str(target),
+        "file_sha256": file_sha,
+        "written_count": len(appended_lines),
+        "skipped_duplicate_count": skipped_duplicate_count,
+        "existing_count": len(existing_lines),
+        "total_records_after": len(all_lines),
+        "holdout_rows_opened": HOLDOUT_ROWS_OPENED,
+        "paper_only": PAPER_ONLY,
+        "order_eligible": ORDER_ELIGIBLE,
+        "live_execution_enabled": LIVE_EXECUTION_ENABLED,
+        "semi_auto_confirmed": SEMI_AUTO_CONFIRMED,
+        "mac_broker_ports": MAC_BROKER_PORTS,
+        "risk_kernel_sha256": risk_sha,
+        "risk_kernel_immutable_verified": True,
+    }
+
+
+def _load_raw_snapshot_inputs(path: Path) -> list[Mapping[str, Any]]:
+    _assert_no_symlink_path(path, field_name="snapshot_input")
+    resolved = path.expanduser().resolve()
+    raw_bytes, _ = _read_bytes_and_sha256(resolved)
+    suffix = resolved.suffix.lower()
+    if suffix == ".parquet":
+        return [dict(row) for row in pl.read_parquet(io.BytesIO(raw_bytes)).to_dicts()]
+    if suffix == ".jsonl":
+        items: list[Mapping[str, Any]] = []
+        for idx, line in enumerate(raw_bytes.decode("utf-8").splitlines(), start=1):
+            stripped = line.strip()
+            if not stripped:
+                continue
+            parsed = json.loads(stripped)
+            if not isinstance(parsed, Mapping):
+                raise CausalGuardViolationError(
+                    f"snapshot_input JSONL line {idx} must be a JSON object"
+                )
+            items.append(parsed)
+        return items
+    parsed_json = json.loads(raw_bytes.decode("utf-8"))
+    if isinstance(parsed_json, list):
+        if any(not isinstance(item, Mapping) for item in parsed_json):
+            raise CausalGuardViolationError("snapshot_input JSON array entries must be objects")
+        return list(parsed_json)
+    if isinstance(parsed_json, Mapping):
+        for key in ("snapshots", "bars", "records"):
+            container = parsed_json.get(key)
+            if isinstance(container, list):
+                if any(not isinstance(item, Mapping) for item in container):
+                    raise CausalGuardViolationError(
+                        f"snapshot_input[{key!r}] entries must be objects"
+                    )
+                return list(container)
+    raise CausalGuardViolationError(
+        "snapshot_input must contain a JSON list, object container, or JSONL"
+    )
+
+
 def _resolve_manifest_file(manifest_dir: Path, filename: str) -> Path | None:
     candidates = (
         manifest_dir / "tv_sota_pack" / filename,
@@ -4175,9 +4679,139 @@ def _ingest_tv_cloud_alerts(
     return out, meta
 
 
+def _exact_dt_to_ns(dt: datetime, *, field_name: str) -> int:
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise CausalGuardViolationError(f"{field_name} must be timezone-aware")
+    utc_dt = dt.astimezone(UTC)
+    delta = utc_dt - _EPOCH_UTC
+    ts_ns = (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC + delta.microseconds * 1_000
+    if ts_ns <= 0 or ts_ns > _MAX_EPOCH_NS:
+        raise CausalGuardViolationError(f"{field_name} timestamp out of bounds: {dt!r}")
+    return ts_ns
+
+
+def _parse_exact_utc_dt_and_ns(
+    value: Any,
+    *,
+    field_name: str,
+    explicit_ns: Any = None,
+) -> tuple[datetime, int]:
+    """Parse exact UTC datetime + integer epoch nanoseconds without float loss."""
+    parsed_ns: int | None = None
+    if explicit_ns is not None and explicit_ns != "":
+        if isinstance(explicit_ns, bool) or not isinstance(explicit_ns, int):
+            raise CausalGuardViolationError(
+                f"{field_name}_ns must be an exact integer, got {explicit_ns!r}"
+            )
+        if explicit_ns < _MIN_EPOCH_NS or explicit_ns > _MAX_EPOCH_NS:
+            raise CausalGuardViolationError(
+                f"{field_name}_ns out of nanosecond epoch bounds: {explicit_ns!r}"
+            )
+        parsed_ns = explicit_ns
+
+    if value is None or value == "":
+        if parsed_ns is None:
+            raise CausalGuardViolationError(f"{field_name} is required")
+        sec, sub_ns = divmod(parsed_ns, _NS_PER_SEC)
+        dt_utc = _EPOCH_UTC + timedelta(seconds=sec, microseconds=sub_ns // 1_000)
+        return dt_utc, parsed_ns
+
+    if isinstance(value, (bool, float)):
+        raise CausalGuardViolationError(
+            f"{field_name} must be timezone-aware datetime, ISO-8601 string, or int epoch ns, "
+            f"got {type(value).__name__}"
+        )
+
+    if isinstance(value, int):
+        if value < _MIN_EPOCH_NS or value > _MAX_EPOCH_NS:
+            raise CausalGuardViolationError(
+                f"{field_name} integer timestamp must be UTC epoch nanoseconds "
+                f"(>= {_MIN_EPOCH_NS}), got {value!r}"
+            )
+        if parsed_ns is not None and parsed_ns != value:
+            raise CausalGuardViolationError(
+                f"{field_name} ({value}) disagrees with {field_name}_ns ({parsed_ns})"
+            )
+        sec, sub_ns = divmod(value, _NS_PER_SEC)
+        dt_utc = _EPOCH_UTC + timedelta(seconds=sec, microseconds=sub_ns // 1_000)
+        return dt_utc, value
+
+    if isinstance(value, datetime):
+        dt_utc = value.astimezone(UTC) if value.tzinfo is not None else value
+        ts_ns = _exact_dt_to_ns(dt_utc, field_name=field_name)
+        if parsed_ns is not None and parsed_ns != ts_ns:
+            raise CausalGuardViolationError(
+                f"{field_name} ({ts_ns} ns) disagrees with {field_name}_ns ({parsed_ns})"
+            )
+        return dt_utc, ts_ns
+
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise CausalGuardViolationError(f"{field_name} cannot be empty")
+        match = _ISO_UTC_NS_RE.match(raw)
+        if match is not None:
+            frac = match.group("frac") or ""
+            if len(frac) > 9:
+                raise CausalGuardViolationError(
+                    f"{field_name} exceeds nanosecond precision: {value!r}"
+                )
+            tz_str = match.group("tz")
+            norm_tz = "+00:00" if tz_str in {"Z", "z"} else tz_str
+            base_iso = f"{match.group('date')}T{match.group('time')}{norm_tz}"
+            try:
+                base_dt = datetime.fromisoformat(base_iso).astimezone(UTC)
+            except ValueError as exc:
+                raise CausalGuardViolationError(
+                    f"{field_name} is not a valid ISO-8601 timestamp: {value!r}"
+                ) from exc
+            sub_ns = int(frac.ljust(9, "0")) if frac else 0
+            ts_ns = _exact_dt_to_ns(base_dt, field_name=field_name) + sub_ns
+            dt_utc = base_dt + timedelta(microseconds=sub_ns // 1_000)
+        else:
+            norm = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
+            try:
+                parsed_dt = datetime.fromisoformat(norm)
+            except ValueError as exc:
+                raise CausalGuardViolationError(
+                    f"{field_name} is not a valid timezone-aware ISO-8601 timestamp: {value!r}"
+                ) from exc
+            if parsed_dt.tzinfo is None or parsed_dt.utcoffset() is None:
+                raise CausalGuardViolationError(
+                    f"{field_name} must be timezone-aware, got {value!r}"
+                )
+            dt_utc = parsed_dt.astimezone(UTC)
+            ts_ns = _exact_dt_to_ns(dt_utc, field_name=field_name)
+        if parsed_ns is not None and parsed_ns != ts_ns:
+            raise CausalGuardViolationError(
+                f"{field_name} ({ts_ns} ns) disagrees with {field_name}_ns ({parsed_ns})"
+            )
+        return dt_utc, ts_ns
+
+    raise CausalGuardViolationError(f"Unsupported timestamp type for {field_name}: {value!r}")
+
+
+def _format_utc_ns(ts_ns: int) -> str:
+    sec, sub_ns = divmod(ts_ns, _NS_PER_SEC)
+    base = (_EPOCH_UTC + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%S")
+    if sub_ns == 0:
+        return f"{base}+00:00"
+    if sub_ns % 1_000 == 0:
+        return f"{base}.{sub_ns // 1_000:06d}+00:00"
+    return f"{base}.{sub_ns:09d}+00:00"
+
+
+def _canonical_decimal_str(dec: Decimal) -> str:
+    rendered = format(dec, "f")
+    if "." in rendered:
+        rendered = rendered.rstrip("0").rstrip(".")
+    return rendered or "0"
+
+
 def _load_forward_snapshots_with_meta(
     path: Path,
 ) -> tuple[list[ForwardPriceSnapshot], dict[str, Any]]:
+    _assert_no_symlink_path(path, field_name="forward_snapshots_path")
     suffix = path.suffix.lower()
     raw_bytes, file_sha = _read_bytes_and_sha256(path)
     raw_items: list[Any] = []
@@ -4250,11 +4884,23 @@ def _load_forward_snapshots_with_meta(
                 skipped_malformed += 1
                 continue
             eval_dt = _parse_utc_dt(ts_raw, field_name="eval_ts_utc")
+            if row.get("eval_ts_ns") is not None:
+                eval_dt, _ = _parse_exact_utc_dt_and_ns(
+                    ts_raw,
+                    field_name="eval_ts_utc",
+                    explicit_ns=row.get("eval_ts_ns"),
+                )
             open_dt = (
                 _parse_utc_dt(open_ts_raw, field_name="bar_open_ts_utc")
                 if open_ts_raw is not None and open_ts_raw != ""
                 else None
             )
+            if open_dt is not None and row.get("bar_open_ts_ns") is not None:
+                open_dt, _ = _parse_exact_utc_dt_and_ns(
+                    open_ts_raw,
+                    field_name="bar_open_ts_utc",
+                    explicit_ns=row.get("bar_open_ts_ns"),
+                )
             interval_sec = _parse_optional_int(
                 interval_raw, field_name="bar_interval_sec", min_value=1
             )
@@ -4275,6 +4921,12 @@ def _load_forward_snapshots_with_meta(
                     bar_open_ts_utc=open_dt,
                     bar_interval_sec=interval_sec,
                     source=str(row.get("source") or f"forward_snapshots:{path.name}"),
+                    bid=_parse_optional_decimal(
+                        row.get("bid"), field_name="bid", strictly_positive=True
+                    ),
+                    ask=_parse_optional_decimal(
+                        row.get("ask"), field_name="ask", strictly_positive=True
+                    ),
                 )
             )
         except (CausalGuardViolationError, ValueError):
@@ -4354,9 +5006,18 @@ def run_monitor_from_manifest_dir(
 
     file_snapshots: list[ForwardPriceSnapshot] = []
     fwd_meta: dict[str, Any] = {"present": False}
+    resolved_fwd: Path | None = None
+    auto_discovered = False
     if forward_snapshots_path is not None:
-        resolved_fwd = forward_snapshots_path.expanduser().resolve()
+        resolved_fwd = forward_snapshots_path.expanduser()
+    else:
+        resolved_fwd = _resolve_manifest_file(root, DEFAULT_FORWARD_SNAPSHOTS_FILENAME)
+        auto_discovered = resolved_fwd is not None
+    if resolved_fwd is not None:
+        _assert_no_symlink_path(resolved_fwd, field_name="forward_snapshots_path")
+        resolved_fwd = resolved_fwd.resolve()
         file_snapshots, fwd_meta = _load_forward_snapshots_with_meta(resolved_fwd)
+        fwd_meta["auto_discovered"] = auto_discovered
 
     # Exact-duplicate dedup precedence: live staged -> archive -> grand rank -> cloud
     all_alerts = [*staged_alerts, *archived_alerts, *gr_alerts, *cloud_alerts]
@@ -4494,6 +5155,27 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         help="Optional JSON, JSONL, or Parquet file of forward price/OHLCV snapshots.",
     )
     parser.add_argument(
+        "--write-forward-snapshots",
+        type=Path,
+        default=None,
+        help=(
+            "Append validated, integer-ns SIP forward snapshots atomically to target JSONL "
+            "(defaults to stamped movers from --manifest-dir unless --snapshot-input is given)."
+        ),
+    )
+    parser.add_argument(
+        "--snapshot-input",
+        type=Path,
+        default=None,
+        help="Optional JSON, JSONL, or Parquet input file used with --write-forward-snapshots.",
+    )
+    parser.add_argument(
+        "--snapshot-source",
+        type=str,
+        default="alpaca_sip",
+        help="Default source tag recorded by --write-forward-snapshots (default: alpaca_sip).",
+    )
+    parser.add_argument(
         "--cost-bps-per-side",
         type=str,
         default=str(DEFAULT_COST_BPS_PER_SIDE),
@@ -4550,14 +5232,67 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.generated_at_utc
         else None
     )
+    validated_mode = _validate_grading_mode(args.grading_mode)
+
+    if args.write_forward_snapshots is not None:
+        raw_records: Sequence[ForwardPriceSnapshot | Mapping[str, Any]]
+        if args.snapshot_input is not None:
+            raw_records = _load_raw_snapshot_inputs(args.snapshot_input)
+        elif not sys.stdin.isatty():
+            stdin_text = sys.stdin.read().strip()
+            if stdin_text:
+                if stdin_text.startswith("[") or stdin_text.startswith("{"):
+                    parsed_stdin = json.loads(stdin_text)
+                    if isinstance(parsed_stdin, list):
+                        raw_records = parsed_stdin
+                    elif isinstance(parsed_stdin, Mapping):
+                        container = next(
+                            (
+                                parsed_stdin[k]
+                                for k in ("snapshots", "bars", "records")
+                                if isinstance(parsed_stdin.get(k), list)
+                            ),
+                            None,
+                        )
+                        raw_records = container if container is not None else [parsed_stdin]
+                    else:
+                        raise CausalGuardViolationError("stdin snapshot payload must be JSON")
+                else:
+                    raw_records = [json.loads(ln) for ln in stdin_text.splitlines() if ln.strip()]
+            else:
+                movers_path = _resolve_manifest_file(
+                    args.manifest_dir.expanduser().resolve(),
+                    "live_whole_market_movers_manifest.json",
+                )
+                _, raw_records, _ = _parse_movers_manifest(movers_path, grading_mode=validated_mode)
+        else:
+            movers_path = _resolve_manifest_file(
+                args.manifest_dir.expanduser().resolve(),
+                "live_whole_market_movers_manifest.json",
+            )
+            _, raw_records, _ = _parse_movers_manifest(movers_path, grading_mode=validated_mode)
+
+        append_summary = append_forward_snapshot_records(
+            records=raw_records,
+            out_path=args.write_forward_snapshots,
+            default_source=args.snapshot_source,
+            grading_mode=validated_mode,
+        )
+        if args.out is None:
+            print(json.dumps(append_summary, indent=2, sort_keys=True, allow_nan=False))
+            return 0
 
     manifest = run_monitor_from_manifest_dir(
         manifest_dir=args.manifest_dir,
-        forward_snapshots_path=args.forward_snapshots,
+        forward_snapshots_path=(
+            args.forward_snapshots
+            if args.forward_snapshots is not None
+            else args.write_forward_snapshots
+        ),
         cost_bps_per_side=cost_dec,
         min_horizon_sec=args.min_horizon_sec,
         max_horizon_sec=args.max_horizon_sec,
-        grading_mode=_validate_grading_mode(args.grading_mode),
+        grading_mode=validated_mode,
         include_archived_presets=not args.no_archived_presets,
         generated_at_utc=gen_dt,
     )
