@@ -156,7 +156,7 @@ _SEC_8K_ITEM_CODE_RE = re.compile(r"\b([1-9]\.\d{2})\b")
 _SEC_14DIGIT_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$")
 _ISO_TZ_SUFFIX_RE = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$", re.IGNORECASE)
 _ISO_FRAC_NS_RE = re.compile(
-    r"^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})\.(\d+)([Zz]|[+-]\d{2}:?\d{2})$"
+    r"^(\d{4}-?\d{2}-?\d{2}[Tt ]\d{2}:?\d{2}:?\d{2})[.,](\d+)([Zz]|[+-]\d{2}:?\d{2})$"
 )
 _DILUTIVE_OFFERING_TEXT_RE = re.compile(
     r"\b(at[- ]the[- ]market|atm\s+offering|atm\s+program|sales\s+agreement|"
@@ -877,7 +877,11 @@ def _polars_sec_accepted_utc_expr(acc_dtype: pl.DataType, *, allow_naive_utc: bo
             pl.col("accepted").cast(pl.Int64), time_unit="ns"
         ).dt.replace_time_zone("UTC")
     raw_s = pl.col("accepted").cast(pl.String).fill_null("").str.strip_chars()
-    norm_s = raw_s.str.replace(" ", "T").str.replace(r"z$", "Z")
+    norm_s = (
+        raw_s.str.to_uppercase()
+        .str.replace(" ", "T", literal=True)
+        .str.replace(",", ".", literal=True)
+    )
     exprs: list[pl.Expr] = [
         norm_s.str.to_datetime(time_unit="ns", time_zone="UTC", strict=False),
         norm_s.str.to_datetime(
@@ -886,6 +890,8 @@ def _polars_sec_accepted_utc_expr(acc_dtype: pl.DataType, *, allow_naive_utc: bo
         norm_s.str.to_datetime(
             "%Y-%m-%dT%H:%M:%S%.f%z", time_unit="ns", time_zone="UTC", strict=False
         ),
+        norm_s.str.to_datetime("%Y%m%dT%H%M%S%z", time_unit="ns", time_zone="UTC", strict=False),
+        norm_s.str.to_datetime("%Y%m%dT%H%M%S%.f%z", time_unit="ns", time_zone="UTC", strict=False),
         raw_s.str.to_datetime("%Y%m%d%H%M%S", time_unit="ns", strict=False)
         .dt.replace_time_zone("America/New_York", ambiguous="earliest")
         .dt.convert_time_zone("UTC"),
@@ -949,7 +955,10 @@ def _pushdown_sec_pit_and_prewall_filters(
     if drop_unparseable_accepted:
         acc_cond = acc_utc.is_not_null() & acc_pit_ok
     else:
-        acc_cond = acc_utc.is_null() | acc_pit_ok
+        raw_acc_empty = pl.col("accepted").is_null() | (
+            pl.col("accepted").cast(pl.String).fill_null("").str.strip_chars() == ""
+        )
+        acc_cond = (acc_utc.is_not_null() & acc_pit_ok) | (acc_utc.is_null() & raw_acc_empty)
 
     return lf.with_columns(acc_ns_expr.alias("_accepted_ns")).filter(filed_cond & acc_cond)
 
@@ -1223,9 +1232,10 @@ def _parse_tz_aware_utc_and_ns_strict(raw: Any) -> tuple[datetime, int] | None:
         frac_match = _ISO_FRAC_NS_RE.fullmatch(text)
         if frac_match is not None:
             base_s, frac_s, tz_s = frac_match.groups()
+            norm_base = base_s.replace("t", "T")
             norm_tz = "+00:00" if tz_s in ("Z", "z") else tz_s
             try:
-                base_dt = datetime.fromisoformat(f"{base_s}{norm_tz}").astimezone(UTC)
+                base_dt = datetime.fromisoformat(f"{norm_base}{norm_tz}").astimezone(UTC)
             except ValueError:
                 return None
             subsec_ns = int(frac_s[:9].ljust(9, "0"))
