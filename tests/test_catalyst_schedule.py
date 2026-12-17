@@ -6,7 +6,10 @@ import ast
 import json
 from datetime import UTC, date, datetime
 from decimal import Decimal
+from functools import cached_property
 from pathlib import Path
+from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import exchange_calendars as xcals
 import polars as pl
@@ -614,6 +617,10 @@ def test_catalyst_feeds_zero_raw_http_socket_or_banned_imports() -> None:
             imported.add(node.module.split(".", 1)[0])
     assert not (imported & forbidden), (
         f"Forbidden imports in catalyst_feeds.py: {imported & forbidden}"
+    )
+    assert_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
+    assert not assert_nodes, (
+        f"catalyst_feeds.py must stay python -O safe with zero assert statements: {assert_nodes}"
     )
 
 
@@ -1376,3 +1383,510 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
     assert len(q_wins) == 1 and len(k_wins) == 1
     # Next 10-Q after Q3 2026 deadline is Q1 2027 (May 2027), never a bogus Feb 2027 Q4 10-Q
     assert q_wins[0].scheduled_date_utc.date() >= date(2027, 5, 1)
+
+    # 4. W51D edgartools==6.4.0 deterministic zero-lookahead toxic-dilution & 8-K guard
+    # 4a. Offline Parquet: DILU (S-3 + 424B5) vetoed, NVDA (8-K 2.02) confirmed, LOOKA blocked
+    dilu_guard = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="DILU",
+        trigger_ts_utc=AS_OF_OCT14_NS,
+        sec_filings_path=paths["sec_filings"],
+        sec_symbols_path=paths["sec_symbols"],
+        lookback_days=30,
+        prewall_enforced=True,
+    )
+    assert dilu_guard["risk_tier"] == "TOXIC_DILUTION_BLOCK"
+    assert dilu_guard["action"] == "VETO_CHASE_TOXIC_DILUTION"
+    assert dilu_guard["block_chase"] is True
+    assert dilu_guard["dilution_risk_score"] == Decimal("95.00")
+    assert dilu_guard["auto_leverage_cap"] == Decimal("0.25")
+    assert "TOXIC_FORM_424B5" in dilu_guard["reason_codes"]
+
+    nvda_guard = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="NVDA",
+        trigger_ts_utc="2026-10-01T14:00:00Z",
+        sec_filings_path=paths["sec_filings"],
+        sec_symbols_path=paths["sec_symbols"],
+        lookback_days=30,
+        catalyst_window_days=7,
+        prewall_enforced=True,
+    )
+    assert nvda_guard["risk_tier"] == "CATALYST_CONFIRMED"
+    assert nvda_guard["action"] == "ALLOW_IGNITION_CATALYST"
+    assert nvda_guard["block_chase"] is False
+    assert nvda_guard["catalyst_confirmed"] is True
+    assert nvda_guard["auto_leverage_cap"] == Decimal("1.00")
+    assert "CATALYST_8K_ITEM_2_02" in nvda_guard["reason_codes"]
+
+    looka_guard = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="LOOKA",
+        trigger_ts_utc=AS_OF_OCT14_NS,
+        sec_filings_path=paths["sec_filings"],
+        sec_symbols_path=paths["sec_symbols"],
+        prewall_enforced=True,
+    )
+    assert looka_guard["risk_tier"] == "NO_RECENT_SEC_FILING"
+    assert looka_guard["evaluated_filings_count"] == 0
+
+    with pytest.raises(FileNotFoundError):
+        feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="DILU",
+            trigger_ts_utc=AS_OF_OCT14_NS,
+            sec_filings_path=tmp_path / "missing_sec.parquet",
+            sec_symbols_path=paths["sec_symbols"],
+            allow_network=False,
+        )
+
+    # 4b. Duck-typed edgartools==6.4.0 Filing objects (America/New_York accepted_at, 14-digit SEC
+    # header, exact nanosecond boundary vs +1ns lookahead, mixed pump-into-424B5 trap)
+    et_tz = ZoneInfo("America/New_York")
+    trigger_dt = datetime(2026, 10, 14, 14, 0, 0, tzinfo=UTC)
+    trigger_ns = int(trigger_dt.timestamp() * 1_000_000_000)
+    mixed_res = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="SMCP",
+        trigger_ts_utc=trigger_dt,
+        filings=[
+            SimpleNamespace(
+                symbol="SMCP",
+                form="8-K",
+                items=["Item 2.02", "Item 8.01"],
+                accepted_at=datetime(2026, 10, 14, 9, 30, 0, tzinfo=et_tz),  # 13:30Z <= 14:00Z
+                accession_number="0001000001-26-000001",
+            ),
+            SimpleNamespace(
+                symbol="SMCP",
+                form="424B5",
+                accepted_at=trigger_dt,  # exact equality <= trigger_ts_utc included
+                accession_number="0001000001-26-000002",
+            ),
+            {
+                "symbol": "SMCP",
+                "form": "8-K",
+                "items": "8.01",
+                "known_at_ns": trigger_ns + 1,  # +1ns lookahead MUST be excluded
+            },
+            {
+                "symbol": "OTHER",
+                "form": "424B5",
+                "filing_ts_utc": "2026-10-13T12:00:00Z",
+            },
+            {
+                "symbol": "SMCP",
+                "form": "S-3",
+                "filing_ts_utc": "2026-10-13T12:00:00",  # naive ISO -> unverified
+            },
+            {
+                "symbol": "SMCP",
+                "form": "8-K",
+                "items": "2.02",
+                "filing_date": "2026-10-14",  # same-day date-only -> unverified (no intraday leak)
+            },
+            {
+                "symbol": "SMCP",
+                "form": "8-K",
+                "items": "2.02",
+                "filing_ts_utc": "2026-08-01T12:00:00Z",  # stale > 30d
+            },
+        ],
+        lookback_days=30,
+        catalyst_window_days=7,
+        prewall_enforced=True,
+    )
+    assert mixed_res["risk_tier"] == "TOXIC_DILUTION_BLOCK"
+    assert mixed_res["block_chase"] is True
+    assert mixed_res["catalyst_confirmed"] is True
+    assert mixed_res["mixed_catalyst_and_dilution"] is True
+    assert mixed_res["auto_leverage_cap"] == Decimal("0.25")
+    assert mixed_res["evaluated_filings_count"] == 2
+    assert mixed_res["excluded_lookahead_count"] == 1
+    assert mixed_res["excluded_unverified_timestamp_count"] == 2
+    assert mixed_res["excluded_stale_count"] == 1
+    assert mixed_res["ignored_other_symbol_count"] == 1
+    assert "MIXED_CATALYST_OVERRIDDEN_BY_DILUTION" in mixed_res["reason_codes"]
+
+    # 4c. Shelf forms (S-3ASR, F-3, EFFECT), RW withdrawal superseding prior shelf vs re-filed shelf
+    shelf_eff = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="SHLF",
+        trigger_ts_utc=trigger_dt,
+        filings=[
+            {"form": "F-3", "filing_ts_utc": "2026-10-01T12:00:00Z"},
+            {"form": "EFFECT", "filing_ts_utc": "20261010093000"},  # 14-digit SEC ET header
+        ],
+        prewall_enforced=True,
+    )
+    assert shelf_eff["risk_tier"] == "SHELF_DILUTION_BLOCK"
+    assert shelf_eff["action"] == "VETO_CHASE_SHELF_OVERHANG"
+    assert shelf_eff["block_chase"] is True
+    assert shelf_eff["dilution_risk_score"] == Decimal("85.00")
+
+    rw_cleared = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="SHLF",
+        trigger_ts_utc=trigger_dt,
+        filings=[
+            {"form": "S-3", "filing_ts_utc": "2026-10-01T12:00:00Z"},
+            {"form": "RW", "filing_ts_utc": "2026-10-05T12:00:00Z"},
+        ],
+        prewall_enforced=True,
+    )
+    assert rw_cleared["shelf_withdrawn_after_filing"] is True
+    assert rw_cleared["block_chase"] is False
+    assert rw_cleared["risk_tier"] == "NEUTRAL_NO_DILUTION"
+    assert rw_cleared["reason_codes"] == ["SHELF_WITHDRAWN_BY_RW"]
+
+    refiled_after_rw = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="SHLF",
+        trigger_ts_utc=trigger_dt,
+        filings=[
+            {"form": "S-3", "filing_ts_utc": "2026-10-01T12:00:00Z"},
+            {"form": "RW", "filing_ts_utc": "2026-10-05T12:00:00Z"},
+            {"form": "S-3ASR", "filing_ts_utc": "2026-10-08T12:00:00Z"},
+        ],
+        prewall_enforced=True,
+    )
+    assert refiled_after_rw["shelf_withdrawn_after_filing"] is False
+    assert refiled_after_rw["block_chase"] is True
+    assert refiled_after_rw["reason_codes"] == ["SHELF_FORM_S-3ASR"]
+
+    # 4d. 8-K Item 3.02, dilutive vs commercial Item 1.01, adverse Item 8.01 / 3.01 / 424B4
+    pipe_8k = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="PIPE",
+        trigger_ts_utc=trigger_dt,
+        filings=[{"form": "8-K", "items": "1.01,3.02", "filing_ts_utc": "2026-10-12T12:00:00Z"}],
+        prewall_enforced=True,
+    )
+    assert pipe_8k["risk_tier"] == "TOXIC_DILUTION_BLOCK"
+    assert pipe_8k["block_chase"] is True
+    assert pipe_8k["catalyst_confirmed"] is False
+
+    dilutive_101 = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="ATMC",
+        trigger_ts_utc=trigger_dt,
+        filings=[
+            {
+                "form": "8-K",
+                "items": "1.01",
+                "headline": "Company enters $75M at-the-market equity distribution sales agreement",
+                "filing_ts_utc": "2026-10-12T12:00:00Z",
+            }
+        ],
+        prewall_enforced=True,
+    )
+    assert dilutive_101["risk_tier"] == "TOXIC_DILUTION_BLOCK"
+    assert dilutive_101["block_chase"] is True
+
+    clean_101 = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="DEAL",
+        trigger_ts_utc=trigger_dt,
+        filings=[
+            {
+                "form": "8-K",
+                "items": "1.01",
+                "headline": "Multi-year hyperscaler AI interconnect supply contract",
+                "filing_date": "2026-10-13",  # prior day date-only -> conservative EOD passes
+            }
+        ],
+        prewall_enforced=True,
+    )
+    assert clean_101["risk_tier"] == "CATALYST_CONFIRMED"
+    assert clean_101["block_chase"] is False
+    assert clean_101["catalyst_signal_score"] == Decimal("82.00")
+
+    adverse_801 = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="CRLX",
+        trigger_ts_utc=trigger_dt,
+        filings=[
+            {
+                "form": "8-K",
+                "items": "8.01",
+                "headline": "FDA issues Complete Response Letter and clinical hold",
+                "filing_ts_utc": "2026-10-13T12:00:00Z",
+            }
+        ],
+        prewall_enforced=True,
+    )
+    assert adverse_801["risk_tier"] == "ADVERSE_EVENT_BLOCK"
+    assert adverse_801["block_chase"] is True
+    assert adverse_801["catalyst_confirmed"] is False
+
+    offering_424b4 = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="SECN",
+        trigger_ts_utc=trigger_dt,
+        filings=[
+            {"form": "424B4", "filing_ts_utc": "2026-10-10T12:00:00Z"},
+            {"form": "RW", "filing_ts_utc": "2026-10-12T12:00:00Z"},
+        ],
+        prewall_enforced=True,
+    )
+    assert offering_424b4["risk_tier"] == "TOXIC_DILUTION_BLOCK"
+    assert offering_424b4["block_chase"] is True
+
+    # 4e. Live RTH (prewall_enforced=False) works post-wall while prewall_enforced=True blocks it
+    jbl_live = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="JBL",
+        trigger_ts_utc="2026-12-17T16:45:00Z",
+        filings=[
+            {
+                "symbol": "JBL",
+                "form": "8-K",
+                "items": "2.02,8.01,9.01",
+                "filing_ts_utc": "2026-12-16T12:30:00Z",
+            }
+        ],
+        prewall_enforced=False,
+    )
+    assert jbl_live["risk_tier"] == "CATALYST_CONFIRMED"
+    assert jbl_live["catalyst_signal_score"] == Decimal("92.00")
+    assert jbl_live["block_chase"] is False
+
+    # 4f. Fail-closed validation (prewall violation, naive trigger, bool args, missing identity)
+    with pytest.raises(ValueError, match="pre-wall|wall|2026-10-15"):
+        feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="JBL",
+            trigger_ts_utc="2026-12-17T16:45:00Z",
+            filings=[],
+            prewall_enforced=True,
+        )
+    with pytest.raises(ValueError, match="timezone-aware"):
+        feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="NVDA",
+            trigger_ts_utc=datetime(2026, 10, 14, 14, 0, 0),
+            filings=[],
+        )
+    with pytest.raises(ValueError, match="lookback_days"):
+        feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="NVDA",
+            trigger_ts_utc=trigger_dt,
+            filings=[],
+            lookback_days=True,
+        )
+    with pytest.raises(TypeError, match="filings must be a Sequence"):
+        feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="NVDA",
+            trigger_ts_utc=trigger_dt,
+            filings="not-a-sequence",
+        )
+    with pytest.MonkeyPatch().context() as mp:
+        mp.delenv("EDGAR_IDENTITY", raising=False)
+        with pytest.raises(ValueError, match="EDGAR_IDENTITY"):
+            feeds.classify_edgar_dilution_and_catalyst_risk(
+                symbol="NVDA",
+                trigger_ts_utc=trigger_dt,
+                filings=None,
+                allow_network=True,
+                edgar_identity="",
+            )
+
+    # 4g. Parquet loader now retains F-3 & 8-K Item 3.02 as SHORT (fixes prior blind spot)
+    extra_filings = tmp_path / "extra_sec_f3_302.parquet"
+    pl.DataFrame(
+        [
+            (9100004, "2026-10-11", "2026-10-11T15:00:00Z", "F-3", ""),
+            (9100004, "2026-10-12", "2026-10-12T15:00:00Z", "8-K", "1.01,3.02"),
+        ],
+        schema={
+            "cik": pl.Int64,
+            "filed": pl.String,
+            "accepted": pl.String,
+            "form": pl.String,
+            "items": pl.String,
+        },
+        orient="row",
+    ).write_parquet(extra_filings)
+    extra_evs = feeds.load_sec_catalyst_schedule(
+        sec_filings_path=extra_filings,
+        sec_symbols_path=paths["sec_symbols"],
+        as_of_ns=AS_OF_OCT14_NS,
+        allow_network=False,
+    )
+    assert len(extra_evs) == 2
+    assert all(ev.direction == cat.CatalystDirection.SHORT for ev in extra_evs)
+
+    # 4h. R2 P0-1: exact integer _dt_to_ns prevents float64 rounding (+10ns future MUST fail PIT!)
+    dt_micro = datetime(2026, 10, 14, 14, 0, 0, 1, tzinfo=UTC)
+    exact_ns = 1_791_986_400_000_001_000
+    assert feeds._dt_to_ns(dt_micro) == exact_ns
+    sub_ns_future = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="NANO",
+        trigger_ts_utc=dt_micro,
+        filings=[{"symbol": "NANO", "form": "8-K", "items": "2.02", "known_at_ns": exact_ns + 10}],
+        prewall_enforced=True,
+    )
+    assert sub_ns_future["evaluated_filings_count"] == 0
+    assert sub_ns_future["excluded_lookahead_count"] == 1
+    assert sub_ns_future["catalyst_confirmed"] is False
+    sub_ns_exact = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="NANO",
+        trigger_ts_utc=dt_micro,
+        filings=[{"symbol": "NANO", "form": "8-K", "items": "2.02", "known_at_ns": exact_ns}],
+        prewall_enforced=True,
+    )
+    assert sub_ns_exact["evaluated_filings_count"] == 1
+    assert sub_ns_exact["catalyst_confirmed"] is True
+
+    # 4i. R2 P0-2: offline Parquet preserves BOTH same-day 8-K 3.02 + later 8-K 8.01 (no collapse!)
+    same_day_filings = tmp_path / "same_day_8k_302_and_801.parquet"
+    pl.DataFrame(
+        [
+            (9100004, "2026-10-14", "2026-10-14T12:00:00Z", "8-K", "3.02"),
+            (9100004, "2026-10-14", "2026-10-14T13:00:00Z", "8-K", "8.01"),
+        ],
+        schema={
+            "cik": pl.Int64,
+            "filed": pl.String,
+            "accepted": pl.String,
+            "form": pl.String,
+            "items": pl.String,
+        },
+        orient="row",
+    ).write_parquet(same_day_filings)
+    same_day_res = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="DILU",
+        trigger_ts_utc="2026-10-14T14:00:00Z",
+        sec_filings_path=same_day_filings,
+        sec_symbols_path=paths["sec_symbols"],
+        prewall_enforced=True,
+    )
+    assert same_day_res["risk_tier"] == "TOXIC_DILUTION_BLOCK"
+    assert same_day_res["block_chase"] is True
+    assert same_day_res["auto_leverage_cap"] == Decimal("0.25")
+    assert same_day_res["evaluated_filings_count"] == 2
+    assert same_day_res["mixed_catalyst_and_dilution"] is True
+
+    badts_res = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="BADTS",
+        trigger_ts_utc=AS_OF_OCT14_NS,
+        sec_filings_path=paths["sec_filings"],
+        sec_symbols_path=paths["sec_symbols"],
+        prewall_enforced=True,
+    )
+    assert badts_res["evaluated_filings_count"] == 0
+    assert badts_res["excluded_unverified_timestamp_count"] == 1
+
+    # 4j. R2 P1-1: dilutive & adverse text checked across ALL 8-K items (2.02, 7.01, etc.)
+    dil_202 = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="PUMP",
+        trigger_ts_utc=trigger_dt,
+        filings=[
+            {
+                "form": "8-K",
+                "items": "2.02",
+                "headline": (
+                    "Reports Q3 Results and Announces $50M Registered Direct "
+                    "At-The-Market Offering and Warrant Inducement"
+                ),
+                "filing_ts_utc": "2026-10-13T12:00:00Z",
+            }
+        ],
+        prewall_enforced=True,
+    )
+    assert dil_202["risk_tier"] == "TOXIC_DILUTION_BLOCK"
+    assert dil_202["block_chase"] is True
+    assert dil_202["auto_leverage_cap"] == Decimal("0.25")
+    assert dil_202["catalyst_confirmed"] is False
+
+    dil_701 = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="PUMP",
+        trigger_ts_utc=trigger_dt,
+        filings=[
+            {
+                "form": "8-K",
+                "items": "7.01",
+                "headline": "At-The-Market Equity Distribution Offering and PIPE Financing",
+                "filing_ts_utc": "2026-10-13T12:00:00Z",
+            }
+        ],
+        prewall_enforced=True,
+    )
+    assert dil_701["risk_tier"] == "TOXIC_DILUTION_BLOCK"
+    assert dil_701["block_chase"] is True
+    assert dil_701["auto_leverage_cap"] == Decimal("0.25")
+
+    adv_701 = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="BIOT",
+        trigger_ts_utc=trigger_dt,
+        filings=[
+            {
+                "form": "8-K",
+                "items": "7.01",
+                "headline": "FDA issues Complete Response Letter and clinical hold",
+                "filing_ts_utc": "2026-10-13T12:00:00Z",
+            }
+        ],
+        prewall_enforced=True,
+    )
+    assert adv_701["risk_tier"] == "ADVERSE_EVENT_BLOCK"
+    assert adv_701["block_chase"] is True
+    assert adv_701["auto_leverage_cap"] == Decimal("0.25")
+
+    # 4k. R2 P1-2 + P2: edgartools EightK (_filing unwrap) preserves exact acceptance & accession,
+    # and stale filings skip accepted_at network fetches when allow_network=True
+    from edgar.entity.filings import EntityFiling
+
+    backing_ef = EntityFiling(
+        cik=898293,
+        company="JABIL INC",
+        form="8-K",
+        filing_date="2026-12-16",
+        report_date="2026-12-16",
+        reported_acceptance_datetime="2026-12-16T12:33:12.000Z",
+        accession_no="0001628280-26-079456",
+        file_number="001-14063",
+        items="2.02,9.01",
+        size=12345,
+        primary_document="jbl-20261216.htm",
+        primary_doc_description="8-K",
+        is_xbrl=True,
+        is_inline_xbrl=True,
+    )
+    eightk_wrapper = SimpleNamespace(
+        form="8-K",
+        filing_date="2026-12-16",
+        items=["Item 2.02", "Item 9.01"],
+        _filing=backing_ef,
+    )
+    eightk_res = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="JBL",
+        trigger_ts_utc="2026-12-16T22:00:00Z",
+        filings=[eightk_wrapper],
+        prewall_enforced=False,
+        allow_network=False,
+    )
+    assert eightk_res["risk_tier"] == "CATALYST_CONFIRMED"
+    assert eightk_res["block_chase"] is False
+    assert eightk_res["catalyst_confirmed"] is True
+    assert eightk_res["catalyst_signals"][0]["timestamp_precision"] == "exact_utc"
+    assert eightk_res["catalyst_signals"][0]["accession"] == "0001628280-26-079456"
+
+    # P2: stale live EntityFiling with allow_network=True skips accepted_at HTTP fetch
+    class _StaleNoFetchFiling(EntityFiling):
+        __module__ = "edgar.entity.filings"
+
+        @cached_property
+        def accepted_at(self) -> datetime:
+            raise AssertionError("accepted_at must not be fetched for stale filings")
+
+    stale_ef = _StaleNoFetchFiling(
+        cik=2488,
+        company="AMD",
+        form="S-3ASR",
+        filing_date="2024-01-10",
+        report_date="",
+        reported_acceptance_datetime="",
+        accession_no="0001193125-24-000001",
+        file_number="333-000001",
+        items="",
+        size=100,
+        primary_document="s3.htm",
+        primary_doc_description="S-3ASR",
+        is_xbrl=False,
+        is_inline_xbrl=False,
+    )
+    stale_res = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="AMD",
+        trigger_ts_utc="2026-12-16T22:00:00Z",
+        filings=[stale_ef],
+        lookback_days=30,
+        prewall_enforced=False,
+        allow_network=True,
+    )
+    assert stale_res["evaluated_filings_count"] == 0
+    assert stale_res["excluded_stale_count"] == 1
