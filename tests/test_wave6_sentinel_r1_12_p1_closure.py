@@ -689,3 +689,120 @@ def test_w6_r2_p1_11_midpoint_shadow_rejects_contradictory_symbol_and_ticker() -
 
     with pytest.raises(ValueError, match="Contradictory symbol identifiers"):
         adapter.evaluate_sip_trades_hftbacktest(plan, contra_df)
+
+
+# ---------------------------------------------------------------------------
+# Wave 6 Sentinel R3 Residual P1 Closure (2 ISO/pushdown edge cases)
+# ---------------------------------------------------------------------------
+
+
+def test_w6_r3_iso_comma_fractional_ns_and_lowercase_t_reject_lookahead(tmp_path: Path) -> None:
+    """R3 P1 #1: ISO-8601 comma fractional seconds (,000000001Z) MUST NOT truncate 1ns."""
+    trigger_dt = datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC)
+    trigger_ns = feeds._dt_to_ns(trigger_dt)
+
+    for raw_ts in (
+        "2026-10-01 14:00:00,000000001Z",
+        "2026-10-01T14:00:00,000000001Z",
+        "2026-10-01t14:00:00,000000001z",
+    ):
+        res = feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="CMMA",
+            trigger_ts_utc=trigger_ns,
+            filings=[{"symbol": "CMMA", "form": "8-K", "items": "2.02", "accepted": raw_ts}],
+            prewall_enforced=True,
+        )
+        assert res["evaluated_filings_count"] == 0, f"Leaked +1ns for {raw_ts!r}"
+        assert res["excluded_lookahead_count"] == 1
+        assert res["catalyst_confirmed"] is False
+
+    # Also verify Polars offline schedule loader rejects +1ns comma/lowercase timestamps
+    sec_symbols = tmp_path / "sec_symbols.parquet"
+    sec_filings = tmp_path / "sec_filings.parquet"
+    pl.DataFrame(
+        {"cik": [404], "symbol": ["CMMA"], "sic": ["3571"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    pl.DataFrame(
+        {
+            "cik": [404, 404],
+            "filed": ["2026-10-01", "2026-10-01"],
+            "accepted": [
+                "2026-10-01 14:00:00,000000001Z",
+                "2026-10-01t14:00:00,000000001z",
+            ],
+            "form": ["8-K", "8-K"],
+            "items": ["2.02", "2.02"],
+        }
+    ).write_parquet(sec_filings)
+    assert (
+        feeds.load_sec_catalyst_schedule(
+            sec_filings_path=sec_filings,
+            sec_symbols_path=sec_symbols,
+            as_of_ns=trigger_ns,
+            allow_network=False,
+            prewall_enforced=True,
+            symbols=["CMMA"],
+        )
+        == []
+    )
+    exact = feeds.load_sec_catalyst_schedule(
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        as_of_ns=trigger_ns + 1,
+        allow_network=False,
+        prewall_enforced=True,
+        symbols=["CMMA"],
+    )
+    assert len(exact) >= 1
+    assert all(ev.known_at_ns == trigger_ns + 1 for ev in exact)
+
+
+def test_w6_r3_pushdown_blocks_lowercase_t_and_unparseable_nonempty_before_collect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R3 P1 #2: Lowercase-t holdout & unparseable non-empty accepted MUST NOT reach .collect()."""
+    sec_symbols = tmp_path / "sec_symbols.parquet"
+    sec_filings = tmp_path / "sec_filings.parquet"
+    pl.DataFrame(
+        {"cik": [505], "symbol": ["LOWT"], "sic": ["2834"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    pl.DataFrame(
+        {
+            "cik": [505, 505, 505],
+            "filed": ["2026-10-01", "2026-10-01", "2026-10-01"],
+            "accepted": [
+                "2026-10-01T14:00:00Z",
+                "2026-10-06t14:00:00Z",  # lowercase 't' sealed-holdout acceptance
+                "UNPARSEABLE_2026_10_06_TS",  # non-empty unparseable accepted
+            ],
+            "form": ["8-K", "S-3", "424B5"],
+            "items": ["2.02", "", ""],
+        }
+    ).write_parquet(sec_filings)
+
+    collected_frames: list[pl.DataFrame] = []
+    orig_collect = pl.LazyFrame.collect
+
+    def _spy_collect(self: pl.LazyFrame, *args: Any, **kwargs: Any) -> pl.DataFrame:
+        df = orig_collect(self, *args, **kwargs)
+        collected_frames.append(df)
+        return df
+
+    monkeypatch.setattr(pl.LazyFrame, "collect", _spy_collect)
+    as_of_dt = datetime(2026, 10, 1, 16, 0, 0, tzinfo=UTC)
+
+    guard = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="LOWT",
+        trigger_ts_utc=as_of_dt,
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        prewall_enforced=True,
+        allow_network=False,
+    )
+    assert guard["catalyst_confirmed"] is True
+    assert guard["block_chase"] is False
+    for df in collected_frames:
+        if "accepted" in df.columns:
+            vals = [str(v) for v in df["accepted"].to_list()]
+            assert not any("2026-10-06" in v for v in vals), f"Materialized holdout: {vals}"
+            assert not any("UNPARSEABLE" in v for v in vals), f"Materialized unparseable: {vals}"
