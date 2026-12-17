@@ -1,30 +1,11 @@
 """Offline deterministic SOTA Upstream & Telemetry Convergence Gate (thin upstream driver).
 
-Uses strictly Python stdlib (``tomllib``, ``json``), pinned upstream ``PyYAML``
-(``pyproject.toml`` ``pyyaml>=6.0.2``), and declarative upstream ``ast-grep`` rules
-(``rules/sota_convergence_safety.yml`` + ``rules/zero_self_invention.yml``) to inspect a
-repository root for:
-  (a) Expired dependency cooldown grandfather overrides in ``pyproject.toml`` vs ``--as-of-date``;
-  (b) Hardcoded or stale ``otel_scope_version`` pins in ``docker/prometheus_rules.yml``
-      vs ``LLM_HARNESS_MANIFEST.json`` CLI versions;
-  (c) Banned legacy model IDs outside explicit ban-list, pricing/label-catalog, test,
-      review-policy, or historical ADR contexts (never opening secret paths);
-  (d) Folder-scoped ``REVIEW.md`` presence, immutable ``src/tier0_sota/risk.py`` SHA-256,
-      structured safety manifests/configs, and declarative ``ast-grep`` safety rules.
-
-Zero-Self-Invention parser posture (Q1/Q2):
-  - Zero custom YAML, JSONC, PromQL, C-escape, shell-continuation, Dockerfile, systemd,
-    or justfile parsers.
-  - Structured files are parsed exclusively via ``tomllib``, ``json``, and ``yaml.safe_load_all``.
-  - Code/YAML/JSON/Bash ``LIVE_EXECUTION_ENABLED`` invariants are enforced declaratively via
-    ``ast-grep`` (``rules/zero_self_invention.yml``, ``rules/sota_convergence_safety.yml``);
-    secret scanning is delegated to ``.gitleaks.toml``; PromQL syntax validation belongs to
-    ``promtool test rules`` in container CI.
-
-Exit codes:
-  - ``0``: clean (zero findings), OR ``--report-only`` with zero P0 safety violations.
-  - ``2``: drift / invariant violations, any P0 violation (even under ``--report-only``),
-    or invalid CLI arguments.
+Uses Python stdlib (``tomllib``, ``json``), pinned ``PyYAML``, and declarative ``ast-grep``
+rules (``rules/sota_convergence_safety.yml`` + ``rules/zero_self_invention.yml``) to enforce:
+(a) zero expired ``pyproject.toml`` cooldown overrides; (b) zero hardcoded/stale Prometheus
+``otel_scope_version`` pins; (c) zero banned legacy model IDs outside ban-list/test/ADR
+contexts (never opening secret paths); (d) ``REVIEW.md``, immutable ``risk.py`` SHA-256,
+structured safety configs, and ``ast-grep`` safety rules. Exit 0=clean, 2=drift/P0/CLI error.
 """
 
 from __future__ import annotations
@@ -58,68 +39,22 @@ REQUIRED_REVIEW_FILES: tuple[str, ...] = (
 
 UNIVERSAL_IGNORED_DIRS: frozenset[str] = frozenset({".git", "__pycache__", "node_modules"})
 ROOT_IGNORED_PREFIXES: tuple[str, ...] = (
-    ".cache/",
-    ".claude/skills/",
-    ".dvc/",
-    ".hypothesis/",
-    ".mypy_cache/",
-    ".omc/",
-    ".omx/",
-    ".pytest_cache/",
-    ".ruff_cache/",
-    ".venv/",
-    "artifacts/",
-    "catboost_info/",
-    "dagster_home/",
-    "jobs/",
-    "logs/",
-    "mlartifacts/",
-    "mlruns/",
-    "site/",
-)
+    ".cache/", ".claude/skills/", ".dvc/", ".hypothesis/", ".mypy_cache/", ".omc/", ".omx/",
+    ".pytest_cache/", ".ruff_cache/", ".venv/", "artifacts/", "catboost_info/", "dagster_home/",
+    "jobs/", "logs/", "mlartifacts/", "mlruns/", "site/",
+)  # fmt: skip
 
 # Secret paths are NEVER opened or read under any circumstances (charter fail-closed hygiene).
-SECRET_BASENAMES: frozenset[str] = frozenset(
-    {
-        ".git-credentials",
-        ".netrc",
-        ".npmrc",
-        ".pypirc",
-        ".vault-token",
-        "age.txt",
-        "application_default_credentials.json",
-        "config.json",
-        "credentials",
-        "credentials.json",
-        "fnox.local.toml",
-        "id_dsa",
-        "id_ecdsa",
-        "id_ed25519",
-        "id_rsa",
-        "kubeconfig",
-        "secrets.json",
-        "secrets.toml",
-        "secrets.yaml",
-        "secrets.yml",
-    }
-)
-SECRET_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        ".age",
-        ".asc",
-        ".env",
-        ".gpg",
-        ".jks",
-        ".key",
-        ".keystore",
-        ".ovpn",
-        ".p12",
-        ".p8",
-        ".pem",
-        ".pfx",
-        ".tfvars",
-    }
-)
+SECRET_BASENAMES: frozenset[str] = frozenset({
+    ".git-credentials", ".netrc", ".npmrc", ".pypirc", ".vault-token", "age.txt",
+    "application_default_credentials.json", "config.json", "credentials", "credentials.json",
+    "fnox.local.toml", "id_dsa", "id_ecdsa", "id_ed25519", "id_rsa", "kubeconfig",
+    "secrets.json", "secrets.toml", "secrets.yaml", "secrets.yml",
+})  # fmt: skip
+SECRET_EXTENSIONS: frozenset[str] = frozenset({
+    ".age", ".asc", ".env", ".gpg", ".jks", ".key", ".keystore",
+    ".ovpn", ".p12", ".p8", ".pem", ".pfx", ".tfvars",
+})  # fmt: skip
 SECRET_DIR_PARTS: frozenset[str] = frozenset(
     {".aws", ".envs", ".gnupg", ".secrets", ".ssh", "private-vault"}
 )
@@ -134,29 +69,10 @@ LEGACY_EXEMPT_EXACT_PATHS: frozenset[str] = frozenset(
         "scripts/sota_upstream_convergence_gate.py",
     }
 )
-BINARY_EXTENSIONS: frozenset[str] = frozenset(
-    {
-        ".db",
-        ".duckdb",
-        ".gif",
-        ".gz",
-        ".ico",
-        ".jpeg",
-        ".jpg",
-        ".parquet",
-        ".pdf",
-        ".png",
-        ".pyc",
-        ".pyo",
-        ".so",
-        ".sqlite",
-        ".sqlite3",
-        ".tar",
-        ".webp",
-        ".whl",
-        ".zip",
-    }
-)
+BINARY_EXTENSIONS: frozenset[str] = frozenset({
+    ".db", ".duckdb", ".gif", ".gz", ".ico", ".jpeg", ".jpg", ".parquet", ".pdf", ".png",
+    ".pyc", ".pyo", ".so", ".sqlite", ".sqlite3", ".tar", ".webp", ".whl", ".zip",
+})  # fmt: skip
 _GIT_SCRUB_VARS: frozenset[str] = frozenset(
     {
         "GIT_DIR",
@@ -197,8 +113,10 @@ BANNED_LEGACY_MODEL_RE = re.compile(
     re.IGNORECASE,
 )
 _BANLIST_VAR_NAME_RE = re.compile(
-    r"^_?(?:BANNED|FORBIDDEN|LEGACY|RETIRED)[A-Z0-9_]*(?:_RE|_REGEX|_PATTERNS|_PREFIXES|_IDS|_MODELS)$"
+    r"^_?(?:MANDATORY_)?(?:BANNED|FORBIDDEN|LEGACY|RETIRED)"
+    r"[A-Z0-9_]*(?:_RE|_REGEX|_PATTERNS|_PREFIXES|_IDS|_MODELS)$"
 )
+_JSON_BANLIST_CONTRACT_PATH: str = "evals/lane_upstream_wiring/lane_upstream_contract.json"
 _BAN_PATTERN_SUFFIX_RE = re.compile(r"^(?:\*|/4\b|\(\?:|\(\?|\[|\\[.*+?^$()\[\]{}|bdsSwW])")
 
 
@@ -629,6 +547,36 @@ def _python_banlist_spans(text: str) -> list[tuple[int, int, int, int]]:
     return spans
 
 
+def _json_contract_banlist_spans(rel_posix: str, text: str) -> list[tuple[int, int, int, int]]:
+    """Return UTF-8 span of ``prohibited_patterns.legacy_model_prefixes`` via PyYAML SafeLoader."""
+    if rel_posix != _JSON_BANLIST_CONTRACT_PATH:
+        return []
+    try:
+        parsed = _strict_json_loads(text)
+        root = yaml.compose(text, Loader=yaml.SafeLoader)
+    except (ValueError, json.JSONDecodeError, yaml.YAMLError):
+        return []
+    if not isinstance(parsed, Mapping) or not isinstance(root, yaml.MappingNode):
+        return []
+    prohibited = parsed.get("prohibited_patterns")
+    if not isinstance(prohibited, Mapping):
+        return []
+    prefixes = prohibited.get("legacy_model_prefixes")
+    if not isinstance(prefixes, list) or not all(isinstance(p, str) for p in prefixes):
+        return []
+    lines = text.splitlines()
+    for k1, v1 in root.value:
+        if k1.value == "prohibited_patterns" and isinstance(v1, yaml.MappingNode):
+            for k2, v2 in v1.value:
+                if k2.value == "legacy_model_prefixes" and isinstance(v2, yaml.SequenceNode):
+                    sl = v2.start_mark.line + 1
+                    sc = len(lines[v2.start_mark.line][: v2.start_mark.column].encode("utf-8"))
+                    el = v2.end_mark.line + 1
+                    ec = len(lines[v2.end_mark.line][: v2.end_mark.column].encode("utf-8"))
+                    return [(sl, sc, el, ec)]
+    return []
+
+
 def _check_banned_legacy_model_ids(repo_root: Path) -> tuple[list[Finding], dict[str, Any]]:
     findings: list[Finding] = []
     scanned = 0
@@ -654,7 +602,12 @@ def _check_banned_legacy_model_ids(repo_root: Path) -> tuple[list[Finding], dict
         except OSError:
             continue
         scanned += 1
-        ban_spans = _python_banlist_spans(text) if rel_posix.endswith(".py") else []
+        if rel_posix.endswith(".py"):
+            ban_spans = _python_banlist_spans(text)
+        elif rel_posix == _JSON_BANLIST_CONTRACT_PATH:
+            ban_spans = _json_contract_banlist_spans(rel_posix, text)
+        else:
+            ban_spans = []
         for line_no, line in enumerate(text.splitlines(), 1):
             for m in BANNED_LEGACY_MODEL_RE.finditer(line):
                 if _BAN_PATTERN_SUFFIX_RE.match(line[m.end() :]):

@@ -15,14 +15,6 @@ conflicts = [[
 exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
 exclude-newer-span = "P7D"
 
-[options.exclude-newer-package]
-anthropic = "2026-12-08T00:00:00Z"
-genai-prices = "2026-12-08T00:00:00Z"
-logfire-api = "2026-12-08T00:00:00Z"
-openai = "2026-12-08T00:00:00Z"
-pydantic-ai-slim = "2026-12-08T00:00:00Z"
-pydantic-graph = "2026-12-08T00:00:00Z"
-
 [manifest]
 excludes = ["mypy"]
 

@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 from scripts import sota_upstream_convergence_gate as gate
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -722,3 +723,100 @@ def test_legacy_detector_catches_json_escaped_quotes_and_same_line_banlist_bypas
         assert len(findings) == 1, f"Unexpected findings for {fname}: {findings}"
         assert findings[0]["path"] == f"evals/{fname}"
         assert findings[0]["evidence"]["matched_id"] == expected_id
+
+
+def test_w50b_mandatory_banlist_and_targeted_contract_json_span(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Banlist recognition covers MANDATORY_LEGACY_* and lane contract prohibited array only."""
+    # 1. Clean MANDATORY_LEGACY_MODEL_PREFIXES + clean lane_upstream_contract.json pass.
+    clean_repo = _build_clean_repo(tmp_path / "clean_banlists", with_ast_grep_rules=True)
+    _write(
+        clean_repo / "evals" / "lane_upstream_wiring" / "verify_lane_wiring.py",
+        'MANDATORY_LEGACY_MODEL_PREFIXES = frozenset({"gemini-3", "gpt-5", "claude-4"})\n',
+    )
+    _write(
+        clean_repo / "evals" / "lane_upstream_wiring" / "lane_upstream_contract.json",
+        json.dumps(
+            {
+                "prohibited_patterns": {"legacy_model_prefixes": ["gemini-3", "gpt-5", "claude-4"]},
+                "lanes": {"l1": {"model": "gemini-4-neon"}},
+            },
+            indent=2,
+        )
+        + "\n",
+    )
+    rc_ok = gate.main(["--repo-root", str(clean_repo), "--as-of-date", "2026-12-17", "--json"])
+    assert rc_ok == 0
+    receipt_ok = json.loads(capsys.readouterr().out)
+    assert receipt_ok["total_findings"] == 0
+
+    # 2. Same-line sibling bypasses, wrong JSON paths, and wrong JSON files STILL fail closed!
+    attack_cases = (
+        (
+            "py_same_line_sibling",
+            "evals/lane_upstream_wiring/verify_lane_wiring.py",
+            'MANDATORY_LEGACY_MODEL_PREFIXES = ("gemini-3",); ACTIVE_MODEL = "gpt-5"\n',
+            "gpt-5",
+        ),
+        (
+            "json_same_line_sibling",
+            "evals/lane_upstream_wiring/lane_upstream_contract.json",
+            '{"prohibited_patterns": {"legacy_model_prefixes": ["gemini-3"], '
+            '"active_model": "gpt-5"}}\n',
+            "gpt-5",
+        ),
+        (
+            "json_wrong_key_path",
+            "evals/lane_upstream_wiring/lane_upstream_contract.json",
+            json.dumps(
+                {
+                    "prohibited_patterns": {"legacy_model_prefixes": ["gemini-3"]},
+                    "lanes": {"legacy_model_prefixes": ["claude-4"]},
+                },
+                indent=2,
+            )
+            + "\n",
+            "claude-4",
+        ),
+        (
+            "json_wrong_file",
+            "evals/other_config.json",
+            json.dumps({"prohibited_patterns": {"legacy_model_prefixes": ["gemini-3"]}}, indent=2)
+            + "\n",
+            "gemini-3",
+        ),
+    )
+    for case_name, rel_path, content, expected_id in attack_cases:
+        repo = _build_clean_repo(tmp_path / case_name, with_ast_grep_rules=True)
+        _write(repo / rel_path, content)
+        rc = gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-17", "--json"])
+        assert rc == 2, f"Attack case {case_name} must fail closed"
+        receipt = json.loads(capsys.readouterr().out)
+        findings = receipt["checks"]["banned_legacy_model_ids"]["findings"]
+        assert len(findings) == 1, f"Unexpected findings for {case_name}: {findings}"
+        assert findings[0]["path"] == rel_path
+        assert findings[0]["evidence"]["matched_id"] == expected_id
+
+
+def test_w50b_live_repo_convergence_gate_zero_findings_and_ci_wired(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Live repo clears all convergence P0/P1 findings and ci.yml enforces the gate fail-closed."""
+    rc = gate.main(["--repo-root", str(REPO_ROOT), "--as-of-date", "2026-12-17", "--json"])
+    receipt = json.loads(capsys.readouterr().out)
+    assert rc == 0, f"Live convergence gate drifted: {receipt}"
+    assert receipt["p0_findings"] == 0
+    assert receipt["total_findings"] == 0
+    assert receipt["drift_detected"] is False
+
+    ci_doc = yaml.safe_load((REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text("utf-8"))
+    formal_steps = ci_doc["jobs"]["formal-and-docs"]["steps"]
+    gate_steps = [
+        s
+        for s in formal_steps
+        if "scripts/sota_upstream_convergence_gate.py --repo-root . --json" in str(s.get("run", ""))
+    ]
+    assert len(gate_steps) == 1
+    assert "--report-only" not in str(gate_steps[0].get("run", ""))
+    assert "continue-on-error" not in gate_steps[0]

@@ -330,6 +330,9 @@ jobs:
       - name: Manifest drift
         run: uv run --no-sync python scripts/sync_manifest.py --check
 
+      - name: SOTA upstream convergence gate
+        run: uv run --no-sync python scripts/sota_upstream_convergence_gate.py --repo-root . --json
+
       - name: Offline MCP smoke
         run: uv run --no-sync python scripts/nautilus_mcp_server.py --smoke
 
