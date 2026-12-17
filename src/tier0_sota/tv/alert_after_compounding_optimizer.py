@@ -951,11 +951,29 @@ class WalkForwardCalibrationReceipt(BaseModel):
                 and self.falsification_config.allow_pbo_unavailable is False
                 and self.falsification.pbo_unavailable_allowed is False
             )
+            checks_strictly_true = set(
+                self.falsification.checks
+            ) == EXPECTED_FALSIFICATION_CHECK_KEYS and all(
+                type(self.falsification.checks.get(k)) is bool
+                and self.falsification.checks[k] is True
+                for k in EXPECTED_FALSIFICATION_CHECK_KEYS
+            )
+            fold_indices = [fr.fold.fold_index for fr in self.fold_results]
+            fold_oos_sum = sum(fr.val_metrics.admitted_trades for fr in self.fold_results)
+            folds_consistent = (
+                len(self.fold_results) == self.n_folds
+                and len(self.fold_results) >= 1
+                and len(set(fold_indices)) == len(fold_indices)
+                and fold_oos_sum >= eff_min_trades
+                and self.oos_metrics.admitted_trades <= fold_oos_sum
+                and self.falsification.oos_admitted_trades == self.oos_metrics.admitted_trades
+            )
             if (
                 self.verdict != "ACCEPTED"
                 or self.recommended_params is None
                 or self.falsification.rejection_reasons
-                or not all(self.falsification.checks.values())
+                or not checks_strictly_true
+                or not folds_consistent
                 or not self.falsification.consensus_oos_passed
                 or self.oos_metrics.admitted_trades < eff_min_trades
                 or self.falsification.oos_admitted_trades < eff_min_trades
@@ -2477,12 +2495,31 @@ def assert_calibration_accepted(receipt: WalkForwardCalibrationReceipt) -> None:
             "Calibration rejected by OOS falsification: INVALID_MAX_CPCV_PBO"
         )
     eff_max_pbo = min(raw_cfg_max_pbo, _DEFAULT_MAX_CPCV_PBO)
+    checks_strictly_true = set(
+        receipt.falsification.checks
+    ) == EXPECTED_FALSIFICATION_CHECK_KEYS and all(
+        type(receipt.falsification.checks.get(k)) is bool
+        and receipt.falsification.checks[k] is True
+        for k in EXPECTED_FALSIFICATION_CHECK_KEYS
+    )
+    fold_indices = [fr.fold.fold_index for fr in receipt.fold_results]
+    fold_oos_sum = sum(fr.val_metrics.admitted_trades for fr in receipt.fold_results)
+    folds_consistent = (
+        len(receipt.fold_results) == receipt.n_folds
+        and len(receipt.fold_results) >= 1
+        and len(set(fold_indices)) == len(fold_indices)
+        and fold_oos_sum >= eff_min_trades
+        and receipt.oos_metrics.admitted_trades <= fold_oos_sum
+        and receipt.falsification.oos_admitted_trades == receipt.oos_metrics.admitted_trades
+    )
     if (
         not receipt.accepted
         or receipt.verdict != "ACCEPTED"
         or receipt.recommended_params is None
         or not receipt.falsification.passed
         or bool(receipt.falsification.rejection_reasons)
+        or not checks_strictly_true
+        or not folds_consistent
         or not receipt.falsification.consensus_oos_passed
         or receipt.falsification_config.allow_pbo_unavailable is not False
         or receipt.falsification.pbo_unavailable_allowed is not False
