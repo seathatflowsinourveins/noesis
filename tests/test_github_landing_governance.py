@@ -53,6 +53,9 @@ REQUIRED_CHECKS = frozenset(
     }
 )
 GITHUB_ACTIONS_APP_ID = 15368
+# Live fan-out is independent of the shard count sealed in each historical receipt.
+CI_SHARDS = range(1, 11)
+LOCK_PROOF_EVENTS = """contains(fromJSON('["pull_request","merge_group"]'), github.event_name)"""
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>[^\s#]+)(?:\s+#\s*(?P<comment>.*?))?\s*$")
 USES_KEY = re.compile(r"\buses\s*:")
@@ -166,17 +169,13 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
                 "types-and-dependencies",
                 "formal-and-docs",
                 "shell-and-units",
-                "pytest-shard-1",
-                "pytest-shard-2",
-                "pytest-shard-3",
-                "pytest-shard-4",
-                "pytest-shard-5",
+                *(f"pytest-shard-{idx}" for idx in CI_SHARDS),
                 "safety-evals-and-containers",
                 "docs-governance-pytest",
             }
             assert not {"strategy", "continue-on-error"} & set(job), (context, sorted(job))
         elif (file_name, job_id) == ("ci.yml", "pr-lock-and-compose-proof"):
-            assert job.get("if") == "github.event_name == 'pull_request'"
+            assert job.get("if") == LOCK_PROOF_EVENTS
             assert not {"needs", "strategy", "continue-on-error"} & set(job), (
                 context,
                 sorted(job),
@@ -532,7 +531,6 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "fast-quality-gate": [
             "uv run --no-sync ruff check .",
             "uv run --no-sync ruff format --check src tests scripts evals",
-            "uv run --no-sync ast-grep scan --config sgconfig.yml",
         ],
         "types-and-dependencies": ["uv run --no-sync ty check", "uv run --no-sync deptry ."],
         "formal-and-docs": [
@@ -563,7 +561,20 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             commands = ["uv sync --frozen --no-progress", *commands]
         run_steps = [s for s in steps if "run" in s]
         if job_id == "fast-quality-gate":
-            assert [s["run"] for s in run_steps[:-1]] == commands
+            assert [s["run"] for s in run_steps[:-2]] == commands
+            (checkout,) = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+            assert checkout["with"]["fetch-depth"] == 2
+            assert "ref" not in checkout["with"]
+            ast_step = run_steps[-2]
+            assert ast_step["name"] == "AST rules" and ast_step["shell"] == "bash"
+            assert ast_step["env"] == {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"}
+            ast_command = "uv run --no-sync ast-grep scan --config sgconfig.yml --threads 4"
+            assert [
+                line.strip() for line in ast_step["run"].splitlines() if "ast-grep" in line
+            ] == [
+                f"xargs -0 -r {ast_command} --",
+                ast_command,
+            ]
             verify_step = run_steps[-1]
             assert (
                 verify_step["name"]
@@ -586,15 +597,17 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     workflows = _load_workflows()
     ci_jobs = workflows["ci.yml"]["jobs"]
     assert "pytest-shards" not in ci_jobs
-    assert "pytest-shard-6" not in ci_jobs
-    for shard_idx in range(1, 6):
+    assert {k for k in ci_jobs if k.startswith("pytest-shard-")} == {
+        f"pytest-shard-{idx}" for idx in CI_SHARDS
+    }
+    for shard_idx in CI_SHARDS:
         shard_job = ci_jobs[f"pytest-shard-{shard_idx}"]
-        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/5)"
+        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/{len(CI_SHARDS)})"
         assert shard_job["needs"] == ["change-scope"]
         assert shard_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
         assert shard_job["permissions"] == {"contents": "read"}
         assert shard_job["uses"] == "./.github/workflows/_pytest-shard.yml"
-        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": 5}
+        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": len(CI_SHARDS)}
         assert "strategy" not in shard_job
 
     shard_wf = workflows["_pytest-shard.yml"]
@@ -648,6 +661,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "verify_inspect_safety_suite",
         "crosshair check",
         "time just spec",
+        "tests/test_wave25_cicd_velocity_and_native_cli.py",
         "caddy validate",
     ):
         assert cmd in evals_runs
@@ -835,11 +849,11 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             )
             assert out_lines["docs_only"] == expected, (label, proc.stdout, out_lines)
 
-        # Exercise the final non-cancelled aggregator gate fail-closed across all 5 shards.
+        # Exercise the final non-cancelled aggregator gate fail-closed across all 10 shards.
         (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
         agg_script = str(agg_step["run"])
         summary_file = tmp_path / "ci_gate_summary.md"
-        for idx in range(1, 6):
+        for idx in CI_SHARDS:
             assert (
                 agg_step["env"][f"PYTEST_SHARD_{idx}_RESULT"]
                 == f"${{{{ needs.pytest-shard-{idx}.result }}}}"
@@ -850,7 +864,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             scope_r: str,
             docs_only: str,
             fast_r: str,
-            shards: tuple[str, str, str, str, str],
+            shards: tuple[str, ...],
             evals_r: str,
             docs_pytest_r: str,
             static_results: dict[str, str] | None = None,
@@ -867,11 +881,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 "FORMAL_RESULT": "success",
                 "SHELL_RESULT": "success",
                 **(static_results or {}),
-                "PYTEST_SHARD_1_RESULT": shards[0],
-                "PYTEST_SHARD_2_RESULT": shards[1],
-                "PYTEST_SHARD_3_RESULT": shards[2],
-                "PYTEST_SHARD_4_RESULT": shards[3],
-                "PYTEST_SHARD_5_RESULT": shards[4],
+                **{f"PYTEST_SHARD_{i}_RESULT": r for i, r in enumerate(shards, 1)},
                 "SAFETY_EVALS_RESULT": evals_r,
                 "DOCS_PYTEST_RESULT": docs_pytest_r,
                 "GITHUB_STEP_SUMMARY": str(summary_file),
@@ -885,8 +895,8 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 text=True,
             )
 
-        all_ok = ("success", "success", "success", "success", "success")
-        all_skip = ("skipped", "skipped", "skipped", "skipped", "skipped")
+        all_ok = ("success",) * len(CI_SHARDS)
+        all_skip = ("skipped",) * len(CI_SHARDS)
         for scope_r, docs_only, fast_r, shards, evals_r, docs_pytest_r, expected_rc in (
             ("success", "false", "success", all_ok, "success", "skipped", 0),
             ("success", "true", "success", all_skip, "skipped", "success", 0),
@@ -942,7 +952,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     assert proc.returncode == 1, (job_id, result, proc.stdout, proc.stderr)
                     assert job_id in proc.stdout
 
-        # On the code path, ANY single missing/cancelled/failed/skipped shard across 1..5 MUST
+        # On the code path, ANY single missing/cancelled/failed/skipped shard across 1..10 MUST
         # fail closed and name the exact offending shard. This explicitly covers the e30493
         # post-step cancellation mode (PR #393 902s, main 49e9feeb 904s, PR #402 905s): even when
         # every visible step (setup, pytest, sync_manifest, JUnit upload under !cancelled())
@@ -950,22 +960,15 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         # still fail closed on needs.pytest-shard-<N>.result == "cancelled".
         assert pytest_job["timeout-minutes"] == 15
         assert junit_upload["if"] == "${{ !cancelled() }}"
-        for bad_idx in range(1, 6):
+        for bad_idx in CI_SHARDS:
             for bad_state in ("cancelled", "failure", "skipped", ""):
-                shards_list = ["success", "success", "success", "success", "success"]
+                shards_list = list(all_ok)
                 shards_list[bad_idx - 1] = bad_state
-                shards_tuple = (
-                    shards_list[0],
-                    shards_list[1],
-                    shards_list[2],
-                    shards_list[3],
-                    shards_list[4],
-                )
                 proc = _run_agg(
                     scope_r="success",
                     docs_only="false",
                     fast_r="success",
-                    shards=shards_tuple,
+                    shards=tuple(shards_list),
                     evals_r="success",
                     docs_pytest_r="skipped",
                 )
@@ -977,39 +980,32 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     proc.stderr,
                 )
 
-        # Completely omitting PYTEST_SHARD_5_RESULT from env MUST fail closed as empty.
-        missing_shard5_proc = _run_agg(
+        # Completely omitting PYTEST_SHARD_10_RESULT from env MUST fail closed as empty.
+        missing_shard_proc = _run_agg(
             scope_r="success",
             docs_only="false",
             fast_r="success",
             shards=all_ok,
             evals_r="success",
             docs_pytest_r="skipped",
-            omit_env_keys=("PYTEST_SHARD_5_RESULT",),
+            omit_env_keys=("PYTEST_SHARD_10_RESULT",),
         )
-        assert missing_shard5_proc.returncode == 1, (
-            missing_shard5_proc.stdout,
-            missing_shard5_proc.stderr,
+        assert missing_shard_proc.returncode == 1, (
+            missing_shard_proc.stdout,
+            missing_shard_proc.stderr,
         )
-        assert "pytest-shard-5=empty" in (missing_shard5_proc.stdout + missing_shard5_proc.stderr)
+        assert "pytest-shard-10=empty" in (missing_shard_proc.stdout + missing_shard_proc.stderr)
 
-        # On the docs-only path, ANY single cancelled/failed shard across 1..5 MUST fail closed.
-        for bad_idx in range(1, 6):
+        # On the docs-only path, ANY single cancelled/failed shard across 1..10 MUST fail closed.
+        for bad_idx in CI_SHARDS:
             for bad_state in ("cancelled", "failure"):
-                shards_list = ["skipped", "skipped", "skipped", "skipped", "skipped"]
+                shards_list = list(all_skip)
                 shards_list[bad_idx - 1] = bad_state
-                shards_tuple = (
-                    shards_list[0],
-                    shards_list[1],
-                    shards_list[2],
-                    shards_list[3],
-                    shards_list[4],
-                )
                 proc = _run_agg(
                     scope_r="success",
                     docs_only="true",
                     fast_r="success",
-                    shards=shards_tuple,
+                    shards=tuple(shards_list),
                     evals_r="skipped",
                     docs_pytest_r="success",
                 )
@@ -2578,7 +2574,7 @@ def test_lock_proof_catches_downgrades_and_matches_ci(tmp_path: Path) -> None:
     ci_jobs = _load_workflows()["ci.yml"]["jobs"]
     pr_job = ci_jobs["pr-lock-and-compose-proof"]
     assert pr_job["name"] in REQUIRED_CHECKS
-    assert pr_job["if"] == "github.event_name == 'pull_request'"
+    assert pr_job["if"] == LOCK_PROOF_EVENTS
     assert pr_job["permissions"] == {"contents": "read"}
     (checkout_step,) = [
         step
@@ -2975,6 +2971,14 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         f"fi\n",
     )
 
+    # macOS lacks procfs. Model the fixture checkout's native mount as in the
+    # ext4/9p controls below, while Linux continues to test its actual mountinfo.
+    mount_env: dict[str, str] = {}
+    if sys.platform == "darwin":
+        mountinfo = tmp_path / "mountinfo"
+        mountinfo.write_text("22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n", encoding="utf-8")
+        mount_env["TIER0_MOUNTINFO_PATH"] = str(mountinfo)
+
     def run_sync(
         mode: str, *, pgrep_rc: int, docker_up_fails: int
     ) -> subprocess.CompletedProcess[str]:
@@ -2982,6 +2986,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         pgrep_rc_file.write_text(f"{pgrep_rc}\n", encoding="utf-8")
         fail_count_file.write_text(f"{docker_up_fails}\n", encoding="utf-8")
         env = {
+            **mount_env,
             "HOME": str(fake_home),
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
@@ -3147,6 +3152,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     need_reload_file.write_text("yes\n", encoding="utf-8")
     show_rc_file.write_text("0\n", encoding="utf-8")
     env_e = {
+        **mount_env,
         "HOME": str(fake_home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
@@ -4749,131 +4755,327 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49826084146,
+        "run_id": 49954034540,
         "run_attempt": 1,
-        "head_sha": "9a2588fe496f6b2734756c9212e04f55021572c8",
-        "checkout_sha": "9a2588fe496f6b2734756c9212e04f55021572c8",
-        "tree_sha": "d1cec5a10b83de2f86afab7a7fb0779682f7e187",
-        "completed_at": "2026-12-16T15:10:26Z",
-        "expected_shard_count": 5,
-        "pair_count": 10035,
-        "pairs_sha256": "10cf87266ad93cdb051f55c721e5194ddb4c4041077892190ab06fd48e566ad3",
+        "head_sha": "a22923ba28b26671e4d3212a5cdc1168aa174958",
+        "checkout_sha": "a22923ba28b26671e4d3212a5cdc1168aa174958",
+        "tree_sha": "2a6c78f50c43cf233dfb521a16c3900eaab50979",
+        "completed_at": "2026-12-17T01:58:51Z",
+        "expected_shard_count": 10,
+        "pair_count": 10050,
+        "pairs_sha256": "0d47a7e4aaebda44c1b5db5c40d1d901f92e57d4c03012cd820760dcf552db1d",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49826084146,
+                "source_run_id": 49954034540,
                 "shard_index": 1,
-                "job_id": 153521603359,
+                "job_id": 153973080876,
                 "job_conclusion": "success",
-                "artifact_id": 17014617928,
-                "zip_sha256": "e867fd9077e1087a7f6ad7a86c46c9e425d5544e0e8489080807ac7114b554b5",
-                "xml_sha256": "fb8c61a8929bc1db1971ff862d3e5f3e69f663594e44dac9a1075c6b291d772d",
-                "classed_node_count": 2004,
+                "artifact_id": 17071860228,
+                "zip_sha256": "2473bb85044cfb88a2dc56d4357e31f16a1e4cbd356423c6929643ecd576c382",
+                "xml_sha256": "cb7328e00d5bf449c1febfa9c4a3bec0dc8807c98b7b6f1033a4a5d284ca37c7",
+                "classed_node_count": 1000,
                 "shard_pairs_sha256": (
-                    "597ca69d75d1828f54a36d931ec19adf812839d93032698fd7c10f1d10776879"
+                    "4bc8c8856b5100b5af21f9de5d584d7cc7c9e23075727ee2b165fb57b8234b57"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49826084146,
+                "source_run_id": 49954034540,
                 "shard_index": 2,
-                "job_id": 153521603490,
+                "job_id": 153973080951,
                 "job_conclusion": "success",
-                "artifact_id": 17015756501,
-                "zip_sha256": "1a8ee49e35afa27f60b668a5de15f2afbf904913de388618a7faf92c68ae3786",
-                "xml_sha256": "808067aee933f00a4b685fa1c1683ec022edd95b2e88497e5a926d745145d85c",
-                "classed_node_count": 2013,
+                "artifact_id": 17071148785,
+                "zip_sha256": "5258e42c5d810e1b3347f656eb84cfc205b8c0ff7db365d77c49dc46c1320387",
+                "xml_sha256": "17657cc8623db03769e0f3d9d565fbf1e628e473668bca6639f741700657ee37",
+                "classed_node_count": 1000,
                 "shard_pairs_sha256": (
-                    "b25720726f1bb1736153f9e062e75d8b6a216c35c59ab435d6aeb62be833e8e2"
+                    "736b2916fb31767a2a433c2f6261ab894db7382d5f8a88f4ea3dedb9d67c66ab"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49826084146,
+                "source_run_id": 49954034540,
                 "shard_index": 3,
-                "job_id": 153521603538,
+                "job_id": 153973080939,
                 "job_conclusion": "success",
-                "artifact_id": 17015541056,
-                "zip_sha256": "0369c148508e0ec601b3df14abd61823a0f62c6ddb09e78f600a2ce18abfb4e5",
-                "xml_sha256": "d2bf344f3f2b3f25e2bd2c596e5f9ff32f30ffe4c03c5f8d567caafd82baddfd",
-                "classed_node_count": 2005,
+                "artifact_id": 17071267082,
+                "zip_sha256": "658060dcb624b2be5fb644838fb21942c3c7f16c6055a65637f87ca9e447267f",
+                "xml_sha256": "f4276e7262472313d9da5b8c9e57b0c09b5860d942f1cb8d5d53054d5fcc8ccd",
+                "classed_node_count": 1005,
                 "shard_pairs_sha256": (
-                    "de928412909f163e8ba28c589050645d134670130138d1df0e3d60272c76ce3b"
+                    "ba71ca92cbda6c6602e50709bc9d39221adeeead6645663de08309bf50d888dc"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49826084146,
+                "source_run_id": 49954034540,
                 "shard_index": 4,
-                "job_id": 153521603613,
+                "job_id": 153973080903,
                 "job_conclusion": "success",
-                "artifact_id": 17015716113,
-                "zip_sha256": "f36793cb0ca5ccafd53bfd89c249e98601686e57a407d37ce459f5f01efb09e1",
-                "xml_sha256": "cc1dfd99bc0fe2d7b67c22bf26bb921e9b2349672c2cf083fd73fa621b75dd65",
-                "classed_node_count": 2006,
+                "artifact_id": 17070104236,
+                "zip_sha256": "65ca38af8e1dc26cf628b725f4169d4914b9ac5d60727539749e7e670bd3e0a2",
+                "xml_sha256": "4c24b256f8531f0395b5645106ec915e06d965ea41684938e9996a1b910bf97d",
+                "classed_node_count": 1020,
                 "shard_pairs_sha256": (
-                    "34e676edf57dbb74293c831c81a93a3855544f047f39f1d2e1a404fbe407faf0"
+                    "12d53e0899c311faea9837e5435ab70945f356519acd0fc9d77d7446b0c81111"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49826084146,
+                "source_run_id": 49954034540,
                 "shard_index": 5,
-                "job_id": 153521603312,
+                "job_id": 153973080986,
                 "job_conclusion": "success",
-                "artifact_id": 17013737707,
-                "zip_sha256": "e500966844792d19a48d84cc1ecfdc5882d5715cbac23f5e8d14840e7db7c9b1",
-                "xml_sha256": "c72da63761e26a1f321fa9dbbe267d7a04b74e23c5c523e386f699c0041aaba3",
-                "classed_node_count": 2007,
+                "artifact_id": 17072005836,
+                "zip_sha256": "fb47418328421f88958f8b4ed3b70b98a80fddb5546c2bd19e66e016f8187edc",
+                "xml_sha256": "87765d39e0f52f9a35ac874a76bf4e29e4a0cc9927431d667eb144d588b52857",
+                "classed_node_count": 1004,
                 "shard_pairs_sha256": (
-                    "9fc30319b6428b3c13a4dd9d7d3db93a6197af3781e622363e9c7c07dd6a33ae"
+                    "1a0e7285e61e76480286f17c829e45816657e961884b9cfac6c3751efc019032"
+                ),
+            },
+            "junit-shard-6": {
+                "source_run_id": 49954034540,
+                "shard_index": 6,
+                "job_id": 153973080785,
+                "job_conclusion": "success",
+                "artifact_id": 17070934022,
+                "zip_sha256": "3b030a2402ff089d40f5ec9001fcc6bca07d0b35dfd0d5773a47548c76dff3ed",
+                "xml_sha256": "9cd050e5d13400b8928ca6b8ae5eaf0a7392f16f1e5dbbac14aeef9183fe1d4f",
+                "classed_node_count": 1005,
+                "shard_pairs_sha256": (
+                    "3fbbd27d7c9c95bacf22721ee3880e7a9abe51b544275158d567b13cbeb6a2b1"
+                ),
+            },
+            "junit-shard-7": {
+                "source_run_id": 49954034540,
+                "shard_index": 7,
+                "job_id": 153973081023,
+                "job_conclusion": "success",
+                "artifact_id": 17070238025,
+                "zip_sha256": "d18e53f192e5e1bad2e0d5b5985222eb006435ea6e93d354c01c21a3ad415a72",
+                "xml_sha256": "88869a5257013c98e2b9b56f292d52f9182b653e0627fbd6caf30f8648e3681a",
+                "classed_node_count": 1004,
+                "shard_pairs_sha256": (
+                    "e27ed7b25fd5b8ef4a980075902d879045258ea88d6830e3cdef05ff2ec061c1"
+                ),
+            },
+            "junit-shard-8": {
+                "source_run_id": 49954034540,
+                "shard_index": 8,
+                "job_id": 153973080975,
+                "job_conclusion": "success",
+                "artifact_id": 17070837103,
+                "zip_sha256": "c9aae86e03d2bf79bf4f45fc11f6f68f3adfa9674289f8a7ac49dc41c2ed8813",
+                "xml_sha256": "8c14d076e6b8e037039544e042f1e2fae91ae28457f965ae1c9c6dacf12fa396",
+                "classed_node_count": 1004,
+                "shard_pairs_sha256": (
+                    "197b6f8bc95c2436cd79ec562a6c85c33e567cbd98d8b0fa56674234d4fc28a5"
+                ),
+            },
+            "junit-shard-9": {
+                "source_run_id": 49954034540,
+                "shard_index": 9,
+                "job_id": 153973080985,
+                "job_conclusion": "success",
+                "artifact_id": 17071696142,
+                "zip_sha256": "d8fdd8663ab58b3faea89df13079facc8e5725b70a6bb379dffa25a2f572c97a",
+                "xml_sha256": "72f95970241bcea7d62943065a408c6c8e84a5e6e151176c527be9b336df34e6",
+                "classed_node_count": 1004,
+                "shard_pairs_sha256": (
+                    "2bc0f4be54b3cf158cf5c51cfca1269426267282d93edefd403da73c1701b5a0"
+                ),
+            },
+            "junit-shard-10": {
+                "source_run_id": 49954034540,
+                "shard_index": 10,
+                "job_id": 153973080995,
+                "job_conclusion": "success",
+                "artifact_id": 17070934039,
+                "zip_sha256": "12808e3ab51635a78247368b56ca2389326a480d9d2a284a8b9aeff1c93b6266",
+                "xml_sha256": "4d9bd49854679373c7bd026c189a7c420820ac2386ce28d4fc125c82e5c440f4",
+                "classed_node_count": 1004,
+                "shard_pairs_sha256": (
+                    "177c4e177423b50263e2b84b20d8e9875f789c28888e75348cf76e233256eb63"
                 ),
             },
         },
-        "provenance_sha256": "f970260ecca76ed060b12b0483bbbfb50cc32ffef67e960414df55f7f5ef3a22",
+        "provenance_sha256": "b806439e06f75db78d30938094436ea302eb80fa39dae6fb6c3960b01a46541b",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
-        "command": (
-            'TMPDIR="$TMPDIR" PYTHONPATH=src OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 '
-            "MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 "
-            "PYTHONDONTWRITEBYTECODE=1 DO_NOT_TRACK=true MLFLOW_DISABLE_TELEMETRY=true "
-            "nice -n 19 .venv/bin/python -m pytest -p no:xdist -p no:cacheprovider "
-            '--basetemp="$TMPDIR/m1228-delta" --tb=short -q '
-            "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_item1228_paper_ledger_missing_broker.py "
-            '&& sed -i -E \'s/ hostname="[^"]*"//\' .github/test-durations-delta.xml'
-        ),
         "conclusion": "success",
-        "measured_at": "2026-12-16T19:32:10Z",
-        "base_pair_count": 10035,
-        "base_pairs_sha256": "10cf87266ad93cdb051f55c721e5194ddb4c4041077892190ab06fd48e566ad3",
-        "unchanged_pair_count": 10035,
+        "measured_at": "2026-12-17T02:30:29Z",
+        "base_pair_count": 10050,
+        "base_pairs_sha256": "0d47a7e4aaebda44c1b5db5c40d1d901f92e57d4c03012cd820760dcf552db1d",
+        "unchanged_pair_count": 10050,
         "added_node_ids": [
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_a1_ghost_404_row_quarantined_unblocks_scanner_tick_entry",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_a2_ghost_404_row_quarantined_unblocks_reverse_admission",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_a3_ghost_404_row_quarantined_unblocks_inverse_pair_and_adoption",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_a4_ghost_404_row_does_not_survive_second_restore_and_is_not_silent",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_addendum1_quarantined_ghost_row_excluded_from_merit_and_performance",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_addendum1_quarantined_ghost_row_unseen_by_entry_readers_all_lanes",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_b1_orphaned_stop_leg_released_after_settle_and_lifecycle_ended",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_b2_in_memory_guard_observed_flat_never_ratchets_before_rebuild",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_b2_orphan_stop_leg_never_supervised_or_ratcheted_with_broker_replace",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_c1_404_parent_with_position_held_under_operator_confirmed",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_c2_incomplete_read_keeps_row_and_stop",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_c2_incomplete_read_records_deferral_reason_for_case1_and_case2",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_c3_fresh_fill_under_10s_is_kept",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_c4_adopted_or_synthetic_row_closes_by_existing_path",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_c5_non_404_api_error_still_raises",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_c6_partial_fill_with_position_held_keeps_stop",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_c7_lane_scope_other_lane_read_or_position_does_not_close_row",
+            (
+                "tests/test_item1217_live_hold_gauge_export.py::test_active_hold_with_absent_obse"
+                "rver_reports_executor_unprotected"
+            ),
+            (
+                "tests/test_item1217_live_hold_gauge_export.py::test_active_hold_without_positive"
+                "_share_count_reports_nan_not_zero"
+            ),
+            (
+                "tests/test_item1217_live_hold_gauge_export.py::test_control_a_refused_stop_attac"
+                "h_hold_never_exports_zero_unprotected"
+            ),
+            (
+                "tests/test_item1217_live_hold_gauge_export.py::test_control_b_brief_hold_between"
+                "_reads_shows_in_monotonic_counter"
+            ),
+            (
+                "tests/test_item1217_live_hold_gauge_export.py::test_observer_embedded_entry_hold"
+                "_disagreement_and_paper_doc_rejection"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_a1_ghost_404_row_quaran"
+                "tined_unblocks_scanner_tick_entry"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_a2_ghost_404_row_quaran"
+                "tined_unblocks_reverse_admission"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_a3_ghost_404_row_quaran"
+                "tined_unblocks_inverse_pair_and_adoption"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_a4_ghost_404_row_does_n"
+                "ot_survive_second_restore_and_is_not_silent"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_addendum1_quarantined_g"
+                "host_row_excluded_from_merit_and_performance"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_addendum1_quarantined_g"
+                "host_row_unseen_by_entry_readers_all_lanes"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_b1_orphaned_stop_leg_re"
+                "leased_after_settle_and_lifecycle_ended"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_b2_in_memory_guard_obse"
+                "rved_flat_never_ratchets_before_rebuild"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_b2_orphan_stop_leg_neve"
+                "r_supervised_or_ratcheted_with_broker_replace"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c1_404_parent_with_posi"
+                "tion_held_under_operator_confirmed"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c2_incomplete_read_keep"
+                "s_row_and_stop"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c2_incomplete_read_reco"
+                "rds_deferral_reason_for_case1_and_case2"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c3_fresh_fill_under_10s"
+                "_is_kept"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c4_adopted_or_synthetic"
+                "_row_closes_by_existing_path"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c5_non_404_api_error_st"
+                "ill_raises"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c6_partial_fill_with_po"
+                "sition_held_keeps_stop"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c7_lane_scope_other_lan"
+                "e_read_or_position_does_not_close_row"
+            ),
             "tests/test_item1228_paper_ledger_missing_broker.py::test_c8_risk_py_sha256_unchanged",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_case2_only_cancels_rows_own_tracked_child_not_unrelated_order",
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_live_path_unchanged_for_case1_and_case2",
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_case2_only_cancels_rows"
+                "_own_tracked_child_not_unrelated_order"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_live_path_unchanged_for"
+                "_case1_and_case2"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_10_closed_guard_with_held_sh"
+                "ares_adopted_by_next_coverage_pass"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_11_skipped_adoption_cases_na"
+                "med_as_gaps_in_coverage_record"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_1_passive_entry_ttl_cancel_4"
+                "22_full_fill_records_filled_and_arms_guard"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_2_passive_entry_ttl_cancel_4"
+                "22_partial_fill_records_partial_and_arms_guard"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_3_stale_rest_cancel_entry_re"
+                "st_422_fill_race_reads_back_no_raise"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_4a_unwrapped_cancel_18190_en"
+                "try_handoff_422_fill_race_no_fault_control"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_4a_unwrapped_cancel_18190_en"
+                "try_handoff_422_fill_race_reads_back_state"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_4b_unwrapped_cancel_18889_re"
+                "store_guards_422_fill_race_no_fault"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_4c_unwrapped_cancel_8854_tri"
+                "gger_supervised_stop_422_fill_race_no_fault"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_5_cancel_422_failed_readback"
+                "_records_unknown_and_reads_position"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_6_refusal_counter_classifies"
+                "_fill_race_by_readback_not_message_words"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_7_ttl_cancel_success_reads_b"
+                "ack_partial_fill_keeps_lock_and_requests_reconcile"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_8_ttl_cancel_404_reads_back_"
+                "partial_fill_keeps_lock_and_requests_reconcile"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_9_end_lifecycle_when_flat_ho"
+                "lds_canceled_partial_fill_without_filled_at_in_settle_window"
+            ),
+            "tests/test_item1231_paper_cancel_fill_race.py::test_risk_kernel_sha256_unchanged",
         ],
         "removed_node_ids": [],
+        "command": (
+            ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
+            "--junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1217_live_hold_gauge_export.py "
+            "tests/test_item1228_paper_ledger_missing_broker.py "
+            "tests/test_item1231_paper_cancel_fill_race.py"
+        ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "617706af96b60007fc830e57141166d17c5e2bfef3edf5797835da3c03da91de",
-        "delta_pairs_sha256": "e6644a5e40498f5878a1aafeb06ea3cc8dc2e89ab2fe1120078a40f3288e790b",
+        "junit_xml_sha256": "726111939e5f9c3ce0fc6e612cccfe29c3326f44903a8878d547849d27e3e18c",
+        "delta_pairs_sha256": "1868a5ed93e3bab990d1c9a67b98eafa42b95bc94c1695c9179ca7791386812c",
     },
-    "pair_count": 10055,
-    "pairs_sha256": "f3fef764c9b75562cf045b62cb10809d7acd57aeb86eb0eadee84f14bc1ef480",
-    "provenance_sha256": "398e9f93378d8d4a54746df96ec80c2ec52baca61cbc2898631f8cf06d2aeb06",
+    "pair_count": 10090,
+    "pairs_sha256": "3a6286252e04e9f76ae55c9021936d66a6ff3551a4b5b0cb54c191419751dbcf",
+    "provenance_sha256": "0381373559bf63738eee4fb015d044661a8bbf5f7c5bf3bbd8ace5675764b5e5",
 }
 
 
@@ -5829,7 +6031,8 @@ def _verify_test_durations_with_github_evidence(
                 f"Shard job {art_name} (job_id={job_id}) did not succeed: "
                 f"status={api_job.get('status')!r} conclusion={api_job.get('conclusion')!r}"
             )
-        expected_shard_label = f"Shard {idx}/{shard_count}"
+        # Match the source run's full denominator (e.g. 5 must not match 50).
+        expected_shard_label = f"(Shard {idx}/{shard_count})"
         if expected_shard_label not in str(api_job.get("name", "")):
             raise ValueError(
                 f"Shard job {job_id} name {api_job.get('name')!r} missing {expected_shard_label!r}"
@@ -6119,7 +6322,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
     assert "obsolete_keys(0)=[]" in hist_msg
 
     # 5. Self-contained synthetic repository with real git history + genuine git clone --depth=1
-    # shallow checkout + real 4-shard JUnit ZIPs (completely decoupled from live provenance!).
+    # shallow checkout + real 10-shard JUnit ZIPs (completely decoupled from live provenance!).
     git = shutil.which("git")
     assert git is not None, "git binary required for shallow-checkout provenance controls"
     live_now = datetime.now(UTC)
@@ -6147,8 +6350,8 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
     mini_art_meta: dict[str, dict[str, Any]] = {}
     base_durations: dict[str, float] = {}
     mini_run_id = 990001
-    for shard_idx in range(1, 5):
-        shard_nodes = base_sorted[(shard_idx - 1) * 4 : shard_idx * 4]
+    for shard_idx in CI_SHARDS:
+        shard_nodes = base_sorted[shard_idx - 1 :: len(CI_SHARDS)]
         xml_path = tmp_path / f"mini-shard-{shard_idx}.xml"
         res = subprocess.run(
             [
@@ -6233,7 +6436,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
             "checkout_sha": anchor_head_sha,
             "tree_sha": anchor_tree_sha,
             "completed_at": fresh_completed_iso,
-            "expected_shard_count": 4,
+            "expected_shard_count": len(CI_SHARDS),
             "pair_count": len(base_durations),
             "pairs_sha256": _compute_test_durations_pairs_sha256(base_durations),
             "junit_artifacts": mini_art_meta,
@@ -6312,7 +6515,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
         _validate_test_durations_provenance(base_durations, _seal_provenance_receipt(mixed_forged))
 
     partial_art = copy.deepcopy(mini_anchor)
-    partial_art["junit_artifacts"].pop("junit-shard-4")
+    partial_art["junit_artifacts"].pop("junit-shard-10")
     for candidate in (partial_art, _seal_provenance_receipt(partial_art)):
         with pytest.raises(ValueError, match="contiguous shards"):
             _validate_test_durations_provenance(base_durations, candidate)

@@ -40,6 +40,7 @@ from tier0_sota import conviction, engine, risk
 from tier0_sota.live.compounding_feedback import feedback_policy_fields
 from tier0_sota.live.paper_farm import (
     _ENTRY_REJECT_CAUSE_PREFIX,
+    ADOPTED_EXTERNAL_RESIDUAL_STATUS,
     ALPACA_LANE_PROFILES,
     IBKR_PAPER_ACCOUNT,
     INTEGRITY_ERROR_PARK_REASON,
@@ -47,6 +48,9 @@ from tier0_sota.live.paper_farm import (
     PAPER_ALPACA_ENDPOINT,
     TEST_ORDER_CLIENT_ID_PREFIXES,
     TEST_ORDER_FILL_RESOLUTION_REASONS,
+    UNATTRIBUTED_LEGACY_EXIT_QUOTE_STATUS,
+    UNATTRIBUTED_LEGACY_EXIT_STATUS,
+    UNRECOGNIZED_FILL_PARK_REASON,
     AlpacaPaperLane,
     IbkrPaperAdapter,
     PaperFarmCoordinator,
@@ -66,7 +70,12 @@ from tier0_sota.live.paper_farm import (
     select_situation_lane,
 )
 from tier0_sota.live.performance import (
+    PAPER_ANCHORED_FILL_EXCLUSIONS,
+    PAPER_LANE_FLAT_ANCHORS_UTC,
+    _read_lane_anchor_ledger,
     aggregate_paper_farm_performance,
+    compute_anchored_lane_accounting,
+    compute_inventory_parity,
     normalize_live_positions,
     resolve_flat_anchor_utc,
     verify_lane_inventory_parity,
@@ -101,11 +110,18 @@ _IBKR_TRANSIENT_BACKOFF_PREFIXES = ("balance_timeout", "node_exited:")
 _UUID_RE_STR = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 _SYNTHETIC_EXIT_PARENT_UUID_RE = re.compile(rf"^exit-({_UUID_RE_STR})(?:-\d+)?$")
 _HARNESS_STOP_PARENT_UUID_RE = re.compile(
-    rf"^(?:stop|regt-stop|regt-trail|exit-regt-trim)-({_UUID_RE_STR})-[0-9a-fA-F]{{8}}$"
+    rf"^(?:stop|regt-stop|regt-trail|exit-regt-trim|exit-pyr|exit-frac)-({_UUID_RE_STR})-[0-9a-fA-F]{{8}}$"
 )
 _HARNESS_STOP_ADOPTED_CID_RE = re.compile(
-    r"^(?:stop|regt-stop|regt-trail|exit-regt-trim)-(adopted-[A-Za-z0-9._-]+)-[0-9a-fA-F]{8}$"
+    r"^(?:stop|regt-stop|regt-trail|exit-regt-trim|exit-pyr|exit-frac)-(adopted-[A-Za-z0-9._-]+)-[0-9a-fA-F]{8}$"
 )
+_HARNESS_STOP_DECISION_CID_RE = re.compile(
+    r"^(?:stop|regt-stop|regt-trail|exit-regt-trim|exit-pyr|exit-frac)-(noesis-[A-Za-z0-9._-]+)-[0-9a-fA-F]{8}$"
+)
+_HARNESS_PYRAMID_ADD_UUID_RE = re.compile(rf"^noesis-pyr-({_UUID_RE_STR})-[0-9a-fA-F]{{8}}$")
+_HARNESS_PYRAMID_ADD_CID_RE = re.compile(r"^noesis-pyr-([A-Za-z0-9._-]+)-[0-9a-fA-F]{8}$")
+_LEGACY_EXIT_PYR_CID_RE = re.compile(r"^exit-pyr-[0-9a-fA-F]{32}$")
+_LEGACY_EXIT_FRAC_CID_RE = re.compile(r"^exit-frac-[A-Za-z0-9._-]+-\d{10,16}$")
 
 
 def _extract_synthetic_parent_id(client_order_id: str | None) -> str | None:
@@ -118,14 +134,14 @@ def _extract_synthetic_parent_id(client_order_id: str | None) -> str | None:
 def _parse_harness_stop_parent_ref(
     client_order_id: str | None,
 ) -> tuple[Literal["broker_id", "decision_cid"], str] | None:
-    """Extract parent broker UUID or adopted decision CID from a harness stop/exit CID.
+    """Extract parent broker UUID or decision CID from a harness stop/exit CID.
 
-    Matches harness-emitted protective stop and RegT exit client_order_ids:
-    - ``stop-<uuid>-<8hex>``, ``regt-stop-<uuid>-<8hex>``,
-      ``regt-trail-<uuid>-<8hex>``, ``exit-regt-trim-<uuid>-<8hex>``
+    Matches harness-emitted protective stop, RegT exit, pyramid exit, and fractional exit CIDs:
+    - ``stop-<uuid>-<8hex>``, ``regt-stop-<uuid>-<8hex>``, ``regt-trail-<uuid>-<8hex>``,
+      ``exit-regt-trim-<uuid>-<8hex>``, ``exit-pyr-<uuid>-<8hex>``, ``exit-frac-<uuid>-<8hex>``
       -> ``("broker_id", <uuid>)``
-    - ``stop-<adopted_cid>-<8hex>`` (and the same RegT prefixes)
-      -> ``("decision_cid", <adopted_cid>)``
+    - ``<prefix>-<adopted_cid>-<8hex>`` or ``<prefix>-<decision_cid>-<8hex>``
+      -> ``("decision_cid", <cid>)``
     """
     raw = str(client_order_id or "").strip()
     if not raw:
@@ -134,7 +150,64 @@ def _parse_harness_stop_parent_ref(
         return ("broker_id", match.group(1))
     if match := _HARNESS_STOP_ADOPTED_CID_RE.fullmatch(raw):
         return ("decision_cid", match.group(1))
+    if match := _HARNESS_STOP_DECISION_CID_RE.fullmatch(raw):
+        return ("decision_cid", match.group(1))
     return None
+
+
+def _parse_pyramid_add_parent_ref(
+    client_order_id: str | None,
+) -> tuple[Literal["broker_id", "decision_cid"], str] | None:
+    """Extract parent broker UUID or decision CID from a ``noesis-pyr-<stem>-<8hex>`` CID."""
+    raw = str(client_order_id or "").strip()
+    if not raw:
+        return None
+    if match := _HARNESS_PYRAMID_ADD_UUID_RE.fullmatch(raw):
+        return ("broker_id", match.group(1))
+    if match := _HARNESS_PYRAMID_ADD_CID_RE.fullmatch(raw):
+        return ("decision_cid", match.group(1))
+    return None
+
+
+def _is_legacy_unattributed_exit_cid(client_order_id: str | None) -> bool:
+    """Return True for old-format ``exit-pyr-<32hex>`` or ``exit-frac-<sym>-<ms>`` CIDs."""
+    raw = str(client_order_id or "").strip()
+    if not raw:
+        return False
+    return bool(_LEGACY_EXIT_PYR_CID_RE.fullmatch(raw) or _LEGACY_EXIT_FRAC_CID_RE.fullmatch(raw))
+
+
+_KNOWN_CLIENT_ID_PREFIXES: tuple[str, ...] = (
+    "noesis-pyr-",
+    "noesis-e2e-",
+    "noesis-tv-",
+    "exit-regt-trim-",
+    "exit-pyr-",
+    "exit-frac-",
+    "regt-stop-",
+    "regt-trail-",
+    "adr0040-",
+    "adopted-",
+    "noesis-",
+    "exit-",
+    "stop-",
+)
+
+
+def _client_id_prefix(client_order_id: str | None) -> str:
+    """Extract a stable client order id prefix for open-fault parking and backfill receipts."""
+    raw = str(client_order_id or "").strip()
+    if not raw:
+        return "<none>"
+    lower = raw.lower()
+    for pref in _KNOWN_CLIENT_ID_PREFIXES:
+        if lower.startswith(pref):
+            return pref
+    if "-" in raw:
+        head = raw.split("-", 1)[0].strip()
+        if head:
+            return f"{head[:24]}-"
+    return raw[:24]
 
 
 def _is_transient_ibkr_probe_error(err_raw: str) -> bool:
@@ -1031,9 +1104,18 @@ def _build_exit_context_tuple(
         with open_bounded_duckdb(
             lane.duckdb_path, read_only=True, lock_attempts=lock_attempts
         ) as db:
-            row = db.execute(
-                "SELECT active_stop FROM paper_entry_decisions WHERE client_order_id=?", [cid]
-            ).fetchone()
+            ed_cols = {str(c).lower() for c in db.table("paper_entry_decisions").columns}
+            if "initial_stop" in ed_cols:
+                row = db.execute(
+                    "SELECT coalesce(active_stop, initial_stop) "
+                    "FROM paper_entry_decisions WHERE client_order_id=?",
+                    [cid],
+                ).fetchone()
+            else:
+                row = db.execute(
+                    "SELECT active_stop FROM paper_entry_decisions WHERE client_order_id=?",
+                    [cid],
+                ).fetchone()
         decision = row[0] if row else None
         ref_ts = order.submitted_at
     else:
@@ -1067,28 +1149,34 @@ def _build_exit_context_tuple(
             "Owned exit awaits a causal quote at broker submission "
             f"(order_id={oid}, symbol={order.symbol}, ref_ts={ref_iso}, synthetic={synthetic})",
             ref_ts=ref_ts,
-            context_without_arrival=(
-                order.symbol,
-                side,
-                Decimal(str(decision)),
-                None,
-                session,
-                "PROTECTIVE_EXIT",
-                Decimal(0),
-                None,
-                ref_ts,
+            context_without_arrival=_OwnedExitContext(
+                (
+                    order.symbol,
+                    side,
+                    Decimal(str(decision)),
+                    None,
+                    session,
+                    "PROTECTIVE_EXIT",
+                    Decimal(0),
+                    None,
+                    ref_ts,
+                ),
+                owner_cid=cid,
             ),
         )
-    return (
-        order.symbol,
-        side,
-        Decimal(str(decision)),
-        mid,
-        session,
-        "PROTECTIVE_EXIT",
-        Decimal(0),
-        None,
-        ref_ts,
+    return _OwnedExitContext(
+        (
+            order.symbol,
+            side,
+            Decimal(str(decision)),
+            mid,
+            session,
+            "PROTECTIVE_EXIT",
+            Decimal(0),
+            None,
+            ref_ts,
+        ),
+        owner_cid=cid,
     )
 
 
@@ -1109,6 +1197,18 @@ class _OwnedExitAwaitsCausalQuote(ValueError):
         self.context_without_arrival = context_without_arrival
 
 
+class _OwnedExitContext(tuple):
+    """An owned exit context that retains its owning decision's ``owner_cid``."""
+
+    owner_cid: str
+    is_repeg: bool = False
+
+    def __new__(cls, ctx: Sequence[Any], *, owner_cid: str) -> _OwnedExitContext:
+        inst = super().__new__(cls, ctx)
+        inst.owner_cid = owner_cid
+        return inst
+
+
 class _OwnedExitMissingCausalQuoteContext(tuple):
     """An owned exit's context whose arrival price is ``None``: no causal quote after the grace.
 
@@ -1117,6 +1217,15 @@ class _OwnedExitMissingCausalQuoteContext(tuple):
     """
 
     causal_quote_status: str = MISSING_CAUSAL_QUOTE_AFTER_GRACE
+    owner_cid: str | None = None
+    is_repeg: bool = False
+
+    def __new__(
+        cls, ctx: Sequence[Any], *, owner_cid: str | None = None
+    ) -> _OwnedExitMissingCausalQuoteContext:
+        inst = super().__new__(cls, ctx)
+        inst.owner_cid = owner_cid if owner_cid is not None else getattr(ctx, "owner_cid", None)
+        return inst
 
 
 # How long an owned exit may wait for its causal arrival quote before it is recorded without
@@ -1297,7 +1406,7 @@ class _ExitContextTestOrder(_ExitContextReplacedChainUnproven):
 
 
 class _OwnedEntryRepegContext(tuple):
-    """An entry decision context proven through a ``replaces`` chain (Alpaca repeg).
+    """An entry decision context proven through a ``replaces`` chain or pyramid add.
 
     ``replace_order_by_id`` gives the replacement a broker-assigned UUID ``client_order_id``,
     so the fill's own order cid is not the decision key. ``owner_cid`` names the decision the
@@ -1305,10 +1414,14 @@ class _OwnedEntryRepegContext(tuple):
     """
 
     owner_cid: str
+    is_repeg: bool
 
-    def __new__(cls, ctx: Sequence[Any], *, owner_cid: str) -> _OwnedEntryRepegContext:
+    def __new__(
+        cls, ctx: Sequence[Any], *, owner_cid: str, is_repeg: bool = True
+    ) -> _OwnedEntryRepegContext:
         inst = super().__new__(cls, ctx)
         inst.owner_cid = owner_cid
+        inst.is_repeg = is_repeg
         return inst
 
 
@@ -2013,6 +2126,52 @@ def exit_context(
             parent_cache[cache_key] = fetched
         return fetched
 
+    def _same_side_parent_owner_cid(parent_ord: Any) -> Any:
+        """Return the decision cid owning ``parent_ord`` for a same-side pyramid add."""
+        parent_side = _side_value(parent_ord)
+        if parent_side not in {"buy", "sell"} or parent_side != order_side:
+            return None
+
+        def _owner(node: Any) -> str | None:
+            cid = getattr(node, "client_order_id", None)
+            if cid not in decisions or decisions[cid][0] != order.symbol:
+                return None
+            if _decision_entry_side(cid) == parent_side and _side_value(node) == parent_side:
+                return str(cid)
+            return None
+
+        result: Any = _owner(parent_ord)
+        if result is None:
+            kind, walked = _walk_replaces(parent_ord, _owner)
+            if kind == "match" or (kind == "stop" and walked is not None):
+                result = walked
+        return result
+
+    def _resolve_pyramid_add_cid(cid_to_parse: str | None) -> Any:
+        """Resolve a house-money pyramid add ``noesis-pyr-<parent_stem>-<8hex>`` to its entry."""
+        parsed = _parse_pyramid_add_parent_ref(cid_to_parse)
+        if parsed is None:
+            return _HARNESS_STOP_UNMATCHED
+        ref_kind, ref_val = parsed
+        if ref_kind == "decision_cid":
+            if ref_val not in decisions or decisions[ref_val][0] != order.symbol:
+                return _HARNESS_STOP_UNMATCHED
+            if _decision_entry_side(ref_val) != order_side:
+                return _HARNESS_STOP_UNMATCHED
+            return _OwnedEntryRepegContext(decisions[ref_val], owner_cid=ref_val, is_repeg=False)
+        parent_ord = _fetch_nested_parent(str(ref_val))
+        if parent_ord is _REPLACES_LOOKUP_DEFERRED:
+            return deferred
+        if parent_ord is None:
+            _note_missing_parent(str(ref_val))
+            return _HARNESS_STOP_UNMATCHED
+        owner = _same_side_parent_owner_cid(parent_ord)
+        if isinstance(owner, str):
+            return _OwnedEntryRepegContext(decisions[owner], owner_cid=owner, is_repeg=False)
+        if owner is not None:
+            return owner
+        return _HARNESS_STOP_UNMATCHED
+
     def _resolve_harness_stop_cid(cid_to_parse: str | None) -> Any:
         parsed = _parse_harness_stop_parent_ref(cid_to_parse)
         if parsed is None:
@@ -2094,6 +2253,11 @@ def exit_context(
     )
     if harness_direct is not _HARNESS_STOP_UNMATCHED:
         return harness_direct
+    pyramid_direct: Any = (
+        _resolve_pyramid_add_cid(order_cid) if parents else _HARNESS_STOP_UNMATCHED
+    )
+    if pyramid_direct is not _HARNESS_STOP_UNMATCHED:
+        return pyramid_direct
 
     # The fill's own ``replaces`` chain (nearest ancestor first): an entry repeg is owned here;
     # every ancestor's client order id is kept, so a re-priced harness ``stop-<parent>-<hex>`` or
@@ -2150,9 +2314,13 @@ def exit_context(
 
     if parents:
         for node in order_chain:
-            ancestor_match = _resolve_harness_stop_cid(getattr(node, "client_order_id", None))
+            node_cid = getattr(node, "client_order_id", None)
+            ancestor_match = _resolve_harness_stop_cid(node_cid)
             if ancestor_match is not _HARNESS_STOP_UNMATCHED:
                 return ancestor_match
+            pyr_ancestor = _resolve_pyramid_add_cid(node_cid)
+            if pyr_ancestor is not _HARNESS_STOP_UNMATCHED:
+                return pyr_ancestor
 
     root_order = order_chain[-1] if order_chain else order
     chain_root_first: list[str | None] = [*reversed(chain_cids), *successor_cids]
@@ -2993,7 +3161,7 @@ def _adjudicate_one_parked_fill(
         if not dry_run:
             lane.record_broker_fill(**record_kwargs)
         owner_cid = getattr(context, "owner_cid", None)
-        if owner_cid is not None:
+        if getattr(context, "is_repeg", False) and owner_cid is not None:
             return "owned_recorded", f"{_OWNER_CID_DETAIL_PREFIX}{owner_cid}"
     except ValueError as exc:
         return "left_parked_value_error", str(exc)[:240]
@@ -4011,11 +4179,21 @@ def _owned_broker_fill_record_kwargs(
     # ETB Trading API shares have zero borrow fee. Never infer an HTB rate.
     # Use executed shares for each fill slice; each activity has its own price.
     owner_cid = getattr(context, "owner_cid", None) or getattr(order, "client_order_id", "")
-    taken_override = override_by_cid.get(str(owner_cid or ""), False)
+    owner_cid_str = str(owner_cid or "").strip() or None
+    taken_override = (
+        False if origin == "PROTECTIVE_EXIT" else override_by_cid.get(str(owner_cid or ""), False)
+    )
     quote_status = getattr(context, "causal_quote_status", None)
+    attr_status = (
+        ADOPTED_EXTERNAL_RESIDUAL_STATUS
+        if owner_cid_str is not None and owner_cid_str.startswith("adopted-")
+        else None
+    )
     return dict(
         # Stated only for a fill recorded without an arrival quote (``arrival`` is None then).
         **({"causal_quote_status": quote_status} if quote_status is not None else {}),
+        **({"attribution_status": attr_status} if attr_status is not None else {}),
+        **({"owner_client_order_id": owner_cid_str} if owner_cid_str is not None else {}),
         execution_id=fill["id"],
         broker_order_id=fill["order_id"],
         symbol=sym,
@@ -4061,6 +4239,58 @@ def _record_owned_broker_fill(
     """
     lane.record_broker_fill(
         **_owned_broker_fill_record_kwargs(fill, order, context, override_by_cid)
+    )
+
+
+def _record_legacy_unattributed_exit_fill(
+    lane: AlpacaPaperLane,
+    fill: Mapping[str, Any],
+    order: Any,
+) -> None:
+    """Record an old-format ``exit-pyr-<32hex>`` or ``exit-frac-<sym>-<ms>`` fill unattributed.
+
+    Written from the broker execution alone with ``attribution_status='unattributed'`` and
+    ``owner_client_order_id=None`` so it is counted in lane totals and broker-vs-ledger share
+    parity while kept out of every per-arm and per-entry figure.
+    """
+    sym = str(fill.get("symbol") or getattr(order, "symbol", "") or "").strip().upper()
+    raw_side = str(fill.get("side") or "").strip().lower().removesuffix("_short")
+    if raw_side not in {"buy", "sell"} or not sym or not fill.get("id"):
+        raise ValueError("Invalid legacy unattributed exit execution")
+    qty = Decimal(str(fill["qty"]))
+    cumulative = Decimal(str(fill.get("cum_qty") or fill["qty"]))
+    if not 0 < qty <= cumulative:
+        raise ValueError("Invalid broker execution quantity")
+    fill_px = Decimal(str(fill["price"]))
+    tx_raw = str(fill["transaction_time"])
+    tx_dt = datetime.fromisoformat(tx_raw.replace("Z", "+00:00"))
+    if tx_dt.tzinfo is None:
+        tx_dt = tx_dt.replace(tzinfo=UTC)
+    session = engine.classify_us_equity_session_et(int(tx_dt.timestamp() * 1e9))
+    lane.record_broker_fill(
+        execution_id=str(fill["id"]),
+        broker_order_id=str(fill["order_id"]),
+        symbol=sym,
+        side="BUY" if raw_side == "buy" else "SELL",
+        order_qty=qty,
+        filled_qty=qty,
+        decision_price=fill_px,
+        arrival_price=None,
+        fill_price=fill_px,
+        causal_quote_status=UNATTRIBUTED_LEGACY_EXIT_QUOTE_STATUS,
+        attribution_status=UNATTRIBUTED_LEGACY_EXIT_STATUS,
+        owner_client_order_id=None,
+        borrow_tier="NONE",
+        annual_borrow_rate=Decimal("0"),
+        prior_close=None,
+        borrow_qty=0,
+        session=session,
+        ts_utc=tx_raw,
+        protective_stop_mode=(
+            "NATIVE_OTO_STOP" if session == "RTH" else "COLLARED_STOP_LIMIT_SUPERVISED"
+        ),
+        trade_date=tx_dt.astimezone(NY).date(),
+        taken_under_paper_breaker_override=False,
     )
 
 
@@ -4704,12 +4934,90 @@ def reconcile_fills(
                         last_completed_fill = fill
                         continue
                     if cached_ctx is None:
-                        # Preserve the foreign-order disposition. A clean cursor can coexist
-                        # with an inventory difference, so leave a label for that observation.
+                        order_cid_raw = str(getattr(order, "client_order_id", "") or "").strip()
+                        if paper_lane and _is_legacy_unattributed_exit_cid(order_cid_raw):
+                            try:
+                                _record_legacy_unattributed_exit_fill(lane, fill, order)
+                            except (duckdb.IntegrityError, duckdb.DataError) as integrity_exc:
+                                fill_token = str(fill["id"])
+                                recorded, already_parked = _integrity_fault_ledger_state(
+                                    lane, fill_token
+                                )
+                                if recorded:
+                                    lane.counters["reconcile_duplicate_execution_replays"] = (
+                                        lane.counters.get(
+                                            "reconcile_duplicate_execution_replays", 0
+                                        )
+                                        + 1
+                                    )
+                                    last_completed_fill = fill
+                                    continue
+                                if page_start_token is not None and fill_token == page_start_token:
+                                    raise RuntimeError(
+                                        "Alpaca returned a repeated activity page"
+                                    ) from integrity_exc
+                                unresolved_parked = _checkpoint(
+                                    fill,
+                                    parked_fills=[
+                                        (
+                                            fill,
+                                            order,
+                                            INTEGRITY_ERROR_PARK_REASON,
+                                            {
+                                                "error_type": type(integrity_exc).__name__,
+                                                "error": str(integrity_exc)[:480],
+                                                "client_order_id": order_cid_raw or None,
+                                                "client_id_prefix": _client_id_prefix(
+                                                    order_cid_raw
+                                                ),
+                                            },
+                                        )
+                                    ],
+                                    mark_clean_ok=False,
+                                )
+                                lane.counters["reconcile_parked_fills_count"] = unresolved_parked
+                                committed_token = fill_token
+                                existing_token = fill_token
+                                page_had_parked = True
+                                if not already_parked:
+                                    cycle_integrity_parked += 1
+                                    lane.counters["reconcile_integrity_error_parked"] = (
+                                        lane.counters.get("reconcile_integrity_error_parked", 0) + 1
+                                    )
+                            last_completed_fill = fill
+                            continue
+                        # Preserve the unclaimed_fill observation line, then park as an open fault
+                        # atomically with the cursor move: never write as a trade, never invent
+                        # fields, and never move the cursor past an unparked unrecognized fill.
                         if paper_lane:
                             LOG.warning(
                                 "Lane %s unclaimed_fill outside strategy ledger", lane.account
                             )
+                            fill_token = str(fill["id"])
+                            if page_start_token is not None and fill_token == page_start_token:
+                                raise RuntimeError("Alpaca returned a repeated activity page")
+                            unresolved_parked = _checkpoint(
+                                fill,
+                                parked_fills=[
+                                    (
+                                        fill,
+                                        order,
+                                        UNRECOGNIZED_FILL_PARK_REASON,
+                                        {
+                                            "lane": lane.account,
+                                            "execution_id": fill_token,
+                                            "client_order_id": order_cid_raw or None,
+                                            "client_id_prefix": _client_id_prefix(order_cid_raw),
+                                            "tx_time": fill.get("transaction_time"),
+                                        },
+                                    )
+                                ],
+                                mark_clean_ok=False,
+                            )
+                            lane.counters["reconcile_parked_fills_count"] = unresolved_parked
+                            committed_token = fill_token
+                            existing_token = fill_token
+                            page_had_parked = True
                         last_completed_fill = fill
                         continue
                     context = cached_ctx
@@ -4781,7 +5089,11 @@ def reconcile_fills(
                         lane.counters.get("reconcile_missing_causal_quote_fills", 0) + 1
                     )
                 fill_owner_cid = getattr(context, "owner_cid", None)
-                if fill_owner_cid is not None and fill_owner_cid != order.client_order_id:
+                if (
+                    getattr(context, "is_repeg", False)
+                    and fill_owner_cid is not None
+                    and fill_owner_cid != order.client_order_id
+                ):
                     LOG.info(
                         "Lane %s recorded fill execution_id=%s order_id=%s for owner_cid=%s: the "
                         "order's own client_order_id=%s is a re-price owned through its replaces "
@@ -5163,6 +5475,8 @@ def _try_refresh_accounts_from_execution_manifests(
     data_client: Any,
     reconcile_deadline: float | None,
     inventory_checks: dict[str, dict[str, Any]] | None = None,
+    publication_generation_id: str | None = None,
+    deferred_status_writes: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]] | None:
     """Hydrate lane observation state from fresh supervisor broker snapshots only.
 
@@ -5231,7 +5545,7 @@ def _try_refresh_accounts_from_execution_manifests(
     now_et = now.astimezone(NY)
     shared_data = data_client
     lane_items = list(farm.lanes.items())
-    observation_stamps: dict[str, str] = {}
+    pending_status_kwargs: dict[str, dict[str, Any]] = {}
     if publish and len(lane_items) > 1:
         rot_idx = _consume_reconcile_rotation_index(farm.manifest_dir, len(lane_items))
         lane_items = lane_items[rot_idx:] + lane_items[:rot_idx]
@@ -5323,38 +5637,37 @@ def _try_refresh_accounts_from_execution_manifests(
                     run=lane_pos == total_lanes - 1 and not reconcile_handled_fault,
                 )
             )
-            status = lane.write_status(
-                equity=float(equity),
-                session=session,
-                open_positions_count=len(active_by_acct[acct]),
-                observation=True,
-                reconcile_clean=lane_reconcile_clean,
-                last_reconcile_error=lane_reconcile_err,
-                reconcile_parked_fills_count=lane_parked_count,
-                reconcile_cycle=last_reconcile_outcome(lane),
-            )
-            observation_stamps[acct] = status["last_observer_utc"]
-            export_ui_snapshot(lane)
+            pending_status_kwargs[acct] = {
+                "equity": float(equity),
+                "session": session,
+                "open_positions_count": len(active_by_acct[acct]),
+                "observation": True,
+                "reconcile_clean": lane_reconcile_clean,
+                "last_reconcile_error": lane_reconcile_err,
+                "reconcile_parked_fills_count": lane_parked_count,
+                "reconcile_cycle": last_reconcile_outcome(lane),
+                "publication_generation_id": publication_generation_id,
+            }
     if publish:
-        # This path reads no broker positions (it hydrates from the supervisor's snapshot), so
-        # the inventory check reads them itself: in a pass of its own after every lane's fills
-        # were ingested and its status written, so that a slow position read never takes from a
-        # lane's reconcile time. Until a lane is stamped here its status says "not_checked".
+        # Read broker positions after every lane's reconcile so a slow position read never takes
+        # from a lane's reconcile budget, and write each lane's status once with its parity
+        # result (never exposing an intermediate ``not_checked`` status on disk). When the caller
+        # supplies ``deferred_status_writes`` (``run_cycle``), defer disk writes until matched
+        # back-to-back publication with the performance manifest under one shared generation id.
         for acct, lane in lane_items:
-            if not _lane_has_flat_anchor(lane):
-                continue
-            lane_parity = _observe_lane_inventory_parity(
-                lane,
-                _read_live_positions_for_parity(lane, shared_data),
-                checked_at=datetime.now(UTC),
-                inventory_checks=inventory_checks,
-            )
-            if lane_parity is not None and not lane.stamp_inventory_parity(
-                lane_parity, expected_observer_utc=observation_stamps[acct]
-            ):
-                LOG.warning("Lane %s inventory status changed before confirmation", acct)
-                if inventory_checks is not None:
-                    inventory_checks.pop(acct, None)
+            kwargs = dict(pending_status_kwargs[acct])
+            if _lane_has_flat_anchor(lane):
+                kwargs["inventory_parity"] = _observe_lane_inventory_parity(
+                    lane,
+                    _read_live_positions_for_parity(lane, shared_data),
+                    checked_at=datetime.now(UTC),
+                    inventory_checks=inventory_checks,
+                )
+            if deferred_status_writes is not None:
+                deferred_status_writes[acct] = kwargs
+            else:
+                lane.write_status(**kwargs)
+                export_ui_snapshot(lane)
     farm.symbol_lock.reconcile(owners)
     return active_by_acct
 
@@ -5371,6 +5684,8 @@ def refresh_accounts(
     prefer_execution_status: bool = False,
     reconcile_timeout_secs: float | None = None,
     inventory_checks: dict[str, dict[str, Any]] | None = None,
+    publication_generation_id: str | None = None,
+    deferred_status_writes: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Read every required account and return its positions (account -> symbol -> position).
 
@@ -5420,6 +5735,8 @@ def refresh_accounts(
             data_client=data_client,
             reconcile_deadline=reconcile_deadline,
             inventory_checks=inventory_checks,
+            publication_generation_id=publication_generation_id,
+            deferred_status_writes=deferred_status_writes,
         )
         if manifest_inv is not None:
             return manifest_inv
@@ -5569,24 +5886,36 @@ def refresh_accounts(
                 )
             )
             stated_equity = _finite_decimal(account.equity)
-            # The positions of this refresh's own broker snapshot, read before the lane's fills
-            # were ingested: a fill in between reads as a mismatch for this one cycle.
+            parity_positions: Any = positions
+            parity_checked_at = snapshots_read_at
+            if _lane_has_flat_anchor(lane) and not reconcile_handled_fault:
+                post_reconcile_positions = _read_live_positions_for_parity(lane, shared_data)
+                if post_reconcile_positions is not None:
+                    parity_positions = post_reconcile_positions
+                    parity_checked_at = datetime.now(UTC)
             lane_parity = _observe_lane_inventory_parity(
-                lane, positions, checked_at=snapshots_read_at, inventory_checks=inventory_checks
+                lane,
+                parity_positions,
+                checked_at=parity_checked_at,
+                inventory_checks=inventory_checks,
             )
-            lane.write_status(
-                # What the broker states, also when it is zero; the lane's last figure otherwise.
-                equity=None if stated_equity is None else float(stated_equity),
-                session=session,
-                open_positions_count=len(positions),
-                observation=True,
-                reconcile_clean=lane_reconcile_clean,
-                last_reconcile_error=lane_reconcile_err,
-                reconcile_parked_fills_count=lane_parked_count,
-                reconcile_cycle=last_reconcile_outcome(lane),
-                inventory_parity=lane_parity,
-            )
-            export_ui_snapshot(lane)
+            status_kwargs: dict[str, Any] = {
+                "equity": None if stated_equity is None else float(stated_equity),
+                "session": session,
+                "open_positions_count": len(positions),
+                "observation": True,
+                "reconcile_clean": lane_reconcile_clean,
+                "last_reconcile_error": lane_reconcile_err,
+                "reconcile_parked_fills_count": lane_parked_count,
+                "reconcile_cycle": last_reconcile_outcome(lane),
+                "inventory_parity": lane_parity,
+                "publication_generation_id": publication_generation_id,
+            }
+            if deferred_status_writes is not None:
+                deferred_status_writes[lane.account] = status_kwargs
+            else:
+                lane.write_status(**status_kwargs)
+                export_ui_snapshot(lane)
     farm.symbol_lock.reconcile(owners)
     if raw_snapshots is not None:
         raw_snapshots.update(
@@ -6042,9 +6371,50 @@ def _observe_cycle_lock(
         yield
 
 
+def publish_matched_observer_manifests(
+    manifest_dir: Path,
+    *,
+    farm: PaperFarmCoordinator,
+    deferred_status_writes: Mapping[str, Mapping[str, Any]],
+    inventory_checks: Mapping[str, Mapping[str, Any]],
+    publication_generation_id: str,
+    prom_output_path: Path | None = None,
+    otlp_endpoint: str | None = None,
+    genai_expected_content_sha256: str | None = None,
+) -> dict[str, Any]:
+    """Publish lane status files and the performance manifest back-to-back under one generation id.
+
+    Holds a dedicated publication lock so readers never observe a multi-second scan gap between
+    lane statuses and ``paper_farm_live_performance_manifest.json``.
+    """
+    gen_id = str(publication_generation_id or "").strip()
+    if not gen_id:
+        raise ValueError("publication_generation_id must be a non-empty string")
+    live_positions, live_positions_checked_at = _aggregator_inventory_inputs(inventory_checks)
+    with _exclusive_file_lock(Path(manifest_dir) / ".paper_farm_publication.lock"):
+        for acct, lane in farm.lanes.items():
+            kwargs = dict(deferred_status_writes.get(acct) or {})
+            if kwargs:
+                kwargs["publication_generation_id"] = gen_id
+                lane.write_status(**kwargs)
+                export_ui_snapshot(lane)
+        return aggregate_paper_farm_performance(
+            manifest_dir,
+            prom_output_path=prom_output_path,
+            otlp_endpoint=otlp_endpoint,
+            genai_expected_content_sha256=genai_expected_content_sha256,
+            live_positions=live_positions,
+            live_positions_checked_at_utc=live_positions_checked_at,
+            publication_generation_id=gen_id,
+        )
+
+
 def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[str, Any]:
     activated = datetime.now(UTC)
     started = time.monotonic()
+    publication_generation_id = (
+        f"pub-{activated.strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:12]}"
+    )
     verify_paper_environment()
     manifest_dir.mkdir(parents=True, exist_ok=True)
     # Serialize concurrent --observe cycles via a dedicated POSIX flock while holding
@@ -6064,6 +6434,7 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
         # Audit 799: the broker positions each anchored PAPER lane was checked against in this
         # cycle, handed to the aggregator. A lane that is not in it was not read.
         inventory_checks: dict[str, dict[str, Any]] = {}
+        deferred_status_writes: dict[str, dict[str, Any]] = {}
         # Decouple synchronous IBKR :4002 probe (up to 5s on balance_timeout) from scanner.scan()
         # and Alpaca account refresh while preserving fail-closed PermissionError propagation.
         with ThreadPoolExecutor(max_workers=1, thread_name_prefix="ibkr-health") as ibkr_pool:
@@ -6095,6 +6466,8 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
                             prefer_execution_status=True,
                             reconcile_timeout_secs=_ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS,
                             inventory_checks=inventory_checks,
+                            publication_generation_id=publication_generation_id,
+                            deferred_status_writes=deferred_status_writes,
                         ),
                     )
                 scan = scanner.scan(top_k=top_k, output_path=movers_path)
@@ -6157,14 +6530,15 @@ def run_cycle(manifest_dir: Path, *, top_k: int, pins: tuple[str, ...]) -> dict[
             os.environ.get("TIER0_GENAI_EXPECTED_CONTENT_SHA256", "").strip().lower() or None
         )
         prom_path = manifest_dir / "paper_farm_metrics.prom"
-        live_positions, live_positions_checked_at = _aggregator_inventory_inputs(inventory_checks)
-        perf = aggregate_paper_farm_performance(
+        perf = publish_matched_observer_manifests(
             manifest_dir,
+            farm=farm,
+            deferred_status_writes=deferred_status_writes,
+            inventory_checks=inventory_checks,
+            publication_generation_id=publication_generation_id,
             prom_output_path=prom_path,
             otlp_endpoint=otlp_url,
             genai_expected_content_sha256=expected_genai_sha,
-            live_positions=live_positions,
-            live_positions_checked_at_utc=live_positions_checked_at,
         )
         tv_meta = perf.get("tv_half_auto") or {}
         venue_handles = coord.get("venue_order_handles") or {}
@@ -7059,6 +7433,535 @@ def _run_resolve_parked_fills_cli(args: argparse.Namespace) -> dict[str, Any]:
     )
 
 
+BACKFILL_ANCHOR_RECEIPT_SCHEMA = "tier0.paper-fill-backfill-receipt.v1"
+
+
+def backfill_lane_fills_since_anchor(
+    lane: AlpacaPaperLane,
+    data: Any,
+    *,
+    manifest_dir: Path,
+    audit_ref: str,
+    anchor_utc: datetime | str | None = None,
+    dry_run: bool = True,
+    receipt_path: Path | None = None,
+    max_pages: int = _DEFAULT_BACKFILL_MAX_PAGES,
+    max_lookups: int = _DEFAULT_ADJUDICATE_MAX_LOOKUPS,
+    deadline_mono: float | None = None,
+    now_utc: datetime | None = None,
+    lock_attempts: int = 30,
+    lock_retry_base_sec: float = 0.1,
+) -> dict[str, Any]:
+    """Re-read a lane's broker fill activity since ``anchor_utc`` through the fixed classifier.
+
+    Defaults to ``dry_run=True``, writes a JSON receipt listing per row ``lane``,
+    ``execution_id``, ``client_id_prefix``, and ``write_time_utc``, keeps the original
+    ``unclaimed_fill`` warning lines, parks unrecognized fills when ``dry_run=False``, and
+    reports per-lane reconciliation by execution id (every broker execution is in ``ledger``,
+    ``parked``, or ``named_residual``) and net share agreement apart from named residuals.
+    Never moves ``paper_activity_cursor``.
+    """
+    audit_s = _validate_paper_adjudication_lane(lane, audit_ref)
+    resolved_anchor = resolve_flat_anchor_utc(
+        lane.account,
+        {lane.account: anchor_utc} if anchor_utc is not None else PAPER_LANE_FLAT_ANCHORS_UTC,
+    )
+    if resolved_anchor is None:
+        raise ValueError(f"Lane {lane.account} has no flat anchor; pass anchor_utc explicitly")
+    eff_deadline = (
+        deadline_mono
+        if deadline_mono is not None
+        else time.monotonic() + _DEFAULT_ADJUDICATE_DEADLINE_SECS
+    )
+    ref_now = (
+        _parse_aware_utc(now_utc, name="now_utc") if now_utc is not None else datetime.now(UTC)
+    )
+    broker = lane.trading_client
+    with _observe_cycle_lock(
+        Path(manifest_dir) / ".paper_farm_observe_cycle.lock",
+        attempts=lock_attempts,
+        retry_base_sec=lock_retry_base_sec,
+    ):
+        _verify_paper_lane_broker_identity(lane)
+        with open_bounded_duckdb(lane.duckdb_path, read_only=dry_run) as conn:
+            decisions, override_by_cid = _load_adjudication_decisions(conn)
+            group_owners = _load_decision_group_owners(conn, decisions)
+            identity = _load_decision_identity(conn)
+            test_groups = _load_test_order_groups(conn, lane.account)
+            recorded_exec, legacy_orders = _load_recorded_tca_keys(conn, lane.account)
+            open_adopted_qty: dict[str, Decimal] = {}
+            ed_cols = {str(c).lower() for c in conn.table("paper_entry_decisions").columns}
+            if {"symbol", "side", "closed_at", "entry_qty"} <= ed_cols:
+                for a_sym, a_side, a_qty in conn.execute(
+                    "SELECT symbol, side, entry_qty FROM paper_entry_decisions "
+                    "WHERE closed_at IS NULL AND starts_with(client_order_id, 'adopted-') "
+                    "AND entry_qty IS NOT NULL"
+                ).fetchall():
+                    sym_u = str(a_sym or "").strip().upper()
+                    qty_d = _finite_decimal(a_qty)
+                    if sym_u and qty_d is not None and qty_d > Decimal("0"):
+                        signed = qty_d if str(a_side or "").upper() == "LONG" else -qty_d
+                        open_adopted_qty[sym_u] = open_adopted_qty.get(sym_u, Decimal("0")) + signed
+
+        budget = [max(0, int(max_lookups))]
+        params: dict[str, str] = {
+            "after": resolved_anchor.isoformat(),
+            "direction": "asc",
+            "page_size": str(_FILL_ACTIVITY_PAGE_SIZE),
+        }
+        activities: list[dict[str, Any]] = []
+        pages = 0
+        truncated = False
+        seen_ids: set[str] = set()
+        while True:
+            if pages >= max(0, int(max_pages)) or _budget_or_deadline_spent(budget, eff_deadline):
+                truncated = True
+                break
+            budget[0] -= 1
+            page = broker.get("/account/activities/FILL", params)
+            pages += 1
+            if not page:
+                break
+            for item in page:
+                eid = str(item.get("id") or "").strip()
+                if eid and eid not in seen_ids:
+                    seen_ids.add(eid)
+                    activities.append(item)
+            if len(page) < _FILL_ACTIVITY_PAGE_SIZE:
+                break
+            params["page_token"] = str(page[-1]["id"])
+
+        order_cache: dict[str, Any] = {}
+        parent_cache: dict[str, Any] = {}
+        receipt_rows: list[dict[str, Any]] = []
+        simulated_ledger_rows: list[dict[str, Any]] = []
+        in_ledger_ids: list[str] = []
+        parked_ids: list[str] = []
+        named_residual_ids: list[str] = []
+        excluded_exec_ids = {
+            ex.execution_id.strip()
+            for ex in PAPER_ANCHORED_FILL_EXCLUSIONS
+            if ex.account.strip().upper() == lane.account
+        }
+
+        def _park_row(
+            p_fill: Mapping[str, Any],
+            p_order: Any | None,
+            p_reason: str,
+            p_details: Mapping[str, Any],
+            *,
+            resolution_reason: str | None = None,
+        ) -> str | None:
+            if dry_run:
+                return None
+            with open_bounded_duckdb(lane.duckdb_path) as conn:
+                ensure_parked_fills_table(conn)
+                conn.begin()
+                try:
+                    _park_reconcile_fill(
+                        conn,
+                        lane_account=lane.account,
+                        fill=p_fill,
+                        order=p_order,
+                        reason=p_reason,
+                        details=p_details,
+                        resolution_reason=resolution_reason,
+                    )
+                    conn.commit()
+                except Exception:
+                    conn.rollback()
+                    raise
+            return datetime.now(UTC).isoformat()
+
+        for fill in activities:
+            eid = str(fill.get("id") or "").strip()
+            oid = str(fill.get("order_id") or "").strip()
+            sym = str(fill.get("symbol") or "").strip().upper()
+            if oid in order_cache:
+                order = order_cache[oid]
+            else:
+                try:
+                    order = broker.get_order_by_id(oid)
+                except (APIError, ObserverRequestException) as exc:
+                    if not _is_http_404_error(exc):
+                        raise
+                    order = None
+                order_cache[oid] = order
+            cid_raw = str(getattr(order, "client_order_id", "") or "").strip() if order else ""
+            cid_prefix = _client_id_prefix(cid_raw)
+
+            if eid in recorded_exec or oid in legacy_orders:
+                bucket = "named_residual" if eid in excluded_exec_ids else "ledger"
+                if bucket == "named_residual":
+                    named_residual_ids.append(eid)
+                else:
+                    in_ledger_ids.append(eid)
+                receipt_rows.append(
+                    {
+                        "lane": lane.account,
+                        "execution_id": eid,
+                        "order_id": oid,
+                        "symbol": sym,
+                        "client_id_prefix": cid_prefix,
+                        "disposition": "already_in_ledger",
+                        "reconciliation_bucket": bucket,
+                        "write_time_utc": None,
+                    }
+                )
+                continue
+
+            if order is None:
+                wt = _park_row(
+                    fill,
+                    None,
+                    "unattributable_order_404",
+                    {"missing_order_id": oid, "audit_ref": audit_s},
+                    resolution_reason="unattributable_order_404",
+                )
+                parked_ids.append(eid)
+                receipt_rows.append(
+                    {
+                        "lane": lane.account,
+                        "execution_id": eid,
+                        "order_id": oid,
+                        "symbol": sym,
+                        "client_id_prefix": cid_prefix,
+                        "disposition": "unattributable_404",
+                        "reconciliation_bucket": "parked",
+                        "write_time_utc": wt,
+                    }
+                )
+                continue
+
+            context: Any = decisions.get(order.client_order_id)
+            fill_time = _normalize_utc_dt(fill.get("transaction_time"))
+            if (
+                context is None
+                and _replaced_chain_unproven_net(order) is None
+                and _unowned_verdict(identity, test_groups, order, fill_time=fill_time) == "test"
+            ):
+                wt = _park_row(
+                    fill,
+                    order,
+                    _TEST_ORDER_FILL_REASON,
+                    {"client_order_id": cid_raw or None, "audit_ref": audit_s},
+                    resolution_reason=_TEST_ORDER_FILL_REASON,
+                )
+                parked_ids.append(eid)
+                receipt_rows.append(
+                    {
+                        "lane": lane.account,
+                        "execution_id": eid,
+                        "order_id": oid,
+                        "symbol": sym,
+                        "client_id_prefix": cid_prefix,
+                        "disposition": "test_order_fill",
+                        "reconciliation_bucket": "parked",
+                        "write_time_utc": wt,
+                    }
+                )
+                continue
+
+            if context is None:
+                try:
+                    ctx_out = exit_context(
+                        lane,
+                        order,
+                        decisions,
+                        data,
+                        parent_cache=parent_cache,
+                        max_lookups=None,
+                        max_candidate_lookups=_DEFAULT_EXIT_CONTEXT_MAX_LOOKUPS_PER_ORDER,
+                        max_replaces_hops=_DEFERRED_OWNER_CHAIN_LIMIT,
+                        order_ref_ts=fill_time,
+                        deadline_mono=eff_deadline,
+                        lookup_budget=budget,
+                        group_owners=group_owners,
+                        return_deferred_sentinel=True,
+                        return_parent_404_sentinel=True,
+                    )
+                except _OwnedExitAwaitsCausalQuote as quote_exc:
+                    ctx_out = _missing_causal_quote_context(
+                        quote_exc,
+                        now_utc=ref_now,
+                        grace_secs=_OWNED_EXIT_CAUSAL_QUOTE_GRACE_SECS,
+                    )
+                if isinstance(
+                    ctx_out,
+                    (
+                        _ExitContextDeferred,
+                        _ExitContextCapped,
+                        _ExitContextReplacesChainLimited,
+                        _ExitContextReplacedChainUnproven,
+                    ),
+                ):
+                    wt = _park_row(
+                        fill,
+                        order,
+                        "backfill_unproven_or_capped",
+                        {
+                            "lane": lane.account,
+                            "execution_id": eid,
+                            "client_order_id": cid_raw or None,
+                            "client_id_prefix": cid_prefix,
+                            "tx_time": fill.get("transaction_time"),
+                            "audit_ref": audit_s,
+                        },
+                    )
+                    parked_ids.append(eid)
+                    receipt_rows.append(
+                        {
+                            "lane": lane.account,
+                            "execution_id": eid,
+                            "order_id": oid,
+                            "symbol": sym,
+                            "client_id_prefix": cid_prefix,
+                            "disposition": "parked_open_fault",
+                            "reconciliation_bucket": "parked",
+                            "write_time_utc": wt,
+                        }
+                    )
+                    continue
+                if isinstance(
+                    ctx_out, (_ExitContextReplacesAncestorNotFound, _ExitContextParentOrderNotFound)
+                ):
+                    gone_reason, gone_details = _reconcile_unattributable_404(ctx_out)
+                    wt = _park_row(
+                        fill,
+                        order,
+                        gone_reason,
+                        {**gone_details, "client_order_id": cid_raw or None, "audit_ref": audit_s},
+                        resolution_reason=gone_reason,
+                    )
+                    parked_ids.append(eid)
+                    receipt_rows.append(
+                        {
+                            "lane": lane.account,
+                            "execution_id": eid,
+                            "order_id": oid,
+                            "symbol": sym,
+                            "client_id_prefix": cid_prefix,
+                            "disposition": "unattributable_404",
+                            "reconciliation_bucket": "parked",
+                            "write_time_utc": wt,
+                        }
+                    )
+                    continue
+                if ctx_out is None:
+                    if _is_legacy_unattributed_exit_cid(cid_raw):
+                        wt = None
+                        if not dry_run:
+                            _record_legacy_unattributed_exit_fill(lane, fill, order)
+                            wt = datetime.now(UTC).isoformat()
+                        else:
+                            raw_s = str(fill.get("side") or "").lower().removesuffix("_short")
+                            simulated_ledger_rows.append(
+                                {
+                                    "ts_utc": fill["transaction_time"],
+                                    "account": lane.account,
+                                    "broker_order_id": oid,
+                                    "execution_id": eid,
+                                    "symbol": sym,
+                                    "side": "BUY" if raw_s == "buy" else "SELL",
+                                    "filled_qty": Decimal(str(fill["qty"])),
+                                    "fill_price": Decimal(str(fill["price"])),
+                                    "commission_usd": Decimal("0"),
+                                    "borrow_fee_usd": Decimal("0"),
+                                    "attribution_status": UNATTRIBUTED_LEGACY_EXIT_STATUS,
+                                    "owner_client_order_id": None,
+                                }
+                            )
+                        in_ledger_ids.append(eid)
+                        receipt_rows.append(
+                            {
+                                "lane": lane.account,
+                                "execution_id": eid,
+                                "order_id": oid,
+                                "symbol": sym,
+                                "client_id_prefix": cid_prefix,
+                                "disposition": (
+                                    "unattributed_legacy_dry_run"
+                                    if dry_run
+                                    else "unattributed_legacy_written"
+                                ),
+                                "reconciliation_bucket": "ledger",
+                                "write_time_utc": wt,
+                            }
+                        )
+                        continue
+                    LOG.warning("Lane %s unclaimed_fill outside strategy ledger", lane.account)
+                    wt = _park_row(
+                        fill,
+                        order,
+                        UNRECOGNIZED_FILL_PARK_REASON,
+                        {
+                            "lane": lane.account,
+                            "execution_id": eid,
+                            "client_order_id": cid_raw or None,
+                            "client_id_prefix": cid_prefix,
+                            "tx_time": fill.get("transaction_time"),
+                            "audit_ref": audit_s,
+                        },
+                    )
+                    parked_ids.append(eid)
+                    receipt_rows.append(
+                        {
+                            "lane": lane.account,
+                            "execution_id": eid,
+                            "order_id": oid,
+                            "symbol": sym,
+                            "client_id_prefix": cid_prefix,
+                            "disposition": "parked_unrecognized",
+                            "reconciliation_bucket": "parked",
+                            "write_time_utc": wt,
+                        }
+                    )
+                    continue
+                context = ctx_out
+
+            kwargs = _owned_broker_fill_record_kwargs(fill, order, context, override_by_cid)
+            is_adopted = kwargs.get("attribution_status") == ADOPTED_EXTERNAL_RESIDUAL_STATUS
+            wt = None
+            if not dry_run:
+                lane.record_broker_fill(**kwargs)
+                wt = datetime.now(UTC).isoformat()
+            else:
+                simulated_ledger_rows.append(
+                    {
+                        "ts_utc": kwargs["ts_utc"],
+                        "account": lane.account,
+                        "broker_order_id": kwargs["broker_order_id"],
+                        "execution_id": kwargs["execution_id"],
+                        "symbol": kwargs["symbol"],
+                        "side": "BUY" if kwargs["side"] == "LONG" else "SELL",
+                        "filled_qty": kwargs["filled_qty"],
+                        "fill_price": kwargs["fill_price"],
+                        "commission_usd": Decimal("0"),
+                        "borrow_fee_usd": Decimal("0"),
+                        "attribution_status": kwargs.get("attribution_status"),
+                        "owner_client_order_id": kwargs.get("owner_client_order_id"),
+                    }
+                )
+            if is_adopted:
+                named_residual_ids.append(eid)
+                disp = "adopted_external_residual"
+                bucket = "named_residual"
+            else:
+                in_ledger_ids.append(eid)
+                disp = "attributed_dry_run" if dry_run else "attributed_written"
+                bucket = "ledger"
+            receipt_rows.append(
+                {
+                    "lane": lane.account,
+                    "execution_id": eid,
+                    "order_id": oid,
+                    "symbol": sym,
+                    "client_id_prefix": cid_prefix,
+                    "disposition": disp,
+                    "reconciliation_bucket": bucket,
+                    "write_time_utc": wt,
+                }
+            )
+
+        ledger_snap = _read_lane_anchor_ledger(lane.duckdb_path)
+        all_rows = list(ledger_snap["anchor_ledger_rows"]) + (
+            simulated_ledger_rows if dry_run else []
+        )
+        lane_test_exec, lane_test_orders = ledger_snap["test_fill_keys"].get(
+            lane.account, (set(), set())
+        )
+        anchored = compute_anchored_lane_accounting(
+            all_rows,
+            account=lane.account,
+            flat_anchor_utc=resolved_anchor,
+            test_execution_ids=lane_test_exec,
+            test_order_ids=lane_test_orders,
+        )
+        raw_positions = broker.get_all_positions()
+        broker_net = normalize_live_positions(list(raw_positions or ())) or {}
+        broker_excl_residuals = dict(broker_net)
+        for r_sym, r_qty in open_adopted_qty.items():
+            adj = broker_excl_residuals.get(r_sym, Decimal("0")) - r_qty
+            if adj == Decimal("0"):
+                broker_excl_residuals.pop(r_sym, None)
+            else:
+                broker_excl_residuals[r_sym] = adj
+        parity = compute_inventory_parity(
+            anchored["_ledger_net_qty"],
+            broker_excl_residuals,
+            checked_at_utc=ref_now,
+        )
+        all_broker_ids = sorted(seen_ids)
+        accounted_set = set(in_ledger_ids) | set(parked_ids) | set(named_residual_ids)
+        unaccounted = sorted(set(all_broker_ids) - accounted_set)
+        receipt: dict[str, Any] = {
+            "schema_version": BACKFILL_ANCHOR_RECEIPT_SCHEMA,
+            "lane": lane.account,
+            "audit_ref": audit_s,
+            "anchor_utc": resolved_anchor.isoformat(),
+            "dry_run": bool(dry_run),
+            "generated_at_utc": datetime.now(UTC).isoformat(),
+            "pages": pages,
+            "truncated": truncated,
+            "rows": receipt_rows,
+            "reconciliation": {
+                "total_broker_executions": len(all_broker_ids),
+                "in_ledger_execution_ids": sorted(set(in_ledger_ids)),
+                "parked_execution_ids": sorted(set(parked_ids)),
+                "named_residual_execution_ids": sorted(set(named_residual_ids)),
+                "unaccounted_execution_ids": unaccounted,
+                "all_executions_accounted": len(unaccounted) == 0,
+                "net_share_agreement_apart_from_residuals": {
+                    "agrees": bool(parity["inventory_parity_ok"] is True),
+                    "reason": parity["inventory_parity_reason"],
+                    "broker_net_qty_by_symbol": {
+                        k: float(v) for k, v in sorted(broker_net.items())
+                    },
+                    "ledger_net_qty_by_symbol": dict(anchored["anchored_ledger_net_qty_by_symbol"]),
+                    "named_residual_qty_by_symbol": {
+                        k: float(v) for k, v in sorted(open_adopted_qty.items())
+                    },
+                    "mismatches": list(parity["inventory_mismatch_symbols"]),
+                },
+            },
+        }
+        target_receipt = (
+            Path(receipt_path)
+            if receipt_path is not None
+            else Path(manifest_dir) / f"{lane.account.lower()}_backfill_receipt.json"
+        )
+        _atomic_write_json(target_receipt, receipt)
+        return receipt
+
+
+def _run_backfill_since_anchor_cli(args: argparse.Namespace) -> dict[str, Any]:
+    """Run ``--backfill-since-anchor LANE`` (defaults to dry-run unless ``--apply`` is set)."""
+    lane_acct = str(args.backfill_since_anchor or "").strip().upper()
+    if lane_acct not in ALPACA_LANE_PROFILES:
+        allowed = ", ".join(sorted(ALPACA_LANE_PROFILES))
+        raise PermissionError(
+            f"Refused non-paper or unknown lane {args.backfill_since_anchor!r}; "
+            f"allowed paper lanes: {allowed}"
+        )
+    if not str(args.audit_ref or "").strip():
+        raise ValueError("--backfill-since-anchor requires a non-empty --audit-ref")
+    dry_run = bool(args.dry_run) or not bool(args.apply)
+    verify_paper_environment()
+    farm = PaperFarmCoordinator(args.manifest_dir)
+    lane = farm.lanes[lane_acct]
+    data = ExtremeMoverScanner.from_env(lane.account).data_client
+    return backfill_lane_fills_since_anchor(
+        lane,
+        data,
+        manifest_dir=args.manifest_dir,
+        audit_ref=str(args.audit_ref),
+        anchor_utc=args.anchor_utc,
+        dry_run=dry_run,
+        receipt_path=args.receipt_path,
+        max_lookups=args.max_lookups,
+    )
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--manifest-dir", type=Path, default=default_manifest_dir())
@@ -7135,6 +8038,20 @@ def main() -> None:
             "--dry-run writes nothing; --deadline-secs is bounded to (0, 120]; places nothing"
         ),
     )
+    mode.add_argument(
+        "--backfill-since-anchor",
+        metavar="LANE",
+        help=(
+            "Item 1027: re-read a paper LANE's broker FILL activity since --anchor-utc through "
+            "the fixed classifier, writing a receipt and execution-id reconciliation; defaults to "
+            "dry-run unless --apply is passed; never moves paper_activity_cursor; places nothing"
+        ),
+    )
+    p.add_argument("--anchor-utc", default=None)
+    p.add_argument(
+        "--apply", action="store_true", help="With --backfill-since-anchor, apply writes"
+    )
+    p.add_argument("--receipt-path", type=Path, default=None)
     p.add_argument("--audit-ref", default=None)
     p.add_argument("--activity-id", action="append", default=None)
     p.add_argument("--max-rows", type=int, default=_DEFAULT_ADJUDICATE_MAX_ROWS)
@@ -7156,6 +8073,9 @@ def main() -> None:
     args = p.parse_args()
     if args.resolve_parked_fills is not None:
         print(json.dumps(_run_resolve_parked_fills_cli(args), sort_keys=True, default=str))
+        return
+    if args.backfill_since_anchor is not None:
+        print(json.dumps(_run_backfill_since_anchor_cli(args), sort_keys=True, default=str))
         return
     if (
         args.supervise_live
