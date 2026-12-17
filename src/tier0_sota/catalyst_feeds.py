@@ -11,13 +11,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
+import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Literal
+from zoneinfo import ZoneInfo
 
 import polars as pl
 
@@ -107,7 +110,12 @@ _EXPANDED_SEC_FORMS: frozenset[str] = frozenset(
         "25",
         "25-NSE",
         "S-3",
+        "S-3/A",
         "S-3ASR",
+        "S-3MEF",
+        "F-3",
+        "F-3/A",
+        "F-3ASR",
         "424B5",
         "S-1",
         "S-1/A",
@@ -123,6 +131,7 @@ _MATERIAL_8K_ITEMS: frozenset[str] = frozenset(
     {
         "1.01",
         "1.02",
+        "1.03",
         "2.01",
         "2.02",
         "2.03",
@@ -130,6 +139,7 @@ _MATERIAL_8K_ITEMS: frozenset[str] = frozenset(
         "2.05",
         "2.06",
         "3.01",
+        "3.02",
         "4.01",
         "4.02",
         "5.01",
@@ -138,6 +148,36 @@ _MATERIAL_8K_ITEMS: frozenset[str] = frozenset(
         "8.01",
     }
 )
+
+_SEC_EASTERN_TZ = ZoneInfo("America/New_York")
+_SEC_8K_ITEM_CODE_RE = re.compile(r"\b([1-9]\.\d{2})\b")
+_SEC_14DIGIT_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$")
+_ISO_TZ_SUFFIX_RE = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$", re.IGNORECASE)
+_DILUTIVE_OFFERING_TEXT_RE = re.compile(
+    r"\b(at[- ]the[- ]market|atm\s+offering|atm\s+program|sales\s+agreement|"
+    r"equity\s+distribution|underwriting\s+agreement|securities\s+purchase\s+agreement|"
+    r"placement\s+agency|registered\s+direct|warrant\s+inducement|convertible\s+note|"
+    r"convertible\s+debenture|private\s+placement|pipe\s+financing|secondary\s+offering|"
+    r"shelf\s+takedown|equity\s+line|eloc|common\s+stock\s+purchase\s+agreement|"
+    r"unregistered\s+sales|dilution|dilutive)\b",
+    re.IGNORECASE,
+)
+_TOXIC_OFFERING_FORMS: frozenset[str] = frozenset({"424B5", "424B4"})
+_SHELF_DILUTION_FORMS: frozenset[str] = frozenset(
+    {"S-3", "S-3/A", "S-3ASR", "S-3MEF", "F-3", "F-3/A", "F-3ASR", "EFFECT"}
+)
+_DELISTING_SEC_FORMS: frozenset[str] = frozenset({"25", "25-NSE"})
+_DILUTIVE_8K_ITEMS: frozenset[str] = frozenset({"3.02"})
+_ADVERSE_8K_ITEMS: frozenset[str] = frozenset({"1.03", "3.01", "4.02"})
+_IGNITION_CATALYST_8K_ITEMS: frozenset[str] = frozenset({"2.02", "8.01", "1.01"})
+_EDGAR_GUARD_FORMS: frozenset[str] = (
+    _TOXIC_OFFERING_FORMS
+    | _SHELF_DILUTION_FORMS
+    | _DELISTING_SEC_FORMS
+    | frozenset({"8-K", "8-K/A", "RW"})
+)
+
+logger = logging.getLogger(__name__)
 
 _MACRO_COMPONENT_WEIGHTS: dict[str, float] = {
     "concentration": 0.25,
@@ -153,6 +193,9 @@ _MACRO_COMPONENT_WEIGHTS: dict[str, float] = {
 # ---------------------------------------------------------------------------
 
 
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+
+
 def _ns_to_utc_dt(ts_ns: int) -> datetime:
     sec, rem_ns = divmod(int(ts_ns), 1_000_000_000)
     return datetime.fromtimestamp(sec, tz=UTC).replace(microsecond=rem_ns // 1_000)
@@ -160,7 +203,8 @@ def _ns_to_utc_dt(ts_ns: int) -> datetime:
 
 def _dt_to_ns(dt: datetime) -> int:
     utc_dt = dt.astimezone(UTC) if dt.tzinfo is not None else dt.replace(tzinfo=UTC)
-    return int(utc_dt.timestamp() * 1_000_000_000)
+    delta = utc_dt - _EPOCH_UTC
+    return ((delta.days * 86_400 + delta.seconds) * 1_000_000 + delta.microseconds) * 1_000
 
 
 def _parse_utc_dt_strict(raw: Any) -> datetime | None:
@@ -911,7 +955,7 @@ def load_sec_catalyst_schedule(
             direction = CatalystDirection.SHORT
             score = Decimal("88.00")
             binary = True
-        elif form in {"S-3", "S-3ASR", "424B5"}:
+        elif form in {"S-3", "S-3/A", "S-3ASR", "S-3MEF", "F-3", "F-3/A", "F-3ASR", "424B5"}:
             direction = CatalystDirection.SHORT
             score = Decimal("80.00")
             binary = False
@@ -924,7 +968,10 @@ def load_sec_catalyst_schedule(
             score = Decimal("62.00")
             binary = False
         elif form.startswith("8-K"):
-            if "2.02" in items or "1.01" in items:
+            if any(it in _DILUTIVE_8K_ITEMS or it in _ADVERSE_8K_ITEMS for it in items):
+                direction = CatalystDirection.SHORT
+                score = Decimal("82.00")
+            elif "2.02" in items or "1.01" in items:
                 direction = CatalystDirection.LONG
                 score = Decimal("78.00")
             else:
@@ -981,6 +1028,767 @@ def load_sec_catalyst_schedule(
         events_by_id.values(),
         key=lambda ev: (ev.scheduled_date_utc, ev.known_at_ns, ev.event_id),
     )
+
+
+def _parse_tz_aware_utc_strict(raw: Any) -> datetime | None:
+    """Parse an explicitly timezone-aware timestamp or 14-digit SEC ET header to UTC.
+
+    Rejects naive datetimes and offset-less ISO strings fail-closed to prevent
+    silent ET-vs-UTC lookahead leaks.
+    """
+    if raw is None or isinstance(raw, bool):
+        return None
+    if isinstance(raw, datetime):
+        if raw.tzinfo is None or raw.utcoffset() is None:
+            return None
+        return raw.astimezone(UTC)
+    if isinstance(raw, int):
+        if raw <= 0:
+            return None
+        return _ns_to_utc_dt(raw)
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    sec_match = _SEC_14DIGIT_TS_RE.fullmatch(text)
+    if sec_match is not None:
+        try:
+            et_dt = datetime(
+                int(sec_match.group(1)),
+                int(sec_match.group(2)),
+                int(sec_match.group(3)),
+                int(sec_match.group(4)),
+                int(sec_match.group(5)),
+                int(sec_match.group(6)),
+                tzinfo=_SEC_EASTERN_TZ,
+            )
+        except ValueError:
+            return None
+        return et_dt.astimezone(UTC)
+    if _ISO_TZ_SUFFIX_RE.search(text) is None:
+        return None
+    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    try:
+        dt = datetime.fromisoformat(normalized)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    return dt.astimezone(UTC)
+
+
+def _normalize_8k_items(raw_items: Any) -> tuple[str, ...]:
+    """Extract canonical sorted SEC 8-K item codes (e.g. '2.02', '3.02', '8.01')."""
+    if raw_items is None or isinstance(raw_items, bool):
+        return ()
+    tokens: list[str] = []
+    if isinstance(raw_items, str):
+        tokens.extend(_SEC_8K_ITEM_CODE_RE.findall(raw_items))
+    elif isinstance(raw_items, Sequence | set | frozenset):
+        for entry in raw_items:
+            if entry is None or isinstance(entry, bool):
+                continue
+            tokens.extend(_SEC_8K_ITEM_CODE_RE.findall(str(entry)))
+    return tuple(sorted(set(tokens)))
+
+
+def _is_live_edgartools_filing(obj: Any) -> bool:
+    """Return True if obj is a live edgartools Filing/EntityFiling class instance."""
+    mod = type(obj).__module__
+    return isinstance(mod, str) and mod.startswith("edgar.")
+
+
+def _read_object_explicit_timestamp(
+    target: Any,
+    *,
+    allow_network: bool,
+    min_date_for_network: date | None = None,
+) -> tuple[bool, datetime | None, int | None, str]:
+    """Read an explicit timestamp from a Filing/EntityFiling/EightK object without network leaks."""
+    is_live_edgar = _is_live_edgartools_filing(target)
+    obj_dict = vars(target) if hasattr(target, "__dict__") else {}
+    can_read_accepted_at = (not is_live_edgar) or ("accepted_at" in obj_dict)
+    if allow_network and is_live_edgar and not can_read_accepted_at:
+        # P2: skip SEC index-headers HTTP fetch for clearly stale filings outside lookback window.
+        raw_d = _parse_date_strict(
+            getattr(target, "filing_date", None) or getattr(target, "filed", None)
+        )
+        can_read_accepted_at = (
+            min_date_for_network is None or raw_d is None or raw_d >= min_date_for_network
+        )
+
+    ts_readers: list[tuple[str, bool, Callable[[Any], Any]]] = [
+        ("filing_ts_utc", hasattr(target, "filing_ts_utc"), lambda o: o.filing_ts_utc),
+        ("accepted", hasattr(target, "accepted"), lambda o: o.accepted),
+        (
+            "accepted_at",
+            can_read_accepted_at and hasattr(target, "accepted_at"),
+            lambda o: o.accepted_at,
+        ),
+        (
+            "reported_acceptance_datetime",
+            hasattr(target, "reported_acceptance_datetime"),
+            lambda o: o.reported_acceptance_datetime,
+        ),
+        (
+            "acceptance_datetime",
+            (not hasattr(target, "reported_acceptance_datetime"))
+            and hasattr(target, "acceptance_datetime"),
+            lambda o: o.acceptance_datetime,
+        ),
+    ]
+    for attr_name, can_read, reader in ts_readers:
+        if not can_read:
+            continue
+        try:
+            val = reader(target)
+        except Exception as exc:  # fail closed on edgartools ParsingError / header errors
+            logger.debug("Unreadable SEC filing timestamp attr %s: %s", attr_name, exc)
+            val = None
+        if val is None or (isinstance(val, str) and not val.strip()):
+            continue
+        ts_dt = _parse_tz_aware_utc_strict(val)
+        if ts_dt is not None:
+            return True, ts_dt, _dt_to_ns(ts_dt), "exact_utc"
+        return True, None, None, "unverified"
+
+    if hasattr(target, "known_at_ns"):
+        raw_ns = getattr(target, "known_at_ns", None)
+        if raw_ns is not None:
+            if isinstance(raw_ns, int) and not isinstance(raw_ns, bool) and raw_ns > 0:
+                return True, _ns_to_utc_dt(raw_ns), raw_ns, "exact_utc"
+            return True, None, None, "unverified"
+
+    return False, None, None, "unverified"
+
+
+def _extract_filing_fields(
+    raw: Any,
+    *,
+    allow_network: bool,
+    min_date_for_network: date | None = None,
+) -> dict[str, Any] | None:
+    """Normalize a CatalystEventV1, Mapping, or edgartools Filing/EightK into a PIT record."""
+    if raw is None:
+        return None
+
+    if isinstance(raw, CatalystEventV1):
+        meta = raw.metadata if isinstance(raw.metadata, Mapping) else {}
+        form = str(meta.get("form") or "").strip().upper()
+        if not form:
+            return None
+        known_ns = raw.known_at_ns
+        if isinstance(known_ns, bool) or not isinstance(known_ns, int) or known_ns <= 0:
+            return None
+        return {
+            "symbol": str(raw.symbol or "").strip().upper(),
+            "form": form,
+            "items": _normalize_8k_items(meta.get("items")),
+            "filing_ns": known_ns,
+            "filing_dt": _ns_to_utc_dt(known_ns),
+            "timestamp_precision": "exact_utc",
+            "accession": str(meta.get("accession_number") or raw.event_id).strip(),
+            "text": str(raw.title or "").strip(),
+        }
+
+    if isinstance(raw, Mapping):
+        form = str(raw.get("form") or "").strip().upper()
+        if not form:
+            return None
+        sym = str(raw.get("symbol") or raw.get("ticker") or "").strip().upper()
+        items = _normalize_8k_items(raw.get("items"))
+        accession = str(
+            raw.get("accession_number") or raw.get("accession_no") or raw.get("event_id") or ""
+        ).strip()
+        text = " ".join(
+            str(raw.get(k) or "").strip()
+            for k in ("headline", "title", "summary", "description", "text")
+            if raw.get(k)
+        ).strip()
+
+        ts_dt: datetime | None = None
+        ts_ns: int | None = None
+        precision = "unverified"
+        for key in (
+            "filing_ts_utc",
+            "accepted_at",
+            "accepted",
+            "reported_acceptance_datetime",
+            "acceptance_datetime",
+        ):
+            if key in raw and raw[key] is not None and str(raw[key]).strip() != "":
+                ts_dt = _parse_tz_aware_utc_strict(raw[key])
+                if ts_dt is not None:
+                    ts_ns = _dt_to_ns(ts_dt)
+                    precision = "exact_utc"
+                else:
+                    # Explicit timestamp field was present but naive/malformed: fail closed!
+                    return {
+                        "symbol": sym,
+                        "form": form,
+                        "items": items,
+                        "filing_ns": None,
+                        "filing_dt": None,
+                        "timestamp_precision": "unverified",
+                        "accession": accession,
+                        "text": text,
+                    }
+                break
+        if ts_ns is None and "known_at_ns" in raw and raw["known_at_ns"] is not None:
+            raw_ns = raw["known_at_ns"]
+            if isinstance(raw_ns, int) and not isinstance(raw_ns, bool) and raw_ns > 0:
+                ts_ns = raw_ns
+                ts_dt = _ns_to_utc_dt(raw_ns)
+                precision = "exact_utc"
+            else:
+                return {
+                    "symbol": sym,
+                    "form": form,
+                    "items": items,
+                    "filing_ns": None,
+                    "filing_dt": None,
+                    "timestamp_precision": "unverified",
+                    "accession": accession,
+                    "text": text,
+                }
+        if ts_ns is None:
+            raw_date = raw.get("filing_date") or raw.get("filed")
+            parsed_d = _parse_date_strict(raw_date)
+            if parsed_d is not None:
+                # Conservative end-of-day UTC eliminates same-day intraday lookahead.
+                ts_dt = datetime(
+                    parsed_d.year, parsed_d.month, parsed_d.day, 23, 59, 59, tzinfo=UTC
+                )
+                ts_ns = _dt_to_ns(ts_dt)
+                precision = "date_only_conservative_eod"
+
+        return {
+            "symbol": sym,
+            "form": form,
+            "items": items,
+            "filing_ns": ts_ns,
+            "filing_dt": ts_dt,
+            "timestamp_precision": precision,
+            "accession": accession,
+            "text": text,
+        }
+
+    # Duck-typed / native edgartools==6.4.0 Filing, EntityFiling, or EightK (CurrentReport) object
+    backing = getattr(raw, "_filing", None)
+    form = (
+        str(
+            getattr(raw, "form", "")
+            or (getattr(backing, "form", "") if backing is not None else "")
+            or ""
+        )
+        .strip()
+        .upper()
+    )
+    if not form:
+        return None
+    sym = (
+        str(
+            getattr(raw, "symbol", None)
+            or getattr(raw, "ticker", None)
+            or (getattr(backing, "symbol", None) if backing is not None else None)
+            or (getattr(backing, "ticker", None) if backing is not None else None)
+            or ""
+        )
+        .strip()
+        .upper()
+    )
+    is_live_edgar_obj = _is_live_edgartools_filing(raw)
+    items: tuple[str, ...] = ()
+    if backing is not None and is_live_edgar_obj and not allow_network:
+        # Prefer in-memory EntityFiling.items under allow_network=False to avoid EightK HTML fetch.
+        items = _normalize_8k_items(getattr(backing, "items", None))
+    if not items:
+        try:
+            raw_items = getattr(raw, "items", None)
+        except Exception as exc:
+            logger.debug("Unreadable SEC filing items attr: %s", exc)
+            raw_items = None
+        items = _normalize_8k_items(raw_items)
+    if not items and backing is not None:
+        items = _normalize_8k_items(getattr(backing, "items", None))
+    if (
+        form.startswith("8-K")
+        and "2.02" not in items
+        and not is_live_edgar_obj
+        and bool(getattr(raw, "has_earnings", False))
+    ):
+        items = tuple(sorted(set(items) | {"2.02"}))
+    accession = str(
+        getattr(raw, "accession_number", None)
+        or getattr(raw, "accession_no", None)
+        or getattr(raw, "event_id", None)
+        or (getattr(backing, "accession_number", None) if backing is not None else None)
+        or (getattr(backing, "accession_no", None) if backing is not None else None)
+        or ""
+    ).strip()
+    text_parts = [
+        val.strip()
+        for val in (
+            getattr(raw, "headline", None),
+            getattr(raw, "title", None),
+            getattr(raw, "summary", None),
+            getattr(raw, "description", None),
+        )
+        if isinstance(val, str) and val.strip()
+    ]
+    text = " ".join(text_parts)
+
+    saw_explicit_ts, ts_dt, ts_ns, precision = _read_object_explicit_timestamp(
+        raw,
+        allow_network=allow_network,
+        min_date_for_network=min_date_for_network,
+    )
+    if not saw_explicit_ts and backing is not None:
+        saw_explicit_ts, ts_dt, ts_ns, precision = _read_object_explicit_timestamp(
+            backing,
+            allow_network=allow_network,
+            min_date_for_network=min_date_for_network,
+        )
+
+    if ts_ns is None and not saw_explicit_ts:
+        raw_date = (
+            getattr(raw, "filing_date", None)
+            or getattr(raw, "filed", None)
+            or (getattr(backing, "filing_date", None) if backing is not None else None)
+            or (getattr(backing, "filed", None) if backing is not None else None)
+        )
+        parsed_d = _parse_date_strict(raw_date)
+        if parsed_d is not None:
+            ts_dt = datetime(parsed_d.year, parsed_d.month, parsed_d.day, 23, 59, 59, tzinfo=UTC)
+            ts_ns = _dt_to_ns(ts_dt)
+            precision = "date_only_conservative_eod"
+
+    return {
+        "symbol": sym,
+        "form": form,
+        "items": items,
+        "filing_ns": ts_ns,
+        "filing_dt": ts_dt,
+        "timestamp_precision": precision,
+        "accession": accession,
+        "text": text,
+    }
+
+
+def _load_offline_sec_guard_rows(
+    *,
+    symbol: str,
+    trigger_dt: datetime,
+    lookback_days: int,
+    sec_filings_path: Path | None,
+    sec_symbols_path: Path | None,
+) -> list[dict[str, Any]]:
+    """Read every distinct offline Parquet SEC filing row for symbol without same-day collapse."""
+    pub_dir = DEFAULT_MARKET_DATA_ROOT / "public-tables"
+    resolved_filings = (
+        sec_filings_path if sec_filings_path is not None else (pub_dir / "sec_filings.parquet")
+    )
+    resolved_symbols = (
+        sec_symbols_path if sec_symbols_path is not None else (pub_dir / "sec_symbols.parquet")
+    )
+    if not resolved_filings.is_file() or not resolved_symbols.is_file():
+        raise FileNotFoundError(
+            f"Offline SEC Parquet files missing ({resolved_filings}, {resolved_symbols})"
+        )
+
+    sym_lf = (
+        pl.scan_parquet(str(resolved_symbols))
+        .select(
+            pl.col("cik").cast(pl.Int64),
+            pl.col("symbol").cast(pl.String).str.to_uppercase().alias("symbol"),
+        )
+        .filter(pl.col("symbol") == symbol)
+    )
+    fil_scan = pl.scan_parquet(str(resolved_filings))
+    fil_cols = set(fil_scan.collect_schema().names())
+    select_exprs: list[pl.Expr] = [
+        pl.col("cik").cast(pl.Int64),
+        pl.col("filed").cast(pl.String).fill_null(""),
+        pl.col("accepted").cast(pl.String).fill_null(""),
+        pl.col("form").cast(pl.String).str.to_uppercase().alias("form"),
+        pl.col("items").cast(pl.String).fill_null(""),
+    ]
+    if "accession_number" in fil_cols:
+        select_exprs.append(pl.col("accession_number").cast(pl.String).fill_null(""))
+    elif "accession_no" in fil_cols:
+        select_exprs.append(
+            pl.col("accession_no").cast(pl.String).fill_null("").alias("accession_number")
+        )
+    min_filed_iso = (trigger_dt - timedelta(days=lookback_days + 2)).date().isoformat()
+    fil_lf = (
+        fil_scan.select(select_exprs)
+        .filter(pl.col("form").is_in(sorted(_EDGAR_GUARD_FORMS)))
+        .filter(pl.col("filed") >= min_filed_iso)
+    )
+    joined = fil_lf.join(sym_lf, on="cik", how="inner").collect()
+    rows: list[dict[str, Any]] = []
+    for row in joined.iter_rows(named=True):
+        # Offline Parquet always carries an explicit `accepted` column; omit `filed` so missing
+        # `accepted` rows fail closed into excluded_unverified_timestamp_count without fallback.
+        rows.append(
+            {
+                "symbol": row["symbol"],
+                "form": row["form"],
+                "items": row["items"],
+                "accepted": row["accepted"],
+                "accession_number": row.get("accession_number", ""),
+            }
+        )
+    return rows
+
+
+def classify_edgar_dilution_and_catalyst_risk(
+    *,
+    symbol: str,
+    trigger_ts_utc: datetime | str | int,
+    filings: Sequence[Any] | None = None,
+    sec_filings_path: Path | None = None,
+    sec_symbols_path: Path | None = None,
+    lookback_days: int = 30,
+    catalyst_window_days: int = 7,
+    prewall_enforced: bool = True,
+    allow_network: bool = False,
+    edgar_identity: str | None = None,
+) -> dict[str, Any]:
+    """Deterministic, zero-lookahead, fail-closed edgartools==6.4.0 SEC dilution & 8-K guard.
+
+    Enforces strict point-in-time causality (`filing_ts_utc <= trigger_ts_utc`) across
+    `edgartools` filing forms (`S-3`, `S-3ASR`, `424B5`, `424B4`, `F-3`, `EFFECT`, `RW`,
+    `25-NSE`, and `8-K` Items `1.01`/`2.02`/`3.02`/`8.01` plus distress items `1.03`/
+    `3.01`/`4.02`) to veto chasing toxic ATM/shelf dilution spikes while surfacing
+    verified Item `2.02`/`8.01`/non-dilutive `1.01` early-ignition catalysts.
+    """
+    if not isinstance(symbol, str) or not symbol.strip():
+        raise ValueError("symbol must be a non-empty ticker string")
+    norm_symbol = symbol.strip().upper()
+
+    if isinstance(lookback_days, bool) or not isinstance(lookback_days, int):
+        raise ValueError("lookback_days must be an integer in [1, 365]")
+    if lookback_days < 1 or lookback_days > 365:
+        raise ValueError("lookback_days must be an integer in [1, 365]")
+
+    if isinstance(catalyst_window_days, bool) or not isinstance(catalyst_window_days, int):
+        raise ValueError("catalyst_window_days must be an integer in [1, lookback_days]")
+    if catalyst_window_days < 1 or catalyst_window_days > lookback_days:
+        raise ValueError("catalyst_window_days must be an integer in [1, lookback_days]")
+
+    if not isinstance(prewall_enforced, bool):
+        raise TypeError("prewall_enforced must be a bool")
+    if not isinstance(allow_network, bool):
+        raise TypeError("allow_network must be a bool")
+
+    if isinstance(trigger_ts_utc, int) and not isinstance(trigger_ts_utc, bool):
+        if trigger_ts_utc <= 0:
+            raise ValueError("trigger_ts_utc nanosecond timestamp must be > 0")
+        trigger_ns = trigger_ts_utc
+        trigger_dt = _ns_to_utc_dt(trigger_ns)
+    else:
+        parsed_trigger = _parse_tz_aware_utc_strict(trigger_ts_utc)
+        if parsed_trigger is None:
+            raise ValueError(
+                "trigger_ts_utc must be a timezone-aware datetime, explicit-offset ISO-8601 "
+                "string, or positive integer UTC nanoseconds"
+            )
+        trigger_dt = parsed_trigger
+        trigger_ns = _dt_to_ns(trigger_dt)
+
+    assert_catalyst_pit_safe(
+        known_at_ns=trigger_ns,
+        as_of_ns=trigger_ns,
+        prewall_enforced=prewall_enforced,
+        context="classify_edgar_dilution_and_catalyst_risk",
+    )
+
+    min_network_date = (trigger_dt - timedelta(days=lookback_days + 2)).date()
+
+    if filings is not None:
+        if isinstance(filings, str | bytes | Mapping):
+            raise TypeError(
+                "filings must be a Sequence of filing objects/mappings, not str/Mapping"
+            )
+        raw_filings: Sequence[Any] = filings
+    elif allow_network:
+        resolved_identity = (edgar_identity or os.environ.get("EDGAR_IDENTITY") or "").strip()
+        if not resolved_identity:
+            raise ValueError(
+                "EDGAR_IDENTITY (or edgar_identity argument) is required when allow_network=True"
+            )
+        import edgar
+
+        if hasattr(edgar, "set_identity"):
+            edgar.set_identity(resolved_identity)
+        company = edgar.Company(norm_symbol)
+        date_window = f"{min_network_date.isoformat()}:{trigger_dt.date().isoformat()}"
+        fetched = company.get_filings(
+            form=sorted(_EDGAR_GUARD_FORMS),
+            filing_date=date_window,
+        )
+        raw_filings = list(fetched.head(50)) if fetched is not None else []
+    else:
+        raw_filings = _load_offline_sec_guard_rows(
+            symbol=norm_symbol,
+            trigger_dt=trigger_dt,
+            lookback_days=lookback_days,
+            sec_filings_path=sec_filings_path,
+            sec_symbols_path=sec_symbols_path,
+        )
+
+    window_start_ns = _dt_to_ns(trigger_dt - timedelta(days=lookback_days))
+    catalyst_window_start_ns = _dt_to_ns(trigger_dt - timedelta(days=catalyst_window_days))
+
+    excluded_lookahead_count = 0
+    excluded_unverified_timestamp_count = 0
+    excluded_postwall_count = 0
+    excluded_stale_count = 0
+    ignored_other_symbol_count = 0
+
+    pit_filings: list[dict[str, Any]] = []
+    seen_keys: set[tuple[str, int, str, tuple[str, ...]]] = set()
+
+    for raw in raw_filings:
+        rec = _extract_filing_fields(
+            raw,
+            allow_network=allow_network,
+            min_date_for_network=min_network_date,
+        )
+        if rec is None:
+            continue
+        rec_sym = rec["symbol"]
+        if rec_sym and rec_sym != norm_symbol:
+            ignored_other_symbol_count += 1
+            continue
+
+        filing_ns = rec["filing_ns"]
+        if filing_ns is None or rec["timestamp_precision"] == "unverified":
+            excluded_unverified_timestamp_count += 1
+            continue
+        if filing_ns > trigger_ns:
+            if rec["timestamp_precision"] == "date_only_conservative_eod":
+                excluded_unverified_timestamp_count += 1
+            else:
+                excluded_lookahead_count += 1
+            continue
+        if prewall_enforced and filing_ns > EFFECTIVE_PREWALL_NS:
+            excluded_postwall_count += 1
+            continue
+        if filing_ns < window_start_ns:
+            excluded_stale_count += 1
+            continue
+
+        dedup_key = (rec["form"], filing_ns, rec["accession"], rec["items"])
+        if dedup_key in seen_keys:
+            continue
+        seen_keys.add(dedup_key)
+        pit_filings.append(rec)
+
+    pit_filings.sort(key=lambda r: (int(r["filing_ns"]), r["form"], r["accession"]))
+
+    latest_rw_ns: int | None = None
+    for rec in pit_filings:
+        if rec["form"] == "RW":
+            latest_rw_ns = max(latest_rw_ns or 0, int(rec["filing_ns"]))
+
+    toxic_signals: list[dict[str, Any]] = []
+    shelf_signals_raw: list[dict[str, Any]] = []
+    adverse_signals: list[dict[str, Any]] = []
+    catalyst_signals: list[dict[str, Any]] = []
+    reason_codes: set[str] = set()
+
+    for rec in pit_filings:
+        form = rec["form"]
+        items: tuple[str, ...] = rec["items"]
+        filing_ns = int(rec["filing_ns"])
+        filing_iso = rec["filing_dt"].isoformat()
+        text = rec["text"]
+        has_dilutive_text = bool(text and _DILUTIVE_OFFERING_TEXT_RE.search(text))
+        has_adverse_text = bool(text and _ADVERSE_CATALYST_RE.search(text))
+
+        base_sig = {
+            "form": form,
+            "items": list(items),
+            "filing_ts_utc": filing_iso,
+            "filing_ns": filing_ns,
+            "accession": rec["accession"],
+            "timestamp_precision": rec["timestamp_precision"],
+        }
+
+        if form in _TOXIC_OFFERING_FORMS:
+            toxic_signals.append({**base_sig, "classification": f"ACTIVE_OFFERING_{_slug(form)}"})
+            reason_codes.add(f"TOXIC_FORM_{_slug(form)}")
+        elif form in _SHELF_DILUTION_FORMS:
+            shelf_signals_raw.append(
+                {**base_sig, "classification": f"SHELF_OVERHANG_{_slug(form)}"}
+            )
+        elif form in _DELISTING_SEC_FORMS:
+            adverse_signals.append({**base_sig, "classification": f"DELISTING_{_slug(form)}"})
+            reason_codes.add(f"ADVERSE_FORM_{_slug(form)}")
+        elif form.startswith("8-K"):
+            matched_dilutive_items = sorted(set(items) & _DILUTIVE_8K_ITEMS)
+            matched_adverse_items = sorted(set(items) & _ADVERSE_8K_ITEMS)
+            matched_catalyst_items = sorted(set(items) & _IGNITION_CATALYST_8K_ITEMS)
+
+            if matched_dilutive_items:
+                toxic_signals.append(
+                    {**base_sig, "classification": "8K_ITEM_3_02_UNREGISTERED_EQUITY"}
+                )
+                reason_codes.add("TOXIC_8K_ITEM_3_02")
+            elif has_dilutive_text:
+                toxic_signals.append({**base_sig, "classification": "8K_DILUTIVE_FINANCING_TEXT"})
+                reason_codes.add("TOXIC_8K_DILUTIVE_FINANCING")
+
+            if matched_adverse_items:
+                adverse_signals.append(
+                    {
+                        **base_sig,
+                        "classification": f"8K_ADVERSE_ITEMS_{'_'.join(matched_adverse_items)}",
+                    }
+                )
+                for code in matched_adverse_items:
+                    reason_codes.add(f"ADVERSE_8K_ITEM_{code.replace('.', '_')}")
+            elif has_adverse_text and not has_dilutive_text:
+                adverse_signals.append({**base_sig, "classification": "8K_ADVERSE_HEADLINE_TEXT"})
+                reason_codes.add("ADVERSE_8K_HEADLINE")
+
+            if (
+                matched_catalyst_items
+                and filing_ns >= catalyst_window_start_ns
+                and not matched_dilutive_items
+                and not matched_adverse_items
+                and not has_dilutive_text
+                and not has_adverse_text
+            ):
+                catalyst_signals.append(
+                    {
+                        **base_sig,
+                        "classification": f"8K_IGNITION_{'_'.join(matched_catalyst_items)}",
+                    }
+                )
+                for code in matched_catalyst_items:
+                    reason_codes.add(f"CATALYST_8K_ITEM_{code.replace('.', '_')}")
+
+    # Determine whether an RW withdrawal strictly supersedes prior shelf filings
+    shelf_withdrawn_after_filing = False
+    active_shelf_signals: list[dict[str, Any]] = []
+    if shelf_signals_raw:
+        if latest_rw_ns is not None:
+            active_shelf_signals = [
+                sig for sig in shelf_signals_raw if int(sig["filing_ns"]) >= latest_rw_ns
+            ]
+            if not active_shelf_signals:
+                shelf_withdrawn_after_filing = True
+                reason_codes.add("SHELF_WITHDRAWN_BY_RW")
+        else:
+            active_shelf_signals = list(shelf_signals_raw)
+        for sig in active_shelf_signals:
+            reason_codes.add(f"SHELF_FORM_{_slug(str(sig['form']))}")
+
+    dilution_signals = [*toxic_signals, *active_shelf_signals]
+    catalyst_confirmed = bool(catalyst_signals)
+
+    # Compute deterministic catalyst score (0.00..100.00)
+    catalyst_score = Decimal("0.00")
+    if catalyst_signals:
+        seen_cat_items = {it for sig in catalyst_signals for it in sig["items"]}
+        base_cat = 0.0
+        if "2.02" in seen_cat_items:
+            base_cat = 88.0
+        elif "1.01" in seen_cat_items:
+            base_cat = 82.0
+        elif "8.01" in seen_cat_items:
+            base_cat = 78.0
+        if "2.02" in seen_cat_items and ("8.01" in seen_cat_items or "1.01" in seen_cat_items):
+            base_cat = min(96.0, base_cat + 4.0)
+        catalyst_score = _decimal_score(base_cat)
+
+    # Strict fail-closed precedence: toxic dilution > shelf overhang > adverse > catalyst > neutral
+    mixed_catalyst_and_dilution = bool(catalyst_signals and dilution_signals)
+    if toxic_signals:
+        risk_tier = "TOXIC_DILUTION_BLOCK"
+        action = "VETO_CHASE_TOXIC_DILUTION"
+        block_chase = True
+        has_424b5 = any(sig["form"] == "424B5" for sig in toxic_signals)
+        dilution_risk_score = (
+            Decimal("95.00") if (has_424b5 or len(toxic_signals) > 1) else Decimal("90.00")
+        )
+        auto_leverage_cap = Decimal("0.25")
+        if mixed_catalyst_and_dilution:
+            reason_codes.add("MIXED_CATALYST_OVERRIDDEN_BY_DILUTION")
+    elif active_shelf_signals:
+        risk_tier = "SHELF_DILUTION_BLOCK"
+        action = "VETO_CHASE_SHELF_OVERHANG"
+        block_chase = True
+        shelf_forms = {sig["form"] for sig in active_shelf_signals}
+        dilution_risk_score = (
+            Decimal("85.00")
+            if ("EFFECT" in shelf_forms and len(shelf_forms) > 1)
+            else Decimal("80.00")
+        )
+        auto_leverage_cap = Decimal("0.25")
+        if mixed_catalyst_and_dilution:
+            reason_codes.add("MIXED_CATALYST_OVERRIDDEN_BY_SHELF")
+    elif adverse_signals:
+        risk_tier = "ADVERSE_EVENT_BLOCK"
+        action = "VETO_CHASE_ADVERSE_EVENT"
+        block_chase = True
+        dilution_risk_score = Decimal("0.00")
+        auto_leverage_cap = Decimal("0.25")
+    elif catalyst_signals:
+        risk_tier = "CATALYST_CONFIRMED"
+        action = "ALLOW_IGNITION_CATALYST"
+        block_chase = False
+        dilution_risk_score = Decimal("0.00")
+        auto_leverage_cap = Decimal("1.00")
+    elif pit_filings:
+        risk_tier = "NEUTRAL_NO_DILUTION"
+        action = "ALLOW_NEUTRAL"
+        block_chase = False
+        dilution_risk_score = Decimal("0.00")
+        auto_leverage_cap = Decimal("0.75")
+    else:
+        risk_tier = "NO_RECENT_SEC_FILING"
+        action = "ALLOW_NEUTRAL"
+        block_chase = False
+        dilution_risk_score = Decimal("0.00")
+        auto_leverage_cap = Decimal("0.75")
+
+    citation = _citation_for_sec(trigger_dt)
+    return {
+        "schema_version": "tier0.edgar-dilution-catalyst-guard.v1",
+        "symbol": norm_symbol,
+        "trigger_ts_utc": trigger_dt.isoformat(),
+        "trigger_ns": trigger_ns,
+        "lookback_days": lookback_days,
+        "catalyst_window_days": catalyst_window_days,
+        "prewall_enforced": prewall_enforced,
+        "edgartools_version": "6.4.0",
+        "risk_tier": risk_tier,
+        "action": action,
+        "block_chase": block_chase,
+        "catalyst_confirmed": catalyst_confirmed,
+        "mixed_catalyst_and_dilution": mixed_catalyst_and_dilution,
+        "dilution_risk_score": dilution_risk_score,
+        "catalyst_signal_score": catalyst_score,
+        "auto_leverage_cap": auto_leverage_cap,
+        "pit_wall_enforced": True,
+        "evaluated_filings_count": len(pit_filings),
+        "excluded_lookahead_count": excluded_lookahead_count,
+        "excluded_unverified_timestamp_count": excluded_unverified_timestamp_count,
+        "excluded_postwall_count": excluded_postwall_count,
+        "excluded_stale_count": excluded_stale_count,
+        "ignored_other_symbol_count": ignored_other_symbol_count,
+        "shelf_withdrawn_after_filing": shelf_withdrawn_after_filing,
+        "dilution_signals": dilution_signals,
+        "adverse_signals": adverse_signals,
+        "catalyst_signals": catalyst_signals,
+        "reason_codes": sorted(reason_codes),
+        "citation": citation.model_dump(mode="json"),
+    }
 
 
 def project_periodic_sec_windows(
@@ -2235,6 +3043,7 @@ def load_unified_catalyst_schedule(
 __all__ = [
     "EP_CATALYST_BASE_SCORES",
     "EP_TYPE_BY_CATALYST",
+    "classify_edgar_dilution_and_catalyst_risk",
     "compute_macro_regime_transition_from_parquet",
     "load_alpaca_corporate_incentives",
     "load_fda_catalyst_schedule",
