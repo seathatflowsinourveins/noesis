@@ -9,8 +9,16 @@ DRY_RUN="${DRY_RUN:-0}"
 export PATH="$HOME/.local/share/mise/shims:$HOME/.local/bin:$HOME/.local/npm-global/bin:$PATH"
 export PYTHONDONTWRITEBYTECODE=1
 
+if ! command -v ss >/dev/null 2>&1; then
+  echo "FAIL-CLOSED: ss unavailable; cannot verify zero forbidden live broker ports" >&2
+  exit 2
+fi
+if ! SS_LISTENING="$(ss -lnt)"; then
+  echo "FAIL-CLOSED: ss -lnt failed; cannot verify zero forbidden live broker ports" >&2
+  exit 2
+fi
 for port in 4001 7496 8798 8796; do
-  if ss -lnt 2>/dev/null | grep -q ":${port} "; then
+  if grep -q ":${port} " <<<"$SS_LISTENING"; then
     echo "FAIL-CLOSED: forbidden live broker port ${port} is listening" >&2
     exit 2
   fi
@@ -36,28 +44,39 @@ if command -v git >/dev/null 2>&1; then
 fi
 
 # Align user-systemd ext4 UV cache/python paths & multi-worker thread bounds (Disk-Z VHDX ext4).
+mkdir -p "$HOME/.cache/noesis/tmp" "$HOME/.cache/polars-tmp" "$HOME/.cache/duckdb-tmp"
+chmod 700 "$HOME/.cache/noesis/tmp" "$HOME/.cache/polars-tmp" "$HOME/.cache/duckdb-tmp"
 ENV_D_DIR="$HOME/.config/environment.d"
 mkdir -p "$ENV_D_DIR"
 ENV_D_CONF="${ENV_D_DIR}/99-tier0-sota-runtime.conf"
 ENV_D_TMP="$(mktemp "${ENV_D_CONF}.tmp.XXXXXX")"
 cat >"$ENV_D_TMP" <<EOF
-# Managed by noesis scripts/grand_reset/01_wsl_bootstrap.sh (ext4 on Disk-Z VHDX)
+# Managed by noesis scripts/grand_reset/01_wsl_bootstrap.sh (Item 1220, ext4 on Disk-Z VHDX)
 UV_CACHE_DIR=${HOME}/.cache/uv
 UV_PYTHON_INSTALL_DIR=${HOME}/.local/share/uv/python
+TMPDIR=${HOME}/.cache/noesis/tmp
+POLARS_TEMP_DIR=${HOME}/.cache/polars-tmp
+DUCKDB_TEMP_DIRECTORY=${HOME}/.cache/duckdb-tmp
+TIER0_COMPUTE_MODE=multi
+TIER0_WSL_WORKER_SLOTS_DEFAULT=4
+TIER0_WSL_WORKER_SLOTS_BURST=6
+TIER0_PYTEST_MAXPROCESSES=8
 POLARS_MAX_THREADS=12
 RAYON_NUM_THREADS=12
 TOKIO_WORKER_THREADS=12
 GOMAXPROCS=12
 UV_THREADPOOL_SIZE=12
-OMP_NUM_THREADS=8
-OPENBLAS_NUM_THREADS=8
-MKL_NUM_THREADS=8
-NUMEXPR_NUM_THREADS=8
-BLIS_NUM_THREADS=8
+OMP_NUM_THREADS=12
+OPENBLAS_NUM_THREADS=12
+MKL_NUM_THREADS=12
+NUMEXPR_NUM_THREADS=12
+BLIS_NUM_THREADS=12
 NUMBA_NUM_THREADS=8
 TIER0_CATBOOST_THREAD_COUNT=8
 TIER0_LGBM_THREADS=8
 TIER0_DUCKDB_THREADS=8
+OMP_WAIT_POLICY=PASSIVE
+GOMP_SPINCOUNT=0
 TRIVY_CACHE_DIR=${HOME}/.cache/trivy
 BASH_ENV=/etc/profile.d/99-tier0-sota-runtime.sh
 EOF
