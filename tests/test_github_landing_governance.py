@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T02:16:39Z",
+        "measured_at": "2026-12-17T02:30:29Z",
         "base_pair_count": 10050,
         "base_pairs_sha256": "0d47a7e4aaebda44c1b5db5c40d1d901f92e57d4c03012cd820760dcf552db1d",
         "unchanged_pair_count": 10050,
@@ -4925,6 +4925,83 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_item1217_live_hold_gauge_export.py::test_observer_embedded_entry_hold"
                 "_disagreement_and_paper_doc_rejection"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_a1_ghost_404_row_quaran"
+                "tined_unblocks_scanner_tick_entry"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_a2_ghost_404_row_quaran"
+                "tined_unblocks_reverse_admission"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_a3_ghost_404_row_quaran"
+                "tined_unblocks_inverse_pair_and_adoption"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_a4_ghost_404_row_does_n"
+                "ot_survive_second_restore_and_is_not_silent"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_addendum1_quarantined_g"
+                "host_row_excluded_from_merit_and_performance"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_addendum1_quarantined_g"
+                "host_row_unseen_by_entry_readers_all_lanes"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_b1_orphaned_stop_leg_re"
+                "leased_after_settle_and_lifecycle_ended"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_b2_in_memory_guard_obse"
+                "rved_flat_never_ratchets_before_rebuild"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_b2_orphan_stop_leg_neve"
+                "r_supervised_or_ratcheted_with_broker_replace"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c1_404_parent_with_posi"
+                "tion_held_under_operator_confirmed"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c2_incomplete_read_keep"
+                "s_row_and_stop"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c2_incomplete_read_reco"
+                "rds_deferral_reason_for_case1_and_case2"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c3_fresh_fill_under_10s"
+                "_is_kept"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c4_adopted_or_synthetic"
+                "_row_closes_by_existing_path"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c5_non_404_api_error_st"
+                "ill_raises"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c6_partial_fill_with_po"
+                "sition_held_keeps_stop"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_c7_lane_scope_other_lan"
+                "e_read_or_position_does_not_close_row"
+            ),
+            "tests/test_item1228_paper_ledger_missing_broker.py::test_c8_risk_py_sha256_unchanged",
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_case2_only_cancels_rows"
+                "_own_tracked_child_not_unrelated_order"
+            ),
+            (
+                "tests/test_item1228_paper_ledger_missing_broker.py::test_live_path_unchanged_for"
+                "_case1_and_case2"
             ),
             (
                 "tests/test_item1231_paper_cancel_fill_race.py::test_10_closed_guard_with_held_sh"
@@ -4989,15 +5066,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
             "tests/test_item1217_live_hold_gauge_export.py "
+            "tests/test_item1228_paper_ledger_missing_broker.py "
             "tests/test_item1231_paper_cancel_fill_race.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "efe62684ddef3cb2ed410980165c40f08adb36317535085a77f273a0f5d08e2c",
-        "delta_pairs_sha256": "eaa5c5513f726218d91c6a969dd591a27ff8ba380a739f3d021f1aff7a8993d1",
+        "junit_xml_sha256": "726111939e5f9c3ce0fc6e612cccfe29c3326f44903a8878d547849d27e3e18c",
+        "delta_pairs_sha256": "1868a5ed93e3bab990d1c9a67b98eafa42b95bc94c1695c9179ca7791386812c",
     },
-    "pair_count": 10070,
-    "pairs_sha256": "74497c9f8caa8449e4ab82777db26f0947f900094543716339ad84f30ea35573",
-    "provenance_sha256": "46d663248e2c1a3f0256bc747a919051b1ac3a424a7872c4faaae40f1b31c63c",
+    "pair_count": 10090,
+    "pairs_sha256": "3a6286252e04e9f76ae55c9021936d66a6ff3551a4b5b0cb54c191419751dbcf",
+    "provenance_sha256": "0381373559bf63738eee4fb015d044661a8bbf5f7c5bf3bbd8ace5675764b5e5",
 }
 
 

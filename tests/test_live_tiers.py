@@ -15131,20 +15131,41 @@ def test_guarded_entry_journals_broker_outcome_without_scanner(
             ref_price=Decimal("55"),
             client_order_id="noesis-refused",
         )
-    # Restart against flat broker snapshots: a parent 404 is not itself a confirmed reject.
+    # Before restore: HTTP 500 is not a confirmed reject, so the ledger row stays open and locked.
+    if status == 500:
+        assert execution._ledger_broker_delta(lane, {})["ledger_open_not_at_broker"] == ["SOXS"]
+        with duckdb.connect(str(lane.duckdb_path), read_only=True) as db:
+            (pre_row,) = db.execute(
+                "SELECT closed_at IS NOT NULL, close_cause FROM paper_entry_decisions"
+            ).fetchall()
+        assert pre_row == (False, None)
+        assert lane.symbol_lock.snapshot() == {"SOXS": lane.account}
+        assert lane.counters.get("entry_rejected_total", 0) == 0
+    # Restart against complete flat paper broker snapshots (Item 1228 Case 1):
+    # a 404 parent is still never treated as ENTRY_REJECTED_HTTP_500, and on PAPER it is
+    # quarantined with LEDGER_ENTRY_ORDER_NOT_AT_BROKER so the symbol is not silently wedged.
     assert execution.restore_guards(farm, {acct: {} for acct in sims}) == {}
-    assert execution._ledger_broker_delta(lane, {})["ledger_open_not_at_broker"] == (
-        ["SOXS"] if status == 500 else []
-    )
+    assert execution._ledger_broker_delta(lane, {})["ledger_open_not_at_broker"] == []
     with duckdb.connect(str(lane.duckdb_path), read_only=True) as db:
-        (row,) = db.execute(
+        rows = db.execute(
             "SELECT closed_at IS NOT NULL, close_cause FROM paper_entry_decisions"
         ).fetchall()
+        q_rows = (
+            db.execute(
+                "SELECT client_order_id, quarantine_reason FROM paper_entry_decisions_quarantine"
+            ).fetchall()
+            if ("paper_entry_decisions_quarantine",) in db.execute("SHOW TABLES").fetchall()
+            else []
+        )
     if status == 500:
-        assert row == (False, None)
+        assert rows == []
+        assert q_rows == [("noesis-refused", "LEDGER_ENTRY_ORDER_NOT_AT_BROKER")]
+        assert lane.counters.get("ledger_ghost_rows_quarantined", 0) == 1
+        assert lane.counters.get("entry_rejected_total", 0) == 0
         assert lane.symbol_lock.snapshot() == {"SOXS": lane.account}
     else:
-        assert row == (True, f"ENTRY_REJECTED_HTTP_{status}")
+        assert rows == [(True, f"ENTRY_REJECTED_HTTP_{status}")]
+        assert q_rows == []
         assert lane.symbol_lock.snapshot() == {}
         assert lane.counters["entry_rejected_total"] == 1
 

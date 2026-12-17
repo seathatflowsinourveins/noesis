@@ -1669,6 +1669,7 @@
     "tests/test_item1143_publication.py",
     "tests/test_item1184_scan_generation.py",
     "tests/test_item1217_live_hold_gauge_export.py",
+    "tests/test_item1228_paper_ledger_missing_broker.py",
     "tests/test_item1231_paper_cancel_fill_race.py",
     "tests/test_item291_account_buckets_and_reviewer_pick.py",
     "tests/test_item425_option_a_observability_and_clean_install.py",
