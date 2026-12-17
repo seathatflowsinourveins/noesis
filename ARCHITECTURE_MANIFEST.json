@@ -1793,6 +1793,7 @@
     "tests/test_tv_publisher_previews.py",
     "tests/test_tv_publisher_step2.py",
     "tests/test_tv_publisher_tick.py",
+    "tests/test_w38_omniroute_13key_framework_wiring.py",
     "tests/test_watched_movers.py",
     "tests/test_wave15_ssr_and_ibkr_routing.py",
     "tests/test_wave16_native_cli_and_review_parity.py",

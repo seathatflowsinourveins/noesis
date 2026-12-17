@@ -4755,374 +4755,721 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49973707261,
+        "run_id": 49979261287,
         "run_attempt": 1,
-        "head_sha": "ac2847e77cde81a6cf7f4dce4f24c29fc9f59044",
-        "checkout_sha": "ac2847e77cde81a6cf7f4dce4f24c29fc9f59044",
-        "tree_sha": "660942b040f7647073bad8b7e65a66d8988b3429",
-        "completed_at": "2026-12-17T04:20:49Z",
+        "head_sha": "756e749edf6aed9dbaf73cb3eae0d253798fc4dc",
+        "checkout_sha": "756e749edf6aed9dbaf73cb3eae0d253798fc4dc",
+        "tree_sha": "47c87ac439603caf8d83801a7fc85640c100fbeb",
+        "completed_at": "2026-12-17T05:02:15Z",
         "expected_shard_count": 10,
-        "pair_count": 10292,
-        "pairs_sha256": "433d4805445fc6fb185ec11956a1a9e712c2a0452c73c2113e99ad809312c012",
+        "pair_count": 10308,
+        "pairs_sha256": "1e6eef04af87e09c7c6e2bf026d113432c16c8974388dadc7444d917928bbe4e",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49979261287,
                 "shard_index": 1,
-                "job_id": 154038060488,
+                "job_id": 154056263302,
                 "job_conclusion": "success",
-                "artifact_id": 17080780058,
-                "zip_sha256": "f0916ebc85cacb99678e37caba7eeb9db95a4aa098ef7863f21485210a4b6e33",
-                "xml_sha256": "84a4738f3747ec92efb0796ff5f7a103499b61a13bf245add5f8ed224208ac58",
-                "classed_node_count": 1023,
+                "artifact_id": 17082119216,
+                "zip_sha256": "9d92526d6f7bc1eb6df42f5f2d9381d29c5ccdfca1402e60e85042088e95a3d3",
+                "xml_sha256": "e1fe0ad2a0d3c0590b72c67607147b9ba18d6a694b84965e3d64a40335625398",
+                "classed_node_count": 1046,
                 "shard_pairs_sha256": (
-                    "27f53bc7b23f2cd8fb96d62cd2d5b9852da44b37859b4db58a61d846c8857aa0"
+                    "80ba6115a156694c5f6d92676a9f5422359b694663dd477d2d67d1cd54c0a57e"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49979261287,
                 "shard_index": 2,
-                "job_id": 154038060201,
+                "job_id": 154056263425,
                 "job_conclusion": "success",
-                "artifact_id": 17079779157,
-                "zip_sha256": "2ada987b0e4acc9d37c40d5e6a7eb3bcd9677101c76c3eb79fec29d8fe70f707",
-                "xml_sha256": "d9fb7db429bb5bde960a9361466a0e0e2f16847b994820c6e670210d034c0b58",
-                "classed_node_count": 1069,
+                "artifact_id": 17081239713,
+                "zip_sha256": "00c0d6b513d2f136dddbfdd31247792e2f2e0ec1900cf8ebb90ddc38600cc0fc",
+                "xml_sha256": "9d2b5421bb0d9c65135e1da8e7372d4295ec6b9b791dae5f1b07516b885b66e5",
+                "classed_node_count": 1027,
                 "shard_pairs_sha256": (
-                    "0df3759ef0caa7916329bb3ffb15cf7600dc74e77213e55127f4faf3c3f0e875"
+                    "8e0e12eeb1fb5d948a7dcb1dd4f69ccb99f2a37f295b65ae735d18b9434da3d9"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49979261287,
                 "shard_index": 3,
-                "job_id": 154038060444,
+                "job_id": 154056263548,
                 "job_conclusion": "success",
-                "artifact_id": 17080066492,
-                "zip_sha256": "30ed66b4a026ddaf0ec341ad8abd52914d4d0b6601d54ae2245bb0a1fa396364",
-                "xml_sha256": "2280fb00bf82d9b4b32d7de45f33a7d0eb1856fbabbb0d3a6c27eaf0906a80ef",
-                "classed_node_count": 1025,
+                "artifact_id": 17081523412,
+                "zip_sha256": "95ff19824a777d8eb9e5548dcd8bc4e3f52d62d1c39faf9bcd59db2a5655cf25",
+                "xml_sha256": "cb83f82800111bca0dfa9e77d0344466eced21d3e8bc0109643ab02fa3b4c482",
+                "classed_node_count": 1029,
                 "shard_pairs_sha256": (
-                    "999222c585f57830db27cc781a5d2352c08da8cacfed17eea28f77f52bd0b0d6"
+                    "29c760719d1f6b6c71f8315c72ce4ea309373a2650917455a069385f0c987b4c"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49979261287,
                 "shard_index": 4,
-                "job_id": 154038060367,
+                "job_id": 154056263493,
                 "job_conclusion": "success",
-                "artifact_id": 17080730644,
-                "zip_sha256": "a2895fbab5cc7ee2ceb8566f7981389e555c4cee6a3ec520f289ac3baa942acc",
-                "xml_sha256": "4ca8d8de36b8f9662bd051c48f7759a7efafe83a9129ad73471645f63b1f9ed9",
-                "classed_node_count": 1025,
+                "artifact_id": 17081558437,
+                "zip_sha256": "f95e39636be6ef1e2192bb309d40be437f49de743cfeec6e25f316acd7db45a5",
+                "xml_sha256": "24da534fd82d8ea4ac89bdb6da9baab9889054ec482e6ce03c65a283e879cb02",
+                "classed_node_count": 1029,
                 "shard_pairs_sha256": (
-                    "8fd1e0e6c4644e620734b7bbcfe9cbf510b7169fe73ab48b758de6f1f041868f"
+                    "7ad0866080fe98a58238381e2feb37b78ed6a0b2b4aaa4562963ed8e19d992c1"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49979261287,
                 "shard_index": 5,
-                "job_id": 154038060216,
+                "job_id": 154056263863,
                 "job_conclusion": "success",
-                "artifact_id": 17080745583,
-                "zip_sha256": "861d14ab3f0d60c2d67fd85e911b389bf2a7d8587446ca3f33a72229c3de2bac",
-                "xml_sha256": "a611bf3c97265fa8d0da8fee684d5b5e480584750c9a41e4ebd9e08de0699dea",
-                "classed_node_count": 1025,
+                "artifact_id": 17082481523,
+                "zip_sha256": "c08713d13f0ff3ad13b718f8a544f7f43010f3a2a8ba333f6a394e0cdcd8eddf",
+                "xml_sha256": "d3be15f3dd6a14d7839cb37174fdc704e7bfefd092f7b1dc99c8705807076895",
+                "classed_node_count": 1029,
                 "shard_pairs_sha256": (
-                    "68afacff8f7debd83794f2a74a3cd689a11e0cf7a379be130b71dbc02684deab"
+                    "b76c0c26397b47add9e10534864a91270562d1b4a7ec072c5b596e082cff8589"
                 ),
             },
             "junit-shard-6": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49979261287,
                 "shard_index": 6,
-                "job_id": 154038060294,
+                "job_id": 154056263563,
                 "job_conclusion": "success",
-                "artifact_id": 17078994674,
-                "zip_sha256": "b0e4e029f673a5d4a517800d2353f620acf149f94da711f312b12eeaeca4c945",
-                "xml_sha256": "6c6deffd3e188bf48dc55d44ff2ba254dd25a3784921517b65ae5a62b92951fe",
-                "classed_node_count": 1025,
+                "artifact_id": 17083006691,
+                "zip_sha256": "c2213fe1a421c2eef183d878abf63ebfd8b6650d5e946cb4429f94ade1bf8f6d",
+                "xml_sha256": "cb3da1a0a97e58aadbe28582f73c19bc5064ac88e6f71dc5dbadecf75854ff7f",
+                "classed_node_count": 1030,
                 "shard_pairs_sha256": (
-                    "220892da8b2bec82d66f7757552636cf20bd5a0bcc19f5f43ec82ca7a52137c6"
+                    "3e944e6e1fb7e14d35697f6d0756e37ea69adf8e6b596c3a68c70d1fde02a8fe"
                 ),
             },
             "junit-shard-7": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49979261287,
                 "shard_index": 7,
-                "job_id": 154038060510,
+                "job_id": 154056263948,
                 "job_conclusion": "success",
-                "artifact_id": 17081000129,
-                "zip_sha256": "f76b1b7c6b51ed30e3138988ffeb763239c79e24e85001197b4f7b95519bd53b",
-                "xml_sha256": "89e01cc7d920360aeabf9465a54c2a111526e9a7b50f4bf2b566f3adea0dd2cd",
-                "classed_node_count": 1025,
+                "artifact_id": 17081778458,
+                "zip_sha256": "c2e4926656f2c7f290df0ee6e4ca201fc7e529edf9fd4c5a47d6a8624579b297",
+                "xml_sha256": "02b79fd1306a3d18d93ac947b29d4db906e8aa99e0c6124213500ca53fd43c3f",
+                "classed_node_count": 1030,
                 "shard_pairs_sha256": (
-                    "c9414209613be5b1473394e9444decec6b5b33583715f439bdc1c556f8e1651e"
+                    "71481b0d9119fd84e9d3de68ef805f2562909bdb26adc4cc65d0dcde22764f88"
                 ),
             },
             "junit-shard-8": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49979261287,
                 "shard_index": 8,
-                "job_id": 154038060099,
+                "job_id": 154056264092,
                 "job_conclusion": "success",
-                "artifact_id": 17079499743,
-                "zip_sha256": "256eedb652f1bc100c91c501ae0a371199339bfd97b439a817bd649e8235f9db",
-                "xml_sha256": "370fce1d39c4c9d5a8e50d0f61a28f46a217ee876da82deacd98164115b3a826",
-                "classed_node_count": 1025,
+                "artifact_id": 17082402953,
+                "zip_sha256": "d828009e87e480e5a40cea14243b8d9c26171546516b6f882f39281978d60aa5",
+                "xml_sha256": "7be5e78937a423ce294afcb31dcbf2716e499fa068979af558c03e5d1b3d33c5",
+                "classed_node_count": 1030,
                 "shard_pairs_sha256": (
-                    "705b15391e26f5ddfdab3439bdcc2fe01fa71e4478d57f4ae5c3a5621fb8f81d"
+                    "eb5253c0afa98c4dfd9e6f86ea1cd56537a33c56d2e67856d12d2ad3ffe72f1b"
                 ),
             },
             "junit-shard-9": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49979261287,
                 "shard_index": 9,
-                "job_id": 154038060573,
+                "job_id": 154056263904,
                 "job_conclusion": "success",
-                "artifact_id": 17080300859,
-                "zip_sha256": "ff93831e75d6d52c1765ea300bcf1a7b8a37e20a704ee3765a5cce6e8bed4442",
-                "xml_sha256": "f6ef976953e4f55c1337ec83411b1a9f8c3332758b13d39a578bd8af87213128",
-                "classed_node_count": 1025,
+                "artifact_id": 17082742005,
+                "zip_sha256": "bf5b01a22c868904e92a9c98607c1cd2922188ea8168d69dfee4bb5c9f4a05a3",
+                "xml_sha256": "acb21d20a3eb5f39d86ed015deb39793f36c435175b07d19578b6571fe7ca5bd",
+                "classed_node_count": 1029,
                 "shard_pairs_sha256": (
-                    "0cceb339cfe24abf4f7817066393ad5753adfa216a4480107c55753e21cc4ae0"
+                    "10a1f7971c577b1f9a21361017b5ee24b094ebe2b5bc3f669da5b86e28f12b1e"
                 ),
             },
             "junit-shard-10": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49979261287,
                 "shard_index": 10,
-                "job_id": 154038060396,
+                "job_id": 154056263862,
                 "job_conclusion": "success",
-                "artifact_id": 17079669574,
-                "zip_sha256": "688f04f5eef34b0392cd8df4eff147ca6748ccb5b441e2bb193e21f0569284ad",
-                "xml_sha256": "30d7e5bf5df06581cb6a0dc817995bbd3ef1aa960edb3ad9c90939eb8984a678",
-                "classed_node_count": 1025,
+                "artifact_id": 17082621274,
+                "zip_sha256": "b0b09825d4aedc821074bc447afca2796b417ff769bb026fb8c4e8a6e0cf0685",
+                "xml_sha256": "2fee9bd5b4fcdf6acb911e334086f56ca8d3c3649e44065bf5f2b69db039daed",
+                "classed_node_count": 1029,
                 "shard_pairs_sha256": (
-                    "6a0cc816dd0e00143c242f0fc261941e82526cb33ee84d519da8aa522599b80a"
+                    "1e4981ddc9d3f993f02027a2dc003a811291a1ab0a2eb468ab5672ab092b3225"
                 ),
             },
         },
-        "provenance_sha256": "88b4f52eb1e153a7c7aa5e97de8841a0c546b4598e4003b0fcadbb9125e4f762",
+        "provenance_sha256": "7a951d82324ce4308b565c472989e0e1a224d9e1a425db3a70c4e31147692f95",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
+        "command": (
+            "TZ=UTC TIKTOKEN_CACHE_DIR=/tmp/empty-tiktoken python -m pytest -p no:xdist -p "
+            "no:cacheprovider --junitxml=.github/test-durations-delta.xml tests/test_sota_u"
+            "pstream_convergence_gate.py tests/test_wave37_unified_diff_eval_corpus.py test"
+            "s/test_w38_omniroute_13key_framework_wiring.py -q --tb=short && sed -i '' -E '"
+            's/ hostname="[^"]*"//\' .github/test-durations-delta.xml'
+        ),
         "conclusion": "success",
-        "measured_at": "2026-12-17T05:05:09Z",
-        "base_pair_count": 10292,
-        "base_pairs_sha256": "433d4805445fc6fb185ec11956a1a9e712c2a0452c73c2113e99ad809312c012",
-        "unchanged_pair_count": 10292,
+        "measured_at": "2026-12-17T05:26:40.768183Z",
+        "base_pair_count": 10308,
+        "base_pairs_sha256": "1e6eef04af87e09c7c6e2bf026d113432c16c8974388dadc7444d917928bbe4e",
+        "unchanged_pair_count": 10308,
         "added_node_ids": [
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[GEMINI-3.8-FLASH]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[GEMINI-3.8-FLASH]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[claude-3-5-haiku-latest]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[claude-3-5-haiku-latest]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[claude-4-sonnet]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[claude-4-sonnet]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[claude-haiku-4-5-20251001]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[claude-haiku-4-5-20251001]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[claude-haiku-4-5]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[claude-haiku-4-5]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[claude-opus-4-6]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[claude-opus-4-6]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[claude-sonnet-4-5-20250929]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[claude-sonnet-4-5-20250929]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gemini-3-flash]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gemini-3-flash]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gemini-3-pro-preview]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gemini-3-pro-preview]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gemini-3.5-flash-lite]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gemini-3.5-flash-lite]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gpt-5-codex]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gpt-5-codex]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gpt-5-mini]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gpt-5-mini]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gpt-5.4]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gpt-5.4]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gpt-5]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gpt-5]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gpt-6.2-astra]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gpt-6.2-astra]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gpt-6.2]"
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gpt-6.2]"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_both_safety_manifests_requi"
-                "red_and_review_fence_checked"
+                "tests/test_sota_upstream_convergence_gate.py::test_both_safety_manifests_r"
+                "equired_and_review_fence_checked"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_clean_repo_passes_zero_exit"
-                "_and_structured_json"
+                "tests/test_sota_upstream_convergence_gate.py::test_clean_repo_passes_zero_"
+                "exit_and_structured_json"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_cooldown_override_active_be"
-                "fore_expiry_and_expired_on_expiry_date"
+                "tests/test_sota_upstream_convergence_gate.py::test_cooldown_override_activ"
+                "e_before_expiry_and_expired_on_expiry_date"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_cooldown_override_midday_ti"
-                "mestamp_iso_duration_and_overflow"
+                "tests/test_sota_upstream_convergence_gate.py::test_cooldown_override_midda"
+                "y_timestamp_iso_duration_and_overflow"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_gate_zero_self_invention_st"
-                "dlib_pyyaml_only_zero_custom_parsers_and_zero_asserts"
+                "tests/test_sota_upstream_convergence_gate.py::test_gate_zero_self_inventio"
+                "n_stdlib_pyyaml_only_zero_custom_parsers_and_zero_asserts"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_git_ls_files_respects_gitig"
-                "nore_and_ignores_untracked_local_files"
+                "tests/test_sota_upstream_convergence_gate.py::test_git_ls_files_respects_g"
+                "itignore_and_ignores_untracked_local_files"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_live_worktree_safety_invari"
-                "ants_hermetic"
+                "tests/test_sota_upstream_convergence_gate.py::test_live_worktree_safety_in"
+                "variants_hermetic"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_p0_structured_configs_and_d"
-                "eclarative_ast_grep_never_downgraded"
+                "tests/test_sota_upstream_convergence_gate.py::test_p0_structured_configs_a"
+                "nd_declarative_ast_grep_never_downgraded"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_report_only_downgrades_p1_o"
-                "nly_cli_validation_and_minus_o_subprocess"
+                "tests/test_sota_upstream_convergence_gate.py::test_report_only_downgrades_"
+                "p1_only_cli_validation_and_minus_o_subprocess"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_secret_files_never_opened_a"
-                "nd_root_anchored_ignores"
+                "tests/test_sota_upstream_convergence_gate.py::test_secret_files_never_open"
+                "ed_and_root_anchored_ignores"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_stale_otel_scope_version_vi"
-                "a_pyyaml_allowlist_and_anchors"
+                "tests/test_sota_upstream_convergence_gate.py::test_stale_otel_scope_versio"
+                "n_via_pyyaml_allowlist_and_anchors"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_target_claude_version_overr"
-                "ide_still_flags_corrupt_harness_manifest"
+                "tests/test_sota_upstream_convergence_gate.py::test_target_claude_version_o"
+                "verride_still_flags_corrupt_harness_manifest"
             ),
             (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_active_positions_track_cons"
-                "istency_and_fail_closed_missing_floors"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_all_fail_closed_g"
+                "uards_hold_under_python_dash_o"
             ),
             (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_empty_missing_and_corrupt_m"
-                "anifests_fail_closed_gracefully"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_googl"
+                "e_unblocked_and_enforces_key_and_endpoint_isolation"
             ),
             (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_full_cockpit_snapshot_track"
-                "s_safety_optuna_and_tv_blueprint"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_endpoint_rea"
+                "chable_supports_loopback_omniroute_and_never_probes_broker_ports"
             ),
             (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_promotion_gate_nyse_calenda"
-                "r_zero_preservation_and_fallbacks"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[anthropic/claude-haiku-5"
+                "-5-anthropic-anthropic/claude-haiku-5-5-openai/anthropic/claude-haiku-5-5]"
             ),
             (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_rule612_subpenny_and_penny_"
-                "delegation_plus_redaction_and_risk_tamper"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[anthropic/claude-opus-5-"
+                "5-anthropic-anthropic/claude-opus-5-5-openai/anthropic/claude-opus-5-5]"
             ),
             (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_side_normalization_buy_sell"
-                "_short_stop_and_fail_closed_unknown"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[anthropic/claude-sonnet-"
+                "5-5-anthropic-anthropic/claude-sonnet-5-5-openai/anthropic/claude-sonnet-5"
+                "-5]"
             ),
             (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_tab5_midpoint_shadow_fail_c"
-                "losed_unavailable_and_w39e_scoreboard"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[gemini/gemini-4-carbon-g"
+                "oogle-gemini/gemini-4-carbon-openai/gemini/gemini-4-carbon]"
             ),
             (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_tab5_midpoint_shadow_json_d"
-                "uckdb_and_corrupt_fail_closed"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[gemini/gemini-4-hydrogen"
+                "-google-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]"
             ),
             (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_zero_asserts_ast_hygiene_an"
-                "d_marimo_notebook_contract"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[gemini/gemini-4-neon-goo"
+                "gle-gemini/gemini-4-neon-openai/gemini/gemini-4-neon]"
             ),
             (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_frontier_promptfoo_"
-                "configs_are_zero_legacy_and_schema_valid"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[google/gemini-4-hydrogen"
+                "-google-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]"
             ),
             (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_legacy_model_regex_"
-                "catches_all_retired_families_and_allows_frontier"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[openai/gpt-6.3-astra-ope"
+                "nai-openai/gpt-6.3-astra-openai/openai/gpt-6.3-astra]"
             ),
             (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_promptfoo_decision_"
-                "and_api_bank_runbook_promote_frontier_models"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_ke"
+                "y_precedence_and_no_ambient_openai_key_leak"
             ),
             (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_risk_kernel_sha256_"
-                "immutable"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_no"
+                "rmalizes_root_url_and_defaults_4096_floor"
             ),
             (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_sota_eval_builder_w"
-                "orkflow_security_and_contract"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_fallback_oauth_nonloopback_live_ports_and_card_fallback"
             ),
             (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_zero_banned_wrapper"
-                "s_in_workflows_and_new_eval_surfaces"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[aihorde/anything-Permissio"
+                "nError]"
             ),
             (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_zero_new_legacy_mod"
-                "el_ratchet_across_repo"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-3-5-haiku"
+                "-latest-ValueError]"
             ),
             (
-                "tests/test_wave37_unified_diff_eval_corpus.py::test_corpus_structure_syntax_va"
-                "lidity_and_zero_blinding_leaks"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-fable-5-2"
+                "-PermissionError]"
             ),
             (
-                "tests/test_wave37_unified_diff_eval_corpus.py::test_mechanism_coupled_grader_r"
-                "ejects_decoy_and_accepts_genuine_catches"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-fable-5-2"
+                "-high-PermissionError]"
             ),
             (
-                "tests/test_wave37_unified_diff_eval_corpus.py::test_meter_and_grade_contains_z"
-                "ero_assert_statements"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-fable5-2-"
+                "PermissionError]"
             ),
             (
-                "tests/test_wave37_unified_diff_eval_corpus.py::test_review_md_upgrade_patch_do"
-                "c_covers_all_three_target_contracts"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-fable_5_2"
+                "-PermissionError]"
             ),
             (
-                "tests/test_wave37_unified_diff_eval_corpus.py::test_reviewer_model_policy_bloc"
-                "ks_legacy_fable_combo_low_hydrogen_and_short_output"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-opus-4-8-"
+                "ValueError]"
             ),
             (
-                "tests/test_wave37_unified_diff_eval_corpus.py::test_worst_case_decimal_budget_"
-                "guard_mathematically_prevents_overshoot"
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-sonnet-4-"
+                "6-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/gpt-6.3-astra-Va"
+                "lueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[auto/best-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[cfp/free-model-PermissionE"
+                "rror]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[claude-fable-5-2-Permissio"
+                "nError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[combo/best-reasoning-Permi"
+                "ssionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[ddgw/free-model-Permission"
+                "Error]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[dva/free-model-PermissionE"
+                "rror]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[gemini/AIzaFakeGoogleApiKe"
+                "y123-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[gemini/claude-opus-5-5-Val"
+                "ueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[gemini/gemini-3-pro-image-"
+                "preview-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[gemini/gemini-3.5-flash-li"
+                "te-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[gemini/gemini-3.8-flash-Va"
+                "lueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[google:combo/fast-Permissi"
+                "onError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/auto/best-coding-Pe"
+                "rmissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/auto/best-reasoning"
+                "-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/claude.fable-Permis"
+                "sionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/combo/best-Permissi"
+                "onError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/gemini-4-hydrogen-V"
+                "alueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/gpt-4o-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/gpt-5-mini-ValueErr"
+                "or]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/gpt-5.4-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/gpt-6.2-sol-ValueEr"
+                "ror]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/o3-mini-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/sk-secret-key-leak-"
+                "ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[sk-secret-like-model-Value"
+                "Error]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_reflection_a"
+                "nd_gepa_offline_omniroute_receipts_and_preflight_guards"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[-1]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[0]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[1024]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[1300]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[4095]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[512]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[65537]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[True]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[anthropic-an"
+                "thropic/claude-haiku-5-5-3765-2182-expected_usd6]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[anthropic-an"
+                "thropic/claude-opus-5-5-1000-500-expected_usd4]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[anthropic-an"
+                "thropic/claude-sonnet-5-5-1000-500-expected_usd5]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[google-gemin"
+                "i/gemini-4-carbon-1000-500-expected_usd2]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[google-gemin"
+                "i/gemini-4-hydrogen-3092-4011-expected_usd0]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[google-gemin"
+                "i/gemini-4-neon-1000-500-expected_usd1]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[openai-opena"
+                "i/gpt-6.3-astra-1000-500-expected_usd3]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_astra_explicit_zero_cache_writes_exact_decimal"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_direct"
+                "_google_unblocked_and_fail_closed_guards"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_binds_key_env_var_and_rejects_base_url_env_drift"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_direct_admits_all_3_paid_families[anthropic-anthropic/claude-opus-5-5-"
+                "anthropic/claude-opus-5-5-openai-api/omniroute/anthropic/claude-opus-5-5]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_direct_admits_all_3_paid_families[anthropic-claude-haiku-5-5-anthropic"
+                "/claude-haiku-5-5-openai-api/omniroute/anthropic/claude-haiku-5-5]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_direct_admits_all_3_paid_families[google-gemini-4-neon-gemini/gemini-4"
+                "-neon-openai-api/omniroute/gemini/gemini-4-neon]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_direct_admits_all_3_paid_families[google-gemini/gemini-4-hydrogen-gemi"
+                "ni/gemini-4-hydrogen-openai-api/omniroute/gemini/gemini-4-hydrogen]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_direct_admits_all_3_paid_families[openai-openai/gpt-6.3-astra-openai/g"
+                "pt-6.3-astra-openai-api/omniroute/openai/gpt-6.3-astra]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[anthropic-anthropic/"
+                "claude-fable-5-2-high-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[anthropic-claude-3-5"
+                "-haiku-latest-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[anthropic-claude-fab"
+                "le-5-2-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[anthropic-claude-fab"
+                "le5-2-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[anthropic-claude-son"
+                "net-4-6-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[google-combo/best-Pe"
+                "rmissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[google-gemini-3.5-fl"
+                "ash-lite-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[google-gemini-3.8-fl"
+                "ash-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[google-gemini/AIzaFa"
+                "keGoogleKey-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[openai-gemini/gemini"
+                "-4-hydrogen-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[openai-gpt-5-mini-Va"
+                "lueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[openai-gpt-6.2-sol-V"
+                "alueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[openai-openai/auto/b"
+                "est-reasoning-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[openai-openai/sk-sec"
+                "ret-key-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_reject"
+                "s_sub_4096_nonloopback_fallback_and_card_fallback"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_zero_litellm_impo"
+                "rts_in_wired_framework_modules"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_corpus_structure_synta"
+                "x_validity_and_zero_blinding_leaks"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_mechanism_coupled_grad"
+                "er_rejects_decoy_and_accepts_genuine_catches"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_meter_and_grade_contai"
+                "ns_zero_assert_statements"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_review_md_upgrade_patc"
+                "h_doc_covers_all_three_target_contracts"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_reviewer_model_policy_"
+                "blocks_legacy_fable_combo_low_hydrogen_and_short_output"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_worst_case_decimal_bud"
+                "get_guard_mathematically_prevents_overshoot"
             ),
         ],
         "removed_node_ids": [],
-        "command": (
-            ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
-            "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_sota_upstream_convergence_gate.py "
-            "tests/test_wave36_post_alert_sota_cockpit.py "
-            "tests/test_wave36_zero_legacy_and_eval_builder_ci.py "
-            "tests/test_wave37_unified_diff_eval_corpus.py"
-        ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "a3ae2a9a53786d5818a16637578252284d977d667bd0361d9079aa3649bd7897",
-        "delta_pairs_sha256": "1a76c711dfb2301e2cb16bfecaffa414759aa1a683ae8ff5fc8fd054ec82eaa9",
+        "junit_xml_sha256": "3d121b8880684e425b6b4a9147e17a13320efd19049b160b4361d02d3e01da88",
+        "delta_pairs_sha256": "0ceda0ffd2dfe289020add82296fe8d4cfe34a327415aaba7c1fd830d416f194",
     },
-    "pair_count": 10342,
-    "pairs_sha256": "2009d82ac8fa4310396cba9f75448f0f524587ddb4d8c51f3c225c98d641f73e",
-    "provenance_sha256": "66a86ea4752ce3c9ee176e934e8825895a2653d8c4a9452e5cd211395c84a609",
+    "pair_count": 10429,
+    "pairs_sha256": "06d97a61cb10adbbd42cf69e5e45c3d055294322d5173244fa902b4f962c69e0",
+    "provenance_sha256": "ffaced0cf1c1d49f8ea591e240e953f6505326806e4a3bb76b0fc3d1c446bed2",
 }
 
 
