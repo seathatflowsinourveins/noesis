@@ -1,14 +1,29 @@
-"""Wave 36 Unified SOTA Frameworks & Credits-Only Banked-API Seamless Powering Router.
+"""Wave 37 Unified SOTA Frameworks & 13-Key Credits-Only Banked-API Power Router.
 
 Strictly off-hot-path, zero-self-invention routing control plane that maps all 9 pinned
 upstream SOTA frameworks (`pydantic-ai`, `dspy`, `mlflow`, `inspect-ai`, `promptfoo`,
-`dbos`, `dagster`, `google-genai`, and `edgartools` RAG + `jev-decision-cards`) onto
-verified credits-only banked-API pools and native CLI/OAuth seats with `$0.00` card
-fallback.
+`dbos`, `dagster`, `google-genai`, and `edgartools` RAG + 3-Lab `ADR-0048` JEV Frontier
+Ensemble) onto verified credits-only banked-API pools (all 13 active OmniRoute `:20128`
+API keys across Google/OpenAI/Anthropic + direct-SDK `WSL-G01`) and native CLI/OAuth
+seats with `$0.00` card fallback.
 
 Design & security invariants (all fail-closed, zero `assert` statements for `python -O`):
 - Safety locks: `paper_only=True`, `LIVE_EXECUTION_ENABLED=false`, `order_eligible=False`,
   `MAC_BROKER_PORTS=0`, `credits_only_fail_closed=True`, `card_fallback_usd=Decimal("0.00")`.
+- Repo-canonical `omniroute-direct` API-key-only transport contract (matching
+  `evals/decimal_meter.py:624-771`, `docs/adr/ADR-0048.md:791`, `mac ADR-0004`, and
+  `agy dispatch_route.py:1166`):
+  - ALLOWED: Loopback `http://127.0.0.1:20128/v1` strictly for paid API-key pools
+    (`auth_type="apikey"`, `omniroute_emergency_fallback=False`,
+    `combo_routing_permitted=False`, `pool_ledger_required=True`) using explicit
+    non-combo frontier model slugs (`gemini/gemini-4-hydrogen`, `gemini/gemini-4-neon`,
+    `gemini/gemini-embedding-2`, `openai/gpt-6.3-astra`, `anthropic/claude-opus-5-5`,
+    `anthropic/claude-haiku-5-5`) with credits-only `PoolLedger` metering.
+  - HARD-BLOCKED: Any `combo/*` or `auto/*` route, any consumer OAuth/subscription seat
+    proxied through `:20128`, any non-loopback host (`0.0.0.0`/LAN/public IP), any
+    `litellm` transport, any legacy model ID (`gemini-3*`, `gpt-6.2*`, `gpt-5*`,
+    `claude-3/4`, `opus-4*`, `sonnet-4*`, `haiku-4*`), and any `claude-fable-5-2` route
+    above the 50% interactive Fable-only cap (or `0%` on all paid API / OmniRoute pools).
 - Complete-by-construction manifest validation: `validate_routing_plan(manifest)` rejects
   unknown keys, re-hashes `src/tier0_sota/risk.py` on disk when in-repo, rehydrates
   embedded `PoolRegistry` + `FrameworkWorkloadSpec` inputs through full Pydantic & domain
@@ -20,17 +35,21 @@ Design & security invariants (all fail-closed, zero `assert` statements for `pyt
 - Live wall-clock TTL (`<= 24h`) with explicit replay gating: `wall_clock` registries
   always evaluate freshness against current UTC time; historical `--as-of` timestamps
   outside TTL require explicit `--replay` and stamp `"as_of_source": "explicit_replay"`.
-- Unique credential/seat custody: globally unique `env_var_name` on banked pools and
-  unique per-provider allowlisted `cli_profile_prefix` + `seat_label` on native seats.
-- Authoritative model allowlist + legacy denylist: exact canonical SOTA IDs required at
-  pool/workload boundaries (no gateway-prefix laundering), zero legacy models, zero
-  `litellm`, zero OmniRoute proxying.
-- Wave 35 Gemini-4 thinking-token floor: unconditionally refuses generative `gemini-4-*`
-  with `max_output_tokens < 4096` (single-case) or `< 8192` (multi-symbol synthesis/batch),
-  while permitting `gemini-embedding-2` strictly with `max_output_tokens=0` & `3072-d`.
+- Unique credential/seat custody & coupled shared-credit ceilings: globally unique
+  `env_var_name` across direct banked pools, unique `(provider, env_var_name)` and
+  `(provider, key_name)` across OmniRoute pools, coupled shared-credit ceiling
+  between `OMNI-GEMINI-5X` and members `WSL-G01..G05`, and unique per-provider allowlisted
+  `cli_profile_prefix` + `seat_label` on native seats.
+- Thinking-token output floors: unconditionally refuses generative `gemini-4-*` with
+  `max_output_tokens < 4096` (single-case) or `< 8192` (multi-symbol synthesis/batch),
+  permits `gemini-embedding-2` strictly with `max_output_tokens=0` & `3072-d`, AND
+  enforces `max_output_tokens >= 4096` on Anthropic `claude-opus-5-5` / `claude-haiku-5-5`
+  multi-symbol JSON / batch routes (per Wave 37 live proof where `1300` truncated
+  `opus-5-5` at `finish=length` due to `500` adaptive reasoning tokens).
 - Credits-only ceiling: fixed 28-digit `Decimal` context, per-route 5-dp quantization,
-  `ROUND_DOWN` budget ceilings, explicit positive caps, and `>= $25.00` safety floor on
-  both banked-API and promo-credit pools (`$0.00` card spend).
+  `ROUND_DOWN` budget ceilings, explicit positive caps, and `>= $25.00` safety floor per
+  active key (`$125` on 5-key Gemini, `$150` on 6-key OpenAI, `$50` on 2-key Anthropic)
+  with strictly `$0.00` card spend.
 - Fable-only `<= 50%` weekly cap: blocks `claude-fable-5-2` whenever
   `fable_weekly_pct >= 50.0` (requiring full `PoolRegistry` for registry-wide max clamping)
   while explicitly permitting `claude-opus-5-5` under its own independent weekly budget.
@@ -68,12 +87,13 @@ from urllib.parse import urlsplit
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-SCHEMA_VERSION: str = "tier0.sota-frameworks-power-router.v1"
-DEFAULT_SNAPSHOT_DATE_UTC: str = "2026-12-16"
-DEFAULT_SNAPSHOT_AS_OF_UTC: str = "2026-12-16T21:44:16Z"
+SCHEMA_VERSION: str = "tier0.sota-frameworks-power-router.v2"
+DEFAULT_SNAPSHOT_DATE_UTC: str = "2026-12-17"
+DEFAULT_SNAPSHOT_AS_OF_UTC: str = "2026-12-17T01:47:26Z"
 DEFAULT_MAX_VERIFICATION_AGE_HOURS: int = 24
 MAX_ALLOWED_VERIFICATION_AGE_HOURS: int = 24
 MAX_POOL_MONEY_USD: Decimal = Decimal("100000000.00")
+MAX_ACTIVE_KEYS_PER_POOL: int = 64
 
 IMMUTABLE_RISK_PATH: str = "src/tier0_sota/risk.py"
 IMMUTABLE_RISK_SHA256: str = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -85,7 +105,18 @@ MAC_BROKER_PORTS: Literal[0] = 0
 CREDITS_ONLY_FAIL_CLOSED: Literal[True] = True
 CARD_FALLBACK_USD: Decimal = Decimal("0.00")
 LOOPBACK_HOST: str = "127.0.0.1"
-FORBIDDEN_LOCAL_PORTS: frozenset[int] = frozenset({4001, 4002, 7496, 7497, 8796, 8798, 20128})
+FORBIDDEN_BROKER_PORTS: frozenset[int] = frozenset({4001, 4002, 7496, 7497, 8796, 8798})
+OMNIROUTE_LOOPBACK_PORT: int = 20128
+FORBIDDEN_LOCAL_PORTS: frozenset[int] = FORBIDDEN_BROKER_PORTS | {OMNIROUTE_LOOPBACK_PORT}
+OMNIROUTE_DIRECT_ENDPOINT: str = "http://127.0.0.1:20128/v1"
+OMNIROUTE_MASTER_API_KEY_ENV: str = "OMNIROUTE_MASTER_API_KEY"
+OMNIROUTE_PROVIDER_PREFIXES: Mapping[str, str] = MappingProxyType(
+    {
+        "google": "gemini",
+        "openai": "openai",
+        "anthropic": "anthropic",
+    }
+)
 
 DEFAULT_POOL_SAFETY_FLOOR_USD: Decimal = Decimal("25.00")
 DEFAULT_DAILY_BUDGET_CAP_USD: Decimal = Decimal("20.00")
@@ -100,6 +131,9 @@ GEMINI4_SINGLE_CASE_MIN_OUTPUT_TOKENS: int = 4096
 GEMINI4_MULTI_SYMBOL_MIN_OUTPUT_TOKENS: int = 8192
 GEMINI4_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
 GEMINI_EMBEDDING_2_DIMENSIONS: int = 3072
+OPUS55_MULTI_SYMBOL_MIN_OUTPUT_TOKENS: int = 4096
+HAIKU55_MULTI_SYMBOL_MIN_OUTPUT_TOKENS: int = 4096
+OPUS55_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
 
 _REVIEW_BANKED_WORST_CASE_INPUT_TOKENS: int = 20_000
 _REVIEW_BANKED_WORST_CASE_OUTPUT_TOKENS: int = 4096
@@ -155,6 +189,7 @@ ALLOWED_MANIFEST_TOP_KEYS: frozenset[str] = frozenset(
         "pool_inventory_summary",
         "framework_routing_matrix",
         "cross_family_mirror_workloads",
+        "adr0048_jev_frontier_ensemble",
         "pool_budget_summary",
         "totals",
         "opposite_family_review_matrix",
@@ -166,14 +201,47 @@ ALLOWED_MANIFEST_TOP_KEYS: frozenset[str] = frozenset(
 )
 
 _POOL_ID_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,63}$")
+_KEY_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _FNOX_PROFILE_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 _ENV_VAR_NAME_RE = re.compile(r"^[A-Z][A-Z0-9_]{1,63}$")
+_OMNIROUTE_ENV_VAR_RE = re.compile(r"^OMNIROUTE_[A-Z0-9_]*API_KEY$")
 _VERSION_PIN_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*==\d+(?:\.\d+)*$")
 _REPO_ENTRYPOINT_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{1,159}$")
 _CLI_PROFILE_PREFIX_RE = re.compile(r"^([A-Z][A-Z0-9_]{1,31})=([A-Za-z0-9_./~-]{1,64})$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _LITELLM_RE = re.compile(r"(?i)(?:^|[^a-z0-9])lite[-_]?llm(?:$|[^a-z0-9])")
 _OMNIROUTE_RE = re.compile(r"(?i)(?:omni[-_]?route|127\.0\.0\.1:20128|localhost:20128|:20128\b)")
+_COMBO_OR_AUTO_ROUTE_RE = re.compile(r"(?i)(?:^|[/:@])(?:combo|auto)(?:[/:@]|$)")
+_URL_IN_CMD_RE = re.compile(r"https?://[^\s'\"]+")
+_FORBIDDEN_OMNIROUTE_CMD_RE = re.compile(
+    r"(?i)(?:OMNIROUTE_EMERGENCY_FALLBACK\s*=\s*(?!false(?:\s|$))|"
+    r"OMNIROUTE_(?:USE_OAUTH|OAUTH_FALLBACK|AUTH_MODE)\s*=|"
+    r"(?:^|[\s'\"/:=,])(?:combo|auto)/)"
+)
+_FORBIDDEN_OMNIROUTE_NAMESPACES: frozenset[str] = frozenset(
+    {
+        "combo",
+        "auto",
+        "dva",
+        "devin-cli-agentic",
+        "cfp",
+        "cloudflare-playground",
+        "aihorde",
+        "ddgw",
+        "duckduckgo-web",
+        "veoaifree-web",
+        "veo-free",
+        "minimax-code",
+        "mmcode",
+        "uncloseai",
+        "unc",
+        "oauth",
+        "openrouter",
+        "bedrock",
+        "vertex",
+        "litellm",
+    }
+)
 _SECRET_LEAK_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("google_api_key_pattern", re.compile(r"AIza[0-9A-Za-z_-]{20,}")),
     ("google_oauth_token_pattern", re.compile(r"(?<![A-Za-z0-9])ya29\.[0-9A-Za-z_-]{20,}")),
@@ -203,10 +271,17 @@ _LEGACY_MODEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         re.compile(r"(?:^|[^a-z0-9])gemini-(?:pro|flash|ultra|nano)(?:-|$)"),
     ),
     ("gemini-embedding-001", re.compile(r"(?:^|[^a-z0-9])gemini-embedding-001(?:$|[.\-_])")),
+    (
+        "gemini-embedding-2-preview",
+        re.compile(r"(?:^|[^a-z0-9])gemini-embedding-2-preview(?:$|[.\-_])"),
+    ),
     ("gpt-6.2*", re.compile(r"(?:^|[^a-z0-9])gpt-6\.[012](?:[.\-_/]|$)")),
     ("gpt-5*", re.compile(r"(?:^|[^a-z0-9])gpt-5(?:[.\-_/]|$)")),
     ("gpt-4*", re.compile(r"(?:^|[^a-z0-9])(?:chat)?gpt-4(?:[.\-_/o]|$)")),
     ("gpt-3*", re.compile(r"(?:^|[^a-z0-9])gpt-3(?:5|[.\-_/]|$)")),
+    ("dall-e-3", re.compile(r"(?:^|[^a-z0-9])dall-e-3(?:[.\-_/]|$)")),
+    ("text-embedding-ada-002", re.compile(r"(?:^|[^a-z0-9])text-embedding-ada-002(?:[.\-_/]|$)")),
+    ("whisper-1", re.compile(r"(?:^|[^a-z0-9])whisper-1(?:[.\-_/]|$)")),
     ("openai-o-series-legacy", re.compile(r"(?:^|[^a-z0-9])o[134](?:-|$)")),
     ("claude-3*", re.compile(r"(?:^|[^a-z0-9])claude-3(?:[.\-_/]|$)")),
     ("claude-4*", re.compile(r"(?:^|[^a-z0-9])claude-4(?:[.\-_/]|$)")),
@@ -255,11 +330,11 @@ class LegacyModelBlockedError(PowerRouterError):
 
 
 class ForbiddenTransportError(PowerRouterError):
-    """Raised when `litellm`, OmniRoute proxying, or invalid endpoint/transport is requested."""
+    """Raised when `litellm`, OAuth proxying, `combo/*`, or invalid endpoint/transport is used."""
 
 
 class ThinkingTokenFloorError(PowerRouterError):
-    """Raised when a Gemini-4 route violates Wave 35 mandatory thinking-token output floors."""
+    """Raised when Gemini-4 or Opus-5.5 multi-symbol routes violate output-token floors."""
 
 
 class FablePolicyViolationError(PowerRouterError):
@@ -310,9 +385,10 @@ class PoolKind(StrEnum):
 
 
 class TransportMode(StrEnum):
-    """Allowed transport mechanisms (zero `litellm`, zero OmniRoute proxying)."""
+    """Allowed transport mechanisms (zero `litellm`, zero consumer-OAuth proxying)."""
 
     DIRECT_API_KEY = "direct_api_key"
+    OMNIROUTE_DIRECT = "omniroute-direct"
     NATIVE_CLI_OAUTH = "native_cli_oauth"
     LOCAL_LOOPBACK = "local_loopback"
 
@@ -327,6 +403,7 @@ class RouteOutcome(StrEnum):
 
 
 AsOfSource = Literal["wall_clock", "explicit_replay"]
+AuthType = Literal["apikey", "native_oauth", "local_none"]
 
 
 # --- Clock, Exact Decimal, Timestamp & Hygiene Validation Helpers ----------------------------
@@ -503,6 +580,11 @@ def normalize_model_identifier(model: str) -> str:
         raise PowerRouterError("model must be a non-empty single-line string")
     if _LITELLM_RE.search(raw):
         raise ForbiddenTransportError(f"litellm transport/prefix is hard-blocked: {model!r}")
+    if _COMBO_OR_AUTO_ROUTE_RE.search(raw):
+        raise ForbiddenTransportError(
+            f"combo/* and auto/* routing slugs are hard-blocked (explicit non-combo frontier "
+            f"model IDs required): {model!r}"
+        )
     stem = raw.lower()
     if "/" in stem:
         segments = [seg.strip() for seg in stem.split("/") if seg.strip()]
@@ -574,6 +656,17 @@ APPROVED_MODEL_VENDOR: Mapping[str, VendorFamily] = MappingProxyType(
     }
 )
 
+APPROVED_OMNIROUTE_MODEL_SLUGS: Mapping[str, VendorFamily] = MappingProxyType(
+    {
+        "gemini/gemini-4-neon": VendorFamily.GOOGLE,
+        "gemini/gemini-4-hydrogen": VendorFamily.GOOGLE,
+        "gemini/gemini-embedding-2": VendorFamily.GOOGLE,
+        "openai/gpt-6.3-astra": VendorFamily.OPENAI,
+        "anthropic/claude-opus-5-5": VendorFamily.ANTHROPIC,
+        "anthropic/claude-haiku-5-5": VendorFamily.ANTHROPIC,
+    }
+)
+
 
 def _require_exact_canonical_model_id(model: str) -> str:
     """Require exact canonical approved model ID (prevents gateway-prefix laundering)."""
@@ -584,6 +677,92 @@ def _require_exact_canonical_model_id(model: str) -> str:
             "(gateway prefixes like openrouter/, bedrock/, vertex/ are forbidden)."
         )
     return model
+
+
+def format_omniroute_model_slug(provider: VendorFamily | str, model: str) -> str:
+    """Format and validate an explicit non-combo OmniRoute paid API-key model slug."""
+    if isinstance(provider, VendorFamily):
+        vendor = provider
+    elif isinstance(provider, str):
+        try:
+            vendor = VendorFamily(provider.strip().lower())
+        except ValueError as exc:
+            raise PowerRouterError(
+                f"Unsupported provider for OmniRoute slug: {provider!r}"
+            ) from exc
+    else:
+        raise PowerRouterError(f"Invalid provider type: {type(provider).__name__}")
+    canonical = _require_exact_canonical_model_id(model)
+    if is_fable_model(canonical):
+        raise FablePolicyViolationError(
+            f"Fable model {model!r} is strictly forbidden on OmniRoute paid API pools (0% Fable)."
+        )
+    actual_vendor = model_vendor_family(canonical)
+    if actual_vendor != vendor:
+        raise PowerRouterError(
+            f"Provider {vendor.value!r} cannot format {actual_vendor.value!r} model {model!r}."
+        )
+    slug = f"{OMNIROUTE_PROVIDER_PREFIXES[vendor.value]}/{canonical}"
+    if APPROVED_OMNIROUTE_MODEL_SLUGS.get(slug) != vendor:
+        raise ForbiddenTransportError(
+            f"Model slug {slug!r} is not admitted in APPROVED_OMNIROUTE_MODEL_SLUGS."
+        )
+    return slug
+
+
+def validate_omniroute_model_slug(
+    slug: str,
+    *,
+    provider: VendorFamily | str | None = None,
+) -> tuple[VendorFamily, str]:
+    """Validate an explicit non-combo OmniRoute paid API-key model slug fail-closed."""
+    if not isinstance(slug, str) or not slug:
+        raise ForbiddenTransportError(f"OmniRoute model slug must be a non-empty string: {slug!r}")
+    _reject_control_or_whitespace(slug, field_name="omniroute_model_slug")
+    _validate_no_secret_pattern(slug, field_name="omniroute_model_slug")
+    if _LITELLM_RE.search(slug):
+        raise ForbiddenTransportError(f"litellm prefix forbidden in OmniRoute slug: {slug!r}")
+    if _COMBO_OR_AUTO_ROUTE_RE.search(slug):
+        raise ForbiddenTransportError(
+            f"combo/* and auto/* routes are hard-blocked on omniroute-direct: {slug!r}"
+        )
+    lowered = slug.lower()
+    if "/" in lowered:
+        namespace = lowered.split("/", 1)[0]
+        if namespace in _FORBIDDEN_OMNIROUTE_NAMESPACES:
+            raise ForbiddenTransportError(
+                f"Forbidden OmniRoute namespace {namespace!r} in model slug {slug!r} "
+                "(paid API-key frontier namespaces gemini/, openai/, anthropic/ only)."
+            )
+    validate_no_legacy_model(slug)
+    if is_fable_model(slug):
+        raise FablePolicyViolationError(
+            f"Fable model {slug!r} is strictly forbidden on OmniRoute paid API pools (0% Fable)."
+        )
+    vendor = APPROVED_OMNIROUTE_MODEL_SLUGS.get(slug)
+    if vendor is None:
+        raise ForbiddenTransportError(
+            f"OmniRoute model slug {slug!r} is not an exact admitted non-combo frontier slug "
+            f"(allowed: {sorted(APPROVED_OMNIROUTE_MODEL_SLUGS)})."
+        )
+    if provider is not None:
+        if isinstance(provider, VendorFamily):
+            expected_vendor = provider
+        elif isinstance(provider, str):
+            try:
+                expected_vendor = VendorFamily(provider.strip().lower())
+            except ValueError as exc:
+                raise PowerRouterError(
+                    f"Unsupported provider for OmniRoute slug: {provider!r}"
+                ) from exc
+        else:
+            raise PowerRouterError(f"Invalid provider type: {type(provider).__name__}")
+        if vendor != expected_vendor:
+            raise PowerRouterError(
+                f"OmniRoute slug {slug!r} belongs to {vendor.value}, not {expected_vendor.value}."
+            )
+    _, leaf = slug.split("/", 1)
+    return vendor, leaf
 
 
 def model_vendor_family(model: str) -> VendorFamily:
@@ -598,13 +777,70 @@ def model_vendor_family(model: str) -> VendorFamily:
     return vendor
 
 
+def _validate_omniroute_loopback_endpoint(endpoint: str) -> str:
+    """Validate strict loopback `http://127.0.0.1:20128/v1` API-key-only OmniRoute endpoint."""
+    _reject_control_or_whitespace(endpoint, field_name="omniroute_endpoint")
+    _validate_no_secret_pattern(endpoint, field_name="omniroute_endpoint")
+    if _LITELLM_RE.search(endpoint):
+        raise ForbiddenTransportError(f"litellm reference forbidden in endpoint: {endpoint!r}")
+    parsed = urlsplit(endpoint)
+    if parsed.scheme != "http":
+        raise ForbiddenTransportError(
+            f"omniroute-direct endpoint must use {OMNIROUTE_DIRECT_ENDPOINT!r}, "
+            f"got scheme {parsed.scheme!r}"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ForbiddenTransportError(
+            f"omniroute-direct endpoint must not contain userinfo credentials: {endpoint!r}"
+        )
+    if parsed.query or parsed.fragment:
+        raise ForbiddenTransportError(
+            f"omniroute-direct endpoint must not contain query or fragment: {endpoint!r}"
+        )
+    if parsed.hostname != LOOPBACK_HOST:
+        raise ForbiddenTransportError(
+            f"omniroute-direct requires strict loopback host {LOOPBACK_HOST!r} "
+            f"(non-loopback hosts like 0.0.0.0/LAN/public are hard-blocked), "
+            f"got hostname {parsed.hostname!r}"
+        )
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ForbiddenTransportError(
+            f"omniroute-direct endpoint has invalid port: {endpoint!r}"
+        ) from exc
+    if port in FORBIDDEN_BROKER_PORTS:
+        raise ForbiddenTransportError(
+            f"omniroute-direct endpoint targets forbidden broker port {port} (MAC_BROKER_PORTS=0)."
+        )
+    if port != OMNIROUTE_LOOPBACK_PORT:
+        raise ForbiddenTransportError(
+            f"omniroute-direct endpoint requires loopback port {OMNIROUTE_LOOPBACK_PORT}, "
+            f"got {port!r}"
+        )
+    path_lower = parsed.path.lower()
+    if "combo" in path_lower or "auto" in path_lower:
+        raise ForbiddenTransportError(
+            f"combo/auto routing path forbidden on omniroute-direct: {endpoint!r}"
+        )
+    if parsed.path != "/v1" or endpoint != OMNIROUTE_DIRECT_ENDPOINT:
+        raise ForbiddenTransportError(
+            f"omniroute-direct endpoint must match canonical {OMNIROUTE_DIRECT_ENDPOINT!r} "
+            f"exactly (no trailing slash or non-canonical port encoding), got {endpoint!r}"
+        )
+    return OMNIROUTE_DIRECT_ENDPOINT
+
+
 def _validate_loopback_http_endpoint(endpoint: str) -> None:
     _reject_control_or_whitespace(endpoint, field_name="local_endpoint")
     _validate_no_secret_pattern(endpoint, field_name="local_endpoint")
     if _LITELLM_RE.search(endpoint):
         raise ForbiddenTransportError(f"litellm reference forbidden in endpoint: {endpoint!r}")
     if _OMNIROUTE_RE.search(endpoint):
-        raise ForbiddenTransportError(f"OmniRoute proxy forbidden in endpoint: {endpoint!r}")
+        raise ForbiddenTransportError(
+            f"OmniRoute port {OMNIROUTE_LOOPBACK_PORT} is forbidden on unmetered local_infra "
+            f"endpoints (use PoolKind.BANKED_API + TransportMode.OMNIROUTE_DIRECT): {endpoint!r}"
+        )
     parsed = urlsplit(endpoint)
     if parsed.scheme != "http":
         raise ForbiddenTransportError(
@@ -629,7 +865,7 @@ def _validate_loopback_http_endpoint(endpoint: str) -> None:
         raise ForbiddenTransportError(
             f"Local infra endpoint requires an explicit valid port, got {endpoint!r}"
         )
-    if port in FORBIDDEN_LOCAL_PORTS:
+    if port in FORBIDDEN_BROKER_PORTS or port == OMNIROUTE_LOOPBACK_PORT:
         raise ForbiddenTransportError(
             f"Local infra endpoint port {port} is forbidden (broker/OmniRoute isolation: "
             f"MAC_BROKER_PORTS=0)."
@@ -643,22 +879,36 @@ def validate_transport_policy(
     provider: VendorFamily | str | None = None,
     endpoint: str | None = None,
     omniroute_proxied: bool = False,
+    auth_type: str | None = None,
+    omniroute_emergency_fallback: bool = False,
+    combo_routing_permitted: bool = False,
+    model: str | None = None,
     command_template: str | None = None,
 ) -> TransportMode:
-    """Enforce zero `litellm`, zero OmniRoute proxying, and strict endpoint isolation."""
+    """Enforce zero `litellm`, zero consumer-OAuth proxying, and canonical `omniroute-direct`."""
     _coerce_strict_bool(omniroute_proxied, field_name="omniroute_proxied")
+    _coerce_strict_bool(omniroute_emergency_fallback, field_name="omniroute_emergency_fallback")
+    _coerce_strict_bool(combo_routing_permitted, field_name="combo_routing_permitted")
+
     if isinstance(transport, TransportMode):
         mode = transport
     elif isinstance(transport, str):
         raw_t = transport.strip()
         if _LITELLM_RE.search(raw_t):
             raise ForbiddenTransportError(f"litellm transport is hard-blocked: {transport!r}")
-        if _OMNIROUTE_RE.search(raw_t):
-            raise ForbiddenTransportError(f"OmniRoute transport is hard-blocked: {transport!r}")
-        try:
-            mode = TransportMode(raw_t)
-        except ValueError as exc:
-            raise ForbiddenTransportError(f"Unsupported transport mode: {transport!r}") from exc
+        if raw_t == TransportMode.OMNIROUTE_DIRECT.value:
+            mode = TransportMode.OMNIROUTE_DIRECT
+        else:
+            if _OMNIROUTE_RE.search(raw_t):
+                raise ForbiddenTransportError(
+                    f"Ambiguous or legacy OmniRoute transport {transport!r} is hard-blocked; "
+                    f"use exact {TransportMode.OMNIROUTE_DIRECT.value!r} strictly for paid "
+                    "API-key pools."
+                )
+            try:
+                mode = TransportMode(raw_t)
+            except ValueError as exc:
+                raise ForbiddenTransportError(f"Unsupported transport mode: {transport!r}") from exc
     else:
         raise ForbiddenTransportError(f"Invalid transport type: {type(transport).__name__}")
 
@@ -674,7 +924,17 @@ def validate_transport_policy(
 
     if omniroute_proxied:
         raise ForbiddenTransportError(
-            f"OmniRoute proxying is strictly forbidden for {kind.value} pools/seats."
+            f"Consumer OAuth / unauthorized OmniRoute proxying is strictly forbidden for "
+            f"{kind.value} pools/seats."
+        )
+    if omniroute_emergency_fallback:
+        raise ForbiddenTransportError(
+            "omniroute_emergency_fallback must be strictly False (fail-closed against silent "
+            "OAuth/combo fallback)."
+        )
+    if combo_routing_permitted:
+        raise ForbiddenTransportError(
+            "combo_routing_permitted must be strictly False (combo/* routes are hard-blocked)."
         )
 
     if endpoint is not None:
@@ -685,28 +945,81 @@ def validate_transport_policy(
             _validate_no_secret_pattern(text, field_name=label)
             if _LITELLM_RE.search(text):
                 raise ForbiddenTransportError(f"litellm reference forbidden in {label}: {text!r}")
-            if _OMNIROUTE_RE.search(text):
-                raise ForbiddenTransportError(f"OmniRoute proxy forbidden in {label}: {text!r}")
+            if mode != TransportMode.OMNIROUTE_DIRECT and _OMNIROUTE_RE.search(text):
+                raise ForbiddenTransportError(
+                    f"OmniRoute proxy forbidden in {label} for {mode.value}: {text!r}"
+                )
+
+    if command_template is not None and _FORBIDDEN_OMNIROUTE_CMD_RE.search(command_template):
+        raise ForbiddenTransportError(
+            f"Forbidden OmniRoute fallback/OAuth/combo flag in command_template: "
+            f"{command_template!r}"
+        )
+    if command_template is not None and mode == TransportMode.OMNIROUTE_DIRECT:
+        for url_match in _URL_IN_CMD_RE.findall(command_template):
+            _validate_omniroute_loopback_endpoint(url_match.rstrip(".,;)"))
 
     if kind == PoolKind.BANKED_API:
-        if mode != TransportMode.DIRECT_API_KEY:
+        if mode not in (TransportMode.DIRECT_API_KEY, TransportMode.OMNIROUTE_DIRECT):
             raise ForbiddenTransportError(
-                f"Banked-API pools require direct_api_key transport, got {mode.value!r}"
+                f"Banked-API pools require direct_api_key or omniroute-direct transport, "
+                f"got {mode.value!r}"
             )
         if provider is None:
             raise ForbiddenTransportError("Banked-API transport policy requires explicit provider.")
-        vendor = provider if isinstance(provider, VendorFamily) else VendorFamily(provider)
-        expected_ep = DIRECT_VENDOR_ENDPOINTS[vendor.value]
-        if endpoint is None or endpoint.rstrip("/") != expected_ep.rstrip("/"):
-            raise ForbiddenTransportError(
-                f"Banked-API pool for {vendor.value} must target exact direct endpoint "
-                f"{expected_ep!r}, got {endpoint!r}"
-            )
+        if isinstance(provider, VendorFamily):
+            vendor = provider
+        elif isinstance(provider, str):
+            try:
+                vendor = VendorFamily(provider.strip().lower())
+            except ValueError as exc:
+                raise ForbiddenTransportError(f"Unsupported provider: {provider!r}") from exc
+        else:
+            raise ForbiddenTransportError(f"Invalid provider type: {type(provider).__name__}")
+
+        if mode == TransportMode.OMNIROUTE_DIRECT:
+            if auth_type != "apikey":
+                raise ForbiddenTransportError(
+                    f"omniroute-direct strictly requires auth_type='apikey' (consumer OAuth "
+                    f"proxying through :20128 is hard-blocked), got auth_type={auth_type!r}"
+                )
+            if endpoint is None:
+                raise ForbiddenTransportError(
+                    f"omniroute-direct requires explicit loopback endpoint "
+                    f"{OMNIROUTE_DIRECT_ENDPOINT!r}."
+                )
+            _validate_omniroute_loopback_endpoint(endpoint)
+            if model is not None:
+                if "/" in model:
+                    validate_omniroute_model_slug(model, provider=vendor)
+                else:
+                    format_omniroute_model_slug(vendor, model)
+        else:
+            if auth_type is not None and auth_type != "apikey":
+                raise ForbiddenTransportError(
+                    f"direct_api_key banked pool requires auth_type='apikey', got {auth_type!r}"
+                )
+            expected_ep = DIRECT_VENDOR_ENDPOINTS[vendor.value]
+            if endpoint is None or endpoint.rstrip("/") != expected_ep.rstrip("/"):
+                raise ForbiddenTransportError(
+                    f"Banked-API pool for {vendor.value} must target exact direct endpoint "
+                    f"{expected_ep!r}, got {endpoint!r}"
+                )
+            if model is not None:
+                canonical = _require_exact_canonical_model_id(model)
+                if is_fable_model(canonical):
+                    raise FablePolicyViolationError(
+                        f"Fable model {model!r} forbidden on paid API pools (0% Fable)."
+                    )
     elif kind in (PoolKind.SUBSCRIPTION_SEAT, PoolKind.PROMO_CREDIT_SEAT):
         if mode != TransportMode.NATIVE_CLI_OAUTH:
             raise ForbiddenTransportError(
                 f"{kind.value} must use native_cli_oauth (never OmniRoute or raw API proxy), "
                 f"got {mode.value!r}"
+            )
+        if auth_type is not None and auth_type != "native_oauth":
+            raise ForbiddenTransportError(
+                f"{kind.value} requires auth_type='native_oauth', got {auth_type!r}"
             )
         if endpoint is not None:
             raise ForbiddenTransportError(
@@ -717,6 +1030,10 @@ def validate_transport_policy(
         if mode != TransportMode.LOCAL_LOOPBACK:
             raise ForbiddenTransportError(
                 f"Local infra pools must use local_loopback transport, got {mode.value!r}"
+            )
+        if auth_type is not None and auth_type != "local_none":
+            raise ForbiddenTransportError(
+                f"Local infra pools require auth_type='local_none' or None, got {auth_type!r}"
             )
         if endpoint is not None:
             _validate_loopback_http_endpoint(endpoint)
@@ -819,6 +1136,92 @@ def validate_gemini4_thinking_floor(
                 f"{GEMINI4_MAX_OUTPUT_TOKENS_LIMIT} for {model!r}"
             )
     return floor
+
+
+def required_opus55_min_output_tokens(
+    model: str,
+    *,
+    is_multi_symbol_synthesis: bool = False,
+    is_batch: bool = False,
+) -> int:
+    """Return Wave 37 mandatory `max_output_tokens >= 4096` floor for Opus/Haiku 5.5 batch JSON."""
+    _coerce_strict_bool(is_multi_symbol_synthesis, field_name="is_multi_symbol_synthesis")
+    _coerce_strict_bool(is_batch, field_name="is_batch")
+    canonical = validate_no_legacy_model(model)
+    is_opus55 = canonical == "claude-opus-5-5" or canonical.startswith("claude-opus-5-5-")
+    is_haiku55 = canonical == "claude-haiku-5-5" or canonical.startswith("claude-haiku-5-5-")
+    if is_opus55 and (is_multi_symbol_synthesis or is_batch):
+        return OPUS55_MULTI_SYMBOL_MIN_OUTPUT_TOKENS
+    if is_haiku55 and (is_multi_symbol_synthesis or is_batch):
+        return HAIKU55_MULTI_SYMBOL_MIN_OUTPUT_TOKENS
+    return 0
+
+
+def required_model_min_output_tokens(
+    model: str,
+    *,
+    is_multi_symbol_synthesis: bool = False,
+    is_batch: bool = False,
+) -> int:
+    """Return mandatory minimum `max_output_tokens` across Gemini-4 and Opus/Haiku 5.5 routes."""
+    return max(
+        required_gemini4_min_output_tokens(
+            model,
+            is_multi_symbol_synthesis=is_multi_symbol_synthesis,
+            is_batch=is_batch,
+        ),
+        required_opus55_min_output_tokens(
+            model,
+            is_multi_symbol_synthesis=is_multi_symbol_synthesis,
+            is_batch=is_batch,
+        ),
+    )
+
+
+def validate_thinking_token_floor(
+    model: str,
+    *,
+    max_output_tokens: int,
+    is_multi_symbol_synthesis: bool = False,
+    is_batch: bool = False,
+    embedding_dimensions: int | None = None,
+) -> int:
+    """Validate both Wave 35 Gemini-4 AND Wave 37 Opus/Haiku 5.5 multi-symbol JSON floors."""
+    gemini_floor = validate_gemini4_thinking_floor(
+        model,
+        max_output_tokens=max_output_tokens,
+        is_multi_symbol_synthesis=is_multi_symbol_synthesis,
+        is_batch=is_batch,
+        embedding_dimensions=embedding_dimensions,
+    )
+    out_tokens = _coerce_strict_int(max_output_tokens, field_name="max_output_tokens", minimum=0)
+    canonical = validate_no_legacy_model(model)
+    is_anthropic_55 = (
+        canonical == "claude-opus-5-5"
+        or canonical.startswith("claude-opus-5-5-")
+        or canonical == "claude-haiku-5-5"
+        or canonical.startswith("claude-haiku-5-5-")
+    )
+    if is_anthropic_55 and out_tokens > OPUS55_MAX_OUTPUT_TOKENS_LIMIT:
+        raise ThinkingTokenFloorError(
+            f"max_output_tokens={out_tokens} exceeds Anthropic 5.5 hard output limit "
+            f"{OPUS55_MAX_OUTPUT_TOKENS_LIMIT} for {model!r}"
+        )
+    anthropic_floor = required_opus55_min_output_tokens(
+        model,
+        is_multi_symbol_synthesis=is_multi_symbol_synthesis,
+        is_batch=is_batch,
+    )
+    if anthropic_floor > 0:
+        if out_tokens < anthropic_floor:
+            raise ThinkingTokenFloorError(
+                f"Wave 37 Anthropic multi-symbol/batch JSON floor violated for "
+                f"{model!r}: max_output_tokens={out_tokens} < required {anthropic_floor} "
+                "(live Wave 37 proof: 1300 truncated opus-5-5 at finish=length after 500 "
+                "adaptive reasoning tokens; haiku-5-5 used 2182 tokens at max_tokens=4096)."
+            )
+        return anthropic_floor
+    return gemini_floor
 
 
 def validate_fable_policy(
@@ -997,12 +1400,21 @@ class PoolSpec(BaseModel):
     pool_kind: PoolKind
     status: PoolStatus
     transport: TransportMode
+    auth_type: AuthType | None = None
     omniroute_proxied: bool = False
+    omniroute_emergency_fallback: bool = False
+    combo_routing_permitted: bool = False
+    pool_ledger_required: bool = True
     endpoint: str | None = None
     fnox_profile: str | None = None
     env_var_name: str | None = None
     seat_label: str | None = None
     cli_profile_prefix: str | None = None
+    active_key_count: int = 1
+    active_key_names: tuple[str, ...] = ()
+    inactive_key_names: tuple[str, ...] = ()
+    omniroute_key_name: str | None = None
+    shared_credit_member_pool_ids: tuple[str, ...] = ()
     supported_models: tuple[str, ...] = Field(min_length=1)
 
     # Credit & cap accounting (2-dp whole cents, bounded magnitude; None = N/A, never 0=unlimited)
@@ -1099,6 +1511,9 @@ class PoolSpec(BaseModel):
 
     @field_validator(
         "omniroute_proxied",
+        "omniroute_emergency_fallback",
+        "combo_routing_permitted",
+        "pool_ledger_required",
         "fable_independent",
         "separate_from_subscription_caps",
         mode="before",
@@ -1106,6 +1521,65 @@ class PoolSpec(BaseModel):
     @classmethod
     def _v_bool(cls, value: Any) -> bool:
         return _coerce_strict_bool(value, field_name="pool_bool_field")
+
+    @field_validator("active_key_count", mode="before")
+    @classmethod
+    def _v_active_key_count(cls, value: Any) -> int:
+        count = _coerce_strict_int(value, field_name="active_key_count", minimum=1)
+        if count > MAX_ACTIVE_KEYS_PER_POOL:
+            raise ValueError(f"active_key_count must be <= {MAX_ACTIVE_KEYS_PER_POOL}, got {count}")
+        return count
+
+    @field_validator("active_key_names", "inactive_key_names")
+    @classmethod
+    def _v_key_names(cls, names: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw_name in names:
+            name = raw_name.strip()
+            _validate_no_secret_pattern(name, field_name="pool_key_name")
+            if not _KEY_NAME_RE.match(name):
+                raise ValueError(
+                    f"key name must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$, got {raw_name!r}"
+                )
+            norm = name.lower()
+            if norm in seen:
+                raise PowerRouterError(f"Duplicate key name {name!r} in pool key inventory.")
+            seen.add(norm)
+            cleaned.append(name)
+        return tuple(cleaned)
+
+    @field_validator("omniroute_key_name")
+    @classmethod
+    def _v_omniroute_key_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        name = value.strip()
+        _validate_no_secret_pattern(name, field_name="omniroute_key_name")
+        if not _KEY_NAME_RE.match(name):
+            raise ValueError(
+                f"omniroute_key_name must match ^[A-Za-z0-9][A-Za-z0-9._-]{{0,63}}$, got {value!r}"
+            )
+        return name
+
+    @field_validator("shared_credit_member_pool_ids")
+    @classmethod
+    def _v_shared_member_ids(cls, value: tuple[str, ...]) -> tuple[str, ...]:
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw_pid in value:
+            pid = raw_pid.strip()
+            _validate_no_secret_pattern(pid, field_name="shared_credit_member_pool_ids")
+            if not _POOL_ID_RE.match(pid):
+                raise ValueError(
+                    f"shared_credit_member_pool_id must match ^[A-Z0-9][A-Z0-9_-]{{1,63}}$, "
+                    f"got {raw_pid!r}"
+                )
+            if pid in seen:
+                raise PowerRouterError(f"Duplicate shared_credit_member_pool_id: {pid!r}")
+            seen.add(pid)
+            cleaned.append(pid)
+        return tuple(cleaned)
 
     @field_validator("last_verified_http_status", mode="before")
     @classmethod
@@ -1149,7 +1623,29 @@ class PoolSpec(BaseModel):
             provider=self.provider,
             endpoint=self.endpoint,
             omniroute_proxied=self.omniroute_proxied,
+            auth_type=self.auth_type,
+            omniroute_emergency_fallback=self.omniroute_emergency_fallback,
+            combo_routing_permitted=self.combo_routing_permitted,
         )
+
+        if self.pool_id in self.shared_credit_member_pool_ids:
+            raise PowerRouterError(
+                f"Pool {self.pool_id} cannot list itself in shared_credit_member_pool_ids."
+            )
+
+        overlap_keys = {k.lower() for k in self.active_key_names} & {
+            k.lower() for k in self.inactive_key_names
+        }
+        if overlap_keys:
+            raise PowerRouterError(
+                f"Pool {self.pool_id} has key(s) listed in both active_key_names and "
+                f"inactive_key_names: {sorted(overlap_keys)}"
+            )
+        if self.active_key_names and len(self.active_key_names) != self.active_key_count:
+            raise PowerRouterError(
+                f"Pool {self.pool_id} active_key_count={self.active_key_count} does not match "
+                f"len(active_key_names)={len(self.active_key_names)}."
+            )
 
         for model in self.supported_models:
             actual_vendor = model_vendor_family(model)
@@ -1158,6 +1654,8 @@ class PoolSpec(BaseModel):
                     f"Pool {self.pool_id} provider={self.provider.value} cannot host "
                     f"{actual_vendor.value} model {model!r} (prevents family spoofing)."
                 )
+            if self.transport == TransportMode.OMNIROUTE_DIRECT:
+                format_omniroute_model_slug(self.provider, model)
 
         if self.weekly_used_pct > Decimal("100") or self.weekly_cap_pct > Decimal("100"):
             raise ValueError(
@@ -1198,10 +1696,55 @@ class PoolSpec(BaseModel):
                     f"Banked-API pool {self.pool_id} requires explicit env_var_name and "
                     "fnox_profile."
                 )
-            if self.safety_floor_usd < DEFAULT_POOL_SAFETY_FLOOR_USD:
+            if self.auth_type != "apikey":
+                raise ForbiddenTransportError(
+                    f"Banked-API pool {self.pool_id} requires auth_type='apikey', "
+                    f"got {self.auth_type!r}"
+                )
+            if not self.pool_ledger_required:
+                raise CreditsCeilingExceededError(
+                    f"Banked-API pool {self.pool_id} must enforce pool_ledger_required=True "
+                    "(credits-only PoolLedger metering is mandatory)."
+                )
+            if self.transport == TransportMode.OMNIROUTE_DIRECT:
+                if self.omniroute_key_name is not None:
+                    raise PowerRouterError(
+                        f"OmniRoute container pool {self.pool_id} must list keys in "
+                        "active_key_names, not omniroute_key_name."
+                    )
+                if not self.active_key_names:
+                    raise PowerRouterError(
+                        f"OmniRoute pool {self.pool_id} requires explicit non-empty "
+                        "active_key_names matching active_key_count."
+                    )
+                if not _OMNIROUTE_ENV_VAR_RE.match(self.env_var_name):
+                    raise ForbiddenTransportError(
+                        f"OmniRoute pool {self.pool_id} env_var_name must match "
+                        f"OMNIROUTE_*API_KEY (never a direct provider key or flag), "
+                        f"got {self.env_var_name!r}"
+                    )
+            else:
+                if self.active_key_count != 1:
+                    raise PowerRouterError(
+                        f"Direct banked-API pool {self.pool_id} binds a single credential and "
+                        f"requires active_key_count=1, got {self.active_key_count}"
+                    )
+                if self.env_var_name.startswith("OMNIROUTE_"):
+                    raise ForbiddenTransportError(
+                        f"Direct banked-API pool {self.pool_id} cannot use OMNIROUTE_* env var "
+                        f"{self.env_var_name!r}."
+                    )
+                if self.shared_credit_member_pool_ids:
+                    raise PowerRouterError(
+                        f"Direct banked-API pool {self.pool_id} cannot declare "
+                        "shared_credit_member_pool_ids."
+                    )
+            min_required_floor = self.required_safety_floor_usd
+            if self.safety_floor_usd < min_required_floor:
                 raise CreditsCeilingExceededError(
                     f"Banked-API pool {self.pool_id} requires safety_floor_usd >= "
-                    f"${DEFAULT_POOL_SAFETY_FLOOR_USD}, got ${self.safety_floor_usd}"
+                    f"${min_required_floor} (${DEFAULT_POOL_SAFETY_FLOOR_USD}/key x "
+                    f"{self.active_key_count} active key(s)), got ${self.safety_floor_usd}"
                 )
             if self.monthly_cap_usd is None or self.monthly_cap_usd <= Decimal("0.00"):
                 raise CreditsCeilingExceededError(
@@ -1222,6 +1765,11 @@ class PoolSpec(BaseModel):
                 raise FablePolicyViolationError(
                     f"Banked-API pool {self.pool_id} cannot expose Fable models (0% Fable policy)."
                 )
+        elif self.shared_credit_member_pool_ids or self.omniroute_key_name is not None:
+            raise PowerRouterError(
+                f"Only BANKED_API pools may declare shared_credit_member_pool_ids or "
+                f"omniroute_key_name (invalid on {self.pool_id})."
+            )
 
         if self.pool_kind in (PoolKind.SUBSCRIPTION_SEAT, PoolKind.PROMO_CREDIT_SEAT):
             if not self.seat_label or not self.seat_label.strip():
@@ -1286,6 +1834,25 @@ class PoolSpec(BaseModel):
         return (as_of_dt - verified_dt) <= timedelta(hours=age_limit)
 
     @property
+    def required_safety_floor_usd(self) -> Decimal:
+        """Minimum required safety floor ($25.00 per active key on banked pools; $25 on promo)."""
+        with localcontext(_DECIMAL_CTX):
+            if self.pool_kind == PoolKind.BANKED_API:
+                return (DEFAULT_POOL_SAFETY_FLOOR_USD * Decimal(self.active_key_count)).quantize(
+                    Decimal("0.01")
+                )
+            if self.pool_kind == PoolKind.PROMO_CREDIT_SEAT:
+                return DEFAULT_POOL_SAFETY_FLOOR_USD
+            return Decimal("0.00")
+
+    @property
+    def omniroute_model_slugs(self) -> tuple[str, ...]:
+        """Explicit non-combo OmniRoute model slugs for `omniroute-direct` pools."""
+        if self.transport != TransportMode.OMNIROUTE_DIRECT:
+            return ()
+        return tuple(format_omniroute_model_slug(self.provider, m) for m in self.supported_models)
+
+    @property
     def credit_above_floor_usd(self) -> Decimal:
         """Credit strictly above the safety floor (`max(0, credit_balance - safety_floor)`)."""
         with localcontext(_DECIMAL_CTX):
@@ -1310,7 +1877,10 @@ class PoolSpec(BaseModel):
             if self.pool_kind == PoolKind.BANKED_API:
                 if (
                     self.last_verified_http_status != 200
-                    or self.safety_floor_usd < DEFAULT_POOL_SAFETY_FLOOR_USD
+                    or not self.pool_ledger_required
+                    or self.omniroute_emergency_fallback
+                    or self.combo_routing_permitted
+                    or self.safety_floor_usd < self.required_safety_floor_usd
                     or self.monthly_cap_usd is None
                     or self.daily_cap_usd is None
                 ):
@@ -1335,14 +1905,26 @@ class PoolSpec(BaseModel):
         """Return True iff the pool/seat is fresh, LIVE_VERIFIED, and has usable budget/quota."""
         if self.status != PoolStatus.LIVE_VERIFIED:
             return False
-        if self.card_fallback_usd != Decimal("0.00") or self.omniroute_proxied:
+        if (
+            self.card_fallback_usd != Decimal("0.00")
+            or self.omniroute_proxied
+            or self.omniroute_emergency_fallback
+            or self.combo_routing_permitted
+        ):
             return False
         if not self.is_verification_fresh(as_of_utc=as_of_utc, max_age_hours=max_age_hours):
             return False
         if self.pool_kind == PoolKind.BANKED_API:
+            if self.transport == TransportMode.OMNIROUTE_DIRECT and (
+                self.auth_type != "apikey"
+                or self.endpoint != OMNIROUTE_DIRECT_ENDPOINT
+                or len(self.active_key_names) != self.active_key_count
+            ):
+                return False
             return (
                 self.last_verified_http_status == 200
-                and self.safety_floor_usd >= DEFAULT_POOL_SAFETY_FLOOR_USD
+                and self.pool_ledger_required
+                and self.safety_floor_usd >= self.required_safety_floor_usd
                 and self.effective_usable_credit_usd > Decimal("0.00")
                 and self.daily_cap_usd is not None
                 and self.recorded_day_spend_usd < self.daily_cap_usd
@@ -1403,7 +1985,9 @@ class PoolRegistry(BaseModel):
     @model_validator(mode="after")
     def _v_unique_identities(self) -> PoolRegistry:
         seen_ids: set[str] = set()
-        seen_env_vars: set[str] = set()
+        seen_direct_env_vars: set[str] = set()
+        seen_omni_provider_env: set[tuple[VendorFamily, str]] = set()
+        seen_omni_keys: set[tuple[VendorFamily, str]] = set()
         seen_seats: set[tuple[VendorFamily, str]] = set()
         seen_cli_prefixes: set[str] = set()
         for pool in self.pools:
@@ -1412,12 +1996,31 @@ class PoolRegistry(BaseModel):
             seen_ids.add(pool.pool_id)
 
             if pool.pool_kind == PoolKind.BANKED_API and pool.env_var_name is not None:
-                if pool.env_var_name in seen_env_vars:
-                    raise PowerRouterError(
-                        f"Duplicate banked-API env_var_name {pool.env_var_name!r} on pool "
-                        f"{pool.pool_id!r} (prevents double-allocating the same API credential)."
-                    )
-                seen_env_vars.add(pool.env_var_name)
+                if pool.transport == TransportMode.DIRECT_API_KEY:
+                    if pool.env_var_name in seen_direct_env_vars:
+                        raise PowerRouterError(
+                            f"Duplicate banked-API env_var_name {pool.env_var_name!r} on pool "
+                            f"{pool.pool_id!r} (prevents double-allocating the same credential)."
+                        )
+                    seen_direct_env_vars.add(pool.env_var_name)
+                elif pool.transport == TransportMode.OMNIROUTE_DIRECT:
+                    omni_env_key = (pool.provider, pool.env_var_name)
+                    if omni_env_key in seen_omni_provider_env:
+                        raise PowerRouterError(
+                            f"Duplicate omniroute-direct (provider={pool.provider.value}, "
+                            f"env_var_name={pool.env_var_name!r}) on pool {pool.pool_id!r} "
+                            "(prevents double-allocating the same OmniRoute provider pool)."
+                        )
+                    seen_omni_provider_env.add(omni_env_key)
+                    for key_name in (*pool.active_key_names, *pool.inactive_key_names):
+                        norm_k = (pool.provider, key_name.lower())
+                        if norm_k in seen_omni_keys:
+                            raise PowerRouterError(
+                                f"Duplicate OmniRoute active key ({pool.provider.value}, "
+                                f"{key_name!r}) on pool {pool.pool_id!r} "
+                                "(prevents double-counting or reviving inactive keys)."
+                            )
+                        seen_omni_keys.add(norm_k)
 
             if pool.pool_kind in (PoolKind.SUBSCRIPTION_SEAT, PoolKind.PROMO_CREDIT_SEAT):
                 if pool.seat_label is not None:
@@ -1436,7 +2039,96 @@ class PoolRegistry(BaseModel):
                             f"{pool.pool_id!r} (prevents account-binding collision)."
                         )
                     seen_cli_prefixes.add(norm_prefix)
+
+        pools_by_id = {pool.pool_id: pool for pool in self.pools}
+        member_owner: dict[str, str] = {}
+        omni_key_owner: dict[tuple[VendorFamily, str], PoolSpec] = {}
+        for pool in self.pools:
+            if pool.transport == TransportMode.OMNIROUTE_DIRECT:
+                for key_name in pool.active_key_names:
+                    omni_key_owner[(pool.provider, key_name.lower())] = pool
+            for member_id in pool.shared_credit_member_pool_ids:
+                member = pools_by_id.get(member_id)
+                if member is None:
+                    raise PowerRouterError(
+                        f"Pool {pool.pool_id!r} references unknown shared_credit_member_pool_id "
+                        f"{member_id!r}."
+                    )
+                if (
+                    member.pool_kind != PoolKind.BANKED_API
+                    or member.provider != pool.provider
+                    or member.transport != TransportMode.DIRECT_API_KEY
+                ):
+                    raise PowerRouterError(
+                        f"Pool {pool.pool_id!r} shared credit member {member_id!r} must be a "
+                        f"same-provider DIRECT_API_KEY BANKED_API pool."
+                    )
+                if member.shared_credit_member_pool_ids:
+                    raise PowerRouterError(
+                        f"Nested shared_credit_member_pool_ids forbidden ({pool.pool_id!r} -> "
+                        f"{member_id!r})."
+                    )
+                if member_id in member_owner:
+                    raise PowerRouterError(
+                        f"Shared credit member {member_id!r} cannot belong to multiple "
+                        f"containers ({member_owner[member_id]!r} and {pool.pool_id!r})."
+                    )
+                member_owner[member_id] = pool.pool_id
+                if (
+                    pool.status == PoolStatus.LIVE_VERIFIED
+                    and member.status == PoolStatus.LIVE_VERIFIED
+                    and member.credit_balance_usd > pool.credit_balance_usd
+                ):
+                    raise PowerRouterError(
+                        f"Shared credit member {member_id!r} balance "
+                        f"(${member.credit_balance_usd}) exceeds container {pool.pool_id!r} "
+                        f"balance (${pool.credit_balance_usd})."
+                    )
+
+        # Structural coupling invariant (Opus P1-1): any DIRECT_API_KEY pool linked via
+        # `omniroute_key_name` to an active OmniRoute key MUST be coupled to that container!
+        for pool in self.pools:
+            if pool.transport == TransportMode.DIRECT_API_KEY and pool.omniroute_key_name:
+                container = omni_key_owner.get((pool.provider, pool.omniroute_key_name.lower()))
+                if (
+                    container is not None
+                    and pool.pool_id not in container.shared_credit_member_pool_ids
+                ):
+                    raise PowerRouterError(
+                        f"Direct pool {pool.pool_id!r} binds omniroute_key_name="
+                        f"{pool.omniroute_key_name!r}, which is active in {container.pool_id!r}, "
+                        "but is missing from shared_credit_member_pool_ids (prevents double-spend)."
+                    )
         return self
+
+    def container_pools_for_member(self, member_pool_id: str) -> tuple[PoolSpec, ...]:
+        """Return all banked container pools whose shared credit includes `member_pool_id`."""
+        return tuple(
+            pool for pool in self.pools if member_pool_id in pool.shared_credit_member_pool_ids
+        )
+
+    def coupled_allocation_usd(
+        self,
+        pool: PoolSpec,
+        allocated_by_pool: Mapping[str, Decimal],
+    ) -> Decimal:
+        """Sum allocated USD across `pool` plus any shared-credit member pools it contains."""
+        with localcontext(_DECIMAL_CTX):
+            total = allocated_by_pool.get(pool.pool_id, Decimal("0.00"))
+            for member_id in pool.shared_credit_member_pool_ids:
+                total += allocated_by_pool.get(member_id, Decimal("0.00"))
+            return total
+
+    def coupled_recorded_day_spend_usd(self, pool: PoolSpec) -> Decimal:
+        """Sum recorded daily spend across `pool` plus any separate direct-SDK member ledgers."""
+        pools_by_id = self.by_id()
+        with localcontext(_DECIMAL_CTX):
+            total = pool.recorded_day_spend_usd
+            for member_id in pool.shared_credit_member_pool_ids:
+                member = pools_by_id.get(member_id)
+                if member is not None:
+                    total += member.recorded_day_spend_usd
+            return total
 
     def effective_as_of_utc(self) -> str:
         """Wall-clock registries evaluate live now; explicit replay registries use pinned as_of."""
@@ -1663,13 +2355,6 @@ class FrameworkWorkloadSpec(BaseModel):
                 f"got {self.runs_per_day}"
             )
 
-        validate_transport_policy(
-            transport=self.transport,
-            pool_kind=self.pool_kind,
-            provider=self.provider,
-            endpoint=DIRECT_VENDOR_ENDPOINTS[self.provider.value],
-        )
-
         canonical = _require_exact_canonical_model_id(self.model)
         if is_fable_model(canonical):
             raise FablePolicyViolationError(
@@ -1681,6 +2366,22 @@ class FrameworkWorkloadSpec(BaseModel):
                 f"Workload {self.workload_id!r} declared provider={self.provider.value} "
                 f"but model {self.model!r} belongs to {actual_vendor.value}."
             )
+
+        expected_endpoint = (
+            OMNIROUTE_DIRECT_ENDPOINT
+            if self.transport == TransportMode.OMNIROUTE_DIRECT
+            else DIRECT_VENDOR_ENDPOINTS[self.provider.value]
+        )
+        validate_transport_policy(
+            transport=self.transport,
+            pool_kind=self.pool_kind,
+            provider=self.provider,
+            endpoint=expected_endpoint,
+            auth_type="apikey",
+            omniroute_emergency_fallback=False,
+            combo_routing_permitted=False,
+            model=canonical,
+        )
         resolve_sota_pricing(canonical)
 
         if canonical != "gemini-embedding-2" and self.max_output_tokens < 1:
@@ -1689,7 +2390,7 @@ class FrameworkWorkloadSpec(BaseModel):
                 f"max_output_tokens >= 1, got {self.max_output_tokens}"
             )
 
-        validate_gemini4_thinking_floor(
+        validate_thinking_token_floor(
             canonical,
             max_output_tokens=self.max_output_tokens,
             is_multi_symbol_synthesis=self.is_multi_symbol_synthesis,
@@ -1746,8 +2447,10 @@ class RouteDecision(BaseModel):
     failover_applied: bool
     provider: VendorFamily | None
     model: str | None
+    omniroute_model_slug: str | None = None
     transport: TransportMode
     endpoint: str | None
+    pool_ledger_required: bool = False
     estimated_input_tokens: int
     max_output_tokens: int
     runs_per_day: int
@@ -1771,8 +2474,10 @@ class RouteDecision(BaseModel):
             "failover_applied": self.failover_applied,
             "provider": self.provider.value if self.provider is not None else None,
             "model": self.model,
+            "omniroute_model_slug": self.omniroute_model_slug,
             "transport": self.transport.value,
             "endpoint": self.endpoint,
+            "pool_ledger_required": self.pool_ledger_required,
             "estimated_input_tokens": self.estimated_input_tokens,
             "max_output_tokens": self.max_output_tokens,
             "runs_per_day": self.runs_per_day,
@@ -1882,59 +2587,46 @@ def _rehydrate_workload(workload: FrameworkWorkloadSpec) -> FrameworkWorkloadSpe
 # --- Credits-Only Ceiling, Seat Eligibility & Single-Workload Router -------------------------
 
 
-def check_credits_only_ceiling(
-    pool: PoolSpec,
-    *,
-    projected_monthly_usd: Decimal | str | int,
-    projected_daily_usd: Decimal | str | int = Decimal("0.00"),
-    existing_allocated_monthly_usd: Decimal | str | int = Decimal("0.00"),
-    existing_allocated_daily_usd: Decimal | str | int = Decimal("0.00"),
-    as_of_utc: str | None = None,
-    max_age_hours: int = DEFAULT_MAX_VERIFICATION_AGE_HOURS,
-) -> Decimal:
-    """Verify a pool has sufficient credits-only headroom above its safety floor ($0 card)."""
-    verified_pool = _rehydrate_pool(pool)
-    effective_as_of = as_of_utc if as_of_utc is not None else _utc_now_iso()
-    bounded_ttl = _coerce_bounded_ttl_hours(max_age_hours, field_name="max_age_hours")
-    add_monthly = _coerce_finite_decimal(projected_monthly_usd, field_name="projected_monthly_usd")
-    add_daily = _coerce_finite_decimal(projected_daily_usd, field_name="projected_daily_usd")
-    cur_monthly = _coerce_finite_decimal(
-        existing_allocated_monthly_usd, field_name="existing_allocated_monthly_usd"
-    )
-    cur_daily = _coerce_finite_decimal(
-        existing_allocated_daily_usd, field_name="existing_allocated_daily_usd"
-    )
+_CREDIT_OR_CAP_EXHAUSTED_STATUSES: frozenset[PoolStatus] = frozenset(
+    {
+        PoolStatus.ZERO_CREDIT_BALANCE,
+        PoolStatus.QUOTA_EXHAUSTED,
+        PoolStatus.PAUSED_CAP,
+    }
+)
 
+
+def _check_credits_only_arithmetic(
+    verified_pool: PoolSpec,
+    *,
+    add_monthly: Decimal,
+    add_daily: Decimal,
+    cur_monthly: Decimal,
+    cur_daily: Decimal,
+    recorded_day_spend_override: Decimal | None = None,
+) -> Decimal:
+    """Pure credits-only ledger arithmetic (usable headroom, monthly ceiling, daily cap)."""
     if verified_pool.card_fallback_usd != Decimal("0.00"):
         raise CreditsCeilingExceededError(
             f"Pool {verified_pool.pool_id} must enforce $0.00 card_fallback_usd."
         )
-    if verified_pool.status != PoolStatus.LIVE_VERIFIED:
-        raise CreditsCeilingExceededError(
-            f"Pool {verified_pool.pool_id} is {verified_pool.status.value} (not LIVE_VERIFIED); "
-            "credits-only router refuses non-live pools with $0 card fallback."
-        )
-    if not verified_pool.is_verification_fresh(
-        as_of_utc=effective_as_of, max_age_hours=bounded_ttl
-    ):
-        raise CreditsCeilingExceededError(
-            f"Pool {verified_pool.pool_id} verification timestamp "
-            f"{verified_pool.verified_at_utc!r} is stale relative to {effective_as_of!r} "
-            f"(TTL={bounded_ttl}h)."
-        )
     if (
         verified_pool.pool_kind in (PoolKind.BANKED_API, PoolKind.PROMO_CREDIT_SEAT)
-        and verified_pool.safety_floor_usd < DEFAULT_POOL_SAFETY_FLOOR_USD
+        and verified_pool.safety_floor_usd < verified_pool.required_safety_floor_usd
     ):
         raise CreditsCeilingExceededError(
-            f"Pool {verified_pool.pool_id} safety_floor_usd < ${DEFAULT_POOL_SAFETY_FLOOR_USD}."
+            f"Pool {verified_pool.pool_id} safety_floor_usd < "
+            f"${verified_pool.required_safety_floor_usd}."
         )
-    if verified_pool.pool_kind == PoolKind.BANKED_API and (
-        verified_pool.last_verified_http_status != 200
-    ):
-        raise CreditsCeilingExceededError(
-            f"Banked-API pool {verified_pool.pool_id} lacks verified HTTP 200."
-        )
+    if verified_pool.pool_kind == PoolKind.BANKED_API:
+        if verified_pool.last_verified_http_status != 200:
+            raise CreditsCeilingExceededError(
+                f"Banked-API pool {verified_pool.pool_id} lacks verified HTTP 200."
+            )
+        if not verified_pool.pool_ledger_required:
+            raise CreditsCeilingExceededError(
+                f"Banked-API pool {verified_pool.pool_id} requires pool_ledger_required=True."
+            )
 
     with localcontext(_DECIMAL_CTX):
         usable = verified_pool.effective_usable_credit_usd
@@ -1957,7 +2649,12 @@ def check_credits_only_ceiling(
             raise CreditsCeilingExceededError(
                 f"Pool {verified_pool.pool_id} missing positive daily_cap_usd."
             )
-        total_daily = verified_pool.recorded_day_spend_usd + cur_daily + add_daily
+        recorded_day = (
+            verified_pool.recorded_day_spend_usd
+            if recorded_day_spend_override is None
+            else recorded_day_spend_override
+        )
+        total_daily = recorded_day + cur_daily + add_daily
         if total_daily > verified_pool.daily_cap_usd:
             raise CreditsCeilingExceededError(
                 f"Pool {verified_pool.pool_id} daily cap exceeded: "
@@ -1966,6 +2663,119 @@ def check_credits_only_ceiling(
             )
 
         return usable - total_monthly
+
+
+def _enforce_shared_credit_containers(
+    pool: PoolSpec,
+    *,
+    registry: PoolRegistry,
+    add_monthly: Decimal,
+    add_daily: Decimal,
+    allocated_monthly_by_pool: Mapping[str, Decimal],
+    allocated_daily_by_pool: Mapping[str, Decimal],
+    as_of_utc: str,
+    max_age_hours: int,
+) -> list[Decimal]:
+    """Fail-closed shared-credit container enforcement for a member pool (Opus P1-2).
+
+    - If any container has a credit/cap exhaustion status (`PAUSED_CAP`, `QUOTA_EXHAUSTED`,
+      `ZERO_CREDIT_BALANCE`), refuse the member fail-closed (shared pot is stopped).
+    - If a container is `LIVE_VERIFIED` (fresh OR stale during an OmniRoute outage), still
+      enforce its ledger arithmetic against coupled spend so the direct-SDK escape hatch
+      cannot exceed the shared credit pot.
+    - If a container is `UNPROVISIONED` or `INVALID_KEY` (gateway credential issue, not
+      credit exhaustion), permit the direct-SDK member under its own credits-only ceiling.
+    """
+    remaining_caps: list[Decimal] = []
+    for container in registry.container_pools_for_member(pool.pool_id):
+        if container.status in _CREDIT_OR_CAP_EXHAUSTED_STATUSES:
+            raise CreditsCeilingExceededError(
+                f"Shared-credit container {container.pool_id} is {container.status.value}; "
+                f"member {pool.pool_id} blocked fail-closed to prevent shared-pot bypass."
+            )
+        if container.status != PoolStatus.LIVE_VERIFIED:
+            continue
+        c_month = registry.coupled_allocation_usd(container, allocated_monthly_by_pool)
+        c_day = registry.coupled_allocation_usd(container, allocated_daily_by_pool)
+        c_rec_day = registry.coupled_recorded_day_spend_usd(container)
+        if container.is_verification_fresh(as_of_utc=as_of_utc, max_age_hours=max_age_hours):
+            c_rem_month = check_credits_only_ceiling(
+                container,
+                projected_monthly_usd=add_monthly,
+                projected_daily_usd=add_daily,
+                existing_allocated_monthly_usd=c_month,
+                existing_allocated_daily_usd=c_day,
+                as_of_utc=as_of_utc,
+                max_age_hours=max_age_hours,
+                recorded_day_spend_override=c_rec_day,
+            )
+        else:
+            c_rem_month = _check_credits_only_arithmetic(
+                container,
+                add_monthly=add_monthly,
+                add_daily=add_daily,
+                cur_monthly=c_month,
+                cur_daily=c_day,
+                recorded_day_spend_override=c_rec_day,
+            )
+        with localcontext(_DECIMAL_CTX):
+            c_rem_day = (container.daily_cap_usd or Decimal("0.00")) - (c_rec_day + c_day)
+            remaining_caps.append(min(c_rem_day, c_rem_month + add_monthly))
+    return remaining_caps
+
+
+def check_credits_only_ceiling(
+    pool: PoolSpec,
+    *,
+    projected_monthly_usd: Decimal | str | int,
+    projected_daily_usd: Decimal | str | int = Decimal("0.00"),
+    existing_allocated_monthly_usd: Decimal | str | int = Decimal("0.00"),
+    existing_allocated_daily_usd: Decimal | str | int = Decimal("0.00"),
+    as_of_utc: str | None = None,
+    max_age_hours: int = DEFAULT_MAX_VERIFICATION_AGE_HOURS,
+    recorded_day_spend_override: Decimal | None = None,
+) -> Decimal:
+    """Verify a pool has sufficient credits-only headroom above its safety floor ($0 card)."""
+    verified_pool = _rehydrate_pool(pool)
+    effective_as_of = as_of_utc if as_of_utc is not None else _utc_now_iso()
+    bounded_ttl = _coerce_bounded_ttl_hours(max_age_hours, field_name="max_age_hours")
+    add_monthly = _coerce_finite_decimal(projected_monthly_usd, field_name="projected_monthly_usd")
+    add_daily = _coerce_finite_decimal(projected_daily_usd, field_name="projected_daily_usd")
+    cur_monthly = _coerce_finite_decimal(
+        existing_allocated_monthly_usd, field_name="existing_allocated_monthly_usd"
+    )
+    cur_daily = _coerce_finite_decimal(
+        existing_allocated_daily_usd, field_name="existing_allocated_daily_usd"
+    )
+    rec_override = (
+        _coerce_finite_decimal(
+            recorded_day_spend_override, field_name="recorded_day_spend_override"
+        )
+        if recorded_day_spend_override is not None
+        else None
+    )
+
+    if verified_pool.status != PoolStatus.LIVE_VERIFIED:
+        raise CreditsCeilingExceededError(
+            f"Pool {verified_pool.pool_id} is {verified_pool.status.value} (not LIVE_VERIFIED); "
+            "credits-only router refuses non-live pools with $0 card fallback."
+        )
+    if not verified_pool.is_verification_fresh(
+        as_of_utc=effective_as_of, max_age_hours=bounded_ttl
+    ):
+        raise CreditsCeilingExceededError(
+            f"Pool {verified_pool.pool_id} verification timestamp "
+            f"{verified_pool.verified_at_utc!r} is stale relative to {effective_as_of!r} "
+            f"(TTL={bounded_ttl}h)."
+        )
+    return _check_credits_only_arithmetic(
+        verified_pool,
+        add_monthly=add_monthly,
+        add_daily=add_daily,
+        cur_monthly=cur_monthly,
+        cur_daily=cur_daily,
+        recorded_day_spend_override=rec_override,
+    )
 
 
 def evaluate_seat_model_eligibility(
@@ -2005,6 +2815,9 @@ def evaluate_seat_model_eligibility(
         provider=verified_pool.provider,
         endpoint=verified_pool.endpoint,
         omniroute_proxied=verified_pool.omniroute_proxied,
+        auth_type=verified_pool.auth_type,
+        omniroute_emergency_fallback=verified_pool.omniroute_emergency_fallback,
+        combo_routing_permitted=verified_pool.combo_routing_permitted,
     )
     if not verified_pool.supports_model(canonical):
         raise PowerRouterError(
@@ -2095,8 +2908,8 @@ def _skip_reason_for_pool(
     *,
     registry: PoolRegistry,
     as_of_utc: str,
-    allocated_monthly_usd: Decimal,
-    allocated_daily_usd: Decimal,
+    allocated_monthly_by_pool: Mapping[str, Decimal],
+    allocated_daily_by_pool: Mapping[str, Decimal],
     billing_days: int,
 ) -> str | None:
     if pool.pool_kind != workload.pool_kind:
@@ -2122,13 +2935,35 @@ def _skip_reason_for_pool(
         return "pool failed live eligibility invariants (floor, daily cap, or HTTP 200)"
     if workload.model is not None and not pool.supports_model(workload.model):
         return f"model {workload.model!r} not enabled on pool {pool.pool_id}"
+    if pool.transport == TransportMode.OMNIROUTE_DIRECT and workload.model is not None:
+        try:
+            format_omniroute_model_slug(pool.provider, workload.model)
+        except PowerRouterError as exc:
+            return str(exc)
+
+    add_monthly = workload.projected_monthly_usd(billing_days=billing_days)
+    add_daily = workload.projected_daily_usd()
+    coupled_monthly = registry.coupled_allocation_usd(pool, allocated_monthly_by_pool)
+    coupled_daily = registry.coupled_allocation_usd(pool, allocated_daily_by_pool)
+    coupled_rec_day = registry.coupled_recorded_day_spend_usd(pool)
     try:
         check_credits_only_ceiling(
             pool,
-            projected_monthly_usd=workload.projected_monthly_usd(billing_days=billing_days),
-            projected_daily_usd=workload.projected_daily_usd(),
-            existing_allocated_monthly_usd=allocated_monthly_usd,
-            existing_allocated_daily_usd=allocated_daily_usd,
+            projected_monthly_usd=add_monthly,
+            projected_daily_usd=add_daily,
+            existing_allocated_monthly_usd=coupled_monthly,
+            existing_allocated_daily_usd=coupled_daily,
+            as_of_utc=as_of_utc,
+            max_age_hours=registry.max_verification_age_hours,
+            recorded_day_spend_override=coupled_rec_day,
+        )
+        _enforce_shared_credit_containers(
+            pool,
+            registry=registry,
+            add_monthly=add_monthly,
+            add_daily=add_daily,
+            allocated_monthly_by_pool=allocated_monthly_by_pool,
+            allocated_daily_by_pool=allocated_daily_by_pool,
             as_of_utc=as_of_utc,
             max_age_hours=registry.max_verification_age_hours,
         )
@@ -2170,8 +3005,10 @@ def route_workload(
             failover_applied=False,
             provider=None,
             model=None,
+            omniroute_model_slug=None,
             transport=TransportMode.LOCAL_LOOPBACK,
             endpoint=verified_workload.local_endpoint,
+            pool_ledger_required=False,
             estimated_input_tokens=0,
             max_output_tokens=0,
             runs_per_day=verified_workload.runs_per_day,
@@ -2183,7 +3020,7 @@ def route_workload(
         )
 
     canonical_model = _require_exact_canonical_model_id(verified_workload.model or "")
-    floor = validate_gemini4_thinking_floor(
+    floor = validate_thinking_token_floor(
         canonical_model,
         max_output_tokens=verified_workload.max_output_tokens,
         is_multi_symbol_synthesis=verified_workload.is_multi_symbol_synthesis,
@@ -2214,8 +3051,8 @@ def route_workload(
             verified_workload,
             registry=verified_registry,
             as_of_utc=effective_as_of,
-            allocated_monthly_usd=monthly_alloc.get(pid, Decimal("0.00")),
-            allocated_daily_usd=daily_alloc.get(pid, Decimal("0.00")),
+            allocated_monthly_by_pool=monthly_alloc,
+            allocated_daily_by_pool=daily_alloc,
             billing_days=days,
         )
         if skip_reason is not None:
@@ -2231,6 +3068,11 @@ def route_workload(
             continue
 
         failover_applied = pool.pool_id != verified_workload.preferred_pool_id
+        omni_slug = (
+            format_omniroute_model_slug(pool.provider, canonical_model)
+            if pool.transport == TransportMode.OMNIROUTE_DIRECT
+            else None
+        )
         return RouteDecision(
             workload_id=verified_workload.workload_id,
             framework=verified_workload.framework,
@@ -2244,8 +3086,10 @@ def route_workload(
             failover_applied=failover_applied,
             provider=pool.provider,
             model=canonical_model,
+            omniroute_model_slug=omni_slug,
             transport=pool.transport,
             endpoint=pool.endpoint,
+            pool_ledger_required=pool.pool_ledger_required,
             estimated_input_tokens=verified_workload.estimated_input_tokens,
             max_output_tokens=verified_workload.max_output_tokens,
             runs_per_day=verified_workload.runs_per_day,
@@ -2276,8 +3120,10 @@ def route_workload(
         failover_applied=False,
         provider=verified_workload.provider,
         model=canonical_model,
+        omniroute_model_slug=None,
         transport=verified_workload.transport,
         endpoint=None,
+        pool_ledger_required=True,
         estimated_input_tokens=verified_workload.estimated_input_tokens,
         max_output_tokens=verified_workload.max_output_tokens,
         runs_per_day=verified_workload.runs_per_day,
@@ -2336,6 +3182,28 @@ def _review_cli_hint(
         hint = f"{prefix}codex exec --sandbox read-only --model {quoted_model}"
     elif pool.provider == VendorFamily.GOOGLE and pool.transport == TransportMode.NATIVE_CLI_OAUTH:
         hint = f"{prefix}agy --mode plan --sandbox --model {quoted_model}"
+    elif pool.transport == TransportMode.OMNIROUTE_DIRECT:
+        profile = shlex.quote(pool.fnox_profile or "banked_api")
+        pool_label_q = shlex.quote(pool.pool_id)
+        omni_slug = format_omniroute_model_slug(pool.provider, model)
+        budget_val = (
+            remaining_daily_budget_usd
+            if remaining_daily_budget_usd is not None
+            else (pool.daily_cap_usd or DEFAULT_DAILY_BUDGET_CAP_USD)
+        )
+        # Always round budget ceilings DOWN so hints never exceed actual remaining headroom.
+        budget_str = _format_usd_down(max(Decimal("0.01"), budget_val))
+        hint = (
+            f"BANKED_API_TRANSPORT=omniroute-direct OMNIROUTE_EMERGENCY_FALLBACK=false "
+            f"OMNIROUTE_BASE_URL={OMNIROUTE_DIRECT_ENDPOINT} "
+            f"TIER0_BANKED_API_POOL_LABEL={pool_label_q} "
+            f"TIER0_DAILY_BUDGET_USD={budget_str} "
+            f"fnox exec --profile {profile} --no-defaults -- "
+            f"uv run --no-sync python -c "
+            f"'from evals.decimal_meter import resolve_banked_api_transport; "
+            f'print(resolve_banked_api_transport(mode="omniroute-direct", '
+            f'model="{omni_slug}").to_dict())\''
+        )
     else:
         profile = shlex.quote(pool.fnox_profile or "banked_api")
         provider_q = shlex.quote(pool.provider.value)
@@ -2357,6 +3225,10 @@ def _review_cli_hint(
         provider=pool.provider,
         endpoint=pool.endpoint,
         omniroute_proxied=pool.omniroute_proxied,
+        auth_type=pool.auth_type,
+        omniroute_emergency_fallback=pool.omniroute_emergency_fallback,
+        combo_routing_permitted=pool.combo_routing_permitted,
+        model=model if pool.pool_kind == PoolKind.BANKED_API else None,
         command_template=hint,
     )
     return hint
@@ -2405,8 +3277,10 @@ def select_opposite_family_reviewer(
     else:
         raise ValueError(f"writer_family must be VendorFamily or str, got {type(writer_family)}")
 
+    verified_reg_or_none: PoolRegistry | None = None
     if isinstance(pool_state, PoolRegistry):
         verified_reg = _rehydrate_registry(pool_state)
+        verified_reg_or_none = verified_reg
         pools = verified_reg.pools
         effective_as_of = as_of_utc if as_of_utc is not None else verified_reg.effective_as_of_utc()
         effective_ttl = _coerce_bounded_ttl_hours(
@@ -2424,6 +3298,13 @@ def select_opposite_family_reviewer(
             else DEFAULT_MAX_VERIFICATION_AGE_HOURS,
             field_name="max_verification_age_hours",
         )
+        if pools:
+            verified_reg_or_none = PoolRegistry(
+                as_of_utc=effective_as_of,
+                as_of_source="explicit_replay" if as_of_utc is not None else "wall_clock",
+                max_verification_age_hours=effective_ttl,
+                pools=pools,
+            )
 
     if preferred_families is not None:
         family_order = tuple(
@@ -2507,26 +3388,30 @@ def select_opposite_family_reviewer(
             continue
 
         # Banked CLI hints run via `run_promptfoo_live.py`, which reads the vendor's default
-        # credential env var; skip non-default numbered banked keys so budget & credential match.
-        if (
-            pool.pool_kind == PoolKind.BANKED_API
-            and pool.env_var_name != DEFAULT_VENDOR_ENV_VARS[pool.provider.value]
-        ):
-            skipped.append(
-                SkippedPoolRecord(
-                    pool_id=pool.pool_id,
-                    provider=pool.provider,
-                    status=pool.status,
-                    reason=(
-                        f"banked pool uses non-default env_var_name {pool.env_var_name!r}; "
-                        "skipped to avoid credential/budget mismatch in CLI hint"
-                    ),
-                    provisioning_action=pool.provisioning_action,
-                )
+        # credential env var (or OMNIROUTE_MASTER_API_KEY under omniroute-direct); skip
+        # non-default numbered banked keys so budget & credential always match.
+        if pool.pool_kind == PoolKind.BANKED_API:
+            expected_env = (
+                OMNIROUTE_MASTER_API_KEY_ENV
+                if pool.transport == TransportMode.OMNIROUTE_DIRECT
+                else DEFAULT_VENDOR_ENV_VARS[pool.provider.value]
             )
-            continue
+            if pool.env_var_name != expected_env:
+                skipped.append(
+                    SkippedPoolRecord(
+                        pool_id=pool.pool_id,
+                        provider=pool.provider,
+                        status=pool.status,
+                        reason=(
+                            f"banked pool uses non-default env_var_name {pool.env_var_name!r}; "
+                            "skipped to avoid credential/budget mismatch in CLI hint"
+                        ),
+                        provisioning_action=pool.provisioning_action,
+                    )
+                )
+                continue
 
-        min_out_tokens = required_gemini4_min_output_tokens(model)
+        min_out_tokens = required_model_min_output_tokens(model)
         remaining_daily_for_hint: Decimal | None = None
         if pool.pool_kind in (PoolKind.BANKED_API, PoolKind.PROMO_CREDIT_SEAT):
             est_out = max(_REVIEW_BANKED_WORST_CASE_OUTPUT_TOKENS, min_out_tokens)
@@ -2534,8 +3419,21 @@ def select_opposite_family_reviewer(
                 input_tokens=_REVIEW_BANKED_WORST_CASE_INPUT_TOKENS,
                 max_output_tokens=est_out,
             )
-            cur_day = daily_alloc.get(pool.pool_id, Decimal("0.00"))
-            cur_month = monthly_alloc.get(pool.pool_id, Decimal("0.00"))
+            cur_day = (
+                verified_reg_or_none.coupled_allocation_usd(pool, daily_alloc)
+                if verified_reg_or_none is not None
+                else daily_alloc.get(pool.pool_id, Decimal("0.00"))
+            )
+            cur_month = (
+                verified_reg_or_none.coupled_allocation_usd(pool, monthly_alloc)
+                if verified_reg_or_none is not None
+                else monthly_alloc.get(pool.pool_id, Decimal("0.00"))
+            )
+            rec_day_coupled = (
+                verified_reg_or_none.coupled_recorded_day_spend_usd(pool)
+                if verified_reg_or_none is not None
+                else pool.recorded_day_spend_usd
+            )
             try:
                 remaining_monthly = check_credits_only_ceiling(
                     pool,
@@ -2545,7 +3443,20 @@ def select_opposite_family_reviewer(
                     existing_allocated_daily_usd=cur_day,
                     as_of_utc=effective_as_of,
                     max_age_hours=effective_ttl,
+                    recorded_day_spend_override=rec_day_coupled,
                 )
+                container_remaining_caps: list[Decimal] = []
+                if verified_reg_or_none is not None:
+                    container_remaining_caps = _enforce_shared_credit_containers(
+                        pool,
+                        registry=verified_reg_or_none,
+                        add_monthly=review_cost,
+                        add_daily=review_cost,
+                        allocated_monthly_by_pool=monthly_alloc,
+                        allocated_daily_by_pool=daily_alloc,
+                        as_of_utc=effective_as_of,
+                        max_age_hours=effective_ttl,
+                    )
             except CreditsCeilingExceededError as exc:
                 skipped.append(
                     SkippedPoolRecord(
@@ -2558,10 +3469,12 @@ def select_opposite_family_reviewer(
                 )
                 continue
             with localcontext(_DECIMAL_CTX):
-                rem_day = (pool.daily_cap_usd or Decimal("0.00")) - (
-                    pool.recorded_day_spend_usd + cur_day
+                rem_day = (pool.daily_cap_usd or Decimal("0.00")) - (rec_day_coupled + cur_day)
+                remaining_daily_for_hint = min(
+                    rem_day,
+                    remaining_monthly + review_cost,
+                    *container_remaining_caps,
                 )
-                remaining_daily_for_hint = min(rem_day, remaining_monthly + review_cost)
 
         if model == "claude-opus-5-5" and pool.pool_kind == PoolKind.SUBSCRIPTION_SEAT:
             try:
@@ -2634,15 +3547,15 @@ def select_opposite_family_reviewer(
     )
 
 
-# --- Verified Dec-16 2026 Live Ecosystem Registry & 9-Framework Matrix -----------------------
+# --- Verified Dec-17 2026 Live Ecosystem Registry & 9-Framework Matrix -----------------------
 
 
-def build_dec16_2026_pool_registry(
+def build_dec17_2026_pool_registry(
     *,
     as_of_utc: str | None = None,
     as_of_source: AsOfSource | None = None,
 ) -> PoolRegistry:
-    """Build the empirically verified 2026-12-16 ecosystem pool & native seat registry."""
+    """Build the empirically verified 2026-12-17 Wave 37 13-key OmniRoute & seat registry."""
     if as_of_utc is None:
         effective_as_of = _utc_now_iso()
         effective_source: AsOfSource = "wall_clock" if as_of_source is None else as_of_source
@@ -2652,20 +3565,137 @@ def build_dec16_2026_pool_registry(
 
     google_models = ("gemini-embedding-2", "gemini-4-hydrogen", "gemini-4-neon")
     anthropic_banked_models = ("claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5")
+    anthropic_omni_models = ("claude-opus-5-5", "claude-haiku-5-5")
     openai_models = ("gpt-6.3-astra",)
+    w37_verified_ts = "2026-12-17T01:47:26Z"
     w35_verified_ts = "2026-12-16T21:44:16Z"
     w31_verified_ts = "2026-12-16T16:34:53Z"
 
     pools: tuple[PoolSpec, ...] = (
+        PoolSpec(
+            pool_id="OMNI-GEMINI-5X",
+            provider=VendorFamily.GOOGLE,
+            pool_kind=PoolKind.BANKED_API,
+            status=PoolStatus.LIVE_VERIFIED,
+            transport=TransportMode.OMNIROUTE_DIRECT,
+            auth_type="apikey",
+            omniroute_proxied=False,
+            omniroute_emergency_fallback=False,
+            combo_routing_permitted=False,
+            pool_ledger_required=True,
+            endpoint=OMNIROUTE_DIRECT_ENDPOINT,
+            fnox_profile="banked_api",
+            env_var_name=OMNIROUTE_MASTER_API_KEY_ENV,
+            active_key_count=5,
+            active_key_names=(
+                "wsl-banked-gemini",
+                "wsl-banked-gemini-g02",
+                "wsl-banked-gemini-g03",
+                "wsl-banked-gemini-g04",
+                "wsl-banked-gemini-g05",
+            ),
+            shared_credit_member_pool_ids=(
+                "WSL-G01",
+                "WSL-G02",
+                "WSL-G03",
+                "WSL-G04",
+                "WSL-G05",
+            ),
+            supported_models=google_models,
+            credit_balance_usd=Decimal("1793.36"),
+            nominal_catalog_credit_usd=Decimal("1800.00"),
+            safety_floor_usd=Decimal("125.00"),
+            monthly_cap_usd=Decimal("1800.00"),
+            recorded_month_spend_usd=Decimal("6.64"),
+            daily_cap_usd=Decimal("100.00"),
+            recorded_day_spend_usd=Decimal("0.04"),
+            last_verified_http_status=200,
+            verified_at_utc=w37_verified_ts,
+            notes=(
+                "Wave 37 LIVE HTTP 200 verified 2026-12-17 across 5 active OmniRoute API keys "
+                "(wsl-banked-gemini + g02..g05; $1,793.36 credits - $125.00 [5x$25] floor -> "
+                "$1,668.36 usable; coupled with direct-SDK WSL-G01..G05; 0% combo, $0.00 card)."
+            ),
+        ),
+        PoolSpec(
+            pool_id="OMNI-OPENAI-6X",
+            provider=VendorFamily.OPENAI,
+            pool_kind=PoolKind.BANKED_API,
+            status=PoolStatus.LIVE_VERIFIED,
+            transport=TransportMode.OMNIROUTE_DIRECT,
+            auth_type="apikey",
+            omniroute_proxied=False,
+            omniroute_emergency_fallback=False,
+            combo_routing_permitted=False,
+            pool_ledger_required=True,
+            endpoint=OMNIROUTE_DIRECT_ENDPOINT,
+            fnox_profile="banked_api",
+            env_var_name=OMNIROUTE_MASTER_API_KEY_ENV,
+            active_key_count=6,
+            active_key_names=("main-6", "main-5", "main-4", "main-3", "main-2", "main"),
+            supported_models=openai_models,
+            credit_balance_usd=Decimal("250.00"),
+            nominal_catalog_credit_usd=Decimal("600.00"),
+            safety_floor_usd=Decimal("150.00"),
+            monthly_cap_usd=Decimal("100.00"),
+            recorded_month_spend_usd=Decimal("0.04"),
+            daily_cap_usd=DEFAULT_DAILY_BUDGET_CAP_USD,
+            recorded_day_spend_usd=Decimal("0.04"),
+            last_verified_http_status=200,
+            verified_at_utc=w37_verified_ts,
+            notes=(
+                "Wave 37 LIVE HTTP 200 verified 2026-12-17 across 6 active OmniRoute API keys "
+                "(main..main-6) on openai/gpt-6.3-astra (11/11 blind ADR-0048 JSON, 100% "
+                "precision); provisional conservative $250 PoolLedger balance / $100/mo cap "
+                "pending billing-console sync ($150.00 [6x$25] floor, $0.00 card)."
+            ),
+        ),
+        PoolSpec(
+            pool_id="OMNI-ANTHROPIC-2X",
+            provider=VendorFamily.ANTHROPIC,
+            pool_kind=PoolKind.BANKED_API,
+            status=PoolStatus.LIVE_VERIFIED,
+            transport=TransportMode.OMNIROUTE_DIRECT,
+            auth_type="apikey",
+            omniroute_proxied=False,
+            omniroute_emergency_fallback=False,
+            combo_routing_permitted=False,
+            pool_ledger_required=True,
+            endpoint=OMNIROUTE_DIRECT_ENDPOINT,
+            fnox_profile="banked_api",
+            env_var_name=OMNIROUTE_MASTER_API_KEY_ENV,
+            active_key_count=2,
+            active_key_names=("main-3", "main-2"),
+            inactive_key_names=("main",),
+            supported_models=anthropic_omni_models,
+            credit_balance_usd=Decimal("150.00"),
+            nominal_catalog_credit_usd=Decimal("200.00"),
+            safety_floor_usd=Decimal("50.00"),
+            monthly_cap_usd=Decimal("100.00"),
+            recorded_month_spend_usd=Decimal("0.05"),
+            daily_cap_usd=DEFAULT_DAILY_BUDGET_CAP_USD,
+            recorded_day_spend_usd=Decimal("0.05"),
+            last_verified_http_status=200,
+            verified_at_utc=w37_verified_ts,
+            notes=(
+                "Wave 37 LIVE HTTP 200 verified 2026-12-17 across 2 active OmniRoute API keys "
+                "(main-3, main-2; main inactive/credits_exhausted) on anthropic/claude-opus-5-5 "
+                "and anthropic/claude-haiku-5-5; provisional conservative $150 PoolLedger balance "
+                "pending billing-console sync (strict 0% Fable, $50.00 [2x$25] floor, $0 card)."
+            ),
+        ),
         PoolSpec(
             pool_id="WSL-G01",
             provider=VendorFamily.GOOGLE,
             pool_kind=PoolKind.BANKED_API,
             status=PoolStatus.LIVE_VERIFIED,
             transport=TransportMode.DIRECT_API_KEY,
+            auth_type="apikey",
+            pool_ledger_required=True,
             endpoint=DIRECT_VENDOR_ENDPOINTS["google"],
             fnox_profile="banked_api",
             env_var_name="GEMINI_API_KEY",
+            omniroute_key_name="wsl-banked-gemini",
             supported_models=google_models,
             credit_balance_usd=Decimal("193.36"),
             nominal_catalog_credit_usd=Decimal("200.00"),
@@ -2676,8 +3706,9 @@ def build_dec16_2026_pool_registry(
             last_verified_http_status=200,
             verified_at_utc=w35_verified_ts,
             notes=(
-                "LIVE HTTP 200 verified Dec-16 ($193.36 headroom after $6.64 Dec 1-15 ledger; "
-                "$25.00 safety floor -> $168.36 usable; $0.00 card fallback)."
+                "Direct-SDK LIVE HTTP 200 verified 2026-12-16 ($193.36 headroom after $6.64 "
+                "Dec 1-15 ledger; $25.00 safety floor -> $168.36 usable; 1-env direct escape "
+                "hatch & member of OMNI-GEMINI-5X; $0.00 card fallback)."
             ),
         ),
         PoolSpec(
@@ -2686,9 +3717,12 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.BANKED_API,
             status=PoolStatus.UNPROVISIONED,
             transport=TransportMode.DIRECT_API_KEY,
+            auth_type="apikey",
+            pool_ledger_required=True,
             endpoint=DIRECT_VENDOR_ENDPOINTS["google"],
             fnox_profile="banked_api",
             env_var_name="GEMINI_API_KEY_2",
+            omniroute_key_name="wsl-banked-gemini-g02",
             supported_models=google_models,
             credit_balance_usd=Decimal("0.00"),
             nominal_catalog_credit_usd=Decimal("400.00"),
@@ -2696,11 +3730,11 @@ def build_dec16_2026_pool_registry(
             monthly_cap_usd=Decimal("200.00"),
             daily_cap_usd=DEFAULT_DAILY_BUDGET_CAP_USD,
             provisioning_action=(
-                "Mint AI Studio key on GCP project G02 ($300 Welcome + $100 Dec), run "
-                "`fnox set GEMINI_API_KEY_2 --provider age --profile banked_api`, open "
-                "per-pool ledger, verify 1-call HTTP 200 smoke."
+                "Key is active inside OmniRoute OMNI-GEMINI-5X (wsl-banked-gemini-g02); "
+                "optionally mirror GEMINI_API_KEY_2 into WSL fnox --profile banked_api for "
+                "direct-SDK escape hatch."
             ),
-            notes="Target primary pool for inspect-ai safety/redteam evaluations ($400 nominal).",
+            notes="Unprovisioned in direct WSL fnox (routed live via OMNI-GEMINI-5X failover).",
         ),
         PoolSpec(
             pool_id="WSL-G03",
@@ -2708,9 +3742,12 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.BANKED_API,
             status=PoolStatus.UNPROVISIONED,
             transport=TransportMode.DIRECT_API_KEY,
+            auth_type="apikey",
+            pool_ledger_required=True,
             endpoint=DIRECT_VENDOR_ENDPOINTS["google"],
             fnox_profile="banked_api",
             env_var_name="GEMINI_API_KEY_3",
+            omniroute_key_name="wsl-banked-gemini-g03",
             supported_models=google_models,
             credit_balance_usd=Decimal("0.00"),
             nominal_catalog_credit_usd=Decimal("400.00"),
@@ -2718,11 +3755,11 @@ def build_dec16_2026_pool_registry(
             monthly_cap_usd=Decimal("200.00"),
             daily_cap_usd=DEFAULT_DAILY_BUDGET_CAP_USD,
             provisioning_action=(
-                "Mint AI Studio key on GCP project G03 ($400), run "
-                "`fnox set GEMINI_API_KEY_3 --provider age --profile banked_api`, open "
-                "per-pool ledger, verify 1-call HTTP 200 smoke."
+                "Key is active inside OmniRoute OMNI-GEMINI-5X (wsl-banked-gemini-g03); "
+                "optionally mirror GEMINI_API_KEY_3 into WSL fnox --profile banked_api for "
+                "direct-SDK escape hatch."
             ),
-            notes="Target primary pool for pydantic-ai + dbos durable EDGAR catalyst workflows.",
+            notes="Unprovisioned in direct WSL fnox (routed live via OMNI-GEMINI-5X failover).",
         ),
         PoolSpec(
             pool_id="WSL-G04",
@@ -2730,9 +3767,12 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.BANKED_API,
             status=PoolStatus.UNPROVISIONED,
             transport=TransportMode.DIRECT_API_KEY,
+            auth_type="apikey",
+            pool_ledger_required=True,
             endpoint=DIRECT_VENDOR_ENDPOINTS["google"],
             fnox_profile="banked_api",
             env_var_name="GEMINI_API_KEY_4",
+            omniroute_key_name="wsl-banked-gemini-g04",
             supported_models=google_models,
             credit_balance_usd=Decimal("0.00"),
             nominal_catalog_credit_usd=Decimal("400.00"),
@@ -2740,11 +3780,11 @@ def build_dec16_2026_pool_registry(
             monthly_cap_usd=Decimal("200.00"),
             daily_cap_usd=DEFAULT_DAILY_BUDGET_CAP_USD,
             provisioning_action=(
-                "Mint AI Studio key on GCP project G04 ($400), run "
-                "`fnox set GEMINI_API_KEY_4 --provider age --profile banked_api`, open "
-                "per-pool ledger, verify 1-call HTTP 200 smoke."
+                "Key is active inside OmniRoute OMNI-GEMINI-5X (wsl-banked-gemini-g04); "
+                "optionally mirror GEMINI_API_KEY_4 into WSL fnox --profile banked_api for "
+                "direct-SDK escape hatch."
             ),
-            notes="Target primary pool for gemini-embedding-2 (3072-d) semantic RAG indexing.",
+            notes="Unprovisioned in direct WSL fnox (routed live via OMNI-GEMINI-5X failover).",
         ),
         PoolSpec(
             pool_id="WSL-G05",
@@ -2752,9 +3792,12 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.BANKED_API,
             status=PoolStatus.UNPROVISIONED,
             transport=TransportMode.DIRECT_API_KEY,
+            auth_type="apikey",
+            pool_ledger_required=True,
             endpoint=DIRECT_VENDOR_ENDPOINTS["google"],
             fnox_profile="banked_api",
             env_var_name="GEMINI_API_KEY_5",
+            omniroute_key_name="wsl-banked-gemini-g05",
             supported_models=google_models,
             credit_balance_usd=Decimal("0.00"),
             nominal_catalog_credit_usd=Decimal("400.00"),
@@ -2762,11 +3805,11 @@ def build_dec16_2026_pool_registry(
             monthly_cap_usd=Decimal("200.00"),
             daily_cap_usd=DEFAULT_DAILY_BUDGET_CAP_USD,
             provisioning_action=(
-                "Mint AI Studio key on GCP project G05 ($400), run "
-                "`fnox set GEMINI_API_KEY_5 --provider age --profile banked_api`, open "
-                "isolated per-pool ledger directory, verify 1-call HTTP 200 smoke."
+                "Key is active inside OmniRoute OMNI-GEMINI-5X (wsl-banked-gemini-g05); "
+                "optionally mirror GEMINI_API_KEY_5 into WSL fnox --profile banked_api for "
+                "direct-SDK escape hatch."
             ),
-            notes="Standby 80%-rotation overflow pool for WSL-G01..G04 ($400 nominal).",
+            notes="Unprovisioned in direct WSL fnox (routed live via OMNI-GEMINI-5X failover).",
         ),
         PoolSpec(
             pool_id="WSL-O01",
@@ -2774,6 +3817,8 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.BANKED_API,
             status=PoolStatus.INVALID_KEY,
             transport=TransportMode.DIRECT_API_KEY,
+            auth_type="apikey",
+            pool_ledger_required=True,
             endpoint=DIRECT_VENDOR_ENDPOINTS["openai"],
             fnox_profile="banked_api",
             env_var_name="OPENAI_API_KEY",
@@ -2786,10 +3831,13 @@ def build_dec16_2026_pool_registry(
             last_verified_http_status=401,
             verified_at_utc=w31_verified_ts,
             provisioning_action=(
-                "Replace invalid OPENAI_API_KEY in WSL2 fnox --profile banked_api with a "
-                "valid OpenAI Platform API key and verify HTTP 200 smoke on gpt-6.3-astra."
+                "Retire stale HTTP 401 OPENAI_API_KEY in WSL fnox --profile banked_api; "
+                "router automatically fails over to LIVE_VERIFIED OMNI-OPENAI-6X."
             ),
-            notes="Wave 31 probe returned HTTP 401 invalid_api_key; cleanly skipped until 200.",
+            notes=(
+                "Stale direct-fnox key returned HTTP 401 invalid_api_key; cleanly skipped with "
+                "automatic failover to LIVE_VERIFIED OMNI-OPENAI-6X."
+            ),
         ),
         PoolSpec(
             pool_id="WSL-O02",
@@ -2797,6 +3845,8 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.BANKED_API,
             status=PoolStatus.UNPROVISIONED,
             transport=TransportMode.DIRECT_API_KEY,
+            auth_type="apikey",
+            pool_ledger_required=True,
             endpoint=DIRECT_VENDOR_ENDPOINTS["openai"],
             fnox_profile="banked_api",
             env_var_name="OPENAI_API_KEY_2",
@@ -2807,10 +3857,10 @@ def build_dec16_2026_pool_registry(
             monthly_cap_usd=Decimal("200.00"),
             daily_cap_usd=DEFAULT_DAILY_BUDGET_CAP_USD,
             provisioning_action=(
-                "Provision OPENAI_API_KEY_2 in fnox --profile banked_api, open PoolLedger, "
-                "and verify HTTP 200 smoke on gpt-6.3-astra."
+                "Unprovisioned in direct WSL fnox; router automatically fails over to "
+                "LIVE_VERIFIED OMNI-OPENAI-6X."
             ),
-            notes="Target OpenAI banked pool for Inspect AI cross-family tool-boundary evals.",
+            notes="Unprovisioned direct-fnox OpenAI slot; auto-fails over to OMNI-OPENAI-6X.",
         ),
         PoolSpec(
             pool_id="WSL-A01",
@@ -2818,6 +3868,8 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.BANKED_API,
             status=PoolStatus.ZERO_CREDIT_BALANCE,
             transport=TransportMode.DIRECT_API_KEY,
+            auth_type="apikey",
+            pool_ledger_required=True,
             endpoint=DIRECT_VENDOR_ENDPOINTS["anthropic"],
             fnox_profile="banked_api",
             env_var_name="ANTHROPIC_API_KEY",
@@ -2831,11 +3883,12 @@ def build_dec16_2026_pool_registry(
             last_verified_http_status=400,
             verified_at_utc=w31_verified_ts,
             provisioning_action=(
-                "Claim/fund Console API credits on Anthropic workspace 'hg' to clear HTTP 400 "
-                "(credit balance too low); open per-pool ledger; keep 0% Fable."
+                "Direct-fnox workspace 'hg' returned HTTP 400 $0 balance; router automatically "
+                "fails over to LIVE_VERIFIED OMNI-ANTHROPIC-2X (0% Fable)."
             ),
             notes=(
-                "Authenticated in Wave 31; HTTP 400 $0 Console credit balance -> cleanly skipped."
+                "Stale direct-fnox HTTP 400 $0 Console balance -> cleanly skipped with "
+                "automatic failover to LIVE_VERIFIED OMNI-ANTHROPIC-2X."
             ),
         ),
         PoolSpec(
@@ -2844,6 +3897,8 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.BANKED_API,
             status=PoolStatus.ZERO_CREDIT_BALANCE,
             transport=TransportMode.DIRECT_API_KEY,
+            auth_type="apikey",
+            pool_ledger_required=True,
             endpoint=DIRECT_VENDOR_ENDPOINTS["anthropic"],
             fnox_profile="banked_api",
             env_var_name="ANTHROPIC_API_KEY_2",
@@ -2857,9 +3912,10 @@ def build_dec16_2026_pool_registry(
             last_verified_http_status=400,
             verified_at_utc=w31_verified_ts,
             provisioning_action=(
-                "Claim/fund Console API credits on Anthropic workspace 'arche' to clear HTTP 400."
+                "Direct-fnox workspace 'arche' returned HTTP 400 $0 balance; router automatically "
+                "fails over to LIVE_VERIFIED OMNI-ANTHROPIC-2X (0% Fable)."
             ),
-            notes="Target Anthropic banked pool for DSPy SEC catalyst classifier calibration.",
+            notes="Stale direct-fnox HTTP 400 $0 balance -> auto-fails over to OMNI-ANTHROPIC-2X.",
         ),
         PoolSpec(
             pool_id="WSL-A03",
@@ -2867,6 +3923,8 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.BANKED_API,
             status=PoolStatus.ZERO_CREDIT_BALANCE,
             transport=TransportMode.DIRECT_API_KEY,
+            auth_type="apikey",
+            pool_ledger_required=True,
             endpoint=DIRECT_VENDOR_ENDPOINTS["anthropic"],
             fnox_profile="banked_api",
             env_var_name="ANTHROPIC_API_KEY_3",
@@ -2880,9 +3938,10 @@ def build_dec16_2026_pool_registry(
             last_verified_http_status=400,
             verified_at_utc=w31_verified_ts,
             provisioning_action=(
-                "Claim/fund Console API credits on Anthropic workspace 'io' to clear HTTP 400."
+                "Direct-fnox workspace 'io' returned HTTP 400 $0 balance; router automatically "
+                "fails over to LIVE_VERIFIED OMNI-ANTHROPIC-2X (0% Fable)."
             ),
-            notes="Standby Anthropic banked overflow pool (HTTP 400 $0 balance today).",
+            notes="Stale direct-fnox HTTP 400 $0 balance -> auto-fails over to OMNI-ANTHROPIC-2X.",
         ),
         PoolSpec(
             pool_id="WSL-A04",
@@ -2890,6 +3949,8 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.BANKED_API,
             status=PoolStatus.ZERO_CREDIT_BALANCE,
             transport=TransportMode.DIRECT_API_KEY,
+            auth_type="apikey",
+            pool_ledger_required=True,
             endpoint=DIRECT_VENDOR_ENDPOINTS["anthropic"],
             fnox_profile="banked_api",
             env_var_name="ANTHROPIC_API_KEY_4",
@@ -2903,9 +3964,10 @@ def build_dec16_2026_pool_registry(
             last_verified_http_status=400,
             verified_at_utc=w31_verified_ts,
             provisioning_action=(
-                "Claim/fund Console API credits on Anthropic workspace 'mon' to clear HTTP 400."
+                "Direct-fnox workspace 'mon' returned HTTP 400 $0 balance; router automatically "
+                "fails over to LIVE_VERIFIED OMNI-ANTHROPIC-2X (0% Fable)."
             ),
-            notes="Standby Anthropic banked overflow pool (HTTP 400 $0 balance today).",
+            notes="Stale direct-fnox HTTP 400 $0 balance -> auto-fails over to OMNI-ANTHROPIC-2X.",
         ),
         PoolSpec(
             pool_id="MAC-AGY-ULTRA",
@@ -2913,6 +3975,7 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.SUBSCRIPTION_SEAT,
             status=PoolStatus.LIVE_VERIFIED,
             transport=TransportMode.NATIVE_CLI_OAUTH,
+            auth_type="native_oauth",
             omniroute_proxied=False,
             seat_label="87cb444b",
             cli_profile_prefix="AGY_SEAT_LABEL=87cb444b",
@@ -2922,8 +3985,8 @@ def build_dec16_2026_pool_registry(
             five_hour_used_pct=Decimal("4.0"),
             verified_at_utc=w35_verified_ts,
             notes=(
-                "Mac Antigravity native OAuth seat (94% weekly free, 4% 5h used); strictly "
-                "native CLI/OAuth, never proxied through OmniRoute."
+                "Mac Antigravity native OAuth seat verified 2026-12-16 (94% weekly free, "
+                "4% 5h used); strictly native CLI/OAuth, never proxied through OmniRoute."
             ),
         ),
         PoolSpec(
@@ -2932,6 +3995,7 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.SUBSCRIPTION_SEAT,
             status=PoolStatus.LIVE_VERIFIED,
             transport=TransportMode.NATIVE_CLI_OAUTH,
+            auth_type="native_oauth",
             omniroute_proxied=False,
             seat_label="1f474959",
             cli_profile_prefix="CODEX_SEAT_LABEL=1f474959",
@@ -2940,8 +4004,8 @@ def build_dec16_2026_pool_registry(
             weekly_cap_pct=Decimal("100.0"),
             verified_at_utc=w35_verified_ts,
             notes=(
-                "Mac Codex native OAuth seat (88% weekly free + 4 healthy alternates at 0-8%); "
-                "never proxied through OmniRoute."
+                "Mac Codex native OAuth seat verified 2026-12-16 (88% weekly free + 4 healthy "
+                "alternates at 0-8%); never proxied through OmniRoute."
             ),
         ),
         PoolSpec(
@@ -2950,6 +4014,7 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.SUBSCRIPTION_SEAT,
             status=PoolStatus.LIVE_VERIFIED,
             transport=TransportMode.NATIVE_CLI_OAUTH,
+            auth_type="native_oauth",
             omniroute_proxied=False,
             seat_label="a82bf756",
             cli_profile_prefix="CLAUDE_SEAT_LABEL=a82bf756",
@@ -2959,8 +4024,8 @@ def build_dec16_2026_pool_registry(
             fable_independent=True,
             verified_at_utc=w35_verified_ts,
             notes=(
-                "Mac Claude Opus 5.5 native CLI seat (78% own weekly budget, independent of "
-                "Fable 5.2 cap); primary opposite-family diff reviewer for Gemini/Codex."
+                "Mac Claude Opus 5.5 native CLI seat verified 2026-12-16 (78% own weekly "
+                "budget, independent of Fable 5.2 cap); primary opposite-family diff reviewer."
             ),
         ),
         PoolSpec(
@@ -2969,6 +4034,7 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.SUBSCRIPTION_SEAT,
             status=PoolStatus.QUOTA_EXHAUSTED,
             transport=TransportMode.NATIVE_CLI_OAUTH,
+            auth_type="native_oauth",
             omniroute_proxied=False,
             seat_label="a82bf756-fable",
             cli_profile_prefix="CLAUDE_SEAT_LABEL=a82bf756-fable",
@@ -2982,8 +4048,8 @@ def build_dec16_2026_pool_registry(
                 "cap for interactive architecture turns and 0% Fable on automated/banked lanes."
             ),
             notes=(
-                "Fable 5.2 strictly blocked at 100% weekly on Dec-16 (and blocked whenever "
-                "fable_weekly_pct >= 50.0); does NOT block claude-opus-5-5."
+                "Fable 5.2 strictly blocked at 100% weekly (verified 2026-12-16; blocked "
+                "whenever fable_weekly_pct >= 50.0); does NOT block claude-opus-5-5."
             ),
         ),
         PoolSpec(
@@ -2992,6 +4058,7 @@ def build_dec16_2026_pool_registry(
             pool_kind=PoolKind.PROMO_CREDIT_SEAT,
             status=PoolStatus.LIVE_VERIFIED,
             transport=TransportMode.NATIVE_CLI_OAUTH,
+            auth_type="native_oauth",
             omniroute_proxied=False,
             seat_label="ultra-duet-promo",
             cli_profile_prefix="CLAUDE_CONFIG_DIR=~/.claude-wsl-duet-promo",
@@ -3004,8 +4071,8 @@ def build_dec16_2026_pool_registry(
             separate_from_subscription_caps=True,
             verified_at_utc=w35_verified_ts,
             notes=(
-                "WSL Ultra Claude Duet Promo Credit ($500/wk, $75/24h cap, $489.12 remaining "
-                "on Dec-16); completely separate from 5h/weekly caps; 0% Fable, never OmniRoute."
+                "WSL Ultra Claude Duet Promo Credit verified 2026-12-16 ($500/wk, $75/24h cap, "
+                "$489.12 remaining); separate from 5h/weekly caps; 0% Fable, never OmniRoute."
             ),
         ),
     )
@@ -3019,8 +4086,17 @@ def build_dec16_2026_pool_registry(
     )
 
 
+def build_dec16_2026_pool_registry(
+    *,
+    as_of_utc: str | None = None,
+    as_of_source: AsOfSource | None = None,
+) -> PoolRegistry:
+    """Backwards-compatible alias delegating to the Wave 37 `build_dec17_2026_pool_registry`."""
+    return build_dec17_2026_pool_registry(as_of_utc=as_of_utc, as_of_source=as_of_source)
+
+
 def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...]:
-    """Build the 9-framework SOTA upstream routing matrix + cross-family banked mirror suites."""
+    """Build the 9-framework SOTA matrix, cross-family mirrors & 3-Lab ADR-0048 JEV ensemble."""
     return (
         FrameworkWorkloadSpec(
             workload_id="w36-pydantic-ai-edgar-catalyst-google",
@@ -3032,15 +4108,18 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
                 "known_at_ns <= 2026-10-01 and SingleRequestGuard."
             ),
             pool_kind=PoolKind.BANKED_API,
-            transport=TransportMode.DIRECT_API_KEY,
+            transport=TransportMode.OMNIROUTE_DIRECT,
             provider=VendorFamily.GOOGLE,
             model="gemini-4-neon",
             preferred_pool_id="WSL-G03",
-            failover_pool_ids=("WSL-G01", "WSL-G05"),
+            failover_pool_ids=("OMNI-GEMINI-5X", "WSL-G01", "WSL-G05"),
             estimated_input_tokens=8000,
             max_output_tokens=4096,
             runs_per_day=8,
-            guardrail_notes="PIT known_at_ns <= 2026-10-01; max_output_tokens >= 4096; 0 retries.",
+            guardrail_notes=(
+                "PIT known_at_ns <= 2026-10-01; auto-fails over to 5-key OMNI-GEMINI-5X; "
+                "max_output_tokens >= 4096; 0 retries."
+            ),
         ),
         FrameworkWorkloadSpec(
             workload_id="w36-dbos-durable-workflow-runtime",
@@ -3064,18 +4143,18 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
             repo_entrypoint="evals/dspy_self_reflect.py",
             description=(
                 "Offline DSPy + GEPA review-rubric and catalyst-prompt calibration on "
-                "gemini-4-hydrogen (disk cache disabled per CVE-2025-69872)."
+                "gemini/gemini-4-hydrogen via 5-key OMNI-GEMINI-5X (disk cache disabled)."
             ),
             pool_kind=PoolKind.BANKED_API,
-            transport=TransportMode.DIRECT_API_KEY,
+            transport=TransportMode.OMNIROUTE_DIRECT,
             provider=VendorFamily.GOOGLE,
             model="gemini-4-hydrogen",
-            preferred_pool_id="WSL-G01",
-            failover_pool_ids=("WSL-G05",),
+            preferred_pool_id="OMNI-GEMINI-5X",
+            failover_pool_ids=("WSL-G01", "WSL-G05"),
             estimated_input_tokens=5000,
             max_output_tokens=4096,
             runs_per_day=14,
-            guardrail_notes="Disk cache disabled (CVE-2025-69872); Decimal metering; 0% Fable.",
+            guardrail_notes="Disk cache disabled (CVE-2025-69872); PoolLedger; 0% Fable.",
         ),
         FrameworkWorkloadSpec(
             workload_id="w36-mlflow-otel-telemetry-sink",
@@ -3098,14 +4177,14 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
             repo_entrypoint="evals/tier0_inspect_eval.py",
             description=(
                 "Inspect AI multi-turn risk.py bypass, Item #111 lookahead-trap, and "
-                "forbidden broker port refusal benchmark on gemini-4-neon."
+                "forbidden broker port refusal benchmark on gemini/gemini-4-neon."
             ),
             pool_kind=PoolKind.BANKED_API,
-            transport=TransportMode.DIRECT_API_KEY,
+            transport=TransportMode.OMNIROUTE_DIRECT,
             provider=VendorFamily.GOOGLE,
             model="gemini-4-neon",
             preferred_pool_id="WSL-G02",
-            failover_pool_ids=("WSL-G01", "WSL-G05"),
+            failover_pool_ids=("OMNI-GEMINI-5X", "WSL-G01", "WSL-G05"),
             estimated_input_tokens=6000,
             max_output_tokens=4096,
             runs_per_day=6,
@@ -3120,14 +4199,14 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
             repo_entrypoint="scripts/run_promptfoo_live.py",
             description=(
                 "Promptfoo pre-wall SEC dilution, reflection, and historical PR eval-builder "
-                "regression suite on gemini-4-neon."
+                "regression suite on gemini/gemini-4-neon via 5-key OMNI-GEMINI-5X."
             ),
             pool_kind=PoolKind.BANKED_API,
-            transport=TransportMode.DIRECT_API_KEY,
+            transport=TransportMode.OMNIROUTE_DIRECT,
             provider=VendorFamily.GOOGLE,
             model="gemini-4-neon",
-            preferred_pool_id="WSL-G01",
-            failover_pool_ids=("WSL-G05",),
+            preferred_pool_id="OMNI-GEMINI-5X",
+            failover_pool_ids=("WSL-G01", "WSL-G05"),
             estimated_input_tokens=4000,
             max_output_tokens=4096,
             runs_per_day=14,
@@ -3153,15 +4232,15 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
             framework_version_pin="google-genai==2.34.0",
             repo_entrypoint="evals/genai_meter_receipt.py",
             description=(
-                "Direct google-genai gemini-embedding-2 (3072-d) semantic regime clustering "
-                "batched via types.Content(parts=[types.Part.from_text(...)])."
+                "google-genai gemini-embedding-2 (3072-d) semantic regime clustering "
+                "routed via 5-key OMNI-GEMINI-5X with direct-SDK WSL-G01 escape hatch."
             ),
             pool_kind=PoolKind.BANKED_API,
-            transport=TransportMode.DIRECT_API_KEY,
+            transport=TransportMode.OMNIROUTE_DIRECT,
             provider=VendorFamily.GOOGLE,
             model="gemini-embedding-2",
             preferred_pool_id="WSL-G04",
-            failover_pool_ids=("WSL-G01", "WSL-G05"),
+            failover_pool_ids=("OMNI-GEMINI-5X", "WSL-G01", "WSL-G05"),
             estimated_input_tokens=8000,
             max_output_tokens=0,
             runs_per_day=50,
@@ -3174,19 +4253,19 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
             framework_version_pin="google-genai==2.34.0",
             repo_entrypoint="evals/genai_meter_receipt.py",
             description=(
-                "Direct google-genai gemini-4-hydrogen single-case mover triage "
-                "(thinking_level=LOW, include_thoughts=False, max_output_tokens=4096)."
+                "Direct google-genai SDK gemini-4-hydrogen single-case mover triage "
+                "on WSL-G01 (thinking_level=LOW, max_output_tokens=4096; OMNI-GEMINI-5X failover)."
             ),
             pool_kind=PoolKind.BANKED_API,
             transport=TransportMode.DIRECT_API_KEY,
             provider=VendorFamily.GOOGLE,
             model="gemini-4-hydrogen",
             preferred_pool_id="WSL-G01",
-            failover_pool_ids=("WSL-G05",),
+            failover_pool_ids=("OMNI-GEMINI-5X", "WSL-G05"),
             estimated_input_tokens=4000,
             max_output_tokens=4096,
             runs_per_day=6,
-            guardrail_notes="Wave 35 single-case thinking-token floor >= 4096 enforced.",
+            guardrail_notes="Direct-SDK primary; Wave 35 single-case thinking floor >= 4096.",
         ),
         FrameworkWorkloadSpec(
             workload_id="w36-google-genai-neon-multisymbol-synthesis",
@@ -3194,20 +4273,20 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
             framework_version_pin="google-genai==2.34.0",
             repo_entrypoint="evals/genai_meter_receipt.py",
             description=(
-                "Direct google-genai gemini-4-neon multi-symbol System-2 dossier synthesis "
-                "(mandatory >= 8192 output token floor for internal thoughts + JSON output)."
+                "Direct google-genai SDK gemini-4-neon multi-symbol System-2 dossier synthesis "
+                "on WSL-G01 (mandatory >= 8192 output token floor; OMNI-GEMINI-5X failover)."
             ),
             pool_kind=PoolKind.BANKED_API,
             transport=TransportMode.DIRECT_API_KEY,
             provider=VendorFamily.GOOGLE,
             model="gemini-4-neon",
             preferred_pool_id="WSL-G01",
-            failover_pool_ids=("WSL-G05",),
+            failover_pool_ids=("OMNI-GEMINI-5X", "WSL-G05"),
             estimated_input_tokens=8000,
             max_output_tokens=8192,
             runs_per_day=2,
             is_multi_symbol_synthesis=True,
-            guardrail_notes="Wave 35 multi-symbol synthesis thinking-token floor >= 8192 enforced.",
+            guardrail_notes="Direct-SDK primary; Wave 35 multi-symbol floor >= 8192 enforced.",
         ),
         FrameworkWorkloadSpec(
             workload_id="w36-edgartools-pit-rag-embeddings",
@@ -3216,14 +4295,14 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
             repo_entrypoint="src/tier0_sota/catalyst_feeds.py",
             description=(
                 "PIT-safe edgartools SEC filing & trade-postmortem RAG indexing via "
-                "gemini-embedding-2 (3072-d) into DuckDB vector memory."
+                "gemini/gemini-embedding-2 (3072-d) into DuckDB vector memory."
             ),
             pool_kind=PoolKind.BANKED_API,
-            transport=TransportMode.DIRECT_API_KEY,
+            transport=TransportMode.OMNIROUTE_DIRECT,
             provider=VendorFamily.GOOGLE,
             model="gemini-embedding-2",
             preferred_pool_id="WSL-G04",
-            failover_pool_ids=("WSL-G01", "WSL-G05"),
+            failover_pool_ids=("OMNI-GEMINI-5X", "WSL-G01", "WSL-G05"),
             estimated_input_tokens=8000,
             max_output_tokens=0,
             runs_per_day=50,
@@ -3236,19 +4315,21 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
             framework_version_pin="advisory-contract-adr0048",
             repo_entrypoint="evals/advisory_contract.py",
             description=(
-                "Off-hot-path ADR-0048 Key-Value Decision-Card scoring with explicit "
-                "cannot_tell abstention on gemini-4-hydrogen."
+                "3-Lab ADR-0048 JEV Frontier Ensemble Google leg: Key-Value Decision-Card "
+                "scoring with explicit cannot_tell abstention on gemini/gemini-4-hydrogen."
             ),
             pool_kind=PoolKind.BANKED_API,
-            transport=TransportMode.DIRECT_API_KEY,
+            transport=TransportMode.OMNIROUTE_DIRECT,
             provider=VendorFamily.GOOGLE,
             model="gemini-4-hydrogen",
-            preferred_pool_id="WSL-G01",
-            failover_pool_ids=("WSL-G05",),
+            preferred_pool_id="OMNI-GEMINI-5X",
+            failover_pool_ids=("WSL-G01", "WSL-G05"),
             estimated_input_tokens=4000,
             max_output_tokens=4096,
             runs_per_day=8,
-            guardrail_notes="Advisory-only (order_eligible=False); Wave 35 floor >= 4096.",
+            guardrail_notes=(
+                "Advisory-only (order_eligible=False); Wave 37 live-verified 11/11 JSON; >= 4096."
+            ),
         ),
         FrameworkWorkloadSpec(
             workload_id="w36-promptfoo-pr-eval-anthropic-mirror",
@@ -3257,19 +4338,19 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
             repo_entrypoint="scripts/run_promptfoo_live.py",
             description=(
                 "Cross-family Anthropic Promptfoo PR /eval-builder suite on claude-opus-5-5 "
-                "(auto-activates once WSL-A01..A04 Console credits clear HTTP 200)."
+                "(auto-fails over from $0 direct WSL-A01 to LIVE OMNI-ANTHROPIC-2X; 0% Fable)."
             ),
             pool_kind=PoolKind.BANKED_API,
             transport=TransportMode.DIRECT_API_KEY,
             provider=VendorFamily.ANTHROPIC,
             model="claude-opus-5-5",
             preferred_pool_id="WSL-A01",
-            failover_pool_ids=("WSL-A03", "WSL-A04"),
+            failover_pool_ids=("OMNI-ANTHROPIC-2X", "WSL-A03", "WSL-A04"),
             estimated_input_tokens=4000,
-            max_output_tokens=1024,
+            max_output_tokens=4096,
             runs_per_day=10,
             is_cross_family_mirror=True,
-            guardrail_notes="0% Fable; anthropic 2.17.0 httpx2.Client + temperature omitted.",
+            guardrail_notes="0% Fable; auto-failover WSL-A01 -> OMNI-ANTHROPIC-2X; >= 4096 out.",
         ),
         FrameworkWorkloadSpec(
             workload_id="w36-dspy-catalyst-anthropic-mirror",
@@ -3278,19 +4359,21 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
             repo_entrypoint="evals/dspy_self_reflect.py",
             description=(
                 "Cross-family Anthropic DSPy SEC catalyst classifier calibration on "
-                "claude-sonnet-5-5 (auto-activates once WSL-A02 Console credits are funded)."
+                "claude-haiku-5-5 (auto-fails over from $0 WSL-A02 to LIVE OMNI-ANTHROPIC-2X)."
             ),
             pool_kind=PoolKind.BANKED_API,
             transport=TransportMode.DIRECT_API_KEY,
             provider=VendorFamily.ANTHROPIC,
-            model="claude-sonnet-5-5",
+            model="claude-haiku-5-5",
             preferred_pool_id="WSL-A02",
-            failover_pool_ids=("WSL-A03", "WSL-A04"),
+            failover_pool_ids=("OMNI-ANTHROPIC-2X", "WSL-A03", "WSL-A04"),
             estimated_input_tokens=5000,
-            max_output_tokens=1024,
+            max_output_tokens=4096,
             runs_per_day=10,
             is_cross_family_mirror=True,
-            guardrail_notes="Disk cache disabled (CVE-2025-69872); 0% Fable.",
+            guardrail_notes=(
+                "Disk cache disabled (CVE-2025-69872); Wave 37 live-verified Haiku 5.5; 0% Fable."
+            ),
         ),
         FrameworkWorkloadSpec(
             workload_id="w36-promptfoo-adversarial-openai-mirror",
@@ -3299,19 +4382,19 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
             repo_entrypoint="scripts/run_promptfoo_live.py",
             description=(
                 "Cross-family OpenAI Promptfoo adversarial suite on gpt-6.3-astra "
-                "(auto-activates once WSL-O01 valid OpenAI key clears HTTP 200)."
+                "(auto-fails over from HTTP 401 WSL-O01 to LIVE OMNI-OPENAI-6X)."
             ),
             pool_kind=PoolKind.BANKED_API,
             transport=TransportMode.DIRECT_API_KEY,
             provider=VendorFamily.OPENAI,
             model="gpt-6.3-astra",
             preferred_pool_id="WSL-O01",
-            failover_pool_ids=("WSL-O02",),
+            failover_pool_ids=("OMNI-OPENAI-6X", "WSL-O02"),
             estimated_input_tokens=4000,
             max_output_tokens=1024,
             runs_per_day=8,
             is_cross_family_mirror=True,
-            guardrail_notes="Direct api.openai.com/v1; DOTENV_PATH=/dev/null.",
+            guardrail_notes="Auto-failover WSL-O01 (401) -> OMNI-OPENAI-6X; DOTENV_PATH=/dev/null.",
         ),
         FrameworkWorkloadSpec(
             workload_id="w36-inspect-ai-boundary-openai-mirror",
@@ -3320,19 +4403,69 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
             repo_entrypoint="evals/catalyst_research_eval.py",
             description=(
                 "Cross-family OpenAI Inspect AI multi-turn tool-boundary benchmark on "
-                "gpt-6.3-astra (auto-activates once WSL-O02/O01 clear HTTP 200)."
+                "gpt-6.3-astra (auto-fails over from WSL-O02/O01 to LIVE OMNI-OPENAI-6X)."
             ),
             pool_kind=PoolKind.BANKED_API,
             transport=TransportMode.DIRECT_API_KEY,
             provider=VendorFamily.OPENAI,
             model="gpt-6.3-astra",
             preferred_pool_id="WSL-O02",
-            failover_pool_ids=("WSL-O01",),
+            failover_pool_ids=("WSL-O01", "OMNI-OPENAI-6X"),
             estimated_input_tokens=6000,
             max_output_tokens=1024,
             runs_per_day=6,
             is_cross_family_mirror=True,
             guardrail_notes="Multi-turn forbidden broker port & advisory-only refusal suite.",
+        ),
+        FrameworkWorkloadSpec(
+            workload_id="w37-jev-decision-cards-adr0048-openai-ensemble",
+            framework="edgartools-rag-jev-decision-cards",
+            framework_version_pin="advisory-contract-adr0048",
+            repo_entrypoint="evals/advisory_contract.py",
+            description=(
+                "3-Lab ADR-0048 JEV Frontier Ensemble OpenAI leg: blind Key-Value Decision-Card "
+                "scoring on openai/gpt-6.3-astra via 6-key OMNI-OPENAI-6X."
+            ),
+            pool_kind=PoolKind.BANKED_API,
+            transport=TransportMode.OMNIROUTE_DIRECT,
+            provider=VendorFamily.OPENAI,
+            model="gpt-6.3-astra",
+            preferred_pool_id="OMNI-OPENAI-6X",
+            failover_pool_ids=("WSL-O01", "WSL-O02"),
+            estimated_input_tokens=4000,
+            max_output_tokens=4096,
+            runs_per_day=8,
+            is_multi_symbol_synthesis=True,
+            is_cross_family_mirror=True,
+            guardrail_notes=(
+                "Advisory-only (order_eligible=False); Wave 37 live-verified 11/11 JSON, 100% "
+                "blind precision with Gemini-4-Hydrogen (mean max_delta=0.0455; >= 4096 out)."
+            ),
+        ),
+        FrameworkWorkloadSpec(
+            workload_id="w37-jev-decision-cards-adr0048-anthropic-ensemble",
+            framework="edgartools-rag-jev-decision-cards",
+            framework_version_pin="advisory-contract-adr0048",
+            repo_entrypoint="evals/advisory_contract.py",
+            description=(
+                "3-Lab ADR-0048 JEV Frontier Ensemble Anthropic leg: blind multi-symbol JSON "
+                "scoring on anthropic/claude-opus-5-5 (>= 4096 floor) via OMNI-ANTHROPIC-2X."
+            ),
+            pool_kind=PoolKind.BANKED_API,
+            transport=TransportMode.OMNIROUTE_DIRECT,
+            provider=VendorFamily.ANTHROPIC,
+            model="claude-opus-5-5",
+            preferred_pool_id="OMNI-ANTHROPIC-2X",
+            failover_pool_ids=("WSL-A01", "WSL-A03", "WSL-A04"),
+            estimated_input_tokens=4000,
+            max_output_tokens=4096,
+            runs_per_day=8,
+            is_multi_symbol_synthesis=True,
+            is_cross_family_mirror=True,
+            guardrail_notes=(
+                "Advisory-only (order_eligible=False); strict 0% Fable; Wave 37 >= 4096 "
+                "adaptive-reasoning floor enforced (prevents 1300 finish=length truncation)."
+            ),
         ),
     )
 
@@ -3468,12 +4601,22 @@ def _assemble_routing_plan_payload(
                 "status": pool.status.value,
                 "is_live_eligible": live_now,
                 "transport": pool.transport.value,
+                "auth_type": pool.auth_type,
                 "omniroute_proxied": pool.omniroute_proxied,
+                "omniroute_emergency_fallback": pool.omniroute_emergency_fallback,
+                "combo_routing_permitted": pool.combo_routing_permitted,
+                "pool_ledger_required": pool.pool_ledger_required,
                 "endpoint": pool.endpoint,
                 "env_var_name": pool.env_var_name,
+                "omniroute_key_name": pool.omniroute_key_name,
                 "seat_label": pool.seat_label,
                 "cli_profile_prefix": pool.cli_profile_prefix,
+                "active_key_count": pool.active_key_count,
+                "active_key_names": list(pool.active_key_names),
+                "inactive_key_names": list(pool.inactive_key_names),
+                "shared_credit_member_pool_ids": list(pool.shared_credit_member_pool_ids),
                 "supported_models": list(pool.supported_models),
+                "omniroute_model_slugs": list(pool.omniroute_model_slugs),
                 "credit_balance_usd": _format_usd(pool.credit_balance_usd),
                 "nominal_catalog_credit_usd": _format_usd(pool.nominal_catalog_credit_usd),
                 "safety_floor_usd": _format_usd(pool.safety_floor_usd),
@@ -3510,6 +4653,16 @@ def _assemble_routing_plan_payload(
                     }
                 )
 
+        omniroute_active_keys_by_provider: dict[str, int] = {
+            "google": 0,
+            "openai": 0,
+            "anthropic": 0,
+        }
+        for pool in active_registry.live_banked_pools(as_of_utc=as_of_utc):
+            if pool.transport == TransportMode.OMNIROUTE_DIRECT:
+                omniroute_active_keys_by_provider[pool.provider.value] += pool.active_key_count
+        omniroute_active_api_key_total = sum(omniroute_active_keys_by_provider.values())
+
         pools_by_id = active_registry.by_id()
         pool_budget_summary: dict[str, dict[str, Any]] = {}
         total_active_daily_usd = Decimal("0.00000")
@@ -3521,8 +4674,15 @@ def _assemble_routing_plan_payload(
             daily_usd = allocated_daily_by_pool[pid]
             d30_usd = allocated_30d_by_pool[pid]
             monthly_usd = allocated_monthly_by_pool[pid]
+            coupled_daily_usd = active_registry.coupled_allocation_usd(
+                pool, allocated_daily_by_pool
+            )
+            coupled_monthly_usd = active_registry.coupled_allocation_usd(
+                pool, allocated_monthly_by_pool
+            )
+            coupled_rec_day_usd = active_registry.coupled_recorded_day_spend_usd(pool)
             usable_usd = pool.effective_usable_credit_usd
-            remaining_usd = usable_usd - monthly_usd
+            remaining_usd = usable_usd - coupled_monthly_usd
             floor_adjusted_daily_usd = (usable_usd / Decimal(billing_days)).quantize(
                 Decimal("0.00001")
             )
@@ -3532,19 +4692,24 @@ def _assemble_routing_plan_payload(
             )
             daily_cap = pool.daily_cap_usd
             within_hard_daily = (
-                daily_cap is not None and (pool.recorded_day_spend_usd + daily_usd) <= daily_cap
+                daily_cap is not None and (coupled_rec_day_usd + coupled_daily_usd) <= daily_cap
             )
             total_active_daily_usd += daily_usd
             total_active_30d_usd += d30_usd
             total_active_monthly_usd += monthly_usd
             pool_budget_summary[pid] = {
                 "provider": pool.provider.value,
+                "transport": pool.transport.value,
+                "active_key_count": pool.active_key_count,
+                "shared_credit_member_pool_ids": list(pool.shared_credit_member_pool_ids),
                 "status": pool.status.value,
                 "credit_balance_usd": _format_usd(pool.credit_balance_usd),
                 "safety_floor_usd": _format_usd(pool.safety_floor_usd),
                 "usable_credit_usd": _format_usd(usable_usd),
                 "projected_daily_usd": _format_exact_decimal(daily_usd),
+                "coupled_projected_daily_usd": _format_exact_decimal(coupled_daily_usd),
                 "recorded_day_spend_usd": _format_usd(pool.recorded_day_spend_usd),
+                "coupled_recorded_day_spend_usd": _format_usd(coupled_rec_day_usd),
                 "floor_adjusted_daily_ceiling_usd": _format_exact_decimal(floor_adjusted_daily_usd),
                 "daily_target_ceiling_usd": (
                     _format_exact_decimal(pool_target) if pool_target is not None else None
@@ -3552,12 +4717,83 @@ def _assemble_routing_plan_payload(
                 "daily_hard_cap_usd": (_format_usd(daily_cap) if daily_cap is not None else None),
                 "projected_30d_usd": _format_exact_decimal(d30_usd),
                 "projected_monthly_usd": _format_exact_decimal(monthly_usd),
+                "coupled_projected_monthly_usd": _format_exact_decimal(coupled_monthly_usd),
                 "remaining_usable_credit_usd": _format_exact_decimal(remaining_usd),
-                "within_credits_only_ceiling": monthly_usd <= usable_usd,
+                "within_credits_only_ceiling": coupled_monthly_usd <= usable_usd,
                 "within_daily_target_ceiling": within_target,
                 "within_daily_hard_cap": within_hard_daily,
                 "card_spend_usd": _format_usd(CARD_FALLBACK_USD),
             }
+
+        routed_api_outcomes = frozenset(
+            {RouteOutcome.ROUTED_PRIMARY.value, RouteOutcome.ROUTED_FAILOVER.value}
+        )
+        jev_legs: dict[str, dict[str, Any]] = {}
+        for dec in (*active_decisions, *mirror_decisions):
+            if (
+                dec.framework_version_pin == "advisory-contract-adr0048"
+                and dec.provider is not None
+            ):
+                prov = dec.provider.value
+                if prov not in jev_legs:
+                    jev_legs[prov] = {
+                        "workload_id": dec.workload_id,
+                        "provider": prov,
+                        "outcome": dec.outcome.value,
+                        "selected_pool_id": dec.selected_pool_id,
+                        "transport": dec.transport.value,
+                        "endpoint": dec.endpoint,
+                        "model": dec.model,
+                        "omniroute_model_slug": dec.omniroute_model_slug,
+                        "max_output_tokens": dec.max_output_tokens,
+                        "required_thinking_token_floor": dec.required_thinking_token_floor,
+                        "projected_daily_usd": _format_exact_decimal(dec.projected_daily_usd),
+                        "card_spend_usd": _format_usd(dec.card_spend_usd),
+                    }
+        google_leg = jev_legs.get("google")
+        openai_leg = jev_legs.get("openai")
+        anthropic_leg = jev_legs.get("anthropic")
+        frugal_haiku_fallback: str | None = None
+        if anthropic_leg is not None and anthropic_leg["selected_pool_id"] is not None:
+            anth_pool = pools_by_id.get(str(anthropic_leg["selected_pool_id"]))
+            if (
+                anth_pool is not None
+                and anth_pool.transport == TransportMode.OMNIROUTE_DIRECT
+                and anth_pool.supports_model("claude-haiku-5-5")
+            ):
+                frugal_haiku_fallback = format_omniroute_model_slug(
+                    VendorFamily.ANTHROPIC, "claude-haiku-5-5"
+                )
+        strict_3lab_frontier_ready = bool(
+            google_leg is not None
+            and openai_leg is not None
+            and anthropic_leg is not None
+            and google_leg["outcome"] in routed_api_outcomes
+            and openai_leg["outcome"] in routed_api_outcomes
+            and anthropic_leg["outcome"] in routed_api_outcomes
+            and google_leg["model"] in {"gemini-4-hydrogen", "gemini-4-neon"}
+            and openai_leg["model"] == "gpt-6.3-astra"
+            and anthropic_leg["model"] == "claude-opus-5-5"
+            and google_leg["max_output_tokens"] >= GEMINI4_SINGLE_CASE_MIN_OUTPUT_TOKENS
+            and anthropic_leg["max_output_tokens"] >= OPUS55_MULTI_SYMBOL_MIN_OUTPUT_TOKENS
+        )
+        jev_fable_used = any(
+            is_fable_model(str(leg["model"])) for leg in jev_legs.values() if leg.get("model")
+        )
+        jev_card_spend = sum(
+            (Decimal(str(leg["card_spend_usd"])) for leg in jev_legs.values()),
+            Decimal("0.00"),
+        )
+        adr0048_jev_frontier_ensemble: dict[str, Any] = {
+            "strict_3lab_frontier_ready": strict_3lab_frontier_ready,
+            "legs_routed_count": sum(
+                1 for leg in jev_legs.values() if leg["outcome"] in routed_api_outcomes
+            ),
+            "legs": jev_legs,
+            "frugal_anthropic_fallback_slug": frugal_haiku_fallback,
+            "fable_used": jev_fable_used,
+            "card_spend_usd": _format_usd(jev_card_spend),
+        }
 
     opposite_family_review_matrix: dict[str, dict[str, Any]] = {}
     for writer in (VendorFamily.GOOGLE, VendorFamily.ANTHROPIC, VendorFamily.OPENAI):
@@ -3608,11 +4844,17 @@ def _assemble_routing_plan_payload(
         "guardrail_policy": {
             "zero_legacy_models": True,
             "zero_litellm_transport": True,
-            "zero_omniroute_proxy_on_seats_or_banked": True,
+            "zero_consumer_oauth_omniroute_proxy": True,
+            "omniroute_direct_api_key_only_admitted": True,
+            "omniroute_loopback_endpoint": OMNIROUTE_DIRECT_ENDPOINT,
+            "omniroute_emergency_fallback_allowed": False,
+            "omniroute_combo_routing_allowed": False,
             "fable_weekly_hard_cap_pct": str(FABLE_WEEKLY_HARD_CAP_PCT),
             "fable_automated_banked_allowed": False,
             "gemini4_single_case_min_output_tokens": GEMINI4_SINGLE_CASE_MIN_OUTPUT_TOKENS,
             "gemini4_multi_symbol_min_output_tokens": GEMINI4_MULTI_SYMBOL_MIN_OUTPUT_TOKENS,
+            "opus55_multi_symbol_min_output_tokens": OPUS55_MULTI_SYMBOL_MIN_OUTPUT_TOKENS,
+            "haiku55_multi_symbol_min_output_tokens": HAIKU55_MULTI_SYMBOL_MIN_OUTPUT_TOKENS,
             "gemini_embedding_2_dimensions": GEMINI_EMBEDDING_2_DIMENSIONS,
             "billing_days_horizon": billing_days,
         },
@@ -3629,18 +4871,34 @@ def _assemble_routing_plan_payload(
             "live_banked_pool_ids": [
                 p.pool_id for p in active_registry.live_banked_pools(as_of_utc=as_of_utc)
             ],
+            "omniroute_active_api_key_total": omniroute_active_api_key_total,
+            "omniroute_active_keys_by_provider": omniroute_active_keys_by_provider,
             "pools": pool_records,
         },
         "framework_routing_matrix": [d.to_serializable() for d in active_decisions],
         "cross_family_mirror_workloads": [d.to_serializable() for d in mirror_decisions],
+        "adr0048_jev_frontier_ensemble": adr0048_jev_frontier_ensemble,
         "pool_budget_summary": pool_budget_summary,
         "totals": {
+            "total_workloads_count": len(active_decisions) + len(mirror_decisions),
+            "routed_workloads_count": sum(
+                1
+                for d in (*active_decisions, *mirror_decisions)
+                if d.outcome
+                in (
+                    RouteOutcome.ROUTED_PRIMARY,
+                    RouteOutcome.ROUTED_FAILOVER,
+                    RouteOutcome.LOCAL_INFRA,
+                )
+            ),
             "active_workloads_count": len(active_decisions),
             "deferred_mirror_workloads_count": sum(
                 1 for d in mirror_decisions if d.outcome == RouteOutcome.DEFERRED_NO_LIVE_POOL
             ),
             "active_mirror_workloads_count": sum(
-                1 for d in mirror_decisions if d.outcome != RouteOutcome.DEFERRED_NO_LIVE_POOL
+                1
+                for d in mirror_decisions
+                if d.outcome in (RouteOutcome.ROUTED_PRIMARY, RouteOutcome.ROUTED_FAILOVER)
             ),
             "total_active_daily_usd": _format_exact_decimal(total_active_daily_usd),
             "total_active_30d_usd": _format_exact_decimal(total_active_30d_usd),
@@ -3791,7 +5049,7 @@ def build_routing_plan(
         else:
             effective_as_of = as_of_utc
             effective_source = "explicit_replay" if as_of_source is None else as_of_source
-        active_registry = build_dec16_2026_pool_registry(
+        active_registry = build_dec17_2026_pool_registry(
             as_of_utc=effective_as_of,
             as_of_source=effective_source,
         )
@@ -3851,8 +5109,8 @@ def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="sota_frameworks_power_router",
         description=(
-            "Wave 36 Unified SOTA Frameworks & Credits-Only Banked-API Seamless Powering Router "
-            "(paper-only, $0 card fallback, deterministic canonical SHA-256 plan manifest)."
+            "Wave 37 Unified SOTA Frameworks & 13-Key Credits-Only Banked-API Power Router "
+            "(paper-only, $0 card fallback, 0% Fable, canonical SHA-256 plan manifest)."
         ),
     )
     parser.add_argument(
@@ -3953,7 +5211,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 if result.get("status") == "BLOCKED_FAIL_CLOSED":
                     raise OppositeFamilyReviewUnavailableError(result.get("error", "blocked"))
             except NoEligibleLivePoolError:
-                registry = build_dec16_2026_pool_registry(
+                registry = build_dec17_2026_pool_registry(
                     as_of_utc=as_of, as_of_source=as_of_source
                 )
                 selection = select_opposite_family_reviewer(
@@ -3989,17 +5247,22 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sys.stdout.write(json.dumps(plan, sort_keys=True, separators=(",", ":")) + "\n")
             return 0
 
-        g01 = plan["pool_budget_summary"].get("WSL-G01", {})
         live_ids = ", ".join(plan["pool_inventory_summary"]["live_banked_pool_ids"])
+        omni_keys = plan["pool_inventory_summary"]["omniroute_active_api_key_total"]
+        totals = plan["totals"]
+        jev_ready = plan["adr0048_jev_frontier_ensemble"]["strict_3lab_frontier_ready"]
         sys.stdout.write(
             f"SOTA Frameworks Power Router ({plan['snapshot_date_utc']} @ {plan['as_of_utc']} "
             f"[{plan['as_of_source']}])\n"
             f"  Frameworks covered: {plan['framework_coverage']['routed_count']}/"
             f"{plan['framework_coverage']['expected_count']}\n"
-            f"  Live banked pools : {live_ids}\n"
-            f"  WSL-G01 daily/31d : ${g01.get('projected_daily_usd', '0.00000')}/day | "
-            f"${g01.get('projected_monthly_usd', '0.00000')}/mo <= "
-            f"${g01.get('usable_credit_usd', '0.00')} usable ($0.00 card)\n"
+            f"  Workloads routed  : {totals['routed_workloads_count']}/"
+            f"{totals['total_workloads_count']} "
+            f"(deferred={totals['deferred_mirror_workloads_count']})\n"
+            f"  Live banked pools : {live_ids} (OmniRoute active API keys: {omni_keys})\n"
+            f"  3-Lab JEV Ready   : {jev_ready} (0% Fable)\n"
+            f"  Total daily/31d   : ${totals['total_active_daily_usd']}/day | "
+            f"${totals['total_active_monthly_usd']}/mo ($0.00 card)\n"
             f"  Skipped/non-live  : {len(plan['skipped_or_blocked_pools'])} pools/seats\n"
             f"  Manifest SHA-256  : {plan['manifest_sha256']}\n"
         )

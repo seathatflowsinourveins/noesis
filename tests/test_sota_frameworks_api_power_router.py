@@ -1,4 +1,4 @@
-"""Comprehensive fail-closed tests for Wave 36 SOTA Frameworks & Banked-API Power Router."""
+"""Comprehensive fail-closed tests for Wave 37 SOTA Frameworks & 13-Key OmniRoute Power Router."""
 
 from __future__ import annotations
 
@@ -15,6 +15,7 @@ from typing import Any, cast
 import pytest
 from evals import sota_frameworks_power_router as router
 from evals.sota_frameworks_power_router import (
+    APPROVED_OMNIROUTE_MODEL_SLUGS,
     CANONICAL_SOTA_FRAMEWORKS,
     CREDITS_ONLY_FAIL_CLOSED,
     DEFAULT_SNAPSHOT_AS_OF_UTC,
@@ -23,6 +24,8 @@ from evals.sota_frameworks_power_router import (
     IMMUTABLE_RISK_SHA256,
     LIVE_EXECUTION_ENABLED,
     MAC_BROKER_PORTS,
+    OMNIROUTE_DIRECT_ENDPOINT,
+    OPUS55_MULTI_SYMBOL_MIN_OUTPUT_TOKENS,
     PAPER_ONLY,
     WSL_G01_ACTIVE_DAILY_TARGET_USD,
     CreditsCeilingExceededError,
@@ -43,20 +46,26 @@ from evals.sota_frameworks_power_router import (
     TransportMode,
     VendorFamily,
     build_dec16_2026_pool_registry,
+    build_dec17_2026_pool_registry,
     build_default_sota_framework_workloads,
     build_routing_plan,
     check_credits_only_ceiling,
     compute_manifest_sha256,
     evaluate_seat_model_eligibility,
+    format_omniroute_model_slug,
     main,
     normalize_model_identifier,
     required_gemini4_min_output_tokens,
+    required_model_min_output_tokens,
+    required_opus55_min_output_tokens,
     route_workload,
     select_opposite_family_reviewer,
     validate_fable_policy,
     validate_gemini4_thinking_floor,
     validate_no_legacy_model,
+    validate_omniroute_model_slug,
     validate_routing_plan,
+    validate_thinking_token_floor,
     validate_transport_policy,
     verify_risk_kernel_on_disk,
     verify_routing_plan_seal,
@@ -69,7 +78,7 @@ FRESH_TS = DEFAULT_SNAPSHOT_AS_OF_UTC
 
 
 def _fresh_registry() -> PoolRegistry:
-    return build_dec16_2026_pool_registry(as_of_utc=FRESH_TS)
+    return build_dec17_2026_pool_registry(as_of_utc=FRESH_TS)
 
 
 def _replace_pool(registry: PoolRegistry, pool_id: str, **updates: Any) -> PoolRegistry:
@@ -123,7 +132,9 @@ def test_default_repo_entrypoints_uv_lock_pins_and_immutable_policy_tables() -> 
 
     for table in (
         router.APPROVED_MODEL_VENDOR,
+        router.APPROVED_OMNIROUTE_MODEL_SLUGS,
         router.DIRECT_VENDOR_ENDPOINTS,
+        router.OMNIROUTE_PROVIDER_PREFIXES,
         router.DEFAULT_VENDOR_ENV_VARS,
         router.ALLOWED_CLI_PREFIX_VARS_BY_VENDOR,
         router.SOTA_MODEL_PRICING,
@@ -239,6 +250,35 @@ def test_model_copy_bypasses_are_defeated_at_every_public_entrypoint_and_registr
     with pytest.raises(ForbiddenTransportError, match="OmniRoute"):
         select_opposite_family_reviewer("google", [forged_omni_seat], as_of_utc=FRESH_TS)
 
+    # Wave 37: model_copy bypasses on OMNIROUTE_DIRECT flags and Opus 5.5 multi-symbol JSON floor!
+    forged_omni_fb = reg.get("OMNI-GEMINI-5X").model_copy(
+        update={"omniroute_emergency_fallback": True}
+    )
+    with pytest.raises(ForbiddenTransportError, match="omniroute_emergency_fallback"):
+        check_credits_only_ceiling(
+            forged_omni_fb, projected_monthly_usd=Decimal("10.00"), as_of_utc=FRESH_TS
+        )
+
+    forged_omni_oauth = reg.get("OMNI-OPENAI-6X").model_copy(update={"auth_type": "native_oauth"})
+    forged_reg_oauth = reg.model_copy(
+        update={
+            "pools": tuple(
+                forged_omni_oauth if p.pool_id == "OMNI-OPENAI-6X" else p for p in reg.pools
+            )
+        }
+    )
+    with pytest.raises(ForbiddenTransportError, match="auth_type='apikey'"):
+        forged_reg_oauth.live_banked_pools()
+
+    opus_jev_wl = next(
+        w
+        for w in build_default_sota_framework_workloads()
+        if w.workload_id == "w37-jev-decision-cards-adr0048-anthropic-ensemble"
+    )
+    forged_opus_wl = opus_jev_wl.model_copy(update={"max_output_tokens": 1300})
+    with pytest.raises(ThinkingTokenFloorError, match="4096"):
+        route_workload(forged_opus_wl, reg)
+
 
 # --- 3. Live Wall-Clock TTL, Long-Lived Registry Clock & Explicit Replay Gate ---------------
 
@@ -249,9 +289,10 @@ def test_live_wall_clock_ttl_and_replay_gate_fail_closed(
 ) -> None:
     # Construct a wall_clock registry while fresh, then advance clock to 2026-12-30!
     monkeypatch.setattr(router, "_utc_now_iso", lambda: FRESH_TS)
-    wall_reg = build_dec16_2026_pool_registry()
+    wall_reg = build_dec17_2026_pool_registry()
     assert wall_reg.as_of_source == "wall_clock"
-    assert len(wall_reg.live_banked_pools()) == 1
+    assert len(wall_reg.live_banked_pools()) == 4
+    assert build_dec16_2026_pool_registry(as_of_utc=FRESH_TS) == _fresh_registry()
 
     monkeypatch.setattr(router, "_utc_now_iso", lambda: "2026-12-30T00:00:00Z")
     # R3 P2 #2: long-lived wall_clock registry re-evaluates live clock and goes stale!
@@ -289,11 +330,14 @@ def test_live_wall_clock_ttl_and_replay_gate_fail_closed(
 # --- 4. Multi-Pool & Seat Registry Status Separation & Unique Credential Custody ------------
 
 
-def test_dec16_pool_registry_models_all_banked_pools_and_native_seats() -> None:
+def test_dec17_pool_registry_models_all_13_omniroute_keys_direct_pools_and_native_seats() -> None:
     registry = _fresh_registry()
     pools = registry.by_id()
 
     expected_ids = {
+        "OMNI-GEMINI-5X",
+        "OMNI-OPENAI-6X",
+        "OMNI-ANTHROPIC-2X",
         "WSL-G01",
         "WSL-G02",
         "WSL-G03",
@@ -312,6 +356,84 @@ def test_dec16_pool_registry_models_all_banked_pools_and_native_seats() -> None:
         "WSL-ULTRA-CLAUDE-DUET-PROMO",
     }
     assert set(pools) == expected_ids
+
+    omni_g = pools["OMNI-GEMINI-5X"]
+    assert omni_g.status == PoolStatus.LIVE_VERIFIED
+    assert omni_g.transport == TransportMode.OMNIROUTE_DIRECT
+    assert omni_g.auth_type == "apikey"
+    assert omni_g.endpoint == OMNIROUTE_DIRECT_ENDPOINT
+    assert omni_g.omniroute_emergency_fallback is False
+    assert omni_g.combo_routing_permitted is False
+    assert omni_g.active_key_count == 5
+    assert omni_g.active_key_names == (
+        "wsl-banked-gemini",
+        "wsl-banked-gemini-g02",
+        "wsl-banked-gemini-g03",
+        "wsl-banked-gemini-g04",
+        "wsl-banked-gemini-g05",
+    )
+    assert omni_g.credit_balance_usd == Decimal("1793.36")
+    assert omni_g.safety_floor_usd == Decimal("125.00")
+    assert omni_g.effective_usable_credit_usd == Decimal("1668.36")
+    assert omni_g.omniroute_model_slugs == (
+        "gemini/gemini-embedding-2",
+        "gemini/gemini-4-hydrogen",
+        "gemini/gemini-4-neon",
+    )
+
+    omni_o = pools["OMNI-OPENAI-6X"]
+    assert omni_o.status == PoolStatus.LIVE_VERIFIED
+    assert omni_o.transport == TransportMode.OMNIROUTE_DIRECT
+    assert omni_o.auth_type == "apikey"
+    assert omni_o.active_key_count == 6
+    assert omni_o.safety_floor_usd == Decimal("150.00")
+    assert omni_o.omniroute_model_slugs == ("openai/gpt-6.3-astra",)
+
+    omni_a = pools["OMNI-ANTHROPIC-2X"]
+    assert omni_a.status == PoolStatus.LIVE_VERIFIED
+    assert omni_a.transport == TransportMode.OMNIROUTE_DIRECT
+    assert omni_a.auth_type == "apikey"
+    assert omni_a.active_key_count == 2
+    assert omni_a.active_key_names == ("main-3", "main-2")
+    assert omni_a.inactive_key_names == ("main",)
+    assert omni_a.safety_floor_usd == Decimal("50.00")
+    assert omni_a.omniroute_model_slugs == (
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-haiku-5-5",
+    )
+    assert set(APPROVED_OMNIROUTE_MODEL_SLUGS) == {
+        "gemini/gemini-4-hydrogen",
+        "gemini/gemini-4-neon",
+        "gemini/gemini-embedding-2",
+        "openai/gpt-6.3-astra",
+        "anthropic/claude-opus-5-5",
+        "anthropic/claude-haiku-5-5",
+    }
+
+    assert omni_g.active_key_count + omni_o.active_key_count + omni_a.active_key_count == 13
+
+    # Opus P1-1 & P1-4: full WSL-G01..G05 coupling + honest Dec-16 vs Dec-17 verification!
+    assert omni_g.shared_credit_member_pool_ids == (
+        "WSL-G01",
+        "WSL-G02",
+        "WSL-G03",
+        "WSL-G04",
+        "WSL-G05",
+    )
+    for pid in ("OMNI-GEMINI-5X", "OMNI-OPENAI-6X", "OMNI-ANTHROPIC-2X"):
+        assert pools[pid].verified_at_utc == "2026-12-17T01:47:26Z"
+    for pid in (
+        "WSL-G01",
+        "MAC-AGY-ULTRA",
+        "MAC-CODEX-ASTRA",
+        "MAC-CLAUDE-OPUS-55",
+        "MAC-CLAUDE-FABLE-52",
+        "WSL-ULTRA-CLAUDE-DUET-PROMO",
+    ):
+        assert pools[pid].verified_at_utc == "2026-12-16T21:44:16Z"
+    assert pools["WSL-G01"].omniroute_key_name == "wsl-banked-gemini"
+    for idx in range(2, 6):
+        assert pools[f"WSL-G0{idx}"].omniroute_key_name == f"wsl-banked-gemini-g0{idx}"
 
     g01 = pools["WSL-G01"]
     assert g01.status == PoolStatus.LIVE_VERIFIED
@@ -349,12 +471,18 @@ def test_dec16_pool_registry_models_all_banked_pools_and_native_seats() -> None:
     ):
         seat = pools[seat_id]
         assert seat.transport == TransportMode.NATIVE_CLI_OAUTH
+        assert seat.auth_type == "native_oauth"
         assert seat.omniroute_proxied is False
         assert seat.endpoint is None
         assert seat.cli_profile_prefix is not None
         assert seat.card_fallback_usd == Decimal("0.00")
 
-    assert [p.pool_id for p in registry.live_banked_pools()] == ["WSL-G01"]
+    assert [p.pool_id for p in registry.live_banked_pools()] == [
+        "OMNI-GEMINI-5X",
+        "OMNI-OPENAI-6X",
+        "OMNI-ANTHROPIC-2X",
+        "WSL-G01",
+    ]
 
 
 def test_unique_env_var_seat_label_and_cli_prefix_plus_allowlist() -> None:
@@ -417,6 +545,9 @@ def test_unique_env_var_seat_label_and_cli_prefix_plus_allowlist() -> None:
 )
 def test_every_non_live_pool_status_is_cleanly_skipped_and_never_routed(status: PoolStatus) -> None:
     registry = _fresh_registry()
+    # Simulate OmniRoute gateway credential outage so direct-SDK escape hatch WSL-G01 -> WSL-G05
+    # is exercised cleanly across all 5 non-live statuses on WSL-G01.
+    registry = _replace_pool(registry, "OMNI-GEMINI-5X", status=PoolStatus.INVALID_KEY)
     registry = _replace_pool(registry, "WSL-G01", status=status)
     registry = _replace_pool(
         registry,
@@ -430,18 +561,20 @@ def test_every_non_live_pool_status_is_cleanly_skipped_and_never_routed(status: 
     workload = next(
         w
         for w in build_default_sota_framework_workloads()
-        if w.workload_id == "w36-dspy-rubric-calibration-google"
+        if w.workload_id == "w36-google-genai-hydrogen-single-triage"
     )
     decision = route_workload(workload, registry)
     assert decision.outcome == RouteOutcome.ROUTED_FAILOVER
     assert decision.preferred_pool_id == "WSL-G01"
     assert decision.selected_pool_id == "WSL-G05"
     assert decision.failover_applied is True
+    assert decision.skipped_pools[0].pool_id == "WSL-G01"
     assert decision.skipped_pools[0].status == status
 
 
 def test_dynamic_failover_and_allow_dynamic_failover_opt_out() -> None:
     reg = _fresh_registry()
+    reg = _replace_pool(reg, "OMNI-GEMINI-5X", status=PoolStatus.INVALID_KEY)
     reg = _replace_pool(reg, "WSL-G01", recorded_day_spend_usd=Decimal("20.00"))
     reg = _replace_pool(
         reg,
@@ -451,6 +584,7 @@ def test_dynamic_failover_and_allow_dynamic_failover_opt_out() -> None:
         credit_balance_usd=Decimal("400.00"),
         verified_at_utc=FRESH_TS,
     )
+    reg = _replace_pool(reg, "OMNI-ANTHROPIC-2X", status=PoolStatus.INVALID_KEY)
     reg = _replace_pool(
         reg,
         "WSL-A01",
@@ -634,7 +768,7 @@ def test_local_infra_urlsplit_blocks_control_chars_userinfo_broker_ports_and_sec
 
 
 def test_credits_only_ceiling_exact_boundary_and_cumulative_overflow() -> None:
-    registry = _fresh_registry()
+    registry = _replace_pool(_fresh_registry(), "OMNI-GEMINI-5X", status=PoolStatus.INVALID_KEY)
     g01 = registry.get("WSL-G01")
     assert check_credits_only_ceiling(
         g01, projected_monthly_usd=Decimal("168.36"), as_of_utc=FRESH_TS
@@ -683,7 +817,7 @@ def test_credits_only_ceiling_exact_boundary_and_cumulative_overflow() -> None:
 
 
 def test_mirrors_cannot_starve_active_workloads_and_unknown_pool_id_fails_closed() -> None:
-    reg = _fresh_registry()
+    reg = _replace_pool(_fresh_registry(), "OMNI-GEMINI-5X", status=PoolStatus.INVALID_KEY)
     heavy_mirror = FrameworkWorkloadSpec(
         workload_id="w36-google-heavy-mirror",
         framework="promptfoo",
@@ -984,10 +1118,10 @@ def test_reviewer_selection_round_down_budget_credential_binding_and_self_cert_r
     assert "CLAUDE_CONFIG_DIR=~/.claude-wsl-duet-promo" in promo_rev.cli_review_hint
 
 
-# --- 10. Full 9-Framework Dec-16 Live Routing Plan, Exact Totals & Expansion Tests ----------
+# --- 10. Full Wave 37 13-Key Live Routing Plan, 0 Deferred & 3-Lab JEV Ensemble -------------
 
 
-def test_dec16_live_routing_plan_pins_exact_totals_and_flags_non_live_pools() -> None:
+def test_dec17_w37_live_routing_plan_routes_all_18_workloads_zero_deferred_and_3lab_jev() -> None:
     plan = build_routing_plan(as_of_utc=FRESH_TS)
     validate_routing_plan(plan)
     assert plan["framework_coverage"]["expected_count"] == 9
@@ -995,22 +1129,503 @@ def test_dec16_live_routing_plan_pins_exact_totals_and_flags_non_live_pools() ->
     assert plan["framework_coverage"]["all_nine_frameworks_covered"] is True
     assert set(plan["framework_coverage"]["routed_frameworks"]) == set(CANONICAL_SOTA_FRAMEWORKS)
 
-    assert list(plan["pool_budget_summary"]) == ["WSL-G01"]
+    assert plan["totals"]["total_workloads_count"] == 18
+    assert plan["totals"]["routed_workloads_count"] == 18
+    assert plan["totals"]["active_workloads_count"] == 12
+    assert plan["totals"]["active_mirror_workloads_count"] == 6
+    assert plan["totals"]["deferred_mirror_workloads_count"] == 0
+    assert plan["totals"]["total_card_spend_usd"] == "0.00"
+
+    inv = plan["pool_inventory_summary"]
+    assert inv["omniroute_active_api_key_total"] == 13
+    assert inv["omniroute_active_keys_by_provider"] == {"google": 5, "openai": 6, "anthropic": 2}
+    assert inv["live_banked_pool_ids"] == [
+        "OMNI-GEMINI-5X",
+        "OMNI-OPENAI-6X",
+        "OMNI-ANTHROPIC-2X",
+        "WSL-G01",
+    ]
+
+    assert list(plan["pool_budget_summary"]) == [
+        "OMNI-ANTHROPIC-2X",
+        "OMNI-GEMINI-5X",
+        "OMNI-OPENAI-6X",
+        "WSL-G01",
+    ]
+    omni_g = plan["pool_budget_summary"]["OMNI-GEMINI-5X"]
+    assert omni_g["usable_credit_usd"] == "1668.36"
+    assert omni_g["coupled_projected_monthly_usd"] == "113.18844"
+    assert omni_g["remaining_usable_credit_usd"] == "1555.17156"
+    assert omni_g["within_credits_only_ceiling"] is True
+    assert omni_g["card_spend_usd"] == "0.00"
+
     g01 = plan["pool_budget_summary"]["WSL-G01"]
     assert g01["usable_credit_usd"] == "168.36"
-    assert g01["projected_daily_usd"] == "3.65124"
-    assert g01["projected_30d_usd"] == "109.53720"
-    assert g01["projected_monthly_usd"] == "113.18844"
-    assert g01["remaining_usable_credit_usd"] == "55.17156"
+    assert g01["projected_daily_usd"] == "0.51408"
+    assert g01["projected_30d_usd"] == "15.42240"
+    assert g01["projected_monthly_usd"] == "15.93648"
     assert Decimal(g01["projected_daily_usd"]) <= WSL_G01_ACTIVE_DAILY_TARGET_USD
+    assert g01["within_daily_target_ceiling"] is True
     assert g01["card_spend_usd"] == "0.00"
-    assert plan["totals"]["total_active_daily_usd"] == "3.65124"
-    assert plan["totals"]["total_active_monthly_usd"] == "113.18844"
-    assert plan["totals"]["total_card_spend_usd"] == "0.00"
+
+    # Prove automatic failover from stale direct-fnox pools to live OmniRoute pools!
+    mirrors = {r["workload_id"]: r for r in plan["cross_family_mirror_workloads"]}
+    assert mirrors["w36-promptfoo-adversarial-openai-mirror"]["outcome"] == "ROUTED_FAILOVER"
+    assert mirrors["w36-promptfoo-adversarial-openai-mirror"]["selected_pool_id"] == (
+        "OMNI-OPENAI-6X"
+    )
+    assert mirrors["w36-promptfoo-adversarial-openai-mirror"]["skipped_pools"][0]["pool_id"] == (
+        "WSL-O01"
+    )
+    assert mirrors["w36-promptfoo-adversarial-openai-mirror"]["skipped_pools"][0]["status"] == (
+        "INVALID_KEY"
+    )
+    assert mirrors["w36-promptfoo-adversarial-openai-mirror"]["omniroute_model_slug"] == (
+        "openai/gpt-6.3-astra"
+    )
+
+    assert mirrors["w36-promptfoo-pr-eval-anthropic-mirror"]["outcome"] == "ROUTED_FAILOVER"
+    assert mirrors["w36-promptfoo-pr-eval-anthropic-mirror"]["selected_pool_id"] == (
+        "OMNI-ANTHROPIC-2X"
+    )
+    assert mirrors["w36-promptfoo-pr-eval-anthropic-mirror"]["skipped_pools"][0]["status"] == (
+        "ZERO_CREDIT_BALANCE"
+    )
+    assert mirrors["w36-promptfoo-pr-eval-anthropic-mirror"]["omniroute_model_slug"] == (
+        "anthropic/claude-opus-5-5"
+    )
+
+    assert mirrors["w36-dspy-catalyst-anthropic-mirror"]["selected_pool_id"] == "OMNI-ANTHROPIC-2X"
+    assert mirrors["w36-dspy-catalyst-anthropic-mirror"]["omniroute_model_slug"] == (
+        "anthropic/claude-haiku-5-5"
+    )
+
+    # Verify 3-Lab ADR-0048 JEV Frontier Ensemble!
+    jev = plan["adr0048_jev_frontier_ensemble"]
+    assert jev["strict_3lab_frontier_ready"] is True
+    assert jev["legs_routed_count"] == 3
+    assert jev["fable_used"] is False
+    assert jev["card_spend_usd"] == "0.00"
+    assert jev["frugal_anthropic_fallback_slug"] == "anthropic/claude-haiku-5-5"
+    assert jev["legs"]["google"]["omniroute_model_slug"] == "gemini/gemini-4-hydrogen"
+    assert jev["legs"]["google"]["max_output_tokens"] >= 4096
+    assert jev["legs"]["openai"]["omniroute_model_slug"] == "openai/gpt-6.3-astra"
+    assert jev["legs"]["openai"]["max_output_tokens"] >= 4096
+    assert jev["legs"]["anthropic"]["omniroute_model_slug"] == "anthropic/claude-opus-5-5"
+    assert jev["legs"]["anthropic"]["max_output_tokens"] >= 4096
+    assert jev["legs"]["anthropic"]["required_thinking_token_floor"] == 4096
 
     with localcontext(Context(prec=4, rounding=ROUND_DOWN)):
         plan_under_hostile_ctx = build_routing_plan(as_of_utc=FRESH_TS)
     assert plan_under_hostile_ctx["manifest_sha256"] == plan["manifest_sha256"]
+
+
+# --- 10B. Wave 37 `omniroute-direct` Contract, Opus 5.5 >=4096 Floor & Shared-Credit Locks --
+
+
+def test_wave37_omniroute_direct_api_key_only_allowed_and_fail_closed_blocks() -> None:
+    # ALLOWED: loopback http://127.0.0.1:20128/v1 strictly for paid API-key frontier slugs!
+    for slug, vendor in APPROVED_OMNIROUTE_MODEL_SLUGS.items():
+        assert (
+            validate_transport_policy(
+                transport=TransportMode.OMNIROUTE_DIRECT,
+                pool_kind=PoolKind.BANKED_API,
+                provider=vendor,
+                endpoint=OMNIROUTE_DIRECT_ENDPOINT,
+                auth_type="apikey",
+                omniroute_emergency_fallback=False,
+                combo_routing_permitted=False,
+                model=slug,
+            )
+            == TransportMode.OMNIROUTE_DIRECT
+        )
+        parsed_vendor, leaf = validate_omniroute_model_slug(slug, provider=vendor)
+        assert parsed_vendor == vendor
+        assert format_omniroute_model_slug(vendor, leaf) == slug
+
+    # HARD-BLOCKED: combo/*, auto/*, free/OAuth namespaces, legacy models, Fable!
+    for forbidden_slug in (
+        "combo/best-reasoning",
+        "COMBO/default",
+        "auto/smart",
+        "openai/auto/best-reasoning",
+        "dva/claude-opus-5-5",
+        "devin-cli-agentic/gpt-6.3-astra",
+        "aihorde/llama",
+        "cfp/model",
+        "cloudflare-playground/model",
+        "ddgw/model",
+        "veoaifree-web/model",
+        "minimax-code/model",
+        "uncloseai/model",
+        "oauth/claude-opus-5-5",
+        "openrouter/gemini-4-neon",
+        "litellm/gemini-4-neon",
+    ):
+        with pytest.raises(ForbiddenTransportError):
+            validate_omniroute_model_slug(forbidden_slug)
+
+    for legacy_slug in (
+        "gemini/gemini-3.5-flash-lite",
+        "gemini/gemini-3-pro-image-preview",
+        "gemini/gemini-embedding-001",
+        "gemini/gemini-embedding-2-preview",
+        "openai/gpt-6.2-codex",
+        "openai/gpt-5",
+        "openai/dall-e-3",
+        "openai/text-embedding-ada-002",
+        "openai/whisper-1",
+        "anthropic/claude-opus-4-6",
+        "anthropic/claude-3-5-sonnet",
+    ):
+        with pytest.raises(LegacyModelBlockedError):
+            validate_omniroute_model_slug(legacy_slug)
+
+    for fable_slug in ("anthropic/claude-fable-5-2", "anthropic/claude-fable-5-2-high"):
+        with pytest.raises(FablePolicyViolationError):
+            validate_omniroute_model_slug(fable_slug)
+
+    # HARD-BLOCKED: non-loopback hosts, broker ports, combo paths, userinfo, query, wrong scheme!
+    for bad_endpoint in (
+        "http://0.0.0.0:20128/v1",
+        "http://localhost:20128/v1",
+        "http://[::1]:20128/v1",
+        "http://192.168.1.50:20128/v1",
+        "http://10.0.0.5:20128/v1",
+        "https://omniroute.example.com:20128/v1",
+        "https://127.0.0.1:20128/v1",
+        "http://127.0.0.1:20128",
+        "http://127.0.0.1:20128/api/providers",
+        "http://127.0.0.1:20128/v1/",
+        "http://127.0.0.1:20128/v1/combos",
+        "http://127.0.0.1:20128/combo/default",
+        "http://127.0.0.1:20128/v1?foo=bar",
+        "http://user:pass@127.0.0.1:20128/v1",
+        "http://127.0.0.1:4001/v1",
+        "http://127.0.0.1:7496/v1",
+        "http://127.0.0.1:20129/v1",
+    ):
+        with pytest.raises(ForbiddenTransportError):
+            validate_transport_policy(
+                transport=TransportMode.OMNIROUTE_DIRECT,
+                pool_kind=PoolKind.BANKED_API,
+                provider=VendorFamily.OPENAI,
+                endpoint=bad_endpoint,
+                auth_type="apikey",
+            )
+    with pytest.raises(ForbiddenTransportError, match="Unsupported provider"):
+        validate_transport_policy(
+            transport=TransportMode.DIRECT_API_KEY,
+            pool_kind=PoolKind.BANKED_API,
+            provider="bogus_vendor",
+            endpoint="https://api.openai.com/v1",
+            auth_type="apikey",
+        )
+    # Opus P1-3: unproven OmniRoute slugs rejected fail-closed!
+    for unproven_slug in ("anthropic/claude-sonnet-5-5", "gemini/gemini-4-carbon"):
+        with pytest.raises(
+            ForbiddenTransportError, match="not an exact admitted non-combo frontier slug"
+        ):
+            validate_omniroute_model_slug(unproven_slug)
+    with pytest.raises(PowerRouterError, match="url_secret_query_param"):
+        validate_transport_policy(
+            transport=TransportMode.OMNIROUTE_DIRECT,
+            pool_kind=PoolKind.BANKED_API,
+            provider=VendorFamily.OPENAI,
+            endpoint="http://127.0.0.1:20128/v1?api_key=abc",
+            auth_type="apikey",
+        )
+
+    # HARD-BLOCKED: consumer OAuth seats proxied via :20128 or missing auth_type="apikey"!
+    for seat_kind in (PoolKind.SUBSCRIPTION_SEAT, PoolKind.PROMO_CREDIT_SEAT):
+        with pytest.raises(ForbiddenTransportError):
+            validate_transport_policy(
+                transport=TransportMode.OMNIROUTE_DIRECT,
+                pool_kind=seat_kind,
+                provider=VendorFamily.ANTHROPIC,
+                endpoint=OMNIROUTE_DIRECT_ENDPOINT,
+                auth_type="native_oauth",
+            )
+    for bad_auth in (None, "native_oauth", "oauth", "subscription"):
+        with pytest.raises(ForbiddenTransportError, match="auth_type='apikey'"):
+            validate_transport_policy(
+                transport=TransportMode.OMNIROUTE_DIRECT,
+                pool_kind=PoolKind.BANKED_API,
+                provider=VendorFamily.GOOGLE,
+                endpoint=OMNIROUTE_DIRECT_ENDPOINT,
+                auth_type=bad_auth,
+            )
+
+    # HARD-BLOCKED: emergency fallback, combo_routing_permitted, forbidden env flags in commands!
+    with pytest.raises(ForbiddenTransportError, match="omniroute_emergency_fallback"):
+        validate_transport_policy(
+            transport=TransportMode.OMNIROUTE_DIRECT,
+            pool_kind=PoolKind.BANKED_API,
+            provider=VendorFamily.GOOGLE,
+            endpoint=OMNIROUTE_DIRECT_ENDPOINT,
+            auth_type="apikey",
+            omniroute_emergency_fallback=True,
+        )
+    with pytest.raises(ForbiddenTransportError, match="combo_routing_permitted"):
+        validate_transport_policy(
+            transport=TransportMode.OMNIROUTE_DIRECT,
+            pool_kind=PoolKind.BANKED_API,
+            provider=VendorFamily.GOOGLE,
+            endpoint=OMNIROUTE_DIRECT_ENDPOINT,
+            auth_type="apikey",
+            combo_routing_permitted=True,
+        )
+    for bad_cmd in (
+        "OMNIROUTE_EMERGENCY_FALLBACK=true uv run python evals/x.py",
+        "OMNIROUTE_EMERGENCY_FALLBACK=1 uv run python evals/x.py",
+        "OMNIROUTE_USE_OAUTH=1 uv run python evals/x.py",
+        "uv run python evals/x.py --model combo/best",
+        "uv run python evals/x.py --model=combo/best",
+        "OMNIROUTE_BASE_URL=http://192.168.1.50:20128/v1 uv run python evals/x.py",
+        "OMNIROUTE_BASE_URL=http://127.0.0.1:20128/v1/combos uv run python evals/x.py",
+    ):
+        with pytest.raises(ForbiddenTransportError):
+            validate_transport_policy(
+                transport=TransportMode.OMNIROUTE_DIRECT,
+                pool_kind=PoolKind.BANKED_API,
+                provider=VendorFamily.GOOGLE,
+                endpoint=OMNIROUTE_DIRECT_ENDPOINT,
+                auth_type="apikey",
+                command_template=bad_cmd,
+            )
+
+
+def test_wave37_opus55_multisymbol_4096_floor_and_multi_key_coupled_credits() -> None:
+    # Wave 37 live empirical proof: 1300 truncated claude-opus-5-5 at finish=length after 500
+    # adaptive reasoning tokens -> multi-symbol/batch JSON MUST require >= 4096 on Opus & Haiku!
+    for variant in (
+        "claude-opus-5-5",
+        "anthropic/claude-opus-5-5",
+        "claude-opus-5-5-high",
+        "claude-haiku-5-5",
+        "anthropic/claude-haiku-5-5",
+    ):
+        assert required_opus55_min_output_tokens(variant) == 0
+        assert (
+            required_opus55_min_output_tokens(variant, is_multi_symbol_synthesis=True)
+            == OPUS55_MULTI_SYMBOL_MIN_OUTPUT_TOKENS
+        )
+        assert (
+            required_model_min_output_tokens(variant, is_batch=True)
+            == OPUS55_MULTI_SYMBOL_MIN_OUTPUT_TOKENS
+        )
+        for too_small in (256, 1024, 1300, 2048, 4095):
+            with pytest.raises(ThinkingTokenFloorError, match="4096"):
+                validate_thinking_token_floor(
+                    variant, max_output_tokens=too_small, is_multi_symbol_synthesis=True
+                )
+        assert (
+            validate_thinking_token_floor(
+                variant, max_output_tokens=4096, is_multi_symbol_synthesis=True
+            )
+            == 4096
+        )
+        with pytest.raises(ThinkingTokenFloorError, match="65536"):
+            validate_thinking_token_floor(variant, max_output_tokens=65_537)
+
+    # Multi-key safety floor ($25/key) & duplicate OmniRoute pool/key custody fail closed!
+    reg = _fresh_registry()
+    with pytest.raises(CreditsCeilingExceededError, match="125.00"):
+        PoolSpec.model_validate(
+            {**reg.get("OMNI-GEMINI-5X").model_dump(), "safety_floor_usd": Decimal("124.99")}
+        )
+    with pytest.raises(CreditsCeilingExceededError, match="150.00"):
+        PoolSpec.model_validate(
+            {**reg.get("OMNI-OPENAI-6X").model_dump(), "safety_floor_usd": Decimal("149.99")}
+        )
+    with pytest.raises(CreditsCeilingExceededError, match="50.00"):
+        PoolSpec.model_validate(
+            {**reg.get("OMNI-ANTHROPIC-2X").model_dump(), "safety_floor_usd": Decimal("49.99")}
+        )
+    with pytest.raises(CreditsCeilingExceededError, match="pool_ledger_required"):
+        PoolSpec.model_validate(
+            {**reg.get("OMNI-OPENAI-6X").model_dump(), "pool_ledger_required": False}
+        )
+
+    # Coupled shared-credit ceiling prevents double-spending WSL-G01 inside OMNI-GEMINI-5X!
+    tight_reg = _replace_pool(
+        reg,
+        "OMNI-GEMINI-5X",
+        credit_balance_usd=Decimal("225.00"),
+        monthly_cap_usd=Decimal("120.00"),
+        recorded_month_spend_usd=Decimal("0.00"),
+    )  # usable = 100.00 total shared across WSL-G01 + OMNI-GEMINI-5X!
+    wl_direct = FrameworkWorkloadSpec(
+        workload_id="w37-coupled-direct-g01",
+        framework="google-genai",
+        framework_version_pin="google-genai==2.34.0",
+        repo_entrypoint="evals/genai_meter_receipt.py",
+        description="Direct WSL-G01 workload consuming ~$75/mo.",
+        pool_kind=PoolKind.BANKED_API,
+        transport=TransportMode.DIRECT_API_KEY,
+        provider=VendorFamily.GOOGLE,
+        model="gemini-4-neon",
+        preferred_pool_id="WSL-G01",
+        allow_dynamic_failover=False,
+        estimated_input_tokens=4000,
+        max_output_tokens=4096,
+        runs_per_day=33,  # 0.07344 * 33 * 31 = $75.12912/mo
+    )
+    wl_omni = FrameworkWorkloadSpec(
+        workload_id="w37-coupled-omni-g5x",
+        framework="promptfoo",
+        framework_version_pin="promptfoo==0.127.0",
+        repo_entrypoint="scripts/run_promptfoo_live.py",
+        description="OmniRoute workload attempting another ~$45/mo (total > $100 shared cap).",
+        pool_kind=PoolKind.BANKED_API,
+        transport=TransportMode.OMNIROUTE_DIRECT,
+        provider=VendorFamily.GOOGLE,
+        model="gemini-4-neon",
+        preferred_pool_id="OMNI-GEMINI-5X",
+        allow_dynamic_failover=False,
+        estimated_input_tokens=4000,
+        max_output_tokens=4096,
+        runs_per_day=20,  # 0.07344 * 20 * 31 = $45.53280/mo -> coupled $120.66 > $100.00!
+    )
+    with pytest.raises(NoEligibleLivePoolError):
+        build_routing_plan(registry=tight_reg, workloads=(wl_direct, wl_omni))
+    # Opus P2-18: reversed order (OMNI allocated first, then member WSL-G01) also fails closed!
+    with pytest.raises(NoEligibleLivePoolError):
+        build_routing_plan(registry=tight_reg, workloads=(wl_omni, wl_direct))
+
+    # Opus P1-1: omitting a direct pool that binds an active omniroute_key_name fails closed!
+    with pytest.raises(PowerRouterError, match="missing from shared_credit_member_pool_ids"):
+        _replace_pool(reg, "OMNI-GEMINI-5X", shared_credit_member_pool_ids=("WSL-G01",))
+
+    # Opus P1-1: flipping WSL-G05 live still enforces OMNI-GEMINI-5X shared credit ceiling!
+    tight_g05_reg = _replace_pool(
+        tight_reg,
+        "WSL-G05",
+        status=PoolStatus.LIVE_VERIFIED,
+        last_verified_http_status=200,
+        credit_balance_usd=Decimal("200.00"),
+        verified_at_utc=FRESH_TS,
+    )
+    wl_g05 = FrameworkWorkloadSpec.model_validate(
+        {
+            **wl_direct.model_dump(),
+            "workload_id": "w37-coupled-direct-g05",
+            "preferred_pool_id": "WSL-G05",
+        }
+    )
+    with pytest.raises(NoEligibleLivePoolError):
+        build_routing_plan(registry=tight_g05_reg, workloads=(wl_omni, wl_g05))
+
+    # Opus P1-2: PAUSED_CAP / QUOTA_EXHAUSTED / ZERO_CREDIT_BALANCE on OMNI-GEMINI-5X blocks
+    # member WSL-G01 fail-closed (no shared-pot bypass); INVALID_KEY preserves direct escape hatch!
+    for exhaustion_status in (
+        PoolStatus.PAUSED_CAP,
+        PoolStatus.QUOTA_EXHAUSTED,
+        PoolStatus.ZERO_CREDIT_BALANCE,
+    ):
+        blocked_reg = _replace_pool(reg, "OMNI-GEMINI-5X", status=exhaustion_status)
+        with pytest.raises(NoEligibleLivePoolError, match="blocked fail-closed"):
+            route_workload(wl_direct, blocked_reg)
+
+    # Opus P1-2: stale LIVE_VERIFIED OMNI-GEMINI-5X still enforces container ledger ceiling on G01!
+    stale_tight_reg = _replace_pool(
+        tight_reg,
+        "OMNI-GEMINI-5X",
+        verified_at_utc="2026-12-10T00:00:00Z",
+        credit_balance_usd=Decimal("195.00"),
+        monthly_cap_usd=Decimal("50.00"),  # usable = $50 < $75.12912 -> blocks WSL-G01!
+    )
+    with pytest.raises(NoEligibleLivePoolError, match="Pool OMNI-GEMINI-5X credits-only ceiling"):
+        route_workload(wl_direct, stale_tight_reg)
+
+    # Opus P2-5: coupled recorded_day_spend_usd sums container + member ledgers!
+    coupled_day_reg = _replace_pool(
+        _replace_pool(reg, "OMNI-GEMINI-5X", recorded_day_spend_usd=Decimal("85.00")),
+        "WSL-G01",
+        recorded_day_spend_usd=Decimal("15.00"),
+    )
+    with pytest.raises(NoEligibleLivePoolError, match="daily cap exceeded"):
+        route_workload(wl_omni, coupled_day_reg)
+
+    # Opus P2-6 & P2-8: member balance > live container balance and non-API-key Omni env rejected!
+    with pytest.raises(PowerRouterError, match="exceeds container"):
+        _replace_pool(
+            reg,
+            "OMNI-GEMINI-5X",
+            credit_balance_usd=Decimal("180.00"),  # < WSL-G01 193.36!
+        )
+    with pytest.raises(ForbiddenTransportError, match="OMNIROUTE_\\*API_KEY"):
+        PoolSpec.model_validate(
+            {**reg.get("OMNI-OPENAI-6X").model_dump(), "env_var_name": "OMNIROUTE_BASE_URL"}
+        )
+
+    # Banked OmniRoute opposite-family reviewer produces repo-accurate decimal_meter CLI hint
+    # (never scripts/run_promptfoo_live.py, which rejects BANKED_API_TRANSPORT=omniroute-direct)!
+    omni_rev = select_opposite_family_reviewer(
+        "google",
+        reg,
+        allow_subscription_seats=False,
+        allow_promo_seats=False,
+        allow_banked_api=True,
+        as_of_utc=FRESH_TS,
+    )
+    assert omni_rev.pool_id == "OMNI-ANTHROPIC-2X"
+    assert omni_rev.transport == TransportMode.OMNIROUTE_DIRECT
+    assert "BANKED_API_TRANSPORT=omniroute-direct" in omni_rev.cli_review_hint
+    assert "OMNIROUTE_EMERGENCY_FALLBACK=false" in omni_rev.cli_review_hint
+    assert f"TIER0_BANKED_API_POOL_LABEL={omni_rev.pool_id}" in omni_rev.cli_review_hint
+    assert "TIER0_DAILY_BUDGET_USD=" in omni_rev.cli_review_hint
+    assert "resolve_banked_api_transport" in omni_rev.cli_review_hint
+    assert "run_promptfoo_live.py" not in omni_rev.cli_review_hint
+    assert "anthropic/claude-opus-5-5" in omni_rev.cli_review_hint
+
+    # Duplicate OmniRoute (provider, env_var_name) and duplicate active/inactive key fail closed!
+    cloned_omni_o = PoolSpec.model_validate(
+        {
+            **reg.get("OMNI-OPENAI-6X").model_dump(),
+            "pool_id": "OMNI-OPENAI-CLONE",
+            "active_key_count": 1,
+            "active_key_names": ("alt-key-1",),
+            "safety_floor_usd": Decimal("25.00"),
+        }
+    )
+    with pytest.raises(PowerRouterError, match="Duplicate omniroute-direct"):
+        PoolRegistry(
+            as_of_utc=FRESH_TS,
+            as_of_source="explicit_replay",
+            pools=(*reg.pools, cloned_omni_o),
+        )
+    overlapping_key_omni = PoolSpec.model_validate(
+        {
+            **reg.get("OMNI-ANTHROPIC-2X").model_dump(),
+            "pool_id": "OMNI-ANTHROPIC-OVERLAP",
+            "env_var_name": "OMNIROUTE_ALT_API_KEY",
+            "active_key_count": 1,
+            "active_key_names": ("main-3",),
+            "inactive_key_names": (),
+            "safety_floor_usd": Decimal("25.00"),
+        }
+    )
+    with pytest.raises(PowerRouterError, match="Duplicate OmniRoute active key"):
+        PoolRegistry(
+            as_of_utc=FRESH_TS,
+            as_of_source="explicit_replay",
+            pools=(*reg.pools, overlapping_key_omni),
+        )
+    # Opus P2-7: reviving inactive key 'main' across another OmniRoute pool fails closed!
+    revived_inactive_omni = PoolSpec.model_validate(
+        {
+            **overlapping_key_omni.model_dump(),
+            "pool_id": "OMNI-ANTHROPIC-REVIVE",
+            "active_key_names": ("main",),
+        }
+    )
+    with pytest.raises(PowerRouterError, match="Duplicate OmniRoute active key"):
+        PoolRegistry(
+            as_of_utc=FRESH_TS,
+            as_of_source="explicit_replay",
+            pools=(*reg.pools, revived_inactive_omni),
+        )
 
 
 # --- 11. R3 P1 #1 Regression: Complete-by-Construction `validate_routing_plan` --------------
@@ -1085,6 +1700,22 @@ def test_validate_routing_plan_defeats_r3_p1_reproducer_and_every_forgery() -> N
     with pytest.raises(PowerRouterError, match="mismatches on-disk verification"):
         validate_routing_plan(_reseal(m_risk))
 
+    # Wave 37: forged or deleted adr0048_jev_frontier_ensemble or key count rejected!
+    m_jev = copy.deepcopy(base)
+    m_jev["adr0048_jev_frontier_ensemble"]["fable_used"] = True
+    with pytest.raises(PowerRouterError, match="do not match deterministic rebuild"):
+        validate_routing_plan(_reseal(m_jev))
+
+    m_jev_del = copy.deepcopy(base)
+    del m_jev_del["adr0048_jev_frontier_ensemble"]
+    with pytest.raises(PowerRouterError, match="do not match deterministic rebuild"):
+        validate_routing_plan(_reseal(m_jev_del))
+
+    m_keys = copy.deepcopy(base)
+    m_keys["pool_inventory_summary"]["omniroute_active_api_key_total"] = 99
+    with pytest.raises(PowerRouterError, match="do not match deterministic rebuild"):
+        validate_routing_plan(_reseal(m_keys))
+
 
 # --- 12. CLI, Canonical SHA-256 Integrity Checksum & python -O ------------------------------
 
@@ -1125,7 +1756,11 @@ def test_cli_plan_json_integrity_checksum_and_plan_validation(
 
     assert main(["--plan", "--as-of", FRESH_TS, "--replay"]) == 0
     human_out = capsys.readouterr().out
+    assert "OMNI-GEMINI-5X" in human_out
+    assert "OMNI-OPENAI-6X" in human_out
+    assert "OMNI-ANTHROPIC-2X" in human_out
     assert "WSL-G01" in human_out
+    assert "deferred=0" in human_out
     assert parsed["manifest_sha256"] in human_out
 
     with pytest.raises(SystemExit) as exc_info:
