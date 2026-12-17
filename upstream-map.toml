@@ -566,6 +566,20 @@ secondary_upstreams = ["nautilus_trader", "pinescript-mcp", "finos-workspace-plu
 feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack with bridge BOATS/SIP 23x5 timing and Paper Farm RPM resolution (ADR-0053), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
 why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
 
+[files."src/tier0_sota/tv/subsecond_microstructure.py"]
+how = "integrate"
+upstream = "polars"
+secondary_upstreams = ["numpy", "scipy", "pydantic"]
+feature = "Current-seconds (1s/5s/15s/60s) causal SIP trade/quote microstructure primitives: point-in-time Lee-Ready aggressor classification (zero lookahead), Cont-Kukanov-Stoikov OFI, one-sided order-submission sweep streaks, VPIN informed-trading flow, and volume-velocity burst metrics"
+why = "Computes textbook causal microstructure metrics directly on pinned Polars, NumPy, SciPy, and Pydantic v2 with zero custom indicator shims or new dependencies"
+
+[files."src/tier0_sota/tv/subsecond_ignition_engine.py"]
+how = "integrate"
+upstream = "polars"
+secondary_upstreams = ["duckdb", "pydantic", "numpy"]
+feature = "Dual-track (Track 1 Tech/Mid-Large vs Track 2 Small-Cap Early Extreme) sub-second early meta-trend ignition engine with explicit POST_INCENTIVE_CHASE_REJECT, optional MTF agreement confirmation, cross-universe ranking, and Wave 30/32 causal replay hook (paper_only=True, order_eligible=False)"
+why = "Coordinates sub-second early-ignition scoring, cross-universe dual-track routing, and locked-down DuckDB/Parquet replay strictly on pinned Polars, DuckDB, and Pydantic v2"
+
 [files."src/tier0_sota/conviction.py"]
 how = "integrate"
 upstream = "pydantic"
