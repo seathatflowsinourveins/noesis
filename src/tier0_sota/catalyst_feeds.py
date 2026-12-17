@@ -167,9 +167,38 @@ _DILUTIVE_OFFERING_TEXT_RE = re.compile(
     r"unregistered\s+sales|dilution|dilutive)\b",
     re.IGNORECASE,
 )
+_NON_CONVERTIBLE_DEBT_NOTE_RE = re.compile(
+    r"\b(?:senior\s+notes?|medium[- ]term\s+notes?|floating\s+rate\s+notes?|"
+    r"fixed[- ]to[- ]floating|debentures?|subordinated\s+notes?)\b",
+    re.IGNORECASE,
+)
+_DEBT_SHELF_EQUITY_HYBRID_EXCLUSION_RE = re.compile(
+    r"\b(?:common\s+(?:stock|shares?)|ordinary\s+shares?|class\s+[a-z]\s+shares?|"
+    r"adss?|adrs?|american\s+depositary\s+(?:shares?|receipts?)|"
+    r"depositary\s+(?:shares?|receipts?)|warrants?|convertible|conversion|"
+    r"exchangeable|preferred|at[- ]the[- ]market|atm\s+offering|atm\s+program|"
+    r"equity\s+distribution|equity[- ]linked|equity\s+line|eloc|units?|pre[- ]funded|"
+    r"registered\s+direct|pipes?|pipe\s+financing|unregistered\s+sales|"
+    r"secondary\s+offering|dilution|dilutive)\b",
+    re.IGNORECASE,
+)
+_DEBT_SHELF_CANDIDATE_FORMS: frozenset[str] = frozenset({"424B5", "S-3ASR"})
 _TOXIC_OFFERING_FORMS: frozenset[str] = frozenset({"424B5", "424B4"})
 _SHELF_DILUTION_FORMS: frozenset[str] = frozenset(
-    {"S-3", "S-3/A", "S-3ASR", "S-3MEF", "F-3", "F-3/A", "F-3ASR", "EFFECT"}
+    {
+        "S-3",
+        "S-3/A",
+        "S-3ASR",
+        "S-3MEF",
+        "F-3",
+        "F-3/A",
+        "F-3ASR",
+        "EFFECT",
+        "S-1",
+        "S-1/A",
+        "F-1",
+        "F-1/A",
+    }
 )
 _DELISTING_SEC_FORMS: frozenset[str] = frozenset({"25", "25-NSE"})
 _DILUTIVE_8K_ITEMS: frozenset[str] = frozenset({"3.02"})
@@ -1657,6 +1686,9 @@ def _extract_filing_fields(
             raw_dict.get("description")
             if is_live_edgar_obj and not allow_network
             else getattr(raw, "description", None),
+            raw_dict.get("text")
+            if is_live_edgar_obj and not allow_network
+            else getattr(raw, "text", None),
         )
         if isinstance(val, str) and val.strip()
     ]
@@ -1673,6 +1705,39 @@ def _extract_filing_fields(
         "file_number": file_number,
         "text": text,
     }
+
+
+def _read_debt_shelf_cover_text(raw: Any, *, max_chars: int = 8192) -> str:
+    """Read bounded prospectus cover text from a PIT-verified 424B5/S-3ASR live filing."""
+    if raw is None or isinstance(raw, Mapping | CatalystEventV1):
+        return ""
+    for candidate in (raw, getattr(raw, "_filing", None)):
+        if candidate is None:
+            continue
+        text_attr = getattr(candidate, "text", None)
+        if isinstance(text_attr, str) and text_attr.strip():
+            return text_attr.strip()[:max_chars]
+        if callable(text_attr):
+            try:
+                loaded = text_attr()
+            except Exception as exc:  # fail closed to ambiguous empty text
+                logger.debug("Unreadable SEC debt-shelf text(): %s", exc)
+                loaded = None
+            if isinstance(loaded, str) and loaded.strip():
+                return loaded.strip()[:max_chars]
+    return ""
+
+
+def _is_verified_non_convertible_debt_shelf(*, form: str, text: str) -> bool:
+    """Return True strictly for non-convertible debt 424B5/S-3ASR with zero equity/hybrid terms."""
+    if form not in _DEBT_SHELF_CANDIDATE_FORMS:
+        return False
+    cleaned = str(text or "").strip()
+    if not cleaned:
+        return False
+    if _NON_CONVERTIBLE_DEBT_NOTE_RE.search(cleaned) is None:
+        return False
+    return _DEBT_SHELF_EQUITY_HYBRID_EXCLUSION_RE.search(cleaned) is None
 
 
 def _load_offline_sec_guard_rows(
@@ -1936,6 +2001,14 @@ def classify_edgar_dilution_and_catalyst_risk(
         if dedup_key in seen_keys:
             continue
         seen_keys.add(dedup_key)
+        if (
+            allow_network
+            and rec["form"] in _DEBT_SHELF_CANDIDATE_FORMS
+            and _DEBT_SHELF_EQUITY_HYBRID_EXCLUSION_RE.search(rec["text"]) is None
+        ):
+            cover = _read_debt_shelf_cover_text(raw)
+            if cover:
+                rec["text"] = f"{rec['text']} {cover}".strip()
         pit_filings.append(rec)
 
     pit_filings.sort(
@@ -1959,6 +2032,7 @@ def classify_edgar_dilution_and_catalyst_risk(
 
     toxic_signals: list[dict[str, Any]] = []
     shelf_signals_raw: list[dict[str, Any]] = []
+    candidate_debt_shelf_signals: list[dict[str, Any]] = []
     adverse_signals: list[dict[str, Any]] = []
     catalyst_signals: list[dict[str, Any]] = []
     reason_codes: set[str] = set()
@@ -1982,7 +2056,13 @@ def classify_edgar_dilution_and_catalyst_risk(
             "timestamp_precision": rec["timestamp_precision"],
         }
 
-        if form in _TOXIC_OFFERING_FORMS:
+        if form in _DEBT_SHELF_CANDIDATE_FORMS and _is_verified_non_convertible_debt_shelf(
+            form=form, text=text
+        ):
+            candidate_debt_shelf_signals.append(
+                {**base_sig, "classification": f"NON_DILUTIVE_DEBT_SHELF_{_slug(form)}"}
+            )
+        elif form in _TOXIC_OFFERING_FORMS:
             toxic_signals.append({**base_sig, "classification": f"ACTIVE_OFFERING_{_slug(form)}"})
             reason_codes.add(f"TOXIC_FORM_{_slug(form)}")
         elif form in _SHELF_DILUTION_FORMS:
@@ -2055,6 +2135,25 @@ def classify_edgar_dilution_and_catalyst_risk(
         for sig in active_shelf_signals:
             reason_codes.add(f"SHELF_FORM_{_slug(str(sig['form']))}")
 
+    # Reclassify 424B5/S-3ASR to NON_DILUTIVE_DEBT_SHELF strictly when ZERO concurrent
+    # 8-K 3.02, 424B4, S-1/F-1, or RW-unwithdrawn equity shelf signals are present.
+    non_dilutive_debt_signals: list[dict[str, Any]] = []
+    if candidate_debt_shelf_signals:
+        if toxic_signals or active_shelf_signals:
+            for sig in candidate_debt_shelf_signals:
+                c_form = str(sig["form"])
+                if c_form == "424B5":
+                    toxic_signals.append({**sig, "classification": "ACTIVE_OFFERING_424B5"})
+                    reason_codes.add("TOXIC_FORM_424B5")
+                else:
+                    active_shelf_signals.append({**sig, "classification": "SHELF_OVERHANG_S-3ASR"})
+                    reason_codes.add("SHELF_FORM_S-3ASR")
+        else:
+            non_dilutive_debt_signals = list(candidate_debt_shelf_signals)
+            reason_codes.add("NON_DILUTIVE_DEBT_SHELF")
+            for sig in non_dilutive_debt_signals:
+                reason_codes.add(f"DEBT_ONLY_FORM_{_slug(str(sig['form']))}")
+
     dilution_signals = [*toxic_signals, *active_shelf_signals]
     catalyst_confirmed = bool(catalyst_signals)
 
@@ -2073,7 +2172,7 @@ def classify_edgar_dilution_and_catalyst_risk(
             base_cat = min(96.0, base_cat + 4.0)
         catalyst_score = _decimal_score(base_cat)
 
-    # Strict fail-closed precedence: toxic dilution > shelf overhang > adverse > catalyst > neutral
+    # Precedence: toxic > equity shelf > adverse > catalyst > non-dilutive debt > neutral
     mixed_catalyst_and_dilution = bool(catalyst_signals and dilution_signals)
     if toxic_signals:
         risk_tier = "TOXIC_DILUTION_BLOCK"
@@ -2111,6 +2210,12 @@ def classify_edgar_dilution_and_catalyst_risk(
         block_chase = False
         dilution_risk_score = Decimal("0.00")
         auto_leverage_cap = Decimal("1.00")
+    elif non_dilutive_debt_signals:
+        risk_tier = "NON_DILUTIVE_DEBT_SHELF"
+        action = "ALLOW_NEUTRAL"
+        block_chase = False
+        dilution_risk_score = Decimal("10.00")
+        auto_leverage_cap = Decimal("0.75")
     elif pit_filings:
         risk_tier = "NEUTRAL_NO_DILUTION"
         action = "ALLOW_NEUTRAL"
@@ -2151,6 +2256,7 @@ def classify_edgar_dilution_and_catalyst_risk(
         "ignored_other_symbol_count": ignored_other_symbol_count,
         "shelf_withdrawn_after_filing": shelf_withdrawn_after_filing,
         "dilution_signals": dilution_signals,
+        "non_dilutive_debt_signals": non_dilutive_debt_signals,
         "adverse_signals": adverse_signals,
         "catalyst_signals": catalyst_signals,
         "reason_codes": sorted(reason_codes),
