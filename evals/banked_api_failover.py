@@ -54,6 +54,10 @@ from evals.pr_review_eval_v2.meter_and_grade import (
     WorstCaseDecimalBudgetGuard,
     validate_reviewer_model_policy,
 )
+from evals.tiers_review_policy import (
+    CANONICAL_CARBON_MODEL,
+    GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS,
+)
 
 ProviderName = Literal["openai", "google", "anthropic"]
 AttemptOutcome = Literal[
@@ -554,6 +558,20 @@ def validate_candidate_policy(
             )
         except ValueError as exc:
             raise FailoverPolicyError(str(exc)) from exc
+        if (
+            candidate.standalone_pr_review
+            and pricing_id == CANONICAL_CARBON_MODEL
+            and (
+                isinstance(candidate.max_output_tokens, bool)
+                or not isinstance(candidate.max_output_tokens, int)
+                or candidate.max_output_tokens < GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS
+            )
+        ):
+            raise FailoverPolicyError(
+                f"Standalone PR review on {CANONICAL_CARBON_MODEL!r} requires "
+                f"max_output_tokens >= {GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS} "
+                f"(got {candidate.max_output_tokens}; fail-closed)"
+            )
 
     source = os.environ if env is None else env
 

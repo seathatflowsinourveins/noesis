@@ -34,6 +34,7 @@ Safety invariants:
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from decimal import ROUND_CEILING, Decimal, localcontext
@@ -360,6 +361,80 @@ class PaidApiFableGuardReceipt:
             "max_output_tokens": self.max_output_tokens,
             "estimated_input_tokens": self.estimated_input_tokens,
         }
+
+
+class PaidApiFableRuntimeBudgetGuard:
+    """Thread-safe cumulative fail-closed runtime budget guard for paid-API Fable calls.
+
+    Enforces BOTH `per_call_budget_usd` and cumulative `daily_budget_usd` (initialized from
+    `prior_daily_spend_usd`) before every sync/async dispatch using worst-case `ROUND_CEILING`
+    projection so sequential or concurrent calls can never overshoot `daily_budget_usd`.
+    """
+
+    def __init__(self, receipt: PaidApiFableGuardReceipt) -> None:
+        self._lock = threading.Lock()
+        self.fable_model = receipt.fable_model
+        self.per_call_budget_usd = receipt.per_call_budget_usd
+        self.daily_budget_usd = receipt.daily_budget_usd
+        self.prior_daily_spend_usd = receipt.prior_daily_spend_usd
+        self.default_max_output_tokens = receipt.max_output_tokens
+        self.default_estimated_input_tokens = receipt.estimated_input_tokens
+        self._cumulative_spend_usd = receipt.prior_daily_spend_usd
+        self._calls_dispatched = 0
+
+    @property
+    def cumulative_spend_usd(self) -> Decimal:
+        with self._lock:
+            return self._cumulative_spend_usd
+
+    @property
+    def remaining_daily_budget_usd(self) -> Decimal:
+        with self._lock:
+            rem = self.daily_budget_usd - self._cumulative_spend_usd
+            return rem if rem > Decimal("0") else Decimal("0")
+
+    @property
+    def calls_dispatched(self) -> int:
+        with self._lock:
+            return self._calls_dispatched
+
+    def reserve_call(
+        self,
+        *,
+        max_output_tokens: int | None = None,
+        estimated_input_tokens: int | None = None,
+    ) -> Decimal:
+        """Reserve worst-case USD for one runtime call; raise DailyBudgetExceededError on breach."""
+        out_tokens = (
+            self.default_max_output_tokens if max_output_tokens is None else max_output_tokens
+        )
+        in_tokens = (
+            self.default_estimated_input_tokens
+            if estimated_input_tokens is None
+            else estimated_input_tokens
+        )
+        projected = project_fable_worst_case_call_usd(
+            fable_model=self.fable_model,
+            estimated_input_tokens=in_tokens,
+            max_output_tokens=out_tokens,
+        )
+        with self._lock:
+            if projected > self.per_call_budget_usd:
+                raise DailyBudgetExceededError(
+                    f"Paid-API Fable runtime call projected cost {projected} exceeds "
+                    f"per_call_budget_usd={self.per_call_budget_usd} (fail-closed)"
+                )
+            next_total = _exact_upper_add(self._cumulative_spend_usd, projected)
+            if next_total > self.daily_budget_usd:
+                raise DailyBudgetExceededError(
+                    f"Paid-API Fable cumulative daily spend {next_total} "
+                    f"(prior+dispatched={self._cumulative_spend_usd} + projected={projected}) "
+                    f"exceeds daily_budget_usd={self.daily_budget_usd} after "
+                    f"{self._calls_dispatched} dispatched call(s) (fail-closed)"
+                )
+            self._cumulative_spend_usd = next_total
+            self._calls_dispatched += 1
+            return projected
 
 
 @dataclass(frozen=True, slots=True)

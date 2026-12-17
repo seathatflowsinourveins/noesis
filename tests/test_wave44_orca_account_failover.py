@@ -310,24 +310,24 @@ def test_w44a_decoupled_fable_50pct_cap_leaves_opus_unthrottled() -> None:
 def test_w44a_antigravity_issue68348_standby_unread_and_expired_reset_guidance() -> None:
     """Antigravity classifies clean #68348 not-read rows, rejects faults, flags expired resets."""
     accounts_list: list[dict[str, Any]] = [
-        {"id": "87cb444b-active", "email": "act@example.invalid"},
-        {"id": "28d05b8f-clean-unread", "email": "u1@example.invalid"},
-        {"id": "4d5730f7-faulted-unread", "email": "u2@example.invalid"},
-        {"id": "f08abbfa-meta-fault", "email": "u3@example.invalid"},
-        {"id": "8754d340-dup-fault", "email": "u4@example.invalid"},
-        {"id": "321b01cb-expired-cache", "email": "exp@example.invalid"},
+        {"id": "acct1001-active", "email": "act@example.invalid"},
+        {"id": "acct1002-clean-unread", "email": "u1@example.invalid"},
+        {"id": "acct1003-faulted-unread", "email": "u2@example.invalid"},
+        {"id": "acct1004-meta-fault", "email": "u3@example.invalid"},
+        {"id": "acct1005-dup-fault", "email": "u4@example.invalid"},
+        {"id": "acct1006-expired-cache", "email": "exp@example.invalid"},
     ]
     payload: dict[str, Any] = {
         "ok": True,
         "result": {
             "antigravity": {
-                "activeAccountId": "87cb444b-active",
+                "activeAccountId": "acct1001-active",
                 "accounts": accounts_list,
             },
             "rateLimits": {
                 "antigravityAccounts": [
                     {
-                        "accountId": "87cb444b-active",
+                        "accountId": "acct1001-active",
                         "rateLimits": {
                             "status": "ok",
                             "updatedAt": NOW_MS - 10_000,
@@ -350,12 +350,12 @@ def test_w44a_antigravity_issue68348_standby_unread_and_expired_reset_guidance()
                             ],
                         },
                     },
-                    {"accountId": "28d05b8f-clean-unread", "rateLimits": None},
-                    {"accountId": "4d5730f7-faulted-unread", "rateLimits": None},
-                    {"accountId": "f08abbfa-meta-fault", "rateLimits": None},
-                    {"accountId": "8754d340-dup-fault", "rateLimits": None},
+                    {"accountId": "acct1002-clean-unread", "rateLimits": None},
+                    {"accountId": "acct1003-faulted-unread", "rateLimits": None},
+                    {"accountId": "acct1004-meta-fault", "rateLimits": None},
+                    {"accountId": "acct1005-dup-fault", "rateLimits": None},
                     {
-                        "accountId": "321b01cb-expired-cache",
+                        "accountId": "acct1006-expired-cache",
                         "rateLimits": {
                             "status": "ok",
                             "updatedAt": NOW_MS - 6 * DAY_MS,
@@ -375,21 +375,21 @@ def test_w44a_antigravity_issue68348_standby_unread_and_expired_reset_guidance()
                     },
                 ],
                 "inactiveAntigravityReads": [
-                    {"accountId": "28d05b8f-clean-unread", "status": "not-read"},
+                    {"accountId": "acct1002-clean-unread", "status": "not-read"},
                     {
-                        "accountId": "4d5730f7-faulted-unread",
+                        "accountId": "acct1003-faulted-unread",
                         "status": "not-read",
                         "failureKind": "stale-token",
                         "signedOutAt": "2026-12-16T00:00:00Z",
                     },
                     {
-                        "accountId": "f08abbfa-meta-fault",
+                        "accountId": "acct1004-meta-fault",
                         "status": "not-read",
-                        "usageMetadata": {"authFailureAccount": "f08abbfa-meta-fault"},
+                        "usageMetadata": {"authFailureAccount": "acct1004-meta-fault"},
                     },
-                    {"accountId": "8754d340-dup-fault", "status": "not-read"},
+                    {"accountId": "acct1005-dup-fault", "status": "not-read"},
                     {
-                        "accountId": "8754d340-dup-fault",
+                        "accountId": "acct1005-dup-fault",
                         "status": "not-read",
                         "error": "token_expired",
                     },
@@ -398,10 +398,10 @@ def test_w44a_antigravity_issue68348_standby_unread_and_expired_reset_guidance()
         },
     }
     dec = mod.evaluate_antigravity_health(payload, now_ms=NOW_MS)
-    # ONLY truly clean 28d05b8f classifies as standby_unread (8-char prefix only).
-    assert dec["standby_unread_accounts"] == ["28d05b8f"]
+    # ONLY truly clean acct1002 classifies as standby_unread (8-char prefix only).
+    assert dec["standby_unread_accounts"] == ["acct1002"]
     assert dec["standby_unread_count"] == 1
-    assert dec["expired_reset_accounts"] == ["321b01cb"]
+    assert dec["expired_reset_accounts"] == ["acct1006"]
     assert dec["expired_reset_accounts_count"] == 1
     assert any("issue_68348" in g for g in dec["probe_guidance"])
     assert any("expired_post_reset_cached_windows" in g for g in dec["probe_guidance"])
@@ -411,7 +411,7 @@ def test_w44a_antigravity_issue68348_standby_unread_and_expired_reset_guidance()
         reversed(payload["result"]["rateLimits"]["inactiveAntigravityReads"][-2:])
     )
     dec_rev = mod.evaluate_antigravity_health(payload, now_ms=NOW_MS)
-    assert dec_rev["standby_unread_accounts"] == ["28d05b8f"]
+    assert dec_rev["standby_unread_accounts"] == ["acct1002"]
 
     # Account-level hasAuth=False blocks standby_unread even if read row looks clean.
     accounts_list[1]["hasAuth"] = False
@@ -439,16 +439,16 @@ def test_w44a_antigravity_issue68348_standby_unread_and_expired_reset_guidance()
         "ok": True,
         "result": {
             "antigravity": {
-                "activeAccountId": "87cb444b-active",
+                "activeAccountId": "acct1001-active",
                 "accounts": [
-                    {"id": "87cb444b-active", "email": "act@example.invalid"},
+                    {"id": "acct1001-active", "email": "act@example.invalid"},
                     {"id": "direct88-8888", "email": "flat@example.invalid"},
                 ],
             },
             "rateLimits": {
                 "antigravityAccounts": [
                     {
-                        "accountId": "87cb444b-active",
+                        "accountId": "acct1001-active",
                         "rateLimits": {
                             "status": "ok",
                             "updatedAt": NOW_MS - 10_000,

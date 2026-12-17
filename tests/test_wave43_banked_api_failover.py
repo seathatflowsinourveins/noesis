@@ -68,8 +68,8 @@ def test_3tier_429_529_402_failover_releases_reservations_with_zero_overshoot() 
             tier=FailoverTier.TIER1_SUBSCRIPTION_SEAT,
             provider="anthropic",
             model_id="claude-fable-5-2",
-            pool_id="SEAT-CLAUDE-a82bf756",
-            account_id="a82bf756",
+            pool_id="SEAT-CLAUDE-acct0001",
+            account_id="acct0001",
             seat_status="healthy",
             weekly_pct=Decimal("78.0"),
             fable_weekly_pct=Decimal("100.0"),  # Blocked by <= 50% Fable cap!
@@ -80,8 +80,8 @@ def test_3tier_429_529_402_failover_releases_reservations_with_zero_overshoot() 
             tier=FailoverTier.TIER1_SUBSCRIPTION_SEAT,
             provider="openai",
             model_id="openai/gpt-6.3-astra",
-            pool_id="SEAT-CODEX-5cec7651",
-            account_id="5cec7651",
+            pool_id="SEAT-CODEX-acct0002",
+            account_id="acct0002",
             seat_status="healthy",
             weekly_pct=Decimal("100.0"),  # Exhausted subscription seat!
             effort_or_thinking="high",
@@ -172,8 +172,8 @@ def test_decoupled_fable50_blocks_fable_above_50_but_allows_opus55_and_fable_bel
             tier=FailoverTier.TIER1_SUBSCRIPTION_SEAT,
             provider="anthropic",
             model_id="claude-fable-5-2",
-            pool_id="SEAT-CLAUDE-a82bf756",
-            account_id="a82bf756",
+            pool_id="SEAT-CLAUDE-acct0001",
+            account_id="acct0001",
             seat_status="healthy",
             weekly_pct=Decimal("78.0"),
             fable_weekly_pct=Decimal("100.0"),
@@ -184,8 +184,8 @@ def test_decoupled_fable50_blocks_fable_above_50_but_allows_opus55_and_fable_bel
             tier=FailoverTier.TIER1_SUBSCRIPTION_SEAT,
             provider="anthropic",
             model_id="anthropic/claude-opus-5-5",
-            pool_id="SEAT-CLAUDE-a82bf756",
-            account_id="a82bf756",
+            pool_id="SEAT-CLAUDE-acct0001",
+            account_id="acct0001",
             seat_status="healthy",
             weekly_pct=Decimal("78.0"),
             fable_weekly_pct=Decimal("100.0"),
@@ -214,8 +214,8 @@ def test_decoupled_fable50_blocks_fable_above_50_but_allows_opus55_and_fable_bel
             tier=FailoverTier.TIER1_SUBSCRIPTION_SEAT,
             provider="anthropic",
             model_id="claude-fable-5-2",
-            pool_id="SEAT-CLAUDE-2dbe641a",
-            account_id="2dbe641a",
+            pool_id="SEAT-CLAUDE-acct0003",
+            account_id="acct0003",
             seat_status="healthy",
             weekly_pct=Decimal("40.0"),
             fable_weekly_pct=Decimal("49.9"),
@@ -241,8 +241,8 @@ def test_decoupled_fable50_blocks_fable_above_50_but_allows_opus55_and_fable_bel
             tier=FailoverTier.TIER1_SUBSCRIPTION_SEAT,
             provider="anthropic",
             model_id="claude-fable-5-2",
-            pool_id="SEAT-CLAUDE-2dbe641a",
-            account_id="2dbe641a",
+            pool_id="SEAT-CLAUDE-acct0003",
+            account_id="acct0003",
             seat_status="healthy",
             weekly_pct=Decimal("40.0"),
             fable_weekly_pct=Decimal("50.0"),
@@ -577,8 +577,8 @@ def test_rejects_silent_gateway_downgrade_in_model_returned_after_settlement(
             tier=FailoverTier.TIER1_SUBSCRIPTION_SEAT,
             provider="anthropic",
             model_id="anthropic/claude-opus-5-5",
-            pool_id="SEAT-CLAUDE-a82bf756",
-            account_id="a82bf756",
+            pool_id="SEAT-CLAUDE-acct0001",
+            account_id="acct0001",
             seat_status="healthy",
             weekly_pct=Decimal("20.0"),
             fable_weekly_pct=Decimal("10.0"),
@@ -892,3 +892,43 @@ def test_w45c_edgar_neon_5120_thinking_budget_and_promptfoo_live_configs_hardene
     live_n = pf.load_paid_google_suite(pf.FRONTIER_NEON_LIVE_CONFIG, model="gemini-4-neon")
     assert live_h.max_output_tokens == 5120
     assert live_n.max_output_tokens == 5120
+
+
+def test_w4_sentinel_standalone_carbon_pr_review_requires_8192_floor() -> None:
+    """Standalone PR review on gemini-4-carbon enforces >= 8192 token floor (fail-closed)."""
+    omni_env = {
+        "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+        "OMNIROUTE_BASE_URL": "http://127.0.0.1:20128",
+    }
+    for bad_tokens in (4096, 8191):
+        bad_cand = FailoverCandidate(
+            tier=FailoverTier.TIER2_OMNIROUTE_DIRECT,
+            provider="google",
+            pool_id="OMNI-G01",
+            model_id="gemini/gemini-4-carbon",
+            max_output_tokens=bad_tokens,
+            standalone_pr_review=True,
+        )
+        with pytest.raises(FailoverPolicyError, match="8192"):
+            validate_candidate_policy(bad_cand, env=omni_env)
+
+    ok_cand = FailoverCandidate(
+        tier=FailoverTier.TIER2_OMNIROUTE_DIRECT,
+        provider="google",
+        pool_id="OMNI-G01",
+        model_id="gemini/gemini-4-carbon",
+        max_output_tokens=8192,
+        standalone_pr_review=True,
+    )
+    assert validate_candidate_policy(ok_cand, env=omni_env) == "gemini-4-carbon"
+
+    # Non-PR-review workloads keep the standard 4096 floor on gemini-4-carbon.
+    non_pr_cand = FailoverCandidate(
+        tier=FailoverTier.TIER2_OMNIROUTE_DIRECT,
+        provider="google",
+        pool_id="OMNI-G01",
+        model_id="gemini/gemini-4-carbon",
+        max_output_tokens=4096,
+        standalone_pr_review=False,
+    )
+    assert validate_candidate_policy(non_pr_cand, env=omni_env) == "gemini-4-carbon"
