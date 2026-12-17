@@ -738,7 +738,16 @@ def test_thinking_tokens_are_billed_as_output(
     pool = funded_google_pool
     assert _run(pool, tmp_path, suffix="001")["status"] == "OK"
     usage = dict(_ok_body()["usageMetadata"], thoughtsTokenCount=0, totalTokenCount=1020)
-    wire.body = _ok_body(usageMetadata=usage)
+    brief_002 = {**BRIEF, "accession": "acc-20260924-002"}
+    wire.body = _ok_body(
+        candidates=[
+            {
+                "content": {"role": "model", "parts": [{"text": json.dumps(brief_002)}]},
+                "finishReason": "STOP",
+            }
+        ],
+        usageMetadata=usage,
+    )
     assert _run(pool, tmp_path, suffix="002", state_dir=tmp_path / "state-2")["status"] == "OK"
     with_thinking, without = (
         Decimal(line["amount_usd"]) for line in pool.lines() if line["kind"] == "settle"
@@ -934,6 +943,15 @@ def test_the_second_run_of_a_day_starts_from_the_ledger_day_total(
 ) -> None:
     pool = funded_google_pool
     assert _run(pool, tmp_path, suffix="001")["status"] == "OK"
+    brief_002 = {**BRIEF, "accession": "acc-20260924-002"}
+    wire.body = _ok_body(
+        candidates=[
+            {
+                "content": {"role": "model", "parts": [{"text": json.dumps(brief_002)}]},
+                "finishReason": "STOP",
+            }
+        ]
+    )
     second = _run(pool, tmp_path, suffix="002", state_dir=tmp_path / "state-2")
     assert second["pool_ledger_preflight"]["job_day_total_usd"] == str(OK_COST)
     assert second["pool_ledger_preflight"]["month_total_usd"] == str(Decimal("4.84") + OK_COST)
@@ -1124,9 +1142,183 @@ def test_legacy_meter_failed_rows_replay_offline_sdk_with_fresh_control(
     assert pool.kinds() == ["opening"]
 
     # Fresh filing control makes exactly one offline mocked SDK call and settles normally.
+    fresh_brief = {**BRIEF, "accession": fresh_digest.filing_id}
+    wire.body = _ok_body(
+        candidates=[
+            {
+                "content": {"role": "model", "parts": [{"text": json.dumps(fresh_brief)}]},
+                "finishReason": "STOP",
+            }
+        ]
+    )
     fresh = wf.run_edgar_catalyst_workflow(
         fresh_digest, base_cfg, use_dbos=True, clock=lambda: pool.now
     )
     assert fresh["status"] == "OK" and fresh["deduplicated"] is False
     assert len(wire.requests) == 1
     assert pool.kinds() == ["opening", "reserve", "settle"]
+
+
+def test_item1242_mismatched_brief_accession_never_publishes_ok_sdk_workflow_systemd_dagster(
+    funded_google_pool: Any,
+    wire: Wire,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Item 1242 negative fixture (pre-abec537a): model returns acc-20260924-001 for scheduled ref.
+
+    Across workflow (DBOS), systemd inline unit, and Dagster op:
+    - Tick 1 MUST NOT publish OK (stdout, manifest, systemd, or Dagster);
+    - Settled ONCE at worst case and recorded ONCE in SQLite;
+    - Tick 2 makes ZERO second paid call, ZERO second reservation, ZERO double settlement,
+      and NEVER publishes OK or REUSED.
+    """
+    import sqlite3
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from tests.test_item827_google_meter_and_jobs import (
+        _EDGAR_SERVICE,
+        _job_env,
+        _unit,
+        _unit_inline_python,
+    )
+
+    import tier0_sota.definitions as defs
+
+    pytest.importorskip("dbos")
+    _job_env(monkeypatch)
+    pool = funded_google_pool
+    now_wall = datetime.now(UTC)
+
+    # Exact pre-abec537a mismatched response: BRIEF['accession'] == 'acc-20260924-001'
+    # while the scheduled reference filing is 'acc-20260924-scheduled-ref-001'.
+    assert BRIEF["accession"] == "acc-20260924-001"
+    wire.body = _ok_body()
+
+    # 1. Direct DBOS workflow path.
+    wf_state = tmp_path / "wf-mismatched-state"
+    wf_out = tmp_path / "wf-out" / "brief.json"
+    scheduled_digest = _digest("scheduled-ref-001")
+    wf_cfg = _config(
+        tmp_path,
+        state_dir=wf_state,
+        out_receipt_path=wf_out,
+        run_id="item1242-wf-tick-1",
+    )
+    first = wf.run_edgar_catalyst_workflow(
+        scheduled_digest,
+        wf_cfg,
+        mlflow_logger=lambda _p: ("1", "run-1242-wf"),
+        use_dbos=True,
+        clock=lambda: now_wall,
+    )
+    assert first["status"] == "STOPPED_BRIEF_FILING_MISMATCH"
+    assert first["deduplicated"] is False
+    assert "brief_filing_mismatch" in first["stop_flags"]
+    assert len(wire.requests) == 1
+    assert pool.kinds() == ["opening", "reserve", "settle"]
+    settle_1 = _settle(pool)
+    assert settle_1["usage_source"] == "reserved_worst_case"
+    assert wf_out.is_file() and json.loads(wf_out.read_text(encoding="utf-8"))["status"] != "OK"
+    wf_db = wf_state / "idempotency_register.sqlite"
+    with sqlite3.connect(wf_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM edgar_catalyst_idempotency").fetchone()[0] == 1
+
+    ledger_after_wf_tick1 = pool.ledger.path.read_bytes()
+    second = wf.run_edgar_catalyst_workflow(
+        scheduled_digest,
+        replace(wf_cfg, run_id="item1242-wf-tick-2"),
+        mlflow_logger=lambda _p: ("1", "run-1242-wf-2"),
+        use_dbos=True,
+        clock=lambda: now_wall,
+    )
+    assert second["deduplicated"] is True
+    assert second["status"] == "STOPPED_BRIEF_FILING_MISMATCH"
+    assert second["request_count"] == 0 and second["dedup_cost_usd"] == "0"
+    assert len(wire.requests) == 1
+    assert pool.ledger.path.read_bytes() == ledger_after_wf_tick1
+    assert pool.kinds() == ["opening", "reserve", "settle"]
+    with sqlite3.connect(wf_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM edgar_catalyst_idempotency").fetchone()[0] == 1
+
+    # 2. Systemd inline unit path (fresh isolated state under pool.data_root).
+    # Unset TIER0_EDGAR_CATALYST_MODEL resolves to DEFAULT_GOOGLE_MODEL_ID ('gemini-4-hydrogen'),
+    # so keep #455's modelVersion expectation intact so the stop reason is strictly brief mismatch.
+    wire.body = _ok_body(modelVersion=wf.DEFAULT_GOOGLE_MODEL_ID)
+    real_run = wf.run_edgar_catalyst_workflow
+    exporter = InMemorySpanExporter()
+
+    def offline_run(
+        digest: wf.SecFilingDigest, config: wf.WorkflowRunConfig, *, use_dbos: bool
+    ) -> dict[str, Any]:
+        assert use_dbos is True
+        return real_run(
+            digest,
+            replace(config, emit_live_telemetry=False),
+            span_exporter=exporter,
+            clock=lambda: now_wall,
+        )
+
+    monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", offline_run)
+    code = compile(_unit_inline_python(_unit(_EDGAR_SERVICE)), _EDGAR_SERVICE, "exec")
+    schedule_receipt = (
+        pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    )
+    systemd_db = (
+        pool.data_root / "manifests" / "edgar_catalyst_state" / "idempotency_register.sqlite"
+    )
+    capsys.readouterr()
+    with pytest.raises(SystemExit) as sys_tick1:
+        exec(code, {})  # noqa: S102
+    assert sys_tick1.value.code not in (0, None)
+    tick1_out = capsys.readouterr().out
+    assert '"status": "OK"' not in tick1_out
+    assert not schedule_receipt.exists()
+    assert len(wire.requests) == 2
+    assert pool.kinds() == ["opening", "reserve", "settle", "reserve", "settle"]
+    with sqlite3.connect(systemd_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM edgar_catalyst_idempotency").fetchone()[0] == 1
+    ledger_after_sys_tick1 = pool.ledger.path.read_bytes()
+
+    # Systemd Tick 2: still fails closed, zero additional HTTP calls/reserves/settlements.
+    with pytest.raises(SystemExit) as sys_tick2:
+        exec(code, {})  # noqa: S102
+    assert sys_tick2.value.code not in (0, None)
+    tick2_out = capsys.readouterr().out
+    assert '"status": "OK"' not in tick2_out and '"status": "REUSED"' not in tick2_out
+    assert not schedule_receipt.exists()
+    assert len(wire.requests) == 2
+    assert pool.ledger.path.read_bytes() == ledger_after_sys_tick1
+    with sqlite3.connect(systemd_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM edgar_catalyst_idempotency").fetchone()[0] == 1
+
+    # 3. Dagster op path (fresh isolated data_root for a fresh Dagster call + Tick 2 replay).
+    dag_root = tmp_path / "dagster-mismatched-root"
+    (dag_root / "manifests").mkdir(parents=True, exist_ok=True)
+    dag_ledger = dag_root / "manifests" / pool.ledger.path.name
+    dag_ledger.write_bytes(ledger_after_sys_tick1)
+    dag_ledger.chmod(0o600)
+    monkeypatch.setenv("TIER0_DATA_ROOT", str(dag_root))
+    dag_schedule_receipt = (
+        dag_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    )
+    dag_db = dag_root / "manifests" / "edgar_catalyst_state" / "idempotency_register.sqlite"
+
+    with pytest.raises(RuntimeError, match="STOPPED_BRIEF_FILING_MISMATCH"):
+        defs.pydantic_dbos_edgar_catalyst_job.execute_in_process()
+    assert not dag_schedule_receipt.exists()
+    assert len(wire.requests) == 3
+    dag_ledger_after_tick1 = dag_ledger.read_bytes()
+    with sqlite3.connect(dag_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM edgar_catalyst_idempotency").fetchone()[0] == 1
+
+    # Dagster Tick 2: still raises RuntimeError, zero new HTTP call, zero new reserve/settle.
+    with pytest.raises(RuntimeError, match="STOPPED_BRIEF_FILING_MISMATCH"):
+        defs.pydantic_dbos_edgar_catalyst_job.execute_in_process()
+    assert not dag_schedule_receipt.exists()
+    assert len(wire.requests) == 3
+    assert dag_ledger.read_bytes() == dag_ledger_after_tick1
+    with sqlite3.connect(dag_db) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM edgar_catalyst_idempotency").fetchone()[0] == 1
