@@ -4901,11 +4901,133 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T06:15:18Z",
+        "measured_at": "2026-12-17T06:26:08Z",
         "base_pair_count": 10342,
         "base_pairs_sha256": "c111ba2b599c57f2b3a6a090efdaa54ef10e181d50431a34b7eeed6000bdfb81",
         "unchanged_pair_count": 10342,
         "added_node_ids": [
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_end_to_end_sy"
+                "stemd_and_dagster_mismatched_brief_and_positive_control"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[a_blank_filing_id-<lambda>"
+                "]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[a_missing_filing_id-<lambd"
+                "a>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[a_suffixed_filing_id_on_fr"
+                "esh-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[a_wrong_filing_id-<lambda>"
+                "]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[b_blank_brief_rationale-<l"
+                "ambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[b_empty_brief-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[b_mismatched_brief_accessi"
+                "on-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[b_missing_brief-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[b_none_brief-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[b_postwall_brief_on_prewal"
+                "l_schedule-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[c_conflicting_dbos_workflo"
+                "w_id-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[c_malformed_idempotency_di"
+                "gest-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[c_missing_idempotency_dige"
+                "st-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[c_wrong_idempotency_digest"
+                "-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[d_blank_run_id-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[d_missing_run_id-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[d_wrong_run_id-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[schema_missing-<lambda>]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_fresh_success"
+                "_rejects_all_four_invariants_in_dagster_and_systemd[schema_unsupported-<lambda"
+                ">]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_workflow_fund"
+                "ed_bad_brief_stops_once_never_ok_and_no_second_call[blank_accession-bad_brief1"
+                "-STOPPED_BRIEF_FILING_MISMATCH-brief_filing_mismatch]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_workflow_fund"
+                "ed_bad_brief_stops_once_never_ok_and_no_second_call[blank_cik-bad_brief3-STOPP"
+                "ED_BRIEF_AUTHENTICATION_FAILED-brief_authentication_failed]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_workflow_fund"
+                "ed_bad_brief_stops_once_never_ok_and_no_second_call[blank_rationale-bad_brief2"
+                "-STOPPED_BRIEF_AUTHENTICATION_FAILED-brief_authentication_failed]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_workflow_fund"
+                "ed_bad_brief_stops_once_never_ok_and_no_second_call[mismatched_accession_pre_a"
+                "bec537a-bad_brief0-STOPPED_BRIEF_FILING_MISMATCH-brief_filing_mismatch]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_workflow_fund"
+                "ed_bad_brief_stops_once_never_ok_and_no_second_call[postwall_brief_in_prewall_"
+                "run-bad_brief4-STOPPED_BRIEF_AUTHENTICATION_FAILED-brief_authentication_failed"
+                "]"
+            ),
+            (
+                "tests/test_item1242_edgar_fresh_filing_binding.py::test_item1242_workflow_reje"
+                "cts_blank_run_id_and_rogue_fresh_receipt"
+            ),
             (
                 "tests/test_upstream_vs_custom_ab.py::test_ab_engine_uses_pinned_upstreams_zero"
                 "_handrolled_stats_and_zero_asserts"
@@ -5644,19 +5766,20 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "removed_node_ids": [],
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
-            "--junitxml=.github/test-durations-delta.xml tests/test_upstream_vs_custom_ab.py "
-            "tests/test_w38_omniroute_13key_framework_wiring.py "
-            "tests/test_wave38_tv_ta14_and_layout_manifest.py "
+            "--junitxml=.github/test-durations-delta.xml "
+            "tests/test_item1242_edgar_fresh_filing_binding.py "
+            "tests/test_upstream_vs_custom_ab.py tests/test_w38_omniroute_13key_framework_wirin"
+            "g.py tests/test_wave38_tv_ta14_and_layout_manifest.py "
             "tests/test_wave39_midpoint_passive_shadow.py "
             "tests/test_wave41_dec16_live_capture_fixes.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "09835ad5ebfae3d720a70a2c81e4c5fa297ccc7f06fb7e864befb78719366776",
-        "delta_pairs_sha256": "15de460d90112e64de0f0b64921a02eac196ab3291394beb46905436d94d48ae",
+        "junit_xml_sha256": "ebb826d9c6c0df35381e30af8769e4b337728a5f9fd79a9936c9d7dd4e4b468f",
+        "delta_pairs_sha256": "a28e5efe6c5f6a8f4379f90f9cc682ea2451614f816111ec0a7990c9f3ef3c90",
     },
-    "pair_count": 10513,
-    "pairs_sha256": "a3be5c1e6d54cdfabbfedb1201f3223e12fa79a6e7951ca07208753e9bcca247",
-    "provenance_sha256": "5f78adf3cef03d230d616efab12e44953dbb3a4e75d42adcbb468356b1f6089b",
+    "pair_count": 10539,
+    "pairs_sha256": "9823c3a7ccc10adc79c9233d04ea201eafa1e9561084a518f1d2d895f6ac12e1",
+    "provenance_sha256": "1fe9feb2e4d339b6881dd23604d5cfb3822c9b5656e5ec8c887a3e7ca4f7b480",
 }
 
 
