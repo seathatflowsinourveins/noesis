@@ -1490,9 +1490,12 @@ def _utc_ns(moment: datetime) -> int:
     )
 
 
+_REAL_DATETIME = datetime
+
+
 class _AnchoredDateTimeMeta(type):
     def __instancecheck__(cls, obj: object) -> bool:
-        return isinstance(obj, datetime)
+        return isinstance(obj, _REAL_DATETIME)
 
 
 def _anchor_execution_clock(stack: contextlib.ExitStack, fixed_now: datetime) -> None:
@@ -1663,10 +1666,11 @@ def _seed_closed_round_trip(
         else:
             db.execute(
                 "INSERT INTO paper_entry_decisions (client_order_id, symbol, side, decision_price, "
-                "arrival_price, session, origin, annual_rate, initial_stop, natr_pct, closed_at) "
+                "arrival_price, session, origin, annual_rate, initial_stop, natr_pct, "
+                "decided_at, closed_at) "
                 "VALUES ('noesis-earlier-round-trip', ?, ?, 100, 100, 'RTH', "
-                "'TREND_ALIGNED_LONG', 0, 98, 0.012, ?)",
-                [symbol, side, now_utc - timedelta(minutes=10)],
+                "'TREND_ALIGNED_LONG', 0, 98, 0.012, ?, ?)",
+                [symbol, side, now_utc - timedelta(minutes=15), now_utc - timedelta(minutes=10)],
             )
 
 
@@ -1871,39 +1875,64 @@ def _assert_live_supervisor_held_quietly(run: SimpleNamespace) -> None:
     assert run.shared_after == run.shared_before
 
 
-def _drive_paper_supervisor(root: Path, *, reverse_candidate: bool = False) -> SimpleNamespace:
+# Mid-RTH Wednesday anchor (10:30 EST, strictly outside sealed Oct 2-15 holdout) so
+# same-day NY reversal lineage checks never flake across the 00:00-00:10 ET rollover window.
+_PAPER_RTH_ANCHOR_UTC = datetime(2026, 12, 16, 15, 30, 0, tzinfo=UTC)
+
+
+def _drive_paper_supervisor(
+    root: Path,
+    *,
+    reverse_candidate: bool = False,
+    now_utc: datetime | None = None,
+) -> SimpleNamespace:
     """The same scripted scan and print on a simulator-backed paper farm (regular session).
 
     ``reverse_candidate`` seeds an earlier closed short, so the long candidate is a reverse.
+    Passing ``now_utc`` pins execution wall-clock reads, quotes, trades, and seeded closes so
+    same-day New York reversal checks are invariant across midnight ET rollovers.
     """
     manifest_dir = root / "manifests"
     manifest_dir.mkdir(parents=True)
-    scan_doc, symbol, _side = _scan_with_one_mover("RTH", "LONG")
+    scan_doc, symbol, _side = (
+        _scan_with_one_mover("RTH", "LONG", now_utc=now_utc)
+        if now_utc is not None
+        else _scan_with_one_mover("RTH", "LONG")
+    )
     (manifest_dir / _SCAN_MANIFEST).write_text(json.dumps(scan_doc), encoding="utf-8")
     sims = {acct: FaultInjectingAlpacaSim(session="RTH") for acct in pf.ALPACA_LANE_PROFILES}
     for sim in sims.values():
         sim.set_price(symbol, "100.00")
     farm = pf.PaperFarmCoordinator(manifest_dir, alpaca_clients=sims)
     if reverse_candidate:
-        _seed_closed_round_trip(farm.lanes["ALPACA_PA1"], symbol, "SHORT")
-    drive = _SupervisorDrive(DataFeed.SIP, (symbol,))
+        if now_utc is not None:
+            _seed_closed_round_trip(farm.lanes["ALPACA_PA1"], symbol, "SHORT", now_utc=now_utc)
+        else:
+            _seed_closed_round_trip(farm.lanes["ALPACA_PA1"], symbol, "SHORT")
+    drive = _SupervisorDrive(DataFeed.SIP, (symbol,), now_utc=now_utc)
     with contextlib.ExitStack() as stack:
-        for target, name, replacement in (
+        patches: list[tuple[Any, str, Any]] = [
             (execution, "verify_paper_environment", lambda: None),
             (execution, "resolve_alpaca_env_creds", lambda: ("", "")),
             (execution, "PaperFarmCoordinator", lambda _dir: farm),
             (execution, "StockDataStream", lambda *_args, feed: drive.streams[feed]),
             (execution, "wait", drive.wait),
             (execution, "_atomic_write_json", drive.write_json),
-            (execution.engine, "classify_us_equity_session_et", _session_classifier("RTH")),
             # As in the live drive: the simulator clock is virtual, so no skew is measured.
             (execution, "_measure_broker_clock_skew", lambda _broker: None),
             (
                 execution.ExtremeMoverScanner,
                 "from_env",
-                lambda: SimpleNamespace(data_client=_FreshQuotes()),
+                lambda: SimpleNamespace(data_client=_FreshQuotes(now_utc=now_utc)),
             ),
-        ):
+        ]
+        if now_utc is not None:
+            _anchor_execution_clock(stack, now_utc)
+        else:
+            patches.append(
+                (execution.engine, "classify_us_equity_session_et", _session_classifier("RTH"))
+            )
+        for target, name, replacement in patches:
             stack.enter_context(mock.patch.object(target, name, replacement))
         execution.run_execution(manifest_dir)
     entry_origins: list[str] = []
@@ -1936,7 +1965,9 @@ def test_live_handle_holds_quietly_without_latching_entry_fault(tmp_path: Path) 
         (True, "TREND_ALIGNED_LONG_AUTO_REVERSE"),
     ):
         paper = _drive_paper_supervisor(
-            tmp_path / f"paper-{origin.lower()}", reverse_candidate=reverse_candidate
+            tmp_path / f"paper-{origin.lower()}",
+            reverse_candidate=reverse_candidate,
+            now_utc=_PAPER_RTH_ANCHOR_UTC,
         )
         paper_entries = [call for sim in paper.sims.values() for call in sim.calls("submit_order")]
         assert len(paper_entries) == 1 and paper_entries[0].outcome == "ok"
