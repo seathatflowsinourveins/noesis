@@ -4755,1099 +4755,365 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49954034540,
+        "run_id": 49969528865,
         "run_attempt": 1,
-        "head_sha": "a22923ba28b26671e4d3212a5cdc1168aa174958",
-        "checkout_sha": "a22923ba28b26671e4d3212a5cdc1168aa174958",
-        "tree_sha": "2a6c78f50c43cf233dfb521a16c3900eaab50979",
-        "completed_at": "2026-12-17T01:58:51Z",
+        "head_sha": "954d87ac0147a9cc696308a7dbaeddbce2648110",
+        "checkout_sha": "954d87ac0147a9cc696308a7dbaeddbce2648110",
+        "tree_sha": "7e123cf43b1a6f47d7727af0c931b214da843b7e",
+        "completed_at": "2026-12-17T03:49:15Z",
         "expected_shard_count": 10,
-        "pair_count": 10050,
-        "pairs_sha256": "0d47a7e4aaebda44c1b5db5c40d1d901f92e57d4c03012cd820760dcf552db1d",
+        "pair_count": 10280,
+        "pairs_sha256": "f5803c10b68d4f51c1098e1620623e516ffd404652ea9f7ee3fa905d83398c0a",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49954034540,
+                "source_run_id": 49969528865,
                 "shard_index": 1,
-                "job_id": 153973080876,
+                "job_id": 154024207938,
                 "job_conclusion": "success",
-                "artifact_id": 17071860228,
-                "zip_sha256": "2473bb85044cfb88a2dc56d4357e31f16a1e4cbd356423c6929643ecd576c382",
-                "xml_sha256": "cb7328e00d5bf449c1febfa9c4a3bec0dc8807c98b7b6f1033a4a5d284ca37c7",
-                "classed_node_count": 1000,
+                "artifact_id": 17077009172,
+                "zip_sha256": "319a0fff9bc392bf5d121ba640fd6426eebd2b5730960cfebed651f6cac27e29",
+                "xml_sha256": "123092ea7520b2ef2845020e6d9fdff5697868f2968bd7f90026016a893cccf5",
+                "classed_node_count": 1023,
                 "shard_pairs_sha256": (
-                    "4bc8c8856b5100b5af21f9de5d584d7cc7c9e23075727ee2b165fb57b8234b57"
+                    "8e36171b942784679983148a5bc1fab7dc802ff2fbbcf9af86ce19c97e635b1c"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49954034540,
+                "source_run_id": 49969528865,
                 "shard_index": 2,
-                "job_id": 153973080951,
+                "job_id": 154024207836,
                 "job_conclusion": "success",
-                "artifact_id": 17071148785,
-                "zip_sha256": "5258e42c5d810e1b3347f656eb84cfc205b8c0ff7db365d77c49dc46c1320387",
-                "xml_sha256": "17657cc8623db03769e0f3d9d565fbf1e628e473668bca6639f741700657ee37",
-                "classed_node_count": 1000,
+                "artifact_id": 17077258598,
+                "zip_sha256": "b5cd2f02e69c0d64b57de4e0d5eacf7fc89bff72fac636f3f17bf969225e29d5",
+                "xml_sha256": "62162de4240d6d68d704d2289397ed6852c8d13a66a52a8bdd62921f7754dbd1",
+                "classed_node_count": 1023,
                 "shard_pairs_sha256": (
-                    "736b2916fb31767a2a433c2f6261ab894db7382d5f8a88f4ea3dedb9d67c66ab"
+                    "eec49d1d1cb9c39aef053fac3ba92b7d662993b71e45e64da398a8ddd78b4db5"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49954034540,
+                "source_run_id": 49969528865,
                 "shard_index": 3,
-                "job_id": 153973080939,
+                "job_id": 154024207906,
                 "job_conclusion": "success",
-                "artifact_id": 17071267082,
-                "zip_sha256": "658060dcb624b2be5fb644838fb21942c3c7f16c6055a65637f87ca9e447267f",
-                "xml_sha256": "f4276e7262472313d9da5b8c9e57b0c09b5860d942f1cb8d5d53054d5fcc8ccd",
-                "classed_node_count": 1005,
+                "artifact_id": 17078525962,
+                "zip_sha256": "fb57fea11ced50c065189ab21e93228c010accd3f4ba2e6b3993b39202031bb1",
+                "xml_sha256": "91b7a9140098170bad07e1095d1d164987e481ac8925a60bd2d1b4c9609dcd5d",
+                "classed_node_count": 1025,
                 "shard_pairs_sha256": (
-                    "ba71ca92cbda6c6602e50709bc9d39221adeeead6645663de08309bf50d888dc"
+                    "9e3def643103c8387c6f0300e147baeb149ce7368969ea536fda5d90ad9c1966"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49954034540,
+                "source_run_id": 49969528865,
                 "shard_index": 4,
-                "job_id": 153973080903,
+                "job_id": 154024207886,
                 "job_conclusion": "success",
-                "artifact_id": 17070104236,
-                "zip_sha256": "65ca38af8e1dc26cf628b725f4169d4914b9ac5d60727539749e7e670bd3e0a2",
-                "xml_sha256": "4c24b256f8531f0395b5645106ec915e06d965ea41684938e9996a1b910bf97d",
-                "classed_node_count": 1020,
+                "artifact_id": 17078771396,
+                "zip_sha256": "04e5f9933fc700df9da16be226308509f92e29f4f27e53a2292410ff88c28860",
+                "xml_sha256": "c212e18c259927ba24c98a51ebccf327311f6676c7b2ed124d5c26291d699ff7",
+                "classed_node_count": 1025,
                 "shard_pairs_sha256": (
-                    "12d53e0899c311faea9837e5435ab70945f356519acd0fc9d77d7446b0c81111"
+                    "a21581a6381d36c87ccc4ac9acd5eb78b942297bc93efafa473dca4c50390866"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49954034540,
+                "source_run_id": 49969528865,
                 "shard_index": 5,
-                "job_id": 153973080986,
+                "job_id": 154024207870,
                 "job_conclusion": "success",
-                "artifact_id": 17072005836,
-                "zip_sha256": "fb47418328421f88958f8b4ed3b70b98a80fddb5546c2bd19e66e016f8187edc",
-                "xml_sha256": "87765d39e0f52f9a35ac874a76bf4e29e4a0cc9927431d667eb144d588b52857",
-                "classed_node_count": 1004,
+                "artifact_id": 17077178472,
+                "zip_sha256": "d593ba02cfd1d9496ae48260db2e1ec369615ac282caf4cbba9268b785e7460e",
+                "xml_sha256": "4cb225c0ea2b3f9b88444abba89bde0d8770a352951aa834829e6eac66235a3d",
+                "classed_node_count": 1059,
                 "shard_pairs_sha256": (
-                    "1a0e7285e61e76480286f17c829e45816657e961884b9cfac6c3751efc019032"
+                    "1be7eaa5449c154003201b0de83eec383790c593f58f0c4394d12b1f6af80a37"
                 ),
             },
             "junit-shard-6": {
-                "source_run_id": 49954034540,
+                "source_run_id": 49969528865,
                 "shard_index": 6,
-                "job_id": 153973080785,
+                "job_id": 154024207875,
                 "job_conclusion": "success",
-                "artifact_id": 17070934022,
-                "zip_sha256": "3b030a2402ff089d40f5ec9001fcc6bca07d0b35dfd0d5773a47548c76dff3ed",
-                "xml_sha256": "9cd050e5d13400b8928ca6b8ae5eaf0a7392f16f1e5dbbac14aeef9183fe1d4f",
-                "classed_node_count": 1005,
+                "artifact_id": 17076689392,
+                "zip_sha256": "4eb900e7ff5665fb17ef5e1175387b7a95ab34c8536133367c8a34805a59e712",
+                "xml_sha256": "520d20b60f658683c54723320d9594daa48a775645311cbea8791fab41418f66",
+                "classed_node_count": 1025,
                 "shard_pairs_sha256": (
-                    "3fbbd27d7c9c95bacf22721ee3880e7a9abe51b544275158d567b13cbeb6a2b1"
+                    "e3f7ebd6bf7d39608ece3f6bbac907e43163b6476e5caeeb61ee4fc181c5a5f0"
                 ),
             },
             "junit-shard-7": {
-                "source_run_id": 49954034540,
+                "source_run_id": 49969528865,
                 "shard_index": 7,
-                "job_id": 153973081023,
+                "job_id": 154024207803,
                 "job_conclusion": "success",
-                "artifact_id": 17070238025,
-                "zip_sha256": "d18e53f192e5e1bad2e0d5b5985222eb006435ea6e93d354c01c21a3ad415a72",
-                "xml_sha256": "88869a5257013c98e2b9b56f292d52f9182b653e0627fbd6caf30f8648e3681a",
-                "classed_node_count": 1004,
+                "artifact_id": 17078101776,
+                "zip_sha256": "f129485228707fa6bf9f28593a6cbcb23b3743a7e885678a8291f2c131d7c6fa",
+                "xml_sha256": "2580b191e4a6662b2a36de262104a1677f0874d4412e6e9b4f4e1c999e8982f6",
+                "classed_node_count": 1025,
                 "shard_pairs_sha256": (
-                    "e27ed7b25fd5b8ef4a980075902d879045258ea88d6830e3cdef05ff2ec061c1"
+                    "959b3a16e4387dd88b23934905ea1cd10676c8dcbff51aaeb59624885a45d88e"
                 ),
             },
             "junit-shard-8": {
-                "source_run_id": 49954034540,
+                "source_run_id": 49969528865,
                 "shard_index": 8,
-                "job_id": 153973080975,
+                "job_id": 154024207952,
                 "job_conclusion": "success",
-                "artifact_id": 17070837103,
-                "zip_sha256": "c9aae86e03d2bf79bf4f45fc11f6f68f3adfa9674289f8a7ac49dc41c2ed8813",
-                "xml_sha256": "8c14d076e6b8e037039544e042f1e2fae91ae28457f965ae1c9c6dacf12fa396",
-                "classed_node_count": 1004,
+                "artifact_id": 17078695604,
+                "zip_sha256": "3323403dcb55522c8f407a710123eb22fd74f2ee54c1ae2af7cc128c5719afae",
+                "xml_sha256": "51955d0e9256669275bd0ae01c01f7b017d5fa20000371eb13cf71936a8a3306",
+                "classed_node_count": 1025,
                 "shard_pairs_sha256": (
-                    "197b6f8bc95c2436cd79ec562a6c85c33e567cbd98d8b0fa56674234d4fc28a5"
+                    "9495ffc0bcc9a52e6ab34198edf12fb95283ac5579318a2fe2a5f927bd11de24"
                 ),
             },
             "junit-shard-9": {
-                "source_run_id": 49954034540,
+                "source_run_id": 49969528865,
                 "shard_index": 9,
-                "job_id": 153973080985,
+                "job_id": 154024207987,
                 "job_conclusion": "success",
-                "artifact_id": 17071696142,
-                "zip_sha256": "d8fdd8663ab58b3faea89df13079facc8e5725b70a6bb379dffa25a2f572c97a",
-                "xml_sha256": "72f95970241bcea7d62943065a408c6c8e84a5e6e151176c527be9b336df34e6",
-                "classed_node_count": 1004,
+                "artifact_id": 17077857764,
+                "zip_sha256": "e229d784bdad4de0035bb92c18bdb024325023a410c0a060589fe14e209b37b3",
+                "xml_sha256": "c81eee9c6450f0ea519e98d1c9d40af29fb5989c48d9bff9351f99214de365ed",
+                "classed_node_count": 1025,
                 "shard_pairs_sha256": (
-                    "2bc0f4be54b3cf158cf5c51cfca1269426267282d93edefd403da73c1701b5a0"
+                    "e87241ae6e605f5bf0033f0860b6896aa0c650cc58cdaf88f70130266c377396"
                 ),
             },
             "junit-shard-10": {
-                "source_run_id": 49954034540,
+                "source_run_id": 49969528865,
                 "shard_index": 10,
-                "job_id": 153973080995,
+                "job_id": 154024207930,
                 "job_conclusion": "success",
-                "artifact_id": 17070934039,
-                "zip_sha256": "12808e3ab51635a78247368b56ca2389326a480d9d2a284a8b9aeff1c93b6266",
-                "xml_sha256": "4d9bd49854679373c7bd026c189a7c420820ac2386ce28d4fc125c82e5c440f4",
-                "classed_node_count": 1004,
+                "artifact_id": 17077884271,
+                "zip_sha256": "80a558d196720d2d5ffc79bf32919aea05a029eabcc6184fe5ece20524b116a8",
+                "xml_sha256": "89fb8314b92968f6286833a5eb0da9e2c40c3f6ee6cffb308287df7b747233e4",
+                "classed_node_count": 1025,
                 "shard_pairs_sha256": (
-                    "177c4e177423b50263e2b84b20d8e9875f789c28888e75348cf76e233256eb63"
+                    "8e573f51d0597d054ab4c579975e01e425d2b64b59fdbf1bb64601362c6a81df"
                 ),
             },
         },
-        "provenance_sha256": "b806439e06f75db78d30938094436ea302eb80fa39dae6fb6c3960b01a46541b",
+        "provenance_sha256": "fa79964d5856a90d795af33551dca7591e750e39a6ec09745714474b6dcc5e79",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T03:14:38Z",
-        "base_pair_count": 10050,
-        "base_pairs_sha256": "0d47a7e4aaebda44c1b5db5c40d1d901f92e57d4c03012cd820760dcf552db1d",
-        "unchanged_pair_count": 10049,
+        "measured_at": "2026-12-17T03:59:31Z",
+        "base_pair_count": 10280,
+        "base_pairs_sha256": "f5803c10b68d4f51c1098e1620623e516ffd404652ea9f7ee3fa905d83398c0a",
+        "unchanged_pair_count": 10280,
         "added_node_ids": [
             (
-                "tests/test_item1217_live_hold_gauge_export.py::test_active_hold_with_absent_ob"
-                "server_reports_executor_unprotected"
+                "tests/test_upstream_vs_custom_ab.py::test_ab_engine_uses_pinned_upstreams_"
+                "zero_handrolled_stats_and_zero_asserts"
             ),
             (
-                "tests/test_item1217_live_hold_gauge_export.py::test_active_hold_without_positi"
-                "ve_share_count_reports_nan_not_zero"
+                "tests/test_upstream_vs_custom_ab.py::test_abstention_accounting_and_naive_"
+                "as_of_rejection"
             ),
             (
-                "tests/test_item1217_live_hold_gauge_export.py::test_control_a_refused_stop_att"
-                "ach_hold_never_exports_zero_unprotected"
+                "tests/test_upstream_vs_custom_ab.py::test_borrow_and_spread_costs_can_flip"
+                "_custom_gross_edge_to_prune"
             ),
             (
-                "tests/test_item1217_live_hold_gauge_export.py::test_control_b_brief_hold_betwe"
-                "en_reads_shows_in_monotonic_counter"
+                "tests/test_upstream_vs_custom_ab.py::test_cluster_floor_20_blocks_intraday"
+                "_inflation_and_uses_nyse_calendar"
             ),
             (
-                "tests/test_item1217_live_hold_gauge_export.py::test_observer_embedded_entry_ho"
-                "ld_disagreement_and_paper_doc_rejection"
+                "tests/test_upstream_vs_custom_ab.py::test_extreme_5e9_delta_self_verifies_"
+                "and_bootstrap_work_cap_fails_closed"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_a1_ghost_404_row_quar"
-                "antined_unblocks_scanner_tick_entry"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_duplicate_pa"
+                "ir_id_and_duplicate_causal_keys"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_a2_ghost_404_row_quar"
-                "antined_unblocks_reverse_admission"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[bar_close_after_decision-<lambda>-bar_close_t"
+                "s_utc]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_a3_ghost_404_row_quar"
-                "antined_unblocks_inverse_pair_and_adoption"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[bool_as_return-<lambda>-bool]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_a4_ghost_404_row_does"
-                "_not_survive_second_restore_and_is_not_silent"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[chase_trap_positive_net-<lambda>-CHASE_TRAP]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_addendum1_quarantined"
-                "_ghost_row_excluded_from_merit_and_performance"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[decision_in_future-<lambda>-future]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_addendum1_quarantined"
-                "_ghost_row_unseen_by_entry_readers_all_lanes"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[early_ignition_negative_net_rejected-<lambda>"
+                "-EARLY_IGNITION]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_b1_orphaned_stop_leg_"
-                "released_after_settle_and_lifecycle_ended"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[early_ignition_negative_return-<lambda>-EARLY"
+                "_IGNITION]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_b2_in_memory_guard_ob"
-                "served_flat_never_ratchets_before_rebuild"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[excessive_scale_decimal-<lambda>-precision ex"
+                "ceeds]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_b2_orphan_stop_leg_ne"
-                "ver_supervised_or_ratcheted_with_broker_replace"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[false_alarm_positive_net_rejected-<lambda>-FA"
+                "LSE_ALARM]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_c1_404_parent_with_po"
-                "sition_held_under_operator_confirmed"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[float_return_rejected-<lambda>-cannot be floa"
+                "t]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_c2_incomplete_read_ke"
-                "eps_row_and_stop"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[mature_missing_outcome_ts-<lambda>-outcome_ts"
+                "_utc]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_c2_incomplete_read_re"
-                "cords_deferral_reason_for_case1_and_case2"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[mature_status_conflict-<lambda>-conflicts]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_c3_fresh_fill_under_1"
-                "0s_is_kept"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[missing_bar_close_ts-<lambda>-bar_close_ts_ut"
+                "c]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_c4_adopted_or_synthet"
-                "ic_row_closes_by_existing_path"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[missing_decision_ts-<lambda>-decision_ts_utc]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_c5_non_404_api_error_"
-                "still_raises"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[missing_outcome_due_ts-<lambda>-outcome_due_t"
+                "s_utc]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_c6_partial_fill_with_"
-                "position_held_keeps_stop"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[naive_decision_ts-<lambda>-timezone-aware]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_c7_lane_scope_other_l"
-                "ane_read_or_position_does_not_close_row"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[nan_return-<lambda>-finite]"
             ),
-            "tests/test_item1228_paper_ledger_missing_broker.py::test_c8_risk_py_sha256_unchanged",
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_case2_only_cancels_ro"
-                "ws_own_tracked_child_not_unrelated_order"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[negative_borrow-<lambda>-borrow_bps]"
             ),
             (
-                "tests/test_item1228_paper_ledger_missing_broker.py::test_live_path_unchanged_f"
-                "or_case1_and_case2"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[negative_spread-<lambda>-spread_bps]"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_10_closed_guard_with_held_"
-                "shares_adopted_by_next_coverage_pass"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[non_causal_outcome_le_decision-<lambda>-stric"
+                "tly after]"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_11_skipped_adoption_cases_"
-                "named_as_gaps_in_coverage_record"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[outcome_before_due_horizon_truncation-<lambda"
+                ">-outcome_due_ts_utc]"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_1_passive_entry_ttl_cancel"
-                "_422_full_fill_records_filled_and_arms_guard"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[outcome_due_le_decision-<lambda>-outcome_due_"
+                "ts_utc]"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_2_passive_entry_ttl_cancel"
-                "_422_partial_fill_records_partial_and_arms_guard"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[outcome_in_future-<lambda>-future]"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_3_stale_rest_cancel_entry_"
-                "rest_422_fill_race_reads_back_no_raise"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[pending_with_outcome_ts-<lambda>-PENDING]"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_4a_unwrapped_cancel_18190_"
-                "entry_handoff_422_fill_race_no_fault_control"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[stale_30d_bar_rejected-<lambda>-MAX_BAR_DECIS"
+                "ION_LAG_SEC]"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_4a_unwrapped_cancel_18190_"
-                "entry_handoff_422_fill_race_reads_back_state"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[swapped_arm_tags-<lambda>-ARM_A_PURE_UPSTREAM"
+                "]"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_4b_unwrapped_cancel_18889_"
-                "restore_guards_422_fill_race_no_fault"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[synthetic_duplicate_flag-<lambda>-synthetic d"
+                "uplicate]"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_4c_unwrapped_cancel_8854_t"
-                "rigger_supervised_stop_422_fill_race_no_fault"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[underscore_decimal-<lambda>-canonical decimal"
+                "]"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_5_cancel_422_failed_readba"
-                "ck_records_unknown_and_reads_position"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_non_causal_s"
+                "ynthetic_or_malformed_record[untriggered_nonzero_return-<lambda>-untrigger"
+                "ed]"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_6_refusal_counter_classifi"
-                "es_fill_race_by_readback_not_message_words"
+                "tests/test_upstream_vs_custom_ab.py::test_fail_closed_rejects_stale_pendin"
+                "g_premature_expired_overlap_nested_and_future_wall"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_7_ttl_cancel_success_reads"
-                "_back_partial_fill_keeps_lock_and_requests_reconcile"
+                "tests/test_upstream_vs_custom_ab.py::test_manifest_fail_closed_hmac_strip_"
+                "defense_replay_verification_and_risk_lock"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_8_ttl_cancel_404_reads_bac"
-                "k_partial_fill_keeps_lock_and_requests_reconcile"
+                "tests/test_upstream_vs_custom_ab.py::test_paired_and_clustered_bootstrap_c"
+                "i_95_determinism_and_cluster_floor"
             ),
             (
-                "tests/test_item1231_paper_cancel_fill_race.py::test_9_end_lifecycle_when_flat_"
-                "holds_canceled_partial_fill_without_filled_at_in_settle_window"
+                "tests/test_upstream_vs_custom_ab.py::test_pure_upstream_pine_builtins_agai"
+                "nst_pinescript_mcp_catalog"
             ),
-            "tests/test_item1231_paper_cancel_fill_race.py::test_risk_kernel_sha256_unchanged",
             (
-                "tests/test_item827_google_meter_and_jobs.py::test_edgar_unit_inline_code_exits"
-                "_non_zero_on_a_stopped_or_invalid_run"
+                "tests/test_upstream_vs_custom_ab.py::test_pure_upstream_pine_delegates_rul"
+                "e612_math_to_immutable_risk_kernel"
             ),
             (
-                "tests/test_wave24_b29a_regressions.py::test_f1_dagster_rejects_missing_and_non"
-                "_bool_deduplicated"
+                "tests/test_upstream_vs_custom_ab.py::test_pure_upstream_pine_v6_companion_"
+                "contract_loc_plots_and_alerts"
             ),
             (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_fails_closed_unde"
-                "r_python_o[deduplicated_int-broken_receipt7]"
+                "tests/test_upstream_vs_custom_ab.py::test_verdict_coverage_gate_with_fresh"
+                "_pending_and_historical_expired_unresolved"
             ),
             (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_fails_closed_unde"
-                "r_python_o[deduplicated_missing-broken_receipt9]"
+                "tests/test_upstream_vs_custom_ab.py::test_verdict_insufficient_sample_belo"
+                "w_30_mature"
             ),
             (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_fails_closed_unde"
-                "r_python_o[deduplicated_none-broken_receipt6]"
+                "tests/test_upstream_vs_custom_ab.py::test_verdict_keep_custom_tracks_isola"
+                "ted_canonical_decimals_and_context_independence"
             ),
+            "tests/test_upstream_vs_custom_ab.py::test_verdict_prune_when_ci_low_non_positive",
             (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_fails_closed_unde"
-                "r_python_o[deduplicated_str-broken_receipt8]"
+                "tests/test_upstream_vs_custom_ab.py::test_verdict_prune_when_custom_increa"
+                "ses_chase_trap_rate_despite_positive_ci"
             ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_fails_closed_unde"
-                "r_python_o[meter_failed_dedup-broken_receipt0]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_fails_closed_unde"
-                "r_python_o[non_dict_none-None]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_fails_closed_unde"
-                "r_python_o[ok_with_stop_flags-broken_receipt10]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_fails_closed_unde"
-                "r_python_o[stopped_model_mismatch_dedup-broken_receipt2]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_fails_closed_unde"
-                "r_python_o[stopped_service_tier-broken_receipt1]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_fails_closed_unde"
-                "r_python_o[telemetry_failed-broken_receipt3]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_fails_closed_unde"
-                "r_python_o[unsafe_advisory_only_false-broken_receipt5]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_fails_closed_unde"
-                "r_python_o[unsafe_order_eligible_true-broken_receipt4]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_real_sqlite_repla"
-                "y_reports_reused_both_modes"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f1_edgar_service_valid_controls_pa"
-                "ss_under_python_o"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_and_systemd_reject_dire"
-                "ct_mock_bypasses[bogus_schema_version]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_and_systemd_reject_dire"
-                "ct_mock_bypasses[deduplicated_int_one]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_and_systemd_reject_dire"
-                "ct_mock_bypasses[deduplicated_null]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_and_systemd_reject_dire"
-                "ct_mock_bypasses[deduplicated_str_true]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_and_systemd_reject_dire"
-                "ct_mock_bypasses[different_brief_accession]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_and_systemd_reject_dire"
-                "ct_mock_bypasses[missing_deduplicated]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_and_systemd_reject_dire"
-                "ct_mock_bypasses[missing_schema_version]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_dedup_path_enforces_saf"
-                "ety_and_never_writes_reused_on_reject[empty_brief-overrides5]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_dedup_path_enforces_saf"
-                "ety_and_never_writes_reused_on_reject[failed_meter_status-overrides3]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_dedup_path_enforces_saf"
-                "ety_and_never_writes_reused_on_reject[failed_stopped_status-overrides4]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_dedup_path_enforces_saf"
-                "ety_and_never_writes_reused_on_reject[invalid_digest-overrides7]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_dedup_path_enforces_saf"
-                "ety_and_never_writes_reused_on_reject[missing_advisory_flags-overrides2]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_dedup_path_enforces_saf"
-                "ety_and_never_writes_reused_on_reject[stale_updated_at-overrides8]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_dedup_path_enforces_saf"
-                "ety_and_never_writes_reused_on_reject[unsafe_advisory_false-overrides1]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_dedup_path_enforces_saf"
-                "ety_and_never_writes_reused_on_reject[unsafe_order_eligible-overrides0]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_dagster_dedup_path_enforces_saf"
-                "ety_and_never_writes_reused_on_reject[wrong_filing_id-overrides6]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_never_overwrites_original_filin"
-                "g_id_or_digest_on_legacy_replay"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_preserves_meter_failed_reserved"
-                "_two_tick_and_fresh_controls"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_bad_sqlite_records_at_b"
-                "oth_systemd_and_dagster_entries[conflicting_status]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_bad_sqlite_records_at_b"
-                "oth_systemd_and_dagster_entries[empty_brief]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_bad_sqlite_records_at_b"
-                "oth_systemd_and_dagster_entries[stale]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_bad_sqlite_records_at_b"
-                "oth_systemd_and_dagster_entries[unsafe_order_eligible]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_bad_sqlite_records_at_b"
-                "oth_systemd_and_dagster_entries[wrong_digest]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_bad_sqlite_records_at_b"
-                "oth_systemd_and_dagster_entries[wrong_filing_id]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_corrupt_or_tampered_sql"
-                "ite_schema_with_zero_charge[corrupt_bytes]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_corrupt_or_tampered_sql"
-                "ite_schema_with_zero_charge[view_instead_of_table]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_corrupt_or_tampered_sql"
-                "ite_schema_with_zero_charge[wrong_columns]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_corrupt_or_tampered_sql"
-                "ite_schema_with_zero_charge[wrong_table_only]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_round2_bypasses_across_"
-                "workflow_systemd_and_dagster[arbitrary_matching_legacy_key_exact]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_round2_bypasses_across_"
-                "workflow_systemd_and_dagster[arbitrary_matching_legacy_key_suffixed]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_round2_bypasses_across_"
-                "workflow_systemd_and_dagster[bogus_schema_version]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_round2_bypasses_across_"
-                "workflow_systemd_and_dagster[different_brief_accession]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_round2_bypasses_across_"
-                "workflow_systemd_and_dagster[missing_schema_version]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_round2_bypasses_across_"
-                "workflow_systemd_and_dagster[non_str_schema_version]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_round2_bypasses_across_"
-                "workflow_systemd_and_dagster[stored_deduplicated_int_one]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_round2_bypasses_across_"
-                "workflow_systemd_and_dagster[stored_deduplicated_int_zero]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_round2_bypasses_across_"
-                "workflow_systemd_and_dagster[stored_deduplicated_missing]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_round2_bypasses_across_"
-                "workflow_systemd_and_dagster[stored_deduplicated_null]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_round2_bypasses_across_"
-                "workflow_systemd_and_dagster[stored_deduplicated_str_false]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_rejects_round2_bypasses_across_"
-                "workflow_systemd_and_dagster[stored_deduplicated_str_true]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[bad_timestamp]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[db_completed_json_meter_failed]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[db_completed_json_reserved]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[db_completed_ok_with_stop_flags]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[db_meter_failed_json_ok]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[db_unknown_status]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[empty_brief_dict]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[empty_brief_none]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[future_skew_1h]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[missing_filing_id]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[missing_idempotency_digest]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[non_dict_json]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[stale_48h]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[stub_brief_only_accession]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[unsafe_advisory_only_false]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[unsafe_order_eligible_true]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[whitespace_rationale]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[wrong_filing_id]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f2_workflow_rejects_unauthenticate"
-                "d_record_without_retry_or_charge[wrong_idempotency_digest]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f3_daily_cap_hard_breaker_clamps_h"
-                "igh_overrides_on_every_entry"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f3_stricter_overrides_and_exact_20"
-                "_aggregate_control"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f4_edgar_advancing_clock_settlemen"
-                "t_and_telemetry_agree"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f4_edgar_and_promptfoo_thread_cloc"
-                "k_into_gemini4_reserve_and_settle"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f4_edgar_boundary_straddle_refuses"
-                "_tight_cap_before_invocation"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f4_gemini3_and_embedding_unaffecte"
-                "d_after_2027_01_12_and_naive_rejected[gemini-3.5-flash-lite]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f4_gemini3_and_embedding_unaffecte"
-                "d_after_2027_01_12_and_naive_rejected[gemini-3.8-flash]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f4_gemini4_cache_write_1_25x_from_"
-                "2027_01_12_reserve_and_settle[gemini-4-carbon-4.00-20.00-0.20-0.10]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f4_gemini4_cache_write_1_25x_from_"
-                "2027_01_12_reserve_and_settle[gemini-4-hydrogen-1.50-7.50-0.075-0.0375]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f4_gemini4_cache_write_1_25x_from_"
-                "2027_01_12_reserve_and_settle[gemini-4-neon-3.00-15.00-0.15-0.075]"
-            ),
-            (
-                "tests/test_wave24_b29a_regressions.py::test_f4_promptfoo_boundary_straddle_and"
-                "_single_settlement_clock"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_batch_writes_disc"
-                "ounted_once_with_separate_cached_rate[0-0.00562]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_batch_writes_disc"
-                "ounted_once_with_separate_cached_rate[900-0.01102]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_long_context_and_"
-                "write_costs"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_missing_writes_ar"
-                "e_bounded_without_inventing_usage[False-0.024]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_missing_writes_ar"
-                "e_bounded_without_inventing_usage[True-0.012]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_astra_unsplit_sdk_write"
-                "s_are_reserved_and_metered_conservatively"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_both_jobs_refuse_at_the"
-                "_shared_limit_before_any_invocation"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_bounded_google_generati"
-                "on[gemini-4-carbon-0.006]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_bounded_google_generati"
-                "on[gemini-4-hydrogen-0.00225]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_causal_recall_filters_b"
-                "efore_top_k_and_rechecks_xerj_hits"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_custom_pool_cap_and_inv"
-                "alid_values"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_daily_cap_is_bounded_by"
-                "_monthly_cap_including_overrides"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_edgar_timer_two_run_ids"
-                "_reuses_real_sqlite_register_offline"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_embedding_is_input_only"
-                "_and_cannot_be_admitted_to_generation"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_filing_identity_survive"
-                "s_model_rotation_and_legacy_run_suffix"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and"
-                "_admission[anthropic-claude-fable-5-2-8-40-0.20]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and"
-                "_admission[anthropic-claude-opus-5-5-4-20-0.20]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and"
-                "_admission[anthropic-claude-sonnet-5-5-2-10-0.10]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and"
-                "_admission[google-gemini-4-carbon-4-20-0.20]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and"
-                "_admission[google-gemini-4-hydrogen-1.50-7.50-0.075]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and"
-                "_admission[google-gemini-embedding-2-0.20-0-None]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_frontier_text_rates_and"
-                "_admission[openai-gpt-6.3-astra-8-40-0.40]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_generation_resolvers_re"
-                "fuse_embedding_model[ GOOGLE/GEMINI-EMBEDDING-2 ]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_generation_resolvers_re"
-                "fuse_embedding_model[gemini-embedding-2]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_google_unified_context_"
-                "reserves_space_for_output[gemini-4-carbon]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_google_unified_context_"
-                "reserves_space_for_output[gemini-4-hydrogen]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_legacy_meter_failed_row"
-                "s_replay_offline_without_new_reservation_or_call"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_legacy_scan_skips_malfo"
-                "rmed_ids_and_reuses_completed_brief"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_tri"
-                "p_preserves_provider_and_model[anthropic-claude-fable-5-2-5m-anthropic]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_tri"
-                "p_preserves_provider_and_model[google-gemini-4-carbon-implicit-gcp.gemini]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_tri"
-                "p_preserves_provider_and_model[google-gemini-4-hydrogen-implicit-gcp.gemini]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_tri"
-                "p_preserves_provider_and_model[google-gemini-embedding-2-implicit-gcp.gemini]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_meter_receipt_round_tri"
-                "p_preserves_provider_and_model[openai-gpt-6.3-astra-in_memory-openai]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_pool_daily_breaker_coun"
-                "ts_open_and_settled_calls_across_jobs"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_promptfoo_astra_writes_"
-                "remain_in_billed_input"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_receipt_and_promptfoo_e"
-                "mit_both_provider_attributes"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_reflection_uses_one_fro"
-                "ntier_default_and_preserves_overrides"
-            ),
-            "tests/test_wave24_frontier_metering_edgar_rag.py::test_risk_is_unchanged",
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_unknown_model_cannot_sp"
-                "end[anthropic]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_unknown_model_cannot_sp"
-                "end[google]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_unknown_model_cannot_sp"
-                "end[openai]"
-            ),
-            (
-                "tests/test_wave24_frontier_metering_edgar_rag.py::test_workflow_rejects_non_di"
-                "gest_before_state_creation"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_adoption_never_claims_curre"
-                "nt_mover_lineage"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_paper_preset_requ"
-                "ires_manifest_corroboration_and_never_borrows_refreshed_scan[forged_hypothesis"
-                "-original-expected_row2]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_paper_preset_requ"
-                "ires_manifest_corroboration_and_never_borrows_refreshed_scan[refreshed_scan-or"
-                "iginal-expected_row1]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_paper_preset_requ"
-                "ires_manifest_corroboration_and_never_borrows_refreshed_scan[same_scan-origina"
-                "l-expected_row0]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_paper_preset_requ"
-                "ires_manifest_corroboration_and_never_borrows_refreshed_scan[scanless-None-exp"
-                "ected_row3]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_preset_exact_m"
-                "atch_hypothesis_on_both_paths[   -None-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_preset_exact_m"
-                "atch_hypothesis_on_both_paths[   -None-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_preset_exact_m"
-                "atch_hypothesis_on_both_paths[-None-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_preset_exact_m"
-                "atch_hypothesis_on_both_paths[-None-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_preset_exact_m"
-                "atch_hypothesis_on_both_paths[None-None-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_preset_exact_m"
-                "atch_hypothesis_on_both_paths[None-None-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_preset_exact_m"
-                "atch_hypothesis_on_both_paths[exact-hyp-exact-hyp-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_preset_exact_m"
-                "atch_hypothesis_on_both_paths[exact-hyp-exact-hyp-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_preset_exact_m"
-                "atch_hypothesis_on_both_paths[wrong-hyp-None-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_confirmed_tv_preset_exact_m"
-                "atch_hypothesis_on_both_paths[wrong-hyp-None-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requires_its_own_ma"
-                "tching_scan[  -dossier]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requires_its_own_ma"
-                "tching_scan[  -dossier_binding]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requires_its_own_ma"
-                "tching_scan[None-dossier]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requires_its_own_ma"
-                "tching_scan[None-dossier_binding]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requires_its_own_ma"
-                "tching_scan[original-dossier]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requires_its_own_ma"
-                "tching_scan[original-dossier_binding]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requires_its_own_ma"
-                "tching_scan[other-dossier]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_dossier_requires_its_own_ma"
-                "tching_scan[other-dossier_binding]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_every_paper_disarm_holds_ad"
-                "vice_and_blocks_staging[evidence0-HOLD_SPARSE_EVIDENCE]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_every_paper_disarm_holds_ad"
-                "vice_and_blocks_staging[evidence1-MTF_CONFLUENCE_WEAK]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_every_paper_disarm_holds_ad"
-                "vice_and_blocks_staging[evidence2-LOW_VOLUME_CONVICTION]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_every_paper_disarm_holds_ad"
-                "vice_and_blocks_staging[evidence3-DILUTION_RISK]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_lazy_tv_scoring_cannot_disa"
-                "rm_admitted_boundary"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_legacy_and_unbound_decision"
-                "s_stay_unqualified"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_mode_b_provenance_rejects_s"
-                "tale_command_and_timestamp_with_matching_digest"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_pending_reverse_never_borro"
-                "ws_refreshed_manifest_lineage[None-expected_row0]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_pending_reverse_never_borro"
-                "ws_refreshed_manifest_lineage[reconcile_meta1-expected_row1]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_cli_blocks_hel"
-                "d_low_evidence_rows_and_admits_control[evidence0-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_cli_blocks_hel"
-                "d_low_evidence_rows_and_admits_control[evidence1-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_cli_blocks_hel"
-                "d_low_evidence_rows_and_admits_control[evidence2-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_cli_blocks_hel"
-                "d_low_evidence_rows_and_admits_control[evidence3-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_cli_blocks_hel"
-                "d_low_evidence_rows_and_admits_control[evidence4-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_distinguishes_"
-                "bad_inputs_from_receipt_backed_empty_universe[future-FUTURE_MOVERS_TIMESTAMP]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_distinguishes_"
-                "bad_inputs_from_receipt_backed_empty_universe[mismatched-MISMATCHED_BUNDLE_SCA"
-                "N_ID]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_distinguishes_"
-                "bad_inputs_from_receipt_backed_empty_universe[missing-UNAVAILABLE_MOVERS_MISSI"
-                "NG]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_distinguishes_"
-                "bad_inputs_from_receipt_backed_empty_universe[stale-STALE_MOVERS_TIMESTAMP]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_preset_setup_rejects_direct"
-                "_and_redirected_9p_before_side_effects_and_accepts_ext4"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_production_decision_binds_o"
-                "nly_the_supplied_hypothesis"
-            ),
-            "tests/test_wave24_lineage_clock_tv_parity.py::test_risk_kernel_unchanged",
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_runner_exemption_and_explic"
-                "it_disarms_survive_tv_resolution"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_scanless_candidate_cannot_a"
-                "cquire_lineage_from_another_document"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_scanner_lineage_respects_ro"
-                "w_identity_and_missing_binding"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_stage_based_runner_exemptio"
-                "n_survives_ticket_to_card[120-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_stage_based_runner_exemptio"
-                "n_survives_ticket_to_card[121-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_stage_based_runner_exemptio"
-                "n_survives_ticket_to_card[30-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_spread_admission"
-                "_matches_tickets_and_cards[False-25-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_spread_admission"
-                "_matches_tickets_and_cards[False-26-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_spread_admission"
-                "_matches_tickets_and_cards[False-30-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_spread_admission"
-                "_matches_tickets_and_cards[False-35-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_spread_admission"
-                "_matches_tickets_and_cards[True-25-False]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_spread_admission"
-                "_matches_tickets_and_cards[True-26-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_spread_admission"
-                "_matches_tickets_and_cards[True-30-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_structural_spread_admission"
-                "_matches_tickets_and_cards[True-35-True]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_supervisor_keeps_candidate_"
-                "binding_on_submit"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_tv_spread_comparison_respec"
-                "ts_decimal_float_trap"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_unrelated_or_malformed_bind"
-                "ing_never_supplies_merit"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_upstream_hold_cannot_be_rea"
-                "rmed_by_tv_routing[held0]"
-            ),
-            (
-                "tests/test_wave24_lineage_clock_tv_parity.py::test_upstream_hold_cannot_be_rea"
-                "rmed_by_tv_routing[held1]"
-            ),
+            "tests/test_upstream_vs_custom_ab.py::test_wilson_ci_95_exact_bounds_and_edge_cases",
         ],
-        "removed_node_ids": [
-            (
-                "tests/test_item827_google_meter_and_jobs.py::test_edgar_unit_inline_code_exits"
-                "_non_zero_on_a_stopped_or_replayed_run"
-            ),
-        ],
+        "removed_node_ids": [],
         "command": (
-            ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
-            "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_item1217_live_hold_gauge_export.py "
-            "tests/test_item1228_paper_ledger_missing_broker.py "
-            "tests/test_item1231_paper_cancel_fill_race.py "
-            "tests/test_item827_google_meter_and_jobs.py tests/test_wave24_b29a_regressions.py "
-            "tests/test_wave24_frontier_metering_edgar_rag.py "
-            "tests/test_wave24_lineage_clock_tv_parity.py"
+            ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q --jun"
+            "itxml=.github/test-durations-delta.xml tests/test_upstream_vs_custom_ab.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "f4ba0dcc4a8e01f620b1212347c87702a86420ca9f4b395d7cfea8232ff21553",
-        "delta_pairs_sha256": "b0447666555be6341f592b1375d4917cc888c6ce3c20989f8098456b67662f1c",
+        "junit_xml_sha256": "bbdd7b76ddeea1ca638d5d1f73082d5f900c0dcae39d9f6dc76d2a44f75475ef",
+        "delta_pairs_sha256": "b794a5955deaa977b765a10db0ffd4a0e4216b5ad352c0dc03439da8fde68169",
     },
-    "pair_count": 10280,
-    "pairs_sha256": "c3fb859b9778ff6b4f8e4dfc4daf854b244d50f17d440f869ca63ecb6fb364fe",
-    "provenance_sha256": "d4ea9944707e97331b5af858773d81b51c250cd7cb4960faa9128f140215e1ee",
+    "pair_count": 10326,
+    "pairs_sha256": "63a8cc287cd94f2b73615906de7da7389b93b462c58d7c14b084666c38e4c1b7",
+    "provenance_sha256": "fe1eafd59fe145e07aba5d5dd16dbc5234b8280fbe817768e12c0c0fef9e462f",
 }
 
 
