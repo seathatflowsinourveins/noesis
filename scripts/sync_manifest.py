@@ -3434,8 +3434,8 @@ def build_llm_harness_manifest(
                     "runaway_daily_breaker_usd": "20.00",
                     "frontier_google_models": [
                         "gemini-4-neon",
-                        "gemini-3.8-flash",
-                        "gemini-3.5-flash-lite",
+                        "gemini-4-hydrogen",
+                        "gemini-4-carbon",
                     ],
                     "default_systemd_google_model": "gemini-4-neon",
                     "transport_env": "BANKED_API_TRANSPORT",

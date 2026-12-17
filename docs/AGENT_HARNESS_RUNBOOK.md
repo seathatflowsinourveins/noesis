@@ -111,7 +111,6 @@ just stack-sync                                # git-spice 0.33.0 repo sync (ref
 just stack-restack                             # git-spice 0.33.0 branch restack (refuses prod ~/noesis)
 just stack-submit                              # git-spice 0.33.0 stacked-PR submit (refuses prod ~/noesis)
 just sota-tracking-manifest                    # Pydantic v2 multi-runtime + SOTA model/framework + GitHub automation manifest (`tier0-multi-runtime-convergence.service` refreshes both `multi_runtime_convergence_manifest.json` & `sota_multi_runtime_tracking_manifest.json --strict` on its 2h timer)
-just omx-exec "<prompt>" high                  # OMX runs gpt-6.2-astra at normal speed
 just pr-review-parallel                        # Codex, Claude, Pi & local reviewdog against origin/main
 just pr-review-full                            # 7-runtime read-only parallel review (Codex, Claude, OMP, OpenCode, Pi, Gemini, Antigravity) + reviewdog
 just review-agy "<brief>"                      # read-only AGY Neon review (--mode plan --sandbox --model gemini-pro-orchestrator-neon -p=)
