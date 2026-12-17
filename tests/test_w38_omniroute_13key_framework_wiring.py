@@ -386,8 +386,9 @@ def test_dspy_omniroute_rejects_fallback_oauth_nonloopback_live_ports_and_card_f
         ("google", "gemini/gemini-4-neon", 1000, 500, Decimal("0.0105")),
         # Gemini-4 Carbon $4.00/$20.00 per 1M -> (1000*4 + 500*20)/1e6 = $0.014
         ("google", "gemini/gemini-4-carbon", 1000, 500, Decimal("0.014")),
-        # OpenAI GPT-6.3-Astra $8.00/$40.00 per 1M -> (1000*8 + 500*40)/1e6 = $0.028
-        ("openai", "openai/gpt-6.3-astra", 1000, 500, Decimal("0.028")),
+        # OpenAI GPT-6.3-Astra $8.00/$40.00 per 1M: PR #429 bounds omitted cache_write_tokens
+        # at the 2.50x 12h write rate -> (1000*8*2.50 + 500*40)/1e6 = $0.0400
+        ("openai", "openai/gpt-6.3-astra", 1000, 500, Decimal("0.0400")),
         # Anthropic Opus 5.5 $4.00/$20.00 per 1M -> (1000*4 + 500*20)/1e6 = $0.014
         ("anthropic", "anthropic/claude-opus-5-5", 1000, 500, Decimal("0.014")),
         # Anthropic Sonnet 5.5 $2.00/$10.00 per 1M -> (1000*2 + 500*10)/1e6 = $0.007
@@ -422,6 +423,26 @@ def test_dspy_spend_cap_callback_meters_all_7_allowlisted_frontier_models_exact_
                 "usage": {"prompt_tokens": prompt_tok, "completion_tokens": comp_tok},
             }
         )
+
+
+def test_dspy_spend_cap_callback_meters_astra_explicit_zero_cache_writes_exact_decimal() -> None:
+    # With explicit cache_write_tokens=0, PR #429 bills Astra at exact 1.00x base rate:
+    # (1000*8 + 500*40)/1e6 = $0.028
+    expected_usd = Decimal("0.028")
+    cb = dsr.DailyBudgetSpendCapCallback(
+        provider="openai",
+        model="openai/gpt-6.3-astra",
+        daily_budget_usd=expected_usd + Decimal("0.001"),
+    )
+    usage = {
+        "prompt_tokens": 1000,
+        "completion_tokens": 500,
+        "prompt_tokens_details": {"cached_tokens": 0, "cache_write_tokens": 0},
+    }
+    cost = cb.meter_entry({"uuid": "w38-astra-explicit-zero-1", "usage": usage})
+    assert cost == expected_usd
+    with pytest.raises(DailyBudgetExceededError):
+        cb.meter_entry({"uuid": "w38-astra-explicit-zero-2", "usage": usage})
 
 
 def test_dspy_endpoint_reachable_supports_loopback_omniroute_and_never_probes_broker_ports(
