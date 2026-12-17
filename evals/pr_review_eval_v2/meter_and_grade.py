@@ -32,6 +32,7 @@ QUANT_8 = Decimal("0.00000001")
 MIN_THINKING_OUTPUT_TOKENS = 4096
 MIN_NEON_MEDIUM_OUTPUT_TOKENS = 8192
 MIN_NEON_HIGH_OUTPUT_TOKENS = 16384
+MIN_NEON_VISIBLE_HEADROOM_TOKENS = 2048
 
 CASE_ID_OPAQUE_RE = re.compile(r"^(?:case|udiff|eval)-\d{2,4}$")
 CASE_ID_VERDICT_LEAK_RE = re.compile(
@@ -178,6 +179,7 @@ def validate_reviewer_model_policy(
     max_output_tokens: int,
     effort_or_thinking: str,
     standalone_pr_review: bool = True,
+    thinking_budget: int | None = None,
 ) -> ModelPricingSpec:
     """Fail-closed validation of frontier model allowlist, output floor, and effort policy."""
     if not isinstance(model_id, str) or not model_id.strip():
@@ -210,7 +212,28 @@ def validate_reviewer_model_policy(
             f"Standalone PR review for {clean} requires effort/thinking in "
             f"{sorted(allowed_efforts)}, got {effort_or_thinking!r}"
         )
-    if clean == "gemini-4-neon" and effort_norm in {"high", "xhigh"}:
+    if thinking_budget is not None:
+        if isinstance(thinking_budget, bool) or not isinstance(thinking_budget, int):
+            raise ValueError("thinking_budget must be a strict int when provided")
+        if thinking_budget <= 0:
+            raise ValueError(
+                f"thinking_budget must be a positive int (got {thinking_budget}) to preserve "
+                "adversarial reasoning depth"
+            )
+    if clean == "gemini-4-neon" and thinking_budget is not None:
+        if max_output_tokens < MIN_THINKING_OUTPUT_TOKENS:
+            raise ValueError(
+                f"gemini-4-neon with explicit thinking_budget requires max_output_tokens >= "
+                f"{MIN_THINKING_OUTPUT_TOKENS} (got {max_output_tokens})"
+            )
+        visible_headroom = max_output_tokens - thinking_budget
+        if visible_headroom < MIN_NEON_VISIBLE_HEADROOM_TOKENS:
+            raise ValueError(
+                f"gemini-4-neon explicit thinking_budget={thinking_budget} inside "
+                f"max_output_tokens={max_output_tokens} leaves only {visible_headroom} visible "
+                f"tokens (< {MIN_NEON_VISIBLE_HEADROOM_TOKENS} required headroom; proven in W42C)"
+            )
+    elif clean == "gemini-4-neon" and effort_norm in {"high", "xhigh"}:
         if max_output_tokens < MIN_NEON_HIGH_OUTPUT_TOKENS:
             raise ValueError(
                 f"gemini-4-neon at thinking_level={effort_norm.upper()} requires "
@@ -310,6 +333,7 @@ class WorstCaseDecimalBudgetGuard:
         effort_or_thinking: str = "high",
         standalone_pr_review: bool = True,
         input_safety_multiplier: Decimal = Decimal("1.50"),
+        thinking_budget: int | None = None,
     ) -> BudgetReservation:
         """Reserve worst-case uncached list liability BEFORE making an API call."""
         spec = validate_reviewer_model_policy(
@@ -317,6 +341,7 @@ class WorstCaseDecimalBudgetGuard:
             max_output_tokens=max_output_tokens,
             effort_or_thinking=effort_or_thinking,
             standalone_pr_review=standalone_pr_review,
+            thinking_budget=thinking_budget,
         )
         if (
             isinstance(estimated_input_tokens, bool)

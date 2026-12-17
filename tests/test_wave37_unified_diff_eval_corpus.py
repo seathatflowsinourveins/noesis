@@ -12,6 +12,7 @@ from evals.pr_review_eval_v2.meter_and_grade import (
     FRONTIER_PRICING,
     MIN_NEON_HIGH_OUTPUT_TOKENS,
     MIN_NEON_MEDIUM_OUTPUT_TOKENS,
+    MIN_NEON_VISIBLE_HEADROOM_TOKENS,
     MIN_THINKING_OUTPUT_TOKENS,
     BudgetExhaustedError,
     WorstCaseDecimalBudgetGuard,
@@ -115,6 +116,7 @@ def test_meter_and_grade_contains_zero_assert_statements() -> None:
 def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_output() -> None:
     assert MIN_NEON_MEDIUM_OUTPUT_TOKENS == 8192
     assert MIN_NEON_HIGH_OUTPUT_TOKENS == 16384
+    assert MIN_NEON_VISIBLE_HEADROOM_TOKENS == 2048
     for model, effort, min_out in (
         ("gemini-4-neon", "high", MIN_NEON_HIGH_OUTPUT_TOKENS),
         ("gemini-4-neon", "medium", MIN_NEON_MEDIUM_OUTPUT_TOKENS),
@@ -126,6 +128,31 @@ def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_
             model, max_output_tokens=min_out, effort_or_thinking=effort
         )
         assert spec == FRONTIER_PRICING[model]
+
+    # Wave 42C regression: explicit thinking_budget=3072 inside max_output_tokens=5120 leaves
+    # >= 2048 visible tokens and is accepted; tight budgets, non-positive budgets, and bools fail.
+    spec_bounded = validate_reviewer_model_policy(
+        "gemini-4-neon",
+        max_output_tokens=5120,
+        effort_or_thinking="adaptive",
+        thinking_budget=3072,
+    )
+    assert spec_bounded == FRONTIER_PRICING["gemini-4-neon"]
+    with pytest.raises(ValueError, match="2048"):
+        validate_reviewer_model_policy(
+            "gemini-4-neon",
+            max_output_tokens=5120,
+            effort_or_thinking="adaptive",
+            thinking_budget=3500,
+        )
+    for bad_budget in (0, -1, True):
+        with pytest.raises(ValueError, match="thinking_budget"):
+            validate_reviewer_model_policy(
+                "gemini-4-neon",
+                max_output_tokens=5120,
+                effort_or_thinking="adaptive",
+                thinking_budget=bad_budget,
+            )
 
     # Wave 40A regression: gemini-4-neon HIGH MUST reject 4096 AND 8192 (requires >= 16384);
     # gemini-4-neon MEDIUM MUST reject 4096 (requires >= 8192 for headroom above 3,095-token runs).
