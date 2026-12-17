@@ -30,6 +30,7 @@ Exit codes:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import math
@@ -127,6 +128,7 @@ LEGACY_EXEMPT_PREFIXES: tuple[str, ...] = ("tests/", "policy/testdata/", "docs/a
 LEGACY_EXEMPT_BASENAMES: frozenset[str] = frozenset({"REVIEW.md", ".test_durations"})
 LEGACY_EXEMPT_EXACT_PATHS: frozenset[str] = frozenset(
     {
+        ".github/test-durations-delta.xml",
         "evals/decimal_meter.py",
         "src/tier0_sota/live/genai_model_labels.py",
         "scripts/sota_upstream_convergence_gate.py",
@@ -188,12 +190,16 @@ _INTERNAL_SCOPE_REGEX_RE = re.compile(
 
 BANNED_LEGACY_MODEL_RE = re.compile(
     r"(?<![a-z0-9_])("
-    r"(?:gemini-3|gpt-6\.2|gpt-5|claude-3|claude-4|(?:claude-)?(?:opus|sonnet|haiku)-4)"
+    r"(?:gemini-3|gemini-2\.5|gpt-6\.2|gpt-5|claude-3|claude-4|(?:claude-)?(?:opus|sonnet|haiku)-4)"
     r"(?![a-z0-9])"
     r"(?:[._-][a-z0-9]{1,16}){0,5}"
     r")",
     re.IGNORECASE,
 )
+_BANLIST_VAR_NAME_RE = re.compile(
+    r"^_?(?:BANNED|FORBIDDEN|LEGACY|RETIRED)[A-Z0-9_]*(?:_RE|_REGEX|_PATTERNS|_PREFIXES|_IDS|_MODELS)$"
+)
+_BAN_PATTERN_SUFFIX_RE = re.compile(r"^(?:\*|/4\b|\(\?:|\(\?|\[|\\)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -601,6 +607,24 @@ def _enumerate_repo_files(repo_root: Path) -> list[str]:
     return found
 
 
+def _python_banlist_line_numbers(text: str) -> set[int]:
+    """Return 1-based line numbers inside top-level explicit ban-list/regex constants."""
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return set()
+    exempt: set[int] = set()
+    for node in tree.body:
+        names: list[str] = []
+        if isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            names = [node.target.id]
+        if any(_BANLIST_VAR_NAME_RE.match(n) for n in names) and node.end_lineno is not None:
+            exempt.update(range(node.lineno, node.end_lineno + 1))
+    return exempt
+
+
 def _check_banned_legacy_model_ids(repo_root: Path) -> tuple[list[Finding], dict[str, Any]]:
     findings: list[Finding] = []
     scanned = 0
@@ -626,9 +650,13 @@ def _check_banned_legacy_model_ids(repo_root: Path) -> tuple[list[Finding], dict
         except OSError:
             continue
         scanned += 1
+        ban_lines = _python_banlist_line_numbers(text) if rel_posix.endswith(".py") else set()
         for line_no, line in enumerate(text.splitlines(), 1):
-            m = BANNED_LEGACY_MODEL_RE.search(line)
-            if m:
+            if line_no in ban_lines:
+                continue
+            for m in BANNED_LEGACY_MODEL_RE.finditer(line):
+                if _BAN_PATTERN_SUFFIX_RE.match(line[m.end() :]):
+                    continue
                 findings.append(
                     Finding(
                         check="banned_legacy_model_ids",
@@ -640,6 +668,7 @@ def _check_banned_legacy_model_ids(repo_root: Path) -> tuple[list[Finding], dict
                         evidence={"matched_id": m.group(1)},
                     )
                 )
+                break
     return findings, {"files_scanned": scanned}
 
 
@@ -728,8 +757,28 @@ def _run_declarative_ast_grep_safety(
     sg_cfg = repo_root / "sgconfig.yml"
     conv_rules = repo_root / "rules" / "sota_convergence_safety.yml"
     ag_bin = shutil.which("ast-grep")
-    if not (sg_cfg.is_file() and conv_rules.is_file() and ag_bin is not None):
-        return {"ran": False, "hits": 0}
+    missing: list[str] = []
+    if ag_bin is None:
+        missing.append("ast-grep binary")
+    if not sg_cfg.is_file():
+        missing.append("sgconfig.yml")
+    if not conv_rules.is_file():
+        missing.append("rules/sota_convergence_safety.yml")
+    if missing or ag_bin is None:
+        findings.append(
+            Finding(
+                check="review_and_safety_invariants",
+                code="ast_grep_safety_unavailable",
+                severity="P0",
+                path="rules/sota_convergence_safety.yml",
+                detail=(
+                    "Fail-closed: declarative ast-grep safety scan unavailable "
+                    f"(missing {', '.join(missing)})"
+                ),
+                evidence={"missing": missing},
+            )
+        )
+        return {"ran": False, "hits": -1, "missing": missing}
     proc = subprocess.run(  # noqa: S603
         [
             ag_bin,

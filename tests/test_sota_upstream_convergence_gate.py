@@ -151,7 +151,7 @@ def test_clean_repo_passes_zero_exit_and_structured_json(
 def test_cooldown_override_active_before_expiry_and_expired_on_expiry_date(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    repo = _build_clean_repo(tmp_path)
     _write(
         repo / "pyproject.toml",
         (
@@ -184,7 +184,7 @@ def test_cooldown_override_active_before_expiry_and_expired_on_expiry_date(
 def test_cooldown_override_midday_timestamp_iso_duration_and_overflow(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    repo = _build_clean_repo(tmp_path)
     _write(
         repo / "pyproject.toml",
         (
@@ -229,7 +229,7 @@ def test_cooldown_override_midday_timestamp_iso_duration_and_overflow(
 def test_stale_otel_scope_version_via_pyyaml_allowlist_and_anchors(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    repo = _build_clean_repo(tmp_path)
     _write(
         repo / "docker" / "prometheus_rules.yml",
         (
@@ -274,7 +274,7 @@ def test_stale_otel_scope_version_via_pyyaml_allowlist_and_anchors(
 def test_target_claude_version_override_still_flags_corrupt_harness_manifest(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    repo = _build_clean_repo(tmp_path)
     _write(repo / "LLM_HARNESS_MANIFEST.json", "{corrupt json")
     rc = gate.main(
         [
@@ -297,6 +297,9 @@ def test_target_claude_version_override_still_flags_corrupt_harness_manifest(
 @pytest.mark.parametrize(
     "legacy_id",
     [
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "GEMINI-2.5-FLASH-LITE",
         "gemini-3.5-flash-lite",
         "GEMINI-3.8-FLASH",
         "gemini-3-pro-preview",
@@ -318,7 +321,7 @@ def test_target_claude_version_override_still_flags_corrupt_harness_manifest(
 def test_banned_legacy_model_ids_detected_including_bare_forms(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], legacy_id: str
 ) -> None:
-    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    repo = _build_clean_repo(tmp_path)
     _write(repo / "evals" / "active_job.py", f'DEFAULT_MODEL = "{legacy_id}"\n')
     rc = gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"])
     assert rc == 2
@@ -332,7 +335,7 @@ def test_banned_legacy_model_ids_detected_including_bare_forms(
 def test_secret_files_never_opened_and_root_anchored_ignores(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    repo = _build_clean_repo(tmp_path)
     secret_paths = [
         _write(repo / ".env", "MODEL=gpt-5-mini\n"),
         _write(repo / ".env.local", "MODEL=gemini-3-flash\n"),
@@ -389,7 +392,7 @@ def test_git_ls_files_respects_gitignore_and_ignores_untracked_local_files(
 ) -> None:
     git_bin = shutil.which("git")
     assert git_bin is not None
-    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    repo = _build_clean_repo(tmp_path)
     _write(repo / ".gitignore", "ignored_dir/\nmise.local.toml\n")
     _write(repo / "ignored_dir" / "legacy.py", 'M = "gpt-5.4"\n')
     _write(repo / "evals" / "tracked_legacy.py", 'M = "gemini-3-flash"\n')
@@ -468,7 +471,7 @@ def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
 def test_both_safety_manifests_required_and_review_fence_checked(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    repo = _build_clean_repo(tmp_path)
     (repo / "LIVE_E2E_STAGE_MANIFEST.json").unlink()
     (repo / "ARCHITECTURE_MANIFEST.json").unlink()
     (repo / "ARCHITECTURE_MANIFEST.json").mkdir()
@@ -491,7 +494,7 @@ def test_both_safety_manifests_required_and_review_fence_checked(
 def test_report_only_downgrades_p1_only_cli_validation_and_minus_o_subprocess(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=False)
+    repo = _build_clean_repo(tmp_path)
     _write(repo / "evals" / "bad.py", 'MODEL = "gpt-6.2-astra"\n')
     rc = gate.main(
         ["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--report-only", "--json"]
@@ -584,3 +587,89 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
     assert meta["safety_manifests_verified"] == 2
     assert meta["ast_grep_safety_scan"] == {"ran": True, "hits": 0}
     assert all(status == "present" for status in meta["review_file_statuses"].values())
+
+
+def test_missing_ast_grep_or_config_fails_closed_p0(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Missing ast-grep binary, sgconfig.yml, or safety rules fails closed with P0 exit 2."""
+    # 1. Missing sgconfig.yml and rules/sota_convergence_safety.yml
+    repo_no_cfg = _build_clean_repo(tmp_path / "no_cfg", with_ast_grep_rules=False)
+    rc_cfg = gate.main(
+        ["--repo-root", str(repo_no_cfg), "--as-of-date", "2026-12-16", "--report-only", "--json"]
+    )
+    assert rc_cfg == 2
+    rec_cfg = json.loads(capsys.readouterr().out)
+    assert rec_cfg["p0_findings"] >= 1
+    codes_cfg = {
+        (f["code"], f["severity"])
+        for f in rec_cfg["checks"]["review_and_safety_invariants"]["findings"]
+    }
+    assert ("ast_grep_safety_unavailable", "P0") in codes_cfg
+
+    # 2. Missing rules/sota_convergence_safety.yml only
+    repo_no_rule = _build_clean_repo(tmp_path / "no_rule", with_ast_grep_rules=True)
+    (repo_no_rule / "rules" / "sota_convergence_safety.yml").unlink()
+    rc_rule = gate.main(
+        ["--repo-root", str(repo_no_rule), "--as-of-date", "2026-12-16", "--report-only", "--json"]
+    )
+    assert rc_rule == 2
+    rec_rule = json.loads(capsys.readouterr().out)
+    assert rec_rule["p0_findings"] >= 1
+    assert any(
+        f["code"] == "ast_grep_safety_unavailable"
+        and "rules/sota_convergence_safety.yml" in f["evidence"].get("missing", [])
+        for f in rec_rule["checks"]["review_and_safety_invariants"]["findings"]
+    )
+
+    # 3. Missing ast-grep binary on PATH
+    repo_ok = _build_clean_repo(tmp_path / "no_bin", with_ast_grep_rules=True)
+    orig_which = shutil.which
+    monkeypatch.setattr(
+        gate.shutil,
+        "which",
+        lambda name: None if name == "ast-grep" else orig_which(name),
+    )
+    rc_bin = gate.main(
+        ["--repo-root", str(repo_ok), "--as-of-date", "2026-12-16", "--report-only", "--json"]
+    )
+    assert rc_bin == 2
+    rec_bin = json.loads(capsys.readouterr().out)
+    assert rec_bin["p0_findings"] >= 1
+    assert any(
+        f["code"] == "ast_grep_safety_unavailable"
+        and "ast-grep binary" in f["evidence"].get("missing", [])
+        for f in rec_bin["checks"]["review_and_safety_invariants"]["findings"]
+    )
+
+
+def test_legacy_detector_excludes_banlist_defs_and_junit_delta_xml_while_catching_gemini25(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ban-list constants, wildcard ban prose & JUnit delta XML stay clean; gemini-2.5 caught."""
+    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=True)
+    _write(
+        repo / ".github" / "test-durations-delta.xml",
+        '<testsuite><testcase name="test_rejects_claude-3-5-sonnet-20240620-v1"/></testsuite>\n',
+    )
+    _write(
+        repo / "evals" / "policy_guard.py",
+        (
+            '"""Blocks legacy IDs (`gemini-3*`, `gemini-2.5*`, `claude-3/4`, `gpt-5*`)."""\n'
+            "import re\n"
+            "LEGACY_OR_BANNED_MODEL_RE = re.compile(\n"
+            '    r"(?:gemini-2\\.5|gemini-3|gpt-5|claude-3)"\n'
+            ")\n"
+            '_LEGACY_MODEL_PATTERNS = (("gemini-2.5*", re.compile(r"gemini-2\\.5")),)\n'
+        ),
+    )
+    assert gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["total_findings"] == 0
+
+    _write(repo / "evals" / "active_gemini25.py", 'ACTIVE_MODEL = "gemini-2.5-pro"\n')
+    assert gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"]) == 2
+    receipt = json.loads(capsys.readouterr().out)
+    legacy_findings = receipt["checks"]["banned_legacy_model_ids"]["findings"]
+    assert len(legacy_findings) == 1
+    assert legacy_findings[0]["path"] == "evals/active_gemini25.py"
+    assert legacy_findings[0]["evidence"]["matched_id"] == "gemini-2.5-pro"

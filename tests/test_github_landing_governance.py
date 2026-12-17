@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T07:01:41Z",
+        "measured_at": "2026-12-17T07:47:17Z",
         "base_pair_count": 10342,
         "base_pairs_sha256": "c111ba2b599c57f2b3a6a090efdaa54ef10e181d50431a34b7eeed6000bdfb81",
         "unchanged_pair_count": 10342,
@@ -5392,6 +5392,26 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_sota_frameworks_api_power_router.py::test_zero_legacy_models_hard_b"
                 "locked[us.anthropic.claude-sonnet-4-20250514-v1:0]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[GEMINI-2.5-FLASH-LITE]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[gemini-2.5-flash]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[gemini-2.5-pro]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_legacy_detector_excludes_ba"
+                "nlist_defs_and_junit_delta_xml_while_catching_gemini25"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_missing_ast_grep_or_config_"
+                "fails_closed_p0"
             ),
             (
                 "tests/test_upstream_vs_custom_ab.py::test_ab_engine_uses_pinned_upstreams_zero"
@@ -6134,18 +6154,19 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "--junitxml=.github/test-durations-delta.xml "
             "tests/test_item1242_edgar_fresh_filing_binding.py "
             "tests/test_sota_frameworks_api_power_router.py "
-            "tests/test_upstream_vs_custom_ab.py tests/test_w38_omniroute_13key_framework_wirin"
-            "g.py tests/test_wave38_tv_ta14_and_layout_manifest.py "
+            "tests/test_sota_upstream_convergence_gate.py tests/test_upstream_vs_custom_ab.py "
+            "tests/test_w38_omniroute_13key_framework_wiring.py "
+            "tests/test_wave38_tv_ta14_and_layout_manifest.py "
             "tests/test_wave39_midpoint_passive_shadow.py "
             "tests/test_wave41_dec16_live_capture_fixes.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "d563ecbcf50b143b21c0841922b9eb7e3e61737969deca69474b0effc61cdb91",
-        "delta_pairs_sha256": "f186f4e19f821691a4b52f8166b049ff016c102430637e30c132f78822a96328",
+        "junit_xml_sha256": "deb1006e46f6799fccc26da1dc399752acbae160db998cee0d8a4adbc99bd719",
+        "delta_pairs_sha256": "d8ea1d46f6a614ff4231a478d315374889cfc75a7f0e9571437c562e107f8f68",
     },
-    "pair_count": 10629,
-    "pairs_sha256": "d5894010a969e10b8c6b81e016f7085bea5265fac94285e5a9381483a1393418",
-    "provenance_sha256": "49310fd1f96283bf63948829954db8c1c4d34d0c09798c7a5f17d472c06d74bc",
+    "pair_count": 10634,
+    "pairs_sha256": "d30326cf299ad6641d71d8ed72a5742c7bb78676637bcc590d5cce1eb0d8e3fc",
+    "provenance_sha256": "c521d30438d8efc42a88589770f40169f47e739e946ec70b99a1e8a872f2c947",
 }
 
 
