@@ -639,26 +639,28 @@ def _validate_and_extract_sip_trades_polars(
 
     norm_expected = expected_symbol.strip().upper() if expected_symbol is not None else None
     has_conds = "conditions" in validated_df.columns
-    sym_col = (
-        "symbol"
-        if "symbol" in validated_df.columns
-        else ("ticker" if "ticker" in validated_df.columns else None)
-    )
+    sym_cols = [col for col in ("symbol", "ticker") if col in validated_df.columns]
     events: list[SipTradeEvent] = []
     for row in validated_df.iter_rows(named=True):
         conds = row["conditions"] if has_conds else ()
         row_sym: str | None = None
-        if sym_col is not None:
-            raw_sym = row[sym_col]
+        for col in sym_cols:
+            raw_sym = row[col]
             if not isinstance(raw_sym, str) or not raw_sym.strip():
                 raise ValueError(
-                    f"SIP trades DataFrame contains missing/invalid {sym_col!r} value: {raw_sym!r}"
+                    f"SIP trades DataFrame contains missing/invalid {col!r} value: {raw_sym!r}"
                 )
-            row_sym = raw_sym.strip().upper()
-            if norm_expected is not None and row_sym != norm_expected:
+            col_sym = raw_sym.strip().upper()
+            if row_sym is not None and col_sym != row_sym:
                 raise ValueError(
-                    f"Cross-symbol contamination in SIP trades: expected {norm_expected!r}, "
-                    f"observed {row_sym!r}"
+                    f"Contradictory symbol identifiers in SIP trades: "
+                    f"{row_sym!r} vs {col}={col_sym!r}"
+                )
+            row_sym = col_sym
+            if norm_expected is not None and col_sym != norm_expected:
+                raise ValueError(
+                    f"Cross-symbol contamination in SIP trades ({col}): "
+                    f"expected {norm_expected!r}, observed {col_sym!r}"
                 )
         events.append(
             SipTradeEvent(
