@@ -1821,6 +1821,7 @@
     "tests/test_tv_publisher_tick.py",
     "tests/test_upstream_vs_custom_ab.py",
     "tests/test_w38_omniroute_13key_framework_wiring.py",
+    "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py",
     "tests/test_w42_tiers_review_policy.py",
     "tests/test_w44_ast_diff_context.py",
     "tests/test_watched_movers.py",
