@@ -1005,6 +1005,15 @@ def test_edgar_timer_two_run_ids_one_funded_submission(
     )
 
     _job_env(monkeypatch)
+    scheduled_brief = {**BRIEF, "accession": "acc-20260924-scheduled-ref-001"}
+    wire.body = _ok_body(
+        candidates=[
+            {
+                "content": {"role": "model", "parts": [{"text": json.dumps(scheduled_brief)}]},
+                "finishReason": "STOP",
+            }
+        ]
+    )
     exporter = InMemorySpanExporter()
     pool = funded_google_pool
     now_wall = datetime.now(UTC)
