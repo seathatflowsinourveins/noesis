@@ -2117,6 +2117,19 @@ def test_r2_p1_3_live_intake_clock_alignment_feeds_evaluator_without_lookahead_p
             ],
         },
         daily_bars={"NVDA": daily_ok, "META": daily_ok, "AMD": daily_ok, "MSFT": daily_ok},
+        bars={
+            sym: [
+                _StubBarObj(
+                    timestamp=datetime(2026, 12, 16, 14, 45, 0, tzinfo=UTC),
+                    open=100.0,
+                    high=101.0,
+                    low=99.5,
+                    close=100.5,
+                    volume=50_000,
+                )
+            ]
+            for sym in ("NVDA", "META", "AMD", "MSFT")
+        },
     )
     trading_stub = _StubTradingClient(
         {
@@ -2498,7 +2511,18 @@ def test_r2_p1_5_overnight_pre_midnight_same_day_rule201_ssr_blocks_ibkr_short()
             ]
         },
         daily_bars={"AG": post_holdout_daily},
-        bars={"AG": []},
+        bars={
+            "AG": [
+                _StubBarObj(
+                    timestamp=datetime(2026, 10, 20, 14, 0, 0, tzinfo=UTC),
+                    open=50.0,
+                    high=50.2,
+                    low=49.8,
+                    close=50.1,
+                    volume=50_000,
+                )
+            ]
+        },
     )
     adapter_oct = AlpacaSipCaptureAdapter(
         data_client=client_oct,

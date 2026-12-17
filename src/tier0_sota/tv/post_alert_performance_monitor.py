@@ -47,10 +47,11 @@ import tempfile
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, Final, Literal
+from zoneinfo import ZoneInfo
 
 import duckdb
 import polars as pl
@@ -69,6 +70,39 @@ LIVE_EXECUTION_ENABLED: Final[Literal[False]] = False
 ORDER_ELIGIBLE: Final[Literal[False]] = False
 SEMI_AUTO_CONFIRMED: Final[Literal[False]] = False
 MAC_BROKER_PORTS: Final[Literal[0]] = 0
+
+SEALED_HOLDOUT_START_DATE: Final[date] = date(2026, 10, 2)
+SEALED_HOLDOUT_END_DATE: Final[date] = date(2026, 10, 15)
+_NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
+
+
+def _is_sealed_holdout_dt(dt: datetime) -> bool:
+    """Return ``True`` if ``dt`` falls inside sealed holdout ``2026-10-02..2026-10-15``."""
+    utc_dt = dt.astimezone(UTC)
+    utc_d = utc_dt.date()
+    ny_d = utc_dt.astimezone(_NY_TZ).date()
+    return (SEALED_HOLDOUT_START_DATE <= utc_d <= SEALED_HOLDOUT_END_DATE) or (
+        SEALED_HOLDOUT_START_DATE <= ny_d <= SEALED_HOLDOUT_END_DATE
+    )
+
+
+def _record_touches_sealed_holdout(rec: Mapping[str, Any]) -> bool:
+    """Return ``True`` if a graded record carries any sealed-holdout timestamp or rejection."""
+    if rec.get("pending_reason") == "SEALED_HOLDOUT_WINDOW_REJECTED":
+        return True
+    for ts_key in ("alert_ts_utc", "eval_ts_utc", "stop_exit_ts_utc"):
+        raw = rec.get(ts_key)
+        if isinstance(raw, str) and raw.strip():
+            try:
+                parsed = _parse_utc_dt(raw, field_name=ts_key)
+            except ValueError:
+                continue
+            if _is_sealed_holdout_dt(parsed):
+                return True
+        elif isinstance(raw, datetime) and raw.tzinfo is not None and _is_sealed_holdout_dt(raw):
+            return True
+    return False
+
 
 TRACK_1_TECHNICAL_SECTOR_MID_LARGE: Final[Literal["TRACK_1_TECHNICAL_SECTOR_MID_LARGE"]] = (
     "TRACK_1_TECHNICAL_SECTOR_MID_LARGE"
@@ -970,8 +1004,13 @@ def _grade_single_alert(
     in_window_bars: list[ForwardPriceSnapshot] = []
 
     max_horizon_delta = timedelta(seconds=max_horizon_sec)
+    holdout_bars: list[ForwardPriceSnapshot] = []
     for snap in candidate_snapshots:
-        if snap.eval_ts_utc > generated_at_utc:
+        if _is_sealed_holdout_dt(snap.eval_ts_utc) or (
+            snap.bar_open_ts_utc is not None and _is_sealed_holdout_dt(snap.bar_open_ts_utc)
+        ):
+            holdout_bars.append(snap)
+        elif snap.eval_ts_utc > generated_at_utc:
             future_clock_bars.append(snap)
         elif snap.eval_ts_utc <= alert.alert_ts_utc:
             lookahead_bars.append(snap)
@@ -987,7 +1026,7 @@ def _grade_single_alert(
             s.bar_open_ts_utc if s.bar_open_ts_utc is not None else _UTC_MIN,
         )
     )
-    rejected_bars_count = len(lookahead_bars) + len(future_clock_bars)
+    rejected_bars_count = len(lookahead_bars) + len(future_clock_bars) + len(holdout_bars)
 
     base_record: dict[str, Any] = {
         "event_uid": _alert_event_uid(alert),
@@ -1049,7 +1088,12 @@ def _grade_single_alert(
         "pending_reason": None,
     }
 
-    # 1. Reject alerts timestamped in the future relative to manifest clock.
+    # 1. Reject alerts inside the sealed holdout window (2026-10-02..2026-10-15) or in the future.
+    if _is_sealed_holdout_dt(alert.alert_ts_utc):
+        base_record["causal_rejected"] = True
+        base_record["pending_reason"] = "SEALED_HOLDOUT_WINDOW_REJECTED"
+        return base_record, rejected_bars_count, False, True
+
     if alert.alert_ts_utc > generated_at_utc:
         base_record["causal_rejected"] = True
         base_record["pending_reason"] = "FUTURE_ALERT_TIMESTAMP_AFTER_GENERATED_AT"
@@ -1748,8 +1792,16 @@ def _build_compounding_tuning_signals(
     records: Sequence[Mapping[str, Any]],
     *,
     min_optuna_sample_size: int = DEFAULT_MIN_OPTUNA_USABLE_ALERTS,
+    holdout_contaminated: bool = False,
 ) -> dict[str, Any]:
-    usable = [r for r in records if r["classification"] != "PENDING_OUTCOME"]
+    record_holdout_contaminated = holdout_contaminated or any(
+        _record_touches_sealed_holdout(r) for r in records
+    )
+    usable = [
+        r
+        for r in records
+        if r["classification"] != "PENDING_OUTCOME" and not _record_touches_sealed_holdout(r)
+    ]
     denom = len(usable)
     min_track_sample = max(2, min_optuna_sample_size // 2)
     by_track_signals = {
@@ -1905,7 +1957,7 @@ def _build_compounding_tuning_signals(
     delta_sec = int(portfolio_adj["delta_sec"])
     rationale = str(portfolio_adj["rationale"])
 
-    optuna_ready = denom >= min_optuna_sample_size
+    optuna_ready = (denom >= min_optuna_sample_size) and not record_holdout_contaminated
     if optuna_ready:
         t1_adj = by_track_signals[TRACK_1_TECHNICAL_SECTOR_MID_LARGE][
             "recommended_confirm_window_adjustment"
@@ -2264,9 +2316,15 @@ def build_post_alert_performance_manifest(
     by_track: dict[str, dict[str, Any]] = {
         track: _summarize_group([r for r in records if r["track"] == track]) for track in ALL_TRACKS
     }
+    holdout_contaminated = any(_record_touches_sealed_holdout(r) for r in records) or any(
+        _is_sealed_holdout_dt(snap.eval_ts_utc)
+        or (snap.bar_open_ts_utc is not None and _is_sealed_holdout_dt(snap.bar_open_ts_utc))
+        for snap in forward_snapshots
+    )
     tuning_signals = _build_compounding_tuning_signals(
         records,
         min_optuna_sample_size=validated_min_optuna,
+        holdout_contaminated=holdout_contaminated,
     )
 
     alerts_received_before_dedup = len(alerts)

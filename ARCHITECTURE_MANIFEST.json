@@ -1868,6 +1868,7 @@
     "tests/test_wave41_dec16_live_capture_fixes.py",
     "tests/test_wave43_banked_api_failover.py",
     "tests/test_wave44_orca_account_failover.py",
+    "tests/test_wave5_sentinel_tv_jev_pit_hardening.py",
     "tests/test_workstation_guard.py",
     "tests/test_xerj_ollama_config.py",
     "tests/test_zero_self_invention_strategies.py",

@@ -375,6 +375,7 @@ _DUCKDB_DDL: Final[tuple[str, ...]] = (
         execution_state VARCHAR,
         unfilled_collar_exposure BOOLEAN NOT NULL DEFAULT FALSE,
         ffill_no_trade BOOLEAN NOT NULL DEFAULT FALSE,
+        classification VARCHAR,
         graded_at TIMESTAMPTZ NOT NULL CHECK ({_holdout_check_sql("graded_at")}),
         PRIMARY KEY (event_id, horizon)
     )
@@ -1018,6 +1019,21 @@ class ForwardSipBar(BaseModel):
         return NbboQuote(bid=self.exit_bid, ask=self.exit_ask)
 
 
+OutcomeClassification = Literal[
+    "TRUE_EARLY_META_TREND",
+    "POST_INCENTIVE_CHASE_TRAP",
+    "FALSE_ALARM_NOISE",
+    "PENDING_OUTCOME",
+]
+_VALID_MATURE_CLASSIFICATIONS: Final[frozenset[str]] = frozenset(
+    {
+        "TRUE_EARLY_META_TREND",
+        "POST_INCENTIVE_CHASE_TRAP",
+        "FALSE_ALARM_NOISE",
+    }
+)
+
+
 class SipHorizonOutcomeRecord(BaseModel):
     """Canonical row for DuckDB ``alert_sip_outcomes``."""
 
@@ -1037,6 +1053,7 @@ class SipHorizonOutcomeRecord(BaseModel):
     execution_state: ExecutionState | None = None
     unfilled_collar_exposure: bool = False
     ffill_no_trade: bool = False
+    classification: OutcomeClassification | None = None
     graded_at: datetime
     paper_only: Literal[True] = PAPER_ONLY
     live_execution_enabled: Literal[False] = LIVE_EXECUTION_ENABLED
@@ -1496,7 +1513,19 @@ def _compute_causal_daily_natr_and_ssr_with_telemetry(
             prior_day_triggered = prior_low <= Decimal("0.90") * prev_close
 
             # Same-day RTH Rule-201 trigger: any causal same-day RTH bar low <= 0.90 * prior_close
+            rth_open_utc = alert_et.replace(hour=9, minute=30, second=0, microsecond=0).astimezone(
+                UTC
+            )
+            rth_last_bar_utc = alert_et.replace(
+                hour=15, minute=59, second=0, microsecond=0
+            ).astimezone(UTC)
+            rth_prior_end_utc = min(
+                rth_last_bar_utc,
+                alert_dt.replace(second=0, microsecond=0) - timedelta(minutes=1),
+            )
+            same_day_bars_expected = same_day_required and rth_prior_end_utc >= rth_open_utc
             same_day_triggered = False
+            valid_same_day_bar_count = 0
             for ibar in same_day_rth_bars:
                 its = _extract_attr_or_key(ibar, "timestamp")
                 if not isinstance(its, datetime) or its.tzinfo is None:
@@ -1510,6 +1539,7 @@ def _compute_causal_daily_natr_and_ssr_with_telemetry(
                 i_sess = _eng.classify_us_equity_session_et(_utc_to_epoch_ns(i_utc))
                 if i_sess != "RTH":
                     continue
+                valid_same_day_bar_count += 1
                 ilow = _parse_decimal(
                     _extract_attr_or_key(ibar, "low"),
                     field_name="intraday.low",
@@ -1521,15 +1551,22 @@ def _compute_causal_daily_natr_and_ssr_with_telemetry(
 
             # R4 P1-3: Check alert-time RTH observed bid/last against 0.90 * prior_close
             alert_minute_triggered = False
-            if alert_sess == "RTH" and alert_observed_prices:
-                pos_obs = [p for p in alert_observed_prices if p > _ZERO]
-                if pos_obs and min(pos_obs) <= Decimal("0.90") * prior_close:
-                    alert_minute_triggered = True
+            pos_obs = (
+                [p for p in alert_observed_prices if p > _ZERO] if alert_observed_prices else []
+            )
+            if alert_sess == "RTH" and pos_obs and min(pos_obs) <= Decimal("0.90") * prior_close:
+                alert_minute_triggered = True
+
+            same_day_evidence_sufficient = (
+                (valid_same_day_bar_count > 0)
+                if same_day_bars_expected
+                else (bool(pos_obs) or valid_same_day_bar_count > 0)
+            )
 
             if prior_day_triggered or same_day_triggered or alert_minute_triggered:
                 ssr_active = True
-            elif same_day_required and not same_day_checked:
-                # Fail closed as unknown (None) when same-day RTH check was required but skipped!
+            elif same_day_required and (not same_day_checked or not same_day_evidence_sufficient):
+                # Fail closed as unknown (None) when same-day RTH check was skipped or empty!
                 ssr_active = None
             else:
                 ssr_active = False
@@ -1648,8 +1685,11 @@ class AlpacaSipCaptureAdapter:
         include_same_day_ssr: bool,
         include_borrow_status: bool,
         alert_observed_prices: Sequence[Decimal] = (),
+        now_utc: datetime | None = None,
+        pit_borrow_provider: Callable[[str, datetime], tuple[bool | None, bool | None]]
+        | None = None,
     ) -> tuple[Decimal | None, bool | None, bool | None, bool | None]:
-        """Capture split-adjusted causal NATR(14), Rule-201 SSR, and shortable/ETB flags."""
+        """Capture split-adjusted causal NATR(14), Rule-201 SSR, and PIT shortable/ETB flags."""
         self._last_xnys_calendar_lookup = None
         natr_pct: Decimal | None = None
         ssr_active: bool | None = None
@@ -1679,7 +1719,6 @@ class AlpacaSipCaptureAdapter:
             )
             same_day_checked = False
             if same_day_required and include_same_day_ssr:
-                same_day_checked = True
                 rth_open_utc = alert_et.replace(
                     hour=9, minute=30, second=0, microsecond=0
                 ).astimezone(UTC)
@@ -1703,6 +1742,11 @@ class AlpacaSipCaptureAdapter:
                     )
                     s_resp = self._data_client.get_stock_bars(s_req)
                     same_day_rth_bars = self._extract_response_list(s_resp, sym)
+                    # Only mark checked if actual same-day bar evidence was returned!
+                    same_day_checked = len(same_day_rth_bars) > 0
+                else:
+                    # First RTH minute (09:30 ET) before any closed 1m bar: checked via alert obs
+                    same_day_checked = bool(alert_observed_prices)
 
             natr_pct, ssr_active, cal_lookup = _compute_causal_daily_natr_and_ssr_with_telemetry(
                 d_list,
@@ -1716,15 +1760,26 @@ class AlpacaSipCaptureAdapter:
 
         shortable: bool | None = None
         easy_to_borrow: bool | None = None
-        if include_borrow_status and self._trading_client is not None:
-            self._bucket.acquire()
-            asset = self._trading_client.get_asset(sym)
-            raw_shortable = _extract_attr_or_key(asset, "shortable")
-            raw_etb = _extract_attr_or_key(asset, "easy_to_borrow")
-            if isinstance(raw_shortable, bool):
-                shortable = raw_shortable
-            if isinstance(raw_etb, bool):
-                easy_to_borrow = raw_etb
+        if include_borrow_status:
+            if pit_borrow_provider is not None:
+                pit_shortable, pit_etb = pit_borrow_provider(sym, alert_dt)
+                if type(pit_shortable) is bool:
+                    shortable = pit_shortable
+                if type(pit_etb) is bool:
+                    easy_to_borrow = pit_etb
+            elif self._trading_client is not None and now_utc is not None:
+                now_dt = assert_not_sealed_holdout(now_utc, context="borrow_status.now_utc")
+                borrow_lag = abs(_decimal_elapsed_seconds(alert_dt, now_dt))
+                # Only stamp live get_asset() when alert_dt is genuinely live (never historical!)
+                if borrow_lag <= self._max_quote_age_sec:
+                    self._bucket.acquire()
+                    asset = self._trading_client.get_asset(sym)
+                    raw_shortable = _extract_attr_or_key(asset, "shortable")
+                    raw_etb = _extract_attr_or_key(asset, "easy_to_borrow")
+                    if type(raw_shortable) is bool:
+                        shortable = raw_shortable
+                    if type(raw_etb) is bool:
+                        easy_to_borrow = raw_etb
 
         return natr_pct, ssr_active, shortable, easy_to_borrow
 
@@ -1738,6 +1793,9 @@ class AlpacaSipCaptureAdapter:
         include_same_day_ssr: bool = True,
         include_borrow_status: bool = True,
         htb_borrow_bps: Decimal | None = None,
+        now_utc: datetime | None = None,
+        pit_borrow_provider: Callable[[str, datetime], tuple[bool | None, bool | None]]
+        | None = None,
     ) -> EntrySipQuote:
         """Capture alert-time SIP NBBO using ``Sort.DESC, limit=1`` within ``[t-60s, t]``."""
         sym = _clean_symbol(symbol)
@@ -1804,6 +1862,8 @@ class AlpacaSipCaptureAdapter:
             include_same_day_ssr=include_same_day_ssr,
             include_borrow_status=include_borrow_status,
             alert_observed_prices=obs_prices,
+            now_utc=now_utc,
+            pit_borrow_provider=pit_borrow_provider,
         )
 
         feed_str = str(getattr(selected_feed, "value", selected_feed)).strip().lower()
@@ -1989,6 +2049,7 @@ class AlpacaSipCaptureAdapter:
                             include_same_day_ssr=include_same_day_ssr,
                             include_borrow_status=include_borrow_status,
                             htb_borrow_bps=sym_htb,
+                            now_utc=now_dt,
                         )
                     else:
                         live_obs: list[Decimal] = []
@@ -2009,6 +2070,7 @@ class AlpacaSipCaptureAdapter:
                                 include_same_day_ssr=include_same_day_ssr,
                                 include_borrow_status=include_borrow_status,
                                 alert_observed_prices=live_obs,
+                                now_utc=now_dt,
                             )
                         )
                         out[sym] = validate_entry_nbbo_quote(
@@ -2049,6 +2111,7 @@ class AlpacaSipCaptureAdapter:
                 include_same_day_ssr=include_same_day_ssr,
                 include_borrow_status=include_borrow_status,
                 htb_borrow_bps=htb_map.get(sym),
+                now_utc=now_dt,
             )
         return out
 
@@ -2507,9 +2570,9 @@ class SipCaptureStore:
                 event_id, horizon, maturity_state, bars_evaluated, expected_bars,
                 fwd_return_bps, mfe_bps, mae_bps, eff_spread_bps, borrow_cost_bps,
                 net_return_bps, execution_state, unfilled_collar_exposure,
-                ffill_no_trade, graded_at
+                ffill_no_trade, classification, graded_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT (event_id, horizon) DO UPDATE SET
                 maturity_state = EXCLUDED.maturity_state,
                 bars_evaluated = EXCLUDED.bars_evaluated,
@@ -2523,6 +2586,7 @@ class SipCaptureStore:
                 execution_state = EXCLUDED.execution_state,
                 unfilled_collar_exposure = EXCLUDED.unfilled_collar_exposure,
                 ffill_no_trade = EXCLUDED.ffill_no_trade,
+                classification = EXCLUDED.classification,
                 graded_at = EXCLUDED.graded_at
             WHERE alert_sip_outcomes.maturity_state = 'PENDING_MATURITY'
             """,
@@ -2541,6 +2605,7 @@ class SipCaptureStore:
                 outcome.execution_state,
                 outcome.unfilled_collar_exposure,
                 outcome.ffill_no_trade,
+                outcome.classification,
                 outcome.graded_at,
             ],
         )
@@ -2707,12 +2772,27 @@ def validate_short_eligibility(
         )
     if shortable is None:
         raise ShortEligibilityError("SHORT_ELIGIBILITY_UNKNOWN: shortable flag is missing")
+    if type(shortable) is not bool:
+        raise ShortEligibilityError(
+            f"SHORT_ELIGIBILITY_INVALID_TYPE: shortable must be strict bool, "
+            f"got {type(shortable).__name__}"
+        )
     if shortable is False:
         raise ShortEligibilityError("SHORT_REJECTED_NON_SHORTABLE: asset is not shortable")
     if ssr_active is None:
         raise ShortEligibilityError("SHORT_ELIGIBILITY_UNKNOWN: ssr_active flag is missing")
+    if type(ssr_active) is not bool:
+        raise ShortEligibilityError(
+            f"SHORT_ELIGIBILITY_INVALID_TYPE: ssr_active must be strict bool, "
+            f"got {type(ssr_active).__name__}"
+        )
     if ssr_active is True:
         raise ShortEligibilityError("SHORT_REJECTED_SSR_ACTIVE: SEC Reg SHO Rule 201 SSR is active")
+    if easy_to_borrow is not None and type(easy_to_borrow) is not bool:
+        raise ShortEligibilityError(
+            f"SHORT_ELIGIBILITY_INVALID_TYPE: easy_to_borrow must be strict bool or None, "
+            f"got {type(easy_to_borrow).__name__}"
+        )
     if venue == "ALPACA" and easy_to_borrow is not True:
         raise ShortEligibilityError(
             "ALPACA_SHORT_REQUIRES_EASY_TO_BORROW: "
@@ -3013,6 +3093,25 @@ def simulate_collared_stop_execution(
     if not forward_bars:
         raise ValueError("forward_bars must be non-empty for collared stop simulation")
     ordered_bars = sorted(forward_bars, key=lambda b: b.bar_open_ts_utc)
+    start_ts_for_hold = (
+        assert_not_sealed_holdout(alert_ts_utc, context="sim.alert_ts_utc")
+        if alert_ts_utc is not None
+        else ordered_bars[0].bar_open_ts_utc
+    )
+    horizon_end_dt = (
+        assert_not_sealed_holdout(horizon_end_ts_utc, context="sim.horizon_end_ts_utc")
+        if horizon_end_ts_utc is not None
+        else None
+    )
+    if (
+        horizon_end_dt is not None
+        and alert_ts_utc is not None
+        and horizon_end_dt < start_ts_for_hold
+    ):
+        raise ValueError(
+            f"horizon_end_ts_utc ({horizon_end_dt.isoformat()}) precedes "
+            f"alert_ts_utc ({start_ts_for_hold.isoformat()})"
+        )
     seen_ts: set[datetime] = set()
     bar_sessions: list[SipSessionName] = []
     for b in ordered_bars:
@@ -3022,6 +3121,17 @@ def simulate_collared_stop_execution(
             raise ValueError(f"Unattested forward bar refused: {b.symbol} {b.bar_open_ts_utc}")
         if b.bar_open_ts_utc in seen_ts:
             raise ValueError(f"Duplicate forward bar timestamp: {b.bar_open_ts_utc.isoformat()}")
+        if alert_ts_utc is not None and b.bar_open_ts_utc < start_ts_for_hold:
+            raise ValueError(
+                f"Pre-alert forward bar refused: bar_open_ts_utc ({b.bar_open_ts_utc.isoformat()}) "
+                f"< alert_ts_utc ({start_ts_for_hold.isoformat()})"
+            )
+        if horizon_end_dt is not None and b.bar_close_ts_utc > horizon_end_dt:
+            raise ValueError(
+                f"Post-horizon forward bar refused: bar_close_ts_utc "
+                f"({b.bar_close_ts_utc.isoformat()}) > horizon_end_ts_utc "
+                f"({horizon_end_dt.isoformat()})"
+            )
         raw_bar_sess = _eng.classify_us_equity_session_et(_utc_to_epoch_ns(b.bar_open_ts_utc))
         if raw_bar_sess == "CLOSED":
             raise ValueError(
@@ -3096,18 +3206,8 @@ def simulate_collared_stop_execution(
     # engine.py:1032 computes fee_buf = (cost_bps * 2 + 2) / 10000, so passing
     # (entry_spread_bps / 2) + venue_fee_bps_per_side + (window_borrow / 2) ensures BE clears
     # real observed spread + fees + borrow (fixing P1-11).
-    start_ts_for_hold = (
-        assert_not_sealed_holdout(alert_ts_utc, context="sim.alert_ts_utc")
-        if alert_ts_utc is not None
-        else ordered_bars[0].bar_open_ts_utc
-    )
-    horizon_end_dt = (
-        assert_not_sealed_holdout(horizon_end_ts_utc, context="sim.horizon_end_ts_utc")
-        if horizon_end_ts_utc is not None
-        else None
-    )
     est_end_ts = (
-        max(ordered_bars[-1].bar_close_ts_utc, horizon_end_dt)
+        min(ordered_bars[-1].bar_close_ts_utc, horizon_end_dt)
         if horizon_end_dt is not None
         else ordered_bars[-1].bar_close_ts_utc
     )
@@ -3273,7 +3373,17 @@ def simulate_collared_stop_execution(
             "exit_quote_resolver) is required (zero hardcoded 5bp fallback)"
         )
 
-    holding_sec = max(_ZERO, _decimal_elapsed_seconds(start_ts_for_hold, exit_ts_utc))
+    if exit_ts_utc < start_ts_for_hold:
+        raise ValueError(
+            f"Simulated exit_ts_utc ({exit_ts_utc.isoformat()}) precedes "
+            f"alert_ts_utc ({start_ts_for_hold.isoformat()})"
+        )
+    if horizon_end_dt is not None and exit_ts_utc > horizon_end_dt:
+        raise ValueError(
+            f"Simulated exit_ts_utc ({exit_ts_utc.isoformat()}) exceeds "
+            f"horizon_end_ts_utc ({horizon_end_dt.isoformat()})"
+        )
+    holding_sec = _decimal_elapsed_seconds(start_ts_for_hold, exit_ts_utc)
     costs = compute_realized_execution_costs(
         side=side,
         entry_quote=entry_quote,
@@ -3650,7 +3760,7 @@ def evaluate_horizon_outcome(
             natr_pct=entry_quote.natr_pct,
             alert_ts_utc=alert_dt,
             horizon_exit_quote=horizon_exit_override,
-            horizon_end_ts_utc=ffill_exit_ts if ffill_used else None,
+            horizon_end_ts_utc=ffill_exit_ts if ffill_used else window_end_open,
             exit_quote_resolver=exit_quote_resolver,
             shortable=entry_quote.shortable,
             ssr_active=entry_quote.ssr_active,
@@ -3685,6 +3795,20 @@ def evaluate_horizon_outcome(
     final_px = horizon_exit_override.mid if horizon_exit_override is not None else deduped[-1].close
     fwd_ret = _signed_return_bps(entry_px, final_px, side)
 
+    if (
+        sim.execution_state
+        in ("FILLED_STOP_MARKET", "FILLED_STOP_LIMIT", "UNFILLED_COLLAR_EXPOSURE")
+        and sim.net_return_bps < _ZERO
+        and sim.mfe_bps < Decimal("50")
+    ) or (sim.net_return_bps < Decimal("-50") and sim.mfe_bps < Decimal("25")):
+        outcome_classification: OutcomeClassification = "POST_INCENTIVE_CHASE_TRAP"
+    elif (sim.net_return_bps > _ZERO and sim.mfe_bps >= Decimal("80")) or (
+        sim.net_return_bps > _ZERO and sim.max_r_lock_tier >= 1
+    ):
+        outcome_classification = "TRUE_EARLY_META_TREND"
+    else:
+        outcome_classification = "FALSE_ALARM_NOISE"
+
     return SipHorizonOutcomeRecord(
         event_id=event.event_id,
         horizon=horizon,
@@ -3700,6 +3824,7 @@ def evaluate_horizon_outcome(
         execution_state=sim.execution_state,
         unfilled_collar_exposure=sim.unfilled_collar_exposure,
         ffill_no_trade=ffill_used,
+        classification=outcome_classification,
         graded_at=now_dt,
     )
 
@@ -3833,6 +3958,7 @@ def compute_dataset_sha256(
                 "execution_state": o.execution_state,
                 "unfilled_collar_exposure": o.unfilled_collar_exposure,
                 "ffill_no_trade": o.ffill_no_trade,
+                "classification": o.classification,
             }
             for o in outcomes
         ),
@@ -4431,10 +4557,29 @@ def _filter_and_dedupe_horizon_rows(
             _parse_utc_value(raw_fired, field_name="row.fired_at_utc"),
             context="outcome_row.fired_at_utc",
         )
+        raw_graded = row.get("graded_at")
+        graded_dt: datetime | None = None
+        if raw_graded is not None:
+            graded_dt = assert_not_sealed_holdout(
+                _parse_utc_value(raw_graded, field_name="row.graded_at"),
+                context="outcome_row.graded_at",
+            )
+        _, _, maturity_ts, _ = _compute_horizon_window(fired_dt, horizon)
+        if row.get("maturity_state") == "MATURE_GRADED" and is_sealed_holdout_timestamp(
+            maturity_ts
+        ):
+            raise SealedHoldoutViolationError(
+                f"Outcome row horizon maturity ({maturity_ts.isoformat()}) enters sealed holdout"
+            )
         if ws is not None and fired_dt < ws:
             continue
-        if we is not None and fired_dt > we:
-            continue
+        if we is not None:
+            if fired_dt > we:
+                continue
+            if graded_dt is not None and graded_dt > we:
+                continue
+            if row.get("maturity_state") == "MATURE_GRADED" and maturity_ts > we:
+                continue
 
         raw_eid = row.get("event_id")
         if not isinstance(raw_eid, str) or not raw_eid.strip():
@@ -4647,19 +4792,27 @@ def evaluate_per_track_readiness(
         et_dates = {dt.astimezone(_NY_TZ).date() for dt, _ in tradable_mature}
         nyse_sessions_observed, cal_result = _count_xnys_sessions(et_dates)
 
-        chase_cnt = sum(
-            1 for _, r in tradable_mature if r.get("classification") == "POST_INCENTIVE_CHASE_TRAP"
+        classification_complete = mature_n > 0 and all(
+            isinstance(r.get("classification"), str)
+            and r.get("classification") in _VALID_MATURE_CLASSIFICATIONS
+            for _, r in tradable_mature
         )
-        noise_cnt = sum(
-            1 for _, r in tradable_mature if r.get("classification") == "FALSE_ALARM_NOISE"
-        )
-
-        if mature_n > 0:
+        if classification_complete:
+            chase_cnt = sum(
+                1
+                for _, r in tradable_mature
+                if r.get("classification") == "POST_INCENTIVE_CHASE_TRAP"
+            )
+            noise_cnt = sum(
+                1 for _, r in tradable_mature if r.get("classification") == "FALSE_ALARM_NOISE"
+            )
             chase_rate = _q6(Decimal(chase_cnt) / Decimal(mature_n))
             chase_lo, chase_hi = compute_wilson_ci(chase_cnt, mature_n)
             noise_rate = _q6(Decimal(noise_cnt) / Decimal(mature_n))
             noise_lo, noise_hi = compute_wilson_ci(noise_cnt, mature_n)
         else:
+            chase_cnt = 0
+            noise_cnt = 0
             chase_rate = chase_lo = chase_hi = None
             noise_rate = noise_lo = noise_hi = None
 
@@ -4674,12 +4827,13 @@ def evaluate_per_track_readiness(
 
         mean_net_return_bps: Decimal | None = None
         optuna_objective_bps: Decimal | None = None
-        if net_expectancy_complete and chase_rate is not None:
+        if net_expectancy_complete:
             mean_net_return_bps = _q4(sum(parsed_nets, _ZERO) / Decimal(mature_n))
-            obj_val = compute_monotonic_optuna_objective_bps(
-                float(mean_net_return_bps), float(chase_rate)
-            )
-            optuna_objective_bps = _q4(Decimal(str(obj_val)))
+            if classification_complete and chase_rate is not None:
+                obj_val = compute_monotonic_optuna_objective_bps(
+                    float(mean_net_return_bps), float(chase_rate)
+                )
+                optuna_objective_bps = _q4(Decimal(str(obj_val)))
 
         valid_pbo = _resolve_track_cpcv_pbo(cpcv_pbo_by_track, tid=tid, tname=tname)
 
@@ -4694,6 +4848,8 @@ def evaluate_per_track_readiness(
             failures.append("COVERAGE_BELOW_60_PCT")
         if causal_rej_n > 0:
             failures.append("CAUSAL_LOOKAHEAD_CONTAMINATION")
+        if mature_n > 0 and not classification_complete:
+            failures.append("MISSING_OR_INVALID_CLASSIFICATION")
         if mean_net_return_bps is None or optuna_objective_bps is None:
             failures.append("MISSING_NET_RETURN_EXPECTANCY")
         else:

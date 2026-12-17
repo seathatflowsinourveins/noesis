@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T15:28:31Z",
+        "measured_at": "2026-12-17T16:09:43Z",
         "base_pair_count": 10958,
         "base_pairs_sha256": "59c7bbd9eb583797718e9d53f2b6c590936e6d4b5d2eb6cf3b5ca2a8e99a9306",
         "unchanged_pair_count": 10958,
@@ -5627,6 +5627,26 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave30_post_alert_performance_monitor.py::test_usable_denominator_s"
                 "trictly_separate_from_missing_horizon"
             ),
+            (
+                "tests/test_wave5_sentinel_tv_jev_pit_hardening.py::test_p1_01_jev_advisor_enfo"
+                "rces_fit_cutoff_and_sealed_holdout_exclusion"
+            ),
+            (
+                "tests/test_wave5_sentinel_tv_jev_pit_hardening.py::test_p1_02_post_alert_perfo"
+                "rmance_monitor_excludes_sealed_holdout_from_optuna_ready"
+            ),
+            (
+                "tests/test_wave5_sentinel_tv_jev_pit_hardening.py::test_p1_03_and_04_grader_em"
+                "pty_records_and_hard_threshold_floors"
+            ),
+            (
+                "tests/test_wave5_sentinel_tv_jev_pit_hardening.py::test_p1_05_06_07_optimizer_"
+                "causal_receipt_no_future_chase_leak_and_full_horizon"
+            ),
+            (
+                "tests/test_wave5_sentinel_tv_jev_pit_hardening.py::test_p1_08_to_13_sip_captur"
+                "e_simulator_ssr_borrow_bools_cutoff_and_classification"
+            ),
         ],
         "removed_node_ids": [],
         "command": (
@@ -5635,15 +5655,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_sip_alert_outcome_capture.py tests/test_w45_paper_jev_shadow_advisor.py"
             " tests/test_wave27_lane_upstream_wiring.py "
             "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py "
-            "tests/test_wave30_post_alert_performance_monitor.py"
+            "tests/test_wave30_post_alert_performance_monitor.py "
+            "tests/test_wave5_sentinel_tv_jev_pit_hardening.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "f9c28e01ef2f44af66d1025495bc1b59f767cb13d0d622a6c35f68a72bf8ac44",
-        "delta_pairs_sha256": "7ef761e829f089037536e5df6e623f08fd24bf3149069b9210fcf02701056f27",
+        "junit_xml_sha256": "622e13691611305fa797addd254fe50f6dfbbb55d0c1e9a3d684734bec6b8a7a",
+        "delta_pairs_sha256": "fdacfea928587ae27adda3d7cf6bb996b3d003cf4d13b4590dfc7edde381a1db",
     },
-    "pair_count": 11138,
-    "pairs_sha256": "9cdad29f16e9c5e53e216199923d40949a85c062896abf395dd41aaef9d25f82",
-    "provenance_sha256": "af649ded5a067f951ac8e10db12fea6f5909246de722a76d04ae28ee88bd7df3",
+    "pair_count": 11143,
+    "pairs_sha256": "16662797ce7ea76fcf7057982cdab6f7395628bc390c14e3e490dee80ae348b6",
+    "provenance_sha256": "642ed5812cb4ce4d0ff1f76f8fbe44455edfa533760decb526d88701cfc37623",
 }
 
 
