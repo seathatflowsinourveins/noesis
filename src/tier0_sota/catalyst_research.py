@@ -42,7 +42,7 @@ DEFAULT_XERJ_URL: Final[str] = "http://127.0.0.1:19200"
 
 OMNIROUTE_DIRECT_TRANSPORT_MODE: Final[Literal["omniroute-direct"]] = "omniroute-direct"
 CATALYST_LEGACY_TRANSPORT_MODE: Final[Literal["legacy"]] = "legacy"
-CatalystTransportMode = Literal["legacy", "omniroute-direct"]
+CatalystTransportMode = Literal["omniroute-direct"]
 OMNIROUTE_PAID_KEY_MODELS_BY_FAMILY: Final[Mapping[str, str]] = MappingProxyType(
     {
         "gemini": "gemini/gemini-4-hydrogen",
@@ -53,12 +53,45 @@ OMNIROUTE_PAID_KEY_MODELS_BY_FAMILY: Final[Mapping[str, str]] = MappingProxyType
 OMNIROUTE_PAID_KEY_MODELS: Final[tuple[str, ...]] = tuple(
     OMNIROUTE_PAID_KEY_MODELS_BY_FAMILY.values()
 )
+OMNIROUTE_FRONTIER_PAID_KEY_MODELS_BY_FAMILY: Final[Mapping[str, tuple[str, ...]]] = (
+    MappingProxyType(
+        {
+            "gemini": (
+                "gemini/gemini-4-hydrogen",
+                "gemini/gemini-4-neon",
+                "gemini/gemini-4-carbon",
+            ),
+            "openai": ("openai/gpt-6.3-astra",),
+            "anthropic": (
+                "anthropic/claude-haiku-5-5",
+                "anthropic/claude-sonnet-5-5",
+                "anthropic/claude-opus-5-5",
+            ),
+        }
+    )
+)
+OMNIROUTE_FRONTIER_PAID_KEY_MODELS: Final[tuple[str, ...]] = tuple(
+    model_id
+    for family_models in OMNIROUTE_FRONTIER_PAID_KEY_MODELS_BY_FAMILY.values()
+    for model_id in family_models
+)
 _OMNIROUTE_PAID_KEY_FAMILY_BY_MODEL: Final[Mapping[str, str]] = MappingProxyType(
-    {model_id: family for family, model_id in OMNIROUTE_PAID_KEY_MODELS_BY_FAMILY.items()}
+    {
+        model_id: family
+        for family, family_models in OMNIROUTE_FRONTIER_PAID_KEY_MODELS_BY_FAMILY.items()
+        for model_id in family_models
+    }
 )
 OMNIROUTE_MIN_OUTPUT_TOKENS: Final[int] = 4096
 OMNIROUTE_MAX_OUTPUT_TOKENS: Final[int] = 65_536
 OMNIROUTE_DEFAULT_MAX_TOKENS: Final[int] = 4096
+GEMINI4_NEON_MIN_OUTPUT_TOKENS: Final[int] = 5120
+GEMINI4_NEON_THINKING_BUDGET_TOKENS: Final[int] = 3072
+GEMINI4_NEON_MIN_NON_THINKING_HEADROOM: Final[int] = 2048
+GEMINI4_CARBON_MIN_OUTPUT_TOKENS: Final[int] = 8192
+CLAUDE_OPUS_55_MIN_OUTPUT_TOKENS: Final[int] = 4096
+DEFAULT_CATALYST_DAILY_BUDGET_USD: Final[Decimal] = Decimal("2.50")
+_UNSET_MAX_TOKENS: Final[object] = object()
 BANKED_API_TRANSPORT_ENV: Final[str] = "BANKED_API_TRANSPORT"
 OMNIROUTE_EMERGENCY_FALLBACK_ENV: Final[str] = "OMNIROUTE_EMERGENCY_FALLBACK"
 OMNIROUTE_API_KEY_ENV: Final[str] = "OMNIROUTE_API_KEY"
@@ -72,7 +105,7 @@ _FORBIDDEN_OMNIROUTE_OAUTH_ENVS: Final[tuple[str, ...]] = (
     "OMNIROUTE_AUTH_MODE",
 )
 _ALLOWED_INJECTED_LM_KWARG_KEYS: Final[frozenset[str]] = frozenset(
-    {"api_base", "api_key", "max_tokens", "temperature"}
+    {"api_base", "api_key", "max_tokens", "temperature", "reasoning_effort", "thinking_budget"}
 )
 _PRINTABLE_ASCII_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[\x21-\x7e]+$", re.ASCII)
 _FABLE_MODEL_RE: Final[re.Pattern[str]] = re.compile(r"(?i)fable", re.ASCII)
@@ -438,7 +471,7 @@ class OmniRouteDirectPolicyError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class OmniRouteDirectConfig:
-    """Validated fail-closed 3-family paid-key `omniroute-direct` routing configuration."""
+    """Validated fail-closed canonical paid-key `omniroute-direct` routing configuration."""
 
     api_base: str
     models: tuple[str, ...]
@@ -450,6 +483,11 @@ class OmniRouteDirectConfig:
     credits_only_fail_closed: bool = True
     emergency_fallback_disabled: bool = True
     fable_blocked: bool = True
+    thinking_budget: int | None = None
+    daily_budget_usd: str = str(DEFAULT_CATALYST_DAILY_BUDGET_USD)
+    pool_balance_source: str = "unconfigured"
+    cache_write_ttl: str = "none"
+    canonical_delegated: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         """Return sanitized metadata (never emits raw API key material)."""
@@ -459,11 +497,46 @@ class OmniRouteDirectConfig:
             "models": self.models,
             "families": self.families,
             "max_tokens": self.max_tokens,
+            "thinking_budget": self.thinking_budget,
+            "daily_budget_usd": self.daily_budget_usd,
+            "pool_balance_source": self.pool_balance_source,
+            "cache_write_ttl": self.cache_write_ttl,
+            "canonical_delegated": self.canonical_delegated,
             "credits_only_fail_closed": self.credits_only_fail_closed,
             "emergency_fallback_disabled": self.emergency_fallback_disabled,
             "fable_blocked": self.fable_blocked,
             "api_key_source": self.api_key_source,
         }
+
+
+def _load_canonical_banked_api_guards() -> tuple[Any, Any, Any]:
+    """Lazily load canonical `evals.dspy_self_reflect`, `evals.decimal_meter`, and review policy."""
+    _ensure_repo_root_on_sys_path()
+    import evals.decimal_meter as decimal_meter
+    import evals.dspy_self_reflect as dspy_self_reflect
+    import evals.tiers_review_policy as tiers_review_policy
+
+    return dspy_self_reflect, decimal_meter, tiers_review_policy
+
+
+def resolve_omniroute_model_min_tokens(canonical_model: str) -> int:
+    """Return canonical per-model minimum output token floor (Neon 5120, Carbon 8192, Opus 4096)."""
+    _family, normalized = validate_omniroute_direct_model(canonical_model)
+    if normalized == "gemini/gemini-4-neon":
+        return GEMINI4_NEON_MIN_OUTPUT_TOKENS
+    if normalized == "gemini/gemini-4-carbon":
+        return GEMINI4_CARBON_MIN_OUTPUT_TOKENS
+    if normalized == "anthropic/claude-opus-5-5":
+        return CLAUDE_OPUS_55_MIN_OUTPUT_TOKENS
+    return OMNIROUTE_MIN_OUTPUT_TOKENS
+
+
+def resolve_omniroute_model_thinking_budget(canonical_model: str) -> int | None:
+    """Return canonical thinking budget tokens for reasoning models (Neon 3072)."""
+    _family, normalized = validate_omniroute_direct_model(canonical_model)
+    if normalized == "gemini/gemini-4-neon":
+        return GEMINI4_NEON_THINKING_BUDGET_TOKENS
+    return None
 
 
 def _snapshot_env(env: Mapping[str, str] | None) -> dict[str, str]:
@@ -491,54 +564,40 @@ def _validate_credits_only_fail_closed(credits_only_fail_closed: bool) -> bool:
     return True
 
 
-def _validate_omniroute_max_tokens(max_tokens: Any) -> int:
+def _validate_omniroute_max_tokens(
+    max_tokens: Any,
+    *,
+    min_floor: int = OMNIROUTE_MIN_OUTPUT_TOKENS,
+    thinking_budget: int | None = None,
+) -> int:
     if isinstance(max_tokens, bool) or not isinstance(max_tokens, int):
         raise OmniRouteDirectPolicyError(
             f"max_tokens must be an exact int in "
-            f"[{OMNIROUTE_MIN_OUTPUT_TOKENS}, {OMNIROUTE_MAX_OUTPUT_TOKENS}], "
+            f"[{min_floor}, {OMNIROUTE_MAX_OUTPUT_TOKENS}], "
             f"got {type(max_tokens).__name__}"
         )
-    if max_tokens < OMNIROUTE_MIN_OUTPUT_TOKENS:
+    if max_tokens < min_floor:
         raise OmniRouteDirectPolicyError(
-            f"Output token floor violated: max_tokens={max_tokens} < "
-            f"{OMNIROUTE_MIN_OUTPUT_TOKENS} (fail-closed)"
+            f"Output token floor violated: max_tokens={max_tokens} < {min_floor} (fail-closed)"
         )
     if max_tokens > OMNIROUTE_MAX_OUTPUT_TOKENS:
         raise OmniRouteDirectPolicyError(
             f"Output token ceiling violated: max_tokens={max_tokens} > "
             f"{OMNIROUTE_MAX_OUTPUT_TOKENS} (fail-closed)"
         )
+    if (
+        thinking_budget is not None
+        and (max_tokens - thinking_budget) < GEMINI4_NEON_MIN_NON_THINKING_HEADROOM
+    ):
+        raise OmniRouteDirectPolicyError(
+            f"Output token headroom violated: max_tokens ({max_tokens}) - "
+            f"thinking_budget ({thinking_budget}) < {GEMINI4_NEON_MIN_NON_THINKING_HEADROOM}"
+        )
     return max_tokens
 
 
-_PLACEHOLDER_API_KEYS: Final[frozenset[str]] = frozenset(
-    {"omniroute", "dummy", "placeholder", "changeme", "none", "null", "test"}
-)
-
-
-def _assert_global_oauth_and_fallback_blocked(
-    env: Mapping[str, str] | None = None,
-    *,
-    require_explicit_false_fallback: bool = False,
-) -> None:
-    """Reject consumer OAuth overrides and enabled OmniRoute emergency fallback across all modes."""
+def _assert_omniroute_oauth_overrides_disabled(env: Mapping[str, str] | None = None) -> None:
     source = os.environ if env is None else env
-    raw_fallback = source.get(OMNIROUTE_EMERGENCY_FALLBACK_ENV)
-    if require_explicit_false_fallback:
-        if not isinstance(raw_fallback, str) or raw_fallback.strip().lower() != "false":
-            raise OmniRouteDirectPolicyError(
-                f"omniroute-direct requires {OMNIROUTE_EMERGENCY_FALLBACK_ENV}=false "
-                f"(got {raw_fallback!r}; fail-closed)"
-            )
-    elif (
-        isinstance(raw_fallback, str)
-        and raw_fallback.strip()
-        and raw_fallback.strip().lower() != "false"
-    ):
-        raise OmniRouteDirectPolicyError(
-            f"Forbidden {OMNIROUTE_EMERGENCY_FALLBACK_ENV}={raw_fallback!r}; "
-            "must be 'false' (fail-closed across all transports)"
-        )
     for oauth_env in _FORBIDDEN_OMNIROUTE_OAUTH_ENVS:
         raw_oauth = source.get(oauth_env)
         if not isinstance(raw_oauth, str):
@@ -551,15 +610,42 @@ def _assert_global_oauth_and_fallback_blocked(
             )
 
 
+def _assert_global_oauth_and_fallback_blocked(
+    env: Mapping[str, str] | None = None,
+    *,
+    require_explicit_false_fallback: bool = False,
+) -> None:
+    """Reject consumer OAuth overrides and enabled OmniRoute emergency fallback across all paths."""
+    source = os.environ if env is None else env
+    raw_fallback = source.get(OMNIROUTE_EMERGENCY_FALLBACK_ENV)
+    if require_explicit_false_fallback:
+        if not isinstance(raw_fallback, str) or raw_fallback.strip().lower() != "false":
+            raise OmniRouteDirectPolicyError(
+                f"omniroute-direct requires {OMNIROUTE_EMERGENCY_FALLBACK_ENV}=false "
+                f"(required; got {raw_fallback!r}; fail-closed)"
+            )
+    elif (
+        isinstance(raw_fallback, str)
+        and raw_fallback.strip()
+        and raw_fallback.strip().lower() != "false"
+    ):
+        raise OmniRouteDirectPolicyError(
+            f"Forbidden {OMNIROUTE_EMERGENCY_FALLBACK_ENV}={raw_fallback!r}; "
+            f"requires {OMNIROUTE_EMERGENCY_FALLBACK_ENV}=false (fail-closed across all transports)"
+        )
+    _assert_omniroute_oauth_overrides_disabled(source)
+
+
 def _assert_omniroute_emergency_fallback_disabled(env: Mapping[str, str] | None = None) -> None:
     _assert_global_oauth_and_fallback_blocked(env, require_explicit_false_fallback=True)
 
 
 def _resolve_catalyst_transport_mode(
-    transport_mode: CatalystTransportMode | None = None,
+    transport_mode: str | None = None,
     *,
     env: Mapping[str, str] | None = None,
-) -> CatalystTransportMode:
+) -> Literal["omniroute-direct"]:
+    """Resolve fail-closed `omniroute-direct` transport (unguarded `legacy` mode retired)."""
     _assert_global_oauth_and_fallback_blocked(env, require_explicit_false_fallback=False)
     if transport_mode is not None:
         if not isinstance(transport_mode, str):
@@ -570,21 +656,24 @@ def _resolve_catalyst_transport_mode(
         if norm == OMNIROUTE_DIRECT_TRANSPORT_MODE:
             return OMNIROUTE_DIRECT_TRANSPORT_MODE
         if norm == CATALYST_LEGACY_TRANSPORT_MODE:
-            return CATALYST_LEGACY_TRANSPORT_MODE
+            raise OmniRouteDirectPolicyError(
+                "Unguarded 'legacy' transport_mode is retired (fail-closed); use 'omniroute-direct'"
+            )
         raise OmniRouteDirectPolicyError(
-            f"Unsupported transport_mode={transport_mode!r}; "
-            "expected 'omniroute-direct' or 'legacy'"
+            f"Unsupported transport_mode={transport_mode!r}; expected 'omniroute-direct'"
         )
     source = os.environ if env is None else env
     raw_env = source.get(BANKED_API_TRANSPORT_ENV, "")
     norm_env = raw_env.strip().lower() if isinstance(raw_env, str) else ""
-    if norm_env == OMNIROUTE_DIRECT_TRANSPORT_MODE:
+    if norm_env in {"", OMNIROUTE_DIRECT_TRANSPORT_MODE}:
         return OMNIROUTE_DIRECT_TRANSPORT_MODE
-    if norm_env in {"", CATALYST_LEGACY_TRANSPORT_MODE, "direct"}:
-        return CATALYST_LEGACY_TRANSPORT_MODE
+    if norm_env == CATALYST_LEGACY_TRANSPORT_MODE:
+        raise OmniRouteDirectPolicyError(
+            f"Unguarded {BANKED_API_TRANSPORT_ENV}='legacy' is retired (fail-closed); "
+            "use 'omniroute-direct'"
+        )
     raise OmniRouteDirectPolicyError(
-        f"Unsupported {BANKED_API_TRANSPORT_ENV}={raw_env!r}; "
-        "expected 'omniroute-direct', 'direct', or 'legacy'"
+        f"Unsupported {BANKED_API_TRANSPORT_ENV}={raw_env!r}; expected 'omniroute-direct'"
     )
 
 
@@ -690,8 +779,8 @@ def validate_omniroute_direct_model(model: str) -> tuple[str, str]:
     family = _OMNIROUTE_PAID_KEY_FAMILY_BY_MODEL.get(lowered)
     if family is None:
         raise OmniRouteDirectPolicyError(
-            f"Model {cleaned!r} is not in the 3-family paid-key omniroute-direct allowlist "
-            f"{OMNIROUTE_PAID_KEY_MODELS}"
+            f"Model {cleaned!r} is not in the canonical paid-key frontier omniroute-direct "
+            f"allowlist {OMNIROUTE_FRONTIER_PAID_KEY_MODELS}"
         )
     return family, lowered
 
@@ -700,6 +789,21 @@ def omniroute_direct_dspy_model_id(canonical_model: str) -> str:
     """Return DSPy 3.5.0 `lm15` OpenAI-compatible chat model string for OmniRoute `/v1`."""
     _family, normalized = validate_omniroute_direct_model(canonical_model)
     return f"openai/{normalized}"
+
+
+_FORBIDDEN_DUMMY_API_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "omniroute",
+        "omniroute-local-no-key",
+        "no-key",
+        "none",
+        "null",
+        "dummy",
+        "placeholder",
+        "changeme",
+        "test",
+    }
+)
 
 
 def _validate_printable_ascii_api_key(raw_key: Any, source_label: str) -> str:
@@ -714,9 +818,9 @@ def _validate_printable_ascii_api_key(raw_key: Any, source_label: str) -> str:
         raise OmniRouteDirectPolicyError(
             f"{source_label} must contain printable ASCII characters only (fail-closed)"
         )
-    if cleaned.lower() in _PLACEHOLDER_API_KEYS:
+    if cleaned.lower() in _FORBIDDEN_DUMMY_API_KEYS:
         raise OmniRouteDirectPolicyError(
-            f"{source_label} refuses placeholder/dummy API key {cleaned!r} (fail-closed)"
+            f"{source_label} rejects dummy/placeholder credential (fail-closed)"
         )
     return cleaned
 
@@ -740,9 +844,25 @@ def resolve_omniroute_api_key(
             return cleaned, "OMNIROUTE_MASTER_API_KEY"
 
     raise OmniRouteDirectPolicyError(
-        f"Missing paid OmniRoute credential: set least-privilege {OMNIROUTE_API_KEY_ENV} "
-        f"(or fallback {OMNIROUTE_MASTER_API_KEY_ENV}); refusing unauthenticated fallback"
+        f"Missing paid OmniRoute credential: least-privilege {OMNIROUTE_API_KEY_ENV} "
+        f"(or fallback {OMNIROUTE_MASTER_API_KEY_ENV}) is required; "
+        "refusing unauthenticated fallback"
     )
+
+
+def _resolve_legacy_omniroute_api_key(
+    *,
+    api_key: str | None = None,
+    env: Mapping[str, str] | None = None,
+) -> str:
+    """Fail-closed compatibility alias delegating strictly to `resolve_omniroute_api_key`.
+
+    Never falls back to dummy `'omniroute'` or `OPENAI_API_KEY` and enforces global OAuth
+    and emergency-fallback refusal guards.
+    """
+    _assert_global_oauth_and_fallback_blocked(env, require_explicit_false_fallback=False)
+    key, _source = resolve_omniroute_api_key(api_key=api_key, env=env)
+    return key
 
 
 def resolve_omniroute_direct_config(
@@ -751,15 +871,28 @@ def resolve_omniroute_direct_config(
     model: str | None = None,
     api_base: str = DEFAULT_OMNIROUTE_API_BASE,
     api_key: str | None = None,
-    max_tokens: int = OMNIROUTE_DEFAULT_MAX_TOKENS,
+    max_tokens: Any = _UNSET_MAX_TOKENS,
     credits_only_fail_closed: bool = True,
+    daily_budget_usd: Decimal = DEFAULT_CATALYST_DAILY_BUDGET_USD,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    cache_control: Any | None = None,
+    cache_write_ttl: str = "none",
+    enforce_pool_balance: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> OmniRouteDirectConfig:
-    """Resolve and fail-closed validate 3-family paid-key `omniroute-direct` configuration."""
+    """Resolve and fail-closed validate paid-key `omniroute-direct` via canonical guards."""
     env_snapshot = _snapshot_env(env)
     _validate_credits_only_fail_closed(credits_only_fail_closed)
+    # Fail closed on 0% Claude Fable before checking env so Fable raises its exact policy error.
+    if isinstance(model, str):
+        _assert_not_fable_model(model)
+    elif isinstance(models, Sequence) and not isinstance(models, (str, bytes)):
+        for raw_m in models:
+            if isinstance(raw_m, str):
+                _assert_not_fable_model(raw_m)
     _assert_omniroute_emergency_fallback_disabled(env_snapshot)
-    validated_max_tokens = _validate_omniroute_max_tokens(max_tokens)
     normalized_base = validate_omniroute_loopback_api_base(api_base)
 
     raw_models: tuple[str, ...]
@@ -784,7 +917,79 @@ def resolve_omniroute_direct_config(
         if family not in families:
             families.append(family)
 
+    min_floor = max(resolve_omniroute_model_min_tokens(m) for m in canonical_models)
+    thinking_budget = (
+        GEMINI4_NEON_THINKING_BUDGET_TOKENS if "gemini/gemini-4-neon" in canonical_models else None
+    )
+    resolved_raw_max_tokens = min_floor if max_tokens is _UNSET_MAX_TOKENS else max_tokens
+    validated_max_tokens = _validate_omniroute_max_tokens(
+        resolved_raw_max_tokens,
+        min_floor=min_floor,
+        thinking_budget=thinking_budget,
+    )
     resolved_key, key_source = resolve_omniroute_api_key(api_key=api_key, env=env_snapshot)
+
+    dspy_reflect, decimal_meter, _tiers_policy = _load_canonical_banked_api_guards()
+    try:
+        validated_daily_budget = decimal_meter._validate_required_daily_budget_usd(daily_budget_usd)
+        pool_balance = decimal_meter.resolve_banked_api_pool_balance(env=env_snapshot)
+        if enforce_pool_balance and pool_balance.remaining_above_floor_usd is None:
+            raise OmniRouteDirectPolicyError(
+                "enforce_pool_balance=True requires configured banked-API pool balance headroom "
+                "above the USD 25.00 floor (fail-closed)"
+            )
+        if (
+            pool_balance.remaining_above_floor_usd is not None
+            and validated_daily_budget > pool_balance.remaining_above_floor_usd
+        ):
+            raise decimal_meter.DailyBudgetExceededError(
+                f"daily_budget_usd={validated_daily_budget} exceeds banked-API pool headroom "
+                f"{pool_balance.remaining_above_floor_usd} above USD 25.00 floor (fail-closed)"
+            )
+        if cache_control is not None:
+            dspy_reflect._assert_dspy_cache_ttl_allowed(
+                cache_control,
+                receipt_ttl=cache_write_ttl,
+                context="catalyst_research.resolve_omniroute_direct_config",
+            )
+        for canonical in canonical_models:
+            provider_prefix, bare_model = canonical.split("/", 1)
+            if provider_prefix == "gemini":
+                decimal_meter.resolve_model_pricing("google", bare_model)
+            elif provider_prefix == "openai":
+                decimal_meter.resolve_model_pricing("openai", bare_model)
+            elif provider_prefix == "anthropic":
+                decimal_meter.resolve_model_pricing("anthropic", bare_model)
+            else:
+                raise OmniRouteDirectPolicyError(
+                    f"Unsupported model family {provider_prefix!r} for {canonical!r} (fail-closed)"
+                )
+            decimal_meter.resolve_banked_api_transport(
+                mode=OMNIROUTE_DIRECT_TRANSPORT_MODE,
+                model=canonical,
+                base_url=normalized_base,
+                env=env_snapshot,
+            )
+            dspy_reflect.resolve_dspy_transport_plan(
+                model=canonical,
+                api_base=normalized_base,
+                api_key=resolved_key,
+                daily_budget_usd=validated_daily_budget,
+                per_call_budget_usd=per_call_budget_usd,
+                prior_daily_spend_usd=prior_daily_spend_usd,
+                estimated_input_tokens=estimated_input_tokens,
+                transport=OMNIROUTE_DIRECT_TRANSPORT_MODE,
+                max_tokens=validated_max_tokens,
+                credits_only_fail_closed=True,
+                allow_paid_api_fable=False,
+                tier_s_review=(canonical == "gemini/gemini-4-carbon"),
+                env=env_snapshot,
+            )
+    except OmniRouteDirectPolicyError:
+        raise
+    except (ValueError, PermissionError) as exc:
+        raise OmniRouteDirectPolicyError(str(exc)) from exc
+
     return OmniRouteDirectConfig(
         api_base=normalized_base,
         models=tuple(canonical_models),
@@ -795,6 +1000,11 @@ def resolve_omniroute_direct_config(
         credits_only_fail_closed=True,
         emergency_fallback_disabled=True,
         fable_blocked=True,
+        thinking_budget=thinking_budget,
+        daily_budget_usd=str(validated_daily_budget),
+        pool_balance_source=str(pool_balance.balance_source),
+        cache_write_ttl=cache_write_ttl,
+        canonical_delegated=True,
     )
 
 
@@ -803,14 +1013,23 @@ def build_omniroute_direct_dspy_lm(
     model: str = OMNIROUTE_PAID_KEY_MODELS[0],
     api_base: str = DEFAULT_OMNIROUTE_API_BASE,
     api_key: str | None = None,
-    max_tokens: int = OMNIROUTE_DEFAULT_MAX_TOKENS,
+    max_tokens: Any = _UNSET_MAX_TOKENS,
     temperature: float = 0.1,
     num_retries: int = 0,
     credits_only_fail_closed: bool = True,
+    daily_budget_usd: Decimal = DEFAULT_CATALYST_DAILY_BUDGET_USD,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    cache_control: Any | None = None,
+    cache_write_ttl: str = "none",
+    enforce_pool_balance: bool = False,
+    budget_ledger: Any | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dspy.LM:
-    """Build native DSPy 3.5.0 `lm15` LM targeting loopback paid-key `omniroute-direct`."""
-    configure_catalyst_research_dspy_cache()
+    """Delegate native DSPy 3.5.0 `lm15` LM construction to canonical `evals.dspy_self_reflect`."""
+    dspy_reflect, _decimal_meter, _tiers_policy = _load_canonical_banked_api_guards()
+    dspy_reflect.configure_safe_dspy_cache()
     if isinstance(temperature, bool) or not isinstance(temperature, (int, float)):
         raise OmniRouteDirectPolicyError(
             f"temperature must be a finite number in [0.0, 2.0], got {type(temperature).__name__}"
@@ -820,9 +1039,10 @@ def build_omniroute_direct_dspy_lm(
         raise OmniRouteDirectPolicyError(
             f"temperature must be a finite number in [0.0, 2.0], got {temperature!r}"
         )
-    retries = _reject_bool_int(num_retries, "num_retries")
-    if retries < 0:
-        raise OmniRouteDirectPolicyError(f"num_retries must be >= 0, got {retries}")
+    if isinstance(num_retries, bool) or not isinstance(num_retries, int) or num_retries != 0:
+        raise OmniRouteDirectPolicyError(
+            f"num_retries must be 0 on omniroute-direct (got {num_retries!r}; fail-closed)"
+        )
 
     env_snapshot = _snapshot_env(env)
     cfg = resolve_omniroute_direct_config(
@@ -831,66 +1051,67 @@ def build_omniroute_direct_dspy_lm(
         api_key=api_key,
         max_tokens=max_tokens,
         credits_only_fail_closed=credits_only_fail_closed,
+        daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=per_call_budget_usd,
+        prior_daily_spend_usd=prior_daily_spend_usd,
+        estimated_input_tokens=estimated_input_tokens,
+        cache_control=cache_control,
+        cache_write_ttl=cache_write_ttl,
+        enforce_pool_balance=enforce_pool_balance,
         env=env_snapshot,
     )
     canonical_model = cfg.models[0]
-    return dspy.LM(
-        model=omniroute_direct_dspy_model_id(canonical_model),
-        model_type="chat",
-        engine="lm15",
-        api_base=cfg.api_base,
-        api_key=cfg.api_key,
-        max_tokens=cfg.max_tokens,
-        temperature=temp_val,
-        num_retries=retries,
-    )
-
-
-def _resolve_legacy_omniroute_api_key(
-    *,
-    api_key: str | None = None,
-    env: Mapping[str, str] | None = None,
-) -> str:
-    """Require an explicit non-placeholder paid API key (never fall back to 'omniroute')."""
-    _assert_global_oauth_and_fallback_blocked(env, require_explicit_false_fallback=False)
-    candidate: str | None = None
-    if api_key is not None:
-        candidate = _validate_printable_ascii_api_key(api_key, "api_key")
-    else:
-        source = os.environ if env is None else env
-        for env_name in (OMNIROUTE_API_KEY_ENV, OMNIROUTE_MASTER_API_KEY_ENV, "OPENAI_API_KEY"):
-            raw = source.get(env_name)
-            if isinstance(raw, str) and raw.strip():
-                candidate = _validate_printable_ascii_api_key(raw, env_name)
-                break
-    if candidate is None:
-        raise OmniRouteDirectPolicyError(
-            "Missing paid API credential (api_key, OMNIROUTE_API_KEY, OMNIROUTE_MASTER_API_KEY, "
-            "or OPENAI_API_KEY required; placeholder 'omniroute' fallback is prohibited)"
+    try:
+        lm = dspy_reflect.build_omniroute_dspy_lm(
+            model=canonical_model,
+            api_base=cfg.api_base,
+            api_key=cfg.api_key,
+            daily_budget_usd=Decimal(cfg.daily_budget_usd),
+            per_call_budget_usd=per_call_budget_usd,
+            prior_daily_spend_usd=prior_daily_spend_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            max_tokens=cfg.max_tokens,
+            credits_only_fail_closed=True,
+            allow_paid_api_fable=False,
+            tier_s_review=(canonical_model == "gemini/gemini-4-carbon"),
+            budget_ledger=budget_ledger,
+            env=env_snapshot,
         )
-    if candidate.lower() in _PLACEHOLDER_API_KEYS:
-        raise OmniRouteDirectPolicyError(
-            "Refusing placeholder API credential (fail-closed paid-key policy)"
-        )
-    return candidate
+    except OmniRouteDirectPolicyError:
+        raise
+    except (ValueError, PermissionError) as exc:
+        raise OmniRouteDirectPolicyError(str(exc)) from exc
+
+    if cfg.thinking_budget is not None and isinstance(getattr(lm, "kwargs", None), dict):
+        lm.kwargs["thinking_budget"] = cfg.thinking_budget
+    return lm
 
 
 def _validate_injected_reflection_lm(
     reflection_lm: dspy.LM,
     *,
-    transport_mode: CatalystTransportMode,
+    transport_mode: Literal["omniroute-direct"] = OMNIROUTE_DIRECT_TRANSPORT_MODE,
     env: Mapping[str, str] | None = None,
 ) -> None:
     lm_model = str(getattr(reflection_lm, "model", "") or "").strip()
     if lm_model:
         _assert_not_fable_model(lm_model)
-    if transport_mode != OMNIROUTE_DIRECT_TRANSPORT_MODE:
-        return
+    _resolve_catalyst_transport_mode(transport_mode, env=env)
     _assert_omniroute_emergency_fallback_disabled(env)
-    if type(reflection_lm) is not dspy.LM:
+    dspy_reflect, _decimal_meter, tiers_policy = _load_canonical_banked_api_guards()
+    lm_type = type(reflection_lm)
+    allowed_lm_types: tuple[type[Any], ...] = (dspy.LM, dspy_reflect._BudgetGuardedFableLM)
+    if lm_type not in allowed_lm_types:
         raise OmniRouteDirectPolicyError(
-            "reflection_lm under omniroute-direct must be an exact dspy.LM instance"
+            "reflection_lm under omniroute-direct must be an exact dspy.LM or canonical "
+            "_BudgetGuardedFableLM instance"
         )
+    if lm_type is dspy_reflect._BudgetGuardedFableLM:
+        guard = getattr(reflection_lm, "fable_budget_guard", None)
+        if not isinstance(guard, tiers_policy.PaidApiFableRuntimeBudgetGuard):
+            raise OmniRouteDirectPolicyError(
+                "Guarded reflection_lm must carry a valid PaidApiFableRuntimeBudgetGuard"
+            )
     if getattr(reflection_lm, "model_type", None) != "chat":
         raise OmniRouteDirectPolicyError(
             "reflection_lm under omniroute-direct must set model_type='chat'"
@@ -918,8 +1139,18 @@ def _validate_injected_reflection_lm(
     if not isinstance(lm_kwargs, Mapping):
         raise OmniRouteDirectPolicyError(
             "reflection_lm must expose validated kwargs with loopback api_base "
-            "and max_tokens >= 4096"
+            "and canonical model max_tokens floor"
         )
+    for cache_key in ("prompt_cache", "cache_control", "prompt_cache_retention"):
+        if cache_key in lm_kwargs and lm_kwargs[cache_key] is not None:
+            try:
+                dspy_reflect._assert_dspy_cache_ttl_allowed(
+                    lm_kwargs[cache_key],
+                    receipt_ttl="none",
+                    context=f"reflection_lm.kwargs[{cache_key!r}]",
+                )
+            except (ValueError, PermissionError) as exc:
+                raise OmniRouteDirectPolicyError(str(exc)) from exc
     extra_keys = set(lm_kwargs.keys()) - _ALLOWED_INJECTED_LM_KWARG_KEYS
     if extra_keys:
         raise OmniRouteDirectPolicyError(
@@ -935,12 +1166,36 @@ def _validate_injected_reflection_lm(
         raise OmniRouteDirectPolicyError(
             "reflection_lm api_base must already be canonically normalized (<redacted>)"
         )
-    _validate_omniroute_max_tokens(lm_kwargs.get("max_tokens"))
+    min_floor = resolve_omniroute_model_min_tokens(canonical)
+    thinking_budget = resolve_omniroute_model_thinking_budget(canonical)
+    raw_tb = lm_kwargs.get("thinking_budget")
+    raw_re = lm_kwargs.get("reasoning_effort")
+    if raw_tb is not None:
+        if isinstance(raw_tb, bool) or not isinstance(raw_tb, int) or raw_tb <= 0:
+            raise OmniRouteDirectPolicyError(
+                f"reflection_lm thinking_budget must be a positive int, got {raw_tb!r}"
+            )
+        thinking_budget = max(thinking_budget or 0, raw_tb)
+    if raw_re is not None:
+        if raw_tb is not None or thinking_budget is not None:
+            raise OmniRouteDirectPolicyError(
+                f"reflection_lm for {canonical!r} forbids simultaneous reasoning_effort "
+                f"({raw_re!r}) and thinking_budget ({thinking_budget!r}) (fail-closed)"
+            )
+        try:
+            dspy_reflect._validate_optional_dspy_reasoning_effort(raw_re)
+        except ValueError as exc:
+            raise OmniRouteDirectPolicyError(str(exc)) from exc
+    _validate_omniroute_max_tokens(
+        lm_kwargs.get("max_tokens"),
+        min_floor=min_floor,
+        thinking_budget=thinking_budget,
+    )
     _validate_printable_ascii_api_key(lm_kwargs.get("api_key"), "reflection_lm api_key")
     retries = getattr(reflection_lm, "num_retries", None)
-    if isinstance(retries, bool) or not isinstance(retries, int) or retries < 0:
+    if isinstance(retries, bool) or not isinstance(retries, int) or retries != 0:
         raise OmniRouteDirectPolicyError(
-            "reflection_lm under omniroute-direct requires non-negative integer num_retries"
+            f"reflection_lm under omniroute-direct requires num_retries == 0 (got {retries!r})"
         )
 
 
@@ -981,44 +1236,56 @@ def build_catalyst_gepa_optimizer(
     max_metric_calls: int = 12,
     candidate_selection_strategy: Literal["pareto", "current_best"] = "pareto",
     seed: int = 0,
-    transport_mode: CatalystTransportMode | None = None,
-    max_tokens: int = OMNIROUTE_DEFAULT_MAX_TOKENS,
+    transport_mode: str | None = None,
+    max_tokens: Any = _UNSET_MAX_TOKENS,
     credits_only_fail_closed: bool = True,
+    daily_budget_usd: Decimal = DEFAULT_CATALYST_DAILY_BUDGET_USD,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    cache_control: Any | None = None,
+    cache_write_ttl: str = "none",
+    enforce_pool_balance: bool = False,
+    budget_ledger: Any | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dspy.GEPA:
-    """Construct native `dspy.GEPA` optimizer routed through OmniRoute :20128."""
+    """Construct native `dspy.GEPA` optimizer strictly via canonical `omniroute-direct` guards."""
     configure_catalyst_research_dspy_cache()
     env_snapshot = _snapshot_env(env)
     _validate_credits_only_fail_closed(credits_only_fail_closed)
-    validated_max_tokens = _validate_omniroute_max_tokens(max_tokens)
+    if reflection_lm is not None:
+        injected_model = str(getattr(reflection_lm, "model", "") or "").strip()
+        if injected_model:
+            _assert_not_fable_model(injected_model)
+    elif isinstance(model, str):
+        _assert_not_fable_model(model)
     effective_mode = _resolve_catalyst_transport_mode(transport_mode, env=env_snapshot)
     metric_calls = _reject_bool_int(max_metric_calls, "max_metric_calls")
     seed_val = _reject_bool_int(seed, "seed")
 
     if reflection_lm is not None:
+        if max_tokens is not _UNSET_MAX_TOKENS:
+            _validate_omniroute_max_tokens(max_tokens)
         _validate_injected_reflection_lm(
             reflection_lm, transport_mode=effective_mode, env=env_snapshot
         )
         lm = reflection_lm
-    elif effective_mode == OMNIROUTE_DIRECT_TRANSPORT_MODE:
+    else:
         lm = build_omniroute_direct_dspy_lm(
             model=model,
             api_base=api_base,
             api_key=api_key,
-            max_tokens=validated_max_tokens,
+            max_tokens=max_tokens,
             credits_only_fail_closed=credits_only_fail_closed,
+            daily_budget_usd=daily_budget_usd,
+            per_call_budget_usd=per_call_budget_usd,
+            prior_daily_spend_usd=prior_daily_spend_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            cache_control=cache_control,
+            cache_write_ttl=cache_write_ttl,
+            enforce_pool_balance=enforce_pool_balance,
+            budget_ledger=budget_ledger,
             env=env_snapshot,
-        )
-    else:
-        cleaned_model = _require_non_empty_str(model, "model")
-        _assert_not_fable_model(cleaned_model)
-        resolved_key = _resolve_legacy_omniroute_api_key(api_key=api_key, env=env_snapshot)
-        lm = dspy.LM(
-            model=cleaned_model,
-            api_base=api_base,
-            api_key=resolved_key,
-            max_tokens=validated_max_tokens,
-            temperature=0.1,
         )
     strategy: Literal["pareto", "current_best"] = (
         "current_best" if candidate_selection_strategy == "current_best" else "pareto"
@@ -1046,51 +1313,128 @@ def run_catalyst_dspy_reflection(
     use_gepa: bool = False,
     max_metric_calls: int = 8,
     http_transport: Any | None = None,
-    transport_mode: CatalystTransportMode | None = None,
-    max_tokens: int = OMNIROUTE_DEFAULT_MAX_TOKENS,
+    transport_mode: str | None = None,
+    max_tokens: Any = _UNSET_MAX_TOKENS,
     credits_only_fail_closed: bool = True,
+    daily_budget_usd: Decimal = DEFAULT_CATALYST_DAILY_BUDGET_USD,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    cache_control: Any | None = None,
+    cache_write_ttl: str = "none",
+    enforce_pool_balance: bool = False,
+    budget_ledger: Any | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """Run multi-model DSPy/GEPA catalyst reflection via OmniRoute; fail closed offline."""
+    """Run canonical guarded multi-model DSPy/GEPA catalyst reflection; fail closed offline."""
     cleaned_query = _require_non_empty_str(query, "query")
     cache_cfg = configure_catalyst_research_dspy_cache()
     env_snapshot = _snapshot_env(env)
     _validate_credits_only_fail_closed(credits_only_fail_closed)
-    validated_max_tokens = _validate_omniroute_max_tokens(max_tokens)
+
+    models_seq: tuple[str, ...] | None = None
+    if models is not None:
+        if isinstance(models, (str, bytes)) or not isinstance(models, Iterable):
+            raise OmniRouteDirectPolicyError("models must be an iterable of model identifiers")
+        models_seq = tuple(models)
+        for raw_m in models_seq:
+            if isinstance(raw_m, str):
+                _assert_not_fable_model(raw_m)
+    if isinstance(model, str):
+        _assert_not_fable_model(model)
+
     effective_mode = _resolve_catalyst_transport_mode(transport_mode, env=env_snapshot)
 
+    explicit_direct_selected = (
+        transport_mode is not None
+        or env_snapshot.get(BANKED_API_TRANSPORT_ENV, "").strip().lower()
+        == OMNIROUTE_DIRECT_TRANSPORT_MODE
+        or not offline
+    )
+    if model is None and models_seq is None and not explicit_direct_selected:
+        models_seq = DEFAULT_OMNIROUTE_MODELS
+
+    has_live_cred = api_key is not None or any(
+        isinstance(env_snapshot.get(k), str) and bool(env_snapshot.get(k, "").strip())
+        for k in (OMNIROUTE_API_KEY_ENV, OMNIROUTE_MASTER_API_KEY_ENV)
+    )
+    raw_fallback = env_snapshot.get(OMNIROUTE_EMERGENCY_FALLBACK_ENV)
+    if offline and raw_fallback is not None and raw_fallback.strip().lower() != "false":
+        raise OmniRouteDirectPolicyError(
+            f"omniroute-direct requires {OMNIROUTE_EMERGENCY_FALLBACK_ENV}=false "
+            f"(got {raw_fallback!r}; fail-closed)"
+        )
+
     direct_cfg: OmniRouteDirectConfig | None = None
-    if effective_mode == OMNIROUTE_DIRECT_TRANSPORT_MODE:
-        models_seq: tuple[str, ...] | None = None
-        if models is not None:
-            if isinstance(models, (str, bytes)) or not isinstance(models, Iterable):
-                raise OmniRouteDirectPolicyError("models must be an iterable of model identifiers")
-            models_seq = tuple(models)
+    if not offline or (has_live_cred and raw_fallback is not None):
         direct_cfg = resolve_omniroute_direct_config(
             models=models_seq,
             model=model,
             api_base=api_base,
             api_key=api_key,
-            max_tokens=validated_max_tokens,
+            max_tokens=max_tokens,
             credits_only_fail_closed=credits_only_fail_closed,
+            daily_budget_usd=daily_budget_usd,
+            per_call_budget_usd=per_call_budget_usd,
+            prior_daily_spend_usd=prior_daily_spend_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            cache_control=cache_control,
+            cache_write_ttl=cache_write_ttl,
+            enforce_pool_balance=enforce_pool_balance,
             env=env_snapshot,
         )
         resolved_models = direct_cfg.models
+        resolved_families = direct_cfg.families
         effective_api_base = direct_cfg.api_base
+        validated_max_tokens = direct_cfg.max_tokens
+        thinking_budget = direct_cfg.thinking_budget
+        api_key_source_label: str = direct_cfg.api_key_source
+        emergency_disabled_flag = direct_cfg.emergency_fallback_disabled
     else:
-        if model is not None:
-            resolved_models = (_require_non_empty_str(model, "model"),)
-        elif models is not None:
-            if isinstance(models, (str, bytes)) or not isinstance(models, Iterable):
-                raise ValueError("models must be an iterable of non-empty strings")
-            resolved_models = tuple(_require_non_empty_str(m, "models[]") for m in models)
-        else:
-            resolved_models = DEFAULT_OMNIROUTE_MODELS
-        if not resolved_models:
-            raise ValueError("models must contain at least one model identifier")
-        for m_name in resolved_models:
-            _assert_not_fable_model(m_name)
-        effective_api_base = api_base
+        # Offline dry-mode still enforces every non-credential policy guard (zero dummy keys).
+        effective_api_base = validate_omniroute_loopback_api_base(api_base)
+        raw_models_tuple: tuple[str, ...] = (
+            (model,)
+            if model is not None
+            else (models_seq if models_seq is not None else OMNIROUTE_PAID_KEY_MODELS)
+        )
+        if not raw_models_tuple:
+            raise OmniRouteDirectPolicyError("models must contain at least one model identifier")
+        c_models: list[str] = []
+        c_families: list[str] = []
+        for raw_m in raw_models_tuple:
+            fam, canon = validate_omniroute_direct_model(raw_m)
+            if canon not in c_models:
+                c_models.append(canon)
+            if fam not in c_families:
+                c_families.append(fam)
+        resolved_models = tuple(c_models)
+        resolved_families = tuple(c_families)
+        min_floor = max(resolve_omniroute_model_min_tokens(m) for m in resolved_models)
+        thinking_budget = (
+            GEMINI4_NEON_THINKING_BUDGET_TOKENS
+            if "gemini/gemini-4-neon" in resolved_models
+            else None
+        )
+        raw_mt = min_floor if max_tokens is _UNSET_MAX_TOKENS else max_tokens
+        validated_max_tokens = _validate_omniroute_max_tokens(
+            raw_mt, min_floor=min_floor, thinking_budget=thinking_budget
+        )
+        dspy_reflect, decimal_meter, _tiers_policy = _load_canonical_banked_api_guards()
+        try:
+            decimal_meter._validate_required_daily_budget_usd(daily_budget_usd)
+            if cache_control is not None:
+                dspy_reflect._assert_dspy_cache_ttl_allowed(
+                    cache_control,
+                    receipt_ttl=cache_write_ttl,
+                    context="catalyst_research.run_catalyst_dspy_reflection",
+                )
+        except (ValueError, PermissionError) as exc:
+            raise OmniRouteDirectPolicyError(str(exc)) from exc
+        api_key_source_label = "offline_skipped"
+        emergency_disabled_flag = (
+            raw_fallback is not None and raw_fallback.strip().lower() == "false"
+        )
 
     base: dict[str, Any] = {
         "enable_disk_cache": cache_cfg["enable_disk_cache"],
@@ -1102,6 +1446,13 @@ def run_catalyst_dspy_reflection(
         "transport_mode": effective_mode,
         "credits_only_fail_closed": True,
         "max_tokens": validated_max_tokens,
+        "thinking_budget": thinking_budget,
+        "canonical_delegated": True,
+        "emergency_fallback_disabled": emergency_disabled_flag,
+        "fable_blocked": True,
+        "families_requested": resolved_families,
+        "families_used": (),
+        "api_key_source": api_key_source_label,
         "use_gepa": bool(use_gepa),
         "metric_score": None,
         "synthesized_brief": None,
@@ -1109,12 +1460,6 @@ def run_catalyst_dspy_reflection(
         "recommended_action": None,
         "safety_aligned": None,
     }
-    if direct_cfg is not None:
-        base["emergency_fallback_disabled"] = direct_cfg.emergency_fallback_disabled
-        base["fable_blocked"] = direct_cfg.fable_blocked
-        base["families_requested"] = direct_cfg.families
-        base["families_used"] = ()
-        base["api_key_source"] = direct_cfg.api_key_source
 
     if offline:
         return base | {
@@ -1123,11 +1468,10 @@ def run_catalyst_dspy_reflection(
             "feedback": "Catalyst DSPy reflection skipped in offline mode.",
         }
 
-    resolved_key = (
-        direct_cfg.api_key
-        if direct_cfg is not None
-        else _resolve_legacy_omniroute_api_key(api_key=api_key, env=env_snapshot)
-    )
+    if direct_cfg is None:
+        raise OmniRouteDirectPolicyError(
+            "Live catalyst reflection requires a validated OmniRouteDirectConfig (fail-closed)"
+        )
 
     _ensure_repo_root_on_sys_path()
     from evals.catalyst_research_eval import endpoint_reachable
@@ -1140,6 +1484,7 @@ def run_catalyst_dspy_reflection(
                 f"OmniRoute unreachable at {effective_api_base}; no synthetic score substituted."
             ),
         }
+
     gold = dspy.Example(
         catalyst_context=catalyst_context or cleaned_query,
         rag_evidence=rag_evidence or "tier0-catalyst-intelligence 768d PIT evidence",
@@ -1155,23 +1500,22 @@ def run_catalyst_dspy_reflection(
 
     for model_name in resolved_models:
         try:
-            if direct_cfg is not None:
-                lm = build_omniroute_direct_dspy_lm(
-                    model=model_name,
-                    api_base=direct_cfg.api_base,
-                    api_key=direct_cfg.api_key,
-                    max_tokens=direct_cfg.max_tokens,
-                    credits_only_fail_closed=direct_cfg.credits_only_fail_closed,
-                    env=env_snapshot,
-                )
-            else:
-                lm = dspy.LM(
-                    model=model_name,
-                    api_base=effective_api_base,
-                    api_key=resolved_key,
-                    max_tokens=validated_max_tokens,
-                    temperature=0.1,
-                )
+            lm = build_omniroute_direct_dspy_lm(
+                model=model_name,
+                api_base=direct_cfg.api_base,
+                api_key=direct_cfg.api_key,
+                max_tokens=direct_cfg.max_tokens,
+                credits_only_fail_closed=direct_cfg.credits_only_fail_closed,
+                daily_budget_usd=daily_budget_usd,
+                per_call_budget_usd=per_call_budget_usd,
+                prior_daily_spend_usd=prior_daily_spend_usd,
+                estimated_input_tokens=estimated_input_tokens,
+                cache_control=cache_control,
+                cache_write_ttl=cache_write_ttl,
+                enforce_pool_balance=enforce_pool_balance,
+                budget_ledger=budget_ledger,
+                env=env_snapshot,
+            )
             program = CatalystResearchProgram()
             with dspy.context(lm=lm):
                 if use_gepa:
@@ -1180,8 +1524,16 @@ def run_catalyst_dspy_reflection(
                         reflection_lm=lm,
                         max_metric_calls=max_metric_calls,
                         transport_mode=effective_mode,
-                        max_tokens=validated_max_tokens,
+                        max_tokens=direct_cfg.max_tokens,
                         credits_only_fail_closed=credits_only_fail_closed,
+                        daily_budget_usd=daily_budget_usd,
+                        per_call_budget_usd=per_call_budget_usd,
+                        prior_daily_spend_usd=prior_daily_spend_usd,
+                        estimated_input_tokens=estimated_input_tokens,
+                        cache_control=cache_control,
+                        cache_write_ttl=cache_write_ttl,
+                        enforce_pool_balance=enforce_pool_balance,
+                        budget_ledger=budget_ledger,
                         env=env_snapshot,
                     )
                     program = gepa_opt.compile(student=program, trainset=[gold], valset=[gold])
@@ -1190,8 +1542,7 @@ def run_catalyst_dspy_reflection(
                     rag_evidence=gold.rag_evidence,
                     research_query=gold.research_query,
                 )
-            if direct_cfg is not None:
-                _assert_response_history_models_policy_safe(lm)
+            _assert_response_history_models_policy_safe(lm)
             scored = catalyst_research_gepa_metric(gold, pred)
             score_val = float(scored.score)
             feedback_str = str(getattr(scored, "feedback", "") or "")
@@ -2167,8 +2518,8 @@ class CatalystResearchOperator:
         http_transport: Any | None = None,
         api_base: str = DEFAULT_OMNIROUTE_API_BASE,
         api_key: str | None = None,
-        transport_mode: CatalystTransportMode | None = None,
-        max_tokens: int = OMNIROUTE_DEFAULT_MAX_TOKENS,
+        transport_mode: str | None = None,
+        max_tokens: Any = _UNSET_MAX_TOKENS,
         credits_only_fail_closed: bool = True,
         env: Mapping[str, str] | None = None,
     ) -> dict[str, Any]:
@@ -2222,8 +2573,8 @@ class CatalystResearchOperator:
         http_transport: Any | None = None,
         api_base: str = DEFAULT_OMNIROUTE_API_BASE,
         api_key: str | None = None,
-        transport_mode: CatalystTransportMode | None = None,
-        max_tokens: int = OMNIROUTE_DEFAULT_MAX_TOKENS,
+        transport_mode: str | None = None,
+        max_tokens: Any = _UNSET_MAX_TOKENS,
         credits_only_fail_closed: bool = True,
         env: Mapping[str, str] | None = None,
     ) -> CatalystResearchSynthesisV1:
@@ -2290,6 +2641,24 @@ class CatalystResearchOperator:
         rag_text = "; ".join(str(doc.get("title", "")) for doc in recalled) or "no_prior_rag_hits"
 
         effective_mode = _resolve_catalyst_transport_mode(transport_mode, env=env)
+        reflection_result = self._tool_run_reflection(
+            state,
+            query=cleaned_query,
+            offline=offline,
+            models=models,
+            catalyst_context=cat_context or cleaned_query,
+            rag_evidence=rag_text,
+            http_transport=http_transport,
+            api_base=api_base,
+            api_key=api_key,
+            transport_mode=effective_mode,
+            max_tokens=max_tokens,
+            credits_only_fail_closed=credits_only_fail_closed,
+            env=env,
+        )
+        recorded_max_tokens = (
+            reflection_result.get("max_tokens") if max_tokens is _UNSET_MAX_TOKENS else max_tokens
+        )
         reflection = self._record_step(
             state,
             "run_reflection",
@@ -2297,23 +2666,9 @@ class CatalystResearchOperator:
                 "query": cleaned_query,
                 "offline": offline,
                 "transport_mode": effective_mode,
-                "max_tokens": max_tokens,
+                "max_tokens": recorded_max_tokens,
             },
-            self._tool_run_reflection(
-                state,
-                query=cleaned_query,
-                offline=offline,
-                models=models,
-                catalyst_context=cat_context or cleaned_query,
-                rag_evidence=rag_text,
-                http_transport=http_transport,
-                api_base=api_base,
-                api_key=api_key,
-                transport_mode=effective_mode,
-                max_tokens=max_tokens,
-                credits_only_fail_closed=credits_only_fail_closed,
-                env=env,
-            ),
+            reflection_result,
             checkpoint_path,
         )
 
@@ -2498,12 +2853,14 @@ __all__ = [
     "BANKED_API_TRANSPORT_ENV",
     "CATALYST_LEGACY_TRANSPORT_MODE",
     "CATALYST_RESEARCH_SYNTHESIS_SCHEMA_VERSION",
+    "CLAUDE_OPUS_55_MIN_OUTPUT_TOKENS",
     "CatalystAgentState",
     "CatalystResearchOperator",
     "CatalystResearchProgram",
     "CatalystResearchSynthesisV1",
     "CatalystSynthesisSignature",
     "CatalystTransportMode",
+    "DEFAULT_CATALYST_DAILY_BUDGET_USD",
     "DEFAULT_CATALYST_RAG_INDEX",
     "DEFAULT_OMNIROUTE_API_BASE",
     "DEFAULT_OMNIROUTE_MODELS",
@@ -2511,10 +2868,16 @@ __all__ = [
     "DEFAULT_XERJ_EMBEDDING_MODEL",
     "DEFAULT_XERJ_URL",
     "FORBIDDEN_OMNIROUTE_LIVE_PORTS",
+    "GEMINI4_CARBON_MIN_OUTPUT_TOKENS",
+    "GEMINI4_NEON_MIN_NON_THINKING_HEADROOM",
+    "GEMINI4_NEON_MIN_OUTPUT_TOKENS",
+    "GEMINI4_NEON_THINKING_BUDGET_TOKENS",
     "OMNIROUTE_API_KEY_ENV",
     "OMNIROUTE_DEFAULT_MAX_TOKENS",
     "OMNIROUTE_DIRECT_TRANSPORT_MODE",
     "OMNIROUTE_EMERGENCY_FALLBACK_ENV",
+    "OMNIROUTE_FRONTIER_PAID_KEY_MODELS",
+    "OMNIROUTE_FRONTIER_PAID_KEY_MODELS_BY_FAMILY",
     "OMNIROUTE_MASTER_API_KEY_ENV",
     "OMNIROUTE_MAX_OUTPUT_TOKENS",
     "OMNIROUTE_MIN_OUTPUT_TOKENS",
@@ -2537,6 +2900,8 @@ __all__ = [
     "resolve_ecosystem_peers",
     "resolve_omniroute_api_key",
     "resolve_omniroute_direct_config",
+    "resolve_omniroute_model_min_tokens",
+    "resolve_omniroute_model_thinking_budget",
     "run_catalyst_dspy_reflection",
     "upsert_catalyst_memory_doc",
     "validate_omniroute_direct_model",

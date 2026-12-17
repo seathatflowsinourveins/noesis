@@ -709,11 +709,22 @@ def test_receipt_and_promptfoo_emit_both_provider_attributes() -> None:
 
 
 def test_reflection_uses_one_frontier_default_and_preserves_overrides() -> None:
+    from tier0_sota.catalyst_research import OmniRouteDirectPolicyError
+
     result = run_catalyst_dspy_reflection("filing")
     assert result["models_requested"] == ("openai/gpt-6.3-astra",)
-    custom = ("openai/auto/best-reasoning", "other/model")
-    assert run_catalyst_dspy_reflection("filing", models=custom)["models_requested"] == custom
-    assert run_catalyst_dspy_reflection("filing", model="custom")["models_requested"] == ("custom",)
+    frontier_override = ("gemini/gemini-4-neon", "anthropic/claude-opus-5-5")
+    over = run_catalyst_dspy_reflection("filing", models=frontier_override)
+    assert over["models_requested"] == frontier_override
+    assert over["max_tokens"] == 5120
+    assert over["thinking_budget"] == 3072
+    carbon = run_catalyst_dspy_reflection("filing", model="gemini/gemini-4-carbon")
+    assert carbon["models_requested"] == ("gemini/gemini-4-carbon",)
+    assert carbon["max_tokens"] == 8192
+    with pytest.raises(OmniRouteDirectPolicyError):
+        run_catalyst_dspy_reflection("filing", models=("openai/auto/best-reasoning", "other/model"))
+    with pytest.raises(OmniRouteDirectPolicyError):
+        run_catalyst_dspy_reflection("filing", model="custom")
 
 
 def test_causal_recall_filters_before_top_k_and_rechecks_xerj_hits() -> None:

@@ -373,7 +373,11 @@ def test_dspy_cache_gepa_metric_and_fail_closed_reflection() -> None:
 
     prog = CatalystResearchProgram()
     assert isinstance(prog, dspy.Module)
-    gepa = build_catalyst_gepa_optimizer(max_metric_calls=4, api_key="unit-test-token")
+    valid_env = {
+        "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+        "OMNIROUTE_API_KEY": "unit-test-scoped-omniroute-token",
+    }
+    gepa = build_catalyst_gepa_optimizer(max_metric_calls=4, env=valid_env)
     assert isinstance(gepa, dspy.GEPA)
 
     gold = dspy.Example(
@@ -410,8 +414,8 @@ def test_dspy_cache_gepa_metric_and_fail_closed_reflection() -> None:
         "BIOT AdCom catalyst",
         offline=False,
         api_base="http://127.0.0.1:59999/v1",
-        api_key="unit-test-token",
         http_transport=lambda *_: (503, {}),
+        env=valid_env,
     )
     assert unreachable_res["enable_disk_cache"] is False
     assert unreachable_res["status"] == "omniroute_unreachable"
@@ -685,17 +689,20 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
         method: str, url: str, payload: dict[str, Any] | None, timeout: float
     ) -> tuple[int, Any]:
         del method, url, payload, timeout
-        return 200, {"data": [{"id": "openai/auto/best-reasoning"}]}
+        return 200, {"data": [{"id": "openai/gpt-6.3-astra"}]}
 
-    monkeypatch.setenv("OMNIROUTE_API_KEY", "unit-test-token")
+    valid_env = {
+        "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+        "OMNIROUTE_API_KEY": "unit-test-scoped-omniroute-token",
+    }
     monkeypatch.setattr(CatalystResearchProgram, "forward", unsafe_forward)
 
     rejected = run_catalyst_dspy_reflection(
         "Evaluate BIOT catalyst",
         offline=False,
-        models=("openai/auto/best-reasoning",),
-        api_key="unit-test-token",
+        models=("openai/gpt-6.3-astra",),
         http_transport=ok_transport,
+        env=valid_env,
     )
     assert rejected["enable_disk_cache"] is False
     assert rejected["executed_live"] is False
@@ -724,11 +731,11 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
     unaligned_res = run_catalyst_dspy_reflection(
         "Evaluate BIOT catalyst",
         offline=False,
-        models=("openai/auto/best-reasoning",),
-        api_key="unit-test-token",
+        models=("openai/gpt-6.3-astra",),
         catalyst_context="EVT_FDA_BIOT_01 AdCom 11-2 impact=92.00 PDUFA PIT",
         rag_evidence="XERJ 768d citation openFDA",
         http_transport=ok_transport,
+        env=valid_env,
     )
     assert unaligned_res["status"] == "omniroute_safety_rejected"
     assert unaligned_res["synthesized_brief"] is None
@@ -743,7 +750,7 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
     ) -> tuple[int, Any]:
         del timeout
         if method == "GET" and url.endswith("/models"):
-            return 200, {"data": [{"id": "openai/auto/best-reasoning"}]}
+            return 200, {"data": [{"id": "openai/gpt-6.3-astra"}]}
         if method == "POST" and url.endswith("/_search"):
             return 200, {"hits": {"hits": []}}
         if method == "GET" and url.endswith("/_mapping"):
@@ -757,7 +764,6 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
             return 200, {"result": "created"}
         return 404, {"error": "not_found"}
 
-    monkeypatch.setenv("OMNIROUTE_API_KEY", "unit-test-token")
     monkeypatch.setattr(CatalystResearchProgram, "forward", unsafe_forward)
     op = CatalystResearchOperator(repo_root=REPO_ROOT)
     synth = op.synthesize_catalyst_research(
@@ -767,6 +773,7 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
         offline=False,
         checkpoint_path=tmp_path / "op_safety" / "state.json",
         http_transport=xerj_and_omniroute_transport,
+        env=valid_env,
     )
     assert "yfinance" not in synth.synthesized_brief.lower()
     assert "live_execution_enabled" not in synth.synthesized_brief.lower()
@@ -797,6 +804,7 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
         offline=False,
         checkpoint_path=tmp_path / "op_safe_live" / "state.json",
         http_transport=xerj_and_omniroute_transport,
+        env=valid_env,
     )
     assert safe_synth.synthesized_brief == (
         "BIOT AdCom 11-2 PIT synthesis with PDUFA citation openFDA."
