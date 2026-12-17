@@ -218,6 +218,10 @@ def test_zero_new_legacy_model_ratchet_across_repo() -> None:
     for rel in proc.stdout.splitlines():
         if not rel or rel.startswith("docs/adr/"):
             continue
+        # Mode B JUnit XML records parameterized test node IDs (incl. negative legacy-rejection
+        # test names), not active runtime model configs.
+        if rel == ".github/test-durations-delta.xml":
+            continue
         if rel in TRANSITION_AND_EXEMPT_LEGACY_FILES:
             continue
         path = REPO_ROOT / rel
