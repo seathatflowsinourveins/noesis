@@ -919,6 +919,13 @@ secondary_upstreams = ["polars"]
 feature = "Read-only paper-only post-alert performance monitor (tier0.alert-after-performance.v1) separating TRUE_EARLY_META_TREND from POST_INCENTIVE_CHASE_TRAP and FALSE_ALARM_NOISE with chronological bar-open stop checks, exact Decimal lossless-tier excursion math, and per-track Optuna compounding calibration feeds"
 why = "Delegates DuckDB/Parquet alert archival ingestion and tabular analytics to pinned DuckDB and Polars upstreams while verifying immutable risk.py SHA-256 and strict PIT causal denominator hygiene"
 
+[files."src/tier0_sota/tv/alert_after_compounding_optimizer.py"]
+how = "integrate"
+upstream = "optuna"
+secondary_upstreams = ["mlflow", "skfolio", "ml4t-diagnostic", "pandas-market-calendars", "polars", "pydantic", "scipy"]
+feature = "Read-only paper-only causal purged walk-forward optimizer (tier0.tv-alert-after-compounding-calibration.v1) wired directly to canonical post_alert_grader (#468), calibrating tiered lossless auto-handle trailing and early->after confirmation bounds via Optuna TPESampler, skfolio CombinatorialPurgedCV PBO falsification, NYSE session/coverage/monotonic chase-trap gates, exact Decimal TCA-parity expectancy, and local file-backed MLflow logging"
+why = "Delegates TPE hyperparameter search, purged combinatorial cross-validation, PBO/DSR falsification, NYSE trading-day counting, tabular telemetry, and local experiment tracking strictly to pinned Optuna, skfolio, ml4t-diagnostic, pandas-market-calendars, Polars, Pydantic, SciPy, and MLflow upstreams while enforcing canonical post_alert_grader (#468) parity and immutable risk.py SHA-256"
+
 [official_upstream_org_audit]
 verified_date = "2026-11-27"
 alpacahq_active_admitted = ["alpacahq/alpaca-py (Apache-2.0, 0.45.0)", "alpacahq/alpaca-mcp-server (MIT, 2.4.1, off-repo paper-only plugin alpaca-sota-mcp)"]
