@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T04:32:20Z",
+        "measured_at": "2026-12-17T04:43:37Z",
         "base_pair_count": 10292,
         "base_pairs_sha256": "433d4805445fc6fb185ec11956a1a9e712c2a0452c73c2113e99ad809312c012",
         "unchanged_pair_count": 10292,
@@ -4942,20 +4942,49 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave36_post_alert_sota_cockpit.py::test_zero_asserts_ast_hygiene_an"
                 "d_marimo_notebook_contract"
             ),
+            (
+                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_frontier_promptfoo_"
+                "configs_are_zero_legacy_and_schema_valid"
+            ),
+            (
+                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_legacy_model_regex_"
+                "catches_all_retired_families_and_allows_frontier"
+            ),
+            (
+                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_promptfoo_decision_"
+                "and_api_bank_runbook_promote_frontier_models"
+            ),
+            (
+                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_risk_kernel_sha256_"
+                "immutable"
+            ),
+            (
+                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_sota_eval_builder_w"
+                "orkflow_security_and_contract"
+            ),
+            (
+                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_zero_banned_wrapper"
+                "s_in_workflows_and_new_eval_surfaces"
+            ),
+            (
+                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_zero_new_legacy_mod"
+                "el_ratchet_across_repo"
+            ),
         ],
         "removed_node_ids": [],
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_wave36_post_alert_sota_cockpit.py"
+            "tests/test_wave36_post_alert_sota_cockpit.py "
+            "tests/test_wave36_zero_legacy_and_eval_builder_ci.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "2421f5afc654ee3b051540552948a7d302955ba2b1e8c7137b53180cd91c0f66",
-        "delta_pairs_sha256": "aaf4e9b5c863613c98471724762a56d582125cd78a5cb8bd412d038fcb44eb1d",
+        "junit_xml_sha256": "5f92aed85ead373634f9d36d5fe8f53177289fce72a8b7be12f0d87d31611e79",
+        "delta_pairs_sha256": "3db5aaef9e7d269382b5463ccdb620e49746403533b59b74588f01b90f53dd85",
     },
-    "pair_count": 10301,
-    "pairs_sha256": "dddedad7f0a1bdb2c652422d3c46896bb64f060555d6eee974bd49dfa35a497f",
-    "provenance_sha256": "3a7612a31a1344f0a995f4b34a516393d961700fbb6e6417878d2247583244be",
+    "pair_count": 10308,
+    "pairs_sha256": "c6d2776a6a92ae8c9692576f2c9884a2a3acd4f6d3854a695374b2ad6b0da1b8",
+    "provenance_sha256": "09dab020a826416e05a7a89e4d34037c04acb7f14e16dc1251f2bba9390aaa6d",
 }
 
 
