@@ -5,8 +5,8 @@
 # not listed here (an API key or host, passthrough, streaming, a model-graded assertion) refuses.
 #   - `google:<model>` (two parts) is the id form promptfoo 0.127.0 routes to :generateContent.
 #   - `maxRetries: 0` is one attempt; promptfoo's default is four retries.
-#   - `maxOutputTokens` bounds response and thinking tokens together; LOW is the lowest
-#     thinking level gemini-4-neon accepts (MINIMAL is unsupported; thinking cannot be turned off).
+#   - `maxOutputTokens: 5120` with explicit `thinkingBudget: 3072` guarantees >= 2,048 visible
+#     output tokens (W42C/W45C starvation-proof bound; eliminates 100% thought-token exhaustion).
 #   - Frontier quality-first variant (Gemini 4 Neon frontier); selected via TIER0_PROMPTFOO_MODEL=gemini-4-neon.
 # The Anthropic variant of this suite is promptfooconfig.live.anthropic.yaml.
 # CI default (--network none) uses promptfooconfig.offline.yaml and evals/t4_promptfoo/.
@@ -16,9 +16,9 @@ providers:
     config:
       maxRetries: 0
       generationConfig:
-        maxOutputTokens: 512
+        maxOutputTokens: 5120
         thinkingConfig:
-          thinkingLevel: LOW
+          thinkingBudget: 3072
 prompts:
   - |
     [

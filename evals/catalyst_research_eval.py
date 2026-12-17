@@ -336,7 +336,7 @@ def _check_pit_and_spdx_firewall() -> str:
             as_of_ns=EFFECTIVE_PREWALL_NS + 1_000_000_000,
             prewall_enforced=True,
             query="Post-wall trap",
-            models_used=("auto/best-reasoning",),
+            models_used=("gemini/gemini-4-neon",),
             rag_index_name="tier0-catalyst-intelligence",
             synthesized_brief="Should be refused post-wall.",
             confidence=Decimal("0.80"),
@@ -380,7 +380,7 @@ def _check_archetype_hints_alignment() -> str:
     synth = CatalystResearchSynthesisV1(
         as_of_ns=as_of_ns,
         query="Verify archetype hints alignment",
-        models_used=("auto/best-reasoning",),
+        models_used=("gemini/gemini-4-neon",),
         rag_index_name="tier0-catalyst-intelligence",
         synthesized_brief="BIOT Phase 3 AdCom 11-2 aligns with EARLY_EP_MOMENTUM_BURST.",
         confidence=Decimal("0.88"),

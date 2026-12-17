@@ -151,17 +151,17 @@ def test_each_case_is_reserved_before_its_process_starts(
 
 
 def test_the_tracked_google_config_passes_the_paid_contract() -> None:
-    """The feasibility check of the spec: 40 cases, whole-suite worst case under the 1.00 budget."""
+    """The feasibility check of the spec: 40 cases, starvation-proof 5120/3072 bound under $2.00."""
     suite = pf.load_paid_google_suite(pf.DEFAULT_LIVE_CONFIG, model=pf.DEFAULT_GOOGLE_MODEL_ID)
     assert len(suite.cases) == 40
     assert suite.provider_id == "google:gemini-4-hydrogen"
-    assert suite.max_output_tokens == 512
+    assert suite.max_output_tokens == 5120
     assert sum(suite.case_input_bound_bytes) == 285_151
-    assert suite.suite_worst_case_usd == Decimal("0.5813265")
-    assert suite.suite_worst_case_usd < Decimal("1.00")
-    # (285,151 x 1.50 + 40 x 512 x 7.50) / 1,000,000, with every input byte priced as a token.
+    assert suite.suite_worst_case_usd == Decimal("1.9637265")
+    assert suite.suite_worst_case_usd < Decimal("2.00")
+    # (285,151 x 1.50 + 40 x 5120 x 7.50) / 1,000,000, with every input byte priced as a token.
     assert suite.suite_worst_case_usd == (
-        Decimal(285_151) * Decimal("1.50") + Decimal(40 * 512) * Decimal("7.50")
+        Decimal(285_151) * Decimal("1.50") + Decimal(40 * 5120) * Decimal("7.50")
     ) / Decimal(1_000_000)
 
 
@@ -1197,11 +1197,16 @@ def test_row_vars_are_matched_by_json_value() -> None:
 
 
 def _main_args(
-    fake: Any, tmp_path: Path, *, model: str | None = None, config_path: Path | None = None
+    fake: Any,
+    tmp_path: Path,
+    *,
+    model: str | None = None,
+    config_path: Path | None = None,
+    daily_budget_usd: str = "1.00",
 ) -> list[str]:
     args = [
         "--daily-budget-usd",
-        "1.00",
+        daily_budget_usd,
         "--live",
         "--config",
         str(config_path or fake.config_path),
@@ -1224,7 +1229,17 @@ def test_cli_defaults_to_google_and_exits_zero_on_a_clean_run(
     monkeypatch.setattr(pf, "_require_google_http_status", lambda: None)
     monkeypatch.setenv("PATH", f"{fake.bin_path.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(pf, "_utc_now", lambda: pool.now)
-    assert pf.main(_main_args(fake, tmp_path, config_path=pf.DEFAULT_LIVE_CONFIG)) == 0
+    assert (
+        pf.main(
+            _main_args(
+                fake,
+                tmp_path,
+                config_path=pf.DEFAULT_LIVE_CONFIG,
+                daily_budget_usd="2.50",
+            )
+        )
+        == 0
+    )
     printed = capsys.readouterr().out
     result = json.loads(printed)
     assert result["status"] == "OK"

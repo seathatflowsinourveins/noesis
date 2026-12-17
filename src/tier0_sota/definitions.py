@@ -2470,7 +2470,10 @@ def pydantic_dbos_edgar_catalyst_op(
     config: EdgarCatalystScheduleConfig,
 ) -> dict[str, object]:
     """Run off-hot-path Pydantic AI + DBOS SEC catalyst triage with atomic receipt & OTel export."""
+    from evals.decimal_meter import _normalize_model_id
     from evals.edgar_catalyst_workflow import (
+        DEFAULT_NEON_MAX_OUTPUT_TOKENS,
+        DEFAULT_NEON_THINKING_BUDGET,
         WorkflowRunConfig,
         compute_filing_idempotency_digest,
         run_edgar_catalyst_workflow,
@@ -2509,13 +2512,21 @@ def pydantic_dbos_edgar_catalyst_op(
         model=resolved_model,
         allow_postwall_live=False,
     )
+    edgar_max_output = config.max_output_tokens
+    edgar_thinking_budget: int | None = None
+    if config.provider == "google" and _normalize_model_id(resolved_model) == "gemini-4-neon":
+        if edgar_max_output == 1024:
+            edgar_max_output = DEFAULT_NEON_MAX_OUTPUT_TOKENS
+        if edgar_max_output >= DEFAULT_NEON_MAX_OUTPUT_TOKENS:
+            edgar_thinking_budget = DEFAULT_NEON_THINKING_BUDGET
     wf_cfg = WorkflowRunConfig(
         run_id=run_id,
         daily_budget_usd=daily_budget,
         provider=config.provider,
         model=resolved_model,
         pool_remaining_above_floor_usd=pool_headroom,
-        max_output_tokens=config.max_output_tokens,
+        max_output_tokens=edgar_max_output,
+        thinking_budget=edgar_thinking_budget,
         allow_postwall_live=False,
         state_dir=state_dir,
         mlflow_tracking_uri=mlflow_uri,

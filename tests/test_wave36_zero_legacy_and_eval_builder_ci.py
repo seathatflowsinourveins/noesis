@@ -46,7 +46,6 @@ TRANSITION_AND_EXEMPT_LEGACY_FILES = frozenset(
         # Held by PR #429 (feat/w24-frontier-metering-edgar-rag-otel) + coupled Promptfoo YAMLs
         "evals/decimal_meter.py",
         "evals/edgar_catalyst_workflow.py",
-        "evals/promptfoo_live/promptfooconfig.live.flash38.yaml",
         "evals/promptfoo_live/promptfooconfig.live.yaml",
         "scripts/run_promptfoo_live.py",
         "src/tier0_sota/definitions.py",
@@ -85,12 +84,12 @@ def test_frontier_promptfoo_configs_are_zero_legacy_and_schema_valid() -> None:
     assert hydrogen_path.is_file()
 
     expected_specs = (
-        (neon_path, "google:gemini-4-neon", 512),
-        (hydrogen_path, "google:gemini-4-hydrogen", 4096),
+        (neon_path, "google:gemini-4-neon", 5120, {"thinkingBudget": 3072}),
+        (hydrogen_path, "google:gemini-4-hydrogen", 4096, {"thinkingLevel": "LOW"}),
     )
 
     prompts_seen: list[str] = []
-    for cfg_path, expected_id, min_output_tokens in expected_specs:
+    for cfg_path, expected_id, min_output_tokens, expected_thinking in expected_specs:
         raw_text = cfg_path.read_text(encoding="utf-8")
         assert LEGACY_MODEL_RE.findall(raw_text) == [], f"Legacy model leaked in {cfg_path.name}"
         assert BANNED_WRAPPER_RE.findall(raw_text) == [], f"Banned wrapper in {cfg_path.name}"
@@ -111,7 +110,7 @@ def test_frontier_promptfoo_configs_are_zero_legacy_and_schema_valid() -> None:
             gen["maxOutputTokens"], bool
         )
         assert gen["maxOutputTokens"] >= min_output_tokens
-        assert gen["thinkingConfig"] == {"thinkingLevel": "LOW"}
+        assert gen["thinkingConfig"] == expected_thinking
 
         prompts = doc["prompts"]
         assert isinstance(prompts, list) and len(prompts) == 1 and isinstance(prompts[0], str)

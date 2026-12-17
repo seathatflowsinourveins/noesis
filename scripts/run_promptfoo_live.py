@@ -57,6 +57,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+from evals.banked_api_failover import (  # noqa: E402
+    BANNED_OMNIROUTE_COMBO_NAMES,
+    BANNED_OMNIROUTE_NAMESPACES,
+)
 from evals.banked_api_pool_ledger import (  # noqa: E402
     USAGE_SOURCE_PROVIDER,
     USAGE_SOURCE_WORST_CASE,
@@ -103,11 +107,19 @@ from evals.genai_meter_receipt import (  # noqa: E402
     publish_genai_meter_observations,
     resolve_genai_meter_receipt_dir,
 )
+from evals.pr_review_eval_v2.meter_and_grade import (  # noqa: E402
+    LEGACY_OR_BANNED_MODEL_RE,
+    MIN_NEON_VISIBLE_HEADROOM_TOKENS,
+    MIN_THINKING_OUTPUT_TOKENS,
+)
 
 # Funded suites on Google's Gemini Developer API (frontier hydrogen default + neon quality-first).
 DEFAULT_LIVE_CONFIG: Path = REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.yaml"
 FRONTIER_NEON_LIVE_CONFIG: Path = (
     REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.neon.yaml"
+)
+FRONTIER_NEON_BUDGET3072_LIVE_CONFIG: Path = (
+    REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.neon.budget3072.yaml"
 )
 DEFAULT_GOOGLE_LIVE_CONFIGS_BY_MODEL: Mapping[str, Path] = {
     "gemini-4-hydrogen": DEFAULT_LIVE_CONFIG,
@@ -927,18 +939,42 @@ def build_promptfoo_subprocess_env(
     provider: GenAiProvider | None = None,
     api_key: str | None = None,
     parent_env: Mapping[str, str] | None = None,
+    omniroute_base_url: str | None = None,
 ) -> dict[str, str]:
     """The whole environment of a promptfoo process, built from an allowlist.
 
     PATH and HOME come from the parent, the promptfoo flags are fixed, and at most one provider
-    key is added under its own name. Nothing else is inherited: not another provider's key, not
-    an API host override, not a retry flag.
+    key is added under its own name. When explicit loopback `omniroute_base_url` is requested for
+    `anthropic` or `openai`, only the validated `127.0.0.1` base URL and
+    `OMNIROUTE_EMERGENCY_FALLBACK=false` are added (never for native `google:` which ignores host
+    overrides).
     """
     source = os.environ if parent_env is None else parent_env
     env = {name: source[name] for name in PROMPTFOO_ENV_PASSTHROUGH if source.get(name)}
     env.update(PROMPTFOO_ENV_FLAGS)
     if provider is not None and api_key:
         env[_PROVIDER_KEY_ENV[provider]] = api_key
+    if omniroute_base_url is not None:
+        if provider not in ("anthropic", "openai"):
+            raise PermissionError(
+                "Promptfoo omniroute-direct host injection is restricted to anthropic/openai "
+                "(Promptfoo 0.127.0 native google provider ignores custom base URL env vars)"
+            )
+        check_env = dict(source)
+        check_env.setdefault("OMNIROUTE_EMERGENCY_FALLBACK", "false")
+        validated = resolve_banked_api_transport(
+            mode="omniroute-direct",
+            base_url=omniroute_base_url,
+            env=check_env,
+        )
+        assert_base = (validated.base_url or "").rstrip("/")
+        env["OMNIROUTE_EMERGENCY_FALLBACK"] = "false"
+        if provider == "anthropic":
+            env["ANTHROPIC_BASE_URL"] = assert_base.removesuffix("/v1")
+        else:
+            env["OPENAI_BASE_URL"] = (
+                assert_base if assert_base.endswith("/v1") else f"{assert_base}/v1"
+            )
     return env
 
 
@@ -1067,10 +1103,58 @@ def load_paid_google_suite(
         )
     max_output_tokens = resolve_google_output_bound_tokens(model, raw_cap)
     lowest_level = resolve_google_lowest_thinking_level(model)
-    if generation.get("thinkingConfig") != {"thinkingLevel": lowest_level}:
+    thinking_cfg = generation.get("thinkingConfig")
+    if not isinstance(thinking_cfg, Mapping) or not thinking_cfg:
+        raise _contract_error(
+            cfg,
+            f"generationConfig.thinkingConfig must be exactly thinkingLevel: {lowest_level} "
+            "or a bounded thinkingBudget",
+        )
+    unknown_thinking_keys = set(thinking_cfg.keys()) - {"thinkingLevel", "thinkingBudget"}
+    if unknown_thinking_keys or len(thinking_cfg) != 1:
+        raise _contract_error(
+            cfg,
+            f"generationConfig.thinkingConfig must be exactly thinkingLevel: {lowest_level} "
+            f"or a single bounded thinkingBudget (cannot combine both; got "
+            f"{sorted(thinking_cfg.keys())})",
+        )
+    if "thinkingLevel" in thinking_cfg and thinking_cfg.get("thinkingLevel") != lowest_level:
         raise _contract_error(
             cfg, f"generationConfig.thinkingConfig must be exactly thinkingLevel: {lowest_level}"
         )
+    if "thinkingBudget" in thinking_cfg:
+        budget_val = thinking_cfg.get("thinkingBudget")
+        if isinstance(budget_val, bool) or not isinstance(budget_val, int) or budget_val <= 0:
+            raise _contract_error(
+                cfg,
+                f"generationConfig.thinkingConfig must be exactly thinkingLevel: {lowest_level} "
+                f"or a positive int thinkingBudget (got {budget_val!r})",
+            )
+        if budget_val >= max_output_tokens:
+            raise _contract_error(
+                cfg,
+                f"generationConfig.thinkingConfig must be exactly thinkingLevel: {lowest_level} "
+                f"or a bounded thinkingBudget < maxOutputTokens "
+                f"({budget_val} >= {max_output_tokens})",
+            )
+        norm_google_model = _normalize_model_id(model)
+        if norm_google_model == "gemini-4-neon":
+            if max_output_tokens < MIN_THINKING_OUTPUT_TOKENS:
+                raise _contract_error(
+                    cfg,
+                    f"generationConfig.thinkingConfig must be exactly "
+                    f"thinkingLevel: {lowest_level} or gemini-4-neon thinkingBudget with "
+                    f"maxOutputTokens >= {MIN_THINKING_OUTPUT_TOKENS}",
+                )
+            visible_headroom = max_output_tokens - budget_val
+            if visible_headroom < MIN_NEON_VISIBLE_HEADROOM_TOKENS:
+                raise _contract_error(
+                    cfg,
+                    f"generationConfig.thinkingConfig must be exactly "
+                    f"thinkingLevel: {lowest_level} or gemini-4-neon thinkingBudget leaving "
+                    f">= {MIN_NEON_VISIBLE_HEADROOM_TOKENS} visible tokens "
+                    f"(got {visible_headroom})",
+                )
 
     prompts = loaded.get("prompts")
     if not isinstance(prompts, list) or len(prompts) != 1 or not isinstance(prompts[0], str):
@@ -1750,6 +1834,7 @@ def run_promptfoo_suite(
     pool_balance: BankedPoolBalance | None = None,
     clock: Callable[[], datetime] | None = None,
     case_timeout_seconds: float = DEFAULT_CASE_TIMEOUT_SECONDS,
+    allow_omniroute_direct: bool = False,
 ) -> dict[str, Any]:
     """Pre-flight budget-check and run Promptfoo 0.127.0 suite (offline default for CI).
 
@@ -1758,15 +1843,47 @@ def run_promptfoo_suite(
     """
     resolved_budget = _validate_required_daily_budget_usd(daily_budget_usd)
     resolved_mlflow = resolve_live_mlflow_uri(mlflow_uri)
+    omniroute_base_url: str | None = None
     if not offline:
         transport = resolve_banked_api_transport(model=model)
-        if not dry_run and transport.mode == "omniroute-direct":
-            raise PermissionError(
-                "Promptfoo live runner strips custom API host env vars from its subprocess "
-                "allowlist (no silent direct fallback when BANKED_API_TRANSPORT=omniroute-direct); "
-                "use BANKED_API_TRANSPORT=direct for Promptfoo or evals/edgar_catalyst_workflow.py "
-                "for loopback omniroute-direct"
-            )
+        if transport.mode == "omniroute-direct":
+            if not dry_run and (not allow_omniroute_direct or provider == "google"):
+                raise PermissionError(
+                    "Promptfoo live runner strips custom API host env vars from its subprocess "
+                    "allowlist (no silent direct fallback when "
+                    "BANKED_API_TRANSPORT=omniroute-direct); pass allow_omniroute_direct=True "
+                    "for explicit-slug anthropic/openai loopback OmniRoute or use "
+                    "BANKED_API_TRANSPORT=direct"
+                )
+            if not isinstance(model, str) or not model.strip():
+                raise PermissionError(
+                    "Model must be a non-empty string on BANKED_API_TRANSPORT=omniroute-direct"
+                )
+            norm_m = model.strip().lower()
+            if any(ch.isspace() or ord(ch) < 0x20 for ch in norm_m):
+                raise PermissionError(
+                    f"Model {model!r} contains whitespace/control chars (forbidden on "
+                    "BANKED_API_TRANSPORT=omniroute-direct)"
+                )
+            segments = [seg for seg in re.split(r"[/:@]+", norm_m) if seg]
+            if (
+                not segments
+                or "fable" in norm_m
+                or "auto/" in norm_m
+                or any(
+                    seg in BANNED_OMNIROUTE_COMBO_NAMES
+                    or seg in BANNED_OMNIROUTE_NAMESPACES
+                    or "fable" in seg
+                    or LEGACY_OR_BANNED_MODEL_RE.search(seg) is not None
+                    for seg in segments
+                )
+            ):
+                raise PermissionError(
+                    f"Model {model!r} is forbidden on BANKED_API_TRANSPORT=omniroute-direct "
+                    "(explicit non-combo, non-auto, non-legacy, 0% Fable frontier slug required)"
+                )
+            if not dry_run:
+                omniroute_base_url = transport.base_url
     if config_path is not None:
         cfg = config_path
     elif offline:
@@ -1876,9 +1993,26 @@ def run_promptfoo_suite(
                 "pool_balance": pool.to_dict(),
             }
 
+        resolved_key: str | None = None
+        if not offline:
+            if omniroute_base_url is not None:
+                resolved_key = (
+                    os.environ.get("OMNIROUTE_API_KEY")
+                    or os.environ.get("OMNIROUTE_MASTER_API_KEY")
+                    or ""
+                ).strip()
+                if not resolved_key:
+                    raise PermissionError(
+                        "BANKED_API_TRANSPORT=omniroute-direct requires OMNIROUTE_API_KEY or "
+                        "OMNIROUTE_MASTER_API_KEY to be set (fail-closed; zero direct vendor key "
+                        "fallback)"
+                    )
+            else:
+                resolved_key = os.environ.get(_PROVIDER_KEY_ENV[provider])
         env = build_promptfoo_subprocess_env(
             provider=None if offline else provider,
-            api_key=None if offline else os.environ.get(_PROVIDER_KEY_ENV[provider]),
+            api_key=resolved_key,
+            omniroute_base_url=None if offline else omniroute_base_url,
         )
         # Never silently reuse a stale output file from a prior run.
         if out_file.exists():

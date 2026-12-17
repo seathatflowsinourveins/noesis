@@ -377,7 +377,11 @@ def test_filing_identity_survives_model_rotation_and_legacy_run_suffix(tmp_path:
     register = wf.IdempotencyRegister(tmp_path / "idempotency_register.sqlite")
     assert register.reserve("b" * 64, {"filing_id": legacy.filing_id})
     config = wf.WorkflowRunConfig(
-        daily_budget_usd=Decimal("1"), provider="google", model="gemini-4-neon", state_dir=tmp_path
+        daily_budget_usd=Decimal("1"),
+        provider="google",
+        model="gemini-4-neon",
+        max_output_tokens=5120,
+        state_dir=tmp_path,
     )
     assert register.reserve(wf._legacy_invocation_digest(digest, config), {})
     assert register.find_legacy(digest, config) is None
@@ -390,7 +394,11 @@ def test_filing_identity_survives_model_rotation_and_legacy_run_suffix(tmp_path:
 def test_legacy_scan_skips_malformed_ids_and_reuses_completed_brief(tmp_path: Path) -> None:
     digest = SecFilingDigest("acc-001", "AMD", "8-K", "2026-09-24", "Results")
     config = wf.WorkflowRunConfig(
-        daily_budget_usd=Decimal("1"), provider="google", model="gemini-4-neon", state_dir=tmp_path
+        daily_budget_usd=Decimal("1"),
+        provider="google",
+        model="gemini-4-neon",
+        max_output_tokens=5120,
+        state_dir=tmp_path,
     )
     register = wf.IdempotencyRegister(tmp_path / "idempotency_register.sqlite")
     legacy_filing_id = "acc-001-run-a12345678900"
@@ -439,7 +447,11 @@ def test_legacy_scan_skips_malformed_ids_and_reuses_completed_brief(tmp_path: Pa
 
 def test_workflow_rejects_non_digest_before_state_creation(tmp_path: Path) -> None:
     config = wf.WorkflowRunConfig(
-        daily_budget_usd=Decimal("1"), provider="google", model="gemini-4-neon", state_dir=tmp_path
+        daily_budget_usd=Decimal("1"),
+        provider="google",
+        model="gemini-4-neon",
+        max_output_tokens=5120,
+        state_dir=tmp_path,
     )
     invalid: Any = SimpleNamespace(filing_id="acc-001")
     with pytest.raises(TypeError, match="SecFilingDigest"):
@@ -456,7 +468,11 @@ def test_legacy_meter_failed_rows_replay_offline_without_new_reservation_or_call
     suffix_digest = SecFilingDigest("acc-mf-suffix", "AMD", "8-K", "2026-09-24", "Suffixed v1 row")
     fresh_digest = SecFilingDigest("acc-mf-fresh", "META", "8-K", "2026-09-24", "Fresh filing")
     config = wf.WorkflowRunConfig(
-        daily_budget_usd=Decimal("1"), provider="google", model="gemini-4-neon", state_dir=tmp_path
+        daily_budget_usd=Decimal("1"),
+        provider="google",
+        model="gemini-4-neon",
+        max_output_tokens=5120,
+        state_dir=tmp_path,
     )
     register = wf.IdempotencyRegister(tmp_path / "idempotency_register.sqlite")
 

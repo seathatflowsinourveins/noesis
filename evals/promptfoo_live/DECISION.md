@@ -33,11 +33,15 @@ and `promptfooconfig.live.hydrogen.yaml` (`google:gemini-4-hydrogen`,
   explicit `--config evals/promptfoo_live/promptfooconfig.live.hydrogen.yaml`**
   because `scripts/run_promptfoo_live.py` (`DEFAULT_GOOGLE_LIVE_CONFIGS_BY_MODEL`)
   does not map `"gemini-4-hydrogen"` yet.
-- The legacy configs `promptfooconfig.live.yaml` and
-  `promptfooconfig.live.flash38.yaml` remain temporarily coupled to
-  `scripts/run_promptfoo_live.py` and the Item 827 unit tests held on open PR
-  `#429`; wire `"gemini-4-hydrogen"` into `DEFAULT_GOOGLE_LIVE_CONFIGS_BY_MODEL`
-  and retire both legacy files atomically in a post-`#429` follow-up.
+- The retired legacy config `promptfooconfig.live.flash38.yaml` has been removed
+  in Wave 44B, `promptfooconfig.live.anthropic.yaml` raised from `512` to `4096`
+  (`claude-opus-5-5` adaptive reasoning headroom), and in Wave 45C (post-`#456`)
+  BOTH `promptfooconfig.live.yaml` (`google:gemini-4-hydrogen`) and
+  `promptfooconfig.live.neon.yaml` (`google:gemini-4-neon`) were upgraded from
+  starvation-prone `512` to W42C-proven `maxOutputTokens: 5120` +
+  `thinkingBudget: 3072` (`>= 2,048` visible headroom), matching
+  `promptfooconfig.live.neon.budget3072.yaml` and `scripts/run_promptfoo_live.py`
+  bounded `thinkingBudget` + opt-in explicit-slug `omniroute-direct` support.
 
 The e26737 fixture on WSL with Node 24.23.0, isolated networking and mocked
 fetch made one mock POST in each of 12 cases. Eight passed and four failed.

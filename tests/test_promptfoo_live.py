@@ -341,19 +341,19 @@ def test_promptfoo_missing_cases_json_fails_closed(tmp_path: Path) -> None:
 def test_promptfoo_passing_control_receipt_and_512_max_tokens_budget_bound(tmp_path: Path) -> None:
     import hashlib
 
-    # Bound all rendered text cold and reserve the full output allowance.
+    # Bound all rendered text cold and reserve the full output allowance (W44B: 4096 for Opus 5.5).
     dry = run_promptfoo_suite(
         daily_budget_usd=Decimal("5.00"),
         offline=False,
         dry_run=True,
         config_path=DEFAULT_ANTHROPIC_LIVE_CONFIG,
     )
-    assert dry["max_tokens_per_case"] == 512
-    assert dry["projected_max_output_tokens"] == 40 * 512
+    assert dry["max_tokens_per_case"] == 4096
+    assert dry["projected_max_output_tokens"] == 40 * 4096
     assert dry["projected_input_tokens"] >= 136011
     assert (
         Decimal(dry["projected_worst_case_usd"])
-        == (dry["projected_input_tokens"] * Decimal("5") + 20480 * Decimal("20")) / 1_000_000
+        == (dry["projected_input_tokens"] * Decimal("5") + (40 * 4096) * Decimal("20")) / 1_000_000
     )
     with pytest.raises(DailyBudgetExceededError):
         run_promptfoo_suite(

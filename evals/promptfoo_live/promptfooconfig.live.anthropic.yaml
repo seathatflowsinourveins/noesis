@@ -8,7 +8,7 @@ description: "Noesis Wave 13 Live Promptfoo 0.126.0 Pre-Wall SEC, Reflection & H
 providers:
   - id: anthropic:messages:claude-opus-5-5
     config:
-      max_tokens: 512
+      max_tokens: 4096
       cache_control:
         type: ephemeral
 prompts:

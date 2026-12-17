@@ -941,6 +941,15 @@ class IdempotencyRegister:
             conn.commit()
 
 
+from evals.pr_review_eval_v2.meter_and_grade import (  # noqa: E402
+    MIN_NEON_VISIBLE_HEADROOM_TOKENS,
+    MIN_THINKING_OUTPUT_TOKENS,
+)
+
+DEFAULT_NEON_MAX_OUTPUT_TOKENS: int = 5120
+DEFAULT_NEON_THINKING_BUDGET: int = 3072
+
+
 @dataclass(frozen=True, slots=True)
 class WorkflowRunConfig:
     """Configuration for a single persistent off-hot-path SEC catalyst triage run."""
@@ -967,6 +976,7 @@ class WorkflowRunConfig:
     omniroute_base_url: str | None = None
     run_id: str | None = None
     dedup_max_age_seconds: int = DEFAULT_DEDUP_RECEIPT_MAX_AGE_SECONDS
+    thinking_budget: int | None = None
 
 
 def resolve_edgar_catalyst_model(
@@ -1102,6 +1112,7 @@ def _preflight_validate(
         projected_output_tokens = resolve_google_output_bound_tokens(
             config.model, config.max_output_tokens
         )
+        resolve_edgar_google_thinking_config(config, max_output_tokens=projected_output_tokens)
         google_facts = {
             "google_request_bound_bytes": est_input_tokens,
             "google_output_bound_tokens": projected_output_tokens,
@@ -1115,6 +1126,10 @@ def _preflight_validate(
             ),
         }
     else:
+        if config.thinking_budget is not None:
+            raise ValueError(
+                f"thinking_budget is only supported for provider='google' (got {config.provider!r})"
+            )
         pricing_as_of = now
         est_input_tokens = max(256, count_tokens_o200k(sanitized_text) + 256)
         projected_output_tokens = config.max_output_tokens
@@ -1247,22 +1262,79 @@ def _funded_run_gate(
     return replace(config, prior_daily_spend_usd=prior_today)
 
 
+def resolve_edgar_google_thinking_config(
+    config: WorkflowRunConfig,
+    *,
+    max_output_tokens: int | None = None,
+) -> dict[str, Any]:
+    """Resolve XOR Google thinking config (`thinking_budget` OR `thinking_level`, never both).
+
+    Enforces W42C/W45C starvation-proof headroom on `gemini-4-neon`:
+    - `max_output_tokens` must be `>= 4096` (blocking 1024-token thought starvation),
+    - explicit `thinking_budget` (or W42C default `3072` at `>= 5120`) must leave
+      `>= MIN_NEON_VISIBLE_HEADROOM_TOKENS` (`2048`) visible output tokens.
+    """
+    resolved_out = (
+        resolve_google_output_bound_tokens(config.model, config.max_output_tokens)
+        if max_output_tokens is None
+        else max_output_tokens
+    )
+    norm_model = _normalize_model_id(config.model)
+    budget = config.thinking_budget
+    if budget is not None:
+        if isinstance(budget, bool) or not isinstance(budget, int) or budget <= 0:
+            raise ValueError(f"thinking_budget must be a positive int, got {budget!r}")
+        if budget >= resolved_out:
+            raise ValueError(
+                f"thinking_budget ({budget}) must be < max_output_tokens ({resolved_out})"
+            )
+        if norm_model == "gemini-4-neon":
+            if resolved_out < MIN_THINKING_OUTPUT_TOKENS:
+                raise ValueError(
+                    f"gemini-4-neon requires max_output_tokens >= {MIN_THINKING_OUTPUT_TOKENS} "
+                    f"(got {resolved_out})"
+                )
+            visible_headroom = resolved_out - budget
+            if visible_headroom < MIN_NEON_VISIBLE_HEADROOM_TOKENS:
+                raise ValueError(
+                    f"gemini-4-neon thinking_budget={budget} inside max_output_tokens="
+                    f"{resolved_out} leaves only {visible_headroom} visible tokens "
+                    f"(< {MIN_NEON_VISIBLE_HEADROOM_TOKENS} required headroom)"
+                )
+        return {"thinking_budget": budget, "include_thoughts": False}
+    if norm_model == "gemini-4-neon":
+        if resolved_out < MIN_THINKING_OUTPUT_TOKENS:
+            raise ValueError(
+                f"gemini-4-neon requires max_output_tokens >= {MIN_THINKING_OUTPUT_TOKENS} "
+                f"(or >= {DEFAULT_NEON_MAX_OUTPUT_TOKENS} with thinking_budget="
+                f"{DEFAULT_NEON_THINKING_BUDGET}); got {resolved_out}"
+            )
+        if resolved_out >= DEFAULT_NEON_MAX_OUTPUT_TOKENS:
+            return {"thinking_budget": DEFAULT_NEON_THINKING_BUDGET, "include_thoughts": False}
+    return {
+        "thinking_level": resolve_google_lowest_thinking_level(config.model),
+        "include_thoughts": False,
+    }
+
+
 def build_submit_model_settings(config: WorkflowRunConfig) -> Mapping[str, Any]:
     """Build provider-specific Pydantic AI model settings (no temperature on Anthropic)."""
     if config.provider == "google":
         # A plain mapping of `GoogleModelSettings` keys, so this needs no Google SDK import.
-        # `max_retries=0` is one attempt by the SDK for this request; the lowest thinking level
-        # is set explicitly, though it is also the model's default.
+        # `max_retries=0` is one attempt by the SDK for this request; thinking uses strictly
+        # XOR `thinking_budget` (W42C default 3072/5120 on Neon) or lowest `thinking_level`.
+        resolved_out = resolve_google_output_bound_tokens(config.model, config.max_output_tokens)
         return {
-            "max_tokens": resolve_google_output_bound_tokens(
-                config.model, config.max_output_tokens
-            ),
+            "max_tokens": resolved_out,
             "max_retries": 0,
-            "google_thinking_config": {
-                "thinking_level": resolve_google_lowest_thinking_level(config.model),
-                "include_thoughts": False,
-            },
+            "google_thinking_config": resolve_edgar_google_thinking_config(
+                config, max_output_tokens=resolved_out
+            ),
         }
+    if config.thinking_budget is not None:
+        raise ValueError(
+            f"thinking_budget is only supported for provider='google' (got {config.provider!r})"
+        )
     if config.provider == "anthropic":
         anthropic_settings_cls = importlib.import_module(
             "pydantic_ai.models.anthropic"
