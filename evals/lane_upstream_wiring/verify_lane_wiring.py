@@ -1,4 +1,4 @@
-"""Pure-stdlib declarative lane-to-upstream SOTA contract verifier and PR path resolver.
+"""Declarative lane-to-upstream SOTA contract verifier and PR path resolver.
 
 Validates ``evals/lane_upstream_wiring/lane_upstream_contract.json`` for:
 1. Schema integrity, duplicate-key rejection, strict int bounds, positive pinned-version
@@ -19,6 +19,7 @@ Validates ``evals/lane_upstream_wiring/lane_upstream_contract.json`` for:
 from __future__ import annotations
 
 import argparse
+import ast
 import hashlib
 import json
 import re
@@ -34,6 +35,8 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlparse
 
+import yaml
+
 CONTRACT_SCHEMA = "tier0.lane-upstream-contract.v1"
 DEFAULT_CONTRACT_PATH = Path(__file__).with_name("lane_upstream_contract.json")
 IMMUTABLE_RISK_RELPATH = "src/tier0_sota/risk.py"
@@ -41,6 +44,44 @@ IMMUTABLE_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19
 
 ALLOWED_LANE_KINDS: frozenset[str] = frozenset(
     {"harness", "eval", "trading", "cockpit", "governance"}
+)
+REQUIRED_LANE_KINDS: Mapping[str, str] = {
+    "harness_agentic_loop": "harness",
+    "eval_and_durable_agent": "eval",
+    "trading_execution_and_risk": "trading",
+    "trading_research_backtest_falsification": "trading",
+    "tradingview_and_cockpit": "cockpit",
+    "cross_repo_org_governance": "governance",
+}
+MIN_REQUIRED_UPSTREAM_ENTRIES: int = 65
+MANDATORY_CORE_UPSTREAM_PACKAGES: frozenset[str] = frozenset(
+    {
+        "alpaca-py",
+        "ast-grep-cli",
+        "dbos",
+        "dspy",
+        "duckdb",
+        "edgartools",
+        "gitleaks",
+        "hftbacktest",
+        "inspect-ai",
+        "lightweight-charts",
+        "marimo",
+        "mlflow",
+        "nautilus-trader",
+        "optuna",
+        "orca",
+        "polars",
+        "prek",
+        "promptfoo",
+        "pydantic",
+        "pydantic-ai-slim",
+        "ruff",
+        "skfolio",
+        "ty",
+        "uv",
+        "z3-solver",
+    }
 )
 ALLOWED_BANKED_WORKLOADS: frozenset[str] = frozenset(
     {
@@ -129,7 +170,7 @@ MANDATORY_BANNED_PACKAGE_NAMES: frozenset[str] = frozenset(
         "gradio",
     }
 )
-MANDATORY_LEGACY_MODEL_PREFIXES: frozenset[str] = frozenset(
+_BANNED_LEGACY_MODEL_PREFIXES: frozenset[str] = frozenset(
     {
         "gemini-2.",
         "gemini-3",
@@ -148,6 +189,7 @@ MANDATORY_LEGACY_MODEL_PREFIXES: frozenset[str] = frozenset(
         "o4-",
     }
 )
+MANDATORY_LEGACY_MODEL_PREFIXES: frozenset[str] = _BANNED_LEGACY_MODEL_PREFIXES
 MANDATORY_LEGACY_MODEL_REGEXES: frozenset[str] = frozenset(
     {
         r"gpt-6\.[0-2](?![0-9])",
@@ -374,9 +416,11 @@ def _merge_prohibited_with_floors(prohibited: Mapping[str, Any]) -> dict[str, tu
     packages = {str(p).strip() for p in pkg_names if isinstance(p, str) and p.strip()} | set(
         MANDATORY_BANNED_PACKAGE_NAMES
     )
-    legacies = {str(m).strip() for m in legacy_prefixes if isinstance(m, str) and m.strip()} | set(
-        MANDATORY_LEGACY_MODEL_PREFIXES
-    )
+    legacies = {
+        str(m).strip().rstrip("*")
+        for m in legacy_prefixes
+        if isinstance(m, str) and m.strip().rstrip("*")
+    } | set(MANDATORY_LEGACY_MODEL_PREFIXES)
     legacy_rxs = {str(r).strip() for r in legacy_regexes if isinstance(r, str) and r.strip()} | set(
         MANDATORY_LEGACY_MODEL_REGEXES
     )
@@ -398,7 +442,7 @@ def _merge_prohibited_with_floors(prohibited: Mapping[str, Any]) -> dict[str, tu
             f"contract omits mandatory banned package names: {sorted(missing_p)}"
         )
     missing_m = {m.lower() for m in MANDATORY_LEGACY_MODEL_PREFIXES} - {
-        str(m).strip().lower() for m in legacy_prefixes if isinstance(m, str)
+        str(m).strip().rstrip("*").lower() for m in legacy_prefixes if isinstance(m, str)
     }
     if missing_m:
         raise ContractValidationError(
@@ -625,6 +669,11 @@ def validate_contract_dict(raw: Mapping[str, Any]) -> dict[str, LaneContract]:
             raise ContractValidationError(
                 f"{ctx}.kind {kind!r} not in {sorted(ALLOWED_LANE_KINDS)}"
             )
+        expected_kind = REQUIRED_LANE_KINDS.get(lane_id)
+        if expected_kind is not None and kind != expected_kind:
+            raise ContractValidationError(
+                f"{ctx}.kind must be pinned to {expected_kind!r}, got {kind!r}"
+            )
 
         layers = _require_str_list(lane_raw, "upstream_map_layers", context=ctx)
         globs = tuple(
@@ -745,6 +794,27 @@ def validate_contract_dict(raw: Mapping[str, Any]) -> dict[str, LaneContract]:
             cross_repo_alignments=normalized_align,
         )
 
+    missing_lanes = sorted(set(REQUIRED_LANE_KINDS) - set(parsed))
+    if missing_lanes:
+        raise ContractValidationError(f"contract omits mandatory lanes: {missing_lanes}")
+
+    total_upstreams = sum(len(lane.upstream_repos) for lane in parsed.values())
+    if total_upstreams < MIN_REQUIRED_UPSTREAM_ENTRIES:
+        raise ContractValidationError(
+            f"contract must declare >= {MIN_REQUIRED_UPSTREAM_ENTRIES} upstream_repos entries "
+            f"(got {total_upstreams})"
+        )
+    observed_pkgs = {
+        _normalize_pkg_name(u.package) for lane in parsed.values() for u in lane.upstream_repos
+    }
+    missing_core_pkgs = sorted(
+        {_normalize_pkg_name(p) for p in MANDATORY_CORE_UPSTREAM_PACKAGES} - observed_pkgs
+    )
+    if missing_core_pkgs:
+        raise ContractValidationError(
+            f"contract omits mandatory core upstream packages: {missing_core_pkgs}"
+        )
+
     return parsed
 
 
@@ -841,6 +911,141 @@ def _collect_critical_repo_files(repo_root: Path, prefixes: Sequence[str]) -> li
                 continue
             fallback.append(candidate.relative_to(repo_root).as_posix())
     return sorted(fallback)
+
+
+_PROMPTFOO_SHA256_RE_TMPL = r"^ghcr\.io/{pkg}/{pkg}@sha256:[0-9a-f]{{64}}$"
+
+
+def _strip_shell_line_comment(line: str) -> str:
+    """Return the active (uncommented) prefix of a single shell command line."""
+    in_double = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if escaped:
+            escaped = False
+            continue
+        if ch == "\\" and in_double:
+            escaped = True
+            continue
+        if ch == '"':
+            in_double = not in_double
+            continue
+        if ch == "#" and not in_double and (idx == 0 or line[idx - 1].isspace()):
+            return line[:idx]
+    return line
+
+
+def _verify_promptfoo_workflow_yaml(wf_text: str, *, package: str, pinned_version: str) -> bool:
+    """Verify active (non-commented) YAML digest pin and CLI version assertion in t4-promptfoo."""
+    try:
+        parsed = yaml.safe_load(wf_text)
+    except yaml.YAMLError:
+        return False
+    if not isinstance(parsed, Mapping):
+        return False
+    jobs = parsed.get("jobs")
+    if not isinstance(jobs, Mapping):
+        return False
+
+    workflow_env = parsed.get("env")
+    base_env: dict[str, str] = (
+        {str(k): str(v).strip() for k, v in workflow_env.items() if isinstance(v, str)}
+        if isinstance(workflow_env, Mapping)
+        else {}
+    )
+    digest_rx = re.compile(
+        _PROMPTFOO_SHA256_RE_TMPL.format(pkg=re.escape(package)),
+    )
+    inline_digest_rx = re.compile(
+        rf"ghcr\.io/{re.escape(package)}/{re.escape(package)}@sha256:[0-9a-f]{{64}}\b"
+    )
+    version_cmd_rx = re.compile(
+        rf"""\btest\s+"?\$\(\s*{re.escape(package)}\s+--version\s*\)"?\s*=\s*"?{re.escape(pinned_version)}"?(?:\s|$|;|&&|\|\|)"""
+    )
+
+    for job in jobs.values():
+        if not isinstance(job, Mapping):
+            continue
+        job_env_raw = job.get("env")
+        job_env = dict(base_env)
+        if isinstance(job_env_raw, Mapping):
+            for k, v in job_env_raw.items():
+                if isinstance(v, str):
+                    job_env[str(k)] = v.strip()
+        steps = job.get("steps")
+        if not isinstance(steps, list):
+            continue
+        for step in steps:
+            if not isinstance(step, Mapping):
+                continue
+            run_script = step.get("run")
+            if not isinstance(run_script, str) or not run_script.strip():
+                continue
+            step_env = dict(job_env)
+            step_env_raw = step.get("env")
+            if isinstance(step_env_raw, Mapping):
+                for k, v in step_env_raw.items():
+                    if isinstance(v, str):
+                        step_env[str(k)] = v.strip()
+
+            active_lines = [
+                cleaned
+                for raw_line in run_script.splitlines()
+                if (cleaned := _strip_shell_line_comment(raw_line).strip())
+            ]
+            active_script = "\n".join(active_lines)
+            if not version_cmd_rx.search(active_script):
+                continue
+
+            # Digest pin must be active in either an env var referenced by active_script
+            # or directly embedded on an active (non-commented) line of active_script.
+            if inline_digest_rx.search(active_script):
+                return True
+            for env_key, env_val in step_env.items():
+                if not digest_rx.fullmatch(env_val):
+                    continue
+                env_ref_rx = re.compile(
+                    rf"(?:\${re.escape(env_key)}(?![A-Za-z0-9_])|\$\{{{re.escape(env_key)}\}})"
+                )
+                if env_ref_rx.search(active_script):
+                    return True
+    return False
+
+
+def _verify_terminal_manifest_ast_pin(src_text: str, *, package: str, pinned_version: str) -> bool:
+    """Verify active AST dict pin in ``LOCKED_UPSTREAM_PINS`` (rejects commented-out lines)."""
+    try:
+        tree = ast.parse(src_text)
+    except SyntaxError:
+        return False
+
+    for node in tree.body:
+        value_node: ast.expr | None = None
+        if (
+            (
+                isinstance(node, ast.AnnAssign)
+                and isinstance(node.target, ast.Name)
+                and node.target.id == "LOCKED_UPSTREAM_PINS"
+            )
+            or isinstance(node, ast.Assign)
+            and any(
+                isinstance(target, ast.Name) and target.id == "LOCKED_UPSTREAM_PINS"
+                for target in node.targets
+            )
+        ):
+            value_node = node.value
+        if value_node is None:
+            continue
+        try:
+            pins = ast.literal_eval(value_node)
+        except (ValueError, TypeError):
+            return False
+        if not isinstance(pins, Mapping):
+            return False
+        entry = pins.get(package)
+        if isinstance(entry, Mapping) and entry.get("version") == pinned_version:
+            return True
+    return False
 
 
 def _check_sota_manifest_entry(
@@ -1032,16 +1237,11 @@ def verify_contract_parity(
                         f"not in ops/openbb-odp/uv.lock"
                     )
             elif repo.parity_source == "workflow_promptfoo":
-                img_rx = re.compile(
-                    rf"PROMPTFOO_IMAGE:\s+ghcr\.io/{re.escape(repo.package)}/{re.escape(repo.package)}"
-                    rf"@sha256:[0-9a-f]{{64}}\s+#\s*{re.escape(repo.pinned_version)}\b"
-                )
-                cli_rx = re.compile(
-                    rf'test\s+"\$\({re.escape(repo.package)}\s+--version\)"\s*=\s*"{re.escape(repo.pinned_version)}"'
-                )
-                if not img_rx.search(promptfoo_wf_text) or not cli_rx.search(promptfoo_wf_text):
+                if not _verify_promptfoo_workflow_yaml(
+                    promptfoo_wf_text, package=repo.package, pinned_version=repo.pinned_version
+                ):
                     errors.append(
-                        f"{lane_id}.{repo.name}: digest + CLI check for {repo.package} "
+                        f"{lane_id}.{repo.name}: active digest + CLI check for {repo.package} "
                         f"{repo.pinned_version} missing in t4-promptfoo.yml"
                     )
             elif repo.parity_source == "harness_manifest":
@@ -1063,13 +1263,14 @@ def verify_contract_parity(
                 if sota_err:
                     errors.append(sota_err)
             elif repo.parity_source == "terminal_manifest":
-                lwc_rx = re.compile(
-                    rf'"{re.escape(repo.package)}":\s*\{{"version":\s*"{re.escape(repo.pinned_version)}"'
-                )
-                if not lwc_rx.search(terminal_manifest_text):
+                if not _verify_terminal_manifest_ast_pin(
+                    terminal_manifest_text,
+                    package=repo.package,
+                    pinned_version=repo.pinned_version,
+                ):
                     errors.append(
-                        f"{lane_id}.{repo.name}: {repo.package}=={repo.pinned_version} "
-                        f"missing in src/tier0_sota/terminal/manifest.py"
+                        f"{lane_id}.{repo.name}: active AST pin {repo.package}=="
+                        f"{repo.pinned_version} missing in src/tier0_sota/terminal/manifest.py"
                     )
             elif repo.parity_source == "architecture_manifest":
                 arch_rx = re.compile(
@@ -1163,13 +1364,26 @@ def resolve_lanes_for_files(
     contract_path: Path | None = None,
 ) -> LaneResolutionResult:
     """Resolve matching lane governance contracts for a changed-file list."""
-    if contract_raw is None or lanes_map is None:
-        loaded_raw, loaded_lanes = load_contract(contract_path)
-        raw = contract_raw or loaded_raw
-        lanes = lanes_map or loaded_lanes
+    if contract_raw is not None and lanes_map is None:
+        raw = contract_raw
+        lanes = validate_contract_dict(contract_raw)
+    elif contract_raw is None and lanes_map is None:
+        raw, lanes = load_contract(contract_path)
+    elif contract_raw is None and lanes_map is not None:
+        raw, _ = load_contract(contract_path)
+        lanes = lanes_map
     else:
+        if contract_raw is None or lanes_map is None:
+            raise ContractValidationError("contract_raw and lanes_map resolution invariant failed")
         raw = contract_raw
         lanes = lanes_map
+
+    for lid, lane_obj in lanes.items():
+        expected_kind = REQUIRED_LANE_KINDS.get(lid)
+        if expected_kind is not None and lane_obj.kind != expected_kind:
+            raise ContractValidationError(
+                f"lanes.{lid}.kind must be pinned to {expected_kind!r}, got {lane_obj.kind!r}"
+            )
 
     critical_prefixes = tuple(
         sorted(
@@ -1233,7 +1447,9 @@ def resolve_lanes_for_files(
         per_lane_rules[lane_id] = dict(lane.clean_merge_gate_rules)
 
     disallows_banked_llm = any(
-        lanes[lid].kind in {"trading", "cockpit"} for lid in matched_lane_ids
+        lanes[lid].kind in {"trading", "cockpit"}
+        or REQUIRED_LANE_KINDS.get(lid) in {"trading", "cockpit"}
+        for lid in matched_lane_ids
     )
     effective_workloads = () if disallows_banked_llm else tuple(sorted(workloads_union))
 

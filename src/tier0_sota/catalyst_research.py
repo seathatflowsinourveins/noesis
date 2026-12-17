@@ -66,6 +66,8 @@ OMNIROUTE_MASTER_API_KEY_ENV: Final[str] = "OMNIROUTE_MASTER_API_KEY"
 FORBIDDEN_OMNIROUTE_LIVE_PORTS: Final[frozenset[int]] = frozenset({4001, 7496, 8796, 8798})
 _FORBIDDEN_OMNIROUTE_OAUTH_ENVS: Final[tuple[str, ...]] = (
     "OMNIROUTE_USE_OAUTH",
+    "TIER0_OMNIROUTE_USE_OAUTH",
+    "OMNIROUTE_ENABLE_OAUTH",
     "OMNIROUTE_OAUTH_FALLBACK",
     "OMNIROUTE_AUTH_MODE",
 )
@@ -509,13 +511,33 @@ def _validate_omniroute_max_tokens(max_tokens: Any) -> int:
     return max_tokens
 
 
-def _assert_omniroute_emergency_fallback_disabled(env: Mapping[str, str] | None = None) -> None:
+_PLACEHOLDER_API_KEYS: Final[frozenset[str]] = frozenset(
+    {"omniroute", "dummy", "placeholder", "changeme", "none", "null", "test"}
+)
+
+
+def _assert_global_oauth_and_fallback_blocked(
+    env: Mapping[str, str] | None = None,
+    *,
+    require_explicit_false_fallback: bool = False,
+) -> None:
+    """Reject consumer OAuth overrides and enabled OmniRoute emergency fallback across all modes."""
     source = os.environ if env is None else env
     raw_fallback = source.get(OMNIROUTE_EMERGENCY_FALLBACK_ENV)
-    if not isinstance(raw_fallback, str) or raw_fallback.strip().lower() != "false":
+    if require_explicit_false_fallback:
+        if not isinstance(raw_fallback, str) or raw_fallback.strip().lower() != "false":
+            raise OmniRouteDirectPolicyError(
+                f"omniroute-direct requires {OMNIROUTE_EMERGENCY_FALLBACK_ENV}=false "
+                f"(got {raw_fallback!r}; fail-closed)"
+            )
+    elif (
+        isinstance(raw_fallback, str)
+        and raw_fallback.strip()
+        and raw_fallback.strip().lower() != "false"
+    ):
         raise OmniRouteDirectPolicyError(
-            f"omniroute-direct requires {OMNIROUTE_EMERGENCY_FALLBACK_ENV}=false "
-            f"(got {raw_fallback!r}; fail-closed)"
+            f"Forbidden {OMNIROUTE_EMERGENCY_FALLBACK_ENV}={raw_fallback!r}; "
+            "must be 'false' (fail-closed across all transports)"
         )
     for oauth_env in _FORBIDDEN_OMNIROUTE_OAUTH_ENVS:
         raw_oauth = source.get(oauth_env)
@@ -529,11 +551,16 @@ def _assert_omniroute_emergency_fallback_disabled(env: Mapping[str, str] | None 
             )
 
 
+def _assert_omniroute_emergency_fallback_disabled(env: Mapping[str, str] | None = None) -> None:
+    _assert_global_oauth_and_fallback_blocked(env, require_explicit_false_fallback=True)
+
+
 def _resolve_catalyst_transport_mode(
     transport_mode: CatalystTransportMode | None = None,
     *,
     env: Mapping[str, str] | None = None,
 ) -> CatalystTransportMode:
+    _assert_global_oauth_and_fallback_blocked(env, require_explicit_false_fallback=False)
     if transport_mode is not None:
         if not isinstance(transport_mode, str):
             raise OmniRouteDirectPolicyError(
@@ -820,14 +847,28 @@ def _resolve_legacy_omniroute_api_key(
     api_key: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> str:
+    """Require an explicit non-placeholder paid API key (never fall back to 'omniroute')."""
+    _assert_global_oauth_and_fallback_blocked(env, require_explicit_false_fallback=False)
+    candidate: str | None = None
     if api_key is not None:
-        return _require_non_empty_str(api_key, "api_key")
-    source = os.environ if env is None else env
-    for env_name in (OMNIROUTE_API_KEY_ENV, "OPENAI_API_KEY"):
-        raw = source.get(env_name)
-        if isinstance(raw, str) and raw.strip():
-            return raw.strip()
-    return "omniroute"
+        candidate = _validate_printable_ascii_api_key(api_key, "api_key")
+    else:
+        source = os.environ if env is None else env
+        for env_name in (OMNIROUTE_API_KEY_ENV, OMNIROUTE_MASTER_API_KEY_ENV, "OPENAI_API_KEY"):
+            raw = source.get(env_name)
+            if isinstance(raw, str) and raw.strip():
+                candidate = _validate_printable_ascii_api_key(raw, env_name)
+                break
+    if candidate is None:
+        raise OmniRouteDirectPolicyError(
+            "Missing paid API credential (api_key, OMNIROUTE_API_KEY, OMNIROUTE_MASTER_API_KEY, "
+            "or OPENAI_API_KEY required; placeholder 'omniroute' fallback is prohibited)"
+        )
+    if candidate.lower() in _PLACEHOLDER_API_KEYS:
+        raise OmniRouteDirectPolicyError(
+            "Refusing placeholder API credential (fail-closed paid-key policy)"
+        )
+    return candidate
 
 
 def _validate_injected_reflection_lm(
@@ -1078,6 +1119,12 @@ def run_catalyst_dspy_reflection(
             "feedback": "Catalyst DSPy reflection skipped in offline mode.",
         }
 
+    resolved_key = (
+        direct_cfg.api_key
+        if direct_cfg is not None
+        else _resolve_legacy_omniroute_api_key(api_key=api_key, env=env_snapshot)
+    )
+
     _ensure_repo_root_on_sys_path()
     from evals.catalyst_research_eval import endpoint_reachable
 
@@ -1089,12 +1136,6 @@ def run_catalyst_dspy_reflection(
                 f"OmniRoute unreachable at {effective_api_base}; no synthetic score substituted."
             ),
         }
-
-    resolved_key = (
-        direct_cfg.api_key
-        if direct_cfg is not None
-        else _resolve_legacy_omniroute_api_key(api_key=api_key, env=env_snapshot)
-    )
     gold = dspy.Example(
         catalyst_context=catalyst_context or cleaned_query,
         rag_evidence=rag_evidence or "tier0-catalyst-intelligence 768d PIT evidence",

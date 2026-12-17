@@ -407,7 +407,7 @@ def _sig(lines: Sequence[str], n: ast.FunctionDef | ast.AsyncFunctionDef) -> str
 
 def _render_parent(
     mod: _Mod, node: ast.ClassDef, prio: set[str], max_snip: int
-) -> tuple[str, tuple[str, ...], tuple[str, ...]]:
+) -> tuple[str, tuple[str, ...], tuple[str, ...], bool]:
     lines = mod.lines
     meths = {s.name: s for s in node.body if isinstance(s, _FN)}
     order = [s.name for s in node.body if isinstance(s, _FN)]
@@ -442,12 +442,17 @@ def _render_parent(
         parts.append(f'    """{doc.splitlines()[0].strip()}"""')
     parts.extend(attrs[:8])
 
-    inc, sigs = [], []
+    inc: list[str] = []
+    sigs: list[str] = []
+    was_truncated = False
     per_m = min(max_snip, max(1200, (max_snip * 3) // 4))
     for m in order:
         if m in exp:
             inc.append(m)
-            parts.append(_slice(lines, *_span(meths[m]), per_m))
+            sliced = _slice(lines, *_span(meths[m]), per_m)
+            if sliced.endswith(_TRUNC_MARK):
+                was_truncated = True
+            parts.append(sliced)
         else:
             sigs.append(m)
             parts.append(_sig(lines, meths[m]))
@@ -456,8 +461,19 @@ def _render_parent(
 
     out = "\n\n".join(parts)
     if len(out) > max_snip:
+        was_truncated = True
         out = out[: max(0, max_snip - len(_TRUNC_MARK))].rstrip() + _TRUNC_MARK
-    return out, tuple(inc), tuple(sigs)
+        inc = [
+            m
+            for m in inc
+            if re.search(rf"(?m)^\s*(?:async\s+)?def\s+{re.escape(m)}\s*\(", out) is not None
+        ]
+        sigs = [
+            m
+            for m in sigs
+            if re.search(rf"(?m)^\s*(?:async\s+)?def\s+{re.escape(m)}\s*\(", out) is not None
+        ]
+    return out, tuple(inc), tuple(sigs), was_truncated
 
 
 def _cand_paths(cur_rel: str, mod_name: str, level: int) -> list[str]:
@@ -759,6 +775,7 @@ def extract_ast_diff_context(
     seen_p: set[tuple[str, str]] = set()
     seen_s: set[tuple[str, str, str]] = set()
     seen_h: set[tuple[str, str]] = set()
+    any_parent_truncated = False
 
     def _cap() -> bool:
         return len(parents) + len(siblings) + len(helpers) >= max_items
@@ -813,7 +830,9 @@ def extract_ast_diff_context(
             if (p_mod.rel == rel and p_node.name in in_syms) or (p_mod.rel, p_node.name) in seen_p:
                 continue
             seen_p.add((p_mod.rel, p_node.name))
-            code, inc, sigs = _render_parent(p_mod, p_node, prio, max_snippet_chars)
+            code, inc, sigs, p_trunc = _render_parent(p_mod, p_node, prio, max_snippet_chars)
+            if p_trunc:
+                any_parent_truncated = True
             ps, pe = _span(p_node)
             parents.append(
                 ExtractedParentClass(clbl, p_node.name, p_mod.rel, depth, ps, pe, inc, sigs, code)
@@ -889,6 +908,7 @@ def extract_ast_diff_context(
                 )
 
     rendered, truncated = _assemble(parents, siblings, helpers, max_chars, forbidden_patterns)
+    truncated = truncated or any_parent_truncated
     return AstDiffContextResult(
         tuple(t_files),
         tuple(all_cls),

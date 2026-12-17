@@ -373,7 +373,7 @@ def test_dspy_cache_gepa_metric_and_fail_closed_reflection() -> None:
 
     prog = CatalystResearchProgram()
     assert isinstance(prog, dspy.Module)
-    gepa = build_catalyst_gepa_optimizer(max_metric_calls=4)
+    gepa = build_catalyst_gepa_optimizer(max_metric_calls=4, api_key="unit-test-token")
     assert isinstance(gepa, dspy.GEPA)
 
     gold = dspy.Example(
@@ -410,6 +410,7 @@ def test_dspy_cache_gepa_metric_and_fail_closed_reflection() -> None:
         "BIOT AdCom catalyst",
         offline=False,
         api_base="http://127.0.0.1:59999/v1",
+        api_key="unit-test-token",
         http_transport=lambda *_: (503, {}),
     )
     assert unreachable_res["enable_disk_cache"] is False
@@ -686,12 +687,14 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
         del method, url, payload, timeout
         return 200, {"data": [{"id": "openai/auto/best-reasoning"}]}
 
+    monkeypatch.setenv("OMNIROUTE_API_KEY", "unit-test-token")
     monkeypatch.setattr(CatalystResearchProgram, "forward", unsafe_forward)
 
     rejected = run_catalyst_dspy_reflection(
         "Evaluate BIOT catalyst",
         offline=False,
         models=("openai/auto/best-reasoning",),
+        api_key="unit-test-token",
         http_transport=ok_transport,
     )
     assert rejected["enable_disk_cache"] is False
@@ -722,6 +725,7 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
         "Evaluate BIOT catalyst",
         offline=False,
         models=("openai/auto/best-reasoning",),
+        api_key="unit-test-token",
         catalyst_context="EVT_FDA_BIOT_01 AdCom 11-2 impact=92.00 PDUFA PIT",
         rag_evidence="XERJ 768d citation openFDA",
         http_transport=ok_transport,
@@ -753,6 +757,7 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
             return 200, {"result": "created"}
         return 404, {"error": "not_found"}
 
+    monkeypatch.setenv("OMNIROUTE_API_KEY", "unit-test-token")
     monkeypatch.setattr(CatalystResearchProgram, "forward", unsafe_forward)
     op = CatalystResearchOperator(repo_root=REPO_ROOT)
     synth = op.synthesize_catalyst_research(

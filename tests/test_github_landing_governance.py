@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T16:09:43Z",
+        "measured_at": "2026-12-17T16:27:54Z",
         "base_pair_count": 10958,
         "base_pairs_sha256": "59c7bbd9eb583797718e9d53f2b6c590936e6d4b5d2eb6cf3b5ca2a8e99a9306",
         "unchanged_pair_count": 10958,
@@ -5628,6 +5628,72 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "trictly_separate_from_missing_horizon"
             ),
             (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_14_planner_enfor"
+                "ces_pool_ledger_daily_cap_env"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_15_catalyst_bloc"
+                "ks_oauth_and_fallback_on_default_direct_transport"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_15_catalyst_reje"
+                "cts_missing_or_placeholder_key_before_reachability"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_16_reclassifying"
+                "_cockpit_or_trading_lane_kind_fails_closed"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_17_dropping_insp"
+                "ect_ai_or_below_65_upstreams_fails_closed"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_18_promptfoo_yam"
+                "l_check_rejects_commented_pins"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_18_terminal_mani"
+                "fest_ast_check_rejects_commented_pin"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_19_convergence_g"
+                "ate_zero_banned_legacy_findings_and_still_blocks_legacy"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_1_ast_diff_conte"
+                "xt_marks_truncated_and_prunes_omitted_methods"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_2_parallel_pytes"
+                "t_wrapper_reports_honest_renice_failure"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_3_edgar_and_dspy"
+                "_cli_entrypoints_match_workloads_json[evals/dspy_self_reflect.py-extra_args2]"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_3_edgar_and_dspy"
+                "_cli_entrypoints_match_workloads_json[evals/dspy_self_reflect.py-extra_args3]"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_3_edgar_and_dspy"
+                "_cli_entrypoints_match_workloads_json[evals/dspy_self_reflect.py-extra_args4]"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_3_edgar_and_dspy"
+                "_cli_entrypoints_match_workloads_json[evals/edgar_catalyst_workflow.py-extra_a"
+                "rgs0]"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_3_edgar_and_dspy"
+                "_cli_entrypoints_match_workloads_json[evals/edgar_catalyst_workflow.py-extra_a"
+                "rgs1]"
+            ),
+            (
+                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_3_edgar_and_dspy"
+                "_cli_reject_invalid_budget_or_model"
+            ),
+            (
                 "tests/test_wave5_sentinel_tv_jev_pit_hardening.py::test_p1_01_jev_advisor_enfo"
                 "rces_fit_cutoff_and_sealed_holdout_exclusion"
             ),
@@ -5656,15 +5722,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             " tests/test_wave27_lane_upstream_wiring.py "
             "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py "
             "tests/test_wave30_post_alert_performance_monitor.py "
+            "tests/test_wave5_sentinel_catalyst_planner_wiring.py "
             "tests/test_wave5_sentinel_tv_jev_pit_hardening.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "622e13691611305fa797addd254fe50f6dfbbb55d0c1e9a3d684734bec6b8a7a",
-        "delta_pairs_sha256": "fdacfea928587ae27adda3d7cf6bb996b3d003cf4d13b4590dfc7edde381a1db",
+        "junit_xml_sha256": "71142b21533e1c1a44f3fcd8d34d0209c261b808f3be55d7e8663b674c2d6117",
+        "delta_pairs_sha256": "84b94275c303232192e06baeebf5a0960f4369da3faa512db661081897bcb817",
     },
-    "pair_count": 11143,
-    "pairs_sha256": "16662797ce7ea76fcf7057982cdab6f7395628bc390c14e3e490dee80ae348b6",
-    "provenance_sha256": "642ed5812cb4ce4d0ff1f76f8fbe44455edfa533760decb526d88701cfc37623",
+    "pair_count": 11159,
+    "pairs_sha256": "81c38dc08671d9531c5e02f6af7ab82acd4183c4fbbd72df08d3efd6ffd318b0",
+    "provenance_sha256": "26752f597a09767672c65dba45569b233d447538ac8ac55e11fcf931d75870b8",
 }
 
 

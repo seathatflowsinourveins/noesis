@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import dataclasses
 import hashlib
@@ -10,22 +11,27 @@ import inspect as _py_inspect
 import json
 import os
 import re
+import sys
 import types as _py_types
 import urllib.parse
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal, InvalidOperation, localcontext
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 import dspy
 from dspy.teleprompt.gepa.gepa_utils import ScoreWithFeedback
 from dspy.utils.callback import BaseCallback
 
-from evals.decimal_meter import (
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from evals.decimal_meter import (  # noqa: E402
     BANKED_API_TRANSPORT_DIRECT,
     BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
     DEFAULT_OMNIROUTE_LOOPBACK_BASE_URL,
@@ -40,15 +46,15 @@ from evals.decimal_meter import (
     resolve_banked_api_transport,
     resolve_model_pricing,
 )
-from evals.pit_seal import assert_no_sealed_holdout_evidence
-from evals.prompt_cache_bank import (
+from evals.pit_seal import assert_no_sealed_holdout_evidence  # noqa: E402
+from evals.prompt_cache_bank import (  # noqa: E402
     DEFAULT_ANTHROPIC_API_BASE,
     DEFAULT_OPENAI_API_BASE,
     FORBIDDEN_LIVE_PORTS,
     EndpointAllowlistError,
     validate_provider_endpoint_url,
 )
-from evals.tiers_review_policy import (
+from evals.tiers_review_policy import (  # noqa: E402
     CANONICAL_ASTRA_MODEL,
     CANONICAL_CARBON_MODEL,
     CANONICAL_FABLE_MODEL,
@@ -71,10 +77,10 @@ from evals.tiers_review_policy import (
     validate_paid_api_fable_output_tokens,
     validate_strict_bool,
 )
-from evals.tiers_review_policy import (
+from evals.tiers_review_policy import (  # noqa: E402
     GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS as GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS,
 )
-from evals.tiers_review_policy import (
+from evals.tiers_review_policy import (  # noqa: E402
     PAID_API_FABLE_HIGH_MIN_MAX_OUTPUT_TOKENS as PAID_API_FABLE_HIGH_MIN_MAX_OUTPUT_TOKENS,
 )
 
@@ -3302,3 +3308,109 @@ def verify_dspy_reflection_module() -> dict[str, Any]:
         "direct_model": lm.model,
         "direct_api_base": DEFAULT_DIRECT_API_BASE,
     }
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="dspy_self_reflect",
+        description=(
+            "Fail-closed offline DSPy 3.5.0 + GEPA prompt/rubric calibration CLI "
+            "(advisory_only=True, order_eligible=False, live_execution_enabled=False)."
+        ),
+    )
+    parser.add_argument(
+        "--provider",
+        choices=("google", "anthropic", "openai"),
+        default="google",
+        help="Banked-API provider family (default: google).",
+    )
+    parser.add_argument(
+        "--model",
+        default="",
+        help="Frontier model ID (must be an approved frontier model for --provider).",
+    )
+    parser.add_argument(
+        "--daily-budget-usd",
+        default=str(DEFAULT_DAILY_BUDGET_USD),
+        help="Positive finite Decimal daily USD spend cap.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Run offline structural DSPy/GEPA verification and pricing/model validation only.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint aligned with banked_api_sota workloads.json command templates."""
+    parser = _build_cli_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    provider: GenAiProvider = cast(GenAiProvider, args.provider)
+    try:
+        raw_budget = Decimal(str(args.daily_budget_usd).strip())
+    except InvalidOperation:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": f"Invalid --daily-budget-usd value: {args.daily_budget_usd!r}",
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        daily_budget = _validate_required_daily_budget_usd(raw_budget)
+        allowed_models = OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER[provider]
+        default_model = (
+            "gemini-4-hydrogen"
+            if provider == "google"
+            else ("claude-opus-5-5" if provider == "anthropic" else "gpt-6.3-astra")
+        )
+        raw_model = str(args.model).strip() or default_model
+        normalized_model = raw_model.split("/", 1)[1] if "/" in raw_model else raw_model
+        if normalized_model not in allowed_models:
+            raise ValueError(
+                f"Model {raw_model!r} is not an approved frontier model for provider "
+                f"{provider!r}; allowed={sorted(allowed_models)}"
+            )
+        pricing = resolve_model_pricing(provider, normalized_model)
+        transport = resolve_banked_api_transport()
+        verification = verify_dspy_reflection_module()
+        payload = {
+            **verification,
+            "mode": "dry_run_offline_wiring_check" if args.dry_run else "offline_wiring_check",
+            "provider": provider,
+            "model": normalized_model,
+            "daily_budget_usd": str(daily_budget),
+            "transport": transport.mode,
+            "pricing_input_usd_per_1m": str(pricing.input_usd_per_1m),
+            "pricing_output_usd_per_1m": str(pricing.output_usd_per_1m),
+            "advisory_only": True,
+            "order_eligible": False,
+            "live_execution_enabled": False,
+        }
+        print(json.dumps(payload, indent=2, sort_keys=True, default=str))
+        return 0 if payload.get("ok") is True else 1
+    except Exception as exc:  # noqa: BLE001
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                    "advisory_only": True,
+                    "order_eligible": False,
+                    "live_execution_enabled": False,
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -31,7 +31,7 @@ interactive OAuth seats or exceeding the Fable `<= 50%` weekly cap.
   consumer OAuth env overrides, conflicting Google keys (`GOOGLE_API_KEY`, `PALM_API_KEY`,
   `VERTEX_API_KEY`, `GOOGLE_GENAI_USE_VERTEXAI`), and `.env` leakage (`DOTENV_PATH=/dev/null`).
 - **Zero Legacy Models:**
-  Rejects `gemini-2.*`, `gemini-3.*`, `gemini-4-argon`, `gpt-6.[0-2]*`, `claude-4*`, `opus-4*`,
+  Rejects `gemini-2*`, `gemini-3*`, `gemini-4-argon`, `gpt-6.[0-2]*`, `claude-4*`, `opus-4*`,
   `sonnet-4*`, `haiku-4*`, `claude-fable-5-1`, `ada-002`, `text-embedding-3-small`, and
   `combo/*` models fail-closed.
 - **Google / Gemini 4 Thinking-Token Output Floors (Fail-Closed, `-O`-Safe):**
