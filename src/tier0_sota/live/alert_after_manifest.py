@@ -28,7 +28,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from tier0_sota.live.alert_pregate import (
     ALERT_PACKET_V3_SCHEMA,
     AlertTelemetryPacketV3,
-    DetPreGate,
     PreGateMode,
     is_exempt_sec_flag,
     is_sealed_holdout_timestamp,
@@ -40,6 +39,7 @@ from tier0_sota.live.durable_alert_grader import (
     PostAlertGradedVerdict,
     SemanticClassifierFn,
     classify_r5_deterministic_offline,
+    grade_packets_in_memory,
 )
 from tier0_sota.live.ranking_contract import compute_tv_alert_event_id
 from tier0_sota.live.sip_outcome_grader import (
@@ -581,27 +581,12 @@ def build_alert_after_performance_manifest(
         batch_report = grader.grade_batch(workflow_id=workflow_id, payloads=raw_packets)
         verdicts = batch_report.verdicts
     else:
-        pregate = DetPreGate(mode=mode)
-        clf = classifier or classify_r5_deterministic_offline
-        built_verdicts: list[PostAlertGradedVerdict] = []
-        for idx, pkt in enumerate(raw_packets):
-            pg = pregate.evaluate(pkt)
-            if pg.blocked or pg.packet is None:
-                cid = str(_extract_packet_field(pkt, "case_id") or f"CASE_{idx}")
-                built_verdicts.append(
-                    PostAlertGradedVerdict(
-                        verdict="BLOCK_GOVERNANCE_OR_PIT_VIOLATION",
-                        order_eligible=False,
-                        rationale="; ".join(pg.reason_codes) or "DetPreGate fail-closed block",
-                        pregate_bypass=True,
-                        case_id=cid,
-                        r5_sha256=r5_sha256,
-                        reason_codes=pg.reason_codes,
-                    )
-                )
-            else:
-                built_verdicts.append(clf(pg.packet))
-        verdicts = tuple(built_verdicts)
+        verdicts = grade_packets_in_memory(
+            payloads=raw_packets,
+            mode=mode,
+            classifier=classifier or classify_r5_deterministic_offline,
+            r5_sha256=r5_sha256,
+        )
 
     if len({v.case_id for v in verdicts}) != len(events):
         raise ValueError("duplicate case_id after grading")

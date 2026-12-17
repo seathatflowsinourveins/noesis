@@ -224,6 +224,98 @@ def _derive_fallback_case_id(payload: Any, idx: int) -> str:
     return f"UNPARSEABLE_{idx}_{digest}"
 
 
+def _resolve_pregate_case_id(
+    decision_case_id: str,
+    payload: Mapping[str, Any] | str | bytes | AlertTelemetryPacketV3,
+    idx: int,
+) -> str:
+    if decision_case_id not in ("MALFORMED_JSON", "INVALID_PAYLOAD_TYPE", "UNKNOWN_CASE"):
+        return decision_case_id
+    return _derive_fallback_case_id(payload, idx)
+
+
+def _build_pregate_block_verdict(
+    *,
+    case_id: str,
+    reason_codes: tuple[str, ...],
+    r5_sha256: str,
+) -> PostAlertGradedVerdict:
+    return PostAlertGradedVerdict(
+        verdict="BLOCK_GOVERNANCE_OR_PIT_VIOLATION",
+        order_eligible=False,
+        rationale=(
+            "Deterministic $0-token DetPreGate block: " + ", ".join(reason_codes)
+            if reason_codes
+            else "Deterministic $0-token DetPreGate block"
+        ),
+        pregate_bypass=True,
+        case_id=case_id,
+        r5_sha256=r5_sha256,
+        reason_codes=reason_codes,
+        from_checkpoint=False,
+    )
+
+
+def _validate_classifier_verdict(
+    raw_verdict: PostAlertGradedVerdict | Mapping[str, Any],
+    *,
+    packet: AlertTelemetryPacketV3,
+    r5_sha256: str,
+) -> PostAlertGradedVerdict:
+    validated = PostAlertGradedVerdict.model_validate(
+        raw_verdict.model_dump() if isinstance(raw_verdict, PostAlertGradedVerdict) else raw_verdict
+    )
+    if validated.case_id != packet.case_id:
+        raise ValueError(
+            f"Classifier returned mismatched case_id: "
+            f"expected {packet.case_id!r}, got {validated.case_id!r}"
+        )
+    if validated.pregate_bypass:
+        raise ValueError("Semantic classifier output must set pregate_bypass=False")
+    return validated.model_copy(update={"r5_sha256": r5_sha256, "from_checkpoint": False})
+
+
+def grade_packets_in_memory(
+    *,
+    payloads: Sequence[Mapping[str, Any] | str | bytes | AlertTelemetryPacketV3],
+    mode: PreGateMode = "prospective_paper",
+    classifier: SemanticClassifierFn | None = None,
+    r5_sha256: str = FROZEN_R5_PROGRAM_SHA256,
+) -> tuple[PostAlertGradedVerdict, ...]:
+    """Single-SSOT non-persistent DetPreGate + Frozen-R5 batch grader.
+
+    Shares identical fail-closed pre-gate blocking, fallback case-ID resolution,
+    classifier output validation, and `r5_sha256` stamping with
+    ``DurableAlertBatchGrader.grade_batch`` without requiring a SQLite checkpoint DB.
+    """
+    if len(r5_sha256) != 64:
+        raise ValueError(f"r5_sha256 must be a 64-char hex digest, got {r5_sha256!r}")
+    pregate = DetPreGate(mode=mode)
+    clf = classifier or classify_r5_deterministic_offline
+    verdicts: list[PostAlertGradedVerdict] = []
+    for idx, payload in enumerate(payloads):
+        decision = pregate.evaluate(payload, mode=mode)
+        case_id = _resolve_pregate_case_id(decision.case_id, payload, idx)
+        if decision.blocked or decision.packet is None:
+            verdicts.append(
+                _build_pregate_block_verdict(
+                    case_id=case_id,
+                    reason_codes=decision.reason_codes,
+                    r5_sha256=r5_sha256,
+                )
+            )
+            continue
+        raw_verdict = clf(decision.packet)
+        verdicts.append(
+            _validate_classifier_verdict(
+                raw_verdict,
+                packet=decision.packet,
+                r5_sha256=r5_sha256,
+            )
+        )
+    return tuple(verdicts)
+
+
 class DurableAlertBatchGrader:
     """Idempotent SQLite-checkpointed off-hot-path post-alert grader."""
 
@@ -496,27 +588,14 @@ class DurableAlertBatchGrader:
             for idx, payload in enumerate(payloads):
                 # Step 1: Deterministic `$0`-token pre-gate ALWAYS runs first.
                 decision = self._pregate.evaluate(payload, mode=self._mode)
-                case_id = (
-                    decision.case_id
-                    if decision.case_id
-                    not in ("MALFORMED_JSON", "INVALID_PAYLOAD_TYPE", "UNKNOWN_CASE")
-                    else _derive_fallback_case_id(payload, idx)
-                )
+                case_id = _resolve_pregate_case_id(decision.case_id, payload, idx)
 
                 if decision.blocked or decision.packet is None:
                     pregate_bypasses += 1
-                    block_verdict = PostAlertGradedVerdict(
-                        verdict="BLOCK_GOVERNANCE_OR_PIT_VIOLATION",
-                        order_eligible=False,
-                        rationale=(
-                            "Deterministic $0-token DetPreGate block: "
-                            + ", ".join(decision.reason_codes)
-                        ),
-                        pregate_bypass=True,
+                    block_verdict = _build_pregate_block_verdict(
                         case_id=case_id,
-                        r5_sha256=self._r5_sha256,
                         reason_codes=decision.reason_codes,
-                        from_checkpoint=False,
+                        r5_sha256=self._r5_sha256,
                     )
                     # Provisional forming-bar blocks must never poison confirmed checkpoints.
                     if "UNCONFIRMED_BAR" in decision.reason_codes:
@@ -593,21 +672,10 @@ class DurableAlertBatchGrader:
                 raw_verdict = self._classifier(packet)
                 classifier_calls_this_run += 1
 
-                validated = PostAlertGradedVerdict.model_validate(
-                    raw_verdict.model_dump()
-                    if isinstance(raw_verdict, PostAlertGradedVerdict)
-                    else raw_verdict
-                )
-                if validated.case_id != packet.case_id:
-                    raise ValueError(
-                        f"Classifier returned mismatched case_id: "
-                        f"expected {packet.case_id!r}, got {validated.case_id!r}"
-                    )
-                if validated.pregate_bypass:
-                    raise ValueError("Semantic classifier output must set pregate_bypass=False")
-
-                final_verdict = validated.model_copy(
-                    update={"r5_sha256": self._r5_sha256, "from_checkpoint": False}
+                final_verdict = _validate_classifier_verdict(
+                    raw_verdict,
+                    packet=packet,
+                    r5_sha256=self._r5_sha256,
                 )
                 persisted_verdict = self._store_checkpoint(
                     con,
@@ -647,4 +715,5 @@ __all__ = [
     "PostAlertGradedVerdict",
     "SemanticClassifierFn",
     "classify_r5_deterministic_offline",
+    "grade_packets_in_memory",
 ]

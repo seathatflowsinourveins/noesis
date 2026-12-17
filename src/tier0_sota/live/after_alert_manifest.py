@@ -502,35 +502,6 @@ _STRICT_ISO_INSTANT_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 
-def _parse_utc_iso(raw: Any) -> datetime | None:
-    if isinstance(raw, datetime):
-        return raw.astimezone(UTC) if raw.tzinfo is not None else None
-    if not isinstance(raw, str):
-        return None
-    text = raw.strip()
-    m = _STRICT_ISO_INSTANT_RE.fullmatch(text)
-    if m is None:
-        return None
-    year, month, day, hour, minute, second = (int(g) for g in m.groups()[:6])
-    frac = m.group(7) or ""
-    offset = m.group(8)
-    if hour > 23 or minute > 59 or second > 59:
-        return None
-    shift = timedelta(0)
-    if offset != "Z":
-        off_h, off_m = int(offset[1:3]), int(offset[4:6])
-        if off_h > 23 or off_m > 59:
-            return None
-        shift = timedelta(hours=off_h, minutes=off_m)
-        if offset[0] == "-":
-            shift = -shift
-    try:
-        local = datetime(year, month, day, hour, minute, second, int(frac.ljust(6, "0")))
-        return (local - shift).replace(tzinfo=UTC)
-    except (ValueError, OverflowError):
-        return None
-
-
 def _parse_strict_utc_iso(raw: Any) -> datetime | None:
     """Strict zero-offset UTC instant: rejects whitespace, non-zero offsets (str/dt) & +00:60."""
     if isinstance(raw, datetime):

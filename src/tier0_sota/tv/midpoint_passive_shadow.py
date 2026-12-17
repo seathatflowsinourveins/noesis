@@ -27,9 +27,12 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import importlib.metadata
+import math
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_UP, Decimal
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final, Literal
 from zoneinfo import ZoneInfo
@@ -69,6 +72,11 @@ PRE_REGISTERED_TTL_SECONDS: Final[Literal[15]] = 15
 PRE_REGISTERED_EXIT_MODE: Final[Literal["B0"]] = "B0"
 WAVE30_B0_T1_ARM_BPS: Final[Literal[10]] = 10
 WAVE30_B0_T1_LOCK_BPS: Final[Literal[10]] = 10
+HFTBACKTEST_SUBPENNY_TICK_SIZE: Final[float] = 0.0001
+DEFAULT_FEED_LATENCY_NS: Final[int] = 500_000
+DEFAULT_ORDER_ENTRY_LATENCY_NS: Final[int] = 100_000
+DEFAULT_ORDER_RESP_LATENCY_NS: Final[int] = 100_000
+HftBacktestQueueModel = Literal["risk_adverse", "power_prob", "log_prob"]
 
 EXCLUDED_SIP_TRADE_CONDITIONS: Final[frozenset[str]] = frozenset({"4", "9", "U", "W", "Z"})
 
@@ -592,6 +600,155 @@ class MidpointFillEvaluation(BaseModel):
         return self
 
 
+@lru_cache(maxsize=1)
+def _sip_trades_pandera_schema() -> Any:
+    """Lazily build and cache the Pandera Polars SIP trade schema (ADR-0026 cold-import safe)."""
+    import pandera.polars as pa
+
+    return pa.DataFrameSchema(
+        {
+            "ts_ns": pa.Column(pl.Int64, checks=pa.Check.gt(0), nullable=False),
+            "price": pa.Column(nullable=False),
+            "size": pa.Column(nullable=False),
+        },
+        strict=False,
+    )
+
+
+def _validate_and_extract_sip_trades_polars(trades_df: pl.DataFrame) -> list[SipTradeEvent]:
+    """Validate SIP trades DataFrame via pinned Pandera Polars and coerce to typed events."""
+    from pandera.errors import SchemaError, SchemaErrors
+
+    try:
+        validated_df = _sip_trades_pandera_schema().validate(trades_df)
+    except (SchemaError, SchemaErrors) as exc:
+        raise ValueError(f"Pandera SIP trades DataFrame schema validation failed: {exc}") from exc
+
+    has_conds = "conditions" in validated_df.columns
+    events: list[SipTradeEvent] = []
+    for row in validated_df.iter_rows(named=True):
+        conds = row["conditions"] if has_conds else ()
+        events.append(
+            SipTradeEvent(
+                ts_ns=int(row["ts_ns"]),
+                price=Decimal(str(row["price"])),
+                size=Decimal(str(row["size"])),
+                conditions=conds,
+            )
+        )
+    return events
+
+
+def _build_hft_intp_order_latency_array(
+    t0_ns: int,
+    t_end_ns: int,
+    *,
+    entry_latency_ns: int,
+    resp_latency_ns: int,
+) -> Any:
+    """Build a valid 32-byte hftbacktest ``order_latency_dtype`` array lazily."""
+    import numpy as np
+    from hftbacktest.data.utils.feed_order_latency import order_latency_dtype
+
+    t0 = int(t0_ns)
+    t1 = max(t0 + 1, int(t_end_ns))
+    e_ns = max(0, int(entry_latency_ns))
+    r_ns = max(0, int(resp_latency_ns))
+    pts = (
+        (e_ns, r_ns),
+        (int(round(e_ns * 1.15)), int(round(r_ns * 1.15))),
+        (e_ns, r_ns),
+    )
+    arr = np.zeros(len(pts), dtype=order_latency_dtype)
+    span = max(1, t1 - t0)
+    for i, (e_lat, r_lat) in enumerate(pts):
+        req_ts = t0 + int(span * i / max(1, len(pts) - 1))
+        arr[i]["req_ts"] = req_ts
+        arr[i]["exch_ts"] = req_ts + e_lat
+        arr[i]["resp_ts"] = req_ts + e_lat + r_lat
+        arr[i]["_padding"] = 0
+    return np.ascontiguousarray(arr)
+
+
+def _installed_hftbacktest_version() -> str:
+    try:
+        return importlib.metadata.version("hftbacktest")
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+class HftBacktestShadowEvaluation(BaseModel):
+    """Rust ``hftbacktest`` L1 passive GTX replay receipt reconciled with Decimal bounds."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    schema_version: Literal["tier0.w39-midpoint-passive-shadow.v1"] = SCHEMA_VERSION
+    engine: Literal["hftbacktest"] = "hftbacktest"
+    hftbacktest_version: str = Field(min_length=1)
+    plan: MidpointShadowPlan
+    baseline_evaluation: MidpointFillEvaluation
+    status: Literal[
+        "TRACK1_AGGRESSIVE_ONLY_PASSIVE_BLOCKED",
+        "TRACK2_SHADOW_EVALUATED",
+        "SHADOW_OPT_IN_DISABLED",
+    ]
+    queue_model: str = Field(min_length=1)
+    exchange_model: Literal["NoPartialFillExchange", "PartialFillExchange"]
+    latency_model: str = Field(min_length=1)
+    tick_size: float = Field(gt=0.0)
+    order_qty: float = Field(gt=0.0)
+    maker_fee_rate: float = Field(ge=0.0)
+    taker_fee_rate: float = Field(ge=0.0)
+    events_replayed: int = Field(ge=0)
+    initial_elapse_rc: int | None = None
+    order_submit_rc: int | None = None
+    final_elapse_rc: int | None = None
+    order_submitted: bool
+    filled: bool
+    partially_filled: bool
+    exec_qty: float = Field(ge=0.0)
+    fill_ratio: float = Field(ge=0.0, le=1.0)
+    fill_price: Decimal | None = None
+    fill_ts_ns: int | None = None
+    fill_ts_utc: datetime | None = None
+    fill_latency_ms: float | None = None
+    reconciles_with_strict_through: bool
+    reconciles_with_at_or_through: bool
+    divergence_reason: str | None = None
+    paper_only: Literal[True] = PAPER_ONLY
+    live_execution_enabled: Literal[False] = LIVE_EXECUTION_ENABLED
+    order_eligible: Literal[False] = ORDER_ELIGIBLE
+    semi_auto_confirmed: Literal[False] = SEMI_AUTO_CONFIRMED
+    mac_broker_ports: Literal[0] = MAC_BROKER_PORTS
+    risk_kernel_sha256: str = EXPECTED_RISK_KERNEL_SHA256
+
+    @model_validator(mode="after")
+    def _enforce_hft_replay_invariants(self) -> HftBacktestShadowEvaluation:
+        if self.status != "TRACK2_SHADOW_EVALUATED" and (
+            self.order_submitted or self.filled or self.exec_qty > 0.0
+        ):
+            raise ValueError(
+                f"Non-Track-2 shadow status {self.status!r} must never submit or fill orders"
+            )
+        if self.filled:
+            if self.fill_ts_ns is None or self.fill_price is None or self.exec_qty <= 0.0:
+                raise ValueError("Filled hftbacktest evaluation requires ts_ns, price, exec_qty>0")
+            ttl_end_ns = self.plan.alert_ts_ns + self.plan.ttl_seconds * _NS_PER_SECOND
+            if not (self.plan.alert_ts_ns < self.fill_ts_ns <= ttl_end_ns):
+                raise ValueError(
+                    f"hftbacktest fill_ts_ns={self.fill_ts_ns} outside causal window "
+                    f"({self.plan.alert_ts_ns}, {ttl_end_ns}]"
+                )
+            if self.fill_price != self.plan.limit_price:
+                raise ValueError(
+                    f"hftbacktest fill_price={self.fill_price} must equal "
+                    f"limit_price={self.plan.limit_price}"
+                )
+        elif self.exec_qty != 0.0 or self.fill_ts_ns is not None or self.fill_price is not None:
+            raise ValueError("Unfilled hftbacktest evaluation must have zero exec_qty and null ts")
+        return self
+
+
 class MidpointAdverseSelectionSummary(BaseModel):
     """Polars-aggregated batch telemetry for fill rates, queue illusion, and adverse selection."""
 
@@ -932,24 +1089,8 @@ class MidpointPassiveShadowAdapter:
         strict_realized_net_bps: float | None = None,
         touch_realized_net_bps: float | None = None,
     ) -> MidpointFillEvaluation:
-        """Ingest a Polars SIP trade DataFrame (``ts_ns``, ``price``, ``size``, ``conditions``)."""
-        required_cols = {"ts_ns", "price", "size"}
-        missing = required_cols - set(trades_df.columns)
-        if missing:
-            raise ValueError(f"Polars trades DataFrame missing required columns: {sorted(missing)}")
-
-        has_conds = "conditions" in trades_df.columns
-        events: list[SipTradeEvent] = []
-        for row in trades_df.iter_rows(named=True):
-            conds = row["conditions"] if has_conds else ()
-            events.append(
-                SipTradeEvent(
-                    ts_ns=int(row["ts_ns"]),
-                    price=Decimal(str(row["price"])),
-                    size=Decimal(str(row["size"])),
-                    conditions=conds,
-                )
-            )
+        """Ingest a Pandera-validated Polars SIP trade DataFrame."""
+        events = _validate_and_extract_sip_trades_polars(trades_df)
         return self.evaluate_sip_trades(
             plan,
             events,
@@ -959,6 +1100,351 @@ class MidpointPassiveShadowAdapter:
             e0_baseline_classification=e0_baseline_classification,
             strict_realized_net_bps=strict_realized_net_bps,
             touch_realized_net_bps=touch_realized_net_bps,
+        )
+
+    def evaluate_sip_trades_hftbacktest(
+        self,
+        plan: MidpointShadowPlan,
+        trades: Sequence[SipTradeEvent] | pl.DataFrame,
+        *,
+        queue_model: HftBacktestQueueModel = "risk_adverse",
+        prob_queue_power: float = 2.0,
+        order_qty: float = 100.0,
+        initial_bid_qty: float = 100.0,
+        initial_ask_qty: float = 100.0,
+        resting_queue_at_limit_qty: float = 0.0,
+        feed_latency_ns: int = DEFAULT_FEED_LATENCY_NS,
+        order_entry_latency_ns: int = DEFAULT_ORDER_ENTRY_LATENCY_NS,
+        order_resp_latency_ns: int = DEFAULT_ORDER_RESP_LATENCY_NS,
+        use_intp_order_latency: bool = True,
+        partial_fill: bool = False,
+        maker_fee_rate: float = 0.0,
+        taker_fee_rate: float = 0.0004,
+        reject_pre_alert_trades: bool = False,
+        tape_end_ts_ns: int | None = None,
+        e0_baseline_net_bps: float | None = None,
+        e0_baseline_classification: str | None = None,
+        strict_realized_net_bps: float | None = None,
+        touch_realized_net_bps: float | None = None,
+    ) -> HftBacktestShadowEvaluation:
+        """Replay a Track-2 midpoint passive GTX limit order in pinned Rust ``hftbacktest``."""
+        risk_sha = verify_risk_kernel_sha256(self._risk_path)
+
+        if queue_model not in ("risk_adverse", "power_prob", "log_prob"):
+            raise ValueError(f"Unsupported hftbacktest queue_model {queue_model!r}")
+        if not math.isfinite(prob_queue_power) or prob_queue_power <= 0.0:
+            raise ValueError(f"prob_queue_power must be finite and > 0, got {prob_queue_power!r}")
+        for name, val in (
+            ("order_qty", order_qty),
+            ("initial_bid_qty", initial_bid_qty),
+            ("initial_ask_qty", initial_ask_qty),
+        ):
+            if not math.isfinite(val) or val <= 0.0:
+                raise ValueError(f"{name} must be finite and > 0, got {val!r}")
+        if not math.isfinite(resting_queue_at_limit_qty) or resting_queue_at_limit_qty < 0.0:
+            raise ValueError(
+                "resting_queue_at_limit_qty must be finite and >= 0, "
+                f"got {resting_queue_at_limit_qty!r}"
+            )
+        for name, lat in (
+            ("feed_latency_ns", feed_latency_ns),
+            ("order_entry_latency_ns", order_entry_latency_ns),
+            ("order_resp_latency_ns", order_resp_latency_ns),
+        ):
+            if lat < 0:
+                raise ValueError(f"{name} must be >= 0, got {lat!r}")
+        if not math.isfinite(maker_fee_rate) or maker_fee_rate < 0.0:
+            raise ValueError(
+                f"Zero maker rebate lock violated: maker_fee_rate must be >= 0.0, "
+                f"got {maker_fee_rate!r}"
+            )
+        if not math.isfinite(taker_fee_rate) or taker_fee_rate < 0.0:
+            raise ValueError(f"taker_fee_rate must be finite and >= 0.0, got {taker_fee_rate!r}")
+
+        events: Sequence[SipTradeEvent] = (
+            _validate_and_extract_sip_trades_polars(trades)
+            if isinstance(trades, pl.DataFrame)
+            else trades
+        )
+        baseline = self.evaluate_sip_trades(
+            plan,
+            events,
+            reject_pre_alert_trades=reject_pre_alert_trades,
+            tape_end_ts_ns=tape_end_ts_ns,
+            e0_baseline_net_bps=e0_baseline_net_bps,
+            e0_baseline_classification=e0_baseline_classification,
+            strict_realized_net_bps=strict_realized_net_bps,
+            touch_realized_net_bps=touch_realized_net_bps,
+        )
+
+        qm_label = (
+            "RiskAdverseQueueModel"
+            if queue_model == "risk_adverse"
+            else (
+                f"PowerProbQueueModel(n={prob_queue_power:g})"
+                if queue_model == "power_prob"
+                else "LogProbQueueModel"
+            )
+        )
+        exch_label: Literal["NoPartialFillExchange", "PartialFillExchange"] = (
+            "PartialFillExchange" if partial_fill else "NoPartialFillExchange"
+        )
+        lat_label = (
+            f"IntpOrderLatency({int(order_entry_latency_ns)}ns/{int(order_resp_latency_ns)}ns)"
+            if use_intp_order_latency
+            else f"ConstantLatency({int(order_entry_latency_ns)}ns/{int(order_resp_latency_ns)}ns)"
+        )
+        hft_ver = _installed_hftbacktest_version()
+
+        if plan.status != "TRACK2_SHADOW_PLAN_READY":
+            return HftBacktestShadowEvaluation(
+                hftbacktest_version=hft_ver,
+                plan=plan,
+                baseline_evaluation=baseline,
+                status=baseline.status,
+                queue_model=qm_label,
+                exchange_model=exch_label,
+                latency_model=lat_label,
+                tick_size=HFTBACKTEST_SUBPENNY_TICK_SIZE,
+                order_qty=float(order_qty),
+                maker_fee_rate=float(maker_fee_rate),
+                taker_fee_rate=float(taker_fee_rate),
+                events_replayed=0,
+                order_submitted=False,
+                filled=False,
+                partially_filled=False,
+                exec_qty=0.0,
+                fill_ratio=0.0,
+                reconciles_with_strict_through=True,
+                reconciles_with_at_or_through=True,
+                divergence_reason=None,
+                risk_kernel_sha256=risk_sha,
+            )
+
+        limit_px = plan.limit_price
+        if limit_px is None:
+            raise ValueError("TRACK2_SHADOW_PLAN_READY requires non-null limit_price")
+
+        alert_ts_ns = plan.alert_ts_ns
+        ttl_end_ns = alert_ts_ns + plan.ttl_seconds * _NS_PER_SECOND
+        qualifying_trades = [
+            tr
+            for tr in events
+            if alert_ts_ns < tr.ts_ns <= ttl_end_ns
+            and tr.price > _ZERO
+            and tr.size > _ZERO
+            and not any(c in EXCLUDED_SIP_TRADE_CONDITIONS for c in tr.conditions)
+        ]
+
+        if not qualifying_trades:
+            return HftBacktestShadowEvaluation(
+                hftbacktest_version=hft_ver,
+                plan=plan,
+                baseline_evaluation=baseline,
+                status="TRACK2_SHADOW_EVALUATED",
+                queue_model=qm_label,
+                exchange_model=exch_label,
+                latency_model=lat_label,
+                tick_size=HFTBACKTEST_SUBPENNY_TICK_SIZE,
+                order_qty=float(order_qty),
+                maker_fee_rate=float(maker_fee_rate),
+                taker_fee_rate=float(taker_fee_rate),
+                events_replayed=0,
+                order_submitted=False,
+                filled=False,
+                partially_filled=False,
+                exec_qty=0.0,
+                fill_ratio=0.0,
+                reconciles_with_strict_through=not baseline.strict_through.filled,
+                reconciles_with_at_or_through=not baseline.at_or_through.filled,
+                divergence_reason="NO_QUALIFYING_TRADES_IN_TTL",
+                risk_kernel_sha256=risk_sha,
+            )
+
+        # Lazily import Rust hftbacktest + NumPy so ADR-0026 cold imports stay lightweight.
+        import hftbacktest as hft
+        import numpy as np
+        from hftbacktest.order import PARTIALLY_FILLED
+
+        base_ev = hft.EXCH_EVENT | hft.LOCAL_EVENT
+        nbbo_local_ts = min(plan.nbbo_ts_ns + int(feed_latency_ns), alert_ts_ns)
+        rows: list[tuple[int, int, int, float, float]] = [
+            (
+                hft.DEPTH_EVENT | base_ev | hft.BUY_EVENT,
+                plan.nbbo_ts_ns,
+                nbbo_local_ts,
+                float(plan.nbbo_bid),
+                float(initial_bid_qty),
+            ),
+            (
+                hft.DEPTH_EVENT | base_ev | hft.SELL_EVENT,
+                plan.nbbo_ts_ns,
+                nbbo_local_ts,
+                float(plan.nbbo_ask),
+                float(initial_ask_qty),
+            ),
+        ]
+        if resting_queue_at_limit_qty > 0.0 and limit_px > plan.nbbo_bid:
+            rows.append(
+                (
+                    hft.DEPTH_EVENT | base_ev | hft.BUY_EVENT,
+                    plan.nbbo_ts_ns,
+                    nbbo_local_ts,
+                    float(limit_px),
+                    float(resting_queue_at_limit_qty),
+                )
+            )
+        limit_tick = round(float(limit_px) / HFTBACKTEST_SUBPENNY_TICK_SIZE)
+        for tr in qualifying_trades:
+            tr_side = hft.SELL_EVENT if tr.price <= plan.nbbo_midpoint else hft.BUY_EVENT
+            tr_px_f = float(tr.price)
+            tr_tick = round(tr_px_f / HFTBACKTEST_SUBPENNY_TICK_SIZE)
+            if tr.price > limit_px and tr_tick <= limit_tick:
+                tr_px_f = (limit_tick + 1) * HFTBACKTEST_SUBPENNY_TICK_SIZE
+            elif tr.price < limit_px and tr_tick >= limit_tick:
+                tr_px_f = max(
+                    HFTBACKTEST_SUBPENNY_TICK_SIZE,
+                    (limit_tick - 1) * HFTBACKTEST_SUBPENNY_TICK_SIZE,
+                )
+            rows.append(
+                (
+                    hft.TRADE_EVENT | base_ev | tr_side,
+                    tr.ts_ns,
+                    tr.ts_ns + int(feed_latency_ns),
+                    tr_px_f,
+                    float(tr.size),
+                )
+            )
+
+        ev: Any = np.zeros(len(rows), dtype=hft.event_dtype)
+        for idx, (ev_flag, exch_ts, local_ts, px_f, qty_f) in enumerate(rows):
+            ev[idx]["ev"] = ev_flag
+            ev[idx]["exch_ts"] = exch_ts
+            ev[idx]["local_ts"] = local_ts
+            ev[idx]["px"] = px_f
+            ev[idx]["qty"] = qty_f
+        ev = np.ascontiguousarray(ev[np.argsort(ev["exch_ts"], kind="mergesort")])
+
+        engine_start = int(ev[0]["exch_ts"])
+        t0_local = int(ev[0]["local_ts"])
+        max_ack_drain_ns = (
+            max(int(feed_latency_ns), int(round(order_resp_latency_ns * 1.15))) + 1_000
+        )
+        t_end_local = max(int(ev[-1]["local_ts"]), ttl_end_ns + max_ack_drain_ns)
+
+        asset = (
+            hft.BacktestAsset()
+            .linear_asset(1.0)
+            .tick_size(HFTBACKTEST_SUBPENNY_TICK_SIZE)
+            .lot_size(1.0)
+        )
+        if use_intp_order_latency:
+            lat_arr = _build_hft_intp_order_latency_array(
+                t0_local,
+                t_end_local,
+                entry_latency_ns=order_entry_latency_ns,
+                resp_latency_ns=order_resp_latency_ns,
+            )
+            asset = asset.intp_order_latency(lat_arr)
+        else:
+            asset = asset.constant_order_latency(
+                int(order_entry_latency_ns),
+                int(order_resp_latency_ns),
+            )
+        if queue_model == "risk_adverse":
+            asset = asset.risk_adverse_queue_model()
+        elif queue_model == "power_prob":
+            asset = asset.power_prob_queue_model(float(prob_queue_power))
+        else:
+            asset = asset.log_prob_queue_model()
+        asset = asset.partial_fill_exchange() if partial_fill else asset.no_partial_fill_exchange()
+        asset = asset.trading_value_fee_model(float(maker_fee_rate), float(taker_fee_rate)).data(ev)
+
+        hbt = hft.HashMapMarketDepthBacktest([asset])
+        try:
+            init_rc = int(hbt.elapse(max(0, alert_ts_ns - engine_start)))
+            submit_rc = int(
+                hbt.submit_buy_order(
+                    0, 1, float(limit_px), float(order_qty), hft.GTX, hft.LIMIT, True
+                )
+            )
+            submit_ts = int(hbt.current_timestamp)
+            final_rc = int(hbt.elapse(max(0, (ttl_end_ns + max_ack_drain_ns) - submit_ts)))
+            order = hbt.orders(0).get(1)
+
+            exec_qty = 0.0
+            if order is not None and int(order.status) in (
+                int(hft.NEW),
+                int(hft.FILLED),
+                int(hft.CANCELED),
+                int(PARTIALLY_FILLED),
+            ):
+                cum = float(order.qty) - float(order.leaves_qty)
+                exec_qty = cum if math.isfinite(cum) and cum > 0.0 else 0.0
+
+            fully_filled = bool(
+                order is not None and int(order.status) == int(hft.FILLED) and exec_qty > 0.0
+            )
+            filled = bool(exec_qty > 0.0)
+            partially_filled = bool(filled and not fully_filled)
+            order_submitted = bool(submit_rc == 0 or filled)
+            fill_ratio = round(min(1.0, exec_qty / float(order_qty)), 6) if filled else 0.0
+
+            fill_ts_ns: int | None = None
+            fill_ts_utc: datetime | None = None
+            fill_latency_ms: float | None = None
+            fill_price: Decimal | None = None
+            if filled and order is not None:
+                raw_ts = int(order.exch_timestamp)
+                fill_ts_ns = raw_ts
+                fill_ts_utc = ns_to_utc_datetime(raw_ts)
+                fill_latency_ms = round((raw_ts - alert_ts_ns) / _NS_PER_MS, 4)
+                raw_px_dec = _quant4(Decimal(str(round(float(order.exec_price), 4))))
+                fill_price = limit_px if raw_px_dec == limit_px else raw_px_dec
+        finally:
+            hbt.close()
+
+        reconciles_strict = filled == baseline.strict_through.filled
+        reconciles_touch = filled == baseline.at_or_through.filled
+        divergence_reason: str | None = None
+        if filled and not baseline.strict_through.filled and baseline.at_or_through.filled:
+            divergence_reason = "HFTBACKTEST_QUEUE_CONSUMED_AT_TOUCH"
+        elif not filled and baseline.at_or_through.filled and not baseline.strict_through.filled:
+            divergence_reason = "HFTBACKTEST_QUEUE_AHEAD_BLOCKED_TOUCH"
+        elif not filled and baseline.strict_through.filled:
+            divergence_reason = "HFTBACKTEST_LATENCY_OR_QUEUE_MISSED_THROUGH"
+        elif filled and not baseline.at_or_through.filled:
+            divergence_reason = "HFTBACKTEST_UNEXPECTED_FILL_WITHOUT_TOUCH"
+
+        return HftBacktestShadowEvaluation(
+            hftbacktest_version=hft_ver,
+            plan=plan,
+            baseline_evaluation=baseline,
+            status="TRACK2_SHADOW_EVALUATED",
+            queue_model=qm_label,
+            exchange_model=exch_label,
+            latency_model=lat_label,
+            tick_size=HFTBACKTEST_SUBPENNY_TICK_SIZE,
+            order_qty=float(order_qty),
+            maker_fee_rate=float(maker_fee_rate),
+            taker_fee_rate=float(taker_fee_rate),
+            events_replayed=len(ev),
+            initial_elapse_rc=init_rc,
+            order_submit_rc=submit_rc,
+            final_elapse_rc=final_rc,
+            order_submitted=order_submitted,
+            filled=filled,
+            partially_filled=partially_filled,
+            exec_qty=exec_qty,
+            fill_ratio=fill_ratio,
+            fill_price=fill_price,
+            fill_ts_ns=fill_ts_ns,
+            fill_ts_utc=fill_ts_utc,
+            fill_latency_ms=fill_latency_ms,
+            reconciles_with_strict_through=reconciles_strict,
+            reconciles_with_at_or_through=reconciles_touch,
+            divergence_reason=divergence_reason,
+            risk_kernel_sha256=risk_sha,
         )
 
 
@@ -1317,8 +1803,12 @@ class MidpointShadowTelemetryStore:
 
 
 __all__ = [
+    "DEFAULT_FEED_LATENCY_NS",
+    "DEFAULT_ORDER_ENTRY_LATENCY_NS",
+    "DEFAULT_ORDER_RESP_LATENCY_NS",
     "EXCLUDED_SIP_TRADE_CONDITIONS",
     "EXPECTED_RISK_KERNEL_SHA256",
+    "HFTBACKTEST_SUBPENNY_TICK_SIZE",
     "LIVE_EXECUTION_ENABLED",
     "MAC_BROKER_PORTS",
     "ORDER_ELIGIBLE",
@@ -1336,6 +1826,8 @@ __all__ = [
     "WAVE30_B0_T1_ARM_BPS",
     "WAVE30_B0_T1_LOCK_BPS",
     "CausalNbboQuote",
+    "HftBacktestQueueModel",
+    "HftBacktestShadowEvaluation",
     "MidpointAdverseSelectionSummary",
     "MidpointFillEvaluation",
     "MidpointFillModeOutcome",

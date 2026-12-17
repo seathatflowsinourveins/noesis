@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import ast
+import subprocess
+import sys
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import duckdb
 import polars as pl
@@ -642,3 +644,197 @@ def test_risk_kernel_sha256_tamper_block_and_zero_asserts_in_src(tmp_path: Path)
     tree = ast.parse(src_path.read_text(encoding="utf-8"), filename=str(src_path))
     assert_nodes = [node for node in ast.walk(tree) if isinstance(node, ast.Assert)]
     assert assert_nodes == [], f"Found forbidden assert statements in {src_path}: {assert_nodes}"
+
+
+def test_pandera_polars_schema_validation_fail_closed() -> None:
+    adapter = mps.MidpointPassiveShadowAdapter(mps.MidpointShadowConfig(shadow_opt_in=True))
+    plan = adapter.build_shadow_plan(_make_alert(event_id="ev-pa", bid="5.10", ask="5.14"))
+
+    # Missing required column -> Pandera SchemaError wrapped as ValueError
+    with pytest.raises(ValueError, match="Pandera SIP trades DataFrame schema validation failed"):
+        adapter.evaluate_sip_trades_polars(
+            plan,
+            pl.DataFrame({"ts_ns": [_BASE_ALERT_NS + _NS], "price": [5.11]}),
+        )
+
+    # Null price -> Pandera nullable=False rejection
+    with pytest.raises(ValueError, match="Pandera SIP trades DataFrame schema validation failed"):
+        adapter.evaluate_sip_trades_polars(
+            plan,
+            pl.DataFrame({"ts_ns": [_BASE_ALERT_NS + _NS], "price": [None], "size": [100]}),
+        )
+
+    # Non-positive ts_ns -> Pandera Check.gt(0) rejection
+    with pytest.raises(ValueError, match="Pandera SIP trades DataFrame schema validation failed"):
+        adapter.evaluate_sip_trades_polars(
+            plan,
+            pl.DataFrame({"ts_ns": [0], "price": [5.11], "size": [100]}),
+        )
+
+
+def test_hftbacktest_rust_queue_latency_and_subpenny_reconciliation() -> None:
+    adapter = mps.MidpointPassiveShadowAdapter(mps.MidpointShadowConfig(shadow_opt_in=True))
+
+    # 1. Track 1 blocked & opt-in disabled NEVER submit or fill in Rust hftbacktest
+    t1_plan = adapter.build_shadow_plan(
+        _make_alert(
+            event_id="hft-t1",
+            symbol="RIVN",
+            track=mps.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+            bid="18.37",
+            ask="18.38",
+        )
+    )
+    t1_res = adapter.evaluate_sip_trades_hftbacktest(
+        t1_plan,
+        [
+            mps.SipTradeEvent(
+                ts_ns=_BASE_ALERT_NS + _NS, price=Decimal("18.00"), size=Decimal("500")
+            )
+        ],
+    )
+    assert t1_res.engine == "hftbacktest"
+    assert t1_res.status == "TRACK1_AGGRESSIVE_ONLY_PASSIVE_BLOCKED"
+    assert t1_res.order_submitted is False
+    assert t1_res.filled is False
+    assert t1_res.events_replayed == 0
+    assert t1_res.paper_only is True
+    assert t1_res.order_eligible is False
+
+    disabled_plan = mps.MidpointPassiveShadowAdapter().build_shadow_plan(
+        _make_alert(event_id="hft-disabled", bid="5.10", ask="5.14")
+    )
+    dis_res = adapter.evaluate_sip_trades_hftbacktest(disabled_plan, [])
+    assert dis_res.status == "SHADOW_OPT_IN_DISABLED"
+    assert dis_res.order_submitted is False
+    assert dis_res.filled is False
+
+    # 2. RIVN sub-penny 18.3701 AND 5-decimal 18.37001 MUST NOT alias onto limit 18.37
+    rivn_plan = adapter.build_shadow_plan(
+        _make_alert(event_id="hft-rivn-sub", symbol="RIVN", bid="18.37", ask="18.38")
+    )
+    rivn_res = adapter.evaluate_sip_trades_hftbacktest(
+        rivn_plan,
+        [
+            mps.SipTradeEvent(
+                ts_ns=_BASE_ALERT_NS + 2 * _NS, price=Decimal("18.3701"), size=Decimal("500")
+            ),
+            mps.SipTradeEvent(
+                ts_ns=_BASE_ALERT_NS + 4 * _NS, price=Decimal("18.37001"), size=Decimal("500")
+            ),
+        ],
+    )
+    assert rivn_res.filled is False
+    assert rivn_res.reconciles_with_strict_through is True
+    assert rivn_res.reconciles_with_at_or_through is True
+    assert rivn_res.tick_size == mps.HFTBACKTEST_SUBPENNY_TICK_SIZE
+
+    # 3. Odd-cent bid touch (limit=18.37 == bid, initial_bid_qty=100 ahead):
+    #    100-share print is blocked by queue ahead (RiskAdverseQueueModel); 200-share print fills!
+    touch_blocked = adapter.evaluate_sip_trades_hftbacktest(
+        rivn_plan,
+        [
+            mps.SipTradeEvent(
+                ts_ns=_BASE_ALERT_NS + 3 * _NS, price=Decimal("18.37"), size=Decimal("100")
+            )
+        ],
+        queue_model="risk_adverse",
+        initial_bid_qty=100.0,
+        order_qty=100.0,
+    )
+    assert touch_blocked.filled is False
+    assert touch_blocked.reconciles_with_strict_through is True
+    assert touch_blocked.reconciles_with_at_or_through is False
+    assert touch_blocked.divergence_reason == "HFTBACKTEST_QUEUE_AHEAD_BLOCKED_TOUCH"
+
+    touch_consumed = adapter.evaluate_sip_trades_hftbacktest(
+        rivn_plan,
+        [
+            mps.SipTradeEvent(
+                ts_ns=_BASE_ALERT_NS + 3 * _NS, price=Decimal("18.37"), size=Decimal("200")
+            )
+        ],
+        queue_model="risk_adverse",
+        initial_bid_qty=100.0,
+        order_qty=100.0,
+    )
+    assert touch_consumed.filled is True
+    assert touch_consumed.exec_qty == 100.0
+    assert touch_consumed.fill_price == Decimal("18.37")
+    assert touch_consumed.fill_latency_ms == 3000.0
+    assert touch_consumed.reconciles_with_strict_through is False
+    assert touch_consumed.reconciles_with_at_or_through is True
+    assert touch_consumed.divergence_reason == "HFTBACKTEST_QUEUE_CONSUMED_AT_TOUCH"
+
+    # 4. Strict-through fill via Polars DataFrame across queue models & exact +15s TTL boundary
+    t2_plan = adapter.build_shadow_plan(_make_alert(event_id="hft-t2", bid="5.10", ask="5.14"))
+    df_through = pl.DataFrame(
+        {
+            "ts_ns": [_BASE_ALERT_NS + 15 * _NS],
+            "price": ["5.11"],
+            "size": ["100"],
+            "conditions": [["@"]],
+        }
+    )
+    queue_models: tuple[mps.HftBacktestQueueModel, ...] = ("risk_adverse", "power_prob", "log_prob")
+    for qm in queue_models:
+        res = adapter.evaluate_sip_trades_hftbacktest(
+            t2_plan,
+            df_through,
+            queue_model=qm,
+            use_intp_order_latency=(qm == "risk_adverse"),
+        )
+        assert res.filled is True
+        assert res.exec_qty == 100.0
+        assert res.fill_ratio == 1.0
+        assert res.fill_price == Decimal("5.12")
+        assert res.fill_latency_ms == 15000.0
+        assert res.reconciles_with_strict_through is True
+        assert res.reconciles_with_at_or_through is True
+        assert res.divergence_reason is None
+        assert res.hftbacktest_version != "unknown"
+
+    # 5. Latency physics: trade at +50us arrives BEFORE 100us order entry latency -> unfilled!
+    too_early = adapter.evaluate_sip_trades_hftbacktest(
+        t2_plan,
+        [
+            mps.SipTradeEvent(
+                ts_ns=_BASE_ALERT_NS + 50_000, price=Decimal("5.11"), size=Decimal("100")
+            ),
+            mps.SipTradeEvent(
+                ts_ns=_BASE_ALERT_NS + 15 * _NS, price=Decimal("5.20"), size=Decimal("100")
+            ),
+        ],
+        order_entry_latency_ns=100_000,
+        order_resp_latency_ns=100_000,
+    )
+    assert too_early.filled is False
+    assert too_early.baseline_evaluation.strict_through.filled is True
+    assert too_early.divergence_reason == "HFTBACKTEST_LATENCY_OR_QUEUE_MISSED_THROUGH"
+
+    # 6. Zero maker rebate lock & invalid params fail closed
+    with pytest.raises(ValueError, match="Zero maker rebate lock violated"):
+        adapter.evaluate_sip_trades_hftbacktest(t2_plan, [], maker_fee_rate=-0.0001)
+    with pytest.raises(ValueError, match="Unsupported hftbacktest queue_model"):
+        adapter.evaluate_sip_trades_hftbacktest(
+            t2_plan,
+            [],
+            queue_model=cast(Any, "custom_fake"),
+        )
+
+
+def test_adr0026_cold_import_stays_free_of_hftbacktest_and_pandera() -> None:
+    """ADR-0026: importing midpoint_passive_shadow must not eagerly load hftbacktest or pandera."""
+    code = (
+        "import sys; "
+        "import tier0_sota.tv.midpoint_passive_shadow; "
+        "loaded = sorted(m for m in sys.modules if m.split('.')[0] in ('hftbacktest', 'pandera')); "
+        "print(','.join(loaded))"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == ""

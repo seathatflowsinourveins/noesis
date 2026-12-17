@@ -595,10 +595,10 @@ why = "Enforces strict zero-self-invention admission verification against upstre
 
 [files."src/tier0_sota/tv/midpoint_passive_shadow.py"]
 how = "integrate"
-upstream = "duckdb"
-secondary_upstreams = ["polars", "pydantic", "numpy"]
-feature = "Opt-in Track-2 midpoint-passive (E2_MID_15S + B0) shadow telemetry adapter and locked-down DuckDB store with strict-through vs at-or-through queue-priority fill illusion tracking, Track-1 fail-closed TRACK1_AGGRESSIVE_ONLY_PASSIVE_BLOCKED enforcement, and sealed holdout firewall (paper_only=True, order_eligible=False)"
-why = "Evaluates Track-2 passive midpoint execution strictly in shadow telemetry using pinned DuckDB, Polars, Pydantic v2, and NumPy without mutating live/paper execution defaults"
+upstream = "hftbacktest"
+secondary_upstreams = ["duckdb", "polars", "pandera", "pydantic", "numpy"]
+feature = "Opt-in Track-2 midpoint-passive (E2_MID_15S + B0) shadow telemetry adapter, Rust hftbacktest==2.4.4 L1 queue/latency passive GTX replay engine (sub-penny 0.0001 tick precision, RiskAdverse/PowerProb/LogProb queue models, IntpOrderLatency), Pandera Polars SIP schema gate, and locked-down DuckDB store with Track-1 fail-closed enforcement and sealed holdout firewall (paper_only=True, order_eligible=False)"
+why = "Delegates Track-2 passive midpoint queue/latency execution replay, DataFrame schema validation, and locked-down telemetry storage to pinned Rust hftbacktest, Pandera, Polars, DuckDB, Pydantic v2, and NumPy without mutating live/paper execution defaults"
 
 [files."src/tier0_sota/tv/dec16_live_capture_adapter.py"]
 how = "integrate"
