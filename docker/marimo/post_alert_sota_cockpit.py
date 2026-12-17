@@ -442,12 +442,125 @@ def _(
         gap=0.6,
     )
 
+    # ── View 5: Midpoint Shadow & Direct-Upstream Convergence Scoreboard ──────
+    _ms = snapshot.midpoint_shadow
+    _feed_caption = (
+        f"Source: {_ms.live_feed_source} | Events: {_ms.live_events_total} "
+        f"(T1 blk={_ms.live_track1_blocked_n}, T2 eval={_ms.live_track2_evaluated_n})"
+        if _ms.live_feed_status == "CONNECTED_READ_ONLY"
+        else "Live shadow feed: UNAVAILABLE (fail-closed; OOS reference shown)"
+    )
+    _shadow_banner = mo.callout(
+        mo.plain_text(
+            f"EXECUTION ASYMMETRY & MIDPOINT SHADOW ({_ms.promotion_verdict})\n"
+            f"Track 1: {_ms.track1_execution_policy} | "
+            f"Track 2: {_ms.track2_policy_id} (opt-in shadow)\n"
+            f"paper_only={_ms.paper_only} | order_eligible={_ms.order_eligible} | "
+            f"{_feed_caption}"
+        ),
+        kind="warn",
+    )
+    _shadow_stats = mo.vstack(
+        [
+            mo.hstack(
+                [
+                    mo.stat(
+                        value="T1 FORBIDDEN",
+                        label="Track 1 Passive Entry",
+                        caption="TRACK1_PASSIVE_ENTRY_FORBIDDEN | Aggressive-only",
+                        bordered=True,
+                    ),
+                    mo.stat(
+                        value=f"+{_ms.oos_paired_lift_bps:.2f} bps",
+                        label="Track 2 E2_MID_15S + B0 OOS Lift",
+                        caption=(
+                            f"95% CI [+{_ms.oos_paired_lift_ci95_low_bps:.2f}, "
+                            f"+{_ms.oos_paired_lift_ci95_high_bps:.2f}] | "
+                            f"{_ms.oos_fill_rate_pct:.1f}% fill | "
+                            f"{_ms.oos_effective_rt_cost_bps:.2f}bp RT"
+                        ),
+                        bordered=True,
+                    ),
+                ],
+                widths="equal",
+                gap=0.75,
+            ),
+            mo.hstack(
+                [
+                    mo.stat(
+                        value="2,771 -> 111 / 136",
+                        label="Direct Upstream Pine LOC (V1 / V2)",
+                        caption="-96.0% V1 (ac85d66c) / -95.1% V2 (bf4f0a7b) | 22->0 custom",
+                        bordered=True,
+                    ),
+                    mo.stat(
+                        value="142 -> 13 Slots",
+                        label="Plot Slots & Live TV Paper Parity",
+                        caption="-90.85% slots | 0 CDP :9223 | TV Paper ($100k) 4/4 upstream",
+                        bordered=True,
+                    ),
+                ],
+                widths="equal",
+                gap=0.75,
+            ),
+        ],
+        gap=0.75,
+    )
+    view5_body = mo.vstack(
+        [
+            _shadow_banner,
+            _shadow_stats,
+            mo.plain_text(
+                "Track 1 vs Track 2 Execution Asymmetry & W39D Midpoint Shadow Telemetry\n"
+                "(Pre-registered E2_MID_15S + B0 OOS baseline + fail-closed live feed)"
+            ),
+            mo.ui.table(
+                snapshot.midpoint_shadow_df,
+                selection=None,
+                pagination=False,
+                wrapped_columns=["policy", "oos_reference", "live_shadow_feed", "verdict"],
+                column_widths={
+                    "track": 95,
+                    "policy": 225,
+                    "oos_reference": 185,
+                    "live_shadow_feed": 125,
+                    "verdict": 100,
+                },
+            ),
+            mo.plain_text(
+                "Direct SOTA Upstream Legacy Retirement & Live TV Paper Parity Scoreboard\n"
+                "(W39E verified 22->0 custom blocks | 0 active CDP :9223 | W39A 4/4 TV)"
+            ),
+            mo.ui.table(
+                snapshot.upstream_retirement_scoreboard_df,
+                selection=None,
+                pagination=False,
+                wrapped_columns=[
+                    "surface",
+                    "legacy_main",
+                    "direct_upstream_target",
+                    "reduction_delta",
+                    "status",
+                ],
+                column_widths={
+                    "surface": 175,
+                    "legacy_main": 140,
+                    "direct_upstream_target": 170,
+                    "reduction_delta": 140,
+                    "status": 110,
+                },
+            ),
+        ],
+        gap=0.6,
+    )
+
     tabs = mo.ui.tabs(
         {
             "Universe Ranker": view1_body,
             "After-Alert & Gate": view2_body,
             "Rule-612 & Safety": view3_body,
             "TV Upstream / ta14": view4_body,
+            "Midpoint & Upstream": view5_body,
         }
     )
     mo.output.replace(tabs)

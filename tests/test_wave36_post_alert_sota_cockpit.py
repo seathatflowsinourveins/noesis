@@ -545,6 +545,8 @@ def test_zero_asserts_ast_hygiene_and_marimo_notebook_contract() -> None:
     assert "app.run()" in app_src
     assert "UNVERIFIED (NO DATA)" in app_src
     assert 'pl.col("ofi_pressure").round(2).alias("ofi")' in app_src
+    assert '"Midpoint & Upstream": view5_body' in app_src
+    assert "TRACK1_PASSIVE_ENTRY_FORBIDDEN" in app_src
 
     marimo_bin = shutil.which("marimo")
     if marimo_bin is not None:
@@ -771,3 +773,122 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
     assert snap_fb.ranker_df["symbol"].to_list() == ["MSFT"]
     assert snap_fb.optuna_cpcv_df["folds"].to_list() == [3]
     assert snap_fb.optuna_cpcv_df["falsification_passed"].to_list() == [True]
+
+
+def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
+    tmp_path: Path,
+) -> None:
+    """Tab 5 exposes Track 1/2 asymmetry, W38A OOS baseline, UNAVAILABLE live feed & W39E board."""
+    data_root = _build_synthetic_data_root(tmp_path)
+    snap = cockpit.build_cockpit_snapshot(
+        data_root=data_root, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    ms = snap.midpoint_shadow
+    assert ms.paper_only is True
+    assert ms.live_execution_enabled is False
+    assert ms.semi_auto_confirmed is False
+    assert ms.order_eligible is False
+    assert ms.track1_execution_policy == "TRACK1_PASSIVE_ENTRY_FORBIDDEN"
+    assert ms.track2_policy_id == "E2_MID_15S_B0"
+    assert ms.promotion_verdict == "HOLD_PAPER_DEFAULTS_FROZEN"
+    assert ms.oos_paired_lift_bps == 13.54
+    assert ms.oos_paired_lift_ci95_low_bps == 1.83
+    assert ms.oos_paired_lift_ci95_high_bps == 23.61
+    assert ms.oos_fill_rate_pct == 67.2
+    assert ms.oos_effective_rt_cost_bps == 18.84
+    assert ms.oos_aggressive_rt_cost_bps == 33.30
+    assert ms.live_feed_status == "UNAVAILABLE"
+    assert ms.live_events_total is None
+
+    shadow_rows = {r["track"]: r for r in snap.midpoint_shadow_df.to_dicts()}
+    assert shadow_rows["T1 Mid/Large"]["policy"] == "TRACK1_PASSIVE_ENTRY_FORBIDDEN"
+    assert "UNAVAILABLE" in shadow_rows["T1 Mid/Large"]["live_shadow_feed"]
+    assert "+13.54bp" in shadow_rows["T2 Small-Cap"]["oos_reference"]
+    assert "67.2%" in shadow_rows["T2 Small-Cap"]["oos_reference"]
+    assert "UNAVAILABLE" in shadow_rows["T2 Small-Cap"]["live_shadow_feed"]
+    assert shadow_rows["T1 Mid/Large"]["verdict"] == "HOLD_FROZEN"
+    assert shadow_rows["T2 Small-Cap"]["verdict"] == "HOLD_FROZEN"
+
+    board = {r["surface"]: r for r in snap.upstream_retirement_scoreboard_df.to_dicts()}
+    assert board["Pine v6 Companion LOC"]["legacy_main"] == "2,771 LOC (4 files)"
+    assert "111 LOC V1" in board["Pine v6 Companion LOC"]["direct_upstream_target"]
+    assert "136 LOC V2" in board["Pine v6 Companion LOC"]["direct_upstream_target"]
+    assert board["Pine v6 Companion LOC"]["reduction_delta"] == "-96.0% / -95.1%"
+    assert board["Runtime Plot Slots"]["reduction_delta"] == "-129 (-90.85%)"
+    assert board["Custom Indicator Blocks"]["legacy_main"] == "22 custom blocks"
+    assert "0 custom indicators" in board["Custom Indicator Blocks"]["direct_upstream_target"]
+    assert "0 active hooks" in board["CDP :9223 Browser Hooks"]["direct_upstream_target"]
+    assert "Paper Trading ($100k)" in board["Live TV Layout 3 (W39A)"]["direct_upstream_target"]
+
+
+def test_tab5_midpoint_shadow_json_duckdb_and_corrupt_fail_closed(tmp_path: Path) -> None:
+    """Tab 5 ingests read-only W39D JSON/DuckDB shadow telemetry and fails closed on corruption."""
+    # Case A: JSON manifest with W39D fraction fields + exact 0.0 queue illusion preservation
+    m_json = tmp_path / "shadow_json" / "manifests"
+    _write_json(
+        m_json / "w39_midpoint_passive_shadow_manifest.json",
+        {
+            "schema_version": "tier0.w39-midpoint-passive-shadow.v1",
+            "summary": {
+                "total_events": 16,
+                "track1_blocked_n": 4,
+                "track2_evaluated_n": 12,
+                "strict_through_fill_rate": 0.672,
+                "at_or_through_fill_rate": 0.715,
+                "queue_priority_fill_rate_illusion": 0.0,
+                "mean_effective_rt_cost_bps": 18.84,
+            },
+        },
+    )
+    snap_j = cockpit.build_cockpit_snapshot(
+        data_root=tmp_path / "shadow_json", repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert snap_j.midpoint_shadow.live_feed_status == "CONNECTED_READ_ONLY"
+    assert snap_j.midpoint_shadow.live_events_total == 16
+    assert snap_j.midpoint_shadow.live_track1_blocked_n == 4
+    assert snap_j.midpoint_shadow.live_track2_evaluated_n == 12
+    assert snap_j.midpoint_shadow.live_strict_fill_rate_pct == 67.2
+    assert snap_j.midpoint_shadow.live_at_or_through_fill_rate_pct == 71.5
+    assert snap_j.midpoint_shadow.live_queue_illusion_pct == 0.0
+    assert snap_j.midpoint_shadow.live_mean_rt_cost_bps == 18.84
+
+    # Case B: Read-only DuckDB table w39_midpoint_passive_shadow_telemetry
+    m_db = tmp_path / "shadow_db" / "manifests"
+    m_db.mkdir(parents=True)
+    db_path = m_db / "w39_midpoint_passive_shadow.duckdb"
+    with duckdb.connect(str(db_path)) as conn:
+        conn.execute(
+            "CREATE TABLE w39_midpoint_passive_shadow_telemetry ("
+            "status VARCHAR, strict_through_filled BOOLEAN, "
+            "at_or_through_filled BOOLEAN, effective_rt_cost_bps DOUBLE)"
+        )
+        conn.execute(
+            "INSERT INTO w39_midpoint_passive_shadow_telemetry VALUES "
+            "('TRACK1_AGGRESSIVE_ONLY_PASSIVE_BLOCKED', false, false, NULL), "
+            "('TRACK2_SHADOW_EVALUATED', true, true, 18.50), "
+            "('TRACK2_SHADOW_EVALUATED', false, true, NULL)"
+        )
+    snap_db = cockpit.build_cockpit_snapshot(
+        data_root=tmp_path / "shadow_db", repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert snap_db.midpoint_shadow.live_feed_status == "CONNECTED_READ_ONLY"
+    assert snap_db.midpoint_shadow.live_events_total == 3
+    assert snap_db.midpoint_shadow.live_track1_blocked_n == 1
+    assert snap_db.midpoint_shadow.live_track2_evaluated_n == 2
+    assert snap_db.midpoint_shadow.live_strict_fill_rate_pct == 50.0
+    assert snap_db.midpoint_shadow.live_at_or_through_fill_rate_pct == 100.0
+    assert snap_db.midpoint_shadow.live_queue_illusion_pct == 50.0
+    assert snap_db.midpoint_shadow.live_mean_rt_cost_bps == 18.5
+
+    # Case C: Corrupt JSON fails closed to UNAVAILABLE with notice
+    m_bad = tmp_path / "shadow_bad" / "manifests"
+    m_bad.mkdir(parents=True)
+    (m_bad / "w39_midpoint_passive_shadow_manifest.json").write_text("{corrupt", encoding="utf-8")
+    snap_bad = cockpit.build_cockpit_snapshot(
+        data_root=tmp_path / "shadow_bad", repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert snap_bad.midpoint_shadow.live_feed_status == "UNAVAILABLE"
+    assert any(
+        "corrupt:w39_midpoint_passive_shadow_manifest.json" in n
+        for n in snap_bad.safety.degraded_notices
+    )

@@ -996,6 +996,301 @@ def build_tv_upstream_catalog_dfs(
     return pl.DataFrame(catalog_rows), pl.DataFrame(list(_TA14_UPGRADE_DIFF))
 
 
+MIDPOINT_SHADOW_SCHEMA_VERSION: Final[Literal["tier0.w39-midpoint-passive-shadow.v1"]] = (
+    "tier0.w39-midpoint-passive-shadow.v1"
+)
+TRACK1_EXECUTION_POLICY: Final[Literal["TRACK1_PASSIVE_ENTRY_FORBIDDEN"]] = (
+    "TRACK1_PASSIVE_ENTRY_FORBIDDEN"
+)
+TRACK2_SHADOW_POLICY_ID: Final[Literal["E2_MID_15S_B0"]] = "E2_MID_15S_B0"
+MIDPOINT_SHADOW_VERDICT: Final[Literal["HOLD_PAPER_DEFAULTS_FROZEN"]] = "HOLD_PAPER_DEFAULTS_FROZEN"
+
+# Verified Wave 39E / Wave 39A Direct SOTA Upstream Legacy Retirement Scoreboard
+_UPSTREAM_RETIREMENT_SCOREBOARD: Final[tuple[dict[str, str], ...]] = (
+    {
+        "surface": "Pine v6 Companion LOC",
+        "legacy_main": "2,771 LOC (4 files)",
+        "direct_upstream_target": "111 LOC V1 / 136 LOC V2",
+        "reduction_delta": "-96.0% / -95.1%",
+        "status": "SEALED",
+    },
+    {
+        "surface": "Runtime Plot Slots",
+        "legacy_main": "142 gross (63/64 pk)",
+        "direct_upstream_target": "13 / 64 (V1 & V2)",
+        "reduction_delta": "-129 (-90.85%)",
+        "status": "SEALED",
+    },
+    {
+        "surface": "Custom Indicator Blocks",
+        "legacy_main": "22 custom blocks",
+        "direct_upstream_target": "0 custom indicators",
+        "reduction_delta": "-22 (-100.0%)",
+        "status": "W36A_PRUNED",
+    },
+    {
+        "surface": "request.security* Calls",
+        "legacy_main": "36 calls",
+        "direct_upstream_target": "1 causal 2-idx HTF",
+        "reduction_delta": "-35 (-97.22%)",
+        "status": "SEALED",
+    },
+    {
+        "surface": "alertcondition / alert()",
+        "legacy_main": "48 ac / 17 alert()",
+        "reduction_delta": "-93.75% / -100%",
+        "direct_upstream_target": "3 display ac / 0 alert()",
+        "status": "SEALED",
+    },
+    {
+        "surface": "CDP :9223 Browser Hooks",
+        "legacy_main": "Banned",
+        "direct_upstream_target": "0 active hooks (denylist)",
+        "reduction_delta": "0 active CDP",
+        "status": "ZERO_CDP",
+    },
+    {
+        "surface": "Live TV Layout 3 (W39A)",
+        "legacy_main": "ALPACA_LIVE1 + 3 leg",
+        "direct_upstream_target": "Paper Trading ($100k) 4/4",
+        "reduction_delta": "0 live / 0 cust",
+        "status": "CV_VERIFIED",
+    },
+    {
+        "surface": "Rule-612 Risk Kernel",
+        "legacy_main": "Dup in 3/4 Pine",
+        "direct_upstream_target": "risk.py (ad8071dc...)",
+        "reduction_delta": "0 Pine risk math",
+        "status": "Z3_UNSAT",
+    },
+)
+
+
+class MidpointShadowStatus(BaseModel):
+    """Read-only Track 1/2 execution asymmetry & W39D midpoint shadow telemetry summary."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal["tier0.w39-midpoint-passive-shadow.v1"] = MIDPOINT_SHADOW_SCHEMA_VERSION
+    paper_only: Literal[True] = PAPER_ONLY
+    live_execution_enabled: Literal[False] = LIVE_EXECUTION_ENABLED
+    semi_auto_confirmed: Literal[False] = SEMI_AUTO_CONFIRMED
+    order_eligible: Literal[False] = ORDER_ELIGIBLE
+    track1_execution_policy: Literal["TRACK1_PASSIVE_ENTRY_FORBIDDEN"] = TRACK1_EXECUTION_POLICY
+    track2_policy_id: Literal["E2_MID_15S_B0"] = TRACK2_SHADOW_POLICY_ID
+    promotion_verdict: Literal["HOLD_PAPER_DEFAULTS_FROZEN"] = MIDPOINT_SHADOW_VERDICT
+    # Verified Wave 38A pre-wall untouched 2026 OOS reference baseline (never live order auth)
+    oos_paired_lift_bps: float = 13.54
+    oos_paired_lift_ci95_low_bps: float = 1.83
+    oos_paired_lift_ci95_high_bps: float = 23.61
+    oos_fill_rate_pct: float = 67.2
+    oos_effective_rt_cost_bps: float = 18.84
+    oos_aggressive_rt_cost_bps: float = 33.30
+    # Live opt-in shadow telemetry feed (fail-closed UNAVAILABLE when absent)
+    live_feed_status: Literal["CONNECTED_READ_ONLY", "UNAVAILABLE"]
+    live_feed_source: str | None
+    live_events_total: int | None
+    live_track1_blocked_n: int | None
+    live_track2_evaluated_n: int | None
+    live_strict_fill_rate_pct: float | None
+    live_at_or_through_fill_rate_pct: float | None
+    live_queue_illusion_pct: float | None
+    live_mean_rt_cost_bps: float | None
+
+
+def _read_midpoint_shadow_duckdb(db_path: Path) -> tuple[dict[str, Any] | None, str | None]:
+    """Read-only locked-down DuckDB summary of ``w39_midpoint_passive_shadow_telemetry``."""
+    if not db_path.is_file():
+        return None, None
+    try:
+        with duckdb.connect(
+            str(db_path),
+            read_only=True,
+            config=_build_readonly_duckdb_config(),
+        ) as conn:
+            conn.execute("SET python_enable_replacements = false")
+            conn.execute("SET lock_configuration = true")
+            tables = {str(r[0]) for r in conn.execute("SHOW TABLES").fetchall()}
+            if "w39_midpoint_passive_shadow_telemetry" not in tables:
+                return None, "missing_table:w39_midpoint_passive_shadow_telemetry"
+            row = conn.execute(
+                "SELECT "
+                "count(*), "
+                "coalesce(sum(CASE WHEN status = 'TRACK1_AGGRESSIVE_ONLY_PASSIVE_BLOCKED' "
+                "THEN 1 ELSE 0 END), 0), "
+                "coalesce(sum(CASE WHEN status = 'TRACK2_SHADOW_EVALUATED' "
+                "THEN 1 ELSE 0 END), 0), "
+                "coalesce(sum(CASE WHEN status = 'TRACK2_SHADOW_EVALUATED' "
+                "AND strict_through_filled THEN 1 ELSE 0 END), 0), "
+                "coalesce(sum(CASE WHEN status = 'TRACK2_SHADOW_EVALUATED' "
+                "AND at_or_through_filled THEN 1 ELSE 0 END), 0), "
+                "avg(CASE WHEN status = 'TRACK2_SHADOW_EVALUATED' "
+                "AND strict_through_filled THEN effective_rt_cost_bps END) "
+                "FROM w39_midpoint_passive_shadow_telemetry"
+            ).fetchone()
+            if row is None:
+                return None, None
+            total = int(row[0] or 0)
+            t1_blk = int(row[1] or 0)
+            t2_eval = int(row[2] or 0)
+            strict_n = int(row[3] or 0)
+            aot_n = int(row[4] or 0)
+            rt_cost = _safe_float(row[5])
+            strict_rate = round((strict_n / t2_eval) * 100.0, 2) if t2_eval > 0 else None
+            aot_rate = round((aot_n / t2_eval) * 100.0, 2) if t2_eval > 0 else None
+            illusion = (
+                round(aot_rate - strict_rate, 2)
+                if strict_rate is not None and aot_rate is not None
+                else None
+            )
+            return (
+                {
+                    "source": db_path.name,
+                    "total_events": total,
+                    "track1_blocked_n": t1_blk,
+                    "track2_evaluated_n": t2_eval,
+                    "strict_fill_rate_pct": strict_rate,
+                    "at_or_through_fill_rate_pct": aot_rate,
+                    "queue_illusion_pct": illusion,
+                    "mean_rt_cost_bps": round(rt_cost, 2) if rt_cost is not None else None,
+                },
+                None,
+            )
+    except Exception as exc:  # noqa: BLE001
+        return None, sanitize_display_text(f"corrupt:{db_path.name}:{type(exc).__name__}")
+
+
+def _extract_pct_metric(doc: Mapping[str, Any], pct_key: str, frac_key: str) -> float | None:
+    pct_val = _first_finite_float(doc, (pct_key,))
+    if pct_val is not None:
+        return round(pct_val, 2)
+    frac_val = _first_finite_float(doc, (frac_key,))
+    if frac_val is not None:
+        return round(frac_val * 100.0, 2)
+    return None
+
+
+def _parse_midpoint_shadow_json(
+    doc: Mapping[str, Any],
+    source_name: str,
+) -> dict[str, Any] | None:
+    summary = doc.get("summary") if isinstance(doc.get("summary"), Mapping) else doc
+    if not isinstance(summary, Mapping):
+        return None
+    raw_total = summary.get("total_events")
+    if type(raw_total) is not int or raw_total < 0:
+        return None
+    raw_t1 = summary.get("track1_blocked_n")
+    raw_t2 = summary.get("track2_evaluated_n")
+    strict_pct = _extract_pct_metric(summary, "strict_fill_rate_pct", "strict_through_fill_rate")
+    aot_pct = _extract_pct_metric(summary, "at_or_through_fill_rate_pct", "at_or_through_fill_rate")
+    illusion_pct = _extract_pct_metric(
+        summary, "queue_illusion_pct", "queue_priority_fill_rate_illusion"
+    )
+    if illusion_pct is None and strict_pct is not None and aot_pct is not None:
+        illusion_pct = round(aot_pct - strict_pct, 2)
+    rt_cost = _first_finite_float(summary, ("mean_effective_rt_cost_bps", "mean_rt_cost_bps"))
+    return {
+        "source": source_name,
+        "total_events": raw_total,
+        "track1_blocked_n": raw_t1 if type(raw_t1) is int and raw_t1 >= 0 else 0,
+        "track2_evaluated_n": raw_t2 if type(raw_t2) is int and raw_t2 >= 0 else 0,
+        "strict_fill_rate_pct": strict_pct,
+        "at_or_through_fill_rate_pct": aot_pct,
+        "queue_illusion_pct": illusion_pct,
+        "mean_rt_cost_bps": round(rt_cost, 2) if rt_cost is not None else None,
+    }
+
+
+def build_midpoint_shadow_status(
+    live_shadow_stats: Mapping[str, Any] | None = None,
+) -> MidpointShadowStatus:
+    """Build fail-closed ``MidpointShadowStatus`` separating OOS baseline from live feed."""
+    if not isinstance(live_shadow_stats, Mapping):
+        return MidpointShadowStatus(
+            live_feed_status="UNAVAILABLE",
+            live_feed_source=None,
+            live_events_total=None,
+            live_track1_blocked_n=None,
+            live_track2_evaluated_n=None,
+            live_strict_fill_rate_pct=None,
+            live_at_or_through_fill_rate_pct=None,
+            live_queue_illusion_pct=None,
+            live_mean_rt_cost_bps=None,
+        )
+    raw_total = live_shadow_stats.get("total_events")
+    raw_t1 = live_shadow_stats.get("track1_blocked_n")
+    raw_t2 = live_shadow_stats.get("track2_evaluated_n")
+    return MidpointShadowStatus(
+        live_feed_status="CONNECTED_READ_ONLY",
+        live_feed_source=sanitize_display_text(live_shadow_stats.get("source") or "shadow"),
+        live_events_total=raw_total if type(raw_total) is int else 0,
+        live_track1_blocked_n=raw_t1 if type(raw_t1) is int else 0,
+        live_track2_evaluated_n=raw_t2 if type(raw_t2) is int else 0,
+        live_strict_fill_rate_pct=_safe_float(live_shadow_stats.get("strict_fill_rate_pct")),
+        live_at_or_through_fill_rate_pct=_safe_float(
+            live_shadow_stats.get("at_or_through_fill_rate_pct")
+        ),
+        live_queue_illusion_pct=_safe_float(live_shadow_stats.get("queue_illusion_pct")),
+        live_mean_rt_cost_bps=_safe_float(live_shadow_stats.get("mean_rt_cost_bps")),
+    )
+
+
+def build_midpoint_shadow_and_upstream_dfs(
+    shadow_status: MidpointShadowStatus,
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Build Tab 5 Polars tables: Track 1/2 midpoint shadow asymmetry & W39E retirement board."""
+    live_connected = shadow_status.live_feed_status == "CONNECTED_READ_ONLY"
+    live_t1 = (
+        f"{shadow_status.live_track1_blocked_n} blocked"
+        if live_connected and shadow_status.live_track1_blocked_n is not None
+        else "UNAVAILABLE"
+    )
+    if live_connected and shadow_status.live_track2_evaluated_n is not None:
+        fill_txt = (
+            f"{shadow_status.live_strict_fill_rate_pct:.1f}%"
+            if shadow_status.live_strict_fill_rate_pct is not None
+            else "N/A"
+        )
+        rt_txt = (
+            f"{shadow_status.live_mean_rt_cost_bps:.2f}bp"
+            if shadow_status.live_mean_rt_cost_bps is not None
+            else "N/A"
+        )
+        live_t2 = f"n={shadow_status.live_track2_evaluated_n} | {fill_txt} | {rt_txt}"
+    else:
+        live_t2 = "UNAVAILABLE"
+
+    verdict_badge = (
+        "HOLD_FROZEN"
+        if shadow_status.promotion_verdict == "HOLD_PAPER_DEFAULTS_FROZEN"
+        else shadow_status.promotion_verdict
+    )
+    shadow_rows = [
+        {
+            "track": "T1 Mid/Large",
+            "policy": shadow_status.track1_execution_policy,
+            "oos_reference": "Aggressive-only (RIVN +648bp)",
+            "live_shadow_feed": live_t1,
+            "verdict": verdict_badge,
+        },
+        {
+            "track": "T2 Small-Cap",
+            "policy": shadow_status.track2_policy_id,
+            "oos_reference": (
+                f"+{shadow_status.oos_paired_lift_bps:.2f}bp "
+                f"[+{shadow_status.oos_paired_lift_ci95_low_bps:.2f}, "
+                f"+{shadow_status.oos_paired_lift_ci95_high_bps:.2f}] | "
+                f"{shadow_status.oos_fill_rate_pct:.1f}% | "
+                f"{shadow_status.oos_effective_rt_cost_bps:.2f}bp RT"
+            ),
+            "live_shadow_feed": live_t2,
+            "verdict": verdict_badge,
+        },
+    ]
+    return pl.DataFrame(shadow_rows), pl.DataFrame(list(_UPSTREAM_RETIREMENT_SCOREBOARD))
+
+
 class SafetyTelemetry(BaseModel):
     """Immutable read-only safety lock summary displayed on every cockpit view."""
 
@@ -1033,6 +1328,9 @@ class CockpitSnapshot(BaseModel):
     lossless_tier_df: pl.DataFrame
     tv_upstream_catalog_df: pl.DataFrame
     ta14_upgrade_diff_df: pl.DataFrame
+    midpoint_shadow: MidpointShadowStatus
+    midpoint_shadow_df: pl.DataFrame
+    upstream_retirement_scoreboard_df: pl.DataFrame
 
 
 def _discover_first_existing(candidates: Sequence[Path]) -> Path | None:
@@ -1100,6 +1398,7 @@ def build_cockpit_snapshot(
         "six_gate_verdicts": 0,
         "error": None,
     }
+    live_shadow_stats: dict[str, Any] | None = None
 
     if manifests_dir is None or not manifests_dir.is_dir():
         data_root_status = "DEGRADED_NO_DATA_ROOT"
@@ -1182,6 +1481,33 @@ def build_cockpit_snapshot(
         if sim_db_path is not None:
             sim_db_stats = _read_sim_prewall_duckdb_stats(sim_db_path)
 
+        shadow_json_path = _discover_first_existing(
+            [
+                manifests_dir / "w39_midpoint_passive_shadow_manifest.json",
+                manifests_dir / "w39_midpoint_passive_shadow_summary.json",
+            ]
+        )
+        if shadow_json_path is not None:
+            shadow_doc, err = _safe_load_json(shadow_json_path)
+            if err:
+                degraded.append(err)
+            elif shadow_doc is not None:
+                parsed_shadow = _parse_midpoint_shadow_json(shadow_doc, shadow_json_path.name)
+                if parsed_shadow is not None:
+                    live_shadow_stats = parsed_shadow
+                else:
+                    degraded.append(f"invalid_schema:{shadow_json_path.name}")
+        else:
+            shadow_db_path = _discover_first_existing(
+                [manifests_dir / "w39_midpoint_passive_shadow.duckdb"]
+            )
+            if shadow_db_path is not None:
+                parsed_db, db_err = _read_midpoint_shadow_duckdb(shadow_db_path)
+                if db_err:
+                    degraded.append(db_err)
+                elif parsed_db is not None:
+                    live_shadow_stats = parsed_db
+
     ranker_df = build_early_mover_ranker_df(movers_doc, finos_tv_doc)
     track_progress, post_alert_records_df = build_post_alert_progress(post_alert_doc)
     optuna_cpcv_df = build_optuna_cpcv_df(optuna_doc, sim_db_stats)
@@ -1189,6 +1515,10 @@ def build_cockpit_snapshot(
 
     effective_repo = repo_root if repo_root is not None else Path(__file__).resolve().parents[3]
     tv_catalog_df, ta14_diff_df = build_tv_upstream_catalog_dfs(effective_repo)
+    midpoint_shadow = build_midpoint_shadow_status(live_shadow_stats)
+    midpoint_shadow_df, retirement_board_df = build_midpoint_shadow_and_upstream_dfs(
+        midpoint_shadow
+    )
 
     unprotected = _extract_verified_unprotected_count(perf_doc)
     protection_verified = unprotected is not None
@@ -1229,4 +1559,7 @@ def build_cockpit_snapshot(
         lossless_tier_df=lossless_tier_df,
         tv_upstream_catalog_df=tv_catalog_df,
         ta14_upgrade_diff_df=ta14_diff_df,
+        midpoint_shadow=midpoint_shadow,
+        midpoint_shadow_df=midpoint_shadow_df,
+        upstream_retirement_scoreboard_df=retirement_board_df,
     )
