@@ -1012,7 +1012,8 @@ def test_edgar_timer_two_run_ids_one_funded_submission(
                 "content": {"role": "model", "parts": [{"text": json.dumps(scheduled_brief)}]},
                 "finishReason": "STOP",
             }
-        ]
+        ],
+        modelVersion="gemini-4-hydrogen",
     )
     exporter = InMemorySpanExporter()
     pool = funded_google_pool

@@ -138,7 +138,7 @@ def test_api_bank_runbook_and_immutable_risk_kernel() -> None:
         "80%",
         "20.00",
         "gemini-4-neon",
-        "gemini-3.8-flash",
+        "gemini-4-hydrogen",
         "BANKED_API_TRANSPORT",
     ):
         assert required_token in runbook, f"API_BANK_RUNBOOK.md missing {required_token!r}"
