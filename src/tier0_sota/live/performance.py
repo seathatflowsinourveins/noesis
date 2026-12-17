@@ -19,7 +19,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any, Literal, NamedTuple
+from typing import Any, NamedTuple
 from weakref import WeakKeyDictionary
 
 import duckdb
@@ -5275,7 +5275,12 @@ _GENAI_ALLOWED_EXECUTION_MODES: frozenset[str] = frozenset({"sync", "batch", "st
 _GENAI_ALLOWED_CACHE_TTLS_BY_PROVIDER: dict[str, frozenset[str]] = {
     "anthropic": frozenset({"1h", "5m"}),
     "openai": frozenset({"24h", "in_memory"}),
+    "google": frozenset({"implicit"}),
 }
+_GENAI_DEFAULT_CACHE_TTLS = {"anthropic": "1h", "openai": "24h", "google": "implicit"}
+# The v1 receipt uses provider ids internally and OTel semantic names on signals.
+_GENAI_OTEL_NAMES = {"anthropic": "anthropic", "openai": "openai", "google": "gcp.gemini"}
+_GENAI_PROVIDER_BY_OTEL_NAME = {name: key for key, name in _GENAI_OTEL_NAMES.items()}
 _GENAI_ALLOWED_WORKLOADS: frozenset[str] = frozenset(
     {"sec_catalyst", "cross_family_eval", "corpus_audit", "dspy_reflect", "unspecified"}
 )
@@ -5322,6 +5327,7 @@ _GENAI_ALLOWED_ABSENT_REASONS: frozenset[str] = frozenset(
 _GENAI_ALLOWED_ATTR_KEYS: frozenset[str] = frozenset(
     {
         "gen_ai.provider.name",
+        "gen_ai.system",
         "gen_ai.operation.name",
         "gen_ai.request.model",
         "gen_ai.token.type",
@@ -5348,15 +5354,12 @@ _GENAI_EMITTED_BATCH_BY_METER: WeakKeyDictionary[Any, OrderedDict[str, None]] = 
 
 def _canonicalize_genai_model_label(raw_model: Any, *, provider: str) -> tuple[str, str]:
     """Delegate to the single shared producer+consumer GenAI model family canonicalizer."""
-    norm_prov: Literal["anthropic", "openai"] | None = (
-        "anthropic" if provider == "anthropic" else "openai" if provider == "openai" else None
-    )
-    if norm_prov is None:
+    if provider not in ("anthropic", "openai", "google"):
         raise ValueError(f"Unsupported GenAI provider: {provider!r}")
     raw_norm, canon = _SHARED_CANONICALIZE_GENAI_MODEL_LABEL(
         raw_model,
-        provider=norm_prov,
-        allow_other_fallback=True,
+        provider=provider,
+        allow_other_fallback=provider != "google",
     )
     return str(raw_norm), str(canon)
 
@@ -5412,9 +5415,12 @@ def _validate_genai_base_attributes(rec: Mapping[str, Any]) -> dict[str, str]:
         ("streaming_rate.provider", sr_map.get("provider")),
         ("provider", rec.get("provider")),
         ("attributes.gen_ai.provider.name", raw_attrs.get("gen_ai.provider.name")),
+        ("attributes.gen_ai.system", raw_attrs.get("gen_ai.system")),
     ):
         if val is not None:
             norm_p = str(val).strip().lower()
+            if label.startswith("attributes."):
+                norm_p = _GENAI_PROVIDER_BY_OTEL_NAME.get(norm_p, "")
             if norm_p not in _GENAI_ALLOWED_PROVIDERS:
                 raise ValueError(f"Unsupported GenAI provider in {label}: {val!r}")
             provider_sources.append((label, norm_p))
@@ -5519,7 +5525,7 @@ def _validate_genai_base_attributes(rec: Mapping[str, Any]) -> dict[str, str]:
     ]
     if len(set(ttl_sources)) > 1:
         raise ValueError(f"GenAI cache_ttl mismatch: {ttl_sources!r}")
-    cache_ttl = ttl_sources[0] if ttl_sources else ("1h" if provider == "anthropic" else "24h")
+    cache_ttl = ttl_sources[0] if ttl_sources else _GENAI_DEFAULT_CACHE_TTLS[provider]
     if cache_ttl not in allowed_ttls:
         raise ValueError(
             f"Unsupported cache_ttl {cache_ttl!r} for provider {provider!r} "
@@ -5539,7 +5545,8 @@ def _validate_genai_base_attributes(rec: Mapping[str, Any]) -> dict[str, str]:
         raise ValueError(f"Unsupported GenAI workload attribute: {workload!r}")
 
     return {
-        "gen_ai.provider.name": provider,
+        "gen_ai.provider.name": _GENAI_OTEL_NAMES[provider],
+        "gen_ai.system": _GENAI_OTEL_NAMES[provider],
         "gen_ai.operation.name": operation_name,
         "gen_ai.request.model": anchor_canon,
         "tier0.genai.execution_mode": execution_mode,
@@ -5558,14 +5565,15 @@ def _validate_genai_batch_lifecycle_entry(entry: Any) -> tuple[dict[str, str], M
     if operation_name not in _GENAI_ALLOWED_OPERATIONS:
         raise ValueError(f"Unsupported batch lifecycle operation_name: {operation_name!r}")
     allowed_ttls = _GENAI_ALLOWED_CACHE_TTLS_BY_PROVIDER[provider]
-    cache_ttl = str(bl_map.get("cache_ttl") or ("1h" if provider == "anthropic" else "24h")).strip()
+    cache_ttl = str(bl_map.get("cache_ttl") or _GENAI_DEFAULT_CACHE_TTLS[provider]).strip()
     if cache_ttl not in allowed_ttls:
         raise ValueError(f"Unsupported batch lifecycle cache_ttl {cache_ttl!r} for {provider!r}")
     workload = str(bl_map.get("workload") or "unspecified").strip().lower()
     if workload not in _GENAI_ALLOWED_WORKLOADS:
         raise ValueError(f"Unsupported batch lifecycle workload: {workload!r}")
     base_attrs = {
-        "gen_ai.provider.name": provider,
+        "gen_ai.provider.name": _GENAI_OTEL_NAMES[provider],
+        "gen_ai.system": _GENAI_OTEL_NAMES[provider],
         "gen_ai.operation.name": operation_name,
         "gen_ai.request.model": canon_model,
         "tier0.genai.execution_mode": "batch",
@@ -5682,11 +5690,13 @@ def _validate_genai_token_arithmetic(base_attrs: Mapping[str, str], rec: Mapping
                 f"Inconsistent Anthropic cache_creation breakdown: {cache_create} "
                 f"!= {write_1h} + {write_5m}"
             )
-    elif provider == "openai" and uncached_in is not None and cache_read is not None:
+    elif (
+        provider in {"openai", "gcp.gemini"} and uncached_in is not None and cache_read is not None
+    ):
         expected_total = uncached_in + (cache_create or 0) + cache_read
         if total_in != expected_total:
             raise ValueError(
-                f"Inconsistent OpenAI token arithmetic: total_input_tokens ({total_in}) "
+                f"Inconsistent {provider} token arithmetic: total_input_tokens ({total_in}) "
                 f"!= uncached+cache_creation+cache_read ({expected_total})"
             )
 

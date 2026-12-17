@@ -13,7 +13,7 @@ from collections.abc import Mapping
 from types import MappingProxyType
 from typing import Any, Literal
 
-ALLOWED_GENAI_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
+ALLOWED_GENAI_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai", "google"})
 GENAI_OTHER_MODEL_BUCKET: str = "other"
 
 CANONICAL_GENAI_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = MappingProxyType(
@@ -38,6 +38,16 @@ CANONICAL_GENAI_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = MappingProxyT
                 "claude-sonnet-4-5-20250929",
                 "claude-sonnet-4-6",
                 "claude-sonnet-5-5",
+            }
+        ),
+        "google": frozenset(
+            {
+                "gemini-3.5-flash-lite",
+                "gemini-3.8-flash",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-4-neon",
+                "gemini-embedding-2",
             }
         ),
         "openai": frozenset(
@@ -72,6 +82,7 @@ CANONICAL_GENAI_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = MappingProxyT
                 "gpt-5.5",
                 "gpt-5.5-2026-04-23",
                 "gpt-5.6",
+                "gpt-6.3-astra",
                 "o3",
                 "o3-2025-04-16",
                 "o3-mini",
@@ -131,7 +142,7 @@ def is_canonical_genai_model_for_provider(norm_model: str, provider: str) -> boo
 def canonicalize_genai_model_label(
     raw_model: Any,
     *,
-    provider: Literal["anthropic", "openai"] | None = None,
+    provider: Literal["anthropic", "openai", "google"] | None = None,
     allow_other_fallback: bool = True,
 ) -> tuple[str, str]:
     """Shared producer+consumer rule: validate model and return (normalized, canonical|'other')."""
@@ -165,7 +176,7 @@ def canonicalize_genai_model_label(
 def validate_genai_low_cardinality_model(
     model: str,
     *,
-    provider: Literal["anthropic", "openai"] | None = None,
+    provider: Literal["anthropic", "openai", "google"] | None = None,
     allow_other_fallback: bool = True,
 ) -> str:
     """Normalize and map a GenAI model ID onto the bounded canonical family rule or 'other'."""

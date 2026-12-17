@@ -1784,6 +1784,8 @@
     "tests/test_wave22_tv_quote_integrity_and_scenarios.py",
     "tests/test_wave23_conformal_sector_risk.py",
     "tests/test_wave23_paper_admission_churn_ttl.py",
+    "tests/test_wave24_b29a_regressions.py",
+    "tests/test_wave24_frontier_metering_edgar_rag.py",
     "tests/test_wave24_github_governance.py",
     "tests/test_wave24_net_pf_mlflow_mapie_aci.py",
     "tests/test_wave25_cicd_velocity_and_native_cli.py",
