@@ -565,6 +565,12 @@ upstream = "pydantic"
 secondary_upstreams = ["nautilus_trader", "pinescript-mcp", "finos-workspace-plugins"]
 feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack with bridge BOATS/SIP 23x5 timing and Paper Farm RPM resolution (ADR-0053), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
 why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
+[files."src/tier0_sota/tv/tv_indicator_layout_manifest.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["pinescript-mcp"]
+feature = "Machine-verifiable pure-upstream TradingView indicator-to-layout manifest and Pine v6 V2 (ta/14) static auditor separating actual admitted main libraries from gated V2 upgrades with 5 Screener Data Window plot contracts"
+why = "Enforces strict zero-self-invention admission separation against upstream-map.toml and MIT pinescript-mcp==0.7.7 catalogs with fail-closed paper-only and zero-CDP invariants"
 
 [files."src/tier0_sota/conviction.py"]
 how = "integrate"
