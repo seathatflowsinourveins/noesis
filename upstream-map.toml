@@ -565,6 +565,12 @@ upstream = "pydantic"
 secondary_upstreams = ["nautilus_trader", "pinescript-mcp", "finos-workspace-plugins"]
 feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack with bridge BOATS/SIP 23x5 timing and Paper Farm RPM resolution (ADR-0053), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
 why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
+[files."src/tier0_sota/tv/post_alert_sota_cockpit.py"]
+how = "integrate"
+upstream = "polars"
+secondary_upstreams = ["duckdb", "pydantic", "pandas_market_calendars"]
+feature = "Read-only 5-tab SOTA post-alert performance, early meta-trend universe ranker, Rule-612 safety telemetry, pure-upstream TV catalog, and Track 1/2 midpoint shadow & legacy retirement scoreboard data engine backing the native Marimo Operate-mode cockpit"
+why = "Composes Polars, read-only locked-down DuckDB, Pydantic v2, and NYSE session calendars while delegating all Rule-612 risk math to immutable risk.py without custom HTML/JS or broker calls"
 
 [files."src/tier0_sota/conviction.py"]
 how = "integrate"
@@ -877,6 +883,27 @@ upstream = "openbb-workspace"
 secondary_upstreams = ["grafana", "prometheus"]
 feature = "Portable live-probed native dashboard manifest generator using environment-resolved manifest paths and configurable OpenBB loopback URL"
 why = "Eliminates hardcoded home or drive paths when auditing upstream dashboard surfaces"
+
+[files."src/tier0_sota/tv/subsecond_ignition.py"]
+how = "integrate"
+upstream = "polars"
+secondary_upstreams = ["duckdb", "pydantic", "river", "skchange", "nautilus_trader"]
+feature = "Unified sub-second (1s/5s/15s/60s) ignition with strict PIT Lee-Ready (quote_ts < trade_ts), Cont-Kukanov-Stoikov OFI, sweep streaks, VPIN, causal river ADWIN + skchange regime changepoints, Track 1/Track 2 split, POST_INCENTIVE_CHASE_REJECT, non-blocking MTF agreement, and <1e-9 Polars/DuckDB cross-sectional ranking parity"
+why = "Eliminates minute-bar MTF ignition lag and bloated ad-hoc scanners using pinned Polars, DuckDB ASOF JOIN, river/skchange changepoints, and immutable risk.py delegation"
+
+[files."src/tier0_sota/tv/post_alert_grader.py"]
+how = "integrate"
+upstream = "duckdb"
+secondary_upstreams = ["polars", "pydantic", "pandas-market-calendars", "optuna", "skfolio", "mlflow"]
+feature = "Single canonical append-only DuckDB/Parquet SQL ASOF JOIN + exact Decimal post-alert forward decay grader (T+5s..T+60m, MFE/MAE, Rule-612 survival, TRUE_EARLY_META_TREND vs POST_INCENTIVE_CHASE_TRAP vs FALSE_ALARM_NOISE, FIT <= 2026-10-01 & sealed holdout 2026-10-02..2026-10-15 enforcement, and fail-closed Optuna/skfolio/MLflow compounding tuner payload)"
+why = "Consolidates scattered post-alert outcome graders into one fail-closed append-only DuckDB ASOF JOIN SSOT with Track 1/Track 2 promotion-gate enforcement"
+
+[files."src/tier0_sota/tv/cv_e2e_verifier.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["playwright", "mss", "opencv-python-headless", "rapidocr"]
+feature = "Fail-closed read-only ADR-0038 3-stage Computer Vision E2E verification runner contract (Playwright/mss zero-CDP capture -> OpenCV/RapidOCR pixel+badge+leak audit -> off-hot-path banked-API VLM structured JSON verdict)"
+why = "Enforces real visual verification across TradingView.app, FINOS :1420, and Marimo :2719 with zero CDP :9223, zero raw sockets, and zero hot-path LLM SDK imports"
 
 [official_upstream_org_audit]
 verified_date = "2026-11-27"

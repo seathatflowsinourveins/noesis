@@ -1,0 +1,172 @@
+"""Wave 3 additive verification for the read-only ADR-0038 CV E2E Verifier."""
+
+from __future__ import annotations
+
+import ast
+import hashlib
+from datetime import UTC, datetime
+from pathlib import Path
+
+import pytest
+
+from tier0_sota.tv import cv_e2e_verifier as cv
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+FIXED_NOW_UTC = datetime(2026, 12, 16, 22, 30, tzinfo=UTC)
+EXPECTED_RISK_KERNEL_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
+
+
+def test_cv_e2e_verifier_zero_banned_imports_and_risk_kernel_immutable() -> None:
+    """CV verifier stays pure-Python/Pydantic with zero HTTP/plotting SDKs and intact risk.py."""
+    risk_sha = hashlib.sha256((REPO_ROOT / "src/tier0_sota/risk.py").read_bytes()).hexdigest()
+    assert risk_sha == EXPECTED_RISK_KERNEL_SHA256
+
+    src = (REPO_ROOT / "src/tier0_sota/tv/cv_e2e_verifier.py").read_text(encoding="utf-8")
+    tree = ast.parse(src)
+    banned = {"plotly", "altair", "matplotlib", "requests", "httpx", "urllib", "socket"}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                assert alias.name.split(".")[0] not in banned
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            assert node.module.split(".")[0] not in banned
+
+
+def test_cv_e2e_verifier_pass_fail_blocked_and_zero_cdp() -> None:
+    """ADR-0038 CV verifier enforces zero-CDP, non-blank/no-clip/OCR badges, and VLM verdict."""
+    digest = cv.compute_capture_sha256(b"synthetic-png-payload-bytes")
+    clean_cap = cv.CvCaptureArtifact(
+        surface="marimo_cockpit_2719",
+        capture_method="playwright_loopback",
+        target_uri="http://127.0.0.1:2719/",
+        viewport_width=1440,
+        viewport_height=900,
+        image_sha256=digest,
+        image_bytes_len=27,
+        captured_at_utc="2026-12-16T22:30:00+00:00",
+    )
+    clean_ocr = cv.CvPixelAndOcrAudit(
+        luma_stddev=42.5,
+        clipped_region_count=0,
+        console_error_count=0,
+        http_403_count=0,
+        ocr_tokens=(
+            "READ-ONLY PAPER GOVERNANCE COCKPIT",
+            "paper_only=True",
+            "semi_auto_confirmed=false",
+            "order_eligible=False",
+        ),
+    )
+
+    def _ok_vlm(_c: cv.CvCaptureArtifact, _p: cv.CvPixelAndOcrAudit) -> cv.VlmVisualVerdict:
+        return cv.VlmVisualVerdict(
+            model_id="gemini-4-hydrogen",
+            billing_lane="lane_2_banked_api",
+            layout_clean=True,
+            safety_badges_visible=True,
+            defects=(),
+            confidence=0.98,
+        )
+
+    ok_receipt = cv.verify_cv_e2e_capture(
+        capture=clean_cap,
+        pixel_ocr=clean_ocr,
+        vlm_evaluator=_ok_vlm,
+        require_vlm=True,
+        now_utc=FIXED_NOW_UTC,
+    )
+    assert ok_receipt.verdict == "PASS"
+    assert ok_receipt.reasons == ()
+    assert ok_receipt.paper_only is True
+    assert ok_receipt.live_execution_enabled is False
+    assert ok_receipt.order_eligible is False
+    assert ok_receipt.mac_broker_ports == 0
+    assert ok_receipt.capture.cdp_port_used is False
+
+    # Forbidden CDP :9223 endpoint -> BLOCKED
+    cdp_cap = clean_cap.model_copy(update={"target_uri": "ws://127.0.0.1:9223/devtools/page/1"})
+    cdp_receipt = cv.verify_cv_e2e_capture(capture=cdp_cap, pixel_ocr=clean_ocr)
+    assert cdp_receipt.verdict == "BLOCKED"
+    assert any(r.startswith("forbidden_target_endpoint:") for r in cdp_receipt.reasons)
+
+    # Blank canvas + clipping + mojibake + leaked synthetic key -> FAIL
+    synthetic_key = "AK" + "1234567890" + "ABCDEFGH"
+    bad_ocr = cv.CvPixelAndOcrAudit(
+        luma_stddev=0.1,
+        clipped_region_count=2,
+        console_error_count=1,
+        http_403_count=1,
+        ocr_tokens=("broken â€™ text", synthetic_key),
+    )
+    fail_receipt = cv.verify_cv_e2e_capture(capture=clean_cap, pixel_ocr=bad_ocr)
+    assert fail_receipt.verdict == "FAIL"
+    assert "blank_or_flat_canvas:luma_stddev=0.100" in fail_receipt.reasons
+    assert "ui_clipping_detected:2" in fail_receipt.reasons
+    assert "mojibake_detected_in_ocr" in fail_receipt.reasons
+    assert "secret_or_key_leak_detected_in_ocr" in fail_receipt.reasons
+
+    # TradingView.app desktop requires mss_desktop_window (never playwright CDP)
+    tv_bad = clean_cap.model_copy(
+        update={
+            "surface": "tradingview_desktop",
+            "capture_method": "playwright_loopback",
+        }
+    )
+    tv_res = cv.verify_cv_e2e_capture(capture=tv_bad, pixel_ocr=clean_ocr)
+    assert tv_res.verdict == "FAIL"
+    assert "tradingview_desktop_requires_mss_zero_cdp" in tv_res.reasons
+
+    # Extended CV pixel/layout/canvas/VLM token budget checks
+    dash_cap = clean_cap.model_copy(
+        update={
+            "surface": "standalone_after_alert_dashboard",
+            "target_uri": "http://127.0.0.1:2718/",
+        }
+    )
+    dash_ok_ocr = clean_ocr.model_copy(
+        update={
+            "theme": "light",
+            "contrast_p99_p01": 192.0,
+            "table_overflow_count": 0,
+            "blank_tile_ratio": 0.0,
+            "canvas_non_blank_count": 2,
+            "canvas_expected_count": 2,
+        }
+    )
+    dash_pass = cv.verify_cv_e2e_capture(capture=dash_cap, pixel_ocr=dash_ok_ocr)
+    assert dash_pass.verdict == "PASS"
+
+    dash_bad_ocr = dash_ok_ocr.model_copy(
+        update={
+            "contrast_p99_p01": 85.0,
+            "table_overflow_count": 1,
+            "blank_tile_ratio": 0.55,
+            "canvas_non_blank_count": 1,
+            "canvas_expected_count": 2,
+        }
+    )
+    dash_fail = cv.verify_cv_e2e_capture(
+        capture=clean_cap.model_copy(update={"surface": "marimo_cockpit_2718"}),
+        pixel_ocr=dash_bad_ocr,
+        vlm_evaluator=lambda _c, _p: cv.VlmVisualVerdict(
+            model_id="gemini-4-hydrogen",
+            billing_lane="lane_2_banked_api",
+            layout_clean=True,
+            safety_badges_visible=True,
+            confidence=0.95,
+            max_output_tokens_allocated=128,
+        ),
+    )
+    assert dash_fail.verdict == "FAIL"
+    assert "low_ink_contrast_p99_p01:85.0" in dash_fail.reasons
+    assert "table_horizontal_overflow:1" in dash_fail.reasons
+    assert "excessive_blank_tile_ratio:0.550" in dash_fail.reasons
+    assert "blank_chart_canvas:1/2" in dash_fail.reasons
+    assert "vlm_insufficient_output_token_budget:128" in dash_fail.reasons
+
+    # Batch summary fail-closed
+    summary = cv.summarize_cv_batch([ok_receipt, fail_receipt])
+    assert summary["overall_verdict"] == "FAIL"
+    assert summary["order_eligible"] is False
+    with pytest.raises(ValueError):
+        cv.compute_capture_sha256(b"")
