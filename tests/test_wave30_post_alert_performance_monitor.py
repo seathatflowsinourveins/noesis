@@ -17,8 +17,10 @@ import polars as pl
 import pytest
 
 from tier0_sota.tv.post_alert_performance_monitor import (
+    DEFAULT_FORWARD_SNAPSHOTS_FILENAME,
     DEFAULT_MIN_OPTUNA_USABLE_ALERTS,
     EXPECTED_RISK_KERNEL_SHA256,
+    FORWARD_SNAPSHOT_RECORD_SCHEMA,
     HOLDOUT_ROWS_OPENED,
     LIVE_EXECUTION_ENABLED,
     MAC_BROKER_PORTS,
@@ -34,6 +36,7 @@ from tier0_sota.tv.post_alert_performance_monitor import (
     ForwardPriceSnapshot,
     HoldoutLeakageError,
     RiskKernelImmutabilityError,
+    append_forward_snapshot_records,
     build_post_alert_performance_manifest,
     classify_track,
     compute_manifest_sha256,
@@ -1495,6 +1498,15 @@ def test_fail_closed_validation_naive_ts_nan_inf_inverted_stop_and_ohlc() -> Non
             generated_at_utc=FIXED_GENERATED_AT,
         )
 
+    with pytest.raises(CausalGuardViolationError, match="Inverted NBBO"):
+        ForwardPriceSnapshot(
+            symbol="NVDA",
+            eval_ts_utc=BASE_TS + timedelta(minutes=1),
+            price=Decimal("100.00"),
+            bid=Decimal("100.10"),
+            ask=Decimal("100.05"),
+        )
+
 
 def test_ratchet_stop_locks_profit_after_t2_reversal_and_widen_noise_signal() -> None:
     """After T2_1R_LOCK_045R arms, bar-2 pullback locks +0.45R; Track 2 window stays untouched."""
@@ -1749,6 +1761,322 @@ def test_forward_snapshots_file_and_archived_parquet_dedup_vs_collision(tmp_path
     assert {Decimal(r["entry_price"]) for r in colliding_recs} == {
         Decimal("30.0000"),
         Decimal("34.0000"),
+    }
+
+    # Wave 55B: Append-only integer-ns SIP forward-snapshot recorder, auto-discovery,
+    # CLI --write-forward-snapshots, and fail-closed holdout/lookahead/symlink hygiene.
+    live_dir = tmp_path / "live_manifests"
+    live_pack = live_dir / "tv_sota_pack"
+    live_pack.mkdir(parents=True)
+    alert_ts_1 = datetime(2026, 12, 17, 14, 30, 0, tzinfo=UTC)
+    alert_ts_2 = datetime(2026, 12, 17, 14, 35, 0, tzinfo=UTC)
+    (live_pack / "staged_tv_presets.json").write_text(
+        json.dumps(
+            {
+                "presets": [
+                    {
+                        "alert_id": "w55b-nvda",
+                        "symbol": "NVDA",
+                        "side": "BUY",
+                        "trigger_price": 136.0,
+                        "stop_price": 134.5,
+                        "staged_at_utc": alert_ts_1.isoformat(),
+                    },
+                    {
+                        "alert_id": "w55b-lime",
+                        "symbol": "LIME",
+                        "side": "BUY",
+                        "trigger_price": 16.0,
+                        "stop_price": 15.5,
+                        "staged_at_utc": alert_ts_2.isoformat(),
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    gen_live = datetime(2026, 12, 17, 16, 15, 0, tzinfo=UTC)
+
+    # Before writing forward_snapshots.jsonl, usable_denominator == 0.
+    m_before = run_monitor_from_manifest_dir(
+        manifest_dir=live_dir,
+        generated_at_utc=gen_live,
+    )
+    assert m_before["usable_denominator"] == 0
+    assert m_before["source_provenance"]["forward_snapshots_file"]["present"] is False
+
+    default_jsonl = live_pack / DEFAULT_FORWARD_SNAPSHOTS_FILENAME
+    t_pre = alert_ts_1 - timedelta(minutes=2)
+    t_plus_5 = alert_ts_1 + timedelta(minutes=5)
+    t_plus_15 = alert_ts_1 + timedelta(minutes=15)
+    ns_plus_5 = int(t_plus_5.timestamp()) * 1_000_000_000
+    ns_plus_15 = int(t_plus_15.timestamp()) * 1_000_000_000 + 123_456_789
+
+    # Fail-closed rejections MUST happen before creating default_jsonl:
+    bad_inputs: list[tuple[dict[str, Any], type[Exception]]] = [
+        (
+            {"symbol": "NVDA", "eval_ts_utc": "2026-10-05T15:00:00+00:00", "price": "136.5"},
+            HoldoutLeakageError,
+        ),
+        (
+            {"symbol": "NVDA", "eval_ts_utc": "2026-10-16T02:00:00+00:00", "price": "136.5"},
+            HoldoutLeakageError,
+        ),
+        (
+            {"symbol": "NVDA", "eval_ts_utc": "2026-12-17T14:35:00", "price": "136.5"},
+            CausalGuardViolationError,
+        ),
+        (
+            {"symbol": "NVDA", "eval_ts_utc": "not-a-timestamp", "price": "136.5"},
+            CausalGuardViolationError,
+        ),
+        (
+            {"symbol": "NVDA", "eval_ts_utc": 1797518100.5, "price": "136.5"},
+            CausalGuardViolationError,
+        ),
+        (
+            {"symbol": "NVDA", "eval_ts_utc": 1797518100, "price": "136.5"},
+            CausalGuardViolationError,
+        ),
+        (
+            {
+                "symbol": "NVDA",
+                "eval_ts_utc": t_plus_5.isoformat(),
+                "eval_ts_ns": ns_plus_5 + 1,
+                "price": "136.5",
+            },
+            CausalGuardViolationError,
+        ),
+        ({"symbol": "NVDA", "eval_ts_utc": t_plus_5.isoformat(), "price": "0"}, ValueError),
+        ({"symbol": "NVDA", "eval_ts_utc": t_plus_5.isoformat(), "price": "NaN"}, ValueError),
+        (
+            {
+                "symbol": "NVDA",
+                "eval_ts_utc": t_plus_5.isoformat(),
+                "price": "136.5",
+                "bid": "136.6",
+                "ask": "136.4",
+            },
+            CausalGuardViolationError,
+        ),
+        (
+            {
+                "symbol": "NVDA",
+                "eval_ts_utc": "2026-12-17t15:00:00.000000001Z",
+                "eval_ts_ns": 1797519600000000000,
+                "price": "136.5",
+            },
+            CausalGuardViolationError,
+        ),
+        (
+            {
+                "symbol": "NVDA",
+                "eval_ts_utc": "2026-12-17T15:00:00,000000001Z",
+                "eval_ts_ns": 1797519600000000000,
+                "price": "136.5",
+            },
+            CausalGuardViolationError,
+        ),
+        (
+            {
+                "symbol": "NVDA",
+                "eval_ts_utc": t_plus_5.isoformat(),
+                "price": "136.5",
+                "paper_only": False,
+            },
+            CausalGuardViolationError,
+        ),
+        (
+            {
+                "symbol": "NVDA",
+                "eval_ts_utc": t_plus_5.isoformat(),
+                "price": "136.5",
+                "order_eligible": True,
+            },
+            CausalGuardViolationError,
+        ),
+        (
+            {
+                "symbol": "NVDA",
+                "eval_ts_utc": t_plus_5.isoformat(),
+                "price": "136.5",
+                "live_execution_enabled": True,
+            },
+            CausalGuardViolationError,
+        ),
+    ]
+    for bad_rec, exc_cls in bad_inputs:
+        with pytest.raises(exc_cls):
+            append_forward_snapshot_records(records=[bad_rec], out_path=default_jsonl)
+    assert not default_jsonl.exists()
+
+    # Pre-existing sealed-holdout row in out_path is also refused fail-closed.
+    poisoned_holdout = tmp_path / "poisoned_holdout.jsonl"
+    poisoned_holdout.write_text(
+        json.dumps({"symbol": "NVDA", "eval_ts_utc": "2026-10-05T15:00:00Z", "price": "100"})
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(HoldoutLeakageError):
+        append_forward_snapshot_records(
+            records=[{"symbol": "NVDA", "eval_ts_utc": t_plus_5.isoformat(), "price": "136.5"}],
+            out_path=poisoned_holdout,
+        )
+
+    # Lowercase-t and comma-fractional 1ns timestamps preserve exact 1ns precision.
+    ns_1_probe = tmp_path / "ns_1_probe.jsonl"
+    ns_1_summary = append_forward_snapshot_records(
+        records=[
+            {
+                "symbol": "NVDA",
+                "eval_ts_utc": "2026-12-17t15:00:00,000000001Z",
+                "eval_ts_ns": 1797519600000000001,
+                "price": "136.5",
+            }
+        ],
+        out_path=ns_1_probe,
+    )
+    assert ns_1_summary["written_count"] == 1
+    written_row = json.loads(ns_1_probe.read_text(encoding="utf-8").strip())
+    assert written_row["eval_ts_ns"] == 1797519600000000001
+
+    # Symlink / O_NOFOLLOW hygiene rejects both symlinked file and symlinked parent dir.
+    real_target = tmp_path / "real_target.jsonl"
+    real_target.write_text("", encoding="utf-8")
+    symlink_file = tmp_path / "symlink_fwd.jsonl"
+    symlink_file.symlink_to(real_target)
+    with pytest.raises(CausalGuardViolationError, match="symlink"):
+        append_forward_snapshot_records(
+            records=[{"symbol": "NVDA", "eval_ts_utc": t_plus_5.isoformat(), "price": "137.0"}],
+            out_path=symlink_file,
+        )
+    real_dir = tmp_path / "real_dir"
+    real_dir.mkdir()
+    symlink_dir = tmp_path / "symlink_dir"
+    symlink_dir.symlink_to(real_dir)
+    with pytest.raises(CausalGuardViolationError, match="symlink"):
+        append_forward_snapshot_records(
+            records=[{"symbol": "NVDA", "eval_ts_utc": t_plus_5.isoformat(), "price": "137.0"}],
+            out_path=symlink_dir / "child.jsonl",
+        )
+
+    # First append: pre-alert lookahead observation + +5m causal bar + +15m ns-exact quote.
+    summary_1 = append_forward_snapshot_records(
+        records=[
+            {
+                "symbol": "NVDA",
+                "eval_ts_utc": t_pre.isoformat(),
+                "price": "130.00",
+                "source": "alpaca_sip",
+            },
+            {
+                "symbol": "NVDA",
+                "bar_open_ts_utc": alert_ts_1.isoformat(),
+                "eval_ts_utc": t_plus_5.isoformat(),
+                "eval_ts_ns": ns_plus_5,
+                "open": "136.05",
+                "high": "138.20",
+                "low": "135.80",
+                "price": "138.00",
+                "bid": "137.98",
+                "ask": "138.02",
+                "bar_interval_sec": 300,
+                "source": "alpaca_sip",
+            },
+            {
+                "symbol": "LIME",
+                "eval_ts_ns": ns_plus_15,
+                "price": "16.80",
+                "bid": "16.79",
+                "ask": "16.81",
+                "source": "alpaca_sip",
+            },
+        ],
+        out_path=default_jsonl,
+    )
+    assert summary_1["schema_version"] == FORWARD_SNAPSHOT_RECORD_SCHEMA
+    assert summary_1["written_count"] == 3
+    assert summary_1["total_records_after"] == 3
+    assert summary_1["paper_only"] is True
+    assert summary_1["order_eligible"] is False
+    assert summary_1["live_execution_enabled"] is False
+    assert summary_1["holdout_rows_opened"] == 0
+    assert summary_1["risk_kernel_immutable_verified"] is True
+
+    # Second append via CLI --write-forward-snapshots (1 exact duplicate + 1 new +15m NVDA bar).
+    cli_batch = tmp_path / "cli_batch.json"
+    cli_batch.write_text(
+        json.dumps(
+            [
+                {
+                    "symbol": "LIME",
+                    "eval_ts_ns": ns_plus_15,
+                    "price": "16.80",
+                    "bid": "16.79",
+                    "ask": "16.81",
+                    "source": "alpaca_sip",
+                },
+                {
+                    "symbol": "NVDA",
+                    "bar_open_ts_utc": (alert_ts_1 + timedelta(minutes=10)).isoformat(),
+                    "eval_ts_utc": (alert_ts_1 + timedelta(minutes=15)).isoformat(),
+                    "open": "138.00",
+                    "high": "140.50",
+                    "low": "137.90",
+                    "price": "140.20",
+                    "bar_interval_sec": 300,
+                    "source": "alpaca_sip",
+                },
+            ]
+        ),
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    repo_src = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = f"{repo_src}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_src
+    proc_w = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            "-m",
+            "tier0_sota.tv.post_alert_performance_monitor",
+            "--write-forward-snapshots",
+            str(default_jsonl),
+            "--snapshot-input",
+            str(cli_batch),
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert proc_w.returncode == 0, proc_w.stderr
+    cli_summary = json.loads(proc_w.stdout)
+    assert cli_summary["existing_count"] == 3
+    assert cli_summary["skipped_duplicate_count"] == 1
+    assert cli_summary["written_count"] == 1
+    assert cli_summary["total_records_after"] == 4
+    assert cli_summary["paper_only"] is True
+    assert cli_summary["order_eligible"] is False
+
+    # Omitting forward_snapshots_path auto-discovers forward_snapshots.jsonl (0 -> 2 mature).
+    m_after = run_monitor_from_manifest_dir(
+        manifest_dir=live_dir,
+        generated_at_utc=gen_live,
+    )
+    assert m_after["holdout_rows_opened"] == 0
+    assert m_after["source_provenance"]["forward_snapshots_file"]["present"] is True
+    assert m_after["source_provenance"]["forward_snapshots_file"]["auto_discovered"] is True
+    assert m_after["source_provenance"]["forward_snapshots_file"]["snapshots_loaded"] == 4
+    assert m_after["usable_denominator"] == 2
+    assert m_after["causal_rejected_bar_observations_count"] >= 1
+    assert m_after["denominator_audit"]["causal_rejected_snapshot_observations_count"] >= 1
+    assert verify_manifest_sha256(m_after) is True
+    by_live_id = {r["alert_id"]: r for r in m_after["records"]}
+    assert by_live_id["w55b-nvda"]["classification"] == "TRUE_EARLY_META_TREND"
+    assert by_live_id["w55b-lime"]["classification"] in {
+        "TRUE_EARLY_META_TREND",
+        "EXTENDED_ENTRY_WINNER",
     }
 
 
