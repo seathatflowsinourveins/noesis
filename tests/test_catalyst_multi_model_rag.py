@@ -373,7 +373,7 @@ def test_dspy_cache_gepa_metric_and_fail_closed_reflection() -> None:
 
     prog = CatalystResearchProgram()
     assert isinstance(prog, dspy.Module)
-    gepa = build_catalyst_gepa_optimizer(max_metric_calls=4)
+    gepa = build_catalyst_gepa_optimizer(max_metric_calls=4, api_key="unit-test-token")
     assert isinstance(gepa, dspy.GEPA)
 
     gold = dspy.Example(
@@ -410,6 +410,7 @@ def test_dspy_cache_gepa_metric_and_fail_closed_reflection() -> None:
         "BIOT AdCom catalyst",
         offline=False,
         api_base="http://127.0.0.1:59999/v1",
+        api_key="unit-test-token",
         http_transport=lambda *_: (503, {}),
     )
     assert unreachable_res["enable_disk_cache"] is False
@@ -692,6 +693,7 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
         "Evaluate BIOT catalyst",
         offline=False,
         models=("openai/auto/best-reasoning",),
+        api_key="unit-test-token",
         http_transport=ok_transport,
     )
     assert rejected["enable_disk_cache"] is False
@@ -722,6 +724,7 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
         "Evaluate BIOT catalyst",
         offline=False,
         models=("openai/auto/best-reasoning",),
+        api_key="unit-test-token",
         catalyst_context="EVT_FDA_BIOT_01 AdCom 11-2 impact=92.00 PDUFA PIT",
         rag_evidence="XERJ 768d citation openFDA",
         http_transport=ok_transport,

@@ -5,8 +5,8 @@ Off-hot-path Lane-2 planner integrating directly with `evals.decimal_meter` and
 
 - Strictly paper/research/eval-only (`paper_only=True`, `live_execution_enabled=False`,
   `order_eligible=False`, `mac_broker_ports=0`, immutable `src/tier0_sota/risk.py` SHA-256).
-- Strictly `api-key` + `direct` transport only: refuses legacy models (`gemini-2.*`,
-  `gemini-3.*`, `gpt-6.[0-2]*`, `claude-4*`, `opus-4*`, etc.), refuses interactive OAuth credential
+- Strictly `api-key` + `direct` transport only: refuses legacy models (`gemini-2*`,
+  `gemini-3*`, `gpt-6.[0-2]*`, `claude-4*`, `opus-4*`, etc.), refuses interactive OAuth credential
   mixing (`interactive-oauth`, consumer OAuth env overrides), refuses `omniroute-direct` and
   enabled `OMNIROUTE_EMERGENCY_FALLBACK`, and pins `DOTENV_PATH=/dev/null`.
 - Strictly enforces Fable `<= 50%` weekly cap if `claude-fable-5-2` is requested,
@@ -53,6 +53,7 @@ from evals.banked_api_pool_ledger import (  # noqa: E402
     PoolLedger,
     PoolLedgerCapExceededError,
     compute_pool_rotation_telemetry,
+    resolve_pool_daily_cap_usd,
     resolve_pool_monthly_cap_usd,
 )
 from evals.decimal_meter import (  # noqa: E402
@@ -1881,6 +1882,7 @@ def build_utilization_plan(
         pool_spec=single_pool_spec,
     )
     balance_status = balance.to_dict()
+    effective_plan_daily_cap = resolved_daily_cap
     if require_ledger:
         if len(selected_pools) != 1:
             raise CatalogValidationError(
@@ -1894,13 +1896,25 @@ def build_utilization_plan(
                 f"Ledger pool {ledger.pool!r} does not match selected workload pool "
                 f"{target_pool_id!r}"
             )
+        ledger_daily_cap = resolve_pool_daily_cap_usd(
+            env=source,
+            override=ledger.pool_daily_cap_usd,
+            monthly_cap_usd=resolved_monthly_cap,
+        )
+        effective_plan_daily_cap = min(resolved_daily_cap, ledger_daily_cap)
         state = ledger.read()
         pool_day_total = _pool_day_total_usd(state, clock)
-        if pool_day_total + running_daily > resolved_daily_cap:
+        if pool_day_total + running_daily > effective_plan_daily_cap:
             raise DailyBudgetExceededError(
                 f"Pool {ledger.pool}: ledger day spend USD {pool_day_total} + projected "
-                f"USD {running_daily} exceeds daily cap USD {resolved_daily_cap}"
+                f"USD {running_daily} exceeds daily cap USD {effective_plan_daily_cap}"
             )
+        ledger.check_daily_cap(
+            {"__pool_day__": pool_day_total},
+            running_daily,
+            pool_daily_cap_usd=effective_plan_daily_cap,
+            monthly_cap_usd=resolved_monthly_cap,
+        )
         subsequent_spend = _compute_post_as_of_ledger_spend(state, balance, clock=clock)
         if balance.remaining_above_floor_usd is None:
             raise DailyBudgetExceededError(
@@ -1953,10 +1967,10 @@ def build_utilization_plan(
         admitted=admitted,
         catalog_sha256=catalog_sha,
         risk_py_sha256=risk_sha,
-        daily_budget_cap_usd=resolved_daily_cap,
+        daily_budget_cap_usd=effective_plan_daily_cap,
         pool_floor_usd=BANKED_API_POOL_FLOOR_USD,
         total_projected_daily_usd=running_daily,
-        daily_headroom_remaining_usd=resolved_daily_cap - running_daily,
+        daily_headroom_remaining_usd=effective_plan_daily_cap - running_daily,
         fable_weekly_cap_pct=MAX_FABLE_WEEKLY_UTILIZATION_PCT,
         fable_weekly_utilization_pct=observed_fable_pct,
         fable_workloads_count=fable_count,
@@ -2036,13 +2050,25 @@ def admit_workload(
         raise CatalogValidationError(
             f"Ledger pool {ledger.pool!r} does not match workload pool_id {workload.pool_id!r}"
         )
+    ledger_daily_cap = resolve_pool_daily_cap_usd(
+        env=source,
+        override=ledger.pool_daily_cap_usd,
+        monthly_cap_usd=resolved_monthly_cap,
+    )
+    effective_daily_cap = min(resolved_daily_cap, ledger_daily_cap)
     state = ledger.read()
     pool_day_total = _pool_day_total_usd(state, clock)
     projection = _project_workload_cost(
         workload,
-        daily_budget_cap_usd=resolved_daily_cap,
+        daily_budget_cap_usd=effective_daily_cap,
         prior_daily_spend_usd=pool_day_total,
         isolated_env_policy=env_spec,
+    )
+    ledger.check_daily_cap(
+        {"__pool_day__": pool_day_total},
+        projection.daily_projected_usd,
+        pool_daily_cap_usd=effective_daily_cap,
+        monthly_cap_usd=resolved_monthly_cap,
     )
 
     subsequent_spend = _compute_post_as_of_ledger_spend(state, balance, clock=clock)
@@ -2075,7 +2101,7 @@ def admit_workload(
         pool=ledger.pool,
         projected_single_run_usd=projection.single_run_usd,
         projected_daily_usd=projection.daily_projected_usd,
-        daily_budget_cap_usd=resolved_daily_cap,
+        daily_budget_cap_usd=effective_daily_cap,
         monthly_cap_usd=resolved_monthly_cap,
         month_total_before_usd=month_before,
         month_total_after_usd=month_after,

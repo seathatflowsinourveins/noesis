@@ -452,7 +452,16 @@ if [[ "$MODE" == "parallel" ]]; then
   export TIER0_DUCKDB_THREADS=1
   export TIER0_LGBM_THREADS=1
   export TIER0_CATBOOST_THREAD_COUNT=1
-  RENICE_APPLIED="true"
+  RENICE_APPLIED="false"
+  if command -v renice >/dev/null 2>&1; then
+    if renice -n 5 $$ >/dev/null 2>&1; then
+      RENICE_APPLIED="true"
+    else
+      echo "WARN: renice -n 5 $$ failed; continuing with inherited nice priority" >&2
+    fi
+  else
+    echo "WARN: renice binary not found on PATH; continuing with inherited nice priority" >&2
+  fi
   EXEC_TZ="${TZ:-}"
   PYTEST_CACHE_DIR="${RUN_BASETEMP}/pytest-cache"
   CMD_ARGV=(
@@ -554,9 +563,6 @@ PYEOF
 fi
 
 cd "$REPO_ROOT"
-if [[ "$MODE" == "parallel" ]]; then
-  renice -n 5 $$ >/dev/null 2>&1 || true
-fi
 "${CMD_ARGV[@]}" &
 CHILD_PID=$!
 set +e

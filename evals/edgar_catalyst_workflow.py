@@ -27,21 +27,23 @@ Strictly off the synchronous NautilusTrader v2 / Decimal risk execution hot path
 
 from __future__ import annotations
 
+import argparse
 import hashlib
 import importlib
 import json
 import os
 import re
 import sqlite3
+import sys
 import tempfile
 import urllib.parse
 import uuid
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from dataclasses import dataclass, is_dataclass, replace
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -53,13 +55,17 @@ from opentelemetry.sdk.resources import Resource
 from opentelemetry.sdk.trace import TracerProvider
 from opentelemetry.sdk.trace.export import SimpleSpanProcessor, SpanExporter
 
-from evals.advisory_contract import (
+_REPO_ROOT = Path(__file__).resolve().parents[1]
+if __package__ in (None, "") and str(_REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(_REPO_ROOT))
+
+from evals.advisory_contract import (  # noqa: E402
     AdvisoryDirective,
     CatalystTriageBrief,
     canonical_serialize,
     canonical_sha256,
 )
-from evals.banked_api_pool_ledger import (
+from evals.banked_api_pool_ledger import (  # noqa: E402
     USAGE_SOURCE_PROVIDER,
     USAGE_SOURCE_WORST_CASE,
     PoolLedger,
@@ -70,7 +76,7 @@ from evals.banked_api_pool_ledger import (
     resolve_pool_ledger_dir,
     resolve_pool_monthly_cap_usd,
 )
-from evals.decimal_meter import (
+from evals.decimal_meter import (  # noqa: E402
     _GOOGLE_EMBEDDING_MODEL,
     GOOGLE_IMPLICIT_CACHE,
     OPENAI_ASTRA_MODEL,
@@ -95,14 +101,15 @@ from evals.decimal_meter import (
     resolve_google_api_key,
     resolve_google_lowest_thinking_level,
     resolve_google_output_bound_tokens,
+    resolve_model_pricing,
 )
-from evals.genai_meter_receipt import (
+from evals.genai_meter_receipt import (  # noqa: E402
     GOOGLE_METER_RECEIPT_SKIPPED_REASON,
     genai_otel_attributes,
     publish_genai_meter_observation,
     resolve_genai_meter_receipt_dir,
 )
-from evals.pit_seal import (
+from evals.pit_seal import (  # noqa: E402
     FIT_END_DATE,
     PreWallViolationError,
     anonymize_pit_text,
@@ -110,7 +117,7 @@ from evals.pit_seal import (
     assert_pit_holdout_seal,
     derive_issuer_alias,
 )
-from evals.prompt_cache_bank import (
+from evals.prompt_cache_bank import (  # noqa: E402
     DEFAULT_ANTHROPIC_API_BASE,
     DEFAULT_OPENAI_API_BASE,
     SecFilingDigest,
@@ -2483,6 +2490,130 @@ def run_edgar_catalyst_workflow(
             temp_dir_ctx.cleanup()
 
 
+def _build_cli_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="edgar_catalyst_workflow",
+        description=(
+            "Fail-closed off-hot-path SEC EDGAR catalyst triage CLI "
+            "(advisory_only=True, order_eligible=False, live_execution_enabled=False)."
+        ),
+    )
+    parser.add_argument(
+        "--provider",
+        choices=("google", "anthropic", "openai"),
+        default="google",
+        help="Banked-API provider family (default: google).",
+    )
+    parser.add_argument(
+        "--model",
+        default="",
+        help="Frontier model ID (default resolved via provider/env policy).",
+    )
+    parser.add_argument(
+        "--daily-budget-usd",
+        default="20.00",
+        help="Positive finite Decimal daily USD spend cap (default: 20.00).",
+    )
+    parser.add_argument(
+        "--filing-json",
+        type=Path,
+        default=None,
+        help="Optional JSON file with a SecFilingDigest payload for durable workflow execution.",
+    )
+    parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate model, Decimal budget, transport, and prefix digest with zero egress.",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """CLI entrypoint aligned with banked_api_sota workloads.json command templates."""
+    parser = _build_cli_parser()
+    args = parser.parse_args(list(argv) if argv is not None else None)
+    provider: GenAiProvider = cast(GenAiProvider, args.provider)
+    try:
+        raw_budget = Decimal(str(args.daily_budget_usd).strip())
+    except InvalidOperation:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": f"Invalid --daily-budget-usd value: {args.daily_budget_usd!r}",
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 2
+    try:
+        daily_budget = _validate_required_daily_budget_usd(raw_budget)
+        model = resolve_edgar_catalyst_model(args.model, provider=provider)
+        pricing = resolve_model_pricing(provider, model)
+        transport = resolve_banked_api_transport()
+        mlflow_uri = resolve_live_mlflow_tracking_uri(None)
+        config = WorkflowRunConfig(
+            daily_budget_usd=daily_budget,
+            provider=provider,
+            model=model,
+            mlflow_tracking_uri=mlflow_uri,
+            transport=transport.mode,
+        )
+        prefix_digest = compute_workflow_prefix_digest(config)
+        if args.dry_run or args.filing_json is None:
+            payload = {
+                "ok": True,
+                "mode": "dry_run_preflight",
+                "framework": FRAMEWORK_LABEL,
+                "provider": provider,
+                "model": model,
+                "daily_budget_usd": str(daily_budget),
+                "transport": transport.mode,
+                "mlflow_tracking_uri": mlflow_uri,
+                "prefix_digest_sha256": prefix_digest,
+                "pricing_input_usd_per_1m": str(pricing.input_usd_per_1m),
+                "pricing_output_usd_per_1m": str(pricing.output_usd_per_1m),
+                "advisory_only": True,
+                "order_eligible": False,
+                "broker_eligible": False,
+                "live_execution_enabled": False,
+            }
+            print(json.dumps(payload, indent=2, sort_keys=True))
+            return 0
+
+        raw_filing = json.loads(args.filing_json.read_text(encoding="utf-8"))
+        if not isinstance(raw_filing, Mapping):
+            raise ValueError("--filing-json must contain a JSON object matching SecFilingDigest")
+        digest = SecFilingDigest(
+            filing_id=str(raw_filing["filing_id"]),
+            ticker=str(raw_filing["ticker"]),
+            form_type=str(raw_filing["form_type"]),
+            filing_date=str(raw_filing["filing_date"]),
+            excerpt_text=str(raw_filing["excerpt_text"]),
+            items=tuple(str(item) for item in raw_filing.get("items", ())),
+        )
+        receipt = run_edgar_catalyst_workflow(digest, config)
+        print(json.dumps(receipt, indent=2, sort_keys=True, default=str))
+        return 0 if receipt.get("status") == "OK" else 1
+    except Exception as exc:  # noqa: BLE001
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error_type": type(exc).__name__,
+                    "error": str(exc),
+                    "advisory_only": True,
+                    "order_eligible": False,
+                    "live_execution_enabled": False,
+                },
+                sort_keys=True,
+            ),
+            file=sys.stderr,
+        )
+        return 1
+
+
 __all__ = [
     "AdvisoryDirective",
     "CatalystTriageBrief",
@@ -2526,4 +2657,9 @@ __all__ = [
     "validate_authenticated_brief",
     "validate_edgar_reused_receipt_freshness",
     "validate_fresh_edgar_workflow_receipt",
+    "main",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
