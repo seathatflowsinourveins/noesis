@@ -16,7 +16,7 @@ import math
 import os
 import re
 from collections.abc import Callable, Mapping, Sequence
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
 from typing import Any, Literal
@@ -154,10 +154,24 @@ _SEALED_HOLDOUT_START_DATE = date(2026, 10, 2)
 _SEALED_HOLDOUT_END_DATE = date(2026, 10, 15)
 _SEC_8K_ITEM_CODE_RE = re.compile(r"\b([1-9]\.\d{2})\b")
 _SEC_14DIGIT_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$")
-_ISO_TZ_SUFFIX_RE = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$", re.IGNORECASE)
-_ISO_FRAC_NS_RE = re.compile(
-    r"^(\d{4}-?\d{2}-?\d{2}[Tt ]\d{2}:?\d{2}:?\d{2})[.,](\d+)([Zz]|[+-]\d{2}:?\d{2})$"
+_ISO_STRICT_EXT_TZ_RE = re.compile(
+    r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})"
+    r"(?:[.,](\d+))?([Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$"
 )
+_ISO_STRICT_BASIC_TZ_RE = re.compile(
+    r"^(\d{4})(\d{2})(\d{2})[Tt ](\d{2})(\d{2})(\d{2})"
+    r"(?:[.,](\d+))?([Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$"
+)
+_PL_EXT_TZ_RE = (
+    r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}"
+    r"(?:[.,]\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$"
+)
+_PL_BASIC_TZ_RE = (
+    r"^\d{4}\d{2}\d{2}[Tt ]\d{2}\d{2}\d{2}"
+    r"(?:[.,]\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$"
+)
+_PL_EXT_NAIVE_RE = r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?$"
+_PL_SEC14_RE = r"^\d{14}$"
 _DILUTIVE_OFFERING_TEXT_RE = re.compile(
     r"\b(at[- ]the[- ]market|atm\s+offering|atm\s+program|sales\s+agreement|"
     r"equity\s+distribution|underwriting\s+agreement|securities\s+purchase\s+agreement|"
@@ -894,7 +908,7 @@ def load_ipo_schedule(
 
 
 def _polars_sec_accepted_utc_expr(acc_dtype: pl.DataType, *, allow_naive_utc: bool) -> pl.Expr:
-    """Parse Parquet `accepted` column to exact nanosecond UTC Datetime without precision loss."""
+    """Parse Parquet `accepted` column to exact nanosecond UTC Datetime without format guessing."""
     if isinstance(acc_dtype, pl.Datetime):
         if acc_dtype.time_zone is not None:
             return pl.col("accepted").dt.convert_time_zone("UTC").dt.cast_time_unit("ns")
@@ -906,34 +920,60 @@ def _polars_sec_accepted_utc_expr(acc_dtype: pl.DataType, *, allow_naive_utc: bo
             pl.col("accepted").cast(pl.Int64), time_unit="ns"
         ).dt.replace_time_zone("UTC")
     raw_s = pl.col("accepted").cast(pl.String).fill_null("").str.strip_chars()
-    norm_s = (
+    is_ext_tz = raw_s.str.contains(_PL_EXT_TZ_RE)
+    is_basic_tz = raw_s.str.contains(_PL_BASIC_TZ_RE)
+    is_sec14 = raw_s.str.contains(_PL_SEC14_RE)
+    norm_base = (
         raw_s.str.to_uppercase()
         .str.replace(" ", "T", literal=True)
         .str.replace(",", ".", literal=True)
     )
+    tz_norm = (
+        norm_base.str.replace(r"Z$", "+00:00")
+        .str.replace(r"([+-]\d{2})$", "${1}:00")
+        .str.replace(r"([+-]\d{2})(\d{2})$", "${1}:${2}")
+    )
     exprs: list[pl.Expr] = [
-        norm_s.str.to_datetime(time_unit="ns", time_zone="UTC", strict=False),
-        norm_s.str.to_datetime(
-            "%Y-%m-%dT%H:%M:%S%z", time_unit="ns", time_zone="UTC", strict=False
+        pl.when(is_ext_tz).then(
+            tz_norm.str.to_datetime(
+                "%Y-%m-%dT%H:%M:%S%.f%:z", time_unit="ns", time_zone="UTC", strict=False
+            )
         ),
-        norm_s.str.to_datetime(
-            "%Y-%m-%dT%H:%M:%S%.f%z", time_unit="ns", time_zone="UTC", strict=False
+        pl.when(is_ext_tz).then(
+            tz_norm.str.to_datetime(
+                "%Y-%m-%dT%H:%M:%S%:z", time_unit="ns", time_zone="UTC", strict=False
+            )
         ),
-        norm_s.str.to_datetime("%Y%m%dT%H%M%S%z", time_unit="ns", time_zone="UTC", strict=False),
-        norm_s.str.to_datetime("%Y%m%dT%H%M%S%.f%z", time_unit="ns", time_zone="UTC", strict=False),
-        raw_s.str.to_datetime("%Y%m%d%H%M%S", time_unit="ns", strict=False)
-        .dt.replace_time_zone("America/New_York", ambiguous="earliest")
-        .dt.convert_time_zone("UTC"),
+        pl.when(is_basic_tz).then(
+            tz_norm.str.to_datetime(
+                "%Y%m%dT%H%M%S%.f%:z", time_unit="ns", time_zone="UTC", strict=False
+            )
+        ),
+        pl.when(is_basic_tz).then(
+            tz_norm.str.to_datetime(
+                "%Y%m%dT%H%M%S%:z", time_unit="ns", time_zone="UTC", strict=False
+            )
+        ),
+        pl.when(is_sec14).then(
+            raw_s.str.to_datetime("%Y%m%d%H%M%S", time_unit="ns", strict=False)
+            .dt.replace_time_zone("America/New_York", ambiguous="earliest")
+            .dt.convert_time_zone("UTC")
+        ),
     ]
     if allow_naive_utc:
+        is_ext_naive = raw_s.str.contains(_PL_EXT_NAIVE_RE)
         exprs.extend(
             [
-                norm_s.str.to_datetime(
-                    "%Y-%m-%dT%H:%M:%S%.f", time_unit="ns", strict=False
-                ).dt.replace_time_zone("UTC"),
-                norm_s.str.to_datetime(
-                    "%Y-%m-%dT%H:%M:%S", time_unit="ns", strict=False
-                ).dt.replace_time_zone("UTC"),
+                pl.when(is_ext_naive).then(
+                    norm_base.str.to_datetime(
+                        "%Y-%m-%dT%H:%M:%S%.f", time_unit="ns", strict=False
+                    ).dt.replace_time_zone("UTC")
+                ),
+                pl.when(is_ext_naive).then(
+                    norm_base.str.to_datetime(
+                        "%Y-%m-%dT%H:%M:%S", time_unit="ns", strict=False
+                    ).dt.replace_time_zone("UTC")
+                ),
             ]
         )
     return pl.coalesce(exprs)
@@ -984,9 +1024,7 @@ def _pushdown_sec_pit_and_prewall_filters(
     if drop_unparseable_accepted:
         acc_cond = acc_utc.is_not_null() & acc_pit_ok
     else:
-        raw_acc_empty = pl.col("accepted").is_null() | (
-            pl.col("accepted").cast(pl.String).fill_null("").str.strip_chars() == ""
-        )
+        raw_acc_empty = pl.col("accepted").is_null() | (pl.col("accepted").cast(pl.String) == "")
         acc_cond = (acc_utc.is_not_null() & acc_pit_ok) | (acc_utc.is_null() & raw_acc_empty)
 
     return lf.with_columns(acc_ns_expr.alias("_accepted_ns")).filter(filed_cond & acc_cond)
@@ -1243,55 +1281,40 @@ def _is_in_sealed_holdout_utc_or_et(dt: datetime) -> bool:
     )
 
 
+def _parse_tz_offset_strict(tz_s: str) -> timezone | None:
+    """Parse validated ISO-8601 TZ suffix (`Z`, `±HH`, `±HHMM`, `±HH:MM`) to tzinfo."""
+    if tz_s in ("Z", "z"):
+        return UTC
+    sign = 1 if tz_s[0] == "+" else -1
+    digits = tz_s[1:].replace(":", "")
+    if len(digits) == 2:
+        hours, mins = int(digits), 0
+    elif len(digits) == 4:
+        hours, mins = int(digits[:2]), int(digits[2:])
+    else:
+        return None
+    if hours > 23 or mins > 59:
+        return None
+    return timezone(timedelta(hours=sign * hours, minutes=sign * mins))
+
+
 def _parse_tz_aware_utc_and_ns_strict(raw: Any) -> tuple[datetime, int] | None:
-    """Parse an explicitly timezone-aware timestamp, exact int ns, or 14-digit SEC ET header.
+    """Parse a strict calendar TZ-aware timestamp, exact int ns, or 14-digit SEC ET header.
 
-    Preserves exact integer nanoseconds (never truncating sub-microsecond ns via datetime).
-    """
-    if raw is None or isinstance(raw, bool):
-        return None
-    if isinstance(raw, int):
-        if raw <= 0:
-            return None
-        return _ns_to_utc_dt(raw), raw
-    if isinstance(raw, str):
-        text = raw.strip()
-        if not text:
-            return None
-        frac_match = _ISO_FRAC_NS_RE.fullmatch(text)
-        if frac_match is not None:
-            base_s, frac_s, tz_s = frac_match.groups()
-            norm_base = base_s.replace("t", "T")
-            norm_tz = "+00:00" if tz_s in ("Z", "z") else tz_s
-            try:
-                base_dt = datetime.fromisoformat(f"{norm_base}{norm_tz}").astimezone(UTC)
-            except ValueError:
-                return None
-            subsec_ns = int(frac_s[:9].ljust(9, "0"))
-            exact_ns = _dt_to_ns(base_dt) + subsec_ns
-            return _ns_to_utc_dt(exact_ns), exact_ns
-    dt = _parse_tz_aware_utc_strict(raw)
-    if dt is None:
-        return None
-    return dt, _dt_to_ns(dt)
-
-
-def _parse_tz_aware_utc_strict(raw: Any) -> datetime | None:
-    """Parse an explicitly timezone-aware timestamp or 14-digit SEC ET header to UTC.
-
-    Rejects naive datetimes and offset-less ISO strings fail-closed to prevent
-    silent ET-vs-UTC lookahead leaks.
+    Preserves exact integer nanoseconds without delegating to permissive `datetime.fromisoformat`
+    (rejecting week-dates, malformed offsets like `+00:90`/`+00::00`, and naive strings).
     """
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, datetime):
         if raw.tzinfo is None or raw.utcoffset() is None:
             return None
-        return raw.astimezone(UTC)
+        utc_dt = raw.astimezone(UTC)
+        return utc_dt, _dt_to_ns(utc_dt)
     if isinstance(raw, int):
         if raw <= 0:
             return None
-        return _ns_to_utc_dt(raw)
+        return _ns_to_utc_dt(raw), raw
     if not isinstance(raw, str):
         return None
     text = raw.strip()
@@ -1311,17 +1334,34 @@ def _parse_tz_aware_utc_strict(raw: Any) -> datetime | None:
             )
         except ValueError:
             return None
-        return et_dt.astimezone(UTC)
-    if _ISO_TZ_SUFFIX_RE.search(text) is None:
+        utc_dt = et_dt.astimezone(UTC)
+        return utc_dt, _dt_to_ns(utc_dt)
+
+    iso_match = _ISO_STRICT_EXT_TZ_RE.fullmatch(text) or _ISO_STRICT_BASIC_TZ_RE.fullmatch(text)
+    if iso_match is None:
         return None
-    normalized = text[:-1] + "+00:00" if text.endswith(("Z", "z")) else text
+    yr, mo, dy, hr, mn, sc, frac_s, tz_s = iso_match.groups()
+    tzinfo = _parse_tz_offset_strict(tz_s)
+    if tzinfo is None:
+        return None
     try:
-        dt = datetime.fromisoformat(normalized)
+        base_dt = datetime(int(yr), int(mo), int(dy), int(hr), int(mn), int(sc), tzinfo=tzinfo)
     except ValueError:
         return None
-    if dt.tzinfo is None or dt.utcoffset() is None:
-        return None
-    return dt.astimezone(UTC)
+    base_ns = _dt_to_ns(base_dt.astimezone(UTC))
+    subsec_ns = 0
+    if frac_s is not None:
+        subsec_ns = int(frac_s[:9].ljust(9, "0"))
+        if len(frac_s) > 9 and any(ch != "0" for ch in frac_s[9:]):
+            subsec_ns += 1
+    exact_ns = base_ns + subsec_ns
+    return _ns_to_utc_dt(exact_ns), exact_ns
+
+
+def _parse_tz_aware_utc_strict(raw: Any) -> datetime | None:
+    """Parse an explicitly timezone-aware calendar timestamp or 14-digit SEC ET header to UTC."""
+    parsed = _parse_tz_aware_utc_and_ns_strict(raw)
+    return parsed[0] if parsed is not None else None
 
 
 def _normalize_8k_items(raw_items: Any) -> tuple[str, ...]:

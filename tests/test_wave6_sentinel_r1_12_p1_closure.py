@@ -806,3 +806,218 @@ def test_w6_r3_pushdown_blocks_lowercase_t_and_unparseable_nonempty_before_colle
             vals = [str(v) for v in df["accepted"].to_list()]
             assert not any("2026-10-06" in v for v in vals), f"Materialized holdout: {vals}"
             assert not any("UNPARSEABLE" in v for v in vals), f"Materialized unparseable: {vals}"
+
+
+# ---------------------------------------------------------------------------
+# Wave 6 Sentinel R4 Strict ISO-8601 & Polars Determinism Closure (6 findings)
+# ---------------------------------------------------------------------------
+
+
+def test_w6_r4_p1_01_week_date_plus_1ns_rejected_fail_closed() -> None:
+    """R4 P1-1: ISO week-date +1ns strings MUST fail closed (never truncate via fromisoformat)."""
+    trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+    for raw_ts in (
+        "2026-W40-4T14:00:00,000000001Z",
+        "2026W404T140000,000000001Z",
+        "2026-W40-4T14:00:00.000000001Z",
+    ):
+        res = feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="WEEK",
+            trigger_ts_utc=trigger_ns,
+            filings=[{"symbol": "WEEK", "form": "8-K", "items": "2.02", "accepted": raw_ts}],
+            prewall_enforced=True,
+        )
+        assert res["evaluated_filings_count"] == 0, f"Week-date leaked for {raw_ts!r}"
+        assert res["excluded_unverified_timestamp_count"] == 1
+        assert res["catalyst_confirmed"] is False
+
+
+def test_w6_r4_p1_02_malformed_tz_minutes_rejected_fail_closed() -> None:
+    """R4 P1-2: Malformed TZ offset (+00:90, +25:00, +00::00) MUST fail closed as unverified."""
+    trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+    for raw_ts in (
+        "2026-10-01T15:00:00,000000001+00:90",
+        "2026-10-01T15:00:00+00:90",
+        "2026-10-01T15:00:00+25:00",
+        "2026-10-01T13:00:00,1+00::00",
+    ):
+        res = feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="BADZ",
+            trigger_ts_utc=trigger_ns,
+            filings=[{"symbol": "BADZ", "form": "8-K", "items": "2.02", "accepted": raw_ts}],
+            prewall_enforced=True,
+        )
+        assert res["evaluated_filings_count"] == 0, f"Malformed TZ leaked for {raw_ts!r}"
+        assert res["excluded_unverified_timestamp_count"] == 1
+        assert res["catalyst_confirmed"] is False
+
+
+def test_w6_r4_p1_03_polars_basic_iso_z_and_row_order_preserve_s3_veto(tmp_path: Path) -> None:
+    """R4 P1-3: Basic ISO ending in Z AND mixed naive/TZ row order MUST ALWAYS block S-3."""
+    sec_symbols = tmp_path / "sec_symbols.parquet"
+    pl.DataFrame(
+        {"cik": [606], "symbol": ["S3OK"], "sic": ["2834"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    trigger_dt = datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC)
+
+    # (a) Basic ISO ending in Z (must match +0000 behavior -> block_chase=True)
+    for raw_acc in ("20261001T135959,999999999Z", "20261001T135959,999999999+0000"):
+        f_path = tmp_path / f"basic_{raw_acc[-1]}.parquet"
+        pl.DataFrame(
+            {
+                "cik": [606],
+                "filed": ["2026-10-01"],
+                "accepted": [raw_acc],
+                "form": ["S-3"],
+                "items": [""],
+            }
+        ).write_parquet(f_path)
+        res = feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="S3OK",
+            trigger_ts_utc=trigger_dt,
+            sec_filings_path=f_path,
+            sec_symbols_path=sec_symbols,
+            prewall_enforced=True,
+            allow_network=False,
+        )
+        assert res["block_chase"] is True, f"Basic ISO S-3 dropped for {raw_acc!r}: {res}"
+
+    # (b) Row-order invariance with mixed naive row 0 + valid TZ-aware S-3 row 1 (and reversed)
+    orders = [
+        [("2026-10-01T13:00:00", "8-K", "2.02"), ("2026-10-01T13:59:59Z", "S-3", "")],
+        [("2026-10-01T13:59:59Z", "S-3", ""), ("2026-10-01T13:00:00", "8-K", "2.02")],
+    ]
+    for idx, rows in enumerate(orders):
+        f_path = tmp_path / f"order_{idx}.parquet"
+        pl.DataFrame(
+            {
+                "cik": [606, 606],
+                "filed": ["2026-10-01", "2026-10-01"],
+                "accepted": [r[0] for r in rows],
+                "form": [r[1] for r in rows],
+                "items": [r[2] for r in rows],
+            }
+        ).write_parquet(f_path)
+        res = feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="S3OK",
+            trigger_ts_utc=trigger_dt,
+            sec_filings_path=f_path,
+            sec_symbols_path=sec_symbols,
+            prewall_enforced=True,
+            allow_network=False,
+        )
+        assert res["block_chase"] is True, f"Row order {idx} dropped S-3 dilution veto: {res}"
+
+
+def test_w6_r4_p1_04_and_p2_01_malformed_double_colon_and_whitespace_never_collect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R4 P1-4 & P2-1: Double-colon TZ (+00::00) & whitespace-only '   ' MUST NOT collect."""
+    sec_symbols = tmp_path / "sec_symbols.parquet"
+    sec_filings = tmp_path / "sec_filings.parquet"
+    pl.DataFrame(
+        {"cik": [707], "symbol": ["MALF"], "sic": ["2834"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    pl.DataFrame(
+        {
+            "cik": [707, 707, 707],
+            "filed": ["2026-10-01", "2026-10-01", "2026-10-01"],
+            "accepted": [
+                "2026-10-01T13:00:00,1+00::00",
+                "   ",
+                "2026-10-01T13:00:00Z",
+            ],
+            "form": ["8-K", "8-K", "8-K"],
+            "items": ["2.02", "2.02", "2.02"],
+        }
+    ).write_parquet(sec_filings)
+
+    collected_frames: list[pl.DataFrame] = []
+    orig_collect = pl.LazyFrame.collect
+
+    def _spy_collect(self: pl.LazyFrame, *args: Any, **kwargs: Any) -> pl.DataFrame:
+        df = orig_collect(self, *args, **kwargs)
+        collected_frames.append(df)
+        return df
+
+    monkeypatch.setattr(pl.LazyFrame, "collect", _spy_collect)
+    as_of_dt = datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC)
+    as_of_ns = feeds._dt_to_ns(as_of_dt)
+
+    # 1) Guard path
+    guard = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="MALF",
+        trigger_ts_utc=as_of_dt,
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        prewall_enforced=True,
+        allow_network=False,
+    )
+    assert guard["evaluated_filings_count"] == 1
+    for df in collected_frames:
+        if "accepted" in df.columns:
+            vals = df["accepted"].to_list()
+            assert "2026-10-01T13:00:00,1+00::00" not in vals
+            assert "   " not in vals
+
+    # 2) Schedule path (must NOT emit double-colon or whitespace rows)
+    collected_frames.clear()
+    sched = feeds.load_sec_catalyst_schedule(
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        as_of_ns=as_of_ns,
+        allow_network=False,
+        prewall_enforced=True,
+        symbols=["MALF"],
+    )
+    assert len(sched) == 1
+    assert sched[0].known_at_ns == feeds._dt_to_ns(datetime(2026, 10, 1, 13, 0, 0, tzinfo=UTC))
+
+
+def test_w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_python_and_polars(tmp_path: Path) -> None:
+    """R4 P2-2: ISO-8601 hour-only offset (+01) MUST register as +1ns future, not unverified."""
+    trigger_dt = datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC)
+    trigger_ns = feeds._dt_to_ns(trigger_dt)
+
+    # Python path: 15:00:00,000000001+01 == 14:00:00.000000001Z -> lookahead (+1ns), NOT unverified
+    res_future = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="HROF",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            {
+                "symbol": "HROF",
+                "form": "8-K",
+                "items": "2.02",
+                "accepted": "2026-10-01T15:00:00,000000001+01",
+            }
+        ],
+        prewall_enforced=True,
+    )
+    assert res_future["evaluated_filings_count"] == 0
+    assert res_future["excluded_lookahead_count"] == 1
+    assert res_future["excluded_unverified_timestamp_count"] == 0
+
+    # Polars path: valid past hour-only offset 14:59:59+01 == 13:59:59Z -> S-3 blocks chase!
+    sec_symbols = tmp_path / "sec_symbols.parquet"
+    sec_filings = tmp_path / "sec_filings.parquet"
+    pl.DataFrame(
+        {"cik": [808], "symbol": ["HROF"], "sic": ["2834"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    pl.DataFrame(
+        {
+            "cik": [808],
+            "filed": ["2026-10-01"],
+            "accepted": ["2026-10-01T14:59:59,5+01"],
+            "form": ["S-3"],
+            "items": [""],
+        }
+    ).write_parquet(sec_filings)
+    res_polars = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="HROF",
+        trigger_ts_utc=trigger_dt,
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        prewall_enforced=True,
+        allow_network=False,
+    )
+    assert res_polars["block_chase"] is True
