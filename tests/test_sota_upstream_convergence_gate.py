@@ -673,3 +673,52 @@ def test_legacy_detector_excludes_banlist_defs_and_junit_delta_xml_while_catchin
     assert len(legacy_findings) == 1
     assert legacy_findings[0]["path"] == "evals/active_gemini25.py"
     assert legacy_findings[0]["evidence"]["matched_id"] == "gemini-2.5-pro"
+
+
+def test_legacy_detector_catches_json_escaped_quotes_and_same_line_banlist_bypass(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Escaped JSON quotes, semicolon splits, UTF-8 byte offsets & chained assigns are caught."""
+    cases = (
+        (
+            "escaped_json.py",
+            'CFG = json.loads("{\\"model\\":\\"gemini-2.5-pro\\"}")\n',
+            "gemini-2.5-pro",
+        ),
+        ("escaped_nl.py", 'PROMPT = "use gemini-2.5-flash\\n"\n', "gemini-2.5-flash"),
+        (
+            "semicolon_after.py",
+            'BANNED_MODELS = ("gemini-2.5-pro",); DEFAULT_MODEL = "gemini-3-flash"\n',
+            "gemini-3-flash",
+        ),
+        (
+            "semicolon_before.py",
+            'DEFAULT_MODEL = "gemini-2.5-pro"; BANNED_MODELS = ()\n',
+            "gemini-2.5-pro",
+        ),
+        (
+            "semicolon_utf8.py",
+            'BANNED_MODELS = ("αβγδεαβγδεαβγδεαβγδε",); X = "gpt-5"\n',
+            "gpt-5",
+        ),
+        (
+            "multiline_semicolon.py",
+            'BANNED_MODELS = (\n    "gemini-2.5-pro",\n); DEFAULT_MODEL = "gpt-5-mini"\n',
+            "gpt-5-mini",
+        ),
+        (
+            "chained_assign.py",
+            'BANNED_MODELS = DEFAULT_MODEL = "gpt-5-mini"\n',
+            "gpt-5-mini",
+        ),
+    )
+    for fname, content, expected_id in cases:
+        repo = _build_clean_repo(tmp_path / fname.removesuffix(".py"), with_ast_grep_rules=True)
+        _write(repo / "evals" / fname, content)
+        rc = gate.main(["--repo-root", str(repo), "--as-of-date", "2026-12-16", "--json"])
+        assert rc == 2, f"Expected failure for {fname}"
+        receipt = json.loads(capsys.readouterr().out)
+        findings = receipt["checks"]["banned_legacy_model_ids"]["findings"]
+        assert len(findings) == 1, f"Unexpected findings for {fname}: {findings}"
+        assert findings[0]["path"] == f"evals/{fname}"
+        assert findings[0]["evidence"]["matched_id"] == expected_id

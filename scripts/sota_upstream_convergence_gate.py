@@ -199,7 +199,7 @@ BANNED_LEGACY_MODEL_RE = re.compile(
 _BANLIST_VAR_NAME_RE = re.compile(
     r"^_?(?:BANNED|FORBIDDEN|LEGACY|RETIRED)[A-Z0-9_]*(?:_RE|_REGEX|_PATTERNS|_PREFIXES|_IDS|_MODELS)$"
 )
-_BAN_PATTERN_SUFFIX_RE = re.compile(r"^(?:\*|/4\b|\(\?:|\(\?|\[|\\)")
+_BAN_PATTERN_SUFFIX_RE = re.compile(r"^(?:\*|/4\b|\(\?:|\(\?|\[|\\[.*+?^$()\[\]{}|bdsSwW])")
 
 
 @dataclass(frozen=True, slots=True)
@@ -607,22 +607,26 @@ def _enumerate_repo_files(repo_root: Path) -> list[str]:
     return found
 
 
-def _python_banlist_line_numbers(text: str) -> set[int]:
-    """Return 1-based line numbers inside top-level explicit ban-list/regex constants."""
+def _python_banlist_spans(text: str) -> list[tuple[int, int, int, int]]:
+    """Return AST (lineno, col, end_lineno, end_col) UTF-8 spans of top-level ban-list constants."""
     try:
         tree = ast.parse(text)
     except SyntaxError:
-        return set()
-    exempt: set[int] = set()
+        return []
+    spans: list[tuple[int, int, int, int]] = []
     for node in tree.body:
-        names: list[str] = []
-        if isinstance(node, ast.Assign):
-            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
-        elif isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
-            names = [node.target.id]
-        if any(_BANLIST_VAR_NAME_RE.match(n) for n in names) and node.end_lineno is not None:
-            exempt.update(range(node.lineno, node.end_lineno + 1))
-    return exempt
+        if node.end_lineno is None or node.end_col_offset is None:
+            continue
+        targets = (
+            node.targets
+            if isinstance(node, ast.Assign)
+            else ([node.target] if isinstance(node, ast.AnnAssign) else [])
+        )
+        if targets and all(
+            isinstance(t, ast.Name) and _BANLIST_VAR_NAME_RE.match(t.id) for t in targets
+        ):
+            spans.append((node.lineno, node.col_offset, node.end_lineno, node.end_col_offset))
+    return spans
 
 
 def _check_banned_legacy_model_ids(repo_root: Path) -> tuple[list[Finding], dict[str, Any]]:
@@ -650,13 +654,16 @@ def _check_banned_legacy_model_ids(repo_root: Path) -> tuple[list[Finding], dict
         except OSError:
             continue
         scanned += 1
-        ban_lines = _python_banlist_line_numbers(text) if rel_posix.endswith(".py") else set()
+        ban_spans = _python_banlist_spans(text) if rel_posix.endswith(".py") else []
         for line_no, line in enumerate(text.splitlines(), 1):
-            if line_no in ban_lines:
-                continue
             for m in BANNED_LEGACY_MODEL_RE.finditer(line):
                 if _BAN_PATTERN_SUFFIX_RE.match(line[m.end() :]):
                     continue
+                if ban_spans:
+                    p0 = (line_no, len(line[: m.start()].encode("utf-8")))
+                    p1 = (line_no, len(line[: m.end()].encode("utf-8")))
+                    if any((sl, sc) <= p0 and p1 <= (el, ec) for sl, sc, el, ec in ban_spans):
+                        continue
                 findings.append(
                     Finding(
                         check="banned_legacy_model_ids",
