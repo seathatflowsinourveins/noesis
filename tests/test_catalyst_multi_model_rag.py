@@ -687,6 +687,7 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
         del method, url, payload, timeout
         return 200, {"data": [{"id": "openai/auto/best-reasoning"}]}
 
+    monkeypatch.setenv("OMNIROUTE_API_KEY", "unit-test-token")
     monkeypatch.setattr(CatalystResearchProgram, "forward", unsafe_forward)
 
     rejected = run_catalyst_dspy_reflection(
@@ -756,6 +757,7 @@ def test_live_reflection_and_synthesis_reject_unsafe_or_zero_score_completions(
             return 200, {"result": "created"}
         return 404, {"error": "not_found"}
 
+    monkeypatch.setenv("OMNIROUTE_API_KEY", "unit-test-token")
     monkeypatch.setattr(CatalystResearchProgram, "forward", unsafe_forward)
     op = CatalystResearchOperator(repo_root=REPO_ROOT)
     synth = op.synthesize_catalyst_research(
