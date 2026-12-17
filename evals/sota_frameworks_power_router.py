@@ -21,7 +21,7 @@ Design & security invariants (all fail-closed, zero `assert` statements for `pyt
     `anthropic/claude-haiku-5-5`) with credits-only `PoolLedger` metering.
   - HARD-BLOCKED: Any `combo/*` or `auto/*` route, any consumer OAuth/subscription seat
     proxied through `:20128`, any non-loopback host (`0.0.0.0`/LAN/public IP), any
-    `litellm` transport, any legacy model ID (`gemini-3*`, `gpt-6.2*`, `gpt-5*`,
+    `litellm` transport, any legacy model ID (`gemini-3*`, `gpt-6.[0-2]*`, `gpt-5*`,
     `claude-3/4`, `opus-4*`, `sonnet-4*`, `haiku-4*`), and any `claude-fable-5-2` route
     above the 50% interactive Fable-only cap (or `0%` on all paid API / OmniRoute pools).
 - Complete-by-construction manifest validation: `validate_routing_plan(manifest)` rejects
@@ -275,7 +275,7 @@ _LEGACY_MODEL_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "gemini-embedding-2-preview",
         re.compile(r"(?:^|[^a-z0-9])gemini-embedding-2-preview(?:$|[.\-_])"),
     ),
-    ("gpt-6.2*", re.compile(r"(?:^|[^a-z0-9])gpt-6\.[012](?:[.\-_/]|$)")),
+    ("gpt-6.[0-2]*", re.compile(r"(?:^|[^a-z0-9])gpt-6\.[012](?:[.\-_/]|$)")),
     ("gpt-5*", re.compile(r"(?:^|[^a-z0-9])gpt-5(?:[.\-_/]|$)")),
     ("gpt-4*", re.compile(r"(?:^|[^a-z0-9])(?:chat)?gpt-4(?:[.\-_/o]|$)")),
     ("gpt-3*", re.compile(r"(?:^|[^a-z0-9])gpt-3(?:5|[.\-_/]|$)")),
