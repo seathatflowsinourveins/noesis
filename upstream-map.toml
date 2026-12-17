@@ -912,6 +912,13 @@ secondary_upstreams = ["playwright", "mss", "opencv-python-headless", "rapidocr"
 feature = "Fail-closed read-only ADR-0038 3-stage Computer Vision E2E verification runner contract (Playwright/mss zero-CDP capture -> OpenCV/RapidOCR pixel+badge+leak audit -> off-hot-path banked-API VLM structured JSON verdict)"
 why = "Enforces real visual verification across TradingView.app, FINOS :1420, and Marimo :2719 with zero CDP :9223, zero raw sockets, and zero hot-path LLM SDK imports"
 
+[files."src/tier0_sota/tv/post_alert_performance_monitor.py"]
+how = "integrate"
+upstream = "duckdb"
+secondary_upstreams = ["polars"]
+feature = "Read-only paper-only post-alert performance monitor (tier0.alert-after-performance.v1) separating TRUE_EARLY_META_TREND from POST_INCENTIVE_CHASE_TRAP and FALSE_ALARM_NOISE with chronological bar-open stop checks, exact Decimal lossless-tier excursion math, and per-track Optuna compounding calibration feeds"
+why = "Delegates DuckDB/Parquet alert archival ingestion and tabular analytics to pinned DuckDB and Polars upstreams while verifying immutable risk.py SHA-256 and strict PIT causal denominator hygiene"
+
 [official_upstream_org_audit]
 verified_date = "2026-11-27"
 alpacahq_active_admitted = ["alpacahq/alpaca-py (Apache-2.0, 0.45.0)", "alpacahq/alpaca-mcp-server (MIT, 2.4.1, off-repo paper-only plugin alpaca-sota-mcp)"]
