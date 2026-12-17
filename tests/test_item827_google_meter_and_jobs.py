@@ -770,7 +770,7 @@ def test_both_schedule_configs_default_to_google_and_schedules_stay_stopped(
             defs._resolve_off_hot_path_model(
                 explicit=config.model, env_var=env_var, provider=config.provider
             )
-            == MODEL
+            == "gemini-4-hydrogen"
         )
         monkeypatch.setenv(env_var, "gemini-4-neon")
         assert (
@@ -887,7 +887,7 @@ def test_edgar_job_runs_google_by_default_and_records_the_ledger_it_started_from
         captured.update(config=config, use_dbos=use_dbos)
         # The real preflight and gate, so the op's config is one the workflow accepts.
         preflight = wf._preflight_validate(digest, config)
-        assert Decimal(preflight["projected_worst_case_usd"]) == Decimal("0.0037573")
+        assert Decimal(preflight["projected_worst_case_usd"]) == Decimal("0.0136665")
         wf._funded_run_gate(config, preflight, api_key=None, now=pool.now)
         return {
             "status": "OK",
@@ -899,7 +899,7 @@ def test_edgar_job_runs_google_by_default_and_records_the_ledger_it_started_from
     monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", fake_workflow)
     assert defs.pydantic_dbos_edgar_catalyst_job.execute_in_process().success is True
     config = captured["config"]
-    assert (config.provider, config.model) == ("google", MODEL)
+    assert (config.provider, config.model) == ("google", "gemini-4-hydrogen")
     assert config.daily_budget_usd == Decimal("0.50")
     assert config.pool_remaining_above_floor_usd is None
     assert config.max_output_tokens == 1024
@@ -990,7 +990,7 @@ def test_google_promptfoo_refuses_before_probe_key_reserve_or_eval(
         daily_budget_usd=Decimal("1"),
         offline=False,
         provider="google",
-        model=MODEL,
+        model="gemini-4-hydrogen",
         promptfoo_bin=str(fake.bin_path),
     )
     assert pf.run_promptfoo_suite(**kwargs, dry_run=True)["status"] == "DRY_RUN_OK"
@@ -1022,8 +1022,8 @@ def test_promptfoo_job_runs_the_tracked_google_suite_through_the_ledger(
     assert receipt["status"] == "OK"
     assert receipt["pool_ledger_at_start"]["pool"] == pool.label
     suite = receipt["suite_result"]
-    assert suite["provider_id"] == f"google:{MODEL}"
-    assert Decimal(suite["pool_ledger"]["reserved_usd"]) == Decimal("0.1367453")
+    assert suite["provider_id"] == "google:gemini-4-hydrogen"
+    assert Decimal(suite["pool_ledger"]["reserved_usd"]) == Decimal("0.5813265")
     assert suite["genai_meter_receipt"]["status"] == "skipped"
     assert list((pool.data_root / "manifests").glob("genai_otel_meter_receipt*")) == []
     journal = defs.summarize_promptfoo_regression_for_journal(receipt)
@@ -1289,7 +1289,7 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
     assert printed["pool_ledger"] == {"settled_usd": "0.000645"}
     digest, config, use_dbos = captured[0]
     assert use_dbos is True
-    assert (config.provider, config.model) == ("google", MODEL)
+    assert (config.provider, config.model) == ("google", "gemini-4-hydrogen")
     assert config.daily_budget_usd == Decimal("0.50")
     assert config.max_output_tokens == 1024
     assert config.allow_postwall_live is False
@@ -1617,12 +1617,10 @@ def test_promptfoo_frontier_configs_pass_paid_contract_and_auto_select() -> None
     assert neon_suite.suite_worst_case_usd == Decimal("1.162653")
     assert neon_suite.suite_worst_case_usd < Decimal("20.00")
 
-    flash38_suite = pf.load_paid_google_suite(
-        pf.FRONTIER_FLASH38_LIVE_CONFIG, model="gemini-3.8-flash"
-    )
-    assert len(flash38_suite.cases) == 40
-    assert flash38_suite.provider_id == "google:gemini-3.8-flash"
-    assert flash38_suite.suite_worst_case_usd == Decimal("0.5813265")
+    hydrogen_suite = pf.load_paid_google_suite(pf.DEFAULT_LIVE_CONFIG, model="gemini-4-hydrogen")
+    assert len(hydrogen_suite.cases) == 40
+    assert hydrogen_suite.provider_id == "google:gemini-4-hydrogen"
+    assert hydrogen_suite.suite_worst_case_usd == Decimal("0.5813265")
 
     dry = pf.run_promptfoo_suite(
         daily_budget_usd=Decimal("20.00"),

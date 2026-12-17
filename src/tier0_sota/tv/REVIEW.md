@@ -1,0 +1,73 @@
+# TradingView & Pine v6 Fail-Closed Review Contract (`src/tier0_sota/tv/`)
+
+Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, and opposite-family reviewers whenever files under `src/tier0_sota/tv/` (or paired Pine v6 contracts in `pine/*.pine`) are modified. Inherits all root invariants in `REVIEW.md` and enforces the stricter TradingView, Pine v6, and execution-boundary checks below.
+
+## Severity & Merge Policy
+
+- **P0 / P1 (Block Before Merge):** Any self-invented TA indicator math replacing official Pine v6 or NautilusTrader/ML4T upstreams, non-causal `request.security()` / repainting leak, Rule 612 rounding or `risk.py` mutation, SEC Reg SHO Rule 201 SSR bypass, `semi_auto_confirmed != false`, `order_eligible != False`, `paper_only != True`, `LIVE_EXECUTION_ENABLED != "false"`, missing SIP NBBO/borrow/SSR or collared `STOP_LIMIT` non-fill accounting, or promotion/significance claims below `mature_n >= 30`.
+- **P2 (Fix or Explicitly Track):** Missing negative-control boundary tests, schema pin documentation lag, or non-blocking telemetry wording drift.
+
+## Fail-Closed Review Checklist
+
+### 1. Zero Self-Invented TA Math vs Official Pine v6 Upstreams
+- All Pine scripts MUST pin `//@version=6` and source indicator math exclusively from official TradingView Pine v6 libraries and built-in studies:
+  - Official Pine v6 libraries: `TradingView/ta/10` (e.g., `tvta.relativeVolume`, `tvta.requestVolumeDelta`) and `TradingView/TechnicalRating/3` (e.g., `tvtr.calcRatingAll`, `tvtr.ratingStatus`).
+  - Official TradingView built-in studies (distinct from library imports): `STD;VWAP`, `STD;Relative%1Volume%1at%1Time`, `STD;UP_DOWN_Volume`, `STD;Technical%1Ratings`, plus native Pine `ta.*` functions.
+- Reject hand-rolled Python TA indicators (custom VWAP accumulators, True Range loops, custom RVOL/TechnicalRating clones) across `src/tier0_sota/tv/` and `src/tier0_sota/live/` when upstream `TradingView/ta/10`, `TradingView/TechnicalRating/3`, `NautilusTrader v2`, or `ml4t-engineer` provides the primitive (`ast-grep` rules `no-handrolled-vwap-or-true-range-loop` and `no-banned-library-import` banning `talib`, `pandas_ta`, `tradingview_ta`, `pynecore`).
+- Pine validation uses official TradingView Streamable HTTP MCP (`https://mcp.tradingview.com/mcp`, OAuth 2.1, zero CDP `:9223`) or offline MIT `pinescript-mcp==0.7.7` (`ADR-0027`).
+
+### 2. Strictly Causal `request.security()` & Non-Repainting Invariants
+- Every new or modified higher-timeframe `request.security()` call MUST use one of TradingView's two zero-divergence, non-repainting Pine v6 idioms:
+  1. **Shifted-lookahead idiom:** `request.security(sym, tf, expr[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)` with an explicit `[1]` historical offset on EVERY series/tuple element.
+  2. **Double-shifted realtime idiom:** `request.security(sym, tf, expr[barstate.isrealtime ? 1 : 0], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)[barstate.isrealtime ? 0 : 1]` (both inner AND outer `barstate.isrealtime` shifts so historical and realtime bars align identically at HTF boundaries).
+- *(Legacy baseline note: existing `pine/tier0_*.pine` files currently apply only the inner `htf_idx = barstate.isrealtime ? 1 : 0` with `lookahead=barmerge.lookahead_off`; while non-repainting on confirmed closed bars, omitting the outer `[barstate.isrealtime ? 0 : 1]` shift introduces a 1-chart-bar historical/realtime offset at HTF boundaries and MUST NOT be copied into new HTF calls.)*
+- Reject unshifted `barmerge.lookahead_on` (without an explicit `[1]` offset on every returned element), and reject unconditional `expr[1]` paired with `barmerge.lookahead_off` (which diverges historical `N-2` vs realtime `N-1`).
+- Lower-timeframe `request.security_lower_tf(symbol, timeframe, expression, ignore_invalid_symbol, currency, ignore_invalid_timeframe, calc_bars_count)` does not accept `gaps=` or `lookahead=` parameters; downstream signal/alert evaluation MUST gate on `barstate.isconfirmed`.
+- Strategy headers MUST preserve `calc_on_every_tick=false` and `process_orders_on_close=false`; reject any intrabar unconfirmed alert emission or future-bar look-ahead.
+
+### 3. Reg-NMS Rule 612 Tick Rounding & Immutable Risk Kernel
+- `src/tier0_sota/risk.py` MUST remain byte-immutable at SHA-256 `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847` (`just z3` -> `Z3_FORMAL_RISK_PROOFS_UNSAT_OK=1`).
+- Every entry, stop, limit, collar, and trailing price computed in `bridge.py`, `tickets.py`, or `publisher.py` MUST quantize via `_risk.quantize_rule_612` using exact `Decimal` arithmetic:
+  - Sub-penny `$0.0001` tick grid strictly below `$1.00`.
+  - Penny `$0.01` tick grid at or above `$1.00`.
+- Reject off-grid sub-penny prices `>= $1.00` (e.g., `$1.011`), floating-point quantization drift, and stop/collar distances violating the `<= 2.00%` risk cap.
+
+### 4. SEC Reg SHO Rule 201 SSR (`T -> T+1`) Fail-Closed Short Gating
+- Short (`SELL`) alerts, tickets, and staged presets MUST enforce SEC Reg SHO Rule 201 SSR (`T -> T+1` XNYS session carry-over via `date_to_session(..., direction="next")` — single advance on non-session dates; RTH-only `-10.0%` exact `Decimal` trigger surviving into `AFTER_HOURS`).
+- Missing, explicit `null` (`"ssr_active_symbols": null`), malformed (`^\d{4}-\d{2}-\d{2}$` with zero `[:10]` truncation), or corrupt SSR ledgers/manifests MUST fail closed on short entries while NEVER blocking longs or protective exits.
+- Ignore any untrusted row-dict `ssr_uptick_exempt` override.
+
+### 5. Semi-Auto Staging, Advisory Boundary & Paper-Only Airgap
+- Every TV alert, staged preset (`bridge.py`, `tickets.py`, `audit_status.py`, `schema_v1.json`, `staged_preset_v1.schema.json`), and governed publication artifact (`publisher.py` with `verify_schema_pins` SHA-256 verification) MUST enforce:
+  - `semi_auto_confirmed=false` (strict Python `is False` on persisted presets, rejecting `True`, truthy ints, strings, or `None`; staged semi-auto presets locked to `qty == 1`).
+  - `order_eligible=False` (`Literal[False]` immutable across all advisory, ranking, pre-gate, and after-alert surfaces — never `True` or `None`).
+  - `paper_only=True` (strict `is True`) and `LIVE_EXECUTION_ENABLED="false"` fail-closed default.
+  - Hard refusal of live broker endpoints (`api.alpaca.markets`) and forbidden live broker ports (`4001`, `7496`, `8798`, `8796`) via `refuse_live_endpoints`, with `MAC_BROKER_PORTS=0`.
+- Strict JSON decoding MUST reject duplicate object keys (`_unique_object`), non-finite numbers (`NaN`/`Infinity`), and schema SHA-256 pin drift (`SCHEMA_PINS`).
+
+### 6. Real SIP NBBO Spread, Borrow/ETB, SSR & Collared `STOP_LIMIT` Non-Fill Accounting
+- Short (`SELL`) presets MUST require fresh, affirmative venue borrow evidence (`shortable is True` and `easy_to_borrow is True`, matching venue `borrow_source`, valid non-stale and non-future `borrow_as_of_utc`) and real SIP NBBO quote freshness (`0 <= age_s <= 5` on active SSR/repeg paths; reject synthetic, zero, inverted, or stale quotes).
+- Off-hours sessions (`PRE_MARKET`, `AFTER_HOURS`, `OVERNIGHT`) MUST enforce `order_type == "STOP_LIMIT"` with strictly positive `limit_collar_bps > 0` (`bridge.py`, `publisher.py`, `schema_v1.json`).
+- Post-alert evaluation, simulation parity, and TCA attribution MUST explicitly account for:
+  1. Real SIP NBBO half-spread / bid-ask crossing costs,
+  2. Short borrow availability / ETB rejection and SSR uptick constraints, and
+  3. **Collared `STOP_LIMIT` non-fill outcomes** (when price gaps past the limit collar, the stop triggers without filling and leaves residual unhedged exposure; never silently book a fantasy fill at the stop trigger price).
+
+### 7. Statistical Floors (`mature_n >= 30`) & Causal Evidence Integrity
+- Any alert-after performance table, cohort hit rate, expectancy estimate, calibration adjustment, or promotion/demotion gate MUST require **`mature_n >= 30`** matured observations before claiming statistical significance, edge, or promotion readiness.
+- Cohorts with `mature_n < 30` MUST be labeled insufficient-sample / immature and fail closed against automatic promotion or parameter locking.
+- Preserve pre-wall PIT sealing (`FIT <= 2026-10-01`, sealed holdout `2026-10-02..2026-10-15`, causal wall `2026-10-15`) with zero future-bar leakage.
+
+## Required Verification Commands
+
+```bash
+shasum -a 256 src/tier0_sota/risk.py
+just pine-ci
+just tv-e2e
+uv run --no-sync pytest -q tests/test_tv* tests/test_sota_upstream_convergence_gate.py
+uv run --no-sync python scripts/sota_upstream_convergence_gate.py --report-only --json
+uv run --no-sync ruff check src/tier0_sota/tv/ && uv run --no-sync ruff format --check src/tier0_sota/tv/
+uv run --no-sync ty check src/tier0_sota/tv/
+ast-grep scan --config sgconfig.yml --threads 4 < /dev/null
+gitleaks detect --no-git --source . --config .gitleaks.toml --no-banner
+```

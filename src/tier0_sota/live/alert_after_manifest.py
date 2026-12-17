@@ -1,5 +1,9 @@
 """Offline, non-executable post-alert diagnostics for original synthetic fixtures.
 
+Consolidation note: canonical DuckDB ASOF JOIN forward-decay grading (T+5s..T+60m) and Track 1 /
+Track 2 promotion-gate summaries live in ``tier0_sota.tv.post_alert_grader``; this module retains
+the ADR-0050 synthetic fixture contract.
+
 SIP outcomes retain the upstream RTH clamp. The separate path metrics can
 describe the first hour after an extended-hours event without fabricating a
 SIP grade. The zero read count concerns only this in-memory builder.

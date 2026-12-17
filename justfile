@@ -253,9 +253,15 @@ mutate-risk *args:
     uv run --no-sync --with mutmut==3.9.0 mutmut run --max-children 4 {{args}}
     uv run --no-sync --with mutmut==3.9.0 mutmut results
 
-# Refresh Half-Auto extreme-mover TV tickets, watchlists & DuckDB audit table (qty=1, semi_auto_confirmed=false)
+# Refresh Half-Auto extreme-mover TV tickets, watchlists & DuckDB audit table (qty=1, semi_auto_confirmed=false, ALPACA_PAPER_1000 default)
+[unix]
 tv-tickets:
-    {{uv_run}} python -m tier0_sota.tv.tickets --venue ALPACA
+    TIER0_ALPACA_RPM="${TIER0_ALPACA_RPM:-1000}" {{uv_run}} python -m tier0_sota.tv.tickets --venue ALPACA
+
+# Refresh Half-Auto extreme-mover TV tickets, watchlists & DuckDB audit table (qty=1, semi_auto_confirmed=false, ALPACA_PAPER_1000 default)
+[windows]
+tv-tickets:
+    $env:TIER0_ALPACA_RPM = if ($env:TIER0_ALPACA_RPM) { $env:TIER0_ALPACA_RPM } else { '1000' }; {{uv_run}} python -m tier0_sota.tv.tickets --venue ALPACA
 
 # Run governed TradingView display & alert publisher into private 0700 ext4 out/state dirs (disjoint from tv_sota_pack)
 [positional-arguments]

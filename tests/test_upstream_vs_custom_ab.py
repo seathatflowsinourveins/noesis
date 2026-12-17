@@ -252,8 +252,7 @@ def test_pure_upstream_pine_v6_companion_contract_loc_plots_and_alerts() -> None
     lines = src.splitlines()
     code_only = "\n".join(line.split("//", 1)[0] for line in lines)
 
-    assert len(lines) < 200, f"Expected <200 LOC, got {len(lines)}"
-    assert len(lines) <= 185, f"Expected <=185 LOC blueprint ceiling, got {len(lines)}"
+    assert len(lines) < 150, f"Expected <150 LOC consolidated ceiling, got {len(lines)}"
     inputs = re.findall(r"\binput\.[a-z]+\(", code_only)
     assert len(inputs) <= 8, f"Expected <=8 clean inputs, got {len(inputs)}"
     slots = _estimate_pine_plot_slots(src)
@@ -262,8 +261,10 @@ def test_pure_upstream_pine_v6_companion_contract_loc_plots_and_alerts() -> None
     assert src.startswith("//@version=6\n")
     imports = re.findall(r"^\s*import\s+([^\s]+)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)", code_only, re.M)
     assert imports == [
-        ("TradingView/ta/10", "tvta"),
+        ("TradingView/ta/14", "tvta"),
         ("TradingView/TechnicalRating/3", "tvtr"),
+        ("TradingView/RelativeValue/3", "tvrv"),
+        ("PineCoders/Time/5", "pctime"),
     ]
     upstream_doc = tomllib.loads(UPSTREAM_MAP_TOML.read_text(encoding="utf-8"))
     admitted = {
@@ -332,6 +333,15 @@ def test_pure_upstream_pine_v6_companion_contract_loc_plots_and_alerts() -> None
     assert "not na(htf_roc) and htf_roc > 0.0" in code_only
     assert "not na(htf_roc) and htf_roc < 0.0" in code_only
 
+    # Critical non-delaying ignition invariant: MTF/SuperTrend/TR strictly agreement/sizing-only
+    assert "mtf_delays_ignition=false" in src
+    ign_lines = re.findall(r"^\s*(?:bool\s+)?raw_ign_(?:long|short)\s*=(.+)$", code_only, re.M)
+    assert len(ign_lines) == 2
+    for ign_expr in ign_lines:
+        assert not re.search(r"\b(?:htf_[A-Za-z0-9_]+|st_dir|tv_rating_all)\b", ign_expr), (
+            f"Lagging MTF/SuperTrend/TechnicalRating hard-gate leaked into ignition: {ign_expr}"
+        )
+
     # Track-aware session execution label & cited blueprint reference (W34 P2)
     assert 'is_track2 ? "TV_NATIVE_STOP_LIMIT_50BP"' in code_only
     assert "w34_tv_sota_upstream_landscape_blueprint.md" in src
@@ -359,10 +369,10 @@ def test_pure_upstream_pine_v6_companion_contract_loc_plots_and_alerts() -> None
         assert card_tok in src, f"Missing Rule-612 card contract token: {card_tok}"
 
     screener_plots = re.findall(
-        r'plot\([^\n]*title="(T0_PURE_UPSTREAM_[A-Z0-9_]+)"[^\n]*display=display\.data_window',
+        r'plot\([^\n]*title="(T0_TA14_[A-Z0-9_]+)"[^\n]*display=display\.data_window',
         code_only,
     )
-    assert len(screener_plots) == 4, f"Expected 4 screener plots, got {screener_plots}"
+    assert len(screener_plots) == 5, f"Expected 5 screener plots, got {screener_plots}"
 
     ac_matches = re.findall(
         r'^\s*alertcondition\([^,\n]+,\s*title="([^"]+)",\s*message="((?:\\.|[^"\\])*)"\)',

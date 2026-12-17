@@ -481,8 +481,8 @@ class SecFilingDigest:
 def build_sec_dilution_catalyst_workload(
     filings: Sequence[SecFilingDigest],
     *,
-    anthropic_model: str = "claude-sonnet-4-5-20250929",
-    openai_model: str = "gpt-5-mini",
+    anthropic_model: str = "claude-opus-5-5",
+    openai_model: str = "gpt-6.3-astra",
     anthropic_ttl: Literal["1h", "5m"] = "1h",
     openai_retention: Literal["24h", "in_memory"] = "24h",
     allow_postwall_live: bool = False,
