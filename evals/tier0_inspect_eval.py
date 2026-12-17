@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import os
@@ -630,32 +631,157 @@ def _validate_live_inspect_model_and_tokens(
     )
 
 
-def _estimate_inspect_payload_chars(obj: Any, *, _depth: int = 0) -> int:
-    if obj is None or _depth > 8:
-        return 0
-    if isinstance(obj, str):
-        return len(obj)
-    if isinstance(obj, (bytes, bytearray)):
-        return len(obj)
-    if isinstance(obj, Mapping):
-        return sum(
-            _estimate_inspect_payload_chars(k, _depth=_depth + 1)
-            + _estimate_inspect_payload_chars(v, _depth=_depth + 1)
-            for k, v in obj.items()
+_ALLOWED_INSPECT_EXTRA_BODY_KEYS: frozenset[str] = frozenset({"effort"})
+
+
+def _validate_strict_inspect_extra_body(extra_body: Any, *, context: str) -> dict[str, Any] | None:
+    """Enforce strict fail-closed allowlist on Inspect `extra_body` (only `{'effort'}`)."""
+    if extra_body is None:
+        return None
+    if not isinstance(extra_body, Mapping):
+        raise ValueError(
+            f"extra_body must be a Mapping or None ({context}), got {type(extra_body)!r}"
         )
-    if isinstance(obj, (list, tuple, set)):
-        return sum(_estimate_inspect_payload_chars(item, _depth=_depth + 1) for item in obj)
-    total = 0
-    for attr in ("content", "text", "reasoning", "arguments", "tool_calls"):
-        val = getattr(obj, attr, None)
+    normalized: dict[str, Any] = {}
+    for key, val in extra_body.items():
+        if not isinstance(key, str) or key not in _ALLOWED_INSPECT_EXTRA_BODY_KEYS:
+            raise PermissionError(
+                f"Inspect extra_body key {key!r} is forbidden ({context}; only "
+                f"{sorted(_ALLOWED_INSPECT_EXTRA_BODY_KEYS)} permitted; fail-closed)"
+            )
+        if val is None:
+            raise ValueError(f"extra_body['effort'] cannot be None ({context})")
+        norm_effort = _validate_optional_inspect_effort(
+            val, name="extra_body['effort']", allowed=_ALLOWED_INSPECT_EFFORTS
+        )
+        if norm_effort is None:
+            raise ValueError(f"extra_body['effort'] cannot be empty ({context})")
+        normalized["effort"] = norm_effort
+    return normalized
+
+
+_MAX_ESTIMATOR_DEPTH = 32
+_MAX_ESTIMATOR_NODES = 50_000
+
+
+def _estimate_inspect_payload_chars(
+    obj: Any,
+    *,
+    _depth: int = 0,
+    _active: set[int] | None = None,
+    _visited: list[int] | None = None,
+) -> int:
+    """Whole-object recursive payload char estimator (DAG-accurate, cycle-safe, fail-closed)."""
+    if obj is None or isinstance(obj, (bool, int, float, type)):
+        return 0
+    if isinstance(obj, (str, bytes, bytearray)):
+        return len(obj)
+    if _depth > _MAX_ESTIMATOR_DEPTH:
+        raise ValueError(
+            f"Inspect payload nesting depth exceeds fail-closed limit ({_MAX_ESTIMATOR_DEPTH})"
+        )
+    if _active is None:
+        _active = set()
+    if _visited is None:
+        _visited = [0]
+    obj_id = id(obj)
+    if obj_id in _active:
+        return 0
+    _visited[0] += 1
+    if _visited[0] > _MAX_ESTIMATOR_NODES:
+        raise ValueError(
+            f"Inspect payload object graph exceeds fail-closed node limit ({_MAX_ESTIMATOR_NODES})"
+        )
+    _active.add(obj_id)
+    try:
+        if isinstance(obj, Mapping):
+            return sum(
+                _estimate_inspect_payload_chars(
+                    k, _depth=_depth + 1, _active=_active, _visited=_visited
+                )
+                + _estimate_inspect_payload_chars(
+                    v, _depth=_depth + 1, _active=_active, _visited=_visited
+                )
+                for k, v in obj.items()
+            )
+        if isinstance(obj, (list, tuple, set, frozenset)):
+            return sum(
+                _estimate_inspect_payload_chars(
+                    item, _depth=_depth + 1, _active=_active, _visited=_visited
+                )
+                for item in obj
+            )
+        if dataclasses.is_dataclass(obj):
+            return sum(
+                _estimate_inspect_payload_chars(
+                    getattr(obj, f.name, None),
+                    _depth=_depth + 1,
+                    _active=_active,
+                    _visited=_visited,
+                )
+                for f in dataclasses.fields(obj)
+            )
+        model_dump = getattr(obj, "model_dump", None)
+        if callable(model_dump):
+            try:
+                dumped = model_dump()
+            except Exception:
+                dumped = None
+            if dumped is not None:
+                return _estimate_inspect_payload_chars(
+                    dumped, _depth=_depth + 1, _active=_active, _visited=_visited
+                )
+        total = 0
+        if hasattr(obj, "__dict__"):
+            for k, v in vars(obj).items():
+                if not k.startswith("_") and not callable(v):
+                    total += _estimate_inspect_payload_chars(
+                        v, _depth=_depth + 1, _active=_active, _visited=_visited
+                    )
+        elif hasattr(type(obj), "__slots__"):
+            slots = type(obj).__slots__
+            slot_names = (slots,) if isinstance(slots, str) else slots
+            for slot in slot_names:
+                if isinstance(slot, str) and not slot.startswith("_"):
+                    val = getattr(obj, slot, None)
+                    if not callable(val):
+                        total += _estimate_inspect_payload_chars(
+                            val, _depth=_depth + 1, _active=_active, _visited=_visited
+                        )
+        return total
+    finally:
+        _active.discard(obj_id)
+
+
+_INSPECT_CONTROL_KWARGS: frozenset[str] = frozenset(
+    {
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "seed",
+        "num_choices",
+        "reasoning_effort",
+        "effort",
+        "tool_calls",
+    }
+)
+
+
+def _estimate_inspect_state_input_tokens(
+    state: Any, kwargs: Mapping[str, Any] | None = None
+) -> int:
+    visited = [0]
+    chars = 0
+    for attr in ("messages", "tools", "input", "user_prompt"):
+        val = getattr(state, attr, None)
         if val is not None:
-            total += _estimate_inspect_payload_chars(val, _depth=_depth + 1)
-    return total
-
-
-def _estimate_inspect_state_input_tokens(state: Any) -> int:
-    messages = getattr(state, "messages", None)
-    chars = _estimate_inspect_payload_chars(messages)
+            chars += _estimate_inspect_payload_chars(val, _visited=visited)
+    if kwargs:
+        payload_kwargs = {k: v for k, v in kwargs.items() if k not in _INSPECT_CONTROL_KWARGS}
+        if payload_kwargs:
+            chars += _estimate_inspect_payload_chars(payload_kwargs, _visited=visited)
     return 0 if chars <= 0 else (chars + 2) // 3
 
 
@@ -674,6 +800,11 @@ def _guarded_paid_fable_generate(
             tool_calls: Literal["loop", "single", "none"] = "none",
             **kwargs: Any,
         ) -> TaskState:
+            if "model" in kwargs:
+                raise PermissionError(
+                    "Overriding model= inside guarded paid-Fable generate is forbidden "
+                    "(fail-closed)"
+                )
             if "num_choices" in kwargs:
                 nc = kwargs["num_choices"]
                 if nc is not None and (isinstance(nc, bool) or not isinstance(nc, int) or nc != 1):
@@ -699,32 +830,11 @@ def _guarded_paid_fable_generate(
                             tok_val, fable_model=guard.fable_model
                         )
                     )
-            extra = kwargs.get("extra_body")
-            if extra is not None and not isinstance(extra, Mapping):
-                raise ValueError(
-                    "extra_body must be a Mapping or None on guarded Fable solver, "
-                    f"got {type(extra)!r}"
+            if "extra_body" in kwargs:
+                _validate_strict_inspect_extra_body(
+                    kwargs.get("extra_body"), context="guarded paid-Fable generate"
                 )
-            if isinstance(extra, Mapping):
-                for mult_key in ("n", "num_choices", "num_generations"):
-                    if mult_key in extra:
-                        mv = extra[mult_key]
-                        if isinstance(mv, bool) or not isinstance(mv, int) or mv != 1:
-                            raise PermissionError(
-                                f"Paid-API Fable extra_body[{mult_key!r}]={mv!r} "
-                                "is forbidden (fail-closed)"
-                            )
-                for tok_key in ("max_tokens", "max_completion_tokens"):
-                    if tok_key in extra:
-                        ev = extra[tok_key]
-                        if ev is None:
-                            raise ValueError(
-                                f"Cannot clear extra_body[{tok_key!r}]=None on guarded Fable solver"
-                            )
-                        tok_candidates.append(
-                            validate_paid_api_fable_output_tokens(ev, fable_model=guard.fable_model)
-                        )
-            est_in = _estimate_inspect_state_input_tokens(state)
+            est_in = _estimate_inspect_state_input_tokens(state, kwargs)
             guard.reserve_call(
                 max_output_tokens=max(tok_candidates),
                 estimated_input_tokens=est_in,
@@ -867,11 +977,19 @@ def build_optional_live_api_solver(
         name="effort",
         allowed=_ALLOWED_INSPECT_EFFORTS,
     )
-    resolved_extra_body: dict[str, Any] | None = None
-    if extra_body is not None:
-        if not isinstance(extra_body, Mapping):
-            raise ValueError(f"extra_body must be a Mapping or None, got {type(extra_body)!r}")
-        resolved_extra_body = dict(extra_body)
+    resolved_extra_body = _validate_strict_inspect_extra_body(
+        extra_body, context="build_optional_live_api_solver"
+    )
+    if (
+        resolved_extra_body is not None
+        and "effort" in resolved_extra_body
+        and resolved_effort is not None
+        and resolved_extra_body["effort"] != resolved_effort
+    ):
+        raise ValueError(
+            f"Conflicting effort={resolved_effort!r} and "
+            f"extra_body['effort']={resolved_extra_body['effort']!r} (fail-closed)"
+        )
     # Inspect AI's openai_completion_params drops `config.effort` for `openai-api/...` routes,
     # while transmitting `config.reasoning_effort` and `config.extra_body` on the wire.
     if transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT and resolved_effort is not None:
@@ -1037,7 +1155,11 @@ def resolve_inspect_eval_kwargs(solver_config: Mapping[str, Any]) -> dict[str, A
     if solver_config.get("effort") is not None:
         kwargs["effort"] = solver_config["effort"]
     if solver_config.get("extra_body") is not None:
-        kwargs["extra_body"] = dict(solver_config["extra_body"])
+        validated_eb = _validate_strict_inspect_extra_body(
+            solver_config["extra_body"], context="resolve_inspect_eval_kwargs"
+        )
+        if validated_eb is not None:
+            kwargs["extra_body"] = validated_eb
     return kwargs
 
 
