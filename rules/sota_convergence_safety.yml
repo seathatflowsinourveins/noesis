@@ -1,0 +1,85 @@
+# Declarative upstream ast-grep safety rules for Wave 33 SOTA Convergence Gate.
+# Replaces custom YAML/JSON/shell safety parsers under Tier-0 Zero-Self-Invention (Q1/Q2).
+id: no-live-execution-enabled-yaml
+language: yaml
+severity: error
+message: LIVE_EXECUTION_ENABLED must remain locked to false in YAML configs.
+ignores:
+  - 'tests/**'
+  - '.omx/**'
+  - '.omc/**'
+  - '.pytest_cache/**'
+  - '.cache/**'
+  - '.claude/skills/**'
+  - '.venv/**'
+  - '.git/**'
+  - 'policy/testdata/**'
+  - 'docs/**'
+  - 'rules/**'
+  - 'evals/promptfoo_live/**'
+  - '**/.env*'
+  - '**/secrets.*'
+rule:
+  any:
+    - all:
+        - kind: block_mapping_pair
+        - has: { field: key, regex: '^(?i)["'']?(?:LIVE_EXECUTION_ENABLED|live_execution_enabled)["'']?$' }
+        - not: { has: { field: value, regex: '^["'']?false["'']?$' } }
+    - all:
+        - kind: flow_pair
+        - has: { field: key, regex: '^(?i)["'']?(?:LIVE_EXECUTION_ENABLED|live_execution_enabled)["'']?$' }
+        - not: { has: { field: value, regex: '^["'']?false["'']?$' } }
+    - all:
+        - kind: flow_node
+        - regex: '(?i)\bLIVE_EXECUTION_ENABLED\s*='
+        - not: { regex: '^["'']?LIVE_EXECUTION_ENABLED=false["'']?$' }
+    - all:
+        - kind: block_scalar
+        - regex: '(?i)\bLIVE_EXECUTION_ENABLED\s*='
+        - not: { regex: '(?m)^[^#]*\bLIVE_EXECUTION_ENABLED=["'']?false["'']?(?:\s|$)' }
+---
+id: no-live-execution-enabled-json
+language: json
+severity: error
+message: LIVE_EXECUTION_ENABLED must remain locked to false in JSON configs.
+ignores:
+  - 'tests/**'
+  - '.omx/**'
+  - '.omc/**'
+  - '.pytest_cache/**'
+  - '.cache/**'
+  - '.claude/skills/**'
+  - '.venv/**'
+  - '.git/**'
+  - 'policy/testdata/**'
+  - 'docs/**'
+  - '**/*.schema.json'
+  - '**/config.json'
+  - '**/secrets.json'
+  - '**/credentials.json'
+rule:
+  all:
+    - kind: pair
+    - has: { field: key, regex: '^(?i)"(?:LIVE_EXECUTION_ENABLED|live_execution_enabled)"$' }
+    - not: { has: { field: value, regex: '^(?:"false"|false)$' } }
+---
+id: no-live-execution-enabled-bash
+language: bash
+severity: error
+message: LIVE_EXECUTION_ENABLED must remain locked to false in shell scripts.
+ignores:
+  - 'tests/**'
+  - '.omx/**'
+  - '.omc/**'
+  - '.pytest_cache/**'
+  - '.cache/**'
+  - '.claude/skills/**'
+  - '.venv/**'
+  - '.git/**'
+  - 'policy/testdata/**'
+  - '**/.env*'
+rule:
+  all:
+    - kind: variable_assignment
+    - has: { field: name, regex: '^LIVE_EXECUTION_ENABLED$' }
+    - not: { has: { field: value, regex: '^["'']?false["'']?$' } }

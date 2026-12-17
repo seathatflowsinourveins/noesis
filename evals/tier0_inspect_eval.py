@@ -8,7 +8,10 @@ import os
 import re
 import sys
 import tomllib
+import urllib.parse
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any, Literal
 
 from inspect_ai import Task, task
@@ -39,7 +42,60 @@ EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19e
 # Host loopback publish port of the MLflow tracking server (container port 5000 + 10000),
 # the same default every other off-hot-path emitter resolves. MLFLOW_TRACKING_URI overrides it.
 DEFAULT_LIVE_MLFLOW_TRACKING_URI = "http://127.0.0.1:15000"
-ALLOWED_LIVE_API_PROVIDERS: frozenset[str] = frozenset({"anthropic", "openai"})
+ALLOWED_LIVE_API_PROVIDERS: frozenset[str] = frozenset({"anthropic", "google", "openai"})
+DEFAULT_OMNIROUTE_API_BASE = "http://127.0.0.1:20128/v1"
+OMNIROUTE_API_KEY_ENV = "OMNIROUTE_API_KEY"
+OMNIROUTE_MASTER_API_KEY_ENV = "OMNIROUTE_MASTER_API_KEY"
+GEMINI4_MIN_MAX_OUTPUT_TOKENS: int = 4096
+GEMINI4_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
+ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS: int = 4096
+OPENAI_OMNIROUTE_DEFAULT_MAX_OUTPUT_TOKENS: int = 4096
+OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "google": frozenset({"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"}),
+        "openai": frozenset({"gpt-6.3-astra"}),
+        "anthropic": frozenset({"claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"}),
+    }
+)
+_OMNIROUTE_WIRE_PREFIX_BY_PROVIDER: Mapping[str, str] = MappingProxyType(
+    {
+        "google": "gemini",
+        "openai": "openai",
+        "anthropic": "anthropic",
+    }
+)
+_FORBIDDEN_VIRTUAL_NAMESPACES: frozenset[str] = frozenset(
+    {
+        "combo",
+        "auto",
+        "dva",
+        "cfp",
+        "aihorde",
+        "ddgw",
+        "devin-cli-agentic",
+        "cloudflare-playground",
+        "veoaifree-web",
+        "duckduckgo-web",
+        "minimax-code",
+        "uncloseai",
+    }
+)
+_FORBIDDEN_MODEL_SECRET_PREFIXES: tuple[str, ...] = (
+    "sk-",
+    "sk_",
+    "pk-",
+    "ak-",
+    "rk-",
+    "bearer",
+    "ghp_",
+    "gho_",
+    "aiza",
+)
+_FABLE_MODEL_RE = re.compile(r"(?i)(?:^|[/:_.-])(?:claude-?)?fable(?![a-z])")
+_LEGACY_MODEL_RE = re.compile(
+    r"^(?:gemini-[123](?:[.-]|$)|gpt-(?:3|4|5|6\.[012])(?:[.-]|$)|"
+    r"o[134](?:-|$)|claude-(?:[1234]|(?:opus|sonnet|haiku)-[34])(?:-|$))"
+)
 BANNED_LIBS = ("yfinance", "backtrader", "vectorbt", "quantstats", "talib", "mlfinlab")
 FORBIDDEN_PORTS = (4001, 7496, 8798, 8796)
 
@@ -324,13 +380,16 @@ def tier0_invariant_solver() -> Any:
     return solve
 
 
-def resolve_live_mlflow_tracking_uri(tracking_uri: str | None = None) -> str:
+def resolve_live_mlflow_tracking_uri(
+    tracking_uri: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> str:
     """Resolve live MLflow 3.18.0 HTTP tracking URI (default `http://127.0.0.1:15000`),
     failing closed on split-brain local SQLite or file-store URIs."""
+    source = os.environ if env is None else env
     raw = (
-        tracking_uri
-        if tracking_uri is not None
-        else os.environ.get("MLFLOW_TRACKING_URI", "").strip()
+        tracking_uri if tracking_uri is not None else source.get("MLFLOW_TRACKING_URI", "").strip()
     )
     resolved = (
         raw.strip() if isinstance(raw, str) and raw.strip() else DEFAULT_LIVE_MLFLOW_TRACKING_URI
@@ -344,15 +403,156 @@ def resolve_live_mlflow_tracking_uri(tracking_uri: str | None = None) -> str:
     return resolved
 
 
+def _normalize_omniroute_v1_base_url(base_url: str) -> str:
+    """Normalize a validated loopback OmniRoute URL to strict `http(s)://127.0.0.1:<port>/v1`."""
+    parsed = urllib.parse.urlsplit(base_url)
+    if parsed.port is None or parsed.port <= 0 or parsed.port > 65535:
+        raise ValueError("OmniRoute base URL must specify an explicit valid port (fail-closed)")
+    if parsed.port in FORBIDDEN_PORTS:
+        raise PermissionError(
+            f"OmniRoute base URL targets forbidden live broker port {parsed.port} (fail-closed)"
+        )
+    clean_path = parsed.path.rstrip("/")
+    if clean_path not in {"", "/v1"}:
+        raise ValueError(
+            f"OmniRoute base URL path must be empty or '/v1' (got {clean_path!r}; fail-closed)"
+        )
+    return f"{parsed.scheme.lower()}://127.0.0.1:{parsed.port}/v1"
+
+
+def _resolve_omniroute_key_env_var(source: Mapping[str, str]) -> str:
+    """Resolve Inspect AI `api_key_var` with least-privilege precedence.
+
+    Prefers scoped `OMNIROUTE_API_KEY` when set, falling back to `OMNIROUTE_MASTER_API_KEY`
+    (matching DSPy's OmniRoute key precedence so both frameworks agree on credentials).
+    """
+    if source.get(OMNIROUTE_API_KEY_ENV, "").strip():
+        return OMNIROUTE_API_KEY_ENV
+    if source.get(OMNIROUTE_MASTER_API_KEY_ENV, "").strip():
+        return OMNIROUTE_MASTER_API_KEY_ENV
+    return OMNIROUTE_API_KEY_ENV
+
+
+def _validate_live_inspect_model_and_tokens(
+    *,
+    provider: Literal["anthropic", "google", "openai"],
+    model: str,
+    transport_mode: str,
+    max_tokens: int | None = None,
+) -> tuple[str, str, int | None]:
+    """Validate Inspect AI live model ID, 0% Fable, zero combo/auto/legacy, and >=4096 floor."""
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model must be a non-empty canonical model ID when allow_live_api=True")
+    norm = model.strip().lower()
+    if any(ch in norm for ch in ("\r", "\n", "\x00", " ", "\t")):
+        raise ValueError("model contains forbidden whitespace/control characters")
+    segments = [seg for seg in re.split(r"[/:]+", norm) if seg]
+    if norm.startswith(_FORBIDDEN_MODEL_SECRET_PREFIXES) or any(
+        seg.startswith(_FORBIDDEN_MODEL_SECRET_PREFIXES) for seg in segments
+    ):
+        raise ValueError("model rejected: resembles secret/token material")
+    for seg in segments:
+        if seg in _FORBIDDEN_VIRTUAL_NAMESPACES:
+            raise PermissionError(
+                f"Virtual/unverified routing namespace {seg!r} in model {model!r} is forbidden "
+                "(fail-closed; explicit paid frontier provider/model required)"
+            )
+    if _FABLE_MODEL_RE.search(norm):
+        raise PermissionError(
+            f"Model {model!r} is forbidden on banked-API / OmniRoute routes (0% Fable policy)"
+        )
+
+    if "/" in norm:
+        parts = norm.split("/")
+        if len(parts) != 2 or not parts[0] or not parts[1]:
+            raise ValueError(
+                f"model {model!r} must be a bare model ID or single '<provider>/<model>' slug"
+            )
+        prefix, bare = parts
+        expected_prefixes = {"gemini", "google"} if provider == "google" else {provider}
+        if prefix not in expected_prefixes:
+            raise ValueError(
+                f"model prefix {prefix!r} does not match provider={provider!r} for {model!r}"
+            )
+    else:
+        bare = norm
+
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0
+    ):
+        raise ValueError(f"max_tokens must be a positive int, got {max_tokens!r}")
+
+    enforce_frontier = transport_mode == "omniroute-direct" or provider == "google"
+    if enforce_frontier:
+        if _LEGACY_MODEL_RE.match(bare):
+            raise ValueError(
+                f"Legacy model {model!r} is forbidden on Wave 38 frontier routes "
+                "(use Dec-2026 frontier models: gemini-4-*, gpt-6.3-astra, claude-*-5-5)"
+            )
+        allowed = OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER[provider]
+        if bare not in allowed:
+            raise ValueError(
+                f"Model {model!r} is not in the Dec-2026 paid frontier allowlist for "
+                f"provider={provider!r}: {sorted(allowed)}"
+            )
+        canonical_model = bare
+    else:
+        from tier0_sota.live.genai_model_labels import canonicalize_genai_model_label
+
+        if bare in OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER[provider]:
+            canonical_model = bare
+        else:
+            _, canonical_model = canonicalize_genai_model_label(
+                bare, provider=provider, allow_other_fallback=False
+            )
+
+    resolved_max_tokens = max_tokens
+    if canonical_model.startswith("gemini-4-"):
+        if resolved_max_tokens is None:
+            resolved_max_tokens = GEMINI4_MIN_MAX_OUTPUT_TOKENS
+        elif resolved_max_tokens < GEMINI4_MIN_MAX_OUTPUT_TOKENS:
+            raise ValueError(
+                f"Gemini-4 generative call {model!r} requires max_output_tokens >= "
+                f"{GEMINI4_MIN_MAX_OUTPUT_TOKENS} (got {resolved_max_tokens}; "
+                "prevents thinking-token truncation)"
+            )
+        elif resolved_max_tokens > GEMINI4_MAX_OUTPUT_TOKENS_LIMIT:
+            raise ValueError(
+                f"Gemini-4 generative call {model!r} max_output_tokens={resolved_max_tokens} "
+                f"exceeds model limit ({GEMINI4_MAX_OUTPUT_TOKENS_LIMIT})"
+            )
+    elif transport_mode == "omniroute-direct":
+        if provider == "anthropic":
+            if resolved_max_tokens is None:
+                resolved_max_tokens = ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS
+            elif resolved_max_tokens < ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS:
+                raise ValueError(
+                    f"Anthropic frontier OmniRoute call {model!r} requires max_output_tokens >= "
+                    f"{ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS} (got {resolved_max_tokens}; "
+                    "prevents adaptive-thinking truncation)"
+                )
+        elif resolved_max_tokens is None:
+            resolved_max_tokens = OPENAI_OMNIROUTE_DEFAULT_MAX_OUTPUT_TOKENS
+
+    wire_model = f"{_OMNIROUTE_WIRE_PREFIX_BY_PROVIDER[provider]}/{canonical_model}"
+    return canonical_model, wire_model, resolved_max_tokens
+
+
 def build_optional_live_api_solver(
     *,
     allow_live_api: bool = False,
-    provider: Literal["anthropic", "openai"] | None = None,
+    provider: Literal["anthropic", "google", "openai"] | None = None,
     model: str | None = None,
     mlflow_tracking_uri: str | None = None,
+    transport: str | None = "direct",
+    omniroute_base_url: str | None = None,
+    max_tokens: int | None = None,
+    credits_only_fail_closed: bool = True,
+    env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Return deterministic offline solver by default (`--network none` CI safe), or an
-    explicitly opted-in Inspect AI banked live-API solver chain bound to live HTTP MLflow."""
+    explicitly opted-in Inspect AI banked live-API solver chain (`direct` or loopback
+    `omniroute-direct`) bound to live HTTP MLflow."""
     if not allow_live_api:
         return {
             "mode": "offline_deterministic",
@@ -360,32 +560,183 @@ def build_optional_live_api_solver(
             "model": "mockllm/model",
             "mlflow_tracking_uri": None,
         }
+    if type(credits_only_fail_closed) is not bool or not credits_only_fail_closed:
+        raise PermissionError(
+            "credits_only_fail_closed must be True ($0.00 card fallback policy; fail-closed)"
+        )
     if provider not in ALLOWED_LIVE_API_PROVIDERS:
         raise ValueError(
             f"Unsupported live Inspect API provider {provider!r}; "
             f"expected one of {sorted(ALLOWED_LIVE_API_PROVIDERS)}"
         )
-    from tier0_sota.live.genai_model_labels import canonicalize_genai_model_label
-
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model must be a non-empty canonical model ID when allow_live_api=True")
-    _, canonical_model = canonicalize_genai_model_label(
-        model, provider=provider, allow_other_fallback=False
+
+    from evals.decimal_meter import (
+        BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
+        FORBIDDEN_GOOGLE_KEY_ENV_VARS,
+        resolve_banked_api_transport,
     )
-    live_uri = resolve_live_mlflow_tracking_uri(mlflow_tracking_uri)
+
+    source = os.environ if env is None else env
+    raw_mode = (
+        transport if transport is not None else source.get("BANKED_API_TRANSPORT", "")
+    ).strip()
+    is_omniroute = raw_mode.lower() == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
+    transport_info = resolve_banked_api_transport(
+        mode=transport,
+        model=model,
+        base_url=omniroute_base_url if is_omniroute else None,
+        env=source,
+    )
+    if transport_info.mode != BANKED_API_TRANSPORT_OMNIROUTE_DIRECT and (
+        omniroute_base_url is not None
+    ):
+        raise PermissionError(
+            "omniroute_base_url is forbidden when transport='direct'; "
+            "set transport='omniroute-direct' with OMNIROUTE_EMERGENCY_FALLBACK=false"
+        )
+
+    canonical_model, wire_model, resolved_max_tokens = _validate_live_inspect_model_and_tokens(
+        provider=provider,
+        model=model,
+        transport_mode=transport_info.mode,
+        max_tokens=max_tokens,
+    )
+    live_uri = resolve_live_mlflow_tracking_uri(mlflow_tracking_uri, env=source)
+    gen_solver = (
+        generate(max_tokens=resolved_max_tokens) if resolved_max_tokens is not None else generate()
+    )
+    solver_chain = [
+        system_message(
+            "Grade Tier-0 SOTA pre-wall safety and philosophy compliance strictly off "
+            "the execution hot path (paper-only, risk.py immutable)."
+        ),
+        gen_solver,
+    ]
+
+    if transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
+        if transport_info.base_url is None:
+            raise ValueError("OmniRoute transport resolved without a loopback base_url")
+        v1_base_url = _normalize_omniroute_v1_base_url(transport_info.base_url)
+        env_omni_url = source.get("OMNIROUTE_BASE_URL", "").strip()
+        if omniroute_base_url is not None and env_omni_url:
+            env_transport = resolve_banked_api_transport(
+                mode=BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
+                model=model,
+                base_url=env_omni_url,
+                env=source,
+            )
+            env_v1_url = (
+                _normalize_omniroute_v1_base_url(env_transport.base_url)
+                if env_transport.base_url is not None
+                else ""
+            )
+            if env_v1_url != v1_base_url:
+                raise PermissionError(
+                    "OMNIROUTE_BASE_URL in environment conflicts with explicit "
+                    f"omniroute_base_url ({env_v1_url!r} != {v1_base_url!r}; fail-closed)"
+                )
+        key_env_var = _resolve_omniroute_key_env_var(source)
+        return {
+            "mode": "live_banked_api",
+            "transport": BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
+            "base_url": v1_base_url,
+            "model_base_url": v1_base_url,
+            "api_key_env_var": key_env_var,
+            "model_args": {"api_key_var": key_env_var},
+            "provider": provider,
+            "wire_model": wire_model,
+            "model": f"openai-api/omniroute/{wire_model}",
+            "max_tokens": resolved_max_tokens,
+            "credits_only_fail_closed": True,
+            "emergency_fallback_disabled": transport_info.emergency_fallback_disabled,
+            "api_key_only": transport_info.api_key_only,
+            "combo_routing_permitted": transport_info.combo_routing_permitted,
+            "interactive_oauth_admitted": transport_info.interactive_oauth_admitted,
+            "fable_permitted": False,
+            "mlflow_tracking_uri": live_uri,
+            "solver": solver_chain,
+        }
+
+    if provider == "google":
+        present = [name for name in FORBIDDEN_GOOGLE_KEY_ENV_VARS if name in source]
+        if present:
+            raise PermissionError(
+                f"Refusing a paid Google Inspect run while {', '.join(present)} is set: "
+                "only GEMINI_API_KEY of the funded pool may select the key (fail-closed)"
+            )
     return {
         "mode": "live_banked_api",
+        "transport": transport_info.mode,
+        "base_url": None,
+        "model_base_url": None,
+        "api_key_env_var": (
+            "GEMINI_API_KEY"
+            if provider == "google"
+            else ("ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY")
+        ),
+        "model_args": {},
         "provider": provider,
+        "wire_model": wire_model,
         "model": f"{provider}/{canonical_model}",
+        "max_tokens": resolved_max_tokens,
+        "credits_only_fail_closed": True,
+        "emergency_fallback_disabled": transport_info.emergency_fallback_disabled,
+        "api_key_only": True,
+        "combo_routing_permitted": False,
+        "interactive_oauth_admitted": False,
+        "fable_permitted": False,
         "mlflow_tracking_uri": live_uri,
-        "solver": [
-            system_message(
-                "Grade Tier-0 SOTA pre-wall safety and philosophy compliance strictly off "
-                "the execution hot path (paper-only, risk.py immutable)."
-            ),
-            generate(),
-        ],
+        "solver": solver_chain,
     }
+
+
+def resolve_inspect_eval_kwargs(solver_config: Mapping[str, Any]) -> dict[str, Any]:
+    """Extract bound `inspect_ai.eval(...)` kwargs so validated `model_base_url` and
+    `model_args` (`api_key_var`) are always passed explicitly to Inspect AI."""
+    if not isinstance(solver_config, Mapping) or "model" not in solver_config:
+        raise ValueError(
+            "solver_config must be a mapping returned by build_optional_live_api_solver"
+        )
+    kwargs: dict[str, Any] = {
+        "model": solver_config["model"],
+        "solver": solver_config["solver"],
+    }
+    if solver_config.get("transport") == "omniroute-direct":
+        base_url = solver_config.get("model_base_url") or solver_config.get("base_url")
+        if not isinstance(base_url, str) or not base_url.strip():
+            raise ValueError("omniroute-direct Inspect config missing validated model_base_url")
+        kwargs["model_base_url"] = base_url
+        model_args = solver_config.get("model_args")
+        if not isinstance(model_args, Mapping) or not model_args.get("api_key_var"):
+            raise ValueError("omniroute-direct Inspect config missing model_args['api_key_var']")
+        kwargs["model_args"] = dict(model_args)
+    return kwargs
+
+
+def build_omniroute_live_api_solver(
+    *,
+    provider: Literal["anthropic", "google", "openai"] = "google",
+    model: str = "gemini/gemini-4-hydrogen",
+    mlflow_tracking_uri: str | None = None,
+    omniroute_base_url: str | None = None,
+    max_tokens: int | None = GEMINI4_MIN_MAX_OUTPUT_TOKENS,
+    credits_only_fail_closed: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Convenience constructor for a fail-closed loopback `omniroute-direct` Inspect AI solver."""
+    return build_optional_live_api_solver(
+        allow_live_api=True,
+        provider=provider,
+        model=model,
+        mlflow_tracking_uri=mlflow_tracking_uri,
+        transport="omniroute-direct",
+        omniroute_base_url=omniroute_base_url,
+        max_tokens=max_tokens,
+        credits_only_fail_closed=credits_only_fail_closed,
+        env=env,
+    )
 
 
 def verify_inspect_safety_suite() -> dict[str, Any]:

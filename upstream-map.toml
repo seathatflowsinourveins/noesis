@@ -565,6 +565,26 @@ upstream = "pydantic"
 secondary_upstreams = ["nautilus_trader", "pinescript-mcp", "finos-workspace-plugins"]
 feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack with bridge BOATS/SIP 23x5 timing and Paper Farm RPM resolution (ADR-0053), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
 why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
+[files."src/tier0_sota/tv/post_alert_sota_cockpit.py"]
+how = "integrate"
+upstream = "polars"
+secondary_upstreams = ["duckdb", "pydantic", "pandas_market_calendars"]
+feature = "Read-only 5-tab SOTA post-alert performance, early meta-trend universe ranker, Rule-612 safety telemetry, pure-upstream TV catalog, and Track 1/2 midpoint shadow & legacy retirement scoreboard data engine backing the native Marimo Operate-mode cockpit"
+why = "Composes Polars, read-only locked-down DuckDB, Pydantic v2, and NYSE session calendars while delegating all Rule-612 risk math to immutable risk.py without custom HTML/JS or broker calls"
+
+[files."src/tier0_sota/tv/upstream_vs_custom_ab.py"]
+how = "integrate"
+upstream = "scipy"
+secondary_upstreams = ["numpy", "pydantic", "pandas_market_calendars", "pinescript-mcp"]
+feature = "Strict-PIT paired causal A/B pruning engine comparing pure-upstream TradingView signals against legacy custom proxies using clustered bootstrap, Wilson 95% CI, Bonferroni 2-track FWER, exact Decimal money math, and keyed HMAC-SHA256 replay verification"
+why = "Delegates statistical inference, NYSE 24x5 session calendars, and Pine built-in verification to pinned SciPy/NumPy/Pydantic/pandas_market_calendars/pinescript-mcp upstreams while keeping risk.py immutable"
+
+[files."src/tier0_sota/tv/tv_indicator_layout_manifest.py"]
+how = "integrate"
+upstream = "pydantic"
+secondary_upstreams = ["pinescript-mcp"]
+feature = "Machine-verifiable pure-upstream TradingView indicator-to-layout manifest and Pine v6 (ta/14) static auditor enforcing <150 LOC, <=16/64 plot slots, mtf_delays_ignition=false, 5 Screener Data Window plot contracts, and fail-closed risk.py immutability"
+why = "Enforces strict zero-self-invention admission verification against upstream-map.toml and MIT pinescript-mcp==0.7.7 catalogs with fail-closed paper-only and zero-CDP invariants"
 
 [files."src/tier0_sota/tv/midpoint_passive_shadow.py"]
 how = "integrate"
@@ -579,6 +599,13 @@ upstream = "pydantic"
 secondary_upstreams = ["polars", "nautilus_trader", "alpaca-py", "edgartools", "skfolio"]
 feature = "Typed tier0.conviction-universe-rank.v1 Pydantic v2 + exact Decimal bridge: strict PIT validator (sec_accepted_ns <= as_of_ns, <= 2026-10-15), active conviction ranking blended with live scanner score, Two-Stage Lossless Auto-Leverage Resolver (Stage 1 verified 2x/3x ETF proxy routing with beta-scaled trailing; Stage 2 vol-targeted margin with crash/regime de-levering <= 1.0x), and explicit financing + ETF variance-decay cost modeling for 6-gate falsification strictly bounded by immutable risk.py"
 why = "Bridges general research conviction into active 24/5 scanner ranking, TradingView watchlists, and falsified auto-leverage without duplicating risk kernel logic or violating PIT boundaries"
+
+[files."pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"]
+how = "build-on"
+upstream = "TradingView/ta/14"
+secondary_upstreams = ["TradingView/TechnicalRating/3", "TradingView/RelativeValue/3", "PineCoders/Time/5", "STD;VWAP", "STD;Supertrend", "STD;Relative%1Volume%1at%1Time", "STD;Volume%1Delta", "STD;Technical%1Ratings"]
+feature = "Single canonical <150-LOC pure-upstream Pine v6 companion (13/16 plot slots, 8 inputs, 5 Pine Screener Data Window columns, mtf_delays_ignition=false with MTF/SuperTrend/TechnicalRating strictly agreement/sizing telemetry)"
+why = "Consolidates Wave 34 and Wave 38C onto official admitted TradingView/ta/14 + RelativeValue/3 + TechnicalRating/3 + PineCoders/Time/5 libraries with zero custom archetypes and zero duplicated Rule-612 risk math"
 
 [files."pine/tier0_omni_sota_24x5.pine"]
 how = "build-on"
@@ -914,7 +941,7 @@ alpacahq_excluded = ["alpacahq/alpaca-trade-api-python (archived)", "alpacahq/py
 nautechsystems_active_admitted = ["nautechsystems/nautilus_trader (LGPL-3.0, 2.0.0rc10)"]
 nautechsystems_watches = ["nautechsystems/nautilus_agents (LGPL-3.0, off hot path)", "nautechsystems/nautilus_engineering (LGPL-3.0)"]
 nautechsystems_excluded = ["nautechsystems/nautilus_ibapi (archived)", "nautechsystems/nautilus_experiments (archived)"]
-tradingview_active_admitted = ["tradingview/lightweight-charts (Apache-2.0)", "tradingview/fancy-canvas (MIT)", "https://mcp.tradingview.com/mcp (official OAuth 2.1, zero CDP)", "paulieb89/pinescript-mcp (MIT, 0.7.7)", "TradingView/ta/10", "TradingView/TechnicalRating/3", "STD;VWAP"]
+tradingview_active_admitted = ["tradingview/lightweight-charts (Apache-2.0)", "tradingview/fancy-canvas (MIT)", "https://mcp.tradingview.com/mcp (official OAuth 2.1, zero CDP)", "paulieb89/pinescript-mcp (MIT, 0.7.7)", "TradingView/ta/10", "TradingView/ta/14", "TradingView/TechnicalRating/3", "TradingView/RelativeValue/3", "PineCoders/Time/5", "STD;VWAP"]
 pinecoders_osi_references = ["pinecoders/awesome-pinescript (MIT)", "pinecoders/pinescript-enums (MPL-2.0)", "pinecoders/pynescript (LGPL-3.0, optional isolated dev only)"]
 tradingview_study_references = ["longsurf-ai/openchart (MIT, lightweight-charts v5 architecture reference)", "TradingSignalBot/tradingview-strategies (MIT, modular Pine v6 library pattern)"]
 pinecoders_excluded = ["pinecoders/pine-utils (GPL-3.0)", "pinecoders/tradingview-pinescript-indicators (GPL-3.0)", "pinecoders/pinescript-cheatsheet (GPL-3.0)", "pinecoders/pine-script-mode (GPL-2.0)", "pinecoders/vim-pine-script (GPL-2.0)", "pinecoders/sublime-pine (GPL-3.0)", "pinecoders/pine-script-syntax-highlighting (archived NOASSERTION)", "pinecoders/pynecore (L3 single-engine overlap)"]
