@@ -1158,9 +1158,16 @@ def test_orca_account_failover_and_ci_auth_policy() -> None:
             },
         },
     }
+    # Wave 44A: "system" is forbidden as a default failover target to protect the TradingView
+    # connector, and is selectable only when callers pass allow_system_target=True explicitly.
     res_inactive_alias_sys = evaluate_agent_failover(inactive_alias_sys_payload, "codex")
     assert res_inactive_alias_sys["needs_switch"] is True
-    assert res_inactive_alias_sys["recommended_target"] == "system"
+    assert res_inactive_alias_sys["recommended_target"] is None
+    res_inactive_alias_sys_optin = evaluate_agent_failover(
+        inactive_alias_sys_payload, "codex", allow_system_target=True
+    )
+    assert res_inactive_alias_sys_optin["needs_switch"] is True
+    assert res_inactive_alias_sys_optin["recommended_target"] == "system"
 
     # Truly unauthenticated empty payload stays unavailable cleanly.
     empty_payload = {"ok": True, "result": {"claude": {"accounts": [], "activeAccountId": None}}}
@@ -6196,7 +6203,14 @@ def test_pre_reset_drain_rotates_to_soonest_resetting_healthy_account() -> None:
     assert decision["needs_switch"] is True
     assert decision["switch_reason"] == "pre_reset_drain"
     assert decision["recommended_target"] == "codex-soonest"
-    assert decision["healthy_alternates_count"] == 3
+    # Wave 44A excludes "system" by default (2 managed alternates; 3 with allow_system_target=True).
+    assert decision["healthy_alternates_count"] == 2
+    assert (
+        failover.evaluate_agent_failover(
+            payload, "codex", now_ms=_FIXED_DEC_2026_NOW_MS, allow_system_target=True
+        )["healthy_alternates_count"]
+        == 3
+    )
     assert decision["pinned_worker_warning"]["may_have_pinned_workers"] is True
     assert decision["pinned_worker_warning"]["previous_account_id"] == "codex-pro-late"
     assert decision["pinned_worker_warning"]["target_account_id"] == "codex-soonest"
@@ -6373,8 +6387,12 @@ def test_stale_token_reset_credits_extra_usage_and_pinned_worker_telemetry() -> 
     )
     assert dec_stale_active["needs_switch"] is True
     assert dec_stale_active["switch_reason"] == "stale_token"
-    assert dec_stale_active["recommended_target"] == "system"
+    assert dec_stale_active["recommended_target"] is None
     assert dec_stale_active["stale_accounts_count"] == 3
+    dec_stale_active_optin = failover.evaluate_agent_failover(
+        active_stale_payload, "claude", now_ms=_FIXED_DEC_2026_NOW_MS, allow_system_target=True
+    )
+    assert dec_stale_active_optin["recommended_target"] == "system"
 
     codex_payload = _build_codex_pre_reset_payload()
     codex_dec = failover.evaluate_agent_failover(
@@ -6397,7 +6415,7 @@ def test_extended_omniroute_probe_providers_banked_api_sota_combos_and_playgroun
     from scripts import orca_account_failover as failover
 
     _clear_gateway_env(monkeypatch)
-    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:20129"
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:20128"
     assert failover.probe_gateway_health is failover.probe_bifrost_health
 
     def _forbid_open(*_args: Any, **_kwargs: Any) -> Any:
@@ -6558,7 +6576,7 @@ def test_select_sota_route_for_task_tier_quality_guards_and_fail_closed(
         assert policy["primary_plane"] == exp_plane
         assert policy["primary_route"] == exp_primary
         assert policy["gateway_plane"] == "bifrost"
-        assert policy["gateway_default_url"] == "http://127.0.0.1:20129"
+        assert policy["gateway_default_url"] == "http://127.0.0.1:20128"
         assert policy["gateway_route"] == exp_gw_route
         assert policy["routing_mode"] == "fill-first"
         assert policy["allow_playground_fallback"] is False
@@ -6661,7 +6679,7 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
         ]
     )
     assert rc == 0
-    assert probed_urls == ["http://127.0.0.1:20129"]
+    assert probed_urls == ["http://127.0.0.1:20128"]
     assert ["account", "select", "--agent", "codex", "--account", "codex-soonest"] in orca_calls
     out = capsys.readouterr().out
     assert "strategy=pre-reset-drain" in out
@@ -6670,7 +6688,7 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
     assert "f178506a-stale" in out
     assert "[pinned-workers-warning] codex:" in out
     assert "applied=True" in out
-    assert "[gateway] kind=bifrost base=http://127.0.0.1:20129" in out
+    assert "[gateway] kind=bifrost base=http://127.0.0.1:20128" in out
     assert "banked_anthropic=False" in out
     assert "local_ollama=True" in out
     assert "[gateway-warning] banked_anthropic_provider_not_loaded: missing" in out
@@ -6685,7 +6703,7 @@ def test_cli_pre_reset_apply_and_human_summary_telemetry(
     assert written["agents"]["codex"]["pinned_worker_warning"]["applied"] is True
     assert written["agents"]["claude"]["switched"] is False
     assert written["gateway"]["gateway_kind"] == "bifrost"
-    assert written["omniroute"]["base_url"] == "http://127.0.0.1:20129"
+    assert written["omniroute"]["base_url"] == "http://127.0.0.1:20128"
 
     orca_calls.clear()
     rc_json = failover.main(
@@ -7815,14 +7833,14 @@ def test_bifrost_20129_health_and_models_loopback_contract(
     fresh_unset = _load_script_module(
         "orca_account_failover_unset_env", "scripts/orca_account_failover.py"
     )
-    assert fresh_unset.DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:20129"
-    assert fresh_unset.DEFAULT_GATEWAY_BASE_URL == "http://127.0.0.1:20129"
-    assert fresh_unset.DEFAULT_OMNIROUTE_BASE_URL == "http://127.0.0.1:20129"
-    assert fresh_unset._resolve_default_gateway_base_url() == "http://127.0.0.1:20129"
+    assert fresh_unset.DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:20128"
+    assert fresh_unset.DEFAULT_GATEWAY_BASE_URL == "http://127.0.0.1:20128"
+    assert fresh_unset.DEFAULT_OMNIROUTE_BASE_URL == "http://127.0.0.1:20128"
+    assert fresh_unset._resolve_default_gateway_base_url() == "http://127.0.0.1:20128"
 
     from scripts import orca_account_failover as failover
 
-    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:20129"
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:20128"
 
     # Supported env overrides: BIFROST_BASE_URL and legacy OMNIROUTE_BASE_URL fallback.
     monkeypatch.setenv("BIFROST_BASE_URL", "http://127.0.0.1:8123")
@@ -8535,9 +8553,9 @@ def test_r3_p2_1_to_4_sized_reads_positive_health_env_fallback_and_sanitized_rou
         assert res_ok["healthy"] is True, f"body {good_body!r} unhealthy"
 
     # P2-3: Strict env fallback precedence:
-    # CLI > BIFROST > NOESIS_GATEWAY > GATEWAY > OMNIROUTE > :20129.
+    # CLI > BIFROST > NOESIS_GATEWAY > GATEWAY > OMNIROUTE > :20128.
     _clear_gateway_env(monkeypatch)
-    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:20129"
+    assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:20128"
     monkeypatch.setenv("OMNIROUTE_BASE_URL", "http://127.0.0.1:8123")
     assert failover._resolve_default_gateway_base_url() == "http://127.0.0.1:8123"
     monkeypatch.setenv("GATEWAY_BASE_URL", "http://127.0.0.1:8124")
@@ -8605,13 +8623,14 @@ def test_r4_wsl_bifrost_20129_default_port_loopback_contract_unset_env_and_overr
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    wsl_default = "http://127.0.0.1:20129"
+    wsl_default = "http://127.0.0.1:20128"
     override = "http://127.0.0.1:8123"
 
     # Unset-env isolation: passes even when the outer process exports BIFROST_BASE_URL.
     _clear_gateway_env(monkeypatch)
     fresh = _load_script_module("orca_account_failover_r4_port", "scripts/orca_account_failover.py")
     for default_attr in (
+        "_LITERAL_DEFAULT_OMNIROUTE_BASE_URL",
         "_LITERAL_DEFAULT_BIFROST_BASE_URL",
         "DEFAULT_BIFROST_BASE_URL",
         "DEFAULT_GATEWAY_BASE_URL",
@@ -8622,17 +8641,17 @@ def test_r4_wsl_bifrost_20129_default_port_loopback_contract_unset_env_and_overr
     route = fresh.select_sota_route_for_task_tier("trading-engine")
     assert route["gateway_default_url"] == wsl_default
 
-    # The WSL default must not collide with Optuna Dashboard :8080 or the OmniRoute daemon port.
+    # The WSL default must not collide with Optuna Dashboard :8080 or dead Bifrost :20129.
     source = (REPO_ROOT / "scripts" / "orca_account_failover.py").read_text(encoding="utf-8")
     assert ":8080" not in source
-    assert ":20128" not in source
+    assert ":20129" not in source
 
     with pytest.raises(SystemExit) as help_exit:
         fresh.main(["--help"])
     assert help_exit.value.code == 0
     help_text = " ".join(capsys.readouterr().out.split())
     assert f"OMNIROUTE_BASE_URL -> {wsl_default}" in help_text
-    assert "Bifrost :20129" in help_text
+    assert "OmniRoute :20128" in help_text
 
     probed: list[str] = []
 
@@ -8669,7 +8688,7 @@ def test_r4_wsl_bifrost_20129_default_port_loopback_contract_unset_env_and_overr
         "orca_account_failover_r4_port_override", "scripts/orca_account_failover.py"
     )
     assert overridden.DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:8123"
-    assert overridden._LITERAL_DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:20129"
+    assert overridden._LITERAL_DEFAULT_BIFROST_BASE_URL == "http://127.0.0.1:20128"
     assert fresh._resolve_default_gateway_base_url() == override
     probed.clear()
     assert fresh.main(cli_args) == 0

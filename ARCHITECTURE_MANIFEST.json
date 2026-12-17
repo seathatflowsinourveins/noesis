@@ -1840,6 +1840,7 @@
     "tests/test_wave3_tv_console_and_parity.py",
     "tests/test_wave3_zero_legacy_and_sentinel_review.py",
     "tests/test_wave41_dec16_live_capture_fixes.py",
+    "tests/test_wave44_orca_account_failover.py",
     "tests/test_workstation_guard.py",
     "tests/test_xerj_ollama_config.py",
     "tests/test_zero_self_invention_strategies.py",
