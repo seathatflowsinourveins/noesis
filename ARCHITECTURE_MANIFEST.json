@@ -1655,6 +1655,7 @@
     "tests/test_h124_h126_study.py",
     "tests/test_ibkr_paper_native_submitter.py",
     "tests/test_item1027_observer_feed_boundary.py",
+    "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py",
     "tests/test_item1030_paper_sizing.py",
     "tests/test_item1131_external_adoption.py",
     "tests/test_item1143_publication.py",
