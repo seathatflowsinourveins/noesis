@@ -4755,269 +4755,157 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49973707261,
+        "run_id": 49983233916,
         "run_attempt": 1,
-        "head_sha": "ac2847e77cde81a6cf7f4dce4f24c29fc9f59044",
-        "checkout_sha": "ac2847e77cde81a6cf7f4dce4f24c29fc9f59044",
-        "tree_sha": "660942b040f7647073bad8b7e65a66d8988b3429",
-        "completed_at": "2026-12-17T04:20:49Z",
+        "head_sha": "d122d3839a243c8267d13526b58196013e9facb4",
+        "checkout_sha": "d122d3839a243c8267d13526b58196013e9facb4",
+        "tree_sha": "ab36fc5b742bc4df51c8a3a5982bf2c9cecb9826",
+        "completed_at": "2026-12-17T05:31:55Z",
         "expected_shard_count": 10,
-        "pair_count": 10292,
-        "pairs_sha256": "433d4805445fc6fb185ec11956a1a9e712c2a0452c73c2113e99ad809312c012",
+        "pair_count": 10342,
+        "pairs_sha256": "c111ba2b599c57f2b3a6a090efdaa54ef10e181d50431a34b7eeed6000bdfb81",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49983233916,
                 "shard_index": 1,
-                "job_id": 154038060488,
+                "job_id": 154069260591,
                 "job_conclusion": "success",
-                "artifact_id": 17080780058,
-                "zip_sha256": "f0916ebc85cacb99678e37caba7eeb9db95a4aa098ef7863f21485210a4b6e33",
-                "xml_sha256": "84a4738f3747ec92efb0796ff5f7a103499b61a13bf245add5f8ed224208ac58",
-                "classed_node_count": 1023,
+                "artifact_id": 17083279395,
+                "zip_sha256": "d1abdfd27193d5a9d5d65452467ffe42ac34816a7cd291de0fc65261cf083a2c",
+                "xml_sha256": "e1735bab95b9a789f2f38f862f5cd24d087b9d8e942db541410898283ac7b2e4",
+                "classed_node_count": 1052,
                 "shard_pairs_sha256": (
-                    "27f53bc7b23f2cd8fb96d62cd2d5b9852da44b37859b4db58a61d846c8857aa0"
+                    "4bea29a3a9749177304a364ce2daacf1113986d2839d158c4dd2a4c8c4e6ef06"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49983233916,
                 "shard_index": 2,
-                "job_id": 154038060201,
+                "job_id": 154069260675,
                 "job_conclusion": "success",
-                "artifact_id": 17079779157,
-                "zip_sha256": "2ada987b0e4acc9d37c40d5e6a7eb3bcd9677101c76c3eb79fec29d8fe70f707",
-                "xml_sha256": "d9fb7db429bb5bde960a9361466a0e0e2f16847b994820c6e670210d034c0b58",
-                "classed_node_count": 1069,
+                "artifact_id": 17084148095,
+                "zip_sha256": "540144d55febe1584feab794c220ae4065d62dda3a6caff6fb465cfa75f3f4d6",
+                "xml_sha256": "d00c7e42e297ea2b9e66dd84809c85bc6bc29ce00826ed4412757873e41cf816",
+                "classed_node_count": 1031,
                 "shard_pairs_sha256": (
-                    "0df3759ef0caa7916329bb3ffb15cf7600dc74e77213e55127f4faf3c3f0e875"
+                    "7f8c8e2c3d5e76aa5203e08b0a009b180f285f1da0844da451fe4fd53a085975"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49983233916,
                 "shard_index": 3,
-                "job_id": 154038060444,
+                "job_id": 154069260642,
                 "job_conclusion": "success",
-                "artifact_id": 17080066492,
-                "zip_sha256": "30ed66b4a026ddaf0ec341ad8abd52914d4d0b6601d54ae2245bb0a1fa396364",
-                "xml_sha256": "2280fb00bf82d9b4b32d7de45f33a7d0eb1856fbabbb0d3a6c27eaf0906a80ef",
-                "classed_node_count": 1025,
+                "artifact_id": 17083647986,
+                "zip_sha256": "0f835cac5c64afde98c72b53db63f2b0e4c2512a4d94279296c727285d424620",
+                "xml_sha256": "59ae3fee5fa95bf35ac37f6df3cd0120ba8c9b7549f71239761757cce2bb68f6",
+                "classed_node_count": 1031,
                 "shard_pairs_sha256": (
-                    "999222c585f57830db27cc781a5d2352c08da8cacfed17eea28f77f52bd0b0d6"
+                    "b5358940db521cee067efdb77d360b95feead9d2fb72f4db0907d439ae324a9e"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49983233916,
                 "shard_index": 4,
-                "job_id": 154038060367,
+                "job_id": 154069260887,
                 "job_conclusion": "success",
-                "artifact_id": 17080730644,
-                "zip_sha256": "a2895fbab5cc7ee2ceb8566f7981389e555c4cee6a3ec520f289ac3baa942acc",
-                "xml_sha256": "4ca8d8de36b8f9662bd051c48f7759a7efafe83a9129ad73471645f63b1f9ed9",
-                "classed_node_count": 1025,
+                "artifact_id": 17084213613,
+                "zip_sha256": "648a3e7b2025ad6f1db9999602b072c1e4354fcab41a8b873880dc9d06ab5158",
+                "xml_sha256": "cfbc342d1db1db05ea42e31bcc704f81c375b96cc177015852e4ad4f1a76b7b2",
+                "classed_node_count": 1033,
                 "shard_pairs_sha256": (
-                    "8fd1e0e6c4644e620734b7bbcfe9cbf510b7169fe73ab48b758de6f1f041868f"
+                    "bcfd7bce23977187b930c96587c694be40648bde002b1544a740cafa52a045a6"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49983233916,
                 "shard_index": 5,
-                "job_id": 154038060216,
+                "job_id": 154069260550,
                 "job_conclusion": "success",
-                "artifact_id": 17080745583,
-                "zip_sha256": "861d14ab3f0d60c2d67fd85e911b389bf2a7d8587446ca3f33a72229c3de2bac",
-                "xml_sha256": "a611bf3c97265fa8d0da8fee684d5b5e480584750c9a41e4ebd9e08de0699dea",
-                "classed_node_count": 1025,
+                "artifact_id": 17084640301,
+                "zip_sha256": "5819341158b043f34db6295306a9d1b963e8a24277e4ba53f755f71f565fcb4e",
+                "xml_sha256": "a8e90d13d56fad70ff562c7bc7c5ab55c25816618f84d394b4c228d2ea18025f",
+                "classed_node_count": 1033,
                 "shard_pairs_sha256": (
-                    "68afacff8f7debd83794f2a74a3cd689a11e0cf7a379be130b71dbc02684deab"
+                    "191571d315da35352303ceb51877dcbbf5bb139bba000f73d4fc005c5e177991"
                 ),
             },
             "junit-shard-6": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49983233916,
                 "shard_index": 6,
-                "job_id": 154038060294,
+                "job_id": 154069260834,
                 "job_conclusion": "success",
-                "artifact_id": 17078994674,
-                "zip_sha256": "b0e4e029f673a5d4a517800d2353f620acf149f94da711f312b12eeaeca4c945",
-                "xml_sha256": "6c6deffd3e188bf48dc55d44ff2ba254dd25a3784921517b65ae5a62b92951fe",
-                "classed_node_count": 1025,
+                "artifact_id": 17083233968,
+                "zip_sha256": "3fdb9c01f830ce20a044678c07843bf26f6f8a507d8706c9375947d88bbea2da",
+                "xml_sha256": "80a800e77574dba1e6efef2d794715f9371ff7c3db5f1a5bf0f24cddff9ea197",
+                "classed_node_count": 1032,
                 "shard_pairs_sha256": (
-                    "220892da8b2bec82d66f7757552636cf20bd5a0bcc19f5f43ec82ca7a52137c6"
+                    "e24606704a5ce230b7b13c698ea934f5c71f02a193bf7d8f1ad215d1a6f41c80"
                 ),
             },
             "junit-shard-7": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49983233916,
                 "shard_index": 7,
-                "job_id": 154038060510,
+                "job_id": 154069260771,
                 "job_conclusion": "success",
-                "artifact_id": 17081000129,
-                "zip_sha256": "f76b1b7c6b51ed30e3138988ffeb763239c79e24e85001197b4f7b95519bd53b",
-                "xml_sha256": "89e01cc7d920360aeabf9465a54c2a111526e9a7b50f4bf2b566f3adea0dd2cd",
-                "classed_node_count": 1025,
+                "artifact_id": 17084980213,
+                "zip_sha256": "176a1926d3c07cfa8b1fcc869d9a1b47be7f3608c4e66b142e0c578bd7c1e66e",
+                "xml_sha256": "91c7d81e6eb7e446ab0eba132cbff26b09fcb8c526ff179b8bb48790c2ba2dc1",
+                "classed_node_count": 1032,
                 "shard_pairs_sha256": (
-                    "c9414209613be5b1473394e9444decec6b5b33583715f439bdc1c556f8e1651e"
+                    "6005dfed4305d5644dcd3bd350648ca104c2efa00deafe2c8a9fc3f526ff7b2c"
                 ),
             },
             "junit-shard-8": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49983233916,
                 "shard_index": 8,
-                "job_id": 154038060099,
+                "job_id": 154069260806,
                 "job_conclusion": "success",
-                "artifact_id": 17079499743,
-                "zip_sha256": "256eedb652f1bc100c91c501ae0a371199339bfd97b439a817bd649e8235f9db",
-                "xml_sha256": "370fce1d39c4c9d5a8e50d0f61a28f46a217ee876da82deacd98164115b3a826",
-                "classed_node_count": 1025,
+                "artifact_id": 17084495732,
+                "zip_sha256": "88fe8dab322ae43a0b3d5fb5907634939716eae1d75e280a8d1d3ce060a9361f",
+                "xml_sha256": "17f4e28c48a4cfbdf6c9331501d04cf19ed8c1183f49325c4d9d07b0bb72432b",
+                "classed_node_count": 1032,
                 "shard_pairs_sha256": (
-                    "705b15391e26f5ddfdab3439bdcc2fe01fa71e4478d57f4ae5c3a5621fb8f81d"
+                    "e8b8635e13612ad6d393f8a591d9895ab70655f5342e2f804fae3fe50335547f"
                 ),
             },
             "junit-shard-9": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49983233916,
                 "shard_index": 9,
-                "job_id": 154038060573,
+                "job_id": 154069260718,
                 "job_conclusion": "success",
-                "artifact_id": 17080300859,
-                "zip_sha256": "ff93831e75d6d52c1765ea300bcf1a7b8a37e20a704ee3765a5cce6e8bed4442",
-                "xml_sha256": "f6ef976953e4f55c1337ec83411b1a9f8c3332758b13d39a578bd8af87213128",
-                "classed_node_count": 1025,
+                "artifact_id": 17084705502,
+                "zip_sha256": "3f9a7eaa770b7af924cd39824499270d8dd61f34435a66c33331b9e1d4d858e0",
+                "xml_sha256": "8be4a5b9993a4ae2011722e14c2aee85e624d19bd4c61a6bade4a789776511e7",
+                "classed_node_count": 1033,
                 "shard_pairs_sha256": (
-                    "0cceb339cfe24abf4f7817066393ad5753adfa216a4480107c55753e21cc4ae0"
+                    "cea9741a1b04f89003e65afd90c1abae31fc32998ea3d04782e59884c696c669"
                 ),
             },
             "junit-shard-10": {
-                "source_run_id": 49973707261,
+                "source_run_id": 49983233916,
                 "shard_index": 10,
-                "job_id": 154038060396,
+                "job_id": 154069260812,
                 "job_conclusion": "success",
-                "artifact_id": 17079669574,
-                "zip_sha256": "688f04f5eef34b0392cd8df4eff147ca6748ccb5b441e2bb193e21f0569284ad",
-                "xml_sha256": "30d7e5bf5df06581cb6a0dc817995bbd3ef1aa960edb3ad9c90939eb8984a678",
-                "classed_node_count": 1025,
+                "artifact_id": 17084032170,
+                "zip_sha256": "960c93a6d4e723d8a8b3261edcb4e94969dde8ec779dd942477f2d427ebc64bc",
+                "xml_sha256": "541a621419d5e0bfdd47c8c34a73180c93e6bcd105226e72f6c34a43d0d22f29",
+                "classed_node_count": 1033,
                 "shard_pairs_sha256": (
-                    "6a0cc816dd0e00143c242f0fc261941e82526cb33ee84d519da8aa522599b80a"
+                    "650471d7d1044cb6738aeb274ad6bbc1ac3437c4634d374b7710ba0b2029e0da"
                 ),
             },
         },
-        "provenance_sha256": "88b4f52eb1e153a7c7aa5e97de8841a0c546b4598e4003b0fcadbb9125e4f762",
+        "provenance_sha256": "eb1c33e41af01f6b7231f120fbe482d26dc74686ce07a3ae883e90b5a74abf98",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T05:39:33Z",
-        "base_pair_count": 10292,
-        "base_pairs_sha256": "433d4805445fc6fb185ec11956a1a9e712c2a0452c73c2113e99ad809312c012",
-        "unchanged_pair_count": 10292,
+        "measured_at": "2026-12-17T05:52:21Z",
+        "base_pair_count": 10342,
+        "base_pairs_sha256": "c111ba2b599c57f2b3a6a090efdaa54ef10e181d50431a34b7eeed6000bdfb81",
+        "unchanged_pair_count": 10342,
         "added_node_ids": [
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[GEMINI-3.8-FLASH]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[claude-3-5-haiku-latest]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[claude-4-sonnet]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[claude-haiku-4-5-20251001]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[claude-haiku-4-5]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[claude-opus-4-6]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[claude-sonnet-4-5-20250929]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gemini-3-flash]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gemini-3-pro-preview]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gemini-3.5-flash-lite]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gpt-5-codex]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gpt-5-mini]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gpt-5.4]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gpt-5]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gpt-6.2-astra]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
-                "ected_including_bare_forms[gpt-6.2]"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_both_safety_manifests_requi"
-                "red_and_review_fence_checked"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_clean_repo_passes_zero_exit"
-                "_and_structured_json"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_cooldown_override_active_be"
-                "fore_expiry_and_expired_on_expiry_date"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_cooldown_override_midday_ti"
-                "mestamp_iso_duration_and_overflow"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_gate_zero_self_invention_st"
-                "dlib_pyyaml_only_zero_custom_parsers_and_zero_asserts"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_git_ls_files_respects_gitig"
-                "nore_and_ignores_untracked_local_files"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_live_worktree_safety_invari"
-                "ants_hermetic"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_p0_structured_configs_and_d"
-                "eclarative_ast_grep_never_downgraded"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_report_only_downgrades_p1_o"
-                "nly_cli_validation_and_minus_o_subprocess"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_secret_files_never_opened_a"
-                "nd_root_anchored_ignores"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_stale_otel_scope_version_vi"
-                "a_pyyaml_allowlist_and_anchors"
-            ),
-            (
-                "tests/test_sota_upstream_convergence_gate.py::test_target_claude_version_overr"
-                "ide_still_flags_corrupt_harness_manifest"
-            ),
             (
                 "tests/test_upstream_vs_custom_ab.py::test_ab_engine_uses_pinned_upstreams_zero"
                 "_handrolled_stats_and_zero_asserts"
@@ -5601,94 +5489,6 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "in_wired_framework_modules"
             ),
             (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_active_positions_track_cons"
-                "istency_and_fail_closed_missing_floors"
-            ),
-            (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_empty_missing_and_corrupt_m"
-                "anifests_fail_closed_gracefully"
-            ),
-            (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_full_cockpit_snapshot_track"
-                "s_safety_optuna_and_tv_blueprint"
-            ),
-            (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_promotion_gate_nyse_calenda"
-                "r_zero_preservation_and_fallbacks"
-            ),
-            (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_rule612_subpenny_and_penny_"
-                "delegation_plus_redaction_and_risk_tamper"
-            ),
-            (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_side_normalization_buy_sell"
-                "_short_stop_and_fail_closed_unknown"
-            ),
-            (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_tab5_midpoint_shadow_fail_c"
-                "losed_unavailable_and_w39e_scoreboard"
-            ),
-            (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_tab5_midpoint_shadow_json_d"
-                "uckdb_and_corrupt_fail_closed"
-            ),
-            (
-                "tests/test_wave36_post_alert_sota_cockpit.py::test_zero_asserts_ast_hygiene_an"
-                "d_marimo_notebook_contract"
-            ),
-            (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_frontier_promptfoo_"
-                "configs_are_zero_legacy_and_schema_valid"
-            ),
-            (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_legacy_model_regex_"
-                "catches_all_retired_families_and_allows_frontier"
-            ),
-            (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_promptfoo_decision_"
-                "and_api_bank_runbook_promote_frontier_models"
-            ),
-            (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_risk_kernel_sha256_"
-                "immutable"
-            ),
-            (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_sota_eval_builder_w"
-                "orkflow_security_and_contract"
-            ),
-            (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_zero_banned_wrapper"
-                "s_in_workflows_and_new_eval_surfaces"
-            ),
-            (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_zero_new_legacy_mod"
-                "el_ratchet_across_repo"
-            ),
-            (
-                "tests/test_wave37_unified_diff_eval_corpus.py::test_corpus_structure_syntax_va"
-                "lidity_and_zero_blinding_leaks"
-            ),
-            (
-                "tests/test_wave37_unified_diff_eval_corpus.py::test_mechanism_coupled_grader_r"
-                "ejects_decoy_and_accepts_genuine_catches"
-            ),
-            (
-                "tests/test_wave37_unified_diff_eval_corpus.py::test_meter_and_grade_contains_z"
-                "ero_assert_statements"
-            ),
-            (
-                "tests/test_wave37_unified_diff_eval_corpus.py::test_review_md_upgrade_patch_do"
-                "c_covers_all_three_target_contracts"
-            ),
-            (
-                "tests/test_wave37_unified_diff_eval_corpus.py::test_reviewer_model_policy_bloc"
-                "ks_legacy_fable_combo_low_hydrogen_and_short_output"
-            ),
-            (
-                "tests/test_wave37_unified_diff_eval_corpus.py::test_worst_case_decimal_budget_"
-                "guard_mathematically_prevents_overshoot"
-            ),
-            (
                 "tests/test_wave38_tv_ta14_and_layout_manifest.py::test_actual_admitted_vs_gate"
                 "d_target_admission_separation"
             ),
@@ -5716,21 +5516,17 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "removed_node_ids": [],
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
-            "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_sota_upstream_convergence_gate.py tests/test_upstream_vs_custom_ab.py "
+            "--junitxml=.github/test-durations-delta.xml tests/test_upstream_vs_custom_ab.py "
             "tests/test_w38_omniroute_13key_framework_wiring.py "
-            "tests/test_wave36_post_alert_sota_cockpit.py "
-            "tests/test_wave36_zero_legacy_and_eval_builder_ci.py "
-            "tests/test_wave37_unified_diff_eval_corpus.py "
             "tests/test_wave38_tv_ta14_and_layout_manifest.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "1c3d6429bf8951e0735878da4036ea44727b1775969b36432c4cd4b3e3922dc8",
-        "delta_pairs_sha256": "50b996a9a4307eee020cc96c317b2085dfa971c5fed65cebf9645f87478a2134",
+        "junit_xml_sha256": "84bf70b8375c8ce3e0beeb8d0261ae9958e224318a391af499b8d939db983042",
+        "delta_pairs_sha256": "e1297c92a19f67ba450479752a8a22f56fbecb6843a9cf57c795cce2ed9b08ba",
     },
     "pair_count": 10481,
-    "pairs_sha256": "b37270e1080e2d394ecadb85c01bd252192fe8c7ae1676df2a53860a87a420f5",
-    "provenance_sha256": "cab29c610dec5be0c42a685f7571a4bff26e0a7a6db3105cd64d3e8da71fe60c",
+    "pairs_sha256": "53baf6c2195d711b2eeadb1f6de79c40f9a3d240da96c4a7d3c44bcac94ec750",
+    "provenance_sha256": "3c6b9d296632bbb813237c3abd814a8c3b7f2414687ec118873be56cc18a4579",
 }
 
 
