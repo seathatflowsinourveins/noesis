@@ -23,11 +23,16 @@ import scripts.run_promptfoo_live as pf
 import yaml
 
 from tier0_sota.catalyst_research import (
+    CLAUDE_OPUS_55_MIN_OUTPUT_TOKENS,
     DEFAULT_CATALYST_RAG_INDEX,
     DEFAULT_OMNIROUTE_API_BASE,
     DEFAULT_OMNIROUTE_MODELS,
+    GEMINI4_CARBON_MIN_OUTPUT_TOKENS,
+    GEMINI4_NEON_MIN_OUTPUT_TOKENS,
+    GEMINI4_NEON_THINKING_BUDGET_TOKENS,
     OMNIROUTE_DEFAULT_MAX_TOKENS,
     OMNIROUTE_DIRECT_TRANSPORT_MODE,
+    OMNIROUTE_FRONTIER_PAID_KEY_MODELS,
     OMNIROUTE_MAX_OUTPUT_TOKENS,
     OMNIROUTE_MIN_OUTPUT_TOKENS,
     OMNIROUTE_PAID_KEY_MODELS,
@@ -40,6 +45,8 @@ from tier0_sota.catalyst_research import (
     omniroute_direct_dspy_model_id,
     resolve_omniroute_api_key,
     resolve_omniroute_direct_config,
+    resolve_omniroute_model_min_tokens,
+    resolve_omniroute_model_thinking_budget,
     run_catalyst_dspy_reflection,
     validate_omniroute_direct_model,
     validate_omniroute_loopback_api_base,
@@ -71,6 +78,8 @@ def _isolate_omniroute_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "OMNIROUTE_API_KEY",
         "OMNIROUTE_MASTER_API_KEY",
         "OMNIROUTE_USE_OAUTH",
+        "TIER0_OMNIROUTE_USE_OAUTH",
+        "OMNIROUTE_ENABLE_OAUTH",
         "OMNIROUTE_OAUTH_FALLBACK",
         "OMNIROUTE_AUTH_MODE",
         "OPENAI_API_KEY",
@@ -222,6 +231,99 @@ def test_three_family_paid_key_catalog_config_and_lm15_builders() -> None:
         )
         assert isinstance(gepa, dspy.GEPA)
 
+    # W50C: Canonical frontier expansion (Neon 5120/3072, Carbon >=8192, Opus >=4096) +
+    # canonical dspy_self_reflect / decimal_meter delegation + num_retries==0 + pool/TTL guards.
+    assert "gemini/gemini-4-neon" in OMNIROUTE_FRONTIER_PAID_KEY_MODELS
+    assert "gemini/gemini-4-carbon" in OMNIROUTE_FRONTIER_PAID_KEY_MODELS
+    assert "anthropic/claude-opus-5-5" in OMNIROUTE_FRONTIER_PAID_KEY_MODELS
+    assert (
+        resolve_omniroute_model_min_tokens("gemini/gemini-4-neon")
+        == GEMINI4_NEON_MIN_OUTPUT_TOKENS
+        == 5120
+    )
+    assert (
+        resolve_omniroute_model_thinking_budget("gemini/gemini-4-neon")
+        == GEMINI4_NEON_THINKING_BUDGET_TOKENS
+        == 3072
+    )
+    assert (
+        resolve_omniroute_model_min_tokens("gemini/gemini-4-carbon")
+        == GEMINI4_CARBON_MIN_OUTPUT_TOKENS
+        == 8192
+    )
+    assert (
+        resolve_omniroute_model_min_tokens("anthropic/claude-opus-5-5")
+        == CLAUDE_OPUS_55_MIN_OUTPUT_TOKENS
+        == 4096
+    )
+
+    neon_cfg = resolve_omniroute_direct_config(
+        model="gemini/gemini-4-neon", env=VALID_OMNIROUTE_ENV
+    )
+    assert neon_cfg.max_tokens == 5120
+    assert neon_cfg.thinking_budget == 3072
+    assert neon_cfg.canonical_delegated is True
+    neon_lm = build_omniroute_direct_dspy_lm(model="gemini/gemini-4-neon", env=VALID_OMNIROUTE_ENV)
+    assert neon_lm.model == "openai/gemini/gemini-4-neon"
+    assert neon_lm.kwargs["max_tokens"] == 5120
+    assert neon_lm.kwargs["thinking_budget"] == 3072
+    assert neon_lm.num_retries == 0
+    assert neon_lm._capability_engine == "lm15"
+
+    carbon_cfg = resolve_omniroute_direct_config(
+        model="gemini/gemini-4-carbon", env=VALID_OMNIROUTE_ENV
+    )
+    assert carbon_cfg.max_tokens == 8192
+    carbon_lm = build_omniroute_direct_dspy_lm(
+        model="gemini/gemini-4-carbon", env=VALID_OMNIROUTE_ENV
+    )
+    assert carbon_lm.model == "openai/gemini/gemini-4-carbon"
+    assert carbon_lm.kwargs["max_tokens"] == 8192
+    assert carbon_lm.num_retries == 0
+
+    opus_lm = build_omniroute_direct_dspy_lm(
+        model="anthropic/claude-opus-5-5", env=VALID_OMNIROUTE_ENV
+    )
+    assert opus_lm.model == "openai/anthropic/claude-opus-5-5"
+    assert opus_lm.kwargs["max_tokens"] == 4096
+    assert opus_lm.num_retries == 0
+
+    # Neon < 5120, Carbon < 8192, num_retries > 0, cache-TTL, and pool overrun fail closed.
+    with pytest.raises(OmniRouteDirectPolicyError, match="Output token floor"):
+        build_omniroute_direct_dspy_lm(
+            model="gemini/gemini-4-neon", max_tokens=4096, env=VALID_OMNIROUTE_ENV
+        )
+    with pytest.raises(OmniRouteDirectPolicyError, match="Output token floor"):
+        build_omniroute_direct_dspy_lm(
+            model="gemini/gemini-4-carbon", max_tokens=5120, env=VALID_OMNIROUTE_ENV
+        )
+    with pytest.raises(OmniRouteDirectPolicyError, match="num_retries must be 0"):
+        build_omniroute_direct_dspy_lm(
+            model="openai/gpt-6.3-astra", num_retries=1, env=VALID_OMNIROUTE_ENV
+        )
+    with pytest.raises(OmniRouteDirectPolicyError, match="cache_write_ttl"):
+        resolve_omniroute_direct_config(
+            model="anthropic/claude-opus-5-5",
+            cache_control={"type": "ephemeral", "ttl": "1h"},
+            cache_write_ttl="none",
+            env=VALID_OMNIROUTE_ENV,
+        )
+    with pytest.raises(OmniRouteDirectPolicyError, match="pool headroom"):
+        resolve_omniroute_direct_config(
+            model="openai/gpt-6.3-astra",
+            daily_budget_usd=Decimal("5.00"),
+            env={
+                **VALID_OMNIROUTE_ENV,
+                "TIER0_BANKED_API_POOL_REMAINING_ABOVE_FLOOR_USD": "2.00",
+            },
+        )
+    with pytest.raises(OmniRouteDirectPolicyError, match="enforce_pool_balance"):
+        resolve_omniroute_direct_config(
+            model="openai/gpt-6.3-astra",
+            enforce_pool_balance=True,
+            env=VALID_OMNIROUTE_ENV,
+        )
+
 
 def test_least_privilege_api_key_precedence_and_fail_closed_missing_key() -> None:
     """Enforce explicit -> OMNIROUTE_API_KEY -> OMNIROUTE_MASTER_API_KEY; never OPENAI_API_KEY."""
@@ -263,6 +365,11 @@ def test_least_privilege_api_key_precedence_and_fail_closed_missing_key() -> Non
         "bad\u200bkey",
         "bad\x85key",
         "bad\u2028key",
+        "omniroute",
+        "omniroute-local-no-key",
+        "placeholder",
+        "dummy",
+        "test",
     ):
         with pytest.raises(OmniRouteDirectPolicyError):
             resolve_omniroute_api_key(api_key=bad_explicit, env=VALID_OMNIROUTE_ENV)
@@ -383,7 +490,28 @@ def test_output_token_floor_4096_fails_closed(bad_max_tokens: Any) -> None:
 def test_combo_auto_legacy_and_unlisted_models_fail_closed(
     bad_model: str, expected_match: str
 ) -> None:
-    """Reject combo/*, auto/*, retired legacy models, and unlisted models on omniroute-direct."""
+    """Reject combo/*, auto/*, retired legacy, and unlisted models; enforce frontier floors."""
+    # W50C: opus-5-5 & gemini-4-neon are now admitted frontier models (preserving node IDs!),
+    # verified at canonical floors while rejecting below-floor tokens & unlisted models.
+    if bad_model == "anthropic/claude-opus-5-5":
+        assert validate_omniroute_direct_model(bad_model) == ("anthropic", bad_model)
+        with pytest.raises(OmniRouteDirectPolicyError, match="Output token floor"):
+            resolve_omniroute_direct_config(
+                model=bad_model, max_tokens=2048, env=VALID_OMNIROUTE_ENV
+            )
+        with pytest.raises(OmniRouteDirectPolicyError, match="allowlist"):
+            validate_omniroute_direct_model("anthropic/claude-unknown-9")
+        return
+    if bad_model == "gemini/gemini-4-neon":
+        assert validate_omniroute_direct_model(bad_model) == ("gemini", bad_model)
+        with pytest.raises(OmniRouteDirectPolicyError, match="Output token floor"):
+            resolve_omniroute_direct_config(
+                model=bad_model, max_tokens=4096, env=VALID_OMNIROUTE_ENV
+            )
+        with pytest.raises(OmniRouteDirectPolicyError, match="allowlist"):
+            validate_omniroute_direct_model("gemini/gemini-4-unknown")
+        return
+
     with pytest.raises(OmniRouteDirectPolicyError, match=expected_match):
         validate_omniroute_direct_model(bad_model)
 
@@ -482,11 +610,25 @@ def test_credits_only_emergency_fallback_oauth_and_injected_lm_guards() -> None:
 
     for oauth_var, bad_val in (
         ("OMNIROUTE_USE_OAUTH", "true"),
+        ("TIER0_OMNIROUTE_USE_OAUTH", "1"),
+        ("OMNIROUTE_ENABLE_OAUTH", "true"),
         ("OMNIROUTE_OAUTH_FALLBACK", "1"),
         ("OMNIROUTE_AUTH_MODE", "oauth"),
     ):
         with pytest.raises(OmniRouteDirectPolicyError, match="consumer OAuth"):
             resolve_omniroute_direct_config(env={**VALID_OMNIROUTE_ENV, oauth_var: bad_val})
+        with pytest.raises(OmniRouteDirectPolicyError, match="consumer OAuth"):
+            run_catalyst_dspy_reflection(
+                "Evaluate BIOT catalyst",
+                offline=True,
+                env={oauth_var: bad_val},
+            )
+    with pytest.raises(OmniRouteDirectPolicyError, match="OMNIROUTE_EMERGENCY_FALLBACK"):
+        run_catalyst_dspy_reflection(
+            "Evaluate BIOT catalyst",
+            offline=True,
+            env={"OMNIROUTE_EMERGENCY_FALLBACK": "true"},
+        )
 
     # Pre-built reflection_lm passed to GEPA under omniroute-direct cannot bypass policy.
     low_token_lm = dspy.LM(
@@ -566,7 +708,44 @@ def test_credits_only_emergency_fallback_oauth_and_injected_lm_guards() -> None:
             "max_tokens": 4096,
         },
     )
-    for bad_lm in (auto_engine_lm, bare_model_lm, responses_type_lm, extra_kwarg_lm, duck_lm):
+    # W50C: num_retries > 0, Neon < 5120, and Carbon < 8192 on injected reflection_lm fail closed!
+    retries_lm = dspy.LM(
+        model="openai/gemini/gemini-4-hydrogen",
+        model_type="chat",
+        engine="lm15",
+        api_base=DEFAULT_OMNIROUTE_API_BASE,
+        api_key="unit-test-scoped-token",
+        max_tokens=4096,
+        num_retries=2,
+    )
+    neon_low_lm = dspy.LM(
+        model="openai/gemini/gemini-4-neon",
+        model_type="chat",
+        engine="lm15",
+        api_base=DEFAULT_OMNIROUTE_API_BASE,
+        api_key="unit-test-scoped-token",
+        max_tokens=4096,
+        num_retries=0,
+    )
+    carbon_low_lm = dspy.LM(
+        model="openai/gemini/gemini-4-carbon",
+        model_type="chat",
+        engine="lm15",
+        api_base=DEFAULT_OMNIROUTE_API_BASE,
+        api_key="unit-test-scoped-token",
+        max_tokens=5120,
+        num_retries=0,
+    )
+    for bad_lm in (
+        auto_engine_lm,
+        bare_model_lm,
+        responses_type_lm,
+        extra_kwarg_lm,
+        duck_lm,
+        retries_lm,
+        neon_low_lm,
+        carbon_low_lm,
+    ):
         with pytest.raises(OmniRouteDirectPolicyError):
             build_catalyst_gepa_optimizer(
                 reflection_lm=bad_lm,
@@ -586,6 +765,58 @@ def test_credits_only_emergency_fallback_oauth_and_injected_lm_guards() -> None:
         ),
         dspy.GEPA,
     )
+    valid_neon_lm = build_omniroute_direct_dspy_lm(
+        model="gemini/gemini-4-neon", env=VALID_OMNIROUTE_ENV
+    )
+    assert isinstance(
+        build_catalyst_gepa_optimizer(
+            reflection_lm=valid_neon_lm,
+            transport_mode="omniroute-direct",
+            env=VALID_OMNIROUTE_ENV,
+        ),
+        dspy.GEPA,
+    )
+    # W51A (#513 P2): reject simultaneous reasoning_effort + thinking_budget on injected LMs.
+    neon_dual_conflict_lm = build_omniroute_direct_dspy_lm(
+        model="gemini/gemini-4-neon", env=VALID_OMNIROUTE_ENV
+    )
+    neon_dual_conflict_lm.kwargs["reasoning_effort"] = "high"
+    with pytest.raises(OmniRouteDirectPolicyError, match="simultaneous reasoning_effort"):
+        build_catalyst_gepa_optimizer(
+            reflection_lm=neon_dual_conflict_lm,
+            transport_mode="omniroute-direct",
+            env=VALID_OMNIROUTE_ENV,
+        )
+    neon_re_only_lm = build_omniroute_direct_dspy_lm(
+        model="gemini/gemini-4-neon", env=VALID_OMNIROUTE_ENV
+    )
+    neon_re_only_lm.kwargs.pop("thinking_budget", None)
+    neon_re_only_lm.kwargs["reasoning_effort"] = "high"
+    with pytest.raises(OmniRouteDirectPolicyError, match="simultaneous reasoning_effort"):
+        build_catalyst_gepa_optimizer(
+            reflection_lm=neon_re_only_lm,
+            transport_mode="omniroute-direct",
+            env=VALID_OMNIROUTE_ENV,
+        )
+    astra_valid_re_lm = build_omniroute_direct_dspy_lm(
+        model="openai/gpt-6.3-astra", env=VALID_OMNIROUTE_ENV
+    )
+    astra_valid_re_lm.kwargs["reasoning_effort"] = "high"
+    assert isinstance(
+        build_catalyst_gepa_optimizer(
+            reflection_lm=astra_valid_re_lm,
+            transport_mode="omniroute-direct",
+            env=VALID_OMNIROUTE_ENV,
+        ),
+        dspy.GEPA,
+    )
+    astra_valid_re_lm.kwargs["thinking_budget"] = 1024
+    with pytest.raises(OmniRouteDirectPolicyError, match="simultaneous reasoning_effort"):
+        build_catalyst_gepa_optimizer(
+            reflection_lm=astra_valid_re_lm,
+            transport_mode="omniroute-direct",
+            env=VALID_OMNIROUTE_ENV,
+        )
 
 
 def test_reflection_and_operator_three_family_omniroute_direct_mocked_live(
@@ -790,18 +1021,43 @@ def test_reflection_and_operator_three_family_omniroute_direct_mocked_live(
 
 
 def test_legacy_backwards_compatibility_preserves_api_base_and_iterable_models() -> None:
-    """Legacy mode preserves exact api_base string and accepts non-Sequence iterables."""
+    """W50C: unguarded legacy transport fails closed; canonical offline handles iterables."""
+    with pytest.raises(OmniRouteDirectPolicyError, match="legacy"):
+        run_catalyst_dspy_reflection(
+            "Legacy transport must fail closed",
+            offline=True,
+            models=("openai/gpt-6.3-astra",),
+            transport_mode="legacy",
+        )
+    with pytest.raises(OmniRouteDirectPolicyError, match="legacy"):
+        run_catalyst_dspy_reflection(
+            "Legacy env must fail closed",
+            offline=True,
+            models=("openai/gpt-6.3-astra",),
+            env={"BANKED_API_TRANSPORT": "legacy"},
+        )
+    # Live execution without OMNIROUTE_API_KEY never falls back to dummy "omniroute"/OPENAI_API_KEY.
+    with pytest.raises(OmniRouteDirectPolicyError):
+        run_catalyst_dspy_reflection(
+            "Live without paid key must fail closed",
+            offline=False,
+            models=("openai/gpt-6.3-astra",),
+            env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OPENAI_API_KEY": "sk-never-use"},
+        )
+
     gen_models = (m for m in ("openai/gpt-6.3-astra",))
     res = run_catalyst_dspy_reflection(
-        "Legacy compatibility check",
+        "Canonical offline iterable check",
         offline=True,
         models=gen_models,
         api_base="http://127.0.0.1:20128",
-        transport_mode="legacy",
     )
     assert res["status"] == "skipped_offline"
-    assert res["api_base"] == "http://127.0.0.1:20128"
+    assert res["transport_mode"] == "omniroute-direct"
+    assert res["api_base"] == "http://127.0.0.1:20128/v1"
     assert res["models_requested"] == ("openai/gpt-6.3-astra",)
+    assert res["api_key_source"] == "offline_skipped"
+    assert res["canonical_delegated"] is True
 
 
 def test_promptfoo_neon_config_5120_thinking_headroom_invariant() -> None:
