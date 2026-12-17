@@ -896,6 +896,16 @@ _REQUESTED_CACHE_TTL_RANK_MINUTES: Mapping[str, int] = MappingProxyType(
 )
 
 
+_CACHE_TTL_FIELD_NAMES: tuple[str, ...] = (
+    "retention",
+    "ttl",
+    "cache_ttl",
+    "prompt_cache_retention",
+)
+_CACHE_ACTIVE_MODES: frozenset[str] = frozenset({"auto", "on", "ephemeral", "enabled"})
+_CACHE_INACTIVE_MODES: frozenset[str] = frozenset({"", "off", "none", "disabled"})
+
+
 def _resolve_requested_cache_ttl_rank(raw_ttl: Any, *, context: str) -> int:
     """Resolve a requested cache TTL/retention token to minutes, failing closed on unknown."""
     if raw_ttl is None:
@@ -912,11 +922,29 @@ def _resolve_requested_cache_ttl_rank(raw_ttl: Any, *, context: str) -> int:
     return _REQUESTED_CACHE_TTL_RANK_MINUTES[norm]
 
 
+def _resolve_cache_mode_rank(raw_mode: Any, *, field_name: str, context: str) -> int:
+    if raw_mode is None:
+        return 0
+    if not isinstance(raw_mode, str):
+        raise PermissionError(
+            f"Unsupported non-string cache {field_name}={raw_mode!r} in {context} (fail-closed)"
+        )
+    norm = raw_mode.strip().lower()
+    if norm in _CACHE_INACTIVE_MODES:
+        return 0
+    if norm in _CACHE_ACTIVE_MODES:
+        return 5
+    raise PermissionError(
+        f"Unknown cache {field_name}={raw_mode!r} in {context} cannot be priced (fail-closed)"
+    )
+
+
 def _assert_dspy_cache_ttl_allowed(cache_obj: Any, *, receipt_ttl: str, context: str) -> None:
-    """Fail closed if any prompt_cache / CacheConfig / cache_control exceeds receipt TTL rank.
+    """Fail closed if ANY field in prompt_cache / CacheConfig / cache_control exceeds receipt TTL.
 
     Numeric rank lattice: `"none" -> 0`, `"5m" -> 5`, `"1h" -> 60`, `"24h"/"long" -> 1440`
-    (unknown non-empty values fail closed). Strictly rejects `"24h"`/`"long"` even on `"1h"`.
+    (unknown non-empty values fail closed). Evaluates EVERY present TTL/cache field across the
+    object/mapping (never short-circuits) and enforces `max(ranks) <= receipt_rank`.
     """
     if cache_obj is None:
         return
@@ -928,16 +956,33 @@ def _assert_dspy_cache_ttl_allowed(cache_obj: Any, *, receipt_ttl: str, context:
     if isinstance(cache_obj, Mapping):
         if not cache_obj:
             return
-        mode_raw = cache_obj.get("mode")
-        if isinstance(mode_raw, str) and mode_raw.strip().lower() == "off":
-            return
-        raw_ttl = cache_obj.get("retention", cache_obj.get("ttl"))
-        requested_rank = _resolve_requested_cache_ttl_rank(raw_ttl, context=context)
-        if requested_rank == 0 and raw_ttl is None:
-            requested_rank = 5
-        if requested_rank > receipt_rank:
+        ranks: list[int] = []
+        for sub_map in _collect_nested_mappings(cache_obj):
+            explicit_ttl_found = False
+            for field_name in _CACHE_TTL_FIELD_NAMES:
+                if field_name in sub_map and sub_map[field_name] is not None:
+                    explicit_ttl_found = True
+                    ranks.append(
+                        _resolve_requested_cache_ttl_rank(
+                            sub_map[field_name], context=f"{context}[{field_name!r}]"
+                        )
+                    )
+            for mode_key in ("mode", "type"):
+                if mode_key in sub_map and sub_map[mode_key] is not None:
+                    ranks.append(
+                        _resolve_cache_mode_rank(
+                            sub_map[mode_key],
+                            field_name=mode_key,
+                            context=f"{context}[{mode_key!r}]",
+                        )
+                    )
+            if not explicit_ttl_found and "mode" not in sub_map and "type" not in sub_map:
+                # Non-empty cache mapping with unrecognized keys -> require >= 5m receipt coverage.
+                ranks.append(5)
+        max_rank = max(ranks) if ranks else 0
+        if max_rank > receipt_rank:
             raise PermissionError(
-                f"{context}={cache_obj!r} (rank={requested_rank}m) exceeds receipt "
+                f"{context}={cache_obj!r} (max_rank={max_rank}m) exceeds receipt "
                 f"cache_write_ttl={receipt_ttl!r} (rank={receipt_rank}m) pricing coverage "
                 "(fail-closed)"
             )
@@ -958,14 +1003,25 @@ def _assert_dspy_cache_ttl_allowed(cache_obj: Any, *, receipt_ttl: str, context:
         raise PermissionError(
             f"Unsupported scalar cache option {context}={cache_obj!r} (fail-closed)"
         )
-    mode_val = getattr(cache_obj, "mode", None)
-    if isinstance(mode_val, str) and mode_val.strip().lower() == "off":
-        return
-    retention_val = getattr(cache_obj, "retention", getattr(cache_obj, "ttl", None))
-    requested_rank = _resolve_requested_cache_ttl_rank(retention_val, context=context)
-    if requested_rank > receipt_rank:
+    obj_ranks: list[int] = []
+    for field_name in _CACHE_TTL_FIELD_NAMES:
+        val = getattr(cache_obj, field_name, None)
+        if val is not None:
+            obj_ranks.append(
+                _resolve_requested_cache_ttl_rank(val, context=f"{context}.{field_name}")
+            )
+    for mode_key in ("mode", "type"):
+        mval = getattr(cache_obj, mode_key, None)
+        if mval is not None:
+            obj_ranks.append(
+                _resolve_cache_mode_rank(mval, field_name=mode_key, context=f"{context}.{mode_key}")
+            )
+    if not obj_ranks:
+        obj_ranks.append(5)
+    max_obj_rank = max(obj_ranks)
+    if max_obj_rank > receipt_rank:
         raise PermissionError(
-            f"{context}={cache_obj!r} (rank={requested_rank}m) exceeds receipt "
+            f"{context}={cache_obj!r} (max_rank={max_obj_rank}m) exceeds receipt "
             f"cache_write_ttl={receipt_ttl!r} (rank={receipt_rank}m) pricing coverage "
             "(fail-closed)"
         )

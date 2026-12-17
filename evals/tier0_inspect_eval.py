@@ -880,8 +880,14 @@ async def _resolve_and_pin_inspect_tools(tools: Any) -> tuple[list[Any], list[An
             # Fail closed: NEVER swallow exceptions from tool_defs resolution!
             tds = await tool_defs([item])
             for td in tds:
+                orig_tool = td.tool
+
+                async def _pinned_tool(*a: Any, _orig: Any = orig_tool, **kw: Any) -> Any:
+                    res = _orig(*a, **kw)
+                    return await res if _py_inspect.isawaitable(res) else res
+
                 frozen = ToolDef(
-                    tool=td.tool,
+                    tool=_pinned_tool,
                     name=td.name,
                     description=td.description,
                     parameters=td.parameters.model_copy(deep=True),
