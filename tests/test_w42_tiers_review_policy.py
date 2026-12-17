@@ -1,0 +1,1279 @@
+"""Wave 42 offline deterministic tests for Tier-S Opposite-Family Review Contract.
+
+Covers:
+1. Full 1-family and 2-family opposite-family routing matrices (AA Index 60-65) plus 3-family
+   fail-closed `NoDisjointReviewerFamilyError`.
+2. Consumer `<= 50%` Fable-only weekly quota cap with clean auto-spill to `claude-opus-5-5`
+   (strictly decoupled from Opus 5.5) and fail-closed unknown-usage spill.
+3. Default `allow_paid_api_fable=False` fail-closed (0% Fable) vs explicit opt-in
+   `allow_paid_api_fable=True` on loopback `omniroute-direct` with `credits_only_fail_closed=True`
+   and strict `Decimal` per-call + daily credit caps across Policy, DSPy 3.5.0 lm15, and Inspect AI.
+4. `gemini/gemini-4-carbon` `>= 8192` output token floor cleanly across `omniroute-direct`
+   alongside `gemini-4-neon` and `gemini-4-hydrogen`.
+5. Zero `litellm`, zero runtime `assert`, and full `python -O` subprocess parity.
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import subprocess
+import sys
+from decimal import Decimal, localcontext
+from pathlib import Path
+from typing import Any, cast
+
+import pytest
+from dspy.clients.engines.lm15_engine import LM15Engine
+from evals import dspy_self_reflect as dsr
+from evals import tier0_inspect_eval as inspect_eval
+from evals import tiers_review_policy as trp
+from evals.decimal_meter import DailyBudgetExceededError
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
+_OMNI_ENV: dict[str, str] = {
+    "BANKED_API_TRANSPORT": "omniroute-direct",
+    "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+    "OMNIROUTE_BASE_URL": "http://127.0.0.1:20128/v1",
+}
+
+
+# ---------------------------------------------------------------------------
+# 1. Catalog invariants, schema contract, zero-assert & zero-litellm AST checks
+# ---------------------------------------------------------------------------
+
+
+def test_tier_s_catalog_aa_scores_and_ast_hygiene() -> None:
+    assert trp.TIERS_REVIEW_POLICY_SCHEMA_VERSION == "tier0.tiers-review-policy.v1"
+    assert trp.TIER_S_AA_INDEX_MIN == 60
+    assert trp.TIER_S_AA_INDEX_MAX == 65
+
+    expected_aa = {
+        "claude-fable-5-2": 65,
+        "gpt-6.3-astra": 64,
+        "gemini-4-neon": 62,
+        "gemini-4-carbon": 60,
+    }
+    assert set(trp.TIER_S_REVIEWER_CATALOG.keys()) == set(expected_aa.keys())
+    for model_id, expected_score in expected_aa.items():
+        spec = trp.TIER_S_REVIEWER_CATALOG[model_id]
+        assert spec.aa_index == expected_score
+        assert trp.TIER_S_AA_INDEX_MIN <= spec.aa_index <= trp.TIER_S_AA_INDEX_MAX
+        assert spec.is_tier_s_primary is True
+    assert trp.TIER_S_CARBON_SPEC.min_output_tokens == 8192
+    assert trp.TIER_S_CARBON_SPEC.configured_output_tokens == 8192
+    assert trp.TIER_S_FABLE_SPEC.min_output_tokens == 8192
+    assert trp.TIER_S_FABLE_SPEC.configured_output_tokens == 8192
+    assert trp.PAID_API_FABLE_MIN_MAX_OUTPUT_TOKENS == 8192
+    assert trp.PAID_API_FABLE_HIGH_MIN_MAX_OUTPUT_TOKENS == 16_384
+    assert trp.ANTHROPIC_OPUS_SPILL_SPEC.aa_index is None
+    assert trp.ANTHROPIC_OPUS_SPILL_SPEC.is_tier_s_primary is False
+    assert trp.ANTHROPIC_OPUS_SPILL_SPEC.is_fable is False
+
+    # Zero runtime `assert` statements and zero `litellm` imports across all 3 modules.
+    for rel in (
+        "evals/tiers_review_policy.py",
+        "evals/dspy_self_reflect.py",
+        "evals/tier0_inspect_eval.py",
+    ):
+        tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"), filename=rel)
+        assert [n for n in ast.walk(tree) if isinstance(n, ast.Assert)] == [], (
+            f"Runtime assert found in {rel} (breaks python -O parity)"
+        )
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not alias.name.startswith("litellm")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert not node.module.startswith("litellm")
+
+
+# ---------------------------------------------------------------------------
+# 2. Opposite-family routing matrices (1-family, 2-family & 3-family fail-closed)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("author_input", "expected_family", "expected_primary_wire", "expected_secondary_wire"),
+    [
+        ("google", "google", "openai/gpt-6.3-astra", "anthropic/claude-fable-5-2"),
+        ("gemini", "google", "openai/gpt-6.3-astra", "anthropic/claude-fable-5-2"),
+        ("gemini/gemini-4-neon", "google", "openai/gpt-6.3-astra", "anthropic/claude-fable-5-2"),
+        ("gemini-4-carbon", "google", "openai/gpt-6.3-astra", "anthropic/claude-fable-5-2"),
+        (
+            "google/gemini-4-hydrogen",
+            "google",
+            "openai/gpt-6.3-astra",
+            "anthropic/claude-fable-5-2",
+        ),
+        ("openai", "openai", "anthropic/claude-fable-5-2", "gemini/gemini-4-neon"),
+        ("codex", "openai", "anthropic/claude-fable-5-2", "gemini/gemini-4-neon"),
+        ("openai/gpt-6.3-astra", "openai", "anthropic/claude-fable-5-2", "gemini/gemini-4-neon"),
+        ("anthropic", "anthropic", "openai/gpt-6.3-astra", "gemini/gemini-4-neon"),
+        ("claude", "anthropic", "openai/gpt-6.3-astra", "gemini/gemini-4-neon"),
+        ("anthropic/claude-opus-5-5", "anthropic", "openai/gpt-6.3-astra", "gemini/gemini-4-neon"),
+        ("claude-fable-5-2", "anthropic", "openai/gpt-6.3-astra", "gemini/gemini-4-neon"),
+        ("claude-sonnet-5-5", "anthropic", "openai/gpt-6.3-astra", "gemini/gemini-4-neon"),
+        ("claude-haiku-5-5", "anthropic", "openai/gpt-6.3-astra", "gemini/gemini-4-neon"),
+    ],
+)
+def test_one_family_author_tier_s_opposite_family_routing_matrix(
+    author_input: str,
+    expected_family: str,
+    expected_primary_wire: str,
+    expected_secondary_wire: str,
+) -> None:
+    plan = trp.resolve_tier_s_review_plan(
+        author_input,
+        channel="consumer_cli",
+        consumer_fable_weekly_usage_pct=Decimal("20"),
+    )
+    assert plan.schema_version == trp.TIERS_REVIEW_POLICY_SCHEMA_VERSION
+    assert plan.author_families == (expected_family,)
+    assert plan.primary.wire_model == expected_primary_wire
+    assert plan.secondary is not None
+    assert plan.secondary.wire_model == expected_secondary_wire
+    assert plan.primary.family not in plan.author_families
+    assert plan.secondary.family not in plan.author_families
+    assert plan.primary.family != plan.secondary.family
+    assert plan.opus_decoupled_from_fable_cap is True
+    assert plan.credits_only_fail_closed is True
+
+    # Verify canonical JSON serialization (allow_nan=False, sort_keys=True).
+    payload = plan.to_dict()
+    encoded = json.dumps(payload, sort_keys=True, allow_nan=False)
+    decoded = json.loads(encoded)
+    assert decoded["schema_version"] == trp.TIERS_REVIEW_POLICY_SCHEMA_VERSION
+    assert decoded["primary"]["wire_model"] == expected_primary_wire
+
+
+@pytest.mark.parametrize(
+    ("authors", "expected_authors", "expected_only_wire", "expected_only_family"),
+    [
+        (
+            ["gemini/gemini-4-neon", "anthropic/claude-opus-5-5"],
+            ("anthropic", "google"),
+            "openai/gpt-6.3-astra",
+            "openai",
+        ),
+        (
+            ("google", "claude-fable-5-2"),
+            ("anthropic", "google"),
+            "openai/gpt-6.3-astra",
+            "openai",
+        ),
+        (
+            ["google", "openai/gpt-6.3-astra"],
+            ("google", "openai"),
+            "anthropic/claude-fable-5-2",
+            "anthropic",
+        ),
+        (
+            ["codex", "anthropic/claude-sonnet-5-5"],
+            ("anthropic", "openai"),
+            "gemini/gemini-4-neon",
+            "google",
+        ),
+    ],
+)
+def test_two_family_author_selects_only_disjoint_third_family(
+    authors: list[str] | tuple[str, ...],
+    expected_authors: tuple[str, ...],
+    expected_only_wire: str,
+    expected_only_family: str,
+) -> None:
+    plan = trp.resolve_tier_s_review_plan(
+        authors,
+        channel="consumer_cli",
+        consumer_fable_weekly_usage_pct=Decimal("10"),
+    )
+    assert plan.author_families == expected_authors
+    assert plan.disjoint_families == (expected_only_family,)
+    assert plan.primary.wire_model == expected_only_wire
+    assert plan.primary.family == expected_only_family
+    assert plan.primary.family not in plan.author_families
+    assert plan.secondary is None
+
+
+def test_three_family_author_and_same_family_review_fail_closed() -> None:
+    with pytest.raises(trp.NoDisjointReviewerFamilyError) as exc_info:
+        trp.resolve_tier_s_review_plan(
+            ["gemini/gemini-4-neon", "openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"],
+            channel="consumer_cli",
+            consumer_fable_weekly_usage_pct=Decimal("10"),
+        )
+    assert isinstance(exc_info.value, PermissionError)
+
+    # Opposite-family assertion passes for disjoint pairs and fails closed on overlap.
+    auth_fams, rev_fam = trp.assert_opposite_family_reviewer(
+        author=["gemini/gemini-4-neon", "anthropic/claude-opus-5-5"],
+        reviewer="openai/gpt-6.3-astra",
+    )
+    assert auth_fams == frozenset({"google", "anthropic"})
+    assert rev_fam == "openai"
+
+    for bad_author, bad_reviewer in (
+        ("google", "gemini/gemini-4-carbon"),
+        ("openai", "openai/gpt-6.3-astra"),
+        ("anthropic", "anthropic/claude-fable-5-2"),
+        (["google", "anthropic"], "anthropic/claude-opus-5-5"),
+        (["google", "anthropic"], "gemini/gemini-4-neon"),
+    ):
+        with pytest.raises(PermissionError, match="Same-family review forbidden"):
+            trp.assert_opposite_family_reviewer(author=bad_author, reviewer=bad_reviewer)
+
+
+def test_invalid_authors_virtual_namespaces_legacy_and_secrets_fail_closed() -> None:
+    for bad_perm in ("combo/best", "openai/auto/best", "aihorde/model", "dva/free"):
+        with pytest.raises(PermissionError):
+            trp.resolve_tier_s_review_plan(bad_perm)
+
+    for bad_val in (
+        "",
+        "   ",
+        "gemini-3.5-flash-lite",
+        "gemini/gemini-3.8-flash",
+        "openai/gpt-6.2-sol",
+        "openai/gpt-5-mini",
+        "anthropic/claude-sonnet-4-6",
+        "anthropic/claude-3-5-haiku-latest",
+        "openai/gemini-4-neon",
+        "anthropic/gpt-6.3-astra",
+        "sk-secret-token-like",
+        "gemini/AIzaFakeSecretKey",
+        "unknown/model",
+        [],
+        {"google": True},
+        b"google",
+    ):
+        with pytest.raises(ValueError):
+            trp.resolve_tier_s_review_plan(cast(Any, bad_val))
+
+
+# ---------------------------------------------------------------------------
+# 3. Consumer <= 50% Fable-only cap -> clean auto-spill to Opus 5.5
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("usage_pct", "projected_pct", "expect_fable", "expect_reason"),
+    [
+        (Decimal("0"), Decimal("0"), True, "within_consumer_fable_50pct_cap"),
+        (Decimal("25.5"), Decimal("0"), True, "within_consumer_fable_50pct_cap"),
+        (Decimal("49.99"), Decimal("0"), True, "within_consumer_fable_50pct_cap"),
+        (Decimal("45"), Decimal("5"), True, "within_consumer_fable_50pct_cap"),
+        (Decimal("45"), Decimal("5.01"), False, "consumer_fable_projected_cap_exceeded"),
+        (Decimal("50"), Decimal("0"), False, "consumer_fable_cap_reached"),
+        (Decimal("50.01"), Decimal("0"), False, "consumer_fable_cap_reached"),
+        (Decimal("100"), Decimal("0"), False, "consumer_fable_cap_reached"),
+        (None, Decimal("0"), False, "consumer_fable_usage_unknown_fail_closed"),
+    ],
+)
+def test_consumer_fable_50pct_cap_auto_spills_to_opus_decoupled(
+    usage_pct: Decimal | None,
+    projected_pct: Decimal,
+    expect_fable: bool,
+    expect_reason: str,
+) -> None:
+    decision = trp.evaluate_consumer_fable_cap(
+        consumer_fable_weekly_usage_pct=usage_pct,
+        projected_fable_call_pct=projected_pct,
+    )
+    assert decision.fable_permitted is expect_fable
+    assert decision.spilled_to_opus is (not expect_fable)
+    assert decision.opus_decoupled_from_fable_cap is True
+    assert decision.cap_pct == Decimal("50")
+    assert decision.reason == expect_reason
+    assert decision.selected_model == (
+        "anthropic/claude-fable-5-2" if expect_fable else "anthropic/claude-opus-5-5"
+    )
+
+    # Verify integration across Google-authored (secondary), OpenAI-authored (primary),
+    # and 2-family Google+OpenAI-authored (sole disjoint 3rd family) plans.
+    for author, slot in (
+        ("google", "secondary"),
+        ("openai", "primary"),
+        (["google", "openai"], "primary"),
+    ):
+        plan = trp.resolve_tier_s_review_plan(
+            author,
+            channel="consumer_cli",
+            consumer_fable_weekly_usage_pct=usage_pct,
+            projected_fable_call_pct=projected_pct,
+        )
+        chosen = plan.primary if slot == "primary" else plan.secondary
+        assert chosen is not None
+        assert chosen.family == "anthropic"
+        assert chosen.wire_model == (
+            "anthropic/claude-fable-5-2" if expect_fable else "anthropic/claude-opus-5-5"
+        )
+        assert plan.fable_permitted is expect_fable
+        assert plan.fable_spilled_to_opus is (not expect_fable)
+        assert plan.fable_spill_reason == (None if expect_fable else expect_reason)
+        assert plan.opus_decoupled_from_fable_cap is True
+
+
+def test_consumer_cap_rejects_non_decimal_float_bool_out_of_range_and_channel_drift() -> None:
+    for bad_pct in (
+        25.0,
+        25,
+        True,
+        False,
+        "25",
+        Decimal("-0.01"),
+        Decimal("100.01"),
+        Decimal("NaN"),
+        Decimal("Infinity"),
+    ):
+        with pytest.raises(ValueError):
+            trp.evaluate_consumer_fable_cap(consumer_fable_weekly_usage_pct=cast(Any, bad_pct))
+        with pytest.raises(ValueError):
+            trp.evaluate_consumer_fable_cap(
+                consumer_fable_weekly_usage_pct=Decimal("10"),
+                projected_fable_call_pct=cast(Any, bad_pct),
+            )
+
+    # Cross-channel bypass attempts MUST fail closed.
+    with pytest.raises(ValueError, match="paid_api_omniroute"):
+        trp.resolve_tier_s_review_plan(
+            "google",
+            channel="consumer_cli",
+            allow_paid_api_fable=True,
+        )
+    with pytest.raises(ValueError, match="consumer_cli"):
+        trp.resolve_tier_s_review_plan(
+            "google",
+            channel="paid_api_omniroute",
+            consumer_fable_weekly_usage_pct=Decimal("10"),
+        )
+    with pytest.raises(ValueError, match="consumer_cli"):
+        trp.resolve_tier_s_review_plan(
+            "google",
+            channel="paid_api_omniroute",
+            projected_fable_call_pct=Decimal("5"),
+        )
+
+
+# ---------------------------------------------------------------------------
+# 4. Paid-API Fable opt-in (`allow_paid_api_fable=False` vs `True` credit-capped)
+# ---------------------------------------------------------------------------
+
+
+def test_paid_api_fable_default_fail_closed_vs_opt_in_credit_capped_policy() -> None:
+    # Default paid_api_omniroute keeps 0% Fable -> spills Anthropic slot to Opus 5.5.
+    default_plan = trp.resolve_tier_s_review_plan("openai", channel="paid_api_omniroute")
+    assert default_plan.primary.wire_model == "anthropic/claude-opus-5-5"
+    assert default_plan.fable_permitted is False
+    assert default_plan.fable_spilled_to_opus is True
+    assert default_plan.fable_spill_reason == "paid_api_fable_opt_in_required"
+    assert default_plan.paid_api_fable_receipt is None
+
+    # strict_paid_api_fable=True with allow_paid_api_fable=False raises PermissionError.
+    with pytest.raises(PermissionError, match="0% Fable"):
+        trp.resolve_tier_s_review_plan(
+            "openai",
+            channel="paid_api_omniroute",
+            allow_paid_api_fable=False,
+            strict_paid_api_fable=True,
+        )
+
+    # Exact Decimal projection (base Fable >= 8192 floor, #648/#649):
+    # 10_000 in * $8/1M + 8192 out * $40/1M = $0.08 + $0.32768 = $0.40768
+    proj = trp.project_fable_worst_case_call_usd(
+        estimated_input_tokens=10_000,
+        max_output_tokens=8192,
+    )
+    assert proj == Decimal("0.40768")
+    # Default max_output_tokens=None resolves to 8192 for base and 16384 for -high/-xhigh/-max.
+    assert trp.project_fable_worst_case_call_usd(estimated_input_tokens=0) == Decimal("0.32768")
+    assert trp.project_fable_worst_case_call_usd(
+        fable_model="anthropic/claude-fable-5-2-high", estimated_input_tokens=0
+    ) == Decimal("0.65536")
+    # 5m cache write (1.25x): 10_000 * 1.25 * $8/1M + $0.32768 = $0.10 + $0.32768 = $0.42768
+    assert trp.project_fable_worst_case_call_usd(
+        estimated_input_tokens=10_000, max_output_tokens=8192, cache_write_ttl="5m"
+    ) == Decimal("0.42768")
+    # 1h cache write (2.00x): 10_000 * 2.00 * $8/1M + $0.32768 = $0.16 + $0.32768 = $0.48768
+    assert trp.project_fable_worst_case_call_usd(
+        estimated_input_tokens=10_000, max_output_tokens=8192, cache_write_ttl="1h"
+    ) == Decimal("0.48768")
+
+    # Wave 42 (#648/#649): Base Fable MUST reject < 8192 (incl. 4096);
+    # -high/-xhigh/-max variants MUST reject < 16384 (incl. 4096 & 8192)!
+    for bad_base_out in (512, 4096, 8191, 65_537, True):
+        with pytest.raises(ValueError):
+            trp.validate_paid_api_fable_output_tokens(cast(Any, bad_base_out))
+    for high_variant in (
+        "anthropic/claude-fable-5-2-high",
+        "anthropic/claude-fable-5-2-xhigh",
+        "anthropic/claude-fable-5-2-max",
+    ):
+        assert trp.resolve_paid_api_fable_min_output_tokens(high_variant) == 16_384
+        for bad_high_out in (4096, 8192, 16_383):
+            with pytest.raises(ValueError, match="16384"):
+                trp.validate_paid_api_fable_output_tokens(bad_high_out, fable_model=high_variant)
+        with pytest.raises(ValueError, match="65536"):
+            trp.validate_paid_api_fable_output_tokens(65_537, fable_model=high_variant)
+
+    # Explicit opt-in on paid_api_omniroute with credits_only_fail_closed=True + Decimal caps.
+    opt_in_plan = trp.resolve_tier_s_review_plan(
+        "openai",
+        channel="paid_api_omniroute",
+        allow_paid_api_fable=True,
+        credits_only_fail_closed=True,
+        daily_budget_usd=Decimal("2.50"),
+        per_call_budget_usd=Decimal("0.50"),
+        prior_daily_spend_usd=Decimal("0.50"),
+        estimated_input_tokens=10_000,
+        fable_max_output_tokens=8192,
+    )
+    assert opt_in_plan.primary.wire_model == "anthropic/claude-fable-5-2"
+    assert opt_in_plan.primary.aa_index == 65
+    assert opt_in_plan.primary.min_output_tokens == 8192
+    assert opt_in_plan.primary.configured_output_tokens == 8192
+    assert opt_in_plan.fable_permitted is True
+    assert opt_in_plan.fable_spilled_to_opus is False
+    assert opt_in_plan.paid_api_fable_receipt is not None
+    assert opt_in_plan.paid_api_fable_receipt.min_output_tokens_floor == 8192
+    assert opt_in_plan.paid_api_fable_receipt.projected_call_usd == Decimal("0.40768")
+    assert opt_in_plan.paid_api_fable_receipt.per_call_budget_usd == Decimal("0.50")
+    assert opt_in_plan.paid_api_fable_receipt.daily_budget_usd == Decimal("2.50")
+
+    # High-effort paid-API Fable enforces >= 16384 AND explicit per-call budget >= $0.65536.
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        trp.resolve_tier_s_review_plan(
+            "openai",
+            channel="paid_api_omniroute",
+            allow_paid_api_fable=True,
+            fable_effort="high",
+            daily_budget_usd=Decimal("2.50"),
+            per_call_budget_usd=Decimal("0.50"),  # $0.65536 > $0.50
+        )
+    opt_in_high = trp.resolve_tier_s_review_plan(
+        "openai",
+        channel="paid_api_omniroute",
+        allow_paid_api_fable=True,
+        fable_effort="high",
+        daily_budget_usd=Decimal("2.50"),
+        per_call_budget_usd=Decimal("1.00"),
+    )
+    assert opt_in_high.primary.wire_model == "anthropic/claude-fable-5-2-high"
+    assert opt_in_high.primary.min_output_tokens == 16_384
+    assert opt_in_high.primary.configured_output_tokens == 16_384
+    assert opt_in_high.paid_api_fable_receipt is not None
+    assert opt_in_high.paid_api_fable_receipt.projected_call_usd == Decimal("0.65536")
+
+    # Fail-closed rejections on direct transport, card fallback, ceiling breaches, & bad types.
+    with pytest.raises(PermissionError, match="omniroute-direct"):
+        trp.validate_paid_api_fable_opt_in(
+            allow_paid_api_fable=True,
+            transport_mode="direct",
+            credits_only_fail_closed=True,
+            daily_budget_usd=Decimal("2.50"),
+        )
+    with pytest.raises(PermissionError, match="credits_only_fail_closed"):
+        trp.validate_paid_api_fable_opt_in(
+            allow_paid_api_fable=True,
+            transport_mode="omniroute-direct",
+            credits_only_fail_closed=False,
+            daily_budget_usd=Decimal("2.50"),
+        )
+    with pytest.raises(DailyBudgetExceededError):
+        trp.validate_paid_api_fable_opt_in(
+            allow_paid_api_fable=True,
+            transport_mode="omniroute-direct",
+            daily_budget_usd=None,
+        )
+    with pytest.raises(DailyBudgetExceededError, match="ceiling"):
+        trp.validate_paid_api_fable_opt_in(
+            allow_paid_api_fable=True,
+            transport_mode="omniroute-direct",
+            daily_budget_usd=Decimal("10.01"),
+        )
+    with pytest.raises(DailyBudgetExceededError, match="ceiling"):
+        trp.validate_paid_api_fable_opt_in(
+            allow_paid_api_fable=True,
+            transport_mode="omniroute-direct",
+            daily_budget_usd=Decimal("5.00"),
+            per_call_budget_usd=Decimal("2.01"),
+        )
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        trp.validate_paid_api_fable_opt_in(
+            allow_paid_api_fable=True,
+            transport_mode="omniroute-direct",
+            daily_budget_usd=Decimal("2.50"),
+            per_call_budget_usd=Decimal("0.50"),
+            max_output_tokens=16_384,  # 16384 * $40/1M = $0.65536 > $0.50
+        )
+    with pytest.raises(DailyBudgetExceededError, match="daily_budget_usd"):
+        trp.validate_paid_api_fable_opt_in(
+            allow_paid_api_fable=True,
+            transport_mode="omniroute-direct",
+            daily_budget_usd=Decimal("1.00"),
+            per_call_budget_usd=Decimal("0.50"),
+            prior_daily_spend_usd=Decimal("0.80"),
+            max_output_tokens=8192,  # 0.80 + 0.32768 = 1.12768 > 1.00
+        )
+    with pytest.raises(ValueError, match="strict bool"):
+        trp.validate_paid_api_fable_opt_in(
+            allow_paid_api_fable=cast(Any, 1),
+            transport_mode="omniroute-direct",
+            daily_budget_usd=Decimal("2.50"),
+        )
+    for bad_dec in (0.5, 1, True, "0.50", Decimal("NaN"), Decimal("Infinity")):
+        with pytest.raises(ValueError):
+            trp.validate_paid_api_fable_opt_in(
+                allow_paid_api_fable=True,
+                transport_mode="omniroute-direct",
+                daily_budget_usd=Decimal("2.50"),
+                per_call_budget_usd=cast(Any, bad_dec),
+            )
+
+
+def test_dspy_and_inspect_paid_api_fable_opt_in_and_runtime_per_call_metering() -> None:
+    # Default allow_paid_api_fable=False stays 0% Fable fail-closed in BOTH DSPy and Inspect AI.
+    with pytest.raises(PermissionError, match="0% Fable"):
+        dsr.build_omniroute_dspy_lm(model="anthropic/claude-fable-5-2", env=_OMNI_ENV)
+    with pytest.raises(PermissionError, match="0% Fable"):
+        inspect_eval.build_omniroute_live_api_solver(
+            provider="anthropic",
+            model="anthropic/claude-fable-5-2",
+            env=_OMNI_ENV,
+        )
+
+    # Explicit opt-in on omniroute-direct enforces >= 8192 for base Fable and >= 16384 for -high.
+    with pytest.raises(ValueError, match="8192"):
+        dsr.resolve_dspy_transport_plan(
+            model="anthropic/claude-fable-5-2",
+            transport="omniroute-direct",
+            allow_paid_api_fable=True,
+            daily_budget_usd=Decimal("2.00"),
+            per_call_budget_usd=Decimal("0.50"),
+            max_tokens=4096,
+            env=_OMNI_ENV,
+        )
+    with pytest.raises(ValueError, match="16384"):
+        dsr.build_omniroute_dspy_lm(
+            model="anthropic/claude-fable-5-2-high",
+            allow_paid_api_fable=True,
+            daily_budget_usd=Decimal("2.00"),
+            per_call_budget_usd=Decimal("1.00"),
+            max_tokens=8192,
+            env=_OMNI_ENV,
+        )
+
+    dspy_plan = dsr.resolve_dspy_transport_plan(
+        model="anthropic/claude-fable-5-2",
+        transport="omniroute-direct",
+        allow_paid_api_fable=True,
+        credits_only_fail_closed=True,
+        daily_budget_usd=Decimal("2.00"),
+        per_call_budget_usd=Decimal("0.50"),
+        max_tokens=8192,
+        env=_OMNI_ENV,
+    )
+    assert dspy_plan["transport_mode"] == "omniroute-direct"
+    assert dspy_plan["provider"] == "anthropic"
+    assert dspy_plan["wire_model"] == "anthropic/claude-fable-5-2"
+    assert dspy_plan["dspy_model"] == "openai/anthropic/claude-fable-5-2"
+    assert dspy_plan["fable_permitted"] is True
+    assert dspy_plan["credits_only_fail_closed"] is True
+    assert dspy_plan["max_tokens"] == 8192
+    assert dspy_plan["daily_budget_usd"] == "2.00"
+    assert dspy_plan["per_call_budget_usd"] == "0.50"
+    assert dspy_plan["projected_fable_call_usd"] == "0.32768"
+
+    dspy_lm = dsr.build_omniroute_dspy_lm(
+        model="anthropic/claude-fable-5-2",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("2.00"),
+        per_call_budget_usd=Decimal("0.50"),
+        env=_OMNI_ENV,
+    )
+    assert dspy_lm.model == "openai/anthropic/claude-fable-5-2"
+    assert dspy_lm.kwargs["max_tokens"] == 8192
+    assert "litellm" not in sys.modules
+    resolved_engine = str(LM15Engine(model_type="chat").resolve(dspy_lm.model))
+    assert "wire model 'anthropic/claude-fable-5-2'" in resolved_engine
+
+    dspy_lm_high = dsr.build_omniroute_dspy_lm(
+        model="anthropic/claude-fable-5-2-high",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("2.00"),
+        per_call_budget_usd=Decimal("1.00"),
+        env=_OMNI_ENV,
+    )
+    assert dspy_lm_high.model == "openai/anthropic/claude-fable-5-2-high"
+    assert dspy_lm_high.kwargs["max_tokens"] == 16_384
+
+    # Offline DSPy reflection and GEPA preflight also support opt-in Fable with credit caps.
+    refl = dsr.run_live_dspy_reflection(
+        {"optuna": {}},
+        model="anthropic/claude-fable-5-2",
+        transport="omniroute-direct",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("2.00"),
+        per_call_budget_usd=Decimal("0.50"),
+        offline=True,
+        env=_OMNI_ENV,
+    )
+    assert refl["status"] == "skipped_offline"
+    assert refl["fable_permitted"] is True
+    assert refl["max_tokens"] == 8192
+    assert refl["per_call_budget_usd"] == "0.50"
+
+    gepa = dsr.compile_gepa_reflection_program(
+        model="anthropic/claude-fable-5-2",
+        transport="omniroute-direct",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("2.00"),
+        per_call_budget_usd=Decimal("0.50"),
+        offline=True,
+        env=_OMNI_ENV,
+    )
+    assert gepa["status"] == "skipped_offline"
+    assert gepa["fable_permitted"] is True
+    assert gepa["max_tokens"] == 8192
+    assert gepa["per_call_budget_usd"] == "0.50"
+
+    # Runtime DailyBudgetSpendCapCallback enforces exact Decimal Fable pricing ($8/$40 per 1M)
+    # on BOTH base `claude-fable-5-2` AND `-high`/`-xhigh`/`-max` variants + per_call_budget_usd.
+    for fable_slug in ("anthropic/claude-fable-5-2", "anthropic/claude-fable-5-2-high"):
+        cb = dsr.DailyBudgetSpendCapCallback(
+            provider="anthropic",
+            model=fable_slug,
+            daily_budget_usd=Decimal("2.00"),
+            per_call_budget_usd=Decimal("0.05"),
+        )
+        # 1000 in ($0.008) + 500 out ($0.020) = $0.028 <= $0.05 per-call cap
+        cost_ok = cb.meter_entry(
+            {"uuid": f"{fable_slug}-1", "usage": {"prompt_tokens": 1000, "completion_tokens": 500}}
+        )
+        assert cost_ok == Decimal("0.028")
+        # 1000 in ($0.008) + 2000 out ($0.080) = $0.088 > $0.05 per-call cap (< $2.00 daily)
+        with pytest.raises(DailyBudgetExceededError, match="per-call spend cap"):
+            cb.meter_entry(
+                {
+                    "uuid": f"{fable_slug}-2",
+                    "usage": {"prompt_tokens": 1000, "completion_tokens": 2000},
+                }
+            )
+
+    # Inspect AI opt-in Fable requires explicit daily_budget_usd & >=8192 / >=16384 floors.
+    with pytest.raises(DailyBudgetExceededError):
+        inspect_eval.build_omniroute_live_api_solver(
+            provider="anthropic",
+            model="anthropic/claude-fable-5-2",
+            allow_paid_api_fable=True,
+            env=_OMNI_ENV,
+        )
+    with pytest.raises(ValueError, match="8192"):
+        inspect_eval.build_omniroute_live_api_solver(
+            provider="anthropic",
+            model="anthropic/claude-fable-5-2",
+            allow_paid_api_fable=True,
+            daily_budget_usd=Decimal("2.00"),
+            max_tokens=4096,
+            env=_OMNI_ENV,
+        )
+    with pytest.raises(ValueError, match="16384"):
+        inspect_eval.build_omniroute_live_api_solver(
+            provider="anthropic",
+            model="anthropic/claude-fable-5-2-high",
+            allow_paid_api_fable=True,
+            daily_budget_usd=Decimal("2.00"),
+            per_call_budget_usd=Decimal("1.00"),
+            max_tokens=8192,
+            env=_OMNI_ENV,
+        )
+    inspect_cfg = inspect_eval.build_omniroute_live_api_solver(
+        provider="anthropic",
+        model="anthropic/claude-fable-5-2",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("2.00"),
+        per_call_budget_usd=Decimal("0.50"),
+        env=_OMNI_ENV,
+    )
+    assert inspect_cfg["model"] == "openai-api/omniroute/anthropic/claude-fable-5-2"
+    assert inspect_cfg["fable_permitted"] is True
+    assert inspect_cfg["max_tokens"] == 8192
+    assert inspect_cfg["daily_budget_usd"] == "2.00"
+    assert inspect_cfg["per_call_budget_usd"] == "0.50"
+    assert inspect_cfg["projected_fable_call_usd"] == "0.32768"
+
+    inspect_cfg_high = inspect_eval.build_omniroute_live_api_solver(
+        provider="anthropic",
+        model="anthropic/claude-fable-5-2-high",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("2.00"),
+        per_call_budget_usd=Decimal("1.00"),
+        env=_OMNI_ENV,
+    )
+    assert inspect_cfg_high["model"] == "openai-api/omniroute/anthropic/claude-fable-5-2-high"
+    assert inspect_cfg_high["max_tokens"] == 16_384
+    assert inspect_cfg_high["projected_fable_call_usd"] == "0.65536"
+
+    # Opt-in Fable MUST fail closed on direct transport, card fallback, and non-canonical slugs.
+    with pytest.raises(PermissionError, match="omniroute-direct"):
+        dsr.build_direct_dspy_lm(
+            model="anthropic/claude-fable-5-2",
+            allow_paid_api_fable=True,
+            daily_budget_usd=Decimal("2.00"),
+            env={},
+        )
+    with pytest.raises(PermissionError, match="omniroute-direct"):
+        inspect_eval.build_optional_live_api_solver(
+            allow_live_api=True,
+            provider="anthropic",
+            model="anthropic/claude-fable-5-2",
+            transport="direct",
+            allow_paid_api_fable=True,
+            daily_budget_usd=Decimal("2.00"),
+            env={},
+        )
+    for bad_fable_variant in (
+        "anthropic/claude-fable-5-2-ultra",
+        "claude-fable5-2",
+        "anthropic/claude-fable_5_2",
+        "openai/claude-fable-5-2",
+    ):
+        with pytest.raises((PermissionError, ValueError)):
+            dsr.build_omniroute_dspy_lm(
+                model=bad_fable_variant,
+                allow_paid_api_fable=True,
+                daily_budget_usd=Decimal("2.00"),
+                env=_OMNI_ENV,
+            )
+
+
+# ---------------------------------------------------------------------------
+# 5. `gemini/gemini-4-carbon` >= 8192 output floor across omniroute-direct
+# ---------------------------------------------------------------------------
+
+
+def test_gemini_4_carbon_8192_output_floor_across_policy_dspy_and_inspect() -> None:
+    # Default max_tokens=None on gemini-4-carbon resolves to 8192 in DSPy AND Inspect AI,
+    # while neon and hydrogen stay at 4096.
+    lm_carbon = dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-carbon", env=_OMNI_ENV)
+    assert lm_carbon.model == "openai/gemini/gemini-4-carbon"
+    assert lm_carbon.kwargs["max_tokens"] == 8192
+
+    lm_neon = dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-neon", env=_OMNI_ENV)
+    assert lm_neon.kwargs["max_tokens"] == 4096
+
+    lm_hydrogen = dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-hydrogen", env=_OMNI_ENV)
+    assert lm_hydrogen.kwargs["max_tokens"] == 4096
+
+    cfg_carbon = inspect_eval.build_omniroute_live_api_solver(
+        provider="google", model="gemini/gemini-4-carbon", env=_OMNI_ENV
+    )
+    assert cfg_carbon["model"] == "openai-api/omniroute/gemini/gemini-4-carbon"
+    assert cfg_carbon["max_tokens"] == 8192
+
+    cfg_carbon_16k = inspect_eval.build_omniroute_live_api_solver(
+        provider="google",
+        model="gemini/gemini-4-carbon",
+        max_tokens=16_384,
+        tier_s_review=True,
+        env=_OMNI_ENV,
+    )
+    assert cfg_carbon_16k["max_tokens"] == 16_384
+
+    # All Tier-S review paths strictly enforce >= 8192 (and <= 65536) for gemini-4-carbon.
+    for bad_carbon_tokens in (0, -1, 512, 4096, 8191, 65_537, True):
+        with pytest.raises(ValueError):
+            trp.validate_gemini_carbon_output_tokens(cast(Any, bad_carbon_tokens))
+        with pytest.raises(ValueError):
+            trp.resolve_tier_s_review_plan(
+                "anthropic",
+                channel="consumer_cli",
+                google_preference="gemini-4-carbon",
+                carbon_max_output_tokens=cast(Any, bad_carbon_tokens),
+            )
+        with pytest.raises(ValueError):
+            dsr.build_omniroute_dspy_lm(
+                model="gemini/gemini-4-carbon",
+                max_tokens=cast(Any, bad_carbon_tokens),
+                tier_s_review=True,
+                env=_OMNI_ENV,
+            )
+        with pytest.raises(ValueError):
+            inspect_eval.build_omniroute_live_api_solver(
+                provider="google",
+                model="gemini/gemini-4-carbon",
+                max_tokens=cast(Any, bad_carbon_tokens),
+                tier_s_review=True,
+                env=_OMNI_ENV,
+            )
+
+    # Google preference selects Carbon (AA 60, >= 8192) cleanly alongside Neon (AA 62, >= 4096).
+    carbon_plan = trp.resolve_tier_s_review_plan(
+        "anthropic",
+        channel="consumer_cli",
+        google_preference="gemini-4-carbon",
+        carbon_max_output_tokens=12_288,
+    )
+    assert carbon_plan.secondary is not None
+    assert carbon_plan.secondary.wire_model == "gemini/gemini-4-carbon"
+    assert carbon_plan.secondary.aa_index == 60
+    assert carbon_plan.secondary.min_output_tokens == 8192
+    assert carbon_plan.secondary.configured_output_tokens == 12_288
+    assert [alt.canonical_model for alt in carbon_plan.google_tier_s_alternatives] == [
+        "gemini-4-carbon",
+        "gemini-4-neon",
+    ]
+
+
+# ---------------------------------------------------------------------------
+# 6. End-to-end Tier-S DSPy & Inspect AI opposite-family builders
+# ---------------------------------------------------------------------------
+
+
+def test_tier_s_dspy_and_inspect_opposite_family_builders() -> None:
+    # 1. Google author -> primary is openai/gpt-6.3-astra; secondary spills to Opus by default,
+    # or routes to Fable when allow_paid_api_fable=True with strict Decimal caps.
+    lm_primary = dsr.build_tier_s_review_dspy_lm("google", env=_OMNI_ENV)
+    assert lm_primary.model == "openai/openai/gpt-6.3-astra"
+    assert lm_primary.kwargs["max_tokens"] == 4096
+
+    lm_secondary_default = dsr.build_tier_s_review_dspy_lm(
+        "google", reviewer_slot="secondary", env=_OMNI_ENV
+    )
+    assert lm_secondary_default.model == "openai/anthropic/claude-opus-5-5"
+
+    lm_secondary_fable = dsr.build_tier_s_review_dspy_lm(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("2.00"),
+        per_call_budget_usd=Decimal("0.50"),
+        env=_OMNI_ENV,
+    )
+    assert lm_secondary_fable.model == "openai/anthropic/claude-fable-5-2"
+
+    # 2. OpenAI author with google_preference="gemini-4-carbon":
+    # primary (claude-opus-5-5) accepts 4096 while secondary (carbon) enforces >= 8192.
+    lm_oai_primary = dsr.build_tier_s_review_dspy_lm(
+        "openai",
+        reviewer_slot="primary",
+        google_preference="gemini-4-carbon",
+        max_tokens=4096,
+        env=_OMNI_ENV,
+    )
+    assert lm_oai_primary.model == "openai/anthropic/claude-opus-5-5"
+    assert lm_oai_primary.kwargs["max_tokens"] == 4096
+
+    lm_oai_carbon = dsr.build_tier_s_review_dspy_lm(
+        "openai",
+        reviewer_slot="secondary",
+        google_preference="gemini-4-carbon",
+        env=_OMNI_ENV,
+    )
+    assert lm_oai_carbon.model == "openai/gemini/gemini-4-carbon"
+    assert lm_oai_carbon.kwargs["max_tokens"] == 8192
+
+    with pytest.raises(ValueError, match="8192"):
+        dsr.build_tier_s_review_dspy_lm(
+            "openai",
+            reviewer_slot="secondary",
+            google_preference="gemini-4-carbon",
+            max_tokens=4096,
+            env=_OMNI_ENV,
+        )
+
+    # 3. 2-family author (Gemini + Claude) -> primary is ONLY disjoint Astra; secondary fails.
+    inspect_3rd = inspect_eval.build_tier_s_review_inspect_solver(
+        ["gemini/gemini-4-neon", "anthropic/claude-opus-5-5"],
+        env=_OMNI_ENV,
+    )
+    assert inspect_3rd["model"] == "openai-api/omniroute/openai/gpt-6.3-astra"
+    assert inspect_3rd["review_policy"]["secondary"] is None
+    assert inspect_eval.resolve_inspect_eval_kwargs(inspect_3rd)["model_base_url"] == (
+        "http://127.0.0.1:20128/v1"
+    )
+
+    with pytest.raises(trp.NoDisjointReviewerFamilyError):
+        dsr.build_tier_s_review_dspy_lm(
+            ["gemini/gemini-4-neon", "anthropic/claude-opus-5-5"],
+            reviewer_slot="secondary",
+            env=_OMNI_ENV,
+        )
+    with pytest.raises(trp.NoDisjointReviewerFamilyError):
+        inspect_eval.build_tier_s_review_inspect_solver(
+            ["gemini/gemini-4-neon", "anthropic/claude-opus-5-5"],
+            reviewer_slot="secondary",
+            env=_OMNI_ENV,
+        )
+
+    # 4. Inspect AI builder with Carbon and explicit paid-API Fable opt-in.
+    inspect_carbon = inspect_eval.build_tier_s_review_inspect_solver(
+        ["openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"],
+        google_preference="gemini-4-carbon",
+        env=_OMNI_ENV,
+    )
+    assert inspect_carbon["model"] == "openai-api/omniroute/gemini/gemini-4-carbon"
+    assert inspect_carbon["max_tokens"] == 8192
+    with pytest.raises(ValueError, match="8192"):
+        inspect_eval.build_tier_s_review_inspect_solver(
+            ["openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"],
+            google_preference="gemini-4-carbon",
+            max_tokens=4096,
+            env=_OMNI_ENV,
+        )
+
+    inspect_fable = inspect_eval.build_tier_s_review_inspect_solver(
+        ["google", "openai"],
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("2.00"),
+        per_call_budget_usd=Decimal("0.50"),
+        env=_OMNI_ENV,
+    )
+    assert inspect_fable["model"] == "openai-api/omniroute/anthropic/claude-fable-5-2"
+    assert inspect_fable["fable_permitted"] is True
+    assert inspect_fable["daily_budget_usd"] == "2.00"
+    assert inspect_fable["per_call_budget_usd"] == "0.50"
+
+
+# ---------------------------------------------------------------------------
+# 7. Regression tests for GPT-6.3-Astra opposite-family P1 review findings
+# ---------------------------------------------------------------------------
+
+
+def test_astra_p1_1_low_precision_decimal_context_cannot_bypass_caps() -> None:
+    """Astra P1-1: ambient localcontext().prec=2 must never round away cap breaches."""
+    with localcontext() as ctx:
+        ctx.prec = 2
+        # 49 + 1.4 = 50.4 > 50 -> MUST spill to Opus 5.5, never round to 50.
+        dec = trp.evaluate_consumer_fable_cap(
+            consumer_fable_weekly_usage_pct=Decimal("49"),
+            projected_fable_call_pct=Decimal("1.4"),
+        )
+        assert dec.fable_permitted is False
+        assert dec.spilled_to_opus is True
+        assert dec.selected_model == "anthropic/claude-opus-5-5"
+        assert dec.reason == "consumer_fable_projected_cap_exceeded"
+
+        # 12_600 out * $40/1M = $0.504 > $0.50 per-call cap -> MUST raise, never round to $0.50.
+        proj = trp.project_fable_worst_case_call_usd(
+            estimated_input_tokens=0,
+            max_output_tokens=12_600,
+        )
+        assert proj == Decimal("0.504")
+        with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+            trp.validate_paid_api_fable_opt_in(
+                allow_paid_api_fable=True,
+                transport_mode="omniroute-direct",
+                daily_budget_usd=Decimal("2.50"),
+                per_call_budget_usd=Decimal("0.50"),
+                max_output_tokens=12_600,
+            )
+
+        # Daily spend addition 0.67 + 0.334 = 1.004 > 1.00 -> MUST raise, never round to 1.0.
+        with pytest.raises(DailyBudgetExceededError, match="daily_budget_usd"):
+            trp.validate_paid_api_fable_opt_in(
+                allow_paid_api_fable=True,
+                transport_mode="omniroute-direct",
+                daily_budget_usd=Decimal("1.00"),
+                per_call_budget_usd=Decimal("0.50"),
+                prior_daily_spend_usd=Decimal("0.68"),
+                max_output_tokens=8192,  # 0.68 + 0.32768 = 1.00768 > 1.00
+            )
+
+
+def test_astra_p1_2_single_pass_author_snapshot_for_generators_and_stateful_iterables() -> None:
+    """Astra P1-2: builders snapshot author families once (safe on generators & stateful objs)."""
+
+    class _MutatingAuthors:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def __iter__(self) -> Any:
+            self.calls += 1
+            return iter(("openai", "google") if self.calls == 1 else ("anthropic", "google"))
+
+    # Stateful iterable MUST be consumed strictly once and NEVER select an original author family.
+    dspy_authors = _MutatingAuthors()
+    dspy_resolved = dsr.resolve_tier_s_dspy_review_plan(
+        dspy_authors,
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("10.00"),
+        max_tokens=8192,
+        env=_OMNI_ENV,
+    )
+    assert dspy_authors.calls == 1
+    assert dspy_resolved["selected_reviewer"]["family"] == "anthropic"
+    assert dspy_resolved["selected_reviewer"]["wire_model"] == "anthropic/claude-fable-5-2"
+
+    inspect_authors = _MutatingAuthors()
+    inspect_cfg = inspect_eval.build_tier_s_review_inspect_solver(
+        inspect_authors,
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("10.00"),
+        max_tokens=8192,
+        env=_OMNI_ENV,
+    )
+    assert inspect_authors.calls == 1
+    assert inspect_cfg["selected_reviewer"]["family"] == "anthropic"
+    assert inspect_cfg["model"] == "openai-api/omniroute/anthropic/claude-fable-5-2"
+
+    # Single-use generators MUST succeed cleanly on explicit Fable/Carbon max_tokens paths too.
+    gen_dspy = (m for m in ("openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"))
+    lm_gen = dsr.build_tier_s_review_dspy_lm(
+        gen_dspy,
+        google_preference="gemini-4-carbon",
+        max_tokens=12_288,
+        env=_OMNI_ENV,
+    )
+    assert lm_gen.model == "openai/gemini/gemini-4-carbon"
+    assert lm_gen.kwargs["max_tokens"] == 12_288
+
+    gen_inspect = (m for m in ("openai/gpt-6.3-astra", "anthropic/claude-opus-5-5"))
+    cfg_gen = inspect_eval.build_tier_s_review_inspect_solver(
+        gen_inspect,
+        google_preference="gemini-4-carbon",
+        max_tokens=12_288,
+        env=_OMNI_ENV,
+    )
+    assert cfg_gen["model"] == "openai-api/omniroute/gemini/gemini-4-carbon"
+    assert cfg_gen["max_tokens"] == 12_288
+
+
+def test_astra_p1_3_meter_entry_does_not_suppress_key_after_compute_exception(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Astra P1-3: a failed cost computation must NOT mark call_key as already metered."""
+    cb = dsr.DailyBudgetSpendCapCallback(
+        provider="anthropic",
+        model="anthropic/claude-fable-5-2",
+        daily_budget_usd=Decimal("2.00"),
+        per_call_budget_usd=Decimal("0.50"),
+    )
+    attempts = {"n": 0}
+
+    def _flaky_cost(**_kwargs: Any) -> Decimal:
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise ValueError("transient usage parse failure")
+        return Decimal("1.00")
+
+    monkeypatch.setattr(cb, "_compute_call_cost_usd", _flaky_cost)
+
+    with pytest.raises(ValueError, match="transient usage parse failure"):
+        cb.meter_entry({"usage": {}}, call_key="retry-key-x")
+    assert cb.lm_calls == 0
+    assert cb.cumulative_spend_usd == Decimal("0")
+
+    # Retry with the same call_key MUST meter the $1.00 cost and enforce the $0.50 per-call cap.
+    with pytest.raises(DailyBudgetExceededError, match="per-call spend cap"):
+        cb.meter_entry({"usage": {}}, call_key="retry-key-x")
+    assert cb.lm_calls == 1
+    assert cb.cumulative_spend_usd == Decimal("1.00")
+
+
+# ---------------------------------------------------------------------------
+# 8. Genuine `python -O` subprocess parity proof
+# ---------------------------------------------------------------------------
+
+
+def test_w42_tiers_review_policy_all_guards_hold_under_python_dash_o() -> None:
+    probe_code = """
+from decimal import Decimal, localcontext
+if __debug__:
+    raise SystemExit("Expected python -O (__debug__ must be False)")
+
+from evals import dspy_self_reflect as dsr
+from evals import tier0_inspect_eval as inspect_eval
+from evals import tiers_review_policy as trp
+from evals.decimal_meter import DailyBudgetExceededError
+
+omni_env = {
+    "BANKED_API_TRANSPORT": "omniroute-direct",
+    "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+    "OMNIROUTE_BASE_URL": "http://127.0.0.1:20128/v1",
+}
+
+def must_raise(exc_type, fn):
+    try:
+        fn()
+    except exc_type:
+        return
+    raise SystemExit(f"Guard failed to raise {exc_type.__name__} under python -O")
+
+# Positive admissions
+plan_g = trp.resolve_tier_s_review_plan(
+    "google", channel="consumer_cli", consumer_fable_weekly_usage_pct=Decimal("20")
+)
+if (
+    plan_g.primary.wire_model != "openai/gpt-6.3-astra"
+    or plan_g.secondary.wire_model != "anthropic/claude-fable-5-2"
+):
+    raise SystemExit("Unexpected google plan")
+
+plan_spill = trp.resolve_tier_s_review_plan(
+    "google", channel="consumer_cli", consumer_fable_weekly_usage_pct=Decimal("50")
+)
+if (
+    plan_spill.secondary.wire_model != "anthropic/claude-opus-5-5"
+    or not plan_spill.fable_spilled_to_opus
+):
+    raise SystemExit("Consumer 50% Fable spill failed under python -O")
+
+plan_2fam = trp.resolve_tier_s_review_plan(
+    ["gemini/gemini-4-neon", "anthropic/claude-opus-5-5"],
+    channel="consumer_cli",
+    consumer_fable_weekly_usage_pct=Decimal("10"),
+)
+if plan_2fam.primary.wire_model != "openai/gpt-6.3-astra" or plan_2fam.secondary is not None:
+    raise SystemExit("2-family disjoint selection failed under python -O")
+
+lm_c = dsr.build_omniroute_dspy_lm(model="gemini/gemini-4-carbon", env=omni_env)
+if lm_c.kwargs["max_tokens"] != 8192:
+    raise SystemExit("Carbon default 8192 failed under python -O")
+
+cfg_f = inspect_eval.build_omniroute_live_api_solver(
+    provider="anthropic",
+    model="anthropic/claude-fable-5-2",
+    allow_paid_api_fable=True,
+    daily_budget_usd=Decimal("2.00"),
+    per_call_budget_usd=Decimal("0.50"),
+    env=omni_env,
+)
+if cfg_f["fable_permitted"] is not True or cfg_f["max_tokens"] != 8192:
+    raise SystemExit("Inspect paid-API Fable opt-in failed under python -O")
+
+cfg_fh = inspect_eval.build_omniroute_live_api_solver(
+    provider="anthropic",
+    model="anthropic/claude-fable-5-2-high",
+    allow_paid_api_fable=True,
+    daily_budget_usd=Decimal("2.00"),
+    per_call_budget_usd=Decimal("1.00"),
+    env=omni_env,
+)
+if cfg_fh["fable_permitted"] is not True or cfg_fh["max_tokens"] != 16384:
+    raise SystemExit("Inspect paid-API Fable-high opt-in failed under python -O")
+
+# Negative fail-closed guards under python -O
+must_raise(
+    ValueError,
+    lambda: dsr.build_omniroute_dspy_lm(
+        model="anthropic/claude-fable-5-2",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("2.00"),
+        max_tokens=4096,
+        env=omni_env,
+    ),
+)
+must_raise(
+    ValueError,
+    lambda: inspect_eval.build_omniroute_live_api_solver(
+        provider="anthropic",
+        model="anthropic/claude-fable-5-2-high",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("2.00"),
+        per_call_budget_usd=Decimal("1.00"),
+        max_tokens=8192,
+        env=omni_env,
+    ),
+)
+must_raise(
+    trp.NoDisjointReviewerFamilyError,
+    lambda: trp.resolve_tier_s_review_plan(["google", "openai", "anthropic"]),
+)
+must_raise(
+    PermissionError,
+    lambda: trp.assert_opposite_family_reviewer(author="google", reviewer="gemini/gemini-4-carbon"),
+)
+must_raise(
+    PermissionError,
+    lambda: dsr.build_omniroute_dspy_lm(model="anthropic/claude-fable-5-2", env=omni_env),
+)
+must_raise(
+    PermissionError,
+    lambda: dsr.build_direct_dspy_lm(
+        model="anthropic/claude-fable-5-2",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("2.00"),
+        env={},
+    ),
+)
+must_raise(
+    PermissionError,
+    lambda: dsr.build_omniroute_dspy_lm(
+        model="anthropic/claude-fable-5-2",
+        allow_paid_api_fable=True,
+        credits_only_fail_closed=False,
+        daily_budget_usd=Decimal("2.00"),
+        env=omni_env,
+    ),
+)
+must_raise(
+    DailyBudgetExceededError,
+    lambda: inspect_eval.build_omniroute_live_api_solver(
+        provider="anthropic",
+        model="anthropic/claude-fable-5-2",
+        allow_paid_api_fable=True,
+        env=omni_env,
+    ),
+)
+must_raise(
+    DailyBudgetExceededError,
+    lambda: trp.validate_paid_api_fable_opt_in(
+        allow_paid_api_fable=True,
+        transport_mode="omniroute-direct",
+        daily_budget_usd=Decimal("2.00"),
+        per_call_budget_usd=Decimal("0.50"),
+        max_output_tokens=16384,
+    ),
+)
+must_raise(
+    ValueError,
+    lambda: dsr.build_omniroute_dspy_lm(
+        model="gemini/gemini-4-carbon", max_tokens=4096, tier_s_review=True, env=omni_env
+    ),
+)
+must_raise(
+    ValueError,
+    lambda: inspect_eval.build_omniroute_live_api_solver(
+        provider="google",
+        model="gemini/gemini-4-carbon",
+        max_tokens=8191,
+        tier_s_review=True,
+        env=omni_env,
+    ),
+)
+
+# Verify Astra P1-1 low-precision Decimal context immunity under python -O
+from decimal import localcontext
+with localcontext() as ctx:
+    ctx.prec = 2
+    dec_p1 = trp.evaluate_consumer_fable_cap(
+        consumer_fable_weekly_usage_pct=Decimal("49"),
+        projected_fable_call_pct=Decimal("1.4"),
+    )
+    if dec_p1.fable_permitted or not dec_p1.spilled_to_opus:
+        raise SystemExit("P1-1 Decimal precision bypass reproduced under python -O")
+    must_raise(
+        DailyBudgetExceededError,
+        lambda: trp.validate_paid_api_fable_opt_in(
+            allow_paid_api_fable=True,
+            transport_mode="omniroute-direct",
+            daily_budget_usd=Decimal("2.50"),
+            per_call_budget_usd=Decimal("0.50"),
+            max_output_tokens=12600,
+        ),
+    )
+
+print("W42_PYTHON_DASH_O_OK")
+"""
+    clean_env = {"PATH": "", "PYTHONPATH": str(REPO_ROOT / "src") + ":" + str(REPO_ROOT)}
+    proc = subprocess.run(
+        [sys.executable, "-O", "-c", probe_code],
+        cwd=REPO_ROOT,
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    assert "W42_PYTHON_DASH_O_OK" in proc.stdout

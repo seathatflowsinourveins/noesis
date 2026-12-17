@@ -8,9 +8,9 @@ import json
 import os
 import re
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_CEILING, Decimal, InvalidOperation, localcontext
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as pkg_version
 from pathlib import Path
@@ -43,6 +43,33 @@ from evals.prompt_cache_bank import (
     FORBIDDEN_LIVE_PORTS,
     EndpointAllowlistError,
     validate_provider_endpoint_url,
+)
+from evals.tiers_review_policy import (
+    CANONICAL_ASTRA_MODEL,
+    CANONICAL_CARBON_MODEL,
+    CANONICAL_FABLE_MODEL,
+    OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT,
+    OPENAI_ASTRA_MIN_MAX_OUTPUT_TOKENS,
+    PAID_API_FABLE_MIN_MAX_OUTPUT_TOKENS,
+    PAID_API_OPT_IN_FABLE_MODELS,
+    AstraReviewEffort,
+    FableEffortTier,
+    GoogleTierSPreference,
+    NoDisjointReviewerFamilyError,
+    PaidApiFableGuardReceipt,
+    normalize_paid_api_fable_model,
+    resolve_author_families,
+    resolve_tier_s_review_plan,
+    validate_gemini_carbon_output_tokens,
+    validate_paid_api_fable_opt_in,
+    validate_paid_api_fable_output_tokens,
+    validate_strict_bool,
+)
+from evals.tiers_review_policy import (
+    GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS as GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS,
+)
+from evals.tiers_review_policy import (
+    PAID_API_FABLE_HIGH_MIN_MAX_OUTPUT_TOKENS as PAID_API_FABLE_HIGH_MIN_MAX_OUTPUT_TOKENS,
 )
 
 DEFAULT_DIRECT_MODEL = "anthropic/claude-opus-5-5"
@@ -401,8 +428,13 @@ def _assert_not_forbidden_broker_port(url: str) -> None:
         )
 
 
-def _resolve_direct_provider(model: str) -> GenAiProvider:
+def _resolve_direct_provider(
+    model: str,
+    *,
+    allow_paid_api_fable: bool = False,
+) -> GenAiProvider:
     """Resolve canonical provider (`anthropic`, `google`, or `openai`); fail closed on invalid."""
+    opt_in_fable = validate_strict_bool(allow_paid_api_fable, name="allow_paid_api_fable")
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model must be a non-empty string")
     norm = model.strip().lower()
@@ -420,9 +452,12 @@ def _resolve_direct_provider(model: str) -> GenAiProvider:
                 "(fail-closed; explicit paid frontier provider/model required)"
             )
     if _FABLE_MODEL_RE.search(norm):
-        raise PermissionError(
-            f"Model {model!r} is forbidden on banked-API / OmniRoute routes (0% Fable policy)"
-        )
+        if not opt_in_fable:
+            raise PermissionError(
+                f"Model {model!r} is forbidden on banked-API / OmniRoute routes (0% Fable policy)"
+            )
+        normalize_paid_api_fable_model(norm)
+        return "anthropic"
     if "/" in norm:
         parts = norm.split("/")
         if len(parts) != 2 or not parts[0] or not parts[1]:
@@ -455,20 +490,58 @@ def _resolve_direct_provider(model: str) -> GenAiProvider:
     raise ValueError(f"Cannot resolve canonical GenAI provider for model {model!r}")
 
 
-def validate_frontier_model_and_tokens(
+def _validate_frontier_model_and_tokens_with_receipt(
     model: str,
     *,
     transport_mode: str,
     max_tokens: int | None = None,
-) -> tuple[GenAiProvider, str, str, int | None]:
-    """Validate provider/model, 0% Fable, zero combo/auto/legacy, and >=4096 output floors."""
-    provider = _resolve_direct_provider(model)
+    allow_paid_api_fable: bool = False,
+    credits_only_fail_closed: bool = True,
+    daily_budget_usd: Decimal | None = None,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    tier_s_review: bool = False,
+) -> tuple[GenAiProvider, str, str, int | None, PaidApiFableGuardReceipt | None]:
+    """Validate provider/model, 0% Fable (or guarded paid opt-in), zero legacy, and floors."""
+    opt_in_fable = validate_strict_bool(allow_paid_api_fable, name="allow_paid_api_fable")
+    strict_review = validate_strict_bool(tier_s_review, name="tier_s_review")
+    provider = _resolve_direct_provider(model, allow_paid_api_fable=opt_in_fable)
     norm = model.strip().lower()
     canonical_model = norm.split("/", 1)[1] if "/" in norm else norm
+    is_fable_model = canonical_model in PAID_API_OPT_IN_FABLE_MODELS
+
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0
+    ):
+        raise ValueError(f"max_tokens must be a positive int, got {max_tokens!r}")
+
+    fable_receipt: PaidApiFableGuardReceipt | None = None
+    if opt_in_fable:
+        fable_target_model = canonical_model if is_fable_model else CANONICAL_FABLE_MODEL
+        fable_out_tokens = (
+            validate_paid_api_fable_output_tokens(max_tokens, fable_model=fable_target_model)
+            if is_fable_model
+            else PAID_API_FABLE_MIN_MAX_OUTPUT_TOKENS
+        )
+        fable_receipt = validate_paid_api_fable_opt_in(
+            allow_paid_api_fable=True,
+            fable_model=fable_target_model,
+            transport_mode=transport_mode,
+            credits_only_fail_closed=credits_only_fail_closed,
+            daily_budget_usd=daily_budget_usd,
+            per_call_budget_usd=per_call_budget_usd,
+            prior_daily_spend_usd=prior_daily_spend_usd,
+            max_output_tokens=fable_out_tokens,
+            estimated_input_tokens=estimated_input_tokens if is_fable_model else 0,
+        )
+
     enforce_frontier = (
-        transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT or provider == "google"
+        transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
+        or provider == "google"
+        or strict_review
     )
-    if enforce_frontier:
+    if enforce_frontier and not is_fable_model:
         if _LEGACY_MODEL_RE.match(canonical_model):
             raise ValueError(
                 f"Legacy model {model!r} is forbidden on Wave 38 frontier routes "
@@ -480,13 +553,17 @@ def validate_frontier_model_and_tokens(
                 f"Model {model!r} is not in the Dec-2026 paid frontier allowlist for "
                 f"provider={provider!r}: {sorted(allowed)}"
             )
-    if max_tokens is not None and (
-        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0
-    ):
-        raise ValueError(f"max_tokens must be a positive int, got {max_tokens!r}")
 
     resolved_max_tokens = max_tokens
-    if canonical_model.startswith("gemini-4-"):
+    if is_fable_model:
+        resolved_max_tokens = validate_paid_api_fable_output_tokens(
+            resolved_max_tokens, fable_model=canonical_model
+        )
+    elif canonical_model == CANONICAL_CARBON_MODEL:
+        resolved_max_tokens = validate_gemini_carbon_output_tokens(
+            resolved_max_tokens, enforce_8192_floor=strict_review
+        )
+    elif canonical_model.startswith("gemini-4-"):
         if resolved_max_tokens is None:
             resolved_max_tokens = GEMINI4_MIN_MAX_OUTPUT_TOKENS
         elif resolved_max_tokens < GEMINI4_MIN_MAX_OUTPUT_TOKENS:
@@ -500,7 +577,7 @@ def validate_frontier_model_and_tokens(
                 f"Gemini-4 generative call {model!r} max_output_tokens={resolved_max_tokens} "
                 f"exceeds model limit ({GEMINI4_MAX_OUTPUT_TOKENS_LIMIT})"
             )
-    elif transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
+    elif transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT or strict_review:
         if provider == "anthropic":
             if resolved_max_tokens is None:
                 resolved_max_tokens = ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS
@@ -510,11 +587,61 @@ def validate_frontier_model_and_tokens(
                     f"{ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS} (got {resolved_max_tokens}; "
                     "prevents adaptive-thinking truncation)"
                 )
+        elif canonical_model == CANONICAL_ASTRA_MODEL and strict_review:
+            if resolved_max_tokens is None:
+                resolved_max_tokens = OPENAI_ASTRA_MIN_MAX_OUTPUT_TOKENS
+            elif resolved_max_tokens < OPENAI_ASTRA_MIN_MAX_OUTPUT_TOKENS:
+                raise ValueError(
+                    f"OpenAI Tier-S review call {model!r} requires max_output_tokens >= "
+                    f"{OPENAI_ASTRA_MIN_MAX_OUTPUT_TOKENS} (got {resolved_max_tokens})"
+                )
+            elif resolved_max_tokens > OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT:
+                raise ValueError(
+                    f"OpenAI Tier-S review call {model!r} max_output_tokens={resolved_max_tokens} "
+                    f"exceeds model limit ({OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT})"
+                )
         elif resolved_max_tokens is None:
             resolved_max_tokens = OPENAI_OMNIROUTE_DEFAULT_MAX_OUTPUT_TOKENS
 
     wire_prefix = _OMNIROUTE_WIRE_PREFIX_BY_PROVIDER[provider]
-    return provider, canonical_model, f"{wire_prefix}/{canonical_model}", resolved_max_tokens
+    return (
+        provider,
+        canonical_model,
+        f"{wire_prefix}/{canonical_model}",
+        resolved_max_tokens,
+        fable_receipt if is_fable_model else None,
+    )
+
+
+def validate_frontier_model_and_tokens(
+    model: str,
+    *,
+    transport_mode: str,
+    max_tokens: int | None = None,
+    allow_paid_api_fable: bool = False,
+    credits_only_fail_closed: bool = True,
+    daily_budget_usd: Decimal | None = None,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    tier_s_review: bool = False,
+) -> tuple[GenAiProvider, str, str, int | None]:
+    """Validate provider/model, 0% Fable (or explicit guarded paid opt-in), zero legacy & floors."""
+    provider, canonical_model, wire_model, resolved_max_tokens, _ = (
+        _validate_frontier_model_and_tokens_with_receipt(
+            model,
+            transport_mode=transport_mode,
+            max_tokens=max_tokens,
+            allow_paid_api_fable=allow_paid_api_fable,
+            credits_only_fail_closed=credits_only_fail_closed,
+            daily_budget_usd=daily_budget_usd,
+            per_call_budget_usd=per_call_budget_usd,
+            prior_daily_spend_usd=prior_daily_spend_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            tier_s_review=tier_s_review,
+        )
+    )
+    return provider, canonical_model, wire_model, resolved_max_tokens
 
 
 def _resolve_omniroute_client_key(
@@ -553,14 +680,33 @@ def resolve_dspy_transport_plan(
     api_base: str | None = None,
     api_key: str | None = None,
     daily_budget_usd: Decimal | None = DEFAULT_DAILY_BUDGET_USD,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
     transport: str | None = None,
     max_tokens: int | None = None,
     credits_only_fail_closed: bool = True,
+    allow_paid_api_fable: bool = False,
+    tier_s_review: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Validate and resolve a zero-litellm DSPy 3.5.0 transport plan."""
     _assert_credits_only_fail_closed(credits_only_fail_closed)
-    _validate_required_daily_budget_usd(daily_budget_usd)
+    validated_daily_budget = _validate_required_daily_budget_usd(daily_budget_usd)
+    if per_call_budget_usd is not None:
+        if isinstance(per_call_budget_usd, bool) or not isinstance(per_call_budget_usd, Decimal):
+            raise ValueError(
+                f"per_call_budget_usd must be a finite Decimal, got {per_call_budget_usd!r}"
+            )
+        if not per_call_budget_usd.is_finite():
+            raise ValueError(
+                f"per_call_budget_usd must be a finite Decimal, got {per_call_budget_usd!r}"
+            )
+        if per_call_budget_usd <= Decimal("0") or per_call_budget_usd > validated_daily_budget:
+            raise DailyBudgetExceededError(
+                f"per_call_budget_usd={per_call_budget_usd} must be in "
+                f"(0, {validated_daily_budget}]"
+            )
 
     source = os.environ if env is None else env
     raw_mode = (
@@ -574,18 +720,28 @@ def resolve_dspy_transport_plan(
         base_url=api_base if is_omniroute else None,
         env=source,
     )
-    provider, canonical_model, wire_model, resolved_max_tokens = validate_frontier_model_and_tokens(
-        model,
-        transport_mode=transport_info.mode,
-        max_tokens=max_tokens,
+    provider, canonical_model, wire_model, resolved_max_tokens, fable_receipt = (
+        _validate_frontier_model_and_tokens_with_receipt(
+            model,
+            transport_mode=transport_info.mode,
+            max_tokens=max_tokens,
+            allow_paid_api_fable=allow_paid_api_fable,
+            credits_only_fail_closed=credits_only_fail_closed,
+            daily_budget_usd=validated_daily_budget,
+            per_call_budget_usd=per_call_budget_usd,
+            prior_daily_spend_usd=prior_daily_spend_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            tier_s_review=tier_s_review,
+        )
     )
+    fable_permitted = fable_receipt is not None
 
     if transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
         if transport_info.base_url is None:
             raise ValueError("OmniRoute transport resolved without a loopback base_url")
         v1_base_url = _normalize_omniroute_v1_base_url(transport_info.base_url)
         _, key_source = _resolve_omniroute_client_key(api_key=api_key, env=source)
-        return {
+        plan: dict[str, Any] = {
             "transport_mode": BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
             "provider": provider,
             "canonical_model": canonical_model,
@@ -601,8 +757,16 @@ def resolve_dspy_transport_plan(
             "api_key_only": transport_info.api_key_only,
             "combo_routing_permitted": transport_info.combo_routing_permitted,
             "interactive_oauth_admitted": transport_info.interactive_oauth_admitted,
-            "fable_permitted": False,
+            "fable_permitted": fable_permitted,
         }
+        if fable_receipt is not None:
+            plan["daily_budget_usd"] = str(fable_receipt.daily_budget_usd)
+            plan["per_call_budget_usd"] = str(fable_receipt.per_call_budget_usd)
+            plan["projected_fable_call_usd"] = str(fable_receipt.projected_call_usd)
+        elif per_call_budget_usd is not None:
+            plan["daily_budget_usd"] = str(validated_daily_budget)
+            plan["per_call_budget_usd"] = str(per_call_budget_usd)
+        return plan
 
     if provider == "google":
         present = [name for name in FORBIDDEN_GOOGLE_KEY_ENV_VARS if name in source]
@@ -668,9 +832,14 @@ def build_direct_dspy_lm(
     api_key: str | None = None,
     *,
     daily_budget_usd: Decimal | None = DEFAULT_DAILY_BUDGET_USD,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
     transport: str | None = BANKED_API_TRANSPORT_DIRECT,
     max_tokens: int | None = None,
     credits_only_fail_closed: bool = True,
+    allow_paid_api_fable: bool = False,
+    tier_s_review: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dspy.LM:
     """Construct a native lm15 (zero-litellm) DSPy LM for direct or loopback omniroute-direct."""
@@ -681,9 +850,14 @@ def build_direct_dspy_lm(
         api_base=api_base,
         api_key=api_key,
         daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=per_call_budget_usd,
+        prior_daily_spend_usd=prior_daily_spend_usd,
+        estimated_input_tokens=estimated_input_tokens,
         transport=transport,
         max_tokens=max_tokens,
         credits_only_fail_closed=credits_only_fail_closed,
+        allow_paid_api_fable=allow_paid_api_fable,
+        tier_s_review=tier_s_review,
         env=env,
     )
     configure_safe_dspy_cache()
@@ -722,19 +896,186 @@ def build_omniroute_dspy_lm(
     api_key: str | None = None,
     *,
     daily_budget_usd: Decimal | None = DEFAULT_DAILY_BUDGET_USD,
-    max_tokens: int | None = GEMINI4_MIN_MAX_OUTPUT_TOKENS,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    max_tokens: int | None = None,
     credits_only_fail_closed: bool = True,
+    allow_paid_api_fable: bool = False,
+    tier_s_review: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dspy.LM:
-    """Construct a fail-closed loopback `omniroute-direct` DSPy 3.5.0 lm15 LM (0% Fable, >=4096)."""
+    """Construct a fail-closed loopback `omniroute-direct` DSPy 3.5.0 lm15 LM.
+
+    Defaults `max_tokens=None` to per-model safe floors (`4096` for Hydrogen/Neon/Astra/Claude,
+    `8192` for `gemini-4-carbon`) and keeps `allow_paid_api_fable=False` (0% Fable) fail-closed
+    unless explicitly opted in with strict Decimal credit caps.
+    """
     return build_direct_dspy_lm(
         model=model,
         api_base=api_base,
         api_key=api_key,
         daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=per_call_budget_usd,
+        prior_daily_spend_usd=prior_daily_spend_usd,
+        estimated_input_tokens=estimated_input_tokens,
         transport=BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
         max_tokens=max_tokens,
         credits_only_fail_closed=credits_only_fail_closed,
+        allow_paid_api_fable=allow_paid_api_fable,
+        tier_s_review=tier_s_review,
+        env=env,
+    )
+
+
+def resolve_tier_s_dspy_review_plan(
+    author: str | Iterable[str],
+    *,
+    reviewer_slot: Literal["primary", "secondary"] = "primary",
+    allow_paid_api_fable: bool = False,
+    fable_effort: FableEffortTier = "default",
+    daily_budget_usd: Decimal | None = DEFAULT_DAILY_BUDGET_USD,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    google_preference: GoogleTierSPreference = "gemini-4-neon",
+    astra_effort: AstraReviewEffort = "high",
+    max_tokens: int | None = None,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    credits_only_fail_closed: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Resolve an opposite-family Tier-S DSPy `omniroute-direct` review plan (fail-closed)."""
+    if reviewer_slot not in {"primary", "secondary"}:
+        raise ValueError(f"reviewer_slot must be 'primary' or 'secondary', got {reviewer_slot!r}")
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0
+    ):
+        raise ValueError(f"max_tokens must be a positive int, got {max_tokens!r}")
+    # Snapshot author families ONCE so generators and stateful iterables are never re-consumed.
+    author_snapshot = tuple(sorted(resolve_author_families(author)))
+    policy_plan = resolve_tier_s_review_plan(
+        author_snapshot,
+        channel="paid_api_omniroute",
+        allow_paid_api_fable=allow_paid_api_fable,
+        credits_only_fail_closed=credits_only_fail_closed,
+        daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=per_call_budget_usd,
+        prior_daily_spend_usd=prior_daily_spend_usd,
+        estimated_input_tokens=estimated_input_tokens,
+        fable_effort=fable_effort,
+        google_preference=google_preference,
+        astra_effort=astra_effort,
+    )
+    selected_spec = policy_plan.primary if reviewer_slot == "primary" else policy_plan.secondary
+    if selected_spec is None:
+        raise NoDisjointReviewerFamilyError(
+            f"No secondary disjoint opposite-family reviewer exists for author families "
+            f"{list(policy_plan.author_families)} (fail-closed)"
+        )
+    if max_tokens is not None and (
+        selected_spec.is_fable or selected_spec.canonical_model == CANONICAL_CARBON_MODEL
+    ):
+        policy_plan = resolve_tier_s_review_plan(
+            author_snapshot,
+            channel="paid_api_omniroute",
+            allow_paid_api_fable=allow_paid_api_fable,
+            credits_only_fail_closed=credits_only_fail_closed,
+            daily_budget_usd=daily_budget_usd,
+            per_call_budget_usd=per_call_budget_usd,
+            prior_daily_spend_usd=prior_daily_spend_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            fable_effort=fable_effort,
+            fable_max_output_tokens=(max_tokens if selected_spec.is_fable else None),
+            google_preference=google_preference,
+            carbon_max_output_tokens=(
+                max_tokens if selected_spec.canonical_model == CANONICAL_CARBON_MODEL else None
+            ),
+            astra_effort=astra_effort,
+        )
+        selected_spec = policy_plan.primary if reviewer_slot == "primary" else policy_plan.secondary
+        if selected_spec is None:
+            raise NoDisjointReviewerFamilyError(
+                f"No secondary disjoint opposite-family reviewer exists for author families "
+                f"{list(policy_plan.author_families)} (fail-closed)"
+            )
+    effective_tokens = (
+        max_tokens if max_tokens is not None else selected_spec.configured_output_tokens
+    )
+    transport_plan = resolve_dspy_transport_plan(
+        model=selected_spec.wire_model,
+        api_base=api_base,
+        api_key=api_key,
+        daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=per_call_budget_usd,
+        prior_daily_spend_usd=prior_daily_spend_usd,
+        estimated_input_tokens=estimated_input_tokens,
+        transport=BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
+        max_tokens=effective_tokens,
+        credits_only_fail_closed=credits_only_fail_closed,
+        allow_paid_api_fable=selected_spec.is_fable and allow_paid_api_fable,
+        tier_s_review=True,
+        env=env,
+    )
+    return {
+        "reviewer_slot": reviewer_slot,
+        "selected_reviewer": selected_spec.to_dict(),
+        "review_policy": policy_plan.to_dict(),
+        "transport_plan": transport_plan,
+    }
+
+
+def build_tier_s_review_dspy_lm(
+    author: str | Iterable[str],
+    *,
+    reviewer_slot: Literal["primary", "secondary"] = "primary",
+    allow_paid_api_fable: bool = False,
+    fable_effort: FableEffortTier = "default",
+    daily_budget_usd: Decimal | None = DEFAULT_DAILY_BUDGET_USD,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    google_preference: GoogleTierSPreference = "gemini-4-neon",
+    astra_effort: AstraReviewEffort = "high",
+    max_tokens: int | None = None,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    credits_only_fail_closed: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> dspy.LM:
+    """Build a fail-closed opposite-family Tier-S `omniroute-direct` DSPy 3.5.0 lm15 LM."""
+    resolved = resolve_tier_s_dspy_review_plan(
+        author,
+        reviewer_slot=reviewer_slot,
+        allow_paid_api_fable=allow_paid_api_fable,
+        fable_effort=fable_effort,
+        daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=per_call_budget_usd,
+        prior_daily_spend_usd=prior_daily_spend_usd,
+        estimated_input_tokens=estimated_input_tokens,
+        google_preference=google_preference,
+        astra_effort=astra_effort,
+        max_tokens=max_tokens,
+        api_base=api_base,
+        api_key=api_key,
+        credits_only_fail_closed=credits_only_fail_closed,
+        env=env,
+    )
+    selected = resolved["selected_reviewer"]
+    tplan = resolved["transport_plan"]
+    return build_omniroute_dspy_lm(
+        model=str(selected["wire_model"]),
+        api_base=api_base,
+        api_key=api_key,
+        daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=per_call_budget_usd,
+        prior_daily_spend_usd=prior_daily_spend_usd,
+        estimated_input_tokens=estimated_input_tokens,
+        max_tokens=tplan["max_tokens"],
+        credits_only_fail_closed=credits_only_fail_closed,
+        allow_paid_api_fable=bool(tplan["fable_permitted"]),
+        tier_s_review=True,
         env=env,
     )
 
@@ -805,11 +1146,30 @@ class DailyBudgetSpendCapCallback(BaseCallback):
         model: str,
         daily_budget_usd: Decimal,
         prior_daily_spend_usd: Decimal = Decimal("0"),
+        per_call_budget_usd: Decimal | None = None,
     ) -> None:
         super().__init__()
         self.provider: GenAiProvider = provider
         self.model: str = model.split("/")[-1].strip() or model
         self.daily_budget_usd: Decimal = _validate_required_daily_budget_usd(daily_budget_usd)
+        self.per_call_budget_usd: Decimal | None = None
+        if per_call_budget_usd is not None:
+            if isinstance(per_call_budget_usd, bool) or not isinstance(
+                per_call_budget_usd, Decimal
+            ):
+                raise ValueError(
+                    f"per_call_budget_usd must be a finite Decimal, got {per_call_budget_usd!r}"
+                )
+            if not per_call_budget_usd.is_finite():
+                raise ValueError(
+                    f"per_call_budget_usd must be a finite Decimal, got {per_call_budget_usd!r}"
+                )
+            if per_call_budget_usd <= Decimal("0") or per_call_budget_usd > self.daily_budget_usd:
+                raise DailyBudgetExceededError(
+                    f"per_call_budget_usd={per_call_budget_usd} must be in "
+                    f"(0, {self.daily_budget_usd}]"
+                )
+            self.per_call_budget_usd = per_call_budget_usd
         self.cumulative_spend_usd: Decimal = Decimal(str(prior_daily_spend_usd))
         self.lm_calls: int = 0
         self.exceeded_error: DailyBudgetExceededError | None = None
@@ -911,6 +1271,8 @@ class DailyBudgetSpendCapCallback(BaseCallback):
             resolve_model_pricing(self.provider, self.model)
             return None
         except ValueError:
+            if self.provider == "anthropic" and self.model.lower() in PAID_API_OPT_IN_FABLE_MODELS:
+                return resolve_model_pricing("anthropic", CANONICAL_FABLE_MODEL)
             return _FRONTIER_PRICING_FALLBACK.get((self.provider, self.model.lower()))
 
     def _compute_call_cost_usd(
@@ -936,16 +1298,19 @@ class DailyBudgetSpendCapCallback(BaseCallback):
                 else "24h"
             )
             try:
-                tel = compute_prompt_cache_telemetry(
-                    usage_map,
-                    provider=self.provider,
-                    model=self.model,
-                    is_batch=False,
-                    cache_ttl=cache_ttl,
-                    is_warmup=True,
-                    daily_budget_usd=None,
-                    pricing_override=self._resolve_pricing_override(),
-                )
+                with localcontext() as ctx:
+                    ctx.prec = 50
+                    ctx.rounding = ROUND_CEILING
+                    tel = compute_prompt_cache_telemetry(
+                        usage_map,
+                        provider=self.provider,
+                        model=self.model,
+                        is_batch=False,
+                        cache_ttl=cache_ttl,
+                        is_warmup=True,
+                        daily_budget_usd=None,
+                        pricing_override=self._resolve_pricing_override(),
+                    )
                 if tel.estimated_total_cost_usd is not None:
                     return tel.estimated_total_cost_usd
             except ValueError:
@@ -971,15 +1336,30 @@ class DailyBudgetSpendCapCallback(BaseCallback):
         if key is None and isinstance(entry, Mapping):
             entry_uuid = entry.get("uuid")
             key = f"uuid:{entry_uuid}" if entry_uuid else f"id:{id(entry)}"
-        if key is not None:
-            if key in self._metered_keys:
-                self.assert_within_budget(before_call=False)
-                return Decimal("0")
-            self._metered_keys.add(key)
+        if key is not None and key in self._metered_keys:
+            self.assert_within_budget(before_call=False)
+            return Decimal("0")
 
         call_cost = self._compute_call_cost_usd(entry=entry, outputs=outputs)
+        if key is not None:
+            self._metered_keys.add(key)
         self.lm_calls += 1
-        self.cumulative_spend_usd += call_cost
+        with localcontext() as ctx:
+            ctx.prec = max(
+                50,
+                len(self.cumulative_spend_usd.as_tuple().digits)
+                + len(call_cost.as_tuple().digits)
+                + 16,
+            )
+            ctx.rounding = ROUND_CEILING
+            self.cumulative_spend_usd = self.cumulative_spend_usd + call_cost
+        if self.per_call_budget_usd is not None and call_cost > self.per_call_budget_usd:
+            err = DailyBudgetExceededError(
+                f"DSPy per-call spend cap reached: call_cost_usd={call_cost} "
+                f"vs per_call_budget_usd={self.per_call_budget_usd}"
+            )
+            self.exceeded_error = err
+            raise err
         self.assert_within_budget(before_call=False)
         return call_cost
 
@@ -1461,6 +1841,7 @@ def compile_gepa_reflection_program(
     api_base: str | None = None,
     model: str = DEFAULT_DIRECT_MODEL,
     daily_budget_usd: Decimal = DEFAULT_DAILY_BUDGET_USD,
+    per_call_budget_usd: Decimal | None = None,
     max_metric_calls: int = 12,
     manifest_path: Path | None = None,
     offline: bool = False,
@@ -1468,6 +1849,8 @@ def compile_gepa_reflection_program(
     transport: str | None = BANKED_API_TRANSPORT_DIRECT,
     max_tokens: int | None = None,
     credits_only_fail_closed: bool = True,
+    allow_paid_api_fable: bool = False,
+    tier_s_review: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Compile Tier0SelfReflectionProgram with native dspy.GEPA off execution hot paths."""
@@ -1487,19 +1870,33 @@ def compile_gepa_reflection_program(
         env=source,
     )
     resolved_transport_mode = transport_info.mode
-    provider, _, _, resolved_max_tokens = validate_frontier_model_and_tokens(
-        model,
-        transport_mode=resolved_transport_mode,
-        max_tokens=max_tokens,
+    provider, _, _, resolved_max_tokens, fable_receipt = (
+        _validate_frontier_model_and_tokens_with_receipt(
+            model,
+            transport_mode=resolved_transport_mode,
+            max_tokens=max_tokens,
+            allow_paid_api_fable=allow_paid_api_fable,
+            credits_only_fail_closed=credits_only_fail_closed,
+            daily_budget_usd=daily_budget_usd,
+            per_call_budget_usd=per_call_budget_usd,
+            tier_s_review=tier_s_review,
+        )
+    )
+    fable_permitted = fable_receipt is not None
+    effective_per_call_budget = (
+        fable_receipt.per_call_budget_usd if fable_receipt is not None else per_call_budget_usd
     )
     if resolved_transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
         plan = resolve_dspy_transport_plan(
             model=model,
             api_base=api_base,
             daily_budget_usd=daily_budget_usd,
+            per_call_budget_usd=effective_per_call_budget,
             transport=BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
             max_tokens=resolved_max_tokens,
             credits_only_fail_closed=credits_only_fail_closed,
+            allow_paid_api_fable=allow_paid_api_fable,
+            tier_s_review=tier_s_review,
             env=source,
         )
         effective_api_base: str = str(plan["api_base"])
@@ -1543,7 +1940,7 @@ def compile_gepa_reflection_program(
         "off_execution_hot_path": True,
         "transport_mode": resolved_transport_mode,
         "credits_only_fail_closed": True,
-        "fable_permitted": False,
+        "fable_permitted": fable_permitted,
         "api_base": effective_api_base,
         "model": model,
         "max_tokens": resolved_max_tokens,
@@ -1553,6 +1950,8 @@ def compile_gepa_reflection_program(
         "trainset_size": len(trainset),
         "valset_size": len(valset),
     }
+    if effective_per_call_budget is not None:
+        base_receipt["per_call_budget_usd"] = str(effective_per_call_budget)
 
     if offline:
         return base_receipt | {
@@ -1580,6 +1979,7 @@ def compile_gepa_reflection_program(
         provider=provider,
         model=model,
         daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=effective_per_call_budget,
     )
 
     def _eval_program(
@@ -1604,9 +2004,12 @@ def compile_gepa_reflection_program(
         model=model,
         api_base=effective_api_base,
         daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=effective_per_call_budget,
         transport=resolved_transport_mode,
         max_tokens=resolved_max_tokens,
         credits_only_fail_closed=credits_only_fail_closed,
+        allow_paid_api_fable=allow_paid_api_fable,
+        tier_s_review=tier_s_review,
         env=source,
     )
     spend_cap_cb.install_on_lm(lm)
@@ -1796,10 +2199,13 @@ def run_live_dspy_reflection(
     api_base: str | None = None,
     model: str = DEFAULT_DIRECT_MODEL,
     daily_budget_usd: Decimal = DEFAULT_DAILY_BUDGET_USD,
+    per_call_budget_usd: Decimal | None = None,
     offline: bool = False,
     transport: str | None = BANKED_API_TRANSPORT_DIRECT,
     max_tokens: int | None = None,
     credits_only_fail_closed: bool = True,
+    allow_paid_api_fable: bool = False,
+    tier_s_review: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Execute live native-lm15 DSPy reflection (direct or omniroute-direct); never fabricates."""
@@ -1825,19 +2231,33 @@ def run_live_dspy_reflection(
         env=source,
     )
     resolved_transport_mode = transport_info.mode
-    provider, _, _, resolved_max_tokens = validate_frontier_model_and_tokens(
-        model,
-        transport_mode=resolved_transport_mode,
-        max_tokens=max_tokens,
+    provider, _, _, resolved_max_tokens, fable_receipt = (
+        _validate_frontier_model_and_tokens_with_receipt(
+            model,
+            transport_mode=resolved_transport_mode,
+            max_tokens=max_tokens,
+            allow_paid_api_fable=allow_paid_api_fable,
+            credits_only_fail_closed=credits_only_fail_closed,
+            daily_budget_usd=daily_budget_usd,
+            per_call_budget_usd=per_call_budget_usd,
+            tier_s_review=tier_s_review,
+        )
+    )
+    fable_permitted = fable_receipt is not None
+    effective_per_call_budget = (
+        fable_receipt.per_call_budget_usd if fable_receipt is not None else per_call_budget_usd
     )
     if resolved_transport_mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
         plan = resolve_dspy_transport_plan(
             model=model,
             api_base=api_base,
             daily_budget_usd=daily_budget_usd,
+            per_call_budget_usd=effective_per_call_budget,
             transport=BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
             max_tokens=resolved_max_tokens,
             credits_only_fail_closed=credits_only_fail_closed,
+            allow_paid_api_fable=allow_paid_api_fable,
+            tier_s_review=tier_s_review,
             env=source,
         )
         effective_api_base: str = str(plan["api_base"])
@@ -1862,8 +2282,10 @@ def run_live_dspy_reflection(
         "quarantined_symbols": health["quarantined_symbols"],
         "transport_mode": resolved_transport_mode,
         "credits_only_fail_closed": True,
-        "fable_permitted": False,
+        "fable_permitted": fable_permitted,
     }
+    if effective_per_call_budget is not None:
+        health_fields["per_call_budget_usd"] = str(effective_per_call_budget)
 
     if offline:
         return {
@@ -1943,15 +2365,19 @@ def run_live_dspy_reflection(
         model=model,
         api_base=effective_api_base,
         daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=effective_per_call_budget,
         transport=resolved_transport_mode,
         max_tokens=resolved_max_tokens,
         credits_only_fail_closed=credits_only_fail_closed,
+        allow_paid_api_fable=allow_paid_api_fable,
+        tier_s_review=tier_s_review,
         env=source,
     )
     spend_cap_cb = DailyBudgetSpendCapCallback(
         provider=provider,
         model=model,
         daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=effective_per_call_budget,
     )
     spend_cap_cb.install_on_lm(lm)
 

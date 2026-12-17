@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T09:30:27Z",
+        "measured_at": "2026-12-17T09:43:28Z",
         "base_pair_count": 10635,
         "base_pairs_sha256": "66ae0c6e21edb142e9b6a3d017f49deff1823bc0d170ab1469ec91630a80062d",
         "unchanged_pair_count": 10629,
@@ -5045,6 +5045,183 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_tv_automation.py::test_pine_v6_non_repainting_balance_and_colors[pu"
                 "re_upstream/tier0_pure_upstream_sota_24x5.pine]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_astra_p1_1_low_precision_decimal_c"
+                "ontext_cannot_bypass_caps"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_astra_p1_2_single_pass_author_snap"
+                "shot_for_generators_and_stateful_iterables"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_astra_p1_3_meter_entry_does_not_su"
+                "ppress_key_after_compute_exception"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_consumer_cap_rejects_non_decimal_f"
+                "loat_bool_out_of_range_and_channel_drift"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_consumer_fable_50pct_cap_auto_spil"
+                "ls_to_opus_decoupled[None-projected_pct8-False-consumer_fable_usage_unknown_fa"
+                "il_closed]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_consumer_fable_50pct_cap_auto_spil"
+                "ls_to_opus_decoupled[usage_pct0-projected_pct0-True-within_consumer_fable_50pc"
+                "t_cap]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_consumer_fable_50pct_cap_auto_spil"
+                "ls_to_opus_decoupled[usage_pct1-projected_pct1-True-within_consumer_fable_50pc"
+                "t_cap]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_consumer_fable_50pct_cap_auto_spil"
+                "ls_to_opus_decoupled[usage_pct2-projected_pct2-True-within_consumer_fable_50pc"
+                "t_cap]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_consumer_fable_50pct_cap_auto_spil"
+                "ls_to_opus_decoupled[usage_pct3-projected_pct3-True-within_consumer_fable_50pc"
+                "t_cap]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_consumer_fable_50pct_cap_auto_spil"
+                "ls_to_opus_decoupled[usage_pct4-projected_pct4-False-consumer_fable_projected_"
+                "cap_exceeded]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_consumer_fable_50pct_cap_auto_spil"
+                "ls_to_opus_decoupled[usage_pct5-projected_pct5-False-consumer_fable_cap_reache"
+                "d]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_consumer_fable_50pct_cap_auto_spil"
+                "ls_to_opus_decoupled[usage_pct6-projected_pct6-False-consumer_fable_cap_reache"
+                "d]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_consumer_fable_50pct_cap_auto_spil"
+                "ls_to_opus_decoupled[usage_pct7-projected_pct7-False-consumer_fable_cap_reache"
+                "d]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_dspy_and_inspect_paid_api_fable_op"
+                "t_in_and_runtime_per_call_metering"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_gemini_4_carbon_8192_output_floor_"
+                "across_policy_dspy_and_inspect"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_invalid_authors_virtual_namespaces"
+                "_legacy_and_secrets_fail_closed"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[anthropic-anthropic-openai/gpt-6.3-astra-gemini/gemini-4"
+                "-neon]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[anthropic/claude-opus-5-5-anthropic-openai/gpt-6.3-astra"
+                "-gemini/gemini-4-neon]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[claude-anthropic-openai/gpt-6.3-astra-gemini/gemini-4-ne"
+                "on]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[claude-fable-5-2-anthropic-openai/gpt-6.3-astra-gemini/g"
+                "emini-4-neon]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[claude-haiku-5-5-anthropic-openai/gpt-6.3-astra-gemini/g"
+                "emini-4-neon]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[claude-sonnet-5-5-anthropic-openai/gpt-6.3-astra-gemini/"
+                "gemini-4-neon]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[codex-openai-anthropic/claude-fable-5-2-gemini/gemini-4-"
+                "neon]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[gemini-4-carbon-google-openai/gpt-6.3-astra-anthropic/cl"
+                "aude-fable-5-2]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[gemini-google-openai/gpt-6.3-astra-anthropic/claude-fabl"
+                "e-5-2]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[gemini/gemini-4-neon-google-openai/gpt-6.3-astra-anthrop"
+                "ic/claude-fable-5-2]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[google-google-openai/gpt-6.3-astra-anthropic/claude-fabl"
+                "e-5-2]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[google/gemini-4-hydrogen-google-openai/gpt-6.3-astra-ant"
+                "hropic/claude-fable-5-2]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[openai-openai-anthropic/claude-fable-5-2-gemini/gemini-4"
+                "-neon]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_one_family_author_tier_s_opposite_"
+                "family_routing_matrix[openai/gpt-6.3-astra-openai-anthropic/claude-fable-5-2-g"
+                "emini/gemini-4-neon]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_paid_api_fable_default_fail_closed"
+                "_vs_opt_in_credit_capped_policy"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_three_family_author_and_same_famil"
+                "y_review_fail_closed"
+            ),
+            "tests/test_w42_tiers_review_policy.py::test_tier_s_catalog_aa_scores_and_ast_hygiene",
+            (
+                "tests/test_w42_tiers_review_policy.py::test_tier_s_dspy_and_inspect_opposite_f"
+                "amily_builders"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_two_family_author_selects_only_dis"
+                "joint_third_family[authors0-expected_authors0-openai/gpt-6.3-astra-openai]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_two_family_author_selects_only_dis"
+                "joint_third_family[authors1-expected_authors1-openai/gpt-6.3-astra-openai]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_two_family_author_selects_only_dis"
+                "joint_third_family[authors2-expected_authors2-anthropic/claude-fable-5-2-anthr"
+                "opic]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_two_family_author_selects_only_dis"
+                "joint_third_family[authors3-expected_authors3-gemini/gemini-4-neon-google]"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_w42_tiers_review_policy_all_guards"
+                "_hold_under_python_dash_o"
             ),
             (
                 "tests/test_wave43_banked_api_failover.py::test_3tier_429_529_402_failover_rele"
@@ -5228,16 +5405,17 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml tests/test_jev_decision_engine.py "
-            "tests/test_tv_automation.py tests/test_wave43_banked_api_failover.py "
-            "tests/test_wave44_orca_account_failover.py"
+            "tests/test_tv_automation.py tests/test_w42_tiers_review_policy.py "
+            "tests/test_wave43_banked_api_failover.py tests/test_wave44_orca_account_failover.p"
+            "y"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "af8adc29783992a081f669807128866450a77fe1a4af91b2dc50cc1166200c45",
-        "delta_pairs_sha256": "ed52ed77363e9ddf4c70cb50ca310e49ec8be2c680c138b7f9cce76ff90c68b4",
+        "junit_xml_sha256": "e9c7617020d66627be3f5682d3e9381c0575c08ca960c1b8619b06b0a76e6aba",
+        "delta_pairs_sha256": "a3b968101813348173992015a3f68bf5ab39a2e784d622b303fce354663449fd",
     },
-    "pair_count": 10705,
-    "pairs_sha256": "09e0d6eaae84aa6a19852d81fca1f257078ed743377d9be4ea185ef0081d314d",
-    "provenance_sha256": "5384e58778973e31cf1fca9c9f5a0126bf64ff0a9ced964c00884337a042a5b3",
+    "pair_count": 10744,
+    "pairs_sha256": "af1980d2de5e3a3c59d14bca76c220faaf9ee69b59c58172cbaeb5362e53bc2d",
+    "provenance_sha256": "4bdb21335a2f343f5af0d4c0b60ee2d346376b7be6cc388e6bf636fd41f6d79e",
 }
 
 

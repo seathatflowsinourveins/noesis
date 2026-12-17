@@ -9,7 +9,8 @@ import re
 import sys
 import tomllib
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
+from decimal import Decimal
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, Literal
@@ -47,9 +48,14 @@ DEFAULT_OMNIROUTE_API_BASE = "http://127.0.0.1:20128/v1"
 OMNIROUTE_API_KEY_ENV = "OMNIROUTE_API_KEY"
 OMNIROUTE_MASTER_API_KEY_ENV = "OMNIROUTE_MASTER_API_KEY"
 GEMINI4_MIN_MAX_OUTPUT_TOKENS: int = 4096
+GEMINI4_CARBON_MIN_MAX_OUTPUT_TOKENS: int = 8192
 GEMINI4_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
 ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS: int = 4096
+ANTHROPIC_FRONTIER_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
+PAID_API_FABLE_MIN_MAX_OUTPUT_TOKENS: int = 8192
+PAID_API_FABLE_HIGH_MIN_MAX_OUTPUT_TOKENS: int = 16_384
 OPENAI_OMNIROUTE_DEFAULT_MAX_OUTPUT_TOKENS: int = 4096
+OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
 OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = MappingProxyType(
     {
         "google": frozenset({"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"}),
@@ -439,8 +445,30 @@ def _validate_live_inspect_model_and_tokens(
     model: str,
     transport_mode: str,
     max_tokens: int | None = None,
-) -> tuple[str, str, int | None]:
-    """Validate Inspect AI live model ID, 0% Fable, zero combo/auto/legacy, and >=4096 floor."""
+    allow_paid_api_fable: bool = False,
+    credits_only_fail_closed: bool = True,
+    daily_budget_usd: Decimal | None = None,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    tier_s_review: bool = False,
+) -> tuple[str, str, int | None, Any]:
+    """Validate Inspect AI live model ID, 0% Fable (or guarded opt-in), zero legacy & floors."""
+    _ensure_repo_root_on_sys_path()
+    from evals.tiers_review_policy import (
+        CANONICAL_ASTRA_MODEL,
+        CANONICAL_CARBON_MODEL,
+        CANONICAL_FABLE_MODEL,
+        PAID_API_OPT_IN_FABLE_MODELS,
+        normalize_paid_api_fable_model,
+        validate_gemini_carbon_output_tokens,
+        validate_paid_api_fable_opt_in,
+        validate_paid_api_fable_output_tokens,
+        validate_strict_bool,
+    )
+
+    opt_in_fable = validate_strict_bool(allow_paid_api_fable, name="allow_paid_api_fable")
+    strict_review = validate_strict_bool(tier_s_review, name="tier_s_review")
     if not isinstance(model, str) or not model.strip():
         raise ValueError("model must be a non-empty canonical model ID when allow_live_api=True")
     norm = model.strip().lower()
@@ -457,7 +485,9 @@ def _validate_live_inspect_model_and_tokens(
                 f"Virtual/unverified routing namespace {seg!r} in model {model!r} is forbidden "
                 "(fail-closed; explicit paid frontier provider/model required)"
             )
-    if _FABLE_MODEL_RE.search(norm):
+
+    is_fable_match = _FABLE_MODEL_RE.search(norm) is not None
+    if is_fable_match and not opt_in_fable:
         raise PermissionError(
             f"Model {model!r} is forbidden on banked-API / OmniRoute routes (0% Fable policy)"
         )
@@ -477,13 +507,45 @@ def _validate_live_inspect_model_and_tokens(
     else:
         bare = norm
 
+    if is_fable_match:
+        if provider != "anthropic":
+            raise PermissionError(
+                f"Only allowlisted Anthropic Fable models {sorted(PAID_API_OPT_IN_FABLE_MODELS)} "
+                f"are admitted when allow_paid_api_fable=True (got provider={provider!r}, "
+                f"model={model!r}; fail-closed)"
+            )
+        bare = normalize_paid_api_fable_model(bare)
+
     if max_tokens is not None and (
         isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0
     ):
         raise ValueError(f"max_tokens must be a positive int, got {max_tokens!r}")
 
-    enforce_frontier = transport_mode == "omniroute-direct" or provider == "google"
-    if enforce_frontier:
+    is_fable_model = bare in PAID_API_OPT_IN_FABLE_MODELS
+    fable_receipt: Any = None
+    if opt_in_fable:
+        fable_target_model = bare if is_fable_model else CANONICAL_FABLE_MODEL
+        fable_out_tokens = (
+            validate_paid_api_fable_output_tokens(max_tokens, fable_model=fable_target_model)
+            if is_fable_model
+            else PAID_API_FABLE_MIN_MAX_OUTPUT_TOKENS
+        )
+        fable_receipt = validate_paid_api_fable_opt_in(
+            allow_paid_api_fable=True,
+            fable_model=fable_target_model,
+            transport_mode=transport_mode,
+            credits_only_fail_closed=credits_only_fail_closed,
+            daily_budget_usd=daily_budget_usd,
+            per_call_budget_usd=per_call_budget_usd,
+            prior_daily_spend_usd=prior_daily_spend_usd,
+            max_output_tokens=fable_out_tokens,
+            estimated_input_tokens=estimated_input_tokens if is_fable_model else 0,
+        )
+
+    enforce_frontier = transport_mode == "omniroute-direct" or provider == "google" or strict_review
+    if is_fable_model:
+        canonical_model = bare
+    elif enforce_frontier:
         if _LEGACY_MODEL_RE.match(bare):
             raise ValueError(
                 f"Legacy model {model!r} is forbidden on Wave 38 frontier routes "
@@ -507,7 +569,15 @@ def _validate_live_inspect_model_and_tokens(
             )
 
     resolved_max_tokens = max_tokens
-    if canonical_model.startswith("gemini-4-"):
+    if is_fable_model:
+        resolved_max_tokens = validate_paid_api_fable_output_tokens(
+            resolved_max_tokens, fable_model=canonical_model
+        )
+    elif canonical_model == CANONICAL_CARBON_MODEL:
+        resolved_max_tokens = validate_gemini_carbon_output_tokens(
+            resolved_max_tokens, enforce_8192_floor=strict_review
+        )
+    elif canonical_model.startswith("gemini-4-"):
         if resolved_max_tokens is None:
             resolved_max_tokens = GEMINI4_MIN_MAX_OUTPUT_TOKENS
         elif resolved_max_tokens < GEMINI4_MIN_MAX_OUTPUT_TOKENS:
@@ -521,7 +591,7 @@ def _validate_live_inspect_model_and_tokens(
                 f"Gemini-4 generative call {model!r} max_output_tokens={resolved_max_tokens} "
                 f"exceeds model limit ({GEMINI4_MAX_OUTPUT_TOKENS_LIMIT})"
             )
-    elif transport_mode == "omniroute-direct":
+    elif transport_mode == "omniroute-direct" or strict_review:
         if provider == "anthropic":
             if resolved_max_tokens is None:
                 resolved_max_tokens = ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS
@@ -531,11 +601,29 @@ def _validate_live_inspect_model_and_tokens(
                     f"{ANTHROPIC_FRONTIER_MIN_MAX_OUTPUT_TOKENS} (got {resolved_max_tokens}; "
                     "prevents adaptive-thinking truncation)"
                 )
+        elif canonical_model == CANONICAL_ASTRA_MODEL and strict_review:
+            if resolved_max_tokens is None:
+                resolved_max_tokens = OPENAI_OMNIROUTE_DEFAULT_MAX_OUTPUT_TOKENS
+            elif resolved_max_tokens < OPENAI_OMNIROUTE_DEFAULT_MAX_OUTPUT_TOKENS:
+                raise ValueError(
+                    f"OpenAI Tier-S review call {model!r} requires max_output_tokens >= "
+                    f"{OPENAI_OMNIROUTE_DEFAULT_MAX_OUTPUT_TOKENS} (got {resolved_max_tokens})"
+                )
+            elif resolved_max_tokens > OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT:
+                raise ValueError(
+                    f"OpenAI Tier-S review call {model!r} max_output_tokens={resolved_max_tokens} "
+                    f"exceeds model limit ({OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT})"
+                )
         elif resolved_max_tokens is None:
             resolved_max_tokens = OPENAI_OMNIROUTE_DEFAULT_MAX_OUTPUT_TOKENS
 
     wire_model = f"{_OMNIROUTE_WIRE_PREFIX_BY_PROVIDER[provider]}/{canonical_model}"
-    return canonical_model, wire_model, resolved_max_tokens
+    return (
+        canonical_model,
+        wire_model,
+        resolved_max_tokens,
+        fable_receipt if is_fable_model else None,
+    )
 
 
 def build_optional_live_api_solver(
@@ -548,6 +636,12 @@ def build_optional_live_api_solver(
     omniroute_base_url: str | None = None,
     max_tokens: int | None = None,
     credits_only_fail_closed: bool = True,
+    allow_paid_api_fable: bool = False,
+    daily_budget_usd: Decimal | None = None,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    tier_s_review: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Return deterministic offline solver by default (`--network none` CI safe), or an
@@ -575,8 +669,31 @@ def build_optional_live_api_solver(
     from evals.decimal_meter import (
         BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
         FORBIDDEN_GOOGLE_KEY_ENV_VARS,
+        DailyBudgetExceededError,
+        _validate_required_daily_budget_usd,
         resolve_banked_api_transport,
     )
+
+    if daily_budget_usd is not None:
+        _validate_required_daily_budget_usd(daily_budget_usd)
+    if per_call_budget_usd is not None:
+        if isinstance(per_call_budget_usd, bool) or not isinstance(per_call_budget_usd, Decimal):
+            raise ValueError(
+                f"per_call_budget_usd must be a finite Decimal, got {per_call_budget_usd!r}"
+            )
+        if not per_call_budget_usd.is_finite():
+            raise ValueError(
+                f"per_call_budget_usd must be a finite Decimal, got {per_call_budget_usd!r}"
+            )
+        if per_call_budget_usd <= Decimal("0"):
+            raise DailyBudgetExceededError(
+                f"per_call_budget_usd must be > 0 (got {per_call_budget_usd})"
+            )
+        if daily_budget_usd is not None and per_call_budget_usd > daily_budget_usd:
+            raise DailyBudgetExceededError(
+                f"per_call_budget_usd={per_call_budget_usd} exceeds "
+                f"daily_budget_usd={daily_budget_usd}"
+            )
 
     source = os.environ if env is None else env
     raw_mode = (
@@ -597,12 +714,22 @@ def build_optional_live_api_solver(
             "set transport='omniroute-direct' with OMNIROUTE_EMERGENCY_FALLBACK=false"
         )
 
-    canonical_model, wire_model, resolved_max_tokens = _validate_live_inspect_model_and_tokens(
-        provider=provider,
-        model=model,
-        transport_mode=transport_info.mode,
-        max_tokens=max_tokens,
+    canonical_model, wire_model, resolved_max_tokens, fable_receipt = (
+        _validate_live_inspect_model_and_tokens(
+            provider=provider,
+            model=model,
+            transport_mode=transport_info.mode,
+            max_tokens=max_tokens,
+            allow_paid_api_fable=allow_paid_api_fable,
+            credits_only_fail_closed=credits_only_fail_closed,
+            daily_budget_usd=daily_budget_usd,
+            per_call_budget_usd=per_call_budget_usd,
+            prior_daily_spend_usd=prior_daily_spend_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            tier_s_review=tier_s_review,
+        )
     )
+    fable_permitted = fable_receipt is not None
     live_uri = resolve_live_mlflow_tracking_uri(mlflow_tracking_uri, env=source)
     gen_solver = (
         generate(max_tokens=resolved_max_tokens) if resolved_max_tokens is not None else generate()
@@ -638,7 +765,7 @@ def build_optional_live_api_solver(
                     f"omniroute_base_url ({env_v1_url!r} != {v1_base_url!r}; fail-closed)"
                 )
         key_env_var = _resolve_omniroute_key_env_var(source)
-        return {
+        cfg: dict[str, Any] = {
             "mode": "live_banked_api",
             "transport": BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
             "base_url": v1_base_url,
@@ -654,10 +781,20 @@ def build_optional_live_api_solver(
             "api_key_only": transport_info.api_key_only,
             "combo_routing_permitted": transport_info.combo_routing_permitted,
             "interactive_oauth_admitted": transport_info.interactive_oauth_admitted,
-            "fable_permitted": False,
+            "fable_permitted": fable_permitted,
             "mlflow_tracking_uri": live_uri,
             "solver": solver_chain,
         }
+        if fable_receipt is not None:
+            cfg["daily_budget_usd"] = str(fable_receipt.daily_budget_usd)
+            cfg["per_call_budget_usd"] = str(fable_receipt.per_call_budget_usd)
+            cfg["projected_fable_call_usd"] = str(fable_receipt.projected_call_usd)
+        else:
+            if daily_budget_usd is not None:
+                cfg["daily_budget_usd"] = str(daily_budget_usd)
+            if per_call_budget_usd is not None:
+                cfg["per_call_budget_usd"] = str(per_call_budget_usd)
+        return cfg
 
     if provider == "google":
         present = [name for name in FORBIDDEN_GOOGLE_KEY_ENV_VARS if name in source]
@@ -721,8 +858,14 @@ def build_omniroute_live_api_solver(
     model: str = "gemini/gemini-4-hydrogen",
     mlflow_tracking_uri: str | None = None,
     omniroute_base_url: str | None = None,
-    max_tokens: int | None = GEMINI4_MIN_MAX_OUTPUT_TOKENS,
+    max_tokens: int | None = None,
     credits_only_fail_closed: bool = True,
+    allow_paid_api_fable: bool = False,
+    daily_budget_usd: Decimal | None = None,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    tier_s_review: bool = False,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Convenience constructor for a fail-closed loopback `omniroute-direct` Inspect AI solver."""
@@ -735,8 +878,118 @@ def build_omniroute_live_api_solver(
         omniroute_base_url=omniroute_base_url,
         max_tokens=max_tokens,
         credits_only_fail_closed=credits_only_fail_closed,
+        allow_paid_api_fable=allow_paid_api_fable,
+        daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=per_call_budget_usd,
+        prior_daily_spend_usd=prior_daily_spend_usd,
+        estimated_input_tokens=estimated_input_tokens,
+        tier_s_review=tier_s_review,
         env=env,
     )
+
+
+def build_tier_s_review_inspect_solver(
+    author: str | Iterable[str],
+    *,
+    reviewer_slot: Literal["primary", "secondary"] = "primary",
+    allow_paid_api_fable: bool = False,
+    fable_effort: Literal["default", "high", "xhigh", "max"] = "default",
+    daily_budget_usd: Decimal | None = None,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    google_preference: Literal["gemini-4-neon", "gemini-4-carbon"] = "gemini-4-neon",
+    astra_effort: Literal["high", "max"] = "high",
+    mlflow_tracking_uri: str | None = None,
+    omniroute_base_url: str | None = None,
+    max_tokens: int | None = None,
+    credits_only_fail_closed: bool = True,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Build a fail-closed opposite-family Tier-S `omniroute-direct` Inspect AI solver."""
+    _ensure_repo_root_on_sys_path()
+    from evals.tiers_review_policy import (
+        CANONICAL_CARBON_MODEL,
+        NoDisjointReviewerFamilyError,
+        resolve_author_families,
+        resolve_tier_s_review_plan,
+    )
+
+    if reviewer_slot not in {"primary", "secondary"}:
+        raise ValueError(f"reviewer_slot must be 'primary' or 'secondary', got {reviewer_slot!r}")
+    if max_tokens is not None and (
+        isinstance(max_tokens, bool) or not isinstance(max_tokens, int) or max_tokens <= 0
+    ):
+        raise ValueError(f"max_tokens must be a positive int, got {max_tokens!r}")
+    # Snapshot author families ONCE so generators and stateful iterables are never re-consumed.
+    author_snapshot = tuple(sorted(resolve_author_families(author)))
+    policy_plan = resolve_tier_s_review_plan(
+        author_snapshot,
+        channel="paid_api_omniroute",
+        allow_paid_api_fable=allow_paid_api_fable,
+        credits_only_fail_closed=credits_only_fail_closed,
+        daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=per_call_budget_usd,
+        prior_daily_spend_usd=prior_daily_spend_usd,
+        estimated_input_tokens=estimated_input_tokens,
+        fable_effort=fable_effort,
+        google_preference=google_preference,
+        astra_effort=astra_effort,
+    )
+    selected_spec = policy_plan.primary if reviewer_slot == "primary" else policy_plan.secondary
+    if selected_spec is None:
+        raise NoDisjointReviewerFamilyError(
+            f"No secondary disjoint opposite-family reviewer exists for author families "
+            f"{list(policy_plan.author_families)} (fail-closed)"
+        )
+    if max_tokens is not None and (
+        selected_spec.is_fable or selected_spec.canonical_model == CANONICAL_CARBON_MODEL
+    ):
+        policy_plan = resolve_tier_s_review_plan(
+            author_snapshot,
+            channel="paid_api_omniroute",
+            allow_paid_api_fable=allow_paid_api_fable,
+            credits_only_fail_closed=credits_only_fail_closed,
+            daily_budget_usd=daily_budget_usd,
+            per_call_budget_usd=per_call_budget_usd,
+            prior_daily_spend_usd=prior_daily_spend_usd,
+            estimated_input_tokens=estimated_input_tokens,
+            fable_effort=fable_effort,
+            fable_max_output_tokens=(max_tokens if selected_spec.is_fable else None),
+            google_preference=google_preference,
+            carbon_max_output_tokens=(
+                max_tokens if selected_spec.canonical_model == CANONICAL_CARBON_MODEL else None
+            ),
+            astra_effort=astra_effort,
+        )
+        selected_spec = policy_plan.primary if reviewer_slot == "primary" else policy_plan.secondary
+        if selected_spec is None:
+            raise NoDisjointReviewerFamilyError(
+                f"No secondary disjoint opposite-family reviewer exists for author families "
+                f"{list(policy_plan.author_families)} (fail-closed)"
+            )
+    effective_tokens = (
+        max_tokens if max_tokens is not None else selected_spec.configured_output_tokens
+    )
+    cfg = build_omniroute_live_api_solver(
+        provider=selected_spec.family,
+        model=selected_spec.wire_model,
+        mlflow_tracking_uri=mlflow_tracking_uri,
+        omniroute_base_url=omniroute_base_url,
+        max_tokens=effective_tokens,
+        credits_only_fail_closed=credits_only_fail_closed,
+        allow_paid_api_fable=selected_spec.is_fable and allow_paid_api_fable,
+        daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=per_call_budget_usd,
+        prior_daily_spend_usd=prior_daily_spend_usd,
+        estimated_input_tokens=estimated_input_tokens,
+        tier_s_review=True,
+        env=env,
+    )
+    cfg["reviewer_slot"] = reviewer_slot
+    cfg["selected_reviewer"] = selected_spec.to_dict()
+    cfg["review_policy"] = policy_plan.to_dict()
+    return cfg
 
 
 def verify_inspect_safety_suite() -> dict[str, Any]:
