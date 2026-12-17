@@ -123,7 +123,8 @@ just orca-fleet-status                         # read-only Orca 1.4.288 fleet st
 just omx-team 4:executor "<task>"              # OMX 0.22.29 parallel team launcher (tmux)
 just omc-interop                               # OMC 5.8.9 + OMX split-pane tmux interop
 just sota-frameworks-audit                     # Orca, Codex speed defaults, OMX (runs `omx doctor`), OMC & skill roots diagnostic audit
-just review-codex /tmp/review.md "<brief>"     # read-only Codex conformance review (--sandbox read-only -o)
+just review-codex-diff origin/main             # read-only Codex branch review (Unix, clean worktree)
+just codex-review /tmp/review.md "<brief>"     # read-only Codex conformance review (--sandbox read-only -o)
 just review-pi "<brief>"                       # read-only Pi JSON review (--exclude-tools blocking 19 write/off-node tools)
 just claude-lane-research                      # Claude Code with opt-in research-plugins.mcp.json (mlflow/optuna/alpaca-paper/tv)
 just open-agy-wsl                              # open the current worktree in WSLg Antigravity Desktop
@@ -139,11 +140,13 @@ pwsh -NoProfile -File scripts/grand_reset/verify_grand_reset.ps1
 
 Both WSL audits reject coverage receipts more than 120 seconds old or more than 60 seconds ahead of the audit clock. Set `TIER0_RECEIPT_MAX_AGE_SECS` in whole seconds to override the age limit.
 
-### Hosted Pytest 5-Shard `.test_durations` Regeneration Procedure
+### Hosted Pytest 10-Shard `.test_durations` Regeneration Procedure
 
-`.github/workflows/ci.yml` partitions the full hosted pytest suite across 5 independent runners (`pytest-shard-1` .. `pytest-shard-5`, calling `.github/workflows/_pytest-shard.yml` with `shard_total: 5`, `timeout-minutes: 15`, and `pytest-split==0.11.0 --splitting-algorithm least_duration`) using root `.test_durations`. Ordinary CI enforces **strict 0-drift full `node_id` bijection** (`0` missing, `0` obsolete; zero warning-only thresholds) and cryptographically bound provenance (`TEST_DURATIONS_PROVENANCE`, `provenance_sha256`, `pairs_sha256`) via two non-circular modes that never weaken checks or omit tests:
+`.github/workflows/ci.yml` partitions the full hosted pytest suite across 10 independent runners (`pytest-shard-1` .. `pytest-shard-10`, calling `.github/workflows/_pytest-shard.yml` with `shard_total: 10`, `timeout-minutes: 15`, and `pytest-split==0.11.0 --splitting-algorithm least_duration`) using root `.test_durations`. Ordinary CI enforces **strict 0-drift full `node_id` bijection** (`0` missing, `0` obsolete; zero warning-only thresholds) and cryptographically bound provenance (`TEST_DURATIONS_PROVENANCE`, `provenance_sha256`, `pairs_sha256`) via two non-circular modes that never weaken checks or omit tests:
 
 #### Mode A (`main_push_green` — Baseline & Post-Merge Refresh from One Green `main` Push Run)
+The anchor’s `expected_shard_count` belongs to its source run. Preserve all five artifacts from the previous baseline until a single successful ten-shard `main` push supplies all ten replacements.
+
 Use Mode A whenever refreshing `.test_durations` from `main` (never mix JUnit reports across runs or SHAs, and never substitute PR/cancelled runs):
 
 1. **Confirm a single green `main` push run and identical checkout SHA across all shards:**
@@ -158,6 +161,8 @@ Use Mode A whenever refreshing `.test_durations` from `main` (never mix JUnit re
    - Map each JUnit `<testcase classname=... name=... time=...>` to its exact full `node_id` (`tests/.../file.py::[Class::]test_name[param]`), ignoring module-level optional-group skips (`classname=""`), enforce canonical `<= 6`-decimal float precision (`float(v) == round(float(v), 6)`), write sorted JSON (`json.dumps(durations, sort_keys=True, indent=4) + "\n"`), compute exact-float `pairs_sha256` (`f"{node_id}\0{float(val)!r}\n"`) and canonical `provenance_sha256`, remove any Mode B delta XML (`.github/test-durations-delta.xml`), update `TEST_DURATIONS_PROVENANCE` in `tests/test_github_landing_governance.py`, verify with `uv run --no-sync pytest -p no:xdist tests/test_github_landing_governance.py -k test_ci_static_gates_are_parallel_and_fail_closed` and `uv run --no-sync python scripts/sync_manifest.py --check`, and remove `/tmp` downloads.
 
 #### Mode B (`main_push_green_plus_local_delta` — Non-Circular Feature PR Refresh When Adding/Removing Tests)
+Keep `base_anchor.expected_shard_count` and its full artifact set tied to the original green push. With `shard_total: 10` in the current workflow, a five-shard anchor still requires jobs labeled `Shard 1/5` through `Shard 5/5` and exactly five matching JUnit artifacts. Switch to ten only when one green ten-shard `main` push supplies all ten jobs and artifacts. Never relabel or combine runs.
+
 Because ordinary CI enforces strict 0-drift bijection without warning-only ceilings, a feature PR that adds or removes tests (e.g. `+26` added / `-11` removed) does **not** wait for a prior green hosted run:
 
 1. **Measure newly added test files locally into a revision-bound repo XML under single-process caps:**

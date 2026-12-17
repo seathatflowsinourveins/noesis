@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 50,
+    "total_adrs": 51,
     "counts_by_status": {
-      "accepted": 46,
+      "accepted": 47,
       "superseded": 4
     },
     "supersession_edges": [
@@ -243,7 +243,8 @@
         "ADR-0046",
         "ADR-0048",
         "ADR-0052",
-        "ADR-0053"
+        "ADR-0053",
+        "ADR-0054"
       ],
       "L10": [
         "ADR-0001",
@@ -368,7 +369,8 @@
         "ADR-0048",
         "ADR-0049",
         "ADR-0052",
-        "ADR-0053"
+        "ADR-0053",
+        "ADR-0054"
       ],
       "L5": [
         "ADR-0001",
@@ -394,7 +396,8 @@
         "ADR-0045",
         "ADR-0048",
         "ADR-0050",
-        "ADR-0053"
+        "ADR-0053",
+        "ADR-0054"
       ],
       "L6": [
         "ADR-0001",
@@ -416,7 +419,8 @@
         "ADR-0043",
         "ADR-0048",
         "ADR-0049",
-        "ADR-0053"
+        "ADR-0053",
+        "ADR-0054"
       ],
       "L7": [
         "ADR-0001",
@@ -447,7 +451,8 @@
         "ADR-0025",
         "ADR-0041",
         "ADR-0043",
-        "ADR-0050"
+        "ADR-0050",
+        "ADR-0054"
       ],
       "L9": [
         "ADR-0001",
@@ -468,12 +473,13 @@
         "ADR-0043",
         "ADR-0044",
         "ADR-0048",
-        "ADR-0050"
+        "ADR-0050",
+        "ADR-0054"
       ]
     },
-    "fitness_bound_accepted_ratio": "46/46",
+    "fitness_bound_accepted_ratio": "47/47",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "c4eb04f9810e83e47b2e1865458fa64ecfda1c5b83e9cd332d52ae9bfa816273"
+    "corpus_sha256": "cbc2cb78b18f70c1972f5e9ec44ed6bd04fd56d79985e5c41f3c7a44798c7716"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -783,7 +789,8 @@
         "docs/adr/ADR-0049.md",
         "docs/adr/ADR-0050.md",
         "docs/adr/ADR-0052.md",
-        "docs/adr/ADR-0053.md"
+        "docs/adr/ADR-0053.md",
+        "docs/adr/ADR-0054.md"
       ]
     },
     "L7": {
@@ -1258,6 +1265,7 @@
     "docs/adr/ADR-0050.md",
     "docs/adr/ADR-0052.md",
     "docs/adr/ADR-0053.md",
+    "docs/adr/ADR-0054.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/evidence/prewall-early-entry/data_wall_receipt.json",
@@ -1655,6 +1663,7 @@
     "tests/test_h124_h126_study.py",
     "tests/test_ibkr_paper_native_submitter.py",
     "tests/test_item1027_observer_feed_boundary.py",
+    "tests/test_item1027_paper_fill_attribution_cursor_and_publication.py",
     "tests/test_item1030_paper_sizing.py",
     "tests/test_item1131_external_adoption.py",
     "tests/test_item1143_publication.py",
@@ -1773,7 +1782,9 @@
     "tests/test_wave22_tv_quote_integrity_and_scenarios.py",
     "tests/test_wave23_conformal_sector_risk.py",
     "tests/test_wave23_paper_admission_churn_ttl.py",
+    "tests/test_wave24_github_governance.py",
     "tests/test_wave24_net_pf_mlflow_mapie_aci.py",
+    "tests/test_wave25_cicd_velocity_and_native_cli.py",
     "tests/test_wave2_after_alert_live_rank_finos629b_mcp16906.py",
     "tests/test_workstation_guard.py",
     "tests/test_xerj_ollama_config.py",
