@@ -1277,3 +1277,170 @@ print("W42_PYTHON_DASH_O_OK")
     )
     assert proc.returncode == 0, proc.stderr or proc.stdout
     assert "W42_PYTHON_DASH_O_OK" in proc.stdout
+
+
+def test_w4_sentinel_paid_fable_cumulative_runtime_budget_guard_inspect_and_dspy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Paid-API Fable Inspect solver & DSPy LM enforce cumulative daily cap across calls."""
+    import asyncio
+    from types import SimpleNamespace
+
+    import dspy
+
+    # 1. Inspect AI paid-Fable solver: 1st call ($0.32768 <= $0.50) dispatches; 2nd call
+    # ($0.65536 > $0.50) raises DailyBudgetExceededError BEFORE invoking generate_fn.
+    cfg = inspect_eval.build_tier_s_review_inspect_solver(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("0.50"),
+        per_call_budget_usd=Decimal("0.50"),
+        prior_daily_spend_usd=Decimal("0.15"),
+        env=_OMNI_ENV,
+    )
+    assert cfg["fable_permitted"] is True
+    guard = cfg["fable_budget_guard"]
+    assert isinstance(guard, trp.PaidApiFableRuntimeBudgetGuard)
+    assert guard.cumulative_spend_usd == Decimal("0.15")
+
+    inspect_dispatches: list[dict[str, Any]] = []
+
+    async def _fake_generate(state: Any, **gen_kw: Any) -> Any:
+        inspect_dispatches.append(dict(gen_kw))
+        return state
+
+    gen_solver = cfg["solver"][-1]
+    fake_state = SimpleNamespace(messages=[])
+    asyncio.run(gen_solver(fake_state, _fake_generate))
+    assert len(inspect_dispatches) == 1
+    assert guard.calls_dispatched == 1
+    assert guard.cumulative_spend_usd == Decimal("0.47768")
+
+    with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
+        asyncio.run(gen_solver(fake_state, _fake_generate))
+    assert len(inspect_dispatches) == 1
+    assert guard.calls_dispatched == 1
+
+    # 2. DSPy paid-Fable LM: sync __call__, async acall, and .copy() all share the cumulative
+    # budget guard and fail closed BEFORE dispatching to dspy.LM.__call__/acall.
+    dspy_sync_calls: list[tuple[Any, dict[str, Any]]] = []
+    dspy_async_calls: list[tuple[Any, dict[str, Any]]] = []
+
+    def _fake_lm_call(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
+        dspy_sync_calls.append((args, kwargs))
+        return ["ok"]
+
+    async def _fake_lm_acall(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
+        dspy_async_calls.append((args, kwargs))
+        return ["ok"]
+
+    monkeypatch.setattr(dspy.LM, "__call__", _fake_lm_call)
+    monkeypatch.setattr(dspy.LM, "acall", _fake_lm_acall)
+
+    lm = dsr.build_tier_s_review_dspy_lm(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("0.50"),
+        per_call_budget_usd=Decimal("0.50"),
+        env=_OMNI_ENV,
+    )
+    assert isinstance(lm, dspy.LM)
+    assert isinstance(lm, dsr._BudgetGuardedFableLM)
+    assert lm("call-1") == ["ok"]
+    assert len(dspy_sync_calls) == 1
+    assert lm.fable_budget_guard.calls_dispatched == 1
+
+    with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
+        lm("call-2-must-block")
+    assert len(dspy_sync_calls) == 1
+
+    with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
+        asyncio.run(lm.acall("call-3-async-must-block"))
+    assert len(dspy_async_calls) == 0
+
+    copied = lm.copy(rollout_id=1)
+    with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
+        copied("call-4-copied-must-block")
+    assert len(dspy_sync_calls) == 1
+
+    with pytest.raises(PermissionError, match="fable_budget_guard"):
+        lm.copy(fable_budget_guard=None)
+
+
+def test_w4_sentinel_tier_s_effort_forwarded_to_inspect_and_dspy_execution_kwargs() -> None:
+    """astra_effort (high vs max) & fable_effort forward into real Inspect & DSPy execution args."""
+    import inspect as py_inspect
+
+    # 1. Inspect AI Astra effort forwarding (high vs max yield distinct solver + eval kwargs)
+    cfg_high = inspect_eval.build_tier_s_review_inspect_solver(
+        "google", astra_effort="high", env=_OMNI_ENV
+    )
+    cfg_max = inspect_eval.build_tier_s_review_inspect_solver(
+        "google", astra_effort="max", env=_OMNI_ENV
+    )
+    kw_high = inspect_eval.resolve_inspect_eval_kwargs(cfg_high)
+    kw_max = inspect_eval.resolve_inspect_eval_kwargs(cfg_max)
+    assert kw_high["reasoning_effort"] == "high"
+    assert kw_max["reasoning_effort"] == "max"
+    assert kw_high["reasoning_effort"] != kw_max["reasoning_effort"]
+
+    gen_kw_high = py_inspect.getclosurevars(cfg_high["solver"][-1]).nonlocals["kwargs"]
+    gen_kw_max = py_inspect.getclosurevars(cfg_max["solver"][-1]).nonlocals["kwargs"]
+    assert gen_kw_high["reasoning_effort"] == "high"
+    assert gen_kw_max["reasoning_effort"] == "max"
+
+    # 2. DSPy Astra effort forwarding (high vs max yield distinct lm.kwargs)
+    lm_high = dsr.build_tier_s_review_dspy_lm("google", astra_effort="high", env=_OMNI_ENV)
+    lm_max = dsr.build_tier_s_review_dspy_lm("google", astra_effort="max", env=_OMNI_ENV)
+    assert lm_high.kwargs["reasoning_effort"] == "high"
+    assert lm_max.kwargs["reasoning_effort"] == "max"
+    assert lm_high.kwargs != lm_max.kwargs
+
+    # 3. Paid Fable effort forwarding (high vs max on both Inspect AI & DSPy)
+    fable_cfg_high = inspect_eval.build_tier_s_review_inspect_solver(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        fable_effort="high",
+        daily_budget_usd=Decimal("2.50"),
+        per_call_budget_usd=Decimal("1.00"),
+        env=_OMNI_ENV,
+    )
+    fable_cfg_max = inspect_eval.build_tier_s_review_inspect_solver(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        fable_effort="max",
+        daily_budget_usd=Decimal("2.50"),
+        per_call_budget_usd=Decimal("1.00"),
+        env=_OMNI_ENV,
+    )
+    assert inspect_eval.resolve_inspect_eval_kwargs(fable_cfg_high)["effort"] == "high"
+    assert inspect_eval.resolve_inspect_eval_kwargs(fable_cfg_max)["effort"] == "max"
+    inner_high = py_inspect.getclosurevars(fable_cfg_high["solver"][-1]).nonlocals["inner_generate"]
+    inner_max = py_inspect.getclosurevars(fable_cfg_max["solver"][-1]).nonlocals["inner_generate"]
+    assert py_inspect.getclosurevars(inner_high).nonlocals["kwargs"]["effort"] == "high"
+    assert py_inspect.getclosurevars(inner_max).nonlocals["kwargs"]["effort"] == "max"
+
+    fable_lm_high = dsr.build_tier_s_review_dspy_lm(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        fable_effort="high",
+        daily_budget_usd=Decimal("2.50"),
+        per_call_budget_usd=Decimal("1.00"),
+        env=_OMNI_ENV,
+    )
+    fable_lm_max = dsr.build_tier_s_review_dspy_lm(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        fable_effort="max",
+        daily_budget_usd=Decimal("2.50"),
+        per_call_budget_usd=Decimal("1.00"),
+        env=_OMNI_ENV,
+    )
+    assert fable_lm_high.kwargs["reasoning_effort"] == "high"
+    assert fable_lm_max.kwargs["reasoning_effort"] == "max"

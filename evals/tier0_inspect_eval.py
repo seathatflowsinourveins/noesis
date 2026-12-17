@@ -19,7 +19,7 @@ from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.model import ModelOutput
 from inspect_ai.scorer import exact
-from inspect_ai.solver import Generate, TaskState, generate, solver, system_message
+from inspect_ai.solver import Generate, Solver, TaskState, generate, solver, system_message
 
 from tier0_sota.engine import (
     EXECUTION_VENUE_PROFILES,
@@ -56,6 +56,10 @@ PAID_API_FABLE_MIN_MAX_OUTPUT_TOKENS: int = 8192
 PAID_API_FABLE_HIGH_MIN_MAX_OUTPUT_TOKENS: int = 16_384
 OPENAI_OMNIROUTE_DEFAULT_MAX_OUTPUT_TOKENS: int = 4096
 OPENAI_ASTRA_MAX_OUTPUT_TOKENS_LIMIT: int = 65_536
+_ALLOWED_INSPECT_REASONING_EFFORTS: frozenset[str] = frozenset(
+    {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+)
+_ALLOWED_INSPECT_EFFORTS: frozenset[str] = frozenset({"low", "medium", "high", "xhigh", "max"})
 OMNIROUTE_FRONTIER_MODELS_BY_PROVIDER: Mapping[str, frozenset[str]] = MappingProxyType(
     {
         "google": frozenset({"gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon"}),
@@ -626,6 +630,33 @@ def _validate_live_inspect_model_and_tokens(
     )
 
 
+@solver
+def _guarded_paid_fable_generate(
+    guard: Any,
+    inner_generate: Solver,
+) -> Solver:
+    """Wrap Inspect AI `generate` with a fail-closed cumulative paid-Fable runtime budget guard."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        guard.reserve_call()
+        return await inner_generate(state, generate)
+
+    return solve
+
+
+def _validate_optional_inspect_effort(
+    value: str | None, *, name: str, allowed: frozenset[str]
+) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be str or None, got {value!r}")
+    norm = value.strip().lower()
+    if norm not in allowed:
+        raise ValueError(f"{name} must be one of {sorted(allowed)}, got {value!r}")
+    return norm
+
+
 def build_optional_live_api_solver(
     *,
     allow_live_api: bool = False,
@@ -635,6 +666,8 @@ def build_optional_live_api_solver(
     transport: str | None = "direct",
     omniroute_base_url: str | None = None,
     max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
+    effort: str | None = None,
     credits_only_fail_closed: bool = True,
     allow_paid_api_fable: bool = False,
     daily_budget_usd: Decimal | None = None,
@@ -729,11 +762,33 @@ def build_optional_live_api_solver(
             tier_s_review=tier_s_review,
         )
     )
-    fable_permitted = fable_receipt is not None
-    live_uri = resolve_live_mlflow_tracking_uri(mlflow_tracking_uri, env=source)
-    gen_solver = (
-        generate(max_tokens=resolved_max_tokens) if resolved_max_tokens is not None else generate()
+    resolved_reasoning_effort = _validate_optional_inspect_effort(
+        reasoning_effort,
+        name="reasoning_effort",
+        allowed=_ALLOWED_INSPECT_REASONING_EFFORTS,
     )
+    resolved_effort = _validate_optional_inspect_effort(
+        effort,
+        name="effort",
+        allowed=_ALLOWED_INSPECT_EFFORTS,
+    )
+    fable_permitted = fable_receipt is not None
+    fable_budget_guard: Any = None
+    if fable_receipt is not None:
+        from evals.tiers_review_policy import PaidApiFableRuntimeBudgetGuard
+
+        fable_budget_guard = PaidApiFableRuntimeBudgetGuard(fable_receipt)
+    live_uri = resolve_live_mlflow_tracking_uri(mlflow_tracking_uri, env=source)
+    gen_kwargs: dict[str, Any] = {}
+    if resolved_max_tokens is not None:
+        gen_kwargs["max_tokens"] = resolved_max_tokens
+    if resolved_reasoning_effort is not None:
+        gen_kwargs["reasoning_effort"] = resolved_reasoning_effort
+    if resolved_effort is not None:
+        gen_kwargs["effort"] = resolved_effort
+    gen_solver: Solver = generate(**gen_kwargs)
+    if fable_budget_guard is not None:
+        gen_solver = _guarded_paid_fable_generate(fable_budget_guard, gen_solver)
     solver_chain = [
         system_message(
             "Grade Tier-0 SOTA pre-wall safety and philosophy compliance strictly off "
@@ -785,10 +840,15 @@ def build_optional_live_api_solver(
             "mlflow_tracking_uri": live_uri,
             "solver": solver_chain,
         }
+        if resolved_reasoning_effort is not None:
+            cfg["reasoning_effort"] = resolved_reasoning_effort
+        if resolved_effort is not None:
+            cfg["effort"] = resolved_effort
         if fable_receipt is not None:
             cfg["daily_budget_usd"] = str(fable_receipt.daily_budget_usd)
             cfg["per_call_budget_usd"] = str(fable_receipt.per_call_budget_usd)
             cfg["projected_fable_call_usd"] = str(fable_receipt.projected_call_usd)
+            cfg["fable_budget_guard"] = fable_budget_guard
         else:
             if daily_budget_usd is not None:
                 cfg["daily_budget_usd"] = str(daily_budget_usd)
@@ -803,7 +863,7 @@ def build_optional_live_api_solver(
                 f"Refusing a paid Google Inspect run while {', '.join(present)} is set: "
                 "only GEMINI_API_KEY of the funded pool may select the key (fail-closed)"
             )
-    return {
+    direct_cfg: dict[str, Any] = {
         "mode": "live_banked_api",
         "transport": transport_info.mode,
         "base_url": None,
@@ -827,11 +887,16 @@ def build_optional_live_api_solver(
         "mlflow_tracking_uri": live_uri,
         "solver": solver_chain,
     }
+    if resolved_reasoning_effort is not None:
+        direct_cfg["reasoning_effort"] = resolved_reasoning_effort
+    if resolved_effort is not None:
+        direct_cfg["effort"] = resolved_effort
+    return direct_cfg
 
 
 def resolve_inspect_eval_kwargs(solver_config: Mapping[str, Any]) -> dict[str, Any]:
-    """Extract bound `inspect_ai.eval(...)` kwargs so validated `model_base_url` and
-    `model_args` (`api_key_var`) are always passed explicitly to Inspect AI."""
+    """Extract bound `inspect_ai.eval(...)` kwargs so validated `model_base_url`,
+    `model_args` (`api_key_var`), and resolved effort settings are passed explicitly."""
     if not isinstance(solver_config, Mapping) or "model" not in solver_config:
         raise ValueError(
             "solver_config must be a mapping returned by build_optional_live_api_solver"
@@ -849,6 +914,10 @@ def resolve_inspect_eval_kwargs(solver_config: Mapping[str, Any]) -> dict[str, A
         if not isinstance(model_args, Mapping) or not model_args.get("api_key_var"):
             raise ValueError("omniroute-direct Inspect config missing model_args['api_key_var']")
         kwargs["model_args"] = dict(model_args)
+    if solver_config.get("reasoning_effort") is not None:
+        kwargs["reasoning_effort"] = solver_config["reasoning_effort"]
+    if solver_config.get("effort") is not None:
+        kwargs["effort"] = solver_config["effort"]
     return kwargs
 
 
@@ -859,6 +928,8 @@ def build_omniroute_live_api_solver(
     mlflow_tracking_uri: str | None = None,
     omniroute_base_url: str | None = None,
     max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
+    effort: str | None = None,
     credits_only_fail_closed: bool = True,
     allow_paid_api_fable: bool = False,
     daily_budget_usd: Decimal | None = None,
@@ -877,6 +948,8 @@ def build_omniroute_live_api_solver(
         transport="omniroute-direct",
         omniroute_base_url=omniroute_base_url,
         max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+        effort=effort,
         credits_only_fail_closed=credits_only_fail_closed,
         allow_paid_api_fable=allow_paid_api_fable,
         daily_budget_usd=daily_budget_usd,
@@ -971,12 +1044,20 @@ def build_tier_s_review_inspect_solver(
     effective_tokens = (
         max_tokens if max_tokens is not None else selected_spec.configured_output_tokens
     )
+    resolved_reasoning_effort: str | None = None
+    resolved_effort: str | None = None
+    if selected_spec.family in {"openai", "google"}:
+        resolved_reasoning_effort = selected_spec.default_effort
+    elif selected_spec.is_fable and selected_spec.default_effort != "default":
+        resolved_effort = selected_spec.default_effort
     cfg = build_omniroute_live_api_solver(
         provider=selected_spec.family,
         model=selected_spec.wire_model,
         mlflow_tracking_uri=mlflow_tracking_uri,
         omniroute_base_url=omniroute_base_url,
         max_tokens=effective_tokens,
+        reasoning_effort=resolved_reasoning_effort,
+        effort=resolved_effort,
         credits_only_fail_closed=credits_only_fail_closed,
         allow_paid_api_fable=selected_spec.is_fable and allow_paid_api_fable,
         daily_budget_usd=daily_budget_usd,

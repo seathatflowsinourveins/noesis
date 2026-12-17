@@ -57,6 +57,7 @@ from evals.tiers_review_policy import (
     GoogleTierSPreference,
     NoDisjointReviewerFamilyError,
     PaidApiFableGuardReceipt,
+    PaidApiFableRuntimeBudgetGuard,
     normalize_paid_api_fable_model,
     resolve_author_families,
     resolve_tier_s_review_plan,
@@ -674,7 +675,56 @@ def _is_temperature_deprecated_anthropic_model(model: str) -> bool:
     return _ANTHROPIC_DEPRECATED_TEMPERATURE_RE.match(model_family) is not None
 
 
-def resolve_dspy_transport_plan(
+_ALLOWED_DSPY_REASONING_EFFORTS: frozenset[str] = frozenset(
+    {"low", "medium", "high", "xhigh", "max"}
+)
+
+
+def _validate_optional_dspy_reasoning_effort(reasoning_effort: str | None) -> str | None:
+    if reasoning_effort is None:
+        return None
+    if not isinstance(reasoning_effort, str):
+        raise ValueError(f"reasoning_effort must be str or None, got {reasoning_effort!r}")
+    norm = reasoning_effort.strip().lower()
+    if norm not in _ALLOWED_DSPY_REASONING_EFFORTS:
+        raise ValueError(
+            f"reasoning_effort must be one of {sorted(_ALLOWED_DSPY_REASONING_EFFORTS)}, "
+            f"got {reasoning_effort!r}"
+        )
+    return norm
+
+
+class _BudgetGuardedFableLM(dspy.LM):
+    """Fail-closed dspy.LM subclass enforcing cumulative per-call & daily paid-Fable caps."""
+
+    def __init__(
+        self,
+        *args: Any,
+        fable_budget_guard: PaidApiFableRuntimeBudgetGuard,
+        **kwargs: Any,
+    ) -> None:
+        self.fable_budget_guard = fable_budget_guard
+        super().__init__(*args, **kwargs)
+
+    def __call__(self, *args: Any, **kwargs: Any) -> Any:
+        call_max_tokens = kwargs.get("max_tokens", self.kwargs.get("max_tokens"))
+        self.fable_budget_guard.reserve_call(max_output_tokens=call_max_tokens)
+        return super().__call__(*args, **kwargs)
+
+    async def acall(self, *args: Any, **kwargs: Any) -> Any:
+        call_max_tokens = kwargs.get("max_tokens", self.kwargs.get("max_tokens"))
+        self.fable_budget_guard.reserve_call(max_output_tokens=call_max_tokens)
+        return await super().acall(*args, **kwargs)
+
+    def copy(self, **kwargs: Any) -> Any:
+        if "fable_budget_guard" in kwargs:
+            raise PermissionError(
+                "Cannot override or detach fable_budget_guard via dspy.LM.copy() (fail-closed)"
+            )
+        return super().copy(**kwargs)
+
+
+def _resolve_dspy_transport_plan_with_receipt(
     *,
     model: str = DEFAULT_DIRECT_MODEL,
     api_base: str | None = None,
@@ -685,13 +735,15 @@ def resolve_dspy_transport_plan(
     estimated_input_tokens: int = 0,
     transport: str | None = None,
     max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
     credits_only_fail_closed: bool = True,
     allow_paid_api_fable: bool = False,
     tier_s_review: bool = False,
     env: Mapping[str, str] | None = None,
-) -> dict[str, Any]:
-    """Validate and resolve a zero-litellm DSPy 3.5.0 transport plan."""
+) -> tuple[dict[str, Any], PaidApiFableGuardReceipt | None]:
+    """Validate and resolve a zero-litellm DSPy 3.5.0 transport plan plus optional Fable receipt."""
     _assert_credits_only_fail_closed(credits_only_fail_closed)
+    resolved_reasoning_effort = _validate_optional_dspy_reasoning_effort(reasoning_effort)
     validated_daily_budget = _validate_required_daily_budget_usd(daily_budget_usd)
     if per_call_budget_usd is not None:
         if isinstance(per_call_budget_usd, bool) or not isinstance(per_call_budget_usd, Decimal):
@@ -759,6 +811,8 @@ def resolve_dspy_transport_plan(
             "interactive_oauth_admitted": transport_info.interactive_oauth_admitted,
             "fable_permitted": fable_permitted,
         }
+        if resolved_reasoning_effort is not None:
+            plan["reasoning_effort"] = resolved_reasoning_effort
         if fable_receipt is not None:
             plan["daily_budget_usd"] = str(fable_receipt.daily_budget_usd)
             plan["per_call_budget_usd"] = str(fable_receipt.per_call_budget_usd)
@@ -766,7 +820,7 @@ def resolve_dspy_transport_plan(
         elif per_call_budget_usd is not None:
             plan["daily_budget_usd"] = str(validated_daily_budget)
             plan["per_call_budget_usd"] = str(per_call_budget_usd)
-        return plan
+        return plan, fable_receipt
 
     if provider == "google":
         present = [name for name in FORBIDDEN_GOOGLE_KEY_ENV_VARS if name in source]
@@ -777,7 +831,7 @@ def resolve_dspy_transport_plan(
             )
         resolved_base = api_base if api_base is not None else DEFAULT_GOOGLE_API_BASE
         google_base = _validate_google_direct_endpoint(resolved_base)
-        return {
+        google_plan: dict[str, Any] = {
             "transport_mode": BANKED_API_TRANSPORT_DIRECT,
             "provider": provider,
             "canonical_model": canonical_model,
@@ -795,6 +849,9 @@ def resolve_dspy_transport_plan(
             "interactive_oauth_admitted": False,
             "fable_permitted": False,
         }
+        if resolved_reasoning_effort is not None:
+            google_plan["reasoning_effort"] = resolved_reasoning_effort
+        return google_plan, None
 
     resolved_base = (
         api_base
@@ -802,7 +859,7 @@ def resolve_dspy_transport_plan(
         else (DEFAULT_ANTHROPIC_API_BASE if provider == "anthropic" else DEFAULT_OPENAI_API_BASE)
     )
     endpoint = validate_provider_endpoint_url(resolved_base, provider=provider)
-    return {
+    direct_plan: dict[str, Any] = {
         "transport_mode": BANKED_API_TRANSPORT_DIRECT,
         "provider": provider,
         "canonical_model": canonical_model,
@@ -824,6 +881,46 @@ def resolve_dspy_transport_plan(
         "interactive_oauth_admitted": False,
         "fable_permitted": False,
     }
+    if resolved_reasoning_effort is not None:
+        direct_plan["reasoning_effort"] = resolved_reasoning_effort
+    return direct_plan, None
+
+
+def resolve_dspy_transport_plan(
+    *,
+    model: str = DEFAULT_DIRECT_MODEL,
+    api_base: str | None = None,
+    api_key: str | None = None,
+    daily_budget_usd: Decimal | None = DEFAULT_DAILY_BUDGET_USD,
+    per_call_budget_usd: Decimal | None = None,
+    prior_daily_spend_usd: Decimal = Decimal("0"),
+    estimated_input_tokens: int = 0,
+    transport: str | None = None,
+    max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
+    credits_only_fail_closed: bool = True,
+    allow_paid_api_fable: bool = False,
+    tier_s_review: bool = False,
+    env: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Validate and resolve a zero-litellm DSPy 3.5.0 transport plan."""
+    plan, _ = _resolve_dspy_transport_plan_with_receipt(
+        model=model,
+        api_base=api_base,
+        api_key=api_key,
+        daily_budget_usd=daily_budget_usd,
+        per_call_budget_usd=per_call_budget_usd,
+        prior_daily_spend_usd=prior_daily_spend_usd,
+        estimated_input_tokens=estimated_input_tokens,
+        transport=transport,
+        max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
+        credits_only_fail_closed=credits_only_fail_closed,
+        allow_paid_api_fable=allow_paid_api_fable,
+        tier_s_review=tier_s_review,
+        env=env,
+    )
+    return plan
 
 
 def build_direct_dspy_lm(
@@ -837,6 +934,7 @@ def build_direct_dspy_lm(
     estimated_input_tokens: int = 0,
     transport: str | None = BANKED_API_TRANSPORT_DIRECT,
     max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
     credits_only_fail_closed: bool = True,
     allow_paid_api_fable: bool = False,
     tier_s_review: bool = False,
@@ -845,7 +943,7 @@ def build_direct_dspy_lm(
     """Construct a native lm15 (zero-litellm) DSPy LM for direct or loopback omniroute-direct."""
     from dspy.clients.lm import _is_openai_reasoning_model
 
-    plan = resolve_dspy_transport_plan(
+    plan, fable_receipt = _resolve_dspy_transport_plan_with_receipt(
         model=model,
         api_base=api_base,
         api_key=api_key,
@@ -855,6 +953,7 @@ def build_direct_dspy_lm(
         estimated_input_tokens=estimated_input_tokens,
         transport=transport,
         max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
         credits_only_fail_closed=credits_only_fail_closed,
         allow_paid_api_fable=allow_paid_api_fable,
         tier_s_review=tier_s_review,
@@ -877,6 +976,8 @@ def build_direct_dspy_lm(
         kwargs["model_type"] = plan["model_type"]
     if plan["max_tokens"] is not None:
         kwargs["max_tokens"] = plan["max_tokens"]
+    if plan.get("reasoning_effort") is not None:
+        kwargs["reasoning_effort"] = plan["reasoning_effort"]
     if not omit_temperature:
         kwargs["temperature"] = 0.1
     if plan["transport_mode"] == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
@@ -887,6 +988,11 @@ def build_direct_dspy_lm(
         if not cleaned_key:
             raise ValueError("api_key must be non-empty when explicitly provided")
         kwargs["api_key"] = cleaned_key
+    if fable_receipt is not None:
+        return _BudgetGuardedFableLM(
+            fable_budget_guard=PaidApiFableRuntimeBudgetGuard(fable_receipt),
+            **kwargs,
+        )
     return dspy.LM(**kwargs)
 
 
@@ -900,6 +1006,7 @@ def build_omniroute_dspy_lm(
     prior_daily_spend_usd: Decimal = Decimal("0"),
     estimated_input_tokens: int = 0,
     max_tokens: int | None = None,
+    reasoning_effort: str | None = None,
     credits_only_fail_closed: bool = True,
     allow_paid_api_fable: bool = False,
     tier_s_review: bool = False,
@@ -921,6 +1028,7 @@ def build_omniroute_dspy_lm(
         estimated_input_tokens=estimated_input_tokens,
         transport=BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
         max_tokens=max_tokens,
+        reasoning_effort=reasoning_effort,
         credits_only_fail_closed=credits_only_fail_closed,
         allow_paid_api_fable=allow_paid_api_fable,
         tier_s_review=tier_s_review,
@@ -1003,6 +1111,11 @@ def resolve_tier_s_dspy_review_plan(
     effective_tokens = (
         max_tokens if max_tokens is not None else selected_spec.configured_output_tokens
     )
+    resolved_reasoning_effort: str | None = (
+        None
+        if (selected_spec.is_fable and selected_spec.default_effort == "default")
+        else selected_spec.default_effort
+    )
     transport_plan = resolve_dspy_transport_plan(
         model=selected_spec.wire_model,
         api_base=api_base,
@@ -1013,6 +1126,7 @@ def resolve_tier_s_dspy_review_plan(
         estimated_input_tokens=estimated_input_tokens,
         transport=BANKED_API_TRANSPORT_OMNIROUTE_DIRECT,
         max_tokens=effective_tokens,
+        reasoning_effort=resolved_reasoning_effort,
         credits_only_fail_closed=credits_only_fail_closed,
         allow_paid_api_fable=selected_spec.is_fable and allow_paid_api_fable,
         tier_s_review=True,
@@ -1073,6 +1187,7 @@ def build_tier_s_review_dspy_lm(
         prior_daily_spend_usd=prior_daily_spend_usd,
         estimated_input_tokens=estimated_input_tokens,
         max_tokens=tplan["max_tokens"],
+        reasoning_effort=tplan.get("reasoning_effort"),
         credits_only_fail_closed=credits_only_fail_closed,
         allow_paid_api_fable=bool(tplan["fable_permitted"]),
         tier_s_review=True,

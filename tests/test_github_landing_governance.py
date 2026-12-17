@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T09:43:28Z",
+        "measured_at": "2026-12-17T10:31:08Z",
         "base_pair_count": 10635,
         "base_pairs_sha256": "66ae0c6e21edb142e9b6a3d017f49deff1823bc0d170ab1469ec91630a80062d",
         "unchanged_pair_count": 10629,
@@ -5224,6 +5224,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_hold_under_python_dash_o"
             ),
             (
+                "tests/test_w42_tiers_review_policy.py::test_w4_sentinel_paid_fable_cumulative_"
+                "runtime_budget_guard_inspect_and_dspy"
+            ),
+            (
+                "tests/test_w42_tiers_review_policy.py::test_w4_sentinel_tier_s_effort_forwarde"
+                "d_to_inspect_and_dspy_execution_kwargs"
+            ),
+            (
                 "tests/test_wave43_banked_api_failover.py::test_3tier_429_529_402_failover_rele"
                 "ases_reservations_with_zero_overshoot"
             ),
@@ -5352,6 +5360,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "udget_and_promptfoo_live_configs_hardened"
             ),
             (
+                "tests/test_wave43_banked_api_failover.py::test_w4_sentinel_standalone_carbon_p"
+                "r_review_requires_8192_floor"
+            ),
+            (
                 "tests/test_wave43_banked_api_failover.py::test_zero_asserts_in_failover_module"
                 "_and_risk_sha_immutable"
             ),
@@ -5410,12 +5422,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "y"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "e9c7617020d66627be3f5682d3e9381c0575c08ca960c1b8619b06b0a76e6aba",
-        "delta_pairs_sha256": "a3b968101813348173992015a3f68bf5ab39a2e784d622b303fce354663449fd",
+        "junit_xml_sha256": "a18bc6e8d26d965371e2f6c26bc5f7df0240705677a4be60a0ee079c5172f418",
+        "delta_pairs_sha256": "986f93dff8672b4cda4496596bec0f5b8c1a4dab4b699fbcd8cfc1fd38c9dc17",
     },
-    "pair_count": 10744,
-    "pairs_sha256": "af1980d2de5e3a3c59d14bca76c220faaf9ee69b59c58172cbaeb5362e53bc2d",
-    "provenance_sha256": "4bdb21335a2f343f5af0d4c0b60ee2d346376b7be6cc388e6bf636fd41f6d79e",
+    "pair_count": 10747,
+    "pairs_sha256": "5f56f8ea3a9a07cd287d0638cbd2d6c87826828a12a28a9eda0971f97ce8886e",
+    "provenance_sha256": "5d90a05308fe2ce858f6cdaa12f695ca94de91c29428af2bf91b744967fcd8e0",
 }
 
 
