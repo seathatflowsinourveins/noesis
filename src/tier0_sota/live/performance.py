@@ -50,12 +50,14 @@ from tier0_sota.live.genai_model_labels import (
 )
 from tier0_sota.live.paper_farm import (
     _NY_TZ,
+    ADOPTED_EXTERNAL_RESIDUAL_STATUS,
     ALPACA_LANE_PROFILES,
     IBKR_PAPER_ACCOUNT,
     INTEGRITY_ERROR_PARK_REASON,
     NON_TCA_PARKED_RESOLUTION_REASONS,
     TEST_ORDER_FILL_RESOLUTION_REASONS,
     UNATTRIBUTABLE_FILL_RESOLUTION_REASONS,
+    UNATTRIBUTED_LEGACY_EXIT_STATUS,
     _duckdb_filename,
     count_non_tca_resolved_parked_fills,
     daily_fuse_tripped,
@@ -414,6 +416,7 @@ PRE_ANCHOR_NO_FILLS = "NO_PRE_ANCHOR_FILLS"
 PRE_ANCHOR_NO_FLAT_ANCHOR = "NO_FLAT_ANCHOR"
 ANCHORED_CLASSIFIED_TEST_FILL = "classified_test_fill"
 ANCHORED_ADOPTED_TEST_EXIT_RESIDUAL = "adopted_test_exit_residual"
+ANCHORED_ADOPTED_EXTERNAL_RESIDUAL = "adopted_external_residual"
 # Share deltas at or below this are floating-point dust, not a divergence.
 INVENTORY_PARITY_DUST_SHARES = Decimal("0.000001")
 # A naive ledger timestamp carries no offset; it is placed before the anchor only when it is
@@ -636,6 +639,17 @@ def compute_anchored_lane_accounting(
                 else:
                     partial_exclusion_match = True
                 break
+        if (
+            classification is None
+            and not partial_exclusion_match
+            and (
+                str(row.get("attribution_status") or "").strip().lower()
+                == ADOPTED_EXTERNAL_RESIDUAL_STATUS
+                or str(row.get("owner_client_order_id") or "").strip().startswith("adopted-")
+            )
+        ):
+            classification = ANCHORED_ADOPTED_EXTERNAL_RESIDUAL
+            audit_ref = "ITEM-1027"
         if (
             classification is None
             and not partial_exclusion_match
@@ -971,6 +985,8 @@ _ANCHOR_LEDGER_COLUMNS: tuple[str, ...] = (
     "fill_price",
     "commission_usd",
     "borrow_fee_usd",
+    "attribution_status",
+    "owner_client_order_id",
 )
 
 
@@ -1319,23 +1335,41 @@ def _populate_duckdb_counts(
             ovr_flag = bool(_col(row, "taken_under_paper_breaker_override", False))
             if ovr_flag:
                 override_fills_n += 1
-            fill_details.append(
-                {
-                    "ts_utc": str(_col(row, "ts_utc") or ""),
-                    "account": str(_col(row, "account", "") or ""),
-                    "broker_order_id": str(_col(row, "broker_order_id") or ""),
-                    "symbol": str(_col(row, "symbol") or "").strip().upper(),
-                    "side": str(_col(row, "side") or "").strip().upper(),
-                    "filled_qty": _to_dec(qty_v) if qty_v is not None else Decimal("1"),
-                    "fill_price": _to_dec(fpx_v) if fpx_v is not None else _DEC_ZERO,
-                    "execution_bps": _to_dec(exec_v) if exec_v is not None else _DEC_ZERO,
-                    "delay_bps": _to_dec(delay_v) if delay_v is not None else _DEC_ZERO,
-                    "commission_usd": _to_dec(comm_v) if comm_v is not None else _DEC_ZERO,
-                    "borrow_fee_usd": _to_dec(borrow_v) if borrow_v is not None else _DEC_ZERO,
-                    "is_bps": is_d,
-                    "taken_under_paper_breaker_override": ovr_flag,
-                }
+            attr_status_raw = _col(row, "attribution_status")
+            attr_status = (
+                str(attr_status_raw).strip().lower()
+                if isinstance(attr_status_raw, str) and attr_status_raw.strip()
+                else None
             )
+            owner_cid_raw = _col(row, "owner_client_order_id")
+            owner_cid = (
+                str(owner_cid_raw).strip()
+                if isinstance(owner_cid_raw, str) and owner_cid_raw.strip()
+                else None
+            )
+            is_adopted_residual = attr_status == ADOPTED_EXTERNAL_RESIDUAL_STATUS or (
+                owner_cid is not None and owner_cid.startswith("adopted-")
+            )
+            if not is_adopted_residual:
+                fill_details.append(
+                    {
+                        "ts_utc": str(_col(row, "ts_utc") or ""),
+                        "account": str(_col(row, "account", "") or ""),
+                        "broker_order_id": str(_col(row, "broker_order_id") or ""),
+                        "symbol": str(_col(row, "symbol") or "").strip().upper(),
+                        "side": str(_col(row, "side") or "").strip().upper(),
+                        "filled_qty": _to_dec(qty_v) if qty_v is not None else Decimal("1"),
+                        "fill_price": _to_dec(fpx_v) if fpx_v is not None else _DEC_ZERO,
+                        "execution_bps": _to_dec(exec_v) if exec_v is not None else _DEC_ZERO,
+                        "delay_bps": _to_dec(delay_v) if delay_v is not None else _DEC_ZERO,
+                        "commission_usd": _to_dec(comm_v) if comm_v is not None else _DEC_ZERO,
+                        "borrow_fee_usd": _to_dec(borrow_v) if borrow_v is not None else _DEC_ZERO,
+                        "is_bps": is_d,
+                        "taken_under_paper_breaker_override": ovr_flag,
+                        "attribution_status": attr_status,
+                        "unattributed_legacy_exit": attr_status == UNATTRIBUTED_LEGACY_EXIT_STATUS,
+                    }
+                )
             anchor_rows.append({name: _col(row, name) for name in _ANCHOR_LEDGER_COLUMNS})
         out["anchor_ledger_rows"] = anchor_rows
         out["tca_null_is_fills_count"] = null_is_n
@@ -1790,6 +1824,179 @@ def _live_quantity(raw: Any, *, absolute: bool = False) -> float | None:
     return value if 0 <= value < float("inf") else None
 
 
+def _live_nonneg_int(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw >= 0 else None
+    if isinstance(raw, float) and math.isfinite(raw) and raw >= 0.0 and raw.is_integer():
+        return int(raw)
+    return None
+
+
+def _is_paper_lane_doc(doc: Mapping[str, Any]) -> bool:
+    if doc.get("paper_only") is True:
+        return True
+    env = doc.get("environment")
+    return isinstance(env, str) and env.strip().upper() == "PAPER"
+
+
+def _collect_live_executor_hold_state(
+    manifest_dir: Path,
+    observer_doc: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Read live executor hold/coverage state from its existing published manifests.
+
+    Reads ``lossless_coverage_manifest.json`` and ``paper_farm_execution_status.json``
+    from the live manifest directory (falling back to ``observer_doc["entry_hold"]`` only
+    when neither live executor file is present) so Prometheus/OTel export never reports 0
+    unprotected shares while the executor holds entries and never drops sub-scrape holds.
+    """
+    raw_cov = _read_json_safe(
+        _resolve_live_manifest_file(manifest_dir, "lossless_coverage_manifest.json")
+    )
+    raw_exec = _read_json_safe(
+        _resolve_live_manifest_file(manifest_dir, "paper_farm_execution_status.json")
+    )
+    cov_doc = raw_cov if raw_cov and not _is_paper_lane_doc(raw_cov) else {}
+    exec_doc = raw_exec if raw_exec and not _is_paper_lane_doc(raw_exec) else {}
+
+    cov_ts = _parse_receipt_iso_utc(cov_doc.get("generated_at_utc"))
+    exec_ts = _parse_receipt_iso_utc(exec_doc.get("generated_at_utc"))
+    obs_ts = _parse_receipt_iso_utc(observer_doc.get("generated_at_utc"))
+
+    cov_hold = cov_doc.get("entry_hold") if isinstance(cov_doc.get("entry_hold"), dict) else None
+    exec_hold = exec_doc.get("entry_hold") if isinstance(exec_doc.get("entry_hold"), dict) else None
+    obs_hold = (
+        observer_doc.get("entry_hold") if isinstance(observer_doc.get("entry_hold"), dict) else None
+    )
+
+    selected_hold: dict[str, Any] | None = None
+    hold_generated_at: str | None = None
+    holds_total: int | None = None
+
+    if cov_hold is not None and exec_hold is not None:
+        if cov_ts is not None and exec_ts is not None and exec_ts > cov_ts:
+            selected_hold = exec_hold
+            hold_generated_at = str(exec_doc.get("generated_at_utc"))
+            holds_total = _live_nonneg_int(exec_hold.get("holds_total"))
+        elif cov_ts is not None and exec_ts is not None and cov_ts > exec_ts:
+            selected_hold = cov_hold
+            hold_generated_at = str(cov_doc.get("generated_at_utc"))
+            holds_total = _live_nonneg_int(cov_hold.get("holds_total"))
+        else:
+            # Tied or missing timestamps: fail closed toward an open hold and higher count.
+            if exec_hold.get("held") is True and cov_hold.get("held") is not True:
+                selected_hold = exec_hold
+                hold_generated_at = (
+                    str(exec_doc.get("generated_at_utc"))
+                    if isinstance(exec_doc.get("generated_at_utc"), str)
+                    else None
+                )
+            else:
+                selected_hold = cov_hold
+                hold_generated_at = (
+                    str(cov_doc.get("generated_at_utc"))
+                    if isinstance(cov_doc.get("generated_at_utc"), str)
+                    else None
+                )
+            counts = [
+                n
+                for n in (
+                    _live_nonneg_int(cov_hold.get("holds_total")),
+                    _live_nonneg_int(exec_hold.get("holds_total")),
+                )
+                if n is not None
+            ]
+            holds_total = max(counts) if counts else None
+    elif cov_hold is not None:
+        selected_hold = cov_hold
+        hold_generated_at = (
+            str(cov_doc.get("generated_at_utc"))
+            if isinstance(cov_doc.get("generated_at_utc"), str)
+            else None
+        )
+        holds_total = _live_nonneg_int(cov_hold.get("holds_total"))
+    elif exec_hold is not None:
+        selected_hold = exec_hold
+        hold_generated_at = (
+            str(exec_doc.get("generated_at_utc"))
+            if isinstance(exec_doc.get("generated_at_utc"), str)
+            else None
+        )
+        holds_total = _live_nonneg_int(exec_hold.get("holds_total"))
+    elif obs_hold is not None:
+        selected_hold = obs_hold
+        hold_generated_at = (
+            str(observer_doc.get("generated_at_utc"))
+            if isinstance(observer_doc.get("generated_at_utc"), str)
+            else None
+        )
+        holds_total = _live_nonneg_int(obs_hold.get("holds_total"))
+
+    if holds_total is None and selected_hold is not None:
+        holds_total = _live_nonneg_int(selected_hold.get("holds_total"))
+
+    hold_active: bool | None = None
+    if selected_hold is not None and isinstance(selected_hold.get("held"), bool):
+        hold_active = selected_hold["held"]
+
+    raw_exec_cov = exec_doc.get("lossless_coverage")
+    exec_cov_sub: dict[str, Any] = raw_exec_cov if isinstance(raw_exec_cov, dict) else {}
+    exec_cov_ts = _parse_receipt_iso_utc(exec_cov_sub.get("generated_at_utc"))
+    cov_src: Mapping[str, Any] = cov_doc
+    if not cov_doc or (
+        exec_cov_sub and exec_cov_ts is not None and (cov_ts is None or exec_cov_ts > cov_ts)
+    ):
+        cov_src = exec_cov_sub
+
+    exec_unprotected = _live_quantity(cov_src.get("unprotected_shares_count"))
+    exec_total_shares = _live_quantity(cov_src.get("position_shares_total"))
+    native_prot = _live_quantity(cov_src.get("natively_protected_shares"))
+    synth_prot = _live_quantity(cov_src.get("synthetically_supervised_shares"))
+    exec_protected_shares: float | None = None
+    if native_prot is not None or synth_prot is not None:
+        exec_protected_shares = (native_prot or 0.0) + (synth_prot or 0.0)
+
+    exec_open_positions: int | None = None
+    raw_table = cov_doc.get("share_protection_table")
+    if isinstance(raw_table, list):
+        exec_open_positions = len([row for row in raw_table if isinstance(row, Mapping)])
+    elif isinstance(exec_doc.get("active_positions"), list):
+        exec_open_positions = len(
+            [row for row in exec_doc["active_positions"] if isinstance(row, Mapping)]
+        )
+    if (
+        hold_active is True
+        and (exec_open_positions is None or exec_open_positions == 0)
+        and selected_hold is not None
+        and isinstance(selected_hold.get("positions"), list)
+        and len(selected_hold["positions"]) > 0
+    ):
+        exec_open_positions = len(selected_hold["positions"])
+
+    if hold_generated_at is None:
+        for cand_ts, cand_raw in (
+            (cov_ts, cov_doc.get("generated_at_utc")),
+            (exec_ts, exec_doc.get("generated_at_utc")),
+            (obs_ts, observer_doc.get("generated_at_utc")),
+        ):
+            if cand_ts is not None and isinstance(cand_raw, str):
+                hold_generated_at = cand_raw
+                break
+
+    return {
+        "present": bool(cov_doc or exec_doc),
+        "generated_at_utc": hold_generated_at,
+        "hold_active": hold_active,
+        "holds_total": holds_total,
+        "unprotected_shares_count": exec_unprotected,
+        "open_positions_count": exec_open_positions,
+        "total_open_shares": exec_total_shares,
+        "protected_shares_count": exec_protected_shares,
+    }
+
+
 def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
     """Summarize the observer snapshot. Missing observations stay unknown."""
     doc = _read_json_safe(manifest_dir / "live_account_tier1_telemetry_manifest.json")
@@ -1896,6 +2103,8 @@ def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
                 }
             )
 
+    executor_hold = _collect_live_executor_hold_state(manifest_dir, doc)
+
     return {
         "present": bool(doc),
         "read_only": doc.get("read_only"),
@@ -1911,6 +2120,7 @@ def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
         "extended_hours_protected_ratio": ratio,
         "all_shares_protected": all_protected,
         "open_positions": per_sym_positions,
+        "executor_hold": executor_hold,
     }
 
 
@@ -2173,21 +2383,153 @@ def _collect_persymbol_telemetry(
     }
 
 
-def _live_coverage_gauges(manifest: dict[str, Any]) -> dict[str, float]:
-    """Use NaN for unknown observations, including archived missing-manifest defaults."""
+_LIVE_COVERAGE_STATES: tuple[str, ...] = (
+    "protected",
+    "unprotected",
+    "hold_unprotected",
+    "source_disagreement",
+    "unknown",
+)
+
+
+def _live_coverage_metrics(manifest: dict[str, Any]) -> tuple[dict[str, float], str, int]:
+    """Reconcile broker observer telemetry with live executor hold state for Prometheus/OTel.
+
+    Conventions:
+    - Existing ``performance.py`` convention: ``NaN`` denotes unknown scalar gauge values.
+    - Prometheus instrumentation practices (https://prometheus.io/docs/practices/instrumentation/):
+      gauges represent current state (never asserting ``0`` unprotected shares while an
+      executor hold is active, and surfacing broker-vs-executor disagreement via ``NaN`` +
+      the explicit labeled ``tier0_live_coverage_state`` enum gauge), while a monotonic
+      counter (``tier0_live_protective_holds_total``) records hold episodes so holds shorter
+      than the scrape interval remain visible via ``increase()``.
+    """
     source = manifest.get("live_tier1_telemetry")
     telemetry = source if isinstance(source, dict) else {}
-    present = telemetry.get("present") is True
-    values = {"telemetry_present": float(present)}
-    for key in (
-        "unprotected_shares_count",
-        "extended_hours_protected_ratio",
-        "open_positions_count",
-        "all_shares_protected",
-    ):
-        value = telemetry.get(key) if present else None
-        values[key] = float(value) if value is not None else float("nan")
-    return values
+    obs_present = telemetry.get("present") is True
+    raw_exec = telemetry.get("executor_hold")
+    exec_hold = raw_exec if isinstance(raw_exec, dict) else {}
+
+    obs_unprotected = (
+        _live_quantity(telemetry.get("unprotected_shares_count")) if obs_present else None
+    )
+    obs_ratio = (
+        _live_quantity(telemetry.get("extended_hours_protected_ratio")) if obs_present else None
+    )
+    obs_open = _live_quantity(telemetry.get("open_positions_count")) if obs_present else None
+    obs_all_raw = telemetry.get("all_shares_protected") if obs_present else None
+    obs_all_protected: bool | None = obs_all_raw if isinstance(obs_all_raw, bool) else None
+
+    hold_active_raw = exec_hold.get("hold_active")
+    hold_active: bool | None = hold_active_raw if isinstance(hold_active_raw, bool) else None
+    holds_total = _live_nonneg_int(exec_hold.get("holds_total")) or 0
+    exec_unprotected = _live_quantity(exec_hold.get("unprotected_shares_count"))
+    exec_open = _live_quantity(exec_hold.get("open_positions_count"))
+    exec_total = _live_quantity(exec_hold.get("total_open_shares"))
+    exec_protected = _live_quantity(exec_hold.get("protected_shares_count"))
+
+    obs_ts = _parse_receipt_iso_utc(telemetry.get("generated_at_utc")) if obs_present else None
+    exec_ts = _parse_receipt_iso_utc(exec_hold.get("generated_at_utc"))
+    observer_predates_executor = obs_ts is not None and exec_ts is not None and obs_ts < exec_ts
+
+    nan = float("nan")
+    values: dict[str, float] = {
+        "telemetry_present": float(obs_present),
+        "unprotected_shares_count": (
+            float(obs_unprotected) if obs_unprotected is not None else nan
+        ),
+        "extended_hours_protected_ratio": float(obs_ratio) if obs_ratio is not None else nan,
+        "open_positions_count": float(obs_open) if obs_open is not None else nan,
+        "all_shares_protected": (
+            float(obs_all_protected) if obs_all_protected is not None else nan
+        ),
+        "protective_hold_active": float(hold_active) if hold_active is not None else nan,
+    }
+
+    exec_reports_gap = hold_active is True or (
+        exec_unprotected is not None and exec_unprotected > 0.0
+    )
+    if exec_reports_gap:
+        # Broker observer disagrees when it has a contemporaneous (or untimestamped) snapshot
+        # asserting 0 open positions, 0 unprotected shares, or all-protected while the executor
+        # reports an open protective hold or unprotected shares.
+        obs_asserts_clear = obs_present and (
+            obs_unprotected == 0.0 or obs_open == 0.0 or obs_all_protected is True
+        )
+        if obs_asserts_clear and not observer_predates_executor:
+            values["unprotected_shares_count"] = nan
+            values["extended_hours_protected_ratio"] = nan
+            values["open_positions_count"] = nan
+            values["all_shares_protected"] = nan
+            return values, "source_disagreement", holds_total
+
+        obs_current_unprot = (
+            obs_unprotected
+            if obs_present and not observer_predates_executor and obs_unprotected is not None
+            else None
+        )
+        obs_current_open = (
+            obs_open
+            if obs_present and not observer_predates_executor and obs_open is not None
+            else None
+        )
+        if exec_unprotected is not None and exec_unprotected > 0.0:
+            eff_unprot = (
+                max(exec_unprotected, obs_current_unprot)
+                if obs_current_unprot is not None
+                else exec_unprotected
+            )
+        elif obs_current_unprot is not None and obs_current_unprot > 0.0:
+            eff_unprot = obs_current_unprot
+        else:
+            # Active hold without a known positive share count: never report 0.
+            eff_unprot = nan
+
+        if exec_open is not None and exec_open > 0.0:
+            eff_open = (
+                max(exec_open, obs_current_open) if obs_current_open is not None else exec_open
+            )
+        elif obs_current_open is not None and obs_current_open > 0.0:
+            eff_open = obs_current_open
+        else:
+            eff_open = nan
+
+        if (
+            obs_present
+            and not observer_predates_executor
+            and obs_ratio is not None
+            and obs_current_unprot is not None
+            and obs_current_unprot > 0.0
+        ):
+            eff_ratio = obs_ratio
+        elif exec_total is not None and exec_total > 0.0 and exec_protected is not None:
+            eff_ratio = round(min(exec_total, exec_protected) / exec_total, 6)
+        else:
+            eff_ratio = nan
+
+        values["unprotected_shares_count"] = eff_unprot
+        values["open_positions_count"] = eff_open
+        values["extended_hours_protected_ratio"] = eff_ratio
+        values["all_shares_protected"] = 0.0
+        if math.isnan(eff_unprot):
+            state = "unknown"
+        elif hold_active is True:
+            state = "hold_unprotected"
+        else:
+            state = "unprotected"
+        return values, state, holds_total
+
+    if not obs_present or obs_unprotected is None or obs_all_protected is None:
+        return values, "unknown", holds_total
+    if obs_unprotected > 0.0 or obs_all_protected is False:
+        return values, "unprotected", holds_total
+    return values, "protected", holds_total
+
+
+def _live_coverage_gauges(manifest: dict[str, Any]) -> dict[str, float]:
+    """Use NaN for unknown observations, including archived missing-manifest defaults."""
+    gauges, _, _ = _live_coverage_metrics(manifest)
+    return gauges
 
 
 # Per-lane keys of the Audit 799 completeness block that are published in the manifests (the
@@ -2418,6 +2760,122 @@ def build_combined_realized_pnl_completeness(
         ),
         "realized_pnl_completeness_verified": not blockers,
         "realized_pnl_completeness_blockers": blockers,
+    }
+
+
+def verify_matched_publication_pair(
+    manifest_dir: Path,
+    *,
+    accounts: Sequence[str] = tuple(ALPACA_LANE_PROFILES),
+) -> dict[str, Any]:
+    """Verify that the performance manifest and every lane status share one generation id.
+
+    Fail-closed: refuses whenever ``publication_generation_id`` is missing, empty, or
+    disagrees between ``paper_farm_live_performance_manifest.json``, any lane status file,
+    or its ``per_lane[acct]`` mirror.
+    """
+    base = Path(manifest_dir)
+    perf = _read_json_safe(base / "paper_farm_live_performance_manifest.json")
+    perf_gen_raw = perf.get("publication_generation_id")
+    perf_gen = (
+        perf_gen_raw.strip() if isinstance(perf_gen_raw, str) and perf_gen_raw.strip() else None
+    )
+    if perf_gen is None:
+        return {
+            "ok": False,
+            "reason": "publication_generation_missing",
+            "publication_generation_id": None,
+            "mismatched_lanes": list(accounts),
+        }
+    per_lane = perf.get("per_lane")
+    per_lane_map = per_lane if isinstance(per_lane, Mapping) else {}
+    mismatched: list[str] = []
+    missing_lanes: list[str] = []
+    for acct in accounts:
+        lane_doc = _read_json_safe(base / f"{acct.lower()}_live_automation_status.json")
+        lane_gen_raw = lane_doc.get("publication_generation_id")
+        lane_gen = (
+            lane_gen_raw.strip() if isinstance(lane_gen_raw, str) and lane_gen_raw.strip() else None
+        )
+        proof_doc = per_lane_map.get(acct)
+        proof_gen_raw = (
+            proof_doc.get("publication_generation_id") if isinstance(proof_doc, Mapping) else None
+        )
+        proof_gen = (
+            proof_gen_raw.strip()
+            if isinstance(proof_gen_raw, str) and proof_gen_raw.strip()
+            else None
+        )
+        if lane_gen is None or proof_gen is None:
+            missing_lanes.append(acct)
+            mismatched.append(acct)
+        elif lane_gen != perf_gen or proof_gen != perf_gen:
+            mismatched.append(acct)
+    if mismatched:
+        reason = (
+            "publication_generation_missing"
+            if len(missing_lanes) == len(mismatched)
+            else "publication_generation_mismatch"
+        )
+        return {
+            "ok": False,
+            "reason": reason,
+            "publication_generation_id": perf_gen,
+            "mismatched_lanes": mismatched,
+        }
+    return {
+        "ok": True,
+        "reason": "ok",
+        "publication_generation_id": perf_gen,
+        "mismatched_lanes": [],
+    }
+
+
+def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> dict[str, Any]:
+    """Surface ``entry_hold.positions`` and ``unprotected_reason`` from supervisor & coverage."""
+    raw_eh = worker.get("entry_hold")
+    eh = raw_eh if isinstance(raw_eh, Mapping) else {}
+    positions: list[str] = [str(p).strip() for p in (eh.get("positions") or ()) if str(p).strip()]
+    reasons_by_pos: dict[str, str] = {}
+    raw_reasons = eh.get("unprotected_reasons")
+    if isinstance(raw_reasons, Mapping):
+        for k, v in raw_reasons.items():
+            key_s = str(k).strip()
+            val_s = str(v).strip() if v is not None else ""
+            if key_s and val_s:
+                reasons_by_pos[key_s] = val_s
+    coverage = _read_json_safe(manifest_dir / "lossless_coverage_manifest.json")
+    if not positions and isinstance(coverage.get("entry_hold_positions"), list):
+        positions = [str(p).strip() for p in coverage["entry_hold_positions"] if str(p).strip()]
+    pos_set = set(positions)
+    table = coverage.get("share_protection_table")
+    if isinstance(table, list):
+        for row in table:
+            if not isinstance(row, Mapping):
+                continue
+            key_s = (
+                f"{str(row.get('account') or '').strip()}:{str(row.get('symbol') or '').strip()}"
+            )
+            if pos_set and key_s not in pos_set:
+                continue
+            raw_r = row.get("unprotected_reason") or row.get("owner_criterion_held_transition")
+            if raw_r is not None and str(raw_r).strip() and key_s not in reasons_by_pos:
+                reasons_by_pos[key_s] = str(raw_r).strip()
+    unique_reasons = sorted(set(reasons_by_pos.values()))
+    summary_reason: str | None = (
+        unique_reasons[0]
+        if len(unique_reasons) == 1
+        else (", ".join(unique_reasons) if unique_reasons else None)
+    )
+    return {
+        "held": bool(eh.get("held") is True),
+        "cause": eh.get("cause"),
+        "since_utc": eh.get("since_utc"),
+        "positions": positions,
+        "unprotected_reason": summary_reason,
+        "unprotected_reasons": dict(sorted(reasons_by_pos.items())),
+        "holds_total": int(eh.get("holds_total") or 0),
+        "last_cleared_utc": eh.get("last_cleared_utc"),
     }
 
 
@@ -2831,6 +3289,7 @@ class PaperPerformanceAggregator:
         live_positions_checked_at_utc: Mapping[str, datetime | str] | None = None,
         flat_anchors: Mapping[str, datetime | str | None] | None = None,
         anchored_exclusions: Sequence[AnchoredFillExclusion] | None = None,
+        publication_generation_id: str | None = None,
     ) -> dict[str, Any]:
         metrics, samples = self._collect_lane_with_samples(
             account,
@@ -2860,6 +3319,7 @@ class PaperPerformanceAggregator:
         live_positions_checked_at_utc: Mapping[str, datetime | str] | None = None,
         flat_anchors: Mapping[str, datetime | str | None] | None = None,
         anchored_exclusions: Sequence[AnchoredFillExclusion] | None = None,
+        publication_generation_id: str | None = None,
     ) -> dict[str, Any]:
         """Aggregate the lanes into the performance manifest and the FINOS export.
 
@@ -3230,8 +3690,15 @@ class PaperPerformanceAggregator:
         # Audit 799: anchored accounting, broker-vs-ledger inventory parity and the fail-closed
         # completeness verdict, per lane and combined. Additive: every figure above keeps its
         # meaning (the whole ledger, pre-anchor rows included).
+        resolved_pub_gen = (
+            publication_generation_id.strip()
+            if isinstance(publication_generation_id, str) and publication_generation_id.strip()
+            else None
+        )
         for acct, block in completeness_blocks.items():
             lanes[acct].update(_public_completeness_fields(block))
+            if resolved_pub_gen is not None and acct in ALPACA_LANE_PROFILES:
+                lanes[acct]["publication_generation_id"] = resolved_pub_gen
         combined_completeness = build_combined_realized_pnl_completeness(completeness_blocks)
         combined.update(combined_completeness)
         if combined_completeness["realized_pnl_completeness_verified"] is not True:
@@ -3291,14 +3758,23 @@ class PaperPerformanceAggregator:
             expected_source_ids=eff_source_ids,
             expected_content_sha256=eff_expected_sha,
         )
+        entry_hold_surface = _build_entry_hold_surface(self.manifest_dir, worker)
         manifest: dict[str, Any] = {
             "schema_version": "tier0.paper-farm-live-performance.v1",
             "generated_at_utc": now_iso,
+            **(
+                {"publication_generation_id": resolved_pub_gen}
+                if resolved_pub_gen is not None
+                else {}
+            ),
             "paper_only": True,
             "live_execution_enabled": False,
             "paper_live_deployed": deployed,
             "paper_live_deployed_blockers": deployed_blockers,
             "execution_status": worker.get("status"),
+            "entry_hold": entry_hold_surface,
+            "entry_hold_positions": list(entry_hold_surface["positions"]),
+            "unprotected_reason": entry_hold_surface["unprotected_reason"],
             "alpaca_venue_profile": alpaca_vp,
             "combined_max_rpm": combined_max_rpm,
             "configured_max_rpm": configured_max_rpm,
@@ -4018,15 +4494,36 @@ def export_prometheus_metrics(
         registry=reg,
     ).set(float(tv_doc.get("staged_alert_stale_count") or 0))
 
-    live_gauges = _live_coverage_gauges(manifest)
+    live_gauges, live_coverage_state, live_holds_total = _live_coverage_metrics(manifest)
     for key, description in (
         ("telemetry_present", "Whether a readable Tier-1 broker observer manifest is present"),
         ("unprotected_shares_count", "Live shares lacking active protective stop coverage"),
         ("extended_hours_protected_ratio", "Live share coverage ratio from extended-hours stops"),
         ("open_positions_count", "Live account open positions count"),
         ("all_shares_protected", "Live account coverage (1=all shares protected, 0=gap)"),
+        (
+            "protective_hold_active",
+            "Live executor protection-gap entry hold active (1=held, 0=clear, NaN=unknown)",
+        ),
     ):
         Gauge(f"tier0_live_{key}", description, registry=reg).set(live_gauges[key])
+
+    g_live_cov_state = Gauge(
+        "tier0_live_coverage_state",
+        "Live Tier-1 observer/executor coverage agreement state (1=active, 0=inactive)",
+        ("state",),
+        registry=reg,
+    )
+    for state_name in _LIVE_COVERAGE_STATES:
+        g_live_cov_state.labels(state_name).set(1.0 if state_name == live_coverage_state else 0.0)
+
+    c_live_holds = Counter(
+        "tier0_live_protective_holds_total",
+        "Monotonic count of live executor protective entry-hold episodes",
+        registry=reg,
+    )
+    if live_holds_total > 0:
+        c_live_holds.inc(float(live_holds_total))
 
     _emit_persymbol_prometheus_gauges(manifest, reg)
 
@@ -4666,8 +5163,18 @@ def record_otel_metrics(
         )
 
         t1_attrs = {"lane": "live", "tier": "tier1_read_only"}
-        for key, value in _live_coverage_gauges(manifest).items():
+        live_gauges_ot, live_cov_state_ot, live_holds_total_ot = _live_coverage_metrics(manifest)
+        for key, value in live_gauges_ot.items():
             meter.create_gauge(f"tier0.live.{key}", unit="").set(value, t1_attrs)
+        g_live_cov_state_ot = meter.create_gauge("tier0.live.coverage_state", unit="")
+        for state_name in _LIVE_COVERAGE_STATES:
+            g_live_cov_state_ot.set(
+                1.0 if state_name == live_cov_state_ot else 0.0,
+                {**t1_attrs, "state": state_name},
+            )
+        meter.create_counter("tier0.live.protective_holds_total", unit="1").add(
+            live_holds_total_ot, t1_attrs
+        )
 
         _emit_persymbol_otel_gauges(manifest, meter)
         _emit_catalyst_otel_gauges(manifest, meter)
@@ -6075,6 +6582,7 @@ def aggregate_paper_farm_performance(
     live_positions_checked_at_utc: Mapping[str, datetime | str] | None = None,
     flat_anchors: Mapping[str, datetime | str | None] | None = None,
     anchored_exclusions: Sequence[AnchoredFillExclusion] | None = None,
+    publication_generation_id: str | None = None,
 ) -> dict[str, Any]:
     """Aggregate Paper Farm performance manifest, TCA summary, FINOS/OpenBB & telemetry."""
     return PaperPerformanceAggregator(manifest_dir, duckdb_glob=duckdb_glob).aggregate(
@@ -6092,6 +6600,7 @@ def aggregate_paper_farm_performance(
         live_positions_checked_at_utc=live_positions_checked_at_utc,
         flat_anchors=flat_anchors,
         anchored_exclusions=anchored_exclusions,
+        publication_generation_id=publication_generation_id,
     )
 
 

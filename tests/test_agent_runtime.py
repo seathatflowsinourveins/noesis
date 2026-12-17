@@ -587,7 +587,7 @@ def test_lane_roles_mcp_tools_stay_within_lane_profiles() -> None:
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     assert "claude-lane" in just_text and "--strict-mcp-config" in just_text
     assert "claude-lane-research" in just_text and "--with-plugins" in just_text
-    assert "codex-review" in just_text and "alias review-codex := codex-review" in just_text
+    assert "alias review-codex := codex-review" in just_text
     assert (
         "codex exec --sandbox read-only --strict-config -c mcp_servers.edgartools.enabled=false"
         in just_text
@@ -969,6 +969,7 @@ def test_claude_enabled_mcpjson_servers_and_cross_runtime_just_recipes(
     ):
         assert just_text.count(recipe_sig) == 2, f"Expected [unix]+[windows] for {recipe_sig}"
     assert "alias review-codex := codex-review" in just_text
+    assert 'review-codex-diff base="origin/main":' in just_text
     assert '[script("uv", "run", "--no-sync", "python")]' in just_text
     assert '[script("bash", "-euo", "pipefail")]' in just_text
     # Ensure zero shell string interpolation of user parameters in the 12 cross-runtime recipes.
@@ -2069,6 +2070,7 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
     )
     for name, body in (
         ("orca-ide", orca_stub),
+        ("orca", orca_stub),  # The native macOS recipe uses orca.
         ("codex", codex_stub),
         ("agy", agy_audit_stub),
     ):
@@ -2175,7 +2177,7 @@ def test_agy_neon_just_recipes(tmp_path: pathlib.Path) -> None:
     # Docs-only fast path (docs-governance-pytest) enforces NB-2 .test_durations runbook tokens.
     runbook_txt = (REPO_ROOT / "docs" / "AGENT_HARNESS_RUNBOOK.md").read_text(encoding="utf-8")
     for token in (
-        "Hosted Pytest 5-Shard `.test_durations` Regeneration Procedure",
+        "Hosted Pytest 10-Shard `.test_durations` Regeneration Procedure",
         "main_push_green",
         "main_push_green_plus_local_delta",
         "TEST_DURATIONS_PROVENANCE",

@@ -1176,6 +1176,8 @@ def _shortfall_by_entry(
     """
     out: dict[tuple[Any, str], list[Decimal | None]] = {}
     for fill in view.fills:
+        if fill.get("attribution_status") in {"unattributed", "adopted_external_residual"}:
+            continue
         if forward_audit_freeze is not None:
             fill_ts = _parse_utc(fill.get("ts_utc"))
             if fill_ts is None or fill_ts < forward_audit_freeze:
