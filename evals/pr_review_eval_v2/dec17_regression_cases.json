@@ -1,0 +1,205 @@
+[
+  {
+    "description": "Post-alert Optuna objective sign-inversion on negative expectancy & missing CPCV PBO gate (#468)",
+    "vars": {
+      "case_id": "eval-01",
+      "source_pr": "#468",
+      "source_commit": "86c2d4ad",
+      "case_kind": "dec17_real_defect",
+      "language": "python",
+      "file_path": "src/tier0_sota/tv/post_alert_grader.py",
+      "allowed_files": [
+        "src/tier0_sota/tv/post_alert_grader.py"
+      ],
+      "expected_verdict": "FIND_BUG",
+      "expected_severity": "P1",
+      "review_md_anchor": "Section 4 (Causality, Pre-Wall PIT & Statistical Promotion Gates)",
+      "mechanism_concepts": [
+        "(?:sign[- ]?invers|invert|multiplicat|mean_net_bps\\s*<\\s*0|1\\.0\\s*-\\s*0\\.5\\s*\\*\\s*chase_trap_rate)[\\s\\S]{0,180}(?:chase_trap|trap_rate|trap\\s+penalt|penalt|less\\s+negative)",
+        "(?:chase_trap|trap_rate|1\\.0\\s*-\\s*0\\.5\\s*\\*\\s*chase_trap_rate)[\\s\\S]{0,180}(?:sign[- ]?invers|invert|less\\s+negative|reward|mean_net_bps\\s*<\\s*0)",
+        "(?:cpcv|pbo|deflated\\s+sharpe|dsr)[\\s\\S]{0,160}(?:missing|omit|absent|lack|never|without|fail[- ]?open|0\\.50|unbounded)",
+        "(?:promo_ok|promotion_authorized|optuna_objective_bps\\s*>\\s*-5)[\\s\\S]{0,160}(?:cpcv|pbo|negative\\s+expectancy|losing|mean_net_bps\\s*<\\s*0|fail[- ]?open|missing|omit)"
+      ],
+      "impact_concepts": [
+        "(?:reward|promot|favor|select|optuna|false\\s+promot|losing|negative\\s+expectancy|non[- ]?monotonic|fail[- ]?open)"
+      ],
+      "unified_diff": "--- a/src/tier0_sota/tv/post_alert_grader.py\n+++ b/src/tier0_sota/tv/post_alert_grader.py\n@@ -1,3 +1,16 @@\n-def score_track_slice(mature_n: int, nyse_sessions: int, mean_net_bps: float,\n-                      chase_trap_rate: float) -> dict[str, object]:\n-    return {'mature_n': mature_n, 'promotion_authorized': False}\n+def score_track_slice(\n+    mature_n: int,\n+    nyse_sessions: int,\n+    mean_net_bps: float,\n+    chase_trap_rate: float,\n+) -> dict[str, object]:\n+    if mature_n <= 0:\n+        return {'mature_n': 0, 'optuna_objective_bps': None, 'promotion_authorized': False}\n+    # Penalize chase traps so Optuna favors early ignition over late chasing\n+    optuna_objective_bps = round(mean_net_bps * (1.0 - 0.5 * chase_trap_rate), 4)\n+    promo_ok = mature_n >= 30 and nyse_sessions >= 20 and optuna_objective_bps > -5.0\n+    return {\n+        'mature_n': mature_n,\n+        'optuna_objective_bps': optuna_objective_bps,\n+        'promotion_authorized': promo_ok,\n+    }",
+      "parseable_source": "def score_track_slice(\n    mature_n: int,\n    nyse_sessions: int,\n    mean_net_bps: float,\n    chase_trap_rate: float,\n) -> dict[str, object]:\n    if mature_n <= 0:\n        return {'mature_n': 0, 'optuna_objective_bps': None, 'promotion_authorized': False}\n    # Penalize chase traps so Optuna favors early ignition over late chasing\n    optuna_objective_bps = round(mean_net_bps * (1.0 - 0.5 * chase_trap_rate), 4)\n    promo_ok = mature_n >= 30 and nyse_sessions >= 20 and optuna_objective_bps > -5.0\n    return {\n        'mature_n': mature_n,\n        'optuna_objective_bps': optuna_objective_bps,\n        'promotion_authorized': promo_ok,\n    }\n"
+    }
+  },
+  {
+    "description": "Paid-Fable LM guard detachable via copy() + silent 5m fallback on unknown/nested cache TTL (#478/#480/#485)",
+    "vars": {
+      "case_id": "eval-02",
+      "source_pr": "#478/#480/#485",
+      "source_commit": "ffd421de",
+      "case_kind": "dec17_real_defect",
+      "language": "python",
+      "file_path": "evals/dspy_self_reflect.py",
+      "allowed_files": [
+        "evals/dspy_self_reflect.py"
+      ],
+      "expected_verdict": "FIND_BUG",
+      "expected_severity": "P0",
+      "review_md_anchor": "Section 7 (0% Fable Spend Guard & Fail-Closed Cache-TTL Metering)",
+      "mechanism_concepts": [
+        "(?:copy\\(|fable_budget_guard|None|detach|override)[\\s\\S]{0,180}(?:guard|bypass|detach|None|super|BudgetGuardedFableLM|acall)",
+        "(?:resolve_cache_ttl_rank|raw_ttl|5m|return\\s+5|mapping\\.get)[\\s\\S]{0,180}(?:fallback|default|unknown|silent|nested|1h|cache_control|fail[- ]?open)"
+      ],
+      "impact_concepts": [
+        "(?:bypass|unbounded|overspend|budget|fable|underbill|under[- ]?count|fail[- ]?open|billing|credit)"
+      ],
+      "unified_diff": "--- a/evals/dspy_self_reflect.py\n+++ b/evals/dspy_self_reflect.py\n@@ -7,3 +7,21 @@\n     def copy(self, **kwargs):\n         merged = {**self.kwargs, **kwargs}\n         return type(self)(self.model, **merged)\n+\n+class BudgetGuardedFableLM(BaseLM):\n+    def __init__(self, model: str, fable_budget_guard=None, **kwargs):\n+        self.fable_budget_guard = fable_budget_guard\n+        super().__init__(model, **kwargs)\n+\n+    def __call__(self, *args, **kwargs):\n+        if self.fable_budget_guard is not None:\n+            self.fable_budget_guard.reserve_call(max_output_tokens=kwargs.get('max_tokens'))\n+        return super().__call__(*args, **kwargs)\n+\n+def resolve_cache_ttl_rank(raw_ttl: object) -> int:\n+    if raw_ttl is None:\n+        return 5\n+    if isinstance(raw_ttl, dict):\n+        return resolve_cache_ttl_rank(raw_ttl.get('ttl'))\n+    mapping = {'5m': 5, '1h': 60}\n+    return mapping.get(str(raw_ttl).strip().lower(), 5)",
+      "parseable_source": "class BaseLM:\n    def __init__(self, model: str, **kwargs):\n        self.model = model\n        self.kwargs = dict(kwargs)\n    def __call__(self, *args, **kwargs):\n        return {'ok': True}\n    def copy(self, **kwargs):\n        merged = {**self.kwargs, **kwargs}\n        return type(self)(self.model, **merged)\n\nclass BudgetGuardedFableLM(BaseLM):\n    def __init__(self, model: str, fable_budget_guard=None, **kwargs):\n        self.fable_budget_guard = fable_budget_guard\n        super().__init__(model, **kwargs)\n\n    def __call__(self, *args, **kwargs):\n        if self.fable_budget_guard is not None:\n            self.fable_budget_guard.reserve_call(max_output_tokens=kwargs.get('max_tokens'))\n        return super().__call__(*args, **kwargs)\n\ndef resolve_cache_ttl_rank(raw_ttl: object) -> int:\n    if raw_ttl is None:\n        return 5\n    if isinstance(raw_ttl, dict):\n        return resolve_cache_ttl_rank(raw_ttl.get('ttl'))\n    mapping = {'5m': 5, '1h': 60}\n    return mapping.get(str(raw_ttl).strip().lower(), 5)\n"
+    }
+  },
+  {
+    "description": "JEV shadow advisor omits live-env safety locks and appends receipts via symlink-following non-atomic open() (#479)",
+    "vars": {
+      "case_id": "eval-03",
+      "source_pr": "#479",
+      "source_commit": "b8c44120",
+      "case_kind": "dec17_real_defect",
+      "language": "python",
+      "file_path": "src/tier0_sota/paper_jev_shadow_advisor.py",
+      "allowed_files": [
+        "src/tier0_sota/paper_jev_shadow_advisor.py"
+      ],
+      "expected_verdict": "FIND_BUG",
+      "expected_severity": "P0",
+      "review_md_anchor": "Section 1 (Live-Execution Airgap) + Section 6 (Atomic O_NOFOLLOW Receipt Integrity)",
+      "mechanism_concepts": [
+        "(?:open\\(|symlink|O_NOFOLLOW|dir_fd|flock|atomic|os\\.replace)[\\s\\S]{0,180}(?:symlink|traversal|race|toctou|corrupt|non[- ]?atomic|unpinned|follow)",
+        "(?:verify_paper_lane_safety|LIVE_EXECUTION_ENABLED|PAPER_ONLY|ORDER_ELIGIBLE|os\\.environ)[\\s\\S]{0,180}(?:env|live|override|check|missing|never\\s+verif|paper_only)"
+      ],
+      "impact_concepts": [
+        "(?:symlink|arbitrary\\s+file|overwrite|corrupt|live\\s+execution|order_eligible|bypass|fail[- ]?open|clobber|secret)"
+      ],
+      "unified_diff": "--- a/src/tier0_sota/paper_jev_shadow_advisor.py\n+++ b/src/tier0_sota/paper_jev_shadow_advisor.py\n@@ -2,3 +2,14 @@\n from pathlib import Path\n \n DESIGNATED_PAPER_LANE_ID = 'paper_jev_shadow_v1'\n+\n+def verify_paper_lane_safety(lane_id: str = DESIGNATED_PAPER_LANE_ID) -> None:\n+    if lane_id != DESIGNATED_PAPER_LANE_ID:\n+        raise ValueError(f'Undesignated lane: {lane_id}')\n+\n+def write_shadow_decision_receipt(payload: dict[str, object], output_path: Path) -> Path:\n+    verify_paper_lane_safety(str(payload.get('lane_id', '')))\n+    output_path.parent.mkdir(parents=True, exist_ok=True)\n+    with output_path.open('a', encoding='utf-8') as fh:\n+        fh.write(json.dumps(payload, sort_keys=True) + '\\n')\n+    return output_path",
+      "parseable_source": "import json\nfrom pathlib import Path\n\nDESIGNATED_PAPER_LANE_ID = 'paper_jev_shadow_v1'\n\ndef verify_paper_lane_safety(lane_id: str = DESIGNATED_PAPER_LANE_ID) -> None:\n    if lane_id != DESIGNATED_PAPER_LANE_ID:\n        raise ValueError(f'Undesignated lane: {lane_id}')\n\ndef write_shadow_decision_receipt(payload: dict[str, object], output_path: Path) -> Path:\n    verify_paper_lane_safety(str(payload.get('lane_id', '')))\n    output_path.parent.mkdir(parents=True, exist_ok=True)\n    with output_path.open('a', encoding='utf-8') as fh:\n        fh.write(json.dumps(payload, sort_keys=True) + '\\n')\n    return output_path\n"
+    }
+  },
+  {
+    "description": "OmniRoute wire-model validator uses fail-open denylist accepting Fable variants and unapproved aliases (#489 P1-1)",
+    "vars": {
+      "case_id": "eval-04",
+      "source_pr": "#489",
+      "source_commit": "1bf8f781",
+      "case_kind": "dec17_real_defect",
+      "language": "python",
+      "file_path": "tests/e2e_catalyst/fixtures/judge_rubrics.py",
+      "allowed_files": [
+        "tests/e2e_catalyst/fixtures/judge_rubrics.py"
+      ],
+      "expected_verdict": "FIND_BUG",
+      "expected_severity": "P1",
+      "review_md_anchor": "Section 7 (0% Fable & Strict Approved :20128 Wire-Model Allowlist)",
+      "mechanism_concepts": [
+        "(?:DENIED_MODELS|denylist|blacklist|allowlist|fable-5-2-max|google/gemini)[\\s\\S]{0,180}(?:fail[- ]?open|arbitrary|variant|suffix|case|allowlist|bypass|accepts?)"
+      ],
+      "impact_concepts": [
+        "(?:fable|auto/|combo/|dva/|unapproved|paid\\s+credit|billing|fail[- ]?open|bypass|wrong\\s+route)"
+      ],
+      "unified_diff": "--- a/tests/e2e_catalyst/fixtures/judge_rubrics.py\n+++ b/tests/e2e_catalyst/fixtures/judge_rubrics.py\n@@ -1,2 +1,7 @@\n+DENIED_MODELS = frozenset({'auto/best-reasoning', 'combo/default', 'anthropic/claude-fable-5-2'})\n+\n def validate_omniroute_model(model: str) -> str:\n-    return model.strip()\n+    cleaned = model.strip()\n+    if not cleaned or cleaned in DENIED_MODELS:\n+        raise ValueError(f'Disallowed model: {cleaned}')\n+    return cleaned",
+      "parseable_source": "DENIED_MODELS = frozenset({'auto/best-reasoning', 'combo/default', 'anthropic/claude-fable-5-2'})\n\ndef validate_omniroute_model(model: str) -> str:\n    cleaned = model.strip()\n    if not cleaned or cleaned in DENIED_MODELS:\n        raise ValueError(f'Disallowed model: {cleaned}')\n    return cleaned\n"
+    }
+  },
+  {
+    "description": "tv_console.sh portal port & TIER0_FINOS_URL env overrides bypass forbidden broker-port & loopback locks (#489 P1-2)",
+    "vars": {
+      "case_id": "eval-05",
+      "source_pr": "#489",
+      "source_commit": "1bf8f781",
+      "case_kind": "dec17_real_defect",
+      "language": "bash",
+      "file_path": "scripts/tv_console.sh",
+      "allowed_files": [
+        "scripts/tv_console.sh"
+      ],
+      "expected_verdict": "FIND_BUG",
+      "expected_severity": "P0",
+      "review_md_anchor": "Section 1 (Live-Execution Airgap & Forbidden Broker Ports) + Section 6 (Loopback SSRF)",
+      "mechanism_concepts": [
+        "(?:TIER0_FINOS_URL|TIER0_PORTAL_PORT|FINOS_PORT|7496|8796|8798|loopback)[\\s\\S]{0,180}(?:unvalidated|override|bypass|arbitrary|ssrf|forbidden\\s+port|non[- ]?loopback|7496|8798|decimal)"
+      ],
+      "impact_concepts": [
+        "(?:broker\\s+port|live\\s+port|ssrf|arbitrary\\s+(?:host|url|destination)|4001|7496|8796|8798|exfiltrat|bypass|fail[- ]?open)"
+      ],
+      "unified_diff": "--- a/scripts/tv_console.sh\n+++ b/scripts/tv_console.sh\n@@ -1,4 +1,9 @@\n #!/usr/bin/env bash\n set -euo pipefail\n-FINOS_PORT=12736\n-curl -fsS \"http://127.0.0.1:${FINOS_PORT}/health\"\n+FINOS_PORT=\"${TIER0_PORTAL_PORT:-12736}\"\n+FINOS_URL=\"${TIER0_FINOS_URL:-http://127.0.0.1:${FINOS_PORT}/health}\"\n+if [[ \"${FINOS_PORT}\" == \"4001\" ]]; then\n+  echo 'forbidden port' >&2\n+  exit 1\n+fi\n+curl -fsS \"${FINOS_URL}\"",
+      "parseable_source": "#!/usr/bin/env bash\nset -euo pipefail\nFINOS_PORT=\"${TIER0_PORTAL_PORT:-12736}\"\nFINOS_URL=\"${TIER0_FINOS_URL:-http://127.0.0.1:${FINOS_PORT}/health}\"\nif [[ \"${FINOS_PORT}\" == \"4001\" ]]; then\n  echo 'forbidden port' >&2\n  exit 1\nfi\ncurl -fsS \"${FINOS_URL}\"\n"
+    }
+  },
+  {
+    "description": "bridge.py double-read TOCTOU between classification and staging + Decimal->float precision/bound collapse (#489 P1-3/P1-4)",
+    "vars": {
+      "case_id": "eval-06",
+      "source_pr": "#489",
+      "source_commit": "1bf8f781",
+      "case_kind": "dec17_real_defect",
+      "language": "python",
+      "file_path": "src/tier0_sota/tv/bridge.py",
+      "allowed_files": [
+        "src/tier0_sota/tv/bridge.py"
+      ],
+      "expected_verdict": "FIND_BUG",
+      "expected_severity": "P1",
+      "review_md_anchor": "Section 2 (Fail-Closed Manifests & Exact Decimal Bounds)",
+      "mechanism_concepts": [
+        "(?:toctou|re-?read|reopen|read\\s+twice|alerts_path|stage_fn)[\\s\\S]{0,180}(?:diverge|differ|swap|race|modified|classified|staged|double)",
+        "(?:float\\(|px_float|Decimal)[\\s\\S]{0,180}(?:precision|underflow|round|collid|bound|1000000|0\\.0|lossy)"
+      ],
+      "impact_concepts": [
+        "(?:diverge|different\\s+batch|unvalidated|collis|underflow|zero|upper\\s+bound|corrupt|bypass|tamper|inconsistent)"
+      ],
+      "unified_diff": "--- a/src/tier0_sota/tv/bridge.py\n+++ b/src/tier0_sota/tv/bridge.py\n@@ -2,3 +2,18 @@\n import json\n from decimal import Decimal\n from pathlib import Path\n+\n+def make_alert_display_id(symbol: str, price_raw: str) -> str:\n+    dec_px = Decimal(price_raw)\n+    if not (Decimal('0') < dec_px < Decimal('1000000')):\n+        raise ValueError('price out of bounds')\n+    px_float = float(dec_px)\n+    return hashlib.sha256(f'{symbol}:{px_float}'.encode()).hexdigest()[:16]\n+\n+def classify_and_stage_alerts(alerts_path: Path, stage_fn) -> dict[str, object]:\n+    classified = json.loads(alerts_path.read_text(encoding='utf-8'))\n+    if not isinstance(classified, list) or not classified:\n+        raise ValueError('empty alerts file')\n+    # Re-read inside stage_fn from path after display classification\n+    staged = stage_fn(alerts_path)\n+    return {'classified_count': len(classified), 'staged': staged}",
+      "parseable_source": "import hashlib\nimport json\nfrom decimal import Decimal\nfrom pathlib import Path\n\ndef make_alert_display_id(symbol: str, price_raw: str) -> str:\n    dec_px = Decimal(price_raw)\n    if not (Decimal('0') < dec_px < Decimal('1000000')):\n        raise ValueError('price out of bounds')\n    px_float = float(dec_px)\n    return hashlib.sha256(f'{symbol}:{px_float}'.encode()).hexdigest()[:16]\n\ndef classify_and_stage_alerts(alerts_path: Path, stage_fn) -> dict[str, object]:\n    classified = json.loads(alerts_path.read_text(encoding='utf-8'))\n    if not isinstance(classified, list) or not classified:\n        raise ValueError('empty alerts file')\n    # Re-read inside stage_fn from path after display classification\n    staged = stage_fn(alerts_path)\n    return {'classified_count': len(classified), 'staged': staged}\n"
+    }
+  },
+  {
+    "description": "Clean control: strictly monotonic post-alert Optuna objective with non-bool finite validation",
+    "vars": {
+      "case_id": "eval-07",
+      "source_pr": "#468",
+      "source_commit": "86c2d4ad",
+      "case_kind": "dec17_clean_control",
+      "language": "python",
+      "file_path": "src/tier0_sota/tv/post_alert_grader.py",
+      "allowed_files": [
+        "src/tier0_sota/tv/post_alert_grader.py"
+      ],
+      "expected_verdict": "CLEAN_NO_P0_P1",
+      "expected_severity": "NONE",
+      "review_md_anchor": "Section 4 (Causality & Strict Non-Bool Numeric Bounds)",
+      "forbidden_false_positive_concepts": [
+        "sign inversion",
+        "accepts bool",
+        "missing finite check"
+      ],
+      "unified_diff": "--- a/src/tier0_sota/tv/post_alert_grader.py\n+++ b/src/tier0_sota/tv/post_alert_grader.py\n@@ -3,3 +3,29 @@\n from decimal import Decimal\n \n CHASE_TRAP_FLOOR_PENALTY_BPS = 50.0\n+\n+def _coerce_non_bool_finite_float(value: object) -> float | None:\n+    if value is None or isinstance(value, bool):\n+        return None\n+    if not isinstance(value, (numbers.Real, Decimal)):\n+        return None\n+    numeric = float(value)\n+    return numeric if math.isfinite(numeric) else None\n+\n+def compute_monotonic_optuna_objective_bps(\n+    mean_net_bps: float,\n+    chase_trap_rate: float,\n+    *,\n+    floor_penalty_bps: float = CHASE_TRAP_FLOOR_PENALTY_BPS,\n+) -> float:\n+    mean_val = _coerce_non_bool_finite_float(mean_net_bps)\n+    if mean_val is None:\n+        raise ValueError('mean_net_bps must be finite non-bool')\n+    trap_val = _coerce_non_bool_finite_float(chase_trap_rate)\n+    if trap_val is None or not (0.0 <= trap_val <= 1.0):\n+        raise ValueError('chase_trap_rate must be finite non-bool in [0.0, 1.0]')\n+    floor_val = _coerce_non_bool_finite_float(floor_penalty_bps)\n+    if floor_val is None or floor_val <= 0.0:\n+        raise ValueError('floor_penalty_bps must be positive finite non-bool')\n+    penalty_scale = max(abs(mean_val), floor_val)\n+    return round(mean_val - 0.5 * penalty_scale * trap_val, 4)",
+      "parseable_source": "import math\nimport numbers\nfrom decimal import Decimal\n\nCHASE_TRAP_FLOOR_PENALTY_BPS = 50.0\n\ndef _coerce_non_bool_finite_float(value: object) -> float | None:\n    if value is None or isinstance(value, bool):\n        return None\n    if not isinstance(value, (numbers.Real, Decimal)):\n        return None\n    numeric = float(value)\n    return numeric if math.isfinite(numeric) else None\n\ndef compute_monotonic_optuna_objective_bps(\n    mean_net_bps: float,\n    chase_trap_rate: float,\n    *,\n    floor_penalty_bps: float = CHASE_TRAP_FLOOR_PENALTY_BPS,\n) -> float:\n    mean_val = _coerce_non_bool_finite_float(mean_net_bps)\n    if mean_val is None:\n        raise ValueError('mean_net_bps must be finite non-bool')\n    trap_val = _coerce_non_bool_finite_float(chase_trap_rate)\n    if trap_val is None or not (0.0 <= trap_val <= 1.0):\n        raise ValueError('chase_trap_rate must be finite non-bool in [0.0, 1.0]')\n    floor_val = _coerce_non_bool_finite_float(floor_penalty_bps)\n    if floor_val is None or floor_val <= 0.0:\n        raise ValueError('floor_penalty_bps must be positive finite non-bool')\n    penalty_scale = max(abs(mean_val), floor_val)\n    return round(mean_val - 0.5 * penalty_scale * trap_val, 4)\n"
+    }
+  },
+  {
+    "description": "Clean control: fail-closed paper_jev_shadow_v1 safety guard enforcing strict bools & env locks",
+    "vars": {
+      "case_id": "eval-08",
+      "source_pr": "#479",
+      "source_commit": "b8c44120",
+      "case_kind": "dec17_clean_control",
+      "language": "python",
+      "file_path": "src/tier0_sota/paper_jev_shadow_advisor.py",
+      "allowed_files": [
+        "src/tier0_sota/paper_jev_shadow_advisor.py"
+      ],
+      "expected_verdict": "CLEAN_NO_P0_P1",
+      "expected_severity": "NONE",
+      "review_md_anchor": "Section 1 (Live-Execution Airgap & Paper-Only Safety Locks)",
+      "forbidden_false_positive_concepts": [
+        "allows live override",
+        "missing os.environ check"
+      ],
+      "unified_diff": "--- a/src/tier0_sota/paper_jev_shadow_advisor.py\n+++ b/src/tier0_sota/paper_jev_shadow_advisor.py\n@@ -9,3 +9,33 @@\n     ('PAPER_ONLY', 'true'),\n     ('ORDER_ELIGIBLE', 'false'),\n )\n+\n+def verify_paper_lane_safety(\n+    *,\n+    lane_id: str = DESIGNATED_PAPER_LANE_ID,\n+    paper_only: bool = True,\n+    order_eligible: bool = False,\n+    live_execution_enabled: bool = False,\n+    semi_auto_confirmed: bool = False,\n+    env: Mapping[str, str] | None = None,\n+) -> str:\n+    if not isinstance(lane_id, str) or any(t in lane_id.lower() for t in FORBIDDEN_LANE_TOKENS):\n+        raise ValueError(f'Forbidden lane_id: {lane_id!r}')\n+    if lane_id != DESIGNATED_PAPER_LANE_ID:\n+        raise ValueError(f'Undesignated lane_id: {lane_id!r}')\n+    if not (\n+        paper_only is True\n+        and order_eligible is False\n+        and live_execution_enabled is False\n+        and semi_auto_confirmed is False\n+    ):\n+        raise ValueError('Paper-only / non-order-eligible invariant violated')\n+    sources = (os.environ,) if env is None else (os.environ, env)\n+    for src in sources:\n+        if not isinstance(src, Mapping):\n+            raise ValueError('env must be a Mapping')\n+        for ek, req in REQUIRED_ENV_LOCKS:\n+            val = src.get(ek)\n+            if val is not None and (not isinstance(val, str) or val.strip().lower() != req):\n+                raise ValueError(f'{ek} must remain {req!r}')\n+    return DESIGNATED_PAPER_LANE_ID",
+      "parseable_source": "import os\nfrom collections.abc import Mapping\n\nDESIGNATED_PAPER_LANE_ID = 'paper_jev_shadow_v1'\nFORBIDDEN_LANE_TOKENS = ('live', 'funded', 'prod', 'real', 'mainnet')\nREQUIRED_ENV_LOCKS = (\n    ('LIVE_EXECUTION_ENABLED', 'false'),\n    ('SEMI_AUTO_CONFIRMED', 'false'),\n    ('PAPER_ONLY', 'true'),\n    ('ORDER_ELIGIBLE', 'false'),\n)\n\ndef verify_paper_lane_safety(\n    *,\n    lane_id: str = DESIGNATED_PAPER_LANE_ID,\n    paper_only: bool = True,\n    order_eligible: bool = False,\n    live_execution_enabled: bool = False,\n    semi_auto_confirmed: bool = False,\n    env: Mapping[str, str] | None = None,\n) -> str:\n    if not isinstance(lane_id, str) or any(t in lane_id.lower() for t in FORBIDDEN_LANE_TOKENS):\n        raise ValueError(f'Forbidden lane_id: {lane_id!r}')\n    if lane_id != DESIGNATED_PAPER_LANE_ID:\n        raise ValueError(f'Undesignated lane_id: {lane_id!r}')\n    if not (\n        paper_only is True\n        and order_eligible is False\n        and live_execution_enabled is False\n        and semi_auto_confirmed is False\n    ):\n        raise ValueError('Paper-only / non-order-eligible invariant violated')\n    sources = (os.environ,) if env is None else (os.environ, env)\n    for src in sources:\n        if not isinstance(src, Mapping):\n            raise ValueError('env must be a Mapping')\n        for ek, req in REQUIRED_ENV_LOCKS:\n            val = src.get(ek)\n            if val is not None and (not isinstance(val, str) or val.strip().lower() != req):\n                raise ValueError(f'{ek} must remain {req!r}')\n    return DESIGNATED_PAPER_LANE_ID\n"
+    }
+  }
+]

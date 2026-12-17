@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 53,
+    "total_adrs": 55,
     "counts_by_status": {
-      "accepted": 49,
+      "accepted": 51,
       "superseded": 4
     },
     "supersession_edges": [
@@ -227,6 +227,7 @@
         "ADR-0048",
         "ADR-0049",
         "ADR-0055",
+        "ADR-0057",
         "ADR-0058"
       ],
       "L1": [
@@ -248,6 +249,7 @@
         "ADR-0053",
         "ADR-0054",
         "ADR-0055",
+        "ADR-0056",
         "ADR-0058"
       ],
       "L10": [
@@ -272,6 +274,8 @@
         "ADR-0052",
         "ADR-0053",
         "ADR-0055",
+        "ADR-0056",
+        "ADR-0057",
         "ADR-0058"
       ],
       "L11": [
@@ -328,6 +332,7 @@
         "ADR-0044",
         "ADR-0048",
         "ADR-0055",
+        "ADR-0056",
         "ADR-0058"
       ],
       "L3": [
@@ -349,6 +354,7 @@
         "ADR-0046",
         "ADR-0048",
         "ADR-0055",
+        "ADR-0056",
         "ADR-0058"
       ],
       "L4": [
@@ -382,6 +388,7 @@
         "ADR-0053",
         "ADR-0054",
         "ADR-0055",
+        "ADR-0056",
         "ADR-0058"
       ],
       "L5": [
@@ -411,6 +418,7 @@
         "ADR-0053",
         "ADR-0054",
         "ADR-0055",
+        "ADR-0056",
         "ADR-0058"
       ],
       "L6": [
@@ -436,6 +444,8 @@
         "ADR-0053",
         "ADR-0054",
         "ADR-0055",
+        "ADR-0056",
+        "ADR-0057",
         "ADR-0058"
       ],
       "L7": [
@@ -459,6 +469,8 @@
         "ADR-0048",
         "ADR-0049",
         "ADR-0055",
+        "ADR-0056",
+        "ADR-0057",
         "ADR-0058"
       ],
       "L8": [
@@ -472,6 +484,7 @@
         "ADR-0050",
         "ADR-0054",
         "ADR-0055",
+        "ADR-0057",
         "ADR-0058"
       ],
       "L9": [
@@ -496,12 +509,13 @@
         "ADR-0050",
         "ADR-0054",
         "ADR-0055",
+        "ADR-0057",
         "ADR-0058"
       ]
     },
-    "fitness_bound_accepted_ratio": "49/49",
+    "fitness_bound_accepted_ratio": "51/51",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "5f1946effd4c1dc1df6b25453011b38c797e94fbb0a2f7788e37794c94c1a1ff"
+    "corpus_sha256": "797b043b7a76f0bc50e776f8dda868fa8a02b925ad5b236f7473676224a31ba0"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -811,6 +825,8 @@
         "docs/adr/ADR-0053.md",
         "docs/adr/ADR-0054.md",
         "docs/adr/ADR-0055.md",
+        "docs/adr/ADR-0056.md",
+        "docs/adr/ADR-0057.md",
         "docs/adr/ADR-0058.md"
       ]
     },
@@ -1293,6 +1309,8 @@
     "docs/adr/ADR-0053.md",
     "docs/adr/ADR-0054.md",
     "docs/adr/ADR-0055.md",
+    "docs/adr/ADR-0056.md",
+    "docs/adr/ADR-0057.md",
     "docs/adr/ADR-0058.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
@@ -1334,6 +1352,7 @@
     "evals/pr_review_eval_v2/W37_REVIEW_MD_UPGRADE_PATCH.md",
     "evals/pr_review_eval_v2/__init__.py",
     "evals/pr_review_eval_v2/ast_diff_context.py",
+    "evals/pr_review_eval_v2/dec17_regression_cases.json",
     "evals/pr_review_eval_v2/meter_and_grade.py",
     "evals/pr_review_eval_v2/unified_diff_cases.json",
     "evals/prewall_h109_multifeed_prereg.json",
@@ -1853,6 +1872,7 @@
     "tests/test_w44_ast_diff_context.py",
     "tests/test_w45_paper_jev_shadow_advisor.py",
     "tests/test_w50_p1_residuals_and_live_catalog.py",
+    "tests/test_w53_dec17_eval_builder_and_adrs.py",
     "tests/test_watched_movers.py",
     "tests/test_wave15_ssr_and_ibkr_routing.py",
     "tests/test_wave16_native_cli_and_review_parity.py",
