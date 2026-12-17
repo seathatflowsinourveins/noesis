@@ -4759,411 +4759,219 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 50122986174,
+        "run_id": 50165644929,
         "run_attempt": 1,
-        "head_sha": "14931239a6ecde47598b853f1e74159c815ebc6d",
-        "checkout_sha": "14931239a6ecde47598b853f1e74159c815ebc6d",
-        "tree_sha": "a859f596ad5a2be19a8c45aeb475530f7ab8388b",
-        "completed_at": "2026-12-17T18:20:46Z",
+        "head_sha": "c7e8c581f2154f3bb5b983e9dac4972908db0c9e",
+        "checkout_sha": "c7e8c581f2154f3bb5b983e9dac4972908db0c9e",
+        "tree_sha": "6f0ed6e534d72b19cdf70b4e3abb6a931e38d995",
+        "completed_at": "2026-12-17T21:57:36Z",
         "expected_shard_count": 10,
-        "pair_count": 11177,
-        "pairs_sha256": "65bea9a7e487af0ee857957b612754927d3ccc431c064f4ffa49a05ebbc7b085",
+        "pair_count": 11215,
+        "pairs_sha256": ("5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614"),
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 50122986174,
+                "source_run_id": 50165644929,
                 "shard_index": 1,
-                "job_id": 154550106251,
+                "job_id": 154700244745,
                 "job_conclusion": "success",
-                "artifact_id": 17147049443,
-                "zip_sha256": "a991f55a5cde851e061e288e94c1bf2c6eaeb0a309a7af034fcf21e24ef0e265",
-                "xml_sha256": "3bd9bf7036187d6221948415cc1cd56e9bc8f06b4eca61ae39f700ea635f0e24",
-                "classed_node_count": 1111,
+                "artifact_id": 17166708896,
+                "zip_sha256": ("40e9c382a44fa86ca6eb7508f7fedf972e30d689b77a10edcfea79557d76d580"),
+                "xml_sha256": ("45236d8dc3c839f0b769a653d2dbe100b91e24ad09c69613584986c1fc388548"),
+                "classed_node_count": 1118,
                 "shard_pairs_sha256": (
-                    "65730f36b8f0dfb33dac9af2a6b2af2dd3766d5669d2fa0e093f2fd6898bae07"
+                    "d064c5de12050f33a04a170d3b46311a5239ca955061d677d1c8a4a3b61fabff"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 50122986174,
+                "source_run_id": 50165644929,
                 "shard_index": 2,
-                "job_id": 154550106168,
+                "job_id": 154700244941,
                 "job_conclusion": "success",
-                "artifact_id": 17148472557,
-                "zip_sha256": "1892a8b0d9c9df6aa424a903225457f860890746b85a5fc0e1db043873ae4b1c",
-                "xml_sha256": "8a6222e94ebfc38fd00d022312d305704a739efd3fa8393f585a7737f1616bfb",
-                "classed_node_count": 1114,
+                "artifact_id": 17169005952,
+                "zip_sha256": ("bda588734bc1938c8cc1570afc15d1b7cad3cf1c9f83289611506d74696a2b91"),
+                "xml_sha256": ("fa0cc32e2a2c17248979ae9c4a7c40381b918373c8cd2bc28b3075db696882ba"),
+                "classed_node_count": 1119,
                 "shard_pairs_sha256": (
-                    "64e1128e8449652feff7f9368d23e349123fb0bf8721294424deec6d06e7602b"
+                    "010a9f2990fa10a7676f9ea9a32f2a335d3fa77bf3f7dbf1a9e5afaa72772f8b"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 50122986174,
+                "source_run_id": 50165644929,
                 "shard_index": 3,
-                "job_id": 154550106032,
+                "job_id": 154700244944,
                 "job_conclusion": "success",
-                "artifact_id": 17148202500,
-                "zip_sha256": "b70105716c8dbe38f31c5a36bce1d3ea0d6e3b50d6919819f1bb10f71761b60e",
-                "xml_sha256": "80691338178e3ad85c23db230d00d77fe968eef78fb0c524189da813aafdafa8",
-                "classed_node_count": 1114,
+                "artifact_id": 17167213196,
+                "zip_sha256": ("28d24988a52c3ff7e42b3bc40f1a8bba6568818f4a3f5f5973a984e9f170511a"),
+                "xml_sha256": ("66bba05a7048e00215faac6a89228e3676e9aad87c1d08389aae6c27a8474e7c"),
+                "classed_node_count": 1119,
                 "shard_pairs_sha256": (
-                    "429cc829a983c646ccc3bc1e37ca615198f86e18f40aeeb5ec2428f0dd956fd9"
+                    "037b775dd82cb556369fc562543a6a9c172d3792de97d632c7890a46291464b3"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 50122986174,
+                "source_run_id": 50165644929,
                 "shard_index": 4,
-                "job_id": 154550106280,
+                "job_id": 154700245079,
                 "job_conclusion": "success",
-                "artifact_id": 17147004380,
-                "zip_sha256": "8c28088b39d40c01ca2037f9e2528606a8edc57d589486bc59ed2fef6900af24",
-                "xml_sha256": "1af3de7a8691d4522ac49dc22677b25604cfbf8d9dd3be3303ce4748067d8957",
-                "classed_node_count": 1113,
+                "artifact_id": 17166628929,
+                "zip_sha256": ("c69ed38c1a7a4457ac5fa44d8767b0822839046a8f3695d853e090909cb2bf10"),
+                "xml_sha256": ("66ebd15bffdfcb143a25c60e1fbd02a653ab5768966be608cd78ad9b5a6c05ad"),
+                "classed_node_count": 1121,
                 "shard_pairs_sha256": (
-                    "22313b88273426e2f2fd04f0a322cb6e03d282b1ced8ae07855e3d042d597fdb"
+                    "6f50b87be966951a0ad67fc705b539619857fe98418925aa52575e07819c3238"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 50122986174,
+                "source_run_id": 50165644929,
                 "shard_index": 5,
-                "job_id": 154550106091,
+                "job_id": 154700245018,
                 "job_conclusion": "success",
-                "artifact_id": 17148467130,
-                "zip_sha256": "21ac622f7f1a3b17576eb4cb3878e119e770b7ec49ae813c784c905aef7ed23f",
-                "xml_sha256": "25adee1f2a40756c905bfead8c07678545dd44fafa354b6305ed4541efe8b986",
-                "classed_node_count": 1115,
+                "artifact_id": 17168872932,
+                "zip_sha256": ("cf3ef85872cd732f788749df55dd95ea8c199dde4b89c7aff973b0a8f2cfaac9"),
+                "xml_sha256": ("07f2aeabc191dfe41625bda9fd2c410b63698a01294c508e6674f23c806fef26"),
+                "classed_node_count": 1121,
                 "shard_pairs_sha256": (
-                    "92d4b1439b3a94777dbb847cf9bda25eeae1611993871286b84c011272aa63c7"
+                    "7a6ffd853be272584997d1d1e2b9375903c5149361b27ffefc82626ca8e06b61"
                 ),
             },
             "junit-shard-6": {
-                "source_run_id": 50122986174,
+                "source_run_id": 50165644929,
                 "shard_index": 6,
-                "job_id": 154550105988,
+                "job_id": 154700244712,
                 "job_conclusion": "success",
-                "artifact_id": 17150210882,
-                "zip_sha256": "c3bb2ad75a31ea16cf10d45f6fba775be4916f59d42fb278f0f70f680e409a0a",
-                "xml_sha256": "09ffe9fbbcdb2ffefe49faab0b7c76aebbf9f13c85d45155ae14ce80b0f929ce",
-                "classed_node_count": 1115,
+                "artifact_id": 17169185843,
+                "zip_sha256": ("d8f86240dcee6ebbdb4911b24800d1e06cac4061944504707716b599d0e494d6"),
+                "xml_sha256": ("36b96867a777d4e091b0dfd2ea0c2c0b99708e5849b359239a9ffdb7fed1ebf3"),
+                "classed_node_count": 1121,
                 "shard_pairs_sha256": (
-                    "75794e5696f5e97bd6f8a573ab0235a0246e8e855d8d8d6e784d82f071c63803"
+                    "3e326225a690ace9d3ac76803e713d998682e68117eb9424d67917fb0efd156a"
                 ),
             },
             "junit-shard-7": {
-                "source_run_id": 50122986174,
+                "source_run_id": 50165644929,
                 "shard_index": 7,
-                "job_id": 154550106291,
+                "job_id": 154700245332,
                 "job_conclusion": "success",
-                "artifact_id": 17149685577,
-                "zip_sha256": "ee7e34255c5d16d9e1f12558109f1a69585f364d54d80fed72cbb25f1d88677c",
-                "xml_sha256": "40c17a014915773636656e07230fc688dd48f62485469d326eefffd557bb2693",
-                "classed_node_count": 1115,
+                "artifact_id": 17169510259,
+                "zip_sha256": ("a960323ea876bc7d0af659c75857bb3708f0477f308a4fd7b1d4a52b4a608a90"),
+                "xml_sha256": ("fd8b458d95ceb0e32d21e0d9200014a158cb5da24f5fcbdbf393aa49515dbee8"),
+                "classed_node_count": 1121,
                 "shard_pairs_sha256": (
-                    "20f4ce812e4c623878db533d8341c80026e0799e4d48bdec42a00411c27c5fc4"
+                    "b245c80eae5736a3861d1f0f3dd0bdbcd6b28df3524be706f26ce46f138d8922"
                 ),
             },
             "junit-shard-8": {
-                "source_run_id": 50122986174,
+                "source_run_id": 50165644929,
                 "shard_index": 8,
-                "job_id": 154550106069,
+                "job_id": 154700244990,
                 "job_conclusion": "success",
-                "artifact_id": 17149615808,
-                "zip_sha256": "b83bc0c177572e6f361309376bf5077e47453681fbecc5f5f0637ad5f30efc28",
-                "xml_sha256": "830e144986dd9e2bd25b4c851b9d6034091cf9840deaf1d2fc3113510df50021",
-                "classed_node_count": 1150,
+                "artifact_id": 17168064985,
+                "zip_sha256": ("a22108d3c0ac26188c29a1f7d0db0fb77f10687d08dd3c7797b3d4871f0f712d"),
+                "xml_sha256": ("20698bded8205d5e7b6acbf38a842ffb81782625e08fb96879297d7a9046f949"),
+                "classed_node_count": 1133,
                 "shard_pairs_sha256": (
-                    "2114885eedd3d0ecd59bb050954f655c371b6225d0dfdc24b24e4824f16edc31"
+                    "9ada69c99b2001b930f93b98f0454fdbc5e484df0e8b693f323a607abfefe910"
                 ),
             },
             "junit-shard-9": {
-                "source_run_id": 50122986174,
+                "source_run_id": 50165644929,
                 "shard_index": 9,
-                "job_id": 154550106247,
+                "job_id": 154700244995,
                 "job_conclusion": "success",
-                "artifact_id": 17150031300,
-                "zip_sha256": "37013b9a555d42b10a274ce16879195e8e5b2cd614f472529eb27495049d5267",
-                "xml_sha256": "528d3ed76610fa8c229ad2a756fce9852f1ae9289d3d5f4d14aefbced742345d",
-                "classed_node_count": 1115,
+                "artifact_id": 17166848562,
+                "zip_sha256": ("5fc1adc8639762c2110f5218919d8df19a37651d2209972b03fd6025e31e5dc4"),
+                "xml_sha256": ("34a7ca48bba9dbf77870470ff91cf69fadd6b1011737dadd34342f97cd62bd17"),
+                "classed_node_count": 1121,
                 "shard_pairs_sha256": (
-                    "55b2e2457a28018fa25eec41dca5374c695128d390dd9aefe490668cf60fed62"
+                    "317d69e015df9dc4682dd1310b56a1e39b4fe451f55363f5fe613bc86078dae4"
                 ),
             },
             "junit-shard-10": {
-                "source_run_id": 50122986174,
+                "source_run_id": 50165644929,
                 "shard_index": 10,
-                "job_id": 154550106191,
+                "job_id": 154700244656,
                 "job_conclusion": "success",
-                "artifact_id": 17147509593,
-                "zip_sha256": "996fd63dc52d264f1d5b193e45af8ab1f8776ef0767c78142d8cfb856833a45e",
-                "xml_sha256": "8bd8ecc9143e2746989f6eea0b14873e87a173c587b631d82fd7eba5450f7526",
-                "classed_node_count": 1115,
+                "artifact_id": 17168827018,
+                "zip_sha256": ("73bd899806161aac214e4b3d93ade88227ee68c7e2914055a422479ab9b753a7"),
+                "xml_sha256": ("ce76d085f914e06e501cda510b72323d5ad3ca2161200de2aadfcad6ab8f82a2"),
+                "classed_node_count": 1121,
                 "shard_pairs_sha256": (
-                    "3fd520b1219c0c66a6d2b416bb1193920ed7ec5f7be685eaf31fdd3420c02278"
+                    "34b66ae56ab0bb1d6c55f1b3d84fa9947e8d653665b481829223c62a4382d1e9"
                 ),
             },
         },
-        "provenance_sha256": "db0e66e23f0cbc52271b45521a0814d0e899856081ab2efbc8cb74f58e2432b2",
+        "provenance_sha256": ("74cebbc932262935a2c8005a857573a04bc3aa5d30c2cf85d44f3a8f2d2d7571"),
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T21:53:18Z",
-        "base_pair_count": 11177,
-        "base_pairs_sha256": "65bea9a7e487af0ee857957b612754927d3ccc431c064f4ffa49a05ebbc7b085",
-        "unchanged_pair_count": 11177,
+        "measured_at": "2026-12-17T22:09:52Z",
+        "base_pair_count": 11215,
+        "base_pairs_sha256": ("5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614"),
+        "unchanged_pair_count": 11215,
         "added_node_ids": [
+            ("tests/test_w61_pine_isticks_guard.py::test_w61_dash_o_audit_parity"),
             (
-                "tests/test_grand_tv_gaps_resolution.py::test_w47b_single_ssot_in_memory_"
-                "grader_parity_and_dead_helper_retirement"
+                "tests/test_w61_pine_isticks_guard.py::test_w61_pine_isticks_gu"
+                "ards_request_volume_delta_and_request_security"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_w50b_live_repo_conver"
-                "gence_gate_zero_findings_and_ci_wired"
+                "tests/test_w61_pine_isticks_guard.py::test_w61_timeframe_matri"
+                "x_1t_1s_1m_5m_1d_and_tick_htf_inputs"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_w50b_mandatory_banlis"
-                "t_and_targeted_contract_json_span"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_0"
+                "1_schedule_and_space_iso_preserve_exact_ns"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_fable_m"
-                "ax_maps_to_live_xhigh_wire_slug_across_policy_dspy_and_inspect"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_0"
+                "2_pushdown_blocks_oct6_acceptance_and_schedule_before_collect"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_opencod"
-                "e_and_sync_manifest_use_live_gemini_prefix_for_20128"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_0"
+                "3_simultaneous_s3_filings_without_accession_do_not_collapse"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_power_r"
-                "outer_separates_ide_effort_aliases_from_omniroute_wire_slugs"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_0"
+                "4_shared_accession_dilution_veto_is_order_invariant"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_repo_1_judge_r"
-                "ubrics_defaults_to_frontier_carbon_and_rejects_auto_combo"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_0"
+                "8_convergence_gate_blocks_annassign_annotation_bypass"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_repo_2_orca_fa"
-                "ilover_rejects_banned_auto_and_combo_slugs"
-            ),
-            (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_tv_1_and_tv_3_"
-                "tv_console_executable_ports_and_env_overrides"
-            ),
-            (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_tv_4_display_a"
-                "lert_v1_validates_all_pine_templates_and_stays_non_executing"
-            ),
-            (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_w50_zero_runtime_a"
-                "sserts_and_immutable_risk_kernel_sha256"
-            ),
-            (
-                "tests/test_w53_dec17_eval_builder_and_adrs.py::test_adr0056_adr0057_immu"
-                "table_risk_and_stale_pine_table_cleanup"
-            ),
-            (
-                "tests/test_w53_dec17_eval_builder_and_adrs.py::test_dec17_regression_cor"
-                "pus_pass_and_reject_grading"
-            ),
-            (
-                "tests/test_w53_dec17_eval_builder_and_adrs.py::test_dec17_regression_cor"
-                "pus_syntax_blinding_and_zero_legacy"
-            ),
-            (
-                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_ast_co"
-                "ntract_v3_exceeds_openai_1024_cache_floor_with_zero_blinding_leaks"
-            ),
-            (
-                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_dash_o"
-                "_subprocess_parity"
-            ),
-            (
-                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_google"
-                "_omniroute_dspy_pre_call_worst_case_guard_blocks_burst_overshoot"
-            ),
-            (
-                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_prompt"
-                "foo_grader_strips_gemini4_thinking_prelude_and_fails_closed_on_garbage"
-            ),
-            (
-                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_worklo"
-                "ads_catalog_enforces_4096_reasoning_floors_and_zero_embedding_output"
-            ),
-            (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_zero_active_a"
-                "uto_or_combo_routing_defaults_across_repo"
-            ),
-            (
-                "tests/test_wave39_midpoint_passive_shadow.py::test_adr0026_cold_import_s"
-                "tays_free_of_hftbacktest_and_pandera"
-            ),
-            (
-                "tests/test_wave39_midpoint_passive_shadow.py::test_hftbacktest_rust_queu"
-                "e_latency_and_subpenny_reconciliation"
-            ),
-            (
-                "tests/test_wave39_midpoint_passive_shadow.py::test_pandera_polars_schema"
-                "_validation_fail_closed"
-            ),
-            (
-                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_adr0026_col"
-                "d_import_and_zero_src_asserts"
-            ),
-            (
-                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_build_turni"
-                "ng_point_manifest_scenarios_regimes_and_rule612_parity"
-            ),
-            (
-                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_exhaustion_"
-                "reversal_warn_and_neutral_regimes_never_stage_orders"
-            ),
-            (
-                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_sealed_hold"
-                "out_utc_and_et_and_pandera_fail_closed"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_01_catalyst_ex"
-                "act_ns_pit_rejects_plus_1ns_lookahead"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_02_catalyst_se"
-                "aled_holdout_excluded_before_materialization"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_03_rw_withdraw"
-                "al_requires_exact_matching_file_number"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_04_sec_schedul"
-                "e_preserves_same_day_item_302_and_item_202"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_05_allow_netwo"
-                "rk_false_never_touches_eightk_items_or_html"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_06_and_07_cata"
-                "lyst_budget_and_injected_lm_guards"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_08_convergence"
-                "_gate_rejects_executable_banlist_call"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_09_monitor_str"
-                "ips_sealed_holdout_market_fields"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_10_and_11_turn"
-                "ing_point_clock_and_cross_symbol_isolation"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_11_midpoint_sh"
-                "adow_rejects_foreign_symbol_prints"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_12_tv_console_"
-                "rejects_all_banned_broker_and_cdp_ports"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_01_schedule"
-                "_and_space_iso_preserve_exact_ns"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_02_pushdown"
-                "_blocks_oct6_acceptance_and_schedule_before_collect"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_03_simultan"
-                "eous_s3_filings_without_accession_do_not_collapse"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04_shared_a"
-                "ccession_dilution_veto_is_order_invariant"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_08_converge"
-                "nce_gate_blocks_annassign_annotation_bypass"
-            ),
-            (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_11_midpoint"
-                "_shadow_rejects_contradictory_symbol_and_ticker"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_1"
+                "1_midpoint_shadow_rejects_contradictory_symbol_and_ticker"
             ),
         ],
         "removed_node_ids": [],
         "command": (
-            ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=shor"
-            "t -q --junitxml=.github/test-durations-delta.xml tests/test_grand_tv"
-            "_gaps_resolution.py::test_w47b_single_ssot_in_memory_grader_parity_a"
-            "nd_dead_helper_retirement tests/test_sota_upstream_convergence_gate."
-            "py::test_w50b_live_repo_convergence_gate_zero_findings_and_ci_wired "
-            "tests/test_sota_upstream_convergence_gate.py::test_w50b_mandatory_ba"
-            "nlist_and_targeted_contract_json_span tests/test_w50_p1_residuals_an"
-            "d_live_catalog.py::test_gap_omni_1_fable_max_maps_to_live_xhigh_wire"
-            "_slug_across_policy_dspy_and_inspect tests/test_w50_p1_residuals_and"
-            "_live_catalog.py::test_gap_omni_1_opencode_and_sync_manifest_use_liv"
-            "e_gemini_prefix_for_20128 tests/test_w50_p1_residuals_and_live_catal"
-            "og.py::test_gap_omni_1_power_router_separates_ide_effort_aliases_fro"
-            "m_omniroute_wire_slugs tests/test_w50_p1_residuals_and_live_catalog."
-            "py::test_gap_repo_1_judge_rubrics_defaults_to_frontier_carbon_and_re"
-            "jects_auto_combo tests/test_w50_p1_residuals_and_live_catalog.py::te"
-            "st_gap_repo_2_orca_failover_rejects_banned_auto_and_combo_slugs test"
-            "s/test_w50_p1_residuals_and_live_catalog.py::test_gap_tv_1_and_tv_3_"
-            "tv_console_executable_ports_and_env_overrides tests/test_w50_p1_resi"
-            "duals_and_live_catalog.py::test_gap_tv_4_display_alert_v1_validates_"
-            "all_pine_templates_and_stays_non_executing tests/test_w50_p1_residua"
-            "ls_and_live_catalog.py::test_w50_zero_runtime_asserts_and_immutable_"
-            "risk_kernel_sha256 tests/test_w53_dec17_eval_builder_and_adrs.py::te"
-            "st_adr0056_adr0057_immutable_risk_and_stale_pine_table_cleanup tests"
-            "/test_w53_dec17_eval_builder_and_adrs.py::test_dec17_regression_corp"
-            "us_pass_and_reject_grading tests/test_w53_dec17_eval_builder_and_adr"
-            "s.py::test_dec17_regression_corpus_syntax_blinding_and_zero_legacy t"
-            "ests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_ast"
-            "_contract_v3_exceeds_openai_1024_cache_floor_with_zero_blinding_leak"
-            "s tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_"
-            "dash_o_subprocess_parity tests/test_w58_cache_floor_promptfoo_and_ds"
-            "py_guards.py::test_w58_google_omniroute_dspy_pre_call_worst_case_gua"
-            "rd_blocks_burst_overshoot tests/test_w58_cache_floor_promptfoo_and_d"
-            "spy_guards.py::test_w58_promptfoo_grader_strips_gemini4_thinking_pre"
-            "lude_and_fails_closed_on_garbage tests/test_w58_cache_floor_promptfo"
-            "o_and_dspy_guards.py::test_w58_workloads_catalog_enforces_4096_reaso"
-            "ning_floors_and_zero_embedding_output tests/test_wave36_zero_legacy_"
-            "and_eval_builder_ci.py::test_zero_active_auto_or_combo_routing_defau"
-            "lts_across_repo tests/test_wave39_midpoint_passive_shadow.py::test_a"
-            "dr0026_cold_import_stays_free_of_hftbacktest_and_pandera tests/test_"
-            "wave39_midpoint_passive_shadow.py::test_hftbacktest_rust_queue_laten"
-            "cy_and_subpenny_reconciliation tests/test_wave39_midpoint_passive_sh"
-            "adow.py::test_pandera_polars_schema_validation_fail_closed tests/tes"
-            "t_wave48_turning_point_meta_trend_manifest.py::test_adr0026_cold_imp"
-            "ort_and_zero_src_asserts tests/test_wave48_turning_point_meta_trend_"
-            "manifest.py::test_build_turning_point_manifest_scenarios_regimes_and"
-            "_rule612_parity tests/test_wave48_turning_point_meta_trend_manifest."
-            "py::test_exhaustion_reversal_warn_and_neutral_regimes_never_stage_or"
-            "ders tests/test_wave48_turning_point_meta_trend_manifest.py::test_se"
-            "aled_holdout_utc_and_et_and_pandera_fail_closed tests/test_wave6_sen"
-            "tinel_r1_12_p1_closure.py::test_w6_p1_01_catalyst_exact_ns_pit_rejec"
-            "ts_plus_1ns_lookahead tests/test_wave6_sentinel_r1_12_p1_closure.py:"
-            ":test_w6_p1_02_catalyst_sealed_holdout_excluded_before_materializati"
-            "on tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_03_rw_w"
-            "ithdrawal_requires_exact_matching_file_number tests/test_wave6_senti"
-            "nel_r1_12_p1_closure.py::test_w6_p1_04_sec_schedule_preserves_same_d"
-            "ay_item_302_and_item_202 tests/test_wave6_sentinel_r1_12_p1_closure."
-            "py::test_w6_p1_05_allow_network_false_never_touches_eightk_items_or_"
-            "html tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_06_an"
-            "d_07_catalyst_budget_and_injected_lm_guards tests/test_wave6_sentine"
-            "l_r1_12_p1_closure.py::test_w6_p1_08_convergence_gate_rejects_execut"
-            "able_banlist_call tests/test_wave6_sentinel_r1_12_p1_closure.py::tes"
-            "t_w6_p1_09_monitor_strips_sealed_holdout_market_fields tests/test_wa"
-            "ve6_sentinel_r1_12_p1_closure.py::test_w6_p1_10_and_11_turning_point"
-            "_clock_and_cross_symbol_isolation tests/test_wave6_sentinel_r1_12_p1"
-            "_closure.py::test_w6_p1_11_midpoint_shadow_rejects_foreign_symbol_pr"
-            "ints tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_12_tv"
-            "_console_rejects_all_banned_broker_and_cdp_ports"
+            ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --t"
+            "b=short -q --junitxml=.github/test-durations-delta.xml tests/t"
+            "est_w61_pine_isticks_guard.py::test_w61_dash_o_audit_parity te"
+            "sts/test_w61_pine_isticks_guard.py::test_w61_pine_isticks_guar"
+            "ds_request_volume_delta_and_request_security tests/test_w61_pi"
+            "ne_isticks_guard.py::test_w61_timeframe_matrix_1t_1s_1m_5m_1d_"
+            "and_tick_htf_inputs tests/test_wave6_sentinel_r1_12_p1_closure"
+            ".py::test_w6_r2_p1_01_schedule_and_space_iso_preserve_exact_ns"
+            " tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_"
+            "02_pushdown_blocks_oct6_acceptance_and_schedule_before_collect"
+            " tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_"
+            "03_simultaneous_s3_filings_without_accession_do_not_collapse t"
+            "ests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04"
+            "_shared_accession_dilution_veto_is_order_invariant tests/test_"
+            "wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_08_convergen"
+            "ce_gate_blocks_annassign_annotation_bypass tests/test_wave6_se"
+            "ntinel_r1_12_p1_closure.py::test_w6_r2_p1_11_midpoint_shadow_r"
+            "ejects_contradictory_symbol_and_ticker"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "50a5052a14f3a771467883763b3bc2c7a7c5f0ffadd68f3b2ee8c73d22ec8a01",
-        "delta_pairs_sha256": "2002f45aa3ac2ab729bbc8d0f6bdcab4b3c193c60145d667c63049301c30f00d",
+        "junit_xml_sha256": ("e96f0c3dbe3fb73898d9c0de43ff08a9769f2486dbc42fec04ad380a69ac178e"),
+        "delta_pairs_sha256": ("1e5f9b82cfb464b21332703bc3320d5aeabceea00989d391495da0352c478745"),
     },
-    "pair_count": 11221,
-    "pairs_sha256": "98ddc7004c884064324c0c778615bc269e60e90a3fbd455c8f490e77c13787ee",
-    "provenance_sha256": "cdaee552909df46ce334021cb7117d85b939ba2131d8e1c972a63ce27b7a49c9",
+    "pair_count": 11224,
+    "pairs_sha256": ("779017e771e795500db363f87eedbdde49718240be1d4e1bf6e3cc4042034a2a"),
+    "provenance_sha256": ("85cd2b3780672c3f0d7b1858a849ace3dcc14fbcac463fa43e1aca5c7dafcd63"),
 }
 
 

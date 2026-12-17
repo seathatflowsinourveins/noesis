@@ -1,7 +1,7 @@
 //@version=6
 indicator("Tier-0 Pure Upstream SOTA 24x5 Companion", shorttitle="T0_PURE_UPSTREAM", overlay=true, max_bars_back=300)
 
-// Consolidated Wave 34+38C Pure-Upstream Pine v6 Companion (see w34_tv_sota_upstream_landscape_blueprint.md).
+// Consolidated Wave 34+38C+61 Pure-Upstream Pine v6 Companion (see w34_tv_sota_upstream_landscape_blueprint.md).
 // Admitted in upstream-map.toml: TradingView/ta/14, TechnicalRating/3, RelativeValue/3, PineCoders/Time/5 (alongside ta/10).
 // Causality: barstate.isconfirmed + two-index lookahead_off HTF; mtf_delays_ignition=false (HTF/SuperTrend/TR strictly agreement/sizing telemetry).
 // Governance: paper_only=True | LIVE_EXECUTION_ENABLED=false | semi_auto_confirmed=false | order_eligible=False | qty=1 | Rule-612 stop authority: src/tier0_sota/risk.py
@@ -40,7 +40,9 @@ string bar_et_clock   = str.format_time(time, "HH:mm", "America/New_York") + " E
 [tv_cur_vol, tv_past_vol, _] = tvta.relativeVolume(20, "1D", true, false)
 float tv_rvol = not na(tv_past_vol) and tv_past_vol > 0.0 ? tv_cur_vol / tv_past_vol : na
 string ltf_delta = timeframe.isseconds ? "1S" : timeframe.isintraday ? "1" : timeframe.isdaily ? "5" : "60"
-[_, _, _, tv_cvd] = tvta.requestVolumeDelta(ltf_delta, "1D")
+float cvd_val = if not timeframe.isticks
+    [_, _, _, tv_cvd] = tvta.requestVolumeDelta(ltf_delta, "1D")
+    tv_cvd
 float tv_er   = tvta.er(close, 10)
 float tv_kama = tvta.kama(close, 10, 2.0, 30.0)
 [tv_rating_all, _, _] = tvtr.calcRatingAll()
@@ -62,21 +64,22 @@ f_htf_confirm() =>
     [_, st_d] = ta.supertrend(3.0, 10)
     [r_all[idx_htf], st_d[idx_htf], ta.roc(close, 5)[idx_htf]]
 
-string eff_htf_tf = timeframe.in_seconds(i_htf_tf) >= timeframe.in_seconds(timeframe.period) ? i_htf_tf : timeframe.period
-[htf_rating_s, htf_st_dir_s, htf_roc_s] = request.security(syminfo.tickerid, eff_htf_tf, f_htf_confirm(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
-float htf_rating = htf_rating_s[idx_cur]
-float htf_st_dir = htf_st_dir_s[idx_cur]
-float htf_roc    = htf_roc_s[idx_cur]
+string safe_htf_tf = na(timeframe.in_seconds(i_htf_tf)) ? "5" : i_htf_tf
+string eff_htf_tf  = timeframe.isticks ? safe_htf_tf : (timeframe.in_seconds(safe_htf_tf) >= timeframe.in_seconds(timeframe.period) ? safe_htf_tf : timeframe.period)
+[htf_rating_s, htf_st_dir_s, htf_roc_s] = if not timeframe.isticks
+    request.security(syminfo.tickerid, eff_htf_tf, f_htf_confirm(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+float htf_rating = timeframe.isticks ? na : htf_rating_s[idx_cur]
+float htf_st_dir = timeframe.isticks ? na : htf_st_dir_s[idx_cur]
+float htf_roc    = timeframe.isticks ? na : htf_roc_s[idx_cur]
 
 bool vwap_ready      = not na(vwap_val) and not na(vwap_z)
 bool rvol_ok         = not na(tv_rvol) and tv_rvol >= i_min_rvol
 bool er_ok           = not na(tv_er) and tv_er >= i_min_er
 bool kama_ready      = not na(tv_kama)
-bool cvd_long_ok     = not na(tv_cvd) and tv_cvd > 0.0
-bool cvd_short_ok    = not na(tv_cvd) and tv_cvd < 0.0
+bool cvd_long_ok     = not na(cvd_val) and cvd_val > 0.0
+bool cvd_short_ok    = not na(cvd_val) and cvd_val < 0.0
 bool roc_long_ok     = not na(roc_pct) and roc_pct > 0.0
 bool roc_short_ok    = not na(roc_pct) and roc_pct < 0.0
-
 // Agreement/sizing-only MTF flags (mtf_delays_ignition=false; never delay chart-TF ignition).
 bool htf_agree_long  = not na(htf_st_dir) and htf_st_dir < 0 and not na(htf_rating) and htf_rating >= i_min_rating and not na(htf_roc) and htf_roc > 0.0 and st_dir < 0 and not na(tv_rating_all) and tv_rating_all >= i_min_rating
 bool htf_agree_short = not na(htf_st_dir) and htf_st_dir > 0 and not na(htf_rating) and htf_rating <= -i_min_rating and not na(htf_roc) and htf_roc < 0.0 and st_dir > 0 and not na(tv_rating_all) and tv_rating_all <= -i_min_rating
@@ -85,7 +88,6 @@ string mtf_size_tag  = htf_agree_long ? "FULL_LONG_AGREE" : htf_agree_short ? "F
 bool raw_ign_long    = barstate.isconfirmed and vwap_ready and rvol_ok and er_ok and kama_ready and cvd_long_ok and roc_long_ok and close >= vwap_val and close >= tv_kama and vwap_z <= i_chase_vwap_z
 bool raw_ign_short   = barstate.isconfirmed and vwap_ready and rvol_ok and er_ok and kama_ready and cvd_short_ok and roc_short_ok and close <= vwap_val and close <= tv_kama and vwap_z >= -i_chase_vwap_z
 bool raw_chase_warn  = barstate.isconfirmed and vwap_ready and rvol_ok and math.abs(vwap_z) > i_chase_vwap_z
-
 int  b_since_long    = ta.barssince(raw_ign_long)[1]
 int  b_since_short   = ta.barssince(raw_ign_short)[1]
 int  b_since_chase   = ta.barssince(raw_chase_warn)[1]
@@ -93,7 +95,6 @@ bool early_ign_long  = raw_ign_long  and (na(b_since_long)  or b_since_long  >= 
 bool early_ign_short = raw_ign_short and (na(b_since_short) or b_since_short >= i_cooldown_bars - 1)
 bool chase_warn      = raw_chase_warn and (na(b_since_chase) or b_since_chase >= i_cooldown_bars - 1)
 int  upstream_sig    = early_ign_long ? 1 : early_ign_short ? -1 : 0
-
 var int last_sig_time = na
 if barstate.isconfirmed and upstream_sig != 0
     last_sig_time := time
@@ -101,7 +102,6 @@ if barstate.isconfirmed and upstream_sig != 0
 // ── 4. Compact 6-Row Read-Only Reference Card (Zero Duplicated Stop Math) ────
 f_num(float x) =>
     na(x) ? "N/A" : str.tostring(x, "0.####")
-
 f_row(table t, int r, string k, string v, color kbg, color vbg, color vtc) =>
     table.cell(t, 0, r, k, bgcolor=kbg, text_color=color.white, text_size=size.small)
     table.cell(t, 1, r, v, bgcolor=vbg, text_color=vtc, text_size=size.small)
@@ -130,7 +130,7 @@ plotshape(early_ign_long,  title="Pure Upstream Early Ignition Long",  style=sha
 plotshape(early_ign_short, title="Pure Upstream Early Ignition Short", style=shape.triangledown, location=location.abovebar, color=color.red,    size=size.small, display=display.pane + display.data_window)
 plotshape(chase_warn,      title="Pure Upstream Chase Exhaustion",     style=shape.xcross,       location=location.abovebar, color=color.orange, size=size.small, display=display.pane + display.data_window)
 plot(float(upstream_sig), title="T0_TA14_EARLY_TURN_SIG", color=color.lime,   display=display.data_window)
-plot(tv_cvd,              title="T0_TA14_VOL_DELTA",      color=color.teal,   display=display.data_window)
+plot(cvd_val,             title="T0_TA14_VOL_DELTA",      color=color.teal,   display=display.data_window)
 plot(tv_rvol,             title="T0_TA14_RVOL_BURST",     color=color.aqua,   display=display.data_window)
 plot(vwap_z,              title="T0_TA14_VWAP_Z_DIST",    color=color.orange, display=display.data_window)
 plot(float(track_badge),  title="T0_TA14_TRACK_BADGE",    color=color.yellow, display=display.data_window)
