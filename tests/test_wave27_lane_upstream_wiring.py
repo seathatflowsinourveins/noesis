@@ -59,7 +59,7 @@ def test_contract_schema_and_full_repo_parity() -> None:
     assert actual_risk_sha == IMMUTABLE_RISK_SHA256
 
 
-def test_structured_cooldown_holds_and_org_seal_rules() -> None:
+def test_structured_cooldown_holds_and_org_seal_rules(tmp_path: Path) -> None:
     """Structured cooldown holds evaluate accurately against injectable UTC clocks."""
     raw, lanes = load_contract()
     rules = raw["global_clean_merge_gate_rules"]
@@ -74,33 +74,64 @@ def test_structured_cooldown_holds_and_org_seal_rules() -> None:
     assert rules["targeted_selective_claude"]["weekly_cap_pct"] == 50
 
     eval_repos = {u.name: u for u in lanes["eval_and_durable_agent"].upstream_repos}
-    assert eval_repos["inspect-ai"].pinned_version == "0.3.292"
-    assert eval_repos["inspect-ai"].cooldown_hold is not None
-    assert eval_repos["inspect-ai"].cooldown_hold.target_version == "0.3.297"
-    assert "GHSA-842h-2m37-r4xw" in eval_repos["inspect-ai"].cooldown_hold.advisory
-    assert eval_repos["mlflow"].pinned_version == "3.18.0"
-    assert eval_repos["mlflow"].cooldown_hold is not None
-    assert eval_repos["mlflow"].cooldown_hold.target_version == "3.18.1"
+    assert eval_repos["inspect-ai"].pinned_version == "0.3.297"
+    assert eval_repos["inspect-ai"].cooldown_hold is None
+    assert eval_repos["mlflow"].pinned_version == "3.18.1"
+    assert eval_repos["mlflow"].cooldown_hold is None
+    assert main(["--check", "--now", "2026-12-17T15:30:00Z", "--strict-cooldowns"]) == 0
 
-    # At 12:00Z, mlflow 3.18.1 has cleared while inspect-ai 0.3.297 remains in cooldown.
+    # Exercise injectable-clock cooldown_hold evaluation on a synthetic deepcopy fixture.
+    synthetic: dict[str, Any] = copy.deepcopy(raw)
+    for repo in synthetic["lanes"]["eval_and_durable_agent"]["upstream_repos"]:
+        if repo["name"] == "inspect-ai":
+            repo["cooldown_hold"] = {
+                "target_version": "0.3.298",
+                "clears_at_utc": "2026-12-23T15:46:00Z",
+                "advisory": "synthetic-inspect-ai-cooldown-check",
+                "restriction": "Hold until 7-day release cooldown clears.",
+            }
+        elif repo["name"] == "mlflow":
+            repo["cooldown_hold"] = {
+                "target_version": "3.18.2",
+                "clears_at_utc": "2026-12-24T07:11:00Z",
+                "advisory": "synthetic-mlflow-cooldown-check",
+                "restriction": "Hold until 7-day release cooldown clears.",
+            }
+
+    # At 2026-12-23T20:00Z, inspect-ai 0.3.298 has cleared while mlflow 3.18.2 remains in cooldown.
     midday = verify_contract_parity(
-        contract_raw=raw,
+        contract_raw=synthetic,
         repo_root=REPO_ROOT,
-        now_utc=datetime(2026, 12, 16, 12, 0, tzinfo=UTC),
+        now_utc=datetime(2026, 12, 23, 20, 0, tzinfo=UTC),
         strict_cooldowns=False,
     )
     holds_by_pkg = {item["package"]: item["status"] for item in midday["cooldown_holds"]}
-    assert holds_by_pkg == {"inspect-ai": "active_hold", "mlflow": "ready_for_promotion"}
+    assert holds_by_pkg == {"inspect-ai": "ready_for_promotion", "mlflow": "active_hold"}
     assert len(midday["ready_for_promotion"]) == 1
 
     with pytest.raises(ContractValidationError, match="pending promotion PR"):
         verify_contract_parity(
-            contract_raw=raw,
+            contract_raw=synthetic,
             repo_root=REPO_ROOT,
-            now_utc=datetime(2026, 12, 16, 12, 0, tzinfo=UTC),
+            now_utc=datetime(2026, 12, 23, 20, 0, tzinfo=UTC),
             strict_cooldowns=True,
         )
-    assert main(["--check", "--now", "2026-12-16T22:00:00Z", "--strict-cooldowns"]) == 1
+
+    synthetic_path = tmp_path / "synthetic_contract.json"
+    synthetic_path.write_text(json.dumps(synthetic, indent=2), encoding="utf-8")
+    assert (
+        main(
+            [
+                "--contract",
+                str(synthetic_path),
+                "--check",
+                "--now",
+                "2026-12-24T12:00:00Z",
+                "--strict-cooldowns",
+            ]
+        )
+        == 1
+    )
 
 
 def test_resolve_lanes_for_files_and_cross_lane_workload_firewall() -> None:

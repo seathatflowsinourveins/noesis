@@ -704,7 +704,7 @@ def test_workload_validation_rounding_consistency_and_gateway_laundering_blocked
         FrameworkWorkloadSpec(
             workload_id="w36-local-smuggle",
             framework="mlflow",
-            framework_version_pin="mlflow==3.18.0",
+            framework_version_pin="mlflow==3.18.1",
             repo_entrypoint="src/tier0_sota/definitions.py",
             description="Local infra smuggling a legacy model.",
             pool_kind=PoolKind.LOCAL_INFRA,
