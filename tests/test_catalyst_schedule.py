@@ -1902,3 +1902,175 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
     )
     assert stale_res["evaluated_filings_count"] == 0
     assert stale_res["excluded_stale_count"] == 1
+
+    # 4l. W55C Track 1 WKSI pure non-convertible investment-grade debt-shelf discriminator
+    wksi_424b5 = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="GOOGL",
+        trigger_ts_utc="2026-12-17T21:18:30Z",
+        filings=[
+            {
+                "symbol": "GOOGL",
+                "form": "424B5",
+                "filing_ts_utc": "2026-11-19T14:34:38Z",
+                "accession_number": "0001193125-26-467927",
+                "file_number": "333-296395",
+                "description": (
+                    "Alphabet Inc. Preliminary Prospectus Supplement for Floating Rate Notes "
+                    "due 2029 and Senior Notes due 2036 (senior unsecured obligations in the "
+                    "United States)"
+                ),
+            }
+        ],
+        lookback_days=30,
+        prewall_enforced=False,
+    )
+    assert wksi_424b5["risk_tier"] == "NON_DILUTIVE_DEBT_SHELF"
+    assert wksi_424b5["action"] == "ALLOW_NEUTRAL"
+    assert wksi_424b5["block_chase"] is False
+    assert wksi_424b5["auto_leverage_cap"] == Decimal("0.75")
+    assert Decimal("0.00") <= wksi_424b5["dilution_risk_score"] <= Decimal("15.00")
+    assert wksi_424b5["dilution_signals"] == []
+    assert len(wksi_424b5["non_dilutive_debt_signals"]) == 1
+    assert "NON_DILUTIVE_DEBT_SHELF" in wksi_424b5["reason_codes"]
+
+    wksi_s3asr = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="MSFT",
+        trigger_ts_utc="2026-12-17T21:18:30Z",
+        filings=[
+            {
+                "symbol": "MSFT",
+                "form": "S-3ASR",
+                "filing_ts_utc": "2026-12-01T15:00:00Z",
+                "title": (
+                    "Automatic Shelf Registration Statement for Fixed-to-Floating "
+                    "Medium-Term Notes and Debentures"
+                ),
+            }
+        ],
+        lookback_days=30,
+        prewall_enforced=False,
+    )
+    assert wksi_s3asr["risk_tier"] == "NON_DILUTIVE_DEBT_SHELF"
+    assert wksi_s3asr["block_chase"] is False
+    assert wksi_s3asr["auto_leverage_cap"] == Decimal("0.75")
+    assert wksi_s3asr["dilution_risk_score"] <= Decimal("15.00")
+
+    # Hybrid/convertible/preferred/warrant/ATM/equity MUST fail closed to TOXIC_DILUTION_BLOCK
+    for hybrid_desc in (
+        "Senior Convertible Notes due 2031",
+        "Fixed-to-Floating Rate Non-Cumulative Preferred Stock",
+        "Senior Notes and Common Stock Purchase Warrants",
+        "Subordinated Notes with Pre-Funded Units",
+        "Medium-Term Notes Exchangeable for ADS Ordinary Shares",
+        "Senior Notes At-The-Market Equity Distribution Program",
+        "Subordinated Debentures Registered Direct PIPE Offering",
+        "Senior Notes and ADRs",
+        "Senior Notes subject to mandatory conversion into Class A shares",
+        "Senior Notes and Depositary Shares",
+        "Equity-Linked Senior Notes due 2030",
+        "Senior Notes with Common Shares Settlement",
+        "General Prospectus Supplement for Shelf Registration",
+        "",
+    ):
+        hybrid_res = feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="TRAP",
+            trigger_ts_utc="2026-12-17T21:18:30Z",
+            filings=[
+                {
+                    "symbol": "TRAP",
+                    "form": "424B5",
+                    "filing_ts_utc": "2026-12-10T15:00:00Z",
+                    "description": hybrid_desc,
+                }
+            ],
+            prewall_enforced=False,
+        )
+        assert hybrid_res["risk_tier"] == "TOXIC_DILUTION_BLOCK", hybrid_desc
+        assert hybrid_res["block_chase"] is True, hybrid_desc
+        assert hybrid_res["auto_leverage_cap"] == Decimal("0.25"), hybrid_desc
+
+    # Concurrent 8-K 3.02 / 424B4 / S-1 / F-1 / unwithdrawn shelf MUST fail closed even with debt
+    clean_debt_424b5 = {
+        "symbol": "ANT",
+        "form": "424B5",
+        "filing_ts_utc": "2026-12-10T15:00:00Z",
+        "file_number": "333-88888",
+        "description": "Senior Notes due 2032",
+    }
+    for concurrent_equity in (
+        {"symbol": "ANT", "form": "8-K", "items": "3.02", "filing_ts_utc": "2026-12-12T15:00:00Z"},
+        {"symbol": "ANT", "form": "424B4", "filing_ts_utc": "2026-12-12T15:00:00Z"},
+        {"symbol": "ANT", "form": "S-1", "filing_ts_utc": "2026-12-12T15:00:00Z"},
+        {"symbol": "ANT", "form": "F-1", "filing_ts_utc": "2026-12-12T15:00:00Z"},
+        {
+            "symbol": "ANT",
+            "form": "S-3",
+            "filing_ts_utc": "2026-12-05T15:00:00Z",
+            "file_number": "333-77777",
+        },
+    ):
+        co_res = feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="ANT",
+            trigger_ts_utc="2026-12-17T21:18:30Z",
+            filings=[clean_debt_424b5, concurrent_equity],
+            prewall_enforced=False,
+        )
+        assert co_res["risk_tier"] == "TOXIC_DILUTION_BLOCK", concurrent_equity
+        assert co_res["block_chase"] is True, concurrent_equity
+        assert co_res["auto_leverage_cap"] == Decimal("0.25"), concurrent_equity
+
+    # Live-mode text() hook only runs when allow_network=True on PIT-passing 424B5/S-3ASR
+    class _CoverPageFiling:
+        def __init__(self, *, text_body: str, description: str = "", symbol: str = "GOOGL") -> None:
+            self.form = "424B5"
+            self.symbol = symbol
+            self.accepted_at = "2026-11-19T14:34:38Z"
+            self.accession_no = "0001193125-26-467927"
+            self.file_number = "333-296395"
+            self.description = description
+            self._body = text_body
+            self.text_calls = 0
+
+        def text(self) -> str:
+            self.text_calls += 1
+            return self._body
+
+    offline_probe = _CoverPageFiling(text_body="Alphabet Inc. Floating Rate Notes due 2029")
+    res_offline = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="GOOGL",
+        trigger_ts_utc="2026-12-17T21:18:30Z",
+        filings=[offline_probe],
+        prewall_enforced=False,
+        allow_network=False,
+    )
+    assert offline_probe.text_calls == 0
+    assert res_offline["risk_tier"] == "TOXIC_DILUTION_BLOCK"
+
+    online_probe = _CoverPageFiling(text_body="Alphabet Inc. Floating Rate Notes due 2029")
+    res_online = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="GOOGL",
+        trigger_ts_utc="2026-12-17T21:18:30Z",
+        filings=[online_probe],
+        prewall_enforced=False,
+        allow_network=True,
+    )
+    assert online_probe.text_calls == 1
+    assert res_online["risk_tier"] == "NON_DILUTIVE_DEBT_SHELF"
+    assert res_online["block_chase"] is False
+
+    # Benign metadata description MUST still read live cover text() and veto hidden convertible/ADR
+    sneaky_probe = _CoverPageFiling(
+        symbol="TRAP",
+        description="Senior Notes Prospectus Supplement",
+        text_body="Senior Notes subject to mandatory conversion into Class A shares and ADRs",
+    )
+    res_sneaky = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="TRAP",
+        trigger_ts_utc="2026-12-17T21:18:30Z",
+        filings=[sneaky_probe],
+        prewall_enforced=False,
+        allow_network=True,
+    )
+    assert sneaky_probe.text_calls == 1
+    assert res_sneaky["risk_tier"] == "TOXIC_DILUTION_BLOCK"
+    assert res_sneaky["block_chase"] is True
