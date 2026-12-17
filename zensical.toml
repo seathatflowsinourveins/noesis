@@ -69,6 +69,8 @@ nav = [
   { "ADR-0053: Upstream TradingView Automation Convergence, Quote-Integrity Admission & Causal Scenario Compounding" = "adr/ADR-0053.md" },
   { "ADR-0054: Causal Decision Lineage, Metered Multi-Provider Compounding & Conformal/Sector Risk Governance" = "adr/ADR-0054.md" },
   { "ADR-0055: Wave 26-44 SOTA Convergence: Pure-Upstream TV (ta/14), Sub-Second Ignition & Multi-Account/Banked API" = "adr/ADR-0055.md" },
+  { "ADR-0056: Post-Alert, SIP Collared-Stop, CPCV PBO+DSR, JEV Shadow & :12736 SSOT" = "adr/ADR-0056.md" },
+  { "ADR-0057: 4-Provider Banked-API, AST Tier-S Review, 6-Lane Verifier & Item 1220" = "adr/ADR-0057.md" },
   { "ADR-0058: Full SOTA Landscape Saturation Seal (TV Pine v6, Zero-CDP, EdgarTools PIT, CI Gate & Agentic Loops)" = "adr/ADR-0058.md" },
 ]
 

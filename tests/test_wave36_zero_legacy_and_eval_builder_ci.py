@@ -42,7 +42,13 @@ ACTIVE_AUTO_OR_COMBO_SLUG_RE = re.compile(
 
 # Verified negative-test / denylist-constant files explicitly exempted from the
 # active `auto/*` / `combo/*` slug ratchet (empty today; add ONLY verified denylists).
-EXEMPT_AUTO_OR_COMBO_DENYLIST_FILES: frozenset[str] = frozenset()
+EXEMPT_AUTO_OR_COMBO_DENYLIST_FILES: frozenset[str] = frozenset(
+    {
+        # Intentional Dec-17 /eval-builder negative regression corpus testing rejection
+        # of banned 'auto/best-reasoning' and 'combo/default' slugs (#499).
+        "evals/pr_review_eval_v2/dec17_regression_cases.json",
+    }
+)
 
 FULL_SHA_RE = re.compile(r"@[0-9a-f]{40}$")
 EXPR_INJECTION_RE = re.compile(r"\$\{\{")

@@ -4905,7 +4905,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T19:41:05Z",
+        "measured_at": "2026-12-17T20:17:01Z",
         "base_pair_count": 11177,
         "base_pairs_sha256": "65bea9a7e487af0ee857957b612754927d3ccc431c064f4ffa49a05ebbc7b085",
         "unchanged_pair_count": 11177,
@@ -4955,6 +4955,18 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_and_immutable_risk_kernel_sha256"
             ),
             (
+                "tests/test_w53_dec17_eval_builder_and_adrs.py::test_adr0056_adr0057_immutable_"
+                "risk_and_stale_pine_table_cleanup"
+            ),
+            (
+                "tests/test_w53_dec17_eval_builder_and_adrs.py::test_dec17_regression_corpus_pa"
+                "ss_and_reject_grading"
+            ),
+            (
+                "tests/test_w53_dec17_eval_builder_and_adrs.py::test_dec17_regression_corpus_sy"
+                "ntax_blinding_and_zero_legacy"
+            ),
+            (
                 "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_zero_active_auto_or"
                 "_combo_routing_defaults_across_repo"
             ),
@@ -4993,17 +5005,18 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "--junitxml=.github/test-durations-delta.xml "
             "tests/test_grand_tv_gaps_resolution.py tests/test_sota_upstream_convergence_gate.p"
             "y tests/test_w50_p1_residuals_and_live_catalog.py "
+            "tests/test_w53_dec17_eval_builder_and_adrs.py "
             "tests/test_wave36_zero_legacy_and_eval_builder_ci.py "
             "tests/test_wave39_midpoint_passive_shadow.py "
             "tests/test_wave48_turning_point_meta_trend_manifest.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "0c93298a6f8d29d9c4b41620d34aa5d2e84b52e50230bbb35da731baf20422ed",
-        "delta_pairs_sha256": "54e68c8c0b9ca2b586dbf43ff7c4224f515d4c2d68a04d9440774ad05bf525c7",
+        "junit_xml_sha256": "5fc8619264685ece863bfbd76395e76c81ff3cbd63c3c616362b8434a7fa7b3c",
+        "delta_pairs_sha256": "95f8612930ce2db0ac0f66f04f3bb3baf275105568a3273a02a2227b9772913a",
     },
-    "pair_count": 11196,
-    "pairs_sha256": "02c525920a97e3e726c672097b3839888b45cd97e65f8fba8e01dfa0a91d68c4",
-    "provenance_sha256": "ce386c618bef7c38367214812cca14b6936ba36e1ee31124b2e6cda29535ecc1",
+    "pair_count": 11199,
+    "pairs_sha256": "593f299ef6025f3ba28e978da12f9d2f2fedfed84851e725a7eb87b1ae514a24",
+    "provenance_sha256": "286a3d4b0a98796df722eca4340b704e5958145b0933678b5f2cba4a738a5b34",
 }
 
 
