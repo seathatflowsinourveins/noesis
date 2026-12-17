@@ -49,13 +49,13 @@ def test_opus_replay_and_cold_refusal(dispatch: Mock, monkeypatch: pytest.Monkey
     estimates = [3400] * 39 + [3411]
     estimate = Mock(side_effect=estimates * 2)
     monkeypatch.setattr(pf, "_estimate_prompt_tokens", estimate, raising=False)
-    with pytest.raises(dm.DailyBudgetExceededError, match="1.089655"):
+    with pytest.raises(dm.DailyBudgetExceededError, match="3.956855"):
         pf.run_promptfoo_suite(offline=False, daily_budget_usd=Decimal("1"))
     dispatch.assert_not_called()
-    dry = pf.run_promptfoo_suite(offline=False, dry_run=True, daily_budget_usd=Decimal("1.089655"))
+    dry = pf.run_promptfoo_suite(offline=False, dry_run=True, daily_budget_usd=Decimal("3.956855"))
     assert dry["projected_input_tokens"] == 136011
-    assert dry["projected_max_output_tokens"] == 20480
-    assert Decimal(dry["projected_worst_case_usd"]) == Decimal("1.089655")
+    assert dry["projected_max_output_tokens"] == 163840
+    assert Decimal(dry["projected_worst_case_usd"]) == Decimal("3.956855")
 
 
 @pytest.mark.parametrize(

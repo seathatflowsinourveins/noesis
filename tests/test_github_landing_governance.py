@@ -4901,11 +4901,143 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T08:48:09Z",
+        "measured_at": "2026-12-17T09:00:22Z",
         "base_pair_count": 10635,
         "base_pairs_sha256": "66ae0c6e21edb142e9b6a3d017f49deff1823bc0d170ab1469ec91630a80062d",
         "unchanged_pair_count": 10635,
         "added_node_ids": [
+            (
+                "tests/test_wave43_banked_api_failover.py::test_3tier_429_529_402_failover_rele"
+                "ases_reservations_with_zero_overshoot"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_ambiguous_billed_timeout_settle"
+                "s_worst_case_and_prevents_budget_overshoot"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_decoupled_fable50_blocks_fable_"
+                "above_50_but_allows_opus55_and_fable_below_50"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_direct_key_resolution_names_onl"
+                "y_and_secret_scrubber"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[anthropic/claude-3-7-sonnet]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[anthropic/claude-4-opus]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[anthropic/claude-fable-5-2]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[auto/best-reasoning]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[auto]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[combo/sota-workhorse-auto]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[dva/claude-opus-5-high]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[gemini/gemini-3.8-flash]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[openai/gpt-5.1]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[openai/gpt-6.2-astra]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[sota-adversary-cross-family]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[sota-fast-eval-auto]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_combo_auto_legacy_a"
+                "nd_banked_fable[sota-workhorse-auto]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_hard_blocks_unguarded_neon_head"
+                "room_and_omniroute_policy_breaches"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_malformed_provider_result_settl"
+                "es_worst_case_with_zero_reservation_leak[bad_result0]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_malformed_provider_result_settl"
+                "es_worst_case_with_zero_reservation_leak[bad_result1]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_malformed_provider_result_settl"
+                "es_worst_case_with_zero_reservation_leak[bad_result2]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_malformed_provider_result_settl"
+                "es_worst_case_with_zero_reservation_leak[not-a-result]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_redacts_query_key_auth_header_a"
+                "nd_custom_configured_env_secrets"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_rejects_silent_gateway_downgrad"
+                "e_in_model_returned_after_settlement[anthropic/claude-fable-5-2]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_rejects_silent_gateway_downgrad"
+                "e_in_model_returned_after_settlement[combo/sota-workhorse-auto]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_rejects_silent_gateway_downgrad"
+                "e_in_model_returned_after_settlement[gemini-3.8-flash]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_rejects_silent_gateway_downgrad"
+                "e_in_model_returned_after_settlement[sota-workhorse-auto]"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_sparse_direct_keys_preserve_can"
+                "onical_pool_slot_numbers"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_w44b_catalyst_research_eval_zer"
+                "o_auto_slugs"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_w44b_neon_budget3072_and_anthro"
+                "pic_4096_and_flash38_retired"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_w44b_promptfoo_omniroute_direct"
+                "_env_and_auto_fable_rejection"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_w45c_edgar_neon_5120_thinking_b"
+                "udget_and_promptfoo_live_configs_hardened"
+            ),
+            (
+                "tests/test_wave43_banked_api_failover.py::test_zero_asserts_in_failover_module"
+                "_and_risk_sha_immutable"
+            ),
             (
                 "tests/test_wave44_orca_account_failover.py::test_w44a_antigravity_issue68348_s"
                 "tandby_unread_and_expired_reset_guidance"
@@ -4931,15 +5063,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_wave44_orca_account_failover.py"
+            "tests/test_wave43_banked_api_failover.py tests/test_wave44_orca_account_failover.p"
+            "y"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "54b7d3b93047770dbf257650917723a5fcd0d226baadcd7a688f98000cd5e5c0",
-        "delta_pairs_sha256": "0d8f1f51b078f0f87c4482afb86e43dc6ee8eec7aa85a8bcb7586ab3e4a173da",
+        "junit_xml_sha256": "1833ff85284d7ae011c9fc9de0a096129ab3867d7fddf91f86c45d253cec7bc6",
+        "delta_pairs_sha256": "ab27d721682c1b01ed944fa637eb98256c71d73575bd79600d6d4541793bd72a",
     },
-    "pair_count": 10640,
-    "pairs_sha256": "0880cdff3c65507b5109151cb8cb697601eb8444dd4fbd2744d5ebb20a6686ba",
-    "provenance_sha256": "1016e1da91bcbfc2942033f95adfc32fb519f17e1f14669784683cb171d67395",
+    "pair_count": 10673,
+    "pairs_sha256": "6fe14b2c73d7b76f33e3803b749e2adf7d5a88f701f76b7c1e7ce21372bef551",
+    "provenance_sha256": "922ac7842d4cac18acbd7128d6c86d265d9de81d8ffc2a5069972d6c344f60b4",
 }
 
 

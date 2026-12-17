@@ -1052,6 +1052,7 @@ def test_f2_never_overwrites_original_filing_id_or_digest_on_legacy_replay(
         daily_budget_usd=Decimal("0.50"),
         provider="google",
         model="gemini-4-neon",
+        max_output_tokens=5120,
         state_dir=tmp_path / "suffixed",
     )
     v2_idem = wf.compute_filing_idempotency_digest(digest, provider="google", model="gemini-4-neon")
@@ -1537,7 +1538,7 @@ def test_f4_edgar_and_promptfoo_thread_clock_into_gemini4_reserve_and_settle(
         daily_budget_usd=Decimal("5.00"),
         provider="google",
         model="gemini-4-neon",
-        max_output_tokens=1024,
+        max_output_tokens=5120,
         state_dir=tmp_path,
     )
     pf_pre = wf._preflight_validate(digest, cfg, now=PRE_WINDOW_2027_01_11)
@@ -1564,7 +1565,7 @@ def test_f4_edgar_and_promptfoo_thread_clock_into_gemini4_reserve_and_settle(
         usage=SimpleNamespace(
             requests=1,
             input_tokens=in_bytes,
-            output_tokens=1024,
+            output_tokens=5120,
             cache_read_tokens=0,
             cache_write_tokens=0,
             unmeasured_requests=0,
@@ -1679,7 +1680,7 @@ def test_f4_edgar_boundary_straddle_refuses_tight_cap_before_invocation(
         daily_budget_usd=Decimal("5.00"),
         provider="google",
         model="gemini-4-neon",
-        max_output_tokens=1024,
+        max_output_tokens=5120,
         state_dir=tmp_path / "state-straddle",
     )
     in_bytes = int(
@@ -1690,20 +1691,20 @@ def test_f4_edgar_boundary_straddle_refuses_tight_cap_before_invocation(
     pre_only_cap = dm.project_google_worst_case_usd(
         model="gemini-4-neon",
         input_bound_bytes=in_bytes,
-        max_output_tokens=1024,
+        max_output_tokens=5120,
         as_of=PRE_2027_01_12,
     )
     post_bound = dm.project_google_worst_case_usd(
         model="gemini-4-neon",
         input_bound_bytes=in_bytes,
-        max_output_tokens=1024,
+        max_output_tokens=5120,
         as_of=POST_2027_01_12,
     )
     assert post_bound > pre_only_cap
 
     # 1. Starting at 2027-01-11T23:59:59Z with a 1.00x-only cap MUST refuse before invocation.
     calls = _install_offline_funded_google_edgar(
-        monkeypatch, digest=digest, input_tokens=in_bytes, output_tokens=1024
+        monkeypatch, digest=digest, input_tokens=in_bytes, output_tokens=5120
     )
     ledger_before = ledger.path.read_bytes()
     tight_cfg = replace(probe_cfg, daily_budget_usd=pre_only_cap)
@@ -1739,7 +1740,7 @@ def test_f4_edgar_boundary_straddle_refuses_tight_cap_before_invocation(
     # 3. Genuine control well before cutoff (12:00Z): 1.00x cap succeeds cleanly.
     ctrl_digest = _digest("acc-f4-pre-window-ctrl")
     ctrl_calls = _install_offline_funded_google_edgar(
-        monkeypatch, digest=ctrl_digest, input_tokens=in_bytes, output_tokens=1024
+        monkeypatch, digest=ctrl_digest, input_tokens=in_bytes, output_tokens=5120
     )
     ctrl_res = wf.run_edgar_catalyst_workflow(
         ctrl_digest,
@@ -1777,7 +1778,7 @@ def test_f4_edgar_advancing_clock_settlement_and_telemetry_agree(
         daily_budget_usd=Decimal("1.00"),
         provider="google",
         model="gemini-4-neon",
-        max_output_tokens=1024,
+        max_output_tokens=5120,
         state_dir=tmp_path / "state-dir-a",
     )
     in_bytes_a = int(
@@ -1794,7 +1795,7 @@ def test_f4_edgar_advancing_clock_settlement_and_telemetry_agree(
         monkeypatch,
         digest=digest_a,
         input_tokens=in_bytes_a,
-        output_tokens=1024,
+        output_tokens=5120,
         cached_tokens=0,
         on_call=_cross_midnight_during_call,
     )
@@ -1808,7 +1809,7 @@ def test_f4_edgar_advancing_clock_settlement_and_telemetry_agree(
     expected_125 = dm.project_google_worst_case_usd(
         model="gemini-4-neon",
         input_bound_bytes=in_bytes_a,
-        max_output_tokens=1024,
+        max_output_tokens=5120,
         as_of=POST_2027_01_12,
     )
     assert res_a["status"] == "OK"
@@ -1848,7 +1849,7 @@ def test_f4_edgar_advancing_clock_settlement_and_telemetry_agree(
         monkeypatch,
         digest=digest_b,
         input_tokens=in_bytes_b,
-        output_tokens=1024,
+        output_tokens=5120,
         cached_tokens=0,
     )
     res_b = wf.run_edgar_catalyst_workflow(
@@ -1861,13 +1862,13 @@ def test_f4_edgar_advancing_clock_settlement_and_telemetry_agree(
     expected_100_b = dm.project_google_worst_case_usd(
         model="gemini-4-neon",
         input_bound_bytes=in_bytes_b,
-        max_output_tokens=1024,
+        max_output_tokens=5120,
         as_of=PRE_2027_01_12,
     )
     expected_125_b = dm.project_google_worst_case_usd(
         model="gemini-4-neon",
         input_bound_bytes=in_bytes_b,
-        max_output_tokens=1024,
+        max_output_tokens=5120,
         as_of=POST_2027_01_12,
     )
     assert res_b["status"] == "OK"

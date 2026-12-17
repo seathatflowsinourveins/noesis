@@ -748,7 +748,7 @@ def test_otel_provider_name_for_google_comes_from_the_semantic_conventions() -> 
 
 def _job_env(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("TIER0_EDGAR_CATALYST_DAILY_BUDGET_USD", "0.50")
-    monkeypatch.setenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", "1.00")
+    monkeypatch.setenv("TIER0_PROMPTFOO_DAILY_BUDGET_USD", "2.50")
     monkeypatch.delenv("OTEL_EXPORTER_OTLP_ENDPOINT", raising=False)
 
 
@@ -1013,7 +1013,7 @@ def test_google_promptfoo_refuses_before_probe_key_reserve_or_eval(
     fake = install_fake_promptfoo(tmp_path, config_path=pf.DEFAULT_LIVE_CONFIG)
     monkeypatch.delenv("GEMINI_API_KEY")
     kwargs: dict[str, Any] = dict(
-        daily_budget_usd=Decimal("1"),
+        daily_budget_usd=Decimal("2.50"),
         offline=False,
         provider="google",
         model="gemini-4-hydrogen",
@@ -1049,7 +1049,7 @@ def test_promptfoo_job_runs_the_tracked_google_suite_through_the_ledger(
     assert receipt["pool_ledger_at_start"]["pool"] == pool.label
     suite = receipt["suite_result"]
     assert suite["provider_id"] == "google:gemini-4-hydrogen"
-    assert Decimal(suite["pool_ledger"]["reserved_usd"]) == Decimal("0.5813265")
+    assert Decimal(suite["pool_ledger"]["reserved_usd"]) == Decimal("1.9637265")
     assert suite["genai_meter_receipt"]["status"] == "skipped"
     assert list((pool.data_root / "manifests").glob("genai_otel_meter_receipt*")) == []
     journal = defs.summarize_promptfoo_regression_for_journal(receipt)
@@ -1342,7 +1342,8 @@ def test_edgar_unit_inline_code_runs_the_google_workflow_behind_both_gates(
     assert use_dbos is True
     assert (config.provider, config.model) == ("google", "gemini-4-hydrogen")
     assert config.daily_budget_usd == Decimal("0.50")
-    assert config.max_output_tokens == 1024
+    assert config.max_output_tokens == 5120
+    assert config.thinking_budget == 3072
     assert config.allow_postwall_live is False
     # A schedule invocation has its own id. DBOS sees the original accession on every run.
     assert (
@@ -1510,13 +1511,27 @@ def test_frontier_google_models_pricing_thinking_bounds_and_metering(tmp_path: P
     )
 
     for frontier_model in ("gemini-4-neon", "gemini-3.8-flash"):
-        settings = wf.build_submit_model_settings(
-            _google_config(tmp_path, model=frontier_model, max_output_tokens=1024)
-        )
-        assert settings["google_thinking_config"] == {
-            "thinking_level": "LOW",
-            "include_thoughts": False,
-        }
+        if frontier_model == "gemini-4-neon":
+            settings = wf.build_submit_model_settings(
+                _google_config(
+                    tmp_path,
+                    model=frontier_model,
+                    max_output_tokens=5120,
+                    thinking_budget=3072,
+                )
+            )
+            assert settings["google_thinking_config"] == {
+                "thinking_budget": 3072,
+                "include_thoughts": False,
+            }
+        else:
+            settings = wf.build_submit_model_settings(
+                _google_config(tmp_path, model=frontier_model, max_output_tokens=1024)
+            )
+            assert settings["google_thinking_config"] == {
+                "thinking_level": "LOW",
+                "include_thoughts": False,
+            }
 
 
 def test_edgar_unit_and_gate_honor_frontier_200_pool_and_env_model(
@@ -1535,7 +1550,13 @@ def test_edgar_unit_and_gate_honor_frontier_200_pool_and_env_model(
     assert seen["soft_alert_threshold_usd"] == "160.00"
     assert seen["soft_alert_triggered"] is True
 
-    config = _google_config(tmp_path, model="gemini-4-neon", daily_budget_usd=Decimal("20.00"))
+    config = _google_config(
+        tmp_path,
+        model="gemini-4-neon",
+        daily_budget_usd=Decimal("20.00"),
+        max_output_tokens=5120,
+        thinking_budget=3072,
+    )
     preflight = wf._preflight_validate(_digest(), config)
     wf._funded_run_gate(config, preflight, api_key=None, now=pool.now)
     assert preflight["pool_ledger_preflight"]["monthly_cap_usd"] == "200.00"
@@ -1664,14 +1685,15 @@ def test_promptfoo_frontier_configs_pass_paid_contract_and_auto_select() -> None
     neon_suite = pf.load_paid_google_suite(pf.FRONTIER_NEON_LIVE_CONFIG, model="gemini-4-neon")
     assert len(neon_suite.cases) == 40
     assert neon_suite.provider_id == "google:gemini-4-neon"
-    assert neon_suite.max_output_tokens == 512
-    assert neon_suite.suite_worst_case_usd == Decimal("1.162653")
+    assert neon_suite.max_output_tokens == 5120
+    assert neon_suite.suite_worst_case_usd == Decimal("3.927453")
     assert neon_suite.suite_worst_case_usd < Decimal("20.00")
 
     hydrogen_suite = pf.load_paid_google_suite(pf.DEFAULT_LIVE_CONFIG, model="gemini-4-hydrogen")
     assert len(hydrogen_suite.cases) == 40
     assert hydrogen_suite.provider_id == "google:gemini-4-hydrogen"
-    assert hydrogen_suite.suite_worst_case_usd == Decimal("0.5813265")
+    assert hydrogen_suite.max_output_tokens == 5120
+    assert hydrogen_suite.suite_worst_case_usd == Decimal("1.9637265")
 
     dry = pf.run_promptfoo_suite(
         daily_budget_usd=Decimal("20.00"),

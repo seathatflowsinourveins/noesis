@@ -43,7 +43,9 @@ def test_active_off_hot_path_defaults_are_dec2026_frontier() -> None:
         encoding="utf-8"
     )
     assert "id: google:gemini-4-hydrogen" in live_yaml
-    assert "thinkingLevel: LOW" in live_yaml
+    assert "maxOutputTokens: 5120" in live_yaml
+    assert "thinkingBudget: 3072" in live_yaml
+    assert "thinkingLevel:" not in live_yaml
     for legacy in LEGACY_MODELS:
         assert legacy not in live_yaml
 
