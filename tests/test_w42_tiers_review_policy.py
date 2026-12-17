@@ -2229,6 +2229,36 @@ def test_w4_sentinel_3_final_edge_cases_toctou_ttl_rank_and_json_string_framing(
     with pytest.raises(PermissionError, match="max_rank=1440m"):
         asyncio.run(lm_1h.acall(req_ext_masked))
 
+    # 6. Sequence/nested & unknown-key/opaque-object cache_control MUST fail closed (no 5m fallback)
+    seq_masked: Any = [{"retention": "5m", "ttl": "24h"}]
+    seq_off_24h: Any = [{"mode": "off", "ttl": "24h"}]
+    doubly_nested: Any = [[{"retention": "5m"}, [{"ttl": "24h"}]]]
+    for bad_seq in (seq_masked, seq_off_24h, doubly_nested):
+        with pytest.raises(PermissionError, match="max_rank=1440m"):
+            lm_1h("hi", cache_control=bad_seq)
+        with pytest.raises(PermissionError, match="max_rank=1440m"):
+            lm_1h("hi", extra_body={"cache_control": bad_seq})
+        with pytest.raises(PermissionError, match="max_rank=1440m"):
+            lm_1h.copy(cache_control=bad_seq)
+        req_ext_seq = Lm15Request(
+            model=lm_1h.model,
+            messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
+            config=Lm15Config(max_tokens=8192, extensions={"cache_control": bad_seq}),
+        )
+        with pytest.raises(PermissionError, match="max_rank=1440m"):
+            asyncio.run(lm_1h.acall(req_ext_seq))
+
+    with pytest.raises(PermissionError, match="Unrecognized cache config key"):
+        lm_1h("hi", cache_control={"custom_ttl": "24h"})
+    with pytest.raises(PermissionError, match="Unsupported opaque cache object type"):
+        lm_1h("hi", cache_control=SimpleNamespace(ttl="24h"))
+    with pytest.raises(PermissionError, match="Ambiguous non-empty cache mapping"):
+        lm_1h("hi", cache_control={"key": "opaque"})
+    cyclic_cc: list[Any] = []
+    cyclic_cc.append(cyclic_cc)
+    with pytest.raises(PermissionError, match="Cyclic cache option"):
+        lm_1h("hi", cache_control=cyclic_cc)
+
     assert len(sync_calls) == 0 and len(async_calls) == 0
 
 
