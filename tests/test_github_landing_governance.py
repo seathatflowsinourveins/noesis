@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T14:22:22Z",
+        "measured_at": "2026-12-17T14:33:01Z",
         "base_pair_count": 10751,
         "base_pairs_sha256": "8f5976fd3bc343dad9f47ad934434b945d782783b2e392b6f041cdba4cbb0c3b",
         "unchanged_pair_count": 10751,
@@ -5727,6 +5727,232 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "oss_catalog_and_outputs"
             ),
             (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_causal_lookahead_rej"
+                "ected_fail_closed"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_classification_taxon"
+                "omy_early_extended_winner_chase_noise_and_pending"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_cli_end_to_end_multi"
+                "_manifest_fixture"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_deterministic_sha256"
+                "_seal_and_safety_invariants"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_fail_closed_validati"
+                "on_naive_ts_nan_inf_inverted_stop_and_ohlc"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_forward_snapshots_fi"
+                "le_and_archived_parquet_dedup_vs_collision"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_four_tier_lossless_l"
+                "adder_progression_and_stop_lockout"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_mixed_lookahead_and_"
+                "causal_bars_drops_only_lookahead_and_preserves_alert_identity"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_movers_manifest_dedu"
+                "plicates_symbol_and_blocks_post_alert_context"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_p0_1_post_alert_move"
+                "r_context_never_leaks_lookahead"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_10_cloud_alert_id"
+                "_collision_and_skipped_malformed_rows_audited"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_2_stop_aware_aggr"
+                "egates_and_gap_through_stop_fills"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_3_same_bar_arm_an"
+                "d_reverse_exact_boundaries_and_t1_floor"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_4_profitable_exte"
+                "nded_entry_distinguished_from_chase_trap"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_5_horizon_window_"
+                "min_max_and_future_clock_enforcement"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_6_unstamped_mover"
+                "_prices_and_bad_mover_rows_fail_closed"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_7_straddling_and_"
+                "unbounded_ohlc_bars_clipped_to_close_only"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_8_fail_closed_mis"
+                "sing_side_invalid_stop_and_cloud_per_config_side"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_9_classify_track_"
+                "honors_explicit_track1_and_track2_opportunity_track"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_p2_duckdb_archive_ti"
+                "ed_timestamps_and_optuna_min_sample_size"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_ratchet_stop_locks_p"
+                "rofit_after_t2_reversal_and_widen_noise_signal"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit2_p1_1_overla"
+                "p_hit_open_stop_restores_exact_mfe_and_tier"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit2_p1_2_grand_"
+                "rank_post_alert_wrapper_fields_gated_causally"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit2_p1_3_tri_st"
+                "ate_track_booleans_and_native_over_mover_merge"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit2_p2_hold_bas"
+                "eline_bounds_and_forward_container_drift"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p1_1_overla"
+                "p_state_restore_without_stop_change_long_short_and_tier"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
+                "rand_rank_wrapper_gates_parametrized[confirm_delay_sec-95-confirm_delay_sec-95"
+                "]"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
+                "rand_rank_wrapper_gates_parametrized[daily_change_pct-55.0-daily_change_pct-55"
+                ".0000]"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
+                "rand_rank_wrapper_gates_parametrized[dollar_vol-80000000.0-track-TRACK_1_TECHN"
+                "ICAL_SECTOR_MID_LARGE]"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
+                "rand_rank_wrapper_gates_parametrized[early_ignition_detected-True-early_igniti"
+                "on_detected-True]"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
+                "rand_rank_wrapper_gates_parametrized[early_momentum_rocket-True-track-TRACK_2_"
+                "SMALL_CAP_EARLY_EXTREME]"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
+                "rand_rank_wrapper_gates_parametrized[is_flagship_liquid-True-track-TRACK_1_TEC"
+                "HNICAL_SECTOR_MID_LARGE]"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
+                "rand_rank_wrapper_gates_parametrized[liquidity_tier-SMALLCAP_EARLY_1_TO_10-tra"
+                "ck-TRACK_2_SMALL_CAP_EARLY_EXTREME]"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
+                "rand_rank_wrapper_gates_parametrized[list_memberships-wrapper_value10-track-TR"
+                "ACK_1_TECHNICAL_SECTOR_MID_LARGE]"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
+                "rand_rank_wrapper_gates_parametrized[peak_confirmed-True-peak_confirmed-True]"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
+                "rand_rank_wrapper_gates_parametrized[price_tier-SMALLCAP_EARLY_1_TO_10-track-T"
+                "RACK_2_SMALL_CAP_EARLY_EXTREME]"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
+                "rand_rank_wrapper_gates_parametrized[stage-PARABOLIC_CLIMAX_SURGE-stage-PARABO"
+                "LIC_CLIMAX_SURGE]"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_bounds_g"
+                "eometry_cloud_tokens_and_oversized_interval"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit4_p1_aggregat"
+                "e_bar_preserves_finer_bar_lock_long_and_short"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit4_p2_extreme_"
+                "timestamps_and_active_session_gate"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit5_p1_1_aggreg"
+                "ate_old_low_and_gapped_sibling_long_and_short"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit5_p1_2_stradd"
+                "ling_aggregate_never_preempts_finer_sibling_long_and_short"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit5_p2_huge_epo"
+                "ch_huge_decimal_and_outer_opportunity_track_gate"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit6_p1_1_gapped"
+                "_finer_series_aggregate_defers_to_nested_sibling_long_and_short"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit6_p2_decimal_"
+                "overflow_micro_risk_and_same_instant_t1_lock"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit7_p1_1_aggreg"
+                "ate_open_proves_breach_blocks_sibling_deferral_long_and_short"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit8_p1_1_bar_op"
+                "en_event_preempts_earlier_closing_bars_and_quotes"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit_p1_1_overlap"
+                "ping_bar_quote_and_shared_close_extremes"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit_p1_2_cloud_s"
+                "ide_never_leaks_from_unrelated_symbol_config"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit_p1_3_exact_d"
+                "edup_merges_track_and_chase_and_flags_conflicts"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit_p1_4_exact_2"
+                "r_division_free_trigger_and_path_independent_t1_floor"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit_p2_hardening"
+                "_stale_ctx_whitespace_id_strict_bool_and_drift"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_track1_vs_track2_seg"
+                "mentation_and_optuna_tuning_signals"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_usable_denominator_s"
+                "trictly_separate_from_missing_horizon"
+            ),
+            (
                 "tests/test_wave3_subsecond_and_post_alert_grader.py::test_compounding_tuner_mo"
                 "notonic_objective_no_sign_inversion"
             ),
@@ -5750,15 +5976,16 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_item1220_workstation_parallel_runtime.py "
             "tests/test_w40_post429_catalyst_omniroute_and_neon8192.py "
             "tests/test_w44_ast_diff_context.py tests/test_wave27_banked_api_sota_workloads.py "
+            "tests/test_wave30_post_alert_performance_monitor.py "
             "tests/test_wave3_subsecond_and_post_alert_grader.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "e8e773bf9f23a41b184369cb23ccbe3fd6277055affd2c52ee206c508f125122",
-        "delta_pairs_sha256": "5f75b6bf404358b9514cd492a4835d96cd427ce25f176d6a619fa0e2fd74bab7",
+        "junit_xml_sha256": "7dc6187c6b758734c06138eb6e676ce35093cc94e1ac6882b06920593570406e",
+        "delta_pairs_sha256": "1f6b7004d310b769268ac4c9949222872e474f76b2d083eb623efa839c3ae575",
     },
-    "pair_count": 10958,
-    "pairs_sha256": "b3e740848099397b42229532f941c9a158f8711e4e5d97bd925b4c221a665268",
-    "provenance_sha256": "e61bb11d434de2cead03f25d607f3c1b1a07643a8353d8784b9d447c25b0f893",
+    "pair_count": 11012,
+    "pairs_sha256": "e2cbb8c71a55f5119834d5d23b21dec0176a22bfedce80cd90c0c61091a39824",
+    "provenance_sha256": "dd23d43ca9b64b4d3e677adf3891f5efe6e9acb1c7bb7c5f8e4ba142a7c390cb",
 }
 
 
