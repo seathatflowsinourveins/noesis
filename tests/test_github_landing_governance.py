@@ -4901,11 +4901,123 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T04:54:13Z",
+        "measured_at": "2026-12-17T05:05:09Z",
         "base_pair_count": 10292,
         "base_pairs_sha256": "433d4805445fc6fb185ec11956a1a9e712c2a0452c73c2113e99ad809312c012",
         "unchanged_pair_count": 10292,
         "added_node_ids": [
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[GEMINI-3.8-FLASH]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[claude-3-5-haiku-latest]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[claude-4-sonnet]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[claude-haiku-4-5-20251001]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[claude-haiku-4-5]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[claude-opus-4-6]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[claude-sonnet-4-5-20250929]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[gemini-3-flash]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[gemini-3-pro-preview]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[gemini-3.5-flash-lite]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[gpt-5-codex]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[gpt-5-mini]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[gpt-5.4]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[gpt-5]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[gpt-6.2-astra]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids_det"
+                "ected_including_bare_forms[gpt-6.2]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_both_safety_manifests_requi"
+                "red_and_review_fence_checked"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_clean_repo_passes_zero_exit"
+                "_and_structured_json"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_cooldown_override_active_be"
+                "fore_expiry_and_expired_on_expiry_date"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_cooldown_override_midday_ti"
+                "mestamp_iso_duration_and_overflow"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_gate_zero_self_invention_st"
+                "dlib_pyyaml_only_zero_custom_parsers_and_zero_asserts"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_git_ls_files_respects_gitig"
+                "nore_and_ignores_untracked_local_files"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_live_worktree_safety_invari"
+                "ants_hermetic"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_p0_structured_configs_and_d"
+                "eclarative_ast_grep_never_downgraded"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_report_only_downgrades_p1_o"
+                "nly_cli_validation_and_minus_o_subprocess"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_secret_files_never_opened_a"
+                "nd_root_anchored_ignores"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_stale_otel_scope_version_vi"
+                "a_pyyaml_allowlist_and_anchors"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_target_claude_version_overr"
+                "ide_still_flags_corrupt_harness_manifest"
+            ),
             (
                 "tests/test_wave36_post_alert_sota_cockpit.py::test_active_positions_track_cons"
                 "istency_and_fail_closed_missing_floors"
@@ -4999,17 +5111,18 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
+            "tests/test_sota_upstream_convergence_gate.py "
             "tests/test_wave36_post_alert_sota_cockpit.py "
             "tests/test_wave36_zero_legacy_and_eval_builder_ci.py "
             "tests/test_wave37_unified_diff_eval_corpus.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "d25a68bf79cd49aa364ae5c5cecff91375f77d56fd03ce979b1a1c4fc64113e2",
-        "delta_pairs_sha256": "f4387cab17c552129e7b35f486287955b689598c3598f2c210e141da5d40503a",
+        "junit_xml_sha256": "a3ae2a9a53786d5818a16637578252284d977d667bd0361d9079aa3649bd7897",
+        "delta_pairs_sha256": "1a76c711dfb2301e2cb16bfecaffa414759aa1a683ae8ff5fc8fd054ec82eaa9",
     },
-    "pair_count": 10314,
-    "pairs_sha256": "c489d7b61f2e878d78f859248204ea7ddd3c75cabc6fc54b24356848c9550797",
-    "provenance_sha256": "8922715827fe2a98299fb6edec149d055b4cea8fb77b5de56c11883c8a33a652",
+    "pair_count": 10342,
+    "pairs_sha256": "2009d82ac8fa4310396cba9f75448f0f524587ddb4d8c51f3c225c98d641f73e",
+    "provenance_sha256": "66a86ea4752ce3c9ee176e934e8825895a2653d8c4a9452e5cd211395c84a609",
 }
 
 
