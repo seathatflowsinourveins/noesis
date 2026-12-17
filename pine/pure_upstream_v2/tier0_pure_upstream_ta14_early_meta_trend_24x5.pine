@@ -1,0 +1,136 @@
+//@version=6
+indicator("Tier-0 Pure Upstream ta/14 Early Meta-Trend 24x5", shorttitle="T0_PURE_UPSTREAM_V2", overlay=true, max_bars_back=300)
+
+// GATED-ADMISSION V2 COMPANION (Wave 38C):
+//   - ADMITTED on main upstream-map.toml: TradingView/TechnicalRating/3
+//   - GATED PENDING upstream-map.toml bump (main pins TradingView/ta/10):
+//       TradingView/ta/14, TradingView/RelativeValue/3, PineCoders/Time/5
+// Governance: paper_only=True | LIVE_EXECUTION_ENABLED=false | semi_auto_confirmed=false | order_eligible=False | qty=1 | Rule-612 authority: src/tier0_sota/risk.py
+import TradingView/ta/14 as tvta
+import TradingView/TechnicalRating/3 as tvtr
+import TradingView/RelativeValue/3 as tvrv
+import PineCoders/Time/5 as pctime
+
+// ── 1. Official Upstream Inputs (9 clean knobs) ──────────────────────────────
+grp_up = "01 · Official TV Upstream Signals (ta/14 + RelativeValue/3)"
+i_track_mode    = input.string("AUTO_BY_LIQUIDITY", "Track Mode", options=["AUTO_BY_LIQUIDITY", "TRACK_1_TECHNICAL_SECTOR_MID_LARGE", "TRACK_2_SMALL_CAP_EARLY_EXTREME"], group=grp_up)
+i_htf_tf        = input.timeframe("5", "Causal HTF Confirm Timeframe", group=grp_up)
+i_min_rvol      = input.float(1.5, "Min Official RVOL@Time (20D Cum)", minval=1.0, maxval=10.0, step=0.1, group=grp_up)
+i_min_er        = input.float(0.25, "Min ta/14 Efficiency Ratio (10)", minval=0.05, maxval=0.90, step=0.05, group=grp_up)
+i_st_factor     = input.float(3.0, "Official SuperTrend Factor (ATR 10)", minval=1.0, maxval=6.0, step=0.25, group=grp_up)
+i_min_rating    = input.float(0.10, "Min TechnicalRating Consensus", minval=0.05, maxval=0.80, step=0.05, group=grp_up)
+i_chase_vwap_z  = input.float(2.0, "Anti-Chase VWAP Stdev Ceiling (z)", minval=1.0, maxval=4.0, step=0.25, group=grp_up)
+i_cooldown_bars = input.int(5, "Confirmed Alert Cooldown (Bars)", minval=1, maxval=60, group=grp_up)
+i_show_card     = input.bool(true, "Show Read-Only Native Preset Card", group=grp_up)
+
+// ── 2. Native Session & ToD Dollar-Volume Liquidity Classification ───────────
+bool  new_day         = timeframe.change("D")
+float bar_dvol        = close * volume
+float cum_dvol        = tvrv.calcCumulativeSeries(bar_dvol, new_day, false)
+float avg_dvol_tod    = tvrv.averageAtTime(bar_dvol, 20, "1D", true)
+float dvol_ratio      = not na(avg_dvol_tod) and avg_dvol_tod > 0.0 ? cum_dvol / avg_dvol_tod : na
+// Liquidity floor aligns with scanner.py ($10 price + $15M ToD $Vol; spread <=18bp verified in Python).
+bool  auto_is_track1  = close >= 10.0 and not na(cum_dvol) and cum_dvol >= 15000000.0
+bool  is_track2       = i_track_mode == "TRACK_2_SMALL_CAP_EARLY_EXTREME" or (i_track_mode == "AUTO_BY_LIQUIDITY" and not auto_is_track1)
+int   track_badge     = is_track2 ? 2 : 1
+string sess_label     = session.ismarket ? "RTH" : session.ispremarket ? "PRE_MARKET" : session.ispostmarket ? "AFTER_HOURS" : "OVERNIGHT_24X5"
+string sess_exec_mech = is_track2 ? "TV_NATIVE_STOP_LIMIT_50BP" : session.ismarket ? "TV_NATIVE_STOP_MARKET" : (session.ispremarket or session.ispostmarket) ? "TV_NATIVE_STOP_LIMIT_35BP" : "TV_NATIVE_STOP_LIMIT_50BP"
+string bar_et_clock   = str.format_time(time, "HH:mm", "America/New_York") + " ET"
+
+// ── 3. Pure Official Upstream Signals (100% Causal, Zero Custom Indicators) ──
+[tv_cur_vol, tv_past_vol, _] = tvta.relativeVolume(20, "1D", true, false)
+float tv_rvol = not na(tv_past_vol) and tv_past_vol > 0.0 ? tv_cur_vol / tv_past_vol : na
+string ltf_delta = timeframe.isseconds ? "1S" : timeframe.isintraday ? "1" : timeframe.isdaily ? "5" : "60"
+[_, _, _, tv_cvd] = tvta.requestVolumeDelta(ltf_delta, "1D")
+float tv_er   = tvta.er(close, 10)
+float tv_kama = tvta.kama(close, 10, 2.0, 30.0)
+[tv_rating_all, _, _] = tvtr.calcRatingAll()
+string tv_rating_lbl = str.replace_all(tvtr.ratingStatus(tv_rating_all), "\n", " ")
+
+[vwap_val, vwap_u1, _] = ta.vwap(hlc3, new_day, 1.0)
+float vwap_sd = not new_day and not na(vwap_val) and not na(vwap_u1) and (vwap_u1 - vwap_val) > syminfo.mintick ? (vwap_u1 - vwap_val) : na
+float vwap_z  = not na(vwap_val) and not na(vwap_sd) ? (close - vwap_val) / vwap_sd : na
+[_, st_dir] = ta.supertrend(i_st_factor, 10)
+float atr_val = ta.atr(14)
+
+// Non-repainting Pine v6 two-index HTF idiom (lookahead_off + gaps_off -> uniform HTF(k-1)).
+int idx_htf = barstate.isrealtime ? 1 : 0
+int idx_cur = barstate.isrealtime ? 0 : 1
+f_htf_confirm() =>
+    [r_all, _, _] = tvtr.calcRatingAll()
+    [_, st_d] = ta.supertrend(i_st_factor, 10)
+    float er_h = tvta.er(close, 10)
+    [r_all[idx_htf], st_d[idx_htf], er_h[idx_htf]]
+
+string eff_htf_tf = timeframe.in_seconds(i_htf_tf) >= timeframe.in_seconds(timeframe.period) ? i_htf_tf : timeframe.period
+[htf_rating_s, htf_st_dir_s, htf_er_s] = request.security(syminfo.tickerid, eff_htf_tf, f_htf_confirm(), gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off, ignore_invalid_symbol=true)
+float htf_rating = htf_rating_s[idx_cur]
+float htf_st_dir = htf_st_dir_s[idx_cur]
+float htf_er     = htf_er_s[idx_cur]
+
+bool vwap_ready      = not na(vwap_val) and not na(vwap_z)
+bool rvol_ok         = not na(tv_rvol) and tv_rvol >= i_min_rvol
+bool er_ok           = not na(tv_er) and tv_er >= i_min_er and not na(htf_er) and htf_er >= i_min_er
+bool kama_ready      = not na(tv_kama)
+bool cvd_long_ok     = not na(tv_cvd) and tv_cvd > 0.0
+bool cvd_short_ok    = not na(tv_cvd) and tv_cvd < 0.0
+bool htf_long_ok     = not na(htf_st_dir) and htf_st_dir < 0 and not na(htf_rating) and htf_rating >= i_min_rating
+bool htf_short_ok    = not na(htf_st_dir) and htf_st_dir > 0 and not na(htf_rating) and htf_rating <= -i_min_rating
+
+bool raw_ign_long    = barstate.isconfirmed and vwap_ready and rvol_ok and er_ok and kama_ready and cvd_long_ok  and htf_long_ok  and close >= vwap_val and close >= tv_kama and vwap_z <= i_chase_vwap_z  and st_dir < 0 and not na(tv_rating_all) and tv_rating_all >= i_min_rating
+bool raw_ign_short   = barstate.isconfirmed and vwap_ready and rvol_ok and er_ok and kama_ready and cvd_short_ok and htf_short_ok and close <= vwap_val and close <= tv_kama and vwap_z >= -i_chase_vwap_z and st_dir > 0 and not na(tv_rating_all) and tv_rating_all <= -i_min_rating
+bool raw_chase_warn  = barstate.isconfirmed and vwap_ready and rvol_ok and math.abs(vwap_z) > i_chase_vwap_z
+
+int  b_since_long    = ta.barssince(raw_ign_long)[1]
+int  b_since_short   = ta.barssince(raw_ign_short)[1]
+int  b_since_chase   = ta.barssince(raw_chase_warn)[1]
+bool early_ign_long  = raw_ign_long  and (na(b_since_long)  or b_since_long  >= i_cooldown_bars - 1)
+bool early_ign_short = raw_ign_short and (na(b_since_short) or b_since_short >= i_cooldown_bars - 1)
+bool chase_warn      = raw_chase_warn and (na(b_since_chase) or b_since_chase >= i_cooldown_bars - 1)
+int  upstream_sig    = early_ign_long ? 1 : early_ign_short ? -1 : 0
+
+var int last_sig_time = na
+if barstate.isconfirmed and upstream_sig != 0
+    last_sig_time := time
+
+// ── 4. Compact 6-Row Read-Only Reference Card (Display-Only PineCoders/Time/5)
+f_num(float x) =>
+    na(x) ? "N/A" : str.tostring(x, "0.####")
+
+f_row(table t, int r, string k, string v, color kbg, color vbg, color vtc) =>
+    table.cell(t, 0, r, k, bgcolor=kbg, text_color=color.white, text_size=size.small)
+    table.cell(t, 1, r, v, bgcolor=vbg, text_color=vtc, text_size=size.small)
+
+bool   ref_short   = barstate.isconfirmed ? (early_ign_short or (not early_ign_long and st_dir > 0 and tv_rating_all < 0.0)) : (early_ign_short[1] or (not early_ign_long[1] and st_dir[1] > 0 and tv_rating_all[1] < 0.0))
+int    sig_age_ms  = na(last_sig_time) or time <= last_sig_time ? 0 : time - last_sig_time
+string sig_age_raw = pctime.formattedNoOfPeriods(sig_age_ms)
+string sig_age     = na(last_sig_time) ? "N/A" : sig_age_raw
+var table card = table.new(position.bottom_right, 2, 6, border_width=1, border_color=color.new(color.gray, 55))
+if barstate.islast
+    table.clear(card, 0, 0, 1, 5)
+if barstate.islast and i_show_card
+    color g1 = color.new(color.gray, 75)
+    color g2 = color.new(color.gray, 85)
+    f_row(card, 0, "Pure Upstream V2", str.upper(syminfo.ticker) + " · T" + str.tostring(track_badge) + " · " + (ref_short ? "SHORT" : "LONG") + " · qty=1 (READ-ONLY)", color.new(color.navy, 25), ref_short ? color.new(color.red, 55) : color.new(color.green, 55), color.white)
+    f_row(card, 1, "Safety / Gate",    "paper_only=True · semi_auto=false · order_eligible=False · ta/14 GATED", g1, color.new(color.orange, 65), color.white)
+    f_row(card, 2, "Session / Age",    "Bar " + bar_et_clock + " · " + sess_label + " · " + sess_exec_mech + " · LastSig " + sig_age, g1, g2, color.white)
+    f_row(card, 3, "ta/14 + RV State", "TR " + tv_rating_lbl + " · RVOL " + f_num(tv_rvol) + " · ER " + f_num(tv_er) + " · $VolR " + f_num(dvol_ratio) + " · ATR " + f_num(atr_val), g1, g2, color.aqua)
+    f_row(card, 4, "Rule-612 Preset",  (is_track2 ? "TV_PRESET_2_RTH_TRACK2 (50bp)" : "TV_PRESET_1_RTH_TRACK1 (0bp RTH/35bp Ext)") + " · <=2.00% risk.py · tick " + f_num(syminfo.mintick), g1, color.new(color.red, 65), color.white)
+    f_row(card, 5, "Native TV Pair",   "Built-ins: VWAP, SVP, SuperTrend, RVOL@Time(20), VolDelta, TechRatings", g1, color.new(color.teal, 55), color.white)
+
+// ── 5. Lean Overlay & Pine Screener Exports (13/16 slots, cap 64) ────────────
+plot(vwap_val, title="Official Session VWAP", color=color.aqua,    linewidth=2)
+plot(tv_kama,  title="Official ta/14 KAMA",   color=color.fuchsia, linewidth=2)
+plotshape(early_ign_long,  title="Pure Upstream V2 Early Ignition Long",  style=shape.triangleup,   location=location.belowbar, color=color.lime,   size=size.small)
+plotshape(early_ign_short, title="Pure Upstream V2 Early Ignition Short", style=shape.triangledown, location=location.abovebar, color=color.red,    size=size.small)
+plotshape(chase_warn,      title="Pure Upstream V2 Chase Exhaustion",     style=shape.xcross,       location=location.abovebar, color=color.orange, size=size.small)
+plot(float(upstream_sig), title="T0_TA14_EARLY_TURN_SIG", color=color.lime,   display=display.data_window)
+plot(tv_cvd,              title="T0_TA14_VOL_DELTA",      color=color.teal,   display=display.data_window)
+plot(tv_rvol,             title="T0_TA14_RVOL_BURST",     color=color.aqua,   display=display.data_window)
+plot(vwap_z,              title="T0_TA14_VWAP_Z_DIST",    color=color.orange, display=display.data_window)
+plot(float(track_badge),  title="T0_TA14_TRACK_BADGE",    color=color.yellow, display=display.data_window)
+
+// Strictly display-only confirmed-bar alerts (tier0.tv-display-alert.v1; barstate.isconfirmed gated).
+alertcondition(early_ign_long,  title="PURE_UPSTREAM_V2_EARLY_IGNITION_LONG",  message="{\"schema_version\":\"tier0.tv-display-alert.v1\",\"signal\":\"PURE_UPSTREAM_V2_EARLY_IGNITION_LONG\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"BUY\",\"trigger_price\":{{close}},\"qty\":1,\"paper_only\":true,\"semi_auto_confirmed\":false,\"order_eligible\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(early_ign_short, title="PURE_UPSTREAM_V2_EARLY_IGNITION_SHORT", message="{\"schema_version\":\"tier0.tv-display-alert.v1\",\"signal\":\"PURE_UPSTREAM_V2_EARLY_IGNITION_SHORT\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"SELL\",\"trigger_price\":{{close}},\"qty\":1,\"paper_only\":true,\"semi_auto_confirmed\":false,\"order_eligible\":false,\"data_source\":\"tradingview_pine_v6\"}")
+alertcondition(chase_warn,      title="PURE_UPSTREAM_V2_CHASE_EXHAUSTION_WARN", message="{\"schema_version\":\"tier0.tv-display-alert.v1\",\"signal\":\"PURE_UPSTREAM_V2_CHASE_EXHAUSTION_WARN\",\"symbol\":\"{{ticker}}\",\"bar_confirmed\":true,\"side\":\"NONE\",\"trigger_price\":{{close}},\"qty\":1,\"paper_only\":true,\"semi_auto_confirmed\":false,\"order_eligible\":false,\"data_source\":\"tradingview_pine_v6\"}")
