@@ -1288,8 +1288,9 @@ def test_w4_sentinel_paid_fable_cumulative_runtime_budget_guard_inspect_and_dspy
 
     import dspy
 
-    # 1. Inspect AI paid-Fable solver: 1st call ($0.32768 <= $0.50) dispatches; 2nd call
-    # ($0.65536 > $0.50) raises DailyBudgetExceededError BEFORE invoking generate_fn.
+    # 1. Inspect AI paid-Fable solver (isolated ledger): 1st call ($0.32768 <= $0.50) dispatches;
+    # 2nd call ($0.80536 > $0.50) raises DailyBudgetExceededError BEFORE invoking generate_fn.
+    inspect_ledger = trp.PaidApiFableDailyLedger()
     cfg = inspect_eval.build_tier_s_review_inspect_solver(
         "google",
         reviewer_slot="secondary",
@@ -1297,6 +1298,7 @@ def test_w4_sentinel_paid_fable_cumulative_runtime_budget_guard_inspect_and_dspy
         daily_budget_usd=Decimal("0.50"),
         per_call_budget_usd=Decimal("0.50"),
         prior_daily_spend_usd=Decimal("0.15"),
+        budget_ledger=inspect_ledger,
         env=_OMNI_ENV,
     )
     assert cfg["fable_permitted"] is True
@@ -1314,6 +1316,7 @@ def test_w4_sentinel_paid_fable_cumulative_runtime_budget_guard_inspect_and_dspy
     fake_state = SimpleNamespace(messages=[])
     asyncio.run(gen_solver(fake_state, _fake_generate))
     assert len(inspect_dispatches) == 1
+    assert inspect_dispatches[0]["tool_calls"] == "none"
     assert guard.calls_dispatched == 1
     assert guard.cumulative_spend_usd == Decimal("0.47768")
 
@@ -1322,8 +1325,8 @@ def test_w4_sentinel_paid_fable_cumulative_runtime_budget_guard_inspect_and_dspy
     assert len(inspect_dispatches) == 1
     assert guard.calls_dispatched == 1
 
-    # 2. DSPy paid-Fable LM: sync __call__, async acall, and .copy() all share the cumulative
-    # budget guard and fail closed BEFORE dispatching to dspy.LM.__call__/acall.
+    # 2. DSPy paid-Fable LM (isolated ledger): sync __call__, async acall, and .copy() all share
+    # the cumulative budget guard and fail closed BEFORE dispatching to dspy.LM.__call__/acall.
     dspy_sync_calls: list[tuple[Any, dict[str, Any]]] = []
     dspy_async_calls: list[tuple[Any, dict[str, Any]]] = []
 
@@ -1338,12 +1341,14 @@ def test_w4_sentinel_paid_fable_cumulative_runtime_budget_guard_inspect_and_dspy
     monkeypatch.setattr(dspy.LM, "__call__", _fake_lm_call)
     monkeypatch.setattr(dspy.LM, "acall", _fake_lm_acall)
 
+    dspy_ledger = trp.PaidApiFableDailyLedger()
     lm = dsr.build_tier_s_review_dspy_lm(
         "google",
         reviewer_slot="secondary",
         allow_paid_api_fable=True,
         daily_budget_usd=Decimal("0.50"),
         per_call_budget_usd=Decimal("0.50"),
+        budget_ledger=dspy_ledger,
         env=_OMNI_ENV,
     )
     assert isinstance(lm, dspy.LM)
@@ -1367,6 +1372,281 @@ def test_w4_sentinel_paid_fable_cumulative_runtime_budget_guard_inspect_and_dspy
 
     with pytest.raises(PermissionError, match="fable_budget_guard"):
         lm.copy(fable_budget_guard=None)
+
+
+def test_w4_sentinel_adversarial_6_counterexamples_dspy_inspect_ledger_cache_ttl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close all 6 Astra red-team counterexamples (#131): Request/kwargs, __class__, tool loop,
+    shared default ledger across independent builders, cache_write_ttl, and OmniRoute wire effort.
+    """
+    import asyncio
+    import importlib.util
+    from types import SimpleNamespace
+
+    import dspy
+    from dspy._vendor.lm15.types import Config as Lm15Config
+    from dspy._vendor.lm15.types import Message as Lm15Message
+    from dspy._vendor.lm15.types import Request as Lm15Request
+    from dspy._vendor.lm15.types import TextPart as Lm15TextPart
+    from inspect_ai.model import GenerateConfig
+
+    sync_calls: list[Any] = []
+    async_calls: list[Any] = []
+
+    def _fake_lm_call(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
+        sync_calls.append((args, kwargs))
+        return ["ok"]
+
+    async def _fake_lm_acall(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
+        async_calls.append((args, kwargs))
+        return ["ok"]
+
+    monkeypatch.setattr(dspy.LM, "__call__", _fake_lm_call)
+    monkeypatch.setattr(dspy.LM, "acall", _fake_lm_acall)
+
+    # Counterexample 1: DSPy max_completion_tokens=16384, typed Request(max_tokens=16384 / None),
+    # max_tokens=None, n=2, and giant prompt all fail closed BEFORE dispatch.
+    ce1_ledger = trp.PaidApiFableDailyLedger()
+    lm_ce1 = dsr.build_tier_s_review_dspy_lm(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("0.50"),
+        per_call_budget_usd=Decimal("0.50"),
+        budget_ledger=ce1_ledger,
+        env=_OMNI_ENV,
+    )
+    assert isinstance(lm_ce1, dsr._BudgetGuardedFableLM)
+
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        lm_ce1("hi", max_completion_tokens=16384)
+    with pytest.raises(ValueError, match="max_tokens=None"):
+        lm_ce1("hi", max_tokens=None)
+    with pytest.raises(ValueError, match="max_completion_tokens=None"):
+        lm_ce1("hi", max_completion_tokens=None)
+    with pytest.raises(PermissionError, match="multi-choice"):
+        lm_ce1("hi", n=2)
+    with pytest.raises(PermissionError, match="multi-choice"):
+        lm_ce1("hi", num_generations=2)
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        lm_ce1("x" * 150_000)
+
+    req_16k = Lm15Request(
+        model=lm_ce1.model,
+        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
+        config=Lm15Config(max_tokens=16384),
+    )
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        asyncio.run(lm_ce1.acall(req_16k))
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        lm_ce1(None, request=req_16k)
+
+    req_none = Lm15Request(
+        model=lm_ce1.model,
+        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
+        config=Lm15Config(max_tokens=None),
+    )
+    with pytest.raises(ValueError, match="Request.config.max_tokens"):
+        asyncio.run(lm_ce1.acall(req_none))
+    assert len(sync_calls) == 0 and len(async_calls) == 0
+
+    # Counterexample 2: lm.copy(__class__=dspy.LM) / __dict__ / kwargs / model / n=2 rejected.
+    with pytest.raises(PermissionError, match="__class__"):
+        lm_ce1.copy(__class__=dspy.LM)
+    with pytest.raises(PermissionError, match="__dict__"):
+        lm_ce1.copy(__dict__={})
+    with pytest.raises(PermissionError, match="kwargs"):
+        lm_ce1.copy(kwargs={"n": 4})
+    with pytest.raises(PermissionError, match="model"):
+        lm_ce1.copy(model="openai/gpt-6.3-astra")
+    with pytest.raises(ValueError, match="max_tokens=None"):
+        lm_ce1.copy(max_tokens=None)
+    with pytest.raises(PermissionError, match="multi-choice"):
+        lm_ce1.copy(n=2)
+    with pytest.raises(PermissionError, match="extra_body"):
+        lm_ce1.copy(extra_body={"n": True})
+
+    # Counterexample 3: Inspect tool-loop multi-call bypass blocked — inner solver calling
+    # generate() twice reserves on EVERY dispatch (2nd call fails closed BEFORE dispatch), and
+    # tool_calls='loop' / bool num_choices / below-floor extra_body max_tokens are rejected.
+    ce3_receipt = trp.validate_paid_api_fable_opt_in(
+        allow_paid_api_fable=True,
+        transport_mode="omniroute-direct",
+        daily_budget_usd=Decimal("0.50"),
+        per_call_budget_usd=Decimal("0.50"),
+        max_output_tokens=8192,
+    )
+    ce3_guard = trp.PaidApiFableRuntimeBudgetGuard(
+        ce3_receipt, budget_ledger=trp.PaidApiFableDailyLedger()
+    )
+    ce3_dispatches: list[dict[str, Any]] = []
+
+    async def _fake_inspect_gen(state: Any, **kw: Any) -> Any:
+        ce3_dispatches.append(kw)
+        return state
+
+    async def _two_call_inner(state: Any, generate: Any) -> Any:
+        state = await generate(state, tool_calls="none", max_tokens=8192)
+        return await generate(state, tool_calls="none", max_tokens=8192)
+
+    fake_state: Any = SimpleNamespace(messages=[])
+    fake_gen_cb: Any = _fake_inspect_gen
+    guarded_two: Any = inspect_eval._guarded_paid_fable_generate(ce3_guard, _two_call_inner)
+    with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
+        asyncio.run(guarded_two(fake_state, fake_gen_cb))
+    assert len(ce3_dispatches) == 1
+
+    async def _loop_inner(state: Any, generate: Any) -> Any:
+        return await generate(state, tool_calls="loop", max_tokens=8192)
+
+    guarded_loop: Any = inspect_eval._guarded_paid_fable_generate(
+        trp.PaidApiFableRuntimeBudgetGuard(
+            ce3_receipt, budget_ledger=trp.PaidApiFableDailyLedger()
+        ),
+        _loop_inner,
+    )
+    with pytest.raises(PermissionError, match="tool_calls='loop'"):
+        asyncio.run(guarded_loop(fake_state, fake_gen_cb))
+
+    async def _bool_choice_inner(state: Any, generate: Any) -> Any:
+        return await generate(state, tool_calls="none", num_choices=True, max_tokens=8192)
+
+    guarded_bool: Any = inspect_eval._guarded_paid_fable_generate(
+        trp.PaidApiFableRuntimeBudgetGuard(
+            ce3_receipt, budget_ledger=trp.PaidApiFableDailyLedger()
+        ),
+        _bool_choice_inner,
+    )
+    with pytest.raises(PermissionError, match="num_choices=True"):
+        asyncio.run(guarded_bool(fake_state, fake_gen_cb))
+
+    async def _below_floor_extra_inner(state: Any, generate: Any) -> Any:
+        return await generate(state, tool_calls="none", extra_body={"max_tokens": 100})
+
+    guarded_floor: Any = inspect_eval._guarded_paid_fable_generate(
+        trp.PaidApiFableRuntimeBudgetGuard(
+            ce3_receipt, budget_ledger=trp.PaidApiFableDailyLedger()
+        ),
+        _below_floor_extra_inner,
+    )
+    with pytest.raises(ValueError, match="requires max_output_tokens >= 8192"):
+        asyncio.run(guarded_floor(fake_state, fake_gen_cb))
+    assert len(ce3_dispatches) == 1
+
+    # Counterexample 4: Two independent builders (no custom ledger passed) share the default
+    # process-wide daily ledger fail-closed (prior=$0.15, cap=$0.50 -> 2nd builder blocks!).
+    trp.reset_default_paid_api_fable_daily_ledger()
+    try:
+        ind_inspect = inspect_eval.build_tier_s_review_inspect_solver(
+            "google",
+            reviewer_slot="secondary",
+            allow_paid_api_fable=True,
+            daily_budget_usd=Decimal("0.50"),
+            per_call_budget_usd=Decimal("0.50"),
+            prior_daily_spend_usd=Decimal("0.15"),
+            env=_OMNI_ENV,
+        )
+        ind_dspy = dsr.build_tier_s_review_dspy_lm(
+            "google",
+            reviewer_slot="secondary",
+            allow_paid_api_fable=True,
+            daily_budget_usd=Decimal("0.50"),
+            per_call_budget_usd=Decimal("0.50"),
+            prior_daily_spend_usd=Decimal("0.15"),
+            env=_OMNI_ENV,
+        )
+        ind_dispatches: list[Any] = []
+
+        async def _fake_ind_gen(st: Any, **kw: Any) -> Any:
+            ind_dispatches.append(kw)
+            return st
+
+        asyncio.run(ind_inspect["solver"][-1](SimpleNamespace(messages=[]), _fake_ind_gen))
+        assert len(ind_dispatches) == 1
+
+        # Independent DSPy builder sees the $0.47768 already spent in the shared default ledger!
+        with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
+            ind_dspy("must-block-across-builders")
+        assert len(sync_calls) == 0
+    finally:
+        trp.reset_default_paid_api_fable_daily_ledger()
+
+    # Counterexample 5: cache_write_ttl="1h" & input-token floor preserved from receipt to runtime!
+    # 10k input w/ 1h TTL (2x $8/1M = $0.16) + 8192 output ($0.32768) = $0.48768 -> 2 calls > $0.85!
+    ttl_receipt = trp.validate_paid_api_fable_opt_in(
+        allow_paid_api_fable=True,
+        transport_mode="omniroute-direct",
+        daily_budget_usd=Decimal("0.85"),
+        per_call_budget_usd=Decimal("0.60"),
+        max_output_tokens=8192,
+        estimated_input_tokens=10_000,
+        cache_write_ttl="1h",
+    )
+    assert ttl_receipt.cache_write_ttl == "1h"
+    assert ttl_receipt.projected_call_usd == Decimal("0.48768")
+    ttl_guard = trp.PaidApiFableRuntimeBudgetGuard(
+        ttl_receipt, budget_ledger=trp.PaidApiFableDailyLedger()
+    )
+    # Even if caller passes estimated_input_tokens=0 at runtime, floor keeps 8000 + 1h TTL!
+    charged_1 = ttl_guard.reserve_call(estimated_input_tokens=0)
+    assert charged_1 == Decimal("0.48768")
+    with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
+        ttl_guard.reserve_call(estimated_input_tokens=0)
+
+    # Counterexample 6: Inspect OmniRoute Fable wire effort emits reasoning_effort AND extra_body
+    # so inspect_ai's openai_completion_params transmits distinct wire params for high vs max.
+    f_high = inspect_eval.build_tier_s_review_inspect_solver(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        fable_effort="high",
+        daily_budget_usd=Decimal("2.50"),
+        per_call_budget_usd=Decimal("1.00"),
+        budget_ledger=trp.PaidApiFableDailyLedger(),
+        env=_OMNI_ENV,
+    )
+    f_max = inspect_eval.build_tier_s_review_inspect_solver(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        fable_effort="max",
+        daily_budget_usd=Decimal("2.50"),
+        per_call_budget_usd=Decimal("1.00"),
+        budget_ledger=trp.PaidApiFableDailyLedger(),
+        env=_OMNI_ENV,
+    )
+    kw_fh = inspect_eval.resolve_inspect_eval_kwargs(f_high)
+    kw_fm = inspect_eval.resolve_inspect_eval_kwargs(f_max)
+    assert kw_fh["reasoning_effort"] == "high"
+    assert kw_fm["reasoning_effort"] == "max"
+    assert kw_fh["extra_body"] == {"effort": "high"}
+    assert kw_fm["extra_body"] == {"effort": "max"}
+
+    gc_high = GenerateConfig(
+        max_tokens=f_high["max_tokens"],
+        reasoning_effort=kw_fh["reasoning_effort"],
+        effort=kw_fh["effort"],
+        extra_body=kw_fh["extra_body"],
+    )
+    gc_max = GenerateConfig(
+        max_tokens=f_max["max_tokens"],
+        reasoning_effort=kw_fm["reasoning_effort"],
+        effort=kw_fm["effort"],
+        extra_body=kw_fm["extra_body"],
+    )
+    assert gc_high.reasoning_effort == "high" and gc_high.extra_body == {"effort": "high"}
+    assert gc_max.reasoning_effort == "max" and gc_max.extra_body == {"effort": "max"}
+    if importlib.util.find_spec("openai") is not None:
+        from inspect_ai.model._openai import openai_completion_params
+
+        p_high = openai_completion_params(model=f_high["wire_model"], config=gc_high, tools=False)
+        p_max = openai_completion_params(model=f_max["wire_model"], config=gc_max, tools=False)
+        assert p_high["reasoning_effort"] == "high"
+        assert p_max["reasoning_effort"] == "max"
+        assert p_high["extra_body"] == {"effort": "high"}
+        assert p_max["extra_body"] == {"effort": "max"}
+        assert p_high != p_max
 
 
 def test_w4_sentinel_tier_s_effort_forwarded_to_inspect_and_dspy_execution_kwargs() -> None:

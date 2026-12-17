@@ -56,6 +56,7 @@ from evals.tiers_review_policy import (
     FableEffortTier,
     GoogleTierSPreference,
     NoDisjointReviewerFamilyError,
+    PaidApiFableDailyLedger,
     PaidApiFableGuardReceipt,
     PaidApiFableRuntimeBudgetGuard,
     normalize_paid_api_fable_model,
@@ -694,6 +695,46 @@ def _validate_optional_dspy_reasoning_effort(reasoning_effort: str | None) -> st
     return norm
 
 
+def _estimate_dspy_payload_chars(obj: Any, *, _depth: int = 0) -> int:
+    if obj is None or _depth > 8:
+        return 0
+    if isinstance(obj, str):
+        return len(obj)
+    if isinstance(obj, (bytes, bytearray)):
+        return len(obj)
+    if isinstance(obj, Mapping):
+        return sum(
+            _estimate_dspy_payload_chars(k, _depth=_depth + 1)
+            + _estimate_dspy_payload_chars(v, _depth=_depth + 1)
+            for k, v in obj.items()
+        )
+    if isinstance(obj, (list, tuple, set)):
+        return sum(_estimate_dspy_payload_chars(item, _depth=_depth + 1) for item in obj)
+    total = 0
+    for attr in ("system", "messages", "tools", "parts", "content", "text", "data", "arguments"):
+        val = getattr(obj, attr, None)
+        if val is not None:
+            total += _estimate_dspy_payload_chars(val, _depth=_depth + 1)
+    return total
+
+
+def _extract_extension_mapping(ext: Any) -> dict[str, Any]:
+    if ext is None:
+        return {}
+    if isinstance(ext, Mapping):
+        return dict(ext)
+    out: dict[str, Any] = {}
+    for attr in ("extra", "extra_body", "provider", "openai", "anthropic"):
+        val = getattr(ext, attr, None)
+        if isinstance(val, Mapping):
+            out.update(val)
+    if hasattr(ext, "__dict__"):
+        for k, v in vars(ext).items():
+            if not k.startswith("_") and isinstance(v, Mapping):
+                out.update(v)
+    return out
+
+
 class _BudgetGuardedFableLM(dspy.LM):
     """Fail-closed dspy.LM subclass enforcing cumulative per-call & daily paid-Fable caps."""
 
@@ -706,22 +747,155 @@ class _BudgetGuardedFableLM(dspy.LM):
         self.fable_budget_guard = fable_budget_guard
         super().__init__(*args, **kwargs)
 
+    def _reserve_from_call(self, args: tuple[Any, ...], kwargs: dict[str, Any]) -> None:
+        from dspy._vendor.lm15.types import Request
+
+        extra_sources: list[Mapping[str, Any]] = [self.kwargs, kwargs]
+        for src in (self.kwargs.get("extra_body"), kwargs.get("extra_body")):
+            if isinstance(src, Mapping):
+                extra_sources.append(src)
+
+        typed_requests: list[Any] = []
+        if args and isinstance(args[0], Request):
+            typed_requests.append(args[0])
+        for req_key in ("request", "prompt"):
+            req_val = kwargs.get(req_key)
+            if isinstance(req_val, Request) and req_val not in typed_requests:
+                typed_requests.append(req_val)
+        prompt_or_req = (
+            args[0]
+            if (args and args[0] is not None)
+            else kwargs.get("request", kwargs.get("prompt"))
+        )
+        for req_obj in typed_requests:
+            ext_map = _extract_extension_mapping(getattr(req_obj.config, "extensions", None))
+            if ext_map:
+                extra_sources.append(ext_map)
+
+        for src in extra_sources:
+            for mult_key in ("n", "num_generations", "num_choices"):
+                if mult_key in src:
+                    val = src[mult_key]
+                    if isinstance(val, bool) or not isinstance(val, int) or val != 1:
+                        raise PermissionError(
+                            f"Paid-API Fable multi-choice dispatch ({mult_key}={val!r}) is "
+                            "forbidden (fail-closed; only 1 choice permitted)"
+                        )
+
+        token_candidates: list[int] = [self.fable_budget_guard.default_max_output_tokens]
+        for src in extra_sources:
+            for tok_key in ("max_tokens", "max_completion_tokens"):
+                if tok_key in src:
+                    tok_val = src[tok_key]
+                    if tok_val is None:
+                        raise ValueError(
+                            f"Cannot clear {tok_key}=None on guarded paid-Fable LM (fail-closed)"
+                        )
+                    validated = validate_paid_api_fable_output_tokens(
+                        tok_val, fable_model=self.fable_budget_guard.fable_model
+                    )
+                    token_candidates.append(validated)
+
+        for req_obj in typed_requests:
+            req_max = req_obj.config.max_tokens
+            if req_max is None:
+                raise ValueError(
+                    "Typed Request.config.max_tokens cannot be None on guarded paid-Fable LM "
+                    "(fail-closed)"
+                )
+            token_candidates.append(
+                validate_paid_api_fable_output_tokens(
+                    req_max, fable_model=self.fable_budget_guard.fable_model
+                )
+            )
+
+        effective_max_tokens = max(token_candidates)
+
+        chars = _estimate_dspy_payload_chars(prompt_or_req)
+        for req_obj in typed_requests:
+            if req_obj is not prompt_or_req:
+                chars += _estimate_dspy_payload_chars(req_obj)
+        if "messages" in kwargs:
+            chars += _estimate_dspy_payload_chars(kwargs["messages"])
+        est_input_tokens = 0 if chars <= 0 else (chars + 2) // 3
+
+        self.fable_budget_guard.reserve_call(
+            max_output_tokens=effective_max_tokens,
+            estimated_input_tokens=est_input_tokens,
+            num_choices=1,
+        )
+
     def __call__(self, *args: Any, **kwargs: Any) -> Any:
-        call_max_tokens = kwargs.get("max_tokens", self.kwargs.get("max_tokens"))
-        self.fable_budget_guard.reserve_call(max_output_tokens=call_max_tokens)
+        self._reserve_from_call(args, kwargs)
         return super().__call__(*args, **kwargs)
 
     async def acall(self, *args: Any, **kwargs: Any) -> Any:
-        call_max_tokens = kwargs.get("max_tokens", self.kwargs.get("max_tokens"))
-        self.fable_budget_guard.reserve_call(max_output_tokens=call_max_tokens)
+        self._reserve_from_call(args, kwargs)
         return await super().acall(*args, **kwargs)
 
     def copy(self, **kwargs: Any) -> Any:
-        if "fable_budget_guard" in kwargs:
-            raise PermissionError(
-                "Cannot override or detach fable_budget_guard via dspy.LM.copy() (fail-closed)"
-            )
-        return super().copy(**kwargs)
+        _protected = frozenset(
+            {
+                "fable_budget_guard",
+                "kwargs",
+                "model",
+                "engine",
+                "async_engine",
+                "api_base",
+                "api_key",
+                "model_type",
+                "prompt_cache",
+            }
+        )
+        for key, val in kwargs.items():
+            if not isinstance(key, str) or key.startswith("_") or key in _protected:
+                raise PermissionError(
+                    f"Cannot override protected attribute {key!r} via dspy.LM.copy() (fail-closed)"
+                )
+            if key in {"max_tokens", "max_completion_tokens"}:
+                if val is None:
+                    raise ValueError(
+                        f"Cannot clear {key}=None via dspy.LM.copy() on guarded paid-Fable LM"
+                    )
+                validate_paid_api_fable_output_tokens(
+                    val, fable_model=self.fable_budget_guard.fable_model
+                )
+            if key in {"n", "num_generations", "num_choices"} and (
+                isinstance(val, bool) or not isinstance(val, int) or val != 1
+            ):
+                raise PermissionError(
+                    f"Paid-API Fable multi-choice dispatch ({key}={val!r}) is forbidden "
+                    "(fail-closed)"
+                )
+            if key == "extra_body" and val is not None:
+                if not isinstance(val, Mapping):
+                    raise ValueError(
+                        "extra_body must be a Mapping or None on guarded Fable LM, "
+                        f"got {type(val)!r}"
+                    )
+                for mk in ("n", "num_generations", "num_choices"):
+                    if mk in val:
+                        mv = val[mk]
+                        if isinstance(mv, bool) or not isinstance(mv, int) or mv != 1:
+                            raise PermissionError(
+                                f"Paid-API Fable extra_body[{mk!r}]={mv!r} is forbidden "
+                                "(fail-closed)"
+                            )
+                for tk in ("max_tokens", "max_completion_tokens"):
+                    if tk in val:
+                        if val[tk] is None:
+                            raise ValueError(
+                                f"Cannot clear extra_body[{tk!r}]=None via dspy.LM.copy()"
+                            )
+                        validate_paid_api_fable_output_tokens(
+                            val[tk], fable_model=self.fable_budget_guard.fable_model
+                        )
+        copied = super().copy(**kwargs)
+        if type(copied) is not _BudgetGuardedFableLM or (
+            getattr(copied, "fable_budget_guard", None) is not self.fable_budget_guard
+        ):
+            raise PermissionError("Guarded paid-Fable LM copy integrity violation (fail-closed)")
+        return copied
 
 
 def _resolve_dspy_transport_plan_with_receipt(
@@ -938,6 +1112,7 @@ def build_direct_dspy_lm(
     credits_only_fail_closed: bool = True,
     allow_paid_api_fable: bool = False,
     tier_s_review: bool = False,
+    budget_ledger: PaidApiFableDailyLedger | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dspy.LM:
     """Construct a native lm15 (zero-litellm) DSPy LM for direct or loopback omniroute-direct."""
@@ -990,7 +1165,9 @@ def build_direct_dspy_lm(
         kwargs["api_key"] = cleaned_key
     if fable_receipt is not None:
         return _BudgetGuardedFableLM(
-            fable_budget_guard=PaidApiFableRuntimeBudgetGuard(fable_receipt),
+            fable_budget_guard=PaidApiFableRuntimeBudgetGuard(
+                fable_receipt, budget_ledger=budget_ledger
+            ),
             **kwargs,
         )
     return dspy.LM(**kwargs)
@@ -1010,6 +1187,7 @@ def build_omniroute_dspy_lm(
     credits_only_fail_closed: bool = True,
     allow_paid_api_fable: bool = False,
     tier_s_review: bool = False,
+    budget_ledger: PaidApiFableDailyLedger | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dspy.LM:
     """Construct a fail-closed loopback `omniroute-direct` DSPy 3.5.0 lm15 LM.
@@ -1032,6 +1210,7 @@ def build_omniroute_dspy_lm(
         credits_only_fail_closed=credits_only_fail_closed,
         allow_paid_api_fable=allow_paid_api_fable,
         tier_s_review=tier_s_review,
+        budget_ledger=budget_ledger,
         env=env,
     )
 
@@ -1156,6 +1335,7 @@ def build_tier_s_review_dspy_lm(
     api_base: str | None = None,
     api_key: str | None = None,
     credits_only_fail_closed: bool = True,
+    budget_ledger: PaidApiFableDailyLedger | None = None,
     env: Mapping[str, str] | None = None,
 ) -> dspy.LM:
     """Build a fail-closed opposite-family Tier-S `omniroute-direct` DSPy 3.5.0 lm15 LM."""
@@ -1191,6 +1371,7 @@ def build_tier_s_review_dspy_lm(
         credits_only_fail_closed=credits_only_fail_closed,
         allow_paid_api_fable=bool(tplan["fable_permitted"]),
         tier_s_review=True,
+        budget_ledger=budget_ledger,
         env=env,
     )
 

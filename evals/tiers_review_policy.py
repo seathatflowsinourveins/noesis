@@ -37,6 +37,7 @@ import re
 import threading
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from decimal import ROUND_CEILING, Decimal, localcontext
 from types import MappingProxyType
 from typing import Any, Literal
@@ -346,6 +347,7 @@ class PaidApiFableGuardReceipt:
     min_output_tokens_floor: int
     max_output_tokens: int
     estimated_input_tokens: int
+    cache_write_ttl: CacheWriteTtlMode = "none"
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -360,18 +362,100 @@ class PaidApiFableGuardReceipt:
             "min_output_tokens_floor": self.min_output_tokens_floor,
             "max_output_tokens": self.max_output_tokens,
             "estimated_input_tokens": self.estimated_input_tokens,
+            "cache_write_ttl": self.cache_write_ttl,
         }
+
+
+class PaidApiFableDailyLedger:
+    """Thread-safe process-wide cumulative daily spend ledger for paid-API Fable calls.
+
+    Keyed by `(utc_date_iso, canonical_fable_model)` so independent Inspect AI and DSPy
+    builders share a single cumulative daily ceiling fail-closed across the process.
+    """
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._spend_by_key: dict[tuple[str, str], Decimal] = {}
+        self._calls_by_key: dict[tuple[str, str], int] = {}
+
+    @staticmethod
+    def _make_key(fable_model: str, utc_date: str | None = None) -> tuple[str, str]:
+        normalize_paid_api_fable_model(fable_model)
+        day = utc_date if utc_date is not None else datetime.now(UTC).strftime("%Y-%m-%d")
+        return (day, CANONICAL_FABLE_MODEL)
+
+    def current_spend(self, fable_model: str, utc_date: str | None = None) -> Decimal:
+        key = self._make_key(fable_model, utc_date)
+        with self._lock:
+            return self._spend_by_key.get(key, Decimal("0"))
+
+    def calls_dispatched(self, fable_model: str, utc_date: str | None = None) -> int:
+        key = self._make_key(fable_model, utc_date)
+        with self._lock:
+            return self._calls_by_key.get(key, 0)
+
+    def reserve(
+        self,
+        *,
+        fable_model: str,
+        projected_call_usd: Decimal,
+        daily_budget_usd: Decimal,
+        prior_daily_spend_usd: Decimal,
+        utc_date: str | None = None,
+    ) -> tuple[Decimal, int]:
+        key = self._make_key(fable_model, utc_date)
+        with self._lock:
+            current = self._spend_by_key.get(key, Decimal("0"))
+            effective_spend = current if current >= prior_daily_spend_usd else prior_daily_spend_usd
+            next_total = _exact_upper_add(effective_spend, projected_call_usd)
+            if next_total > daily_budget_usd:
+                raise DailyBudgetExceededError(
+                    f"Paid-API Fable cumulative daily spend {next_total} "
+                    f"(ledger={current}, prior={prior_daily_spend_usd}, "
+                    f"projected={projected_call_usd}) exceeds "
+                    f"daily_budget_usd={daily_budget_usd} after "
+                    f"{self._calls_by_key.get(key, 0)} dispatched call(s) (fail-closed)"
+                )
+            self._spend_by_key[key] = next_total
+            calls = self._calls_by_key.get(key, 0) + 1
+            self._calls_by_key[key] = calls
+            return next_total, calls
+
+    def reset(self) -> None:
+        with self._lock:
+            self._spend_by_key.clear()
+            self._calls_by_key.clear()
+
+
+_DEFAULT_PAID_API_FABLE_DAILY_LEDGER = PaidApiFableDailyLedger()
+
+
+def get_default_paid_api_fable_daily_ledger() -> PaidApiFableDailyLedger:
+    """Return the process-wide shared paid-API Fable daily spend ledger."""
+    return _DEFAULT_PAID_API_FABLE_DAILY_LEDGER
+
+
+def reset_default_paid_api_fable_daily_ledger() -> None:
+    """Reset the process-wide shared paid-API Fable daily spend ledger (test helper)."""
+    _DEFAULT_PAID_API_FABLE_DAILY_LEDGER.reset()
 
 
 class PaidApiFableRuntimeBudgetGuard:
     """Thread-safe cumulative fail-closed runtime budget guard for paid-API Fable calls.
 
-    Enforces BOTH `per_call_budget_usd` and cumulative `daily_budget_usd` (initialized from
-    `prior_daily_spend_usd`) before every sync/async dispatch using worst-case `ROUND_CEILING`
-    projection so sequential or concurrent calls can never overshoot `daily_budget_usd`.
+    Enforces `per_call_budget_usd`, `cache_write_ttl` pricing, input-token floors,
+    single-choice (`n == 1`) dispatch, and cumulative `daily_budget_usd` backed by a
+    shared `PaidApiFableDailyLedger` (process-wide default so independent builders share
+    cumulative daily spend fail-closed).
     """
 
-    def __init__(self, receipt: PaidApiFableGuardReceipt) -> None:
+    def __init__(
+        self,
+        receipt: PaidApiFableGuardReceipt,
+        *,
+        budget_ledger: PaidApiFableDailyLedger | None = None,
+        utc_date: str | None = None,
+    ) -> None:
         self._lock = threading.Lock()
         self.fable_model = receipt.fable_model
         self.per_call_budget_usd = receipt.per_call_budget_usd
@@ -379,19 +463,30 @@ class PaidApiFableRuntimeBudgetGuard:
         self.prior_daily_spend_usd = receipt.prior_daily_spend_usd
         self.default_max_output_tokens = receipt.max_output_tokens
         self.default_estimated_input_tokens = receipt.estimated_input_tokens
-        self._cumulative_spend_usd = receipt.prior_daily_spend_usd
+        self.cache_write_ttl: CacheWriteTtlMode = receipt.cache_write_ttl
+        self._ledger = (
+            _DEFAULT_PAID_API_FABLE_DAILY_LEDGER if budget_ledger is None else budget_ledger
+        )
+        self._utc_date = utc_date
         self._calls_dispatched = 0
 
     @property
+    def ledger(self) -> PaidApiFableDailyLedger:
+        return self._ledger
+
+    @property
     def cumulative_spend_usd(self) -> Decimal:
-        with self._lock:
-            return self._cumulative_spend_usd
+        ledger_spend = self._ledger.current_spend(self.fable_model, self._utc_date)
+        return (
+            ledger_spend
+            if ledger_spend >= self.prior_daily_spend_usd
+            else self.prior_daily_spend_usd
+        )
 
     @property
     def remaining_daily_budget_usd(self) -> Decimal:
-        with self._lock:
-            rem = self.daily_budget_usd - self._cumulative_spend_usd
-            return rem if rem > Decimal("0") else Decimal("0")
+        rem = self.daily_budget_usd - self.cumulative_spend_usd
+        return rem if rem > Decimal("0") else Decimal("0")
 
     @property
     def calls_dispatched(self) -> int:
@@ -403,38 +498,58 @@ class PaidApiFableRuntimeBudgetGuard:
         *,
         max_output_tokens: int | None = None,
         estimated_input_tokens: int | None = None,
+        num_choices: int = 1,
     ) -> Decimal:
-        """Reserve worst-case USD for one runtime call; raise DailyBudgetExceededError on breach."""
-        out_tokens = (
-            self.default_max_output_tokens if max_output_tokens is None else max_output_tokens
-        )
-        in_tokens = (
-            self.default_estimated_input_tokens
-            if estimated_input_tokens is None
-            else estimated_input_tokens
-        )
+        """Reserve worst-case USD for one runtime call; raise on any cap or policy breach."""
+        if isinstance(num_choices, bool) or not isinstance(num_choices, int) or num_choices <= 0:
+            raise ValueError(f"num_choices must be a positive int, got {num_choices!r}")
+        if num_choices != 1:
+            raise PermissionError(
+                f"Paid-API Fable multi-choice dispatch (n={num_choices}) is forbidden "
+                "(fail-closed; only n=1 permitted)"
+            )
+        if max_output_tokens is None:
+            out_tokens = self.default_max_output_tokens
+        else:
+            validated_out = validate_paid_api_fable_output_tokens(
+                max_output_tokens, fable_model=self.fable_model
+            )
+            out_tokens = max(self.default_max_output_tokens, validated_out)
+        if estimated_input_tokens is None:
+            in_tokens = self.default_estimated_input_tokens
+        else:
+            if (
+                isinstance(estimated_input_tokens, bool)
+                or not isinstance(estimated_input_tokens, int)
+                or estimated_input_tokens < 0
+            ):
+                raise ValueError(
+                    "estimated_input_tokens must be a non-negative int, "
+                    f"got {estimated_input_tokens!r}"
+                )
+            # Never allow runtime input estimate below the validated receipt floor.
+            in_tokens = max(self.default_estimated_input_tokens, estimated_input_tokens)
         projected = project_fable_worst_case_call_usd(
             fable_model=self.fable_model,
             estimated_input_tokens=in_tokens,
             max_output_tokens=out_tokens,
+            cache_write_ttl=self.cache_write_ttl,
+        )
+        if projected > self.per_call_budget_usd:
+            raise DailyBudgetExceededError(
+                f"Paid-API Fable runtime call projected cost {projected} exceeds "
+                f"per_call_budget_usd={self.per_call_budget_usd} (fail-closed)"
+            )
+        self._ledger.reserve(
+            fable_model=self.fable_model,
+            projected_call_usd=projected,
+            daily_budget_usd=self.daily_budget_usd,
+            prior_daily_spend_usd=self.prior_daily_spend_usd,
+            utc_date=self._utc_date,
         )
         with self._lock:
-            if projected > self.per_call_budget_usd:
-                raise DailyBudgetExceededError(
-                    f"Paid-API Fable runtime call projected cost {projected} exceeds "
-                    f"per_call_budget_usd={self.per_call_budget_usd} (fail-closed)"
-                )
-            next_total = _exact_upper_add(self._cumulative_spend_usd, projected)
-            if next_total > self.daily_budget_usd:
-                raise DailyBudgetExceededError(
-                    f"Paid-API Fable cumulative daily spend {next_total} "
-                    f"(prior+dispatched={self._cumulative_spend_usd} + projected={projected}) "
-                    f"exceeds daily_budget_usd={self.daily_budget_usd} after "
-                    f"{self._calls_dispatched} dispatched call(s) (fail-closed)"
-                )
-            self._cumulative_spend_usd = next_total
             self._calls_dispatched += 1
-            return projected
+        return projected
 
 
 @dataclass(frozen=True, slots=True)
@@ -923,6 +1038,7 @@ def validate_paid_api_fable_opt_in(
         min_output_tokens_floor=min_floor,
         max_output_tokens=resolved_out_tokens,
         estimated_input_tokens=estimated_input_tokens,
+        cache_write_ttl=cache_write_ttl,
     )
 
 
