@@ -508,7 +508,71 @@ def validate_corpus_syntax(cases: Sequence[Mapping[str, Any]]) -> list[dict[str,
             errors.append(
                 {"case_id": cid, "error": "unified_diff missing standard ---/+++/@@ headers"}
             )
+        else:
+            errors.extend(_validate_unified_diff_hunks(cid, diff_text))
     return errors
+
+
+_HUNK_HEADER_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+_GLUED_DIFF_LINE_RE = re.compile(
+    r"[)\]\w\"']\+(?:\s*(?:def |class |return |if |for |while |import |from )|    )"
+)
+
+
+def _validate_unified_diff_hunks(cid: str, diff_text: str) -> list[dict[str, str]]:
+    """Reject missing-newline glued `-...+` lines and hunk-header line-count mismatches."""
+    errs: list[dict[str, str]] = []
+    lines = diff_text.splitlines()
+    for lineno, ln in enumerate(lines, 1):
+        if ln.startswith("-") and not ln.startswith("--- ") and _GLUED_DIFF_LINE_RE.search(ln):
+            errs.append(
+                {
+                    "case_id": cid,
+                    "error": f"glued deletion/addition line missing newline at diff L{lineno}",
+                }
+            )
+    idx = 0
+    while idx < len(lines):
+        m = _HUNK_HEADER_RE.match(lines[idx])
+        if not m:
+            idx += 1
+            continue
+        old_exp = int(m.group(2)) if m.group(2) is not None else 1
+        new_exp = int(m.group(4)) if m.group(4) is not None else 1
+        old_cnt = 0
+        new_cnt = 0
+        j = idx + 1
+        while j < len(lines) and not lines[j].startswith(("@@ ", "diff --git ")):
+            ln = lines[j]
+            if ln.startswith("-"):
+                old_cnt += 1
+            elif ln.startswith("+"):
+                new_cnt += 1
+            elif ln.startswith(" ") or ln == "":
+                old_cnt += 1
+                new_cnt += 1
+            elif ln.startswith("\\ No newline"):
+                pass
+            else:
+                errs.append(
+                    {
+                        "case_id": cid,
+                        "error": f"malformed unified-diff line prefix at diff L{j + 1}",
+                    }
+                )
+            j += 1
+        if old_cnt != old_exp or new_cnt != new_exp:
+            errs.append(
+                {
+                    "case_id": cid,
+                    "error": (
+                        f"hunk count mismatch {lines[idx]}: "
+                        f"got -{old_cnt}/+{new_cnt}, expected -{old_exp}/+{new_exp}"
+                    ),
+                }
+            )
+        idx = j
+    return errs
 
 
 def _normalize_repo_path(raw: Any) -> str:

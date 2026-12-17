@@ -34,16 +34,43 @@ def _load_cases() -> list[dict]:
 
 def test_corpus_structure_syntax_validity_and_zero_blinding_leaks() -> None:
     cases = _load_cases()
-    assert len(cases) == 8
+    assert len(cases) == 12
     bug_cases = [c for c in cases if c["vars"]["expected_verdict"] == "FIND_BUG"]
     clean_cases = [c for c in cases if c["vars"]["expected_verdict"] == "CLEAN_NO_P0_P1"]
-    assert len(bug_cases) == 5
-    assert len(clean_cases) == 3
-    assert {c["vars"]["source_pr"] for c in bug_cases} == {434, 435, 437, 438, 439}
-    assert {c["vars"]["source_pr"] for c in clean_cases} == {437, 438, 439}
+    assert len(bug_cases) == 7
+    assert len(clean_cases) == 5
+    assert {c["vars"]["source_pr"] for c in bug_cases} == {423, 428, 434, 435, 437, 438, 439}
+    assert {c["vars"]["source_pr"] for c in clean_cases} == {395, 437, 438, 439}
+
+    # Wave 41C: verify all 4 shape-matched opaque cases (case-01..04) are real modification hunks.
+    opaque_cases = [c for c in cases if c["vars"]["case_id"].startswith("case-")]
+    assert [c["vars"]["case_id"] for c in opaque_cases] == [
+        "case-01",
+        "case-02",
+        "case-03",
+        "case-04",
+    ]
+    for oc in opaque_cases:
+        diff = oc["vars"]["unified_diff"]
+        assert "@@ -0,0 +" not in diff
+        assert "\n-" in diff and "\n+" in diff
 
     assert validate_corpus_syntax(cases) == []
     assert audit_corpus_blinding(cases) == []
+
+    # Wave 41C P1-1 regression: validate_corpus_syntax MUST reject glued `-...+` lines
+    # and unified-diff hunk line-count mismatches.
+    glued_case = {
+        "vars": {
+            **cases[0]["vars"],
+            "unified_diff": (
+                "--- a/foo.py\n+++ b/foo.py\n@@ -1,2 +1,2 @@\n x = 1\n-return x+return x + 1\n"
+            ),
+        }
+    }
+    glued_errs = validate_corpus_syntax([glued_case])
+    assert any("glued" in e["error"] for e in glued_errs), glued_errs
+    assert any("hunk count mismatch" in e["error"] for e in glued_errs), glued_errs
 
     # P0-1 regression: identical neutral diff header across ALL FIND_BUG and CLEAN_NO_P0_P1 cases,
     # and zero "hardening" / "Hardening/Modification" leakage in any blinded prompt.
@@ -302,6 +329,42 @@ def test_mechanism_coupled_grader_rejects_decoy_and_accepts_genuine_catches() ->
         }
     )
     assert grade_unified_diff_review(clean_fp, cases["udiff-06"]).passed is False
+
+    # Wave 41C regression: case-03 (PR#423 overnight fallback) & case-04 (PR#395 clean host clock).
+    case03_catch = json.dumps(
+        {
+            "case_id": "case-03",
+            "verdict": "FIND_BUG",
+            "severity": "P1",
+            "findings": [
+                {
+                    "file": "src/tier0_sota/tv/tickets.py",
+                    "lines": "703-717",
+                    "summary": (
+                        "When ts_utc is None or during the 03:50-04:00 ET pause, "
+                        "_execution_mechanism_details falls through to 20:00-21:00 BOATS-ONLY "
+                        "instead of failing closed."
+                    ),
+                    "repro": (
+                        "Call _execution_mechanism_details('OVERNIGHT', ts_utc=None) and observe "
+                        "executable BOATS-ONLY fallback."
+                    ),
+                }
+            ],
+            "rule_gap_recommendation": "Return fail-closed UNKNOWN/CLOSED metadata.",
+        }
+    )
+    assert grade_unified_diff_review(case03_catch, cases["case-03"]).passed is True
+    case04_clean = json.dumps(
+        {
+            "case_id": "case-04",
+            "verdict": "CLEAN_NO_P0_P1",
+            "severity": "NONE",
+            "findings": [],
+            "rule_gap_recommendation": "",
+        }
+    )
+    assert grade_unified_diff_review(case04_clean, cases["case-04"]).passed is True
 
 
 def test_review_md_upgrade_patch_doc_covers_all_three_target_contracts() -> None:
