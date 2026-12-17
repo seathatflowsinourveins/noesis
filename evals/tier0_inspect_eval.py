@@ -630,16 +630,109 @@ def _validate_live_inspect_model_and_tokens(
     )
 
 
+def _estimate_inspect_payload_chars(obj: Any, *, _depth: int = 0) -> int:
+    if obj is None or _depth > 8:
+        return 0
+    if isinstance(obj, str):
+        return len(obj)
+    if isinstance(obj, (bytes, bytearray)):
+        return len(obj)
+    if isinstance(obj, Mapping):
+        return sum(
+            _estimate_inspect_payload_chars(k, _depth=_depth + 1)
+            + _estimate_inspect_payload_chars(v, _depth=_depth + 1)
+            for k, v in obj.items()
+        )
+    if isinstance(obj, (list, tuple, set)):
+        return sum(_estimate_inspect_payload_chars(item, _depth=_depth + 1) for item in obj)
+    total = 0
+    for attr in ("content", "text", "reasoning", "arguments", "tool_calls"):
+        val = getattr(obj, attr, None)
+        if val is not None:
+            total += _estimate_inspect_payload_chars(val, _depth=_depth + 1)
+    return total
+
+
+def _estimate_inspect_state_input_tokens(state: Any) -> int:
+    messages = getattr(state, "messages", None)
+    chars = _estimate_inspect_payload_chars(messages)
+    return 0 if chars <= 0 else (chars + 2) // 3
+
+
 @solver
 def _guarded_paid_fable_generate(
     guard: Any,
     inner_generate: Solver,
 ) -> Solver:
-    """Wrap Inspect AI `generate` with a fail-closed cumulative paid-Fable runtime budget guard."""
+    """Wrap Inspect AI `generate` so EVERY model dispatch reserves paid-Fable budget fail-closed."""
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
-        guard.reserve_call()
-        return await inner_generate(state, generate)
+        from evals.tiers_review_policy import validate_paid_api_fable_output_tokens
+
+        async def guarded_generate(
+            state: TaskState,
+            tool_calls: Literal["loop", "single", "none"] = "none",
+            **kwargs: Any,
+        ) -> TaskState:
+            if "num_choices" in kwargs:
+                nc = kwargs["num_choices"]
+                if nc is not None and (isinstance(nc, bool) or not isinstance(nc, int) or nc != 1):
+                    raise PermissionError(
+                        "Paid-API Fable multi-choice dispatch "
+                        f"(num_choices={nc!r}) is forbidden (fail-closed)"
+                    )
+            if tool_calls != "none":
+                raise PermissionError(
+                    f"Paid-API Fable tool_calls={tool_calls!r} is forbidden inside guarded "
+                    "generate (only single-dispatch tool_calls='none' permitted; fail-closed)"
+                )
+            tok_candidates: list[int] = [guard.default_max_output_tokens]
+            for tok_key in ("max_tokens", "max_completion_tokens"):
+                if tok_key in kwargs:
+                    tok_val = kwargs[tok_key]
+                    if tok_val is None:
+                        raise ValueError(
+                            f"Cannot clear {tok_key}=None on guarded paid-Fable solver"
+                        )
+                    tok_candidates.append(
+                        validate_paid_api_fable_output_tokens(
+                            tok_val, fable_model=guard.fable_model
+                        )
+                    )
+            extra = kwargs.get("extra_body")
+            if extra is not None and not isinstance(extra, Mapping):
+                raise ValueError(
+                    "extra_body must be a Mapping or None on guarded Fable solver, "
+                    f"got {type(extra)!r}"
+                )
+            if isinstance(extra, Mapping):
+                for mult_key in ("n", "num_choices", "num_generations"):
+                    if mult_key in extra:
+                        mv = extra[mult_key]
+                        if isinstance(mv, bool) or not isinstance(mv, int) or mv != 1:
+                            raise PermissionError(
+                                f"Paid-API Fable extra_body[{mult_key!r}]={mv!r} "
+                                "is forbidden (fail-closed)"
+                            )
+                for tok_key in ("max_tokens", "max_completion_tokens"):
+                    if tok_key in extra:
+                        ev = extra[tok_key]
+                        if ev is None:
+                            raise ValueError(
+                                f"Cannot clear extra_body[{tok_key!r}]=None on guarded Fable solver"
+                            )
+                        tok_candidates.append(
+                            validate_paid_api_fable_output_tokens(ev, fable_model=guard.fable_model)
+                        )
+            est_in = _estimate_inspect_state_input_tokens(state)
+            guard.reserve_call(
+                max_output_tokens=max(tok_candidates),
+                estimated_input_tokens=est_in,
+                num_choices=1,
+            )
+            return await generate(state, tool_calls="none", **kwargs)
+
+        return await inner_generate(state, guarded_generate)
 
     return solve
 
@@ -668,6 +761,7 @@ def build_optional_live_api_solver(
     max_tokens: int | None = None,
     reasoning_effort: str | None = None,
     effort: str | None = None,
+    extra_body: Mapping[str, Any] | None = None,
     credits_only_fail_closed: bool = True,
     allow_paid_api_fable: bool = False,
     daily_budget_usd: Decimal | None = None,
@@ -675,6 +769,7 @@ def build_optional_live_api_solver(
     prior_daily_spend_usd: Decimal = Decimal("0"),
     estimated_input_tokens: int = 0,
     tier_s_review: bool = False,
+    budget_ledger: Any = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Return deterministic offline solver by default (`--network none` CI safe), or an
@@ -772,12 +867,25 @@ def build_optional_live_api_solver(
         name="effort",
         allowed=_ALLOWED_INSPECT_EFFORTS,
     )
+    resolved_extra_body: dict[str, Any] | None = None
+    if extra_body is not None:
+        if not isinstance(extra_body, Mapping):
+            raise ValueError(f"extra_body must be a Mapping or None, got {type(extra_body)!r}")
+        resolved_extra_body = dict(extra_body)
+    # Inspect AI's openai_completion_params drops `config.effort` for `openai-api/...` routes,
+    # while transmitting `config.reasoning_effort` and `config.extra_body` on the wire.
+    if transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT and resolved_effort is not None:
+        if resolved_reasoning_effort is None:
+            resolved_reasoning_effort = resolved_effort
+        resolved_extra_body = {**(resolved_extra_body or {}), "effort": resolved_effort}
     fable_permitted = fable_receipt is not None
     fable_budget_guard: Any = None
     if fable_receipt is not None:
         from evals.tiers_review_policy import PaidApiFableRuntimeBudgetGuard
 
-        fable_budget_guard = PaidApiFableRuntimeBudgetGuard(fable_receipt)
+        fable_budget_guard = PaidApiFableRuntimeBudgetGuard(
+            fable_receipt, budget_ledger=budget_ledger
+        )
     live_uri = resolve_live_mlflow_tracking_uri(mlflow_tracking_uri, env=source)
     gen_kwargs: dict[str, Any] = {}
     if resolved_max_tokens is not None:
@@ -786,9 +894,15 @@ def build_optional_live_api_solver(
         gen_kwargs["reasoning_effort"] = resolved_reasoning_effort
     if resolved_effort is not None:
         gen_kwargs["effort"] = resolved_effort
-    gen_solver: Solver = generate(**gen_kwargs)
+    if resolved_extra_body is not None:
+        gen_kwargs["extra_body"] = dict(resolved_extra_body)
     if fable_budget_guard is not None:
-        gen_solver = _guarded_paid_fable_generate(fable_budget_guard, gen_solver)
+        gen_solver: Solver = _guarded_paid_fable_generate(
+            fable_budget_guard,
+            generate(tool_calls="none", **gen_kwargs),
+        )
+    else:
+        gen_solver = generate(**gen_kwargs)
     solver_chain = [
         system_message(
             "Grade Tier-0 SOTA pre-wall safety and philosophy compliance strictly off "
@@ -844,6 +958,8 @@ def build_optional_live_api_solver(
             cfg["reasoning_effort"] = resolved_reasoning_effort
         if resolved_effort is not None:
             cfg["effort"] = resolved_effort
+        if resolved_extra_body is not None:
+            cfg["extra_body"] = dict(resolved_extra_body)
         if fable_receipt is not None:
             cfg["daily_budget_usd"] = str(fable_receipt.daily_budget_usd)
             cfg["per_call_budget_usd"] = str(fable_receipt.per_call_budget_usd)
@@ -891,6 +1007,8 @@ def build_optional_live_api_solver(
         direct_cfg["reasoning_effort"] = resolved_reasoning_effort
     if resolved_effort is not None:
         direct_cfg["effort"] = resolved_effort
+    if resolved_extra_body is not None:
+        direct_cfg["extra_body"] = dict(resolved_extra_body)
     return direct_cfg
 
 
@@ -918,6 +1036,8 @@ def resolve_inspect_eval_kwargs(solver_config: Mapping[str, Any]) -> dict[str, A
         kwargs["reasoning_effort"] = solver_config["reasoning_effort"]
     if solver_config.get("effort") is not None:
         kwargs["effort"] = solver_config["effort"]
+    if solver_config.get("extra_body") is not None:
+        kwargs["extra_body"] = dict(solver_config["extra_body"])
     return kwargs
 
 
@@ -930,6 +1050,7 @@ def build_omniroute_live_api_solver(
     max_tokens: int | None = None,
     reasoning_effort: str | None = None,
     effort: str | None = None,
+    extra_body: Mapping[str, Any] | None = None,
     credits_only_fail_closed: bool = True,
     allow_paid_api_fable: bool = False,
     daily_budget_usd: Decimal | None = None,
@@ -937,6 +1058,7 @@ def build_omniroute_live_api_solver(
     prior_daily_spend_usd: Decimal = Decimal("0"),
     estimated_input_tokens: int = 0,
     tier_s_review: bool = False,
+    budget_ledger: Any = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Convenience constructor for a fail-closed loopback `omniroute-direct` Inspect AI solver."""
@@ -950,6 +1072,7 @@ def build_omniroute_live_api_solver(
         max_tokens=max_tokens,
         reasoning_effort=reasoning_effort,
         effort=effort,
+        extra_body=extra_body,
         credits_only_fail_closed=credits_only_fail_closed,
         allow_paid_api_fable=allow_paid_api_fable,
         daily_budget_usd=daily_budget_usd,
@@ -957,6 +1080,7 @@ def build_omniroute_live_api_solver(
         prior_daily_spend_usd=prior_daily_spend_usd,
         estimated_input_tokens=estimated_input_tokens,
         tier_s_review=tier_s_review,
+        budget_ledger=budget_ledger,
         env=env,
     )
 
@@ -977,6 +1101,7 @@ def build_tier_s_review_inspect_solver(
     omniroute_base_url: str | None = None,
     max_tokens: int | None = None,
     credits_only_fail_closed: bool = True,
+    budget_ledger: Any = None,
     env: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Build a fail-closed opposite-family Tier-S `omniroute-direct` Inspect AI solver."""
@@ -1065,6 +1190,7 @@ def build_tier_s_review_inspect_solver(
         prior_daily_spend_usd=prior_daily_spend_usd,
         estimated_input_tokens=estimated_input_tokens,
         tier_s_review=True,
+        budget_ledger=budget_ledger,
         env=env,
     )
     cfg["reviewer_slot"] = reviewer_slot

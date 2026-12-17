@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T10:31:08Z",
+        "measured_at": "2026-12-17T11:05:46Z",
         "base_pair_count": 10635,
         "base_pairs_sha256": "66ae0c6e21edb142e9b6a3d017f49deff1823bc0d170ab1469ec91630a80062d",
         "unchanged_pair_count": 10629,
@@ -5224,6 +5224,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "_hold_under_python_dash_o"
             ),
             (
+                "tests/test_w42_tiers_review_policy.py::test_w4_sentinel_adversarial_6_countere"
+                "xamples_dspy_inspect_ledger_cache_ttl"
+            ),
+            (
                 "tests/test_w42_tiers_review_policy.py::test_w4_sentinel_paid_fable_cumulative_"
                 "runtime_budget_guard_inspect_and_dspy"
             ),
@@ -5422,12 +5426,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "y"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "a18bc6e8d26d965371e2f6c26bc5f7df0240705677a4be60a0ee079c5172f418",
-        "delta_pairs_sha256": "986f93dff8672b4cda4496596bec0f5b8c1a4dab4b699fbcd8cfc1fd38c9dc17",
+        "junit_xml_sha256": "41df8df23c0d0dc2849230550a3f438545feb5fca9698ebad07d80a3dc4ee587",
+        "delta_pairs_sha256": "70e692c686d4a08f566af2b3f836bc81fba77fb2b8774a2e5c5853ff45c7508d",
     },
-    "pair_count": 10747,
-    "pairs_sha256": "5f56f8ea3a9a07cd287d0638cbd2d6c87826828a12a28a9eda0971f97ce8886e",
-    "provenance_sha256": "5d90a05308fe2ce858f6cdaa12f695ca94de91c29428af2bf91b744967fcd8e0",
+    "pair_count": 10748,
+    "pairs_sha256": "762bf97919f1a64f79812364ae4312cb65e1165ae9b5bcf21daace5d6229408e",
+    "provenance_sha256": "7ee47f960cc415d4a89b4f4fd462d5de465fdacf3bef46c04954ee7cdf8e5c28",
 }
 
 
