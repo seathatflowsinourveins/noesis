@@ -1834,6 +1834,163 @@ def test_w4_sentinel_residual_3_counterexamples_extrabody_smuggling_and_whole_ob
     assert len(sync_calls) == 0 and len(async_calls) == 0
 
 
+def test_w4_sentinel_4_serialization_and_accounting_gaps_tooldef_pydantic_cache_scalars(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Close all 4 Astra #137 P1 counterexamples: real Inspect ToolDef/@tool callables,
+    DSPy self.kwargs tools & Pydantic BaseModel class response_format, ordinary prompt_cache
+    kwarg TTL escalation, and scalar-leaf node + char accounting (50,001 int enums).
+    """
+    import asyncio
+    from types import SimpleNamespace
+
+    import dspy
+    from dspy._vendor.lm15.types import CacheConfig as Lm15CacheConfig
+    from dspy._vendor.lm15.types import Config as Lm15Config
+    from dspy._vendor.lm15.types import FunctionTool as Lm15FunctionTool
+    from dspy._vendor.lm15.types import Message as Lm15Message
+    from dspy._vendor.lm15.types import Request as Lm15Request
+    from dspy._vendor.lm15.types import TextPart as Lm15TextPart
+    from inspect_ai.tool import ToolDef, tool
+    from pydantic import BaseModel, Field
+
+    sync_calls: list[Any] = []
+    async_calls: list[Any] = []
+
+    def _fake_lm_call(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
+        sync_calls.append((args, kwargs))
+        return ["ok"]
+
+    async def _fake_lm_acall(self: dspy.LM, *args: Any, **kwargs: Any) -> list[str]:
+        async_calls.append((args, kwargs))
+        return ["ok"]
+
+    monkeypatch.setattr(dspy.LM, "__call__", _fake_lm_call)
+    monkeypatch.setattr(dspy.LM, "acall", _fake_lm_acall)
+
+    # 1. Real Inspect ToolDef, ToolDef.as_tool(), and @tool callables with 153,999-char
+    # descriptions MUST be counted accurately and fail closed BEFORE dispatch!
+    r1_receipt = trp.validate_paid_api_fable_opt_in(
+        allow_paid_api_fable=True,
+        transport_mode="omniroute-direct",
+        daily_budget_usd=Decimal("0.50"),
+        per_call_budget_usd=Decimal("0.50"),
+        max_output_tokens=8192,
+    )
+    dispatches: list[Any] = []
+
+    async def _fake_gen(state: Any, **kw: Any) -> Any:
+        dispatches.append(kw)
+        return state
+
+    async def _plain_inner(state: Any, generate: Any) -> Any:
+        return await generate(state, tool_calls="none", max_tokens=8192)
+
+    big_td = ToolDef(lambda: "ok", name="big_td", description="x" * 153_999)
+    big_as_tool = big_td.as_tool()
+
+    @tool
+    def big_at_tool() -> Any:
+        async def execute() -> str:
+            return "ok"
+
+        execute.__doc__ = "y" * 153_999
+        return execute
+
+    fake_gen_cb: Any = _fake_gen
+    for tool_item in (big_td, big_as_tool, big_at_tool()):
+        g_td: Any = inspect_eval._guarded_paid_fable_generate(
+            trp.PaidApiFableRuntimeBudgetGuard(
+                r1_receipt, budget_ledger=trp.PaidApiFableDailyLedger()
+            ),
+            _plain_inner,
+        )
+        st: Any = SimpleNamespace(messages=[], tools=[tool_item], input="")
+        with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+            asyncio.run(g_td(st, fake_gen_cb))
+    assert len(dispatches) == 0
+
+    # 2. DSPy lm.copy(tools=[large_tool]) (in self.kwargs) AND response_format=BigBaseModel
+    # (a Pydantic BaseModel class, not instance) MUST both fail closed BEFORE dispatch!
+    lm_s2 = dsr.build_tier_s_review_dspy_lm(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("0.50"),
+        per_call_budget_usd=Decimal("0.50"),
+        budget_ledger=trp.PaidApiFableDailyLedger(),
+        env=_OMNI_ENV,
+    )
+    big_fn_tool = Lm15FunctionTool(
+        name="copied_big_tool",
+        description="a" * 153_999,
+        parameters={"type": "object", "properties": {}},
+    )
+    lm_with_tools = lm_s2.copy(tools=[big_fn_tool])
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        lm_with_tools("hi")
+
+    class _GiantSchemaModel(BaseModel):
+        answer: str = Field(description="b" * 153_999)
+
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        lm_s2("hi", response_format=_GiantSchemaModel)
+
+    # 3. Ordinary prompt_cache=CacheConfig(mode="auto", retention="long") & provider-shaped
+    # prompt_cache_retention / cache_control kwargs MUST fail closed when receipt TTL="none"!
+    with pytest.raises(PermissionError, match="cache_write_ttl"):
+        lm_s2("hi", prompt_cache=Lm15CacheConfig(mode="auto", retention="long"))
+    with pytest.raises(PermissionError, match="cache_write_ttl"):
+        lm_s2("hi", prompt_cache_retention="24h")
+    with pytest.raises(PermissionError, match="cache_write_ttl"):
+        lm_s2("hi", cache_control={"type": "ephemeral", "ttl": "1h"})
+    with pytest.raises(PermissionError, match="cache_write_ttl"):
+        lm_s2.copy(prompt_cache_retention="24h")
+
+    # 4. Scalar leaves (50,001 integer enum values) MUST trigger fail-closed node limit
+    # (and smaller 45,000 int enums serialize to >250k chars -> DailyBudgetExceededError)!
+    req_50001_ints = Lm15Request(
+        model=lm_s2.model,
+        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
+        tools=(
+            Lm15FunctionTool(
+                name="enum_bomb",
+                description="ints",
+                parameters={"type": "object", "enum": list(range(50_001))},
+            ),
+        ),
+        config=Lm15Config(max_tokens=8192),
+    )
+    with pytest.raises(ValueError, match="fail-closed node limit"):
+        asyncio.run(lm_s2.acall(req_50001_ints))
+
+    req_40000_ints = Lm15Request(
+        model=lm_s2.model,
+        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
+        tools=(
+            Lm15FunctionTool(
+                name="enum_large",
+                description="ints",
+                parameters={"type": "object", "enum": list(range(10_000, 50_000))},
+            ),
+        ),
+        config=Lm15Config(max_tokens=8192),
+    )
+    with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+        asyncio.run(lm_s2.acall(req_40000_ints))
+
+    # Inspect scalar leaf check (50,001 ints in state.input -> fail-closed node limit)
+    g_ints: Any = inspect_eval._guarded_paid_fable_generate(
+        trp.PaidApiFableRuntimeBudgetGuard(r1_receipt, budget_ledger=trp.PaidApiFableDailyLedger()),
+        _plain_inner,
+    )
+    st_ints: Any = SimpleNamespace(messages=[], tools=[], input=list(range(50_001)))
+    with pytest.raises(ValueError, match="fail-closed node limit"):
+        asyncio.run(g_ints(st_ints, fake_gen_cb))
+
+    assert len(sync_calls) == 0 and len(async_calls) == 0 and len(dispatches) == 0
+
+
 def test_w4_sentinel_tier_s_effort_forwarded_to_inspect_and_dspy_execution_kwargs() -> None:
     """astra_effort (high vs max) & fable_effort forward into real Inspect & DSPy execution args."""
     import inspect as py_inspect

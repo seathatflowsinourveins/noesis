@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
+import inspect as _py_inspect
 import json
 import os
 import re
 import sys
 import tomllib
+import types as _py_types
 import urllib.parse
 from collections.abc import Iterable, Mapping
 from decimal import Decimal
@@ -664,6 +667,14 @@ _MAX_ESTIMATOR_DEPTH = 32
 _MAX_ESTIMATOR_NODES = 50_000
 
 
+def _bump_inspect_estimator_node(visited: list[int]) -> None:
+    visited[0] += 1
+    if visited[0] > _MAX_ESTIMATOR_NODES:
+        raise ValueError(
+            f"Inspect payload object graph exceeds fail-closed node limit ({_MAX_ESTIMATOR_NODES})"
+        )
+
+
 def _estimate_inspect_payload_chars(
     obj: Any,
     *,
@@ -671,32 +682,50 @@ def _estimate_inspect_payload_chars(
     _active: set[int] | None = None,
     _visited: list[int] | None = None,
 ) -> int:
-    """Whole-object recursive payload char estimator (DAG-accurate, cycle-safe, fail-closed)."""
-    if obj is None or isinstance(obj, (bool, int, float, type)):
-        return 0
+    """Whole-object recursive payload char estimator (scalars, ToolDef, BaseModel, DAG-safe)."""
+    if _visited is None:
+        _visited = [0]
+    _bump_inspect_estimator_node(_visited)
+    if obj is None:
+        return 4
     if isinstance(obj, (str, bytes, bytearray)):
         return len(obj)
+    if isinstance(obj, (bool, int, float)):
+        return len(str(obj))
+    if isinstance(obj, _py_types.ModuleType):
+        return 0
     if _depth > _MAX_ESTIMATOR_DEPTH:
         raise ValueError(
             f"Inspect payload nesting depth exceeds fail-closed limit ({_MAX_ESTIMATOR_DEPTH})"
         )
     if _active is None:
         _active = set()
-    if _visited is None:
-        _visited = [0]
     obj_id = id(obj)
     if obj_id in _active:
         return 0
-    _visited[0] += 1
-    if _visited[0] > _MAX_ESTIMATOR_NODES:
-        raise ValueError(
-            f"Inspect payload object graph exceeds fail-closed node limit ({_MAX_ESTIMATOR_NODES})"
-        )
     _active.add(obj_id)
     try:
+        if isinstance(obj, type):
+            schema_fn = getattr(obj, "model_json_schema", None)
+            if callable(schema_fn):
+                try:
+                    schema = schema_fn()
+                except Exception:
+                    schema = None
+                if schema is not None:
+                    return len(obj.__name__) + _estimate_inspect_payload_chars(
+                        schema, _depth=_depth + 1, _active=_active, _visited=_visited
+                    )
+            if dataclasses.is_dataclass(obj):
+                fields_payload = [(f.name, str(f.type)) for f in dataclasses.fields(obj)]
+                return len(obj.__name__) + _estimate_inspect_payload_chars(
+                    fields_payload, _depth=_depth + 1, _active=_active, _visited=_visited
+                )
+            return len(obj.__name__)
         if isinstance(obj, Mapping):
             return sum(
-                _estimate_inspect_payload_chars(
+                4
+                + _estimate_inspect_payload_chars(
                     k, _depth=_depth + 1, _active=_active, _visited=_visited
                 )
                 + _estimate_inspect_payload_chars(
@@ -706,11 +735,57 @@ def _estimate_inspect_payload_chars(
             )
         if isinstance(obj, (list, tuple, set, frozenset)):
             return sum(
-                _estimate_inspect_payload_chars(
+                2
+                + _estimate_inspect_payload_chars(
                     item, _depth=_depth + 1, _active=_active, _visited=_visited
                 )
                 for item in obj
             )
+        from inspect_ai.tool import ToolDef
+
+        if isinstance(obj, ToolDef):
+            return _estimate_inspect_payload_chars(
+                (obj.name, obj.description, obj.parameters, obj.options),
+                _depth=_depth + 1,
+                _active=_active,
+                _visited=_visited,
+            )
+        if callable(obj):
+            total = 0
+            for dunder in ("__TOOL_DESCRIPTION__", "__registry_info__", "__registry_params__"):
+                meta = getattr(obj, dunder, None)
+                if meta is not None:
+                    total += _estimate_inspect_payload_chars(
+                        meta, _depth=_depth + 1, _active=_active, _visited=_visited
+                    )
+            try:
+                td = ToolDef(obj)
+            except Exception:
+                td = None
+            if td is not None:
+                total += _estimate_inspect_payload_chars(
+                    (td.name, td.description, td.parameters, td.options),
+                    _depth=_depth + 1,
+                    _active=_active,
+                    _visited=_visited,
+                )
+            fn_name = getattr(obj, "__name__", None)
+            if isinstance(fn_name, str):
+                total += len(fn_name)
+            doc = _py_inspect.getdoc(obj)
+            if doc:
+                total += len(doc)
+            with contextlib.suppress(TypeError, ValueError):
+                total += len(str(_py_inspect.signature(obj)))
+            if not _py_inspect.isroutine(obj) and hasattr(obj, "__dict__"):
+                for k, v in vars(obj).items():
+                    if not k.startswith("_") and not (
+                        _py_inspect.ismethod(v) and getattr(v, "__self__", None) is obj
+                    ):
+                        total += _estimate_inspect_payload_chars(
+                            v, _depth=_depth + 1, _active=_active, _visited=_visited
+                        )
+            return total
         if dataclasses.is_dataclass(obj):
             return sum(
                 _estimate_inspect_payload_chars(
@@ -734,7 +809,9 @@ def _estimate_inspect_payload_chars(
         total = 0
         if hasattr(obj, "__dict__"):
             for k, v in vars(obj).items():
-                if not k.startswith("_") and not callable(v):
+                if not k.startswith("_") and not (
+                    _py_inspect.ismethod(v) and getattr(v, "__self__", None) is obj
+                ):
                     total += _estimate_inspect_payload_chars(
                         v, _depth=_depth + 1, _active=_active, _visited=_visited
                     )
@@ -744,7 +821,7 @@ def _estimate_inspect_payload_chars(
             for slot in slot_names:
                 if isinstance(slot, str) and not slot.startswith("_"):
                     val = getattr(obj, slot, None)
-                    if not callable(val):
+                    if not (_py_inspect.ismethod(val) and getattr(val, "__self__", None) is obj):
                         total += _estimate_inspect_payload_chars(
                             val, _depth=_depth + 1, _active=_active, _visited=_visited
                         )
@@ -769,15 +846,42 @@ _INSPECT_CONTROL_KWARGS: frozenset[str] = frozenset(
 )
 
 
+async def _resolve_inspect_tools_for_budget(tools: Any) -> list[Any]:
+    """Resolve Inspect `Tool` / `ToolDef` / `ToolSource` items into concrete `ToolDef` metadata."""
+    if not tools or not isinstance(tools, (list, tuple)):
+        return []
+    from inspect_ai.tool import ToolDef, ToolSource
+    from inspect_ai.tool._tool_def import tool_defs
+
+    resolved: list[Any] = []
+    for item in tools:
+        if isinstance(item, (ToolDef, ToolSource)) or callable(item):
+            try:
+                tds = await tool_defs([item])
+            except Exception:
+                resolved.append(item)
+            else:
+                resolved.extend(tds)
+        else:
+            resolved.append(item)
+    return resolved
+
+
 def _estimate_inspect_state_input_tokens(
-    state: Any, kwargs: Mapping[str, Any] | None = None
+    state: Any,
+    kwargs: Mapping[str, Any] | None = None,
+    *,
+    resolved_tools: list[Any] | None = None,
 ) -> int:
     visited = [0]
     chars = 0
-    for attr in ("messages", "tools", "input", "user_prompt"):
+    for attr in ("messages", "input", "user_prompt"):
         val = getattr(state, attr, None)
         if val is not None:
             chars += _estimate_inspect_payload_chars(val, _visited=visited)
+    tools_payload = resolved_tools if resolved_tools is not None else getattr(state, "tools", None)
+    if tools_payload:
+        chars += _estimate_inspect_payload_chars(tools_payload, _visited=visited)
     if kwargs:
         payload_kwargs = {k: v for k, v in kwargs.items() if k not in _INSPECT_CONTROL_KWARGS}
         if payload_kwargs:
@@ -834,7 +938,11 @@ def _guarded_paid_fable_generate(
                 _validate_strict_inspect_extra_body(
                     kwargs.get("extra_body"), context="guarded paid-Fable generate"
                 )
-            est_in = _estimate_inspect_state_input_tokens(state, kwargs)
+            raw_tools = getattr(state, "tools", None)
+            resolved_tools = await _resolve_inspect_tools_for_budget(raw_tools) if raw_tools else []
+            est_in = _estimate_inspect_state_input_tokens(
+                state, kwargs, resolved_tools=resolved_tools
+            )
             guard.reserve_call(
                 max_output_tokens=max(tok_candidates),
                 estimated_input_tokens=est_in,

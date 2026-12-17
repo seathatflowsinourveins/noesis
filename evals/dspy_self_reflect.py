@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import http.client
+import inspect as _py_inspect
 import json
 import os
 import re
+import types as _py_types
 import urllib.parse
 from collections.abc import Iterable, Mapping
 from datetime import UTC, datetime
@@ -699,10 +702,43 @@ def _validate_optional_dspy_reasoning_effort(reasoning_effort: str | None) -> st
 _FORBIDDEN_DSPY_SMUGGLING_KEYS: frozenset[str] = frozenset(
     {"model", "messages", "input", "prompt", "tools"}
 )
+_DSPY_NON_PAYLOAD_KWARGS: frozenset[str] = frozenset(
+    {
+        "api_base",
+        "api_key",
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "top_k",
+        "seed",
+        "n",
+        "num_generations",
+        "num_choices",
+        "reasoning_effort",
+        "effort",
+        "cache",
+        "rollout_id",
+        "model_type",
+        "timeout",
+        "num_retries",
+        "headers",
+        "prompt_cache",
+    }
+)
 
 
 _MAX_DSPY_ESTIMATOR_DEPTH = 32
 _MAX_DSPY_ESTIMATOR_NODES = 50_000
+
+
+def _bump_dspy_estimator_node(visited: list[int]) -> None:
+    visited[0] += 1
+    if visited[0] > _MAX_DSPY_ESTIMATOR_NODES:
+        raise ValueError(
+            "DSPy payload object graph exceeds fail-closed node limit "
+            f"({_MAX_DSPY_ESTIMATOR_NODES})"
+        )
 
 
 def _estimate_dspy_payload_chars(
@@ -712,33 +748,50 @@ def _estimate_dspy_payload_chars(
     _active: set[int] | None = None,
     _visited: list[int] | None = None,
 ) -> int:
-    """Whole-object recursive payload char counter (DAG-accurate, cycle-safe, fail-closed)."""
-    if obj is None or isinstance(obj, (bool, int, float, type)):
-        return 0
+    """Whole-object recursive payload char counter (scalars, BaseModel, callables, DAG-safe)."""
+    if _visited is None:
+        _visited = [0]
+    _bump_dspy_estimator_node(_visited)
+    if obj is None:
+        return 4
     if isinstance(obj, (str, bytes, bytearray)):
         return len(obj)
+    if isinstance(obj, (bool, int, float)):
+        return len(str(obj))
+    if isinstance(obj, _py_types.ModuleType):
+        return 0
     if _depth > _MAX_DSPY_ESTIMATOR_DEPTH:
         raise ValueError(
             f"DSPy payload nesting depth exceeds fail-closed limit ({_MAX_DSPY_ESTIMATOR_DEPTH})"
         )
     if _active is None:
         _active = set()
-    if _visited is None:
-        _visited = [0]
     obj_id = id(obj)
     if obj_id in _active:
         return 0
-    _visited[0] += 1
-    if _visited[0] > _MAX_DSPY_ESTIMATOR_NODES:
-        raise ValueError(
-            "DSPy payload object graph exceeds fail-closed node limit "
-            f"({_MAX_DSPY_ESTIMATOR_NODES})"
-        )
     _active.add(obj_id)
     try:
+        if isinstance(obj, type):
+            schema_fn = getattr(obj, "model_json_schema", None)
+            if callable(schema_fn):
+                try:
+                    schema = schema_fn()
+                except Exception:
+                    schema = None
+                if schema is not None:
+                    return len(obj.__name__) + _estimate_dspy_payload_chars(
+                        schema, _depth=_depth + 1, _active=_active, _visited=_visited
+                    )
+            if dataclasses.is_dataclass(obj):
+                fields_payload = [(f.name, str(f.type)) for f in dataclasses.fields(obj)]
+                return len(obj.__name__) + _estimate_dspy_payload_chars(
+                    fields_payload, _depth=_depth + 1, _active=_active, _visited=_visited
+                )
+            return len(obj.__name__)
         if isinstance(obj, Mapping):
             return sum(
-                _estimate_dspy_payload_chars(
+                4
+                + _estimate_dspy_payload_chars(
                     k, _depth=_depth + 1, _active=_active, _visited=_visited
                 )
                 + _estimate_dspy_payload_chars(
@@ -748,11 +801,31 @@ def _estimate_dspy_payload_chars(
             )
         if isinstance(obj, (list, tuple, set, frozenset)):
             return sum(
-                _estimate_dspy_payload_chars(
+                2
+                + _estimate_dspy_payload_chars(
                     item, _depth=_depth + 1, _active=_active, _visited=_visited
                 )
                 for item in obj
             )
+        if callable(obj):
+            total = 0
+            fn_name = getattr(obj, "__name__", None)
+            if isinstance(fn_name, str):
+                total += len(fn_name)
+            doc = _py_inspect.getdoc(obj)
+            if doc:
+                total += len(doc)
+            with contextlib.suppress(TypeError, ValueError):
+                total += len(str(_py_inspect.signature(obj)))
+            if not _py_inspect.isroutine(obj) and hasattr(obj, "__dict__"):
+                for k, v in vars(obj).items():
+                    if not k.startswith("_") and not (
+                        _py_inspect.ismethod(v) and getattr(v, "__self__", None) is obj
+                    ):
+                        total += _estimate_dspy_payload_chars(
+                            v, _depth=_depth + 1, _active=_active, _visited=_visited
+                        )
+            return total
         if dataclasses.is_dataclass(obj):
             return sum(
                 _estimate_dspy_payload_chars(
@@ -776,7 +849,9 @@ def _estimate_dspy_payload_chars(
         total = 0
         if hasattr(obj, "__dict__"):
             for k, v in vars(obj).items():
-                if not k.startswith("_") and not callable(v):
+                if not k.startswith("_") and not (
+                    _py_inspect.ismethod(v) and getattr(v, "__self__", None) is obj
+                ):
                     total += _estimate_dspy_payload_chars(
                         v, _depth=_depth + 1, _active=_active, _visited=_visited
                     )
@@ -786,13 +861,65 @@ def _estimate_dspy_payload_chars(
             for slot in slot_names:
                 if isinstance(slot, str) and not slot.startswith("_"):
                     val = getattr(obj, slot, None)
-                    if not callable(val):
+                    if not (_py_inspect.ismethod(val) and getattr(val, "__self__", None) is obj):
                         total += _estimate_dspy_payload_chars(
                             val, _depth=_depth + 1, _active=_active, _visited=_visited
                         )
         return total
     finally:
         _active.discard(obj_id)
+
+
+def _assert_dspy_cache_ttl_allowed(cache_obj: Any, *, receipt_ttl: str, context: str) -> None:
+    """Fail closed if any prompt_cache / CacheConfig / cache_control exceeds receipt TTL."""
+    if cache_obj is None:
+        return
+    if isinstance(cache_obj, Mapping):
+        if not cache_obj:
+            return
+        mode = str(cache_obj.get("mode", "")).strip().lower()
+        retention = str(cache_obj.get("retention", cache_obj.get("ttl", ""))).strip().lower()
+        if mode == "off":
+            return
+        if receipt_ttl == "none":
+            raise PermissionError(
+                f"{context}={cache_obj!r} exceeds receipt cache_write_ttl={receipt_ttl!r} "
+                "pricing coverage (fail-closed)"
+            )
+        if retention in {"long", "1h", "24h"} and receipt_ttl != "1h":
+            raise PermissionError(
+                f"{context}={cache_obj!r} exceeds receipt cache_write_ttl={receipt_ttl!r} "
+                "pricing coverage (fail-closed)"
+            )
+        return
+    if isinstance(cache_obj, str):
+        norm = cache_obj.strip().lower()
+        if norm in {"", "off", "none"}:
+            return
+        if receipt_ttl == "none" or (norm in {"long", "1h", "24h"} and receipt_ttl != "1h"):
+            raise PermissionError(
+                f"{context}={cache_obj!r} exceeds receipt cache_write_ttl={receipt_ttl!r} "
+                "pricing coverage (fail-closed)"
+            )
+        return
+    mode_val = getattr(cache_obj, "mode", None)
+    retention_val = getattr(cache_obj, "retention", getattr(cache_obj, "ttl", None))
+    if isinstance(mode_val, str) and mode_val.strip().lower() == "off":
+        return
+    if receipt_ttl == "none":
+        raise PermissionError(
+            f"{context}={cache_obj!r} exceeds receipt cache_write_ttl={receipt_ttl!r} "
+            "pricing coverage (fail-closed)"
+        )
+    if (
+        isinstance(retention_val, str)
+        and retention_val.strip().lower() in {"long", "1h", "24h"}
+        and receipt_ttl != "1h"
+    ):
+        raise PermissionError(
+            f"{context}={cache_obj!r} exceeds receipt cache_write_ttl={receipt_ttl!r} "
+            "pricing coverage (fail-closed)"
+        )
 
 
 def _collect_nested_mappings(
@@ -832,7 +959,9 @@ def _collect_nested_mappings(
     return found
 
 
-def _validate_dspy_extra_or_extensions(obj: Any, *, context: str, fable_model: str) -> list[int]:
+def _validate_dspy_extra_or_extensions(
+    obj: Any, *, context: str, fable_model: str, receipt_ttl: str = "none"
+) -> list[int]:
     """Fail-closed inspection of DSPy `extra_body` or `Request.config.extensions`."""
     tok_candidates: list[int] = []
     for mapping in _collect_nested_mappings(obj):
@@ -841,6 +970,13 @@ def _validate_dspy_extra_or_extensions(obj: Any, *, context: str, fable_model: s
                 raise PermissionError(
                     f"Paid-API Fable smuggling key {bad_key!r} inside {context} is forbidden "
                     "(fail-closed)"
+                )
+        for cache_key in ("prompt_cache", "cache_control", "prompt_cache_retention"):
+            if cache_key in mapping:
+                _assert_dspy_cache_ttl_allowed(
+                    mapping[cache_key],
+                    receipt_ttl=receipt_ttl,
+                    context=f"{context}[{cache_key!r}]",
                 )
         for mult_key in ("n", "num_generations", "num_choices"):
             if mult_key in mapping:
@@ -880,11 +1016,26 @@ class _BudgetGuardedFableLM(dspy.LM):
         from dspy._vendor.lm15.types import Request
 
         fable_model = self.fable_budget_guard.fable_model
+        receipt_ttl = self.fable_budget_guard.cache_write_ttl
         if "model" in kwargs and kwargs["model"] != self.model:
             raise PermissionError(
                 f"Overriding model={kwargs['model']!r} on guarded paid-Fable LM is forbidden "
                 "(fail-closed)"
             )
+
+        _assert_dspy_cache_ttl_allowed(
+            getattr(self, "prompt_cache", None),
+            receipt_ttl=receipt_ttl,
+            context="lm.prompt_cache",
+        )
+        for src_name, src in (("self.kwargs", self.kwargs), ("kwargs", kwargs)):
+            for cache_key in ("prompt_cache", "cache_control", "prompt_cache_retention"):
+                if cache_key in src:
+                    _assert_dspy_cache_ttl_allowed(
+                        src[cache_key],
+                        receipt_ttl=receipt_ttl,
+                        context=f"{src_name}[{cache_key!r}]",
+                    )
 
         token_candidates: list[int] = [self.fable_budget_guard.default_max_output_tokens]
         for eb_owner, eb_val in (
@@ -899,7 +1050,10 @@ class _BudgetGuardedFableLM(dspy.LM):
                     )
                 token_candidates.extend(
                     _validate_dspy_extra_or_extensions(
-                        eb_val, context=eb_owner, fable_model=fable_model
+                        eb_val,
+                        context=eb_owner,
+                        fable_model=fable_model,
+                        receipt_ttl=receipt_ttl,
                     )
                 )
 
@@ -922,18 +1076,17 @@ class _BudgetGuardedFableLM(dspy.LM):
             if req_ext is not None:
                 token_candidates.extend(
                     _validate_dspy_extra_or_extensions(
-                        req_ext, context="Request.config.extensions", fable_model=fable_model
+                        req_ext,
+                        context="Request.config.extensions",
+                        fable_model=fable_model,
+                        receipt_ttl=receipt_ttl,
                     )
                 )
-            req_cache = getattr(req_obj.config, "cache", None)
-            if req_cache is not None and getattr(req_cache, "mode", "off") != "off":
-                retention = getattr(req_cache, "retention", None)
-                ttl = self.fable_budget_guard.cache_write_ttl
-                if ttl == "none" or (retention == "long" and ttl != "1h"):
-                    raise PermissionError(
-                        f"Typed Request.config.cache={req_cache!r} exceeds receipt "
-                        f"cache_write_ttl={ttl!r} pricing coverage (fail-closed)"
-                    )
+            _assert_dspy_cache_ttl_allowed(
+                getattr(req_obj.config, "cache", None),
+                receipt_ttl=receipt_ttl,
+                context="Typed Request.config.cache",
+            )
 
         for src in (self.kwargs, kwargs):
             for mult_key in ("n", "num_generations", "num_choices"):
@@ -971,7 +1124,18 @@ class _BudgetGuardedFableLM(dspy.LM):
             )
 
         effective_max_tokens = max(token_candidates)
-        chars = _estimate_dspy_payload_chars((args, kwargs))
+        payload_self_kwargs = {
+            k: v for k, v in self.kwargs.items() if k not in _DSPY_NON_PAYLOAD_KWARGS
+        }
+        payload_call_kwargs = {k: v for k, v in kwargs.items() if k not in _DSPY_NON_PAYLOAD_KWARGS}
+        visited = [0]
+        chars = 0
+        if payload_self_kwargs:
+            chars += _estimate_dspy_payload_chars(payload_self_kwargs, _visited=visited)
+        if args:
+            chars += _estimate_dspy_payload_chars(args, _visited=visited)
+        if payload_call_kwargs:
+            chars += _estimate_dspy_payload_chars(payload_call_kwargs, _visited=visited)
         est_input_tokens = 0 if chars <= 0 else (chars + 2) // 3
 
         self.fable_budget_guard.reserve_call(
@@ -1002,11 +1166,14 @@ class _BudgetGuardedFableLM(dspy.LM):
                 "prompt_cache",
             }
         )
+        receipt_ttl = self.fable_budget_guard.cache_write_ttl
         for key, val in kwargs.items():
             if not isinstance(key, str) or key.startswith("_") or key in _protected:
                 raise PermissionError(
                     f"Cannot override protected attribute {key!r} via dspy.LM.copy() (fail-closed)"
                 )
+            if key in {"cache_control", "prompt_cache_retention"}:
+                _assert_dspy_cache_ttl_allowed(val, receipt_ttl=receipt_ttl, context=f"copy({key})")
             if key in {"max_tokens", "max_completion_tokens"}:
                 if val is None:
                     raise ValueError(
@@ -1032,6 +1199,7 @@ class _BudgetGuardedFableLM(dspy.LM):
                     val,
                     context="extra_body",
                     fable_model=self.fable_budget_guard.fable_model,
+                    receipt_ttl=receipt_ttl,
                 )
         copied = super().copy(**kwargs)
         if type(copied) is not _BudgetGuardedFableLM or (
