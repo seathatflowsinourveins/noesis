@@ -72,7 +72,7 @@ def test_zero_custom_html_js_css_dashboards_outside_allowed_docs() -> None:
 
 
 def test_pine_strategies_import_and_enforce_upstream_gates_inside_strategy_entry() -> None:
-    """Every pine/ strategy uses admitted upstream imports inside actual strategy.entry gates."""
+    """Only the canonical pure-upstream Pine v6 companion exists and imports admitted upstreams."""
     if not PINE_DIR.is_dir():
         return
     upstream = _load_upstream_map()
@@ -84,59 +84,32 @@ def test_pine_strategies_import_and_enforce_upstream_gates_inside_strategy_entry
         if isinstance(entry, str)
     }
 
-    pine_files = sorted(PINE_DIR.glob("*.pine"))
-    assert pine_files, "Expected Pine v6 scripts in pine/"
+    pine_files = sorted(PINE_DIR.rglob("*.pine"))
+    canonical = PINE_DIR / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
+    assert pine_files == [canonical], (
+        f"Expected strictly canonical pure-upstream companion, found: "
+        f"{[p.relative_to(PINE_DIR).as_posix() for p in pine_files]}"
+    )
 
     for pine_path in pine_files:
         raw_src = pine_path.read_text(encoding="utf-8")
         src = _strip_pine_comments(raw_src)
         imports = re.findall(r"^\s*import\s+([^\s]+)\s+as\s+([A-Za-z_][A-Za-z0-9_]*)", src, re.M)
-        if "strategy(" not in src:
-            continue
-
-        assert imports, f"{pine_path.name} defines strategy() without official upstream imports"
+        assert imports, f"{pine_path.name} missing official upstream imports"
         for lib_id, alias in imports:
             assert lib_id in admitted, f"{pine_path.name} imports unadmitted library {lib_id}"
             rest = re.sub(r"^\s*import\s+[^\n]+$", "", src, flags=re.M)
             assert re.search(rf"\b{re.escape(alias)}\.", rest), (
                 f"{pine_path.name} has dead upstream import alias {alias} ({lib_id})"
             )
-
-        # Require dec_gate_ok and upstream TV rating consensus to gate strategy.entry itself
-        assert re.search(r"\bbool\s+dec_gate_ok\s*=", src), f"{pine_path.name} lacks dec_gate_ok"
-        assert "tv_rating_all" in src, f"{pine_path.name} lacks tv_rating_all from TechnicalRating"
-        assert not re.search(r'resolved_mode\s*=[^\n]*:\s*"LOSSLESS_TIGHT_SCALP"', src), (
-            f"{pine_path.name} still falls back to LOSSLESS_TIGHT_SCALP"
-        )
-
-        lines = src.splitlines()
-        entry_lines = [i for i, line in enumerate(lines) if "strategy.entry(" in line]
-        assert entry_lines, f"{pine_path.name} has no strategy.entry() calls"
-
-        # Verify dec_gate_ok and tv_rating consensus gate entry condition definitions
-        # directly above strategy.entry() or inside upstream-gated condition chains.
-        for idx in entry_lines:
-            ctx = "\n".join(lines[max(0, idx - 35) : idx + 1])
-            has_direct_gate = "dec_gate_ok" in ctx or any(
-                re.search(rf"\b{tok}\b", ctx)
-                and re.search(rf"\b{tok}\b[^\n]*=[^\n]*\bdec_gate_ok\b", src)
-                for tok in re.findall(r"\b([A-Za-z_][A-Za-z0-9_]*)\b", lines[max(0, idx - 1)])
-            )
-            assert has_direct_gate, (
-                f"{pine_path.name}:{idx + 1} strategy.entry() is not gated by dec_gate_ok"
-            )
-
-        assert re.search(
-            r"(?:tv_rating|tvtr\.)[^\n]*",
-            src,
-        ), f"{pine_path.name} must bind TechnicalRating into strategy gates"
-        # Ensure tv_rating_all is referenced in entry/gating logic, not HUD table.cell alone
-        non_hud = "\n".join(
-            line for line in lines if "table.cell(" not in line and "str.tostring" not in line
-        )
-        assert re.search(
-            r"\btv_rating(?:_all|_osc|_ma)?\b", non_hud.split("tv_rating_lbl", 1)[-1]
-        ), f"{pine_path.name} uses tv_rating_all only cosmetically without gating strategy logic"
+        # Sim==Paper==Live strategy FSM & Rule-612 stops are delegated to NautilusTrader/risk.py.
+        assert "strategy(" not in src, f"{pine_path.name} must remain display-only indicator()"
+        assert "LOSSLESS_TIGHT_SCALP" not in src
+        assert "hard_stop(" not in src and "session_initial_stop(" not in src
+        assert "tvtr.calcRatingAll()" in src and "tvta.relativeVolume(" in src
+        assert "tvta.requestVolumeDelta(" in src and "ta.vwap(" in src
+        assert "barstate.isconfirmed" in src and "barmerge.lookahead_off" in src
+        assert "barmerge.lookahead_on" not in src
 
 
 def test_h123_parity_script_and_manifest_lessons_compliant() -> None:

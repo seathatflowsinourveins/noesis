@@ -610,37 +610,9 @@ why = "Bridges general research conviction into active 24/5 scanner ranking, Tra
 [files."pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"]
 how = "build-on"
 upstream = "TradingView/ta/14"
-secondary_upstreams = ["TradingView/TechnicalRating/3", "TradingView/RelativeValue/3", "PineCoders/Time/5", "STD;VWAP", "STD;Supertrend", "STD;Relative%1Volume%1at%1Time", "STD;Volume%1Delta", "STD;Technical%1Ratings"]
-feature = "Single canonical <150-LOC pure-upstream Pine v6 companion (13/16 plot slots, 8 inputs, 5 Pine Screener Data Window columns, mtf_delays_ignition=false with MTF/SuperTrend/TechnicalRating strictly agreement/sizing telemetry)"
+secondary_upstreams = ["TradingView/TechnicalRating/3", "TradingView/RelativeValue/3", "PineCoders/Time/5", "STD;VWAP", "STD;Volume", "STD;Volume%1Delta", "STD;Relative%1Volume%1at%1Time", "STD;Technical%1Ratings"]
+feature = "Single canonical <150-LOC pure-upstream Pine v6 companion (13/16 plot slots, 9 inputs with i_show_card=false & i_plot_vwap=false, 5 Pine Screener Data Window columns, mtf_delays_ignition=false) enforcing Institutional 2-Pane Early-Ignition Readability"
 why = "Consolidates Wave 34 and Wave 38C onto official admitted TradingView/ta/14 + RelativeValue/3 + TechnicalRating/3 + PineCoders/Time/5 libraries with zero custom archetypes and zero duplicated Rule-612 risk math"
-
-[files."pine/tier0_omni_sota_24x5.pine"]
-how = "build-on"
-upstream = "TradingView/ta/10"
-secondary_upstreams = ["TradingView/TechnicalRating/3", "STD;VWAP", "STD;Supertrend", "STD;Relative%1Volume%1at%1Time", "STD;UP_DOWN_Volume", "STD;Technical%1Ratings"]
-feature = "Pane-0 24/5 display-only indicator with BOATS/SIP schedule parity (ADR-0053) gating signals on official TradingView/TechnicalRating/3 tvtr.calcRatingAll(), ta.supertrend(3.0, 10) + 3/5 MTF sync, TradingView/ta/10 RVOL@Time & intrabar CVD, STD;VWAP +/-1s/+/-2s reconcile/EOD-flat exit geometry, Decisive-Moment disarmer, Rule-612 lossless trailing HUD & TvAlertV1 JSON"
-why = "Delegates RVOL@Time, intrabar CVD, Supertrend, VWAP stdev bands, VWAP-reconcile exit geometry, and technical ratings strictly to official TradingView libraries and pre-wall study thresholds with zero ad-hoc scalp defaults"
-
-[files."pine/tier0_sota_strategy_24x5.pine"]
-how = "build-on"
-upstream = "TradingView/ta/10"
-secondary_upstreams = ["TradingView/TechnicalRating/3", "STD;VWAP", "STD;Supertrend", "STD;Technical%1Ratings%1Strategy"]
-feature = "Pane-0 Strategy Tester & Deep Backtesting script with Dec-6 BOATS/SIP 23x5 badges and fill-linked protection (ADR-0053), mechanically gating strategy.entry() on official TradingView/TechnicalRating/3 tv_rating_all consensus, ta.supertrend(3.0, 10) + 3/5 MTF alignment, Decisive-Moment dec_gate_ok, TradingView/ta/10 RVOL@Time/CVD, STD;VWAP reconcile + RTH EOD-flat exits, and native strategy.risk.max_intraday_loss() with Rule-612 4-tier progressive trailing"
-why = "Enforces zero-self-invention entry gating and calibrated VWAP-reconcile / EOD-flat exit parity directly inside TradingView's official Pine v6 strategy engine and MCP compiler"
-
-[files."pine/tier0_market_regime.pine"]
-how = "build-on"
-upstream = "TradingView/TechnicalRating/3"
-secondary_upstreams = ["STD;Technical%1Ratings"]
-feature = "Pane-1 multi-feed market status, RSP/SPY 20D breadth, and crash-defensive short/hedge gauge augmented with official TradingView/TechnicalRating/3 ratings"
-why = "Grounds SPY/QQQ/SOXX multi-feed market regime telemetry directly in TradingView's official TechnicalRating/3 library"
-
-[files."pine/tier0_darkpool_uv_buildup.pine"]
-how = "build-on"
-upstream = "TradingView/ta/10"
-secondary_upstreams = ["STD;Relative%1Volume%1at%1Time", "STD;UP_DOWN_Volume", "STD;VWAP"]
-feature = "Pane-2 unusual volume buildup and darkpool proxy combining official TradingView/ta/10 relativeVolume, requestUpAndDownVolume, requestVolumeDelta, and STD;VWAP"
-why = "Replaces hand-rolled single-bar RVOL and CLV CVD approximations with official TradingView intrabar volume delta and time-of-day relative volume"
 
 [files."scripts/run_nonstop_compounding_loop.py"]
 how = "integrate"

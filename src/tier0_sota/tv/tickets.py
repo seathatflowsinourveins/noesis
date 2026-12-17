@@ -231,16 +231,17 @@ OVERNIGHT_24X5_LEADERS: tuple[str, ...] = (
     "AVGO",
     "META",
 )
-CANONICAL_PINE_SCRIPTS: tuple[str, ...] = (
-    "tier0_omni_sota_24x5.pine",
-    "tier0_sota_strategy_24x5.pine",
-    "tier0_market_regime.pine",
-    "tier0_darkpool_uv_buildup.pine",
-)
+CANONICAL_PINE_SCRIPTS: tuple[str, ...] = ("tier0_pure_upstream_sota_24x5.pine",)
+CANONICAL_PINE_REL_PATHS: dict[str, str] = {
+    "tier0_pure_upstream_sota_24x5.pine": "pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+}
 PAPER_ALPACA_LANE_ACCOUNTS: tuple[str, ...] = ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3")
 PAPER_IBKR_LANE_ACCOUNTS: tuple[str, ...] = ("IBKR_DU_4002",)
 _REPO_PINE_DIR = Path(__file__).resolve().parents[3] / "pine"
-_REPO_PINE_OMNI_PATH = _REPO_PINE_DIR / "tier0_omni_sota_24x5.pine"
+_REPO_PINE_PURE_UPSTREAM_PATH = (
+    _REPO_PINE_DIR / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
+)
+_REPO_PINE_OMNI_PATH = _REPO_PINE_PURE_UPSTREAM_PATH
 
 CANONICAL_TV_VENUE_PROFILES: tuple[str, ...] = (
     "IBKR_PAPER_4002",
@@ -4197,8 +4198,19 @@ def _is_native_pine_source_dir(cand: Path) -> bool:
         return False
 
 
+def _resolve_canonical_pine_source(src_dir: Path, name: str) -> Path:
+    """Resolve canonical Pine source under `src_dir/pure_upstream/` or flat fixture dir."""
+    rel = CANONICAL_PINE_REL_PATHS.get(name, name)
+    nested = src_dir / rel
+    if nested.is_file():
+        return nested
+    return src_dir / name
+
+
 def _has_complete_canonical_pine_suite(cand: Path) -> bool:
-    return cand.is_dir() and all((cand / name).is_file() for name in CANONICAL_PINE_SCRIPTS)
+    return cand.is_dir() and all(
+        _resolve_canonical_pine_source(cand, name).is_file() for name in CANONICAL_PINE_SCRIPTS
+    )
 
 
 def _resolve_repo_pine_dir(repo_pine_dir: Path | None = None) -> Path:
@@ -4283,22 +4295,29 @@ def sync_pine_scripts_to_pack(
     for path in (src_dir, out_dir) if write else (src_dir,):
         if any(parent.is_symlink() for parent in (path, *path.parents)):
             return {}
+        found = list(path.rglob("*.pine")) if path.exists() else []
+        if path == src_dir and len(found) != len(CANONICAL_PINE_SCRIPTS):
+            return {}
         if any(
             f.is_symlink()
+            or any(anc.is_symlink() for anc in f.parents)
             or not f.is_file()
             or f.stat().st_nlink != 1
             or f.name not in CANONICAL_PINE_SCRIPTS
-            for f in path.glob("*.pine")
+            for f in found
         ):
             return {}
     if write and not _is_native_pine_target_dir(out_dir):
         return {}
-    contents = {name: (src_dir / name).read_bytes() for name in CANONICAL_PINE_SCRIPTS}
+    contents = {
+        name: _resolve_canonical_pine_source(src_dir, name).read_bytes()
+        for name in CANONICAL_PINE_SCRIPTS
+    }
     source_shas = {name: hashlib.sha256(data).hexdigest() for name, data in contents.items()}
     if expected_shas is not None:
         if source_shas != expected_shas:
             return {}
-        present = {f.name for f in out_dir.glob("*.pine")}
+        present = {f.name for f in out_dir.rglob("*.pine")} if out_dir.exists() else set()
         if present and present != set(expected_shas):
             return {}
     if write:
@@ -7424,27 +7443,28 @@ def build_tv_compounding_manifest(
     active_sess = str(doc.get("active_session") or "CLOSED")
     vp = str(doc.get("venue_profile") or resolve_venue_profile(str(doc.get("venue") or "IBKR"))[0])
 
+    canonical_name = CANONICAL_PINE_SCRIPTS[0]
     repo_pine_dir = _resolve_repo_pine_dir()
     shas_map: dict[str, str] = dict(pine_shas or {})
     if not shas_map and repo_pine_dir.is_dir():
         for name in CANONICAL_PINE_SCRIPTS:
-            cand = repo_pine_dir / name
+            cand = _resolve_canonical_pine_source(repo_pine_dir, name)
             if cand.is_file():
                 shas_map[name] = hashlib.sha256(cand.read_bytes()).hexdigest()
 
     if pine_path is not None and pine_path.is_file():
         pine_sha: str | None = hashlib.sha256(pine_path.read_bytes()).hexdigest()
-        shas_map.setdefault("tier0_omni_sota_24x5.pine", pine_sha)
+        shas_map.setdefault(canonical_name, pine_sha)
     else:
-        pine_sha = shas_map.get("tier0_omni_sota_24x5.pine")
-        omni_fallback = (
+        pine_sha = shas_map.get(canonical_name)
+        pure_fallback = (
             _REPO_PINE_OMNI_PATH
             if _REPO_PINE_OMNI_PATH.is_file()
             and _is_native_pine_source_dir(_REPO_PINE_OMNI_PATH.parent)
-            else repo_pine_dir / "tier0_omni_sota_24x5.pine"
+            else _resolve_canonical_pine_source(repo_pine_dir, canonical_name)
         )
-        if pine_sha is None and omni_fallback.is_file():
-            pine_sha = hashlib.sha256(omni_fallback.read_bytes()).hexdigest()
+        if pine_sha is None and pure_fallback.is_file():
+            pine_sha = hashlib.sha256(pure_fallback.read_bytes()).hexdigest()
 
     unusual_n = sum(1 for t in tickets_list if t.get("unusual_volume_buildup") is True)
     darkpool_n = sum(
@@ -9172,9 +9192,9 @@ def refresh_tickets_from_paths(
     compounding = build_tv_compounding_manifest(
         doc,
         pine_path=(
-            out_dir / "tier0_omni_sota_24x5.pine"
-            if (out_dir / "tier0_omni_sota_24x5.pine").is_file()
-            else _resolve_repo_pine_dir() / "tier0_omni_sota_24x5.pine"
+            out_dir / CANONICAL_PINE_SCRIPTS[0]
+            if (out_dir / CANONICAL_PINE_SCRIPTS[0]).is_file()
+            else _resolve_canonical_pine_source(_resolve_repo_pine_dir(), CANONICAL_PINE_SCRIPTS[0])
         ),
         pine_shas=pine_shas,
         staged_manual_count=len(manual_staged),
@@ -9406,14 +9426,17 @@ def build_tv_layout_blueprints(
         "tradingview_layouts": [
             {
                 "layout_id": "LAYOUT_A_OMNI_4PANE_ACTIVE",
-                "name": "Omni 4-Pane Active Trading (RTH / PRE / AH)",
+                "name": "Pure-Upstream 4-Pane Active Trading (RTH / PRE / AH)",
                 "panes": [
                     {
                         "slot": "Top-Left",
                         "symbol": "AMEX:SPY",
                         "timeframe": "5m",
                         "extended_hours": True,
-                        "scripts": ["pine/tier0_market_regime.pine"],
+                        "scripts": [
+                            "STD;Technical%1Ratings",
+                            "STD;VWAP",
+                        ],
                         "mode": "T0_MKT_STATUS",
                         "sync_group": "Independent",
                     },
@@ -9423,10 +9446,13 @@ def build_tv_layout_blueprints(
                         "timeframe": "1m",
                         "extended_hours": True,
                         "scripts": [
-                            "pine/tier0_omni_sota_24x5.pine",
-                            "pine/tier0_darkpool_uv_buildup.pine",
+                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+                            "STD;VWAP",
+                            "Session Volume Profile (SVP right<=20%)",
+                            "STD;Volume (Pane 0 overlay)",
+                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
                         ],
-                        "mode": "AUTO_REGIME_ADAPTIVE",
+                        "mode": "AUTO_BY_LIQUIDITY",
                         "sync_group": "Blue",
                     },
                     {
@@ -9434,8 +9460,12 @@ def build_tv_layout_blueprints(
                         "symbol": primary_sym,
                         "timeframe": "15m",
                         "extended_hours": True,
-                        "scripts": ["pine/tier0_sota_strategy_24x5.pine"],
-                        "mode": "STRATEGY_TESTER_WEBHOOK",
+                        "scripts": [
+                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+                            "STD;VWAP",
+                            "STD;Volume%1Delta",
+                        ],
+                        "mode": "PURE_UPSTREAM_HTF_CONTEXT",
                         "sync_group": "Blue",
                     },
                     {
@@ -9443,7 +9473,10 @@ def build_tv_layout_blueprints(
                         "symbol": "AMEX:SOXS",
                         "timeframe": "1m",
                         "extended_hours": True,
-                        "scripts": ["pine/tier0_omni_sota_24x5.pine"],
+                        "scripts": [
+                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+                            "STD;VWAP",
+                        ],
                         "mode": "CRASH_DEFENSIVE_INVERSE",
                         "sync_group": "Independent",
                     },
@@ -9457,32 +9490,32 @@ def build_tv_layout_blueprints(
                         "slot": "Pane 1",
                         "symbol": "AMEX:SPY",
                         "timeframe": "5m",
-                        "scripts": ["pine/tier0_market_regime.pine"],
+                        "scripts": ["STD;Technical%1Ratings", "STD;VWAP"],
                     },
                     {
                         "slot": "Pane 2",
                         "symbol": "NASDAQ:QQQ",
                         "timeframe": "5m",
-                        "scripts": ["pine/tier0_market_regime.pine"],
+                        "scripts": ["STD;Technical%1Ratings", "STD;VWAP"],
                     },
                     {
                         "slot": "Pane 3",
                         "symbol": "NASDAQ:SOXX",
                         "timeframe": "5m",
-                        "scripts": ["pine/tier0_market_regime.pine"],
+                        "scripts": ["STD;Technical%1Ratings", "STD;VWAP"],
                     },
                     {
                         "slot": "Pane 4",
                         "symbol": "AMEX:SOXS",
                         "timeframe": "1m",
-                        "scripts": ["pine/tier0_omni_sota_24x5.pine"],
+                        "scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
                         "mode": "CRASH_DEFENSIVE_INVERSE",
                     },
                     {
                         "slot": "Pane 5",
                         "symbol": "NASDAQ:SQQQ",
                         "timeframe": "1m",
-                        "scripts": ["pine/tier0_omni_sota_24x5.pine"],
+                        "scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
                         "mode": "CRASH_DEFENSIVE_INVERSE",
                     },
                     {
@@ -9490,8 +9523,9 @@ def build_tv_layout_blueprints(
                         "symbol": primary_sym,
                         "timeframe": "1m",
                         "scripts": [
-                            "pine/tier0_omni_sota_24x5.pine",
-                            "pine/tier0_darkpool_uv_buildup.pine",
+                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+                            "STD;VWAP",
+                            "STD;Volume%1Delta",
                         ],
                         "mode": "PARABOLIC_SHORT_EXHAUSTION",
                     },
@@ -9507,8 +9541,9 @@ def build_tv_layout_blueprints(
                         "timeframe": "1m",
                         "extended_hours": True,
                         "scripts": [
-                            "pine/tier0_omni_sota_24x5.pine",
-                            "pine/tier0_darkpool_uv_buildup.pine",
+                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+                            "STD;VWAP",
+                            "STD;Volume%1Delta",
                         ],
                         "mode": "OVERNIGHT_24X5_IBKR",
                         "order_preset": "OVERNIGHT_STOP_LIMIT_50BP",
@@ -9518,7 +9553,7 @@ def build_tv_layout_blueprints(
                         "symbol": "AMEX:SPY",
                         "timeframe": "5m",
                         "extended_hours": True,
-                        "scripts": ["pine/tier0_market_regime.pine"],
+                        "scripts": ["STD;Technical%1Ratings", "STD;VWAP"],
                         "mode": "T0_MKT_STATUS",
                     },
                 ],
@@ -9759,7 +9794,7 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         )
     )
     c_pass = cloud.get("compiled_pass_count", 0)
-    c_tot = cloud.get("compiled_total_count", 4)
+    c_tot = cloud.get("compiled_total_count", len(CANONICAL_PINE_SCRIPTS))
     c_wl_name = cloud.get("cloud_watchlist_name") or "Tier-0 SOTA 24x5 Movers & Darkpool"
     c_wl_id = cloud.get("cloud_watchlist_id") or "n/a"
     c_wl_cnt = cloud.get("cloud_watchlist_symbol_count", 0)
@@ -9828,10 +9863,12 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         "for asset dependencies.\n\n"
         "## 2. Native TradingView Multi-Pane Layouts (Zero CDP)\n"
         "- **Layout A (Default 4-Pane Active):** Top-Left `AMEX:SPY` `5m` "
-        "(`tier0_market_regime.pine`) · "
-        f"Top-Right `{sym}` `1m` (`tier0_omni_sota_24x5.pine` + Pane 2 "
-        "`tier0_darkpool_uv_buildup.pine`) · "
-        f"Bottom-Left `{sym}` `15m` (`tier0_sota_strategy_24x5.pine`) · "
+        "(`STD;VWAP` + `STD;Volume%1Delta`) · "
+        f"Top-Right `{sym}` `1m` (Institutional 2-Pane: Pane 0 `>=65%` `STD;VWAP`, "
+        "Right `SVP<=20%`, overlay `STD;Volume`, `tier0_pure_upstream_sota_24x5.pine` "
+        "[`i_show_card=false, i_plot_vwap=false`] + Pane 1 sole sub-pane "
+        "`STD;Volume%1Delta`; `Technicals`/`Rel vol` Data Window/Screener only) · "
+        f"Bottom-Left `{sym}` `15m` (`tier0_pure_upstream_sota_24x5.pine` + `STD;VWAP`) · "
         "Bottom-Right `AMEX:SOXS` `1m` (`CRASH_DEFENSIVE_INVERSE`).\n"
         "- **Layout B (6-Pane Crash-Defensive `regime == -1` / `VIX >= 25`):** "
         "`SPY`/`QQQ`/`SOXX` `5m` + `SOXS`/`SQQQ`/ETB Short `1m`.\n"
@@ -9843,7 +9880,7 @@ def render_tv_layout_quickstart_markdown(bp: Mapping[str, Any]) -> str:
         "| Rule-612 SL Cap |\n"
         "|---|---|---|---|---:|---|---|\n"
         f"{preset_rows}\n\n"
-        "## 4. Synced 4-Script Pine v6 Suite (3-Way SHA-256 Parity)\n\n"
+        "## 4. Synced Pure-Upstream Pine v6 Companion (3-Way SHA-256 Parity)\n\n"
         "| Pine v6 Script | SHA-256 | Synced Pack Path |\n"
         "|---|---|---|\n"
         f"{pine_rows or '| — | — | Run `just tv-land` |'}\n\n"
@@ -9976,15 +10013,7 @@ def _build_validated_alert_template(
     return {
         "template_id": template_id,
         "title": title,
-        "pine_script": (
-            "pine/tier0_darkpool_uv_buildup.pine"
-            if script_kind == "indicator" and "DARKPOOL" in template_id
-            else (
-                "pine/tier0_omni_sota_24x5.pine"
-                if script_kind == "indicator"
-                else "pine/tier0_sota_strategy_24x5.pine"
-            )
-        ),
+        "pine_script": "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
         "validated_by_bridge": True,
         "payload": payload,
     }
@@ -10711,87 +10740,45 @@ def build_tv_alert_and_screener_blueprints(
         },
         "pine_screener_plot_flags": [
             {
-                "plot_title": "T0_PINE_SCREENER_FIRST_HINT",
+                "plot_title": "T0_TA14_EARLY_TURN_SIG",
                 "display_mode": "display.data_window",
-                "pine_scripts": [
-                    "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_omni_sota_24x5.pine",
-                ],
-                "condition": "== 1",
-                "signal_meaning": "First-Hint Pre-Parabolic Unusual Volume Ignition",
+                "pine_scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
+                "condition": "!= 0 (+1 early long ignition / -1 early short ignition)",
+                "signal_meaning": "Confirmed-Bar Pure-Upstream Early Ignition Turn Signal",
             },
             {
-                "plot_title": "T0_PINE_SCREENER_DP_ABSORB",
+                "plot_title": "T0_TA14_VOL_DELTA",
                 "display_mode": "display.data_window",
-                "pine_scripts": ["pine/tier0_darkpool_uv_buildup.pine"],
-                "condition": "!= 0 (+1 bull / -1 bear)",
-                "signal_meaning": "Darkpool TRF / Hidden Volume Absorption Block",
+                "pine_scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
+                "condition": "!= 0 (>0 net buy delta / <0 net sell delta)",
+                "signal_meaning": "Official TradingView/ta/14 Intrabar Volume Delta",
             },
             {
-                "plot_title": "T0_PINE_SCREENER_PEAK_REV",
+                "plot_title": "T0_TA14_RVOL_BURST",
                 "display_mode": "display.data_window",
-                "pine_scripts": ["pine/tier0_omni_sota_24x5.pine"],
-                "condition": "!= 0",
-                "signal_meaning": "Parabolic Climax Peak-Hit Reversal Trigger",
+                "pine_scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
+                "condition": ">= 1.5",
+                "signal_meaning": (
+                    "Official TradingView/ta/14 20D Cumulative Relative Volume at Time"
+                ),
             },
             {
-                "plot_title": "T0_PINE_SCREENER_DECISIVE_SCORE",
+                "plot_title": "T0_TA14_VWAP_Z_DIST",
                 "display_mode": "display.data_window",
-                "pine_scripts": [
-                    "pine/tier0_omni_sota_24x5.pine",
-                    "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_market_regime.pine",
-                ],
-                "condition": ">= 70",
-                "signal_meaning": "Causal Multi-Interval Decisive-Moment Quality Score (0..100)",
+                "pine_scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
+                "condition": "|z| <= 2.0 (anti-chase ceiling)",
+                "signal_meaning": (
+                    "Native Session VWAP Standard Deviation Distance (Anti-Chase Gate)"
+                ),
             },
             {
-                "plot_title": "T0_PINE_SCREENER_DECISIVE_SIGNAL",
+                "plot_title": "T0_TA14_TRACK_BADGE",
                 "display_mode": "display.data_window",
-                "pine_scripts": [
-                    "pine/tier0_omni_sota_24x5.pine",
-                    "pine/tier0_darkpool_uv_buildup.pine",
-                    "pine/tier0_market_regime.pine",
-                ],
-                "condition": "!= 0 (+2/-2 mover, +1/-1 reverse, 0 disarmed)",
-                "signal_meaning": "Decisive-Moment Direction Signal (False Alarms Disarmed at 0)",
-            },
-            {
-                "plot_title": "T0_PINE_SCREENER_APPROACHING_REV",
-                "display_mode": "display.data_window",
-                "pine_scripts": [
-                    "pine/tier0_omni_sota_24x5.pine",
-                    "pine/tier0_darkpool_uv_buildup.pine",
-                ],
-                "condition": "!= 0 (+1 bull approaching, -1 bear approaching)",
-                "signal_meaning": "Approaching Decisive Reversal Reconcile Point Early Warning",
-            },
-            {
-                "plot_title": "T0_PINE_SCREENER_RECONCILE_REV",
-                "display_mode": "display.data_window",
-                "pine_scripts": [
-                    "pine/tier0_omni_sota_24x5.pine",
-                    "pine/tier0_darkpool_uv_buildup.pine",
-                ],
-                "condition": "!= 0 (+1 bull reconcile, -1 bear reconcile)",
-                "signal_meaning": "Confirmed Decisive Reversal Reconcile / Auto-Reverse Trigger",
-            },
-            {
-                "plot_title": "T0_PINE_SCREENER_EXTREME_VOL_IGN",
-                "display_mode": "display.data_window",
-                "pine_scripts": [
-                    "pine/tier0_omni_sota_24x5.pine",
-                    "pine/tier0_darkpool_uv_buildup.pine",
-                ],
-                "condition": "== 1",
-                "signal_meaning": "Early-Stage Extreme Volume Breakpoint Ignition",
-            },
-            {
-                "plot_title": "T0_PINE_SCREENER_MEGA_TREND",
-                "display_mode": "display.data_window",
-                "pine_scripts": ["pine/tier0_omni_sota_24x5.pine"],
-                "condition": "!= 0 (+1 5/5 bull mega-trend, -1 5/5 bear mega-trend)",
-                "signal_meaning": "Unanimous 5/5 MTF (1m/5m/15m/1h/1D) Mega-Trend Agreement",
+                "pine_scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
+                "condition": "1 (Track-1 Mid/Large) or 2 (Track-2 Small-Cap Early Extreme)",
+                "signal_meaning": (
+                    "TradingView/RelativeValue/3 Liquidity-Classified Execution Track"
+                ),
             },
         ],
         "tradingview_layouts": list(eff_layout.get("tradingview_layouts") or []),
@@ -10882,7 +10869,7 @@ def build_tv_upstream_sota_convergence_manifest(
     repo_pine_dir = _resolve_repo_pine_dir()
     if repo_pine_dir.is_dir() and _is_native_pine_source_dir(repo_pine_dir):
         for name in CANONICAL_PINE_SCRIPTS:
-            cand = repo_pine_dir / name
+            cand = _resolve_canonical_pine_source(repo_pine_dir, name)
             digest = _read_regular_file_sha256(cand)
             if digest is not None:
                 repo_shas[name] = digest
@@ -11054,8 +11041,10 @@ def build_tv_upstream_sota_convergence_manifest(
             "official_pine_v6_libraries_and_standards": {
                 "pine_version": 6,
                 "official_imports_verified": [
-                    "TradingView/ta/10",
+                    "TradingView/ta/14",
                     "TradingView/TechnicalRating/3",
+                    "TradingView/RelativeValue/3",
+                    "PineCoders/Time/5",
                     "ta.vwap (STD;VWAP)",
                 ],
                 "pinecoders_non_repainting_standards": {
@@ -11615,7 +11604,13 @@ def main() -> None:
         expected = {
             name: hashlib.sha256(
                 subprocess.check_output(  # noqa: S603 - fixed tree and canonical names
-                    [git, "-C", str(source.parent), "show", f"{tree}:pine/{name}"]
+                    [
+                        git,
+                        "-C",
+                        str(source.parent),
+                        "show",
+                        f"{tree}:pine/{CANONICAL_PINE_REL_PATHS[name]}",
+                    ]
                 )
             ).hexdigest()
             for name in CANONICAL_PINE_SCRIPTS

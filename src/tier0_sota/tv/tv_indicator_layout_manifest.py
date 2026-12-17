@@ -5,7 +5,7 @@ Separates **Actual Admitted** TradingView Pine v6 libraries pinned in ``upstream
 (``TradingView/ta/14``, ``TradingView/RelativeValue/3``, ``PineCoders/Time/5``), maps Track 1
 (Technical Sector / Mid-Large) and Track 2 (Small-Cap Early Extreme) layouts strictly to verified
 official ``TradingView/*``, ``PineCoders/*``, and ``STD;*`` built-ins (zero custom indicators),
-and audits ``pine/pure_upstream_v2/tier0_pure_upstream_ta14_early_meta_trend_24x5.pine`` statically.
+and audits ``pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine`` statically.
 
 Immutable safety invariants:
 ``paper_only=True``, ``live_execution_enabled=False``, ``semi_auto_confirmed=False``,
@@ -55,6 +55,18 @@ V2_COMPANION_MAX_LOC: Final[int] = 150
 V2_COMPANION_MAX_PLOT_SLOTS: Final[int] = 16
 TV_HARD_PLOT_SLOT_LIMIT: Final[int] = 64
 TV_HARD_REQUEST_CALL_LIMIT: Final[int] = 40
+
+MIN_PRICE_PANE_HEIGHT_PCT: Final[int] = 65
+MAX_LOWER_SUBPANES: Final[int] = 1
+MAX_SVP_WIDTH_PCT: Final[int] = 20
+MAX_VOLUME_OVERLAY_HEIGHT_PCT: Final[int] = 20
+ALLOWED_LOWER_SUBPANE_STUDIES: Final[frozenset[str]] = frozenset({"STD;Volume%1Delta"})
+FORBIDDEN_EXECUTION_SUBPANE_STUDIES: Final[frozenset[str]] = frozenset(
+    {
+        "STD;Technical%1Ratings",
+        "STD;Relative%1Volume%1at%1Time",
+    }
+)
 
 # Verified official upstream library exports (bit-exact against published Pine v6 source)
 VERIFIED_UPSTREAM_LIBRARY_EXPORTS: Final[dict[str, frozenset[str]]] = {
@@ -181,6 +193,25 @@ _LAGGING_MTF_HARD_GATE_RE: Final[re.Pattern[str]] = re.compile(
 _SCREENER_PLOT_RE: Final[re.Pattern[str]] = re.compile(
     r'plot\([^\n]*title="(T0_TA14_[A-Z0-9_]+)"[^\n]*display=display\.data_window'
 )
+_SHOW_CARD_FALSE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*i_show_card\s*=\s*input\.bool\(\s*false\b",
+    re.MULTILINE,
+)
+_PLOT_VWAP_FALSE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*i_plot_vwap\s*=\s*input\.bool\(\s*false\b",
+    re.MULTILINE,
+)
+_VWAP_GATED_PLOT_RE: Final[re.Pattern[str]] = re.compile(
+    r'^\s*plot\(\s*i_plot_vwap\s*\?\s*vwap_val\s*:\s*na\s*,\s*title="Official Session VWAP"[^\n]*$',
+    re.MULTILINE,
+)
+_PLOTSHAPE_LINE_RE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*plotshape\([^\n]*\)\s*$",
+    re.MULTILINE,
+)
+_CLEAN_DISPLAY_ARG_RE: Final[re.Pattern[str]] = re.compile(
+    r"\bdisplay\s*=\s*display\.(?:pane|data_window|none)\b"
+)
 
 
 class RiskKernelImmutabilityError(RuntimeError):
@@ -189,6 +220,10 @@ class RiskKernelImmutabilityError(RuntimeError):
 
 class UpstreamMapAdmissionError(RuntimeError):
     """Raised fail-closed when ``upstream-map.toml`` cannot be parsed or verified."""
+
+
+class LayoutReadabilityContractError(RuntimeError):
+    """Raised fail-closed when a TradingView layout violates Institutional 2-Pane SOTA rules."""
 
 
 def verify_risk_kernel_sha256() -> str:
@@ -288,12 +323,41 @@ class TvLibraryAdmissionEntry(BaseModel):
     citation_url: str
 
 
-class TvPaneIndicatorSpec(BaseModel):
-    """One verified official indicator or thin companion assigned to a TradingView pane."""
+class InstitutionalReadabilityContract(BaseModel):
+    """Binding Institutional 2-Pane Early-Ignition Chart Readability & Anti-Lagging Contract."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    pane_index: Literal[0, 1, 2, 3]
+    min_price_pane_height_pct: Literal[65] = MIN_PRICE_PANE_HEIGHT_PCT
+    max_lower_subpanes: Literal[1] = MAX_LOWER_SUBPANES
+    allowed_lower_subpane_studies: tuple[str, ...] = ("STD;Volume%1Delta",)
+    forbidden_lower_subpane_studies: tuple[str, ...] = (
+        "STD;Relative%1Volume%1at%1Time",
+        "STD;Technical%1Ratings",
+    )
+    data_window_and_screener_only_studies: tuple[str, ...] = (
+        "STD;Relative%1Volume%1at%1Time",
+        "STD;Technical%1Ratings",
+    )
+    svp_placement: Literal["right"] = "right"
+    svp_max_width_pct: Literal[20] = MAX_SVP_WIDTH_PCT
+    native_volume_pane_0_overlay: Literal[True] = True
+    native_volume_max_height_pct: Literal[20] = MAX_VOLUME_OVERLAY_HEIGHT_PCT
+    companion_show_card_default: Literal[False] = False
+    companion_plot_vwap_default: Literal[False] = False
+    collapse_idle_trading_panel: Literal[True] = True
+    right_sidebar_default: Literal["tier0_sota_rth_movers_live_watchlist"] = (
+        "tier0_sota_rth_movers_live_watchlist"
+    )
+    mandatory_pixel_level_cv_readability_gate: Literal[True] = True
+
+
+class TvPaneIndicatorSpec(BaseModel):
+    """One verified official indicator or thin companion assigned to a 2-pane TradingView chart."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    pane_index: Literal[0, 1]
     pane_name: str
     indicator_id: str
     source_kind: Literal[
@@ -309,7 +373,7 @@ class TvPaneIndicatorSpec(BaseModel):
 
 
 class TrackLayoutBlueprint(BaseModel):
-    """Zero-self-invent 4-pane TradingView layout contract for Track 1 or Track 2."""
+    """Zero-self-invent Institutional 2-Pane TradingView layout contract for Track 1 or Track 2."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -328,6 +392,17 @@ class TrackLayoutBlueprint(BaseModel):
         "ADMITTED_ON_MAIN"
     )
     custom_indicators_count: Literal[0] = 0
+    min_price_pane_height_pct: Literal[65] = MIN_PRICE_PANE_HEIGHT_PCT
+    max_lower_subpanes: Literal[1] = MAX_LOWER_SUBPANES
+    data_window_only_studies: tuple[str, ...] = (
+        "STD;Relative%1Volume%1at%1Time",
+        "STD;Technical%1Ratings",
+    )
+    forbidden_lower_subpane_studies: tuple[str, ...] = (
+        "STD;Relative%1Volume%1at%1Time",
+        "STD;Technical%1Ratings",
+    )
+    workspace_hygiene: dict[str, str]
     panes: tuple[TvPaneIndicatorSpec, ...]
 
 
@@ -370,6 +445,9 @@ class PineCompanionAuditResult(BaseModel):
     has_barstate_isconfirmed: bool
     has_two_index_htf_idiom: bool
     mtf_delays_ignition: bool
+    show_card_default_false: bool
+    plot_vwap_default_false: bool
+    clean_status_line: bool
     has_duplicated_risk_math: bool
     has_hand_rolled_clock: bool
     alertcondition_count: int
@@ -377,12 +455,13 @@ class PineCompanionAuditResult(BaseModel):
 
 
 class TvIndicatorLayoutManifest(BaseModel):
-    """Complete machine-verifiable Wave 38C TradingView indicator & screener manifest."""
+    """Machine-verifiable Institutional 2-Pane TradingView indicator & screener manifest."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     schema_version: Literal["tier0.tv-indicator-layout-manifest.v1"] = SCHEMA_VERSION
     governance: SafetyGovernanceContract
+    readability_contract: InstitutionalReadabilityContract = InstitutionalReadabilityContract()
     actual_admitted_on_main: tuple[TvLibraryAdmissionEntry, ...]
     gated_v2_upgrade_targets: tuple[TvLibraryAdmissionEntry, ...]
     track_layouts: tuple[TrackLayoutBlueprint, ...]
@@ -569,6 +648,21 @@ def audit_pure_upstream_pine_script(
     mtf_delays_ignition = any(
         bool(_LAGGING_MTF_HARD_GATE_RE.search(expr)) for expr in raw_ign_exprs
     )
+    show_card_default_false = bool(_SHOW_CARD_FALSE_RE.search(stripped))
+    vwap_plot_match = _VWAP_GATED_PLOT_RE.search(stripped)
+    plot_vwap_default_false = bool(_PLOT_VWAP_FALSE_RE.search(stripped)) and bool(vwap_plot_match)
+    plotshape_lines = _PLOTSHAPE_LINE_RE.findall(stripped)
+    vwap_line = vwap_plot_match.group(0) if vwap_plot_match else ""
+    clean_status_line = (
+        bool(plotshape_lines)
+        and bool(vwap_line)
+        and all(
+            bool(_CLEAN_DISPLAY_ARG_RE.search(ln))
+            and "display.status_line" not in ln
+            and "display.all" not in ln
+            for ln in (*plotshape_lines, vwap_line)
+        )
+    )
     alert_count = len(re.findall(r"(?m)^\s*alertcondition\s*\(", stripped))
 
     passes = (
@@ -588,6 +682,9 @@ def audit_pure_upstream_pine_script(
         and has_confirmed
         and has_two_idx
         and not mtf_delays_ignition
+        and show_card_default_false
+        and plot_vwap_default_false
+        and clean_status_line
         and not has_risk_dup
         and not has_clock
         and alert_count == 3
@@ -621,6 +718,9 @@ def audit_pure_upstream_pine_script(
         has_barstate_isconfirmed=has_confirmed,
         has_two_index_htf_idiom=has_two_idx,
         mtf_delays_ignition=mtf_delays_ignition,
+        show_card_default_false=show_card_default_false,
+        plot_vwap_default_false=plot_vwap_default_false,
+        clean_status_line=clean_status_line,
         has_duplicated_risk_math=has_risk_dup,
         has_hand_rolled_clock=has_clock,
         alertcondition_count=alert_count,
@@ -713,97 +813,190 @@ def _build_library_registries(
 def _shared_zero_self_invent_panes(
     track_label: str, min_rvol: str, companion_plot_slots: int
 ) -> tuple[TvPaneIndicatorSpec, ...]:
+    """Institutional 2-pane early-ignition layout: Pane 0 >=65% height + Pane 1 Volume Delta."""
     return (
         TvPaneIndicatorSpec(
             pane_index=0,
-            pane_name="Price Canvas",
+            pane_name="Price Canvas (>=65% Height)",
             indicator_id="STD;VWAP",
             source_kind="OFFICIAL_TV_BUILTIN",
             custom_plot_slots=0,
-            parameters={"anchor": "Session", "bands": "+/-1sigma, +/-2sigma"},
-            role="Session VWAP & anti-chase deviation bands",
+            parameters={
+                "anchor": "Session",
+                "bands": "+/-1sigma, +/-2sigma",
+                "single_vwap": "true",
+            },
+            role="Single official Session VWAP & anti-chase deviation bands (zero duplicate VWAP)",
             causal_guarantee="Native bar-causal session VWAP",
         ),
         TvPaneIndicatorSpec(
             pane_index=0,
-            pane_name="Price Canvas",
+            pane_name="Price Canvas (>=65% Height)",
             indicator_id="Session Volume Profile (SVP)",
             source_kind="OFFICIAL_TV_BUILTIN",
             custom_plot_slots=0,
-            parameters={"value_area_pct": "70", "levels": "POC, VAH, VAL"},
-            role="Institutional auction balance & absorption levels",
+            parameters={
+                "placement": "right",
+                "width_pct": "20",
+                "value_area_pct": "70",
+                "levels": "POC, VAH, VAL",
+            },
+            role="Compact right-aligned auction balance framing price without obscuring candles",
             causal_guarantee="Official TradingView built-in profile",
         ),
         TvPaneIndicatorSpec(
             pane_index=0,
-            pane_name="Price Canvas",
-            indicator_id="STD;Supertrend",
+            pane_name="Price Canvas (>=65% Height)",
+            indicator_id="STD;Volume",
             source_kind="OFFICIAL_TV_BUILTIN",
             custom_plot_slots=0,
-            parameters={"factor": "3.0", "atr_length": "10"},
-            role="Visual trend direction (never overrides risk.py Rule-612 stops)",
-            causal_guarantee="Causal ATR trend filter",
+            parameters={"placement": "pane_0_bottom_overlay", "height_pct": "15"},
+            role="Native bottom-overlay per-bar volume bursts directly beneath price candles",
+            causal_guarantee="Native TradingView per-bar volume",
         ),
         TvPaneIndicatorSpec(
             pane_index=0,
-            pane_name="Price Canvas",
+            pane_name="Price Canvas (>=65% Height)",
             indicator_id=V2_COMPANION_REL_PATH,
             source_kind="THIN_PURE_UPSTREAM_COMPANION",
             custom_plot_slots=companion_plot_slots,
-            parameters={"track_mode": track_label, "min_rvol": min_rvol, "htf_tf": "5"},
+            parameters={
+                "track_mode": track_label,
+                "min_rvol": min_rvol,
+                "htf_tf": "5",
+                "i_show_card": "false",
+                "i_plot_vwap": "false",
+            },
             role=(
-                "Thin <150-LOC pure-upstream companion "
-                "(ta/14 + RelativeValue/3 + TechnicalRating/3 + Time/5)"
+                "Thin <150-LOC pure-upstream companion (i_show_card=false, i_plot_vwap=false; "
+                "ta/14 + RelativeValue/3 + TechnicalRating/3 + Time/5 Data Window/Screener feeds)"
             ),
             causal_guarantee="barstate.isconfirmed + two-index lookahead_off HTF + zero varip",
         ),
         TvPaneIndicatorSpec(
             pane_index=1,
-            pane_name="Flow & Participation",
-            indicator_id="STD;Relative%1Volume%1at%1Time",
-            source_kind="OFFICIAL_TV_BUILTIN",
-            custom_plot_slots=0,
-            parameters={"length": "20", "anchor": "1D", "cumulative": "true"},
-            role="Time-of-day cumulative RVOL parity with tvta.relativeVolume(20)",
-            causal_guarantee="Eliminates intraday U-shape volume bias",
-        ),
-        TvPaneIndicatorSpec(
-            pane_index=1,
-            pane_name="Flow & Participation",
+            pane_name="Orderflow Pressure (<=35% Height, Max 1 Lower Sub-Pane)",
             indicator_id="STD;Volume%1Delta",
             source_kind="OFFICIAL_TV_BUILTIN",
             custom_plot_slots=0,
             parameters={"cumulative_period": "1D"},
-            role="Intrabar buying vs selling delta histogram (retires custom CVD proxies)",
-            causal_guarantee="Official TradingView intrabar delta",
-        ),
-        TvPaneIndicatorSpec(
-            pane_index=2,
-            pane_name="Consensus & Macro",
-            indicator_id="STD;Technical%1Ratings",
-            source_kind="OFFICIAL_TV_BUILTIN",
-            custom_plot_slots=0,
-            parameters={"source": "All (14 MAs + Ichimoku + 11 Oscillators)"},
-            role="26-component Buy/Sell consensus parity gauge matching tvtr.calcRatingAll()",
-            causal_guarantee="Official TradingView consensus built-in",
-        ),
-        TvPaneIndicatorSpec(
-            pane_index=3,
-            pane_name="Screener & Native Order Panel",
-            indicator_id="TradingView Native Pine Screener + Paper Order Panel",
-            source_kind="OFFICIAL_TV_BUILTIN",
-            custom_plot_slots=0,
-            parameters={"data_window_exports": "5", "semi_auto_confirmed": "false", "qty": "1"},
-            role="Whole-universe live TV symbol ranking + human-confirmed paper presets",
-            causal_guarantee="Zero 1T requests; display-only with semi_auto_confirmed=false",
+            role="Sole lower sub-pane: crisp intrabar buying vs selling orderflow delta sweeps",
+            causal_guarantee="Official TradingView intrabar delta (zero lagging sub-panes)",
         ),
     )
+
+
+def validate_track_layout_readability(layout: TrackLayoutBlueprint) -> None:
+    """Enforce Institutional 2-Pane Early-Ignition Chart Readability Contract fail-closed."""
+    for spec in layout.panes:
+        if spec.indicator_id in FORBIDDEN_EXECUTION_SUBPANE_STUDIES:
+            raise LayoutReadabilityContractError(
+                f"{layout.track}: forbidden lagging/brick-wall study {spec.indicator_id!r} "
+                f"placed on Pane {spec.pane_index} (Data Window / Screener ONLY)"
+            )
+    lower_specs = [p for p in layout.panes if p.pane_index >= 1]
+    lower_pane_indices = {p.pane_index for p in lower_specs}
+    if len(lower_pane_indices) > MAX_LOWER_SUBPANES or any(
+        idx > MAX_LOWER_SUBPANES for idx in lower_pane_indices
+    ):
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: exceeds max {MAX_LOWER_SUBPANES} lower sub-pane "
+            f"(found indices {sorted(lower_pane_indices)})"
+        )
+    if len(lower_specs) != 1:
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: expected strictly 1 Pane 1 STD;Volume%1Delta study, "
+            f"found {len(lower_specs)} ({[p.indicator_id for p in lower_specs]})"
+        )
+    if lower_specs[0].indicator_id not in ALLOWED_LOWER_SUBPANE_STUDIES:
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: disallowed lower sub-pane study {lower_specs[0].indicator_id!r}; "
+            f"allowed={sorted(ALLOWED_LOWER_SUBPANE_STUDIES)}"
+        )
+    pane0 = [p for p in layout.panes if p.pane_index == 0]
+    allowed_pane0 = {
+        "STD;VWAP",
+        "Session Volume Profile (SVP)",
+        "STD;Volume",
+        V2_COMPANION_REL_PATH,
+    }
+    unexpected_pane0 = [p.indicator_id for p in pane0 if p.indicator_id not in allowed_pane0]
+    if unexpected_pane0:
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: disallowed extra Pane 0 study {unexpected_pane0!r}"
+        )
+    vwap_count = sum(1 for p in pane0 if p.indicator_id == "STD;VWAP")
+    if vwap_count != 1:
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: expected exactly 1 STD;VWAP on Pane 0, found {vwap_count}"
+        )
+    svp_specs = [p for p in pane0 if p.indicator_id == "Session Volume Profile (SVP)"]
+    if len(svp_specs) != 1:
+        raise LayoutReadabilityContractError(f"{layout.track}: missing compact right-aligned SVP")
+    svp = svp_specs[0]
+    if svp.parameters.get("placement") != "right":
+        got_place = svp.parameters.get("placement")
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: SVP placement must be 'right', got {got_place!r}"
+        )
+    try:
+        svp_width = int(svp.parameters.get("width_pct", "999"))
+    except (ValueError, TypeError) as exc:
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: invalid SVP width_pct={svp.parameters.get('width_pct')!r}"
+        ) from exc
+    if svp_width <= 0 or svp_width > MAX_SVP_WIDTH_PCT:
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: SVP width_pct={svp_width} exceeds <= {MAX_SVP_WIDTH_PCT}% cap"
+        )
+    vol_specs = [p for p in pane0 if p.indicator_id == "STD;Volume"]
+    if len(vol_specs) != 1 or vol_specs[0].parameters.get("placement") != "pane_0_bottom_overlay":
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: native STD;Volume must be Pane 0 bottom overlay"
+        )
+    vol = vol_specs[0]
+    try:
+        vol_height = int(vol.parameters.get("height_pct", "999"))
+    except (ValueError, TypeError) as exc:
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: invalid STD;Volume height_pct={vol.parameters.get('height_pct')!r}"
+        ) from exc
+    if vol_height <= 0 or vol_height > MAX_VOLUME_OVERLAY_HEIGHT_PCT:
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: STD;Volume height_pct={vol_height} exceeds "
+            f"<= {MAX_VOLUME_OVERLAY_HEIGHT_PCT}% cap"
+        )
+    comp_specs = [p for p in pane0 if p.indicator_id == V2_COMPANION_REL_PATH]
+    if len(comp_specs) != 1:
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: expected exactly 1 pure-upstream companion on Pane 0"
+        )
+    comp = comp_specs[0]
+    if comp.parameters.get("i_show_card") != "false":
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: companion i_show_card must default to 'false' (zero card clutter)"
+        )
+    if comp.parameters.get("i_plot_vwap") != "false":
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: companion i_plot_vwap must default to 'false' (zero duplicate VWAP)"
+        )
+    if layout.workspace_hygiene.get("trading_panel_default") != "collapsed_idle_paper_only":
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: idle Trading Panel drawer must default to collapsed"
+        )
+    if (
+        layout.workspace_hygiene.get("right_sidebar_default")
+        != "tier0_sota_rth_movers_live_watchlist"
+    ):
+        raise LayoutReadabilityContractError(
+            f"{layout.track}: right sidebar must default to live movers watchlist"
+        )
 
 
 def build_tv_indicator_layout_manifest(
     repo_root: Path | None = None,
 ) -> TvIndicatorLayoutManifest:
-    """Build and verify the complete Wave 38C zero-self-invent TradingView layout manifest."""
+    """Build and verify the Institutional 2-Pane zero-self-invent TradingView layout manifest."""
     risk_sha = verify_risk_kernel_sha256()
     resolved_root = (
         Path(repo_root).resolve() if repo_root is not None else Path(__file__).resolve().parents[3]
@@ -816,6 +1009,11 @@ def build_tv_indicator_layout_manifest(
     companion_gate: Literal["ADMITTED_ON_MAIN", "GATED_PENDING_UPSTREAM_MAP_BUMP"] = (
         "GATED_PENDING_UPSTREAM_MAP_BUMP" if v2_audit.gated_upgrade_imports else "ADMITTED_ON_MAIN"
     )
+    workspace_hygiene = {
+        "trading_panel_default": "collapsed_idle_paper_only",
+        "right_sidebar_default": "tier0_sota_rth_movers_live_watchlist",
+        "native_order_panel": "Paper Trading ($100k, qty=1, semi_auto_confirmed=false)",
+    }
 
     track_layouts = (
         TrackLayoutBlueprint(
@@ -828,6 +1026,7 @@ def build_tv_indicator_layout_manifest(
             ext_stop_collar_bps=35,
             companion_script_path=V2_COMPANION_REL_PATH,
             companion_admission_gate=companion_gate,
+            workspace_hygiene=dict(workspace_hygiene),
             panes=_shared_zero_self_invent_panes(
                 TRACK_1_TECHNICAL_SECTOR_MID_LARGE, "1.5", v2_audit.plot_slots
             ),
@@ -842,14 +1041,18 @@ def build_tv_indicator_layout_manifest(
             ext_stop_collar_bps=50,
             companion_script_path=V2_COMPANION_REL_PATH,
             companion_admission_gate=companion_gate,
+            workspace_hygiene=dict(workspace_hygiene),
             panes=_shared_zero_self_invent_panes(
                 TRACK_2_SMALL_CAP_EARLY_EXTREME, "2.5", v2_audit.plot_slots
             ),
         ),
     )
+    for layout in track_layouts:
+        validate_track_layout_readability(layout)
 
     return TvIndicatorLayoutManifest(
         governance=SafetyGovernanceContract(risk_kernel_sha256=risk_sha),
+        readability_contract=InstitutionalReadabilityContract(),
         actual_admitted_on_main=admitted_entries,
         gated_v2_upgrade_targets=gated_entries,
         track_layouts=track_layouts,

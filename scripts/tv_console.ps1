@@ -220,7 +220,7 @@ function tv-sync-pine {
     param(
         [string]$OutDir = $script:Tier0PackDir
     )
-    $pineDir = Join-Path $script:Tier0RepoRoot 'pine'
+    $pineDir = Join-Path $script:Tier0RepoRoot 'pine\pure_upstream'
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     $files = Get-ChildItem -LiteralPath $pineDir -Filter '*.pine' | Sort-Object Name
     foreach ($f in $files) {
@@ -231,28 +231,10 @@ function tv-sync-pine {
     }
 }
 
-function tv-copy-omni {
-    $path = Join-Path $script:Tier0RepoRoot 'pine\tier0_omni_sota_24x5.pine'
+function tv-copy-pure-upstream {
+    $path = Join-Path $script:Tier0RepoRoot 'pine\pure_upstream\tier0_pure_upstream_sota_24x5.pine'
     Get-Content -Raw -LiteralPath $path -Encoding UTF8 | Set-Clipboard
-    Write-Host "[OK] Copied $path to clipboard -> paste in TradingView Pine Editor." -ForegroundColor Green
-}
-
-function tv-copy-strategy {
-    $path = Join-Path $script:Tier0RepoRoot 'pine\tier0_sota_strategy_24x5.pine'
-    Get-Content -Raw -LiteralPath $path -Encoding UTF8 | Set-Clipboard
-    Write-Host "[OK] Copied $path to clipboard -> paste in TradingView Pine Editor (Strategy Tester)." -ForegroundColor Green
-}
-
-function tv-copy-regime {
-    $path = Join-Path $script:Tier0RepoRoot 'pine\tier0_market_regime.pine'
-    Get-Content -Raw -LiteralPath $path -Encoding UTF8 | Set-Clipboard
-    Write-Host "[OK] Copied $path to clipboard -> paste in TradingView Pane 1." -ForegroundColor Green
-}
-
-function tv-copy-darkpool {
-    $path = Join-Path $script:Tier0RepoRoot 'pine\tier0_darkpool_uv_buildup.pine'
-    Get-Content -Raw -LiteralPath $path -Encoding UTF8 | Set-Clipboard
-    Write-Host "[OK] Copied $path to clipboard -> paste in TradingView Pane 2 (Darkpool/UV Oscillator)." -ForegroundColor Green
+    Write-Host "[OK] Copied $path to clipboard -> paste in TradingView Pine Editor (Pane 0 <150L companion)." -ForegroundColor Green
 }
 
 function tv-copy-watchlist {
@@ -474,15 +456,15 @@ function tv-land {
     )
     tv-tickets -ManifestDir $ManifestDir -OutDir $OutDir -Venue $Venue -VenueProfile $VenueProfile
     tv-sync-pine -OutDir $OutDir
-    tv-copy-omni
+    tv-copy-pure-upstream
     if (Test-Path -LiteralPath $OutDir) {
         Start-Process $OutDir
     }
     Write-Host "[TV-LAND] 3-Click TradingView Landing Checklist (display-only, qty=1, semi_auto_confirmed=false):" -ForegroundColor Cyan
-    Write-Host "  1. Pine Editor Ctrl+V -> Save (tier0_omni_sota_24x5.pine is on your clipboard; NOT the watchlist path)" -ForegroundColor Yellow
-    Write-Host "  2. tv-copy-regime -> Macro pane (paste tier0_market_regime.pine into Pane 1)" -ForegroundColor Yellow
+    Write-Host "  1. Pine Editor Ctrl+V -> Save (pure_upstream\tier0_pure_upstream_sota_24x5.pine is on your clipboard; NOT the watchlist path)" -ForegroundColor Yellow
+    Write-Host "  2. Institutional 2-Pane: Pane 0 (VWAP, Right SVP<=20%, Vol) + Pane 1 (Volume delta ONLY; Technicals/RelVol DataWindow-only)" -ForegroundColor Yellow
     Write-Host "  3. Obtain the private governed display pair and verify both receipts before import." -ForegroundColor Yellow
-    Write-Host "  4. Optional: tv-copy-strategy (Strategy Tester), tv-copy-darkpool (Pane 2 UV/DP), tv-presets (Order Cards), tv-handles (1000/3000rpm), tv-confirm-paper -AlertId <id> -DryRun" -ForegroundColor DarkCyan
+    Write-Host "  4. Optional: tv-copy-pure-upstream, tv-presets (Order Cards), tv-handles (1000/3000rpm), tv-confirm-paper -AlertId <id> -DryRun" -ForegroundColor DarkCyan
 }
 
 function tv-e2e {
@@ -530,4 +512,4 @@ function tv-e2e {
     }
 }
 
-Write-Host "[TV-SOTA] Loaded: tv-land | tv-tickets | tv-presets | tv-preset-setup | tv-prune-stale | tv-audit | tv-layout | tv-watchlist-payload | tv-mcp-status | tv-handles | tv-stage | tv-ingest | tv-confirm-paper | tv-sync-pine | tv-copy-omni | tv-copy-strategy | tv-copy-regime | tv-copy-darkpool | tv-copy-watchlist | tv-portals | tv-e2e" -ForegroundColor Cyan
+Write-Host "[TV-SOTA] Loaded: tv-land | tv-tickets | tv-presets | tv-preset-setup | tv-prune-stale | tv-audit | tv-layout | tv-watchlist-payload | tv-mcp-status | tv-handles | tv-stage | tv-ingest | tv-confirm-paper | tv-sync-pine | tv-copy-pure-upstream | tv-copy-watchlist | tv-portals | tv-e2e" -ForegroundColor Cyan

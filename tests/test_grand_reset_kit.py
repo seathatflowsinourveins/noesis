@@ -4801,7 +4801,9 @@ def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
             {
                 "official_tv_mcp": {"authenticated": True, "status": "OK"},
                 "pine_cloud_validations": {
-                    "pine/tier0_omni_sota_24x5.pine": {"sha256_matches_cloud": True}
+                    "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine": {
+                        "sha256_matches_cloud": True
+                    }
                 },
             }
         ),
@@ -4843,7 +4845,9 @@ def test_login_launch_dry_run_synthetic_manifests(tmp_path: Path) -> None:
             {
                 "official_tv_mcp": {"authenticated": False, "status": "UNAUTHENTICATED"},
                 "pine_cloud_validations": {
-                    "pine/tier0_omni_sota_24x5.pine": {"sha256_matches_cloud": False}
+                    "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine": {
+                        "sha256_matches_cloud": False
+                    }
                 },
             }
         ),

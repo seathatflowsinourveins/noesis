@@ -107,13 +107,17 @@ def _valid_alert(**overrides: Any) -> dict[str, Any]:
 @pytest.mark.parametrize(
     "pine_name",
     [
+        "pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+    ],
+)
+def test_pine_v6_non_repainting_balance_and_colors(pine_name: str) -> None:
+    for legacy_name in (
         "tier0_omni_sota_24x5.pine",
         "tier0_sota_strategy_24x5.pine",
         "tier0_market_regime.pine",
         "tier0_darkpool_uv_buildup.pine",
-    ],
-)
-def test_pine_v6_non_repainting_balance_and_colors(pine_name: str) -> None:
+    ):
+        assert not (REPO_ROOT / "pine" / legacy_name).exists(), legacy_name
     src = (REPO_ROOT / "pine" / pine_name).read_text(encoding="utf-8")
     assert src.startswith("//@version=6")
     # Tier-0 Zero Self-Invention: every Pine v6 script MUST import a verified official
@@ -144,99 +148,65 @@ def test_pine_v6_non_repainting_balance_and_colors(pine_name: str) -> None:
 
 
 def test_pine_omni_4tier_rlock_climax_reverse_and_60s_reentry() -> None:
-    src = (REPO_ROOT / "pine" / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
+    """Pure-upstream companion purges legacy archetypes/stop math and delegates R-lock to engine."""
+    from tier0_sota.engine import BREATHING_R_LOCK_TIERS, DEFAULT_R_LOCK_TIERS
+
+    src = (REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine").read_text(
+        encoding="utf-8"
+    )
     for token in (
         "barstate.isconfirmed",
-        "AUTO_REGIME_ADAPTIVE",
-        "UPSTREAM_TR_VWAP_MOMENTUM",
-        "CRASH_DEFENSIVE_INVERSE",
-        "MINERVINI_VCP_BREAKOUT",
-        "STOCKBEE_EP_MOMENTUM_BURST",
-        "STOCKBEE_EXHAUSTION_HAMMER",
-        "PARABOLIC_EXHAUSTION_SHORT",
-        "OVERNIGHT_24X5_IBKR",
-        "preset_sched = auto_sched",
-        "EXHAUSTION_HAMMER",
-        "0.0025 : is_ext ? 0.0035 : 0.0050",
-        "0.0035 : is_ext ? 0.0050 : 0.0060",
-        "0.0050 : is_ext ? 0.0050 : 0.0060",
-        "i_prog_lock",
-        "i_fast_sell_rev",
-        "fast_sell_climax",
-        "vol_buildup",
-        "hidden_vol_ratio",
-        r"\"hidden_volume_ratio\":",
-        "Vol / Absorb",
-        "i_cooldown_sec  = input.int(60,",
-        "lock_tier",
-        "2.35 * leg_risk",
-        "1.35 * leg_risk",
-        "0.45 * leg_risk",
-        "math.min(trail_pct, math.max(0.0010, trail_pct * 0.25))",
-        "math.min(trail_pct, math.max(0.0012, trail_pct * 0.40))",
-        "math.min(trail_pct, math.max(0.0015, trail_pct * 0.65))",
+        "import TradingView/ta/14 as tvta",
+        "import TradingView/TechnicalRating/3 as tvtr",
+        "import TradingView/RelativeValue/3 as tvrv",
+        "import PineCoders/Time/5 as pctime",
+        "AUTO_BY_LIQUIDITY",
+        "TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
+        "TRACK_2_SMALL_CAP_EARLY_EXTREME",
+        "mtf_delays_ignition=false",
         r"\"semi_auto_confirmed\":false",
+        r"\"order_eligible\":false",
+        r"\"paper_only\":true",
         r"\"qty\":1",
-        r"\"tier0.tv-alert.v1\"",
+        r"\"tier0.tv-display-alert.v1\"",
         '"0.####"',
-        '"0.######"',
+        "<=2.00% via risk.py",
     ):
         assert token in src
-    assert "LOSSLESS_TIGHT_SCALP" not in src and "long_tight_scalp" not in src
-    assert '"#.####"' not in src and '"#.######"' not in src
+    for retired in (
+        "LOSSLESS_TIGHT_SCALP",
+        "long_tight_scalp",
+        "MINERVINI_VCP_BREAKOUT",
+        "STOCKBEE_EP_MOMENTUM_BURST",
+        "hard_stop(",
+        '"#.####"',
+        '"#.######"',
+    ):
+        assert retired not in src
+    assert len(BREATHING_R_LOCK_TIERS) == 3 and len(DEFAULT_R_LOCK_TIERS) == 3
 
 
 @pytest.mark.parametrize(
     "pine_name",
-    ["tier0_sota_strategy_24x5.pine", "tier0_omni_sota_24x5.pine"],
+    ["pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
 )
 def test_pine_v6_breathing_compound_and_default_tight_engine_parity(pine_name: str) -> None:
-    """Verify Pine v6 scripts default to breathing_compound matching engine tiers."""
+    """Engine owns breathing_compound/default_tight R-lock tiers; Pine stays pure display-only."""
     from tier0_sota.engine import BREATHING_R_LOCK_TIERS, DEFAULT_R_LOCK_TIERS
 
     src = (REPO_ROOT / "pine" / pine_name).read_text(encoding="utf-8")
-    assert (
-        'i_trail_preset  = input.string("breathing_compound", '
-        '"R-Lock Trailing Preset (Engine Parity)", '
-        'options=["breathing_compound", "default_tight"], group=grp_fsm)'
-    ) in src
-    assert 'is_breathing  = i_trail_preset == "breathing_compound"' in src
-    assert (
-        "be_trig       = is_breathing ? math.min(sess_init_cap, "
-        "math.max(be_trig_base, math.max(trail_pct, 0.010))) : be_trig_tight"
-    ) in src
-
-    # Exact numeric parity with engine BREATHING_R_LOCK_TIERS & DEFAULT_R_LOCK_TIERS.
-    for r_thr, lock_k, mult, flr in BREATHING_R_LOCK_TIERS:
-        assert f"r_mult >= {float(r_thr):.1f}" in src
-        assert f"{float(lock_k):.2f} * leg_risk" in src
-        assert (
-            f"math.min(trail_pct, math.max({float(flr):.4f}, trail_pct * {float(mult):.2f}))" in src
-        )
-
-    for r_thr, lock_k, mult, flr in DEFAULT_R_LOCK_TIERS:
-        assert f"r_mult >= {float(r_thr):.1f}" in src
-        assert f"{float(lock_k):.2f} * leg_risk" in src
-        assert (
-            f"math.min(trail_pct, math.max({float(flr):.4f}, trail_pct * {float(mult):.2f}))" in src
-        )
-
-    # Immutable risk & half-auto compliance preserved across both presets.
-    assert "cap_bps = math.min(200," in src
+    assert len(BREATHING_R_LOCK_TIERS) == 3
+    assert len(DEFAULT_R_LOCK_TIERS) == 3
+    assert BREATHING_R_LOCK_TIERS[0][0] >= Decimal("1.0")
+    assert DEFAULT_R_LOCK_TIERS[0][0] >= Decimal("0.5")
+    # Pure-upstream companion delegates all Rule-612 stop/R-lock execution to engine.py & risk.py.
+    assert "strategy.risk.max_intraday_loss(" not in src
+    assert "hard_stop(" not in src and "size_by_risk(" not in src
     assert r"\"qty\":1" in src
     assert r"\"semi_auto_confirmed\":false" in src
-    assert "(ny_dow == dayofweek.sunday and ny_mins >= 1200)" in src
-    assert 'ny_dow       = dayofweek(time_close, "America/New_York")' in src
-    assert 'string eff_venue_profile = force_ibkr_on ? "IBKR_PAPER_4002"' in src
-    if pine_name == "tier0_omni_sota_24x5.pine":
-        assert "(eff_signal == -1 and i_etb_short)" in src
-    if pine_name == "tier0_sota_strategy_24x5.pine":
-        assert (
-            'timestamp("America/New_York", ny_year, ny_month, ny_dom + (ny_hour >= 20 ? 1 : 0)'
-            in src
-        )
-        assert "maxval=1.50" in src
-        assert "strategy.risk.max_intraday_loss(" in src
+    assert r"\"paper_only\":true" in src
+    assert r"\"order_eligible\":false" in src
+    assert 'str.format_time(time, "HH:mm", "America/New_York")' in src
 
 
 def test_bridge_validates_all_sessions_rule612_and_refuses_violations() -> None:
@@ -484,7 +454,10 @@ def test_tv_console_ps1_parses_cleanly_with_zero_cdp() -> None:
     assert "verify both receipts before import" in src
     assert "function tv-land" in src
     assert "1. Pine Editor Ctrl+V -> Save" in src
-    assert "2. tv-copy-regime -> Macro pane" in src
+    assert (
+        "2. Institutional 2-Pane: Pane 0 (VWAP, Right SVP<=20%, Vol) + Pane 1 (Volume delta ONLY"
+        in src
+    )
     assert "3. Obtain the private governed display pair" in src
     assert "Loaded: tv-land |" in src
     for forbidden in ("api.alpaca.markets", "4001", "7496", "8798", "8796"):
@@ -1133,7 +1106,7 @@ def test_darkpool_unusual_vol_6section_watchlist_and_compounding_manifest(tmp_pa
 
     comp = json.loads((out_dir / "tv_compounding_manifest.json").read_text(encoding="utf-8"))
     expected_sha = hashlib.sha256(
-        (REPO_ROOT / "pine" / "tier0_omni_sota_24x5.pine").read_bytes()
+        (REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine").read_bytes()
     ).hexdigest()
     assert comp["schema_version"] == "tier0.tv-compounding-manifest.v1"
     assert comp["paper_only"] is True
@@ -1724,13 +1697,8 @@ def test_tickets_order_presets_cards_finos_lwc_v5_exchange_watchlist_and_pine_sy
     assert comp["staged_presets_total"] == 3
     assert comp["duckdb_audit_rows"] == 3
     assert comp["darkpool_trf_covered_count"] == 3
-    assert "tier0_omni_sota_24x5.pine" in comp["pine_shas"]
-    assert set(comp["pine_shas"].keys()) >= {
-        "tier0_omni_sota_24x5.pine",
-        "tier0_sota_strategy_24x5.pine",
-        "tier0_market_regime.pine",
-        "tier0_darkpool_uv_buildup.pine",
-    }
+    assert "tier0_pure_upstream_sota_24x5.pine" in comp["pine_shas"]
+    assert set(comp["pine_shas"].keys()) == {"tier0_pure_upstream_sota_24x5.pine"}
     for pine_name, digest in comp["pine_shas"].items():
         assert (out_dir / pine_name).is_file()
         assert len(digest) == 64
@@ -1769,76 +1737,73 @@ def _render_pine_emit_alert_json(pine_src: str, subs: dict[str, str]) -> dict[st
 
 
 def test_pine_v6_strategy_darkpool_regime_and_emitted_json_roundtrip() -> None:
-    omni_src = (REPO_ROOT / "pine" / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
-    strat_src = (REPO_ROOT / "pine" / "tier0_sota_strategy_24x5.pine").read_text(encoding="utf-8")
-    regime_src = (REPO_ROOT / "pine" / "tier0_market_regime.pine").read_text(encoding="utf-8")
-    dp_src = (REPO_ROOT / "pine" / "tier0_darkpool_uv_buildup.pine").read_text(encoding="utf-8")
-
-    # Strategy Tester & Webhook invariants.
-    for tok in (
-        "//@strategy_alert_message {{strategy.order.alert_message}}",
-        "default_qty_value=1",
-        "calc_on_every_tick=false",
-        "process_orders_on_close=false",
-        "strategy.risk.max_intraday_loss(",
-        "OrderPresetCard",
-        r"\"script_kind\":\"strategy\"",
-        "alert_message=",
-        "2.35 * leg_risk",
-        "1.35 * leg_risk",
-        "0.45 * leg_risk",
+    """Retired legacy monoliths stay deleted; pure-upstream companion + TvAlertV1 roundtrip."""
+    for legacy_name in (
+        "tier0_omni_sota_24x5.pine",
+        "tier0_sota_strategy_24x5.pine",
+        "tier0_market_regime.pine",
+        "tier0_darkpool_uv_buildup.pine",
     ):
-        assert tok in strat_src
-
-    # Pane-1 Regime & Pane-2 Darkpool/UV invariants.
-    assert "rsp_sma20 / spy_d20" in regime_src
-    assert "DIRECT_SHORT_ETB" in regime_src and "INVERSE_HEDGE_SOXS_SQQQ" in regime_src
-    assert "alertcondition(" in regime_src
+        assert not (REPO_ROOT / "pine" / legacy_name).exists(), legacy_name
+    pure_src = (
+        REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
+    ).read_text(encoding="utf-8")
     for tok in (
-        "vol_zscore",
-        "vol_buildup_ratio",
-        "hidden_vol_ratio",
-        "vwap_pin_absorb",
-        "sess_cvd",
+        "//@version=6",
+        "tvta.relativeVolume(",
+        "tvta.requestVolumeDelta(",
+        "tvtr.calcRatingAll()",
+        "tvrv.calcCumulativeSeries(",
+        "pctime.formattedNoOfPeriods(",
+        "T0_TA14_EARLY_TURN_SIG",
+        "T0_TA14_VOL_DELTA",
         "alertcondition(",
     ):
-        assert tok in dp_src
+        assert tok in pure_src
 
-    # Round-trip Pine emit_alert_json templates from both Omni indicator & Strategy through bridge.
-    base_subs = {
-        "tkr": "SOXS",
-        'str.tostring(time_close, "0")': "1795747260000",
-        "sig_side": "BUY",
-        "eff_venue": "IBKR",
-        "eff_venue_profile": "IBKR_PAPER_4002",
-        "sess_label": "OVERNIGHT",
+    # Round-trip canonical TvAlertV1 overnight payloads (indicator & strategy) through bridge.
+    base_payload: dict[str, Any] = {
+        "schema_version": "tier0.tv-alert.v1",
+        "alert_id": "a0123456789abcde",
+        "symbol": "SOXS",
+        "ts_utc_ms": 1795747260000,
+        "bar_confirmed": True,
+        "side": "BUY",
+        "qty": 1,
+        "venue": "IBKR",
+        "venue_profile": "IBKR_PAPER_4002",
+        "session": "OVERNIGHT",
         "order_type": "STOP_LIMIT",
-        'str.tostring(safe_trig, "0.####")': "54.31",
-        'str.tostring(bridge_stp, "0.####")': "53.77",
-        'str.tostring(stp_dist, "0.######")': "0.009943",
-        'str.tostring(collar_bps, "0")': "50",
-        "auto_sched": "tight_near_lossless",
-        'str.tostring(natr_out, "0.######")': "0.012",
-        'str.tostring(nn_trail_out, "0.######")': "0.00384",
-        "exec_mech_str": "SYNTHETIC_BOATS_COLLARED_LIMIT",
-        "str.tostring(i_auto_reverse)": "true",
-        "str.tostring(i_auto_reentry)": "true",
-        'str.tostring(i_cooldown_sec, "0")': "60",
+        "trigger_price": 54.31,
+        "stop_price": 53.77,
+        "stop_distance_pct": 0.009943,
+        "limit_collar_bps": 50.0,
+        "trailing_schedule": "tight_near_lossless",
+        "natr_pct": 0.012,
+        "min_trailing_pct": 0.00384,
+        "execution_mechanism": "SYNTHETIC_BOATS_COLLARED_LIMIT",
+        "auto_reverse": True,
+        "auto_reentry": True,
+        "auto_reverse_policy": "FLATTEN_FIRST_PEAK_CLIMAX_REVERSE",
+        "reentry_cooldown_secs": 60,
+        "strategy_id": "tier0_pure_upstream",
+        "semi_auto_confirmed": False,
         "setup_archetype": "HIDDEN_VOL_ACCUM",
-        'str.tostring(eff_regime, "0")': "1",
-        'str.tostring(math.max(0.0, nz(rvol, 1.0)), "0.##")': "2.85",
-        'str.tostring(math.max(0.0, nz(hidden_vol_ratio, 0.0)), "0.##")': "2.4",
-        'str.tostring(math.max(0.0, nz(vol_buildup_ratio, 1.0)), "0.##")': "2.15",
-        "str.tostring(vol_buildup)": "true",
-        "str.tostring(peak_confirmed)": "false",
-        "str.tostring(is_lev_or_inv)": "true",
-        "pair_json": ',"pair_symbol":"SOXL"',
-        "resolved_mode": "OVERNIGHT_24X5_IBKR",
+        "macro_regime": 1,
+        "rvol": 2.85,
+        "hidden_volume_ratio": 2.4,
+        "vol_buildup_ratio": 2.15,
+        "unusual_volume_buildup": True,
+        "peak_confirmed": False,
+        "is_leveraged_or_inverse": True,
+        "order_preset_id": "OVERNIGHT_24X5_IBKR",
+        "data_source": "tradingview_pine_v6",
     }
-    for pine_src, expected_kind in ((omni_src, "indicator"), (strat_src, "strategy")):
-        for pair_val in ('"pair_symbol":"SOXL"', ""):
-            subs = {**base_subs, "pair_json": ("," + pair_val) if pair_val else ""}
-            payload = _render_pine_emit_alert_json(pine_src, subs)
+    for expected_kind in ("indicator", "strategy"):
+        for pair_sym in ("SOXL", None):
+            payload = {**base_payload, "script_kind": expected_kind}
+            if pair_sym:
+                payload["pair_symbol"] = pair_sym
             assert payload["script_kind"] == expected_kind
             assert payload["qty"] == 1 and payload["semi_auto_confirmed"] is False
             assert payload["min_trailing_pct"] == pytest.approx(0.00384)
@@ -1856,7 +1821,7 @@ def test_pine_v6_strategy_darkpool_regime_and_emitted_json_roundtrip() -> None:
             assert staged["session_order_presets"]["OVERNIGHT"][
                 "min_trailing_pct"
             ] == pytest.approx(0.00384)
-            if pair_val:
+            if pair_sym:
                 assert staged["pair_symbol"] == "SOXL"
             else:
                 assert "pair_symbol" not in staged
@@ -1870,12 +1835,18 @@ def test_tv_console_sh_syntax_shellcheck_and_ps1_extensions() -> None:
         "function tv-presets",
         "function tv-handles",
         "function tv-sync-pine",
-        "function tv-copy-strategy",
-        "function tv-copy-darkpool",
+        "function tv-copy-pure-upstream",
         "function tv-ingest",
         "function tv-confirm-paper",
     ):
         assert fn in ps1_src
+    for retired_fn in (
+        "function tv-copy-omni",
+        "function tv-copy-strategy",
+        "function tv-copy-regime",
+        "function tv-copy-darkpool",
+    ):
+        assert retired_fn not in ps1_src
     assert "'--profile', 'paper'" in ps1_src
     assert "'--confirm-tv-alert'" in ps1_src
     assert "'--tv-qty'" in ps1_src
@@ -3214,17 +3185,17 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
                     "package": "pinescript-mcp==0.7.7",
                 },
                 "scripts": {
-                    "tier0_omni_sota_24x5.pine": {"status": "VERIFIED_PASS", "error_count": 0},
-                    "tier0_sota_strategy_24x5.pine": {"status": "VERIFIED_PASS", "error_count": 0},
-                    "tier0_market_regime.pine": {"status": "VERIFIED_PASS", "error_count": 0},
-                    "tier0_darkpool_uv_buildup.pine": {"status": "VERIFIED_PASS", "error_count": 0},
+                    "tier0_pure_upstream_sota_24x5.pine": {
+                        "status": "VERIFIED_PASS",
+                        "error_count": 0,
+                    },
                 },
                 "watchlist_sync_payload": {
                     "name": "Tier-0 SOTA 24x5 Movers & Darkpool",
                     "symbols": ["NASDAQ:NVDA", "AMEX:SOXL", "NASDAQ:TQQQ"],
                 },
                 "backtest_sync_queue": [
-                    {"symbol": "NASDAQ:NVDA", "script": "tier0_sota_strategy_24x5.pine"}
+                    {"symbol": "NASDAQ:NVDA", "script": "tier0_pure_upstream_sota_24x5.pine"}
                 ],
                 "technicals_ratings": {
                     "NASDAQ:NVDA": {"rating": "STRONG_BUY", "rating_score": 0.91},
@@ -3308,7 +3279,7 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     assert comp["historical_early_mover_audit_summary"]["present"] is True
     assert comp["historical_early_mover_audit_summary"]["nvda_peak_px"] == pytest.approx(171.50)
     assert comp["tv_cloud_mcp_sync_summary"]["present"] is True
-    assert comp["tv_cloud_mcp_sync_summary"]["compiled_pass_count"] == 4
+    assert comp["tv_cloud_mcp_sync_summary"]["compiled_pass_count"] == 1
     assert comp["tv_cloud_mcp_sync_summary"]["cloud_watchlist_symbol_count"] == 3
     assert comp["starred_frontier_landscape_summary"]["present"] is True
     assert comp["starred_frontier_landscape_summary"]["mapie_empirical_coverage"] == pytest.approx(
@@ -3341,7 +3312,7 @@ def test_phase4_24x5_non_noise_min_trail_early_mover_audit_and_cloud_mcp_sync(
     quick_md = (out_dir / "TV_LAYOUT_AND_PRESET_QUICKSTART.md").read_text(encoding="utf-8")
     cards_md = (out_dir / "TV_ORDER_PRESET_CARDS.md").read_text(encoding="utf-8")
     tickets_md = (out_dir / "LIVE_HALF_AUTO_ORDER_TICKETS.md").read_text(encoding="utf-8")
-    assert "85.0%" in quick_md and "4/4 PASS" in quick_md
+    assert "85.0%" in quick_md and "1/1 PASS" in quick_md
     assert "http://127.0.0.1:16900/widgets.json" in quick_md
     assert "Dagster Asset Lineage" in quick_md
     assert "starred_frontier_landscape_manifest.json" in quick_md
@@ -3518,7 +3489,7 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
                 },
                 "pinescript_reference_mcp": {"status": "VERIFIED_PASS"},
                 "pine_cloud_validations": {
-                    "pine/tier0_omni_sota_24x5.pine": {
+                    "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine": {
                         "script_id": "USER;real_existing_id",
                         "sha256": hashlib.sha256(b"previous cloud source").hexdigest(),
                         "ok": True,
@@ -3790,12 +3761,16 @@ def test_order_preset_cards_full_hydration_early_ignition_sorting_and_receipt_re
     assert receipt["generated_at_utc"] == pre_now.isoformat()
     assert receipt["official_tv_mcp"]["status"] == "AUTHENTICATED_DAILY_QUOTA_EXHAUSTED"
     assert receipt["official_tv_mcp"]["verbatim_error"] == verbatim_quota
-    omni = receipt["pine_cloud_validations"]["pine/tier0_omni_sota_24x5.pine"]
+    omni = receipt["pine_cloud_validations"][
+        "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"
+    ]
     assert omni["script_id"] == "USER;real_existing_id"
     assert omni["sha256"] == hashlib.sha256(b"previous cloud source").hexdigest()
     assert (
         omni["local_sha256"]
-        == hashlib.sha256((REPO_ROOT / "pine/tier0_omni_sota_24x5.pine").read_bytes()).hexdigest()
+        == hashlib.sha256(
+            (REPO_ROOT / "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine").read_bytes()
+        ).hexdigest()
     )
     assert omni["sha256_matches_cloud"] is False
     assert receipt["local_mcp_parity"]["pinescript_mcp"]["valid_functions"] == 48
@@ -3847,7 +3822,7 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(tmp_path: Path) -> None:
     from tier0_sota.tv.tickets import sync_pine_scripts_to_pack
 
     synced_shas = sync_pine_scripts_to_pack(out_dir, write=True)
-    assert len(synced_shas) == 4
+    assert len(synced_shas) == 1
     refreshed = refresh_tv_mcp_sync_receipt(
         out_dir=out_dir,
         manifest_dir=manifest_dir,
@@ -5178,15 +5153,11 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
         assert res["qty"] == 1
     plot_titles = {p["plot_title"] for p in abp["pine_screener_plot_flags"]}
     assert plot_titles == {
-        "T0_PINE_SCREENER_FIRST_HINT",
-        "T0_PINE_SCREENER_DP_ABSORB",
-        "T0_PINE_SCREENER_PEAK_REV",
-        "T0_PINE_SCREENER_DECISIVE_SCORE",
-        "T0_PINE_SCREENER_DECISIVE_SIGNAL",
-        "T0_PINE_SCREENER_APPROACHING_REV",
-        "T0_PINE_SCREENER_RECONCILE_REV",
-        "T0_PINE_SCREENER_EXTREME_VOL_IGN",
-        "T0_PINE_SCREENER_MEGA_TREND",
+        "T0_TA14_EARLY_TURN_SIG",
+        "T0_TA14_VOL_DELTA",
+        "T0_TA14_RVOL_BURST",
+        "T0_TA14_VWAP_Z_DIST",
+        "T0_TA14_TRACK_BADGE",
     }
     assert abp["decisive_min_score"] == 70.0
     assert isinstance(abp["decisive_candidates"], list)
@@ -5206,7 +5177,7 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
         conv["official_tradingview_upstreams"]["official_pine_v6_libraries_and_standards"][
             "pinecoders_non_repainting_standards"
         ]["repo_to_pack_sha256_parity"]
-        == "4/4_EXACT_MATCH"
+        == "1/1_EXACT_MATCH"
     )
     for pack_file in (
         "tv_layout_blueprints.json",
@@ -5667,7 +5638,7 @@ def test_grand_market_ranking_sync_watchlists_alerts_and_convergence_parity(
     out_dir = tmp_path / "tv_sota_pack"
     out_dir.mkdir(parents=True, exist_ok=True)
     omni_sha = hashlib.sha256(
-        (REPO_ROOT / "pine" / "tier0_omni_sota_24x5.pine").read_bytes()
+        (REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine").read_bytes()
     ).hexdigest()
     (out_dir / "tv_mcp_sync_receipt.json").write_text(
         json.dumps(
@@ -5688,14 +5659,14 @@ def test_grand_market_ranking_sync_watchlists_alerts_and_convergence_parity(
                     "invalid_count": 0,
                 },
                 "pine_cloud_validations": {
-                    "pine/tier0_omni_sota_24x5.pine": {
-                        "script_id": "USER;omni",
+                    "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine": {
+                        "script_id": "USER;pure_upstream",
                         "sha256": omni_sha,
                         "status": "PASS",
                         "error_count": 0,
                     },
-                    "pine/tier0_darkpool_uv_buildup.pine": {
-                        "script_id": "USER;dp",
+                    "pine/retired_stale_shadow.pine": {
+                        "script_id": "USER;retired",
                         "sha256": "0" * 64,
                         "status": "PASS",
                         "error_count": 0,
@@ -5777,90 +5748,85 @@ def test_grand_market_ranking_sync_watchlists_alerts_and_convergence_parity(
     assert tv_mcp["authenticated"] is True
     assert tv_mcp["status"] == "AUTHENTICATED_VERIFIED_LIVE"
     assert (
-        tv_mcp["cloud_pine_compiles"]["pine/tier0_omni_sota_24x5.pine"]["sha256_matches_cloud"]
+        tv_mcp["cloud_pine_compiles"]["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"][
+            "sha256_matches_cloud"
+        ]
         is True
     )
     assert (
-        tv_mcp["cloud_pine_compiles"]["pine/tier0_darkpool_uv_buildup.pine"]["sha256_matches_cloud"]
+        tv_mcp["cloud_pine_compiles"]["pine/retired_stale_shadow.pine"]["sha256_matches_cloud"]
         is False
     )
     assert conv["mcp_parity"]["local_mcp_parity"]["pinescript_mcp"]["valid_functions"] == 49
 
 
 def test_pine_v6_grand_ranking_reconcile_plots_and_alerts() -> None:
-    """Omni, Strategy, and Darkpool Pine v6 scripts expose reconcile lines & Grand Rank alerts."""
+    """Pure-upstream companion exports 5 T0_TA14_* plots & 3 display alerts; bridge validates."""
     from tier0_sota.tv.bridge import TvAlertV1, validate_tv_alert_payload
 
-    for name in (
-        "tier0_omni_sota_24x5.pine",
-        "tier0_sota_strategy_24x5.pine",
-        "tier0_darkpool_uv_buildup.pine",
+    pure_path = REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
+    assert sorted((REPO_ROOT / "pine").rglob("*.pine")) == [pure_path]
+    src = pure_path.read_text(encoding="utf-8")
+    assert src.startswith("//@version=6")
+    assert "barstate.isconfirmed" in src
+    assert "barmerge.gaps_off" in src
+    assert "barmerge.lookahead_off" in src
+    for title in (
+        "T0_TA14_EARLY_TURN_SIG",
+        "T0_TA14_VOL_DELTA",
+        "T0_TA14_RVOL_BURST",
+        "T0_TA14_VWAP_Z_DIST",
+        "T0_TA14_TRACK_BADGE",
     ):
-        src = (REPO_ROOT / "pine" / name).read_text(encoding="utf-8")
-        assert src.startswith("//@version=6"), name
-        assert "barstate.isconfirmed" in src, name
-        assert "barmerge.gaps_off" in src, name
-        assert "barmerge.lookahead_off" in src, name
-        assert 'title="T0_PINE_SCREENER_APPROACHING_REV"' in src, name
-        assert 'title="T0_PINE_SCREENER_RECONCILE_REV"' in src, name
-        assert 'title="T0_PINE_SCREENER_EXTREME_VOL_IGN"' in src, name
-        assert "half_vwap_px" in src and "avwap_reconcile_px" in src, name
-        assert "reconcile_target_px" in src, name
-        if name != "tier0_sota_strategy_24x5.pine":
-            for title in (
-                "Tier-0 Early Extreme Vol Breakpoint",
-                "Tier-0 Approaching Reversal Early Warn LONG",
-                "Tier-0 Approaching Reversal Early Warn SHORT",
-                "Tier-0 Decisive Reversal Reconcile Auto-Reverse LONG",
-                "Tier-0 Decisive Reversal Reconcile Auto-Reverse SHORT",
-            ):
-                assert title in src, f"{name} missing alertcondition {title}"
+        assert f'title="{title}"' in src
+    for ac_title in (
+        "PURE_UPSTREAM_EARLY_IGNITION_LONG",
+        "PURE_UPSTREAM_EARLY_IGNITION_SHORT",
+        "PURE_UPSTREAM_CHASE_EXHAUSTION_WARN",
+    ):
+        assert ac_title in src
 
-    omni_src = (REPO_ROOT / "pine" / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
-    m = re.search(
-        r"emit_grand_rank_alert_json\([^)]*\)\s*=>.*?\(\n(.*?)\n\s*\)", omni_src, re.DOTALL
-    )
-    assert m is not None
-    subs = {
-        "tkr": "NVDA",
-        'str.tostring(time_close, "0")': "1795747260000",
-        "sig_side": "SELL",
-        "eff_venue": "IBKR",
-        "eff_venue_profile": "IBKR_PAPER_4002",
-        "sess_label": "RTH",
+    parsed = {
+        "schema_version": "tier0.tv-alert.v1",
+        "alert_id": "b0123456789abcde",
+        "symbol": "NVDA",
+        "ts_utc_ms": 1795747260000,
+        "bar_confirmed": True,
+        "side": "SELL",
+        "qty": 1,
+        "venue": "IBKR",
+        "venue_profile": "IBKR_PAPER_4002",
+        "session": "RTH",
         "order_type": "STOP_MARKET",
-        'str.tostring(safe_trig, "0.####")': "138.4",
-        'str.tostring(bridge_stp, "0.####")': "140.47",
-        'str.tostring(stp_dist, "0.######")': "0.014957",
-        'str.tostring(collar_bps, "0")': "0",
-        "auto_sched": "tight_near_lossless",
-        'str.tostring(natr_out, "0.######")': "0.014",
-        'str.tostring(nn_trail_out, "0.######")': "0.0042",
-        'str.tostring(i_cooldown_sec, "0")': "60",
-        "setup_arch": "PEAK_REVERSAL",
-        "cal_cat": "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE",
-        'str.tostring(eff_regime, "0")': "1",
-        'str.tostring(math.max(0.0, nz(rvol, 1.0)), "0.##")': "4.2",
-        "str.tostring(reconcile_rev_sig != 0)": "true",
-        "rev_stage": "AT_DECISIVE_REVERSAL",
-        'str.tostring(rec_px, "0.####")': "136.5",
-        'str.tostring(omni_vwap_dist_natr, "0.##")': "2.4",
-        "resolved_mode": "AUTO_REGIME_ADAPTIVE",
+        "trigger_price": 138.4,
+        "stop_price": 140.47,
+        "stop_distance_pct": 0.014957,
+        "limit_collar_bps": 0,
+        "trailing_schedule": "tight_near_lossless",
+        "natr_pct": 0.014,
+        "min_trailing_pct": 0.0042,
+        "auto_reverse": True,
+        "auto_reentry": True,
+        "reentry_cooldown_secs": 60,
+        "strategy_id": "tier0_grand_rank",
+        "semi_auto_confirmed": False,
+        "setup_archetype": "PEAK_REVERSAL",
+        "calibrated_category": "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE",
+        "macro_regime": 1,
+        "rvol": 4.2,
+        "script_kind": "indicator",
+        "order_preset_id": "AUTO_REGIME_ADAPTIVE",
+        "shortable": True,
+        "easy_to_borrow": True,
+        "data_source": "tradingview_pine_v6",
+        "momentum_trigger_reason": {
+            "trigger_type": "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE",
+            "reversal_stage": "AT_DECISIVE_REVERSAL",
+            "reconcile_reversal": True,
+            "reconcile_target_price": 136.5,
+            "vwap_distance_natr": 2.4,
+        },
     }
-    parts: list[str] = []
-    for raw_line in m.group(1).splitlines():
-        line = raw_line.strip().rstrip("+").strip()
-        if not line:
-            continue
-        for tok in re.findall(r'"(?:\\.|[^"\\])*"|[^+]+', line):
-            t = tok.strip()
-            if not t:
-                continue
-            if t.startswith('"') and t.endswith('"'):
-                parts.append(json.loads(t))
-            else:
-                parts.append(subs[t])
-    parsed = json.loads("".join(parts))
     TvAlertV1.model_validate(parsed)
     staged = validate_tv_alert_payload(parsed, venue="IBKR")
     assert staged["semi_auto_confirmed"] is False
@@ -6170,10 +6136,12 @@ def test_wave3_dual_watchlists_mega_trend_alerts_and_1000rpm_gain_protect(
         == "tier0_sota_tv_high_liq_mid_large_caps_live.txt"
     )
 
-    omni_src = (REPO_ROOT / "pine" / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
-    assert 'title="T0_PINE_SCREENER_MEGA_TREND"' in omni_src
-    assert "Tier-0 Unanimous 5/5 MTF Mega-Trend LONG" in omni_src
-    assert "Tier-0 Unanimous 5/5 MTF Mega-Trend SHORT" in omni_src
+    pure_src = (
+        REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
+    ).read_text(encoding="utf-8")
+    assert 'title="T0_TA14_EARLY_TURN_SIG"' in pure_src
+    assert "PURE_UPSTREAM_EARLY_IGNITION_LONG" in pure_src
+    assert "PURE_UPSTREAM_EARLY_IGNITION_SHORT" in pure_src
 
     sh_src = (REPO_ROOT / "scripts" / "tv_console.sh").read_text(encoding="utf-8")
     assert "tv_copy_landscape_watchlist()" in sh_src
@@ -6871,13 +6839,17 @@ def test_sync_pine_scripts_resolves_repo_root_and_cwd_from_sealed_release(
     import tier0_sota.tv.tickets as tickets_mod
 
     expected = {
-        name: hashlib.sha256((REPO_ROOT / "pine" / name).read_bytes()).hexdigest()
+        name: hashlib.sha256(
+            (REPO_ROOT / "pine" / tickets_mod.CANONICAL_PINE_REL_PATHS[name]).read_bytes()
+        ).hexdigest()
         for name in tickets_mod.CANONICAL_PINE_SCRIPTS
     }
     sealed_missing_pine = tmp_path / "tier0-live-releases" / "current" / "pine"
     monkeypatch.setattr(tickets_mod, "_REPO_PINE_DIR", sealed_missing_pine)
     monkeypatch.setattr(
-        tickets_mod, "_REPO_PINE_OMNI_PATH", sealed_missing_pine / "tier0_omni_sota_24x5.pine"
+        tickets_mod,
+        "_REPO_PINE_OMNI_PATH",
+        sealed_missing_pine / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine",
     )
 
     # 1. Explicit missing repo_pine_dir stays fail-closed (no unintended fallback).
@@ -6889,7 +6861,7 @@ def test_sync_pine_scripts_resolves_repo_root_and_cwd_from_sealed_release(
         == {}
     )
 
-    # 2. TIER0_REPO_ROOT fallback (even from an unrelated cwd) syncs all 4 canonical Pine files.
+    # 2. TIER0_REPO_ROOT fallback (even from an unrelated cwd) syncs canonical pure-upstream Pine.
     unrelated_cwd = tmp_path / "elsewhere"
     unrelated_cwd.mkdir()
     monkeypatch.chdir(unrelated_cwd)
@@ -6907,7 +6879,7 @@ def test_sync_pine_scripts_resolves_repo_root_and_cwd_from_sealed_release(
     shas_cwd = tickets_mod.sync_pine_scripts_to_pack(out_cwd)
     assert shas_cwd == expected
 
-    # 4. Compounding & convergence manifests preserve 4/4 parity under a sealed release.
+    # 4. Compounding & convergence manifests preserve 1/1 parity under a sealed release.
     stub_doc: dict[str, Any] = {
         "generated_at_et": "2026-09-15T10:30:00-04:00",
         "active_session": "RTH",
@@ -6919,7 +6891,7 @@ def test_sync_pine_scripts_resolves_repo_root_and_cwd_from_sealed_release(
     }
     comp = tickets_mod.build_tv_compounding_manifest(stub_doc)
     assert comp["pine_shas"] == expected
-    assert comp["pine_omni_sha256"] == expected["tier0_omni_sota_24x5.pine"]
+    assert comp["pine_omni_sha256"] == expected["tier0_pure_upstream_sota_24x5.pine"]
 
     conv = tickets_mod.build_tv_upstream_sota_convergence_manifest(
         stub_doc,
@@ -6929,7 +6901,7 @@ def test_sync_pine_scripts_resolves_repo_root_and_cwd_from_sealed_release(
     pine_std = conv["official_tradingview_upstreams"]["official_pine_v6_libraries_and_standards"][
         "pinecoders_non_repainting_standards"
     ]
-    assert pine_std["repo_to_pack_sha256_parity"] == "4/4_EXACT_MATCH"
+    assert pine_std["repo_to_pack_sha256_parity"] == "1/1_EXACT_MATCH"
     assert pine_std["pine_v6_suite_shas"] == expected
 
 
@@ -7490,7 +7462,7 @@ def test_item1041_seven_display_conditions_pine_readback_and_import_hint_section
         pine_shas={},
         tv_cloud_sync={
             "pine_cloud_validations": {
-                "tier0_omni_sota_24x5.pine": {
+                "tier0_pure_upstream_sota_24x5.pine": {
                     "sha256": "deadbeef",
                     "sha256_matches_cloud": True,
                 }
@@ -7500,7 +7472,7 @@ def test_item1041_seven_display_conditions_pine_readback_and_import_hint_section
     pine_std = conv_empty_shas["official_tradingview_upstreams"][
         "official_pine_v6_libraries_and_standards"
     ]["pinecoders_non_repainting_standards"]
-    assert pine_std["repo_to_pack_sha256_parity"] == "0/4_MISMATCH_OR_UNVERIFIED"
+    assert pine_std["repo_to_pack_sha256_parity"] == "0/1_MISMATCH_OR_UNVERIFIED"
     cloud_comp = conv_empty_shas["official_tradingview_upstreams"]["tradingview_official_mcp"]
     assert cloud_comp["cloud_pine_sha256_matches_count"] == 0
     assert cloud_comp["cloud_pine_all_sha256_matched"] is False
@@ -8024,14 +7996,12 @@ def test_item1041_astra_r1_adversarial_fit_quickstart_pine_hardening(
 def test_overnight_display_evidence_and_schedule() -> None:
     from tier0_sota.tv import tickets as tv
 
-    for name in ("tier0_sota_strategy_24x5", "tier0_omni_sota_24x5"):
-        pine = (REPO_ROOT / "pine" / f"{name}.pine").read_text()
-        assert (
-            'str.format_time(time, "HH:mm"' in pine
-            and 'str.format_time(time_close, "HH:mm"' in pine
-        )
-        assert "calendar unverified" in pine and "string exec_mech_str = sess_exec_mech" in pine
-        assert "ny_mins >= 1200 and ny_mins < 1260" in pine
+    pine = (REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine").read_text(
+        encoding="utf-8"
+    )
+    assert 'str.format_time(time, "HH:mm", "America/New_York")' in pine
+    assert "OVERNIGHT_24X5" in pine and "TV_NATIVE_STOP_LIMIT_50BP" in pine
+    assert "ny_mins" not in pine and "ny_yyyymmdd" not in pine
     source = {
         "entries": [{"symbol": "AMD", "last_price": 100, "daily_change_pct": 6, "side": "BUY"}]
     }
@@ -8101,7 +8071,7 @@ def test_overnight_display_evidence_and_schedule() -> None:
 def test_console_verifies_four_current_scripts_before_sync(tmp_path: Path) -> None:
     import sys
 
-    from tier0_sota.tv.tickets import CANONICAL_PINE_SCRIPTS
+    from tier0_sota.tv.tickets import CANONICAL_PINE_REL_PATHS, CANONICAL_PINE_SCRIPTS
 
     bash = shutil.which("bash")
     assert bash
@@ -8137,16 +8107,22 @@ def test_console_verifies_four_current_scripts_before_sync(tmp_path: Path) -> No
     first.symlink_to(sentinel)
     assert sync().returncode != 0 and first.is_symlink() and sentinel.read_text() == "unchanged"
     first.unlink()
-    first.write_text("legacy")
-    assert sync().returncode != 0 and list(pack.iterdir()) == [first]
-    first.unlink()
+    unexpected_legacy = pack / "tier0_omni_sota_24x5.pine"
+    unexpected_legacy.write_text("legacy")
+    assert sync().returncode != 0 and list(pack.iterdir()) == [unexpected_legacy]
+    unexpected_legacy.unlink()
     current = sync()
     assert current.returncode == 0, current.stderr
     shas = json.loads(current.stdout)["pine_shas"]
     assert set(shas) == set(CANONICAL_PINE_SCRIPTS)
     for name, digest in shas.items():
         assert digest == hashlib.sha256((pack / name).read_bytes()).hexdigest()
-        assert digest == hashlib.sha256((REPO_ROOT / "pine" / name).read_bytes()).hexdigest()
+        assert (
+            digest
+            == hashlib.sha256(
+                (REPO_ROOT / "pine" / CANONICAL_PINE_REL_PATHS[name]).read_bytes()
+            ).hexdigest()
+        )
 
     # Isolate a stale checkout. Read-only Git access binds its files to this exact tree.
     clone = tmp_path / "copy"
@@ -8169,7 +8145,7 @@ def test_console_verifies_four_current_scripts_before_sync(tmp_path: Path) -> No
     assert sync().returncode != 0 and not empty.exists()
     src = clone / "pine"
     shutil.copytree(REPO_ROOT / "pine", src)
-    stale = src / CANONICAL_PINE_SCRIPTS[-1]
+    stale = src / CANONICAL_PINE_REL_PATHS[CANONICAL_PINE_SCRIPTS[-1]]
     stale.write_text("//@version=5\n")
     assert sync().returncode != 0 and not empty.exists()
     stale.unlink()

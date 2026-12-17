@@ -45,7 +45,7 @@
 
 - `ALPACA_PA1` (`L1_ORB_BURST`), `ALPACA_PA2` (`L2_STRUCTURAL_TREND`), `ALPACA_PA3` (`L3_AVWAP_TIGHT_LOCK`): Clean lane statuses (`paper_only = true`, `live_execution_enabled = false`, `https://paper-api.alpaca.markets`, `COLLARED_STOP_LIMIT_SUPERVISED` outside RTH, submit-vs-fill separation) and isolated DuckDB ledgers `paper_lane_pa{1,2,3}.duckdb` with `paper_tca_fills` ([ADR-0019](adr/ADR-0019.md)).
 - `IBKR_DU_4002` (Paper Gateway `:4002`, `3,000 rpm` rate budget): Adapter status (`paper_only = true`, `live_execution_enabled = false`), combined performance & TCA export in `paper_farm_live_performance_manifest.json` and `finos_paper_farm_performance.json`.
-- **Whole-Market Scanner & TV Half-Auto Pack (`tv_sota_pack\`):** `live_whole_market_movers_manifest.json`, `live_half_auto_tickets.json` (Pydantic v2 `TvAlertV1` validated, `qty = 1`, `semi_auto_confirmed = false`), `LIVE_HALF_AUTO_ORDER_TICKETS.md`, `tier0_sota_tv_watchlists_live.txt`, `tier0_market_regime.pine`, and `tier0_omni_sota_24x5.pine`.
+- **Whole-Market Scanner & TV Half-Auto Pack (`tv_sota_pack\`):** `live_whole_market_movers_manifest.json`, `live_half_auto_tickets.json` (Pydantic v2 `TvAlertV1` validated, `qty = 1`, `semi_auto_confirmed = false`), `LIVE_HALF_AUTO_ORDER_TICKETS.md`, `tier0_sota_tv_watchlists_live.txt`, and `tier0_pure_upstream_sota_24x5.pine`.
 
 ---
 

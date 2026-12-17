@@ -70,7 +70,7 @@ Verify supported versions before adoption or upgrade and record whether each cap
 | Data | DuckDB / Polars | `duckdb 2.0.1` (`mise 2.0`), `polars 2.2.0` | `exercised` | `uv.lock`, `mise.toml` |
 | Data | Dagster | `dagster 1.13.31` (`:3000`) | `exercised` | `pyproject.toml`, `src/tier0_sota/definitions.py` |
 | Research & Display | OpenBB | V5+ backend `:6900`, `openbb-mcp-server 2.0.1`, FINOS `:1420` | `exercised` | `.agents/mcp_config.json`, `SOTA_STARRED_AND_BEYOND_MANIFEST.json` |
-| Research & Display | TradingView | Pine v6 + `TvAlertV1` bridge (zero CDP `:9223`) | `exercised` | `pine/*.pine`, `src/tier0_sota/tv/bridge.py` |
+| Research & Display | TradingView | Pine v6 + `TvAlertV1` bridge (zero CDP `:9223`) | `exercised` | `pine/pure_upstream/*.pine`, `src/tier0_sota/tv/bridge.py` |
 | Analysis | DoubleML | `doubleml 0.11.4` | `exercised` | `uv.lock`, `src/tier0_sota/research.py` |
 | Analysis | MAPIE | `mapie 1.6.0` | `exercised` | `uv.lock`, `src/tier0_sota/research.py` |
 | Analysis | skfolio | `skfolio 1.15.6` | `exercised` | `uv.lock`, `src/tier0_sota/research.py` |
@@ -84,3 +84,8 @@ Verify supported versions before adoption or upgrade and record whether each cap
 | Interactive | Mosaic | `uwdata/mosaic` (requires measured gap) | `staged` | `upstream-map.toml`, `SOTA_STARRED_AND_BEYOND_MANIFEST.json` |
 | Interactive | Perspective | `finos/perspective` (requires measured gap) | `staged` | `upstream-map.toml`, `SOTA_STARRED_AND_BEYOND_MANIFEST.json` |
 | Optional Gateway | Bifrost | optional loopback `:20129` (requires measured gap; no new server) | `staged` | `scripts/orca_account_failover.py`, `docs/AGENT_HARNESS_RUNBOOK.md` |
+
+## 5. Real SOTA Substance Over Name-Only Compliance
+
+- Naming an upstream library or compiling `0` errors is never sufficient proof of SOTA convergence (`REVIEW.md` §8, `src/tier0_sota/tv/REVIEW.md` §8).
+- Enforce genuine clean-upstream substance: zero bespoke shims when a verified OSI/official upstream exists, leading early signals without lagging sub-pane clutter (`Pane 0 >= 65%` candles, `i_show_card=false`, `i_plot_vwap=false`, clean status line, `SVP <= 20%`, native `Volume <= 20%`, strictly `1` leading `STD;Volume%1Delta` lower sub-pane; `Technicals`/`RelVol` Data Window & Screener ONLY), honest reporting of live data/sample gaps, and direct full-window `read_file` pixel inspection by an independent verifier.

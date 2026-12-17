@@ -926,8 +926,8 @@ def _collect_tv_compounding_summary(
         else (dict(perf_tv["pine_shas"]) if isinstance(perf_tv.get("pine_shas"), dict) else {})
     )
     pine_omni_sha = comp_doc.get("pine_omni_sha256") or perf_tv.get("pine_omni_sha256")
-    if pine_omni_sha and "tier0_omni_sota_24x5.pine" not in pine_shas:
-        pine_shas["tier0_omni_sota_24x5.pine"] = str(pine_omni_sha)
+    if pine_omni_sha and "tier0_pure_upstream_sota_24x5.pine" not in pine_shas:
+        pine_shas["tier0_pure_upstream_sota_24x5.pine"] = str(pine_omni_sha)
     macro = (
         movers_doc.get("macro_regime")
         or comp_doc.get("macro_regime")

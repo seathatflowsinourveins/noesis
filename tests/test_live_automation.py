@@ -3390,7 +3390,7 @@ def test_performance_grafana_breaker_and_tv_darkpool_prometheus_otel(
                 "darkpool_hits_count": 2,
                 "darkpool_trf_covered_count": 2,
                 "pine_omni_sha256": "a" * 64,
-                "pine_shas": {"tier0_omni_sota_24x5.pine": "a" * 64},
+                "pine_shas": {"tier0_pure_upstream_sota_24x5.pine": "a" * 64},
                 "top_symbols": [{"symbol": "SOXS", "side": "BUY", "score": 52.0}],
             }
         ),
@@ -3557,7 +3557,7 @@ def test_dagster_reflection_and_mcp_tv_compounding_sync(
                 "darkpool_hits_count": 2,
                 "darkpool_trf_covered_count": 5,
                 "pine_omni_sha256": "b" * 64,
-                "pine_shas": {"tier0_omni_sota_24x5.pine": "b" * 64},
+                "pine_shas": {"tier0_pure_upstream_sota_24x5.pine": "b" * 64},
             }
         ),
         encoding="utf-8",

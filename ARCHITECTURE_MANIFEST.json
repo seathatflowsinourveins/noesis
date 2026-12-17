@@ -490,7 +490,7 @@
     },
     "fitness_bound_accepted_ratio": "48/48",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "4b303d92509e609319695de6ed6a9b8fda0845b3c4c823d02c685f1bbe7d26e2"
+    "corpus_sha256": "269c69e7d37ff345bcacd96e878bed6008851b4e0ecd92603b7eebcbc2a9ea44"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -633,10 +633,7 @@
       "repo_artifacts": [
         "src/tier0_sota/engine.py",
         "src/tier0_sota/risk.py",
-        "pine/tier0_omni_sota_24x5.pine",
-        "pine/tier0_sota_strategy_24x5.pine",
-        "pine/tier0_market_regime.pine",
-        "pine/tier0_darkpool_uv_buildup.pine"
+        "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"
       ]
     },
     "L4": {
@@ -1366,10 +1363,6 @@
     "ops/systemd/tier0-wsl-24x5-daemon.timer",
     "orca.yaml",
     "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
-    "pine/tier0_darkpool_uv_buildup.pine",
-    "pine/tier0_market_regime.pine",
-    "pine/tier0_omni_sota_24x5.pine",
-    "pine/tier0_sota_strategy_24x5.pine",
     "policy/input.jq",
     "policy/live_surface.rego",
     "policy/live_surface_test.rego",

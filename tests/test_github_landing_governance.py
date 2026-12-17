@@ -4901,11 +4901,19 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T09:00:22Z",
+        "measured_at": "2026-12-17T09:19:32Z",
         "base_pair_count": 10635,
         "base_pairs_sha256": "66ae0c6e21edb142e9b6a3d017f49deff1823bc0d170ab1469ec91630a80062d",
-        "unchanged_pair_count": 10635,
+        "unchanged_pair_count": 10629,
         "added_node_ids": [
+            (
+                "tests/test_tv_automation.py::test_pine_v6_breathing_compound_and_default_tight"
+                "_engine_parity[pure_upstream/tier0_pure_upstream_sota_24x5.pine]"
+            ),
+            (
+                "tests/test_tv_automation.py::test_pine_v6_non_repainting_balance_and_colors[pu"
+                "re_upstream/tier0_pure_upstream_sota_24x5.pine]"
+            ),
             (
                 "tests/test_wave43_banked_api_failover.py::test_3tier_429_529_402_failover_rele"
                 "ases_reservations_with_zero_overshoot"
@@ -5059,20 +5067,45 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "mniroute_20128_api_health"
             ),
         ],
-        "removed_node_ids": [],
+        "removed_node_ids": [
+            (
+                "tests/test_tv_automation.py::test_pine_v6_breathing_compound_and_default_tight"
+                "_engine_parity[tier0_omni_sota_24x5.pine]"
+            ),
+            (
+                "tests/test_tv_automation.py::test_pine_v6_breathing_compound_and_default_tight"
+                "_engine_parity[tier0_sota_strategy_24x5.pine]"
+            ),
+            (
+                "tests/test_tv_automation.py::test_pine_v6_non_repainting_balance_and_colors[ti"
+                "er0_darkpool_uv_buildup.pine]"
+            ),
+            (
+                "tests/test_tv_automation.py::test_pine_v6_non_repainting_balance_and_colors[ti"
+                "er0_market_regime.pine]"
+            ),
+            (
+                "tests/test_tv_automation.py::test_pine_v6_non_repainting_balance_and_colors[ti"
+                "er0_omni_sota_24x5.pine]"
+            ),
+            (
+                "tests/test_tv_automation.py::test_pine_v6_non_repainting_balance_and_colors[ti"
+                "er0_sota_strategy_24x5.pine]"
+            ),
+        ],
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
-            "--junitxml=.github/test-durations-delta.xml "
+            "--junitxml=.github/test-durations-delta.xml tests/test_tv_automation.py "
             "tests/test_wave43_banked_api_failover.py tests/test_wave44_orca_account_failover.p"
             "y"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "1833ff85284d7ae011c9fc9de0a096129ab3867d7fddf91f86c45d253cec7bc6",
-        "delta_pairs_sha256": "ab27d721682c1b01ed944fa637eb98256c71d73575bd79600d6d4541793bd72a",
+        "junit_xml_sha256": "a3ffd0c94e0150e640cf8f95e3278b720c91db786e2328bb6702eacd3ae2d2a9",
+        "delta_pairs_sha256": "b97cde29d2c354a09c45736c12371a51c46f6d2791e833e83c37e409691de5ab",
     },
-    "pair_count": 10673,
-    "pairs_sha256": "6fe14b2c73d7b76f33e3803b749e2adf7d5a88f701f76b7c1e7ce21372bef551",
-    "provenance_sha256": "922ac7842d4cac18acbd7128d6c86d265d9de81d8ffc2a5069972d6c344f60b4",
+    "pair_count": 10669,
+    "pairs_sha256": "39e4419f722e8ae1ab75e857d9b63967aa7eb674399fd7ff95786df6546ab84f",
+    "provenance_sha256": "2e500a663cacc8a615c6f953f844dd496cae2478b949069587c0c617f8407c3d",
 }
 
 
