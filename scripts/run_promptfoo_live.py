@@ -36,7 +36,7 @@ import tempfile
 import time
 import urllib.parse
 import uuid
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -68,8 +68,10 @@ from evals.banked_api_pool_ledger import (  # noqa: E402
     resolve_pool_monthly_cap_usd,
 )
 from evals.decimal_meter import (  # noqa: E402
+    GEMINI_4_CACHE_WRITE_EFFECTIVE_AT_UTC,
     GOOGLE_API_KEY_ENV,
     GOOGLE_IMPLICIT_CACHE,
+    OPENAI_ASTRA_MODEL,
     TELEMETRY_FAILED_STATUS,
     BankedPoolBalance,
     DailyBudgetExceededError,
@@ -84,6 +86,8 @@ from evals.decimal_meter import (  # noqa: E402
     compute_prefix_digest_sha256,
     compute_prompt_cache_telemetry,
     flush_mlflow_trace_logging,
+    google_cache_write_multiplier,
+    google_reservation_pricing_as_of,
     is_single_shot_cache_exempt,
     project_google_worst_case_usd,
     resolve_banked_api_pool_balance,
@@ -92,25 +96,22 @@ from evals.decimal_meter import (  # noqa: E402
     resolve_google_lowest_thinking_level,
     resolve_google_output_bound_tokens,
     resolve_model_pricing,
-    resolve_otel_genai_provider_name,
 )
 from evals.genai_meter_receipt import (  # noqa: E402
+    GOOGLE_METER_RECEIPT_SKIPPED_REASON,
+    genai_otel_attributes,
     publish_genai_meter_observations,
     resolve_genai_meter_receipt_dir,
 )
 
-# The funded suites on Google's Gemini Developer API (legacy default + quality-first frontier).
+# Funded suites on Google's Gemini Developer API (frontier hydrogen default + neon quality-first).
 DEFAULT_LIVE_CONFIG: Path = REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.yaml"
 FRONTIER_NEON_LIVE_CONFIG: Path = (
     REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.neon.yaml"
 )
-FRONTIER_FLASH38_LIVE_CONFIG: Path = (
-    REPO_ROOT / "evals" / "promptfoo_live" / "promptfooconfig.live.flash38.yaml"
-)
 DEFAULT_GOOGLE_LIVE_CONFIGS_BY_MODEL: Mapping[str, Path] = {
-    "gemini-3.5-flash-lite": DEFAULT_LIVE_CONFIG,
+    "gemini-4-hydrogen": DEFAULT_LIVE_CONFIG,
     "gemini-4-neon": FRONTIER_NEON_LIVE_CONFIG,
-    "gemini-3.8-flash": FRONTIER_FLASH38_LIVE_CONFIG,
 }
 # The same suite for Anthropic, used when the provider is anthropic and no config is named.
 DEFAULT_ANTHROPIC_LIVE_CONFIG: Path = (
@@ -126,7 +127,7 @@ DEFAULT_EXPERIMENT_NAME: str = "noesis-promptfoo-live-regression"
 FRAMEWORK_LABEL: str = "promptfoo"
 DEFAULT_MODEL_ID: str = "claude-opus-5-5"
 ANTHROPIC_CACHE_TTL: Literal["5m"] = "5m"
-DEFAULT_GOOGLE_MODEL_ID: str = "gemini-3.5-flash-lite"
+DEFAULT_GOOGLE_MODEL_ID: str = "gemini-4-hydrogen"
 FRONTIER_GOOGLE_MODEL_ID: str = "gemini-4-neon"
 PROMPTFOO_MODEL_ENV: str = "TIER0_PROMPTFOO_MODEL"
 # The installed version whose bundle was read for this runner: `--filter-range` is zero-based
@@ -139,7 +140,6 @@ POOL_LEDGER_JOB: str = "promptfoo_regression"
 # its reserve is settled at the worst case. The unit's start timeout covers 40 of these.
 DEFAULT_CASE_TIMEOUT_SECONDS: float = 120.0
 PROMPTFOO_VERSION_PROBE_TIMEOUT_SECONDS: float = 60.0
-GOOGLE_METER_RECEIPT_SKIPPED_REASON: str = "google_provider_not_accepted_by_live_meter_receipt"
 STOPPED_STATUS_PREFIX: str = "STOPPED_"
 # Everything promptfoo is given besides PATH, HOME and one provider key. No retry flag
 # (PROMPTFOO_RETRY_5XX) is among them, and the dotenv names point the bundle's `.env` loader at
@@ -421,9 +421,12 @@ def _case_usage_map(
             "cache_creation_input_tokens": cache_creation,
         }
     return {
-        "prompt_tokens": uncached_input + cache_read,
+        "prompt_tokens": uncached_input + cache_read + cache_creation,
         "completion_tokens": output,
-        "prompt_tokens_details": {"cached_tokens": cache_read},
+        "prompt_tokens_details": {
+            "cached_tokens": cache_read,
+            **({"cache_write_tokens": cache_creation} if cache_creation else {}),
+        },
     }
 
 
@@ -441,6 +444,7 @@ def parse_promptfoo_output(
     daily_budget_usd: Decimal,
     prior_daily_spend_usd: Decimal = Decimal("0"),
     expected_cases: int | None = None,
+    as_of: datetime | None = None,
 ) -> dict[str, Any]:
     """Extract pass/fail counts and exact Decimal 5-category cost from Promptfoo JSON output."""
     summary, _ = _parse_promptfoo_output_with_cases(
@@ -450,6 +454,7 @@ def parse_promptfoo_output(
         daily_budget_usd=daily_budget_usd,
         prior_daily_spend_usd=prior_daily_spend_usd,
         expected_cases=expected_cases,
+        as_of=as_of,
     )
     return summary
 
@@ -462,6 +467,8 @@ def _parse_promptfoo_output_with_cases(
     daily_budget_usd: Decimal,
     prior_daily_spend_usd: Decimal = Decimal("0"),
     expected_cases: int | None = None,
+    as_of: datetime | None = None,
+    case_as_of: Sequence[datetime | None] | None = None,
 ) -> tuple[dict[str, Any], list[dict[str, Any] | None]]:
     """Return the suite summary and, per result row, its usage map (None when unmeasured)."""
     _validate_required_daily_budget_usd(daily_budget_usd)
@@ -595,11 +602,17 @@ def _parse_promptfoo_output_with_cases(
         cache_ttl=ttl,
         daily_budget_usd=daily_budget_usd,
         prior_daily_spend_usd=prior_daily_spend_usd,
+        as_of=as_of,
     )
     if total_cases and not missing_usage_rows and not malformed:
         input_cost = output_cost = full_cost = Decimal("0")
         cumulative = prior_daily_spend_usd
-        for case_usage in case_usages:
+        active_as_of: list[datetime | None] = []
+        for idx, case_usage in enumerate(case_usages):
+            row_as_of = (
+                case_as_of[idx] if case_as_of is not None and idx < len(case_as_of) else as_of
+            )
+            active_as_of.append(row_as_of)
             telemetry = compute_prompt_cache_telemetry(
                 case_usage,
                 provider=provider,
@@ -608,6 +621,7 @@ def _parse_promptfoo_output_with_cases(
                 cache_ttl=ttl,
                 daily_budget_usd=daily_budget_usd,
                 prior_daily_spend_usd=cumulative,
+                as_of=row_as_of,
             )
             if (
                 telemetry.estimated_input_cost_usd is None
@@ -625,13 +639,27 @@ def _parse_promptfoo_output_with_cases(
         total_input = input_tokens + cache_read_tokens + cache_creation_tokens
         ratio = Decimal(cache_read_tokens) / total_input if total_input else Decimal("0")
         effective = input_cost / full_cost if full_cost else Decimal("0")
+        astra = provider == "openai" and _normalize_model_id(model) == OPENAI_ASTRA_MODEL
+        google_paid_writes = provider == "google" and any(
+            google_cache_write_multiplier(model, as_of=moment) > Decimal("1")
+            for moment in (active_as_of or [as_of])
+        )
+        known_writes = provider == "anthropic" or (
+            astra
+            and all(
+                case and "cache_write_tokens" in case["prompt_tokens_details"]
+                for case in case_usages
+            )
+        )
         telemetry = replace(
             telemetry,
-            uncached_input_tokens=input_tokens,
+            uncached_input_tokens=(
+                input_tokens if (not astra and not google_paid_writes) or known_writes else None
+            ),
             output_tokens=output_tokens,
             cache_read_input_tokens=cache_read_tokens,
             total_input_tokens=total_input,
-            cache_creation_input_tokens=cache_creation_tokens if provider == "anthropic" else None,
+            cache_creation_input_tokens=cache_creation_tokens if known_writes else None,
             cache_creation_5m_input_tokens=cache_creation_tokens
             if provider == "anthropic"
             else None,
@@ -755,7 +783,10 @@ def emit_promptfoo_telemetry(
     _, canonical_model = canonicalize_genai_model_label(
         model, provider=provider, allow_other_fallback=True
     )
-    otel_provider_name = resolve_otel_genai_provider_name(provider)
+    attributes = {
+        **genai_otel_attributes(provider, canonical_model),
+        "noesis.framework": FRAMEWORK_LABEL,
+    }
     resource = Resource.create({"service.name": "noesis-promptfoo-live"})
     tp = TracerProvider(resource=resource)
     exporter_to_use = span_exporter
@@ -770,9 +801,7 @@ def emit_promptfoo_telemetry(
 
     tracer = tp.get_tracer("noesis.promptfoo_live", "1.0.0")
     with tracer.start_as_current_span("gen_ai.promptfoo.live_regression") as span:
-        span.set_attribute("gen_ai.system", otel_provider_name)
-        span.set_attribute("gen_ai.request.model", canonical_model)
-        span.set_attribute("noesis.framework", FRAMEWORK_LABEL)
+        span.set_attributes(attributes)
         span.set_attribute("noesis.usage_status", usage_status)
         span.set_attribute("noesis.usage_measured", usage_measured)
         if in_tok is not None:
@@ -820,32 +849,17 @@ def emit_promptfoo_telemetry(
         if in_tok is not None:
             tok_counter.add(
                 in_tok,
-                {
-                    "gen_ai.system": otel_provider_name,
-                    "gen_ai.token.type": "input",
-                    "gen_ai.request.model": canonical_model,
-                    "noesis.framework": FRAMEWORK_LABEL,
-                },
+                {**attributes, "gen_ai.token.type": "input"},
             )
         if out_tok is not None:
             tok_counter.add(
                 out_tok,
-                {
-                    "gen_ai.system": otel_provider_name,
-                    "gen_ai.token.type": "output",
-                    "gen_ai.request.model": canonical_model,
-                    "noesis.framework": FRAMEWORK_LABEL,
-                },
+                {**attributes, "gen_ai.token.type": "output"},
             )
         if cost_usd is not None:
             cost_counter.add(
                 cost_usd,
-                {
-                    "gen_ai.system": otel_provider_name,
-                    "gen_ai.token.type": "total",
-                    "gen_ai.request.model": canonical_model,
-                    "noesis.framework": FRAMEWORK_LABEL,
-                },
+                {**attributes, "gen_ai.token.type": "total"},
             )
         metrics_flushed = bool(mp.force_flush(5000))
         mp.shutdown()
@@ -1009,7 +1023,9 @@ def _require_exact_keys(cfg: Path, what: str, value: Any, allowed: frozenset[str
         raise _contract_error(cfg, f"{what} has keys outside the paid contract: {extra}")
 
 
-def load_paid_google_suite(cfg: Path, *, model: str) -> PaidGoogleSuite:
+def load_paid_google_suite(
+    cfg: Path, *, model: str, as_of: datetime | None = None
+) -> PaidGoogleSuite:
     """Validate a funded Google config strictly and price every case at its worst.
 
     Only what is listed is allowed. One provider, `google:<model>`, with `maxRetries: 0`, an
@@ -1107,7 +1123,10 @@ def load_paid_google_suite(cfg: Path, *, model: str) -> PaidGoogleSuite:
         bounds.append(bound)
         worst.append(
             project_google_worst_case_usd(
-                model=model, input_bound_bytes=bound, max_output_tokens=max_output_tokens
+                model=model,
+                input_bound_bytes=bound,
+                max_output_tokens=max_output_tokens,
+                as_of=as_of,
             )
         )
     return PaidGoogleSuite(
@@ -1162,6 +1181,9 @@ def _vars_match(row_vars: Any, case_vars: Any) -> bool:
     return True
 
 
+PROMPTFOO_RESERVATION_BOUNDARY_MARGIN_SECONDS: float = 300.0
+
+
 @dataclass(frozen=True, slots=True)
 class _PaidCaseOutcome:
     """What one funded case settles at and whether it stops the suite."""
@@ -1175,6 +1197,7 @@ class _PaidCaseOutcome:
     usage_known: bool = False
     served_model: str | None = None
     service_tier: str | None = None
+    settled_at: datetime | None = None
 
 
 def _run_one_paid_google_case(
@@ -1186,6 +1209,8 @@ def _run_one_paid_google_case(
     env: Mapping[str, str],
     promptfoo_bin: str,
     case_timeout_seconds: float,
+    as_of: datetime | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> _PaidCaseOutcome:
     """Run one case in its own promptfoo process and decide what its reserve settles at.
 
@@ -1309,10 +1334,14 @@ def _run_one_paid_google_case(
             **facts,
         )
     usage = _google_row_usage(resp.get("tokenUsage"))
+    settled_at = as_of if as_of is not None else (clock or _utc_now)()
     if usage is None:
         # Unknown usage is never zero: the reserve stands in for it, and the suite goes on.
         return _PaidCaseOutcome(
-            settle_usd=reserved_usd, usage_source=USAGE_SOURCE_WORST_CASE, **facts
+            settle_usd=reserved_usd,
+            usage_source=USAGE_SOURCE_WORST_CASE,
+            settled_at=settled_at,
+            **facts,
         )
     uncached, billed_output, cached = usage
     cost = compute_prompt_cache_telemetry(
@@ -1327,13 +1356,21 @@ def _run_one_paid_google_case(
         model=suite.model,
         is_batch=False,
         cache_ttl=GOOGLE_IMPLICIT_CACHE,
+        as_of=settled_at,
     ).estimated_total_cost_usd
     if cost is None:
         return _PaidCaseOutcome(
-            settle_usd=reserved_usd, usage_source=USAGE_SOURCE_WORST_CASE, **facts
+            settle_usd=reserved_usd,
+            usage_source=USAGE_SOURCE_WORST_CASE,
+            settled_at=settled_at,
+            **facts,
         )
     return _PaidCaseOutcome(
-        settle_usd=cost, usage_source=USAGE_SOURCE_PROVIDER, usage_known=True, **facts
+        settle_usd=cost,
+        usage_source=USAGE_SOURCE_PROVIDER,
+        usage_known=True,
+        settled_at=settled_at,
+        **facts,
     )
 
 
@@ -1382,8 +1419,41 @@ def _run_google_paid_suite(
     """The funded Google suite: refuse early, then reserve, run and settle one case at a time."""
     if not dry_run:
         _require_google_http_status()
-    suite = load_paid_google_suite(cfg, model=model)
+    now = clock or _utc_now
+    started_preflight = now()
+    single_case_window = max(
+        float(case_timeout_seconds), PROMPTFOO_RESERVATION_BOUNDARY_MARGIN_SECONDS
+    )
+    first_pricing_as_of = google_reservation_pricing_as_of(
+        started_preflight,
+        request_window_seconds=single_case_window + float(PROMPTFOO_VERSION_PROBE_TIMEOUT_SECONDS),
+    )
+    suite = load_paid_google_suite(cfg, model=model, as_of=first_pricing_as_of)
     num_cases = len(suite.cases)
+    suite_pricing_as_of = google_reservation_pricing_as_of(
+        started_preflight,
+        request_window_seconds=(
+            num_cases * float(case_timeout_seconds)
+            + float(PROMPTFOO_VERSION_PROBE_TIMEOUT_SECONDS)
+            + PROMPTFOO_RESERVATION_BOUNDARY_MARGIN_SECONDS
+        ),
+    )
+    if (
+        suite_pricing_as_of >= GEMINI_4_CACHE_WRITE_EFFECTIVE_AT_UTC
+        and first_pricing_as_of < GEMINI_4_CACHE_WRITE_EFFECTIVE_AT_UTC
+    ):
+        suite = replace(
+            suite,
+            case_worst_case_usd=tuple(
+                project_google_worst_case_usd(
+                    model=model,
+                    input_bound_bytes=bound,
+                    max_output_tokens=suite.max_output_tokens,
+                    as_of=suite_pricing_as_of,
+                )
+                for bound in suite.case_input_bound_bytes
+            ),
+        )
     suite_worst_case = suite.suite_worst_case_usd
     if suite_worst_case > resolved_budget:
         raise DailyBudgetExceededError(
@@ -1433,13 +1503,13 @@ def _run_google_paid_suite(
             ),
         }
 
-    now = clock or _utc_now
     api_key = resolve_google_api_key()
     monthly_cap_usd = resolve_pool_monthly_cap_usd()
     ledger = PoolLedger.from_env(monthly_cap_usd=monthly_cap_usd)
     state = ledger.read()
-    started = now()
-    prior_today = state.job_day_total_usd(POOL_LEDGER_JOB, started)
+    started = started_preflight
+    totals = state.job_day_totals_usd(started)
+    prior_today = totals.get(POOL_LEDGER_JOB, Decimal("0"))
     if prior_today + suite_worst_case > resolved_budget:
         raise DailyBudgetExceededError(
             f"Today's Promptfoo spend of USD {prior_today} plus the whole-suite worst case of "
@@ -1452,10 +1522,12 @@ def _run_google_paid_suite(
             f"worst case of USD {suite_worst_case} would pass the monthly cap of USD "
             f"{monthly_cap_usd}; the run is refused"
         )
+    ledger.check_daily_cap(totals, suite_worst_case)
     env = build_promptfoo_subprocess_env(provider="google", api_key=api_key)
     promptfoo_version = assert_pinned_promptfoo_version(resolved_bin, env=env)
 
     rows: list[Mapping[str, Any]] = []
+    row_settled_at: list[datetime] = []
     case_records: list[dict[str, Any]] = []
     stop: dict[str, Any] | None = None
     reserved_total = Decimal("0")
@@ -1465,18 +1537,30 @@ def _run_google_paid_suite(
         # Stale-output guard, before the reserve: a leftover file is never read as this run's.
         if case_output.exists():
             case_output.unlink()
-        worst_case = suite.case_worst_case_usd[index]
+        reserve_now = now()
+        case_pricing_as_of = google_reservation_pricing_as_of(
+            reserve_now, request_window_seconds=single_case_window
+        )
+        worst_case = max(
+            suite.case_worst_case_usd[index],
+            project_google_worst_case_usd(
+                model=model,
+                input_bound_bytes=suite.case_input_bound_bytes[index],
+                max_output_tokens=suite.max_output_tokens,
+                as_of=case_pricing_as_of,
+            ),
+        )
         try:
             reservation = ledger.reserve(
                 job=POOL_LEDGER_JOB,
                 provider="google",
                 model=model,
                 worst_case_usd=worst_case,
-                now=now(),
+                now=reserve_now,
                 monthly_cap_usd=monthly_cap_usd,
                 job_daily_budget_usd=resolved_budget,
             )
-        except PoolLedgerError as exc:
+        except (PoolLedgerError, DailyBudgetExceededError) as exc:
             stop = {
                 "status": f"{STOPPED_STATUS_PREFIX}POOL_LEDGER_REFUSED",
                 "case_index": index,
@@ -1487,6 +1571,7 @@ def _run_google_paid_suite(
         outcome = _PaidCaseOutcome(
             settle_usd=reservation.amount_usd, usage_source=USAGE_SOURCE_WORST_CASE
         )
+        settle_now: datetime | None = None
         try:
             outcome = _run_one_paid_google_case(
                 suite=suite,
@@ -1496,21 +1581,24 @@ def _run_google_paid_suite(
                 env=env,
                 promptfoo_bin=resolved_bin,
                 case_timeout_seconds=case_timeout_seconds,
+                clock=now,
             )
         finally:
-            # Written before anything later can raise. If the case runner itself raised, the
-            # outcome is still the reserved worst case.
+            # Written before anything later can raise. Uses the exact settlement instant
+            # captured when pricing the case so ledger and emitted telemetry never disagree.
+            settle_now = outcome.settled_at if outcome.settled_at is not None else now()
             settlement = ledger.settle(
                 reservation,
                 amount_usd=outcome.settle_usd,
                 usage_source=outcome.usage_source,
-                now=now(),
+                now=settle_now,
             )
         settled_total += settlement.amount_usd
         with contextlib.suppress(OSError):
             case_output.unlink()
         if outcome.row is not None:
             rows.append(outcome.row)
+            row_settled_at.append(settle_now)
         stop_status = outcome.stop_status
         detail = outcome.detail
         if stop_status is None and settlement.above_reserve:
@@ -1553,6 +1641,8 @@ def _run_google_paid_suite(
         daily_budget_usd=resolved_budget,
         prior_daily_spend_usd=prior_today,
         expected_cases=num_cases,
+        as_of=row_settled_at[-1] if row_settled_at else started,
+        case_as_of=row_settled_at,
     )
     request_count = len(case_records)
     run_context: dict[str, Any] = {
@@ -1628,8 +1718,6 @@ def _run_google_paid_suite(
             ),
         },
         "cases": case_records,
-        # Not published: the consumer of genai_otel_meter_receipt.v1.json rejects a receipt that
-        # holds a provider it does not know. The skip is stated, not left as an absence.
         "genai_meter_receipt": {
             "written": False,
             "status": "skipped",

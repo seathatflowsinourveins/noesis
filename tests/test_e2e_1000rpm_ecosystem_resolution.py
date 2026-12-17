@@ -1795,9 +1795,14 @@ def test_tier1_f5_tickets_preset_setup_microstructure_bva_passes(tmp_path: Path)
                 {
                     "symbol": "SOXL",
                     "last_price": 10.00,  # BVA exact min_val=10.0
-                    "spread_bps": 35.0,  # BVA exact max off-hours spread=35.0
+                    "spread_bps": 25.0,  # Exact Paper admission limit without a runner exemption.
                     "natr_pct": 0.015,
                     "session_move_pct": 5.5,
+                    "rvol": 3.0,
+                    "mtf_aligned_count": 5,
+                    "vol_buildup_ratio": 2.0,
+                    "dollar_vol": 500_000_000,
+                    "vwap_extension_pct": 1.0,
                     "bar_close_utc": (now_ovn - timedelta(minutes=1)).isoformat(),
                     "overnight_tradable": True,
                 }
@@ -2354,7 +2359,7 @@ def test_tier2_f3_bridge_live_intake_rejects_rth_bar_labeled_overnight(
 def test_tier2_f3_tickets_preset_setup_skips_spread_above_session_cap(tmp_path: Path) -> None:
     rth_now = datetime(2026, 11, 30, 15, 5, 0, tzinfo=UTC)
     ovn_now = datetime(2026, 11, 30, 3, 5, 0, tzinfo=UTC)
-    for idx, (ts, spread) in enumerate(((rth_now, 12.1), (ovn_now, 35.1))):
+    for idx, (ts, spread) in enumerate(((rth_now, 12.1), (ovn_now, 25.1), (ovn_now, 35.1))):
         sub = tmp_path / f"case_{idx}"
         manifests = sub / "manifests"
         manifests.mkdir(parents=True, exist_ok=True)
@@ -2995,6 +3000,8 @@ def test_tier3_f1_f5_tickets_preset_setup_1000rpm_vs_200rpm_handle_alignment(
         _write_json(
             manifests / "live_whole_market_movers_manifest.json",
             {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": ovn_now.isoformat(),
                 "feed_sources": ["alpaca_boats"],
                 "macro_regime": {"regime": 1},
                 "entries": [
@@ -3003,6 +3010,11 @@ def test_tier3_f1_f5_tickets_preset_setup_1000rpm_vs_200rpm_handle_alignment(
                         "last_price": 38.50,
                         "spread_bps": 12.0,
                         "natr_pct": 0.015,
+                        "rvol": 3.0,
+                        "mtf_aligned_count": 5,
+                        "vol_buildup_ratio": 2.0,
+                        "dollar_vol": 500_000_000,
+                        "vwap_extension_pct": 1.0,
                         "bar_close_utc": (ovn_now - timedelta(minutes=1)).isoformat(),
                         "overnight_tradable": True,
                     }
@@ -3785,6 +3797,11 @@ def test_tier4_scenario3_ci_tv_boats_microstructure_staging_and_fail_closed_live
                     "spread_bps": 14.0,
                     "natr_pct": 0.015,
                     "session_move_pct": 6.2,
+                    "rvol": 3.0,
+                    "mtf_aligned_count": 5,
+                    "vol_buildup_ratio": 2.0,
+                    "dollar_vol": 500_000_000,
+                    "vwap_extension_pct": 1.0,
                     "bar_close_utc": (ovn_now - timedelta(minutes=1)).isoformat(),
                     "overnight_tradable": True,
                     "extreme_mover_eligible": True,

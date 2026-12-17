@@ -645,6 +645,37 @@ def test_dbos_steps_and_workflow_are_registered_without_retry_or_recovery(
     assert workflow_kwargs == [{"max_recovery_attempts": 0}]
 
 
+@pytest.mark.parametrize("use_dbos", [False, True])
+def test_cap_refusal_after_preflight_does_not_poison_the_next_filing_run(
+    funded_google_pool: Any,
+    wire: Wire,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_dbos: bool,
+) -> None:
+    if use_dbos:
+        pytest.importorskip("dbos")
+    pool = funded_google_pool
+    gate = wf._funded_run_gate
+
+    def spend_after_check(*args: Any, **kwargs: Any) -> wf.WorkflowRunConfig:
+        gated = gate(*args, **kwargs)
+        pool.ledger.reserve(
+            job="other", provider="google", model=MODEL, worst_case_usd=Decimal("1"), now=pool.now
+        )
+        return gated
+
+    with monkeypatch.context() as patch:
+        patch.setenv("TIER0_BANKED_API_POOL_DAILY_CAP_USD", "1")
+        patch.setattr(wf, "_funded_run_gate", spend_after_check)
+        with pytest.raises(PoolLedgerCapExceededError, match="daily cap"):
+            _run(pool, tmp_path, use_dbos=use_dbos)
+    assert not wire.requests and pool.kinds() == ["opening", "reserve"]
+    receipt = _run(pool, tmp_path, use_dbos=use_dbos)
+    assert receipt["status"] == "OK" and len(wire.requests) == 1
+    assert pool.kinds() == ["opening", "reserve", "reserve", "settle"]
+
+
 def test_a_dbos_run_makes_one_request_and_records_its_workflow_id(
     funded_google_pool: Any, wire: Wire, tmp_path: Path
 ) -> None:
@@ -929,7 +960,9 @@ def test_a_completed_filing_is_replayed_without_a_request_a_key_or_a_ledger(
     pool.ledger.path.unlink()
     again = _run(pool, tmp_path)
     assert again["deduplicated"] is True
-    assert again["pool_ledger"] == first["pool_ledger"]
+    assert again["original_receipt"]["pool_ledger"] == first["pool_ledger"]
+    assert again["dedup_cost_usd"] == "0"
+    assert "pool_ledger" not in again and "telemetry" not in again
     assert len(wire.requests) == 1
 
 
@@ -953,3 +986,147 @@ def test_google_observation_is_not_published_to_the_meter_receipt(
     assert not receipt_dir.exists()
     assert list(tmp_path.rglob("genai_otel_meter_receipt*")) == []
     assert list(Path(os.environ["TIER0_DATA_ROOT"]).rglob("genai_otel_meter_receipt*")) == []
+
+
+def test_edgar_timer_two_run_ids_one_funded_submission(
+    funded_google_pool: Any,
+    wire: Wire,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from dataclasses import replace
+    from datetime import UTC, datetime
+
+    from tests.test_item827_google_meter_and_jobs import (
+        _EDGAR_SERVICE,
+        _job_env,
+        _unit,
+        _unit_inline_python,
+    )
+
+    _job_env(monkeypatch)
+    scheduled_brief = {**BRIEF, "accession": "acc-20260924-scheduled-ref-001"}
+    wire.body = _ok_body(
+        candidates=[
+            {
+                "content": {"role": "model", "parts": [{"text": json.dumps(scheduled_brief)}]},
+                "finishReason": "STOP",
+            }
+        ],
+        modelVersion="gemini-4-hydrogen",
+    )
+    exporter = InMemorySpanExporter()
+    pool = funded_google_pool
+    now_wall = datetime.now(UTC)
+    run = wf.run_edgar_catalyst_workflow
+
+    def offline_run(
+        digest: wf.SecFilingDigest, config: wf.WorkflowRunConfig, *, use_dbos: bool
+    ) -> dict[str, Any]:
+        assert use_dbos
+        return run(
+            digest,
+            replace(config, emit_live_telemetry=False),
+            span_exporter=exporter,
+            clock=lambda: now_wall,
+        )
+
+    monkeypatch.setattr(wf, "run_edgar_catalyst_workflow", offline_run)
+    code = compile(_unit_inline_python(_unit(_EDGAR_SERVICE)), _EDGAR_SERVICE, "exec")
+    path = pool.data_root / "manifests" / "weekday_pydantic_dbos_edgar_catalyst_receipt.json"
+    capsys.readouterr()
+    exec(code, {})  # noqa: S102
+    first_stdout = json.loads(capsys.readouterr().out)
+    assert first_stdout["status"] == "OK" and first_stdout["deduplicated"] is False
+    first = json.loads(path.read_text())["workflow_receipt"]
+    assert first["status"] == "OK" and first["deduplicated"] is False
+    ledger = pool.ledger.path.read_bytes()
+    exec(code, {})  # noqa: S102
+    replay_stdout = json.loads(capsys.readouterr().out)
+    replay_raw = path.read_text()
+    replay = json.loads(replay_raw)
+    assert replay_stdout["status"] == "REUSED" and replay_stdout["deduplicated"] is True
+    assert replay_stdout["request_count"] == 0 and replay_stdout["dedup_cost_usd"] == "0"
+    assert replay["status"] == "REUSED" and replay["deduplicated"] is True
+    assert replay["request_count"] == 0 and replay["dedup_cost_usd"] == "0"
+    assert replay["run_id"] != first["run_id"] == replay["original_run_id"]
+    assert replay["filing_id"] == first["filing_id"]
+    assert replay["original_receipt_id"] == first["idempotency_digest_sha256"]
+    assert replay["original_status"] == "OK"
+    assert replay["original_updated_at_utc"] == now_wall.isoformat().replace("+00:00", "Z")
+    assert "telemetry" not in replay and "pool_ledger" not in replay
+    assert "settled_usd" not in replay_raw
+    assert pool.ledger.path.read_bytes() == ledger
+    assert first["dbos_workflow_id"] == first["idempotency_digest_sha256"]
+    assert pool.kinds() == ["opening", "reserve", "settle"]
+    assert len(wire.requests) == 1
+    (span,) = exporter.get_finished_spans()
+    attrs = dict(span.attributes or {})
+    assert attrs["gen_ai.provider.name"] == attrs["gen_ai.system"] == "gcp.gemini"
+
+
+def test_legacy_meter_failed_rows_replay_offline_sdk_with_fresh_control(
+    funded_google_pool: Any, wire: Wire, tmp_path: Path
+) -> None:
+    pool = funded_google_pool
+    state_dir = tmp_path / "legacy-mf-state"
+    state_dir.mkdir(parents=True, exist_ok=True)
+    register = wf.IdempotencyRegister(state_dir / "idempotency_register.sqlite")
+
+    exact_digest = _digest("mf-exact")
+    suffix_digest = _digest("mf-suffix")
+    fresh_digest = _digest("mf-fresh")
+    base_cfg = wf.WorkflowRunConfig(
+        daily_budget_usd=Decimal("0.50"),
+        provider="google",
+        model=MODEL,
+        max_output_tokens=1024,
+        state_dir=state_dir,
+        emit_live_telemetry=False,
+    )
+
+    exact_key = wf._legacy_invocation_digest(exact_digest, base_cfg)
+    exact_receipt = {
+        "schema_version": "tier0.edgar-catalyst-receipt.v1",
+        "status": "METER_FAILED",
+        "filing_id": exact_digest.filing_id,
+        "advisory_only": True,
+        "order_eligible": False,
+        "stop_flags": ["METER_PUBLISH_FAILED"],
+    }
+    assert register.reserve(exact_key, {"filing_id": exact_digest.filing_id})
+    register.mark_completed(exact_key, exact_receipt)
+
+    suffix_key = "d" * 64
+    suffix_receipt = {
+        "schema_version": "tier0.edgar-catalyst-receipt.v1",
+        "status": "METER_FAILED",
+        "filing_id": f"{suffix_digest.filing_id}-run-abcdef012345",
+        "advisory_only": True,
+        "order_eligible": False,
+        "stop_flags": ["METER_PUBLISH_FAILED"],
+    }
+    assert register.reserve(suffix_key, {"filing_id": suffix_receipt["filing_id"]})
+    register.mark_completed(suffix_key, suffix_receipt)
+
+    ledger_before = pool.ledger.path.read_bytes()
+    for target, expected in ((exact_digest, exact_receipt), (suffix_digest, suffix_receipt)):
+        replay = wf.run_edgar_catalyst_workflow(
+            target, base_cfg, use_dbos=True, clock=lambda: pool.now
+        )
+        assert replay["deduplicated"] is True
+        assert replay["status"] == "METER_FAILED"
+        assert replay["request_count"] == 0 and replay["dedup_cost_usd"] == "0"
+        assert replay["original_receipt"] == expected
+        assert "telemetry" not in replay and "pool_ledger" not in replay
+    assert wire.requests == []
+    assert pool.ledger.path.read_bytes() == ledger_before
+    assert pool.kinds() == ["opening"]
+
+    # Fresh filing control makes exactly one offline mocked SDK call and settles normally.
+    fresh = wf.run_edgar_catalyst_workflow(
+        fresh_digest, base_cfg, use_dbos=True, clock=lambda: pool.now
+    )
+    assert fresh["status"] == "OK" and fresh["deduplicated"] is False
+    assert len(wire.requests) == 1
+    assert pool.kinds() == ["opening", "reserve", "settle"]

@@ -53,6 +53,9 @@ REQUIRED_CHECKS = frozenset(
     }
 )
 GITHUB_ACTIONS_APP_ID = 15368
+# Live fan-out is independent of the shard count sealed in each historical receipt.
+CI_SHARDS = range(1, 11)
+LOCK_PROOF_EVENTS = """contains(fromJSON('["pull_request","merge_group"]'), github.event_name)"""
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 USES_LINE = re.compile(r"^\s*(?:-\s+)?uses:\s*(?P<ref>[^\s#]+)(?:\s+#\s*(?P<comment>.*?))?\s*$")
 USES_KEY = re.compile(r"\buses\s*:")
@@ -166,17 +169,13 @@ def test_required_checks_are_unfiltered_pull_request_jobs() -> None:
                 "types-and-dependencies",
                 "formal-and-docs",
                 "shell-and-units",
-                "pytest-shard-1",
-                "pytest-shard-2",
-                "pytest-shard-3",
-                "pytest-shard-4",
-                "pytest-shard-5",
+                *(f"pytest-shard-{idx}" for idx in CI_SHARDS),
                 "safety-evals-and-containers",
                 "docs-governance-pytest",
             }
             assert not {"strategy", "continue-on-error"} & set(job), (context, sorted(job))
         elif (file_name, job_id) == ("ci.yml", "pr-lock-and-compose-proof"):
-            assert job.get("if") == "github.event_name == 'pull_request'"
+            assert job.get("if") == LOCK_PROOF_EVENTS
             assert not {"needs", "strategy", "continue-on-error"} & set(job), (
                 context,
                 sorted(job),
@@ -532,7 +531,6 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "fast-quality-gate": [
             "uv run --no-sync ruff check .",
             "uv run --no-sync ruff format --check src tests scripts evals",
-            "uv run --no-sync ast-grep scan --config sgconfig.yml",
         ],
         "types-and-dependencies": ["uv run --no-sync ty check", "uv run --no-sync deptry ."],
         "formal-and-docs": [
@@ -563,7 +561,20 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             commands = ["uv sync --frozen --no-progress", *commands]
         run_steps = [s for s in steps if "run" in s]
         if job_id == "fast-quality-gate":
-            assert [s["run"] for s in run_steps[:-1]] == commands
+            assert [s["run"] for s in run_steps[:-2]] == commands
+            (checkout,) = [s for s in steps if s.get("uses", "").startswith("actions/checkout@")]
+            assert checkout["with"]["fetch-depth"] == 2
+            assert "ref" not in checkout["with"]
+            ast_step = run_steps[-2]
+            assert ast_step["name"] == "AST rules" and ast_step["shell"] == "bash"
+            assert ast_step["env"] == {"BASE_SHA": "${{ github.event.pull_request.base.sha }}"}
+            ast_command = "uv run --no-sync ast-grep scan --config sgconfig.yml --threads 4"
+            assert [
+                line.strip() for line in ast_step["run"].splitlines() if "ast-grep" in line
+            ] == [
+                f"xargs -0 -r {ast_command} --",
+                ast_command,
+            ]
             verify_step = run_steps[-1]
             assert (
                 verify_step["name"]
@@ -586,15 +597,17 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
     workflows = _load_workflows()
     ci_jobs = workflows["ci.yml"]["jobs"]
     assert "pytest-shards" not in ci_jobs
-    assert "pytest-shard-6" not in ci_jobs
-    for shard_idx in range(1, 6):
+    assert {k for k in ci_jobs if k.startswith("pytest-shard-")} == {
+        f"pytest-shard-{idx}" for idx in CI_SHARDS
+    }
+    for shard_idx in CI_SHARDS:
         shard_job = ci_jobs[f"pytest-shard-{shard_idx}"]
-        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/5)"
+        assert shard_job["name"] == f"Parallel Pytest (Shard {shard_idx}/{len(CI_SHARDS)})"
         assert shard_job["needs"] == ["change-scope"]
         assert shard_job["if"] == "needs.change-scope.outputs.docs_only != 'true'"
         assert shard_job["permissions"] == {"contents": "read"}
         assert shard_job["uses"] == "./.github/workflows/_pytest-shard.yml"
-        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": 5}
+        assert shard_job["with"] == {"shard_index": shard_idx, "shard_total": len(CI_SHARDS)}
         assert "strategy" not in shard_job
 
     shard_wf = workflows["_pytest-shard.yml"]
@@ -648,6 +661,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         "verify_inspect_safety_suite",
         "crosshair check",
         "time just spec",
+        "tests/test_wave25_cicd_velocity_and_native_cli.py",
         "caddy validate",
     ):
         assert cmd in evals_runs
@@ -835,11 +849,11 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             )
             assert out_lines["docs_only"] == expected, (label, proc.stdout, out_lines)
 
-        # Exercise the final non-cancelled aggregator gate fail-closed across all 5 shards.
+        # Exercise the final non-cancelled aggregator gate fail-closed across all 10 shards.
         (agg_step,) = [s for s in ci_jobs["sota-quality-and-safety-gate"]["steps"] if "run" in s]
         agg_script = str(agg_step["run"])
         summary_file = tmp_path / "ci_gate_summary.md"
-        for idx in range(1, 6):
+        for idx in CI_SHARDS:
             assert (
                 agg_step["env"][f"PYTEST_SHARD_{idx}_RESULT"]
                 == f"${{{{ needs.pytest-shard-{idx}.result }}}}"
@@ -850,7 +864,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
             scope_r: str,
             docs_only: str,
             fast_r: str,
-            shards: tuple[str, str, str, str, str],
+            shards: tuple[str, ...],
             evals_r: str,
             docs_pytest_r: str,
             static_results: dict[str, str] | None = None,
@@ -867,11 +881,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 "FORMAL_RESULT": "success",
                 "SHELL_RESULT": "success",
                 **(static_results or {}),
-                "PYTEST_SHARD_1_RESULT": shards[0],
-                "PYTEST_SHARD_2_RESULT": shards[1],
-                "PYTEST_SHARD_3_RESULT": shards[2],
-                "PYTEST_SHARD_4_RESULT": shards[3],
-                "PYTEST_SHARD_5_RESULT": shards[4],
+                **{f"PYTEST_SHARD_{i}_RESULT": r for i, r in enumerate(shards, 1)},
                 "SAFETY_EVALS_RESULT": evals_r,
                 "DOCS_PYTEST_RESULT": docs_pytest_r,
                 "GITHUB_STEP_SUMMARY": str(summary_file),
@@ -885,8 +895,8 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                 text=True,
             )
 
-        all_ok = ("success", "success", "success", "success", "success")
-        all_skip = ("skipped", "skipped", "skipped", "skipped", "skipped")
+        all_ok = ("success",) * len(CI_SHARDS)
+        all_skip = ("skipped",) * len(CI_SHARDS)
         for scope_r, docs_only, fast_r, shards, evals_r, docs_pytest_r, expected_rc in (
             ("success", "false", "success", all_ok, "success", "skipped", 0),
             ("success", "true", "success", all_skip, "skipped", "success", 0),
@@ -942,7 +952,7 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     assert proc.returncode == 1, (job_id, result, proc.stdout, proc.stderr)
                     assert job_id in proc.stdout
 
-        # On the code path, ANY single missing/cancelled/failed/skipped shard across 1..5 MUST
+        # On the code path, ANY single missing/cancelled/failed/skipped shard across 1..10 MUST
         # fail closed and name the exact offending shard. This explicitly covers the e30493
         # post-step cancellation mode (PR #393 902s, main 49e9feeb 904s, PR #402 905s): even when
         # every visible step (setup, pytest, sync_manifest, JUnit upload under !cancelled())
@@ -950,22 +960,15 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
         # still fail closed on needs.pytest-shard-<N>.result == "cancelled".
         assert pytest_job["timeout-minutes"] == 15
         assert junit_upload["if"] == "${{ !cancelled() }}"
-        for bad_idx in range(1, 6):
+        for bad_idx in CI_SHARDS:
             for bad_state in ("cancelled", "failure", "skipped", ""):
-                shards_list = ["success", "success", "success", "success", "success"]
+                shards_list = list(all_ok)
                 shards_list[bad_idx - 1] = bad_state
-                shards_tuple = (
-                    shards_list[0],
-                    shards_list[1],
-                    shards_list[2],
-                    shards_list[3],
-                    shards_list[4],
-                )
                 proc = _run_agg(
                     scope_r="success",
                     docs_only="false",
                     fast_r="success",
-                    shards=shards_tuple,
+                    shards=tuple(shards_list),
                     evals_r="success",
                     docs_pytest_r="skipped",
                 )
@@ -977,39 +980,32 @@ def test_ci_static_gates_are_parallel_and_fail_closed(tmp_path: Path) -> None:
                     proc.stderr,
                 )
 
-        # Completely omitting PYTEST_SHARD_5_RESULT from env MUST fail closed as empty.
-        missing_shard5_proc = _run_agg(
+        # Completely omitting PYTEST_SHARD_10_RESULT from env MUST fail closed as empty.
+        missing_shard_proc = _run_agg(
             scope_r="success",
             docs_only="false",
             fast_r="success",
             shards=all_ok,
             evals_r="success",
             docs_pytest_r="skipped",
-            omit_env_keys=("PYTEST_SHARD_5_RESULT",),
+            omit_env_keys=("PYTEST_SHARD_10_RESULT",),
         )
-        assert missing_shard5_proc.returncode == 1, (
-            missing_shard5_proc.stdout,
-            missing_shard5_proc.stderr,
+        assert missing_shard_proc.returncode == 1, (
+            missing_shard_proc.stdout,
+            missing_shard_proc.stderr,
         )
-        assert "pytest-shard-5=empty" in (missing_shard5_proc.stdout + missing_shard5_proc.stderr)
+        assert "pytest-shard-10=empty" in (missing_shard_proc.stdout + missing_shard_proc.stderr)
 
-        # On the docs-only path, ANY single cancelled/failed shard across 1..5 MUST fail closed.
-        for bad_idx in range(1, 6):
+        # On the docs-only path, ANY single cancelled/failed shard across 1..10 MUST fail closed.
+        for bad_idx in CI_SHARDS:
             for bad_state in ("cancelled", "failure"):
-                shards_list = ["skipped", "skipped", "skipped", "skipped", "skipped"]
+                shards_list = list(all_skip)
                 shards_list[bad_idx - 1] = bad_state
-                shards_tuple = (
-                    shards_list[0],
-                    shards_list[1],
-                    shards_list[2],
-                    shards_list[3],
-                    shards_list[4],
-                )
                 proc = _run_agg(
                     scope_r="success",
                     docs_only="true",
                     fast_r="success",
-                    shards=shards_tuple,
+                    shards=tuple(shards_list),
                     evals_r="skipped",
                     docs_pytest_r="success",
                 )
@@ -2578,7 +2574,7 @@ def test_lock_proof_catches_downgrades_and_matches_ci(tmp_path: Path) -> None:
     ci_jobs = _load_workflows()["ci.yml"]["jobs"]
     pr_job = ci_jobs["pr-lock-and-compose-proof"]
     assert pr_job["name"] in REQUIRED_CHECKS
-    assert pr_job["if"] == "github.event_name == 'pull_request'"
+    assert pr_job["if"] == LOCK_PROOF_EVENTS
     assert pr_job["permissions"] == {"contents": "read"}
     (checkout_step,) = [
         step
@@ -2975,6 +2971,14 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         f"fi\n",
     )
 
+    # macOS lacks procfs. Model the fixture checkout's native mount as in the
+    # ext4/9p controls below, while Linux continues to test its actual mountinfo.
+    mount_env: dict[str, str] = {}
+    if sys.platform == "darwin":
+        mountinfo = tmp_path / "mountinfo"
+        mountinfo.write_text("22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n", encoding="utf-8")
+        mount_env["TIER0_MOUNTINFO_PATH"] = str(mountinfo)
+
     def run_sync(
         mode: str, *, pgrep_rc: int, docker_up_fails: int
     ) -> subprocess.CompletedProcess[str]:
@@ -2982,6 +2986,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
         pgrep_rc_file.write_text(f"{pgrep_rc}\n", encoding="utf-8")
         fail_count_file.write_text(f"{docker_up_fails}\n", encoding="utf-8")
         env = {
+            **mount_env,
             "HOME": str(fake_home),
             "PATH": f"{bin_dir}:{os.environ['PATH']}",
             "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
@@ -3147,6 +3152,7 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     need_reload_file.write_text("yes\n", encoding="utf-8")
     show_rc_file.write_text("0\n", encoding="utf-8")
     env_e = {
+        **mount_env,
         "HOME": str(fake_home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "TIER0_PROD_SYNC_RETRY_SLEEP": "0",
@@ -4749,122 +4755,721 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "event": "push",
         "head_branch": "main",
         "conclusion": "success",
-        "run_id": 49791872447,
+        "run_id": 49979261287,
         "run_attempt": 1,
-        "head_sha": "b29421598ec2624d1640dda9c05d54bf207ed300",
-        "checkout_sha": "b29421598ec2624d1640dda9c05d54bf207ed300",
-        "tree_sha": "3e21bfd6cf58db901b540f2ba034cea818e240a0",
-        "completed_at": "2026-12-16T12:16:22Z",
-        "expected_shard_count": 5,
-        "pair_count": 10025,
-        "pairs_sha256": "347509139329f653e5099dbab34e59de0c56db9716f6e52b343e042f97996ab5",
+        "head_sha": "756e749edf6aed9dbaf73cb3eae0d253798fc4dc",
+        "checkout_sha": "756e749edf6aed9dbaf73cb3eae0d253798fc4dc",
+        "tree_sha": "47c87ac439603caf8d83801a7fc85640c100fbeb",
+        "completed_at": "2026-12-17T05:02:15Z",
+        "expected_shard_count": 10,
+        "pair_count": 10308,
+        "pairs_sha256": "1e6eef04af87e09c7c6e2bf026d113432c16c8974388dadc7444d917928bbe4e",
         "junit_artifacts": {
             "junit-shard-1": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49979261287,
                 "shard_index": 1,
-                "job_id": 153401508949,
+                "job_id": 154056263302,
                 "job_conclusion": "success",
-                "artifact_id": 16998316587,
-                "zip_sha256": "0fa00030799cbf7d2e753c9fa23258d4edb3114eaf4266c7c68cadca39bf7e22",
-                "xml_sha256": "99b5d6b3df3a5af604c929701d8580f77b01221fb150d6d705f2d79c86c800f1",
-                "classed_node_count": 2019,
+                "artifact_id": 17082119216,
+                "zip_sha256": "9d92526d6f7bc1eb6df42f5f2d9381d29c5ccdfca1402e60e85042088e95a3d3",
+                "xml_sha256": "e1fe0ad2a0d3c0590b72c67607147b9ba18d6a694b84965e3d64a40335625398",
+                "classed_node_count": 1046,
                 "shard_pairs_sha256": (
-                    "ac562e203903adee3ec952024b0354c4c4a408b1192efb0b09b1d0872f7de698"
+                    "80ba6115a156694c5f6d92676a9f5422359b694663dd477d2d67d1cd54c0a57e"
                 ),
             },
             "junit-shard-2": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49979261287,
                 "shard_index": 2,
-                "job_id": 153401509066,
+                "job_id": 154056263425,
                 "job_conclusion": "success",
-                "artifact_id": 16997246892,
-                "zip_sha256": "f983cafaa21806b4f62e8fd81be08ae9d4af9dcafe648c5ac68fbddbbdb04674",
-                "xml_sha256": "da3cb89d2116b540f6b4f25abb1e403b3809a1ad4abba8a91b62b6e4244e5faa",
-                "classed_node_count": 2002,
+                "artifact_id": 17081239713,
+                "zip_sha256": "00c0d6b513d2f136dddbfdd31247792e2f2e0ec1900cf8ebb90ddc38600cc0fc",
+                "xml_sha256": "9d2b5421bb0d9c65135e1da8e7372d4295ec6b9b791dae5f1b07516b885b66e5",
+                "classed_node_count": 1027,
                 "shard_pairs_sha256": (
-                    "657a70fc6a6df820f9ca55de28e72d90953799011fe4a45acb39df5a3ef0f81c"
+                    "8e0e12eeb1fb5d948a7dcb1dd4f69ccb99f2a37f295b65ae735d18b9434da3d9"
                 ),
             },
             "junit-shard-3": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49979261287,
                 "shard_index": 3,
-                "job_id": 153401508802,
+                "job_id": 154056263548,
                 "job_conclusion": "success",
-                "artifact_id": 16996501772,
-                "zip_sha256": "5f7d1fb72411d99fb8c348dd5e308570b2f5db3d078965ad9d1a274469ec372b",
-                "xml_sha256": "d2df7b951abe2f74f9c8d8626d208283d0a1e402f4f7cf62d8c0d2b2c1d85151",
-                "classed_node_count": 2001,
+                "artifact_id": 17081523412,
+                "zip_sha256": "95ff19824a777d8eb9e5548dcd8bc4e3f52d62d1c39faf9bcd59db2a5655cf25",
+                "xml_sha256": "cb83f82800111bca0dfa9e77d0344466eced21d3e8bc0109643ab02fa3b4c482",
+                "classed_node_count": 1029,
                 "shard_pairs_sha256": (
-                    "b2cf968a7d51a3b999621c9d4a65746b0526815f1b4fda995529285f7505732f"
+                    "29c760719d1f6b6c71f8315c72ce4ea309373a2650917455a069385f0c987b4c"
                 ),
             },
             "junit-shard-4": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49979261287,
                 "shard_index": 4,
-                "job_id": 153401508936,
+                "job_id": 154056263493,
                 "job_conclusion": "success",
-                "artifact_id": 16997141470,
-                "zip_sha256": "d5b46ea45ce5cef22fd1584e0332ac32e82055c2340002875f718a5eebc7763f",
-                "xml_sha256": "d420baa74835539e5850183801368a0eb66de08fd241c25c1964e7ce5b1d3590",
-                "classed_node_count": 2001,
+                "artifact_id": 17081558437,
+                "zip_sha256": "f95e39636be6ef1e2192bb309d40be437f49de743cfeec6e25f316acd7db45a5",
+                "xml_sha256": "24da534fd82d8ea4ac89bdb6da9baab9889054ec482e6ce03c65a283e879cb02",
+                "classed_node_count": 1029,
                 "shard_pairs_sha256": (
-                    "f38c37538f8901810713a1f98209f9e1addd3446449c60c839f8b10ca2d025b3"
+                    "7ad0866080fe98a58238381e2feb37b78ed6a0b2b4aaa4562963ed8e19d992c1"
                 ),
             },
             "junit-shard-5": {
-                "source_run_id": 49791872447,
+                "source_run_id": 49979261287,
                 "shard_index": 5,
-                "job_id": 153401508913,
+                "job_id": 154056263863,
                 "job_conclusion": "success",
-                "artifact_id": 16998330594,
-                "zip_sha256": "e278dd153c6a15f6deadc0297a9c0985f2e01cdaa868775a9abd5c9ec6f8f372",
-                "xml_sha256": "b916d664a0e1d6d7adc42a48f84a49188e2d718a59f076280d1e133f8accb396",
-                "classed_node_count": 2002,
+                "artifact_id": 17082481523,
+                "zip_sha256": "c08713d13f0ff3ad13b718f8a544f7f43010f3a2a8ba333f6a394e0cdcd8eddf",
+                "xml_sha256": "d3be15f3dd6a14d7839cb37174fdc704e7bfefd092f7b1dc99c8705807076895",
+                "classed_node_count": 1029,
                 "shard_pairs_sha256": (
-                    "0d4ec5c5379de82065a2fc918f94941463d35ccf28ec5bd450b55399a76c679f"
+                    "b76c0c26397b47add9e10534864a91270562d1b4a7ec072c5b596e082cff8589"
+                ),
+            },
+            "junit-shard-6": {
+                "source_run_id": 49979261287,
+                "shard_index": 6,
+                "job_id": 154056263563,
+                "job_conclusion": "success",
+                "artifact_id": 17083006691,
+                "zip_sha256": "c2213fe1a421c2eef183d878abf63ebfd8b6650d5e946cb4429f94ade1bf8f6d",
+                "xml_sha256": "cb3da1a0a97e58aadbe28582f73c19bc5064ac88e6f71dc5dbadecf75854ff7f",
+                "classed_node_count": 1030,
+                "shard_pairs_sha256": (
+                    "3e944e6e1fb7e14d35697f6d0756e37ea69adf8e6b596c3a68c70d1fde02a8fe"
+                ),
+            },
+            "junit-shard-7": {
+                "source_run_id": 49979261287,
+                "shard_index": 7,
+                "job_id": 154056263948,
+                "job_conclusion": "success",
+                "artifact_id": 17081778458,
+                "zip_sha256": "c2e4926656f2c7f290df0ee6e4ca201fc7e529edf9fd4c5a47d6a8624579b297",
+                "xml_sha256": "02b79fd1306a3d18d93ac947b29d4db906e8aa99e0c6124213500ca53fd43c3f",
+                "classed_node_count": 1030,
+                "shard_pairs_sha256": (
+                    "71481b0d9119fd84e9d3de68ef805f2562909bdb26adc4cc65d0dcde22764f88"
+                ),
+            },
+            "junit-shard-8": {
+                "source_run_id": 49979261287,
+                "shard_index": 8,
+                "job_id": 154056264092,
+                "job_conclusion": "success",
+                "artifact_id": 17082402953,
+                "zip_sha256": "d828009e87e480e5a40cea14243b8d9c26171546516b6f882f39281978d60aa5",
+                "xml_sha256": "7be5e78937a423ce294afcb31dcbf2716e499fa068979af558c03e5d1b3d33c5",
+                "classed_node_count": 1030,
+                "shard_pairs_sha256": (
+                    "eb5253c0afa98c4dfd9e6f86ea1cd56537a33c56d2e67856d12d2ad3ffe72f1b"
+                ),
+            },
+            "junit-shard-9": {
+                "source_run_id": 49979261287,
+                "shard_index": 9,
+                "job_id": 154056263904,
+                "job_conclusion": "success",
+                "artifact_id": 17082742005,
+                "zip_sha256": "bf5b01a22c868904e92a9c98607c1cd2922188ea8168d69dfee4bb5c9f4a05a3",
+                "xml_sha256": "acb21d20a3eb5f39d86ed015deb39793f36c435175b07d19578b6571fe7ca5bd",
+                "classed_node_count": 1029,
+                "shard_pairs_sha256": (
+                    "10a1f7971c577b1f9a21361017b5ee24b094ebe2b5bc3f669da5b86e28f12b1e"
+                ),
+            },
+            "junit-shard-10": {
+                "source_run_id": 49979261287,
+                "shard_index": 10,
+                "job_id": 154056263862,
+                "job_conclusion": "success",
+                "artifact_id": 17082621274,
+                "zip_sha256": "b0b09825d4aedc821074bc447afca2796b417ff769bb026fb8c4e8a6e0cf0685",
+                "xml_sha256": "2fee9bd5b4fcdf6acb911e334086f56ca8d3c3649e44065bf5f2b69db039daed",
+                "classed_node_count": 1029,
+                "shard_pairs_sha256": (
+                    "1e4981ddc9d3f993f02027a2dc003a811291a1ab0a2eb468ab5672ab092b3225"
                 ),
             },
         },
-        "provenance_sha256": "d6178c90ef71db0ca2668b1e42af7f15ae0eaee6c21d45e97ed7adb430f30c10",
+        "provenance_sha256": "7a951d82324ce4308b565c472989e0e1a224d9e1a425db3a70c4e31147692f95",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "command": (
-            'env -i PATH="$PWD/.venv/bin:/usr/bin:/bin" HOME="$base" TMPDIR="$TMPDIR" '
-            "LANG=C.UTF-8 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 "
-            "NUMEXPR_NUM_THREADS=1 POLARS_MAX_THREADS=1 RAYON_NUM_THREADS=1 "
-            "VECLIB_MAXIMUM_THREADS=1 NUMBA_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 "
-            "DO_NOT_TRACK=true MLFLOW_DISABLE_TELEMETRY=true "
-            "LITELLM_LOCAL_MODEL_COST_MAP=True nice -n 19 .venv/bin/python -m pytest -p "
-            'no:xdist -p no:cacheprovider --basetemp="$base/pytest" --tb=short -q '
-            "--junitxml=.github/test-durations-delta.xml tests/test_openbb_backend_629b.py "
-            '&& sed -i -E \'s/ hostname="[^"]*"//\' .github/test-durations-delta.xml'
+            "TZ=UTC TIKTOKEN_CACHE_DIR=/tmp/empty-tiktoken python -m pytest -p no:xdist -p "
+            "no:cacheprovider --junitxml=.github/test-durations-delta.xml tests/test_sota_u"
+            "pstream_convergence_gate.py tests/test_wave37_unified_diff_eval_corpus.py test"
+            "s/test_w38_omniroute_13key_framework_wiring.py -q --tb=short && sed -i '' -E '"
+            's/ hostname="[^"]*"//\' .github/test-durations-delta.xml'
         ),
         "conclusion": "success",
-        "measured_at": "2026-12-16T14:25:04Z",
-        "base_pair_count": 10025,
-        "base_pairs_sha256": "347509139329f653e5099dbab34e59de0c56db9716f6e52b343e042f97996ab5",
-        "unchanged_pair_count": 10025,
+        "measured_at": "2026-12-17T05:26:40.768183Z",
+        "base_pair_count": 10308,
+        "base_pairs_sha256": "1e6eef04af87e09c7c6e2bf026d113432c16c8974388dadc7444d917928bbe4e",
+        "unchanged_pair_count": 10308,
         "added_node_ids": [
-            "tests/test_openbb_backend_629b.py::test_enabled_submit_still_requires_bound_confirmation",
-            "tests/test_openbb_backend_629b.py::test_every_receipt_required[clearance_411]",
-            "tests/test_openbb_backend_629b.py::test_every_receipt_required[finos_629b_e2e]",
-            "tests/test_openbb_backend_629b.py::test_every_receipt_required[five_fill_match_627]",
-            "tests/test_openbb_backend_629b.py::test_every_receipt_required[review_623]",
-            "tests/test_openbb_backend_629b.py::test_every_receipt_required[source_read_627]",
-            "tests/test_openbb_backend_629b.py::test_invalid_records_fail_closed",
-            "tests/test_openbb_backend_629b.py::test_preview_omits_phrase",
-            "tests/test_openbb_backend_629b.py::test_receipt_is_public_projection",
-            "tests/test_openbb_backend_629b.py::test_submit_requires_enablement",
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[GEMINI-3.8-FLASH]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[claude-3-5-haiku-latest]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[claude-4-sonnet]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[claude-haiku-4-5-20251001]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[claude-haiku-4-5]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[claude-opus-4-6]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[claude-sonnet-4-5-20250929]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gemini-3-flash]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gemini-3-pro-preview]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gemini-3.5-flash-lite]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gpt-5-codex]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gpt-5-mini]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gpt-5.4]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gpt-5]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gpt-6.2-astra]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_banned_legacy_model_ids"
+                "_detected_including_bare_forms[gpt-6.2]"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_both_safety_manifests_r"
+                "equired_and_review_fence_checked"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_clean_repo_passes_zero_"
+                "exit_and_structured_json"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_cooldown_override_activ"
+                "e_before_expiry_and_expired_on_expiry_date"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_cooldown_override_midda"
+                "y_timestamp_iso_duration_and_overflow"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_gate_zero_self_inventio"
+                "n_stdlib_pyyaml_only_zero_custom_parsers_and_zero_asserts"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_git_ls_files_respects_g"
+                "itignore_and_ignores_untracked_local_files"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_live_worktree_safety_in"
+                "variants_hermetic"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_p0_structured_configs_a"
+                "nd_declarative_ast_grep_never_downgraded"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_report_only_downgrades_"
+                "p1_only_cli_validation_and_minus_o_subprocess"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_secret_files_never_open"
+                "ed_and_root_anchored_ignores"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_stale_otel_scope_versio"
+                "n_via_pyyaml_allowlist_and_anchors"
+            ),
+            (
+                "tests/test_sota_upstream_convergence_gate.py::test_target_claude_version_o"
+                "verride_still_flags_corrupt_harness_manifest"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_all_fail_closed_g"
+                "uards_hold_under_python_dash_o"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_direct_googl"
+                "e_unblocked_and_enforces_key_and_endpoint_isolation"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_endpoint_rea"
+                "chable_supports_loopback_omniroute_and_never_probes_broker_ports"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[anthropic/claude-haiku-5"
+                "-5-anthropic-anthropic/claude-haiku-5-5-openai/anthropic/claude-haiku-5-5]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[anthropic/claude-opus-5-"
+                "5-anthropic-anthropic/claude-opus-5-5-openai/anthropic/claude-opus-5-5]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[anthropic/claude-sonnet-"
+                "5-5-anthropic-anthropic/claude-sonnet-5-5-openai/anthropic/claude-sonnet-5"
+                "-5]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[gemini/gemini-4-carbon-g"
+                "oogle-gemini/gemini-4-carbon-openai/gemini/gemini-4-carbon]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[gemini/gemini-4-hydrogen"
+                "-google-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[gemini/gemini-4-neon-goo"
+                "gle-gemini/gemini-4-neon-openai/gemini/gemini-4-neon]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[google/gemini-4-hydrogen"
+                "-google-gemini/gemini-4-hydrogen-openai/gemini/gemini-4-hydrogen]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_di"
+                "rect_admits_all_3_live_paid_families_zero_litellm[openai/gpt-6.3-astra-ope"
+                "nai-openai/gpt-6.3-astra-openai/openai/gpt-6.3-astra]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_ke"
+                "y_precedence_and_no_ambient_openai_key_leak"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_no"
+                "rmalizes_root_url_and_defaults_4096_floor"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_fallback_oauth_nonloopback_live_ports_and_card_fallback"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[aihorde/anything-Permissio"
+                "nError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-3-5-haiku"
+                "-latest-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-fable-5-2"
+                "-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-fable-5-2"
+                "-high-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-fable5-2-"
+                "PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-fable_5_2"
+                "-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-opus-4-8-"
+                "ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/claude-sonnet-4-"
+                "6-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[anthropic/gpt-6.3-astra-Va"
+                "lueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[auto/best-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[cfp/free-model-PermissionE"
+                "rror]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[claude-fable-5-2-Permissio"
+                "nError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[combo/best-reasoning-Permi"
+                "ssionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[ddgw/free-model-Permission"
+                "Error]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[dva/free-model-PermissionE"
+                "rror]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[gemini/AIzaFakeGoogleApiKe"
+                "y123-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[gemini/claude-opus-5-5-Val"
+                "ueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[gemini/gemini-3-pro-image-"
+                "preview-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[gemini/gemini-3.5-flash-li"
+                "te-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[gemini/gemini-3.8-flash-Va"
+                "lueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[google:combo/fast-Permissi"
+                "onError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/auto/best-coding-Pe"
+                "rmissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/auto/best-reasoning"
+                "-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/claude.fable-Permis"
+                "sionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/combo/best-Permissi"
+                "onError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/gemini-4-hydrogen-V"
+                "alueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/gpt-4o-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/gpt-5-mini-ValueErr"
+                "or]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/gpt-5.4-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/gpt-6.2-sol-ValueEr"
+                "ror]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/o3-mini-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[openai/sk-secret-key-leak-"
+                "ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_omniroute_re"
+                "jects_forbidden_virtual_fable_and_legacy_models[sk-secret-like-model-Value"
+                "Error]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_reflection_a"
+                "nd_gepa_offline_omniroute_receipts_and_preflight_guards"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[-1]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[0]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[1024]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[1300]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[4095]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[512]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[65537]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_rejects_sub_"
+                "4096_max_output_tokens_on_gemini4_and_omniroute_anthropic[True]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[anthropic-an"
+                "thropic/claude-haiku-5-5-3765-2182-expected_usd6]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[anthropic-an"
+                "thropic/claude-opus-5-5-1000-500-expected_usd4]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[anthropic-an"
+                "thropic/claude-sonnet-5-5-1000-500-expected_usd5]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[google-gemin"
+                "i/gemini-4-carbon-1000-500-expected_usd2]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[google-gemin"
+                "i/gemini-4-hydrogen-3092-4011-expected_usd0]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[google-gemin"
+                "i/gemini-4-neon-1000-500-expected_usd1]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_all_7_allowlisted_frontier_models_exact_decimal[openai-opena"
+                "i/gpt-6.3-astra-1000-500-expected_usd3]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_dspy_spend_cap_ca"
+                "llback_meters_astra_explicit_zero_cache_writes_exact_decimal"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_direct"
+                "_google_unblocked_and_fail_closed_guards"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_binds_key_env_var_and_rejects_base_url_env_drift"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_direct_admits_all_3_paid_families[anthropic-anthropic/claude-opus-5-5-"
+                "anthropic/claude-opus-5-5-openai-api/omniroute/anthropic/claude-opus-5-5]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_direct_admits_all_3_paid_families[anthropic-claude-haiku-5-5-anthropic"
+                "/claude-haiku-5-5-openai-api/omniroute/anthropic/claude-haiku-5-5]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_direct_admits_all_3_paid_families[google-gemini-4-neon-gemini/gemini-4"
+                "-neon-openai-api/omniroute/gemini/gemini-4-neon]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_direct_admits_all_3_paid_families[google-gemini/gemini-4-hydrogen-gemi"
+                "ni/gemini-4-hydrogen-openai-api/omniroute/gemini/gemini-4-hydrogen]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_direct_admits_all_3_paid_families[openai-openai/gpt-6.3-astra-openai/g"
+                "pt-6.3-astra-openai-api/omniroute/openai/gpt-6.3-astra]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[anthropic-anthropic/"
+                "claude-fable-5-2-high-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[anthropic-claude-3-5"
+                "-haiku-latest-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[anthropic-claude-fab"
+                "le-5-2-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[anthropic-claude-fab"
+                "le5-2-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[anthropic-claude-son"
+                "net-4-6-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[google-combo/best-Pe"
+                "rmissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[google-gemini-3.5-fl"
+                "ash-lite-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[google-gemini-3.8-fl"
+                "ash-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[google-gemini/AIzaFa"
+                "keGoogleKey-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[openai-gemini/gemini"
+                "-4-hydrogen-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[openai-gpt-5-mini-Va"
+                "lueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[openai-gpt-6.2-sol-V"
+                "alueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[openai-openai/auto/b"
+                "est-reasoning-PermissionError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_omniro"
+                "ute_rejects_forbidden_virtual_fable_and_legacy_models[openai-openai/sk-sec"
+                "ret-key-ValueError]"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_inspect_ai_reject"
+                "s_sub_4096_nonloopback_fallback_and_card_fallback"
+            ),
+            (
+                "tests/test_w38_omniroute_13key_framework_wiring.py::test_zero_litellm_impo"
+                "rts_in_wired_framework_modules"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_corpus_structure_synta"
+                "x_validity_and_zero_blinding_leaks"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_mechanism_coupled_grad"
+                "er_rejects_decoy_and_accepts_genuine_catches"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_meter_and_grade_contai"
+                "ns_zero_assert_statements"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_review_md_upgrade_patc"
+                "h_doc_covers_all_three_target_contracts"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_reviewer_model_policy_"
+                "blocks_legacy_fable_combo_low_hydrogen_and_short_output"
+            ),
+            (
+                "tests/test_wave37_unified_diff_eval_corpus.py::test_worst_case_decimal_bud"
+                "get_guard_mathematically_prevents_overshoot"
+            ),
         ],
         "removed_node_ids": [],
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "551c44d4ab8768c5524deac133be816ebef4aeab7c1edbdce4ff07306c6f88d7",
-        "delta_pairs_sha256": "baef73322744b3a82fe7d7fe726d51fcabc859978d923f8dd0ed24aaea471f0c",
+        "junit_xml_sha256": "3d121b8880684e425b6b4a9147e17a13320efd19049b160b4361d02d3e01da88",
+        "delta_pairs_sha256": "0ceda0ffd2dfe289020add82296fe8d4cfe34a327415aaba7c1fd830d416f194",
     },
-    "pair_count": 10035,
-    "pairs_sha256": "cd564b379844a5149d358dd8e75bfb765f6f769c5a220ba04481771a4b103f63",
-    "provenance_sha256": "a8e1cc24804de1e4eda3b22b2df84982b1a83dfff05e5149831b8746c64637c0",
+    "pair_count": 10429,
+    "pairs_sha256": "06d97a61cb10adbbd42cf69e5e45c3d055294322d5173244fa902b4f962c69e0",
+    "provenance_sha256": "ffaced0cf1c1d49f8ea591e240e953f6505326806e4a3bb76b0fc3d1c446bed2",
 }
 
 
@@ -5481,7 +6086,9 @@ def _validate_test_durations_provenance(
         raise ValueError(
             f"Mode B local_delta requires conclusion='success', got {delta.get('conclusion')!r}"
         )
-    _parse_utc_timestamp(delta.get("measured_at"), "local_delta.measured_at", now_utc=ref_now)
+    measured_dt = _parse_utc_timestamp(
+        delta.get("measured_at"), "local_delta.measured_at", now_utc=ref_now
+    )
     if delta.get("base_pair_count") != base_anchor.get("pair_count"):
         raise ValueError("Mode B local_delta.base_pair_count != base_anchor.pair_count")
     if delta.get("base_pairs_sha256") != base_anchor.get("pairs_sha256"):
@@ -5587,6 +6194,47 @@ def _validate_test_durations_provenance(
                 f"expected={xml_sha}"
             )
         xml_durs = _extract_durations_from_junit_xml(xml_bytes, set(added), require_all_passed=True)
+        cmd_tokens = shlex.split(cmd)
+        if not any(tok in {"tests", "tests/"} for tok in cmd_tokens):
+            missing_cmd_files = sorted(
+                {
+                    nid.split("::", 1)[0]
+                    for nid in added
+                    if "::" in nid
+                    and not any(
+                        tok == nid.split("::", 1)[0] or tok.startswith(nid.split("::", 1)[0] + "::")
+                        for tok in cmd_tokens
+                    )
+                }
+            )
+            if missing_cmd_files:
+                raise ValueError(
+                    f"Mode B local_delta.command omits added test files "
+                    f"{missing_cmd_files}: {cmd!r}"
+                )
+        xml_root = ET.fromstring(xml_bytes)  # noqa: S314 - SHA-256 verified pytest JUnit XML
+        suite_nodes = (
+            [xml_root] if xml_root.tag == "testsuite" else list(xml_root.findall(".//testsuite"))
+        )
+        for suite_el in suite_nodes:
+            ts_attr = (suite_el.attrib.get("timestamp") or "").strip()
+            if not ts_attr:
+                continue
+            try:
+                suite_dt = datetime.fromisoformat(ts_attr.replace("Z", "+00:00"))
+            except ValueError as exc:
+                raise ValueError(
+                    f"Mode B JUnit XML has unparseable testsuite timestamp: {ts_attr!r}"
+                ) from exc
+            if suite_dt.tzinfo is None:
+                suite_dt = suite_dt.replace(tzinfo=UTC)
+            else:
+                suite_dt = suite_dt.astimezone(UTC)
+            if measured_dt < suite_dt - timedelta(seconds=5):
+                raise ValueError(
+                    f"Mode B local_delta.measured_at ({measured_dt.isoformat()}) predates "
+                    f"JUnit XML testsuite timestamp ({suite_dt.isoformat()})"
+                )
         if set(xml_durs) != set(added):
             raise ValueError(
                 f"Mode B delta JUnit XML missing measured node_ids: "
@@ -5820,7 +6468,8 @@ def _verify_test_durations_with_github_evidence(
                 f"Shard job {art_name} (job_id={job_id}) did not succeed: "
                 f"status={api_job.get('status')!r} conclusion={api_job.get('conclusion')!r}"
             )
-        expected_shard_label = f"Shard {idx}/{shard_count}"
+        # Match the source run's full denominator (e.g. 5 must not match 50).
+        expected_shard_label = f"(Shard {idx}/{shard_count})"
         if expected_shard_label not in str(api_job.get("name", "")):
             raise ValueError(
                 f"Shard job {job_id} name {api_job.get('name')!r} missing {expected_shard_label!r}"
@@ -6110,13 +6759,12 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
     assert "obsolete_keys(0)=[]" in hist_msg
 
     # 5. Self-contained synthetic repository with real git history + genuine git clone --depth=1
-    # shallow checkout + real 4-shard JUnit ZIPs (completely decoupled from live provenance!).
+    # shallow checkout + real 10-shard JUnit ZIPs (completely decoupled from live provenance!).
     git = shutil.which("git")
     assert git is not None, "git binary required for shallow-checkout provenance controls"
     live_now = datetime.now(UTC)
     fresh_created_iso = (live_now - timedelta(minutes=20)).strftime("%Y-%m-%dT%H:%M:%SZ")
     fresh_completed_iso = (live_now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    fresh_measured_iso = (live_now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     mini_repo = tmp_path / "mini_durations_repo"
     mini_tests = mini_repo / "tests"
@@ -6138,8 +6786,8 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
     mini_art_meta: dict[str, dict[str, Any]] = {}
     base_durations: dict[str, float] = {}
     mini_run_id = 990001
-    for shard_idx in range(1, 5):
-        shard_nodes = base_sorted[(shard_idx - 1) * 4 : shard_idx * 4]
+    for shard_idx in CI_SHARDS:
+        shard_nodes = base_sorted[shard_idx - 1 :: len(CI_SHARDS)]
         xml_path = tmp_path / f"mini-shard-{shard_idx}.xml"
         res = subprocess.run(
             [
@@ -6224,7 +6872,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
             "checkout_sha": anchor_head_sha,
             "tree_sha": anchor_tree_sha,
             "completed_at": fresh_completed_iso,
-            "expected_shard_count": 4,
+            "expected_shard_count": len(CI_SHARDS),
             "pair_count": len(base_durations),
             "pairs_sha256": _compute_test_durations_pairs_sha256(base_durations),
             "junit_artifacts": mini_art_meta,
@@ -6303,7 +6951,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
         _validate_test_durations_provenance(base_durations, _seal_provenance_receipt(mixed_forged))
 
     partial_art = copy.deepcopy(mini_anchor)
-    partial_art["junit_artifacts"].pop("junit-shard-4")
+    partial_art["junit_artifacts"].pop("junit-shard-10")
     for candidate in (partial_art, _seal_provenance_receipt(partial_art)):
         with pytest.raises(ValueError, match="contiguous shards"):
             _validate_test_durations_provenance(base_durations, candidate)
@@ -6757,6 +7405,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
         check=False,
     )
     assert ren_proc.returncode == 0, ren_proc.stdout + ren_proc.stderr
+    ren_measured_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     ren_xml_bytes = ren_xml_path.read_bytes()
     ren_added_id = "tests/test_base.py::test_base_15_renamed"
     ren_removed_id = "tests/test_base.py::test_base_15"
@@ -6779,7 +7428,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
                     "tests/test_base.py::test_base_15_renamed"
                 ),
                 "conclusion": "success",
-                "measured_at": fresh_measured_iso,
+                "measured_at": ren_measured_iso,
                 "base_pair_count": mini_anchor["pair_count"],
                 "base_pairs_sha256": mini_anchor["pairs_sha256"],
                 "unchanged_pair_count": 15,
@@ -6852,6 +7501,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
         check=False,
     )
     assert delta_proc.returncode == 0, delta_proc.stdout + delta_proc.stderr
+    delta_measured_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
     delta_xml_bytes = delta_xml_path.read_bytes()
     added_ids = sorted(
         n for n in mutated_collected if n.startswith("tests/test_added_feature.py::")
@@ -6876,7 +7526,7 @@ def _assert_test_durations_governance(tmp_path: Path) -> None:
                     f"pytest -p no:xdist --junitxml={delta_xml_rel} tests/test_added_feature.py"
                 ),
                 "conclusion": "success",
-                "measured_at": fresh_measured_iso,
+                "measured_at": delta_measured_iso,
                 "base_pair_count": mini_anchor["pair_count"],
                 "base_pairs_sha256": mini_anchor["pairs_sha256"],
                 "unchanged_pair_count": 5,

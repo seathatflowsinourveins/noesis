@@ -260,7 +260,7 @@ check_paper_farm_reconcile_health() {
       (.[1] == "ALPACA_PA1" or .[1] == "ALPACA_PA2" or .[1] == "ALPACA_PA3") and
       (.[2] == "inventory_checked_at_utc" or .[2] == "inventory_parity_ok" or
        .[2] == "inventory_parity_reason" or .[2] == "reconcile_faults" or
-       .[2] == "reconcile_parked_fills_count");
+       .[2] == "reconcile_parked_fills_count" or .[2] == "publication_generation_id");
     reduce (inputs | select((.[0] | length) <= 1 or .[0][0] == "paper_live_deployed_blockers"
                             or (.[0] | paper_check))) as $event ({};
       ($event[0]) as $p |
@@ -272,7 +272,8 @@ check_paper_farm_reconcile_health() {
         if (getpath($p) != null or ($event[1] | tostring | length) > 512) then error("invalid lane field")
         else setpath($p; $event[1]) end
       elif (["schema_version","paper_only","live_execution_enabled","generated_at_utc",
-             "paper_live_deployed","paper_live_deployed_blockers","execution_status"] | index($p[0])) == null then .
+             "publication_generation_id","paper_live_deployed","paper_live_deployed_blockers",
+             "execution_status"] | index($p[0])) == null then .
       elif ($p | length) == 1 or
            (($p | length) == 2 and $p[0] == "paper_live_deployed_blockers" and
             ($p[1] | type) == "number" and $p[1] < 128) then
@@ -399,9 +400,19 @@ for n in (1, 2, 3):
     status = lane.get("reconcile_status")
     proof = doc.get("per_lane", {}).get(alias, {})
     checked = utc(lane.get("inventory_checked_at_utc"))
+    perf_gen = doc.get("publication_generation_id")
+    lane_gen = lane.get("publication_generation_id")
+    proof_gen = proof.get("publication_generation_id")
+    gen_present = any(g is not None for g in (perf_gen, lane_gen, proof_gen))
+    gen_mismatch = gen_present and not (
+        isinstance(perf_gen, str) and perf_gen.strip()
+        and isinstance(lane_gen, str) and lane_gen == perf_gen
+        and isinstance(proof_gen, str) and proof_gen == perf_gen
+    )
     if status == "FAILING" or failed(lane) or failed(proof):
         status = "FAILING"
     elif (status != "OK" or not confirmed(lane) or not confirmed(proof)
+          or gen_mismatch
           or lane.get("reconcile_caught_up") is not True
           or lane.get("reconcile_cycle_backlog_remaining") is not False
           or checked is None or checked != utc(proof.get("inventory_checked_at_utc"))
@@ -415,7 +426,9 @@ for n in (1, 2, 3):
         elif last_failure is not None and checked is not None and checked <= last_failure:
             detail += " observer_failed_after_check"
         elif status == "UNVERIFIED":
-            if (lane.get("inventory_checked_at_utc") is None
+            if gen_mismatch:
+                detail += " publication_generation_mismatch"
+            elif (lane.get("inventory_checked_at_utc") is None
                     and lane.get("inventory_parity_reason") == "not_checked"):
                 detail += " inventory_confirmation_pending"
             elif checked is None:

@@ -679,6 +679,7 @@ def test_meter_receipt_is_valid_for_the_consumer_then_stale_after_an_hour(tmp_pa
     (observation,) = raw["observations"]
     assert set(observation["attributes"]) == {
         "gen_ai.provider.name",
+        "gen_ai.system",
         "gen_ai.operation.name",
         "gen_ai.request.model",
         "tier0.genai.execution_mode",

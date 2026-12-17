@@ -1566,6 +1566,14 @@ def _compute_scaled_recommended_qty(
     return max(1, int(notional // entry_px))
 
 
+def _row_is_held(row: Mapping[str, Any]) -> bool:
+    return (
+        row.get("hold") is True
+        or row.get("disarmed") is True
+        or str(row.get("action_gate") or "").startswith("HOLD")
+    )
+
+
 def _resolve_row_decisive_metrics(
     row: Mapping[str, Any],
     *,
@@ -1573,9 +1581,14 @@ def _resolve_row_decisive_metrics(
     entry_px: Decimal,
     side: str,
     regime_int: int,
+    routing_gate: str | None = None,
 ) -> dict[str, Any]:
     """Resolve or lazily compute Wave 12 decisive metrics & scaled qty preserving qty=1 baseline."""
-    from tier0_sota.live.scanner import evaluate_decisive_moment_and_quality
+    from tier0_sota.live.paper_farm import evaluate_mtf_decisive_entry
+    from tier0_sota.live.scanner import (
+        _decisive_cash_alloc_pct,
+        evaluate_decisive_moment_and_quality,
+    )
 
     fb = fallback if isinstance(fallback, Mapping) else {}
     merged: dict[str, Any] = dict(fb)
@@ -1584,6 +1597,8 @@ def _resolve_row_decisive_metrics(
             merged[k] = v
     if merged.get("last_price") is None and entry_px > 0:
         merged["last_price"] = float(entry_px)
+    if merged.get("spread_bps") is None:
+        merged["spread_bps"] = _row_spread_bps(merged)
     mtf_sync_arg: Mapping[str, Any] | None = None
     raw_mtf = merged.get("mtf_summary")
     if isinstance(raw_mtf, Mapping) and raw_mtf.get("mtf_sync_state"):
@@ -1593,23 +1608,39 @@ def _resolve_row_decisive_metrics(
     elif regime_int == -1:
         mtf_sync_arg = {"mtf_sync_state": "STRONG_SHORT"}
 
-    computed = evaluate_decisive_moment_and_quality(merged, mtf_sync=mtf_sync_arg, side=side)
+    # Preserve an observed scanner score. Re-scoring a partial ticket can contradict Paper.
+    paper = evaluate_mtf_decisive_entry(
+        merged,
+        mtf_sync=mtf_sync_arg,
+        side="SHORT" if side in {"SHORT", "SELL", "SELL_SHORT"} else "LONG",
+        environment="PAPER",
+    )
     score = _opt_float(merged.get("decisive_confidence_score"), min_val=0.0)
+    if score is None and paper["admitted"]:
+        # Use a lazy scanner score for ranking only when it agrees with admission.
+        display = evaluate_decisive_moment_and_quality(merged, mtf_sync=mtf_sync_arg, side=side)
+        if not display["disarm_reasons"]:
+            score = float(display["decisive_confidence_score"])
     if score is None:
-        score = float(computed["decisive_confidence_score"])
-    conf_tier = str(merged.get("confidence_tier") or computed["confidence_tier"])
-    setup_mode = str(merged.get("decisive_setup_mode") or computed["decisive_setup_mode"])
-    qual_tier = str(merged.get("symbol_quality_tier") or computed["symbol_quality_tier"])
+        score = float(paper["decisive_confidence_score"])
+    conf_tier = str(merged.get("confidence_tier") or paper["confidence_tier"])
+    setup_mode = str(merged.get("decisive_setup_mode") or paper["decisive_setup_mode"])
+    qual_tier = str(merged.get("symbol_quality_tier") or paper["symbol_quality_tier"])
     alloc_pct = _opt_float(merged.get("recommended_cash_alloc_pct"), min_val=0.0)
     if alloc_pct is None:
-        alloc_pct = float(computed["recommended_cash_alloc_pct"])
-    raw_reasons = merged.get("disarm_reasons")
-    reasons = (
-        [str(x) for x in raw_reasons]
-        if isinstance(raw_reasons, Sequence) and not isinstance(raw_reasons, (str, bytes))
-        else list(computed["disarm_reasons"])
+        alloc_pct = _decisive_cash_alloc_pct(conf_tier, qual_tier)
+    reasons = list(paper["disarm_reasons"])
+    gate = str(routing_gate or merged.get("action_gate") or "STAGED_PINE_ALERT")
+    disarmed = (
+        not paper["admitted"]
+        or bool(reasons)
+        or setup_mode == "DISARMED_FALSE_ALARM"
+        or _row_is_held(merged)
+        or gate.startswith("HOLD")
     )
-    disarmed = setup_mode == "DISARMED_FALSE_ALARM" or score < 65.0
+    if disarmed:
+        conf_tier = setup_mode = "DISARMED_FALSE_ALARM"
+        alloc_pct = 0.0
     rec_25k = _compute_scaled_recommended_qty(
         account_usd=Decimal("25000"),
         alloc_pct=alloc_pct,
@@ -1633,6 +1664,10 @@ def _resolve_row_decisive_metrics(
         "symbol_quality_tier": qual_tier,
         "recommended_cash_alloc_pct": round(alloc_pct, 2),
         "disarm_reasons": reasons,
+        "hold": disarmed,
+        "action_gate": "HOLD" if disarmed else gate,
+        "suggested_qty": 0 if disarmed else 1,
+        "order_eligible": False,
         "baseline_qty": 1,
         "recommended_qty_25k": rec_25k,
         "recommended_qty_100k": rec_100k,
@@ -1841,6 +1876,8 @@ def _build_order_level_row(
     order_preset_id_override: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     """Compute Rule-612 stops, collared limits, 4-tier R-locks, playbook & handle metadata."""
+    from tier0_sota.live.paper_farm import _decision_lineage, _extract_dollar_vol_decimal
+
     sym = str(e["symbol"]).strip().upper()
     vp, _ = resolve_venue_profile(vu, venue_profile=venue_profile)
     raw_exch = e.get("exchange") or e.get("tv_exchange") or b_row.get("exchange")
@@ -1898,14 +1935,19 @@ def _build_order_level_row(
         min_val=0.0,
     )
     trf_block_ratio = min(1.0, round(raw_tbr, 4)) if raw_tbr is not None else None
-    raw_hvr = _opt_float(e.get("hidden_volume_ratio"), min_val=0.0)
+    raw_hvr = _opt_float(
+        e.get("hidden_volume_ratio")
+        if e.get("hidden_volume_ratio") is not None
+        else e.get("hidden_vol_ratio"),
+        min_val=0.0,
+    )
     hidden_volume_ratio = round(raw_hvr, 3) if raw_hvr is not None else None
     raw_vbr = _opt_float(e.get("vol_buildup_ratio"), min_val=0.0)
     vol_buildup_ratio = round(raw_vbr, 3) if raw_vbr is not None else None
     unusual_volume_buildup = bool(
         e.get("unusual_volume_buildup") is True or b_row.get("unusual_volume_buildup") is True
     )
-    raw_dvol = _opt_float(e.get("dollar_vol"), min_val=0.0)
+    raw_dvol = _opt_float(_extract_dollar_vol_decimal(e), min_val=0.0)
     dollar_vol = round(raw_dvol, 2) if raw_dvol is not None else None
     raw_score = _opt_float(e.get("score"))
     score = round(raw_score, 2) if raw_score is not None else None
@@ -1943,10 +1985,9 @@ def _build_order_level_row(
     )
     venue_handle = resolve_venue_order_handle(vp, session=active_sess, trailing_schedule=sched_name)
 
-    raw_spread_bps = _opt_float(
-        e.get("spread_bps") if e.get("spread_bps") is not None else b_row.get("spread_bps"),
-        min_val=0.0,
-    )
+    raw_spread_bps = _row_spread_bps(e)
+    if raw_spread_bps is None:
+        raw_spread_bps = _row_spread_bps(b_row)
     spread_bps_dec = (
         Decimal(str(round(raw_spread_bps, 2))) if raw_spread_bps is not None else Decimal("5")
     )
@@ -2118,8 +2159,16 @@ def _build_order_level_row(
         "venue_order_handle": venue_handle,
         "order_preset_id": order_preset_id,
         "watch_tier": watch_tier,
-        "action_gate": gate,
+        # Keep the venue/borrow assessment for diagnostics. Only action_gate
+        # from the advisory decision may authorize staging.
+        "routing_gate": gate,
         "score": score,
+        # Cards re-evaluate Paper's runner exemption from the ticket. Keep the
+        # scanner inputs distinct from rounded, session-specific display values.
+        "stage": e.get("stage"),
+        "daily_change_pct": _opt_float(e.get("daily_change_pct")),
+        "tod_rvol": _opt_float(e.get("tod_rvol")),
+        "rvol_normalized": _opt_float(e.get("rvol_normalized")),
         "dollar_vol": dollar_vol,
         "live_price": float(px),
         "entry_limit_now": float(entry_limit_now),
@@ -2268,6 +2317,7 @@ def _build_order_level_row(
         entry_px=px,
         side=r_side,
         regime_int=regime_int,
+        routing_gate=gate,
     )
     m4_fields = _extract_m4_early_mover_fields(
         e,
@@ -2316,15 +2366,8 @@ def _build_order_level_row(
         "multifeed_signals_summary": multifeed_signals_summary,
         "mtf_summary": mtf_summary,
         "historical_context": historical_context,
-        "decisive_confidence_score": dec_metrics["decisive_confidence_score"],
-        "confidence_tier": dec_metrics["confidence_tier"],
-        "decisive_setup_mode": dec_metrics["decisive_setup_mode"],
-        "symbol_quality_tier": dec_metrics["symbol_quality_tier"],
-        "recommended_cash_alloc_pct": dec_metrics["recommended_cash_alloc_pct"],
-        "disarm_reasons": dec_metrics["disarm_reasons"],
-        "baseline_qty": 1,
-        "recommended_qty_25k": dec_metrics["recommended_qty_25k"],
-        "recommended_qty_100k": dec_metrics["recommended_qty_100k"],
+        **dec_metrics,
+        "spread_bps": raw_spread_bps,
         "technicals": technicals_dict,
         "early_detection": (
             dict(raw_ed)
@@ -2335,6 +2378,7 @@ def _build_order_level_row(
         ),
         "session_order_presets": card_session_presets,
         "momentum_trigger_reason": {
+            **_decision_lineage(e),
             "calibrated_category": cal_cat,
             "setup_signal": setup_signal,
             "liquidity_tier": liquidity_tier,
@@ -2634,6 +2678,8 @@ def build_half_auto_tickets(
     tv_cloud_sync: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build schema-validated Half-Auto extreme-mover & session early-ignition tickets."""
+    from tier0_sota.live.paper_farm import _decision_lineage
+
     vp, vu = resolve_venue_profile(venue, venue_profile=venue_profile)
     ts_utc = now_utc or datetime.now(UTC)
     now_et = ts_utc.astimezone(NY_TZ)
@@ -2681,7 +2727,7 @@ def build_half_auto_tickets(
         b_row = b_map.get(sym, {})
         live_eligible = live_scan and e.get("extreme_mover_eligible") is True
         row, ctx = _build_order_level_row(
-            e,
+            {**e, **_decision_lineage(e, movers)},
             rank=len(tickets) + 1,
             scanner_rank=_opt_int(e.get("rank")) or idx,
             active_sess=active_sess,
@@ -2751,7 +2797,7 @@ def build_half_auto_tickets(
                 if not cand_ok:
                     continue
                 row, ctx = _build_order_level_row(
-                    e,
+                    {**e, **_decision_lineage(e, movers)},
                     rank=len(tickets) + 1,
                     scanner_rank=_opt_int(e.get("rank")) or e_idx,
                     active_sess=active_sess,
@@ -2957,8 +3003,12 @@ def _render_ticket_row(t: Mapping[str, Any]) -> str:
         cat_bits.append(f"TV `{tv_rat}`")
     adopt_lbl = str(t.get("engine_adoption_status") or "AUTO_ADOPT_ON_FILL")
     rpm_val = int(t.get("rapid_reentry_rpm") or 1000)
+    gate = t["action_gate"]
+    route = str(t.get("routing_gate") or "")
+    if gate == "HOLD" and route.startswith(("HOLD (", "MONITOR_ONLY")):
+        gate = route if route.startswith("HOLD (") else f"HOLD · {route}"
     return (
-        f"| {t['rank']} | `{t['symbol']}`{pair_tag} | `{t['side']}` | **{t['action_gate']}** "
+        f"| {t['rank']} | `{t['symbol']}`{pair_tag} | `{t['side']}` | **{gate}** "
         f"| `{t['live_price']:.2f}` ({t['session_move_pct']:+.2f}%{prior_tag}) "
         f"| `{t['rvol']:.1f}x` | {trf_uv_cell} "
         f"| `{t['stop_now']:.2f}` ({t['stop_now_pct']:.2f}%{stop_lim_tag}) "
@@ -3256,13 +3306,17 @@ def _row_is_disarmed_or_wide_spread(
     row: Mapping[str, Any],
     *,
     disarmed_syms: set[str] | None = None,
-    max_spread_bps: float = 35.0,
+    max_spread_bps: float | None = None,
     include_lazy_disarm: bool = True,
 ) -> bool:
+    from tier0_sota.live.paper_farm import DECISIVE_MAX_SPREAD_BPS, is_early_stage_explosive_runner
+
     sym = str(row.get("symbol") or "").strip().upper()
     if disarmed_syms and sym and sym in disarmed_syms:
         return True
-    if row.get("disarmed") is True:
+    # A ticket hold applies to that recommendation. Only an explicit scanner
+    # disarm can exclude the symbol across independent watchlist pools.
+    if row.get("disarmed") is True or (include_lazy_disarm and _row_is_held(row)):
         return True
     if str(row.get("opportunity_track") or "").strip().upper() == "DISARMED":
         return True
@@ -3280,8 +3334,11 @@ def _row_is_disarmed_or_wide_spread(
         ):
             return True
     spr = _row_spread_bps(row)
-    if spr is not None and spr > max_spread_bps:
-        return True
+    if spr is not None:
+        if max_spread_bps is not None and spr > max_spread_bps:
+            return True
+        if spr > float(DECISIVE_MAX_SPREAD_BPS) and not is_early_stage_explosive_runner(row):
+            return True
     return _row_has_negative_edge(row)
 
 
@@ -4046,9 +4103,17 @@ def _resolve_repo_pine_dir(repo_pine_dir: Path | None = None) -> Path:
 
 
 def _is_native_pine_target_dir(out_dir: Path) -> bool:
-    """Reject DrvFs/9p/SMB/NFS destination directories before mkdir/write (Item 1041)."""
+    """Reject DrvFs/9p/SMB/NFS destination directories (direct or redirected) before mkdir/write."""
+    try:
+        from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
+
+        res = validate_operational_data_root_filesystem(out_dir)
+        if res.get("ok") is not True:
+            return False
+    except (OSError, RuntimeError, ValueError):
+        return False
     probe = out_dir
-    while not probe.exists() and probe != probe.parent:
+    while (not probe.exists() or not probe.is_dir()) and probe != probe.parent:
         probe = probe.parent
     return _is_native_pine_source_dir(probe)
 
@@ -4461,6 +4526,18 @@ def _build_symbol_order_card(
         side=r_side,
         regime_int=eff_regime,
     )
+    # Pre-advisory Tier 3 cards illustrate the fixed baseline only. Never restore
+    # a size on a generated ticket or a preset that already carries a decision.
+    if (
+        card_kind == "ACTIVE_TICKET"
+        and row.get("status") == "READY"
+        and row.get("semi_auto_confirmed") is False
+        and row.get("qty") == 1
+        and not {"hold", "suggested_qty", "action_gate", "disarm_reasons"}.intersection(row)
+        and card_dec_metrics["symbol_quality_tier"] == "TIER_3_SMALL_CAP_OR_WIDE_SPREAD"
+        and card_dec_metrics["disarm_reasons"] == ["WIDE_SPREAD"]
+    ):
+        card_dec_metrics["recommended_qty_25k"] = card_dec_metrics["recommended_qty_100k"] = 1
     raw_row_tv = str(row.get("tv_symbol") or "").strip().upper()
     raw_ctx_tv = str(sym_ctx.get("tv_symbol") or "").strip().upper()
     resolved_tv_sym = (
@@ -4675,7 +4752,6 @@ def _build_symbol_order_card(
         "target_paper_lane": resolved_lane_acct,
         "target_lane_id": resolved_lane_id,
         "setup_playbook": playbook,
-        "action_gate": row.get("action_gate") or "STAGED_PINE_ALERT",
         "entry_ref_price": entry_px_f,
         "entry_limit_price": entry_limit_f,
         "stop_trigger_price": stop_trigger_f,
@@ -4725,15 +4801,7 @@ def _build_symbol_order_card(
         or BIDIRECTIONAL_PAIRS.get(sym),
         "shares_25k_defensive": sh_25k,
         "shares_100k_defensive": sh_100k,
-        "baseline_qty": 1,
-        "decisive_confidence_score": card_dec_metrics["decisive_confidence_score"],
-        "confidence_tier": card_dec_metrics["confidence_tier"],
-        "decisive_setup_mode": card_dec_metrics["decisive_setup_mode"],
-        "symbol_quality_tier": card_dec_metrics["symbol_quality_tier"],
-        "recommended_cash_alloc_pct": card_dec_metrics["recommended_cash_alloc_pct"],
-        "disarm_reasons": card_dec_metrics["disarm_reasons"],
-        "recommended_qty_25k": card_dec_metrics["recommended_qty_25k"],
-        "recommended_qty_100k": card_dec_metrics["recommended_qty_100k"],
+        **card_dec_metrics,
         "rvol": rvol_val,
         "darkpool_trf_ratio": dp_trf,
         "darkpool_trf_source": dp_src,
@@ -5495,10 +5563,12 @@ def render_order_preset_cards_markdown(presets_doc: Mapping[str, Any]) -> str:
             alloc_f = _opt_float(c.get("recommended_cash_alloc_pct"), min_val=0.0) or 0.0
             rec_25 = int(c.get("recommended_qty_25k") or 0)
             rec_100 = int(c.get("recommended_qty_100k") or 0)
-            dec_cell = (
-                f"`qty=1` -> `{rec_25}`/`{rec_100}` sh "
-                f"(`{alloc_f:.0f}%` · `T{q_tier_short}` · `{dec_sc:.0f}`)"
+            size = (
+                "`suggested_qty=0`"
+                if c.get("hold") is True
+                else f"`qty=1` -> `{rec_25}`/`{rec_100}` sh"
             )
+            dec_cell = f"{size} (`{alloc_f:.0f}%` · `T{q_tier_short}` · `{dec_sc:.0f}`)"
             lines.append(
                 f"| `{c['card_kind']}` | `{c['tv_symbol']}` | `{c['side']}` "
                 f"| **{c['action_gate']}** | {entry_cell} | {stop_cell} | {be_cell} "
@@ -8707,7 +8777,7 @@ def refresh_tickets_from_paths(
         # Replace only the scanner-owned snapshot; manual/Pine intake has its own history.
         macro_regime_int = int((doc.get("macro_regime") or {}).get("regime", 0))
         for t in doc["tickets"]:
-            if str(t.get("action_gate") or "").startswith("HOLD"):
+            if _row_is_held(t):
                 continue
             if (
                 t["side"] == "SELL"
@@ -10184,6 +10254,8 @@ def build_tv_alert_and_screener_blueprints(
     grand_ranking: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build schema-validated TvAlertV1 templates, Native Screener 2.0 & Pine Screener pack."""
+    from tier0_sota.live.paper_farm import DECISIVE_MAX_SPREAD_BPS
+
     ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
     active_sess = str(doc.get("active_session") or current_et_session(ts_utc.astimezone(NY_TZ)))
     if active_sess not in {"PRE_MARKET", "RTH", "AFTER_HOURS", "OVERNIGHT"}:
@@ -10442,12 +10514,7 @@ def build_tv_alert_and_screener_blueprints(
             side="SELL" if cside == "SELL" else "BUY",
             regime_int=macro_int,
         )
-        cspr = _row_spread_bps(cand)
         reasons = list(cdec["disarm_reasons"])
-        if cspr is not None and cspr > 35.0:
-            tok = f"WIDE_SPREAD_NOISE({cspr:.1f}bps)"
-            if tok not in reasons:
-                reasons.append(tok)
         if _row_has_negative_edge(cand) and "NEGATIVE_EDGE_DISARMED" not in reasons:
             reasons.append("NEGATIVE_EDGE_DISARMED")
         if csym in disarmed_syms and not reasons:
@@ -10520,7 +10587,7 @@ def build_tv_alert_and_screener_blueprints(
                 "change_pct_abs_min": 0.8,
                 "change_pct_abs_max": 8.0,
                 "relative_volume_at_time_min": 2.5,
-                "spread_bps_max": 35.0,
+                "spread_bps_max": float(DECISIVE_MAX_SPREAD_BPS),
                 "vwap_distance_pct_band": [-1.5, 4.5],
             },
         },
@@ -10618,6 +10685,8 @@ def build_tv_alert_and_screener_blueprints(
 
 def render_tv_alerts_and_screener_playbook_markdown(bp: Mapping[str, Any]) -> str:
     """Render concise operator playbook for TvAlertV1 alerts, Stock Screener 2.0 & Pine Screener."""
+    from tier0_sota.live.paper_farm import DECISIVE_MAX_SPREAD_BPS
+
     tpl_rows = "\n".join(
         f"| `{t['template_id']}` | `{t['payload']['symbol']}` | `{t['payload']['side']}` "
         f"| `{t['payload']['session']}` | `{t['payload']['order_type']}` "
@@ -10649,7 +10718,7 @@ def render_tv_alerts_and_screener_playbook_markdown(bp: Mapping[str, Any]) -> st
         f"**Change %:** `{flt.get('change_pct_abs_min', 0.8)}% .. "
         f"{flt.get('change_pct_abs_max', 8.0)}%` | "
         f"**ToD RVOL >=** `{flt.get('relative_volume_at_time_min', 2.5)}x` | "
-        f"**Spread <=** `{flt.get('spread_bps_max', 35.0)} bps`\n\n"
+        f"**Spread <=** `{flt.get('spread_bps_max', DECISIVE_MAX_SPREAD_BPS)} bps`\n\n"
         "## 2. Native Pine Screener Plot Series (`display.data_window`)\n\n"
         "| Plot Series | Condition | Pine v6 Script(s) | Signal |\n"
         "|---|---|---|---|\n"
@@ -10917,6 +10986,62 @@ def build_tv_upstream_sota_convergence_manifest(
     }
 
 
+def _validate_preset_setup_movers_input(
+    movers_path: Path,
+    bundle_path: Path,
+    *,
+    now_utc: datetime,
+) -> tuple[bool, str, dict[str, Any]]:
+    """Distinguish unavailable/stale/mismatched inputs from a current receipt-backed universe."""
+    from tier0_sota.live.paper_farm import _lineage_id
+
+    if not movers_path.is_file():
+        return False, "UNAVAILABLE_MOVERS_MISSING", {}
+    try:
+        raw_movers = json.loads(movers_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False, "UNAVAILABLE_MOVERS_INVALID", {}
+    if not isinstance(raw_movers, Mapping):
+        return False, "UNAVAILABLE_MOVERS_INVALID", {}
+    raw_entries = raw_movers.get("entries")
+    if not isinstance(raw_entries, list):
+        return False, "UNAVAILABLE_MOVERS_INVALID", {}
+
+    gen_raw = raw_movers.get("generated_at_utc")
+    if not isinstance(gen_raw, str) or not gen_raw.strip():
+        return False, "STALE_MOVERS_MISSING_TIMESTAMP", {}
+    try:
+        gen_dt = datetime.fromisoformat(gen_raw.strip().replace("Z", "+00:00"))
+    except ValueError:
+        return False, "STALE_MOVERS_INVALID_TIMESTAMP", {}
+    if gen_dt.tzinfo is None:
+        return False, "STALE_MOVERS_NAIVE_TIMESTAMP", {}
+    age_ms = (now_utc - gen_dt.astimezone(UTC)).total_seconds() * 1000.0
+    if age_ms < -1000.0:
+        return False, "FUTURE_MOVERS_TIMESTAMP", {}
+    if age_ms > float(MAX_INPUT_AGE_MS):
+        return False, "STALE_MOVERS_TIMESTAMP", {}
+
+    if bundle_path.is_file():
+        try:
+            raw_bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return False, "MISMATCHED_BUNDLE_INVALID", {}
+        if not isinstance(raw_bundle, Mapping):
+            return False, "MISMATCHED_BUNDLE_INVALID", {}
+        m_scan = _lineage_id(raw_movers.get("scan_id"))
+        b_scan = _lineage_id(raw_bundle.get("scan_id") or raw_bundle.get("source_scan_id"))
+        if m_scan is not None and b_scan is not None and m_scan != b_scan:
+            return False, "MISMATCHED_BUNDLE_SCAN_ID", {}
+
+    if len(raw_entries) == 0:
+        schema_v = str(raw_movers.get("schema_version") or "").strip()
+        if not schema_v.startswith("tier0.whole-market-movers."):
+            return False, "UNAVAILABLE_EMPTY_UNRECEIPTED", {}
+        return True, "VALID_EMPTY_UNIVERSE", dict(raw_movers)
+    return True, "VALID", dict(raw_movers)
+
+
 def run_preset_setup_automation(
     *,
     manifest_dir: Path = DEFAULT_MANIFEST_DIR,
@@ -10928,20 +11053,27 @@ def run_preset_setup_automation(
     live_intake: bool | None = None,
 ) -> dict[str, Any]:
     """Prune stale/executed alerts, stage fresh unlocked 24/5 presets, and refresh TV SOTA pack."""
+    from tier0_sota.live.paper_farm import _decision_lineage, evaluate_mtf_decisive_entry
+
     eff_out_dir = out_dir if out_dir is not None else manifest_dir / "tv_sota_pack"
-    eff_out_dir.mkdir(parents=True, exist_ok=True)
+    staged_path = eff_out_dir / "staged_tv_presets.json"
+    root_staged = manifest_dir / "staged_tv_presets.json"
+    for target_path in (manifest_dir, eff_out_dir, staged_path, root_staged):
+        if not _is_native_pine_target_dir(target_path):
+            raise ValueError(
+                f"Refusing preset setup automation on non-native filesystem path: {target_path}"
+            )
     vp, vu = resolve_venue_profile(venue, venue_profile=venue_profile)
     if vp not in {"IBKR_PAPER_4002", "ALPACA_PAPER_200", "ALPACA_PAPER_1000"}:
         raise ValueError(f"Refused non-paper venue_profile {vp!r} in preset setup automation")
 
+    eff_out_dir.mkdir(parents=True, exist_ok=True)
     ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
     active_sess = current_et_session(ts_utc.astimezone(NY_TZ))
     eff_live_intake = (now_utc is None) if live_intake is None else live_intake
-    staged_path = eff_out_dir / "staged_tv_presets.json"
     audit_db_path = eff_out_dir / "tv_half_auto_audit.duckdb"
 
     # 1. Prune stale cross-session, legacy, and already-executed alerts into DuckDB audit.
-    root_staged = manifest_dir / "staged_tv_presets.json"
     if root_staged.is_file() and root_staged.resolve() != staged_path.resolve():
         prune_and_archive_staged_presets(
             staged_path=root_staged,
@@ -10962,7 +11094,11 @@ def run_preset_setup_automation(
 
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     bundle_path = manifest_dir / "live_lane_order_preset_bundle.json"
-    movers = _read_json_optional(movers_path)
+    input_valid, input_status, movers = _validate_preset_setup_movers_input(
+        movers_path,
+        bundle_path,
+        now_utc=ts_utc,
+    )
     exec_doc = _read_json_optional(manifest_dir / "paper_farm_execution_status.json")
     locked_syms: set[str] = set()
     for sym in exec_doc.get("managed_symbols") or ():
@@ -11032,7 +11168,12 @@ def run_preset_setup_automation(
     target_cap = max(1, int(max_stage))
 
     # 3. Stage top fresh unlocked current-session high-potential movers (qty=1, confirmed=False).
-    if active_sess != "CLOSED" and movers.get("entries") and len(kept_presets) < target_cap:
+    if (
+        input_valid
+        and active_sess != "CLOSED"
+        and movers.get("entries")
+        and len(kept_presets) < target_cap
+    ):
         macro_regime_int = int((movers.get("macro_regime") or {}).get("regime", 0))
         now_ms = int(ts_utc.timestamp() * 1000)
         feeds = movers.get("feed_sources") or ()
@@ -11082,9 +11223,9 @@ def run_preset_setup_automation(
                 continue
             if active_sess == "OVERNIGHT" and e.get("overnight_tradable") is False:
                 continue
-            max_spread_bps = 12.0 if active_sess == "RTH" else 35.0
-            sp_f = _opt_float(e.get("spread_bps"), min_val=0.0)
-            if sp_f is not None and sp_f > max_spread_bps:
+            if _row_is_disarmed_or_wide_spread(
+                e, max_spread_bps=12.0 if active_sess == "RTH" else None
+            ):
                 continue
             px_f = _opt_float(e.get("last_price"), min_val=10.0)
             if px_f is None:
@@ -11119,6 +11260,22 @@ def run_preset_setup_automation(
                 peak_confirmed=peak_conf,
                 natr_pct=float(natr_dec),
             )
+            mtf_sync_arg: Mapping[str, Any] | None = None
+            raw_mtf = e.get("mtf_summary")
+            if isinstance(raw_mtf, Mapping) and raw_mtf.get("mtf_sync_state"):
+                mtf_sync_arg = {"mtf_sync_state": raw_mtf["mtf_sync_state"]}
+            elif macro_regime_int == 1:
+                mtf_sync_arg = {"mtf_sync_state": "STRONG_LONG"}
+            elif macro_regime_int == -1:
+                mtf_sync_arg = {"mtf_sync_state": "STRONG_SHORT"}
+            paper_verdict = evaluate_mtf_decisive_entry(
+                e,
+                mtf_sync=mtf_sync_arg,
+                side="SHORT" if r_side in {"SHORT", "SELL", "SELL_SHORT"} else "LONG",
+                environment="PAPER",
+            )
+            if not paper_verdict["admitted"] or paper_verdict["disarm_reasons"]:
+                continue
             if side == "SELL":
                 if vu == "ALPACA" and active_sess == "OVERNIGHT":
                     continue
@@ -11192,6 +11349,7 @@ def run_preset_setup_automation(
             if min_tr_f is not None and min_tr_f <= 0.20:
                 payload["min_trailing_pct"] = round(min_tr_f, 6)
             trig_reason = {
+                **_decision_lineage(e, movers),
                 "calibrated_category": cal_c or arch,
                 "setup_signal": str(e.get("setup_signal") or cal_c or arch),
                 "liquidity_tier": e.get("liquidity_tier"),
@@ -11240,9 +11398,9 @@ def run_preset_setup_automation(
             newly_staged.append(staged_row)
             staged_syms.add(sym)
 
-    # 4. Refresh the entire tv_sota_pack/ so presets, cards, tickets & DuckDB are 100% synced.
+    # 4. Refresh the entire tv_sota_pack/ only when movers input is valid and current.
     refreshed_doc: dict[str, Any] | None = None
-    if movers_path.is_file():
+    if input_valid:
         refreshed_doc = refresh_tickets_from_paths(
             movers_path=movers_path,
             bundle_path=bundle_path if bundle_path.is_file() else None,
@@ -11251,9 +11409,19 @@ def run_preset_setup_automation(
             venue_profile=vp,
             now_utc=ts_utc,
         )
+    refreshed = refreshed_doc is not None
+    refresh_status = (
+        ("REFRESHED_EMPTY_UNIVERSE" if input_status == "VALID_EMPTY_UNIVERSE" else "REFRESHED")
+        if refreshed
+        else f"PRUNE_ONLY_{input_status}"
+    )
     final_staged = _read_json_optional(staged_path).get("presets") or []
     return {
-        "ok": True,
+        "ok": refreshed,
+        "prune_ok": True,
+        "refreshed": refreshed,
+        "input_status": input_status,
+        "refresh_status": refresh_status,
         "active_session": active_sess,
         "venue": vu,
         "venue_profile": vp,
@@ -11365,6 +11533,8 @@ def main() -> None:
             max_stage=a.max_stage,
         )
         print(json.dumps(res, indent=2))
+        if not res.get("ok"):
+            raise SystemExit(1)
         return
     doc = refresh_tickets_from_paths(
         movers_path=a.manifest_dir / "live_whole_market_movers_manifest.json",

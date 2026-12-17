@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -153,14 +154,14 @@ def test_the_tracked_google_config_passes_the_paid_contract() -> None:
     """The feasibility check of the spec: 40 cases, whole-suite worst case under the 1.00 budget."""
     suite = pf.load_paid_google_suite(pf.DEFAULT_LIVE_CONFIG, model=pf.DEFAULT_GOOGLE_MODEL_ID)
     assert len(suite.cases) == 40
-    assert suite.provider_id == "google:gemini-3.5-flash-lite"
+    assert suite.provider_id == "google:gemini-4-hydrogen"
     assert suite.max_output_tokens == 512
     assert sum(suite.case_input_bound_bytes) == 285_151
-    assert suite.suite_worst_case_usd == Decimal("0.1367453")
+    assert suite.suite_worst_case_usd == Decimal("0.5813265")
     assert suite.suite_worst_case_usd < Decimal("1.00")
-    # (285,151 x 0.30 + 40 x 512 x 2.50) / 1,000,000, with every input byte priced as a token.
+    # (285,151 x 1.50 + 40 x 512 x 7.50) / 1,000,000, with every input byte priced as a token.
     assert suite.suite_worst_case_usd == (
-        Decimal(285_151) * Decimal("0.30") + Decimal(40 * 512) * Decimal("2.50")
+        Decimal(285_151) * Decimal("1.50") + Decimal(40 * 512) * Decimal("7.50")
     ) / Decimal(1_000_000)
 
 
@@ -402,10 +403,10 @@ def test_a_rendered_prompt_above_its_priced_bound_stops_the_suite(
     pool, fake = funded_google_pool, fake_promptfoo
     real_load = pf.load_paid_google_suite
 
-    def shrunk(cfg: Path, *, model: str) -> Any:
+    def shrunk(cfg: Path, *, model: str, as_of: Any = None) -> Any:
         from dataclasses import replace
 
-        suite = real_load(cfg, model=model)
+        suite = real_load(cfg, model=model, as_of=as_of)
         return replace(suite, case_input_bound_bytes=tuple(10 for _ in suite.cases))
 
     monkeypatch.setattr(pf, "load_paid_google_suite", shrunk)
@@ -797,10 +798,17 @@ def test_subprocess_environment_is_an_allowlist(
         "DOTENV_CONFIG_PATH",
         "GEMINI_API_KEY",
     }
+    # Check the exact process environment before the interpreter can add platform keys.
+    assert (
+        set(pf.build_promptfoo_subprocess_env(provider="google", api_key=POOL_FIXTURE_GEMINI_KEY))
+        == allowed
+    )
+    startup_keys = {"LC_CTYPE"}
+    if sys.platform == "darwin":
+        startup_keys.add("__CF_USER_TEXT_ENCODING")
     for call in calls:
         env = call["env"]
-        # LC_CTYPE is set by the fake's own interpreter at start-up, not passed by the runner.
-        assert set(env) - {"LC_CTYPE"} == allowed
+        assert set(env) - startup_keys == allowed
         assert env["GEMINI_API_KEY"] == POOL_FIXTURE_GEMINI_KEY
         assert env["PATH"] == os.environ["PATH"]
         assert env["HOME"] == os.environ["HOME"]
@@ -1188,35 +1196,41 @@ def test_row_vars_are_matched_by_json_value() -> None:
     assert not pf._vars_match(None, case_vars)
 
 
-def _main_args(fake: Any, tmp_path: Path) -> list[str]:
-    return [
+def _main_args(
+    fake: Any, tmp_path: Path, *, model: str | None = None, config_path: Path | None = None
+) -> list[str]:
+    args = [
         "--daily-budget-usd",
         "1.00",
         "--live",
         "--config",
-        str(fake.config_path),
+        str(config_path or fake.config_path),
         "--output-json",
         str(tmp_path / "cli-out.json"),
     ]
+    if model is not None:
+        args.extend(["--model", model])
+    return args
 
 
 def test_cli_defaults_to_google_and_exits_zero_on_a_clean_run(
     funded_google_pool: Any,
-    fake_promptfoo: Any,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    pool, fake = funded_google_pool, fake_promptfoo
+    pool = funded_google_pool
+    fake = install_fake_promptfoo(tmp_path, config_path=pf.DEFAULT_LIVE_CONFIG)
+    monkeypatch.setattr(pf, "_require_google_http_status", lambda: None)
     monkeypatch.setenv("PATH", f"{fake.bin_path.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(pf, "_utc_now", lambda: pool.now)
-    assert pf.main(_main_args(fake, tmp_path)) == 0
+    assert pf.main(_main_args(fake, tmp_path, config_path=pf.DEFAULT_LIVE_CONFIG)) == 0
     printed = capsys.readouterr().out
     result = json.loads(printed)
     assert result["status"] == "OK"
-    assert result["provider_id"] == f"google:{MODEL}"
+    assert result["provider_id"] == "google:gemini-4-hydrogen"
     assert POOL_FIXTURE_GEMINI_KEY not in printed
-    assert fake.evaluated_ranges() == ["0:1", "1:2", "2:3"]
+    assert len(fake.evaluated_ranges()) == 40
 
 
 def test_cli_exits_non_zero_when_the_suite_stops(
@@ -1230,7 +1244,7 @@ def test_cli_exits_non_zero_when_the_suite_stops(
     monkeypatch.setenv("PATH", f"{fake.bin_path.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setattr(pf, "_utc_now", lambda: pool.now)
     fake.behave(0, mode="http_429")
-    assert pf.main(_main_args(fake, tmp_path)) == 1
+    assert pf.main(_main_args(fake, tmp_path, model=MODEL)) == 1
     assert json.loads(capsys.readouterr().out)["status"] == "STOPPED_PROVIDER_HTTP_429"
 
 
@@ -1244,7 +1258,7 @@ def test_cli_exits_two_on_a_refusal_and_prints_no_key(
     pool, fake = funded_google_pool, fake_promptfoo
     monkeypatch.setenv("PATH", f"{fake.bin_path.parent}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("GOOGLE_API_KEY", "another-key-value")
-    assert pf.main(_main_args(fake, tmp_path)) == 2
+    assert pf.main(_main_args(fake, tmp_path, model=MODEL)) == 2
     captured = capsys.readouterr()
     assert "GOOGLE_API_KEY" in captured.err
     assert "another-key-value" not in captured.err + captured.out

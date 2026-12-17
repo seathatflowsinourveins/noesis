@@ -674,10 +674,26 @@ def test_wave16_three_family_ci_workflow_contract(tmp_path: pathlib.Path) -> Non
 
     # Exercise FULL auth-check step selection across all 4 jobs:
     # genuine overrides, invalid overrides, explicit fail-closed, and optional all-available.
-    claude_auth = next(str(s["run"]) for s in claude_job["steps"] if s.get("id") == "auth-check")
-    codex_auth = next(str(s["run"]) for s in codex_job["steps"] if s.get("id") == "auth-check")
-    g_omni_auth = next(str(s["run"]) for s in gemini_omni["steps"] if s.get("id") == "auth-check")
-    g_dir_auth = next(str(s["run"]) for s in gemini_banked["steps"] if s.get("id") == "auth-check")
+    claude_auth_step = next(s for s in claude_job["steps"] if s.get("id") == "auth-check")
+    codex_auth_step = next(s for s in codex_job["steps"] if s.get("id") == "auth-check")
+    g_omni_auth_step = next(s for s in gemini_omni["steps"] if s.get("id") == "auth-check")
+    g_dir_auth_step = next(s for s in gemini_banked["steps"] if s.get("id") == "auth-check")
+    claude_auth = str(claude_auth_step["run"])
+    codex_auth = str(codex_auth_step["run"])
+    g_omni_auth = str(g_omni_auth_step["run"])
+    g_dir_auth = str(g_dir_auth_step["run"])
+    claude_static_env = {
+        k: str(v) for k, v in claude_auth_step.get("env", {}).items() if "$" not in str(v)
+    }
+    codex_static_env = {
+        k: str(v) for k, v in codex_auth_step.get("env", {}).items() if "$" not in str(v)
+    }
+    g_omni_static_env = {
+        k: str(v) for k, v in g_omni_auth_step.get("env", {}).items() if "$" not in str(v)
+    }
+    g_dir_static_env = {
+        k: str(v) for k, v in g_dir_auth_step.get("env", {}).items() if "$" not in str(v)
+    }
     assert "MODEL_INPUT:-gemini-4-neon" in g_dir_auth
 
     for tag, run_src, prov, valid_models, ok_env in (
@@ -685,22 +701,23 @@ def test_wave16_three_family_ci_workflow_contract(tmp_path: pathlib.Path) -> Non
             "claude",
             claude_auth,
             "anthropic-banked-sota",
-            ("claude-opus-5-5", "opus"),
-            {"ANTHROPIC_API_KEY": "synthetic"},
+            ("claude-opus-5-5", "opus", "opus[1m]"),
+            {**claude_static_env, "ANTHROPIC_API_KEY": "synthetic"},
         ),
         (
             "codex",
             codex_auth,
             "openai-codex",
             ("gpt-6.3-astra", "openai/gpt-6.3-astra"),
-            {"OPENAI_API_KEY": "synthetic"},
+            {**codex_static_env, "OPENAI_API_KEY": "synthetic"},
         ),
         (
             "gemini_omni",
             g_omni_auth,
             "omniroute",
-            ("gemini-4-neon", "gemini-3.8-flash"),
+            ("gemini-4-neon", "gemini-4-hydrogen"),
             {
+                **g_omni_static_env,
                 "OMNIROUTE_API_KEY": "synthetic",
                 "OMNIROUTE_BASE_URL": "https://omniroute.example.com/v1",
             },
@@ -709,8 +726,8 @@ def test_wave16_three_family_ci_workflow_contract(tmp_path: pathlib.Path) -> Non
             "gemini_direct",
             g_dir_auth,
             "google-gemini",
-            ("gemini-4-neon", "gemini-3.8-flash"),
-            {"GEMINI_API_KEY": "synthetic"},
+            ("gemini-4-neon", "gemini-4-hydrogen"),
+            {**g_dir_static_env, "GEMINI_API_KEY": "synthetic"},
         ),
     ):
         for m in valid_models:
@@ -739,6 +756,7 @@ def test_wave16_three_family_ci_workflow_contract(tmp_path: pathlib.Path) -> Non
         tmp_path,
         "claude_exp_omni_no_fb",
         {
+            **claude_static_env,
             "PROVIDER_CHOICE": "omniroute",
             "ANTHROPIC_API_KEY": "synthetic",
             "OMNIROUTE_API_KEY": "synthetic",
@@ -751,7 +769,7 @@ def test_wave16_three_family_ci_workflow_contract(tmp_path: pathlib.Path) -> Non
         claude_auth,
         tmp_path,
         "claude_exp_banked_missing",
-        {"PROVIDER_CHOICE": "anthropic-banked-sota"},
+        {**claude_static_env, "PROVIDER_CHOICE": "anthropic-banked-sota"},
     )
     assert rc == 1
     rc, _, _, _ = _run_auth_check(
@@ -760,6 +778,7 @@ def test_wave16_three_family_ci_workflow_contract(tmp_path: pathlib.Path) -> Non
         tmp_path,
         "codex_exp_omni_no_fb",
         {
+            **codex_static_env,
             "PROVIDER_CHOICE": "omniroute",
             "OPENAI_API_KEY": "synthetic",
             "OMNIROUTE_API_KEY": "synthetic",
@@ -772,7 +791,7 @@ def test_wave16_three_family_ci_workflow_contract(tmp_path: pathlib.Path) -> Non
         codex_auth,
         tmp_path,
         "codex_exp_direct_missing",
-        {"PROVIDER_CHOICE": "openai-codex"},
+        {**codex_static_env, "PROVIDER_CHOICE": "openai-codex"},
     )
     assert rc == 1
     rc, _, _, _ = _run_auth_check(
@@ -780,7 +799,7 @@ def test_wave16_three_family_ci_workflow_contract(tmp_path: pathlib.Path) -> Non
         g_omni_auth,
         tmp_path,
         "gemini_exp_omni_missing",
-        {"PROVIDER_CHOICE": "omniroute"},
+        {**g_omni_static_env, "PROVIDER_CHOICE": "omniroute"},
     )
     assert rc == 1
     rc, _, _, _ = _run_auth_check(
@@ -789,6 +808,7 @@ def test_wave16_three_family_ci_workflow_contract(tmp_path: pathlib.Path) -> Non
         tmp_path,
         "gemini_exp_omni_loopback",
         {
+            **g_omni_static_env,
             "PROVIDER_CHOICE": "omniroute",
             "OMNIROUTE_API_KEY": "synthetic",
             "OMNIROUTE_BASE_URL": "https://127.0.0.1:20128/v1",
@@ -800,18 +820,22 @@ def test_wave16_three_family_ci_workflow_contract(tmp_path: pathlib.Path) -> Non
         g_dir_auth,
         tmp_path,
         "gemini_exp_direct_missing",
-        {"PROVIDER_CHOICE": "google-gemini"},
+        {**g_dir_static_env, "PROVIDER_CHOICE": "google-gemini"},
     )
     assert rc == 1
 
     # Optional all-available skips cleanly (rc=0, has_key=false) and allows direct fallback.
-    for tag, run_src in (("c", claude_auth), ("x", codex_auth), ("g", g_omni_auth)):
+    for tag, run_src, s_env in (
+        ("c", claude_auth, claude_static_env),
+        ("x", codex_auth, codex_static_env),
+        ("g", g_omni_auth, g_omni_static_env),
+    ):
         rc, outs, log, _ = _run_auth_check(
             bash_bin,
             run_src,
             tmp_path,
             f"all_avail_skip_{tag}",
-            {"PROVIDER_CHOICE": "all-available"},
+            {**s_env, "PROVIDER_CHOICE": "all-available"},
         )
         assert rc == 0 and outs.get("has_key") == "false", f"{tag}: {log}"
     rc, outs, _, _ = _run_auth_check(
@@ -819,7 +843,7 @@ def test_wave16_three_family_ci_workflow_contract(tmp_path: pathlib.Path) -> Non
         claude_auth,
         tmp_path,
         "all_avail_claude_fb",
-        {"PROVIDER_CHOICE": "all-available", "ANTHROPIC_API_KEY": "synthetic"},
+        {**claude_static_env, "PROVIDER_CHOICE": "all-available", "ANTHROPIC_API_KEY": "synthetic"},
     )
     assert rc == 0 and outs.get("has_key") == "true" and outs.get("use_omniroute") == "false"
     rc, outs, _, _ = _run_auth_check(
@@ -827,7 +851,7 @@ def test_wave16_three_family_ci_workflow_contract(tmp_path: pathlib.Path) -> Non
         codex_auth,
         tmp_path,
         "all_avail_codex_fb",
-        {"PROVIDER_CHOICE": "all-available", "OPENAI_API_KEY": "synthetic"},
+        {**codex_static_env, "PROVIDER_CHOICE": "all-available", "OPENAI_API_KEY": "synthetic"},
     )
     assert rc == 0 and outs.get("has_key") == "true" and outs.get("use_omniroute") == "false"
 

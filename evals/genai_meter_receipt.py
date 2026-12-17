@@ -33,7 +33,12 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from evals.decimal_meter import PromptCacheTelemetry, canonicalize_genai_model_label
+from evals.decimal_meter import (
+    GenAiProvider,
+    PromptCacheTelemetry,
+    canonicalize_genai_model_label,
+    resolve_otel_genai_provider_name,
+)
 
 try:  # POSIX advisory lock; absent on Windows, where the two writers never overlap.
     import fcntl as _fcntl
@@ -49,6 +54,10 @@ RECEIPT_DIR_ENV: str = "TIER0_GENAI_METER_RECEIPT_DIR"
 DATA_ROOT_ENV: str = "TIER0_DATA_ROOT"
 OFF_HOT_PATH_EVAL_SOURCE_ID: str = "item500-catalyst-eval"
 OFF_HOT_PATH_EVAL_SOURCE_KIND: str = "provider_sync_meter"
+
+# Preserve the scheduled jobs' v1 publication policy and skip code for older live
+# readers. The current validator accepts Google receipts for offline round trips.
+GOOGLE_METER_RECEIPT_SKIPPED_REASON: str = "google_provider_not_accepted_by_live_meter_receipt"
 
 # These sets mirror the consumer's allowlists in `tier0_sota.live.performance`. A value outside
 # them makes the consumer report `identity_mismatch` or `invalid_observation`.
@@ -126,6 +135,16 @@ def compute_genai_receipt_content_sha256(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
+def genai_otel_attributes(provider: GenAiProvider, model: str) -> dict[str, str]:
+    """Keep the current provider name and the legacy system label identical on every signal."""
+    name = resolve_otel_genai_provider_name(provider)
+    return {
+        "gen_ai.provider.name": name,
+        "gen_ai.system": name,
+        "gen_ai.request.model": model,
+    }
+
+
 def build_genai_meter_observation(
     telemetry: PromptCacheTelemetry,
     *,
@@ -168,9 +187,8 @@ def build_genai_meter_observation(
         "execution_mode": execution_mode,
         "workload": workload,
         "attributes": {
-            "gen_ai.provider.name": telemetry.provider,
+            **genai_otel_attributes(telemetry.provider, model_label),
             "gen_ai.operation.name": operation_name,
-            "gen_ai.request.model": model_label,
             "tier0.genai.execution_mode": execution_mode,
             "tier0.genai.cache_ttl": telemetry.cache_ttl,
             "tier0.genai.workload": workload,
@@ -490,6 +508,7 @@ __all__ = [
     "DEFAULT_RECEIPT_MAX_AGE_SECONDS",
     "GENAI_METER_RECEIPT_FILENAME",
     "GENAI_METER_RECEIPT_SCHEMA",
+    "GOOGLE_METER_RECEIPT_SKIPPED_REASON",
     "OFF_HOT_PATH_EVAL_SOURCE_ID",
     "OFF_HOT_PATH_EVAL_SOURCE_KIND",
     "build_genai_meter_observation",

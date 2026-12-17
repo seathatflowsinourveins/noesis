@@ -2553,6 +2553,7 @@ def test_live_lane_preset_bundle_roundtrip_with_runner_and_tv_tickets(tmp_path: 
         "ranked_count": 3,
         "entries": [
             {
+                **MOVER_ADMISSION_EVIDENCE,
                 "rank": 1,
                 "symbol": "NVDA",
                 "score": 48.0,
@@ -2580,6 +2581,7 @@ def test_live_lane_preset_bundle_roundtrip_with_runner_and_tv_tickets(tmp_path: 
                 "easy_to_borrow": True,
             },
             {
+                **MOVER_ADMISSION_EVIDENCE,
                 "rank": 2,
                 "symbol": "AMD",
                 "score": 32.0,

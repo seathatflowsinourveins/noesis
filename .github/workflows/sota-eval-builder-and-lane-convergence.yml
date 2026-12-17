@@ -1,0 +1,191 @@
+# Offline PR / Eval-Builder / Lane-Specific SOTA Convergence Gate (Wave 36B)
+# Keyless, deterministic, fail-closed: zero paid LLM API calls, zero live execution,
+# 100% 40-char SHA-pinned actions, step-security/harden-runner, minimal read-only permissions.
+
+name: SOTA Eval-Builder & Lane Convergence Gate
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - ".github/workflows/**"
+      - "src/**"
+      - "docs/**"
+      - "policy/**"
+      - "evals/**"
+      - "scripts/**"
+      - "REVIEW.md"
+      - "**/REVIEW.md"
+      - ".claude/commands/**"
+      - "LLM_HARNESS_MANIFEST.json"
+      - "upstream-map.toml"
+      - "tests/test_wave36_zero_legacy_and_eval_builder_ci.py"
+      - "tests/test_api_bank_scaffolding.py"
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/**"
+      - "src/**"
+      - "docs/**"
+      - "policy/**"
+      - "evals/**"
+      - "scripts/**"
+      - "REVIEW.md"
+      - "**/REVIEW.md"
+      - ".claude/commands/**"
+      - "LLM_HARNESS_MANIFEST.json"
+      - "upstream-map.toml"
+      - "tests/test_wave36_zero_legacy_and_eval_builder_ci.py"
+      - "tests/test_api_bank_scaffolding.py"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sota-eval-builder-lane-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+
+env:
+  PYTHONDONTWRITEBYTECODE: "1"
+  LIVE_EXECUTION_ENABLED: "false"
+  DOTENV_PATH: "/dev/null"
+  UV_NO_ENV_FILE: "1"
+
+jobs:
+  offline-zero-legacy-and-lane-convergence:
+    name: Offline Zero-Legacy Ratchet & Lane Upstream Convergence
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.11"
+          enable-cache: true
+          save-cache: false
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync locked environment
+        run: uv sync --frozen --no-progress
+
+      - name: Verify immutable risk kernel SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847  src/tier0_sota/risk.py" | sha256sum --check --status
+
+      - name: Run zero-legacy ratchet & workflow security contract tests (normal and -O)
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-sync pytest -q tests/test_wave36_zero_legacy_and_eval_builder_ci.py
+          uv run --no-sync python -O -m pytest -q tests/test_wave36_zero_legacy_and_eval_builder_ci.py
+
+      - name: Verify lane-specific SOTA upstream wiring (auto-enables W27 contract when present)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f "evals/lane_upstream_wiring/verify_lane_wiring.py" ]; then
+            uv run --no-sync python -B -m evals.lane_upstream_wiring.verify_lane_wiring --check
+          else
+            uv run --no-sync python -B scripts/sync_manifest.py --check
+            uv run --no-sync python -B -c "import pathlib, tomllib; data = tomllib.loads(pathlib.Path('upstream-map.toml').read_text(encoding='utf-8')); print(f'UPSTREAM_MAP_OK keys={len(data)}')"
+          fi
+
+  offline-eval-builder-benchmark-gate:
+    name: Offline /eval-builder & Banked-API Governance Harness
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner (egress audit)
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.13.11"
+          enable-cache: true
+          save-cache: false
+          cache-dependency-glob: "uv.lock"
+
+      - name: Sync locked environment
+        run: uv sync --frozen --no-progress
+
+      - name: Run offline banked-API & Promptfoo frontier governance tests (normal and -O)
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-sync pytest -q tests/test_api_bank_scaffolding.py tests/test_wave36_zero_legacy_and_eval_builder_ci.py
+          uv run --no-sync python -O -m pytest -q tests/test_api_bank_scaffolding.py tests/test_wave36_zero_legacy_and_eval_builder_ci.py
+
+      - name: Validate offline /eval-builder corpus contract (W26-compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          uv run --no-sync python -B - <<'PYEOF'
+          import json
+          from pathlib import Path
+
+          root = Path(".")
+          if not (root / "REVIEW.md").is_file():
+              raise SystemExit("Root REVIEW.md missing")
+          promptfoo_cases = root / "evals" / "promptfoo_live" / "cases.json"
+          cases = json.loads(promptfoo_cases.read_text(encoding="utf-8"))
+          if not isinstance(cases, list) or len(cases) < 40:
+              raise SystemExit(
+                  f"Expected >=40 Promptfoo cases, got {type(cases).__name__} "
+                  f"len={len(cases) if isinstance(cases, list) else -1}"
+              )
+          for idx, item in enumerate(cases):
+              if not isinstance(item, dict) or not isinstance(item.get("vars"), dict):
+                  raise SystemExit(f"Malformed Promptfoo case at index {idx}")
+              if not isinstance(item["vars"].get("packet_json"), str):
+                  raise SystemExit(f"Missing packet_json string at Promptfoo case index {idx}")
+
+          w26_dir = root / "evals/pr_review_eval"
+          if w26_dir.is_dir():
+              for req in ("cases.json", "promptfooconfig.yaml", "grade_pr_review.cjs", "offline_provider.cjs"):
+                  if not (w26_dir / req).is_file():
+                      raise SystemExit(f"Missing W26 /eval-builder asset: {req}")
+              pr_cases = json.loads((w26_dir / "cases.json").read_text(encoding="utf-8"))
+              if not isinstance(pr_cases, list) or len(pr_cases) < 10:
+                  raise SystemExit(
+                      f"Expected >=10 /eval-builder cases, got "
+                      f"{len(pr_cases) if isinstance(pr_cases, list) else -1}"
+                  )
+              verdicts = [
+                  case.get("vars", {}).get("expected_verdict")
+                  for case in pr_cases
+                  if isinstance(case, dict)
+              ]
+              if verdicts.count("FIND_BUG") < 5 or verdicts.count("CLEAN_NO_P0_P1") < 5:
+                  raise SystemExit(
+                      f"Imbalanced W26 /eval-builder corpus: "
+                      f"FIND_BUG={verdicts.count('FIND_BUG')} "
+                      f"CLEAN_NO_P0_P1={verdicts.count('CLEAN_NO_P0_P1')}"
+                  )
+              print(f"EVAL_BUILDER_W26_CORPUS_OK cases={len(pr_cases)}")
+          else:
+              print(f"EVAL_BUILDER_PRE_W26_BASELINE_OK promptfoo_cases={len(cases)}")
+          PYEOF

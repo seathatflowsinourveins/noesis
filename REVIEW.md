@@ -57,13 +57,27 @@ Never conflate the following four distinct review states; each requires its own 
 
 ## Historical Catch Checklist (Real PR Regressions)
 
-Reviewers MUST explicitly probe these empirically caught regression classes whenever touching related subsystems:
+Reviewers MUST explicitly probe these empirically caught regression classes whenever touching related subsystems. This applies to all human and opposite-family reviewers.
+
+For each affected item, `/code-review` must trace the decision to its consumer and `/eval-builder` must exercise both a passing case and a failing boundary case. Record the observed result and the fixture or test that proves it.
 
 1. **Vendored Skill Quarantine & Settings Parity (`#403`):** Check `.claude/skills/` for execute bits (`& 0o111`), `__init__.py` shadow packages, `UPSTREAM_SKILLS_LOCK.json` `dir_sha256` drift, and `Edit`/`Write(src/tier0_sota/risk.py)` + `mcp__alpaca-live__*` `deny` parity.
 2. **XNYS Calendar Non-Session Double-Advance (`#408`):** On weekend/holiday dates, verify `next_xnys_trading_day()` advances once (`date_to_session(..., direction="next")`), never twice.
 3. **SSR Expiry Precedence, RTH-Only Triggers & Rule 612 Grid (`#408`):** Verify explicit `ssr_active_until_date` beats stale `ssr_active=True`, malformed dates fail closed even without `ssr_active`, earlier-today RTH `-10.0%` drops survive into `AFTER_HOURS` while AH/PM-only or `09:29` bars never trigger Rule 201, exact `Decimal` avoids `-9.999999999999998` drift, and `$0.9999 -> $1.00` is allowed while `$1.011 >= $1.00` is refused off-grid.
 4. **Corrupt Ledger, Manifest Truncation & Repeg Freshness (`#408`):** Verify duplicate/case-duplicate/blank JSON keys, trailing date garbage, explicit `"ssr_active_symbols": null`, and missing/stale (`> 5s`) post-fetch NBBO timestamps on active SSR short repegs all fail closed without `[:10]` truncation, and live repeg checks shared `evidence_dir`.
 5. **IBKR Session Rollover & Closed-Pause Coverage (`#408`):** Verify synthetic stops armed in `EARLY` roll into `OVERNIGHT` (`SMART` + `outsideRth=True`) when `session=None`, and `03:50–04:00 ET` closed pause marks `synthetic_exit_route_verified=False` (`unprotected_shares_count > 0`).
+6. **All-market 5-pillar ranker and 11-GICS display (`#421`):** Compare Polars and DuckDB ranks across the full cohort, including ties and unmapped symbols. Apply display limits after ranking. FINOS Tab 6 must retain all 11 sectors, empty sectors and any `UNMAPPED` row, with `order_eligible=False` throughout.
+7. **9-state quote integrity and causal AVWAP provenance (`#423`):** Admit only fresh two-sided or locked books. Keep bid-only, ask-only, crossed, absent, stale-quote, stale-trade and LULD/halted cases in signed diagnostics only. Compare Pine, bridge and ticket labels across the 21:00 ET BOATS to SIP 23x5 handoff. A session VWAP proxy or a different scan’s observation must never qualify as true anchored VWAP.
+8. **Paper Farm structural disarms and entry lifetime (`#425`):** A high confidence score must never override a structural disarm. Apply the `H130` reverse-entry exemption to the per-symbol, same-session entry cap only when the latest eligible close is on the opposite side and the same NY date. Reject future, prior-date and superseded closes. Preserve the resting entry’s original 4s TTL and collar across every re-peg, including an unchanged final price.
+9. **Causal conformal disarm and shrink-only sector sizing (`#427`):** Keep MAPIE training and calibration intervals ordered, disjoint and inside the fit cutoff. Disarm when the lower bound is at or below twice round-trip cost. Require the `skfolio`/`arch` multiplier to stay in `[0,1]` and use `Decimal` with `ROUND_DOWN` so gross exposure never exceeds remaining headroom. Invalid fits must invalidate prior budgets.
+10. **Causal decision lineage and shared budgets (Wave 24):** Replay the exact evidence available at decision time. Reject future-clock quotes, and filter `known_at_ns` before ranking so a later observation cannot displace an eligible symbol. Exercise the cross-job pool daily cap with two jobs sharing a ledger, including outstanding reservations, an exact-cap pass and a one-unit overrun refused before any provider call.
+
+## Adversarial Sentinel Rubric & Decisive->Cautious Cross-Family Ordering
+
+- **Risk, Lossless & Zero-Self-Invention Guardrails:** Verify `src/tier0_sota/risk.py` byte-immutability (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`), `LIVE_EXECUTION_ENABLED="false"`, zero banned libraries (`ib_async`, `TA-Lib`, `pandas-ta-classic`, `quantstats`, custom Plotly/Altair/`mo.md`, `vectorbt`, CDP `:9223`), zero self-invented parsers, zero lagging MTF pre-entry gates blocking seconds-0 ignition, and zero active legacy/sunset model defaults (`gemini-3.8-flash`, `gemini-3.5-flash-lite`, `claude-sonnet-4-5-20250929`, `gpt-5-mini`).
+- **Big Five Low-Openness / Low-Agreeableness Sentinel Persona:** Reviewers adopt a strictly skeptical, evidence-first posture — zero rubber-stamping, zero "looks good" praise, zero accepting author prose without verifying exact disk bytes, test executions, and edge cases. Every PASS requires verbatim command output; every defect cites exact `file:line` and counterexample.
+- **Decisive->Cautious Cross-Family Ordering:** Run fast decisive implementation/first-pass review on Seat 1 (`GPT-6.3-Astra` or `Gemini 4 Neon`), followed strictly by an **opposite-family** cautious Sentinel reviewer (`Claude Opus 5.5` or `Gemini 4 Neon`, `author_family != reviewer_family`).
+- **Deterministic `protect-main.json` Merge Checks (`0` Paid LLM Calls):** Required GitHub branch-protection checks stay 100% deterministic and offline/keyless (`Quality, AST, Formal Risk & Manifest Gate`, `Lockfile No-Downgrade & Compose Config Proof`, `gitleaks`, `Trivy`, `zizmor`, offline Promptfoo) so forks and offline runs never flake on API billing.
 
 ## Required Verification Gates Before Approval
 
@@ -83,3 +97,23 @@ gitleaks detect --no-git --source . --config .gitleaks.toml --no-banner
 ```
 
 - Expect `risk.py` SHA `ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`, `SYNC_MANIFEST_CHECK_OK=1`, `zensical --strict` `0` issues, `Z3_FORMAL_RISK_PROOFS_UNSAT_OK=1`, `pine-ci` & `tv-e2e` `100%` green, `AST_GREP_RC=0`, `actionlint RC=0`, `zizmor 0` findings, `gitleaks 0` leaks, and `0` pytest failures on affected suites.
+
+## Native CLI Review & /eval-builder Benchmark Corpus
+
+Use the opposite model family for each PR. These three read-only Unix diff reviews default to `origin/main`. For stacked work, pass the trusted parent branch as the last argument. Before starting a reviewer, each recipe rejects protected paths and runs Gitleaks on the merge base’s `REVIEW.md` and the committed diff through `HEAD`. Changes to the rubric in the PR are part of the patch.
+
+```bash
+just review-claude
+just review-fable
+just review-codex-diff
+```
+
+- Use `just review-claude` for routine review. Reserve `just review-fable` for critical risk, causality or CI changes. Check usage first and keep total Claude usage **<= 50% of the weekly Fable budget**.
+- Both print reviews pipe that rubric and diff to `env -u ANTHROPIC_API_KEY claude --model <model> --effort medium --strict-mcp-config --mcp-config '{"mcpServers":{}}' --tools "" --no-session-persistence -p`. The models are `claude-opus-5-5` and `claude-fable-5-2`, respectively. For interactive review, use `/code-review` in Claude Code.
+- For Claude-authored PRs, `just review-codex-diff` requires a clean worktree, including untracked files. It runs native `codex exec` with `-m gpt-6.3-astra`, a read-only sandbox and MCP disabled, using `review --base <base>`. The existing file-output commands remain `just codex-review <out> <prompt>` and its alias `just review-codex <out> <prompt>`.
+
+### Interactive benchmark setup
+
+`just review-eval-builder` opens an interactive Claude Code session on Unix with normal tool permissions. It takes no base and performs no diff review or Gitleaks preflight. For benchmark parity, check that `claude --version` reports Claude Code 2.1.347. The recipe launches `env -u ANTHROPIC_API_KEY -u DISABLE_TELEMETRY -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC claude --model claude-opus-5-5` on `PATH`. Enter `/eval-builder` and pair each regression with its fix and a failing boundary case.
+
+Benchmark PRs are **#403, #406, #408, #415, #418, #421, #423, #425, #427**.
