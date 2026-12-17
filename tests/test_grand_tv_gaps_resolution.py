@@ -851,3 +851,75 @@ def test_sdk_overnight_halt_and_bounded_rejection_sample(tmp_path, monkeypatch):
 def test_schema_bytes_use_current_pydantic_contract():
     schema = tv_pub.SubMinuteAlertReceipt.model_json_schema()
     assert schema == json.loads((Path(tv_pub.__file__).parent / tv_pub.SECONDS_SCHEMA).read_bytes())
+
+
+def test_w47b_single_ssot_in_memory_grader_parity_and_dead_helper_retirement(tmp_path: Path):
+    """Verify single-SSOT grade_packets_in_memory parity with WAL grader and dead helper removal."""
+    from tier0_sota.live import after_alert_manifest as live_aam
+    from tier0_sota.live.durable_alert_grader import (
+        DurableAlertBatchGrader,
+        PostAlertGradedVerdict,
+        classify_r5_deterministic_offline,
+        grade_packets_in_memory,
+    )
+
+    assert not hasattr(live_aam, "_parse_utc_iso")
+    assert not hasattr(aam, "DetPreGate")
+
+    t0 = datetime(2026, 12, 8, 15, 0, tzinfo=UTC)
+    pkt_ok = _make_packet(case_id="PARITY_OK", symbol="NVDA", bar_ts_utc=t0)
+    pkt_unconf = _make_packet(
+        case_id="PARITY_BLOCK", symbol="AMD", bar_ts_utc=t0, barstate_isconfirmed=False
+    )
+    payloads = [pkt_ok, pkt_unconf]
+
+    mem_verdicts = grade_packets_in_memory(payloads=payloads, mode="prospective_paper")
+    wal_grader = DurableAlertBatchGrader(
+        tmp_path / "parity.sqlite",
+        mode="prospective_paper",
+        classifier=classify_r5_deterministic_offline,
+    )
+    wal_report = wal_grader.grade_batch(workflow_id="wf_parity", payloads=payloads)
+
+    assert len(mem_verdicts) == len(wal_report.verdicts) == 2
+    for v_mem, v_wal in zip(mem_verdicts, wal_report.verdicts, strict=True):
+        assert v_mem.case_id == v_wal.case_id
+        assert v_mem.verdict == v_wal.verdict
+        assert v_mem.pregate_bypass == v_wal.pregate_bypass
+        assert v_mem.order_eligible is False
+        assert v_mem.r5_sha256 == v_wal.r5_sha256
+        assert v_mem.reason_codes == v_wal.reason_codes
+        assert v_mem.rationale == v_wal.rationale
+
+    # Fail closed on custom classifier returning mismatched case_id or pregate_bypass=True
+    def _bad_case_clf(_p):
+        return PostAlertGradedVerdict(
+            verdict="ADMIT_HIGH_PF_FOLLOWTHROUGH",
+            order_eligible=False,
+            rationale="wrong case id",
+            pregate_bypass=False,
+            case_id="WRONG_CASE",
+        )
+
+    with pytest.raises(ValueError, match="mismatched case_id"):
+        grade_packets_in_memory(
+            payloads=[pkt_ok], mode="prospective_paper", classifier=_bad_case_clf
+        )
+
+    def _bad_bypass_clf(p):
+        return PostAlertGradedVerdict(
+            verdict="ADMIT_HIGH_PF_FOLLOWTHROUGH",
+            order_eligible=False,
+            rationale="illegal pregate_bypass",
+            pregate_bypass=True,
+            case_id=p.case_id,
+        )
+
+    with pytest.raises(ValueError, match="pregate_bypass=False"):
+        aam.build_alert_after_performance_manifest(
+            [aam.AlertAfterEventInput(packet=pkt_ok, entry_price_ref=Decimal("100"))],
+            [],
+            mode="prospective_paper",
+            generated_at_utc=t0 + timedelta(minutes=10),
+            classifier=_bad_bypass_clf,
+        )

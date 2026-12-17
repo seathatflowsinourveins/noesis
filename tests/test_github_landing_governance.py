@@ -4749,1064 +4749,194 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "schema_version": "tier0.test-durations-provenance.v2",
     "source_mode": "main_push_green_plus_local_delta",
     "base_anchor": {
-        "checkout_sha": "1e9c4205b83c84fccb806dd5a34870d5fe0ccc36",
-        "completed_at": "2026-12-17T14:41:51Z",
-        "conclusion": "success",
-        "event": "push",
-        "expected_shard_count": 10,
-        "head_branch": "main",
-        "head_sha": "1e9c4205b83c84fccb806dd5a34870d5fe0ccc36",
-        "junit_artifacts": {
-            "junit-shard-1": {
-                "artifact_id": 17127972347,
-                "classed_node_count": 1085,
-                "job_conclusion": "success",
-                "job_id": 154386737670,
-                "shard_index": 1,
-                "shard_pairs_sha256": (
-                    "890c81a03271b0e564ae1eec77025bf46afd3e798c10ff37a1bc2031b120a2ec"
-                ),
-                "source_run_id": 50076711146,
-                "xml_sha256": "e3a5f7c6f69107b85eef9e13420a9b9ab4ffbdb78092a5d5602bc08b47201422",
-                "zip_sha256": "30543959cb7bf17478d81493edce0e0d135ee6618674386e00d593bc075265fe",
-            },
-            "junit-shard-10": {
-                "artifact_id": 17127784256,
-                "classed_node_count": 1089,
-                "job_conclusion": "success",
-                "job_id": 154386737769,
-                "shard_index": 10,
-                "shard_pairs_sha256": (
-                    "1c5f2fedaae8e9b45c60390e0a6022b5c87242a5ed2d2d1c667a10b2afb0a46d"
-                ),
-                "source_run_id": 50076711146,
-                "xml_sha256": "6e1d100dd77bdc3c3abacf6b6fcab43689c378bbe807c998f41b401d68eaef6a",
-                "zip_sha256": "485caeb5f525b6e03050e56de71ded0a7712aa4dfda9bd1fafcfa3f6fce69659",
-            },
-            "junit-shard-2": {
-                "artifact_id": 17128161940,
-                "classed_node_count": 1088,
-                "job_conclusion": "success",
-                "job_id": 154386737811,
-                "shard_index": 2,
-                "shard_pairs_sha256": (
-                    "e84596e7394e7ce735b8a78d6e0fcc39daa815ab62aad8774a5d19975cfeddd7"
-                ),
-                "source_run_id": 50076711146,
-                "xml_sha256": "702415c47afcd027a737041568c3d51f6f54d4cdecb7d7013e86a286ad914311",
-                "zip_sha256": "02651023de4a6adf763cdeb36d35f615fd3e4a205243d194b921dedd36daca60",
-            },
-            "junit-shard-3": {
-                "artifact_id": 17127504847,
-                "classed_node_count": 1088,
-                "job_conclusion": "success",
-                "job_id": 154386737793,
-                "shard_index": 3,
-                "shard_pairs_sha256": (
-                    "1a22c03b346c426c75902117eed838459a692c12f9950cf05230ae6020fc9cd4"
-                ),
-                "source_run_id": 50076711146,
-                "xml_sha256": "c79cb401cb33ce7aa0fafd5d7a05a5133e5cbf447af1d0175a435884ed8b4618",
-                "zip_sha256": "fd299b727bd20848d77e22014848daf365b8ec3bfc0c09a508979005c7c15d91",
-            },
-            "junit-shard-4": {
-                "artifact_id": 17126738482,
-                "classed_node_count": 1088,
-                "job_conclusion": "success",
-                "job_id": 154386737537,
-                "shard_index": 4,
-                "shard_pairs_sha256": (
-                    "d0a6966e2d77a6a4b48a4aca21e7c855c3aa3bac7fe80d7de47cd1f5676fe21c"
-                ),
-                "source_run_id": 50076711146,
-                "xml_sha256": "a8e20aa666bb11e6298b4ac760e76e40b7ceeae5694601e22d34f7c803d518a2",
-                "zip_sha256": "1421eaf484bc0233047ef43721bfff25d2ecb9696618261cb3395217e86eae6b",
-            },
-            "junit-shard-5": {
-                "artifact_id": 17126748994,
-                "classed_node_count": 1089,
-                "job_conclusion": "success",
-                "job_id": 154386737800,
-                "shard_index": 5,
-                "shard_pairs_sha256": (
-                    "c9f60543009713b81524110396f807243b096a71249017297ce9c0f4000df15a"
-                ),
-                "source_run_id": 50076711146,
-                "xml_sha256": "3e45cacc35a076deeced1241759aae4b2761a60c17691137fce70019a30bf471",
-                "zip_sha256": "33631e2cb1a16ec13807579e4631cda14fdb252c8b961d3e671c056546ac1d4d",
-            },
-            "junit-shard-6": {
-                "artifact_id": 17125989596,
-                "classed_node_count": 1089,
-                "job_conclusion": "success",
-                "job_id": 154386737681,
-                "shard_index": 6,
-                "shard_pairs_sha256": (
-                    "e876f3a81b13ed6a2549a32384a6a3260dd154928b9f739be43dc2ff42cffadd"
-                ),
-                "source_run_id": 50076711146,
-                "xml_sha256": "147345dfd4ed700173b90f36866647118f22d95859165156759975ee337129bc",
-                "zip_sha256": "d393690ff99a64b6952b6f53e4032a160361a2d6c74992e6c5a1d5f75c945cb2",
-            },
-            "junit-shard-7": {
-                "artifact_id": 17126074835,
-                "classed_node_count": 1089,
-                "job_conclusion": "success",
-                "job_id": 154386737736,
-                "shard_index": 7,
-                "shard_pairs_sha256": (
-                    "e7159995d4015310104d74be5005e74b76b9397e89fc0d2065d9fab63b4577f8"
-                ),
-                "source_run_id": 50076711146,
-                "xml_sha256": "3c2f2b69fb672df1a1471955f285f7337ceb67b94b4710f4aa0119201377dad1",
-                "zip_sha256": "52602e939debcdc50839033a8893226cd40d56e855ef1714514b063f1e0de08e",
-            },
-            "junit-shard-8": {
-                "artifact_id": 17127518963,
-                "classed_node_count": 1164,
-                "job_conclusion": "success",
-                "job_id": 154386737965,
-                "shard_index": 8,
-                "shard_pairs_sha256": (
-                    "e99a3761c5a3476b29995d7c465b805149f55018686e3f7bc82eebe95db29842"
-                ),
-                "source_run_id": 50076711146,
-                "xml_sha256": "d2f6d87f12c5dfb5a0779be0b49c93eec950ded438bd0b869ce08611d12880ca",
-                "zip_sha256": "772cd75dd158f21d5f4d34c239cc8537a140078fa6959d5131d38a7489185df5",
-            },
-            "junit-shard-9": {
-                "artifact_id": 17128206865,
-                "classed_node_count": 1089,
-                "job_conclusion": "success",
-                "job_id": 154386737777,
-                "shard_index": 9,
-                "shard_pairs_sha256": (
-                    "2ddbbadd6034095d35849a0437e893eb04c0b5c6b36a5ac94429dc2b86bb08d7"
-                ),
-                "source_run_id": 50076711146,
-                "xml_sha256": "1d9385977f45c5ee29e61ce223f9d08933295b48e89df65ba59c385b796faa5c",
-                "zip_sha256": "89b510f42d548c3d8d6ba2cccd9e1f0cc7bfa4bb743a0a0df07aed826e147d47",
-            },
-        },
-        "pair_count": 10958,
-        "pairs_sha256": "59c7bbd9eb583797718e9d53f2b6c590936e6d4b5d2eb6cf3b5ca2a8e99a9306",
-        "provenance_sha256": "911b7463d4439b3e5babd4e35324448c047bb75476e878b9dfaa55bc2d1dd176",
-        "run_attempt": 1,
-        "run_id": 50076711146,
         "schema_version": "tier0.test-durations-provenance.v2",
         "source_mode": "main_push_green",
-        "tree_sha": "49b21c13f12e3935e90389bd2cfb8bc8b8050221",
         "workflow_file": ".github/workflows/ci.yml",
+        "event": "push",
+        "head_branch": "main",
+        "conclusion": "success",
+        "run_id": 50122986174,
+        "run_attempt": 1,
+        "head_sha": "14931239a6ecde47598b853f1e74159c815ebc6d",
+        "checkout_sha": "14931239a6ecde47598b853f1e74159c815ebc6d",
+        "tree_sha": "a859f596ad5a2be19a8c45aeb475530f7ab8388b",
+        "completed_at": "2026-12-17T18:20:46Z",
+        "expected_shard_count": 10,
+        "pair_count": 11177,
+        "pairs_sha256": "65bea9a7e487af0ee857957b612754927d3ccc431c064f4ffa49a05ebbc7b085",
+        "junit_artifacts": {
+            "junit-shard-1": {
+                "source_run_id": 50122986174,
+                "shard_index": 1,
+                "job_id": 154550106251,
+                "job_conclusion": "success",
+                "artifact_id": 17147049443,
+                "zip_sha256": "a991f55a5cde851e061e288e94c1bf2c6eaeb0a309a7af034fcf21e24ef0e265",
+                "xml_sha256": "3bd9bf7036187d6221948415cc1cd56e9bc8f06b4eca61ae39f700ea635f0e24",
+                "classed_node_count": 1111,
+                "shard_pairs_sha256": (
+                    "65730f36b8f0dfb33dac9af2a6b2af2dd3766d5669d2fa0e093f2fd6898bae07"
+                ),
+            },
+            "junit-shard-2": {
+                "source_run_id": 50122986174,
+                "shard_index": 2,
+                "job_id": 154550106168,
+                "job_conclusion": "success",
+                "artifact_id": 17148472557,
+                "zip_sha256": "1892a8b0d9c9df6aa424a903225457f860890746b85a5fc0e1db043873ae4b1c",
+                "xml_sha256": "8a6222e94ebfc38fd00d022312d305704a739efd3fa8393f585a7737f1616bfb",
+                "classed_node_count": 1114,
+                "shard_pairs_sha256": (
+                    "64e1128e8449652feff7f9368d23e349123fb0bf8721294424deec6d06e7602b"
+                ),
+            },
+            "junit-shard-3": {
+                "source_run_id": 50122986174,
+                "shard_index": 3,
+                "job_id": 154550106032,
+                "job_conclusion": "success",
+                "artifact_id": 17148202500,
+                "zip_sha256": "b70105716c8dbe38f31c5a36bce1d3ea0d6e3b50d6919819f1bb10f71761b60e",
+                "xml_sha256": "80691338178e3ad85c23db230d00d77fe968eef78fb0c524189da813aafdafa8",
+                "classed_node_count": 1114,
+                "shard_pairs_sha256": (
+                    "429cc829a983c646ccc3bc1e37ca615198f86e18f40aeeb5ec2428f0dd956fd9"
+                ),
+            },
+            "junit-shard-4": {
+                "source_run_id": 50122986174,
+                "shard_index": 4,
+                "job_id": 154550106280,
+                "job_conclusion": "success",
+                "artifact_id": 17147004380,
+                "zip_sha256": "8c28088b39d40c01ca2037f9e2528606a8edc57d589486bc59ed2fef6900af24",
+                "xml_sha256": "1af3de7a8691d4522ac49dc22677b25604cfbf8d9dd3be3303ce4748067d8957",
+                "classed_node_count": 1113,
+                "shard_pairs_sha256": (
+                    "22313b88273426e2f2fd04f0a322cb6e03d282b1ced8ae07855e3d042d597fdb"
+                ),
+            },
+            "junit-shard-5": {
+                "source_run_id": 50122986174,
+                "shard_index": 5,
+                "job_id": 154550106091,
+                "job_conclusion": "success",
+                "artifact_id": 17148467130,
+                "zip_sha256": "21ac622f7f1a3b17576eb4cb3878e119e770b7ec49ae813c784c905aef7ed23f",
+                "xml_sha256": "25adee1f2a40756c905bfead8c07678545dd44fafa354b6305ed4541efe8b986",
+                "classed_node_count": 1115,
+                "shard_pairs_sha256": (
+                    "92d4b1439b3a94777dbb847cf9bda25eeae1611993871286b84c011272aa63c7"
+                ),
+            },
+            "junit-shard-6": {
+                "source_run_id": 50122986174,
+                "shard_index": 6,
+                "job_id": 154550105988,
+                "job_conclusion": "success",
+                "artifact_id": 17150210882,
+                "zip_sha256": "c3bb2ad75a31ea16cf10d45f6fba775be4916f59d42fb278f0f70f680e409a0a",
+                "xml_sha256": "09ffe9fbbcdb2ffefe49faab0b7c76aebbf9f13c85d45155ae14ce80b0f929ce",
+                "classed_node_count": 1115,
+                "shard_pairs_sha256": (
+                    "75794e5696f5e97bd6f8a573ab0235a0246e8e855d8d8d6e784d82f071c63803"
+                ),
+            },
+            "junit-shard-7": {
+                "source_run_id": 50122986174,
+                "shard_index": 7,
+                "job_id": 154550106291,
+                "job_conclusion": "success",
+                "artifact_id": 17149685577,
+                "zip_sha256": "ee7e34255c5d16d9e1f12558109f1a69585f364d54d80fed72cbb25f1d88677c",
+                "xml_sha256": "40c17a014915773636656e07230fc688dd48f62485469d326eefffd557bb2693",
+                "classed_node_count": 1115,
+                "shard_pairs_sha256": (
+                    "20f4ce812e4c623878db533d8341c80026e0799e4d48bdec42a00411c27c5fc4"
+                ),
+            },
+            "junit-shard-8": {
+                "source_run_id": 50122986174,
+                "shard_index": 8,
+                "job_id": 154550106069,
+                "job_conclusion": "success",
+                "artifact_id": 17149615808,
+                "zip_sha256": "b83bc0c177572e6f361309376bf5077e47453681fbecc5f5f0637ad5f30efc28",
+                "xml_sha256": "830e144986dd9e2bd25b4c851b9d6034091cf9840deaf1d2fc3113510df50021",
+                "classed_node_count": 1150,
+                "shard_pairs_sha256": (
+                    "2114885eedd3d0ecd59bb050954f655c371b6225d0dfdc24b24e4824f16edc31"
+                ),
+            },
+            "junit-shard-9": {
+                "source_run_id": 50122986174,
+                "shard_index": 9,
+                "job_id": 154550106247,
+                "job_conclusion": "success",
+                "artifact_id": 17150031300,
+                "zip_sha256": "37013b9a555d42b10a274ce16879195e8e5b2cd614f472529eb27495049d5267",
+                "xml_sha256": "528d3ed76610fa8c229ad2a756fce9852f1ae9289d3d5f4d14aefbced742345d",
+                "classed_node_count": 1115,
+                "shard_pairs_sha256": (
+                    "55b2e2457a28018fa25eec41dca5374c695128d390dd9aefe490668cf60fed62"
+                ),
+            },
+            "junit-shard-10": {
+                "source_run_id": 50122986174,
+                "shard_index": 10,
+                "job_id": 154550106191,
+                "job_conclusion": "success",
+                "artifact_id": 17147509593,
+                "zip_sha256": "996fd63dc52d264f1d5b193e45af8ab1f8776ef0767c78142d8cfb856833a45e",
+                "xml_sha256": "8bd8ecc9143e2746989f6eea0b14873e87a173c587b631d82fd7eba5450f7526",
+                "classed_node_count": 1115,
+                "shard_pairs_sha256": (
+                    "3fd520b1219c0c66a6d2b416bb1193920ed7ec5f7be685eaf31fdd3420c02278"
+                ),
+            },
+        },
+        "provenance_sha256": "db0e66e23f0cbc52271b45521a0814d0e899856081ab2efbc8cb74f58e2432b2",
     },
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T17:21:13Z",
-        "base_pair_count": 10958,
-        "base_pairs_sha256": "59c7bbd9eb583797718e9d53f2b6c590936e6d4b5d2eb6cf3b5ca2a8e99a9306",
-        "unchanged_pair_count": 10958,
+        "measured_at": "2026-12-17T18:55:18Z",
+        "base_pair_count": 11177,
+        "base_pairs_sha256": "65bea9a7e487af0ee857957b612754927d3ccc431c064f4ffa49a05ebbc7b085",
+        "unchanged_pair_count": 11177,
         "added_node_ids": [
             (
-                "tests/test_sip_alert_outcome_capture.py::test_immutable_safety_locks_and_risk_"
-                "kernel_sha256"
+                "tests/test_grand_tv_gaps_resolution.py::test_w47b_single_ssot_in_memory_grader"
+                "_parity_and_dead_helper_retirement"
             ),
             (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_1_four_duckdb_tables_sql_hold"
-                "out_checks_immutability_and_parquet_mirror"
+                "tests/test_wave39_midpoint_passive_shadow.py::test_adr0026_cold_import_stays_f"
+                "ree_of_hftbacktest_and_pandera"
             ),
             (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_1_p1_10_alpaca_adapter_same_d"
-                "ay_ssr_and_stale_daily_session_gap"
+                "tests/test_wave39_midpoint_passive_shadow.py::test_hftbacktest_rust_queue_late"
+                "ncy_and_subpenny_reconciliation"
             ),
             (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_1_p1_3_entry_quote_invariants"
-                "_freshness_recheck_and_event_id_match"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_1_p1_4_parent_alert_id_side_b"
-                "inding_no_dangling_fallback"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_1_p1_5_p1_6_p1_8_p1_12_shared"
-                "_store_bars_watermark_short_gate_and_ffill"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_1_token_bucket_sliding_60s_wi"
-                "ndow_never_exceeds_10_rpm"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_2_end_to_end_capture_then_eva"
-                "luate_no_injected_exit_quotes_jbl_gap"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_2_integer_share_floors_forbid"
-                "_fractional_splits"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_2_jbl_35bp_vs_track2_50bp_rec"
-                "overy_short_mirror_and_cost_aware_ratchet"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_3_promotion_gate_rejects_dupl"
-                "icates_restamps_synthetics_and_missing_ledger"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_4_p0_1_quarantine_non_self_re"
-                "newing_per_track_and_live_lane_first_block"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_4_wilson_ci_horizon_deduped_r"
-                "eadiness_and_holdout_rejection"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_p0_5_p1_9_real_nbbo_spread_htb_b"
-                "orrow_alpaca_etb_and_ssr_fail_closed"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r2_p1_1_widened_policy_and_ibkr_"
-                "live_lane_blocked_with_normalized_record_only"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r2_p1_3_live_intake_clock_alignm"
-                "ent_feeds_evaluator_without_lookahead_poison"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r2_p1_4_session_crossing_horizon"
-                "s_never_fill_stop_market_in_after_hours"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r2_p1_5_overnight_pre_midnight_s"
-                "ame_day_rule201_ssr_blocks_ibkr_short"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r2_p2_ffill_consistency_bar_enri"
-                "chment_upsert_and_strict_inputs"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r3_p1_b_host_clock_skew_returns_"
-                "pending_and_advances_in_store"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r3_p1_c_friday_close_and_weekday"
-                "_1959_exit_nbbo_and_allowed_feeds"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r3_p1_d_promotion_gate_requires_"
-                "mature_evidence_and_allows_distinct_shortfalls"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r3_p1_e_split_adjusted_requests_"
-                "and_pre_to_rth_stop_limit_and_record_only"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r4_p1_1_per_bar_evidence_tokens_"
-                "block_evasion_and_prevent_quote_only_collisions"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r4_p1_2_sweep_capture_race_unclo"
-                "sed_bar_returns_pending_then_matures"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r4_p1_3_ssr_fails_closed_when_sk"
-                "ipped_and_checks_alert_minute_price"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_r5_p1_1_and_p1_2_canonical_decim"
-                "al_label_invariance_and_intra_cohort_ban"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_sealed_holdout_ban_boundaries_ut"
-                "c_and_et"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_w48d_readiness_fail_closed_sessi"
-                "ons_expectancy_chase_penalty_and_cpcv_pbo"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_w48d_xnys_calendar_degraded_tele"
-                "metry_and_no_silent_broad_swallow"
-            ),
-            (
-                "tests/test_sip_alert_outcome_capture.py::test_w48d_zero_legacy_sip_outcome_gra"
-                "der_coupling_and_et_rth_close_parity"
-            ),
-            "tests/test_w45_paper_jev_shadow_advisor.py::test_causal_lookahead_and_track_isolation",
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_concurrent_atomic_jsonl_symli"
-                "nk_defenses_p1_1_p1_2_and_secrets"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_exact_decimal_math_precision_"
-                "p1_4_and_real_pr465_interop_p2_1"
-            ),
-            "tests/test_w45_paper_jev_shadow_advisor.py::test_forged_decision_invariants_p1_3",
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_promotion_lock_and_unforgeabl"
-                "e_gate_p0_1"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_python_optimized_mode_full_gu"
-                "ard_parity_p2_1"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
-                "umerics[1_0]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
-                "umerics[False]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
-                "umerics[NaN]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
-                "umerics[None]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
-                "umerics[True]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
-                "umerics[bad4]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
-                "umerics[bad5]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
-                "umerics[inf]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_bool_and_non_finite_n"
-                "umerics[nan]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
-                "ignated_lanes[None]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
-                "ignated_lanes[]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
-                "ignated_lanes[funded_v1]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
-                "ignated_lanes[live]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
-                "ignated_lanes[mainnet_v1]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
-                "ignated_lanes[paper_LIVE_v1]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
-                "ignated_lanes[paper_v2]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
-                "ignated_lanes[prod_v1]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_live_funded_and_undes"
-                "ignated_lanes[real_v1]"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_rejects_paper_false_order_eli"
-                "gible_true_and_env_bypass_p0_2"
-            ),
-            (
-                "tests/test_w45_paper_jev_shadow_advisor.py::test_risk_kernel_sha_and_adr0048_p"
-                "rovenance"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_cli_module_execution_produces_"
-                "clean_deterministic_json"
-            ),
-            "tests/test_wave27_lane_upstream_wiring.py::test_contract_schema_and_full_repo_parity",
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[BMAD-METHOD]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[OMC]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[OMO]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[OMX]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[OpenClaw]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[backtrader]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[bandit]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[mkdocs]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[mlfinlab]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[oh-my-claudecode]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[omc]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[omo]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[omx]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[ta-lib]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[wandb]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_banne"
-                "d_wrappers_and_excluded_pkgs[yfinance]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_dropp"
-                "ed_engine_glob"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_floor"
-                "_neutering_and_schema_hardening_bypasses"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[anthropic.claude-3-5-sonnet]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[claude-4-sonnet]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[gemini-1.5-pro]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[gemini-2.0-flash]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[gemini-2.5-pro]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[gemini-3-pro]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[gpt-4o]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[gpt-5.4]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[gpt-6.2]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[gpt4o]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[o1]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[o3-mini]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[o3]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_legac"
-                "y_models_values_and_keys[us.anthropic.claude-opus-4-1]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_missi"
-                "ng_or_insecure_upstream_url[]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_missi"
-                "ng_or_insecure_upstream_url[http://github.com/stanfordnlp/dspy]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_missi"
-                "ng_or_insecure_upstream_url[not-a-url]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_risk_"
-                "py_mutation"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_risk_"
-                "py_touch_variants[SRC/tier0_sota/risk.py]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_risk_"
-                "py_touch_variants[src/./tier0_sota/risk.py]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_risk_"
-                "py_touch_variants[src//tier0_sota/risk.py]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_risk_"
-                "py_touch_variants[src/tier0_sota/risk.py]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_risk_"
-                "py_touch_variants[src\\\\tier0_sota\\\\risk.py]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unmap"
-                "ped_critical_paths[evals/rogue_eval.py]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unmap"
-                "ped_critical_paths[ops/rogue_daemon.service]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unmap"
-                "ped_critical_paths[ops/systemd/rogue.service]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unmap"
-                "ped_critical_paths[scripts/order_router.py]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unmap"
-                "ped_critical_paths[src/tier0_sota/rogue_unmapped_trading_module.py]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
-                "ned_upstream_versions[*]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
-                "ned_upstream_versions[>1]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
-                "ned_upstream_versions[>=1.0.0]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
-                "ned_upstream_versions[HEAD]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
-                "ned_upstream_versions[]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
-                "ned_upstream_versions[latest]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
-                "ned_upstream_versions[main]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_negative_control_rejects_unpin"
-                "ned_upstream_versions[v5]"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_resolve_lanes_for_files_and_cr"
-                "oss_lane_workload_firewall"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_structured_cooldown_holds_and_"
-                "org_seal_rules"
-            ),
-            (
-                "tests/test_wave27_lane_upstream_wiring.py::test_trading_and_cockpit_lanes_forb"
-                "id_banked_llm_workloads"
-            ),
-            (
-                "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_deterministic_s"
-                "eeded_reproducibility"
-            ),
-            (
-                "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_fail_closed_ins"
-                "ufficient_oos_negative_expectancy_and_drawdown_breach"
-            ),
-            (
-                "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_fail_closed_loo"
-                "kahead_overlapping_unsorted_and_future_rejected"
-            ),
-            (
-                "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_governance_safe"
-                "ty_rule612_cap_and_risk_sha_immutability"
-            ),
-            (
-                "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_integration_wit"
-                "h_alert_after_manifest_and_subminute_receipts"
-            ),
-            (
-                "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_optuna_walk_for"
-                "ward_beats_static_defaults_and_emits_receipt"
-            ),
-            (
-                "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_p1_reproducers_"
-                "bounds_consensus_pbo_and_future_clocks"
-            ),
-            (
-                "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_p2_short_side_s"
-                "top_first_ordering_and_wrong_side_stop"
-            ),
-            (
-                "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_r1_to_r4_fail_c"
-                "losed_bar_bounds_partial_pbo_and_receipt_keys"
-            ),
-            (
-                "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py::test_w48c_hardening_"
-                "canonical_post_alert_grader_and_fail_closed_gates"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_causal_lookahead_rej"
-                "ected_fail_closed"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_classification_taxon"
-                "omy_early_extended_winner_chase_noise_and_pending"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_cli_end_to_end_multi"
-                "_manifest_fixture"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_deterministic_sha256"
-                "_seal_and_safety_invariants"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_fail_closed_validati"
-                "on_naive_ts_nan_inf_inverted_stop_and_ohlc"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_forward_snapshots_fi"
-                "le_and_archived_parquet_dedup_vs_collision"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_four_tier_lossless_l"
-                "adder_progression_and_stop_lockout"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_mixed_lookahead_and_"
-                "causal_bars_drops_only_lookahead_and_preserves_alert_identity"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_movers_manifest_dedu"
-                "plicates_symbol_and_blocks_post_alert_context"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_p0_1_post_alert_move"
-                "r_context_never_leaks_lookahead"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_10_cloud_alert_id"
-                "_collision_and_skipped_malformed_rows_audited"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_2_stop_aware_aggr"
-                "egates_and_gap_through_stop_fills"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_3_same_bar_arm_an"
-                "d_reverse_exact_boundaries_and_t1_floor"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_4_profitable_exte"
-                "nded_entry_distinguished_from_chase_trap"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_5_horizon_window_"
-                "min_max_and_future_clock_enforcement"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_6_unstamped_mover"
-                "_prices_and_bad_mover_rows_fail_closed"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_7_straddling_and_"
-                "unbounded_ohlc_bars_clipped_to_close_only"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_8_fail_closed_mis"
-                "sing_side_invalid_stop_and_cloud_per_config_side"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_p1_9_classify_track_"
-                "honors_explicit_track1_and_track2_opportunity_track"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_p2_duckdb_archive_ti"
-                "ed_timestamps_and_optuna_min_sample_size"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_ratchet_stop_locks_p"
-                "rofit_after_t2_reversal_and_widen_noise_signal"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit2_p1_1_overla"
-                "p_hit_open_stop_restores_exact_mfe_and_tier"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit2_p1_2_grand_"
-                "rank_post_alert_wrapper_fields_gated_causally"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit2_p1_3_tri_st"
-                "ate_track_booleans_and_native_over_mover_merge"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit2_p2_hold_bas"
-                "eline_bounds_and_forward_container_drift"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p1_1_overla"
-                "p_state_restore_without_stop_change_long_short_and_tier"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
-                "rand_rank_wrapper_gates_parametrized[confirm_delay_sec-95-confirm_delay_sec-95"
-                "]"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
-                "rand_rank_wrapper_gates_parametrized[daily_change_pct-55.0-daily_change_pct-55"
-                ".0000]"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
-                "rand_rank_wrapper_gates_parametrized[dollar_vol-80000000.0-track-TRACK_1_TECHN"
-                "ICAL_SECTOR_MID_LARGE]"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
-                "rand_rank_wrapper_gates_parametrized[early_ignition_detected-True-early_igniti"
-                "on_detected-True]"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
-                "rand_rank_wrapper_gates_parametrized[early_momentum_rocket-True-track-TRACK_2_"
-                "SMALL_CAP_EARLY_EXTREME]"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
-                "rand_rank_wrapper_gates_parametrized[is_flagship_liquid-True-track-TRACK_1_TEC"
-                "HNICAL_SECTOR_MID_LARGE]"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
-                "rand_rank_wrapper_gates_parametrized[liquidity_tier-SMALLCAP_EARLY_1_TO_10-tra"
-                "ck-TRACK_2_SMALL_CAP_EARLY_EXTREME]"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
-                "rand_rank_wrapper_gates_parametrized[list_memberships-wrapper_value10-track-TR"
-                "ACK_1_TECHNICAL_SECTOR_MID_LARGE]"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
-                "rand_rank_wrapper_gates_parametrized[peak_confirmed-True-peak_confirmed-True]"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
-                "rand_rank_wrapper_gates_parametrized[price_tier-SMALLCAP_EARLY_1_TO_10-track-T"
-                "RACK_2_SMALL_CAP_EARLY_EXTREME]"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_all_11_g"
-                "rand_rank_wrapper_gates_parametrized[stage-PARABOLIC_CLIMAX_SURGE-stage-PARABO"
-                "LIC_CLIMAX_SURGE]"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit3_p2_bounds_g"
-                "eometry_cloud_tokens_and_oversized_interval"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit4_p1_aggregat"
-                "e_bar_preserves_finer_bar_lock_long_and_short"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit4_p2_extreme_"
-                "timestamps_and_active_session_gate"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit5_p1_1_aggreg"
-                "ate_old_low_and_gapped_sibling_long_and_short"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit5_p1_2_stradd"
-                "ling_aggregate_never_preempts_finer_sibling_long_and_short"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit5_p2_huge_epo"
-                "ch_huge_decimal_and_outer_opportunity_track_gate"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit6_p1_1_gapped"
-                "_finer_series_aggregate_defers_to_nested_sibling_long_and_short"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit6_p2_decimal_"
-                "overflow_micro_risk_and_same_instant_t1_lock"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit7_p1_1_aggreg"
-                "ate_open_proves_breach_blocks_sibling_deferral_long_and_short"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit8_p1_1_bar_op"
-                "en_event_preempts_earlier_closing_bars_and_quotes"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit_p1_1_overlap"
-                "ping_bar_quote_and_shared_close_extremes"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit_p1_2_cloud_s"
-                "ide_never_leaks_from_unrelated_symbol_config"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit_p1_3_exact_d"
-                "edup_merges_track_and_chase_and_flags_conflicts"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit_p1_4_exact_2"
-                "r_division_free_trigger_and_path_independent_t1_floor"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_reaudit_p2_hardening"
-                "_stale_ctx_whitespace_id_strict_bool_and_drift"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_track1_vs_track2_seg"
-                "mentation_and_optuna_tuning_signals"
-            ),
-            (
-                "tests/test_wave30_post_alert_performance_monitor.py::test_usable_denominator_s"
-                "trictly_separate_from_missing_horizon"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_14_planner_enfor"
-                "ces_pool_ledger_daily_cap_env"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_15_catalyst_bloc"
-                "ks_oauth_and_fallback_on_default_direct_transport"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_15_catalyst_reje"
-                "cts_missing_or_placeholder_key_before_reachability"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_16_reclassifying"
-                "_cockpit_or_trading_lane_kind_fails_closed"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_17_dropping_insp"
-                "ect_ai_or_below_65_upstreams_fails_closed"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_18_promptfoo_yam"
-                "l_check_rejects_commented_pins"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_18_terminal_mani"
-                "fest_ast_check_rejects_commented_pin"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p1_19_convergence_g"
-                "ate_zero_banned_legacy_findings_and_still_blocks_legacy"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_1_ast_diff_conte"
-                "xt_marks_truncated_and_prunes_omitted_methods"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_2_parallel_pytes"
-                "t_wrapper_reports_honest_renice_failure"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_3_edgar_and_dspy"
-                "_cli_entrypoints_match_workloads_json[evals/dspy_self_reflect.py-extra_args2]"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_3_edgar_and_dspy"
-                "_cli_entrypoints_match_workloads_json[evals/dspy_self_reflect.py-extra_args3]"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_3_edgar_and_dspy"
-                "_cli_entrypoints_match_workloads_json[evals/dspy_self_reflect.py-extra_args4]"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_3_edgar_and_dspy"
-                "_cli_entrypoints_match_workloads_json[evals/edgar_catalyst_workflow.py-extra_a"
-                "rgs0]"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_3_edgar_and_dspy"
-                "_cli_entrypoints_match_workloads_json[evals/edgar_catalyst_workflow.py-extra_a"
-                "rgs1]"
-            ),
-            (
-                "tests/test_wave5_sentinel_catalyst_planner_wiring.py::test_p2_3_edgar_and_dspy"
-                "_cli_reject_invalid_budget_or_model"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_01_forged_su"
-                "mmary_same_day_negative_returns_rejected"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_02_model_cop"
-                "y_config_bypass_and_tampered_pbo_receipt_rejected"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_03_single_45"
-                "m_bar_on_60m_horizon_returns_none"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_04_historica"
-                "l_alert_with_caller_now_utc_refuses_live_get_asset"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_05_entry_sip"
-                "_quote_rejects_non_bool_coercion[easy_to_borrow-true]"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_05_entry_sip"
-                "_quote_rejects_non_bool_coercion[shortable-1_0]"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_05_entry_sip"
-                "_quote_rejects_non_bool_coercion[shortable-1_1]"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_05_entry_sip"
-                "_quote_rejects_non_bool_coercion[ssr_active-0]"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_06_missing_o"
-                "r_premature_graded_at_and_retrospective_quarantine_blocked"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_07_mixed_cla"
-                "ssification_preserves_chase_and_quarantines_unclassified_losses"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_08_duckdb_le"
-                "gacy_table_migrates_classification_column_idempotently"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_09_explicit_"
-                "omniroute_direct_rejects_placeholder_keys[changeme]"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_09_explicit_"
-                "omniroute_direct_rejects_placeholder_keys[dummy]"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_09_explicit_"
-                "omniroute_direct_rejects_placeholder_keys[omniroute]"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_09_explicit_"
-                "omniroute_direct_rejects_placeholder_keys[placeholder]"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p1_10_lane_wiri"
-                "ng_rejects_echo_bypass_unpinned_image_and_ast_overwrite"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p2_11_dspy_cli_"
-                "verifies_requested_provider_and_model[anthropic-claude-sonnet-5-5-anthropic/cl"
-                "aude-sonnet-5-5-https://api.anthropic.com]"
-            ),
-            (
-                "tests/test_wave5_sentinel_r2_adversarial_hardening.py::test_r2_p2_11_dspy_cli_"
-                "verifies_requested_provider_and_model[google-gemini-4-hydrogen-gemini/gemini-4"
-                "-hydrogen-https://generativelanguage.googleapis.com/v1beta]"
-            ),
-            (
-                "tests/test_wave5_sentinel_tv_jev_pit_hardening.py::test_p1_01_jev_advisor_enfo"
-                "rces_fit_cutoff_and_sealed_holdout_exclusion"
-            ),
-            (
-                "tests/test_wave5_sentinel_tv_jev_pit_hardening.py::test_p1_02_post_alert_perfo"
-                "rmance_monitor_excludes_sealed_holdout_from_optuna_ready"
-            ),
-            (
-                "tests/test_wave5_sentinel_tv_jev_pit_hardening.py::test_p1_03_and_04_grader_em"
-                "pty_records_and_hard_threshold_floors"
-            ),
-            (
-                "tests/test_wave5_sentinel_tv_jev_pit_hardening.py::test_p1_05_06_07_optimizer_"
-                "causal_receipt_no_future_chase_leak_and_full_horizon"
-            ),
-            (
-                "tests/test_wave5_sentinel_tv_jev_pit_hardening.py::test_p1_08_to_13_sip_captur"
-                "e_simulator_ssr_borrow_bools_cutoff_and_classification"
+                "tests/test_wave39_midpoint_passive_shadow.py::test_pandera_polars_schema_valid"
+                "ation_fail_closed"
             ),
         ],
         "removed_node_ids": [],
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_sip_alert_outcome_capture.py tests/test_w45_paper_jev_shadow_advisor.py"
-            " tests/test_wave27_lane_upstream_wiring.py "
-            "tests/test_wave27_tv_alert_after_and_tiered_optimizer.py "
-            "tests/test_wave30_post_alert_performance_monitor.py "
-            "tests/test_wave5_sentinel_catalyst_planner_wiring.py "
-            "tests/test_wave5_sentinel_r2_adversarial_hardening.py "
-            "tests/test_wave5_sentinel_tv_jev_pit_hardening.py"
+            "tests/test_grand_tv_gaps_resolution.py tests/test_wave39_midpoint_passive_shadow.p"
+            "y"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "c1c6ec9db1e1d555a774e519492d4c637b10856c5be0851339b2957e245c818d",
-        "delta_pairs_sha256": "3ab6cb934e41ff1be888a46f4127bebe9db4fcb07ad1c2c9f8b86ef27b670c1b",
+        "junit_xml_sha256": "44d4f5f4aa162470ecbce527f630c02d039970ea679f049687ec2d7680e89355",
+        "delta_pairs_sha256": "90a6ce9de225bd385f31f152d24fb73a6dcdd9ab6c321e9823ca57c6780f3ca8",
     },
-    "pair_count": 11177,
-    "pairs_sha256": "f709742eb90741a5e66950dae4b066fd7116706559fe9bb8f24136151b2f078d",
-    "provenance_sha256": "e67adc93355c1703d291c3417aa50e6ae0de6ae18234771ec52d2b4364a2112f",
+    "pair_count": 11181,
+    "pairs_sha256": "fd715b9e1e1ced7c28f705125f35d1da1c5e2a222954ed0b5cd6cedd0bf85c12",
+    "provenance_sha256": "3653babaa845e76d6c034dea02fdb695bc2e49aedc07c3e1ed6d27699eeb8c63",
 }
 
 
