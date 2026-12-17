@@ -1,5 +1,6 @@
 """Exercise the shipped workstation entry points without a host bus, network or Docker socket."""
 
+import hashlib
 import json
 import shlex
 import shutil
@@ -965,7 +966,8 @@ def preflight_entry(tmp_path: Path):
             started_file = root / "started.flag"
             started_file.unlink(missing_ok=True)
             receipt = root / "receipt.json"
-            receipt.unlink(missing_ok=True)
+            if "INVOCATION_ID" not in overrides:
+                receipt.unlink(missing_ok=True)
             conditions_file = root / "busctl_conditions.json"
             if dbus_conditions is None:
                 conditions_file.unlink(missing_ok=True)
@@ -1026,7 +1028,9 @@ def preflight_entry(tmp_path: Path):
             cmd = [bash, str(repo / "scripts/preflight_resume.sh")]
             if reconcile:
                 cmd.append("--reconcile")
-            cmd.extend(["--json", "--manifest", str(receipt)])
+            if "INVOCATION_ID" not in overrides:
+                cmd.append("--json")
+            cmd.extend(["--manifest", str(receipt)])
             proc = subprocess.run(
                 cmd,
                 cwd=str(repo),
@@ -1040,6 +1044,125 @@ def preflight_entry(tmp_path: Path):
             return proc, manifest, calls_log.read_text(encoding="utf-8").splitlines()
 
     return _PreflightEntry(home)
+
+
+@pytest.mark.parametrize(
+    ("change", "reason"),
+    [
+        ({"inventory_checked_at_utc": None}, "lane_inventory_timestamp_absent_or_invalid"),
+        ({"inventory_checked_at_utc": "invalid"}, "lane_inventory_timestamp_absent_or_invalid"),
+        (
+            {
+                "inventory_checked_at_utc": None,
+                "inventory_parity_ok": False,
+                "inventory_parity_reason": "not_checked",
+            },
+            "inventory_confirmation_pending",
+        ),
+        ({"reconcile_caught_up": False}, "inventory_confirmation_pending"),
+    ],
+)
+def test_b26_lane_publication(tmp_path: Path, change: dict[str, object], reason: str) -> None:
+    stamp = _write_healthy_lanes(tmp_path)
+    (tmp_path / "paper_farm_live_performance_manifest.json").write_text(
+        _fresh_paper_farm_manifest(stamp)
+    )
+    path = tmp_path / "alpaca_pa2_live_automation_status.json"
+    path.write_text(json.dumps(json.loads(path.read_text()) | change))
+    during = _run_reconcile(tmp_path, "/usr/bin")
+    assert during.returncode == 1 and "ALPACA_PA2(reconcile_status=UNVERIFIED" in during.stdout
+    assert reason in during.stdout and "inventory_confirmation_missing" not in during.stdout
+
+
+def _guard_run(stdout: str) -> dict:
+    (record,) = [line for line in stdout.splitlines() if line.startswith("guard_run=")]
+    return json.loads(record.removeprefix("guard_run="))
+
+
+@pytest.mark.parametrize("replacement", ["same", "held", "healthy"])
+def test_b26_publication_retry(preflight_entry, replacement: str) -> None:
+    repo = preflight_entry.home / "noesis"
+    # Execute the real endpoint and calendar preflight against the checkout at a fixed open time.
+    (repo / ".venv/bin/python").write_text(
+        f"#!/bin/bash\nexport PYTHONPATH={shlex.quote(str(ROOT / 'src'))}\n"
+        f'exec {shlex.quote(sys.executable)} "$1" "$2" "$3" 2026-12-10T11:00:00-05:00\n'
+    )
+    git = shutil.which("git")
+    assert git is not None
+    head = subprocess.check_output([git, "-C", str(repo), "rev-parse", "HEAD"], text=True).strip()
+    guard_digest = hashlib.sha256((repo / "scripts/preflight_resume.sh").read_bytes()).hexdigest()
+    held = {
+        "execution_status": "ENTRY_HELD",
+        "paper_live_deployed": False,
+        "paper_live_deployed_blockers": [
+            "SUPERVISOR:ENTRY_HELD",
+            *[f"ALPACA_PA{n}:worker_fills=5" for n in (1, 2, 3)],
+        ],
+    }
+    old = _fresh_paper_farm_manifest(preflight_entry.checked_at, **held)
+    # The lane writes have finished but the observer has yet to replace performance.
+    current = _write_healthy_lanes(preflight_entry.home / "sota-data/manifests")
+    invocation = "1" * 32
+    first, initial, _ = preflight_entry(perf_manifest=old, INVOCATION_ID=invocation)
+    assert first.returncode == 1 and initial["verdict"] == "FAIL"
+    detail = initial["gates"]["paper_farm_preflight"]["detail"]
+    assert "PREFLIGHT_OK" in detail and "SUPERVISOR:ENTRY_HELD" in detail
+    assert detail.count("reconcile_status=UNVERIFIED") == 3
+    assert detail.count("inventory_timestamp_not_matched") == 3
+    assert "guard_run=" not in first.stdout
+
+    new = old
+    if replacement != "same":
+        new = _fresh_paper_farm_manifest(current, **(held if replacement == "held" else {}))
+    retry, result, _ = preflight_entry(reconcile=True, perf_manifest=new, INVOCATION_ID=invocation)
+    healthy = replacement == "healthy"
+    assert retry.returncode == (0 if healthy else 1)
+    assert result["passed"] is healthy
+    if replacement == "held":
+        detail = result["gates"]["paper_farm_preflight"]["detail"]
+        assert "ENTRY_HELD" in detail and "worker_fills=5" in detail and "UNVERIFIED" not in detail
+    run = _guard_run(retry.stdout)
+    assert run == result["guard_run"]
+    assert run["final_verdict"] == result["verdict"]
+    assert run["invocation_id"] == invocation and run["failed_readings"] == 1
+    assert run["distinct_paper_snapshots"] == (1 if replacement == "same" else 2)
+    assert [a["verdict"] for a in run["attempts"]] == ["FAIL", "PASS" if healthy else "FAIL"]
+    assert [a["paper_generated_at_utc"] for a in run["attempts"]] == [
+        json.loads(doc)["generated_at_utc"] for doc in (old, new)
+    ]
+    for attempt in run["attempts"]:
+        assert attempt["guard_checkout_sha"] == head
+        assert attempt["guard_script_sha256"] == guard_digest
+        assert attempt["paper_release"] is None
+
+
+def test_b26_separate_runs(preflight_entry) -> None:
+    records = []
+    for digit in ("1", "2"):
+        stale = _fresh_paper_farm_manifest("2026-01-01T00:00:00Z")
+        for reconcile in (False, True):
+            proc, receipt, _ = preflight_entry(
+                reconcile=reconcile, perf_manifest=stale, INVOCATION_ID=digit * 32
+            )
+            assert proc.returncode == 1 and receipt["verdict"] == "FAIL"
+            if reconcile:
+                records.append(_guard_run(proc.stdout))
+    later, receipt, _ = preflight_entry(INVOCATION_ID="3" * 32)
+    assert later.returncode == 0 and receipt["verdict"] == "PASS"
+    records.append(_guard_run(later.stdout))
+    assert [r["invocation_id"] for r in records] == [digit * 32 for digit in "123"]
+    assert [r["failed_readings"] for r in records] == [1, 1, 0]
+    assert [len(r["attempts"]) for r in records] == [2, 2, 1]
+    assert [r["distinct_paper_snapshots"] for r in records] == [1, 1, 1]
+
+    # A retry cannot borrow a first pass from another invocation or count unknown inputs.
+    failed, _, _ = preflight_entry(perf_manifest="{}", INVOCATION_ID="4" * 32)
+    assert failed.returncode == 1
+    unmatched, _, _ = preflight_entry(reconcile=True, INVOCATION_ID="5" * 32)
+    isolated = _guard_run(unmatched.stdout)
+    assert unmatched.returncode == 0 and isolated["initial_attempt_unavailable"]
+    assert len(isolated["attempts"]) == 1 and isolated["failed_readings"] is None
+    assert isolated["distinct_paper_snapshots"] is None
 
 
 @pytest.mark.parametrize("reconcile", [False, True])

@@ -1,7 +1,10 @@
 # Upstream directives:
-#   - https://github.com/anthropics/claude-code-action (remote OmniRoute via OMNIROUTE_API_KEY + non-loopback OMNIROUTE_BASE_URL, or automatic fallback to banked ANTHROPIC_API_KEY on GitHub-hosted runners)
-#   - https://github.com/openai/codex-action (remote OmniRoute via OMNIROUTE_API_KEY + non-loopback OMNIROUTE_BASE_URL, or direct OPENAI_API_KEY)
+#   - https://github.com/anthropics/claude-code-action (remote OmniRoute via OMNIROUTE_API_KEY + https:// only OMNIROUTE_BASE_URL, or automatic fallback to banked ANTHROPIC_API_KEY on GitHub-hosted runners)
+#   - https://github.com/openai/codex-action (remote OmniRoute via OMNIROUTE_API_KEY + https:// only OMNIROUTE_BASE_URL, or direct OPENAI_API_KEY)
 #   - https://github.com/google-github-actions/run-gemini-cli (remote https:// OmniRoute in sota-automation, or explicit provider=google-gemini direct GEMINI_API_KEY scoped to protected sota-evals)
+
+# ADR-0018 / ADR-0048 D4: sota-automation accepts only remote HTTPS gateways.
+# The Google provider key is exclusive to explicit dispatch in protected sota-evals.
 
 name: Tier-0 Multi-Model SOTA Automation
 
@@ -9,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       provider:
-        description: "Auth/routing tier (all-available default with remote-OmniRoute -> banked fallback, omniroute, anthropic-banked-sota, openai-codex, or google-gemini)"
+        description: "Auth/routing tier (all-available default with remote HTTPS OmniRoute, Claude/Codex direct fallback, omniroute, anthropic-banked-sota, openai-codex, or google-gemini)"
         type: choice
         options: [all-available, omniroute, anthropic-banked-sota, openai-codex, google-gemini]
         default: all-available
@@ -53,82 +56,112 @@ jobs:
         id: auth-check
         shell: bash
         env:
+          FAMILY: claude
           PROVIDER_CHOICE: ${{ inputs.provider }}
           MODEL_INPUT: ${{ inputs.model }}
           EFFORT_INPUT: ${{ inputs.effort }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OMNIROUTE_API_KEY: ${{ secrets.OMNIROUTE_API_KEY }}
           OMNIROUTE_BASE_URL: ${{ secrets.OMNIROUTE_BASE_URL }}
-        run: |
+        run: &select-route |
           set -euo pipefail
           case "$EFFORT_INPUT" in
             xhigh|high|medium) ;;
-            *)
-              echo "Invalid effort input: $EFFORT_INPUT" >&2
-              exit 2
-              ;;
+            *) echo "Invalid effort input" >&2; exit 2 ;;
           esac
-          if [[ -n "$MODEL_INPUT" ]] && [[ ! "$MODEL_INPUT" =~ ^[A-Za-z0-9._:/\[\]-]+$ ]]; then
-            echo "Invalid model override characters rejected" >&2
-            exit 2
-          fi
-          is_remote_omniroute() {
-            [ -n "$OMNIROUTE_API_KEY" ] || return 1
-            [ -n "$OMNIROUTE_BASE_URL" ] || return 1
-            case "$OMNIROUTE_BASE_URL" in
-              http://127.0.0.1*|https://127.0.0.1*|http://localhost*|https://localhost*|http://\[::1\]*|https://\[::1\]*)
-                return 1
-                ;;
-              http://*|https://*)
-                return 0
-                ;;
-              *)
-                return 1
-                ;;
-            esac
-          }
           if [[ -n "$MODEL_INPUT" ]]; then
-            claude_args_omniroute="--model ${MODEL_INPUT} --effort ${EFFORT_INPUT}"
-            claude_args_banked="--model ${MODEL_INPUT} --effort ${EFFORT_INPUT}"
-          else
-            claude_args_omniroute="--effort ${EFFORT_INPUT}"
-            claude_args_banked="--model opus --effort ${EFFORT_INPUT}"
-          fi
-          {
-            echo "claude_args_omniroute=${claude_args_omniroute}"
-            echo "claude_args_banked=${claude_args_banked}"
-          } >> "$GITHUB_OUTPUT"
-          if [ "$PROVIDER_CHOICE" = "anthropic-banked-sota" ]; then
-            if [ -n "$ANTHROPIC_API_KEY" ]; then
-              echo "has_key=true" >> "$GITHUB_OUTPUT"
-              echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-              route_label="anthropic-banked-sota (args=${claude_args_banked})"
+            if [[ "$FAMILY" == gemini ]]; then
+              if [[ ! "$MODEL_INPUT" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; then
+                echo "Invalid model override for Gemini" >&2
+                exit 2
+              fi
             else
-              echo "has_key=false" >> "$GITHUB_OUTPUT"
-              echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-              route_label="skipped (ANTHROPIC_API_KEY unset)"
-              echo "Skipped banked Anthropic SOTA lane cleanly: configure ANTHROPIC_API_KEY."
+              # Claude supports bracketed suffixes. Reject option-like or multiline arguments.
+              python3 -I -c '
+          import os, re, sys
+          model = os.environ["MODEL_INPUT"]
+          if not model[0].isalnum() or not re.fullmatch(r"^[A-Za-z0-9._:/\[\]-]+$", model):
+              sys.exit("Invalid model override")
+          '
             fi
-          elif is_remote_omniroute; then
-            echo "has_key=true" >> "$GITHUB_OUTPUT"
-            echo "use_omniroute=true" >> "$GITHUB_OUTPUT"
-            route_label="remote-omniroute (args=${claude_args_omniroute})"
-          elif [ -n "$ANTHROPIC_API_KEY" ]; then
-            echo "has_key=true" >> "$GITHUB_OUTPUT"
-            echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-            route_label="anthropic-banked-sota fallback (args=${claude_args_banked})"
-            echo "OmniRoute URL unset or loopback on ubuntu-latest; falling back gracefully to banked ANTHROPIC_API_KEY."
+          fi
+
+          is_remote_https_omniroute() {
+            [[ -n "$OMNIROUTE_API_KEY" ]] || return 1
+            case "$OMNIROUTE_BASE_URL" in
+              http://127.0.0.1*|http://localhost*) return 1 ;;
+              https://*) ;;
+              *) return 1 ;;
+            esac
+            python3 -I -c '
+          import ipaddress, os, re, socket, sys, urllib.parse
+          raw = os.environ["OMNIROUTE_BASE_URL"]
+          if not raw.isascii() or not raw.isprintable() or " " in raw or "\\" in raw:
+              sys.exit(1)
+          try:
+              url = urllib.parse.urlsplit(raw)
+              port = url.port
+          except ValueError:
+              sys.exit(1)
+          host = (url.hostname or "").lower().rstrip(".")
+          if not host or url.username is not None or "%" in url.netloc or port == 0:
+              sys.exit(1)
+          if host == "localhost" or host.endswith(".localhost"):
+              sys.exit(1)
+          try:
+              ip = ipaddress.ip_address(host)
+          except ValueError:
+              # inet_aton also recognizes shortened, octal and hexadecimal IPv4.
+              try:
+                  ip = ipaddress.IPv4Address(socket.inet_aton(host))
+              except OSError:
+                  if not all(re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", label)
+                             for label in host.split(".")):
+                      sys.exit(1)
+                  sys.exit(0)
+          effective = getattr(ip, "ipv4_mapped", None) or ip
+          sys.exit(0 if effective.is_global and not effective.is_multicast else 1)
+          '
+          }
+
+          direct_provider=""
+          has_direct=false
+          case "$FAMILY" in
+            claude)
+              direct_provider=anthropic-banked-sota
+              [[ -z "$ANTHROPIC_API_KEY" ]] || has_direct=true
+              echo "claude_args_omniroute=${MODEL_INPUT:+--model $MODEL_INPUT }--effort $EFFORT_INPUT" >> "$GITHUB_OUTPUT"
+              echo "claude_args_banked=--model ${MODEL_INPUT:-opus} --effort $EFFORT_INPUT" >> "$GITHUB_OUTPUT"
+              ;;
+            codex)
+              direct_provider=openai-codex
+              [[ -z "$OPENAI_API_KEY" ]] || has_direct=true
+              echo "codex_effort=$EFFORT_INPUT" >> "$GITHUB_OUTPUT"
+              echo "codex_direct_model=${MODEL_INPUT:-gpt-6.3-astra}" >> "$GITHUB_OUTPUT"
+              echo "codex_omniroute_model=$MODEL_INPUT" >> "$GITHUB_OUTPUT"
+              ;;
+            gemini)
+              echo "gemini_omniroute_model=${MODEL_INPUT:-gemini-4-neon}" >> "$GITHUB_OUTPUT"
+              ;;
+            *) exit 2 ;;
+          esac
+
+          has_key=$has_direct
+          use_omniroute=false
+          if [[ "$PROVIDER_CHOICE" != "$direct_provider" ]] && is_remote_https_omniroute; then
+            has_key=true
+            use_omniroute=true
+            route=remote-https-omniroute
+          elif [[ "$has_direct" == true ]]; then
+            route=$direct_provider
           else
-            echo "has_key=false" >> "$GITHUB_OUTPUT"
-            echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-            route_label="skipped (no remote OmniRoute or banked Anthropic key)"
-            echo "Skipped Claude lane cleanly: configure a remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY or banked ANTHROPIC_API_KEY."
+            route="skipped (no eligible route)"
           fi
           {
-            echo "### Claude Code SOTA Routing"
-            echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
-            echo "- **Selected Route:** \`${route_label}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+            echo "has_key=$has_key"
+            echo "use_omniroute=$use_omniroute"
+          } >> "$GITHUB_OUTPUT"
+          echo "### $FAMILY routing — $route" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Checkout repository
         if: steps.auth-check.outputs.has_key == 'true'
@@ -180,78 +213,14 @@ jobs:
         id: auth-check
         shell: bash
         env:
+          FAMILY: codex
           PROVIDER_CHOICE: ${{ inputs.provider }}
           MODEL_INPUT: ${{ inputs.model }}
           EFFORT_INPUT: ${{ inputs.effort }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OMNIROUTE_API_KEY: ${{ secrets.OMNIROUTE_API_KEY }}
           OMNIROUTE_BASE_URL: ${{ secrets.OMNIROUTE_BASE_URL }}
-        run: |
-          set -euo pipefail
-          case "$EFFORT_INPUT" in
-            xhigh|high|medium) ;;
-            *)
-              echo "Invalid effort input: $EFFORT_INPUT" >&2
-              exit 2
-              ;;
-          esac
-          if [[ -n "$MODEL_INPUT" ]] && [[ ! "$MODEL_INPUT" =~ ^[A-Za-z0-9._:/\[\]-]+$ ]]; then
-            echo "Invalid model override characters rejected" >&2
-            exit 2
-          fi
-          is_remote_omniroute() {
-            [ -n "$OMNIROUTE_API_KEY" ] || return 1
-            [ -n "$OMNIROUTE_BASE_URL" ] || return 1
-            case "$OMNIROUTE_BASE_URL" in
-              http://127.0.0.1*|https://127.0.0.1*|http://localhost*|https://localhost*|http://\[::1\]*|https://\[::1\]*)
-                return 1
-                ;;
-              http://*|https://*)
-                return 0
-                ;;
-              *)
-                return 1
-                ;;
-            esac
-          }
-          codex_direct_model="${MODEL_INPUT:-gpt-6.3-astra}"
-          codex_omniroute_model="${MODEL_INPUT}"
-          {
-            echo "codex_effort=${EFFORT_INPUT}"
-            echo "codex_direct_model=${codex_direct_model}"
-            echo "codex_omniroute_model=${codex_omniroute_model}"
-          } >> "$GITHUB_OUTPUT"
-          if [ "$PROVIDER_CHOICE" = "openai-codex" ]; then
-            if [ -n "$OPENAI_API_KEY" ]; then
-              echo "has_key=true" >> "$GITHUB_OUTPUT"
-              echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-              route_label="openai-codex (model=${codex_direct_model}, effort=${EFFORT_INPUT})"
-            else
-              echo "has_key=false" >> "$GITHUB_OUTPUT"
-              echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-              route_label="skipped (OPENAI_API_KEY unset)"
-              echo "Skipped direct OpenAI Codex lane cleanly: configure OPENAI_API_KEY in repository secrets."
-            fi
-          elif is_remote_omniroute; then
-            echo "has_key=true" >> "$GITHUB_OUTPUT"
-            echo "use_omniroute=true" >> "$GITHUB_OUTPUT"
-            route_label="remote-omniroute (model=${codex_omniroute_model:-default}, effort=${EFFORT_INPUT})"
-          elif [ -n "$OPENAI_API_KEY" ]; then
-            echo "has_key=true" >> "$GITHUB_OUTPUT"
-            echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-            route_label="openai-codex fallback (model=${codex_direct_model}, effort=${EFFORT_INPUT})"
-            echo "OmniRoute URL unset or loopback on ubuntu-latest; falling back gracefully to direct OPENAI_API_KEY."
-          else
-            echo "has_key=false" >> "$GITHUB_OUTPUT"
-            echo "use_omniroute=false" >> "$GITHUB_OUTPUT"
-            route_label="skipped (no remote OmniRoute or OpenAI key)"
-            echo "Skipped Codex lane cleanly: configure a remote OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY or direct OPENAI_API_KEY."
-          fi
-          {
-            echo "### OpenAI Codex SOTA Routing"
-            echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
-            echo "- **Selected Route:** \`${route_label}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+        run: *select-route
 
       - name: Checkout repository
         if: steps.auth-check.outputs.has_key == 'true'
@@ -311,77 +280,13 @@ jobs:
         id: auth-check
         shell: bash
         env:
+          FAMILY: gemini
           PROVIDER_CHOICE: ${{ inputs.provider }}
           MODEL_INPUT: ${{ inputs.model }}
           EFFORT_INPUT: ${{ inputs.effort }}
           OMNIROUTE_API_KEY: ${{ secrets.OMNIROUTE_API_KEY }}
           OMNIROUTE_BASE_URL: ${{ secrets.OMNIROUTE_BASE_URL }}
-        run: |
-          set -euo pipefail
-          case "$EFFORT_INPUT" in
-            xhigh|high|medium) ;;
-            *)
-              echo "Invalid effort input: $EFFORT_INPUT" >&2
-              exit 2
-              ;;
-          esac
-          if [[ -n "$MODEL_INPUT" ]] && [[ ! "$MODEL_INPUT" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]*$ ]]; then
-            echo "Invalid model override characters rejected" >&2
-            exit 2
-          fi
-          is_remote_https_omniroute() {
-            [ -n "$OMNIROUTE_API_KEY" ] || return 1
-            [ -n "$OMNIROUTE_BASE_URL" ] || return 1
-            python3 -I -c '
-          import ipaddress, os, socket, sys, urllib.parse
-          raw = os.environ.get("OMNIROUTE_BASE_URL", "")
-          if not raw or any(c.isspace() for c in raw):
-              sys.exit(1)
-          try:
-              u = urllib.parse.urlsplit(raw)
-              _ = u.port
-          except ValueError:
-              sys.exit(1)
-          if u.scheme.lower() != "https" or u.username is not None or u.password is not None:
-              sys.exit(1)
-          host = (u.hostname or "").strip().lower().rstrip(".")
-          if not host or host == "localhost" or host.endswith(".localhost"):
-              sys.exit(1)
-          ip = None
-          if "[" in u.netloc or "]" in u.netloc or ":" in host:
-              try:
-                  ip = ipaddress.ip_address(host)
-              except ValueError:
-                  sys.exit(1)
-          else:
-              try:
-                  ip = ipaddress.ip_address(host)
-              except ValueError:
-                  try:
-                      ip = ipaddress.IPv4Address(socket.inet_aton(host))
-                  except OSError:
-                      ip = None
-          if ip is None:
-              sys.exit(0)
-          eff = ip.ipv4_mapped if getattr(ip, "ipv4_mapped", None) is not None else ip
-          sys.exit(0 if eff.is_global else 1)
-          '
-          }
-          gemini_omniroute_model="${MODEL_INPUT:-gemini-4-neon}"
-          echo "gemini_omniroute_model=${gemini_omniroute_model}" >> "$GITHUB_OUTPUT"
-          if is_remote_https_omniroute; then
-            echo "has_key=true" >> "$GITHUB_OUTPUT"
-            route_label="remote-https-omniroute (model=${gemini_omniroute_model})"
-          else
-            echo "has_key=false" >> "$GITHUB_OUTPUT"
-            route_label="skipped (remote https:// OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY required; use provider=google-gemini for sota-evals)"
-            echo "Skipped Gemini OmniRoute lane cleanly: configure https:// OMNIROUTE_BASE_URL + OMNIROUTE_API_KEY, or dispatch provider=google-gemini (sota-evals)."
-          fi
-          {
-            echo "### Google Gemini CLI SOTA Routing (OmniRoute)"
-            echo "- **Provider Input:** \`${PROVIDER_CHOICE}\`"
-            echo "- **Selected Route:** \`${route_label}\`"
-          } >> "$GITHUB_STEP_SUMMARY"
+        run: *select-route
 
       - name: Checkout repository
         if: steps.auth-check.outputs.has_key == 'true'

@@ -260,7 +260,7 @@ check_paper_farm_reconcile_health() {
       (.[1] == "ALPACA_PA1" or .[1] == "ALPACA_PA2" or .[1] == "ALPACA_PA3") and
       (.[2] == "inventory_checked_at_utc" or .[2] == "inventory_parity_ok" or
        .[2] == "inventory_parity_reason" or .[2] == "reconcile_faults" or
-       .[2] == "reconcile_parked_fills_count");
+       .[2] == "reconcile_parked_fills_count" or .[2] == "publication_generation_id");
     reduce (inputs | select((.[0] | length) <= 1 or .[0][0] == "paper_live_deployed_blockers"
                             or (.[0] | paper_check))) as $event ({};
       ($event[0]) as $p |
@@ -272,7 +272,8 @@ check_paper_farm_reconcile_health() {
         if (getpath($p) != null or ($event[1] | tostring | length) > 512) then error("invalid lane field")
         else setpath($p; $event[1]) end
       elif (["schema_version","paper_only","live_execution_enabled","generated_at_utc",
-             "paper_live_deployed","paper_live_deployed_blockers","execution_status"] | index($p[0])) == null then .
+             "publication_generation_id","paper_live_deployed","paper_live_deployed_blockers",
+             "execution_status"] | index($p[0])) == null then .
       elif ($p | length) == 1 or
            (($p | length) == 2 and $p[0] == "paper_live_deployed_blockers" and
             ($p[1] | type) == "number" and $p[1] < 128) then
@@ -320,9 +321,9 @@ except ValueError:
 if generated.tzinfo is None or generated.utcoffset() != timedelta(0):
     unsafe("generated_at_utc must be a UTC ISO-8601 timestamp")
 age = (datetime.now(timezone.utc) - generated).total_seconds()
+print(f"schema={schema} generated_at_utc={generated.isoformat()} age_s={age:.1f}", flush=True)
 if not -60 <= age <= int(max_age):
     unsafe(f"manifest age {age:.3f}s outside [-60, {max_age}] seconds")
-print(f"schema={schema} generated_at_utc={stamp} age_s={age:.1f}")
 deployed = doc.get("paper_live_deployed")
 blockers = doc.get("paper_live_deployed_blockers")
 if type(deployed) is not bool or not isinstance(blockers, list) or not all(
@@ -399,9 +400,19 @@ for n in (1, 2, 3):
     status = lane.get("reconcile_status")
     proof = doc.get("per_lane", {}).get(alias, {})
     checked = utc(lane.get("inventory_checked_at_utc"))
+    perf_gen = doc.get("publication_generation_id")
+    lane_gen = lane.get("publication_generation_id")
+    proof_gen = proof.get("publication_generation_id")
+    gen_present = any(g is not None for g in (perf_gen, lane_gen, proof_gen))
+    gen_mismatch = gen_present and not (
+        isinstance(perf_gen, str) and perf_gen.strip()
+        and isinstance(lane_gen, str) and lane_gen == perf_gen
+        and isinstance(proof_gen, str) and proof_gen == perf_gen
+    )
     if status == "FAILING" or failed(lane) or failed(proof):
         status = "FAILING"
     elif (status != "OK" or not confirmed(lane) or not confirmed(proof)
+          or gen_mismatch
           or lane.get("reconcile_caught_up") is not True
           or lane.get("reconcile_cycle_backlog_remaining") is not False
           or checked is None or checked != utc(proof.get("inventory_checked_at_utc"))
@@ -414,8 +425,22 @@ for n in (1, 2, 3):
             detail += " inventory_parity=share_mismatch"
         elif last_failure is not None and checked is not None and checked <= last_failure:
             detail += " observer_failed_after_check"
-        elif checked is None or checked != utc(proof.get("inventory_checked_at_utc")):
-            detail += " inventory_confirmation_missing"
+        elif status == "UNVERIFIED":
+            if gen_mismatch:
+                detail += " publication_generation_mismatch"
+            elif (lane.get("inventory_checked_at_utc") is None
+                    and lane.get("inventory_parity_reason") == "not_checked"):
+                detail += " inventory_confirmation_pending"
+            elif checked is None:
+                detail += " lane_inventory_timestamp_absent_or_invalid"
+            elif checked != utc(proof.get("inventory_checked_at_utc")):
+                detail += " inventory_timestamp_not_matched"
+            elif checked > generated:
+                detail += " inventory_check_after_publication"
+            elif (datetime.now(timezone.utc) - checked).total_seconds() > int(max_age):
+                detail += " inventory_check_stale"
+            else:
+                detail += " inventory_confirmation_pending"
         issues.append(detail)
 
 if issues:
@@ -739,6 +764,7 @@ if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+guard_digest=$(sha256sum < "${BASH_SOURCE[0]}")
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
 DATA_ROOT="${TIER0_DATA_ROOT:-${REPO_ROOT%/*}/sota-data}"
 # Ensure user-systemd calls work under non-login/system-unit contexts when bus exists.
@@ -1399,7 +1425,7 @@ record_gate "risk_kernel_sha256" "$RISK_OK" "$RISK_SHA"
 # 10. Git status & origin (seathatflowsinourveins/noesis)
 GIT_ORIGIN="$(git -C "$REPO_ROOT" remote get-url origin 2>/dev/null || echo "")"
 GIT_BRANCH="$(git -C "$REPO_ROOT" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
-GIT_HEAD="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo "")"
+GIT_HEAD="$(git -C "$REPO_ROOT" rev-parse --verify HEAD 2>/dev/null || echo "")"
 GIT_STATUS_OUT="$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null || echo "__ERR__")"
 GIT_OK=false
 GIT_DIRTY=0
@@ -1434,6 +1460,11 @@ if [[ -n "$PY_BIN" ]]; then
 fi
 health_rc=0
 health=$(check_paper_farm_reconcile_health "$PAPER_MANIFESTS_DIR" "${PF_OUT##*session=}" 2>&1) || health_rc=$?
+# Take the validated stamp from this read. Reopening the file could see another publication.
+paper_stamp=""
+if [[ $health =~ ^schema=tier0\.paper-farm-live-performance\.v1\ generated_at_utc=([^[:space:]]+)\ age_s= ]]; then
+  paper_stamp=${BASH_REMATCH[1]}
+fi
 paper_ok=false
 if [[ $PF_OK == true && $health_rc == 0 ]]; then
   paper_ok=true
@@ -1740,7 +1771,28 @@ WORKSTATION_RESOURCE_PROFILE="$(jq -n \
   }')"
 
 GENERATED_AT="$(date -u +"%Y-%m-%dT%H:%M:%S+00:00")"
+# The unit starts a second shell on failure. Only a failed first pass of this
+# systemd invocation belongs to that retry. Prior evidence never affects gates.
+invocation=${INVOCATION_ID:-}
+if [[ ! $invocation =~ ^[0-9a-f]{32}$ ]]; then invocation=""; fi
+initial=null
+if [[ $RECONCILE == true && -n $invocation && -f $MANIFEST_PATH ]]; then
+  if ! initial=$(head -c 1048577 -- "$MANIFEST_PATH" | jq -cse --arg id "$invocation" '
+      select(length == 1) | .[0].guard_run | select(.invocation_id == $id)
+      | .attempts | select(length == 1) | .[0]
+      | select(.reconcile == false and .verdict == "FAIL")
+      | {observed_at_utc, reconcile, verdict, paper_generated_at_utc, paper_ok,
+         guard_checkout_sha, guard_script_sha256, paper_release}
+      | select((tojson | length) < 1024)' 2>/dev/null); then
+    initial=null
+  fi
+fi
 MANIFEST_CONTENT="$(jq -n \
+  --arg invocation "$invocation" \
+  --argjson initial "$initial" \
+  --arg checkout "$GIT_HEAD" \
+  --arg guard_digest "${guard_digest%% *}" \
+  --arg stamp "$paper_stamp" \
   --arg schema_version "tier0.workstation-preflight-resume.v1" \
   --arg generated_at_utc "$GENERATED_AT" \
   --arg platform "wsl2" \
@@ -1765,7 +1817,30 @@ MANIFEST_CONTENT="$(jq -n \
   --argjson convergence_attempt "$convergence" \
   --argjson ready_lanes "$READY_LANES_JSON" \
   --argjson workstation_resource_profile "$WORKSTATION_RESOURCE_PROFILE" \
-  '{
+  '([$initial | select(. != null)] + [{
+      observed_at_utc: $generated_at_utc,
+      reconcile: $reconcile_requested,
+      verdict: $verdict,
+      paper_generated_at_utc: ($stamp | select(length > 0) // null),
+      paper_ok: $gates.paper_farm_preflight.ok,
+      guard_checkout_sha: ($checkout | select(length > 0) // null),
+      guard_script_sha256: $guard_digest,
+      # The performance schema does not attest a paper release.
+      paper_release: null
+    }]) as $attempts |
+    ($invocation != "" and $reconcile_requested and $initial == null) as $missing |
+    {
+    guard_run: {
+      invocation_id: ($invocation | select(length > 0) // null),
+      initial_attempt_unavailable: $missing,
+      final_verdict: (if $invocation != "" and $verdict == "FAIL" and ($reconcile_requested | not)
+                      then null else $verdict end),
+      attempts: $attempts,
+      failed_readings: (if any($attempts[]; .verdict == "FAIL") then 1
+                        elif $missing then null else 0 end),
+      distinct_paper_snapshots: (if $missing or any($attempts[]; .paper_generated_at_utc == null)
+                                 then null else $attempts | map(.paper_generated_at_utc) | unique | length end)
+    },
     schema_version: $schema_version,
     generated_at_utc: $generated_at_utc,
     platform: $platform,
@@ -1802,6 +1877,15 @@ mv -f "$TMP_MANIFEST" "$MANIFEST_PATH"
 if [[ "$JSON_OUT" == "true" ]]; then
   printf '%s\n' "$MANIFEST_CONTENT"
 else
+  # The journal retains each attempt and one terminal record per service run,
+  # even after the next service invocation replaces the latest manifest.
+  if [[ -n $invocation ]]; then
+    if [[ $RECONCILE == true || $VERDICT != FAIL ]]; then
+      printf 'guard_run=%s\n' "$(jq -c .guard_run <<<"$MANIFEST_CONTENT")"
+    else
+      printf 'guard_attempt=%s\n' "$(jq -c .guard_run <<<"$MANIFEST_CONTENT")"
+    fi
+  fi
   printf '[VERDICT: %s] Workstation Preflight & Resume (%d/%d gates, %d/15 portals, lanes=%s) -> %s\n' \
     "$VERDICT" "$GATES_PASSED" "$GATES_TOTAL" "$PORTALS_HEALTHY" "$READY_LANES_CSV" "$MANIFEST_PATH"
 fi

@@ -1,0 +1,172 @@
+{
+  "additionalProperties": false,
+  "description": "Fail-closed sub-minute (`1s`/`5s`/`15s`) delivery receipt (GAP-TV-04).\n\nSeparate offline evidence. No entry, delivery or platform action is authorized.",
+  "properties": {
+    "alert_age_sec": {
+      "title": "Alert Age Sec",
+      "type": "number"
+    },
+    "alert_type": {
+      "pattern": "^[A-Z][A-Z0-9_]{0,63}$",
+      "title": "Alert Type",
+      "type": "string"
+    },
+    "bar_close_utc": {
+      "title": "Bar Close Utc",
+      "type": "string"
+    },
+    "bar_close_utc_ms": {
+      "minimum": 0,
+      "title": "Bar Close Utc Ms",
+      "type": "integer"
+    },
+    "bar_timeframe": {
+      "enum": [
+        "1s",
+        "5s",
+        "15s"
+      ],
+      "title": "Bar Timeframe",
+      "type": "string"
+    },
+    "clock_skew_sec": {
+      "title": "Clock Skew Sec",
+      "type": "number"
+    },
+    "emitted_at_utc": {
+      "title": "Emitted At Utc",
+      "type": "string"
+    },
+    "event_disposition": {
+      "enum": [
+        "DIAGNOSTIC",
+        "ENTRY"
+      ],
+      "title": "Event Disposition",
+      "type": "string"
+    },
+    "event_id": {
+      "maxLength": 64,
+      "minLength": 64,
+      "pattern": "^[a-f0-9]{64}$",
+      "title": "Event Id",
+      "type": "string"
+    },
+    "fault_delivery_quarantined": {
+      "default": false,
+      "title": "Fault Delivery Quarantined",
+      "type": "boolean"
+    },
+    "h128_advisory_band": {
+      "maxLength": 64,
+      "minLength": 1,
+      "title": "H128 Advisory Band",
+      "type": "string"
+    },
+    "live_execution_enabled": {
+      "const": false,
+      "default": false,
+      "title": "Live Execution Enabled",
+      "type": "boolean"
+    },
+    "order_eligible": {
+      "const": false,
+      "default": false,
+      "title": "Order Eligible",
+      "type": "boolean"
+    },
+    "quote_book_state": {
+      "enum": [
+        "TWO_SIDED_VALID",
+        "ONE_SIDED_BID_ONLY",
+        "ONE_SIDED_ASK_ONLY",
+        "CROSSED_OR_LOCKED_QUOTE",
+        "NO_BID_NO_ASK",
+        "STALE_QUOTE_GT_5S",
+        "OVERNIGHT_HALTED",
+        "QUOTE_ABSENT"
+      ],
+      "title": "Quote Book State",
+      "type": "string"
+    },
+    "rvol_at_time": {
+      "title": "Rvol At Time",
+      "type": "number"
+    },
+    "schema_version": {
+      "const": "tier0.tv-subminute-alert-receipt.v1",
+      "default": "tier0.tv-subminute-alert-receipt.v1",
+      "title": "Schema Version",
+      "type": "string"
+    },
+    "semi_auto_confirmed": {
+      "const": false,
+      "default": false,
+      "title": "Semi Auto Confirmed",
+      "type": "boolean"
+    },
+    "session_bucket": {
+      "maxLength": 32,
+      "minLength": 1,
+      "title": "Session Bucket",
+      "type": "string"
+    },
+    "side": {
+      "enum": [
+        "BUY",
+        "SELL"
+      ],
+      "title": "Side",
+      "type": "string"
+    },
+    "symbol": {
+      "pattern": "^[A-Z0-9][A-Z0-9.\\-]{0,15}$",
+      "title": "Symbol",
+      "type": "string"
+    },
+    "t_close_ns": {
+      "minimum": 0,
+      "title": "T Close Ns",
+      "type": "integer"
+    },
+    "trigger_family": {
+      "default": "FIRST_SECONDS_DAEMON_5S",
+      "maxLength": 64,
+      "minLength": 1,
+      "title": "Trigger Family",
+      "type": "string"
+    },
+    "xs_pct_rank_sec": {
+      "anyOf": [
+        {
+          "type": "number"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Xs Pct Rank Sec"
+    }
+  },
+  "required": [
+    "event_id",
+    "event_disposition",
+    "alert_type",
+    "symbol",
+    "side",
+    "bar_timeframe",
+    "bar_close_utc",
+    "bar_close_utc_ms",
+    "t_close_ns",
+    "emitted_at_utc",
+    "alert_age_sec",
+    "clock_skew_sec",
+    "session_bucket",
+    "rvol_at_time",
+    "h128_advisory_band",
+    "quote_book_state"
+  ],
+  "title": "SubMinuteAlertReceipt",
+  "type": "object"
+}

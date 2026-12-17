@@ -5,8 +5,7 @@ costing (uncached input, 1h cache write, 5m cache write, cache read, output), an
 delegation to `src/tier0_sota/live/genai_model_labels.py` without importing `tier0_sota`.
 
 Google (the Gemini Developer API) is priced here too: uncached input, implicitly cached input
-and output, where output includes thinking tokens. Its model labels are validated in this file,
-because the shared label module under `src/tier0_sota/live/` knows only the other two providers.
+and output, where output includes thinking tokens. Google labels also require a price row.
 """
 
 from __future__ import annotations
@@ -14,12 +13,13 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType, ModuleType
@@ -226,6 +226,15 @@ _ANTH_OPUS_55 = _anth_pricing(
     batch_cache_read_1m="0.10",
     cache_read_multiplier="0.05",
 )
+# https://platform.claude.com/docs/en/about-claude/pricing (2026-12-15).
+# Fable reads cost 2.5% of input. Opus and Sonnet 5.5 retain the rates above/below.
+_ANTH_FABLE_52 = _anth_pricing(
+    "8.00",
+    "40.00",
+    max_input_tokens=1_000_000,
+    batch_cache_read_1m="0.10",
+    cache_read_multiplier="0.025",
+)
 _ANTH_SONNET_45 = _anth_pricing(
     "3.00", "15.00", max_input_tokens=200_000, batch_cache_read_1m="0.15"
 )
@@ -250,6 +259,7 @@ _ANTH_HAIKU_45 = _anth_pricing("1.00", "5.00", max_input_tokens=200_000, batch_c
 
 DEFAULT_ANTHROPIC_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
+        "claude-fable-5-2": _ANTH_FABLE_52,
         "claude-opus-4-5": _ANTH_OPUS_45,
         "claude-opus-4-5-20251101": _ANTH_OPUS_45,
         "claude-opus-4-6": _ANTH_OPUS_1M,
@@ -300,8 +310,27 @@ _OAI_GPT5_5 = _oai_pricing(
     long_batch_cache_read_1m="0.50",
 )
 
+# Standard text rates and whole-request long tier, verified 2026-12-15:
+# https://developers.openai.com/api/docs/models/gpt-6.3-astra
+# https://developers.openai.com/api/docs/guides/prompt-caching
+OPENAI_ASTRA_MODEL = "gpt-6.3-astra"
+_ASTRA_WRITE_30M = Decimal("1.25")
+_ASTRA_WRITE_12H = Decimal("2.50")
+_OAI_ASTRA_63 = _oai_pricing(
+    "8.00",
+    "40.00",
+    "0.05",
+    max_input_tokens=922_000,
+    batch_cache_read_1m="0.20",
+    long_threshold=272_000,
+    long_in_1m="16.00",
+    long_out_1m="60.00",
+    long_batch_cache_read_1m="0.40",
+)
+
 DEFAULT_OPENAI_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
+        OPENAI_ASTRA_MODEL: _OAI_ASTRA_63,
         "gpt-5": _OAI_GPT5,
         "gpt-5-2025-08-07": _OAI_GPT5,
         "gpt-5-mini": _OAI_GPT5_MINI,
@@ -340,15 +369,27 @@ _GOOGLE_FLASH_LITE_35 = ModelPricing(
     batch_cache_read_usd_per_1m=Decimal("0.015"),
 )
 
+# Gemini 4 implicit cache-write pricing takes effect 2027-01-12 UTC (1.25x base input rate,
+# 5m minimum TTL; cached reads remain 0.05x). Prior to 2027-01-12 UTC, implicit writes carry no
+# surcharge (1.00x). Verified at:
+# https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes
+GEMINI_4_CACHE_WRITE_EFFECTIVE_AT_UTC: datetime = datetime(2027, 1, 12, 0, 0, tzinfo=UTC)
+GEMINI_4_CACHE_WRITE_MULTIPLIER: Decimal = Decimal("1.25")
+GEMINI_4_MODELS: frozenset[str] = frozenset(
+    {"gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen"}
+)
+
 # Gemini 4 Neon on the Gemini Developer API, Standard paid tier, USD per 1M tokens:
-# 3.00 input, 15.00 output "including thinking tokens", 0.15 cached input (0.05x input).
-# Batch tier is half price (1.50 / 7.50 / 0.075). Read on 2026-12-14 at
-# https://ai.google.dev/gemini-api/docs/pricing and https://aistudio.google.com/docs/pricing .
+# 3.00 input, 15.00 output "including thinking tokens", 0.15 cached input (0.05x input),
+# 1.25x implicit cache-write rate effective 2027-01-12 UTC. Batch tier is half price
+# (1.50 / 7.50 / 0.075). Read on 2026-12-14 at
+# https://ai.google.dev/gemini-api/docs/pricing , https://aistudio.google.com/docs/pricing ,
+# and https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes .
 _GOOGLE_NEON_4 = ModelPricing(
     input_usd_per_1m=Decimal("3.00"),
     output_usd_per_1m=Decimal("15.00"),
     cache_read_multiplier=Decimal("0.05"),
-    cache_write_5m_multiplier=Decimal("1.00"),
+    cache_write_5m_multiplier=GEMINI_4_CACHE_WRITE_MULTIPLIER,
     cache_write_1h_multiplier=Decimal("1.00"),
     batch_discount_multiplier=Decimal("0.50"),
     max_input_tokens=1_048_576,
@@ -358,6 +399,7 @@ _GOOGLE_NEON_4 = ModelPricing(
 # Gemini 3.8 Flash on the Gemini Developer API, conservative Standard paid tier (effective
 # 2027-01-01), USD per 1M tokens: 1.50 input, 7.50 output "including thinking tokens",
 # 0.15 cached input (0.10x input). Batch tier is half price (0.75 / 3.75 / 0.075).
+# Gemini 3.x models are unaffected by the 2027-01-12 Gemini 4 cache-write surcharge.
 # Read on 2026-12-14 at https://ai.google.dev/gemini-api/docs/pricing and
 # https://aistudio.google.com/docs/pricing .
 _GOOGLE_FLASH_38 = ModelPricing(
@@ -371,11 +413,55 @@ _GOOGLE_FLASH_38 = ModelPricing(
     batch_cache_read_usd_per_1m=Decimal("0.075"),
 )
 
+# Standard and Batch text rates, verified 2026-12-15 at
+# https://aistudio.google.com/docs/pricing . Carbon and Hydrogen have flat text rates
+# across the unified input/output window. Implicit caching only (1.25x write rate effective
+# 2027-01-12 UTC per https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes ),
+# no long decode.
+# https://aistudio.google.com/docs/models/gemini-4-carbon
+# https://aistudio.google.com/docs/models/gemini-4-hydrogen
+_GOOGLE_CARBON_4 = ModelPricing(
+    input_usd_per_1m=Decimal("4.00"),
+    output_usd_per_1m=Decimal("20.00"),
+    cache_read_multiplier=Decimal("0.05"),
+    cache_write_5m_multiplier=GEMINI_4_CACHE_WRITE_MULTIPLIER,
+    cache_write_1h_multiplier=Decimal("1.00"),
+    batch_discount_multiplier=Decimal("0.50"),
+    long_context_threshold_tokens=None,
+    max_input_tokens=1_048_576,
+    batch_cache_read_usd_per_1m=Decimal("0.10"),
+)
+_GOOGLE_HYDROGEN_4 = ModelPricing(
+    input_usd_per_1m=Decimal("1.50"),
+    output_usd_per_1m=Decimal("7.50"),
+    cache_read_multiplier=Decimal("0.05"),
+    cache_write_5m_multiplier=GEMINI_4_CACHE_WRITE_MULTIPLIER,
+    cache_write_1h_multiplier=Decimal("1.00"),
+    batch_discount_multiplier=Decimal("0.50"),
+    long_context_threshold_tokens=None,
+    max_input_tokens=1_048_576,
+    batch_cache_read_usd_per_1m=Decimal("0.0375"),
+)
+
+# Embedding 2 is text input only here, never generateContent.
+_GOOGLE_EMBEDDING_MODEL = "gemini-embedding-2"
+_GOOGLE_EMBEDDING_2 = ModelPricing(
+    input_usd_per_1m=Decimal("0.20"),
+    output_usd_per_1m=Decimal("0"),
+    cache_read_multiplier=Decimal("1"),
+    cache_write_5m_multiplier=Decimal("1"),
+    cache_write_1h_multiplier=Decimal("1"),
+    max_input_tokens=8192,
+)
+
 DEFAULT_GOOGLE_PRICING_BY_MODEL: Mapping[str, ModelPricing] = MappingProxyType(
     {
         "gemini-3.5-flash-lite": _GOOGLE_FLASH_LITE_35,
         "gemini-3.8-flash": _GOOGLE_FLASH_38,
         "gemini-4-neon": _GOOGLE_NEON_4,
+        "gemini-4-carbon": _GOOGLE_CARBON_4,
+        "gemini-4-hydrogen": _GOOGLE_HYDROGEN_4,
+        _GOOGLE_EMBEDDING_MODEL: _GOOGLE_EMBEDDING_2,
     }
 )
 
@@ -394,6 +480,7 @@ class GoogleOutputBound:
     lowest_thinking_level: str
     output_cap_bounds_thinking: bool
     max_output_tokens_limit: int
+    unified_context: bool = False
 
 
 # Read on 2026-12-11 (3.5 Flash-Lite) and 2026-12-14 (4 Neon, 3.8 Flash) at
@@ -402,7 +489,9 @@ class GoogleOutputBound:
 # - gemini-3.5-flash-lite: minimal/low/medium/high (lowest: MINIMAL), 65,536 output limit.
 # - gemini-4-neon: low/medium/high (lowest: LOW; minimal unsupported), 65,536 output limit.
 # - gemini-3.8-flash: low/medium/high (lowest: LOW; minimal unsupported), 65,536 output limit.
-# For all three, `max_output_tokens` bounds thought tokens and response tokens together.
+# Carbon and Hydrogen use the same 65,536 synchronous limit, with long decode disabled.
+# https://aistudio.google.com/docs/thinking and /docs/models/gemini-4-{carbon,hydrogen}
+# (2026-12-15). The output cap includes both thoughts and response tokens.
 DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL: Mapping[str, GoogleOutputBound] = MappingProxyType(
     {
         "gemini-3.5-flash-lite": GoogleOutputBound(
@@ -419,6 +508,18 @@ DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL: Mapping[str, GoogleOutputBound] = MappingP
             lowest_thinking_level="LOW",
             output_cap_bounds_thinking=True,
             max_output_tokens_limit=65_536,
+        ),
+        "gemini-4-carbon": GoogleOutputBound(
+            lowest_thinking_level="LOW",
+            output_cap_bounds_thinking=True,
+            max_output_tokens_limit=65_536,
+            unified_context=True,
+        ),
+        "gemini-4-hydrogen": GoogleOutputBound(
+            lowest_thinking_level="LOW",
+            output_cap_bounds_thinking=True,
+            max_output_tokens_limit=65_536,
+            unified_context=True,
         ),
     }
 )
@@ -484,6 +585,74 @@ def _validate_required_daily_budget_usd(daily_budget_usd: Decimal | None) -> Dec
     return daily_budget_usd
 
 
+def _resolve_as_of_utc(as_of: datetime | None) -> datetime:
+    if as_of is None:
+        return datetime.now(UTC)
+    if not isinstance(as_of, datetime) or as_of.tzinfo is None or as_of.utcoffset() is None:
+        raise ValueError("as_of must be a timezone-aware datetime")
+    return as_of.astimezone(UTC)
+
+
+def google_reservation_pricing_as_of(
+    now: datetime | None,
+    *,
+    request_window_seconds: float = 0.0,
+) -> datetime:
+    """Return the conservative UTC pricing timestamp for a request starting at `now`.
+
+    A request starting before a scheduled price increase (such as the Gemini 4 1.25x
+    implicit cache-write surcharge effective 2027-01-12T00:00:00Z) can finish and settle
+    after the cutoff if `now + request_window_seconds` reaches or crosses it. Pricing
+    pre-call budget checks and pool reservations at `now + request_window_seconds` bounds
+    liability conservatively before invocation while keeping point-in-time settlement exact.
+    """
+    moment = _resolve_as_of_utc(now)
+    if (
+        isinstance(request_window_seconds, bool)
+        or not isinstance(request_window_seconds, (int, float))
+        or not math.isfinite(request_window_seconds)
+        or request_window_seconds < 0
+    ):
+        raise ValueError(
+            "request_window_seconds must be a finite non-negative number, got "
+            f"{request_window_seconds!r}"
+        )
+    return moment + timedelta(seconds=float(request_window_seconds))
+
+
+def google_cache_write_multiplier(
+    model: str,
+    *,
+    as_of: datetime | None = None,
+    pricing: ModelPricing | None = None,
+) -> Decimal:
+    """Return the active Gemini implicit cache-write multiplier at `as_of` (UTC).
+
+    Gemini 4 models incur a 1.25x cache-write surcharge on/after 2027-01-12T00:00:00Z
+    (https://aistudio.google.com/docs/caching#gemini-4-caching-pricing-changes). Prior to that
+    date, and for Gemini 3.x or embedding models, implicit cache writes carry 1.00x.
+    """
+    moment = _resolve_as_of_utc(as_of)
+    if (
+        _normalize_model_id(model) in GEMINI_4_MODELS
+        and moment >= GEMINI_4_CACHE_WRITE_EFFECTIVE_AT_UTC
+    ):
+        return (
+            pricing.cache_write_5m_multiplier
+            if pricing is not None
+            else GEMINI_4_CACHE_WRITE_MULTIPLIER
+        )
+    return Decimal("1.00")
+
+
+def _check_google_context(model: str, pricing: ModelPricing, inputs: int, outputs: int) -> None:
+    bound = DEFAULT_GOOGLE_OUTPUT_BOUND_BY_MODEL.get(_normalize_model_id(model))
+    if bound is None or not bound.unified_context:
+        return
+    if pricing.max_input_tokens is None or inputs + outputs > pricing.max_input_tokens:
+        raise ValueError(f"Input and output bounds exceed the unified context for {model}")
+
+
 def _assert_projected_spend_within_budget(
     *,
     provider: GenAiProvider,
@@ -496,6 +665,7 @@ def _assert_projected_spend_within_budget(
     estimated_cache_write_1h_tokens: int = 0,
     estimated_cache_write_5m_tokens: int = 0,
     pricing_override: ModelPricing | None = None,
+    as_of: datetime | None = None,
 ) -> Decimal:
     """Fail-closed pre-flight daily USD spend cap check before issuing live API traffic."""
     _validate_finite_non_negative_decimal(prior_daily_spend_usd, name="prior_daily_spend_usd")
@@ -518,6 +688,21 @@ def _assert_projected_spend_within_budget(
         + Decimal(write_1h) * pricing.cache_write_1h_multiplier
         + Decimal(write_5m) * pricing.cache_write_5m_multiplier
     )
+    if provider == "openai" and _normalize_model_id(model) == OPENAI_ASTRA_MODEL:
+        # The SDK may write the entire prefix. Reserve the longest billable retention.
+        weighted_input = Decimal(total_projected_input) * _ASTRA_WRITE_12H
+    if (
+        provider == "google"
+        and _normalize_model_id(model) == _GOOGLE_EMBEDDING_MODEL
+        and (max_output_tokens != 0 or write_1h or write_5m)
+    ):
+        raise ValueError("Gemini Embedding 2 accepts only text input for this meter")
+    if provider == "google":
+        _check_google_context(model, pricing, total_projected_input, max_output_tokens)
+        google_write_mult = google_cache_write_multiplier(model, as_of=as_of, pricing=pricing)
+        if google_write_mult > Decimal("1"):
+            # Implicit caching may write the entire prompt at 1.25x from 2027-01-12 UTC.
+            weighted_input = Decimal(total_projected_input) * google_write_mult
     projected_input = weighted_input * batch_mult * pricing.input_usd_per_1m / _ONE_MILLION
     projected_output = (
         Decimal(max(0, max_output_tokens)) * batch_mult * pricing.output_usd_per_1m / _ONE_MILLION
@@ -567,19 +752,27 @@ def resolve_google_lowest_thinking_level(model: str) -> str:
 
 
 def project_google_worst_case_usd(
-    *, model: str, input_bound_bytes: int, max_output_tokens: int | None
+    *,
+    model: str,
+    input_bound_bytes: int,
+    max_output_tokens: int | None,
+    as_of: datetime | None = None,
 ) -> Decimal:
-    """Worst-case USD of one Gemini request, priced uncached at the Standard tier.
+    """Worst-case USD of one Gemini request, priced conservatively at the Standard tier.
 
     `input_bound_bytes` is the UTF-8 byte length of everything sent as prompt. A token is at
-    least one byte, so the byte count bounds the input tokens. The output bound is the output
-    cap plus the thinking bound of `resolve_google_output_bound_tokens`.
+    least one byte, so the byte count bounds the input tokens. On/after 2027-01-12 UTC, Gemini 4
+    implicit cache writes cost 1.25x base input, so every input byte is reserved at the active
+    `google_cache_write_multiplier`. The output bound is the output cap plus the thinking bound of
+    `resolve_google_output_bound_tokens`.
     """
     input_bound = _validate_positive_int(input_bound_bytes, name="input_bound_bytes")
     output_bound = resolve_google_output_bound_tokens(model, max_output_tokens)
     pricing = resolve_model_pricing("google", model, total_input_tokens=input_bound)
+    _check_google_context(model, pricing, input_bound, output_bound)
+    input_mult = google_cache_write_multiplier(model, as_of=as_of, pricing=pricing)
     return (
-        Decimal(input_bound) * pricing.input_usd_per_1m
+        Decimal(input_bound) * input_mult * pricing.input_usd_per_1m
         + Decimal(output_bound) * pricing.output_usd_per_1m
     ) / _ONE_MILLION
 
@@ -1068,6 +1261,21 @@ def _unmeasured_telemetry(
     )
 
 
+def _astra_cache_writes(details: Mapping[str, Any]) -> tuple[int, Decimal]:
+    """OpenAI writes are included in input. An unsplit write costs the higher rate."""
+    writes = _validate_non_negative_int(details["cache_write_tokens"], name="cache_write_tokens")
+    split = details.get("cache_write_tokens_details")
+    if split is None:
+        return writes, Decimal(writes) * _ASTRA_WRITE_12H
+    if not isinstance(split, Mapping):
+        raise ValueError("cache_write_tokens_details must be a mapping")
+    short = _validate_non_negative_int(split.get("ttl_30m_tokens", 0), name="ttl_30m_tokens")
+    long = _validate_non_negative_int(split.get("ttl_12h_tokens", 0), name="ttl_12h_tokens")
+    if short + long != writes:
+        raise ValueError("cache_write_tokens disagrees with the retention breakdown")
+    return writes, Decimal(short) * _ASTRA_WRITE_30M + Decimal(long) * _ASTRA_WRITE_12H
+
+
 def compute_prompt_cache_telemetry(
     usage: Mapping[str, Any] | None,
     *,
@@ -1081,6 +1289,7 @@ def compute_prompt_cache_telemetry(
     prior_daily_spend_usd: Decimal = Decimal("0"),
     pricing_override: ModelPricing | None = None,
     allow_unpriced: bool = False,
+    as_of: datetime | None = None,
 ) -> PromptCacheTelemetry:
     """Compute exact Decimal 5-category usage cost, cache-hit ratio, and daily budget check."""
     if usage is not None and not isinstance(usage, Mapping):
@@ -1227,6 +1436,21 @@ def compute_prompt_cache_telemetry(
         uncached_obs = total_input - cache_read_obs if cache_read_obs is not None else None
         cache_write_obs = write_1h_obs = write_5m_obs = None
         weighted_writes = Decimal("0")
+        if _normalize_model_id(model) == OPENAI_ASTRA_MODEL:
+            if details.get("cache_write_tokens") is None:
+                # Without a write count every non-read could be a 12h write. Price that
+                # bound without reporting an invented split. Batch applies once below.
+                weighted_writes = Decimal(uncached_input) * _ASTRA_WRITE_12H
+                uncached_input = 0
+                uncached_obs = None
+            else:
+                cache_write_obs, weighted_writes = _astra_cache_writes(details)
+                if cache_write_obs > uncached_input:
+                    raise ValueError(
+                        "OpenAI cached_tokens + cache_write_tokens exceeds total input"
+                    )
+                uncached_input -= cache_write_obs
+                uncached_obs = uncached_input if cache_read_obs is not None else None
         pricing = _maybe_pricing(total_input)
     elif provider == "google":
         # `input_tokens` is the whole prompt, implicitly cached tokens included, and
@@ -1240,7 +1464,13 @@ def compute_prompt_cache_telemetry(
         details = (usage.get("input_tokens_details") or {}) if usage is not None else {}
         if not isinstance(details, Mapping):
             raise ValueError("Google token details must be a mapping")
-        if raw_in is None or raw_out is None or raw_in == 0 or raw_out == 0:
+        embedding = _normalize_model_id(model) == _GOOGLE_EMBEDDING_MODEL
+        if embedding:
+            if raw_out is not None and _validate_non_negative_int(raw_out, name="output_tokens"):
+                raise ValueError("Gemini Embedding 2 cannot report generation output")
+            if details.get("cached_tokens") or details.get("modality", "text") != "text":
+                raise ValueError("Gemini Embedding 2 is priced for uncached text only")
+        if raw_in is None or raw_in == 0 or (not embedding and (raw_out is None or raw_out == 0)):
             return _unmeasured_telemetry(
                 provider=provider,
                 model=model,
@@ -1252,7 +1482,7 @@ def compute_prompt_cache_telemetry(
                 prior_daily_spend_usd=prior_daily_spend_usd,
             )
         total_input = _validate_positive_int(raw_in, name="input_tokens")
-        output_tokens = _validate_positive_int(raw_out, name="output_tokens")
+        output_tokens = 0 if embedding else _validate_positive_int(raw_out, name="output_tokens")
         raw_cached = details.get("cached_tokens")
         cache_read_obs = (
             _validate_non_negative_int(raw_cached, name="cached_tokens")
@@ -1264,11 +1494,46 @@ def compute_prompt_cache_telemetry(
                 f"Google cached_tokens ({cache_read_obs}) > total input ({total_input})"
             )
         cache_read = cache_read_obs or 0
-        uncached_input = total_input - cache_read
-        uncached_obs = total_input - cache_read_obs if cache_read_obs is not None else None
-        cache_write_obs = write_1h_obs = write_5m_obs = None
-        weighted_writes = Decimal("0")
+        non_cached_input = total_input - cache_read
+        raw_writes = details.get("cache_write_tokens")
+        if raw_writes is not None:
+            if embedding:
+                raise ValueError("Gemini Embedding 2 is priced for uncached text only")
+            cache_write_obs = _validate_non_negative_int(raw_writes, name="cache_write_tokens")
+            if cache_write_obs > non_cached_input:
+                raise ValueError("Google cached_tokens + cache_write_tokens exceeds total input")
+        else:
+            cache_write_obs = None
         pricing = _maybe_pricing(total_input)
+        write_mult = (
+            google_cache_write_multiplier(model, as_of=as_of, pricing=pricing)
+            if not embedding
+            else Decimal("1.00")
+        )
+        write_1h_obs = None
+        if write_mult > Decimal("1"):
+            if cache_write_obs is None:
+                # From 2027-01-12 UTC, any non-cached Gemini 4 input token may incur the 1.25x
+                # implicit cache-write rate. Price conservatively without inventing a split.
+                weighted_writes = Decimal(non_cached_input) * write_mult
+                uncached_input = 0
+                uncached_obs = None
+                write_5m_obs = None
+            else:
+                weighted_writes = Decimal(cache_write_obs) * write_mult
+                uncached_input = non_cached_input - cache_write_obs
+                uncached_obs = uncached_input if cache_read_obs is not None else None
+                write_5m_obs = cache_write_obs
+        elif cache_write_obs is not None:
+            weighted_writes = Decimal(cache_write_obs) * write_mult
+            uncached_input = non_cached_input - cache_write_obs
+            uncached_obs = uncached_input if cache_read_obs is not None else None
+            write_5m_obs = cache_write_obs
+        else:
+            weighted_writes = Decimal("0")
+            uncached_input = non_cached_input
+            uncached_obs = total_input - cache_read_obs if cache_read_obs is not None else None
+            write_5m_obs = None
     else:
         raise ValueError(f"Unsupported provider: {provider!r}")
 
@@ -1364,28 +1629,6 @@ def _load_genai_model_labels_module() -> ModuleType:
     return mod
 
 
-def _canonicalize_google_model_label(mod: ModuleType, model: Any) -> tuple[str, str]:
-    """Google ids are canonical only when a Google price row exists; there is no `other` bucket.
-
-    The shared label module rejects the provider `google` and may not change (it sits under
-    `src/tier0_sota/live/`), so its text rules are applied here: the same low-cardinality
-    pattern and the same refusal of anything that looks like a credential.
-    """
-    if not isinstance(model, str):
-        raise ValueError(f"model must be a non-empty string, got {type(model).__name__}")
-    norm = model.strip().lower()
-    if not norm or not mod.LOW_CARDINALITY_MODEL_RE.match(norm):
-        raise ValueError(
-            f"model {model!r} rejected by low-cardinality GenAI attribute policy "
-            "(expected ^[a-z0-9][a-z0-9._:-]{0,63}$)"
-        )
-    if norm.startswith(mod.FORBIDDEN_MODEL_SECRET_PREFIXES):
-        raise ValueError("model rejected: resembles secret/token material")
-    if norm not in DEFAULT_GOOGLE_PRICING_BY_MODEL:
-        raise ValueError(f"model {norm!r} has no Google price row, so it is not a Google model id")
-    return norm, norm
-
-
 def canonicalize_genai_model_label(
     model: str,
     *,
@@ -1398,7 +1641,9 @@ def canonicalize_genai_model_label(
     """
     mod = _load_genai_model_labels_module()
     if provider == "google":
-        return _canonicalize_google_model_label(mod, model)
+        if isinstance(model, str) and model.strip().lower() not in DEFAULT_GOOGLE_PRICING_BY_MODEL:
+            raise ValueError("Model has no Google price row")
+        allow_other_fallback = False
     return mod.canonicalize_genai_model_label(
         model, provider=provider, allow_other_fallback=allow_other_fallback
     )
@@ -1410,10 +1655,7 @@ def validate_genai_low_cardinality_model(
     provider: GenAiProvider,
 ) -> str:
     """Delegate low-cardinality OTel/Prometheus model label validation to pure-stdlib SSOT."""
-    mod = _load_genai_model_labels_module()
-    if provider == "google":
-        return _canonicalize_google_model_label(mod, model)[1]
-    return str(mod.validate_genai_low_cardinality_model(model, provider=provider))
+    return canonicalize_genai_model_label(model, provider=provider)[1]
 
 
 def resolve_otel_genai_provider_name(provider: GenAiProvider) -> str:
@@ -1540,8 +1782,12 @@ __all__ = [
     "DEFAULT_OPENAI_PRICING_BY_MODEL",
     "DailyBudgetExceededError",
     "FORBIDDEN_GOOGLE_KEY_ENV_VARS",
+    "GEMINI_4_CACHE_WRITE_EFFECTIVE_AT_UTC",
+    "GEMINI_4_CACHE_WRITE_MULTIPLIER",
+    "GEMINI_4_MODELS",
     "GOOGLE_API_KEY_ENV",
     "GOOGLE_IMPLICIT_CACHE",
+    "OPENAI_ASTRA_MODEL",
     "GenAiProvider",
     "GoogleOutputBound",
     "ModelPricing",
@@ -1559,6 +1805,8 @@ __all__ = [
     "compute_prompt_cache_telemetry",
     "count_tokens_o200k",
     "flush_mlflow_trace_logging",
+    "google_cache_write_multiplier",
+    "google_reservation_pricing_as_of",
     "is_single_shot_cache_exempt",
     "project_google_worst_case_usd",
     "resolve_banked_api_pool_balance",

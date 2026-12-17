@@ -713,7 +713,14 @@ def _execution_mechanism_details(
             return "SESSION_CLOSED_HOLD_GTC_STOP", "GTC_STOP_HOLD", "CLOSED · schedule only"
         if ibkr:
             window = "20:00-04:00 ibkr_overnight"
-            mech = "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT"
+            # Match the staged bridge wire code without implying an Alpaca feed.
+            mech = (
+                build_session_broker_metadata(
+                    sess_u, venue="IBKR", ts_utc_ms=int(ts_utc.timestamp() * 1000)
+                )["execution_mechanism"]
+                if ts_utc and session_at_clock == "OVERNIGHT"
+                else "UNKNOWN"
+            )
         elif ts_utc is None or not known:
             window = "unknown (missing clock)"
             mech = "UNKNOWN"
@@ -917,6 +924,8 @@ def _ensure_symbol_session_order_presets(
     mech, _, label = _execution_mechanism_details(
         "OVERNIGHT", ts_utc=ts_utc, venue_profile=venue_profile
     )
+    # Scanner presets embed paper_farm's untimed BOATS template for every venue.
+    # Keep row evidence on the ticket and the venue schedule on the template.
     canonical["OVERNIGHT"].update(execution_mechanism=mech, execution_mechanism_label=label)
     if not isinstance(existing, Mapping):
         return canonical
@@ -924,13 +933,6 @@ def _ensure_symbol_session_order_presets(
     for sess_k, canon_v in canonical.items():
         raw_s = existing.get(sess_k)
         merged[sess_k] = {**dict(raw_s), **canon_v} if isinstance(raw_s, Mapping) else canon_v
-        if (
-            sess_k == "OVERNIGHT"
-            and isinstance(raw_s, Mapping)
-            and raw_s.get("execution_mechanism")
-        ):
-            mech, label = _overnight_row_display(raw_s, venue_profile, ts_utc)
-            merged[sess_k].update(execution_mechanism=mech, execution_mechanism_label=label)
     return merged
 
 
@@ -8673,6 +8675,8 @@ def refresh_tv_mcp_sync_receipt(
 def refresh_tickets_from_paths(
     *,
     movers_path: Path,
+    diagnostics_dir: Path | None = None,
+    diagnostics_sha256: str | None = None,
     out_dir: Path,
     bundle_path: Path | None = None,
     venue: str = "IBKR",
@@ -8684,7 +8688,29 @@ def refresh_tickets_from_paths(
         raise ValueError(
             f"Refusing to write TV SOTA pack to non-native filesystem destination: {out_dir}"
         )
-    movers = json.loads(movers_path.read_text(encoding="utf-8"))
+    from tier0_sota.tv import publisher
+
+    if (diagnostics_dir is None) != (diagnostics_sha256 is None):
+        raise ValueError("diagnostics require both directory and receipt pin")
+    if diagnostics_dir is not None:
+        publisher._require_native(movers_path)
+    movers_bytes = movers_path.read_bytes()
+    diagnostic_files: dict[str, bytes] = {}
+    diagnostics: dict[str, Any] = {
+        "available": False,
+        "reason": "NO_AUTHORIZED_DIAGNOSTICS",
+        "order_eligible": False,
+    }
+    if diagnostics_dir is not None and diagnostics_sha256 is not None:
+        diagnostics, diagnostic_files = publisher.verified_diagnostics(
+            diagnostics_dir, diagnostics_sha256, movers_bytes, now_utc or publisher._wall_now()
+        )
+    elif any(
+        (out_dir / name).exists() or (out_dir / name).is_symlink()
+        for name in (*publisher._diagnostic_members(), publisher.DIAGNOSTICS_FILE)
+    ):
+        raise ValueError("unverified diagnostic artifacts in ticket pack")
+    movers = json.loads(movers_bytes)
     bundle = (
         json.loads(bundle_path.read_text(encoding="utf-8"))
         if bundle_path is not None and bundle_path.is_file()
@@ -8733,6 +8759,7 @@ def refresh_tickets_from_paths(
         paper_coordination=paper_coord,
         tv_cloud_sync=tv_cloud_sync,
     )
+    doc["offline_diagnostics"] = diagnostics
     doc["paper_farm_coordination"] = paper_coord
     if prune_reports:
         # These CLI diagnostics contain absolute workstation paths; do not publish them.
@@ -8816,6 +8843,7 @@ def refresh_tickets_from_paths(
         full_market_top_movers=movers.get("full_market_top_movers") or (),
         early_stage_ignition_movers=movers.get("early_stage_ignition_movers") or (),
     )
+    order_presets["offline_diagnostics"] = diagnostics
     tickets_md = render_tickets_markdown(doc)
     order_preset_cards_md = render_order_preset_cards_markdown(order_presets)
     wl_movers_first_txt = render_tv_movers_first_watchlist(
@@ -9015,6 +9043,14 @@ def refresh_tickets_from_paths(
         out_dir / "tv_upstream_sota_convergence_manifest.json",
         json.dumps(convergence_doc, indent=2) + "\n",
     )
+    if diagnostics_sha256 is not None:
+        for name, content in diagnostic_files.items():
+            publisher._require_native(out_dir / name)
+            publisher._replace_bytes(out_dir / name, content)
+            artifacts_map[name.removesuffix(".json")] = name
+        publisher.verified_diagnostics(
+            out_dir, diagnostics_sha256, movers_bytes, now_utc or publisher._wall_now()
+        )
     compounding = build_tv_compounding_manifest(
         doc,
         pine_path=(
@@ -9042,6 +9078,7 @@ def refresh_tickets_from_paths(
         manual_staged_presets=manual_staged,
         paper_coordination=paper_coord,
     )
+    finos_cockpit["offline_diagnostics"] = diagnostics
     _atomic_write_text(
         out_dir / "finos_tv_cockpit.json", json.dumps(finos_cockpit, indent=2) + "\n"
     )
@@ -11413,6 +11450,8 @@ def main() -> None:
     p = argparse.ArgumentParser(description="Tier-0 TV Half-Auto ticket generator")
     p.add_argument("--manifest-dir", type=Path, default=DEFAULT_MANIFEST_DIR)
     p.add_argument("--out-dir", type=Path, help="Defaults to <manifest-dir>/tv_sota_pack")
+    p.add_argument("--diagnostics-dir", type=Path)
+    p.add_argument("--diagnostics-sha256")
     p.add_argument("--sync-pine", type=Path, help="Sync only the committed four-script pack")
     p.add_argument("--venue", default="IBKR")
     p.add_argument(
@@ -11439,6 +11478,10 @@ def main() -> None:
     )
     a = p.parse_args()
     out_dir = a.out_dir if a.out_dir is not None else a.manifest_dir / "tv_sota_pack"
+    if (a.diagnostics_dir is not None or a.diagnostics_sha256 is not None) and (
+        a.sync_pine or a.preset_setup or a.show_handles
+    ):
+        p.error("diagnostics require ordinary ticket refresh")
     if a.sync_pine is not None:
         source = a.sync_pine
         if source.name != "pine" or not _is_native_pine_source_dir(source):
@@ -11495,6 +11538,8 @@ def main() -> None:
         return
     doc = refresh_tickets_from_paths(
         movers_path=a.manifest_dir / "live_whole_market_movers_manifest.json",
+        diagnostics_dir=a.diagnostics_dir,
+        diagnostics_sha256=a.diagnostics_sha256,
         bundle_path=a.manifest_dir / "live_lane_order_preset_bundle.json",
         out_dir=out_dir,
         venue=a.venue,

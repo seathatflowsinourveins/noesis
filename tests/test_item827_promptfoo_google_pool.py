@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
@@ -402,10 +403,10 @@ def test_a_rendered_prompt_above_its_priced_bound_stops_the_suite(
     pool, fake = funded_google_pool, fake_promptfoo
     real_load = pf.load_paid_google_suite
 
-    def shrunk(cfg: Path, *, model: str) -> Any:
+    def shrunk(cfg: Path, *, model: str, as_of: Any = None) -> Any:
         from dataclasses import replace
 
-        suite = real_load(cfg, model=model)
+        suite = real_load(cfg, model=model, as_of=as_of)
         return replace(suite, case_input_bound_bytes=tuple(10 for _ in suite.cases))
 
     monkeypatch.setattr(pf, "load_paid_google_suite", shrunk)
@@ -797,10 +798,17 @@ def test_subprocess_environment_is_an_allowlist(
         "DOTENV_CONFIG_PATH",
         "GEMINI_API_KEY",
     }
+    # Check the exact process environment before the interpreter can add platform keys.
+    assert (
+        set(pf.build_promptfoo_subprocess_env(provider="google", api_key=POOL_FIXTURE_GEMINI_KEY))
+        == allowed
+    )
+    startup_keys = {"LC_CTYPE"}
+    if sys.platform == "darwin":
+        startup_keys.add("__CF_USER_TEXT_ENCODING")
     for call in calls:
         env = call["env"]
-        # LC_CTYPE is set by the fake's own interpreter at start-up, not passed by the runner.
-        assert set(env) - {"LC_CTYPE"} == allowed
+        assert set(env) - startup_keys == allowed
         assert env["GEMINI_API_KEY"] == POOL_FIXTURE_GEMINI_KEY
         assert env["PATH"] == os.environ["PATH"]
         assert env["HOME"] == os.environ["HOME"]

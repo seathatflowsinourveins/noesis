@@ -3128,13 +3128,23 @@ def test_reconcile_fills_routes_a_partly_filled_then_replaced_order(
     assert cursor is not None and cursor[0] == "ex-pf"  # the cursor moved with the verdict
     outcome = runner.last_reconcile_outcome(lane)
     assert outcome is not None
-    if verdict != "unproven":
-        # Owned: recorded once, never parked. Definitely "not ours": skipped. Clean either way.
-        expected_tca = _REPLACED_LEG_ROW if verdict == "owned" else {}
-        assert _tca_rows(lane.duckdb_path) == expected_tca
+    if verdict == "owned":
+        # Owned: recorded once, never parked. Clean.
+        assert _tca_rows(lane.duckdb_path) == _REPLACED_LEG_ROW
         assert rows == {}
         assert outcome["reconcile_clean"] is True and cursor[1] is not None
         assert lane.counters.get("reconcile_faults", 0) == 0
+        return
+    if verdict == "unowned":
+        # Updated for Item 1027 (B-1027w): unrecognized fills are no longer skipped cleanly;
+        # they are parked as open ``unrecognized_fill`` faults atomically with the cursor advance
+        # and never written to ``paper_tca_fills``.
+        assert _tca_exec_ids(lane.duckdb_path) == []
+        assert set(rows) == {"ex-pf"}
+        assert rows["ex-pf"]["reason"] == paper_farm.UNRECOGNIZED_FILL_PARK_REASON
+        assert rows["ex-pf"]["resolved_at_utc"] is None
+        assert outcome["reconcile_clean"] is False
+        assert outcome["reconcile_parked_fills_count"] == 1
         return
     assert _tca_exec_ids(lane.duckdb_path) == []
     assert set(rows) == {"ex-pf"}
@@ -3253,23 +3263,26 @@ def _unrelated_sell_after_reprice(
 
 
 def test_observe_skips_an_unrelated_fill_after_a_repriced_entry(tmp_path: Path) -> None:
-    # (a) One re-priced LONG decision with mirrored legs, then a SELL that is neither its leg
-    # nor a named exit: a finished "no", so no ledger row, no parked row and no fault.
+    # Updated for Item 1027 (B-1027w): an unrelated SELL that is neither a leg nor a named exit
+    # is still never written to ``paper_tca_fills`` and never reads the replacement, but is now
+    # parked as an open ``unrecognized_fill`` fault atomically with the cursor advance instead of
+    # being silently skipped with ``reconcile_clean=True``.
     orders, fill, by_cid = _unrelated_sell_after_reprice("mirrored")
     broker = _OwnedExitBroker(orders, [fill], by_cid=by_cid)
     lane = _lane(tmp_path, broker)
     _seed_decision_rows(lane.duckdb_path, [(ROOT_CID, "NVDA", "LONG", "TREND_ALIGNED_LONG")])
-    faults_before = lane.counters.get("reconcile_faults", 0)
 
     assert runner.reconcile_fills(lane, _QuoteData()) == 0
     assert _tca_exec_ids(lane.duckdb_path) == []
-    assert _parked_rows(lane.duckdb_path) == {}
-    assert lane.counters.get("reconcile_faults", 0) == faults_before == 0
+    parked = _parked_rows(lane.duckdb_path)
+    assert set(parked) == {"ex-man"}
+    assert parked["ex-man"]["reason"] == paper_farm.UNRECOGNIZED_FILL_PARK_REASON
+    assert parked["ex-man"]["resolved_at_utc"] is None
     outcome = runner.last_reconcile_outcome(lane)
-    assert outcome is not None and outcome["reconcile_clean"] is True
-    assert outcome["reconcile_parked_fills_count"] == 0
+    assert outcome is not None and outcome["reconcile_clean"] is False
+    assert outcome["reconcile_parked_fills_count"] == 1
     cursor = _cursor_token(lane.duckdb_path)
-    assert cursor is not None and cursor[0] == "ex-man" and cursor[1] is not None
+    assert cursor is not None and cursor[0] == "ex-man"
     # Judged on the root alone, like any candidate: the replacement was never read.
     assert ("get_order_by_id", HOP1_UUID) not in broker.calls
 
@@ -4238,14 +4251,19 @@ def test_group_miss_falls_through_to_the_candidate_walk(tmp_path: Path, miss: st
         finally:
             con.close()
 
+    # Updated for Item 1027 (B-1027w): after the candidate walk finishes with no owner, the
+    # unrecognized fill is parked as an open ``unrecognized_fill`` fault instead of skipped.
     assert runner.reconcile_fills(lane, _QuoteData()) == 0
     assert _tca_exec_ids(lane.duckdb_path) == []
-    assert _parked_rows(lane.duckdb_path) == {}
+    parked = _parked_rows(lane.duckdb_path)
+    assert set(parked) == {"ex-miss"}
+    assert parked["ex-miss"]["reason"] == paper_farm.UNRECOGNIZED_FILL_PARK_REASON
+    assert parked["ex-miss"]["resolved_at_utc"] is None
     assert _candidate_lookups(broker) == walked
     outcome = runner.last_reconcile_outcome(lane)
-    assert outcome is not None and outcome["reconcile_clean"] is True
+    assert outcome is not None and outcome["reconcile_clean"] is False
+    assert outcome["reconcile_parked_fills_count"] == 1
     assert outcome["reconcile_causal_filter_dropped"] == int(miss == "decided_after_the_fill_order")
-    assert lane.counters.get("reconcile_faults", 0) == 0
 
 
 @pytest.mark.parametrize("foreign_group", [FOREIGN_GROUP_UUID, None])
@@ -4272,12 +4290,18 @@ def test_foreign_fill_is_neither_recorded_nor_parked_whatever_group_it_states(
         lane.duckdb_path, rows, {GROUP_CIDS[0]: GROUP_UUID, GROUP_CIDS[1]: OTHER_GROUP_UUID}
     )
 
+    # Updated for Item 1027 (B-1027w): an unrecognized foreign fill is never written as a trade
+    # and is parked as an open ``unrecognized_fill`` fault atomically with cursor movement.
     assert runner.reconcile_fills(lane, _QuoteData()) == 0
     assert _tca_exec_ids(lane.duckdb_path) == []
-    assert _parked_rows(lane.duckdb_path) == {}
+    parked = _parked_rows(lane.duckdb_path)
+    assert set(parked) == {"ex-man"}
+    assert parked["ex-man"]["reason"] == paper_farm.UNRECOGNIZED_FILL_PARK_REASON
+    assert parked["ex-man"]["resolved_at_utc"] is None
     assert _candidate_lookups(broker) == [GROUP_CIDS[1], GROUP_CIDS[0]]
     outcome = runner.last_reconcile_outcome(lane)
-    assert outcome is not None and outcome["reconcile_clean"] is True
+    assert outcome is not None and outcome["reconcile_clean"] is False
+    assert outcome["reconcile_parked_fills_count"] == 1
 
 
 def test_adjudicator_dry_run_resolves_a_parked_stop_leg_through_its_group(tmp_path: Path) -> None:
@@ -4563,16 +4587,23 @@ def test_buy_fill_on_a_symbol_with_five_long_decisions_costs_no_candidate_lookup
     lane = _lane(tmp_path, broker)
     _seed_group_decisions(lane.duckdb_path, rows, None if ledger == "pre_column" else {})
 
+    # Updated for Item 1027 (B-1027w): an unrecognized BUY still costs 0 candidate lookups
+    # (never hits fan-out cap) and is never written as a trade, but is now parked as an open
+    # ``unrecognized_fill`` fault atomically with the cursor advance.
     assert runner.reconcile_fills(lane, _QuoteData()) == 0
     assert _candidate_lookups(broker) == []
     assert _order_lookups(broker) == [("get_order_by_id", PYR_UUID)]
     assert _tca_exec_ids(lane.duckdb_path) == []
-    assert _parked_rows(lane.duckdb_path) == {}
+    parked = _parked_rows(lane.duckdb_path)
+    assert set(parked) == {"ex-pyr"}
+    assert parked["ex-pyr"]["reason"] == paper_farm.UNRECOGNIZED_FILL_PARK_REASON
+    assert parked["ex-pyr"]["resolved_at_utc"] is None
     outcome = runner.last_reconcile_outcome(lane)
-    assert outcome is not None and outcome["reconcile_clean"] is True
+    assert outcome is not None and outcome["reconcile_clean"] is False
     assert outcome["reconcile_exit_context_capped"] == 0
+    assert outcome["reconcile_parked_fills_count"] == 1
     cursor = _cursor_token(lane.duckdb_path)
-    assert cursor is not None and cursor[0] == "ex-pyr" and cursor[1] is not None
+    assert cursor is not None and cursor[0] == "ex-pyr"
 
 
 def test_sell_stop_leg_reaches_the_third_long_decision_past_three_short_ones(

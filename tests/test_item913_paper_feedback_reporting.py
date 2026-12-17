@@ -862,6 +862,7 @@ def test_merit_ledger_columns_and_record_fields_match_main(tmp_path):
         "paper_tca_fills": [
             "account",
             "arrival_price",
+            "attribution_status",
             "borrow_bps",
             "borrow_days",
             "borrow_fee_usd",
@@ -882,6 +883,7 @@ def test_merit_ledger_columns_and_record_fields_match_main(tmp_path):
             "markout_60s_bps",
             "opportunity_bps",
             "order_qty",
+            "owner_client_order_id",
             "protective_stop_mode",
             "route",
             "session",

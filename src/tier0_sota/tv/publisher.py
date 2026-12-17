@@ -37,6 +37,7 @@ from tier0_sota.engine import us_equity_session_bounds_et
 from tier0_sota.live.stage_manifest import (
     GRAND_RANKING_ROW_COLLECTION_KEYS,
 )
+from tier0_sota.live.xs_ranker import classify_h128_advisory_band
 from tier0_sota.tv.bridge import TvAlertV1
 from tier0_sota.tv.tickets import (
     OVERNIGHT_24X5_LEADERS,
@@ -63,6 +64,9 @@ TV_SYMBOL = re.compile(r"[A-Z0-9_]+:[A-Z0-9][A-Z0-9.!_-]*")
 
 # Pre-release wire bytes. The reviewed schema and its pin move together.
 SCHEMA_PINS = {
+    "tv_subminute_alert_receipt.v1.schema.json": (
+        "91e30fc255b5e99f1bcde45dcd8d6c7331fbd34f764a3779c65d598ee5f1fe6d"
+    ),
     "live_meta_trend_manifest.v1.schema.json": (
         "0838b1d86c35d09f7e43b578841aae3f7229468d4cf8cdbe76e0626c74b030ae"
     ),
@@ -825,6 +829,7 @@ class _WireModel(BaseModel):
 
     @field_validator(
         "host_clock_read",
+        "order_eligible",
         "paper_only",
         "live_execution_enabled",
         "semi_auto_confirmed",
@@ -3619,6 +3624,599 @@ def _generation_evaluator(
     return evaluate
 
 
+SUBMINUTE_ALERT_RECEIPT_SCHEMA = "tier0.tv-subminute-alert-receipt.v1"
+SUBMINUTE_TIMEFRAME_STEP_MS: dict[str, int] = {
+    "1s": 1_000,
+    "5s": 5_000,
+    "15s": 15_000,
+}
+SubMinuteTimeframe = Literal["1s", "5s", "15s"]
+SubMinuteQuoteBookState = Literal[
+    "TWO_SIDED_VALID",
+    "ONE_SIDED_BID_ONLY",
+    "ONE_SIDED_ASK_ONLY",
+    "CROSSED_OR_LOCKED_QUOTE",
+    "NO_BID_NO_ASK",
+    "STALE_QUOTE_GT_5S",
+    "OVERNIGHT_HALTED",
+    "QUOTE_ABSENT",
+]
+
+
+class SubMinuteAlertReceipt(_WireModel):
+    """Fail-closed sub-minute (`1s`/`5s`/`15s`) delivery receipt (GAP-TV-04).
+
+    Separate offline evidence. No entry, delivery or platform action is authorized.
+    """
+
+    schema_version: Literal["tier0.tv-subminute-alert-receipt.v1"] = SUBMINUTE_ALERT_RECEIPT_SCHEMA
+    event_id: Digest
+    event_disposition: Literal["DIAGNOSTIC", "ENTRY"]
+    alert_type: AlertType
+    symbol: Symbol
+    side: Literal["BUY", "SELL"]
+    bar_timeframe: SubMinuteTimeframe
+    bar_close_utc: SourceStamp
+    bar_close_utc_ms: Annotated[int, Field(ge=0)]
+    t_close_ns: Annotated[int, Field(ge=0)]
+    emitted_at_utc: SourceStamp
+    alert_age_sec: float
+    clock_skew_sec: float
+    trigger_family: str = Field(default="FIRST_SECONDS_DAEMON_5S", min_length=1, max_length=64)
+    session_bucket: str = Field(min_length=1, max_length=32)
+    rvol_at_time: float
+    xs_pct_rank_sec: float | None = None
+    h128_advisory_band: str = Field(min_length=1, max_length=64)
+    quote_book_state: SubMinuteQuoteBookState
+    fault_delivery_quarantined: bool = False
+    order_eligible: Literal[False] = False
+    semi_auto_confirmed: Literal[False] = False
+    live_execution_enabled: Literal[False] = False
+
+    @model_validator(mode="after")
+    def _validate_subminute_contract(self) -> Self:
+        step_ms = SUBMINUTE_TIMEFRAME_STEP_MS[self.bar_timeframe]
+        if self.bar_close_utc_ms % step_ms != 0:
+            raise ValueError(
+                f"bar_close_utc_ms={self.bar_close_utc_ms} not aligned to {self.bar_timeframe} "
+                f"({step_ms} ms)"
+            )
+        if self.t_close_ns != self.bar_close_utc_ms * 1_000_000:
+            raise ValueError("t_close_ns must equal bar_close_utc_ms * 1_000_000")
+        close_delta = _utc_instant(self.bar_close_utc) - datetime(1970, 1, 1, tzinfo=UTC)
+        if close_delta != timedelta(milliseconds=self.bar_close_utc_ms):
+            raise ValueError("bar_close_utc does not match bar_close_utc_ms")
+        expected = _gate_functions().compute_tv_alert_event_id(
+            alert_type=self.alert_type,
+            symbol=self.symbol,
+            side=self.side,
+            bar_timeframe=self.bar_timeframe,
+            bar_close_utc_ms=self.bar_close_utc_ms,
+            event_disposition=self.event_disposition,
+        )
+        if expected != self.event_id:
+            raise ValueError("sub-minute event ID does not recompute")
+        if (
+            self.alert_age_sec
+            != (
+                _utc_instant(self.emitted_at_utc) - _utc_instant(self.bar_close_utc)
+            ).total_seconds()
+        ):
+            raise ValueError("inconsistent alert age")
+        if self.fault_delivery_quarantined != (self.quote_book_state != "TWO_SIDED_VALID"):
+            raise ValueError("inconsistent quarantine")
+        if not math.isfinite(self.alert_age_sec) or not (0.0 <= self.alert_age_sec <= 45.0):
+            raise ValueError(f"alert_age_sec out of bounds [0, 45]: {self.alert_age_sec!r}")
+        if not math.isfinite(self.clock_skew_sec) or abs(self.clock_skew_sec) > 5.0:
+            raise ValueError(f"clock_skew_sec out of bounds [-5, 5]: {self.clock_skew_sec!r}")
+        if not math.isfinite(self.rvol_at_time) or self.rvol_at_time < 0.0:
+            raise ValueError(f"rvol_at_time must be finite and >= 0: {self.rvol_at_time!r}")
+        if self.xs_pct_rank_sec is not None and (
+            not math.isfinite(self.xs_pct_rank_sec) or not (0.0 <= self.xs_pct_rank_sec <= 1.0)
+        ):
+            raise ValueError(f"xs_pct_rank_sec out of [0, 1]: {self.xs_pct_rank_sec!r}")
+        if self.quote_book_state != "TWO_SIDED_VALID":
+            if not self.fault_delivery_quarantined:
+                raise ValueError(
+                    f"non-two-sided quote ({self.quote_book_state}) must set "
+                    "fault_delivery_quarantined=True"
+                )
+            if self.event_disposition != "DIAGNOSTIC":
+                raise ValueError(
+                    f"non-two-sided quote ({self.quote_book_state}) fails closed for ENTRY; "
+                    "only DIAGNOSTIC fault-delivery receipts are permitted"
+                )
+        if self.event_disposition != "DIAGNOSTIC":
+            raise ValueError("sub-minute diagnostics cannot be ENTRY")
+        return self
+
+
+def build_subminute_alert_receipt(
+    *,
+    symbol: str,
+    side: Literal["BUY", "SELL"],
+    alert_type: str,
+    bar_timeframe: SubMinuteTimeframe,
+    bar_close_utc: datetime | str,
+    emitted_at_utc: datetime | str,
+    session_bucket: str,
+    rvol_at_time: float,
+    quote_book_state: SubMinuteQuoteBookState = "TWO_SIDED_VALID",
+    event_disposition: Literal["DIAGNOSTIC", "ENTRY"] = "DIAGNOSTIC",
+    trigger_family: str = "FIRST_SECONDS_DAEMON_5S",
+    xs_pct_rank_1m: float = 0.5,
+    xs_rank_jump_3m: float = 0.0,
+    vwap_dist_atr: float = 0.5,
+    day_event_crowding_count: int = 1,
+    xs_pct_rank_sec: float | None = None,
+    clock_skew_sec: float = 0.0,
+) -> SubMinuteAlertReceipt:
+    """Build a strict fail-closed `1s`/`5s`/`15s` delivery receipt (GAP-TV-04)."""
+    for instant in (bar_close_utc, emitted_at_utc):
+        if isinstance(instant, datetime) and instant.utcoffset() is None:
+            raise ValueError("naive receipt timestamp")
+    close_dt = (
+        bar_close_utc.astimezone(UTC)
+        if isinstance(bar_close_utc, datetime)
+        else _utc_instant(bar_close_utc)
+    )
+    emit_dt = (
+        emitted_at_utc.astimezone(UTC)
+        if isinstance(emitted_at_utc, datetime)
+        else _utc_instant(emitted_at_utc)
+    )
+    epoch = datetime(1970, 1, 1, tzinfo=UTC)
+    close_delta = close_dt - epoch
+    if close_delta.microseconds % 1000 != 0:
+        raise ValueError("bar_close_utc must have exact millisecond precision")
+    bar_close_utc_ms = close_delta // timedelta(milliseconds=1)
+    t_close_ns = bar_close_utc_ms * 1_000_000
+    alert_age_sec = round((emit_dt - close_dt).total_seconds(), 6)
+    sym_u = symbol.strip().upper()
+    alert_u = alert_type.strip().upper()
+    quarantined = quote_book_state != "TWO_SIDED_VALID"
+    band = classify_h128_advisory_band(
+        trigger_family=trigger_family,
+        session_bucket=session_bucket,
+        xs_pct_rank_1m=xs_pct_rank_1m,
+        xs_rank_jump_3m=xs_rank_jump_3m,
+        vwap_dist_atr=vwap_dist_atr,
+        rvol_at_time=rvol_at_time,
+        day_event_crowding_count=day_event_crowding_count,
+        xs_pct_rank_sec=xs_pct_rank_sec,
+    )
+    event_id = _gate_functions().compute_tv_alert_event_id(
+        alert_type=alert_u,
+        symbol=sym_u,
+        side=side,
+        bar_timeframe=bar_timeframe,
+        bar_close_utc_ms=bar_close_utc_ms,
+        event_disposition=event_disposition,
+    )
+    return SubMinuteAlertReceipt(
+        event_id=event_id,
+        event_disposition=event_disposition,
+        alert_type=alert_u,
+        symbol=sym_u,
+        side=side,
+        bar_timeframe=bar_timeframe,
+        bar_close_utc=close_dt.isoformat(),
+        bar_close_utc_ms=bar_close_utc_ms,
+        t_close_ns=t_close_ns,
+        emitted_at_utc=emit_dt.isoformat(),
+        alert_age_sec=alert_age_sec,
+        clock_skew_sec=clock_skew_sec,
+        trigger_family=trigger_family,
+        session_bucket=session_bucket,
+        rvol_at_time=rvol_at_time,
+        xs_pct_rank_sec=xs_pct_rank_sec,
+        h128_advisory_band=band,
+        quote_book_state=quote_book_state,
+        fault_delivery_quarantined=quarantined,
+        order_eligible=False,
+        semi_auto_confirmed=False,
+        live_execution_enabled=False,
+    )
+
+
+def write_subminute_alert_receipt(
+    receipt: SubMinuteAlertReceipt,
+    output_path: Path,
+) -> dict[str, Any]:
+    """Atomically write a sub-minute receipt and verify SHA-256 readback equality."""
+    _require_native(output_path)
+    verify_schema_pins(Path(__file__).parent)
+    doc = receipt.model_dump(mode="json")
+    SubMinuteAlertReceipt.model_validate(doc)
+    raw = _json_bytes(doc)
+    expected_sha = _sha(raw)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    _replace_bytes(output_path, raw)
+    actual_sha = _sha(output_path.read_bytes())
+    if actual_sha != expected_sha:
+        raise ReadbackMismatch("sub-minute receipt readback SHA-256 mismatch")
+    return {
+        "schema_version": SUBMINUTE_ALERT_RECEIPT_SCHEMA,
+        "event_id": receipt.event_id,
+        "bar_timeframe": receipt.bar_timeframe,
+        "path": str(output_path),
+        "document_sha256": expected_sha,
+        "readback_sha256": actual_sha,
+        "byte_length": len(raw),
+        "order_eligible": False,
+    }
+
+
+DIAGNOSTICS_FILE = "tv_diagnostics_receipt.json"
+SECONDS_FILE = "subminute_alert_receipts.json"
+SECONDS_SCHEMA = "tv_subminute_alert_receipt.v1.schema.json"
+
+
+class DiagnosticAuthorization(_WireModel):
+    """Independently supplied SHA-256 pin binds scope and exact synthetic input bytes."""
+
+    schema_version: Literal["tier0.synthetic-authorization.v1"]
+    source_kind: Literal["ORIGINAL_SYNTHETIC"]
+    purpose: Literal["offline_ranking_and_after_alert"]
+    source_ref: SourceRef
+    issued_at_utc: SourceStamp
+    expires_at_utc: SourceStamp
+    movers_sha256: Digest
+    fixtures_sha256: Digest
+
+    def require_current(self, now: datetime) -> None:
+        issued = _utc_instant(self.issued_at_utc)
+        if not issued <= now < _utc_instant(self.expires_at_utc) or now - issued > timedelta(
+            seconds=180
+        ):
+            raise ValueError("expired or future diagnostic authorization")
+
+
+class DiagnosticReceipt(_WireModel):
+    schema_version: Literal["tier0.offline-diagnostics.v1"]
+    authorization: DiagnosticAuthorization
+    release_sha256: Digest
+    generated_at_utc: SourceStamp
+    seconds_schema_sha256: Digest
+    files: dict[str, Digest]
+    order_eligible: Literal[False]
+    live_execution_enabled: Literal[False]
+
+
+def _require_native(path: Path) -> None:
+    from tier0_sota.live.workflow_manifest import validate_operational_data_root_filesystem
+
+    if path.is_symlink() or not validate_operational_data_root_filesystem(path)["ok"]:
+        raise ValueError("redirected diagnostic path")
+
+
+def _seconds_receipt(row: object) -> SubMinuteAlertReceipt:
+    if not isinstance(row, dict) or set(row) != set(SubMinuteAlertReceipt.model_fields):
+        raise ValueError("incomplete seconds receipt")
+    return SubMinuteAlertReceipt.model_validate(row)
+
+
+def _diagnostic_streams(
+    movers: dict[str, Any], receipts: list[SubMinuteAlertReceipt], now: datetime
+) -> dict[str, Any]:
+    """Project only the bounded scanner diagnostics and disarmed seconds observations."""
+    from tier0_sota.live.scanner import _Tick
+
+    sweep = movers.get("full_market_sweep_summary")
+    if (
+        not isinstance(sweep, dict)
+        or movers.get("schema_version") != "tier0.whole-market-movers.v2"
+        or sweep.get("enabled") is not True
+        or type(sweep.get("universe_scanned")) is not int
+        or sweep["universe_scanned"] <= 0
+        or sweep.get("observed_snapshots") != sweep["universe_scanned"]
+        or type(sweep.get("admitted_snapshots")) is not int
+        or not 0 <= sweep["admitted_snapshots"] <= sweep["universe_scanned"]
+        or not re.fullmatch("[0-9a-f]{64}", str(sweep.get("membership_sha256")))
+    ):
+        raise ValueError("missing sweep identity")
+    signed = sweep.get("pure_signed_pct_movers")
+    sample = sweep.get("rejected_observation_sample")
+    count = sweep.get("quote_rejected_count")
+    if (
+        not isinstance(signed, dict)
+        or not isinstance(sample, list)
+        or type(count) is not int
+        or count < 0
+        or len(sample) > min(50, count)
+        or (count > 0 and not sample)
+        or type(signed.get("universe_with_price_count")) is not int
+        or not 0 <= signed["universe_with_price_count"] <= sweep["observed_snapshots"]
+    ):
+        raise ValueError("missing scanner partitions")
+    rejected = set()
+    signed_symbols = set()
+    for key in ("gainers", "losers"):
+        rows = signed.get(f"top_{key}")
+        total = signed.get(f"total_{key}_count")
+        if (
+            type(total) is not int
+            or total < 0
+            or not isinstance(rows, list)
+            or len(rows) != min(total, 50)
+        ):
+            raise ValueError("invalid signed movers")
+        previous = math.inf
+        for i, row in enumerate(rows, 1):
+            if (
+                not isinstance(row, dict)
+                or type(row.get("rank")) is not int
+                or row.get("rank") != i
+                or row.get("order_eligible") is not False
+                or not WIRE_SYMBOL.fullmatch(str(row.get("symbol", "")))
+                or type(row.get("daily_change_pct")) not in (int, float)
+            ):
+                raise ValueError("invalid signed row")
+            move = row["daily_change_pct"] * (1 if key == "gainers" else -1)
+            if not 0 <= move <= previous or row["symbol"] in signed_symbols:
+                raise ValueError("inconsistent signed ranking")
+            previous = move
+            signed_symbols.add(row["symbol"])
+            if row.get("quote_reject_reason", "unknown") or row.get("halt_latched") is not False:
+                rejected.add(row["symbol"])
+    if len(signed_symbols) > signed["universe_with_price_count"]:
+        raise ValueError("inconsistent signed coverage")
+    if any(
+        not isinstance(r, dict)
+        or r.get("order_eligible") is not False
+        or not r.get("reason")
+        or not r.get("symbol")
+        for r in sample
+    ):
+        raise ValueError("invalid rejection sample")
+    admitted = set()
+    minutes = []
+    for group in ("early_stage_ignition_movers", "full_market_top_movers"):
+        pool = movers.get(group)
+        if not isinstance(pool, list) or len(pool) > 50:
+            raise ValueError("invalid sweep pool")
+        for rank, row in enumerate(pool, 1):
+            if (
+                not isinstance(row, dict)
+                or type(row.get("rank")) is not int
+                or row["rank"] != rank
+                or row.get("symbol") in rejected
+                or row.get("order_eligible") is not False
+                or row.get("quote_reject_reason", "missing") is not None
+                or row.get("quote_book_state") not in ("TWO_SIDED_VALID", "LOCKED")
+                or row.get("halt_latched") is not False
+                or not WIRE_SYMBOL.fullmatch(str(row.get("symbol", "")))
+                or type(row.get("spread_bps")) not in (int, float)
+                or not 0 <= row["spread_bps"] <= 500
+            ):
+                raise ValueError("unsafe sweep row")
+            received = _utc_instant(row.get("received_at_utc"))
+            if received > now:
+                raise ValueError("future sweep receipt")
+            for kind, age in (("quote", 10), ("trade", 60)):
+                stamp = _Tick.parse(row.get(f"latest_{kind}_timestamp_utc"), strict=True)
+                if stamp is None or not _Tick(received - timedelta(seconds=age)) <= stamp <= _Tick(
+                    received
+                ):
+                    raise ValueError("unverified sweep clocks")
+            admitted.add(row["symbol"])
+            if group == "early_stage_ignition_movers":
+                minutes.append(
+                    {"symbol": row["symbol"], "rank": row["rank"], "order_eligible": False}
+                )
+    if len(admitted) > sweep["admitted_snapshots"] or len(receipts) > 50:
+        raise ValueError("inconsistent cohort size")
+    seconds = []
+    seen = set()
+    for rec in receipts:
+        if rec.event_id in seen or not _utc_instant(rec.emitted_at_utc) <= now <= _utc_instant(
+            rec.bar_close_utc
+        ) + timedelta(seconds=45):
+            raise ValueError("duplicate, future or stale seconds evidence")
+        seen.add(rec.event_id)
+        if (
+            not rec.fault_delivery_quarantined
+            and rec.symbol in admitted
+            and rec.xs_pct_rank_sec is not None
+        ):
+            seconds.append(rec.model_dump(mode="json"))
+    seconds.sort(key=lambda row: (-row["xs_pct_rank_sec"], row["event_id"]))
+    return {
+        "A_PURE_SIGNED_PCT_MOVERS": signed,
+        "B_SECONDS_EARLY_MOVERS": seconds,
+        "C_MINUTE_EARLY_MOVERS": minutes,
+        "D_HALTED_LULD_AND_STALE_LEDGER": {"rejected_observations": count, "sample": sample},
+    }
+
+
+def _diagnostic_members() -> tuple[str, str, str]:
+    from tier0_sota.live.alert_after_manifest import (
+        ALERT_AFTER_MANIFEST_FILENAME,
+        ALERT_AFTER_PARQUET_FILENAME,
+    )
+
+    return ALERT_AFTER_MANIFEST_FILENAME, ALERT_AFTER_PARQUET_FILENAME, SECONDS_FILE
+
+
+def verified_diagnostics(
+    directory: Path, pin: str, movers_bytes: bytes, now: datetime
+) -> tuple[dict[str, Any], dict[str, bytes]]:
+    """Read one pinned generation into memory. Never consume a pair on existence alone."""
+    import polars as pl
+
+    from tier0_sota.live import alert_after_manifest as after
+
+    verify_schema_pins(Path(__file__).parent)
+    path = directory / DIAGNOSTICS_FILE
+    _require_native(path)
+    raw = path.read_bytes()
+    if _sha(raw) != pin:
+        raise ValueError("diagnostic generation mismatch")
+    receipt = DiagnosticReceipt.model_validate(_read_object(raw))
+    receipt.authorization.require_current(now)
+    generated = _utc_instant(receipt.generated_at_utc)
+    receipt.authorization.require_current(generated)
+    members = _diagnostic_members()
+    if (
+        not timedelta(0) <= now - generated <= timedelta(seconds=60)
+        or receipt.authorization.movers_sha256 != _sha(movers_bytes)
+        or receipt.seconds_schema_sha256 != SCHEMA_PINS[SECONDS_SCHEMA]
+        or _gate_functions().verify_release_code_digest() != (receipt.release_sha256, None)
+        or set(receipt.files) != set(members)
+    ):
+        raise ValueError("unverified diagnostic generation")
+    data = {}
+    for filename in members:
+        member = directory / filename
+        _require_native(member)
+        data[filename] = member.read_bytes()
+        if _sha(data[filename]) != receipt.files[filename]:
+            raise ValueError("diagnostic member digest mismatch")
+    manifest = _read_object(data[members[0]])
+    model = after.AlertAfterPerformanceManifest.model_validate(manifest)
+    if (
+        manifest != model.model_dump(mode="json")
+        or model.generated_at_utc != receipt.generated_at_utc
+        or model.r5_program_sha256 != after.FROZEN_R5_PROGRAM_SHA256
+        or len(model.rows) != model.cohort_summary.alerts_total
+        or not after.build_alert_after_performance_parquet_frame(manifest).equals(
+            pl.read_parquet(data[members[1]])
+        )
+    ):
+        raise ValueError("inconsistent after-alert artifacts")
+    seconds = _read_object(data[SECONDS_FILE])
+    if (
+        set(seconds) != {"schema_version", "generated_at_utc", "receipts"}
+        or seconds["schema_version"] != "tier0.subminute-batch.v1"
+        or seconds["generated_at_utc"] != receipt.generated_at_utc
+        or not isinstance(seconds["receipts"], list)
+    ):
+        raise ValueError("invalid seconds generation")
+    receipts = [_seconds_receipt(r) for r in seconds["receipts"]]
+    movers = _read_object(movers_bytes)
+    if (
+        not timedelta(0)
+        <= now - _utc_instant(movers.get("generated_at_utc"))
+        <= timedelta(seconds=180)
+    ):
+        raise ValueError("stale diagnostic scan")
+    streams = _diagnostic_streams(movers, receipts, now)
+    data[DIAGNOSTICS_FILE] = raw
+    return {
+        "available": True,
+        "source_kind": receipt.authorization.source_kind,
+        "receipt_sha256": pin,
+        "streams": streams,
+        "order_eligible": False,
+    }, data
+
+
+def publish_diagnostics(args: argparse.Namespace) -> str:
+    """Explicit offline synthetic export. Serialize with the private publisher ledger."""
+    from tier0_sota.live import alert_after_manifest as after
+    from tier0_sota.live.alert_pregate import _resolve_projection_mode
+    from tier0_sota.live.sip_outcome_grader import assert_sip_timestamp_allowed
+
+    for path in (
+        args.authorization,
+        args.fixtures,
+        args.movers,
+        args.release_dir,
+        args.out_dir,
+        args.state_dir,
+    ):
+        _require_native(path)
+    verify_schema_pins(Path(__file__).parent)
+    raw = args.authorization.read_bytes()
+    if _sha(raw) != args.authorization_sha256:
+        raise ValueError("missing independent authorization pin")
+    auth = DiagnosticAuthorization.model_validate(_read_object(raw))
+    auth.require_current(_wall_now())
+    with publisher_ledger(args.out_dir, args.state_dir) as db:
+        auth.require_current(_wall_now())
+        gen = Generation.read(args.movers, None, None, None)
+        if gen.movers.sha256 != auth.movers_sha256 or gen.movers.data is None:
+            raise ValueError("wrong authorized scan")
+        digest, evaluate = _prepare_publication(gen, args.release_dir)
+        result = evaluate()
+        now = result.instant
+        auth.require_current(now)
+        bracket = result.publisher_clock_bracket
+        boot = result.publisher_clock.boottime_ns
+        if (
+            bracket.boottime_before_ns is None
+            or bracket.boottime_after_ns is None
+            or boot is None
+            or not bracket.boottime_before_ns <= boot <= bracket.boottime_after_ns
+        ):
+            raise ValueError("unverified publisher clock bracket")
+        if (
+            result.source.unavailable_reason
+            or not result.acquisition_evidence
+            or not result.acquisition_evidence.entitled_source_present
+            or abs((_wall_now() - now).total_seconds()) > 1
+        ):
+            raise ValueError("unverified scan or publisher clock")
+        payload = args.fixtures.read_bytes()
+        if _sha(payload) != auth.fixtures_sha256:
+            raise ValueError("wrong authorized fixture")
+        source = _read_object(payload)
+        if (
+            set(source) != {"events", "bars", "seconds"}
+            or any(not isinstance(v, list) for v in source.values())
+            or len(source["seconds"]) > 50
+        ):
+            raise ValueError("expected explicit diagnostic cohorts")
+        receipts = [_seconds_receipt(row) for row in source["seconds"]]
+        _diagnostic_streams(gen.movers.document, receipts, now)
+        mode = _resolve_projection_mode(now, None)
+        assert_sip_timestamp_allowed(now, mode=mode, context="diagnostic publication")
+        for rec in receipts:
+            assert_sip_timestamp_allowed(
+                _utc_instant(rec.bar_close_utc), mode=mode, context="seconds bar"
+            )
+        manifest = after.build_alert_after_performance_manifest(
+            [after.AlertAfterEventInput.model_validate(e) for e in source["events"]],
+            [after.AlertAfterBar.model_validate(b) for b in source["bars"]],
+            mode=mode,
+            generated_at_utc=now,
+        )
+        pair = after.write_alert_after_performance_artifacts(manifest, args.out_dir)
+        seconds = _json_bytes(
+            {
+                "schema_version": "tier0.subminute-batch.v1",
+                "generated_at_utc": now.isoformat(),
+                "receipts": [rec.model_dump(mode="json") for rec in receipts],
+            }
+        )
+        _replace_bytes(args.out_dir / SECONDS_FILE, seconds)
+        json_name, pq_name, _ = _diagnostic_members()
+        receipt = DiagnosticReceipt(
+            schema_version="tier0.offline-diagnostics.v1",
+            authorization=auth,
+            release_sha256=digest,
+            generated_at_utc=now.isoformat(),
+            seconds_schema_sha256=SCHEMA_PINS[SECONDS_SCHEMA],
+            files={
+                json_name: pair["json_sha256"],
+                pq_name: pair["parquet_sha256"],
+                SECONDS_FILE: _sha(seconds),
+            },
+            order_eligible=False,
+            live_execution_enabled=False,
+        )
+        content = _json_bytes(receipt.model_dump(mode="json"))
+        pin = _sha(content)
+        _replace_bytes(args.out_dir / DIAGNOSTICS_FILE, content)
+        verified_diagnostics(args.out_dir, pin, gen.movers.data, _wall_now())
+        db.execute(
+            "CREATE TABLE IF NOT EXISTS offline_diagnostics "
+            "(receipt_sha256 VARCHAR PRIMARY KEY, receipt BLOB)"
+        )
+        db.execute("INSERT OR IGNORE INTO offline_diagnostics VALUES (?, ?)", [pin, content])
+        return pin
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -3652,7 +4250,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     verify_cmd.add_argument("--require-available", action="store_true")
     verify_cmd.add_argument("--allow-stale", action="store_true")
 
+    diagnostics = subparsers.add_parser("publish-diagnostics")
+    for name in ("movers", "fixtures", "authorization", "out-dir", "state-dir", "release-dir"):
+        diagnostics.add_argument("--" + name, type=Path, required=True)
+    diagnostics.add_argument("--authorization-sha256", required=True)
     args = parser.parse_args(argv)
+    if args.command == "publish-diagnostics":
+        print(publish_diagnostics(args))
+        return 0
     if args.command == "verify-display":
         try:
             parsed, watch_path = verify_display_dir(

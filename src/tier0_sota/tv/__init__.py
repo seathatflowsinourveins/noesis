@@ -12,6 +12,11 @@ from tier0_sota.tv.bridge import (
     sync_tv_audit_duckdb_snapshot,
     validate_tv_alert_payload,
 )
+from tier0_sota.tv.publisher import (
+    SubMinuteAlertReceipt,
+    build_subminute_alert_receipt,
+    write_subminute_alert_receipt,
+)
 from tier0_sota.tv.tickets import (
     MULTI_SITUATION_SETUP_PLAYBOOK,
     build_finos_tv_cockpit,
@@ -38,6 +43,9 @@ from tier0_sota.tv.tickets import (
 )
 
 __all__ = [
+    "SubMinuteAlertReceipt",
+    "build_subminute_alert_receipt",
+    "write_subminute_alert_receipt",
     "MULTI_SITUATION_SETUP_PLAYBOOK",
     "TvAlertV1",
     "build_finos_tv_cockpit",

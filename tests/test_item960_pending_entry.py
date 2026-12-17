@@ -64,6 +64,9 @@ def _reverse(root: Path, sim: Sim) -> dict[str, Any]:
     lane.start_equity = Decimal("100000")
     lane.equity_verified_at = sim.now.timestamp()
     (root / tiers._TCA_MANIFEST).write_text(json.dumps(tiers._MEASURED_TCA_RECEIPT))
+    (root / tiers._SCAN_MANIFEST).write_text(
+        json.dumps(tiers._scan_with_one_mover("RTH", "SHORT", now_utc=sim.now)[0])
+    )
     reverse = ex.PendingReverseCandidate(
         source_symbol="NVDA",
         source_side="LONG",
@@ -100,7 +103,6 @@ def _reverse(root: Path, sim: Sim) -> dict[str, Any]:
 def _dispatch(args: dict[str, Any]) -> tuple[bool, str]:
     decision = {"admitted": True, "symbol_quality_tier": "TIER_1_MEGA_FLAGSHIP_LIQUID"}
     with (
-        mock.patch.object(ex, "_lookup_mover_context", return_value=({"symbol": "NVDA"}, {}, [])),
         mock.patch.object(ex, "evaluate_mtf_decisive_entry", return_value=decision),
     ):
         return ex.admit_pending_reverse_on_tick(**args)
