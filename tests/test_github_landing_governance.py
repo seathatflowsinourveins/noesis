@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T02:04:41Z",
+        "measured_at": "2026-12-17T02:16:39Z",
         "base_pair_count": 10050,
         "base_pairs_sha256": "0d47a7e4aaebda44c1b5db5c40d1d901f92e57d4c03012cd820760dcf552db1d",
         "unchanged_pair_count": 10050,
@@ -4926,20 +4926,78 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_item1217_live_hold_gauge_export.py::test_observer_embedded_entry_hold"
                 "_disagreement_and_paper_doc_rejection"
             ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_10_closed_guard_with_held_sh"
+                "ares_adopted_by_next_coverage_pass"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_11_skipped_adoption_cases_na"
+                "med_as_gaps_in_coverage_record"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_1_passive_entry_ttl_cancel_4"
+                "22_full_fill_records_filled_and_arms_guard"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_2_passive_entry_ttl_cancel_4"
+                "22_partial_fill_records_partial_and_arms_guard"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_3_stale_rest_cancel_entry_re"
+                "st_422_fill_race_reads_back_no_raise"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_4a_unwrapped_cancel_18190_en"
+                "try_handoff_422_fill_race_no_fault_control"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_4a_unwrapped_cancel_18190_en"
+                "try_handoff_422_fill_race_reads_back_state"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_4b_unwrapped_cancel_18889_re"
+                "store_guards_422_fill_race_no_fault"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_4c_unwrapped_cancel_8854_tri"
+                "gger_supervised_stop_422_fill_race_no_fault"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_5_cancel_422_failed_readback"
+                "_records_unknown_and_reads_position"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_6_refusal_counter_classifies"
+                "_fill_race_by_readback_not_message_words"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_7_ttl_cancel_success_reads_b"
+                "ack_partial_fill_keeps_lock_and_requests_reconcile"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_8_ttl_cancel_404_reads_back_"
+                "partial_fill_keeps_lock_and_requests_reconcile"
+            ),
+            (
+                "tests/test_item1231_paper_cancel_fill_race.py::test_9_end_lifecycle_when_flat_ho"
+                "lds_canceled_partial_fill_without_filled_at_in_settle_window"
+            ),
+            "tests/test_item1231_paper_cancel_fill_race.py::test_risk_kernel_sha256_unchanged",
         ],
         "removed_node_ids": [],
         "command": (
             ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q "
             "--junitxml=.github/test-durations-delta.xml "
-            "tests/test_item1217_live_hold_gauge_export.py"
+            "tests/test_item1217_live_hold_gauge_export.py "
+            "tests/test_item1231_paper_cancel_fill_race.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "faca6194423461784fb70c0eb7374fb77a27166733aea6b4d177235cc303c770",
-        "delta_pairs_sha256": "69d119eb789c7dc10c17f26b9ec1fe0b2211d52d7cb2ab7e795548e96f09c5fe",
+        "junit_xml_sha256": "efe62684ddef3cb2ed410980165c40f08adb36317535085a77f273a0f5d08e2c",
+        "delta_pairs_sha256": "eaa5c5513f726218d91c6a969dd591a27ff8ba380a739f3d021f1aff7a8993d1",
     },
-    "pair_count": 10055,
-    "pairs_sha256": "adcbc4f8291b35b20ddeb6d8feacb3e2ff725f0a9b2c2bb8d104715e8ad6be1e",
-    "provenance_sha256": "c84ca8f7e85fd76ada1494f1ce79845fd6092642a0f7a1a0132db653639dc559",
+    "pair_count": 10070,
+    "pairs_sha256": "74497c9f8caa8449e4ab82777db26f0947f900094543716339ad84f30ea35573",
+    "provenance_sha256": "46d663248e2c1a3f0256bc747a919051b1ac3a424a7872c4faaae40f1b31c63c",
 }
 
 
