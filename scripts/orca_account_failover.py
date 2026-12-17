@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Official-CLI wrapper for Orca native multi-account inspection, failover & Bifrost probe."""
+"""Official-CLI wrapper for Orca native multi-account inspection, failover & OmniRoute probe."""
 
 from __future__ import annotations
 
@@ -27,11 +27,14 @@ _DEFAULT_DATA_ROOT = Path(
     or (r"Z:\sota-data" if os.name == "nt" else str(Path.home() / "sota-data"))
 )
 DEFAULT_MANIFEST_PATH = _DEFAULT_DATA_ROOT / "manifests" / "orca_account_failover_status.json"
-_LITERAL_DEFAULT_BIFROST_BASE_URL = "http://127.0.0.1:20129"
+_LITERAL_DEFAULT_OMNIROUTE_BASE_URL = "http://127.0.0.1:20128"
+_LITERAL_DEFAULT_GATEWAY_BASE_URL = _LITERAL_DEFAULT_OMNIROUTE_BASE_URL
+# Backwards-compatible alias kept aligned to live loopback OmniRoute :20128.
+_LITERAL_DEFAULT_BIFROST_BASE_URL = _LITERAL_DEFAULT_OMNIROUTE_BASE_URL
 
 
 def _resolve_default_gateway_base_url() -> str:
-    """Resolve default gateway URL dynamically in strict env precedence before :20129 literal."""
+    """Resolve default gateway URL dynamically in strict env precedence before :20128 literal."""
     for env_key in (
         "BIFROST_BASE_URL",
         "NOESIS_GATEWAY_BASE_URL",
@@ -41,14 +44,15 @@ def _resolve_default_gateway_base_url() -> str:
         val = os.environ.get(env_key, "").strip()
         if val:
             return val
-    return _LITERAL_DEFAULT_BIFROST_BASE_URL
+    return _LITERAL_DEFAULT_OMNIROUTE_BASE_URL
 
 
-DEFAULT_BIFROST_BASE_URL = _resolve_default_gateway_base_url()
-DEFAULT_GATEWAY_BASE_URL = DEFAULT_BIFROST_BASE_URL
-# Backwards-compatible alias for legacy callers (defaults to Bifrost :20129 unless overridden).
-DEFAULT_OMNIROUTE_BASE_URL = DEFAULT_BIFROST_BASE_URL
+DEFAULT_OMNIROUTE_BASE_URL = _resolve_default_gateway_base_url()
+DEFAULT_GATEWAY_BASE_URL = DEFAULT_OMNIROUTE_BASE_URL
+# Backwards-compatible alias (defaults to live loopback OmniRoute :20128 unless overridden).
+DEFAULT_BIFROST_BASE_URL = DEFAULT_OMNIROUTE_BASE_URL
 DEFAULT_THRESHOLD_PCT = 82.0
+DEFAULT_FABLE_THRESHOLD_PCT = 50.0
 DEFAULT_STRATEGY = "pre-reset-drain"
 DEFAULT_MAX_SNAPSHOT_AGE_S = 86400.0
 MAX_GATEWAY_RESPONSE_BYTES = 2 * 1024 * 1024
@@ -56,6 +60,24 @@ MAX_OMNIROUTE_RESPONSE_BYTES = MAX_GATEWAY_RESPONSE_BYTES
 SUPPORTED_STRATEGIES: tuple[str, ...] = ("pre-reset-drain", "lowest-usage")
 FAILOVER_AGENTS = ("claude", "codex")
 SUPPORTED_AGENTS = ("claude", "codex", "antigravity")
+EXCLUDE_PREFIXES_ENV = "ORCA_ACCOUNT_EXCLUDE_PREFIXES"
+# Owner-agnostic standing default: only the shared 'system' fallback is excluded in tracked
+# source; host-specific standing exclusions are injected at runtime via
+# ORCA_ACCOUNT_EXCLUDE_PREFIXES, --exclude-file, or --exclude.
+MASTER_STANDING_EXCLUSIONS: frozenset[str] = frozenset({"system"})
+_SYSTEM_TARGET_ALIASES: frozenset[str] = frozenset(
+    {"system", "claude-system-default", "codex-system-default"}
+)
+_SAFE_EXCLUDE_PREFIX_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
+_SAFE_HEALTH_PATH_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,127}$")
+_AGY_FAULT_KEYS: tuple[str, ...] = (
+    "error",
+    "failureKind",
+    "authFailureAccount",
+    "signedOutAt",
+    "unverifiableOwner",
+    "ownerNotSetUp",
+)
 # Antigravity meters two model groups per account, each with a weekly quota and a five-hour
 # session window. Orca reports them as rows of ``rateLimits.buckets``: Gemini models
 # (``gemini-weekly``, ``gemini-5h``) and third-party Claude/GPT models (``3p-weekly``,
@@ -756,6 +778,129 @@ def _validate_threshold_pct(threshold_pct: float) -> float:
     return val
 
 
+def _validate_fable_threshold_pct(fable_threshold_pct: float) -> float:
+    if isinstance(fable_threshold_pct, bool) or not isinstance(fable_threshold_pct, (int, float)):
+        raise ValueError(
+            f"fable_threshold_pct must be a finite number in (0, 100], got {fable_threshold_pct!r}"
+        )
+    val = float(fable_threshold_pct)
+    if not math.isfinite(val) or val <= 0.0 or val > 100.0:
+        raise ValueError(f"fable_threshold_pct must be in (0, 100], got {fable_threshold_pct!r}")
+    return val
+
+
+def _parse_exclude_tokens(raw_text: str) -> tuple[str, ...]:
+    """Split comma/whitespace-separated exclude prefixes, ignoring '#' comment lines."""
+    tokens: list[str] = []
+    for raw_line in raw_text.splitlines():
+        body = raw_line.split("#", 1)[0].strip()
+        if not body:
+            continue
+        for piece in re.split(r"[\s,]+", body):
+            cleaned = piece.strip()
+            if cleaned:
+                tokens.append(cleaned)
+    return tuple(tokens)
+
+
+def _default_exclude_prefixes_from_env(env: dict[str, str] | None = None) -> tuple[str, ...]:
+    source = os.environ if env is None else env
+    raw = source.get(EXCLUDE_PREFIXES_ENV, "")
+    if not isinstance(raw, str) or not raw.strip():
+        return ()
+    return _parse_exclude_tokens(raw)
+
+
+def _load_exclude_prefixes_file(path: Path | str) -> tuple[str, ...]:
+    file_path = Path(path).expanduser()
+    try:
+        raw_text = file_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ValueError(f"Unable to read exclude-file {file_path}: {exc}") from exc
+    return _parse_exclude_tokens(raw_text)
+
+
+def _normalize_exclude_prefixes(
+    exclude_prefixes: tuple[str, ...] | frozenset[str] | list[str] = (),
+    *,
+    enforce_master_exclusions: bool = True,
+    allow_system_target: bool = False,
+    env: dict[str, str] | None = None,
+) -> frozenset[str]:
+    prefixes: set[str] = set()
+    if enforce_master_exclusions:
+        prefixes.update(MASTER_STANDING_EXCLUSIONS)
+        for env_tok in _default_exclude_prefixes_from_env(env=env):
+            cleaned_env = env_tok.strip().lower()
+            if not cleaned_env:
+                continue
+            if "@" in cleaned_env or not _SAFE_EXCLUDE_PREFIX_RE.fullmatch(cleaned_env):
+                raise ValueError(
+                    f"{EXCLUDE_PREFIXES_ENV} entry must be an account ID prefix or 'system' "
+                    "(no emails or whitespace)"
+                )
+            prefixes.add(cleaned_env)
+    if not allow_system_target:
+        prefixes.add("system")
+    else:
+        prefixes.discard("system")
+    for raw in exclude_prefixes:
+        if not isinstance(raw, str):
+            raise ValueError(f"exclude_prefixes entries must be str, got {type(raw).__name__}")
+        cleaned = raw.strip().lower()
+        if not cleaned:
+            raise ValueError("exclude_prefixes entries must be non-empty")
+        if "@" in cleaned or not _SAFE_EXCLUDE_PREFIX_RE.fullmatch(cleaned):
+            raise ValueError(
+                "exclude_prefixes entry must be an account ID prefix or 'system' "
+                "(no emails or whitespace)"
+            )
+        prefixes.add(cleaned)
+    return frozenset(prefixes)
+
+
+def _target_exclusion_reason(
+    account_id: str,
+    excluded_prefixes: frozenset[str],
+    *,
+    allow_system_target: bool = False,
+    runs_on_system_default: bool = False,
+) -> str | None:
+    acc_low = str(account_id or "").strip().lower()
+    if not acc_low:
+        return None
+    if not allow_system_target and (acc_low in _SYSTEM_TARGET_ALIASES or runs_on_system_default):
+        return "system_target_forbidden"
+    if "system" in excluded_prefixes and (
+        acc_low in _SYSTEM_TARGET_ALIASES or runs_on_system_default
+    ):
+        return "system_target_forbidden"
+    for pref in excluded_prefixes:
+        if pref == "system":
+            continue
+        if acc_low.startswith(pref):
+            if pref in MASTER_STANDING_EXCLUSIONS:
+                return "master_standing_exclusion"
+            return "explicit_exclude_prefix"
+    return None
+
+
+def _has_antigravity_read_fault(mapping: dict[str, Any]) -> bool:
+    for fk in _AGY_FAULT_KEYS:
+        val = mapping.get(fk)
+        if val is not None and val is not False and val != "":
+            return True
+    usage_meta = mapping.get("usageMetadata")
+    if usage_meta is not None:
+        if not isinstance(usage_meta, dict):
+            return True
+        for fk in _AGY_FAULT_KEYS:
+            val = usage_meta.get(fk)
+            if val is not None and val is not False and val != "":
+                return True
+    return False
+
+
 def _validate_max_snapshot_age_s(max_snapshot_age_s: float) -> float:
     if isinstance(max_snapshot_age_s, bool) or not isinstance(max_snapshot_age_s, (int, float)):
         raise ValueError(
@@ -927,6 +1072,7 @@ def _evaluate_bucket_watermarks(
     snapshot_staleness_reason: str | None,
     wrapper: dict[str, Any] | None = None,
     root_context: dict[str, Any] | None = None,
+    fable_threshold_pct: float | None = None,
 ) -> tuple[bool, bool, bool]:
     """Evaluate per-bucket watermark validity against snapshot age and reset boundaries.
 
@@ -967,7 +1113,11 @@ def _evaluate_bucket_watermarks(
     for bucket_name, bucket_pct in bucket_pcts:
         if bucket_pct is None:
             continue
-        if bucket_pct >= threshold_pct:
+        is_fable_cap = bucket_name == "fableWeekly" and fable_threshold_pct is not None
+        exceeds_watermark = (
+            bucket_pct > fable_threshold_pct if is_fable_cap else bucket_pct >= threshold_pct
+        )
+        if exceeds_watermark:
             raw_over_threshold = True
         bucket_dict = _as_dict(rl.get(bucket_name))
         bucket_resets_ms = _normalize_timestamp_ms(bucket_dict.get("resetsAt"))
@@ -991,7 +1141,7 @@ def _evaluate_bucket_watermarks(
         else:
             bucket_stale = False
 
-        if (not bucket_stale) and (not bucket_reset_expired) and bucket_pct >= threshold_pct:
+        if (not bucket_stale) and (not bucket_reset_expired) and exceeds_watermark:
             over_threshold = True
 
     return (over_threshold, raw_over_threshold, any_bucket_reset_expired)
@@ -1037,6 +1187,7 @@ def _parse_candidate_health(
     is_active: bool,
     threshold_pct: float,
     include_fable: bool,
+    fable_threshold_pct: float | None = DEFAULT_FABLE_THRESHOLD_PCT,
     account: dict[str, Any] | None = None,
     agent: str = "",
     now_ms: int | None = None,
@@ -1124,6 +1275,7 @@ def _parse_candidate_health(
         snapshot_staleness_reason=snapshot_staleness_reason,
         wrapper=wrapper or None,
         root_context=root_context,
+        fable_threshold_pct=fable_threshold_pct if include_fable else None,
     )
     reset_window_expired = bool(primary_reset_window_expired or any_bucket_reset_expired)
     reset_credits = _parse_reset_credits(rl.get("rateLimitResetCredits"))
@@ -1279,6 +1431,44 @@ def _parse_candidate_health(
     }
 
 
+def _evaluate_claude_fable_candidate_status(
+    cand: dict[str, Any],
+    rate_limits: dict[str, Any] | None,
+    *,
+    fable_threshold_pct: float,
+    now_ms: int,
+    max_snapshot_age_s: float,
+) -> tuple[bool, bool]:
+    """Return ``(fable_eligible, fable_over_cap)`` decoupled from general Opus health."""
+    fable_pct = cand.get("fable_weekly_used_pct")
+    if not isinstance(fable_pct, (int, float)) or isinstance(fable_pct, bool):
+        return (False, False)
+    fable_val = float(fable_pct)
+    fable_over_cap = fable_val > fable_threshold_pct
+    rl = _as_dict(rate_limits)
+    fable_dict = _as_dict(rl.get("fableWeekly"))
+    fable_resets_ms = _normalize_timestamp_ms(fable_dict.get("resetsAt"))
+    fable_reset_expired = fable_resets_ms is not None and fable_resets_ms <= now_ms
+    fable_own_ts, fable_own_invalid = _scan_timestamp_sources([fable_dict])
+    fable_subbucket_stale = bool(
+        fable_own_invalid
+        or (fable_own_ts and (now_ms - min(fable_own_ts)) > round(max_snapshot_age_s * 1000.0))
+    )
+    extra_usage = cand.get("extra_usage")
+    extra_usage_blocked = isinstance(extra_usage, dict) and (
+        extra_usage.get("enabled") is True or extra_usage.get("valid") is not True
+    )
+    fable_eligible = bool(
+        cand.get("healthy") is True
+        and not cand.get("reset_window_expired")
+        and not fable_reset_expired
+        and not fable_subbucket_stale
+        and not extra_usage_blocked
+        and fable_val <= fable_threshold_pct
+    )
+    return (fable_eligible, fable_over_cap)
+
+
 def _candidate_sort_key(
     cand: dict[str, Any],
     *,
@@ -1325,12 +1515,17 @@ def _resolve_switch_decision(
     candidates: list[dict[str, Any]],
     *,
     strategy: str,
+    excluded_target_ids: set[str] | frozenset[str] = frozenset(),
 ) -> tuple[bool, str | None, str | None, list[dict[str, Any]]]:
     alternates = sorted(
         [c for c in candidates if not c["is_active"]],
         key=lambda cand: _candidate_sort_key(cand, strategy=strategy),
     )
-    healthy_alternates = [c for c in alternates if c["healthy"]]
+    healthy_alternates = [
+        c
+        for c in alternates
+        if c["healthy"] and str(c.get("account_id") or "") not in excluded_target_ids
+    ]
     best_alt = healthy_alternates[0] if healthy_alternates else None
 
     if active_health is not None and active_health["needs_switch"]:
@@ -1502,10 +1697,10 @@ def _build_pinned_worker_warning(
 
 
 def select_sota_route_for_task_tier(tier: str) -> dict[str, Any]:
-    """Map a task tier deterministically to native Orca logins or loopback Bifrost :20129 routes.
+    """Map a task tier deterministically to native Orca logins or loopback OmniRoute :20128 routes.
 
     Critical tiers target native Orca CLI logins (``claude``/``codex``/``antigravity``) with
-    optional loopback Bifrost ``:20129`` API-key / local Ollama / vLLM fallback routes. Enforces
+    optional loopback OmniRoute ``:20128`` API-key / local Ollama / vLLM fallback routes. Enforces
     a strict canonical lowercase tier spelling contract (rejecting non-strings, empty strings,
     surrounding whitespace, mixed/uppercase spellings, and unknown tiers with ``ValueError``),
     hard-bans consumer-OAuth proxying, and guarantees zero downgrade to free/playground providers.
@@ -1968,18 +2163,28 @@ def evaluate_antigravity_health(
     strategy: str = DEFAULT_STRATEGY,
     now_ms: int | None = None,
     max_snapshot_age_s: float = DEFAULT_MAX_SNAPSHOT_AGE_S,
+    exclude_prefixes: tuple[str, ...] | frozenset[str] | list[str] = (),
+    enforce_master_exclusions: bool = True,
+    allow_system_target: bool = False,
 ) -> dict[str, Any]:
     """Evaluate Antigravity account readiness & rate-limit status from Orca JSON payload.
 
     Besides the headline decision (unchanged, and never applied: Antigravity is not a failover
     agent here), each account's two weekly buckets are reported under ``quota_buckets`` and
     rolled up under ``bucket_report``. Each bucket is judged on its own figures, but an
-    account-level problem or a malformed bucket list makes both ``unknown``.
+    account-level problem or a malformed bucket list makes both ``unknown``. Also classifies
+    clean Orca 1.4.312 ``#68348`` ``inactiveAntigravityReads`` ``not-read`` rows as
+    ``standby_unread`` and detects expired post-reset cached windows with probe guidance.
     """
     threshold_pct = _validate_threshold_pct(threshold_pct)
     strategy = _validate_strategy(strategy)
     max_snapshot_age_s = _validate_max_snapshot_age_s(max_snapshot_age_s)
     eval_now_ms = _resolve_eval_now_ms(now_ms)
+    effective_exclusions = _normalize_exclude_prefixes(
+        exclude_prefixes,
+        enforce_master_exclusions=enforce_master_exclusions,
+        allow_system_target=allow_system_target,
+    )
 
     result = _as_dict(orca_payload.get("result"))
     section = _as_dict(result.get("antigravity"))
@@ -2014,8 +2219,42 @@ def evaluate_antigravity_health(
             else:
                 rl_map[acc_key] = (dict(item), None, None)
 
+    # Orca 1.4.312 Issue #68348: collect clean `inactiveAntigravityReads` `not-read` accounts.
+    # Fail closed if any row (or account entry) carries auth/ownership/sign-out/error faults
+    # or if duplicate rows disagree.
+    agy_unread_targets: set[str] = set()
+    agy_unread_faulted: set[str] = set()
+    for acc_item in accounts:
+        if not isinstance(acc_item, dict):
+            continue
+        a_id = str(acc_item.get("id") or acc_item.get("accountId") or "").strip()
+        if a_id and (acc_item.get("hasAuth") is False or _has_antigravity_read_fault(acc_item)):
+            agy_unread_faulted.add(a_id)
+    raw_inactive_reads = rate_root.get("inactiveAntigravityReads")
+    if isinstance(raw_inactive_reads, list):
+        for read_item in raw_inactive_reads:
+            if not isinstance(read_item, dict):
+                continue
+            r_id = str(read_item.get("accountId") or read_item.get("id") or "").strip()
+            if not r_id:
+                continue
+            raw_r_status = read_item.get("status")
+            is_clean_unread = (
+                isinstance(raw_r_status, str)
+                and raw_r_status.strip().lower() in ("not-read", "not_read")
+                and not _has_antigravity_read_fault(read_item)
+            )
+            if is_clean_unread:
+                agy_unread_targets.add(r_id)
+            else:
+                agy_unread_faulted.add(r_id)
+    agy_unread_targets -= agy_unread_faulted
+
     candidates: list[dict[str, Any]] = []
     seen_dedup_keys: set[str] = set()
+    standby_unread_prefixes: list[str] = []
+    expired_reset_prefixes: list[str] = []
+    excluded_target_ids: set[str] = set()
     for acc in accounts:
         if not isinstance(acc, dict):
             continue
@@ -2061,6 +2300,46 @@ def evaluate_antigravity_health(
                 wrapper=rl_entry[1] if rl_entry is not None else None,
             )
         )
+        has_live_rl_dict = rl_entry is not None and (
+            rl_entry[1] is not None
+            or bool(_as_list(rl_entry[0].get("buckets")))
+            or any(isinstance(rl_entry[0].get(k), dict) for k in ("weekly", "session", "monthly"))
+        )
+        wrapper_has_fault = rl_entry is not None and _has_antigravity_read_fault(rl_entry[0])
+        is_standby_unread = (
+            acc_id != active_id
+            and acc_id in agy_unread_targets
+            and acc_id not in duplicated_rl_ids
+            and not has_live_rl_dict
+            and not wrapper_has_fault
+            and (rl_entry is None or rl_entry[2] in (None, "rate_limits_null"))
+        )
+        expired_buckets: list[str] = []
+        if rl_entry is not None:
+            for b_row in _as_list(rl_entry[0].get("buckets")):
+                if not isinstance(b_row, dict):
+                    continue
+                b_id = _sanitize_enum_token(b_row.get("id"))
+                b_reset_ms = _normalize_timestamp_ms(b_row.get("resetsAt"))
+                if b_id and b_reset_ms is not None and b_reset_ms <= eval_now_ms:
+                    expired_buckets.append(b_id)
+        has_expired_reset = bool(expired_buckets or cand.get("reset_window_expired"))
+        excl_reason = (
+            _target_exclusion_reason(
+                acc_id,
+                effective_exclusions,
+                allow_system_target=allow_system_target,
+                runs_on_system_default=bool(acc.get("runsOnSystemDefault")),
+            )
+            if acc_id != active_id
+            else None
+        )
+        if excl_reason is not None:
+            excluded_target_ids.add(acc_id)
+        if is_standby_unread:
+            standby_unread_prefixes.append(_account_id_prefix(acc_id))
+        if has_expired_reset:
+            expired_reset_prefixes.append(_account_id_prefix(acc_id))
         candidates.append(cand)
 
     active_health = next((c for c in candidates if c["is_active"]), None)
@@ -2074,14 +2353,31 @@ def evaluate_antigravity_health(
         active_status = "configured"
 
     needs_switch, switch_reason, recommended_target, healthy_alternates = _resolve_switch_decision(
-        active_health, candidates, strategy=strategy
+        active_health, candidates, strategy=strategy, excluded_target_ids=excluded_target_ids
     )
+    excluded_targets_count = len(excluded_target_ids)
     telemetry = _summarize_candidates_telemetry(candidates)
+    standby_unread_sorted = sorted(standby_unread_prefixes)
+    expired_reset_sorted = sorted(expired_reset_prefixes)
+    probe_guidance: list[str] = []
+    if standby_unread_sorted:
+        probe_guidance.append(
+            "inactive_antigravity_standby_unread_issue_68348: "
+            "inactive seats are not read until selected via orca account select"
+        )
+    if expired_reset_sorted:
+        probe_guidance.append(
+            "expired_post_reset_cached_windows: "
+            "refresh via orca account list --json or select seat to clear stale post-reset cache"
+        )
+    if signed_out:
+        probe_guidance.append("chat_agy_signed_out: sign in to Antigravity in Orca desktop")
 
     return {
         "agent": "antigravity",
         "strategy": strategy,
         "threshold_pct": threshold_pct,
+        "fable_threshold_pct": None,
         "evaluated_at_ms": eval_now_ms,
         "evaluated_at_utc": _format_utc_ms(eval_now_ms),
         "active_account_id": active_id,
@@ -2091,6 +2387,10 @@ def evaluate_antigravity_health(
         "active_weekly_used_pct": active_health["weekly_used_pct"] if active_health else None,
         "active_monthly_used_pct": active_health["monthly_used_pct"] if active_health else None,
         "active_fable_weekly_used_pct": None,
+        "active_fable_eligible": None,
+        "active_fable_over_cap": None,
+        "fable_eligible_alternates_count": None,
+        "fable_recommended_target": None,
         "active_resets_at_ms": active_health["resets_at_ms"] if active_health else None,
         "active_resets_at_utc": active_health["resets_at_utc"] if active_health else None,
         "active_reset_description": active_health["resets_at_utc"] if active_health else None,
@@ -2100,6 +2400,15 @@ def evaluate_antigravity_health(
         "switch_reason": switch_reason,
         "recommended_target": recommended_target if needs_switch else None,
         "healthy_alternates_count": len(healthy_alternates),
+        "excluded_targets_count": excluded_targets_count,
+        "excluded_prefixes": sorted(effective_exclusions),
+        "master_exclusions_enforced": enforce_master_exclusions,
+        "allow_system_target": allow_system_target,
+        "standby_unread_accounts": standby_unread_sorted,
+        "standby_unread_count": len(standby_unread_sorted),
+        "expired_reset_accounts": expired_reset_sorted,
+        "expired_reset_accounts_count": len(expired_reset_sorted),
+        "probe_guidance": probe_guidance,
         "needs_refresh": telemetry["needs_refresh"],
         "stale_snapshots": telemetry["stale_snapshots"],
         "stale_snapshots_count": telemetry["stale_snapshots_count"],
@@ -2374,6 +2683,14 @@ def _is_conflicting_owner_and_model_id(raw_owner: str, id_prefix: str) -> bool:
     return bool(raw_owner in LOCAL_SELF_HOSTED_PROVIDERS and id_prefix in {"anthropic", "openai"})
 
 
+def _infer_gateway_kind(base_url: str) -> str:
+    try:
+        parsed = urllib.parse.urlsplit(base_url)
+    except ValueError:
+        return "bifrost"
+    return "omniroute" if parsed.port == 20128 else "bifrost"
+
+
 def _gateway_error_report(
     *,
     base_url: str,
@@ -2383,9 +2700,10 @@ def _gateway_error_report(
     http_status: int | None = None,
     health_endpoint_ok: bool | None = None,
     health_http_status: int | None = None,
+    gateway_kind: str | None = None,
 ) -> dict[str, Any]:
     return {
-        "gateway_kind": "bifrost",
+        "gateway_kind": gateway_kind or _infer_gateway_kind(base_url),
         "base_url": base_url,
         "reachable": reachable,
         "healthy": False,
@@ -2596,8 +2914,9 @@ def probe_bifrost_health(
     *,
     timeout_s: float = 3.0,
     probe_health_endpoint: bool = True,
+    health_path: str | None = None,
 ) -> dict[str, Any]:
-    """Probe loopback Bifrost gateway (`/health` + `/v1/models`) for API-key/Ollama/vLLM readiness.
+    """Probe loopback OmniRoute (`:20128` `/api/health`) or Bifrost (`/health`) + `/v1/models`.
 
     Uses a dedicated no-proxy, no-redirect loopback-only opener with a 2 MiB response byte cap,
     strict finite JSON parsing, conflicting owner/model-ID rejection, and zero secret echoing.
@@ -2613,6 +2932,26 @@ def probe_bifrost_health(
             http_status=None,
         )
 
+    gw_kind = _infer_gateway_kind(normalized_origin)
+    effective_health_path = (
+        health_path
+        if health_path is not None
+        else ("/api/health" if gw_kind == "omniroute" else "/health")
+    )
+    if (
+        not isinstance(effective_health_path, str)
+        or not _SAFE_HEALTH_PATH_RE.fullmatch(effective_health_path)
+        or ".." in effective_health_path
+    ):
+        return _gateway_error_report(
+            base_url=normalized_origin,
+            reachable=False,
+            latency_ms=None,
+            error="invalid_health_path",
+            http_status=None,
+            gateway_kind=gw_kind,
+        )
+
     started = time.monotonic()
     health_endpoint_ok: bool | None = None
     health_http_status: int | None = None
@@ -2620,7 +2959,7 @@ def probe_bifrost_health(
 
     if probe_health_endpoint:
         h_status, h_bytes, h_err = _fetch_loopback_response(
-            f"{normalized_origin}/health",
+            f"{normalized_origin}{effective_health_path}",
             normalized_origin=normalized_origin,
             timeout_s=timeout_s,
             started=started,
@@ -2849,7 +3188,7 @@ def probe_bifrost_health(
         diag = health_diagnostic or "health_endpoint_unhealthy"
         warnings.append(
             f"gateway_health_endpoint_unhealthy ({diag}): "
-            "loopback /health did not confirm positive healthy status"
+            f"loopback {effective_health_path} did not confirm positive healthy status"
         )
     if playground_only:
         warnings.append(
@@ -2881,13 +3220,14 @@ def probe_bifrost_health(
         valid_models > 0 and len(eligible_providers) > 0 and not playground_only and health_gate_ok
     )
     return {
-        "gateway_kind": "bifrost",
+        "gateway_kind": gw_kind,
         "base_url": normalized_origin,
         "reachable": True,
         "healthy": healthy,
         "http_status": status_code,
         "health_endpoint_ok": health_endpoint_ok,
         "health_http_status": health_http_status,
+        "health_endpoint_path": effective_health_path if probe_health_endpoint else None,
         "availability_scope": "catalog_only",
         "consumer_oauth_proxying_allowed": False,
         "total_models": valid_models,
@@ -2939,10 +3279,14 @@ def evaluate_agent_failover(
     agent: str,
     *,
     threshold_pct: float = DEFAULT_THRESHOLD_PCT,
+    fable_threshold_pct: float | None = DEFAULT_FABLE_THRESHOLD_PCT,
     include_fable: bool = False,
     strategy: str = DEFAULT_STRATEGY,
     now_ms: int | None = None,
     max_snapshot_age_s: float = DEFAULT_MAX_SNAPSHOT_AGE_S,
+    exclude_prefixes: tuple[str, ...] | frozenset[str] | list[str] = (),
+    enforce_master_exclusions: bool = True,
+    allow_system_target: bool = False,
     signals_by_account_out: dict[str, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Evaluate active account health and pick the optimal failover target if needed.
@@ -2953,9 +3297,19 @@ def evaluate_agent_failover(
     the other's facts. The returned decision is the same with or without it.
     """
     threshold_pct = _validate_threshold_pct(threshold_pct)
+    validated_fable_cap = (
+        _validate_fable_threshold_pct(fable_threshold_pct)
+        if fable_threshold_pct is not None
+        else None
+    )
     strategy = _validate_strategy(strategy)
     max_snapshot_age_s = _validate_max_snapshot_age_s(max_snapshot_age_s)
     eval_now_ms = _resolve_eval_now_ms(now_ms)
+    effective_exclusions = _normalize_exclude_prefixes(
+        exclude_prefixes,
+        enforce_master_exclusions=enforce_master_exclusions,
+        allow_system_target=allow_system_target,
+    )
 
     if agent == "antigravity":
         return evaluate_antigravity_health(
@@ -2964,6 +3318,9 @@ def evaluate_agent_failover(
             strategy=strategy,
             now_ms=eval_now_ms,
             max_snapshot_age_s=max_snapshot_age_s,
+            exclude_prefixes=exclude_prefixes,
+            enforce_master_exclusions=enforce_master_exclusions,
+            allow_system_target=allow_system_target,
         )
     result = _as_dict(orca_payload.get("result"))
     section = _as_dict(result.get(agent))
@@ -3067,6 +3424,7 @@ def evaluate_agent_failover(
                 is_active=True,
                 threshold_pct=threshold_pct,
                 include_fable=include_fable,
+                fable_threshold_pct=validated_fable_cap,
                 account=active_entry,
                 agent=agent,
                 now_ms=eval_now_ms,
@@ -3086,6 +3444,7 @@ def evaluate_agent_failover(
                 is_active=True,
                 threshold_pct=threshold_pct,
                 include_fable=include_fable,
+                fable_threshold_pct=validated_fable_cap,
                 account=sys_default_doc or None,
                 agent=agent,
                 now_ms=eval_now_ms,
@@ -3129,6 +3488,7 @@ def evaluate_agent_failover(
                 is_active=False,
                 threshold_pct=threshold_pct,
                 include_fable=include_fable,
+                fable_threshold_pct=validated_fable_cap,
                 account=acc,
                 agent=agent,
                 now_ms=eval_now_ms,
@@ -3167,6 +3527,7 @@ def evaluate_agent_failover(
                 is_active=False,
                 threshold_pct=threshold_pct,
                 include_fable=include_fable,
+                fable_threshold_pct=validated_fable_cap,
                 account=sys_default_doc or None,
                 agent=agent,
                 now_ms=eval_now_ms,
@@ -3183,16 +3544,86 @@ def evaluate_agent_failover(
         for shared_key in shared_signal_keys:
             signals_by_account_out.pop(shared_key, None)
 
+    runs_on_sys_by_id = {
+        str(acc.get("id") or "").strip(): bool(acc.get("runsOnSystemDefault"))
+        for acc in accounts
+        if isinstance(acc, dict) and str(acc.get("id") or "").strip()
+    }
+    rl_by_cand_id: dict[str, dict[str, Any] | None] = {}
+    if active_id is not None:
+        rl_by_cand_id[active_id] = active_rl
+    for acc_id_key, (inact_rl, _) in inactive_map.items():
+        if acc_id_key == sys_rl_key:
+            rl_by_cand_id["system"] = inact_rl
+        else:
+            rl_by_cand_id[acc_id_key] = inact_rl
+
+    excluded_target_ids: set[str] = set()
+    for cand in candidates:
+        cand_id = str(cand.get("account_id") or "")
+        excl_reason = (
+            _target_exclusion_reason(
+                cand_id,
+                effective_exclusions,
+                allow_system_target=allow_system_target,
+                runs_on_system_default=runs_on_sys_by_id.get(cand_id, False),
+            )
+            if not cand.get("is_active")
+            else None
+        )
+        if excl_reason is not None:
+            excluded_target_ids.add(cand_id)
+    excluded_targets_count = len(excluded_target_ids)
+
     active_health = next((c for c in candidates if c["is_active"]), None)
     needs_switch, switch_reason, recommended_target, healthy_alternates = _resolve_switch_decision(
-        active_health, candidates, strategy=strategy
+        active_health, candidates, strategy=strategy, excluded_target_ids=excluded_target_ids
     )
     telemetry = _summarize_candidates_telemetry(candidates)
+
+    effective_fable_cap = (
+        validated_fable_cap if validated_fable_cap is not None else DEFAULT_FABLE_THRESHOLD_PCT
+    )
+    if agent == "claude":
+        fable_status_by_id: dict[str, tuple[bool, bool]] = {
+            str(c.get("account_id") or ""): _evaluate_claude_fable_candidate_status(
+                c,
+                rl_by_cand_id.get(str(c.get("account_id") or "")),
+                fable_threshold_pct=effective_fable_cap,
+                now_ms=eval_now_ms,
+                max_snapshot_age_s=max_snapshot_age_s,
+            )
+            for c in candidates
+        }
+        fable_alternates = [
+            c
+            for c in healthy_alternates
+            if fable_status_by_id.get(str(c.get("account_id") or ""), (False, False))[0]
+        ]
+        active_fable_pair = (
+            fable_status_by_id.get(str(active_health.get("account_id") or ""), (False, False))
+            if active_health is not None
+            else (False, False)
+        )
+        active_fable_eligible: bool | None = active_fable_pair[0]
+        active_fable_over_cap: bool | None = active_fable_pair[1]
+        fable_eligible_alternates_count: int | None = len(fable_alternates)
+        fable_recommended_target: str | None = (
+            str(fable_alternates[0]["account_id"])
+            if (not active_fable_eligible and fable_alternates)
+            else None
+        )
+    else:
+        active_fable_eligible = None
+        active_fable_over_cap = None
+        fable_eligible_alternates_count = None
+        fable_recommended_target = None
 
     return {
         "agent": agent,
         "strategy": strategy,
         "threshold_pct": threshold_pct,
+        "fable_threshold_pct": effective_fable_cap if agent == "claude" else None,
         "evaluated_at_ms": eval_now_ms,
         "evaluated_at_utc": _format_utc_ms(eval_now_ms),
         "active_account_id": active_id,
@@ -3204,6 +3635,10 @@ def evaluate_agent_failover(
         "active_fable_weekly_used_pct": (
             active_health["fable_weekly_used_pct"] if active_health else None
         ),
+        "active_fable_eligible": active_fable_eligible,
+        "active_fable_over_cap": active_fable_over_cap,
+        "fable_eligible_alternates_count": fable_eligible_alternates_count,
+        "fable_recommended_target": fable_recommended_target,
         "active_resets_at_ms": active_health["resets_at_ms"] if active_health else None,
         "active_resets_at_utc": active_health["resets_at_utc"] if active_health else None,
         "active_reset_description": active_health["resets_at_utc"] if active_health else None,
@@ -3211,6 +3646,10 @@ def evaluate_agent_failover(
         "switch_reason": switch_reason,
         "recommended_target": recommended_target if needs_switch else None,
         "healthy_alternates_count": len(healthy_alternates),
+        "excluded_targets_count": excluded_targets_count,
+        "excluded_prefixes": sorted(effective_exclusions),
+        "master_exclusions_enforced": enforce_master_exclusions,
+        "allow_system_target": allow_system_target,
         "needs_refresh": telemetry["needs_refresh"],
         "stale_snapshots": telemetry["stale_snapshots"],
         "stale_snapshots_count": telemetry["stale_snapshots_count"],
@@ -3408,6 +3847,7 @@ def build_reviewer_family_headroom(
             orca_payload,
             agent,
             threshold_pct=threshold_pct,
+            fable_threshold_pct=None,
             include_fable=True,
             now_ms=eval_now_ms,
             max_snapshot_age_s=max_snapshot_age_s,
@@ -4082,6 +4522,7 @@ def run_failover_check(
     *,
     agents: list[str],
     threshold_pct: float = DEFAULT_THRESHOLD_PCT,
+    fable_threshold_pct: float = DEFAULT_FABLE_THRESHOLD_PCT,
     include_fable: bool = False,
     apply: bool = False,
     manifest_path: Path | None = None,
@@ -4092,12 +4533,21 @@ def run_failover_check(
     strategy: str = DEFAULT_STRATEGY,
     now_ms: int | None = None,
     max_snapshot_age_s: float = DEFAULT_MAX_SNAPSHOT_AGE_S,
+    exclude_prefixes: tuple[str, ...] | frozenset[str] | list[str] = (),
+    enforce_master_exclusions: bool = True,
+    allow_system_target: bool = False,
 ) -> dict[str, Any]:
-    """Query `orca account list --json`, probe loopback Bifrost :20129, and optionally fail over."""
+    """Query `orca account list --json`, probe loopback OmniRoute :20128, and fail over."""
     threshold_pct = _validate_threshold_pct(threshold_pct)
+    fable_threshold_pct = _validate_fable_threshold_pct(fable_threshold_pct)
     strategy = _validate_strategy(strategy)
     max_snapshot_age_s = _validate_max_snapshot_age_s(max_snapshot_age_s)
     eval_now_ms = _resolve_eval_now_ms(now_ms)
+    effective_exclusions = _normalize_exclude_prefixes(
+        exclude_prefixes,
+        enforce_master_exclusions=enforce_master_exclusions,
+        allow_system_target=allow_system_target,
+    )
     should_probe_gateway = probe_gateway if probe_gateway is not None else probe_omniroute
     effective_gateway_url = (
         gateway_base_url
@@ -4150,10 +4600,14 @@ def run_failover_check(
             orca_data,
             agent,
             threshold_pct=threshold_pct,
+            fable_threshold_pct=fable_threshold_pct,
             include_fable=include_fable,
             strategy=strategy,
             now_ms=eval_now_ms,
             max_snapshot_age_s=max_snapshot_age_s,
+            exclude_prefixes=exclude_prefixes,
+            enforce_master_exclusions=enforce_master_exclusions,
+            allow_system_target=allow_system_target,
         )
         if (
             apply
@@ -4162,6 +4616,25 @@ def run_failover_check(
             and decision["recommended_target"]
         ):
             target = str(decision["recommended_target"])
+            agent_accounts = _as_list(
+                _as_dict(_as_dict(orca_data.get("result")).get(agent)).get("accounts")
+            )
+            target_runs_on_sys = any(
+                isinstance(acc, dict)
+                and str(acc.get("id") or "").strip() == target
+                and bool(acc.get("runsOnSystemDefault"))
+                for acc in agent_accounts
+            )
+            if (
+                _target_exclusion_reason(
+                    target,
+                    effective_exclusions,
+                    allow_system_target=allow_system_target,
+                    runs_on_system_default=target_runs_on_sys,
+                )
+                is not None
+            ):
+                raise RuntimeError("orca_cli_refused_excluded_target")
             select_res = _run_orca_json(
                 ["account", "select", "--agent", agent, "--account", target]
             )
@@ -4200,8 +4673,12 @@ def run_failover_check(
         "evaluated_at_utc": _format_utc_ms(eval_now_ms),
         "apply_requested": apply,
         "threshold_pct": threshold_pct,
+        "fable_threshold_pct": fable_threshold_pct,
         "strategy": strategy,
         "include_fable": include_fable,
+        "master_exclusions_enforced": enforce_master_exclusions,
+        "allow_system_target": allow_system_target,
+        "excluded_prefixes": sorted(effective_exclusions),
         "stale_accounts": stale_accounts,
         "reset_credits_total_available": reset_credits_total_available,
         "pinned_workers_affected_agents": pinned_workers_affected_agents,
@@ -4267,11 +4744,11 @@ def _format_cli_error_code(exc: Exception) -> str:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for Orca native multi-account health, Bifrost :20129 probe & failover."""
+    """CLI entrypoint for Orca native multi-account health, OmniRoute :20128 probe & failover."""
     parser = argparse.ArgumentParser(
         description=(
-            "Inspect Orca native multi-account headroom, optional loopback Bifrost :20129 "
-            "API-key/Ollama/vLLM gateway readiness, and fail over."
+            "Inspect Orca native multi-account headroom, optional loopback OmniRoute :20128 "
+            "(/api/health + /v1/models) gateway readiness, and fail over."
         )
     )
     parser.add_argument(
@@ -4290,6 +4767,15 @@ def main(argv: list[str] | None = None) -> int:
         ),
     )
     parser.add_argument(
+        "--fable-threshold-pct",
+        type=float,
+        default=DEFAULT_FABLE_THRESHOLD_PCT,
+        help=(
+            "Decoupled Claude Fable-only weekly utilization ceiling "
+            f"(default: {DEFAULT_FABLE_THRESHOLD_PCT}; Opus stays unthrottled)"
+        ),
+    )
+    parser.add_argument(
         "--strategy",
         choices=SUPPORTED_STRATEGIES,
         default=DEFAULT_STRATEGY,
@@ -4301,7 +4787,39 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--include-fable",
         action="store_true",
-        help="Also trigger failover on Claude Fable-specific weekly bucket exhaustion",
+        help=(
+            "Also trigger failover on Claude Fable-specific weekly bucket exceeding "
+            "--fable-threshold-pct"
+        ),
+    )
+    parser.add_argument(
+        "--exclude",
+        dest="exclude_prefixes",
+        action="append",
+        default=[],
+        help="Account ID prefix to exclude from failover targets (repeatable).",
+    )
+    parser.add_argument(
+        "--exclude-file",
+        dest="exclude_file",
+        default=None,
+        help=(
+            "Optional local file of account ID prefixes to exclude (comma/newline separated, "
+            "'#' comments ignored; combined with --exclude and ORCA_ACCOUNT_EXCLUDE_PREFIXES)."
+        ),
+    )
+    parser.add_argument(
+        "--allow-system-target",
+        action="store_true",
+        help="Explicitly allow 'system' default as a failover target (default: forbidden).",
+    )
+    parser.add_argument(
+        "--no-master-exclusions",
+        action="store_true",
+        help=(
+            "Disable standing exclusions loaded from MASTER_STANDING_EXCLUSIONS and "
+            "ORCA_ACCOUNT_EXCLUDE_PREFIXES."
+        ),
     )
     parser.add_argument(
         "--apply",
@@ -4315,9 +4833,9 @@ def main(argv: list[str] | None = None) -> int:
         dest="gateway_url",
         default=None,
         help=(
-            "Loopback Bifrost gateway base URL to probe /health and /v1/models "
+            "Loopback OmniRoute/gateway base URL to probe /api/health (or /health) and /v1/models "
             "(default: BIFROST_BASE_URL -> NOESIS_GATEWAY_BASE_URL -> GATEWAY_BASE_URL -> "
-            "OMNIROUTE_BASE_URL -> http://127.0.0.1:20129; legacy alias: --omniroute-url)"
+            "OMNIROUTE_BASE_URL -> http://127.0.0.1:20128; legacy alias: --bifrost-url)"
         ),
     )
     parser.add_argument(
@@ -4326,7 +4844,7 @@ def main(argv: list[str] | None = None) -> int:
         "--no-omniroute",
         dest="no_gateway",
         action="store_true",
-        help="Skip probing local loopback Bifrost gateway (/health and /v1/models)",
+        help="Skip probing local loopback OmniRoute/gateway (/api/health and /v1/models)",
     )
     parser.add_argument(
         "--json",
@@ -4377,15 +4895,22 @@ def main(argv: list[str] | None = None) -> int:
     manifest_path = Path(args.manifest) if args.manifest else None
 
     try:
+        cli_excludes = list(args.exclude_prefixes)
+        if args.exclude_file:
+            cli_excludes.extend(_load_exclude_prefixes_file(args.exclude_file))
         report = run_failover_check(
             agents=agents,
             threshold_pct=args.threshold_pct,
+            fable_threshold_pct=args.fable_threshold_pct,
             include_fable=args.include_fable,
             apply=args.apply,
             manifest_path=manifest_path,
             probe_gateway=not args.no_gateway,
             gateway_base_url=args.gateway_url,
             strategy=args.strategy,
+            exclude_prefixes=tuple(cli_excludes),
+            enforce_master_exclusions=not args.no_master_exclusions,
+            allow_system_target=args.allow_system_target,
         )
     except Exception as exc:
         print(f"ORCA_ACCOUNT_FAILOVER_ERR: {_format_cli_error_code(exc)}", file=sys.stderr)
