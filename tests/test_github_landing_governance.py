@@ -4901,7 +4901,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T06:26:08Z",
+        "measured_at": "2026-12-17T06:38:08Z",
         "base_pair_count": 10342,
         "base_pairs_sha256": "c111ba2b599c57f2b3a6a090efdaa54ef10e181d50431a34b7eeed6000bdfb81",
         "unchanged_pair_count": 10342,
@@ -5774,12 +5774,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "tests/test_wave41_dec16_live_capture_fixes.py"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "ebb826d9c6c0df35381e30af8769e4b337728a5f9fd79a9936c9d7dd4e4b468f",
-        "delta_pairs_sha256": "a28e5efe6c5f6a8f4379f90f9cc682ea2451614f816111ec0a7990c9f3ef3c90",
+        "junit_xml_sha256": "5a34e2773022e69589a9b7dd4beaea3b0b27cdcca0853e9124fd44862a550cdd",
+        "delta_pairs_sha256": "7cc5dd81d65e09cdeede33ae4a82ccb9827b5e0622278b21a69a87402e439e6c",
     },
     "pair_count": 10539,
-    "pairs_sha256": "9823c3a7ccc10adc79c9233d04ea201eafa1e9561084a518f1d2d895f6ac12e1",
-    "provenance_sha256": "1fe9feb2e4d339b6881dd23604d5cfb3822c9b5656e5ec8c887a3e7ca4f7b480",
+    "pairs_sha256": "842a20c0eac71c9ffb9c9867a9527ef90bff94d1723a1c81876d9d2444c8b68f",
+    "provenance_sha256": "dc3cf0ab38cf7417a248d75412a252cbc08fb94291a88dbb5e8c7ec58057b2fb",
 }
 
 

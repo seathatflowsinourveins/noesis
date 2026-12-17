@@ -3,7 +3,7 @@
     "nautilus-engine": {
       "type": "stdio",
       "command": "uv",
-      "args": ["run", "--no-sync", "python", "scripts/nautilus_mcp_server.py"]
+      "args": ["run", "--no-sync", "python", "scripts/nautilus_mcp_server.py", "--read-only"]
     },
     "xerj": {
       "type": "stdio",

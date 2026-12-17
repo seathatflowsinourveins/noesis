@@ -389,7 +389,8 @@
           "run",
           "--no-sync",
           "python",
-          "scripts/nautilus_mcp_server.py"
+          "scripts/nautilus_mcp_server.py",
+          "--read-only"
         ],
         "disabled": false
       },
@@ -485,6 +486,11 @@
       "action": "edit",
       "resource": "src/tier0_sota/risk.py",
       "effect": "ask"
+    },
+    {
+      "action": "nautilus-engine_stage_semi_auto_order_preset",
+      "resource": "*",
+      "effect": "deny"
     }
   ],
   "providers": {

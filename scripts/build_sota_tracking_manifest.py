@@ -892,8 +892,120 @@ def _normalize_workflow_triggers(raw_on: Any) -> list[str]:
     return []
 
 
+def _strip_shell_comments(run_text: str) -> str:
+    """Return active shell text with whole-line and unquoted inline `#` comments removed."""
+    active_lines: list[str] = []
+    in_single = False
+    in_double = False
+    for raw_line in run_text.splitlines():
+        out_chars: list[str] = []
+        escaped = False
+        for idx, ch in enumerate(raw_line):
+            if escaped:
+                out_chars.append(ch)
+                escaped = False
+                continue
+            if ch == "\\" and not in_single:
+                out_chars.append(ch)
+                escaped = True
+                continue
+            if ch == "'" and not in_double:
+                in_single = not in_single
+                out_chars.append(ch)
+                continue
+            if ch == '"' and not in_single:
+                in_double = not in_double
+                out_chars.append(ch)
+                continue
+            if (
+                ch == "#"
+                and not in_single
+                and not in_double
+                and (idx == 0 or raw_line[idx - 1].isspace())
+            ):
+                break
+            out_chars.append(ch)
+        cleaned = "".join(out_chars).rstrip()
+        if cleaned.strip():
+            active_lines.append(cleaned)
+    return "\n".join(active_lines)
+
+
+def _step_has_forbidden_continue_on_error(step: Mapping[str, Any]) -> bool:
+    coe = step.get("continue-on-error")
+    if coe is None or coe is False:
+        return False
+    return not (isinstance(coe, str) and coe.strip().lower() == "false")
+
+
+def _step_has_unguarded_working_dir(step: Mapping[str, Any]) -> bool:
+    wd = step.get("working-directory")
+    if wd is None:
+        return False
+    return str(wd).strip() not in {"", ".", "${{ github.workspace }}"}
+
+
+def _verify_embedded_https_omniroute_validator(run_text: str) -> bool:
+    """Extract and execute the auth-check python3 -I HTTPS OmniRoute validator offline."""
+    active = _strip_shell_comments(run_text)
+    if "is_remote_https_omniroute()" not in active or "python3 -I -c '" not in active:
+        return False
+    fn_start = active.find("is_remote_https_omniroute()")
+    py_marker = "python3 -I -c '"
+    py_start = active.find(py_marker, fn_start)
+    if py_start < 0:
+        return False
+    code_start = py_start + len(py_marker)
+    code_end = active.find("'", code_start)
+    if code_end < 0:
+        return False
+    snippet = active[code_start:code_end]
+    if not snippet.strip():
+        return False
+    probe_driver = (
+        "import os, sys\n"
+        "code = sys.argv[1]\n"
+        "reject = [\n"
+        "    'http://omniroute.example.com/v1',\n"
+        "    'https://127.0.0.1:20128/v1',\n"
+        "    'https://127\\u30020\\u30020\\u30021/v1',\n"
+        "    'https://127%2e0.0.1/v1',\n"
+        "    'https://127.0.0.1\\\\allowed.example/v1',\n"
+        "    'https://169.254.169.254/latest',\n"
+        "]\n"
+        "accept = [\n"
+        "    'https://omniroute.example.com/v1',\n"
+        "    'https://8.8.8.8/v1',\n"
+        "]\n"
+        "def run_one(url):\n"
+        "    os.environ['OMNIROUTE_BASE_URL'] = url\n"
+        "    try:\n"
+        "        exec(compile(code, '<validator>', 'exec'), {'__name__': '__main__'})\n"
+        "        return 0\n"
+        "    except SystemExit as exc:\n"
+        "        return int(exc.code) if isinstance(exc.code, int) else 1\n"
+        "    except Exception:\n"
+        "        return 2\n"
+        "for u in reject:\n"
+        "    if run_one(u) == 0:\n"
+        "        sys.exit(10)\n"
+        "for u in accept:\n"
+        "    if run_one(u) != 0:\n"
+        "        sys.exit(11)\n"
+        "sys.exit(0)\n"
+    )
+    proc = subprocess.run(  # noqa: S603
+        [sys.executable, "-I", "-c", probe_driver, snippet],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    return proc.returncode == 0
+
+
 def _audit_multi_model_gemini_jobs(mm_jobs: Mapping[str, Any] | None) -> list[str]:
-    """Validate Gemini CI job isolation, read-only lockdown, and pre-trust hygiene."""
+    """Validate Gemini CI job isolation, read-only lockdown, trust order, and output receipts."""
     violations: list[str] = []
 
     def _job_env_name(job_cfg: Any) -> str | None:
@@ -905,11 +1017,16 @@ def _audit_multi_model_gemini_jobs(mm_jobs: Mapping[str, Any] | None) -> list[st
             return str(name_val) if isinstance(name_val, str) else None
         return str(env_val) if isinstance(env_val, str) else None
 
+    expected_omni_if = "inputs.provider == 'all-available' || inputs.provider == 'omniroute'"
     gemini_omni_job = mm_jobs.get("gemini-omniroute") if isinstance(mm_jobs, Mapping) else None
     gemini_banked_job = (
         mm_jobs.get("gemini-google-banked") if isinstance(mm_jobs, Mapping) else None
     )
-    if _job_env_name(gemini_omni_job) != "sota-automation":
+    if (
+        not isinstance(gemini_omni_job, Mapping)
+        or _job_env_name(gemini_omni_job) != "sota-automation"
+        or gemini_omni_job.get("if") != expected_omni_if
+    ):
         violations.append("multi_model_workflow_missing_gemini_omniroute_job")
     if (
         not isinstance(gemini_banked_job, Mapping)
@@ -917,17 +1034,31 @@ def _audit_multi_model_gemini_jobs(mm_jobs: Mapping[str, Any] | None) -> list[st
         or gemini_banked_job.get("if") != "inputs.provider == 'google-gemini'"
     ):
         violations.append("multi_model_workflow_gemini_banked_must_be_explicit_sota_evals")
-    # sota-automation jobs MUST NEVER reference GEMINI_API_KEY.
+    # Allow-list GEMINI_API_KEY strictly to gemini-google-banked (reject sota-automation,
+    # other environments, and jobs with NO environment at all).
     if isinstance(mm_jobs, Mapping):
         for j_name, j_cfg in mm_jobs.items():
-            if _job_env_name(j_cfg) == "sota-automation" and "GEMINI_API_KEY" in json.dumps(j_cfg):
-                violations.append(f"forbidden_secret_in_sota_automation:{j_name}:GEMINI_API_KEY")
+            if j_name == "gemini-google-banked":
+                continue
+            if "GEMINI_API_KEY" in json.dumps(j_cfg):
+                if _job_env_name(j_cfg) == "sota-automation":
+                    violations.append(
+                        f"forbidden_secret_in_sota_automation:{j_name}:GEMINI_API_KEY"
+                    )
+                else:
+                    violations.append(
+                        f"forbidden_secret_outside_gemini_banked:{j_name}:GEMINI_API_KEY"
+                    )
 
     expected_gemini_ref = (
         "google-github-actions/run-gemini-cli@f77273f4c914e4bf38440cf36a0369cb64a37489"
     )
+    expected_cli_version = "0.72.0"
+    expected_step_if = "steps.auth-check.outputs.has_key == 'true'"
+    expected_model_ere = "^[A-Za-z0-9][A-Za-z0-9._:/-]*$"
     required_core_tools = ["read_file", "list_directory", "glob", "grep_search"]
     required_excluded_tools = {"run_shell_command", "write_file", "replace", "web_fetch"}
+    required_context_files = {"AGENTS.md", "GEMINI.md", "REVIEW.md"}
     required_trust_guards = (
         "python3 -I -c",
         "[ -e .env ]",
@@ -935,28 +1066,106 @@ def _audit_multi_model_gemini_jobs(mm_jobs: Mapping[str, Any] | None) -> list[st
         "[ -L .gemini ]",
         "[ -e .gemini/.env ]",
         "[ -L .gemini/.env ]",
+        "[ -e gemini-artifacts ]",
+        "[ -L gemini-artifacts ]",
+        "pre_run_epoch_ns",
     )
+    required_verify_env_exprs = {
+        "GEMINI_SUMMARY": "${{ steps.run-gemini.outputs.summary }}",
+        "GEMINI_ERROR": "${{ steps.run-gemini.outputs.error }}",
+        "GEMINI_STEP_OUTCOME": "${{ steps.run-gemini.outcome }}",
+        "EXPECTED_RUN_ID": "${{ github.run_id }}",
+        "EXPECTED_RUN_ATTEMPT": "${{ github.run_attempt }}",
+        "EXPECTED_JOB": "${{ github.job }}",
+        "EXPECTED_SHA": "${{ github.sha }}",
+        "PRE_RUN_EPOCH_NS": "${{ steps.trust-workspace.outputs.pre_run_epoch_ns }}",
+        "PRODUCER_LOG_REL": "gemini-artifacts/stdout.log",
+        "RECEIPT_PATH": "${{ runner.temp }}/gemini-review-receipt.json",
+    }
 
     gemini_jobs_ok = True
-    for g_job in (gemini_omni_job, gemini_banked_job):
+    for is_omni, g_job in ((True, gemini_omni_job), (False, gemini_banked_job)):
         g_steps = g_job.get("steps") if isinstance(g_job, Mapping) else None
         if not isinstance(g_steps, Sequence) or isinstance(g_steps, (str, bytes)):
             gemini_jobs_ok = False
             break
+        indexed_auth = [
+            (idx, step)
+            for idx, step in enumerate(g_steps)
+            if isinstance(step, Mapping) and step.get("id") == "auth-check"
+        ]
+        indexed_checkout = [
+            (idx, step)
+            for idx, step in enumerate(g_steps)
+            if isinstance(step, Mapping)
+            and str(step.get("uses") or "").startswith("actions/checkout@")
+        ]
         indexed_gemini_steps = [
             (idx, step)
             for idx, step in enumerate(g_steps)
             if isinstance(step, Mapping)
             and str(step.get("uses") or "").startswith("google-github-actions/run-gemini-cli@")
         ]
-        if len(indexed_gemini_steps) != 1:
+        indexed_trust = [
+            (idx, step)
+            for idx, step in enumerate(g_steps)
+            if isinstance(step, Mapping)
+            and "trustedFolders.json" in _strip_shell_comments(str(step.get("run") or ""))
+        ]
+        indexed_verify = [
+            (idx, step)
+            for idx, step in enumerate(g_steps)
+            if isinstance(step, Mapping) and step.get("id") == "verify-output"
+        ]
+        if (
+            len(indexed_auth) != 1
+            or len(indexed_checkout) != 1
+            or len(indexed_trust) != 1
+            or len(indexed_gemini_steps) != 1
+            or len(indexed_verify) != 1
+        ):
             gemini_jobs_ok = False
             break
+        auth_idx, auth_step = indexed_auth[0]
+        checkout_idx, checkout_step = indexed_checkout[0]
+        trust_idx, trust_step = indexed_trust[0]
         gemini_idx, g_step = indexed_gemini_steps[0]
+        verify_idx, verify_step = indexed_verify[0]
+        if not (auth_idx < checkout_idx < trust_idx < gemini_idx < verify_idx):
+            gemini_jobs_ok = False
+            break
+        if any(
+            _step_has_forbidden_continue_on_error(st) or _step_has_unguarded_working_dir(st)
+            for st in (auth_step, checkout_step, trust_step, g_step, verify_step)
+        ):
+            gemini_jobs_ok = False
+            break
+        auth_run = str(auth_step.get("run") or "")
+        auth_active = _strip_shell_comments(auth_run)
+        if expected_model_ere not in auth_active or "${{" in auth_run:
+            gemini_jobs_ok = False
+            break
+        if is_omni and not _verify_embedded_https_omniroute_validator(auth_run):
+            gemini_jobs_ok = False
+            break
+        checkout_with = checkout_step.get("with")
+        checkout_ref = str(checkout_step.get("uses") or "")
+        _, _, checkout_sha = checkout_ref.partition("@")
+        if (
+            not _FULL_SHA_RE.fullmatch(checkout_sha)
+            or checkout_step.get("if") != expected_step_if
+            or not isinstance(checkout_with, Mapping)
+            or checkout_with.get("persist-credentials") not in (False, "false")
+        ):
+            gemini_jobs_ok = False
+            break
         g_with = g_step.get("with")
         if (
             str(g_step.get("uses") or "") != expected_gemini_ref
+            or g_step.get("id") != "run-gemini"
+            or g_step.get("if") != expected_step_if
             or not isinstance(g_with, Mapping)
+            or str(g_with.get("gemini_cli_version") or "") != expected_cli_version
             or g_with.get("upload_artifacts") != "false"
             or g_with.get("use_vertex_ai") != "false"
             or g_with.get("use_gemini_code_assist") != "false"
@@ -975,6 +1184,8 @@ def _audit_multi_model_gemini_jobs(mm_jobs: Mapping[str, Any] | None) -> list[st
         sec_cfg = parsed_settings.get("security")
         auth_cfg = sec_cfg.get("auth") if isinstance(sec_cfg, Mapping) else None
         adv_cfg = parsed_settings.get("advanced")
+        ctx_cfg = parsed_settings.get("context")
+        ctx_files = ctx_cfg.get("fileName") if isinstance(ctx_cfg, Mapping) else None
         exclude_tools = tools_cfg.get("exclude") if isinstance(tools_cfg, Mapping) else None
         if (
             not isinstance(tools_cfg, Mapping)
@@ -987,26 +1198,59 @@ def _audit_multi_model_gemini_jobs(mm_jobs: Mapping[str, Any] | None) -> list[st
             or auth_cfg.get("selectedType") != "gemini-api-key"
             or not isinstance(adv_cfg, Mapping)
             or adv_cfg.get("ignoreLocalEnv") is not True
+            or not isinstance(ctx_files, list)
+            or not all(isinstance(f, str) for f in ctx_files)
+            or not required_context_files.issubset(set(ctx_files))
         ):
             gemini_jobs_ok = False
             break
-        trust_steps = [
-            (idx, str(step.get("run") or ""))
-            for idx, step in enumerate(g_steps)
-            if isinstance(step, Mapping) and "trustedFolders.json" in str(step.get("run") or "")
-        ]
-        if len(trust_steps) != 1:
+        trust_active = _strip_shell_comments(str(trust_step.get("run") or ""))
+        if (
+            trust_step.get("id") != "trust-workspace"
+            or trust_step.get("if") != g_step.get("if")
+            or not all(token in trust_active for token in required_trust_guards)
+        ):
             gemini_jobs_ok = False
             break
-        trust_idx, trust_run = trust_steps[0]
-        if trust_idx >= gemini_idx or not all(
-            token in trust_run for token in required_trust_guards
+        verify_run = str(verify_step.get("run") or "")
+        verify_active = _strip_shell_comments(verify_run)
+        verify_env = verify_step.get("env")
+        if (
+            verify_step.get("if") != g_step.get("if")
+            or "python3 -I -c" not in verify_active
+            or "O_NOFOLLOW" not in verify_active
+            or "S_ISREG" not in verify_active
+            or "st_mtime_ns" not in verify_active
+            or "action_summary_producer_mismatch" not in verify_active
+            or "${{" in verify_run
+            or not isinstance(verify_env, Mapping)
+            or any(verify_env.get(k) != v for k, v in required_verify_env_exprs.items())
         ):
             gemini_jobs_ok = False
             break
 
     if not gemini_jobs_ok:
         violations.append("multi_model_workflow_missing_pinned_readonly_gemini_action")
+
+    # Also enforce shared HTTPS OmniRoute validator + valid POSIX ERE on Claude & Codex lanes.
+    if isinstance(mm_jobs, Mapping):
+        for sibling_name in ("claude-omniroute-or-anthropic-banked", "codex-omniroute-or-openai"):
+            sibling_job = mm_jobs.get(sibling_name)
+            if not isinstance(sibling_job, Mapping):
+                continue
+            s_steps = sibling_job.get("steps")
+            if not isinstance(s_steps, Sequence) or isinstance(s_steps, (str, bytes)):
+                violations.append(f"multi_model_workflow_weak_omniroute_validator:{sibling_name}")
+                continue
+            s_auth = next(
+                (s for s in s_steps if isinstance(s, Mapping) and s.get("id") == "auth-check"),
+                None,
+            )
+            s_run = str(s_auth.get("run") or "") if isinstance(s_auth, Mapping) else ""
+            if expected_model_ere not in _strip_shell_comments(
+                s_run
+            ) or not _verify_embedded_https_omniroute_validator(s_run):
+                violations.append(f"multi_model_workflow_weak_omniroute_validator:{sibling_name}")
     return violations
 
 
