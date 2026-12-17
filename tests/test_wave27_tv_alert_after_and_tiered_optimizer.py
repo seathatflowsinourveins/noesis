@@ -135,7 +135,7 @@ def _build_synthetic_multi_regime_dataset(
                 natr_pct=natr_pct,
                 entry_spread_bps=Decimal("4.0"),
                 session="RTH",
-                max_hold_minutes=45,
+                max_hold_minutes=5 * bar_step_min,
                 track=TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
                 chase_flagged=chase_flag_all,
             )
@@ -253,32 +253,16 @@ def test_optuna_walk_forward_beats_static_defaults_and_emits_receipt(tmp_path: P
         generated_at_utc="2026-12-16T22:00:00Z",
     )
     assert prosp_default.accepted is False
+    assert prosp_default.mode == "prospective_paper"
+    assert prosp_default.order_eligible is False
     assert "INSUFFICIENT_OOS_NYSE_SESSIONS" in prosp_default.falsification.rejection_reasons
-
-    prosp_receipt = opt.optimize_alert_after_compounding(
-        prosp_records,
-        prosp_bars,
-        n_folds=2,
-        search_space=opt.OptimizerSearchSpace(n_trials=10, seed=42),
-        falsification_config=opt.OosFalsificationConfig(
+    with pytest.raises(ValidationError):
+        opt.OosFalsificationConfig(
             min_oos_trades=8,
             min_consensus_oos_trades=4,
             min_oos_nyse_sessions=4,
-            min_train_trades_per_fold=8,
-            min_oos_net_expectancy_bps=Decimal("1.0"),
-            max_oos_drawdown_bps=Decimal("600.0"),
             require_beat_baseline=False,
-        ),
-        mode="prospective_paper",
-        generated_at_utc="2026-12-16T22:00:00Z",
-    )
-    assert prosp_receipt.accepted is True
-    assert prosp_receipt.mode == "prospective_paper"
-    assert prosp_receipt.order_eligible is False
-    assert prosp_receipt.falsification.fold_cpcv_pbo is not None
-    assert prosp_receipt.falsification.consensus_oos_passed is True
-    assert prosp_receipt.search_space.n_trials == 10
-    assert prosp_receipt.falsification_config.min_oos_trades == 8
+        )
 
     out_json = tmp_path / "calibration_receipt.json"
     write_info = opt.write_calibration_receipt_json(receipt, out_json)
@@ -371,13 +355,7 @@ def test_integration_with_alert_after_manifest_and_subminute_receipts() -> None:
 def test_deterministic_seeded_reproducibility() -> None:
     records, bars = _build_synthetic_multi_regime_dataset(n_records=36)
     space = opt.OptimizerSearchSpace(n_trials=12, seed=77)
-    cfg = opt.OosFalsificationConfig(
-        min_oos_trades=10,
-        min_consensus_oos_trades=4,
-        min_oos_nyse_sessions=4,
-        require_beat_baseline=False,
-        allow_pbo_unavailable=True,
-    )
+    cfg = opt.OosFalsificationConfig(require_beat_baseline=False)
     gen_ts = "2026-10-01T18:00:00Z"
 
     r1 = opt.optimize_alert_after_compounding(
@@ -527,9 +505,6 @@ def test_fail_closed_insufficient_oos_negative_expectancy_and_drawdown_breach(
             n_folds=3,
             search_space=opt.OptimizerSearchSpace(n_trials=10, seed=42),
             falsification_config=opt.OosFalsificationConfig(
-                min_oos_trades=8,
-                min_consensus_oos_trades=4,
-                min_oos_nyse_sessions=4,
                 min_oos_net_expectancy_bps=Decimal("1.0"),
                 max_oos_drawdown_bps=Decimal("150.0"),
                 max_oos_degradation_ratio=Decimal("0.50"),
@@ -579,12 +554,7 @@ def test_governance_safety_rule612_cap_and_risk_sha_immutability(tmp_path: Path)
             bars,
             n_folds=2,
             search_space=opt.OptimizerSearchSpace(n_trials=6, seed=5),
-            falsification_config=opt.OosFalsificationConfig(
-                min_oos_trades=4,
-                min_consensus_oos_trades=2,
-                min_oos_nyse_sessions=2,
-                require_beat_baseline=False,
-            ),
+            falsification_config=opt.OosFalsificationConfig(require_beat_baseline=False),
             mlflow_tracking_uri="http://127.0.0.1:15000",
         )
 
@@ -654,6 +624,7 @@ def test_p1_reproducers_bounds_consensus_pbo_and_future_clocks(tmp_path: Path) -
         early_alert_ts_utc=rec_ts - timedelta(seconds=10),
         alert_after_ts_utc=rec_ts,
         entry_price=Decimal("100.00"),
+        max_hold_minutes=2,
     )
     # Bar 1 spans 14:30:00..14:31:00 -> overlaps pre-entry [14:30:00, 14:30:30)! Must be excluded!
     pre_overlap_bar = opt.AlertBarSnapshot(
@@ -729,7 +700,6 @@ def test_p1_reproducers_bounds_consensus_pbo_and_future_clocks(tmp_path: Path) -
         n_folds=2,
         search_space=opt.OptimizerSearchSpace(n_trials=8, seed=11),
         falsification_config=opt.OosFalsificationConfig(
-            min_oos_trades=2,
             min_train_trades_per_fold=10,
             require_beat_baseline=False,
             allow_pbo_unavailable=False,
@@ -891,6 +861,7 @@ def test_r1_to_r4_fail_closed_bar_bounds_partial_pbo_and_receipt_keys(tmp_path: 
         early_alert_ts_utc=rec_ts - timedelta(seconds=5),
         alert_after_ts_utc=rec_ts,
         entry_price=Decimal("100.00"),
+        max_hold_minutes=10,
     )
     unbounded_bar = opt.AlertBarSnapshot(
         symbol="NVDA",
@@ -965,9 +936,6 @@ def test_r1_to_r4_fail_closed_bar_bounds_partial_pbo_and_receipt_keys(tmp_path: 
         n_folds=2,
         search_space=opt.OptimizerSearchSpace(n_trials=10, seed=42),
         falsification_config=opt.OosFalsificationConfig(
-            min_oos_trades=4,
-            min_consensus_oos_trades=2,
-            min_oos_nyse_sessions=2,
             min_train_trades_per_fold=4,
             require_beat_baseline=False,
             allow_pbo_unavailable=False,
@@ -1129,7 +1097,7 @@ def test_w48c_hardening_canonical_post_alert_grader_and_fail_closed_gates() -> N
             baseline_oos_metrics=base_metrics,
             oos_trades=(),
             consensus_oos_trades=(),
-            config=opt.OosFalsificationConfig(allow_pbo_unavailable=True),
+            config=opt.OosFalsificationConfig(),
             n_trials_per_fold=10,
             fold_cpcv_pbo=bad_pbo,
             consensus_unseen_folds=1,
@@ -1311,12 +1279,7 @@ def test_w48c_hardening_canonical_post_alert_grader_and_fail_closed_gates() -> N
         track=TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
         n_folds=2,
         search_space=opt.OptimizerSearchSpace(n_trials=8, seed=42),
-        falsification_config=opt.OosFalsificationConfig(
-            min_oos_trades=8,
-            min_consensus_oos_trades=4,
-            min_oos_nyse_sessions=4,
-            require_beat_baseline=False,
-        ),
+        falsification_config=opt.OosFalsificationConfig(require_beat_baseline=False),
         generated_at_utc="2026-12-16T22:00:00Z",
     )
     assert joint_shadow.promotion_authorized is False

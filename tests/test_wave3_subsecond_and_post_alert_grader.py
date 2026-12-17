@@ -618,6 +618,74 @@ def test_compounding_tuner_promotion_gate_fail_closed_matrix() -> None:
     ) -> grader.PostAlertGraderManifest:
         pending_cnt = max(0, total_alerts - mature_n)
         early_cnt = max(0, mature_n - trap_count)
+        recs: list[grader.PostAlertGradedOutcome] = []
+        for idx in range(early_cnt):
+            recs.append(
+                grader.PostAlertGradedOutcome(
+                    alert_id=f"m_early_{idx}",
+                    symbol="NVDA",
+                    track=t1,
+                    side="LONG",
+                    alert_ts_utc="2026-09-15T14:30:00+00:00",
+                    entry_price="100.00",
+                    rule612_stop_price="98.00",
+                    rule612_survived=True,
+                    horizon_returns_bps={"T+60m": mean_net_bps},
+                    mfe_bps="150.0000",
+                    mae_bps="-20.0000",
+                    net_bps=mean_net_bps,
+                    net_r_multiple="0.6000",
+                    time_to_mfe_secs=120.0,
+                    classification="TRUE_EARLY_META_TREND",
+                    highest_lossless_tier_reached="T1_BE_10BP",
+                    mtf_agreement="FULL_ALIGN",
+                )
+            )
+        for idx in range(trap_count):
+            recs.append(
+                grader.PostAlertGradedOutcome(
+                    alert_id=f"m_trap_{idx}",
+                    symbol="NVDA",
+                    track=t1,
+                    side="LONG",
+                    alert_ts_utc="2026-09-15T14:35:00+00:00",
+                    entry_price="100.00",
+                    rule612_stop_price="98.00",
+                    rule612_survived=False,
+                    horizon_returns_bps={"T+60m": mean_net_bps},
+                    mfe_bps="10.0000",
+                    mae_bps="-120.0000",
+                    net_bps=mean_net_bps,
+                    net_r_multiple="-0.6000",
+                    time_to_mfe_secs=15.0,
+                    classification="POST_INCENTIVE_CHASE_TRAP",
+                    highest_lossless_tier_reached="NONE",
+                    mtf_agreement="OPTIONAL_UNAVAILABLE",
+                    chase_flagged=True,
+                )
+            )
+        for idx in range(pending_cnt):
+            recs.append(
+                grader.PostAlertGradedOutcome(
+                    alert_id=f"m_pend_{idx}",
+                    symbol="NVDA",
+                    track=t1,
+                    side="LONG",
+                    alert_ts_utc="2026-09-15T14:40:00+00:00",
+                    entry_price="100.00",
+                    rule612_stop_price="98.00",
+                    rule612_survived=True,
+                    horizon_returns_bps={},
+                    mfe_bps=None,
+                    mae_bps=None,
+                    net_bps=None,
+                    net_r_multiple=None,
+                    time_to_mfe_secs=None,
+                    classification="PENDING_OUTCOME",
+                    highest_lossless_tier_reached="NONE",
+                    mtf_agreement="OPTIONAL_UNAVAILABLE",
+                )
+            )
         return grader.PostAlertGraderManifest(
             mode=mode,
             by_track={
@@ -656,7 +724,7 @@ def test_compounding_tuner_promotion_gate_fail_closed_matrix() -> None:
                     promotion_gate_status="INSUFFICIENT_SAMPLE",
                 ),
             },
-            records=[],
+            records=recs,
         )
 
     # 1. Negative expectancy refused even with 30n, 22 sessions, 100% coverage, PBO=0.15

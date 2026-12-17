@@ -23,10 +23,11 @@ import secrets
 import stat
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol, runtime_checkable
+from zoneinfo import ZoneInfo
 
 try:
     import fcntl
@@ -52,6 +53,10 @@ MAX_CPCV_PBO_EXCLUSIVE: Final[Decimal] = Decimal("0.50")
 MIN_DSR_INCLUSIVE: Final[Decimal] = Decimal("0.95")
 DEFAULT_MIN_CONFIDENCE: Final[Decimal] = Decimal("0.60")
 DEFAULT_MAX_ENTROPY_BITS: Final[Decimal] = Decimal("0.85")
+FIT_CUTOFF_DATE_INCLUSIVE: Final[date] = date(2026, 10, 1)
+SEALED_HOLDOUT_START_DATE: Final[date] = date(2026, 10, 2)
+SEALED_HOLDOUT_END_DATE: Final[date] = date(2026, 10, 15)
+_NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 FORBIDDEN_LANE_TOKENS: Final[tuple[str, ...]] = ("live", "funded", "prod", "real", "mainnet")
 
 _Z, _H, _O, _T, _CLAMP = Decimal("0"), Decimal("0.5"), Decimal("1"), Decimal("2"), Decimal("500")
@@ -337,9 +342,52 @@ def compute_binary_entropy(prob: NumericInput) -> Decimal:
         return _q(-(p * (p.ln() / ln2) + (_O - p) * ((_O - p).ln() / ln2)))
 
 
+def is_sealed_holdout_timestamp(value: datetime) -> bool:
+    """Return ``True`` if ``value`` is in sealed holdout ``2026-10-02..2026-10-15`` (UTC/ET)."""
+    dt = _utc(value, "timestamp")
+    utc_d = dt.date()
+    ny_d = dt.astimezone(_NY_TZ).date()
+    return (SEALED_HOLDOUT_START_DATE <= utc_d <= SEALED_HOLDOUT_END_DATE) or (
+        SEALED_HOLDOUT_START_DATE <= ny_d <= SEALED_HOLDOUT_END_DATE
+    )
+
+
+def is_prewall_fit_timestamp(value: datetime) -> bool:
+    """Return ``True`` iff ``value`` satisfies ``FIT <= 2026-10-01`` (UTC & ET), non-holdout."""
+    dt = _utc(value, "timestamp")
+    if is_sealed_holdout_timestamp(dt):
+        return False
+    return (
+        dt.date() <= FIT_CUTOFF_DATE_INCLUSIVE
+        and dt.astimezone(_NY_TZ).date() <= FIT_CUTOFF_DATE_INCLUSIVE
+    )
+
+
+def enforce_calibration_pit_wall(value: datetime, *, field_name: str) -> datetime:
+    """Enforce ``FIT <= 2026-10-01`` and unconditional sealed-holdout exclusion."""
+    dt = _utc(value, field_name)
+    if is_sealed_holdout_timestamp(dt):
+        raise ValueError(
+            f"Sealed holdout violation in {field_name}: {dt.isoformat()} falls inside "
+            f"{SEALED_HOLDOUT_START_DATE.isoformat()}..{SEALED_HOLDOUT_END_DATE.isoformat()}"
+        )
+    if not is_prewall_fit_timestamp(dt):
+        raise ValueError(
+            f"Pre-wall FIT cutoff violation in {field_name}: {dt.isoformat()} exceeds "
+            f"FIT <= {FIT_CUTOFF_DATE_INCLUSIVE.isoformat()}"
+        )
+    return dt
+
+
 def enforce_causal_clock(as_of_utc: datetime, last_calibration_utc: datetime) -> None:
-    """Raise ``ValueError`` when ``as_of_utc <= last_calibration_utc``."""
-    a, c = _utc(as_of_utc, "as_of_utc"), _utc(last_calibration_utc, "last_calibration_utc")
+    """Raise ``ValueError`` when ``as_of_utc <= last_calibration_utc`` or PIT wall is violated."""
+    a = _utc(as_of_utc, "as_of_utc")
+    c = enforce_calibration_pit_wall(last_calibration_utc, field_name="last_calibration_utc")
+    if is_sealed_holdout_timestamp(a):
+        raise ValueError(
+            f"Sealed holdout violation in as_of_utc: {a.isoformat()} falls inside "
+            f"{SEALED_HOLDOUT_START_DATE.isoformat()}..{SEALED_HOLDOUT_END_DATE.isoformat()}"
+        )
     if a <= c:
         raise ValueError(f"Causal lookahead violation: {a.isoformat()} <= {c.isoformat()}")
 
@@ -356,7 +404,11 @@ class CalibrationObservation:
     def __post_init__(self) -> None:
         object.__setattr__(self, "observation_id", _str(self.observation_id, "observation_id"))
         object.__setattr__(self, "track_id", validate_track_id(self.track_id))
-        object.__setattr__(self, "observed_at_utc", _utc(self.observed_at_utc, "observed_at_utc"))
+        object.__setattr__(
+            self,
+            "observed_at_utc",
+            enforce_calibration_pit_wall(self.observed_at_utc, field_name="observed_at_utc"),
+        )
         object.__setattr__(self, "predicted_prob", _prob(self.predicted_prob, "predicted_prob"))
         _bool(self.outcome, "outcome")
         _bool(self.trap_flag, "trap_flag")
@@ -389,12 +441,17 @@ def compute_calibration_metrics(
     ):
         raise ValueError("observations must be non-empty sequence")
     track = validate_track_id(expected_track_id) if expected_track_id is not None else None
-    cut = _utc(calibration_cutoff_utc, "cutoff_utc") if calibration_cutoff_utc else None
+    cut = (
+        enforce_calibration_pit_wall(calibration_cutoff_utc, field_name="calibration_cutoff_utc")
+        if calibration_cutoff_utc
+        else None
+    )
     buckets: list[list[CalibrationObservation]] = [[] for _ in range(m)]
     n_d, m_d = Decimal(len(observations)), Decimal(m)
     for i, o in enumerate(observations):
         if not isinstance(o, CalibrationObservation):
             raise ValueError(f"observations[{i}] invalid")
+        enforce_calibration_pit_wall(o.observed_at_utc, field_name=f"observations[{i}]")
         track = o.track_id if track is None else track
         if o.track_id != track:
             raise ValueError(f"Cross-track blending forbidden: {track!r} vs {o.track_id!r}")
@@ -633,10 +690,12 @@ class PaperJevShadowDecision:
         if not isinstance(self.symbol, str) or not _SYM_RE.fullmatch(self.symbol):
             raise ValueError(f"Invalid symbol {self.symbol!r}")
         tid = validate_track_id(self.track_id)
-        a, c = _utc(self.as_of_utc, "as_of_utc"), _utc(self.last_calibration_utc, "last_cal")
+        a = _utc(self.as_of_utc, "as_of_utc")
+        c = enforce_calibration_pit_wall(self.last_calibration_utc, field_name="last_cal")
+        in_holdout = is_sealed_holdout_timestamp(a)
         causal = _bool(self.causal_pit_valid, "causal_pit_valid")
-        if causal != (a > c):
-            raise ValueError("causal_pit_valid disagrees with timestamps")
+        if causal != ((a > c) and not in_holdout):
+            raise ValueError("causal_pit_valid disagrees with timestamps or sealed holdout wall")
         raw_p = _prob(self.raw_prob, "raw_prob")
         trap = _bool(self.trap_flag, "trap_flag")
         cant = _bool(self.cannot_tell, "cannot_tell")
@@ -667,14 +726,36 @@ class PaperJevShadowDecision:
             or abstained != (len(ar) > 0)
         ):
             raise ValueError("Invalid action/abstained/abstention_reasons consistency")
-        if not causal and "CAUSAL_LOOKAHEAD_CLOCK_VIOLATION" not in ar:
-            raise ValueError("Causal lookahead decision must cite CAUSAL_LOOKAHEAD_CLOCK_VIOLATION")
+        if not causal and not (
+            "CAUSAL_LOOKAHEAD_CLOCK_VIOLATION" in ar or "SEALED_HOLDOUT_WINDOW_VIOLATION" in ar
+        ):
+            raise ValueError(
+                "Non-causal decision must cite CAUSAL_LOOKAHEAD_CLOCK_VIOLATION or "
+                "SEALED_HOLDOUT_WINDOW_VIOLATION"
+            )
+        if in_holdout and (
+            self.action != "NO_TRADE"
+            or "SEALED_HOLDOUT_WINDOW_VIOLATION" not in ar
+            or self.promotion_status != "PAPER_SHADOW_ONLY"
+        ):
+            raise ValueError(
+                "Sealed holdout decision must abstain with SEALED_HOLDOUT_WINDOW_VIOLATION "
+                "and PAPER_SHADOW_ONLY"
+            )
         if trap and (self.action != "NO_TRADE" or "POST_INCENTIVE_CHASE_TRAP" not in ar):
             raise ValueError("trap_flag=True must abstain with POST_INCENTIVE_CHASE_TRAP")
         if cant and (self.action != "NO_TRADE" or "CANNOT_TELL_ABSTENTION" not in ar):
             raise ValueError("cannot_tell=True must abstain with CANNOT_TELL_ABSTENTION")
         gate = evaluate_paper_promotion_gate(self.promotion_evidence, expected_track_id=tid)
-        if self.promotion_status != gate.promotion_status or pr != gate.blocking_reasons:
+        expected_promo_status: PromotionStatus = (
+            "PAPER_SHADOW_ONLY" if in_holdout else gate.promotion_status
+        )
+        expected_promo_reasons = (
+            (*gate.blocking_reasons, "SEALED_HOLDOUT_WINDOW_VIOLATION")
+            if in_holdout
+            else gate.blocking_reasons
+        )
+        if self.promotion_status != expected_promo_status or pr != expected_promo_reasons:
             raise ValueError("Decision promotion fields disagree with StatisticalPromotionEvidence")
         object.__setattr__(self, "upstream_source", src)
         object.__setattr__(self, "signal_id", sid)
@@ -726,7 +807,9 @@ class PaperJevShadowAdvisor:
             raise ValueError("calibrator must satisfy JevCalibratorProtocol")
         self.track_id: TrackId = validate_track_id(track_id)
         self._calibrator = calibrator
-        self.last_calibration_utc = _utc(last_calibration_utc, "last_calibration_utc")
+        self.last_calibration_utc = enforce_calibration_pit_wall(
+            last_calibration_utc, field_name="last_calibration_utc"
+        )
         self.min_confidence = _prob(min_confidence, "min_confidence")
         self.max_entropy_bits = _prob(max_entropy_bits, "max_entropy_bits")
         ev = (
@@ -759,11 +842,16 @@ class PaperJevShadowAdvisor:
             raise ValueError(
                 f"Cross-track or invalid signal: {getattr(signal, 'track_id', None)!r}"
             )
-        causal_ok = signal.as_of_utc > self.last_calibration_utc
+        in_holdout = is_sealed_holdout_timestamp(signal.as_of_utc)
+        causal_ok = (signal.as_of_utc > self.last_calibration_utc) and not in_holdout
         reasons: list[str] = []
         cal_p: Decimal | None = None
         ent: Decimal | None = None
-        if not causal_ok:
+        if in_holdout:
+            if strict_raise:
+                enforce_causal_clock(signal.as_of_utc, self.last_calibration_utc)
+            reasons.append("SEALED_HOLDOUT_WINDOW_VIOLATION")
+        elif not causal_ok:
             if strict_raise:
                 enforce_causal_clock(signal.as_of_utc, self.last_calibration_utc)
             reasons.append("CAUSAL_LOOKAHEAD_CLOCK_VIOLATION")
@@ -781,6 +869,14 @@ class PaperJevShadowAdvisor:
             if cond:
                 reasons.append(tag)
         abstained = bool(reasons)
+        promo_status: PromotionStatus = (
+            "PAPER_SHADOW_ONLY" if in_holdout else self.promotion_gate.promotion_status
+        )
+        promo_reasons = (
+            (*self.promotion_gate.blocking_reasons, "SEALED_HOLDOUT_WINDOW_VIOLATION")
+            if in_holdout
+            else self.promotion_gate.blocking_reasons
+        )
         return PaperJevShadowDecision(
             signal_id=signal.signal_id,
             symbol=signal.symbol,
@@ -797,8 +893,8 @@ class PaperJevShadowAdvisor:
             abstained=abstained,
             abstention_reasons=tuple(reasons),
             promotion_evidence=self.promotion_gate.evidence,
-            promotion_status=self.promotion_gate.promotion_status,
-            promotion_blocking_reasons=self.promotion_gate.blocking_reasons,
+            promotion_status=promo_status,
+            promotion_blocking_reasons=promo_reasons,
             upstream_source=self.upstream_source,
         )
 

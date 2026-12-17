@@ -677,9 +677,13 @@ class OosFalsificationConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
 
-    min_oos_trades: int = Field(default=_DEFAULT_MIN_OOS_TRADES, ge=1)
-    min_consensus_oos_trades: int = Field(default=_DEFAULT_MIN_CONSENSUS_OOS_TRADES, ge=1)
-    min_oos_nyse_sessions: int = Field(default=_DEFAULT_MIN_OOS_NYSE_SESSIONS, ge=1)
+    min_oos_trades: int = Field(default=_DEFAULT_MIN_OOS_TRADES, ge=_DEFAULT_MIN_OOS_TRADES)
+    min_consensus_oos_trades: int = Field(
+        default=_DEFAULT_MIN_CONSENSUS_OOS_TRADES, ge=_DEFAULT_MIN_CONSENSUS_OOS_TRADES
+    )
+    min_oos_nyse_sessions: int = Field(
+        default=_DEFAULT_MIN_OOS_NYSE_SESSIONS, ge=_DEFAULT_MIN_OOS_NYSE_SESSIONS
+    )
     min_oos_coverage_ratio: Decimal = Field(default=_DEFAULT_MIN_OOS_COVERAGE_RATIO)
     min_train_trades_per_fold: int = Field(default=8, ge=1)
     min_oos_net_expectancy_bps: Decimal = Field(default=Decimal("0.01"))
@@ -687,8 +691,8 @@ class OosFalsificationConfig(BaseModel):
     max_oos_drawdown_bps: Decimal = Field(default=Decimal("450.0"))
     max_oos_degradation_ratio: Decimal = Field(default=Decimal("0.65"))
     require_beat_baseline: bool = True
-    max_cpcv_pbo: float = Field(default=_DEFAULT_MAX_CPCV_PBO, gt=0.0, le=1.0)
-    allow_pbo_unavailable: bool = False
+    max_cpcv_pbo: float = Field(default=_DEFAULT_MAX_CPCV_PBO, gt=0.0, le=_DEFAULT_MAX_CPCV_PBO)
+    allow_pbo_unavailable: Literal[False] = False
 
     @field_validator(
         "min_oos_trades",
@@ -709,8 +713,10 @@ class OosFalsificationConfig(BaseModel):
         if isinstance(value, bool) or not isinstance(value, (numbers.Real, Decimal)):
             raise ValueError(f"max_cpcv_pbo must be a finite non-bool float, got {value!r}")
         numeric = float(value)
-        if not math.isfinite(numeric) or not (0.0 < numeric <= 1.0):
-            raise ValueError(f"max_cpcv_pbo must lie in (0.0, 1.0], got {value!r}")
+        if not math.isfinite(numeric) or not (0.0 < numeric <= _DEFAULT_MAX_CPCV_PBO):
+            raise ValueError(
+                f"max_cpcv_pbo must lie in (0.0, {_DEFAULT_MAX_CPCV_PBO}], got {value!r}"
+            )
         return numeric
 
     @field_validator(
@@ -732,8 +738,10 @@ class OosFalsificationConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_positive_bounds(self) -> OosFalsificationConfig:
-        if not (ZERO_DECIMAL < self.min_oos_coverage_ratio <= _ONE):
-            raise ValueError("min_oos_coverage_ratio must lie in (0, 1]")
+        if not (_DEFAULT_MIN_OOS_COVERAGE_RATIO <= self.min_oos_coverage_ratio <= _ONE):
+            raise ValueError(
+                f"min_oos_coverage_ratio must lie in [{_DEFAULT_MIN_OOS_COVERAGE_RATIO}, 1]"
+            )
         if self.min_oos_net_expectancy_bps <= ZERO_DECIMAL:
             raise ValueError("min_oos_net_expectancy_bps must be strictly > 0")
         if self.min_oos_profit_factor <= ZERO_DECIMAL:
@@ -986,6 +994,9 @@ def _match_subminute_receipt(
     best_lag = float("inf")
     for receipt in cands:
         early_ts = _ensure_utc_dt(receipt.bar_close_utc, field_name="bar_close_utc")
+        emitted_ts = _ensure_utc_dt(receipt.emitted_at_utc, field_name="emitted_at_utc")
+        if emitted_ts > alert_ts:
+            continue
         lag = (alert_ts - early_ts).total_seconds()
         if 0.0 <= lag <= 300.0 and lag < best_lag:
             best = receipt
@@ -1083,7 +1094,7 @@ def build_playback_records_from_manifest(
                 fault_delivery_quarantined=False,
                 h128_advisory_band=row.mtf_agreement,
                 track=row.track,
-                chase_flagged=(row.classification == "POST_INCENTIVE_CHASE_TRAP"),
+                chase_flagged=bool(row.chase_flagged),
             )
         )
     records.sort(key=lambda r: (r.alert_after_ts_utc, r.case_id))
@@ -1512,14 +1523,12 @@ def simulate_record_with_tiered_params(
     better_stop = max if is_long else min
     behind = (lambda a, b: a < b) if is_long else (lambda a, b: a > b)
 
-    window_end = min(
-        record.alert_after_ts_utc + timedelta(minutes=record.max_hold_minutes),
-        observation_cutoff_utc,
-    )
+    expected_horizon_end = record.alert_after_ts_utc + timedelta(minutes=record.max_hold_minutes)
     if clamp_to_et_rth:
         rth_close = _compute_et_rth_close_utc(record.alert_after_ts_utc)
         if record.alert_after_ts_utc < rth_close:
-            window_end = min(window_end, rth_close)
+            expected_horizon_end = min(expected_horizon_end, rth_close)
+    window_end = min(expected_horizon_end, observation_cutoff_utc)
 
     causal_bars: list[AlertBarSnapshot] = []
     for bar in bars_for_symbol:
@@ -1678,6 +1687,14 @@ def simulate_record_with_tiered_params(
 
     if exit_price is None or exit_ts is None or exit_bar is None:
         last_bar = causal_bars[-1]
+        last_open = last_bar.effective_open_ts_utc
+        last_span = (
+            (last_bar.bar_ts_utc - last_open) if last_open is not None else timedelta(seconds=60)
+        )
+        if observation_cutoff_utc < expected_horizon_end or (
+            expected_horizon_end - last_bar.bar_ts_utc >= last_span
+        ):
+            return None
         exit_price = last_bar.close
         exit_ts = last_bar.bar_ts_utc
         exit_bar = last_bar
@@ -2201,19 +2218,19 @@ def _evaluate_oos_falsification(
         fr.train_metrics.admitted_trades >= config.min_train_trades_per_fold for fr in fold_results
     )
     valid_pbo = _validate_strict_cpcv_pbo(fold_cpcv_pbo)
+    effective_max_pbo = min(config.max_cpcv_pbo, _DEFAULT_MAX_CPCV_PBO)
     if valid_pbo is None:
-        # Corrupt non-None PBOs (bool/NaN/Inf/out-of-range) ALWAYS fail closed even if
-        # allow_pbo_unavailable=True; only genuine None honors allow_pbo_unavailable.
-        is_genuine_none = fold_cpcv_pbo is None
-        pbo_available_ok = config.allow_pbo_unavailable and is_genuine_none
-        pbo_credible_ok = config.allow_pbo_unavailable and is_genuine_none
+        # Fail closed unconditionally whenever OOS CPCV PBO is missing or invalid.
+        pbo_available_ok = False
+        pbo_credible_ok = False
     else:
         pbo_available_ok = True
-        pbo_credible_ok = 0.0 <= valid_pbo < config.max_cpcv_pbo
+        pbo_credible_ok = 0.0 <= valid_pbo < effective_max_pbo
 
     checks = {
         **wf_checks,
-        "min_oos_nyse_sessions": oos_nyse_sessions >= config.min_oos_nyse_sessions,
+        "min_oos_nyse_sessions": oos_nyse_sessions
+        >= max(config.min_oos_nyse_sessions, _DEFAULT_MIN_OOS_NYSE_SESSIONS),
         "min_train_trades_per_fold": train_trades_ok,
         "consensus_params_oos_passed": consensus_oos_passed,
         "cpcv_pbo_available": pbo_available_ok,

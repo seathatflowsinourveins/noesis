@@ -121,6 +121,7 @@ class PostAlertGradedOutcome(BaseModel):
     classification: AttributionClass
     highest_lossless_tier_reached: str
     mtf_agreement: str
+    chase_flagged: bool = False
     delays_ignition: Literal[False] = False
     paper_only: Literal[True] = True
     live_execution_enabled: Literal[False] = False
@@ -487,6 +488,7 @@ def grade_post_alerts_duckdb(
                     classification="PENDING_OUTCOME",
                     highest_lossless_tier_reached="NONE",
                     mtf_agreement=alert.mtf_agreement,
+                    chase_flagged=alert.chase_flagged,
                 )
             )
             continue
@@ -562,6 +564,7 @@ def grade_post_alerts_duckdb(
                     _lossless_tier_for_r(mfe_r_mult) if survived else "NONE"
                 ),
                 mtf_agreement=alert.mtf_agreement,
+                chase_flagged=alert.chase_flagged,
             )
         )
 
@@ -930,14 +933,16 @@ def build_compounding_tuner_payload(
          (default ``< 0.50``; missing/None/bool/NaN/Inf/out-of-range fails closed).
     """
     min_cov = _coerce_non_bool_finite_float(min_coverage_ratio)
-    if min_cov is None or not (0.0 < min_cov <= 1.0):
+    if min_cov is None or not (MIN_COVERAGE_RATIO_PER_TRACK <= min_cov <= 1.0):
         raise ValueError(
-            f"min_coverage_ratio must be finite non-bool in (0.0, 1.0], got {min_coverage_ratio!r}"
+            f"min_coverage_ratio must be finite non-bool in "
+            f"[{MIN_COVERAGE_RATIO_PER_TRACK}, 1.0], got {min_coverage_ratio!r}"
         )
     max_pbo = _coerce_non_bool_finite_float(max_cpcv_pbo)
-    if max_pbo is None or not (0.0 < max_pbo <= 1.0):
+    if max_pbo is None or not (0.0 < max_pbo <= MAX_CPCV_PBO_EXCLUSIVE):
         raise ValueError(
-            f"max_cpcv_pbo must be finite non-bool in (0.0, 1.0], got {max_cpcv_pbo!r}"
+            f"max_cpcv_pbo must be finite non-bool in "
+            f"(0.0, {MAX_CPCV_PBO_EXCLUSIVE}], got {max_cpcv_pbo!r}"
         )
 
     slices: dict[str, TrackCompoundingTunerSlice] = {}
@@ -951,16 +956,35 @@ def build_compounding_tuner_payload(
         if summary is None:
             raise ValueError(f"manifest.by_track missing required track: {track_name}")
 
-        mature_recs = [
-            r
-            for r in manifest.records
-            if r.track == track_name and r.classification != "PENDING_OUTCOME"
+        track_recs = [r for r in manifest.records if r.track == track_name]
+        mature_recs = [r for r in track_recs if r.classification != "PENDING_OUTCOME"]
+        ret_series = [
+            float(Decimal(r.net_bps) / _BPS_SCALE) for r in mature_recs if r.net_bps is not None
         ]
         total_alerts = summary.total_alerts
         mature_n = summary.usable_denominator
         sessions_n = summary.nyse_sessions_observed
+        actual_counts = {
+            "TRUE_EARLY_META_TREND": sum(
+                1 for r in track_recs if r.classification == "TRUE_EARLY_META_TREND"
+            ),
+            "POST_INCENTIVE_CHASE_TRAP": sum(
+                1 for r in track_recs if r.classification == "POST_INCENTIVE_CHASE_TRAP"
+            ),
+            "FALSE_ALARM_NOISE": sum(
+                1 for r in track_recs if r.classification == "FALSE_ALARM_NOISE"
+            ),
+            "PENDING_OUTCOME": sum(1 for r in track_recs if r.classification == "PENDING_OUTCOME"),
+        }
         counts_consistent = (
-            total_alerts >= 0 and mature_n >= 0 and mature_n <= total_alerts and sessions_n >= 0
+            total_alerts >= 0
+            and mature_n >= 0
+            and mature_n <= total_alerts
+            and sessions_n >= 0
+            and total_alerts == len(track_recs)
+            and mature_n == len(mature_recs)
+            and len(ret_series) == mature_n
+            and all(summary.classification_counts.get(k, 0) == v for k, v in actual_counts.items())
         )
         coverage_ratio = (
             (mature_n / float(total_alerts)) if (counts_consistent and total_alerts > 0) else 0.0
@@ -1000,9 +1024,11 @@ def build_compounding_tuner_payload(
         refusal_reasons: list[str] = []
         if not counts_consistent:
             refusal_reasons.append("INVALID_SAMPLE_COUNTS")
+        if not ret_series:
+            refusal_reasons.append("EMPTY_RETURN_SERIES")
         if manifest.mode != "FIT_PREWALL":
             refusal_reasons.append("NON_FIT_MODE")
-        if mature_n < MIN_MATURE_ALERTS_PER_TRACK:
+        if mature_n < MIN_MATURE_ALERTS_PER_TRACK or len(ret_series) < MIN_MATURE_ALERTS_PER_TRACK:
             refusal_reasons.append("INSUFFICIENT_MATURE_ALERTS")
         if sessions_n < MIN_NYSE_SESSIONS_PER_TRACK:
             refusal_reasons.append("INSUFFICIENT_NYSE_SESSIONS")
@@ -1019,9 +1045,6 @@ def build_compounding_tuner_payload(
 
         promo_ok = len(refusal_reasons) == 0
 
-        ret_series = [
-            float(Decimal(r.net_bps) / _BPS_SCALE) for r in mature_recs if r.net_bps is not None
-        ]
         slices[track_name] = TrackCompoundingTunerSlice(
             track=track_name,
             total_alerts=total_alerts,
