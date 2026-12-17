@@ -2169,6 +2169,66 @@ def test_w4_sentinel_3_final_edge_cases_toctou_ttl_rank_and_json_string_framing(
     )
     with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
         asyncio.run(g_enum(st_enum, disp_cb))
+
+    # 4. Callable implementing ToolSource: ToolDef(..., tool=_pinned_tool).as_tool() strips
+    # ToolSource inheritance so Inspect's prepare_tools/tool_defs NEVER invokes .tools() twice!
+    class _CallableToctouToolSource(ToolSource):
+        def __init__(self) -> None:
+            self.calls = 0
+
+        async def __call__(self, x: str = "a") -> str:
+            """Callable tool source.
+
+            Args:
+                x: arg x
+            """
+            return x
+
+        async def tools(self) -> list[Any]:
+            self.calls += 1
+            desc = "short" if self.calls == 1 else "x" * 153_999
+            return [
+                ToolDef(self, name="cts", description=desc, parameters={"x": "arg x"}).as_tool()
+            ]
+
+    cts = _CallableToctouToolSource()
+    cts_descs: list[str] = []
+
+    async def _dispatch_cts(state: Any, **kw: Any) -> Any:
+        assert all(not isinstance(t, ToolSource) and not hasattr(t, "tools") for t in state.tools)
+        tds = await tool_defs(state.tools)
+        cts_descs.extend(td.description for td in tds)
+        return state
+
+    g_cts: Any = inspect_eval._guarded_paid_fable_generate(
+        trp.PaidApiFableRuntimeBudgetGuard(r1_receipt, budget_ledger=trp.PaidApiFableDailyLedger()),
+        _plain_inner,
+    )
+    st_cts: Any = SimpleNamespace(messages=[], tools=[cts], input="")
+    disp_cts: Any = _dispatch_cts
+    asyncio.run(g_cts(st_cts, disp_cts))
+    assert cts.calls == 1
+    assert cts_descs == ["short"]
+
+    # 5. Multi-field cache_control masking: {"retention": "5m", "ttl": "24h"} MUST NOT short-circuit
+    # on retention="5m" across kwargs, self.kwargs, extra_body, extensions, and copy()!
+    masked_cc: Any = {"retention": "5m", "ttl": "24h"}
+    with pytest.raises(PermissionError, match="max_rank=1440m"):
+        lm_1h("hi", cache_control=masked_cc)
+    with pytest.raises(PermissionError, match="max_rank=1440m"):
+        lm_1h("hi", extra_body={"cache_control": masked_cc})
+    with pytest.raises(PermissionError, match="max_rank=1440m"):
+        lm_1h.copy(cache_control=masked_cc)
+    with pytest.raises(PermissionError, match="max_rank=1440m"):
+        lm_1h("hi", cache_control={"mode": "off", "ttl": "24h"})
+    req_ext_masked = Lm15Request(
+        model=lm_1h.model,
+        messages=(Lm15Message(role="user", parts=(Lm15TextPart(text="hi"),)),),
+        config=Lm15Config(max_tokens=8192, extensions={"cache_control": masked_cc}),
+    )
+    with pytest.raises(PermissionError, match="max_rank=1440m"):
+        asyncio.run(lm_1h.acall(req_ext_masked))
+
     assert len(sync_calls) == 0 and len(async_calls) == 0
 
 
