@@ -30,6 +30,13 @@ from typing import Any
 MILLION = Decimal("1000000")
 QUANT_8 = Decimal("0.00000001")
 MIN_THINKING_OUTPUT_TOKENS = 4096
+MIN_NEON_HIGH_OUTPUT_TOKENS = 8192
+
+CASE_ID_OPAQUE_RE = re.compile(r"^(?:case|udiff|eval)-\d{2,4}$")
+CASE_ID_VERDICT_LEAK_RE = re.compile(
+    r"(?:bug|clean|defect|control|faulty|benign|positive|negative|hardening|fixed|broken|trap)",
+    re.IGNORECASE,
+)
 
 LEGACY_OR_BANNED_MODEL_RE = re.compile(
     r"(?:^|/)(?:"
@@ -184,11 +191,6 @@ def validate_reviewer_model_policy(
         raise ValueError(f"Unregistered model rejected (no SSOT pricing): {clean!r}")
     if isinstance(max_output_tokens, bool) or not isinstance(max_output_tokens, int):
         raise ValueError("max_output_tokens must be a strict int")
-    if spec.requires_min_output_4096 and max_output_tokens < MIN_THINKING_OUTPUT_TOKENS:
-        raise ValueError(
-            f"{clean} requires max_output_tokens >= {MIN_THINKING_OUTPUT_TOKENS} "
-            f"(got {max_output_tokens}) to prevent thinking/adaptive-reasoning JSON truncation"
-        )
     effort_norm = str(effort_or_thinking or "").strip().lower()
     if (
         standalone_pr_review
@@ -199,10 +201,25 @@ def validate_reviewer_model_policy(
             "gemini-4-hydrogen at thinking_level=LOW is banned for standalone PR review "
             "(empirically 0/8 bug recall in Wave 36E)"
         )
-    if standalone_pr_review and effort_norm not in {"high", "xhigh", "adaptive"}:
+    allowed_efforts = {"high", "xhigh", "adaptive"}
+    if clean == "gemini-4-neon":
+        allowed_efforts = allowed_efforts | {"medium"}
+    if standalone_pr_review and effort_norm not in allowed_efforts:
         raise ValueError(
-            "Standalone PR review requires effort/thinking in {'high', 'xhigh', 'adaptive'}, "
-            f"got {effort_or_thinking!r}"
+            f"Standalone PR review for {clean} requires effort/thinking in "
+            f"{sorted(allowed_efforts)}, got {effort_or_thinking!r}"
+        )
+    if clean == "gemini-4-neon" and effort_norm in {"high", "xhigh"}:
+        if max_output_tokens < MIN_NEON_HIGH_OUTPUT_TOKENS:
+            raise ValueError(
+                f"gemini-4-neon at thinking_level={effort_norm.upper()} requires "
+                f"max_output_tokens >= {MIN_NEON_HIGH_OUTPUT_TOKENS} (got {max_output_tokens}) "
+                "to prevent 100% thought-token starvation (proven in Wave 38B)"
+            )
+    elif spec.requires_min_output_4096 and max_output_tokens < MIN_THINKING_OUTPUT_TOKENS:
+        raise ValueError(
+            f"{clean} requires max_output_tokens >= {MIN_THINKING_OUTPUT_TOKENS} "
+            f"(got {max_output_tokens}) to prevent thinking/adaptive-reasoning JSON truncation"
         )
     return spec
 
@@ -394,18 +411,47 @@ def build_blinded_user_prompt(case_vars: Mapping[str, Any]) -> str:
 
 
 def audit_corpus_blinding(cases: Sequence[Mapping[str, Any]]) -> list[dict[str, str]]:
-    """Verify zero PR numbers, commit SHAs, or ground-truth meta strings leak into prompts."""
+    """Verify opaque case_id and zero PR numbers, SHAs, or meta-labels in blinded prompts."""
     compiled = [re.compile(p, re.IGNORECASE) for p in BLINDING_FORBIDDEN_PATTERNS]
     leaks: list[dict[str, str]] = []
     for case in cases:
         v = case["vars"]
-        prompt = UNIFIED_DIFF_SYSTEM_PROMPT + "\n" + build_blinded_user_prompt(v)
+        cid = str(v.get("case_id") or "")
+        if not CASE_ID_OPAQUE_RE.fullmatch(cid):
+            leaks.append(
+                {
+                    "case_id": cid,
+                    "pattern": CASE_ID_OPAQUE_RE.pattern,
+                    "match": f"non_opaque_case_id:{cid}",
+                }
+            )
+        cid_leak = CASE_ID_VERDICT_LEAK_RE.search(cid)
+        if cid_leak is not None:
+            leaks.append(
+                {
+                    "case_id": cid,
+                    "pattern": CASE_ID_VERDICT_LEAK_RE.pattern,
+                    "match": cid_leak.group(0),
+                }
+            )
+        user_prompt = build_blinded_user_prompt(v)
+        first_line = user_prompt.splitlines()[0] if user_prompt else ""
+        line1_leak = CASE_ID_VERDICT_LEAK_RE.search(first_line)
+        if line1_leak is not None:
+            leaks.append(
+                {
+                    "case_id": cid,
+                    "pattern": f"line1:{CASE_ID_VERDICT_LEAK_RE.pattern}",
+                    "match": line1_leak.group(0),
+                }
+            )
+        prompt = UNIFIED_DIFF_SYSTEM_PROMPT + "\n" + user_prompt
         for pat in compiled:
             match = pat.search(prompt)
             if match is not None:
                 leaks.append(
                     {
-                        "case_id": str(v["case_id"]),
+                        "case_id": cid,
                         "pattern": pat.pattern,
                         "match": match.group(0),
                     }

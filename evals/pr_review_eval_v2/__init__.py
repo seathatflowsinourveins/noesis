@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 from evals.pr_review_eval_v2.meter_and_grade import (
+    CASE_ID_OPAQUE_RE,
+    CASE_ID_VERDICT_LEAK_RE,
     FRONTIER_PRICING,
+    MIN_NEON_HIGH_OUTPUT_TOKENS,
     MIN_THINKING_OUTPUT_TOKENS,
     UNIFIED_DIFF_SYSTEM_PROMPT,
     BudgetExhaustedError,
@@ -19,7 +22,10 @@ from evals.pr_review_eval_v2.meter_and_grade import (
 )
 
 __all__ = [
+    "CASE_ID_OPAQUE_RE",
+    "CASE_ID_VERDICT_LEAK_RE",
     "FRONTIER_PRICING",
+    "MIN_NEON_HIGH_OUTPUT_TOKENS",
     "MIN_THINKING_OUTPUT_TOKENS",
     "UNIFIED_DIFF_SYSTEM_PROMPT",
     "BudgetExhaustedError",
