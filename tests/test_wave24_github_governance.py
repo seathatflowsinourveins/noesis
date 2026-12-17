@@ -444,7 +444,7 @@ def test_review_checklist_covers_each_regression() -> None:
     )
     assert "/code-review" in checklist and "/eval-builder" in checklist
     items = dict(re.findall(r"^(\d+)\. (.+)$", checklist, re.MULTILINE))
-    assert list(items) == [str(i) for i in range(1, 11)]
+    assert list(items) == [str(i) for i in range(1, 12)]
     assert all(":** " in item for item in items.values())
     for number, terms in {
         "6": ("#421", "5-pillar", "11-GICS", "Tab 6", "order_eligible"),
@@ -468,6 +468,13 @@ def test_review_checklist_covers_each_regression() -> None:
             "daily cap",
             "known_at_ns",
             "ranking",
+        ),
+        "11": (
+            "Wave 45",
+            "substance",
+            "tv_15",
+            "validate_track_layout_readability",
+            "read_file",
         ),
     }.items():
         for term in terms:

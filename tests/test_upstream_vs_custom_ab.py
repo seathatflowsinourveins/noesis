@@ -55,7 +55,12 @@ from tier0_sota.tv.upstream_vs_custom_ab import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PURE_UPSTREAM_PINE = REPO_ROOT / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
-OMNI_LEGACY_PINE = REPO_ROOT / "pine" / "tier0_omni_sota_24x5.pine"
+RETIRED_LEGACY_PINES = (
+    REPO_ROOT / "pine" / "tier0_omni_sota_24x5.pine",
+    REPO_ROOT / "pine" / "tier0_sota_strategy_24x5.pine",
+    REPO_ROOT / "pine" / "tier0_darkpool_uv_buildup.pine",
+    REPO_ROOT / "pine" / "tier0_market_regime.pine",
+)
 UPSTREAM_MAP_TOML = REPO_ROOT / "upstream-map.toml"
 
 AS_OF_UTC = datetime(2026, 12, 16, 20, 0, 0, tzinfo=UTC)
@@ -254,7 +259,9 @@ def test_pure_upstream_pine_v6_companion_contract_loc_plots_and_alerts() -> None
 
     assert len(lines) < 150, f"Expected <150 LOC consolidated ceiling, got {len(lines)}"
     inputs = re.findall(r"\binput\.[a-z]+\(", code_only)
-    assert len(inputs) <= 8, f"Expected <=8 clean inputs, got {len(inputs)}"
+    assert len(inputs) <= 9, f"Expected <=9 clean inputs, got {len(inputs)}"
+    assert "i_show_card     = input.bool(false," in code_only
+    assert "i_plot_vwap     = input.bool(false," in code_only
     slots = _estimate_pine_plot_slots(src)
     assert slots == 13 and slots <= 16, f"Expected exact 13/16 plot slots, got {slots}"
 
@@ -274,8 +281,9 @@ def test_pure_upstream_pine_v6_companion_contract_loc_plots_and_alerts() -> None
     for lib_id, _ in imports:
         assert lib_id in admitted, f"Unadmitted library: {lib_id}"
 
-    omni_src = OMNI_LEGACY_PINE.read_text(encoding="utf-8")
-    assert "tvta.relativeVolume(" in omni_src and "tvta.requestVolumeDelta(" in omni_src
+    for legacy_path in RETIRED_LEGACY_PINES:
+        assert not legacy_path.exists(), f"Retired legacy monolith must stay deleted: {legacy_path}"
+    assert "tvta.relativeVolume(" in code_only and "tvta.requestVolumeDelta(" in code_only
     assert re.search(
         r"\[tv_cur_vol,\s*tv_past_vol,\s*_\]\s*=\s*tvta\.relativeVolume\(20,\s*\"1D\",\s*true,\s*false\)",
         code_only,

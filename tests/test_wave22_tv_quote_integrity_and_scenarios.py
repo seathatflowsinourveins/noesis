@@ -140,53 +140,30 @@ def test_overnight_display_matches_bridge(
 
 
 def test_pine_bar_close_overnight_badge_and_alert_share_mechanism() -> None:
-    pine = (ROOT / "pine/tier0_sota_strategy_24x5.pine").read_text()
-    assert 'ny_hour      = hour(time_close, "America/New_York")' in pine
-    assert "ny_yyyymmdd >= 20261206" in pine
-    assert re.search(
-        r"is_overnight_sip_23x5\s*= is_overnight and is_post_sip_23x5 "
-        r"and not \(ny_mins >= 1200 and ny_mins < 1260\)",
-        pine,
-    )
-    assert (
-        'is_overnight_sip_23x5 ? "SYNTHETIC_SIP_23X5_COLLARED_LIMIT" '
-        ': "SYNTHETIC_BOATS_COLLARED_LIMIT"' in pine
-    )
-    assert "20:00-21:00 BOATS-ONLY" in pine and "21:00-04:00 SIP 23x5" in pine
-    assert "string exec_mech_str = sess_exec_mech" in pine
-    omni = (ROOT / "pine/tier0_omni_sota_24x5.pine").read_text()
-    for prefix in (
-        "ny_year ",
-        "ny_month ",
-        "ny_dom ",
-        "ny_hour ",
-        "ny_min ",
-        "ny_dow ",
-        "ny_mins ",
-        "is_24x5_open ",
-        "is_overnight ",
-        "ny_yyyymmdd ",
-        "is_post_sip_23x5 ",
-        "is_overnight_sip_23x5 ",
-        "overnight_badge ",
-        "sess_order_badge ",
-        "sess_exec_mech ",
+    """Retired legacy monoliths are absent; pure-upstream companion uses native session & clock."""
+    for legacy_name in (
+        "tier0_omni_sota_24x5.pine",
+        "tier0_sota_strategy_24x5.pine",
+        "tier0_market_regime.pine",
+        "tier0_darkpool_uv_buildup.pine",
     ):
-        assert (
-            next(line for line in pine.splitlines() if line.startswith(prefix)) in omni.splitlines()
-        )
-    assert "string exec_mech_str = sess_exec_mech" in omni and "strategy.entry(" not in omni
-    assert "calc_on_order_fills=true" in pine and "not fill_recalc" in pine
-    scripts = ("omni_sota_24x5", "sota_strategy_24x5", "market_regime", "darkpool_uv_buildup")
+        assert not (ROOT / "pine" / legacy_name).exists(), f"Legacy {legacy_name} still exists"
+    pine = (ROOT / "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine").read_text(
+        encoding="utf-8"
+    )
+    assert 'str.format_time(time, "HH:mm", "America/New_York")' in pine
+    assert "session.ismarket" in pine and "session.ispremarket" in pine
+    assert "session.ispostmarket" in pine and "OVERNIGHT_24X5" in pine
+    assert "TV_NATIVE_STOP_MARKET" in pine and "TV_NATIVE_STOP_LIMIT_35BP" in pine
+    assert "TV_NATIVE_STOP_LIMIT_50BP" in pine
+    # Zero hand-rolled NY clock hacks or custom strategy FSMs remain in Pine.
+    assert "ny_yyyymmdd" not in pine and "is_24x5_open" not in pine
+    assert "strategy.entry(" not in pine and "calc_on_order_fills" not in pine
     counts = [
-        len(
-            re.findall(
-                r"^\s*alertcondition\(", (ROOT / f"pine/tier0_{name}.pine").read_text(), re.M
-            )
-        )
-        for name in scripts
+        len(re.findall(r"^\s*alertcondition\(", p.read_text(encoding="utf-8"), re.M))
+        for p in sorted((ROOT / "pine").rglob("*.pine"))
     ]
-    assert counts == [26, 0, 4, 18] and sum(counts) == 48
+    assert counts == [3] and sum(counts) == 3
 
 
 def test_paper_farm_rpm_resolution_and_tv_fallback(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -260,8 +260,7 @@ Record-Gate -Name "hosted_portals_15" -Passed ($PortalsUp -eq 15 -and $ZensicalC
 
 # 7. TradingView Pine v6 balance + schema bridge
 $PineFiles = @(
-    (Join-Path $RepoRoot "pine\tier0_omni_sota_24x5.pine"),
-    (Join-Path $RepoRoot "pine\tier0_market_regime.pine")
+    (Join-Path $RepoRoot "pine\pure_upstream\tier0_pure_upstream_sota_24x5.pine")
 )
 $PineOk = $true
 foreach ($pf in $PineFiles) {

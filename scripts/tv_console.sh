@@ -246,11 +246,7 @@ _tv_copy_pine_file() {
   printf '[OK] Copied %s -> paste in TradingView (%s).\n' "$full" "$label"
 }
 
-tv_copy_omni() { _tv_copy_pine_file "tier0_omni_sota_24x5.pine" "Pine Editor Pane 0"; }
 tv_copy_pure_upstream() { _tv_copy_pine_file "pure_upstream/tier0_pure_upstream_sota_24x5.pine" "Pure Upstream Pane 0 (<150L)"; }
-tv_copy_strategy() { _tv_copy_pine_file "tier0_sota_strategy_24x5.pine" "Strategy Tester"; }
-tv_copy_regime() { _tv_copy_pine_file "tier0_market_regime.pine" "Pane 1 Macro"; }
-tv_copy_darkpool() { _tv_copy_pine_file "tier0_darkpool_uv_buildup.pine" "Pane 2 Darkpool/UV"; }
 
 _tv_copy_named_watchlist() {
   local wl_name="$1"
@@ -957,15 +953,11 @@ cands = _extract_first_hint_candidates(doc)[:top_n]
 print(json.dumps({
     'movers_manifest': str(movers_path),
     'native_pine_screener_plots': [
-        'T0_PINE_SCREENER_FIRST_HINT',
-        'T0_PINE_SCREENER_DP_ABSORB',
-        'T0_PINE_SCREENER_PEAK_REV',
-        'T0_PINE_SCREENER_DECISIVE_SCORE',
-        'T0_PINE_SCREENER_DECISIVE_SIGNAL',
-        'T0_PINE_SCREENER_APPROACHING_REV',
-        'T0_PINE_SCREENER_RECONCILE_REV',
-        'T0_PINE_SCREENER_EXTREME_VOL_IGN',
-        'T0_PINE_SCREENER_MEGA_TREND',
+        'T0_TA14_EARLY_TURN_SIG',
+        'T0_TA14_VOL_DELTA',
+        'T0_TA14_RVOL_BURST',
+        'T0_TA14_VWAP_Z_DIST',
+        'T0_TA14_TRACK_BADGE',
     ],
     'candidate_count': len(cands),
     'candidates': [
@@ -994,13 +986,15 @@ from pathlib import Path
 
 repo = Path(sys.argv[1])
 scripts = [
-    'tier0_omni_sota_24x5.pine',
-    'tier0_sota_strategy_24x5.pine',
-    'tier0_market_regime.pine',
-    'tier0_darkpool_uv_buildup.pine',
+    'pure_upstream/tier0_pure_upstream_sota_24x5.pine',
+]
+legacy_present = [
+    p.relative_to(repo / 'pine').as_posix()
+    for p in sorted((repo / 'pine').rglob('*.pine'))
+    if p.relative_to(repo / 'pine').as_posix() not in scripts
 ]
 report = []
-all_ok = True
+all_ok = len(legacy_present) == 0
 for name in scripts:
     p = repo / 'pine' / name
     txt = p.read_text(encoding='utf-8') if p.is_file() else ''
@@ -1017,13 +1011,14 @@ for name in scripts:
         'v6': v6,
         'official_import': official_import,
         'causal_non_repainting': no_lookahead_on and causal_sec and is_conf,
-        'has_first_hint_screener': 'T0_PINE_SCREENER_FIRST_HINT' in txt,
+        'has_ta14_screener': 'T0_TA14_EARLY_TURN_SIG' in txt,
         'ok': ok,
     })
 print(json.dumps({
     'ok': all_ok,
     'uvx_available': shutil.which('uvx') is not None,
     'pinescript_mcp_pinned': 'pinescript-mcp==0.7.7',
+    'legacy_monoliths_present': legacy_present,
     'scripts': report,
 }, indent=2))
 sys.exit(0 if all_ok else 1)
@@ -1033,12 +1028,12 @@ sys.exit(0 if all_ok else 1)
 tv_land() {
   tv_tickets "$@"
   tv_sync_pine
-  tv_copy_omni
+  tv_copy_pure_upstream
   printf '[TV-LAND] 3-Click TradingView Landing Checklist (display-only, qty=1, semi_auto_confirmed=false):\n'
-  printf '  1. Pine Editor Ctrl+V -> Save (tier0_omni_sota_24x5.pine is on clipboard; NOT the watchlist path)\n'
-  printf '  2. tv_copy_regime -> Macro pane (tier0_market_regime.pine into Pane 1)\n'
+  printf '  1. Pine Editor Ctrl+V -> Save (pure_upstream/tier0_pure_upstream_sota_24x5.pine is on clipboard; NOT the watchlist path)\n'
+  printf '  2. Institutional 2-Pane: Pane 0 (VWAP, Right SVP<=20%%, Vol, T0_PURE_UPSTREAM card/vwap off) + Pane 1 (Volume delta ONLY; Technicals/RelVol DataWindow-only)\n'
   printf '  3. Obtain the private governed display pair and verify both receipts before import.\n'
-  printf '  4. Optional: tv_copy_strategy | tv_copy_darkpool | tv_presets | tv_handles | tv_ingest_clip | tv_stage | tv_confirm_paper <alert_id> --dry-run\n'
+  printf '  4. Optional: tv_copy_pure_upstream | tv_presets | tv_handles | tv_ingest_clip | tv_stage | tv_confirm_paper <alert_id> --dry-run\n'
 }
 
 tv_e2e() {
@@ -1154,11 +1149,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     pine-ci|tv-pine-ci) tv_pine_ci ;;
     handles|tv-handles) tv_handles "$@" ;;
     sync-pine) tv_sync_pine "$@" ;;
-    copy-omni) tv_copy_omni ;;
     copy-pure-upstream) tv_copy_pure_upstream ;;
-    copy-strategy) tv_copy_strategy ;;
-    copy-regime) tv_copy_regime ;;
-    copy-darkpool) tv_copy_darkpool ;;
     watchlist|copy-watchlist) tv_copy_watchlist "$@" ;;
     landscape-watchlist|copy-landscape-watchlist) tv_copy_landscape_watchlist "$@" ;;
     high-liq-watchlist|copy-high-liq-watchlist) tv_copy_high_liq_watchlist "$@" ;;
@@ -1177,7 +1168,7 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
     portals) tv_portals ;;
     e2e) tv_e2e "$@" ;;
     *)
-      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|pine-ci|handles|sync-pine|copy-omni|copy-pure-upstream|copy-strategy|copy-regime|copy-darkpool|watchlist|landscape-watchlist|high-liq-watchlist|ingest|ingest-clip|quote|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|alerts|screener|convergence|audit|portals|e2e}\n' "$0" >&2
+      printf 'Usage: %s {land|tickets|presets|layout|watchlist-payload|mcp-status|pine-ci|handles|sync-pine|copy-pure-upstream|watchlist|landscape-watchlist|high-liq-watchlist|ingest|ingest-clip|quote|stage|preset-setup|prune-stale|confirm-paper|tv-confirm-paper|confirm-live|tv-confirm-live|alerts|screener|convergence|audit|portals|e2e}\n' "$0" >&2
       exit 2
       ;;
   esac

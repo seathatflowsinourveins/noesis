@@ -766,7 +766,9 @@ def test_get_tv_ecosystem_and_first_hint_snapshot_read_only(
                 },
                 "pinescript_reference_mcp": {"status": "VERIFIED_PASS"},
                 "pine_cloud_validations": {
-                    "pine/tier0_omni_sota_24x5.pine": {"sha256_matches_cloud": True}
+                    "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine": {
+                        "sha256_matches_cloud": True
+                    }
                 },
             }
         ),

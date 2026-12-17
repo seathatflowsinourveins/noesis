@@ -411,27 +411,26 @@ def test_gap_tv_09_alert_after_performance_manifest_and_parquet_export(tmp_path:
 
 
 def test_gap_tv_11_playbook_hooks_adr0013_fix_adr0050_and_immutable_risk() -> None:
-    """Verify exact 48 executable (50 raw) alertcondition() parity, ADR-0013, ADR-0050 & risk."""
+    """Verify pure-upstream 3 display-only alertcondition() parity, zero legacy monoliths & risk."""
     code_counts = {
-        p.name: len(re.findall(r"(?m)^\s*alertcondition\s*\(", p.read_text(encoding="utf-8")))
-        for p in sorted((REPO_ROOT / "pine").glob("*.pine"))
+        p.relative_to(REPO_ROOT / "pine").as_posix(): len(
+            re.findall(r"(?m)^\s*alertcondition\s*\(", p.read_text(encoding="utf-8"))
+        )
+        for p in sorted((REPO_ROOT / "pine").rglob("*.pine"))
     }
     raw_counts = {
-        p.name: len(re.findall(r"alertcondition\s*\(", p.read_text(encoding="utf-8")))
-        for p in sorted((REPO_ROOT / "pine").glob("*.pine"))
+        p.relative_to(REPO_ROOT / "pine").as_posix(): len(
+            re.findall(r"alertcondition\s*\(", p.read_text(encoding="utf-8"))
+        )
+        for p in sorted((REPO_ROOT / "pine").rglob("*.pine"))
     }
-    assert code_counts == {
-        "tier0_darkpool_uv_buildup.pine": 18,
-        "tier0_market_regime.pine": 4,
-        "tier0_omni_sota_24x5.pine": 26,
-        "tier0_sota_strategy_24x5.pine": 0,
-    }
-    assert sum(code_counts.values()) == 48
-    assert sum(raw_counts.values()) == 50
+    assert code_counts == {"pure_upstream/tier0_pure_upstream_sota_24x5.pine": 3}
+    assert sum(code_counts.values()) == 3
+    assert sum(raw_counts.values()) == 3
 
     playbook = (REPO_ROOT / "docs" / "TV_AUTOMATION_PLAYBOOK.md").read_text(encoding="utf-8")
-    assert "48 display-only" in playbook
-    assert "26/0/4/18" in playbook
+    assert "3 display-only `alertcondition()` hooks" in playbook
+    assert "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine" in playbook
     adr13 = (REPO_ROOT / "docs" / "adr" / "ADR-0013.md").read_text()
     assert "At 21:00 ET" in adr13
     adr50 = (REPO_ROOT / "docs" / "adr" / "ADR-0050.md").read_text()

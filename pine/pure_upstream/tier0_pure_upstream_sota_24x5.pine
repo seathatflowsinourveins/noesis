@@ -10,7 +10,7 @@ import TradingView/TechnicalRating/3 as tvtr
 import TradingView/RelativeValue/3 as tvrv
 import PineCoders/Time/5 as pctime
 
-// ── 1. Official Upstream Inputs (8 clean knobs) ──────────────────────────────
+// ── 1. Official Upstream Inputs (9 clean knobs; card & duplicate VWAP off by default) ─
 grp_up = "01 · Official TV Upstream Signals (ta/14 + RelativeValue/3)"
 i_track_mode    = input.string("AUTO_BY_LIQUIDITY", "Track Mode", options=["AUTO_BY_LIQUIDITY", "TRACK_1_TECHNICAL_SECTOR_MID_LARGE", "TRACK_2_SMALL_CAP_EARLY_EXTREME"], group=grp_up)
 i_htf_tf        = input.timeframe("5", "MTF Agreement/Sizing Timeframe (Non-Gating)", group=grp_up)
@@ -19,7 +19,8 @@ i_min_er        = input.float(0.25, "Min ta/14 Efficiency Ratio (10)", minval=0.
 i_min_rating    = input.float(0.10, "MTF Rating Agreement Floor (Non-Gating)", minval=0.05, maxval=0.80, step=0.05, group=grp_up)
 i_chase_vwap_z  = input.float(2.0, "Anti-Chase VWAP Stdev Ceiling (z)", minval=1.0, maxval=4.0, step=0.25, group=grp_up)
 i_cooldown_bars = input.int(5, "Confirmed Alert Cooldown (Bars)", minval=1, maxval=60, group=grp_up)
-i_show_card     = input.bool(true, "Show Read-Only Native Preset Card", group=grp_up)
+i_show_card     = input.bool(false, "Show Read-Only Native Preset Card (Opt-In)", group=grp_up)
+i_plot_vwap     = input.bool(false, "Plot Companion VWAP Overlay (Off when paired with STD;VWAP)", group=grp_up)
 
 // ── 2. Native Session & ToD Dollar-Volume Liquidity Classification ───────────
 bool  new_day         = timeframe.change("D")
@@ -120,14 +121,14 @@ if barstate.islast and i_show_card
     f_row(card, 2, "Session / MTF Size", "Bar " + bar_et_clock + " · " + sess_label + " · " + sess_exec_mech + " · HTF " + eff_htf_tf + " " + mtf_size_tag + " · Age " + sig_age, g1, g2, color.white)
     f_row(card, 3, "ta/14 + RV State",   "TR " + tv_rating_lbl + " · RVOL " + f_num(tv_rvol) + " · ER " + f_num(tv_er) + " · $VolR " + f_num(dvol_ratio) + " · ATR " + f_num(atr_val), g1, g2, color.aqua)
     f_row(card, 4, "Rule-612 Preset",    (is_track2 ? "TV_PRESET_2_RTH_TRACK2 (50bp STOP_LIMIT)" : "TV_PRESET_1_RTH_TRACK1 (0bp RTH / 35bp Ext)") + " · <=2.00% via risk.py · tick " + f_num(syminfo.mintick), g1, color.new(color.red, 65), color.white)
-    f_row(card, 5, "Native TV Pair",     "Built-ins: VWAP, SVP, SuperTrend, RVOL@Time(20), VolDelta, TechRatings + Order Panel", g1, color.new(color.teal, 55), color.white)
+    f_row(card, 5, "Native TV Pair",     "Pane 0: VWAP, Right SVP<=20%, Vol | Pane 1: VolDelta (TechRatings/RVOL DataWindow-only)", g1, color.new(color.teal, 55), color.white)
 
-// ── 5. Lean Overlay & Pine Screener Exports (13/16 slots, cap 64) ────────────
-plot(vwap_val, title="Official Session VWAP", color=color.aqua,    linewidth=2)
+// ── 5. Lean Overlay & Pine Screener Exports (13/16 slots, cap 64; clean status line) ──
+plot(i_plot_vwap ? vwap_val : na, title="Official Session VWAP", color=color.aqua, linewidth=2, display=display.pane + display.data_window)
 plot(tv_kama,  title="Official ta/14 KAMA",   color=color.fuchsia, linewidth=2)
-plotshape(early_ign_long,  title="Pure Upstream Early Ignition Long",  style=shape.triangleup,   location=location.belowbar, color=color.lime,   size=size.small)
-plotshape(early_ign_short, title="Pure Upstream Early Ignition Short", style=shape.triangledown, location=location.abovebar, color=color.red,    size=size.small)
-plotshape(chase_warn,      title="Pure Upstream Chase Exhaustion",     style=shape.xcross,       location=location.abovebar, color=color.orange, size=size.small)
+plotshape(early_ign_long,  title="Pure Upstream Early Ignition Long",  style=shape.triangleup,   location=location.belowbar, color=color.lime,   size=size.small, display=display.pane + display.data_window)
+plotshape(early_ign_short, title="Pure Upstream Early Ignition Short", style=shape.triangledown, location=location.abovebar, color=color.red,    size=size.small, display=display.pane + display.data_window)
+plotshape(chase_warn,      title="Pure Upstream Chase Exhaustion",     style=shape.xcross,       location=location.abovebar, color=color.orange, size=size.small, display=display.pane + display.data_window)
 plot(float(upstream_sig), title="T0_TA14_EARLY_TURN_SIG", color=color.lime,   display=display.data_window)
 plot(tv_cvd,              title="T0_TA14_VOL_DELTA",      color=color.teal,   display=display.data_window)
 plot(tv_rvol,             title="T0_TA14_RVOL_BURST",     color=color.aqua,   display=display.data_window)

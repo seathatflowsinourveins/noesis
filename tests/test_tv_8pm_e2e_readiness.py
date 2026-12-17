@@ -604,24 +604,27 @@ def test_tv_console_sh_symbol_direct_confirm_and_omni_hud_clarity(tmp_path: Path
     assert any(f"--confirm-tv-alert {fake_id} --tv-qty 1 --dry-run" in line for line in logged)
     assert any(f"just:tv-confirm-live {fake_id} --tv-qty 1 --dry-run" == line for line in logged)
 
-    omni_src = (
-        Path(__file__).resolve().parents[1] / "pine" / "tier0_omni_sota_24x5.pine"
+    pure_src = (
+        Path(__file__).resolve().parents[1]
+        / "pine"
+        / "pure_upstream"
+        / "tier0_pure_upstream_sota_24x5.pine"
     ).read_text(encoding="utf-8")
     for tok in (
-        "i_compact_hud",
-        "sess_slot_strip",
-        "feed_delta_txt",
-        "(1) PRE",
-        "(2) RTH",
-        "(3) AH",
-        "(4) ON",
-        "20:00-21:00 BOATS-ONLY",
-        "21:00-04:00 SIP 23x5",
-        "string exec_mech_str = sess_exec_mech",
-        "is_overnight ? overnight_badge : sess_exec_mech",
-        " vs SIP ",
+        "i_show_card",
+        "sess_label",
+        "sess_exec_mech",
+        "PRE_MARKET",
+        "RTH",
+        "AFTER_HOURS",
+        "OVERNIGHT_24X5",
+        "TV_NATIVE_STOP_MARKET",
+        "TV_NATIVE_STOP_LIMIT_35BP",
+        "TV_NATIVE_STOP_LIMIT_50BP",
+        "paper_only=True",
+        "mtf_delays_ignition=false",
     ):
-        assert tok in omni_src
+        assert tok in pure_src
 
 
 def test_tickets_and_tv_sota_pack_surface_oversold_avwap_parabolic_triggers_and_min_trail(

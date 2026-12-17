@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -24,6 +25,13 @@ from tier0_sota.tv.bridge import (
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PINE_DIR = REPO_ROOT / "pine"
+PURE_UPSTREAM_PINE = PINE_DIR / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
+RETIRED_LEGACY_PINES = (
+    "tier0_darkpool_uv_buildup.pine",
+    "tier0_market_regime.pine",
+    "tier0_omni_sota_24x5.pine",
+    "tier0_sota_strategy_24x5.pine",
+)
 CONSOLE_SH = REPO_ROOT / "scripts" / "tv_console.sh"
 
 
@@ -51,67 +59,47 @@ def _render_pine_function_json(pine_src: str, fn_name: str, subs: dict[str, str]
 
 
 def test_pine_v6_first_hint_screener_plots_and_invariants() -> None:
-    """All 4 Pine v6 scripts obey non-repainting & Screener plot invariants."""
-    for name in (
-        "tier0_darkpool_uv_buildup.pine",
-        "tier0_market_regime.pine",
-        "tier0_omni_sota_24x5.pine",
-        "tier0_sota_strategy_24x5.pine",
+    """Only the canonical pure-upstream Pine v6 companion exists and obeys all invariants."""
+    for legacy_name in RETIRED_LEGACY_PINES:
+        assert not (PINE_DIR / legacy_name).exists(), (
+            f"Retired legacy monolith exists: {legacy_name}"
+        )
+    assert sorted(PINE_DIR.rglob("*.pine")) == [PURE_UPSTREAM_PINE]
+
+    src = PURE_UPSTREAM_PINE.read_text(encoding="utf-8")
+    assert src.startswith("//@version=6")
+    assert "barmerge.lookahead_on" not in src
+    assert "barmerge.lookahead_off" in src
+    assert "barmerge.gaps_off" in src
+    assert "barstate.isconfirmed" in src
+    for lib_id in (
+        "TradingView/ta/14",
+        "TradingView/TechnicalRating/3",
+        "TradingView/RelativeValue/3",
+        "PineCoders/Time/5",
     ):
-        src = (PINE_DIR / name).read_text(encoding="utf-8")
-        assert src.startswith("//@version=6"), name
-        assert "barmerge.lookahead_on" not in src, name
-        assert "barmerge.lookahead_off" in src, name
-        assert "barmerge.gaps_off" in src, name
-        assert "barstate.isconfirmed" in src, name
-        assert re.search(r"^import\s+TradingView/", src, re.MULTILINE), name
+        assert re.search(rf"^import\s+{re.escape(lib_id)}\s+as\s+[A-Za-z_]\w*$", src, re.M), lib_id
 
-    for screener_name in (
-        "tier0_darkpool_uv_buildup.pine",
-        "tier0_omni_sota_24x5.pine",
-        "tier0_sota_strategy_24x5.pine",
+    for title in (
+        "T0_TA14_EARLY_TURN_SIG",
+        "T0_TA14_VOL_DELTA",
+        "T0_TA14_RVOL_BURST",
+        "T0_TA14_VWAP_Z_DIST",
+        "T0_TA14_TRACK_BADGE",
     ):
-        src = (PINE_DIR / screener_name).read_text(encoding="utf-8")
-        assert "first_hint_uv_ignition" in src, screener_name
-        assert 'title="T0_PINE_SCREENER_FIRST_HINT"' in src, screener_name
-        assert 'title="T0_PINE_SCREENER_DP_ABSORB"' in src, screener_name
-        assert 'title="T0_PINE_SCREENER_PEAK_REV"' in src, screener_name
-        assert "display=display.data_window" in src, screener_name
-
-    for pine_name in (
-        "tier0_darkpool_uv_buildup.pine",
-        "tier0_market_regime.pine",
-        "tier0_omni_sota_24x5.pine",
-        "tier0_sota_strategy_24x5.pine",
+        assert f'title="{title}"' in src, f"Missing Screener plot {title}"
+    assert "display=display.data_window" in src
+    assert "i_cooldown_bars" in src
+    assert "ta.barssince" in src
+    assert "strategy(" not in src
+    code_only = "\n".join(line.split("//", 1)[0] for line in src.splitlines())
+    assert not re.search(r"\balert\s*\(", code_only)
+    for title in (
+        "PURE_UPSTREAM_EARLY_IGNITION_LONG",
+        "PURE_UPSTREAM_EARLY_IGNITION_SHORT",
+        "PURE_UPSTREAM_CHASE_EXHAUSTION_WARN",
     ):
-        src = (PINE_DIR / pine_name).read_text(encoding="utf-8")
-        assert "i_disarm_low_quality_alerts" in src, pine_name
-        assert "i_decisive_min_score" in src, pine_name
-        assert "i_alert_cooldown_bars" in src, pine_name
-        assert "ta.barssince" in src, pine_name
-        assert 'title="T0_PINE_SCREENER_DECISIVE_SCORE"' in src, pine_name
-        assert 'title="T0_PINE_SCREENER_DECISIVE_SIGNAL"' in src, pine_name
-        assert "display=display.data_window" in src, pine_name
-
-    for ind_name in ("tier0_omni_sota_24x5.pine", "tier0_darkpool_uv_buildup.pine"):
-        ind_src = (PINE_DIR / ind_name).read_text(encoding="utf-8")
-        for title in (
-            "Tier-0 DECISIVE Extreme Mover LONG",
-            "Tier-0 DECISIVE Extreme Mover SHORT",
-            "Tier-0 DECISIVE Reverse Point LONG",
-            "Tier-0 DECISIVE Reverse Point SHORT",
-        ):
-            assert title in ind_src, f"{ind_name} missing {title}"
-
-    strat_src = (PINE_DIR / "tier0_sota_strategy_24x5.pine").read_text(encoding="utf-8")
-    assert "alertcondition(" not in strat_src
-    decl_match = re.search(r"bool\s+dec_gate_ok\s*=", strat_src)
-    use_match = re.search(r"dec_gate_ok\)", strat_src)
-    assert decl_match is not None and use_match is not None
-    assert decl_match.start() < use_match.start()
-
-    reg_src = (PINE_DIR / "tier0_market_regime.pine").read_text(encoding="utf-8")
-    assert "(not i_disarm_low_quality_alerts or reg_cooldown_ok)" in reg_src
+        assert title in src, f"Missing display-only alertcondition {title}"
 
 
 def _estimate_pine_plot_slots(src: str) -> int:
@@ -150,67 +138,53 @@ def _estimate_pine_plot_slots(src: str) -> int:
 
 
 def test_pine_v6_plot_slot_budget_le_64() -> None:
-    """Every Pine v6 script stays within TradingView's hard 64-plot runtime limit."""
-    for p in sorted(PINE_DIR.glob("*.pine")):
+    """Every Pine v6 script stays within TV's 64-plot limit & <150-LOC companion cap."""
+    pine_files = sorted(PINE_DIR.rglob("*.pine"))
+    assert pine_files == [PURE_UPSTREAM_PINE]
+    for p in pine_files:
         src = p.read_text(encoding="utf-8")
         slots = _estimate_pine_plot_slots(src)
-        assert slots <= 64, f"{p.name} exceeds TradingView 64-plot limit ({slots} > 64)"
+        assert slots <= 16 <= 64, f"{p.name} exceeds pure-upstream slot budget ({slots} > 16)"
+        assert len(src.splitlines()) < 150, f"{p.name} exceeds <150 LOC cap"
 
-    omni_src = (PINE_DIR / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
-    assert _estimate_pine_plot_slots(omni_src) <= 64
-    for badge in ('"H"', '"PRE"', '"FH"', '"PK"'):
-        assert "label.new(bar_index, " in omni_src and badge in omni_src
+    assert _estimate_pine_plot_slots(PURE_UPSTREAM_PINE.read_text(encoding="utf-8")) == 13
 
 
 def test_pine_v6_zero_self_invention_upstream_entry_gates() -> None:
-    """Strategies & Omni purge LOSSLESS_TIGHT_SCALP and gate entries on TV upstreams + dec_gate."""
-    for p in sorted(PINE_DIR.glob("*.pine")):
+    """Pure-upstream companion purges legacy blocks and relies strictly on official libs."""
+    pine_files = sorted(PINE_DIR.rglob("*.pine"))
+    assert pine_files == [PURE_UPSTREAM_PINE]
+    for p in pine_files:
         txt = p.read_text(encoding="utf-8")
-        assert "LOSSLESS_TIGHT_SCALP" not in txt, p.name
-        assert "long_tight_scalp" not in txt, p.name
-        assert "short_tight_scalp" not in txt, p.name
+        for forbidden in (
+            "LOSSLESS_TIGHT_SCALP",
+            "long_tight_scalp",
+            "short_tight_scalp",
+            "MINERVINI",
+            "STOCKBEE",
+            "strategy.entry(",
+            "hard_stop(",
+            "session_initial_stop(",
+        ):
+            assert forbidden not in txt, f"{p.name} leaked retired token {forbidden}"
 
-    strat_src = (PINE_DIR / "tier0_sota_strategy_24x5.pine").read_text(encoding="utf-8")
-    assert "UPSTREAM_TR_VWAP_MOMENTUM" in strat_src
-    assert "ta.supertrend(" in strat_src
-    assert "tvtr.calcRatingAll()" in strat_src
-    assert 'i_exec_mode        = input.string("OVERLAY_TELEMETRY_ONLY"' in strat_src
-    assert "i_min_rr_vwap_tp      = input.float(1.5," in strat_src
-    assert "OVERLAY_TELEMETRY_ONLY [RESEARCH_NOT_PROMOTED]" in strat_src
-    assert "STRATEGY_RESEARCH [RESEARCH_NOT_PROMOTED]" in strat_src
-    # tv_rating_all & dec_gate_ok must mechanically gate strategy.entry(...), not just alert().
-    assert "tv_rating_long_ok  = tv_rating_all >= 0.1" in strat_src
-    assert "tv_rating_short_ok = tv_rating_all <= -0.1" in strat_src
-    assert "bool  tv_gate_long      = not i_req_tv_rating or tv_rating_long_ok" in strat_src
-    assert "bool  tv_gate_short     = not i_req_tv_rating or tv_rating_short_ok" in strat_src
-    assert "bool  strat_dec_gate_ok = not i_disarm_low_quality_alerts or dec_gate_ok" in strat_src
-    assert 'bool  strat_orders_enabled = i_exec_mode == "STRATEGY_RESEARCH_PAPER_ONLY"' in strat_src
-    assert (
-        "bool can_signal_long  = eff_signal == 1  and tv_gate_long  "
-        "and htf_long_ok  and strat_dec_gate_ok" in strat_src
-    )
-    assert (
-        "bool can_signal_short = eff_signal == -1 and can_direct_short "
-        "and tv_gate_short and htf_short_ok and strat_dec_gate_ok" in strat_src
-    )
-    assert "bool can_enter_long   = strat_orders_enabled and can_signal_long" in strat_src
-    assert "bool can_enter_short  = strat_orders_enabled and can_signal_short" in strat_src
-    assert re.search(r"if\s+can_enter_long\b[\s\S]{1,400}strategy\.entry\(\"T0_LONG\"", strat_src)
-    assert re.search(
-        r"else\s+if\s+can_enter_short\b[\s\S]{1,400}strategy\.entry\(\"T0_SHORT\"", strat_src
-    )
-    assert "cur_r_mult >= i_min_rr_vwap_tp and cur_fav_move >= fee_buf" in strat_src
-    assert 'comment="VWAP_RECONCILE_TP"' in strat_src
-    assert 'comment="RTH_EOD_RECONCILE_FLAT"' in strat_src
-
-    omni_src = (PINE_DIR / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
-    assert "UPSTREAM_TR_VWAP_MOMENTUM" in omni_src
-    assert "ta.supertrend(" in omni_src
-    assert "i_min_rr_vwap_tp      = input.float(1.5," in omni_src
-    assert "OVERLAY_TELEMETRY_ONLY [RESEARCH_NOT_PROMOTED]" in omni_src
-    assert "tv_gate_long" in omni_src and "alert_disarm_ok" in omni_src
-    assert "vwap_reconcile_tp" in omni_src and "rth_eod_reconcile" in omni_src
-    assert "cur_r_mult >= i_min_rr_vwap_tp and cur_fav_move >= fee_buf" in omni_src
+    src = PURE_UPSTREAM_PINE.read_text(encoding="utf-8")
+    for required in (
+        "tvta.relativeVolume(",
+        "tvta.requestVolumeDelta(",
+        "tvta.er(",
+        "tvta.kama(",
+        "tvtr.calcRatingAll()",
+        "tvrv.calcCumulativeSeries(",
+        "tvrv.averageAtTime(",
+        "pctime.formattedNoOfPeriods(",
+        "ta.vwap(",
+        "ta.supertrend(",
+        "mtf_delays_ignition=false",
+        "paper_only=True",
+        "order_eligible=False",
+    ):
+        assert required in src, f"Missing required pure-upstream primitive: {required}"
 
 
 def test_pine_v6_builtins_match_osi_pinescript_mcp_catalog() -> None:
@@ -228,7 +202,9 @@ def test_pine_v6_builtins_match_osi_pinescript_mcp_catalog() -> None:
 
     missing_by_file: dict[str, list[str]] = {}
     checked_total = 0
-    for pine_path in sorted(PINE_DIR.glob("*.pine")):
+    pine_files = sorted(PINE_DIR.rglob("*.pine"))
+    assert pine_files == [PURE_UPSTREAM_PINE]
+    for pine_path in pine_files:
         stripped = "\n".join(
             line.split("//", 1)[0] for line in pine_path.read_text(encoding="utf-8").splitlines()
         )
@@ -238,48 +214,59 @@ def test_pine_v6_builtins_match_osi_pinescript_mcp_catalog() -> None:
         bad = [c for c in calls if c not in funcs]
         if bad:
             missing_by_file[pine_path.name] = bad
-    assert checked_total >= 50
+    assert checked_total >= 15
     assert missing_by_file == {}, f"Unknown Pine v6 builtins: {missing_by_file}"
 
 
 def test_pine_v6_mtf_1m_to_1d_sync_hud() -> None:
-    """Both Omni and Market Regime scripts render causal 1m/5m/15m/1h/1D MTF sync HUD rows."""
-    for name in ("tier0_omni_sota_24x5.pine", "tier0_market_regime.pine"):
-        src = (PINE_DIR / name).read_text(encoding="utf-8")
-        for tf in ('"5"', '"15"', '"60"', '"D"'):
-            assert tf in src, f"{name} missing timeframe {tf}"
-        for tok in (
-            "1m",
-            "5m",
-            "15m",
-            "1h",
-            "1D",
-            "gaps=barmerge.gaps_off",
-            "lookahead=barmerge.lookahead_off",
-        ):
-            assert tok in src, f"{name} missing {tok}"
+    """Pure-upstream companion uses non-repainting two-index HTF agreement/sizing telemetry only."""
+    src = PURE_UPSTREAM_PINE.read_text(encoding="utf-8")
+    for tok in (
+        "idx_htf = barstate.isrealtime ? 1 : 0",
+        "idx_cur = barstate.isrealtime ? 0 : 1",
+        "f_htf_confirm() =>",
+        "gaps=barmerge.gaps_off",
+        "lookahead=barmerge.lookahead_off",
+        "htf_agree_long",
+        "htf_agree_short",
+        "mtf_size_tag",
+    ):
+        assert tok in src, f"Pure-upstream companion missing {tok}"
+    # HTF telemetry must never hard-gate raw chart-TF ignition.
+    for raw_name in ("raw_ign_long", "raw_ign_short"):
+        (rhs,) = re.findall(rf"^bool\s+{raw_name}\s*=\s*(.+)$", src, re.M)
+        assert "htf_" not in rhs and "st_dir" not in rhs and "tv_rating" not in rhs
 
 
 def test_pine_v6_alertcondition_and_darkpool_json_templates() -> None:
-    """Display-only alertcondition uses display label; emit_dp_alert_json is TvAlertV1."""
-    for name in ("tier0_omni_sota_24x5.pine", "tier0_darkpool_uv_buildup.pine"):
-        src = (PINE_DIR / name).read_text(encoding="utf-8")
-        msgs = re.findall(r'alertcondition\([^\n]*message="((?:\\.|[^"\\])*)"', src)
-        assert msgs, f"{name} missing alertcondition templates"
-        assert any("First-Hint UV Ignition" in line for line in src.splitlines()), name
-        for raw_msg in msgs:
-            expanded = json.loads(f'"{raw_msg}"')
-            expanded = expanded.replace("{{ticker}}", "NVDA").replace("{{close}}", "138.45")
-            doc = json.loads(expanded)
-            assert doc["schema_version"] == "tier0.tv-display-alert.v1"
-            assert doc["symbol"] == "NVDA"
-            assert doc["side"] in {"BUY", "SELL"}
-            assert doc["qty"] == 1
-            assert doc["semi_auto_confirmed"] is False
-            assert doc["bar_confirmed"] is True
-            assert doc["trigger_price"] == pytest.approx(138.45)
+    """All 3 display-only alertcondition templates are valid; bridge TvAlertV1 stays enforced."""
+    src = PURE_UPSTREAM_PINE.read_text(encoding="utf-8")
+    msgs = re.findall(r'alertcondition\([^\n]*message="((?:\\.|[^"\\])*)"', src)
+    assert len(msgs) == 3
+    for raw_msg in msgs:
+        expanded = json.loads(f'"{raw_msg}"')
+        expanded = expanded.replace("{{ticker}}", "NVDA").replace("{{close}}", "138.45")
+        doc = json.loads(expanded)
+        assert doc["schema_version"] == "tier0.tv-display-alert.v1"
+        assert doc["symbol"] == "NVDA"
+        assert doc["side"] in {"BUY", "SELL", "NONE"}
+        assert doc["qty"] == 1
+        assert doc["paper_only"] is True
+        assert doc["semi_auto_confirmed"] is False
+        assert doc["order_eligible"] is False
+        assert doc["bar_confirmed"] is True
+        assert doc["trigger_price"] == pytest.approx(138.45)
 
-    dp_payload = _render_darkpool_rth_payload("emit_dp_alert_json", {})
+    dp_payload = _build_canonical_rth_wire_payload(
+        symbol="NVDA",
+        side="BUY",
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        trigger_px=Decimal("138.45"),
+        natr_pct=Decimal("0.012"),
+        bar_ms=1760542200000,
+        calibrated_category="FIRST_HINT_UV_IGNITION",
+    )
     TvAlertV1.model_validate(dp_payload)
     staged = validate_tv_alert_payload(dp_payload, venue="IBKR")
     assert staged["calibrated_category"] == "FIRST_HINT_UV_IGNITION"
@@ -287,33 +274,80 @@ def test_pine_v6_alertcondition_and_darkpool_json_templates() -> None:
     assert staged["qty"] == 1
 
 
-def _render_darkpool_rth_payload(emitter: str, overrides: dict[str, str]) -> dict[str, Any]:
-    dp_src = (PINE_DIR / "tier0_darkpool_uv_buildup.pine").read_text(encoding="utf-8")
-    return _render_pine_function_json(
-        dp_src,
-        emitter,
-        {
-            "str.upper(syminfo.ticker)": "NVDA",
-            'str.tostring(time_close, "0")': "1760542200000",
-            "sig_side": "BUY",
-            "dp_sess": "RTH",
-            "dp_otype": "STOP_MARKET",
-            'str.tostring(trig_px, "0.####")': "138.45",
-            'str.tostring(stp_px, "0.####")': "136.37",
-            'str.tostring(stp_d, "0.######")': "0.015023",
-            'str.tostring(dp_collar, "0")': "0",
-            "dp_sched": "tight_near_lossless",
-            'str.tostring(dp_natr, "0.######")': "0.012",
-            "setup_arch": "EARLY_EP_MOMENTUM_BURST",
-            "cal_cat": "FIRST_HINT_UV_IGNITION",
-            'str.tostring(math.max(0.0, nz(rvol, 1.0)), "0.##")': "2.65",
-            'str.tostring(math.max(0.0, nz(hidden_vol_ratio, 0.0)), "0.##")': "2.1",
-            'str.tostring(math.max(0.0, nz(vol_buildup_ratio, 1.0)), "0.##")': "2.05",
-            "str.tostring(uv_ramp or first_hint_uv_ignition)": "true",
-            "str.tostring(peak_rev_proxy)": "false",
-            **overrides,
-        },
-    )
+def _build_canonical_rth_wire_payload(
+    *,
+    symbol: str,
+    side: str,
+    venue: str,
+    venue_profile: str,
+    trigger_px: Decimal,
+    natr_pct: Decimal,
+    bar_ms: int,
+    script_kind: str = "indicator",
+    calibrated_category: str = "EARLY_EXTREME_VOL_BREAKPOINT",
+    include_momentum_reason: bool = False,
+) -> dict[str, Any]:
+    """Construct a canonical RTH TvAlertV1 wire payload using exact Rule-612 session stop math."""
+    from tier0_sota.engine import get_session_protection_profile, select_pooled_trailing_schedule
+
+    sched, profiles = select_pooled_trailing_schedule(natr_pct)
+    cap = get_session_protection_profile("RTH", profiles).initial_max_loss_pct
+    side_int = 1 if side == "BUY" else -1
+    stop_dec = _pine_session_initial_stop(trigger_px, cap, side_int, venue=venue, session="RTH")
+    assert stop_dec is not None
+    stop_dist = min(0.02, max(0.0, round(float(abs(trigger_px - stop_dec) / trigger_px), 6)))
+    payload: dict[str, Any] = {
+        "schema_version": "tier0.tv-alert.v1",
+        "alert_id": hashlib.sha256(
+            f"{symbol}:{side}:{venue}:{script_kind}:{bar_ms}:{natr_pct}".encode()
+        ).hexdigest()[:16],
+        "symbol": symbol,
+        "ts_utc_ms": bar_ms,
+        "bar_confirmed": True,
+        "side": side,
+        "qty": 1,
+        "venue": venue,
+        "venue_profile": venue_profile,
+        "session": "RTH",
+        "order_type": "STOP_MARKET",
+        "trigger_price": float(trigger_px),
+        "stop_price": float(stop_dec),
+        "stop_distance_pct": stop_dist,
+        "limit_collar_bps": 0,
+        "trailing_schedule": sched,
+        "natr_pct": float(natr_pct),
+        "min_trailing_pct": 0.0035,
+        "execution_mechanism": "NATIVE_BROKER_STOP_MARKET_RATCHET",
+        "auto_reverse": True,
+        "auto_reentry": True,
+        "reentry_cooldown_secs": 60,
+        "strategy_id": "SignalExecutionStrategy",
+        "semi_auto_confirmed": False,
+        "setup_archetype": "EARLY_EP_MOMENTUM_BURST" if side == "BUY" else "PEAK_REVERSAL",
+        "calibrated_category": calibrated_category,
+        "macro_regime": 1,
+        "script_kind": script_kind,
+        "order_preset_id": "AUTO_REGIME_ADAPTIVE",
+        "rvol": 2.8,
+        "hidden_volume_ratio": 1.9,
+        "vol_buildup_ratio": 2.4,
+        "unusual_volume_buildup": True,
+        "peak_confirmed": False,
+        "is_leveraged_or_inverse": False,
+        "data_source": "tradingview_pine_v6",
+    }
+    if side == "SELL":
+        payload["shortable"] = True
+        payload["easy_to_borrow"] = True
+    if include_momentum_reason:
+        payload["momentum_trigger_reason"] = {
+            "trigger_type": calibrated_category,
+            "reversal_stage": "NONE" if side == "BUY" else "AT_DECISIVE_REVERSAL",
+            "reconcile_reversal": side == "SELL",
+            "reconcile_target_price": float(trigger_px),
+            "vwap_distance_natr": 1.25,
+        }
+    return payload
 
 
 def _write_sample_movers_manifest(path: Path) -> None:
@@ -458,7 +492,8 @@ def test_tv_console_sh_alerts_screener_convergence(tmp_path: Path) -> None:
     )
     conv_doc = json.loads(conv.stdout)
     assert conv_doc["ok"] is True
-    assert len(conv_doc["scripts"]) == 4
+    assert len(conv_doc["scripts"]) == 1
+    assert conv_doc["legacy_monoliths_present"] == []
 
     scr = subprocess.run(
         [bash, str(CONSOLE_SH), "screener", "--top", "2"],
@@ -469,7 +504,7 @@ def test_tv_console_sh_alerts_screener_convergence(tmp_path: Path) -> None:
         text=True,
     )
     scr_doc = json.loads(scr.stdout)
-    assert "T0_PINE_SCREENER_FIRST_HINT" in scr_doc["native_pine_screener_plots"]
+    assert "T0_TA14_EARLY_TURN_SIG" in scr_doc["native_pine_screener_plots"]
     assert [c["symbol"] for c in scr_doc["candidates"]] == ["MU", "ANET"]
 
     staged_res = subprocess.run(
@@ -664,35 +699,15 @@ def _iter_pine_lines_with_if_stack(src: str) -> list[tuple[int, str, list[str]]]
 
 
 def test_item400_f1_pine_alerts_gated_on_is_24x5_open_and_four_sessions_preserved() -> None:
-    """Finding 1: Every alert() in omni & strategy is gated by is_24x5_open; 4 sessions kept."""
-    for name in ("tier0_omni_sota_24x5.pine", "tier0_sota_strategy_24x5.pine"):
-        src = (PINE_DIR / name).read_text(encoding="utf-8")
-        rows = _iter_pine_lines_with_if_stack(src)
-        alert_rows = [(ln, st, conds) for ln, st, conds in rows if re.match(r"^alert\s*\(", st)]
-        assert alert_rows, f"{name} must contain alert() calls"
-        for ln, st, conds in alert_rows:
-            gated_direct = any(_has_and_term(c, "is_24x5_open") for c in conds)
-            gated_entry_flag = any(
-                not _has_top_level_or(c)
-                and (
-                    "entered_long" in _split_top_level_and(c)
-                    or "entered_short" in _split_top_level_and(c)
-                )
-                for c in conds
-            )
-            assert gated_direct or gated_entry_flag, (
-                f"{name}:{ln} alert() is not gated by is_24x5_open: {conds!r} ({st})"
-            )
-
-    # In omni, verify entered_long / entered_short assign only at reset or inside is_24x5_open.
-    omni_src = (PINE_DIR / "tier0_omni_sota_24x5.pine").read_text(encoding="utf-8")
-    for ln, st, conds in _iter_pine_lines_with_if_stack(omni_src):
-        if re.match(r"^(?:bool\s+)?entered_(?:long|short)\s*(?::=|=)", st):
-            is_reset = st.endswith("= false") and not conds
-            in_window = any(_has_and_term(c, "is_24x5_open") for c in conds)
-            assert is_reset or in_window, (
-                f"tier0_omni_sota_24x5.pine:{ln} entered flag assigned outside is_24x5_open: {st}"
-            )
+    """Finding 1: Zero raw alert() calls remain in Pine; confirmed display alerts & 4 sessions."""
+    pine_files = sorted(PINE_DIR.rglob("*.pine"))
+    assert pine_files == [PURE_UPSTREAM_PINE]
+    src = PURE_UPSTREAM_PINE.read_text(encoding="utf-8")
+    rows = _iter_pine_lines_with_if_stack(src)
+    assert not [r for r in rows if re.match(r"^alert\s*\(", r[1])], "Raw alert() prohibited in Pine"
+    for raw_sig in ("raw_ign_long", "raw_ign_short", "raw_chase_warn"):
+        (rhs,) = re.findall(rf"^bool\s+{raw_sig}\s*=\s*(.+)$", src, re.M)
+        assert _has_and_term(rhs, "barstate.isconfirmed"), f"{raw_sig} missing barstate.isconfirmed"
 
     schema_v1 = json.loads(
         (REPO_ROOT / "src" / "tier0_sota" / "tv" / "schema_v1.json").read_text(encoding="utf-8")
@@ -750,74 +765,10 @@ def _pine_session_initial_stop(
     return max(base_stp, lim_stp) if side_int == 1 else min(base_stp, lim_stp)
 
 
-def _render_omni_or_strategy_rth_template(
-    pine_name: str,
-    fn_name: str,
-    *,
-    symbol: str,
-    side: str,
-    venue: str,
-    venue_profile: str,
-    trigger_px: Decimal,
-    natr_pct: Decimal,
-    bar_ms: int,
-) -> dict[str, Any]:
-    """Render one of the 4 omni/strategy alert() templates from Pine source using Pine stop math."""
-    from tier0_sota.engine import get_session_protection_profile, select_pooled_trailing_schedule
-
-    src = (PINE_DIR / pine_name).read_text(encoding="utf-8")
-    sched, profiles = select_pooled_trailing_schedule(natr_pct)
-    cap = get_session_protection_profile("RTH", profiles).initial_max_loss_pct
-    side_int = 1 if side == "BUY" else -1
-    stop_dec = _pine_session_initial_stop(trigger_px, cap, side_int, venue=venue, session="RTH")
-    assert stop_dec is not None
-    stop_dist = min(0.02, max(0.0, round(float(abs(trigger_px - stop_dec) / trigger_px), 6)))
-    subs: dict[str, str] = {
-        "tkr": symbol,
-        'str.tostring(time_close, "0")': str(bar_ms),
-        "sig_side": side,
-        "eff_venue": venue,
-        "eff_venue_profile": venue_profile,
-        "sess_label": "RTH",
-        "order_type": "STOP_MARKET",
-        'str.tostring(safe_trig, "0.####")': f"{float(trigger_px):.4f}".rstrip("0").rstrip("."),
-        'str.tostring(bridge_stp, "0.####")': f"{float(stop_dec):.4f}".rstrip("0").rstrip("."),
-        'str.tostring(stp_dist, "0.######")': f"{stop_dist:.6f}",
-        'str.tostring(collar_bps, "0")': "0",
-        "auto_sched": sched,
-        'str.tostring(natr_out, "0.######")': f"{float(natr_pct):.6f}",
-        'str.tostring(nn_trail_out, "0.######")': "0.0035",
-        "exec_mech_str": "NATIVE_BROKER_STOP_MARKET_RATCHET",
-        "str.tostring(i_auto_reverse)": "true",
-        "str.tostring(i_auto_reentry)": "true",
-        'str.tostring(i_cooldown_sec, "0")': "60",
-        "setup_archetype": "EARLY_EP_MOMENTUM_BURST",
-        "setup_arch": "EARLY_EP_MOMENTUM_BURST" if side == "BUY" else "PEAK_REVERSAL",
-        "cal_cat": "EARLY_EXTREME_VOL_BREAKPOINT"
-        if side == "BUY"
-        else "DECISIVE_REVERSAL_RECONCILE_AUTO_REVERSE",
-        'str.tostring(eff_regime, "0")': "1",
-        'str.tostring(math.max(0.0, nz(rvol, 1.0)), "0.##")': "2.8",
-        'str.tostring(math.max(0.0, nz(hidden_vol_ratio, 0.0)), "0.##")': "1.9",
-        'str.tostring(math.max(0.0, nz(vol_buildup_ratio, 1.0)), "0.##")': "2.4",
-        "str.tostring(vol_buildup)": "true",
-        "str.tostring(peak_confirmed)": "false",
-        "str.tostring(reconcile_rev_sig != 0)": "true" if side == "SELL" else "false",
-        "str.tostring(is_lev_or_inv)": "false",
-        "pair_json": "",
-        "resolved_mode": "AUTO_REGIME_ADAPTIVE",
-        "rev_stage": "NONE" if side == "BUY" else "AT_DECISIVE_REVERSAL",
-        'str.tostring(rec_px, "0.####")': f"{float(trigger_px):.4f}".rstrip("0").rstrip("."),
-        'str.tostring(omni_vwap_dist_natr, "0.##")': "1.25",
-        'str.tostring(strat_vwap_dist_natr, "0.##")': "1.25",
-    }
-    return _render_pine_function_json(src, fn_name, subs)
-
-
 def test_item400_f3_all_six_pine_templates_pass_wire_and_staged_schemas(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Finding 3: All 6 Pine alert() templates pass schema_v1, TvAlertV1, and staged schema."""
+    """Finding 3: All 6 canonical TvAlertV1 bridge wire variants pass wire & staged schemas."""
     import jsonschema
 
     schema_v1 = json.loads(
@@ -836,10 +787,8 @@ def test_item400_f3_all_six_pine_templates_pass_wire_and_staged_schemas(
 
     rendered_six: list[tuple[str, dict[str, Any]]] = [
         (
-            "omni:emit_alert_json",
-            _render_omni_or_strategy_rth_template(
-                "tier0_omni_sota_24x5.pine",
-                "emit_alert_json",
+            "indicator:standard",
+            _build_canonical_rth_wire_payload(
                 symbol="FQZA",
                 side="BUY",
                 venue="IBKR",
@@ -847,13 +796,12 @@ def test_item400_f3_all_six_pine_templates_pass_wire_and_staged_schemas(
                 trigger_px=Decimal("100"),
                 natr_pct=Decimal("0.012"),
                 bar_ms=bar_ms,
+                script_kind="indicator",
             ),
         ),
         (
-            "omni:emit_grand_rank_alert_json",
-            _render_omni_or_strategy_rth_template(
-                "tier0_omni_sota_24x5.pine",
-                "emit_grand_rank_alert_json",
+            "indicator:grand_rank",
+            _build_canonical_rth_wire_payload(
                 symbol="FQZB",
                 side="BUY",
                 venue="IBKR",
@@ -861,13 +809,13 @@ def test_item400_f3_all_six_pine_templates_pass_wire_and_staged_schemas(
                 trigger_px=Decimal("100"),
                 natr_pct=Decimal("0.012"),
                 bar_ms=bar_ms,
+                script_kind="indicator",
+                include_momentum_reason=True,
             ),
         ),
         (
-            "strategy:emit_alert_json",
-            _render_omni_or_strategy_rth_template(
-                "tier0_sota_strategy_24x5.pine",
-                "emit_alert_json",
+            "strategy:standard",
+            _build_canonical_rth_wire_payload(
                 symbol="FQZC",
                 side="BUY",
                 venue="IBKR",
@@ -875,13 +823,12 @@ def test_item400_f3_all_six_pine_templates_pass_wire_and_staged_schemas(
                 trigger_px=Decimal("100"),
                 natr_pct=Decimal("0.012"),
                 bar_ms=bar_ms,
+                script_kind="strategy",
             ),
         ),
         (
-            "strategy:emit_grand_rank_alert_json",
-            _render_omni_or_strategy_rth_template(
-                "tier0_sota_strategy_24x5.pine",
-                "emit_grand_rank_alert_json",
+            "strategy:grand_rank",
+            _build_canonical_rth_wire_payload(
                 symbol="FQZD",
                 side="BUY",
                 venue="IBKR",
@@ -889,37 +836,35 @@ def test_item400_f3_all_six_pine_templates_pass_wire_and_staged_schemas(
                 trigger_px=Decimal("100"),
                 natr_pct=Decimal("0.012"),
                 bar_ms=bar_ms,
+                script_kind="strategy",
+                include_momentum_reason=True,
             ),
         ),
         (
-            "darkpool:emit_dp_alert_json",
-            _render_darkpool_rth_payload(
-                "emit_dp_alert_json",
-                {
-                    "str.upper(syminfo.ticker)": "FQZE",
-                    'str.tostring(time_close, "0")': str(bar_ms),
-                    'str.tostring(trig_px, "0.####")': "100",
-                    'str.tostring(stp_px, "0.####")': "98.5",
-                    'str.tostring(stp_d, "0.######")': "0.015",
-                },
+            "first_hint:standard",
+            _build_canonical_rth_wire_payload(
+                symbol="FQZE",
+                side="BUY",
+                venue="IBKR",
+                venue_profile="IBKR_PAPER_4002",
+                trigger_px=Decimal("100"),
+                natr_pct=Decimal("0.012"),
+                bar_ms=bar_ms,
+                calibrated_category="FIRST_HINT_UV_IGNITION",
             ),
         ),
         (
-            "darkpool:emit_dp_grand_alert_json",
-            _render_darkpool_rth_payload(
-                "emit_dp_grand_alert_json",
-                {
-                    "str.upper(syminfo.ticker)": "FQZF",
-                    'str.tostring(time_close, "0")': str(bar_ms),
-                    'str.tostring(trig_px, "0.####")': "100",
-                    'str.tostring(stp_px, "0.####")': "98.5",
-                    'str.tostring(stp_d, "0.######")': "0.015",
-                    "cal_cat": "EARLY_EXTREME_VOL_BREAKPOINT",
-                    "rev_stage": "NONE",
-                    "str.tostring(reconcile_rev_sig != 0)": "false",
-                    'str.tostring(rec_px, "0.####")': "101",
-                    'str.tostring(dp_vwap_dist_natr, "0.##")': "0.75",
-                },
+            "first_hint:grand_rank",
+            _build_canonical_rth_wire_payload(
+                symbol="FQZF",
+                side="BUY",
+                venue="IBKR",
+                venue_profile="IBKR_PAPER_4002",
+                trigger_px=Decimal("100"),
+                natr_pct=Decimal("0.012"),
+                bar_ms=bar_ms,
+                calibrated_category="EARLY_EXTREME_VOL_BREAKPOINT",
+                include_momentum_reason=True,
             ),
         ),
     ]
@@ -952,9 +897,7 @@ def test_item400_f4_explicit_null_refused_on_all_28_optional_fields(
     bar_ms = 1760542200000  # 2025-10-15 15:30:00Z, inside XNYS RTH
     monkeypatch.setattr("tier0_sota.tv.bridge.time.time_ns", lambda: (bar_ms + 5_000) * 1_000_000)
 
-    base_wire = _render_omni_or_strategy_rth_template(
-        "tier0_omni_sota_24x5.pine",
-        "emit_alert_json",
+    base_wire = _build_canonical_rth_wire_payload(
         symbol="FQZG",
         side="BUY",
         venue="IBKR",
@@ -987,24 +930,16 @@ def test_item400_f4_explicit_null_refused_on_all_28_optional_fields(
 def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Finding 5: ALPACA RTH templates match compute_session_initial_stop across 6 cases."""
+    """Finding 5: ALPACA RTH tighter stops match compute_session_initial_stop across 6 cases."""
     from tier0_sota import engine as _eng
     from tier0_sota.tv.bridge import _RTH_ENTRY_COLLAR_PCT, compute_session_initial_stop
 
-    # Both omni and strategy must define identical session_initial_stop kernels and call them
-    # in both emit_alert_json and emit_grand_rank_alert_json.
-    kernels: list[str] = []
-    for name in ("tier0_omni_sota_24x5.pine", "tier0_sota_strategy_24x5.pine"):
-        src = (PINE_DIR / name).read_text(encoding="utf-8")
-        (body,) = re.findall(r"^session_initial_stop\([^\n]+\n((?:    [^\n]*\n)+)", src, re.M)
-        kernels.append(body)
-        for fn in ("emit_alert_json", "emit_grand_rank_alert_json"):
-            (fn_body,) = re.findall(rf"^{fn}\([^\n]+\n((?:    [^\n]*\n)+)", src, re.M)
-            assert (
-                "session_initial_stop(safe_trig, side_int, auto_init_cap, eff_venue, sess_label)"
-                in fn_body
-            )
-    assert kernels[0] == kernels[1]
+    # Zero duplicated stop math remains in Pine (delegated exclusively to risk.py / bridge.py).
+    pure_code = "\n".join(
+        line.split("//", 1)[0]
+        for line in PURE_UPSTREAM_PINE.read_text(encoding="utf-8").splitlines()
+    )
+    assert "session_initial_stop(" not in pure_code and "hard_stop(" not in pure_code
 
     # Exact parity with compute_session_initial_stop (pinning cap & RTH 5 bps entry collar).
     for natr_str in ("0.012", "0.022", "0.040"):
@@ -1051,7 +986,7 @@ def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
                             assert abs(lim - expected) / lim <= cap
                             assert abs(px - expected) / px <= cap
 
-    # Six cases (trigger 100.0, both sides, 3 schedules) across all 4 omni/strategy templates.
+    # Six cases (trigger 100.0, both sides, 3 schedules) across indicator/strategy wire kinds.
     bar_ms = 1760542200000  # 2025-10-15 15:30:00Z, inside XNYS RTH
     monkeypatch.setattr("tier0_sota.tv.bridge.time.time_ns", lambda: (bar_ms + 5_000) * 1_000_000)
     fresh_borrow_iso = datetime.fromtimestamp((bar_ms + 1_000) / 1000, tz=UTC).isoformat()
@@ -1071,19 +1006,16 @@ def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
             ]
         }
 
-    templates = (
-        ("tier0_omni_sota_24x5.pine", "emit_alert_json"),
-        ("tier0_omni_sota_24x5.pine", "emit_grand_rank_alert_json"),
-        ("tier0_sota_strategy_24x5.pine", "emit_alert_json"),
-        ("tier0_sota_strategy_24x5.pine", "emit_grand_rank_alert_json"),
-    )
-    for pine_name, fn_name in templates:
+    for script_kind, include_mr in (
+        ("indicator", False),
+        ("indicator", True),
+        ("strategy", False),
+        ("strategy", True),
+    ):
         for side in ("BUY", "SELL"):
             for natr_str in ("0.012", "0.022", "0.040"):
                 sym = "FQZH"
-                alp_wire = _render_omni_or_strategy_rth_template(
-                    pine_name,
-                    fn_name,
+                alp_wire = _build_canonical_rth_wire_payload(
                     symbol=sym,
                     side=side,
                     venue="ALPACA",
@@ -1091,6 +1023,8 @@ def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
                     trigger_px=Decimal("100"),
                     natr_pct=Decimal(natr_str),
                     bar_ms=bar_ms,
+                    script_kind=script_kind,
+                    include_momentum_reason=include_mr,
                 )
                 validate_tv_alert_payload(alp_wire, venue="ALPACA", live_intake=False)
                 validate_tv_alert_payload(
@@ -1100,9 +1034,7 @@ def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
                     watchlist_manifest=_borrow_wl(sym, "ALPACA") if side == "SELL" else None,
                 )
 
-                ibkr_wire = _render_omni_or_strategy_rth_template(
-                    pine_name,
-                    fn_name,
+                ibkr_wire = _build_canonical_rth_wire_payload(
                     symbol=sym,
                     side=side,
                     venue="IBKR",
@@ -1110,6 +1042,8 @@ def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
                     trigger_px=Decimal("100"),
                     natr_pct=Decimal(natr_str),
                     bar_ms=bar_ms,
+                    script_kind=script_kind,
+                    include_momentum_reason=include_mr,
                 )
                 validate_tv_alert_payload(ibkr_wire, venue="IBKR", live_intake=False)
                 validate_tv_alert_payload(
@@ -1120,9 +1054,7 @@ def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
                 )
 
     # Live profile and SELL without borrow evidence remain refused on live intake.
-    live_wire = _render_omni_or_strategy_rth_template(
-        "tier0_omni_sota_24x5.pine",
-        "emit_alert_json",
+    live_wire = _build_canonical_rth_wire_payload(
         symbol="FQZI",
         side="BUY",
         venue="ALPACA",
@@ -1134,9 +1066,7 @@ def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
     with pytest.raises(ValueError, match="Refused Stage-5 LIVE venue_profile"):
         validate_tv_alert_payload(live_wire, venue="ALPACA", live_intake=True)
 
-    sell_no_borrow = _render_omni_or_strategy_rth_template(
-        "tier0_omni_sota_24x5.pine",
-        "emit_alert_json",
+    sell_no_borrow = _build_canonical_rth_wire_payload(
         symbol="FQZJ",
         side="SELL",
         venue="ALPACA",
@@ -1149,9 +1079,7 @@ def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
         validate_tv_alert_payload(sell_no_borrow, venue="ALPACA", live_intake=True)
 
     # Low-priced BUY (0.68 on 1.5% tight schedule): tighter stop 0.6701 < $0.01 -> refused.
-    low_px_wire = _render_omni_or_strategy_rth_template(
-        "tier0_omni_sota_24x5.pine",
-        "emit_alert_json",
+    low_px_wire = _build_canonical_rth_wire_payload(
         symbol="FQZK",
         side="BUY",
         venue="ALPACA",
@@ -1166,7 +1094,7 @@ def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
 
 
 def test_item400_f6_alertcondition_display_only_contract() -> None:
-    """Finding 6: No alertcondition claims tier0.tv-alert.v1; 44 relabeled display-only."""
+    """Finding 6: No alertcondition claims tier0.tv-alert.v1; all 3 hooks stay display-only."""
     import jsonschema
 
     from tier0_sota.tv.tickets import render_tv_alerts_and_screener_playbook_markdown
@@ -1176,19 +1104,15 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
     )
     wire_validator = jsonschema.Draft202012Validator(schema_v1)
 
+    pine_files = sorted(PINE_DIR.rglob("*.pine"))
+    assert pine_files == [PURE_UPSTREAM_PINE]
     display_json_count = 0
-    for name in (
-        "tier0_omni_sota_24x5.pine",
-        "tier0_sota_strategy_24x5.pine",
-        "tier0_darkpool_uv_buildup.pine",
-        "tier0_market_regime.pine",
-    ):
-        src = (PINE_DIR / name).read_text(encoding="utf-8")
+    for pine_path in pine_files:
+        src = pine_path.read_text(encoding="utf-8")
         raw_msgs = re.findall(r'alertcondition\([^\n]*message="((?:\\.|[^"\\])*)"', src)
-        if name == "tier0_sota_strategy_24x5.pine":
-            assert raw_msgs == []
-            continue
-        assert raw_msgs, f"{name} missing alertcondition() calls"
+        assert len(raw_msgs) == 3, (
+            f"{pine_path.name} expected 3 display-only alertcondition() calls"
+        )
         for raw_msg in raw_msgs:
             expanded = json.loads(f'"{raw_msg}"')
             expanded = re.sub(
@@ -1196,31 +1120,28 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
                 lambda m: "100.0" if "close" in m.group(0) else "FQZL",
                 expanded,
             )
-            try:
-                doc = json.loads(expanded)
-            except json.JSONDecodeError:
-                # Non-JSON plain text (market regime) does not name the wire schema.
-                continue
+            doc = json.loads(expanded)
             assert isinstance(doc, dict)
             if doc.get("schema_version") == "tier0.tv-alert.v1":
                 TvAlertV1.model_validate(doc)
                 assert list(wire_validator.iter_errors(doc)) == []
             else:
                 assert doc["schema_version"] == "tier0.tv-display-alert.v1"
+                assert doc["paper_only"] is True
+                assert doc["semi_auto_confirmed"] is False
+                assert doc["order_eligible"] is False
                 display_json_count += 1
                 with pytest.raises(ValueError, match="Invalid TV alert schema"):
                     validate_tv_alert_payload(doc, venue="IBKR", live_intake=False)
 
-    assert display_json_count == 44
+    assert display_json_count == 3
 
-    # Both alertcondition block comments and the playbook explicitly mark them display-only.
-    for name in ("tier0_omni_sota_24x5.pine", "tier0_darkpool_uv_buildup.pine"):
-        lines = (PINE_DIR / name).read_text(encoding="utf-8").splitlines()
-        first_ac = next(
-            i for i, line in enumerate(lines) if line.lstrip().startswith("alertcondition(")
-        )
-        block_header = "\n".join(lines[max(0, first_ac - 3) : first_ac])
-        assert "display-only" in block_header, f"{name} missing display-only block comment"
+    lines = PURE_UPSTREAM_PINE.read_text(encoding="utf-8").splitlines()
+    first_ac = next(
+        i for i, line in enumerate(lines) if line.lstrip().startswith("alertcondition(")
+    )
+    block_header = "\n".join(lines[max(0, first_ac - 3) : first_ac])
+    assert "display-only" in block_header
 
     playbook = render_tv_alerts_and_screener_playbook_markdown(
         {
@@ -1241,82 +1162,42 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
 
 
 def test_wave1b_pine_v6_parity_collars_htf_idx_1t_aggressor_hud_and_screener() -> None:
-    """Wave 1B Pine v6 parity: stop-limit collars, 5m [htf_idx], 1T aggressor, HUDs & screener."""
-    strat_src = (PINE_DIR / "tier0_sota_strategy_24x5.pine").read_text(encoding="utf-8")
-    # 1. Off-hours collared STOP_LIMIT parity (35 bps PM/AH, 50 bps ON) via strategy.order
-    #    with calc_on_order_fills=true, pending-entry cancellation, and cancel-before-close DD fuse.
-    assert "calc_on_order_fills=true" in strat_src
-    assert "varip int last_fill_events" in strat_src
-    assert "2 * strategy.closedtrades + strategy.opentrades" in strat_src
-    assert "bool fill_recalc" in strat_src
-    assert "if not fill_recalc and sess_dd_pct >= i_max_dd_pct" in strat_src
-    assert "else if barstate.isconfirmed and not fill_recalc and is_24x5_open" in strat_src
-    assert "bool exited_leg =" in strat_src
-    assert "collar_bps = is_rth ? 0 : is_ext ? 35 : 50" in strat_src
-    assert 'strategy.order("T0_L_SL_LMT", strategy.short' in strat_src
-    assert 'strategy.order("T0_S_SL_LMT", strategy.long' in strat_src
-    assert "collared_stop_limit(stop_px, 1, collar_bps)" in strat_src
-    assert "collared_stop_limit(stop_px, -1, collar_bps)" in strat_src
-    assert "oca_type=strategy.oca.cancel" in strat_src
-    assert "cancel_active_stops()" in strat_src
-    assert "cancel_pending_entries()" in strat_src
-    assert "bool sess_changed =" in strat_src
-    assert "eff_ord_pos" in strat_src
-    dd_block = re.search(r"if dd_tripped\b[\s\S]{1,260}", strat_src)
-    assert dd_block is not None
-    assert dd_block.group(0).index("strategy.cancel_all()") < dd_block.group(0).index(
-        "strategy.close_all("
-    )
-    strat_code = "\n".join(line.split("//", 1)[0] for line in strat_src.splitlines())
-    for exit_line in re.findall(r"strategy\.exit\([^\n]+\)", strat_code):
-        assert "limit=" not in exit_line, (
-            f"strategy.exit(limit=...) is take-profit, not stop-limit collar: {exit_line}"
-        )
+    """Pure-upstream companion bans varip/1T hacks and enforces two-index HTF, card & Screener."""
+    pine_files = sorted(PINE_DIR.rglob("*.pine"))
+    assert pine_files == [PURE_UPSTREAM_PINE]
+    src = PURE_UPSTREAM_PINE.read_text(encoding="utf-8")
+    code_only = "\n".join(line.split("//", 1)[0] for line in src.splitlines())
 
-    # 2. tier0_market_regime.pine applies [htf_idx] offset on 5m tvtr.calcRatingAll().
-    regime_src = (PINE_DIR / "tier0_market_regime.pine").read_text(encoding="utf-8")
-    assert "f_rating_all_nr() =>" in regime_src
-    assert "[r_tot[htf_idx], r_osc[htf_idx], r_ma[htf_idx]]" in regime_src
+    # 1. Zero legacy calc_on_order_fills / varip / 1T tick / strategy.order hacks remain.
+    for retired in (
+        "calc_on_order_fills",
+        "varip ",
+        '"1T"',
+        "request.security_lower_tf(",
+        "strategy.order(",
+        "strategy.exit(",
+    ):
+        assert retired not in code_only, f"Retired Pine hack leaked: {retired}"
+
+    # 2. Pure-upstream two-index non-repainting HTF helper (zero bare unshifted calcRatingAll).
+    assert "f_htf_confirm() =>" in src
+    assert "[r_all[idx_htf], st_d[idx_htf], ta.roc(close, 5)[idx_htf]]" in src
     assert (
         re.search(
             r'request\.security\([^,\n]+,\s*"5",\s*tvtr\.calcRatingAll\(\)',
-            regime_src,
-        )
-        is None
-    ), "Bare non-offset tvtr.calcRatingAll() inside 5m request.security repaints!"
-    assert regime_src.count("f_rating_all_nr()") >= 4  # def + 3x 5m request.security calls
-
-    # 3. tier0_darkpool_uv_buildup.pine gates 1T aggressor_side behind i_use_1t_agg (default false
-    #    for Pine Screener compatibility via dynamic_requests=true) with full na-safety.
-    dp_src = (PINE_DIR / "tier0_darkpool_uv_buildup.pine").read_text(encoding="utf-8")
-    assert "dynamic_requests=true" in dp_src
-    assert "i_use_1t_agg = input.bool(false," in dp_src
-    assert "i_use_1t_agg ? request.security_lower_tf(" in dp_src
-    assert '"1T"' in dp_src
-    assert "aggressor_side" in dp_src
-    assert "aggressor.buy" in dp_src and "aggressor.sell" in dp_src
-    assert "ignore_invalid_symbol=true" in dp_src and "ignore_invalid_timeframe=true" in dp_src
-    assert "not na(agg_1t_arr)" in dp_src and "not na(agg_v)" in dp_src
-    assert 'title="T0_PINE_SCREENER_1T_AGG_BUY_RATIO"' in dp_src
-
-    # 4. All 4 Pine scripts cleanly support bottom-panel HUD placement + barstate.islast clear.
-    # 5. All 4 scripts stay within TradingView's 4,000-symbol Index Pine Screener limits
-    #    (<= 64 plot slots and <= 40 request.* calls) and export T0_PINE_SCREENER_* plots.
-    for name in (
-        "tier0_darkpool_uv_buildup.pine",
-        "tier0_market_regime.pine",
-        "tier0_omni_sota_24x5.pine",
-        "tier0_sota_strategy_24x5.pine",
-    ):
-        src = (PINE_DIR / name).read_text(encoding="utf-8")
-        assert "resolve_hud_pos(" in src, f"{name} missing configurable HUD position helper"
-        assert "position.bottom_right" in src and "position.bottom_center" in src, name
-        assert "table.clear(" in src, f"{name} missing table.clear() for bottom-panel refresh"
-        assert _estimate_pine_plot_slots(src) <= 64, name
-        req_calls = len(re.findall(r"\brequest\.[a-z_]+\s*\(", src))
-        assert req_calls <= 40, f"{name} exceeds 40 request.* limit ({req_calls})"
-        screener_plots = re.findall(
-            r'plot\([^\n]*title="(T0_PINE_SCREENER_[A-Z0-9_]+)"[^\n]*display=display\.data_window',
             src,
         )
-        assert len(screener_plots) >= 2, f"{name} missing T0_PINE_SCREENER_* data_window exports"
+        is None
+    )
+
+    # 3. Compact 6-row read-only card + barstate.islast clear + Screener/request budget.
+    assert "position.bottom_right" in src
+    assert "table.clear(" in src
+    assert _estimate_pine_plot_slots(src) == 13 <= 16 <= 64
+    req_calls = len(re.findall(r"\brequest\.[a-z_]+\s*\(", code_only))
+    assert req_calls == 1 <= 40
+    screener_plots = re.findall(
+        r'plot\([^\n]*title="(T0_TA14_[A-Z0-9_]+)"[^\n]*display=display\.data_window',
+        src,
+    )
+    assert len(screener_plots) == 5

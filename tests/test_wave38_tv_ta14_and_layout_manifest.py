@@ -79,6 +79,9 @@ def test_v2_pine_companion_loc_slots_imports_causality_and_alerts() -> None:
     assert audit.has_barstate_isconfirmed is True
     assert audit.has_two_index_htf_idiom is True
     assert audit.mtf_delays_ignition is False
+    assert audit.show_card_default_false is True
+    assert audit.plot_vwap_default_false is True
+    assert audit.clean_status_line is True
     assert audit.has_duplicated_risk_math is False
     assert audit.has_hand_rolled_clock is False
     assert audit.alertcondition_count == 3
@@ -175,6 +178,23 @@ def test_track1_and_track2_layouts_zero_custom_indicators_and_screener_parity() 
     assert gov.zero_cdp_9223 is True
     assert gov.risk_kernel_sha256 == mf.EXPECTED_RISK_KERNEL_SHA256
 
+    rc = manifest.readability_contract
+    assert rc.min_price_pane_height_pct == 65
+    assert rc.max_lower_subpanes == 1
+    assert rc.allowed_lower_subpane_studies == ("STD;Volume%1Delta",)
+    assert set(rc.forbidden_lower_subpane_studies) == {
+        "STD;Technical%1Ratings",
+        "STD;Relative%1Volume%1at%1Time",
+    }
+    assert rc.svp_placement == "right" and rc.svp_max_width_pct == 20
+    assert rc.native_volume_pane_0_overlay is True
+    assert rc.native_volume_max_height_pct == 20
+    assert rc.companion_show_card_default is False
+    assert rc.companion_plot_vwap_default is False
+    assert rc.collapse_idle_trading_panel is True
+    assert rc.right_sidebar_default == "tier0_sota_rth_movers_live_watchlist"
+    assert rc.mandatory_pixel_level_cv_readability_gate is True
+
     tracks = {t.track: t for t in manifest.track_layouts}
     assert set(tracks) == {
         mf.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
@@ -183,22 +203,126 @@ def test_track1_and_track2_layouts_zero_custom_indicators_and_screener_parity() 
     for layout in manifest.track_layouts:
         assert layout.custom_indicators_count == 0
         assert layout.companion_admission_gate == "ADMITTED_ON_MAIN"
-        pane_ids = {p.indicator_id for p in layout.panes}
-        assert {
+        assert layout.min_price_pane_height_pct == 65
+        assert layout.max_lower_subpanes == 1
+        assert set(layout.data_window_only_studies) == {
+            "STD;Relative%1Volume%1at%1Time",
+            "STD;Technical%1Ratings",
+        }
+        assert set(layout.forbidden_lower_subpane_studies) == {
+            "STD;Relative%1Volume%1at%1Time",
+            "STD;Technical%1Ratings",
+        }
+        assert layout.workspace_hygiene["trading_panel_default"] == "collapsed_idle_paper_only"
+        assert (
+            layout.workspace_hygiene["right_sidebar_default"]
+            == "tier0_sota_rth_movers_live_watchlist"
+        )
+        pane0_ids = {p.indicator_id for p in layout.panes if p.pane_index == 0}
+        pane1_ids = [p.indicator_id for p in layout.panes if p.pane_index == 1]
+        assert pane0_ids == {
             "STD;VWAP",
             "Session Volume Profile (SVP)",
-            "STD;Supertrend",
-            "STD;Relative%1Volume%1at%1Time",
-            "STD;Volume%1Delta",
-            "STD;Technical%1Ratings",
+            "STD;Volume",
             mf.V2_COMPANION_REL_PATH,
-        } <= pane_ids
-        rvol_pane = next(
-            p for p in layout.panes if p.indicator_id == "STD;Relative%1Volume%1at%1Time"
-        )
-        assert rvol_pane.parameters["length"] == "20"
+        }
+        assert pane1_ids == ["STD;Volume%1Delta"]
+        svp_pane = next(p for p in layout.panes if p.indicator_id == "Session Volume Profile (SVP)")
+        assert svp_pane.parameters["placement"] == "right"
+        assert int(svp_pane.parameters["width_pct"]) <= 20
         comp_pane = next(p for p in layout.panes if p.indicator_id == mf.V2_COMPANION_REL_PATH)
         assert comp_pane.custom_plot_slots == manifest.v2_companion_audit.plot_slots
+        assert comp_pane.parameters["i_show_card"] == "false"
+        assert comp_pane.parameters["i_plot_vwap"] == "false"
+        mf.validate_track_layout_readability(layout)
+
+    # Negative fail-closed tests: lagging Technicals or brick-wall RelVol rejected on Pane 0 & 1.
+    base_layout = manifest.track_layouts[0]
+    for bad_pane_idx in (0, 1):
+        for bad_study_id in ("STD;Technical%1Ratings", "STD;Relative%1Volume%1at%1Time"):
+            cluttered = base_layout.model_copy(
+                update={
+                    "panes": (
+                        *base_layout.panes,
+                        mf.TvPaneIndicatorSpec(
+                            pane_index=bad_pane_idx,
+                            pane_name=f"Forbidden Pane {bad_pane_idx} Study",
+                            indicator_id=bad_study_id,
+                            source_kind="OFFICIAL_TV_BUILTIN",
+                            custom_plot_slots=0,
+                            parameters={},
+                            role="Forbidden on 1s/1m execution chart",
+                            causal_guarantee="test",
+                        ),
+                    )
+                }
+            )
+            with pytest.raises(
+                mf.LayoutReadabilityContractError, match="forbidden lagging/brick-wall"
+            ):
+                mf.validate_track_layout_readability(cluttered)
+
+    # Duplicate STD;Volume%1Delta on Pane 1 rejected fail-closed (strictly 1 lower study).
+    dup_delta = base_layout.model_copy(
+        update={
+            "panes": (
+                *base_layout.panes,
+                mf.TvPaneIndicatorSpec(
+                    pane_index=1,
+                    pane_name="Duplicate Volume Delta",
+                    indicator_id="STD;Volume%1Delta",
+                    source_kind="OFFICIAL_TV_BUILTIN",
+                    custom_plot_slots=0,
+                    parameters={"cumulative_period": "1D"},
+                    role="Duplicate lower sub-pane study",
+                    causal_guarantee="test",
+                ),
+            )
+        }
+    )
+    with pytest.raises(
+        mf.LayoutReadabilityContractError, match="expected strictly 1 Pane 1 STD;Volume%1Delta"
+    ):
+        mf.validate_track_layout_readability(dup_delta)
+
+    # Oversized, zero/negative, missing, or non-integer STD;Volume height_pct rejected fail-closed.
+    for bad_vol_params, expected_err in (
+        ({"placement": "pane_0_bottom_overlay", "height_pct": "60"}, "exceeds <= 20% cap"),
+        ({"placement": "pane_0_bottom_overlay", "height_pct": "0"}, "exceeds <= 20% cap"),
+        ({"placement": "pane_0_bottom_overlay"}, "exceeds <= 20% cap"),
+        ({"placement": "pane_0_bottom_overlay", "height_pct": "tall"}, "invalid STD;Volume"),
+    ):
+        bad_vol_panes = tuple(
+            p.model_copy(update={"parameters": bad_vol_params})
+            if p.indicator_id == "STD;Volume"
+            else p
+            for p in base_layout.panes
+        )
+        with pytest.raises(mf.LayoutReadabilityContractError, match=expected_err):
+            mf.validate_track_layout_readability(
+                base_layout.model_copy(update={"panes": bad_vol_panes})
+            )
+
+    # Disallowed arbitrary study sneaked onto Pane 0 rejected fail-closed.
+    extra_pane0 = base_layout.model_copy(
+        update={
+            "panes": (
+                *base_layout.panes,
+                mf.TvPaneIndicatorSpec(
+                    pane_index=0,
+                    pane_name="Extra Pane 0 Clutter",
+                    indicator_id="STD;Bollinger_Bands",
+                    source_kind="OFFICIAL_TV_BUILTIN",
+                    custom_plot_slots=0,
+                    parameters={},
+                    role="Unapproved Pane 0 overlay",
+                    causal_guarantee="test",
+                ),
+            )
+        }
+    )
+    with pytest.raises(mf.LayoutReadabilityContractError, match="disallowed extra Pane 0 study"):
+        mf.validate_track_layout_readability(extra_pane0)
 
     contract_titles = [c.plot_title for c in manifest.screener_columns]
     assert contract_titles == [
@@ -274,6 +398,54 @@ def test_auditor_catches_pine_regressions_fail_closed(tmp_path: Path) -> None:
     res_mtf = mf.audit_pure_upstream_pine_script(lagging_mtf_pine, REPO_ROOT)
     assert res_mtf.mtf_delays_ignition is True
     assert res_mtf.passes_v2_contract is False
+
+    # Default overlay card (i_show_card=true) or duplicate VWAP (i_plot_vwap=true) fails closed
+    card_on_pine = tmp_path / "card_on.pine"
+    card_on_pine.write_text(
+        V2_PINE_PATH.read_text(encoding="utf-8").replace(
+            "i_show_card     = input.bool(false,",
+            "i_show_card     = input.bool(true,",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    res_card = mf.audit_pure_upstream_pine_script(card_on_pine, REPO_ROOT)
+    assert res_card.show_card_default_false is False
+    assert res_card.passes_v2_contract is False
+
+    dup_vwap_pine = tmp_path / "dup_vwap.pine"
+    dup_vwap_pine.write_text(
+        V2_PINE_PATH.read_text(encoding="utf-8").replace(
+            "i_plot_vwap     = input.bool(false,",
+            "i_plot_vwap     = input.bool(true,",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    res_vwap = mf.audit_pure_upstream_pine_script(dup_vwap_pine, REPO_ROOT)
+    assert res_vwap.plot_vwap_default_false is False
+    assert res_vwap.passes_v2_contract is False
+
+    # Trailing 0.0000 status-line clutter on plotshape() or display.status_line fails closed
+    noisy_legend_pine = tmp_path / "noisy_legend.pine"
+    noisy_legend_pine.write_text(
+        V2_PINE_PATH.read_text(encoding="utf-8").replace(
+            ", display=display.pane + display.data_window)",
+            ")",
+            1,
+        ),
+        encoding="utf-8",
+    )
+    res_noisy = mf.audit_pure_upstream_pine_script(noisy_legend_pine, REPO_ROOT)
+    assert res_noisy.clean_status_line is False
+    assert res_noisy.passes_v2_contract is False
+
+    # Root AGENTS.md and REVIEW.md encode Real SOTA Substance Over Name-Only Compliance
+    agents_md = (REPO_ROOT / "AGENTS.md").read_text(encoding="utf-8")
+    review_md = (REPO_ROOT / "REVIEW.md").read_text(encoding="utf-8")
+    assert "Substance>Name" in agents_md
+    assert len(agents_md) <= 1600
+    assert "### 8. Real SOTA Substance Over Name-Only Compliance" in review_md
 
 
 def test_risk_kernel_tamper_blocks_manifest_and_zero_asserts_in_src(

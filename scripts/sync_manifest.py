@@ -105,10 +105,7 @@ LAYER_ARTIFACT_CANDIDATES: dict[str, list[str]] = {
     "L3": [
         "src/tier0_sota/engine.py",
         "src/tier0_sota/risk.py",
-        "pine/tier0_omni_sota_24x5.pine",
-        "pine/tier0_sota_strategy_24x5.pine",
-        "pine/tier0_market_regime.pine",
-        "pine/tier0_darkpool_uv_buildup.pine",
+        "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
     ],
     "L4": [
         "src/tier0_sota/conviction.py",
@@ -2986,10 +2983,7 @@ def build_llm_harness_manifest(
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\staged_tv_presets.json",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_half_auto_audit.duckdb",
                 "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_staged_presets.parquet",
-                "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_omni_sota_24x5.pine",
-                "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_strategy_24x5.pine",
-                "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_market_regime.pine",
-                "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_darkpool_uv_buildup.pine",
+                "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_pure_upstream_sota_24x5.pine",
                 "Z:\\sota-data\\manifests\\staged_tv_presets.json",
             ],
         },

@@ -1,6 +1,6 @@
 # Tier-0 SOTA TradingView Automation Playbook
 
-Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & paper-only / Tier-2 live confirmation bridge (`semi_auto_confirmed = false`, `qty = 1`, `paper_only = true` for Paper Farm, `live_execution_enabled = false` for Tier-3 autonomous live, zero CDP `:9223`, zero hard-refused live endpoints). Governed by [ADR-0010](adr/ADR-0010.md), [ADR-0020](adr/ADR-0020.md), [ADR-0021](adr/ADR-0021.md), [ADR-0023](adr/ADR-0023.md), [ADR-0027](adr/ADR-0027.md), [ADR-0029](adr/ADR-0029.md), [ADR-0038](adr/ADR-0038.md), [ADR-0039](adr/ADR-0039.md), [ADR-0040](adr/ADR-0040.md), [ADR-0041](adr/ADR-0041.md), and [ADR-0042](adr/ADR-0042.md) ([EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md](EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md)).
+Display-only single-script pure-upstream Pine v6 companion (`141` LOC, `13/16` plot slots, `0` custom indicators, `i_show_card = false`, `i_plot_vwap = false`) enforcing the Institutional 2-Pane Early-Ignition Layout Contract (`Pane 0 >= 65%`: single `STD;VWAP`, compact right-aligned `SVP <= 20%`, native bottom-overlay `STD;Volume`, companion markers + `Pane 1 <= 35%` sole lower sub-pane: `STD;Volume%1Delta`; `STD;Technical%1Ratings` & `STD;Relative%1Volume%1at%1Time` strictly Data Window / Screener only) + Half-Automation order ticket staging & paper-only / Tier-2 live confirmation bridge (`semi_auto_confirmed = false`, `qty = 1`, `paper_only = true` for Paper Farm, `live_execution_enabled = false` for Tier-3 autonomous live, zero CDP `:9223`, zero hard-refused live endpoints). Governed by [ADR-0010](adr/ADR-0010.md), [ADR-0020](adr/ADR-0020.md), [ADR-0021](adr/ADR-0021.md), [ADR-0023](adr/ADR-0023.md), [ADR-0027](adr/ADR-0027.md), [ADR-0029](adr/ADR-0029.md), [ADR-0038](adr/ADR-0038.md), [ADR-0039](adr/ADR-0039.md), [ADR-0040](adr/ADR-0040.md), [ADR-0041](adr/ADR-0041.md), and [ADR-0042](adr/ADR-0042.md) ([EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md](EXTREME_MOVER_EARLY_ENTRY_ARCHITECTURE.md)).
 
 ---
 
@@ -8,7 +8,7 @@ Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & p
 
 [ADR-0050](adr/ADR-0050.md) permits personal display only under [TradingView §§3, 12 and 27](https://www.tradingview.com/policies/). The local diagnostics below require independently authorized original synthetic inputs. No extraction, scraping, MCP collection, webhooks, routing, execution or changes to protected lists. The operating commands in section 6 describe existing interfaces outside that scope and grant no permission to run them.
 
-- **Non-Repainting Pine v6:** All 4 scripts in `pine/` enforce `barstate.isconfirmed`, `gaps=barmerge.gaps_off`, and `lookahead=barmerge.lookahead_off`.
+- **Non-Repainting Pure-Upstream Pine v6:** The single canonical companion (`pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine`, `140` LOC) enforces `barstate.isconfirmed`, `gaps=barmerge.gaps_off`, `lookahead=barmerge.lookahead_off` with two-index HTF alignment, `mtf_delays_ignition = false`, and `0` self-invented indicators.
 - **Fail-Closed Alert Bridge:** Every inbound alert validates against Draft 2020-12 `src/tier0_sota/tv/schema_v1.json` in `src/tier0_sota/tv/bridge.py` (`TvAlertV1`, `extra="forbid"`) with `qty = 1`, `semi_auto_confirmed = false`, `60s` re-entry cooldown, exact `Decimal` Rule-612 inward stops (`<= 2.00%` cap, Z3-proven in `evals/formal_risk_z3.py`), `MAX_INPUT_AGE_MS = 900_000` (15m) on `--live-intake`, and fail-closed live endpoint refusal (`paper-api` / Paper `:4002` only).
 - **Zero Custom HTTP Server & Zero CDP Boundary:** `rules/zero_self_invention.yml` (`no-custom-dashboard-server`, `no-raw-http-socket-in-src`) prohibits custom Python HTTP webhook servers, and [ADR-0027](adr/ADR-0027.md) blocks TradingView Desktop CDP attachment (`:9223`), unofficial scrapers, and proprietary SaaS webhook relays (including TradersPost's commercial SaaS relay). Section 7 describes connector restrictions. Configured loopback destinations include (`FINOS Workspace :11420`, `OpenBB :16900`, `Caddy :18793/tv_sota_pack/`, `DuckDB SQL UI :4213`, `Grafana :13001`, `Dagster :13000`).
 - **Paper-Only Capacity vs Dormant Stage-5 Reference Spec (`src/tier0_sota/engine.py:EXECUTION_VENUE_PROFILES`, [ADR-0020](adr/ADR-0020.md)):**
@@ -24,16 +24,14 @@ Display-only 4-script Pine v6 cockpit + Half-Automation order ticket staging & p
 
 The Bash tickets, handles and E2E launchers supply `TIER0_ALPACA_RPM=1000` by default. Standalone tickets use Paper Farm’s standard 200 RPM profile when the setting is missing or invalid. Paper Farm validates configured profile names and numeric limits.
 
-## 2. Four-Script Non-Repainting Pine v6 Suite (`pine/*.pine`)
+## 2. Single-Script Pure-Upstream Pine v6 Companion (`pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine`)
 
-The four scripts expose **48 display-only `alertcondition()` hooks** in the order below (`26/0/4/18`). Two comments bring the text count to 50. Strategy order-fill messages and `alert()` calls are counted separately. The strategy retains `calc_on_order_fills=true` for immediate fill protection and isolates fill recalculations from confirmed-bar decisions. Keep telemetry-only defaults.
+All four legacy custom Pine monoliths (`2,771` LOC, `142` plot slots) are retired (`0` custom indicators remaining in `pine/`). The single canonical companion exposes **3 display-only `alertcondition()` hooks** (`0` raw `alert()` calls, `tier0.tv-display-alert.v1`, `paper_only = true`, `semi_auto_confirmed = false`, `order_eligible = false`), `5` `T0_TA14_*` Pine Screener `display.data_window` columns, and delegates all Sim/Paper/Live execution and Rule-612 stop math strictly to `NautilusTrader v2` and immutable `src/tier0_sota/risk.py`.
 
-| Script | Kind / Pane | Role & Alert Emission |
+| Component | Kind / Pane | Role & Upstream Libraries |
 |---|---|---|
-| `pine/tier0_omni_sota_24x5.pine` | `indicator()` / Pane 0 | 8 Omni presets (`OMNI_ORDER_PRESET_CATALOG`), `OrderPresetCard` UDT HUD, 4-tier R-lock + VWAP bands, `alert(emit_alert_json(...), alert.freq_once_per_bar_close)` (`script_kind: "indicator"`) + 26 `alertcondition()` hooks. |
-| `pine/tier0_sota_strategy_24x5.pine` | `strategy()` / Pane 0 Tester | 0 `alertcondition()` hooks. Strategy Tester execution parity (`default_qty_value=1`, `0.04%` commission, `-1.50%` `strategy.risk.max_intraday_loss`, flatten-first auto-reverse, `60s` cooldown) emitting `TvAlertV1` JSON (`script_kind: "strategy"`) via `//@strategy_alert_message {{strategy.order.alert_message}}`. |
-| `pine/tier0_market_regime.pine` | `indicator()` / Pane 1 | Multi-feed `SPY`/`QQQ`/`SOXX`/`RSP`/`VIX`/`TLT` 0–100 health gauge, discrete `-1/0/+1` causal regime, `DIRECT_SHORT_ETB` vs `SOXS`/`SQQQ` directive + 4 `alertcondition()` hooks. |
-| `pine/tier0_darkpool_uv_buildup.pine` | `indicator()` / Pane 2 | RVOL Z-score histogram, 3-bar volume velocity ramp (`VBR`), Hidden-Volume Ratio (`HVR`), VWAP-pin absorption, session CVD divergence + 18 `alertcondition()` hooks. |
+| `pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine` | `indicator()` / Pane 0 (`141` LOC, `13/16` slots) | Imports strictly official `TradingView/ta/14`, `TradingView/TechnicalRating/3`, `TradingView/RelativeValue/3`, and `PineCoders/Time/5`; `i_show_card = false`, `i_plot_vwap = false`, `mtf_delays_ignition = false`; `5` `T0_TA14_*` `display.data_window` Screener plots + `3` display-only `alertcondition()` hooks (`0` `alert()`). |
+| Official TradingView Built-In Studies (Institutional 2-Pane) | Pane 0 `>=65%` + Sole Pane 1 `<=35%` (`0` custom Pine LOC) | Pane 0: single `STD;VWAP`, compact right-aligned `SVP` (`<=20%`), bottom-overlay `STD;Volume`. Pane 1 (sole lower sub-pane): `STD;Volume%1Delta`. `STD;Technical%1Ratings` and `STD;Relative%1Volume%1at%1Time` are restricted to Data Window / Screener columns ONLY (never lower chart sub-panes). |
 
 ---
 
@@ -47,9 +45,9 @@ With the configured 45-second WSL2 `tier0-paper-farm-observe.timer` or on demand
 4. `staged_scan_presets.json` — Scanner-owned `tier0.staged-tv-presets.v1` snapshot (isolated from manual history).
 5. `staged_tv_presets.json` — Manual/Pine alert bridge history (`alert_id`-deduplicated, `semi_auto_confirmed = false`, `qty = 1`).
 6. Keep [five-pillar research](adr/ADR-0052.md) offline. No sector, peer, classification or composite display or rank-derived action is authorized.
-7. `tv_compounding_manifest.json` — Deterministic counts, Paper Farm lane mapping, and 4-script SHA-256 digests feeding `paper_farm_live_performance_manifest.json`, Dagster (`:13000`), Grafana (`:13001`), `nautilus-engine` MCP, and `just reflect` (MLflow/Optuna/DSPy/XERJ).
+7. `tv_compounding_manifest.json` — Deterministic counts, Paper Farm lane mapping, and canonical pure-upstream SHA-256 digest feeding `paper_farm_live_performance_manifest.json`, Dagster (`:13000`), Grafana (`:13001`), `nautilus-engine` MCP, and `just reflect` (MLflow/Optuna/DSPy/XERJ).
 8. `tv_half_auto_audit.duckdb` + `tv_staged_presets.parquet` — 30-column DuckDB audit log (incl. `venue_profile` and `status`) + atomic read-only Parquet mirror for DuckDB SQL UI (`http://127.0.0.1:4213/`).
-9. `tier0_omni_sota_24x5.pine`, `tier0_sota_strategy_24x5.pine`, `tier0_market_regime.pine`, `tier0_darkpool_uv_buildup.pine` — Local pack copies. The Bash sync checks the four files against the committed Git tree and refuses redirected, incomplete or unexpected Pine sets. A local hash cannot prove cloud parity.
+9. `tier0_pure_upstream_sota_24x5.pine` — Local pack copy synced from `pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine`. The Bash sync checks the canonical file against the committed Git tree and refuses redirected, incomplete or unexpected Pine sets. A local hash cannot prove cloud parity.
 10. `finos_tv_cockpit.json` contains the local cockpit summary.
 
 ### Optional offline diagnostics
@@ -66,10 +64,10 @@ In the publisher CLI, `publish-diagnostics` takes `--movers`, `--release-dir`, p
 
 | Pane | Symbol & Timeframe | Indicator & Mode | Sync |
 |---|---|---|---|
-| **Top-Left** | `AMEX:SPY` (`5m`, Ext Hours ON) | `pine/tier0_market_regime.pine` (`T0_MKT_STATUS`) | Independent |
-| **Top-Right** | Active Mover (`1m`, Ext Hours ON) | `pine/tier0_omni_sota_24x5.pine` (`AUTO_REGIME_ADAPTIVE`) + Pane 2 `tier0_darkpool_uv_buildup.pine` | Blue Sync |
-| **Bottom-Left** | Active Mover (`15m`/`D`, Ext Hours ON) | `pine/tier0_omni_sota_24x5.pine` (`Show HUD=OFF`) or `tier0_sota_strategy_24x5.pine` | Blue Sync |
-| **Bottom-Right** | `AMEX:SOXS` / `NASDAQ:SQQQ` (`1m`, Ext Hours ON) | `pine/tier0_omni_sota_24x5.pine` (`CRASH_DEFENSIVE_INVERSE`) | Independent |
+| **Top-Left** | `AMEX:SPY` (`5m`, Ext Hours ON) | `STD;VWAP` + `STD;Volume%1Delta` (`T0_MKT_STATUS`) | Independent |
+| **Top-Right** | Active Mover (`1m`, Ext Hours ON) | Institutional 2-Pane: Pane 0 `STD;VWAP` + Right `SVP<=20%` + overlay `STD;Volume` + `tier0_pure_upstream_sota_24x5.pine` (`i_show_card=false, i_plot_vwap=false`) + Pane 1 `STD;Volume%1Delta` ONLY | Blue Sync |
+| **Bottom-Left** | Active Mover (`15m`/`D`, Ext Hours ON) | `pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine` (`i_show_card=false, i_plot_vwap=false`) + `STD;VWAP` | Blue Sync |
+| **Bottom-Right** | `AMEX:SOXS` / `NASDAQ:SQQQ` (`1m`, Ext Hours ON) | `pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine` (`CRASH_DEFENSIVE_INVERSE`) | Independent |
 
 ### Layout B — 6-Pane Crash-Defensive Command Center (`VIX >= 25`)
 
@@ -87,7 +85,7 @@ In the publisher CLI, `publish-diagnostics` takes `--movers`, `--release-dir`, p
 
 ## 5. Lossless R-Lock, Auto-Reverse, Short Routing & `3 x 4` Matrix
 
-- **4-Tier Progressive R-Lock (`tier0_omni_sota_24x5.pine`, `tier0_sota_strategy_24x5.pine`, `tickets.py`):**
+- **4-Tier Progressive R-Lock (`src/tier0_sota/engine.py`, `src/tier0_sota/risk.py`, `tickets.py`):**
   1. `T1 BE+` — Arms breakeven + fees/spread floor (`fee_buf`, `BE+10bp`).
   2. `T2 +1R Lock` — Locks `+0.45R` (`lock_at_1r`), tightens trail to `0.65x`.
   3. `T3 +2R Lock` — Locks `+1.35R` (`lock_at_2r`), tightens trail to `0.40x`.
@@ -111,17 +109,14 @@ In the publisher CLI, `publish-diagnostics` takes `--movers`, `--release-dir`, p
 # 1. Request a scan, preset bundle and local pack refresh. Check source and freshness separately.
 just tv-sync
 
-# 2. Land tv_sota_pack, SHA-sync all 4 Pine scripts, and copy tier0_omni_sota_24x5.pine to clipboard
+# 2. Land tv_sota_pack, SHA-sync pure-upstream companion, and copy tier0_pure_upstream_sota_24x5.pine to clipboard
 bash scripts/tv_console.sh land ALPACA
 
 # 3. For the six-section watchlist, use the private display publisher handoff with both receipts.
 
-# 4. Copy any of the 4 Pine v6 scripts or view copy-ready Order Panel cards
-bash scripts/tv_console.sh copy-omni      # Pane 0 Omni indicator
-bash scripts/tv_console.sh copy-strategy  # Pane 0 Strategy Tester
-bash scripts/tv_console.sh copy-regime    # Pane 1 Market Regime gauge
-bash scripts/tv_console.sh copy-darkpool  # Pane 2 Darkpool / UV buildup
-bash scripts/tv_console.sh presets        # Copy-ready TV Order Preset cards
+# 4. Copy the canonical pure-upstream Pine v6 companion or view copy-ready Order Panel cards
+bash scripts/tv_console.sh copy-pure-upstream  # Pane 0 Pure Upstream Companion (<150 LOC)
+bash scripts/tv_console.sh presets             # Copy-ready TV Order Preset cards
 
 # 5. Inbound alert ingest (CLI / clipboard / stdin / file -> TvAlertV1 -> staged_tv_presets.json + DuckDB + Parquet)
 bash scripts/tv_console.sh ingest-clip IBKR --live-intake
@@ -148,9 +143,9 @@ just tv-e2e
 
 ```powershell
 . .\scripts\tv_console.ps1
-tv-land                                        # Refresh tickets + sync 4 Pine scripts + copy Omni Pine
+tv-land                                        # Refresh tickets + sync pure-upstream companion + copy to clipboard
 # Use the private display publisher handoff for the governed watchlist.
-tv-copy-omni; tv-copy-strategy; tv-copy-regime; tv-copy-darkpool
+tv-copy-pure-upstream                          # Copy pure_upstream\tier0_pure_upstream_sota_24x5.pine
 tv-presets                                     # Display copy-ready TV Order Preset cards
 tv-ingest -Clipboard -Venue IBKR -LiveIntake   # Validate & stage TV alert JSON from clipboard
 tv-stage -Symbol NVDA -Side SELL -Price 146.85 -StopPrice 148.68 -NatrPct 0.012

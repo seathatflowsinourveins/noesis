@@ -1,17 +1,17 @@
 # TradingView & Pine v6 Fail-Closed Review Contract (`src/tier0_sota/tv/`)
 
-Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, and opposite-family reviewers whenever files under `src/tier0_sota/tv/` (or paired Pine v6 contracts in `pine/*.pine`) are modified. Inherits all root invariants in `REVIEW.md` and enforces the stricter TradingView, Pine v6, and execution-boundary checks below.
+Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, and opposite-family reviewers whenever files under `src/tier0_sota/tv/` (or paired Pine v6 contracts under `pine/**/*.pine`) are modified. Inherits all root invariants in `REVIEW.md` and enforces the stricter TradingView, Pine v6, and execution-boundary checks below.
 
 ## Severity & Merge Policy
 
-- **P0 / P1 (Block Before Merge):** Any self-invented TA indicator math replacing official Pine v6 or NautilusTrader/ML4T upstreams, non-causal `request.security()` / repainting leak, Rule 612 rounding or `risk.py` mutation, SEC Reg SHO Rule 201 SSR bypass, `semi_auto_confirmed != false`, `order_eligible != False`, `paper_only != True`, `LIVE_EXECUTION_ENABLED != "false"`, missing SIP NBBO/borrow/SSR or collared `STOP_LIMIT` non-fill accounting, or promotion/significance claims below `mature_n >= 30`.
+- **P0 / P1 (Block Before Merge):** Any self-invented TA indicator math replacing official Pine v6 or NautilusTrader/ML4T upstreams, non-causal `request.security()` / repainting leak, Rule 612 rounding or `risk.py` mutation, SEC Reg SHO Rule 201 SSR bypass, `semi_auto_confirmed != false`, `order_eligible != False`, `paper_only != True`, `LIVE_EXECUTION_ENABLED != "false"`, missing SIP NBBO/borrow/SSR or collared `STOP_LIMIT` non-fill accounting, promotion/significance claims below `mature_n >= 30`, OR any violation of **Section 8 (Real SOTA Substance Over Name-Only Compliance — Institutional 2-Pane Chart Readability & Anti-Lagging Gates)**.
 - **P2 (Fix or Explicitly Track):** Missing negative-control boundary tests, schema pin documentation lag, or non-blocking telemetry wording drift.
 
 ## Fail-Closed Review Checklist
 
 ### 1. Zero Self-Invented TA Math vs Official Pine v6 Upstreams
 - All Pine scripts MUST pin `//@version=6` and source indicator math exclusively from official TradingView Pine v6 libraries and built-in studies:
-  - Official Pine v6 libraries: `TradingView/ta/10` (e.g., `tvta.relativeVolume`, `tvta.requestVolumeDelta`) and `TradingView/TechnicalRating/3` (e.g., `tvtr.calcRatingAll`, `tvtr.ratingStatus`).
+  - Official Pine v6 libraries: `TradingView/ta/14`, `TradingView/TechnicalRating/3`, `TradingView/RelativeValue/3`, and `PineCoders/Time/5` (all admitted in `upstream-map.toml`).
   - Official TradingView built-in studies (distinct from library imports): `STD;VWAP`, `STD;Relative%1Volume%1at%1Time`, `STD;UP_DOWN_Volume`, `STD;Technical%1Ratings`, plus native Pine `ta.*` functions.
 - Reject hand-rolled Python TA indicators (custom VWAP accumulators, True Range loops, custom RVOL/TechnicalRating clones) across `src/tier0_sota/tv/` and `src/tier0_sota/live/` when upstream `TradingView/ta/10`, `TradingView/TechnicalRating/3`, `NautilusTrader v2`, or `ml4t-engineer` provides the primitive (`ast-grep` rules `no-handrolled-vwap-or-true-range-loop` and `no-banned-library-import` banning `talib`, `pandas_ta`, `tradingview_ta`, `pynecore`).
 - Pine validation uses official TradingView Streamable HTTP MCP (`https://mcp.tradingview.com/mcp`, OAuth 2.1, zero CDP `:9223`) or offline MIT `pinescript-mcp==0.7.7` (`ADR-0027`).
@@ -20,7 +20,7 @@ Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, a
 - Every new or modified higher-timeframe `request.security()` call MUST use one of TradingView's two zero-divergence, non-repainting Pine v6 idioms:
   1. **Shifted-lookahead idiom:** `request.security(sym, tf, expr[1], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_on)` with an explicit `[1]` historical offset on EVERY series/tuple element.
   2. **Double-shifted realtime idiom:** `request.security(sym, tf, expr[barstate.isrealtime ? 1 : 0], gaps=barmerge.gaps_off, lookahead=barmerge.lookahead_off)[barstate.isrealtime ? 0 : 1]` (both inner AND outer `barstate.isrealtime` shifts so historical and realtime bars align identically at HTF boundaries).
-- *(Legacy baseline note: existing `pine/tier0_*.pine` files currently apply only the inner `htf_idx = barstate.isrealtime ? 1 : 0` with `lookahead=barmerge.lookahead_off`; while non-repainting on confirmed closed bars, omitting the outer `[barstate.isrealtime ? 0 : 1]` shift introduces a 1-chart-bar historical/realtime offset at HTF boundaries and MUST NOT be copied into new HTF calls.)*
+- *(Retirement invariant: all four legacy monolithic `pine/tier0_*.pine` files are retired; `pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine` is the sole canonical Pine v6 companion and enforces the double-shifted realtime idiom with `mtf_delays_ignition=false`.)*
 - Reject unshifted `barmerge.lookahead_on` (without an explicit `[1]` offset on every returned element), and reject unconditional `expr[1]` paired with `barmerge.lookahead_off` (which diverges historical `N-2` vs realtime `N-1`).
 - Lower-timeframe `request.security_lower_tf(symbol, timeframe, expression, ignore_invalid_symbol, currency, ignore_invalid_timeframe, calc_bars_count)` does not accept `gaps=` or `lookahead=` parameters; downstream signal/alert evaluation MUST gate on `barstate.isconfirmed`.
 - Strategy headers MUST preserve `calc_on_every_tick=false` and `process_orders_on_close=false`; reject any intrabar unconfirmed alert emission or future-bar look-ahead.
@@ -57,6 +57,17 @@ Folder-scoped review contract for Claude Code `/code-review`, `/eval-builder`, a
 - Any alert-after performance table, cohort hit rate, expectancy estimate, calibration adjustment, or promotion/demotion gate MUST require **`mature_n >= 30`** matured observations before claiming statistical significance, edge, or promotion readiness.
 - Cohorts with `mature_n < 30` MUST be labeled insufficient-sample / immature and fail closed against automatic promotion or parameter locking.
 - Preserve pre-wall PIT sealing (`FIT <= 2026-10-01`, sealed holdout `2026-10-02..2026-10-15`, causal wall `2026-10-15`) with zero future-bar leakage.
+
+### 8. P1 Blocking Gate: Real SOTA Substance Over Name-Only Compliance (Institutional Chart Readability & Anti-Lagging Gates)
+Using official upstream library names or compiling with `0` errors is **NEVER** sufficient for `APPROVE`. All peers, verifiers, and future sessions MUST enforce the **Institutional 2-Pane Early-Ignition Layout Contract** (`src/tier0_sota/tv/tv_indicator_layout_manifest.py::validate_track_layout_readability`) and reject (`REQUEST_CHANGES`, P1) any violation:
+- **Unobstructed Price Pane (`price_pane_height >= 65%`):** Price candles MUST occupy at least `65%` of vertical chart height. Never crush price into `< 50%` height behind stacked sub-panes or an expanded idle Trading Panel drawer.
+- **Strictly `max_lower_subpanes <= 1` (`STD;Volume%1Delta` ONLY on `1s`/`1m` execution charts):** Pane 1 (`<= 35%` height) holds ONLY official **`STD;Volume%1Delta`** for crisp, immediate intrabar orderflow sweeps.
+- **Zero Default Overlay Tables/Cards Covering Candles (`i_show_card=false`):** `pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine` MUST default `i_show_card = input.bool(false, ...)` (opt-in only). Giant status tables covering live price candles are an automatic P1 block.
+- **Zero Duplicate VWAP Lines (`i_plot_vwap=false`):** `pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine` MUST default `i_plot_vwap = input.bool(false, ...)` and gate `plot(i_plot_vwap ? vwap_val : na, ...)` so official `STD;VWAP` is the single VWAP line & price-axis badge on Pane 0.
+- **Compact Right-Aligned `SVP` (`width <= 20%`) + Native Bottom-Overlay `STD;Volume`:** Official `Session Volume Profile` MUST be right-aligned at `<= 20%` width so POC/VAH/VAL frame price without smearing across candles, paired with native `STD;Volume` anchored as a compact Pane 0 bottom overlay (`<= 15%`).
+- **Zero Lagging `Technicals` or Cumulative Brick-Wall `Rel vol` Sub-Panes on `1s`/`1m` Execution Charts:** Official **`STD;Technical%1Ratings`** (26-oscillator post-impulse consensus) and **`STD;Relative%1Volume%1at%1Time`** (cumulative daily brick-wall histogram) are **FORBIDDEN** as lower chart sub-panes on `1s`/`1m` early-ignition execution charts — they belong strictly in **Data Window / Pine Screener** agreement columns (`T0_TA14_*`).
+- **Workspace Hygiene:** Collapse idle Trading Panel drawers (`Paper Trading` stays connected `$100,000.00`, `0` orders/positions, 1-click expandable) and default the right sidebar to the live ranked movers watchlist (`tier0_sota_rth_movers_live`).
+- **Mandatory Pixel-Level CV Visual-Readability Verification:** Any live chart, TradingView layout, or dashboard UI deliverable MUST be verified via full-window screenshot inspection with `read_file` confirming pixel-level readability (zero clutter, zero candle overlap, zero horizontal truncation `overflowPx=0`, zero duplicate axis lines, zero lagging sub-panes). Claims based solely on `"compiled 0 errors"` or `"uses official upstream library"` MUST be rejected fail-closed.
 
 ## Required Verification Commands
 

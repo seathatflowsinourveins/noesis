@@ -251,10 +251,7 @@
       "tv_compounding_manifest_contract": "tier0.tv-compounding-manifest.v1",
       "workflow_manifest_contract": "tier0.1000rpm-lossless-workflow.v1",
       "pine_v6_suite": [
-        "pine/tier0_omni_sota_24x5.pine",
-        "pine/tier0_sota_strategy_24x5.pine",
-        "pine/tier0_market_regime.pine",
-        "pine/tier0_darkpool_uv_buildup.pine"
+        "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"
       ],
       "modules": [
         "src/tier0_sota/conviction.py",
@@ -458,10 +455,7 @@
         "alpaca-py"
       ],
       "pine_v6_suite": [
-        "pine/tier0_omni_sota_24x5.pine",
-        "pine/tier0_sota_strategy_24x5.pine",
-        "pine/tier0_market_regime.pine",
-        "pine/tier0_darkpool_uv_buildup.pine"
+        "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"
       ],
       "compounding_outputs": [
         "Z:\\sota-data\\manifests\\tv_sota_pack\\live_half_auto_tickets.json",
@@ -484,10 +478,7 @@
         "Z:\\sota-data\\manifests\\tv_sota_pack\\staged_tv_presets.json",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_half_auto_audit.duckdb",
         "Z:\\sota-data\\manifests\\tv_sota_pack\\tv_staged_presets.parquet",
-        "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_omni_sota_24x5.pine",
-        "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_sota_strategy_24x5.pine",
-        "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_market_regime.pine",
-        "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_darkpool_uv_buildup.pine",
+        "Z:\\sota-data\\manifests\\tv_sota_pack\\tier0_pure_upstream_sota_24x5.pine",
         "Z:\\sota-data\\manifests\\staged_tv_presets.json"
       ],
       "e2e_verification_gates": [
