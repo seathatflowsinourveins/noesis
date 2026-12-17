@@ -575,20 +575,22 @@ def _python_banlist_spans(text: str) -> list[tuple[int, int, int, int]]:
         return []
     spans: list[tuple[int, int, int, int]] = []
     for node in tree.body:
-        if node.end_lineno is None or node.end_col_offset is None:
-            continue
         if isinstance(node, ast.Assign):
             targets = node.targets
         elif isinstance(node, ast.AnnAssign):
             targets = [node.target]
         else:
             continue
+        val = node.value
         if (
             targets
+            and val is not None
+            and val.end_lineno is not None
+            and val.end_col_offset is not None
             and all(isinstance(t, ast.Name) and _BANLIST_VAR_NAME_RE.match(t.id) for t in targets)
-            and _is_pure_banlist_literal(node.value)
+            and _is_pure_banlist_literal(val)
         ):
-            spans.append((node.lineno, node.col_offset, node.end_lineno, node.end_col_offset))
+            spans.append((val.lineno, val.col_offset, val.end_lineno, val.end_col_offset))
     return spans
 
 

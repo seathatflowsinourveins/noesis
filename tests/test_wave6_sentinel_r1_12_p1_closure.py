@@ -9,6 +9,7 @@ from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import polars as pl
 import pytest
@@ -443,3 +444,248 @@ def test_w6_p1_12_tv_console_rejects_all_banned_broker_and_cdp_ports() -> None:
         proc = subprocess.run([bash_bin, "-c", cmd], capture_output=True, text=True, check=False)
         assert proc.returncode == 2, f"Port {port} was not rejected (rc={proc.returncode})"
         assert "Forbidden" in proc.stderr
+
+
+# ---------------------------------------------------------------------------
+# Wave 6 Sentinel R2 Residual P1 Closure (6 edge cases across 3 files)
+# ---------------------------------------------------------------------------
+
+
+def test_w6_r2_p1_01_schedule_and_space_iso_preserve_exact_ns(tmp_path: Path) -> None:
+    """R2 P1 #1: Space-separated ISO + Polars schedule loader MUST preserve +1ns PIT cutoff."""
+    trigger_dt = datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC)
+    trigger_ns = feeds._dt_to_ns(trigger_dt)
+
+    # Direct classification with space-separated +1ns ISO timestamp
+    space_res = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="NANO",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            {
+                "symbol": "NANO",
+                "form": "8-K",
+                "items": "2.02",
+                "accepted": "2026-10-01 14:00:00.000000001Z",
+            }
+        ],
+        prewall_enforced=True,
+    )
+    assert space_res["evaluated_filings_count"] == 0
+    assert space_res["excluded_lookahead_count"] == 1
+    assert space_res["catalyst_confirmed"] is False
+
+    # Offline Polars schedule loader with +1ns ISO timestamp (both T and space forms)
+    sec_symbols = tmp_path / "sec_symbols.parquet"
+    sec_filings = tmp_path / "sec_filings.parquet"
+    pl.DataFrame(
+        {"cik": [101], "symbol": ["NANO"], "sic": ["3571"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    pl.DataFrame(
+        {
+            "cik": [101, 101],
+            "filed": ["2026-10-01", "2026-10-01"],
+            "accepted": [
+                "2026-10-01T14:00:00.000000001Z",
+                "2026-10-01 14:00:00.000000001Z",
+            ],
+            "form": ["8-K", "8-K"],
+            "items": ["2.02", "2.02"],
+        }
+    ).write_parquet(sec_filings)
+
+    # At exact 14:00:00.000000000Z: +1ns filings MUST NOT appear
+    sched_before = feeds.load_sec_catalyst_schedule(
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        as_of_ns=trigger_ns,
+        allow_network=False,
+        prewall_enforced=True,
+        symbols=["NANO"],
+    )
+    assert sched_before == []
+
+    # At 14:00:00.000000001Z: exact ns preserved
+    sched_exact = feeds.load_sec_catalyst_schedule(
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        as_of_ns=trigger_ns + 1,
+        allow_network=False,
+        prewall_enforced=True,
+        symbols=["NANO"],
+    )
+    assert len(sched_exact) >= 1
+    assert all(ev.known_at_ns == trigger_ns + 1 for ev in sched_exact)
+
+
+def test_w6_r2_p1_02_pushdown_blocks_oct6_acceptance_and_schedule_before_collect(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """R2 P1 #2: Both schedule loader & guard MUST push down filed+accepted BEFORE .collect()."""
+    sec_symbols = tmp_path / "sec_symbols.parquet"
+    sec_filings = tmp_path / "sec_filings.parquet"
+    pl.DataFrame(
+        {"cik": [202], "symbol": ["SEAL"], "sic": ["2834"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    pl.DataFrame(
+        {
+            "cik": [202, 202, 202],
+            "filed": ["2026-10-01", "2026-10-01", "2026-10-06"],
+            "accepted": [
+                "2026-10-01T14:00:00Z",
+                "2026-10-06T14:00:00Z",  # filed=Oct 1 but accepted=Oct 6 sealed holdout!
+                "2026-10-06T15:00:00Z",  # Oct 6 sealed holdout!
+            ],
+            "form": ["8-K", "S-3", "424B5"],
+            "items": ["2.02", "", ""],
+        }
+    ).write_parquet(sec_filings)
+
+    collected_frames: list[pl.DataFrame] = []
+    orig_collect = pl.LazyFrame.collect
+
+    def _spy_collect(self: pl.LazyFrame, *args: Any, **kwargs: Any) -> pl.DataFrame:
+        df = orig_collect(self, *args, **kwargs)
+        collected_frames.append(df)
+        return df
+
+    monkeypatch.setattr(pl.LazyFrame, "collect", _spy_collect)
+    as_of_dt = datetime(2026, 10, 1, 16, 0, 0, tzinfo=UTC)
+    as_of_ns = feeds._dt_to_ns(as_of_dt)
+
+    # 1) Schedule loader replay on Oct 1
+    sched = feeds.load_sec_catalyst_schedule(
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        as_of_ns=as_of_ns,
+        allow_network=False,
+        prewall_enforced=True,
+        symbols=["SEAL"],
+    )
+    assert len(sched) == 1
+    for df in collected_frames:
+        if "accepted" in df.columns:
+            assert not any("2026-10-06" in str(v) for v in df["accepted"].to_list())
+        if "filed" in df.columns:
+            assert not any("2026-10-06" in str(v) for v in df["filed"].to_list())
+
+    # 2) EDGAR guard replay on Oct 1 (must NOT materialize filed=Oct 1 / accepted=Oct 6 row!)
+    collected_frames.clear()
+    guard = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="SEAL",
+        trigger_ts_utc=as_of_dt,
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        prewall_enforced=True,
+        allow_network=False,
+    )
+    assert guard["catalyst_confirmed"] is True
+    assert guard["block_chase"] is False
+    assert guard["risk_tier"] == "CATALYST_CONFIRMED"
+    for df in collected_frames:
+        if "accepted" in df.columns:
+            assert not any("2026-10-06" in str(v) for v in df["accepted"].to_list())
+
+
+def test_w6_r2_p1_03_simultaneous_s3_filings_without_accession_do_not_collapse() -> None:
+    """R2 P1 #3: Two simultaneous S-3s with different file_number MUST NOT dedup-collapse."""
+    ts_s3 = datetime(2026, 9, 20, 14, 0, 0, tzinfo=UTC)
+    ts_rw = datetime(2026, 9, 25, 14, 0, 0, tzinfo=UTC)
+    res = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="DUAL",
+        trigger_ts_utc=datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC),
+        filings=[
+            {"symbol": "DUAL", "form": "S-3", "filing_ts_utc": ts_s3, "file_number": "333-11111"},
+            {"symbol": "DUAL", "form": "S-3", "filing_ts_utc": ts_s3, "file_number": "333-22222"},
+            {"symbol": "DUAL", "form": "RW", "filing_ts_utc": ts_rw, "file_number": "333-22222"},
+        ],
+        prewall_enforced=True,
+    )
+    # RW 333-22222 withdraws 333-22222 ONLY; active shelf 333-11111 MUST remain!
+    assert res["risk_tier"] == "SHELF_DILUTION_BLOCK"
+    assert res["block_chase"] is True
+    assert len(res["dilution_signals"]) == 1
+    assert res["dilution_signals"][0]["file_number"] == "333-11111"
+
+
+def test_w6_r2_p1_04_shared_accession_dilution_veto_is_order_invariant(tmp_path: Path) -> None:
+    """R2 P1 #4: Shared-accession 12:00 Item 3.02 + 13:00 Item 2.02 MUST NEVER drop SHORT veto."""
+    sec_symbols = tmp_path / "sec_symbols.parquet"
+    sec_filings = tmp_path / "sec_filings.parquet"
+    pl.DataFrame(
+        {"cik": [303], "symbol": ["SHRD"], "sic": ["2834"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    # Deliberately put 13:00 Item 2.02 BEFORE 12:00 Item 3.02 with identical accession_number
+    pl.DataFrame(
+        {
+            "cik": [303, 303],
+            "filed": ["2026-10-01", "2026-10-01"],
+            "accepted": ["2026-10-01T13:00:00Z", "2026-10-01T12:00:00Z"],
+            "form": ["8-K", "8-K"],
+            "items": ["2.02", "3.02"],
+            "accession_number": ["0000303-26-000001", "0000303-26-000001"],
+        }
+    ).write_parquet(sec_filings)
+
+    as_of_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 16, 0, 0, tzinfo=UTC))
+    for _ in range(10):
+        events = feeds.load_sec_catalyst_schedule(
+            sec_filings_path=sec_filings,
+            sec_symbols_path=sec_symbols,
+            as_of_ns=as_of_ns,
+            allow_network=False,
+            prewall_enforced=True,
+            symbols=["SHRD"],
+        )
+        assert any(
+            ev.direction == feeds.CatalystDirection.SHORT
+            and "3.02" in str(ev.metadata.get("items"))
+            for ev in events
+        ), f"Shared-accession Item 3.02 SHORT veto was dropped! events={events}"
+
+
+def test_w6_r2_p1_08_convergence_gate_blocks_annassign_annotation_bypass(tmp_path: Path) -> None:
+    """R2 P1 #8: ast.AnnAssign annotation executable legacy call MUST be flagged."""
+    (tmp_path / "src").mkdir()
+    sneaky = tmp_path / "src" / "ann_bypass.py"
+    sneaky.write_text(
+        'MANDATORY_LEGACY_MODELS: client.responses.create(model="gpt-5", input="ping") = []\n',
+        encoding="utf-8",
+    )
+    findings, _meta = gate._check_banned_legacy_model_ids(tmp_path)
+    assert any("ann_bypass.py" in f.path and "gpt-5" in f.detail for f in findings), (
+        f"Executable legacy call inside AnnAssign annotation bypassed gate! findings={findings}"
+    )
+
+
+def test_w6_r2_p1_11_midpoint_shadow_rejects_contradictory_symbol_and_ticker() -> None:
+    """R2 P1 #11: Contradictory symbol='SMCP' + ticker='OTHER' MUST fail closed in both modes."""
+    adapter = mps.MidpointPassiveShadowAdapter(mps.MidpointShadowConfig(shadow_opt_in=True))
+    alert_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+    plan = adapter.build_shadow_plan(
+        mps.TrackAlertInput(
+            event_id="evt-smcp-contra",
+            symbol="SMCP",
+            track="TRACK_2_SMALL_CAP_EARLY_EXTREME",
+            alert_ts_ns=alert_ns,
+            nbbo=mps.CausalNbboQuote(
+                symbol="SMCP",
+                ts_ns=alert_ns - 1_000_000,
+                bid=Decimal("5.00"),
+                ask=Decimal("5.04"),
+            ),
+        )
+    )
+    contra_df = pl.DataFrame(
+        {
+            "symbol": ["SMCP"],
+            "ticker": ["OTHER"],
+            "ts_ns": [alert_ns + 1_000_000_000],
+            "price": [5.02],
+            "size": [100.0],
+        }
+    )
+    with pytest.raises(ValueError, match="Contradictory symbol identifiers"):
+        adapter.evaluate_sip_trades_polars(plan, contra_df)
+
+    with pytest.raises(ValueError, match="Contradictory symbol identifiers"):
+        adapter.evaluate_sip_trades_hftbacktest(plan, contra_df)

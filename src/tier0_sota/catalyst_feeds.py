@@ -155,7 +155,9 @@ _SEALED_HOLDOUT_END_DATE = date(2026, 10, 15)
 _SEC_8K_ITEM_CODE_RE = re.compile(r"\b([1-9]\.\d{2})\b")
 _SEC_14DIGIT_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$")
 _ISO_TZ_SUFFIX_RE = re.compile(r"(?:Z|[+-]\d{2}:?\d{2})$", re.IGNORECASE)
-_ISO_FRAC_NS_RE = re.compile(r"^(.+?T\d{2}:\d{2}:\d{2})\.(\d+)([Zz]|[+-]\d{2}:?\d{2})$")
+_ISO_FRAC_NS_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2})\.(\d+)([Zz]|[+-]\d{2}:?\d{2})$"
+)
 _DILUTIVE_OFFERING_TEXT_RE = re.compile(
     r"\b(at[- ]the[- ]market|atm\s+offering|atm\s+program|sales\s+agreement|"
     r"equity\s+distribution|underwriting\s+agreement|securities\s+purchase\s+agreement|"
@@ -862,6 +864,96 @@ def load_ipo_schedule(
 # ---------------------------------------------------------------------------
 
 
+def _polars_sec_accepted_utc_expr(acc_dtype: pl.DataType, *, allow_naive_utc: bool) -> pl.Expr:
+    """Parse Parquet `accepted` column to exact nanosecond UTC Datetime without precision loss."""
+    if isinstance(acc_dtype, pl.Datetime):
+        if acc_dtype.time_zone is not None:
+            return pl.col("accepted").dt.convert_time_zone("UTC").dt.cast_time_unit("ns")
+        if allow_naive_utc:
+            return pl.col("accepted").dt.replace_time_zone("UTC").dt.cast_time_unit("ns")
+        return pl.lit(None, dtype=pl.Datetime("ns", "UTC"))
+    if acc_dtype.is_integer():
+        return pl.from_epoch(
+            pl.col("accepted").cast(pl.Int64), time_unit="ns"
+        ).dt.replace_time_zone("UTC")
+    raw_s = pl.col("accepted").cast(pl.String).fill_null("").str.strip_chars()
+    norm_s = raw_s.str.replace(" ", "T").str.replace(r"z$", "Z")
+    exprs: list[pl.Expr] = [
+        norm_s.str.to_datetime(time_unit="ns", time_zone="UTC", strict=False),
+        norm_s.str.to_datetime(
+            "%Y-%m-%dT%H:%M:%S%z", time_unit="ns", time_zone="UTC", strict=False
+        ),
+        norm_s.str.to_datetime(
+            "%Y-%m-%dT%H:%M:%S%.f%z", time_unit="ns", time_zone="UTC", strict=False
+        ),
+        raw_s.str.to_datetime("%Y%m%d%H%M%S", time_unit="ns", strict=False)
+        .dt.replace_time_zone("America/New_York", ambiguous="earliest")
+        .dt.convert_time_zone("UTC"),
+    ]
+    if allow_naive_utc:
+        exprs.extend(
+            [
+                norm_s.str.to_datetime(
+                    "%Y-%m-%dT%H:%M:%S%.f", time_unit="ns", strict=False
+                ).dt.replace_time_zone("UTC"),
+                norm_s.str.to_datetime(
+                    "%Y-%m-%dT%H:%M:%S", time_unit="ns", strict=False
+                ).dt.replace_time_zone("UTC"),
+            ]
+        )
+    return pl.coalesce(exprs)
+
+
+def _pushdown_sec_pit_and_prewall_filters(
+    lf: pl.LazyFrame,
+    *,
+    acc_dtype: pl.DataType,
+    cutoff_dt: datetime,
+    cutoff_ns: int,
+    prewall_enforced: bool,
+    exclude_sealed_holdout: bool = False,
+    min_filed_iso: str | None = None,
+    min_known_ns: int | None = None,
+    drop_unparseable_accepted: bool = False,
+) -> pl.LazyFrame:
+    """Push down BOTH `filed` and `accepted` PIT & sealed-holdout filters before `.collect()`."""
+    effective_cutoff_ns = min(cutoff_ns, EFFECTIVE_PREWALL_NS) if prewall_enforced else cutoff_ns
+    effective_cutoff_dt = _ns_to_utc_dt(effective_cutoff_ns)
+    max_filed_date = (
+        min(effective_cutoff_dt.date(), date(2026, 10, 1))
+        if exclude_sealed_holdout
+        else effective_cutoff_dt.date()
+    )
+    max_filed_iso = max_filed_date.isoformat()
+
+    filed_s = pl.col("filed").cast(pl.String).fill_null("").str.strip_chars()
+    filed_cond: pl.Expr = (filed_s == "") | (filed_s <= max_filed_iso)
+    if min_filed_iso is not None:
+        filed_cond = filed_cond & ((filed_s == "") | (filed_s >= min_filed_iso))
+    if exclude_sealed_holdout:
+        filed_cond = filed_cond & ~((filed_s >= "2026-10-02") & (filed_s <= "2026-10-15"))
+
+    acc_utc = _polars_sec_accepted_utc_expr(acc_dtype, allow_naive_utc=True)
+    acc_ns_expr = acc_utc.dt.epoch("ns")
+    acc_pit_ok: pl.Expr = acc_ns_expr <= effective_cutoff_ns
+    if min_known_ns is not None:
+        acc_pit_ok = acc_pit_ok & (acc_ns_expr >= min_known_ns)
+    if exclude_sealed_holdout:
+        acc_utc_d = acc_utc.dt.date()
+        acc_et_d = acc_utc.dt.convert_time_zone("America/New_York").dt.date()
+        acc_in_holdout = (
+            (acc_utc_d >= _SEALED_HOLDOUT_START_DATE) & (acc_utc_d <= _SEALED_HOLDOUT_END_DATE)
+        ) | ((acc_et_d >= _SEALED_HOLDOUT_START_DATE) & (acc_et_d <= _SEALED_HOLDOUT_END_DATE))
+        acc_pit_ok = acc_pit_ok & ~acc_in_holdout
+
+    if drop_unparseable_accepted:
+        acc_cond = acc_utc.is_not_null() & acc_pit_ok
+    else:
+        acc_cond = acc_utc.is_null() | acc_pit_ok
+
+    return lf.with_columns(acc_ns_expr.alias("_accepted_ns")).filter(filed_cond & acc_cond)
+
+
 def load_sec_catalyst_schedule(
     *,
     sec_filings_path: Path | None = None,
@@ -911,11 +1003,13 @@ def load_sec_catalyst_schedule(
         sym_lf = sym_lf.filter(pl.col("symbol").is_in(sorted(want_syms)))
 
     fil_scan = pl.scan_parquet(str(resolved_filings))
-    fil_cols = set(fil_scan.collect_schema().names())
+    fil_schema = fil_scan.collect_schema()
+    fil_cols = set(fil_schema.names())
+    acc_dtype = fil_schema["accepted"]
     sec_select: list[pl.Expr] = [
         pl.col("cik").cast(pl.Int64),
         pl.col("filed").cast(pl.String).fill_null(""),
-        pl.col("accepted").cast(pl.String).fill_null(""),
+        pl.col("accepted"),
         pl.col("form").cast(pl.String).str.to_uppercase().alias("form"),
         pl.col("items").cast(pl.String).fill_null(""),
     ]
@@ -929,22 +1023,52 @@ def load_sec_catalyst_schedule(
         sec_select.append(pl.col("file_number").cast(pl.String).fill_null(""))
     elif "file_no" in fil_cols:
         sec_select.append(pl.col("file_no").cast(pl.String).fill_null("").alias("file_number"))
-    fil_lf = fil_scan.select(sec_select).filter(pl.col("form").is_in(sorted(_EXPANDED_SEC_FORMS)))
-    if lookback_days is not None:
-        min_filed_iso = (
-            (as_of_dt - timedelta(days=max(1, int(lookback_days)) + 2)).date().isoformat()
-        )
-        fil_lf = fil_lf.filter(pl.col("filed") >= min_filed_iso)
-    joined = fil_lf.join(sym_lf, on="cik", how="inner").collect()
+    min_filed_iso = (
+        (as_of_dt - timedelta(days=max(1, int(lookback_days)) + 2)).date().isoformat()
+        if lookback_days is not None
+        else None
+    )
+    exclude_holdout_sched = prewall_enforced and as_of_dt.date() < _SEALED_HOLDOUT_START_DATE
+    fil_lf = _pushdown_sec_pit_and_prewall_filters(
+        fil_scan.select(sec_select).filter(pl.col("form").is_in(sorted(_EXPANDED_SEC_FORMS))),
+        acc_dtype=acc_dtype,
+        cutoff_dt=as_of_dt,
+        cutoff_ns=as_of_ns,
+        prewall_enforced=prewall_enforced,
+        exclude_sealed_holdout=exclude_holdout_sched,
+        min_filed_iso=min_filed_iso,
+        min_known_ns=min_known_ns,
+        drop_unparseable_accepted=True,
+    )
+    joined = (
+        fil_lf.join(sym_lf, on="cik", how="inner")
+        .sort(["symbol", "form", "filed", "_accepted_ns", "items"])
+        .collect()
+    )
     citation = _citation_for_sec(as_of_dt)
 
     events_by_id: dict[str, CatalystEventV1] = {}
     for row in joined.iter_rows(named=True):
-        acc_dt = _parse_utc_dt_strict(row.get("accepted"))
-        if acc_dt is None:
-            continue
-        known_ns = _dt_to_ns(acc_dt)
-        if known_ns > as_of_ns or (prewall_enforced and known_ns > EFFECTIVE_PREWALL_NS):
+        raw_acc_ns = row.get("_accepted_ns")
+        if isinstance(raw_acc_ns, int) and not isinstance(raw_acc_ns, bool) and raw_acc_ns > 0:
+            known_ns = raw_acc_ns
+            acc_dt = _ns_to_utc_dt(known_ns)
+        else:
+            parsed_acc = _parse_tz_aware_utc_and_ns_strict(row.get("accepted"))
+            if parsed_acc is not None:
+                acc_dt, known_ns = parsed_acc
+            else:
+                acc_dt = _parse_utc_dt_strict(row.get("accepted"))
+                if acc_dt is None:
+                    continue
+                known_ns = _dt_to_ns(acc_dt)
+        if known_ns > as_of_ns or (
+            prewall_enforced
+            and (
+                known_ns > EFFECTIVE_PREWALL_NS
+                or (exclude_holdout_sched and _is_in_sealed_holdout_utc_or_et(acc_dt))
+            )
+        ):
             continue
         if min_known_ns is not None and known_ns < min_known_ns:
             continue
@@ -1010,12 +1134,15 @@ def load_sec_catalyst_schedule(
         acc_no = str(row.get("accession_number") or "").strip()
         file_no = str(row.get("file_number") or "").strip().upper()
         items_norm = _normalize_8k_items(items_raw)
+        suffix_parts: list[str] = []
         if acc_no:
-            uniq_suffix = _slug(acc_no)
-        elif items_norm:
-            uniq_suffix = f"{known_ns}_{_slug('_'.join(items_norm))}"
-        else:
-            uniq_suffix = str(known_ns)
+            suffix_parts.append(_slug(acc_no))
+        suffix_parts.append(str(known_ns))
+        if items_norm:
+            suffix_parts.append(_slug("_".join(items_norm)))
+        if file_no:
+            suffix_parts.append(_slug(file_no))
+        uniq_suffix = "_".join(suffix_parts)
         ev_id = f"EVT_SEC_{sym}_{_slug(form)}_{filed}_{uniq_suffix}"
         candidate = CatalystEventV1(
             event_id=ev_id,
@@ -1045,10 +1172,16 @@ def load_sec_catalyst_schedule(
         )
         prev = events_by_id.get(ev_id)
         if prev is None or (
-            candidate.known_at_ns >= prev.known_at_ns
-            and not (
-                prev.direction == CatalystDirection.SHORT
-                and candidate.direction != CatalystDirection.SHORT
+            (
+                candidate.direction == CatalystDirection.SHORT
+                and prev.direction != CatalystDirection.SHORT
+            )
+            or (
+                candidate.known_at_ns >= prev.known_at_ns
+                and not (
+                    prev.direction == CatalystDirection.SHORT
+                    and candidate.direction != CatalystDirection.SHORT
+                )
             )
         ):
             events_by_id[ev_id] = candidate
@@ -1088,7 +1221,7 @@ def _parse_tz_aware_utc_and_ns_strict(raw: Any) -> tuple[datetime, int] | None:
         if not text:
             return None
         frac_match = _ISO_FRAC_NS_RE.fullmatch(text)
-        if frac_match is not None and len(frac_match.group(2)) > 6:
+        if frac_match is not None:
             base_s, frac_s, tz_s = frac_match.groups()
             norm_tz = "+00:00" if tz_s in ("Z", "z") else tz_s
             try:
@@ -1536,12 +1669,13 @@ def _load_offline_sec_guard_rows(
     *,
     symbol: str,
     trigger_dt: datetime,
+    trigger_ns: int | None = None,
     lookback_days: int,
     sec_filings_path: Path | None,
     sec_symbols_path: Path | None,
     prewall_enforced: bool = True,
 ) -> list[dict[str, Any]]:
-    """Read every distinct offline Parquet SEC filing row for symbol without same-day collapse."""
+    """Read every distinct offline Parquet SEC filing row for symbol with PIT/prewall pushdown."""
     pub_dir = DEFAULT_MARKET_DATA_ROOT / "public-tables"
     resolved_filings = (
         sec_filings_path if sec_filings_path is not None else (pub_dir / "sec_filings.parquet")
@@ -1563,11 +1697,13 @@ def _load_offline_sec_guard_rows(
         .filter(pl.col("symbol") == symbol)
     )
     fil_scan = pl.scan_parquet(str(resolved_filings))
-    fil_cols = set(fil_scan.collect_schema().names())
+    fil_schema = fil_scan.collect_schema()
+    fil_cols = set(fil_schema.names())
+    acc_dtype = fil_schema["accepted"]
     select_exprs: list[pl.Expr] = [
         pl.col("cik").cast(pl.Int64),
         pl.col("filed").cast(pl.String).fill_null(""),
-        pl.col("accepted").cast(pl.String).fill_null(""),
+        pl.col("accepted"),
         pl.col("form").cast(pl.String).str.to_uppercase().alias("form"),
         pl.col("items").cast(pl.String).fill_null(""),
     ]
@@ -1582,31 +1718,53 @@ def _load_offline_sec_guard_rows(
     elif "file_no" in fil_cols:
         select_exprs.append(pl.col("file_no").cast(pl.String).fill_null("").alias("file_number"))
     min_filed_iso = (trigger_dt - timedelta(days=lookback_days + 2)).date().isoformat()
-    max_date = trigger_dt.date()
-    if prewall_enforced and max_date >= _SEALED_HOLDOUT_START_DATE:
-        max_date = date(2026, 10, 1)
-    max_filed_iso = max_date.isoformat()
-    fil_lf = (
-        fil_scan.select(select_exprs)
-        .filter(pl.col("form").is_in(sorted(_EDGAR_GUARD_FORMS)))
-        .filter(pl.col("filed") >= min_filed_iso)
-        .filter(pl.col("filed") <= max_filed_iso)
+    resolved_trigger_ns = trigger_ns if trigger_ns is not None else _dt_to_ns(trigger_dt)
+    fil_lf = _pushdown_sec_pit_and_prewall_filters(
+        fil_scan.select(select_exprs).filter(pl.col("form").is_in(sorted(_EDGAR_GUARD_FORMS))),
+        acc_dtype=acc_dtype,
+        cutoff_dt=trigger_dt,
+        cutoff_ns=resolved_trigger_ns,
+        prewall_enforced=prewall_enforced,
+        exclude_sealed_holdout=prewall_enforced,
+        min_filed_iso=min_filed_iso,
+        drop_unparseable_accepted=False,
     )
     joined = fil_lf.join(sym_lf, on="cik", how="inner").collect()
+    use_exact_ns_col = (
+        isinstance(acc_dtype, pl.Datetime) and acc_dtype.time_zone is not None
+    ) or acc_dtype.is_integer()
     rows: list[dict[str, Any]] = []
     for row in joined.iter_rows(named=True):
         # Offline Parquet always carries an explicit `accepted` column; omit `filed` so missing
         # `accepted` rows fail closed into excluded_unverified_timestamp_count without fallback.
+        raw_acc = row.get("accepted")
+        raw_acc_ns = row.get("_accepted_ns")
+        if (
+            use_exact_ns_col
+            and isinstance(raw_acc_ns, int)
+            and not isinstance(raw_acc_ns, bool)
+            and raw_acc_ns > 0
+        ):
+            acc_val: Any = raw_acc_ns
+        else:
+            acc_val = (
+                raw_acc
+                if isinstance(raw_acc, (int, datetime)) and not isinstance(raw_acc, bool)
+                else str(raw_acc or "")
+            )
         if prewall_enforced:
-            acc_parsed = _parse_tz_aware_utc_strict(row.get("accepted"))
-            if acc_parsed is not None and _is_in_sealed_holdout_utc_or_et(acc_parsed):
+            acc_parsed = _parse_tz_aware_utc_and_ns_strict(acc_val)
+            if acc_parsed is not None and (
+                acc_parsed[1] > EFFECTIVE_PREWALL_NS
+                or _is_in_sealed_holdout_utc_or_et(acc_parsed[0])
+            ):
                 continue
         rows.append(
             {
                 "symbol": row["symbol"],
                 "form": row["form"],
                 "items": row["items"],
-                "accepted": row["accepted"],
+                "accepted": acc_val,
                 "accession_number": row.get("accession_number", ""),
                 "file_number": row.get("file_number", ""),
             }
@@ -1660,14 +1818,13 @@ def classify_edgar_dilution_and_catalyst_risk(
         trigger_ns = trigger_ts_utc
         trigger_dt = _ns_to_utc_dt(trigger_ns)
     else:
-        parsed_trigger = _parse_tz_aware_utc_strict(trigger_ts_utc)
+        parsed_trigger = _parse_tz_aware_utc_and_ns_strict(trigger_ts_utc)
         if parsed_trigger is None:
             raise ValueError(
                 "trigger_ts_utc must be a timezone-aware datetime, explicit-offset ISO-8601 "
                 "string, or positive integer UTC nanoseconds"
             )
-        trigger_dt = parsed_trigger
-        trigger_ns = _dt_to_ns(trigger_dt)
+        trigger_dt, trigger_ns = parsed_trigger
 
     assert_catalyst_pit_safe(
         known_at_ns=trigger_ns,
@@ -1710,6 +1867,7 @@ def classify_edgar_dilution_and_catalyst_risk(
         raw_filings = _load_offline_sec_guard_rows(
             symbol=norm_symbol,
             trigger_dt=trigger_dt,
+            trigger_ns=trigger_ns,
             lookback_days=lookback_days,
             sec_filings_path=sec_filings_path,
             sec_symbols_path=sec_symbols_path,
@@ -1726,7 +1884,7 @@ def classify_edgar_dilution_and_catalyst_risk(
     ignored_other_symbol_count = 0
 
     pit_filings: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, int, str, tuple[str, ...]]] = set()
+    seen_keys: set[tuple[str, int, str, str, tuple[str, ...]]] = set()
 
     for raw in raw_filings:
         rec = _extract_filing_fields(
@@ -1763,13 +1921,21 @@ def classify_edgar_dilution_and_catalyst_risk(
             excluded_stale_count += 1
             continue
 
-        dedup_key = (rec["form"], filing_ns, rec["accession"], rec["items"])
+        file_no_norm = str(rec.get("file_number") or "").strip().upper()
+        dedup_key = (rec["form"], filing_ns, rec["accession"], file_no_norm, rec["items"])
         if dedup_key in seen_keys:
             continue
         seen_keys.add(dedup_key)
         pit_filings.append(rec)
 
-    pit_filings.sort(key=lambda r: (int(r["filing_ns"]), r["form"], r["accession"]))
+    pit_filings.sort(
+        key=lambda r: (
+            int(r["filing_ns"]),
+            r["form"],
+            r["accession"],
+            str(r.get("file_number") or "").strip().upper(),
+        )
+    )
 
     latest_rw_ns_by_file_number: dict[str, int] = {}
     for rec in pit_filings:

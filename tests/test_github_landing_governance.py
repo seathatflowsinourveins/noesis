@@ -4905,165 +4905,186 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-17T21:31:10Z",
+        "measured_at": "2026-12-17T21:53:18Z",
         "base_pair_count": 11177,
         "base_pairs_sha256": "65bea9a7e487af0ee857957b612754927d3ccc431c064f4ffa49a05ebbc7b085",
         "unchanged_pair_count": 11177,
         "added_node_ids": [
             (
-                "tests/test_grand_tv_gaps_resolution.py::test_w47b_single_ssot_in_mem"
-                "ory_grader_parity_and_dead_helper_retirement"
+                "tests/test_grand_tv_gaps_resolution.py::test_w47b_single_ssot_in_memory_"
+                "grader_parity_and_dead_helper_retirement"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_w50b_live_repo_co"
-                "nvergence_gate_zero_findings_and_ci_wired"
+                "tests/test_sota_upstream_convergence_gate.py::test_w50b_live_repo_conver"
+                "gence_gate_zero_findings_and_ci_wired"
             ),
             (
-                "tests/test_sota_upstream_convergence_gate.py::test_w50b_mandatory_ba"
-                "nlist_and_targeted_contract_json_span"
+                "tests/test_sota_upstream_convergence_gate.py::test_w50b_mandatory_banlis"
+                "t_and_targeted_contract_json_span"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_fab"
-                "le_max_maps_to_live_xhigh_wire_slug_across_policy_dspy_and_inspect"
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_fable_m"
+                "ax_maps_to_live_xhigh_wire_slug_across_policy_dspy_and_inspect"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_ope"
-                "ncode_and_sync_manifest_use_live_gemini_prefix_for_20128"
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_opencod"
+                "e_and_sync_manifest_use_live_gemini_prefix_for_20128"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_pow"
-                "er_router_separates_ide_effort_aliases_from_omniroute_wire_slugs"
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_omni_1_power_r"
+                "outer_separates_ide_effort_aliases_from_omniroute_wire_slugs"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_repo_1_jud"
-                "ge_rubrics_defaults_to_frontier_carbon_and_rejects_auto_combo"
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_repo_1_judge_r"
+                "ubrics_defaults_to_frontier_carbon_and_rejects_auto_combo"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_repo_2_orc"
-                "a_failover_rejects_banned_auto_and_combo_slugs"
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_repo_2_orca_fa"
+                "ilover_rejects_banned_auto_and_combo_slugs"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_tv_1_and_t"
-                "v_3_tv_console_executable_ports_and_env_overrides"
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_tv_1_and_tv_3_"
+                "tv_console_executable_ports_and_env_overrides"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_tv_4_displ"
-                "ay_alert_v1_validates_all_pine_templates_and_stays_non_executing"
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_gap_tv_4_display_a"
+                "lert_v1_validates_all_pine_templates_and_stays_non_executing"
             ),
             (
-                "tests/test_w50_p1_residuals_and_live_catalog.py::test_w50_zero_runti"
-                "me_asserts_and_immutable_risk_kernel_sha256"
+                "tests/test_w50_p1_residuals_and_live_catalog.py::test_w50_zero_runtime_a"
+                "sserts_and_immutable_risk_kernel_sha256"
             ),
             (
-                "tests/test_w53_dec17_eval_builder_and_adrs.py::test_adr0056_adr0057_"
-                "immutable_risk_and_stale_pine_table_cleanup"
+                "tests/test_w53_dec17_eval_builder_and_adrs.py::test_adr0056_adr0057_immu"
+                "table_risk_and_stale_pine_table_cleanup"
             ),
             (
-                "tests/test_w53_dec17_eval_builder_and_adrs.py::test_dec17_regression"
-                "_corpus_pass_and_reject_grading"
+                "tests/test_w53_dec17_eval_builder_and_adrs.py::test_dec17_regression_cor"
+                "pus_pass_and_reject_grading"
             ),
             (
-                "tests/test_w53_dec17_eval_builder_and_adrs.py::test_dec17_regression"
-                "_corpus_syntax_blinding_and_zero_legacy"
+                "tests/test_w53_dec17_eval_builder_and_adrs.py::test_dec17_regression_cor"
+                "pus_syntax_blinding_and_zero_legacy"
             ),
             (
-                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_as"
-                "t_contract_v3_exceeds_openai_1024_cache_floor_with_zero_blinding_lea"
-                "ks"
+                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_ast_co"
+                "ntract_v3_exceeds_openai_1024_cache_floor_with_zero_blinding_leaks"
             ),
             (
-                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_da"
-                "sh_o_subprocess_parity"
+                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_dash_o"
+                "_subprocess_parity"
             ),
             (
-                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_go"
-                "ogle_omniroute_dspy_pre_call_worst_case_guard_blocks_burst_overshoot"
+                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_google"
+                "_omniroute_dspy_pre_call_worst_case_guard_blocks_burst_overshoot"
             ),
             (
-                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_pr"
-                "omptfoo_grader_strips_gemini4_thinking_prelude_and_fails_closed_on_g"
-                "arbage"
+                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_prompt"
+                "foo_grader_strips_gemini4_thinking_prelude_and_fails_closed_on_garbage"
             ),
             (
-                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_wo"
-                "rkloads_catalog_enforces_4096_reasoning_floors_and_zero_embedding_ou"
-                "tput"
+                "tests/test_w58_cache_floor_promptfoo_and_dspy_guards.py::test_w58_worklo"
+                "ads_catalog_enforces_4096_reasoning_floors_and_zero_embedding_output"
             ),
             (
-                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_zero_acti"
-                "ve_auto_or_combo_routing_defaults_across_repo"
+                "tests/test_wave36_zero_legacy_and_eval_builder_ci.py::test_zero_active_a"
+                "uto_or_combo_routing_defaults_across_repo"
             ),
             (
-                "tests/test_wave39_midpoint_passive_shadow.py::test_adr0026_cold_impo"
-                "rt_stays_free_of_hftbacktest_and_pandera"
+                "tests/test_wave39_midpoint_passive_shadow.py::test_adr0026_cold_import_s"
+                "tays_free_of_hftbacktest_and_pandera"
             ),
             (
-                "tests/test_wave39_midpoint_passive_shadow.py::test_hftbacktest_rust_"
-                "queue_latency_and_subpenny_reconciliation"
+                "tests/test_wave39_midpoint_passive_shadow.py::test_hftbacktest_rust_queu"
+                "e_latency_and_subpenny_reconciliation"
             ),
             (
-                "tests/test_wave39_midpoint_passive_shadow.py::test_pandera_polars_sc"
-                "hema_validation_fail_closed"
+                "tests/test_wave39_midpoint_passive_shadow.py::test_pandera_polars_schema"
+                "_validation_fail_closed"
             ),
             (
-                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_adr0026"
-                "_cold_import_and_zero_src_asserts"
+                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_adr0026_col"
+                "d_import_and_zero_src_asserts"
             ),
             (
-                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_build_t"
-                "urning_point_manifest_scenarios_regimes_and_rule612_parity"
+                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_build_turni"
+                "ng_point_manifest_scenarios_regimes_and_rule612_parity"
             ),
             (
-                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_exhaust"
-                "ion_reversal_warn_and_neutral_regimes_never_stage_orders"
+                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_exhaustion_"
+                "reversal_warn_and_neutral_regimes_never_stage_orders"
             ),
             (
-                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_sealed_"
-                "holdout_utc_and_et_and_pandera_fail_closed"
+                "tests/test_wave48_turning_point_meta_trend_manifest.py::test_sealed_hold"
+                "out_utc_and_et_and_pandera_fail_closed"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_01_catalys"
-                "t_exact_ns_pit_rejects_plus_1ns_lookahead"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_01_catalyst_ex"
+                "act_ns_pit_rejects_plus_1ns_lookahead"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_02_catalys"
-                "t_sealed_holdout_excluded_before_materialization"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_02_catalyst_se"
+                "aled_holdout_excluded_before_materialization"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_03_rw_with"
-                "drawal_requires_exact_matching_file_number"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_03_rw_withdraw"
+                "al_requires_exact_matching_file_number"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_04_sec_sch"
-                "edule_preserves_same_day_item_302_and_item_202"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_04_sec_schedul"
+                "e_preserves_same_day_item_302_and_item_202"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_05_allow_n"
-                "etwork_false_never_touches_eightk_items_or_html"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_05_allow_netwo"
+                "rk_false_never_touches_eightk_items_or_html"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_06_and_07_"
-                "catalyst_budget_and_injected_lm_guards"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_06_and_07_cata"
+                "lyst_budget_and_injected_lm_guards"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_08_converg"
-                "ence_gate_rejects_executable_banlist_call"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_08_convergence"
+                "_gate_rejects_executable_banlist_call"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_09_monitor"
-                "_strips_sealed_holdout_market_fields"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_09_monitor_str"
+                "ips_sealed_holdout_market_fields"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_10_and_11_"
-                "turning_point_clock_and_cross_symbol_isolation"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_10_and_11_turn"
+                "ing_point_clock_and_cross_symbol_isolation"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_11_midpoin"
-                "t_shadow_rejects_foreign_symbol_prints"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_11_midpoint_sh"
+                "adow_rejects_foreign_symbol_prints"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_12_tv_cons"
-                "ole_rejects_all_banned_broker_and_cdp_ports"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_p1_12_tv_console_"
+                "rejects_all_banned_broker_and_cdp_ports"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_01_schedule"
+                "_and_space_iso_preserve_exact_ns"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_02_pushdown"
+                "_blocks_oct6_acceptance_and_schedule_before_collect"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_03_simultan"
+                "eous_s3_filings_without_accession_do_not_collapse"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04_shared_a"
+                "ccession_dilution_veto_is_order_invariant"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_08_converge"
+                "nce_gate_blocks_annassign_annotation_bypass"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_11_midpoint"
+                "_shadow_rejects_contradictory_symbol_and_ticker"
             ),
         ],
         "removed_node_ids": [],
@@ -5137,12 +5158,12 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "_console_rejects_all_banned_broker_and_cdp_ports"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "47bddd734b6cff7e4e365a89f768c1a67a19cc4ab3e7405044213b7ae043d2cb",
-        "delta_pairs_sha256": "ad5aba948467fd91defd3bf5a0969e8a00dd68a3df63701bb0e8bf7e21c073f5",
+        "junit_xml_sha256": "50a5052a14f3a771467883763b3bc2c7a7c5f0ffadd68f3b2ee8c73d22ec8a01",
+        "delta_pairs_sha256": "2002f45aa3ac2ab729bbc8d0f6bdcab4b3c193c60145d667c63049301c30f00d",
     },
-    "pair_count": 11215,
-    "pairs_sha256": "b52cd6d6cb56473dc9a4a312217d166fba6154b2645fc67eb63bc4bf49f28ed7",
-    "provenance_sha256": "41390de319505e06f8458a958c320c6852b0cd992355bf5f97e64496b4b9e7e2",
+    "pair_count": 11221,
+    "pairs_sha256": "98ddc7004c884064324c0c778615bc269e60e90a3fbd455c8f490e77c13787ee",
+    "provenance_sha256": "cdaee552909df46ce334021cb7117d85b939ba2131d8e1c972a63ce27b7a49c9",
 }
 
 
