@@ -674,7 +674,7 @@
       },
       "targets": [
         {
-          "expr": "topk(12, max by (symbol, calibrated_category) ((tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"} and on(symbol, calibrated_category) (timestamp(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"}) == on(symbol) group_left max by (symbol) (timestamp(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"}))) and ((time() - timestamp(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"})) <= 120))))",
+          "expr": "topk(12, max by (symbol, calibrated_category) (tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"} and ((tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"} or timestamp(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"})) == on(symbol) group_left() max by (symbol) (tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"} or timestamp(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"}))) and ((time() - (tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"} or timestamp(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"}))) <= 120)))",
           "legendFormat": "{{symbol}} \u00b7 {{calibrated_category}}",
           "instant": true,
           "refId": "A"
@@ -757,7 +757,7 @@
       },
       "targets": [
         {
-          "expr": "topk(8, max by (symbol, session) ((tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"} and on(symbol, session) (timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"}) == on(symbol) group_left max by (symbol) (timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"}))) and ((time() - timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"})) <= 120))))",
+          "expr": "topk(8, max by (symbol, session) (tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"} and (timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"}) == on(symbol) group_left() max by (symbol) (timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"}))) and ((time() - timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"})) <= 120)))",
           "legendFormat": "RVOL \u00b7 {{symbol}} ({{session}})",
           "refId": "A"
         },

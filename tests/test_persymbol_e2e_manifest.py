@@ -546,7 +546,7 @@ def test_build_persymbol_script_has_zero_ast_grep_or_custom_ui_violations() -> N
     assert json.loads(proc.stdout or "[]") == []
 
 
-def test_grafana_dashboards_templating_and_justfile_persymbol_wiring() -> None:
+def test_grafana_dashboards_templating_and_justfile_persymbol_wiring(tmp_path: Path) -> None:
     sim_dash = json.loads(
         (
             REPO_ROOT
@@ -640,6 +640,9 @@ def test_grafana_dashboards_templating_and_justfile_persymbol_wiring() -> None:
     loki_panels = [p for p in ps_panels if (p.get("datasource") or {}).get("uid") == "tier0-loki"]
     assert len(loki_panels) == 1
     assert "$symbol" in loki_panels[0]["targets"][0]["expr"]
+    _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cover(
+        tmp_path / "w87_grafana"
+    )
 
 
 def test_persymbol_manifest_ingests_h111_h112_autoreverse_and_mlflow_links(
@@ -1880,12 +1883,12 @@ def test_persymbol_e2e_manifest_nonzero_distinct_counts_with_s5_and_duckdb_repla
     assert rows_df.filter(pl.col("postwall_observational")).height == 0
 
 
-def test_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cover(
+def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cover(
     tmp_path: Path,
 ) -> None:
     """P1-6 & P2-3: freshness guards, gap visibility, >100 autoscale, and broker cover."""
     import math
-    from datetime import UTC, datetime
+    from datetime import UTC, datetime, timedelta
 
     from tier0_sota.live import performance as perf
 
@@ -1909,9 +1912,13 @@ def test_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cover(
         for target in panel["targets"]:
             assert "<= 120" in target["expr"], f"Panel {pid} missing 120s freshness guard"
 
-    # P1-6: Panel 8 uses latest batch per symbol (no duplicate old/new category rows)
+    # P1-6: Panel 8 & 9 avoid many-to-many `and on(...)` collisions & dedup by latest batch/symbol
     p8_expr = ord_panels[8]["targets"][0]["expr"]
-    assert "on(symbol) group_left max by (symbol)" in p8_expr
+    assert "and on(symbol," not in p8_expr
+    assert "tier0_momentum_batch_epoch_seconds" in p8_expr
+    assert "on(symbol) group_left() max by (symbol)" in p8_expr
+    p9_expr_a = ord_panels[9]["targets"][0]["expr"]
+    assert "and on(symbol," not in p9_expr_a
     # P2-3: Panel 8 autoscales above 100 (no max=100 saturation)
     assert "max" not in ord_panels[8]["fieldConfig"]["defaults"]
 
@@ -1921,9 +1928,10 @@ def test_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cover(
     assert "Broker Cover Ratio" in p11_legends
     assert "tier0_paper_farm_broker_protected_shares_ratio" in json.dumps(ord_panels[11]["targets"])
 
-    # Verify performance.py emits NaN for broker cover when proof is absent
+    # Verify performance.py emits physically isolated pure-PAPER projection, batch epoch, and NaN
+    # when broker cover proof is absent/stale/contradictory.
     manifests = tmp_path / "manifests"
-    manifests.mkdir()
+    manifests.mkdir(parents=True)
     now_dt = datetime.now(UTC)
     agg = perf.PaperPerformanceAggregator(manifests)
     m_absent = agg.aggregate(now_utc=now_dt)
@@ -1940,15 +1948,115 @@ def test_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cover(
     assert "live_1share_performance" not in pure_paper
     assert "live_lane_performance" not in pure_paper
 
-    reg_absent, _ = perf.export_prometheus_metrics(m_absent)
-    samples_absent = {
-        s.name: s.value
-        for mf in reg_absent.collect()
-        for s in mf.samples
-        if s.name == "tier0_paper_farm_broker_protected_shares_ratio"
-    }
-    assert math.isnan(samples_absent["tier0_paper_farm_broker_protected_shares_ratio"])
+    def _collect_broker_cov(m_doc: dict[str, Any]) -> tuple[float, float]:
+        reg, _ = perf.export_prometheus_metrics(m_doc)
+        vals = {
+            s.name: s.value
+            for mf in reg.collect()
+            for s in mf.samples
+            if s.name
+            in {
+                "tier0_paper_farm_broker_protected_shares_ratio",
+                "tier0_paper_farm_broker_unprotected_shares_count",
+            }
+        }
+        return (
+            vals["tier0_paper_farm_broker_protected_shares_ratio"],
+            vals["tier0_paper_farm_broker_unprotected_shares_count"],
+        )
 
+    r_abs, u_abs = _collect_broker_cov(m_absent)
+    assert math.isnan(r_abs) and math.isnan(u_abs)
+
+    # Stale (>180s) broker coverage -> NaN
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": (now_dt - timedelta(minutes=20)).isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "position_shares_total": 10,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": 0.0,
+                "all_shares_protected": True,
+                "accounts_not_read": [],
+                "orders_unreadable_accounts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_stale, u_stale = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert math.isnan(r_stale) and math.isnan(u_stale)
+
+    # Contradictory (unprot=0 but all_shares_protected=False) -> NaN
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "position_shares_total": 10,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": 0.0,
+                "all_shares_protected": False,
+                "accounts_not_read": [],
+                "orders_unreadable_accounts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_contra, u_contra = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert math.isnan(r_contra) and math.isnan(u_contra)
+
+    # Fractional uncovered (0 whole + 0.25 fractional + all_shares_protected=False) -> ratio=0.0
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "position_shares_total": 0,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": "0.25",
+                "all_shares_protected": False,
+                "accounts_not_read": [],
+                "orders_unreadable_accounts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_frac, u_frac = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert r_frac == pytest.approx(0.0) and u_frac == pytest.approx(0.25)
+
+    # True zero open positions (all_shares_protected=True) -> ratio=1.0, unprot=0.0
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "position_shares_total": 0,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": 0.0,
+                "all_shares_protected": True,
+                "accounts_not_read": [],
+                "orders_unreadable_accounts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_zero, u_zero = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert r_zero == pytest.approx(1.0) and u_zero == pytest.approx(0.0)
+
+    # Partial coverage (10 shares, 2 unprotected) -> ratio=0.8, unprot=2.0
     (manifests / "lossless_coverage_manifest.json").write_text(
         json.dumps(
             {
@@ -1968,11 +2076,214 @@ def test_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cover(
         encoding="utf-8",
     )
     m_present = agg.aggregate(now_utc=now_dt)
-    reg_present, _ = perf.export_prometheus_metrics(m_present)
-    samples_present = {
-        s.name: s.value
-        for mf in reg_present.collect()
-        for s in mf.samples
-        if s.name == "tier0_paper_farm_broker_protected_shares_ratio"
+    r_part, u_part = _collect_broker_cov(m_present)
+    assert r_part == pytest.approx(0.8) and u_part == pytest.approx(2.0)
+
+    # P1-6 strict hardening: 175s (>120s), invalid frac, hidden IBKR gap, stale movers
+    cov_175 = {
+        "schema_version": "tier0.lossless-coverage.v1",
+        "generated_at_utc": (now_dt - timedelta(seconds=175)).isoformat(),
+        "environment": "PAPER",
+        "paper_only": True,
+        "complete": True,
+        "position_shares_total": 10,
+        "unprotected_shares_count": 0,
+        "fractional_unprotected_qty": 0.0,
+        "all_shares_protected": True,
+        "accounts_not_read": [],
+        "orders_unreadable_accounts": [],
     }
-    assert samples_present["tier0_paper_farm_broker_protected_shares_ratio"] == pytest.approx(0.8)
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(cov_175), encoding="utf-8"
+    )
+    r_175, _ = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert math.isnan(r_175)
+
+    cov_bad_frac = {
+        **cov_175,
+        "generated_at_utc": now_dt.isoformat(),
+        "fractional_unprotected_qty": "not-a-number",
+    }
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(cov_bad_frac), encoding="utf-8"
+    )
+    r_badf, _ = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert math.isnan(r_badf)
+
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps({**cov_bad_frac, "fractional_unprotected_qty": 0.0}), encoding="utf-8"
+    )
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_dt.isoformat(),
+                "unprotected_shares_count_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "account_alias": "IBKR_DU_4002",
+                "account_id": "DU4002",
+                "unprotected_shares_count": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_ibkr_gap, _ = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert math.isnan(r_ibkr_gap)
+    (manifests / "ibkr_du_4002_live_automation_status.json").unlink()
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "position_shares_total": 10,
+                "unprotected_shares_count": 2,
+                "fractional_unprotected_qty": 0.0,
+                "all_shares_protected": False,
+                "accounts_not_read": [],
+                "orders_unreadable_accounts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # P1-6 stale 2h-old momentum movers rejected from tv_half_auto & Prometheus export
+    (manifests / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": (now_dt - timedelta(hours=2)).isoformat(),
+                "entries": [{"symbol": "OLDM", "session": "RTH", "score": 150.0, "rvol": 4.0}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_stale_mom = agg.aggregate(now_utc=now_dt)
+    assert m_stale_mom["tv_half_auto"]["momentum_movers"] == []
+    assert m_stale_mom["tv_half_auto"]["momentum_stale"] is True
+    (manifests / "live_whole_market_movers_manifest.json").unlink()
+
+    # P1-1 symlink to LIVE lane status MUST NOT leak into paper_lanes_only_performance
+    live_src = manifests / "_live_secret.json"
+    live_src.write_text(
+        json.dumps({"environment": "LIVE", "paper_only": False, "equity": 777.25}),
+        encoding="utf-8",
+    )
+    sym_pa1 = manifests / "alpaca_pa1_live_automation_status.json"
+    sym_pa1.symlink_to(live_src)
+    agg.aggregate(now_utc=now_dt)
+    proj = json.loads(
+        (manifests / "paper_lanes_only_performance_manifest.json").read_text(encoding="utf-8")
+    )
+    assert proj["paper_only"] is False
+    assert proj["provenance_verified"] is False
+    assert proj["per_lane"]["ALPACA_PA1"]["equity"] is None
+    assert proj["per_lane"]["ALPACA_PA1"]["status_provenance_verified"] is False
+    sym_pa1.unlink()
+    live_src.unlink()
+
+    # P1-6 & P2-3: Verify momentum batch_epoch_seconds emission, per-symbol dedup, and >100 scores
+    m_present["tv_half_auto"]["momentum_movers"] = [
+        {
+            "symbol": "NVDA",
+            "calibrated_category": "B",
+            "session": "RTH",
+            "score": 160.0,
+            "rvol": 5.0,
+        },
+        {
+            "symbol": "NVDA",
+            "calibrated_category": "A",
+            "session": "RTH",
+            "score": 140.0,
+            "rvol": 4.0,
+        },
+        {
+            "symbol": "AMD",
+            "calibrated_category": "A",
+            "session": "RTH",
+            "score": 120.0,
+            "rvol": 3.0,
+        },
+    ]
+    reg_mom, _ = perf.export_prometheus_metrics(m_present)
+    score_samples = [
+        (s.labels, s.value)
+        for mf in reg_mom.collect()
+        for s in mf.samples
+        if s.name == "tier0_momentum_top_score"
+    ]
+    epoch_samples = [
+        (s.labels, s.value)
+        for mf in reg_mom.collect()
+        for s in mf.samples
+        if s.name == "tier0_momentum_batch_epoch_seconds"
+    ]
+    assert len(score_samples) == 2
+    by_sym = {lbl["symbol"]: val for lbl, val in score_samples}
+    assert by_sym == {"NVDA": 160.0, "AMD": 120.0}
+    assert by_sym["NVDA"] > by_sym["AMD"] > 100.0
+    expected_epoch = datetime.fromisoformat(m_present["generated_at_utc"]).timestamp()
+    assert len(epoch_samples) == 2
+    assert all(val == pytest.approx(expected_epoch, abs=1e-3) for _, val in epoch_samples)
+
+    # Evaluate Panel 8 PromQL dedup + freshness semantics against OTel 5m stale-category ghost case
+    eval_now = now_dt.timestamp()
+    series_pool = [
+        # Stale category A (score 140) cached in OTel Collector 90s ago, scraped at eval_now
+        {
+            "symbol": "NVDA",
+            "calibrated_category": "A",
+            "session": "RTH",
+            "score": 140.0,
+            "batch_ts": eval_now - 90.0,
+        },
+        # Current category B (score 20) emitted at eval_now
+        {
+            "symbol": "NVDA",
+            "calibrated_category": "B",
+            "session": "RTH",
+            "score": 20.0,
+            "batch_ts": eval_now,
+        },
+        # Stale >120s symbol (t - 20m) must be excluded completely
+        {
+            "symbol": "OLD",
+            "calibrated_category": "A",
+            "session": "RTH",
+            "score": 199.0,
+            "batch_ts": eval_now - 1200.0,
+        },
+        # Scores > 100 retained unclipped
+        {
+            "symbol": "AMD",
+            "calibrated_category": "A",
+            "session": "RTH",
+            "score": 120.0,
+            "batch_ts": eval_now,
+        },
+        {
+            "symbol": "SMCI",
+            "calibrated_category": "A",
+            "session": "RTH",
+            "score": 160.0,
+            "batch_ts": eval_now,
+        },
+    ]
+    max_ts_by_sym: dict[str, float] = {}
+    for s in series_pool:
+        sym = str(s["symbol"])
+        max_ts_by_sym[sym] = max(max_ts_by_sym.get(sym, -1.0), float(s["batch_ts"]))
+    selected = [
+        s
+        for s in series_pool
+        if float(s["batch_ts"]) == max_ts_by_sym[str(s["symbol"])]
+        and (eval_now - float(s["batch_ts"])) <= 120.0
+    ]
+    assert [(s["symbol"], s["calibrated_category"], s["score"]) for s in selected] == [
+        ("NVDA", "B", 20.0),
+        ("AMD", "A", 120.0),
+        ("SMCI", "A", 160.0),
+    ]

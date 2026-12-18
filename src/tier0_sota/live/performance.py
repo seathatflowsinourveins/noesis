@@ -137,13 +137,52 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _read_json_safe(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
+    """Read a regular non-symlink JSON object fail-closed."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        if path.is_symlink() or not path.is_file():
+            return {}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            raw = json.loads(fh.read())
         return raw if isinstance(raw, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
         return {}
+
+
+def _is_unsafe_paper_source_doc(
+    path: Path,
+    doc: Mapping[str, Any],
+    *,
+    expected_account: str | None = None,
+) -> bool:
+    """Return True when a status/source path is a symlink or carries LIVE/mixed flags."""
+    if path.is_symlink():
+        return True
+    if not doc:
+        return False
+    if (
+        ("paper_only" in doc and doc.get("paper_only") is not True)
+        or ("live_execution_enabled" in doc and doc.get("live_execution_enabled") is not False)
+        or ("order_eligible" in doc and doc.get("order_eligible") is not False)
+    ):
+        return True
+    env_val = doc.get("environment")
+    if env_val is not None and str(env_val).strip().upper() != "PAPER":
+        return True
+    for k in doc:
+        kl = str(k).lower()
+        if "live_tier1" in kl or "tier1_live" in kl or "357054653" in kl:
+            return True
+    if expected_account is not None:
+        for acct_k in ("account", "account_alias"):
+            val = doc.get(acct_k)
+            if val is not None and str(val).strip() and str(val).strip() != expected_account:
+                return True
+        acct_id_val = str(doc.get("account_id") or "").strip()
+        if acct_id_val == "357054653":
+            return True
+    return False
 
 
 def _percentile_decimal(values: list[Decimal], quantile: Decimal) -> Decimal:
@@ -1532,8 +1571,11 @@ def _collect_executed_tv_alert_ids(
     return executed
 
 
-def _collect_tv_half_auto_telemetry(manifest_dir: Path) -> dict[str, Any]:
+def _collect_tv_half_auto_telemetry(
+    manifest_dir: Path, *, now_utc: datetime | None = None
+) -> dict[str, Any]:
     """Read TV Half-Auto pack, compounding manifest, movers & DuckDB audit (semi_auto=False)."""
+    ref_now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     pack_dir = manifest_dir / "tv_sota_pack"
     tickets_doc = _read_json_safe(pack_dir / "live_half_auto_tickets.json")
     compounding_doc = _read_json_safe(pack_dir / "tv_compounding_manifest.json")
@@ -1576,11 +1618,36 @@ def _collect_tv_half_auto_telemetry(manifest_dir: Path) -> dict[str, Any]:
     s_items = (
         [s for s in standby_list if isinstance(s, dict)] if isinstance(standby_list, list) else []
     )
-    m_items = (
+    m_items_raw = (
         [m for m in movers_entries if isinstance(m, dict)]
         if isinstance(movers_entries, list)
         else []
     )
+    movers_obs_raw = movers_doc.get("generated_at_utc") or movers_doc.get("as_of_utc")
+    movers_obs_ts = _parse_receipt_iso_utc(movers_obs_raw) if movers_obs_raw is not None else None
+    movers_obs_fresh = (
+        movers_obs_ts is not None and -60.0 <= (ref_now.timestamp() - movers_obs_ts) <= 120.0
+    )
+    movers_obs_iso = (
+        str(movers_obs_raw).strip()
+        if movers_obs_fresh and isinstance(movers_obs_raw, str)
+        else None
+    )
+    m_items: list[dict[str, Any]] = []
+    if movers_obs_fresh:
+        for m in m_items_raw:
+            row_ts_raw = (
+                m.get("observed_at_utc")
+                or m.get("as_of_utc")
+                or m.get("generated_at_utc")
+                or m.get("bar_close_utc")
+                or m.get("ts")
+            )
+            if row_ts_raw is not None:
+                row_ts = _parse_receipt_iso_utc(row_ts_raw)
+                if row_ts is None or not (-60.0 <= (ref_now.timestamp() - row_ts) <= 120.0):
+                    continue
+            m_items.append(m)
     tickets_n = len(t_items)
     standby_n = len(s_items)
     scan_n = len(scan_list) if isinstance(scan_list, list) else 0
@@ -1720,11 +1787,24 @@ def _collect_tv_half_auto_telemetry(manifest_dir: Path) -> dict[str, Any]:
             else row.get("rvol")
         )
         trf_raw = row.get("darkpool_trf_ratio")
+        row_obs_raw = (
+            row.get("observed_at_utc")
+            or row.get("as_of_utc")
+            or row.get("generated_at_utc")
+            or row.get("bar_close_utc")
+            or row.get("ts")
+        )
+        row_obs_iso = (
+            str(row_obs_raw).strip()
+            if isinstance(row_obs_raw, str) and row_obs_raw.strip()
+            else movers_obs_iso
+        )
         momentum_movers.append(
             {
                 "symbol": sym,
                 "calibrated_category": cat,
                 "session": sess_lbl,
+                "observed_at_utc": row_obs_iso,
                 "score": float(score_raw)
                 if isinstance(score_raw, (int, float)) and not isinstance(score_raw, bool)
                 else 0.0,
@@ -1789,6 +1869,8 @@ def _collect_tv_half_auto_telemetry(manifest_dir: Path) -> dict[str, Any]:
             1 for m in m_items if m.get("extreme_mover_eligible") is True
         ),
         "momentum_movers": momentum_movers,
+        "momentum_observed_at_utc": movers_obs_iso,
+        "momentum_stale": bool(m_items_raw and not momentum_movers),
         "momentum_ignition_count": momentum_ignition_n,
         "momentum_climax_reversal_count": momentum_climax_n,
         "macro_regime": macro_regime,
@@ -2133,6 +2215,11 @@ def _collect_paper_broker_coverage_metrics(
     manifest_dir: Path, *, now_utc: datetime | None = None
 ) -> dict[str, Any]:
     """Read current PAPER broker share coverage from lossless_coverage_manifest.json."""
+    fail = {
+        "verified": False,
+        "broker_protected_shares_ratio": None,
+        "broker_unprotected_shares_count": None,
+    }
     doc = _read_json_safe(manifest_dir / "lossless_coverage_manifest.json")
     now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     gen_ts = (
@@ -2143,32 +2230,89 @@ def _collect_paper_broker_coverage_metrics(
         not isinstance(doc, Mapping)
         or doc.get("schema_version") != "tier0.lossless-coverage.v1"
         or doc.get("paper_only") is not True
+        or doc.get("live_execution_enabled", False) is not False
         or doc.get("environment") != "PAPER"
         or doc.get("complete") is not True
         or age is None
-        or not (-60.0 <= age <= 180.0)
+        or not (-60.0 <= age <= 120.0)
         or bool(doc.get("accounts_not_read"))
         or bool(doc.get("orders_unreadable_accounts"))
     ):
-        return {
-            "verified": False,
-            "broker_protected_shares_ratio": None,
-            "broker_unprotected_shares_count": None,
-        }
+        return fail
     total_whole = _live_quantity(doc.get("position_shares_total"))
     unprot_whole = _live_quantity(doc.get("unprotected_shares_count"))
+    has_frac = (
+        "fractional_unprotected_qty" in doc and doc.get("fractional_unprotected_qty") is not None
+    )
     frac_unprot = _live_quantity(doc.get("fractional_unprotected_qty"))
     all_prot = doc.get("all_shares_protected")
-    if total_whole is None or unprot_whole is None or not isinstance(all_prot, bool):
-        return {
-            "verified": False,
-            "broker_protected_shares_ratio": None,
-            "broker_unprotected_shares_count": None,
-        }
+    if (
+        total_whole is None
+        or total_whole < 0.0
+        or unprot_whole is None
+        or unprot_whole < 0.0
+        or (has_frac and (frac_unprot is None or frac_unprot < 0.0))
+        or not isinstance(all_prot, bool)
+    ):
+        return fail
     frac_val = frac_unprot if frac_unprot is not None else 0.0
     unprot_total = unprot_whole + frac_val
+    if unprot_whole > total_whole or (unprot_total == 0.0) != all_prot:
+        return fail
+    if "share_protection_table" in doc and doc.get("share_protection_table") is not None:
+        table = doc.get("share_protection_table")
+        if not isinstance(table, list):
+            return fail
+        row_unprot_sum = 0.0
+        for row in table:
+            if not isinstance(row, Mapping):
+                return fail
+            rw = _live_quantity(row.get("whole_shares", 0))
+            ru = _live_quantity(row.get("unprotected_shares", 0))
+            has_rf = (
+                "fractional_unprotected_qty" in row
+                and row.get("fractional_unprotected_qty") is not None
+            )
+            rf = _live_quantity(row.get("fractional_unprotected_qty"))
+            if (
+                rw is None
+                or rw < 0.0
+                or ru is None
+                or ru < 0.0
+                or ru > rw
+                or (has_rf and (rf is None or rf < 0.0))
+            ):
+                return fail
+            row_unprot_sum += ru + (rf if rf is not None else 0.0)
+        if row_unprot_sum > 0.0 and (all_prot or row_unprot_sum > unprot_total + 1e-9):
+            return fail
+    ibkr_path = manifest_dir / "ibkr_du_4002_live_automation_status.json"
+    if ibkr_path.exists() or ibkr_path.is_symlink():
+        ibkr_doc = _read_json_safe(ibkr_path)
+        if not ibkr_doc or _is_unsafe_paper_source_doc(
+            ibkr_path, ibkr_doc, expected_account=IBKR_PAPER_ACCOUNT
+        ):
+            return fail
+        ibkr_ts_raw = ibkr_doc.get("unprotected_shares_count_at_utc") or ibkr_doc.get(
+            "generated_at_utc"
+        )
+        ibkr_ts = _parse_receipt_iso_utc(ibkr_ts_raw)
+        if (
+            ibkr_ts is None
+            or not (-60.0 <= (now.timestamp() - ibkr_ts) <= 120.0)
+            or ibkr_doc.get("paper_only") is not True
+            or ibkr_doc.get("live_execution_enabled", False) is not False
+            or ibkr_doc.get("native_submitter_wired", True) is not True
+        ):
+            return fail
+        if "unprotected_shares_count" in ibkr_doc:
+            ibkr_unprot = _live_quantity(ibkr_doc.get("unprotected_shares_count"))
+            if ibkr_unprot is None or ibkr_unprot < 0.0:
+                return fail
+            if ibkr_unprot > 0.0 and (unprot_total == 0.0 or ibkr_unprot > unprot_total + 1e-9):
+                return fail
     if total_whole == 0.0 and unprot_total == 0.0:
-        ratio: float | None = 1.0 if all_prot else 0.0
+        ratio: float | None = 1.0
     elif (total_whole + frac_val) > 0.0:
         denom = total_whole + frac_val
         ratio = round(max(0.0, min(1.0, (denom - unprot_total) / denom)), 6)
@@ -3002,7 +3146,12 @@ class PaperPerformanceAggregator:
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         ref_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
         slug = account.lower()
-        status = _read_json_safe(self.manifest_dir / f"{slug}_live_automation_status.json")
+        status_path = self.manifest_dir / f"{slug}_live_automation_status.json"
+        raw_status = _read_json_safe(status_path)
+        status_tainted = _is_unsafe_paper_source_doc(
+            status_path, raw_status, expected_account=account
+        )
+        status = {} if status_tainted else raw_status
         today_et = ref_now.astimezone(_NY_TZ).date()
         duck = _read_duckdb_counts(self._resolve_duckdb_path(account), today_et)
         default_lane = (
@@ -3210,7 +3359,8 @@ class PaperPerformanceAggregator:
             "venue_profile": str(status.get("venue_profile") or default_vp),
             "rate_budget_max_rpm": int(status.get("rate_budget_max_rpm") or default_rpm),
             "exit_reserve_rpm": int(status.get("exit_reserve_rpm") or default_res),
-            "paper_only": True,
+            "paper_only": not status_tainted,
+            "status_provenance_verified": not status_tainted,
             "live_execution_enabled": False,
             "equity": equity_val,
             "cash": cash_val,
@@ -3557,8 +3707,11 @@ class PaperPerformanceAggregator:
             "submitted_vs_filled_ratio": tca_summary["submitted_vs_filled_ratio"],
         }
         now_iso = datetime.now(UTC).isoformat()
-        tv_half_auto = _collect_tv_half_auto_telemetry(self.manifest_dir)
-        worker = _read_json_safe(self.manifest_dir / "paper_farm_execution_status.json")
+        tv_half_auto = _collect_tv_half_auto_telemetry(self.manifest_dir, now_utc=ref_now)
+        worker_path = self.manifest_dir / "paper_farm_execution_status.json"
+        raw_worker = _read_json_safe(worker_path)
+        worker_tainted = _is_unsafe_paper_source_doc(worker_path, raw_worker)
+        worker = {} if worker_tainted else raw_worker
         heartbeat = worker.get("generated_at_utc", "")
         try:
             age = (datetime.now(UTC) - datetime.fromisoformat(heartbeat)).total_seconds()
@@ -3576,7 +3729,12 @@ class PaperPerformanceAggregator:
             sym_val = str(pos.get("symbol") or "").strip().upper()
             if acct_key and sym_val:
                 active_by_acct.setdefault(acct_key, []).append(sym_val)
-        ibkr = _read_json_safe(self.manifest_dir / "ibkr_du_4002_live_automation_status.json")
+        ibkr_path = self.manifest_dir / "ibkr_du_4002_live_automation_status.json"
+        raw_ibkr = _read_json_safe(ibkr_path)
+        ibkr_tainted = _is_unsafe_paper_source_doc(
+            ibkr_path, raw_ibkr, expected_account=IBKR_PAPER_ACCOUNT
+        )
+        ibkr = {} if ibkr_tainted else raw_ibkr
         ibkr_tcp_ok = ibkr.get("tcp_reachable") is True
         ibkr_ready = ibkr.get("ready") is True
         ibkr_hb_raw = ibkr.get("worker_heartbeat_utc")
@@ -3776,12 +3934,19 @@ class PaperPerformanceAggregator:
                 ", ".join(combined_completeness["realized_pnl_completeness_blockers"]),
             )
 
+        all_paper_lanes_verified = (
+            not worker_tainted
+            and not ibkr_tainted
+            and all(m.get("status_provenance_verified") is True for m in lanes.values())
+        )
+        combined["provenance_verified"] = all_paper_lanes_verified
         # Publish physically isolated PAPER-only projection before any LIVE reads/enrichment.
         paper_only_projection: dict[str, Any] = {
             "schema_version": PAPER_LANES_ONLY_PERFORMANCE_SCHEMA,
             "generated_at_utc": now_iso,
-            "environment": "PAPER",
-            "paper_only": True,
+            "environment": "PAPER" if all_paper_lanes_verified else "UNVERIFIED",
+            "paper_only": all_paper_lanes_verified,
+            "provenance_verified": all_paper_lanes_verified,
             "live_execution_enabled": False,
             "order_eligible": False,
             "per_lane": {acct: dict(lanes[acct]) for acct in lanes if acct in ALL_FARM_ACCOUNTS},
@@ -4530,6 +4695,12 @@ def export_prometheus_metrics(
         ("symbol", "calibrated_category", "session"),
         registry=reg,
     )
+    g_mom_batch_epoch = Gauge(
+        "tier0_momentum_batch_epoch_seconds",
+        "Unix epoch timestamp of the scanner batch that emitted this momentum score",
+        ("symbol", "calibrated_category", "session"),
+        registry=reg,
+    )
     g_mom_rvol = Gauge(
         "tier0_momentum_rvol",
         "Same-session normalized relative volume (RVOL) for ranked momentum symbols",
@@ -4542,26 +4713,45 @@ def export_prometheus_metrics(
         ("symbol",),
         registry=reg,
     )
-    for mover in tv_doc.get("momentum_movers") or ():
-        if not isinstance(mover, dict) or not mover.get("symbol"):
-            continue
-        sym_l = str(mover["symbol"]).strip().upper()
-        cat_l = str(mover.get("calibrated_category") or "UNKNOWN").strip().upper()
-        sess_l = str(mover.get("session") or "CLOSED").strip().upper()
-        g_mom_score.labels(sym_l, cat_l, sess_l).set(float(mover.get("score") or 0.0))
-        g_mom_rvol.labels(sym_l, sess_l).set(float(mover.get("rvol") or 0.0))
-        if isinstance(mover.get("darkpool_trf_ratio"), (int, float)):
-            g_mom_trf.labels(sym_l).set(float(mover["darkpool_trf_ratio"]))
+    mom_batch_ts = _parse_receipt_iso_utc(manifest.get("generated_at_utc"))
+    if mom_batch_ts is None:
+        mom_batch_ts = datetime.now(UTC).timestamp()
+    seen_mom_syms: set[str] = set()
+    if tv_doc.get("momentum_stale") is not True:
+        for mover in tv_doc.get("momentum_movers") or ():
+            if not isinstance(mover, dict) or not mover.get("symbol"):
+                continue
+            obs_raw = (
+                mover.get("observed_at_utc")
+                or mover.get("as_of_utc")
+                or mover.get("ts")
+                or tv_doc.get("momentum_observed_at_utc")
+            )
+            obs_ts = _parse_receipt_iso_utc(obs_raw) if obs_raw is not None else mom_batch_ts
+            if obs_ts is None or not (-60.0 <= (mom_batch_ts - obs_ts) <= 120.0):
+                continue
+            sym_l = str(mover["symbol"]).strip().upper()
+            if not sym_l or sym_l in seen_mom_syms:
+                continue
+            seen_mom_syms.add(sym_l)
+            cat_l = str(mover.get("calibrated_category") or "UNKNOWN").strip().upper()
+            sess_l = str(mover.get("session") or "CLOSED").strip().upper()
+            g_mom_score.labels(sym_l, cat_l, sess_l).set(float(mover.get("score") or 0.0))
+            g_mom_batch_epoch.labels(sym_l, cat_l, sess_l).set(float(obs_ts))
+            g_mom_rvol.labels(sym_l, sess_l).set(float(mover.get("rvol") or 0.0))
+            if isinstance(mover.get("darkpool_trf_ratio"), (int, float)):
+                g_mom_trf.labels(sym_l).set(float(mover["darkpool_trf_ratio"]))
+    mom_stale_flag = tv_doc.get("momentum_stale") is True
     Gauge(
         "tier0_momentum_ignition_count",
         "Count of live PREMARKET_CATALYST_LEADER / SUDDEN_VOLUME_IGNITION / DARKPOOL movers",
         registry=reg,
-    ).set(float(tv_doc.get("momentum_ignition_count") or 0))
+    ).set(0.0 if mom_stale_flag else float(tv_doc.get("momentum_ignition_count") or 0))
     Gauge(
         "tier0_momentum_climax_reversal_count",
         "Count of live PARABOLIC_CLIMAX_SHORT_REVERSAL / peak_confirmed movers",
         registry=reg,
-    ).set(float(tv_doc.get("momentum_climax_reversal_count") or 0))
+    ).set(0.0 if mom_stale_flag else float(tv_doc.get("momentum_climax_reversal_count") or 0))
 
     g_pos_tier = Gauge(
         "tier0_position_profit_lock_tier",
@@ -5221,29 +5411,55 @@ def record_otel_metrics(
             g_live_util_pct_ot.set(util_v, {"account": acct_lbl})
 
         g_mom_score_ot = meter.create_gauge("tier0.momentum.top_score", unit="")
+        g_mom_batch_epoch_ot = meter.create_gauge("tier0.momentum.batch_epoch_seconds", unit="")
         g_mom_rvol_ot = meter.create_gauge("tier0.momentum.rvol", unit="")
         g_mom_trf_ot = meter.create_gauge("tier0.momentum.darkpool_trf_ratio", unit="")
-        for mover in tv_doc.get("momentum_movers") or ():
-            if not isinstance(mover, dict) or not mover.get("symbol"):
-                continue
-            sym_l = str(mover["symbol"]).strip().upper()
-            cat_l = str(mover.get("calibrated_category") or "UNKNOWN").strip().upper()
-            sess_l = str(mover.get("session") or "CLOSED").strip().upper()
-            g_mom_score_ot.set(
-                float(mover.get("score") or 0.0),
-                {"symbol": sym_l, "calibrated_category": cat_l, "session": sess_l},
-            )
-            g_mom_rvol_ot.set(
-                float(mover.get("rvol") or 0.0),
-                {"symbol": sym_l, "session": sess_l},
-            )
-            if isinstance(mover.get("darkpool_trf_ratio"), (int, float)):
-                g_mom_trf_ot.set(float(mover["darkpool_trf_ratio"]), {"symbol": sym_l})
+        mom_batch_ts_ot = _parse_receipt_iso_utc(manifest.get("generated_at_utc"))
+        if mom_batch_ts_ot is None:
+            mom_batch_ts_ot = (now_utc or datetime.now(UTC)).timestamp()
+        seen_mom_syms_ot: set[str] = set()
+        if tv_doc.get("momentum_stale") is not True:
+            for mover in tv_doc.get("momentum_movers") or ():
+                if not isinstance(mover, dict) or not mover.get("symbol"):
+                    continue
+                obs_raw = (
+                    mover.get("observed_at_utc")
+                    or mover.get("as_of_utc")
+                    or mover.get("ts")
+                    or tv_doc.get("momentum_observed_at_utc")
+                )
+                obs_ts_ot = (
+                    _parse_receipt_iso_utc(obs_raw) if obs_raw is not None else mom_batch_ts_ot
+                )
+                if obs_ts_ot is None or not (-60.0 <= (mom_batch_ts_ot - obs_ts_ot) <= 120.0):
+                    continue
+                sym_l = str(mover["symbol"]).strip().upper()
+                if not sym_l or sym_l in seen_mom_syms_ot:
+                    continue
+                seen_mom_syms_ot.add(sym_l)
+                cat_l = str(mover.get("calibrated_category") or "UNKNOWN").strip().upper()
+                sess_l = str(mover.get("session") or "CLOSED").strip().upper()
+                g_mom_score_ot.set(
+                    float(mover.get("score") or 0.0),
+                    {"symbol": sym_l, "calibrated_category": cat_l, "session": sess_l},
+                )
+                g_mom_batch_epoch_ot.set(
+                    float(obs_ts_ot),
+                    {"symbol": sym_l, "calibrated_category": cat_l, "session": sess_l},
+                )
+                g_mom_rvol_ot.set(
+                    float(mover.get("rvol") or 0.0),
+                    {"symbol": sym_l, "session": sess_l},
+                )
+                if isinstance(mover.get("darkpool_trf_ratio"), (int, float)):
+                    g_mom_trf_ot.set(float(mover["darkpool_trf_ratio"]), {"symbol": sym_l})
+        mom_stale_ot = tv_doc.get("momentum_stale") is True
         meter.create_gauge("tier0.momentum.ignition_count", unit="").set(
-            float(tv_doc.get("momentum_ignition_count") or 0), sum_attrs
+            0.0 if mom_stale_ot else float(tv_doc.get("momentum_ignition_count") or 0), sum_attrs
         )
         meter.create_gauge("tier0.momentum.climax_reversal_count", unit="").set(
-            float(tv_doc.get("momentum_climax_reversal_count") or 0), sum_attrs
+            0.0 if mom_stale_ot else float(tv_doc.get("momentum_climax_reversal_count") or 0),
+            sum_attrs,
         )
 
         g_pos_tier_ot = meter.create_gauge("tier0.position.profit_lock_tier", unit="")

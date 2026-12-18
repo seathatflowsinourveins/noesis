@@ -1079,19 +1079,24 @@ def test_finos_wave21_three_endpoints_filters_sorting_and_advisory_invariants(
     assert filtered[0]["below_floor_count"] == 1
     assert filtered[0]["not_stock_count"] == 2
     assert filtered[0]["halted_count"] is filtered[0]["missing_prior_close_count"] is None
+    _assert_paper_apps_mounted_widgets_never_read_live_or_mixed_sources(
+        tmp_path / "mounted_isolation", monkeypatch
+    )
 
 
-def test_paper_apps_mounted_widgets_never_read_live_or_mixed_sources(
+def _assert_paper_apps_mounted_widgets_never_read_live_or_mixed_sources(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Every mounted widget, optionsEndpoint, and WS stream in apps.json avoids LIVE reads."""
+    """Every mounted widget, optionsEndpoint, and WS stream in apps.json avoids LIVE/mixed reads."""
     manifests = tmp_path / "manifests"
     live_dir = tmp_path / "live" / "manifests"
+    tv_pack = manifests / "tv_sota_pack"
     manifests.mkdir(parents=True)
     live_dir.mkdir(parents=True)
+    tv_pack.mkdir(parents=True)
     monkeypatch.setattr(openbb_main, "MANIFEST_DIR", manifests)
     monkeypatch.setattr(openbb_main, "LIVE_MANIFEST_DIR", live_dir)
-    monkeypatch.setattr(openbb_main, "TV_PACK_DIR", manifests / "tv_sota_pack")
+    monkeypatch.setattr(openbb_main, "TV_PACK_DIR", tv_pack)
     monkeypatch.setattr(openbb_main.display_store, "DISPLAY_ROOT", tmp_path / "display_root")
 
     forbidden_names = {
@@ -1099,7 +1104,18 @@ def test_paper_apps_mounted_widgets_never_read_live_or_mixed_sources(
         "paper_farm_live_performance_manifest.json",
         "finos_paper_farm_performance.json",
         "live_lane_performance_manifest.json",
+        "persymbol_e2e_2020_2026_manifest.json",
     }
+    # Populate ALL forbidden/mixed files on disk BEFORE arming spies so Path.is_file() is True.
+    for fname in forbidden_names:
+        payload = {
+            "sentinel": "FORBIDDEN_LIVE_OR_MIXED_READ",
+            "symbol_catalog": [{"value": "LIVEONLY", "label": "LIVEONLY (LiveTier1)"}],
+            "per_symbol_live_tier1": {"LIVEONLY": {"qty": 1}},
+        }
+        (manifests / fname).write_text(json.dumps(payload), encoding="utf-8")
+        (live_dir / fname).write_text(json.dumps(payload), encoding="utf-8")
+
     read_hits: list[str] = []
     orig_read_text = Path.read_text
     orig_read_bytes = Path.read_bytes
@@ -1152,15 +1168,20 @@ def test_paper_apps_mounted_widgets_never_read_live_or_mixed_sources(
         ep = "/" + str(spec["endpoint"]).lstrip("/")
         resp = client.get(ep)
         assert resp.status_code == 200, (wid, ep, resp.text)
+        assert "FORBIDDEN_LIVE_OR_MIXED_READ" not in resp.text
+        assert "LIVEONLY" not in resp.text
         for p in spec.get("params") or []:
             opt_ep = p.get("optionsEndpoint")
             if opt_ep:
                 opt_resp = client.get("/" + str(opt_ep).lstrip("/"))
                 assert opt_resp.status_code == 200, (wid, opt_ep)
+                assert "LiveTier1" not in opt_resp.text
+                assert "LIVEONLY" not in opt_resp.text
         stream_ep = (spec.get("data") or {}).get("streamEndpoint")
         if stream_ep:
             with client.websocket_connect(stream_ep) as ws:
                 frame = ws.receive_json()
                 assert frame.get("op") == "snapshot"
+                assert "FORBIDDEN_LIVE_OR_MIXED_READ" not in json.dumps(frame)
 
     assert read_hits == []

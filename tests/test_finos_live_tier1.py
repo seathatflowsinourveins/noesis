@@ -2267,6 +2267,10 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
             client.get("/apps.json").json(),
         ]
     )
+    _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
+        tmp_path / "w87_pr523_p1", monkeypatch
+    )
+    _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(monkeypatch)
 
 
 def _apply_finos_livegrid_frame(
@@ -4812,7 +4816,7 @@ def _seed_clean_paper_provenance_suite(
     )
 
 
-def test_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
+def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Comprehensive regression tests for PR #523 P1-1, P1-2, P1-4, P1-5, and P2-2."""
@@ -4838,22 +4842,40 @@ def test_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
         assert empty_rows[lid]["protection_status"] == "MANIFEST_UNAVAILABLE"
 
     # P1-1: Static lane L06 short-circuits before manifest I/O & never reads mixed or LIVE files
+    # even when live_tier1_telemetry decoy lives directly inside MANIFEST_DIR.
     (manifests / "paper_farm_live_performance_manifest.json").write_text(
         json.dumps({"live_tier1_telemetry": {"sentinel": "FORBIDDEN"}}), encoding="utf-8"
+    )
+    (manifests / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps({"equity": 777777.0, "sentinel": "FORBIDDEN_IN_MANIFEST_DIR"}),
+        encoding="utf-8",
     )
     (live_dir / "live_account_tier1_telemetry_manifest.json").write_text(
         json.dumps({"equity": 123456.0}), encoding="utf-8"
     )
     opened_files: list[str] = []
     orig_open = main.os.open
+    orig_read_text = Path.read_text
+
+    def _guard_forbidden_file(path_str: str) -> None:
+        if (
+            "paper_farm_live_performance_manifest.json" in path_str
+            or "live_account_tier1_telemetry_manifest.json" in path_str
+            or str(live_dir) in path_str
+        ):
+            raise AssertionError(f"Mixed or LIVE file read attempted: {path_str}")
 
     def _spy_open(p_arg: Any, *args: Any, **kwargs: Any) -> int:
         opened_files.append(str(p_arg))
-        if "paper_farm_live_performance_manifest.json" in str(p_arg) or str(live_dir) in str(p_arg):
-            raise AssertionError(f"Mixed or LIVE file read attempted: {p_arg}")
+        _guard_forbidden_file(str(p_arg))
         return orig_open(p_arg, *args, **kwargs)
 
+    def _spy_rt(self: Path, *args: Any, **kwargs: Any) -> str:
+        _guard_forbidden_file(str(self))
+        return orig_read_text(self, *args, **kwargs)
+
     monkeypatch.setattr(main.os, "open", _spy_open)
+    monkeypatch.setattr(Path, "read_text", _spy_rt)
     l06_rows = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L06"}).json()
     assert len(l06_rows) == 1 and l06_rows[0]["protection_status"] == "KEEP_HARD_LOCKED"
     assert not any("manifests" in f for f in opened_files), (
@@ -4895,7 +4917,40 @@ def test_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     assert tampered["L05"]["protection_status"] == "UNVERIFIED_PROVENANCE"
     assert tampered["L05"]["equity_usd"] is None
 
+    # P1-2: Nested live contamination in summary fails closed
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    nested_bad = json.loads(
+        (manifests / "paper_lanes_only_performance_manifest.json").read_text(encoding="utf-8")
+    )
+    nested_bad["summary"] = {"live_1share_performance": {"account": "ALPACA_LIVE1"}}
+    (manifests / "paper_lanes_only_performance_manifest.json").write_text(
+        json.dumps(nested_bad), encoding="utf-8"
+    )
+    nested_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert nested_rows["L02"]["protection_status"] == "UNVERIFIED_PROVENANCE"
+    assert nested_rows["L02"]["equity_usd"] is None
+
+    # P1-2: IBKR without verified DU identity (missing ibkr status) publishes NO IBKR equity
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    (manifests / "ibkr_du_4002_live_automation_status.json").unlink()
+    no_ibkr_id = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert no_ibkr_id["L05"]["equity_usd"] is None
+    assert no_ibkr_id["L05"]["protection_status"] == "UNKNOWN"
+
+    # P1-2: Symlink inside MANIFEST_DIR pointing to LIVE_MANIFEST_DIR fails closed
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    perf_path = manifests / "paper_lanes_only_performance_manifest.json"
+    live_target = live_dir / "symlink_target_perf.json"
+    live_target.write_text(perf_path.read_text(encoding="utf-8"), encoding="utf-8")
+    perf_path.unlink()
+    perf_path.symlink_to(live_target)
+    sym_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert sym_rows["L02"]["protection_status"] == "UNVERIFIED_PROVENANCE"
+    assert sym_rows["L02"]["equity_usd"] is None
+    perf_path.unlink()
+
     # P1-2: Overlapping MANIFEST_DIR / LIVE_MANIFEST_DIR fails closed
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
     monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", manifests)
     overlap_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
     assert overlap_rows["L02"]["protection_status"] == "UNVERIFIED_PROVENANCE"
@@ -4908,7 +4963,20 @@ def test_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     no_cov = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
     assert no_cov["L03"]["protection_status"] == "UNKNOWN"
 
-    # P1-4: Zero whole + 0.25 fractional uncovered on PA1 -> PROTECTION_GAP
+    # P1-4: all_shares_protected=False + 0.25 frac uncovered (empty table) != PROTECTED
+    _seed_clean_paper_provenance_suite(
+        manifests,
+        now_dt=_RTH,
+        coverage_rows=[],
+        all_protected=False,
+        unprot_whole=0,
+        unprot_frac="0.25",
+        pos_total=0,
+    )
+    empty_tbl_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert empty_tbl_rows["L02"]["protection_status"] == "UNKNOWN"
+
+    # P1-4: Zero whole + 0.25 fractional uncovered on PA1 -> PROTECTION_GAP (PA2 stays PROTECTED)
     _seed_clean_paper_provenance_suite(
         manifests,
         now_dt=_RTH,
@@ -4942,6 +5010,38 @@ def test_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     assert frac_rows["L02"]["adverse_unprotected_shares"] == pytest.approx(0.25)
     assert frac_rows["L03"]["protection_status"] == "PROTECTED"
 
+    # P1-4: Malformed non-canonical account casing in coverage row fails closed (NEVER PROTECTED)
+    _seed_clean_paper_provenance_suite(
+        manifests,
+        now_dt=_RTH,
+        coverage_rows=[
+            {
+                "account": "alpaca_pa1",
+                "symbol": "NVDA",
+                "side": "LONG",
+                "paper_only": True,
+                "environment": "PAPER",
+                "whole_shares": 0,
+                "natively_protected_shares": 0,
+                "synthetically_supervised_shares": 0,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": "0.25",
+                "qty": "0.25",
+                "resting_stop_shares": 0,
+                "orders_readable": True,
+                "mode": "UNPROTECTED",
+            }
+        ],
+        all_protected=False,
+        unprot_whole=0,
+        unprot_frac="0.25",
+        pos_total=0,
+        pa1_open_syms=["NVDA"],
+        exec_positions=[{"account": "ALPACA_PA1", "symbol": "NVDA", "side": "LONG", "qty": 0.25}],
+    )
+    malformed_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert malformed_rows["L02"]["protection_status"] == "UNKNOWN"
+
     # P1-4: Single whole unprotected share on PA1 does not paint PA2 red
     _seed_clean_paper_provenance_suite(
         manifests,
@@ -4973,10 +5073,35 @@ def test_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     )
     gap_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
     assert gap_rows["L02"]["protection_status"] == "PROTECTION_GAP"
+
+    # P1-4: L05 MUST reject BROKER_ORIGINAL_TIME_UNKNOWN & 2h-old copied broker count;
+    # LIVE-enabled execution evidence with active hold MUST fail closed (never PROTECTED).
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    ibkr_p = manifests / "ibkr_du_4002_live_automation_status.json"
+    ibkr_raw = json.loads(ibkr_p.read_text(encoding="utf-8"))
+    ibkr_raw["submitter_telemetry_copied"] = True
+    ibkr_raw.pop("unprotected_shares_count_at_utc", None)
+    ibkr_p.write_text(json.dumps(ibkr_raw), encoding="utf-8")
+    l05_unknown = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L05"}).json()[0]
+    assert l05_unknown["protection_status"] != "PROTECTED"
+    assert "BROKER_ORIGINAL_TIME_UNKNOWN" in l05_unknown["adverse_unverified_reasons"]
+
+    ibkr_raw["unprotected_shares_count_at_utc"] = (_RTH - timedelta(hours=2)).isoformat()
+    ibkr_p.write_text(json.dumps(ibkr_raw), encoding="utf-8")
+    l05_stale_cnt = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L05"}).json()[0]
+    assert l05_stale_cnt["protection_status"] != "PROTECTED"
+
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    exe_p = manifests / "paper_farm_execution_status.json"
+    exe_raw = json.loads(exe_p.read_text(encoding="utf-8"))
+    exe_raw["live_execution_enabled"] = True
+    exe_raw["entry_hold"] = {"held": True, "cause": "TEST_HOLD"}
+    exe_p.write_text(json.dumps(exe_raw), encoding="utf-8")
+    live_held_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert live_held_rows["L02"]["protection_status"] == "UNVERIFIED_PROVENANCE"
     assert gap_rows["L03"]["protection_status"] == "PROTECTED"
 
     # P1-5: Optuna eligibility strict gates
-    # 1) 20 sessions + explicit upstream refusal -> optuna_locked
     valid_dates = [
         "2026-11-02",
         "2026-11-03",
@@ -5008,45 +5133,52 @@ def test_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
         }
         for i in range(30)
     ]
-    (manifests / "alert_after_performance_manifest.json").write_text(
-        json.dumps(
-            {
-                "schema_version": "tier0.alert-after-performance.v1",
-                "paper_only": True,
-                "live_execution_enabled": False,
-                "order_eligible": False,
-                "holdout_rows_opened": 0,
-                "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
-                "compounding_tuning_signals": {
-                    "min_nyse_sessions": 20,
-                    "min_optuna_sample_size": 30,
-                    "optuna_ready": False,
-                    "optuna_refusal_reasons": ["DSR_BELOW_0_95"],
-                    "by_track_signals": {
-                        "TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {
-                            "nyse_sessions_observed": 20,
-                            "usable_denominator": 30,
-                            "coverage_ratio": 1.0,
-                            "cpcv_pbo": 0.1,
-                            "dsr": 0.90,
-                            "spa_p": 0.01,
-                            "optuna_ready": False,
-                            "optuna_refusal_reasons": ["DSR_BELOW_0_95"],
-                            "nyse_calendar_status": "OK",
-                        }
-                    },
+
+    def _write_alert_doc(doc_obj: dict[str, Any]) -> str:
+        (manifests / "alert_after_performance_manifest.json").write_text(
+            json.dumps(doc_obj), encoding="utf-8"
+        )
+        return str(
+            client.get("/tier0/all-lanes-provenance", params={"lane_id": "L07"}).json()[0][
+                "alert_after_maturity"
+            ]
+        )
+
+    # 1) 20 sessions + explicit upstream refusal -> optuna_locked
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": {
+                "min_nyse_sessions": 20,
+                "min_optuna_sample_size": 30,
+                "optuna_ready": False,
+                "optuna_refusal_reasons": ["DSR_BELOW_0_95"],
+                "by_track_signals": {
+                    "TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {
+                        "nyse_sessions_observed": 20,
+                        "usable_denominator": 30,
+                        "coverage_ratio": 1.0,
+                        "cpcv_pbo": 0.1,
+                        "dsr": 0.90,
+                        "spa_p": 0.01,
+                        "optuna_ready": False,
+                        "optuna_refusal_reasons": ["DSR_BELOW_0_95"],
+                        "nyse_calendar_status": "OK",
+                    }
                 },
-                "records": base_records,
-            }
-        ),
-        encoding="utf-8",
+            },
+            "records": base_records,
+        }
     )
-    refused_l07 = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L07"}).json()[0]
-    assert "optuna_locked" in refused_l07["alert_after_maturity"]
 
     # 2) 20 PENDING_OUTCOME rows with invalid date 2026-99-DD -> 0/20, optuna_locked
-    (manifests / "alert_after_performance_manifest.json").write_text(
-        json.dumps(
+    assert (
+        _write_alert_doc(
             {
                 "schema_version": "tier0.alert-after-performance.v1",
                 "paper_only": True,
@@ -5057,15 +5189,174 @@ def test_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
                     for _ in range(20)
                 ],
             }
-        ),
-        encoding="utf-8",
+        )
+        == "0/20 NYSE sessions (graded=0, optuna_locked)"
     )
-    bad_dates_l07 = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L07"}).json()[0]
-    assert bad_dates_l07["alert_after_maturity"] == "0/20 NYSE sessions (graded=0, optuna_locked)"
 
-    # 3) All ADR-0056 gates satisfied -> optuna_eligible
-    (manifests / "alert_after_performance_manifest.json").write_text(
-        json.dumps(
+    # 3) Summary-only (empty records) OR holdout-contaminated OR ingestion_degraded -> optuna_locked
+    full_ok_signals = {
+        "min_nyse_sessions": 20,
+        "min_optuna_sample_size": 30,
+        "optuna_ready": True,
+        "optuna_refusal_reasons": [],
+        "by_track_signals": {
+            "TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {
+                "nyse_sessions_observed": 20,
+                "usable_denominator": 30,
+                "coverage_ratio": 1.0,
+                "cpcv_pbo": 0.12,
+                "dsr": 0.96,
+                "spa_p": 0.02,
+                "optuna_ready": True,
+                "optuna_refusal_reasons": [],
+                "nyse_calendar_status": "OK",
+            }
+        },
+    }
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": [],
+        }
+    )
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "ingestion_degraded": True,
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": base_records,
+        }
+    )
+    holdout_rec = {
+        "track": "TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
+        "alert_ts_utc": "2026-10-05T15:00:00Z",
+        "classification": "TRUE_EARLY_META_TREND",
+        "net_bps": "20.0",
+    }
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 31}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": [*base_records, holdout_rec],
+        }
+    )
+    # Weekend / holiday dates do NOT count as valid mature records
+    weekend_doc = _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 2}},
+            "records": [
+                {
+                    "track": "TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
+                    "alert_ts_utc": "2026-11-26T15:00:00Z",  # Thanksgiving holiday
+                    "classification": "TRUE_EARLY_META_TREND",
+                    "net_bps": "10.0",
+                },
+                {
+                    "track": "TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
+                    "alert_ts_utc": "2026-11-28T15:00:00Z",  # Saturday
+                    "classification": "TRUE_EARLY_META_TREND",
+                    "net_bps": "10.0",
+                },
+            ],
+        }
+    )
+    assert weekend_doc == "0/20 NYSE sessions (graded=0, optuna_locked)"
+
+    # P1-5 boundary & hardening regressions:
+    # a) Unrounded DSR 0.9499999 < 0.95 -> optuna_locked
+    near_dsr = json.loads(json.dumps(full_ok_signals))
+    near_dsr["by_track_signals"]["TRACK_1_TECHNICAL_SECTOR_MID_LARGE"]["dsr"] = 0.9499999
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": near_dsr,
+            "records": base_records,
+        }
+    )
+    # b) 29 valid + 1 malformed-ts -> optuna_locked
+    bad_ts_rec = {
+        "track": "TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
+        "alert_ts_utc": "not-a-timestamp",
+        "classification": "TRUE_EARLY_META_TREND",
+        "net_bps": "10.0",
+    }
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": [*base_records[:29], bad_ts_rec],
+        }
+    )
+    # c) track_summaries fallback isolates records per track
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "compounding_tuning_signals": {"min_nyse_sessions": 20, "min_optuna_sample_size": 30},
+            "track_summaries": {
+                "TRACK_OTHER": {
+                    "nyse_sessions_observed": 20,
+                    "usable_denominator": 30,
+                    "coverage_ratio": 1.0,
+                    "cpcv_pbo": 0.1,
+                    "dsr": 0.96,
+                    "spa_p": 0.01,
+                    "optuna_ready": True,
+                    "optuna_refusal_reasons": [],
+                    "nyse_calendar_status": "OK",
+                }
+            },
+            "records": base_records,
+        }
+    )
+    # d) Calendar outage fails closed (no weekday Thanksgiving fallback)
+    import sys
+
+    orig_pmc = sys.modules.get("pandas_market_calendars")
+    monkeypatch.setitem(sys.modules, "pandas_market_calendars", None)
+    assert main._filter_valid_nyse_dates({"2026-11-26", "2026-09-01"}) == set()
+    if orig_pmc is not None:
+        monkeypatch.setitem(sys.modules, "pandas_market_calendars", orig_pmc)
+    else:
+        monkeypatch.delitem(sys.modules, "pandas_market_calendars", raising=False)
+
+    # 4) All ADR-0056 gates satisfied -> optuna_eligible
+    assert (
+        _write_alert_doc(
             {
                 "schema_version": "tier0.alert-after-performance.v1",
                 "paper_only": True,
@@ -5073,36 +5364,61 @@ def test_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
                 "order_eligible": False,
                 "holdout_rows_opened": 0,
                 "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
-                "compounding_tuning_signals": {
-                    "min_nyse_sessions": 20,
-                    "min_optuna_sample_size": 30,
-                    "optuna_ready": True,
-                    "optuna_refusal_reasons": [],
-                    "by_track_signals": {
-                        "TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {
-                            "nyse_sessions_observed": 20,
-                            "usable_denominator": 30,
-                            "coverage_ratio": 1.0,
-                            "cpcv_pbo": 0.12,
-                            "dsr": 0.96,
-                            "spa_p": 0.02,
-                            "optuna_ready": True,
-                            "optuna_refusal_reasons": [],
-                            "nyse_calendar_status": "OK",
-                        }
-                    },
-                },
+                "compounding_tuning_signals": full_ok_signals,
                 "records": base_records,
             }
-        ),
-        encoding="utf-8",
+        )
+        == "20/20 NYSE sessions (graded=30, optuna_eligible)"
     )
-    elig_l07 = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L07"}).json()[0]
-    assert elig_l07["alert_after_maturity"] == "20/20 NYSE sessions (graded=30, optuna_eligible)"
 
     # P2-2: Designated paper_jev_shadow_v1 receipt verification on L01, never PA3
     l01_absent = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L01"}).json()[0]
     assert l01_absent["jev_shadow_status"] == "ABSENT"
+    bad_jev = {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "lane_id": "ALPACA_PA3",
+        "upstream_source": OFFICIAL_JEV_UPSTREAM_ORG,
+        "paper_only": True,
+        "order_eligible": False,
+        "live_execution_enabled": False,
+        "semi_auto_confirmed": False,
+    }
+    bad_jev["receipt_sha256"] = compute_receipt_sha256(bad_jev)
+    (manifests / "paper_jev_shadow_receipts.jsonl").write_text(
+        json.dumps(bad_jev) + "\n", encoding="utf-8"
+    )
+    l01_bad = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L01"}).json()[0]
+    assert l01_bad["jev_shadow_status"] == "REJECTED_INVALID"
+
+    for bad_fields in (
+        {"track_id": "H-W99-BOGUS", "symbol": "NVDA", "action": "NO_TRADE"},
+        {"track_id": "H-W35-01", "symbol": "", "action": "NO_TRADE"},
+        {"track_id": "H-W35-01", "symbol": "NVDA", "action": "LIVE_BUY"},
+    ):
+        bad_rec = {
+            "schema_version": RECEIPT_SCHEMA_VERSION,
+            "lane_id": DESIGNATED_PAPER_LANE_ID,
+            "upstream_source": OFFICIAL_JEV_UPSTREAM_ORG,
+            "signal_id": "sig-bad",
+            "promotion_status": "PAPER_SHADOW_ONLY",
+            "abstained": True,
+            "paper_only": True,
+            "order_eligible": False,
+            "live_execution_enabled": False,
+            "semi_auto_confirmed": False,
+            **bad_fields,
+        }
+        bad_rec["receipt_sha256"] = compute_receipt_sha256(bad_rec)
+        (manifests / "paper_jev_shadow_receipts.jsonl").write_text(
+            json.dumps(bad_rec) + "\n", encoding="utf-8"
+        )
+        assert (
+            client.get("/tier0/all-lanes-provenance", params={"lane_id": "L01"}).json()[0][
+                "jev_shadow_status"
+            ]
+            == "REJECTED_INVALID"
+        )
+
     receipt_body = {
         "schema_version": RECEIPT_SCHEMA_VERSION,
         "lane_id": DESIGNATED_PAPER_LANE_ID,
@@ -5110,6 +5426,9 @@ def test_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
         "signal_id": "sig-1",
         "symbol": "NVDA",
         "track_id": "H-W35-01",
+        "action": "NO_TRADE",
+        "abstained": True,
+        "promotion_status": "PAPER_SHADOW_ONLY",
         "paper_only": True,
         "order_eligible": False,
         "live_execution_enabled": False,
@@ -5126,17 +5445,24 @@ def test_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     assert l04_row["jev_shadow_status"] == "NOT_DESIGNATED"
 
 
-def test_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
+def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """P2-1: Primary WSL failure not masked by canonical; shared ports tagged shared."""
+    """P2-1: Primary WSL failure not masked by canonical; strict service identity & redirects."""
     monkeypatch.setenv("TIER0_PORTAL_PROBE_PLANE", "wsl")
 
     class _StubResp:
-        def __init__(self, status: int, body: bytes, final_url: str) -> None:
+        def __init__(
+            self,
+            status: int,
+            body: bytes,
+            final_url: str,
+            headers: dict[str, str] | None = None,
+        ) -> None:
             self.status = status
             self._body = body
             self._final_url = final_url
+            self.headers = headers or {}
 
         def read(self, _n: int = -1) -> bytes:
             return self._body
@@ -5157,12 +5483,21 @@ def test_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
             raise OSError("WSL Grafana down")
         if ":3001/" in url:
             return _StubResp(200, b'{"database":"ok","version":"13.3.3"}', url)
-        if ":13000/" in url:
+        if ":13000/" in url or ":18010/" in url or ":17575/" in url:
             return _StubResp(200, b"<html>wrong service</html>", url)
         if ":18080/" in url:
             return _StubResp(200, b"<html>optuna</html>", "https://evil.invalid/login")
+        if ":18793/test-reports/allure/" in url:
+            return _StubResp(302, b"", url, headers={"Location": "http://127.0.0.1:9999/hijack"})
+        if ":15000/" in url:
+            return _StubResp(200, b"OK", url)
+        if ":6901/" in url:
+            return _StubResp(200, b'{"openapi":"3.1.0","info":{"title":"OpenBB"}}', url)
         return _StubResp(
-            200, b"<html>optuna dagster duckdb inspect finos allure zensical {}</html>", url
+            200,
+            b"<html>optuna dagster duckdb inspect finos allure zensical tearsheet</html>",
+            url,
+            headers={"Server": "Caddy"},
         )
 
     monkeypatch.setattr(main.urllib.request, "urlopen", _stub_urlopen)
@@ -5176,11 +5511,17 @@ def test_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
     assert graf["fallback_probe_plane"] == "canonical"
     assert graf["url"] == "http://127.0.0.1:3001/"
 
-    dagster = rows["Dagster Asset Lineage & Orchestrator"]
-    assert dagster["status"] == "IDENTITY_MISMATCH"
+    # Generic <html>wrong service</html> MUST fail identity check on ALL HTML portals
+    for wrong_name in (
+        "Dagster Asset Lineage & Orchestrator",
+        "Zensical Living MADR 4.0 ADR Docs",
+        "Inspect AI Safety Eval Viewer",
+    ):
+        assert rows[wrong_name]["status"] == "IDENTITY_MISMATCH", wrong_name
 
-    optuna = rows["Optuna Unified Dashboard"]
-    assert optuna["status"] == "OFF_PLANE_REDIRECT"
+    assert rows["Optuna Unified Dashboard"]["status"] == "OFF_PLANE_REDIRECT"
+    assert rows["Allure Report 3 Test Dashboard"]["status"] == "OFF_PLANE_REDIRECT"
+    assert rows["MLflow 3 Tracking & Backtest Manifest"]["status"] == "UP"
 
     for shared_name in ("DuckDB SQL UI (Caddy CSRF Proxy)", "OpenBB Official ODP API (Apache-2.0)"):
         shared = rows[shared_name]
