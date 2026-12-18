@@ -759,10 +759,20 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     assert '"$code" == "200"' in sh_txt and '"$epcode" == "200"' in sh_txt
     assert "http://127.0.0.1:18080/dashboard" in sh_txt
     assert "http://127.0.0.1:19090/-/ready" in sh_txt
+    assert 'obb_code" == "200"' in sh_txt and "widgets_http=" in sh_txt
     assert "-lt 400" not in ps1_txt
     assert "-eq 200" in ps1_txt and "-MaximumRedirection 0" in ps1_txt
     assert "http://127.0.0.1:18080/dashboard" in ps1_txt
     assert "http://127.0.0.1:19090/-/ready" in ps1_txt
+    ext_fn_m = re.search(
+        r"function Invoke-ExtendedPortalProbes\s*\{(.*?)^\}",
+        ps1_txt,
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    assert ext_fn_m is not None
+    ext_catch_m = re.search(r"\}\s*catch\s*\{(.*?)\}", ext_fn_m.group(1), flags=re.DOTALL)
+    assert ext_catch_m is not None
+    assert "$ok = $false" in ext_catch_m.group(1) and "$ok = $true" not in ext_catch_m.group(1)
 
     import configparser
 
@@ -939,8 +949,10 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     for ext, internal in sorted(https_pairs.items()):
         if ext == 2718:
             continue
-        assert (f"http://127.0.0.1:{ext}/" in playbook_txt) or (f":{ext}" in playbook_txt)
+        assert (f"http://127.0.0.1:{ext}" in playbook_txt) or (f":{ext}" in playbook_txt)
         assert str(internal) in playbook_txt
+    assert "http://127.0.0.1:8080/dashboard" in playbook_txt
+    assert "http://127.0.0.1:9090/-/ready" in playbook_txt
     assert "`13` target endpoints (`2` TCP + `11` HTTPS)" in playbook_txt
     assert "`11` post-retirement HTTPS portals" in playbook_txt
     assert "| 13 | OpenBB Backend (Tailnet / Mac tunnel -> WSL `127.0.0.1:16900`) |" in playbook_txt
@@ -967,15 +979,27 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "127.0.0.1:16900",
         "widgets.json",
         "(keys | length) >= 32",
+        "verify_mac_marimo_pid",
+        "install -m 0444",
+        "object_pairs_hook=reject_dup_keys",
+        "type(val) is not int",
+        "payload_sha256",
+        "paper_farm_live_performance_manifest.json.sha256",
+        "publication_generation_id",
         "manifests/workstation_preflight_resume_manifest.json",
         "workstation_preflight_resume_manifest.json",
         "paper_farm_live_performance_manifest.json",
         "live_lane_performance_manifest.json",
-        "lossless_coverage_manifest.json",
-        "ibkr_du_4002_live_automation_status.json",
+        "live/manifests/lossless_coverage_manifest.json",
+        "manifests/lossless_coverage_manifest.json",
+        "manifests/alpaca_pa1_live_automation_status.json",
+        "manifests/ibkr_du_4002_live_automation_status.json",
         'pa1.get("inventory_checked_at_utc")',
-        'pa1.get("reconcile_faults") != 0',
+        'require_zero_int(pa1.get("reconcile_faults")',
         'live_doc.get("paper_only") is not False',
+        'live_cov_doc.get("paper_only") is not False',
+        'ibkr_doc.get("heartbeat_utc")',
+        'ibkr_doc.get("probe_checked_at_utc")',
         (
             'select(.Name == "/docker-grafana-1") | '
             '(.State.Status == "running") and (.State.Health.Status == "healthy")'

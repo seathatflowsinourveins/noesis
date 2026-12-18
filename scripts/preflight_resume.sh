@@ -533,12 +533,17 @@ probe_all_portals() {
           fi
           ;;
         openbb-backend)
-          local obb_widgets
-          obb_widgets="$(curl --noproxy '*' -sS -m 3 http://127.0.0.1:16900/widgets.json 2>/dev/null | jq -r 'if type=="object" then length else 0 end' 2>/dev/null || echo "0")"
-          if [[ ! "$obb_widgets" =~ ^[0-9]+$ || "$obb_widgets" -lt 10 ]]; then
+          local obb_widgets="0" obb_rc=0 obb_code="000" obb_tmp
+          obb_tmp="$(mktemp)"
+          obb_code="$(curl --noproxy '*' -sS -m 3 -o "$obb_tmp" -w '%{http_code}' http://127.0.0.1:16900/widgets.json 2>/dev/null)" || obb_rc=$?
+          if [[ "$obb_rc" -eq 0 && "$obb_code" == "200" ]]; then
+            obb_widgets="$(jq -r 'if type=="object" then length else 0 end' "$obb_tmp" 2>/dev/null || echo "0")"
+          fi
+          rm -f "$obb_tmp"
+          if [[ "$obb_rc" -ne 0 || "$obb_code" != "200" || ! "$obb_widgets" =~ ^[0-9]+$ || "$obb_widgets" -lt 10 ]]; then
             pok="false"
           fi
-          pnote="widgets=${obb_widgets}"
+          pnote="widgets=${obb_widgets} widgets_http=${obb_code}"
           ;;
       esac
     else

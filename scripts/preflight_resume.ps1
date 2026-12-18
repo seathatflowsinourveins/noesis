@@ -247,12 +247,8 @@ function Invoke-ExtendedPortalProbes {
             if ($null -ne $respProp -and $null -ne $respProp.Value) {
                 $statusCode = [int]$respProp.Value.StatusCode
             }
-            if ($statusCode -eq 200) {
-                $ok = $true
-                $note = "http_code=$statusCode"
-            } else {
-                $note = $_.Exception.Message
-            }
+            $ok = $false
+            $note = $_.Exception.Message
         }
         $results.Add([ordered]@{
             name        = $spec.Name

@@ -112,9 +112,9 @@ Every newly opened session across all **8 supported runtimes** (`Orca`, `Codex` 
 | 2 | Zensical Docs | `http://127.0.0.1:8010/` | HTTP 200 + canonical `noesis` |
 | 3 | MLflow 3 | `http://127.0.0.1:5000/` | HTTP 200 |
 | 4 | Dagster Webserver | `http://127.0.0.1:3000/` | HTTP 200 |
-| 5 | Optuna Dashboard | `http://127.0.0.1:8080/` | HTTP 200 |
+| 5 | Optuna Dashboard | `http://127.0.0.1:8080/dashboard` | HTTP 200 (`/` redirects `302` -> `/dashboard`) |
 | 6 | Inspect AI View | `http://127.0.0.1:7575/` | HTTP 200 |
-| 7 | Prometheus | `http://127.0.0.1:9090/` | HTTP 200 |
+| 7 | Prometheus | `http://127.0.0.1:9090/-/ready` | HTTP 200 (`/` redirects `302` -> `/query`) |
 | 8 | Grafana | `http://127.0.0.1:3001/` | HTTP 200 |
 | 9 | OTel Collector Metrics | `http://127.0.0.1:9464/metrics` | HTTP 200 + real `otelcol_*` series |
 | 10 | Caddy Tearsheets | `http://127.0.0.1:8793/` | HTTP 200 + `Server: Caddy` header (also serves static **Allure Report 3** at `/test-reports/allure/` via `just test-report`) |
