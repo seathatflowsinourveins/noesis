@@ -129,6 +129,18 @@ def test_reviewer_model_policy_blocks_legacy_fable_combo_low_hydrogen_and_short_
         )
         assert spec == FRONTIER_PRICING[model]
 
+    from evals.decimal_meter import resolve_model_pricing
+
+    canonical_carbon = resolve_model_pricing("google", "gemini-4-carbon")
+    carbon_spec = FRONTIER_PRICING["gemini-4-carbon"]
+    assert carbon_spec.input_usd_per_1m == canonical_carbon.input_usd_per_1m == Decimal("4.00")
+    assert carbon_spec.output_usd_per_1m == canonical_carbon.output_usd_per_1m == Decimal("20.00")
+    assert (
+        carbon_spec.cache_read_multiplier
+        == canonical_carbon.cache_read_multiplier
+        == Decimal("0.05")
+    )
+
     # Wave 42C regression: explicit thinking_budget=3072 inside max_output_tokens=5120 leaves
     # >= 2048 visible tokens and is accepted; tight budgets, non-positive budgets, and bools fail.
     spec_bounded = validate_reviewer_model_policy(

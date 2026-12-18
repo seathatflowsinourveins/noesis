@@ -87,9 +87,9 @@ FRONTIER_PRICING: dict[str, ModelPricingSpec] = {
     ),
     "gemini-4-carbon": ModelPricingSpec(
         model_id="gemini-4-carbon",
-        input_usd_per_1m=Decimal("1.50"),
-        output_usd_per_1m=Decimal("7.50"),
-        cache_read_multiplier=Decimal("0.10"),
+        input_usd_per_1m=Decimal("4.00"),
+        output_usd_per_1m=Decimal("20.00"),
+        cache_read_multiplier=Decimal("0.05"),
     ),
     "openai/gpt-6.3-astra": ModelPricingSpec(
         model_id="openai/gpt-6.3-astra",
