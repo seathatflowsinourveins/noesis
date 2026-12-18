@@ -110,14 +110,14 @@ severity: error
 message: Non-literal dynamic import prohibited under Tier-0 Upstream-Only Charter.
 rule: { any: [{ pattern: importlib.import_module($MOD) }, { pattern: $OBJ.import_module($MOD) }, { pattern: __import__($MOD) }, { pattern: $OBJ.__import__($MOD) }] }
 constraints: { MOD: { not: { kind: string } } }
-files: [src/**/*.py, scripts/**/*.py]
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-nonliteral-dynamic-import-kwarg
 language: python
 severity: error
 message: Keyword/unpacked dynamic import prohibited under Tier-0 Upstream-Only Charter.
 rule: { all: [{ kind: call, regex: '(?:import_module|__import__)\s*\(' }, { has: { any: [{ kind: list_splat }, { kind: dictionary_splat }, { kind: keyword_argument, regex: '^name\s*=' }], stopBy: end } }] }
-files: [src/**/*.py, scripts/**/*.py]
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-nonliteral-dynamic-import-alias
 language: python
@@ -127,21 +127,24 @@ rule:
   all:
     - { pattern: $FN($$$ARGS) }
     - inside: { kind: module, stopBy: end, has: { stopBy: end, any: [{ pattern: from importlib import import_module as $FN }, { pattern: from builtins import __import__ as $FN }, { pattern: $FN = importlib.import_module }, { pattern: $FN = __import__ }] } }
-files: [src/**/*.py, scripts/**/*.py]
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-nonliteral-getattr-dynamic-import
 language: python
 severity: error
 message: Non-literal getattr/__getattribute__ dynamic import prohibited under Tier-0 Upstream-Only Charter.
 rule: { kind: call, regex: '(?:getattr|__getattribute__)\s*\([^)]*(?:importlib|builtins|__builtins__|import_|__import|_module)[^)]*\)\s*\(' }
-files: [src/**/*.py, scripts/**/*.py]
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-nonliteral-getattr-alias-dynamic-import
 language: python
 severity: error
 message: Aliased getattr/__getattribute__/sys.modules dynamic import prohibited under Tier-0 Upstream-Only Charter.
-rule: { kind: assignment, regex: '=\s*(?:(?:builtins\.)?getattr|(?:object\.)?__getattribute__|[\w.]+\.__getattribute__|sys\.modules).*(?:import_|__import|_module|importlib)' }
-files: [src/**/*.py, scripts/**/*.py]
+rule:
+  all:
+    - { kind: assignment, regex: '=\s*(?:(?:builtins\.)?getattr|(?:object\.)?__getattribute__|[\w.]+\.__getattribute__|sys\.modules).*(?:import_|__import|_module|importlib)' }
+    - not: { all: [{ regex: '=\s*(?:builtins\.)?getattr\(\s*[\w.]+\s*,\s*["''][A-Za-z0-9_]*["'']\s*(?:,[^()]*)?\)$' }, { not: { regex: 'import|_module["'']|importlib|__builtins__|builtins\s*,' } }] }
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-banned-exec-eval-literal
 language: python
@@ -153,17 +156,17 @@ files: [src/**/*.py, scripts/**/*.py]
 id: no-aliased-exec-eval
 language: python
 severity: error
-message: Aliased or reflected exec()/eval() prohibited in src/ and scripts/ under Tier-0 Upstream-Only Charter.
+message: Aliased or reflected exec()/eval() prohibited in src/, scripts/, and evals/ under Tier-0 Upstream-Only Charter.
 rule: { kind: assignment, regex: '=\s*(?:(?:(?:builtins|__builtins__)\.)?(?:exec|eval)|__builtins__\[["''](?:exec|eval)["'']\]|(?:builtins\.)?getattr\([^,]+,\s*["''](?:exec|eval)["'']\))$' }
-files: [src/**/*.py, scripts/**/*.py]
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-nonliteral-exec-eval
 language: python
 severity: error
-message: Non-literal exec()/eval() prohibited in src/ and scripts/ under Tier-0 Upstream-Only Charter.
+message: Non-literal exec()/eval() prohibited in src/, scripts/, and evals/ under Tier-0 Upstream-Only Charter.
 rule: { any: [{ pattern: exec($CODE) }, { pattern: eval($CODE) }, { pattern: builtins.exec($CODE) }, { pattern: builtins.eval($CODE) }] }
 constraints: { CODE: { any: [{ not: { kind: string } }, { has: { kind: interpolation } }] } }
-files: [src/**/*.py, scripts/**/*.py]
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-risk-engine-bypass
 language: python
@@ -184,7 +187,7 @@ language: python
 severity: error
 message: Hardcoded live_execution_enabled=True or paper_live_deployed=True is prohibited.
 rule: { any: [{ pattern: live_execution_enabled = True }, { pattern: 'live_execution_enabled: bool = True' }, { pattern: paper_live_deployed = True }, { pattern: 'paper_live_deployed: bool = True' }] }
-files: [src/tier0_sota/**/*.py, scripts/**/*.py]
+files: [src/tier0_sota/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-custom-shadow-engine-wrapper-class
 language: python

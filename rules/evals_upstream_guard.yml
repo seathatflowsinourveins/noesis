@@ -1,0 +1,10 @@
+id: no-banned-library-import-in-evals
+language: python
+severity: error
+message: Banned quant, UI, wrapper, or forbidden LLM transport library import prohibited in evals/ under Tier-0 Upstream-Only Charter.
+rule:
+  any:
+    - { kind: import_statement, regex: '(?:^import\s+|,\s*)(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|gradio|nicegui|panel|bokeh|flask|dash|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta|litellm|langchain|langgraph|crewai|autogen)(?:\s|\.|,|$)' }
+    - { kind: import_from_statement, regex: '^from\s+(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|gradio|nicegui|panel|bokeh|flask|dash|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta|litellm|langchain|langgraph|crewai|autogen)\b' }
+    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|gradio|nicegui|panel|bokeh|flask|dash|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta|litellm|langchain|langgraph|crewai|autogen)(?:\..*)?$', stopBy: end } }]
+files: [evals/**/*.py]
