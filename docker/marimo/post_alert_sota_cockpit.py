@@ -288,8 +288,8 @@ def _(
     _gate_callout = mo.callout(
         mo.plain_text(
             "PROMOTION GATE FAIL-CLOSED (INSUFFICIENT_SAMPLE):\n"
-            "Threshold mutation & custom pruning stay locked until >=30 mature real-SIP\n"
-            "outcomes AND >=20 independent NYSE trading sessions accumulate per track."
+            "Threshold mutation stays locked until >=30 mature real-SIP outcomes,\n"
+            ">=20 NYSE sessions, coverage>=0.80, net_bps>0, obj>0, and CPCV PBO<0.50."
             if _all_insufficient
             else "PROMOTION GATE ELIGIBLE: >=30 mature outcomes and >=20 NYSE sessions met."
         ),
