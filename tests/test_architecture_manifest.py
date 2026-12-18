@@ -1358,13 +1358,27 @@ def test_dual_ecosystem_zero_rebuild_resolution_and_grafana_agpl_carveout() -> N
     assert (REPO_ROOT / marimo["source"]).is_file()
     assert marimo["replaces_upstream_dashboards"] is False
 
+    import yaml
+
     carveout = res["active_loopback_docker_agpl_carveout"]
     assert carveout["repo"] == "grafana/grafana"
     assert carveout["pinned_image_tag"] == "13.4.0"
     assert carveout["spdx"] == "AGPL-3.0-only"
-    compose_text = (REPO_ROOT / "docker" / "compose.sota.yml").read_text(encoding="utf-8")
-    assert "grafana/grafana:13.4.0" in compose_text
-    assert "127.0.0.1:13001:3000" in compose_text
+    compose_doc = yaml.safe_load(
+        (REPO_ROOT / "docker" / "compose.sota.yml").read_text(encoding="utf-8")
+    )
+    services = compose_doc["services"]
+    expected_grafana = (
+        "grafana/grafana:13.4.0"
+        "@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2"
+    )
+    expected_otel = (
+        "otel/opentelemetry-collector-contrib:0.167.0"
+        "@sha256:f563e1c93442c64c14b6922c9ec92ef611b74af509987e17014e685d64f2b8d0"
+    )
+    assert services["grafana"]["image"] == expected_grafana
+    assert services["telemetry-exporter"]["image"] == expected_otel
+    assert "127.0.0.1:13001:3000" in services["grafana"]["ports"]
 
 
 def test_unadmitted_frontier_candidates_absent_from_pyproject_and_lock() -> None:
