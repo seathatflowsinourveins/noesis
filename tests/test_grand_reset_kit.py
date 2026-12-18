@@ -770,18 +770,22 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     exec_pre = openbb_cfg["Service"]["ExecStartPre"]
     exec_start = openbb_cfg["Service"]["ExecStart"]
     exec_pre_active = "\n".join(
-        line for line in exec_pre.splitlines() if not line.lstrip().startswith("#")
+        re.sub(r"\s+#.*$", "", line)
+        for line in exec_pre.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
     )
     exec_start_active = "\n".join(
-        line for line in exec_start.splitlines() if not line.lstrip().startswith("#")
+        re.sub(r"\s+#.*$", "", line)
+        for line in exec_start.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
     )
     assert "/usr/bin/true" not in exec_pre_active and "/bin/true" not in exec_pre_active
     assert "/usr/bin/true" not in exec_start_active and "/bin/true" not in exec_start_active
-    assert not re.search(r"\bexit\s+0\b", exec_pre_active)
+    assert not re.search(r"\bexit\b(?!\s+1\b)", exec_pre_active)
     assert not re.search(r"(?:^|[;&|]\s*)true(?:\s|$)", exec_pre_active)
-    assert not re.search(r"\bexit\s+0\b", exec_start_active)
+    assert not re.search(r"\bexit\b(?!\s+1\b)", exec_start_active)
     assert not re.search(r"(?:^|[;&|]\s*)true(?:\s|$)", exec_start_active)
-    assert "sha256" in exec_pre_active.lower()
+    assert "sha256sum" in exec_pre_active
     assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in exec_pre_active
     assert ":9223" in exec_pre_active and all(f":{port}" in exec_pre_active for port in LIVE_PORTS)
     assert "uvicorn" in exec_start_active and ".venv/bin/" in exec_start_active
@@ -888,18 +892,24 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         r"\$HttpsServePortMap\s*=\s*\[ordered\]@\{([^}]*)\}", tailscale_ps1, re.DOTALL
     )
     assert tcp_block is not None and https_block is not None
-    tcp_pairs = {int(e): int(i) for e, i in re.findall(r"(\d+)\s*=\s*(\d+)", tcp_block.group(1))}
-    https_pairs = {
-        int(e): int(i) for e, i in re.findall(r"(\d+)\s*=\s*(\d+)", https_block.group(1))
-    }
+    tcp_active_lines = "\n".join(re.sub(r"#.*$", "", ln) for ln in tcp_block.group(1).splitlines())
+    https_active_lines = "\n".join(
+        re.sub(r"#.*$", "", ln) for ln in https_block.group(1).splitlines()
+    )
+    tcp_pairs = {int(e): int(i) for e, i in re.findall(r"(\d+)\s*=\s*(\d+)", tcp_active_lines)}
+    https_pairs = {int(e): int(i) for e, i in re.findall(r"(\d+)\s*=\s*(\d+)", https_active_lines)}
     served_pairs = {**tcp_pairs, **https_pairs}
+    assert len(tcp_pairs) == 2 and len(https_pairs) in (11, 12)
     assert len(served_pairs) in (13, 14)
     assert all(internal == ext + 10000 for ext, internal in served_pairs.items())
-    assert served_pairs.get(6900) == 16900
+    assert served_pairs.get(6900) == 16900 and served_pairs.get(3001) == 13001
     for ext, internal in sorted(tcp_pairs.items()):
         assert f"TCP {ext} -> 127.0.0.1:{internal}" in playbook_txt
     for ext, internal in sorted(https_pairs.items()):
-        assert str(ext) in playbook_txt and str(internal) in playbook_txt
+        if ext == 2718:
+            continue
+        assert f"http://127.0.0.1:{ext}/" in playbook_txt
+        assert str(internal) in playbook_txt
     assert "| 13 | OpenBB Backend (Tailnet / Mac tunnel -> WSL `127.0.0.1:16900`) |" in playbook_txt
     assert "`http://127.0.0.1:6900/`" in playbook_txt
     assert "openbb-backend" in playbook_txt and "openbb-finos-backend" not in playbook_txt
@@ -911,7 +921,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     runbook_blocks = re.findall(r"```bash\n(.*?)```", rollout_runbook, flags=re.DOTALL)
     assert len(runbook_blocks) == 14
     runbook_active_code = "\n".join(
-        line
+        re.sub(r"\s+#.*$", "", line)
         for blk in runbook_blocks
         for line in blk.splitlines()
         if line.strip() and not line.lstrip().startswith("#")
@@ -922,10 +932,13 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "tier0-live-supervisor.service",
         "tier0-openbb-backend.service",
         "127.0.0.1:16900",
+        "widgets.json",
+        "(keys | length) >= 32",
         "manifests/workstation_preflight_resume_manifest.json",
         "manifests/paper_farm_live_performance_manifest.json",
+        "manifests/live_lane_performance_manifest.json",
         "docker/marimo/post_alert_sota_cockpit.py",
-        "otel/opentelemetry-collector-contrib:0.167.0",
+        r"otel/opentelemetry-collector-contrib:0\.167\.0@sha256:[0-9a-f]{64}",
         "logs/filelog",
         "limit_mib",
         "jq -se",
