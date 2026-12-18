@@ -1402,6 +1402,14 @@ def test_wave1b_publisher_decision11_post_hook_stages_and_is_idempotent(
     _, recv_clock = _observer(2)
     monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer(1))
     monkeypatch.setattr(rc, "verify_release_code_digest", lambda release_dir=None: (digest, None))
+    _orig_ingest_pub = tv_bridge.ingest_decision11_publisher_manifest
+    monkeypatch.setattr(
+        tv_bridge,
+        "ingest_decision11_publisher_manifest",
+        lambda *a, **kw: _orig_ingest_pub(
+            *a, **{**kw, "historical_replay": kw.get("historical_replay", True)}
+        ),
+    )
 
     _, _, verdict = p.publish_generation(
         movers=movers,
@@ -1450,6 +1458,7 @@ def test_wave1b_publisher_decision11_post_hook_stages_and_is_idempotent(
         staged_path=staged_path,
         source_kind="LICENSED_LOCAL",
         receiver_clock_evidence=recv_clock,
+        historical_replay=True,
     )
     assert retry["ok"] is True
     assert retry["accepted_count"] == 0
@@ -1995,31 +2004,25 @@ def test_wave1b_duplicate_recovery_refuses_expired_and_recovers_interrupted_comm
             staged_path=exp_staged,
             source_kind="LICENSED_LOCAL",
             receiver_clock_evidence=fresh_recv,
+            historical_replay=True,
         )
     monkeypatch.setattr(tv_bridge, "_stage_validated_decision11_batch", real_stage)
     assert not exp_staged.exists()
 
-    late_retry = tv_bridge.ingest_decision11_publisher_manifest(
-        out / p.ALERT_FILE,
-        movers_path=movers,
-        calibration_pin_path=cal,
-        calibration_sha256=cal_sha,
-        release_dir=release,
-        intake_db_path=exp_db,
-        staged_path=exp_staged,
-        source_kind="LICENSED_LOCAL",
-        receiver_clock_evidence=expired_recv,
-    )
-    assert late_retry["ok"] is True
-    assert late_retry["duplicate_count"] >= 1
-    assert late_retry["staged_count"] == 0
+    with pytest.raises(ValueError, match="UNAVAILABLE_STALE"):
+        tv_bridge.ingest_decision11_publisher_manifest(
+            out / p.ALERT_FILE,
+            movers_path=movers,
+            calibration_pin_path=cal,
+            calibration_sha256=cal_sha,
+            release_dir=release,
+            intake_db_path=exp_db,
+            staged_path=exp_staged,
+            source_kind="LICENSED_LOCAL",
+            receiver_clock_evidence=expired_recv,
+            historical_replay=True,
+        )
     assert not exp_staged.exists()
-    assert any(
-        r.get("recovery_eligible") is False
-        and r.get("recovery_refused_outcome")
-        == tv_bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
-        for r in late_retry["results"]
-    )
 
     # B) Crash AFTER persist_tv_presets_duckdb() commits (simulated _atomic_write_json failure):
     #    tv_staged_pending_publications preserves recoverability while fresh, and once completed
@@ -2045,6 +2048,7 @@ def test_wave1b_duplicate_recovery_refuses_expired_and_recovers_interrupted_comm
             staged_path=win_staged,
             source_kind="LICENSED_LOCAL",
             receiver_clock_evidence=fresh_recv,
+            historical_replay=True,
         )
     monkeypatch.setattr(tv_bridge, "_atomic_write_json", real_atomic_write)
     assert not win_staged.exists()
@@ -2065,6 +2069,7 @@ def test_wave1b_duplicate_recovery_refuses_expired_and_recovers_interrupted_comm
         staged_path=win_staged,
         source_kind="LICENSED_LOCAL",
         receiver_clock_evidence=fresh_recv,
+        historical_replay=True,
     )
     assert recovered["ok"] is True
     assert recovered["duplicate_count"] >= 1
@@ -2086,6 +2091,7 @@ def test_wave1b_duplicate_recovery_refuses_expired_and_recovers_interrupted_comm
         staged_path=win_staged,
         source_kind="LICENSED_LOCAL",
         receiver_clock_evidence=fresh_recv,
+        historical_replay=True,
     )
     assert no_resurrect["ok"] is True and no_resurrect["staged_count"] == 0
     assert not win_staged.exists()
@@ -2114,6 +2120,7 @@ def test_wave1b_duplicate_recovery_refuses_expired_and_recovers_interrupted_comm
             staged_path=pq_staged,
             source_kind="LICENSED_LOCAL",
             receiver_clock_evidence=fresh_recv,
+            historical_replay=True,
         )
     monkeypatch.setattr(tv_bridge.os, "replace", real_replace)
     assert not pq_staged.exists()
@@ -2128,6 +2135,7 @@ def test_wave1b_duplicate_recovery_refuses_expired_and_recovers_interrupted_comm
         staged_path=pq_staged,
         source_kind="LICENSED_LOCAL",
         receiver_clock_evidence=fresh_recv,
+        historical_replay=True,
     )
     assert pq_recovered["ok"] is True
     assert pq_recovered["duplicate_count"] >= 1

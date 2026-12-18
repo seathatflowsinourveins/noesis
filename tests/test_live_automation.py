@@ -2743,10 +2743,34 @@ def _stage_sample_tv_preset(
         payload["shortable"] = shortable
     if easy_to_borrow is not None:
         payload["easy_to_borrow"] = easy_to_borrow
+    wl_path = manifest_dir / "missing_wl.json"
+    if side.upper() == "SELL" and shortable is True and easy_to_borrow is True:
+        wl_path = manifest_dir / "sell_borrow_wl.json"
+        wl_path.parent.mkdir(parents=True, exist_ok=True)
+        wl_path.write_text(
+            json.dumps(
+                {
+                    "entries": [
+                        {
+                            "symbol": symbol,
+                            "shortable": True,
+                            "easy_to_borrow": True,
+                            "borrow_source": (
+                                "alpaca_paper_asset"
+                                if venue.upper() == "ALPACA"
+                                else "ibkr_paper_4002"
+                            ),
+                            "borrow_as_of_utc": datetime.now(UTC).isoformat(),
+                        }
+                    ]
+                }
+            ),
+            encoding="utf-8",
+        )
     return stage_tv_alert_preset(
         payload,
         staged_path=manifest_dir / "tv_sota_pack" / "staged_tv_presets.json",
-        watchlist_path=manifest_dir / "missing_wl.json",
+        watchlist_path=wl_path,
         venue=venue,
         live_intake=False,
     )

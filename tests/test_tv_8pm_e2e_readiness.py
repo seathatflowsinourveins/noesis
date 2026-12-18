@@ -1023,7 +1023,24 @@ def test_overnight_alert_blueprints_and_convergence_preserve_safety_guards(tmp_p
     assert p["limit_collar_bps"] == 50.0
     assert p["semi_auto_confirmed"] is False
     assert p["qty"] == 1
-    validated = validate_tv_alert_payload(p, venue=p["venue"], live_intake=False)
+    sell_wl = {
+        "entries": [
+            {
+                "symbol": p["symbol"],
+                "shortable": True,
+                "easy_to_borrow": True,
+                "borrow_source": "ibkr_paper_4002",
+                "borrow_as_of_utc": now_utc.isoformat(),
+            }
+        ]
+    }
+    validated = validate_tv_alert_payload(
+        p,
+        venue=p["venue"],
+        live_intake=False,
+        watchlist_manifest=sell_wl,
+        now_ms=int(now_utc.timestamp() * 1000),
+    )
     assert validated["semi_auto_confirmed"] is False
 
     conv = json.loads(

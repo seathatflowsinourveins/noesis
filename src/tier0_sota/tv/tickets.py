@@ -1176,9 +1176,10 @@ def _compute_rule612_r_lock_levels(
             max(_risk.TICK_SUB_DOLLAR, stop_price), side=side, is_stop=True
         )
         valid_dir = (cand_stop < px) if side == "LONG" else (cand_stop > px)
+        within_cap = abs(px - cand_stop) <= px * prof.initial_max_loss_pct
         stop_px = (
             cand_stop
-            if valid_dir
+            if (valid_dir and within_cap)
             else _risk.compute_capped_stop_price(px, side, max_loss_pct=prof.initial_max_loss_pct)
         )
     else:
@@ -2555,7 +2556,14 @@ def _build_validated_alert_preset(
     return alert_in
 
 
-def _fresh_mover_bar_ms(raw: Any, now_ms: int, session: str, *, max_age_ms: int) -> int | None:
+def _fresh_mover_bar_ms(
+    raw: Any,
+    now_ms: int,
+    session: str,
+    *,
+    max_age_ms: int,
+    max_close_ms: int | None = None,
+) -> int | None:
     """Require an observed, completed whole-minute bar wholly within the active session."""
     if not isinstance(raw, str):
         return None
@@ -2566,6 +2574,8 @@ def _fresh_mover_bar_ms(raw: Any, now_ms: int, session: str, *, max_age_ms: int)
     if close.tzinfo is None or close.second or close.microsecond:
         return None
     bar_ms = int(close.timestamp() * 1000)
+    if max_close_ms is not None and bar_ms > max_close_ms:
+        return None
     if not 0 <= now_ms - bar_ms <= max_age_ms:
         return None
     if any(
@@ -4450,6 +4460,10 @@ def _build_symbol_order_card(
         cand_col = _parse_strict_finite_decimal(raw_collar_val, "limit_collar_bps")
         if cand_col < Decimal("0"):
             raise ValueError(f"Order card {sym} negative limit_collar_bps {cand_col}")
+        if sess != "RTH" and cand_col <= Decimal("0"):
+            raise ValueError(
+                f"Order card {sym} off-hours session {sess} requires positive limit_collar_bps"
+            )
         collar_bps_dec = cand_col
     collar_bps_opt = float(collar_bps_dec) if collar_bps_dec is not None else None
     raw_stop_val = row.get("stop_now") if row.get("stop_now") is not None else row.get("stop_price")
@@ -4458,6 +4472,22 @@ def _build_symbol_order_card(
         cand_stop = _parse_strict_finite_decimal(raw_stop_val, "stop_price")
         if cand_stop < Decimal("0.0001"):
             raise ValueError(f"Order card {sym} stop_price {cand_stop} below minimum 0.0001")
+        q_cand_stop = _risk.quantize_rule_612(
+            max(_risk.TICK_SUB_DOLLAR, cand_stop), side=r_side, is_stop=True
+        )
+        valid_dir = (
+            (q_cand_stop < entry_px_dec) if r_side == "LONG" else (q_cand_stop > entry_px_dec)
+        )
+        if not valid_dir:
+            raise ValueError(
+                f"Order card {sym} stop_price {cand_stop} violates causal "
+                f"{r_side} ordering vs {entry_px_dec}"
+            )
+        if abs(entry_px_dec - q_cand_stop) > entry_px_dec * _risk.MAX_STOP_LOSS_PCT:
+            raise ValueError(
+                f"Order card {sym} stop_price {cand_stop} exceeds "
+                f"{_risk.MAX_STOP_LOSS_PCT} cap vs {entry_px_dec}"
+            )
         stop_px_dec = cand_stop
     rev_pct_dec = max(
         Decimal("0.0010"),
@@ -4473,18 +4503,14 @@ def _build_symbol_order_card(
         fast_sell_rev_pct=rev_pct_dec,
     )
 
-    def _pos_price(key: str, fallback: Decimal) -> float:
-        val = _opt_float(row.get(key), min_val=0.0001)
-        return val if val is not None else float(fallback)
-
-    def _validated_grid_override(field: str) -> float | None:
+    def _validated_grid_override(field: str, *, is_stop: bool = False) -> float | None:
         raw_ov = row.get(field)
         if raw_ov is None:
             return None
         d_ov = _parse_strict_finite_decimal(raw_ov, field)
         if d_ov < Decimal("0.0001"):
             raise ValueError(f"Order card {sym} {field} {d_ov} below 0.0001")
-        q_ov = _risk.quantize_rule_612(d_ov, side=r_side, is_stop=False)
+        q_ov = _risk.quantize_rule_612(d_ov, side=r_side, is_stop=is_stop)
         if d_ov != q_ov:
             raise ValueError(
                 f"Order card {sym} {field}={d_ov} violates Rule-612 grid (expected {q_ov})"
@@ -4498,9 +4524,15 @@ def _build_symbol_order_card(
         if ov_el_p is not None
         else (ov_el_now if ov_el_now is not None else float(levels["entry_limit"]))
     )
+    entry_limit_d = Decimal(str(entry_limit_f))
+    if abs(entry_limit_d - levels["stop_px"]) > entry_limit_d * _risk.MAX_STOP_LOSS_PCT:
+        raise ValueError(
+            f"Order card {sym} entry_limit_price {entry_limit_d} "
+            f"stop distance exceeds {_risk.MAX_STOP_LOSS_PCT}"
+        )
     stop_trigger_f = float(levels["stop_px"])
-    ov_sl_now = _validated_grid_override("stop_limit_now")
-    ov_sl_p = _validated_grid_override("stop_limit_price")
+    ov_sl_now = _validated_grid_override("stop_limit_now", is_stop=True)
+    ov_sl_p = _validated_grid_override("stop_limit_price", is_stop=True)
     stop_limit_f = (
         ov_sl_p
         if ov_sl_p is not None
@@ -4509,14 +4541,46 @@ def _build_symbol_order_card(
     stop_dist_pct_f = _opt_float(row.get("stop_now_pct"), min_val=0.0001) or float(
         levels["stop_dist_pct"]
     )
-    be_floor_f = _pos_price("be_plus_fee_floor", levels["be_floor"])
-    t1r_f = _pos_price("target_1r", levels["target_1r"])
-    lock_1r_f = _pos_price("lock_at_1r", levels["lock_1r"])
-    t2r_f = _pos_price("target_2r", levels["target_2r"])
-    lock_2r_f = _pos_price("lock_at_2r", levels["lock_2r"])
-    t3r_f = _pos_price("target_3r", levels["target_3r"])
-    lock_3r_f = _pos_price("lock_at_3r", levels["lock_3r"])
-    fsr_px = _pos_price("fast_sell_rev_trigger", levels["fast_sell_rev"])
+    be_floor_f = (
+        v
+        if (v := _validated_grid_override("be_plus_fee_floor", is_stop=True)) is not None
+        else float(levels["be_floor"])
+    )
+    t1r_f = (
+        v
+        if (v := _validated_grid_override("target_1r")) is not None
+        else float(levels["target_1r"])
+    )
+    lock_1r_f = (
+        v
+        if (v := _validated_grid_override("lock_at_1r", is_stop=True)) is not None
+        else float(levels["lock_1r"])
+    )
+    t2r_f = (
+        v
+        if (v := _validated_grid_override("target_2r")) is not None
+        else float(levels["target_2r"])
+    )
+    lock_2r_f = (
+        v
+        if (v := _validated_grid_override("lock_at_2r", is_stop=True)) is not None
+        else float(levels["lock_2r"])
+    )
+    t3r_f = (
+        v
+        if (v := _validated_grid_override("target_3r")) is not None
+        else float(levels["target_3r"])
+    )
+    lock_3r_f = (
+        v
+        if (v := _validated_grid_override("lock_at_3r", is_stop=True)) is not None
+        else float(levels["lock_3r"])
+    )
+    fsr_px = (
+        v
+        if (v := _validated_grid_override("fast_sell_rev_trigger", is_stop=True)) is not None
+        else float(levels["fast_sell_rev"])
+    )
 
     raw_reentry_card = trail_spec.get("rapid_reentry_policy")
     reentry_pol: dict[str, Any] = (
@@ -7243,7 +7307,7 @@ _LEGACY_RETIRED_TV_WATCHLIST_IDS: frozenset[str] = frozenset({"357054653"})
 
 
 def _reject_legacy_tv_watchlist_id(value: Any, *, context: str) -> None:
-    """Fail-closed check refusing retired TradingView watchlist ID 357054653 in receipts."""
+    """Fail-closed check refusing retired TradingView watchlist IDs in receipts."""
     stack: list[Any] = [value]
     while stack:
         cur = stack.pop()
@@ -7296,8 +7360,57 @@ def _reject_legacy_tv_watchlist_id(value: Any, *, context: str) -> None:
                 )
 
 
+def _check_movers_bars_causal(movers: Mapping[str, Any], gen_dt: datetime) -> None:
+    """Enforce causal ordering: underlying entry bar_close_utc / ts_utc_ms <= generated_at_utc."""
+    gen_utc = gen_dt.astimezone(UTC)
+    gen_ms = int(gen_utc.timestamp() * 1000)
+    causal_valid = 0
+    first_violation: str | None = None
+    for sec in ("entries", "early_stage_ignition_movers", "movers", "candidates"):
+        rows = movers.get(sec)
+        if not isinstance(rows, Sequence) or isinstance(rows, (str, bytes)):
+            continue
+        for row in rows:
+            if not isinstance(row, Mapping):
+                continue
+            bc_raw = row.get("bar_close_utc")
+            row_violated = False
+            row_checked = False
+            if isinstance(bc_raw, str) and bc_raw.strip():
+                row_checked = True
+                try:
+                    bc_dt = datetime.fromisoformat(bc_raw.strip().replace("Z", "+00:00"))
+                except ValueError:
+                    row_violated = True
+                    first_violation = first_violation or f"Malformed bar_close_utc: {bc_raw!r}"
+                else:
+                    if bc_dt.tzinfo is None:
+                        row_violated = True
+                        first_violation = (
+                            first_violation or f"Mover bar_close_utc must be tz-aware: {bc_raw!r}"
+                        )
+                    elif bc_dt.astimezone(UTC) > gen_utc:
+                        row_violated = True
+                        first_violation = first_violation or (
+                            f"Causal violation: mover bar_close_utc {bc_raw!r} > "
+                            f"generated_at_utc {gen_utc.isoformat()}"
+                        )
+            ts_ms = row.get("ts_utc_ms")
+            if type(ts_ms) is int:
+                row_checked = True
+                if ts_ms > gen_ms:
+                    row_violated = True
+                    first_violation = first_violation or (
+                        f"Causal violation: mover ts_utc_ms {ts_ms} > generated_at_utc ms {gen_ms}"
+                    )
+            if row_checked and not row_violated:
+                causal_valid += 1
+    if first_violation is not None and causal_valid == 0:
+        raise ValueError(first_violation)
+
+
 def _validate_v2_movers_freshness(movers: Mapping[str, Any], *, now_utc: datetime) -> None:
-    """Enforce timezone-aware freshness (<=24h old, <=300s future) on v2 movers manifests."""
+    """Enforce shared causal & freshness bounds (<=24h old, <=1s future) on v2 movers manifests."""
     if movers.get("schema_version") != "tier0.whole-market-movers.v2":
         return
     g_raw = movers.get("generated_at_utc")
@@ -7307,9 +7420,11 @@ def _validate_v2_movers_freshness(movers: Mapping[str, Any], *, now_utc: datetim
     g_dt_raw = datetime.fromisoformat(g_norm)
     if g_dt_raw.tzinfo is None:
         raise ValueError(f"Movers manifest generated_at_utc must be tz-aware: {g_raw!r}")
-    age_s = (now_utc.astimezone(UTC) - g_dt_raw.astimezone(UTC)).total_seconds()
-    if age_s > 86_400.0 or age_s < -300.0:
+    gen_utc = g_dt_raw.astimezone(UTC)
+    age_s = (now_utc.astimezone(UTC) - gen_utc).total_seconds()
+    if age_s > 86_400.0 or age_s < -1.0:
         raise ValueError(f"Refusing stale or future v2 movers manifest generated_at_utc={g_raw!r}")
+    _check_movers_bars_causal(movers, gen_utc)
 
 
 def _read_strict_movers_for_refresh(movers_path: Path) -> tuple[bytes, dict[str, Any]]:
@@ -9095,17 +9210,59 @@ def refresh_tickets_from_paths(
                 and t.get("peak_confirmed") is not True
             ):
                 continue
-            if t["side"] != "SELL" or (
-                t["easy_to_borrow"]
-                and t["shortable"]
-                and (vu != "ALPACA" or t["active_session"] != "OVERNIGHT")
-            ):
+            allow_t = t["side"] != "SELL"
+            if t["side"] == "SELL" and (vu != "ALPACA" or t["active_session"] != "OVERNIGHT"):
+                wl_e = next(
+                    (
+                        me
+                        for me in movers.get("entries") or ()
+                        if isinstance(me, Mapping)
+                        and str(me.get("symbol") or "").strip().upper()
+                        == str(t.get("symbol") or "").strip().upper()
+                    ),
+                    None,
+                )
+                expected_bsrc = {"ALPACA": "alpaca_paper_asset", "IBKR": "ibkr_paper_4002"}[vu]
+                b_as_of = wl_e.get("borrow_as_of_utc") if isinstance(wl_e, Mapping) else None
+                ssr_blk = False
+                try:
+                    from tier0_sota.tv.bridge import (
+                        _check_manifest_ssr_not_active_or_corrupt,
+                        _parse_borrow_observation_utc,
+                    )
+
+                    _check_manifest_ssr_not_active_or_corrupt(
+                        str(t.get("symbol") or "").strip().upper(),
+                        movers,
+                        wl_e,
+                        now_ms=int(eff_wall_now.timestamp() * 1000),
+                    )
+                    _parse_borrow_observation_utc(
+                        b_as_of, now_ms=int(eff_wall_now.timestamp() * 1000)
+                    )
+                except ValueError:
+                    ssr_blk = True
+                allow_t = bool(
+                    not ssr_blk
+                    and isinstance(wl_e, Mapping)
+                    and wl_e.get("shortable") is True
+                    and wl_e.get("easy_to_borrow") is True
+                    and wl_e.get("borrow_source") == expected_bsrc
+                )
+            if allow_t:
                 t_vp = str(t.get("venue_profile") or vp).strip().upper()
                 if t_vp in _LIVE_VENUE_PROFILES or t_vp not in _PAPER_VENUE_PROFILES:
                     continue
-                validated = validate_tv_alert_payload(
-                    t["tv_alert_preset"], watchlist_manifest=movers, venue=vu
-                )
+                try:
+                    validated = validate_tv_alert_payload(
+                        t["tv_alert_preset"],
+                        watchlist_manifest=movers,
+                        venue=vu,
+                        require_affirmative_borrow=True,
+                        now_ms=int(eff_wall_now.timestamp() * 1000),
+                    )
+                except ValueError:
+                    continue
                 if t.get("preset_tier") == "SESSION_EARLY_IGNITION_PRESET":
                     early_ignition_presets.append(validated)
                 else:
@@ -9260,62 +9417,86 @@ def refresh_tickets_from_paths(
         movers_first_watchlist_text=wl_movers_first_txt,
     )
 
-    # All validations passed; commit audit state and regenerated pack artifacts together.
+    from tier0_sota.tv.bridge import (
+        _collect_executed_tv_alert_ids,
+        _load_audit_staged_state_full,
+        _preset_alert_id_family,
+        _staged_file_lock,
+    )
+
+    # All validations passed; hold one lock across audit DB, Parquet sync, & staged_scan JSON.
     staged_scan_path = out_dir / "staged_scan_presets.json"
-    if not is_paper_staging_vp:
-        with contextlib.suppress(OSError):
+    with _staged_file_lock(staged_scan_path):
+        if not is_paper_staging_vp:
             staged_scan_path.unlink(missing_ok=True)
 
-    persisted_audit = False
-    if staged_scan_doc is not None:
-        if extreme_presets:
-            persist_tv_presets_duckdb(
-                audit_db_path,
-                extreme_presets,
-                source="scanner_tickets",
-                meta_by_alert_id=meta_by_id,
-            )
-            persisted_audit = True
-        if early_ignition_presets:
-            persist_tv_presets_duckdb(
-                audit_db_path,
-                early_ignition_presets,
-                source="scanner_early_ignition",
-                meta_by_alert_id=meta_by_id,
-            )
-            persisted_audit = True
+        persisted_audit = False
+        if staged_scan_doc is not None:
+            _, _, _, exec_arch_ids = _load_audit_staged_state_full(audit_db_path)
+            exec_all_ids = exec_arch_ids | _collect_executed_tv_alert_ids(manifest_dir)
+            extreme_live = [
+                p for p in extreme_presets if not (_preset_alert_id_family(p) & exec_all_ids)
+            ]
+            early_live = [
+                p for p in early_ignition_presets if not (_preset_alert_id_family(p) & exec_all_ids)
+            ]
+            kept_live = [*extreme_live, *early_live]
+            staged_scan_doc["presets"] = kept_live
+            staged_scan_doc["extreme_mover_confirmed_count"] = len(extreme_live)
+            staged_scan_doc["session_early_ignition_count"] = len(early_live)
+            doc["staged_count"] = len(kept_live)
+            if extreme_live:
+                persist_tv_presets_duckdb(
+                    audit_db_path,
+                    extreme_live,
+                    source="scanner_tickets",
+                    meta_by_alert_id=meta_by_id,
+                )
+                persisted_audit = True
+            if early_live:
+                persist_tv_presets_duckdb(
+                    audit_db_path,
+                    early_live,
+                    source="scanner_early_ignition",
+                    meta_by_alert_id=meta_by_id,
+                )
+                persisted_audit = True
 
-    if not persisted_audit and audit_db_path.is_file():
-        sync_tv_audit_duckdb_snapshot(audit_db_path)
+        if not persisted_audit and audit_db_path.is_file():
+            sync_tv_audit_duckdb_snapshot(audit_db_path)
 
-    audit_summary = load_tv_audit_summary(audit_db_path)
+        audit_summary = load_tv_audit_summary(audit_db_path)
 
-    _atomic_write_text(out_dir / "live_half_auto_tickets.json", json.dumps(doc, indent=2) + "\n")
-    _atomic_write_text(out_dir / "LIVE_HALF_AUTO_ORDER_TICKETS.md", tickets_md)
-    _atomic_write_text(
-        out_dir / "tv_order_presets.json", json.dumps(order_presets, indent=2) + "\n"
-    )
-    _atomic_write_text(out_dir / "TV_ORDER_PRESET_CARDS.md", order_preset_cards_md)
-    _atomic_write_text(out_dir / "tier0_sota_tv_movers_first_live.txt", wl_movers_first_txt)
-    _atomic_write_text(
-        out_dir / "tier0_sota_tv_landscape_extreme_movers_live.txt", wl_landscape_txt
-    )
-    _atomic_write_text(out_dir / "tier0_sota_tv_high_liq_mid_large_caps_live.txt", wl_high_liq_txt)
-    if refreshed_receipt:
-        refreshed_receipt = refresh_tv_mcp_sync_receipt(
-            out_dir=out_dir,
-            manifest_dir=manifest_dir,
-            doc=doc,
-            order_presets=order_presets,
-            watchlist_payload=watchlist_payload,
-            pine_shas=synced_pine_shas,
-            staged_manual_count=len(manual_staged),
-            now_utc=now_utc,
-            write=True,
-            require_complete_pine_pack=True,
+        _atomic_write_text(
+            out_dir / "live_half_auto_tickets.json", json.dumps(doc, indent=2) + "\n"
         )
-    if staged_scan_doc is not None and is_paper_staging_vp:
-        _atomic_write_text(staged_scan_path, json.dumps(staged_scan_doc, indent=2) + "\n")
+        _atomic_write_text(out_dir / "LIVE_HALF_AUTO_ORDER_TICKETS.md", tickets_md)
+        _atomic_write_text(
+            out_dir / "tv_order_presets.json", json.dumps(order_presets, indent=2) + "\n"
+        )
+        _atomic_write_text(out_dir / "TV_ORDER_PRESET_CARDS.md", order_preset_cards_md)
+        _atomic_write_text(out_dir / "tier0_sota_tv_movers_first_live.txt", wl_movers_first_txt)
+        _atomic_write_text(
+            out_dir / "tier0_sota_tv_landscape_extreme_movers_live.txt", wl_landscape_txt
+        )
+        _atomic_write_text(
+            out_dir / "tier0_sota_tv_high_liq_mid_large_caps_live.txt", wl_high_liq_txt
+        )
+        if refreshed_receipt:
+            refreshed_receipt = refresh_tv_mcp_sync_receipt(
+                out_dir=out_dir,
+                manifest_dir=manifest_dir,
+                doc=doc,
+                order_presets=order_presets,
+                watchlist_payload=watchlist_payload,
+                pine_shas=synced_pine_shas,
+                staged_manual_count=len(manual_staged),
+                now_utc=now_utc,
+                write=True,
+                require_complete_pine_pack=True,
+            )
+        if staged_scan_doc is not None and is_paper_staging_vp:
+            _atomic_write_text(staged_scan_path, json.dumps(staged_scan_doc, indent=2) + "\n")
     pine_shas = read_destination_pine_shas(out_dir)
 
     artifacts_map = {
@@ -10191,7 +10372,12 @@ def _build_validated_alert_template(
         payload["easy_to_borrow"] = True
     if extra_fields:
         payload.update(dict(extra_fields))
-    validate_tv_alert_payload(payload, venue=eff_venue, live_intake=False)
+    validate_tv_alert_payload(
+        payload,
+        venue=eff_venue,
+        live_intake=False,
+        require_affirmative_borrow=False,
+    )
     return {
         "template_id": template_id,
         "title": title,
@@ -10467,7 +10653,12 @@ def _build_grand_rank_candidate_alert(
     if side_u == "SELL":
         raw_payload["shortable"] = True
         raw_payload["easy_to_borrow"] = True
-    validated = validate_tv_alert_payload(raw_payload, venue=eff_venue, live_intake=False)
+    validated = validate_tv_alert_payload(
+        raw_payload,
+        venue=eff_venue,
+        live_intake=False,
+        require_affirmative_borrow=False,
+    )
     TvAlertV1.model_validate(validated)
     return {
         "alert_type": alert_type,
@@ -11310,6 +11501,10 @@ def _validate_preset_setup_movers_input(
         return False, "FUTURE_MOVERS_TIMESTAMP", {}
     if age_ms > float(MAX_INPUT_AGE_MS):
         return False, "STALE_MOVERS_TIMESTAMP", {}
+    try:
+        _check_movers_bars_causal(raw_movers, gen_dt.astimezone(UTC))
+    except ValueError:
+        return False, "CAUSAL_MOVER_BAR_VIOLATION", {}
 
     if bundle_path.is_file():
         try:
@@ -11372,16 +11567,6 @@ def run_preset_setup_automation(
             active_session=active_sess,
             always_write=True,
         )
-    prune_report = prune_and_archive_staged_presets(
-        staged_path=staged_path,
-        manifest_dir=manifest_dir,
-        duckdb_path=audit_db_path,
-        now_utc=ts_utc,
-        active_session=active_sess,
-        always_write=True,
-        _allow_kept_revalidation_defer=True,
-    )
-
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
     bundle_path = manifest_dir / "live_lane_order_preset_bundle.json"
     input_valid, input_status, movers = _validate_preset_setup_movers_input(
@@ -11398,11 +11583,21 @@ def run_preset_setup_automation(
         if isinstance(pos, Mapping) and str(pos.get("symbol") or "").strip():
             locked_syms.add(str(pos["symbol"]).strip().upper())
 
-    # 2. Re-enrich any surviving fresh staged presets inside _staged_file_lock, drop unsafe rows,
-    #    and preserve preset_contracts_by_alert_id atomically.
+    # 1+2. Prune AND revalidate surviving presets under ONE _staged_file_lock BEFORE writing disk
+    #      so malformed/forbidden rows (e.g. port 4001) are never published even temporarily.
     kept_presets: list[dict[str, Any]] = []
     revalidation_refused: list[dict[str, str]] = []
     with _staged_file_lock(staged_path):
+        prune_report = prune_and_archive_staged_presets(
+            staged_path=staged_path,
+            manifest_dir=manifest_dir,
+            duckdb_path=audit_db_path,
+            now_utc=ts_utc,
+            active_session=active_sess,
+            always_write=True,
+            _allow_kept_revalidation_defer=True,
+            _commit_staged_write=False,
+        )
         kept_doc: dict[str, Any] = {}
         if staged_path.is_file():
             loaded_kept = _loads_strict_json(
@@ -11474,7 +11669,11 @@ def run_preset_setup_automation(
                         }
                     )
                     store_changed = True
-        if store_changed:
+        if (
+            store_changed
+            or prune_report.get("archived_count", 0) > 0
+            or (staged_path.is_file() and kept_doc)
+        ):
             _atomic_write_json(
                 staged_path,
                 {
@@ -11545,8 +11744,21 @@ def run_preset_setup_automation(
             if sym in locked_syms:
                 skipped_locked.append(sym)
                 continue
+            gen_cap_raw = movers.get("generated_at_utc")
+            gen_cap_ms: int | None = None
+            if isinstance(gen_cap_raw, str) and gen_cap_raw.strip():
+                try:
+                    gen_cap_dt = datetime.fromisoformat(gen_cap_raw.strip().replace("Z", "+00:00"))
+                    if gen_cap_dt.tzinfo is not None:
+                        gen_cap_ms = int(gen_cap_dt.astimezone(UTC).timestamp() * 1000)
+                except ValueError:
+                    gen_cap_ms = None
             bar_ms = _fresh_mover_bar_ms(
-                e.get("bar_close_utc"), now_ms, active_sess, max_age_ms=MAX_INPUT_AGE_MS
+                e.get("bar_close_utc"),
+                now_ms,
+                active_sess,
+                max_age_ms=MAX_INPUT_AGE_MS,
+                max_close_ms=gen_cap_ms,
             )
             if bar_ms is None or source is None:
                 continue
@@ -11720,6 +11932,7 @@ def run_preset_setup_automation(
                     watchlist_path=movers_path,
                     venue=vu,
                     live_intake=eff_live_intake,
+                    require_affirmative_borrow=True,
                     expected_source=source,
                 )
             except ValueError:

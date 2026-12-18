@@ -649,6 +649,8 @@ def test_xnys_holiday_early_close_and_overnight_alpaca_short_routing(
                 "natr_pct": 0.012,
                 "shortable": True,
                 "easy_to_borrow": True,
+                "borrow_source": "ibkr_paper_4002",
+                "borrow_as_of_utc": "2026-11-27T01:01:00Z",
             },
             {
                 "symbol": "MEME",
@@ -1496,6 +1498,7 @@ def test_tickets_order_presets_cards_finos_lwc_v5_exchange_watchlist_and_pine_sy
     stage_tv_alert_preset(
         _valid_alert(
             symbol="MSTR",
+            ts_utc_ms=int(datetime.fromisoformat(on_bar.replace("Z", "+00:00")).timestamp() * 1000),
             session="OVERNIGHT",
             order_type="STOP_LIMIT",
             trigger_price=84.0,
@@ -1606,6 +1609,8 @@ def test_tickets_order_presets_cards_finos_lwc_v5_exchange_watchlist_and_pine_sy
                         "bar_close_utc": on_bar,
                         "shortable": True,
                         "easy_to_borrow": True,
+                        "borrow_source": "ibkr_paper_4002",
+                        "borrow_as_of_utc": on_bar,
                     },
                     {
                         "rank": 4,
@@ -1958,6 +1963,8 @@ def test_bearish_neutral_regime_sell_never_flips_to_buy_or_hedge(tmp_path: Path)
                 "extreme_mover_eligible": True,
                 "shortable": True,
                 "easy_to_borrow": True,
+                "borrow_source": "ibkr_paper_4002",
+                "borrow_as_of_utc": on_bar,
                 "bar_close_utc": on_bar,
             },
         ],
@@ -2100,6 +2107,9 @@ def test_governed_top15_uses_iex_otc_prefixes_and_preserves_separate_manual_pres
         stage_tv_alert_preset(
             _valid_alert(
                 symbol=manual_sym,
+                ts_utc_ms=int(
+                    datetime.fromisoformat(on_bar.replace("Z", "+00:00")).timestamp() * 1000
+                ),
                 session="OVERNIGHT",
                 order_type="STOP_LIMIT",
                 trigger_price=40.0,
@@ -4411,6 +4421,7 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
         _valid_alert(
             venue="ALPACA",
             symbol="COHX",
+            ts_utc_ms=int(datetime.fromisoformat(bar_ts.replace("Z", "+00:00")).timestamp() * 1000),
             session="AFTER_HOURS",
             order_type="STOP_LIMIT",
             trigger_price=10.38,
@@ -4425,6 +4436,7 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
         _valid_alert(
             venue="ALPACA",
             symbol="AEHL",
+            ts_utc_ms=int(datetime.fromisoformat(bar_ts.replace("Z", "+00:00")).timestamp() * 1000),
             session="AFTER_HOURS",
             order_type="STOP_LIMIT",
             trigger_price=13.30,
@@ -5157,8 +5169,30 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
     assert len(abp["tv_alert_v1_templates"]) == 5
     for tpl in abp["tv_alert_v1_templates"]:
         assert tpl["validated_by_bridge"] is True
+        tp_p = tpl["payload"]
+        tp_wl = (
+            {
+                "entries": [
+                    {
+                        "symbol": tp_p["symbol"],
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "borrow_source": (
+                            "alpaca_paper_asset" if tp_p["venue"] == "ALPACA" else "ibkr_paper_4002"
+                        ),
+                        "borrow_as_of_utc": now_utc.isoformat(),
+                    }
+                ]
+            }
+            if tp_p["side"] == "SELL"
+            else None
+        )
         res = validate_tv_alert_payload(
-            tpl["payload"], venue=tpl["payload"]["venue"], live_intake=False
+            tp_p,
+            venue=tp_p["venue"],
+            live_intake=False,
+            watchlist_manifest=tp_wl,
+            now_ms=int(now_utc.timestamp() * 1000),
         )
         assert res["semi_auto_confirmed"] is False
         assert res["qty"] == 1
@@ -5257,7 +5291,7 @@ def test_tv_order_presets_dual_qty1_and_quality_scaled_cards() -> None:
                 "order_type": "STOP_LIMIT",
                 "entry_price": 14.0,
                 "limit_price": 14.08,
-                "stop_price": 13.5,
+                "stop_price": 13.72,
                 "target_price": 15.2,
                 "qty": 1,
                 "semi_auto_confirmed": False,
@@ -5758,7 +5792,32 @@ def test_grand_market_ranking_sync_watchlists_alerts_and_convergence_parity(
         assert alert_item["unprotected_shares_count"] == 0
         payload = alert_item["payload"]
         TvAlertV1.model_validate(payload)
-        validate_tv_alert_payload(payload, venue=payload["venue"], live_intake=False)
+        gr_wl = (
+            {
+                "entries": [
+                    {
+                        "symbol": payload["symbol"],
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "borrow_source": (
+                            "alpaca_paper_asset"
+                            if payload["venue"] == "ALPACA"
+                            else "ibkr_paper_4002"
+                        ),
+                        "borrow_as_of_utc": now_utc.isoformat(),
+                    }
+                ]
+            }
+            if payload["side"] == "SELL"
+            else None
+        )
+        validate_tv_alert_payload(
+            payload,
+            venue=payload["venue"],
+            live_intake=False,
+            watchlist_manifest=gr_wl,
+            now_ms=int(now_utc.timestamp() * 1000),
+        )
         mtr = payload["momentum_trigger_reason"]
         assert mtr["reconcile_target_price"] > 0
         assert mtr["scarcity_tier"] in {"RICH", "MID", "SCARCE", "ULTRA_SCARCE"}
@@ -5852,7 +5911,20 @@ def test_pine_v6_grand_ranking_reconcile_plots_and_alerts() -> None:
         },
     }
     TvAlertV1.model_validate(parsed)
-    staged = validate_tv_alert_payload(parsed, venue="IBKR")
+    ibkr_gr_wl = {
+        "entries": [
+            {
+                "symbol": "NVDA",
+                "shortable": True,
+                "easy_to_borrow": True,
+                "borrow_source": "ibkr_paper_4002",
+                "borrow_as_of_utc": datetime.fromtimestamp(1795747260, tz=UTC).isoformat(),
+            }
+        ]
+    }
+    staged = validate_tv_alert_payload(
+        parsed, venue="IBKR", watchlist_manifest=ibkr_gr_wl, now_ms=1795747260000
+    )
     assert staged["semi_auto_confirmed"] is False
     assert staged["qty"] == 1
     assert staged["momentum_trigger_reason"]["reconcile_target_price"] == pytest.approx(136.5)
@@ -6327,7 +6399,14 @@ def test_r4_p1_4_rth_ticket_and_grand_rank_producers_agree_on_entry_limit_stop(
     off_by_sym = {t["symbol"]: t for t in off_doc["tickets"]}
     off_wl = {
         "entries": [
-            {"symbol": sym, "shortable": True, "easy_to_borrow": True} for sym in ("OFFL", "OFFS")
+            {
+                "symbol": sym,
+                "shortable": True,
+                "easy_to_borrow": True,
+                "borrow_source": "alpaca_paper_asset",
+                "borrow_as_of_utc": rth_now.isoformat(),
+            }
+            for sym in ("OFFL", "OFFS")
         ]
     }
     for sym, trigger, stop in (("OFFL", 10.0049, 9.81), ("OFFS", 10.0095, 10.20)):
@@ -6340,6 +6419,7 @@ def test_r4_p1_4_rth_ticket_and_grand_rank_producers_agree_on_entry_limit_stop(
             {k: v for k, v in card["tv_alert_preset"].items() if k in TvAlertV1.model_fields},
             watchlist_manifest=off_wl,
             venue="ALPACA",
+            now_ms=int(rth_now.timestamp() * 1000),
         )
         assert validated["stop_price"] == pytest.approx(stop)
 

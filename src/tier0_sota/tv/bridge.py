@@ -1141,6 +1141,124 @@ def compute_session_initial_stop(
     return max(stop, from_limit) if side == "LONG" else min(stop, from_limit)
 
 
+def _check_manifest_ssr_not_active_or_corrupt(
+    symbol: str,
+    watchlist_manifest: Mapping[str, Any] | None,
+    wl_entry: Mapping[str, Any] | None,
+    *,
+    now_ms: int,
+) -> None:
+    """Fail-closed SSR Reg SHO Rule 201 & corrupt manifest SSR guard on SELL staging."""
+    if watchlist_manifest is None and wl_entry is None:
+        return
+    from tier0_sota.live.execution import _collect_manifest_ssr_active_symbols
+    from tier0_sota.live.paper_farm import is_row_ssr_active
+
+    ssr_map: dict[str, str] = {}
+    if watchlist_manifest is not None:
+        ssr_map, corrupt = _collect_manifest_ssr_active_symbols(
+            watchlist_manifest, persisted_ssr_map={}
+        )
+        if corrupt:
+            raise ValueError(f"SELL preset rejected due to corrupt SSR manifest for {symbol}")
+    now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=UTC)
+    if is_row_ssr_active(
+        wl_entry,
+        symbol=symbol,
+        ssr_active_until_by_symbol=ssr_map or None,
+        now_utc=now_dt,
+    ):
+        raise ValueError(f"SELL preset rejected by SSR active guard for {symbol}")
+
+
+def _legacy_and_canonical_alert_ids_v1(
+    *,
+    symbol: str,
+    ts_utc_ms: int,
+    side: str,
+    session: str,
+    trigger_price: Any,
+    stop_price: Any,
+    trailing_schedule: str,
+) -> tuple[str, set[str]]:
+    """Return canonical Decimal-normalized v1 alert_id plus historical legacy equivalents."""
+    trig_d = _parse_strict_finite_decimal(trigger_price, "trigger_price")
+    stop_d = _parse_strict_finite_decimal(stop_price, "stop_price")
+    canon_t = _format_decimal_hash_token(trig_d)
+    canon_s = _format_decimal_hash_token(stop_d)
+    canon_src = f"{symbol}:{ts_utc_ms}:{side}:{session}:{canon_t}:{canon_s}:{trailing_schedule}"
+    canon_id = hashlib.sha256(canon_src.encode("utf-8")).hexdigest()[:16]
+
+    t_variants = {canon_t, str(float(trig_d)), str(trig_d)}
+    s_variants = {canon_s, str(float(stop_d)), str(stop_d)}
+    legacy_ids: set[str] = {canon_id}
+    for tv in t_variants:
+        for sv in s_variants:
+            src_v = f"{symbol}:{ts_utc_ms}:{side}:{session}:{tv}:{sv}:{trailing_schedule}"
+            legacy_ids.add(hashlib.sha256(src_v.encode("utf-8")).hexdigest()[:16])
+    return canon_id, legacy_ids
+
+
+def _preset_alert_id_family(preset: Mapping[str, Any]) -> set[str]:
+    """Compute canonical and historical legacy alert_id equivalents for terminal replay checks."""
+    out: set[str] = set()
+    aid = str(preset.get("alert_id") or "").strip().lower()
+    if aid:
+        out.add(aid)
+    sym = str(preset.get("symbol") or "").strip().upper()
+    ts_ms = _opt_db_int(preset.get("ts_utc_ms"))
+    side = str(preset.get("side") or "").strip().upper()
+    sess = str(preset.get("session") or "").strip().upper()
+    sched = str(preset.get("trailing_schedule") or "").strip()
+    tp = preset.get("trigger_price")
+    sp = preset.get("stop_price")
+    if sym and ts_ms is not None and side and sess and sched and tp is not None and sp is not None:
+        try:
+            _, fam = _legacy_and_canonical_alert_ids_v1(
+                symbol=sym,
+                ts_utc_ms=ts_ms,
+                side=side,
+                session=sess,
+                trigger_price=tp,
+                stop_price=sp,
+                trailing_schedule=sched,
+            )
+            out.update(fam)
+            vp = str(preset.get("venue_profile") or "").strip().upper()
+            collar = preset.get("limit_collar_bps")
+            if vp and collar is not None:
+                trig_d = _parse_strict_finite_decimal(tp, "trigger_price")
+                stop_d = _parse_strict_finite_decimal(sp, "stop_price")
+                col_f = float(collar)
+                for ts_cand in (ts_ms, 0):
+                    for tv in {_format_decimal_hash_token(trig_d), str(float(trig_d)), str(trig_d)}:
+                        for sv in {
+                            _format_decimal_hash_token(stop_d),
+                            str(float(stop_d)),
+                            str(stop_d),
+                        }:
+                            for cv in {str(col_f), str(collar)}:
+                                ms = (
+                                    f"minimal:{sym}:{ts_cand}:{side}:{sess}:{vp}:"
+                                    f"{tv}:{sv}:{sched}:{cv}"
+                                )
+                                out.add(hashlib.sha256(ms.encode("utf-8")).hexdigest()[:16])
+        except (ValueError, InvalidOperation, TypeError):
+            pass
+    return out
+
+
+def _is_same_session_instance(row_dt: datetime, now_dt: datetime, session: str) -> bool:
+    """Verify staged alert belongs to the active session instance (not prior day/week)."""
+    row_et = row_dt.astimezone(_NY_TZ)
+    now_et = now_dt.astimezone(_NY_TZ)
+    sess = session.strip().upper()
+    if sess == "OVERNIGHT":
+        # Shift -20h so [20:00 day D, 04:00 day D+1) maps to day D.
+        return (row_et - timedelta(hours=20)).date() == (now_et - timedelta(hours=20)).date()
+    return row_et.date() == now_et.date()
+
+
 def _check_live_intake(
     m: TvAlertV1,
     venue: str,
@@ -1148,6 +1266,7 @@ def _check_live_intake(
     prof: _eng.SessionProtectionProfile,
     wl_entry: Mapping[str, Any] | None,
     expected_source: _IntakeSource,
+    watchlist_manifest: Mapping[str, Any] | None = None,
 ) -> None:
     if m.data_source != expected_source:
         raise ValueError(f"Live TV intake requires {expected_source}")
@@ -1185,6 +1304,9 @@ def _check_live_intake(
     if m.stop_price not in accepted_stops:
         raise ValueError(f"Stop disagrees with Rule-612 initial stop {expected_stop}")
     if m.side == "SELL":
+        _check_manifest_ssr_not_active_or_corrupt(
+            m.symbol, watchlist_manifest, wl_entry, now_ms=now_ms
+        )
         expected_src = {"ALPACA": "alpaca_paper_asset", "IBKR": "ibkr_paper_4002"}[venue]
         if (
             not wl_entry
@@ -1192,6 +1314,7 @@ def _check_live_intake(
             or not all(wl_entry.get(k) is True for k in ("shortable", "easy_to_borrow"))
         ):
             raise ValueError(f"No affirmative {venue} watchlist borrow evidence for SELL")
+        _parse_borrow_observation_utc(wl_entry.get("borrow_as_of_utc"), now_ms=now_ms)
         _parse_borrow_observation_utc(wl_entry.get("borrow_as_of_utc"), now_ms=now_ms)
 
 
@@ -1398,6 +1521,11 @@ def extract_active_preset_contract(
     }
 
 
+def _preset_pending_content_sha256(preset: Mapping[str, Any]) -> str:
+    """Hash canonical preset contents excluding transient staged_at_utc wall timestamps."""
+    return _canonical_json_sha256({k: v for k, v in preset.items() if k != "staged_at_utc"})
+
+
 def persist_tv_presets_duckdb(
     duckdb_path: Path,
     presets: Sequence[Mapping[str, Any]],
@@ -1431,8 +1559,12 @@ def persist_tv_presets_duckdb(
             raise ValueError(
                 "Refused TV audit persistence unless qty=1, paper_only, and confirmation locks hold"
             )
-        aid = str(preset["alert_id"])
-        meta = (meta_by_alert_id or {}).get(aid) or {}
+        aid = str(preset["alert_id"]).strip().lower()
+        meta = (
+            (meta_by_alert_id or {}).get(aid)
+            or (meta_by_alert_id or {}).get(str(preset["alert_id"]))
+            or {}
+        )
         row_status = (
             _opt_db_str(status or meta.get("status") or preset.get("status")) or "ACTIVE_STAGED"
         )
@@ -1512,7 +1644,15 @@ def persist_tv_presets_duckdb(
 
     duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     parquet_path = duckdb_path.with_name("tv_staged_presets.parquet")
-    pending_digest_map = {str(p["alert_id"]): _canonical_json_sha256(p) for p in presets}
+    eff_manifest_dir = (
+        duckdb_path.parent.parent
+        if duckdb_path.parent.name == "tv_sota_pack"
+        else duckdb_path.parent
+    )
+    exec_ledger_ids = _collect_executed_tv_alert_ids(eff_manifest_dir)
+    pending_digest_map = {
+        str(p["alert_id"]).strip().lower(): _preset_pending_content_sha256(p) for p in presets
+    }
     with _staged_path_rlock_only(duckdb_path), open_bounded_duckdb(duckdb_path) as conn:
         conn.execute(_DUCKDB_BASE_SCHEMA_SQL)
         for alter_sql in _DUCKDB_ALTER_STMTS:
@@ -1524,6 +1664,20 @@ def persist_tv_presets_duckdb(
                 "ALTER TABLE tv_staged_pending_publications "
                 "ADD COLUMN IF NOT EXISTS content_sha256 VARCHAR"
             )
+        existing_exec_rows = conn.execute(
+            "SELECT alert_id FROM tv_staged_presets "
+            "WHERE upper(COALESCE(status, '')) = 'EXECUTED_ARCHIVED'"
+        ).fetchall()
+        terminal_ids = {
+            str(r[0]).strip().lower() for r in existing_exec_rows if r and r[0]
+        } | exec_ledger_ids
+        for p_item, r_tup in zip(presets, rows, strict=True):
+            r_aid = str(r_tup[0]).strip().lower()
+            r_stat = str(r_tup[-1]).strip().upper()
+            if r_stat != "EXECUTED_ARCHIVED":
+                fam = _preset_alert_id_family(p_item) | {r_aid}
+                if fam & terminal_ids:
+                    raise ValueError(f"Refused reactivation of EXECUTED_ARCHIVED alert_id {r_aid}")
         with TemporaryDirectory(dir=duckdb_path.parent, prefix="tv_staged_presets.tmp.") as td:
             tmp_pq = Path(td) / "tv_staged_presets.parquet"
             conn.execute("BEGIN TRANSACTION")
@@ -1533,7 +1687,11 @@ def persist_tv_presets_duckdb(
                         "INSERT OR REPLACE INTO tv_staged_pending_publications "
                         "(alert_id, started_at_utc, content_sha256) VALUES (?, ?, ?)",
                         [
-                            (aid, now_iso, pending_digest_map.get(aid, ""))
+                            (
+                                str(aid).strip().lower(),
+                                now_iso,
+                                pending_digest_map.get(str(aid).strip().lower(), ""),
+                            )
                             for aid in pending_publication_alert_ids
                         ],
                     )
@@ -1541,12 +1699,20 @@ def persist_tv_presets_duckdb(
                 if contract_rows:
                     conn.executemany(_DUCKDB_CONTRACTS_INSERT_SQL, contract_rows)
                 conn.table("tv_staged_presets").write_parquet(str(tmp_pq))
-                os.replace(tmp_pq, parquet_path)
+                if os.path.lexists(parquet_path):
+                    st_dest = os.lstat(os.fspath(parquet_path))
+                    if stat.S_ISDIR(st_dest.st_mode):
+                        raise IsADirectoryError(
+                            f"Refusing non-regular TV Parquet destination: {parquet_path}"
+                        )
+                    if stat.S_ISLNK(st_dest.st_mode):
+                        raise OSError(f"Refusing symlink TV Parquet destination: {parquet_path}")
                 conn.execute("COMMIT")
             except Exception:
                 with suppress(Exception):
                     conn.execute("ROLLBACK")
                 raise
+            os.replace(tmp_pq, parquet_path)
 
 
 def persist_tv_preset_duckdb(
@@ -1735,44 +1901,103 @@ def _validate_staged_price_stop_contract(
                 f"{label} nested initial_stop_price {init_d} disagrees with stop_price {q_stop}"
             )
 
+    # Validate derived/supplied entry_limit_price strictly against Rule-612 and profile.
     eff_allow_entry_base = allow_entry_limit_base and (
-        row.get("schema_version") != "tier0.tv-alert.v1" and row.get("input_form") != "tv_alert_v1"
+        row.get("schema_version") is None and row.get("input_form") != "tv_alert_v1"
     )
+    lim_candidates: list[Decimal] = []
+    if isinstance(active_sp, Mapping) and active_sp.get("entry_limit_price") is not None:
+        raw_al = active_sp.get("entry_limit_price")
+        al_d = _parse_strict_finite_decimal(raw_al, f"{label}.active_sp.entry_limit_price")
+        _require_float_roundtrip_exact(al_d, f"{label}.active_sp.entry_limit_price")
+        q_al = _risk.quantize_rule_612(al_d, side=route_side, is_stop=False)
+        if al_d != q_al:
+            raise ValueError(
+                f"{label} active entry_limit_price {al_d} violates Rule-612 grid (expected {q_al})"
+            )
+        lim_candidates.append(al_d)
+    if row.get("entry_limit_price") is not None:
+        rl_d = _parse_strict_finite_decimal(
+            row.get("entry_limit_price"), f"{label}.entry_limit_price"
+        )
+        _require_float_roundtrip_exact(rl_d, f"{label}.entry_limit_price")
+        q_rl = _risk.quantize_rule_612(rl_d, side=route_side, is_stop=False)
+        if rl_d != q_rl:
+            raise ValueError(
+                f"{label} entry_limit_price {rl_d} violates Rule-612 grid (expected {q_rl})"
+            )
+        lim_candidates.append(rl_d)
+    if len(lim_candidates) == 2 and lim_candidates[0] != lim_candidates[1]:
+        raise ValueError(
+            f"{label} row entry_limit_price {lim_candidates[1]} disagrees with active preset "
+            f"{lim_candidates[0]}"
+        )
+    if lim_candidates and sess in _VALID_SESSIONS_24X5:
+        natr_raw = row.get("natr_pct")
+        natr_for_prof = (
+            _parse_strict_finite_decimal(natr_raw, f"{label}.natr_pct")
+            if natr_raw is not None and not isinstance(natr_raw, bool)
+            else Decimal("0.020")
+        )
+        _, prof_map = _eng.select_pooled_trailing_schedule(natr_for_prof)
+        sess_prof = _eng.get_session_protection_profile(sess, prof_map)
+        venue_u = str(row.get("venue") or "").strip().upper()
+        entry_collar = (
+            sess_prof.limit_collar_pct
+            if sess != "RTH"
+            else (_RTH_ENTRY_COLLAR_PCT if venue_u == "ALPACA" else Decimal("0"))
+        )
+        expected_lim = _eng.compute_collared_entry_limit_price(tp_dec, route_side, entry_collar)
+        accepted_lims = {expected_lim}
+        if sess == "RTH":
+            accepted_lims.add(
+                _eng.compute_collared_entry_limit_price(tp_dec, route_side, _RTH_ENTRY_COLLAR_PCT)
+            )
+            accepted_lims.add(
+                _eng.compute_collared_entry_limit_price(tp_dec, route_side, Decimal("0"))
+            )
+        if lim_candidates[0] not in accepted_lims:
+            raise ValueError(
+                f"{label} entry_limit_price {lim_candidates[0]} disagrees with session profile "
+                f"expected {sorted(accepted_lims)}"
+            )
+
     exceeds_trigger_cap = abs(Fraction(tp_dec) - Fraction(q_stop)) > Fraction(
         _risk.MAX_STOP_LOSS_PCT
     ) * Fraction(tp_dec)
     if exceeds_trigger_cap:
         entry_limit_ok = False
-        if eff_allow_entry_base:
-            lim_raw = (
-                active_sp.get("entry_limit_price")
-                if isinstance(active_sp, Mapping) and active_sp.get("entry_limit_price") is not None
-                else row.get("entry_limit_price")
-            )
-            if isinstance(lim_raw, (int, float, Decimal)) and not isinstance(lim_raw, bool):
-                lim_dec = _parse_strict_finite_decimal(lim_raw, f"{label}.entry_limit_price")
-                if lim_dec > Decimal("0"):
-                    _require_float_roundtrip_exact(lim_dec, f"{label}.entry_limit_price")
-                    init_ok = True
-                    if isinstance(active_sp, Mapping):
-                        init_raw = active_sp.get("initial_stop_price")
-                        if init_raw is None or isinstance(init_raw, bool):
-                            init_ok = False
-                        else:
-                            init_dec = _parse_strict_finite_decimal(
-                                init_raw, f"{label}.initial_stop_price"
-                            )
-                            init_ok = init_dec == q_stop
-                    side_order_ok = q_stop < lim_dec if side == "BUY" else q_stop > lim_dec
-                    if (
-                        init_ok
-                        and side_order_ok
-                        and abs(Fraction(lim_dec) - Fraction(q_stop))
-                        <= Fraction(_risk.MAX_STOP_LOSS_PCT) * Fraction(lim_dec)
-                    ):
-                        entry_limit_ok = True
+        if eff_allow_entry_base and lim_candidates:
+            lim_dec = lim_candidates[0]
+            if lim_dec > Decimal("0"):
+                init_ok = True
+                if isinstance(active_sp, Mapping):
+                    init_raw = active_sp.get("initial_stop_price")
+                    if init_raw is None or isinstance(init_raw, bool):
+                        init_ok = False
+                    else:
+                        init_dec = _parse_strict_finite_decimal(
+                            init_raw, f"{label}.initial_stop_price"
+                        )
+                        init_ok = init_dec == q_stop
+                side_order_ok = q_stop < lim_dec if side == "BUY" else q_stop > lim_dec
+                if (
+                    init_ok
+                    and side_order_ok
+                    and abs(Fraction(lim_dec) - Fraction(q_stop))
+                    <= Fraction(_risk.MAX_STOP_LOSS_PCT) * Fraction(lim_dec)
+                ):
+                    entry_limit_ok = True
         if not entry_limit_ok:
             raise ValueError(f"{label} stop distance exceeds {_risk.MAX_STOP_LOSS_PCT}")
+    for lim_chk in lim_candidates:
+        if abs(Fraction(lim_chk) - Fraction(q_stop)) > Fraction(_risk.MAX_STOP_LOSS_PCT) * Fraction(
+            lim_chk
+        ):
+            raise ValueError(
+                f"{label} executable entry_limit_price {lim_chk} stop distance exceeds "
+                f"{_risk.MAX_STOP_LOSS_PCT}"
+            )
 
 
 def _validate_broker_entry_order_lock(order_obj: Any, *, label: str) -> None:
@@ -1794,7 +2019,7 @@ def _validate_existing_staged_preset_row(
     """Fail-closed validation of every pre-existing staged row before re-publishing."""
     if not isinstance(item, Mapping):
         raise ValueError("Pre-existing staged preset entry must be a JSON object")
-    aid = str(item.get("alert_id") or "").strip()
+    aid = str(item.get("alert_id") or "").strip().lower()
     if not aid or not _HEX_ALERT_ID_RE.fullmatch(aid):
         raise ValueError(f"Pre-existing staged preset has invalid alert_id: {aid!r}")
     if type(item.get("qty")) is not int or item.get("qty") != 1:
@@ -1811,10 +2036,15 @@ def _validate_existing_staged_preset_row(
         raise ValueError(f"Pre-existing staged preset {aid} violates paper-only safety lock")
     if "bar_confirmed" in item and item.get("bar_confirmed") is not True:
         raise ValueError(f"Pre-existing staged preset {aid} violates bar_confirmed lock")
-    if "venue_profile" in item and item.get("venue_profile") is not None:
-        vp = item.get("venue_profile")
-        if not isinstance(vp, str) or vp not in _PAPER_VENUE_PROFILES:
-            raise ValueError(f"Pre-existing staged preset {aid} has non-paper venue_profile {vp!r}")
+    venue_u = str(item.get("venue") or "").strip().upper()
+    vp = item.get("venue_profile")
+    if not isinstance(vp, str) or vp not in _PAPER_VENUE_PROFILES:
+        raise ValueError(f"Pre-existing staged preset {aid} has non-paper venue_profile {vp!r}")
+    if venue_u and not vp.startswith(f"{venue_u}_"):
+        raise ValueError(
+            f"Pre-existing staged preset {aid} venue_profile {vp!r} "
+            f"disagrees with venue {venue_u!r}"
+        )
     _validate_broker_entry_order_lock(
         item.get("broker_entry_order"), label=f"Pre-existing staged preset {aid}"
     )
@@ -1823,6 +2053,44 @@ def _validate_existing_staged_preset_row(
         sess_u = str(item.get("session") or "").strip().upper()
         active_sp = sop.get(sess_u) if sess_u in sop else None
         if isinstance(active_sp, Mapping):
+            if (
+                ("paper_only" in active_sp and active_sp.get("paper_only") is not True)
+                or (
+                    "live_execution_enabled" in active_sp
+                    and active_sp.get("live_execution_enabled") is not False
+                )
+                or (
+                    "semi_auto_confirmed" in active_sp
+                    and active_sp.get("semi_auto_confirmed") is not False
+                )
+            ):
+                raise ValueError(
+                    f"Pre-existing staged preset {aid} ({sess_u}) violates nested safety lock"
+                )
+            for om_key in ("order_type", "order_mode"):
+                if active_sp.get(om_key) is not None and (
+                    str(active_sp.get(om_key)).strip().upper()
+                    != str(item.get("order_type") or "").strip().upper()
+                ):
+                    raise ValueError(
+                        f"Pre-existing staged preset {aid} ({sess_u}) {om_key} "
+                        "disagrees with order_type"
+                    )
+            for cb_key in ("limit_collar_bps", "collar_bps"):
+                if (
+                    active_sp.get(cb_key) is not None
+                    and item.get("limit_collar_bps") is not None
+                    and _parse_strict_finite_decimal(
+                        active_sp.get(cb_key), f"{aid}.{sess_u}.{cb_key}"
+                    )
+                    != _parse_strict_finite_decimal(
+                        item.get("limit_collar_bps"), f"{aid}.limit_collar_bps"
+                    )
+                ):
+                    raise ValueError(
+                        f"Pre-existing staged preset {aid} ({sess_u}) {cb_key} disagrees with "
+                        f"limit_collar_bps"
+                    )
             _validate_broker_entry_order_lock(
                 active_sp.get("broker_entry_order"),
                 label=f"Pre-existing staged preset {aid} ({sess_u})",
@@ -1835,8 +2103,10 @@ def _validate_existing_staged_preset_row(
         _propagate_decimal_keys=True,
     )
     is_v1_schema = item.get("schema_version") == "tier0.tv-alert.v1"
-    is_minimal_form = not is_v1_schema and (
-        not isinstance(contract, Mapping) or contract.get("input_form") == "minimal"
+    is_minimal_form = (
+        item.get("schema_version") is None
+        and isinstance(contract, Mapping)
+        and contract.get("input_form") == "minimal"
     )
     if isinstance(contract, Mapping) and is_v1_schema and contract.get("input_form") == "minimal":
         raise ValueError(
@@ -1930,7 +2200,7 @@ def _validate_existing_staged_contract_entry(
         val, path=f"$.contracts[{k_str}]", allow_decimal_keys=_STAGED_STORE_DECIMAL_KEYS
     )
     c_is_minimal = val.get("input_form") == "minimal" and (
-        row is None or row.get("schema_version") != "tier0.tv-alert.v1"
+        row is None or row.get("schema_version") is None
     )
     _validate_staged_price_stop_contract(
         val,
@@ -1980,23 +2250,33 @@ def _load_and_validate_existing_staged_store(
     if raw_existing_presets is not None:
         if not isinstance(raw_existing_presets, list):
             raise ValueError("Existing staged presets 'presets' field must be a list")
+        raw_contracts_lower = {
+            str(k).strip().lower(): v for k, v in raw_contracts_map.items() if type(k) is str
+        }
         for item in raw_existing_presets:
-            raw_aid = str(item.get("alert_id") or "").strip() if isinstance(item, Mapping) else ""
-            raw_c = raw_contracts_map.get(raw_aid) if raw_aid else None
+            raw_aid = (
+                str(item.get("alert_id") or "").strip().lower() if isinstance(item, Mapping) else ""
+            )
+            raw_c = raw_contracts_lower.get(raw_aid) if raw_aid else None
             validated_item = _validate_existing_staged_preset_row(
                 item, contract=raw_c if isinstance(raw_c, Mapping) else None
             )
-            aid = str(validated_item["alert_id"])
-            if aid.lower() in {k.lower() for k in merged_presets}:
+            aid = str(validated_item["alert_id"]).strip().lower()
+            validated_item["alert_id"] = aid
+            if aid in merged_presets:
                 raise ValueError(f"Duplicate alert_id in existing staged presets store: {aid!r}")
             merged_presets[aid] = validated_item
 
     merged_contracts: dict[str, dict[str, Any]] = {}
     for k, v in raw_contracts_map.items():
         ck, cv = _validate_existing_staged_contract_entry(
-            k, v, row=merged_presets.get(str(k).strip()) if type(k) is str else None
+            k, v, row=merged_presets.get(str(k).strip().lower()) if type(k) is str else None
         )
-        merged_contracts[ck] = cv
+        ck_low = ck.lower()
+        cv["alert_id"] = ck_low
+        if ck_low in merged_contracts:
+            raise ValueError(f"Duplicate contract key in staged store: {ck!r}")
+        merged_contracts[ck_low] = cv
     return merged_presets, merged_contracts
 
 
@@ -2018,47 +2298,56 @@ def _persist_staged_preset_batch_locked(
     _require_native_bridge_path(audit_db)
 
     prepared: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    seen_batch_digests: dict[str, str] = {}
     for preset in presets:
-        aid = str(preset.get("alert_id") or "").strip()
+        aid = str(preset.get("alert_id") or "").strip().lower()
         if not aid or not _HEX_ALERT_ID_RE.fullmatch(aid):
             raise ValueError("Staged preset must carry a stable non-empty hex alert_id")
-        refuse_live_endpoints(preset)
-        qty_val = preset.get("qty")
-        vp_chk = _opt_db_str(preset.get("venue_profile"))
-        v_chk = str(preset.get("venue") or "IBKR").strip().upper()
+        p_norm = dict(preset)
+        p_norm["alert_id"] = aid
+        p_digest = _preset_pending_content_sha256(p_norm)
+        if aid in seen_batch_digests:
+            if seen_batch_digests[aid] != p_digest:
+                raise ValueError(f"Duplicate alert_id in staged batch: {aid!r}")
+            continue
+        seen_batch_digests[aid] = p_digest
+        refuse_live_endpoints(p_norm)
+        qty_val = p_norm.get("qty")
+        vp_chk = _opt_db_str(p_norm.get("venue_profile"))
+        v_chk = str(p_norm.get("venue") or "IBKR").strip().upper()
         if (
-            preset.get("semi_auto_confirmed") is not False
+            p_norm.get("semi_auto_confirmed") is not False
             or type(qty_val) is not int
             or qty_val != 1
-            or ("paper_only" in preset and preset.get("paper_only") is not True)
+            or ("paper_only" in p_norm and p_norm.get("paper_only") is not True)
             or (
-                "live_execution_enabled" in preset
-                and preset.get("live_execution_enabled") is not False
+                "live_execution_enabled" in p_norm
+                and p_norm.get("live_execution_enabled") is not False
             )
-            or ("order_eligible" in preset and preset.get("order_eligible") is not False)
+            or ("order_eligible" in p_norm and p_norm.get("order_eligible") is not False)
             or vp_chk is None
             or vp_chk not in _PAPER_VENUE_PROFILES
             or not vp_chk.startswith(f"{v_chk}_")
         ):
             raise ValueError(f"Staged preset {aid} violates qty=1 / paper-only safety locks")
         _validate_broker_entry_order_lock(
-            preset.get("broker_entry_order"), label=f"Staged preset {aid}"
+            p_norm.get("broker_entry_order"), label=f"Staged preset {aid}"
         )
         _validate_strict_json_value(
-            preset,
+            p_norm,
             path=f"$.preset[{aid}]",
             allow_decimal_keys=_STAGED_STORE_DECIMAL_KEYS,
         )
         _validate_staged_price_stop_contract(
-            preset,
+            p_norm,
             label=f"Staged preset {aid}",
             require_prices=True,
             allow_entry_limit_base=(
-                input_form == "minimal" and preset.get("schema_version") != "tier0.tv-alert.v1"
+                input_form == "minimal" and p_norm.get("schema_version") is None
             ),
         )
-        contract = extract_active_preset_contract(preset, input_form=input_form)
-        prepared.append((aid, dict(preset), contract))
+        contract = extract_active_preset_contract(p_norm, input_form=input_form)
+        prepared.append((aid, p_norm, contract))
 
     eff_manifest_dir = (
         staged_path.parent.parent
@@ -2075,21 +2364,38 @@ def _persist_staged_preset_batch_locked(
         ) = _load_audit_staged_state_full(audit_db)
         exec_evidence_ids = _collect_executed_tv_alert_ids(eff_manifest_dir)
         executed_all = executed_archived_ids | exec_evidence_ids
+        # Reconcile any archived/executed rows still surviving on JSON from an interrupted prune.
+        for stale_arch in list(merged_presets.keys()):
+            if stale_arch.lower() in executed_all or stale_arch.lower() in archived_audit_ids:
+                merged_presets.pop(stale_arch, None)
+                merged_contracts.pop(stale_arch, None)
         stale_pending: list[str] = []
+        unresolved_pending: dict[str, str] = {}
         for p_aid, p_digest in pending_digests.items():
-            if (
-                p_aid in archived_audit_ids
-                or p_aid in merged_presets
-                and (not p_digest or _canonical_json_sha256(merged_presets[p_aid]) == p_digest)
+            if p_aid in archived_audit_ids or (
+                p_aid in merged_presets
+                and (
+                    not p_digest
+                    or _preset_pending_content_sha256(merged_presets[p_aid]) == p_digest
+                )
             ):
                 stale_pending.append(p_aid)
+            else:
+                unresolved_pending[p_aid] = p_digest
         if stale_pending:
             _clear_staged_publications_pending(audit_db, sorted(stale_pending))
 
         batch_aids = [aid for aid, _, _ in prepared]
         for aid, p_copy, contract in prepared:
-            if aid.lower() in executed_all:
+            aid_fam = _preset_alert_id_family(p_copy)
+            if aid_fam & executed_all:
                 raise ValueError(f"Refused reactivation of EXECUTED_ARCHIVED alert_id {aid}")
+            if aid in unresolved_pending:
+                exp_dig = unresolved_pending[aid]
+                if not exp_dig or _preset_pending_content_sha256(p_copy) != exp_dig:
+                    raise ValueError(
+                        f"Pending publication digest mismatch during recovery for alert_id {aid}"
+                    )
             merged_presets[aid] = p_copy
             merged_contracts[aid] = contract
 
@@ -2142,7 +2448,7 @@ def sync_tv_audit_duckdb_snapshot(duckdb_path: Path) -> bool:
     from tier0_sota.live.paper_farm import open_bounded_duckdb
 
     parquet_path = duckdb_path.with_name("tv_staged_presets.parquet")
-    with open_bounded_duckdb(duckdb_path) as conn:
+    with _staged_path_rlock_only(duckdb_path), open_bounded_duckdb(duckdb_path) as conn:
         conn.execute(_DUCKDB_BASE_SCHEMA_SQL)
         for alter_sql in _DUCKDB_ALTER_STMTS:
             conn.execute(alter_sql)
@@ -2433,31 +2739,51 @@ def validate_rth_oto_stop_feasibility(
     stop_price: Decimal,
     profile_stop_price: Decimal | None = None,
 ) -> None:
-    """Enforce Alpaca RTH OTO minimum $0.01 base-to-stop distance and immutable risk cap."""
-    if venue.strip().upper() != "ALPACA" or session.strip().upper() != "RTH":
-        return
+    """Enforce executable entry-limit & trigger stop <= MAX_STOP_LOSS_PCT across ALL sessions."""
+    vu = venue.strip().upper()
+    sess_u = session.strip().upper()
     stops_to_check: list[Decimal] = [stop_price]
     if profile_stop_price is not None and profile_stop_price != stop_price:
         stops_to_check.append(profile_stop_price)
-    for base_label, base_px in (
-        ("entry_limit_price", entry_limit_price),
-        ("trigger_price", ref_price),
-    ):
+    is_alp_rth = vu == "ALPACA" and sess_u == "RTH"
+    if vu == "IBKR" and sess_u == "RTH":
         for s_px in stops_to_check:
-            if route_side == "LONG":
-                if s_px > base_px - _ALPACA_OTO_MIN_STOP_DISTANCE:
+            lim_exceeds = abs(Fraction(entry_limit_price) - Fraction(s_px)) > Fraction(
+                _risk.MAX_STOP_LOSS_PCT
+            ) * Fraction(entry_limit_price)
+            trig_exceeds = abs(Fraction(ref_price) - Fraction(s_px)) > Fraction(
+                _risk.MAX_STOP_LOSS_PCT
+            ) * Fraction(ref_price)
+            if lim_exceeds and trig_exceeds:
+                raise ValueError(
+                    f"{sess_u} stop {s_px} exceeds immutable risk cap {_risk.MAX_STOP_LOSS_PCT} "
+                    f"from entry_limit_price {entry_limit_price} and trigger_price {ref_price}"
+                )
+        return
+    bases_to_check: tuple[tuple[str, Decimal], ...] = (
+        (("entry_limit_price", entry_limit_price), ("trigger_price", ref_price))
+        if is_alp_rth
+        else (("entry_limit_price", entry_limit_price),)
+    )
+    for base_label, base_px in bases_to_check:
+        for s_px in stops_to_check:
+            if is_alp_rth:
+                if route_side == "LONG":
+                    if s_px > base_px - _ALPACA_OTO_MIN_STOP_DISTANCE:
+                        raise ValueError(
+                            f"RTH OTO BUY stop {s_px} violates Alpaca minimum $0.01 distance "
+                            f"from {base_label} {base_px}"
+                        )
+                elif s_px < base_px + _ALPACA_OTO_MIN_STOP_DISTANCE:
                     raise ValueError(
-                        f"RTH OTO BUY stop {s_px} violates Alpaca minimum $0.01 distance "
+                        f"RTH OTO SELL stop {s_px} violates Alpaca minimum $0.01 distance "
                         f"from {base_label} {base_px}"
                     )
-            elif s_px < base_px + _ALPACA_OTO_MIN_STOP_DISTANCE:
+            if abs(Fraction(base_px) - Fraction(s_px)) > Fraction(
+                _risk.MAX_STOP_LOSS_PCT
+            ) * Fraction(base_px):
                 raise ValueError(
-                    f"RTH OTO SELL stop {s_px} violates Alpaca minimum $0.01 distance "
-                    f"from {base_label} {base_px}"
-                )
-            if abs(base_px - s_px) / base_px > _risk.MAX_STOP_LOSS_PCT:
-                raise ValueError(
-                    f"RTH OTO stop {s_px} exceeds immutable risk cap {_risk.MAX_STOP_LOSS_PCT} "
+                    f"{sess_u} stop {s_px} exceeds immutable risk cap {_risk.MAX_STOP_LOSS_PCT} "
                     f"from {base_label} {base_px}"
                 )
 
@@ -2700,11 +3026,22 @@ def validate_session_preset_contract(
                     raise ValueError(
                         f"SELL stop {raw_stop_d} (quantized {q_stop}) must be > trigger {ref_price}"
                     )
-                dist_pct = abs(ref_price - q_stop) / ref_price
-                if abs(Fraction(ref_price) - Fraction(q_stop)) > Fraction(
-                    _risk.MAX_STOP_LOSS_PCT
-                ) * Fraction(ref_price):
-                    raise ValueError(f"Stop distance {dist_pct} exceeds {_risk.MAX_STOP_LOSS_PCT}")
+                eff_entry_collar = (
+                    prof.limit_collar_pct
+                    if is_ext
+                    else (_RTH_ENTRY_COLLAR_PCT if vu == "ALPACA" else Decimal("0"))
+                )
+                eff_entry_lim = _eng.compute_collared_entry_limit_price(
+                    ref_price, route_side, eff_entry_collar
+                )
+                for _bl, _bp in (("ref_price", ref_price), ("entry_limit_price", eff_entry_lim)):
+                    if abs(Fraction(_bp) - Fraction(q_stop)) > Fraction(
+                        _risk.MAX_STOP_LOSS_PCT
+                    ) * Fraction(_bp):
+                        raise ValueError(
+                            f"stop_price {q_stop} exceeds immutable {_risk.MAX_STOP_LOSS_PCT} cap "
+                            f"from {_bl} {_bp}"
+                        )
             validated_local_stop = q_stop
 
     return {
@@ -3130,6 +3467,7 @@ def prune_and_archive_staged_presets(
     executed_alert_ids: Iterable[str] | None = None,
     always_write: bool = False,
     _allow_kept_revalidation_defer: bool = False,
+    _commit_staged_write: bool = True,
 ) -> dict[str, Any]:
     """Prune expired, legacy, and already-executed presets from staged_tv_presets.json.
 
@@ -3298,6 +3636,17 @@ def prune_and_archive_staged_presets(
                 archive_status = "LEGACY_PRUNED"
             elif (
                 row_sess != cur_sess
+                or (
+                    row_ts_ms is not None
+                    and not _is_same_session_instance(
+                        datetime.fromtimestamp(row_ts_ms / 1000.0, tz=UTC), ts_now, cur_sess
+                    )
+                )
+                or (
+                    staged_dt is not None
+                    and staged_dt <= ts_now
+                    and not _is_same_session_instance(staged_dt, ts_now, cur_sess)
+                )
                 or (
                     max_age_ms is not None
                     and row_ts_ms is not None
@@ -3492,7 +3841,7 @@ def prune_and_archive_staged_presets(
                 meta_by_alert_id=archive_meta,
             )
 
-        if out_doc is not None:
+        if out_doc is not None and _commit_staged_write:
             _atomic_write_json(staged_path, out_doc, pre_rendered_text=rendered_out)
 
     return {
@@ -3554,9 +3903,11 @@ def _check_non_live_short_borrow(
     venue: str,
     wl_entry: Mapping[str, Any] | None,
     now_ms: int,
-    require_affirmative_borrow: bool,
+    require_affirmative_borrow: bool = True,
+    watchlist_manifest: Mapping[str, Any] | None = None,
 ) -> None:
-    """Enforce short borrow rules for non-live staging while preserving optional watchlist mode."""
+    """Enforce short borrow and SSR gates for non-live SELL staging."""
+    _check_manifest_ssr_not_active_or_corrupt(symbol, watchlist_manifest, wl_entry, now_ms=now_ms)
     if require_affirmative_borrow:
         _require_affirmative_short_borrow(symbol, venue=venue, wl_entry=wl_entry, now_ms=now_ms)
         return
@@ -3574,10 +3925,11 @@ def validate_tv_alert_payload(
     watchlist_manifest: Mapping[str, Any] | None = None,
     venue: str = "IBKR",
     live_intake: bool = False,
-    require_affirmative_borrow: bool = False,
+    require_affirmative_borrow: bool = True,
     expected_source: _IntakeSource = "tradingview_pine_v6",
     observed_data_source: str | None = None,
     observed_data_ts_utc_ms: int | None = None,
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
     """Validate a tier0.tv-alert.v1 payload fail-closed and return normalized staged preset."""
     if not isinstance(payload, Mapping):
@@ -3645,7 +3997,7 @@ def validate_tv_alert_payload(
         raise ValueError(f"Stop distance {stop_dist_pct} exceeds {_risk.MAX_STOP_LOSS_PCT}")
 
     wl_entry = _lookup_watchlist_entry(watchlist_manifest, m.symbol)
-    now_ms = time.time_ns() // 1_000_000
+    eff_now_ms = now_ms if now_ms is not None else (time.time_ns() // 1_000_000)
     if live_intake:
         if m.side == "SELL":
             if m.shortable is False or m.easy_to_borrow is False:
@@ -3654,7 +4006,15 @@ def validate_tv_alert_payload(
                 wl_entry.get("shortable") is not True or wl_entry.get("easy_to_borrow") is not True
             ):
                 raise ValueError(f"SELL preset rejected by watchlist borrow gate for {m.symbol}")
-        _check_live_intake(m, vu, now_ms, prof, wl_entry, expected_source)
+        _check_live_intake(
+            m,
+            vu,
+            eff_now_ms,
+            prof,
+            wl_entry,
+            expected_source,
+            watchlist_manifest=watchlist_manifest,
+        )
     elif m.side == "SELL":
         if m.shortable is False or m.easy_to_borrow is False:
             raise ValueError(f"SELL preset rejected for non-ETB symbol {m.symbol}")
@@ -3662,8 +4022,9 @@ def validate_tv_alert_payload(
             m.symbol,
             venue=vu,
             wl_entry=wl_entry,
-            now_ms=now_ms,
+            now_ms=eff_now_ms,
             require_affirmative_borrow=require_affirmative_borrow,
+            watchlist_manifest=watchlist_manifest,
         )
 
     resolved_vp = m.venue_profile or _resolve_default_paper_venue_profile(vu)
@@ -3866,7 +4227,7 @@ def validate_tv_alert_payload(
         "reentry_cooldown_secs": m.reentry_cooldown_secs,
         "strategy_id": m.strategy_id,
         "semi_auto_confirmed": False,
-        "staged_at_utc": datetime.fromtimestamp(now_ms / 1000, tz=UTC).isoformat(),
+        "staged_at_utc": datetime.fromtimestamp(eff_now_ms / 1000, tz=UTC).isoformat(),
         "min_trailing_pct": eff_min_trail,
         "execution_mechanism": str(
             active_sp.get("execution_mechanism")
@@ -3913,7 +4274,7 @@ def stage_tv_alert_preset(
     watchlist_path: Path = DEFAULT_WATCHLIST_PATH,
     venue: str = "IBKR",
     live_intake: bool = False,
-    require_affirmative_borrow: bool = False,
+    require_affirmative_borrow: bool = True,
     expected_source: _IntakeSource = "tradingview_pine_v6",
     observed_data_source: str | None = None,
     observed_data_ts_utc_ms: int | None = None,
@@ -3969,7 +4330,7 @@ def _stage_tv_alert_batch(
     watchlist_path: Path = DEFAULT_WATCHLIST_PATH,
     venue: str = "IBKR",
     live_intake: bool = False,
-    require_affirmative_borrow: bool = False,
+    require_affirmative_borrow: bool = True,
 ) -> list[dict[str, Any]]:
     """Validate an entire alert batch fail-closed before committing atomically to all stores."""
     if not items:
@@ -4321,10 +4682,10 @@ def stage_symbol_from_live_quote(
 def resolve_or_stage_symbol_alert(
     symbol_or_alert_id: str,
     *,
-    side: Literal["BUY", "SELL"] = "BUY",
+    side: Literal["BUY", "SELL"] | None = None,
     staged_path: Path = DEFAULT_PACK_STAGED_PATH,
     watchlist_path: Path = DEFAULT_MOVERS_PATH,
-    venue: str = "ALPACA",
+    venue: str | None = None,
     venue_profile: str | None = None,
     refresh_quote: bool = False,
     data_client: Any | None = None,
@@ -4434,20 +4795,32 @@ def resolve_or_stage_symbol_alert(
                     )
                     if init_sop != sp_exact:
                         return False
-                if active_sop.get("order_type") is not None and (
-                    str(active_sop.get("order_type")).strip().upper()
-                    != str(row.get("order_type") or "").strip().upper()
-                ):
-                    return False
-                if active_sop.get("limit_collar_bps") is not None and (
-                    _parse_strict_finite_decimal(
-                        active_sop.get("limit_collar_bps"), "reused.sop.limit_collar_bps"
+                if (
+                    ("paper_only" in active_sop and active_sop.get("paper_only") is not True)
+                    or (
+                        "live_execution_enabled" in active_sop
+                        and active_sop.get("live_execution_enabled") is not False
                     )
-                    != _parse_strict_finite_decimal(
-                        row.get("limit_collar_bps"), "reused.limit_collar_bps"
+                    or (
+                        "semi_auto_confirmed" in active_sop
+                        and active_sop.get("semi_auto_confirmed") is not False
                     )
                 ):
                     return False
+                for om_k in ("order_type", "order_mode"):
+                    if active_sop.get(om_k) is not None and (
+                        str(active_sop.get(om_k)).strip().upper()
+                        != str(row.get("order_type") or "").strip().upper()
+                    ):
+                        return False
+                for cb_k in ("limit_collar_bps", "collar_bps"):
+                    if active_sop.get(cb_k) is not None and (
+                        _parse_strict_finite_decimal(active_sop.get(cb_k), f"reused.sop.{cb_k}")
+                        != _parse_strict_finite_decimal(
+                            row.get("limit_collar_bps"), "reused.limit_collar_bps"
+                        )
+                    ):
+                        return False
             validate_session_preset_contract(
                 session=sess_norm,
                 side=side_norm,
@@ -4467,6 +4840,9 @@ def resolve_or_stage_symbol_alert(
             if side_norm == "SELL":
                 row_sym_chk = str(row.get("symbol") or "").strip().upper()
                 wl_entry_reuse = _lookup_watchlist_entry(wl_manifest_reuse, row_sym_chk)
+                _check_manifest_ssr_not_active_or_corrupt(
+                    row_sym_chk, wl_manifest_reuse, wl_entry_reuse, now_ms=now_ms_reuse
+                )
                 _require_affirmative_short_borrow(
                     row_sym_chk,
                     venue=venue_norm,
@@ -4489,9 +4865,34 @@ def resolve_or_stage_symbol_alert(
             return False
         row_dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC)
         age_secs = (now - row_dt).total_seconds()
-        if age_secs < 0.0 or age_secs > 86_400.0:
+        max_reuse_secs = float(_ARCHIVE_STALE_AGE_HOURS * 3600)
+        if age_secs < 0.0 or age_secs > max_reuse_secs:
+            return False
+        if not _is_same_session_instance(row_dt, now, sess_norm):
+            return False
+        staged_dt = _parse_iso_utc(row.get("staged_at_utc"))
+        if (
+            staged_dt is not None
+            and staged_dt <= now
+            and not _is_same_session_instance(staged_dt, now, sess_norm)
+        ):
             return False
         return require_session is None or sess_norm == require_session
+
+    def _collect_blocked_reuse_ids() -> set[str]:
+        eff_manifest_dir = (
+            staged_path.parent.parent
+            if staged_path.parent.name == "tv_sota_pack"
+            else staged_path.parent
+        )
+        blocked = _collect_executed_tv_alert_ids(eff_manifest_dir)
+        audit_db = _resolve_tv_audit_duckdb_path(staged_path)
+        try:
+            _, arch_ids, pend_dig, exec_ids = _load_audit_staged_state_full(audit_db)
+            blocked |= {a.lower() for a in arch_ids} | exec_ids | {p.lower() for p in pend_dig}
+        except (OSError, ValueError):
+            pass
+        return blocked
 
     def _read_reusable_candidates(cand_path: Path) -> list[Any]:
         if not cand_path.is_file() or cand_path.is_symlink():
@@ -4515,10 +4916,15 @@ def resolve_or_stage_symbol_alert(
         raw_presets = doc.get("presets")
         return list(raw_presets) if isinstance(raw_presets, list) else []
 
+    req_side_u = side.strip().upper() if isinstance(side, str) and side.strip() else None
+    req_venue_u = venue.strip().upper() if isinstance(venue, str) and venue.strip() else None
     cur_sess = _eng.classify_us_equity_session_et(int(now.timestamp() * 1_000_000_000))
     if _HEX_ALERT_ID_RE.fullmatch(raw):
         target_aid = raw.lower()
         if cur_sess == "CLOSED":
+            raise ValueError(f"Active valid staged preset not found for alert_id={target_aid}")
+        blocked_ids = _collect_blocked_reuse_ids()
+        if target_aid in blocked_ids:
             raise ValueError(f"Active valid staged preset not found for alert_id={target_aid}")
         for cand_path in (staged_path, staged_path.parent / "staged_scan_presets.json"):
             for row in _read_reusable_candidates(cand_path):
@@ -4529,19 +4935,29 @@ def resolve_or_stage_symbol_alert(
                         require_venue_profile=req_vp_norm,
                     )
                     and str(row.get("alert_id") or "").strip().lower() == target_aid
+                    and not (_preset_alert_id_family(row) & blocked_ids)
+                    and (
+                        req_side_u is None
+                        or str(row.get("side") or "").strip().upper() == req_side_u
+                    )
+                    and (
+                        req_venue_u is None
+                        or str(row.get("venue") or "").strip().upper() == req_venue_u
+                    )
                 ):
                     return {
                         "ok": True,
                         "reused": True,
                         "alert_id": target_aid,
-                        "preset": dict(row),
+                        "preset": _coerce_json_render_decimals(dict(row)),
                     }
         raise ValueError(f"Active valid staged preset not found for alert_id={target_aid}")
 
     sym = TvAlertV1._clean_symbol(raw)
-    side_u = side.strip().upper()
-    vu = venue.strip().upper()
+    side_u = req_side_u or "BUY"
+    vu = req_venue_u or "ALPACA"
     if not refresh_quote and cur_sess != "CLOSED":
+        blocked_ids = _collect_blocked_reuse_ids()
         for cand_path in (staged_path, staged_path.parent / "staged_scan_presets.json"):
             for row in _read_reusable_candidates(cand_path):
                 if (
@@ -4550,6 +4966,7 @@ def resolve_or_stage_symbol_alert(
                         require_session=cur_sess,
                         require_venue_profile=req_vp_norm,
                     )
+                    and not (_preset_alert_id_family(row) & blocked_ids)
                     and str(row.get("symbol") or "").strip().upper() == sym
                     and str(row.get("side") or "").strip().upper() == side_u
                     and str(row.get("venue") or "").strip().upper() == vu
@@ -4557,8 +4974,8 @@ def resolve_or_stage_symbol_alert(
                     return {
                         "ok": True,
                         "reused": True,
-                        "alert_id": str(row["alert_id"]),
-                        "preset": dict(row),
+                        "alert_id": str(row["alert_id"]).strip().lower(),
+                        "preset": _coerce_json_render_decimals(dict(row)),
                     }
     return stage_symbol_from_live_quote(
         sym,
@@ -5317,10 +5734,22 @@ def _validate_governed_publisher_wire(
         paper_only=wire_raw.get("paper_only"),
         validate_local_stop_price=True,
     )
-    if abs(Fraction(wire.trigger_price) - Fraction(q_stop)) > Fraction(
-        _risk.MAX_STOP_LOSS_PCT
-    ) * Fraction(wire.trigger_price):
-        raise ValueError(f"Decision-11 wire stop distance exceeds {_risk.MAX_STOP_LOSS_PCT}")
+    eff_entry_collar = (
+        wire.limit_collar_bps / Decimal("10000")
+        if wire.session != "RTH"
+        else (_RTH_ENTRY_COLLAR_PCT if expected_venue == "ALPACA" else Decimal("0"))
+    )
+    eff_entry_lim = _eng.compute_collared_entry_limit_price(
+        wire.trigger_price, route_side, eff_entry_collar
+    )
+    validate_rth_oto_stop_feasibility(
+        venue=expected_venue,
+        session=wire.session,
+        route_side=route_side,
+        ref_price=wire.trigger_price,
+        entry_limit_price=eff_entry_lim,
+        stop_price=q_stop,
+    )
     return wire
 
 
@@ -6503,14 +6932,13 @@ def _resolve_and_verify_receipt_freshness(
     if recv_wall_dt is None:
         fresh = _rc.evaluate_clock_freshness(None, receiver_clock_evidence)
         return fresh, "RECEIPT_FRESHNESS_RECEIVER_CLOCK_MALFORMED"
-    if now_utc is not None:
-        eff_now_r = now_utc.astimezone(UTC)
-        if recv_wall_dt > eff_now_r:
-            fresh = _rc.evaluate_clock_freshness(None, receiver_clock_evidence)
-            return fresh, "RECEIPT_FRESHNESS_FUTURE_RECEIVER_CLOCK"
-        if (eff_now_r - recv_wall_dt).total_seconds() > _rc.SOURCE_FRESHNESS_CEILING_SECONDS:
-            fresh = _rc.evaluate_clock_freshness(None, receiver_clock_evidence)
-            return fresh, "RECEIPT_FRESHNESS_STALE_RECEIVER_CLOCK"
+    eff_now_r = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    if recv_wall_dt > eff_now_r:
+        fresh = _rc.evaluate_clock_freshness(None, receiver_clock_evidence)
+        return fresh, "RECEIPT_FRESHNESS_FUTURE_RECEIVER_CLOCK"
+    if (eff_now_r - recv_wall_dt).total_seconds() > _rc.SOURCE_FRESHNESS_CEILING_SECONDS:
+        fresh = _rc.evaluate_clock_freshness(None, receiver_clock_evidence)
+        return fresh, "RECEIPT_FRESHNESS_STALE_RECEIVER_CLOCK"
     env_gen_at = _rc._parse_utc_instant(envelope.generated_at_utc)
     clock_gen_at = _rc._parse_utc_instant(chosen_scan_clock.get("generated_at_utc"))
     bound_ok = (
@@ -7804,8 +8232,17 @@ def _recheck_decision11_duplicate_recovery_eligibility(
     candidate: Mapping[str, Any] | None = None,
     retained_acquisition_evidence: Mapping[str, Any] | None = None,
     now_utc: datetime | None = None,
+    historical_replay: bool = False,
 ) -> tuple[bool, str, str | None, dict[str, Any] | None, dict[str, Any] | None]:
     """Re-evaluate freshness & governing eligibility before staging a recovered duplicate."""
+    eff_recv_clock = receiver_clock_evidence
+    if eff_recv_clock is None and historical_replay:
+        eff_recv_clock = _rc.capture_observer_clock_evidence(
+            observer_id="tv_decision11_intake_receiver"
+        )
+    eff_now_utc = now_utc
+    if eff_now_utc is None and historical_replay and isinstance(eff_recv_clock, Mapping):
+        eff_now_utc = _rc._parse_utc_instant(eff_recv_clock.get("wall_utc"))
     try:
         envelope, bar_eval, mtf_inventory, _ = validate_decision11_intake_envelope(payload)
     except ValueError as exc:
@@ -7842,7 +8279,7 @@ def _recheck_decision11_duplicate_recovery_eligibility(
         expected_code_digest=expected_code_digest,
         release_dir=release_dir,
         scan_clock_evidence=scan_clock_evidence,
-        receiver_clock_evidence=receiver_clock_evidence,
+        receiver_clock_evidence=eff_recv_clock,
         clock_offset_evidence=clock_offset_evidence,
         explicit_relative_error_bound_us=explicit_relative_error_bound_us,
         bound_provenance=bound_provenance,
@@ -7852,7 +8289,7 @@ def _recheck_decision11_duplicate_recovery_eligibility(
         calibration_expected_cohort_ids_by_side=calibration_expected_cohort_ids_by_side,
         candidate=candidate,
         retained_acquisition_evidence=retained_acquisition_evidence,
-        now_utc=now_utc,
+        now_utc=eff_now_utc,
     )
     return (
         outcome == DECISION11_OUTCOME_ACCEPTED and actionable,
@@ -7884,8 +8321,10 @@ def ingest_decision11_intake_event(
     explicit_relative_error_bound_us: int | None = None,
     bound_provenance: str | None = None,
     candidate: Mapping[str, Any] | None = None,
+    watchlist_manifest: Mapping[str, Any] | None = None,
     retained_acquisition_evidence: Mapping[str, Any] | None = None,
     now_utc: datetime | None = None,
+    historical_replay: bool = False,
 ) -> dict[str, Any]:
     """Ingest one typed event through Decision-11 local bridge intake with durable receipts.
 
@@ -7930,16 +8369,14 @@ def ingest_decision11_intake_event(
     cached_gate_only = ranking_doc is None
 
     effective_receiver_clock: Mapping[str, Any] | None = receiver_clock_evidence
-    if now_utc is not None:
-        ts_now = now_utc.astimezone(UTC)
-    elif (
-        isinstance(receiver_clock_evidence, Mapping)
-        and (parsed_recv := _rc._parse_utc_instant(receiver_clock_evidence.get("wall_utc")))
-        is not None
-    ):
-        ts_now = parsed_recv
-    else:
-        ts_now = datetime.now(UTC)
+    if effective_receiver_clock is None and historical_replay:
+        effective_receiver_clock = _rc.capture_observer_clock_evidence(
+            observer_id="tv_decision11_intake_receiver"
+        )
+    eff_now_utc = now_utc
+    if eff_now_utc is None and historical_replay and isinstance(effective_receiver_clock, Mapping):
+        eff_now_utc = _rc._parse_utc_instant(effective_receiver_clock.get("wall_utc"))
+    ts_now = (eff_now_utc or datetime.now(UTC)).astimezone(UTC)
     now_iso = ts_now.isoformat()
 
     envelope: Decision11IntakeEnvelope | None = None
@@ -8081,8 +8518,30 @@ def ingest_decision11_intake_event(
                         ),
                         candidate=candidate,
                         retained_acquisition_evidence=retained_acquisition_evidence,
-                        now_utc=now_utc,
+                        now_utc=eff_now_utc,
                     )
+                    if actionable_preset_emitted and payload.get("payload") is not None:
+                        eff_wl_d11 = (
+                            movers_doc
+                            if movers_doc is not None
+                            else (
+                                watchlist_manifest
+                                if watchlist_manifest is not None
+                                else (
+                                    {"entries": [dict(candidate)]}
+                                    if isinstance(candidate, Mapping)
+                                    else None
+                                )
+                            )
+                        )
+                        try:
+                            _validate_decision11_staged_preset(
+                                dict(payload), watchlist_manifest=eff_wl_d11
+                            )
+                        except ValueError as exc_p:
+                            actionable_preset_emitted = False
+                            outcome = DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED
+                            reason = f"DECISION11_PRESET_ELIGIBILITY_FAILED:{exc_p}"
                     if actionable_preset_emitted:
                         preset_record: dict[str, Any] = {
                             "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
@@ -8475,23 +8934,33 @@ def _load_audit_staged_alert_ids(audit_db: Path) -> set[str]:
     return archived_ids | (active_ids - pending_ids)
 
 
-def _mark_staged_publications_pending(audit_db: Path, alert_ids: Sequence[str]) -> None:
-    """Durably record in-flight staged JSON publications before DuckDB/Parquet/JSON commit."""
+def _mark_staged_publications_pending(
+    audit_db: Path, alert_ids: Sequence[str] | Mapping[str, str]
+) -> None:
+    """Persist durable pending-publication markers + digests before DuckDB/JSON replacement."""
     if not alert_ids:
         return
     from tier0_sota.live.paper_farm import open_bounded_duckdb
 
+    if isinstance(alert_ids, Mapping):
+        items_p = [(str(k).strip().lower(), str(v or "")) for k, v in alert_ids.items()]
+    else:
+        items_p = [(str(a).strip().lower(), "") for a in alert_ids]
     audit_db.parent.mkdir(parents=True, exist_ok=True)
     _assert_regular_if_present(audit_db, label="TV audit DuckDB")
     now_iso = datetime.now(UTC).isoformat()
-    with open_bounded_duckdb(audit_db) as conn:
+    with _staged_path_rlock_only(audit_db), open_bounded_duckdb(audit_db) as conn:
         conn.execute(_DUCKDB_PENDING_PUBLICATIONS_SCHEMA_SQL)
+        conn.execute(
+            "ALTER TABLE tv_staged_pending_publications "
+            "ADD COLUMN IF NOT EXISTS content_sha256 VARCHAR"
+        )
         conn.execute("BEGIN TRANSACTION")
         try:
             conn.executemany(
                 "INSERT OR REPLACE INTO tv_staged_pending_publications "
-                "(alert_id, started_at_utc) VALUES (?, ?)",
-                [(aid, now_iso) for aid in alert_ids],
+                "(alert_id, started_at_utc, content_sha256) VALUES (?, ?, ?)",
+                [(aid, now_iso, dig) for aid, dig in items_p],
             )
             conn.execute("COMMIT")
         except Exception:
@@ -8542,47 +9011,78 @@ def _stage_validated_decision11_batch(
     audit_db = _resolve_tv_audit_duckdb_path(staged_path)
     _require_native_bridge_path(audit_db)
     prepared_items: list[tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]] = []
+    eff_manifest_dir = (
+        staged_path.parent.parent
+        if staged_path.parent.name == "tv_sota_pack"
+        else staged_path.parent
+    )
     for res, preset in items:
-        aid = str(preset.get("alert_id") or "").strip()
-        if not aid:
+        aid = str(preset.get("alert_id") or "").strip().lower()
+        if not aid or not _HEX_ALERT_ID_RE.fullmatch(aid):
             raise ValueError("Staged preset must carry a stable non-empty alert_id")
-        _validate_strict_json_value(preset, path=f"$.preset[{aid}]")
-        contract = extract_active_preset_contract(preset, input_form="tv_decision11_intake")
-        prepared_items.append((res, aid, dict(preset), contract))
+        p_norm = dict(preset)
+        p_norm["alert_id"] = aid
+        _validate_strict_json_value(p_norm, path=f"$.preset[{aid}]")
+        contract = extract_active_preset_contract(p_norm, input_form="tv_decision11_intake")
+        prepared_items.append((res, aid, p_norm, contract))
 
     staged_results: list[tuple[dict[str, Any], dict[str, Any]]] = []
     with _staged_file_lock(staged_path):
         merged_presets, merged_contracts = _load_and_validate_existing_staged_store(staged_path)
 
-        staged_json_ids: set[str] = set(merged_presets.keys())
+        staged_json_ids: set[str] = {k.lower() for k in merged_presets}
         (
             active_audit_ids,
             archived_audit_ids,
             pending_digests,
-            _,
+            executed_archived_ids,
         ) = _load_audit_staged_state_full(audit_db)
+        exec_evidence_ids = _collect_executed_tv_alert_ids(eff_manifest_dir)
+        executed_all = executed_archived_ids | exec_evidence_ids
+        archived_low = {a.lower() for a in archived_audit_ids}
+        active_low = {a.lower() for a in active_audit_ids}
+        pend_low = {k.lower(): v for k, v in pending_digests.items()}
+        for stale_a in list(merged_presets):
+            if stale_a.lower() in executed_all or stale_a.lower() in archived_low:
+                merged_presets.pop(stale_a, None)
+                merged_contracts.pop(stale_a, None)
+        staged_json_ids = {k.lower() for k in merged_presets}
+
         stale_pending: list[str] = []
         matched_pending: set[str] = set()
-        for p_aid, p_digest in pending_digests.items():
-            if p_aid in archived_audit_ids or (
+        for p_aid, p_digest in pend_low.items():
+            if p_aid in archived_low or (
                 p_aid in merged_presets
-                and (not p_digest or _canonical_json_sha256(merged_presets[p_aid]) == p_digest)
+                and (
+                    not p_digest
+                    or _preset_pending_content_sha256(merged_presets[p_aid]) == p_digest
+                )
             ):
                 stale_pending.append(p_aid)
                 matched_pending.add(p_aid)
         if stale_pending:
             _clear_staged_publications_pending(audit_db, sorted(stale_pending))
 
-        pending_pub_ids = set(pending_digests.keys()) - matched_pending
+        pending_pub_ids = set(pend_low.keys()) - matched_pending
         staged_matching_json = {aid for aid in staged_json_ids if aid not in pending_pub_ids}
         ever_staged: set[str] = (
-            staged_matching_json | archived_audit_ids | (active_audit_ids - pending_pub_ids)
+            staged_matching_json | archived_low | executed_all | (active_low - pending_pub_ids)
         )
 
         to_stage: list[tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]] = []
         for res, aid, p_dict, contract in prepared_items:
+            aid_fam = _preset_alert_id_family(p_dict)
             if aid in ever_staged:
                 continue
+            if aid in pending_pub_ids:
+                exp_dig = pend_low.get(aid, "")
+                if not exp_dig or _preset_pending_content_sha256(p_dict) != exp_dig:
+                    raise ValueError(
+                        f"Pending Decision-11 recovery digest mismatch for alert_id {aid}"
+                    )
+                pending_pub_ids.discard(aid)
+            if aid_fam & executed_all:
+                raise ValueError(f"Refused reactivation of EXECUTED_ARCHIVED alert_id {aid}")
             to_stage.append((res, aid, p_dict, contract))
             ever_staged.add(aid)
 
@@ -8604,10 +9104,13 @@ def _stage_validated_decision11_batch(
         }
         rendered_json = _render_strict_json_text(merged_doc)
 
-        batch_aids = [aid for _, aid, _, _ in to_stage]
-        # Durable two-phase commit: record pending intent, commit DuckDB audit + Parquet, atomically
-        # replace staged JSON, then clear pending intent strictly after all three succeed.
-        _mark_staged_publications_pending(audit_db, batch_aids)
+        batch_digests = {
+            aid: _preset_pending_content_sha256(p_dict) for _, aid, p_dict, _ in to_stage
+        }
+        batch_aids = list(batch_digests.keys())
+        # Durable two-phase commit: record pending intent + digest, commit DuckDB + Parquet,
+        # atomically replace staged JSON, then clear pending intent strictly after all succeed.
+        _mark_staged_publications_pending(audit_db, batch_digests)
         persist_tv_presets_duckdb(
             audit_db,
             [p_dict for _, _, p_dict, _ in to_stage],
@@ -8678,6 +9181,7 @@ def ingest_decision11_publisher_manifest(
     receiver_clock_evidence: Mapping[str, Any] | None = None,
     clock_offset_evidence: _rc.ClockOffsetEvidence | Mapping[str, Any] | None = None,
     now_utc: datetime | None = None,
+    historical_replay: bool = False,
 ) -> dict[str, Any]:
     """Fail-closed intake from a receipted publisher alert manifest into Decision-11 & staged JSON.
 
@@ -8794,21 +9298,20 @@ def ingest_decision11_publisher_manifest(
         if calibration_sha256 is not None and calibration_sha256 != expected_cal_sha:
             raise ValueError("Supplied calibration_sha256 does not match published manifest")
 
-    raw_alerts = manifest["alerts"]
-    if not raw_alerts:
-        pub_meta = manifest.get("publication")
+    pub_meta = manifest.get("publication")
+    if isinstance(pub_meta, Mapping) or not manifest["alerts"]:
         if not isinstance(pub_meta, Mapping):
             raise ValueError("Zero-alert publisher manifest missing publication metadata")
         pub_at_raw = pub_meta.get("published_at_utc")
         max_age = pub_meta.get("max_age_secs")
         if not isinstance(pub_at_raw, str) or type(max_age) is not int or max_age <= 0:
             raise ValueError(
-                "Zero-alert publisher manifest missing publication.published_at_utc or max_age_secs"
+                "Publisher manifest missing publication.published_at_utc or max_age_secs"
             )
         pub_dt = _rc._parse_utc_instant(pub_at_raw)
         if pub_dt is None:
             raise ValueError(
-                f"Zero-alert publisher published_at_utc must be valid UTC ISO-8601: {pub_at_raw!r}"
+                f"Publisher published_at_utc must be valid UTC ISO-8601: {pub_at_raw!r}"
             )
         scan_clock_z: Mapping[str, Any] | None = None
         for doc in (eff_ranking, eff_movers):
@@ -8821,14 +9324,12 @@ def ingest_decision11_publisher_manifest(
                 elif not _rc._json_strict_equal(scan_clock_z, sc):
                     raise ValueError("Conflicting scan_clock_evidence in held scan documents")
         if scan_clock_z is None or _contains_prohibited_origin_mark(scan_clock_z):
-            raise ValueError(
-                "Zero-alert publisher manifest requires valid held scan_clock_evidence"
-            )
+            raise ValueError("Publisher manifest requires valid held scan_clock_evidence")
         gen_at_z = source_scan.get("scan_generated_at_utc")
         scan_digest_z = source_scan.get("scan_code_digest")
         if not isinstance(gen_at_z, str) or not isinstance(scan_digest_z, str):
             raise ValueError(
-                "Zero-alert manifest missing source_scan.scan_generated_at_utc or scan_code_digest"
+                "Publisher manifest missing source_scan.scan_generated_at_utc or scan_code_digest"
             )
         scan_gen_dt_z = _rc._parse_utc_instant(gen_at_z)
         clock_gen_dt_z = _rc._parse_utc_instant(scan_clock_z.get("generated_at_utc"))
@@ -8839,7 +9340,7 @@ def ingest_decision11_publisher_manifest(
             or scan_clock_z.get(_rc.SCAN_CODE_DIGEST_FIELD) != scan_digest_z
         ):
             raise ValueError(
-                "Zero-alert held scan_clock_evidence does not match source_scan digest or timestamp"
+                "Held scan_clock_evidence does not match source_scan digest or timestamp"
             )
         eff_recv_clock_z = receiver_clock_evidence
         if eff_recv_clock_z is None:
@@ -8849,19 +9350,23 @@ def ingest_decision11_publisher_manifest(
         elif not isinstance(eff_recv_clock_z, Mapping) or _contains_prohibited_origin_mark(
             eff_recv_clock_z
         ):
-            raise ValueError("Invalid or prohibited receiver_clock_evidence on zero-alert intake")
+            raise ValueError("Invalid or prohibited receiver_clock_evidence on intake")
         recv_wall_dt = _rc._parse_utc_instant(eff_recv_clock_z.get("wall_utc"))
         if recv_wall_dt is None:
-            raise ValueError("Zero-alert receiver_clock_evidence missing valid UTC wall_utc")
-        if now_utc is not None and recv_wall_dt > now_utc.astimezone(UTC):
-            raise ValueError("Future receiver_clock_evidence rejected on zero-alert intake")
-        eff_now_z = now_utc.astimezone(UTC) if now_utc is not None else recv_wall_dt
+            raise ValueError("Receiver_clock_evidence missing valid UTC wall_utc")
+        eff_now_z = (
+            recv_wall_dt
+            if (now_utc is None and historical_replay)
+            else (now_utc or datetime.now(UTC)).astimezone(UTC)
+        )
+        if recv_wall_dt > eff_now_z:
+            raise ValueError("Future receiver_clock_evidence rejected on intake")
         if clock_gen_dt_z > pub_dt or pub_dt > recv_wall_dt or recv_wall_dt > eff_now_z:
             raise ValueError(
-                "Zero-alert causal clock order violated (require scan <= pub <= recv <= now)"
+                "Publication causal clock order violated (require scan <= pub <= recv <= now)"
             )
         if (eff_now_z - recv_wall_dt).total_seconds() > _rc.SOURCE_FRESHNESS_CEILING_SECONDS:
-            raise ValueError("Stale zero-alert receiver clock evidence rejected")
+            raise ValueError("Stale receiver clock evidence rejected")
         fresh_z = _rc.evaluate_clock_freshness(
             scan_clock_z,
             eff_recv_clock_z,
@@ -8876,14 +9381,14 @@ def ingest_decision11_publisher_manifest(
             or (isinstance(upper_z, int) and upper_z >= _rc.SOURCE_FRESHNESS_CEILING_US)
         ):
             raise ValueError(
-                f"Zero-alert publication failed shared freshness evaluation: "
-                f"{fresh_z.get('verdict')}"
+                f"Publication failed shared freshness evaluation: {fresh_z.get('verdict')}"
             )
         age_z = (eff_now_z - pub_dt).total_seconds()
         if age_z < 0.0 or age_z > float(max_age):
-            raise ValueError(
-                f"Stale or future zero-alert publication (age_secs={age_z:.2f}s, max={max_age}s)"
-            )
+            raise ValueError(f"Stale or future publication (age_secs={age_z:.2f}s, max={max_age}s)")
+
+    raw_alerts = manifest["alerts"]
+    if not raw_alerts:
         return {
             "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
             "ok": True,
@@ -8991,6 +9496,7 @@ def ingest_decision11_publisher_manifest(
             candidate=cand,
             retained_acquisition_evidence=eff_retained_acq,
             now_utc=now_utc,
+            historical_replay=historical_replay,
         )
         if res["accepted"]:
             accepted_count += 1
@@ -9028,6 +9534,7 @@ def ingest_decision11_publisher_manifest(
                     candidate=cand,
                     retained_acquisition_evidence=eff_retained_acq,
                     now_utc=now_utc,
+                    historical_replay=historical_replay,
                 )
                 res["recovery_eligible"] = rec_ok
                 if rec_gov is not None:
@@ -9141,6 +9648,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--lane-profile", default=None)
     p.add_argument("--entitlement-ref", default=None)
     p.add_argument("--no-stage", action="store_true")
+    p.add_argument("--historical-replay", action="store_true")
     p.add_argument("--venue", default="IBKR")
     p.add_argument("--venue-profile", default=None)
     p.add_argument("--side", default="BUY", choices=("BUY", "SELL", "buy", "sell"))
@@ -9188,6 +9696,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 source_kind=cast(_Decision11SourceKind, a.source_kind),
                 lane_profile=a.lane_profile,
                 retained_acquisition_evidence=retained_acq,
+                historical_replay=bool(a.historical_replay),
             )
             print(json.dumps(summary, indent=2))
             if not summary["ok"]:
@@ -9277,6 +9786,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 standalone_ranking_doc=eff_standalone,
                 release_dir=a.release_dir,
                 retained_acquisition_evidence=eff_retained_acq,
+                historical_replay=bool(a.historical_replay),
             )
             if res["accepted"]:
                 accepted_n += 1
@@ -9306,6 +9816,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                         standalone_ranking_doc=eff_standalone,
                         release_dir=a.release_dir,
                         retained_acquisition_evidence=eff_retained_acq,
+                        historical_replay=bool(a.historical_replay),
                     )
                     res["recovery_eligible"] = rec_ok
                     if rec_gov is not None:

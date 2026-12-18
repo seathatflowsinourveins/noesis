@@ -1312,6 +1312,23 @@ def test_mcp_stage_preset_fail_closed_adversarial_matrix(tmp_path: Path) -> None
     assert r_alp_v1["ok"] is False
     assert "ALPACA_OVERNIGHT_SHORT_UNSUPPORTED" in r_alp_v1["error"]
 
+    ibkr_wl_p = tmp_path / "ibkr_borrow_wl.json"
+    ibkr_wl_p.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "symbol": "SOXL",
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "borrow_source": "ibkr_paper_4002",
+                        "borrow_as_of_utc": datetime.now(UTC).isoformat(),
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
     r_ibkr_min = mcp_srv.stage_semi_auto_order_preset(
         payload={
             "symbol": "SOXL",
@@ -1321,6 +1338,7 @@ def test_mcp_stage_preset_fail_closed_adversarial_matrix(tmp_path: Path) -> None
         },
         venue="IBKR",
         venue_profile="IBKR_PAPER_4002",
+        watchlist_path=str(ibkr_wl_p),
     )
     assert r_ibkr_min["ok"] is True and r_ibkr_min["side"] == "SELL"
     assert r_ibkr_min["broker_entry_order"]["alpaca_request_class"] is None
@@ -1758,6 +1776,23 @@ def test_r2_p1_4_p1_5_p1_7_p1_8_p1_9_p1_10_comprehensive_contract_hardening(
     assert min_q.trail_percent == pytest.approx(0.01)
 
     # P1-10: Sub-dollar RTH OTO $0.01 base-to-stop feasibility ($0.5432 fails, $0.9234 passes).
+    penny_wl_p = tmp_path / "penny_borrow_wl.json"
+    penny_wl_p.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "symbol": "PENNY",
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "borrow_source": "alpaca_paper_asset",
+                        "borrow_as_of_utc": datetime.now(UTC).isoformat(),
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
     for side in ("BUY", "SELL"):
         bad_min = mcp_srv.stage_semi_auto_order_preset(
             payload={
@@ -1770,6 +1805,7 @@ def test_r2_p1_4_p1_5_p1_7_p1_8_p1_9_p1_10_comprehensive_contract_hardening(
             venue="ALPACA",
             venue_profile="ALPACA_PAPER_1000",
             staged_path=str(staged_p),
+            watchlist_path=str(penny_wl_p),
         )
         assert bad_min["ok"] is False and "$0.01" in bad_min["error"]
         assert staged_p.read_bytes() == frozen_bytes
@@ -1788,7 +1824,7 @@ def test_r2_p1_4_p1_5_p1_7_p1_8_p1_9_p1_10_comprehensive_contract_hardening(
             venue="ALPACA",
             venue_profile="ALPACA_PAPER_1000",
             staged_path=str(staged_p),
-            watchlist_path=str(wl_p),
+            watchlist_path=str(penny_wl_p),
         )
         assert bad_v1["ok"] is False and "$0.01" in bad_v1["error"]
         assert staged_p.read_bytes() == frozen_bytes
@@ -1803,6 +1839,7 @@ def test_r2_p1_4_p1_5_p1_7_p1_8_p1_9_p1_10_comprehensive_contract_hardening(
             },
             venue="ALPACA",
             venue_profile="ALPACA_PAPER_1000",
+            watchlist_path=str(penny_wl_p),
         )
         assert ok_min["ok"] is True
 
@@ -1820,7 +1857,7 @@ def test_r2_p1_4_p1_5_p1_7_p1_8_p1_9_p1_10_comprehensive_contract_hardening(
             venue="ALPACA",
             venue_profile="ALPACA_PAPER_1000",
             staged_path=str(tmp_path / f"ok_9234_{side}.json"),
-            watchlist_path=str(wl_p),
+            watchlist_path=str(penny_wl_p),
         )
         assert ok_v1["ok"] is True
 
@@ -1901,7 +1938,19 @@ def test_r3_f1_rth_oto_entry_limit_vs_stop_risk_cap_both_forms_and_sides(tmp_pat
     staged_p = tmp_path / "staged_f1.json"
     wl_p = tmp_path / "wl_f1.json"
     wl_p.write_text(
-        json.dumps({"entries": [{"symbol": "SOXL", "shortable": True, "easy_to_borrow": True}]}),
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "symbol": "SOXL",
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "borrow_source": "alpaca_paper_asset",
+                        "borrow_as_of_utc": datetime.now(UTC).isoformat(),
+                    }
+                ]
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -1983,7 +2032,19 @@ def test_r3_f2_explicit_stop_synchronizes_active_session_stop_and_collar(tmp_pat
     """F2: Explicit stop_price syncs active_sp.initial_stop_price & stop_limit_price (BUY/SELL)."""
     wl_p = tmp_path / "wl_f2.json"
     wl_p.write_text(
-        json.dumps({"entries": [{"symbol": "SOXL", "shortable": True, "easy_to_borrow": True}]}),
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "symbol": "SOXL",
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "borrow_source": "alpaca_paper_asset",
+                        "borrow_as_of_utc": datetime.now(UTC).isoformat(),
+                    }
+                ]
+            }
+        ),
         encoding="utf-8",
     )
 
@@ -2078,7 +2139,19 @@ def test_r3_f3_rth_entry_limit_collar_matches_5bps_ssot(tmp_path: Path) -> None:
     """F3: RTH explicit limit_price check must match paper_farm 5 bps collar (100.05/99.95)."""
     wl_p = tmp_path / "wl_f3.json"
     wl_p.write_text(
-        json.dumps({"entries": [{"symbol": "SOXL", "shortable": True, "easy_to_borrow": True}]}),
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "symbol": "SOXL",
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "borrow_source": "alpaca_paper_asset",
+                        "borrow_as_of_utc": datetime.now(UTC).isoformat(),
+                    }
+                ]
+            }
+        ),
         encoding="utf-8",
     )
     for side, ok_lim, bad_lim in (("BUY", 100.05, 100.10), ("SELL", 99.95, 99.90)):
@@ -2188,7 +2261,13 @@ def test_r3_f7_minimal_sell_enforces_watchlist_borrow_gate_all_sessions(tmp_path
                 "entries": [
                     {"symbol": "HTBSYM", "shortable": False, "easy_to_borrow": True},
                     {"symbol": "NOETB", "shortable": True, "easy_to_borrow": False},
-                    {"symbol": "ETBOK", "shortable": True, "easy_to_borrow": True},
+                    {
+                        "symbol": "ETBOK",
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "borrow_source": "alpaca_paper_asset",
+                        "borrow_as_of_utc": datetime.now(UTC).isoformat(),
+                    },
                 ]
             }
         ),
@@ -2429,6 +2508,23 @@ def test_r5_p1_4_minimal_rth_staging_uses_shared_stop_contract_through_live_inta
         assert stop == Decimal(want)
 
     # Outside Alpaca RTH the default is the session preset's own stop, as before.
+    ibkr_zz_wl_p = tmp_path / "wl_r5_p14_ibkr.json"
+    ibkr_zz_wl_p.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "symbol": "ZZSYN",
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "borrow_source": "ibkr_paper_4002",
+                        "borrow_as_of_utc": bar.isoformat(),
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
     for venue, session, side in (
         ("IBKR", "RTH", "BUY"),
         ("IBKR", "RTH", "SELL"),
@@ -2451,7 +2547,7 @@ def test_r5_p1_4_minimal_rth_staging_uses_shared_stop_contract_through_live_inta
             payload=payload,
             venue=venue,
             staged_path=str(tmp_path / f"other_{venue}_{session}_{side}.json"),
-            watchlist_path=str(wl_p),
+            watchlist_path=str(ibkr_zz_wl_p if venue == "IBKR" else wl_p),
         )
         assert res["ok"] is True, res.get("error")
         built = build_symbol_24x5_session_presets(

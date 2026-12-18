@@ -2149,7 +2149,7 @@ def _stage_minimal_order_preset(
     staged_path: str | None,
     venue: str,
     watchlist_path: str | None = None,
-    require_affirmative_borrow: bool = False,
+    require_affirmative_borrow: bool = True,
 ) -> dict[str, Any]:
     refuse_live_endpoints(src)
     sym = str(src.get("symbol") or "").strip().upper()
@@ -2237,6 +2237,7 @@ def _stage_minimal_order_preset(
             wl_entry=wl_entry,
             now_ms=time.time_ns() // 1_000_000,
             require_affirmative_borrow=require_affirmative_borrow,
+            watchlist_manifest=wl_data,
         )
 
     raw_cd = src.get("reentry_cooldown_secs", 60)
@@ -2367,7 +2368,7 @@ def _stage_minimal_order_preset(
         f"{_format_decimal_hash_token(ref_px)}:{_format_decimal_hash_token(eff_stop_d)}:"
         f"{req_sched}:{collar}"
     )
-    alert_id = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16]
+    alert_id = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16].lower()
     norm_preset: dict[str, Any] = {
         "alert_id": alert_id,
         "symbol": sym,
@@ -2653,6 +2654,7 @@ def stage_semi_auto_order_preset(
                 watchlist_path=w_path,
                 venue=venue,
                 live_intake=live_intake,
+                require_affirmative_borrow=True,
             )
             staged_sess = str(staged.get("session") or "RTH")
             staged_sp = staged["session_order_presets"][staged_sess]
@@ -2682,7 +2684,11 @@ def stage_semi_auto_order_preset(
         if live_intake:
             raise ValueError("Live intake requires a complete tier0.tv-alert.v1 payload")
         norm = _stage_minimal_order_preset(
-            src, staged_path=staged_path, venue=venue, watchlist_path=watchlist_path
+            src,
+            staged_path=staged_path,
+            venue=venue,
+            watchlist_path=watchlist_path,
+            require_affirmative_borrow=True,
         )
     except (
         ValueError,

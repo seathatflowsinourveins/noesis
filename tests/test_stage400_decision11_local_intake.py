@@ -306,6 +306,15 @@ def _build_governing_scan_pair(
             "reconcile_level_px": last_price,
         },
     }
+    if side == "SELL":
+        candidate.update(
+            {
+                "shortable": True,
+                "easy_to_borrow": True,
+                "borrow_source": "alpaca_paper_asset",
+                "borrow_as_of_utc": generated_at_utc,
+            }
+        )
     if disarmed:
         candidate["disarmed"] = True
         candidate["disarm_reasons"] = list(disarm_reasons or ["OPERATOR_DISARMED"])
@@ -674,6 +683,7 @@ def _ingest_bundle(
     kwargs: dict[str, Any] = {
         "data_root": data_root,
         "receiver_clock_evidence": override_recv_clock or bundle["recv_clock"],
+        "historical_replay": True,
     }
     if pass_calibration:
         kwargs["calibration_pin"] = bundle["cal_pin"]
@@ -1790,6 +1800,7 @@ def test_p1_3_receipt_time_freshness_boundaries_and_unclosed_bar_at_receipt_fail
         scan_clock_evidence=b_fresh["scan_clock"],
         candidate=b_fresh["candidate"],
         retained_acquisition_evidence=b_fresh["retained_acq"],
+        historical_replay=True,
     )
     assert r_xclock["ok"] is True
     assert r_xclock["outcome"] == bridge.DECISION11_OUTCOME_ACCEPTED
@@ -2686,9 +2697,12 @@ _R3_JOIN_CASES = [
 @pytest.mark.parametrize(("alert_type", "side"), _R3_JOIN_CASES)
 def test_r3_eight_publisher_preview_joins_reach_first_receipt_on_both_receiver_paths(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     alert_type: str,
     side: str,
 ) -> None:
+    gen_ns = int(datetime.fromisoformat(GENERATED_AT_UTC).timestamp() * 1_000_000_000)
+    monkeypatch.setattr(bridge.time, "time_ns", lambda: gen_ns + 5_000_000_000)
     """All 4 governed ENTRY types x BUY/SELL: real preview -> adapter -> first receipt, same ID."""
     b = _directional_bundle(alert_type, side)
     meta = tv_pub._meta_row(b["shared_gate"]["rows"][0], b["candidate"], None)
@@ -2897,6 +2911,7 @@ def test_r4_p1_1_held_movers_manifest_alone_is_re_evaluated_not_trusted(tmp_path
         calibration_pin=b["cal_pin"],
         calibration_raw_bytes=b["cal_bytes"],
         calibration_expected_sha256=b["cal_sha"],
+        historical_replay=True,
     )
     # Re-evaluated at +179 s the held scan is clock-unverified, which contradicts the cache.
     assert res["reason"] == "GOVERNING_SHARED_RANKING_GATE_CONFLICT"
@@ -2915,7 +2930,7 @@ def _scanner_raw_mover(
 ) -> dict[str, Any]:
     """A flat scanner mover row: raw metrics, no ranked-only nested trigger objects."""
     sign = 1 if side == "BUY" else -1
-    return {
+    row: dict[str, Any] = {
         "symbol": "NVDA",
         "exchange": "NASDAQ",
         "side": side,
@@ -2945,6 +2960,16 @@ def _scanner_raw_mover(
         "mtf_bar_slots": _build_5slot_mtf(votes, scan_id=scan_id),
         rc.SCAN_CODE_DIGEST_FIELD: SCAN_DIGEST,
     }
+    if side == "SELL":
+        row.update(
+            {
+                "shortable": True,
+                "easy_to_borrow": True,
+                "borrow_source": "alpaca_paper_asset",
+                "borrow_as_of_utc": GENERATED_AT_UTC,
+            }
+        )
+    return row
 
 
 def _real_scanner_bundle(
@@ -3056,12 +3081,14 @@ def _real_scanner_ingest(
         "calibration_pin": cal_pin,
         "calibration_raw_bytes": cal_bytes,
         "calibration_expected_sha256": cal_sha,
+        "historical_replay": True,
     }
     if cached:
         kwargs.update(
             shared_ranking_gate=_real_scanner_gate(rb),
             scan_clock_evidence=rb["scan_clock"],
             candidate=rb["ranking"]["top_candidates"][0],
+            watchlist_manifest={"entries": [rb["raw"]]},
             retained_acquisition_evidence={
                 "market_data_feed": "sip",
                 "feed_sources": ["alpaca_sip", "finra_trf_exchange_d"],
@@ -3148,9 +3175,12 @@ def _real_scanner_preview_envelope(
 @pytest.mark.parametrize(("alert_type", "side"), _R3_JOIN_CASES)
 def test_r4_p1_2_real_scanner_previews_reach_identical_receipts_on_docs_and_bound_cache(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
     alert_type: str,
     side: str,
 ) -> None:
+    gen_ns = int(datetime.fromisoformat(GENERATED_AT_UTC).timestamp() * 1_000_000_000)
+    monkeypatch.setattr(bridge.time, "time_ns", lambda: gen_ns + 5_000_000_000)
     """Real flat movers -> real ranking -> real preview: 8/8 held docs and 8/8 bound cache."""
     rb = _real_scanner_bundle(alert_type, side, tmp_path)
     ranked = rb["ranking"]["top_candidates"][0]
@@ -3306,6 +3336,7 @@ def _r5_ingest(
         "calibration_pin": cal_pin,
         "calibration_raw_bytes": cal_bytes,
         "calibration_expected_sha256": cal_sha,
+        "historical_replay": True,
     }
     if cached:
         kwargs.update(
@@ -3359,6 +3390,21 @@ def test_r5_p1_1_cached_gate_binds_current_scan_ranked_trigger(tmp_path: Path) -
 
     # Positive: current scan with a true trigger and its matching bound cache / candidate.
     pos_env = _adapt_preview(_real_scanner_preview(current_true, _VOL) or {}, current_true)
+    # R7 P1-14: omitting now_utc with historical_replay=False rejects Dec-3 evidence.
+    live_wall_rej = bridge.ingest_decision11_intake_event(
+        pos_env,
+        data_root=tmp_path / "live_wall_rej",
+        ranking_doc=current_true["ranking"],
+        movers_doc=current_true["movers"],
+        expected_code_digest=SCAN_DIGEST,
+        calibration_pin=current_true["cal"][0],
+        calibration_raw_bytes=current_true["cal"][1],
+        calibration_expected_sha256=current_true["cal"][2],
+        receiver_clock_evidence=current_true["recv_clock"],
+    )
+    assert live_wall_rej["outcome"] == bridge.DECISION11_OUTCOME_RECEIPT_FRESHNESS_FAILED
+    assert live_wall_rej["reason"] == "RECEIPT_FRESHNESS_STALE_RECEIVER_CLOCK"
+
     for cached in (False, True):
         root = tmp_path / f"positive_{cached}"
         res = _r5_ingest(current_true, pos_env, root, cached=cached)
@@ -3421,6 +3467,7 @@ def test_r5_p1_1_cached_gate_binds_current_scan_ranked_trigger(tmp_path: Path) -
         calibration_pin=cal_pin,
         calibration_raw_bytes=cal_bytes,
         calibration_expected_sha256=cal_sha,
+        historical_replay=True,
     )
     assert (res["reason"] or "").startswith("RECEIPT_FRESHNESS_CACHED_GATE_BINDING_INVALID")
     _assert_durable(res, root, 1, 0)
@@ -3592,6 +3639,7 @@ def test_wave1b_bridge_cli_ingest_decision11_diagnostic_entry_and_fail_closed(
             str(entry_cal_path),
             "--calibration-sha256",
             rb["cal"][2],
+            "--historical-replay",
         ]
     )
     entry_out = json.loads(capsys.readouterr().out)
@@ -3652,6 +3700,7 @@ def test_wave1b_bridge_cli_ingest_decision11_diagnostic_entry_and_fail_closed(
                 str(entry_cal_path),
                 "--calibration-sha256",
                 rb["cal"][2],
+                "--historical-replay",
             ]
         )
     assert mixed_exc.value.code == 1
@@ -3709,6 +3758,7 @@ def test_wave1b_bridge_cli_duplicate_recovery_refuses_expired_envelope(
             "--calibration-sha256",
             rb["cal"][2],
             "--no-stage",
+            "--historical-replay",
         ]
     )
     first_out = json.loads(capsys.readouterr().out)
@@ -3744,6 +3794,7 @@ def test_wave1b_bridge_cli_duplicate_recovery_refuses_expired_envelope(
             str(entry_cal_path),
             "--calibration-sha256",
             rb["cal"][2],
+            "--historical-replay",
         ]
     )
     stale_out = json.loads(capsys.readouterr().out)

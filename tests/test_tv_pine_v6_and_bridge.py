@@ -1026,7 +1026,12 @@ def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
                     script_kind=script_kind,
                     include_momentum_reason=include_mr,
                 )
-                validate_tv_alert_payload(alp_wire, venue="ALPACA", live_intake=False)
+                validate_tv_alert_payload(
+                    alp_wire,
+                    venue="ALPACA",
+                    live_intake=False,
+                    watchlist_manifest=_borrow_wl(sym, "ALPACA") if side == "SELL" else None,
+                )
                 validate_tv_alert_payload(
                     alp_wire,
                     venue="ALPACA",
@@ -1045,7 +1050,12 @@ def test_item400_f5_alpaca_rth_tighter_stop_parity_and_six_cases(
                     script_kind=script_kind,
                     include_momentum_reason=include_mr,
                 )
-                validate_tv_alert_payload(ibkr_wire, venue="IBKR", live_intake=False)
+                validate_tv_alert_payload(
+                    ibkr_wire,
+                    venue="IBKR",
+                    live_intake=False,
+                    watchlist_manifest=_borrow_wl(sym, "IBKR") if side == "SELL" else None,
+                )
                 validate_tv_alert_payload(
                     ibkr_wire,
                     venue="IBKR",
