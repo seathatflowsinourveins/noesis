@@ -1547,10 +1547,28 @@ def _is_reconcile_timeout_error(exc: BaseException) -> bool:
         return False
     if isinstance(exc, TimeoutError):
         return True
-    return any(
+    mro = type(exc).__mro__
+    if any(
         cls.__name__ in {"Timeout", "ConnectTimeout", "ReadTimeout"}
         and cls.__module__.startswith("requests.")
-        for cls in type(exc).__mro__
+        for cls in mro
+    ):
+        return True
+    return any(
+        cls.__name__ in {"TimeoutError", "ReadTimeoutError", "ConnectTimeoutError"}
+        and cls.__module__.startswith("urllib3.")
+        for cls in mro
+    ) and not any(
+        cls.__name__
+        in {
+            "SSLError",
+            "ChunkedEncodingError",
+            "ContentDecodingError",
+            "ProtocolError",
+            "NewConnectionError",
+            "NameResolutionError",
+        }
+        for cls in mro
     )
 
 
@@ -1579,7 +1597,7 @@ def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
     """Return True when a best-effort reconcile fault may defer without aborting observe."""
     if _is_fail_closed_auth_error(exc) or _has_permanent_reconcile_cause(exc):
         return False
-    if isinstance(exc, TimeoutError):
+    if _is_reconcile_timeout_error(exc):
         return True
     if isinstance(exc, ObserverRequestException):
         return _is_transient_reconcile_observer_error(exc)

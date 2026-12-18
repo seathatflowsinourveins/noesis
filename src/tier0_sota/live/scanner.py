@@ -739,6 +739,9 @@ ObserverRequestException = RequestException
 _TRANSIENT_TRF_TRANSPORT_ERROR_NAMES = frozenset(
     {"Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError"}
 )
+_NON_TRANSIENT_TIMEOUT_EXCLUSIONS = frozenset(
+    {"SSLError", "ChunkedEncodingError", "ContentDecodingError", "ProtocolError"}
+)
 
 
 def _http_exc_status_code(exc: BaseException | None) -> int | None:
@@ -788,11 +791,16 @@ def _is_transient_trf_error(exc: BaseException) -> bool:
         return status == 429 or 500 <= status <= 599
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
-    return any(
+    mro = type(exc).__mro__
+    if any(
         cls.__name__ in _TRANSIENT_TRF_TRANSPORT_ERROR_NAMES
         and cls.__module__.startswith("requests.")
-        for cls in type(exc).__mro__
-    )
+        for cls in mro
+    ):
+        return True
+    return any(
+        "TimeoutError" in cls.__name__ and cls.__module__.startswith("urllib3.") for cls in mro
+    ) and not any(cls.__name__ in _NON_TRANSIENT_TIMEOUT_EXCLUSIONS for cls in mro)
 
 
 def _single_exception_rank(exc: BaseException) -> int:

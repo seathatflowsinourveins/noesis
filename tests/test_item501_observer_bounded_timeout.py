@@ -19,8 +19,17 @@ from unittest.mock import patch
 import pytest
 from requests import Request, Response, Session
 from requests.adapters import HTTPAdapter
-from requests.exceptions import ChunkedEncodingError, HTTPError, ReadTimeout, SSLError, Timeout
+from requests.exceptions import (
+    ChunkedEncodingError,
+    HTTPError,
+    JSONDecodeError,
+    ReadTimeout,
+    SSLError,
+    Timeout,
+)
 from requests.exceptions import ConnectionError as RequestsConnectionError
+from urllib3.connectionpool import HTTPConnectionPool
+from urllib3.exceptions import ReadTimeoutError
 
 from tier0_sota.live import runner, scanner
 
@@ -918,6 +927,39 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         raise KeyboardInterrupt("operator interrupt")
 
     _run_batched_worker_prio(_bars_422_plus_kbi, KeyboardInterrupt)
+
+    # R10-P1: Wrapped urllib3.ReadTimeoutError keeps rank 3 so JSONDecodeError always wins.
+    try:
+        raise RequestsConnectionError(
+            ReadTimeoutError(
+                HTTPConnectionPool("data.alpaca.markets"),
+                "http://data.alpaca.markets/v2/stocks/bars",
+                "Read timed out.",
+            )
+        )
+    except RequestsConnectionError as raw_body_timeout:
+        try:
+            raise Timeout("Observer response body timed out") from raw_body_timeout
+        except Timeout as wrapped_body_timeout:
+            body_timeout_exc = wrapped_body_timeout
+
+    json_decode_exc = JSONDecodeError("Expecting value", "", 0)
+    assert scanner._is_transient_trf_error(body_timeout_exc)
+    assert scanner._worker_error_rank(body_timeout_exc) == 3
+    assert scanner._worker_error_rank(json_decode_exc) == 2
+
+    def _bars_body_timeout_first(_dc, req, **_kw):
+        if "S000" in req.symbol_or_symbols:
+            raise body_timeout_exc
+        raise json_decode_exc
+
+    def _bars_json_error_first(_dc, req, **_kw):
+        if "S000" in req.symbol_or_symbols:
+            raise json_decode_exc
+        raise body_timeout_exc
+
+    _run_batched_worker_prio(_bars_body_timeout_first, JSONDecodeError)
+    _run_batched_worker_prio(_bars_json_error_first, JSONDecodeError)
 
 
 if __name__ == "__main__":

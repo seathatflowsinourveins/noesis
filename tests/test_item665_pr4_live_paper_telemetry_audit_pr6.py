@@ -4926,6 +4926,19 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
             runner.ensure_tca_table(con_case)
             runner.ensure_wire_table(con_case)
             runner.ensure_parked_fills_table(con_case)
+        runner._set_last_reconcile_outcome(
+            pa_case,
+            {
+                "reconcile_clean": False,
+                "backlog_remaining": True,
+                "zero_progress_deferral": False,
+                "reconcile_deferred_by_deadline": True,
+                "reconcile_parked_fills_count": 0,
+                "reconcile_caught_up": False,
+                "remaining_lookups": 30,
+                "error": None,
+            },
+        )
         with monkeypatch.context() as mp_case:
             mp_case.setattr(runner, "reconcile_fills", real_reconcile_fills)
             with pytest.raises(type(wrapped_exc)):
@@ -4934,6 +4947,7 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
                     shared_data,
                     lane_deadline=time.monotonic() + 30.0,
                     run_parked_step=False,
+                    catchup_after_progress=True,
                 )
 
     for mid_idx, mid_perm_exc in enumerate(
