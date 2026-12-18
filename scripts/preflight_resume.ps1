@@ -164,9 +164,9 @@ function Invoke-PortalProbes {
         @{ Name = "zensical";         Url = "http://127.0.0.1:18010/" },
         @{ Name = "mlflow";           Url = "http://127.0.0.1:15000/" },
         @{ Name = "dagster";          Url = "http://127.0.0.1:13000/" },
-        @{ Name = "optuna-dashboard"; Url = "http://127.0.0.1:18080/" },
+        @{ Name = "optuna-dashboard"; Url = "http://127.0.0.1:18080/dashboard" },
         @{ Name = "inspect-view";     Url = "http://127.0.0.1:17575/" },
-        @{ Name = "prometheus";       Url = "http://127.0.0.1:19090/" },
+        @{ Name = "prometheus";       Url = "http://127.0.0.1:19090/-/ready" },
         @{ Name = "grafana";          Url = "http://127.0.0.1:13001/" },
         @{ Name = "otel-telemetry";   Url = "http://127.0.0.1:9464/metrics" },
         @{ Name = "tearsheets";       Url = "http://127.0.0.1:18793/" },
@@ -183,9 +183,9 @@ function Invoke-PortalProbes {
         $ok = $false
         $note = ""
         try {
-            $resp = Invoke-WebRequest -Uri $spec.Url -TimeoutSec 3 -UseBasicParsing -ErrorAction Stop
+            $resp = Invoke-WebRequest -Uri $spec.Url -TimeoutSec 3 -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
             $statusCode = [int]$resp.StatusCode
-            $httpOk = ($statusCode -ge 200 -and $statusCode -lt 400)
+            $httpOk = ($statusCode -eq 200)
             $ok = $httpOk
 
             if ($httpOk -and $spec.Name -eq "otel-telemetry") {
@@ -240,14 +240,14 @@ function Invoke-ExtendedPortalProbes {
         try {
             $resp = Invoke-WebRequest -Uri $spec.Url -TimeoutSec 3 -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
             $statusCode = [int]$resp.StatusCode
-            $ok = ($statusCode -ge 200 -and $statusCode -lt 400)
+            $ok = ($statusCode -eq 200)
             $note = "http_code=$statusCode"
         } catch {
             $respProp = $_.Exception.PSObject.Properties["Response"]
             if ($null -ne $respProp -and $null -ne $respProp.Value) {
                 $statusCode = [int]$respProp.Value.StatusCode
             }
-            if ($statusCode -ge 200 -and $statusCode -lt 400) {
+            if ($statusCode -eq 200) {
                 $ok = $true
                 $note = "http_code=$statusCode"
             } else {

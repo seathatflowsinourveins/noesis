@@ -459,9 +459,9 @@ probe_all_portals() {
     "zensical|http://127.0.0.1:18010/"
     "mlflow|http://127.0.0.1:15000/"
     "dagster|http://127.0.0.1:13000/"
-    "optuna-dashboard|http://127.0.0.1:18080/"
+    "optuna-dashboard|http://127.0.0.1:18080/dashboard"
     "inspect-view|http://127.0.0.1:17575/"
-    "prometheus|http://127.0.0.1:19090/"
+    "prometheus|http://127.0.0.1:19090/-/ready"
     "grafana|http://127.0.0.1:13001/"
     "otel-telemetry|http://127.0.0.1:9464/metrics"
     "tearsheets|http://127.0.0.1:18793/"
@@ -492,8 +492,10 @@ probe_all_portals() {
 
     : >"$hdr_tmp"
     : >"$body_tmp"
-    if ! code="$(curl --noproxy '*' -sS -m 3 -D "$hdr_tmp" -o "$body_tmp" -w '%{http_code}' "$purl" 2>/dev/null)"; then code=000; fi
-    if [[ "$code" =~ ^[23][0-9][0-9]$ ]]; then
+    local curl_rc=0
+    code="$(curl --noproxy '*' -sS -m 3 -D "$hdr_tmp" -o "$body_tmp" -w '%{http_code}' "$purl" 2>/dev/null)" || curl_rc=$?
+    if [[ "$curl_rc" -ne 0 ]]; then code=000; fi
+    if [[ "$curl_rc" -eq 0 && "$code" == "200" ]]; then
       pok="true"
       case "$pname" in
         otel-telemetry)
@@ -1258,10 +1260,13 @@ EXTENDED_PORTALS_HEALTHY=0
 for espec in "${EXTENDED_PORTAL_SPECS[@]}"; do
   epname="${espec%%|*}"
   epurl="${espec#*|}"
-  epcode="$(curl -sS -m 3 -o /dev/null -w '%{http_code}' "$epurl" 2>/dev/null || echo "000")"
+  epcode="000"
+  ep_rc=0
+  epcode="$(curl -sS -m 3 -o /dev/null -w '%{http_code}' "$epurl" 2>/dev/null)" || ep_rc=$?
+  if [[ "$ep_rc" -ne 0 ]]; then epcode="000"; fi
   epok="false"
   epnote="http_code=${epcode}"
-  if [[ "$epcode" =~ ^[23][0-9][0-9]$ ]]; then
+  if [[ "$ep_rc" -eq 0 && "$epcode" == "200" ]]; then
     epok="true"
     EXTENDED_PORTALS_HEALTHY=$((EXTENDED_PORTALS_HEALTHY + 1))
   fi

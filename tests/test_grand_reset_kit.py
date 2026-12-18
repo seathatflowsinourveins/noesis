@@ -755,6 +755,14 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     assert "marimo-workbench" not in sh_txt
     assert "127.0.0.1:12718" not in sh_txt
     assert "tier0-marimo-workbench.service" not in sh_txt
+    assert "^[23][0-9][0-9]$" not in sh_txt
+    assert '"$code" == "200"' in sh_txt and '"$epcode" == "200"' in sh_txt
+    assert "http://127.0.0.1:18080/dashboard" in sh_txt
+    assert "http://127.0.0.1:19090/-/ready" in sh_txt
+    assert "-lt 400" not in ps1_txt
+    assert "-eq 200" in ps1_txt and "-MaximumRedirection 0" in ps1_txt
+    assert "http://127.0.0.1:18080/dashboard" in ps1_txt
+    assert "http://127.0.0.1:19090/-/ready" in ps1_txt
 
     import configparser
 
@@ -785,13 +793,23 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     assert not re.search(r"(?:^|[;&|]\s*)true(?:\s|$)", exec_pre_active)
     assert not re.search(r"\bexit\b(?!\s+1\b)", exec_start_active)
     assert not re.search(r"(?:^|[;&|]\s*)true(?:\s|$)", exec_start_active)
-    assert "sha256sum" in exec_pre_active
+    assert "sha256sum --check --status" in exec_pre_active
+    assert "echo" not in exec_pre_active
+    assert "|| true" not in exec_pre_active and "|| true" not in exec_start_active
+    assert "set -euo pipefail" in exec_pre_active and "set -euo pipefail" in exec_start_active
     assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in exec_pre_active
     assert ":9223" in exec_pre_active and all(f":{port}" in exec_pre_active for port in LIVE_PORTS)
     assert "uvicorn" in exec_start_active and ".venv/bin/" in exec_start_active
     assert '--app-dir "$${repo_root}/src"' in exec_start_active
     assert "tier0_sota.openbb_backend.main:app --host 127.0.0.1 --port 16900" in exec_start_active
-    assert "LIVE_EXECUTION_ENABLED=false" in openbb_unit
+    openbb_active_lines = "\n".join(
+        re.sub(r"\s+#.*$", "", ln)
+        for ln in openbb_unit.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    )
+    assert "Environment=LIVE_EXECUTION_ENABLED=false" in openbb_active_lines
+    assert "LIVE_EXECUTION_ENABLED=false" in exec_start_active
+    assert "LIVE_EXECUTION_ENABLED=true" not in openbb_unit
     assert "%h" not in openbb_unit
     assert "openbb-tier0-backend" not in openbb_unit
     assert "16902" not in openbb_unit
@@ -899,10 +917,23 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     tcp_pairs = {int(e): int(i) for e, i in re.findall(r"(\d+)\s*=\s*(\d+)", tcp_active_lines)}
     https_pairs = {int(e): int(i) for e, i in re.findall(r"(\d+)\s*=\s*(\d+)", https_active_lines)}
     served_pairs = {**tcp_pairs, **https_pairs}
-    assert len(tcp_pairs) == 2 and len(https_pairs) in (11, 12)
-    assert len(served_pairs) in (13, 14)
+    expected_tcp_pairs = {2222: 12222, 6768: 16768}
+    expected_https_core = {
+        1420: 11420,
+        3000: 13000,
+        3001: 13001,
+        5000: 15000,
+        6900: 16900,
+        7575: 17575,
+        8010: 18010,
+        8080: 18080,
+        8090: 18090,
+        8793: 18793,
+        9090: 19090,
+    }
+    assert tcp_pairs == expected_tcp_pairs
+    assert https_pairs in (expected_https_core, {**expected_https_core, 2718: 12718})
     assert all(internal == ext + 10000 for ext, internal in served_pairs.items())
-    assert served_pairs.get(6900) == 16900 and served_pairs.get(3001) == 13001
     for ext, internal in sorted(tcp_pairs.items()):
         assert f"TCP {ext} -> 127.0.0.1:{internal}" in playbook_txt
     for ext, internal in sorted(https_pairs.items()):
@@ -910,6 +941,8 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
             continue
         assert (f"http://127.0.0.1:{ext}/" in playbook_txt) or (f":{ext}" in playbook_txt)
         assert str(internal) in playbook_txt
+    assert "`13` target endpoints (`2` TCP + `11` HTTPS)" in playbook_txt
+    assert "`11` post-retirement HTTPS portals" in playbook_txt
     assert "| 13 | OpenBB Backend (Tailnet / Mac tunnel -> WSL `127.0.0.1:16900`) |" in playbook_txt
     assert "`http://127.0.0.1:6900/`" in playbook_txt
     assert "openbb-backend" in playbook_txt and "openbb-finos-backend" not in playbook_txt
@@ -935,18 +968,29 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "widgets.json",
         "(keys | length) >= 32",
         "manifests/workstation_preflight_resume_manifest.json",
-        "manifests/paper_farm_live_performance_manifest.json",
-        "manifests/live_lane_performance_manifest.json",
+        "workstation_preflight_resume_manifest.json",
+        "paper_farm_live_performance_manifest.json",
+        "live_lane_performance_manifest.json",
+        "lossless_coverage_manifest.json",
+        "ibkr_du_4002_live_automation_status.json",
+        'pa1.get("inventory_checked_at_utc")',
+        'pa1.get("reconcile_faults") != 0',
+        'live_doc.get("paper_only") is not False',
+        (
+            'select(.Name == "/docker-grafana-1") | '
+            '(.State.Status == "running") and (.State.Health.Status == "healthy")'
+        ),
         "docker/marimo/post_alert_sota_cockpit.py",
         r"otel/opentelemetry-collector-contrib:0\.167\.0@sha256:[0-9a-f]{64}",
         "logs/filelog",
-        "limit_mib",
+        "isinstance(limit_mib, int) and not isinstance(limit_mib, bool)",
         "jq -se",
     ):
         assert token in runbook_active_code, (
             f"GRAND_RESET_WSL_HYGIENE_ROLLOUT_RUNBOOK.md active bash missing {token!r}"
         )
     assert "Rollback" in rollout_runbook
+    assert not re.search(r"curl[^\n]*\|\|\s*true", runbook_active_code)
     assert "reports/workstation_preflight_resume_manifest.json" not in rollout_runbook
     assert not re.search(r"/(?:home|Users)/[A-Za-z0-9._-]+", rollout_runbook)
     assert not re.search(r"(?m)^\s*!\s+grep\b", runbook_active_code)
