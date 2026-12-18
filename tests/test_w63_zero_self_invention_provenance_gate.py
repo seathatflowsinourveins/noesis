@@ -236,30 +236,26 @@ def validate_provenance_coverage(
 
 
 def _load_base_debt_register(repo_root: Path) -> dict[str, Any] | None:
-    """Read [self_invention_debt_register] from origin/main when present for monotonicity checks."""
+    """Read [self_invention_debt_register] from origin/main or main for monotonicity checks."""
     git_exe = shutil.which("git")
     if git_exe is None:
         return None
-    proc = subprocess.run(
-        [
-            git_exe,
-            "-c",
-            f"safe.directory={repo_root.resolve().as_posix()}",
-            "-C",
-            str(repo_root),
-            "show",
-            "origin/main:upstream-map.toml",
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=_clean_git_env(),
-    )
-    if proc.returncode != 0 or not proc.stdout.strip():
-        return None
-    base_doc = tomllib.loads(proc.stdout)
-    reg = base_doc.get("self_invention_debt_register")
-    return reg if isinstance(reg, dict) else None
+    safe_dir = f"safe.directory={repo_root.resolve().as_posix()}"
+    env = _clean_git_env()
+    for ref_spec in ("origin/main:upstream-map.toml", "main:upstream-map.toml"):
+        proc = subprocess.run(
+            [git_exe, "-c", safe_dir, "-C", str(repo_root), "show", ref_spec],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=env,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            continue
+        base_doc = tomllib.loads(proc.stdout)
+        reg = base_doc.get("self_invention_debt_register")
+        return reg if isinstance(reg, dict) else None
+    return None
 
 
 def validate_self_invention_debt_register(
@@ -362,6 +358,17 @@ def validate_self_invention_debt_register(
         missing_from_reg = sorted(FROZEN_DEBT_ALLOWLIST - seen_paths)
         if missing_from_reg:
             errors.append(f"debt_allowlist_not_ratcheted_for_retired:{missing_from_reg}")
+
+    if isinstance(files_sec, dict):
+        files_debt_paths = {
+            rel
+            for rel, file_meta in files_sec.items()
+            if isinstance(file_meta, dict)
+            and file_meta.get("disposition") == "frozen_self_invention_debt"
+        }
+        unregistered_debt = files_debt_paths - seen_paths
+        if unregistered_debt:
+            errors.append(f"unregistered_frozen_debt_in_files:{sorted(unregistered_debt)}")
 
     if base_debt_register is not None:
         base_cap = base_debt_register.get("ratchet_cap")
@@ -845,4 +852,22 @@ def test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps(
     _require(
         f"firewalled_pr_review_framework_in_workflow:review.yml:{repo_slug}" in errs_wf,
         str(errs_wf),
+    )
+
+
+def test_unregistered_frozen_debt_in_files_rejected() -> None:
+    """Negative test: extra [files] frozen_self_invention_debt outside runners fails gate."""
+    doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    valid_adrs = _load_valid_adr_ids(REPO_ROOT)
+    extra_path = "scripts/unregistered_frozen_debt.py"
+    doc["files"][extra_path] = {
+        "upstream": "custom-unregistered",
+        "how": "integrate",
+        "adr": "ADR-0057",
+        "disposition": "frozen_self_invention_debt",
+    }
+    errs = validate_self_invention_debt_register(doc, REPO_ROOT, valid_adrs)
+    _require(
+        f"unregistered_frozen_debt_in_files:['{extra_path}']" in errs,
+        str(errs),
     )
