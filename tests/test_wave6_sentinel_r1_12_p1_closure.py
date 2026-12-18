@@ -1632,3 +1632,233 @@ def test_w7_r8_p2_02_property_raising_value_error_on_backing_fails_closed() -> N
     )
     assert res["block_chase"] is True
     assert res["excluded_unverified_timestamp_count"] == 1
+
+
+def test_w7_r9_p2_01_filing_property_raising_value_error_fails_closed() -> None:
+    """R9 P2-01: `@property` raising ValueError on `_filing` or metadata fails closed."""
+    trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+
+    class _BadFilingProp:
+        symbol = "P201"
+        form = "RW"
+        accepted = "2026-10-01T13:59:00Z"
+        file_number = "333-77701"
+
+        @property
+        def _filing(self) -> Any:
+            raise ValueError("backing getter crashed")
+
+    class _BadFileNumberProp:
+        symbol = "P201"
+        form = "RW"
+        accepted = "2026-10-01T13:59:00Z"
+
+        @property
+        def file_number(self) -> str:
+            raise ValueError("file_number getter crashed")
+
+    res = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="P201",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            {
+                "symbol": "P201",
+                "form": "S-3",
+                "accepted": "2026-09-20T14:00:00Z",
+                "file_number": "333-77701",
+            },
+            _BadFilingProp(),
+            _BadFileNumberProp(),
+        ],
+        prewall_enforced=True,
+    )
+    assert res["block_chase"] is True
+    assert res["excluded_unverified_timestamp_count"] == 2
+
+
+def test_w7_r9_p1_04_live_edgar_header_exception_fails_closed_no_eod_fallback() -> None:
+    """R9 P1-04: Live `edgar.*` header lookup error fails closed (no date-only EOD fallback)."""
+    trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+
+    class _LiveEdgarHeaderCrash:
+        __module__ = "edgar.entity.filings"
+        symbol = "HDRX"
+        form = "RW"
+        filing_date = "2026-09-28"
+        file_number = "333-77702"
+
+        @property
+        def accepted_at(self) -> str:
+            raise RuntimeError("SEC header parse failure")
+
+    class _LiveEdgarReportedCrash:
+        __module__ = "edgar.entity.filings"
+        symbol = "HDRX"
+        form = "8-K"
+        items = "2.02"
+        filing_date = "2026-09-28"
+
+        @property
+        def reported_acceptance_datetime(self) -> str:
+            raise ValueError("corrupted reported acceptance datetime")
+
+    res_net = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="HDRX",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            {
+                "symbol": "HDRX",
+                "form": "S-3",
+                "accepted": "2026-09-20T14:00:00Z",
+                "file_number": "333-77702",
+            },
+            _LiveEdgarHeaderCrash(),
+        ],
+        prewall_enforced=True,
+        allow_network=True,
+    )
+    assert res_net["block_chase"] is True
+    assert res_net["excluded_unverified_timestamp_count"] == 1
+
+    res_off = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="HDRX",
+        trigger_ts_utc=trigger_ns,
+        filings=[_LiveEdgarReportedCrash()],
+        prewall_enforced=True,
+        allow_network=False,
+    )
+    assert res_off["catalyst_confirmed"] is False
+    assert res_off["evaluated_filings_count"] == 0
+    assert res_off["excluded_unverified_timestamp_count"] == 1
+
+
+def test_w7_r9_p1_01_02_acceptance_ns_never_promoted_from_known_at_ns() -> None:
+    """R9 P1-01/P1-02: Separate `(acceptance_ns, known_at_ns)` — never promote known_at_ns."""
+    trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+    s3_ts = datetime(2026, 9, 25, 14, 0, 0, tzinfo=UTC)
+    older_rw_ts = datetime(2026, 9, 20, 14, 0, 0, tzinfo=UTC)
+    newer_rw_ts = datetime(2026, 9, 28, 14, 0, 0, tzinfo=UTC)
+    later_known_ns = feeds._dt_to_ns(newer_rw_ts)
+    s3_filing = {
+        "symbol": "ACPT",
+        "form": "S-3",
+        "accepted": s3_ts.isoformat(),
+        "file_number": "333-77703",
+    }
+
+    # (a) Wrapper RW accepted=Sep 20 + backing known_at_ns=Sep 28 -> keeps S-3 veto!
+    w_a = SimpleNamespace(
+        symbol="ACPT",
+        form="RW",
+        accepted=older_rw_ts.isoformat(),
+        file_number="333-77703",
+        _filing=SimpleNamespace(known_at_ns=later_known_ns),
+    )
+    res_a = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="ACPT", trigger_ts_utc=trigger_ns, filings=[s3_filing, w_a], prewall_enforced=True
+    )
+    assert res_a["block_chase"] is True
+
+    # (b) Wrapper RW known_at_ns=Sep 28 + backing accepted=Sep 20 -> keeps S-3 veto!
+    w_b = SimpleNamespace(
+        symbol="ACPT",
+        form="RW",
+        known_at_ns=later_known_ns,
+        file_number="333-77703",
+        _filing=SimpleNamespace(accepted=older_rw_ts.isoformat()),
+    )
+    res_b = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="ACPT", trigger_ts_utc=trigger_ns, filings=[s3_filing, w_b], prewall_enforced=True
+    )
+    assert res_b["block_chase"] is True
+
+    # (c) Direct mapping RW with ONLY known_at_ns=Sep 28 (no accepted) -> unverified, keeps S-3!
+    res_c = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="ACPT",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            s3_filing,
+            {
+                "symbol": "ACPT",
+                "form": "RW",
+                "known_at_ns": later_known_ns,
+                "file_number": "333-77703",
+            },
+        ],
+        prewall_enforced=True,
+    )
+    assert res_c["block_chase"] is True
+    assert res_c["excluded_unverified_timestamp_count"] == 1
+
+    # (d) Direct object & wrapper RW with ONLY known_at_ns=Sep 28 -> unverified, keeps S-3!
+    res_d = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="ACPT",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            s3_filing,
+            SimpleNamespace(
+                symbol="ACPT", form="RW", known_at_ns=later_known_ns, file_number="333-77703"
+            ),
+            SimpleNamespace(
+                symbol="ACPT",
+                form="RW",
+                file_number="333-77703",
+                _filing=SimpleNamespace(known_at_ns=later_known_ns),
+            ),
+        ],
+        prewall_enforced=True,
+    )
+    assert res_d["block_chase"] is True
+    assert res_d["excluded_unverified_timestamp_count"] == 2
+
+    # (e) Positive control: wrapper accepted=Sep 20 + backing accepted=Sep 28 clears Sep 25 S-3!
+    w_ok = SimpleNamespace(
+        symbol="ACPT",
+        form="RW",
+        accepted=older_rw_ts.isoformat(),
+        file_number="333-77703",
+        _filing=SimpleNamespace(accepted=newer_rw_ts.isoformat()),
+    )
+    res_ok = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="ACPT", trigger_ts_utc=trigger_ns, filings=[s3_filing, w_ok], prewall_enforced=True
+    )
+    assert res_ok["block_chase"] is False
+    assert res_ok["shelf_withdrawn_after_filing"] is True
+
+
+def test_w7_r9_p1_03_duplicate_8k_benign_before_atm_never_drops_dilution_veto() -> None:
+    """R9 P1-03: Benign 8-K before ATM 8-K with same metadata MUST keep dilution veto."""
+    trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+    benign_8k = {
+        "symbol": "DUPK",
+        "form": "8-K",
+        "items": "8.01",
+        "accession_number": "0001234567-26-000099",
+        "accepted": "2026-09-29T13:30:00Z",
+        "headline": "Company announces investor day conference presentation",
+    }
+    atm_8k = {
+        "symbol": "DUPK",
+        "form": "8-K",
+        "items": "8.01",
+        "accession_number": "0001234567-26-000099",
+        "accepted": "2026-09-29T13:30:00Z",
+        "headline": "At-the-market equity offering sales agreement for common stock",
+    }
+
+    res_benign_first = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="DUPK",
+        trigger_ts_utc=trigger_ns,
+        filings=[benign_8k, atm_8k],
+        prewall_enforced=True,
+    )
+    res_atm_first = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="DUPK",
+        trigger_ts_utc=trigger_ns,
+        filings=[atm_8k, benign_8k],
+        prewall_enforced=True,
+    )
+    assert res_benign_first["block_chase"] is True
+    assert res_atm_first["block_chase"] is True
+    assert "TOXIC_8K_DILUTIVE_FINANCING" in res_benign_first["reason_codes"]
+    assert "TOXIC_8K_DILUTIVE_FINANCING" in res_atm_first["reason_codes"]
