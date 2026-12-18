@@ -431,8 +431,13 @@ def _(
                 "invariant": "unprotected_shares",
                 "value": (
                     str(_safety.unprotected_shares_count)
-                    if _safety.protection_verified
-                    else "UNVERIFIED (NO DATA)"
+                    if _safety.protection_verified and _safety.unprotected_shares_count is not None
+                    else (
+                        f"{_safety.unprotected_shares_count} (UNVERIFIED)"
+                        if _safety.unprotected_shares_count is not None
+                        and _safety.unprotected_shares_count > 0
+                        else "UNVERIFIED (NO DATA)"
+                    )
                 ),
                 "authority": "100% native-stop coverage",
             },
@@ -650,7 +655,7 @@ def _(
                             f"i_plot_vwap={str(not _pine.plot_vwap_default_false).lower()} | "
                             f"clean_status={_pine.clean_status_line} | 0 CDP"
                             if _pine_verified
-                            else "Layout & companion flags UNVERIFIED (fail-closed) | 0 CDP"
+                            else "Layout & companion flags UNVERIFIED (fail-closed)"
                         ),
                         bordered=True,
                     ),
@@ -688,7 +693,7 @@ def _(
                     f"(22->0 custom blocks | 0 active CDP :9223 | {_pine.admitted_ta_pin} | "
                     f"{_pine.loc} LOC)"
                     if _pine_verified
-                    else "(22->0 custom blocks | 0 active CDP :9223 | AUDIT_DRIFT / UNVERIFIED)"
+                    else "(Custom blocks & CDP verification: UNVERIFIED / AUDIT_DRIFT)"
                 )
             ),
             mo.ui.table(
