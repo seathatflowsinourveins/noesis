@@ -2175,10 +2175,15 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
     assert "https://www.apache.org/licenses/LICENSE-2.0" in link_urls
 
     # Grafana core panels on the provisioned Prometheus datasource: no plugin, no HTML or JS.
-    panels = dashboard["panels"]
+    top_panels = dashboard["panels"]
+    panels: list[dict[str, Any]] = []
+    for panel in top_panels:
+        panels.append(panel)
+        if panel["type"] == "row":
+            panels.extend(panel.get("panels", []))
     assert {panel["type"] for panel in panels} <= {"row", "stat", "timeseries", "bargauge"}
     assert len({panel["id"] for panel in panels}) == len(panels)
-    for forbidden in ("<script", "<iframe", "javascript:", '"type": "text"', "__inputs"):
+    for forbidden in ("<script", "<iframe", "javascript:", '"type": "text"', "__inputs", "/Users/"):
         assert forbidden not in text
     exprs: list[str] = []
     rules = yaml.safe_load((REPO_ROOT / "docker/prometheus_rules.yml").read_text("utf-8"))
@@ -2189,6 +2194,7 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
         if "record" in rule
     }
     assert all("vector(0)" not in expr for expr in records.values())
+    strict_5m_ids = {6, 7, 22, 23, 24, 25, 26, 27}
     for panel in panels:
         if panel["type"] == "row":
             continue
@@ -2207,11 +2213,21 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
             exprs.append(target["expr"])
             assert "vector(0)" not in target["expr"]
             assert "rate(" not in target["expr"], panel["title"]
-            if panel["id"] in {6, 7} or panel["id"] >= 22:
+            if panel["id"] in strict_5m_ids:
                 record = target["expr"].split()[0]
                 assert record in records
                 assert target["expr"] == f"{record} and (time() - timestamp({record}) < 60)"
                 assert target["instant"] and target["legendFormat"]
+                assert not target.get("hide")
+                continue
+            recording_refs = re.findall(r"\btier0:gen_ai_[a-z0-9_]+\b", target["expr"])
+            if recording_refs:
+                for rec_name in recording_refs:
+                    assert rec_name in records, rec_name
+                    assert "last_over_time(" in records[rec_name], rec_name
+                continue
+            if "otelcol_exporter_sent_metric_points_total" in target["expr"]:
+                assert "increase(" in target["expr"], panel["title"]
                 assert not target.get("hide")
                 continue
             assert re.search(r"\b(gen_ai_client_|tier0_genai_)", target["expr"]), panel["title"]
@@ -2306,6 +2322,47 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
                 }
                 assert results["35m30s"] == results["41m30s"] == results["47m30s"] == []
                 assert results["53m30s"] == results["5m30s"] != []
+
+    # Wave 95 Operate-Mode Power-Sources layout invariants:
+    # 1) 5m Native CLI & legacy batch rows stay collapsed (zero "unavailable" slabs above fold).
+    assert by_id[21]["type"] == "row" and by_id[21]["collapsed"] is True
+    assert {child["id"] for child in by_id[21]["panels"]} == {22, 23, 24, 25, 26, 27}
+    assert by_id[1]["type"] == "row" and by_id[1]["collapsed"] is True
+    # 2) Above-the-fold KPI cards sit on one 4x6 row with non-truncating titles at 1280x800.
+    kpi_ids = (101, 102, 103, 104)
+    assert [by_id[pid]["gridPos"] for pid in kpi_ids] == [
+        {"h": 4, "w": 6, "x": 0, "y": 1},
+        {"h": 4, "w": 6, "x": 6, "y": 1},
+        {"h": 4, "w": 6, "x": 12, "y": 1},
+        {"h": 4, "w": 6, "x": 18, "y": 1},
+    ]
+    for pid in kpi_ids:
+        assert len(by_id[pid]["title"]) <= 28, by_id[pid]["title"]
+    # 3) All 4 local Power-Source portal links are exposed in the native Grafana links bar.
+    for expected_url in (
+        "http://127.0.0.1:20128/dashboard/analytics",
+        "http://127.0.0.1:20128/dashboard/providers",
+        "http://127.0.0.1:7575",
+        "http://127.0.0.1:3001/d/tier0-order-presets-momentum",
+    ):
+        assert expected_url in link_urls, expected_url
+    # 4) Zero overlapping gridPos boxes across visible top panels and each collapsed row.
+    for group in (top_panels, by_id[21]["panels"], by_id[1]["panels"]):
+        boxes = [
+            (
+                p["id"],
+                p["gridPos"]["x"],
+                p["gridPos"]["y"],
+                p["gridPos"]["x"] + p["gridPos"]["w"],
+                p["gridPos"]["y"] + p["gridPos"]["h"],
+            )
+            for p in group
+        ]
+        for idx, (id_a, x1a, y1a, x2a, y2a) in enumerate(boxes):
+            assert 0 <= x1a < x2a <= 24, (id_a, x1a, x2a)
+            for id_b, x1b, y1b, x2b, y2b in boxes[idx + 1 :]:
+                overlap = (x1a < x2b and x1b < x2a) and (y1a < y2b and y1b < y2a)
+                assert not overlap, f"overlapping panels {id_a} and {id_b}"
 
     # The counters the dashboard reads are the ones the emitters create.
     for emitter in ("evals/edgar_catalyst_workflow.py", "scripts/run_promptfoo_live.py"):
