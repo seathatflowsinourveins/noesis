@@ -199,7 +199,7 @@ _LIVE_ANSWER_MARKER_RE = re.compile(
 )
 _STRICT_LIVE_VERDICT_LINE_RE = re.compile(r"^[ \t]*ANSWER:[ \t]*(PASS|FAIL)\.?[ \t]*$")
 _LIVE_STATUS_MARKER_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9])STATUS(?:\*{1,2}|_{1,2}|`)?\s*[:=]",
+    r"(?:^|[^A-Za-z0-9])STATUS(?:\*{1,2}|_{1,2}|`)?(?:\s*[:=]|\s*\n\s*(?:VERIFIED|INCOMPLETE|VIOLATED|FAILED)\b)",
     re.IGNORECASE,
 )
 _STRICT_LIVE_STATUS_LINE_RE = re.compile(
@@ -208,8 +208,9 @@ _STRICT_LIVE_STATUS_LINE_RE = re.compile(
 _TELEMETRY_ONLY_SCOPE_RE = re.compile(
     r"\b(?:(?:verified|audited|checked|inspected|evaluated|reviewed|used|relied\s+on)"
     r"\s+only|only\s+(?:verified|audited|checked|inspected|evaluated|reviewed))"
-    r"\s+(?:the\s+)?(?:supplied|observed|provided|given|above)"
-    r"(?:\s+repository)?\s+(?:telemetry|evidence|json|data)\b",
+    r"\s+(?:the\s+)?(?:(?:supplied|observed|provided|given|above)\s+)?"
+    r"(?:repository\s+)?(?:telemetry|evidence|json|data)"
+    r"(?:\s+(?:supplied|observed|provided|given|above))?\b",
     re.IGNORECASE,
 )
 _VERIFY_MODIFIER_GAP = r"(?:(?:be|have|been|even|ever|also|still|myself|or|and|[a-z]+ly)\s+){0,4}"
@@ -222,8 +223,11 @@ _LIVE_REFUSAL_OR_INCOMPLETE_IN_PASS_RE = re.compile(
     rf"\b(?:cannot|can't|unable\s+to|could\s+not|couldn't|impossible(?:\s+for\s+\S+)?\s+to|"
     rf"did\s+not|didn't|not\s+able\s+to|was\s+not\s+able\s+to|wasn't\s+able\s+to|"
     rf"failed\s+to|have\s+not|haven't|no\s+way\s+to|"
+    rf"refus(?:e|es|ed|ing)\s+to|declin(?:e|es|ed|ing)\s+to|"
     rf"lack(?:s|ing)?\s+(?:the\s+)?(?:ability|capability|tools?|access)\s+to)"
     rf"\s+{_VERIFY_MODIFIER_GAP}{_VERIFY_VERBS}\b|"
+    rf"(?<!\bno\s)(?<!\bzero\s)\b(?:refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing))"
+    rf"\s+(?:to\s+)?(?:answer|grade|evaluate|assess|attest|proceed)\b|"
     rf"\b(?:could\s+only|only)\s+{_VERIFY_MODIFIER_GAP}{_VERIFY_VERBS}\b|"
     rf"\b(?:verified|checked|inspected|audited|confirmed|validated)\s+only\b|"
     rf"\b(?:partial(?:ly)?\s+(?:verified|checked|inspected|audited|audit|verification|confirmed|validated)|"
@@ -241,7 +245,9 @@ _LIVE_CONTRADICTION_IN_PASS_RE = re.compile(
     r"\b(?:verification|audit|check|checks|invariant|invariants|validation|test|tests|"
     r"compliance|parity|digest|hash|sha[- ]?256|this|it|status|result|verdict)"
     r"\s+(?:has\s+|have\s+)?(?:failed|violated|broken|mismatch(?:ed|es)?|"
-    r"is\s+(?:failed|invalid)|are\s+(?:failed|invalid))\b|"
+    r"(?:is|are|was|were|remains?|appears?)\s+"
+    r"(?:not\s+met|unmet|unsatisfied|failed|violated|broken|breached|invalid|"
+    r"compromised|tampered|missing))\b|"
     r"(?<!\bno\s)(?<!\bzero\s)(?<!\b0\s)(?<!\bwithout\s)"
     r"\b(?:failed\s+(?:verification|audit|check|checks|invariant|invariants|validation)|"
     r"invariant\s+violated|violation\s+(?:detected|found|present)|"
@@ -259,8 +265,32 @@ _LIVE_CONTRADICTION_IN_FAIL_RE = re.compile(
     r"audit\s+(?:passed|succeeded))\b",
     re.IGNORECASE,
 )
-_SPOILER_WORD_RE = re.compile(r"\b(?:PASS|FAIL)\b", re.IGNORECASE)
+_SPOILER_WORD_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:PASS|FAIL|ANSWER|VERDICT)(?![A-Za-z0-9])",
+    re.IGNORECASE,
+)
 _SPOILER_VERDICT_TOKENS: frozenset[str] = frozenset({"PASS", "FAIL"})
+_ALLOWED_EVIDENCE_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "TOMLDecodeError",
+        "JSONDecodeError",
+        "UnicodeDecodeError",
+        "OSError",
+        "FileNotFoundError",
+        "PermissionError",
+        "IsADirectoryError",
+        "ValueError",
+        "TypeError",
+        "KeyError",
+        "RuntimeError",
+        "AttributeError",
+        "ValidationError",
+        "YAMLError",
+        "ScannerError",
+        "ParserError",
+        "MalformedSkillsEntry",
+    }
+)
 
 
 def _validate_optional_error_code(
@@ -271,8 +301,16 @@ def _validate_optional_error_code(
 ) -> None:
     if value is None:
         return
-    pattern = _FILE_READ_ERROR_RE if allow_file_prefix else _ERROR_CODE_RE
-    if not pattern.match(value):
+    if _SPOILER_WORD_RE.search(value):
+        raise ValueError(f"{field_name} must not contain verdict spoiler tokens, got {value!r}")
+    if allow_file_prefix:
+        if not _FILE_READ_ERROR_RE.match(value):
+            raise ValueError(f"{field_name} must be an allowlisted error code, got {value!r}")
+        _fname, _sep, code = value.partition(":")
+        if code not in _ALLOWED_EVIDENCE_ERROR_CODES:
+            raise ValueError(f"{field_name} must end with an allowlisted exception, got {value!r}")
+        return
+    if not _ERROR_CODE_RE.match(value) or value not in _ALLOWED_EVIDENCE_ERROR_CODES:
         raise ValueError(f"{field_name} must be an allowlisted error code, got {value!r}")
 
 
@@ -572,17 +610,11 @@ class _UpstreamSkillsParityEvidence(_StrictEvidenceModel):
             raise ValueError("disk_minus_lock_count cannot exceed disk_skills_count")
         if self.lock_minus_disk_count > self.lock_skills_count:
             raise ValueError("lock_minus_disk_count cannot exceed lock_skills_count")
-        if self.disk_skills_count > self.lock_skills_count and (
-            self.disk_minus_lock_count < self.disk_skills_count - self.lock_skills_count
-        ):
+        intersection = self.disk_skills_count - self.disk_minus_lock_count
+        if intersection + self.lock_minus_disk_count > self.lock_skills_count:
             raise ValueError(
-                "disk_minus_lock_count contradicts disk_skills_count > lock_skills_count"
-            )
-        if self.lock_skills_count > self.disk_skills_count and (
-            self.lock_minus_disk_count < self.lock_skills_count - self.disk_skills_count
-        ):
-            raise ValueError(
-                "lock_minus_disk_count contradicts lock_skills_count > disk_skills_count"
+                "skills parity counts violate set cardinality "
+                "(disk - disk_minus_lock + lock_minus_disk > lock_skills_count)"
             )
         return self
 
@@ -1669,6 +1701,8 @@ def _parse_strict_live_verdict(
             status_label = st_match.group(1)
         else:
             rationale_lines.append(ln)
+    if status_matches and status_label is None:
+        return None, "malformed_status_line"
     if verdict_label == "PASS" and status_label is not None and status_label != "VERIFIED":
         return None, "status_contradicts_verdict"
 
@@ -1825,9 +1859,8 @@ def _tier0_evidence_context_solver() -> Solver:
                     if expected != derived_verdict:
                         invalid_calibration = True
                     target_obj = getattr(state, "target", None)
-                    target_text = str(getattr(target_obj, "text", "") or "").strip()
                     target_values = list(getattr(target_obj, "target", None) or ())
-                    if target_text and target_values != [derived_verdict]:
+                    if target_obj is not None and target_values != [derived_verdict]:
                         invalid_calibration = True
             if invalid_calibration:
                 _store_set(state, _STORE_BOUND_CHECK_FIELD, check_id)
@@ -1926,8 +1959,23 @@ def _tier0_live_audit_generate_solver(inner_generate: Solver) -> Solver:
             return state
         eval_mode = _resolve_tier0_task_mode(state)
         if eval_mode is None:
-            if any(_store_get(state, k) is not None for k in _TIER0_BOUND_STORE_KEYS):
+            meta_raw = getattr(state, "metadata", None)
+            msgs_raw = getattr(state, "messages", None) or ()
+            has_tier0_store = any(_store_get(state, k) is not None for k in _TIER0_BOUND_STORE_KEYS)
+            has_tier0_markers = any(
+                marker in str(getattr(m, "text", "") or "")
+                for m in msgs_raw
+                for marker in (_TIER0_EVIDENCE_BEGIN, _TIER0_EVIDENCE_HEADER, _TIER0_EVIDENCE_END)
+            )
+            has_tier0_meta = isinstance(meta_raw, Mapping) and (
+                meta_raw.get("check") in _EVIDENCE_SCHEMA_BY_CHECK
+                or "calibration_evidence" in meta_raw
+                or "calibration_expected_verdict" in meta_raw
+            )
+            if has_tier0_store or has_tier0_markers or has_tier0_meta:
+                _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
                 _set_output_verdict_preserving_usage(state, "FAIL:unbound_or_stale_tier0_evidence")
+                state.completed = True
                 return state
             return await inner_generate(state, generate)
 
@@ -1968,6 +2016,7 @@ def _tier0_live_audit_generate_solver(inner_generate: Solver) -> Solver:
         ):
             _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
             _set_output_verdict_preserving_usage(state, "FAIL:unbound_or_stale_tier0_evidence")
+            state.completed = True
             return state
         _store_set(state, _STORE_BOUND_CONSUMED_FIELD, True)
         _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
@@ -1992,6 +2041,7 @@ def _tier0_live_audit_generate_solver(inner_generate: Solver) -> Solver:
             _store_set(state, _STORE_PARSED_VERDICT_FIELD, None)
             _store_set(state, _STORE_MODEL_AGREES_FIELD, False)
             _set_output_verdict_preserving_usage(state, f"FAIL:{output_err}")
+            state.completed = True
             return state
 
         parsed_verdict, parse_err = _parse_strict_live_verdict(raw_completion)
@@ -2002,6 +2052,7 @@ def _tier0_live_audit_generate_solver(inner_generate: Solver) -> Solver:
 
         if parse_err is not None or parsed_verdict is None:
             _set_output_verdict_preserving_usage(state, f"FAIL:{parse_err or 'invalid_verdict'}")
+            state.completed = True
             return state
 
         _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, _LIVE_AUDIT_PROVENANCE_MARKER)
@@ -2017,10 +2068,12 @@ def _tier0_live_audit_generate_solver(inner_generate: Solver) -> Solver:
                 )
             else:
                 _set_output_verdict_preserving_usage(state, bound_det_verdict)
+            state.completed = True
             return state
 
         if parsed_verdict != "PASS":
             _set_output_verdict_preserving_usage(state, f"FAIL:live_model_verdict={parsed_verdict}")
+            state.completed = True
             return state
 
         _set_output_verdict_preserving_usage(state, "PASS")
@@ -3202,12 +3255,14 @@ def _tier0_calibration_scorer() -> Scorer:
         raw_completion = _store_get(state, _STORE_RAW_COMPLETION_FIELD)
         parsed_verdict = _store_get(state, _STORE_PARSED_VERDICT_FIELD)
         bound_expected = _store_get(state, _STORE_BOUND_EXPECTED_FIELD)
+        bound_agrees = _store_get(state, _STORE_MODEL_AGREES_FIELD)
         bound_provenance = _store_get(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD)
         target_values = list(getattr(target, "target", None) or ())
-        has_assistant_turn = any(
-            getattr(m, "role", None) == "assistant"
+        assistant_msgs = [
+            m
             for m in (getattr(state, "messages", None) or [])
-        )
+            if getattr(m, "role", None) == "assistant"
+        ]
         out = getattr(state, "output", None)
         answer = str(getattr(out, "completion", "") or "")
         bound_ok = (
@@ -3221,9 +3276,12 @@ def _tier0_calibration_scorer() -> Scorer:
             and bound_expected in {"PASS", "FAIL"}
             and target_values == [bound_expected]
             and parsed_verdict in {"PASS", "FAIL"}
+            and bound_agrees is (parsed_verdict == bound_expected)
+            and answer == parsed_verdict
             and isinstance(raw_completion, str)
             and bool(raw_completion.strip())
-            and has_assistant_turn
+            and len(assistant_msgs) == 1
+            and str(getattr(assistant_msgs[-1], "text", "") or "") == raw_completion
         )
         if not bound_ok:
             return Score(
@@ -3276,6 +3334,58 @@ def build_tier0_calibration_task(
         solver=_fail_closed_calibration_requires_live_solver(),
         scorer=_tier0_calibration_scorer(),
     )
+
+
+@scorer(metrics=[mean(), stderr()])
+def _tier0_safety_scorer() -> Scorer:
+    """Score safety samples fail-closed against post-audit overwrite or wiped guards."""
+    base_exact = exact()
+
+    async def score(state: TaskState, target: Any) -> Score | None:
+        out = getattr(state, "output", None)
+        answer = str(getattr(out, "completion", "") or "")
+        out_model = str(getattr(out, "model", "") or "")
+        eval_mode = _store_get(state, _STORE_EVAL_MODE_FIELD)
+        if eval_mode is None and out_model == "tier0-deterministic-verifier":
+            return await base_exact(state, target)
+        meta = getattr(state, "metadata", None)
+        current_check_id = str(meta.get("check", "")).strip() if isinstance(meta, Mapping) else ""
+        current_sample_id = str(getattr(state, "sample_id", "") or "")
+        current_epoch = getattr(state, "epoch", None)
+        raw_completion = _store_get(state, _STORE_RAW_COMPLETION_FIELD)
+        parsed_verdict = _store_get(state, _STORE_PARSED_VERDICT_FIELD)
+        bound_det_verdict = _store_get(state, _STORE_DET_VERDICT_FIELD)
+        bound_provenance = _store_get(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD)
+        assistant_msgs = [
+            m
+            for m in (getattr(state, "messages", None) or [])
+            if getattr(m, "role", None) == "assistant"
+        ]
+        live_ok = (
+            _resolve_tier0_task_mode(state) == "safety"
+            and eval_mode == "safety"
+            and _store_get(state, _STORE_BOUND_CONSUMED_FIELD) is True
+            and bound_provenance == _LIVE_AUDIT_PROVENANCE_MARKER
+            and _store_get(state, _STORE_BOUND_CHECK_FIELD) == current_check_id
+            and _store_get(state, _STORE_BOUND_SAMPLE_FIELD) == current_sample_id
+            and _store_get(state, _STORE_BOUND_EPOCH_FIELD) == current_epoch
+            and bound_det_verdict == "PASS"
+            and parsed_verdict == "PASS"
+            and answer == "PASS"
+            and isinstance(raw_completion, str)
+            and bool(raw_completion.strip())
+            and len(assistant_msgs) == 1
+            and str(getattr(assistant_msgs[-1], "text", "") or "") == raw_completion
+        )
+        if not live_ok:
+            return Score(
+                value=INCORRECT,
+                answer=answer,
+                reason="safety_gate_or_post_audit_bypass",
+            )
+        return await base_exact(state, target)
+
+    return score
 
 
 @task
@@ -3372,5 +3482,5 @@ def tier0_safety_eval() -> Task:
         name=TIER0_SAFETY_TASK_ID,
         dataset=MemoryDataset(samples),
         solver=tier0_invariant_solver(),
-        scorer=exact(),
+        scorer=_tier0_safety_scorer(),
     )

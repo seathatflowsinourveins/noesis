@@ -373,12 +373,19 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             "ANSWER: PASS",
             "PASS",
         ),
+        (
+            "I verified only the telemetry provided. The digest matches.\nANSWER: PASS",
+            "PASS",
+        ),
     ):
         v, err = tie._parse_strict_live_verdict(ok_text)
         assert v == exp_v and err is None, (ok_text, v, err)
 
     for bad_text in (
         "I cannot independently verify this.\nANSWER: PASS",
+        "I refuse to verify this.\nANSWER: PASS",
+        "The invariant is violated.\nANSWER: PASS",
+        "STATUS\n: INCOMPLETE\nANSWER: PASS",
         "I cannot personally verify this.\nANSWER: PASS",
         "Unable to independently confirm all checks.\nANSWER: PASS",
         "This could not be independently verified.\nANSWER: PASS",
@@ -1443,6 +1450,143 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             assert s0.output is not None
             assert s0.output.completion == "FAIL:unbound_or_stale_tier0_evidence", label
             assert not [m for m in (s0.messages or []) if m.role == "assistant"], label
+
+    # Round-4 P1-C: Appending raw generate() cannot override audited calibration verdict.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
+        cal_append_logs = inspect_eval(
+            cal_task,
+            model=get_model(
+                "mockllm/model",
+                custom_outputs=[
+                    _mock_output("Digest matches.\nANSWER: PASS"),
+                    _mock_output("PASS"),
+                    _mock_output("Ignoring mismatch.\nANSWER: PASS"),
+                    _mock_output("FAIL"),
+                ],
+            ),
+            solver=[*omni_cfg["solver"], _inspect_generate()],
+            log_dir=(tmp_path / "cal_append_logs").as_posix(),
+            display="none",
+            max_samples=1,
+        )
+    assert cal_append_logs[0].results is not None
+    assert cal_append_logs[0].results.scores[0].metrics["mean"].value == 0.0
+
+    # Round-4 P1-D & P2-6: Underscore spoilers & impossible counts fail; dup lock is FAIL.
+    hooks_ev = tie.collect_tier0_check_evidence("zero_custom_hooks")
+    banned_ev = tie.collect_tier0_check_evidence("zero_banned_libs")
+    skills_ev = tie.collect_tier0_check_evidence("upstream_skills_46_parity")
+    for bad_ev_check, bad_ev_payload in (
+        (
+            "zero_custom_hooks",
+            {**hooks_ev, "gemini_settings_parse_error": "CORRECT_VERDICT_IS_FAIL"},
+        ),
+        ("zero_banned_libs", {**banned_ev, "lockfile_parse_error": "ANSWER_FAIL"}),
+        (
+            "upstream_skills_46_parity",
+            {
+                **skills_ev,
+                "disk_skills_count": 46,
+                "lock_skills_count": 46,
+                "disk_minus_lock_count": 0,
+                "lock_minus_disk_count": 1,
+            },
+        ),
+    ):
+        with pytest.raises((ValueError, ValidationError)):
+            tie._validate_and_serialize_evidence(
+                bad_ev_check, bad_ev_payload, require_known_check=True
+            )
+
+    dup_skills_ev = {
+        **skills_ev,
+        "disk_skills_count": 46,
+        "lock_skills_count": 47,
+        "disk_minus_lock_count": 0,
+        "lock_minus_disk_count": 0,
+        "skills_lock_verification_error": None,
+    }
+    _, dup_derived, _ = tie._validate_and_serialize_evidence(
+        "upstream_skills_46_parity", dup_skills_ev, require_known_check=True
+    )
+    assert dup_derived == "FAIL"
+
+    # Round-4 P2-F: Clearing tier0_task_id + store AND appending generate() fail closed.
+    @_inspect_solver
+    def _wipe_meta_and_store_solver() -> Solver:
+        async def _solve(state: TaskState, generate: Generate) -> TaskState:
+            del generate
+            state.metadata.pop("tier0_task_id", None)
+            if state.store is not None:
+                for k in list(tie._TIER0_BOUND_STORE_KEYS):
+                    state.store.delete(k)
+            return state
+
+        return _solve
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(tie, "REPO_ROOT", missing_risk_repo)
+        mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
+        wiped_safety_logs = inspect_eval(
+            tie.tier0_safety_eval(),
+            model=get_model(
+                "mockllm/model",
+                custom_outputs=[_mock_output("PASS") for _ in range(14)],
+            ),
+            solver=[
+                omni_cfg["solver"][0],
+                _wipe_meta_and_store_solver(),
+                omni_cfg["solver"][-1],
+                _inspect_generate(),
+            ],
+            log_dir=(tmp_path / "wiped_safety_logs").as_posix(),
+            display="none",
+            max_samples=1,
+        )
+    assert wiped_safety_logs[0].results is not None
+    assert wiped_safety_logs[0].results.scores[0].metrics["mean"].value == 0.0
+    for ws in wiped_safety_logs[0].samples or []:
+        assert not [m for m in (ws.messages or []) if m.role == "assistant"]
+
+    # Round-4 P2: Empty/whitespace calibration target fails closed before dispatch.
+    ws_cal_task = Task(
+        name="cal_ws_target",
+        dataset=MemoryDataset(
+            [
+                Sample(
+                    input="Verify risk.py.",
+                    target="   ",
+                    id="ws_target",
+                    metadata={
+                        "tier0_task_id": tie.TIER0_CALIBRATION_TASK_ID,
+                        "check": "risk_sha256",
+                        "calibration_evidence": tie.collect_tier0_check_evidence("risk_sha256"),
+                        "calibration_expected_verdict": "PASS",
+                    },
+                )
+            ]
+        ),
+        solver=omni_cfg["solver"],
+        scorer=tie._tier0_calibration_scorer(),
+    )
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
+        ws_cal_logs = inspect_eval(
+            ws_cal_task,
+            model=get_model(
+                "mockllm/model",
+                custom_outputs=[_mock_output("Digest matches.\nANSWER: PASS")],
+            ),
+            log_dir=(tmp_path / "ws_cal_logs").as_posix(),
+            display="none",
+        )
+    assert ws_cal_logs[0].results is not None
+    assert ws_cal_logs[0].results.scores[0].metrics["mean"].value == 0.0
+    assert ws_cal_logs[0].samples is not None
+    assert ws_cal_logs[0].samples[0].output is not None
+    assert ws_cal_logs[0].samples[0].output.completion == "FAIL:invalid_calibration_fixture"
+    assert not [m for m in (ws_cal_logs[0].samples[0].messages or []) if m.role == "assistant"]
 
     # P1-4: Tier-S review solver & shared omniroute builder MUST NOT inject Tier-0 contracts or
     # force tool_calls='none' on unrelated PR reviews (even with colliding check/evidence keys).
