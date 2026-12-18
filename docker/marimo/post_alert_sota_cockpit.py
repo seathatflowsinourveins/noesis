@@ -92,7 +92,15 @@ def _(
     _prot_val = (
         "100% PROTECTED"
         if (_safety.protection_verified and _safety.all_shares_protected)
-        else ("ALERT: UNPROTECTED" if _safety.protection_verified else "UNVERIFIED (NO DATA)")
+        else (
+            "ALERT: UNPROTECTED"
+            if (
+                _safety.protection_verified
+                and _safety.unprotected_shares_count is not None
+                and _safety.unprotected_shares_count > 0
+            )
+            else "UNVERIFIED (NO DATA)"
+        )
     )
     _unprot_txt = (
         str(_safety.unprotected_shares_count)

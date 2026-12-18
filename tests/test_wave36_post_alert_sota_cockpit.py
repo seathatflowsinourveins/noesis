@@ -170,28 +170,34 @@ def _build_synthetic_data_root(tmp_path: Path) -> Path:
         },
     )
 
-    _write_json(
-        manifests / "paper_farm_live_performance_manifest.json",
-        {
-            "schema_version": "tier0.paper-farm-live-performance.v1",
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "live_lane_performance": {
-                "unprotected_shares_count": 0,
-                "all_shares_protected": True,
-            },
-            "active_trailed_positions": [
-                {
-                    "symbol": "AMD",
-                    "side": "BUY",
-                    "session": "RTH",
-                    "entry_price": "132.40",
-                    "dollar_vol": 350_000_000.0,
-                    "spread_bps": 4.5,
-                    "last_price": 132.40,
-                }
-            ],
+    perf_payload: dict[str, Any] = {
+        "schema_version": "tier0.paper-farm-live-performance.v1",
+        "generated_at_utc": FIXED_NOW_UTC.isoformat(),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "live_lane_performance": {
+            "unprotected_shares_count": 0,
+            "all_shares_protected": True,
         },
+        "active_trailed_positions": [
+            {
+                "symbol": "AMD",
+                "side": "BUY",
+                "session": "RTH",
+                "entry_price": "132.40",
+                "dollar_vol": 350_000_000.0,
+                "spread_bps": 4.5,
+                "last_price": 132.40,
+            }
+        ],
+    }
+    perf_payload["payload_sha256"] = cockpit._compute_perf_payload_sha256(perf_payload)
+    perf_out = _write_json(manifests / "paper_farm_live_performance_manifest.json", perf_payload)
+    import hashlib
+
+    perf_file_sha = hashlib.sha256(perf_out.read_bytes()).hexdigest()
+    perf_out.with_name(f"{perf_out.name}.sha256").write_text(
+        f"{perf_file_sha}  {perf_out.name}\n", encoding="utf-8"
     )
 
     tv_db = manifests / "tv_half_auto_audit.duckdb"
@@ -1318,6 +1324,259 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
     marimo_src = MARIMO_APP.read_text(encoding="utf-8")
     assert "_pine_verified" in marimo_src
     assert "UNAVAILABLE / AUDIT_DRIFT" in marimo_src
+
+    # Case N (W87 ASTRA R3): ALL 13 Round-3 regressions folded into existing node_id
+    # 1. Quoted alertcondition inside Pine string MUST NOT count as executable (P1 new S:544)
+    line139 = [ln for ln in canon_pine.splitlines() if "PURE_UPSTREAM_EARLY_IGNITION_LONG" in ln][0]
+    quoted_ac_pine = canon_pine.replace(line139, f"string fake_ac = '{line139}'", 1)
+    assert quoted_ac_pine != canon_pine
+    qac_dir = tmp_path / "r3_quoted_ac"
+    (qac_dir / companion_rel).parent.mkdir(parents=True)
+    (qac_dir / companion_rel).write_text(quoted_ac_pine, encoding="utf-8")
+    (qac_dir / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+    s_qac = cockpit.load_pine_companion_summary(qac_dir)
+    assert s_qac.alertcondition_count == 2
+    assert s_qac.passes_v2_contract is False
+
+    # 2. Full expression dominance (or true on L94, ternary on L88), single offset removal
+    #    (r_all[idx_htf], htf_rating_s[idx_cur]), BUY->SELL, {{close}}->1e999, plotarrow
+    #    positional dynamic colors, unguarded i_show_card, multiline dirty plotshape
+    r3_muts = (
+        (
+            "l94_or_true",
+            canon_pine.replace(
+                "b_since_long  >= i_cooldown_bars - 1)",
+                "b_since_long  >= i_cooldown_bars - 1) or true",
+                1,
+            ),
+        ),
+        (
+            "l88_ternary",
+            canon_pine.replace(
+                "barstate.isconfirmed and vwap_ready",
+                "barstate.isconfirmed and vwap_ready ? true : true",
+                1,
+            ),
+        ),
+        ("drop_r_all_htf", canon_pine.replace("r_all[idx_htf]", "r_all", 1)),
+        ("drop_htf_rating_cur", canon_pine.replace("htf_rating_s[idx_cur]", "htf_rating_s", 1)),
+        (
+            "buy_to_sell",
+            canon_pine.replace(r"\"side\":\"BUY\"", r"\"side\":\"SELL\"", 1),
+        ),
+        (
+            "close_to_1e999",
+            canon_pine.replace("{{close}}", "1e999", 1),
+        ),
+        (
+            "plotarrow_pos_dyn",
+            canon_pine
+            + "\nplot(close)\nplotarrow(close - open, 'A', "
+            + "close > open ? color.green : color.red, "
+            + "close < low[1] ? color.orange : color.gray)\n",
+        ),
+        (
+            "drop_i_show_card_guard",
+            canon_pine.replace("if barstate.islast and i_show_card", "if barstate.islast", 1),
+        ),
+        (
+            "multiline_dirty_plotshape",
+            canon_pine + "\nplotshape(\n    early_ign_long,\n    display=display.all\n)\n",
+        ),
+    )
+    for lbl, m_pine in r3_muts:
+        assert m_pine != canon_pine, f"r3 no-op: {lbl}"
+        mdir = tmp_path / f"r3_{lbl}"
+        (mdir / companion_rel).parent.mkdir(parents=True)
+        (mdir / companion_rel).write_text(m_pine, encoding="utf-8")
+        (mdir / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+        assert cockpit.load_pine_companion_summary(mdir).passes_v2_contract is False, lbl
+
+    # 3. Valid Pine v6 multiline triple-quoted string passes (P2 new S:391)
+    tri_dir = tmp_path / "r3_valid_triple"
+    (tri_dir / companion_rel).parent.mkdir(parents=True)
+    tri_q = '"' * 3
+    (tri_dir / companion_rel).write_text(
+        canon_pine + f"\nstring doc_ml = {tri_q}\nline1 alert(x)\nline2\n{tri_q}\n",
+        encoding="utf-8",
+    )
+    (tri_dir / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+    s_tri_ok = cockpit.load_pine_companion_summary(tri_dir)
+    assert s_tri_ok.raw_alert_calls == 0
+    assert s_tri_ok.passes_v2_contract is True
+
+    # 4. Suppress causal/display/ACTIVE claims on drift & reject 0 slots/reqs or pane=101
+    drifted_summary = cockpit.PineCompanionCockpitSummary(
+        loc=141,
+        plot_slots=0,
+        request_calls=0,
+        alertcondition_count=3,
+        raw_alert_calls=0,
+        min_price_pane_height_pct=101,
+        max_lower_subpanes=1,
+        admitted_ta_pin="TradingView/ta/14",
+        passes_v2_contract=False,
+    )
+    drift_board = {
+        r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(drifted_summary)
+    }
+    assert "causal" not in drift_board["request.security* Calls"]["direct_upstream_target"]
+    assert "display ac" not in drift_board["alertcondition / alert()"]["direct_upstream_target"]
+    assert drift_board["Runtime Plot Slots"]["status"] == "AUDIT_DRIFT"
+    assert drift_board["request.security* Calls"]["status"] == "AUDIT_DRIFT"
+    assert drift_board["Live TV Layout 3 (#462)"]["status"] == "AUDIT_DRIFT"
+
+    # Catalog on missing companion MUST NOT retain ACTIVE gate/pin
+    map_only_dir = tmp_path / "r3_map_only_no_active"
+    map_only_dir.mkdir(parents=True)
+    (map_only_dir / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+    _, diff_map_only = cockpit.build_tv_upstream_catalog_dfs(map_only_dir, companion_verified=False)
+    for row in diff_map_only.to_dicts():
+        assert "ACTIVE" not in row["migration_gate"]
+        assert "ADMITTED_ACTIVE" not in row["current_pin"]
+
+    # 5. Performance manifest integrity/freshness/witness/per_lane/missing-flags fail closed
+    for perf_lbl, bad_perf, bad_witness in (
+        (
+            "stale",
+            {
+                "schema_version": "tier0.paper-farm-live-performance.v1",
+                "generated_at_utc": "2026-12-01T00:00:00+00:00",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "summary": {"unprotected_shares_count": 0},
+            },
+            None,
+        ),
+        (
+            "future",
+            {
+                "schema_version": "tier0.paper-farm-live-performance.v1",
+                "generated_at_utc": "2026-12-20T00:00:00+00:00",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "summary": {"unprotected_shares_count": 0},
+            },
+            None,
+        ),
+        (
+            "wrong_schema",
+            {
+                "schema_version": "tier0.wrong-schema.v9",
+                "generated_at_utc": FIXED_NOW_UTC.isoformat(),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "summary": {"unprotected_shares_count": 0},
+            },
+            None,
+        ),
+        (
+            "bad_sha",
+            {
+                "schema_version": "tier0.paper-farm-live-performance.v1",
+                "generated_at_utc": FIXED_NOW_UTC.isoformat(),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "summary": {"unprotected_shares_count": 0},
+                "payload_sha256": "0" * 64,
+            },
+            None,
+        ),
+        (
+            "bad_witness",
+            {
+                "schema_version": "tier0.paper-farm-live-performance.v1",
+                "generated_at_utc": FIXED_NOW_UTC.isoformat(),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "summary": {"unprotected_shares_count": 0},
+            },
+            "not-a-valid-witness\n",
+        ),
+        (
+            "contrary_per_lane",
+            {
+                "schema_version": "tier0.paper-farm-live-performance.v1",
+                "generated_at_utc": FIXED_NOW_UTC.isoformat(),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "summary": {"unprotected_shares_count": 0},
+                "per_lane": {"PA1": {"unprotected_shares_count": 3}},
+            },
+            None,
+        ),
+        (
+            "missing_flags_zero",
+            {
+                "schema_version": "tier0.paper-farm-live-performance.v1",
+                "generated_at_utc": FIXED_NOW_UTC.isoformat(),
+                "summary": {"unprotected_shares_count": 0},
+            },
+            None,
+        ),
+    ):
+        p_root = _build_synthetic_data_root(tmp_path / f"r3_perf_{perf_lbl}")
+        doc_mut = dict(bad_perf)
+        if "payload_sha256" not in doc_mut:
+            doc_mut["payload_sha256"] = cockpit._compute_perf_payload_sha256(doc_mut)
+        p_file = _write_json(
+            p_root / "manifests" / "paper_farm_live_performance_manifest.json", doc_mut
+        )
+        w_file = p_file.with_name(f"{p_file.name}.sha256")
+        if bad_witness is not None:
+            w_file.write_text(bad_witness, encoding="utf-8")
+        elif w_file.exists():
+            w_file.unlink()
+        s_bad_p = cockpit.build_cockpit_snapshot(
+            data_root=p_root, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+        )
+        assert s_bad_p.safety.all_shares_protected is False, perf_lbl
+        assert s_bad_p.safety.protection_verified is False, perf_lbl
+
+    # 6. Future August records as of July 31 MUST NOT grant promotion eligibility
+    fut_days = [d for d in sorted(cockpit._nyse_valid_days_set(2026, 2026)) if d.month == 8][:20]
+    fut_doc = {
+        "by_track": {
+            cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE: {
+                "total_alerts": 30,
+                "usable_denominator": 30,
+                "classification_counts": {"TRUE_EARLY_META_TREND": 30},
+            }
+        },
+        "records": [
+            {
+                "symbol": "NVDA",
+                "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+                "classification": "TRUE_EARLY_META_TREND",
+                "alert_ts_utc": f"{fut_days[i % 20].isoformat()}T15:00:00Z",
+            }
+            for i in range(30)
+        ],
+    }
+    prog_fut, _ = cockpit.build_post_alert_progress(
+        fut_doc, now_utc=datetime(2026, 7, 31, 20, 0, tzinfo=UTC)
+    )
+    assert prog_fut[0].nyse_sessions_observed == 0
+    assert prog_fut[0].mature_n == 0
+    assert prog_fut[0].promotion_gate_status == "INSUFFICIENT_SAMPLE"
+
+    # 7. Midpoint shadow rejects wrong schema and inconsistent total=0 / blocked=4
+    assert (
+        cockpit._parse_midpoint_shadow_json(
+            {"schema_version": "wrong.v1", "summary": {"total_events": 10}}, "bad.json"
+        )
+        is None
+    )
+    assert (
+        cockpit._parse_midpoint_shadow_json(
+            {
+                "schema_version": "tier0.w39-midpoint-passive-shadow.v1",
+                "summary": {"total_events": 0, "track1_blocked_n": 4},
+            },
+            "bad.json",
+        )
+        is None
+    )
 
     str_req_repo = tmp_path / "p22_str_req"
     str_req_pine = str_req_repo / companion_rel
