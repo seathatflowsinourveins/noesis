@@ -54,105 +54,109 @@ def test_live_evals_pass_ast_grep_scan() -> None:
     assert errors == []
 
 
+_FORBIDDEN_EVALS_CASES: list[tuple[str, str, str]] = [
+    (
+        "bad_litellm_import.py",
+        "import litellm\n",
+        "no-banned-library-import-in-evals",
+    ),
+    (
+        "bad_multi_import_litellm.py",
+        "import os, litellm\n",
+        "no-banned-library-import-in-evals",
+    ),
+    (
+        "bad_backslash_multi_import_litellm.py",
+        "import os, \\\n    litellm\n",
+        "no-banned-library-import-in-evals",
+    ),
+    (
+        "bad_backslash_import_litellm.py",
+        "import \\\n    litellm\n",
+        "no-banned-library-import-in-evals",
+    ),
+    (
+        "bad_langchain_from_import.py",
+        "from langchain.chat_models import init_chat_model\n",
+        "no-banned-library-import-in-evals",
+    ),
+    (
+        "bad_yfinance_import.py",
+        "import yfinance\n",
+        "no-banned-library-import-in-evals",
+    ),
+    (
+        "bad_import_module_litellm.py",
+        'import importlib\n\nmod = importlib.import_module("litellm")\n',
+        "no-banned-library-import-in-evals",
+    ),
+    (
+        "bad_nonliteral_import_module.py",
+        "import importlib\n\nvar_name = 'os'\nmod = importlib.import_module(var_name)\n",
+        "no-nonliteral-dynamic-import",
+    ),
+    (
+        "bad_live_exec_true.py",
+        "live_execution_enabled = True\n",
+        "no-hardcoded-live-execution-true",
+    ),
+    (
+        "bad_aliased_eval.py",
+        "runner = eval\n",
+        "no-aliased-exec-eval",
+    ),
+    (
+        "bad_nonliteral_exec.py",
+        "payload = 'pass'\nexec(payload)\n",
+        "no-nonliteral-exec-eval",
+    ),
+    (
+        "bad_getattr_alias_import_module.py",
+        'import importlib\n\nfn = getattr(importlib, "import" + "_module")\n',
+        "no-nonliteral-getattr-alias-dynamic-import",
+    ),
+    (
+        "bad_getattr_alias_split_imp.py",
+        'import importlib as il\n\nfn = getattr(il, "imp" + "ort_module")\n',
+        "no-nonliteral-getattr-alias-dynamic-import",
+    ),
+    (
+        "bad_getattr_alias_fstring.py",
+        "import importlib as il\n\nfn = getattr(il, f\"{'imp'}ort_module\")\n",
+        "no-nonliteral-getattr-alias-dynamic-import",
+    ),
+    (
+        "bad_getattr_alias_join_list.py",
+        'import importlib as il\n\nfn = getattr(il, "".join(["imp", "ort_module"]))\n',
+        "no-nonliteral-getattr-alias-dynamic-import",
+    ),
+    (
+        "bad_getattr_alias_join_suffix.py",
+        'import importlib as il\n\nfn = getattr(il, "ort_module".join(["imp", ""]))\n',
+        "no-nonliteral-getattr-alias-dynamic-import",
+    ),
+    (
+        "bad_getattribute_alias_split.py",
+        'import importlib as il\n\nfn = il.__getattribute__("imp" + "ort_module")\n',
+        "no-nonliteral-getattr-alias-dynamic-import",
+    ),
+    (
+        "bad_sys_modules_alias.py",
+        "import sys\n\ntarget_module = 'os'\nm = sys.modules[target_module]\n",
+        "no-nonliteral-getattr-alias-dynamic-import",
+    ),
+    (
+        "bad_getattr_x_module_import_module.py",
+        'fn = getattr(x_module, "import_module")\n',
+        "no-nonliteral-getattr-alias-dynamic-import",
+    ),
+]
+
+
 @pytest.mark.parametrize(
     ("filename", "source", "expected_rule"),
-    [
-        (
-            "bad_litellm_import.py",
-            "import litellm\n",
-            "no-banned-library-import-in-evals",
-        ),
-        (
-            "bad_multi_import_litellm.py",
-            "import os, litellm\n",
-            "no-banned-library-import-in-evals",
-        ),
-        (
-            "bad_backslash_multi_import_litellm.py",
-            "import os, \\\n    litellm\n",
-            "no-banned-library-import-in-evals",
-        ),
-        (
-            "bad_backslash_import_litellm.py",
-            "import \\\n    litellm\n",
-            "no-banned-library-import-in-evals",
-        ),
-        (
-            "bad_langchain_from_import.py",
-            "from langchain.chat_models import init_chat_model\n",
-            "no-banned-library-import-in-evals",
-        ),
-        (
-            "bad_yfinance_import.py",
-            "import yfinance\n",
-            "no-banned-library-import-in-evals",
-        ),
-        (
-            "bad_import_module_litellm.py",
-            'import importlib\n\nmod = importlib.import_module("litellm")\n',
-            "no-banned-library-import-in-evals",
-        ),
-        (
-            "bad_nonliteral_import_module.py",
-            "import importlib\n\nvar_name = 'os'\nmod = importlib.import_module(var_name)\n",
-            "no-nonliteral-dynamic-import",
-        ),
-        (
-            "bad_live_exec_true.py",
-            "live_execution_enabled = True\n",
-            "no-hardcoded-live-execution-true",
-        ),
-        (
-            "bad_aliased_eval.py",
-            "runner = eval\n",
-            "no-aliased-exec-eval",
-        ),
-        (
-            "bad_nonliteral_exec.py",
-            "payload = 'pass'\nexec(payload)\n",
-            "no-nonliteral-exec-eval",
-        ),
-        (
-            "bad_getattr_alias_import_module.py",
-            'import importlib\n\nfn = getattr(importlib, "import" + "_module")\n',
-            "no-nonliteral-getattr-alias-dynamic-import",
-        ),
-        (
-            "bad_getattr_alias_split_imp.py",
-            'import importlib as il\n\nfn = getattr(il, "imp" + "ort_module")\n',
-            "no-nonliteral-getattr-alias-dynamic-import",
-        ),
-        (
-            "bad_getattr_alias_fstring.py",
-            "import importlib as il\n\nfn = getattr(il, f\"{'imp'}ort_module\")\n",
-            "no-nonliteral-getattr-alias-dynamic-import",
-        ),
-        (
-            "bad_getattr_alias_join_list.py",
-            'import importlib as il\n\nfn = getattr(il, "".join(["imp", "ort_module"]))\n',
-            "no-nonliteral-getattr-alias-dynamic-import",
-        ),
-        (
-            "bad_getattr_alias_join_suffix.py",
-            'import importlib as il\n\nfn = getattr(il, "ort_module".join(["imp", ""]))\n',
-            "no-nonliteral-getattr-alias-dynamic-import",
-        ),
-        (
-            "bad_getattribute_alias_split.py",
-            'import importlib as il\n\nfn = il.__getattribute__("imp" + "ort_module")\n',
-            "no-nonliteral-getattr-alias-dynamic-import",
-        ),
-        (
-            "bad_sys_modules_alias.py",
-            "import sys\n\ntarget_module = 'os'\nm = sys.modules[target_module]\n",
-            "no-nonliteral-getattr-alias-dynamic-import",
-        ),
-        (
-            "bad_getattr_x_module_import_module.py",
-            'fn = getattr(x_module, "import_module")\n',
-            "no-nonliteral-getattr-alias-dynamic-import",
-        ),
-    ],
+    _FORBIDDEN_EVALS_CASES,
+    ids=[case[0] for case in _FORBIDDEN_EVALS_CASES],
 )
 def test_evals_ast_grep_detects_forbidden_patterns(
     isolated_sg_project: Path,
