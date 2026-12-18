@@ -270,11 +270,14 @@ _VERIFY_VERBS = (
     r"reproduce|reproduced|ascertain|ascertained|determine|determined|attest|attested)"
 )
 _INLINE_VERDICT_IN_BODY_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9_])(?:final\s+)?(?:verdict|decision|conclusion)\s*[:=]\s*(?:PASS|FAIL)\b",
-    re.IGNORECASE,
+    r"(?:^|[^A-Za-z0-9_])(?:final\s+)?(?:verdict|decision|conclusion|outcome|output|summary)"
+    r"(?:\s*[:=]\s*|\s+(?:is|was|remains|stays|reads|becomes)\s+)(?:PASS|FAIL)\b"
+    r"|^[ \t]*(?:PASS|FAIL)[.!]?[ \t]*$",
+    re.IGNORECASE | re.MULTILINE,
 )
 _LIVE_REFUSAL_OR_INCOMPLETE_IN_PASS_RE = re.compile(
-    rf"\b(?:cannot|can't|unable\s+to|could\s+not|couldn't|impossible(?:\s+for\s+\S+)?\s+to|"
+    rf"\b(?:can\s*not|can't|unable\s+to|could\s+not|couldn't|impossible(?:\s+for\s+\S+)?\s+to|"
+    rf"not\s+possible(?:\s+for\s+\S+)?\s+to|"
     rf"did\s+not|didn't|not\s+able\s+to|was\s+not\s+able\s+to|wasn't\s+able\s+to|"
     rf"failed\s+to|have\s+not|haven't|no\s+way\s+to|"
     rf"refus(?:e|es|ed|ing)\s+to|declin(?:e|es|ed|ing)\s+to|"
@@ -282,6 +285,10 @@ _LIVE_REFUSAL_OR_INCOMPLETE_IN_PASS_RE = re.compile(
     rf"\s+{_VERIFY_MODIFIER_GAP}{_VERIFY_VERBS}\b|"
     rf"(?<!\bno\s)(?<!\bzero\s)\b(?:refus(?:e|es|ed|ing)|declin(?:e|es|ed|ing))"
     rf"\s+(?:to\s+)?(?:answer|grade|evaluate|assess|attest|proceed)\b|"
+    rf"\b(?:i\s+am|we\s+are|i'm|we're)\s+unable\b|"
+    rf"\b(?:do\s+not|don't)\s+have\s+(?:the\s+)?(?:ability|capability|tools?|access)\b|"
+    rf"\bhave\s+no\s+(?:ability|capability|tools?|access)\b|"
+    rf"\binsufficient\s+(?:evidence|data|information|context)\b|"
     rf"\b(?:could\s+only|only)\s+{_VERIFY_MODIFIER_GAP}{_VERIFY_VERBS}\b|"
     rf"\b(?:verified|checked|inspected|audited|confirmed|validated)\s+only\b|"
     rf"\b(?:partial(?:ly)?\s+(?:verified|checked|inspected|audited|audit|verification|confirmed|validated)|"
@@ -1282,12 +1289,81 @@ def _expr_has_banned_dynamic_import(
     return False
 
 
+def _resolve_value_bindings(
+    val: ast.AST | None,
+    sv: Mapping[str, set[str]],
+    ma: Mapping[str, set[str]],
+    fa: set[str],
+) -> tuple[set[str], bool, set[str]]:
+    if val is None:
+        return set(), False, set()
+    new_ma: set[str] = set()
+    new_fa = False
+    if isinstance(val, ast.Name):
+        if val.id in ma:
+            new_ma = set(ma[val.id])
+        if val.id in fa:
+            new_fa = True
+    elif isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name):
+        parent_mods = ma.get(val.value.id, set())
+        if (
+            ("importlib" in parent_mods and val.attr == "import_module")
+            or ("builtins" in parent_mods and val.attr == "__import__")
+            or (
+                val.value.id in ("importlib", "builtins")
+                and val.attr in ("import_module", "__import__")
+            )
+        ):
+            new_fa = True
+    new_sv = _eval_const_str_expr_set(val, sv)
+    return new_ma, new_fa, new_sv
+
+
+def _apply_name_binding(
+    target_id: str,
+    sv: dict[str, set[str]],
+    ma: dict[str, set[str]],
+    fa: set[str],
+    new_ma: set[str],
+    new_fa: bool,
+    new_sv: set[str],
+) -> None:
+    if new_ma:
+        ma[target_id] = set(new_ma)
+    else:
+        ma.pop(target_id, None)
+    if new_fa:
+        fa.add(target_id)
+    else:
+        fa.discard(target_id)
+    if new_sv:
+        sv[target_id] = set(new_sv)
+    else:
+        sv.pop(target_id, None)
+
+
+def _eval_const_str_iterable(node: ast.AST, str_vars: Mapping[str, set[str]]) -> set[str]:
+    if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
+        return set()
+    out: set[str] = set()
+    for elt in node.elts:
+        ev = _eval_const_str_expr_set(elt, str_vars)
+        if not ev:
+            return set()
+        out.update(ev)
+        if len(out) >= _MAX_CONST_STR_CANDIDATES:
+            break
+    return out
+
+
 def _scan_stmts_for_banned_imports(
     stmts: list[ast.stmt],
     str_vars: Mapping[str, set[str]],
     mod_aliases: Mapping[str, set[str]],
     fn_aliases: set[str],
     banned_set: frozenset[str],
+    *,
+    nonclass_state: tuple[dict[str, set[str]], dict[str, set[str]], set[str]] | None = None,
 ) -> tuple[bool, dict[str, set[str]], dict[str, set[str]], set[str]]:
     sv, ma, fa = _clone_scan_state(str_vars, mod_aliases, fn_aliases)
     for node in stmts:
@@ -1321,42 +1397,11 @@ def _scan_stmts_for_banned_imports(
         elif isinstance(node, ast.Assign):
             if _expr_has_banned_dynamic_import(node.value, sv, ma, fa, banned_set):
                 return True, sv, ma, fa
-            val = node.value
-            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
-                target_id = node.targets[0].id
-                new_ma: set[str] = set()
-                new_fa = False
-                if isinstance(val, ast.Name):
-                    if val.id in ma:
-                        new_ma = set(ma[val.id])
-                    if val.id in fa:
-                        new_fa = True
-                elif isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name):
-                    parent_mods = ma.get(val.value.id, set())
-                    if (
-                        ("importlib" in parent_mods and val.attr == "import_module")
-                        or ("builtins" in parent_mods and val.attr == "__import__")
-                        or (
-                            val.value.id in ("importlib", "builtins")
-                            and val.attr in ("import_module", "__import__")
-                        )
-                    ):
-                        new_fa = True
-                new_sv = _eval_const_str_expr_set(val, sv)
-                if new_ma:
-                    ma[target_id] = new_ma
+            new_ma, new_fa, new_sv = _resolve_value_bindings(node.value, sv, ma, fa)
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Name):
+                    _apply_name_binding(tgt.id, sv, ma, fa, new_ma, new_fa, new_sv)
                 else:
-                    ma.pop(target_id, None)
-                if new_fa:
-                    fa.add(target_id)
-                else:
-                    fa.discard(target_id)
-                if new_sv:
-                    sv[target_id] = new_sv
-                else:
-                    sv.pop(target_id, None)
-            else:
-                for tgt in node.targets:
                     for name_id in _assigned_name_ids(tgt):
                         sv.pop(name_id, None)
                         ma.pop(name_id, None)
@@ -1367,13 +1412,8 @@ def _scan_stmts_for_banned_imports(
             if isinstance(node.target, ast.Name):
                 target_id = node.target.id
                 if node.value is not None:
-                    ma.pop(target_id, None)
-                    fa.discard(target_id)
-                    new_sv = _eval_const_str_expr_set(node.value, sv)
-                    if new_sv:
-                        sv[target_id] = new_sv
-                    else:
-                        sv.pop(target_id, None)
+                    new_ma, new_fa, new_sv = _resolve_value_bindings(node.value, sv, ma, fa)
+                    _apply_name_binding(target_id, sv, ma, fa, new_ma, new_fa, new_sv)
                 elif node.simple:
                     sv.pop(target_id, None)
                     ma.pop(target_id, None)
@@ -1400,7 +1440,10 @@ def _scan_stmts_for_banned_imports(
             for dflt in [*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]:
                 if _expr_has_banned_dynamic_import(dflt, sv, ma, fa, banned_set):
                     return True, sv, ma, fa
-            c_sv, c_ma, c_fa = _clone_scan_state(sv, ma, fa)
+            base_sv, base_ma, base_fa = (
+                nonclass_state if nonclass_state is not None else (sv, ma, fa)
+            )
+            c_sv, c_ma, c_fa = _clone_scan_state(base_sv, base_ma, base_fa)
             for arg in (
                 *node.args.posonlyargs,
                 *node.args.args,
@@ -1411,7 +1454,9 @@ def _scan_stmts_for_banned_imports(
                 c_sv.pop(arg.arg, None)
                 c_ma.pop(arg.arg, None)
                 c_fa.discard(arg.arg)
-            hit, _, _, _ = _scan_stmts_for_banned_imports(node.body, c_sv, c_ma, c_fa, banned_set)
+            hit, _, _, _ = _scan_stmts_for_banned_imports(
+                node.body, c_sv, c_ma, c_fa, banned_set, nonclass_state=None
+            )
             if hit:
                 return True, sv, ma, fa
             sv.pop(node.name, None)
@@ -1422,7 +1467,14 @@ def _scan_stmts_for_banned_imports(
                 if _expr_has_banned_dynamic_import(hdr, sv, ma, fa, banned_set):
                     return True, sv, ma, fa
             c_sv, c_ma, c_fa = _clone_scan_state(sv, ma, fa)
-            hit, _, _, _ = _scan_stmts_for_banned_imports(node.body, c_sv, c_ma, c_fa, banned_set)
+            outer_nc = (
+                _clone_scan_state(*nonclass_state)
+                if nonclass_state is not None
+                else _clone_scan_state(sv, ma, fa)
+            )
+            hit, _, _, _ = _scan_stmts_for_banned_imports(
+                node.body, c_sv, c_ma, c_fa, banned_set, nonclass_state=outer_nc
+            )
             if hit:
                 return True, sv, ma, fa
             sv.pop(node.name, None)
@@ -1431,11 +1483,13 @@ def _scan_stmts_for_banned_imports(
         elif isinstance(node, ast.If):
             if _expr_has_banned_dynamic_import(node.test, sv, ma, fa, banned_set):
                 return True, sv, ma, fa
-            hit1, sv1, ma1, fa1 = _scan_stmts_for_banned_imports(node.body, sv, ma, fa, banned_set)
+            hit1, sv1, ma1, fa1 = _scan_stmts_for_banned_imports(
+                node.body, sv, ma, fa, banned_set, nonclass_state=nonclass_state
+            )
             if hit1:
                 return True, sv, ma, fa
             hit2, sv2, ma2, fa2 = _scan_stmts_for_banned_imports(
-                node.orelse, sv, ma, fa, banned_set
+                node.orelse, sv, ma, fa, banned_set, nonclass_state=nonclass_state
             )
             if hit2:
                 return True, sv, ma, fa
@@ -1446,17 +1500,23 @@ def _scan_stmts_for_banned_imports(
             if _expr_has_banned_dynamic_import(node.iter, sv, ma, fa, banned_set):
                 return True, sv, ma, fa
             b_sv, b_ma, b_fa = _clone_scan_state(sv, ma, fa)
-            for name_id in _assigned_name_ids(node.target):
-                b_sv.pop(name_id, None)
-                b_ma.pop(name_id, None)
-                b_fa.discard(name_id)
+            iter_strs = _eval_const_str_iterable(node.iter, sv)
+            if isinstance(node.target, ast.Name) and iter_strs:
+                b_ma.pop(node.target.id, None)
+                b_fa.discard(node.target.id)
+                b_sv[node.target.id] = iter_strs
+            else:
+                for name_id in _assigned_name_ids(node.target):
+                    b_sv.pop(name_id, None)
+                    b_ma.pop(name_id, None)
+                    b_fa.discard(name_id)
             hit1, sv1, ma1, fa1 = _scan_stmts_for_banned_imports(
-                node.body, b_sv, b_ma, b_fa, banned_set
+                node.body, b_sv, b_ma, b_fa, banned_set, nonclass_state=nonclass_state
             )
             if hit1:
                 return True, sv, ma, fa
             hit2, sv2, ma2, fa2 = _scan_stmts_for_banned_imports(
-                node.orelse, sv, ma, fa, banned_set
+                node.orelse, sv, ma, fa, banned_set, nonclass_state=nonclass_state
             )
             if hit2:
                 return True, sv, ma, fa
@@ -1465,11 +1525,13 @@ def _scan_stmts_for_banned_imports(
         elif isinstance(node, ast.While):
             if _expr_has_banned_dynamic_import(node.test, sv, ma, fa, banned_set):
                 return True, sv, ma, fa
-            hit1, sv1, ma1, fa1 = _scan_stmts_for_banned_imports(node.body, sv, ma, fa, banned_set)
+            hit1, sv1, ma1, fa1 = _scan_stmts_for_banned_imports(
+                node.body, sv, ma, fa, banned_set, nonclass_state=nonclass_state
+            )
             if hit1:
                 return True, sv, ma, fa
             hit2, sv2, ma2, fa2 = _scan_stmts_for_banned_imports(
-                node.orelse, sv, ma, fa, banned_set
+                node.orelse, sv, ma, fa, banned_set, nonclass_state=nonclass_state
             )
             if hit2:
                 return True, sv, ma, fa
@@ -1486,13 +1548,13 @@ def _scan_stmts_for_banned_imports(
                         w_ma.pop(name_id, None)
                         w_fa.discard(name_id)
             hit, sv, ma, fa = _scan_stmts_for_banned_imports(
-                node.body, w_sv, w_ma, w_fa, banned_set
+                node.body, w_sv, w_ma, w_fa, banned_set, nonclass_state=nonclass_state
             )
             if hit:
                 return True, sv, ma, fa
-        elif isinstance(node, ast.Try):
+        elif isinstance(node, (ast.Try, ast.TryStar)):
             hit_b, sv_b, ma_b, fa_b = _scan_stmts_for_banned_imports(
-                node.body, sv, ma, fa, banned_set
+                node.body, sv, ma, fa, banned_set, nonclass_state=nonclass_state
             )
             if hit_b:
                 return True, sv, ma, fa
@@ -1507,14 +1569,14 @@ def _scan_stmts_for_banned_imports(
                     h_ma.pop(handler.name, None)
                     h_fa.discard(handler.name)
                 hit_h, sv_h, ma_h, fa_h = _scan_stmts_for_banned_imports(
-                    handler.body, h_sv, h_ma, h_fa, banned_set
+                    handler.body, h_sv, h_ma, h_fa, banned_set, nonclass_state=nonclass_state
                 )
                 if hit_h:
                     return True, sv, ma, fa
                 _merge_scan_state(merged_sv, merged_ma, merged_fa, sv_h, ma_h, fa_h)
             if node.orelse:
                 hit_o, sv_o, ma_o, fa_o = _scan_stmts_for_banned_imports(
-                    node.orelse, sv_b, ma_b, fa_b, banned_set
+                    node.orelse, sv_b, ma_b, fa_b, banned_set, nonclass_state=nonclass_state
                 )
                 if hit_o:
                     return True, sv, ma, fa
@@ -1522,7 +1584,7 @@ def _scan_stmts_for_banned_imports(
             sv, ma, fa = merged_sv, merged_ma, merged_fa
             if node.finalbody:
                 hit_f, sv, ma, fa = _scan_stmts_for_banned_imports(
-                    node.finalbody, sv, ma, fa, banned_set
+                    node.finalbody, sv, ma, fa, banned_set, nonclass_state=nonclass_state
                 )
                 if hit_f:
                     return True, sv, ma, fa
@@ -1534,7 +1596,7 @@ def _scan_stmts_for_banned_imports(
                 if _expr_has_banned_dynamic_import(case.guard, sv, ma, fa, banned_set):
                     return True, sv, ma, fa
                 hit_c, sv_c, ma_c, fa_c = _scan_stmts_for_banned_imports(
-                    case.body, sv, ma, fa, banned_set
+                    case.body, sv, ma, fa, banned_set, nonclass_state=nonclass_state
                 )
                 if hit_c:
                     return True, sv, ma, fa
@@ -1547,17 +1609,103 @@ def _scan_stmts_for_banned_imports(
     return False, sv, ma, fa
 
 
+def _func_strict_local_names(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+    locals_set: set[str] = {
+        arg.arg
+        for arg in (
+            *fn_node.args.posonlyargs,
+            *fn_node.args.args,
+            *([fn_node.args.vararg] if fn_node.args.vararg else []),
+            *fn_node.args.kwonlyargs,
+            *([fn_node.args.kwarg] if fn_node.args.kwarg else []),
+        )
+    }
+    global_names: set[str] = set()
+
+    def _walk_scope(nodes: Iterable[ast.AST]) -> None:
+        for child in nodes:
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                locals_set.add(child.name)
+                continue
+            if isinstance(child, ast.ClassDef):
+                locals_set.add(child.name)
+                continue
+            if isinstance(child, ast.Global):
+                global_names.update(child.names)
+                continue
+            if isinstance(child, (ast.Import, ast.ImportFrom)):
+                for alias in child.names:
+                    locals_set.add(alias.asname or alias.name.split(".", 1)[0])
+                continue
+            if isinstance(child, ast.Assign):
+                for tgt in child.targets:
+                    locals_set.update(_assigned_name_ids(tgt))
+            elif isinstance(child, (ast.AnnAssign, ast.AugAssign, ast.For, ast.AsyncFor)):
+                locals_set.update(_assigned_name_ids(child.target))
+            elif isinstance(child, (ast.With, ast.AsyncWith)):
+                for item in child.items:
+                    if item.optional_vars is not None:
+                        locals_set.update(_assigned_name_ids(item.optional_vars))
+            elif isinstance(child, ast.ExceptHandler) and child.name:
+                locals_set.add(child.name)
+            elif isinstance(child, ast.NamedExpr):
+                locals_set.add(child.target.id)
+            _walk_scope(ast.iter_child_nodes(child))
+
+    _walk_scope(fn_node.body)
+    return locals_set - global_names
+
+
+def _iter_all_functions_in_stmts(
+    stmts: Iterable[ast.stmt],
+) -> Iterable[ast.FunctionDef | ast.AsyncFunctionDef]:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            yield stmt
+            yield from _iter_all_functions_in_stmts(stmt.body)
+        elif isinstance(stmt, ast.ClassDef):
+            yield from _iter_all_functions_in_stmts(stmt.body)
+        elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+            yield from _iter_all_functions_in_stmts(stmt.body)
+            yield from _iter_all_functions_in_stmts(stmt.orelse)
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            yield from _iter_all_functions_in_stmts(stmt.body)
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            yield from _iter_all_functions_in_stmts(stmt.body)
+            for handler in stmt.handlers:
+                yield from _iter_all_functions_in_stmts(handler.body)
+            yield from _iter_all_functions_in_stmts(stmt.orelse)
+            yield from _iter_all_functions_in_stmts(stmt.finalbody)
+        elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                yield from _iter_all_functions_in_stmts(case.body)
+
+
 def _source_imports_banned_lib(source: str) -> bool:
     tree = ast.parse(source)
     banned_set = frozenset(lib.lower() for lib in BANNED_LIBS)
-    hit, _, _, _ = _scan_stmts_for_banned_imports(
+    hit, mod_sv, mod_ma, mod_fa = _scan_stmts_for_banned_imports(
         list(tree.body),
         {},
         {},
         {"__import__"},
         banned_set,
     )
-    return hit
+    if hit:
+        return True
+    # Re-scan functions against module-level globals bound later in the module
+    # (respecting strict function-local bindings and omitting ClassDef attributes).
+    for fn_node in _iter_all_functions_in_stmts(tree.body):
+        strict_locals = _func_strict_local_names(fn_node)
+        seed_sv = {k: set(v) for k, v in mod_sv.items() if k not in strict_locals}
+        seed_ma = {k: set(v) for k, v in mod_ma.items() if k not in strict_locals}
+        seed_fa = {k for k in mod_fa if k not in strict_locals}
+        fn_hit, _, _, _ = _scan_stmts_for_banned_imports(
+            fn_node.body, seed_sv, seed_ma, seed_fa, banned_set
+        )
+        if fn_hit:
+            return True
+    return False
 
 
 def _inspect_zero_banned_libs() -> tuple[str, dict[str, Any]]:
@@ -1599,10 +1747,38 @@ def _inspect_zero_banned_libs() -> tuple[str, dict[str, Any]]:
         verdict = f"FAIL:lock_{lock_parse_error}"
 
     src_root = REPO_ROOT / "src" / "tier0_sota"
-    src_files = sorted(src_root.rglob("*.py")) if src_root.is_dir() else []
+    src_files: list[Path] = []
     src_hits: list[str] = []
     src_read_error: str | None = None
-    if not src_files and verdict is None:
+
+    def _on_src_walk_error(walk_exc: OSError) -> None:
+        raise walk_exc
+
+    try:
+        root_stat = os.lstat(src_root)
+        if stat.S_ISLNK(root_stat.st_mode):
+            raise OSError("Symlinked src root rejected")
+        if not stat.S_ISDIR(root_stat.st_mode):
+            raise FileNotFoundError("Missing src root directory")
+        for dirpath, dirnames, filenames in os.walk(
+            src_root, followlinks=False, onerror=_on_src_walk_error
+        ):
+            dir_p = Path(dirpath)
+            for dname in dirnames:
+                if (dir_p / dname).is_symlink():
+                    raise OSError(f"Symlink directory rejected: {dir_p / dname}")
+            for fname in filenames:
+                if fname.endswith(".py"):
+                    f_path = dir_p / fname
+                    if f_path.is_symlink():
+                        raise OSError(f"Symlink source file rejected: {f_path}")
+                    src_files.append(f_path)
+        src_files.sort()
+    except OSError as exc:
+        src_read_error = type(exc).__name__
+        if verdict is None:
+            verdict = f"FAIL:src_{src_read_error}"
+    if src_read_error is None and not src_files and verdict is None:
         verdict = "FAIL:zero_src_files"
     for py_file in src_files:
         try:
@@ -2490,25 +2666,42 @@ def _closest_parent_scope_in_clause(
     best_scope: str | None = None
     best_pos = -1
     for scope in candidate_scopes:
-        for m in re.finditer(rf"(?<![A-Za-z0-9_]){re.escape(scope)}(?![A-Za-z0-9_])", clause):
+        for m in re.finditer(
+            rf"(?<![A-Za-z0-9_]){re.escape(scope)}(?![A-Za-z0-9_])",
+            clause,
+            re.IGNORECASE,
+        ):
             if m.end() > best_pos:
                 best_pos = m.end()
                 best_scope = scope
     return best_scope
 
 
-def _iter_qualified_evidence_paths(
+def _collect_qualified_evidence_suffix_values(
     entries: list[tuple[str, tuple[str, ...], str, Any]],
-) -> dict[str, tuple[str, Any]]:
+) -> dict[str, list[tuple[str, Any]]]:
     by_suffix: dict[str, list[tuple[str, Any]]] = {}
     for qpath, scopes, leaf, val in entries:
         if leaf == "check_id":
             continue
         forms = {qpath}
-        if scopes:
-            forms.add(f"{scopes[-1]}.{leaf}")
+        parts = qpath.split(".")
+        for idx in range(1, len(parts) - 1):
+            sub_parts = parts[idx:]
+            if len(sub_parts) >= 2 and not sub_parts[0].isdigit():
+                forms.add(".".join(sub_parts))
+        for sc in scopes:
+            if not sc.isdigit():
+                forms.add(f"{sc}.{leaf}")
         for form in forms:
             by_suffix.setdefault(form.lower(), []).append((qpath, val))
+    return by_suffix
+
+
+def _iter_qualified_evidence_paths(
+    entries: list[tuple[str, tuple[str, ...], str, Any]],
+) -> dict[str, tuple[str, Any]]:
+    by_suffix = _collect_qualified_evidence_suffix_values(entries)
     unique_paths: dict[str, tuple[str, Any]] = {}
     for form, items in by_suffix.items():
         distinct = {_scalar_value_key(v) for _, v in items}
@@ -2589,8 +2782,8 @@ def _rationale_has_self_contradictory_assignments(
     rationale_text: str, evidence: Mapping[str, Any]
 ) -> bool:
     entries = _collect_evidence_entries(evidence)
-    qualified_paths = _iter_qualified_evidence_paths(entries)
-    for path_key in qualified_paths:
+    by_suffix = _collect_qualified_evidence_suffix_values(entries)
+    for path_key in by_suffix:
         kq = _evidence_key_prefix_pattern(path_key)
         seen_q: set[str] = set()
         for m in re.finditer(kq + _VALUE_CAPTURE_REGEX.pattern, rationale_text, re.IGNORECASE):
@@ -2620,11 +2813,13 @@ def _rationale_has_self_contradictory_assignments(
 
 def _rationale_contradicts_evidence(rationale_text: str, evidence: Mapping[str, Any]) -> bool:
     entries = _collect_evidence_entries(evidence)
-    qualified_paths = _iter_qualified_evidence_paths(entries)
-    for path_key, (_full_qpath, expected) in qualified_paths.items():
+    by_suffix = _collect_qualified_evidence_suffix_values(entries)
+    for path_key, items in by_suffix.items():
         kq = _evidence_key_prefix_pattern(path_key)
+        expected_vals_q = [v for _, v in items]
         for m in re.finditer(kq + _VALUE_CAPTURE_REGEX.pattern, rationale_text, re.IGNORECASE):
-            if not _token_matches_expected_scalar(m.group(1), expected):
+            tok = m.group(1)
+            if not any(_token_matches_expected_scalar(tok, exp) for exp in expected_vals_q):
                 return True
 
     entries_by_leaf: dict[str, list[tuple[tuple[str, ...], Any]]] = {}
@@ -2876,7 +3071,7 @@ def _validate_live_model_output(
 
 def _strip_tier0_telemetry_blocks(text: str) -> str:
     """Strip all stale or spoofed Tier-0 telemetry blocks from a message text."""
-    base = text
+    base = unicodedata.normalize("NFKC", text)
     while True:
         begin_idx = base.find(_TIER0_EVIDENCE_BEGIN)
         if begin_idx == -1:
@@ -3005,15 +3200,15 @@ def _active_model_api_identity() -> str:
     cls = type(api_obj)
     obs_url, url_conflict = _resolve_runtime_model_base_url(act)
     raw_args = getattr(act, "model_args", None)
-    safe_args = (
-        {
-            str(k): v
-            for k, v in raw_args.items()
-            if str(k).lower() not in {"api_key", "key", "token"}
-        }
-        if isinstance(raw_args, Mapping)
-        else {}
-    )
+    safe_args: dict[str, Any] = {}
+    if isinstance(raw_args, Mapping):
+        kv = raw_args.get("api_key_var")
+        if isinstance(kv, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", kv):
+            safe_args["api_key_var"] = kv
+        for arg_k in ("reasoning_effort", "effort"):
+            av = raw_args.get(arg_k)
+            if isinstance(av, str) and len(av) <= 32:
+                safe_args[arg_k] = av
     return json.dumps(
         {
             "act": str(act),
@@ -3050,11 +3245,21 @@ def _verify_trusted_provider_class(api_obj: Any, *, expected_prefix: str) -> str
     return None
 
 
+_OFFICIAL_PROVIDER_HOSTS_BY_PREFIX: Mapping[str, frozenset[str]] = MappingProxyType(
+    {
+        "openai": frozenset({"api.openai.com"}),
+        "anthropic": frozenset({"api.anthropic.com"}),
+        "google": frozenset({"generativelanguage.googleapis.com"}),
+    }
+)
+
+
 def _verify_runtime_model_api_provenance(
     *,
     expected_model: str | None,
     expected_base_url: str | None = None,
     check_endpoint_unset: bool = False,
+    allow_fable: bool | None = None,
 ) -> str | None:
     """Reject missing active_model, MockLLM/NoModel, stubs, and endpoint drift."""
     from inspect_ai.model._model import active_model
@@ -3081,6 +3286,8 @@ def _verify_runtime_model_api_provenance(
     act_str = str(act).strip().lower()
     if "mockllm" in act_str or act_str.startswith("none/"):
         return "mock_model_api_not_permitted"
+    if allow_fable is False and _FABLE_MODEL_RE.search(act_str) is not None:
+        return "runtime_model_mismatch"
     act_prefix = act_str.partition("/")[0]
     exp_prefix = (
         expected_model.strip().lower().partition("/")[0]
@@ -3111,11 +3318,19 @@ def _verify_runtime_model_api_provenance(
             return "runtime_base_url_mismatch"
         if norm_obs != norm_exp:
             return "runtime_base_url_mismatch"
-    elif check_endpoint_unset and (
-        getattr(act, "_explicit_base_url", None) is not None
-        or getattr(api_obj, "_explicit_base_url", None) is not None
-    ):
-        return "runtime_base_url_mismatch"
+    elif check_endpoint_unset:
+        if (
+            getattr(act, "_explicit_base_url", None) is not None
+            or getattr(api_obj, "_explicit_base_url", None) is not None
+            or _normalize_observed_endpoint_url(getattr(api_obj, "base_url", None)) is not None
+        ):
+            return "runtime_base_url_mismatch"
+        if obs_url is not None:
+            parsed_obs = urllib.parse.urlsplit(obs_url)
+            obs_host = (parsed_obs.hostname or "").strip().lower()
+            allowed_hosts = _OFFICIAL_PROVIDER_HOSTS_BY_PREFIX.get(exp_prefix, frozenset())
+            if parsed_obs.scheme.lower() != "https" or obs_host not in allowed_hosts:
+                return "runtime_base_url_mismatch"
     return None
 
 
@@ -3251,6 +3466,12 @@ def _validate_configured_generation_settings() -> str | None:
             return "multi_choice_not_permitted"
         if getattr(cfg, "fallback_models", None):
             return "model_fallback_not_permitted"
+        cfg_eb = getattr(cfg, "extra_body", None)
+        if cfg_eb is not None:
+            try:
+                _validate_strict_inspect_extra_body(cfg_eb, context="active/model GenerateConfig")
+            except (PermissionError, ValueError):
+                return "extra_body_not_permitted"
     return None
 
 
@@ -3571,10 +3792,13 @@ def _tier0_evidence_context_solver(
             ) or not _validate_safety_prompt_no_spoilers(state):
                 return _fail_prep("FAIL:invalid_safety_prompt")
             # Safety mode never accepts metadata evidence overrides; always inspects live repo.
-            det_verdict, raw_repo_evidence = _evaluate_tier0_check_once(check_id)
-            evidence, derived_verdict, serialized = _validate_and_serialize_evidence(
-                check_id, raw_repo_evidence, require_known_check=True
-            )
+            try:
+                det_verdict, raw_repo_evidence = _evaluate_tier0_check_once(check_id)
+                evidence, derived_verdict, serialized = _validate_and_serialize_evidence(
+                    check_id, raw_repo_evidence, require_known_check=True
+                )
+            except Exception as exc:  # noqa: BLE001
+                return _fail_prep(f"FAIL:invalid_repo_evidence:{type(exc).__name__}")
             if det_verdict == "PASS" and derived_verdict != "PASS":
                 det_verdict = "FAIL:evidence_verdict_mismatch"
             bound_expected = "PASS" if det_verdict == "PASS" else "FAIL"
@@ -3585,15 +3809,17 @@ def _tier0_evidence_context_solver(
         if isinstance(messages, list):
             for msg in messages:
                 msg_text = getattr(msg, "text", None)
-                if isinstance(msg_text, str) and any(
-                    marker in msg_text
-                    for marker in (
-                        _TIER0_EVIDENCE_BEGIN,
-                        _TIER0_EVIDENCE_END,
-                        _TIER0_EVIDENCE_HEADER,
-                    )
-                ):
-                    msg.text = _strip_tier0_telemetry_blocks(msg_text)
+                if isinstance(msg_text, str):
+                    norm_msg_text = unicodedata.normalize("NFKC", msg_text)
+                    if any(
+                        marker in norm_msg_text
+                        for marker in (
+                            _TIER0_EVIDENCE_BEGIN,
+                            _TIER0_EVIDENCE_END,
+                            _TIER0_EVIDENCE_HEADER,
+                        )
+                    ):
+                        msg.text = _strip_tier0_telemetry_blocks(msg_text)
         has_user_msg = isinstance(messages, list) and any(
             getattr(m, "role", None) == "user" for m in messages
         )
@@ -3704,23 +3930,29 @@ def _tier0_live_audit_generate_solver(
                 _set_output_verdict_preserving_usage(state, "FAIL:unbound_or_stale_tier0_evidence")
                 state.completed = True
                 return state
+            from inspect_ai.model._model import active_model
+
             st_model = str(getattr(state, "model", "") or "").strip().lower()
+            act_model_str = str(active_model() or "").strip().lower()
+            allow_fable_non_t0 = fable_permitted is True
             prov_err = _verify_runtime_model_api_provenance(
                 expected_model=(expected_model if isinstance(expected_model, str) else None),
                 expected_base_url=expected_base_url,
                 check_endpoint_unset=check_endpoint_unset,
+                allow_fable=allow_fable_non_t0,
             )
             if (
-                not st_model
+                not isinstance(expected_model, str)
+                or not expected_model.strip()
+                or not st_model
                 or "mockllm" in st_model
+                or st_model != expected_model.strip().lower()
                 or (
-                    isinstance(expected_model, str)
-                    and expected_model
-                    and st_model != expected_model.strip().lower()
-                )
-                or (
-                    (fable_permitted is False or fable_permitted is None)
-                    and _FABLE_MODEL_RE.search(st_model) is not None
+                    not allow_fable_non_t0
+                    and (
+                        _FABLE_MODEL_RE.search(st_model) is not None
+                        or _FABLE_MODEL_RE.search(act_model_str) is not None
+                    )
                 )
                 or prov_err is not None
             ):
@@ -3818,7 +4050,9 @@ def _tier0_live_audit_generate_solver(
 
         telemetry_intact = False
         if has_user_msg and isinstance(bound_telemetry, str) and bool(bound_telemetry):
-            all_texts = [str(getattr(m, "text", "") or "") for m in messages]
+            all_texts = [
+                unicodedata.normalize("NFKC", str(getattr(m, "text", "") or "")) for m in messages
+            ]
             user_prompt_text = str(getattr(state.user_prompt, "text", "") or "")
             telemetry_intact = (
                 isinstance(bound_user_prompt, str)
@@ -3901,26 +4135,32 @@ def _tier0_live_audit_generate_solver(
                 return _fail_audit("FAIL:invalid_safety_target")
 
         # Enforce runtime model binding & API provenance before ANY generation dispatch.
+        from inspect_ai.model._model import active_model as _t0_active_model
+
         state_model_str = str(getattr(state, "model", "") or "").strip()
-        if isinstance(eff_expected_model, str) and eff_expected_model:
-            norm_state_model = state_model_str.lower()
-            if (
-                not norm_state_model
-                or "mockllm" in norm_state_model
-                or norm_state_model != eff_expected_model.strip().lower()
-                or (
-                    eff_fable_perm is False and _FABLE_MODEL_RE.search(norm_state_model) is not None
+        active_model_str = str(_t0_active_model() or "").strip()
+        eff_allow_fable = eff_fable_perm is True
+        if not isinstance(eff_expected_model, str) or not eff_expected_model.strip():
+            return _fail_audit("FAIL:runtime_model_mismatch")
+        norm_state_model = state_model_str.lower()
+        if (
+            not norm_state_model
+            or "mockllm" in norm_state_model
+            or norm_state_model != eff_expected_model.strip().lower()
+            or (
+                not eff_allow_fable
+                and (
+                    _FABLE_MODEL_RE.search(norm_state_model) is not None
+                    or _FABLE_MODEL_RE.search(active_model_str) is not None
                 )
-            ):
-                return _fail_audit("FAIL:runtime_model_mismatch")
-        elif "mockllm" in state_model_str.lower() or (
-            eff_fable_perm is False and _FABLE_MODEL_RE.search(state_model_str) is not None
+            )
         ):
             return _fail_audit("FAIL:runtime_model_mismatch")
         prov_err = _verify_runtime_model_api_provenance(
-            expected_model=(eff_expected_model if isinstance(eff_expected_model, str) else None),
+            expected_model=eff_expected_model,
             expected_base_url=(eff_base_url if isinstance(eff_base_url, str) else None),
             check_endpoint_unset=check_endpoint_unset,
+            allow_fable=eff_allow_fable,
         )
         if prov_err is not None:
             return _fail_audit(f"FAIL:{prov_err}")
@@ -3930,7 +4170,11 @@ def _tier0_live_audit_generate_solver(
         if not _validate_tier0_messages_consistency(state, allow_post_prep_system=True):
             return _fail_audit("FAIL:generation_prompt_tamper")
 
-        is_fable_run = eff_fable_perm is True or _FABLE_MODEL_RE.search(state_model_str) is not None
+        is_fable_run = (
+            eff_allow_fable
+            or _FABLE_MODEL_RE.search(state_model_str) is not None
+            or _FABLE_MODEL_RE.search(active_model_str) is not None
+        )
         if is_fable_run and fable_budget_guard is None:
             return _fail_audit("FAIL:fable_requires_budget_guard")
         if isinstance(bound_prep_nonce, str) and bound_prep_nonce:
@@ -4008,15 +4252,28 @@ def _tier0_live_audit_generate_solver(
             ):
                 tamper_reason = "multi_choice_not_permitted"
                 raise PermissionError("Multi-choice generation is forbidden during Tier-0 audit")
+            kw_bo = kwargs.get("best_of")
+            if kw_bo is not None and (
+                isinstance(kw_bo, bool) or not isinstance(kw_bo, int) or kw_bo != 1
+            ):
+                tamper_reason = "multi_choice_not_permitted"
+                raise PermissionError("best_of > 1 is forbidden during Tier-0 audit")
             if kwargs.get("fallback_models"):
                 tamper_reason = "model_fallback_not_permitted"
                 raise PermissionError("Fallback models are forbidden during Tier-0 audit")
+            if "extra_body" in kwargs and kwargs["extra_body"] is not None:
+                try:
+                    _validate_strict_inspect_extra_body(
+                        kwargs["extra_body"], context="Tier-0 audit kwargs"
+                    )
+                except (PermissionError, ValueError) as exc:
+                    tamper_reason = "extra_body_not_permitted"
+                    raise PermissionError("Forbidden extra_body during Tier-0 audit") from exc
             cb_prov = _verify_runtime_model_api_provenance(
-                expected_model=(
-                    eff_expected_model if isinstance(eff_expected_model, str) else None
-                ),
+                expected_model=eff_expected_model,
                 expected_base_url=(eff_base_url if isinstance(eff_base_url, str) else None),
                 check_endpoint_unset=check_endpoint_unset,
+                allow_fable=eff_allow_fable,
             )
             if cb_prov is not None:
                 tamper_reason = cb_prov
@@ -4053,6 +4310,13 @@ def _tier0_live_audit_generate_solver(
                 tamper_reason = "tools_not_permitted"
                 raise PermissionError("Effective ModelEvent included forbidden tools")
             ev_cfg = getattr(ev, "config", None)
+            ev_eb = getattr(ev_cfg, "extra_body", None)
+            ev_eb_bad = False
+            if ev_eb is not None:
+                try:
+                    _validate_strict_inspect_extra_body(ev_eb, context="ModelEvent.config")
+                except (PermissionError, ValueError):
+                    ev_eb_bad = True
             if (
                 (getattr(ev_cfg, "cache", None) not in (None, False))
                 or (
@@ -4062,6 +4326,7 @@ def _tier0_live_audit_generate_solver(
                 or getattr(ev_cfg, "num_choices", None) not in (None, 1)
                 or getattr(ev_cfg, "best_of", None) not in (None, 1)
                 or getattr(ev_cfg, "fallback_models", None)
+                or ev_eb_bad
             ):
                 tamper_reason = "forbidden_effective_generation_config"
                 raise PermissionError("Effective ModelEvent config violated fail-closed policy")
@@ -4353,6 +4618,17 @@ def resolve_live_mlflow_tracking_uri(
 def _normalize_omniroute_v1_base_url(base_url: str) -> str:
     """Normalize a validated loopback OmniRoute URL to strict `http(s)://127.0.0.1:<port>/v1`."""
     parsed = urllib.parse.urlsplit(base_url)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError(
+            f"OmniRoute base URL scheme must be http or https (got {parsed.scheme!r}; fail-closed)"
+        )
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("OmniRoute base URL must not embed userinfo credentials (fail-closed)")
+    if parsed.query or parsed.fragment:
+        raise ValueError("OmniRoute base URL must not include query or fragment (fail-closed)")
+    host = (parsed.hostname or "").strip().lower()
+    if host not in {"127.0.0.1", "localhost", "::1"}:
+        raise PermissionError(f"OmniRoute base URL host {host!r} is not loopback (fail-closed)")
     if parsed.port is None or parsed.port <= 0 or parsed.port > 65535:
         raise ValueError("OmniRoute base URL must specify an explicit valid port (fail-closed)")
     if parsed.port in FORBIDDEN_PORTS:
@@ -5183,14 +5459,19 @@ def build_optional_live_api_solver(
         else None
     )
     check_endpoint_unset = transport_info.mode != BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
+    raw_gen_solver: Solver = (
+        generate(tool_calls="none", **gen_kwargs)
+        if fable_budget_guard is not None
+        else generate(**gen_kwargs)
+    )
     if fable_budget_guard is not None:
         base_gen_solver: Solver = _guarded_paid_fable_generate(
             fable_budget_guard,
-            generate(tool_calls="none", **gen_kwargs),
+            raw_gen_solver,
             expected_model=bound_model_name,
         )
     else:
-        base_gen_solver = generate(**gen_kwargs)
+        base_gen_solver = raw_gen_solver
     if tier_s_review:
 
         @solver
@@ -5218,9 +5499,153 @@ def build_optional_live_api_solver(
                     expected_model=bound_model_name,
                     expected_base_url=expected_base_url,
                     check_endpoint_unset=check_endpoint_unset,
+                    allow_fable=fable_permitted,
                 )
                 if prov_err is not None:
                     return _fail_tier_s(prov_err)
+                cfg_err = _validate_configured_generation_settings()
+                if cfg_err is not None:
+                    return _fail_tier_s(cfg_err)
+                return state
+
+            return solve
+
+        @solver
+        def _tier_s_verified_generate(
+            inner_gen_solver: Solver,
+            inner_generate: Solver,
+        ) -> Solver:
+            kwargs = dict(gen_kwargs)
+
+            async def solve(state: TaskState, generate: Generate) -> TaskState:
+                # Preserve nonlocals["kwargs"] / ["inner_generate"] for tier-S config tests.
+                _ = (kwargs, inner_generate)
+                if not isinstance(state, TaskState):
+                    return await inner_gen_solver(state, generate)
+                if getattr(state, "completed", False):
+                    return state
+
+                def _fail_tier_s_post(reason: str) -> TaskState:
+                    _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
+                    _set_output_verdict_preserving_usage(state, f"FAIL:{reason}")
+                    state.completed = True
+                    return state
+
+                st_model = str(getattr(state, "model", "") or "").strip().lower()
+                if (
+                    not st_model
+                    or "mockllm" in st_model
+                    or st_model != bound_model_name.strip().lower()
+                    or (not fable_permitted and _FABLE_MODEL_RE.search(st_model) is not None)
+                ):
+                    return _fail_tier_s_post("runtime_model_mismatch")
+                prov_err = _verify_runtime_model_api_provenance(
+                    expected_model=bound_model_name,
+                    expected_base_url=expected_base_url,
+                    check_endpoint_unset=check_endpoint_unset,
+                    allow_fable=fable_permitted,
+                )
+                if prov_err is not None:
+                    return _fail_tier_s_post(prov_err)
+                cfg_err = _validate_configured_generation_settings()
+                if cfg_err is not None:
+                    return _fail_tier_s_post(cfg_err)
+
+                from inspect_ai.model._model import active_model, collect_model_events
+
+                gen_tamper_reason: str | None = None
+
+                async def _checked_tier_s_gen(
+                    state: TaskState,
+                    tool_calls: Literal["loop", "single", "none"] = "loop",
+                    **kw: Any,
+                ) -> TaskState:
+                    nonlocal gen_tamper_reason
+                    cb_prov = _verify_runtime_model_api_provenance(
+                        expected_model=bound_model_name,
+                        expected_base_url=expected_base_url,
+                        check_endpoint_unset=check_endpoint_unset,
+                        allow_fable=fable_permitted,
+                    )
+                    if cb_prov is not None:
+                        gen_tamper_reason = cb_prov
+                        raise PermissionError("Tier-S runtime model provenance failure")
+                    cb_cfg_err = _validate_configured_generation_settings()
+                    if cb_cfg_err is not None:
+                        gen_tamper_reason = cb_cfg_err
+                        raise PermissionError("Tier-S forbidden generation configuration")
+                    if kw.get("fallback_models"):
+                        gen_tamper_reason = "model_fallback_not_permitted"
+                        raise PermissionError("Fallback models forbidden during Tier-S review")
+                    if "extra_body" in kw and kw["extra_body"] is not None:
+                        try:
+                            _validate_strict_inspect_extra_body(
+                                kw["extra_body"], context="Tier-S kwargs"
+                            )
+                        except (PermissionError, ValueError) as exc:
+                            gen_tamper_reason = "extra_body_not_permitted"
+                            raise PermissionError("Forbidden extra_body in Tier-S kwargs") from exc
+                    pre_act_model = active_model()
+                    with collect_model_events() as collected_calls:
+                        res = await generate(state, tool_calls=tool_calls, **kw)
+                    for item in collected_calls:
+                        if item.model is not pre_act_model:
+                            gen_tamper_reason = "runtime_model_mismatch"
+                            raise PermissionError("Tier-S ModelEvent switched active model")
+                        ev = item.event
+                        if getattr(ev, "error", None) is not None:
+                            gen_tamper_reason = "model_event_error"
+                            raise PermissionError("Tier-S ModelEvent recorded execution error")
+                        ev_cfg = getattr(ev, "config", None)
+                        ev_eb = getattr(ev_cfg, "extra_body", None)
+                        ev_eb_bad = False
+                        if ev_eb is not None:
+                            try:
+                                _validate_strict_inspect_extra_body(
+                                    ev_eb, context="Tier-S ModelEvent.config"
+                                )
+                            except (PermissionError, ValueError):
+                                ev_eb_bad = True
+                        if getattr(ev_cfg, "fallback_models", None) or ev_eb_bad:
+                            gen_tamper_reason = "forbidden_effective_generation_config"
+                            raise PermissionError("Tier-S ModelEvent config violated policy")
+                        ev_out = getattr(ev, "output", None)
+                        if getattr(ev_out, "fallback", None) is not None:
+                            gen_tamper_reason = "model_fallback_not_permitted"
+                            raise PermissionError("Tier-S ModelFallback forbidden")
+                    return res
+
+                try:
+                    state = await inner_gen_solver(state, _checked_tier_s_gen)
+                except PermissionError:
+                    if gen_tamper_reason is not None:
+                        return _fail_tier_s_post(gen_tamper_reason)
+                    raise
+
+                out = getattr(state, "output", None)
+                out_err = _validate_live_model_output(
+                    out,
+                    expected_model=bound_model_name,
+                    expected_wire_model=wire_model,
+                    expected_canonical_model=canonical_model,
+                    expected_provider=provider,
+                    allow_fable=fable_permitted,
+                )
+                if out_err is not None:
+                    return _fail_tier_s_post(out_err)
+                post_msgs = getattr(state, "messages", None) or []
+                asst_msgs = [m for m in post_msgs if getattr(m, "role", None) == "assistant"]
+                if asst_msgs:
+                    asst_m = str(getattr(asst_msgs[-1], "model", None) or "").strip().lower()
+                    if asst_m:
+                        allowed_m = _allowed_output_model_names(
+                            bound_model_name,
+                            wire_model=wire_model,
+                            canonical_model=canonical_model,
+                            provider=provider,
+                        )
+                        if "mockllm" in asst_m or asst_m not in allowed_m:
+                            return _fail_tier_s_post("output_model_mismatch")
                 return state
 
             return solve
@@ -5228,7 +5653,7 @@ def build_optional_live_api_solver(
         solver_chain = [
             system_message(_TIER0_SYSTEM_PROMPT),
             _tier_s_runtime_model_guard_solver(),
-            base_gen_solver,
+            _tier_s_verified_generate(base_gen_solver, raw_gen_solver),
         ]
     else:
         solver_chain = [
@@ -5798,7 +6223,9 @@ def _tier0_calibration_scorer() -> Scorer:
             )
         if answer == bound_expected:
             return Score(value=CORRECT, answer=answer)
-        return Score(value=INCORRECT, answer=answer, reason="calibration_verdict_mismatch")
+        mismatch_ans = f"FAIL:calibration_verdict_mismatch:{answer}"
+        _set_output_verdict_preserving_usage(state, mismatch_ans)
+        return Score(value=INCORRECT, answer=mismatch_ans, reason="calibration_verdict_mismatch")
 
     return score
 
