@@ -23,6 +23,7 @@ or broker account ID exposure, and verified immutable ``src/tier0_sota/risk.py``
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -296,7 +297,10 @@ _PINE_RVD_CALL_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![.\w])(?:[A-Za-z_][A-Za-z0-9_]*\.)?(requestVolumeDelta)\s*\("
 )
 _MAX_TRUSTED_FILE_BYTES: Final[int] = 25_000_000
+_MAX_TRUSTED_DB_BYTES: Final[int] = 100_000_000
 _MAX_JSON_INT_TOKEN_LEN: Final[int] = 128
+_VALID_SYMBOL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z0-9._-]{1,16}$")
+_VALID_TIER_RE: Final[re.Pattern[str]] = re.compile(r"^(?:NONE|T[1-4]_[A-Z0-9_]+)$")
 _DARWIN_ROOT_SYMLINK_TARGETS: Final[frozenset[str]] = (
     frozenset({"/private/var", "/private/tmp", "/private/etc"})
     if sys.platform == "darwin"
@@ -412,7 +416,7 @@ def _strict_loads_json(raw_text: str) -> Any:
 
 
 def _assert_no_symlink_ancestors(path: Path) -> None:
-    """Reject symlink leaf or symlinked ancestor directories fail-closed (no TOCTOU redirect)."""
+    """Reject symlink leaf or symlinked ancestor directories fail-closed."""
     p = Path(path)
     for probe in (p, Path(os.path.abspath(os.fspath(p)))):
         for ancestor in (probe, *probe.parents):
@@ -425,26 +429,113 @@ def _assert_no_symlink_ancestors(path: Path) -> None:
                 raise ValueError(f"symlink_refused:{path.name}")
 
 
-def _read_regular_bytes_strict(path: Path, *, max_bytes: int = _MAX_TRUSTED_FILE_BYTES) -> bytes:
-    """Descriptor-based non-following regular-file read eliminating TOCTOU & symlink bypass."""
-    _assert_no_symlink_ancestors(path)
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    fd = os.open(os.fspath(path), flags)
+def _open_pinned_dir_fd(dir_path: Path) -> int:
+    """Open ``dir_path`` by walking each directory segment with ``O_DIRECTORY | O_NOFOLLOW``."""
+    raw_dir = Path(dir_path)
+    for anc in (raw_dir, *raw_dir.parents):
+        if anc.is_symlink() and not (
+            anc.parent == Path("/") and os.path.realpath(anc) in _DARWIN_ROOT_SYMLINK_TARGETS
+        ):
+            raise ValueError(f"symlink_refused:{raw_dir.name}")
+    norm_dir = Path(os.path.abspath(os.fspath(raw_dir)))
+    dir_flags = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
+    parts = [seg for seg in norm_dir.parts if seg != "/"]
+    cur_fd = os.open("/", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
     try:
+        for idx, seg in enumerate(parts):
+            if idx == 0 and f"/private/{seg}" in _DARWIN_ROOT_SYMLINK_TARGETS:
+                top_p = Path(f"/{seg}")
+                if top_p.is_symlink() and os.path.realpath(top_p) in _DARWIN_ROOT_SYMLINK_TARGETS:
+                    priv_fd = os.open("private", dir_flags, dir_fd=cur_fd)
+                    os.close(cur_fd)
+                    cur_fd = priv_fd
+            nxt_fd = os.open(seg, dir_flags, dir_fd=cur_fd)
+            os.close(cur_fd)
+            cur_fd = nxt_fd
+        return cur_fd
+    except Exception:
+        os.close(cur_fd)
+        raise
+
+
+def _read_regular_bytes_strict(path: Path, *, max_bytes: int = _MAX_TRUSTED_FILE_BYTES) -> bytes:
+    """Pin ancestors via ``dir_fd`` and open leaf with ``O_NOFOLLOW | O_NONBLOCK``."""
+    target = Path(path)
+    dir_fd = _open_pinned_dir_fd(target.parent)
+    fd = -1
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        fd = os.open(target.name, flags, dir_fd=dir_fd)
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
-            raise ValueError(f"non_regular_file:{path.name}")
+            raise ValueError(f"non_regular_file:{target.name}")
         if st.st_size > max_bytes:
-            raise ValueError(f"file_too_large:{path.name}")
+            raise ValueError(f"file_too_large:{target.name}")
         with os.fdopen(fd, "rb") as handle:
             fd = -1
             data = handle.read(max_bytes + 1)
         if len(data) > max_bytes:
-            raise ValueError(f"file_too_large:{path.name}")
+            raise ValueError(f"file_too_large:{target.name}")
         return data
     finally:
         if fd >= 0:
             os.close(fd)
+        os.close(dir_fd)
+
+
+@contextlib.contextmanager
+def _open_duckdb_staged_readonly(db_path: Path):
+    """Acquire DuckDB bytes via pinned ``dir_fd`` into a private temp file."""
+    target = Path(db_path)
+    dir_fd = _open_pinned_dir_fd(target.parent)
+    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    fd = -1
+    try:
+        fd = os.open(target.name, file_flags, dir_fd=dir_fd)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("non_regular_duckdb")
+        if st.st_size > _MAX_TRUSTED_DB_BYTES:
+            raise ValueError("duckdb_too_large")
+        with os.fdopen(fd, "rb") as handle:
+            fd = -1
+            db_bytes = handle.read(_MAX_TRUSTED_DB_BYTES + 1)
+        if len(db_bytes) > _MAX_TRUSTED_DB_BYTES:
+            raise ValueError("duckdb_too_large")
+        wal_bytes: bytes | None = None
+        wal_fd = -1
+        try:
+            wal_fd = os.open(f"{target.name}.wal", file_flags, dir_fd=dir_fd)
+            wal_st = os.fstat(wal_fd)
+            if not stat.S_ISREG(wal_st.st_mode) or wal_st.st_size > _MAX_TRUSTED_DB_BYTES:
+                raise ValueError("invalid_wal_file")
+            with os.fdopen(wal_fd, "rb") as wh:
+                wal_fd = -1
+                wal_bytes = wh.read(_MAX_TRUSTED_DB_BYTES + 1)
+        except FileNotFoundError:
+            wal_bytes = None
+        finally:
+            if wal_fd >= 0:
+                os.close(wal_fd)
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        os.close(dir_fd)
+
+    with tempfile.TemporaryDirectory(prefix="tier0_ro_db_") as tmpdir:
+        tmp_path = Path(tmpdir)
+        staged_db = tmp_path / target.name
+        staged_db.write_bytes(db_bytes)
+        if wal_bytes is not None:
+            tmp_path.joinpath(f"{target.name}.wal").write_bytes(wal_bytes)
+        with duckdb.connect(
+            str(staged_db),
+            read_only=True,
+            config=_build_readonly_duckdb_config(temp_dir=tmp_path),
+        ) as conn:
+            conn.execute("SET python_enable_replacements = false")
+            conn.execute("SET lock_configuration = true")
+            yield conn
 
 
 def _compute_perf_payload_sha256(payload: Mapping[str, Any]) -> str:
@@ -903,15 +994,22 @@ def _extract_toplevel_bool_decl(code_only: str, var_name: str) -> str | None:
     return matched_exprs[0]
 
 
+_PINE_QUAL_PREFIX: Final[str] = (
+    r"(?:(?:var|varip|series|simple|const)\s+)*"
+    r"(?:(?:bool|int|float|string|color|label|line|box|table)\s+)?"
+)
+
+
 def _collect_pine_var_deps(code_only: str) -> dict[str, set[str]]:
-    """Collect multiline variable & function-body identifier dependencies across ``code_only``."""
+    """Collect data AND control-flow identifier dependencies across ``code_only``."""
     deps: dict[str, set[str]] = {}
     assign_re = re.compile(
-        r"^(?:(?:var|varip)\s+)?(?:(?:bool|int|float|string|color)\s+)?"
-        r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|\+=|-=|\*=|/=|%=|=)(?!=)\s*(.+)$"
+        rf"^{_PINE_QUAL_PREFIX}([A-Za-z_][A-Za-z0-9_]*)\s*"
+        r"(?::=|\+=|-=|\*=|/=|%=|=)(?!=)\s*(.+)$"
     )
     fn_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*=>\s*(.*)$")
     lines = code_only.splitlines()
+    if_stack: list[tuple[int, set[str]]] = []
     i = 0
     while i < len(lines):
         ln = lines[i]
@@ -919,11 +1017,40 @@ def _collect_pine_var_deps(code_only: str) -> dict[str, set[str]]:
         if not stripped:
             i += 1
             continue
+        indent = len(ln) - len(ln.lstrip(" \t"))
+        if not re.match(r"^(?:else\s+if|else)\b", stripped):
+            while if_stack and indent <= if_stack[-1][0]:
+                if_stack.pop()
+        else:
+            while if_stack and indent < if_stack[-1][0]:
+                if_stack.pop()
+
+        m_if = re.match(r"^(?:if|else\s+if)\b\s*(.+)$", stripped)
+        if m_if:
+            cond_parts = [m_if.group(1)]
+            depth = sum(1 for c in ln if c in "([") - sum(1 for c in ln if c in ")]")
+            j_if = i + 1
+            while depth > 0 and j_if < len(lines):
+                nxt = lines[j_if].strip()
+                cond_parts.append(nxt)
+                depth += sum(1 for c in nxt if c in "([") - sum(1 for c in nxt if c in ")]")
+                j_if += 1
+            cond_toks = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", " ".join(cond_parts)))
+            if re.match(r"^else\s+if\b", stripped) and if_stack and if_stack[-1][0] == indent:
+                prev_toks = if_stack.pop()[1]
+                cond_toks = cond_toks | prev_toks
+            if_stack.append((indent, cond_toks))
+            i = j_if
+            continue
+
+        ctrl_toks: set[str] = set()
+        for _, c_toks in if_stack:
+            ctrl_toks.update(c_toks)
+
         m_fn = fn_re.match(stripped)
         if m_fn:
             fn_name = m_fn.group(1)
-            fn_tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", m_fn.group(2)))
-            base_ind = len(ln) - len(ln.lstrip(" \t"))
+            fn_tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", m_fn.group(2))) | ctrl_toks
             j = i + 1
             while j < len(lines):
                 nxt = lines[j]
@@ -931,7 +1058,7 @@ def _collect_pine_var_deps(code_only: str) -> dict[str, set[str]]:
                     j += 1
                     continue
                 nxt_ind = len(nxt) - len(nxt.lstrip(" \t"))
-                if nxt_ind <= base_ind:
+                if nxt_ind <= indent:
                     break
                 fn_tokens.update(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", nxt))
                 j += 1
@@ -951,13 +1078,15 @@ def _collect_pine_var_deps(code_only: str) -> dict[str, set[str]]:
                 if not nxt.strip():
                     j += 1
                     continue
-                if depth > 0 or (len(ln) - len(ln.lstrip(" \t")) == 0 and nxt[0] in (" ", "\t")):
+                if depth > 0 or (indent == 0 and nxt[0] in (" ", "\t")):
                     rhs_parts.append(nxt.strip())
                     depth += sum(1 for c in nxt if c in "([") - sum(1 for c in nxt if c in ")]")
                     j += 1
                     continue
                 break
-            rhs_toks = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", " ".join(rhs_parts)))
+            rhs_toks = (
+                set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", " ".join(rhs_parts))) | ctrl_toks
+            )
             for lv in lhs_vars:
                 deps.setdefault(lv, set()).update(rhs_toks)
             i = j
@@ -973,13 +1102,15 @@ def _collect_pine_var_deps(code_only: str) -> dict[str, set[str]]:
                 if not nxt.strip():
                     j += 1
                     continue
-                if depth > 0 or (len(ln) - len(ln.lstrip(" \t")) == 0 and nxt[0] in (" ", "\t")):
+                if depth > 0 or (indent == 0 and nxt[0] in (" ", "\t")):
                     rhs_parts.append(nxt.strip())
                     depth += sum(1 for c in nxt if c in "([") - sum(1 for c in nxt if c in ")]")
                     j += 1
                     continue
                 break
-            rhs_toks = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", " ".join(rhs_parts)))
+            rhs_toks = (
+                set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", " ".join(rhs_parts))) | ctrl_toks
+            )
             deps.setdefault(lhs, set()).update(rhs_toks)
             i = j
             continue
@@ -1005,8 +1136,8 @@ def _collect_tainted_htf_roots(code_only: str) -> set[str]:
                 roots.update(lhs_vars)
             continue
         m_asgn = re.match(
-            r"^(?:(?:var|varip)\s+)?(?:(?:bool|int|float|string|color)\s+)?"
-            r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|\+=|-=|\*=|/=|%=|=)(?!=)\s*(.+)$",
+            rf"^{_PINE_QUAL_PREFIX}([A-Za-z_][A-Za-z0-9_]*)\s*"
+            r"(?::=|\+=|-=|\*=|/=|%=|=)(?!=)\s*(.+)$",
             stmt,
         )
         if m_asgn:
@@ -1208,7 +1339,7 @@ def _verify_htf_request_causal_bindings(code_only: str) -> bool:
 
     for m_sec in sec_matches:
         try:
-            sec_args, _ = _extract_balanced_call_args(code_only, m_sec.end() - 1)
+            sec_args, sec_close_end = _extract_balanced_call_args(code_only, m_sec.end() - 1)
         except ValueError:
             return False
         arg_list = _split_top_level_args(sec_args)
@@ -1260,11 +1391,36 @@ def _verify_htf_request_causal_bindings(code_only: str) -> bool:
                     fn_body_raw.append((len(ln) - len(ln.lstrip(" \t")), ln.strip()))
             if not fn_body_raw:
                 return False
-            # Collect ALL terminal branch return expressions (on indent drops or before else/final).
+            # Reject branch selectors with unshifted predicates & check ALL terminal branches.
             terminal_exprs: list[str] = []
             for idx_b, (ind_b, txt_b) in enumerate(fn_body_raw):
-                if re.match(r"^(?:if|else\s+if|else|switch|for|while)\b", txt_b):
+                if re.match(r"^(?:if|else\s+if)\b", txt_b):
+                    m_sel = re.match(r"^(?:if|else\s+if)\s+(.+)$", txt_b)
+                    if not m_sel:
+                        return False
+                    sel_expr = m_sel.group(1)
+                    sel_terms = re.split(
+                        r"\s*(?:and|or|==|!=|<=|>=|<|>|\+|-|\*|/|%|\(|\)|\?|:)\s*",
+                        sel_expr,
+                    )
+                    for sterm in sel_terms:
+                        s_t = sterm.strip()
+                        if (
+                            not s_t
+                            or s_t in {"not", "true", "false", "na"}
+                            or re.fullmatch(r"[+-]?\d+(?:\.\d+)?", s_t)
+                        ):
+                            continue
+                        if (
+                            not _is_pure_shifted_pine_operand(s_t, "idx_htf")
+                            and s_t != "barstate.isrealtime"
+                        ):
+                            return False
                     continue
+                if re.match(r"^else\b", txt_b):
+                    continue
+                if re.match(r"^(?:switch|for|while)\b", txt_b):
+                    return False
                 is_last = idx_b == len(fn_body_raw) - 1
                 next_drops = not is_last and (
                     fn_body_raw[idx_b + 1][0] < ind_b
@@ -1297,7 +1453,7 @@ def _verify_htf_request_causal_bindings(code_only: str) -> bool:
                 break
         if not assigned_vars:
             return False
-        tail_code = "\n".join(code_lines[call_line_idx + 1 :])
+        tail_code = code_only[sec_close_end:]
         for var in assigned_vars:
             if re.search(rf"\b{re.escape(var)}\s*(?::=|\+=|-=|\*=|/=|%=|=)(?!=)", tail_code):
                 return False
@@ -1346,15 +1502,41 @@ def _extract_input_bool_default_false(
     return chosen == "false"
 
 
-def _screener_expr_is_substantive(
-    title: str, series_expr: str, var_deps: Mapping[str, set[str]]
+def _var_depends_on_ident(
+    target_expr: str, target_ident: str, var_deps: Mapping[str, set[str]]
 ) -> bool:
-    """Reject dummy/constant screener plot expressions (`0.0`, `na`, literals)."""
+    """Return True if ``target_expr`` transitively depends on ``target_ident``."""
+    visited: set[str] = set()
+    queue = list(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", target_expr))
+    while queue:
+        ident = queue.pop()
+        if ident in visited:
+            continue
+        visited.add(ident)
+        if ident == target_ident:
+            return True
+        for nxt in var_deps.get(ident, ()):
+            if nxt not in visited:
+                queue.append(nxt)
+    return False
+
+
+_ZERO_SCALE_RE: Final[re.Pattern[str]] = re.compile(
+    r"(?:(?<![\d.])0+(?:\.0+)?\s*\*|\*\s*0+(?:\.0+)?(?![\d.]))"
+)
+
+
+def _screener_expr_is_substantive(
+    title: str, series_expr: str, var_deps: Mapping[str, set[str]], code_only: str
+) -> bool:
+    """Reject dummy/constant/zero-scaled screener plot expressions (`0.0`, `tv_rvol * 0.0`)."""
     s = series_expr.strip()
     if not s or re.fullmatch(
         r"(?:na|true|false|[+-]?\d+(?:\.\d+)?|float\(\s*(?:na|[+-]?\d+(?:\.\d+)?)\s*\))",
         s,
     ):
+        return False
+    if _ZERO_SCALE_RE.search(s):
         return False
     expected_roots: dict[str, frozenset[str]] = {
         "T0_TA14_EARLY_TURN_SIG": frozenset({"early_ign_long", "early_ign_short", "upstream_sig"}),
@@ -1377,6 +1559,11 @@ def _screener_expr_is_substantive(
         visited.add(ident)
         if ident in needed:
             return True
+        m_rhs = re.search(
+            rf"(?m)^[^\n]*\b{re.escape(ident)}\s*(?::=|=)(?!=)\s*([^\n]+)$", code_only
+        )
+        if m_rhs and _ZERO_SCALE_RE.search(m_rhs.group(1)):
+            return False
         for nxt in var_deps.get(ident, ()):
             if nxt not in visited:
                 queue.append(nxt)
@@ -1407,8 +1594,9 @@ def _verify_display_guards_strict(
     show_card_guarded = False
     if show_card_input:
         card_lines = code_only.splitlines()
-        # Collect any user functions that draw into a table so wrapped helpers cannot bypass.
+        # Collect any user functions that draw into a table (table.cell OR <tbl>.cell method).
         card_helper_fns: set[str] = {"f_row"}
+        _cell_call_re = re.compile(r"(?<![.\w])[A-Za-z_][A-Za-z0-9_]*\.cell\s*\(")
         fn_bodies: dict[str, str] = {}
         i_fn = 0
         while i_fn < len(card_lines):
@@ -1436,8 +1624,11 @@ def _verify_display_guards_strict(
             changed = False
             for fname, fbody in fn_bodies.items():
                 if fname not in card_helper_fns and (
-                    re.search(r"\btable\.cell\s*\(", fbody)
-                    or any(re.search(rf"\b{re.escape(hf)}\s*\(", fbody) for hf in card_helper_fns)
+                    _cell_call_re.search(fbody)
+                    or any(
+                        re.search(rf"(?<![.\w]){re.escape(hf)}\s*\(", fbody)
+                        for hf in card_helper_fns
+                    )
                 ):
                     card_helper_fns.add(fname)
                     changed = True
@@ -1486,7 +1677,9 @@ def _verify_display_guards_strict(
                 if_stack.append((indent, bool(parsed_parts and "i_show_card" in parsed_parts)))
                 idx_ln = j_if
                 continue
-            is_card_draw = bool(re.search(r"(?<![.\w])table\.cell\s*\(", ln)) or any(
+            is_card_draw = bool(
+                re.search(r"(?<![.\w])[A-Za-z_][A-Za-z0-9_]*\.cell\s*\(", ln)
+            ) or any(
                 bool(re.search(rf"(?<![.\w]){re.escape(hf)}\s*\(", ln)) for hf in card_helper_fns
             )
             if is_card_draw:
@@ -1539,16 +1732,17 @@ def _verify_display_guards_strict(
             "display.status_line" in kw_map["display"] or "display.all" in kw_map["display"]
         ):
             extra_vwap_or_dirty = True
+        t_val = _unquote_single_pine_string(kw_map.get("title", ""))
+        is_screener = bool(t_val and t_val.startswith("T0_TA14_"))
         if re.fullmatch(r"i_plot_vwap\s*\?\s*vwap_val\s*:\s*na", series_expr):
             vwap_call_args_list.append(pargs)
-        elif re.search(r"\bvwap_val\b", series_expr):
+        elif (not is_screener) and _var_depends_on_ident(series_expr, "vwap_val", var_deps_disp):
             extra_vwap_or_dirty = True
-        t_val = _unquote_single_pine_string(kw_map.get("title", ""))
-        if t_val and t_val.startswith("T0_TA14_"):
+        if is_screener and t_val is not None:
             if kw_map.get(
                 "display", ""
             ).strip() != "display.data_window" or not _screener_expr_is_substantive(
-                t_val, series_expr, var_deps_disp
+                t_val, series_expr, var_deps_disp, code_only
             ):
                 extra_vwap_or_dirty = True
             else:
@@ -1571,9 +1765,19 @@ def _verify_display_guards_strict(
                 kw_chk[m_kw.group(1)] = m_kw.group(2).strip()
             else:
                 pos_args_chk.append(a.strip())
+        series_chk = kw_chk.get("series") or (pos_args_chk[0] if pos_args_chk else "")
+        title_chk = _unquote_single_pine_string(kw_chk.get("title", "")) or (
+            _unquote_single_pine_string(pos_args_chk[1]) if len(pos_args_chk) >= 2 else ""
+        )
         if any("display.status_line" in pa or "display.all" in pa for pa in pos_args_chk[1:]):
             extra_vwap_or_dirty = True
-        if "display" in kw_chk and not _has_clean_display_kw(pargs):
+        if "display" in kw_chk:
+            if not _has_clean_display_kw(pargs):
+                extra_vwap_or_dirty = True
+        elif not (
+            (series_chk == "tv_kama" and title_chk == "Official ta/14 KAMA")
+            or kw_chk.get("color", "").strip() == "na"
+        ):
             extra_vwap_or_dirty = True
 
     shape_like_calls = _iter_executable_pine_calls(
@@ -1746,26 +1950,111 @@ def _audit_pine_companion_from_bytes(
     screener_ok = expected_titles.issubset(screener_titles)
 
     has_lookahead_on = "barmerge.lookahead_on" in code_only
-    # Track string aliases resolving to "1T" (e.g. `tf = "1T"`) across all request.* AND RVD calls.
-    str_1t_vars: set[str] = set()
+    str_const_vars: dict[str, str] = {}
+    str_const_fns: dict[str, str] = {}
+
+    def _eval_pine_str_expr(expr: str) -> str | None:
+        s_ex = expr.strip()
+        if not s_ex:
+            return None
+        plus_parts: list[str] = []
+        buf_p: list[str] = []
+        par_d = 0
+        q_c: str | None = None
+        esc_p = False
+        for ch in s_ex:
+            if q_c is not None:
+                buf_p.append(ch)
+                if esc_p:
+                    esc_p = False
+                elif ch == "\\":
+                    esc_p = True
+                elif ch == q_c:
+                    q_c = None
+                continue
+            if ch in {'"', "'"}:
+                q_c = ch
+                buf_p.append(ch)
+            elif ch in "([":
+                par_d += 1
+                buf_p.append(ch)
+            elif ch in ")]":
+                par_d = max(0, par_d - 1)
+                buf_p.append(ch)
+            elif ch == "+" and par_d == 0:
+                plus_parts.append("".join(buf_p).strip())
+                buf_p = []
+            else:
+                buf_p.append(ch)
+        plus_parts.append("".join(buf_p).strip())
+        out_parts: list[str] = []
+        for part in plus_parts:
+            uq = _unquote_single_pine_string(part)
+            if uq is not None:
+                out_parts.append(uq)
+                continue
+            m_call = re.fullmatch(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)", part)
+            if m_call and m_call.group(1) in str_const_fns:
+                out_parts.append(str_const_fns[m_call.group(1)])
+                continue
+            if part in str_const_vars:
+                out_parts.append(str_const_vars[part])
+                continue
+            return None
+        return "".join(out_parts)
+
+    cs_lines = comments_stripped.splitlines()
+    fn_bodies_str: dict[str, list[str]] = {}
+    i_sf = 0
+    while i_sf < len(cs_lines):
+        ln_sf = cs_lines[i_sf]
+        m_sf = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\(\s*\)\s*=>\s*(.*)$", ln_sf.strip())
+        if m_sf:
+            fn_n = m_sf.group(1)
+            fn_b: list[str] = [m_sf.group(2).strip()] if m_sf.group(2).strip() else []
+            b_ind = len(ln_sf) - len(ln_sf.lstrip(" \t"))
+            j_sf = i_sf + 1
+            while j_sf < len(cs_lines):
+                nxt_sf = cs_lines[j_sf]
+                if not nxt_sf.strip():
+                    j_sf += 1
+                    continue
+                if len(nxt_sf) - len(nxt_sf.lstrip(" \t")) <= b_ind:
+                    break
+                fn_b.append(nxt_sf.strip())
+                j_sf += 1
+            fn_bodies_str[fn_n] = fn_b
+            i_sf = j_sf
+            continue
+        i_sf += 1
+
     str_asgn_re = re.compile(
-        r"^(?:(?:var|varip)\s+)?(?:string\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)(?!=)\s*(.+)$"
+        r"^(?:(?:var|varip|series|simple|const)\s+)*(?:string\s+)?"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)(?!=)\s*(.+)$"
     )
     cand_1t_stmts = [stmt for _, stmt in _join_pine_logical_statements(comments_stripped)]
-    cand_1t_stmts.extend(ln.strip() for ln in comments_stripped.splitlines() if ln.strip())
-    for stmt in cand_1t_stmts:
-        m_str = str_asgn_re.match(stmt)
-        if m_str:
-            lhs_s, rhs_s = m_str.group(1), m_str.group(2).strip()
-            if (
-                _unquote_single_pine_string(rhs_s) == "1T"
-                or '"1T"' in rhs_s
-                or "'1T'" in rhs_s
-                or any(re.search(rf"\b{re.escape(sv)}\b", rhs_s) for sv in str_1t_vars)
-            ):
-                str_1t_vars.add(lhs_s)
+    cand_1t_stmts.extend(ln.strip() for ln in cs_lines if ln.strip())
+    for _pass in range(3):
+        for fn_n, fn_b in fn_bodies_str.items():
+            if len(fn_b) == 1:
+                ev_fn = _eval_pine_str_expr(fn_b[0])
+                if ev_fn is not None:
+                    str_const_fns[fn_n] = ev_fn
+            if any('"1T"' in bl or "'1T'" in bl for bl in fn_b):
+                str_const_fns[fn_n] = "1T"
+        for stmt in cand_1t_stmts:
+            m_str = str_asgn_re.match(stmt)
+            if m_str:
+                lhs_s, rhs_s = m_str.group(1), m_str.group(2).strip()
+                ev_s = _eval_pine_str_expr(rhs_s)
+                if ev_s is not None:
+                    str_const_vars[lhs_s] = ev_s
+                elif '"1T"' in rhs_s or "'1T'" in rhs_s:
+                    str_const_vars[lhs_s] = "1T"
+
+    allowed_safe_tf_exprs = frozenset({"eff_htf_tf", "ltf_delta", "i_htf_tf", "timeframe.period"})
     has_1t = False
-    for _, _, call_open_idx in (
+    for fn_c, _, call_open_idx in (
         *exec_req_calls,
         *_iter_executable_pine_calls(comments_stripped, _PINE_RVD_CALL_RE),
     ):
@@ -1774,11 +2063,36 @@ def _audit_pine_companion_from_bytes(
         except ValueError:
             has_1t = True
             break
+        parts_tf = _split_top_level_args(call_args_txt)
+        pos_tf: list[str] = []
+        kw_tf: dict[str, str] = {}
+        for a_tf in parts_tf:
+            m_kt = _PINE_KWARG_RE.match(a_tf)
+            if m_kt:
+                kw_tf[m_kt.group(1)] = m_kt.group(2).strip()
+            else:
+                pos_tf.append(a_tf.strip())
+        if fn_c == "requestVolumeDelta":
+            tf_expr = kw_tf.get("lowerTimeframe") or (pos_tf[0] if pos_tf else "")
+        else:
+            tf_expr = kw_tf.get("timeframe") or (pos_tf[1] if len(pos_tf) >= 2 else "")
+        ev_tf = _eval_pine_str_expr(tf_expr)
+        if ev_tf is not None and ev_tf.strip().upper() == "1T":
+            has_1t = True
+            break
         if (
-            '"1T"' in call_args_txt
-            or "'1T'" in call_args_txt
-            or any(re.search(rf"\b{re.escape(sv)}\b", call_args_txt) for sv in str_1t_vars)
+            tf_expr
+            and ev_tf is None
+            and tf_expr not in allowed_safe_tf_exprs
+            and (
+                "+" in tf_expr
+                or re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)", tf_expr)
+                or tf_expr in {k for k, v in str_const_vars.items() if v.strip().upper() == "1T"}
+            )
         ):
+            has_1t = True
+            break
+        if '"1T"' in call_args_txt or "'1T'" in call_args_txt:
             has_1t = True
             break
     has_varip = bool(re.search(r"\bvarip\b", code_only))
@@ -1984,33 +2298,9 @@ def _build_readonly_duckdb_config(
 
 
 def _read_tv_audit_duckdb_stats(db_path: Path) -> dict[str, Any]:
-    """Read-only, locked-down DuckDB summary of staged TV presets (zero mutation)."""
+    """Read-only, locked-down DuckDB summary of staged TV presets (pinned ``dir_fd``)."""
     try:
-        _assert_no_symlink_ancestors(db_path)
-    except ValueError as exc:
-        return {
-            "present": False,
-            "staged_presets_total": None,
-            "distinct_symbols": None,
-            "semi_auto_confirmed_true": None,
-            "error": str(exc),
-        }
-    if not db_path.is_file():
-        return {
-            "present": False,
-            "staged_presets_total": None,
-            "distinct_symbols": None,
-            "semi_auto_confirmed_true": None,
-            "error": "missing:tv_half_auto_audit.duckdb",
-        }
-    try:
-        with duckdb.connect(
-            str(db_path),
-            read_only=True,
-            config=_build_readonly_duckdb_config(),
-        ) as conn:
-            conn.execute("SET python_enable_replacements = false")
-            conn.execute("SET lock_configuration = true")
+        with _open_duckdb_staged_readonly(db_path) as conn:
             tables = {str(r[0]) for r in conn.execute("SHOW TABLES").fetchall()}
             if "tv_staged_presets" not in tables:
                 return {
@@ -2032,32 +2322,28 @@ def _read_tv_audit_duckdb_stats(db_path: Path) -> dict[str, Any]:
                 "semi_auto_confirmed_true": int(row[2]) if row else 0,
                 "error": None,
             }
+    except FileNotFoundError:
+        return {
+            "present": False,
+            "staged_presets_total": None,
+            "distinct_symbols": None,
+            "semi_auto_confirmed_true": None,
+            "error": "missing:tv_half_auto_audit.duckdb",
+        }
     except Exception as exc:  # noqa: BLE001
         return {
             "present": False,
             "staged_presets_total": None,
             "distinct_symbols": None,
             "semi_auto_confirmed_true": None,
-            "error": sanitize_display_text(f"{type(exc).__name__}: {exc}"),
+            "error": f"corrupt_duckdb:{type(exc).__name__}",
         }
 
 
 def _read_sim_prewall_duckdb_stats(db_path: Path) -> dict[str, Any]:
     """Read-only summary of historical pre-wall CPCV folds & six-gate verdicts."""
     try:
-        _assert_no_symlink_ancestors(db_path)
-    except ValueError as exc:
-        return {"present": False, "cpcv_folds": 0, "six_gate_verdicts": 0, "error": str(exc)}
-    if not db_path.is_file():
-        return {"present": False, "cpcv_folds": 0, "six_gate_verdicts": 0, "error": None}
-    try:
-        with duckdb.connect(
-            str(db_path),
-            read_only=True,
-            config=_build_readonly_duckdb_config(),
-        ) as conn:
-            conn.execute("SET python_enable_replacements = false")
-            conn.execute("SET lock_configuration = true")
+        with _open_duckdb_staged_readonly(db_path) as conn:
             meta_rows = conn.execute(
                 "SELECT table_name, estimated_size FROM duckdb_tables()"
             ).fetchall()
@@ -2076,12 +2362,14 @@ def _read_sim_prewall_duckdb_stats(db_path: Path) -> dict[str, Any]:
                 "six_gate_verdicts": verdicts,
                 "error": None,
             }
+    except FileNotFoundError:
+        return {"present": False, "cpcv_folds": 0, "six_gate_verdicts": 0, "error": None}
     except Exception as exc:  # noqa: BLE001
         return {
             "present": False,
             "cpcv_folds": 0,
             "six_gate_verdicts": 0,
-            "error": sanitize_display_text(f"{type(exc).__name__}: {exc}"),
+            "error": f"corrupt_duckdb:{type(exc).__name__}",
         }
 
 
@@ -2370,48 +2658,79 @@ def _dt_to_ns(dt: datetime) -> int:
     )
 
 
-def _record_is_mature_as_of(
-    rec: Mapping[str, Any], eff_now_ns: int
-) -> tuple[bool, bool, datetime | None]:
-    """Validate PIT visibility, ordering, sealed-holdout exclusion, & maturity classification.
+_VALID_TRACKS: Final[frozenset[str]] = frozenset(
+    {TRACK_1_TECHNICAL_SECTOR_MID_LARGE, TRACK_2_SMALL_CAP_EARLY_EXTREME}
+)
+_MIN_EVAL_HORIZON_NS: Final[int] = 60 * 1_000_000_000
 
-    Returns ``(is_visible_as_of, is_valid_mature, alert_dt_utc)``.
+
+def _extract_realized_net_r(rec: Mapping[str, Any]) -> float | None:
+    """Return canonical realized net ``r_multiple`` (no horizon or conflicting alias)."""
+    has_r = "r_multiple" in rec and rec["r_multiple"] is not None
+    has_net = "net_r_multiple" in rec and rec["net_r_multiple"] is not None
+    r_val = _safe_float(rec.get("r_multiple")) if has_r else None
+    net_val = _safe_float(rec.get("net_r_multiple")) if has_net else None
+    if (has_r and r_val is None) or (has_net and net_val is None):
+        return None
+    if r_val is not None and net_val is not None and abs(r_val - net_val) > 1e-6:
+        return None
+    return r_val if r_val is not None else net_val
+
+
+def _format_valid_price_str(raw: Any) -> str:
+    """Format strictly finite positive numeric entry_price or return ``N/A`` (no PII echo)."""
+    if raw is None or isinstance(raw, bool):
+        return "N/A"
+    s = str(raw).strip()
+    if not s or not re.fullmatch(r"\d+(?:\.\d+)?", s):
+        return "N/A"
+    try:
+        dec = Decimal(s)
+    except (InvalidOperation, ValueError):
+        return "N/A"
+    if not dec.is_finite() or dec <= _ZERO:
+        return "N/A"
+    return s
+
+
+def _record_is_mature_as_of(
+    rec: Mapping[str, Any],
+    eff_now_ns: int,
+    *,
+    min_horizon_ns: int = _MIN_EVAL_HORIZON_NS,
+) -> tuple[bool, bool, datetime | None, tuple[Any, ...] | None]:
+    """Validate PIT visibility, track, session, min horizon, holdout exclusion, & dedup key.
+
+    Returns ``(is_visible_as_of, is_valid_mature, alert_dt_utc, dedup_key)``.
     """
     if _post_alert_monitor._record_touches_sealed_holdout(rec):
-        return False, False, None
+        return False, False, None, None
+    raw_track = rec.get("track")
+    if not isinstance(raw_track, str) or raw_track not in _VALID_TRACKS:
+        return False, False, None, None
+    raw_sym = rec.get("symbol")
+    sym_s = str(raw_sym).strip().upper() if isinstance(raw_sym, str) else ""
+    if not sym_s or not _VALID_SYMBOL_RE.fullmatch(sym_s):
+        return False, False, None, None
     alert_raw = rec.get("alert_ts_utc")
     alert_parsed = _parse_aware_utc_ns(alert_raw)
     if alert_parsed is None:
-        return False, False, None
+        return False, False, None, None
     alert_dt, alert_ns = alert_parsed
     if alert_ns > eff_now_ns or _post_alert_monitor._is_sealed_holdout_dt(alert_dt):
-        return False, False, None
+        return False, False, None, None
+    if _nyse_24x5_session_date(alert_dt) is None:
+        return False, False, None, None
 
-    eval_raw = rec.get("eval_ts_utc")
-    if eval_raw is not None:
-        eval_parsed = _parse_aware_utc_ns(eval_raw)
-        if eval_parsed is None:
-            return False, False, None
-        eval_dt, eval_ns = eval_parsed
-        if (
-            eval_ns > eff_now_ns
-            or eval_ns < alert_ns
-            or _post_alert_monitor._is_sealed_holdout_dt(eval_dt)
-        ):
-            return False, False, None
-
-    stop_exit_raw = rec.get("stop_exit_ts_utc")
-    if stop_exit_raw is not None:
-        stop_parsed = _parse_aware_utc_ns(stop_exit_raw)
-        if stop_parsed is None:
-            return False, False, None
-        stop_dt, stop_ns = stop_parsed
-        if (
-            stop_ns > eff_now_ns
-            or stop_ns < alert_ns
-            or _post_alert_monitor._is_sealed_holdout_dt(stop_dt)
-        ):
-            return False, False, None
+    norm_side = normalize_side(rec.get("side"))
+    dedup_key = (
+        rec.get("alert_id") if rec.get("alert_id") is not None else sym_s,
+        sym_s,
+        raw_track,
+        alert_ns,
+        norm_side or "UNKNOWN",
+        _format_valid_price_str(rec.get("entry_price")),
+    )
 
     if (
         bool(rec.get("causal_rejected"))
@@ -2419,12 +2738,69 @@ def _record_is_mature_as_of(
         or bool(str(rec.get("causal_rejection_reason") or "").strip())
         or bool(str(rec.get("pending_reason") or "").strip())
     ):
-        return True, False, alert_dt
+        return True, False, alert_dt, dedup_key
 
     cls = str(rec.get("classification") or "").upper()
     if cls not in _MATURE_CLASSIFICATIONS:
-        return True, False, alert_dt
-    return True, True, alert_dt
+        return True, False, alert_dt, dedup_key
+
+    eval_raw = rec.get("eval_ts_utc")
+    eval_parsed = _parse_aware_utc_ns(eval_raw)
+    if eval_parsed is None:
+        return True, False, alert_dt, dedup_key
+    eval_dt, eval_ns = eval_parsed
+    if (
+        eval_ns > eff_now_ns
+        or eval_ns < alert_ns + min_horizon_ns
+        or _post_alert_monitor._is_sealed_holdout_dt(eval_dt)
+    ):
+        return False, False, None, None
+
+    stop_exit_raw = rec.get("stop_exit_ts_utc")
+    if stop_exit_raw is not None:
+        stop_parsed = _parse_aware_utc_ns(stop_exit_raw)
+        if stop_parsed is None:
+            return False, False, None, None
+        stop_dt, stop_ns = stop_parsed
+        if (
+            stop_ns > eff_now_ns
+            or stop_ns < alert_ns
+            or _post_alert_monitor._is_sealed_holdout_dt(stop_dt)
+        ):
+            return False, False, None, None
+
+    return True, True, alert_dt, dedup_key
+
+
+def _verify_post_alert_manifest_provenance(
+    post_alert_doc: Mapping[str, Any] | None,
+    eff_now_ns: int,
+) -> tuple[bool, int]:
+    """Verify digest, ``LIVE_RECORD_SHADOW`` mode, non-future generation time, and clean holdout."""
+    if not isinstance(post_alert_doc, Mapping):
+        return False, _MIN_EVAL_HORIZON_NS
+    if not _post_alert_monitor.verify_manifest_sha256(post_alert_doc):
+        return False, _MIN_EVAL_HORIZON_NS
+    if post_alert_doc.get("grading_mode") != "LIVE_RECORD_SHADOW":
+        return False, _MIN_EVAL_HORIZON_NS
+    gen_parsed = _parse_aware_utc_ns(post_alert_doc.get("generated_at_utc"))
+    if gen_parsed is None or gen_parsed[1] > eff_now_ns:
+        return False, _MIN_EVAL_HORIZON_NS
+    tuning = post_alert_doc.get("compounding_tuning_signals")
+    if isinstance(tuning, Mapping):
+        hc = tuning.get("holdout_contaminated")
+        if hc is True or (hc is not None and type(hc) is not bool):
+            return False, _MIN_EVAL_HORIZON_NS
+    elif tuning is not None:
+        return False, _MIN_EVAL_HORIZON_NS
+    min_h_ns = _MIN_EVAL_HORIZON_NS
+    hw = post_alert_doc.get("horizon_window")
+    if isinstance(hw, Mapping) and hw.get("min_horizon_sec") is not None:
+        mh = hw.get("min_horizon_sec")
+        if type(mh) is not int or mh < 0:
+            return False, _MIN_EVAL_HORIZON_NS
+        min_h_ns = max(_MIN_EVAL_HORIZON_NS, mh * 1_000_000_000)
+    return True, min_h_ns
 
 
 def _count_distinct_ny_sessions_by_track(
@@ -2432,27 +2808,32 @@ def _count_distinct_ny_sessions_by_track(
     *,
     now_utc: datetime | None = None,
 ) -> dict[str, int]:
-    """Count distinct valid as-of NYSE 24x5 sessions among mature graded alert records."""
+    """Count distinct valid as-of NYSE 24x5 sessions among verified mature alert records."""
     eff_now_ns = _dt_to_ns((now_utc or datetime.now(UTC)).astimezone(UTC))
     by_track_dates: dict[str, set[date]] = {
         TRACK_1_TECHNICAL_SECTOR_MID_LARGE: set(),
         TRACK_2_SMALL_CAP_EARLY_EXTREME: set(),
     }
-    if not isinstance(post_alert_doc, Mapping):
+    manifest_ok, min_h_ns = _verify_post_alert_manifest_provenance(post_alert_doc, eff_now_ns)
+    if not manifest_ok or not isinstance(post_alert_doc, Mapping):
         return {k: 0 for k in by_track_dates}
     recs = post_alert_doc.get("records")
     if not isinstance(recs, list):
         return {k: 0 for k in by_track_dates}
+    seen_keys: set[tuple[Any, ...]] = set()
     for rec in recs:
         if not isinstance(rec, Mapping):
             continue
-        visible, is_mature, dt_utc = _record_is_mature_as_of(rec, eff_now_ns)
-        if not visible or not is_mature or dt_utc is None:
+        visible, is_mature, dt_utc, dkey = _record_is_mature_as_of(
+            rec, eff_now_ns, min_horizon_ns=min_h_ns
+        )
+        if not visible or not is_mature or dt_utc is None or dkey is None or dkey in seen_keys:
             continue
-        track = str(rec.get("track") or TRACK_1_TECHNICAL_SECTOR_MID_LARGE)
+        seen_keys.add(dkey)
+        track = str(rec.get("track") or "")
         sess_d = _nyse_24x5_session_date(dt_utc)
-        if sess_d is not None:
-            by_track_dates.setdefault(track, set()).add(sess_d)
+        if sess_d is not None and track in by_track_dates:
+            by_track_dates[track].add(sess_d)
     return {k: len(v) for k, v in by_track_dates.items()}
 
 
@@ -2464,22 +2845,28 @@ def build_post_alert_progress(
     """Build verified Track 1/2 promotion-gate progress models and graded outcome table."""
     eff_now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     eff_now_ns = _dt_to_ns(eff_now)
-    manifest_verified = isinstance(
-        post_alert_doc, Mapping
-    ) and _post_alert_monitor.verify_manifest_sha256(post_alert_doc)
+    manifest_verified, min_h_ns = _verify_post_alert_manifest_provenance(post_alert_doc, eff_now_ns)
     sessions_by_track = _count_distinct_ny_sessions_by_track(post_alert_doc, now_utc=eff_now)
     raw_recs = (
         post_alert_doc.get("records")
-        if isinstance(post_alert_doc, Mapping) and isinstance(post_alert_doc.get("records"), list)
+        if (
+            manifest_verified
+            and isinstance(post_alert_doc, Mapping)
+            and isinstance(post_alert_doc.get("records"), list)
+        )
         else None
     )
     as_of_recs: list[tuple[Mapping[str, Any], bool]] = []
+    seen_keys: set[tuple[Any, ...]] = set()
     if raw_recs is not None:
         for rec in raw_recs:
             if not isinstance(rec, Mapping):
                 continue
-            visible, is_mature, _ = _record_is_mature_as_of(rec, eff_now_ns)
-            if visible:
+            visible, is_mature, _, dkey = _record_is_mature_as_of(
+                rec, eff_now_ns, min_horizon_ns=min_h_ns
+            )
+            if visible and dkey is not None and dkey not in seen_keys:
+                seen_keys.add(dkey)
                 as_of_recs.append((rec, is_mature))
 
     def _mean_str_safe(vals: list[Decimal]) -> str | None:
@@ -2556,12 +2943,7 @@ def build_post_alert_progress(
                 [
                     d
                     for r in mature_recs
-                    if (
-                        v := _first_finite_float(
-                            r, ("net_r_multiple", "r_multiple", "mark_to_horizon_r_multiple")
-                        )
-                    )
-                    is not None
+                    if (v := _extract_realized_net_r(r)) is not None
                     and (d := _safe_decimal(v)) is not None
                 ]
             )
@@ -2616,29 +2998,28 @@ def build_post_alert_progress(
     rows: list[dict[str, Any]] = []
     for rec, _ in as_of_recs:
         norm_s = normalize_side(rec.get("side"))
+        cls_raw = str(rec.get("classification") or "PENDING_OUTCOME").upper()
+        cls_safe = (
+            cls_raw
+            if cls_raw in (_MATURE_CLASSIFICATIONS | {"PENDING_OUTCOME"})
+            else "PENDING_OUTCOME"
+        )
+        tier_raw = str(rec.get("highest_lossless_tier_reached") or "NONE").strip().upper()
+        tier_safe = tier_raw if _VALID_TIER_RE.fullmatch(tier_raw) else "NONE"
+        dt_parsed = _parse_aware_utc_ns(rec.get("alert_ts_utc"))
         rows.append(
             {
-                "symbol": sanitize_display_text(rec.get("symbol") or "").upper(),
-                "track": sanitize_display_text(
-                    rec.get("track") or TRACK_1_TECHNICAL_SECTOR_MID_LARGE
-                ),
+                "symbol": str(rec.get("symbol") or "").strip().upper(),
+                "track": str(rec.get("track") or ""),
                 "side": norm_s if norm_s is not None else "UNKNOWN",
-                "classification": sanitize_display_text(
-                    rec.get("classification") or "PENDING_OUTCOME"
-                ),
-                "entry_price": (
-                    str(rec.get("entry_price")) if rec.get("entry_price") is not None else "N/A"
-                ),
+                "classification": cls_safe,
+                "entry_price": _format_valid_price_str(rec.get("entry_price")),
                 "net_bps": _first_finite_float(rec, ("net_bps", "mark_to_horizon_net_bps")),
                 "mfe_bps": _first_finite_float(rec, ("mfe_bps", "full_horizon_mfe_bps")),
                 "mae_bps": _first_finite_float(rec, ("mae_bps", "full_horizon_mae_bps")),
-                "r_multiple": _first_finite_float(
-                    rec, ("net_r_multiple", "r_multiple", "mark_to_horizon_r_multiple")
-                ),
-                "lossless_tier": sanitize_display_text(
-                    rec.get("highest_lossless_tier_reached") or "NONE"
-                ),
-                "alert_ts_utc": sanitize_display_text(rec.get("alert_ts_utc") or ""),
+                "r_multiple": _extract_realized_net_r(rec),
+                "lossless_tier": tier_safe,
+                "alert_ts_utc": dt_parsed[0].isoformat() if dt_parsed is not None else "",
             }
         )
     records_df = pl.DataFrame(rows, schema=rec_schema) if rows else pl.DataFrame(schema=rec_schema)
@@ -3293,19 +3674,7 @@ class MidpointShadowStatus(BaseModel):
 def _read_midpoint_shadow_duckdb(db_path: Path) -> tuple[dict[str, Any] | None, str | None]:
     """Read-only locked-down DuckDB summary of ``w39_midpoint_passive_shadow_telemetry``."""
     try:
-        _assert_no_symlink_ancestors(db_path)
-    except ValueError as exc:
-        return None, str(exc)
-    if not db_path.is_file():
-        return None, None
-    try:
-        with duckdb.connect(
-            str(db_path),
-            read_only=True,
-            config=_build_readonly_duckdb_config(),
-        ) as conn:
-            conn.execute("SET python_enable_replacements = false")
-            conn.execute("SET lock_configuration = true")
+        with _open_duckdb_staged_readonly(db_path) as conn:
             tables = {str(r[0]) for r in conn.execute("SHOW TABLES").fetchall()}
             if "w39_midpoint_passive_shadow_telemetry" not in tables:
                 return None, "missing_table:w39_midpoint_passive_shadow_telemetry"
@@ -3352,50 +3721,81 @@ def _read_midpoint_shadow_duckdb(db_path: Path) -> tuple[dict[str, Any] | None, 
                 },
                 None,
             )
+    except FileNotFoundError:
+        return None, None
     except Exception as exc:  # noqa: BLE001
-        return None, sanitize_display_text(f"corrupt:{db_path.name}:{type(exc).__name__}")
+        return None, f"corrupt:{db_path.name}:{type(exc).__name__}"
 
 
 def _extract_strict_pct_metric(
     doc: Mapping[str, Any], pct_key: str, frac_key: str
 ) -> tuple[bool, float | None, float | None]:
-    """Extract unrounded and rounded pct metric; reject bool/NaN/string/out-of-range values."""
-    if pct_key in doc and doc[pct_key] is not None:
-        raw = doc[pct_key]
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+    """Validate BOTH pct and fractional aliases if present, rejecting bool/NaN/conflicts."""
+    has_pct = pct_key in doc and doc[pct_key] is not None
+    has_frac = frac_key in doc and doc[frac_key] is not None
+    pct_val: float | None = None
+    frac_pct: float | None = None
+    if has_pct:
+        raw_p = doc[pct_key]
+        if isinstance(raw_p, bool) or not isinstance(raw_p, (int, float)):
             return False, None, None
-        val = float(raw)
-        if not math.isfinite(val) or not (0.0 <= val <= 100.0):
+        pct_val = float(raw_p)
+        if not math.isfinite(pct_val) or not (0.0 <= pct_val <= 100.0):
             return False, None, None
-        return True, val, round(val, 2)
-    if frac_key in doc and doc[frac_key] is not None:
-        raw = doc[frac_key]
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+    if has_frac:
+        raw_f = doc[frac_key]
+        if isinstance(raw_f, bool) or not isinstance(raw_f, (int, float)):
             return False, None, None
-        val = float(raw) * 100.0
-        if not math.isfinite(val) or not (0.0 <= val <= 100.0):
+        f_num = float(raw_f)
+        if not math.isfinite(f_num):
             return False, None, None
-        return True, val, round(val, 2)
-    return True, None, None
+        frac_pct = f_num * 100.0
+        if not math.isfinite(frac_pct) or not (0.0 <= frac_pct <= 100.0):
+            return False, None, None
+    if pct_val is not None and frac_pct is not None and abs(pct_val - frac_pct) > 0.1:
+        return False, None, None
+    chosen = pct_val if pct_val is not None else frac_pct
+    if chosen is None:
+        return True, None, None
+    return True, chosen, round(chosen, 2)
 
 
 def _validate_midpoint_metrics_mapping(
     summary: Mapping[str, Any],
 ) -> tuple[bool, int, int, int, float | None, float | None, float | None, float | None]:
-    """Enforce fail-closed counts, pre-rounding bounds, and queue-illusion reconciliation."""
+    """Enforce fail-closed counts, filled denominators, disabled counts, & alias reconciliation."""
     raw_total = summary.get("total_events")
     raw_t1 = summary.get("track1_blocked_n")
     raw_t2 = summary.get("track2_evaluated_n")
+    raw_opt_dis = summary.get("opt_in_disabled_n", 0)
     if (
         type(raw_total) is not int
         or type(raw_t1) is not int
         or type(raw_t2) is not int
+        or type(raw_opt_dis) is not int
         or raw_total < 0
         or raw_t1 < 0
         or raw_t2 < 0
-        or raw_t1 + raw_t2 > raw_total
+        or raw_opt_dis < 0
+        or raw_t1 + raw_t2 + raw_opt_dis > raw_total
     ):
         return False, 0, 0, 0, None, None, None, None
+
+    strict_n: int | None = None
+    if "strict_through_filled_n" in summary and summary["strict_through_filled_n"] is not None:
+        sn = summary["strict_through_filled_n"]
+        if type(sn) is not int or sn < 0 or sn > raw_t2:
+            return False, 0, 0, 0, None, None, None, None
+        strict_n = sn
+    aot_n: int | None = None
+    if "at_or_through_filled_n" in summary and summary["at_or_through_filled_n"] is not None:
+        an = summary["at_or_through_filled_n"]
+        if type(an) is not int or an < 0 or an > raw_t2:
+            return False, 0, 0, 0, None, None, None, None
+        aot_n = an
+    if strict_n is not None and aot_n is not None and strict_n > aot_n:
+        return False, 0, 0, 0, None, None, None, None
+
     ok_s, s_raw, strict_pct = _extract_strict_pct_metric(
         summary, "strict_fill_rate_pct", "strict_through_fill_rate"
     )
@@ -3415,8 +3815,13 @@ def _validate_midpoint_metrics_mapping(
         or (i_raw is not None and i_raw > 0.0)
     ):
         return False, 0, 0, 0, None, None, None, None
-    if raw_t2 > 0 and (s_raw is None or a_raw is None):
-        return False, 0, 0, 0, None, None, None, None
+    if raw_t2 > 0:
+        if s_raw is None or a_raw is None:
+            return False, 0, 0, 0, None, None, None, None
+        if strict_n is not None and abs((strict_n / raw_t2) * 100.0 - s_raw) > 0.1:
+            return False, 0, 0, 0, None, None, None, None
+        if aot_n is not None and abs((aot_n / raw_t2) * 100.0 - a_raw) > 0.1:
+            return False, 0, 0, 0, None, None, None, None
     if s_raw is not None and a_raw is not None:
         expected_ill = a_raw - s_raw
         if i_raw is not None and abs(i_raw - expected_ill) > 0.1:
@@ -3696,27 +4101,68 @@ def _entry_hold_flags_dirty(eh: Any) -> tuple[bool, bool]:
 
 def _assess_perf_protection(
     perf_doc: Mapping[str, Any] | None,
+    *,
+    coverage_doc: Mapping[str, Any] | None = None,
 ) -> tuple[bool, int | None, int | None, str | None]:
-    """Evaluate paper-plane compatibility, strict lane coverage completeness, and adverse counts.
+    """Evaluate paper-plane compatibility, complete lane coverage, & summed adverse counts.
 
     Returns ``(semantic_compatible, clean_verified_zero_or_pos, adverse_count, reason_code)``.
-    Adverse unprotected counts are preserved independently so contradictory/unverified files with
-    positive ``unprotected_shares_count`` never vanish into ``UNVERIFIED (NO DATA)``.
+    Requires non-empty ``per_lane`` coverage; recognizes real ``PaperPerformanceAggregator``
+    Alpaca lanes when backed by explicit ``lossless_coverage_manifest.json`` (or explicit
+    per-lane ``unprotected_shares_count``) and NEVER certifies from ``ALPACA_LIVE1`` alone.
     """
     if not isinstance(perf_doc, Mapping):
         return False, None, None, "missing_perf_doc"
 
+    def _prot_flag_consistent(m: Mapping[str, Any] | None, count_val: int | None) -> bool:
+        if m is None or "all_shares_protected" not in m:
+            return True
+        flag = m.get("all_shares_protected")
+        if type(flag) is not bool:
+            return False
+        if flag is True:
+            return count_val is None or count_val == 0
+        return count_val is not None and count_val > 0
+
     top_compat = (
         perf_doc.get("paper_only") is True and perf_doc.get("live_execution_enabled") is False
     )
-    llp_map = (
-        perf_doc.get("live_lane_performance")
-        if isinstance(perf_doc.get("live_lane_performance"), Mapping)
-        else None
+
+    root_val: int | None = None
+    root_bad = False
+    if "unprotected_shares_count" in perf_doc and perf_doc["unprotected_shares_count"] is not None:
+        rv = perf_doc["unprotected_shares_count"]
+        if type(rv) is int and rv >= 0:
+            root_val = rv
+        else:
+            root_bad = True
+    root_prot_ok = _prot_flag_consistent(perf_doc, root_val)
+
+    llp_raw = perf_doc.get("live_lane_performance")
+    if llp_raw is not None and not isinstance(llp_raw, Mapping):
+        return (
+            False,
+            None,
+            root_val if (root_val and root_val > 0) else None,
+            "invalid_live_lane_shape",
+        )
+    llp_map = llp_raw if isinstance(llp_raw, Mapping) else None
+
+    sum_raw = perf_doc.get("summary")
+    if sum_raw is not None and not isinstance(sum_raw, Mapping):
+        return (
+            False,
+            None,
+            root_val if (root_val and root_val > 0) else None,
+            "invalid_summary_shape",
+        )
+    sum_map = sum_raw if isinstance(sum_raw, Mapping) else None
+
+    llp_is_live_lane = llp_map is not None and (
+        llp_map.get("account") == "ALPACA_LIVE1"
+        or llp_map.get("schema_version") == "tier0.live-lane-performance-manifest.v1"
+        or llp_map.get("paper_only") is False
     )
-    sum_map = perf_doc.get("summary") if isinstance(perf_doc.get("summary"), Mapping) else None
-    # Real writer (live/performance.py:7363-7369) embeds tier0.live-lane-performance-manifest.v1
-    # with paper_only=False & live_execution_enabled=False; refuse live_execution_enabled=True.
     llp_compat = llp_map is None or (
         (
             "schema_version" not in llp_map
@@ -3732,13 +4178,52 @@ def _assess_perf_protection(
             or type(llp_map.get("all_shares_protected")) is bool
         )
     )
+
+    llp_val: int | None = None
+    llp_bad = False
+    if llp_map is not None and "unprotected_shares_count" in llp_map:
+        raw_l = llp_map.get("unprotected_shares_count")
+        if type(raw_l) is int and raw_l >= 0:
+            llp_val = raw_l
+        elif raw_l is not None:
+            llp_bad = True
+    llp_prot_ok = _prot_flag_consistent(llp_map, llp_val)
+
+    sum_val: int | None = None
+    sum_bad = False
+    if sum_map is not None and "unprotected_shares_count" in sum_map:
+        raw_s = sum_map.get("unprotected_shares_count")
+        if type(raw_s) is int and raw_s >= 0:
+            sum_val = raw_s
+        else:
+            sum_bad = True
+    sum_prot_ok = _prot_flag_consistent(sum_map, sum_val)
+
+    cov_val: int | None = None
+    cov_bad = False
+    cov_prot_ok = True
+    if isinstance(coverage_doc, Mapping):
+        if (
+            coverage_doc.get("paper_only") is False
+            or coverage_doc.get("live_execution_enabled") is True
+        ):
+            cov_bad = True
+        raw_c = coverage_doc.get("unprotected_shares_count")
+        if type(raw_c) is int and raw_c >= 0:
+            cov_val = raw_c
+        elif raw_c is not None:
+            cov_bad = True
+        cov_prot_ok = _prot_flag_consistent(coverage_doc, cov_val)
+
     eh_valid, eh_dirty = _entry_hold_flags_dirty(perf_doc.get("entry_hold"))
     entry_hold_pos = perf_doc.get("entry_hold_positions")
     top_unprot_reason = perf_doc.get("unprotected_reason")
     blockers = perf_doc.get("paper_live_deployed_blockers")
     exec_st = str(perf_doc.get("execution_status") or "").strip().upper()
     top_open_pos = perf_doc.get("open_positions")
-    has_blockers = isinstance(blockers, list) and len(blockers) > 0
+    has_blockers = (blockers is not None and not isinstance(blockers, list)) or (
+        isinstance(blockers, list) and len(blockers) > 0
+    )
     bad_exec_status = bool(exec_st) and exec_st in _UNREACHABLE_LANE_STATUSES
     extra_hold_dirty = (
         not eh_valid
@@ -3747,135 +4232,167 @@ def _assess_perf_protection(
         or (isinstance(top_unprot_reason, str) and bool(top_unprot_reason.strip()))
     )
 
-    adverse_candidates: list[int] = []
-    llp_val: int | None = None
-    llp_bad = False
-    if llp_map is not None and "unprotected_shares_count" in llp_map:
-        raw = llp_map.get("unprotected_shares_count")
-        if type(raw) is int and raw >= 0:
-            llp_val = raw
-            if raw > 0:
-                adverse_candidates.append(raw)
-        else:
-            llp_bad = True
-    sum_val: int | None = None
-    sum_bad = False
-    if sum_map is not None and "unprotected_shares_count" in sum_map:
-        raw = sum_map.get("unprotected_shares_count")
-        if type(raw) is int and raw >= 0:
-            sum_val = raw
-            if raw > 0:
-                adverse_candidates.append(raw)
-        else:
-            sum_bad = True
-
-    def _prot_flag_consistent(m: Mapping[str, Any] | None, count_val: int | None) -> bool:
-        if m is None or "all_shares_protected" not in m:
-            return True
-        flag = m.get("all_shares_protected")
-        if type(flag) is not bool:
-            return False
-        if flag is True:
-            return count_val is None or count_val == 0
-        return count_val is not None and count_val > 0
-
-    top_conflict = llp_val is not None and sum_val is not None and llp_val != sum_val
-    llp_prot_ok = _prot_flag_consistent(llp_map, llp_val)
-    sum_prot_ok = _prot_flag_consistent(sum_map, sum_val)
-    top_val = llp_val if llp_val is not None else sum_val
+    strict_bool_lane_keys = (
+        "status_present",
+        "worker_verified",
+        "ready",
+        "tcp_reachable",
+        "du_handshake_ok",
+        "paper_only",
+        "live_execution_enabled",
+        "all_shares_protected",
+        "entry_fault",
+        "reconnecting",
+        "entitlement_fault",
+    )
 
     lane_compat = True
     lane_reason: str | None = None
-    if "per_lane" in perf_doc:
-        per_lane = perf_doc.get("per_lane")
-        if not isinstance(per_lane, Mapping) or len(per_lane) == 0:
-            lane_compat = False
-            lane_reason = "incomplete_per_lane_coverage"
-        else:
-            lane_sum = 0
-            for lane_obj in per_lane.values():
-                if not isinstance(lane_obj, Mapping):
+    explicit_lane_sum = 0
+    has_any_explicit_lane = False
+    alpaca_lane_without_count = False
+    per_lane = perf_doc.get("per_lane")
+    if not isinstance(per_lane, Mapping) or len(per_lane) == 0:
+        lane_compat = False
+        lane_reason = "missing_per_lane_coverage"
+    else:
+        for lane_name, lane_obj in per_lane.items():
+            if not isinstance(lane_obj, Mapping):
+                lane_compat = False
+                lane_reason = "invalid_lane_entry"
+                continue
+            bad_bool_key = False
+            for bk in strict_bool_lane_keys:
+                if bk in lane_obj and type(lane_obj.get(bk)) is not bool:
+                    bad_bool_key = True
+                    break
+            if bad_bool_key:
+                lane_compat = False
+                lane_reason = "invalid_lane_bool_type"
+
+            if "unprotected_shares_count" in lane_obj:
+                lu = lane_obj.get("unprotected_shares_count")
+                if type(lu) is int and lu >= 0:
+                    has_any_explicit_lane = True
+                    explicit_lane_sum += lu
+                else:
                     lane_compat = False
-                    lane_reason = "invalid_lane_entry"
-                    continue
-                if "unprotected_shares_count" in lane_obj:
-                    lu = lane_obj.get("unprotected_shares_count")
-                    if type(lu) is int and lu >= 0:
-                        lane_sum += lu
-                        if lu > 0:
-                            adverse_candidates.append(lu)
-                    else:
-                        lane_compat = False
-                        lane_reason = "invalid_lane_unprotected_count"
+                    lane_reason = "invalid_lane_unprotected_count"
+            else:
+                is_alpaca_paper_lane = (
+                    "ALPACA" in str(lane_name).upper() and lane_obj.get("paper_only", True) is True
+                )
+                if is_alpaca_paper_lane and cov_val is not None and not cov_bad and cov_prot_ok:
+                    alpaca_lane_without_count = True
                 else:
                     lane_compat = False
                     lane_reason = "missing_lane_unprotected_count"
 
-                if (
-                    lane_obj.get("status_present") is False
-                    or lane_obj.get("worker_verified") is False
-                    or lane_obj.get("ready") is False
-                ):
+            if (
+                lane_obj.get("status_present") is False
+                or lane_obj.get("worker_verified") is False
+                or lane_obj.get("ready") is False
+                or lane_obj.get("tcp_reachable") is False
+                or lane_obj.get("du_handshake_ok") is False
+                or lane_obj.get("entry_fault") is True
+                or lane_obj.get("reconnecting") is True
+                or lane_obj.get("entitlement_fault") is True
+            ):
+                lane_compat = False
+                lane_reason = "incomplete_lane_worker_status"
+            if (
+                "status" in lane_obj
+                and str(lane_obj.get("status") or "").strip().upper() in _UNREACHABLE_LANE_STATUSES
+            ):
+                lane_compat = False
+                lane_reason = "unreachable_lane_status"
+            if ("paper_only" in lane_obj and lane_obj.get("paper_only") is not True) or (
+                "live_execution_enabled" in lane_obj
+                and lane_obj.get("live_execution_enabled") is not False
+            ):
+                lane_compat = False
+                lane_reason = "unsafe_lane_flags"
+            if "all_shares_protected" in lane_obj:
+                lu_chk = lane_obj.get("unprotected_shares_count")
+                lu_int = lu_chk if type(lu_chk) is int and lu_chk >= 0 else None
+                if not _prot_flag_consistent(lane_obj, lu_int):
                     lane_compat = False
-                    lane_reason = "incomplete_lane_worker_status"
-                if (
-                    "status" in lane_obj
-                    and str(lane_obj.get("status") or "").strip().upper()
-                    in _UNREACHABLE_LANE_STATUSES
-                ):
-                    lane_compat = False
-                    lane_reason = "unreachable_lane_status"
-                if ("paper_only" in lane_obj and lane_obj.get("paper_only") is not True) or (
-                    "live_execution_enabled" in lane_obj
-                    and lane_obj.get("live_execution_enabled") is not False
-                ):
-                    lane_compat = False
-                    lane_reason = "unsafe_lane_flags"
-                if "all_shares_protected" in lane_obj:
-                    lu_chk = lane_obj.get("unprotected_shares_count")
-                    lu_int = lu_chk if type(lu_chk) is int and lu_chk >= 0 else None
-                    if not _prot_flag_consistent(lane_obj, lu_int):
-                        lane_compat = False
-                        lane_reason = (
-                            "lane_protection_contradiction"
-                            if lane_obj.get("all_shares_protected") is True
-                            else "lane_not_all_protected"
-                        )
-                elif (
-                    isinstance(lane_obj.get("open_positions"), list)
-                    and len(lane_obj["open_positions"]) > 0
-                ):
-                    lane_compat = False
-                    lane_reason = "open_positions_unverified"
-                leh_ok, leh_dirty = _entry_hold_flags_dirty(lane_obj.get("entry_hold"))
-                if not leh_ok or leh_dirty:
-                    lane_compat = False
-                    lane_reason = "lane_entry_hold_active"
-            if lane_compat:
-                if top_val is not None and lane_sum != top_val:
-                    lane_compat = False
-                    lane_reason = "lane_vs_summary_unprotected_mismatch"
-                elif top_val is None:
-                    top_val = lane_sum
+                    lane_reason = (
+                        "lane_protection_contradiction"
+                        if lane_obj.get("all_shares_protected") is True
+                        else "lane_not_all_protected"
+                    )
+            elif (
+                isinstance(lane_obj.get("open_positions"), list)
+                and len(lane_obj["open_positions"]) > 0
+                and not (alpaca_lane_without_count and cov_val is not None)
+            ):
+                lane_compat = False
+                lane_reason = "open_positions_unverified"
+            leh_ok, leh_dirty = _entry_hold_flags_dirty(lane_obj.get("entry_hold"))
+            if not leh_ok or leh_dirty:
+                lane_compat = False
+                lane_reason = "lane_entry_hold_active"
 
-    if isinstance(top_open_pos, list) and len(top_open_pos) > 0 and top_val is None:
+    paper_lane_total: int | None = None
+    if has_any_explicit_lane or alpaca_lane_without_count:
+        paper_lane_total = explicit_lane_sum + (
+            cov_val if (alpaca_lane_without_count and cov_val is not None) else 0
+        )
+
+    agg_paper_vals = [v for v in (root_val, sum_val) if v is not None]
+    if llp_map is not None and not llp_is_live_lane and llp_val is not None:
+        agg_paper_vals.append(llp_val)
+    top_conflict = len(set(agg_paper_vals)) > 1
+    if (
+        lane_compat
+        and paper_lane_total is not None
+        and agg_paper_vals
+        and any(av != paper_lane_total for av in agg_paper_vals)
+    ):
+        lane_compat = False
+        lane_reason = "lane_vs_summary_unprotected_mismatch"
+
+    live_lane_adverse = (llp_val is not None and llp_val > 0) or (
+        llp_map is not None and llp_map.get("all_shares_protected") is False
+    )
+
+    if isinstance(top_open_pos, list) and len(top_open_pos) > 0 and paper_lane_total is None:
         lane_compat = False
         lane_reason = lane_reason or "top_open_positions_unverified"
 
-    adverse_count = max(adverse_candidates) if adverse_candidates else None
+    adverse_totals = [
+        x
+        for x in (
+            paper_lane_total,
+            root_val,
+            sum_val,
+            llp_val if not llp_is_live_lane else None,
+            cov_val,
+        )
+        if x is not None and x > 0
+    ]
+    adverse_count = max(adverse_totals) if adverse_totals else None
+
+    effective_total = paper_lane_total
     semantic_ok = (
         top_compat
         and llp_compat
+        and not root_bad
         and not llp_bad
         and not sum_bad
+        and not cov_bad
         and not top_conflict
+        and root_prot_ok
         and llp_prot_ok
         and sum_prot_ok
+        and cov_prot_ok
+        and not live_lane_adverse
         and not has_blockers
         and not bad_exec_status
         and not extra_hold_dirty
         and lane_compat
-        and (top_val is not None)
+        and (effective_total is not None)
     )
     reason: str | None = None
     if not top_compat or not llp_compat:
@@ -3884,15 +4401,21 @@ def _assess_perf_protection(
         reason = "paper_live_deployed_blockers_or_status"
     elif extra_hold_dirty:
         reason = "entry_hold_or_unprotected_reason_active"
-    elif top_conflict or llp_bad or sum_bad:
+    elif root_bad or llp_bad or sum_bad or cov_bad or top_conflict:
         reason = "conflicting_unprotected_counts"
-    elif not llp_prot_ok or not sum_prot_ok:
+    elif (
+        not root_prot_ok
+        or not llp_prot_ok
+        or not sum_prot_ok
+        or not cov_prot_ok
+        or live_lane_adverse
+    ):
         reason = "all_shares_protected_false"
     elif lane_reason:
         reason = lane_reason
-    elif top_val is None:
+    elif effective_total is None:
         reason = "missing_unprotected_shares_count"
-    return semantic_ok, top_val if semantic_ok else None, adverse_count, reason
+    return semantic_ok, effective_total if semantic_ok else None, adverse_count, reason
 
 
 def build_cockpit_snapshot(
@@ -3922,6 +4445,7 @@ def build_cockpit_snapshot(
     movers_doc: dict[str, Any] | None = None
     finos_tv_doc: dict[str, Any] | None = None
     perf_doc: dict[str, Any] | None = None
+    coverage_doc: dict[str, Any] | None = None
     perf_path_found: Path | None = None
     perf_raw_bytes: bytes | None = None
     post_alert_doc: dict[str, Any] | None = None
@@ -3969,6 +4493,27 @@ def build_cockpit_snapshot(
             finos_tv_doc, err = _safe_load_json(finos_path)
             if err:
                 degraded.append(err)
+
+        cov_path = _discover_first_existing([manifests_dir / "lossless_coverage_manifest.json"])
+        if cov_path is not None:
+            loaded_cov, cov_err = _safe_load_json(cov_path)
+            if cov_err:
+                degraded.append(cov_err)
+            elif loaded_cov is not None:
+                cov_ts_raw = loaded_cov.get("generated_at_utc")
+                if cov_ts_raw is not None:
+                    cov_parsed = _parse_aware_utc_ns(cov_ts_raw)
+                    now_eff_ns = _dt_to_ns(effective_now)
+                    if (
+                        cov_parsed is not None
+                        and cov_parsed[1] <= now_eff_ns + 60_000_000_000
+                        and now_eff_ns - cov_parsed[1] <= 900_000_000_000
+                    ):
+                        coverage_doc = loaded_cov
+                    else:
+                        degraded.append("stale_or_invalid_lossless_coverage")
+                else:
+                    degraded.append("missing_lossless_coverage_timestamp")
 
         perf_path = _discover_first_existing(
             [manifests_dir / "paper_farm_live_performance_manifest.json"]
@@ -4062,7 +4607,7 @@ def build_cockpit_snapshot(
         now_utc=effective_now,
     )
     perf_semantic_ok, verified_unprot, adverse_unprot, perf_semantic_err = _assess_perf_protection(
-        perf_doc
+        perf_doc, coverage_doc=coverage_doc
     )
     perf_trusted = perf_integrity_ok and perf_semantic_ok
 
@@ -4070,8 +4615,9 @@ def build_cockpit_snapshot(
     track_progress, post_alert_records_df = build_post_alert_progress(
         post_alert_doc, now_utc=effective_now
     )
-    if post_alert_doc is not None and not _post_alert_monitor.verify_manifest_sha256(
-        post_alert_doc
+    if (
+        post_alert_doc is not None
+        and not _verify_post_alert_manifest_provenance(post_alert_doc, _dt_to_ns(effective_now))[0]
     ):
         degraded.append("post_alert_manifest_unverified")
     optuna_cpcv_df = build_optuna_cpcv_df(optuna_doc, sim_db_stats)

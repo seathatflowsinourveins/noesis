@@ -43,6 +43,10 @@ def _seal_post_alert_doc(doc: dict[str, Any]) -> dict[str, Any]:
     sealed.setdefault("semi_auto_confirmed", False)
     sealed.setdefault("mac_broker_ports", 0)
     sealed.setdefault("holdout_rows_opened", 0)
+    sealed.setdefault("grading_mode", "LIVE_RECORD_SHADOW")
+    sealed.setdefault("generated_at_utc", FIXED_NOW_UTC.isoformat())
+    sealed.setdefault("compounding_tuning_signals", {"holdout_contaminated": False})
+    sealed.setdefault("horizon_window", {"min_horizon_sec": 60, "max_horizon_sec": 3600})
     sealed.setdefault("risk_kernel_immutable_verified", True)
     sealed.setdefault("risk_kernel_sha256", cockpit.EXPECTED_RISK_KERNEL_SHA256)
     sealed.setdefault(
@@ -212,12 +216,49 @@ def _build_synthetic_data_root(tmp_path: Path) -> Path:
         },
     )
 
+    cov_payload: dict[str, Any] = {
+        "schema_version": "tier0.paper-farm-lossless-coverage.v1",
+        "generated_at_utc": FIXED_NOW_UTC.isoformat(),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "unprotected_shares_count": 0,
+        "all_shares_protected": True,
+    }
+    cov_out = _write_json(manifests / "lossless_coverage_manifest.json", cov_payload)
+    cov_sha = hashlib.sha256(cov_out.read_bytes()).hexdigest()
+    cov_out.with_name(f"{cov_out.name}.sha256").write_text(
+        f"{cov_sha}  {cov_out.name}\n", encoding="utf-8"
+    )
+
     perf_payload: dict[str, Any] = {
         "schema_version": "tier0.paper-farm-live-performance.v1",
         "generated_at_utc": FIXED_NOW_UTC.isoformat(),
         "paper_only": True,
         "live_execution_enabled": False,
+        "per_lane": {
+            "ALPACA_PAPER_1": {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "status_present": True,
+                "worker_verified": True,
+                "ready": True,
+                "tcp_reachable": True,
+            },
+            "IBKR_DU_4002": {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "status_present": True,
+                "worker_verified": True,
+                "ready": True,
+                "tcp_reachable": True,
+                "unprotected_shares_count": 0,
+                "all_shares_protected": True,
+            },
+        },
         "live_lane_performance": {
+            "schema_version": "tier0.live-lane-performance-manifest.v1",
+            "paper_only": False,
+            "live_execution_enabled": False,
             "unprotected_shares_count": 0,
             "all_shares_protected": True,
         },
@@ -235,8 +276,6 @@ def _build_synthetic_data_root(tmp_path: Path) -> Path:
     }
     perf_payload["payload_sha256"] = cockpit._compute_perf_payload_sha256(perf_payload)
     perf_out = _write_json(manifests / "paper_farm_live_performance_manifest.json", perf_payload)
-    import hashlib
-
     perf_file_sha = hashlib.sha256(perf_out.read_bytes()).hexdigest()
     perf_out.with_name(f"{perf_out.name}.sha256").write_text(
         f"{perf_file_sha}  {perf_out.name}\n", encoding="utf-8"
@@ -446,14 +485,37 @@ def test_empty_missing_and_corrupt_manifests_fail_closed_gracefully(tmp_path: Pa
 
     # Case C: verified perf_doc with unprotected shares > 0 triggers alert
     alert_root = tmp_path / "unprotected" / "manifests"
+    alert_cov_doc: dict[str, Any] = {
+        "schema_version": "tier0.paper-farm-lossless-coverage.v1",
+        "generated_at_utc": FIXED_NOW_UTC.isoformat(),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "unprotected_shares_count": 0,
+        "all_shares_protected": True,
+    }
+    alert_cov_path = _write_json(alert_root / "lossless_coverage_manifest.json", alert_cov_doc)
+    alert_cov_sha = hashlib.sha256(alert_cov_path.read_bytes()).hexdigest()
+    alert_cov_path.with_name(f"{alert_cov_path.name}.sha256").write_text(
+        f"{alert_cov_sha}  {alert_cov_path.name}\n", encoding="utf-8"
+    )
     alert_perf_doc: dict[str, Any] = {
         "schema_version": "tier0.paper-farm-live-performance.v1",
         "generated_at_utc": FIXED_NOW_UTC.isoformat(),
         "paper_only": True,
         "live_execution_enabled": False,
-        "live_lane_performance": {
-            "unprotected_shares_count": 5,
-            "all_shares_protected": False,
+        "per_lane": {
+            "ALPACA_PAPER_1": {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "ready": True,
+            },
+            "IBKR_DU_4002": {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "ready": True,
+                "unprotected_shares_count": 5,
+                "all_shares_protected": False,
+            },
         },
     }
     alert_perf_doc["payload_sha256"] = cockpit._compute_perf_payload_sha256(alert_perf_doc)
@@ -721,6 +783,7 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
                     "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
                     "classification": "TRUE_EARLY_META_TREND",
                     "alert_ts_utc": f"2026-12-16T14:{i:02d}:00Z",
+                    "eval_ts_utc": f"2026-12-16T14:{i + 15:02d}:00Z",
                 }
                 for i in range(35)
             ],
@@ -736,10 +799,11 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
         {
             "records": [
                 {
-                    "symbol": "NVDA",
+                    "symbol": f"CAL{i:02d}",
                     "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
                     "classification": "TRUE_EARLY_META_TREND",
                     "alert_ts_utc": f"2026-11-{(i % 20) + 1:02d}T15:00:00Z",
+                    "eval_ts_utc": f"2026-11-{(i % 20) + 1:02d}T15:30:00Z",
                 }
                 for i in range(30)
             ],
@@ -782,10 +846,11 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
         {
             "records": [
                 {
-                    "symbol": "NVDA",
+                    "symbol": f"NVDA{i:02d}",
                     "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
                     "classification": "TRUE_EARLY_META_TREND",
                     "alert_ts_utc": f"{twenty_nyse_days[i % 20].isoformat()}T15:00:00Z",
+                    "eval_ts_utc": f"{twenty_nyse_days[i % 20].isoformat()}T15:30:00Z",
                 }
                 for i in range(30)
             ],
@@ -818,6 +883,7 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
                     "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
                     "classification": "TRUE_EARLY_META_TREND",
                     "alert_ts_utc": f"{twenty_nyse_days[i % 20].isoformat()}T15:00:00Z",
+                    "eval_ts_utc": f"{twenty_nyse_days[i % 20].isoformat()}T15:30:00Z",
                 }
                 for i in range(20)
             ],
@@ -830,7 +896,7 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
     # P1-8: 29 valid + undated/causal_rejected/holdout/eval<alert/future stop stays 29
     base_29_recs = [
         {
-            "symbol": "NVDA",
+            "symbol": f"NV{i:02d}",
             "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
             "classification": "TRUE_EARLY_META_TREND",
             "alert_ts_utc": f"{twenty_nyse_days[i % 20].isoformat()}T15:00:00Z",
@@ -894,6 +960,7 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
                     "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
                     "classification": "FALSE_ALARM_NOISE",
                     "alert_ts_utc": "2026-12-16T15:00:00Z",
+                    "eval_ts_utc": "2026-12-16T15:30:00Z",
                     "r_multiple": -0.10,
                     "gross_r_multiple": 0.20,
                 }
@@ -918,6 +985,7 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
                     "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
                     "classification": "TRUE_EARLY_META_TREND",
                     "alert_ts_utc": "2026-12-16T22:30:00.000000001Z",
+                    "eval_ts_utc": "2026-12-16T22:45:00.000000001Z",
                 }
             ]
         }
@@ -934,6 +1002,7 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
                     "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
                     "classification": "TRUE_EARLY_META_TREND",
                     "alert_ts_utc": "2026-12-16T15:00:00Z",
+                    "eval_ts_utc": "2026-12-16T15:30:00Z",
                     "net_bps": 1e308,
                 },
                 {
@@ -941,6 +1010,7 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
                     "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
                     "classification": "TRUE_EARLY_META_TREND",
                     "alert_ts_utc": "2026-12-16T15:05:00Z",
+                    "eval_ts_utc": "2026-12-16T15:35:00Z",
                     "net_bps": 1e308,
                 },
             ]
@@ -989,27 +1059,29 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
     assert zrow["ofi_pressure"] == 0.0
 
     _, zero_recs = cockpit.build_post_alert_progress(
-        {
-            "records": [
-                {
-                    "symbol": "FLATZERO",
-                    "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-                    "side": "BUY",
-                    "classification": "TRUE_EARLY_META_TREND",
-                    "entry_price": "50.00",
-                    "net_bps": 0.0,
-                    "mark_to_horizon_net_bps": 99.0,
-                    "mfe_bps": 0.0,
-                    "full_horizon_mfe_bps": 99.0,
-                    "mae_bps": 0.0,
-                    "full_horizon_mae_bps": -99.0,
-                    "net_r_multiple": 0.0,
-                    "gross_r_multiple": 4.2,
-                    "alert_ts_utc": "2026-12-16T15:00:00Z",
-                    "eval_ts_utc": "2026-12-16T15:15:00Z",
-                }
-            ]
-        }
+        _seal_post_alert_doc(
+            {
+                "records": [
+                    {
+                        "symbol": "FLATZERO",
+                        "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+                        "side": "BUY",
+                        "classification": "TRUE_EARLY_META_TREND",
+                        "entry_price": "50.00",
+                        "net_bps": 0.0,
+                        "mark_to_horizon_net_bps": 99.0,
+                        "mfe_bps": 0.0,
+                        "full_horizon_mfe_bps": 99.0,
+                        "mae_bps": 0.0,
+                        "full_horizon_mae_bps": -99.0,
+                        "net_r_multiple": 0.0,
+                        "gross_r_multiple": 4.2,
+                        "alert_ts_utc": "2026-12-16T15:00:00Z",
+                        "eval_ts_utc": "2026-12-16T15:15:00Z",
+                    }
+                ]
+            }
+        )
     )
     zrec = zero_recs.to_dicts()[0]
     assert zrec["net_bps"] == 0.0
@@ -2102,7 +2174,7 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
     mix_days = sorted(cockpit._nyse_valid_days_set(2026, 2026))[:20]
     mix_recs = [
         {
-            "symbol": "NVDA",
+            "symbol": f"MIX{i:02d}",
             "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
             "classification": "TRUE_EARLY_META_TREND",
             "alert_ts_utc": f"{mix_days[i % 20].isoformat()}T15:00:00Z",
@@ -2122,6 +2194,7 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
     ]
     mix_doc = _seal_post_alert_doc(
         {
+            "generated_at_utc": "2026-06-01T00:00:00+00:00",
             "records": mix_recs,
         }
     )
@@ -2297,8 +2370,59 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
         assert s_inc.safety.protection_verified is False
         assert s_inc.safety.all_shares_protected is False
 
-    # P1-2: producer nested `tier0.live-lane-performance-manifest.v1` (`paper_only=False`)
+    # P1-2 + R5 P1-01: producer nested `live_lane_performance` paired with `per_lane` +
+    # sibling `lossless_coverage_manifest.json` certifies; live-only fails closed!
     r_prod = _seal_perf(
+        {
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "per_lane": {
+                "ALPACA_PAPER_1": {
+                    "paper_only": True,
+                    "live_execution_enabled": False,
+                    "ready": True,
+                },
+                "IBKR_DU_4002": {
+                    "paper_only": True,
+                    "live_execution_enabled": False,
+                    "ready": True,
+                    "unprotected_shares_count": 0,
+                    "all_shares_protected": True,
+                },
+            },
+            "live_lane_performance": {
+                "schema_version": "tier0.live-lane-performance-manifest.v1",
+                "paper_only": False,
+                "live_execution_enabled": False,
+                "unprotected_shares_count": 0,
+                "all_shares_protected": True,
+            },
+        },
+        tmp_path / "r4_p1_2_prod",
+    )
+    cov_p = r_prod / "manifests" / "lossless_coverage_manifest.json"
+    _write_json(
+        cov_p,
+        {
+            "schema_version": "tier0.paper-farm-lossless-coverage.v1",
+            "generated_at_utc": FIXED_NOW_UTC.isoformat(),
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "unprotected_shares_count": 0,
+            "all_shares_protected": True,
+        },
+    )
+    cov_p.with_name(f"{cov_p.name}.sha256").write_text(
+        f"{hashlib.sha256(cov_p.read_bytes()).hexdigest()}  {cov_p.name}\n", encoding="utf-8"
+    )
+    s_prod = cockpit.build_cockpit_snapshot(
+        data_root=r_prod, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert s_prod.safety.protection_verified is True
+    assert s_prod.safety.all_shares_protected is True
+    assert s_prod.safety.unprotected_shares_count == 0
+
+    r_live_only = _seal_perf(
         {
             "paper_only": True,
             "live_execution_enabled": False,
@@ -2310,14 +2434,13 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
                 "all_shares_protected": True,
             },
         },
-        tmp_path / "r4_p1_2_prod",
+        tmp_path / "r5_live_only",
     )
-    s_prod = cockpit.build_cockpit_snapshot(
-        data_root=r_prod, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    s_live_only = cockpit.build_cockpit_snapshot(
+        data_root=r_live_only, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
     )
-    assert s_prod.safety.protection_verified is True
-    assert s_prod.safety.all_shares_protected is True
-    assert s_prod.safety.unprotected_shares_count == 0
+    assert s_live_only.safety.protection_verified is False
+    assert s_live_only.safety.all_shares_protected is False
 
     # P1-3: 8 unprotected shares + `all_shares_protected=False` with incomplete lane preserved
     r_adv8 = _seal_perf(
@@ -2481,6 +2604,384 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
         (md / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
         msum = cockpit.load_pine_companion_summary(md)
         assert msum.passes_v2_contract is False, f"{m_name} unexpectedly passed!"
+
+    # Round 5 P1-01..13 & P2-01..02 isolated regression controls (folded into existing node_id)
+    import os as _os_r5
+    from unittest.mock import patch as _patch_r5
+
+    def _mk_cov_root(name: str, cov_doc: dict[str, Any] | None, perf_doc: dict[str, Any]) -> Path:
+        root = _seal_perf(perf_doc, tmp_path / name)
+        if cov_doc is not None:
+            cp = root / "manifests" / "lossless_coverage_manifest.json"
+            _write_json(cp, cov_doc)
+            cp.with_name(f"{cp.name}.sha256").write_text(
+                f"{hashlib.sha256(cp.read_bytes()).hexdigest()}  {cp.name}\n",
+                encoding="utf-8",
+            )
+        return root
+
+    # P1-01: Alpaca lane without coverage field + stale/missing sibling coverage fails closed
+    r_stale_cov = _mk_cov_root(
+        "r5_p1_01_stale_cov",
+        {
+            "generated_at_utc": (FIXED_NOW_UTC - timedelta(seconds=901)).isoformat(),
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "unprotected_shares_count": 0,
+            "all_shares_protected": True,
+        },
+        {
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "per_lane": {"ALPACA_PAPER_1": {"paper_only": True, "live_execution_enabled": False}},
+        },
+    )
+    assert (
+        cockpit.build_cockpit_snapshot(
+            data_root=r_stale_cov, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+        ).safety.protection_verified
+        is False
+    )
+
+    # P1-02: root vs summary conflict, list live_lane_performance, strict bools on status/ready
+    for b_idx, b_perf in enumerate(
+        (
+            {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "unprotected_shares_count": 8,
+                "per_lane": {
+                    "ALPACA_PAPER_1": {
+                        "paper_only": True,
+                        "ready": True,
+                        "unprotected_shares_count": 0,
+                    }
+                },
+                "summary": {"unprotected_shares_count": 0, "all_shares_protected": True},
+            },
+            {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "per_lane": {
+                    "ALPACA_PAPER_1": {
+                        "paper_only": True,
+                        "ready": True,
+                        "unprotected_shares_count": 0,
+                    }
+                },
+                "live_lane_performance": [{"unprotected_shares_count": 9}],
+            },
+            {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "per_lane": {
+                    "ALPACA_PAPER_1": {
+                        "paper_only": True,
+                        "ready": "false",
+                        "unprotected_shares_count": 0,
+                    }
+                },
+            },
+            {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "per_lane": {
+                    "ALPACA_PAPER_1": {
+                        "paper_only": True,
+                        "status_present": 0,
+                        "unprotected_shares_count": 0,
+                    }
+                },
+            },
+            {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "per_lane": {
+                    "ALPACA_PAPER_1": {
+                        "paper_only": True,
+                        "worker_verified": 0,
+                        "unprotected_shares_count": 0,
+                    }
+                },
+            },
+        )
+    ):
+        r_b = _mk_cov_root(f"r5_p1_02_{b_idx}", None, b_perf)
+        s_b = cockpit.build_cockpit_snapshot(
+            data_root=r_b, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+        )
+        assert s_b.safety.protection_verified is False
+        assert s_b.safety.all_shares_protected is False
+
+    # P1-03: sum distinct per-lane unprotected shares (3 + 5 = 8, not max=5)
+    r_sum8 = _mk_cov_root(
+        "r5_p1_03_sum8",
+        None,
+        {
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "per_lane": {
+                "lane_a": {
+                    "paper_only": True,
+                    "ready": True,
+                    "unprotected_shares_count": 3,
+                    "all_shares_protected": False,
+                },
+                "lane_b": {
+                    "paper_only": True,
+                    "ready": True,
+                    "unprotected_shares_count": 5,
+                    "all_shares_protected": False,
+                },
+            },
+        },
+    )
+    s_sum8 = cockpit.build_cockpit_snapshot(
+        data_root=r_sum8, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert s_sum8.safety.unprotected_shares_count == 8
+    assert s_sum8.safety.all_shares_protected is False
+
+    # P1-04 + P2-01 + P2-02: pinned dir_fd + O_NOFOLLOW + O_NONBLOCK + FIFO non-blocking rejection
+    open_calls_r5: list[tuple[Any, int, Any]] = []
+    orig_open_r5 = _os_r5.open
+
+    def _rec_open_r5(p: Any, flags: int, *args: Any, **kwargs: Any) -> int:
+        open_calls_r5.append((p, flags, kwargs.get("dir_fd")))
+        return orig_open_r5(p, flags, *args, **kwargs)
+
+    with _patch_r5.object(_os_r5, "open", _rec_open_r5):
+        s_pin = cockpit.load_pine_companion_summary(REPO_ROOT)
+    assert s_pin.passes_v2_contract is True
+    assert any(
+        d_fd is not None
+        and bool(fl & getattr(_os_r5, "O_NOFOLLOW", 0))
+        and bool(fl & getattr(_os_r5, "O_NONBLOCK", 0))
+        for _p, fl, d_fd in open_calls_r5
+    )
+
+    fifo_dir = tmp_path / "r5_fifo" / "manifests"
+    fifo_dir.mkdir(parents=True)
+    fifo_p = fifo_dir / "live_whole_market_movers_manifest.json"
+    _os_r5.mkfifo(str(fifo_p))
+    s_fifo = cockpit.build_cockpit_snapshot(
+        data_root=tmp_path / "r5_fifo", repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert s_fifo.ranker_df.height == 0
+
+    # P1-05: corrupt DuckDB redacts exception string & invalid entry_price returns N/A
+    leak_db_dir = tmp_path / "r5_p1_05_db" / "manifests"
+    leak_db_dir.mkdir(parents=True)
+    (leak_db_dir / "tv_half_auto_audit.duckdb").write_bytes(b"NOT_DUCKDB TEST-TOKEN-XYZ")
+    s_ldb = cockpit.build_cockpit_snapshot(
+        data_root=tmp_path / "r5_p1_05_db", repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert "TEST-TOKEN-XYZ" not in " ".join(s_ldb.safety.degraded_notices)
+    assert cockpit._format_valid_price_str("leak@example.com") == "N/A"
+    assert cockpit._format_valid_price_str("NaN") == "N/A"
+    assert cockpit._format_valid_price_str("124.50") == "124.50"
+
+    # P1-06..08: grading_mode, future generated_at_utc, holdout_contaminated, eval_ts, r_multiple
+    for bad_prov in (
+        {
+            "grading_mode": "FIT_PREWALL",
+            "records": [
+                {
+                    "symbol": "NVDA",
+                    "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+                    "classification": "TRUE_EARLY_META_TREND",
+                    "alert_ts_utc": "2026-12-16T15:00:00Z",
+                    "eval_ts_utc": "2026-12-16T15:30:00Z",
+                }
+            ],
+        },
+        {
+            "generated_at_utc": "2027-01-01T00:00:00+00:00",
+            "records": [
+                {
+                    "symbol": "NVDA",
+                    "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+                    "classification": "TRUE_EARLY_META_TREND",
+                    "alert_ts_utc": "2026-12-16T15:00:00Z",
+                    "eval_ts_utc": "2026-12-16T15:30:00Z",
+                }
+            ],
+        },
+        {
+            "compounding_tuning_signals": {"holdout_contaminated": True},
+            "records": [
+                {
+                    "symbol": "NVDA",
+                    "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+                    "classification": "TRUE_EARLY_META_TREND",
+                    "alert_ts_utc": "2026-12-16T15:00:00Z",
+                    "eval_ts_utc": "2026-12-16T15:30:00Z",
+                }
+            ],
+        },
+    ):
+        pr_bad, df_bad = cockpit.build_post_alert_progress(
+            _seal_post_alert_doc(bad_prov), now_utc=FIXED_NOW_UTC
+        )
+        assert df_bad.height == 0
+        assert all(p.promotion_gate_status == "INSUFFICIENT_SAMPLE" for p in pr_bad)
+
+    _, df_r5_r = cockpit.build_post_alert_progress(
+        _seal_post_alert_doc(
+            {
+                "records": [
+                    {
+                        "symbol": "STOP1",
+                        "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+                        "classification": "TRUE_EARLY_META_TREND",
+                        "alert_ts_utc": "2026-12-16T15:00:00Z",
+                        "eval_ts_utc": "2026-12-16T15:30:00Z",
+                        "mark_to_horizon_r_multiple": 4.5,
+                    },
+                    {
+                        "symbol": "CONF1",
+                        "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+                        "classification": "TRUE_EARLY_META_TREND",
+                        "alert_ts_utc": "2026-12-16T15:01:00Z",
+                        "eval_ts_utc": "2026-12-16T15:31:00Z",
+                        "r_multiple": -0.5,
+                        "net_r_multiple": 2.5,
+                    },
+                    {
+                        "symbol": "SUB60",
+                        "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+                        "classification": "TRUE_EARLY_META_TREND",
+                        "alert_ts_utc": "2026-12-16T15:02:00Z",
+                        "eval_ts_utc": "2026-12-16T15:02:10Z",
+                        "r_multiple": 1.0,
+                    },
+                ]
+            }
+        ),
+        now_utc=FIXED_NOW_UTC,
+    )
+    assert set(df_r5_r["symbol"].to_list()) == {"STOP1", "CONF1"}
+    r5_by_s = {r["symbol"]: r for r in df_r5_r.to_dicts()}
+    assert r5_by_s["STOP1"]["r_multiple"] is None
+    assert r5_by_s["CONF1"]["r_multiple"] is None
+
+    # P1-09..12 + P2-01: isolated witness Pine baseline + individual R5 mutations
+    r5_base_dir = tmp_path / "r5_pine_base"
+    (r5_base_dir / companion_rel).parent.mkdir(parents=True, exist_ok=True)
+    r5_base_pine = canon_pine
+    (r5_base_dir / companion_rel).write_text(r5_base_pine, encoding="utf-8")
+    (r5_base_dir / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+    assert cockpit.load_pine_companion_summary(r5_base_dir).passes_v2_contract is True
+
+    r5_pine_muts = (
+        (
+            "htf_if_selector_unshifted",
+            canon_pine.replace(
+                "    [r_all[idx_htf], st_d[idx_htf], ta.roc(close, 5)[idx_htf]]",
+                (
+                    "    if close > open\n"
+                    "        [r_all[idx_htf], st_d[idx_htf], ta.roc(close, 5)[idx_htf]]\n"
+                    "    else\n        [0.0, 0, 0.0]"
+                ),
+                1,
+            ),
+        ),
+        (
+            "htf_same_line_consumer",
+            canon_pine
+            + "\nfloat sm = request.security("
+            + "syminfo.tickerid, '60', close[idx_htf]) ; float y = sm\n",
+        ),
+        (
+            "mtf_if_taint",
+            canon_pine
+            + "\nbool ok = true\nif not htf_agree_long\n"
+            + "    ok := false\nraw_ign_long := ok and raw_ign_long\n",
+        ),
+        (
+            "mtf_series_bool_decl",
+            canon_pine + "\nseries bool go_now = htf_agree_long\nearly_ign_long := go_now\n",
+        ),
+        (
+            "card_tbl_method_cell",
+            canon_pine + "\nif barstate.islast\n    card.cell(0, 0, 'LEAK')\n",
+        ),
+        (
+            "vwap_alias_leak",
+            canon_pine + "\nfloat always_on = vwap_val\nplot(always_on, title='VW2')\n",
+        ),
+        (
+            "screener_zero_scale",
+            canon_pine.replace(
+                'plot(tv_rvol,             title="T0_TA14_RVOL_BURST",',
+                'plot(tv_rvol * 0.0,       title="T0_TA14_RVOL_BURST",',
+                1,
+            ),
+        ),
+        (
+            "extra_zero_plot",
+            canon_pine + "\nplot(0.0, title='ExtraZero')\n",
+        ),
+        (
+            "rvd_concat_1t",
+            canon_pine.replace(
+                (
+                    'string ltf_delta = timeframe.isseconds ? "1S" : '
+                    'timeframe.isintraday ? "1" : timeframe.isdaily ? "5" : "60"'
+                ),
+                'string ltf_delta = "1" + "T"',
+                1,
+            ),
+        ),
+        (
+            "sec_helper_1t",
+            canon_pine
+            + '\nf_tick() =>\n    "1T"\n'
+            + "float h1t = request.security(syminfo.tickerid, f_tick(), close[idx_htf])\n",
+        ),
+    )
+    for r5_name, r5_src in r5_pine_muts:
+        assert r5_src != canon_pine, r5_name
+        md = tmp_path / f"r5_mut_{r5_name}"
+        (md / companion_rel).parent.mkdir(parents=True, exist_ok=True)
+        (md / companion_rel).write_text(r5_src, encoding="utf-8")
+        (md / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+        assert cockpit.load_pine_companion_summary(md).passes_v2_contract is False, r5_name
+
+    # P1-13: midpoint count reconciliation & pct vs frac conflict
+    for bad_r5_mid in (
+        {
+            "total_events": 100,
+            "track1_blocked_n": 20,
+            "track2_evaluated_n": 10,
+            "opt_in_disabled_n": 100,
+        },
+        {
+            "total_events": 100,
+            "track2_evaluated_n": 10,
+            "strict_through_filled_n": 11,
+            "strict_fill_rate_pct": 50.0,
+        },
+        {
+            "total_events": 100,
+            "track2_evaluated_n": 10,
+            "at_or_through_filled_n": 0,
+            "at_or_through_fill_rate_pct": 60.0,
+        },
+        {
+            "total_events": 100,
+            "track2_evaluated_n": 10,
+            "strict_fill_rate_pct": 50.0,
+            "strict_fill_rate_frac": 0.9,
+        },
+    ):
+        assert (
+            cockpit._parse_midpoint_shadow_json(
+                {"schema_version": "tier0.w39-midpoint-passive-shadow.v1", "summary": bad_r5_mid},
+                "bad.json",
+            )
+            is None
+        )
 
 
 def _assert_w82_tv_upstream_catalog_fail_closed_with_explicit_repo_root(tmp_path: Path) -> None:
