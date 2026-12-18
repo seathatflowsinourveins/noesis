@@ -866,6 +866,59 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         )
     assert prio_err.value.response is not None and prio_err.value.response.status_code == 422
 
+    # R9-P2-1: Worker priority inspects nested HTTP cause chains (422 > ValueError; 403 > 422).
+    resp_bars_403 = Response()
+    resp_bars_403.status_code = 403
+
+    def _run_batched_worker_prio(side_effect, expected_exc):
+        obs_case = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+        sc_case = scanner.ExtremeMoverScanner(
+            observer=obs_case,
+            pin_symbols=("S000",),
+            data_client=SimpleNamespace(get_stock_bars=lambda *_a, **_k: {}),
+        )
+        with (
+            patch.object(scanner, "fetch_stock_bars_paginated", side_effect=side_effect),
+            pytest.raises(expected_exc) as caught,
+        ):
+            obs_case.call(
+                "sip",
+                5.0,
+                lambda _sc=sc_case: _sc._fetch_bars_batched(
+                    syms_batched, datetime.now(UTC), scanner.DataFeed.SIP, chunk_size=25
+                ),
+            )
+        return caught.value
+
+    def _bars_wrapped_422_plus_value_err(_dc, req, **_kw):
+        if "S000" in req.symbol_or_symbols:
+            raise ValueError("worker 0 schema error")
+        raise RequestsConnectionError(HTTPError("422 Unprocessable", response=resp_bars_422))
+
+    wrapped_422_err = _run_batched_worker_prio(
+        _bars_wrapped_422_plus_value_err, RequestsConnectionError
+    )
+    assert isinstance(wrapped_422_err.args[0], HTTPError)
+    assert wrapped_422_err.args[0].response.status_code == 422
+
+    def _bars_422_plus_wrapped_403(_dc, req, **_kw):
+        if "S000" in req.symbol_or_symbols:
+            raise HTTPError("422 Unprocessable", response=resp_bars_422)
+        cause_403 = HTTPError("403 Forbidden", response=resp_bars_403)
+        raise RequestsConnectionError("wrapped auth denial") from cause_403
+
+    wrapped_403_err = _run_batched_worker_prio(_bars_422_plus_wrapped_403, RequestsConnectionError)
+    assert isinstance(wrapped_403_err.__cause__, HTTPError)
+    assert wrapped_403_err.__cause__.response.status_code == 403
+
+    # R9-P2-2: KeyboardInterrupt propagates instead of being swallowed behind a sibling 422.
+    def _bars_422_plus_kbi(_dc, req, **_kw):
+        if "S000" in req.symbol_or_symbols:
+            raise HTTPError("422 Unprocessable", response=resp_bars_422)
+        raise KeyboardInterrupt("operator interrupt")
+
+    _run_batched_worker_prio(_bars_422_plus_kbi, KeyboardInterrupt)
+
 
 if __name__ == "__main__":
     _child(Path(sys.argv[1]), sys.argv[2], datetime.fromisoformat(sys.argv[3]))

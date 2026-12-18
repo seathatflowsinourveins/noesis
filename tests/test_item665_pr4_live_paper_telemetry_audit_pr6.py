@@ -4805,6 +4805,10 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         assert pa_acct.counters["markout_refresh_deferrals"] == prior_mk + 1
 
     # Post-fill get_account() fails closed through _reconcile_lane_observation on permanent errors.
+    def _with_cause(exc: BaseException, cause: BaseException) -> BaseException:
+        exc.__cause__ = cause
+        return exc
+
     for acct_idx, perm_acct_exc in enumerate(
         (
             _make_http_error(422),
@@ -4813,6 +4817,12 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
             APIError('{"message":"not found"}', http_error=_make_http_error(404)),
             requests.exceptions.ChunkedEncodingError("bad chunk"),
             requests.exceptions.SSLError("cert failed"),
+            _with_cause(TimeoutError("wrapped timeout from 403"), _make_http_error(403)),
+            TimeoutError(requests.exceptions.SSLError("cert failed")),
+            _with_cause(
+                APIError('{"message":"upstream 503"}', http_error=_make_http_error(503)),
+                APIError('{"message":"unprocessable"}', http_error=_make_http_error(422)),
+            ),
         )
     ):
         perm_dir = tmp_path / f"post_fill_perm_{acct_idx}"
@@ -4879,6 +4889,82 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
                     lane_deadline=time.monotonic() + 10.0,
                     run_parked_step=False,
                 )
+
+    # R9-P1-2: Mid-page & between-pages timeout wrappers with permanent causes fail closed.
+    def _assert_pass2_wrapped_perm_raises(
+        tag: str, broker: Any, wrapped_exc: BaseException
+    ) -> None:
+        assert not runner._is_reconcile_timeout_error(wrapped_exc)
+        assert not runner._is_deferrable_reconcile_error(wrapped_exc)
+        case_dir = tmp_path / f"p2_wrapped_perm_{tag}"
+        case_dir.mkdir()
+        pa_case = paper_farm.AlpacaPaperLane(
+            account="ALPACA_PA1",
+            trading_client=broker,
+            symbol_lock=paper_farm.CrossLaneSymbolLock(),
+            manifest_dir=case_dir,
+            paper_only=True,
+            live_execution_enabled=False,
+        )
+        _seed_reconcile_decisions_db(
+            pa_case.duckdb_path,
+            {
+                f"cid-case-{tag}": (
+                    "NVDA",
+                    "LONG",
+                    Decimal("120.00"),
+                    Decimal("120.00"),
+                    "RTH",
+                    "TREND_ALIGNED_LONG",
+                    Decimal("0.0"),
+                    Decimal("119.00"),
+                    now - timedelta(minutes=1),
+                )
+            },
+        )
+        with runner.open_bounded_duckdb(pa_case.duckdb_path) as con_case:
+            runner.ensure_tca_table(con_case)
+            runner.ensure_wire_table(con_case)
+            runner.ensure_parked_fills_table(con_case)
+        with monkeypatch.context() as mp_case:
+            mp_case.setattr(runner, "reconcile_fills", real_reconcile_fills)
+            with pytest.raises(type(wrapped_exc)):
+                runner._reconcile_lane_observation(
+                    pa_case,
+                    shared_data,
+                    lane_deadline=time.monotonic() + 30.0,
+                    run_parked_step=False,
+                )
+
+    for mid_idx, mid_perm_exc in enumerate(
+        (
+            _with_cause(requests.exceptions.ReadTimeout("mid 403"), _make_http_error(403)),
+            _with_cause(TimeoutError("mid 401"), _make_http_error(401)),
+        )
+    ):
+
+        class _MidPagePermBroker(_Pass2MidParkedTimeoutBroker):
+            def __init__(self, exc_to_raise: BaseException) -> None:
+                self._exc_to_raise = exc_to_raise
+
+            def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+                if oid == "ord-mid-timeout":
+                    raise self._exc_to_raise
+                return super().get_order_by_id(oid, _req)
+
+        _assert_pass2_wrapped_perm_raises(
+            f"mid_{mid_idx}", _MidPagePermBroker(mid_perm_exc), mid_perm_exc
+        )
+
+    bp_perm_exc = _with_cause(requests.exceptions.Timeout("bp 422"), _make_http_error(422))
+
+    class _BetweenPagesPermBroker(_Pass2BetweenPagesTimeoutBroker):
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token"):
+                raise bp_perm_exc
+            return super().get(_path, params)
+
+    _assert_pass2_wrapped_perm_raises("bp_422", _BetweenPagesPermBroker(), bp_perm_exc)
 
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(

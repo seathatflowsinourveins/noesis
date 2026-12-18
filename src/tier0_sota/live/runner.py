@@ -931,6 +931,8 @@ def _is_deferrable_markout_error(exc: BaseException) -> bool:
 
     Permanent 4xx (400/404/422) and auth (401/403) are never swallowed.
     """
+    if _has_permanent_reconcile_cause(exc):
+        return False
     if isinstance(exc, TimeoutError):
         return True
     if isinstance(exc, ObserverRequestException):
@@ -1510,9 +1512,38 @@ def _is_fail_closed_auth_error(exc: BaseException) -> bool:
     return _http_status_code(exc) in {401, 403}
 
 
+def _has_permanent_reconcile_cause(exc: BaseException) -> bool:
+    """Return True if ``exc`` or its explicit cause/arg chain holds a permanent failure."""
+    chain: list[BaseException] = [exc]
+    seen_ids: set[int] = set()
+    while chain:
+        cur = chain.pop()
+        if id(cur) in seen_ids:
+            continue
+        seen_ids.add(id(cur))
+        if any(
+            cls.__name__ in {"SSLError", "ChunkedEncodingError", "ContentDecodingError"}
+            for cls in type(cur).__mro__
+        ):
+            return True
+        cur_status = _http_status_code(cur)
+        if cur_status is None:
+            raw_code = getattr(cur, "status_code", None)
+            if raw_code is None:
+                raw_code = getattr(getattr(cur, "response", None), "status_code", None)
+            if isinstance(raw_code, int) and not isinstance(raw_code, bool):
+                cur_status = raw_code
+        if cur_status is not None and not (cur_status == 429 or 500 <= cur_status <= 599):
+            return True
+        if cur.__cause__ is not None:
+            chain.append(cur.__cause__)
+        chain.extend(arg for arg in cur.args if isinstance(arg, BaseException))
+    return False
+
+
 def _is_reconcile_timeout_error(exc: BaseException) -> bool:
     """Return True when ``exc`` is a pure observer/requests timeout (never HTTP 4xx/5xx)."""
-    if _http_status_code(exc) is not None:
+    if _http_status_code(exc) is not None or _has_permanent_reconcile_cause(exc):
         return False
     if isinstance(exc, TimeoutError):
         return True
@@ -1530,29 +1561,8 @@ def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> boo
     (InvalidURL, MissingSchema, InvalidSchema, URLRequired, JSONDecodeError, etc.) stay
     strictly fail-closed.
     """
-    if any(
-        cls.__name__ in {"SSLError", "ChunkedEncodingError", "ContentDecodingError"}
-        for cls in type(exc).__mro__
-    ):
+    if _has_permanent_reconcile_cause(exc):
         return False
-    chain: list[BaseException] = [exc]
-    seen_ids: set[int] = set()
-    while chain:
-        cur = chain.pop()
-        if id(cur) in seen_ids:
-            continue
-        seen_ids.add(id(cur))
-        if any(
-            cls.__name__ in {"SSLError", "ChunkedEncodingError", "ContentDecodingError"}
-            for cls in type(cur).__mro__
-        ):
-            return False
-        cur_status = _http_status_code(cur)
-        if cur_status is not None and not (cur_status == 429 or 500 <= cur_status <= 599):
-            return False
-        if cur.__cause__ is not None:
-            chain.append(cur.__cause__)
-        chain.extend(arg for arg in cur.args if isinstance(arg, BaseException))
     status = _http_status_code(exc)
     if status is None:
         if isinstance(exc, (TimeoutError, ConnectionError)):
@@ -1567,7 +1577,7 @@ def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> boo
 
 def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
     """Return True when a best-effort reconcile fault may defer without aborting observe."""
-    if _is_fail_closed_auth_error(exc):
+    if _is_fail_closed_auth_error(exc) or _has_permanent_reconcile_cause(exc):
         return False
     if isinstance(exc, TimeoutError):
         return True

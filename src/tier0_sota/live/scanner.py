@@ -795,7 +795,7 @@ def _is_transient_trf_error(exc: BaseException) -> bool:
     )
 
 
-def _worker_error_rank(exc: BaseException) -> int:
+def _single_exception_rank(exc: BaseException) -> int:
     code = _http_exc_status_code(exc)
     if code in (401, 403):
         return 0
@@ -804,6 +804,24 @@ def _worker_error_rank(exc: BaseException) -> int:
     if not _is_transient_trf_error(exc):
         return 2
     return 3
+
+
+def _worker_error_rank(exc: BaseException) -> int:
+    stack: list[BaseException] = [exc]
+    seen: set[int] = set()
+    best = 3
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        best = min(best, _single_exception_rank(cur))
+        if best == 0:
+            return 0
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        stack.extend(arg for arg in cur.args if isinstance(arg, BaseException))
+    return best
 
 
 def _prioritized_worker_error(
@@ -877,6 +895,9 @@ class ObserverCycle:
             return result
         except Exception as exc:
             self.status[name] = "timeout" if isinstance(exc, Timeout) else "unavailable"
+            raise
+        except BaseException:
+            self.status[name] = "unavailable"
             raise
         finally:
             self.timings[name] = time.monotonic() - started
@@ -7852,7 +7873,7 @@ class ExtremeMoverScanner:
                 for fut in futs:
                     try:
                         batches.append(fut.result())
-                    except BaseException as exc:
+                    except Exception as exc:
                         errors.append(exc)
                 if (worker_exc := _prioritized_worker_error(errors, self.observer)) is not None:
                     raise worker_exc
@@ -7928,7 +7949,7 @@ class ExtremeMoverScanner:
             for fut in futs:
                 try:
                     merged.update(fut.result())
-                except BaseException as exc:
+                except Exception as exc:
                     errors.append(exc)
             if (worker_exc := _prioritized_worker_error(errors, self.observer)) is not None:
                 raise worker_exc
