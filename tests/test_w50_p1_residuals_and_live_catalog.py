@@ -973,6 +973,54 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
             out_dir=tmp_path / "bare_out",
         )
 
+    # (6) _stage_validated_decision11_batch rejects legacy qty=999 prior store,
+    #     resolve_or_stage_symbol_alert requires paper_only=True & valid BUY/SELL stop order,
+    #     and --ingest-decision11 unreceipted rejects duplicate JSON keys & 9p movers_path.
+    d11_bad_dir = tmp_path / "r3_d11_bad_prior"
+    d11_bad_dir.mkdir()
+    d11_staged = d11_bad_dir / "staged_tv_presets.json"
+    d11_staged.write_text(
+        json.dumps({"presets": [{"alert_id": "b" * 16, "qty": 999, "semi_auto_confirmed": True}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="qty=1"):
+        bridge._stage_validated_decision11_batch(
+            [({"accepted": True}, {**bridge.validate_tv_alert_payload(real_alert, venue="IBKR")})],
+            staged_path=d11_staged,
+        )
+    assert not (d11_bad_dir / "tv_half_auto_audit.duckdb").exists()
+
+    no_paper_dir = tmp_path / "r3_no_paper_resolve"
+    no_paper_dir.mkdir()
+    valid_p = bridge.validate_tv_alert_payload(real_alert, venue="IBKR")
+    bad_p = {**valid_p}
+    bad_p.pop("paper_only", None)
+    (no_paper_dir / "staged_tv_presets.json").write_text(
+        json.dumps({"presets": [bad_p]}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="not found"):
+        bridge.resolve_or_stage_symbol_alert(
+            valid_p["alert_id"],
+            staged_path=no_paper_dir / "staged_tv_presets.json",
+            watchlist_path=tmp_path / "no_wl.json",
+        )
+
+    dup_movers = tmp_path / "r3_dup_movers.json"
+    dup_movers.write_text('{"entries": [], "entries": []}', encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "stdin", io.StringIO(json.dumps({"event_id": "x"})))
+        with pytest.raises(ValueError, match="Duplicate JSON key"):
+            bridge.main(
+                [
+                    "--ingest-decision11",
+                    "-",
+                    "--movers-path",
+                    str(dup_movers),
+                    "--intake-db-path",
+                    str(tmp_path / "d11_dup.duckdb"),
+                ]
+            )
+
     # CLI `--validate-display-alert` and `--ingest-stdin` handle display alerts read-only
     # without writing staged_tv_presets.json or DuckDB.
     staged_file = tmp_path / "should_not_exist_staged.json"

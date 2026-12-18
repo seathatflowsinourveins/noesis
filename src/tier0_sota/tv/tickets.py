@@ -11667,14 +11667,19 @@ def main() -> None:
         if (
             isinstance(_m_cli, Mapping)
             and _m_cli.get("schema_version") == "tier0.whole-market-movers.v2"
-            and isinstance(_m_cli.get("generated_at_utc"), str)
         ):
-            _g_raw = str(_m_cli["generated_at_utc"])
+            _g_raw = _m_cli.get("generated_at_utc")
+            if not isinstance(_g_raw, str) or not _g_raw.strip():
+                raise ValueError("v2 movers manifest missing generated_at_utc")
             _g_norm = f"{_g_raw[:-1]}+00:00" if _g_raw.endswith(("Z", "z")) else _g_raw
             _g_dt_raw = datetime.fromisoformat(_g_norm)
             if _g_dt_raw.tzinfo is None:
                 raise ValueError(f"Movers manifest generated_at_utc must be tz-aware: {_g_raw!r}")
-            _age_s = (datetime.now(UTC) - _g_dt_raw.astimezone(UTC)).total_seconds()
+            from tier0_sota.tv import publisher as _tv_pub
+
+            _age_s = (
+                _tv_pub._wall_now().astimezone(UTC) - _g_dt_raw.astimezone(UTC)
+            ).total_seconds()
             if _age_s > 86_400.0 or _age_s < -300.0:
                 raise ValueError(
                     f"Refusing stale or future v2 movers manifest generated_at_utc={_g_raw!r}"

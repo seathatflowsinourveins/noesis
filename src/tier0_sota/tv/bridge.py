@@ -1345,12 +1345,12 @@ def _validate_existing_staged_preset_row(item: Any) -> dict[str, Any]:
             f"Pre-existing staged preset {aid} violates semi_auto_confirmed=False lock"
         )
     if (
-        item.get("paper_only") is False
-        or item.get("live_execution_enabled") is True
-        or item.get("order_eligible") is True
+        ("paper_only" in item and item.get("paper_only") is not True)
+        or ("live_execution_enabled" in item and item.get("live_execution_enabled") is not False)
+        or ("order_eligible" in item and item.get("order_eligible") is not False)
     ):
         raise ValueError(f"Pre-existing staged preset {aid} violates paper-only safety lock")
-    if item.get("bar_confirmed") is False:
+    if "bar_confirmed" in item and item.get("bar_confirmed") is not True:
         raise ValueError(f"Pre-existing staged preset {aid} violates bar_confirmed lock")
     refuse_live_endpoints(item)
     _validate_strict_json_value(item, path=f"$.presets[{aid}]")
@@ -2473,6 +2473,8 @@ def prune_and_archive_staged_presets(
         "EXECUTED_ARCHIVED": 0,
         "LEGACY_PRUNED": 0,
     }
+    _require_native_bridge_path(staged_path)
+    _require_native_bridge_path(eff_duckdb)
     with _staged_file_lock(staged_path):
         if not staged_path.is_file():
             return {
@@ -2493,8 +2495,11 @@ def prune_and_archive_staged_presets(
             }
 
         try:
-            raw_doc = json.loads(staged_path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
+            raw_doc = _loads_strict_json(
+                _read_regular_bytes_nofollow(staged_path).decode("utf-8"),
+                preserve_decimal_floats=False,
+            )
+        except (OSError, UnicodeDecodeError, ValueError) as exc:
             raise ValueError(
                 f"Unable to read staged presets manifest {staged_path}: {exc}"
             ) from exc
@@ -3425,9 +3430,9 @@ def resolve_or_stage_symbol_alert(
         if row.get("semi_auto_confirmed") is not False:
             return False
         if (
-            row.get("paper_only") is False
-            or row.get("live_execution_enabled") is True
-            or row.get("order_eligible") is True
+            row.get("paper_only") is not True
+            or row.get("live_execution_enabled") is not False
+            or row.get("order_eligible") is not False
         ):
             return False
         if row.get("bar_confirmed") is not True:
@@ -3451,6 +3456,11 @@ def resolve_or_stage_symbol_alert(
             or float(tp) <= 0.0
             or float(sp) <= 0.0
         ):
+            return False
+        side_norm = str(row.get("side") or "").strip().upper()
+        if side_norm == "BUY" and float(sp) >= float(tp):
+            return False
+        if side_norm == "SELL" and float(sp) <= float(tp):
             return False
         try:
             refuse_live_endpoints(row)
@@ -7317,11 +7327,15 @@ def _stage_validated_decision11_batch(
     """
     if not items:
         return []
+    _require_native_bridge_path(staged_path)
+    audit_db = _resolve_tv_audit_duckdb_path(staged_path)
+    _require_native_bridge_path(audit_db)
     prepared_items: list[tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]] = []
     for res, preset in items:
         aid = str(preset.get("alert_id") or "").strip()
         if not aid:
             raise ValueError("Staged preset must carry a stable non-empty alert_id")
+        _validate_strict_json_value(preset, path=f"$.preset[{aid}]")
         contract = extract_active_preset_contract(preset, input_form="tv_decision11_intake")
         prepared_items.append((res, aid, dict(preset), contract))
 
@@ -7329,27 +7343,23 @@ def _stage_validated_decision11_batch(
     with _staged_file_lock(staged_path):
         existing: Mapping[str, Any] = {}
         if _assert_regular_if_present(staged_path, label="staged preset file"):
-            loaded = json.loads(_read_regular_bytes_nofollow(staged_path).decode("utf-8"))
+            loaded = _loads_strict_json(
+                _read_regular_bytes_nofollow(staged_path).decode("utf-8"),
+                preserve_decimal_floats=False,
+            )
             if not isinstance(loaded, Mapping):
                 raise ValueError(f"Staged preset file must be a JSON object: {staged_path}")
             existing = loaded
         merged_presets: dict[str, Any] = {}
-        legacy_idx = 0
         raw_existing_presets = existing.get("presets")
         if raw_existing_presets is not None and not isinstance(raw_existing_presets, list):
             raise ValueError(f"Staged preset file 'presets' must be a list: {staged_path}")
         if isinstance(raw_existing_presets, list):
             for item in raw_existing_presets:
-                if not isinstance(item, Mapping):
-                    continue
-                item_aid = str(item.get("alert_id") or "").strip()
-                key = item_aid if item_aid else f"__legacy_{legacy_idx}"
-                if not item_aid:
-                    legacy_idx += 1
-                merged_presets[key] = dict(item)
+                validated_item = _validate_existing_staged_preset_row(item)
+                merged_presets[str(validated_item["alert_id"])] = validated_item
 
-        staged_json_ids: set[str] = {k for k in merged_presets if not k.startswith("__legacy_")}
-        audit_db = _resolve_tv_audit_duckdb_path(staged_path)
+        staged_json_ids: set[str] = set(merged_presets.keys())
         active_audit_ids, archived_audit_ids, pending_pub_ids = _load_audit_staged_state(audit_db)
         stale_pending = sorted(pending_pub_ids & (staged_json_ids | archived_audit_ids))
         if stale_pending:
@@ -7371,14 +7381,28 @@ def _stage_validated_decision11_batch(
             return []
 
         raw_contracts = existing.get("preset_contracts_by_alert_id")
-        merged_contracts: dict[str, Any] = (
-            {str(k): v for k, v in raw_contracts.items()}
-            if isinstance(raw_contracts, Mapping)
-            else {}
-        )
+        merged_contracts: dict[str, Any] = {}
+        if raw_contracts is not None:
+            if not isinstance(raw_contracts, Mapping):
+                raise ValueError("Existing preset_contracts_by_alert_id must be a mapping")
+            for k, v in raw_contracts.items():
+                _validate_strict_json_value(v, path=f"$.contracts[{k}]")
+                merged_contracts[str(k)] = v
         for _, aid, p_dict, contract in to_stage:
             merged_presets[aid] = p_dict
             merged_contracts[aid] = contract
+
+        merged_doc = {
+            "schema_version": "tier0.staged-tv-presets.v1",
+            "updated_at_utc": datetime.now(UTC).isoformat(),
+            "paper_only": True,
+            "semi_auto_confirmed": False,
+            "live_execution_enabled": False,
+            "presets": list(merged_presets.values()),
+            "preset_contracts_by_alert_id": merged_contracts,
+        }
+        _validate_strict_json_value(merged_doc, path="$")
+        json.dumps(merged_doc, allow_nan=False)
 
         batch_aids = [aid for _, aid, _, _ in to_stage]
         # Durable two-phase commit: record pending intent, commit DuckDB audit + Parquet, atomically
@@ -7391,18 +7415,7 @@ def _stage_validated_decision11_batch(
             status="ACTIVE_STAGED",
             input_form="tv_decision11_intake",
         )
-        _atomic_write_json(
-            staged_path,
-            {
-                "schema_version": "tier0.staged-tv-presets.v1",
-                "updated_at_utc": datetime.now(UTC).isoformat(),
-                "paper_only": True,
-                "semi_auto_confirmed": False,
-                "live_execution_enabled": False,
-                "presets": list(merged_presets.values()),
-                "preset_contracts_by_alert_id": merged_contracts,
-            },
-        )
+        _atomic_write_json(staged_path, merged_doc)
         _clear_staged_publications_pending(audit_db, batch_aids)
         for res, _, p_dict, _ in to_stage:
             res["staged_alert_id"] = p_dict["alert_id"]
@@ -7913,16 +7926,27 @@ def main(argv: Sequence[str] | None = None) -> None:
         envelopes = raw_obj if isinstance(raw_obj, list) else [raw_obj]
         if not envelopes:
             raise ValueError("Empty unreceipted Decision-11 envelope batch refused")
-        eff_movers = (
-            json.loads(_read_regular_bytes_nofollow(a.movers_path).decode("utf-8"))
-            if a.movers_path is not None
-            else None
-        )
-        eff_standalone = (
-            json.loads(_read_regular_bytes_nofollow(a.ranking_path).decode("utf-8"))
-            if a.ranking_path is not None
-            else None
-        )
+        _require_native_bridge_path(resolve_decision11_intake_db_path(a.intake_db_path))
+        if eff_staged is not None:
+            _require_native_bridge_path(eff_staged)
+        if a.release_dir is not None:
+            _require_native_bridge_path(a.release_dir)
+        if a.movers_path is not None:
+            _require_native_bridge_path(a.movers_path)
+            eff_movers = _loads_strict_json(
+                _read_regular_bytes_nofollow(a.movers_path).decode("utf-8"),
+                preserve_decimal_floats=False,
+            )
+        else:
+            eff_movers = None
+        if a.ranking_path is not None:
+            _require_native_bridge_path(a.ranking_path)
+            eff_standalone = _loads_strict_json(
+                _read_regular_bytes_nofollow(a.ranking_path).decode("utf-8"),
+                preserve_decimal_floats=False,
+            )
+        else:
+            eff_standalone = None
         embedded_r = (
             eff_movers["grand_market_ranking"]
             if isinstance(eff_movers, Mapping)
@@ -7930,14 +7954,16 @@ def main(argv: Sequence[str] | None = None) -> None:
             else None
         )
         eff_ranking = embedded_r if embedded_r is not None else eff_standalone
-        eff_cal_bytes = (
-            _read_regular_bytes_nofollow(a.calibration_pin)
-            if a.calibration_pin is not None
-            else None
-        )
-        eff_cal_pin = (
-            json.loads(eff_cal_bytes.decode("utf-8")) if eff_cal_bytes is not None else None
-        )
+        if a.calibration_pin is not None:
+            _require_native_bridge_path(a.calibration_pin)
+            eff_cal_bytes = _read_regular_bytes_nofollow(a.calibration_pin)
+            eff_cal_pin = _loads_strict_json(
+                eff_cal_bytes.decode("utf-8"),
+                preserve_decimal_floats=False,
+            )
+        else:
+            eff_cal_bytes = None
+            eff_cal_pin = None
 
         eff_retained_acq: Mapping[str, Any] | None = None
         if retained_acq is not None:
