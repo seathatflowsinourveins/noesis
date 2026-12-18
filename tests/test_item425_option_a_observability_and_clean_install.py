@@ -8,6 +8,7 @@ logrotate and tmp-prune units, the tmpfs guard status and the TradingView sync r
 from __future__ import annotations
 
 import contextlib
+import copy
 import errno
 import getpass
 import hashlib
@@ -2157,9 +2158,12 @@ def _reject_non_finite(constant: str) -> Any:
     raise ValueError(f"non-finite JSON constant {constant}")
 
 
-def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attribution() -> None:
-    text = DASHBOARD.read_text(encoding="utf-8")
-    dashboard = json.loads(text, parse_constant=_reject_non_finite)
+def _validate_genai_dashboard(
+    dashboard: dict[str, Any],
+    raw_text: str,
+    records: dict[str, str],
+    fixtures: dict[str, Any],
+) -> None:
     assert dashboard["uid"] == "tier0-genai-observability"
     assert dashboard["schemaVersion"] == 39
 
@@ -2177,22 +2181,49 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
     # Grafana core panels on the provisioned Prometheus datasource: no plugin, no HTML or JS.
     top_panels = dashboard["panels"]
     panels: list[dict[str, Any]] = []
+
+    def _collect_children(children: list[dict[str, Any]], depth: int) -> None:
+        for child in children:
+            assert child["type"] != "row", f"nested row not allowed: {child['id']}"
+            assert not child.get("panels"), f"nested panels not allowed on {child['id']}"
+            panels.append(child)
+            if depth > 1:
+                raise AssertionError(f"unexpected nesting depth {depth}")
+
     for panel in top_panels:
         panels.append(panel)
         if panel["type"] == "row":
-            panels.extend(panel.get("panels", []))
+            _collect_children(panel.get("panels", []), depth=1)
+        else:
+            assert not panel.get("panels"), f"non-row panel carries children: {panel['id']}"
+
     assert {panel["type"] for panel in panels} <= {"row", "stat", "timeseries", "bargauge"}
     assert len({panel["id"] for panel in panels}) == len(panels)
     for forbidden in ("<script", "<iframe", "javascript:", '"type": "text"', "__inputs", "/Users/"):
-        assert forbidden not in text
+        assert forbidden not in raw_text
+
+    # Exact top-level and collapsed row membership, types, orientations, and visible targets.
+    expected_top_ids = {100, 101, 102, 103, 104, 105, 106, 107, 108, 109, 110, 111, 21, 1}
+    assert {panel["id"] for panel in top_panels} == expected_top_ids
+    by_id = {panel["id"]: panel for panel in panels}
+    for row_id in (100, 107):
+        assert by_id[row_id]["type"] == "row"
+        assert by_id[row_id]["collapsed"] is False
+        assert by_id[row_id].get("panels", []) == []
+    assert by_id[21]["type"] == "row" and by_id[21]["collapsed"] is True
+    assert {child["id"] for child in by_id[21]["panels"]} == {22, 23, 24, 25, 26, 27}
+    assert by_id[1]["type"] == "row" and by_id[1]["collapsed"] is True
+    expected_batch_ids = {2, 3, 4, 5, 6, 7, 9, 10, 11, 13, 14, 16, 17, 19, 20}
+    assert {child["id"] for child in by_id[1]["panels"]} == expected_batch_ids
+
+    expected_bargauge_ids = {105, 106, 108, 110, 111, 14}
+    assert {p["id"] for p in panels if p["type"] == "bargauge"} == expected_bargauge_ids
+    assert {p["id"] for p in panels if p["type"] == "timeseries"} == {109}
+    for bg_id in expected_bargauge_ids:
+        assert by_id[bg_id]["options"]["orientation"] == "horizontal"
+        assert by_id[bg_id]["options"]["displayMode"] == "basic"
+
     exprs: list[str] = []
-    rules = yaml.safe_load((REPO_ROOT / "docker/prometheus_rules.yml").read_text("utf-8"))
-    records = {
-        rule["record"]: rule["expr"]
-        for group in rules["groups"]
-        for rule in group["rules"]
-        if "record" in rule
-    }
     assert all("vector(0)" not in expr for expr in records.values())
     strict_5m_ids = {6, 7, 22, 23, 24, 25, 26, 27}
     for panel in panels:
@@ -2209,7 +2240,9 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
             "result": {"text": "unavailable", "color": "gray"},
         }
         assert defaults["mappings"][1]["options"]["0"]["color"] == "purple"
+        assert panel["targets"], panel["title"]
         for target in panel["targets"]:
+            assert not target.get("hide"), f"hidden target on panel {panel['id']}"
             exprs.append(target["expr"])
             assert "vector(0)" not in target["expr"]
             assert "rate(" not in target["expr"], panel["title"]
@@ -2218,7 +2251,6 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
                 assert record in records
                 assert target["expr"] == f"{record} and (time() - timestamp({record}) < 60)"
                 assert target["instant"] and target["legendFormat"]
-                assert not target.get("hide")
                 continue
             recording_refs = re.findall(r"\btier0:gen_ai_[a-z0-9_]+\b", target["expr"])
             if recording_refs:
@@ -2226,9 +2258,11 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
                     assert rec_name in records, rec_name
                     assert "last_over_time(" in records[rec_name], rec_name
                 continue
-            if "otelcol_exporter_sent_metric_points_total" in target["expr"]:
-                assert "increase(" in target["expr"], panel["title"]
-                assert not target.get("hide")
+            if panel["id"] == 109:
+                expected_109 = (
+                    "sum by (exporter) (increase(otelcol_exporter_sent_metric_points_total[5m]))"
+                )
+                assert target["expr"] == expected_109
                 continue
             assert re.search(r"\b(gen_ai_client_|tier0_genai_)", target["expr"]), panel["title"]
             # Short-lived series may have just one stored sample or span multiple calls.
@@ -2259,7 +2293,6 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
     } <= titles
     assert {var["name"] for var in dashboard["templating"]["list"]} == {"model", "framework"}
 
-    by_id = {panel["id"]: panel for panel in panels}
     assert "missing instance" in by_id[2]["description"]
     assert "Multiple invocations can share an instance" in by_id[2]["description"]
     for panel_id in (3, 4, 5):
@@ -2300,7 +2333,6 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
         assert " / 300" in record and "exported_instance" in record
         assert ("cost_usage_USD" in record) == (index == 23)
         assert ("token_usage" in record) == (index != 23)
-    fixtures = yaml.safe_load((REPO_ROOT / "docker/prometheus_genai.test.yml").read_text("utf-8"))
     for index, kind in ((26, "ttfm"), (27, "e2e")):
         assert by_id[index]["fieldConfig"]["defaults"]["unit"] == "ms"
         assert "one sum series" in by_id[index]["description"]
@@ -2323,11 +2355,43 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
                 assert results["35m30s"] == results["41m30s"] == results["47m30s"] == []
                 assert results["53m30s"] == results["5m30s"] != []
 
-    # Wave 95 Operate-Mode Power-Sources layout invariants:
-    # 1) 5m Native CLI & legacy batch rows stay collapsed (zero "unavailable" slabs above fold).
-    assert by_id[21]["type"] == "row" and by_id[21]["collapsed"] is True
-    assert {child["id"] for child in by_id[21]["panels"]} == {22, 23, 24, 25, 26, 27}
-    assert by_id[1]["type"] == "row" and by_id[1]["collapsed"] is True
+    # Bind 24h qualifying key-maxima & presence rules to prometheus_genai.test.yml controls
+    # (single export excluded, shared instance keeps max/last, resets excluded, broad presence).
+    fixture_by_name = {case["name"]: case for case in fixtures["tests"]}
+    for case_name, exp_cost, exp_presence in (
+        ("batch scope one timestamped export supplies snapshots only", [], []),
+        (
+            "batch scope reversed calls share an instance and historical rules exclude resets",
+            [],
+            [],
+        ),
+        ("batch scope missing instance still forms a group and contributes to presence", [], [1]),
+        ("batch scope another scope contributes to presence but neither maximum", [], [1]),
+    ):
+        tests_map = {
+            row["expr"]: [s["value"] for s in row["exp_samples"]]
+            for row in fixture_by_name[case_name]["promql_expr_test"]
+        }
+        assert tests_map["tier0:gen_ai_client_cost_usd_last_24h"] == exp_cost
+        assert tests_map["tier0:gen_ai_eval_series_present_24h"] == exp_presence
+    shared_map = {
+        row["expr"]: [s["value"] for s in row["exp_samples"]]
+        for row in fixture_by_name[
+            "batch scope two calls share an instance and only the last contributes"
+        ]["promql_expr_test"]
+    }
+    assert shared_map["tier0:gen_ai_client_cost_usd_last_24h"] == [7]
+    assert shared_map["tier0:gen_ai_eval_series_present_24h"] == [1]
+
+    # Wave 95 Operate-Mode invariants:
+    # 1) Collapsed legacy interval panels strictly preserve [$__interval] & 5m interval.
+    for legacy_interval_id in (9, 10, 11, 13, 16, 17, 19, 20):
+        legacy_panel = by_id[legacy_interval_id]
+        assert legacy_panel["interval"] == "5m", legacy_interval_id
+        for target in legacy_panel["targets"]:
+            assert "[$__interval]" in target["expr"], (legacy_interval_id, target["expr"])
+            assert "[$__range]" not in target["expr"], (legacy_interval_id, target["expr"])
+            assert "[30d]" not in target["expr"], (legacy_interval_id, target["expr"])
     # 2) Above-the-fold KPI cards sit on one 4x6 row with non-truncating titles at 1280x800.
     kpi_ids = (101, 102, 103, 104)
     assert [by_id[pid]["gridPos"] for pid in kpi_ids] == [
@@ -2336,9 +2400,30 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
         {"h": 4, "w": 6, "x": 12, "y": 1},
         {"h": 4, "w": 6, "x": 18, "y": 1},
     ]
-    for pid in kpi_ids:
+    for pid in (101, 102, 103, 104, 105, 106, 108, 109, 110, 111):
         assert len(by_id[pid]["title"]) <= 28, by_id[pid]["title"]
-    # 3) All 4 local Power-Source portal links are exposed in the native Grafana links bar.
+    # 3) Honest coverage, snapshot, and collector-gap semantics on panels 101..111.
+    for pid in (101, 105):
+        desc = by_id[pid]["description"]
+        assert "per-key" in desc and "maxima" in desc and "zero resets" in desc
+    assert "missing exported_instance" in by_id[102]["description"]
+    assert "spend maxima" in by_id[102]["description"]
+    for pid in (103, 104, 106, 108, 110, 111):
+        desc_low = by_id[pid]["description"].lower()
+        assert "latest" in desc_low and "snapshot" in desc_low, pid
+    assert "before observation deduplication" in by_id[104]["description"]
+    assert "pre-deduplication" in by_id[111]["description"]
+    for pid in (106, 110):
+        assert "cache subsets" in by_id[pid]["description"]
+    assert "measured zeros" in by_id[108]["description"]
+    p109 = by_id[109]
+    assert len(p109["targets"]) == 1
+    assert p109["fieldConfig"]["defaults"]["custom"]["spanNulls"] is False
+    assert "extrapolates" in p109["description"]
+    assert "spanNulls: false" in p109["description"]
+    assert "no rate extrapolation" not in p109["description"].lower()
+    assert "continuous collector delivery" not in p109["description"].lower()
+    # 4) All 4 local Power-Source portal links are exposed in the native Grafana links bar.
     for expected_url in (
         "http://127.0.0.1:20128/dashboard/analytics",
         "http://127.0.0.1:20128/dashboard/providers",
@@ -2346,7 +2431,7 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
         "http://127.0.0.1:3001/d/tier0-order-presets-momentum",
     ):
         assert expected_url in link_urls, expected_url
-    # 4) Zero overlapping gridPos boxes across visible top panels and each collapsed row.
+    # 5) Zero overlapping gridPos boxes across visible top panels and each collapsed row.
     for group in (top_panels, by_id[21]["panels"], by_id[1]["panels"]):
         boxes = [
             (
@@ -2363,6 +2448,86 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
             for id_b, x1b, y1b, x2b, y2b in boxes[idx + 1 :]:
                 overlap = (x1a < x2b and x1b < x2a) and (y1a < y2b and y1b < y2a)
                 assert not overlap, f"overlapping panels {id_a} and {id_b}"
+
+
+def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attribution() -> None:
+    text = DASHBOARD.read_text(encoding="utf-8")
+    dashboard = json.loads(text, parse_constant=_reject_non_finite)
+    rules = yaml.safe_load((REPO_ROOT / "docker/prometheus_rules.yml").read_text("utf-8"))
+    records = {
+        rule["record"]: rule["expr"]
+        for group in rules["groups"]
+        for rule in group["rules"]
+        if "record" in rule
+    }
+    fixtures = yaml.safe_load((REPO_ROOT / "docker/prometheus_genai.test.yml").read_text("utf-8"))
+    _validate_genai_dashboard(dashboard, text, records, fixtures)
+
+    # Negative controls: validator MUST reject panel loss, window drift, spanNulls bridging,
+    # hidden primary targets, nested duplicate IDs, nested rows, and legacy interval drift.
+    neg_delete_105_109 = copy.deepcopy(dashboard)
+    neg_delete_105_109["panels"] = [
+        p for p in neg_delete_105_109["panels"] if p["id"] not in {105, 109}
+    ]
+    with pytest.raises(AssertionError):
+        _validate_genai_dashboard(neg_delete_105_109, text, records, fixtures)
+
+    neg_109_window = copy.deepcopy(dashboard)
+    for p in neg_109_window["panels"]:
+        if p["id"] == 109:
+            p["targets"][0]["expr"] = p["targets"][0]["expr"].replace("[5m]", "[1h]")
+    with pytest.raises(AssertionError):
+        _validate_genai_dashboard(neg_109_window, text, records, fixtures)
+
+    neg_109_span_nulls = copy.deepcopy(dashboard)
+    for p in neg_109_span_nulls["panels"]:
+        if p["id"] == 109:
+            p["fieldConfig"]["defaults"]["custom"]["spanNulls"] = True
+    with pytest.raises(AssertionError):
+        _validate_genai_dashboard(neg_109_span_nulls, text, records, fixtures)
+
+    neg_hide_101 = copy.deepcopy(dashboard)
+    for p in neg_hide_101["panels"]:
+        if p["id"] == 101:
+            p["targets"][0]["hide"] = True
+    with pytest.raises(AssertionError):
+        _validate_genai_dashboard(neg_hide_101, text, records, fixtures)
+
+    neg_nested_dup = copy.deepcopy(dashboard)
+    for p in neg_nested_dup["panels"]:
+        if p["id"] == 21:
+            dup = copy.deepcopy(p["panels"][0])
+            dup["id"] = 101
+            p["panels"].append(dup)
+    with pytest.raises(AssertionError):
+        _validate_genai_dashboard(neg_nested_dup, text, records, fixtures)
+
+    neg_nested_row = copy.deepcopy(dashboard)
+    for p in neg_nested_row["panels"]:
+        if p["id"] == 21:
+            p["panels"].append(
+                {
+                    "id": 999,
+                    "type": "row",
+                    "title": "Nested",
+                    "collapsed": True,
+                    "gridPos": {"h": 1, "w": 24, "x": 0, "y": 50},
+                    "panels": [],
+                }
+            )
+    with pytest.raises(AssertionError):
+        _validate_genai_dashboard(neg_nested_row, text, records, fixtures)
+
+    neg_legacy_interval = copy.deepcopy(dashboard)
+    for p in neg_legacy_interval["panels"]:
+        if p["id"] == 1:
+            for child in p["panels"]:
+                if child["id"] == 16:
+                    child["targets"][0]["expr"] = child["targets"][0]["expr"].replace(
+                        "[$__interval]", "[30d]"
+                    )
+    with pytest.raises(AssertionError):
+        _validate_genai_dashboard(neg_legacy_interval, text, records, fixtures)
 
     # The counters the dashboard reads are the ones the emitters create.
     for emitter in ("evals/edgar_catalyst_workflow.py", "scripts/run_promptfoo_live.py"):

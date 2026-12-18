@@ -1,7 +1,7 @@
 {
   "uid": "tier0-genai-observability",
   "title": "Tier-0 SOTA — Power Sources & GenAI Usage",
-  "description": "Executive Power-Sources & GenAI telemetry (24h rolling snapshots above the fold; strict five-minute Native CLI observations and batch receipt diagnostics collapsed below). Model and framework filters apply to batch panels only. Unavailable means no supported observation. Receipt validation, token accounting and estimates are independent. Layout and query patterns are adapted from the OpenTelemetry Demo 'Agent Services' dashboard (open-telemetry/opentelemetry-demo, src/grafana/provisioning/dashboards/demo/agent-services.json at commit ac0443b205dc184a08b27eed02c633b209d32c2f), Copyright The OpenTelemetry Authors, licensed under Apache-2.0. The adapted panels separate native telemetry from single-report batch snapshots.",
+  "description": "Executive Power-Sources & GenAI telemetry (24h lookback qualifying key-maxima and latest-per-series cumulative snapshots above the fold; strict five-minute Native CLI observations and interval/5m batch diagnostics collapsed below). Model and framework filters apply to batch panels only. Unavailable means no supported observation. Receipt validation, token accounting and estimates are independent. Layout and query patterns are adapted from the OpenTelemetry Demo 'Agent Services' dashboard (open-telemetry/opentelemetry-demo, src/grafana/provisioning/dashboards/demo/agent-services.json at commit ac0443b205dc184a08b27eed02c633b209d32c2f), Copyright The OpenTelemetry Authors, licensed under Apache-2.0. The adapted panels separate native telemetry from single-report batch snapshots.",
   "tags": [
     "tier0",
     "genai",
@@ -114,7 +114,7 @@
     {
       "id": 100,
       "type": "row",
-      "title": "Power Sources · Executive Overview (24h)",
+      "title": "Power Sources · Executive Snapshots (24h Lookback)",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -127,8 +127,8 @@
     {
       "id": 101,
       "type": "stat",
-      "title": "Power Spend (24h USD)",
-      "description": "Sum of 24h reported GenAI USD cost estimates across active models via tier0:gen_ai_client_cost_usd_last_24h (filtered by Model). Reported estimates only; neither a bill nor a subscription debit.",
+      "title": "Spend Key-Max Sum (24h)",
+      "description": "Sum of qualifying per-key 24h maxima (USD) across (exported_job, gen_ai_system, gen_ai_request_model) from tier0:gen_ai_client_cost_usd_last_24h (filtered by Model). Two qualifying instances sharing a key contribute only the higher latest value, not their sum. Requires >=2 stored samples, zero resets, non-empty exported_instance, and qualifying eval scope (noesis.edgar_catalyst_workflow or noesis.promptfoo_live). Single timestamped exports and reset series are excluded (unavailable if none). Reported estimates only; neither full spend nor a bill.",
       "gridPos": {
         "h": 4,
         "w": 6,
@@ -211,7 +211,7 @@
         {
           "expr": "sum(tier0:gen_ai_client_cost_usd_last_24h{gen_ai_request_model=~\"$model\"})",
           "instant": true,
-          "legendFormat": "24h Est. USD",
+          "legendFormat": "24h key-max est. USD",
           "refId": "A"
         }
       ]
@@ -219,8 +219,8 @@
     {
       "id": 102,
       "type": "stat",
-      "title": "Active GenAI Series (24h)",
-      "description": "Count of distinct OTel gen_ai_client_token_usage_total series emitting in the last 24h via tier0:gen_ai_eval_series_present_24h.",
+      "title": "Qualifying Token Series",
+      "description": "Count of qualifying gen_ai_client_token_usage_total series over the last 24h from tier0:gen_ai_eval_series_present_24h (>=2 stored samples, zero resets, finite non-negative). Coverage is broader than spend maxima: includes token series with missing exported_instance or non-eval otel_scope_name scopes that spend maxima exclude. Single timestamped exports and reset series are excluded; does not measure live activity or invocation counts.",
       "gridPos": {
         "h": 4,
         "w": 6,
@@ -303,7 +303,7 @@
         {
           "expr": "tier0:gen_ai_eval_series_present_24h",
           "instant": true,
-          "legendFormat": "Active series",
+          "legendFormat": "Qualifying token series",
           "refId": "A"
         }
       ]
@@ -311,8 +311,8 @@
     {
       "id": 103,
       "type": "stat",
-      "title": "Prompt Cache Reads (24h)",
-      "description": "Total validated prompt cache read tokens reported across models in the last 24h (tier0_genai_client_cache_token_usage_sum, cache_read).",
+      "title": "Cache Read Snapshot (24h)",
+      "description": "Sum of the latest stored cumulative tier0_genai_client_cache_token_usage_sum{tier0_genai_cache_token_type=\"cache_read\"} snapshot per series seen in the last 24h (filtered by Model). Reports cumulative counter snapshots rather than 24h incremental token counts: a counter moving 30->70 shows 70, a flat counter repeats its unchanged value, and missing series are omitted (unavailable if none).",
       "gridPos": {
         "h": 4,
         "w": 6,
@@ -395,7 +395,7 @@
         {
           "expr": "sum(last_over_time(tier0_genai_client_cache_token_usage_sum{gen_ai_request_model=~\"$model\", tier0_genai_cache_token_type=\"cache_read\"}[24h]))",
           "instant": true,
-          "legendFormat": "Cache reads",
+          "legendFormat": "Cache read snapshot",
           "refId": "A"
         }
       ]
@@ -403,8 +403,8 @@
     {
       "id": 104,
       "type": "stat",
-      "title": "Valid OTel Receipts (24h)",
-      "description": "Count of OTel GenAI receipts passing schema and provenance validation in the last 24h (tier0_genai_receipt_status_total, valid).",
+      "title": "Valid Receipt Checks Snap",
+      "description": "Sum of the latest stored cumulative tier0_genai_receipt_status_total{tier0_genai_receipt_status=\"valid\"} counter snapshot per series seen in the last 24h. Validation status increments before observation deduplication, so this reflects cumulative validation check snapshots rather than a 24h count of unique receipts or newly measured observations; a flat counter repeats its unchanged value with no evidence of a new check.",
       "gridPos": {
         "h": 4,
         "w": 6,
@@ -487,7 +487,7 @@
         {
           "expr": "sum(last_over_time(tier0_genai_receipt_status_total{tier0_genai_receipt_status=\"valid\"}[24h]))",
           "instant": true,
-          "legendFormat": "Valid receipts",
+          "legendFormat": "Valid check snapshot",
           "refId": "A"
         }
       ]
@@ -495,8 +495,8 @@
     {
       "id": 105,
       "type": "bargauge",
-      "title": "Spend by Model & Provider (24h)",
-      "description": "24h reported USD cost estimates ranked descending by provider and model via tier0:gen_ai_client_cost_usd_last_24h. Reported estimates only.",
+      "title": "Spend Key-Max by Model (24h)",
+      "description": "Sum of qualifying per-key 24h maxima (USD) grouped by provider and model from tier0:gen_ai_client_cost_usd_last_24h (filtered by Model). Each (exported_job, gen_ai_system, gen_ai_request_model) key contributes only the maximum latest value among qualifying instances, not the sum of instances sharing a key. Requires >=2 stored samples, zero resets, non-empty exported_instance, and qualifying eval scope; single exports and reset series are excluded. Reported estimates only.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -593,8 +593,8 @@
     {
       "id": 106,
       "type": "bargauge",
-      "title": "Tokens by Framework & Type (24h)",
-      "description": "24h token volume ranked descending by Noesis framework and token direction (input vs output) from gen_ai_client_token_usage_total.",
+      "title": "Token Snapshots · Framework",
+      "description": "Sum of the latest stored gen_ai_client_token_usage_total snapshot per series seen in the last 24h, grouped by noesis_framework and gen_ai_token_type (filtered by Model and Framework). Reports latest-per-series cumulative snapshots, not 24h counts: multiple calls sharing a series contribute only the last value, flat counters repeat unchanged values, and gen_ai_token_type may include cache subsets alongside input and output.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -686,7 +686,7 @@
     {
       "id": 107,
       "type": "row",
-      "title": "Cache Efficiency & OTel Collector Pipeline",
+      "title": "Cache Snapshots & OTel Collector Estimates",
       "collapsed": false,
       "gridPos": {
         "h": 1,
@@ -699,8 +699,8 @@
     {
       "id": 108,
       "type": "bargauge",
-      "title": "Prompt Cache by Model (24h)",
-      "description": "24h non-zero prompt cache token breakdown (cache_read, cache_creation, uncached_input) by model from validated receipt telemetry.",
+      "title": "Cache Snapshots >0 · Model",
+      "description": "Positive (>0) latest stored cumulative tier0_genai_client_cache_token_usage_sum snapshots seen in the last 24h by model and cache token type (filtered by Model). Shows cumulative counter snapshots rather than 24h deltas and intentionally filters out zero-valued series (including measured zeros) and missing series; inspect collapsed batch diagnostics to distinguish measured zero cache series.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -792,8 +792,8 @@
     {
       "id": 109,
       "type": "timeseries",
-      "title": "OTel Collector Sent Points (5m)",
-      "description": "Live metric points exported by otelcol-contrib per 5-minute window (increase over 5m, no rate extrapolation). Confirms continuous collector delivery to Prometheus.",
+      "title": "Collector Points Est. (5m)",
+      "description": "Per-exporter five-minute metric point estimate from Prometheus increase(otelcol_exporter_sent_metric_points_total[5m]). Prometheus increase() adjusts for counter resets and extrapolates across scrape boundaries and sparse windows. Null intervals are not bridged (spanNulls: false) so scrape gaps longer than five minutes remain visible; this estimate is not a proof of uninterrupted delivery.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -819,7 +819,7 @@
             "fillOpacity": 14,
             "gradientMode": "opacity",
             "showPoints": "never",
-            "spanNulls": true,
+            "spanNulls": false,
             "axisPlacement": "auto"
           },
           "thresholds": {
@@ -886,7 +886,7 @@
       "targets": [
         {
           "expr": "sum by (exporter) (increase(otelcol_exporter_sent_metric_points_total[5m]))",
-          "legendFormat": "{{exporter}} · pts / 5m",
+          "legendFormat": "{{exporter}} · est. pts / 5m",
           "refId": "A"
         }
       ]
@@ -894,8 +894,8 @@
     {
       "id": 110,
       "type": "bargauge",
-      "title": "Tokens by Model & Type (24h)",
-      "description": "24h input and output token breakdown by model from gen_ai_client_token_usage_total (filtered by Model and Framework).",
+      "title": "Token Snapshots · Model",
+      "description": "Sum of the latest stored gen_ai_client_token_usage_total snapshot per series seen in the last 24h, grouped by gen_ai_request_model and gen_ai_token_type (filtered by Model and Framework). Latest-per-series cumulative snapshots only, not 24h counts: shared series reflect only their latest sample, flat counters repeat unchanged values, and gen_ai_token_type may include cache subsets alongside input and output.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -987,8 +987,8 @@
     {
       "id": 111,
       "type": "bargauge",
-      "title": "Receipt & Observation Health (24h)",
-      "description": "24h OTel receipt validation counters and absent-observation counts by meter and reason. Only verified_empty identifies a verified empty receipt.",
+      "title": "Receipt & Absent Snapshots",
+      "description": "Latest stored cumulative counter snapshots seen in the last 24h for tier0_genai_receipt_status_total (pre-deduplication validation check counters) and tier0_genai_observation_absent_total by meter and reason. Flat or repeated counter values provide no evidence of new checks in the last 24h; only verified_empty identifies a verified empty receipt.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1702,7 +1702,7 @@
     {
       "id": 1,
       "type": "row",
-      "title": "Batch snapshots · 5m receipt checks & 30d latency diagnostics",
+      "title": "Batch snapshots · interval & 5m receipt diagnostics",
       "collapsed": true,
       "gridPos": {
         "h": 1,
@@ -2415,7 +2415,7 @@
           "interval": "5m",
           "targets": [
             {
-              "expr": "sum by (gen_ai_token_type) (last_over_time(gen_ai_client_token_usage_total{gen_ai_request_model=~\"$model\", noesis_framework=~\"$framework\"}[$__range]))",
+              "expr": "sum by (gen_ai_token_type) (last_over_time(gen_ai_client_token_usage_total{gen_ai_request_model=~\"$model\", noesis_framework=~\"$framework\"}[$__interval]))",
               "legendFormat": "{{gen_ai_token_type}}",
               "refId": "A"
             }
@@ -2503,7 +2503,7 @@
           "interval": "5m",
           "targets": [
             {
-              "expr": "sum by (tier0_genai_cache_token_type) (last_over_time(tier0_genai_client_cache_token_usage_sum{gen_ai_request_model=~\"$model\"}[$__range]))",
+              "expr": "sum by (tier0_genai_cache_token_type) (last_over_time(tier0_genai_client_cache_token_usage_sum{gen_ai_request_model=~\"$model\"}[$__interval]))",
               "legendFormat": "{{tier0_genai_cache_token_type}}",
               "refId": "A"
             }
@@ -2591,7 +2591,7 @@
           "interval": "5m",
           "targets": [
             {
-              "expr": "sum by (exported_job) (last_over_time(gen_ai_client_token_usage_total{gen_ai_token_type=\"cache_read\", gen_ai_request_model=~\"$model\", noesis_framework=~\"$framework\"}[$__range]))",
+              "expr": "sum by (exported_job) (last_over_time(gen_ai_client_token_usage_total{gen_ai_token_type=\"cache_read\", gen_ai_request_model=~\"$model\", noesis_framework=~\"$framework\"}[$__interval]))",
               "legendFormat": "{{exported_job}} · cache reads",
               "refId": "B"
             }
@@ -2679,7 +2679,7 @@
           "interval": "5m",
           "targets": [
             {
-              "expr": "sum by (noesis_framework) (last_over_time(gen_ai_client_cost_usd_total{gen_ai_request_model=~\"$model\", noesis_framework=~\"$framework\"}[$__range]))",
+              "expr": "sum by (noesis_framework) (last_over_time(gen_ai_client_cost_usd_total{gen_ai_request_model=~\"$model\", noesis_framework=~\"$framework\"}[$__interval]))",
               "legendFormat": "{{noesis_framework}}",
               "refId": "A"
             }
@@ -2855,12 +2855,12 @@
           "interval": "5m",
           "targets": [
             {
-              "expr": "histogram_quantile(0.50, sum by (le, gen_ai_request_model) (last_over_time(gen_ai_client_operation_duration_seconds_bucket{gen_ai_request_model=~\"$model\"}[30d])))",
+              "expr": "histogram_quantile(0.50, sum by (le, gen_ai_request_model) (last_over_time(gen_ai_client_operation_duration_seconds_bucket{gen_ai_request_model=~\"$model\"}[$__interval])))",
               "legendFormat": "p50 {{gen_ai_request_model}}",
               "refId": "A"
             },
             {
-              "expr": "histogram_quantile(0.95, sum by (le, gen_ai_request_model) (last_over_time(gen_ai_client_operation_duration_seconds_bucket{gen_ai_request_model=~\"$model\"}[30d])))",
+              "expr": "histogram_quantile(0.95, sum by (le, gen_ai_request_model) (last_over_time(gen_ai_client_operation_duration_seconds_bucket{gen_ai_request_model=~\"$model\"}[$__interval])))",
               "legendFormat": "p95 {{gen_ai_request_model}}",
               "refId": "B"
             }
@@ -2948,7 +2948,7 @@
           "interval": "5m",
           "targets": [
             {
-              "expr": "sum by (tier0_genai_batch_terminal_status) (last_over_time(gen_ai_client_operation_duration_seconds_count{gen_ai_request_model=~\"$model\"}[30d]))",
+              "expr": "sum by (tier0_genai_batch_terminal_status) (last_over_time(gen_ai_client_operation_duration_seconds_count{gen_ai_request_model=~\"$model\"}[$__interval]))",
               "legendFormat": "{{tier0_genai_batch_terminal_status}}",
               "refId": "A"
             }
@@ -3133,7 +3133,7 @@
           "interval": "5m",
           "targets": [
             {
-              "expr": "sum by (tier0_genai_receipt_status) (last_over_time(tier0_genai_receipt_status_total[$__range]))",
+              "expr": "sum by (tier0_genai_receipt_status) (last_over_time(tier0_genai_receipt_status_total[$__interval]))",
               "legendFormat": "{{tier0_genai_receipt_status}}",
               "refId": "A"
             }
@@ -3221,7 +3221,7 @@
           "interval": "5m",
           "targets": [
             {
-              "expr": "sum by (tier0_genai_absent_reason, tier0_genai_meter) (last_over_time(tier0_genai_observation_absent_total[$__range]))",
+              "expr": "sum by (tier0_genai_absent_reason, tier0_genai_meter) (last_over_time(tier0_genai_observation_absent_total[$__interval]))",
               "legendFormat": "{{tier0_genai_meter}}: {{tier0_genai_absent_reason}}",
               "refId": "A"
             }
