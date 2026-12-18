@@ -9461,6 +9461,31 @@ def _load_upstream_map_layers() -> dict[str, list[str]]:
     return out
 
 
+def _load_upstream_map_tv_admitted() -> tuple[str, ...]:
+    """Read TradingView admitted libraries and MCP pins from REPO_ROOT/upstream-map.toml."""
+    path = REPO_ROOT / "upstream-map.toml"
+    if not path.is_file():
+        return ()
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    audit = _as_dict(doc.get("official_upstream_org_audit"))
+    admitted = [str(x).strip() for x in _as_list(audit.get("tradingview_active_admitted"))]
+    wanted_prefixes = (
+        "TradingView/ta/14",
+        "TradingView/RelativeValue/3",
+        "TradingView/TechnicalRating/3",
+        "PineCoders/Time/5",
+        "paulieb89/pinescript-mcp",
+    )
+    out: list[str] = []
+    for entry in admitted:
+        if any(entry.startswith(pref) for pref in wanted_prefixes) and entry not in out:
+            out.append(entry)
+    return tuple(out)
+
+
 def _load_philosophy_upstream_map() -> dict[str, Any]:
     """Read upstream_strategy_realization_map from PHILOSOPHY_COMPOUNDING_MANIFEST.json."""
     doc = _load_json(REPO_ROOT / "PHILOSOPHY_COMPOUNDING_MANIFEST.json", {})
@@ -10563,7 +10588,7 @@ def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str,
                     "Pre-Wall Strict-PIT Multi-Regime Walk-Forward & 6-Gate Falsification"
                 ),
                 "risk_stop_profile": (
-                    "FIT<=2026-10-01 | holdout sealed | "
+                    "FIT<=2026-10-01 | Oct holdout closed | "
                     "Rule-612 stop<=2.00% (risk.py) | 4-tier R-lock"
                 ),
                 "equity_usd": None,
@@ -10584,7 +10609,9 @@ def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str,
                 "protection_reason": None,
                 "adverse_unprotected_shares": None,
                 "adverse_unverified_reasons": [],
-                "alert_after_maturity": "PREWALL <= 2026-10-15 (holdout_reads=0)",
+                "alert_after_maturity": (
+                    "FIT <= 2026-10-01 | Oct holdout closed (prospective paper-only)"
+                ),
                 "jev_shadow_status": jev_shadow_l01,
                 "sourced_osi_upstreams": _select_lane_upstreams(
                     layers,
@@ -10768,13 +10795,7 @@ def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str,
                     layers,
                     ("L1", "L2"),
                     ("polars", "duckdb", "pandera", "river", "skchange"),
-                    extras=(
-                        "TradingView/ta/14",
-                        "TradingView/RelativeValue/3",
-                        "TradingView/TechnicalRating/3",
-                        "PineCoders/Time/5",
-                        "pinescript-mcp==0.7.7",
-                    ),
+                    extras=_load_upstream_map_tv_admitted(),
                 ),
                 "paper_only": True,
                 "live_execution_enabled": False,

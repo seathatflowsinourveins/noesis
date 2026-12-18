@@ -2221,6 +2221,10 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     assert by_lane["L06"]["disposition"] == "KEEP_HARD_LOCKED"
     assert by_lane["L06"]["protection_status"] == "KEEP_HARD_LOCKED"
     assert by_lane["L06"]["equity_usd"] is None
+    assert "holdout_reads=0" not in str(by_lane["L01"]["alert_after_maturity"])
+    assert "Oct holdout closed" in str(by_lane["L01"]["alert_after_maturity"])
+    assert "paulieb89/pinescript-mcp" in str(by_lane["L07"]["sourced_osi_upstreams"])
+    assert "TradingView/ta/14" in str(by_lane["L07"]["sourced_osi_upstreams"])
     assert "FORBIDDEN_LIVE_SENTINEL" not in json.dumps(prov_rows)
     assert "9999999.99" not in json.dumps(prov_rows)
     assert by_lane["L07"]["alert_after_maturity"] == "1/20 NYSE sessions (graded=12, optuna_locked)"
