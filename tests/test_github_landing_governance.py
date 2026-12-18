@@ -4905,247 +4905,272 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-18T01:10:21Z",
+        "measured_at": "2026-12-18T14:22:54Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 11215,
         "added_node_ids": [
             "tests/test_w61_pine_isticks_guard.py::test_w61_dash_o_audit_parity",
             (
-                "tests/test_w61_pine_isticks_guard.py::test_w61_pine_isticks_guards_r"
-                "equest_volume_delta_and_request_security"
+                "tests/test_w61_pine_isticks_guard.py::test_w61_pine_isticks_guards_reque"
+                "st_volume_delta_and_request_security"
             ),
             (
-                "tests/test_w61_pine_isticks_guard.py::test_w61_timeframe_matrix_1t_1"
-                "s_1m_5m_1d_and_tick_htf_inputs"
+                "tests/test_w61_pine_isticks_guard.py::test_w61_timeframe_matrix_1t_1s_1m"
+                "_5m_1d_and_tick_htf_inputs"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_cons"
-                "titutional_agents_md_and_review_md_codify_provenance_law"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_constitu"
+                "tional_agents_md_and_review_md_codify_provenance_law"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_live"
-                "_repo_zero_self_invention_provenance_gate_passes"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_live_rep"
+                "o_zero_self_invention_provenance_gate_passes"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_debt_register_cap_overflow_and_new_unmapped_runner_fail_gate"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_debt_register_cap_overflow_and_new_unmapped_runner_fail_gate"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_firewalled_pr_review_frameworks_blocked_in_deps[Agent-Field/pr-"
-                "af-pr-af]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_firewalled_pr_review_frameworks_blocked_in_deps[Agent-Field/pr-af-pr-af"
+                "]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_firewalled_pr_review_frameworks_blocked_in_deps[LegoX/LegoRevie"
-                "w-legoreview]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_firewalled_pr_review_frameworks_blocked_in_deps[LegoX/LegoReview-legore"
+                "view]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_firewalled_pr_review_frameworks_blocked_in_deps[The-PR-Agent/pr"
-                "-agent-pr-agent]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_firewalled_pr_review_frameworks_blocked_in_deps[The-PR-Agent/pr-agent-p"
+                "r-agent]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_firewalled_pr_review_frameworks_blocked_in_deps[block/review-bl"
-                "ock-review]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_firewalled_pr_review_frameworks_blocked_in_deps[block/review-block-revi"
+                "ew]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_firewalled_pr_review_frameworks_blocked_in_deps[kodustech/kodus"
-                "-ai-kodus-ai]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_firewalled_pr_review_frameworks_blocked_in_deps[kodustech/kodus-ai-kodu"
+                "s-ai]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_firewalled_pr_review_frameworks_blocked_in_deps[miracodeai/mira"
-                "-mira-reviewer]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_firewalled_pr_review_frameworks_blocked_in_deps[miracodeai/mira-mira-re"
+                "viewer]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_firewalled_pr_review_frameworks_blocked_in_deps[seoes/proval-pr"
-                "oval]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_firewalled_pr_review_frameworks_blocked_in_deps[seoes/proval-proval]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_firewalled_pr_review_frameworks_blocked_in_deps[steph-dove/klau"
-                "ssy-agents-klaussy-agents]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_firewalled_pr_review_frameworks_blocked_in_deps[steph-dove/klaussy-agen"
+                "ts-klaussy-agents]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_firewalled_pr_review_frameworks_blocked_in_deps[the-open-engine"
-                "/zeroshot-zeroshot]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_firewalled_pr_review_frameworks_blocked_in_deps[the-open-engine/zerosho"
+                "t-zeroshot]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_invalid_how_own_logic_and_missing_adr_fail_gate"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_invalid_how_own_logic_and_missing_adr_fail_gate"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_unmapped_synthetic_file_fails_gate[evals/unmapped_custom_eval.p"
-                "y]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_unmapped_synthetic_file_fails_gate[evals/unmapped_custom_eval.py]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_unmapped_synthetic_file_fails_gate[evals/unmapped_grader.cjs]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_unmapped_synthetic_file_fails_gate[evals/unmapped_grader.cjs]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_unmapped_synthetic_file_fails_gate[evals/unmapped_harness.mjs]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_unmapped_synthetic_file_fails_gate[evals/unmapped_harness.mjs]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_unmapped_synthetic_file_fails_gate[pine/pure_upstream/unmapped_"
-                "indicator.pine]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_unmapped_synthetic_file_fails_gate[pine/pure_upstream/unmapped_indicato"
+                "r.pine]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_unmapped_synthetic_file_fails_gate[scripts/unmapped_custom_runn"
-                "er.py]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_unmapped_synthetic_file_fails_gate[scripts/unmapped_custom_runner.py]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_unmapped_synthetic_file_fails_gate[scripts/unmapped_helper.sh]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_unmapped_synthetic_file_fails_gate[scripts/unmapped_helper.sh]"
             ),
             (
-                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-                "tive_unmapped_synthetic_file_fails_gate[src/tier0_sota/unmapped_help"
-                "er.py]"
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative"
+                "_unmapped_synthetic_file_fails_gate[src/tier0_sota/unmapped_helper.py]"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_01_sche"
-                "dule_and_space_iso_preserve_exact_ns"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_01_schedule"
+                "_and_space_iso_preserve_exact_ns"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_02_push"
-                "down_blocks_oct6_acceptance_and_schedule_before_collect"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_02_pushdown"
+                "_blocks_oct6_acceptance_and_schedule_before_collect"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_03_simu"
-                "ltaneous_s3_filings_without_accession_do_not_collapse"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_03_simultan"
+                "eous_s3_filings_without_accession_do_not_collapse"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04_shar"
-                "ed_accession_dilution_veto_is_order_invariant"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04_shared_a"
+                "ccession_dilution_veto_is_order_invariant"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_08_conv"
-                "ergence_gate_blocks_annassign_annotation_bypass"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_08_converge"
+                "nce_gate_blocks_annassign_annotation_bypass"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_11_midp"
-                "oint_shadow_rejects_contradictory_symbol_and_ticker"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_11_midpoint"
+                "_shadow_rejects_contradictory_symbol_and_ticker"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_iso_comma_"
-                "fractional_ns_and_lowercase_t_reject_lookahead"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_iso_comma_frac"
+                "tional_ns_and_lowercase_t_reject_lookahead"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_pushdown_b"
-                "locks_lowercase_t_and_unparseable_nonempty_before_collect"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_pushdown_block"
+                "s_lowercase_t_and_unparseable_nonempty_before_collect"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_01_week"
-                "_date_plus_1ns_rejected_fail_closed"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_01_week_dat"
+                "e_plus_1ns_rejected_fail_closed"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_02_malf"
-                "ormed_tz_minutes_rejected_fail_closed"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_02_malforme"
+                "d_tz_minutes_rejected_fail_closed"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_03_pola"
-                "rs_basic_iso_z_and_row_order_preserve_s3_veto"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_03_polars_b"
+                "asic_iso_z_and_row_order_preserve_s3_veto"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_"
-                "p2_01_malformed_double_colon_and_whitespace_never_collect"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_p2_0"
+                "1_malformed_double_colon_and_whitespace_never_collect"
             ),
             (
-                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p2_02_hour"
-                "_only_iso_offset_parses_exact_ns_python_and_polars"
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p2_02_hour_onl"
+                "y_iso_offset_parses_exact_ns_python_and_polars"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_01_subnanos"
+                "econd_trigger_floors_never_admits_future_filing"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_02_polars_t"
+                "en_digit_trailing_zero_s3_still_blocks"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_03_minute_p"
+                "recision_iso_parses_in_python_and_blocks_s3"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_04_non_asci"
+                "i_unicode_digits_rejected_python_and_polars"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_05_and_06_p"
+                "olars_rejects_leap_second_and_ns_overflow_years"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p2_01_boundary"
+                "_overflow_fails_closed_without_exceptions"
             ),
         ],
         "removed_node_ids": [],
         "command": (
-            ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=shor"
-            "t -q --junitxml=.github/test-durations-delta.xml tests/test_w61_pine"
-            "_isticks_guard.py::test_w61_dash_o_audit_parity tests/test_w61_pine_"
-            "isticks_guard.py::test_w61_pine_isticks_guards_request_volume_delta_"
-            "and_request_security tests/test_w61_pine_isticks_guard.py::test_w61_"
-            "timeframe_matrix_1t_1s_1m_5m_1d_and_tick_htf_inputs tests/test_w63_z"
-            "ero_self_invention_provenance_gate.py::test_w63_constitutional_agent"
-            "s_md_and_review_md_codify_provenance_law tests/test_w63_zero_self_in"
-            "vention_provenance_gate.py::test_w63_live_repo_zero_self_invention_p"
-            "rovenance_gate_passes tests/test_w63_zero_self_invention_provenance_"
-            "gate.py::test_w63_negative_debt_register_cap_overflow_and_new_unmapp"
-            "ed_runner_fail_gate 'tests/test_w63_zero_self_invention_provenance_g"
-            "ate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in"
-            "_deps[Agent-Field/pr-af-pr-af]' 'tests/test_w63_zero_self_invention_"
-            "provenance_gate.py::test_w63_negative_firewalled_pr_review_framework"
-            "s_blocked_in_deps[LegoX/LegoReview-legoreview]' 'tests/test_w63_zero"
-            "_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_"
-            "review_frameworks_blocked_in_deps[The-PR-Agent/pr-agent-pr-agent]' '"
-            "tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_nega"
-            "tive_firewalled_pr_review_frameworks_blocked_in_deps[block/review-bl"
-            "ock-review]' 'tests/test_w63_zero_self_invention_provenance_gate.py:"
-            ":test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps[k"
-            "odustech/kodus-ai-kodus-ai]' 'tests/test_w63_zero_self_invention_pro"
-            "venance_gate.py::test_w63_negative_firewalled_pr_review_frameworks_b"
-            "locked_in_deps[miracodeai/mira-mira-reviewer]' 'tests/test_w63_zero_"
-            "self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_r"
-            "eview_frameworks_blocked_in_deps[seoes/proval-proval]' 'tests/test_w"
-            "63_zero_self_invention_provenance_gate.py::test_w63_negative_firewal"
-            "led_pr_review_frameworks_blocked_in_deps[steph-dove/klaussy-agents-k"
-            "laussy-agents]' 'tests/test_w63_zero_self_invention_provenance_gate."
-            "py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_dep"
-            "s[the-open-engine/zeroshot-zeroshot]' tests/test_w63_zero_self_inven"
-            "tion_provenance_gate.py::test_w63_negative_invalid_how_own_logic_and"
-            "_missing_adr_fail_gate 'tests/test_w63_zero_self_invention_provenanc"
-            "e_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate[eval"
-            "s/unmapped_custom_eval.py]' 'tests/test_w63_zero_self_invention_prov"
-            "enance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gate"
-            "[evals/unmapped_grader.cjs]' 'tests/test_w63_zero_self_invention_pro"
-            "venance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_gat"
-            "e[evals/unmapped_harness.mjs]' 'tests/test_w63_zero_self_invention_p"
-            "rovenance_gate.py::test_w63_negative_unmapped_synthetic_file_fails_g"
-            "ate[pine/pure_upstream/unmapped_indicator.pine]' 'tests/test_w63_zer"
-            "o_self_invention_provenance_gate.py::test_w63_negative_unmapped_synt"
-            "hetic_file_fails_gate[scripts/unmapped_custom_runner.py]' 'tests/tes"
-            "t_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unma"
-            "pped_synthetic_file_fails_gate[scripts/unmapped_helper.sh]' 'tests/t"
-            "est_w63_zero_self_invention_provenance_gate.py::test_w63_negative_un"
-            "mapped_synthetic_file_fails_gate[src/tier0_sota/unmapped_helper.py]'"
-            " tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_01_sch"
-            "edule_and_space_iso_preserve_exact_ns tests/test_wave6_sentinel_r1_1"
-            "2_p1_closure.py::test_w6_r2_p1_02_pushdown_blocks_oct6_acceptance_an"
-            "d_schedule_before_collect tests/test_wave6_sentinel_r1_12_p1_closure"
-            ".py::test_w6_r2_p1_03_simultaneous_s3_filings_without_accession_do_n"
-            "ot_collapse tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r"
-            "2_p1_04_shared_accession_dilution_veto_is_order_invariant tests/test"
-            "_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_08_convergence_ga"
-            "te_blocks_annassign_annotation_bypass tests/test_wave6_sentinel_r1_1"
-            "2_p1_closure.py::test_w6_r2_p1_11_midpoint_shadow_rejects_contradict"
-            "ory_symbol_and_ticker tests/test_wave6_sentinel_r1_12_p1_closure.py:"
-            ":test_w6_r3_iso_comma_fractional_ns_and_lowercase_t_reject_lookahead"
-            " tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_pushdown_"
-            "blocks_lowercase_t_and_unparseable_nonempty_before_collect tests/tes"
-            "t_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_01_week_date_plu"
-            "s_1ns_rejected_fail_closed tests/test_wave6_sentinel_r1_12_p1_closur"
-            "e.py::test_w6_r4_p1_02_malformed_tz_minutes_rejected_fail_closed tes"
-            "ts/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_03_polars_"
-            "basic_iso_z_and_row_order_preserve_s3_veto tests/test_wave6_sentinel"
-            "_r1_12_p1_closure.py::test_w6_r4_p1_04_and_p2_01_malformed_double_co"
-            "lon_and_whitespace_never_collect tests/test_wave6_sentinel_r1_12_p1_"
-            "closure.py::test_w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_py"
-            "thon_and_polars"
+            ".venv/bin/python -m pytest -p no:xdist -p no:cacheprovider --tb=short -q"
+            " --junitxml=.github/test-durations-delta.xml tests/test_w61_pine_isticks"
+            "_guard.py::test_w61_dash_o_audit_parity tests/test_w61_pine_isticks_guar"
+            "d.py::test_w61_pine_isticks_guards_request_volume_delta_and_request_secu"
+            "rity tests/test_w61_pine_isticks_guard.py::test_w61_timeframe_matrix_1t_"
+            "1s_1m_5m_1d_and_tick_htf_inputs tests/test_w63_zero_self_invention_prove"
+            "nance_gate.py::test_w63_constitutional_agents_md_and_review_md_codify_pr"
+            "ovenance_law tests/test_w63_zero_self_invention_provenance_gate.py::test"
+            "_w63_live_repo_zero_self_invention_provenance_gate_passes tests/test_w63"
+            "_zero_self_invention_provenance_gate.py::test_w63_negative_debt_register"
+            "_cap_overflow_and_new_unmapped_runner_fail_gate tests/test_w63_zero_self"
+            "_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_fr"
+            "ameworks_blocked_in_deps[Agent-Field/pr-af-pr-af] tests/test_w63_zero_se"
+            "lf_invention_provenance_gate.py::test_w63_negative_firewalled_pr_review_"
+            "frameworks_blocked_in_deps[LegoX/LegoReview-legoreview] tests/test_w63_z"
+            "ero_self_invention_provenance_gate.py::test_w63_negative_firewalled_pr_r"
+            "eview_frameworks_blocked_in_deps[The-PR-Agent/pr-agent-pr-agent] tests/t"
+            "est_w63_zero_self_invention_provenance_gate.py::test_w63_negative_firewa"
+            "lled_pr_review_frameworks_blocked_in_deps[block/review-block-review] tes"
+            "ts/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_fi"
+            "rewalled_pr_review_frameworks_blocked_in_deps[kodustech/kodus-ai-kodus-a"
+            "i] tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negat"
+            "ive_firewalled_pr_review_frameworks_blocked_in_deps[miracodeai/mira-mira"
+            "-reviewer] tests/test_w63_zero_self_invention_provenance_gate.py::test_w"
+            "63_negative_firewalled_pr_review_frameworks_blocked_in_deps[seoes/proval"
+            "-proval] tests/test_w63_zero_self_invention_provenance_gate.py::test_w63"
+            "_negative_firewalled_pr_review_frameworks_blocked_in_deps[steph-dove/kla"
+            "ussy-agents-klaussy-agents] tests/test_w63_zero_self_invention_provenanc"
+            "e_gate.py::test_w63_negative_firewalled_pr_review_frameworks_blocked_in_"
+            "deps[the-open-engine/zeroshot-zeroshot] tests/test_w63_zero_self_inventi"
+            "on_provenance_gate.py::test_w63_negative_invalid_how_own_logic_and_missi"
+            "ng_adr_fail_gate tests/test_w63_zero_self_invention_provenance_gate.py::"
+            "test_w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapped_cust"
+            "om_eval.py] tests/test_w63_zero_self_invention_provenance_gate.py::test_"
+            "w63_negative_unmapped_synthetic_file_fails_gate[evals/unmapped_grader.cj"
+            "s] tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negat"
+            "ive_unmapped_synthetic_file_fails_gate[evals/unmapped_harness.mjs] tests"
+            "/test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unma"
+            "pped_synthetic_file_fails_gate[pine/pure_upstream/unmapped_indicator.pin"
+            "e] tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negat"
+            "ive_unmapped_synthetic_file_fails_gate[scripts/unmapped_custom_runner.py"
+            "] tests/test_w63_zero_self_invention_provenance_gate.py::test_w63_negati"
+            "ve_unmapped_synthetic_file_fails_gate[scripts/unmapped_helper.sh] tests/"
+            "test_w63_zero_self_invention_provenance_gate.py::test_w63_negative_unmap"
+            "ped_synthetic_file_fails_gate[src/tier0_sota/unmapped_helper.py] tests/t"
+            "est_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_01_schedule_and_sp"
+            "ace_iso_preserve_exact_ns tests/test_wave6_sentinel_r1_12_p1_closure.py:"
+            ":test_w6_r2_p1_02_pushdown_blocks_oct6_acceptance_and_schedule_before_co"
+            "llect tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_03_si"
+            "multaneous_s3_filings_without_accession_do_not_collapse tests/test_wave6"
+            "_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_04_shared_accession_dilutio"
+            "n_veto_is_order_invariant tests/test_wave6_sentinel_r1_12_p1_closure.py:"
+            ":test_w6_r2_p1_08_convergence_gate_blocks_annassign_annotation_bypass te"
+            "sts/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_11_midpoint_s"
+            "hadow_rejects_contradictory_symbol_and_ticker tests/test_wave6_sentinel_"
+            "r1_12_p1_closure.py::test_w6_r3_iso_comma_fractional_ns_and_lowercase_t_"
+            "reject_lookahead tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_"
+            "r3_pushdown_blocks_lowercase_t_and_unparseable_nonempty_before_collect t"
+            "ests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_01_week_date"
+            "_plus_1ns_rejected_fail_closed tests/test_wave6_sentinel_r1_12_p1_closur"
+            "e.py::test_w6_r4_p1_02_malformed_tz_minutes_rejected_fail_closed tests/t"
+            "est_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_03_polars_basic_is"
+            "o_z_and_row_order_preserve_s3_veto tests/test_wave6_sentinel_r1_12_p1_cl"
+            "osure.py::test_w6_r4_p1_04_and_p2_01_malformed_double_colon_and_whitespa"
+            "ce_never_collect tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_"
+            "r4_p2_02_hour_only_iso_offset_parses_exact_ns_python_and_polars tests/te"
+            "st_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_01_subnanosecond_tr"
+            "igger_floors_never_admits_future_filing tests/test_wave6_sentinel_r1_12_"
+            "p1_closure.py::test_w7_r5_p1_02_polars_ten_digit_trailing_zero_s3_still_"
+            "blocks tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_03_m"
+            "inute_precision_iso_parses_in_python_and_blocks_s3 tests/test_wave6_sent"
+            "inel_r1_12_p1_closure.py::test_w7_r5_p1_04_non_ascii_unicode_digits_reje"
+            "cted_python_and_polars tests/test_wave6_sentinel_r1_12_p1_closure.py::te"
+            "st_w7_r5_p1_05_and_06_polars_rejects_leap_second_and_ns_overflow_years t"
+            "ests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p2_01_boundary_"
+            "overflow_fails_closed_without_exceptions"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "e645098274c754fdb5d63e1554825886268ef5300a2e0b078e47aa62936124ac",
-        "delta_pairs_sha256": "a9cd46d29abac907a05f6a3199daaf2a76a356d62016d75b514db33540e453d0",
+        "junit_xml_sha256": "7428f0ce068486ffdfbbd398bc09bbe0cee5e0ab3532ff5c3daf741581de8052",
+        "delta_pairs_sha256": "4569e9746fd14f9684e629be9c19ac5728d744b48e4bf472d6a5d73a989fb5a9",
     },
-    "pair_count": 11251,
-    "pairs_sha256": "e7c42b53c54fb9fa68beedde8420abb84f515fde2da3d455adcff52fd8a18331",
-    "provenance_sha256": "7b1aea7e20ee0c066f92a5f7aff0dbd9f223fe74e170aab3e258b549a85ac993",
+    "pair_count": 11257,
+    "pairs_sha256": "cb5d3835afc4e531bc2e85d58ec23e86f24335f9f0ff35e67d28fbb895f24e31",
+    "provenance_sha256": "040f9d24155522fb5887076a0402869701acca1e9809b405f11d91d14720fa7f",
 }
 
 

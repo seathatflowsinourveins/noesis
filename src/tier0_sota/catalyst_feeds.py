@@ -153,25 +153,34 @@ _SEC_EASTERN_TZ = ZoneInfo("America/New_York")
 _SEALED_HOLDOUT_START_DATE = date(2026, 10, 2)
 _SEALED_HOLDOUT_END_DATE = date(2026, 10, 15)
 _SEC_8K_ITEM_CODE_RE = re.compile(r"\b([1-9]\.\d{2})\b")
-_SEC_14DIGIT_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$")
+# ASCII-only strict ISO-8601 calendar grammar (optional `:SS`, fraction only with seconds).
+_SEC_14DIGIT_TS_RE = re.compile(r"^(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})$", re.ASCII)
 _ISO_STRICT_EXT_TZ_RE = re.compile(
-    r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2}):(\d{2})"
-    r"(?:[.,](\d+))?([Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$"
+    r"^(\d{4})-(\d{2})-(\d{2})[Tt ](\d{2}):(\d{2})(?::(\d{2})(?:[.,](\d+))?)?"
+    r"([Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$",
+    re.ASCII,
 )
 _ISO_STRICT_BASIC_TZ_RE = re.compile(
-    r"^(\d{4})(\d{2})(\d{2})[Tt ](\d{2})(\d{2})(\d{2})"
-    r"(?:[.,](\d+))?([Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$"
+    r"^(\d{4})(\d{2})(\d{2})[Tt ](\d{2})(\d{2})(?:(\d{2})(?:[.,](\d+))?)?"
+    r"([Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$",
+    re.ASCII,
 )
+# Polars (Rust regex `\d` is Unicode): explicit ASCII `[0-9]`, bounded fields, and a
+# 1970..2259 year window so chrono `Datetime("ns")` int64 can never wrap (e.g. 2611 -> 2026).
+_PL_Y = r"(?:19[7-9][0-9]|20[0-9]{2}|21[0-9]{2}|22[0-5][0-9])"
+_PL_MO = r"(?:0[1-9]|1[0-2])"
+_PL_D = r"(?:0[1-9]|[12][0-9]|3[01])"
+_PL_H = r"(?:[01][0-9]|2[0-3])"
+_PL_MS = r"[0-5][0-9]"
+_PL_TZ = r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3])(?::?[0-5][0-9])?)"
 _PL_EXT_TZ_RE = (
-    r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}"
-    r"(?:[.,]\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$"
+    rf"^{_PL_Y}-{_PL_MO}-{_PL_D}[Tt ]{_PL_H}:{_PL_MS}(?::{_PL_MS}(?:[.,][0-9]+)?)?{_PL_TZ}$"
 )
 _PL_BASIC_TZ_RE = (
-    r"^\d{4}\d{2}\d{2}[Tt ]\d{2}\d{2}\d{2}"
-    r"(?:[.,]\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$"
+    rf"^{_PL_Y}{_PL_MO}{_PL_D}[Tt ]{_PL_H}{_PL_MS}(?:{_PL_MS}(?:[.,][0-9]+)?)?{_PL_TZ}$"
 )
-_PL_EXT_NAIVE_RE = r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?$"
-_PL_SEC14_RE = r"^\d{14}$"
+_PL_EXT_NAIVE_RE = rf"^{_PL_Y}-{_PL_MO}-{_PL_D}[Tt ]{_PL_H}:{_PL_MS}:{_PL_MS}(?:[.,][0-9]+)?$"
+_PL_SEC14_RE = rf"^{_PL_Y}{_PL_MO}{_PL_D}{_PL_H}{_PL_MS}{_PL_MS}$"
 _DILUTIVE_OFFERING_TEXT_RE = re.compile(
     r"\b(at[- ]the[- ]market|atm\s+offering|atm\s+program|sales\s+agreement|"
     r"equity\s+distribution|underwriting\s+agreement|securities\s+purchase\s+agreement|"
@@ -923,17 +932,23 @@ def _polars_sec_accepted_utc_expr(acc_dtype: pl.DataType, *, allow_naive_utc: bo
     is_ext_tz = raw_s.str.contains(_PL_EXT_TZ_RE)
     is_basic_tz = raw_s.str.contains(_PL_BASIC_TZ_RE)
     is_sec14 = raw_s.str.contains(_PL_SEC14_RE)
-    ceil_1ns = raw_s.str.contains(r"[.,]\d{9}\d*[1-9]")
+    ceil_1ns = raw_s.str.contains(r"[.,][0-9]{9}[0-9]*[1-9]")
     norm_base = (
         raw_s.str.to_uppercase()
         .str.replace(" ", "T", literal=True)
         .str.replace(",", ".", literal=True)
-        .str.replace(r"(\.\d{9})\d+", "${1}")
+        .str.replace(r"(\.[0-9]{9})[0-9]+", "${1}")
     )
     tz_norm = (
         norm_base.str.replace(r"Z$", "+00:00")
-        .str.replace(r"([+-]\d{2})$", "${1}:00")
-        .str.replace(r"([+-]\d{2})(\d{2})$", "${1}:${2}")
+        .str.replace(r"([+-][0-9]{2})$", "${1}:00")
+        .str.replace(r"([+-][0-9]{2})([0-9]{2})$", "${1}:${2}")
+        # Minute-precision ISO-8601 (`HH:MM` / `HHMM`) -> explicit `:00` / `00` seconds.
+        .str.replace(
+            r"^([0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2})([+-][0-9]{2}:[0-9]{2})$",
+            "${1}:00${2}",
+        )
+        .str.replace(r"^([0-9]{8}T[0-9]{4})([+-][0-9]{2}:[0-9]{2})$", "${1}00${2}")
     )
     exprs: list[pl.Expr] = [
         pl.when(is_ext_tz).then(
@@ -1305,12 +1320,26 @@ def _parse_tz_offset_strict(tz_s: str) -> timezone | None:
     return timezone(timedelta(hours=sign * hours, minutes=sign * mins))
 
 
-def _parse_tz_aware_utc_and_ns_strict(raw: Any) -> tuple[datetime, int] | None:
+def _parse_tz_aware_utc_and_ns_strict(
+    raw: Any, *, subns_rounding: Literal["floor", "ceil"] = "ceil"
+) -> tuple[datetime, int] | None:
     """Parse a strict calendar TZ-aware timestamp, exact int ns, or 14-digit SEC ET header.
 
     Preserves exact integer nanoseconds without delegating to permissive `datetime.fromisoformat`
     (rejecting week-dates, malformed offsets like `+00:90`/`+00::00`, and naive strings).
+    Non-zero digits beyond 9 fractional places round conservatively: `ceil` for filing
+    timestamps (never earlier than reality) and `floor` for triggers / as-of clocks (never later).
+    Out-of-range boundaries (year 0 / 10000 overflow) fail closed to ``None``.
     """
+    try:
+        return _parse_tz_aware_utc_and_ns_strict_unchecked(raw, subns_rounding=subns_rounding)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _parse_tz_aware_utc_and_ns_strict_unchecked(
+    raw: Any, *, subns_rounding: Literal["floor", "ceil"]
+) -> tuple[datetime, int] | None:
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, datetime):
@@ -1351,15 +1380,16 @@ def _parse_tz_aware_utc_and_ns_strict(raw: Any) -> tuple[datetime, int] | None:
     tzinfo = _parse_tz_offset_strict(tz_s)
     if tzinfo is None:
         return None
+    sec = int(sc) if sc is not None else 0
     try:
-        base_dt = datetime(int(yr), int(mo), int(dy), int(hr), int(mn), int(sc), tzinfo=tzinfo)
+        base_dt = datetime(int(yr), int(mo), int(dy), int(hr), int(mn), sec, tzinfo=tzinfo)
     except ValueError:
         return None
     base_ns = _dt_to_ns(base_dt.astimezone(UTC))
     subsec_ns = 0
     if frac_s is not None:
         subsec_ns = int(frac_s[:9].ljust(9, "0"))
-        if len(frac_s) > 9 and any(ch != "0" for ch in frac_s[9:]):
+        if subns_rounding == "ceil" and len(frac_s) > 9 and any(ch != "0" for ch in frac_s[9:]):
             subsec_ns += 1
     exact_ns = base_ns + subsec_ns
     return _ns_to_utc_dt(exact_ns), exact_ns
@@ -1940,7 +1970,7 @@ def classify_edgar_dilution_and_catalyst_risk(
         trigger_ns = trigger_ts_utc
         trigger_dt = _ns_to_utc_dt(trigger_ns)
     else:
-        parsed_trigger = _parse_tz_aware_utc_and_ns_strict(trigger_ts_utc)
+        parsed_trigger = _parse_tz_aware_utc_and_ns_strict(trigger_ts_utc, subns_rounding="floor")
         if parsed_trigger is None:
             raise ValueError(
                 "trigger_ts_utc must be a timezone-aware datetime, explicit-offset ISO-8601 "
