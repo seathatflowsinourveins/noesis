@@ -7,7 +7,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import date
+from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, get_args
@@ -199,7 +199,31 @@ def test_real_stage_contract_and_selector(
 
     _, presets = manifests
     assert not hasattr(dq, "select_preset")
-    watchlist = str(tmp_path / "no_watchlist.json")
+    wl_path = tmp_path / "ibkr_borrow_wl.json"
+    wl_path.write_text(
+        json.dumps(
+            {
+                "entries": [
+                    {
+                        "symbol": sym,
+                        "shortable": True,
+                        "easy_to_borrow": True,
+                        "borrow_source": "ibkr_paper_4002",
+                        "borrow_as_of_utc": datetime.now(UTC).isoformat(),
+                    }
+                    for sym in sorted(
+                        {
+                            str(p.stage_kwargs.preset.symbol)
+                            for p in presets.presets
+                            if p.stage_kwargs is not None
+                        }
+                    )
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    watchlist = str(wl_path)
     for p in presets.presets:
         top = p.stage_kwargs
         meta = p.calibration_metadata

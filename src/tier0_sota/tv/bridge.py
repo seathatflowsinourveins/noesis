@@ -1315,7 +1315,6 @@ def _check_live_intake(
         ):
             raise ValueError(f"No affirmative {venue} watchlist borrow evidence for SELL")
         _parse_borrow_observation_utc(wl_entry.get("borrow_as_of_utc"), now_ms=now_ms)
-        _parse_borrow_observation_utc(wl_entry.get("borrow_as_of_utc"), now_ms=now_ms)
 
 
 def _render_json_decimal_default(obj: Any) -> Any:
@@ -3870,7 +3869,10 @@ def _parse_borrow_observation_utc(raw_obs: Any, *, now_ms: int) -> None:
         obs = datetime.fromisoformat(raw_obs.strip())
     except ValueError as exc:
         raise ValueError("Missing or invalid watchlist borrow observation time") from exc
-    if obs.tzinfo is None or not 0 <= now_ms - obs.timestamp() * 1000 <= MAX_INPUT_AGE_MS:
+    if obs.tzinfo is None:
+        raise ValueError("Stale or future watchlist borrow observation")
+    obs_ms = int(obs.timestamp() * 1000)
+    if not 0 <= now_ms - obs_ms <= MAX_INPUT_AGE_MS:
         raise ValueError("Stale or future watchlist borrow observation")
 
 

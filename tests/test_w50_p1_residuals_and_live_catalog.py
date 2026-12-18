@@ -2500,6 +2500,17 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
             watchlist_manifest=wl_ssr_null,
         )
 
+    # Same-millisecond microsecond skew passes while >=1ms future borrow fails closed.
+    same_ms_base = dt.datetime(2026, 12, 18, 15, 0, 5, 900_000, tzinfo=dt.UTC)
+    same_ms_obs = dt.datetime(2026, 12, 18, 15, 0, 5, 900_900, tzinfo=dt.UTC)
+    same_ms_now = int(same_ms_base.timestamp() * 1000)
+    bridge._parse_borrow_observation_utc(same_ms_obs.isoformat(), now_ms=same_ms_now)
+    with pytest.raises(ValueError, match="future"):
+        bridge._parse_borrow_observation_utc(
+            (same_ms_obs + dt.timedelta(milliseconds=1)).isoformat(),
+            now_ms=same_ms_now,
+        )
+
     # R7 P1-12: over-2% ALPACA RTH BUY refused independently of staged_path
     with pytest.raises(ValueError):
         bridge._validate_decision11_staged_preset(
