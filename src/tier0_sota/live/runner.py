@@ -1530,8 +1530,29 @@ def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> boo
     (InvalidURL, MissingSchema, InvalidSchema, URLRequired, JSONDecodeError, etc.) stay
     strictly fail-closed.
     """
-    if any(cls.__name__ in {"SSLError", "ChunkedEncodingError"} for cls in type(exc).__mro__):
+    if any(
+        cls.__name__ in {"SSLError", "ChunkedEncodingError", "ContentDecodingError"}
+        for cls in type(exc).__mro__
+    ):
         return False
+    chain: list[BaseException] = [exc]
+    seen_ids: set[int] = set()
+    while chain:
+        cur = chain.pop()
+        if id(cur) in seen_ids:
+            continue
+        seen_ids.add(id(cur))
+        if any(
+            cls.__name__ in {"SSLError", "ChunkedEncodingError", "ContentDecodingError"}
+            for cls in type(cur).__mro__
+        ):
+            return False
+        cur_status = _http_status_code(cur)
+        if cur_status is not None and not (cur_status == 429 or 500 <= cur_status <= 599):
+            return False
+        if cur.__cause__ is not None:
+            chain.append(cur.__cause__)
+        chain.extend(arg for arg in cur.args if isinstance(arg, BaseException))
     status = _http_status_code(exc)
     if status is None:
         if isinstance(exc, (TimeoutError, ConnectionError)):
@@ -1553,7 +1574,8 @@ def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
     if isinstance(exc, ObserverRequestException):
         return _is_transient_reconcile_observer_error(exc)
     if isinstance(exc, APIError):
-        return True
+        status = _http_status_code(exc)
+        return status is not None and (status == 429 or 500 <= status <= 599)
     if isinstance(exc, ValueError):
         return "causal quote" in str(exc)
     return False

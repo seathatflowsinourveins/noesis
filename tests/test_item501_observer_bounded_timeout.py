@@ -800,6 +800,72 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         doc_closed = sc_closed.scan(output_path=tmp_path / MOVERS)
     assert doc_closed["feed_sources"] == ["alpaca_sip"]
 
+    # Nested SSLError / ChunkedEncodingError under ConnectionError(TimeoutError) fail closed.
+    for nested_perm in (
+        RequestsConnectionError(SSLError(TimeoutError("ssl read timeout"))),
+        RequestsConnectionError(ChunkedEncodingError(TimeoutError("chunk read timeout"))),
+    ):
+        assert not scanner._is_transient_trf_error(nested_perm)
+        assert not runner._is_deferrable_reconcile_error(nested_perm)
+        obs_nested = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+        sess_nested = Session()
+        sess_nested.trust_env = False
+        data_nested = SimpleNamespace(
+            _session=sess_nested,
+            get_stock_trades=lambda req, _s=sess_nested: _s.get(
+                f"http://data.alpaca.markets/v2/stocks/trades?symbols={req.symbol_or_symbols}"
+            ).json(),
+        )
+        obs_nested.mount(data_nested)
+        sc_nested = scanner.ExtremeMoverScanner(
+            observer=obs_nested, pin_symbols=("NVDA",), data_client=data_nested
+        )
+        with (
+            patch.object(
+                scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars
+            ),
+            patch.object(HTTPAdapter, "send", side_effect=nested_perm),
+            patch.object(
+                scanner,
+                "fetch_stock_trades_paginated",
+                side_effect=lambda dc, req, **_kw: {
+                    req.symbol_or_symbols: dc.get_stock_trades(req)
+                },
+            ),
+            pytest.raises(RequestsConnectionError),
+        ):
+            obs_nested.call(
+                "sip",
+                5.0,
+                lambda _sc=sc_nested: _sc._enrich_sip(["NVDA"], datetime.now(UTC)),
+            )
+        assert obs_nested.status["sip"] == "unavailable"
+
+    # Worker priority gives HTTP 422 precedence over ValueError regardless of future ordering.
+    def _bars_value_err_plus_422(_dc, req, **_kw):
+        if "S000" in req.symbol_or_symbols:
+            raise ValueError("worker 0 schema error")
+        raise HTTPError("422 Unprocessable", response=resp_bars_422)
+
+    obs_prio = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sc_prio = scanner.ExtremeMoverScanner(
+        observer=obs_prio,
+        pin_symbols=("S000",),
+        data_client=SimpleNamespace(get_stock_bars=lambda *_a, **_k: {}),
+    )
+    with (
+        patch.object(scanner, "fetch_stock_bars_paginated", side_effect=_bars_value_err_plus_422),
+        pytest.raises(HTTPError) as prio_err,
+    ):
+        obs_prio.call(
+            "sip",
+            5.0,
+            lambda: sc_prio._fetch_bars_batched(
+                syms_batched, datetime.now(UTC), scanner.DataFeed.SIP, chunk_size=25
+            ),
+        )
+    assert prio_err.value.response is not None and prio_err.value.response.status_code == 422
+
 
 if __name__ == "__main__":
     _child(Path(sys.argv[1]), sys.argv[2], datetime.fromisoformat(sys.argv[3]))

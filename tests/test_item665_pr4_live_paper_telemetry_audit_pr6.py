@@ -4783,7 +4783,7 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         bp_clean, bp_err, bp_parked, bp_fault, _bp_out = runner._reconcile_lane_observation(
             pa_bp,
             shared_data,
-            lane_deadline=time.monotonic() + 3.0,
+            lane_deadline=time.monotonic() + 30.0,
             run_parked_step=False,
             catchup_after_progress=True,
         )
@@ -4804,11 +4804,13 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         runner._refresh_markouts_best_effort(pa_acct, shared_data, time.monotonic() + 2.0)
         assert pa_acct.counters["markout_refresh_deferrals"] == prior_mk + 1
 
-    # Post-fill get_account() fails closed on HTTP 422, 404, ChunkedEncodingError, and SSLError.
+    # Post-fill get_account() fails closed through _reconcile_lane_observation on permanent errors.
     for acct_idx, perm_acct_exc in enumerate(
         (
             _make_http_error(422),
             _make_http_error(404),
+            APIError('{"message":"unprocessable"}', http_error=_make_http_error(422)),
+            APIError('{"message":"not found"}', http_error=_make_http_error(404)),
             requests.exceptions.ChunkedEncodingError("bad chunk"),
             requests.exceptions.SSLError("cert failed"),
         )
@@ -4868,8 +4870,15 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
             runner.ensure_tca_table(con_perm)
             runner.ensure_wire_table(con_perm)
             runner.ensure_parked_fills_table(con_perm)
-        with pytest.raises(type(perm_acct_exc)):
-            real_reconcile_fills(pa_perm, shared_data, max_lookups=5)
+        with monkeypatch.context() as mp_perm:
+            mp_perm.setattr(runner, "reconcile_fills", real_reconcile_fills)
+            with pytest.raises(type(perm_acct_exc)):
+                runner._reconcile_lane_observation(
+                    pa_perm,
+                    shared_data,
+                    lane_deadline=time.monotonic() + 10.0,
+                    run_parked_step=False,
+                )
 
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(

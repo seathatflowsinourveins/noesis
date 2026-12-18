@@ -756,9 +756,32 @@ def _is_exempt_order_404(response: Response) -> bool:
     )
 
 
+def _has_non_transient_cause(exc: BaseException) -> bool:
+    """Return True if ``exc`` or its explicit cause/arg chain carries a permanent error."""
+    stack: list[BaseException] = [exc]
+    seen: set[int] = set()
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        if any(
+            cls.__name__ in {"SSLError", "ChunkedEncodingError", "ContentDecodingError"}
+            for cls in type(cur).__mro__
+        ):
+            return True
+        status = _http_exc_status_code(cur)
+        if status is not None and not (status == 429 or 500 <= status <= 599):
+            return True
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        stack.extend(arg for arg in cur.args if isinstance(arg, BaseException))
+    return False
+
+
 def _is_transient_trf_error(exc: BaseException) -> bool:
     """Return True only for transient TRF transport failures (Timeout/Connection/429/5xx)."""
-    if any(cls.__name__ in {"SSLError", "ChunkedEncodingError"} for cls in type(exc).__mro__):
+    if _has_non_transient_cause(exc):
         return False
     status = _http_exc_status_code(exc)
     if status is not None:
@@ -772,33 +795,30 @@ def _is_transient_trf_error(exc: BaseException) -> bool:
     )
 
 
+def _worker_error_rank(exc: BaseException) -> int:
+    code = _http_exc_status_code(exc)
+    if code in (401, 403):
+        return 0
+    if code is not None and 400 <= code < 500 and code != 429:
+        return 1
+    if not _is_transient_trf_error(exc):
+        return 2
+    return 3
+
+
 def _prioritized_worker_error(
     errors: Sequence[BaseException], observer: ObserverCycle | None
 ) -> BaseException | None:
-    """Return the highest-precedence worker failure (401/403 > non-transient > first)."""
+    """Return highest-precedence failure (401/403 > HTTP 4xx > non-transient > first)."""
     if not errors:
         return None
-    first_exc: BaseException = errors[0]
-    non_transient_exc: BaseException | None = None
-    auth_exc: BaseException | None = None
-    for exc in errors:
-        if auth_exc is None and _http_exc_status_code(exc) in (401, 403):
-            auth_exc = exc
-        if non_transient_exc is None and not _is_transient_trf_error(exc):
-            non_transient_exc = exc
+    candidates: list[BaseException] = list(errors)
     if observer is not None:
         with observer._failure_lock:
             latched = observer.failure
         if latched is not None:
-            if auth_exc is None and _http_exc_status_code(latched) in (401, 403):
-                auth_exc = latched
-            if non_transient_exc is None and not _is_transient_trf_error(latched):
-                non_transient_exc = latched
-    if auth_exc is not None:
-        return auth_exc
-    if non_transient_exc is not None:
-        return non_transient_exc
-    return first_exc
+            candidates.append(latched)
+    return min(candidates, key=_worker_error_rank)
 
 
 class ObserverCycle:
