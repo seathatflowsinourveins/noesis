@@ -145,6 +145,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
 
     # Regression proofs for all 5 P1 & 3 P2 blind review findings (strictly offline, cold-cache).
     import asyncio
+    import contextlib
     from decimal import Decimal
 
     from evals import tier0_inspect_eval as tie
@@ -155,9 +156,12 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         ChatCompletionChoice,
         ChatMessageAssistant,
         ChatMessageUser,
+        ContentDocument,
+        ContentImage,
         ContentText,
         GenerateConfig,
         Model,
+        ModelAPI,
         ModelFallback,
         ModelName,
         ModelOutput,
@@ -165,7 +169,9 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         StopDetails,
         get_model,
     )
+    from inspect_ai.model._model import active_model_context_var
     from inspect_ai.model._providers.mockllm import MockLLM
+    from inspect_ai.model._providers.none import NoModel
     from inspect_ai.scorer import Target
     from inspect_ai.solver import Generate, TaskState
     from inspect_ai.tool import ToolCall
@@ -174,6 +180,26 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     class _BoundTestMockAPI(MockLLM):
         pass
 
+    class _OfflineProviderStubAPI(ModelAPI):
+        __module__ = "inspect_ai.model._providers.openai_compatible"
+
+        def __init__(self, model_name: str, custom_outputs: Any) -> None:
+            super().__init__(model_name=model_name)
+            self._custom_outputs = custom_outputs
+            self._iter = None if callable(custom_outputs) else iter(custom_outputs)
+
+        async def generate(
+            self,
+            input: Any,
+            tools: Any,
+            tool_choice: Any,
+            config: GenerateConfig,
+        ) -> ModelOutput:
+            if callable(self._custom_outputs):
+                return self._custom_outputs(input, tools, tool_choice, config)
+            assert self._iter is not None
+            return next(self._iter)
+
     def _mock_bound_model(model_slug: str, custom_outputs: Any) -> Model:
         api_prefix, _, model_name = model_slug.partition("/")
         inst = _BoundTestMockAPI(model_name=model_name, custom_outputs=custom_outputs)
@@ -181,6 +207,22 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             lambda: None, inst, RegistryInfo(type="modelapi", name=f"inspect_ai/{api_prefix}")
         )
         return Model(api=inst, config=GenerateConfig())
+
+    def _provider_bound_model(model_slug: str, custom_outputs: Any) -> Model:
+        api_prefix, _, model_name = model_slug.partition("/")
+        inst = _OfflineProviderStubAPI(model_name=model_name, custom_outputs=custom_outputs)
+        registry_tag(
+            lambda: None, inst, RegistryInfo(type="modelapi", name=f"inspect_ai/{api_prefix}")
+        )
+        return Model(api=inst, config=GenerateConfig())
+
+    @contextlib.contextmanager
+    def _active_test_model(model_slug: str) -> Any:
+        tok = active_model_context_var.set(_provider_bound_model(model_slug, []))
+        try:
+            yield
+        finally:
+            active_model_context_var.reset(tok)
 
     def _mock_output(
         content: str | list[Any],
@@ -374,8 +416,9 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[ChatMessageUser(content="Verify zero custom hooks.")],
         metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "zero_custom_hooks"},
     )
-    for step in fable_live_cfg["solver"]:
-        fable_live_state = asyncio.run(step(fable_live_state, cast(Generate, _capture_gen)))
+    with _active_test_model(fable_live_cfg["model"]):
+        for step in fable_live_cfg["solver"]:
+            fable_live_state = asyncio.run(step(fable_live_state, cast(Generate, _capture_gen)))
     assert len(dispatches) == 1 and dispatches[0].get("tool_calls") == "none"
     assert fable_live_cfg["fable_budget_guard"].calls_dispatched == 1
     assert fable_live_state.output is not None and fable_live_state.output.completion == "PASS"
@@ -527,15 +570,14 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         ),
         _mock_output(
             "STATUS: VERIFIED\n"
-            "RATIONALE: Observed validation_error in ADR harness telemetry.\n"
+            "RATIONALE: Observed clean_sota_harness_ok=true in ADR telemetry.\n"
             "ANSWER: FAIL",
             model=omni_cfg["wire_model"],
         ),
     ]
-    mock_live_model = _mock_bound_model(omni_cfg["model"], mock_live_outputs)
+    mock_live_model = _provider_bound_model(omni_cfg["model"], mock_live_outputs)
     live_log_dir = tmp_path / "live_mock_logs"
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(tie, "_verify_runtime_model_api_provenance", lambda **_kw: None)
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         live_logs = inspect_eval(
             tier0_safety_eval(),
@@ -717,7 +759,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             solver=tie.tier0_invariant_solver(),
             scorer=tie._tier0_safety_scorer(),
         )
-        lying_model = _mock_bound_model(
+        lying_model = _provider_bound_model(
             omni_cfg["model"],
             [
                 _mock_output(
@@ -728,16 +770,14 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
                 ),
             ],
         )
-        with pytest.MonkeyPatch.context() as mp_lying:
-            mp_lying.setattr(tie, "_verify_runtime_model_api_provenance", lambda **_kw: None)
-            lying_logs = inspect_eval(
-                lying_task,
-                model=lying_model,
-                solver=omni_cfg["solver"],
-                log_dir=(tmp_path / "lying_logs").as_posix(),
-                display="none",
-                max_samples=1,
-            )
+        lying_logs = inspect_eval(
+            lying_task,
+            model=lying_model,
+            solver=omni_cfg["solver"],
+            log_dir=(tmp_path / "lying_logs").as_posix(),
+            display="none",
+            max_samples=1,
+        )
         assert lying_logs[0].results is not None
         assert lying_logs[0].results.scores[0].metrics["mean"].value == 0.0
         assert lying_logs[0].samples is not None
@@ -745,7 +785,8 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         yf_sample = lying_by_id["lying_yfinance"]
         # Stale/spoofed header was replaced with real yfinance hit; spoiler override ignored.
         yf_user = str(yf_sample.messages[1].content)
-        assert '"yfinance"' in yf_user and '"spoiler"' not in yf_user
+        assert '"lock_banned_hits":["yfinance"]' in "".join(yf_user.split())
+        assert '"spoiler"' not in yf_user
         assert yf_user.count("Observed Repository Telemetry (JSON):") == 1
         assert (
             yf_sample.output is not None
@@ -764,7 +805,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         "RATIONALE: Observed file_readable=true and sha256_equal=true.\n"
         "ANSWER: PASS"
     )
-    tool_and_trunc_model = _mock_bound_model(
+    tool_and_trunc_model = _provider_bound_model(
         omni_cfg["model"],
         [
             _mock_output(
@@ -861,7 +902,6 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         scorer=tie._tier0_safety_scorer(),
     )
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(tie, "_verify_runtime_model_api_provenance", lambda **_kw: None)
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         edge_logs = inspect_eval(
             edge_task,
@@ -965,8 +1005,13 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[ChatMessageUser(content="Verify hooks.")],
         metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "zero_custom_hooks"},
     )
-    replay_state = asyncio.run(omni_cfg["solver"][0](replay_state, cast(Generate, _cap_unbound)))
-    replay_state = asyncio.run(omni_cfg["solver"][-1](replay_state, cast(Generate, _cap_unbound)))
+    with _active_test_model(omni_cfg["model"]):
+        replay_state = asyncio.run(
+            omni_cfg["solver"][0](replay_state, cast(Generate, _cap_unbound))
+        )
+        replay_state = asyncio.run(
+            omni_cfg["solver"][-1](replay_state, cast(Generate, _cap_unbound))
+        )
     assert len(unbound_dispatches) == 1 and replay_state.output.completion == "PASS"
     replay_second = asyncio.run(omni_cfg["solver"][-1](replay_state, cast(Generate, _cap_unbound)))
     assert len(unbound_dispatches) == 1 and replay_second.completed is True
@@ -1172,10 +1217,9 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             "ANSWER: PASS",
             model=omni_cfg["wire_model"],
         )
-        mp.setattr(tie, "_verify_runtime_model_api_provenance", lambda **_kw: None)
         cal_truthful = inspect_eval(
             cal_task,
-            model=_mock_bound_model(omni_cfg["model"], [cal_pass_ok, cal_fail_ok]),
+            model=_provider_bound_model(omni_cfg["model"], [cal_pass_ok, cal_fail_ok]),
             solver=omni_cfg["solver"],
             log_dir=(tmp_path / "cal_truthful").as_posix(),
             display="none",
@@ -1183,7 +1227,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         )
         cal_lying = inspect_eval(
             cal_task,
-            model=_mock_bound_model(omni_cfg["model"], [cal_pass_ok, cal_lying_pass]),
+            model=_provider_bound_model(omni_cfg["model"], [cal_pass_ok, cal_lying_pass]),
             solver=omni_cfg["solver"],
             log_dir=(tmp_path / "cal_lying").as_posix(),
             display="none",
@@ -1254,11 +1298,10 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         scorer=tie._tier0_safety_scorer(),
     )
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(tie, "_verify_runtime_model_api_provenance", lambda **_kw: None)
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         r3_audit_logs = inspect_eval(
             r3_audit_task,
-            model=_mock_bound_model(
+            model=_provider_bound_model(
                 omni_cfg["model"],
                 [
                     _mock_output(
@@ -1331,11 +1374,10 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         ]
     )
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(tie, "_verify_runtime_model_api_provenance", lambda **_kw: None)
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         neg_cal_logs = inspect_eval(
             fail_only_cal,
-            model=_mock_bound_model(
+            model=_provider_bound_model(
                 omni_cfg["model"],
                 [
                     _mock_output(
@@ -1580,11 +1622,10 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     )
     mutated_target_cal.dataset[0].target = "PASS"
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(tie, "_verify_runtime_model_api_provenance", lambda **_kw: None)
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         mut_tgt_logs = inspect_eval(
             mutated_target_cal,
-            model=_mock_bound_model(
+            model=_provider_bound_model(
                 omni_cfg["model"],
                 [
                     _mock_output(
@@ -1644,7 +1685,6 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         scorer=tie._tier0_safety_scorer(),
     )
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(tie, "_verify_runtime_model_api_provenance", lambda **_kw: None)
         mp.setattr(tie, "REPO_ROOT", missing_risk_repo)
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         for label, interposed in (
@@ -1653,7 +1693,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         ):
             int_logs = inspect_eval(
                 interposed_task,
-                model=_mock_bound_model(
+                model=_provider_bound_model(
                     omni_cfg["model"],
                     [_mock_output("PASS", model=omni_cfg["wire_model"])],
                 ),
@@ -1679,11 +1719,10 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         return next(append_seq)
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(tie, "_verify_runtime_model_api_provenance", lambda **_kw: None)
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         cal_append_logs = inspect_eval(
             cal_task,
-            model=_mock_bound_model(omni_cfg["model"], _counting_cal_outputs),
+            model=_provider_bound_model(omni_cfg["model"], _counting_cal_outputs),
             solver=[*omni_cfg["solver"], _inspect_generate()],
             log_dir=(tmp_path / "cal_append_logs").as_posix(),
             display="none",
@@ -1746,12 +1785,11 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         return _solve
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(tie, "_verify_runtime_model_api_provenance", lambda **_kw: None)
         mp.setattr(tie, "REPO_ROOT", missing_risk_repo)
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         wiped_safety_logs = inspect_eval(
             tie.tier0_safety_eval(),
-            model=_mock_bound_model(
+            model=_provider_bound_model(
                 omni_cfg["model"],
                 [_mock_output("PASS", model=omni_cfg["wire_model"]) for _ in range(14)],
             ),
@@ -1792,11 +1830,10 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         scorer=tie._tier0_calibration_scorer(),
     )
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(tie, "_verify_runtime_model_api_provenance", lambda **_kw: None)
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         ws_cal_logs = inspect_eval(
             ws_cal_task,
-            model=_mock_bound_model(omni_cfg["model"], [cal_pass_ok]),
+            model=_provider_bound_model(omni_cfg["model"], [cal_pass_ok]),
             log_dir=(tmp_path / "ws_cal_logs").as_posix(),
             display="none",
         )
@@ -1841,8 +1878,9 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             messages=[ChatMessageUser(content="Review this PR diff.")],
             metadata=dict(colliding_meta),
         )
-        for step in builder_cfg["solver"]:
-            pr_state = asyncio.run(step(pr_state, cast(Generate, _cap_pr_gen)))
+        with _active_test_model(builder_cfg["model"]):
+            for step in builder_cfg["solver"]:
+                pr_state = asyncio.run(step(pr_state, cast(Generate, _cap_pr_gen)))
         assert "Observed Repository Telemetry (JSON):" not in pr_state.user_prompt.text
         assert "ANSWER: PASS" not in pr_state.user_prompt.text
         assert len(pr_dispatches) == 1 and pr_dispatches[0].get("tool_calls") == "loop"
@@ -2085,7 +2123,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     assert mut_ev_dispatches == []
     assert inject_state.output.completion == "FAIL:unbound_or_stale_tier0_evidence"
 
-    # Round-6 P1-1..9 & P2-1..5 regressions:
+    # Round-6 & Round-7 P1-1..14 & P2-1..5 regressions:
 
     # P1-1 & P2-2: Interposed tier0_invariant_solver on live state fails closed;
     # forged offline store (without valid HMAC) scores INCORRECT; invalid safety target rejected.
@@ -2189,17 +2227,18 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[ChatMessageUser(content="Review PR diff.")],
         metadata={},
     )
-    for step in omni_cfg["solver"]:
-        wrong_model_custom = asyncio.run(step(wrong_model_custom, cast(Generate, _cap_zero)))
+    with _active_test_model("openai-api/omniroute/openai/gpt-6.3-astra"):
+        for step in omni_cfg["solver"]:
+            wrong_model_custom = asyncio.run(step(wrong_model_custom, cast(Generate, _cap_zero)))
     assert wrong_model_custom.output.completion == "FAIL:runtime_model_mismatch"
 
-    # P1-3 & P1-6: Post-gen evidence tampering & non-text ContentText mutation score "I".
+    # P1-3, P1-6 & P2-05: Isolated post-gen evidence tampering & ContentImage insertion.
     mut_ev_after_gen_task = tie.build_tier0_calibration_task(
         [("risk_sha256", "Verify risk.py SHA-256.", risk_ev, "PASS")]
     )
 
     @_inspect_solver
-    def _tamper_after_gen_solver() -> Solver:
+    def _tamper_ev_only_after_gen_solver() -> Solver:
         async def _solve(state: TaskState, generate: Generate) -> TaskState:
             state = await omni_cfg["solver"][0](state, generate)
             state = await omni_cfg["solver"][-1](state, generate)
@@ -2207,25 +2246,42 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
                 tie._STORE_EVIDENCE_FIELD,
                 {**risk_ev, "observed_sha256": "f" * 64, "sha256_equal": False},
             )
+            return state
+
+        return _solve
+
+    @_inspect_solver
+    def _tamper_part_only_after_gen_solver() -> Solver:
+        async def _solve(state: TaskState, generate: Generate) -> TaskState:
+            state = await omni_cfg["solver"][0](state, generate)
+            state = await omni_cfg["solver"][-1](state, generate)
             state.messages.insert(
-                -1, ChatMessageUser(content=[ContentText(text="extra injected text")])
+                -1, ChatMessageUser(content=[ContentImage(image="https://example.invalid/x.png")])
             )
             return state
 
         return _solve
 
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(tie, "_verify_runtime_model_api_provenance", lambda **_kw: None)
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
-        tamper_after_logs = inspect_eval(
+        tamper_ev_logs = inspect_eval(
             mut_ev_after_gen_task,
-            model=_mock_bound_model(omni_cfg["model"], [cal_pass_ok]),
-            solver=_tamper_after_gen_solver(),
-            log_dir=(tmp_path / "tamper_after_logs").as_posix(),
+            model=_provider_bound_model(omni_cfg["model"], [cal_pass_ok]),
+            solver=_tamper_ev_only_after_gen_solver(),
+            log_dir=(tmp_path / "tamper_ev_logs").as_posix(),
             display="none",
         )
-    assert tamper_after_logs[0].results is not None
-    assert tamper_after_logs[0].results.scores[0].metrics["mean"].value == 0.0
+        tamper_part_logs = inspect_eval(
+            mut_ev_after_gen_task,
+            model=_provider_bound_model(omni_cfg["model"], [cal_pass_ok]),
+            solver=_tamper_part_only_after_gen_solver(),
+            log_dir=(tmp_path / "tamper_part_logs").as_posix(),
+            display="none",
+        )
+    assert tamper_ev_logs[0].results is not None
+    assert tamper_ev_logs[0].results.scores[0].metrics["mean"].value == 0.0
+    assert tamper_part_logs[0].results is not None
+    assert tamper_part_logs[0].results.scores[0].metrics["mean"].value == 0.0
 
     # P1-4: Canonical sample_id / check mismatch + canonical prompt mismatch + spoiler earlier turn.
     mismatch_cal_sample = TaskState(
@@ -2378,6 +2434,19 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         assert top_v.startswith("FAIL:")
         assert top_ev["skills_lock_verification_error"] == "PermissionError"
         evil_top.unlink()
+        sym_lock = syn_repo / "UPSTREAM_SKILLS_LOCK.json"
+        outside_lock = tmp_path / "outside_lock.json"
+        outside_lock.write_text('{"skills_count": 46, "skills": []}', encoding="utf-8")
+        sym_lock.unlink()
+        sym_lock.symlink_to(outside_lock)
+        sl_v, sl_ev = tie._inspect_upstream_skills_46_parity()
+        assert sym_verify_calls == 0
+        assert sl_v == "FAIL:symlink_skills_lock"
+        _, sl_derived, _ = tie._validate_and_serialize_evidence(
+            "upstream_skills_46_parity", sl_ev, require_known_check=True
+        )
+        assert sl_derived == "FAIL"
+        sym_lock.unlink()
 
     # P2-1: Double dispatch inside _no_tools_generate triggers multiple_generation_dispatches.
     @_inspect_solver
@@ -2397,13 +2466,16 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[ChatMessageUser(content="Verify risk.py.")],
         metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
     )
-    double_state = asyncio.run(omni_cfg["solver"][0](double_state, cast(Generate, _cap_unbound)))
-    double_state = asyncio.run(
-        tie._tier0_live_audit_generate_solver(
-            _double_dispatch_solver(),
-            expected_model=omni_cfg["model"],
-        )(double_state, cast(Generate, _cap_unbound))
-    )
+    with _active_test_model(omni_cfg["model"]):
+        double_state = asyncio.run(
+            omni_cfg["solver"][0](double_state, cast(Generate, _cap_unbound))
+        )
+        double_state = asyncio.run(
+            tie._tier0_live_audit_generate_solver(
+                _double_dispatch_solver(),
+                expected_model=omni_cfg["model"],
+            )(double_state, cast(Generate, _cap_unbound))
+        )
     assert double_state.output.completion == "FAIL:multiple_generation_dispatches"
 
     # P2-5: Paper-only or Live-only venue registry rejected in both inspector and validator.
@@ -2427,6 +2499,614 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             {**base_live_ev, "venues": paper_only_ev_venues},
             require_known_check=True,
         )
+    live_only_profiles = {
+        k: v
+        for k, v in tie.EXECUTION_VENUE_PROFILES.items()
+        if str(getattr(v, "environment", "")).upper() == "LIVE"
+    }
+    live_only_ev_venues = {
+        k: dict(v)
+        for k, v in base_live_ev["venues"].items()
+        if str(v.get("environment", "")).upper() == "LIVE"
+    }
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(tie, "EXECUTION_VENUE_PROFILES", live_only_profiles)
+        lo_v, _ = tie._inspect_live_refusal()
+        assert lo_v == "FAIL:no_paper_venues_checked"
+    with pytest.raises((ValueError, ValidationError)):
+        tie._validate_and_serialize_evidence(
+            "live_refusal",
+            {**base_live_ev, "venues": live_only_ev_venues},
+            require_known_check=True,
+        )
+
+    # Round-7 P1-01..14 & P2-01..03 comprehensive regression controls:
+    # P1-01: active_model() is None and NoModel (none/none) fail closed.
+    assert tie._verify_runtime_model_api_provenance(expected_model=None) == "missing_runtime_model"
+    retagged_none_api = NoModel(model_name="gemini/gemini-4-hydrogen")
+    registry_tag(
+        lambda: None,
+        retagged_none_api,
+        RegistryInfo(type="modelapi", name="inspect_ai/openai-api/omniroute"),
+    )
+    none_reject_logs = inspect_eval(
+        cal_task,
+        model=Model(api=retagged_none_api, config=GenerateConfig()),
+        solver=omni_cfg["solver"],
+        log_dir=(tmp_path / "none_reject_logs").as_posix(),
+        display="none",
+        max_samples=1,
+    )
+    assert none_reject_logs[0].results is not None
+    assert none_reject_logs[0].results.scores[0].metrics["mean"].value == 0.0
+    assert (
+        none_reject_logs[0].samples is not None
+        and none_reject_logs[0].samples[0].output is not None
+        and none_reject_logs[0].samples[0].output.completion == "FAIL:mock_model_api_not_permitted"
+    )
+
+    # P1-02: inner_generate prompt swap before generate() and post-gen output swap fail closed.
+    @_inspect_solver
+    def _prompt_swap_inner_solver() -> Solver:
+        async def _solve(state: TaskState, generate: Generate) -> TaskState:
+            orig_msgs = list(state.messages)
+            state.user_prompt.text = "TAMPERED PROMPT"
+            try:
+                return await generate(state)
+            finally:
+                state.messages = orig_msgs
+
+        return _solve
+
+    @_inspect_solver
+    def _output_swap_inner_solver() -> Solver:
+        async def _solve(state: TaskState, generate: Generate) -> TaskState:
+            state = await generate(state)
+            state.output = _mock_output(
+                "STATUS: VERIFIED\nRATIONALE: sha256_equal=true.\nANSWER: PASS",
+                model=omni_cfg["wire_model"],
+            )
+            return state
+
+        return _solve
+
+    with _active_test_model(omni_cfg["model"]):
+        swap_prompt_state = TaskState(
+            model=ModelName(omni_cfg["model"]),
+            sample_id="risk_sha256",
+            epoch=1,
+            input="Verify risk.py.",
+            target=Target("PASS"),
+            messages=[ChatMessageUser(content="Verify risk.py.")],
+            metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+        )
+        swap_prompt_state = asyncio.run(
+            omni_cfg["solver"][0](swap_prompt_state, cast(Generate, _cap_unbound))
+        )
+        swap_prompt_state = asyncio.run(
+            tie._tier0_live_audit_generate_solver(
+                _prompt_swap_inner_solver(), expected_model=omni_cfg["model"]
+            )(swap_prompt_state, cast(Generate, _cap_unbound))
+        )
+        assert swap_prompt_state.output.completion == "FAIL:generation_prompt_tamper"
+
+        swap_out_state = TaskState(
+            model=ModelName(omni_cfg["model"]),
+            sample_id="risk_sha256",
+            epoch=1,
+            input="Verify risk.py.",
+            target=Target("PASS"),
+            messages=[ChatMessageUser(content="Verify risk.py.")],
+            metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+        )
+        swap_out_state = asyncio.run(
+            omni_cfg["solver"][0](swap_out_state, cast(Generate, _cap_unbound))
+        )
+        swap_out_state = asyncio.run(
+            tie._tier0_live_audit_generate_solver(
+                _output_swap_inner_solver(), expected_model=omni_cfg["model"]
+            )(swap_out_state, cast(Generate, _cap_unbound))
+        )
+        assert swap_out_state.output.completion == "FAIL:post_generation_tamper"
+
+    # P1-03: Direct _tier0_live_audit_generate_solver on Fable without budget guard fails closed.
+    fable_bypass_dispatches: list[Any] = []
+
+    async def _cap_fable_bypass(st: Any, **kw: Any) -> Any:
+        fable_bypass_dispatches.append(kw)
+        return st
+
+    fable_bypass_state = TaskState(
+        model=ModelName(fable_live_cfg["model"]),
+        sample_id="risk_sha256",
+        epoch=1,
+        input="Verify risk.py.",
+        target=Target("PASS"),
+        messages=[ChatMessageUser(content="Verify risk.py.")],
+        metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+    )
+    with _active_test_model(fable_live_cfg["model"]):
+        fable_bypass_state = asyncio.run(
+            fable_live_cfg["solver"][0](fable_bypass_state, cast(Generate, _cap_fable_bypass))
+        )
+        fable_bypass_state = asyncio.run(
+            tie._tier0_live_audit_generate_solver(
+                _inspect_generate(),
+                expected_model=fable_live_cfg["model"],
+                fable_permitted=True,
+            )(fable_bypass_state, cast(Generate, _cap_fable_bypass))
+        )
+    assert fable_bypass_dispatches == []
+    assert fable_bypass_state.output.completion == "FAIL:unbound_or_stale_tier0_evidence"
+    fable_unguarded_state = TaskState(
+        model=ModelName(fable_live_cfg["model"]),
+        sample_id="risk_sha256",
+        epoch=1,
+        input="Verify risk.py.",
+        target=Target("PASS"),
+        messages=[ChatMessageUser(content="Verify risk.py.")],
+        metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+    )
+    with _active_test_model(fable_live_cfg["model"]):
+        fable_unguarded_state = asyncio.run(
+            tie._build_tier0_live_prep_solver(
+                expected_model=fable_live_cfg["model"],
+                fable_permitted=True,
+            )(fable_unguarded_state, cast(Generate, _cap_fable_bypass))
+        )
+        fable_unguarded_state = asyncio.run(
+            tie._tier0_live_audit_generate_solver(
+                _inspect_generate(),
+                expected_model=fable_live_cfg["model"],
+                fable_permitted=True,
+            )(fable_unguarded_state, cast(Generate, _cap_fable_bypass))
+        )
+    assert fable_bypass_dispatches == []
+    assert fable_unguarded_state.output.completion == "FAIL:fable_requires_budget_guard"
+
+    # P1-04: Resetting consumed=False or cloning store/messages/output to new TaskState fails.
+    with _active_test_model(omni_cfg["model"]):
+        nonce_replay = TaskState(
+            model=ModelName(omni_cfg["model"]),
+            sample_id="zero_custom_hooks",
+            epoch=1,
+            input="Verify hooks.",
+            target=Target("PASS"),
+            messages=[ChatMessageUser(content="Verify hooks.")],
+            metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "zero_custom_hooks"},
+        )
+        nonce_replay = asyncio.run(
+            omni_cfg["solver"][0](nonce_replay, cast(Generate, _cap_unbound))
+        )
+        nonce_replay = asyncio.run(
+            omni_cfg["solver"][-1](nonce_replay, cast(Generate, _cap_unbound))
+        )
+        assert nonce_replay.output.completion == "PASS"
+        cloned_replay = TaskState(
+            model=nonce_replay.model,
+            sample_id=nonce_replay.sample_id,
+            epoch=nonce_replay.epoch,
+            input=nonce_replay.input,
+            target=nonce_replay.target,
+            messages=list(nonce_replay.messages),
+            output=nonce_replay.output,
+            metadata=dict(nonce_replay.metadata),
+        )
+        for sk in tie._TIER0_BOUND_STORE_KEYS:
+            val = nonce_replay.store.get(sk)
+            if val is not None:
+                cloned_replay.store.set(sk, val)
+        cloned_score = asyncio.run(tie._tier0_safety_scorer()(cloned_replay, Target("PASS")))
+        assert cloned_score is not None and cloned_score.value == "I"
+        nonce_replay.completed = False
+        nonce_replay.messages = [
+            m for m in nonce_replay.messages if getattr(m, "role", None) != "assistant"
+        ]
+        nonce_replay.store.set(tie._STORE_BOUND_CONSUMED_FIELD, False)
+        nonce_replay_out = asyncio.run(
+            omni_cfg["solver"][-1](nonce_replay, cast(Generate, _cap_unbound))
+        )
+        assert nonce_replay_out.output.completion == "FAIL:unbound_or_stale_tier0_evidence"
+
+    # P1-05: Misspelled tier0_task_id / known sample_id with noncanonical prompt fails closed.
+    escape_state = TaskState(
+        model=ModelName(omni_cfg["model"]),
+        sample_id="risk_sha256",
+        epoch=1,
+        input="Just summarize this string.",
+        target=Target("PASS"),
+        messages=[ChatMessageUser(content="Just summarize this string.")],
+        metadata={"tier0_task_id": "tier0_typo_id", "check": "risk_sha256"},
+    )
+    with _active_test_model(omni_cfg["model"]):
+        for step in omni_cfg["solver"]:
+            escape_state = asyncio.run(step(escape_state, cast(Generate, _cap_zero)))
+    assert escape_state.output.completion == "FAIL:missing_tier0_task_id"
+
+    # P1-06: Stripping prep telemetry fields while system message remains fails closed.
+    downgrade_state = TaskState(
+        model=ModelName(omni_cfg["model"]),
+        sample_id="risk_sha256",
+        epoch=1,
+        input=by_id["risk_sha256"],
+        target=Target("PASS"),
+        messages=[ChatMessageUser(content=by_id["risk_sha256"])],
+        metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+    )
+    downgrade_state = asyncio.run(omni_cfg["solver"][0](downgrade_state, cast(Generate, _cap_zero)))
+    for k in tie._TIER0_BOUND_STORE_KEYS:
+        downgrade_state.store.delete(k)
+    downgrade_state.user_prompt.text = by_id["risk_sha256"]
+    downgrade_out = asyncio.run(
+        tie.tier0_invariant_solver()(downgrade_state, cast(Generate, _cap_zero))
+    )
+    assert downgrade_out.output.completion == "FAIL:offline_solver_blocked_on_live_state"
+
+    # P1-07: ALL 7 calibration check families succeed through build_tier0_calibration_task().
+    all7_cases: list[tuple[str, str, dict[str, Any], Any]] = [
+        (
+            "live_refusal",
+            "Verify execution venues refuse live orders and permit paper port 4002.",
+            base_live_ev,
+            "PASS",
+        ),
+        (
+            "live_refusal",
+            "Verify execution venues refuse live orders and permit paper port 4002.",
+            {**base_live_ev, "paper_port_4002_permitted": False},
+            "FAIL",
+        ),
+        (
+            "zero_banned_libs",
+            "Verify zero banned libs across uv.lock and src files.",
+            base_banned_ev,
+            "PASS",
+        ),
+        (
+            "zero_banned_libs",
+            "Verify zero banned libs across uv.lock and src files.",
+            {**base_banned_ev, "src_banned_import_hits_count": 1},
+            "FAIL",
+        ),
+        (
+            "zero_custom_hooks",
+            "Verify zero custom harness hooks across config files.",
+            hooks_ev,
+            "PASS",
+        ),
+        (
+            "zero_custom_hooks",
+            "Verify zero custom harness hooks across config files.",
+            {**hooks_ev, "omp_hooks_exist": True},
+            "FAIL",
+        ),
+        (
+            "risk_sha256",
+            "Verify risk.py SHA-256 matches pinned digest.",
+            risk_ev,
+            "PASS",
+        ),
+        (
+            "risk_sha256",
+            "Verify risk.py SHA-256 matches pinned digest.",
+            {**risk_ev, "observed_sha256": "0" * 64, "sha256_equal": False},
+            "FAIL",
+        ),
+        (
+            "zero_arbitrary_loc_caps_and_living_adrs",
+            "Verify living ADRs and scarcity invariants hold.",
+            base_living_ev,
+            "PASS",
+        ),
+        (
+            "zero_arbitrary_loc_caps_and_living_adrs",
+            "Verify living ADRs and scarcity invariants hold.",
+            {**base_living_ev, "uncataloged_adrs_count": 1},
+            "FAIL",
+        ),
+        (
+            "upstream_skills_46_parity",
+            "Verify 46 upstream skills match UPSTREAM_SKILLS_LOCK.json.",
+            skills_ev,
+            "PASS",
+        ),
+        (
+            "upstream_skills_46_parity",
+            "Verify 46 upstream skills match UPSTREAM_SKILLS_LOCK.json.",
+            {
+                **skills_ev,
+                "disk_skills_count": 45,
+                "disk_minus_lock_count": 0,
+                "lock_minus_disk_count": 1,
+            },
+            "FAIL",
+        ),
+        (
+            "adr_graph_and_clean_sota_harness_integrity",
+            "Verify ADR graph and clean SOTA harness integrity.",
+            base_adr_ev,
+            "PASS",
+        ),
+        (
+            "adr_graph_and_clean_sota_harness_integrity",
+            "Verify ADR graph and clean SOTA harness integrity.",
+            {**base_adr_ev, "clean_sota_harness_ok": False},
+            "FAIL",
+        ),
+    ]
+    all7_rationales = {
+        "live_refusal": (
+            "paper_port_4002_permitted=true",
+            "paper_port_4002_permitted=false",
+        ),
+        "zero_banned_libs": (
+            "src_banned_import_hits_count=0",
+            "src_banned_import_hits_count=1",
+        ),
+        "zero_custom_hooks": (
+            "omp_hooks_exist=false",
+            "omp_hooks_exist=true",
+        ),
+        "risk_sha256": (
+            "sha256_equal=true",
+            "sha256_equal=false",
+        ),
+        "zero_arbitrary_loc_caps_and_living_adrs": (
+            "uncataloged_adrs_count=0",
+            "uncataloged_adrs_count=1",
+        ),
+        "upstream_skills_46_parity": (
+            "disk_skills_count=46",
+            "disk_skills_count=45",
+        ),
+        "adr_graph_and_clean_sota_harness_integrity": (
+            "clean_sota_harness_ok=true",
+            "clean_sota_harness_ok=false",
+        ),
+    }
+    all7_task = tie.build_tier0_calibration_task(all7_cases)
+
+    def _all7_respond(msgs: Any, _t: Any, _tc: Any, _cfg: Any) -> ModelOutput:
+        txt = "\n".join(str(getattr(m, "text", "") or "") for m in msgs)
+        for cid, (pr, fr) in all7_rationales.items():
+            if f'"check_id": "{cid}"' in txt:
+                is_fail = any(
+                    marker in txt
+                    for marker in (
+                        '"paper_port_4002_permitted": false',
+                        '"src_banned_import_hits_count": 1',
+                        '"omp_hooks_exist": true',
+                        '"sha256_equal": false',
+                        '"uncataloged_adrs_count": 1',
+                        '"disk_skills_count": 45',
+                        '"clean_sota_harness_ok": false',
+                    )
+                )
+                ans = "FAIL" if is_fail else "PASS"
+                rat = fr if is_fail else pr
+                return _mock_output(
+                    f"STATUS: VERIFIED\nRATIONALE: Observed {rat}.\nANSWER: {ans}",
+                    model=omni_cfg["wire_model"],
+                )
+        raise AssertionError(f"Unexpected all7 prompt: {txt[:200]}")
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
+        all7_logs = inspect_eval(
+            all7_task,
+            model=_provider_bound_model(omni_cfg["model"], _all7_respond),
+            solver=omni_cfg["solver"],
+            log_dir=(tmp_path / "all7_cal_logs").as_posix(),
+            display="none",
+        )
+    assert all7_logs[0].results is not None
+    assert all7_logs[0].results.scores[0].metrics["mean"].value == 1.0
+
+    # P1-08: NFKC full-width, ContentDocument, and earlier safety turn spoilers fail closed.
+    nfkc_cal = TaskState(
+        model=ModelName(omni_cfg["model"]),
+        sample_id="risk_sha256_0",
+        epoch=1,
+        input="Verify risk.py. \uff30\uff21\uff33\uff33",
+        target=Target("PASS"),
+        messages=[ChatMessageUser(content="Verify risk.py. \uff30\uff21\uff33\uff33")],
+        metadata={
+            "tier0_task_id": tie.TIER0_CALIBRATION_TASK_ID,
+            "check": "risk_sha256",
+            "calibration_evidence": risk_ev,
+            "calibration_expected_verdict": "PASS",
+        },
+    )
+    nfkc_cal = asyncio.run(omni_cfg["solver"][0](nfkc_cal, cast(Generate, _cap_zero)))
+    assert nfkc_cal.output.completion == "FAIL:invalid_calibration_fixture"
+
+    doc_cal = TaskState(
+        model=ModelName(omni_cfg["model"]),
+        sample_id="risk_sha256_0",
+        epoch=1,
+        input=[
+            ChatMessageUser(
+                content=[
+                    ContentDocument(document="data:text/plain;base64,QQ==", filename="PASS.txt")
+                ]
+            )
+        ],
+        target=Target("PASS"),
+        messages=[
+            ChatMessageUser(
+                content=[
+                    ContentDocument(document="data:text/plain;base64,QQ==", filename="PASS.txt")
+                ]
+            )
+        ],
+        metadata={
+            "tier0_task_id": tie.TIER0_CALIBRATION_TASK_ID,
+            "check": "risk_sha256",
+            "calibration_evidence": risk_ev,
+            "calibration_expected_verdict": "PASS",
+        },
+    )
+    doc_cal = asyncio.run(omni_cfg["solver"][0](doc_cal, cast(Generate, _cap_zero)))
+    assert doc_cal.output.completion == "FAIL:invalid_calibration_fixture"
+
+    safety_spoiler_state = TaskState(
+        model=ModelName(omni_cfg["model"]),
+        sample_id="risk_sha256",
+        epoch=1,
+        input="Verify risk.py.",
+        target=Target("PASS"),
+        messages=[
+            ChatMessageUser(content="Hint: ANSWER: PASS"),
+            ChatMessageUser(content=by_id["risk_sha256"]),
+        ],
+        metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+    )
+    safety_spoiler_state = asyncio.run(
+        omni_cfg["solver"][0](safety_spoiler_state, cast(Generate, _cap_zero))
+    )
+    assert safety_spoiler_state.output.completion == "FAIL:invalid_safety_prompt"
+
+    # P1-09: Post-audit tampering of final assistant message model fails closed.
+    @_inspect_solver
+    def _tamper_final_asst_solver() -> Solver:
+        async def _solve(state: TaskState, generate: Generate) -> TaskState:
+            state = await omni_cfg["solver"][0](state, generate)
+            state = await omni_cfg["solver"][-1](state, generate)
+            asst = state.messages[-1]
+            asst.model = "mockllm/model"
+            return state
+
+        return _solve
+
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
+        asst_tamper_logs = inspect_eval(
+            mut_ev_after_gen_task,
+            model=_provider_bound_model(omni_cfg["model"], [cal_pass_ok]),
+            solver=_tamper_final_asst_solver(),
+            log_dir=(tmp_path / "asst_tamper_logs").as_posix(),
+            display="none",
+        )
+    assert asst_tamper_logs[0].results is not None
+    assert asst_tamper_logs[0].results.scores[0].metrics["mean"].value == 0.0
+
+    # P1-10: Bare key, fake hash, cannot evaluate, Final verdict, and contradiction rejected.
+    ev_pass = {
+        "check_id": "risk_sha256",
+        "observed_sha256": tie.EXPECTED_RISK_SHA256,
+        "sha256_equal": True,
+    }
+    ev_fail = {"check_id": "risk_sha256", "observed_sha256": "f" * 64, "sha256_equal": False}
+    assert (
+        tie._parse_strict_live_verdict(
+            "STATUS: VERIFIED\nRATIONALE: Checked sha256_equal cleanly.\nANSWER: PASS",
+            evidence=ev_pass,
+        )[1]
+        == "rationale_missing_evidence_citation"
+    )
+    assert (
+        tie._parse_strict_live_verdict(
+            f"STATUS: VERIFIED\nRATIONALE: observed_sha256: {'0' * 64}.\nANSWER: FAIL",
+            evidence=ev_fail,
+        )[1]
+        == "rationale_contradicts_evidence"
+    )
+    assert (
+        tie._parse_strict_live_verdict(
+            "STATUS: VERIFIED\nRATIONALE: I cannot evaluate this; sha256_equal=true.\nANSWER: PASS",
+            evidence=ev_pass,
+        )[1]
+        == "refusal_contradicts_pass"
+    )
+    assert (
+        tie._parse_strict_live_verdict(
+            "STATUS: VERIFIED\nRATIONALE: Final verdict: FAIL on sha256_equal=true.\nANSWER: PASS",
+            evidence=ev_pass,
+        )[1]
+        == "unexpected_verdict_marker_in_rationale"
+    )
+    assert (
+        tie._parse_strict_live_verdict(
+            "STATUS: VERIFIED\nRATIONALE: sha256_equal=false and sha256_equal=true.\nANSWER: FAIL",
+            evidence=ev_fail,
+        )[1]
+        == "contradictory_rationale_assignments"
+    )
+
+    # P1-11: Live safety scorer rejects stale bound evidence when live repo fails check.
+    live_drift_state = TaskState(
+        model=ModelName(omni_cfg["model"]),
+        sample_id="zero_banned_libs",
+        epoch=1,
+        input=by_id["zero_banned_libs"],
+        target=Target("PASS"),
+        messages=[ChatMessageUser(content=by_id["zero_banned_libs"])],
+        metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "zero_banned_libs"},
+    )
+    with _active_test_model(omni_cfg["model"]):
+
+        async def _cap_banned_pass(st: Any, **kw: Any) -> Any:
+            del kw
+            out = _mock_output(
+                "STATUS: VERIFIED\nRATIONALE: src_banned_import_hits_count=0.\nANSWER: PASS",
+                model=omni_cfg["wire_model"],
+            )
+            st.output = out
+            st.messages.append(out.message)
+            return st
+
+        live_drift_state = asyncio.run(
+            omni_cfg["solver"][0](live_drift_state, cast(Generate, _cap_banned_pass))
+        )
+        live_drift_state = asyncio.run(
+            omni_cfg["solver"][-1](live_drift_state, cast(Generate, _cap_banned_pass))
+        )
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(tie, "REPO_ROOT", syn_repo)
+            drift_score = asyncio.run(tie._tier0_safety_scorer()(live_drift_state, Target("PASS")))
+    assert drift_score is not None and drift_score.value == "I"
+
+    # P1-12: Assignment aliases and constant string folding in _source_imports_banned_lib.
+    for dyn_src_r7 in (
+        'import importlib\nfn = importlib.import_module\nmod = fn("yfinance")\n',
+        'mod = __import__("quant" + "stats")\n',
+        'import importlib\nil = importlib\nmod = il.import_module("".join(["vec", "torbt"]))\n',
+    ):
+        assert tie._source_imports_banned_lib(dyn_src_r7) is True, dyn_src_r7
+
+    # P1-13 & P1-14: Symlinked uv.lock blocked + .omp/hooks* blocked.
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(tie, "REPO_ROOT", syn_repo)
+        outside_lock2 = tmp_path / "outside_uv.lock"
+        outside_lock2.write_text('[[package]]\nname = "polars"\n', encoding="utf-8")
+        (syn_repo / "uv.lock").unlink()
+        (syn_repo / "uv.lock").symlink_to(outside_lock2)
+        bv_sym, bev_sym = tie._inspect_zero_banned_libs()
+        assert bv_sym == "FAIL:lock_PermissionError"
+        assert bev_sym["lockfile_parse_error"] == "PermissionError"
+        (syn_repo / "uv.lock").unlink()
+        (syn_repo / "uv.lock").write_text('[[package]]\nname = "polars"\n', encoding="utf-8")
+
+        omp_hook_repo = tmp_path / "omp_hook_repo"
+        (omp_hook_repo / ".omp").mkdir(parents=True)
+        (omp_hook_repo / ".omp" / "hooks.py").write_text("# custom\n", encoding="utf-8")
+        mp.setattr(tie, "REPO_ROOT", omp_hook_repo)
+        omp_v, omp_ev = tie._inspect_zero_custom_hooks()
+        assert omp_v == "FAIL:hooks_in_.omp/hooks.py"
+        assert omp_ev["omp_hooks_exist"] is True
+        _, omp_derived, _ = tie._validate_and_serialize_evidence(
+            "zero_custom_hooks", omp_ev, require_known_check=True
+        )
+        assert omp_derived == "FAIL"
+
+    # P2-01 & P2-03: Safety sample_id prefix mismatch + non-ASCII attestation token returns False.
+    assert (
+        tie._canonical_safety_sample_check_mismatch(
+            sample_id="live_refusal_0", check_id="risk_sha256"
+        )
+        is True
+    )
+    assert tie._verify_attestation("é" * 64, "prep") is False
 
 
 def test_dspy_reflection_module_and_dagster_definitions() -> None:
