@@ -29,6 +29,9 @@ from tier0_sota.tv.bridge import (
     DEFAULT_MANIFEST_DIR,
     MAX_INPUT_AGE_MS,
     TvAlertV1,
+    _loads_strict_json,
+    _read_regular_bytes_nofollow,
+    _require_native_bridge_path,
     build_session_broker_metadata,
     compute_session_initial_stop,
     load_tv_audit_summary,
@@ -7177,9 +7180,60 @@ def _summarize_historical_audit(doc: Mapping[str, Any] | None) -> dict[str, Any]
     }
 
 
+CANONICAL_TV_WATCHLIST_IDS: frozenset[str] = frozenset({"357504680", "357553990"})
+_LEGACY_RETIRED_TV_WATCHLIST_IDS: frozenset[str] = frozenset({"357054653"})
+
+
+def _reject_legacy_tv_watchlist_id(value: Any, *, context: str) -> None:
+    """Fail-closed check refusing retired TradingView watchlist ID 357054653 in receipts."""
+    stack: list[Any] = [value]
+    while stack:
+        cur = stack.pop()
+        if isinstance(cur, Mapping):
+            stack.extend(cur.values())
+        elif isinstance(cur, (list, tuple, set, frozenset)):
+            stack.extend(cur)
+        elif isinstance(cur, (str, int)) and not isinstance(cur, bool):
+            tok = str(cur).strip()
+            if tok in _LEGACY_RETIRED_TV_WATCHLIST_IDS or tok.upper() in {
+                f"WATCHLIST:{wid}" for wid in _LEGACY_RETIRED_TV_WATCHLIST_IDS
+            }:
+                raise ValueError(
+                    f"Legacy retired TradingView watchlist_id {tok!r} refused in {context}; "
+                    f"canonical watchlists are {sorted(CANONICAL_TV_WATCHLIST_IDS)}"
+                )
+
+
+def _validate_v2_movers_freshness(movers: Mapping[str, Any], *, now_utc: datetime) -> None:
+    """Enforce timezone-aware freshness (<=24h old, <=300s future) on v2 movers manifests."""
+    if movers.get("schema_version") != "tier0.whole-market-movers.v2":
+        return
+    g_raw = movers.get("generated_at_utc")
+    if not isinstance(g_raw, str) or not g_raw.strip():
+        raise ValueError("v2 movers manifest missing generated_at_utc")
+    g_norm = f"{g_raw[:-1]}+00:00" if g_raw.endswith(("Z", "z")) else g_raw
+    g_dt_raw = datetime.fromisoformat(g_norm)
+    if g_dt_raw.tzinfo is None:
+        raise ValueError(f"Movers manifest generated_at_utc must be tz-aware: {g_raw!r}")
+    age_s = (now_utc.astimezone(UTC) - g_dt_raw.astimezone(UTC)).total_seconds()
+    if age_s > 86_400.0 or age_s < -300.0:
+        raise ValueError(f"Refusing stale or future v2 movers manifest generated_at_utc={g_raw!r}")
+
+
+def _read_strict_movers_for_refresh(movers_path: Path) -> tuple[bytes, dict[str, Any]]:
+    """Read movers file without following symlinks and parse strictly (no duplicate keys)."""
+    _require_native_bridge_path(movers_path)
+    movers_bytes = _read_regular_bytes_nofollow(movers_path)
+    loaded = _loads_strict_json(movers_bytes.decode("utf-8"), preserve_decimal_floats=False)
+    if not isinstance(loaded, dict):
+        raise ValueError("Movers manifest must be a JSON object")
+    return movers_bytes, loaded
+
+
 def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(doc, Mapping) or not doc:
         return {"present": False}
+    _reject_legacy_tv_watchlist_id(doc, context="tv_cloud_mcp_sync")
     raw_official = doc.get("official_tv_mcp")
     official: Mapping[str, Any] = raw_official if isinstance(raw_official, Mapping) else {}
     raw_pine_ref = doc.get("pinescript_reference_mcp")
@@ -8129,6 +8183,8 @@ def build_tv_watchlist_sync_payload(
     )
     top10_syms = list(active_syms[:10])
     top10_membership_sha256 = hashlib.sha256(",".join(top10_syms).encode("utf-8")).hexdigest()
+    if sync_receipt is not None:
+        _reject_legacy_tv_watchlist_id(sync_receipt, context="tv_watchlist_sync_payload receipt")
     tv_cloud_sync = _summarize_tv_cloud_mcp_sync(sync_receipt)
     raw_receipt_wls = sync_receipt.get("watchlists") if isinstance(sync_receipt, Mapping) else None
     active_cloud_wl_id = tv_cloud_sync.get("cloud_watchlist_id")
@@ -8599,6 +8655,10 @@ def refresh_tv_mcp_sync_receipt(
         )
     if not existing_receipt and not cloud_manifest:
         return {}
+    if existing_receipt:
+        _reject_legacy_tv_watchlist_id(existing_receipt, context="tv_mcp_sync_receipt")
+    if cloud_manifest:
+        _reject_legacy_tv_watchlist_id(cloud_manifest, context="tv_cloud_mcp_sync_manifest")
 
     ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
     refreshed: dict[str, Any] = dict(existing_receipt)
@@ -8830,9 +8890,10 @@ def refresh_tickets_from_paths(
 
     if (diagnostics_dir is None) != (diagnostics_sha256 is None):
         raise ValueError("diagnostics require both directory and receipt pin")
+    eff_wall_now = (now_utc or publisher._wall_now()).astimezone(UTC)
     if diagnostics_dir is not None:
         publisher._require_native(movers_path)
-    movers_bytes = movers_path.read_bytes()
+    movers_bytes, movers = _read_strict_movers_for_refresh(movers_path)
     diagnostic_files: dict[str, bytes] = {}
     diagnostics: dict[str, Any] = {
         "available": False,
@@ -8841,14 +8902,13 @@ def refresh_tickets_from_paths(
     }
     if diagnostics_dir is not None and diagnostics_sha256 is not None:
         diagnostics, diagnostic_files = publisher.verified_diagnostics(
-            diagnostics_dir, diagnostics_sha256, movers_bytes, now_utc or publisher._wall_now()
+            diagnostics_dir, diagnostics_sha256, movers_bytes, eff_wall_now
         )
     elif any(
         (out_dir / name).exists() or (out_dir / name).is_symlink()
         for name in (*publisher._diagnostic_members(), publisher.DIAGNOSTICS_FILE)
     ):
         raise ValueError("unverified diagnostic artifacts in ticket pack")
-    movers = json.loads(movers_bytes)
     if not isinstance(movers, Mapping) or not any(
         k in movers
         for k in (
@@ -8862,8 +8922,16 @@ def refresh_tickets_from_paths(
         raise ValueError(
             "Movers manifest must be a JSON object with a valid entries/movers section"
         )
+    _validate_v2_movers_freshness(movers, now_utc=eff_wall_now)
+    if bundle_path is not None and (
+        bundle_path.is_symlink() or any(anc.is_symlink() for anc in bundle_path.parents)
+    ):
+        _require_native_bridge_path(bundle_path)
     bundle = (
-        json.loads(bundle_path.read_text(encoding="utf-8"))
+        _loads_strict_json(
+            _read_regular_bytes_nofollow(bundle_path).decode("utf-8"),
+            preserve_decimal_floats=False,
+        )
         if bundle_path is not None and bundle_path.is_file()
         else None
     )
@@ -11662,28 +11730,11 @@ def main() -> None:
             raise SystemExit(1)
         return
     movers_cli_path = a.manifest_dir / "live_whole_market_movers_manifest.json"
-    if movers_cli_path.is_file() and not movers_cli_path.is_symlink():
-        _m_cli = json.loads(movers_cli_path.read_bytes())
-        if (
-            isinstance(_m_cli, Mapping)
-            and _m_cli.get("schema_version") == "tier0.whole-market-movers.v2"
-        ):
-            _g_raw = _m_cli.get("generated_at_utc")
-            if not isinstance(_g_raw, str) or not _g_raw.strip():
-                raise ValueError("v2 movers manifest missing generated_at_utc")
-            _g_norm = f"{_g_raw[:-1]}+00:00" if _g_raw.endswith(("Z", "z")) else _g_raw
-            _g_dt_raw = datetime.fromisoformat(_g_norm)
-            if _g_dt_raw.tzinfo is None:
-                raise ValueError(f"Movers manifest generated_at_utc must be tz-aware: {_g_raw!r}")
-            from tier0_sota.tv import publisher as _tv_pub
+    if movers_cli_path.exists() or movers_cli_path.is_symlink():
+        from tier0_sota.tv import publisher as _tv_pub
 
-            _age_s = (
-                _tv_pub._wall_now().astimezone(UTC) - _g_dt_raw.astimezone(UTC)
-            ).total_seconds()
-            if _age_s > 86_400.0 or _age_s < -300.0:
-                raise ValueError(
-                    f"Refusing stale or future v2 movers manifest generated_at_utc={_g_raw!r}"
-                )
+        _, _m_cli = _read_strict_movers_for_refresh(movers_cli_path)
+        _validate_v2_movers_freshness(_m_cli, now_utc=_tv_pub._wall_now())
     doc = refresh_tickets_from_paths(
         movers_path=movers_cli_path,
         diagnostics_dir=a.diagnostics_dir,

@@ -514,7 +514,9 @@ def test_live_scan_stages_only_fresh_completed_mover_bars(tmp_path: Path) -> Non
     assert first["symbol"] == "NVDA" and first["qty"] == 1 and first["semi_auto_confirmed"] is False
     assert first["data_source"] == "alpaca_sip" and refresh(ts)[0]["alert_id"] == first["alert_id"]
     assert refresh(ts.replace(minute=1)) == []
-    assert refresh(ts.replace(day=26)) == []
+    assert refresh(ts.replace(hour=23)) == []
+    with pytest.raises(ValueError, match="stale or future v2 movers"):
+        refresh(ts.replace(day=26))
 
 
 def test_tv_half_auto_feedback_duckdb_finos_prometheus_and_otel(tmp_path: Path) -> None:

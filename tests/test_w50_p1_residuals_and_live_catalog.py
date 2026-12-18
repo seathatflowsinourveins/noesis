@@ -1069,6 +1069,290 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
         bridge.main(["--ingest-stdin", "--staged-path", str(staged_file), "--venue", "IBKR"])
     assert not staged_file.exists()
 
+    # Round 4 blind Codex remediation checks (PR #515 — 8 P1 + 4 P2).
+    # (R4-New-P2) Nested momentum_trigger_reason.trigger_price stays JSON-float (no Decimal leak).
+    nested_trig_file = tmp_path / "r4_nested_trig.json"
+    nested_trig_file.write_text(
+        json.dumps({**real_alert, "momentum_trigger_reason": {"trigger_price": 12.34}}),
+        encoding="utf-8",
+    )
+    nested_staged = tmp_path / "r4_nested_staged.json"
+    res_nested = bridge.ingest_alerts_file(
+        nested_trig_file,
+        staged_path=nested_staged,
+        watchlist_path=tmp_path / "no_wl.json",
+    )
+    assert res_nested[0]["momentum_trigger_reason"]["trigger_price"] == 12.34
+
+    # (R4-P2-1) Valid 512-char `1.` + 510 zeros passes exact decimal & precision gates.
+    exact_512 = "1." + ("0" * 510)
+    disp_512 = bridge.validate_tv_display_alert_payload({**base, "trigger_price": exact_512})
+    assert disp_512["trigger_price"] == 1.0 and disp_512["trigger_price_decimal"] == "1"
+    raw_512 = json.dumps({**real_alert, "trigger_price": "__TP__", "stop_price": 0.99}).replace(
+        '"__TP__"', exact_512
+    )
+    parsed_512 = bridge._loads_strict_json(raw_512, exact_governed_fields=True)
+    ok_512 = bridge.validate_tv_alert_payload(parsed_512, venue="IBKR")
+    assert ok_512["trigger_price"] == 1.0
+
+    # (R4-P2-2) Quoted SELL trigger "1e-100000" fails in O(1) memory before Fraction expansion.
+    sell_exp_probe = (
+        "import json, tracemalloc\n"
+        "from tier0_sota.tv import bridge\n"
+        f"alert = {real_alert!r}\n"
+        "alert['side'] = 'SELL'\n"
+        "alert['trigger_price'] = '1e-100000'\n"
+        "alert['stop_price'] = '1.01'\n"
+        "if tracemalloc.is_tracing(): tracemalloc.stop()\n"
+        "tracemalloc.start()\n"
+        "c0, _ = tracemalloc.get_traced_memory()\n"
+        "err = ''\n"
+        "try:\n"
+        "    bridge.validate_tv_alert_payload(alert, venue='IBKR')\n"
+        "except ValueError as exc:\n"
+        "    err = str(exc)\n"
+        "_, p1 = tracemalloc.get_traced_memory()\n"
+        "tracemalloc.stop()\n"
+        "print(json.dumps({'err': err, 'peak_delta': p1 - c0}))\n"
+    )
+    sub_exp = subprocess.run(
+        [sys.executable, "-B", *(["-O"] * sys.flags.optimize), "-c", sell_exp_probe],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    exp_out = json.loads(sub_exp.stdout)
+    assert "cannot be represented within (0, 1e9)" in exp_out["err"]
+    assert exp_out["peak_delta"] < 50_000
+
+    # (R4-New-P1) 65-digit int & >10MB rendered staged JSON refused BEFORE DuckDB/JSON write.
+    int65_staged = tmp_path / "r4_int65_dir" / "staged_tv_presets.json"
+    with pytest.raises(ValueError, match="64-digit"):
+        bridge.stage_tv_alert_preset(
+            {**real_alert, "momentum_trigger_reason": {"big_int": 10**64}},
+            staged_path=int65_staged,
+            watchlist_path=tmp_path / "no_wl.json",
+        )
+    assert not int65_staged.exists()
+
+    big_str_staged = tmp_path / "r4_10mb_dir" / "staged_tv_presets.json"
+    with pytest.raises(ValueError, match="exceeds max"):
+        bridge.stage_tv_alert_preset(
+            {
+                **real_alert,
+                "momentum_trigger_reason": {"pad1": "x" * 5_200_000, "pad2": "y" * 5_200_000},
+            },
+            staged_path=big_str_staged,
+            watchlist_path=tmp_path / "no_wl.json",
+        )
+    assert not (big_str_staged.parent / "tv_half_auto_audit.duckdb").exists()
+
+    # (R4-P1-4) Duplicate shortable key in watchlist refused; nested non-str key under overwritten
+    # field refused BEFORE payload normalization.
+    dup_wl = tmp_path / "r4_dup_wl.json"
+    dup_wl.write_text(
+        '{"entries": [{"symbol": "NVDA", "shortable": false, "shortable": true, '
+        '"easy_to_borrow": true}]}',
+        encoding="utf-8",
+    )
+    sell_ok = {**real_alert, "side": "SELL", "trigger_price": 140.0, "stop_price": 141.4}
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        bridge.stage_tv_alert_preset(
+            sell_ok,
+            staged_path=tmp_path / "r4_sell_dup_wl.json",
+            watchlist_path=dup_wl,
+        )
+    with pytest.raises(ValueError, match="Non-string mapping key"):
+        bridge.validate_tv_alert_payload(
+            {**real_alert, "momentum_trigger_reason": {"calibrated_category": {1: "bad"}}},
+            venue="IBKR",
+        )
+
+    # (R4-P1-5 & P1-3) Prior store rejects unsafe top-level flags, off-grid stops, and bad
+    # contract safety fields; multi-row batch failure leaves 0 DuckDB/Parquet/JSON writes.
+    valid_existing = bridge.validate_tv_alert_payload(real_alert, venue="IBKR")
+    bad_top_dir = tmp_path / "r4_bad_top"
+    bad_top_dir.mkdir()
+    (bad_top_dir / "staged_tv_presets.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "paper_only": False,
+                "presets": [valid_existing],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="paper-only"):
+        bridge.stage_tv_alert_preset(
+            real_alert,
+            staged_path=bad_top_dir / "staged_tv_presets.json",
+            watchlist_path=tmp_path / "no_wl.json",
+        )
+    bad_stop_dir = tmp_path / "r4_bad_stop_prior"
+    bad_stop_dir.mkdir()
+    (bad_stop_dir / "staged_tv_presets.json").write_text(
+        json.dumps({"presets": [{**valid_existing, "stop_price": 138.251}]}), encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="Rule-612"):
+        bridge.stage_tv_alert_preset(
+            real_alert,
+            staged_path=bad_stop_dir / "staged_tv_presets.json",
+            watchlist_path=tmp_path / "no_wl.json",
+        )
+    bad_contract_dir = tmp_path / "r4_bad_contract_prior"
+    bad_contract_dir.mkdir()
+    (bad_contract_dir / "staged_tv_presets.json").write_text(
+        json.dumps(
+            {
+                "presets": [valid_existing],
+                "preset_contracts_by_alert_id": {
+                    valid_existing["alert_id"]: {
+                        "qty": 999,
+                        "order_eligible": True,
+                        "semi_auto_confirmed": False,
+                        "live_execution_enabled": False,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="qty=1"):
+        bridge._stage_validated_decision11_batch(
+            [({"accepted": True}, valid_existing)],
+            staged_path=bad_contract_dir / "staged_tv_presets.json",
+        )
+    batch_dir = tmp_path / "r4_atomic_batch"
+    batch_dir.mkdir()
+    batch_staged = batch_dir / "staged_tv_presets.json"
+    bad_second = {**valid_existing, "alert_id": "c" * 16, "symbol": "MSFT"}
+    with monkeypatch.context() as mp:
+        orig_persist = bridge.persist_tv_presets_duckdb
+
+        def _fail_second(db_p: pathlib.Path, rows: Any, **kw: Any) -> None:
+            if len(rows) >= 2:
+                raise ValueError("simulated second-row DuckDB failure")
+            orig_persist(db_p, rows, **kw)
+
+        mp.setattr(bridge, "persist_tv_presets_duckdb", _fail_second)
+        with pytest.raises(ValueError, match="second-row DuckDB failure"):
+            bridge._persist_staged_preset_batch_locked(
+                batch_staged, [valid_existing, bad_second], source="tv_bridge"
+            )
+    assert not (batch_dir / "tv_half_auto_audit.duckdb").exists()
+    assert not batch_staged.exists()
+
+    # (R4-P1-6) resolve_or_stage_symbol_alert refuses forged alert_id, IBKR_LIVE_3000, loose stop.
+    reuse_dir = tmp_path / "r4_reuse_guard"
+    reuse_dir.mkdir()
+    reuse_staged = reuse_dir / "staged_tv_presets.json"
+    import time
+
+    now_ms_r = int(time.time() * 1000)
+    fresh_ms_r = now_ms_r - (now_ms_r % 60_000)
+    for forged_row in (
+        {**valid_existing, "alert_id": "f" * 16, "ts_utc_ms": fresh_ms_r},
+        {**valid_existing, "venue_profile": "IBKR_LIVE_3000", "ts_utc_ms": fresh_ms_r},
+        {**valid_existing, "trigger_price": 140.0, "stop_price": 1.001, "ts_utc_ms": fresh_ms_r},
+    ):
+        reuse_staged.write_text(
+            json.dumps(
+                {
+                    "schema_version": "tier0.staged-tv-presets.v1",
+                    "paper_only": True,
+                    "semi_auto_confirmed": False,
+                    "live_execution_enabled": False,
+                    "presets": [forged_row],
+                }
+            ),
+            encoding="utf-8",
+        )
+        with pytest.raises(ValueError, match="not found"):
+            bridge.resolve_or_stage_symbol_alert(
+                str(forged_row["alert_id"]),
+                staged_path=reuse_staged,
+                watchlist_path=tmp_path / "no_wl.json",
+            )
+
+    # (R4-P1-8) Symlinked parent directory & direct Decision-11 9p DB path rejected before mkdir.
+    real_sub = tmp_path / "r4_real_sub"
+    real_sub.mkdir()
+    sym_parent = tmp_path / "r4_sym_parent"
+    sym_parent.symlink_to(real_sub, target_is_directory=True)
+    with pytest.raises(ValueError, match="symlink"):
+        bridge._require_native_bridge_path(sym_parent / "staged_tv_presets.json")
+    with monkeypatch.context() as mp:
+        mp.setenv("TIER0_MOUNTINFO_PATH", str(mi_file))
+        d11_9p_db = mi_9p / "direct_d11.duckdb"
+        with pytest.raises(ValueError, match="redirected diagnostic path"):
+            bridge.ingest_decision11_intake_event({}, intake_db_path=d11_9p_db)
+        assert not d11_9p_db.exists()
+
+    # (R4-P2-4) refresh_tickets_from_paths rejects symlinks & receipts refuse legacy 357054653.
+    real_movers = tmp_path / "r4_real_movers.json"
+    real_movers.write_text('{"entries": []}', encoding="utf-8")
+    sym_movers = tmp_path / "r4_sym_movers.json"
+    sym_movers.symlink_to(real_movers)
+    with pytest.raises(ValueError, match="symlink"):
+        tv_tickets.refresh_tickets_from_paths(movers_path=sym_movers, out_dir=tmp_path / "sym_out")
+    with pytest.raises(ValueError, match="357054653"):
+        tv_tickets._summarize_tv_cloud_mcp_sync({"cloud_watchlist": {"watchlist_id": "357054653"}})
+
+    # (R4-P1-1) --ingest-decision11 preserves exact Decimal on payload governed fields & rejects
+    # off-grid 140.4400000000000000000001 instead of collapsing to 140.44.
+    d11_offgrid_json = json.dumps(
+        {
+            "event_disposition": "ENTRY",
+            "paper_route": "IBKR_PAPER_4002",
+            "payload": {
+                **real_alert,
+                "side": "SELL",
+                "trigger_price": 140.0,
+                "stop_price": "__OFFGRID__",
+            },
+        }
+    ).replace('"__OFFGRID__"', "140.4400000000000000000001")
+    d11_offgrid_file = tmp_path / "r4_d11_offgrid.json"
+    d11_offgrid_file.write_text(d11_offgrid_json, encoding="utf-8")
+    with pytest.raises(ValueError, match="Rule-612"):
+        bridge.main(
+            [
+                "--ingest-decision11",
+                str(d11_offgrid_file),
+                "--intake-db-path",
+                str(tmp_path / "r4_d11_offgrid.duckdb"),
+                "--staged-path",
+                str(tmp_path / "r4_d11_offgrid_staged.json"),
+            ]
+        )
+
+    # (R4-P1-7) Receipted empty Decision-11 publication rejects missing held movers even with
+    # matching source_file_sha256, and rejects future/inconsistent receiver_clock_evidence.
+
+    empty_pub_path = tmp_path / "r4_empty_pub.json"
+    empty_pub_bytes = json.dumps(
+        {
+            "schema_version": "tier0.tv-alert-publication.v1",
+            "publication": {"published_at_utc": "2026-12-18T15:00:00+00:00", "max_age_secs": 900},
+            "source_scan": {"source_file_sha256": "a" * 64},
+            "alerts": [],
+        }
+    ).encode("utf-8")
+    empty_pub_path.write_bytes(empty_pub_bytes)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            bridge, "_verify_alert_manifest_receipt", lambda *a, **kw: json.loads(empty_pub_bytes)
+        )
+        with pytest.raises(ValueError, match="Held movers artifact"):
+            bridge.ingest_decision11_publisher_manifest(
+                empty_pub_path,
+                movers_sha256="a" * 64,
+                intake_db_path=tmp_path / "r4_empty_d11.duckdb",
+            )
+
     # Astra P1-3 regression: `--ingest-file` reads once and stages the exact parsed batch without
     # re-opening the file via `ingest_alerts_file()` (zero file-reopen TOCTOU).
     stageable_file = tmp_path / "stageable_batch.json"
