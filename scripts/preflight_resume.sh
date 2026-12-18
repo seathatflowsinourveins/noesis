@@ -943,7 +943,7 @@ else
   record_gate "wsl_default_distro" "false" "distro=${ACTUAL_DISTRO:-unset} expected=${EXPECTED_WSL_DISTRO}"
 fi
 
-# Published listeners (including tier0-marimo-workbench.service), trading
+# Published listeners, trading
 # producers and Compose bindings have separate operating owners. Observe them
 # below. Only restart an already-enabled, non-parkable internal timer here,
 # and only after live broker port observation succeeded with zero traffic.
@@ -990,7 +990,7 @@ if [[ "$RECONCILE" == "true" ]]; then
   fi
 
   if [[ -b /dev/sdc && -r /proc/swaps ]]; then
-    if ! awk 'NR>1 {print $1}' /proc/swaps | grep -qx '/dev/sdc'; then
+    if ! awk 'NR>1 && $1 == "/dev/sdc" { found=1 } END { exit !found }' /proc/swaps; then
       log_line "RECONCILE" "Re-enabling WSL /dev/sdc swap..."
       if sudo -n swapon /dev/sdc >/dev/null 2>&1; then
         record_action "wsl_swap_reconcile" "true" "device=/dev/sdc enabled=true"
@@ -1247,9 +1247,8 @@ else
   record_gate "local_portals_15" "false" "healthy=${PORTALS_HEALTHY}/15 ${OTEL_NOTE} ${CADDY_NOTE} down=${PORTALS_DOWN[*]}"
 fi
 
-# Companion extended loopback portals (non-blocking observability & off-repo Marimo :12718)
+# Companion extended loopback portals (non-blocking observability)
 EXTENDED_PORTAL_SPECS=(
-  "marimo-workbench|http://127.0.0.1:12718/"
   "alertmanager|http://127.0.0.1:19093/-/healthy"
   "ntfy|http://127.0.0.1:18090/v1/health"
   "loki|http://127.0.0.1:3100/ready"
@@ -1265,11 +1264,6 @@ for espec in "${EXTENDED_PORTAL_SPECS[@]}"; do
   if [[ "$epcode" =~ ^[23][0-9][0-9]$ ]]; then
     epok="true"
     EXTENDED_PORTALS_HEALTHY=$((EXTENDED_PORTALS_HEALTHY + 1))
-    if [[ "$epname" == "marimo-workbench" && "$epcode" == "200" ]]; then
-      epnote="passwordless_loopback=true http_code=${epcode}"
-    elif [[ "$epname" == "marimo-workbench" && "$epcode" =~ ^30[23]$ ]]; then
-      epnote="token_guarded=true http_code=${epcode}"
-    fi
   fi
   log_line "INFO" "extended_portal.${epname}: ok=${epok} ${epnote}"
   EXTENDED_PORTALS_JSON="$(jq \
@@ -1687,7 +1681,7 @@ CG_LIVE_W="$(read_cgroup_int_or_null /sys/fs/cgroup/system.slice/tier0-live-supe
 CG_PAPER_W="$(read_cgroup_int_or_null /sys/fs/cgroup/system.slice/tier0-paper-farm-execution.service/cpu.weight)"
 
 SWAP_SDC_ACTIVE="false"
-if [[ -r /proc/swaps ]] && awk 'NR>1 {print $1}' /proc/swaps | grep -qx '/dev/sdc'; then
+if [[ -r /proc/swaps ]] && awk 'NR>1 && $1 == "/dev/sdc" { found=1 } END { exit !found }' /proc/swaps; then
   SWAP_SDC_ACTIVE="true"
 fi
 

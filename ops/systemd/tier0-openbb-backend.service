@@ -1,0 +1,28 @@
+[Unit]
+Description=Tier-0 SOTA Upstream-Native FINOS / OpenBB Workspace Backend (127.0.0.1:16900, Tailnet :6900)
+After=network.target
+
+[Service]
+Type=simple
+User=sota
+WorkingDirectory=~
+NoNewPrivileges=yes
+CPUQuota=150%
+MemoryHigh=512M
+MemoryMax=768M
+Nice=5
+IOSchedulingClass=best-effort
+Environment=PYTHONDONTWRITEBYTECODE=1
+Environment=LIVE_EXECUTION_ENABLED=false
+Environment=OMP_NUM_THREADS=2
+Environment=OPENBLAS_NUM_THREADS=2
+Environment=OPENBB_HOST=127.0.0.1
+Environment=OPENBB_PORT=16900
+ExecStartPre=/usr/bin/env bash -lc 'set -euo pipefail; repo_root="$${TIER0_REPO_ROOT:-$$HOME/noesis}"; sha256sum --check --status <<< "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847  $${repo_root}/src/tier0_sota/risk.py"; listeners="$$(ss -H -ltn "( sport = :4001 or sport = :7496 or sport = :8798 or sport = :8796 or sport = :9223 )" 2>&1)"; test -z "$$listeners"'
+ExecStart=/usr/bin/env bash -lc 'set -euo pipefail; repo_root="$${TIER0_REPO_ROOT:-$$HOME/noesis}"; data_root="$${TIER0_DATA_ROOT:-$$HOME/sota-data}"; export PYTHONPATH="$${repo_root}/src" TIER0_REPO_ROOT="$${repo_root}" TIER0_DATA_ROOT="$${data_root}" LIVE_EXECUTION_ENABLED=false OPENBB_HOST=127.0.0.1 OPENBB_PORT=16900; exec "$${repo_root}/.venv/bin/uvicorn" tier0_sota.openbb_backend.main:app --host 127.0.0.1 --port 16900'
+Restart=on-failure
+RestartSec=3
+SuccessExitStatus=143
+
+[Install]
+WantedBy=multi-user.target

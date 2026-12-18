@@ -228,7 +228,6 @@ function Invoke-PortalProbes {
 
 function Invoke-ExtendedPortalProbes {
     $extendedSpecs = @(
-        @{ Name = "marimo-workbench"; Url = "http://127.0.0.1:12718/" },
         @{ Name = "alertmanager";     Url = "http://127.0.0.1:19093/-/healthy" },
         @{ Name = "ntfy";             Url = "http://127.0.0.1:18090/v1/health" },
         @{ Name = "loki";             Url = "http://127.0.0.1:3100/ready" }
@@ -242,11 +241,7 @@ function Invoke-ExtendedPortalProbes {
             $resp = Invoke-WebRequest -Uri $spec.Url -TimeoutSec 3 -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
             $statusCode = [int]$resp.StatusCode
             $ok = ($statusCode -ge 200 -and $statusCode -lt 400)
-            $note = if ($spec.Name -eq "marimo-workbench" -and $statusCode -eq 200) {
-                "passwordless_loopback=true http_code=$statusCode"
-            } else {
-                "http_code=$statusCode"
-            }
+            $note = "http_code=$statusCode"
         } catch {
             $respProp = $_.Exception.PSObject.Properties["Response"]
             if ($null -ne $respProp -and $null -ne $respProp.Value) {
@@ -254,11 +249,7 @@ function Invoke-ExtendedPortalProbes {
             }
             if ($statusCode -ge 200 -and $statusCode -lt 400) {
                 $ok = $true
-                $note = if ($spec.Name -eq "marimo-workbench" -and ($statusCode -eq 302 -or $statusCode -eq 303)) {
-                    "token_guarded=true http_code=$statusCode"
-                } else {
-                    "http_code=$statusCode"
-                }
+                $note = "http_code=$statusCode"
             } else {
                 $note = $_.Exception.Message
             }
@@ -561,7 +552,7 @@ if ($Reconcile) {
         $systemdReconcileB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($systemdReconcileScript))
         $sysRecOut = (& wsl.exe -d $ExpectedWslDistro -u root --exec sh -c "printf '%s' '$systemdReconcileB64' | base64 -d | sh -eu" 2>&1) -join "; "
         $sysRecOk = ($LASTEXITCODE -eq 0)
-        $userUnitsCmd = 'if systemctl --user list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q "tier0-marimo-workbench.service"; then systemctl --user is-active --quiet tier0-marimo-workbench.service || systemctl --user start tier0-marimo-workbench.service || true; fi; if [ -f "$HOME/.config/systemd/user/orca-serve.service" ]; then systemctl --user is-active --quiet orca-serve.service || systemctl --user start orca-serve.service || true; fi'
+        $userUnitsCmd = 'if [ -f "$HOME/.config/systemd/user/orca-serve.service" ]; then systemctl --user is-active --quiet orca-serve.service || systemctl --user start orca-serve.service || true; fi'
         $userUnitsB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($userUnitsCmd + "`n"))
         & wsl.exe -d $ExpectedWslDistro --exec bash -lc "printf '%s' '$userUnitsB64' | base64 -d | bash" *> $null
         $ReconcileActions.Add([ordered]@{
@@ -753,7 +744,7 @@ Record-Gate -Name "local_portals_15" `
         down    = $DownPortals
     }
 
-# Companion extended loopback portals (non-blocking: Marimo :12718, Alertmanager :19093, ntfy :18090, Loki :3100)
+# Companion extended loopback portals (non-blocking: Alertmanager :19093, ntfy :18090, Loki :3100)
 $ExtendedPortalResults = Invoke-ExtendedPortalProbes
 $HealthyExtendedPortals = @($ExtendedPortalResults | Where-Object { $_.ok }).Count
 foreach ($ep in $ExtendedPortalResults) {

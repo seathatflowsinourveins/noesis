@@ -698,10 +698,11 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "workstation_preflight_resume_manifest.json",
         "tier0.workstation-preflight-resume.v1",
         "finish_post_restart_cleanup.ps1",
-        "marimo-workbench",
-        "127.0.0.1:12718",
     ):
         assert token in ps1_txt, f"preflight_resume.ps1 missing required token {token!r}"
+    assert "marimo-workbench" not in ps1_txt
+    assert "127.0.0.1:12718" not in ps1_txt
+    assert "tier0-marimo-workbench.service" not in ps1_txt
     assert all(port in ps1_txt for port in LIVE_PORTS)
     for forbidden in ("wsl --shutdown", "Restart-Computer", "Stop-Computer"):
         assert forbidden not in ps1_txt
@@ -746,17 +747,30 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "tier0.workstation-preflight-resume.v1",
         "WSL_AGY_MCP_PATH",
         "scope=wsl2_agy",
-        "marimo-workbench",
-        "127.0.0.1:12718",
-        "tier0-marimo-workbench.service",
-        "systemctl --user",
         "orca_wsl_runtime_readiness",
         "orca_not_installed_ci_skip",
         "browser.headless.v1",
     ):
         assert token in sh_txt, f"preflight_resume.sh missing required token {token!r}"
-    assert "systemctl list-unit-files tier0-marimo-workbench.service" not in sh_txt
-    assert "systemctl start tier0-marimo-workbench.service" not in sh_txt
+    assert "marimo-workbench" not in sh_txt
+    assert "127.0.0.1:12718" not in sh_txt
+    assert "tier0-marimo-workbench.service" not in sh_txt
+
+    openbb_unit_raw = (REPO_ROOT / "ops" / "systemd" / "tier0-openbb-backend.service").read_bytes()
+    assert b"\r\n" not in openbb_unit_raw, "ops/systemd/tier0-openbb-backend.service must use LF"
+    openbb_unit = openbb_unit_raw.decode("utf-8")
+    for tok in (
+        "--host 127.0.0.1 --port 16900",
+        "tier0_sota.openbb_backend.main:app",
+        "LIVE_EXECUTION_ENABLED=false",
+        "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+        "WantedBy=multi-user.target",
+    ):
+        assert tok in openbb_unit, f"tier0-openbb-backend.service missing {tok!r}"
+    assert "%h" not in openbb_unit
+    assert "openbb-tier0-backend" not in openbb_unit
+    assert "16902" not in openbb_unit
+    assert all(port in openbb_unit for port in LIVE_PORTS)
 
     marimo_unit = (REPO_ROOT / "docker" / "systemd" / "tier0-marimo-workbench.service").read_text(
         encoding="utf-8"
@@ -3928,7 +3942,7 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
     assert "{{.Health}}" in ps1_text and "unhealthy" in ps1_text
     assert "TIER0_TAILSCALE_HOST" in ps1_text
     assert "orca-serve.service" in ps1_text
-    assert "tier0-marimo-workbench.service" in ps1_text
+    assert "tier0-marimo-workbench.service" not in ps1_text
     assert "$SystemdTimers = @(" in ps1_text
     assert 'Record-Gate -Name "wsl_systemd_timers"' in ps1_text
     assert "systemctl is-enabled" in ps1_text
