@@ -1827,7 +1827,7 @@ def test_tv_ecosystem_convergence_widget(tmp_path: Path, monkeypatch: pytest.Mon
     assert conv_resp.status_code == 200
     conv_rows = {r["component"]: r for r in conv_resp.json()}
     assert conv_rows["NAUTILUS_ENGINE_MCP"]["count"] == 12
-    assert conv_rows["OPENBB_COCKPIT"]["count"] == 32
+    assert conv_rows["OPENBB_COCKPIT"]["count"] == 33
     assert conv_rows["TV_ALERT_AND_SCREENER_BLUEPRINTS"]["count"] == 2
     assert conv_rows["STAGED_TV_PRESETS"]["count"] == 1
     assert conv_rows["DECISIVE_MTF_DISARMER"]["count"] == 1
@@ -1911,8 +1911,9 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     widgets_resp = client.get("/widgets.json")
     assert widgets_resp.status_code == 200
     widgets = widgets_resp.json()
-    assert len(widgets) == 32
+    assert len(widgets) == 33
     for wid in (
+        "tier0_all_lanes_provenance",
         "tier0_catalyst_timeline_lwc",
         "tier0_catalyst_schedule",
         "tier0_catalyst_incentive_factors",
@@ -1941,8 +1942,178 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     ins_resp = client.get("/tier0/catalyst-research-insights")
     assert ins_resp.status_code == 200
     assert ins_resp.json()[0]["osi_licenses"] == "CC0-1.0"
+
+    # W87 PR-A: verify /tier0/all-lanes-provenance (read-only, paper-only, 0 live funded reads)
+    (main.MANIFEST_DIR / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "per_lane": {
+                    "ALPACA_PA1": {
+                        "lane_id": "L1_ORB_BURST",
+                        "equity": 600926.0,
+                        "fills": 16152,
+                        "roundtrips": 8653,
+                        "win_rate": 0.15197,
+                        "profit_factor": 0.4263,
+                        "realized_pnl_usd": -469447.97,
+                        "mean_is_bps": -11.3347,
+                        "mean_execution_bps": 4.4293,
+                        "mean_delay_bps": -15.7640,
+                        "mean_markout_60s_bps": -4.8133,
+                        "extended_hours_protected_ratio": 1.0,
+                        "reconcile_faults": 1,
+                        "breaker_latched": True,
+                        "nyse_sessions_observed": 14,
+                    },
+                    "ALPACA_PA2": {
+                        "lane_id": "L2_STRUCTURAL_TREND",
+                        "equity": 94014.23,
+                        "fills": 1260,
+                        "roundtrips": 646,
+                        "win_rate": 0.301858,
+                        "profit_factor": 1.2723,
+                        "realized_pnl_usd": 3371.24,
+                        "mean_is_bps": -18.7992,
+                        "mean_execution_bps": 4.3416,
+                        "mean_delay_bps": -23.1408,
+                        "mean_markout_60s_bps": -2.6932,
+                        "extended_hours_protected_ratio": 1.0,
+                        "reconcile_faults": 0,
+                        "breaker_latched": False,
+                        "nyse_sessions_observed": 16,
+                    },
+                    "ALPACA_PA3": {
+                        "lane_id": "L3_AVWAP_TIGHT_LOCK",
+                        "equity": 107786.42,
+                        "fills": 5270,
+                        "roundtrips": 2684,
+                        "win_rate": 0.24851,
+                        "profit_factor": 1.2064,
+                        "realized_pnl_usd": 5472.57,
+                        "mean_is_bps": -20.7397,
+                        "mean_execution_bps": 3.4621,
+                        "mean_delay_bps": -24.2018,
+                        "mean_markout_60s_bps": -4.1957,
+                        "extended_hours_protected_ratio": 1.0,
+                        "reconcile_faults": 0,
+                        "breaker_latched": False,
+                        "nyse_sessions_observed": 16,
+                    },
+                    "IBKR_DU_4002": {
+                        "lane_id": "IBKR_SMART_24X5",
+                        "equity": 995380.06,
+                        "fills": 0,
+                        "roundtrips": 0,
+                        "realized_pnl_usd": 0.0,
+                        "extended_hours_protected_ratio": 1.0,
+                        "reconcile_faults": 0,
+                        "breaker_latched": False,
+                    },
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (main.MANIFEST_DIR / "alert_after_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "nyse_sessions_observed": 1,
+                "required_nyse_sessions": 20,
+                "cohort_summary": {"graded_count": 67},
+                "rows": [{"alert_ts_utc": "2026-12-17T15:00:00Z"}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    live_decoy_dir = tmp_path / "live_manifests_forbidden"
+    live_decoy_dir.mkdir(parents=True, exist_ok=True)
+    (live_decoy_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps({"equity": 9999999.99, "account_id": "FORBIDDEN_LIVE_SENTINEL"}),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", live_decoy_dir)
+
+    prov_resp = client.get("/tier0/all-lanes-provenance")
+    assert prov_resp.status_code == 200
+    prov_rows = prov_resp.json()
+    assert [r["lane_id"] for r in prov_rows] == [
+        "L01",
+        "L02",
+        "L03",
+        "L04",
+        "L05",
+        "L06",
+        "L07",
+        "L08",
+        "L13",
+    ]
+    by_lane = {r["lane_id"]: r for r in prov_rows}
+    for row in prov_rows:
+        assert row["paper_only"] is True
+        assert row["live_execution_enabled"] is False
+        assert row["order_eligible"] is False
+        assert row["sourced_osi_upstreams"]
+        assert "ib_async" not in str(row["sourced_osi_upstreams"]).lower()
+    assert by_lane["L02"]["equity_usd"] == 600926.0
+    assert by_lane["L02"]["protection_status"] == "BREAKER_LATCHED"
+    assert by_lane["L02"]["alert_after_maturity"] == "14/30 NYSE sessions"
+    assert by_lane["L02"]["tca_mean_exec_bps"] == 4.4293
+    assert by_lane["L02"]["tca_mean_delay_bps"] == -15.764
+    assert by_lane["L03"]["profit_factor"] == 1.2723
+    assert by_lane["L03"]["win_rate_pct"] == 30.19
+    assert by_lane["L03"]["protection_status"] == "PROTECTED"
+    assert by_lane["L03"]["alert_after_maturity"] == "16/30 NYSE sessions"
+    assert by_lane["L05"]["equity_usd"] == 995380.06
+    assert by_lane["L06"]["disposition"] == "KEEP_HARD_LOCKED"
+    assert by_lane["L06"]["protection_status"] == "KEEP_HARD_LOCKED"
+    assert by_lane["L06"]["equity_usd"] is None
+    assert "FORBIDDEN_LIVE_SENTINEL" not in json.dumps(prov_rows)
+    assert "9999999.99" not in json.dumps(prov_rows)
+    assert by_lane["L07"]["alert_after_maturity"] == "1/20 NYSE sessions (graded=67, optuna_locked)"
+    assert len(client.get("/tier0/all-lanes-provenance", params={"lane_id": "L03"}).json()) == 1
+    assert client.get("/tier0/all-lanes-provenance", params={"lane_id": "L99"}).json() == []
+
+    # Verify WSL +10000 probe-plane separation in /tier0/official-portal-directory
+    probed_urls: list[str] = []
+
+    class _FakeResp:
+        status = 200
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _fake_urlopen(req: Any, timeout: float = 0.5) -> _FakeResp:
+        _ = timeout
+        url_str = req.full_url if hasattr(req, "full_url") else str(req)
+        probed_urls.append(url_str)
+        return _FakeResp()
+
+    monkeypatch.setenv("TIER0_PORTAL_PROBE_PLANE", "wsl")
+    monkeypatch.setattr(main.urllib.request, "urlopen", _fake_urlopen)
+    portals_resp = client.get("/tier0/official-portal-directory")
+    assert portals_resp.status_code == 200
+    portal_rows = portals_resp.json()
+    graf_row = next(r for r in portal_rows if "Grafana" in r["portal"])
+    assert graf_row["status"] == "UP"
+    assert graf_row["url"] == "http://127.0.0.1:3001/"
+    assert graf_row["probe_url"] == "http://127.0.0.1:13001/api/health"
+    assert graf_row["probe_plane"] == "wsl_+10000"
+    assert "http://127.0.0.1:13001/api/health" in probed_urls
+    assert "http://127.0.0.1:18793/tearsheets/" in probed_urls
+
     _assert_no_forbidden_keys(
-        [sched_resp.json(), fac_resp.json(), ins_resp.json(), client.get("/apps.json").json()]
+        [
+            sched_resp.json(),
+            fac_resp.json(),
+            ins_resp.json(),
+            prov_rows,
+            client.get("/apps.json").json(),
+        ]
     )
 
 

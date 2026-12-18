@@ -579,6 +579,39 @@ def test_grafana_dashboards_templating_and_justfile_persymbol_wiring() -> None:
     assert "$account" in ord_panels[6]["targets"][0]["expr"]
     for pid in (7, 8, 9):
         assert all("$symbol" in t["expr"] for t in ord_panels[pid]["targets"])
+    # W87 Operate-mode craft floor invariants (BAR-01..BAR-04):
+    assert "All-in-One Live Ranking & Performance" in ord_dash["title"]
+    for kpi_id in (1, 2, 3, 4, 5):
+        kpi = ord_panels[kpi_id]
+        assert kpi["type"] == "stat"
+        assert len(kpi["title"]) <= 20, f"KPI {kpi_id} title risks truncation: {kpi['title']!r}"
+        assert kpi["options"]["graphMode"] == "none"
+    for pid, panel in ord_panels.items():
+        assert panel["fieldConfig"]["defaults"].get("noValue"), f"Panel {pid} missing noValue"
+    assert ord_panels[6]["type"] == "bargauge"
+    assert ord_panels[6]["options"]["orientation"] == "horizontal"
+    assert ord_panels[6]["options"]["displayMode"] == "basic"
+    assert ord_panels[6]["targets"][0]["instant"] is True
+    lane_display_names = {
+        prop["value"]
+        for ovr in ord_panels[6]["fieldConfig"]["overrides"]
+        for prop in ovr["properties"]
+        if prop.get("id") == "displayName"
+    }
+    assert {"PA1 ORB", "PA2 Trend", "PA3 AVWAP", "IBKR 24x5"} <= lane_display_names
+    for target in ord_panels[7]["targets"]:
+        assert 'symbol!=""' in target["expr"]
+        assert "vector(0)" not in target["expr"]
+    assert ord_panels[8]["type"] == "bargauge"
+    assert ord_panels[8]["options"]["orientation"] == "horizontal"
+    assert ord_panels[8]["options"]["displayMode"] == "basic"
+    assert ord_panels[8]["targets"][0]["instant"] is True
+    assert "topk(12," in ord_panels[8]["targets"][0]["expr"]
+    assert 'symbol!=""' in ord_panels[8]["targets"][0]["expr"]
+    assert "tier0_paper_farm_combined_extended_hours_protected_ratio" in json.dumps(
+        ord_panels[11]["targets"]
+    )
+    assert "paper_only=true" in ord_panels[11]["fieldConfig"]["defaults"]["noValue"]
 
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     assert "persymbol-e2e-manifest *args:" in just_text

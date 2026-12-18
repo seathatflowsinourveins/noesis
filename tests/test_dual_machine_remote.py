@@ -181,6 +181,7 @@ def test_caddyfile_and_compose_tailscale_https_loopback_invariants() -> None:
     for expected_host in (
         '"127.0.0.1:18793"',
         '"localhost:18793"',
+        '"127.0.0.1:8793"',
         '"localhost:8793"',
         '"{$TIER0_TAILSCALE_HOST:localhost}:8793"',
         '"{$TIER0_TAILSCALE_HOST:localhost}"',

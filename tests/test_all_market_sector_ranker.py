@@ -783,9 +783,12 @@ def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutab
     widgets_resp = client.get("/widgets.json")
     assert widgets_resp.status_code == 200
     widgets = widgets_resp.json()
-    assert len(widgets) == 32
+    assert len(widgets) == 33
+    assert "tier0_all_lanes_provenance" in widgets
+    assert widgets["tier0_all_lanes_provenance"]["endpoint"] == "tier0/all-lanes-provenance"
+    assert widgets["tier0_all_lanes_provenance"]["type"] == "aggrid-table"
 
-    # Invariant: EVERY ONE of the 32 widgets has zero '?'/'#' in endpoint and gridData.w <= 40
+    # Invariant: EVERY ONE of the 33 widgets has zero '?'/'#' in endpoint and gridData.w <= 40
     for wid, spec in widgets.items():
         ep = str(spec.get("endpoint") or "")
         assert ep, f"{wid} missing endpoint"
@@ -794,12 +797,12 @@ def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutab
         grid = spec.get("gridData") or {}
         assert 1 <= int(grid.get("w", 0)) <= 40, f"{wid} invalid gridData.w: {grid!r}"
 
-    # Verify Grafana 3-part fix:
+    # Verify Grafana 3-part fix (Mac tunnel :3001 iframe aligned with Optuna/Allure/Dagster):
     graf = widgets["tier0_catalyst_grafana_iframe"]
-    assert ":13001" in graf["name"]
+    assert ":3001" in graf["name"]
     assert (
         graf["endpoint"]
-        == "http://127.0.0.1:13001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence"
+        == "http://127.0.0.1:3001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence"
     )
     assert graf.get("params") == [
         {"paramName": "kiosk", "value": "1", "type": "text", "show": False}
@@ -807,7 +810,7 @@ def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutab
 
     perf_specs = perf.build_openbb_catalyst_widget_specs()
     perf_graf = perf_specs["tier0_catalyst_grafana_iframe"]
-    assert ":13001" in perf_graf["name"]
+    assert ":3001" in perf_graf["name"]
     assert "?" not in perf_graf["endpoint"]
     assert perf_graf["endpoint"] == graf["endpoint"]
     assert perf_graf.get("params") == graf["params"]
@@ -824,14 +827,56 @@ def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutab
     for spec in (graf, perf_graf):
         query = urlencode({p["paramName"]: p["value"] for p in spec["params"]})
         url = urlsplit(f"{spec['endpoint']}?{query}")
-        assert url.netloc == "127.0.0.1:13001"
+        assert url.netloc == "127.0.0.1:3001"
         assert parse_qs(url.query)["kiosk"] == ["1"]
 
-    # 977/e34120, e34121, e34126. Keep only the symbol widget on Tab 6.
+    # Verify _OFFICIAL_PORTALS separates WSL +10000 probe_url from Mac tunnel url cleanly:
+    local_portals = [p for p in openbb_main._OFFICIAL_PORTALS if p["plane"] == "Local OSI"]
+    assert local_portals
+    for p in local_portals:
+        assert p.get("wsl_probe_url"), p["portal"]
+        wsl_cands = openbb_main._resolve_portal_probe_candidates(p, use_wsl=True)
+        can_cands = openbb_main._resolve_portal_probe_candidates(p, use_wsl=False)
+        assert wsl_cands[0] == ("wsl_+10000", p["wsl_probe_url"])
+        assert can_cands[0] == ("canonical", p["probe_url"])
+        assert f":{p['port']}" in p["url"]
+
+    # W87 Clean-Reset Operate-mode 2-tab layout (All-in-One + Per-Symbol & Upstream Portals).
     apps = client.get("/apps.json").json()
-    assert len(apps) == 1 and len(apps[0]["tabs"]) == 6
-    tab6 = apps[0]["tabs"]["all-market-movers"]
-    assert [item["i"] for item in tab6["layout"]] == ["tier0_finos_all_market_5pillar_movers"]
+    assert len(apps) == 1 and len(apps[0]["tabs"]) == 2
+    tab_keys = list(apps[0]["tabs"].keys())
+    assert tab_keys == [
+        "all-in-one-live-ranking-performance",
+        "persymbol-and-upstream-portals",
+    ]
+    tab1 = apps[0]["tabs"]["all-in-one-live-ranking-performance"]
+    assert tab1["name"] == "All-in-One Live Ranking & Performance"
+    tab1_widgets = [item["i"] for item in tab1["layout"]]
+    assert tab1_widgets == [
+        "tier0_all_lanes_provenance",
+        "tier0_finos_live_after_alert_rank",
+        "tier0_finos_all_market_5pillar_movers",
+        "tier0_finos_live_movers",
+        "tier0_paper_farm_status",
+        "tier0_sim_vs_paper_tca_reconciliation",
+        "tier0_finos_live_positions",
+    ]
+    tab2 = apps[0]["tabs"]["persymbol-and-upstream-portals"]
+    assert tab2["name"] == "Per-Symbol & Upstream Portals"
+    tab2_widgets = [item["i"] for item in tab2["layout"]]
+    assert "tier0_official_portal_directory" in tab2_widgets
+    assert "tier0_persymbol_unified_scorecard" in tab2_widgets
+    assert all(wid in widgets for wid in [*tab1_widgets, *tab2_widgets])
+
+    # Purge check: zero tier0_finos_live_tier1 or stale H109..H114 in apps.json or /prompts.json
+    prompts_doc = client.get("/prompts.json").json()
+    assert len(prompts_doc) == 3
+    for prompt_spec in prompts_doc.values():
+        assert prompt_spec["read_only"] is True
+        assert prompt_spec["order_execution_allowed"] is False
+    apps_and_prompts_text = json.dumps([apps, prompts_doc])
+    for banned_ref in ("tier0_finos_live_tier1", "H109", "H110", "H111", "H112", "H113", "H114"):
+        assert banned_ref not in apps_and_prompts_text, f"Stale/forbidden ref: {banned_ref}"
     assert "Sector Focus" not in json.dumps(apps)
     assert not any("sector_rotation" in key for key in widgets)
     for spec in (apps, widgets["tier0_finos_all_market_5pillar_movers"]):

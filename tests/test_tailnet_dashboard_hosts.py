@@ -1095,6 +1095,7 @@ def test_caddy_tearsheets_forwarded_host_loopback_allow_deny_invariants() -> Non
     assert templates == [
         "127.0.0.1:18793",
         "localhost:18793",
+        "127.0.0.1:8793",
         "localhost:8793",
         "{$TIER0_TAILSCALE_HOST:localhost}:8793",
         "{$TIER0_TAILSCALE_HOST:localhost}",
@@ -1107,6 +1108,7 @@ def test_caddy_tearsheets_forwarded_host_loopback_allow_deny_invariants() -> Non
     loopback_only = _render_allowlist(None)
     assert "127.0.0.1:18793" in loopback_only
     assert "localhost:18793" in loopback_only
+    assert "127.0.0.1:8793" in loopback_only
     assert "localhost:8793" in loopback_only
     assert f"{TEST_TAILNET_HOST}:8793" not in loopback_only
     assert "evil.invalid" not in loopback_only
@@ -1115,6 +1117,7 @@ def test_caddy_tearsheets_forwarded_host_loopback_allow_deny_invariants() -> Non
     for ok_host in (
         "127.0.0.1:18793",
         "localhost:18793",
+        "127.0.0.1:8793",
         "localhost:8793",
         f"{TEST_TAILNET_HOST}:8793",
         TEST_TAILNET_HOST,
@@ -1122,7 +1125,7 @@ def test_caddy_tearsheets_forwarded_host_loopback_allow_deny_invariants() -> Non
         assert ok_host in tailnet_allowed, ok_host
 
     for denied_host in (
-        "127.0.0.1:8793",
+        "127.0.0.1:8794",
         "evil.invalid",
         "evil.invalid:8793",
         "evil.invalid:18793",

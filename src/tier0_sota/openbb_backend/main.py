@@ -25,10 +25,12 @@ import re
 import secrets
 import socket
 import threading
+import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -182,6 +184,42 @@ def _safe_int(val: Any, default: int = 0) -> int:
 
 
 WIDGETS: dict[str, dict[str, Any]] = {
+    # --- Tab 0: All-in-One Live Ranking & Performance ---
+    "tier0_all_lanes_provenance": {
+        "name": "All-Lanes Paper, Strategy & Sourced OSI Upstream Provenance (L01-L08, L13)",
+        "description": (
+            "Strictly read-only, paper-only executive matrix across all lanes (L01-L08, L13): "
+            "active strategy variant, live paper equity/fills/WR/PF/PnL/TCA (IS/exec/delay bps), "
+            "protection & fault status, alert-after maturity, and sourced OSI upstream libraries "
+            "from upstream-map.toml and PHILOSOPHY_COMPOUNDING_MANIFEST.json. "
+            "L06 stays KEEP_HARD_LOCKED with zero live funded reads."
+        ),
+        "category": "Tier-0 All-in-One Ranking & Performance",
+        "type": "aggrid-table",
+        "endpoint": "tier0/all-lanes-provenance",
+        "refetchInterval": 30000,
+        "gridData": {"w": 40, "h": 14},
+        "params": [
+            {
+                "paramName": "lane_id",
+                "value": "ALL",
+                "label": "Lane",
+                "type": "text",
+                "options": [
+                    {"label": "All Lanes (L01-L08, L13)", "value": "ALL"},
+                    {"label": "L01 SIM", "value": "L01"},
+                    {"label": "L02 PA1 ORB", "value": "L02"},
+                    {"label": "L03 PA2 Trend", "value": "L03"},
+                    {"label": "L04 PA3 AVWAP", "value": "L04"},
+                    {"label": "L05 IBKR 24x5", "value": "L05"},
+                    {"label": "L06 LIVE (Hard-Locked)", "value": "L06"},
+                    {"label": "L07 TV Display", "value": "L07"},
+                    {"label": "L08 Cockpits", "value": "L08"},
+                    {"label": "L13 Eval & RAG", "value": "L13"},
+                ],
+            }
+        ],
+    },
     # --- Tab 1: Native Upstream Backtest & Tearsheets ---
     "tier0_upstream_native_tearsheet_plotly": {
         "name": "Unmodified Upstream Tearsheets (NautilusTrader v2 · skfolio · ml4t · SHAP)",
@@ -782,11 +820,11 @@ WIDGETS: dict[str, dict[str, Any]] = {
         "gridData": {"w": 20, "h": 12},
     },
     "tier0_catalyst_grafana_iframe": {
-        "name": "Grafana Catalyst Intelligence Observability (:13001)",
+        "name": "Grafana Catalyst Intelligence Observability (:3001)",
         "description": "Native Grafana 13 dashboard tracking catalyst feeds and leverage caps.",
         "category": "Tier-0 Catalyst Intelligence",
         "type": "iframe",
-        "endpoint": "http://127.0.0.1:13001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence",
+        "endpoint": "http://127.0.0.1:3001/d/tier0-catalyst-intel/tier-0-sota-catalyst-intelligence",
         "gridData": {"w": 40, "h": 16},
         "params": [
             {
@@ -840,50 +878,59 @@ WIDGETS: dict[str, dict[str, Any]] = {
 
 
 PROMPTS: dict[str, dict[str, Any]] = {
-    "tier0_live_tier1_lossless_audit": {
-        "name": "Live Tier-1 Lossless Coverage Audit",
-        "label": "Live Tier-1 Lossless Audit",
-        "category": "Risk & Protection (Read-Only)",
-        "read_only": True,
-        "order_execution_allowed": False,
-        "target_widgets": ["tier0_finos_live_tier1", "tier0_finos_live_positions"],
-        "prompt": (
-            "Strictly read-only (zero order actions): Inspect tier0_finos_live_tier1 and "
-            "tier0_finos_live_positions. Verify unprotected_shares == 0 and Rule-612 <= 2.00%."
-        ),
-    },
-    "tier0_prewall_six_gate_review": {
-        "name": "Pre-Wall 6-Gate Falsification & Verbatim Tearsheets Review",
-        "label": "Pre-Wall 6-Gate & Tearsheets",
-        "category": "Quant Research (Read-Only)",
+    "tier0_all_in_one_ranking_performance_audit": {
+        "name": "All-in-One Live Ranking & Paper Performance Audit",
+        "label": "All-in-One Ranking & Paper",
+        "category": "All-in-One Executive (Read-Only, Paper-Only)",
         "read_only": True,
         "order_execution_allowed": False,
         "target_widgets": [
-            "tier0_prewall_trial_and_six_gate_scoreboard",
-            "tier0_tearsheets_and_mlflow_index",
+            "tier0_all_lanes_provenance",
+            "tier0_finos_live_after_alert_rank",
+            "tier0_finos_all_market_5pillar_movers",
         ],
         "prompt": (
-            "Strictly read-only pre-wall (<= 2026-10-15) audit: Compare H109..H114 in "
-            "tier0_prewall_trial_and_six_gate_scoreboard and list matching verbatim tearsheets "
-            "in tier0_tearsheets_and_mlflow_index."
+            "Strictly read-only, paper-only audit: Inspect tier0_all_lanes_provenance alongside "
+            "tier0_finos_live_after_alert_rank and tier0_finos_all_market_5pillar_movers. "
+            "Verify L06 stays KEEP_HARD_LOCKED, order_eligible=false, and compare PA1..PA3/IBKR "
+            "WR, PF, PnL, and TCA delay vs execution bps."
         ),
     },
-    "tier0_execution_tca_and_alerts": {
-        "name": "Execution TCA, Staged Tickets & Alertmanager Triage",
-        "label": "TCA, Tickets & Alerts",
-        "category": "Execution & Ops (Read-Only)",
+    "tier0_paper_protection_and_alert_after_maturity": {
+        "name": "24/5 Paper Lossless Protection & Alert-After Maturity",
+        "label": "Paper Protection & Maturity",
+        "category": "Risk & Protection (Read-Only, Paper-Only)",
         "read_only": True,
         "order_execution_allowed": False,
         "target_widgets": [
             "tier0_paper_farm_status",
-            "tier0_tv_half_auto_tickets",
-            "tier0_live_momentum_alerts",
+            "tier0_finos_live_positions",
             "tier0_sim_vs_paper_tca_reconciliation",
         ],
         "prompt": (
-            "Strictly read-only triage: Inspect tier0_paper_farm_status, tier0_tv_half_auto_tickets "  # noqa: E501
-            "(verify semi_auto_confirmed=false), tier0_live_momentum_alerts, and "
-            "tier0_sim_vs_paper_tca_reconciliation."
+            "Strictly read-only, paper-only check: Combine tier0_paper_farm_status, "
+            "tier0_finos_live_positions, and tier0_sim_vs_paper_tca_reconciliation. "
+            "Verify unprotected_shares == 0, Rule-612 stop <= 2.00%, and honest NYSE session "
+            "maturity (14/30, 16/30, 1/20)."
+        ),
+    },
+    "tier0_persymbol_tca_and_upstream_portals": {
+        "name": "Per-Symbol TCA & Official Upstream Portals Check",
+        "label": "Per-Symbol & Portals",
+        "category": "Upstream Portals (Read-Only)",
+        "read_only": True,
+        "order_execution_allowed": False,
+        "target_widgets": [
+            "tier0_persymbol_unified_scorecard",
+            "tier0_persymbol_tca_parity_strata",
+            "tier0_official_portal_directory",
+        ],
+        "prompt": (
+            "Strictly read-only portal & per-symbol check: Inspect "
+            "tier0_persymbol_unified_scorecard, tier0_persymbol_tca_parity_strata, and "
+            "tier0_official_portal_directory to confirm all loopback upstream portals "
+            "(Grafana :3001, DuckDB :4213, Caddy/Allure :8793, Dagster :3000, Optuna :8080, "
+            "Inspect :7575, Zensical :8010) are UP."
         ),
     },
 }
@@ -1480,13 +1527,15 @@ def persymbol_nautilus_fills_chart(
 
 
 _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
-    # Local upstream control planes (live-probed)
+    # Local upstream control planes (live-probed; url=Mac tunnel port, wsl_probe_url=WSL +10000)
     {
         "plane": "Local OSI",
         "portal": "MLflow 3 Tracking & Backtest Manifest",
         "port": 5000,
+        "wsl_port": 15000,
         "url": "http://127.0.0.1:5000/",
         "probe_url": "http://127.0.0.1:5000/health",
+        "wsl_probe_url": "http://127.0.0.1:15000/health",
         "role": "Canonical experiment runs, side-by-side metrics & HTML tearsheet artifacts",
         "embed_mode": "Native Browser Tab (XFO=SAMEORIGIN)",
     },
@@ -1494,8 +1543,10 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
         "plane": "Local OSI",
         "portal": "Optuna Unified Dashboard",
         "port": 8080,
+        "wsl_port": 18080,
         "url": "http://127.0.0.1:8080/dashboard",
         "probe_url": "http://127.0.0.1:8080/api/studies",
+        "wsl_probe_url": "http://127.0.0.1:18080/api/studies",
         "role": "HPO studies, Pareto fronts, slice/contour/importance plots",
         "embed_mode": "FINOS Native Iframe + Tab",
     },
@@ -1503,8 +1554,10 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
         "plane": "Local OSI",
         "portal": "Dagster Asset Lineage & Orchestrator",
         "port": 3000,
+        "wsl_port": 13000,
         "url": "http://127.0.0.1:3000/",
         "probe_url": "http://127.0.0.1:3000/server_info",
+        "wsl_probe_url": "http://127.0.0.1:13000/server_info",
         "role": "Real live Asset Lineage Graph, PIT audit & frontier watch triggers",
         "embed_mode": "FINOS Native Iframe + Tab",
     },
@@ -1512,17 +1565,21 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
         "plane": "Local OSI",
         "portal": "Grafana 13 + Prometheus + Alertmanager + OTel",
         "port": 3001,
+        "wsl_port": 13001,
         "url": "http://127.0.0.1:3001/",
         "probe_url": "http://127.0.0.1:3001/api/health",
+        "wsl_probe_url": "http://127.0.0.1:13001/api/health",
         "role": "24/5 time-series telemetry, TCA envelope & 17 Prometheus alert rules",
-        "embed_mode": "Native Browser Tab (XFO=deny)",
+        "embed_mode": "FINOS Native Iframe + Tab",
     },
     {
         "plane": "Local OSI",
         "portal": "Caddy Unmodified Tearsheets",
         "port": 8793,
+        "wsl_port": 18793,
         "url": "http://127.0.0.1:8793/tearsheets/",
         "probe_url": "http://127.0.0.1:8793/tearsheets/",
+        "wsl_probe_url": "http://127.0.0.1:18793/tearsheets/",
         "role": "Unmodified NautilusTrader v2, skfolio CPCV, ml4t-diagnostic & SHAP HTMLs",
         "embed_mode": "Verbatim Plotly + Native Tab",
     },
@@ -1530,8 +1587,10 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
         "plane": "Local OSI",
         "portal": "Allure Report 3 Test Dashboard",
         "port": 8793,
+        "wsl_port": 18793,
         "url": "http://127.0.0.1:8793/test-reports/allure/",
         "probe_url": "http://127.0.0.1:8793/test-reports/allure/",
+        "wsl_probe_url": "http://127.0.0.1:18793/test-reports/allure/",
         "role": "Upstream pytest, Z3 SMT & CrossHair verification reports",
         "embed_mode": "FINOS Native Iframe + Tab",
     },
@@ -1539,8 +1598,10 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
         "plane": "Local OSI",
         "portal": "OpenBB Official ODP API (Apache-2.0)",
         "port": 6901,
+        "wsl_port": 6901,
         "url": "http://127.0.0.1:6901/widgets.json",
         "probe_url": "http://127.0.0.1:6901/widgets.json",
+        "wsl_probe_url": "http://127.0.0.1:6901/widgets.json",
         "role": "Official Apache-2.0 US Equities/Options/FRED/SEC/Cboe/FINRA/BLS ODP data",
         "embed_mode": "FINOS Data Backend",
     },
@@ -1548,8 +1609,10 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
         "plane": "Local OSI",
         "portal": "DuckDB SQL UI (Caddy CSRF Proxy)",
         "port": 4213,
+        "wsl_port": 4213,
         "url": "http://127.0.0.1:4213/",
         "probe_url": "http://127.0.0.1:4213/",
+        "wsl_probe_url": "http://127.0.0.1:4213/",
         "role": "Ad-hoc SQL over Parquet pre-wall lake & PA1..PA3 DuckDB ledgers",
         "embed_mode": "Native Browser Tab (XFO=SAMEORIGIN)",
     },
@@ -1557,8 +1620,10 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
         "plane": "Local OSI",
         "portal": "Zensical Living MADR 4.0 ADR Docs",
         "port": 8010,
+        "wsl_port": 18010,
         "url": "http://127.0.0.1:8010/",
         "probe_url": "http://127.0.0.1:8010/",
+        "wsl_probe_url": "http://127.0.0.1:18010/",
         "role": "Living architecture ADRs, venue RPM & Rule-612 specifications",
         "embed_mode": "FINOS Native Iframe + Tab",
     },
@@ -1566,8 +1631,10 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
         "plane": "Local OSI",
         "portal": "Inspect AI Safety Eval Viewer",
         "port": 7575,
+        "wsl_port": 17575,
         "url": "http://127.0.0.1:7575/",
         "probe_url": "http://127.0.0.1:7575/",
+        "wsl_probe_url": "http://127.0.0.1:17575/",
         "role": "7/7 deterministic safety, risk-kernel & harness invariant evals",
         "embed_mode": "Native Browser Tab (XFO=DENY)",
     },
@@ -1575,8 +1642,10 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
         "plane": "Local OSI",
         "portal": "FINOS Workspace Institutional Shell",
         "port": 1420,
+        "wsl_port": 11420,
         "url": "http://127.0.0.1:1420/",
         "probe_url": "http://127.0.0.1:1420/",
+        "wsl_probe_url": "http://127.0.0.1:11420/",
         "role": "Self-hosted Apache-2.0 institutional terminal (successor to OpenBB Workspace Pro)",
         "embed_mode": "Host Shell",
     },
@@ -1628,42 +1697,111 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
     },
 )
 
+_PORTAL_PROBE_TIMEOUT_SECS = 0.5
+
+
+def _use_wsl_portal_plane() -> bool:
+    """Detect whether local portal health probes should target the WSL +10000 port plane first."""
+    override = os.environ.get("TIER0_PORTAL_PROBE_PLANE", "").strip().lower()
+    if override in {"wsl", "wsl2", "+10000", "offset"}:
+        return True
+    if override in {"canonical", "mac", "tunnel", "local"}:
+        return False
+    env_port_raw = os.environ.get("OPENBB_PORT", "").strip()
+    if env_port_raw:
+        with contextlib.suppress(ValueError):
+            if int(env_port_raw) >= 10000:
+                return True
+    if OPENBB_PORT >= 10000:
+        return True
+    proc_ver = Path("/proc/version")
+    if proc_ver.is_file():
+        with contextlib.suppress(OSError):
+            if "microsoft" in proc_ver.read_text(encoding="utf-8", errors="ignore").lower():
+                return True
+    return False
+
+
+def _resolve_portal_probe_candidates(
+    spec: dict[str, Any], *, use_wsl: bool
+) -> list[tuple[str, str]]:
+    """Return ordered unique (plane_tag, probe_url) candidates without altering Mac tunnel `url`."""
+    canonical = str(spec.get("probe_url") or "").strip()
+    wsl = str(spec.get("wsl_probe_url") or "").strip()
+    ordered = (
+        [("wsl_+10000", wsl), ("canonical", canonical)]
+        if use_wsl
+        else [("canonical", canonical), ("wsl_+10000", wsl)]
+    )
+    out: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for tag, candidate in ordered:
+        if candidate and candidate not in seen:
+            seen.add(candidate)
+            out.append((tag, candidate))
+    return out
+
+
+def _probe_single_portal(spec: dict[str, Any], *, use_wsl: bool) -> dict[str, Any]:
+    """Probe one official portal cleanly, trying the active port plane first."""
+    candidates = _resolve_portal_probe_candidates(spec, use_wsl=use_wsl)
+    if not candidates:
+        return {
+            "plane": spec["plane"],
+            "portal": spec["portal"],
+            "port": spec["port"],
+            "wsl_port": spec.get("wsl_port", spec["port"]),
+            "status": "SAAS_EXTERNAL",
+            "http_status": 200,
+            "probe_plane": "saas",
+            "probe_url": "",
+            "embed_mode": spec["embed_mode"],
+            "role": spec["role"],
+            "url": spec["url"],
+        }
+
+    status_lbl = "UNREACHABLE"
+    http_code = 0
+    chosen_plane, chosen_url = candidates[0]
+    for plane_tag, probe_url in candidates:
+        chosen_plane, chosen_url = plane_tag, probe_url
+        try:
+            req = urllib.request.Request(probe_url, method="GET")  # noqa: S310
+            with urllib.request.urlopen(req, timeout=_PORTAL_PROBE_TIMEOUT_SECS) as resp:  # noqa: S310
+                http_code = int(resp.status)
+                status_lbl = "UP" if 200 <= http_code < 400 else f"HTTP_{http_code}"
+            break
+        except urllib.error.HTTPError as exc:
+            http_code = int(exc.code)
+            status_lbl = "UP_AUTH" if http_code in (401, 403) else f"HTTP_{http_code}"
+            break
+        except _HTTP_PROBE_ERRORS:
+            http_code = 0
+            status_lbl = "UNREACHABLE"
+    return {
+        "plane": spec["plane"],
+        "portal": spec["portal"],
+        "port": spec["port"],
+        "wsl_port": spec.get("wsl_port", spec["port"]),
+        "status": status_lbl,
+        "http_status": http_code,
+        "probe_plane": chosen_plane,
+        "probe_url": chosen_url,
+        "embed_mode": spec["embed_mode"],
+        "role": spec["role"],
+        "url": spec["url"],
+    }
+
 
 @app.get("/tier0/official-portal-directory")
 def official_portal_directory() -> list[dict[str, Any]]:
-    """Live-probed Official Local OSI + SaaS Quant Portal Directory."""
-    rows: list[dict[str, Any]] = []
-    for spec in _OFFICIAL_PORTALS:
-        probe_url = str(spec.get("probe_url") or "")
-        if probe_url:
-            status_lbl = "DOWN"
-            http_code = 0
-            try:
-                req = urllib.request.Request(probe_url, method="GET")  # noqa: S310
-                with urllib.request.urlopen(req, timeout=1.5) as resp:  # noqa: S310
-                    http_code = int(resp.status)
-                    status_lbl = "UP" if 200 <= http_code < 400 else f"HTTP_{http_code}"
-            except urllib.error.HTTPError as exc:
-                http_code = int(exc.code)
-                status_lbl = "UP_AUTH" if http_code in (401, 403) else f"HTTP_{http_code}"
-            except _HTTP_PROBE_ERRORS:
-                status_lbl = "UNREACHABLE"
-        else:
-            http_code = 200
-            status_lbl = "SAAS_EXTERNAL"
-        rows.append(
-            {
-                "plane": spec["plane"],
-                "portal": spec["portal"],
-                "port": spec["port"],
-                "status": status_lbl,
-                "http_status": http_code,
-                "embed_mode": spec["embed_mode"],
-                "role": spec["role"],
-                "url": spec["url"],
-            }
+    """Live-probed Official Local OSI + SaaS Quant Portal Directory (WSL +10000 aware, parallel)."""
+    use_wsl = _use_wsl_portal_plane()
+    max_workers = max(1, min(12, len(_OFFICIAL_PORTALS)))
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        return list(
+            pool.map(lambda spec: _probe_single_portal(spec, use_wsl=use_wsl), _OFFICIAL_PORTALS)
         )
-    return rows
 
 
 @app.get("/tier0/tv-half-auto-tickets")
@@ -9127,6 +9265,569 @@ def get_finos_all_market_5pillar(
             }
         )
     return rows or [status]
+
+
+def _opt_num(val: Any, digits: int = 4) -> float | None:
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    try:
+        parsed = float(val)
+        return round(parsed, digits) if math.isfinite(parsed) else None
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _opt_int(val: Any) -> int | None:
+    if val is None or isinstance(val, bool) or val == "":
+        return None
+    if isinstance(val, float) and not math.isfinite(val):
+        return None
+    try:
+        return int(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def _load_upstream_map_layers() -> dict[str, list[str]]:
+    """Read verified OSI layer winners from REPO_ROOT/upstream-map.toml cleanly."""
+    path = REPO_ROOT / "upstream-map.toml"
+    if not path.is_file():
+        return {}
+    try:
+        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    layers = doc.get("layers")
+    if not isinstance(layers, dict):
+        return {}
+    out: dict[str, list[str]] = {}
+    for layer_key, layer_val in layers.items():
+        if isinstance(layer_val, dict):
+            winners = [str(w).strip() for w in _as_list(layer_val.get("winners")) if str(w).strip()]
+            out[str(layer_key)] = winners
+    return out
+
+
+def _load_philosophy_upstream_map() -> dict[str, Any]:
+    """Read upstream_strategy_realization_map from PHILOSOPHY_COMPOUNDING_MANIFEST.json."""
+    doc = _load_json(REPO_ROOT / "PHILOSOPHY_COMPOUNDING_MANIFEST.json", {})
+    return _as_dict(doc.get("upstream_strategy_realization_map")) if isinstance(doc, dict) else {}
+
+
+def _select_lane_upstreams(
+    layers: dict[str, list[str]],
+    layer_keys: tuple[str, ...],
+    preferred: tuple[str, ...],
+    extras: tuple[str, ...] = (),
+) -> str:
+    """Resolve sourced OSI upstream libraries present in upstream-map.toml + manifest SSOT."""
+    available: list[str] = []
+    seen_avail: set[str] = set()
+    for lk in layer_keys:
+        for item in layers.get(lk, ()):
+            if item not in seen_avail:
+                seen_avail.add(item)
+                available.append(item)
+    chosen: list[str] = []
+    seen_chosen: set[str] = set()
+    avail_lookup = {item.lower(): item for item in available}
+    for name in preferred:
+        matched = avail_lookup.get(name.lower())
+        if matched and matched not in seen_chosen:
+            seen_chosen.add(matched)
+            chosen.append(matched)
+    for extra in extras:
+        if extra and extra not in seen_chosen:
+            seen_chosen.add(extra)
+            chosen.append(extra)
+    if not chosen:
+        chosen = available[:8]
+    return ", ".join(chosen)
+
+
+def _extract_alert_after_maturity(manifest_dir: Path) -> str:
+    """Summarize real-SIP alert_after NYSE session maturity (target: 20 sessions) honestly."""
+    alert_doc: dict[str, Any] = {}
+    for fname in (
+        "w33_power_hour_alert_after_manifest.json",
+        "w30_live_alert_after_performance_manifest.json",
+        "alert_after_performance_manifest.json",
+    ):
+        cand = manifest_dir / fname
+        if cand.is_file():
+            loaded = _load_json(cand, {})
+            if isinstance(loaded, dict) and loaded:
+                alert_doc = loaded
+                break
+    if not alert_doc:
+        return "0/20 NYSE sessions (alert_after manifest absent)"
+
+    sessions_obs = _opt_int(alert_doc.get("nyse_sessions_observed"))
+    track_summaries = _as_dict(alert_doc.get("track_summaries"))
+    if sessions_obs is None and track_summaries:
+        vals = [
+            v
+            for item in track_summaries.values()
+            if isinstance(item, dict)
+            and (v := _opt_int(item.get("nyse_sessions_observed"))) is not None
+        ]
+        if vals:
+            sessions_obs = max(vals)
+    rows = _as_list(alert_doc.get("rows"))
+    if sessions_obs is None and rows:
+        dates = {
+            str(r.get("alert_ts_utc") or r.get("session_date") or "")[:10]
+            for r in rows
+            if isinstance(r, dict)
+            and re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}",
+                str(r.get("alert_ts_utc") or r.get("session_date") or "")[:10],
+            )
+        }
+        sessions_obs = len(dates)
+    sessions_n = sessions_obs if sessions_obs is not None else 0
+    target_n = _opt_int(alert_doc.get("required_nyse_sessions")) or 20
+    cohort = _as_dict(alert_doc.get("cohort_summary"))
+    graded_n = _opt_int(cohort.get("graded_count"))
+    if graded_n is None:
+        graded_n = len(rows)
+    gate_lbl = "optuna_eligible" if sessions_n >= target_n else "optuna_locked"
+    return f"{sessions_n}/{target_n} NYSE sessions (graded={graded_n}, {gate_lbl})"
+
+
+def _paper_lane_maturity_label(metrics: dict[str, Any], fills_count: int | None) -> str:
+    """Format paper lane NYSE session maturity against the 30-session promotion window."""
+    for key in (
+        "nyse_sessions_observed",
+        "paper_sessions_observed",
+        "trading_days_observed",
+        "sessions_observed",
+    ):
+        sess = _opt_int(metrics.get(key))
+        if sess is not None:
+            return f"{sess}/30 NYSE sessions"
+    if not metrics:
+        return "0/30 NYSE sessions (paper manifest absent)"
+    return f"unobserved/30 NYSE sessions (fills={fills_count or 0})"
+
+
+def _build_all_lanes_provenance_rows() -> list[dict[str, Any]]:
+    """Build strictly read-only, paper-only all-lanes provenance rows (L01-L08, L13).
+
+    Strictly excludes LIVE_MANIFEST_DIR and live_account_tier1_telemetry_manifest.json.
+    """
+    from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES
+
+    perf_raw = _load_json(MANIFEST_DIR / _PERFORMANCE, {})
+    exe_raw = _load_json(MANIFEST_DIR / _EXECUTION, {})
+    cov_raw = _load_json(MANIFEST_DIR / _COVERAGE, {})
+    ibkr_raw = _load_json(MANIFEST_DIR / _IBKR, {})
+
+    perf_doc = perf_raw if isinstance(perf_raw, dict) else {}
+    exe_doc = exe_raw if isinstance(exe_raw, dict) else {}
+    cov_doc = cov_raw if isinstance(cov_raw, dict) else {}
+    ibkr_doc = ibkr_raw if isinstance(ibkr_raw, dict) else {}
+
+    per_lane = _as_dict(perf_doc.get("per_lane"))
+    layers = _load_upstream_map_layers()
+    phil_map = _load_philosophy_upstream_map()
+    exec_primary = str(_as_dict(phil_map.get("execution_and_parity")).get("primary") or "")
+    broker_sdk = str(
+        _as_dict(phil_map.get("paper_broker_and_tv_contracts")).get("broker_sdk") or ""
+    )
+    alert_after_maturity = _extract_alert_after_maturity(MANIFEST_DIR)
+    cov_unprotected = _opt_int(cov_doc.get("unprotected_shares_count"))
+
+    def _paper_row(
+        *,
+        lane_id: str,
+        lane_name: str,
+        account: str,
+        strategy_variant: str,
+        risk_profile: str,
+        sourced_upstreams: str,
+    ) -> dict[str, Any]:
+        metrics = _as_dict(per_lane.get(account))
+        is_ibkr = account == "IBKR_DU_4002"
+        equity = _opt_num(
+            ibkr_doc.get("equity")
+            if is_ibkr and ibkr_doc.get("equity") is not None
+            else metrics.get("equity"),
+            2,
+        )
+        fills = _opt_int(
+            metrics.get("fills")
+            if metrics.get("fills") is not None
+            else metrics.get("tca_fills_count")
+        )
+        roundtrips = _opt_int(metrics.get("roundtrips"))
+        raw_wr = _opt_num(metrics.get("win_rate"), 6)
+        win_rate_pct = (
+            round(raw_wr * 100.0, 2)
+            if raw_wr is not None and raw_wr <= 1.0
+            else (_opt_num(raw_wr, 2) if raw_wr is not None else None)
+        )
+        profit_factor = _opt_num(metrics.get("profit_factor"), 4)
+        realized_pnl = _opt_num(metrics.get("realized_pnl_usd"), 2)
+        mean_is = _opt_num(metrics.get("mean_is_bps"), 4)
+        mean_exec = _opt_num(
+            metrics.get("mean_execution_bps")
+            if metrics.get("mean_execution_bps") is not None
+            else metrics.get("mean_exec_bps"),
+            4,
+        )
+        mean_delay = _opt_num(metrics.get("mean_delay_bps"), 4)
+        markout_60s = _opt_num(
+            metrics.get("mean_markout_60s_bps")
+            if metrics.get("mean_markout_60s_bps") is not None
+            else metrics.get("markout_60s_bps"),
+            4,
+        )
+        ext_ratio = _opt_num(metrics.get("extended_hours_protected_ratio"), 4)
+        reconcile_faults = _opt_int(metrics.get("reconcile_faults"))
+        breaker_latched = bool(metrics.get("breaker_latched", False))
+        hold_active, hold_cause, _ = _extract_hold_state(exe_doc, account)
+
+        if not metrics and not (is_ibkr and ibkr_doc):
+            prot_status = "MANIFEST_UNAVAILABLE"
+        elif breaker_latched:
+            prot_status = "BREAKER_LATCHED"
+        elif (reconcile_faults or 0) > 0 or hold_active:
+            prot_status = "FAULT_HELD"
+        elif (ext_ratio is not None and ext_ratio < 1.0) or (
+            cov_unprotected is not None and cov_unprotected > 0
+        ):
+            prot_status = "PROTECTION_GAP"
+        else:
+            prot_status = "PROTECTED"
+
+        return {
+            "lane_id": lane_id,
+            "lane_name": lane_name,
+            "account": account,
+            "disposition": "KEEP",
+            "active_strategy_variant": strategy_variant,
+            "risk_stop_profile": risk_profile,
+            "equity_usd": equity,
+            "fills_count": fills,
+            "roundtrips_count": roundtrips,
+            "win_rate_pct": win_rate_pct,
+            "profit_factor": profit_factor,
+            "realized_pnl_usd": realized_pnl,
+            "tca_mean_is_bps": mean_is,
+            "tca_mean_exec_bps": mean_exec,
+            "tca_mean_delay_bps": mean_delay,
+            "tca_markout_60s_bps": markout_60s,
+            "extended_hours_protected_ratio": ext_ratio,
+            "reconcile_faults": reconcile_faults,
+            "breaker_latched": breaker_latched,
+            "entry_hold_cause": hold_cause,
+            "protection_status": prot_status,
+            "alert_after_maturity": _paper_lane_maturity_label(metrics, fills),
+            "sourced_osi_upstreams": sourced_upstreams,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+        }
+
+    def _alpaca_spec(account: str) -> tuple[str, str]:
+        prof = ALPACA_LANE_PROFILES[account]
+        variant = f"{prof['aggressiveness_profile']} / {prof['handbook_variant']}"
+        risk_str = (
+            f"risk={float(prof['risk_per_trade_pct']) * 100:.2f}% "
+            f"max_not={float(prof['max_notional_pct']) * 100:.0f}% "
+            f"locks={float(prof['profit_lock_mid']):.2f}/{float(prof['profit_lock_high']):.2f}/"
+            f"{float(prof['profit_lock_climax']):.2f} "
+            f"cadence={float(prof['trailing_modify_cadence_secs']):.2f}s stop<=2.00%"
+        )
+        return variant, risk_str
+
+    pa1_variant, pa1_risk = _alpaca_spec("ALPACA_PA1")
+    pa2_variant, pa2_risk = _alpaca_spec("ALPACA_PA2")
+    pa3_variant, pa3_risk = _alpaca_spec("ALPACA_PA3")
+
+    rows: list[dict[str, Any]] = [
+        {
+            "lane_id": "L01",
+            "lane_name": "SIM (Nautilus + Optuna WF + Pre-Wall)",
+            "account": "SIM_PREWALL",
+            "disposition": "KEEP",
+            "active_strategy_variant": (
+                "Pre-Wall Strict-PIT Multi-Regime Walk-Forward & 6-Gate Falsification"
+            ),
+            "risk_stop_profile": (
+                "FIT<=2026-10-01 | holdout sealed | Rule-612 stop<=2.00% (risk.py) | 4-tier R-lock"
+            ),
+            "equity_usd": None,
+            "fills_count": None,
+            "roundtrips_count": None,
+            "win_rate_pct": None,
+            "profit_factor": None,
+            "realized_pnl_usd": None,
+            "tca_mean_is_bps": None,
+            "tca_mean_exec_bps": None,
+            "tca_mean_delay_bps": None,
+            "tca_markout_60s_bps": None,
+            "extended_hours_protected_ratio": None,
+            "reconcile_faults": None,
+            "breaker_latched": False,
+            "entry_hold_cause": "PROMOTION_GATE_LOCKED",
+            "protection_status": "PROMOTION_GATE_LOCKED",
+            "alert_after_maturity": "PREWALL <= 2026-10-15 (holdout_reads=0)",
+            "sourced_osi_upstreams": _select_lane_upstreams(
+                layers,
+                ("L3", "L5", "L1", "L2", "L6"),
+                (
+                    "nautilus_trader",
+                    "hftbacktest",
+                    "optuna",
+                    "skfolio",
+                    "ml4t-diagnostic",
+                    "ml4t-engineer",
+                    "river",
+                    "skchange",
+                    "polars",
+                    "duckdb",
+                    "pandera",
+                    "arch",
+                    "statsmodels",
+                    "mlflow",
+                ),
+                extras=(exec_primary,) if exec_primary else (),
+            ),
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+        },
+        _paper_row(
+            lane_id="L02",
+            lane_name="PAPER ALPACA_PA1 (L1_ORB_BURST)",
+            account="ALPACA_PA1",
+            strategy_variant=pa1_variant,
+            risk_profile=pa1_risk,
+            sourced_upstreams=_select_lane_upstreams(
+                layers,
+                ("L4", "L3", "L1", "L6"),
+                (
+                    "alpaca-py",
+                    "nautilus_trader",
+                    "duckdb",
+                    "pydantic",
+                    "prometheus-client",
+                    "opentelemetry-sdk",
+                ),
+                extras=(broker_sdk,) if broker_sdk else (),
+            ),
+        ),
+        _paper_row(
+            lane_id="L03",
+            lane_name="PAPER ALPACA_PA2 (L2_STRUCTURAL_TREND)",
+            account="ALPACA_PA2",
+            strategy_variant=pa2_variant,
+            risk_profile=pa2_risk,
+            sourced_upstreams=_select_lane_upstreams(
+                layers,
+                ("L4", "L1", "L3", "L6"),
+                ("alpaca-py", "edgartools", "nautilus_trader", "duckdb", "pydantic"),
+            ),
+        ),
+        _paper_row(
+            lane_id="L04",
+            lane_name="PAPER ALPACA_PA3 (L3_AVWAP_TIGHT_LOCK)",
+            account="ALPACA_PA3",
+            strategy_variant=f"{pa3_variant} + JEV Paper Shadow",
+            risk_profile=pa3_risk,
+            sourced_upstreams=_select_lane_upstreams(
+                layers,
+                ("L4", "L3", "L1", "L5"),
+                ("alpaca-py", "nautilus_trader", "duckdb", "mapie", "pydantic"),
+            ),
+        ),
+        _paper_row(
+            lane_id="L05",
+            lane_name="PAPER IBKR_DU_4002 (IBKR_SMART_24X5)",
+            account="IBKR_DU_4002",
+            strategy_variant="IBKR SMART 24/5 & Overnight Short-Capable Paper Lane",
+            risk_profile=(
+                "OVERNIGHT STOP_LIMIT/LIMIT 50bp collar (<=1.00% stop) | 3,000 rpm (300 exit)"
+            ),
+            sourced_upstreams=_select_lane_upstreams(
+                layers,
+                ("L3", "L1"),
+                ("nautilus_trader", "duckdb", "pydantic"),
+                extras=("ibapi (official IBKR TWS API)", "IbcAlpha/IBC"),
+            ),
+        ),
+        {
+            "lane_id": "L06",
+            "lane_name": "LIVE ALPACA_LIVE1 (Hard-Locked)",
+            "account": "ALPACA_LIVE1",
+            "disposition": "KEEP_HARD_LOCKED",
+            "active_strategy_variant": "Terminal Hard-Locked Live Safety Kernel (NOT AUTHORIZED)",
+            "risk_stop_profile": (
+                "Immutable src/tier0_sota/risk.py (<=2.00% stop, -1.50% breaker) | Z3 UNSAT | OPA"
+            ),
+            "equity_usd": None,
+            "fills_count": None,
+            "roundtrips_count": None,
+            "win_rate_pct": None,
+            "profit_factor": None,
+            "realized_pnl_usd": None,
+            "tca_mean_is_bps": None,
+            "tca_mean_exec_bps": None,
+            "tca_mean_delay_bps": None,
+            "tca_markout_60s_bps": None,
+            "extended_hours_protected_ratio": None,
+            "reconcile_faults": None,
+            "breaker_latched": False,
+            "entry_hold_cause": "HARD_LOCKED_LIVE_DISABLED",
+            "protection_status": "KEEP_HARD_LOCKED",
+            "alert_after_maturity": "LOCKED (6/6 quant + 4/4 E2E + Owner required)",
+            "sourced_osi_upstreams": _select_lane_upstreams(
+                layers,
+                ("L7", "L8"),
+                ("z3-solver", "open-policy-agent/opa", "crosshair", "inspect-ai"),
+            ),
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+        },
+        {
+            "lane_id": "L07",
+            "lane_name": "TradingView Pure-Upstream Display",
+            "account": "TV_DISPLAY_ONLY",
+            "disposition": "KEEP",
+            "active_strategy_variant": (
+                "Pure-Upstream Pine v6 2-Pane Early-Ignition Display + Sub-Second SIP Turning-Point"
+            ),
+            "risk_stop_profile": (
+                "Display-only (order_eligible=false, zero_cdp=true, semi_auto_confirmed=false)"
+            ),
+            "equity_usd": None,
+            "fills_count": None,
+            "roundtrips_count": None,
+            "win_rate_pct": None,
+            "profit_factor": None,
+            "realized_pnl_usd": None,
+            "tca_mean_is_bps": None,
+            "tca_mean_exec_bps": None,
+            "tca_mean_delay_bps": None,
+            "tca_markout_60s_bps": None,
+            "extended_hours_protected_ratio": None,
+            "reconcile_faults": None,
+            "breaker_latched": False,
+            "entry_hold_cause": "DISPLAY_ONLY",
+            "protection_status": "DISPLAY_ONLY",
+            "alert_after_maturity": alert_after_maturity,
+            "sourced_osi_upstreams": _select_lane_upstreams(
+                layers,
+                ("L1", "L2"),
+                ("polars", "duckdb", "pandera", "river", "skchange"),
+                extras=(
+                    "TradingView/ta/14",
+                    "TradingView/RelativeValue/3",
+                    "TradingView/TechnicalRating/3",
+                    "PineCoders/Time/5",
+                    "pinescript-mcp==0.7.7",
+                ),
+            ),
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+        },
+        {
+            "lane_id": "L08",
+            "lane_name": "FINOS / OpenBB / Grafana / DuckDB Cockpits",
+            "account": "COCKPITS_READONLY",
+            "disposition": "KEEP",
+            "active_strategy_variant": "Read-Only Multi-Portal Observability & Governance Plane",
+            "risk_stop_profile": (
+                "Strictly read-only (0 order buttons, order_eligible=false, loopback 127.0.0.1)"
+            ),
+            "equity_usd": None,
+            "fills_count": None,
+            "roundtrips_count": None,
+            "win_rate_pct": None,
+            "profit_factor": None,
+            "realized_pnl_usd": None,
+            "tca_mean_is_bps": None,
+            "tca_mean_exec_bps": None,
+            "tca_mean_delay_bps": None,
+            "tca_markout_60s_bps": None,
+            "extended_hours_protected_ratio": None,
+            "reconcile_faults": None,
+            "breaker_latched": False,
+            "entry_hold_cause": "READ_ONLY",
+            "protection_status": "READ_ONLY",
+            "alert_after_maturity": "N/A (observability plane)",
+            "sourced_osi_upstreams": _select_lane_upstreams(
+                layers,
+                ("L10", "L6", "L1"),
+                (
+                    "finos-workspace",
+                    "OpenBB",
+                    "lightweight-charts",
+                    "ag-grid-community",
+                    "grafana",
+                    "prometheus",
+                    "caddy",
+                    "dagster",
+                    "optuna-dashboard",
+                    "duckdb",
+                ),
+            ),
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+        },
+        {
+            "lane_id": "L13",
+            "lane_name": "Banked-API Off-Hot-Path Eval & RAG",
+            "account": "OFF_HOT_PATH_EVAL",
+            "disposition": "KEEP",
+            "active_strategy_variant": (
+                "Zero-Hot-Path-LLM Safety Evals, DSPy/GEPA Reflection & Catalyst Research"
+            ),
+            "risk_stop_profile": (
+                "zero_hot_path_llm=true | loopback :20128 | fail-closed Decimal metering"
+            ),
+            "equity_usd": None,
+            "fills_count": None,
+            "roundtrips_count": None,
+            "win_rate_pct": None,
+            "profit_factor": None,
+            "realized_pnl_usd": None,
+            "tca_mean_is_bps": None,
+            "tca_mean_exec_bps": None,
+            "tca_mean_delay_bps": None,
+            "tca_markout_60s_bps": None,
+            "extended_hours_protected_ratio": None,
+            "reconcile_faults": None,
+            "breaker_latched": False,
+            "entry_hold_cause": "OFF_HOT_PATH",
+            "protection_status": "OFF_HOT_PATH",
+            "alert_after_maturity": "N/A (off-hot-path eval plane)",
+            "sourced_osi_upstreams": _select_lane_upstreams(
+                layers,
+                ("L8", "L9", "L0"),
+                ("omniroute", "inspect-ai", "dspy", "gepa", "fnox", "xerj", "codebase-memory-mcp"),
+            ),
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+        },
+    ]
+    return [_sanitize_tier1_obj(row) for row in rows]
+
+
+@app.get("/tier0/all-lanes-provenance")
+def get_all_lanes_provenance(lane_id: str = "ALL") -> list[dict[str, Any]]:
+    """Strictly read-only, paper-only executive table across all lanes (L01-L08, L13)."""
+    rows = _build_all_lanes_provenance_rows()
+    lane_filter = str(lane_id or "ALL").strip().upper()
+    if lane_filter and lane_filter != "ALL":
+        return [r for r in rows if str(r.get("lane_id") or "").upper() == lane_filter]
+    return rows
 
 
 # --- Item 631: Read-Only 5-TF Terminal Data Plane (/api/terminal/* & /ws/terminal) ---

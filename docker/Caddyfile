@@ -7,7 +7,7 @@
 # ml4t-diagnostic/skfolio report pages, Allure, and data files.
 http://:18793 {
 	bind 127.0.0.1
-	@allowed_host expression `{http.request.hostport} in ["127.0.0.1:18793", "localhost:18793", "localhost:8793", "{$TIER0_TAILSCALE_HOST:localhost}:8793", "{$TIER0_TAILSCALE_HOST:localhost}"]`
+	@allowed_host expression `{http.request.hostport} in ["127.0.0.1:18793", "localhost:18793", "127.0.0.1:8793", "localhost:8793", "{$TIER0_TAILSCALE_HOST:localhost}:8793", "{$TIER0_TAILSCALE_HOST:localhost}"]`
 	handle @allowed_host {
 		root * /sota-data/manifests
 		file_server browse {
