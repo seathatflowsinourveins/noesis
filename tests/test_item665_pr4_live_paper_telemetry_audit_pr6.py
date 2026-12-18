@@ -4604,6 +4604,206 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
     n_saved = runner.last_reconcile_outcome(pa_acct)
     assert n_saved is not None and n_saved["remaining_lookups"] == 28
 
+    # Pass 2 mid-page native TimeoutError after parking a cyclic fill preserves fault/parked count.
+    mid_dir = tmp_path / "p2_mid_parked_native_timeout"
+    mid_dir.mkdir()
+
+    class _Pass2MidParkedTimeoutBroker:
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token") == "20261208161100::exec-mid-2":
+                return []
+            return [
+                {
+                    "id": "20261208161100::exec-mid-1",
+                    "order_id": "ord-mid-cyclic",
+                    "symbol": "NVDA",
+                    "side": "sell",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "121.00",
+                    "transaction_time": now.isoformat(),
+                },
+                {
+                    "id": "20261208161100::exec-mid-2",
+                    "order_id": "ord-mid-timeout",
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "120.00",
+                    "transaction_time": (now + timedelta(seconds=1)).isoformat(),
+                },
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            if oid == "ord-mid-timeout":
+                raise TimeoutError("mid-page native socket timeout")
+            return SimpleNamespace(
+                id=oid,
+                client_order_id="unowned-cyclic",
+                symbol="NVDA",
+                side=SimpleNamespace(value="sell"),
+                replaces=oid,
+                submitted_at=now - timedelta(seconds=5),
+                filled_at=now,
+            )
+
+    pa_mid = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=_Pass2MidParkedTimeoutBroker(),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=mid_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(
+        pa_mid.duckdb_path,
+        {
+            "cid-mid-seed": (
+                "NVDA",
+                "LONG",
+                Decimal("120.00"),
+                Decimal("120.00"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                now - timedelta(minutes=1),
+            )
+        },
+    )
+    with runner.open_bounded_duckdb(pa_mid.duckdb_path) as con_mid:
+        runner.ensure_tca_table(con_mid)
+        runner.ensure_wire_table(con_mid)
+        runner.ensure_parked_fills_table(con_mid)
+    runner._set_last_reconcile_outcome(
+        pa_mid,
+        {
+            "reconcile_clean": False,
+            "backlog_remaining": True,
+            "zero_progress_deferral": False,
+            "reconcile_deferred_by_deadline": True,
+            "reconcile_parked_fills_count": 0,
+            "reconcile_caught_up": False,
+            "remaining_lookups": 30,
+            "error": None,
+        },
+    )
+    with monkeypatch.context() as mp_mid:
+        mp_mid.setattr(runner, "reconcile_fills", real_reconcile_fills)
+        m_clean, m_err, m_parked, m_fault, _m_out = runner._reconcile_lane_observation(
+            pa_mid,
+            shared_data,
+            lane_deadline=time.monotonic() + 3.0,
+            run_parked_step=False,
+            catchup_after_progress=True,
+        )
+    assert m_clean is False
+    assert m_parked == 1
+    assert m_err is not None and "unresolved_parked_fills=1" in m_err
+    assert not m_fault
+    assert pa_mid.counters["reconcile_faults"] >= 1
+
+    # Pass 2 between-pages native TimeoutError after parking on page 1 also keeps parked fault.
+    bp_dir = tmp_path / "p2_between_pages_parked_native_timeout"
+    bp_dir.mkdir()
+
+    class _Pass2BetweenPagesTimeoutBroker:
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token"):
+                raise TimeoutError("between-pages native socket timeout")
+            return [
+                {
+                    "id": f"20261208161200::exec-bp-{idx:03d}",
+                    "order_id": "ord-bp-cyclic",
+                    "symbol": "NVDA",
+                    "side": "sell",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "121.00",
+                    "transaction_time": (now + timedelta(seconds=idx)).isoformat(),
+                }
+                for idx in range(100)
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            return SimpleNamespace(
+                id=oid,
+                client_order_id="unowned-bp-cyclic",
+                symbol="NVDA",
+                side=SimpleNamespace(value="sell"),
+                replaces=oid,
+                submitted_at=now - timedelta(seconds=5),
+                filled_at=now,
+            )
+
+    pa_bp = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=_Pass2BetweenPagesTimeoutBroker(),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=bp_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(
+        pa_bp.duckdb_path,
+        {
+            "cid-bp-seed": (
+                "NVDA",
+                "LONG",
+                Decimal("120.00"),
+                Decimal("120.00"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                now - timedelta(minutes=1),
+            )
+        },
+    )
+    with runner.open_bounded_duckdb(pa_bp.duckdb_path) as con_bp:
+        runner.ensure_tca_table(con_bp)
+        runner.ensure_wire_table(con_bp)
+        runner.ensure_parked_fills_table(con_bp)
+    runner._set_last_reconcile_outcome(
+        pa_bp,
+        {
+            "reconcile_clean": False,
+            "backlog_remaining": True,
+            "zero_progress_deferral": False,
+            "reconcile_deferred_by_deadline": True,
+            "reconcile_parked_fills_count": 0,
+            "reconcile_caught_up": False,
+            "remaining_lookups": 30,
+            "error": None,
+        },
+    )
+    with monkeypatch.context() as mp_bp:
+        mp_bp.setattr(runner, "reconcile_fills", real_reconcile_fills)
+        bp_clean, bp_err, bp_parked, bp_fault, _bp_out = runner._reconcile_lane_observation(
+            pa_bp,
+            shared_data,
+            lane_deadline=time.monotonic() + 3.0,
+            run_parked_step=False,
+            catchup_after_progress=True,
+        )
+    assert bp_clean is False
+    assert bp_parked == 100
+    assert bp_err is not None and "unresolved_parked_fills=100" in bp_err
+    assert not bp_fault
+    assert pa_bp.counters["reconcile_faults"] >= 1
+
+    # _refresh_markouts_best_effort defers cleanly on native TimeoutError.
+    with monkeypatch.context() as mp_mk:
+        mp_mk.setattr(
+            runner,
+            "refresh_markouts",
+            lambda *_a, **_k: (_ for _ in ()).throw(TimeoutError("native markout quote timeout")),
+        )
+        prior_mk = int(pa_acct.counters.get("markout_refresh_deferrals", 0))
+        runner._refresh_markouts_best_effort(pa_acct, shared_data, time.monotonic() + 2.0)
+        assert pa_acct.counters["markout_refresh_deferrals"] == prior_mk + 1
+
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(
     tmp_path: Path,

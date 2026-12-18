@@ -957,7 +957,7 @@ def _refresh_markouts_best_effort(
     try:
         with _clamp_observer_deadlines(lane_deadline, lane.trading_client, data):
             refresh_markouts(lane, data)
-    except (APIError, ObserverRequestException) as exc:
+    except (APIError, ObserverRequestException, TimeoutError) as exc:
         if not _is_deferrable_markout_error(exc):
             raise
         _clear_handled_observer_failure(
@@ -1440,8 +1440,6 @@ _TRANSIENT_OBSERVER_TRANSPORT_ERROR_NAMES = frozenset(
         "ReadTimeout",
         "ConnectionError",
         "ProxyError",
-        "SSLError",
-        "ChunkedEncodingError",
         "RetryError",
     }
 )
@@ -1534,6 +1532,8 @@ def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> boo
     """
     status = _http_status_code(exc)
     if status is None:
+        if any(cls.__name__ == "SSLError" for cls in type(exc).__mro__):
+            return False
         if isinstance(exc, (TimeoutError, ConnectionError)):
             return True
         return any(
@@ -4619,7 +4619,7 @@ def reconcile_fills(
             break
         try:
             activities = broker.get("/account/activities/FILL", params)
-        except ObserverRequestException as exc:
+        except (ObserverRequestException, TimeoutError) as exc:
             if _is_reconcile_timeout_error(exc) and pages_processed > 0:
                 _clear_handled_observer_failure(
                     lane.trading_client,
@@ -5130,7 +5130,7 @@ def reconcile_fills(
                         order.client_order_id,
                     )
                 last_completed_fill = fill
-        except ObserverRequestException as exc:
+        except (ObserverRequestException, TimeoutError) as exc:
             has_page_progress = last_completed_fill is not None and (
                 page_start_token is None or str(last_completed_fill["id"]) != page_start_token
             )
@@ -5625,6 +5625,29 @@ def _reconcile_lane_observation(
             and _is_reconcile_timeout_error(exc)
         ):
             latest_outcome = last_reconcile_outcome(lane)
+            actual_parked = 0
+            if lane.duckdb_path.is_file():
+                with open_bounded_duckdb(lane.duckdb_path, read_only=True) as conn_p2:
+                    p2_tables = {
+                        str(row[0]).lower() for row in conn_p2.execute("SHOW TABLES").fetchall()
+                    }
+                    if "paper_parked_fills" in p2_tables:
+                        actual_parked = _count_unresolved_parked_fills(conn_p2, lane.account)
+            prior_parked = int(prior_outcome.get("reconcile_parked_fills_count") or 0)
+            if actual_parked > prior_parked:
+                lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
+                lane.counters["reconcile_parked_fills_count"] = actual_parked
+                fault_err = f"unresolved_parked_fills={actual_parked}"
+                fault_out = dict(prior_outcome)
+                fault_out["reconcile_clean"] = False
+                fault_out["backlog_remaining"] = True
+                fault_out["reconcile_deferred_by_deadline"] = True
+                fault_out["reconcile_parked_fills_count"] = actual_parked
+                fault_out["error"] = fault_err
+                if isinstance(latest_outcome, dict) and "remaining_lookups" in latest_outcome:
+                    fault_out["remaining_lookups"] = latest_outcome["remaining_lookups"]
+                _set_last_reconcile_outcome(lane, fault_out)
+                return False, fault_err, actual_parked, True, fault_out
             restored = dict(prior_outcome)
             restored["backlog_remaining"] = True
             restored["reconcile_deferred_by_deadline"] = True

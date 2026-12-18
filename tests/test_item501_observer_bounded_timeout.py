@@ -19,8 +19,8 @@ from unittest.mock import patch
 import pytest
 from requests import Response, Session
 from requests.adapters import HTTPAdapter
+from requests.exceptions import ChunkedEncodingError, HTTPError, ReadTimeout, SSLError, Timeout
 from requests.exceptions import ConnectionError as RequestsConnectionError
-from requests.exceptions import HTTPError, ReadTimeout, Timeout
 
 from tier0_sota.live import runner, scanner
 
@@ -661,6 +661,61 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         obs_404.call("sip", 5.0, lambda: sc_404._enrich_sip(["NVDA"], datetime.now(UTC)))
     assert err_404.value.response is not None and err_404.value.response.status_code == 404
     assert obs_404.status["sip"] == "unavailable"
+
+    # Stalled HTTP 422 body over a real socket must fail closed with HTTPError (not timeout).
+    obs_422 = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sess_422 = Session()
+    sess_422.trust_env = False
+    data_422 = SimpleNamespace(
+        _session=sess_422,
+        get_stock_trades=lambda req: sess_422.get(
+            f"http://data.alpaca.markets/v2/stocks/trades?symbols={req.symbol_or_symbols}"
+        ).json(),
+    )
+    obs_422.mount(data_422)
+    sc_422 = scanner.ExtremeMoverScanner(
+        observer=obs_422, pin_symbols=("NVDA",), data_client=data_422
+    )
+    r_422, p_422 = socket.socketpair()
+    p_422.sendall(b"HTTP/1.1 422 Unprocessable Entity\r\nContent-Length: 99\r\n\r\n")
+    with (
+        r_422,
+        p_422,
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars),
+        patch("urllib3.connection.HTTPConnection._new_conn", lambda _conn: r_422),
+        patch.object(
+            scanner,
+            "fetch_stock_trades_paginated",
+            side_effect=lambda dc, req, **_kw: {req.symbol_or_symbols: dc.get_stock_trades(req)},
+        ),
+        pytest.raises(HTTPError) as err_422,
+    ):
+        obs_422.call("sip", 0.5, lambda: sc_422._enrich_sip(["NVDA"], datetime.now(UTC)))
+    assert err_422.value.response is not None and err_422.value.response.status_code == 422
+    assert obs_422.status["sip"] == "unavailable"
+
+    # Malformed ChunkedEncodingError and cert-verify SSLError fail closed on both TRF & reconcile.
+    for perm_exc in (ChunkedEncodingError("malformed chunk"), SSLError("cert verify failed")):
+        obs_perm = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+        sc_perm = scanner.ExtremeMoverScanner(
+            observer=obs_perm,
+            pin_symbols=("NVDA",),
+            data_client=SimpleNamespace(get_stock_trades=lambda *_a, **_k: {}),
+        )
+        with (
+            patch.object(
+                scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars
+            ),
+            patch.object(scanner.ExtremeMoverScanner, "_fetch_trf_window", side_effect=perm_exc),
+            pytest.raises(type(perm_exc)),
+        ):
+            obs_perm.call(
+                "sip",
+                5.0,
+                lambda _sc=sc_perm: _sc._enrich_sip(["NVDA"], datetime.now(UTC)),
+            )
+        assert obs_perm.status["sip"] == "unavailable"
+        assert not runner._is_deferrable_reconcile_error(perm_exc)
 
 
 if __name__ == "__main__":

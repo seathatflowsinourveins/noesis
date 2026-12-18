@@ -737,7 +737,7 @@ ObserverRequestException = RequestException
 
 
 _TRANSIENT_TRF_TRANSPORT_ERROR_NAMES = frozenset(
-    {"Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError", "ChunkedEncodingError"}
+    {"Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError"}
 )
 
 
@@ -750,11 +750,19 @@ def _http_exc_status_code(exc: BaseException | None) -> int | None:
     return int(code) if isinstance(code, int) else None
 
 
+def _is_exempt_order_404(response: Response) -> bool:
+    return getattr(response, "status_code", None) == 404 and _is_alpaca_order_lookup_url(
+        str(getattr(response, "url", "") or "")
+    )
+
+
 def _is_transient_trf_error(exc: BaseException) -> bool:
     """Return True only for transient TRF transport failures (Timeout/Connection/429/5xx)."""
     status = _http_exc_status_code(exc)
     if status is not None:
         return status == 429 or 500 <= status <= 599
+    if any(cls.__name__ == "SSLError" for cls in type(exc).__mro__):
+        return False
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     return any(
@@ -787,11 +795,15 @@ class ObserverCycle:
         self.request_timeout_cap: float | None = None
 
     def _record_failure(self, exc: RequestException) -> None:
+        is_perm = not _is_transient_trf_error(exc)
         is_auth = _http_exc_status_code(exc) in (401, 403)
         with self._failure_lock:
-            if self.failure is None or (
-                is_auth and _http_exc_status_code(self.failure) not in (401, 403)
-            ):
+            if self.failure is None:
+                self.failure = exc
+                return
+            cur_perm = not _is_transient_trf_error(self.failure)
+            cur_auth = _http_exc_status_code(self.failure) in (401, 403)
+            if (is_auth and not cur_auth) or (is_perm and not cur_perm):
                 self.failure = exc
 
     def remaining(self) -> float:
@@ -847,9 +859,7 @@ class ObserverCycle:
         client._session.hooks["response"].append(self._check_response)
 
     def _check_response(self, response: Response, **_ignored: Any) -> None:
-        if response.status_code == 404 and _is_alpaca_order_lookup_url(
-            str(getattr(response, "url", "") or "")
-        ):
+        if _is_exempt_order_404(response):
             # Exempt benign purged-order 404s on single-order Alpaca Trading lookups so
             # alpaca-py converts them into APIError(404) without poisoning ObserverCycle.failure;
             # non-order 404s and non-404 errors remain fail-closed.
@@ -891,15 +901,21 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
         connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
         connect = min(2.0, eff_remaining / 4, connect if connect is not None else eff_remaining)
         read = min(5.0, eff_remaining - connect, read if read is not None else eff_remaining)
-        auth_exc: RequestException | None = None
+        perm_exc: RequestException | None = None
         try:
             response = super().send(request, True, (connect, read), verify, cert, proxies)
-            if getattr(response, "status_code", None) in (401, 403):
+            status_code = getattr(response, "status_code", None)
+            if (
+                isinstance(status_code, int)
+                and 400 <= status_code < 500
+                and status_code != 429
+                and not _is_exempt_order_404(response)
+            ):
                 try:
                     response.raise_for_status()
                 except RequestException as exc:
-                    auth_exc = exc
-                    self.cycle._record_failure(auth_exc)
+                    perm_exc = exc
+                    self.cycle._record_failure(perm_exc)
             elif not stream:
                 _ = response.content
         except RequestException as exc:
@@ -918,10 +934,10 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                 cause = cause.__cause__ or cause.__context__
             self.cycle._record_failure(exc)
             raise
-        if auth_exc is not None:
+        if perm_exc is not None:
             with contextlib.suppress(Exception):
                 response.close()
-            raise auth_exc from None
+            raise perm_exc from None
         self.cycle.remaining()
         return response
 
@@ -9126,20 +9142,19 @@ class ExtremeMoverScanner:
         except (APIError, OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
             with obs._failure_lock:
                 latched_failure = obs.failure
-            if _http_exc_status_code(exc) in (401, 403):
+            if not _is_transient_trf_error(exc):
+                if (
+                    latched_failure is not None
+                    and _http_exc_status_code(latched_failure) in (401, 403)
+                    and _http_exc_status_code(exc) not in (401, 403)
+                ):
+                    raise latched_failure from exc
                 raise
-            if (
-                latched_failure is not None
-                and not _is_transient_trf_error(latched_failure)
-                and (
-                    _http_exc_status_code(latched_failure) in (401, 403)
-                    or _is_transient_trf_error(exc)
-                )
-            ):
+            if latched_failure is not None and not _is_transient_trf_error(latched_failure):
                 raise latched_failure from exc
-            if _http_exc_status_code(prior_failure) in (401, 403) and prior_failure is not None:
+            if prior_failure is not None and not _is_transient_trf_error(prior_failure):
                 raise prior_failure from exc
-            if not _is_transient_trf_error(exc) or time.monotonic() >= obs.deadline:
+            if time.monotonic() >= obs.deadline:
                 raise
             if prior_failure is None:
                 with obs._failure_lock:
