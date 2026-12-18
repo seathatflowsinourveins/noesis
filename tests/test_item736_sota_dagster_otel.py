@@ -544,32 +544,38 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     # Verify OTel collector memory/filelog/queue bounds and Prometheus OTel/gen_ai rules.
     mem_lim = otel_cfg["processors"]["memory_limiter"]
     assert mem_lim["check_interval"] == "1s"
-    assert mem_lim["limit_mib"] <= 384
-    assert mem_lim["spike_limit_mib"] <= 96
+    assert mem_lim["limit_mib"] <= 256
+    assert mem_lim["spike_limit_mib"] <= 64
 
     filelog = otel_cfg["receivers"]["filelog"]
     assert filelog["retry_on_failure"]["enabled"] is True
-    assert filelog["max_log_size"] == "256KiB"
-    assert filelog["max_concurrent_files"] <= 16
+    assert filelog["max_log_size"] == "64KiB"
+    assert filelog["max_concurrent_files"] <= 8
     assert filelog["poll_interval"] == "5s"
 
-    assert otel_cfg["processors"]["batch"]["send_batch_max_size"] <= 2048
-    for exp_name in ("otlp_http/loki", "otlp_http/mlflow"):
-        sq = otel_cfg["exporters"][exp_name]["sending_queue"]
-        assert sq["enabled"] is True
-        assert sq["queue_size"] <= 64
+    assert otel_cfg["processors"]["batch"]["send_batch_max_size"] <= 512
+    assert otel_cfg["processors"]["batch/logs"]["send_batch_max_size"] <= 256
+    assert otel_cfg["exporters"]["otlp_http/loki"]["sending_queue"]["enabled"] is False
+    mlflow_sq = otel_cfg["exporters"]["otlp_http/mlflow"]["sending_queue"]
+    assert mlflow_sq["enabled"] is True
+    assert mlflow_sq["sizer"] == "bytes"
+    assert mlflow_sq["queue_size"] <= 16 * 1024 * 1024
+
+    pipelines = otel_cfg["service"]["pipelines"]
+    assert "memory_limiter" not in pipelines["metrics/self"]["processors"]
+    assert "prometheus" in pipelines["metrics/self"]["receivers"]
 
     rules_doc = yaml.safe_load(
         (REPO_ROOT / "docker" / "prometheus_rules.yml").read_text(encoding="utf-8")
     )
-    alert_names = {
-        r["alert"]
+    rules_by_alert = {
+        r["alert"]: r
         for grp in rules_doc.get("groups", [])
         for r in grp.get("rules", [])
         if "alert" in r
     }
-    record_names = {
-        r["record"]
+    record_by_name = {
+        r["record"]: r
         for grp in rules_doc.get("groups", [])
         for r in grp.get("rules", [])
         if "record" in r
@@ -578,11 +584,22 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
         "Tier0OtelCollectorTargetDown",
         "Tier0OtelCollectorMemoryRefusingData",
         "Tier0OtelCollectorHighMemoryRss",
-    }.issubset(alert_names)
-    assert {
+    }.issubset(rules_by_alert.keys())
+    assert 'exported_job=""' in str(rules_by_alert["Tier0OtelCollectorTargetDown"]["expr"])
+    assert "absent(otelcol_process_memory_rss" in str(
+        rules_by_alert["Tier0OtelCollectorMemoryRefusingData"]["expr"]
+    )
+    for rec_name in (
         "tier0:gen_ai_client_operation_duration_p50_seconds",
         "tier0:gen_ai_client_operation_duration_p95_seconds",
-    }.issubset(record_names)
+    ):
+        assert rec_name in record_by_name
+        assert "increase(" in str(record_by_name[rec_name]["expr"])
 
-    prom_raw = (REPO_ROOT / "docker" / "prometheus.yml").read_text(encoding="utf-8")
-    assert ":20128/metrics" not in prom_raw or "HTTP 404" in prom_raw
+    prom_cfg = yaml.safe_load((REPO_ROOT / "docker" / "prometheus.yml").read_text(encoding="utf-8"))
+    for job in prom_cfg.get("scrape_configs", []):
+        metrics_path = str(job.get("metrics_path", ""))
+        for sc in job.get("static_configs", []):
+            for tgt in sc.get("targets", []):
+                assert ":20128" not in str(tgt), (job, tgt)
+                assert not (":20128" in str(tgt) and "/metrics" in metrics_path)

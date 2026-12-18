@@ -233,7 +233,7 @@ groups:
     interval: 30s
     rules:
       - alert: Tier0OtelCollectorTargetDown
-        expr: up{job="tier0_sota_telemetry"} == 0
+        expr: up{job="tier0_sota_telemetry", exported_job=""} == 0 or absent(up{job="tier0_sota_telemetry", exported_job=""})
         for: 2m
         labels:
           severity: critical
@@ -244,7 +244,7 @@ groups:
           description: "Prometheus failed to scrape telemetry-exporter:9464/metrics for 2m; check docker-telemetry-exporter-1 health (:13133)."
 
       - alert: Tier0OtelCollectorMemoryRefusingData
-        expr: (sum(rate(otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_receiver_refused_metric_points_total{job="tier0_sota_telemetry"}[5m])) > 0)
+        expr: (sum(rate(otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_receiver_refused_metric_points_total{job="tier0_sota_telemetry"}[5m])) > 0) or ((max(up{job="tier0_sota_telemetry", exported_job=""}) == 1) and on() absent(otelcol_process_memory_rss{job="tier0_sota_telemetry"}))
         for: 1m
         labels:
           severity: warning
@@ -379,7 +379,7 @@ groups:
           histogram_quantile(
             0.50,
             sum by (le, gen_ai_request_model) (
-              last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
+              increase(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
             )
           ) >= 0 < +Inf
       - record: tier0:gen_ai_client_operation_duration_p95_seconds
@@ -387,7 +387,7 @@ groups:
           histogram_quantile(
             0.95,
             sum by (le, gen_ai_request_model) (
-              last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
+              increase(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
             )
           ) >= 0 < +Inf
 

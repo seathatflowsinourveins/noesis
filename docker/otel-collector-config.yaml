@@ -1,13 +1,16 @@
 # Official upstream OpenTelemetry Collector Contrib config (v0.166.0).
-# Routes live application OTLP metrics (gRPC :4317, HTTP :4318), collector self-telemetry
-# (:8888), and host_metrics (CPU/memory/load) into the unprefixed Prometheus scrape
-# exporter (:9464/metrics), ships OTLP + bounded filelog logs to loopback Loki OTLP,
-# and routes OTLP HTTP traces (:4318/v1/traces) to MLflow 3.18.0 (:5000/v1/traces).
+# Routes live application OTLP metrics (gRPC :4317, HTTP :4318) and host_metrics
+# (CPU/memory/load) through memory_limiter into the unprefixed Prometheus scrape
+# exporter (:9464/metrics), keeps collector self-telemetry (:8888) on a separate
+# pipeline exempt from memory_limiter so refusal/RSS telemetry never drops under load,
+# ships OTLP + bounded filelog logs synchronously (sending_queue disabled so Loki
+# outages apply backpressure via filelog retry_on_failure without dropping acked logs),
+# and routes OTLP HTTP traces (:4318/v1/traces) with byte-bounded queue to MLflow.
 #
 # Memory bounds against docker/compose.sota.yml (mem_limit: 512m, GOMAXPROCS=1):
-# - memory_limiter polls every 1s with soft limit 256 MiB / hard limit 320 MiB
-# - filelog bounds per-line size, concurrent files, poll interval, and enables retry_on_failure
-# - batch and otlp_http sending_queue are bounded so Loki/MLflow stalls cannot cause OOM thrash
+# - memory_limiter polls every 1s with soft limit 192 MiB / hard limit 256 MiB
+# - filelog bounds per-line size (64KiB), concurrent files (4), poll interval (5s)
+# - batch (512 metrics / 256 logs max) & otlp_http/mlflow (8MiB sizer: bytes) prevent OOM
 extensions:
   health_check:
     endpoint: 0.0.0.0:13133
@@ -49,8 +52,8 @@ receivers:
     include_file_path: true
     include_file_name: true
     poll_interval: 5s
-    max_log_size: 256KiB
-    max_concurrent_files: 8
+    max_log_size: 64KiB
+    max_concurrent_files: 4
     fingerprint_size: 1KiB
     retry_on_failure:
       enabled: true
@@ -61,7 +64,7 @@ receivers:
 processors:
   memory_limiter:
     check_interval: 1s
-    limit_mib: 320
+    limit_mib: 256
     spike_limit_mib: 64
   resource/filelog:
     attributes:
@@ -69,12 +72,16 @@ processors:
         value: tier0-paper-farm
         action: insert
   batch:
-    send_batch_size: 512
-    send_batch_max_size: 1024
-    timeout: 5s
-  batch/mlflow:
     send_batch_size: 256
     send_batch_max_size: 512
+    timeout: 5s
+  batch/logs:
+    send_batch_size: 128
+    send_batch_max_size: 256
+    timeout: 5s
+  batch/mlflow:
+    send_batch_size: 64
+    send_batch_max_size: 128
     timeout: 5s
     metadata_keys:
       - x-mlflow-experiment-id
@@ -90,9 +97,7 @@ exporters:
     endpoint: http://loki:3100/otlp
     timeout: 10s
     sending_queue:
-      enabled: true
-      num_consumers: 2
-      queue_size: 32
+      enabled: false
     retry_on_failure:
       enabled: true
       initial_interval: 2s
@@ -105,8 +110,9 @@ exporters:
     timeout: 10s
     sending_queue:
       enabled: true
+      sizer: bytes
       num_consumers: 2
-      queue_size: 32
+      queue_size: 8388608
     retry_on_failure:
       enabled: true
       initial_interval: 2s
@@ -132,12 +138,16 @@ service:
                 port: 8888
   pipelines:
     metrics:
-      receivers: [otlp, prometheus, host_metrics]
+      receivers: [otlp, host_metrics]
       processors: [memory_limiter, batch]
+      exporters: [prometheus]
+    metrics/self:
+      receivers: [prometheus]
+      processors: [batch]
       exporters: [prometheus]
     logs:
       receivers: [otlp, filelog]
-      processors: [memory_limiter, resource/filelog, batch]
+      processors: [memory_limiter, resource/filelog, batch/logs]
       exporters: [otlp_http/loki]
     traces:
       receivers: [otlp]
