@@ -164,13 +164,13 @@ _ISO_STRICT_BASIC_TZ_RE = re.compile(
 )
 _PL_EXT_TZ_RE = (
     r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}"
-    r"(?:[.,]\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$"
+    r"(?:[.,]\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$"
 )
 _PL_BASIC_TZ_RE = (
     r"^\d{4}\d{2}\d{2}[Tt ]\d{2}\d{2}\d{2}"
-    r"(?:[.,]\d{1,9})?(?:[Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$"
+    r"(?:[.,]\d+)?(?:[Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)$"
 )
-_PL_EXT_NAIVE_RE = r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:[.,]\d{1,9})?$"
+_PL_EXT_NAIVE_RE = r"^\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:[.,]\d+)?$"
 _PL_SEC14_RE = r"^\d{14}$"
 _DILUTIVE_OFFERING_TEXT_RE = re.compile(
     r"\b(at[- ]the[- ]market|atm\s+offering|atm\s+program|sales\s+agreement|"
@@ -923,10 +923,12 @@ def _polars_sec_accepted_utc_expr(acc_dtype: pl.DataType, *, allow_naive_utc: bo
     is_ext_tz = raw_s.str.contains(_PL_EXT_TZ_RE)
     is_basic_tz = raw_s.str.contains(_PL_BASIC_TZ_RE)
     is_sec14 = raw_s.str.contains(_PL_SEC14_RE)
+    ceil_1ns = raw_s.str.contains(r"[.,]\d{9}\d*[1-9]")
     norm_base = (
         raw_s.str.to_uppercase()
         .str.replace(" ", "T", literal=True)
         .str.replace(",", ".", literal=True)
+        .str.replace(r"(\.\d{9})\d+", "${1}")
     )
     tz_norm = (
         norm_base.str.replace(r"Z$", "+00:00")
@@ -956,7 +958,7 @@ def _polars_sec_accepted_utc_expr(acc_dtype: pl.DataType, *, allow_naive_utc: bo
         ),
         pl.when(is_sec14).then(
             raw_s.str.to_datetime("%Y%m%d%H%M%S", time_unit="ns", strict=False)
-            .dt.replace_time_zone("America/New_York", ambiguous="earliest")
+            .dt.replace_time_zone("America/New_York", ambiguous="earliest", non_existent="null")
             .dt.convert_time_zone("UTC")
         ),
     ]
@@ -976,7 +978,12 @@ def _polars_sec_accepted_utc_expr(acc_dtype: pl.DataType, *, allow_naive_utc: bo
                 ),
             ]
         )
-    return pl.coalesce(exprs)
+    parsed = pl.coalesce(exprs)
+    return (
+        pl.when(ceil_1ns & parsed.is_not_null())
+        .then(parsed + pl.duration(nanoseconds=1))
+        .otherwise(parsed)
+    )
 
 
 def _pushdown_sec_pit_and_prewall_filters(
