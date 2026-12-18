@@ -801,6 +801,21 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
     loaded = _load_valid_adr_ids(tmp_path)
     _require(loaded == {"ADR-0099"}, f"Expected only accepted ADR-0099, got {loaded}")
 
+    # 7. Extra [files] entry claiming frozen_self_invention_debt outside runners MUST fail!
+    doc_extra_debt = copy.deepcopy(base_doc)
+    extra_debt_path = "scripts/unregistered_frozen_debt.py"
+    doc_extra_debt["files"][extra_debt_path] = {
+        "upstream": "custom-unregistered",
+        "how": "integrate",
+        "adr": "ADR-0057",
+        "disposition": "frozen_self_invention_debt",
+    }
+    errs_extra_debt = validate_self_invention_debt_register(doc_extra_debt, REPO_ROOT, valid_adrs)
+    _require(
+        f"unregistered_frozen_debt_in_files:['{extra_debt_path}']" in errs_extra_debt,
+        str(errs_extra_debt),
+    )
+
 
 @pytest.mark.parametrize(
     ("repo_slug", "pkg_token"),
@@ -852,22 +867,4 @@ def test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps(
     _require(
         f"firewalled_pr_review_framework_in_workflow:review.yml:{repo_slug}" in errs_wf,
         str(errs_wf),
-    )
-
-
-def test_unregistered_frozen_debt_in_files_rejected() -> None:
-    """Negative test: extra [files] frozen_self_invention_debt outside runners fails gate."""
-    doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
-    valid_adrs = _load_valid_adr_ids(REPO_ROOT)
-    extra_path = "scripts/unregistered_frozen_debt.py"
-    doc["files"][extra_path] = {
-        "upstream": "custom-unregistered",
-        "how": "integrate",
-        "adr": "ADR-0057",
-        "disposition": "frozen_self_invention_debt",
-    }
-    errs = validate_self_invention_debt_register(doc, REPO_ROOT, valid_adrs)
-    _require(
-        f"unregistered_frozen_debt_in_files:['{extra_path}']" in errs,
-        str(errs),
     )
