@@ -771,9 +771,12 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     exec_start = openbb_cfg["Service"]["ExecStart"]
     assert "/usr/bin/true" not in exec_pre and "/bin/true" not in exec_pre
     assert "/usr/bin/true" not in exec_start and "/bin/true" not in exec_start
+    assert not re.search(r"\bexit\s+0\b", exec_pre)
+    assert not re.search(r"(?:^|[;&|]\s*)true(?:\s|$)", exec_pre)
+    assert not re.search(r"\bexit\s+0\b", exec_start)
     assert "sha256" in exec_pre.lower()
     assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in exec_pre
-    assert all(port in exec_pre for port in LIVE_PORTS)
+    assert ":9223" in exec_pre and all(f":{port}" in exec_pre for port in LIVE_PORTS)
     assert "uvicorn" in exec_start and ".venv/bin/" in exec_start
     assert '--app-dir "$${repo_root}/src"' in exec_start
     assert "tier0_sota.openbb_backend.main:app --host 127.0.0.1 --port 16900" in exec_start
@@ -871,22 +874,46 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     tailscale_ps1 = (
         REPO_ROOT / "scripts" / "remote" / "setup_noesis_windows_tailscale_serve.ps1"
     ).read_text(encoding="utf-8")
-    assert "6900" in tailscale_ps1 and "16900" in tailscale_ps1
+    served_blocks = re.findall(
+        r"\$(?:Tcp|Https)ServePortMap\s*=\s*\[ordered\]@\{([^}]*)\}",
+        tailscale_ps1,
+        flags=re.DOTALL,
+    )
+    assert len(served_blocks) == 2
+    served_pairs = {
+        int(ext): int(internal)
+        for block in served_blocks
+        for ext, internal in re.findall(r"(\d+)\s*=\s*(\d+)", block)
+    }
+    assert len(served_pairs) in (13, 14)
+    assert all(internal == ext + 10000 for ext, internal in served_pairs.items())
+    assert served_pairs.get(6900) == 16900
+    assert "| 13 | OpenBB Backend (Tailnet / Mac tunnel -> WSL `127.0.0.1:16900`) |" in playbook_txt
+    assert "`http://127.0.0.1:6900/`" in playbook_txt
+    assert "restic_backup_fresh" in playbook_txt
+    assert "TCP 2222 -> 127.0.0.1:12222" in playbook_txt
+    assert "TCP 6768 -> 127.0.0.1:16768" in playbook_txt
 
     rollout_runbook = (REPO_ROOT / "docs" / "GRAND_RESET_WSL_HYGIENE_ROLLOUT_RUNBOOK.md").read_text(
         encoding="utf-8"
     )
     for token in (
         "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+        "20261201T034403Z-d079b85d3ee8",
         "tier0-live-supervisor.service",
         "tier0-openbb-backend.service",
         "127.0.0.1:16900",
+        "manifests/workstation_preflight_resume_manifest.json",
+        "manifests/paper_farm_live_performance_manifest.json",
+        "docker/marimo/post_alert_sota_cockpit.py",
+        "#524",
         "17/17",
         "Rollback",
     ):
         assert token in rollout_runbook, (
             f"GRAND_RESET_WSL_HYGIENE_ROLLOUT_RUNBOOK.md missing {token!r}"
         )
+    assert "reports/workstation_preflight_resume_manifest.json" not in rollout_runbook
     assert not re.search(r"/(?:home|Users)/[A-Za-z0-9._-]+", rollout_runbook)
     assert not re.search(r"(?m)^\s*!\s+grep\b", rollout_runbook)
     assert not BANNED_IMPORT_RE.search(rollout_runbook)
