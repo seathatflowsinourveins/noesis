@@ -1038,6 +1038,94 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
     )
     assert cockpit.load_pine_companion_summary(ta10_only_repo).passes_v2_contract is False
 
+    # Case E (W85 ASTRA P1-1): missing ta/14 import + omitted from upstream-map.toml fails closed
+    canon_pine = (REPO_ROOT / companion_rel).read_text(encoding="utf-8")
+    canon_umap = (REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8")
+    missing_ta_repo = tmp_path / "missing_ta14_repo"
+    missing_ta_pine = missing_ta_repo / companion_rel
+    missing_ta_pine.parent.mkdir(parents=True)
+    missing_ta_pine.write_text(
+        canon_pine.replace("import TradingView/ta/14 as tvta\n", ""), encoding="utf-8"
+    )
+    (missing_ta_repo / "upstream-map.toml").write_text(
+        canon_umap.replace('"TradingView/ta/14",', "").replace("TradingView/ta/14", "OMITTED"),
+        encoding="utf-8",
+    )
+    sum_missing_ta = cockpit.load_pine_companion_summary(missing_ta_repo)
+    assert sum_missing_ta.passes_v2_contract is False
+    assert sum_missing_ta.admitted_ta_pin == "UNKNOWN"
+    board_missing_ta = {
+        r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(sum_missing_ta)
+    }
+    assert board_missing_ta["Pine v6 Companion LOC"]["status"] == "AUDIT_DRIFT"
+    assert (
+        "TradingView/ta/14"
+        not in board_missing_ta["Pine v6 Companion LOC"]["direct_upstream_target"]
+    )
+
+    # Case F (W85 ASTRA P1-1): dropping PineCoders/Time/5 import fails closed
+    missing_time_repo = tmp_path / "missing_time_repo"
+    missing_time_pine = missing_time_repo / companion_rel
+    missing_time_pine.parent.mkdir(parents=True)
+    missing_time_pine.write_text(
+        canon_pine.replace("import PineCoders/Time/5 as pctime\n", "").replace(
+            "pctime.formattedNoOfPeriods(sig_age_ms)", "str.tostring(sig_age_ms)"
+        ),
+        encoding="utf-8",
+    )
+    (missing_time_repo / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+    assert cockpit.load_pine_companion_summary(missing_time_repo).passes_v2_contract is False
+
+    # Case G (W85 ASTRA P1-2): indented alert("probe") after if barstate.isconfirmed fails closed
+    raw_alert_repo = tmp_path / "raw_alert_repo"
+    raw_alert_pine = raw_alert_repo / companion_rel
+    raw_alert_pine.parent.mkdir(parents=True)
+    raw_alert_pine.write_text(
+        canon_pine + '\nif barstate.isconfirmed\n    alert("probe")\n', encoding="utf-8"
+    )
+    (raw_alert_repo / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+    sum_raw_alert = cockpit.load_pine_companion_summary(raw_alert_repo)
+    assert sum_raw_alert.raw_alert_calls == 1
+    assert sum_raw_alert.passes_v2_contract is False
+    board_raw_alert = {
+        r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(sum_raw_alert)
+    }
+    assert board_raw_alert["alertcondition / alert()"]["status"] == "AUDIT_DRIFT"
+    assert "1 alert()" in board_raw_alert["alertcondition / alert()"]["direct_upstream_target"]
+    assert "-100%" not in board_raw_alert["alertcondition / alert()"]["reduction_delta"]
+
+    # Case H (W85 ASTRA P2-3): 1100 nested TOML arrays (RecursionError) & mixed list fail closed
+    deep_repo = tmp_path / "deep_toml_repo"
+    deep_pine = deep_repo / companion_rel
+    deep_pine.parent.mkdir(parents=True)
+    deep_pine.write_text(canon_pine, encoding="utf-8")
+    (deep_repo / "upstream-map.toml").write_text(
+        "test = "
+        + "[" * 1100
+        + "0"
+        + "]" * 1100
+        + "\n"
+        + '[official_upstream_org_audit]\ntradingview_active_admitted = ["TradingView/ta/14"]\n',
+        encoding="utf-8",
+    )
+    sum_deep = cockpit.load_pine_companion_summary(deep_repo)
+    assert sum_deep.passes_v2_contract is False
+    assert sum_deep.loc == 0
+    assert sum_deep.admitted_ta_pin == "UNKNOWN"
+    assert sum_deep.raw_alert_calls is None
+
+    mixed_repo = tmp_path / "mixed_list_repo"
+    mixed_pine = mixed_repo / companion_rel
+    mixed_pine.parent.mkdir(parents=True)
+    mixed_pine.write_text(canon_pine, encoding="utf-8")
+    (mixed_repo / "upstream-map.toml").write_text(
+        "[official_upstream_org_audit]\n"
+        'tradingview_active_admitted = ["TradingView/ta/14", "TradingView/TechnicalRating/3", '
+        '"TradingView/RelativeValue/3", "PineCoders/Time/5", 42]\n',
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(mixed_repo).passes_v2_contract is False
+
 
 def _assert_w82_tv_upstream_catalog_fail_closed_with_explicit_repo_root(tmp_path: Path) -> None:
     """W81-OCR-COCKPIT-02: explicit repo_root fails closed on missing/invalid upstream-map.toml."""
@@ -1095,6 +1183,40 @@ def _assert_w82_tv_upstream_catalog_fail_closed_with_explicit_repo_root(tmp_path
     assert diff_ta10_by_lib["TradingView/ta"]["migration_gate"] == "GATED_PENDING_UPSTREAM_MAP_BUMP"
     assert diff_ta10_by_lib["TradingView/RelativeValue"]["current_pin"] == "Indirect via ta/10"
 
+    # Case E (W85 ASTRA P2-1/P2-3): no contradictory "Admitted" copy on NOT_IN_UPSTREAM_MAP/gated,
+    # and deeply nested / mixed-type TOML degrades cleanly without RecursionError.
+    for row in cat_missing.to_dicts():
+        if row["kind"] == "Pine v6 Library":
+            assert "Admitted" not in row["notes"]
+    for lib in gated_libs:
+        assert "ADMITTED_ACTIVE" not in diff_missing_by_lib[lib]["target_upgrade"]
+        assert "verified in #462" not in diff_missing_by_lib[lib]["verification_required"]
+    deep_cat_repo = tmp_path / "deep_cat_umap"
+    deep_cat_repo.mkdir(parents=True)
+    (deep_cat_repo / "upstream-map.toml").write_text(
+        "test = "
+        + "[" * 1100
+        + "0"
+        + "]" * 1100
+        + "\n"
+        + '[official_upstream_org_audit]\ntradingview_active_admitted = ["TradingView/ta/14"]\n',
+        encoding="utf-8",
+    )
+    cat_deep, _ = cockpit.build_tv_upstream_catalog_dfs(repo_root=deep_cat_repo)
+    assert {r["status"] for r in cat_deep.to_dicts() if r["kind"] == "Pine v6 Library"} == {
+        "NOT_IN_UPSTREAM_MAP"
+    }
+    mixed_cat_repo = tmp_path / "mixed_cat_umap"
+    mixed_cat_repo.mkdir(parents=True)
+    (mixed_cat_repo / "upstream-map.toml").write_text(
+        '[official_upstream_org_audit]\ntradingview_active_admitted = ["TradingView/ta/14", 42]\n',
+        encoding="utf-8",
+    )
+    cat_mixed, _ = cockpit.build_tv_upstream_catalog_dfs(repo_root=mixed_cat_repo)
+    assert {r["status"] for r in cat_mixed.to_dicts() if r["kind"] == "Pine v6 Library"} == {
+        "NOT_IN_UPSTREAM_MAP"
+    }
+
 
 def _assert_w82_retirement_scoreboard_per_metric_ceilings_and_dynamic_alert_delta() -> None:
     """W81-OCR-COCKPIT-03: scoreboard rows enforce passes_v2_contract, ceilings & dynamic ac %."""
@@ -1114,7 +1236,7 @@ def _assert_w82_retirement_scoreboard_per_metric_ceilings_and_dynamic_alert_delt
     }
     for surface in audited_surfaces:
         assert nominal_rows[surface]["status"] == "MERGED_462"
-    assert nominal_rows["alertcondition / alert()"]["reduction_delta"] == "-93.75% / -100%"
+    assert nominal_rows["alertcondition / alert()"]["reduction_delta"] == "-93.75% / -100.00%"
 
     # Global contract drift flips all 4 audited companion rows to AUDIT_DRIFT
     failed_rows = {
@@ -1141,7 +1263,7 @@ def _assert_w82_retirement_scoreboard_per_metric_ceilings_and_dynamic_alert_delt
         assert drifted_rows[surface]["status"] == "AUDIT_DRIFT"
     assert drifted_rows["Runtime Plot Slots"]["reduction_delta"] == "-125 (-88.03%)"
     assert drifted_rows["request.security* Calls"]["reduction_delta"] == "+5 (+13.89%)"
-    assert drifted_rows["alertcondition / alert()"]["reduction_delta"] == "-87.50% / -100%"
+    assert drifted_rows["alertcondition / alert()"]["reduction_delta"] == "-87.50% / -100.00%"
 
     overflow_ac_rows = {
         r["surface"]: r
@@ -1149,5 +1271,47 @@ def _assert_w82_retirement_scoreboard_per_metric_ceilings_and_dynamic_alert_delt
             cockpit.PineCompanionCockpitSummary(alertcondition_count=60, passes_v2_contract=False)
         )
     }
-    assert overflow_ac_rows["alertcondition / alert()"]["reduction_delta"] == "+25.00% / -100%"
+    assert overflow_ac_rows["alertcondition / alert()"]["reduction_delta"] == "+25.00% / -100.00%"
     assert overflow_ac_rows["alertcondition / alert()"]["status"] == "AUDIT_DRIFT"
+
+    # W85 ASTRA P2-2/P2-4: independent single-metric gating & ADR-0055 caps (slots<=16, req<=2)
+    single_cases = [
+        (cockpit.PineCompanionCockpitSummary(loc=150), "Pine v6 Companion LOC"),
+        (
+            cockpit.PineCompanionCockpitSummary(plot_slots=17, max_plot_slots=17),
+            "Runtime Plot Slots",
+        ),
+        (cockpit.PineCompanionCockpitSummary(request_calls=3), "request.security* Calls"),
+        (cockpit.PineCompanionCockpitSummary(alertcondition_count=4), "alertcondition / alert()"),
+        (cockpit.PineCompanionCockpitSummary(raw_alert_calls=1), "alertcondition / alert()"),
+        (cockpit.PineCompanionCockpitSummary(raw_alert_calls=None), "alertcondition / alert()"),
+    ]
+    for summary, drifted_surface in single_cases:
+        rows = {
+            r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(summary)
+        }
+        for surface in audited_surfaces:
+            expected = "AUDIT_DRIFT" if surface == drifted_surface else "MERGED_462"
+            assert rows[surface]["status"] == expected, f"{drifted_surface}: {surface} mismatch"
+
+    # Unverified summary never fabricates nominal LOC/pin/alert counts
+    unverified_rows = {
+        r["surface"]: r
+        for r in cockpit._build_upstream_retirement_scoreboard_rows(
+            cockpit._unverified_pine_summary()
+        )
+    }
+    assert (
+        unverified_rows["Pine v6 Companion LOC"]["direct_upstream_target"]
+        == "UNVERIFIED (audit failed)"
+    )
+    assert unverified_rows["Live TV Layout 3 (#462)"]["status"] == "AUDIT_DRIFT"
+
+    # show_card_default_false=False flips Layout 3 row off CV_VERIFIED
+    card_on_rows = {
+        r["surface"]: r
+        for r in cockpit._build_upstream_retirement_scoreboard_rows(
+            cockpit.PineCompanionCockpitSummary(show_card_default_false=False)
+        )
+    }
+    assert card_on_rows["Live TV Layout 3 (#462)"]["status"] == "AUDIT_DRIFT"
