@@ -181,6 +181,12 @@ _PL_BASIC_TZ_RE = (
 )
 _PL_EXT_NAIVE_RE = rf"^{_PL_Y}-{_PL_MO}-{_PL_D}[Tt ]{_PL_H}:{_PL_MS}:{_PL_MS}(?:[.,][0-9]+)?$"
 _PL_SEC14_RE = rf"^{_PL_Y}{_PL_MO}{_PL_D}{_PL_H}{_PL_MS}{_PL_MS}$"
+# Hard UTC window for every Polars-parsed `accepted` value (typed, integer, or string):
+# strictly after the Unix epoch (parity with the Python `raw <= 0 -> None` rule) and
+# no later than 2259-12-31T23:59:59.999999Z (inside int64 `Datetime("ns")` range).
+_PL_EPOCH_UTC_DT = datetime(1970, 1, 1, tzinfo=UTC)
+_PL_MAX_UTC_DT = datetime(2259, 12, 31, 23, 59, 59, 999999, tzinfo=UTC)
+_PL_MAX_UTC_NS = ((_PL_MAX_UTC_DT - _PL_EPOCH_UTC_DT) // timedelta(microseconds=1)) * 1_000 + 999
 _DILUTIVE_OFFERING_TEXT_RE = re.compile(
     r"\b(at[- ]the[- ]market|atm\s+offering|atm\s+program|sales\s+agreement|"
     r"equity\s+distribution|underwriting\s+agreement|securities\s+purchase\s+agreement|"
@@ -916,17 +922,32 @@ def load_ipo_schedule(
 # ---------------------------------------------------------------------------
 
 
+def _polars_bound_utc_window(expr: pl.Expr, time_unit: Literal["ns", "us", "ms"]) -> pl.Expr:
+    """Null-out any UTC Datetime outside `(1970-01-01T00:00:00Z, 2259-12-31T23:59:59.999999Z]`."""
+    lo = pl.lit(_PL_EPOCH_UTC_DT, dtype=pl.Datetime(time_unit, "UTC"))
+    hi = pl.lit(_PL_MAX_UTC_DT, dtype=pl.Datetime(time_unit, "UTC"))
+    return pl.when((expr > lo) & (expr <= hi)).then(expr).otherwise(None)
+
+
 def _polars_sec_accepted_utc_expr(acc_dtype: pl.DataType, *, allow_naive_utc: bool) -> pl.Expr:
     """Parse Parquet `accepted` column to exact nanosecond UTC Datetime without format guessing."""
     if isinstance(acc_dtype, pl.Datetime):
         if acc_dtype.time_zone is not None:
-            return pl.col("accepted").dt.convert_time_zone("UTC").dt.cast_time_unit("ns")
-        if allow_naive_utc:
-            return pl.col("accepted").dt.replace_time_zone("UTC").dt.cast_time_unit("ns")
-        return pl.lit(None, dtype=pl.Datetime("ns", "UTC"))
+            typed = pl.col("accepted").dt.convert_time_zone("UTC")
+        elif allow_naive_utc:
+            typed = pl.col("accepted").dt.replace_time_zone("UTC")
+        else:
+            return pl.lit(None, dtype=pl.Datetime("ns", "UTC"))
+        # Bound in the source time unit BEFORE casting so `us` year-2611 can never overflow `ns`.
+        unit: Literal["ns", "us", "ms"] = (
+            acc_dtype.time_unit if acc_dtype.time_unit in ("ns", "us", "ms") else "us"
+        )
+        return _polars_bound_utc_window(typed, unit).dt.cast_time_unit("ns")
     if acc_dtype.is_integer():
+        raw_ns = pl.col("accepted").cast(pl.Int64)
+        in_window = (raw_ns > 0) & (raw_ns <= _PL_MAX_UTC_NS)
         return pl.from_epoch(
-            pl.col("accepted").cast(pl.Int64), time_unit="ns"
+            pl.when(in_window).then(raw_ns).otherwise(None), time_unit="ns"
         ).dt.replace_time_zone("UTC")
     raw_s = pl.col("accepted").cast(pl.String).fill_null("").str.strip_chars()
     is_ext_tz = raw_s.str.contains(_PL_EXT_TZ_RE)
@@ -973,7 +994,9 @@ def _polars_sec_accepted_utc_expr(acc_dtype: pl.DataType, *, allow_naive_utc: bo
         ),
         pl.when(is_sec14).then(
             raw_s.str.to_datetime("%Y%m%d%H%M%S", time_unit="ns", strict=False)
-            .dt.replace_time_zone("America/New_York", ambiguous="earliest", non_existent="null")
+            # SEC ET wall clock: nonexistent (spring-forward) AND ambiguous (fall-back) times
+            # fail closed to null, matching `_parse_tz_aware_utc_and_ns_strict`.
+            .dt.replace_time_zone("America/New_York", ambiguous="null", non_existent="null")
             .dt.convert_time_zone("UTC")
         ),
     ]
@@ -994,11 +1017,12 @@ def _polars_sec_accepted_utc_expr(acc_dtype: pl.DataType, *, allow_naive_utc: bo
             ]
         )
     parsed = pl.coalesce(exprs)
-    return (
+    ceiled = (
         pl.when(ceil_1ns & parsed.is_not_null())
         .then(parsed + pl.duration(nanoseconds=1))
         .otherwise(parsed)
     )
+    return _polars_bound_utc_window(ceiled, "ns")
 
 
 def _pushdown_sec_pit_and_prewall_filters(
@@ -1332,9 +1356,13 @@ def _parse_tz_aware_utc_and_ns_strict(
     Out-of-range boundaries (year 0 / 10000 overflow) fail closed to ``None``.
     """
     try:
-        return _parse_tz_aware_utc_and_ns_strict_unchecked(raw, subns_rounding=subns_rounding)
+        out = _parse_tz_aware_utc_and_ns_strict_unchecked(raw, subns_rounding=subns_rounding)
     except (ValueError, OverflowError):
         return None
+    # Strictly after the Unix epoch (same rule as the integer-ns path and the Polars window).
+    if out is not None and out[1] <= 0:
+        return None
+    return out
 
 
 def _parse_tz_aware_utc_and_ns_strict_unchecked(
@@ -1359,18 +1387,25 @@ def _parse_tz_aware_utc_and_ns_strict_unchecked(
     sec_match = _SEC_14DIGIT_TS_RE.fullmatch(text)
     if sec_match is not None:
         try:
-            et_dt = datetime(
+            wall = datetime(
                 int(sec_match.group(1)),
                 int(sec_match.group(2)),
                 int(sec_match.group(3)),
                 int(sec_match.group(4)),
                 int(sec_match.group(5)),
                 int(sec_match.group(6)),
-                tzinfo=_SEC_EASTERN_TZ,
             )
         except ValueError:
             return None
-        utc_dt = et_dt.astimezone(UTC)
+        et_fold0 = wall.replace(tzinfo=_SEC_EASTERN_TZ, fold=0)
+        et_fold1 = wall.replace(tzinfo=_SEC_EASTERN_TZ, fold=1)
+        # Nonexistent (spring-forward gap) or ambiguous (fall-back overlap) ET wall times
+        # have fold-dependent offsets: fail closed (Polars uses non_existent/ambiguous="null").
+        if et_fold0.utcoffset() != et_fold1.utcoffset():
+            return None
+        utc_dt = et_fold0.astimezone(UTC)
+        if utc_dt.astimezone(_SEC_EASTERN_TZ).replace(tzinfo=None) != wall:
+            return None
         return utc_dt, _dt_to_ns(utc_dt)
 
     iso_match = _ISO_STRICT_EXT_TZ_RE.fullmatch(text) or _ISO_STRICT_BASIC_TZ_RE.fullmatch(text)
@@ -1461,6 +1496,11 @@ def _read_object_explicit_timestamp(
             lambda o: o.acceptance_datetime,
         ),
     ]
+    # Inspect EVERY readable explicit timestamp: any present-but-unparseable value fails closed,
+    # otherwise the conservative (latest) instant wins so an earlier key can never mask a
+    # future one (e.g. RW `accepted` vs a later `known_at_ns`).
+    found_any = False
+    latest: tuple[datetime, int] | None = None
     for attr_name, can_read, reader in ts_readers:
         if not can_read:
             continue
@@ -1471,20 +1511,25 @@ def _read_object_explicit_timestamp(
             val = None
         if val is None or (isinstance(val, str) and not val.strip()):
             continue
+        found_any = True
         parsed = _parse_tz_aware_utc_and_ns_strict(val)
-        if parsed is not None:
-            ts_dt, ts_ns = parsed
-            return True, ts_dt, ts_ns, "exact_utc"
-        return True, None, None, "unverified"
+        if parsed is None:
+            return True, None, None, "unverified"
+        if latest is None or parsed[1] > latest[1]:
+            latest = parsed
 
     if hasattr(target, "known_at_ns"):
         raw_ns = getattr(target, "known_at_ns", None)
         if raw_ns is not None:
-            if isinstance(raw_ns, int) and not isinstance(raw_ns, bool) and raw_ns > 0:
-                return True, _ns_to_utc_dt(raw_ns), raw_ns, "exact_utc"
-            return True, None, None, "unverified"
+            found_any = True
+            if not (isinstance(raw_ns, int) and not isinstance(raw_ns, bool) and raw_ns > 0):
+                return True, None, None, "unverified"
+            if latest is None or raw_ns > latest[1]:
+                latest = (_ns_to_utc_dt(raw_ns), raw_ns)
 
-    return False, None, None, "unverified"
+    if latest is not None:
+        return True, latest[0], latest[1], "exact_utc"
+    return found_any, None, None, "unverified"
 
 
 def _extract_filing_fields(
@@ -1551,6 +1596,20 @@ def _extract_filing_fields(
         ts_dt: datetime | None = None
         ts_ns: int | None = None
         precision = "unverified"
+        unverified_rec = {
+            "symbol": sym,
+            "form": form,
+            "items": items,
+            "filing_ns": None,
+            "filing_dt": None,
+            "timestamp_precision": "unverified",
+            "accession": accession,
+            "file_number": file_number,
+            "text": text,
+        }
+        # Inspect EVERY present explicit timestamp key (never stop at the first): any
+        # naive/malformed value fails closed, and the latest instant wins so an earlier
+        # `accepted` can never override a future `known_at_ns` (or vice versa).
         for key in (
             "filing_ts_utc",
             "accepted_at",
@@ -1560,41 +1619,19 @@ def _extract_filing_fields(
         ):
             if key in raw and raw[key] is not None and str(raw[key]).strip() != "":
                 parsed = _parse_tz_aware_utc_and_ns_strict(raw[key])
-                if parsed is not None:
+                if parsed is None:
+                    return unverified_rec
+                if ts_ns is None or parsed[1] > ts_ns:
                     ts_dt, ts_ns = parsed
                     precision = "exact_utc"
-                else:
-                    # Explicit timestamp field was present but naive/malformed: fail closed!
-                    return {
-                        "symbol": sym,
-                        "form": form,
-                        "items": items,
-                        "filing_ns": None,
-                        "filing_dt": None,
-                        "timestamp_precision": "unverified",
-                        "accession": accession,
-                        "file_number": file_number,
-                        "text": text,
-                    }
-                break
-        if ts_ns is None and "known_at_ns" in raw and raw["known_at_ns"] is not None:
+        if "known_at_ns" in raw and raw["known_at_ns"] is not None:
             raw_ns = raw["known_at_ns"]
-            if isinstance(raw_ns, int) and not isinstance(raw_ns, bool) and raw_ns > 0:
+            if not (isinstance(raw_ns, int) and not isinstance(raw_ns, bool) and raw_ns > 0):
+                return unverified_rec
+            if ts_ns is None or raw_ns > ts_ns:
                 ts_ns = raw_ns
                 ts_dt = _ns_to_utc_dt(raw_ns)
                 precision = "exact_utc"
-            else:
-                return {
-                    "symbol": sym,
-                    "form": form,
-                    "items": items,
-                    "filing_ns": None,
-                    "filing_dt": None,
-                    "timestamp_precision": "unverified",
-                    "accession": accession,
-                    "file_number": file_number,
-                    "text": text,
-                }
         if ts_ns is None:
             raw_date = raw.get("filing_date") or raw.get("filed")
             parsed_d = _parse_date_strict(raw_date)

@@ -5904,3 +5904,409 @@ def test_reaudit8_p1_1_bar_open_event_preempts_earlier_closing_bars_and_quotes(
     assert rec_p2["stopped_out"] is True
     assert Decimal(rec_p2["realized_exit_price"]) == Decimal("99.0000")
     assert Decimal(rec_p2["net_bps"]) == Decimal("-108.0000")
+
+
+def test_w7_r6_p1_4_exact_eval_ts_ns_preserved_and_plus_1ns_future_rejected(
+    tmp_path: Path,
+) -> None:
+    """W7 R6 P1-4: Preserve exact integer eval_ts_ns and reject generated_at_ns + 1 ns."""
+    gen_dt = FIXED_GENERATED_AT  # 2026-12-16T16:00:00+00:00
+    gen_ns = pam._dt_to_epoch_ns(gen_dt)
+    alert_ns = pam._dt_to_epoch_ns(BASE_TS)  # 2026-12-16T14:30:00+00:00
+
+    # 1) Normal exact boundary (generated_at_ns + 0 ns) and in-window sub-us (+7 ns) grade usable.
+    normal_jsonl = tmp_path / "normal_ns.jsonl"
+    normal_jsonl.write_text(
+        "".join(
+            json.dumps(r) + "\n"
+            for r in (
+                {"symbol": "EXACT", "eval_ts_ns": gen_ns, "price": "104.00"},
+                {"symbol": "SUBUS", "eval_ts_ns": alert_ns + 60_000_000_007, "price": "103.50"},
+            )
+        ),
+        encoding="utf-8",
+    )
+    normal_snaps = load_forward_snapshots_file(normal_jsonl)
+    assert [s.eval_ts_ns for s in normal_snaps] == [gen_ns, alert_ns + 60_000_000_007]
+    m_ok = build_post_alert_performance_manifest(
+        alerts=[
+            _alert(alert_id="a-exact", symbol="EXACT", alert_ts_utc=BASE_TS),
+            _alert(alert_id="a-subus", symbol="SUBUS", alert_ts_utc=BASE_TS),
+        ],
+        forward_snapshots=normal_snaps,
+        min_horizon_sec=60,
+        generated_at_utc=gen_dt,
+    )
+    assert m_ok["usable_denominator"] == 2
+    assert m_ok["causal_rejected_alerts_count"] == 0
+    by_ok = {r["alert_id"]: r for r in m_ok["records"]}
+    assert by_ok["a-exact"]["future_clock_rejected_bars_count"] == 0
+    assert by_ok["a-subus"]["eval_ts_utc"] == "2026-12-16T14:31:00.000000007+00:00"
+
+    # 2) Adversarial +1 ns counterexamples across all input representations MUST be rejected.
+    plus1_iso = "2026-12-16T16:00:00.000000001+00:00"
+    plus1_cases: list[tuple[str, dict[str, Any]]] = [
+        ("ns_only", {"symbol": "FUT1", "eval_ts_ns": gen_ns + 1, "price": "105.00"}),
+        (
+            "iso_and_ns",
+            {
+                "symbol": "FUT2",
+                "eval_ts_utc": plus1_iso,
+                "eval_ts_ns": gen_ns + 1,
+                "price": "105.00",
+            },
+        ),
+        ("iso_only", {"symbol": "FUT3", "eval_ts_utc": plus1_iso, "price": "105.00"}),
+        ("int_in_utc", {"symbol": "FUT4", "eval_ts_utc": gen_ns + 1, "price": "105.00"}),
+        (
+            "offset_iso",
+            {
+                "symbol": "FUT5",
+                "eval_ts_utc": "2026-12-16T11:00:00.000000001-05:00",
+                "price": "105.00",
+            },
+        ),
+    ]
+    plus1_jsonl = tmp_path / "plus1_future.jsonl"
+    plus1_jsonl.write_text(
+        "".join(json.dumps(row) + "\n" for _, row in plus1_cases),
+        encoding="utf-8",
+    )
+    plus1_snaps = load_forward_snapshots_file(plus1_jsonl)
+    assert len(plus1_snaps) == len(plus1_cases)
+    assert all(s.eval_ts_ns == gen_ns + 1 for s in plus1_snaps)
+    m_fut = build_post_alert_performance_manifest(
+        alerts=[
+            _alert(alert_id=f"a-{label}", symbol=row["symbol"], alert_ts_utc=BASE_TS)
+            for label, row in plus1_cases
+        ],
+        forward_snapshots=plus1_snaps,
+        generated_at_utc=gen_dt,
+    )
+    assert m_fut["usable_denominator"] == 0
+    assert m_fut["causal_rejected_alerts_count"] == len(plus1_cases)
+    for rec in m_fut["records"]:
+        assert rec["causal_rejected"] is True
+        assert rec["causal_rejected_bars_count"] == 1
+        assert rec["future_clock_rejected_bars_count"] == 1
+        assert rec["pending_reason"] == "FUTURE_CLOCK_SNAPSHOT_REJECTED_NO_FORWARD_HORIZON"
+
+    # 3) Parquet int64 eval_ts_ns (+0 ns valid vs +1 ns future) preserves exact ns.
+    pq_path = tmp_path / "plus1_future.parquet"
+    pl.DataFrame(
+        {
+            "symbol": ["PQOK", "PQFUT"],
+            "eval_ts_utc": [None, None],
+            "eval_ts_ns": [gen_ns, gen_ns + 1],
+            "price": [104.0, 105.0],
+        },
+        schema={
+            "symbol": pl.Utf8,
+            "eval_ts_utc": pl.Utf8,
+            "eval_ts_ns": pl.Int64,
+            "price": pl.Float64,
+        },
+    ).write_parquet(pq_path)
+    pq_snaps = load_forward_snapshots_file(pq_path)
+    assert [s.eval_ts_ns for s in pq_snaps] == [gen_ns, gen_ns + 1]
+    m_pq = build_post_alert_performance_manifest(
+        alerts=[
+            _alert(alert_id="pq-ok", symbol="PQOK", alert_ts_utc=BASE_TS),
+            _alert(alert_id="pq-fut", symbol="PQFUT", alert_ts_utc=BASE_TS),
+        ],
+        forward_snapshots=pq_snaps,
+        generated_at_utc=gen_dt,
+    )
+    assert m_pq["usable_denominator"] == 1
+    assert m_pq["causal_rejected_alerts_count"] == 1
+
+    # 4) Co-located +0 ns and +1 ns snapshots for the same symbol never collide on dedup,
+    #    and +1 ns beyond max_horizon_sec is excluded fail-closed.
+    coloc_jsonl = tmp_path / "colocated_and_horizon.jsonl"
+    coloc_jsonl.write_text(
+        "".join(
+            json.dumps(r) + "\n"
+            for r in (
+                {"symbol": "COLOC", "eval_ts_ns": gen_ns, "price": "104.00"},
+                {"symbol": "COLOC", "eval_ts_ns": gen_ns + 1, "price": "199.00"},
+                {"symbol": "OVRH", "eval_ts_ns": alert_ns + 3600_000_000_001, "price": "150.00"},
+            )
+        ),
+        encoding="utf-8",
+    )
+    coloc_snaps = load_forward_snapshots_file(coloc_jsonl)
+    m_coloc = build_post_alert_performance_manifest(
+        alerts=[
+            _alert(
+                alert_id="a-coloc",
+                symbol="COLOC",
+                alert_ts_utc=BASE_TS + timedelta(minutes=30),
+            ),
+            _alert(alert_id="a-ovrh", symbol="OVRH", alert_ts_utc=BASE_TS),
+        ],
+        forward_snapshots=coloc_snaps,
+        max_horizon_sec=3600,
+        generated_at_utc=gen_dt,
+    )
+    by_coloc = {r["alert_id"]: r for r in m_coloc["records"]}
+    assert m_coloc["usable_denominator"] == 1
+    assert Decimal(by_coloc["a-coloc"]["eval_price"]) == Decimal("104.0000")
+    assert by_coloc["a-coloc"]["future_clock_rejected_bars_count"] == 1
+    assert by_coloc["a-ovrh"]["over_horizon_bars_excluded_count"] == 1
+    assert by_coloc["a-ovrh"]["pending_reason"] == "HORIZON_EXPIRED_NO_IN_WINDOW_QUOTE"
+
+    # 5) ForwardPriceSnapshot rejects inconsistent or bool eval_ts_ns fail-closed.
+    with pytest.raises(CausalGuardViolationError):
+        ForwardPriceSnapshot(
+            symbol="BADNS",
+            eval_ts_utc=gen_dt,
+            price=Decimal("100.00"),
+            eval_ts_ns=gen_ns + 1_000,
+        )
+    with pytest.raises(CausalGuardViolationError):
+        ForwardPriceSnapshot(
+            symbol="BADBOOL",
+            eval_ts_utc=gen_dt,
+            price=Decimal("100.00"),
+            eval_ts_ns=cast(int, False),
+        )
+
+
+def test_w7_r6_p2_2_explicit_falsy_ts_fields_never_fall_back_to_eval_ts_ns(
+    tmp_path: Path,
+) -> None:
+    """W7 R6 P2-2: Explicit False/0/empty/invalid ts fields fail closed instead of falling back."""
+    valid_dt = datetime(2026, 12, 16, 15, 0, 0, tzinfo=UTC)
+    valid_iso = valid_dt.isoformat()
+    valid_ns = pam._dt_to_epoch_ns(valid_dt)
+    valid_open_ns = valid_ns - 60_000_000_000
+
+    valid_rows: list[dict[str, Any]] = [
+        {"symbol": "OK_NS_ONLY", "eval_ts_ns": valid_ns, "price": "101.00"},
+        {"symbol": "OK_NULL_UTC", "eval_ts_utc": None, "eval_ts_ns": valid_ns, "price": "102.00"},
+        {"symbol": "OK_ALIAS", "bar_close_utc": valid_iso, "price": "103.00"},
+        {
+            "symbol": "OK_OPEN_NS",
+            "eval_ts_utc": valid_iso,
+            "bar_open_ts_ns": valid_open_ns,
+            "open": "100.00",
+            "high": "104.00",
+            "low": "99.50",
+            "price": "103.50",
+        },
+    ]
+    bad_rows: list[dict[str, Any]] = [
+        {"symbol": "BAD_FALSE", "eval_ts_utc": False, "eval_ts_ns": valid_ns, "price": "100.0"},
+        {"symbol": "BAD_TRUE", "eval_ts_utc": True, "eval_ts_ns": valid_ns, "price": "100.0"},
+        {"symbol": "BAD_ZERO", "eval_ts_utc": 0, "eval_ts_ns": valid_ns, "price": "100.0"},
+        {"symbol": "BAD_ZERO_F", "eval_ts_utc": 0.0, "eval_ts_ns": valid_ns, "price": "100.0"},
+        {"symbol": "BAD_EMPTY", "eval_ts_utc": "", "eval_ts_ns": valid_ns, "price": "100.0"},
+        {"symbol": "BAD_LIST", "eval_ts_utc": [], "eval_ts_ns": valid_ns, "price": "100.0"},
+        {"symbol": "BAD_DICT", "eval_ts_utc": {}, "eval_ts_ns": valid_ns, "price": "100.0"},
+        {
+            "symbol": "BAD_FALSE_ALIAS",
+            "eval_ts_utc": False,
+            "bar_close_utc": valid_iso,
+            "price": "100.0",
+        },
+        {"symbol": "BAD_ZERO_TS", "eval_ts_utc": 0, "ts_utc": valid_iso, "price": "100.0"},
+        {"symbol": "BAD_NS_FALSE", "eval_ts_utc": valid_iso, "eval_ts_ns": False, "price": "100.0"},
+        {"symbol": "BAD_NS_ZERO", "eval_ts_utc": valid_iso, "eval_ts_ns": 0, "price": "100.0"},
+        {"symbol": "BAD_NS_EMPTY", "eval_ts_utc": valid_iso, "eval_ts_ns": "", "price": "100.0"},
+        {
+            "symbol": "BAD_OPEN_FALSE",
+            "eval_ts_utc": valid_iso,
+            "bar_open_ts_utc": False,
+            "bar_open_ts_ns": valid_open_ns,
+            "price": "100.0",
+        },
+        {
+            "symbol": "BAD_OPEN_ZERO",
+            "eval_ts_utc": valid_iso,
+            "bar_open_ts_utc": 0,
+            "bar_open_ts_ns": valid_open_ns,
+            "price": "100.0",
+        },
+        {
+            "symbol": "BAD_OPEN_EMPTY",
+            "eval_ts_utc": valid_iso,
+            "bar_open_ts_utc": "",
+            "price": "100.0",
+        },
+        {
+            "symbol": "BAD_OPEN_NS_FALSE",
+            "eval_ts_utc": valid_iso,
+            "bar_open_ts_ns": False,
+            "price": "100.0",
+        },
+    ]
+
+    snap_file = tmp_path / "falsy_ts_mix.jsonl"
+    snap_file.write_text(
+        "".join(json.dumps(r) + "\n" for r in [*bad_rows, *valid_rows]),
+        encoding="utf-8",
+    )
+    loaded, meta = pam._load_forward_snapshots_with_meta(snap_file)
+    assert meta["raw_rows_seen"] == len(bad_rows) + len(valid_rows)
+    assert meta["snapshots_loaded"] == len(valid_rows)
+    assert meta["skipped_malformed_rows"] == len(bad_rows)
+    assert [s.symbol for s in loaded] == [r["symbol"] for r in valid_rows]
+
+    # append_forward_snapshot_records also refuses explicit False/0/"" fail-closed.
+    out_jsonl = tmp_path / "falsy_append.jsonl"
+    for bad in bad_rows[:6]:
+        with pytest.raises(CausalGuardViolationError):
+            append_forward_snapshot_records(records=[bad], out_path=out_jsonl)
+    assert not out_jsonl.exists()
+
+
+def test_w7_r6_p2_3_boundary_iso_overflow_rejects_record_and_keeps_loading(
+    tmp_path: Path,
+) -> None:
+    """W7 R6 P2-3: Boundary ISO OverflowError rejects only the bad record and keeps loading."""
+    valid_dt = datetime(2026, 12, 16, 15, 0, 0, tzinfo=UTC)
+    valid_ns = pam._dt_to_epoch_ns(valid_dt)
+
+    rows: list[dict[str, Any]] = [
+        {"symbol": "GOOD1", "eval_ts_utc": "2026-12-16T15:00:00+00:00", "price": "101.00"},
+        {
+            "symbol": "UFLOW_NS",
+            "eval_ts_utc": "0001-01-01T00:00:00+01:00",
+            "eval_ts_ns": valid_ns,
+            "price": "100.00",
+        },
+        {"symbol": "UFLOW_PLAIN", "eval_ts_utc": "0001-01-01T00:00:00+01:00", "price": "100.00"},
+        {
+            "symbol": "OFLOW_NS",
+            "eval_ts_utc": "9999-12-31T23:59:59-01:00",
+            "eval_ts_ns": valid_ns,
+            "price": "100.00",
+        },
+        {
+            "symbol": "UFLOW_MIN",
+            "eval_ts_utc": "0001-01-01T00:00+01:00",
+            "eval_ts_ns": valid_ns,
+            "price": "100.00",
+        },
+        {
+            "symbol": "UFLOW_OPEN",
+            "eval_ts_utc": "2026-12-16T15:00:00+00:00",
+            "bar_open_ts_utc": "0001-01-01T00:00:00+01:00",
+            "bar_open_ts_ns": valid_ns - 60_000_000_000,
+            "price": "100.00",
+        },
+        {"symbol": "GOOD2", "eval_ts_ns": valid_ns + 5, "price": "102.50"},
+    ]
+    jsonl_path = tmp_path / "boundary_overflow.jsonl"
+    jsonl_path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+    loaded, meta = pam._load_forward_snapshots_with_meta(jsonl_path)
+    assert meta["raw_rows_seen"] == 7
+    assert meta["snapshots_loaded"] == 2
+    assert meta["skipped_malformed_rows"] == 5
+    assert [s.symbol for s in loaded] == ["GOOD1", "GOOD2"]
+    assert loaded[1].eval_ts_ns == valid_ns + 5
+
+    # append_forward_snapshot_records maps boundary OverflowError to CausalGuardViolationError.
+    out_path = tmp_path / "boundary_append.jsonl"
+    for bad_iso in (
+        "0001-01-01T00:00:00+01:00",
+        "9999-12-31T23:59:59-01:00",
+        "0001-01-01T00:00+01:00",
+    ):
+        with pytest.raises(CausalGuardViolationError):
+            append_forward_snapshot_records(
+                records=[{"symbol": "OVF", "eval_ts_utc": bad_iso, "price": "100.00"}],
+                out_path=out_path,
+            )
+    assert not out_path.exists()
+
+
+def test_w7_r6_p2_4_jsonl_splits_strictly_on_lf_blocking_vt_ls_injection(
+    tmp_path: Path,
+) -> None:
+    """W7 R6 P2-4: JSONL splits strictly on LF (+ optional trailing CR), blocking \\v/U+2028."""
+    rec_a = {"symbol": "NVDA", "eval_ts_utc": "2026-12-16T15:00:00+00:00", "price": "101.00"}
+    rec_b = {"symbol": "AMD", "eval_ts_utc": "2026-12-16T15:05:00+00:00", "price": "102.00"}
+    rec_ls_str = {
+        "symbol": "MSFT",
+        "eval_ts_utc": "2026-12-16T15:10:00+00:00",
+        "price": "103.00",
+        "source": "feed\u2028v1",
+    }
+
+    env = dict(os.environ)
+    repo_src = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = f"{repo_src}:{env['PYTHONPATH']}" if env.get("PYTHONPATH") else repo_src
+
+    # 1) Normal CRLF (\r\n) JSONL and literal U+2028 inside a JSON string value succeed cleanly.
+    crlf_out = tmp_path / "crlf_out.jsonl"
+    crlf_payload = (
+        json.dumps(rec_ls_str, ensure_ascii=False) + "\r\n" + json.dumps(rec_b) + "\r\n"
+    ).encode("utf-8")
+    proc_ok = subprocess.run(
+        [
+            sys.executable,
+            "-O",
+            "-m",
+            "tier0_sota.tv.post_alert_performance_monitor",
+            "--write-forward-snapshots",
+            str(crlf_out),
+        ],
+        input=crlf_payload,
+        capture_output=True,
+        check=False,
+        env=env,
+    )
+    assert proc_ok.returncode == 0, proc_ok.stderr.decode("utf-8", errors="replace")
+    ok_summary = json.loads(proc_ok.stdout.decode("utf-8"))
+    assert ok_summary["written_count"] == 2
+    reloaded = load_forward_snapshots_file(crlf_out)
+    assert [s.symbol for s in reloaded] == ["MSFT", "AMD"]
+    assert reloaded[0].source == "feed\u2028v1"
+
+    # Also verify load_forward_snapshots_file reads literal U+2028 in a raw .jsonl string cleanly.
+    raw_ls_file = tmp_path / "raw_ls_in_string.jsonl"
+    raw_ls_file.write_bytes(crlf_payload)
+    raw_ls_snaps = load_forward_snapshots_file(raw_ls_file)
+    assert [s.symbol for s in raw_ls_snaps] == ["MSFT", "AMD"]
+    assert raw_ls_snaps[0].source == "feed\u2028v1"
+
+    # 2) Adversarial record injection using \v, U+2028, U+2029, or bare \r MUST fail closed
+    #    across CLI stdin, load_forward_snapshots_file, --snapshot-input, and existing JSONL.
+    for label, sep in (("vt", "\v"), ("ls", "\u2028"), ("ps", "\u2029"), ("bare_cr", "\r")):
+        poisoned_text = f"{json.dumps(rec_a)}{sep}{json.dumps(rec_b)}\n"
+        poisoned_bytes = poisoned_text.encode("utf-8")
+
+        # 2a) CLI stdin --write-forward-snapshots must reject fail-closed without creating output.
+        bad_stdin_out = tmp_path / f"bad_stdin_{label}.jsonl"
+        proc_bad = subprocess.run(
+            [
+                sys.executable,
+                "-O",
+                "-m",
+                "tier0_sota.tv.post_alert_performance_monitor",
+                "--write-forward-snapshots",
+                str(bad_stdin_out),
+            ],
+            input=poisoned_bytes,
+            capture_output=True,
+            check=False,
+            env=env,
+        )
+        stderr_txt = proc_bad.stderr.decode("utf-8", errors="replace")
+        assert proc_bad.returncode != 0 and "malformed JSON" in stderr_txt, stderr_txt
+        assert not bad_stdin_out.exists()
+
+        # 2b) load_forward_snapshots_file must fail closed (never split/inject 2 records).
+        poisoned_file = tmp_path / f"poisoned_{label}.jsonl"
+        poisoned_file.write_bytes(poisoned_bytes)
+        with pytest.raises(json.JSONDecodeError):
+            load_forward_snapshots_file(poisoned_file)
+
+        # 2c) _load_raw_snapshot_inputs must fail closed.
+        with pytest.raises(json.JSONDecodeError):
+            pam._load_raw_snapshot_inputs(poisoned_file)
+
+        # 2d) append_forward_snapshot_records on poisoned existing file must fail closed.
+        with pytest.raises(CausalGuardViolationError, match="malformed JSON"):
+            append_forward_snapshot_records(records=[rec_a], out_path=poisoned_file)
