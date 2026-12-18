@@ -736,6 +736,13 @@ FEED_BOUNDARY_FIRST_MINUTE_NO_BARS = "FEED_BOUNDARY_FIRST_MINUTE_NO_BARS"
 ObserverRequestException = RequestException
 
 
+def _http_exc_status_code(exc: BaseException) -> int | None:
+    code = getattr(exc, "status_code", None)
+    if code is None:
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+    return int(code) if isinstance(code, int) else None
+
+
 class ObserverCycle:
     """One activation's wall-clock evidence and monotonic I/O cutoff, shared by its workers."""
 
@@ -755,11 +762,22 @@ class ObserverCycle:
         self.status: dict[str, str] = {}
         self.visible: dict[str, str] = {}
         self.failure: RequestException | None = None
+        self._failure_lock = threading.Lock()
         self.request_timeout_cap: float | None = None
 
+    def _record_failure(self, exc: RequestException) -> None:
+        is_auth = _http_exc_status_code(exc) in (401, 403)
+        with self._failure_lock:
+            if self.failure is None or (
+                is_auth and _http_exc_status_code(self.failure) not in (401, 403)
+            ):
+                self.failure = exc
+
     def remaining(self) -> float:
-        if self.failure is not None:
-            raise self.failure
+        with self._failure_lock:
+            failure = self.failure
+        if failure is not None:
+            raise failure
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise Timeout("Observer stage deadline expired")
@@ -819,7 +837,7 @@ class ObserverCycle:
             response.raise_for_status()
         except RequestException as exc:
             response.close()
-            self.failure = exc
+            self._record_failure(exc)
             raise
 
 
@@ -856,7 +874,8 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
             response = super().send(request, stream, (connect, read), verify, cert, proxies)
             if not stream:
                 _ = response.content
-            self.cycle.remaining()
+            if getattr(response, "status_code", None) not in (401, 403):
+                self.cycle.remaining()
             return response
         except RequestException as exc:
             # Requests wraps a body socket timeout in ConnectionError after headers.
@@ -868,10 +887,11 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                         if time.monotonic() >= self.cycle.deadline
                         else "Observer response body timed out"
                     )
-                    self.cycle.failure = Timeout(msg)
-                    raise self.cycle.failure from exc
+                    to_exc = Timeout(msg)
+                    self.cycle._record_failure(to_exc)
+                    raise to_exc from exc
                 cause = cause.__cause__ or cause.__context__
-            self.cycle.failure = exc
+            self.cycle._record_failure(exc)
             raise
 
 
@@ -7705,12 +7725,6 @@ class ExtremeMoverScanner:
                 out_trades.append(tr)
             return out_trades
 
-        def _http_exc_status_code(exc: BaseException) -> int | None:
-            code = getattr(exc, "status_code", None)
-            if code is None:
-                code = getattr(getattr(exc, "response", None), "status_code", None)
-            return int(code) if isinstance(code, int) else None
-
         flat: list[Any] = []
         if len(unique_syms) == 1:
             flat.extend(_query_one(unique_syms[0]))
@@ -9074,10 +9088,7 @@ class ExtremeMoverScanner:
                 limit=limit,
             )
         except (APIError, OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
-            status_code = getattr(exc, "status_code", None)
-            if status_code is None:
-                status_code = getattr(getattr(exc, "response", None), "status_code", None)
-            if status_code in (401, 403) or time.monotonic() >= obs.deadline:
+            if _http_exc_status_code(exc) in (401, 403) or time.monotonic() >= obs.deadline:
                 raise
             if prior_failure is None:
                 obs.failure = None
@@ -10683,10 +10694,18 @@ class ExtremeMoverScanner:
                         stage="discovery",
                     )
                 )
+        trf_degraded = observer is not None and observer.status.get("trf") in (
+            "timeout",
+            "unavailable",
+        )
         feed_sources = (
-            (["alpaca_boats", "finra_trf_exchange_d"] if trf_stats else ["alpaca_boats"])
+            (
+                ["alpaca_boats", "finra_trf_exchange_d"]
+                if (trf_stats and not trf_degraded)
+                else ["alpaca_boats"]
+            )
             if feed == DataFeed.BOATS
-            else ["alpaca_sip", "finra_trf_exchange_d"]
+            else (["alpaca_sip"] if trf_degraded else ["alpaca_sip", "finra_trf_exchange_d"])
         )
         if opra_map:
             feed_sources.append("alpaca_opra_options")

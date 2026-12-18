@@ -19,6 +19,7 @@ from unittest.mock import patch
 import pytest
 from requests import Response, Session
 from requests.adapters import HTTPAdapter
+from requests.exceptions import ConnectionError as RequestsConnectionError
 from requests.exceptions import HTTPError, ReadTimeout, Timeout
 
 from tier0_sota.live import runner, scanner
@@ -415,6 +416,118 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     ):
         obs.call("sip", 10.0, lambda: sc._enrich_sip(["AAA", "BBB"], datetime.now(UTC)))
     assert auth_err.value.response is not None and auth_err.value.response.status_code == 403
+
+    # Mounted adapter + response hook: Timeout on "AAA" does not mask HTTP 401 on "BBB".
+    obs_adapt = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sess_adapt = Session()
+    sess_adapt.trust_env = False
+    data_adapt = SimpleNamespace(
+        _session=sess_adapt,
+        get_stock_trades=lambda req: sess_adapt.get(
+            f"https://fixture.invalid/trades/{req.symbol_or_symbols}"
+        ).json(),
+    )
+    obs_adapt.mount(data_adapt)
+    sc_adapt = scanner.ExtremeMoverScanner(
+        observer=obs_adapt,
+        pin_symbols=("AAA", "BBB"),
+        data_client=data_adapt,
+    )
+    bbb_in_flight = threading.Event()
+    aaa_started = threading.Event()
+
+    def _adapter_timeout_and_401(_self, request, *_a, **_kw):
+        if request.url.endswith("/BBB"):
+            bbb_in_flight.set()
+            aaa_started.wait(timeout=2.0)
+            wait_until = time.monotonic() + 2.0
+            while obs_adapt.failure is None and time.monotonic() < wait_until:
+                time.sleep(0.005)
+            resp_401 = Response()
+            resp_401.status_code = 401
+            resp_401.url = request.url
+            resp_401._content = b'{"message":"unauthorized"}'
+            resp_401._content_consumed = True
+            return resp_401
+        bbb_in_flight.wait(timeout=2.0)
+        aaa_started.set()
+        err = RequestsConnectionError("wrapped read timeout")
+        err.__cause__ = TimeoutError("read timed out")
+        raise err
+
+    with (
+        patch.object(
+            scanner.ExtremeMoverScanner,
+            "_fetch_bars_batched",
+            return_value={
+                "AAA": [SimpleNamespace(close=10.0)],
+                "BBB": [SimpleNamespace(close=20.0)],
+            },
+        ),
+        patch.object(HTTPAdapter, "send", _adapter_timeout_and_401),
+        patch.object(
+            scanner,
+            "fetch_stock_trades_paginated",
+            side_effect=lambda dc, req, **_kw: {req.symbol_or_symbols: dc.get_stock_trades(req)},
+        ),
+        pytest.raises(HTTPError) as adapt_err,
+    ):
+        obs_adapt.call("sip", 10.0, lambda: sc_adapt._enrich_sip(["AAA", "BBB"], datetime.now(UTC)))
+    assert adapt_err.value.response is not None and adapt_err.value.response.status_code == 401
+
+    # Degraded TRF timeout during scan excludes finra_trf_exchange_d from feed_sources.
+    obs_trf = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sc_trf = scanner.ExtremeMoverScanner(
+        observer=obs_trf,
+        pin_symbols=("NVDA",),
+        data_client=SimpleNamespace(get_stock_trades=lambda *_a, **_k: {}),
+        enable_sec_pit_catalysts=False,
+    )
+    now_trf = datetime.now(UTC)
+    bars_trf = {
+        "B00000": [
+            SimpleNamespace(
+                timestamp=now_trf - timedelta(minutes=28 - k),
+                open=10.0 + k * 0.05,
+                high=10.1 + k * 0.05,
+                low=9.9 + k * 0.05,
+                close=10.0 + (k + 1) * 0.05,
+                volume=20000.0,
+            )
+            for k in range(28)
+        ]
+    }
+    snaps_trf = {
+        "B00000": {
+            "symbol": "B00000",
+            "last_price": 11.4,
+            "dollar_vol": 2_500_000.0,
+            "spread_bps": 10.0,
+            "daily_change_pct": 14.0,
+        }
+    }
+    raw_trf = {
+        "B00000": {"price": 11.4, "move": 14.0, "volume": 5e6, "trade_count": 800, "tags": []}
+    }
+    with (
+        patch.object(scanner.ExtremeMoverScanner, "_discover_raw", return_value=raw_trf),
+        patch.object(
+            scanner.ExtremeMoverScanner,
+            "_sweep_full_market_movers",
+            return_value=([], [], {"universe_scanned": 1}, snaps_trf),
+        ),
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=bars_trf),
+        patch.object(
+            scanner.ExtremeMoverScanner,
+            "_fetch_trf_window",
+            side_effect=Timeout("Observer response body timed out"),
+        ),
+        patch.object(scanner.eng, "classify_us_equity_session_et", return_value="RTH"),
+    ):
+        doc_trf = sc_trf.scan(output_path=tmp_path / MOVERS)
+    assert obs_trf.status["trf"] == "timeout"
+    assert "alpaca_sip" in doc_trf["feed_sources"]
+    assert "finra_trf_exchange_d" not in doc_trf["feed_sources"]
 
 
 if __name__ == "__main__":

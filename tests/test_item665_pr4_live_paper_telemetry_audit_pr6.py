@@ -4048,6 +4048,7 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         )
         return 0
 
+    real_reconcile_fills = runner.reconcile_fills
     monkeypatch.setattr(runner, "reconcile_fills", _mock_reconcile)
     monkeypatch.setattr(runner, "refresh_markouts", lambda *_a, **_k: 0)
     monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
@@ -4100,6 +4101,8 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
     # Pass 2, and a Pass 2 transient timeout preserves Pass 1 progress without incrementing faults.
     pass_calls: dict[str, int] = {"ALPACA_PA1": 0, "ALPACA_PA2": 0, "ALPACA_PA3": 0}
     pass2_mode: list[str] = ["drain"]
+    pass1_remaining_lookups: list[int | None] = [None]
+    seen_pass2_lookups: list[int | None] = []
 
     def _catchup_reconcile(
         lane: paper_farm.AlpacaPaperLane,
@@ -4107,23 +4110,26 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         *,
         max_pages: int | None = None,
         deadline_mono: float | None = None,
+        max_lookups: int | None = None,
     ) -> int:
         assert max_pages == 2 and deadline_mono is not None
         pass_calls[lane.account] += 1
         if lane.account == "ALPACA_PA1" and pass_calls["ALPACA_PA1"] == 1:
-            runner._set_last_reconcile_outcome(
-                lane,
-                {
-                    "reconcile_clean": False,
-                    "backlog_remaining": True,
-                    "zero_progress_deferral": False,
-                    "reconcile_deferred_by_deadline": True,
-                    "reconcile_parked_fills_count": 0,
-                    "reconcile_caught_up": False,
-                    "error": None,
-                },
-            )
+            outcome_p1: dict[str, Any] = {
+                "reconcile_clean": False,
+                "backlog_remaining": True,
+                "zero_progress_deferral": False,
+                "reconcile_deferred_by_deadline": True,
+                "reconcile_parked_fills_count": 0,
+                "reconcile_caught_up": False,
+                "error": None,
+            }
+            if pass1_remaining_lookups[0] is not None:
+                outcome_p1["remaining_lookups"] = pass1_remaining_lookups[0]
+            runner._set_last_reconcile_outcome(lane, outcome_p1)
             return 2
+        if lane.account == "ALPACA_PA1" and pass_calls["ALPACA_PA1"] == 2:
+            seen_pass2_lookups.append(max_lookups)
         if lane.account == "ALPACA_PA1" and pass2_mode[0] == "timeout":
             exc = requests.exceptions.Timeout("Observer response body timed out")
             cycle.failure = exc
@@ -4143,6 +4149,21 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
                     "reconcile_parked_fills_count": 0,
                     "reconcile_caught_up": False,
                     "error": None,
+                },
+            )
+            return 0
+        if lane.account == "ALPACA_PA1" and pass2_mode[0] == "parked_fault":
+            runner._set_last_reconcile_outcome(
+                lane,
+                {
+                    "reconcile_clean": False,
+                    "backlog_remaining": False,
+                    "zero_progress_deferral": False,
+                    "reconcile_deferred_by_deadline": False,
+                    "reconcile_parked_fills_count": 1,
+                    "reconcile_exit_context_capped": 1,
+                    "reconcile_caught_up": True,
+                    "error": "unresolved_parked_fills=1",
                 },
             )
             return 0
@@ -4297,6 +4318,91 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         pa1_503 = json.loads(pa1.status_path.read_text())
         assert pa1_503["reconcile_status"] == "FAILING"
         assert pa1_503["reconcile_cycle_deferred_by_deadline"] is False
+
+        # Pass 2 returned reconciliation fault (parked_fault) also skips post-reconcile parity read.
+        parity_reads.clear()
+        pass_calls["ALPACA_PA1"] = 0
+        pass2_mode[0] = "parked_fault"
+        pa1.counters["reconcile_faults"] = 0
+        cycle_park = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_park.mount(client)
+        cycle_park.mount(shared_data)
+        cycle = cycle_park
+        cycle_park.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        assert parity_reads == []
+        pa1_park = json.loads(pa1.status_path.read_text())
+        assert pa1_park["reconcile_status"] == "FAILING"
+        assert pa1_park["reconcile_parked_fills_count"] == 1
+
+        # Pass 2 inherits remaining per-lane lookup quota (never resetting 32); 0 skips Pass 2.
+        seen_pass2_lookups.clear()
+        pass_calls["ALPACA_PA1"] = 0
+        pass2_mode[0] = "drain"
+        pass1_remaining_lookups[0] = 7
+        cycle_q7 = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_q7.mount(client)
+        cycle_q7.mount(shared_data)
+        cycle = cycle_q7
+        cycle_q7.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        assert seen_pass2_lookups == [7]
+
+        pass_calls["ALPACA_PA1"] = 0
+        pass1_remaining_lookups[0] = 0
+        cycle_q0 = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_q0.mount(client)
+        cycle_q0.mount(shared_data)
+        cycle = cycle_q0
+        cycle_q0.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 1
+        pa1_q0 = json.loads(pa1.status_path.read_text())
+        assert pa1_q0["reconcile_status"] == "UNVERIFIED"
+        assert pa1_q0["reconcile_cycle_deferred_by_deadline"] is True
+
+    # Real reconcile_fills stamps remaining_lookups into last_reconcile_outcome.
+    assert real_reconcile_fills(pa1, shared_data, max_lookups=5) == 0
+    real_out = runner.last_reconcile_outcome(pa1)
+    assert real_out is not None and real_out["remaining_lookups"] == 5
 
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(

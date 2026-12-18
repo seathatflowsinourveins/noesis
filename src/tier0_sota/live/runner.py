@@ -4382,6 +4382,9 @@ def reconcile_fills(
                     "reconcile_replaces_chain_limited": 0,
                     "reconcile_causal_filter_dropped": 0,
                     "reconcile_caught_up": False,
+                    "remaining_lookups": (
+                        max(0, int(max_lookups)) if max_lookups is not None else None
+                    ),
                     "error": (
                         f"unresolved_parked_fills={unresolved_parked_initial}"
                         if unresolved_parked_initial > 0
@@ -4439,6 +4442,9 @@ def reconcile_fills(
                     "reconcile_replaces_chain_limited": 0,
                     "reconcile_causal_filter_dropped": 0,
                     "reconcile_caught_up": False,
+                    "remaining_lookups": (
+                        max(0, int(max_lookups)) if max_lookups is not None else None
+                    ),
                     "error": (
                         f"unresolved_parked_fills={unresolved_parked_initial}"
                         if unresolved_parked_initial > 0
@@ -5218,6 +5224,9 @@ def reconcile_fills(
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "reconcile_caught_up": caught_up,
+                "remaining_lookups": (
+                    max(0, int(lookup_budget[0])) if lookup_budget is not None else None
+                ),
                 "error": deferral_reason,
             },
         )
@@ -5241,6 +5250,9 @@ def reconcile_fills(
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "reconcile_caught_up": caught_up,
+                "remaining_lookups": (
+                    max(0, int(lookup_budget[0])) if lookup_budget is not None else None
+                ),
                 "error": parked_err,
             },
         )
@@ -5258,6 +5270,9 @@ def reconcile_fills(
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "reconcile_caught_up": caught_up,
+                "remaining_lookups": (
+                    max(0, int(lookup_budget[0])) if lookup_budget is not None else None
+                ),
                 "error": None,
             },
         )
@@ -5275,6 +5290,9 @@ def reconcile_fills(
                 "reconcile_replaces_chain_limited": 0,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "reconcile_caught_up": caught_up,
+                "remaining_lookups": (
+                    max(0, int(lookup_budget[0])) if lookup_budget is not None else None
+                ),
                 "error": None,
             },
         )
@@ -5305,6 +5323,12 @@ def reconcile_fills(
                 lane.observe_paper_equity(
                     equity, observed_at, broker_id=str(getattr(account, "id", "") or "")
                 )
+        finally:
+            if lookup_budget is not None:
+                lookup_budget[0] = max(0, lookup_budget[0] - 1)
+                cur_outcome = last_reconcile_outcome(lane)
+                if cur_outcome is not None:
+                    cur_outcome["remaining_lookups"] = lookup_budget[0]
     return recorded
 
 
@@ -5484,6 +5508,27 @@ def _reconcile_lane_observation(
         if catchup_after_progress
         else 0
     )
+    prior_remaining_lookups: int | None = None
+    if catchup_after_progress and isinstance(prior_outcome, dict):
+        raw_remaining = prior_outcome.get("remaining_lookups")
+        if isinstance(raw_remaining, int) and not isinstance(raw_remaining, bool):
+            prior_remaining_lookups = max(0, raw_remaining)
+    if (
+        catchup_after_progress
+        and prior_outcome is not None
+        and prior_remaining_lookups is not None
+        and prior_remaining_lookups <= 0
+    ):
+        # Pass 1 already spent the per-lane lookup cap; preserve Pass 1 backlog state cleanly.
+        return (
+            None,
+            None,
+            int(prior_outcome.get("reconcile_parked_fills_count") or 0)
+            if "reconcile_parked_fills_count" in prior_outcome
+            else None,
+            False,
+            prior_outcome,
+        )
     lane_reconcile_clean: bool | None = True
     lane_reconcile_err: str | None = None
     lane_parked_count: int | None = None
@@ -5494,12 +5539,15 @@ def _reconcile_lane_observation(
     run_markouts = False
     try:
         with _clamp_observer_deadlines(lane_deadline, lane.trading_client, shared_data):
+            reconcile_kw: dict[str, Any] = {}
+            if prior_remaining_lookups is not None:
+                reconcile_kw["max_lookups"] = prior_remaining_lookups
             if lane_deadline is not None:
                 new_fills = reconcile_fills(
-                    lane, shared_data, max_pages=2, deadline_mono=lane_deadline
+                    lane, shared_data, max_pages=2, deadline_mono=lane_deadline, **reconcile_kw
                 )
             else:
-                new_fills = reconcile_fills(lane, shared_data)
+                new_fills = reconcile_fills(lane, shared_data, **reconcile_kw)
         reconcile_outcome = last_reconcile_outcome(lane)
         if reconcile_outcome is not None:
             if "reconcile_parked_fills_count" in reconcile_outcome:
@@ -5625,7 +5673,7 @@ def _drain_backlogged_lanes_under_deadline(
             refresh_tca_on_fills=refresh_tca_on_fills,
             catchup_after_progress=True,
         )
-        if handled_fault:
+        if handled_fault or lane_reconcile_clean is False:
             faulted_accts.add(acct)
         kwargs = pending_status_kwargs.get(acct)
         if kwargs is not None:
@@ -5717,6 +5765,7 @@ def _try_refresh_accounts_from_execution_manifests(
     lane_items = list(farm.lanes.items())
     pending_status_kwargs: dict[str, dict[str, Any]] = {}
     backlogged_lanes: list[tuple[str, AlpacaPaperLane]] = []
+    exec_handled_faults: set[str] = set()
     if publish and len(lane_items) > 1:
         rot_idx = _consume_reconcile_rotation_index(farm.manifest_dir, len(lane_items))
         lane_items = lane_items[rot_idx:] + lane_items[:rot_idx]
@@ -5754,9 +5803,10 @@ def _try_refresh_accounts_from_execution_manifests(
                 lane_deadline=lane_deadline,
                 run_parked_step=(lane_pos == total_lanes - 1),
             )
-            if (
-                not reconcile_handled_fault
-                and lane_reconcile_clean is None
+            if reconcile_handled_fault:
+                exec_handled_faults.add(acct)
+            elif (
+                lane_reconcile_clean is None
                 and isinstance(reconcile_outcome, dict)
                 and reconcile_outcome.get("backlog_remaining")
                 and not reconcile_outcome.get("zero_progress_deferral")
@@ -5774,7 +5824,7 @@ def _try_refresh_accounts_from_execution_manifests(
                 "publication_generation_id": publication_generation_id,
             }
     if publish:
-        _drain_backlogged_lanes_under_deadline(
+        pass2_faulted = _drain_backlogged_lanes_under_deadline(
             backlogged_lanes,
             pending_status_kwargs,
             shared_data=shared_data,
@@ -5787,7 +5837,11 @@ def _try_refresh_accounts_from_execution_manifests(
         # back-to-back publication with the performance manifest under one shared generation id.
         for acct, lane in lane_items:
             kwargs = dict(pending_status_kwargs[acct])
-            if _lane_has_flat_anchor(lane):
+            if (
+                _lane_has_flat_anchor(lane)
+                and acct not in exec_handled_faults
+                and acct not in pass2_faulted
+            ):
                 kwargs["inventory_parity"] = _observe_lane_inventory_parity(
                     lane,
                     _read_live_positions_for_parity(lane, shared_data),
