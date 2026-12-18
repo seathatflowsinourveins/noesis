@@ -201,7 +201,7 @@ _ISO_UTC_NS_RE: Final[re.Pattern[str]] = re.compile(
     r"(?:[.,](?P<frac>\d+))?(?P<tz>Z|z|[+-]\d{2}:?\d{2})$"
 )
 _MAX_EPOCH_NS: Final[int] = 9_999_999_999 * 1_000_000_000
-_MIN_EPOCH_NS: Final[int] = 1_000_000_000_000_000
+_MIN_EPOCH_NS: Final[int] = 1_000_000_000_000_000_000
 
 _NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _EPOCH_UTC: Final[datetime] = datetime(1970, 1, 1, tzinfo=UTC)
@@ -319,10 +319,11 @@ def _assert_no_symlink_path(path: Path, *, field_name: str) -> None:
 
 def _read_regular_file_bytes_nofollow(path: Path, *, field_name: str) -> bytes:
     """Read an existing regular file with O_NOFOLLOW + S_ISREG hygiene."""
-    _assert_no_symlink_path(path, field_name=field_name)
+    expanded = path.expanduser()
+    _assert_no_symlink_path(expanded, field_name=field_name)
     flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, flags)
+        fd = os.open(expanded, flags)
     except OSError as exc:
         raise CausalGuardViolationError(
             f"Unable to safely open {field_name} ({path}): {exc}"
@@ -4863,7 +4864,13 @@ def _load_forward_snapshots_with_meta(
             if row.get("price") is not None
             else (row.get("close") if row.get("close") is not None else row.get("last_price"))
         )
-        if not isinstance(raw_sym, str) or not raw_sym.strip() or ts_raw is None or px_raw is None:
+        eval_ns_raw = row.get("eval_ts_ns")
+        if (
+            not isinstance(raw_sym, str)
+            or not raw_sym.strip()
+            or (ts_raw is None and eval_ns_raw is None)
+            or px_raw is None
+        ):
             skipped_malformed += 1
             continue
         open_ts_raw = (
@@ -4883,24 +4890,26 @@ def _load_forward_snapshots_with_meta(
             if px_dec is None:
                 skipped_malformed += 1
                 continue
-            eval_dt = _parse_utc_dt(ts_raw, field_name="eval_ts_utc")
-            if row.get("eval_ts_ns") is not None:
+            if eval_ns_raw is not None or isinstance(ts_raw, int):
                 eval_dt, _ = _parse_exact_utc_dt_and_ns(
                     ts_raw,
                     field_name="eval_ts_utc",
-                    explicit_ns=row.get("eval_ts_ns"),
+                    explicit_ns=eval_ns_raw,
                 )
-            open_dt = (
-                _parse_utc_dt(open_ts_raw, field_name="bar_open_ts_utc")
-                if open_ts_raw is not None and open_ts_raw != ""
-                else None
-            )
-            if open_dt is not None and row.get("bar_open_ts_ns") is not None:
+            else:
+                eval_dt = _parse_utc_dt(ts_raw, field_name="eval_ts_utc")
+            open_ns_raw = row.get("bar_open_ts_ns")
+            open_dt: datetime | None
+            if open_ns_raw is not None or isinstance(open_ts_raw, int):
                 open_dt, _ = _parse_exact_utc_dt_and_ns(
                     open_ts_raw,
                     field_name="bar_open_ts_utc",
-                    explicit_ns=row.get("bar_open_ts_ns"),
+                    explicit_ns=open_ns_raw,
                 )
+            elif open_ts_raw is not None and open_ts_raw != "":
+                open_dt = _parse_utc_dt(open_ts_raw, field_name="bar_open_ts_utc")
+            else:
+                open_dt = None
             interval_sec = _parse_optional_int(
                 interval_raw, field_name="bar_interval_sec", min_value=1
             )
@@ -5241,8 +5250,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif not sys.stdin.isatty():
             stdin_text = sys.stdin.read().strip()
             if stdin_text:
-                if stdin_text.startswith("[") or stdin_text.startswith("{"):
-                    parsed_stdin = json.loads(stdin_text)
+                try:
+                    parsed_stdin: Any = json.loads(stdin_text)
+                except json.JSONDecodeError:
+                    jsonl_rows: list[Mapping[str, Any]] = []
+                    for line_no, ln in enumerate(stdin_text.splitlines(), start=1):
+                        if not ln.strip():
+                            continue
+                        try:
+                            line_obj = json.loads(ln)
+                        except json.JSONDecodeError as exc:
+                            raise CausalGuardViolationError(
+                                f"stdin snapshot JSONL line {line_no} is malformed JSON: {exc.msg}"
+                            ) from exc
+                        if not isinstance(line_obj, Mapping):
+                            raise CausalGuardViolationError(
+                                f"stdin snapshot JSONL line {line_no} must be a JSON object"
+                            ) from None
+                        jsonl_rows.append(line_obj)
+                    raw_records = jsonl_rows
+                else:
                     if isinstance(parsed_stdin, list):
                         raw_records = parsed_stdin
                     elif isinstance(parsed_stdin, Mapping):
@@ -5256,9 +5283,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                         )
                         raw_records = container if container is not None else [parsed_stdin]
                     else:
-                        raise CausalGuardViolationError("stdin snapshot payload must be JSON")
-                else:
-                    raw_records = [json.loads(ln) for ln in stdin_text.splitlines() if ln.strip()]
+                        raise CausalGuardViolationError(
+                            "stdin snapshot payload must be a JSON object, array, "
+                            "or snapshots container"
+                        )
             else:
                 movers_path = _resolve_manifest_file(
                     args.manifest_dir.expanduser().resolve(),

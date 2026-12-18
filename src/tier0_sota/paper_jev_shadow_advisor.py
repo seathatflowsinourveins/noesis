@@ -726,12 +726,9 @@ class PaperJevShadowDecision:
             or abstained != (len(ar) > 0)
         ):
             raise ValueError("Invalid action/abstained/abstention_reasons consistency")
-        if not causal and not (
-            "CAUSAL_LOOKAHEAD_CLOCK_VIOLATION" in ar or "SEALED_HOLDOUT_WINDOW_VIOLATION" in ar
-        ):
+        if not causal and not in_holdout and "CAUSAL_LOOKAHEAD_CLOCK_VIOLATION" not in ar:
             raise ValueError(
-                "Non-causal decision must cite CAUSAL_LOOKAHEAD_CLOCK_VIOLATION or "
-                "SEALED_HOLDOUT_WINDOW_VIOLATION"
+                "Non-causal out-of-holdout decision must cite CAUSAL_LOOKAHEAD_CLOCK_VIOLATION"
             )
         if in_holdout and (
             self.action != "NO_TRADE"

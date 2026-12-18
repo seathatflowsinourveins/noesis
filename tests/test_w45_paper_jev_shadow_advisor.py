@@ -208,6 +208,13 @@ def test_causal_lookahead_and_track_isolation() -> None:
         dec = adv.evaluate_signal(sig, env=ENV)
         assert dec.action == "NO_TRADE" and not dec.causal_pit_valid and dec.calibrated_prob is None
         assert "CAUSAL_LOOKAHEAD_CLOCK_VIOLATION" in dec.abstention_reasons and not called
+        # W77 ocr Fix 5: out-of-holdout lookahead can't be laundered via the holdout reason alone.
+        with pytest.raises(ValueError, match="CAUSAL_LOOKAHEAD_CLOCK_VIOLATION"):
+            dataclasses.replace(
+                dec,
+                abstention_reasons=("SEALED_HOLDOUT_WINDOW_VIOLATION",),
+                receipt_sha256="",
+            )
         with pytest.raises(ValueError, match="Causal lookahead"):
             adv.evaluate_signal(sig, strict_causal_raise=True, env=ENV)
     with pytest.raises(ValueError, match="timezone-aware"):
