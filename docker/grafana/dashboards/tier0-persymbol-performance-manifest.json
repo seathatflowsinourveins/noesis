@@ -159,7 +159,7 @@
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "fieldConfig": {
         "defaults": {
-          "unit": "bps",
+          "unit": "suffix: bps",
           "decimals": 2,
           "thresholds": {
             "mode": "absolute",
@@ -247,11 +247,13 @@
       "targets": [
         {
           "expr": "tier0_live_position_unprotected_shares{symbol=~\"$symbol\"}",
+          "instant": true,
           "legendFormat": "Unprotected {{symbol}} ({{side}})",
           "refId": "A"
         },
         {
           "expr": "tier0_live_position_qty{symbol=~\"$symbol\"} - tier0_live_position_ext_hours_protected_shares{symbol=~\"$symbol\"}",
+          "instant": true,
           "legendFormat": "Ext-Hours Uncovered {{symbol}} ({{side}})",
           "refId": "B"
         }
@@ -331,7 +333,7 @@
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "fieldConfig": {
         "defaults": {
-          "unit": "bps",
+          "unit": "suffix: bps",
           "decimals": 2,
           "thresholds": {
             "mode": "absolute",

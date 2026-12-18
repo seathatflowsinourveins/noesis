@@ -474,7 +474,10 @@ docker-up:
     fi
     if [[ -f "scripts/resolve_tailnet_host.py" && -n "$py_bin" ]]; then
       _ts_out="$("$py_bin" scripts/resolve_tailnet_host.py --format lines)"
-      mapfile -t _ts_resolved <<<"$_ts_out"
+      _ts_resolved=()
+      while IFS= read -r _ts_line || [[ -n "$_ts_line" ]]; do
+        _ts_resolved+=("$_ts_line")
+      done <<<"$_ts_out"
       ts_host="${_ts_resolved[0]}"
       ts_short="${_ts_resolved[1]}"
       ts_ip="${_ts_resolved[2]}"
@@ -495,7 +498,7 @@ docker-up:
         return 1
       fi
       local resolved
-      resolved="$(realpath -m -- "$target")"
+      resolved="$(realpath -m -- "$target" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$target")"
       local check_out check_status check_fs check_path
       check_out="$(awk -v t="$resolved" '
         function is_native(fs) {
@@ -554,7 +557,7 @@ docker-up:
     state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
     validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
     validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
-    if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
+    if [[ "$(realpath -m -- "$PWD" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$PWD")" != "$(realpath -m -- "$repo_root" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$repo_root")" ]]; then
       validate_native_data_root "COMPOSE_DOCKER_DIR" "${PWD}/docker"
     fi
     validate_native_data_root "TIER0_STATE_ROOT" "$state_root"
@@ -723,7 +726,10 @@ docker-restart svc:
     fi
     if [[ -f "scripts/resolve_tailnet_host.py" && -n "$py_bin" ]]; then
       _ts_out="$("$py_bin" scripts/resolve_tailnet_host.py --format lines)"
-      mapfile -t _ts_resolved <<<"$_ts_out"
+      _ts_resolved=()
+      while IFS= read -r _ts_line || [[ -n "$_ts_line" ]]; do
+        _ts_resolved+=("$_ts_line")
+      done <<<"$_ts_out"
       ts_host="${_ts_resolved[0]}"
       ts_short="${_ts_resolved[1]}"
       ts_ip="${_ts_resolved[2]}"
@@ -744,7 +750,7 @@ docker-restart svc:
         return 1
       fi
       local resolved
-      resolved="$(realpath -m -- "$target")"
+      resolved="$(realpath -m -- "$target" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$target")"
       local check_out check_status check_fs check_path
       check_out="$(awk -v t="$resolved" '
         function is_native(fs) {
@@ -803,7 +809,7 @@ docker-restart svc:
     state_root="${TIER0_STATE_ROOT:-$HOME/tier0-sota-state}"
     validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
     validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
-    if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
+    if [[ "$(realpath -m -- "$PWD" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$PWD")" != "$(realpath -m -- "$repo_root" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$repo_root")" ]]; then
       validate_native_data_root "COMPOSE_DOCKER_DIR" "${PWD}/docker"
     fi
     validate_native_data_root "TIER0_STATE_ROOT" "$state_root"
@@ -846,7 +852,7 @@ ibkr-up:
         return 1
       fi
       local resolved
-      resolved="$(realpath -m -- "$target")"
+      resolved="$(realpath -m -- "$target" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$target")"
       local check_out check_status check_fs check_path
       check_out="$(awk -v t="$resolved" '
         function is_native(fs) {
@@ -905,7 +911,7 @@ ibkr-up:
     data_root="$(realpath -m -- "$data_root")"
     validate_native_data_root "TIER0_REPO_ROOT" "$repo_root"
     validate_native_data_root "TIER0_REPO_ROOT/docker" "${repo_root}/docker"
-    if [[ "$(realpath -m -- "$PWD")" != "$(realpath -m -- "$repo_root")" ]]; then
+    if [[ "$(realpath -m -- "$PWD" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$PWD")" != "$(realpath -m -- "$repo_root" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$repo_root")" ]]; then
       validate_native_data_root "COMPOSE_DOCKER_DIR" "${PWD}/docker"
     fi
     validate_native_data_root "TIER0_DATA_ROOT" "$data_root"
@@ -1008,7 +1014,10 @@ finos-up:
     fi
     if [[ -f "${repo_root}/scripts/resolve_tailnet_host.py" && -n "$py_bin" ]]; then
       _ts_out="$("$py_bin" "${repo_root}/scripts/resolve_tailnet_host.py" --format lines)"
-      mapfile -t _ts_resolved <<<"$_ts_out"
+      _ts_resolved=()
+      while IFS= read -r _ts_line || [[ -n "$_ts_line" ]]; do
+        _ts_resolved+=("$_ts_line")
+      done <<<"$_ts_out"
       ts_host="${_ts_resolved[0]}"
       finos_cors="${_ts_resolved[3]}"
     fi
@@ -1204,7 +1213,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
         return 1
       fi
       local resolved
-      resolved="$(realpath -m -- "$target")"
+      resolved="$(realpath -m -- "$target" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$target")"
       local check_out check_status check_fs check_path
       check_out="$(awk -v t="$resolved" '
         function is_native(fs) {
@@ -1347,7 +1356,10 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     }
     if [[ -f "$repo/scripts/resolve_tailnet_host.py" ]] && command -v python3 >/dev/null 2>&1; then
       _ts_out="$(python3 "$repo/scripts/resolve_tailnet_host.py" --format lines)"
-      mapfile -t _ts_resolved <<<"$_ts_out"
+      _ts_resolved=()
+      while IFS= read -r _ts_line || [[ -n "$_ts_line" ]]; do
+        _ts_resolved+=("$_ts_line")
+      done <<<"$_ts_out"
       ts_host="${_ts_resolved[0]}"
       ts_short="${_ts_resolved[1]}"
       ts_ip="${_ts_resolved[2]}"
