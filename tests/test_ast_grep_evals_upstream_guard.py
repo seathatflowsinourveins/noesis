@@ -68,6 +68,16 @@ def test_live_evals_pass_ast_grep_scan() -> None:
             "no-banned-library-import-in-evals",
         ),
         (
+            "bad_backslash_multi_import_litellm.py",
+            "import os, \\\n    litellm\n",
+            "no-banned-library-import-in-evals",
+        ),
+        (
+            "bad_backslash_import_litellm.py",
+            "import \\\n    litellm\n",
+            "no-banned-library-import-in-evals",
+        ),
+        (
             "bad_langchain_from_import.py",
             "from langchain.chat_models import init_chat_model\n",
             "no-banned-library-import-in-evals",
