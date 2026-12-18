@@ -17,7 +17,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
-from requests import Response, Session
+from requests import Request, Response, Session
 from requests.adapters import HTTPAdapter
 from requests.exceptions import ChunkedEncodingError, HTTPError, ReadTimeout, SSLError, Timeout
 from requests.exceptions import ConnectionError as RequestsConnectionError
@@ -716,6 +716,89 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
             )
         assert obs_perm.status["sip"] == "unavailable"
         assert not runner._is_deferrable_reconcile_error(perm_exc)
+
+    # SSLError(response=503) & ChunkedEncodingError(response=429) stay non-transient too.
+    for code, cls in ((503, SSLError), (429, ChunkedEncodingError)):
+        attached_resp = Response()
+        attached_resp.status_code = code
+        attached_exc = cls(f"transport fail {code}", response=attached_resp)
+        assert not scanner._is_transient_trf_error(attached_exc)
+        assert not runner._is_deferrable_reconcile_error(attached_exc)
+
+    # Unrelated TimeoutError in __context__ never turns ChunkedEncodingError into Timeout.
+    obs_chunk = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sess_chunk = Session()
+    sess_chunk.trust_env = False
+    data_chunk = SimpleNamespace(
+        _session=sess_chunk,
+        get_stock_trades=lambda req: sess_chunk.get(
+            f"http://data.alpaca.markets/v2/stocks/trades?symbols={req.symbol_or_symbols}"
+        ).json(),
+    )
+    obs_chunk.mount(data_chunk)
+    adapter_chunk = sess_chunk.get_adapter("http://data.alpaca.markets")
+
+    def _real_send_with_chunk_ctx(_self, request, *_a, **_kw):
+        try:
+            raise TimeoutError("unrelated prior timeout")
+        except TimeoutError:
+            raise ChunkedEncodingError("malformed chunk XYZ")  # noqa: B904
+
+    with (
+        patch.object(HTTPAdapter, "send", _real_send_with_chunk_ctx),
+        pytest.raises(ChunkedEncodingError),
+    ):
+        adapter_chunk.send(Request("GET", "http://data.alpaca.markets/v2/stocks/trades").prepare())
+
+    # Concurrent _fetch_bars_batched prioritizes permanent 422 over chunk 1 Timeout.
+    syms_batched = [f"S{i:03d}" for i in range(45)]
+    obs_bars = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sc_bars = scanner.ExtremeMoverScanner(
+        observer=obs_bars,
+        pin_symbols=("S000",),
+        data_client=SimpleNamespace(get_stock_bars=lambda *_a, **_k: {}),
+    )
+    resp_bars_422 = Response()
+    resp_bars_422.status_code = 422
+
+    def _bars_timeout_plus_422(_dc, req, **_kw):
+        if "S000" in req.symbol_or_symbols:
+            raise Timeout("bar chunk timed out")
+        raise HTTPError("422 Unprocessable", response=resp_bars_422)
+
+    with (
+        patch.object(scanner, "fetch_stock_bars_paginated", side_effect=_bars_timeout_plus_422),
+        pytest.raises(HTTPError) as bars_err,
+    ):
+        obs_bars.call(
+            "sip",
+            5.0,
+            lambda: sc_bars._fetch_bars_batched(
+                syms_batched, datetime.now(UTC), scanner.DataFeed.SIP, chunk_size=25
+            ),
+        )
+    assert bars_err.value.response is not None and bars_err.value.response.status_code == 422
+
+    # Closed-session / empty TRF scan never advertises finra_trf_exchange_d.
+    with (
+        patch.object(scanner.ExtremeMoverScanner, "_discover_raw", return_value=raw_trf),
+        patch.object(
+            scanner.ExtremeMoverScanner,
+            "_sweep_full_market_movers",
+            return_value=([], [], {"universe_scanned": 1}, snaps_trf),
+        ),
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=bars_trf),
+        patch.object(scanner.eng, "classify_us_equity_session_et", return_value="CLOSED"),
+    ):
+        obs_closed = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+        sc_closed = scanner.ExtremeMoverScanner(
+            observer=obs_closed,
+            pin_symbols=("NVDA",),
+            data_client=SimpleNamespace(get_stock_trades=lambda *_a, **_k: {}),
+            enable_sec_pit_catalysts=False,
+        )
+        doc_closed = sc_closed.scan(output_path=tmp_path / MOVERS)
+    assert doc_closed["feed_sources"] == ["alpaca_sip"]
 
 
 if __name__ == "__main__":

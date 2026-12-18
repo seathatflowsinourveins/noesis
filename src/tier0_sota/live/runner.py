@@ -1530,10 +1530,10 @@ def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> boo
     (InvalidURL, MissingSchema, InvalidSchema, URLRequired, JSONDecodeError, etc.) stay
     strictly fail-closed.
     """
+    if any(cls.__name__ in {"SSLError", "ChunkedEncodingError"} for cls in type(exc).__mro__):
+        return False
     status = _http_status_code(exc)
     if status is None:
-        if any(cls.__name__ == "SSLError" for cls in type(exc).__mro__):
-            return False
         if isinstance(exc, (TimeoutError, ConnectionError)):
             return True
         return any(
@@ -5332,9 +5332,9 @@ def reconcile_fills(
         try:
             account = broker.get_account()
         except (APIError, ObserverRequestException, TimeoutError) as exc:
-            if _is_fail_closed_auth_error(exc):
+            if not _is_deferrable_markout_error(exc):
                 raise
-            _clear_handled_observer_failure(broker, prior_failures=prior_observer_failures)
+            _clear_handled_observer_failure(broker, prior_failures=prior_observer_failures, exc=exc)
             LOG.warning("Post-fill equity unavailable on %s (%s)", lane.account, type(exc).__name__)
         else:
             observed_at = datetime.now(UTC)

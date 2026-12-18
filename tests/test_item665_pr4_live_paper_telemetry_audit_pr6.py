@@ -4804,6 +4804,73 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         runner._refresh_markouts_best_effort(pa_acct, shared_data, time.monotonic() + 2.0)
         assert pa_acct.counters["markout_refresh_deferrals"] == prior_mk + 1
 
+    # Post-fill get_account() fails closed on HTTP 422, 404, ChunkedEncodingError, and SSLError.
+    for acct_idx, perm_acct_exc in enumerate(
+        (
+            _make_http_error(422),
+            _make_http_error(404),
+            requests.exceptions.ChunkedEncodingError("bad chunk"),
+            requests.exceptions.SSLError("cert failed"),
+        )
+    ):
+        perm_dir = tmp_path / f"post_fill_perm_{acct_idx}"
+        perm_dir.mkdir()
+
+        class _PostFillPermBroker(_PostFillAcctTimeoutBroker):
+            def __init__(self, exc_to_raise: BaseException, tag: int) -> None:
+                self._exc_to_raise = exc_to_raise
+                self._tag = tag
+
+            def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+                if params.get("page_token") == f"20261208161300::exec-perm-{self._tag}":
+                    return []
+                return [
+                    {
+                        "id": f"20261208161300::exec-perm-{self._tag}",
+                        "order_id": f"ord-postfill-perm-{self._tag}",
+                        "symbol": "NVDA",
+                        "side": "buy",
+                        "qty": "1",
+                        "cum_qty": "1",
+                        "price": "120.00",
+                        "transaction_time": now.isoformat(),
+                    }
+                ]
+
+            def get_account(self) -> Any:
+                raise self._exc_to_raise
+
+        pa_perm = paper_farm.AlpacaPaperLane(
+            account="ALPACA_PA1",
+            trading_client=_PostFillPermBroker(perm_acct_exc, acct_idx),
+            symbol_lock=paper_farm.CrossLaneSymbolLock(),
+            manifest_dir=perm_dir,
+            paper_only=True,
+            live_execution_enabled=False,
+        )
+        _seed_reconcile_decisions_db(
+            pa_perm.duckdb_path,
+            {
+                "cid-acct-dec": (
+                    "NVDA",
+                    "LONG",
+                    Decimal("120.00"),
+                    Decimal("120.00"),
+                    "RTH",
+                    "TREND_ALIGNED_LONG",
+                    Decimal("0.0"),
+                    Decimal("119.00"),
+                    now - timedelta(minutes=1),
+                )
+            },
+        )
+        with runner.open_bounded_duckdb(pa_perm.duckdb_path) as con_perm:
+            runner.ensure_tca_table(con_perm)
+            runner.ensure_wire_table(con_perm)
+            runner.ensure_parked_fills_table(con_perm)
+        with pytest.raises(type(perm_acct_exc)):
+            real_reconcile_fills(pa_perm, shared_data, max_lookups=5)
+
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(
     tmp_path: Path,

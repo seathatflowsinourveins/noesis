@@ -758,11 +758,11 @@ def _is_exempt_order_404(response: Response) -> bool:
 
 def _is_transient_trf_error(exc: BaseException) -> bool:
     """Return True only for transient TRF transport failures (Timeout/Connection/429/5xx)."""
+    if any(cls.__name__ in {"SSLError", "ChunkedEncodingError"} for cls in type(exc).__mro__):
+        return False
     status = _http_exc_status_code(exc)
     if status is not None:
         return status == 429 or 500 <= status <= 599
-    if any(cls.__name__ == "SSLError" for cls in type(exc).__mro__):
-        return False
     if isinstance(exc, (TimeoutError, ConnectionError)):
         return True
     return any(
@@ -770,6 +770,35 @@ def _is_transient_trf_error(exc: BaseException) -> bool:
         and cls.__module__.startswith("requests.")
         for cls in type(exc).__mro__
     )
+
+
+def _prioritized_worker_error(
+    errors: Sequence[BaseException], observer: ObserverCycle | None
+) -> BaseException | None:
+    """Return the highest-precedence worker failure (401/403 > non-transient > first)."""
+    if not errors:
+        return None
+    first_exc: BaseException = errors[0]
+    non_transient_exc: BaseException | None = None
+    auth_exc: BaseException | None = None
+    for exc in errors:
+        if auth_exc is None and _http_exc_status_code(exc) in (401, 403):
+            auth_exc = exc
+        if non_transient_exc is None and not _is_transient_trf_error(exc):
+            non_transient_exc = exc
+    if observer is not None:
+        with observer._failure_lock:
+            latched = observer.failure
+        if latched is not None:
+            if auth_exc is None and _http_exc_status_code(latched) in (401, 403):
+                auth_exc = latched
+            if non_transient_exc is None and not _is_transient_trf_error(latched):
+                non_transient_exc = latched
+    if auth_exc is not None:
+        return auth_exc
+    if non_transient_exc is not None:
+        return non_transient_exc
+    return first_exc
 
 
 class ObserverCycle:
@@ -919,10 +948,31 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
             elif not stream:
                 _ = response.content
         except RequestException as exc:
-            # Requests wraps a body socket timeout in ConnectionError after headers.
-            cause: BaseException | None = exc
-            while cause is not None:
-                if isinstance(cause, TimeoutError):
+            # Requests wraps body/connect timeouts in ConnectionError(ReadTimeoutError) or Timeout.
+            # Never reclassify SSLError, ChunkedEncodingError, or unrelated __context__ errors.
+            if _is_transient_trf_error(exc):
+                timeout_hit = isinstance(exc, Timeout)
+                if not timeout_hit:
+                    candidates: list[BaseException] = []
+                    if exc.__cause__ is not None:
+                        candidates.append(exc.__cause__)
+                    candidates.extend(arg for arg in exc.args if isinstance(arg, BaseException))
+                    seen_ids: set[int] = set()
+                    while candidates:
+                        cur = candidates.pop(0)
+                        if id(cur) in seen_ids:
+                            continue
+                        seen_ids.add(id(cur))
+                        if isinstance(cur, TimeoutError) or (
+                            "TimeoutError" in type(cur).__name__
+                            and type(cur).__module__.startswith("urllib3.")
+                        ):
+                            timeout_hit = True
+                            break
+                        if cur.__cause__ is not None:
+                            candidates.append(cur.__cause__)
+                        candidates.extend(arg for arg in cur.args if isinstance(arg, BaseException))
+                if timeout_hit:
                     msg = (
                         "Observer stage deadline expired"
                         if time.monotonic() >= self.cycle.deadline
@@ -931,7 +981,6 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                     to_exc = Timeout(msg)
                     self.cycle._record_failure(to_exc)
                     raise to_exc from exc
-                cause = cause.__cause__ or cause.__context__
             self.cycle._record_failure(exc)
             raise
         if perm_exc is not None:
@@ -7779,25 +7828,14 @@ class ExtremeMoverScanner:
             with ThreadPoolExecutor(max_workers=min(8, len(unique_syms))) as pool:
                 futs = [pool.submit(_query_one, sym) for sym in unique_syms]
                 batches: list[list[Any]] = []
-                first_exc: BaseException | None = None
-                auth_exc: BaseException | None = None
-                non_transient_exc: BaseException | None = None
+                errors: list[BaseException] = []
                 for fut in futs:
                     try:
                         batches.append(fut.result())
                     except BaseException as exc:
-                        if first_exc is None:
-                            first_exc = exc
-                        if auth_exc is None and _http_exc_status_code(exc) in (401, 403):
-                            auth_exc = exc
-                        if non_transient_exc is None and not _is_transient_trf_error(exc):
-                            non_transient_exc = exc
-                if auth_exc is not None:
-                    raise auth_exc
-                if non_transient_exc is not None:
-                    raise non_transient_exc
-                if first_exc is not None:
-                    raise first_exc
+                        errors.append(exc)
+                if (worker_exc := _prioritized_worker_error(errors, self.observer)) is not None:
+                    raise worker_exc
                 for batch in batches:
                     flat.extend(batch)
         agg = aggregate_finra_trf_ratios(flat)
@@ -7865,8 +7903,15 @@ class ExtremeMoverScanner:
         chunks = [req_syms[i : i + chunk_size] for i in range(0, len(req_syms), chunk_size)]
         merged: dict[str, list[Any]] = {}
         with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
-            for part in pool.map(_one_chunk, chunks):
-                merged.update(part)
+            futs = [pool.submit(_one_chunk, chunk) for chunk in chunks]
+            errors: list[BaseException] = []
+            for fut in futs:
+                try:
+                    merged.update(fut.result())
+                except BaseException as exc:
+                    errors.append(exc)
+            if (worker_exc := _prioritized_worker_error(errors, self.observer)) is not None:
+                raise worker_exc
         return attest_closed_historical_1m_bars(merged, now_utc=now_utc, feed=feed)
 
     def _fetch_regime_warmup_bars(
@@ -10768,14 +10813,11 @@ class ExtremeMoverScanner:
             "timeout",
             "unavailable",
         )
+        primary_source = "alpaca_boats" if feed == DataFeed.BOATS else "alpaca_sip"
         feed_sources = (
-            (
-                ["alpaca_boats", "finra_trf_exchange_d"]
-                if (trf_stats and not trf_degraded)
-                else ["alpaca_boats"]
-            )
-            if feed == DataFeed.BOATS
-            else (["alpaca_sip"] if trf_degraded else ["alpaca_sip", "finra_trf_exchange_d"])
+            [primary_source, "finra_trf_exchange_d"]
+            if (bool(trf_stats) and not trf_degraded)
+            else [primary_source]
         )
         if opra_map:
             feed_sources.append("alpaca_opra_options")
