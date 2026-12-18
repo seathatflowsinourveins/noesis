@@ -7163,3 +7163,225 @@ def test_w7_r8_p2_03_epoch_millisecond_quote_and_ts_utc_ms_supported(tmp_path: P
     assert "MSOK" in ctx_map
     assert len(snaps) == 1 and snaps[0].eval_ts_ns == quote_ms * 1_000_000
     assert ctx_map["MSOK"].observations[0].obs_ts_ns == quote_ms * 1_000_000
+
+
+# ---------------------------------------------------------------------------
+# Wave 7 Sentinel R9 post-alert regressions (P1-05 bridge, P1-06 float, P1-07 aliases)
+# ---------------------------------------------------------------------------
+
+
+def test_w7_r9_p1_05_real_bridge_delayed_staging_accepted_while_backdated_rejected(
+    tmp_path: Path,
+) -> None:
+    """R9 P1-05: Real bridge presets (`ts_utc_ms` <= `staged_at_utc`) pass; backdating rejects."""
+    bar_close_ms = 1_790_870_280_000  # 2026-10-01T15:58:00Z
+    bar_close_ns = bar_close_ms * 1_000_000
+    delayed_staged_iso = "2026-10-01T15:58:02.250000+00:00"
+    delayed_staged_ns = bar_close_ns + 2_250_000_000
+    backdated_staged_iso = "2026-10-01T15:57:59.999999+00:00"
+
+    staged_path = tmp_path / "r9_bridge_presets.json"
+    staged_path.write_text(
+        json.dumps(
+            {
+                "presets": [
+                    {
+                        "alert_id": "bridge_delayed_ok",
+                        "symbol": "BRDG",
+                        "side": "BUY",
+                        "ts_utc_ms": bar_close_ms,
+                        "staged_at_utc": delayed_staged_iso,
+                        "trigger_price": "100.00",
+                        "stop_price": "98.00",
+                    },
+                    {
+                        "alert_id": "bridge_backdated_bad",
+                        "symbol": "BACK",
+                        "side": "BUY",
+                        "ts_utc_ms": bar_close_ms,
+                        "staged_at_utc": backdated_staged_iso,
+                        "trigger_price": "100.00",
+                        "stop_price": "98.00",
+                    },
+                    {
+                        "alert_id": "group_a_disagree_bad",
+                        "symbol": "GRPA",
+                        "side": "BUY",
+                        "ts_utc_ms": bar_close_ms,
+                        "alert_ts_ns": bar_close_ns + 1,
+                        "staged_at_utc": delayed_staged_iso,
+                        "trigger_price": "100.00",
+                        "stop_price": "98.00",
+                    },
+                    {
+                        "alert_id": "group_b_disagree_bad",
+                        "symbol": "GRPB",
+                        "side": "BUY",
+                        "ts_utc_ms": bar_close_ms,
+                        "staged_at_utc": delayed_staged_iso,
+                        "staged_at_ns": delayed_staged_ns + 1,
+                        "trigger_price": "100.00",
+                        "stop_price": "98.00",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    alerts, meta = pam._ingest_staged_presets_json(staged_path, {})
+    assert [a.alert_id for a in alerts] == ["bridge_delayed_ok"]
+    assert alerts[0].alert_ts_ns == delayed_staged_ns
+    assert meta["skipped_reasons"].get("invalid_timestamp") == 3
+
+    # Grand-rank embedded real bridge preset with delayed staging also passes cleanly
+    gr_path = tmp_path / "r9_grand_rank.json"
+    gr_path.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-10-01T16:00:00Z",
+                "alerts": [
+                    {
+                        "symbol": "BRDG",
+                        "payload": {
+                            "alert_id": "gr_bridge_delayed_ok",
+                            "symbol": "BRDG",
+                            "side": "BUY",
+                            "ts_utc_ms": bar_close_ms,
+                            "staged_at_utc": delayed_staged_iso,
+                            "trigger_price": "100.00",
+                            "stop_price": "98.00",
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    gr_alerts, gr_meta = pam._ingest_grand_rank_alerts(gr_path, {})
+    assert [a.alert_id for a in gr_alerts] == ["gr_bridge_delayed_ok"]
+    assert gr_alerts[0].alert_ts_ns == delayed_staged_ns
+    assert gr_meta["skipped_malformed_rows"] == 0
+
+
+def test_w7_r9_p1_06_float_timestamps_rejected_fail_closed(tmp_path: Path) -> None:
+    """R9 P1-06: Float timestamps (e.g. 1797436680.0000002) MUST fail closed everywhere."""
+    bad_float = 1797436680.0000002
+    with pytest.raises(pam.CausalGuardViolationError, match="float"):
+        pam._parse_utc_dt(cast(Any, bad_float), field_name="probe")
+    with pytest.raises(pam.CausalGuardViolationError, match="float"):
+        pam._parse_utc_dt_and_ns(bad_float, field_name="probe")
+    with pytest.raises(pam.CausalGuardViolationError, match="float"):
+        pam._parse_exact_utc_dt_and_ns(bad_float, field_name="probe", allow_epoch_ms=True)
+
+    staged_path = tmp_path / "r9_float_staged.json"
+    staged_path.write_text(
+        json.dumps(
+            {
+                "presets": [
+                    {
+                        "alert_id": "float_staged",
+                        "symbol": "FLT1",
+                        "side": "LONG",
+                        "staged_at_utc": bad_float,
+                        "trigger_price": "50.00",
+                    },
+                    {
+                        "alert_id": "float_alert_utc",
+                        "symbol": "FLT2",
+                        "side": "LONG",
+                        "alert_ts_utc": bad_float,
+                        "trigger_price": "50.00",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    alerts, meta = pam._ingest_staged_presets_json(staged_path, {})
+    assert alerts == []
+    assert meta["skipped_reasons"].get("invalid_timestamp") == 2
+
+    fwd_path = tmp_path / "r9_float_fwd.jsonl"
+    fwd_path.write_text(
+        json.dumps({"symbol": "FLT1", "eval_ts_utc": bad_float, "price": "51.00"}) + "\n",
+        encoding="utf-8",
+    )
+    snaps, fmeta = pam._load_forward_snapshots_with_meta(fwd_path)
+    assert snaps == []
+    assert fmeta["skipped_malformed_rows"] == 1
+
+
+def test_w7_r9_p1_07_movers_manifest_checks_all_timestamp_aliases(tmp_path: Path) -> None:
+    """R9 P1-07: Movers & snapshots check ALL timestamp aliases (no +1 ns future masking)."""
+    movers_path = tmp_path / "r9_movers_aliases.json"
+    movers_path.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-10-01T16:00:00Z",
+                "full_market_top_movers": [
+                    {
+                        "symbol": "FUTURE1NS",
+                        "last_price": "101.00",
+                        "quote_ts_utc": "2026-10-01T15:58:00Z",
+                        "price_ts_utc": "2026-10-01T15:58:00.000000001Z",
+                    },
+                    {
+                        "symbol": "BADALIAS",
+                        "last_price": "101.00",
+                        "quote_ts_utc": "2026-10-01T15:58:00Z",
+                        "price_ts_utc": "not-a-timestamp",
+                    },
+                    {
+                        "symbol": "AGREEOK",
+                        "last_price": "102.00",
+                        "quote_ts_utc": "2026-10-01T15:58:00Z",
+                        "price_ts_utc": "2026-10-01T15:58:00+00:00",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_map, snaps, meta = pam._parse_movers_manifest(movers_path, grading_mode="FIT_PREWALL")
+    assert meta["malformed_rows_quarantined"] == 2
+    assert list(ctx_map.keys()) == ["AGREEOK"]
+    assert [s.symbol for s in snaps] == ["AGREEOK"]
+
+    # Sealed-holdout alias MUST raise temporal wall violation (never masked as quarantine!)
+    holdout_movers = tmp_path / "r9_movers_holdout_alias.json"
+    holdout_movers.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-10-01T16:00:00Z",
+                "full_market_top_movers": [
+                    {
+                        "symbol": "LEAKH",
+                        "last_price": "101.00",
+                        "quote_ts_utc": "2026-10-01T15:58:00Z",
+                        "price_ts_utc": "2026-10-02T00:00:00.000000001Z",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(pam.HoldoutLeakageError):
+        pam._parse_movers_manifest(holdout_movers, grading_mode="FIT_PREWALL")
+
+    # Forward snapshots also reject disagreeing eval_ts_utc vs bar_close_utc aliases
+    fwd_alias = tmp_path / "r9_fwd_alias.jsonl"
+    fwd_alias.write_text(
+        json.dumps(
+            {
+                "symbol": "ALSN",
+                "eval_ts_utc": "2026-10-01T15:58:00Z",
+                "bar_close_utc": "2026-10-01T15:58:00.000000001Z",
+                "price": "105.00",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    fwd_snaps, fwd_meta = pam._load_forward_snapshots_with_meta(fwd_alias)
+    assert fwd_snaps == []
+    assert fwd_meta["skipped_malformed_rows"] == 1
