@@ -2175,7 +2175,14 @@ def _stage_minimal_order_preset(
             break
     if isinstance(raw_px, bool):
         raise ValueError(f"Invalid reference price: {raw_px!r}")
-    from tier0_sota.tv.bridge import _preflight_numeric_token
+    import time
+
+    from tier0_sota.tv.bridge import (
+        _format_decimal_hash_token,
+        _preflight_numeric_token,
+        _require_affirmative_short_borrow,
+        _require_float_roundtrip_exact,
+    )
 
     _preflight_numeric_token(raw_px, label="reference price", allow_zero=False)
     for _mkey, _az in (
@@ -2189,6 +2196,7 @@ def _stage_minimal_order_preset(
     ref_px = Decimal(str(raw_px))
     if not ref_px.is_finite() or ref_px <= Decimal("0"):
         raise ValueError(f"Invalid reference price: {raw_px!r}")
+    _require_float_roundtrip_exact(ref_px, "reference price")
 
     contract = validate_session_preset_contract(
         session=src.get("session"),
@@ -2222,10 +2230,9 @@ def _stage_minimal_order_preset(
         w_path = DEFAULT_WATCHLIST_PATH if watchlist_path is None else Path(watchlist_path)
         wl_data = _load_watchlist_manifest(w_path)
         wl_entry = _lookup_watchlist_entry(wl_data, sym)
-        if wl_entry is not None and (
-            not wl_entry.get("shortable", True) or not wl_entry.get("easy_to_borrow", True)
-        ):
-            raise ValueError(f"SELL preset rejected by watchlist borrow gate for {sym}")
+        _require_affirmative_short_borrow(
+            sym, venue=vu, wl_entry=wl_entry, now_ms=time.time_ns() // 1_000_000
+        )
 
     raw_cd = src.get("reentry_cooldown_secs", 60)
     if isinstance(raw_cd, bool) or type(raw_cd) is not int:
@@ -2349,9 +2356,11 @@ def _stage_minimal_order_preset(
         )
         if v is not None
     }
+    _require_float_roundtrip_exact(eff_stop_d, "stop_price")
     digest_src = (
         f"minimal:{sym}:{explicit_ts_ms or 0}:{out_side}:{prof.session}:{resolved_vp}:"
-        f"{Decimal(str(float(ref_px)))}:{Decimal(str(float(eff_stop_d)))}:{req_sched}:{collar}"
+        f"{_format_decimal_hash_token(ref_px)}:{_format_decimal_hash_token(eff_stop_d)}:"
+        f"{req_sched}:{collar}"
     )
     alert_id = hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16]
     norm_preset: dict[str, Any] = {

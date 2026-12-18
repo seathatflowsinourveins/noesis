@@ -1230,21 +1230,20 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
     batch_dir.mkdir()
     batch_staged = batch_dir / "staged_tv_presets.json"
     bad_second = {**valid_existing, "alert_id": "c" * 16, "symbol": "MSFT"}
-    with monkeypatch.context() as mp:
-        orig_persist = bridge.persist_tv_presets_duckdb
-
-        def _fail_second(db_p: pathlib.Path, rows: Any, **kw: Any) -> None:
-            if len(rows) >= 2:
-                raise ValueError("simulated second-row DuckDB failure")
-            orig_persist(db_p, rows, **kw)
-
-        mp.setattr(bridge, "persist_tv_presets_duckdb", _fail_second)
-        with pytest.raises(ValueError, match="second-row DuckDB failure"):
-            bridge._persist_staged_preset_batch_locked(
-                batch_staged, [valid_existing, bad_second], source="tv_bridge"
-            )
-    assert not (batch_dir / "tv_half_auto_audit.duckdb").exists()
+    batch_db = batch_dir / "tv_half_auto_audit.duckdb"
+    # Fail inside the DuckDB transaction (after INSERT executemany) to prove SQL ROLLBACK
+    (batch_dir / "tv_staged_presets.parquet").mkdir()
+    with pytest.raises(OSError):
+        bridge._persist_staged_preset_batch_locked(
+            batch_staged, [valid_existing, bad_second], source="tv_bridge"
+        )
     assert not batch_staged.exists()
+    if batch_db.exists():
+        import duckdb as _duck_rb
+
+        with _duck_rb.connect(str(batch_db), read_only=True) as rb_conn:
+            rb_row = rb_conn.execute("SELECT COUNT(*) FROM tv_staged_presets").fetchone()
+            assert rb_row is not None and rb_row[0] == 0
 
     # (R4-P1-6) resolve_or_stage_symbol_alert refuses forged alert_id, IBKR_LIVE_3000, loose stop.
     reuse_dir = tmp_path / "r4_reuse_guard"
@@ -1254,10 +1253,22 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
 
     now_ms_r = int(time.time() * 1000)
     fresh_ms_r = now_ms_r - (now_ms_r % 60_000)
+
+    def _rehash_row(r: dict[str, Any]) -> dict[str, Any]:
+        tp_t = bridge._format_decimal_hash_token(Decimal(str(r["trigger_price"])))
+        sp_t = bridge._format_decimal_hash_token(Decimal(str(r["stop_price"])))
+        dsrc = (
+            f"{r['symbol']}:{r['ts_utc_ms']}:{r['side']}:{r['session']}:"
+            f"{tp_t}:{sp_t}:{r['trailing_schedule']}"
+        )
+        return {**r, "alert_id": hashlib.sha256(dsrc.encode("utf-8")).hexdigest()[:16]}
+
     for forged_row in (
         {**valid_existing, "alert_id": "f" * 16, "ts_utc_ms": fresh_ms_r},
-        {**valid_existing, "venue_profile": "IBKR_LIVE_3000", "ts_utc_ms": fresh_ms_r},
-        {**valid_existing, "trigger_price": 140.0, "stop_price": 1.001, "ts_utc_ms": fresh_ms_r},
+        _rehash_row({**valid_existing, "venue_profile": "IBKR_LIVE_3000", "ts_utc_ms": fresh_ms_r}),
+        _rehash_row(
+            {**valid_existing, "trigger_price": 140.0, "stop_price": 1.001, "ts_utc_ms": fresh_ms_r}
+        ),
     ):
         reuse_staged.write_text(
             json.dumps(
@@ -1368,10 +1379,11 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
         staged_calls.append(dict(item))
         return {"alert_id": "0123456789abcdef", "symbol": "NVDA", "semi_auto_confirmed": False}
 
-    monkeypatch.setattr(bridge, "ingest_alerts_file", _forbid_reopen)
-    monkeypatch.setattr(bridge, "stage_tv_alert_preset", _fake_stage)
-    bridge.main(["--ingest-file", str(stageable_file), "--staged-path", str(staged_file)])
-    out_file_stage = json.loads(capsys.readouterr().out)
+    with monkeypatch.context() as mp_stage:
+        mp_stage.setattr(bridge, "ingest_alerts_file", _forbid_reopen)
+        mp_stage.setattr(bridge, "stage_tv_alert_preset", _fake_stage)
+        bridge.main(["--ingest-file", str(stageable_file), "--staged-path", str(staged_file)])
+        out_file_stage = json.loads(capsys.readouterr().out)
     assert out_file_stage["ok"] is True
     assert out_file_stage["staged_count"] == 1
     assert staged_calls == [stageable_item]
@@ -1396,13 +1408,14 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
         resolve_symbol=None,
         stage_first_hint_top=None,
     )
-    monkeypatch.setattr(
-        argparse.ArgumentParser,
-        "parse_args",
-        lambda _self, _argv=None: empty_ns,
-    )
-    with pytest.raises(ValueError, match="No bridge action flag specified"):
-        bridge.main([])
+    with monkeypatch.context() as mp_empty:
+        mp_empty.setattr(
+            argparse.ArgumentParser,
+            "parse_args",
+            lambda _self, _argv=None: empty_ns,
+        )
+        with pytest.raises(ValueError, match="No bridge action flag specified"):
+            bridge.main([])
 
     # Round 5 PR #515 regressions (12 P1 + 4 P2, folded into existing node_id -> 0 duration drift)
     # R5-P1-1 + R5-P2-4: manifest["alerts"][i]["payload"] keeps Decimal + limit_collar_bps
@@ -1429,6 +1442,22 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
     assert str(col_val) == "50.0000000000000000000001"
     with pytest.raises(ValueError, match="limit_collar_bps"):
         bridge.validate_tv_alert_payload(parsed_man["alerts"][0]["payload"])
+    tiny_collar_wire = {
+        **real_alert,
+        "session": "RTH",
+        "order_type": "STOP_MARKET",
+        "limit_collar_bps": Decimal("1e-21"),
+        "calibrated_category": "EARLY_EP_MOMENTUM_BURST",
+    }
+    with pytest.raises(ValueError, match="limit_collar_bps"):
+        bridge._validate_governed_publisher_wire(
+            tiny_collar_wire,
+            symbol=real_alert["symbol"],
+            side="BUY",
+            bar_close_utc_ms=real_alert["ts_utc_ms"],
+            alert_type="EARLY_EP_MOMENTUM_BURST",
+            paper_route="IBKR_PAPER_4002",
+        )
 
     # R5-P1-2: Decision-11 publisher wire rejects BUY stop >= trigger and SELL stop <= trigger
     bad_wire = {
@@ -1471,6 +1500,32 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
     _a_ids2, _ar_ids2, pend_ids2 = bridge._load_audit_staged_state(rec_db)
     assert pend_ids2 == set()
     assert rec_staged.is_file()
+
+    # R5 P1-02: interrupted replacement with SAME alert_id (JSON=IBKR, DB+pending=ALPACA)
+    # is NOT cleared by unrelated staging and Decision-11 retry republishes ALPACA into JSON!
+    alp_row = bridge.validate_tv_alert_payload(
+        {**real_alert, "venue": "ALPACA", "venue_profile": "ALPACA_PAPER_200"},
+        venue="ALPACA",
+    )
+    alp_row["alert_id"] = valid_existing["alert_id"]
+    other_row = bridge.validate_tv_alert_payload({**real_alert, "symbol": "AMD"}, venue="IBKR")
+    bridge.persist_tv_presets_duckdb(
+        rec_db,
+        [alp_row],
+        source="tv_decision11_intake",
+        pending_publication_alert_ids=[alp_row["alert_id"]],
+    )
+    bridge._persist_staged_preset_batch_locked(rec_staged, [other_row], source="tv_bridge")
+    _a3, _ar3, pend3 = bridge._load_audit_staged_state(rec_db)
+    assert alp_row["alert_id"] in pend3
+    d11_repub = bridge._stage_validated_decision11_batch(
+        [({"outcome": "ACCEPTED_FIRST_RECEIPT", "actionable_preset_emitted": True}, alp_row)],
+        staged_path=rec_staged,
+    )
+    assert len(d11_repub) == 1
+    repaired_doc = json.loads(rec_staged.read_text(encoding="utf-8"))
+    by_aid_rep = {p["alert_id"]: p for p in repaired_doc["presets"]}
+    assert by_aid_rep[alp_row["alert_id"]]["venue"] == "ALPACA"
 
     # R5-P1-4 + P1-6: prune checks prior store BEFORE DuckDB (contracts/dups/qty)
     prune_tamper_dir = tmp_path / "r5_prune_tamper"
@@ -1573,7 +1628,8 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
             status="ACTIVE_STAGED",
         )
 
-    # R5-P1-8: Minimal entry_limit_base preset reloads cleanly from staged_tv_presets.json
+    # R5-P1-7/8 + P2-06: Genuine minimal RTH IBKR preset (ref=10.003 -> entry=10.00, stop=9.80,
+    # where |10.003 - 9.80| > 2% trigger but |10.00 - 9.80| <= 2% limit) reloads & prunes!
     min_dir = tmp_path / "r5_min_reload"
     min_dir.mkdir()
     min_staged = min_dir / "staged_tv_presets.json"
@@ -1584,18 +1640,18 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
         "qty": 1,
         "venue": "IBKR",
         "venue_profile": "IBKR_PAPER_4002",
-        "session": "OVERNIGHT",
-        "order_type": "STOP_LIMIT",
-        "trigger_price": 100.0,
-        "stop_price": 98.49,
-        "limit_collar_bps": 50.0,
+        "session": "RTH",
+        "order_type": "STOP_MARKET",
+        "trigger_price": 10.003,
+        "stop_price": 9.80,
+        "limit_collar_bps": 0.0,
         "trailing_schedule": "baseline",
         "natr_pct": 0.02,
         "semi_auto_confirmed": False,
         "session_order_presets": {
-            "OVERNIGHT": {
-                "entry_limit_price": 100.50,
-                "initial_stop_price": 98.49,
+            "RTH": {
+                "entry_limit_price": 10.00,
+                "initial_stop_price": 9.80,
             }
         },
     }
@@ -1604,6 +1660,10 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
     )
     loaded_p, _loaded_c = bridge._load_and_validate_existing_staged_store(min_staged)
     assert min_row["alert_id"] in loaded_p
+    prune_min = bridge.prune_and_archive_staged_presets(
+        staged_path=min_staged, active_session="RTH"
+    )
+    assert prune_min["kept_count"] == 1
 
     # R5-P1-9: Zero-alert held clock must match source_scan digest & reject future receiver clock
     zero_dir = tmp_path / "r5_zero_alert"
@@ -1667,6 +1727,105 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
                 },
                 now_utc=dt.datetime(2026, 12, 18, 15, 1, 0, tzinfo=dt.UTC),
             )
+    # R5 P1-13: separate source freshness vs pub age, enforce scan <= pub <= recv <= now
+    scan_dt_z = dt.datetime(2026, 12, 18, 15, 0, 0, tzinfo=dt.UTC)
+    scan_ns_z = int(scan_dt_z.timestamp() * 1_000_000_000)
+    zero_movers_ok = zero_dir / "movers_ok.json"
+    zero_movers_ok.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": scan_dt_z.isoformat(),
+                "entries": [],
+                "scan_clock_evidence": {
+                    "observer_id": "prod",
+                    "wall_utc": scan_dt_z.isoformat(),
+                    "wall_ns": scan_ns_z,
+                    "generated_at_utc": scan_dt_z.isoformat(),
+                    "scan_code_digest": "e" * 64,
+                    "boot_id": "b1",
+                    "boottime_ns": 1_000_000_000,
+                    "monotonic_ns": 1_000_000_000,
+                    "clock_resolution_us": 2,
+                    "timebase_id": "tb1",
+                    "host_clock_read": True,
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    zero_m_ok_sha = hashlib.sha256(zero_movers_ok.read_bytes()).hexdigest()
+    zero_pub_late = zero_dir / "pub_late.json"
+    zero_pub_late_doc = {
+        "schema_version": "tier0.tv-alert-publication.v1",
+        "publication": {"published_at_utc": "2026-12-18T15:02:30+00:00", "max_age_secs": 60},
+        "source_scan": {
+            "source_file_sha256": zero_m_ok_sha,
+            "scan_generated_at_utc": scan_dt_z.isoformat(),
+            "scan_code_digest": "e" * 64,
+        },
+        "alerts": [],
+    }
+    zero_pub_late.write_text(json.dumps(zero_pub_late_doc), encoding="utf-8")
+    with monkeypatch.context() as mp:
+        mp.setattr(bridge, "_verify_alert_manifest_receipt", lambda *a, **kw: zero_pub_late_doc)
+        # Valid causal order scan(00s) <= pub(150s) <= recv(151s) < now(165s) accepted!
+        rc_mod = bridge._rc
+        offset_ev_z = rc_mod.ClockOffsetEvidence(
+            bound_evidence_kind=rc_mod.BOUND_KIND_PAIRED_TWO_WAY_EXCHANGE,
+            bound_provenance="ptp-two-way-paired-exchange",
+            bound_record_sha256="f" * 64,
+            measurement_start_utc="2026-12-18T14:55:00+00:00",
+            measurement_end_utc="2026-12-18T14:55:01+00:00",
+            bound_valid_from_utc="2026-12-18T14:55:00+00:00",
+            bound_valid_until_utc="2026-12-18T15:10:00+00:00",
+            bound_validity_clock="observer_wall_utc",
+            includes_drift_and_resolution=True,
+            offset_lo_us=-500,
+            offset_hi_us=500,
+        )
+        recv_ok_dt = dt.datetime(2026, 12, 18, 15, 2, 31, tzinfo=dt.UTC)
+        ok_z = bridge.ingest_decision11_publisher_manifest(
+            zero_pub_late,
+            movers_path=zero_movers_ok,
+            movers_sha256=zero_m_ok_sha,
+            intake_db_path=zero_dir / "d11_ok.duckdb",
+            receiver_clock_evidence={
+                "observer_id": "recv",
+                "wall_utc": recv_ok_dt.isoformat(),
+                "wall_ns": int(recv_ok_dt.timestamp() * 1_000_000_000),
+                "boot_id": "b1",
+                "boottime_ns": 152_000_000_000,
+                "monotonic_ns": 152_000_000_000,
+                "clock_resolution_us": 2,
+                "timebase_id": "tb1",
+                "host_clock_read": True,
+            },
+            clock_offset_evidence=offset_ev_z,
+            now_utc=dt.datetime(2026, 12, 18, 15, 2, 45, tzinfo=dt.UTC),
+        )
+        assert ok_z["accepted_count"] == 0
+        # Pre-publication receipt recv(05s) < pub(150s) rejected fail-closed!
+        recv_early_dt = dt.datetime(2026, 12, 18, 15, 0, 5, tzinfo=dt.UTC)
+        with pytest.raises(ValueError, match="causal clock order"):
+            bridge.ingest_decision11_publisher_manifest(
+                zero_pub_late,
+                movers_path=zero_movers_ok,
+                movers_sha256=zero_m_ok_sha,
+                intake_db_path=zero_dir / "d11_bad.duckdb",
+                receiver_clock_evidence={
+                    "observer_id": "recv",
+                    "wall_utc": recv_early_dt.isoformat(),
+                    "wall_ns": int(recv_early_dt.timestamp() * 1_000_000_000),
+                    "boot_id": "b1",
+                    "boottime_ns": 6_000_000_000,
+                    "monotonic_ns": 6_000_000_000,
+                    "clock_resolution_us": 2,
+                    "timebase_id": "tb1",
+                    "host_clock_read": True,
+                },
+                now_utc=dt.datetime(2026, 12, 18, 15, 3, 29, tzinfo=dt.UTC),
+            )
 
     # R5-P1-10: Minimal session path preflights huge exponent tokens before Decimal/Fraction
     with pytest.raises(ValueError, match="underflow or upper-bound overflow"):
@@ -1683,6 +1842,18 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
     over_file.write_bytes(b" " * (bridge._MAX_JSON_PAYLOAD_BYTES + 5))
     with pytest.raises(ValueError, match="exceeds max"):
         bridge._read_regular_bytes_nofollow(over_file)
+    import io as _io_r5
+
+    with monkeypatch.context() as mp_in:
+        mp_in.setattr(
+            bridge.sys,
+            "stdin",
+            _io_r5.StringIO(" " * (bridge._MAX_JSON_PAYLOAD_BYTES + 16)),
+        )
+        with pytest.raises(ValueError, match="exceeds max"):
+            bridge.main(["--validate-display-alert", "-"])
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        bridge._loads_strict_json('{"a": 1, "a": 2}')
 
     # R5-P1-12 + P2-3: Strict optional JSON rejects symlinks/duplicates; float 357054653.0 rejected
     opt_target = tmp_path / "r5_opt_real.json"
@@ -1708,15 +1879,22 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
             {
                 "schema_version": "tier0.whole-market-movers.v2",
                 "generated_at_utc": "2026-12-18T15:00:00+00:00",
+                "feed_sources": ["alpaca_screener", "alpaca_sip"],
                 "entries": [
                     {
+                        "mtf_aligned_count": 5,
+                        "vol_buildup_ratio": 2.0,
                         "symbol": "NVDA",
                         "side": "BUY",
+                        "bar_close_utc": "2026-12-18T15:00:00+00:00",
+                        "extreme_mover_eligible": True,
                         "last_price": 140.0,
-                        "dollar_vol": 200_000_000.0,
+                        "dollar_vol": 500_000_000.0,
                         "spread_bps": 3.0,
+                        "session_move_pct": 5.5,
                         "daily_change_pct": 4.2,
-                        "rvol": 3.0,
+                        "rvol": 3.5,
+                        "rvol_normalized": 3.5,
                         "natr_pct": 0.02,
                         "shortable": True,
                         "easy_to_borrow": True,
@@ -1726,28 +1904,322 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
         ),
         encoding="utf-8",
     )
-    live_out = snap_root / "live_preview_out"
+    shared_out = snap_root / "shared_pack_out"
+    paper_pack = tv_tickets.refresh_tickets_from_paths(
+        movers_path=snap_movers,
+        out_dir=shared_out,
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        now_utc=dt.datetime(2026, 12, 18, 15, 0, 5, tzinfo=dt.UTC),
+    )
+    assert paper_pack["staged_count"] >= 1
+    snap_json = json.loads((shared_out / "staged_scan_presets.json").read_text(encoding="utf-8"))
+    assert snap_json["paper_only"] is True
+    assert snap_json["live_execution_enabled"] is False
+    assert len(snap_json["presets"]) >= 1
+
+    # Same directory under IBKR_LIVE_3000 removes prior paper staged_scan_presets.json!
     live_pack = tv_tickets.refresh_tickets_from_paths(
         movers_path=snap_movers,
-        out_dir=live_out,
+        out_dir=shared_out,
         venue="IBKR",
         venue_profile="IBKR_LIVE_3000",
         now_utc=dt.datetime(2026, 12, 18, 15, 0, 5, tzinfo=dt.UTC),
     )
     assert live_pack["staged_count"] == 0
-    assert not (live_out / "staged_scan_presets.json").exists()
+    assert not (shared_out / "staged_scan_presets.json").exists()
 
-    paper_out = snap_root / "paper_out"
-    tv_tickets.refresh_tickets_from_paths(
-        movers_path=snap_movers,
-        out_dir=paper_out,
-        venue="IBKR",
-        venue_profile="IBKR_PAPER_4002",
-        now_utc=dt.datetime(2026, 12, 18, 15, 0, 5, tzinfo=dt.UTC),
+    # R5 round-final regressions: P1-01, P1-03, P1-04, P1-06, P1-08..12, P1-14..16, P2-01..05
+    # P1-01: EXECUTED_ARCHIVED alert_id cannot be reactivated; corrupt exec status fails closed
+    ex_dir = tmp_path / "r5f_exec_arch"
+    ex_dir.mkdir()
+    ex_staged = ex_dir / "staged_tv_presets.json"
+    ex_db = ex_dir / "tv_half_auto_audit.duckdb"
+    bridge.persist_tv_presets_duckdb(
+        ex_db, [valid_existing], source="tv_bridge", status="EXECUTED_ARCHIVED"
     )
-    snap_json = json.loads((paper_out / "staged_scan_presets.json").read_text(encoding="utf-8"))
-    assert snap_json["paper_only"] is True
-    assert snap_json["live_execution_enabled"] is False
+    with pytest.raises(ValueError, match="EXECUTED_ARCHIVED"):
+        bridge._persist_staged_preset_batch_locked(ex_staged, [valid_existing], source="tv_bridge")
+    corrupt_exec = ex_dir / "paper_farm_execution_status.json"
+    corrupt_exec.write_text("{corrupt", encoding="utf-8")
+    with pytest.raises(ValueError, match="Invalid JSON"):
+        bridge._collect_executed_tv_alert_ids(ex_dir)
+
+    # P1-03: prune pre-renders JSON BEFORE DuckDB commit when rendered > 10MB
+    big_p_dir = tmp_path / "r5f_big_prune"
+    big_p_dir.mkdir()
+    big_p_staged = big_p_dir / "staged_tv_presets.json"
+    big_p_db = big_p_dir / "tv_half_auto_audit.duckdb"
+    pad_kept = {**valid_existing, "notes": "x" * 2_000_000}
+    pad_exp = {
+        **valid_existing,
+        "alert_id": "d" * 16,
+        "session": "PRE_MARKET",
+        "order_type": "STOP_LIMIT",
+        "limit_collar_bps": 50.0,
+    }
+    big_p_staged.write_text(json.dumps({"presets": [pad_kept, pad_exp]}), encoding="utf-8")
+    with monkeypatch.context() as mp_cap:
+        mp_cap.setattr(bridge, "_MAX_JSON_PAYLOAD_BYTES", 2000)
+        with pytest.raises(ValueError, match="exceeds max"):
+            bridge.prune_and_archive_staged_presets(
+                staged_path=big_p_staged, duckdb_path=big_p_db, active_session="RTH"
+            )
+    assert not big_p_db.exists()
+
+    # P1-04: _allow_kept_revalidation_defer=True still refuses live_execution_enabled=True
+    def_dir = tmp_path / "r5f_defer_safety"
+    def_dir.mkdir()
+    def_staged = def_dir / "staged_tv_presets.json"
+    unsafe_kept_min = {
+        **valid_existing,
+        "session": "RTH",
+        "order_type": "STOP_MARKET",
+        "limit_collar_bps": 0.0,
+        "staged_at_utc": "2026-12-18T15:00:00+00:00",
+        "session_order_presets": {},
+        "live_execution_enabled": True,
+        "paper_only": False,
+    }
+    def_staged.write_text(json.dumps({"presets": [unsafe_kept_min]}), encoding="utf-8")
+    with pytest.raises(ValueError, match="immutable safety/paper lock"):
+        bridge.prune_and_archive_staged_presets(
+            staged_path=def_staged,
+            now_utc=dt.datetime(2026, 12, 18, 15, 0, 5, tzinfo=dt.UTC),
+            active_session="RTH",
+            _allow_kept_revalidation_defer=True,
+        )
+
+    # P1-06: tier0.tv-alert.v1 BUY trigger=100 stop=50 + minimal contract rejected on reload
+    v1_hack_dir = tmp_path / "r5f_v1_hack"
+    v1_hack_dir.mkdir()
+    v1_hack_staged = v1_hack_dir / "staged_tv_presets.json"
+    v1_hack_row = {
+        **valid_existing,
+        "trigger_price": 100.0,
+        "stop_price": 50.0,
+        "session_order_presets": {"RTH": {"entry_limit_price": 50.0, "initial_stop_price": 50.0}},
+    }
+    v1_hack_staged.write_text(
+        json.dumps(
+            {
+                "presets": [v1_hack_row],
+                "preset_contracts_by_alert_id": {
+                    v1_hack_row["alert_id"]: {
+                        "alert_id": v1_hack_row["alert_id"],
+                        "input_form": "minimal",
+                        "symbol": v1_hack_row["symbol"],
+                        "side": "BUY",
+                        "qty": 1,
+                        "semi_auto_confirmed": False,
+                        "live_execution_enabled": False,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="minimal"):
+        bridge._load_and_validate_existing_staged_store(v1_hack_staged)
+
+    # P1-08: Staged store JSON rejects 138.25000000000000001 instead of float-rounding
+    prec_dir = tmp_path / "r5f_prec"
+    prec_dir.mkdir()
+    prec_staged = prec_dir / "staged_tv_presets.json"
+    prec_staged.write_text(
+        json.dumps({"presets": [{**valid_existing, "stop_price": "__BAD__"}]}).replace(
+            '"__BAD__"', "138.25000000000000001"
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="loses precision"):
+        bridge._load_and_validate_existing_staged_store(prec_staged)
+
+    # P1-09: persist_tv_presets_duckdb rejects missing venue_profile & IBKR with ALPACA profile
+    with pytest.raises(ValueError, match="non-paper venue_profile"):
+        bridge.persist_tv_presets_duckdb(
+            tmp_path / "r5f_p1_09.duckdb",
+            [{k: v for k, v in valid_existing.items() if k != "venue_profile"}],
+            source="direct",
+            status="ACTIVE_STAGED",
+        )
+    with pytest.raises(ValueError, match="non-paper venue_profile"):
+        bridge.persist_tv_presets_duckdb(
+            tmp_path / "r5f_p1_09b.duckdb",
+            [{**valid_existing, "venue": "IBKR", "venue_profile": "ALPACA_PAPER_200"}],
+            source="direct",
+            status="ACTIVE_STAGED",
+        )
+    with pytest.raises(ValueError, match="ACTIVE_STAGED"):
+        bridge._persist_staged_preset_batch_locked(
+            tmp_path / "r5f_leg.json", [valid_existing], source="s", status="LEGACY_PRUNED"
+        )
+
+    # P1-10: MCP minimal rejects 100.00000000000000001 & contract rejects off-grid 97.999999999
+    from scripts import nautilus_mcp_server as mcp_srv
+
+    with pytest.raises(ValueError, match="loses precision"):
+        mcp_srv._stage_minimal_order_preset(
+            {
+                "symbol": "NVDA",
+                "side": "BUY",
+                "session": "RTH",
+                "trigger_price": "100.00000000000000001",
+            },
+            staged_path=None,
+            venue="IBKR",
+        )
+    with pytest.raises(ValueError, match="Rule-612"):
+        bridge.validate_session_preset_contract(
+            session="RTH",
+            side="BUY",
+            venue="IBKR",
+            qty=1,
+            natr_pct="0.02",
+            wire_fields={"stop_price": "97.999999999"},
+            ref_price=Decimal("100"),
+            validate_local_stop_price=True,
+        )
+
+    # P1-11 + P1-12: D11 ALPACA_PAPER_200 pins omitted wire profile & stale recv clock fails closed
+    # P1-12: Stale receiver clock > ceiling rejected fail-closed
+    recv_stale_z = dt.datetime(2026, 12, 18, 15, 2, 31, tzinfo=dt.UTC)
+    env_stub = bridge.Decision11IntakeEnvelope.model_construct(
+        generated_at_utc="2026-12-18T15:02:30+00:00",
+        scan_code_digest="e" * 64,
+        bar_close_utc_ms=1_797_606_120_000,
+        bar_timeframe="1m",
+    )
+    _fr_stale, err_stale = bridge._resolve_and_verify_receipt_freshness(
+        env_stub,
+        bar_eval={},
+        mtf_inventory=None,
+        scan_clock_evidence={
+            "observer_id": "prod",
+            "wall_utc": "2026-12-18T15:02:30+00:00",
+            "generated_at_utc": "2026-12-18T15:02:30+00:00",
+            "scan_code_digest": "e" * 64,
+        },
+        ranking_doc={},
+        movers_doc={},
+        governing_gate={"rank": 1},
+        receiver_clock_evidence={"observer_id": "recv", "wall_utc": recv_stale_z.isoformat()},
+        clock_offset_evidence=None,
+        explicit_relative_error_bound_us=None,
+        bound_provenance=None,
+        cached_gate_only=False,
+        now_utc=dt.datetime(2026, 12, 19, 15, 2, 31, tzinfo=dt.UTC),
+    )
+    assert err_stale == "RECEIPT_FRESHNESS_STALE_RECEIVER_CLOCK"
+    # P1-14: resolve_or_stage_symbol_alert rejects cross-session & wrong venue_profile reuse
+    reuse14_s = tmp_path / "r5f_p1_14_reuse.json"
+    reuse14_now = dt.datetime(2026, 12, 18, 15, 0, 5, tzinfo=dt.UTC)  # RTH
+    pm_row = bridge.validate_tv_alert_payload(
+        {
+            **real_alert,
+            "session": "PRE_MARKET",
+            "order_type": "STOP_LIMIT",
+            "limit_collar_bps": 35.0,
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_200",
+            "data_source": "alpaca_sip",
+            "ts_utc_ms": int(dt.datetime(2026, 12, 18, 14, 0, 0, tzinfo=dt.UTC).timestamp() * 1000),
+        },
+        venue="ALPACA",
+    )
+    rth_200 = bridge.validate_tv_alert_payload(
+        {
+            **real_alert,
+            "symbol": "AMD",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_200",
+            "data_source": "alpaca_sip",
+            "ts_utc_ms": int(
+                dt.datetime(2026, 12, 18, 14, 59, 0, tzinfo=dt.UTC).timestamp() * 1000
+            ),
+        },
+        venue="ALPACA",
+    )
+    reuse14_s.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "semi_auto_confirmed": False,
+                "presets": [pm_row, rth_200],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="not found"):
+        bridge.resolve_or_stage_symbol_alert(
+            pm_row["alert_id"], staged_path=reuse14_s, now_utc=reuse14_now
+        )
+    with pytest.raises(ValueError, match="not found"):
+        bridge.resolve_or_stage_symbol_alert(
+            rth_200["alert_id"],
+            staged_path=reuse14_s,
+            venue="ALPACA",
+            venue_profile="ALPACA_PAPER_1000",
+            now_utc=reuse14_now,
+        )
+
+    d11_pin = bridge._validate_decision11_staged_preset(
+        {
+            "paper_route": "ALPACA_PAPER_200",
+            "payload": {
+                **{k: v for k, v in real_alert.items() if k != "venue_profile"},
+                "venue": "ALPACA",
+            },
+        }
+    )
+    assert d11_pin["venue_profile"] == "ALPACA_PAPER_200"
+
+    # P1-15: Ordinary/minimal SELL without watchlist borrow fails closed
+    with pytest.raises(ValueError, match="borrow gate"):
+        bridge.stage_tv_alert_preset(
+            {**real_alert, "side": "SELL", "trigger_price": 140.0, "stop_price": 141.4},
+            staged_path=tmp_path / "r5f_sell_nobl.json",
+            watchlist_path=tmp_path / "missing_wl.json",
+        )
+    with pytest.raises(ValueError, match="borrow gate"):
+        mcp_srv._stage_minimal_order_preset(
+            {"symbol": "NVDA", "side": "SELL", "session": "RTH", "trigger_price": "100.00"},
+            staged_path=None,
+            venue="IBKR",
+            watchlist_path=str(tmp_path / "missing_wl.json"),
+        )
+
+    # P1-16: Order card rejects off-grid live_price, off-grid override & malformed string
+    for bad_card in (
+        {"symbol": "AAPL", "side": "BUY", "session": "RTH", "live_price": "101.00001"},
+        {
+            "symbol": "AAPL",
+            "side": "BUY",
+            "session": "RTH",
+            "live_price": "100.00",
+            "entry_limit_price": "100.001",
+        },
+        {"symbol": "AAPL", "side": "BUY", "session": "RTH", "live_price": "bad_price"},
+    ):
+        with pytest.raises(ValueError):
+            tv_tickets._build_symbol_order_card(bad_card, card_kind="ACTIVE_STAGED", venue="IBKR")
+
+    # P2-02..05: Extreme Decimal hash, 1e9 string == int, 0357054653, FIFO O_NONBLOCK
+    h_ext = bridge._canonical_json_sha256({"x": Decimal("1e500000")})
+    assert len(h_ext) == 64
+    with pytest.raises(ValueError, match="overflow"):
+        bridge._parse_strict_finite_decimal("1000000000", "stop_price")
+    for alias_id in ("357054653.00", "0357054653", "watchlist:357054653.0"):
+        with pytest.raises(ValueError, match="357054653"):
+            tv_tickets._reject_legacy_tv_watchlist_id({"wid": alias_id}, context="r5_alias")
+    fifo_p = tmp_path / "r5f_fifo"
+    import os as _os_f
+
+    _os_f.mkfifo(str(fifo_p))
+    with pytest.raises(ValueError, match="Non-regular file"):
+        bridge._read_regular_bytes_nofollow(fifo_p)
 
 
 # ---------------------------------------------------------------------------

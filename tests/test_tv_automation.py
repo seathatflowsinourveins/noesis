@@ -6282,7 +6282,13 @@ def test_r4_p1_4_rth_ticket_and_grand_rank_producers_agree_on_entry_limit_stop(
     wl_doc = {
         "entries": [
             {"symbol": "LONGX", "shortable": True, "easy_to_borrow": True},
-            {"symbol": "SHORTX", "shortable": True, "easy_to_borrow": True},
+            {
+                "symbol": "SHORTX",
+                "shortable": True,
+                "easy_to_borrow": True,
+                "borrow_source": "alpaca_paper_asset",
+                "borrow_as_of_utc": datetime.now(UTC).isoformat(),
+            },
         ]
     }
     wl_path.write_text(json.dumps(wl_doc), encoding="utf-8")
@@ -6758,6 +6764,11 @@ def test_item400_f2_explicit_refusal_reporting_in_prune_and_preset_setup(
     assert setup_res["revalidation_refused"][0]["symbol"] == "FQZF"
     assert setup_res["revalidation_refused"][0]["alert_id"] == "aabbccdd11223344"
     assert "live broker endpoint" in setup_res["revalidation_refused"][0]["reason"]
+    after_setup = json.loads(staged_path.read_text(encoding="utf-8"))
+    after_aids = {str(p.get("alert_id") or "") for p in after_setup.get("presets", ())}
+    after_syms = {str(p.get("symbol") or "") for p in after_setup.get("presets", ())}
+    assert "aabbccdd11223344" not in after_aids
+    assert "FQZF" not in after_syms
 
 
 def test_item400_f4_pack_payloads_have_stable_key_sets_and_pass_schemas(tmp_path: Path) -> None:

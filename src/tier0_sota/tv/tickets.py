@@ -31,12 +31,16 @@ from tier0_sota.tv.bridge import (
     DEFAULT_MANIFEST_DIR,
     MAX_INPUT_AGE_MS,
     TvAlertV1,
+    _atomic_write_json,
     _loads_strict_json,
     _parse_strict_finite_decimal,
     _read_regular_bytes_nofollow,
     _require_native_bridge_path,
+    _staged_file_lock,
+    _validate_existing_staged_preset_row,
     build_session_broker_metadata,
     compute_session_initial_stop,
+    extract_active_preset_contract,
     load_tv_audit_summary,
     persist_tv_presets_duckdb,
     prune_and_archive_staged_presets,
@@ -4395,17 +4399,26 @@ def _build_symbol_order_card(
     side_str = str(row["side"]).strip().upper()
     r_side: _risk.Side = "SHORT" if side_str in {"SELL", "SHORT"} else "LONG"
     raw_entry_px = (
-        row.get("live_price") if row.get("live_price") is not None else row.get("trigger_price")
+        row.get("live_price")
+        if row.get("live_price") is not None
+        else (
+            row.get("trigger_price")
+            if row.get("trigger_price") is not None
+            else row.get("entry_price")
+        )
     )
-    entry_px_f = _opt_float(raw_entry_px, min_val=0.0001)
-    entry_px_dec = Decimal("100")
-    if raw_entry_px is not None:
-        try:
-            cand_entry = _parse_strict_finite_decimal(raw_entry_px, "entry_price")
-            if cand_entry >= Decimal("0.0001"):
-                entry_px_dec = cand_entry
-        except ValueError:
-            pass
+    if raw_entry_px is None:
+        raise ValueError(f"Order card for {sym} missing live_price/trigger_price/entry_price")
+    cand_entry = _parse_strict_finite_decimal(raw_entry_px, "entry_price")
+    if cand_entry < Decimal("0.0001"):
+        raise ValueError(f"Order card {sym} price {cand_entry} below minimum 0.0001")
+    entry_px_dec = _risk.quantize_rule_612(cand_entry, side=r_side, is_stop=False)
+    if cand_entry != entry_px_dec:
+        raise ValueError(
+            f"Order card {sym} entry_price {cand_entry} violates Rule-612 grid "
+            f"(expected {entry_px_dec})"
+        )
+    entry_px_f = float(entry_px_dec)
     natr_f = _opt_float(row.get("natr_pct"), min_val=0.0001) or 0.015
     natr_dec = Decimal(str(round(natr_f, 6)))
     raw_spec = row.get("non_noise_trail_spec")
@@ -4434,22 +4447,18 @@ def _build_symbol_order_card(
     )
     collar_bps_dec: Decimal | None = None
     if raw_collar_val is not None:
-        try:
-            cand_col = _parse_strict_finite_decimal(raw_collar_val, "limit_collar_bps")
-            if cand_col >= Decimal("0"):
-                collar_bps_dec = cand_col
-        except ValueError:
-            pass
+        cand_col = _parse_strict_finite_decimal(raw_collar_val, "limit_collar_bps")
+        if cand_col < Decimal("0"):
+            raise ValueError(f"Order card {sym} negative limit_collar_bps {cand_col}")
+        collar_bps_dec = cand_col
     collar_bps_opt = float(collar_bps_dec) if collar_bps_dec is not None else None
     raw_stop_val = row.get("stop_now") if row.get("stop_now") is not None else row.get("stop_price")
     stop_px_dec: Decimal | None = None
     if raw_stop_val is not None:
-        try:
-            cand_stop = _parse_strict_finite_decimal(raw_stop_val, "stop_price")
-            if cand_stop >= Decimal("0.0001"):
-                stop_px_dec = cand_stop
-        except ValueError:
-            pass
+        cand_stop = _parse_strict_finite_decimal(raw_stop_val, "stop_price")
+        if cand_stop < Decimal("0.0001"):
+            raise ValueError(f"Order card {sym} stop_price {cand_stop} below minimum 0.0001")
+        stop_px_dec = cand_stop
     rev_pct_dec = max(
         Decimal("0.0010"),
         Decimal(str(trail_spec["fast_sell_non_noise_reversal_pct"])),
@@ -4468,13 +4477,35 @@ def _build_symbol_order_card(
         val = _opt_float(row.get(key), min_val=0.0001)
         return val if val is not None else float(fallback)
 
-    entry_limit_f = _pos_price("entry_limit_now", levels["entry_limit"])
-    if _opt_float(row.get("entry_limit_price"), min_val=0.0001) is not None:
-        entry_limit_f = float(row["entry_limit_price"])
+    def _validated_grid_override(field: str) -> float | None:
+        raw_ov = row.get(field)
+        if raw_ov is None:
+            return None
+        d_ov = _parse_strict_finite_decimal(raw_ov, field)
+        if d_ov < Decimal("0.0001"):
+            raise ValueError(f"Order card {sym} {field} {d_ov} below 0.0001")
+        q_ov = _risk.quantize_rule_612(d_ov, side=r_side, is_stop=False)
+        if d_ov != q_ov:
+            raise ValueError(
+                f"Order card {sym} {field}={d_ov} violates Rule-612 grid (expected {q_ov})"
+            )
+        return float(d_ov)
+
+    ov_el_now = _validated_grid_override("entry_limit_now")
+    ov_el_p = _validated_grid_override("entry_limit_price")
+    entry_limit_f = (
+        ov_el_p
+        if ov_el_p is not None
+        else (ov_el_now if ov_el_now is not None else float(levels["entry_limit"]))
+    )
     stop_trigger_f = float(levels["stop_px"])
-    stop_limit_f = _pos_price("stop_limit_now", levels["stop_limit"])
-    if _opt_float(row.get("stop_limit_price"), min_val=0.0001) is not None:
-        stop_limit_f = float(row["stop_limit_price"])
+    ov_sl_now = _validated_grid_override("stop_limit_now")
+    ov_sl_p = _validated_grid_override("stop_limit_price")
+    stop_limit_f = (
+        ov_sl_p
+        if ov_sl_p is not None
+        else (ov_sl_now if ov_sl_now is not None else float(levels["stop_limit"]))
+    )
     stop_dist_pct_f = _opt_float(row.get("stop_now_pct"), min_val=0.0001) or float(
         levels["stop_dist_pct"]
     )
@@ -7230,12 +7261,33 @@ def _reject_legacy_tv_watchlist_id(value: Any, *, context: str) -> None:
                     f"Legacy retired TradingView watchlist_id {cur!r} refused in {context}; "
                     f"canonical watchlists are {sorted(CANONICAL_TV_WATCHLIST_IDS)}"
                 )
+        elif (
+            isinstance(cur, Decimal)
+            and cur.is_finite()
+            and cur == cur.to_integral_value()
+            and str(int(cur)) in _LEGACY_RETIRED_TV_WATCHLIST_IDS
+        ):
+            raise ValueError(
+                f"Legacy retired TradingView watchlist_id {cur!r} refused in {context}; "
+                f"canonical watchlists are {sorted(CANONICAL_TV_WATCHLIST_IDS)}"
+            )
         elif isinstance(cur, (str, int)) and not isinstance(cur, bool):
             tok = str(cur).strip()
-            tok_norm = tok[:-2] if tok.endswith(".0") and tok[:-2].isdigit() else tok
+            tok_body = tok[10:].strip() if tok.upper().startswith("WATCHLIST:") else tok
+            if "." in tok_body:
+                head_p, _, frac_p = tok_body.partition(".")
+                tok_int_str = (
+                    head_p.lstrip("0") or "0"
+                    if (head_p.isdigit() and set(frac_p) <= {"0"} and frac_p)
+                    else ""
+                )
+            elif tok_body.isdigit():
+                tok_int_str = tok_body.lstrip("0") or "0"
+            else:
+                tok_int_str = ""
             if (
                 tok in _LEGACY_RETIRED_TV_WATCHLIST_IDS
-                or tok_norm in _LEGACY_RETIRED_TV_WATCHLIST_IDS
+                or tok_int_str in _LEGACY_RETIRED_TV_WATCHLIST_IDS
                 or tok.upper() in {f"WATCHLIST:{wid}" for wid in _LEGACY_RETIRED_TV_WATCHLIST_IDS}
             ):
                 raise ValueError(
@@ -9209,11 +9261,13 @@ def refresh_tickets_from_paths(
     )
 
     # All validations passed; commit audit state and regenerated pack artifacts together.
+    staged_scan_path = out_dir / "staged_scan_presets.json"
+    if not is_paper_staging_vp:
+        with contextlib.suppress(OSError):
+            staged_scan_path.unlink(missing_ok=True)
+
     persisted_audit = False
     if staged_scan_doc is not None:
-        _atomic_write_text(
-            out_dir / "staged_scan_presets.json", json.dumps(staged_scan_doc, indent=2) + "\n"
-        )
         if extreme_presets:
             persist_tv_presets_duckdb(
                 audit_db_path,
@@ -9260,6 +9314,8 @@ def refresh_tickets_from_paths(
             write=True,
             require_complete_pine_pack=True,
         )
+    if staged_scan_doc is not None and is_paper_staging_vp:
+        _atomic_write_text(staged_scan_path, json.dumps(staged_scan_doc, indent=2) + "\n")
     pine_shas = read_destination_pine_shas(out_dir)
 
     artifacts_map = {
@@ -11342,44 +11398,85 @@ def run_preset_setup_automation(
         if isinstance(pos, Mapping) and str(pos.get("symbol") or "").strip():
             locked_syms.add(str(pos["symbol"]).strip().upper())
 
-    # 2. Re-enrich any surviving fresh staged presets so 100% carry full 4-session 24/5 specs.
-    kept_doc = _read_json_optional(staged_path)
+    # 2. Re-enrich any surviving fresh staged presets inside _staged_file_lock, drop unsafe rows,
+    #    and preserve preset_contracts_by_alert_id atomically.
     kept_presets: list[dict[str, Any]] = []
     revalidation_refused: list[dict[str, str]] = []
-    upgraded = False
-    for raw_p in kept_doc.get("presets") or ():
-        if not isinstance(raw_p, Mapping) or not raw_p.get("symbol"):
-            continue
-        p_dict = dict(raw_p)
-        if (
-            not isinstance(p_dict.get("session_order_presets"), Mapping)
-            or len(p_dict["session_order_presets"]) < 4
-        ):
-            p_venue = str(p_dict.get("venue") or vu).strip().upper()
-            try:
-                enriched = validate_tv_alert_payload(
-                    p_dict, watchlist_manifest=movers or None, venue=p_venue, live_intake=False
-                )
-                enriched["alert_id"] = str(p_dict.get("alert_id") or enriched["alert_id"])
-                if p_dict.get("staged_at_utc"):
-                    enriched["staged_at_utc"] = str(p_dict["staged_at_utc"])
-                kept_presets.append(enriched)
-                upgraded = True
-            except ValueError as exc:
-                revalidation_refused.append(
-                    {
-                        "alert_id": str(p_dict.get("alert_id") or "").strip(),
-                        "symbol": str(p_dict.get("symbol") or "").strip().upper(),
-                        "reason": str(exc),
-                    }
-                )
-                kept_presets.append(p_dict)
-        else:
-            kept_presets.append(p_dict)
-    if upgraded:
-        _atomic_write_text(
-            staged_path,
-            json.dumps(
+    with _staged_file_lock(staged_path):
+        kept_doc: dict[str, Any] = {}
+        if staged_path.is_file():
+            loaded_kept = _loads_strict_json(
+                _read_regular_bytes_nofollow(staged_path).decode("utf-8"),
+                exact_staged_store=True,
+            )
+            if isinstance(loaded_kept, Mapping):
+                kept_doc = dict(loaded_kept)
+        existing_contracts = (
+            dict(kept_doc.get("preset_contracts_by_alert_id") or {})
+            if isinstance(kept_doc.get("preset_contracts_by_alert_id"), Mapping)
+            else {}
+        )
+        kept_contracts: dict[str, Any] = {}
+        store_changed = False
+        for raw_p in kept_doc.get("presets") or ():
+            if not isinstance(raw_p, Mapping) or not raw_p.get("symbol"):
+                store_changed = True
+                continue
+            p_dict = dict(raw_p)
+            aid_cur = str(p_dict.get("alert_id") or "").strip()
+            existing_c = existing_contracts.get(aid_cur) if aid_cur else None
+            if (
+                not isinstance(p_dict.get("session_order_presets"), Mapping)
+                or len(p_dict["session_order_presets"]) < 4
+            ):
+                p_venue = str(p_dict.get("venue") or vu).strip().upper()
+                try:
+                    enriched = validate_tv_alert_payload(
+                        p_dict,
+                        watchlist_manifest=movers or None,
+                        venue=p_venue,
+                        live_intake=False,
+                    )
+                    enriched["alert_id"] = str(p_dict.get("alert_id") or enriched["alert_id"])
+                    if p_dict.get("staged_at_utc"):
+                        enriched["staged_at_utc"] = str(p_dict["staged_at_utc"])
+                    kept_presets.append(enriched)
+                    kept_contracts[enriched["alert_id"]] = extract_active_preset_contract(enriched)
+                    store_changed = True
+                except ValueError as exc:
+                    revalidation_refused.append(
+                        {
+                            "alert_id": aid_cur,
+                            "symbol": str(p_dict.get("symbol") or "").strip().upper(),
+                            "reason": str(exc),
+                        }
+                    )
+                    store_changed = True
+            else:
+                try:
+                    validated_k = _validate_existing_staged_preset_row(
+                        p_dict,
+                        contract=existing_c if isinstance(existing_c, Mapping) else None,
+                    )
+                    kept_presets.append(validated_k)
+                    if aid_cur:
+                        kept_contracts[aid_cur] = (
+                            dict(existing_c)
+                            if isinstance(existing_c, Mapping)
+                            else extract_active_preset_contract(validated_k)
+                        )
+                except ValueError as exc:
+                    revalidation_refused.append(
+                        {
+                            "alert_id": aid_cur,
+                            "symbol": str(p_dict.get("symbol") or "").strip().upper(),
+                            "reason": str(exc),
+                        }
+                    )
+                    store_changed = True
+        if store_changed:
+            _atomic_write_json(
+                staged_path,
                 {
                     "schema_version": "tier0.staged-tv-presets.v1",
                     "updated_at_utc": ts_utc.isoformat(),
@@ -11390,11 +11487,9 @@ def run_preset_setup_automation(
                     "live_execution_enabled": False,
                     "pruned_counts": prune_report["pruned_counts"],
                     "presets": kept_presets,
+                    "preset_contracts_by_alert_id": kept_contracts,
                 },
-                indent=2,
             )
-            + "\n",
-        )
 
     staged_syms = {str(p["symbol"]).strip().upper() for p in kept_presets if p.get("symbol")}
     newly_staged: list[dict[str, Any]] = []
