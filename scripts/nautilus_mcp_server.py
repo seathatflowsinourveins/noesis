@@ -2175,6 +2175,17 @@ def _stage_minimal_order_preset(
             break
     if isinstance(raw_px, bool):
         raise ValueError(f"Invalid reference price: {raw_px!r}")
+    from tier0_sota.tv.bridge import _preflight_numeric_token
+
+    _preflight_numeric_token(raw_px, label="reference price", allow_zero=False)
+    for _mkey, _az in (
+        ("stop_price", False),
+        ("limit_price", False),
+        ("natr_pct", False),
+        ("limit_collar_bps", True),
+    ):
+        if _mkey in src and src[_mkey] is not None:
+            _preflight_numeric_token(src[_mkey], label=_mkey, allow_zero=_az)
     ref_px = Decimal(str(raw_px))
     if not ref_px.is_finite() or ref_px <= Decimal("0"):
         raise ValueError(f"Invalid reference price: {raw_px!r}")

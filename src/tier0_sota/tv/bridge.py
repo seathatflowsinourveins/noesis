@@ -297,7 +297,7 @@ class TvAlertV1(BaseModel):
     trigger_price: Decimal = Field(gt=0, lt=Decimal("1e9"))
     stop_price: Decimal = Field(gt=0, lt=Decimal("1e9"))
     stop_distance_pct: float | None = Field(default=None, ge=0.0, le=0.02)
-    limit_collar_bps: float = Field(ge=0.0, le=100.0)
+    limit_collar_bps: Decimal = Field(ge=0, le=100)
     trailing_schedule: Literal["tight_near_lossless", "baseline", "wide_natr_adaptive"]
     natr_pct: Decimal = Field(gt=0, le=Decimal("1"))
     auto_reverse: StrictBool
@@ -492,7 +492,7 @@ _MAX_JSON_INT_TOKEN_LEN = 64
 _MAX_EXACT_DECIMAL_RAW_DIGITS = 512
 _MAX_EXACT_DECIMAL_SIG_DIGITS = 64
 _GOVERNED_EXACT_DECIMAL_KEYS: frozenset[str] = frozenset(
-    {"trigger_price", "stop_price", "natr_pct"}
+    {"trigger_price", "stop_price", "natr_pct", "limit_collar_bps"}
 )
 _NUMERIC_EXP_TOKEN_RE = re.compile(r"^[^eE]*[eE]([+-]?[0-9]+)$")
 
@@ -748,7 +748,7 @@ def _loads_strict_json(
         exact_governed_fields=exact_governed_fields,
         exact_decision11_payload=exact_decision11_payload,
         _is_governed_alert_obj=exact_governed_fields and not exact_decision11_payload,
-        _in_decision11_envelope=exact_decision11_payload,
+        _in_decision11_envelope=False,
     )
 
 
@@ -774,14 +774,18 @@ def _validate_strict_json_value(
         return
     if isinstance(value, Decimal):
         _preflight_bounded_decimal(value, label=f"Decimal at {path}", allow_zero=True)
-        if allow_decimal_keys or _in_decision11_payload:
+        if allow_decimal_keys:
             return
         raise ValueError(
             f"Value at {path} is not strictly JSON-serializable ({type(value).__name__})"
         )
     if isinstance(value, list):
         for idx, item in enumerate(value):
-            _validate_strict_json_value(item, path=f"{path}[{idx}]")
+            _validate_strict_json_value(
+                item,
+                path=f"{path}[{idx}]",
+                _in_decision11_payload=_in_decision11_payload,
+            )
         return
     if isinstance(value, Mapping):
         for k, v in value.items():
@@ -789,18 +793,24 @@ def _validate_strict_json_value(
                 raise ValueError(
                     f"Non-string mapping key {k!r} ({type(k).__name__}) refused at {path}"
                 )
-            if isinstance(v, Decimal) and k in allow_decimal_keys:
-                _preflight_bounded_decimal(v, label=f"{path}.{k}", allow_zero=True)
-                continue
+            if isinstance(v, Decimal):
+                if k in allow_decimal_keys:
+                    _preflight_bounded_decimal(v, label=f"{path}.{k}", allow_zero=True)
+                    continue
+                raise ValueError(
+                    f"Value at {path}.{k} is not strictly JSON-serializable ({type(v).__name__})"
+                )
             child_allow = (
                 (_GOVERNED_EXACT_DECIMAL_KEYS | {"limit_collar_bps"})
                 if (_in_decision11_payload and k == "payload" and isinstance(v, Mapping))
                 else frozenset()
             )
+            child_d11 = _in_decision11_payload and k == "alerts" and isinstance(v, list)
             _validate_strict_json_value(
                 v,
                 path=f"{path}.{k}",
                 allow_decimal_keys=child_allow,
+                _in_decision11_payload=child_d11,
             )
         return
     raise ValueError(f"Value at {path} is not strictly JSON-serializable ({type(value).__name__})")
@@ -1303,6 +1313,7 @@ def persist_tv_presets_duckdb(
     meta_by_alert_id: Mapping[str, Mapping[str, Any]] | None = None,
     status: str | None = None,
     input_form: str | None = None,
+    pending_publication_alert_ids: Sequence[str] | None = None,
 ) -> None:
     """Batch-persist schema-validated semi-auto TV presets (qty=1, semi_auto_confirmed=False)."""
     if not presets:
@@ -1326,6 +1337,15 @@ def persist_tv_presets_duckdb(
         row_status = (
             _opt_db_str(status or meta.get("status") or preset.get("status")) or "ACTIVE_STAGED"
         )
+        eff_vp = _opt_db_str(preset.get("venue_profile") or meta.get("venue_profile"))
+        if (
+            row_status == "ACTIVE_STAGED"
+            and eff_vp is not None
+            and (eff_vp in _LIVE_VENUE_PROFILES or eff_vp not in _PAPER_VENUE_PROFILES)
+        ):
+            raise ValueError(
+                f"Refused ACTIVE_STAGED audit persistence for non-paper venue_profile {eff_vp!r}"
+            )
         c_doc = extract_active_preset_contract(preset, input_form=input_form)
         raw_ds = _opt_db_str(preset.get("data_source"))
         default_ds = "tradingview_pine_v6" if c_doc["input_form"] == "tv_alert_v1" else "unknown"
@@ -1395,10 +1415,18 @@ def persist_tv_presets_duckdb(
         for alter_sql in _DUCKDB_ALTER_STMTS:
             conn.execute(alter_sql)
         conn.execute(_DUCKDB_CONTRACTS_SCHEMA_SQL)
+        if pending_publication_alert_ids:
+            conn.execute(_DUCKDB_PENDING_PUBLICATIONS_SCHEMA_SQL)
         with TemporaryDirectory(dir=duckdb_path.parent, prefix="tv_staged_presets.tmp.") as td:
             tmp_pq = Path(td) / "tv_staged_presets.parquet"
             conn.execute("BEGIN TRANSACTION")
             try:
+                if pending_publication_alert_ids:
+                    conn.executemany(
+                        "INSERT OR REPLACE INTO tv_staged_pending_publications "
+                        "(alert_id, started_at_utc) VALUES (?, ?)",
+                        [(aid, now_iso) for aid in pending_publication_alert_ids],
+                    )
                 conn.executemany(_DUCKDB_INSERT_SQL, rows)
                 if contract_rows:
                     conn.executemany(_DUCKDB_CONTRACTS_INSERT_SQL, contract_rows)
@@ -1589,7 +1617,22 @@ def _validate_staged_price_stop_contract(
             raise ValueError(f"{label} stop distance exceeds {_risk.MAX_STOP_LOSS_PCT}")
 
 
-def _validate_existing_staged_preset_row(item: Any) -> dict[str, Any]:
+def _validate_broker_entry_order_lock(order_obj: Any, *, label: str) -> None:
+    """Enforce qty==1 and fail-closed paper safety inside broker_entry_order metadata."""
+    if order_obj is None:
+        return
+    if not isinstance(order_obj, Mapping):
+        raise ValueError(f"{label} broker_entry_order must be a mapping")
+    if "qty" in order_obj:
+        oq = order_obj.get("qty")
+        if type(oq) is not int or oq != 1:
+            raise ValueError(f"{label} broker_entry_order violates qty=1 lock: {oq!r}")
+    refuse_live_endpoints(order_obj)
+
+
+def _validate_existing_staged_preset_row(
+    item: Any, *, contract: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     """Fail-closed validation of every pre-existing staged row before re-publishing."""
     if not isinstance(item, Mapping):
         raise ValueError("Pre-existing staged preset entry must be a JSON object")
@@ -1614,21 +1657,48 @@ def _validate_existing_staged_preset_row(item: Any) -> dict[str, Any]:
         vp = item.get("venue_profile")
         if not isinstance(vp, str) or vp not in _PAPER_VENUE_PROFILES:
             raise ValueError(f"Pre-existing staged preset {aid} has non-paper venue_profile {vp!r}")
+    _validate_broker_entry_order_lock(
+        item.get("broker_entry_order"), label=f"Pre-existing staged preset {aid}"
+    )
+    sop = item.get("session_order_presets")
+    if isinstance(sop, Mapping):
+        sess_u = str(item.get("session") or "").strip().upper()
+        active_sp = sop.get(sess_u) if sess_u in sop else None
+        if isinstance(active_sp, Mapping):
+            _validate_broker_entry_order_lock(
+                active_sp.get("broker_entry_order"),
+                label=f"Pre-existing staged preset {aid} ({sess_u})",
+            )
     refuse_live_endpoints(item)
     _validate_strict_json_value(item, path=f"$.presets[{aid}]")
+    is_minimal_form = (
+        isinstance(contract, Mapping) and contract.get("input_form") == "minimal"
+    ) or item.get("schema_version") != "tier0.tv-alert.v1"
     _validate_staged_price_stop_contract(
-        item, label=f"Pre-existing staged preset {aid}", require_prices=True
+        item,
+        label=f"Pre-existing staged preset {aid}",
+        require_prices=True,
+        allow_entry_limit_base=is_minimal_form,
     )
     return dict(item)
 
 
-def _validate_existing_staged_contract_entry(key: Any, val: Any) -> tuple[str, dict[str, Any]]:
+def _validate_existing_staged_contract_entry(
+    key: Any, val: Any, *, row: Mapping[str, Any] | None = None
+) -> tuple[str, dict[str, Any]]:
     """Fail-closed validation of every pre-existing preset_contracts_by_alert_id entry."""
     k_str = str(key).strip() if type(key) is str else ""
     if not k_str or not _HEX_ALERT_ID_RE.fullmatch(k_str):
         raise ValueError(f"Pre-existing contract key is invalid: {key!r}")
     if not isinstance(val, Mapping):
         raise ValueError(f"Pre-existing contract {k_str} must be a JSON object")
+    if (
+        val.get("alert_id") is not None
+        and str(val.get("alert_id")).strip().lower() != k_str.lower()
+    ):
+        raise ValueError(
+            f"Pre-existing contract {k_str} alert_id {val.get('alert_id')!r} mismatches key"
+        )
     if type(val.get("qty")) is not int or val.get("qty") != 1:
         raise ValueError(f"Pre-existing contract {k_str} violates qty=1 lock")
     if val.get("semi_auto_confirmed") is not False:
@@ -1643,6 +1713,34 @@ def _validate_existing_staged_contract_entry(key: Any, val: Any) -> tuple[str, d
         vp = val.get("venue_profile")
         if not isinstance(vp, str) or vp not in _PAPER_VENUE_PROFILES:
             raise ValueError(f"Pre-existing contract {k_str} has non-paper venue_profile {vp!r}")
+    _validate_broker_entry_order_lock(
+        val.get("broker_entry_order"), label=f"Pre-existing contract {k_str}"
+    )
+    if row is not None:
+        if val.get("alert_id") is None:
+            raise ValueError(f"Pre-existing contract {k_str} missing internal alert_id binding")
+        row_sym = str(row.get("symbol") or "").strip().upper()
+        c_sym = str(val.get("symbol") or "").strip().upper()
+        if row_sym and c_sym != row_sym:
+            raise ValueError(
+                f"Pre-existing contract {k_str} symbol {c_sym!r} mismatches preset {row_sym!r}"
+            )
+        row_side = str(row.get("side") or "").strip().upper()
+        c_side = str(val.get("side") or "").strip().upper()
+        if row_side and c_side != row_side:
+            raise ValueError(
+                f"Pre-existing contract {k_str} side {c_side!r} mismatches preset {row_side!r}"
+            )
+        row_sess = str(row.get("session") or "").strip().upper()
+        c_sess = str(val.get("session") or "").strip().upper()
+        if row_sess and c_sess != row_sess:
+            raise ValueError(
+                f"Pre-existing contract {k_str} session {c_sess!r} mismatches preset {row_sess!r}"
+            )
+        row_eo = row.get("broker_entry_order")
+        c_eo = val.get("broker_entry_order")
+        if isinstance(row_eo, Mapping) and isinstance(c_eo, Mapping) and row_eo != c_eo:
+            raise ValueError(f"Pre-existing contract {k_str} broker_entry_order mismatches preset")
     refuse_live_endpoints(val)
     _validate_strict_json_value(val, path=f"$.contracts[{k_str}]")
     _validate_staged_price_stop_contract(
@@ -1678,23 +1776,35 @@ def _load_and_validate_existing_staged_store(
         )
     refuse_live_endpoints(loaded)
 
+    raw_contracts = loaded.get("preset_contracts_by_alert_id")
+    raw_contracts_map: Mapping[str, Any] = {}
+    if raw_contracts is not None:
+        if not isinstance(raw_contracts, Mapping):
+            raise ValueError("Existing preset_contracts_by_alert_id must be a mapping")
+        raw_contracts_map = raw_contracts
+
     merged_presets: dict[str, dict[str, Any]] = {}
     raw_existing_presets = loaded.get("presets")
     if raw_existing_presets is not None:
         if not isinstance(raw_existing_presets, list):
             raise ValueError("Existing staged presets 'presets' field must be a list")
         for item in raw_existing_presets:
-            validated_item = _validate_existing_staged_preset_row(item)
-            merged_presets[str(validated_item["alert_id"])] = validated_item
+            raw_aid = str(item.get("alert_id") or "").strip() if isinstance(item, Mapping) else ""
+            raw_c = raw_contracts_map.get(raw_aid) if raw_aid else None
+            validated_item = _validate_existing_staged_preset_row(
+                item, contract=raw_c if isinstance(raw_c, Mapping) else None
+            )
+            aid = str(validated_item["alert_id"])
+            if aid.lower() in {k.lower() for k in merged_presets}:
+                raise ValueError(f"Duplicate alert_id in existing staged presets store: {aid!r}")
+            merged_presets[aid] = validated_item
 
     merged_contracts: dict[str, dict[str, Any]] = {}
-    raw_contracts = loaded.get("preset_contracts_by_alert_id")
-    if raw_contracts is not None:
-        if not isinstance(raw_contracts, Mapping):
-            raise ValueError("Existing preset_contracts_by_alert_id must be a mapping")
-        for k, v in raw_contracts.items():
-            ck, cv = _validate_existing_staged_contract_entry(k, v)
-            merged_contracts[ck] = cv
+    for k, v in raw_contracts_map.items():
+        ck, cv = _validate_existing_staged_contract_entry(
+            k, v, row=merged_presets.get(str(k).strip()) if type(k) is str else None
+        )
+        merged_contracts[ck] = cv
     return merged_presets, merged_contracts
 
 
@@ -1732,6 +1842,9 @@ def _persist_staged_preset_batch_locked(
             or ("order_eligible" in preset and preset.get("order_eligible") is not False)
         ):
             raise ValueError(f"Staged preset {aid} violates qty=1 / paper-only safety locks")
+        _validate_broker_entry_order_lock(
+            preset.get("broker_entry_order"), label=f"Staged preset {aid}"
+        )
         _validate_strict_json_value(preset, path=f"$.preset[{aid}]")
         _validate_staged_price_stop_contract(
             preset,
@@ -1744,7 +1857,13 @@ def _persist_staged_preset_batch_locked(
 
     with _staged_file_lock(staged_path):
         merged_presets, merged_contracts = _load_and_validate_existing_staged_store(staged_path)
+        staged_json_ids = set(merged_presets.keys())
+        _active_audit_ids, archived_audit_ids, pending_pub_ids = _load_audit_staged_state(audit_db)
+        stale_pending = sorted(pending_pub_ids & (staged_json_ids | archived_audit_ids))
+        if stale_pending:
+            _clear_staged_publications_pending(audit_db, stale_pending)
 
+        batch_aids = [aid for aid, _, _ in prepared]
         for aid, p_copy, contract in prepared:
             merged_presets[aid] = p_copy
             merged_contracts[aid] = contract
@@ -1766,12 +1885,10 @@ def _persist_staged_preset_batch_locked(
             source=source,
             status=status,
             input_form=input_form,
+            pending_publication_alert_ids=batch_aids,
         )
-        staged_path.parent.mkdir(parents=True, exist_ok=True)
-        with TemporaryDirectory(dir=staged_path.parent, prefix=f".{staged_path.name}.tmp.") as td:
-            tmp_f = Path(td) / staged_path.name
-            tmp_f.write_text(rendered_json, encoding="utf-8")
-            os.replace(tmp_f, staged_path)
+        _atomic_write_json(staged_path, merged_doc, pre_rendered_text=rendered_json)
+        _clear_staged_publications_pending(audit_db, batch_aids)
     return [c for _, _, c in prepared]
 
 
@@ -1870,11 +1987,12 @@ def _resolve_default_paper_venue_profile(venue: str) -> str:
 
 
 def _parse_strict_finite_decimal(value: Any, name: str) -> Decimal:
-    """Parse a finite non-boolean numeric value into Decimal fail-closed."""
+    """Parse finite non-bool numeric value into Decimal after exponent preflight."""
     if isinstance(value, bool) or value is None:
         raise ValueError(f"{name} must be a finite number, got {value!r}")
-    if isinstance(value, float) and not math.isfinite(value):
-        raise ValueError(f"{name} must be finite, got {value!r}")
+    if not isinstance(value, (str, int, float, Decimal)):
+        raise ValueError(f"Invalid {name}: {value!r}")
+    _preflight_numeric_token(value, label=name, allow_zero=True)
     try:
         dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
     except (InvalidOperation, ValueError, TypeError) as exc:
@@ -2343,6 +2461,7 @@ def validate_session_preset_contract(
                 raise ValueError(f"stop_price must be strictly positive, got {raw_stop_d}")
             q_stop = _risk.quantize_rule_612(raw_stop_d, side=route_side, is_stop=True)
             if ref_price is not None:
+                _preflight_bounded_decimal(ref_price, label="ref_price", allow_zero=False)
                 if out_side == "BUY" and (raw_stop_d >= ref_price or q_stop >= ref_price):
                     raise ValueError(
                         f"BUY stop {raw_stop_d} (quantized {q_stop}) must be < trigger {ref_price}"
@@ -2776,6 +2895,7 @@ def prune_and_archive_staged_presets(
     max_age_ms: int | None = None,
     executed_alert_ids: Iterable[str] | None = None,
     always_write: bool = False,
+    _allow_kept_revalidation_defer: bool = False,
 ) -> dict[str, Any]:
     """Prune expired, legacy, and already-executed presets from staged_tv_presets.json.
 
@@ -2839,15 +2959,66 @@ def prune_and_archive_staged_presets(
             raise ValueError(
                 f"Unable to read staged presets manifest {staged_path}: {exc}"
             ) from exc
-        raw_presets = raw_doc.get("presets", []) if isinstance(raw_doc, Mapping) else []
-        raw_contracts = (
-            raw_doc.get("preset_contracts_by_alert_id") if isinstance(raw_doc, Mapping) else None
-        )
-        existing_contracts: dict[str, Any] = (
-            {str(k): v for k, v in raw_contracts.items()}
-            if isinstance(raw_contracts, Mapping)
-            else {}
-        )
+        if not isinstance(raw_doc, Mapping):
+            raise ValueError(f"Existing staged presets file is not a JSON object: {staged_path}")
+        if (
+            "schema_version" in raw_doc
+            and raw_doc.get("schema_version") != "tier0.staged-tv-presets.v1"
+        ):
+            raise ValueError(
+                f"Unsupported staged preset store schema_version: {raw_doc.get('schema_version')!r}"
+            )
+        if (
+            ("paper_only" in raw_doc and raw_doc.get("paper_only") is not True)
+            or (
+                "live_execution_enabled" in raw_doc
+                and raw_doc.get("live_execution_enabled") is not False
+            )
+            or (
+                "semi_auto_confirmed" in raw_doc and raw_doc.get("semi_auto_confirmed") is not False
+            )
+            or ("order_eligible" in raw_doc and raw_doc.get("order_eligible") is not False)
+        ):
+            raise ValueError(
+                "Existing staged preset store violates top-level paper-only/confirmation lock"
+            )
+        top_meta = {
+            k: v for k, v in raw_doc.items() if k not in {"presets", "preset_contracts_by_alert_id"}
+        }
+        refuse_live_endpoints(top_meta)
+        raw_presets_val = raw_doc.get("presets")
+        if raw_presets_val is None:
+            raw_presets = []
+        elif not isinstance(raw_presets_val, list):
+            raise ValueError("Existing staged presets 'presets' field must be a list")
+        else:
+            raw_presets = raw_presets_val
+        raw_contracts = raw_doc.get("preset_contracts_by_alert_id")
+        if raw_contracts is not None and not isinstance(raw_contracts, Mapping):
+            raise ValueError("Existing preset_contracts_by_alert_id must be a mapping")
+        existing_contracts: dict[str, Any] = {}
+        rows_by_aid: dict[str, Mapping[str, Any]] = {}
+        dup_probe_ids: set[str] = set()
+        for r_probe in raw_presets:
+            if not isinstance(r_probe, Mapping):
+                raise ValueError("Pre-existing staged preset entry must be a JSON object")
+            p_aid = str(r_probe.get("alert_id") or "").strip()
+            p_aid_low = p_aid.lower()
+            if p_aid_low:
+                if p_aid_low in dup_probe_ids:
+                    raise ValueError(
+                        f"Duplicate alert_id in existing staged presets store: {p_aid!r}"
+                    )
+                dup_probe_ids.add(p_aid_low)
+                rows_by_aid[p_aid] = r_probe
+        if isinstance(raw_contracts, Mapping):
+            for ck_raw, cv_raw in raw_contracts.items():
+                ck, cv = _validate_existing_staged_contract_entry(
+                    ck_raw,
+                    cv_raw,
+                    row=rows_by_aid.get(str(ck_raw).strip()) if type(ck_raw) is str else None,
+                )
+                existing_contracts[ck] = cv
         exec_ids = _collect_executed_tv_alert_ids(eff_manifest_dir)
         if executed_alert_ids is not None:
             for tok in executed_alert_ids:
@@ -2941,8 +3112,45 @@ def prune_and_archive_staged_presets(
                     }
                 )
                 continue
+            if not _HEX_ALERT_ID_RE.fullmatch(aid):
+                refused_records.append(
+                    {
+                        "alert_id": aid,
+                        "symbol": sym,
+                        "status": st,
+                        "reason": f"Invalid alert_id for archive: {aid!r}",
+                    }
+                )
+                continue
+            if (
+                ("paper_only" in rec and rec.get("paper_only") is not True)
+                or (
+                    "live_execution_enabled" in rec
+                    and rec.get("live_execution_enabled") is not False
+                )
+                or ("order_eligible" in rec and rec.get("order_eligible") is not False)
+            ):
+                refused_records.append(
+                    {
+                        "alert_id": aid,
+                        "symbol": sym,
+                        "status": st,
+                        "reason": "Archive row violates paper-only/order_eligible lock",
+                    }
+                )
+                continue
             try:
                 refuse_live_endpoints(rec)
+                _validate_broker_entry_order_lock(
+                    rec.get("broker_entry_order"), label=f"Archive preset {aid}"
+                )
+                _validate_strict_json_value(rec, path=f"$.archive[{aid}]")
+                _validate_staged_price_stop_contract(
+                    rec,
+                    label=f"Archive preset {aid}",
+                    require_prices=True,
+                    allow_entry_limit_base=True,
+                )
             except ValueError as exc:
                 refused_records.append(
                     {
@@ -2963,6 +3171,28 @@ def prune_and_archive_staged_presets(
                 "script_kind": rec.get("script_kind"),
                 "order_preset_id": rec.get("order_preset_id"),
             }
+        kept_contracts: dict[str, Any] = {}
+        validated_kept: list[dict[str, Any]] = []
+        for kept_item in kept:
+            kept_aid = str(kept_item.get("alert_id") or "").strip()
+            existing_c = existing_contracts.get(kept_aid)
+            sop_k = kept_item.get("session_order_presets")
+            defer_this = _allow_kept_revalidation_defer and (
+                not isinstance(sop_k, Mapping) or len(sop_k) < 4
+            )
+            if not defer_this:
+                kept_item = _validate_existing_staged_preset_row(
+                    kept_item,
+                    contract=existing_c if isinstance(existing_c, Mapping) else None,
+                )
+            validated_kept.append(kept_item)
+            if kept_aid:
+                if isinstance(existing_c, Mapping):
+                    kept_contracts[kept_aid] = dict(existing_c)
+                else:
+                    kept_contracts[kept_aid] = extract_active_preset_contract(kept_item)
+        kept = validated_kept
+
         if safe_to_archive:
             persist_tv_presets_duckdb(
                 eff_duckdb,
@@ -2970,17 +3200,6 @@ def prune_and_archive_staged_presets(
                 source="tv_bridge_prune",
                 meta_by_alert_id=archive_meta,
             )
-
-        kept_contracts: dict[str, Any] = {}
-        for kept_item in kept:
-            kept_aid = str(kept_item.get("alert_id") or "").strip()
-            if not kept_aid:
-                continue
-            existing_c = existing_contracts.get(kept_aid)
-            if isinstance(existing_c, Mapping):
-                kept_contracts[kept_aid] = dict(existing_c)
-            else:
-                kept_contracts[kept_aid] = extract_active_preset_contract(kept_item)
 
         if archived_records or always_write:
             _atomic_write_json(
@@ -3263,6 +3482,17 @@ def validate_tv_alert_payload(
         raise ValueError(
             f"Serialized natr_pct {m.natr_pct} must stay positive, finite, and lossless"
         )
+    collar_f = float(m.limit_collar_bps)
+    if (
+        not math.isfinite(collar_f)
+        or collar_f < 0.0
+        or collar_f > 100.0
+        or Decimal(str(collar_f)) != m.limit_collar_bps
+    ):
+        raise ValueError(
+            f"Serialized limit_collar_bps {m.limit_collar_bps} "
+            "loses precision or overflows [0, 100]"
+        )
     if not math.isfinite(stop_dist_f) or stop_dist_f <= 0.0:
         raise ValueError(f"Serialized stop_distance_pct {stop_dist_pct} must stay positive")
 
@@ -3281,7 +3511,7 @@ def validate_tv_alert_payload(
         "trigger_price": trig_f,
         "stop_price": stop_f,
         "stop_distance_pct": stop_dist_f,
-        "limit_collar_bps": m.limit_collar_bps
+        "limit_collar_bps": collar_f
         if m.order_type == "STOP_LIMIT"
         else float(prof.limit_collar_pct * 10_000),
         "trailing_schedule": m.trailing_schedule,
@@ -3801,8 +4031,39 @@ def resolve_or_stage_symbol_alert(
             return False
         try:
             refuse_live_endpoints(row)
+            _validate_broker_entry_order_lock(row.get("broker_entry_order"), label="reused")
+            sop_r = row.get("session_order_presets")
+            if (
+                isinstance(sop_r, Mapping)
+                and sess_norm in sop_r
+                and isinstance(sop_r[sess_norm], Mapping)
+            ):
+                _validate_broker_entry_order_lock(
+                    sop_r[sess_norm].get("broker_entry_order"), label=f"reused ({sess_norm})"
+                )
             _validate_strict_json_value(row, path="$.reused")
-            _validate_staged_price_stop_contract(row, label="reused", require_prices=True)
+            _validate_staged_price_stop_contract(
+                row,
+                label="reused",
+                require_prices=True,
+                allow_entry_limit_base=(row.get("schema_version") != "tier0.tv-alert.v1"),
+            )
+            validate_session_preset_contract(
+                session=sess_norm,
+                side=side_norm,
+                venue=venue_norm,
+                qty=row.get("qty"),
+                natr_pct=row.get("natr_pct"),
+                order_type=row.get("order_type"),
+                limit_collar_bps=row.get("limit_collar_bps"),
+                trailing_schedule=trailing_sched,
+                wire_fields=row,
+                ref_price=Decimal(str(float(row["trigger_price"]))),
+                semi_auto_confirmed=row.get("semi_auto_confirmed"),
+                live_execution_enabled=row.get("live_execution_enabled"),
+                paper_only=row.get("paper_only"),
+                validate_local_stop_price=True,
+            )
         except ValueError:
             return False
         ts_ms = row.get("ts_utc_ms")
@@ -4500,8 +4761,30 @@ def _canonical_json_default(value: Any) -> Any:
     raise TypeError(f"Object of type {type(value).__name__} is not JSON serializable")
 
 
+def _normalize_canonical_decimals(value: Any) -> Any:
+    """Normalize trailing zeros on Decimals before fallback hashing."""
+    if isinstance(value, Decimal):
+        if value.is_finite():
+            flt = float(value)
+            if math.isfinite(flt) and Decimal(str(flt)) == value:
+                return flt
+            norm = value.normalize()
+            sign, digits, exp = norm.as_tuple()
+            if isinstance(exp, int):
+                n_str = "".join(str(d) for d in digits) or "0"
+                return f"Decimal({'-' if sign else ''}{n_str}e{exp})"
+        return value
+    if isinstance(value, list):
+        return [_normalize_canonical_decimals(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(_normalize_canonical_decimals(v) for v in value)
+    if isinstance(value, Mapping):
+        return {k: _normalize_canonical_decimals(v) for k, v in value.items()}
+    return value
+
+
 def _canonical_json_sha256(obj: Any) -> str:
-    """Deterministic SHA-256 over canonical JSON (fallback to repr if non-JSON)."""
+    """Deterministic SHA-256 over canonical JSON (trailing-zero normalized fallback if non-JSON)."""
     try:
         serialized = json.dumps(
             obj,
@@ -4512,7 +4795,7 @@ def _canonical_json_sha256(obj: Any) -> str:
             default=_canonical_json_default,
         )
     except (TypeError, ValueError):
-        serialized = repr(obj)
+        serialized = repr(_normalize_canonical_decimals(obj))
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
 
 
@@ -4579,6 +4862,18 @@ def _validate_governed_publisher_wire(
         raise ValueError(
             f"Off-grid stop_price {wire.stop_price} in Decision-11 wire violates Rule-612 "
             f"(expected {q_stop})"
+        )
+    if wire.side == "BUY" and (
+        wire.stop_price >= wire.trigger_price or q_stop >= wire.trigger_price
+    ):
+        raise ValueError(
+            f"BUY stop {wire.stop_price} (quantized {q_stop}) in Decision-11 wire "
+            f"must be < trigger {wire.trigger_price}"
+        )
+    if wire.side == "SELL" and min(wire.stop_price, q_stop) <= wire.trigger_price:
+        raise ValueError(
+            f"SELL stop {wire.stop_price} (quantized {q_stop}) in Decision-11 wire "
+            f"must be > trigger {wire.trigger_price}"
         )
     for lbl, val in (
         ("trigger_price", wire.trigger_price),
@@ -5678,6 +5973,7 @@ def _resolve_and_verify_receipt_freshness(
     explicit_relative_error_bound_us: int | None,
     bound_provenance: str | None,
     cached_gate_only: bool = False,
+    now_utc: datetime | None = None,
 ) -> tuple[dict[str, Any], str | None]:
     """Evaluate receipt-time clock freshness and closed-at-receipt on receiver's proven timebase.
 
@@ -5769,6 +6065,13 @@ def _resolve_and_verify_receipt_freshness(
         fresh = _rc.evaluate_clock_freshness(None, receiver_clock_evidence)
         return fresh, "RECEIPT_FRESHNESS_SCAN_CLOCK_PROHIBITED_ORIGIN"
 
+    recv_wall_dt = _rc._parse_utc_instant(receiver_clock_evidence.get("wall_utc"))
+    if recv_wall_dt is None:
+        fresh = _rc.evaluate_clock_freshness(None, receiver_clock_evidence)
+        return fresh, "RECEIPT_FRESHNESS_RECEIVER_CLOCK_MALFORMED"
+    if now_utc is not None and recv_wall_dt > now_utc.astimezone(UTC):
+        fresh = _rc.evaluate_clock_freshness(None, receiver_clock_evidence)
+        return fresh, "RECEIPT_FRESHNESS_FUTURE_RECEIVER_CLOCK"
     env_gen_at = _rc._parse_utc_instant(envelope.generated_at_utc)
     clock_gen_at = _rc._parse_utc_instant(chosen_scan_clock.get("generated_at_utc"))
     bound_ok = (
@@ -6823,6 +7126,7 @@ def _evaluate_decision11_entry_eligibility(
     calibration_expected_cohort_ids_by_side: Mapping[str, Sequence[str]] | None = None,
     candidate: Mapping[str, Any] | None = None,
     retained_acquisition_evidence: Mapping[str, Any] | None = None,
+    now_utc: datetime | None = None,
 ) -> tuple[str, bool, str | None, dict[str, Any] | None, dict[str, Any] | None]:
     """Evaluate all Decision-22 ENTRY predicates fail-closed against current receiver evidence."""
     expected_dir = _DECISION11_SIDE_TO_DIRECTION[envelope.side]
@@ -6924,6 +7228,7 @@ def _evaluate_decision11_entry_eligibility(
         clock_offset_evidence=clock_offset_evidence,
         explicit_relative_error_bound_us=explicit_relative_error_bound_us,
         bound_provenance=bound_provenance,
+        now_utc=now_utc,
     )
     gate_cal = resolved_gate.get("calibration")
     gate_cal_side = (
@@ -7059,6 +7364,7 @@ def _recheck_decision11_duplicate_recovery_eligibility(
     bound_provenance: str | None = None,
     candidate: Mapping[str, Any] | None = None,
     retained_acquisition_evidence: Mapping[str, Any] | None = None,
+    now_utc: datetime | None = None,
 ) -> tuple[bool, str, str | None, dict[str, Any] | None, dict[str, Any] | None]:
     """Re-evaluate freshness & governing eligibility before staging a recovered duplicate."""
     try:
@@ -7107,6 +7413,7 @@ def _recheck_decision11_duplicate_recovery_eligibility(
         calibration_expected_cohort_ids_by_side=calibration_expected_cohort_ids_by_side,
         candidate=candidate,
         retained_acquisition_evidence=retained_acquisition_evidence,
+        now_utc=now_utc,
     )
     return (
         outcome == DECISION11_OUTCOME_ACCEPTED and actionable,
@@ -7335,6 +7642,7 @@ def ingest_decision11_intake_event(
                         ),
                         candidate=candidate,
                         retained_acquisition_evidence=retained_acquisition_evidence,
+                        now_utc=now_utc,
                     )
                     if actionable_preset_emitted:
                         preset_record: dict[str, Any] = {
@@ -7444,8 +7752,8 @@ def _resolve_default_lane_profile(paper_route: str) -> str:
     raise ValueError(f"Unsupported paper_route for Decision-11 intake: {paper_route!r}")
 
 
-def _read_regular_bytes_nofollow(path: Path) -> bytes:
-    """Read a regular file without following symlinks or Windows reparse points."""
+def _read_regular_bytes_nofollow(path: Path, *, max_bytes: int = _MAX_JSON_PAYLOAD_BYTES) -> bytes:
+    """Read a bounded regular file without following symlinks or Windows reparse points."""
     if not hasattr(os, "O_NOFOLLOW"):
         try:
             lst = os.lstat(os.fspath(path))
@@ -7464,12 +7772,44 @@ def _read_regular_bytes_nofollow(path: Path) -> bytes:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             raise ValueError(f"Non-regular file refused: {path}")
+        if st.st_size > max_bytes:
+            raise ValueError(f"File exceeds max {max_bytes} bytes: {path}")
         with os.fdopen(fd, "rb") as handle:
             fd = -1
-            return handle.read()
+            data = handle.read(max_bytes + 1)
+            if len(data) > max_bytes:
+                raise ValueError(f"File exceeds max {max_bytes} bytes: {path}")
+            return data
     finally:
         if fd >= 0:
             os.close(fd)
+
+
+def _read_bounded_stdin_text(*, max_bytes: int = _MAX_JSON_PAYLOAD_BYTES) -> str:
+    """Read UTF-8 text from sys.stdin in bounded chunks BEFORE buffering > max_bytes."""
+    chunks: list[bytes] = []
+    total = 0
+    buf = getattr(sys.stdin, "buffer", None)
+    if buf is not None:
+        while True:
+            part = buf.read(min(65536, max_bytes - total + 1))
+            if not part:
+                break
+            total += len(part)
+            if total > max_bytes:
+                raise ValueError(f"JSON payload exceeds max {max_bytes} bytes")
+            chunks.append(part)
+        return b"".join(chunks).decode("utf-8")
+    text_chunks: list[str] = []
+    while True:
+        part_s = sys.stdin.read(min(65536, max_bytes - total + 1))
+        if not part_s:
+            break
+        total += len(part_s.encode("utf-8"))
+        if total > max_bytes:
+            raise ValueError(f"JSON payload exceeds max {max_bytes} bytes")
+        text_chunks.append(part_s)
+    return "".join(text_chunks)
 
 
 def _extract_held_acquisition_evidence(
@@ -7985,6 +8325,23 @@ def ingest_decision11_publisher_manifest(
             raise ValueError(
                 "Zero-alert publisher manifest requires valid held scan_clock_evidence"
             )
+        gen_at_z = source_scan.get("scan_generated_at_utc")
+        scan_digest_z = source_scan.get("scan_code_digest")
+        if not isinstance(gen_at_z, str) or not isinstance(scan_digest_z, str):
+            raise ValueError(
+                "Zero-alert manifest missing source_scan.scan_generated_at_utc or scan_code_digest"
+            )
+        scan_gen_dt_z = _rc._parse_utc_instant(gen_at_z)
+        clock_gen_dt_z = _rc._parse_utc_instant(scan_clock_z.get("generated_at_utc"))
+        if (
+            scan_gen_dt_z is None
+            or clock_gen_dt_z is None
+            or clock_gen_dt_z != scan_gen_dt_z
+            or scan_clock_z.get(_rc.SCAN_CODE_DIGEST_FIELD) != scan_digest_z
+        ):
+            raise ValueError(
+                "Zero-alert held scan_clock_evidence does not match source_scan digest or timestamp"
+            )
         eff_recv_clock_z = receiver_clock_evidence
         if eff_recv_clock_z is None:
             eff_recv_clock_z = _rc.capture_observer_clock_evidence(
@@ -7994,21 +8351,26 @@ def ingest_decision11_publisher_manifest(
             eff_recv_clock_z
         ):
             raise ValueError("Invalid or prohibited receiver_clock_evidence on zero-alert intake")
+        recv_wall_dt = _rc._parse_utc_instant(eff_recv_clock_z.get("wall_utc"))
+        if recv_wall_dt is None:
+            raise ValueError("Zero-alert receiver_clock_evidence missing valid UTC wall_utc")
+        if now_utc is not None and recv_wall_dt > now_utc.astimezone(UTC):
+            raise ValueError("Future receiver_clock_evidence rejected on zero-alert intake")
         fresh_z = _rc.evaluate_clock_freshness(
             scan_clock_z,
             eff_recv_clock_z,
             ceiling_seconds=min(max_age, _rc.SOURCE_FRESHNESS_CEILING_SECONDS),
             offset_evidence=clock_offset_evidence,
         )
-        if not fresh_z.get("available"):
+        lower_z = fresh_z.get("lower_bound_us")
+        if not fresh_z.get("available") or (isinstance(lower_z, int) and lower_z < 0):
             raise ValueError(
                 f"Zero-alert publication failed shared freshness evaluation: "
                 f"{fresh_z.get('verdict')}"
             )
-        recv_wall_dt = _rc._parse_utc_instant(eff_recv_clock_z.get("wall_utc"))
-        if recv_wall_dt is None:
-            raise ValueError("Zero-alert receiver_clock_evidence missing valid UTC wall_utc")
         eff_now_z = now_utc.astimezone(UTC) if now_utc is not None else recv_wall_dt
+        if clock_gen_dt_z > eff_now_z:
+            raise ValueError("Future zero-alert scan clock rejected")
         age_z = (eff_now_z - pub_dt).total_seconds()
         if age_z < 0.0 or age_z > float(max_age):
             raise ValueError(
@@ -8157,6 +8519,7 @@ def ingest_decision11_publisher_manifest(
                     clock_offset_evidence=clock_offset_evidence,
                     candidate=cand,
                     retained_acquisition_evidence=eff_retained_acq,
+                    now_utc=now_utc,
                 )
                 res["recovery_eligible"] = rec_ok
                 if rec_gov is not None:
@@ -8286,7 +8649,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         if a.ingest_decision11 == "-":
             raw_obj = _loads_strict_json(
-                sys.stdin.read(),
+                _read_bounded_stdin_text(),
                 preserve_decimal_floats=False,
                 exact_decision11_payload=True,
             )
@@ -8544,7 +8907,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "cannot enter --live-intake"
             )
         if a.validate_display_alert == "-":
-            raw_disp_text = sys.stdin.read()
+            raw_disp_text = _read_bounded_stdin_text()
         else:
             disp_path = Path(a.validate_display_alert)
             _require_native_bridge_path(disp_path)
@@ -8555,7 +8918,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
     if a.ingest_stdin or a.ingest_file is not None:
         if a.ingest_stdin:
-            raw_ingest_text = sys.stdin.read()
+            raw_ingest_text = _read_bounded_stdin_text()
         else:
             _require_native_bridge_path(a.ingest_file)
             raw_ingest_text = _read_regular_bytes_nofollow(a.ingest_file).decode("utf-8")

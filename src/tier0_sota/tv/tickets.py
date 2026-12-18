@@ -26,10 +26,13 @@ from pydantic import ValidationError
 from tier0_sota import engine as _eng
 from tier0_sota import risk as _risk
 from tier0_sota.tv.bridge import (
+    _LIVE_VENUE_PROFILES,
+    _PAPER_VENUE_PROFILES,
     DEFAULT_MANIFEST_DIR,
     MAX_INPUT_AGE_MS,
     TvAlertV1,
     _loads_strict_json,
+    _parse_strict_finite_decimal,
     _read_regular_bytes_nofollow,
     _require_native_bridge_path,
     build_session_broker_metadata,
@@ -4391,9 +4394,18 @@ def _build_symbol_order_card(
     )
     side_str = str(row["side"]).strip().upper()
     r_side: _risk.Side = "SHORT" if side_str in {"SELL", "SHORT"} else "LONG"
-    entry_px_f = _opt_float(row.get("live_price") or row.get("trigger_price"), min_val=0.0001)
-    safe_entry_px = entry_px_f if entry_px_f is not None else 100.0
-    entry_px_dec = Decimal(str(round(safe_entry_px, 4)))
+    raw_entry_px = (
+        row.get("live_price") if row.get("live_price") is not None else row.get("trigger_price")
+    )
+    entry_px_f = _opt_float(raw_entry_px, min_val=0.0001)
+    entry_px_dec = Decimal("100")
+    if raw_entry_px is not None:
+        try:
+            cand_entry = _parse_strict_finite_decimal(raw_entry_px, "entry_price")
+            if cand_entry >= Decimal("0.0001"):
+                entry_px_dec = cand_entry
+        except ValueError:
+            pass
     natr_f = _opt_float(row.get("natr_pct"), min_val=0.0001) or 0.015
     natr_dec = Decimal(str(round(natr_f, 6)))
     raw_spec = row.get("non_noise_trail_spec")
@@ -4420,13 +4432,24 @@ def _build_symbol_order_card(
         if row.get("collar_now_bps") is not None
         else row.get("limit_collar_bps")
     )
-    collar_bps_opt = _opt_float(raw_collar_val, min_val=0.0)
-    collar_bps_dec = Decimal(str(round(collar_bps_opt, 2))) if collar_bps_opt is not None else None
-    raw_stop_f = _opt_float(
-        row.get("stop_now") if row.get("stop_now") is not None else row.get("stop_price"),
-        min_val=0.0001,
-    )
-    stop_px_dec = Decimal(str(round(raw_stop_f, 4))) if raw_stop_f is not None else None
+    collar_bps_dec: Decimal | None = None
+    if raw_collar_val is not None:
+        try:
+            cand_col = _parse_strict_finite_decimal(raw_collar_val, "limit_collar_bps")
+            if cand_col >= Decimal("0"):
+                collar_bps_dec = cand_col
+        except ValueError:
+            pass
+    collar_bps_opt = float(collar_bps_dec) if collar_bps_dec is not None else None
+    raw_stop_val = row.get("stop_now") if row.get("stop_now") is not None else row.get("stop_price")
+    stop_px_dec: Decimal | None = None
+    if raw_stop_val is not None:
+        try:
+            cand_stop = _parse_strict_finite_decimal(raw_stop_val, "stop_price")
+            if cand_stop >= Decimal("0.0001"):
+                stop_px_dec = cand_stop
+        except ValueError:
+            pass
     rev_pct_dec = max(
         Decimal("0.0010"),
         Decimal(str(trail_spec["fast_sell_non_noise_reversal_pct"])),
@@ -6289,13 +6312,17 @@ def build_finos_tv_cockpit(
 
 
 def _read_json_optional(path: Path) -> dict[str, Any]:
-    if not path.is_file():
+    if not path.exists() and not path.is_symlink():
         return {}
+    _require_native_bridge_path(path)
+    raw_bytes = _read_regular_bytes_nofollow(path)
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        return raw if isinstance(raw, dict) else {}
-    except (OSError, json.JSONDecodeError):
-        return {}
+        raw = _loads_strict_json(raw_bytes.decode("utf-8"), preserve_decimal_floats=False)
+    except (UnicodeDecodeError, ValueError) as exc:
+        raise ValueError(f"Invalid optional JSON receipt {path}: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise ValueError(f"Optional JSON receipt must be a JSON object: {path}")
+    return raw
 
 
 def _load_manual_staged_presets(out_dir: Path, manifest_dir: Path) -> list[dict[str, Any]]:
@@ -7193,11 +7220,24 @@ def _reject_legacy_tv_watchlist_id(value: Any, *, context: str) -> None:
             stack.extend(cur.values())
         elif isinstance(cur, (list, tuple, set, frozenset)):
             stack.extend(cur)
+        elif isinstance(cur, float) and not isinstance(cur, bool):
+            if (
+                math.isfinite(cur)
+                and cur.is_integer()
+                and str(int(cur)) in _LEGACY_RETIRED_TV_WATCHLIST_IDS
+            ):
+                raise ValueError(
+                    f"Legacy retired TradingView watchlist_id {cur!r} refused in {context}; "
+                    f"canonical watchlists are {sorted(CANONICAL_TV_WATCHLIST_IDS)}"
+                )
         elif isinstance(cur, (str, int)) and not isinstance(cur, bool):
             tok = str(cur).strip()
-            if tok in _LEGACY_RETIRED_TV_WATCHLIST_IDS or tok.upper() in {
-                f"WATCHLIST:{wid}" for wid in _LEGACY_RETIRED_TV_WATCHLIST_IDS
-            }:
+            tok_norm = tok[:-2] if tok.endswith(".0") and tok[:-2].isdigit() else tok
+            if (
+                tok in _LEGACY_RETIRED_TV_WATCHLIST_IDS
+                or tok_norm in _LEGACY_RETIRED_TV_WATCHLIST_IDS
+                or tok.upper() in {f"WATCHLIST:{wid}" for wid in _LEGACY_RETIRED_TV_WATCHLIST_IDS}
+            ):
                 raise ValueError(
                     f"Legacy retired TradingView watchlist_id {tok!r} refused in {context}; "
                     f"canonical watchlists are {sorted(CANONICAL_TV_WATCHLIST_IDS)}"
@@ -8923,9 +8963,7 @@ def refresh_tickets_from_paths(
             "Movers manifest must be a JSON object with a valid entries/movers section"
         )
     _validate_v2_movers_freshness(movers, now_utc=eff_wall_now)
-    if bundle_path is not None and (
-        bundle_path.is_symlink() or any(anc.is_symlink() for anc in bundle_path.parents)
-    ):
+    if bundle_path is not None:
         _require_native_bridge_path(bundle_path)
     bundle = (
         _loads_strict_json(
@@ -8992,7 +9030,8 @@ def refresh_tickets_from_paths(
     extreme_presets: list[dict[str, Any]] = []
     early_ignition_presets: list[dict[str, Any]] = []
     meta_by_id: dict[str, dict[str, Any]] = {}
-    if movers.get("schema_version") == "tier0.whole-market-movers.v2":
+    is_paper_staging_vp = vp not in _LIVE_VENUE_PROFILES and vp in _PAPER_VENUE_PROFILES
+    if movers.get("schema_version") == "tier0.whole-market-movers.v2" and is_paper_staging_vp:
         # Replace only the scanner-owned snapshot; manual/Pine intake has its own history.
         macro_regime_int = int((doc.get("macro_regime") or {}).get("regime", 0))
         for t in doc["tickets"]:
@@ -9009,6 +9048,9 @@ def refresh_tickets_from_paths(
                 and t["shortable"]
                 and (vu != "ALPACA" or t["active_session"] != "OVERNIGHT")
             ):
+                t_vp = str(t.get("venue_profile") or vp).strip().upper()
+                if t_vp in _LIVE_VENUE_PROFILES or t_vp not in _PAPER_VENUE_PROFILES:
+                    continue
                 validated = validate_tv_alert_payload(
                     t["tv_alert_preset"], watchlist_manifest=movers, venue=vu
                 )
@@ -9022,7 +9064,7 @@ def refresh_tickets_from_paths(
                     "archetype": t.get("archetype"),
                     "pair_symbol": t.get("pair_symbol"),
                     "order_preset_id": t.get("order_preset_id"),
-                    "venue_profile": t.get("venue_profile") or vp,
+                    "venue_profile": t_vp,
                 }
         presets = [*extreme_presets, *early_ignition_presets]
         doc["staged_count"] = len(presets)
@@ -9031,11 +9073,15 @@ def refresh_tickets_from_paths(
             "scan_generated_at_utc": movers["generated_at_utc"],
             "active_session": doc["active_session"],
             "venue_profile": vp,
+            "paper_only": True,
+            "live_execution_enabled": False,
             "semi_auto_confirmed": False,
             "extreme_mover_confirmed_count": len(extreme_presets),
             "session_early_ignition_count": len(early_ignition_presets),
             "presets": presets,
         }
+    elif movers.get("schema_version") == "tier0.whole-market-movers.v2":
+        doc["staged_count"] = 0
 
     # Sync canonical Pine scripts to destination BEFORE building receipt/layout/convergence,
     # keeping `synced_pine_shas` immutable so receipt write verifies on-disk parity against sync.
@@ -11277,6 +11323,7 @@ def run_preset_setup_automation(
         now_utc=ts_utc,
         active_session=active_sess,
         always_write=True,
+        _allow_kept_revalidation_defer=True,
     )
 
     movers_path = manifest_dir / "live_whole_market_movers_manifest.json"
