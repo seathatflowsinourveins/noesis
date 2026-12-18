@@ -1105,6 +1105,7 @@ def _assert_paper_apps_mounted_widgets_never_read_live_or_mixed_sources(
         "finos_paper_farm_performance.json",
         "live_lane_performance_manifest.json",
         "persymbol_e2e_2020_2026_manifest.json",
+        "compounding_self_reflection_manifest.json",
     }
     # Populate ALL forbidden/mixed files on disk BEFORE arming spies so Path.is_file() is True.
     for fname in forbidden_names:
@@ -1153,7 +1154,11 @@ def _assert_paper_apps_mounted_widgets_never_read_live_or_mixed_sources(
         def __exit__(self, *args: object) -> None:
             return None
 
-    monkeypatch.setattr(openbb_main.urllib.request, "urlopen", lambda *a, **kw: _FastResp())
+    class _FastOpener:
+        def open(self, *a: Any, **kw: Any) -> _FastResp:
+            return _FastResp()
+
+    monkeypatch.setattr(openbb_main.urllib.request, "build_opener", lambda *a, **kw: _FastOpener())
 
     client = TestClient(openbb_main.app)
     apps = client.get("/apps.json").json()
@@ -1161,6 +1166,14 @@ def _assert_paper_apps_mounted_widgets_never_read_live_or_mixed_sources(
 
     mounted_ids = [item["i"] for tab in apps[0]["tabs"].values() for item in tab["layout"]]
     assert len(mounted_ids) == 14
+    col_defs = (
+        widgets["tier0_all_lanes_provenance"]
+        .get("data", {})
+        .get("table", {})
+        .get("columnsDefs", [])
+    )
+    assert any(c.get("field") == "protection_status" and not c.get("hide") for c in col_defs)
+    assert any(c.get("hide") is True for c in col_defs)
     for wid in mounted_ids:
         spec = widgets[wid]
         if spec.get("type") == "iframe":

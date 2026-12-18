@@ -1941,9 +1941,36 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
         )
     )
     assert pure_paper["schema_version"] == perf.PAPER_LANES_ONLY_PERFORMANCE_SCHEMA
-    assert pure_paper["paper_only"] is True
+    # P1-04: missing lane statuses MUST yield provenance_verified=False & paper_only=False
+    assert pure_paper["provenance_verified"] is False
+    assert pure_paper["paper_only"] is False
     assert pure_paper["live_execution_enabled"] is False
     assert pure_paper["order_eligible"] is False
+
+    # Seed clean affirmative IBKR + Alpaca statuses for broker coverage reconciliation checks
+    def _seed_ibkr(
+        *, unprot: int = 0, total_native: int = 0, copied: bool = False, obs_ts: str | None = None
+    ) -> None:
+        (manifests / "ibkr_du_4002_live_automation_status.json").write_text(
+            json.dumps(
+                {
+                    "generated_at_utc": now_dt.isoformat(),
+                    "unprotected_shares_count_at_utc": obs_ts or now_dt.isoformat(),
+                    "submitter_telemetry_copied": copied,
+                    "environment": "PAPER",
+                    "paper_only": True,
+                    "live_execution_enabled": False,
+                    "account_alias": "IBKR_DU_4002",
+                    "account_id": "DU4002",
+                    "native_submitter_wired": True,
+                    "native_covered_shares": total_native,
+                    "enforceable_managed_covered_shares": 0,
+                    "unprotected_shares_count": unprot,
+                }
+            ),
+            encoding="utf-8",
+        )
+
     assert "live_tier1_telemetry" not in pure_paper
     assert "live_1share_performance" not in pure_paper
     assert "live_lane_performance" not in pure_paper
@@ -2031,8 +2058,80 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
         ),
         encoding="utf-8",
     )
+    _seed_ibkr()
     r_frac, u_frac = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
     assert r_frac == pytest.approx(0.0) and u_frac == pytest.approx(0.25)
+
+    # P1-07: tiny fractional gap 0.0000001 MUST NOT round away to ratio=1.0, gap=0.0
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "position_shares_total": 1,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": "0.0000001",
+                "all_shares_protected": False,
+                "accounts_not_read": [],
+                "orders_unreadable_accounts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_micro, u_micro = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert r_micro < 1.0 and u_micro == pytest.approx(1e-7)
+
+    # P1-07: share_protection_table row key unprotected_shares_count mismatch -> NaN
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "position_shares_total": 10,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": "0",
+                "all_shares_protected": True,
+                "accounts_not_read": [],
+                "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {"account": "ALPACA_PA1", "whole_shares": 10, "unprotected_shares_count": 2}
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_tbl_bad, _ = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert math.isnan(r_tbl_bad)
+
+    # P1-08: Alpaca 2 uncovered + IBKR 1 uncovered -> reconciled total 3
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "position_shares_total": 10,
+                "unprotected_shares_count": 2,
+                "fractional_unprotected_qty": "0",
+                "all_shares_protected": False,
+                "accounts_not_read": [],
+                "orders_unreadable_accounts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    _seed_ibkr(unprot=1, total_native=9)
+    r_comb, u_comb = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert u_comb == pytest.approx(3.0) and r_comb == pytest.approx(17.0 / 20.0)
+    _seed_ibkr()
 
     # True zero open positions (all_shares_protected=True) -> ratio=1.0, unprot=0.0
     (manifests / "lossless_coverage_manifest.json").write_text(
@@ -2130,7 +2229,7 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
     )
     r_ibkr_gap, _ = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
     assert math.isnan(r_ibkr_gap)
-    (manifests / "ibkr_du_4002_live_automation_status.json").unlink()
+    _seed_ibkr()
     (manifests / "lossless_coverage_manifest.json").write_text(
         json.dumps(
             {
@@ -2150,12 +2249,21 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
         encoding="utf-8",
     )
 
-    # P1-6 stale 2h-old momentum movers rejected from tv_half_auto & Prometheus export
+    # P1-14 & P2-02: stale price_observed_at_utc rejected; newer duplicate beats older 160
+    # stale momentum yields NaN ignition count (never false 0)
     (manifests / "live_whole_market_movers_manifest.json").write_text(
         json.dumps(
             {
-                "generated_at_utc": (now_dt - timedelta(hours=2)).isoformat(),
-                "entries": [{"symbol": "OLDM", "session": "RTH", "score": 150.0, "rvol": 4.0}],
+                "generated_at_utc": now_dt.isoformat(),
+                "entries": [
+                    {
+                        "symbol": "OLDM",
+                        "session": "RTH",
+                        "score": 150.0,
+                        "rvol": 4.0,
+                        "price_observed_at_utc": (now_dt - timedelta(hours=2)).isoformat(),
+                    }
+                ],
             }
         ),
         encoding="utf-8",
@@ -2163,6 +2271,45 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
     m_stale_mom = agg.aggregate(now_utc=now_dt)
     assert m_stale_mom["tv_half_auto"]["momentum_movers"] == []
     assert m_stale_mom["tv_half_auto"]["momentum_stale"] is True
+    reg_stale_mom, _ = perf.export_prometheus_metrics(m_stale_mom)
+    ign_stale = [
+        s.value
+        for mf in reg_stale_mom.collect()
+        for s in mf.samples
+        if s.name == "tier0_momentum_ignition_count"
+    ]
+    assert len(ign_stale) == 1 and math.isnan(ign_stale[0])
+
+    # Newer duplicate NVDA (score 20) must beat earlier older NVDA (score 160)
+    (manifests / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_dt.isoformat(),
+                "entries": [
+                    {
+                        "symbol": "NVDA",
+                        "calibrated_category": "PREMARKET_CATALYST_LEADER",
+                        "session": "RTH",
+                        "score": 160.0,
+                        "rvol": 4.0,
+                        "price_observed_at_utc": (now_dt - timedelta(seconds=80)).isoformat(),
+                    },
+                    {
+                        "symbol": "NVDA",
+                        "calibrated_category": "PREMARKET_CATALYST_LEADER",
+                        "session": "RTH",
+                        "score": 20.0,
+                        "rvol": 2.0,
+                        "price_observed_at_utc": now_dt.isoformat(),
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_dup_mom = agg.aggregate(now_utc=now_dt)
+    assert [m["score"] for m in m_dup_mom["tv_half_auto"]["momentum_movers"]] == [20.0]
+    assert m_dup_mom["tv_half_auto"]["momentum_ignition_count"] == 1
     (manifests / "live_whole_market_movers_manifest.json").unlink()
 
     # P1-1 symlink to LIVE lane status MUST NOT leak into paper_lanes_only_performance

@@ -939,6 +939,25 @@
                 }
               }
             ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Broker Unprotected Shares"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "short"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#F87171"
+                }
+              }
+            ]
           }
         ]
       },
@@ -948,8 +967,7 @@
           "placement": "bottom",
           "showLegend": true,
           "calcs": [
-            "lastNotNull",
-            "max"
+            "lastNotNull"
           ]
         },
         "tooltip": {
@@ -979,9 +997,14 @@
           "refId": "D"
         },
         {
-          "expr": "max((tier0_paper_farm_broker_protected_shares_ratio and ((time() - timestamp(tier0_paper_farm_broker_protected_shares_ratio)) <= 120)))",
+          "expr": "min(tier0_paper_farm_broker_protected_shares_ratio) and ((time() - min(tier0_paper_farm_broker_coverage_observed_epoch_seconds)) <= 120) and ((time() - max(timestamp(tier0_paper_farm_broker_protected_shares_ratio))) <= 120)",
           "legendFormat": "Broker Cover Ratio",
           "refId": "E"
+        },
+        {
+          "expr": "max(tier0_paper_farm_broker_unprotected_shares_count) and ((time() - min(tier0_paper_farm_broker_coverage_observed_epoch_seconds)) <= 120) and ((time() - max(timestamp(tier0_paper_farm_broker_unprotected_shares_count))) <= 120)",
+          "legendFormat": "Broker Unprotected Shares",
+          "refId": "F"
         }
       ]
     }

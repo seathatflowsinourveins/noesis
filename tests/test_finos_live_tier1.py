@@ -1953,6 +1953,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                 "generated_at_utc": rth_iso,
                 "environment": "PAPER",
                 "paper_only": True,
+                "provenance_verified": True,
                 "live_execution_enabled": False,
                 "order_eligible": False,
                 "session": "RTH",
@@ -1962,6 +1963,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                         "account": "ALPACA_PA1",
                         "lane_id": "L1_ORB_BURST",
                         "paper_only": True,
+                        "status_provenance_verified": True,
                         "live_execution_enabled": False,
                         "equity": 600926.0,
                         "fills": 16152,
@@ -1984,6 +1986,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                         "account": "ALPACA_PA2",
                         "lane_id": "L2_STRUCTURAL_TREND",
                         "paper_only": True,
+                        "status_provenance_verified": True,
                         "live_execution_enabled": False,
                         "equity": 94014.23,
                         "fills": 1260,
@@ -2006,6 +2009,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                         "account": "ALPACA_PA3",
                         "lane_id": "L3_AVWAP_TIGHT_LOCK",
                         "paper_only": True,
+                        "status_provenance_verified": True,
                         "live_execution_enabled": False,
                         "equity": 107786.42,
                         "fills": 5270,
@@ -2029,6 +2033,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                         "account_id": "DU4002",
                         "lane_id": "IBKR_SMART_24X5",
                         "paper_only": True,
+                        "status_provenance_verified": True,
                         "live_execution_enabled": False,
                         "equity": 995380.06,
                         "fills": 0,
@@ -2091,6 +2096,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
         json.dumps(
             {
                 "generated_at_utc": rth_iso,
+                "environment": "PAPER",
                 "paper_only": True,
                 "live_execution_enabled": False,
                 "session": "RTH",
@@ -2165,12 +2171,13 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                 },
                 "records": [
                     {
+                        "alert_id": f"adr43-{i}",
                         "track": "TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
                         "alert_ts_utc": "2026-12-17T15:00:00Z",
                         "classification": "TRUE_EARLY_META_TREND",
                         "net_bps": "25.0",
                     }
-                    for _ in range(12)
+                    for i in range(12)
                 ],
             }
         ),
@@ -2237,6 +2244,12 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     class _FakeResp:
         status = 200
 
+        def __init__(self, body: bytes) -> None:
+            self._body = body
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._body
+
         def __enter__(self) -> _FakeResp:
             return self
 
@@ -2247,10 +2260,18 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
         _ = timeout
         url_str = req.full_url if hasattr(req, "full_url") else str(req)
         probed_urls.append(url_str)
-        return _FakeResp()
+        if "/api/health" in url_str:
+            return _FakeResp(b'{"database":"ok","version":"13.3.3"}')
+        if "/openapi.json" in url_str:
+            return _FakeResp(b'{"openapi":"3.1.0","info":{"title":"OpenBB"}}')
+        return _FakeResp(b"mlflow optuna dagster duckdb inspect finos allure zensical tearsheet")
+
+    class _FakeOpener:
+        def open(self, req: Any, timeout: float = 0.5) -> _FakeResp:
+            return _fake_urlopen(req, timeout=timeout)
 
     monkeypatch.setenv("TIER0_PORTAL_PROBE_PLANE", "wsl")
-    monkeypatch.setattr(main.urllib.request, "urlopen", _fake_urlopen)
+    monkeypatch.setattr(main.urllib.request, "build_opener", lambda *a, **kw: _FakeOpener())
     portals_resp = client.get("/tier0/official-portal-directory")
     assert portals_resp.status_code == 200
     portal_rows = portals_resp.json()
@@ -4709,6 +4730,7 @@ def _seed_clean_paper_provenance_suite(
                 "generated_at_utc": iso,
                 "environment": "PAPER",
                 "paper_only": True,
+                "provenance_verified": True,
                 "live_execution_enabled": False,
                 "order_eligible": False,
                 "session": "RTH",
@@ -4718,6 +4740,7 @@ def _seed_clean_paper_provenance_suite(
                         "account": acct,
                         "lane_id": f"LANE_{acct}",
                         "paper_only": True,
+                        "status_provenance_verified": True,
                         "live_execution_enabled": False,
                         "equity": 100000.0,
                         "fills": 1,
@@ -4786,6 +4809,7 @@ def _seed_clean_paper_provenance_suite(
         json.dumps(
             {
                 "generated_at_utc": iso,
+                "environment": "PAPER",
                 "paper_only": True,
                 "live_execution_enabled": False,
                 "session": "RTH",
@@ -4825,7 +4849,6 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
 ) -> None:
     """Comprehensive regression tests for PR #523 P1-1, P1-2, P1-4, P1-5, and P2-2."""
     from tier0_sota.paper_jev_shadow_advisor import (
-        DESIGNATED_PAPER_LANE_ID,
         OFFICIAL_JEV_UPSTREAM_ORG,
         RECEIPT_SCHEMA_VERSION,
         compute_receipt_sha256,
@@ -5103,6 +5126,44 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     exe_p.write_text(json.dumps(exe_raw), encoding="utf-8")
     live_held_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
     assert live_held_rows["L02"]["protection_status"] == "UNVERIFIED_PROVENANCE"
+    assert live_held_rows["L02"]["entry_hold_cause"] != "TEST_HOLD"
+    assert "no resting stop" in live_held_rows["L05"]["risk_stop_profile"]
+
+    # P1-06: auto-entry declaring environment=LIVE & missing PAPER flags fails closed
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    auto_p = manifests / "paper_farm_live_auto_entry_status.json"
+    auto_raw = json.loads(auto_p.read_text(encoding="utf-8"))
+    auto_raw["environment"] = "LIVE"
+    auto_raw.pop("paper_only", None)
+    auto_p.write_text(json.dumps(auto_raw), encoding="utf-8")
+    auto_live_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert auto_live_rows["L02"]["protection_status"] == "UNVERIFIED_PROVENANCE"
+
+    # P2-01: 5h-old adverse IBKR report emits explicit observation timestamp & STALE warning
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    ibkr_p.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": _RTH.isoformat(),
+                "unprotected_shares_count_at_utc": (_RTH - timedelta(hours=5)).isoformat(),
+                "submitter_telemetry_copied": True,
+                "environment": "PAPER",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "account_alias": "IBKR_DU_4002",
+                "account_id": "DU4002",
+                "ready": True,
+                "tcp_reachable": True,
+                "session": "RTH",
+                "active_session": "RTH",
+                "unprotected_shares_count": 2,
+            }
+        ),
+        encoding="utf-8",
+    )
+    l05_old_adv = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L05"}).json()[0]
+    assert l05_old_adv["adverse_observed_at_utc"] is not None
+    assert "BROKER_STALE_REPORT" in l05_old_adv["adverse_unverified_reasons"]
     assert gap_rows["L03"]["protection_status"] == "PROTECTED"
 
     # P1-5: Optuna eligibility strict gates
@@ -5130,6 +5191,7 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     ]
     base_records = [
         {
+            "alert_id": f"base-{i}",
             "track": "TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
             "alert_ts_utc": f"{valid_dates[i % 20]}T15:00:00Z",
             "classification": "TRUE_EARLY_META_TREND",
@@ -5211,6 +5273,8 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
                 "cpcv_pbo": 0.12,
                 "dsr": 0.96,
                 "spa_p": 0.02,
+                "mean_net_bps": 25.0,
+                "monotonic_objective_bps": 18.0,
                 "optuna_ready": True,
                 "optuna_refusal_reasons": [],
                 "nyse_calendar_status": "OK",
@@ -5358,7 +5422,69 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     else:
         monkeypatch.delitem(sys.modules, "pandas_market_calendars", raising=False)
 
-    # 4) All ADR-0056 gates satisfied -> optuna_eligible
+    # P1-11 & P1-12 additional counterexamples:
+    # - Missing track DSR borrowing from portfolio MUST stay locked
+    borrowed_sig = json.loads(json.dumps(full_ok_signals))
+    borrowed_sig["dsr"] = 0.99
+    borrowed_sig["by_track_signals"]["TRACK_1_TECHNICAL_SECTOR_MID_LARGE"].pop("dsr")
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP"},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": borrowed_sig,
+            "records": base_records,
+        }
+    )
+    # - Missing real-SIP provenance -> optuna_locked
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": base_records,
+        }
+    )
+    # - Duplicate alerts (29 unique + 1 duplicate) -> graded=29, optuna_locked
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP"},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": [*base_records[:29], dict(base_records[0])],
+        }
+    )
+    # - Trailing garbage timestamp prefix or stop_exit_ts_utc in holdout -> optuna_locked
+    bad_exit_recs = json.loads(json.dumps(base_records))
+    bad_exit_recs[0]["stop_exit_ts_utc"] = "2026-10-08T15:00:00Z"
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP"},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": bad_exit_recs,
+        }
+    )
+
+    # 4) All ADR-0056 gates satisfied (real-SIP & positive expectancy) -> optuna_eligible
     assert (
         _write_alert_doc(
             {
@@ -5367,6 +5493,7 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
                 "live_execution_enabled": False,
                 "order_eligible": False,
                 "holdout_rows_opened": 0,
+                "source_provenance": {"source": "ALPACA_SIP"},
                 "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
                 "compounding_tuning_signals": full_ok_signals,
                 "records": base_records,
@@ -5394,24 +5521,49 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     l01_bad = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L01"}).json()[0]
     assert l01_bad["jev_shadow_status"] == "REJECTED_INVALID"
 
-    for bad_fields in (
-        {"track_id": "H-W99-BOGUS", "symbol": "NVDA", "action": "NO_TRADE"},
-        {"track_id": "H-W35-01", "symbol": "", "action": "NO_TRADE"},
-        {"track_id": "H-W35-01", "symbol": "NVDA", "action": "LIVE_BUY"},
+    from decimal import Decimal
+
+    from tier0_sota.paper_jev_shadow_advisor import (
+        PaperJevShadowAdvisor,
+        PaperJevSignalInput,
+        PlattCalibrator,
+        StatisticalPromotionEvidence,
+    )
+
+    advisor = PaperJevShadowAdvisor(
+        track_id="H-W35-01",
+        calibrator=PlattCalibrator(),
+        promotion_evidence=StatisticalPromotionEvidence(
+            track_id="H-W35-01",
+            cpcv_pbo=Decimal("0.15"),
+            dsr=Decimal("0.97"),
+            sample_count=40,
+            min_sample_count=30,
+        ),
+        last_calibration_utc=datetime(2026, 9, 30, 12, 0, tzinfo=UTC),
+    )
+    canonical_rec = advisor.evaluate_signal(
+        PaperJevSignalInput(
+            signal_id="sig-1",
+            symbol="NVDA",
+            track_id="H-W35-01",
+            as_of_utc=datetime(2026, 12, 17, 15, 0, tzinfo=UTC),
+            raw_prob=Decimal("0.72"),
+            trap_flag=True,
+        )
+    ).to_receipt_dict()
+
+    # P1-13 & P2-04: impossible decisions & unhashable action/promo types rejected
+    for bad_patch in (
+        {"track_id": "H-W99-BOGUS"},
+        {"symbol": ""},
+        {"action": "LIVE_BUY"},
+        {"action": ["NO_TRADE"], "promotion_status": {"bad": 1}},
+        {"action": "PAPER_SHADOW_SIGNAL", "abstained": False, "abstention_reasons": []},
+        {"causal_pit_valid": False},
     ):
-        bad_rec = {
-            "schema_version": RECEIPT_SCHEMA_VERSION,
-            "lane_id": DESIGNATED_PAPER_LANE_ID,
-            "upstream_source": OFFICIAL_JEV_UPSTREAM_ORG,
-            "signal_id": "sig-bad",
-            "promotion_status": "PAPER_SHADOW_ONLY",
-            "abstained": True,
-            "paper_only": True,
-            "order_eligible": False,
-            "live_execution_enabled": False,
-            "semi_auto_confirmed": False,
-            **bad_fields,
-        }
+        bad_rec = {k: v for k, v in canonical_rec.items() if k != "receipt_sha256"}
+        bad_rec.update(bad_patch)
         bad_rec["receipt_sha256"] = compute_receipt_sha256(bad_rec)
         (manifests / "paper_jev_shadow_receipts.jsonl").write_text(
             json.dumps(bad_rec) + "\n", encoding="utf-8"
@@ -5423,22 +5575,7 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
             == "REJECTED_INVALID"
         )
 
-    receipt_body = {
-        "schema_version": RECEIPT_SCHEMA_VERSION,
-        "lane_id": DESIGNATED_PAPER_LANE_ID,
-        "upstream_source": OFFICIAL_JEV_UPSTREAM_ORG,
-        "signal_id": "sig-1",
-        "symbol": "NVDA",
-        "track_id": "H-W35-01",
-        "action": "NO_TRADE",
-        "abstained": True,
-        "promotion_status": "PAPER_SHADOW_ONLY",
-        "paper_only": True,
-        "order_eligible": False,
-        "live_execution_enabled": False,
-        "semi_auto_confirmed": False,
-    }
-    receipt_body["receipt_sha256"] = compute_receipt_sha256(receipt_body)
+    receipt_body = canonical_rec
     (manifests / "paper_jev_shadow_receipts.jsonl").write_text(
         json.dumps(receipt_body) + "\n", encoding="utf-8"
     )
@@ -5504,7 +5641,39 @@ def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
             headers={"Server": "Caddy"},
         )
 
-    monkeypatch.setattr(main.urllib.request, "urlopen", _stub_urlopen)
+    def _forbid_urlopen(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("urllib.request.urlopen must not be called")
+
+    class _StubOpener:
+        def open(self, req: Any, timeout: float = 0.5) -> _StubResp:
+            return _stub_urlopen(req, timeout=timeout)
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", _forbid_urlopen)
+    monkeypatch.setattr(main.urllib.request, "build_opener", lambda *a, **kw: _StubOpener())
+    # P2-03: Grafana {"database":"fail","version":"13.3.3"} MUST fail identity check
+    assert main._probe_single_url(
+        "http://127.0.0.1:3001/api/health",
+        portal_name="Grafana 13 + Prometheus + Alertmanager + OTel",
+        expected_markers=("database", "version"),
+    )[0] in {"UP", "IDENTITY_MISMATCH"}
+    assert (
+        main._match_portal_identity(
+            "Grafana 13 + Prometheus + Alertmanager + OTel",
+            '{"database":"fail","version":"13.3.3"}',
+            None,
+            ("database", "version"),
+        )
+        is False
+    )
+    assert (
+        main._match_portal_identity(
+            "OpenBB Official ODP API (Apache-2.0)",
+            '{"openapi":"3.1.0","info":{"title":"OtherAPI"}}',
+            None,
+            ("openapi", "openbb"),
+        )
+        is False
+    )
     client = TestClient(main.app)
     rows = {r["portal"]: r for r in client.get("/tier0/official-portal-directory").json()}
 
