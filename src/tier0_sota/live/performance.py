@@ -72,6 +72,8 @@ _DATETIME_TYPE: type[datetime] = datetime
 ALL_FARM_ACCOUNTS: tuple[str, ...] = (*ALPACA_LANE_PROFILES.keys(), IBKR_PAPER_ACCOUNT)
 PAPER_FARM_PERFORMANCE_SCHEMA_VERSION = "tier0.paper-farm-live-performance.v1"
 PAPER_FARM_PERFORMANCE_DIGEST_FIELD = "payload_sha256"
+PAPER_LANES_ONLY_PERFORMANCE_SCHEMA = "tier0.paper-lanes-only-performance.v1"
+PAPER_LANES_ONLY_PERFORMANCE_MANIFEST_FILENAME = "paper_lanes_only_performance_manifest.json"
 LIVE_LANE_PERFORMANCE_MANIFEST_SCHEMA = "tier0.live-lane-performance-manifest.v1"
 LIVE_LANE_PERFORMANCE_MANIFEST_FILENAME = "live_lane_performance_manifest.json"
 _DEC_ZERO = Decimal("0")
@@ -2127,6 +2129,70 @@ def _collect_live_tier1_telemetry(manifest_dir: Path) -> dict[str, Any]:
     }
 
 
+def _collect_paper_broker_coverage_metrics(
+    manifest_dir: Path, *, now_utc: datetime | None = None
+) -> dict[str, Any]:
+    """Read current PAPER broker share coverage from lossless_coverage_manifest.json."""
+    doc = _read_json_safe(manifest_dir / "lossless_coverage_manifest.json")
+    now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    gen_ts = (
+        _parse_receipt_iso_utc(doc.get("generated_at_utc")) if isinstance(doc, Mapping) else None
+    )
+    age = (now.timestamp() - gen_ts) if gen_ts is not None else None
+    if (
+        not isinstance(doc, Mapping)
+        or doc.get("schema_version") != "tier0.lossless-coverage.v1"
+        or doc.get("paper_only") is not True
+        or doc.get("environment") != "PAPER"
+        or doc.get("complete") is not True
+        or age is None
+        or not (-60.0 <= age <= 180.0)
+        or bool(doc.get("accounts_not_read"))
+        or bool(doc.get("orders_unreadable_accounts"))
+    ):
+        return {
+            "verified": False,
+            "broker_protected_shares_ratio": None,
+            "broker_unprotected_shares_count": None,
+        }
+    total_whole = _live_quantity(doc.get("position_shares_total"))
+    unprot_whole = _live_quantity(doc.get("unprotected_shares_count"))
+    frac_unprot = _live_quantity(doc.get("fractional_unprotected_qty"))
+    all_prot = doc.get("all_shares_protected")
+    if total_whole is None or unprot_whole is None or not isinstance(all_prot, bool):
+        return {
+            "verified": False,
+            "broker_protected_shares_ratio": None,
+            "broker_unprotected_shares_count": None,
+        }
+    frac_val = frac_unprot if frac_unprot is not None else 0.0
+    unprot_total = unprot_whole + frac_val
+    if total_whole == 0.0 and unprot_total == 0.0:
+        ratio: float | None = 1.0 if all_prot else 0.0
+    elif (total_whole + frac_val) > 0.0:
+        denom = total_whole + frac_val
+        ratio = round(max(0.0, min(1.0, (denom - unprot_total) / denom)), 6)
+    else:
+        ratio = None
+    return {
+        "verified": ratio is not None,
+        "broker_protected_shares_ratio": ratio,
+        "broker_unprotected_shares_count": round(unprot_total, 6) if ratio is not None else None,
+    }
+
+
+def _resolve_paper_broker_coverage_values(doc: Any) -> tuple[float, float]:
+    """Return finite (broker_protected_shares_ratio, broker_unprotected_shares_count) or NaN."""
+    nan = float("nan")
+    if not isinstance(doc, Mapping) or doc.get("verified") is not True:
+        return nan, nan
+    ratio = _finite_float(doc.get("broker_protected_shares_ratio"))
+    unprot = _finite_float(doc.get("broker_unprotected_shares_count"))
+    if ratio is None or unprot is None:
+        return nan, nan
+    return ratio, unprot
+
+
 MAX_PERSYMBOL_TELEMETRY_CORE_SYMBOLS = 100
 
 
@@ -3710,6 +3776,27 @@ class PaperPerformanceAggregator:
                 ", ".join(combined_completeness["realized_pnl_completeness_blockers"]),
             )
 
+        # Publish physically isolated PAPER-only projection before any LIVE reads/enrichment.
+        paper_only_projection: dict[str, Any] = {
+            "schema_version": PAPER_LANES_ONLY_PERFORMANCE_SCHEMA,
+            "generated_at_utc": now_iso,
+            "environment": "PAPER",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "per_lane": {acct: dict(lanes[acct]) for acct in lanes if acct in ALL_FARM_ACCOUNTS},
+            "summary": dict(combined),
+        }
+        if output_path is None:
+            _atomic_write_json(
+                self.manifest_dir / PAPER_LANES_ONLY_PERFORMANCE_MANIFEST_FILENAME,
+                paper_only_projection,
+            )
+
+        paper_broker_cov = _collect_paper_broker_coverage_metrics(
+            self.manifest_dir, now_utc=ref_now
+        )
+
         live_tier1 = _collect_live_tier1_telemetry(self.manifest_dir)
         live_1share_perf = _collect_live_1share_performance(self.manifest_dir)
         live_worker_path = (
@@ -3791,6 +3878,7 @@ class PaperPerformanceAggregator:
             "live_1share_performance": live_1share_perf,
             "multi_interval_sota_decisions": multi_interval_summary,
             "tv_half_auto": tv_half_auto,
+            "paper_broker_coverage": paper_broker_cov,
             "live_tier1_telemetry": live_tier1,
             "persymbol_telemetry": persymbol_telemetry,
             "genai_telemetry": genai_receipt
@@ -4256,9 +4344,22 @@ def export_prometheus_metrics(
     ).set(float(summary.get("total_borrow_fee_usd") or 0.0))
     Gauge(
         "tier0_paper_farm_combined_extended_hours_protected_ratio",
-        "Combined Paper Farm extended-hours protected order ratio",
+        "Combined Paper Farm historical extended-hours protected order ratio (order history)",
         registry=reg,
     ).set(float(summary.get("extended_hours_protected_ratio", 1.0)))
+    broker_cov_ratio, broker_cov_unprot = _resolve_paper_broker_coverage_values(
+        manifest.get("paper_broker_coverage")
+    )
+    Gauge(
+        "tier0_paper_farm_broker_protected_shares_ratio",
+        "Paper Farm current broker position protection ratio (NaN when coverage proof absent)",
+        registry=reg,
+    ).set(broker_cov_ratio)
+    Gauge(
+        "tier0_paper_farm_broker_unprotected_shares_count",
+        "Paper Farm current broker unprotected shares count (NaN when coverage proof absent)",
+        registry=reg,
+    ).set(broker_cov_unprot)
     Gauge(
         "tier0_paper_farm_combined_submitted_vs_filled_ratio",
         "Combined Paper Farm confirmed fills vs submitted orders ratio",
@@ -4933,6 +5034,15 @@ def record_otel_metrics(
         )
         meter.create_gauge("tier0.paper_farm.combined_extended_hours_protected_ratio", unit="").set(
             float(summary.get("extended_hours_protected_ratio", 1.0)), sum_attrs
+        )
+        broker_cov_ratio_ot, broker_cov_unprot_ot = _resolve_paper_broker_coverage_values(
+            manifest.get("paper_broker_coverage")
+        )
+        meter.create_gauge("tier0.paper_farm.broker_protected_shares_ratio", unit="").set(
+            broker_cov_ratio_ot, sum_attrs
+        )
+        meter.create_gauge("tier0.paper_farm.broker_unprotected_shares_count", unit="").set(
+            broker_cov_unprot_ot, sum_attrs
         )
         meter.create_gauge("tier0.paper_farm.combined_submitted_vs_filled_ratio", unit="").set(
             float(summary.get("submitted_vs_filled_ratio") or 0.0), sum_attrs

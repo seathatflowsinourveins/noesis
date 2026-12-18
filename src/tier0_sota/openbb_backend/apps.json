@@ -1,15 +1,15 @@
 [
   {
-    "name": "Tier-0 SOTA — All-in-One Live Ranking & Performance",
+    "name": "Tier-0 SOTA \u2014 All-in-One Live Ranking & Performance",
     "img": "",
     "img_dark": "",
     "img_light": "",
-    "description": "Clean-reset 100% upstream-native institutional cockpit (2 restrained Operate-mode tabs / 15 live-verified widgets, strictly read-only & paper-only): Tab 1 All-in-One Live Ranking & Performance uniting Live Ranking, All-Lanes Paper Strategy/OSI Upstream Provenance (L01-L08, L13), TV Alert-After Performance & NYSE Maturity, and 24/5 Lossless Protection (unprotected_shares == 0, L06 KEEP_HARD_LOCKED); Tab 2 Per-Symbol & Upstream Portals (Per-Symbol TCA/Trailing drill-down + live-probed Official Portals + native Optuna :8080, Allure 3 :8793, Dagster :3000, Zensical :8010 embeds). Zero custom HTML/CSS/React, zero empty widgets.",
+    "description": "Clean-reset 100% upstream-native institutional cockpit (2 restrained Operate-mode tabs / 14 live-verified widgets, strictly read-only & paper-only): Tab 1 All-in-One Live Ranking & Performance uniting Live Ranking, All-Lanes Paper Strategy/OSI Upstream Provenance (L01-L08, L13), TV Alert-After Performance & NYSE Maturity, Staged TV Half-Auto Presets, and Sim-vs-Paper TCA Reconciliation (zero live funded reads, L06 KEEP_HARD_LOCKED); Tab 2 Per-Symbol & Upstream Portals (Per-Symbol Pre-Wall E2E Matrix & Paper TCA Parity Strata + live-probed Official Portals + native Optuna :8080, Allure 3 :8793, Dagster :3000, Zensical :8010 embeds). Zero custom HTML/CSS/React, zero empty widgets.",
     "allowCustomization": true,
     "prompts": [
       "All-in-One Live Ranking & Paper Performance Audit (read-only, paper-only): Inspect tier0_all_lanes_provenance alongside tier0_finos_live_after_alert_rank and tier0_finos_all_market_5pillar_movers. Verify L06 stays KEEP_HARD_LOCKED, order_eligible=false, and compare PA1..PA3/IBKR WR, PF, PnL, and TCA delay vs execution bps.",
-      "24/5 Paper Lossless Protection & Alert-After Maturity Check (read-only, paper-only): Combine tier0_paper_farm_status, tier0_finos_live_positions, and tier0_sim_vs_paper_tca_reconciliation. Verify unprotected_shares == 0, Rule-612 stop <= 2.00%, and honest NYSE session maturity (14/30, 16/30, 1/20).",
-      "Per-Symbol TCA & Official Upstream Portals Check (read-only): Inspect tier0_persymbol_unified_scorecard, tier0_persymbol_tca_parity_strata, and tier0_official_portal_directory to confirm all loopback upstream portals (Grafana :3001, DuckDB :4213, Caddy/Allure :8793, Dagster :3000, Optuna :8080, Inspect :7575, Zensical :8010) are UP."
+      "24/5 Paper Lossless Protection & Alert-After Maturity Check (read-only, paper-only): Combine tier0_all_lanes_provenance, tier0_tv_half_auto_tickets, and tier0_sim_vs_paper_tca_reconciliation. Verify zero unprotected whole or fractional paper shares, Rule-612 stop <= 2.00%, and ADR-0056 NYSE session and mature alert Optuna lock status.",
+      "Per-Symbol TCA & Official Upstream Portals Check (read-only): Inspect tier0_persymbol_e2e_strategy_matrix, tier0_persymbol_tca_parity_strata, and tier0_official_portal_directory to confirm all loopback upstream portals (Grafana :3001, DuckDB :4213, Caddy/Allure :8793, Dagster :3000, Optuna :8080, Inspect :7575, Zensical :8010) are UP."
     ],
     "tabs": {
       "all-in-one-live-ranking-performance": {
@@ -45,7 +45,7 @@
             "h": 13
           },
           {
-            "i": "tier0_paper_farm_status",
+            "i": "tier0_tv_half_auto_tickets",
             "x": 20,
             "y": 29,
             "w": 20,
@@ -59,7 +59,7 @@
             "h": 13
           },
           {
-            "i": "tier0_finos_live_positions",
+            "i": "tier0_first_hint_unusual_volume",
             "x": 20,
             "y": 42,
             "w": 20,
@@ -79,7 +79,7 @@
             "h": 14
           },
           {
-            "i": "tier0_persymbol_unified_scorecard",
+            "i": "tier0_persymbol_e2e_strategy_matrix",
             "x": 0,
             "y": 14,
             "w": 40,
@@ -92,17 +92,7 @@
             "i": "tier0_persymbol_tca_parity_strata",
             "x": 0,
             "y": 28,
-            "w": 20,
-            "h": 14,
-            "groups": [
-              "Symbol Focus"
-            ]
-          },
-          {
-            "i": "tier0_persymbol_trailing_live_protection",
-            "x": 20,
-            "y": 28,
-            "w": 20,
+            "w": 40,
             "h": 14,
             "groups": [
               "Symbol Focus"
@@ -145,9 +135,8 @@
         "type": "endpointParam",
         "paramName": "symbol",
         "widgetIds": [
-          "tier0_persymbol_unified_scorecard",
-          "tier0_persymbol_tca_parity_strata",
-          "tier0_persymbol_trailing_live_protection"
+          "tier0_persymbol_e2e_strategy_matrix",
+          "tier0_persymbol_tca_parity_strata"
         ],
         "defaultValue": "NVDA"
       }

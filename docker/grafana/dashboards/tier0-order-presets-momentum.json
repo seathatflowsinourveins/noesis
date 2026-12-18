@@ -1,6 +1,6 @@
 {
   "uid": "tier0-order-presets-momentum",
-  "title": "Tier-0 SOTA — All-in-One Live Ranking & Performance",
+  "title": "Tier-0 SOTA \u2014 All-in-One Live Ranking & Performance",
   "schemaVersion": 39,
   "version": 2,
   "refresh": "15s",
@@ -12,7 +12,10 @@
         "name": "account",
         "label": "Account",
         "type": "query",
-        "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tier0-prometheus"
+        },
         "definition": "label_values(tier0_paper_farm_equity_usd_USD, account)",
         "query": {
           "qryType": 1,
@@ -23,14 +26,25 @@
         "multi": true,
         "includeAll": true,
         "allValue": ".+",
-        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
         "sort": 1
       },
       {
         "name": "symbol",
         "label": "Symbol",
         "type": "query",
-        "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+        "datasource": {
+          "type": "prometheus",
+          "uid": "tier0-prometheus"
+        },
         "definition": "label_values({__name__=~\"tier0_position_profit_lock_tier|tier0_momentum_rvol|tier0_momentum_top_score\"}, symbol)",
         "query": {
           "qryType": 1,
@@ -41,7 +55,15 @@
         "multi": true,
         "includeAll": true,
         "allValue": ".*",
-        "current": {"selected": true, "text": ["All"], "value": ["$__all"]},
+        "current": {
+          "selected": true,
+          "text": [
+            "All"
+          ],
+          "value": [
+            "$__all"
+          ]
+        },
         "sort": 1
       }
     ]
@@ -52,23 +74,45 @@
       "type": "stat",
       "title": "Paper Equity",
       "description": "Combined 4-account paper farm equity (ALPACA_PA1..PA3 + IBKR_DU_4002, paper_only=true).",
-      "gridPos": {"h": 4, "w": 6, "x": 0, "y": 0},
-      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "gridPos": {
+        "h": 4,
+        "w": 6,
+        "x": 0,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "currencyUSD",
           "decimals": 2,
-          "noValue": "Paper feed idle",
-          "color": {"mode": "fixed", "fixedColor": "#E2E8F0"},
+          "noValue": "Stale / paper feed idle \u2014 paper_only=true",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#E2E8F0"
+          },
           "thresholds": {
             "mode": "absolute",
-            "steps": [{"color": "#E2E8F0", "value": null}]
+            "steps": [
+              {
+                "color": "#E2E8F0",
+                "value": null
+              }
+            ]
           }
         },
         "overrides": []
       },
       "options": {
-        "reduceOptions": {"values": false, "calcs": ["lastNotNull"], "fields": ""},
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
         "orientation": "auto",
         "textMode": "value",
         "colorMode": "value",
@@ -77,7 +121,7 @@
       },
       "targets": [
         {
-          "expr": "max(last_over_time(tier0_paper_farm_combined_equity_usd[30m]))",
+          "expr": "max((tier0_paper_farm_combined_equity_usd and ((time() - timestamp(tier0_paper_farm_combined_equity_usd)) <= 120)))",
           "instant": true,
           "refId": "A"
         }
@@ -88,26 +132,48 @@
       "type": "stat",
       "title": "Trailed Pos",
       "description": "Active 24/5 trailed paper positions supervised under Rule-612 stop guards.",
-      "gridPos": {"h": 4, "w": 4, "x": 6, "y": 0},
-      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 6,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "none",
           "decimals": 0,
-          "noValue": "0",
-          "color": {"mode": "thresholds"},
+          "noValue": "Stale / no data",
+          "color": {
+            "mode": "thresholds"
+          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              {"color": "#94A3B8", "value": null},
-              {"color": "#38BDF8", "value": 1}
+              {
+                "color": "#94A3B8",
+                "value": null
+              },
+              {
+                "color": "#38BDF8",
+                "value": 1
+              }
             ]
           }
         },
         "overrides": []
       },
       "options": {
-        "reduceOptions": {"values": false, "calcs": ["lastNotNull"], "fields": ""},
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
         "orientation": "auto",
         "textMode": "value",
         "colorMode": "value",
@@ -116,7 +182,7 @@
       },
       "targets": [
         {
-          "expr": "max(last_over_time(tier0_paper_farm_active_trailed_positions[30m]))",
+          "expr": "max((tier0_paper_farm_active_trailed_positions and ((time() - timestamp(tier0_paper_farm_active_trailed_positions)) <= 120)))",
           "instant": true,
           "refId": "A"
         }
@@ -127,26 +193,48 @@
       "type": "stat",
       "title": "Ignition Leaders",
       "description": "Live early-ignition and darkpool momentum leaders detected by the 24/5 scanner.",
-      "gridPos": {"h": 4, "w": 5, "x": 10, "y": 0},
-      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 10,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "none",
           "decimals": 0,
-          "noValue": "0",
-          "color": {"mode": "thresholds"},
+          "noValue": "Stale / no data",
+          "color": {
+            "mode": "thresholds"
+          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              {"color": "#94A3B8", "value": null},
-              {"color": "#34D399", "value": 1}
+              {
+                "color": "#94A3B8",
+                "value": null
+              },
+              {
+                "color": "#34D399",
+                "value": 1
+              }
             ]
           }
         },
         "overrides": []
       },
       "options": {
-        "reduceOptions": {"values": false, "calcs": ["lastNotNull"], "fields": ""},
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
         "orientation": "auto",
         "textMode": "value",
         "colorMode": "value",
@@ -155,7 +243,7 @@
       },
       "targets": [
         {
-          "expr": "max(last_over_time(tier0_momentum_ignition_count[30m]))",
+          "expr": "max((tier0_momentum_ignition_count and ((time() - timestamp(tier0_momentum_ignition_count)) <= 120)))",
           "instant": true,
           "refId": "A"
         }
@@ -166,26 +254,48 @@
       "type": "stat",
       "title": "Climax Armed",
       "description": "Parabolic climax reversals and peak-reverse guards armed across active movers.",
-      "gridPos": {"h": 4, "w": 4, "x": 15, "y": 0},
-      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "gridPos": {
+        "h": 4,
+        "w": 4,
+        "x": 15,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "none",
           "decimals": 0,
-          "noValue": "0",
-          "color": {"mode": "thresholds"},
+          "noValue": "Stale / no data",
+          "color": {
+            "mode": "thresholds"
+          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              {"color": "#94A3B8", "value": null},
-              {"color": "#FBBF24", "value": 1}
+              {
+                "color": "#94A3B8",
+                "value": null
+              },
+              {
+                "color": "#FBBF24",
+                "value": 1
+              }
             ]
           }
         },
         "overrides": []
       },
       "options": {
-        "reduceOptions": {"values": false, "calcs": ["lastNotNull"], "fields": ""},
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
         "orientation": "auto",
         "textMode": "value",
         "colorMode": "value",
@@ -194,7 +304,7 @@
       },
       "targets": [
         {
-          "expr": "max(last_over_time(tier0_momentum_climax_reversal_count[30m])) + max(last_over_time(tier0_paper_farm_peak_reverse_armed_count[30m]))",
+          "expr": "max((tier0_momentum_climax_reversal_count and ((time() - timestamp(tier0_momentum_climax_reversal_count)) <= 120))) + max((tier0_paper_farm_peak_reverse_armed_count and ((time() - timestamp(tier0_paper_farm_peak_reverse_armed_count)) <= 120)))",
           "instant": true,
           "refId": "A"
         }
@@ -205,33 +315,58 @@
       "type": "stat",
       "title": "Staged Alerts",
       "description": "Active vs stale unexecuted TradingView paper presets (semi_auto_confirmed=false).",
-      "gridPos": {"h": 4, "w": 5, "x": 19, "y": 0},
-      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "gridPos": {
+        "h": 4,
+        "w": 5,
+        "x": 19,
+        "y": 0
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "none",
           "decimals": 0,
-          "noValue": "0",
-          "color": {"mode": "thresholds"},
+          "noValue": "Stale / no data",
+          "color": {
+            "mode": "thresholds"
+          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              {"color": "#94A3B8", "value": null},
-              {"color": "#38BDF8", "value": 1}
+              {
+                "color": "#94A3B8",
+                "value": null
+              },
+              {
+                "color": "#38BDF8",
+                "value": 1
+              }
             ]
           }
         },
         "overrides": [
           {
-            "matcher": {"id": "byName", "options": "Stale"},
+            "matcher": {
+              "id": "byName",
+              "options": "Stale"
+            },
             "properties": [
               {
                 "id": "thresholds",
                 "value": {
                   "mode": "absolute",
                   "steps": [
-                    {"color": "#94A3B8", "value": null},
-                    {"color": "#FBBF24", "value": 1}
+                    {
+                      "color": "#94A3B8",
+                      "value": null
+                    },
+                    {
+                      "color": "#FBBF24",
+                      "value": 1
+                    }
                   ]
                 }
               }
@@ -240,7 +375,13 @@
         ]
       },
       "options": {
-        "reduceOptions": {"values": false, "calcs": ["lastNotNull"], "fields": ""},
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        },
         "orientation": "horizontal",
         "textMode": "value_and_name",
         "colorMode": "value",
@@ -249,13 +390,13 @@
       },
       "targets": [
         {
-          "expr": "max(last_over_time(tier0_staged_alert_active_count[30m]))",
+          "expr": "max((tier0_staged_alert_active_count and ((time() - timestamp(tier0_staged_alert_active_count)) <= 120)))",
           "legendFormat": "Active",
           "instant": true,
           "refId": "A"
         },
         {
-          "expr": "max(last_over_time(tier0_staged_alert_stale_count[30m]))",
+          "expr": "max((tier0_staged_alert_stale_count and ((time() - timestamp(tier0_staged_alert_stale_count)) <= 120)))",
           "legendFormat": "Stale",
           "instant": true,
           "refId": "B"
@@ -267,47 +408,111 @@
       "type": "bargauge",
       "title": "Paper Performance by Lane (USD)",
       "description": "Live 4-account paper farm equity by lane (paper_only=true; L06 live funded excluded).",
-      "gridPos": {"h": 8, "w": 12, "x": 0, "y": 4},
-      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 0,
+        "y": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "currencyUSD",
           "decimals": 2,
           "min": 0,
-          "noValue": "No active paper lane equity — paper_only=true",
-          "color": {"mode": "fixed", "fixedColor": "#38BDF8"},
+          "noValue": "Stale or no active paper lane equity \u2014 paper_only=true",
+          "color": {
+            "mode": "fixed",
+            "fixedColor": "#38BDF8"
+          },
           "thresholds": {
             "mode": "absolute",
-            "steps": [{"color": "#38BDF8", "value": null}]
+            "steps": [
+              {
+                "color": "#38BDF8",
+                "value": null
+              }
+            ]
           }
         },
         "overrides": [
           {
-            "matcher": {"id": "byRegexp", "options": ".*ALPACA_PA1.*"},
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*ALPACA_PA1.*"
+            },
             "properties": [
-              {"id": "displayName", "value": "PA1 ORB"},
-              {"id": "color", "value": {"mode": "fixed", "fixedColor": "#38BDF8"}}
+              {
+                "id": "displayName",
+                "value": "PA1 ORB"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#38BDF8"
+                }
+              }
             ]
           },
           {
-            "matcher": {"id": "byRegexp", "options": ".*ALPACA_PA2.*"},
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*ALPACA_PA2.*"
+            },
             "properties": [
-              {"id": "displayName", "value": "PA2 Trend"},
-              {"id": "color", "value": {"mode": "fixed", "fixedColor": "#34D399"}}
+              {
+                "id": "displayName",
+                "value": "PA2 Trend"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#34D399"
+                }
+              }
             ]
           },
           {
-            "matcher": {"id": "byRegexp", "options": ".*ALPACA_PA3.*"},
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*ALPACA_PA3.*"
+            },
             "properties": [
-              {"id": "displayName", "value": "PA3 AVWAP"},
-              {"id": "color", "value": {"mode": "fixed", "fixedColor": "#2DD4BF"}}
+              {
+                "id": "displayName",
+                "value": "PA3 AVWAP"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#2DD4BF"
+                }
+              }
             ]
           },
           {
-            "matcher": {"id": "byRegexp", "options": ".*IBKR_DU_4002.*"},
+            "matcher": {
+              "id": "byRegexp",
+              "options": ".*IBKR_DU_4002.*"
+            },
             "properties": [
-              {"id": "displayName", "value": "IBKR 24x5"},
-              {"id": "color", "value": {"mode": "fixed", "fixedColor": "#818CF8"}}
+              {
+                "id": "displayName",
+                "value": "IBKR 24x5"
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#818CF8"
+                }
+              }
             ]
           }
         ]
@@ -321,11 +526,17 @@
         "minVizWidth": 0,
         "minVizHeight": 20,
         "sizing": "auto",
-        "reduceOptions": {"values": false, "calcs": ["lastNotNull"], "fields": ""}
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        }
       },
       "targets": [
         {
-          "expr": "max by (account, lane_id) (last_over_time(tier0_paper_farm_equity_usd_USD{account=~\"$account\", account!=\"\"}[30m]))",
+          "expr": "max by (account, lane_id) ((tier0_paper_farm_equity_usd_USD{account=~\"$account\", account!=\"\"} and ((time() - timestamp(tier0_paper_farm_equity_usd_USD{account=~\"$account\", account!=\"\"})) <= 120)))",
           "legendFormat": "{{account}} ({{lane_id}})",
           "instant": true,
           "refId": "A"
@@ -337,23 +548,33 @@
       "type": "timeseries",
       "title": "Active 24/5 Trailed Positions ($symbol)",
       "description": "Active 24/5 trailed position profit-lock tier (0..4) and fast-sell armed state (blank unlabeled series filtered out).",
-      "gridPos": {"h": 8, "w": 12, "x": 12, "y": 4},
-      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "gridPos": {
+        "h": 8,
+        "w": 12,
+        "x": 12,
+        "y": 4
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "none",
           "decimals": 0,
           "min": 0,
           "max": 4,
-          "noValue": "No active trailed positions — paper_only=true",
-          "color": {"mode": "palette-classic"},
+          "noValue": "Stale or no active trailed positions \u2014 paper_only=true",
+          "color": {
+            "mode": "palette-classic"
+          },
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "stepAfter",
             "lineWidth": 2,
             "fillOpacity": 10,
             "showPoints": "auto",
-            "spanNulls": true
+            "spanNulls": false
           }
         },
         "overrides": []
@@ -363,19 +584,25 @@
           "displayMode": "table",
           "placement": "bottom",
           "showLegend": true,
-          "calcs": ["lastNotNull", "max"]
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         },
-        "tooltip": {"mode": "multi", "sort": "desc"}
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
       },
       "targets": [
         {
-          "expr": "max by (symbol, account, session, order_mode) (tier0_position_profit_lock_tier{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"})",
-          "legendFormat": "Lock Tier · {{symbol}} ({{account}} / {{session}})",
+          "expr": "max by (symbol, account, session, order_mode) ((tier0_position_profit_lock_tier{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"} and ((time() - timestamp(tier0_position_profit_lock_tier{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"})) <= 120)))",
+          "legendFormat": "Lock Tier \u00b7 {{symbol}} ({{account}} / {{session}})",
           "refId": "A"
         },
         {
-          "expr": "max by (symbol, account) (tier0_position_fast_sell_armed{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"})",
-          "legendFormat": "Fast-Sell · {{symbol}} ({{account}})",
+          "expr": "max by (symbol, account) ((tier0_position_fast_sell_armed{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"} and ((time() - timestamp(tier0_position_fast_sell_armed{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"})) <= 120)))",
+          "legendFormat": "Fast-Sell \u00b7 {{symbol}} ({{account}})",
           "refId": "B"
         }
       ]
@@ -384,23 +611,45 @@
       "id": 8,
       "type": "bargauge",
       "title": "Live Ranking Momentum Leaders ($symbol)",
-      "description": "Top 12 live momentum leader scores with full ticker symbol and calibrated category tag (instant snapshot).",
-      "gridPos": {"h": 9, "w": 12, "x": 0, "y": 12},
-      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "description": "Top 12 live momentum leader scores from the latest fresh batch per symbol (autoscaled for scores > 100, 120s freshness guard).",
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 0,
+        "y": 12
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "none",
           "decimals": 1,
           "min": 0,
-          "max": 100,
-          "noValue": "No ranked momentum leaders — paper_only=true",
-          "color": {"mode": "thresholds"},
+          "noValue": "Stale or no ranked momentum leaders \u2014 paper_only=true",
+          "color": {
+            "mode": "thresholds"
+          },
           "thresholds": {
             "mode": "absolute",
             "steps": [
-              {"color": "#64748B", "value": null},
-              {"color": "#38BDF8", "value": 70},
-              {"color": "#34D399", "value": 85}
+              {
+                "color": "#64748B",
+                "value": null
+              },
+              {
+                "color": "#38BDF8",
+                "value": 70
+              },
+              {
+                "color": "#34D399",
+                "value": 85
+              },
+              {
+                "color": "#A78BFA",
+                "value": 100
+              }
             ]
           }
         },
@@ -415,12 +664,18 @@
         "minVizWidth": 0,
         "minVizHeight": 16,
         "sizing": "auto",
-        "reduceOptions": {"values": false, "calcs": ["lastNotNull"], "fields": ""}
+        "reduceOptions": {
+          "values": false,
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": ""
+        }
       },
       "targets": [
         {
-          "expr": "topk(12, max by (symbol, calibrated_category) (last_over_time(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"}[30m])))",
-          "legendFormat": "{{symbol}} · {{calibrated_category}}",
+          "expr": "topk(12, max by (symbol, calibrated_category) ((tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"} and on(symbol, calibrated_category) (timestamp(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"}) == on(symbol) group_left max by (symbol) (timestamp(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"}))) and ((time() - timestamp(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"})) <= 120))))",
+          "legendFormat": "{{symbol}} \u00b7 {{calibrated_category}}",
           "instant": true,
           "refId": "A"
         }
@@ -431,31 +686,56 @@
       "type": "timeseries",
       "title": "RVOL & FINRA TRF Darkpool Pressure ($symbol)",
       "description": "Top 8 momentum leader RVOL (left axis) and FINRA TRF darkpool ratio (right axis).",
-      "gridPos": {"h": 9, "w": 12, "x": 12, "y": 12},
-      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "gridPos": {
+        "h": 9,
+        "w": 12,
+        "x": 12,
+        "y": 12
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "short",
           "decimals": 2,
-          "noValue": "No active momentum RVOL/TRF series — paper_only=true",
-          "color": {"mode": "palette-classic"},
+          "noValue": "Stale or no active momentum RVOL/TRF series \u2014 paper_only=true",
+          "color": {
+            "mode": "palette-classic"
+          },
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "smooth",
             "lineWidth": 2,
             "fillOpacity": 8,
             "showPoints": "auto",
-            "spanNulls": true
+            "spanNulls": false
           }
         },
         "overrides": [
           {
-            "matcher": {"id": "byRegexp", "options": "^TRF .*"},
+            "matcher": {
+              "id": "byRegexp",
+              "options": "^TRF .*"
+            },
             "properties": [
-              {"id": "unit", "value": "percentunit"},
-              {"id": "custom.axisPlacement", "value": "right"},
-              {"id": "min", "value": 0},
-              {"id": "max", "value": 1}
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "max",
+                "value": 1
+              }
             ]
           }
         ]
@@ -465,19 +745,25 @@
           "displayMode": "table",
           "placement": "bottom",
           "showLegend": true,
-          "calcs": ["lastNotNull", "max"]
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         },
-        "tooltip": {"mode": "multi", "sort": "desc"}
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
       },
       "targets": [
         {
-          "expr": "topk(8, max by (symbol, session) (last_over_time(tier0_momentum_rvol{symbol=~\"$symbol\"}[30m])))",
-          "legendFormat": "RVOL · {{symbol}} ({{session}})",
+          "expr": "topk(8, max by (symbol, session) ((tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"} and on(symbol, session) (timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"}) == on(symbol) group_left max by (symbol) (timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"}))) and ((time() - timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"})) <= 120))))",
+          "legendFormat": "RVOL \u00b7 {{symbol}} ({{session}})",
           "refId": "A"
         },
         {
-          "expr": "topk(8, max by (symbol) (last_over_time(tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\"}[30m])))",
-          "legendFormat": "TRF · {{symbol}}",
+          "expr": "topk(8, max by (symbol) ((tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\", symbol!=\"\"} and ((time() - timestamp(tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\", symbol!=\"\"})) <= 120))))",
+          "legendFormat": "TRF \u00b7 {{symbol}}",
           "refId": "B"
         }
       ]
@@ -487,22 +773,32 @@
       "type": "timeseries",
       "title": "Venue RPM Capacity & 60s Usage",
       "description": "Configured paper venue max RPM, >=10% exit reserve RPM, and live 60s account utilization (paper_only=true).",
-      "gridPos": {"h": 7, "w": 12, "x": 0, "y": 21},
-      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 21
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "reqpm",
           "decimals": 0,
           "min": 0,
-          "noValue": "No active venue RPM telemetry — paper_only=true",
-          "color": {"mode": "palette-classic"},
+          "noValue": "Stale or no active venue RPM telemetry \u2014 paper_only=true",
+          "color": {
+            "mode": "palette-classic"
+          },
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "stepAfter",
             "lineWidth": 2,
             "fillOpacity": 8,
             "showPoints": "never",
-            "spanNulls": true
+            "spanNulls": false
           }
         },
         "overrides": []
@@ -512,24 +808,30 @@
           "displayMode": "table",
           "placement": "bottom",
           "showLegend": true,
-          "calcs": ["lastNotNull", "max"]
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         },
-        "tooltip": {"mode": "multi", "sort": "desc"}
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
       },
       "targets": [
         {
-          "expr": "max by (venue_profile) (last_over_time(tier0_venue_order_handle_max_rpm[30m]))",
-          "legendFormat": "Max RPM · {{venue_profile}}",
+          "expr": "max by (venue_profile) ((tier0_venue_order_handle_max_rpm and ((time() - timestamp(tier0_venue_order_handle_max_rpm)) <= 120)))",
+          "legendFormat": "Max RPM \u00b7 {{venue_profile}}",
           "refId": "A"
         },
         {
-          "expr": "max by (venue_profile) (last_over_time(tier0_venue_order_handle_exit_reserve_rpm[30m]))",
-          "legendFormat": "Exit Reserve · {{venue_profile}}",
+          "expr": "max by (venue_profile) ((tier0_venue_order_handle_exit_reserve_rpm and ((time() - timestamp(tier0_venue_order_handle_exit_reserve_rpm)) <= 120)))",
+          "legendFormat": "Exit Reserve \u00b7 {{venue_profile}}",
           "refId": "B"
         },
         {
-          "expr": "max by (account) (last_over_time(tier0_paper_farm_live_used_rpm_60s{account=~\"$account\"}[30m]))",
-          "legendFormat": "Used 60s RPM · {{account}}",
+          "expr": "max by (account) ((tier0_paper_farm_live_used_rpm_60s{account=~\"$account\"} and ((time() - timestamp(tier0_paper_farm_live_used_rpm_60s{account=~\"$account\"})) <= 120)))",
+          "legendFormat": "Used 60s RPM \u00b7 {{account}}",
           "refId": "C"
         }
       ]
@@ -538,35 +840,104 @@
       "id": 11,
       "type": "timeseries",
       "title": "Staged Alerts & 24/5 Protection",
-      "description": "Staged TradingView paper alerts (active/stale/ready) and combined 24/5 extended-hours stop protection ratio (paper_only=true).",
-      "gridPos": {"h": 7, "w": 12, "x": 12, "y": 21},
-      "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
+      "description": "Staged TradingView paper alerts, live broker position protection ratio (Broker Cover Ratio, NaN if unverified), and historical extended-hours order ratio (paper_only=true, 120s freshness guard).",
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 21
+      },
+      "datasource": {
+        "type": "prometheus",
+        "uid": "tier0-prometheus"
+      },
       "fieldConfig": {
         "defaults": {
           "unit": "none",
           "decimals": 0,
           "min": 0,
-          "noValue": "No active staged alerts — paper_only=true",
-          "color": {"mode": "palette-classic"},
+          "noValue": "Stale or no active staged alerts \u2014 paper_only=true",
+          "color": {
+            "mode": "palette-classic"
+          },
           "custom": {
             "drawStyle": "line",
             "lineInterpolation": "stepAfter",
             "lineWidth": 2,
             "fillOpacity": 10,
             "showPoints": "never",
-            "spanNulls": true
+            "spanNulls": false
           }
         },
         "overrides": [
           {
-            "matcher": {"id": "byName", "options": "24/5 Ext-Hours Protected"},
+            "matcher": {
+              "id": "byName",
+              "options": "Broker Cover Ratio"
+            },
             "properties": [
-              {"id": "unit", "value": "percentunit"},
-              {"id": "decimals", "value": 1},
-              {"id": "custom.axisPlacement", "value": "right"},
-              {"id": "min", "value": 0},
-              {"id": "max", "value": 1},
-              {"id": "color", "value": {"mode": "fixed", "fixedColor": "#34D399"}}
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "max",
+                "value": 1
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#34D399"
+                }
+              }
+            ]
+          },
+          {
+            "matcher": {
+              "id": "byName",
+              "options": "Ext-Hrs Order History Ratio"
+            },
+            "properties": [
+              {
+                "id": "unit",
+                "value": "percentunit"
+              },
+              {
+                "id": "decimals",
+                "value": 1
+              },
+              {
+                "id": "custom.axisPlacement",
+                "value": "right"
+              },
+              {
+                "id": "min",
+                "value": 0
+              },
+              {
+                "id": "max",
+                "value": 1
+              },
+              {
+                "id": "color",
+                "value": {
+                  "mode": "fixed",
+                  "fixedColor": "#38BDF8"
+                }
+              }
             ]
           }
         ]
@@ -576,32 +947,47 @@
           "displayMode": "table",
           "placement": "bottom",
           "showLegend": true,
-          "calcs": ["lastNotNull", "max"]
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
         },
-        "tooltip": {"mode": "multi", "sort": "desc"}
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
       },
       "targets": [
         {
-          "expr": "max(last_over_time(tier0_staged_alert_active_count[30m]))",
+          "expr": "max((tier0_staged_alert_active_count and ((time() - timestamp(tier0_staged_alert_active_count)) <= 120)))",
           "legendFormat": "Active Staged Alerts",
           "refId": "A"
         },
         {
-          "expr": "max(last_over_time(tier0_staged_alert_stale_count[30m]))",
+          "expr": "max((tier0_staged_alert_stale_count and ((time() - timestamp(tier0_staged_alert_stale_count)) <= 120)))",
           "legendFormat": "Stale Staged Alerts",
           "refId": "B"
         },
         {
-          "expr": "max(last_over_time(tier0_paper_farm_combined_extended_hours_protected_ratio[30m])) or max(last_over_time(tier0_paper_farm_extended_hours_protected_ratio{scope=\"combined\"}[30m]))",
-          "legendFormat": "24/5 Ext-Hours Protected",
+          "expr": "max((tier0_paper_farm_combined_extended_hours_protected_ratio and ((time() - timestamp(tier0_paper_farm_combined_extended_hours_protected_ratio)) <= 120))) or max((tier0_paper_farm_extended_hours_protected_ratio{scope=\"combined\"} and ((time() - timestamp(tier0_paper_farm_extended_hours_protected_ratio{scope=\"combined\"})) <= 120)))",
+          "legendFormat": "Ext-Hrs Order History Ratio",
           "refId": "C"
         },
         {
-          "expr": "max(last_over_time(tier0_tv_engine_coordination_ready_count[30m]))",
+          "expr": "max((tier0_tv_engine_coordination_ready_count and ((time() - timestamp(tier0_tv_engine_coordination_ready_count)) <= 120)))",
           "legendFormat": "Ready for Confirm",
           "refId": "D"
+        },
+        {
+          "expr": "max((tier0_paper_farm_broker_protected_shares_ratio and ((time() - timestamp(tier0_paper_farm_broker_protected_shares_ratio)) <= 120)))",
+          "legendFormat": "Broker Cover Ratio",
+          "refId": "E"
         }
       ]
     }
-  ]
+  ],
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  }
 }

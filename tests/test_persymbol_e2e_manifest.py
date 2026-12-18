@@ -1878,3 +1878,101 @@ def test_persymbol_e2e_manifest_nonzero_distinct_counts_with_s5_and_duckdb_repla
     rows_df = pl.read_parquet(manifests / "persymbol_e2e_2020_2026_rows.parquet")
     assert written_doc["parquet_rows_count"] == rows_df.height == 1
     assert rows_df.filter(pl.col("postwall_observational")).height == 0
+
+
+def test_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cover(
+    tmp_path: Path,
+) -> None:
+    """P1-6 & P2-3: freshness guards, gap visibility, >100 autoscale, and broker cover."""
+    import math
+    from datetime import UTC, datetime
+
+    from tier0_sota.live import performance as perf
+
+    ord_dash = json.loads(
+        (
+            REPO_ROOT / "docker" / "grafana" / "dashboards" / "tier0-order-presets-momentum.json"
+        ).read_text(encoding="utf-8")
+    )
+    assert ord_dash["refresh"] == "15s"
+    assert ord_dash["time"] == {"from": "now-1h", "to": "now"}
+    dash_text = json.dumps(ord_dash)
+    assert "[30m]" not in dash_text, "Stale 30m carry-forward must be removed"
+    assert "last_over_time" not in dash_text
+
+    ord_panels = {p["id"]: p for p in ord_dash["panels"]}
+    for pid, panel in ord_panels.items():
+        no_val = str(panel["fieldConfig"]["defaults"].get("noValue") or "")
+        assert no_val and no_val != "0", f"Panel {pid} must show explicit stale state, not 0"
+        if panel["type"] == "timeseries":
+            assert panel["fieldConfig"]["defaults"]["custom"]["spanNulls"] is False
+        for target in panel["targets"]:
+            assert "<= 120" in target["expr"], f"Panel {pid} missing 120s freshness guard"
+
+    # P1-6: Panel 8 uses latest batch per symbol (no duplicate old/new category rows)
+    p8_expr = ord_panels[8]["targets"][0]["expr"]
+    assert "on(symbol) group_left max by (symbol)" in p8_expr
+    # P2-3: Panel 8 autoscales above 100 (no max=100 saturation)
+    assert "max" not in ord_panels[8]["fieldConfig"]["defaults"]
+
+    # P1-6: Panel 11 distinguishes Ext-Hrs Order History Ratio from Broker Cover Ratio
+    p11_legends = {t.get("legendFormat") for t in ord_panels[11]["targets"]}
+    assert "Ext-Hrs Order History Ratio" in p11_legends
+    assert "Broker Cover Ratio" in p11_legends
+    assert "tier0_paper_farm_broker_protected_shares_ratio" in json.dumps(ord_panels[11]["targets"])
+
+    # Verify performance.py emits NaN for broker cover when proof is absent
+    manifests = tmp_path / "manifests"
+    manifests.mkdir()
+    now_dt = datetime.now(UTC)
+    agg = perf.PaperPerformanceAggregator(manifests)
+    m_absent = agg.aggregate(now_utc=now_dt)
+    pure_paper = json.loads(
+        (manifests / perf.PAPER_LANES_ONLY_PERFORMANCE_MANIFEST_FILENAME).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert pure_paper["schema_version"] == perf.PAPER_LANES_ONLY_PERFORMANCE_SCHEMA
+    assert pure_paper["paper_only"] is True
+    assert pure_paper["live_execution_enabled"] is False
+    assert pure_paper["order_eligible"] is False
+    assert "live_tier1_telemetry" not in pure_paper
+    assert "live_1share_performance" not in pure_paper
+    assert "live_lane_performance" not in pure_paper
+
+    reg_absent, _ = perf.export_prometheus_metrics(m_absent)
+    samples_absent = {
+        s.name: s.value
+        for mf in reg_absent.collect()
+        for s in mf.samples
+        if s.name == "tier0_paper_farm_broker_protected_shares_ratio"
+    }
+    assert math.isnan(samples_absent["tier0_paper_farm_broker_protected_shares_ratio"])
+
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "position_shares_total": 10,
+                "unprotected_shares_count": 2,
+                "fractional_unprotected_qty": 0.0,
+                "all_shares_protected": False,
+                "accounts_not_read": [],
+                "orders_unreadable_accounts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_present = agg.aggregate(now_utc=now_dt)
+    reg_present, _ = perf.export_prometheus_metrics(m_present)
+    samples_present = {
+        s.name: s.value
+        for mf in reg_present.collect()
+        for s in mf.samples
+        if s.name == "tier0_paper_farm_broker_protected_shares_ratio"
+    }
+    assert samples_present["tier0_paper_farm_broker_protected_shares_ratio"] == pytest.approx(0.8)

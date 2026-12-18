@@ -1943,15 +1943,26 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     assert ins_resp.status_code == 200
     assert ins_resp.json()[0]["osi_licenses"] == "CC0-1.0"
 
-    # W87 PR-A: verify /tier0/all-lanes-provenance (read-only, paper-only, 0 live funded reads)
-    (main.MANIFEST_DIR / "paper_farm_live_performance_manifest.json").write_text(
+    # W87 PR-A: verify /tier0/all-lanes-provenance (isolated PAPER manifests)
+    _set_clock(monkeypatch, _RTH)
+    rth_iso = _RTH.isoformat()
+    (main.MANIFEST_DIR / "paper_lanes_only_performance_manifest.json").write_text(
         json.dumps(
             {
+                "schema_version": "tier0.paper-lanes-only-performance.v1",
+                "generated_at_utc": rth_iso,
+                "environment": "PAPER",
                 "paper_only": True,
                 "live_execution_enabled": False,
+                "order_eligible": False,
+                "session": "RTH",
+                "active_session": "RTH",
                 "per_lane": {
                     "ALPACA_PA1": {
+                        "account": "ALPACA_PA1",
                         "lane_id": "L1_ORB_BURST",
+                        "paper_only": True,
+                        "live_execution_enabled": False,
                         "equity": 600926.0,
                         "fills": 16152,
                         "roundtrips": 8653,
@@ -1965,10 +1976,15 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                         "extended_hours_protected_ratio": 1.0,
                         "reconcile_faults": 1,
                         "breaker_latched": True,
+                        "open_positions_count": 0,
+                        "open_positions": [],
                         "nyse_sessions_observed": 14,
                     },
                     "ALPACA_PA2": {
+                        "account": "ALPACA_PA2",
                         "lane_id": "L2_STRUCTURAL_TREND",
+                        "paper_only": True,
+                        "live_execution_enabled": False,
                         "equity": 94014.23,
                         "fills": 1260,
                         "roundtrips": 646,
@@ -1982,10 +1998,15 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                         "extended_hours_protected_ratio": 1.0,
                         "reconcile_faults": 0,
                         "breaker_latched": False,
+                        "open_positions_count": 0,
+                        "open_positions": [],
                         "nyse_sessions_observed": 16,
                     },
                     "ALPACA_PA3": {
+                        "account": "ALPACA_PA3",
                         "lane_id": "L3_AVWAP_TIGHT_LOCK",
+                        "paper_only": True,
+                        "live_execution_enabled": False,
                         "equity": 107786.42,
                         "fills": 5270,
                         "roundtrips": 2684,
@@ -1999,10 +2020,16 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                         "extended_hours_protected_ratio": 1.0,
                         "reconcile_faults": 0,
                         "breaker_latched": False,
+                        "open_positions_count": 0,
+                        "open_positions": [],
                         "nyse_sessions_observed": 16,
                     },
                     "IBKR_DU_4002": {
+                        "account": "IBKR_DU_4002",
+                        "account_id": "DU4002",
                         "lane_id": "IBKR_SMART_24X5",
+                        "paper_only": True,
+                        "live_execution_enabled": False,
                         "equity": 995380.06,
                         "fills": 0,
                         "roundtrips": 0,
@@ -2010,8 +2037,90 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                         "extended_hours_protected_ratio": 1.0,
                         "reconcile_faults": 0,
                         "breaker_latched": False,
+                        "open_positions_count": 0,
+                        "open_positions": [],
+                        "native_covered_shares": 0,
+                        "enforceable_managed_covered_shares": 0,
+                        "unprotected_shares_count": 0,
                     },
                 },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (main.MANIFEST_DIR / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": rth_iso,
+                "environment": "PAPER",
+                "paper_only": True,
+                "session": "RTH",
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "accounts_not_read": [],
+                "inputs_hash": "current",
+                "all_shares_protected": True,
+                "position_shares_total": 0,
+                "natively_protected_shares": 0,
+                "synthetically_supervised_shares": 0,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": "0",
+                "share_protection_table": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (main.MANIFEST_DIR / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": rth_iso,
+                "environment": "PAPER",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "status": "SUPERVISING",
+                "active_session": "RTH",
+                "orders_readable": True,
+                "active_positions": [],
+                "active_positions_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    (main.MANIFEST_DIR / "paper_farm_live_auto_entry_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": rth_iso,
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "session": "RTH",
+                "active_session": "RTH",
+                "accounts": {
+                    "ALPACA_PA1": {"ready": True, "venue": "ALPACA"},
+                    "ALPACA_PA2": {"ready": True, "venue": "ALPACA"},
+                    "ALPACA_PA3": {"ready": True, "venue": "ALPACA"},
+                    "IBKR_DU_4002": {"ready": True, "venue": "IBKR"},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (main.MANIFEST_DIR / "ibkr_du_4002_live_automation_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": rth_iso,
+                "environment": "PAPER",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "account_alias": "IBKR_DU_4002",
+                "account_id": "DU4002",
+                "ready": True,
+                "tcp_reachable": True,
+                "session": "RTH",
+                "active_session": "RTH",
+                "native_covered_shares": 0,
+                "enforceable_managed_covered_shares": 0,
+                "unprotected_shares_count": 0,
             }
         ),
         encoding="utf-8",
@@ -2019,10 +2128,50 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     (main.MANIFEST_DIR / "alert_after_performance_manifest.json").write_text(
         json.dumps(
             {
-                "nyse_sessions_observed": 1,
-                "required_nyse_sessions": 20,
-                "cohort_summary": {"graded_count": 67},
-                "rows": [{"alert_ts_utc": "2026-12-17T15:00:00Z"}],
+                "schema_version": "tier0.alert-after-performance.v1",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+                "holdout_rows_opened": 0,
+                "by_track": {
+                    "TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 12},
+                    "TRACK_2_SMALL_CAP_EARLY_EXTREME": {"usable_denominator": 0},
+                },
+                "compounding_tuning_signals": {
+                    "min_nyse_sessions": 20,
+                    "min_optuna_sample_size": 30,
+                    "optuna_ready": False,
+                    "optuna_refusal_reasons": ["INSUFFICIENT_NYSE_SESSIONS"],
+                    "by_track_signals": {
+                        "TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {
+                            "nyse_sessions_observed": 1,
+                            "usable_denominator": 12,
+                            "coverage_ratio": 1.0,
+                            "cpcv_pbo": None,
+                            "optuna_ready": False,
+                            "optuna_refusal_reasons": ["INSUFFICIENT_NYSE_SESSIONS"],
+                            "nyse_calendar_status": "OK",
+                        },
+                        "TRACK_2_SMALL_CAP_EARLY_EXTREME": {
+                            "nyse_sessions_observed": 0,
+                            "usable_denominator": 0,
+                            "coverage_ratio": 0.0,
+                            "cpcv_pbo": None,
+                            "optuna_ready": False,
+                            "optuna_refusal_reasons": ["INSUFFICIENT_MATURE_ALERTS"],
+                            "nyse_calendar_status": "OK",
+                        },
+                    },
+                },
+                "records": [
+                    {
+                        "track": "TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
+                        "alert_ts_utc": "2026-12-17T15:00:00Z",
+                        "classification": "TRUE_EARLY_META_TREND",
+                        "net_bps": "25.0",
+                    }
+                    for _ in range(12)
+                ],
             }
         ),
         encoding="utf-8",
@@ -2065,13 +2214,16 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     assert by_lane["L03"]["win_rate_pct"] == 30.19
     assert by_lane["L03"]["protection_status"] == "PROTECTED"
     assert by_lane["L03"]["alert_after_maturity"] == "16/30 NYSE sessions"
+    assert "JEV Paper Shadow" not in by_lane["L04"]["active_strategy_variant"]
+    assert by_lane["L04"]["jev_shadow_status"] == "NOT_DESIGNATED"
     assert by_lane["L05"]["equity_usd"] == 995380.06
+    assert by_lane["L05"]["protection_status"] == "PROTECTED"
     assert by_lane["L06"]["disposition"] == "KEEP_HARD_LOCKED"
     assert by_lane["L06"]["protection_status"] == "KEEP_HARD_LOCKED"
     assert by_lane["L06"]["equity_usd"] is None
     assert "FORBIDDEN_LIVE_SENTINEL" not in json.dumps(prov_rows)
     assert "9999999.99" not in json.dumps(prov_rows)
-    assert by_lane["L07"]["alert_after_maturity"] == "1/20 NYSE sessions (graded=67, optuna_locked)"
+    assert by_lane["L07"]["alert_after_maturity"] == "1/20 NYSE sessions (graded=12, optuna_locked)"
     assert len(client.get("/tier0/all-lanes-provenance", params={"lane_id": "L03"}).json()) == 1
     assert client.get("/tier0/all-lanes-provenance", params={"lane_id": "L99"}).json() == []
 
@@ -4526,3 +4678,512 @@ class TestAdverseBookIdentity:
         assert refused_doc["generated_at_utc"] == t2.isoformat()
         assert refused_doc["unprotected_shares_count_at_utc"] == t1.isoformat()
         assert refused_doc["submitter_telemetry_copied"] is True
+
+
+def _seed_clean_paper_provenance_suite(
+    manifests: Path,
+    *,
+    now_dt: datetime,
+    coverage_rows: list[dict[str, Any]] | None = None,
+    all_protected: bool = True,
+    unprot_whole: int = 0,
+    unprot_frac: str = "0",
+    pos_total: int = 0,
+    pa1_open_syms: list[str] | None = None,
+    exec_positions: list[dict[str, Any]] | None = None,
+) -> None:
+    iso = now_dt.isoformat()
+    pa1_syms = pa1_open_syms or []
+    (manifests / "paper_lanes_only_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.paper-lanes-only-performance.v1",
+                "generated_at_utc": iso,
+                "environment": "PAPER",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+                "session": "RTH",
+                "active_session": "RTH",
+                "per_lane": {
+                    acct: {
+                        "account": acct,
+                        "lane_id": f"LANE_{acct}",
+                        "paper_only": True,
+                        "live_execution_enabled": False,
+                        "equity": 100000.0,
+                        "fills": 1,
+                        "roundtrips": 0,
+                        "reconcile_faults": 0,
+                        "breaker_latched": False,
+                        "open_positions": pa1_syms if acct == "ALPACA_PA1" else [],
+                        "open_positions_count": len(pa1_syms) if acct == "ALPACA_PA1" else 0,
+                        **(
+                            {
+                                "account_id": "DU4002",
+                                "native_covered_shares": 0,
+                                "enforceable_managed_covered_shares": 0,
+                                "unprotected_shares_count": 0,
+                            }
+                            if acct == "IBKR_DU_4002"
+                            else {}
+                        ),
+                    }
+                    for acct in ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002")
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": iso,
+                "environment": "PAPER",
+                "paper_only": True,
+                "session": "RTH",
+                "complete": True,
+                "orders_unreadable_accounts": [],
+                "accounts_not_read": [],
+                "inputs_hash": "current",
+                "all_shares_protected": all_protected,
+                "position_shares_total": pos_total,
+                "natively_protected_shares": pos_total - unprot_whole,
+                "synthetically_supervised_shares": 0,
+                "unprotected_shares_count": unprot_whole,
+                "fractional_unprotected_qty": unprot_frac,
+                "share_protection_table": coverage_rows or [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": iso,
+                "environment": "PAPER",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "status": "SUPERVISING",
+                "active_session": "RTH",
+                "orders_readable": True,
+                "active_positions": exec_positions or [],
+                "active_positions_count": len(exec_positions or []),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "paper_farm_live_auto_entry_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": iso,
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "session": "RTH",
+                "active_session": "RTH",
+                "accounts": {
+                    acct: {"ready": True, "venue": "IBKR" if acct == "IBKR_DU_4002" else "ALPACA"}
+                    for acct in ("ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3", "IBKR_DU_4002")
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": iso,
+                "environment": "PAPER",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "account_alias": "IBKR_DU_4002",
+                "account_id": "DU4002",
+                "ready": True,
+                "tcp_reachable": True,
+                "session": "RTH",
+                "active_session": "RTH",
+                "native_covered_shares": 0,
+                "enforceable_managed_covered_shares": 0,
+                "unprotected_shares_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+
+def test_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comprehensive regression tests for PR #523 P1-1, P1-2, P1-4, P1-5, and P2-2."""
+    from tier0_sota.paper_jev_shadow_advisor import (
+        DESIGNATED_PAPER_LANE_ID,
+        OFFICIAL_JEV_UPSTREAM_ORG,
+        RECEIPT_SCHEMA_VERSION,
+        compute_receipt_sha256,
+    )
+
+    _set_clock(monkeypatch, _RTH)
+    manifests = tmp_path / "manifests"
+    live_dir = tmp_path / "live" / "manifests"
+    manifests.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+    monkeypatch.setattr(main, "MANIFEST_DIR", manifests)
+    monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", live_dir)
+    client = TestClient(main.app)
+
+    # P1-4: Empty inputs -> MANIFEST_UNAVAILABLE (never PROTECTED)
+    empty_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    for lid in ("L02", "L03", "L04", "L05"):
+        assert empty_rows[lid]["protection_status"] == "MANIFEST_UNAVAILABLE"
+
+    # P1-1: Static lane L06 short-circuits before manifest I/O & never reads mixed or LIVE files
+    (manifests / "paper_farm_live_performance_manifest.json").write_text(
+        json.dumps({"live_tier1_telemetry": {"sentinel": "FORBIDDEN"}}), encoding="utf-8"
+    )
+    (live_dir / "live_account_tier1_telemetry_manifest.json").write_text(
+        json.dumps({"equity": 123456.0}), encoding="utf-8"
+    )
+    opened_files: list[str] = []
+    orig_open = main.os.open
+
+    def _spy_open(p_arg: Any, *args: Any, **kwargs: Any) -> int:
+        opened_files.append(str(p_arg))
+        if "paper_farm_live_performance_manifest.json" in str(p_arg) or str(live_dir) in str(p_arg):
+            raise AssertionError(f"Mixed or LIVE file read attempted: {p_arg}")
+        return orig_open(p_arg, *args, **kwargs)
+
+    monkeypatch.setattr(main.os, "open", _spy_open)
+    l06_rows = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L06"}).json()
+    assert len(l06_rows) == 1 and l06_rows[0]["protection_status"] == "KEEP_HARD_LOCKED"
+    assert not any("manifests" in f for f in opened_files), (
+        f"L06 read manifest files: {opened_files}"
+    )
+
+    # P1-2: Unverified LIVE inputs cannot be relabeled PAPER
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    bad_perf = json.loads(
+        (manifests / "paper_lanes_only_performance_manifest.json").read_text(encoding="utf-8")
+    )
+    bad_perf["per_lane"]["ALPACA_PA1"].update(
+        {
+            "paper_only": False,
+            "live_execution_enabled": True,
+            "account": "ALPACA_LIVE1",
+            "equity": 777.0,
+        }
+    )
+    (manifests / "paper_lanes_only_performance_manifest.json").write_text(
+        json.dumps(bad_perf), encoding="utf-8"
+    )
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": _RTH.isoformat(),
+                "paper_only": False,
+                "live_execution_enabled": True,
+                "account_alias": "OTHER",
+                "account_id": "U999999",
+                "equity": 888.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    tampered = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert tampered["L02"]["protection_status"] == "UNVERIFIED_PROVENANCE"
+    assert tampered["L02"]["equity_usd"] is None
+    assert tampered["L05"]["protection_status"] == "UNVERIFIED_PROVENANCE"
+    assert tampered["L05"]["equity_usd"] is None
+
+    # P1-2: Overlapping MANIFEST_DIR / LIVE_MANIFEST_DIR fails closed
+    monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", manifests)
+    overlap_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert overlap_rows["L02"]["protection_status"] == "UNVERIFIED_PROVENANCE"
+    assert overlap_rows["L02"]["equity_usd"] is None
+    monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", live_dir)
+
+    # P1-4: Missing coverage/supervisor with equity present returns UNKNOWN (NEVER PROTECTED)
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    (manifests / "lossless_coverage_manifest.json").unlink()
+    no_cov = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert no_cov["L03"]["protection_status"] == "UNKNOWN"
+
+    # P1-4: Zero whole + 0.25 fractional uncovered on PA1 -> PROTECTION_GAP
+    _seed_clean_paper_provenance_suite(
+        manifests,
+        now_dt=_RTH,
+        coverage_rows=[
+            {
+                "account": "ALPACA_PA1",
+                "symbol": "NVDA",
+                "side": "LONG",
+                "paper_only": True,
+                "environment": "PAPER",
+                "whole_shares": 0,
+                "natively_protected_shares": 0,
+                "synthetically_supervised_shares": 0,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": "0.25",
+                "qty": "0.25",
+                "resting_stop_shares": 0,
+                "orders_readable": True,
+                "mode": "UNPROTECTED",
+            }
+        ],
+        all_protected=False,
+        unprot_whole=0,
+        unprot_frac="0.25",
+        pos_total=0,
+        pa1_open_syms=["NVDA"],
+        exec_positions=[{"account": "ALPACA_PA1", "symbol": "NVDA", "side": "LONG", "qty": 0.25}],
+    )
+    frac_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert frac_rows["L02"]["protection_status"] == "PROTECTION_GAP"
+    assert frac_rows["L02"]["adverse_unprotected_shares"] == pytest.approx(0.25)
+    assert frac_rows["L03"]["protection_status"] == "PROTECTED"
+
+    # P1-4: Single whole unprotected share on PA1 does not paint PA2 red
+    _seed_clean_paper_provenance_suite(
+        manifests,
+        now_dt=_RTH,
+        coverage_rows=[
+            {
+                "account": "ALPACA_PA1",
+                "symbol": "NVDA",
+                "side": "LONG",
+                "paper_only": True,
+                "environment": "PAPER",
+                "whole_shares": 1,
+                "natively_protected_shares": 0,
+                "synthetically_supervised_shares": 0,
+                "unprotected_shares_count": 1,
+                "fractional_unprotected_qty": "0",
+                "qty": 1,
+                "resting_stop_shares": 0,
+                "orders_readable": True,
+                "mode": "UNPROTECTED",
+            }
+        ],
+        all_protected=False,
+        unprot_whole=1,
+        unprot_frac="0",
+        pos_total=1,
+        pa1_open_syms=["NVDA"],
+        exec_positions=[{"account": "ALPACA_PA1", "symbol": "NVDA", "side": "LONG", "qty": 1}],
+    )
+    gap_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert gap_rows["L02"]["protection_status"] == "PROTECTION_GAP"
+    assert gap_rows["L03"]["protection_status"] == "PROTECTED"
+
+    # P1-5: Optuna eligibility strict gates
+    # 1) 20 sessions + explicit upstream refusal -> optuna_locked
+    valid_dates = [
+        "2026-11-02",
+        "2026-11-03",
+        "2026-11-04",
+        "2026-11-05",
+        "2026-11-06",
+        "2026-11-09",
+        "2026-11-10",
+        "2026-11-11",
+        "2026-11-12",
+        "2026-11-13",
+        "2026-11-16",
+        "2026-11-17",
+        "2026-11-18",
+        "2026-11-19",
+        "2026-11-20",
+        "2026-11-23",
+        "2026-11-24",
+        "2026-11-25",
+        "2026-11-27",
+        "2026-11-30",
+    ]
+    base_records = [
+        {
+            "track": "TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
+            "alert_ts_utc": f"{valid_dates[i % 20]}T15:00:00Z",
+            "classification": "TRUE_EARLY_META_TREND",
+            "net_bps": "15.0",
+        }
+        for i in range(30)
+    ]
+    (manifests / "alert_after_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.alert-after-performance.v1",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+                "holdout_rows_opened": 0,
+                "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+                "compounding_tuning_signals": {
+                    "min_nyse_sessions": 20,
+                    "min_optuna_sample_size": 30,
+                    "optuna_ready": False,
+                    "optuna_refusal_reasons": ["DSR_BELOW_0_95"],
+                    "by_track_signals": {
+                        "TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {
+                            "nyse_sessions_observed": 20,
+                            "usable_denominator": 30,
+                            "coverage_ratio": 1.0,
+                            "cpcv_pbo": 0.1,
+                            "dsr": 0.90,
+                            "spa_p": 0.01,
+                            "optuna_ready": False,
+                            "optuna_refusal_reasons": ["DSR_BELOW_0_95"],
+                            "nyse_calendar_status": "OK",
+                        }
+                    },
+                },
+                "records": base_records,
+            }
+        ),
+        encoding="utf-8",
+    )
+    refused_l07 = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L07"}).json()[0]
+    assert "optuna_locked" in refused_l07["alert_after_maturity"]
+
+    # 2) 20 PENDING_OUTCOME rows with invalid date 2026-99-DD -> 0/20, optuna_locked
+    (manifests / "alert_after_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.alert-after-performance.v1",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+                "rows": [
+                    {"alert_ts_utc": "2026-99-01T15:00:00Z", "classification": "PENDING_OUTCOME"}
+                    for _ in range(20)
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    bad_dates_l07 = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L07"}).json()[0]
+    assert bad_dates_l07["alert_after_maturity"] == "0/20 NYSE sessions (graded=0, optuna_locked)"
+
+    # 3) All ADR-0056 gates satisfied -> optuna_eligible
+    (manifests / "alert_after_performance_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.alert-after-performance.v1",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+                "holdout_rows_opened": 0,
+                "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+                "compounding_tuning_signals": {
+                    "min_nyse_sessions": 20,
+                    "min_optuna_sample_size": 30,
+                    "optuna_ready": True,
+                    "optuna_refusal_reasons": [],
+                    "by_track_signals": {
+                        "TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {
+                            "nyse_sessions_observed": 20,
+                            "usable_denominator": 30,
+                            "coverage_ratio": 1.0,
+                            "cpcv_pbo": 0.12,
+                            "dsr": 0.96,
+                            "spa_p": 0.02,
+                            "optuna_ready": True,
+                            "optuna_refusal_reasons": [],
+                            "nyse_calendar_status": "OK",
+                        }
+                    },
+                },
+                "records": base_records,
+            }
+        ),
+        encoding="utf-8",
+    )
+    elig_l07 = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L07"}).json()[0]
+    assert elig_l07["alert_after_maturity"] == "20/20 NYSE sessions (graded=30, optuna_eligible)"
+
+    # P2-2: Designated paper_jev_shadow_v1 receipt verification on L01, never PA3
+    l01_absent = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L01"}).json()[0]
+    assert l01_absent["jev_shadow_status"] == "ABSENT"
+    receipt_body = {
+        "schema_version": RECEIPT_SCHEMA_VERSION,
+        "lane_id": DESIGNATED_PAPER_LANE_ID,
+        "upstream_source": OFFICIAL_JEV_UPSTREAM_ORG,
+        "signal_id": "sig-1",
+        "symbol": "NVDA",
+        "track_id": "H-W35-01",
+        "paper_only": True,
+        "order_eligible": False,
+        "live_execution_enabled": False,
+        "semi_auto_confirmed": False,
+    }
+    receipt_body["receipt_sha256"] = compute_receipt_sha256(receipt_body)
+    (manifests / "paper_jev_shadow_receipts.jsonl").write_text(
+        json.dumps(receipt_body) + "\n", encoding="utf-8"
+    )
+    l01_ok = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L01"}).json()[0]
+    assert l01_ok["jev_shadow_status"] == "VERIFIED_PAPER_JEV_SHADOW_V1 (n=1)"
+    l04_row = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L04"}).json()[0]
+    assert "JEV Paper Shadow" not in l04_row["active_strategy_variant"]
+    assert l04_row["jev_shadow_status"] == "NOT_DESIGNATED"
+
+
+def test_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """P2-1: Primary WSL failure not masked by canonical; shared ports tagged shared."""
+    monkeypatch.setenv("TIER0_PORTAL_PROBE_PLANE", "wsl")
+
+    class _StubResp:
+        def __init__(self, status: int, body: bytes, final_url: str) -> None:
+            self.status = status
+            self._body = body
+            self._final_url = final_url
+
+        def read(self, _n: int = -1) -> bytes:
+            return self._body
+
+        def geturl(self) -> str:
+            return self._final_url
+
+        def __enter__(self) -> _StubResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    def _stub_urlopen(req: Any, timeout: float = 0.5) -> _StubResp:
+        _ = timeout
+        url = req.full_url if hasattr(req, "full_url") else str(req)
+        if ":13001/" in url:
+            raise OSError("WSL Grafana down")
+        if ":3001/" in url:
+            return _StubResp(200, b'{"database":"ok","version":"13.3.3"}', url)
+        if ":13000/" in url:
+            return _StubResp(200, b"<html>wrong service</html>", url)
+        if ":18080/" in url:
+            return _StubResp(200, b"<html>optuna</html>", "https://evil.invalid/login")
+        return _StubResp(
+            200, b"<html>optuna dagster duckdb inspect finos allure zensical {}</html>", url
+        )
+
+    monkeypatch.setattr(main.urllib.request, "urlopen", _stub_urlopen)
+    client = TestClient(main.app)
+    rows = {r["portal"]: r for r in client.get("/tier0/official-portal-directory").json()}
+
+    graf = rows["Grafana 13 + Prometheus + Alertmanager + OTel"]
+    assert graf["status"] == "UNREACHABLE"
+    assert graf["probe_plane"] == "wsl_+10000"
+    assert graf["fallback_status"] == "UP"
+    assert graf["fallback_probe_plane"] == "canonical"
+    assert graf["url"] == "http://127.0.0.1:3001/"
+
+    dagster = rows["Dagster Asset Lineage & Orchestrator"]
+    assert dagster["status"] == "IDENTITY_MISMATCH"
+
+    optuna = rows["Optuna Unified Dashboard"]
+    assert optuna["status"] == "OFF_PLANE_REDIRECT"
+
+    for shared_name in ("DuckDB SQL UI (Caddy CSRF Proxy)", "OpenBB Official ODP API (Apache-2.0)"):
+        shared = rows[shared_name]
+        assert shared["probe_plane"] == "shared"
+        assert shared["plane_shared"] is True
+        assert shared["status"] == "UP"

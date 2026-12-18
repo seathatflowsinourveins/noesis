@@ -61,7 +61,7 @@ from tier0_sota.terminal.radar import build_radar_benchmark_fixture
 from tier0_sota.terminal.router import create_terminal_app
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_APPS_JSON_SHA256 = "1a48cae99c1685f28cff8b6614bd31dabc84522ff74a08dbaddea2e4bab165d2"
+EXPECTED_APPS_JSON_SHA256 = "16f861f040472b7dabc7ad2f33122ff1ba1a17d48c045f6a72e8694da51ab19e"
 
 
 def _load_mcp_module() -> Any:

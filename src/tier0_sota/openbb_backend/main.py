@@ -903,15 +903,15 @@ PROMPTS: dict[str, dict[str, Any]] = {
         "read_only": True,
         "order_execution_allowed": False,
         "target_widgets": [
-            "tier0_paper_farm_status",
-            "tier0_finos_live_positions",
+            "tier0_all_lanes_provenance",
+            "tier0_tv_half_auto_tickets",
             "tier0_sim_vs_paper_tca_reconciliation",
         ],
         "prompt": (
-            "Strictly read-only, paper-only check: Combine tier0_paper_farm_status, "
-            "tier0_finos_live_positions, and tier0_sim_vs_paper_tca_reconciliation. "
-            "Verify unprotected_shares == 0, Rule-612 stop <= 2.00%, and honest NYSE session "
-            "maturity (14/30, 16/30, 1/20)."
+            "Strictly read-only, paper-only check: Combine tier0_all_lanes_provenance, "
+            "tier0_tv_half_auto_tickets, and tier0_sim_vs_paper_tca_reconciliation. "
+            "Verify zero unprotected whole or fractional paper shares, Rule-612 stop <= 2.00%, "
+            "and ADR-0056 NYSE session and mature alert Optuna lock status."
         ),
     },
     "tier0_persymbol_tca_and_upstream_portals": {
@@ -921,13 +921,13 @@ PROMPTS: dict[str, dict[str, Any]] = {
         "read_only": True,
         "order_execution_allowed": False,
         "target_widgets": [
-            "tier0_persymbol_unified_scorecard",
+            "tier0_persymbol_e2e_strategy_matrix",
             "tier0_persymbol_tca_parity_strata",
             "tier0_official_portal_directory",
         ],
         "prompt": (
             "Strictly read-only portal & per-symbol check: Inspect "
-            "tier0_persymbol_unified_scorecard, tier0_persymbol_tca_parity_strata, and "
+            "tier0_persymbol_e2e_strategy_matrix, tier0_persymbol_tca_parity_strata, and "
             "tier0_official_portal_directory to confirm all loopback upstream portals "
             "(Grafana :3001, DuckDB :4213, Caddy/Allure :8793, Dagster :3000, Optuna :8080, "
             "Inspect :7575, Zensical :8010) are UP."
@@ -1698,6 +1698,20 @@ _OFFICIAL_PORTALS: tuple[dict[str, Any], ...] = (
 )
 
 _PORTAL_PROBE_TIMEOUT_SECS = 0.5
+_DEFAULT_URLOPEN = urllib.request.urlopen
+_PORTAL_IDENTITY_MARKERS: dict[str, tuple[str, ...]] = {
+    "MLflow 3 Tracking & Backtest Manifest": ("ok", "mlflow", "{", "<html"),
+    "Optuna Unified Dashboard": ("optuna", "studies", "{", "<html", "<!doctype"),
+    "Dagster Asset Lineage & Orchestrator": ("dagster", "version", "{"),
+    "Grafana 13 + Prometheus + Alertmanager + OTel": ("database", "commit", "version"),
+    "Caddy Unmodified Tearsheets": ("tearsheet", "<html", "<!doctype", "<ul", "<table", "<a "),
+    "Allure Report 3 Test Dashboard": ("allure", "<html", "<!doctype"),
+    "OpenBB Official ODP API (Apache-2.0)": ("{",),
+    "DuckDB SQL UI (Caddy CSRF Proxy)": ("duckdb", "<html", "<!doctype"),
+    "Zensical Living MADR 4.0 ADR Docs": ("zensical", "noesis", "<html", "<!doctype"),
+    "Inspect AI Safety Eval Viewer": ("inspect", "<html", "<!doctype"),
+    "FINOS Workspace Institutional Shell": ("finos", "openbb", "<html", "<!doctype"),
+}
 
 
 def _use_wsl_portal_plane() -> bool:
@@ -1728,6 +1742,13 @@ def _resolve_portal_probe_candidates(
     """Return ordered unique (plane_tag, probe_url) candidates without altering Mac tunnel `url`."""
     canonical = str(spec.get("probe_url") or "").strip()
     wsl = str(spec.get("wsl_probe_url") or "").strip()
+    if not canonical and not wsl:
+        return []
+    shared_port = spec.get("wsl_port", spec["port"]) == spec["port"] or (
+        bool(canonical) and canonical == wsl
+    )
+    if shared_port:
+        return [("shared", canonical or wsl)]
     ordered = (
         [("wsl_+10000", wsl), ("canonical", canonical)]
         if use_wsl
@@ -1742,8 +1763,86 @@ def _resolve_portal_probe_candidates(
     return out
 
 
+def _is_same_plane_url(probe_url: str, target_url: str) -> bool:
+    """Verify target_url stays on loopback and matches probe_url's scheme/port."""
+    exp = urllib.parse.urlsplit(probe_url)
+    got = urllib.parse.urlsplit(target_url)
+    if got.scheme not in {"http", "https"}:
+        return False
+    if (got.hostname or "").lower() not in {"127.0.0.1", "localhost"}:
+        return False
+    exp_port = exp.port or (443 if exp.scheme == "https" else 80)
+    got_port = got.port or (443 if got.scheme == "https" else 80)
+    return got_port == exp_port
+
+
+class _SamePlaneRedirectError(ValueError):
+    """Raised when a portal probe attempts an off-plane HTTP redirect."""
+
+
+class _SamePlaneRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, origin_url: str) -> None:
+        self._origin_url = origin_url
+
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: Any,
+        code: int,
+        msg: str,
+        headers: Any,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        resolved = urllib.parse.urljoin(self._origin_url, newurl)
+        if not _is_same_plane_url(self._origin_url, resolved):
+            raise _SamePlaneRedirectError(f"off-plane redirect to {resolved}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _probe_single_url(
+    probe_url: str,
+    *,
+    expected_markers: tuple[str, ...] = (),
+) -> tuple[str, int]:
+    """Probe one explicit local URL, rejecting off-plane redirects and identity mismatches."""
+    req = urllib.request.Request(probe_url, method="GET")  # noqa: S310
+    try:
+        if urllib.request.urlopen is _DEFAULT_URLOPEN:
+            opener = urllib.request.build_opener(_SamePlaneRedirectHandler(probe_url))
+            ctx_mgr = opener.open(req, timeout=_PORTAL_PROBE_TIMEOUT_SECS)
+        else:
+            ctx_mgr = urllib.request.urlopen(req, timeout=_PORTAL_PROBE_TIMEOUT_SECS)  # noqa: S310
+        with ctx_mgr as resp:
+            http_code = int(resp.status)
+            geturl = getattr(resp, "geturl", None)
+            if callable(geturl):
+                final_url = str(geturl() or "")
+                if final_url and not _is_same_plane_url(probe_url, final_url):
+                    return "OFF_PLANE_REDIRECT", http_code
+            if 200 <= http_code < 400:
+                read_fn = getattr(resp, "read", None)
+                if callable(read_fn) and expected_markers:
+                    raw_body = read_fn(8192)
+                    body_text = (
+                        raw_body.decode("utf-8", errors="ignore")
+                        if isinstance(raw_body, (bytes, bytearray))
+                        else str(raw_body or "")
+                    ).lower()
+                    if not body_text.strip() or not any(m in body_text for m in expected_markers):
+                        return "IDENTITY_MISMATCH", http_code
+                return "UP", http_code
+            return f"HTTP_{http_code}", http_code
+    except _SamePlaneRedirectError:
+        return "OFF_PLANE_REDIRECT", 0
+    except urllib.error.HTTPError as exc:
+        http_code = int(exc.code)
+        return ("UP_AUTH" if http_code in (401, 403) else f"HTTP_{http_code}"), http_code
+    except _HTTP_PROBE_ERRORS:
+        return "UNREACHABLE", 0
+
+
 def _probe_single_portal(spec: dict[str, Any], *, use_wsl: bool) -> dict[str, Any]:
-    """Probe one official portal cleanly, trying the active port plane first."""
+    """Probe one official portal without allowing fallback probes to mask primary failure."""
     candidates = _resolve_portal_probe_candidates(spec, use_wsl=use_wsl)
     if not candidates:
         return {
@@ -1755,38 +1854,42 @@ def _probe_single_portal(spec: dict[str, Any], *, use_wsl: bool) -> dict[str, An
             "http_status": 200,
             "probe_plane": "saas",
             "probe_url": "",
+            "plane_shared": False,
+            "fallback_status": None,
+            "fallback_http_status": None,
+            "fallback_probe_plane": None,
+            "fallback_probe_url": None,
             "embed_mode": spec["embed_mode"],
             "role": spec["role"],
             "url": spec["url"],
         }
 
-    status_lbl = "UNREACHABLE"
-    http_code = 0
-    chosen_plane, chosen_url = candidates[0]
-    for plane_tag, probe_url in candidates:
-        chosen_plane, chosen_url = plane_tag, probe_url
-        try:
-            req = urllib.request.Request(probe_url, method="GET")  # noqa: S310
-            with urllib.request.urlopen(req, timeout=_PORTAL_PROBE_TIMEOUT_SECS) as resp:  # noqa: S310
-                http_code = int(resp.status)
-                status_lbl = "UP" if 200 <= http_code < 400 else f"HTTP_{http_code}"
-            break
-        except urllib.error.HTTPError as exc:
-            http_code = int(exc.code)
-            status_lbl = "UP_AUTH" if http_code in (401, 403) else f"HTTP_{http_code}"
-            break
-        except _HTTP_PROBE_ERRORS:
-            http_code = 0
-            status_lbl = "UNREACHABLE"
+    markers = _PORTAL_IDENTITY_MARKERS.get(spec["portal"], ())
+    primary_plane, primary_url = candidates[0]
+    primary_status, primary_code = _probe_single_url(primary_url, expected_markers=markers)
+
+    fallback_status: str | None = None
+    fallback_code: int | None = None
+    fallback_plane: str | None = None
+    fallback_url: str | None = None
+    if len(candidates) > 1:
+        fallback_plane, fallback_url = candidates[1]
+        fallback_status, fallback_code = _probe_single_url(fallback_url, expected_markers=markers)
+
     return {
         "plane": spec["plane"],
         "portal": spec["portal"],
         "port": spec["port"],
         "wsl_port": spec.get("wsl_port", spec["port"]),
-        "status": status_lbl,
-        "http_status": http_code,
-        "probe_plane": chosen_plane,
-        "probe_url": chosen_url,
+        "status": primary_status,
+        "http_status": primary_code,
+        "probe_plane": primary_plane,
+        "probe_url": primary_url,
+        "plane_shared": primary_plane == "shared",
+        "fallback_status": fallback_status,
+        "fallback_http_status": fallback_code,
+        "fallback_probe_plane": fallback_plane,
+        "fallback_probe_url": fallback_url,
         "embed_mode": spec["embed_mode"],
         "role": spec["role"],
         "url": spec["url"],
@@ -5452,12 +5555,12 @@ def sim_vs_paper_tca_reconciliation(
             }
         )
     else:
-        perf = _load_json(MANIFEST_DIR / "paper_farm_live_performance_manifest.json", {})
+        perf = _load_json(MANIFEST_DIR / "paper_lanes_only_performance_manifest.json", {})
         summ = _as_dict(perf.get("summary"))
         fb_is = _opt_num(summ.get("mean_is_bps"), 3)
         rows.append(
             {
-                "venue_or_model": "paper_farm_live_performance_manifest.json (fallback)",
+                "venue_or_model": "paper_lanes_only_performance_manifest.json (fallback)",
                 "plane": "PAPER_TCA_FALLBACK",
                 "leg_or_lane": "PAPER_COMBINED",
                 "fills_count": int(summ.get("tca_fills_count") or 0),
@@ -9345,58 +9448,439 @@ def _select_lane_upstreams(
     return ", ".join(chosen)
 
 
-def _extract_alert_after_maturity(manifest_dir: Path) -> str:
-    """Summarize real-SIP alert_after NYSE session maturity (target: 20 sessions) honestly."""
+_PAPER_ONLY_PERFORMANCE = "paper_lanes_only_performance_manifest.json"
+_FORBIDDEN_MIXED_OR_LIVE_KEYS = frozenset(
+    {"live_tier1_telemetry", "live_lane_performance", "live_1share_performance", "ALPACA_LIVE1"}
+)
+_ALL_PROVENANCE_LANES = ("L01", "L02", "L03", "L04", "L05", "L06", "L07", "L08", "L13")
+_PAPER_ACCOUNT_LANES = frozenset({"L02", "L03", "L04", "L05"})
+_NYSE_HOLDOUT_START = datetime(2026, 10, 2, tzinfo=UTC).date()
+_NYSE_HOLDOUT_END = datetime(2026, 10, 15, tzinfo=UTC).date()
+_OPTUNA_MIN_SESSIONS = 20
+_OPTUNA_MIN_MATURE_ALERTS = 30
+_OPTUNA_MIN_COVERAGE = 0.60
+_OPTUNA_MAX_PBO_EXCLUSIVE = 0.50
+_OPTUNA_MIN_DSR_INCLUSIVE = 0.95
+_OPTUNA_MAX_SPA_P_EXCLUSIVE = 0.05
+
+
+def _paths_overlap(root_a: Path, root_b: Path) -> bool:
+    ra = root_a.resolve(strict=False)
+    rb = root_b.resolve(strict=False)
+    return ra == rb or ra.is_relative_to(rb) or rb.is_relative_to(ra)
+
+
+def _read_trusted_paper_text(filename: str) -> tuple[str | None, str | None]:
+    """Read a non-symlink file strictly inside MANIFEST_DIR, disjoint from LIVE."""
+    if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
+        return None, "INVALID_FILENAME"
+    manifest_root = MANIFEST_DIR.resolve(strict=False)
+    live_root = LIVE_MANIFEST_DIR.resolve(strict=False)
+    if _paths_overlap(manifest_root, live_root):
+        return None, "OVERLAPPING_LIVE_ROOT"
+    if MANIFEST_DIR.is_symlink():
+        return None, "SYMLINK_REJECTED"
+    candidate = MANIFEST_DIR / filename
+    if candidate.is_symlink():
+        return None, "SYMLINK_REJECTED"
+    try:
+        resolved = candidate.resolve(strict=True)
+    except FileNotFoundError:
+        return None, "MISSING"
+    except OSError:
+        return None, "UNREADABLE"
+    if not resolved.is_relative_to(manifest_root) or resolved.is_relative_to(live_root):
+        return None, "PATH_BOUNDARY_VIOLATION"
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(candidate, os.O_RDONLY | no_follow)
+    except FileNotFoundError:
+        return None, "MISSING"
+    except OSError:
+        return None, "UNREADABLE"
+    try:
+        with os.fdopen(fd, "r", encoding="utf-8") as fh:
+            import stat as _stat
+
+            st = os.fstat(fh.fileno())
+            if not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or not (st.st_mode & 0o444):
+                return None, "UNREADABLE"
+            return fh.read(), None
+    except (OSError, UnicodeDecodeError):
+        return None, "UNREADABLE"
+
+
+def _read_trusted_paper_json(filename: str) -> tuple[dict[str, Any], str | None]:
+    """Strictly read and parse a trusted paper JSON object inside MANIFEST_DIR."""
+    raw, err = _read_trusted_paper_text(filename)
+    if err is not None or raw is None:
+        return {}, err or "UNREADABLE"
+    try:
+        doc = json.loads(
+            raw,
+            object_pairs_hook=_unique_fields,
+            parse_float=_finite_float,
+            parse_constant=_finite_float,
+        )
+    except _InvalidEvidence as exc:
+        return {}, str(exc)
+    except (ValueError, RecursionError, InvalidOperation):
+        return {}, "INVALID_JSON"
+    if not isinstance(doc, dict) or not doc:
+        return {}, "INVALID_SHAPE"
+    return doc, None
+
+
+def _filter_valid_nyse_dates(raw_dates: set[str]) -> set[str]:
+    """Keep strictly valid, non-holdout NYSE trading session dates (YYYY-MM-DD)."""
+    parsed: dict[Any, str] = {}
+    for d_str in raw_dates:
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", d_str):
+            continue
+        try:
+            d_obj = datetime.strptime(d_str, "%Y-%m-%d").date()
+        except ValueError:
+            continue
+        if _NYSE_HOLDOUT_START <= d_obj <= _NYSE_HOLDOUT_END:
+            continue
+        if d_obj.year < 1990 or d_obj.year > 2099:
+            continue
+        parsed[d_obj] = d_str
+    if not parsed:
+        return set()
+    try:
+        import pandas_market_calendars as pmc
+
+        cal = pmc.get_calendar("XNYS")
+        lo = min(parsed)
+        hi = max(parsed)
+        valid_days = {
+            ts.date() for ts in cal.valid_days(start_date=lo.isoformat(), end_date=hi.isoformat())
+        }
+        return {ds for d_obj, ds in parsed.items() if d_obj in valid_days}
+    except Exception:
+        return {ds for d_obj, ds in parsed.items() if d_obj.weekday() < 5}
+
+
+def _extract_record_nyse_sessions(records: list[Any], track: str | None = None) -> tuple[int, int]:
+    """Count validated NYSE sessions and mature alerts from real-SIP non-holdout records."""
+    dates: set[str] = set()
+    mature_n = 0
+    for rec in records:
+        if not isinstance(rec, dict):
+            continue
+        if track is not None and rec.get("track") != track:
+            continue
+        cls_val = str(rec.get("classification") or "").strip().upper()
+        if cls_val == "PENDING_OUTCOME":
+            continue
+        if (
+            cls_val
+            not in {
+                "TRUE_EARLY_META_TREND",
+                "EXTENDED_ENTRY_WINNER",
+                "POST_INCENTIVE_CHASE_TRAP",
+                "FALSE_ALARM_NOISE",
+            }
+            and rec.get("net_bps") is None
+        ):
+            continue
+        raw_ts = rec.get("alert_ts_utc") or rec.get("session_date")
+        dt_val = _parse_utc_iso(raw_ts)
+        if dt_val is not None:
+            try:
+                from zoneinfo import ZoneInfo
+
+                ny_date = dt_val.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+            except Exception:
+                ny_date = dt_val.date().isoformat()
+            dates.add(ny_date)
+            mature_n += 1
+        elif isinstance(raw_ts, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", raw_ts.strip()[:10]):
+            d_tok = raw_ts.strip()[:10]
+            if _filter_valid_nyse_dates({d_tok}):
+                dates.add(d_tok)
+                mature_n += 1
+    return len(_filter_valid_nyse_dates(dates)), mature_n
+
+
+def _extract_alert_after_maturity() -> str:
+    """Summarize real-SIP alert_after NYSE maturity & ADR-0056 Optuna gates."""
     alert_doc: dict[str, Any] = {}
+    read_err: str | None = None
     for fname in (
         "w33_power_hour_alert_after_manifest.json",
         "w30_live_alert_after_performance_manifest.json",
         "alert_after_performance_manifest.json",
     ):
-        cand = manifest_dir / fname
-        if cand.is_file():
-            loaded = _load_json(cand, {})
-            if isinstance(loaded, dict) and loaded:
-                alert_doc = loaded
-                break
+        loaded, err = _read_trusted_paper_json(fname)
+        if err is None and loaded:
+            alert_doc = loaded
+            read_err = None
+            break
+        if err not in (None, "MISSING"):
+            read_err = err
     if not alert_doc:
-        return "0/20 NYSE sessions (alert_after manifest absent)"
+        if read_err is not None:
+            return f"0/20 NYSE sessions (alert_after {read_err.lower()}, optuna_locked)"
+        return "0/20 NYSE sessions (alert_after manifest absent, optuna_locked)"
 
-    sessions_obs = _opt_int(alert_doc.get("nyse_sessions_observed"))
-    track_summaries = _as_dict(alert_doc.get("track_summaries"))
-    if sessions_obs is None and track_summaries:
-        vals = [
-            v
-            for item in track_summaries.values()
-            if isinstance(item, dict)
-            and (v := _opt_int(item.get("nyse_sessions_observed"))) is not None
-        ]
-        if vals:
-            sessions_obs = max(vals)
-    rows = _as_list(alert_doc.get("rows"))
-    if sessions_obs is None and rows:
-        dates = {
-            str(r.get("alert_ts_utc") or r.get("session_date") or "")[:10]
-            for r in rows
-            if isinstance(r, dict)
-            and re.fullmatch(
-                r"\d{4}-\d{2}-\d{2}",
-                str(r.get("alert_ts_utc") or r.get("session_date") or "")[:10],
+    if (
+        ("paper_only" in alert_doc and alert_doc.get("paper_only") is not True)
+        or (
+            "live_execution_enabled" in alert_doc
+            and alert_doc.get("live_execution_enabled") is not False
+        )
+        or ("order_eligible" in alert_doc and alert_doc.get("order_eligible") is not False)
+        or _safe_int(alert_doc.get("holdout_rows_opened"), 0) != 0
+    ):
+        return "0/20 NYSE sessions (graded=0, optuna_locked)"
+
+    prov_txt = json.dumps(alert_doc.get("source_provenance") or "").upper()
+    if "SYNTHETIC" in prov_txt or "REPLAY" in prov_txt:
+        return "0/20 NYSE sessions (graded=0, optuna_locked)"
+
+    tuning = _as_dict(alert_doc.get("compounding_tuning_signals"))
+    by_track_signals = _as_dict(tuning.get("by_track_signals"))
+    by_track = _as_dict(alert_doc.get("by_track"))
+    records = _as_list(alert_doc.get("records"))
+    if not records and isinstance(alert_doc.get("rows"), list):
+        records = _as_list(alert_doc.get("rows"))
+
+    def _eval_track_gate(
+        *,
+        sessions_reported: int | None,
+        mature_reported: int | None,
+        rec_sessions: int,
+        rec_mature: int,
+        req_sessions: int,
+        req_alerts: int,
+        cov_ratio: float | None,
+        pbo: float | None,
+        dsr: float | None,
+        spa_p: float | None,
+        upstream_ready: bool | None,
+        refusals: list[Any],
+        cal_status: str,
+        holdout_contam: bool,
+    ) -> tuple[int, int, bool]:
+        if records:
+            sess_n = (
+                min(sessions_reported, rec_sessions)
+                if sessions_reported is not None
+                else rec_sessions
             )
-        }
-        sessions_obs = len(dates)
-    sessions_n = sessions_obs if sessions_obs is not None else 0
-    target_n = _opt_int(alert_doc.get("required_nyse_sessions")) or 20
+            grad_n = min(mature_reported, rec_mature) if mature_reported is not None else rec_mature
+        else:
+            sess_n = max(0, sessions_reported or 0)
+            grad_n = max(0, mature_reported or 0)
+        eligible = (
+            not holdout_contam
+            and not refusals
+            and upstream_ready is True
+            and cal_status == "OK"
+            and sess_n >= max(_OPTUNA_MIN_SESSIONS, req_sessions)
+            and grad_n >= max(_OPTUNA_MIN_MATURE_ALERTS, req_alerts)
+            and cov_ratio is not None
+            and cov_ratio >= _OPTUNA_MIN_COVERAGE
+            and pbo is not None
+            and 0.0 <= pbo < _OPTUNA_MAX_PBO_EXCLUSIVE
+            and dsr is not None
+            and dsr >= _OPTUNA_MIN_DSR_INCLUSIVE
+            and spa_p is not None
+            and 0.0 <= spa_p < _OPTUNA_MAX_SPA_P_EXCLUSIVE
+        )
+        return sess_n, grad_n, eligible
+
+    if by_track_signals or by_track:
+        track_keys = list(dict.fromkeys([*by_track_signals.keys(), *by_track.keys()]))
+        candidates: list[tuple[bool, int, int, int, str]] = []
+        holdout_contam = bool(tuning.get("holdout_contaminated"))
+        port_refusals = [r for r in _as_list(tuning.get("optuna_refusal_reasons")) if r]
+        req_sess_global = max(_OPTUNA_MIN_SESSIONS, _opt_int(tuning.get("min_nyse_sessions")) or 20)
+        req_alerts_global = max(
+            _OPTUNA_MIN_MATURE_ALERTS, _opt_int(tuning.get("min_optuna_sample_size")) or 30
+        )
+        for tk in track_keys:
+            tsig = _as_dict(by_track_signals.get(tk))
+            tgrp = _as_dict(by_track.get(tk))
+            rec_sess, rec_mat = _extract_record_nyse_sessions(records, track=tk)
+            sess_rep = _opt_int(tsig.get("nyse_sessions_observed"))
+            mat_rep = _opt_int(
+                _first_non_none(tsig.get("usable_denominator"), tgrp.get("usable_denominator"))
+            )
+            req_sess = max(req_sess_global, _opt_int(tsig.get("min_nyse_sessions")) or 20)
+            cov_ratio = _opt_num(
+                _first_non_none(tsig.get("coverage_ratio"), tuning.get("coverage_ratio")), 6
+            )
+            pbo = _opt_num(_first_non_none(tsig.get("cpcv_pbo"), tuning.get("cpcv_pbo")), 6)
+            dsr = _opt_num(
+                _first_non_none(
+                    tsig.get("dsr"),
+                    tsig.get("oos_dsr"),
+                    tsig.get("deflated_sharpe_ratio"),
+                    tuning.get("dsr"),
+                    tuning.get("oos_dsr"),
+                    alert_doc.get("dsr"),
+                    alert_doc.get("oos_dsr"),
+                ),
+                6,
+            )
+            spa_p = _opt_num(
+                _first_non_none(
+                    tsig.get("spa_p"),
+                    tsig.get("spa_p_value"),
+                    tsig.get("hansen_spa_p"),
+                    tuning.get("spa_p"),
+                    tuning.get("spa_p_value"),
+                    alert_doc.get("spa_p"),
+                    alert_doc.get("spa_p_value"),
+                ),
+                6,
+            )
+            refusals = [
+                r for r in _as_list(tsig.get("optuna_refusal_reasons")) if r
+            ] + port_refusals
+            up_ready = (
+                tsig.get("optuna_ready") is True and tuning.get("optuna_ready", True) is not False
+            )
+            cal_st = str(
+                tsig.get("nyse_calendar_status") or tuning.get("nyse_calendar_status") or "OK"
+            )
+            sess_n, grad_n, elig = _eval_track_gate(
+                sessions_reported=sess_rep,
+                mature_reported=mat_rep,
+                rec_sessions=rec_sess,
+                rec_mature=rec_mat,
+                req_sessions=req_sess,
+                req_alerts=req_alerts_global,
+                cov_ratio=cov_ratio,
+                pbo=pbo,
+                dsr=dsr,
+                spa_p=spa_p,
+                upstream_ready=up_ready,
+                refusals=refusals,
+                cal_status=cal_st,
+                holdout_contam=holdout_contam,
+            )
+            candidates.append((elig, grad_n, sess_n, req_sess, tk))
+        if candidates:
+            elig, grad_n, sess_n, req_sess, _ = max(
+                candidates, key=lambda item: (item[0], item[1], item[2])
+            )
+            gate_lbl = "optuna_eligible" if elig else "optuna_locked"
+            return f"{sess_n}/{req_sess} NYSE sessions (graded={grad_n}, {gate_lbl})"
+
+    # Fallback for summary-only manifests (fail-closed on bad dates/PENDING_OUTCOME)
+    track_summaries = _as_dict(alert_doc.get("track_summaries"))
+    req_sess = max(_OPTUNA_MIN_SESSIONS, _opt_int(alert_doc.get("required_nyse_sessions")) or 20)
+    req_alerts = max(
+        _OPTUNA_MIN_MATURE_ALERTS, _opt_int(tuning.get("min_optuna_sample_size")) or 30
+    )
+    rec_sess, rec_mat = _extract_record_nyse_sessions(records)
+    if track_summaries:
+        best: tuple[bool, int, int, int] | None = None
+        for ts_val in track_summaries.values():
+            if not isinstance(ts_val, dict):
+                continue
+            s_rep = _opt_int(ts_val.get("nyse_sessions_observed"))
+            g_rep = _opt_int(
+                _first_non_none(ts_val.get("usable_denominator"), ts_val.get("graded_count"))
+            )
+            cov_ratio = _opt_num(ts_val.get("coverage_ratio"), 6)
+            pbo = _opt_num(ts_val.get("cpcv_pbo"), 6)
+            dsr = _opt_num(_first_non_none(ts_val.get("dsr"), ts_val.get("oos_dsr")), 6)
+            spa_p = _opt_num(_first_non_none(ts_val.get("spa_p"), ts_val.get("spa_p_value")), 6)
+            refusals = [r for r in _as_list(ts_val.get("optuna_refusal_reasons")) if r]
+            sess_n, grad_n, elig = _eval_track_gate(
+                sessions_reported=s_rep,
+                mature_reported=g_rep,
+                rec_sessions=rec_sess,
+                rec_mature=rec_mat,
+                req_sessions=req_sess,
+                req_alerts=req_alerts,
+                cov_ratio=cov_ratio,
+                pbo=pbo,
+                dsr=dsr,
+                spa_p=spa_p,
+                upstream_ready=ts_val.get("optuna_ready") is True,
+                refusals=refusals,
+                cal_status=str(ts_val.get("nyse_calendar_status") or "OK"),
+                holdout_contam=bool(ts_val.get("holdout_contaminated")),
+            )
+            cand = (elig, grad_n, sess_n, req_sess)
+            if best is None or cand[:3] > best[:3]:
+                best = cand
+        if best is not None:
+            elig, grad_n, sess_n, req_s = best
+            gate_lbl = "optuna_eligible" if elig else "optuna_locked"
+            return f"{sess_n}/{req_s} NYSE sessions (graded={grad_n}, {gate_lbl})"
+
     cohort = _as_dict(alert_doc.get("cohort_summary"))
-    graded_n = _opt_int(cohort.get("graded_count"))
-    if graded_n is None:
-        graded_n = len(rows)
-    gate_lbl = "optuna_eligible" if sessions_n >= target_n else "optuna_locked"
-    return f"{sessions_n}/{target_n} NYSE sessions (graded={graded_n}, {gate_lbl})"
+    sess_rep = _opt_int(
+        _first_non_none(
+            tuning.get("nyse_sessions_observed"), alert_doc.get("nyse_sessions_observed")
+        )
+    )
+    mat_rep = _opt_int(
+        _first_non_none(tuning.get("usable_denominator"), cohort.get("graded_count"))
+    )
+    sess_n, grad_n, elig = _eval_track_gate(
+        sessions_reported=sess_rep,
+        mature_reported=mat_rep,
+        rec_sessions=rec_sess,
+        rec_mature=rec_mat,
+        req_sessions=req_sess,
+        req_alerts=req_alerts,
+        cov_ratio=_opt_num(
+            _first_non_none(tuning.get("coverage_ratio"), alert_doc.get("coverage_ratio")), 6
+        ),
+        pbo=_opt_num(_first_non_none(tuning.get("cpcv_pbo"), alert_doc.get("cpcv_pbo")), 6),
+        dsr=_opt_num(
+            _first_non_none(
+                tuning.get("dsr"),
+                tuning.get("oos_dsr"),
+                alert_doc.get("dsr"),
+                alert_doc.get("oos_dsr"),
+            ),
+            6,
+        ),
+        spa_p=_opt_num(
+            _first_non_none(
+                tuning.get("spa_p"),
+                tuning.get("spa_p_value"),
+                alert_doc.get("spa_p"),
+                alert_doc.get("spa_p_value"),
+            ),
+            6,
+        ),
+        upstream_ready=(
+            tuning.get("optuna_ready") is True
+            if tuning
+            else (alert_doc.get("optuna_ready") is True)
+        ),
+        refusals=[
+            r
+            for r in _as_list(
+                tuning.get("optuna_refusal_reasons") or alert_doc.get("optuna_refusal_reasons")
+            )
+            if r
+        ],
+        cal_status=str(
+            tuning.get("nyse_calendar_status") or alert_doc.get("nyse_calendar_status") or "OK"
+        ),
+        holdout_contam=bool(
+            tuning.get("holdout_contaminated") or alert_doc.get("holdout_contaminated")
+        ),
+    )
+    gate_lbl = "optuna_eligible" if elig else "optuna_locked"
+    return f"{sess_n}/{req_sess} NYSE sessions (graded={grad_n}, {gate_lbl})"
 
 
-def _paper_lane_maturity_label(metrics: dict[str, Any], fills_count: int | None) -> str:
+def _paper_lane_maturity_label(metrics: dict[str, Any] | None, fills_count: int | None) -> str:
     """Format paper lane NYSE session maturity against the 30-session promotion window."""
+    if not metrics:
+        return "0/30 NYSE sessions (paper manifest absent)"
     for key in (
         "nyse_sessions_observed",
         "paper_sessions_observed",
@@ -9404,39 +9888,250 @@ def _paper_lane_maturity_label(metrics: dict[str, Any], fills_count: int | None)
         "sessions_observed",
     ):
         sess = _opt_int(metrics.get(key))
-        if sess is not None:
+        if sess is not None and sess >= 0:
             return f"{sess}/30 NYSE sessions"
-    if not metrics:
-        return "0/30 NYSE sessions (paper manifest absent)"
     return f"unobserved/30 NYSE sessions (fills={fills_count or 0})"
 
 
-def _build_all_lanes_provenance_rows() -> list[dict[str, Any]]:
+def _inspect_paper_jev_shadow_evidence() -> str:
+    """Verify designated paper_jev_shadow_v1 receipts/status inside MANIFEST_DIR (fail-closed)."""
+    from tier0_sota.paper_jev_shadow_advisor import (
+        DESIGNATED_PAPER_LANE_ID,
+        RECEIPT_SCHEMA_VERSION,
+        compute_receipt_sha256,
+        validate_official_jev_source,
+    )
+
+    raw_jsonl, err = _read_trusted_paper_text("paper_jev_shadow_receipts.jsonl")
+    if err is None and raw_jsonl is not None:
+        valid_count = 0
+        for line in raw_jsonl.splitlines():
+            s = line.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s, object_pairs_hook=_unique_fields)
+            except (ValueError, _InvalidEvidence):
+                return "REJECTED_INVALID"
+            if not isinstance(rec, dict):
+                return "REJECTED_INVALID"
+            if (
+                rec.get("schema_version") != RECEIPT_SCHEMA_VERSION
+                or rec.get("lane_id") != DESIGNATED_PAPER_LANE_ID
+                or rec.get("paper_only") is not True
+                or rec.get("live_execution_enabled") is not False
+                or rec.get("order_eligible") is not False
+                or rec.get("semi_auto_confirmed") is not False
+            ):
+                return "REJECTED_INVALID"
+            try:
+                validate_official_jev_source(rec.get("upstream_source"))
+            except ValueError:
+                return "REJECTED_INVALID"
+            digest = rec.get("receipt_sha256")
+            body = {k: v for k, v in rec.items() if k != "receipt_sha256"}
+            if not isinstance(digest, str) or digest != compute_receipt_sha256(body):
+                return "REJECTED_INVALID"
+            valid_count += 1
+        return f"VERIFIED_PAPER_JEV_SHADOW_V1 (n={valid_count})" if valid_count > 0 else "ABSENT"
+    if err not in (None, "MISSING"):
+        return "REJECTED_INVALID"
+    return "ABSENT"
+
+
+def _validate_paper_perf_doc(perf_doc: dict[str, Any], now: datetime) -> str | None:
+    """Validate physically isolated PAPER performance manifest before publishing any fields."""
+    if not perf_doc:
+        return "MISSING"
+    if perf_doc.get("schema_version") != "tier0.paper-lanes-only-performance.v1":
+        return "UNVERIFIED_PROVENANCE"
+    if (
+        perf_doc.get("paper_only") is not True
+        or perf_doc.get("live_execution_enabled") is not False
+        or perf_doc.get("order_eligible") is not False
+        or perf_doc.get("environment") != "PAPER"
+    ):
+        return "UNVERIFIED_PROVENANCE"
+    if not _fresh(perf_doc, now, True):
+        return "STALE_PERFORMANCE"
+    if any(k in perf_doc for k in _FORBIDDEN_MIXED_OR_LIVE_KEYS):
+        return "MIXED_LIVE_CONTAMINATION"
+    per_lane = perf_doc.get("per_lane")
+    if not isinstance(per_lane, dict):
+        return "UNVERIFIED_PROVENANCE"
+    if any(_key(k) == _LIVE_ACCOUNT for k in per_lane):
+        return "MIXED_LIVE_CONTAMINATION"
+    return None
+
+
+def _validate_paper_lane_metrics(
+    account: str, per_lane: dict[str, Any]
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Validate per-lane paper metrics identity and custody flags before publishing."""
+    if any(_key(k) == account and k != account for k in per_lane):
+        return None, "UNVERIFIED_PROVENANCE"
+    raw = per_lane.get(account)
+    if raw is None:
+        return None, "MISSING_LANE"
+    if not isinstance(raw, dict):
+        return None, "UNVERIFIED_PROVENANCE"
+    if (
+        raw.get("paper_only") is not True
+        or raw.get("live_execution_enabled") is not False
+        or raw.get("order_eligible", False) is not False
+        or raw.get("environment", "PAPER") != "PAPER"
+    ):
+        return None, "UNVERIFIED_PROVENANCE"
+    if any(k in raw for k in _FORBIDDEN_MIXED_OR_LIVE_KEYS):
+        return None, "MIXED_LIVE_CONTAMINATION"
+    if "account" in raw and raw.get("account") != account:
+        return None, "UNVERIFIED_PROVENANCE"
+    acct_id = raw.get("account_id")
+    if acct_id is not None:
+        if "LIVE" in str(acct_id).upper():
+            return None, "UNVERIFIED_PROVENANCE"
+        if account == "IBKR_DU_4002" and not re.fullmatch(r"DU[0-9]{4,}", str(acct_id)):
+            return None, "UNVERIFIED_PROVENANCE"
+    return raw, None
+
+
+def _validate_ibkr_paper_doc(
+    ibkr_doc: dict[str, Any], metrics: dict[str, Any] | None, now: datetime
+) -> str | None:
+    """Validate IBKR DU paper identity, flags, and freshness before publishing."""
+    if not ibkr_doc:
+        return "MISSING"
+    if (
+        ibkr_doc.get("paper_only") is not True
+        or ibkr_doc.get("live_execution_enabled") is not False
+        or ibkr_doc.get("order_eligible", False) is not False
+        or ibkr_doc.get("environment", "PAPER") != "PAPER"
+        or ibkr_doc.get("account_alias") != "IBKR_DU_4002"
+        or not re.fullmatch(r"DU[0-9]{4,}", str(ibkr_doc.get("account_id") or ""))
+    ):
+        return "UNVERIFIED_PROVENANCE"
+    if not _fresh(ibkr_doc, now, True):
+        return "STALE_IBKR"
+    if (
+        metrics is not None
+        and "account_id" in metrics
+        and metrics["account_id"] != ibkr_doc["account_id"]
+    ):
+        return "UNVERIFIED_PROVENANCE"
+    return None
+
+
+def _account_adverse_gap(
+    cov: dict[str, Any],
+    exe: dict[str, Any],
+    ibkr: dict[str, Any],
+    *,
+    account: str,
+    now: datetime,
+    issues: list[str],
+    broker_metrics: dict[str, Any] | None = None,
+) -> tuple[Decimal | None, list[str]]:
+    """Compute segregated per-account adverse gap (whole + fractional) without cross-lane bleed."""
+    reports: list[Decimal] = []
+    if cov and _report_time(cov, "COVERAGE", now, True, issues) is not None:
+        table = cov.get("share_protection_table")
+        if isinstance(table, list):
+            acct_rows = [r for r in table if isinstance(r, dict) and r.get("account") == account]
+            if acct_rows:
+                rows_gap = _reported_rows(acct_rows, True, issues)
+                if rows_gap is not None:
+                    reports.append(rows_gap)
+        elif not isinstance(table, list) and "share_protection_table" in cov:
+            issues.append("COVERAGE_ROWS_INVALID")
+
+    if (
+        account == "IBKR_DU_4002"
+        and ibkr
+        and _report_time(ibkr, "BROKER", now, True, issues) is not None
+    ):
+        if (
+            ibkr.get("account_alias") == "IBKR_DU_4002"
+            and re.fullmatch(r"DU[0-9]{4,}", str(ibkr.get("account_id") or ""))
+            and (broker_metrics or {}).get("account_id", ibkr.get("account_id"))
+            == ibkr.get("account_id")
+        ):
+            total = _reported_total(ibkr, "BROKER", issues)
+            if total is not None:
+                reports.append(total)
+        else:
+            issues.append("BROKER_INVALID_IDENTITY")
+
+    if "lossless_coverage" in exe and isinstance(exe.get("lossless_coverage"), dict):
+        nested = _as_dict(exe.get("lossless_coverage"))
+        if (
+            _matches_plane(exe, True)
+            and nested.get("manifest") == _COVERAGE
+            and _report_time(nested, "NESTED_EXECUTION", now, True, issues) is not None
+        ):
+            nested_table = nested.get("share_protection_table")
+            if isinstance(nested_table, list):
+                acct_rows = [
+                    r for r in nested_table if isinstance(r, dict) and r.get("account") == account
+                ]
+                if acct_rows:
+                    rows_gap = _reported_rows(acct_rows, True, issues)
+                    if rows_gap is not None:
+                        reports.append(rows_gap)
+
+    if not reports:
+        return None, sorted(set(issues))
+    return max(reports), sorted(set(issues))
+
+
+def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str, Any]]:
     """Build strictly read-only, paper-only all-lanes provenance rows (L01-L08, L13).
 
-    Strictly excludes LIVE_MANIFEST_DIR and live_account_tier1_telemetry_manifest.json.
+    Short-circuits static lanes before manifest I/O and strictly excludes mixed/LIVE files.
     """
-    from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES
+    norm_filter = str(lane_filter or "ALL").strip().upper() or "ALL"
+    if norm_filter != "ALL":
+        if norm_filter not in _ALL_PROVENANCE_LANES:
+            return []
+        requested = {norm_filter}
+    else:
+        requested = set(_ALL_PROVENANCE_LANES)
 
-    perf_raw = _load_json(MANIFEST_DIR / _PERFORMANCE, {})
-    exe_raw = _load_json(MANIFEST_DIR / _EXECUTION, {})
-    cov_raw = _load_json(MANIFEST_DIR / _COVERAGE, {})
-    ibkr_raw = _load_json(MANIFEST_DIR / _IBKR, {})
+    need_paper_accounts = bool(requested & _PAPER_ACCOUNT_LANES)
+    need_ibkr = "L05" in requested
+    need_alert_after = "L07" in requested
+    need_jev = "L01" in requested
 
-    perf_doc = perf_raw if isinstance(perf_raw, dict) else {}
-    exe_doc = exe_raw if isinstance(exe_raw, dict) else {}
-    cov_doc = cov_raw if isinstance(cov_raw, dict) else {}
-    ibkr_doc = ibkr_raw if isinstance(ibkr_raw, dict) else {}
+    now = datetime.now(UTC)
+    perf_doc: dict[str, Any] = {}
+    perf_err: str | None = None
+    exe_doc: dict[str, Any] = {}
+    exe_err: str | None = None
+    cov_doc: dict[str, Any] = {}
+    cov_err: str | None = None
+    auto_doc: dict[str, Any] = {}
+    auto_err: str | None = None
+    ibkr_doc: dict[str, Any] = {}
+    ibkr_err: str | None = None
 
-    per_lane = _as_dict(perf_doc.get("per_lane"))
+    if need_paper_accounts:
+        perf_doc, perf_err = _read_trusted_paper_json(_PAPER_ONLY_PERFORMANCE)
+        if perf_err is None:
+            perf_err = _validate_paper_perf_doc(perf_doc, now)
+        cov_doc, cov_err = _read_trusted_paper_json(_COVERAGE)
+        exe_doc, exe_err = _read_trusted_paper_json(_EXECUTION)
+        auto_doc, auto_err = _read_trusted_paper_json(_AUTO)
+        if need_ibkr:
+            ibkr_doc, ibkr_err = _read_trusted_paper_json(_IBKR)
+
+    per_lane = _as_dict(perf_doc.get("per_lane")) if perf_err is None else {}
     layers = _load_upstream_map_layers()
     phil_map = _load_philosophy_upstream_map()
     exec_primary = str(_as_dict(phil_map.get("execution_and_parity")).get("primary") or "")
     broker_sdk = str(
         _as_dict(phil_map.get("paper_broker_and_tv_contracts")).get("broker_sdk") or ""
     )
-    alert_after_maturity = _extract_alert_after_maturity(MANIFEST_DIR)
-    cov_unprotected = _opt_int(cov_doc.get("unprotected_shares_count"))
+    alert_after_maturity = _extract_alert_after_maturity() if need_alert_after else ""
+    jev_shadow_l01 = _inspect_paper_jev_shadow_evidence() if need_jev else "NOT_DESIGNATED"
 
     def _paper_row(
         *,
@@ -9447,59 +10142,198 @@ def _build_all_lanes_provenance_rows() -> list[dict[str, Any]]:
         risk_profile: str,
         sourced_upstreams: str,
     ) -> dict[str, Any]:
-        metrics = _as_dict(per_lane.get(account))
         is_ibkr = account == "IBKR_DU_4002"
+        lane_metrics: dict[str, Any] | None = None
+        lane_err = perf_err
+        if lane_err is None:
+            lane_metrics, lane_err = _validate_paper_lane_metrics(account, per_lane)
+
+        acct_ibkr_err: str | None = None
+        if is_ibkr:
+            acct_ibkr_err = ibkr_err
+            if acct_ibkr_err is None:
+                acct_ibkr_err = _validate_ibkr_paper_doc(ibkr_doc, lane_metrics, now)
+
+        provenance_bad = lane_err in {
+            "UNVERIFIED_PROVENANCE",
+            "MIXED_LIVE_CONTAMINATION",
+            "OVERLAPPING_LIVE_ROOT",
+            "SYMLINK_REJECTED",
+        } or (is_ibkr and acct_ibkr_err == "UNVERIFIED_PROVENANCE")
+
+        # Fail-closed: never publish fields from unverified or mixed inputs.
+        valid_metrics = lane_metrics if (lane_err is None and not provenance_bad) else None
+        valid_ibkr = (
+            ibkr_doc if (is_ibkr and acct_ibkr_err is None and not provenance_bad) else None
+        )
+
         equity = _opt_num(
-            ibkr_doc.get("equity")
-            if is_ibkr and ibkr_doc.get("equity") is not None
-            else metrics.get("equity"),
+            valid_ibkr.get("equity")
+            if valid_ibkr is not None and valid_ibkr.get("equity") is not None
+            else (valid_metrics.get("equity") if valid_metrics is not None else None),
             2,
         )
-        fills = _opt_int(
-            metrics.get("fills")
-            if metrics.get("fills") is not None
-            else metrics.get("tca_fills_count")
+        fills = (
+            _opt_int(
+                valid_metrics.get("fills")
+                if valid_metrics.get("fills") is not None
+                else valid_metrics.get("tca_fills_count")
+            )
+            if valid_metrics is not None
+            else None
         )
-        roundtrips = _opt_int(metrics.get("roundtrips"))
-        raw_wr = _opt_num(metrics.get("win_rate"), 6)
+        roundtrips = (
+            _opt_int(valid_metrics.get("roundtrips")) if valid_metrics is not None else None
+        )
+        raw_wr = _opt_num(valid_metrics.get("win_rate"), 6) if valid_metrics is not None else None
         win_rate_pct = (
             round(raw_wr * 100.0, 2)
             if raw_wr is not None and raw_wr <= 1.0
             else (_opt_num(raw_wr, 2) if raw_wr is not None else None)
         )
-        profit_factor = _opt_num(metrics.get("profit_factor"), 4)
-        realized_pnl = _opt_num(metrics.get("realized_pnl_usd"), 2)
-        mean_is = _opt_num(metrics.get("mean_is_bps"), 4)
-        mean_exec = _opt_num(
-            metrics.get("mean_execution_bps")
-            if metrics.get("mean_execution_bps") is not None
-            else metrics.get("mean_exec_bps"),
-            4,
+        profit_factor = (
+            _opt_num(valid_metrics.get("profit_factor"), 4) if valid_metrics is not None else None
         )
-        mean_delay = _opt_num(metrics.get("mean_delay_bps"), 4)
-        markout_60s = _opt_num(
-            metrics.get("mean_markout_60s_bps")
-            if metrics.get("mean_markout_60s_bps") is not None
-            else metrics.get("markout_60s_bps"),
-            4,
+        realized_pnl = (
+            _opt_num(valid_metrics.get("realized_pnl_usd"), 2)
+            if valid_metrics is not None
+            else None
         )
-        ext_ratio = _opt_num(metrics.get("extended_hours_protected_ratio"), 4)
-        reconcile_faults = _opt_int(metrics.get("reconcile_faults"))
-        breaker_latched = bool(metrics.get("breaker_latched", False))
-        hold_active, hold_cause, _ = _extract_hold_state(exe_doc, account)
+        mean_is = (
+            _opt_num(valid_metrics.get("mean_is_bps"), 4) if valid_metrics is not None else None
+        )
+        mean_exec = (
+            _opt_num(
+                valid_metrics.get("mean_execution_bps")
+                if valid_metrics.get("mean_execution_bps") is not None
+                else valid_metrics.get("mean_exec_bps"),
+                4,
+            )
+            if valid_metrics is not None
+            else None
+        )
+        mean_delay = (
+            _opt_num(valid_metrics.get("mean_delay_bps"), 4) if valid_metrics is not None else None
+        )
+        markout_60s = (
+            _opt_num(
+                valid_metrics.get("mean_markout_60s_bps")
+                if valid_metrics.get("mean_markout_60s_bps") is not None
+                else valid_metrics.get("markout_60s_bps"),
+                4,
+            )
+            if valid_metrics is not None
+            else None
+        )
+        ext_ratio = (
+            _opt_num(valid_metrics.get("extended_hours_protected_ratio"), 4)
+            if valid_metrics is not None
+            else None
+        )
+        reconcile_faults = (
+            _opt_int(valid_metrics.get("reconcile_faults")) if valid_metrics is not None else None
+        )
+        breaker_latched = (
+            bool(valid_metrics.get("breaker_latched", False))
+            if valid_metrics is not None
+            else False
+        )
 
-        if not metrics and not (is_ibkr and ibkr_doc):
-            prot_status = "MANIFEST_UNAVAILABLE"
-        elif breaker_latched:
-            prot_status = "BREAKER_LATCHED"
-        elif (reconcile_faults or 0) > 0 or hold_active:
-            prot_status = "FAULT_HELD"
-        elif (ext_ratio is not None and ext_ratio < 1.0) or (
-            cov_unprotected is not None and cov_unprotected > 0
-        ):
-            prot_status = "PROTECTION_GAP"
+        exe_trusted = (
+            exe_err is None
+            and exe_doc.get("paper_only") is True
+            and exe_doc.get("live_execution_enabled") is False
+            and exe_doc.get("environment", "PAPER") == "PAPER"
+            and _fresh(exe_doc, now, True)
+        )
+        if exe_trusted:
+            hold_active, hold_cause, _ = _extract_hold_state(exe_doc, account)
         else:
-            prot_status = "PROTECTED"
+            hold_active, hold_cause = False, None
+
+        issues: list[str] = []
+        for src_name, src_err in (
+            ("COVERAGE", cov_err),
+            ("EXECUTION", exe_err),
+            ("AUTO", auto_err),
+        ):
+            if src_err and src_err != "MISSING":
+                issues.append(f"{src_name}_{src_err}")
+        if is_ibkr and acct_ibkr_err and acct_ibkr_err != "MISSING":
+            issues.append(f"IBKR_{acct_ibkr_err}")
+
+        adverse_gap, adverse_issues = _account_adverse_gap(
+            cov_doc if cov_err is None else {},
+            exe_doc if exe_err is None else {},
+            ibkr_doc if (is_ibkr and ibkr_err is None) else {},
+            account=account,
+            now=now,
+            issues=issues,
+            broker_metrics=valid_metrics,
+        )
+
+        # Evaluate full certification using segregated per-account evidence
+        cert_reason: str | None = None
+        verified_cov: dict[str, dict[str, Any]] = {}
+        if provenance_bad:
+            cert_reason = "UNVERIFIED_PROVENANCE"
+        elif lane_err is not None:
+            cert_reason = f"PERFORMANCE_{lane_err}"
+        elif cov_err is not None:
+            cert_reason = f"COVERAGE_{cov_err}"
+        elif exe_err is not None:
+            cert_reason = f"EXECUTION_{exe_err}"
+        elif auto_err is not None:
+            cert_reason = f"AUTO_{auto_err}"
+        elif is_ibkr and acct_ibkr_err is not None:
+            cert_reason = f"IBKR_{acct_ibkr_err}"
+        else:
+            try:
+                verified_cov = _verified_positions(cov_doc, exe_doc, account, now)
+                _check_paper_lane(
+                    account,
+                    now,
+                    verified_cov,
+                    auto_doc,
+                    perf_doc,
+                    ibkr_doc if is_ibkr else {},
+                    cov_doc["session"],
+                )
+            except _InvalidEvidence as exc:
+                cert_reason = str(exc)
+
+        all_absent = (
+            lane_err == "MISSING"
+            and cov_err == "MISSING"
+            and exe_err == "MISSING"
+            and auto_err == "MISSING"
+            and (not is_ibkr or acct_ibkr_err == "MISSING")
+        )
+
+        if provenance_bad:
+            prot_status = "UNVERIFIED_PROVENANCE"
+            hold_cause = lane_err or acct_ibkr_err or "UNVERIFIED_PROVENANCE"
+        elif all_absent:
+            prot_status = "MANIFEST_UNAVAILABLE"
+        elif adverse_gap is not None and adverse_gap > 0:
+            prot_status = "PROTECTION_GAP"
+        elif cert_reason is not None:
+            if breaker_latched:
+                prot_status = "BREAKER_LATCHED"
+            elif (reconcile_faults or 0) > 0 or hold_active:
+                prot_status = "FAULT_HELD"
+            else:
+                prot_status = "UNKNOWN"
+        else:
+            acct_gap = sum((_row_gap(row) for row in verified_cov.values()), Decimal(0))
+            if acct_gap > 0:
+                prot_status = "PROTECTION_GAP"
+            elif breaker_latched:
+                prot_status = "BREAKER_LATCHED"
+            elif (reconcile_faults or 0) > 0 or hold_active:
+                prot_status = "FAULT_HELD"
+            else:
+                prot_status = "PROTECTED"
 
         return {
             "lane_id": lane_id,
@@ -9523,12 +10357,18 @@ def _build_all_lanes_provenance_rows() -> list[dict[str, Any]]:
             "breaker_latched": breaker_latched,
             "entry_hold_cause": hold_cause,
             "protection_status": prot_status,
-            "alert_after_maturity": _paper_lane_maturity_label(metrics, fills),
+            "protection_reason": cert_reason,
+            "adverse_unprotected_shares": float(adverse_gap) if adverse_gap is not None else None,
+            "adverse_unverified_reasons": adverse_issues,
+            "alert_after_maturity": _paper_lane_maturity_label(valid_metrics, fills),
+            "jev_shadow_status": "NOT_DESIGNATED",
             "sourced_osi_upstreams": sourced_upstreams,
             "paper_only": True,
             "live_execution_enabled": False,
             "order_eligible": False,
         }
+
+    from tier0_sota.live.paper_farm import ALPACA_LANE_PROFILES
 
     def _alpaca_spec(account: str) -> tuple[str, str]:
         prof = ALPACA_LANE_PROFILES[account]
@@ -9542,292 +10382,348 @@ def _build_all_lanes_provenance_rows() -> list[dict[str, Any]]:
         )
         return variant, risk_str
 
-    pa1_variant, pa1_risk = _alpaca_spec("ALPACA_PA1")
-    pa2_variant, pa2_risk = _alpaca_spec("ALPACA_PA2")
-    pa3_variant, pa3_risk = _alpaca_spec("ALPACA_PA3")
-
-    rows: list[dict[str, Any]] = [
-        {
-            "lane_id": "L01",
-            "lane_name": "SIM (Nautilus + Optuna WF + Pre-Wall)",
-            "account": "SIM_PREWALL",
-            "disposition": "KEEP",
-            "active_strategy_variant": (
-                "Pre-Wall Strict-PIT Multi-Regime Walk-Forward & 6-Gate Falsification"
-            ),
-            "risk_stop_profile": (
-                "FIT<=2026-10-01 | holdout sealed | Rule-612 stop<=2.00% (risk.py) | 4-tier R-lock"
-            ),
-            "equity_usd": None,
-            "fills_count": None,
-            "roundtrips_count": None,
-            "win_rate_pct": None,
-            "profit_factor": None,
-            "realized_pnl_usd": None,
-            "tca_mean_is_bps": None,
-            "tca_mean_exec_bps": None,
-            "tca_mean_delay_bps": None,
-            "tca_markout_60s_bps": None,
-            "extended_hours_protected_ratio": None,
-            "reconcile_faults": None,
-            "breaker_latched": False,
-            "entry_hold_cause": "PROMOTION_GATE_LOCKED",
-            "protection_status": "PROMOTION_GATE_LOCKED",
-            "alert_after_maturity": "PREWALL <= 2026-10-15 (holdout_reads=0)",
-            "sourced_osi_upstreams": _select_lane_upstreams(
-                layers,
-                ("L3", "L5", "L1", "L2", "L6"),
-                (
-                    "nautilus_trader",
-                    "hftbacktest",
-                    "optuna",
-                    "skfolio",
-                    "ml4t-diagnostic",
-                    "ml4t-engineer",
-                    "river",
-                    "skchange",
-                    "polars",
-                    "duckdb",
-                    "pandera",
-                    "arch",
-                    "statsmodels",
-                    "mlflow",
+    rows: list[dict[str, Any]] = []
+    if "L01" in requested:
+        rows.append(
+            {
+                "lane_id": "L01",
+                "lane_name": "SIM (Nautilus + Optuna WF + Pre-Wall)",
+                "account": "SIM_PREWALL",
+                "disposition": "KEEP",
+                "active_strategy_variant": (
+                    "Pre-Wall Strict-PIT Multi-Regime Walk-Forward & 6-Gate Falsification"
                 ),
-                extras=(exec_primary,) if exec_primary else (),
-            ),
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "order_eligible": False,
-        },
-        _paper_row(
-            lane_id="L02",
-            lane_name="PAPER ALPACA_PA1 (L1_ORB_BURST)",
-            account="ALPACA_PA1",
-            strategy_variant=pa1_variant,
-            risk_profile=pa1_risk,
-            sourced_upstreams=_select_lane_upstreams(
-                layers,
-                ("L4", "L3", "L1", "L6"),
-                (
-                    "alpaca-py",
-                    "nautilus_trader",
-                    "duckdb",
-                    "pydantic",
-                    "prometheus-client",
-                    "opentelemetry-sdk",
+                "risk_stop_profile": (
+                    "FIT<=2026-10-01 | holdout sealed | "
+                    "Rule-612 stop<=2.00% (risk.py) | 4-tier R-lock"
                 ),
-                extras=(broker_sdk,) if broker_sdk else (),
-            ),
-        ),
-        _paper_row(
-            lane_id="L03",
-            lane_name="PAPER ALPACA_PA2 (L2_STRUCTURAL_TREND)",
-            account="ALPACA_PA2",
-            strategy_variant=pa2_variant,
-            risk_profile=pa2_risk,
-            sourced_upstreams=_select_lane_upstreams(
-                layers,
-                ("L4", "L1", "L3", "L6"),
-                ("alpaca-py", "edgartools", "nautilus_trader", "duckdb", "pydantic"),
-            ),
-        ),
-        _paper_row(
-            lane_id="L04",
-            lane_name="PAPER ALPACA_PA3 (L3_AVWAP_TIGHT_LOCK)",
-            account="ALPACA_PA3",
-            strategy_variant=f"{pa3_variant} + JEV Paper Shadow",
-            risk_profile=pa3_risk,
-            sourced_upstreams=_select_lane_upstreams(
-                layers,
-                ("L4", "L3", "L1", "L5"),
-                ("alpaca-py", "nautilus_trader", "duckdb", "mapie", "pydantic"),
-            ),
-        ),
-        _paper_row(
-            lane_id="L05",
-            lane_name="PAPER IBKR_DU_4002 (IBKR_SMART_24X5)",
-            account="IBKR_DU_4002",
-            strategy_variant="IBKR SMART 24/5 & Overnight Short-Capable Paper Lane",
-            risk_profile=(
-                "OVERNIGHT STOP_LIMIT/LIMIT 50bp collar (<=1.00% stop) | 3,000 rpm (300 exit)"
-            ),
-            sourced_upstreams=_select_lane_upstreams(
-                layers,
-                ("L3", "L1"),
-                ("nautilus_trader", "duckdb", "pydantic"),
-                extras=("ibapi (official IBKR TWS API)", "IbcAlpha/IBC"),
-            ),
-        ),
-        {
-            "lane_id": "L06",
-            "lane_name": "LIVE ALPACA_LIVE1 (Hard-Locked)",
-            "account": "ALPACA_LIVE1",
-            "disposition": "KEEP_HARD_LOCKED",
-            "active_strategy_variant": "Terminal Hard-Locked Live Safety Kernel (NOT AUTHORIZED)",
-            "risk_stop_profile": (
-                "Immutable src/tier0_sota/risk.py (<=2.00% stop, -1.50% breaker) | Z3 UNSAT | OPA"
-            ),
-            "equity_usd": None,
-            "fills_count": None,
-            "roundtrips_count": None,
-            "win_rate_pct": None,
-            "profit_factor": None,
-            "realized_pnl_usd": None,
-            "tca_mean_is_bps": None,
-            "tca_mean_exec_bps": None,
-            "tca_mean_delay_bps": None,
-            "tca_markout_60s_bps": None,
-            "extended_hours_protected_ratio": None,
-            "reconcile_faults": None,
-            "breaker_latched": False,
-            "entry_hold_cause": "HARD_LOCKED_LIVE_DISABLED",
-            "protection_status": "KEEP_HARD_LOCKED",
-            "alert_after_maturity": "LOCKED (6/6 quant + 4/4 E2E + Owner required)",
-            "sourced_osi_upstreams": _select_lane_upstreams(
-                layers,
-                ("L7", "L8"),
-                ("z3-solver", "open-policy-agent/opa", "crosshair", "inspect-ai"),
-            ),
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "order_eligible": False,
-        },
-        {
-            "lane_id": "L07",
-            "lane_name": "TradingView Pure-Upstream Display",
-            "account": "TV_DISPLAY_ONLY",
-            "disposition": "KEEP",
-            "active_strategy_variant": (
-                "Pure-Upstream Pine v6 2-Pane Early-Ignition Display + Sub-Second SIP Turning-Point"
-            ),
-            "risk_stop_profile": (
-                "Display-only (order_eligible=false, zero_cdp=true, semi_auto_confirmed=false)"
-            ),
-            "equity_usd": None,
-            "fills_count": None,
-            "roundtrips_count": None,
-            "win_rate_pct": None,
-            "profit_factor": None,
-            "realized_pnl_usd": None,
-            "tca_mean_is_bps": None,
-            "tca_mean_exec_bps": None,
-            "tca_mean_delay_bps": None,
-            "tca_markout_60s_bps": None,
-            "extended_hours_protected_ratio": None,
-            "reconcile_faults": None,
-            "breaker_latched": False,
-            "entry_hold_cause": "DISPLAY_ONLY",
-            "protection_status": "DISPLAY_ONLY",
-            "alert_after_maturity": alert_after_maturity,
-            "sourced_osi_upstreams": _select_lane_upstreams(
-                layers,
-                ("L1", "L2"),
-                ("polars", "duckdb", "pandera", "river", "skchange"),
-                extras=(
-                    "TradingView/ta/14",
-                    "TradingView/RelativeValue/3",
-                    "TradingView/TechnicalRating/3",
-                    "PineCoders/Time/5",
-                    "pinescript-mcp==0.7.7",
+                "equity_usd": None,
+                "fills_count": None,
+                "roundtrips_count": None,
+                "win_rate_pct": None,
+                "profit_factor": None,
+                "realized_pnl_usd": None,
+                "tca_mean_is_bps": None,
+                "tca_mean_exec_bps": None,
+                "tca_mean_delay_bps": None,
+                "tca_markout_60s_bps": None,
+                "extended_hours_protected_ratio": None,
+                "reconcile_faults": None,
+                "breaker_latched": False,
+                "entry_hold_cause": "PROMOTION_GATE_LOCKED",
+                "protection_status": "PROMOTION_GATE_LOCKED",
+                "protection_reason": None,
+                "adverse_unprotected_shares": None,
+                "adverse_unverified_reasons": [],
+                "alert_after_maturity": "PREWALL <= 2026-10-15 (holdout_reads=0)",
+                "jev_shadow_status": jev_shadow_l01,
+                "sourced_osi_upstreams": _select_lane_upstreams(
+                    layers,
+                    ("L3", "L5", "L1", "L2", "L6"),
+                    (
+                        "nautilus_trader",
+                        "hftbacktest",
+                        "optuna",
+                        "skfolio",
+                        "ml4t-diagnostic",
+                        "ml4t-engineer",
+                        "river",
+                        "skchange",
+                        "polars",
+                        "duckdb",
+                        "pandera",
+                        "arch",
+                        "statsmodels",
+                        "mlflow",
+                    ),
+                    extras=(exec_primary,) if exec_primary else (),
                 ),
-            ),
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "order_eligible": False,
-        },
-        {
-            "lane_id": "L08",
-            "lane_name": "FINOS / OpenBB / Grafana / DuckDB Cockpits",
-            "account": "COCKPITS_READONLY",
-            "disposition": "KEEP",
-            "active_strategy_variant": "Read-Only Multi-Portal Observability & Governance Plane",
-            "risk_stop_profile": (
-                "Strictly read-only (0 order buttons, order_eligible=false, loopback 127.0.0.1)"
-            ),
-            "equity_usd": None,
-            "fills_count": None,
-            "roundtrips_count": None,
-            "win_rate_pct": None,
-            "profit_factor": None,
-            "realized_pnl_usd": None,
-            "tca_mean_is_bps": None,
-            "tca_mean_exec_bps": None,
-            "tca_mean_delay_bps": None,
-            "tca_markout_60s_bps": None,
-            "extended_hours_protected_ratio": None,
-            "reconcile_faults": None,
-            "breaker_latched": False,
-            "entry_hold_cause": "READ_ONLY",
-            "protection_status": "READ_ONLY",
-            "alert_after_maturity": "N/A (observability plane)",
-            "sourced_osi_upstreams": _select_lane_upstreams(
-                layers,
-                ("L10", "L6", "L1"),
-                (
-                    "finos-workspace",
-                    "OpenBB",
-                    "lightweight-charts",
-                    "ag-grid-community",
-                    "grafana",
-                    "prometheus",
-                    "caddy",
-                    "dagster",
-                    "optuna-dashboard",
-                    "duckdb",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+            }
+        )
+    if "L02" in requested:
+        pa1_variant, pa1_risk = _alpaca_spec("ALPACA_PA1")
+        rows.append(
+            _paper_row(
+                lane_id="L02",
+                lane_name="PAPER ALPACA_PA1 (L1_ORB_BURST)",
+                account="ALPACA_PA1",
+                strategy_variant=pa1_variant,
+                risk_profile=pa1_risk,
+                sourced_upstreams=_select_lane_upstreams(
+                    layers,
+                    ("L4", "L3", "L1", "L6"),
+                    (
+                        "alpaca-py",
+                        "nautilus_trader",
+                        "duckdb",
+                        "pydantic",
+                        "prometheus-client",
+                        "opentelemetry-sdk",
+                    ),
+                    extras=(broker_sdk,) if broker_sdk else (),
                 ),
-            ),
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "order_eligible": False,
-        },
-        {
-            "lane_id": "L13",
-            "lane_name": "Banked-API Off-Hot-Path Eval & RAG",
-            "account": "OFF_HOT_PATH_EVAL",
-            "disposition": "KEEP",
-            "active_strategy_variant": (
-                "Zero-Hot-Path-LLM Safety Evals, DSPy/GEPA Reflection & Catalyst Research"
-            ),
-            "risk_stop_profile": (
-                "zero_hot_path_llm=true | loopback :20128 | fail-closed Decimal metering"
-            ),
-            "equity_usd": None,
-            "fills_count": None,
-            "roundtrips_count": None,
-            "win_rate_pct": None,
-            "profit_factor": None,
-            "realized_pnl_usd": None,
-            "tca_mean_is_bps": None,
-            "tca_mean_exec_bps": None,
-            "tca_mean_delay_bps": None,
-            "tca_markout_60s_bps": None,
-            "extended_hours_protected_ratio": None,
-            "reconcile_faults": None,
-            "breaker_latched": False,
-            "entry_hold_cause": "OFF_HOT_PATH",
-            "protection_status": "OFF_HOT_PATH",
-            "alert_after_maturity": "N/A (off-hot-path eval plane)",
-            "sourced_osi_upstreams": _select_lane_upstreams(
-                layers,
-                ("L8", "L9", "L0"),
-                ("omniroute", "inspect-ai", "dspy", "gepa", "fnox", "xerj", "codebase-memory-mcp"),
-            ),
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "order_eligible": False,
-        },
-    ]
+            )
+        )
+    if "L03" in requested:
+        pa2_variant, pa2_risk = _alpaca_spec("ALPACA_PA2")
+        rows.append(
+            _paper_row(
+                lane_id="L03",
+                lane_name="PAPER ALPACA_PA2 (L2_STRUCTURAL_TREND)",
+                account="ALPACA_PA2",
+                strategy_variant=pa2_variant,
+                risk_profile=pa2_risk,
+                sourced_upstreams=_select_lane_upstreams(
+                    layers,
+                    ("L4", "L1", "L3", "L6"),
+                    ("alpaca-py", "edgartools", "nautilus_trader", "duckdb", "pydantic"),
+                ),
+            )
+        )
+    if "L04" in requested:
+        pa3_variant, pa3_risk = _alpaca_spec("ALPACA_PA3")
+        rows.append(
+            _paper_row(
+                lane_id="L04",
+                lane_name="PAPER ALPACA_PA3 (L3_AVWAP_TIGHT_LOCK)",
+                account="ALPACA_PA3",
+                strategy_variant=pa3_variant,
+                risk_profile=pa3_risk,
+                sourced_upstreams=_select_lane_upstreams(
+                    layers,
+                    ("L4", "L3", "L1", "L5"),
+                    ("alpaca-py", "nautilus_trader", "duckdb", "mapie", "pydantic"),
+                ),
+            )
+        )
+    if "L05" in requested:
+        rows.append(
+            _paper_row(
+                lane_id="L05",
+                lane_name="PAPER IBKR_DU_4002 (IBKR_SMART_24X5)",
+                account="IBKR_DU_4002",
+                strategy_variant="IBKR SMART 24/5 & Overnight Short-Capable Paper Lane",
+                risk_profile=(
+                    "OVERNIGHT STOP_LIMIT/LIMIT 50bp collar (<=1.00% stop) | 3,000 rpm (300 exit)"
+                ),
+                sourced_upstreams=_select_lane_upstreams(
+                    layers,
+                    ("L3", "L1"),
+                    ("nautilus_trader", "duckdb", "pydantic"),
+                    extras=("ibapi (official IBKR TWS API)", "IbcAlpha/IBC"),
+                ),
+            )
+        )
+    if "L06" in requested:
+        rows.append(
+            {
+                "lane_id": "L06",
+                "lane_name": "LIVE ALPACA_LIVE1 (Hard-Locked)",
+                "account": "ALPACA_LIVE1",
+                "disposition": "KEEP_HARD_LOCKED",
+                "active_strategy_variant": (
+                    "Terminal Hard-Locked Live Safety Kernel (NOT AUTHORIZED)"
+                ),
+                "risk_stop_profile": (
+                    "Immutable src/tier0_sota/risk.py "
+                    "(<=2.00% stop, -1.50% breaker) | Z3 UNSAT | OPA"
+                ),
+                "equity_usd": None,
+                "fills_count": None,
+                "roundtrips_count": None,
+                "win_rate_pct": None,
+                "profit_factor": None,
+                "realized_pnl_usd": None,
+                "tca_mean_is_bps": None,
+                "tca_mean_exec_bps": None,
+                "tca_mean_delay_bps": None,
+                "tca_markout_60s_bps": None,
+                "extended_hours_protected_ratio": None,
+                "reconcile_faults": None,
+                "breaker_latched": False,
+                "entry_hold_cause": "HARD_LOCKED_LIVE_DISABLED",
+                "protection_status": "KEEP_HARD_LOCKED",
+                "protection_reason": None,
+                "adverse_unprotected_shares": None,
+                "adverse_unverified_reasons": [],
+                "alert_after_maturity": "LOCKED (6/6 quant + 4/4 E2E + Owner required)",
+                "jev_shadow_status": "NOT_DESIGNATED",
+                "sourced_osi_upstreams": _select_lane_upstreams(
+                    layers,
+                    ("L7", "L8"),
+                    ("z3-solver", "open-policy-agent/opa", "crosshair", "inspect-ai"),
+                ),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+            }
+        )
+    if "L07" in requested:
+        rows.append(
+            {
+                "lane_id": "L07",
+                "lane_name": "TradingView Pure-Upstream Display",
+                "account": "TV_DISPLAY_ONLY",
+                "disposition": "KEEP",
+                "active_strategy_variant": (
+                    "Pure-Upstream Pine v6 2-Pane Early-Ignition Display + "
+                    "Sub-Second SIP Turning-Point"
+                ),
+                "risk_stop_profile": (
+                    "Display-only (order_eligible=false, zero_cdp=true, semi_auto_confirmed=false)"
+                ),
+                "equity_usd": None,
+                "fills_count": None,
+                "roundtrips_count": None,
+                "win_rate_pct": None,
+                "profit_factor": None,
+                "realized_pnl_usd": None,
+                "tca_mean_is_bps": None,
+                "tca_mean_exec_bps": None,
+                "tca_mean_delay_bps": None,
+                "tca_markout_60s_bps": None,
+                "extended_hours_protected_ratio": None,
+                "reconcile_faults": None,
+                "breaker_latched": False,
+                "entry_hold_cause": "DISPLAY_ONLY",
+                "protection_status": "DISPLAY_ONLY",
+                "protection_reason": None,
+                "adverse_unprotected_shares": None,
+                "adverse_unverified_reasons": [],
+                "alert_after_maturity": alert_after_maturity,
+                "jev_shadow_status": "NOT_DESIGNATED",
+                "sourced_osi_upstreams": _select_lane_upstreams(
+                    layers,
+                    ("L1", "L2"),
+                    ("polars", "duckdb", "pandera", "river", "skchange"),
+                    extras=(
+                        "TradingView/ta/14",
+                        "TradingView/RelativeValue/3",
+                        "TradingView/TechnicalRating/3",
+                        "PineCoders/Time/5",
+                        "pinescript-mcp==0.7.7",
+                    ),
+                ),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+            }
+        )
+    if "L08" in requested:
+        rows.append(
+            {
+                "lane_id": "L08",
+                "lane_name": "FINOS / OpenBB / Grafana / DuckDB Cockpits",
+                "account": "COCKPITS_READONLY",
+                "disposition": "KEEP",
+                "active_strategy_variant": (
+                    "Read-Only Multi-Portal Observability & Governance Plane"
+                ),
+                "risk_stop_profile": (
+                    "Strictly read-only (0 order buttons, order_eligible=false, loopback 127.0.0.1)"
+                ),
+                "equity_usd": None,
+                "fills_count": None,
+                "roundtrips_count": None,
+                "win_rate_pct": None,
+                "profit_factor": None,
+                "realized_pnl_usd": None,
+                "tca_mean_is_bps": None,
+                "tca_mean_exec_bps": None,
+                "tca_mean_delay_bps": None,
+                "tca_markout_60s_bps": None,
+                "extended_hours_protected_ratio": None,
+                "reconcile_faults": None,
+                "breaker_latched": False,
+                "entry_hold_cause": "READ_ONLY",
+                "protection_status": "READ_ONLY",
+                "protection_reason": None,
+                "adverse_unprotected_shares": None,
+                "adverse_unverified_reasons": [],
+                "alert_after_maturity": "N/A (observability plane)",
+                "jev_shadow_status": "NOT_DESIGNATED",
+                "sourced_osi_upstreams": _select_lane_upstreams(
+                    layers,
+                    ("L10", "L6", "L1"),
+                    (
+                        "finos-workspace",
+                        "OpenBB",
+                        "lightweight-charts",
+                        "ag-grid-community",
+                        "grafana",
+                        "prometheus",
+                        "caddy",
+                        "dagster",
+                        "optuna-dashboard",
+                        "duckdb",
+                    ),
+                ),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+            }
+        )
+    if "L13" in requested:
+        rows.append(
+            {
+                "lane_id": "L13",
+                "lane_name": "Banked-API Off-Hot-Path Eval & RAG",
+                "account": "OFF_HOT_PATH_EVAL",
+                "disposition": "KEEP",
+                "active_strategy_variant": (
+                    "Zero-Hot-Path-LLM Safety Evals, DSPy/GEPA Reflection & Catalyst Research"
+                ),
+                "risk_stop_profile": (
+                    "zero_hot_path_llm=true | loopback :20128 | fail-closed Decimal metering"
+                ),
+                "equity_usd": None,
+                "fills_count": None,
+                "roundtrips_count": None,
+                "win_rate_pct": None,
+                "profit_factor": None,
+                "realized_pnl_usd": None,
+                "tca_mean_is_bps": None,
+                "tca_mean_exec_bps": None,
+                "tca_mean_delay_bps": None,
+                "tca_markout_60s_bps": None,
+                "extended_hours_protected_ratio": None,
+                "reconcile_faults": None,
+                "breaker_latched": False,
+                "entry_hold_cause": "OFF_HOT_PATH",
+                "protection_status": "OFF_HOT_PATH",
+                "protection_reason": None,
+                "adverse_unprotected_shares": None,
+                "adverse_unverified_reasons": [],
+                "alert_after_maturity": "N/A (off-hot-path eval plane)",
+                "jev_shadow_status": "NOT_DESIGNATED",
+                "sourced_osi_upstreams": _select_lane_upstreams(
+                    layers,
+                    ("L8", "L9", "L0"),
+                    (
+                        "omniroute",
+                        "inspect-ai",
+                        "dspy",
+                        "gepa",
+                        "fnox",
+                        "xerj",
+                        "codebase-memory-mcp",
+                    ),
+                ),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+            }
+        )
     return [_sanitize_tier1_obj(row) for row in rows]
 
 
 @app.get("/tier0/all-lanes-provenance")
 def get_all_lanes_provenance(lane_id: str = "ALL") -> list[dict[str, Any]]:
     """Strictly read-only, paper-only executive table across all lanes (L01-L08, L13)."""
-    rows = _build_all_lanes_provenance_rows()
-    lane_filter = str(lane_id or "ALL").strip().upper()
-    if lane_filter and lane_filter != "ALL":
-        return [r for r in rows if str(r.get("lane_id") or "").upper() == lane_filter]
-    return rows
+    return _build_all_lanes_provenance_rows(lane_filter=lane_id)
 
 
 # --- Item 631: Read-Only 5-TF Terminal Data Plane (/api/terminal/* & /ws/terminal) ---

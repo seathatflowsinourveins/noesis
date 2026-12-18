@@ -837,8 +837,12 @@ def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutab
         assert p.get("wsl_probe_url"), p["portal"]
         wsl_cands = openbb_main._resolve_portal_probe_candidates(p, use_wsl=True)
         can_cands = openbb_main._resolve_portal_probe_candidates(p, use_wsl=False)
-        assert wsl_cands[0] == ("wsl_+10000", p["wsl_probe_url"])
-        assert can_cands[0] == ("canonical", p["probe_url"])
+        if p.get("wsl_port", p["port"]) == p["port"]:
+            assert wsl_cands == [("shared", p["probe_url"])]
+            assert can_cands == [("shared", p["probe_url"])]
+        else:
+            assert wsl_cands[0] == ("wsl_+10000", p["wsl_probe_url"])
+            assert can_cands[0] == ("canonical", p["probe_url"])
         assert f":{p['port']}" in p["url"]
 
     # W87 Clean-Reset Operate-mode 2-tab layout (All-in-One + Per-Symbol & Upstream Portals).
@@ -857,26 +861,60 @@ def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutab
         "tier0_finos_live_after_alert_rank",
         "tier0_finos_all_market_5pillar_movers",
         "tier0_finos_live_movers",
-        "tier0_paper_farm_status",
+        "tier0_tv_half_auto_tickets",
         "tier0_sim_vs_paper_tca_reconciliation",
-        "tier0_finos_live_positions",
+        "tier0_first_hint_unusual_volume",
     ]
     tab2 = apps[0]["tabs"]["persymbol-and-upstream-portals"]
     assert tab2["name"] == "Per-Symbol & Upstream Portals"
     tab2_widgets = [item["i"] for item in tab2["layout"]]
-    assert "tier0_official_portal_directory" in tab2_widgets
-    assert "tier0_persymbol_unified_scorecard" in tab2_widgets
+    assert tab2_widgets == [
+        "tier0_official_portal_directory",
+        "tier0_persymbol_e2e_strategy_matrix",
+        "tier0_persymbol_tca_parity_strata",
+        "tier0_iframe_optuna_dashboard",
+        "tier0_iframe_allure_test_report",
+        "tier0_iframe_dagster_lineage",
+        "tier0_iframe_zensical_adrs",
+    ]
     assert all(wid in widgets for wid in [*tab1_widgets, *tab2_widgets])
 
-    # Purge check: zero tier0_finos_live_tier1 or stale H109..H114 in apps.json or /prompts.json
+    # Purge check: zero LIVE widgets, H109..H114, 11-GICS, or banned tokens
     prompts_doc = client.get("/prompts.json").json()
     assert len(prompts_doc) == 3
     for prompt_spec in prompts_doc.values():
         assert prompt_spec["read_only"] is True
         assert prompt_spec["order_execution_allowed"] is False
     apps_and_prompts_text = json.dumps([apps, prompts_doc])
-    for banned_ref in ("tier0_finos_live_tier1", "H109", "H110", "H111", "H112", "H113", "H114"):
+    for banned_ref in (
+        "tier0_finos_live_tier1",
+        "tier0_paper_farm_status",
+        "tier0_finos_live_positions",
+        "tier0_persymbol_unified_scorecard",
+        "tier0_persymbol_trailing_live_protection",
+        "H109",
+        "H110",
+        "H111",
+        "H112",
+        "H113",
+        "H114",
+        "11-GICS",
+        "357054653",
+        ":2718",
+        ":2719",
+        ":12720",
+        ":16900",
+    ):
         assert banned_ref not in apps_and_prompts_text, f"Stale/forbidden ref: {banned_ref}"
+
+    # Verify ZERO overlaps and complete grid alignment across both Operate-mode tabs
+    for tab in (tab1, tab2):
+        occupied: set[tuple[int, int]] = set()
+        for item in tab["layout"]:
+            for gx in range(item["x"], item["x"] + item["w"]):
+                for gy in range(item["y"], item["y"] + item["h"]):
+                    assert (gx, gy) not in occupied, f"Overlap at ({gx},{gy}) in {tab['id']}"
+                    occupied.add((gx, gy))
     assert "Sector Focus" not in json.dumps(apps)
     assert not any("sector_rotation" in key for key in widgets)
     for spec in (apps, widgets["tier0_finos_all_market_5pillar_movers"]):
@@ -1041,3 +1079,88 @@ def test_finos_wave21_three_endpoints_filters_sorting_and_advisory_invariants(
     assert filtered[0]["below_floor_count"] == 1
     assert filtered[0]["not_stock_count"] == 2
     assert filtered[0]["halted_count"] is filtered[0]["missing_prior_close_count"] is None
+
+
+def test_paper_apps_mounted_widgets_never_read_live_or_mixed_sources(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Every mounted widget, optionsEndpoint, and WS stream in apps.json avoids LIVE reads."""
+    manifests = tmp_path / "manifests"
+    live_dir = tmp_path / "live" / "manifests"
+    manifests.mkdir(parents=True)
+    live_dir.mkdir(parents=True)
+    monkeypatch.setattr(openbb_main, "MANIFEST_DIR", manifests)
+    monkeypatch.setattr(openbb_main, "LIVE_MANIFEST_DIR", live_dir)
+    monkeypatch.setattr(openbb_main, "TV_PACK_DIR", manifests / "tv_sota_pack")
+    monkeypatch.setattr(openbb_main.display_store, "DISPLAY_ROOT", tmp_path / "display_root")
+
+    forbidden_names = {
+        "live_account_tier1_telemetry_manifest.json",
+        "paper_farm_live_performance_manifest.json",
+        "finos_paper_farm_performance.json",
+        "live_lane_performance_manifest.json",
+    }
+    read_hits: list[str] = []
+    orig_read_text = Path.read_text
+    orig_read_bytes = Path.read_bytes
+    orig_open = openbb_main.os.open
+
+    def _guard_path(p: Path) -> None:
+        resolved_str = str(p)
+        if p.name in forbidden_names or str(live_dir) in resolved_str:
+            read_hits.append(resolved_str)
+            raise AssertionError(f"Forbidden LIVE/mixed read: {resolved_str}")
+
+    def _spy_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        _guard_path(self)
+        return orig_read_text(self, *args, **kwargs)
+
+    def _spy_read_bytes(self: Path) -> bytes:
+        _guard_path(self)
+        return orig_read_bytes(self)
+
+    def _spy_os_open(path_arg: Any, *args: Any, **kwargs: Any) -> int:
+        if isinstance(path_arg, (str, Path)):
+            _guard_path(Path(path_arg))
+        return orig_open(path_arg, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", _spy_read_text)
+    monkeypatch.setattr(Path, "read_bytes", _spy_read_bytes)
+    monkeypatch.setattr(openbb_main.os, "open", _spy_os_open)
+
+    class _FastResp:
+        status = 200
+
+        def __enter__(self) -> _FastResp:
+            return self
+
+        def __exit__(self, *args: object) -> None:
+            return None
+
+    monkeypatch.setattr(openbb_main.urllib.request, "urlopen", lambda *a, **kw: _FastResp())
+
+    client = TestClient(openbb_main.app)
+    apps = client.get("/apps.json").json()
+    widgets = client.get("/widgets.json").json()
+
+    mounted_ids = [item["i"] for tab in apps[0]["tabs"].values() for item in tab["layout"]]
+    assert len(mounted_ids) == 14
+    for wid in mounted_ids:
+        spec = widgets[wid]
+        if spec.get("type") == "iframe":
+            continue
+        ep = "/" + str(spec["endpoint"]).lstrip("/")
+        resp = client.get(ep)
+        assert resp.status_code == 200, (wid, ep, resp.text)
+        for p in spec.get("params") or []:
+            opt_ep = p.get("optionsEndpoint")
+            if opt_ep:
+                opt_resp = client.get("/" + str(opt_ep).lstrip("/"))
+                assert opt_resp.status_code == 200, (wid, opt_ep)
+        stream_ep = (spec.get("data") or {}).get("streamEndpoint")
+        if stream_ep:
+            with client.websocket_connect(stream_ep) as ws:
+                frame = ws.receive_json()
+                assert frame.get("op") == "snapshot"
+
+    assert read_hits == []
