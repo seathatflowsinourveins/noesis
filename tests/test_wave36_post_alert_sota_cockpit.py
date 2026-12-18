@@ -971,3 +971,173 @@ def test_tab5_midpoint_shadow_json_duckdb_and_corrupt_fail_closed(tmp_path: Path
         "corrupt:w39_midpoint_passive_shadow_manifest.json" in n
         for n in snap_bad.safety.degraded_notices
     )
+
+
+def test_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path: Path) -> None:
+    """W81-OCR-COCKPIT-01: missing/corrupt companion or upstream-map fails closed (AUDIT_DRIFT)."""
+    audited_surfaces = (
+        "Pine v6 Companion LOC",
+        "Runtime Plot Slots",
+        "request.security* Calls",
+        "alertcondition / alert()",
+    )
+
+    # Case A: empty repo_root (missing both companion & upstream-map.toml)
+    empty_repo = tmp_path / "empty_repo"
+    empty_repo.mkdir(parents=True)
+    summary_empty = cockpit.load_pine_companion_summary(empty_repo)
+    assert summary_empty.passes_v2_contract is False
+
+    snap_empty = cockpit.build_cockpit_snapshot(
+        data_root=_build_synthetic_data_root(tmp_path / "data_empty"),
+        repo_root=empty_repo,
+        now_utc=FIXED_NOW_UTC,
+    )
+    assert snap_empty.pine_companion.passes_v2_contract is False
+    board_empty = {r["surface"]: r for r in snap_empty.upstream_retirement_scoreboard_df.to_dicts()}
+    for surface in audited_surfaces:
+        assert board_empty[surface]["status"] == "AUDIT_DRIFT"
+
+    # Case B: valid companion script copied, but upstream-map.toml is corrupt TOML
+    corrupt_umap_repo = tmp_path / "corrupt_umap_repo"
+    companion_rel = Path("pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine")
+    dst_companion = corrupt_umap_repo / companion_rel
+    dst_companion.parent.mkdir(parents=True)
+    dst_companion.write_bytes((REPO_ROOT / companion_rel).read_bytes())
+    (corrupt_umap_repo / "upstream-map.toml").write_text("[[broken_toml", encoding="utf-8")
+    assert cockpit.load_pine_companion_summary(corrupt_umap_repo).passes_v2_contract is False
+
+    # Case C: companion script contains invalid UTF-8 bytes (ValueError / UnicodeDecodeError)
+    bad_utf8_repo = tmp_path / "bad_utf8_repo"
+    bad_companion = bad_utf8_repo / companion_rel
+    bad_companion.parent.mkdir(parents=True)
+    bad_companion.write_bytes(b"\xff\xfe\x00\x01")
+    (bad_utf8_repo / "upstream-map.toml").write_bytes(
+        (REPO_ROOT / "upstream-map.toml").read_bytes()
+    )
+    assert cockpit.load_pine_companion_summary(bad_utf8_repo).passes_v2_contract is False
+
+    # Case D: upstream-map.toml admits only ta/10 (companion imports ta/14 -> gated_upgrade_imports)
+    ta10_only_repo = tmp_path / "ta10_only_repo"
+    ta10_companion = ta10_only_repo / companion_rel
+    ta10_companion.parent.mkdir(parents=True)
+    ta10_companion.write_bytes((REPO_ROOT / companion_rel).read_bytes())
+    (ta10_only_repo / "upstream-map.toml").write_text(
+        '[official_upstream_org_audit]\ntradingview_active_admitted = ["TradingView/ta/10"]\n',
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(ta10_only_repo).passes_v2_contract is False
+
+
+def test_w82_tv_upstream_catalog_fail_closed_with_explicit_repo_root(tmp_path: Path) -> None:
+    """W81-OCR-COCKPIT-02: explicit repo_root fails closed on missing/invalid upstream-map.toml."""
+    gated_libs = ("TradingView/ta", "TradingView/RelativeValue", "PineCoders/Time")
+
+    # Case A: repo_root=None preserves static defaults
+    cat_default, diff_default = cockpit.build_tv_upstream_catalog_dfs(repo_root=None)
+    pine_lib_statuses_default = {
+        r["status"] for r in cat_default.to_dicts() if r["kind"] == "Pine v6 Library"
+    }
+    assert pine_lib_statuses_default == {"ADMITTED_ACTIVE"}
+    diff_default_by_lib = {r["library"]: r for r in diff_default.to_dicts()}
+    for lib in gated_libs:
+        assert diff_default_by_lib[lib]["migration_gate"] == "ADMITTED_ACTIVE_ON_MAIN"
+
+    # Case B: explicit repo_root with missing upstream-map.toml fails closed
+    missing_repo = tmp_path / "missing_umap"
+    missing_repo.mkdir(parents=True)
+    cat_missing, diff_missing = cockpit.build_tv_upstream_catalog_dfs(repo_root=missing_repo)
+    for row in cat_missing.to_dicts():
+        if row["kind"] == "Pine v6 Library":
+            assert row["status"] == "NOT_IN_UPSTREAM_MAP"
+        else:
+            assert row["status"] != "NOT_IN_UPSTREAM_MAP"
+    diff_missing_by_lib = {r["library"]: r for r in diff_missing.to_dicts()}
+    for lib in gated_libs:
+        assert diff_missing_by_lib[lib]["migration_gate"] == "GATED_PENDING_UPSTREAM_MAP_BUMP"
+        assert diff_missing_by_lib[lib]["current_pin"] == "Not yet admitted"
+    assert diff_missing_by_lib["TradingView/PineSeeds"]["migration_gate"] == "PERMANENTLY_REJECTED"
+
+    # Case C: explicit repo_root with invalid/empty tradingview_active_admitted fails closed
+    corrupt_repo = tmp_path / "corrupt_umap"
+    corrupt_repo.mkdir(parents=True)
+    (corrupt_repo / "upstream-map.toml").write_bytes(b"\xff\xfeinvalid")
+    cat_corrupt, diff_corrupt = cockpit.build_tv_upstream_catalog_dfs(repo_root=corrupt_repo)
+    assert {r["status"] for r in cat_corrupt.to_dicts() if r["kind"] == "Pine v6 Library"} == {
+        "NOT_IN_UPSTREAM_MAP"
+    }
+    diff_corrupt_by_lib = {r["library"]: r for r in diff_corrupt.to_dicts()}
+    for lib in gated_libs:
+        assert diff_corrupt_by_lib[lib]["migration_gate"] == "GATED_PENDING_UPSTREAM_MAP_BUMP"
+
+    # Case D: explicit repo_root with legacy TradingView/ta/10 pin only
+    legacy_ta10_repo = tmp_path / "legacy_ta10"
+    legacy_ta10_repo.mkdir(parents=True)
+    (legacy_ta10_repo / "upstream-map.toml").write_text(
+        '[official_upstream_org_audit]\ntradingview_active_admitted = ["TradingView/ta/10"]\n',
+        encoding="utf-8",
+    )
+    cat_ta10, diff_ta10 = cockpit.build_tv_upstream_catalog_dfs(repo_root=legacy_ta10_repo)
+    cat_ta10_by_comp = {r["component"]: r for r in cat_ta10.to_dicts()}
+    assert cat_ta10_by_comp["TradingView/ta/14"]["status"] == "NOT_IN_UPSTREAM_MAP"
+    diff_ta10_by_lib = {r["library"]: r for r in diff_ta10.to_dicts()}
+    assert diff_ta10_by_lib["TradingView/ta"]["current_pin"] == "v10 (2025-04-24, 47 exports)"
+    assert diff_ta10_by_lib["TradingView/ta"]["migration_gate"] == "GATED_PENDING_UPSTREAM_MAP_BUMP"
+    assert diff_ta10_by_lib["TradingView/RelativeValue"]["current_pin"] == "Indirect via ta/10"
+
+
+def test_w82_retirement_scoreboard_per_metric_ceilings_and_dynamic_alert_delta() -> None:
+    """W81-OCR-COCKPIT-03: scoreboard rows enforce passes_v2_contract, ceilings & dynamic ac %."""
+    audited_surfaces = (
+        "Pine v6 Companion LOC",
+        "Runtime Plot Slots",
+        "request.security* Calls",
+        "alertcondition / alert()",
+    )
+
+    # Nominal baseline
+    nominal_rows = {
+        r["surface"]: r
+        for r in cockpit._build_upstream_retirement_scoreboard_rows(
+            cockpit.PineCompanionCockpitSummary()
+        )
+    }
+    for surface in audited_surfaces:
+        assert nominal_rows[surface]["status"] == "MERGED_462"
+    assert nominal_rows["alertcondition / alert()"]["reduction_delta"] == "-93.75% / -100%"
+
+    # Global contract drift flips all 4 audited companion rows to AUDIT_DRIFT
+    failed_rows = {
+        r["surface"]: r
+        for r in cockpit._build_upstream_retirement_scoreboard_rows(
+            cockpit.PineCompanionCockpitSummary(passes_v2_contract=False)
+        )
+    }
+    for surface in audited_surfaces:
+        assert failed_rows[surface]["status"] == "AUDIT_DRIFT"
+
+    # Per-metric ceiling violations & dynamic alertcondition reduction math (incl. overflow signs)
+    drifted_metrics = cockpit.PineCompanionCockpitSummary(
+        loc=150,
+        plot_slots=17,
+        request_calls=41,
+        alertcondition_count=6,
+        passes_v2_contract=True,
+    )
+    drifted_rows = {
+        r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(drifted_metrics)
+    }
+    for surface in audited_surfaces:
+        assert drifted_rows[surface]["status"] == "AUDIT_DRIFT"
+    assert drifted_rows["Runtime Plot Slots"]["reduction_delta"] == "-125 (-88.03%)"
+    assert drifted_rows["request.security* Calls"]["reduction_delta"] == "+5 (+13.89%)"
+    assert drifted_rows["alertcondition / alert()"]["reduction_delta"] == "-87.50% / -100%"
+
+    overflow_ac_rows = {
+        r["surface"]: r
+        for r in cockpit._build_upstream_retirement_scoreboard_rows(
+            cockpit.PineCompanionCockpitSummary(alertcondition_count=60, passes_v2_contract=False)
+        )
+    }
+    assert overflow_ac_rows["alertcondition / alert()"]["reduction_delta"] == "+25.00% / -100%"
+    assert overflow_ac_rows["alertcondition / alert()"]["status"] == "AUDIT_DRIFT"

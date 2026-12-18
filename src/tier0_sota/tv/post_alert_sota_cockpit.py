@@ -277,12 +277,16 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
     resolved = repo_root if repo_root is not None else Path(__file__).resolve().parents[3]
     companion_path = resolved / _tv_layout.V2_COMPANION_REL_PATH
     umap_path = resolved / "upstream-map.toml"
-    if not companion_path.is_file() or not umap_path.is_file():
-        return PineCompanionCockpitSummary()
+    try:
+        files_present = companion_path.is_file() and umap_path.is_file()
+    except OSError:
+        return PineCompanionCockpitSummary(passes_v2_contract=False)
+    if not files_present:
+        return PineCompanionCockpitSummary(passes_v2_contract=False)
     try:
         audit = _tv_layout.audit_pure_upstream_pine_script(companion_path, resolved)
     except (OSError, ValueError, _tv_layout.UpstreamMapAdmissionError):
-        return PineCompanionCockpitSummary()
+        return PineCompanionCockpitSummary(passes_v2_contract=False)
     ta_pin = next(
         (imp for imp in audit.imports_found if imp.startswith("TradingView/ta/")),
         "TradingView/ta/14",
@@ -300,7 +304,7 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
         min_price_pane_height_pct=_tv_layout.MIN_PRICE_PANE_HEIGHT_PCT,
         max_lower_subpanes=_tv_layout.MAX_LOWER_SUBPANES,
         admitted_ta_pin=ta_pin,
-        passes_v2_contract=audit.passes_v2_contract,
+        passes_v2_contract=audit.passes_v2_contract and not audit.gated_upgrade_imports,
     )
 
 
@@ -1113,16 +1117,17 @@ def build_tv_upstream_catalog_dfs(
 ) -> tuple[pl.DataFrame, pl.DataFrame]:
     """Build live TradingView upstream indicator catalog & ta/14 status DataFrames."""
     admitted_libs: frozenset[str] = frozenset()
-    if repo_root is not None and (repo_root / "upstream-map.toml").is_file():
+    if repo_root is not None:
         try:
-            admitted_libs = _tv_layout.load_admitted_tv_libraries(repo_root)
-        except (OSError, _tv_layout.UpstreamMapAdmissionError):
+            if (repo_root / "upstream-map.toml").is_file():
+                admitted_libs = _tv_layout.load_admitted_tv_libraries(repo_root)
+        except (OSError, ValueError, _tv_layout.UpstreamMapAdmissionError):
             admitted_libs = frozenset()
 
     catalog_rows: list[dict[str, str]] = []
     for item in _OFFICIAL_TV_BUILTINS:
         row = dict(item)
-        if row["kind"] == "Pine v6 Library" and admitted_libs:
+        if row["kind"] == "Pine v6 Library" and repo_root is not None:
             row["status"] = (
                 "ADMITTED_IN_UPSTREAM_MAP"
                 if row["component"] in admitted_libs
@@ -1133,21 +1138,29 @@ def build_tv_upstream_catalog_dfs(
     diff_rows: list[dict[str, str]] = []
     for item in _TA14_UPGRADE_DIFF:
         row = dict(item)
-        if admitted_libs:
+        if repo_root is not None:
             lib = row["library"]
             if lib == "TradingView/ta":
                 if "TradingView/ta/14" in admitted_libs:
                     row["current_pin"] = "v14 (2026-08-04, 57 exports)"
                     row["migration_gate"] = "ADMITTED_ACTIVE_ON_MAIN"
                 else:
-                    row["current_pin"] = "v10 (2025-04-24, 47 exports)"
+                    row["current_pin"] = (
+                        "v10 (2025-04-24, 47 exports)"
+                        if "TradingView/ta/10" in admitted_libs
+                        else "Not yet admitted"
+                    )
                     row["migration_gate"] = "GATED_PENDING_UPSTREAM_MAP_BUMP"
             elif lib == "TradingView/RelativeValue":
                 if "TradingView/RelativeValue/3" in admitted_libs:
                     row["current_pin"] = "v3 (2024-11-26, 3 exports)"
                     row["migration_gate"] = "ADMITTED_ACTIVE_ON_MAIN"
                 else:
-                    row["current_pin"] = "Indirect via ta/10"
+                    row["current_pin"] = (
+                        "Indirect via ta/10"
+                        if "TradingView/ta/10" in admitted_libs
+                        else "Not yet admitted"
+                    )
                     row["migration_gate"] = "GATED_PENDING_UPSTREAM_MAP_BUMP"
             elif lib == "PineCoders/Time":
                 if "PineCoders/Time/5" in admitted_libs:
@@ -1176,19 +1189,38 @@ def _build_upstream_retirement_scoreboard_rows(
 ) -> list[dict[str, str]]:
     """Build live Direct SOTA Upstream Legacy Retirement scoreboard from canonical #462 audit."""
     legacy_loc = 2771
-    loc_red_pct = round((1.0 - (pine.loc / float(legacy_loc))) * 100.0, 1)
+    loc_delta = pine.loc - legacy_loc
+    loc_pct_txt = "0.0%" if loc_delta == 0 else f"{(loc_delta / float(legacy_loc)) * 100.0:+.1f}%"
     legacy_slots = 142
-    slots_removed = legacy_slots - pine.plot_slots
-    slots_red_pct = round((slots_removed / float(legacy_slots)) * 100.0, 2)
-    req_removed = 36 - pine.request_calls
-    req_red_pct = round((req_removed / 36.0) * 100.0, 2)
+    slots_delta = pine.plot_slots - legacy_slots
+    slots_delta_txt = (
+        "0 (0.00%)"
+        if slots_delta == 0
+        else f"{slots_delta:+d} ({(slots_delta / float(legacy_slots)) * 100.0:+.2f}%)"
+    )
+    legacy_req = 36
+    req_delta = pine.request_calls - legacy_req
+    req_delta_txt = (
+        "0 (0.00%)"
+        if req_delta == 0
+        else f"{req_delta:+d} ({(req_delta / float(legacy_req)) * 100.0:+.2f}%)"
+    )
+    ac_reduction_ratio = (48 - pine.alertcondition_count) / 48.0
+    ac_pct_txt = (
+        "0.00%" if pine.alertcondition_count == 48 else f"{-ac_reduction_ratio * 100.0:+.2f}%"
+    )
+    slot_ceiling = min(pine.max_plot_slots, _tv_layout.TV_HARD_PLOT_SLOT_LIMIT)
     return [
         {
             "surface": "Pine v6 Companion LOC",
             "legacy_main": "2,771 LOC (4 files)",
             "direct_upstream_target": f"{pine.loc} LOC ({pine.admitted_ta_pin}, #462)",
-            "reduction_delta": f"-{loc_red_pct:.1f}% ({pine.loc}/2,771)",
-            "status": "MERGED_462" if pine.passes_v2_contract else "AUDIT_DRIFT",
+            "reduction_delta": f"{loc_pct_txt} ({pine.loc}/2,771)",
+            "status": (
+                "MERGED_462"
+                if pine.passes_v2_contract and 0 < pine.loc < _tv_layout.V2_COMPANION_MAX_LOC
+                else "AUDIT_DRIFT"
+            ),
         },
         {
             "surface": "Runtime Plot Slots",
@@ -1197,8 +1229,12 @@ def _build_upstream_retirement_scoreboard_rows(
                 f"{pine.plot_slots} / {_tv_layout.TV_HARD_PLOT_SLOT_LIMIT} "
                 f"(cap {pine.max_plot_slots})"
             ),
-            "reduction_delta": f"-{slots_removed} (-{slots_red_pct:.2f}%)",
-            "status": "MERGED_462",
+            "reduction_delta": slots_delta_txt,
+            "status": (
+                "MERGED_462"
+                if pine.passes_v2_contract and 0 <= pine.plot_slots <= slot_ceiling
+                else "AUDIT_DRIFT"
+            ),
         },
         {
             "surface": "Custom Indicator Blocks",
@@ -1211,15 +1247,26 @@ def _build_upstream_retirement_scoreboard_rows(
             "surface": "request.security* Calls",
             "legacy_main": "36 calls",
             "direct_upstream_target": f"{pine.request_calls} causal 2-idx HTF",
-            "reduction_delta": f"-{req_removed} (-{req_red_pct:.2f}%)",
-            "status": "MERGED_462",
+            "reduction_delta": req_delta_txt,
+            "status": (
+                "MERGED_462"
+                if (
+                    pine.passes_v2_contract
+                    and 0 <= pine.request_calls <= _tv_layout.TV_HARD_REQUEST_CALL_LIMIT
+                )
+                else "AUDIT_DRIFT"
+            ),
         },
         {
             "surface": "alertcondition / alert()",
             "legacy_main": "48 ac / 17 alert()",
             "direct_upstream_target": f"{pine.alertcondition_count} display ac / 0 alert()",
-            "reduction_delta": "-93.75% / -100%",
-            "status": "MERGED_462",
+            "reduction_delta": f"{ac_pct_txt} / -100%",
+            "status": (
+                "MERGED_462"
+                if pine.passes_v2_contract and pine.alertcondition_count == 3
+                else "AUDIT_DRIFT"
+            ),
         },
         {
             "surface": "CDP :9223 Browser Hooks",
