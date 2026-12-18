@@ -229,6 +229,42 @@ groups:
           summary: "Tier-0 WSL2 workstation used memory exceeded 85% for 10m"
           description: "Sustained WSL2 RAM usage exceeded 85% of host capacity via OTel host_metrics."
 
+  - name: tier0_sota_otel_collector_alerts
+    interval: 30s
+    rules:
+      - alert: Tier0OtelCollectorTargetDown
+        expr: up{job="tier0_sota_telemetry"} == 0
+        for: 2m
+        labels:
+          severity: critical
+          category: risk_ops
+          lane: workstation
+        annotations:
+          summary: "Tier-0 OTel collector Prometheus scrape (:9464/metrics) is down"
+          description: "Prometheus failed to scrape telemetry-exporter:9464/metrics for 2m; check docker-telemetry-exporter-1 health (:13133)."
+
+      - alert: Tier0OtelCollectorMemoryRefusingData
+        expr: (sum(rate(otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_receiver_refused_metric_points_total{job="tier0_sota_telemetry"}[5m])) > 0)
+        for: 1m
+        labels:
+          severity: warning
+          category: risk_ops
+          lane: workstation
+        annotations:
+          summary: "Tier-0 OTel collector memory_limiter refusing logs or metrics"
+          description: "otelcol_receiver_refused_* advancing on telemetry-exporter:9464; inspect filelog backpressure and memory_limiter headroom."
+
+      - alert: Tier0OtelCollectorHighMemoryRss
+        expr: max(otelcol_process_memory_rss{job="tier0_sota_telemetry"}) > 402653184
+        for: 3m
+        labels:
+          severity: warning
+          category: risk_ops
+          lane: workstation
+        annotations:
+          summary: "Tier-0 OTel collector RSS exceeded 384 MiB ({{ $value | humanize1024 }}B vs 512 MiB limit)"
+          description: "telemetry-exporter RSS approached the 512 MiB container cgroup limit for 3m; inspect filelog volume or OTLP burst rate."
+
   - name: tier0_sota_live_tier1_alerts
     interval: 30s
     rules:
@@ -338,6 +374,22 @@ groups:
             and (min_over_time(gen_ai_client_token_usage_total[24h]) >= 0)
             and (sum_over_time(gen_ai_client_token_usage_total[24h]) < +Inf)
           )
+      - record: tier0:gen_ai_client_operation_duration_p50_seconds
+        expr: |
+          histogram_quantile(
+            0.50,
+            sum by (le, gen_ai_request_model) (
+              last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
+            )
+          ) >= 0 < +Inf
+      - record: tier0:gen_ai_client_operation_duration_p95_seconds
+        expr: |
+          histogram_quantile(
+            0.95,
+            sum by (le, gen_ai_request_model) (
+              last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
+            )
+          ) >= 0 < +Inf
 
   # Fixed five-minute deltas require both endpoints and all 11 distinct
   # 30s samples, including the baseline. Export timestamps are preserved.

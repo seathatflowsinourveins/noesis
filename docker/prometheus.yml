@@ -11,6 +11,12 @@ alerting:
         - targets:
             - alertmanager:9093
 
+# NOTE on OmniRoute :20128 observability:
+# Upstream OmniRoute v3.8.x exposes JSON endpoints (/api/health, /api/monitoring/health,
+# /api/telemetry/summary) and returns HTTP 404 on /metrics (native Prometheus/OTLP export
+# is an upstream v3.9 roadmap item). Furthermore, :20128 binds strictly to host loopback
+# 127.0.0.1:20128 outside docker_default bridge isolation. GenAI usage/cost/latency
+# telemetry therefore flows via OTel OTLP (:4318 -> telemetry-exporter:9464/metrics).
 scrape_configs:
   - job_name: prometheus
     static_configs:

@@ -540,3 +540,54 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
         (REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()
     ).hexdigest()
     assert risk_sha == EXPECTED_RISK_SHA256
+
+
+def test_otel_collector_memory_bounds_and_prometheus_otel_alerts() -> None:
+    """Verify OTel collector memory/filelog/queue bounds and Prometheus OTel/gen_ai rules."""
+    otel_cfg = yaml.safe_load(
+        (REPO_ROOT / "docker" / "otel-collector-config.yaml").read_text(encoding="utf-8")
+    )
+    mem_lim = otel_cfg["processors"]["memory_limiter"]
+    assert mem_lim["check_interval"] == "1s"
+    assert mem_lim["limit_mib"] <= 384
+    assert mem_lim["spike_limit_mib"] <= 96
+
+    filelog = otel_cfg["receivers"]["filelog"]
+    assert filelog["retry_on_failure"]["enabled"] is True
+    assert filelog["max_log_size"] == "256KiB"
+    assert filelog["max_concurrent_files"] <= 16
+    assert filelog["poll_interval"] == "5s"
+
+    assert otel_cfg["processors"]["batch"]["send_batch_max_size"] <= 2048
+    for exp_name in ("otlp_http/loki", "otlp_http/mlflow"):
+        sq = otel_cfg["exporters"][exp_name]["sending_queue"]
+        assert sq["enabled"] is True
+        assert sq["queue_size"] <= 64
+
+    rules_doc = yaml.safe_load(
+        (REPO_ROOT / "docker" / "prometheus_rules.yml").read_text(encoding="utf-8")
+    )
+    alert_names = {
+        r["alert"]
+        for grp in rules_doc.get("groups", [])
+        for r in grp.get("rules", [])
+        if "alert" in r
+    }
+    record_names = {
+        r["record"]
+        for grp in rules_doc.get("groups", [])
+        for r in grp.get("rules", [])
+        if "record" in r
+    }
+    assert {
+        "Tier0OtelCollectorTargetDown",
+        "Tier0OtelCollectorMemoryRefusingData",
+        "Tier0OtelCollectorHighMemoryRss",
+    }.issubset(alert_names)
+    assert {
+        "tier0:gen_ai_client_operation_duration_p50_seconds",
+        "tier0:gen_ai_client_operation_duration_p95_seconds",
+    }.issubset(record_names)
+
+    prom_raw = (REPO_ROOT / "docker" / "prometheus.yml").read_text(encoding="utf-8")
+    assert ":20128/metrics" not in prom_raw or "HTTP 404" in prom_raw

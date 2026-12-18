@@ -1,8 +1,13 @@
 # Official upstream OpenTelemetry Collector Contrib config (v0.166.0).
 # Routes live application OTLP metrics (gRPC :4317, HTTP :4318), collector self-telemetry
 # (:8888), and host_metrics (CPU/memory/load) into the unprefixed Prometheus scrape
-# exporter (:9464/metrics), ships OTLP + execution filelog logs to loopback Loki OTLP,
+# exporter (:9464/metrics), ships OTLP + bounded filelog logs to loopback Loki OTLP,
 # and routes OTLP HTTP traces (:4318/v1/traces) to MLflow 3.18.0 (:5000/v1/traces).
+#
+# Memory bounds against docker/compose.sota.yml (mem_limit: 512m, GOMAXPROCS=1):
+# - memory_limiter polls every 1s with soft limit 256 MiB / hard limit 320 MiB
+# - filelog bounds per-line size, concurrent files, poll interval, and enables retry_on_failure
+# - batch and otlp_http sending_queue are bounded so Loki/MLflow stalls cannot cause OOM thrash
 extensions:
   health_check:
     endpoint: 0.0.0.0:13133
@@ -43,22 +48,33 @@ receivers:
     start_at: end
     include_file_path: true
     include_file_name: true
+    poll_interval: 5s
+    max_log_size: 256KiB
+    max_concurrent_files: 8
+    fingerprint_size: 1KiB
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 5m
 
 processors:
   memory_limiter:
-    check_interval: 5s
-    limit_mib: 384
-    spike_limit_mib: 96
+    check_interval: 1s
+    limit_mib: 320
+    spike_limit_mib: 64
   resource/filelog:
     attributes:
       - key: service.name
         value: tier0-paper-farm
         action: insert
   batch:
-    send_batch_size: 1024
-    timeout: 10s
+    send_batch_size: 512
+    send_batch_max_size: 1024
+    timeout: 5s
   batch/mlflow:
     send_batch_size: 256
+    send_batch_max_size: 512
     timeout: 5s
     metadata_keys:
       - x-mlflow-experiment-id
@@ -72,10 +88,30 @@ exporters:
     enable_open_metrics: true
   otlp_http/loki:
     endpoint: http://loki:3100/otlp
+    timeout: 10s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 32
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      max_interval: 30s
+      max_elapsed_time: 2m
     tls:
       insecure: true
   otlp_http/mlflow:
     traces_endpoint: http://mlflow:5000/v1/traces
+    timeout: 10s
+    sending_queue:
+      enabled: true
+      num_consumers: 2
+      queue_size: 32
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      max_interval: 30s
+      max_elapsed_time: 2m
     tls:
       insecure: true
     headers:

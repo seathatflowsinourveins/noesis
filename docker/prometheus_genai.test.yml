@@ -258,7 +258,7 @@ tests:
     input_series:
       - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="missing",type="output"}'
         values: '0+1x10'
-      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="other",session_id="s",model="unknown",type="input"}'
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="",session_id="s",model="unknown",type="input"}'
         values: '0+1x10'
       - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="partial",type="output"}'
         values: '0+1x10'
@@ -1933,3 +1933,53 @@ tests:
       - series: 'gen_ai_client_cost_usd_total{exported_job="batch",exported_instance="worker",otel_scope_name="other",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
         values: '3 3 stale'
     promql_expr_test: *batch_broad_presence
+
+  - name: otel collector memory RSS and refused log alerts
+    interval: 30s
+    input_series:
+      - series: 'otelcol_process_memory_rss{job="tier0_sota_telemetry"}'
+        values: '450000000+0x8'
+      - series: 'otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry",receiver="filelog"}'
+        values: '0 0 10 20 30 40 50 60 70'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: Tier0OtelCollectorHighMemoryRss
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector RSS exceeded 384 MiB (429.2MiB vs 512 MiB limit)"
+              description: "telemetry-exporter RSS approached the 512 MiB container cgroup limit for 3m; inspect filelog volume or OTLP burst rate."
+      - eval_time: 4m
+        alertname: Tier0OtelCollectorMemoryRefusingData
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector memory_limiter refusing logs or metrics"
+              description: "otelcol_receiver_refused_* advancing on telemetry-exporter:9464; inspect filelog backpressure and memory_limiter headroom."
+
+  - name: gen_ai client operation duration quantiles over 24h
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="1.0"}'
+        values: '1 1'
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="5.0"}'
+        values: '2 2'
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="+Inf"}'
+        values: '2 2'
+    promql_expr_test:
+      - expr: 'tier0:gen_ai_client_operation_duration_p50_seconds'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'tier0:gen_ai_client_operation_duration_p50_seconds{gen_ai_request_model="gemini-4-neon"}'
+            value: 1
+      - expr: 'tier0:gen_ai_client_operation_duration_p95_seconds'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'tier0:gen_ai_client_operation_duration_p95_seconds{gen_ai_request_model="gemini-4-neon"}'
+            value: 4.6
