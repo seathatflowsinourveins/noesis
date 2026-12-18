@@ -1357,7 +1357,7 @@ def _parse_tz_aware_utc_and_ns_strict(
     """
     try:
         out = _parse_tz_aware_utc_and_ns_strict_unchecked(raw, subns_rounding=subns_rounding)
-    except (ValueError, OverflowError):
+    except (ValueError, OverflowError, OSError):
         return None
     # Strictly after the Unix epoch (same rule as the integer-ns path and the Polars window).
     if out is not None and out[1] <= 0:
@@ -1376,7 +1376,7 @@ def _parse_tz_aware_utc_and_ns_strict_unchecked(
         utc_dt = raw.astimezone(UTC)
         return utc_dt, _dt_to_ns(utc_dt)
     if isinstance(raw, int):
-        if raw <= 0:
+        if raw <= 0 or raw > _PL_MAX_UTC_NS:
             return None
         return _ns_to_utc_dt(raw), raw
     if not isinstance(raw, str):
@@ -1451,6 +1451,18 @@ def _normalize_8k_items(raw_items: Any) -> tuple[str, ...]:
     return tuple(sorted(set(tokens)))
 
 
+def _parse_known_at_ns_strict(raw_ns: Any) -> tuple[datetime, int] | None:
+    """Validate an integer UTC nanosecond timestamp fail-closed without platform overflow."""
+    if isinstance(raw_ns, bool) or not isinstance(raw_ns, int):
+        return None
+    if raw_ns <= 0 or raw_ns > _PL_MAX_UTC_NS:
+        return None
+    try:
+        return _ns_to_utc_dt(raw_ns), raw_ns
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
 def _is_live_edgartools_filing(obj: Any) -> bool:
     """Return True if obj is a live edgartools Filing/EntityFiling class instance."""
     mod = type(obj).__module__
@@ -1491,7 +1503,7 @@ def _read_object_explicit_timestamp(
         ),
         (
             "acceptance_datetime",
-            (not hasattr(target, "reported_acceptance_datetime"))
+            (not (is_live_edgar and hasattr(target, "reported_acceptance_datetime")))
             and hasattr(target, "acceptance_datetime"),
             lambda o: o.acceptance_datetime,
         ),
@@ -1522,10 +1534,11 @@ def _read_object_explicit_timestamp(
         raw_ns = getattr(target, "known_at_ns", None)
         if raw_ns is not None:
             found_any = True
-            if not (isinstance(raw_ns, int) and not isinstance(raw_ns, bool) and raw_ns > 0):
+            parsed_ns = _parse_known_at_ns_strict(raw_ns)
+            if parsed_ns is None:
                 return True, None, None, "unverified"
-            if latest is None or raw_ns > latest[1]:
-                latest = (_ns_to_utc_dt(raw_ns), raw_ns)
+            if latest is None or parsed_ns[1] > latest[1]:
+                latest = parsed_ns
 
     if latest is not None:
         return True, latest[0], latest[1], "exact_utc"
@@ -1625,12 +1638,11 @@ def _extract_filing_fields(
                     ts_dt, ts_ns = parsed
                     precision = "exact_utc"
         if "known_at_ns" in raw and raw["known_at_ns"] is not None:
-            raw_ns = raw["known_at_ns"]
-            if not (isinstance(raw_ns, int) and not isinstance(raw_ns, bool) and raw_ns > 0):
+            parsed_ns = _parse_known_at_ns_strict(raw["known_at_ns"])
+            if parsed_ns is None:
                 return unverified_rec
-            if ts_ns is None or raw_ns > ts_ns:
-                ts_ns = raw_ns
-                ts_dt = _ns_to_utc_dt(raw_ns)
+            if ts_ns is None or parsed_ns[1] > ts_ns:
+                ts_dt, ts_ns = parsed_ns
                 precision = "exact_utc"
         if ts_ns is None:
             raw_date = raw.get("filing_date") or raw.get("filed")
@@ -1702,17 +1714,29 @@ def _extract_filing_fields(
     )
 
     # Enforce PIT timestamp extraction FIRST before touching lazy properties like EightK.items!
-    saw_explicit_ts, ts_dt, ts_ns, precision = _read_object_explicit_timestamp(
+    # Inspect BOTH wrapper AND backing `_filing` timestamps unconditionally so a past timestamp
+    # on a wrapper can never mask a future or malformed timestamp on `_filing` (or vice versa).
+    raw_saw, raw_dt, raw_ns, raw_prec = _read_object_explicit_timestamp(
         raw,
         allow_network=allow_network,
         min_date_for_network=min_date_for_network,
     )
-    if not saw_explicit_ts and backing is not None:
-        saw_explicit_ts, ts_dt, ts_ns, precision = _read_object_explicit_timestamp(
+    saw_explicit_ts = raw_saw
+    ts_dt, ts_ns, precision = raw_dt, raw_ns, raw_prec
+    if backing is not None:
+        b_saw, b_dt, b_ns, b_prec = _read_object_explicit_timestamp(
             backing,
             allow_network=allow_network,
             min_date_for_network=min_date_for_network,
         )
+        if b_saw:
+            saw_explicit_ts = True
+            raw_failed = raw_saw and (raw_ns is None or raw_prec == "unverified")
+            b_failed = b_ns is None or b_prec == "unverified"
+            if raw_failed or b_failed:
+                ts_dt, ts_ns, precision = None, None, "unverified"
+            elif ts_ns is None or (b_ns is not None and b_ns > ts_ns):
+                ts_dt, ts_ns, precision = b_dt, b_ns, b_prec
 
     if ts_ns is None and not saw_explicit_ts:
         raw_date = (
@@ -1906,6 +1930,9 @@ def _load_offline_sec_guard_rows(
         select_exprs.append(pl.col("file_number").cast(pl.String).fill_null(""))
     elif "file_no" in fil_cols:
         select_exprs.append(pl.col("file_no").cast(pl.String).fill_null("").alias("file_number"))
+    has_known_at_ns = "known_at_ns" in fil_cols
+    if has_known_at_ns:
+        select_exprs.append(pl.col("known_at_ns"))
     min_filed_iso = (trigger_dt - timedelta(days=lookback_days + 2)).date().isoformat()
     resolved_trigger_ns = trigger_ns if trigger_ns is not None else _dt_to_ns(trigger_dt)
     fil_lf = _pushdown_sec_pit_and_prewall_filters(
@@ -1918,6 +1945,31 @@ def _load_offline_sec_guard_rows(
         min_filed_iso=min_filed_iso,
         drop_unparseable_accepted=False,
     )
+    if has_known_at_ns:
+        known_dtype = fil_schema["known_at_ns"]
+        effective_cutoff_ns = (
+            min(resolved_trigger_ns, EFFECTIVE_PREWALL_NS)
+            if prewall_enforced
+            else resolved_trigger_ns
+        )
+        if known_dtype.is_integer():
+            k_i64 = pl.col("known_at_ns").cast(pl.Int64)
+            k_utc = pl.from_epoch(
+                pl.when((k_i64 > 0) & (k_i64 <= _PL_MAX_UTC_NS)).then(k_i64).otherwise(None),
+                time_unit="ns",
+            ).dt.replace_time_zone("UTC")
+            k_ok = k_utc.is_not_null() & (k_i64 <= effective_cutoff_ns)
+            if prewall_enforced:
+                k_utc_d = k_utc.dt.date()
+                k_et_d = k_utc.dt.convert_time_zone("America/New_York").dt.date()
+                k_in_holdout = (
+                    (k_utc_d >= _SEALED_HOLDOUT_START_DATE) & (k_utc_d <= _SEALED_HOLDOUT_END_DATE)
+                ) | ((k_et_d >= _SEALED_HOLDOUT_START_DATE) & (k_et_d <= _SEALED_HOLDOUT_END_DATE))
+                k_ok = k_ok & ~k_in_holdout
+            fil_lf = fil_lf.filter(pl.col("known_at_ns").is_null() | k_ok)
+        else:
+            # Non-integer `known_at_ns` column: only null values pass; non-null fails closed.
+            fil_lf = fil_lf.filter(pl.col("known_at_ns").is_null())
     joined = fil_lf.join(sym_lf, on="cik", how="inner").collect()
     use_exact_ns_col = (
         isinstance(acc_dtype, pl.Datetime) and acc_dtype.time_zone is not None
@@ -1948,16 +2000,25 @@ def _load_offline_sec_guard_rows(
                 or _is_in_sealed_holdout_utc_or_et(acc_parsed[0])
             ):
                 continue
-        rows.append(
-            {
-                "symbol": row["symbol"],
-                "form": row["form"],
-                "items": row["items"],
-                "accepted": acc_val,
-                "accession_number": row.get("accession_number", ""),
-                "file_number": row.get("file_number", ""),
-            }
-        )
+        row_out: dict[str, Any] = {
+            "symbol": row["symbol"],
+            "form": row["form"],
+            "items": row["items"],
+            "accepted": acc_val,
+            "accession_number": row.get("accession_number", ""),
+            "file_number": row.get("file_number", ""),
+        }
+        if has_known_at_ns and row.get("known_at_ns") is not None:
+            raw_k = row["known_at_ns"]
+            if prewall_enforced:
+                k_parsed = _parse_known_at_ns_strict(raw_k)
+                if k_parsed is not None and (
+                    k_parsed[1] > EFFECTIVE_PREWALL_NS
+                    or _is_in_sealed_holdout_utc_or_et(k_parsed[0])
+                ):
+                    continue
+            row_out["known_at_ns"] = raw_k
+        rows.append(row_out)
     return rows
 
 
@@ -2002,10 +2063,10 @@ def classify_edgar_dilution_and_catalyst_risk(
         raise TypeError("allow_network must be a bool")
 
     if isinstance(trigger_ts_utc, int) and not isinstance(trigger_ts_utc, bool):
-        if trigger_ts_utc <= 0:
-            raise ValueError("trigger_ts_utc nanosecond timestamp must be > 0")
-        trigger_ns = trigger_ts_utc
-        trigger_dt = _ns_to_utc_dt(trigger_ns)
+        parsed_int_trigger = _parse_known_at_ns_strict(trigger_ts_utc)
+        if parsed_int_trigger is None:
+            raise ValueError("trigger_ts_utc nanosecond timestamp must be in valid UTC range > 0")
+        trigger_dt, trigger_ns = parsed_int_trigger
     else:
         parsed_trigger = _parse_tz_aware_utc_and_ns_strict(trigger_ts_utc, subns_rounding="floor")
         if parsed_trigger is None:

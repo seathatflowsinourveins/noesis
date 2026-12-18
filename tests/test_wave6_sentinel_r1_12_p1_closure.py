@@ -1318,3 +1318,150 @@ def test_w7_r6_p2_01_polars_clamps_typed_datetime_and_pre_epoch_utc_window(tmp_p
     )
     assert guard["catalyst_confirmed"] is True
     assert guard["block_chase"] is False
+
+
+# ---------------------------------------------------------------------------
+# Wave 7 Sentinel R7 catalyst closure (P1-A multi-source RW & P2-A overflow)
+# ---------------------------------------------------------------------------
+
+
+def test_w7_r7_p1_a_multi_timestamp_rw_object_wrapper_and_offline_parquet(tmp_path: Path) -> None:
+    """R7 P1-A: Object, wrapper+_filing, and offline Parquet RW with future ts keep S-3 veto."""
+    trigger_dt = datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC)
+    trigger_ns = feeds._dt_to_ns(trigger_dt)
+    s3_filing = {
+        "symbol": "R7RW",
+        "form": "S-3",
+        "accepted": "2026-09-20T14:00:00Z",
+        "file_number": "333-77777",
+    }
+
+    # (a) Object carrying BOTH reported_acceptance_datetime (past) AND acceptance_datetime (future)
+    obj_both_accept = SimpleNamespace(
+        symbol="R7RW",
+        form="RW",
+        reported_acceptance_datetime="2026-10-01T13:59:00Z",
+        acceptance_datetime="2026-10-01T14:00:00.000000001Z",
+        file_number="333-77777",
+    )
+    res_a = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="R7RW",
+        trigger_ts_utc=trigger_ns,
+        filings=[s3_filing, obj_both_accept],
+        prewall_enforced=True,
+    )
+    assert res_a["block_chase"] is True
+    assert res_a["excluded_lookahead_count"] == 1
+
+    # (b) Wrapper with past accepted AND backing `_filing` with future known_at_ns
+    backing_future = SimpleNamespace(
+        symbol="R7RW",
+        form="RW",
+        known_at_ns=trigger_ns + 1,
+        file_number="333-77777",
+    )
+    wrapper_rw = SimpleNamespace(
+        symbol="R7RW",
+        form="RW",
+        accepted="2026-10-01T13:59:00Z",
+        file_number="333-77777",
+        _filing=backing_future,
+    )
+    res_b = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="R7RW",
+        trigger_ts_utc=trigger_ns,
+        filings=[s3_filing, wrapper_rw],
+        prewall_enforced=True,
+    )
+    assert res_b["block_chase"] is True
+    assert res_b["excluded_lookahead_count"] == 1
+
+    # (c) Wrapper with past accepted AND backing `_filing` with malformed timestamp -> unverified
+    backing_bad = SimpleNamespace(
+        symbol="R7RW",
+        form="RW",
+        accepted_at="2026-10-01T13:59:00",  # naive -> unverified
+        file_number="333-77777",
+    )
+    wrapper_bad = SimpleNamespace(
+        symbol="R7RW",
+        form="RW",
+        accepted="2026-10-01T13:59:00Z",
+        file_number="333-77777",
+        _filing=backing_bad,
+    )
+    res_c = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="R7RW",
+        trigger_ts_utc=trigger_ns,
+        filings=[s3_filing, wrapper_bad],
+        prewall_enforced=True,
+    )
+    assert res_c["block_chase"] is True
+    assert res_c["excluded_unverified_timestamp_count"] == 1
+
+    # (d) Offline Parquet carrying `known_at_ns = trigger_ns + 1` on an RW row with past `accepted`
+    sec_symbols = tmp_path / "r7_rw_syms.parquet"
+    sec_filings = tmp_path / "r7_rw_fils.parquet"
+    pl.DataFrame(
+        {"cik": [929], "symbol": ["R7RW"], "sic": ["2834"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    pl.DataFrame(
+        {
+            "cik": [929, 929],
+            "filed": ["2026-09-20", "2026-10-01"],
+            "accepted": ["2026-09-20T14:00:00Z", "2026-10-01T13:59:00Z"],
+            "known_at_ns": [
+                feeds._dt_to_ns(datetime(2026, 9, 20, 14, 0, 0, tzinfo=UTC)),
+                trigger_ns + 1,
+            ],
+            "form": ["S-3", "RW"],
+            "items": ["", ""],
+            "file_number": ["333-77777", "333-77777"],
+        }
+    ).write_parquet(sec_filings)
+    res_d = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="R7RW",
+        trigger_ts_utc=trigger_ns,
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        prewall_enforced=True,
+        allow_network=False,
+    )
+    assert res_d["block_chase"] is True
+
+
+def test_w7_r7_p2_a_huge_known_at_ns_fails_closed_without_overflow_error() -> None:
+    """R7 P2-A: Out-of-range integer `known_at_ns=10**30` MUST fail closed (no OverflowError)."""
+    trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+    huge_ns = 10**30
+
+    assert feeds._parse_tz_aware_utc_and_ns_strict(huge_ns) is None
+    assert feeds._parse_known_at_ns_strict(huge_ns) is None
+
+    # Mapping filing
+    res_map = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="OVFL",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            {
+                "symbol": "OVFL",
+                "form": "8-K",
+                "items": "2.02",
+                "accepted": "2026-10-01T13:59:00Z",
+                "known_at_ns": huge_ns,
+            }
+        ],
+        prewall_enforced=True,
+    )
+    assert res_map["catalyst_confirmed"] is False
+    assert res_map["excluded_unverified_timestamp_count"] == 1
+
+    # Object filing
+    res_obj = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="OVFL",
+        trigger_ts_utc=trigger_ns,
+        filings=[SimpleNamespace(symbol="OVFL", form="8-K", items="2.02", known_at_ns=huge_ns)],
+        prewall_enforced=True,
+    )
+    assert res_obj["catalyst_confirmed"] is False
+    assert res_obj["excluded_unverified_timestamp_count"] == 1
