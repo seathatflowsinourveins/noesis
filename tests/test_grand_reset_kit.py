@@ -1391,28 +1391,63 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         )
         assert neg5.returncode != 0
 
-        # Positive boundary: 89.5s-old worker_heartbeat_utc (< 90.0s strict) must pass
+        # Positive wall-clock check (85.0s) + pinned 89.5s (< 90.0s) & 90.0s (>= 90.0s)
         _write_valid_snaps()
-        ibkr_895 = json.loads((td / "ibkr_du_4002_live_automation_status.json").read_text())
-        ibkr_895["worker_heartbeat_utc"] = (datetime.now(UTC) - timedelta(seconds=89.5)).isoformat()
-        (td / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_895))
-        ok_895 = subprocess.run(
+        ibkr_850 = json.loads((td / "ibkr_du_4002_live_automation_status.json").read_text())
+        ibkr_850["worker_heartbeat_utc"] = (datetime.now(UTC) - timedelta(seconds=85.0)).isoformat()
+        (td / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_850))
+        ok_850 = subprocess.run(
             [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
             input=step5_validator_src,
             capture_output=True,
             text=True,
             check=False,
         )
+        assert ok_850.returncode == 0, ok_850.stderr or ok_850.stdout
+
+        pinned_now = datetime.now(UTC)
+        pinned_src = step5_validator_src.replace(
+            "now_utc = datetime.now(timezone.utc)",
+            f"now_utc = datetime.fromisoformat({pinned_now.isoformat()!r})",
+        )
+        _write_valid_snaps()
+        ibkr_895 = json.loads((td / "ibkr_du_4002_live_automation_status.json").read_text())
+        ibkr_895["worker_heartbeat_utc"] = (pinned_now - timedelta(seconds=89.5)).isoformat()
+        (td / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_895))
+        ok_895 = subprocess.run(
+            [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+            input=pinned_src,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
         assert ok_895.returncode == 0, ok_895.stderr or ok_895.stdout
 
-        # Negative 6..10: +30s future heartbeat, cid=97, invalid account_id,
+        _write_valid_snaps()
+        ibkr_900 = json.loads((td / "ibkr_du_4002_live_automation_status.json").read_text())
+        ibkr_900["worker_heartbeat_utc"] = (pinned_now - timedelta(seconds=90.0)).isoformat()
+        (td / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_900))
+        neg_900 = subprocess.run(
+            [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+            input=pinned_src,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert neg_900.returncode != 0
+
+        # Negative 6..12: 90.1s stale, +30s future heartbeat, cid=97, non-ASCII/too-long account_id,
         # stale unprotected_shares_count_at_utc, unverified managed coverage
         for mut_fn in (
+            lambda d: d.__setitem__(
+                "worker_heartbeat_utc", (datetime.now(UTC) - timedelta(seconds=90.1)).isoformat()
+            ),
             lambda d: d.__setitem__(
                 "worker_heartbeat_utc", (datetime.now(UTC) + timedelta(seconds=30)).isoformat()
             ),
             lambda d: d.__setitem__("worker_client_id", 97),
-            lambda d: d.__setitem__("account_id", "INVALID"),
+            lambda d: d.__setitem__("account_id", "DU\uff11\uff12\uff13\uff14"),
+            lambda d: d.__setitem__("account_id", "DU123456789012345"),
             lambda d: d.__setitem__(
                 "unprotected_shares_count_at_utc",
                 (datetime.now(UTC) - timedelta(seconds=5000)).isoformat(),
@@ -1526,6 +1561,20 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
             assert (
                 subprocess.run([bash_exe, "-c", harness], env=good_uv_env, check=False).returncode
                 == 0
+            )
+            bad_dashdash_env = {
+                **good_env,
+                "FAKE_COMM": "marimo",
+                "FAKE_ARGS": (
+                    "marimo run --port 12736 /tmp/another.py -- "
+                    f"{fake_home}/Documents/noesis/docker/marimo/post_alert_sota_cockpit.py"
+                ),
+            }
+            assert (
+                subprocess.run(
+                    [bash_exe, "-c", harness], env=bad_dashdash_env, check=False
+                ).returncode
+                != 0
             )
 
     z_cfg = tomllib.loads((REPO_ROOT / "zensical.toml").read_text(encoding="utf-8"))

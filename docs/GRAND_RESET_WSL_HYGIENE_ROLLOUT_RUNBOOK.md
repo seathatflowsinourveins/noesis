@@ -42,15 +42,27 @@ sup_wd="$(systemctl show -p WorkingDirectory --value tier0-live-supervisor.servi
 sup_frag="$(systemctl show -p FragmentPath --value tier0-live-supervisor.service)"
 sup_dropins="$(systemctl show -p DropInPaths --value tier0-live-supervisor.service)"
 sup_exec="$(systemctl show -p ExecStart --value tier0-live-supervisor.service)"
-sup_cmdline="$(tr '\0' ' ' < "/proc/${sup_pid}/cmdline")"
-sup_exe_tok="${sup_cmdline%% *}"
+sup_cmdline_data="$(python3 -I -c '
+import os, re, sys
+pid = sys.argv[1]
+raw = open(f"/proc/{pid}/cmdline", "rb").read()
+args = [a.decode("utf-8", "surrogateescape") for a in raw.split(b"\0") if a]
+if not args:
+    raise SystemExit("ABORT: empty /proc cmdline")
+print(args[0])
+print(" ".join(args))
+' "$sup_pid")"
+{
+  IFS= read -r sup_exe_tok
+  IFS= read -r sup_cmdline
+} <<<"$sup_cmdline_data"
 
 if [[ "$sup_wd" != "" && "$sup_wd" != "$expected_rel" ]]; then
   echo "ABORT: tier0-live-supervisor WorkingDirectory mismatch" >&2
   exit 1
 fi
 cur_rc=0
-grep -qE 'tier0-live-releases/current|20261201T034403Z-d079b85d3ee8[^/[:space:]]' <<<"${sup_wd} ${sup_exec} ${sup_cmdline}" || cur_rc=$?
+grep -qE 'tier0-live-releases/current|20261201T034403Z-d079b85d3ee8[^/"'\'';[:space:]]' <<<"${sup_wd} ${sup_exec} ${sup_cmdline}" || cur_rc=$?
 if [[ "$cur_rc" -ne 1 ]]; then
   echo "ABORT: supervisor references current/non-canonical release suffix or grep failed (rc=$cur_rc)" >&2
   exit 1
@@ -83,6 +95,7 @@ if [[ "$fnox_rc" -eq 0 ]] \
    && { # shellcheck disable=SC2016
      grep -qF -- 'cd -P "$HOME/tier0-live-releases/20261201T034403Z-d079b85d3ee8"' <<<"$sup_exec"; } \
    && grep -qE -- 'exec[[:space:]]+fnox[[:space:]]+exec[[:space:]]+--profile[[:space:]]+live[[:space:]]+--no-defaults([[:space:]]|$)' <<<"$sup_exec" \
+   && grep -qE -- '(^|[[:space:]])LIVE_EXECUTION_ENABLED=false([[:space:]]|$)' <<<"$sup_exec" \
    && { # shellcheck disable=SC2016
      grep -qE -- '"\$HOME/noesis/\.venv/bin/python"[[:space:]]+-P[[:space:]]+-B[[:space:]]+-m[[:space:]]+tier0_sota\.live\.runner[[:space:]]+--supervise-live' <<<"$sup_exec"; }; then
   sup_mode="fnox_wrapper"
@@ -91,22 +104,33 @@ if [[ "$fnox_rc" -eq 0 ]] \
     echo "ABORT: live supervisor PID $sup_pid cwd mismatch ($sup_pid_cwd != $expected_rel)" >&2
     exit 1
   fi
-  child_py_pid=""
-  while IFS= read -r cpid; do
-    [[ -z "$cpid" ]] && continue
-    ccmd="$(tr '\0' ' ' < "/proc/${cpid}/cmdline" 2>/dev/null || true)"
-    cexe="${ccmd%% *}"
-    c_exe_rc=0
-    grep -qE -- "^${HOME}/noesis/\\.venv/bin/python([0-9]+(\\.[0-9]+)*)?$" <<<"$cexe" || c_exe_rc=$?
-    c_mod_rc=0
-    grep -qE -- '(^|[[:space:]])-m[[:space:]]+tier0_sota\.live\.runner[[:space:]]+--supervise-live([[:space:]]|$)' <<<"$ccmd" || c_mod_rc=$?
-    if [[ "$c_exe_rc" -eq 0 && "$c_mod_rc" -eq 0 ]]; then
-      child_py_pid="$cpid"
-      break
-    fi
-  done < <(pgrep -P "$sup_pid")
+  pgrep_rc=0
+  pgrep_out="$(pgrep -P "$sup_pid")" || pgrep_rc=$?
+  if [[ "$pgrep_rc" -ne 0 || -z "$pgrep_out" ]]; then
+    echo "ABORT: pgrep failed or found no child process under $sup_pid (rc=$pgrep_rc)" >&2
+    exit 1
+  fi
+  child_py_pid="$(printf '%s\n' "$pgrep_out" | python3 -I -c '
+import os, re, sys
+home_dir, exp_rel = sys.argv[1:3]
+exe_re = re.compile(rf"^{re.escape(home_dir)}/noesis/\.venv/bin/python([0-9]+(\.[0-9]+)*)?$")
+for line in sys.stdin:
+    cpid = line.strip()
+    if not cpid:
+        continue
+    raw = open(f"/proc/{cpid}/cmdline", "rb").read()
+    argv = [a.decode("utf-8", "surrogateescape") for a in raw.split(b"\0") if a]
+    if not argv or not exe_re.fullmatch(argv[0]):
+        continue
+    for idx in range(1, len(argv) - 2):
+        if argv[idx : idx + 3] == ["-m", "tier0_sota.live.runner", "--supervise-live"]:
+            if os.path.realpath(f"/proc/{cpid}/cwd") != exp_rel:
+                raise SystemExit(f"ABORT: child python PID {cpid} cwd mismatch")
+            print(cpid)
+            raise SystemExit(0)
+raise SystemExit("ABORT: no canonical child python worker PID found under supervisor")
+' "$HOME" "$expected_rel")"
   test -n "$child_py_pid"
-  test "$(readlink -f "/proc/${child_py_pid}/cwd")" = "$expected_rel"
   env_target_pid="$child_py_pid"
 else
   if [[ "$sup_wd" != "$expected_rel" ]]; then
@@ -114,27 +138,37 @@ else
     exit 1
   fi
   exec_rc=0
-  grep -qE -- "^(\\{[[:space:]]*path=)?${expected_rel}/\\.venv/bin/python([0-9]+(\\.[0-9]+)*)?([[:space:];]|$)" <<<"$sup_exec" || exec_rc=$?
+  grep -qE -- "^(\\{[[:space:]]*path=)?${expected_rel}/\\.venv/bin/python([0-9]+(\.[0-9]+)*)?([[:space:];]|$)" <<<"$sup_exec" || exec_rc=$?
   if [[ "$exec_rc" -ne 0 ]]; then
     echo "ABORT: configured ExecStart executable not anchored to canonical release (rc=$exec_rc)" >&2
     exit 1
   fi
   exe_rc=0
-  grep -qE -- "^${expected_rel}/\\.venv/bin/python([0-9]+(\\.[0-9]+)*)?$" <<<"$sup_exe_tok" || exe_rc=$?
+  grep -qE -- "^${expected_rel}/\\.venv/bin/python([0-9]+(\.[0-9]+)*)?$" <<<"$sup_exe_tok" || exe_rc=$?
   if [[ "$exe_rc" -ne 0 ]]; then
     echo "ABORT: live supervisor PID $sup_pid exe not anchored to canonical release venv (rc=$exe_rc)" >&2
     exit 1
   fi
 fi
 
-# Enumerate effective unit fragment + drop-in dir synchronously (fail closed on sudo/stat/find error)
+# Enumerate effective unit fragment + drop-in dir synchronously & deduplicate resolved paths
 if [[ -z "$sup_frag" ]]; then
   echo "ABORT: tier0-live-supervisor.service FragmentPath is empty" >&2
   exit 1
 fi
-unit_files=("$sup_frag")
+declare -A seen_unit_paths=()
+unit_files=()
+add_unit_path() {
+  local p="$1" rp=""
+  rp="$(readlink -e "$p")"
+  if [[ -z "${seen_unit_paths[$rp]:-}" ]]; then
+    seen_unit_paths["$rp"]=1
+    unit_files+=("$rp")
+  fi
+}
+add_unit_path "$sup_frag"
 for dpath in $sup_dropins; do
-  unit_files+=("$dpath")
+  add_unit_path "$dpath"
 done
 
 dropin_dir="/etc/systemd/system/tier0-live-supervisor.service.d"
@@ -147,19 +181,19 @@ if [[ "$dropin_kind" == "DIR" ]]; then
     exit 1
   fi
   while IFS= read -r f; do
-    [[ -n "$f" ]] && unit_files+=("$f")
+    [[ -n "$f" ]] && add_unit_path "$f"
   done <<<"$find_out"
 elif [[ "$dropin_kind" != "ABSENT" ]]; then
   echo "ABORT: unexpected drop-in dir type '$dropin_kind' at $dropin_dir" >&2
   exit 1
 fi
 
-# Scan all unit + drop-in files in-memory (handles Environment = ..., quotes, continuations; requires exact single false)
+# Scan deduplicated unit + drop-in files in-memory (handles Environment = ..., quotes, continuations)
 sudo python3 -I - "$sup_mode" "${unit_files[@]}" <<'PY'
-import re, shlex, sys
+import os, re, shlex, sys
 
 mode = sys.argv[1]
-paths = sys.argv[2:]
+paths = list(dict.fromkeys(os.path.realpath(p) for p in sys.argv[2:]))
 env_false = 0
 exec_false = 0
 
@@ -209,37 +243,56 @@ for path in paths:
                     raise SystemExit(f"ABORT: unsafe LIVE_EXECUTION_ENABLED line in {path}:{lineno}")
 
 if mode == "direct_venv":
-    if env_false != 1:
-        raise SystemExit(f"ABORT: unit Environment= must define exact single LIVE_EXECUTION_ENABLED=false (got {env_false})")
+    if env_false != 1 or exec_false != 0:
+        raise SystemExit(f"ABORT: unit Environment= must define exact single LIVE_EXECUTION_ENABLED=false (env={env_false}, exec={exec_false})")
 elif env_false + exec_false != 1:
-    raise SystemExit(f"ABORT: unit must define exact single LIVE_EXECUTION_ENABLED=false (got {env_false + exec_false})")
+    raise SystemExit(f"ABORT: fnox_wrapper unit must define exact single LIVE_EXECUTION_ENABLED=false (env={env_false}, exec={exec_false})")
 PY
 
-# Validate systemd Environment property via stdin (zero env/secret argv exposure) + /proc/<pid>/environ
+# Validate systemd Environment property (+ ExecStart in fnox_wrapper) strictly via stdin NUL-delimited
 sup_sys_env="$(systemctl show -p Environment --value tier0-live-supervisor.service)"
-printf '%s' "$sup_sys_env" | python3 -I -c '
+printf '%s\0%s' "$sup_sys_env" "$sup_exec" | python3 -I -c '
 import shlex, sys
 mode = sys.argv[1]
-raw = sys.stdin.read().strip()
-tokens = shlex.split(raw, posix=True) if raw else []
-live_vals = [tok for tok in tokens if tok.split("=", 1)[0] == "LIVE_EXECUTION_ENABLED"]
-if any(tok != "LIVE_EXECUTION_ENABLED=false" for tok in live_vals):
+parts = sys.stdin.buffer.read().split(b"\0", 1)
+raw_env = parts[0].decode("utf-8", "strict").strip()
+raw_exec = parts[1].decode("utf-8", "strict").strip() if len(parts) > 1 else ""
+env_tokens = shlex.split(raw_env, posix=True) if raw_env else []
+env_live = [tok for tok in env_tokens if tok.split("=", 1)[0] == "LIVE_EXECUTION_ENABLED"]
+if any(tok != "LIVE_EXECUTION_ENABLED=false" for tok in env_live):
     raise SystemExit("ABORT: unsafe LIVE_EXECUTION_ENABLED in systemd Environment property")
-if mode == "direct_venv" and len(live_vals) != 1:
-    raise SystemExit(
-        f"ABORT: systemd Environment property must contain exact single LIVE_EXECUTION_ENABLED=false (got {len(live_vals)})"
-    )
-if mode != "direct_venv" and len(live_vals) > 1:
-    raise SystemExit("ABORT: duplicate LIVE_EXECUTION_ENABLED in systemd Environment property")
+if mode == "direct_venv":
+    if env_live != ["LIVE_EXECUTION_ENABLED=false"]:
+        raise SystemExit(f"ABORT: systemd Environment property must contain exact single LIVE_EXECUTION_ENABLED=false (got {len(env_live)})")
+else:
+    if not env_tokens:
+        raise SystemExit("ABORT: empty systemd Environment property in fnox_wrapper mode")
+    exec_live = []
+    for tok in shlex.split(raw_exec, posix=True) if raw_exec else []:
+        subtoks = shlex.split(tok, posix=True) if any(c in tok for c in (" ", "\t", "\n")) else [tok]
+        for subtok in subtoks:
+            if subtok.split("=", 1)[0] == "LIVE_EXECUTION_ENABLED":
+                exec_live.append(subtok)
+    all_live = env_live + exec_live
+    if all_live != ["LIVE_EXECUTION_ENABLED=false"]:
+        raise SystemExit(f"ABORT: fnox_wrapper systemd Environment/ExecStart must carry exact single LIVE_EXECUTION_ENABLED=false (got {len(all_live)})")
 ' "$sup_mode"
 
-live_flag_counts="$(sudo cat "/proc/${env_target_pid}/environ" | tr '\0' '\n' | awk -F= '
-  $1 == "LIVE_EXECUTION_ENABLED" {
-    if ($0 == "LIVE_EXECUTION_ENABLED=true") t++;
-    else if ($0 == "LIVE_EXECUTION_ENABLED=false") f++;
-    else o++;
-  }
-  END { printf "%d %d %d\n", t+0, f+0, o+0 }
+live_flag_counts="$(sudo cat "/proc/${env_target_pid}/environ" | python3 -I -c '
+import sys
+raw = sys.stdin.buffer.read()
+t = f = o = 0
+for entry in raw.split(b"\0"):
+    if not entry:
+        continue
+    if entry.split(b"=", 1)[0] == b"LIVE_EXECUTION_ENABLED":
+        if entry == b"LIVE_EXECUTION_ENABLED=true":
+            t += 1
+        elif entry == b"LIVE_EXECUTION_ENABLED=false":
+            f += 1
+        else:
+            o += 1
+print(f"{t} {f} {o}")
 ')"
 read -r true_cnt false_cnt other_cnt <<<"$live_flag_counts"
 if [[ "$true_cnt" -ne 0 || "$other_cnt" -ne 0 || "$false_cnt" -ne 1 ]]; then
@@ -250,6 +303,7 @@ fi
 # Save strictly redacted metadata (zero raw Environment=, ExecStart=, or cmdline secrets)
 {
   printf 'ACTIVE=active\n'
+  printf 'SUP_MODE=%q\n' "$sup_mode"
   printf 'MAIN_PID=%q\n' "$sup_pid"
   printf 'WORKING_DIRECTORY=%q\n' "$sup_wd"
   printf 'EXE=%q\n' "$sup_exe_tok"
@@ -263,6 +317,8 @@ chmod 600 "$BACKUP_DIR/tier0-live-supervisor.meta"
   printf 'ROLLOUT_TS=%q\n' "$ROLLOUT_TS"
   printf 'ROLLOUT_START_UTC=%q\n' "$ROLLOUT_START_UTC"
   printf 'BACKUP_DIR=%q\n' "$BACKUP_DIR"
+  printf 'SUP_MODE=%q\n' "$sup_mode"
+  printf 'SUP_EXE=%q\n' "$sup_exe_tok"
 } > "$BACKUP_DIR/rollout_meta.env"
 chmod 600 "$BACKUP_DIR/rollout_meta.env"
 echo "BACKUP_DIR=$BACKUP_DIR"
@@ -283,7 +339,6 @@ if [[ "$-" == *x* ]]; then
   echo "ABORT: disable shell xtrace (set +x)" >&2
   exit 1
 fi
-cockpit_re="${HOME}/Documents/noesis/docker/marimo/post_alert_sota_cockpit\\.py"
 
 verify_mac_marimo_pid() {
   local target_pid="$1"
@@ -293,13 +348,82 @@ verify_mac_marimo_pid() {
   listeners="$(lsof -nP -a -p "$target_pid" -iTCP:12736 -sTCP:LISTEN 2>&1)" || lsof_pid_rc=$?
   [[ "$lsof_pid_rc" -eq 0 ]] || return 1
   grep -qE -- '^([^[:space:]]*/)?(marimo|python([0-9]+(\.[0-9]+)*)?|uv)$' <<<"$comm" || return 1
-  if ! grep -qE -- "^([^[:space:]]*/)?marimo[[:space:]]+run([[:space:]]+[^[:space:]]+)*[[:space:]]+${cockpit_re}([[:space:]]|$)" <<<"$args" \
-     && ! grep -qE -- "^([^[:space:]]*/)?python([0-9]+(\.[0-9]+)*)?([[:space:]]+-[A-Za-z]+)*[[:space:]]+-m[[:space:]]+marimo[[:space:]]+run([[:space:]]+[^[:space:]]+)*[[:space:]]+${cockpit_re}([[:space:]]|$)" <<<"$args" \
-     && ! grep -qE -- "^([^[:space:]]*/)?uv([[:space:]]+(--[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?|-[A-Za-z]+))*[[:space:]]+run([[:space:]]+(--[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?|-[A-Za-z]+))*[[:space:]]+marimo[[:space:]]+run([[:space:]]+[^[:space:]]+)*[[:space:]]+${cockpit_re}([[:space:]]|$)" <<<"$args"; then
-    return 1
-  fi
-  grep -qE -- '(^|[[:space:]])--port(=|[[:space:]]+)12736([[:space:]]|$)' <<<"$args" || return 1
   grep -qE '127\.0\.0\.1:12736|\[::1\]:12736|\*:12736' <<<"$listeners" || return 1
+  printf '%s' "$args" | python3 -I -c '
+import os, re, shlex, sys
+cockpit = os.path.join(sys.argv[1], "Documents/noesis/docker/marimo/post_alert_sota_cockpit.py")
+toks = shlex.split(sys.stdin.read().strip(), posix=True)
+if not toks:
+    raise SystemExit(1)
+b0 = os.path.basename(toks[0])
+idx = 0
+if b0 == "marimo" and len(toks) >= 2 and toks[1] == "run":
+    idx = 2
+elif re.fullmatch(r"python([0-9]+(\.[0-9]+)*)?", b0):
+    i = 1
+    while i < len(toks) and re.fullmatch(r"-[A-Za-z]+", toks[i]):
+        i += 1
+    if i + 2 >= len(toks) or toks[i : i + 3] != ["-m", "marimo", "run"]:
+        raise SystemExit(1)
+    idx = i + 3
+elif b0 == "uv":
+    i = 1
+    while i < len(toks) and toks[i] != "run":
+        if toks[i].startswith("--"):
+            i += 2 if ("=" not in toks[i] and i + 1 < len(toks) and not toks[i + 1].startswith("-")) else 1
+        elif re.fullmatch(r"-[A-Za-z]+", toks[i]):
+            i += 1
+        else:
+            raise SystemExit(1)
+    if i >= len(toks) or toks[i] != "run":
+        raise SystemExit(1)
+    i += 1
+    while i < len(toks) and toks[i] != "marimo":
+        if toks[i].startswith("--"):
+            i += 2 if ("=" not in toks[i] and i + 1 < len(toks) and not toks[i + 1].startswith("-")) else 1
+        elif re.fullmatch(r"-[A-Za-z]+", toks[i]):
+            i += 1
+        else:
+            raise SystemExit(1)
+    if i + 1 >= len(toks) or toks[i : i + 2] != ["marimo", "run"]:
+        raise SystemExit(1)
+    idx = i + 2
+else:
+    raise SystemExit(1)
+
+run_toks = toks[idx:]
+if "--" in run_toks:
+    run_toks = run_toks[: run_toks.index("--")]
+
+val_flags = {"--host", "--port", "-p", "--base-url", "--token-password", "--proxy", "--allow-origins", "--watch-path", "--mcp-url"}
+has_port = False
+positionals = []
+j = 0
+while j < len(run_toks):
+    t = run_toks[j]
+    if t in ("--port", "-p"):
+        if j + 1 >= len(run_toks) or run_toks[j + 1] != "12736":
+            raise SystemExit(1)
+        has_port = True
+        j += 2
+    elif t == "--port=12736":
+        has_port = True
+        j += 1
+    elif t.startswith("--port="):
+        raise SystemExit(1)
+    elif t in val_flags:
+        if j + 1 >= len(run_toks):
+            raise SystemExit(1)
+        j += 2
+    elif t.startswith("-"):
+        j += 1
+    else:
+        positionals.append(t)
+        j += 1
+
+if not has_port or positionals != [cockpit]:
+    raise SystemExit(1)
+' "$HOME" || return 1
 }
 
 disc_rc=0
@@ -532,7 +656,7 @@ while IFS=$'\t' read -r u rec_load rec_frag rec_sha; do
 done < "$BACKUP_DIR/user_units_meta.tsv"
 test "${#unit_load_map[@]}" = "3"
 
-# Pass 2: stop & disable loaded units, enforcing documented systemd exit codes
+# Pass 2: stop & disable loaded units, separating persistent vs transient units cleanly
 for u in tier0-marimo-workbench.service tier0-openbb-finos-16902.service tier0-finos-bridge-16902.service; do
   if [[ "${unit_load_map[$u]}" == "not-found" ]]; then
     continue
@@ -548,44 +672,79 @@ for u in tier0-marimo-workbench.service tier0-openbb-finos-16902.service tier0-f
 
   en_rc=0
   en_state="$(systemctl --user is-enabled "$u" 2>&1)" || en_rc=$?
-  case "$en_state" in
-    enabled)
-      test "$en_rc" -eq 0
-      systemctl --user disable "$u"
-      ;;
-    enabled-runtime)
-      test "$en_rc" -eq 0
-      systemctl --user disable --runtime "$u"
-      ;;
-    disabled|linked|linked-runtime)
-      test "$en_rc" -eq 1
-      ;;
-    static|indirect|generated|alias)
-      test "$en_rc" -eq 0
-      ;;
-    transient)
-      if [[ "$en_rc" -ne 0 && "$en_rc" -ne 1 ]]; then
-        echo "ABORT: unexpected is-enabled transient rc=$en_rc for $u" >&2
+  if [[ "$u" == "tier0-marimo-workbench.service" ]]; then
+    case "$en_state" in
+      enabled)
+        test "$en_rc" -eq 0
+        systemctl --user disable "$u"
+        ;;
+      enabled-runtime)
+        test "$en_rc" -eq 0
+        systemctl --user disable --runtime "$u"
+        ;;
+      disabled|linked|linked-runtime)
+        test "$en_rc" -eq 1
+        ;;
+      static|indirect|generated|alias)
+        test "$en_rc" -eq 0
+        ;;
+      *)
+        echo "ABORT: unexpected is-enabled state '$en_state' (rc=$en_rc) for persistent $u" >&2
         exit 1
-      fi
-      ;;
-    *)
-      echo "ABORT: unexpected is-enabled state '$en_state' (rc=$en_rc) for $u" >&2
-      exit 1
-      ;;
-  esac
+        ;;
+    esac
 
-  post_act_rc=0
-  post_act="$(systemctl --user is-active "$u" 2>&1)" || post_act_rc=$?
-  if [[ "$post_act_rc" -ne 3 || "$post_act" != "inactive" ]]; then
-    echo "ABORT: post-stop is-active failed for $u (rc=$post_act_rc state=$post_act)" >&2
-    exit 1
-  fi
-  post_show_rc=0
-  post_show="$(systemctl --user show -p ActiveState --value "$u" 2>&1)" || post_show_rc=$?
-  if [[ "$post_show_rc" -ne 0 || "$post_show" != "inactive" ]]; then
-    echo "ABORT: post-stop ActiveState check failed for $u (rc=$post_show_rc state=$post_show)" >&2
-    exit 1
+    post_act_rc=0
+    post_act="$(systemctl --user is-active "$u" 2>&1)" || post_act_rc=$?
+    if [[ "$post_act_rc" -ne 3 || "$post_act" != "inactive" ]]; then
+      echo "ABORT: post-stop is-active failed for $u (rc=$post_act_rc state=$post_act)" >&2
+      exit 1
+    fi
+    post_show_rc=0
+    post_show="$(systemctl --user show -p ActiveState --value "$u" 2>&1)" || post_show_rc=$?
+    if [[ "$post_show_rc" -ne 0 || "$post_show" != "inactive" ]]; then
+      echo "ABORT: post-stop ActiveState check failed for $u (rc=$post_show_rc state=$post_show)" >&2
+      exit 1
+    fi
+  else
+    # Transient systemd-run units may remain transient (rc 0 or 1) or be garbage-collected (not-found rc 4) once stopped
+    case "$en_state" in
+      transient)
+        if [[ "$en_rc" -ne 0 && "$en_rc" -ne 1 ]]; then
+          echo "ABORT: unexpected is-enabled transient rc=$en_rc for $u" >&2
+          exit 1
+        fi
+        ;;
+      not-found)
+        if [[ "$en_rc" -ne 4 ]]; then
+          echo "ABORT: unexpected is-enabled not-found rc=$en_rc for $u" >&2
+          exit 1
+        fi
+        ;;
+      *)
+        echo "ABORT: unexpected is-enabled state '$en_state' (rc=$en_rc) for transient $u" >&2
+        exit 1
+        ;;
+    esac
+
+    post_act_rc=0
+    post_act="$(systemctl --user is-active "$u" 2>&1)" || post_act_rc=$?
+    post_show_rc=0
+    post_show="$(systemctl --user show -p ActiveState --value "$u" 2>&1)" || post_show_rc=$?
+    post_load_rc=0
+    post_load="$(systemctl --user show -p LoadState --value "$u" 2>&1)" || post_load_rc=$?
+    if [[ "$post_show_rc" -ne 0 || "$post_show" != "inactive" || "$post_load_rc" -ne 0 ]]; then
+      echo "ABORT: post-stop state check failed for $u (act_show=$post_show/$post_show_rc load_rc=$post_load_rc)" >&2
+      exit 1
+    fi
+    if [[ "$post_act_rc" -eq 3 && "$post_act" == "inactive" ]]; then
+      :
+    elif [[ "$post_act_rc" -eq 4 && "$post_act" == "inactive" && "$post_load" == "not-found" ]]; then
+      :
+    else
+      echo "ABORT: post-stop transient check failed for $u (rc=$post_act_rc state=$post_act load=$post_load)" >&2
+      exit 1
+    fi
   fi
 done
 
@@ -638,7 +797,7 @@ echo "ROLLED BACK: tier0-marimo-workbench.service active and serving HTTP 200 on
 ## Step 3 — Fast-Forward WSL `$HOME/noesis` to Signed `origin/main` [WSL]
 
 **Host:** WSL2  
-**Note:** `origin/main` commits carry GitHub's web-flow GPG signature (`B5690EEEBB952194`). Before fast-forwarding or touching `$HOME/noesis/.venv`, verify clean working tree, `main` branch, ancestry (`PREV_SHA` -> `TARGET_SHA`), **GitHub commit verification (`verified == true`)**, and **`TARGET_SHA:src/tier0_sota/risk.py` SHA-256** (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`). Note that `tier0-live-supervisor.service` runs out of its isolated release `.venv` (`20261201T034403Z-d079b85d3ee8/.venv`); however, because PAPER workers share `$HOME/noesis/.venv`, if `pyproject.toml` or `uv.lock` changed, both apply AND rollback fail closed unless `OWNER_APPROVED_UV_SYNC=1` is explicitly exported inside a quiet window with non-live PAPER workers stopped.
+**Note:** `origin/main` commits carry GitHub's web-flow GPG signature (`B5690EEEBB952194`). Before fast-forwarding or touching `$HOME/noesis/.venv`, verify clean working tree, `main` branch, ancestry (`PREV_SHA` -> `TARGET_SHA`), **GitHub commit verification (`verified == true`)**, and **`TARGET_SHA:src/tier0_sota/risk.py` SHA-256** (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`). If `tier0-live-supervisor.service` runs in `fnox_wrapper` mode (`SUP_MODE=fnox_wrapper`), it resolves Python from `$HOME/noesis/.venv`; therefore, whenever `pyproject.toml` or `uv.lock` changes, BOTH Step 3 apply AND rollback **fail closed** unless `SUP_MODE == "direct_venv"`, `$HOME/noesis/.venv` is verified unshared with `SUP_EXE`, AND `OWNER_APPROVED_UV_SYNC=1` is exported during a quiet window.
 
 ### Inspect & Fast-Forward
 
@@ -683,10 +842,21 @@ if [[ "$target_risk_sha" != "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f
 fi
 
 lock_diff="$(git -C "$HOME/noesis" diff --name-only "$PREV_SHA" "$TARGET_SHA" -- pyproject.toml uv.lock)"
-if [[ -n "$lock_diff" && "${OWNER_APPROVED_UV_SYNC:-0}" != "1" ]]; then
-  echo "ABORT: pyproject.toml/uv.lock changed ($lock_diff)." >&2
-  echo "Stop non-live PAPER units during a quiet window (tier0-live-supervisor uses isolated release .venv) and re-run with OWNER_APPROVED_UV_SYNC=1." >&2
-  exit 1
+if [[ -n "$lock_diff" ]]; then
+  if [[ "${SUP_MODE:-}" != "direct_venv" ]]; then
+    echo "ABORT: pyproject.toml/uv.lock changed ($lock_diff) while SUP_MODE=${SUP_MODE:-unknown} shares $HOME/noesis/.venv with tier0-live-supervisor." >&2
+    exit 1
+  fi
+  noesis_py_real="$(readlink -f "$HOME/noesis/.venv/bin/python" || true)"
+  sup_py_real="$(readlink -f "${SUP_EXE:-}" || true)"
+  if [[ -z "$sup_py_real" || "$noesis_py_real" == "$sup_py_real" ]]; then
+    echo "ABORT: $HOME/noesis/.venv matches running supervisor exe; refusing uv sync." >&2
+    exit 1
+  fi
+  if [[ "${OWNER_APPROVED_UV_SYNC:-0}" != "1" ]]; then
+    echo "ABORT: pyproject.toml/uv.lock changed ($lock_diff); stop non-live PAPER units during quiet window and re-run with OWNER_APPROVED_UV_SYNC=1." >&2
+    exit 1
+  fi
 fi
 
 {
@@ -724,6 +894,8 @@ if [[ "$-" == *x* ]]; then
   exit 1
 fi
 # shellcheck source=/dev/null
+source "$BACKUP_DIR/rollout_meta.env"
+# shellcheck source=/dev/null
 source "$BACKUP_DIR/repo_state.env"
 
 branch_name="$(git -C "$HOME/noesis" rev-parse --abbrev-ref HEAD)"
@@ -745,9 +917,21 @@ if [[ "$cur_sha" != "$TARGET_SHA" ]]; then
 fi
 
 rollback_lock_diff="$(git -C "$HOME/noesis" diff --name-only "$PREV_SHA" HEAD -- pyproject.toml uv.lock)"
-if [[ ( "${SYNC_APPLIED:-0}" == "1" || -n "$rollback_lock_diff" ) && "${OWNER_APPROVED_UV_SYNC:-0}" != "1" ]]; then
-  echo "ABORT: rolling back past pyproject.toml/uv.lock change requires quiet window + OWNER_APPROVED_UV_SYNC=1." >&2
-  exit 1
+if [[ "${SYNC_APPLIED:-0}" == "1" || -n "$rollback_lock_diff" ]]; then
+  if [[ "${SUP_MODE:-}" != "direct_venv" ]]; then
+    echo "ABORT: rolling back past pyproject.toml/uv.lock change while SUP_MODE=${SUP_MODE:-unknown} shares $HOME/noesis/.venv is forbidden." >&2
+    exit 1
+  fi
+  noesis_py_real="$(readlink -f "$HOME/noesis/.venv/bin/python" || true)"
+  sup_py_real="$(readlink -f "${SUP_EXE:-}" || true)"
+  if [[ -z "$sup_py_real" || "$noesis_py_real" == "$sup_py_real" ]]; then
+    echo "ABORT: $HOME/noesis/.venv matches running supervisor exe; refusing rollback uv sync." >&2
+    exit 1
+  fi
+  if [[ "${OWNER_APPROVED_UV_SYNC:-0}" != "1" ]]; then
+    echo "ABORT: rolling back past pyproject.toml/uv.lock change requires quiet window + OWNER_APPROVED_UV_SYNC=1." >&2
+    exit 1
+  fi
 fi
 
 git -C "$HOME/noesis" merge-base --is-ancestor "$PREV_SHA" HEAD
@@ -1116,14 +1300,20 @@ fi
 # shellcheck source=/dev/null
 source "$BACKUP_DIR/rollout_meta.env"
 
-# Filter docker inspect in memory immediately so Config.Env never touches disk
-containers_raw="$(docker inspect docker-telemetry-exporter-1 docker-grafana-1)"
-jq -se '
+# Filter docker inspect strictly via pipeline so Config.Env never touches disk or bash here-strings
+redacted_containers="$(docker inspect docker-telemetry-exporter-1 docker-grafana-1 | jq -c '
+  if (type == "array" and length == 2) then
+    [.[] | {Name, Image, ConfigImage: .Config.Image, Status: .State.Status, Health: (.State.Health.Status? // null)}]
+  else
+    error("expected 2 containers")
+  end
+')"
+printf '%s\n' "$redacted_containers" | jq -se '
   length == 1
   and (.[0] | type == "array" and length == 2)
-  and ([.[0][] | {Name, Image, ConfigImage: .Config.Image, Status: .State.Status, Health: (.State.Health.Status? // null)}] | length == 2)
-' <<<"$containers_raw" >/dev/null
-jq '[.[] | {Name, Image, ConfigImage: .Config.Image, Status: .State.Status, Health: (.State.Health.Status? // null)}]' <<<"$containers_raw" > "$BACKUP_DIR/containers_before.json"
+  and ([.[0][] | .Name] | sort == ["/docker-grafana-1", "/docker-telemetry-exporter-1"])
+' >/dev/null
+printf '%s\n' "$redacted_containers" | jq '.' > "$BACKUP_DIR/containers_before.json"
 chmod 600 "$BACKUP_DIR/containers_before.json"
 
 "$HOME/noesis/.venv/bin/python" -I - "$HOME/noesis/docker/compose.sota.yml" "$HOME/noesis/docker/otel-collector-config.yaml" <<'PY'
@@ -1164,6 +1354,8 @@ if [[ "$-" == *x* ]]; then
   echo "ABORT: disable shell xtrace (set +x)" >&2
   exit 1
 fi
+# shellcheck source=/dev/null
+source "$BACKUP_DIR/rollout_meta.env"
 # shellcheck source=/dev/null
 source "$BACKUP_DIR/rollout_meta.env"
 # shellcheck source=/dev/null
@@ -1254,7 +1446,7 @@ install -m 0444 "$script_src" "${snap_dir}/preflight_resume.sh"
 
 python3 -I -S - "$snap_dir" "$TARGET_SHA" "$ROLLOUT_START_UTC" <<'PY'
 from datetime import datetime, timedelta, timezone
-import hashlib, json, os, sys
+import hashlib, json, os, re, sys
 
 snap_dir, target_sha, start_iso = sys.argv[1:4]
 now_utc = datetime.now(timezone.utc)
@@ -1493,9 +1685,7 @@ if (
     type(ibkr_cid) is not int
     or ibkr_cid <= 0
     or ibkr_cid == 97
-    or not ibkr_acct.startswith("DU")
-    or len(ibkr_acct) < 6
-    or not ibkr_acct[2:].isalnum()
+    or not re.fullmatch(r"DU[0-9A-Z]{4,14}", ibkr_acct, re.ASCII)
     or type(ibkr_native_cov) is not int
     or ibkr_native_cov < 0
     or type(ibkr_managed_cov) is not int
@@ -1556,6 +1746,8 @@ if [[ "$-" == *x* ]]; then
   echo "ABORT: disable shell xtrace (set +x)" >&2
   exit 1
 fi
+# shellcheck source=/dev/null
+source "$BACKUP_DIR/rollout_meta.env"
 # shellcheck source=/dev/null
 source "$BACKUP_DIR/rollout_meta.env"
 # shellcheck source=/dev/null
