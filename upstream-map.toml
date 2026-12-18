@@ -85,6 +85,17 @@ tv_ecosystem_firewall = [
   { repo = "louisnw01/lightweight-charts-python", license = "MIT", reason = "Desktop WebView/PyQt wrapper overlapping hosted L10 FINOS/OpenBB + tradingview/lightweight-charts v5" },
   { repo = "proprietary-tv-webhook-relays", license = "Proprietary-SaaS", reason = "External cloud relays (TradersPost/3Commas/CrossTrade/PickMyTrade/Autoview) violate SPDX OSI, loopback-only & semi_auto_confirmed=false" },
 ]
+pr_review_ecosystem_firewall = [
+  { repo = "The-PR-Agent/pr-agent", sha = "4cde855327df6ae430543c3a4f69e126844d9325", license = "MIT", reason = "Hard-pins forbidden litellm==1.110.1 and langfuse==4.18.0" },
+  { repo = "kodustech/kodus-ai", sha = "392803395d5699c69b8aa6f62669c9da21409e9e", license = "AGPL-3.0 + Proprietary-ee", reason = "Non-pure-OSI dual AGPL-3.0 + proprietary ee/ and 12,307-file microservice daemon stack" },
+  { repo = "steph-dove/klaussy-agents", sha = "f7127989e1c3a6c42f7fcf9e0ea7a3d184f0cb18", license = "FSL-1.1-MIT", reason = "Non-OSI source-available FSL-1.1-MIT license, custom hooks, and mcp<2 dependency conflict" },
+  { repo = "Agent-Field/pr-af", sha = "6668b32e1f646105bec54b6d64590b352b4444ec", license = "NOASSERTION (missing LICENSE)", reason = "No root LICENSE file, unpinned :latest control-plane daemon on 0.0.0.0:8080, and litellm" },
+  { repo = "seoes/proval", sha = "23894067eab99c696d06ea80eaee78212bc9176c", license = "AGPL-3.0", reason = "AGPL-3.0 viral copyleft, Bun webhook server/DB daemon, no Gemini support, and no GitHub Action" },
+  { repo = "block/review", sha = "a7e9c04cd8b5efd2d96f8d7f15f532a7884312a5", license = "Apache-2.0", reason = "Hard aaif-goose/goose dependency with no read-only sandbox and no GitHub Action (adapt Disprove+Judge pattern only)" },
+  { repo = "the-open-engine/zeroshot", sha = "b3e1ffb1d6381242cba90280f6d9dc90fb87221d", license = "MIT", reason = "3,403-file L3/L4 orchestrator duplicating stablyai/orca + Antigravity /swarm with 4N+5 runs per PR" },
+  { repo = "miracodeai/mira", sha = "96f89e319131a8cecf015c9fd55340ea79b3208e", license = "Apache-2.0", reason = "PyPI HTTP 404, no GitHub Action, heavy webhook/DB/OSV/UI overlap, and same-model voting only" },
+  { repo = "LegoX/LegoReview", sha = "2561ba6945e26b0cc7c0c5e0d38e6f4fb4a5b726", license = "Apache-2.0", reason = "Research fine-tuning harness depending on retired Harbor + LiteLLM proxy (not a PR reviewer)" },
+]
 forbidden_live_ports = [4001, 7496, 8798, 8796]
 forbidden_live_hosts = ["api.alpaca.markets"]
 allowed_paper_venues = ["IBKR_PAPER_4002", "ALPACA_PAPER_1000", "ALPACA_PAPER_200"]
@@ -188,30 +199,35 @@ rejected_overlaps = ["treeverse/lakeFS"]
 [files."src/tier0_sota/__init__.py"]
 how = "install"
 upstream = "nautilus_trader"
+adr = "ADR-0001"
 feature = "Package entrypoint"
 why = "Expose clean-room package metadata"
 
 [files."policy/live_surface.rego"]
 how = "integrate"
 upstream = "open-policy-agent/opa"
+adr = "ADR-0045"
 feature = "ADR-0045 live launch and stage-exit rules in Rego"
 why = "Evaluate the head launch data against the base commit's exit evidence"
 
 [files."policy/live_surface_test.rego"]
 how = "integrate"
 upstream = "open-policy-agent/opa"
+adr = "ADR-0045"
 feature = "OPA tests for the launch flags, limits, stage transitions and PR separation"
 why = "Exercise the policy against consistent states and individual violations"
 
 [files."policy/input.jq"]
 how = "integrate"
 upstream = "jqlang/jq"
+adr = "ADR-0045"
 feature = "Split the justfile into its top-level lines and every live-up recipe, and build a single JSON policy input from Git blobs"
 why = "Inspect proposed launch data without evaluating PR code"
 
 [files.".github/workflows/_pytest-shard.yml"]
 how = "integrate"
 upstream = "jerry-git/pytest-split"
+adr = "ADR-0032"
 secondary_upstreams = ["pytest-xdist", "actions/checkout", "step-security/harden-runner", "astral-sh/setup-uv", "jdx/mise-action", "actions/upload-artifact"]
 feature = "Reusable hosted pytest shard workflow pinning jerry-git/pytest-split==0.11.0 (MIT, --splitting-algorithm least_duration) with .test_durations, pytest-xdist worksteal, post-pytest sync_manifest.py --check, and JUnit XML upload"
 why = "Partitions the full hosted pytest suite cleanly across 5 independent runners via pinned OSI pytest-split with zero custom inline shard plugins"
@@ -219,12 +235,14 @@ why = "Partitions the full hosted pytest suite cleanly across 5 independent runn
 [files.".test_durations"]
 how = "integrate"
 upstream = "jerry-git/pytest-split"
+adr = "ADR-0032"
 feature = "Hosted CI per-node_id pytest duration table consumed by pytest-split==0.11.0 least_duration across 5 independent shards"
 why = "Feeds empirical hosted Linux runner timings directly into pytest-split to balance shard wall time under the 15-minute job cap"
 
 [files.".github/workflows/policy-gate.yml"]
 how = "integrate"
 upstream = "jdx/mise-action"
+adr = "ADR-0045"
 secondary_upstreams = ["actions/checkout", "step-security/harden-runner", "astral-sh/setup-uv", "open-policy-agent/opa"]
 feature = "Read-only advisory policy check on pull_request_target; tests the base policy with OPA and pytest (uv) before it judges the head"
 why = "Keep policy and input extraction anchored to the base commit"
@@ -232,18 +250,21 @@ why = "Keep policy and input extraction anchored to the base commit"
 [files."src/tier0_sota/risk.py"]
 how = "own-logic"
 upstream = "own-logic"
+adr = "ADR-0005"
 feature = "Exact Decimal Rule-612 stop <=2.00%, latched -1.50% breaker, >=10% exit reserve"
 why = "Immutable pure Decimal Rule-612 risk kernel (SHA-256 & Z3 UNSAT verified)"
 
 [files."src/tier0_sota/sizing.py"]
 how = "integrate"
 upstream = "decimal"
+adr = "ADR-0046"
 feature = "Pure fixed-trigger entry sizing and typed admission decisions"
 why = "Compose the immutable risk kernel under an explicit Decimal context without order-path imports"
 
 [files."src/tier0_sota/calibration.py"]
 how = "integrate"
 upstream = "decimal"
+adr = "ADR-0046"
 secondary_upstreams = ["hashlib", "exchange_calendars", "pandas_market_calendars"]
 feature = "Pre-wall empirical adverse-excursion sizing evidence and in-process admission"
 why = "Recompute canonical sample proofs against the engine's exchange clock and pinned holdout"
@@ -251,6 +272,7 @@ why = "Recompute canonical sample proofs against the engine's exchange clock and
 [files."src/tier0_sota/paper_jev_shadow_advisor.py"]
 how = "integrate"
 upstream = "decimal"
+adr = "ADR-0056"
 secondary_upstreams = ["hashlib"]
 feature = "Designated paper-lane JEV shadow calibration advisor (ADR-0048) with Track-1/Track-2 isolation, CPCV PBO/DSR promotion lock, duck-typed calibrator adapter, and pinned atomic JSONL receipt writer"
 why = "Pure-stdlib exact-Decimal paper-only shadow calibration, NO_TRADE abstention, and secret-scrubbed audit persistence without live order-path coupling"
@@ -258,6 +280,7 @@ why = "Pure-stdlib exact-Decimal paper-only shadow calibration, NO_TRADE abstent
 [files."src/tier0_sota/decision_quality_calibration.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0039"
 secondary_upstreams = ["skfolio", "hftbacktest", "statsmodels", "scipy", "mapie", "polars", "numpy"]
 feature = "Offline FIT-only decision-quality scorecard, ADR-0039 tier leverage ceilings with Empirical-Bayes research inputs, and shadow 24/5 preset contracts; historical TABLE2 rows report MANAGED_EXIT_UNAVAILABLE"
 why = "Scores synthetic fixtures through the pinned 6-gate harness and strict models while fencing historical TABLE2 rows against assumed-path fills until native engine fills exist"
@@ -265,6 +288,7 @@ why = "Scores synthetic fixtures through the pinned 6-gate harness and strict mo
 [files."src/tier0_sota/table2_event_enrichment.py"]
 how = "integrate"
 upstream = "polars"
+adr = "ADR-0044"
 secondary_upstreams = ["numpy"]
 feature = "Causal decision-time enrichment columns for Table-2 playback events, keyed on event_id: multi-timeframe votes, first-hint volume, quality tier, daily NATR, climax location, and the two-minute observed control price"
 why = "Adds decision-time columns to the single Table-2 exporter's events and creates none; reuses discovery's closed-bar frame and the scanner's tier and decisive scorers with no simulated exit or fill engine"
@@ -272,6 +296,7 @@ why = "Adds decision-time columns to the single Table-2 exporter's events and cr
 [files."src/tier0_sota/engine.py"]
 how = "integrate"
 upstream = "nautilus_trader"
+adr = "ADR-0016"
 secondary_upstreams = ["hftbacktest", "polars", "exchange_calendars", "pandas_market_calendars"]
 feature = "NautilusTrader v2 24/5 session protection, per-symbol non-noise min-trail & synthetic off-hours order-type SSOT, 4-tier progressive lossless trailing, rapid re-entry, flatten-first auto-reverse, TCA-calibrated FillModel/LatencyModel/bar_adaptive_high_low_ordering/liquidity_consumption venue builder & 1000rpm/3000rpm venue order-handle pacing"
 why = "Delegates backtest matching, microstructure fill/latency realism, risk pacing & LiveNode/SANDBOX parity directly to NautilusTrader v2"
@@ -279,6 +304,7 @@ why = "Delegates backtest matching, microstructure fill/latency realism, risk pa
 [files."src/tier0_sota/sim_modules.py"]
 how = "integrate"
 upstream = "nautilus_trader"
+adr = "ADR-0042"
 secondary_upstreams = ["polars", "pydantic", "exchange_calendars"]
 feature = "Four native NautilusTrader v2 US-equities SimulationModules (Reg SHO Rule 201 SSR uptick, LULD 5-min halt freeze & reopening-cross collar slippage, FINRA Rule 4560 daily short-borrow CTB accrual / locate caps / HTB recall buy-ins, PIT corporate actions split/reverse-split/cash-dividend continuity) plus coordinated UsEquitiesMicrostructureFillModel"
 why = "Realizes US-equities regulatory and microstructure constraints natively inside NautilusTrader v2 BacktestEngine and BacktestNode via SimulationModule and FillModel subclasses"
@@ -286,6 +312,7 @@ why = "Realizes US-equities regulatory and microstructure constraints natively i
 [files."src/tier0_sota/catalysts.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0043"
 secondary_upstreams = ["polars", "duckdb", "sqlglot"]
 feature = "Typed PIT & pre-wall-enforced catalyst schedule, upstream citation, pre-planned L/S incentive factor, unified schedule builder, DuckDB persistence & FINOS schedule payload (ADR-0043)"
 why = "Delegates schema validation, strict immutability, exact Decimal constraints & sqlglot-guarded DuckDB persistence to pinned upstreams with zero custom HTTP/LLM imports"
@@ -293,6 +320,7 @@ why = "Delegates schema validation, strict immutability, exact Decimal constrain
 [files."src/tier0_sota/catalyst_feeds.py"]
 how = "integrate"
 upstream = "polars"
+adr = "ADR-0043"
 secondary_upstreams = ["edgartools", "fredapi", "alpaca-py", "exchange_calendars", "pandas_market_calendars", "duckdb", "sqlglot", "pydantic"]
 feature = "Offline-first PIT catalyst & incentive feed adapters (IPO S-1/424B4/EFFECT + 180d XNYS lockups, expanded SEC forms & periodic windows, FDA PDUFA/AdCom/ClinicalTrials/openFDA + Stockbee FDA_EP, ALFRED macro vintages + macro-regime-detector, Federal Register/USASpending/Polymarket PIT odds, PEAD weekly candle FSM & Alpaca corp actions)"
 why = "Adapts converged OSI SDKs, exchange calendars and skill rubrics strictly over offline PIT Parquet/JSON/DuckDB stores with zero raw HTTP/sockets or banned libraries"
@@ -300,6 +328,7 @@ why = "Adapts converged OSI SDKs, exchange calendars and skill rubrics strictly 
 [files."src/tier0_sota/catalyst_research.py"]
 how = "integrate"
 upstream = "dspy"
+adr = "ADR-0043"
 secondary_upstreams = ["gepa", "inspect-ai", "xerj", "mcp", "omniroute", "pydantic"]
 feature = "Off-hot-path multi-model catalyst research operator (ml4t-research-operator + ml4t-agent-state-memory replay checkpoints, DSPy 3.5.0 + dspy.GEPA with disk cache disabled, OmniRoute :20128 routing), maintained XERJ :9200 768d RAG with zero-downtime _reindex/_aliases migration & ecosystem/peer resolution (ADR-0043)"
 why = "Delegates prompt reflection, safety evals, MCP stdio transport, and semantic memory to pinned OSI upstreams strictly off execution hot paths with zero raw HTTP/sockets in src/"
@@ -307,6 +336,7 @@ why = "Delegates prompt reflection, safety evals, MCP stdio transport, and seman
 [files."src/tier0_sota/discovery.py"]
 how = "integrate"
 upstream = "polars"
+adr = "ADR-0003"
 secondary_upstreams = ["exchange_calendars", "ml4t-engineer", "river", "ruptures", "stumpy-dev/stumpy", "scipy", "lightgbm", "catboost", "shap", "fredapi", "duckdb", "sqlglot", "edgartools", "skchange", "shapiq"]
 feature = "Causal PIT (<=2026-10-15, t_ns+60s, XNYS), sqlglot AST PIT DuckDB SQL guard, offline-first edgartools SEC & FRED vintages, skchange PELT/MovingWindow/CAPA regime anomalies, Sim/Live RVOL parity (compute_causal_session_rvol_frame matching scanner.py ToD U-shape & 09:30 auction exclusion), 5-tier extreme-mover taxonomy, per-symbol microstructure min_trailing_pct, LightGBM/CatBoost/SHAP ranker & shapiq k-SII order-2 interactions"
 why = "Delegates causal data transforms, PIT SQL AST validation, SEC/FRED vintages, calendar ops, drift, changepoint/anomaly detection, motif, early-mover calibration & GBDT+SHAP/shapiq attribution to pinned upstreams"
@@ -314,6 +344,7 @@ why = "Delegates causal data transforms, PIT SQL AST validation, SEC/FRED vintag
 [files."src/tier0_sota/research.py"]
 how = "integrate"
 upstream = "skfolio"
+adr = "ADR-0016"
 secondary_upstreams = ["clarabel", "hftbacktest", "ml4t-diagnostic", "arch", "statsmodels", "mlflow", "optuna", "nautilus_trader", "duckdb", "mapie", "doubleml"]
 feature = "6-gate statistical falsification (hftbacktest L1 markout min_l1_fills=16, 1x/2x costs, skfolio 8/3 CPCV 21 OOS paths >=16 with cpcv_min_samples=48 DISCARD_INSUFFICIENT_PATHS, DSR/PBO, Hansen SPA, raw-float Newey-West HAC Gate 6 vs HLZ-inspired Bonferroni hurdle), skfolio+Clarabel.rs portfolio optimization, MAPIE SplitConformalRegressor distribution-free excursion intervals (derived trails clipped to [floor, cap] with cap <=2.00%), DoubleML DoubleMLPLR temporally purged & session-clustered causal deconfounding (zero mypy in uv.lock) & Optuna/MLflow/NautilusTrader v2 calibration CLI"
 why = "Delegates validation gates, conformal UQ, convex portfolio sizing, Optuna/Nautilus calibration and experiment ledger strictly to pinned upstreams"
@@ -321,6 +352,7 @@ why = "Delegates validation gates, conformal UQ, convex portfolio sizing, Optuna
 [files."src/tier0_sota/provenance.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0028"
 secondary_upstreams = ["mlflow", "duckdb", "polars", "nautilus_trader", "hftbacktest", "skfolio"]
 feature = "Unified BacktestRunManifestV1 / ProvenanceBundleV1 Pydantic v2 provenance contracts, Nautilus ParquetDataCatalog directory fingerprinting, canonical manifests/dossiers/ writer, unified prewall_trial_ledger.jsonl cumulative K accounting, fail-loud MLflow 3 dataset/artifact lineage (mlflow.log_input + mlflow.log_artifact) & OSI DuckLake (MIT) AT (VERSION => n) snapshot ledger helper"
 why = "Delegates schema validation, dataset/artifact lineage, catalog fingerprinting and ACID time-travel snapshots strictly to pinned Pydantic v2, MLflow 3 and DuckDB/DuckLake upstreams"
@@ -328,12 +360,14 @@ why = "Delegates schema validation, dataset/artifact lineage, catalog fingerprin
 [files."src/tier0_sota/release_digest.py"]
 how = "integrate"
 upstream = "hashlib"
+adr = "ADR-0046"
 feature = "SHA-256 of the release source file manifest"
 why = "Read the files_sha256 defined by scripts/live_release.sh using the Python standard library"
 
 [files."src/tier0_sota/definitions.py"]
 how = "integrate"
 upstream = "dagster"
+adr = "ADR-0017"
 secondary_upstreams = ["systemd", "mlflow", "duckdb"]
 feature = "Upstream-native Dagster Definitions, 9-asset compounding graph (pre-wall PIT, risk SHA-256, Paper Farm snapshot, TV cockpit, shadow-replay TCA parity, frontier triggers incl. full prewall-lake subtree measurement, DuckLake 1.1 L1 ledger, starred landscape, L15 audit & Alertmanager :9093) & nonstop_compounding_loop_job timer contract"
 why = "Exposes a clean Dagster Definitions entrypoint and native schedule/job without duplicating scheduler/UI scaffolding"
@@ -341,6 +375,7 @@ why = "Exposes a clean Dagster Definitions entrypoint and native schedule/job wi
 [files."src/tier0_sota/live/__init__.py"]
 how = "integrate"
 upstream = "alpaca-py"
+adr = "ADR-0009"
 secondary_upstreams = ["nautilus_trader", "polars", "duckdb"]
 feature = "Live Paper Farm package entrypoint (paper_only=True)"
 why = "Exposes fail-closed Paper Farm, extreme-mover scanner, and performance adapters"
@@ -348,6 +383,7 @@ why = "Exposes fail-closed Paper Farm, extreme-mover scanner, and performance ad
 [files."src/tier0_sota/live/node_data.py"]
 how = "integrate"
 upstream = "nautilus_trader"
+adr = "ADR-0016"
 secondary_upstreams = ["polars", "exchange_calendars"]
 feature = "Pinned offline AAPL bar feed and exchange session date for the sandbox pilot"
 why = "Publish repo-built Equity and Bar records through InstrumentProvider and MarketDataClient using the recorded close times"
@@ -355,12 +391,14 @@ why = "Publish repo-built Equity and Bar records through InstrumentProvider and 
 [files."src/tier0_sota/live/node_pilot.py"]
 how = "integrate"
 upstream = "nautilus_trader"
+adr = "ADR-0016"
 feature = "Offline sandbox session and atomic receipt of reference fills, stop transitions and position intervals"
 why = "Compare BacktestEngine with LiveNode using native sandbox execution and the repo venue settings"
 
 [files."src/tier0_sota/live/scanner.py"]
 how = "integrate"
 upstream = "alpaca-py"
+adr = "ADR-0014"
 secondary_upstreams = ["polars", "edgartools"]
 feature = "Whole-market 24/5 extreme-mover scanner with per-symbol quote admission and signed diagnostic rankings (ADR-0053) (Alpaca SIP/BOATS + FINRA TRF Exchange.D block/carryover + OPRA UOA/GEX + news/corp-actions + offline-first edgartools PIT SEC catalysts + UV buildup), PIT-calibrated 5-tier taxonomy/min_trailing_pct & post-selection exchange/ETB lookup"
 why = "Uses official alpaca-py data/trading/option/news clients and offline-first causal edgartools SEC catalyst enrichment with zero banned libraries"
@@ -368,6 +406,7 @@ why = "Uses official alpaca-py data/trading/option/news clients and offline-firs
 [files."src/tier0_sota/live/ibkr_submitter.py"]
 how = "integrate"
 upstream = "nautilus_trader"
+adr = "ADR-0016"
 secondary_upstreams = ["duckdb"]
 feature = "Native NautilusTrader 2.0.0rc10 IBKR :4002 paper-only order submitter (client_id=101, DU* accounts, FORBIDDEN_LIVE_IBKR_PORTS refused), December 6 02:00 ET / FAQ 377201135 EARLY venue contract (LIMIT+DAY only, outsideRth omitted, armed synthetic collared exit or fail-closed refusal), session-independent routing (EARLY/OVERNIGHT/PRE_MARKET/AFTER_HOURS/RTH), LiveRiskEngineConfig(bypass=False, 50/s), ProtectiveExitRateBudget(3000/300), client_order_id idempotency, reconnect & unique execId fill reconciliation, and error 100/162/201/354/10311 telemetry"
 why = "Wires IBKR paper submission strictly through pinned NautilusTrader 2.0.0rc10 InteractiveBrokersExecutionClientConfig/Factory, LiveNode, and LiveRiskEngineConfig with zero custom broker wire protocols"
@@ -375,6 +414,7 @@ why = "Wires IBKR paper submission strictly through pinned NautilusTrader 2.0.0r
 [files."src/tier0_sota/live/paper_equity.py"]
 how = "integrate"
 upstream = "nautilus_trader"
+adr = "ADR-0046"
 secondary_upstreams = ["alpaca-py"]
 feature = "Lane-scoped paper equity observation time, source, cost coverage and risk sizing evidence"
 why = "Carries the NautilusTrader IBKR USD balance or alpaca-py account equity to a paper sizing receipt while the immutable risk kernel determines shares"
@@ -382,6 +422,7 @@ why = "Carries the NautilusTrader IBKR USD balance or alpaca-py account equity t
 [files."src/tier0_sota/live/paper_farm.py"]
 how = "integrate"
 upstream = "nautilus_trader"
+adr = "ADR-0009"
 secondary_upstreams = ["alpaca-py", "duckdb"]
 feature = "3-lane non-overlapping Alpaca Paper (ALPACA_PA1..PA3 1,000 rpm ALPACA_PAPER_1000 default via resolve_alpaca_paper_venue_profile(), explicit 200 rpm ALPACA_PAPER_200 opt-down via TIER0_ALPACA_RPM=200, and PaperFarmCoordinator backward-compatible 200 rpm fallback when both arg and env are unset) + IBKR :4002 (3000rpm) adapter, 4-session 24/5 lossless trailing presets (native TrailingStopOrderRequest vs collared STOP_LIMIT), NVDA->NVDS inverse hedge routing, isolated per-account DuckDB & ADR-0020 Stage-4 K3/K4/3-way restart reconciliation drills"
 why = "Delegates Paper Farm execution, native trailing order requests, NautilusTrader v2 RiskEngine/TradingState drills and isolated per-account telemetry to pinned upstreams"
@@ -389,6 +430,7 @@ why = "Delegates Paper Farm execution, native trailing order requests, NautilusT
 [files."src/tier0_sota/live/runner.py"]
 how = "integrate"
 upstream = "alpaca-py"
+adr = "ADR-0009"
 secondary_upstreams = ["duckdb", "pydantic"]
 feature = "Authenticated paper inventory, broker activity reconciliation, bidirectional TV-to-engine coordination manifest & SIP-to-TV staging"
 why = "Uses the native Trading API, per-account DuckDB transactions and the validated TV preset contract"
@@ -396,6 +438,7 @@ why = "Uses the native Trading API, per-account DuckDB transactions and the vali
 [files."src/tier0_sota/live/execution.py"]
 how = "integrate"
 upstream = "alpaca-py"
+adr = "ADR-0007"
 secondary_upstreams = ["duckdb", "nautilus_trader"]
 feature = "Paper-only SIP and BOATS trade stream supervision, zero-latency half-auto TV preset adoption, native OTO replacements, 4-session collared exits, climax auto-reverse (ETB/NVDS/SQQQ/SOXS) & 60s rapid re-entry"
 why = "Uses native market data streams and TradingClient order state with durable per-account protection decisions"
@@ -403,6 +446,7 @@ why = "Uses native market data streams and TradingClient order state with durabl
 [files."src/tier0_sota/live/performance.py"]
 how = "integrate"
 upstream = "polars"
+adr = "ADR-0019"
 secondary_upstreams = ["duckdb", "prometheus-client", "opentelemetry-sdk", "opentelemetry-exporter-otlp"]
 feature = "Paper Farm live performance & TCA manifest aggregator, FINOS/OpenBB JSON export & unitless OTel/Prometheus telemetry (combined equity, momentum top-score/RVOL/TRF/ignition/climax, profit-lock tier, fast-sell armed & active/stale staged alerts)"
 why = "Aggregates Paper Farm metrics and emits declarative JSON & OTel/Prometheus metrics without custom UI servers"
@@ -410,6 +454,7 @@ why = "Aggregates Paper Farm metrics and emits declarative JSON & OTel/Prometheu
 [files."src/tier0_sota/live/genai_model_labels.py"]
 how = "integrate"
 upstream = "re"
+adr = "ADR-0054"
 secondary_upstreams = ["opentelemetry-sdk", "prometheus-client"]
 feature = "Pure-stdlib canonical GenAI model-family allowlist and low-cardinality label normalization SSOT shared by tier0_sota.live.performance and evals.prompt_cache_bank"
 why = "Enforces bounded low-cardinality OTel/Prometheus GenAI model attributes using only the Python standard library so isolated src/-only trees and frozen live releases have zero dependency on evals/"
@@ -417,6 +462,7 @@ why = "Enforces bounded low-cardinality OTel/Prometheus GenAI model attributes u
 [files."src/tier0_sota/live/tca_parity.py"]
 how = "integrate"
 upstream = "nautilus_trader"
+adr = "ADR-0045"
 secondary_upstreams = ["duckdb", "polars", "pydantic", "alpaca-py", "mlflow"]
 feature = "NautilusTrader v2 shadow replay and stratified TCA calibration, signed Alpaca activity reconciliation by origin, and advisory ADR-0045 evidence via MlflowClient"
 why = "Compare fills with simulation, distinguish short borrow from account costs, and verify scoped ledger receipts and native artifact readback without publishing raw activities or changing order eligibility"
@@ -424,6 +470,7 @@ why = "Compare fills with simulation, distinguish short borrow from account cost
 [files."src/tier0_sota/live/compounding_feedback.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0041"
 secondary_upstreams = ["duckdb"]
 feature = "Closed-loop operational bleed-quarantine, session-calibrated BE+fee floor resolver & counterfactual policy engine (tier0.compounding-feedback-policy.v1) synthesizing read-only Paper/Live performance & TCA ledgers strictly as post-wall observational execution controls"
 why = "Delegates strict policy schema validation to Pydantic v2 and reads per-lane DuckDB execution stats fail-closed while keeping pre-wall backtest training strictly isolated"
@@ -431,6 +478,7 @@ why = "Delegates strict policy schema validation to Pydantic v2 and reads per-la
 [files."src/tier0_sota/live/merit.py"]
 how = "integrate"
 upstream = "duckdb"
+adr = "ADR-0029"
 secondary_upstreams = ["pydantic", "exchange_calendars"]
 feature = "Tier-3 Key A per-leg (LONG/SHORT) paper-merit record, latched demotion and capital ladder from read-only DuckDB ledger snapshots, the pre-wall dossier and drill/reconciliation receipts (wired to execution.py::evaluate_live_tier3_leg_merit and runner.py::run_live_tier3_status / just live-tier3)"
 why = "Reads each paper ledger once into a private read-only DuckDB snapshot (SHA-256 of the evaluated bytes) and validates the record with Pydantic v2 models; XNYS session days from exchange_calendars; no broker call, no network"
@@ -438,6 +486,7 @@ why = "Reads each paper ledger once into a private read-only DuckDB snapshot (SH
 [files."src/tier0_sota/live/stage_manifest.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0045"
 secondary_upstreams = ["hashlib"]
 feature = "Packaged ADR-0045 stage manifest contract (LiveE2EStageManifest, StageContract, STAGES) and fail-closed ADR-0046 scan_code_digest provenance resolver built on release_digest.release_code_digest"
 why = "Packages the strict Pydantic v2 stage contract and release/scan SHA-256 resolver inside src/ for both editable checkouts and frozen live releases"
@@ -445,6 +494,7 @@ why = "Packages the strict Pydantic v2 stage contract and release/scan SHA-256 r
 [files."src/tier0_sota/live/ranking_contract.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0053"
 secondary_upstreams = ["hashlib"]
 feature = "Shared fail-closed ranking contract (tier0.ranking-contract.v1) for the scanner, the publisher and the reader: source-stamped scan and observer clock evidence with a 180 s source and a 60 s publication ceiling decided from proven age bounds, attributable closed-bar finality per 1m/5m/15m/1h/1D slot with a five-slot inventory, calibration-pin applicability per side, canonical symbol identity, the complete disarm union and per-symbol eligibility over one scan pair, and the TV alert event id"
 why = "Holds clock observations, clock-offset evidence and symbol identity as strict frozen Pydantic v2 dataclasses (ConfigDict(strict=True, extra=\"forbid\")), derives every digest with hashlib SHA-256 and reuses stage_manifest for the scan and release code digest; no broker call, no network and no lake read"
@@ -452,6 +502,7 @@ why = "Holds clock observations, clock-offset evidence and symbol identity as st
 [files."src/tier0_sota/live/protection_gap_sampler.py"]
 how = "integrate"
 upstream = "duckdb"
+adr = "ADR-0045"
 secondary_upstreams = ["pydantic", "hashlib"]
 feature = "Standalone read-only T2 <=5s lossless_coverage_manifest.json gap-history sampler and fail-closed C1-C8/R13 20:00 ET handover verifier emitting append-only JSONL traces and atomic SHA-256 observation receipts (0 broker calls)"
 why = "Reads lane manifests and private temporary read-only DuckDB snapshots without write-locking the supervisor and validates artifact evidence against Pydantic v2 stage_manifest.Evidence"
@@ -459,6 +510,7 @@ why = "Reads lane manifests and private temporary read-only DuckDB snapshots wit
 [files."src/tier0_sota/live/workflow_manifest.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0041"
 secondary_upstreams = ["nautilus_trader", "duckdb"]
 feature = "Unified 1000 RPM Lossless Workflow Manifest (tier0.1000rpm-lossless-workflow.v1) synthesizing 4-lane RPM budgets/reserves, BE+fee + 4-tier auto gain protection, native vs synthetic coverage, BOATS/SIP feed deltas, and ADR-0029 Tier 1-3 state fail-closed from local Disk-Z manifests and risk.py SHA-256"
 why = "Delegates strict contract validation to Pydantic v2 (ConfigDict(extra=\"forbid\")) and reads only local Disk-Z JSONs and engine.py/risk.py SSOT with zero network or broker calls"
@@ -466,6 +518,7 @@ why = "Delegates strict contract validation to Pydantic v2 (ConfigDict(extra=\"f
 [files."src/tier0_sota/live/xs_ranker.py"]
 how = "integrate"
 upstream = "polars"
+adr = "ADR-0014"
 secondary_upstreams = ["duckdb", "pydantic"]
 feature = "Vectorized Polars and DuckDB cross-sectional ranker (Item 717 / locked H128 anti-chase orientation) emitting all 6 owner-required alert fields (daily_change_pct, ret_from_open_pct, upper_wick_frac, xs_pct_rank_1m, xs_pct_rank_sec, xs_rank_jump) with numerical parity (<1e-9), average-rank tie handling, min-cohort fail-closed gating, and order_eligible=False"
 why = "Delegates cross-sectional window ranking and strict schema validation to pinned Polars, DuckDB, and Pydantic v2 upstreams strictly off the execution order path"
@@ -473,6 +526,7 @@ why = "Delegates cross-sectional window ranking and strict schema validation to 
 [files."src/tier0_sota/live/all_market_sector_ranker.py"]
 how = "integrate"
 upstream = "polars"
+adr = "ADR-0052"
 secondary_upstreams = ["duckdb", "pyarrow", "pydantic"]
 feature = "All-Market 5-Pillar Quant & 11-GICS Sector Rotation Ranker (tier0.all-market-sector-rank.v1) with deterministic SEC 4-digit SIC -> 11 GICS sector mapping, direct ETF recognition, Polars/DuckDB SQL exact parity (<1e-9), locked H128 anti-chase ceiling, observed versus proxy AVWAP and offline scenario cohorts (ADR-0052 and ADR-0053), offline only, no ranking-derived action or display, order_eligible=False"
 why = "Delegates vectorized cross-sector window ranking, SQL parity verification, atomic Parquet persistence, and Pydantic v2 schema validation to pinned OSI upstreams strictly off the execution order path"
@@ -480,6 +534,7 @@ why = "Delegates vectorized cross-sector window ranking, SQL parity verification
 [files."src/tier0_sota/live/conformal_sector_risk.py"]
 how = "integrate"
 upstream = "mapie"
+adr = "ADR-0054"
 secondary_upstreams = ["skfolio", "arch", "scikit-learn", "polars", "duckdb"]
 feature = "Causal MAPIE 1.6.0 SplitConformalRegressor with canonical SHA-256 JSON replay, TimeSeriesRegressor ACI with BlockBootstrap and offline four-arm shadow ablation through FIT_CUTOFF_UTC (2026-10-01T23:59:59Z). Shrink-only 11-GICS sizing uses skfolio HierarchicalRiskParity and arch one-step GARCH(1,1) variance with Polars/DuckDB exact Decimal gross and return parity (atol <= 1e-12). Advisory only, order_eligible=False"
 why = "Pinned upstreams provide split and sequential prediction intervals, block resampling, sector budgets, variance forecasts and independent aggregate checks. The offline comparison separates bounded coverage from unconditional ACI coverage and has no execution path."
@@ -487,6 +542,7 @@ why = "Pinned upstreams provide split and sequential prediction intervals, block
 [files."src/tier0_sota/live/alert_pregate.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0050"
 secondary_upstreams = ["decimal"]
 feature = "14-field prospective PAPER schema bridge (AlertTelemetryPacketV3) and fail-closed $0-token dual-mode DetPreGate (prewall_pit <= 2026-10-01 vs prospective_paper >= 2026-12-01) unconditionally hard-blocking the Oct 2-15 sealed holdout with SEC straight-debt/WKSI exemptions and order_eligible=False"
 why = "Delegates strict telemetry validation and exact Decimal risk/drawdown boundary checks to Pydantic v2 and stdlib Decimal before any off-hot-path semantic classifier runs"
@@ -494,6 +550,7 @@ why = "Delegates strict telemetry validation and exact Decimal risk/drawdown bou
 [files."src/tier0_sota/live/after_alert_manifest.py"]
 how = "integrate"
 upstream = "duckdb/ducklake"
+adr = "ADR-0028"
 secondary_upstreams = ["pydantic", "polars", "duckdb"]
 feature = "Unified tier0.after-alert-performance-live-rank.v1 atomic JSON+Parquet manifest joining shared-gate live symbol rank, PR #374 watched.sqlite3 alert identity, live open-alert MTM bps, and DuckLake 1.1 ACID AT (VERSION => n) rolling mature after-alert scorecard"
 why = "Delegates schema validation, Parquet serialization, and ACID time-travel snapshots strictly to pinned Pydantic v2, Polars, DuckDB, and graduated L1 DuckLake 1.1"
@@ -501,6 +558,7 @@ why = "Delegates schema validation, Parquet serialization, and ACID time-travel 
 [files."src/tier0_sota/live/sip_outcome_grader.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0050"
 secondary_upstreams = ["decimal"]
 feature = "Strict-causal SIP post-alert forward outcome grader (+5m/+15m/+60m) enforcing bar_ts > alert_ts, America/New_York 16:00 RTH clamp across EDT/EST, exact Decimal returns and profit factor (gross_loss==0 -> None), pre-wall > 2026-09-24 right-censoring, and unconditional Oct 2-15 sealed holdout rejection"
 why = "Computes exact Decimal post-alert outcome cohorts with stdlib zoneinfo/bisect/Decimal and Pydantic v2 models without network or broker dependencies"
@@ -508,6 +566,7 @@ why = "Computes exact Decimal post-alert outcome cohorts with stdlib zoneinfo/bi
 [files."src/tier0_sota/live/durable_alert_grader.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0050"
 secondary_upstreams = ["sqlite3"]
 feature = "Durable SQLite WAL crash-recovery idempotent batch alert grader pinned to frozen R5 SHA-256 (0f8160b7...) with $0-token DetPreGate short-circuit, zero duplicate classifier calls on resume, order_eligible=False, and zero LLM SDK imports inside src/tier0_sota/live/"
 why = "Provides crash-recoverable off-hot-path post-alert grading checkpoints on stdlib sqlite3 WAL and Pydantic v2 while obeying the no-llm-on-execution-hot-path AST boundary"
@@ -515,6 +574,7 @@ why = "Provides crash-recoverable off-hot-path post-alert grading checkpoints on
 [files."src/tier0_sota/live/alert_after_manifest.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0050"
 secondary_upstreams = ["polars", "decimal"]
 feature = "Unified tier0.alert-after-performance-manifest.v1 JSON and Polars Parquet export builder combining DetPreGate, DurableAlertBatchGrader (Frozen R5), and strict-causal SipOutcomeGrader with MFE/MAE, reversal timing, 10:1 false-positive audit, delay/venue attribution, Oct 2-15 holdout hard-block, order_eligible=False, and zero custom HTTP server"
 why = "Delegates typed manifest contracts, exact Decimal excursion/PF arithmetic, and local synthetic Parquet serialization directly to pinned Pydantic v2, Polars, and stdlib Decimal"
@@ -522,6 +582,7 @@ why = "Delegates typed manifest contracts, exact Decimal excursion/PF arithmetic
 [files."scripts/run_wsl_24x5_daemon.py"]
 how = "integrate"
 upstream = "polars"
+adr = "ADR-0017"
 secondary_upstreams = ["duckdb", "pydantic"]
 feature = "Single-shot (--once) WSL-native 24/5 advisory daemon verifying immutable risk.py SHA-256 and LIVE_EXECUTION_ENABLED=false, running Polars/DuckDB XS-ranker parity, DetPreGate, SIP forward grader, and durable batch grader, and atomically writing wsl_24x5_daemon_manifest.json with zero Mac dependency"
 why = "Drives deterministic offline/local WSL2 24/5 advisory cycles via native systemd timer with zero polling loops and zero Mac SSH dependency"
@@ -529,18 +590,21 @@ why = "Drives deterministic offline/local WSL2 24/5 advisory cycles via native s
 [files."ops/systemd/tier0-wsl-24x5-daemon.service"]
 how = "integrate"
 upstream = "systemd"
+adr = "ADR-0017"
 feature = "Loopback/ext4-only WSL2 user oneshot systemd service pinning WorkingDirectory=%h/noesis, PYTHONPATH=%h/noesis/src, LIVE_EXECUTION_ENABLED=false, Nice=19, and thread caps=1"
 why = "Delegates single-shot WSL-native 24/5 advisory daemon execution and resource caps directly to native OS systemd"
 
 [files."ops/systemd/tier0-wsl-24x5-daemon.timer"]
 how = "integrate"
 upstream = "systemd"
+adr = "ADR-0017"
 feature = "Loopback/ext4-only WSL2 user 60s systemd timer scheduling tier0-wsl-24x5-daemon.service"
 why = "Drives WSL-native 24/5 advisory daemon cadence natively via systemd timers instead of Python polling loops"
 
 [files."src/tier0_sota/tv/__init__.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0010"
 secondary_upstreams = ["nautilus_trader"]
 feature = "TradingView Pine v6 display-only alert bridge & Half-Auto ticket package entrypoint"
 why = "Re-exports Pydantic v2 validated TvAlertV1 bridge and staged ticket helpers"
@@ -548,6 +612,7 @@ why = "Re-exports Pydantic v2 validated TvAlertV1 bridge and staged ticket helpe
 [files."src/tier0_sota/tv/bridge.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0010"
 secondary_upstreams = ["nautilus_trader", "duckdb"]
 feature = "Fail-closed TradingView Pine v6 alert contract (TvAlertV1, semi_auto_confirmed=False), 30-column DuckDB+Parquet audit archival (prune_and_archive_staged_presets), 4-session preset enrichment & live endpoint refusal"
 why = "Delegates schema validation directly to Pydantic v2 instead of hand-patched validators"
@@ -555,6 +620,7 @@ why = "Delegates schema validation directly to Pydantic v2 instead of hand-patch
 [files."src/tier0_sota/tv/audit_status.py"]
 how = "integrate"
 upstream = "duckdb"
+adr = "ADR-0010"
 secondary_upstreams = ["mcp"]
 feature = "Content-free TV bridge audit-store status (tier0.tv-bridge-audit-status.v1) for the read-only MCP entry"
 why = "Reads the bridge's own DuckDB audit store read-only through information_schema and fixed SELECTs and returns counts under fixed labels, never stored text"
@@ -562,6 +628,7 @@ why = "Reads the bridge's own DuckDB audit store read-only through information_s
 [files."src/tier0_sota/tv/publisher.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0050"
 secondary_upstreams = ["duckdb"]
 feature = "Governed TradingView publication from a single scanner generation"
 why = "Pydantic validates the display and preview contracts. DuckDB transactions bind publication bytes to receipts and first-seen event identities."
@@ -569,12 +636,14 @@ why = "Pydantic validates the display and preview contracts. DuckDB transactions
 [files."src/tier0_sota/tv/tickets.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0027"
 secondary_upstreams = ["nautilus_trader", "pinescript-mcp", "finos-workspace-plugins"]
 feature = "Extreme-mover Half-Auto staged ticket, unified 24/5 preset-setup automation (run_preset_setup_automation), 4-session non-noise min-trail Order Preset Pack with bridge BOATS/SIP 23x5 timing and Paper Farm RPM resolution (ADR-0053), exchange-qualified TV watchlist & official TV MCP sync payload/receipt, FINOS/OpenBB data contracts and current catalog links & Pine-synced compounding manifest generator"
 why = "Generates validated display-only order tickets, presets, watchlists, official TV MCP payloads & L10 native grid contracts (ag-grid) and links to deployed FINOS catalogs without CDP automation"
 [files."src/tier0_sota/tv/post_alert_sota_cockpit.py"]
 how = "integrate"
 upstream = "polars"
+adr = "ADR-0056"
 secondary_upstreams = ["duckdb", "pydantic", "pandas_market_calendars"]
 feature = "Read-only 5-tab SOTA post-alert performance, early meta-trend universe ranker, Rule-612 safety telemetry, pure-upstream TV catalog, and Track 1/2 midpoint shadow & legacy retirement scoreboard data engine backing the native Marimo Operate-mode cockpit"
 why = "Composes Polars, read-only locked-down DuckDB, Pydantic v2, and NYSE session calendars while delegating all Rule-612 risk math to immutable risk.py without custom HTML/JS or broker calls"
@@ -582,6 +651,7 @@ why = "Composes Polars, read-only locked-down DuckDB, Pydantic v2, and NYSE sess
 [files."src/tier0_sota/tv/upstream_vs_custom_ab.py"]
 how = "integrate"
 upstream = "scipy"
+adr = "ADR-0055"
 secondary_upstreams = ["numpy", "pydantic", "pandas_market_calendars", "pinescript-mcp"]
 feature = "Strict-PIT paired causal A/B pruning engine comparing pure-upstream TradingView signals against legacy custom proxies using clustered bootstrap, Wilson 95% CI, Bonferroni 2-track FWER, exact Decimal money math, and keyed HMAC-SHA256 replay verification"
 why = "Delegates statistical inference, NYSE 24x5 session calendars, and Pine built-in verification to pinned SciPy/NumPy/Pydantic/pandas_market_calendars/pinescript-mcp upstreams while keeping risk.py immutable"
@@ -589,6 +659,7 @@ why = "Delegates statistical inference, NYSE 24x5 session calendars, and Pine bu
 [files."src/tier0_sota/tv/tv_indicator_layout_manifest.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0055"
 secondary_upstreams = ["pinescript-mcp"]
 feature = "Machine-verifiable pure-upstream TradingView indicator-to-layout manifest and Pine v6 (ta/14) static auditor enforcing <150 LOC, <=16/64 plot slots, mtf_delays_ignition=false, 5 Screener Data Window plot contracts, and fail-closed risk.py immutability"
 why = "Enforces strict zero-self-invention admission verification against upstream-map.toml and MIT pinescript-mcp==0.7.7 catalogs with fail-closed paper-only and zero-CDP invariants"
@@ -596,6 +667,7 @@ why = "Enforces strict zero-self-invention admission verification against upstre
 [files."src/tier0_sota/tv/midpoint_passive_shadow.py"]
 how = "integrate"
 upstream = "hftbacktest"
+adr = "ADR-0055"
 secondary_upstreams = ["duckdb", "polars", "pandera", "pydantic", "numpy"]
 feature = "Opt-in Track-2 midpoint-passive (E2_MID_15S + B0) shadow telemetry adapter, Rust hftbacktest==2.4.4 L1 queue/latency passive GTX replay engine (sub-penny 0.0001 tick precision, RiskAdverse/PowerProb/LogProb queue models, IntpOrderLatency), Pandera Polars SIP schema gate, and locked-down DuckDB store with Track-1 fail-closed enforcement and sealed holdout firewall (paper_only=True, order_eligible=False)"
 why = "Delegates Track-2 passive midpoint queue/latency execution replay, DataFrame schema validation, and locked-down telemetry storage to pinned Rust hftbacktest, Pandera, Polars, DuckDB, Pydantic v2, and NumPy without mutating live/paper execution defaults"
@@ -603,6 +675,7 @@ why = "Delegates Track-2 passive midpoint queue/latency execution replay, DataFr
 [files."src/tier0_sota/tv/dec16_live_capture_adapter.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0055"
 secondary_upstreams = ["polars", "duckdb"]
 feature = "Wave 41D disjoint Dec 16 live capture adapter: Track-2 (< $10) early-ignition slot reservation and non-executable shadow presets, normalized paper TCA causal quote provenance audit, locked-down DuckDB + atomic Polars Parquet 10-field W39D NBBO/shadow sidecar with backward-compatible 30-col LEFT JOIN, and fail-closed read-only WSL 24x5 SQLite alert-ledger durability/pre-#398 regression guard (paper_only=True, order_eligible=False)"
 why = "Closes the three Dec 16 live capture gaps using strictly pinned Pydantic v2, Polars, DuckDB, and stdlib sqlite3/decimal without colliding with open PRs or mutating immutable risk.py"
@@ -610,6 +683,7 @@ why = "Closes the three Dec 16 live capture gaps using strictly pinned Pydantic 
 [files."src/tier0_sota/tv/turning_point_meta_trend_manifest.py"]
 how = "integrate"
 upstream = "pandera"
+adr = "ADR-0058"
 secondary_upstreams = ["polars", "duckdb", "pydantic", "river", "skchange", "pinescript-mcp"]
 feature = "Wave 48B pure-upstream TurningPointMetaTrendManifest strictly composing subsecond_ignition.py (river ADWIN + skchange PELT/CUSUM + Lee-Ready/CKS-OFI/VPIN/sweep + #468 early-RTH TOD Track 1/2 + SkchangeBackendStatus) and tv_indicator_layout_manifest.py (TradingView/ta/14, STD;VWAP, SVP, STD;Volume, STD;Volume%1Delta) with lazy Pandera Polars validation, 6 explicit TurningPointRegime states, post-decision-only MTF telemetry (mtf_delays_ignition=false), 5-scenario Rule-612 lossless order-preset routing via immutable risk.py, and UTC+ET sealed holdout firewall (paper_only=True, order_eligible=False)"
 why = "Unifies sub-second turning-point/one-sided-pressure detection, official TradingView upstream layout verification, and immutable Rule-612 scenario routing via pinned Pandera, Polars, DuckDB, Pydantic v2, river, and skchange with zero custom indicator re-invention"
@@ -617,6 +691,7 @@ why = "Unifies sub-second turning-point/one-sided-pressure detection, official T
 [files."src/tier0_sota/conviction.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0035"
 secondary_upstreams = ["polars", "nautilus_trader", "alpaca-py", "edgartools", "skfolio"]
 feature = "Typed tier0.conviction-universe-rank.v1 Pydantic v2 + exact Decimal bridge: strict PIT validator (sec_accepted_ns <= as_of_ns, <= 2026-10-15), active conviction ranking blended with live scanner score, Two-Stage Lossless Auto-Leverage Resolver (Stage 1 verified 2x/3x ETF proxy routing with beta-scaled trailing; Stage 2 vol-targeted margin with crash/regime de-levering <= 1.0x), and explicit financing + ETF variance-decay cost modeling for 6-gate falsification strictly bounded by immutable risk.py"
 why = "Bridges general research conviction into active 24/5 scanner ranking, TradingView watchlists, and falsified auto-leverage without duplicating risk kernel logic or violating PIT boundaries"
@@ -624,6 +699,7 @@ why = "Bridges general research conviction into active 24/5 scanner ranking, Tra
 [files."pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"]
 how = "build-on"
 upstream = "TradingView/ta/14"
+adr = "ADR-0055"
 secondary_upstreams = ["TradingView/TechnicalRating/3", "TradingView/RelativeValue/3", "PineCoders/Time/5", "STD;VWAP", "STD;Volume", "STD;Volume%1Delta", "STD;Relative%1Volume%1at%1Time", "STD;Technical%1Ratings"]
 feature = "Single canonical <150-LOC pure-upstream Pine v6 companion (13/16 plot slots, 9 inputs with i_show_card=false & i_plot_vwap=false, 5 Pine Screener Data Window columns, mtf_delays_ignition=false) enforcing Institutional 2-Pane Early-Ignition Readability"
 why = "Consolidates Wave 34 and Wave 38C onto official admitted TradingView/ta/14 + RelativeValue/3 + TechnicalRating/3 + PineCoders/Time/5 libraries with zero custom archetypes and zero duplicated Rule-612 risk math"
@@ -631,6 +707,7 @@ why = "Consolidates Wave 34 and Wave 38C onto official admitted TradingView/ta/1
 [files."scripts/run_nonstop_compounding_loop.py"]
 how = "integrate"
 upstream = "dagster"
+adr = "ADR-0002"
 secondary_upstreams = ["systemd", "optuna", "mlflow", "duckdb", "nautilus_trader", "fnox"]
 feature = "Single-tick (--once) fail-closed paper-only 3-stage compounding orchestrator driven strictly by native systemd timer + Dagster job (zero ad-hoc Python sleep loops, passive /proc/net/tcp live-port guard)"
 why = "Orchestrates pre-wall PIT calibration (tier0_sota.research), Dual-Flywheel reflection, and live 24/5 Paper/TV heartbeat without self-invented polling daemons"
@@ -638,6 +715,7 @@ why = "Orchestrates pre-wall PIT calibration (tier0_sota.research), Dual-Flywhee
 [files."scripts/run_early_mover_compounding.py"]
 how = "integrate"
 upstream = "optuna"
+adr = "ADR-0014"
 secondary_upstreams = ["mlflow", "polars", "alpaca-py", "nautilus_trader"]
 feature = "Pre-wall (<=2026-10-15) Optuna/MLflow/XERJ early-mover weight compounding & isolated out-of-sample recent-week NVDA premarket historical audit"
 why = "Delegates hyperparameter search, experiment tracking, and causal data frames strictly to pinned Optuna, MLflow, Polars, and alpaca-py upstreams"
@@ -645,6 +723,7 @@ why = "Delegates hyperparameter search, experiment tracking, and causal data fra
 [files."docker/systemd/tier0-compounding-loop.service"]
 how = "integrate"
 upstream = "systemd"
+adr = "ADR-0027"
 secondary_upstreams = ["fnox", "uv"]
 feature = "WSL2 native oneshot systemd unit executing single-tick paper-only compounding cycle under CPU/Memory bounds and passive live-port guard"
 why = "Delegates recurring process supervision and resource cgroups directly to native OS systemd"
@@ -652,12 +731,14 @@ why = "Delegates recurring process supervision and resource cgroups directly to 
 [files."docker/systemd/tier0-compounding-loop.timer"]
 how = "integrate"
 upstream = "systemd"
+adr = "ADR-0027"
 feature = "WSL2 native persistent 2h systemd timer driving tier0-compounding-loop.service"
 why = "Replaces ad-hoc Python infinite sleep loops with native OS systemd timer scheduling"
 
 [files."docker/systemd/tier0-live-supervisor.service"]
 how = "integrate"
 upstream = "systemd"
+adr = "ADR-0045"
 secondary_upstreams = ["fnox", "alpaca-py"]
 feature = "Manually installed live supervisor launched from the verified frozen release; launch flags pin the live E2E stage (1-share scanner entries, tier-3 autonomous entries off)"
 why = "Uses native systemd restart and cgroup limits; production sync does not install live execution units"
@@ -665,6 +746,7 @@ why = "Uses native systemd restart and cgroup limits; production sync does not i
 [files."docker/systemd/tier0-paper-farm-execution.service"]
 how = "integrate"
 upstream = "systemd"
+adr = "ADR-0027"
 secondary_upstreams = ["fnox", "uv", "alpaca-py", "nautilus_trader"]
 feature = "WSL2 native persistent systemd supervisor running 24/5 continuous SIP+BOATS lossless trailing and zero-latency TV preset adoption at 1,000 rpm ALPACA_PAPER_1000 (TIER0_ALPACA_RPM=1000, aligned with resolve_alpaca_paper_venue_profile() and performance.py defaults; explicit TIER0_ALPACA_RPM=200 opt-down supported)"
 why = "Delegates always-on process supervision, restart recovery, and cgroup bounds strictly to native OS systemd with passive live-port and immutable risk.py pre-start checks"
@@ -672,6 +754,7 @@ why = "Delegates always-on process supervision, restart recovery, and cgroup bou
 [files."docker/compose.sota.yml"]
 how = "integrate"
 upstream = "mlflow"
+adr = "ADR-0017"
 secondary_upstreams = ["dagster-webserver", "optuna-dashboard", "inspect-ai", "zensical", "otel-collector-contrib", "prometheus", "alertmanager", "grafana", "xerj", "caddy", "finos-workspace", "aideml"]
 feature = "Official containerized L6/L8/L10 research & telemetry portals stack (MLflow :5000, Optuna :8080, Dagster code/webserver/daemon :3000, Inspect View :7575, Zensical :8010, OTel Collector :4317/:4318/:9464, Prometheus :9090, profile-gated Alertmanager :9093, Grafana :3001, XERJ :9200, Caddy :8793/:4213, profile-gated FINOS :1420, profile-gated aideml-sandbox)"
 why = "Runs every hosted portal, telemetry service, and agent sandbox strictly inside pinned upstream images and compose topology with loopback bindings and resource caps"
@@ -679,6 +762,7 @@ why = "Runs every hosted portal, telemetry service, and agent sandbox strictly i
 [files."docker/Caddyfile"]
 how = "integrate"
 upstream = "caddy"
+adr = "ADR-0017"
 secondary_upstreams = ["nautilus_trader", "ml4t-diagnostic", "allure-report", "duckdb"]
 feature = "Loopback-bound (bind 127.0.0.1) Caddy v2.11.9 server hosting the upstream report pages (Nautilus create_tearsheet, ml4t-diagnostic, skfolio) & Allure 3 test reports (:8793) plus Origin-normalising CSRF proxy for DuckDB SQL UI (:4213 -> 127.0.0.1:4214)"
 why = "Serves unmodified upstream static HTML/test reports and preserves DuckDB UI HTTP 401 CSRF rejection on foreign Origins strictly via declarative Caddyfile with zero custom web servers"
@@ -686,6 +770,7 @@ why = "Serves unmodified upstream static HTML/test reports and preserves DuckDB 
 [files."docker/otel-collector-config.yaml"]
 how = "integrate"
 upstream = "otel-collector-contrib"
+adr = "ADR-0017"
 secondary_upstreams = ["opentelemetry-sdk", "prometheus"]
 feature = "OpenTelemetry Collector Contrib v0.166.0 metrics pipeline routing OTLP gRPC (:4317) / HTTP (:4318), collector self-telemetry (:8888), and host_metrics via memory_limiter + batch into Prometheus exporter (:9464) with health_check (:13133)"
 why = "Delegates host and live OTLP telemetry ingestion and OpenMetrics exposition strictly to the official OpenTelemetry Collector Contrib upstream"
@@ -693,6 +778,7 @@ why = "Delegates host and live OTLP telemetry ingestion and OpenMetrics expositi
 [files."docker/compose.ibkr-paper.yml"]
 how = "integrate"
 upstream = "gnzsnz/ib-gateway-docker"
+adr = "ADR-0017"
 secondary_upstreams = ["IbcAlpha/IBC", "novnc/noVNC", "nautilus_trader"]
 feature = "Standalone Paper-Only IBKR Gateway (:4002 loopback, zero live ports 4001/7496/8798/8796) with IBC daily AUTO_RESTART_TIME and interactive noVNC login"
 why = "Delegates IBKR Paper session lifecycle, daily auto-restart, and interactive 2FA login strictly to NautilusTrader's recommended OSI IB Gateway + IBC container"
@@ -700,6 +786,7 @@ why = "Delegates IBKR Paper session lifecycle, daily auto-restart, and interacti
 [files."docker/grafana/dashboards/tier0-workstation-telemetry.json"]
 how = "integrate"
 upstream = "grafana"
+adr = "ADR-0026"
 secondary_upstreams = ["otel-collector-contrib", "prometheus"]
 feature = "Declarative Grafana workstation CPU/memory/load dashboard fed by OTel Collector host_metrics and Prometheus"
 why = "Renders workstation resource telemetry strictly inside hosted Grafana with zero custom HTML/JS"
@@ -707,6 +794,7 @@ why = "Renders workstation resource telemetry strictly inside hosted Grafana wit
 [files."docker/grafana/dashboards/tier0-order-presets-momentum.json"]
 how = "integrate"
 upstream = "grafana"
+adr = "ADR-0021"
 secondary_upstreams = ["prometheus", "otel-collector-contrib"]
 feature = "Declarative 11-panel Grafana dashboard for 4-account combined equity ($2.01M), active 24/5 trailed positions, profit-lock tiers, fast-sell arming, momentum leader scores/RVOL/TRF, ignition/climax counters, active/stale staged alerts & ALPACA_PAPER_1000/IBKR_PAPER_4002 order handles"
 why = "Renders live momentum, lossless trailing and order-preset telemetry strictly inside hosted Grafana with zero hand-written HTML/JS/CSS"
@@ -714,6 +802,7 @@ why = "Renders live momentum, lossless trailing and order-preset telemetry stric
 [files."evals/symbolic_risk_crosshair.py"]
 how = "integrate"
 upstream = "pschanely/CrossHair"
+adr = "ADR-0028"
 secondary_upstreams = ["z3-solver", "boxed/mutmut"]
 feature = "Isolated uvx CrossHair PEP-316 bounded symbolic exploration harness (5 contracts + 30 runtime parity cases) complementing exhaustive Z3 SMT UNSAT proofs and isolated WSL report-only mutmut 3.9.0 audit (just mutate-risk) on immutable risk.py with zero mypy in uv.lock"
 why = "Adds bounded symbolic contract exploration and mutation testing via isolated temporary environments without introducing banned mypy into uv.lock"
@@ -721,6 +810,7 @@ why = "Adds bounded symbolic contract exploration and mutation testing via isola
 [files."docker/prometheus_rules.yml"]
 how = "integrate"
 upstream = "prometheus"
+adr = "ADR-0017"
 secondary_upstreams = ["prometheus/alertmanager", "otel-collector-contrib"]
 feature = "18 declarative Prometheus alerting rules across 4 groups routed to profile-gated Alertmanager (:9093), covering drawdown fuse, telemetry health, Perold liquid TCA envelope & raw microcap watch, 24/5 extended-hours & adopted-position protection, Live Tier-1 unprotected-share coverage, momentum ignition/darkpool/climax, profit-lock/fast-sell arming, staged-alert staleness & workstation saturation"
 why = "Enforces 24/5 trading momentum and operational alerting purely via official Prometheus + Alertmanager declarative rules"
@@ -728,6 +818,7 @@ why = "Enforces 24/5 trading momentum and operational alerting purely via offici
 [files."docker/alertmanager.yml"]
 how = "integrate"
 upstream = "prometheus/alertmanager"
+adr = "ADR-0028"
 secondary_upstreams = ["prometheus"]
 feature = "Declarative Alertmanager lane=live and category routing (momentum, lossless_trailing, risk_ops) with 2 inhibit_rules and zero-secret loopback receiver tier0-ntfy-local (http://ntfy:8090/tier0-alerts?template=alertmanager)"
 why = "Routes Prometheus momentum, lossless trailing and risk alerts strictly through official Alertmanager without custom notification daemons"
@@ -735,6 +826,7 @@ why = "Routes Prometheus momentum, lossless trailing and risk alerts strictly th
 [files."docker/systemd/tier0-workstation-sota-guard.service"]
 how = "integrate"
 upstream = "systemd"
+adr = "ADR-0026"
 secondary_upstreams = ["fnox", "uv"]
 feature = "WSL2 native oneshot systemd preflight, reconcile & cache-hygiene guard with passive forbidden live-port and immutable risk.py SHA-256 pre-checks"
 why = "Delegates periodic workstation preflight reconciliation and hygiene bounds directly to native OS systemd"
@@ -742,12 +834,14 @@ why = "Delegates periodic workstation preflight reconciliation and hygiene bound
 [files."docker/systemd/tier0-workstation-sota-guard.timer"]
 how = "integrate"
 upstream = "systemd"
+adr = "ADR-0026"
 feature = "WSL2 native systemd timer scheduling tier0-workstation-sota-guard.service"
 why = "Uses native OS systemd timers instead of custom background polling scripts"
 
 [files."scripts/run_multi_runtime_convergence.py"]
 how = "integrate"
 upstream = "orca"
+adr = "ADR-0012"
 secondary_upstreams = ["omniroute", "systemd", "mcp", "pi", "oh-my-pi"]
 feature = "Tracked multi-runtime parity, egress, generated-agent drift and loopback OmniRoute liveness audit CLI"
 why = "Uses official CLIs and sync_manifest for runtime checks and the OmniRoute v3.8.54 liveness contract (https://github.com/cheaper-inference/OmniRoute/blob/1c880c5c95b3f0240d5e4c6c8f0947ec46b5d25e/src/app/api/health/route.ts) for informational router status"
@@ -755,6 +849,7 @@ why = "Uses official CLIs and sync_manifest for runtime checks and the OmniRoute
 [files."docker/systemd/tier0-multi-runtime-convergence.service"]
 how = "integrate"
 upstream = "systemd"
+adr = "ADR-0012"
 secondary_upstreams = ["orca", "omniroute", "uv"]
 feature = "WSL2 native oneshot systemd unit executing tracked scripts/run_multi_runtime_convergence.py under CPU/Memory bounds with passive live-port and immutable risk.py SHA-256 pre-checks"
 why = "Replaces off-repo ad-hoc convergence loops with tracked native OS systemd supervision"
@@ -762,12 +857,14 @@ why = "Replaces off-repo ad-hoc convergence loops with tracked native OS systemd
 [files."docker/systemd/tier0-multi-runtime-convergence.timer"]
 how = "integrate"
 upstream = "systemd"
+adr = "ADR-0012"
 feature = "WSL2 native persistent 2h systemd timer scheduling tier0-multi-runtime-convergence.service"
 why = "Schedules tracked multi-runtime convergence verification natively via OS systemd timers"
 
 [files."scripts/run_stage4_drills.py"]
 how = "integrate"
 upstream = "nautilus_trader"
+adr = "ADR-0020"
 secondary_upstreams = ["alpaca-py", "duckdb", "polars"]
 feature = "ADR-0020 Stage-4 automated K3 TradingState/RiskEngine, K4 sandbox broker flatten & fail-closed 3-way restart reconciliation drills CLI emitting stage4_drills_receipt.json (paper_only=True, live_execution_enabled=False)"
 why = "Exercises real upstream NautilusTrader v2 RiskEngine/TradingState, isolated DuckDB ledgers and sandboxed alpaca-py flatten contracts without touching live brokers or duplicating engine logic"
@@ -775,6 +872,7 @@ why = "Exercises real upstream NautilusTrader v2 RiskEngine/TradingState, isolat
 [files."scripts/run_h109_prewall_study.py"]
 how = "integrate"
 upstream = "nautilus_trader"
+adr = "ADR-0028"
 secondary_upstreams = ["hftbacktest", "polars", "duckdb", "skfolio", "ml4t-diagnostic", "edgartools", "sqlglot", "skchange", "shapiq", "mapie"]
 feature = "Pre-wall (<=2026-10-15) H109 multi-feed ADR-0028 6-gate falsification study combining NautilusTrader v2 BacktestEngine, Rust hftbacktest L1 queue markout and graduated ADR-0028 primitives"
 why = "Executes preregistered causal falsification studies directly inside verified upstream backtest, L1 markout, and statistical engines"
@@ -782,6 +880,7 @@ why = "Executes preregistered causal falsification studies directly inside verif
 [files."scripts/run_sim_backtest_tearsheet_suite.py"]
 how = "integrate"
 upstream = "nautilus_trader"
+adr = "ADR-0016"
 secondary_upstreams = ["polars", "pandera", "mlflow", "exchange_calendars"]
 feature = "Native NautilusTrader v2 ParquetDataCatalog population (<=2026-10-15), multi-session empirical BacktestEngine execution and unmodified create_tearsheet HTML + MLflow 3 logging"
 why = "Populates native NautilusTrader v2 ParquetDataCatalog and generates unmodified official tearsheets with zero hand-written HTML/JS"
@@ -789,6 +888,7 @@ why = "Populates native NautilusTrader v2 ParquetDataCatalog and generates unmod
 [files."scripts/generate_ml4t_and_shap_tearsheets.py"]
 how = "integrate"
 upstream = "ml4t-diagnostic"
+adr = "ADR-0016"
 secondary_upstreams = ["skfolio", "shap", "shapiq", "lightgbm", "catboost", "polars", "duckdb", "mlflow"]
 feature = "Causal pre-wall skfolio CombinatorialPurgedCV (>=16 paths) artifacts, interactive reports written by the upstreams' own functions (ml4t-diagnostic generate_backtest_tearsheet / FeatureImportanceDashboard, skfolio plot_train_test_folds / Population.plot_distribution) + DuckDB sim audit snapshot (TreeSHAP and shapiq k-SII values)"
 why = "One upstream call per report file with run data only: no figure, page, section or table composed here, and no typed-in result numbers (missing inputs stay missing)"
@@ -796,6 +896,7 @@ why = "One upstream call per report file with run data only: no figure, page, se
 [files."scripts/backfill_extreme_mover_lake.py"]
 how = "integrate"
 upstream = "alpaca-py"
+adr = "ADR-0042"
 secondary_upstreams = ["polars", "nautilus_trader"]
 feature = "Algo Trader Plus 10k RPM historical backfill, non-truncating next_page_token pagination, PIT CorporateActionsClient split adjustment & MTF sync frame / ParquetDataCatalog lake builder (<= 2026-10-15 pre-wall + segregated post-wall)"
 why = "Reuses pinned alpaca-py REST/corporate-actions clients, Polars causal joins, and NautilusTrader v2 ParquetDataCatalog instead of custom HTTP clients or unadjusted price stores"
@@ -803,6 +904,7 @@ why = "Reuses pinned alpaca-py REST/corporate-actions clients, Polars causal joi
 [files."docker/grafana/dashboards/tier0-sim-backtest-control-center.json"]
 how = "integrate"
 upstream = "grafana"
+adr = "ADR-0021"
 secondary_upstreams = ["prometheus", "otel-collector-contrib"]
 feature = "Declarative 8-panel Grafana control-center dashboard (ids 7, 9-15 with account/symbol template variables covering paper TCA cost envelope, risk guardrails, scrape health, and per-symbol telemetry) provisioned automatically on :3001"
 why = "Shows the harness's own emitted Prometheus metrics through Grafana dashboard JSON (configuration only); panels without an emitted metric were removed 2026-11-27 and live-emitted panels expanded in PR #54 and PR #56"
@@ -810,6 +912,7 @@ why = "Shows the harness's own emitted Prometheus metrics through Grafana dashbo
 [files."docker/grafana/dashboards/tier0-genai-observability.json"]
 how = "integrate"
 upstream = "grafana"
+adr = "ADR-0054"
 secondary_upstreams = ["prometheus", "otel-collector-contrib"]
 feature = "Declarative Grafana GenAI dashboard (token usage, cache-read ratio, estimated USD cost, operation duration, meter-receipt health) over the gen_ai_client_* and tier0_genai_* Prometheus series; layout adapted from open-telemetry/opentelemetry-demo agent-services.json at commit ac0443b205dc184a08b27eed02c633b209d32c2f (Apache-2.0)"
 why = "Shows the off-hot-path GenAI emitters' own metrics through Grafana core panels (configuration only, no plugin and no hand-written HTML/JS); queries read last_over_time because each run reports once and its series expires from the collector"
@@ -817,6 +920,7 @@ why = "Shows the off-hot-path GenAI emitters' own metrics through Grafana core p
 [files."src/tier0_sota/live/terminal_feed_store.py"]
 how = "integrate"
 upstream = "alpaca-py"
+adr = "ADR-0038"
 secondary_upstreams = ["pydantic"]
 feature = "Single-owner read-only terminal feed state manifest producer and attributable 5-TF closed-bar slot builder (Item 631)"
 why = "Atomically publishes per-symbol feed clocks and closed 1m/5m/15m/1h/1D finality slots validated by ranking_contract without duplicating existing manifest writers"
@@ -824,6 +928,7 @@ why = "Atomically publishes per-symbol feed clocks and closed 1m/5m/15m/1h/1D fi
 [files."src/tier0_sota/terminal/__init__.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0038"
 secondary_upstreams = ["fastapi"]
 feature = "Read-Only Terminal Data Plane package exports (Item 631)"
 why = "Re-exports the Pydantic v2 generation manifest, zero-lookahead overlays, radar, and read-only data router under a single namespace"
@@ -831,6 +936,7 @@ why = "Re-exports the Pydantic v2 generation manifest, zero-lookahead overlays, 
 [files."src/tier0_sota/terminal/manifest.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0038"
 secondary_upstreams = ["fastapi"]
 feature = "Pydantic v2 noesis.terminal-manifest.v1 contract with content-addressed generation_hash, per-symbol feed clocks, 5-TF finality, and read-only safety invariants"
 why = "Enforces one content-addressed generation contract shared across FINOS/OpenBB HTTP, WebSocket, and MCP surfaces"
@@ -838,6 +944,7 @@ why = "Enforces one content-addressed generation contract shared across FINOS/Op
 [files."src/tier0_sota/terminal/overlays.py"]
 how = "integrate"
 upstream = "nautilus_trader"
+adr = "ADR-0038"
 secondary_upstreams = ["pydantic"]
 feature = "Server-computed zero-lookahead SSOT overlays (discovery.py VWAP without zero-volume fallback, higher-TF Meta-Trend bands/EMAs, anchored VWAPs, ATR/RSI, VBP conservation/POC/VA, pivot S/R, read-only fill markers)"
 why = "Eliminates client-side recomputation drift and enforces strict point-in-time causality on server-computed overlay data"
@@ -845,6 +952,7 @@ why = "Eliminates client-side recomputation drift and enforces strict point-in-t
 [files."src/tier0_sota/terminal/parity.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0038"
 secondary_upstreams = ["fastapi"]
 feature = "Offline 467 movers-only private parity comparator and Erratum 01 (C09/C10/C39-C46) strict feed-clock control evaluators"
 why = "Verifies pure in-memory parity counts/digests and strict per-symbol feed freshness controls without reading private publications"
@@ -852,6 +960,7 @@ why = "Verifies pure in-memory parity counts/digests and strict per-symbol feed 
 [files."src/tier0_sota/terminal/radar.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0038"
 secondary_upstreams = ["fastapi"]
 feature = "Linked RVOL + PIT catalyst radar data rows with session/time-of-day reference and deterministic 10,000-row benchmark fixture"
 why = "Computes point-in-time catalyst-gated radar rows and deterministic disarmer state over JSON data endpoints"
@@ -859,6 +968,7 @@ why = "Computes point-in-time catalyst-gated radar rows and deterministic disarm
 [files."src/tier0_sota/terminal/router.py"]
 how = "integrate"
 upstream = "fastapi"
+adr = "ADR-0038"
 secondary_upstreams = ["pydantic"]
 feature = "Strictly read-only FastAPI + WebSocket data router (0 HTTP write methods, 0 HTML/static routes) serving /api/terminal/* JSON endpoints and WS /ws/terminal"
 why = "Exposes content-addressed 5-TF terminal data and event-driven WebSocket updates without custom HTML/JS/CSS assets or write endpoints"
@@ -866,6 +976,7 @@ why = "Exposes content-addressed 5-TF terminal data and event-driven WebSocket u
 [files."src/tier0_sota/openbb_backend/__init__.py"]
 how = "integrate"
 upstream = "fastapi"
+adr = "ADR-0021"
 secondary_upstreams = ["openbb-workspace"]
 feature = "Portable Tier-0 SOTA FINOS / OpenBB Workspace backend package entrypoint"
 why = "Brings the declarative FINOS / OpenBB JSON/WS backend into Noesis source custody with portable path and port resolution"
@@ -873,6 +984,7 @@ why = "Brings the declarative FINOS / OpenBB JSON/WS backend into Noesis source 
 [files."src/tier0_sota/openbb_backend/main.py"]
 how = "integrate"
 upstream = "fastapi"
+adr = "ADR-0052"
 secondary_upstreams = ["duckdb", "openbb-workspace", "uvicorn"]
 feature = "Portable FINOS / OpenBB Workspace backend preserving all 34 original GET routes, 5 terminal data GETs (39 total), 29 widgets, 1 app / 5 tabs, stock aggrid-livegrid 2.3.0 snapshot/upsert/remove WS delta protocol, shared provenance fields, and :1420 CORS compatibility"
 why = "Serves FINOS Workspace declarative widgets, aggrid-livegrid streams, and read-only /api/terminal/* data under native ext4 TIER0_DATA_ROOT custody"
@@ -880,6 +992,7 @@ why = "Serves FINOS Workspace declarative widgets, aggrid-livegrid streams, and 
 [files."src/tier0_sota/openbb_backend/movers.py"]
 how = "integrate"
 upstream = "openbb-workspace"
+adr = "ADR-0052"
 secondary_upstreams = ["alpaca-py"]
 feature = "Watched display-only scanner ranks and alert history for the existing FINOS widgets"
 why = "Uses the scanner's v2 publication and terminal clocks without opening an execution or account surface"
@@ -887,6 +1000,7 @@ why = "Uses the scanner's v2 publication and terminal clocks without opening an 
 [files."src/tier0_sota/openbb_backend/observations.py"]
 how = "integrate"
 upstream = "alpaca-py"
+adr = "ADR-0052"
 secondary_upstreams = ["openbb-workspace"]
 feature = "Attributed trades, revisions, coverage and exact provider-closed minutes"
 why = "Preserves pinned model identities and keeps report clocks separate from price observations"
@@ -894,6 +1008,7 @@ why = "Preserves pinned model identities and keeps report clocks separate from p
 [files."src/tier0_sota/openbb_backend/display_store.py"]
 how = "integrate"
 upstream = "openbb-workspace"
+adr = "ADR-0052"
 secondary_upstreams = ["sqlite3"]
 feature = "Display-owned scanner emission history, feed windows and last usable snapshot"
 why = "SQLite transactions isolate replay-safe alert capture from all trading state"
@@ -901,6 +1016,7 @@ why = "SQLite transactions isolate replay-safe alert capture from all trading st
 [files."src/tier0_sota/openbb_backend/build_native_dashboard_manifest.py"]
 how = "integrate"
 upstream = "openbb-workspace"
+adr = "ADR-0021"
 secondary_upstreams = ["grafana", "prometheus"]
 feature = "Portable live-probed native dashboard manifest generator using environment-resolved manifest paths and configurable OpenBB loopback URL"
 why = "Eliminates hardcoded home or drive paths when auditing upstream dashboard surfaces"
@@ -908,6 +1024,7 @@ why = "Eliminates hardcoded home or drive paths when auditing upstream dashboard
 [files."src/tier0_sota/tv/subsecond_ignition.py"]
 how = "integrate"
 upstream = "polars"
+adr = "ADR-0055"
 secondary_upstreams = ["duckdb", "pydantic", "river", "skchange", "nautilus_trader"]
 feature = "Unified sub-second (1s/5s/15s/60s) ignition with strict PIT Lee-Ready (quote_ts < trade_ts), Cont-Kukanov-Stoikov OFI, sweep streaks, VPIN, causal river ADWIN + skchange regime changepoints, Track 1/Track 2 split, POST_INCENTIVE_CHASE_REJECT, non-blocking MTF agreement, and <1e-9 Polars/DuckDB cross-sectional ranking parity"
 why = "Eliminates minute-bar MTF ignition lag and bloated ad-hoc scanners using pinned Polars, DuckDB ASOF JOIN, river/skchange changepoints, and immutable risk.py delegation"
@@ -915,6 +1032,7 @@ why = "Eliminates minute-bar MTF ignition lag and bloated ad-hoc scanners using 
 [files."src/tier0_sota/tv/post_alert_grader.py"]
 how = "integrate"
 upstream = "duckdb"
+adr = "ADR-0055"
 secondary_upstreams = ["polars", "pydantic", "pandas-market-calendars", "optuna", "skfolio", "mlflow"]
 feature = "Single canonical append-only DuckDB/Parquet SQL ASOF JOIN + exact Decimal post-alert forward decay grader (T+5s..T+60m, MFE/MAE, Rule-612 survival, TRUE_EARLY_META_TREND vs POST_INCENTIVE_CHASE_TRAP vs FALSE_ALARM_NOISE, FIT <= 2026-10-01 & sealed holdout 2026-10-02..2026-10-15 enforcement, and fail-closed Optuna/skfolio/MLflow compounding tuner payload)"
 why = "Consolidates scattered post-alert outcome graders into one fail-closed append-only DuckDB ASOF JOIN SSOT with Track 1/Track 2 promotion-gate enforcement"
@@ -922,6 +1040,7 @@ why = "Consolidates scattered post-alert outcome graders into one fail-closed ap
 [files."src/tier0_sota/tv/sip_alert_outcome_capture.py"]
 how = "integrate"
 upstream = "alpaca-py"
+adr = "ADR-0056"
 secondary_upstreams = ["duckdb", "polars", "pydantic", "exchange_calendars"]
 feature = "Wave 32/48D real-SIP alert-time NBBO (Sort.DESC limit=1) + attested 1m forward bar capture, Polars +5m/+15m/+30m/+60m windowing, collared STOP_LIMIT exposure, 6/6 Borrow/SSR fail-closed router with narrow XNYS calendar telemetry, synthetic-duplicate promotion ban, and per-track Wilson CI + >=20 NYSE session + monotonic chase-penalized expectancy + CPCV PBO < 0.50 readiness anchored on canonical post_alert_grader (#468)"
 why = "Closes all 5 P0s from the Wave 31 3-Lab stress-test and Wave 47A hardening using strictly pinned alpaca-py, DuckDB, Polars, Pydantic v2, and NYSE session calendars while delegating Rule-612 risk math to immutable risk.py and canonical readiness thresholds to post_alert_grader"
@@ -929,6 +1048,7 @@ why = "Closes all 5 P0s from the Wave 31 3-Lab stress-test and Wave 47A hardenin
 [files."src/tier0_sota/tv/cv_e2e_verifier.py"]
 how = "integrate"
 upstream = "pydantic"
+adr = "ADR-0038"
 secondary_upstreams = ["playwright", "mss", "opencv-python-headless", "rapidocr"]
 feature = "Fail-closed read-only ADR-0038 3-stage Computer Vision E2E verification runner contract (Playwright/mss zero-CDP capture -> OpenCV/RapidOCR pixel+badge+leak audit -> off-hot-path banked-API VLM structured JSON verdict)"
 why = "Enforces real visual verification across TradingView.app, FINOS :1420, and Marimo :2719 with zero CDP :9223, zero raw sockets, and zero hot-path LLM SDK imports"
@@ -936,6 +1056,7 @@ why = "Enforces real visual verification across TradingView.app, FINOS :1420, an
 [files."src/tier0_sota/tv/post_alert_performance_monitor.py"]
 how = "integrate"
 upstream = "duckdb"
+adr = "ADR-0056"
 secondary_upstreams = ["polars"]
 feature = "Read-only paper-only post-alert performance monitor (tier0.alert-after-performance.v1) separating TRUE_EARLY_META_TREND from POST_INCENTIVE_CHASE_TRAP and FALSE_ALARM_NOISE with chronological bar-open stop checks, exact Decimal lossless-tier excursion math, and per-track Optuna compounding calibration feeds"
 why = "Delegates DuckDB/Parquet alert archival ingestion and tabular analytics to pinned DuckDB and Polars upstreams while verifying immutable risk.py SHA-256 and strict PIT causal denominator hygiene"
@@ -943,9 +1064,758 @@ why = "Delegates DuckDB/Parquet alert archival ingestion and tabular analytics t
 [files."src/tier0_sota/tv/alert_after_compounding_optimizer.py"]
 how = "integrate"
 upstream = "optuna"
+adr = "ADR-0056"
 secondary_upstreams = ["mlflow", "skfolio", "ml4t-diagnostic", "pandas-market-calendars", "polars", "pydantic", "scipy"]
 feature = "Read-only paper-only causal purged walk-forward optimizer (tier0.tv-alert-after-compounding-calibration.v1) wired directly to canonical post_alert_grader (#468), calibrating tiered lossless auto-handle trailing and early->after confirmation bounds via Optuna TPESampler, skfolio CombinatorialPurgedCV PBO falsification, NYSE session/coverage/monotonic chase-trap gates, exact Decimal TCA-parity expectancy, and local file-backed MLflow logging"
 why = "Delegates TPE hyperparameter search, purged combinatorial cross-validation, PBO/DSR falsification, NYSE trading-day counting, tabular telemetry, and local experiment tracking strictly to pinned Optuna, skfolio, ml4t-diagnostic, pandas-market-calendars, Polars, Pydantic, SciPy, and MLflow upstreams while enforcing canonical post_alert_grader (#468) parity and immutable risk.py SHA-256"
+
+
+# Wave 63 Zero-Self-Invention Mandatory Provenance Map (83 evals/ + scripts/ files)
+
+[files."evals/advisory_contract.py"]
+how = "integrate"
+upstream = "pydantic"
+adr = "ADR-0048"
+secondary_upstreams = ["decimal"]
+feature = "Thin 258-LOC Pydantic v2 advisory-only DecisionCard, SaltedCommitment, and CatalystTriageBrief schema (Wave 13 Delete-to-Add)"
+why = "Canonical thin Pydantic v2 (pydantic==2.14.4) advisory contract that replaced retired 3,405-LOC jev_decision_cards.py; strictly off-hot-path."
+
+[files."evals/banked_api_failover.py"]
+how = "integrate"
+upstream = "omniroute"
+adr = "ADR-0057"
+secondary_upstreams = ["orca", "decimal"]
+disposition = "frozen_self_invention_debt"
+feature = "Legacy 3-tier multi-account/multi-key banked-API failover state machine (frozen in debt register)"
+why = "Bespoke 1,139-LOC Python failover state machine coupled directly to deprecated evals/pr_review_eval_v2/meter_and_grade.py and evals/tiers_review_policy.py; duplicates OmniRoute/Bifrost provider failover and Orca native account selection."
+
+[files."evals/banked_api_pool_ledger.py"]
+how = "integrate"
+upstream = "decimal"
+adr = "ADR-0054"
+secondary_upstreams = ["fnox", "omniroute"]
+feature = "Canonical file-locked exact-Decimal monthly/daily spend ledger for shared banked-API credit pools"
+why = "Single authoritative local Decimal spend-reservation ledger (stdlib decimal/fcntl) needed because upstream LLM APIs lack programmatic local prepaid-balance endpoints; all duplicate meters must collapse into this SSOT."
+
+[files."evals/banked_api_sota/planner.py"]
+how = "integrate"
+upstream = "pydantic"
+adr = "ADR-0057"
+secondary_upstreams = ["dagster", "decimal"]
+disposition = "frozen_self_invention_debt"
+feature = "Legacy 2,199-LOC custom banked-API workload catalog & admission planner (frozen in debt register)"
+why = "2,199-LOC custom workload catalog/admission planning engine duplicating Dagster asset/schedule declarations, Pydantic schema loading, and OmniRoute/Bifrost pool routing."
+
+[files."evals/catalyst_research_eval.py"]
+how = "integrate"
+upstream = "inspect-ai"
+adr = "ADR-0043"
+secondary_upstreams = ["dspy", "pydantic", "xerj", "omniroute"]
+feature = "Inspect AI 0.3.297 safety & invariant evaluation suite for ADR-0043 catalyst research"
+why = "Canonical Inspect AI safety evaluation task (catalyst_research_safety_eval) verified by tests/e2e_catalyst/."
+
+[files."evals/decimal_meter.py"]
+how = "integrate"
+upstream = "tiktoken"
+adr = "ADR-0054"
+secondary_upstreams = ["decimal", "opentelemetry-sdk"]
+feature = "Canonical exact-Decimal 5-category LLM token & USD budget meter delegating label hygiene to genai_model_labels.py"
+why = "Single authoritative exact-Decimal LLM token/USD meter over tiktoken==0.14.0 (referenced by 20 tests); consolidate static rate tables onto pydantic/genai-prices once cooled/locked while keeping this as the sole meter."
+
+[files."evals/dspy_self_reflect.py"]
+how = "integrate"
+upstream = "dspy"
+adr = "ADR-0018"
+secondary_upstreams = ["gepa", "tiktoken"]
+feature = "DSPy 3.5.0 + native dspy.GEPA 0.1.4 off-hot-path compounding reflection program"
+why = "Wraps pinned stanfordnlp/dspy==3.5.0 and gepa==0.1.4 for Core Trading Philosophy prompt reflection (tested by 18 tests)."
+
+[files."evals/edgar_catalyst_workflow.py"]
+how = "integrate"
+upstream = "pydantic-ai-slim"
+adr = "ADR-0054"
+secondary_upstreams = ["dbos", "edgartools", "mlflow", "opentelemetry-sdk"]
+feature = "Durable off-hot-path Pydantic AI 2.79.0 + DBOS 3.7.0 SEC EDGAR catalyst extraction workflow"
+why = "Integrates pinned pydantic-ai-slim==2.79.0, dbos==3.7.0, edgartools==6.4.0, mlflow==3.18.1, and opentelemetry-sdk==1.46.1 (tested by 14 tests and ci.yml)."
+
+[files."evals/formal_risk_z3.py"]
+how = "integrate"
+upstream = "z3-solver"
+adr = "ADR-0005"
+secondary_upstreams = ["decimal"]
+feature = "Exhaustive Z3 SMT 5.5.0.0 counterexample-refutation proof gate for immutable src/tier0_sota/risk.py"
+why = "Canonical 119-LOC formal verification CI gate (UNSAT_OK=1) run in ci.yml, release.yml, and compounding-sota-audit.yml."
+
+[files."evals/genai_meter_receipt.py"]
+how = "integrate"
+upstream = "opentelemetry-sdk"
+adr = "ADR-0054"
+secondary_upstreams = ["prometheus-client"]
+feature = "Atomic versioned GenAI OTel meter receipt producer read by paper-farm performance telemetry"
+why = "Thin 521-LOC off-hot-path bridge emitting OTel gen_ai.* attributes (opentelemetry-sdk==1.46.1, prometheus-client==0.26.0) into genai_otel_meter_receipt.v1.json."
+
+[files."evals/jev_decision_engine.py"]
+how = "integrate"
+upstream = "mapie"
+adr = "ADR-0056"
+secondary_upstreams = ["pydantic", "numpy"]
+disposition = "frozen_self_invention_debt"
+feature = "Legacy 6,717-LOC monolithic JEV prior-shift calibrator, KV serializer, blind-audit & decision-card engine (frozen in debt register)"
+why = "6,717-LOC self-invented calibration, KV-serialization, blind-audit, and decision-card monolith that regrew 2x larger after Wave 13 retired 3,405-LOC jev_decision_cards.py into 258-LOC evals/advisory_contract.py (mentions mapie only 5 times)."
+
+[files."evals/lane_upstream_wiring/verify_lane_wiring.py"]
+how = "integrate"
+upstream = "pyyaml"
+adr = "ADR-0057"
+secondary_upstreams = ["pytest"]
+feature = "Declarative 6-lane/65-upstream SOTA contract verifier executed in sota-eval-builder-and-lane-convergence.yml"
+why = "Canonical CI provenance & prohibited-legacy-model verification gate over lane_upstream_contract.json."
+
+[files."evals/mutants/gen_entry_hold.py"]
+how = "integrate"
+upstream = "quint"
+adr = "ADR-0047"
+feature = "Deterministic Quint 0.34.0 mutant generator for evals/entry_hold.qnt"
+why = "Thin 199-LOC formal-spec mutation generator supporting ADR-0047 bounded Quint verification."
+
+[files."evals/mutants/gen_live_promotion.py"]
+how = "integrate"
+upstream = "quint"
+adr = "ADR-0047"
+feature = "Deterministic Quint 0.34.0 mutant generator for evals/live_promotion.qnt"
+why = "Thin 132-LOC formal-spec mutation generator supporting ADR-0047 Tier-3 promotion Quint verification."
+
+[files."evals/mutants/run_entry_hold.sh"]
+how = "integrate"
+upstream = "quint"
+adr = "ADR-0047"
+secondary_upstreams = ["shellcheck"]
+feature = "Quint 0.34.0 entry_hold.qnt mutant kill-rate verification script"
+why = "Thin 69-LOC shell verification runner invoking pinned quint==0.34 against generated entry_hold mutants."
+
+[files."evals/mutants/run_live_promotion.sh"]
+how = "integrate"
+upstream = "quint"
+adr = "ADR-0047"
+secondary_upstreams = ["shellcheck"]
+feature = "Quint 0.34.0 live_promotion.qnt mutant kill-rate verification script"
+why = "Thin 59-LOC shell verification runner invoking pinned quint==0.34 against generated live_promotion mutants."
+
+[files."evals/pit_seal.py"]
+how = "integrate"
+upstream = "decimal"
+adr = "ADR-0003"
+secondary_upstreams = ["exchange_calendars"]
+feature = "Strict off-hot-path Point-in-Time (<=2026-10-01) and Oct 2-15 sealed-holdout firewall"
+why = "Focused 792-LOC stdlib date/zoneinfo/Decimal PIT firewall enforcing Glasserman & Lin lookahead isolation across off-hot-path evals."
+
+[files."evals/pr_review_eval_v2/ast_diff_context.py"]
+how = "integrate"
+upstream = "ast-grep"
+adr = "ADR-0057"
+secondary_upstreams = ["codebase-memory-mcp"]
+disposition = "frozen_self_invention_debt"
+feature = "Hand-rolled stdlib-AST parent/sibling/callee diff context expander (frozen in debt register)"
+why = "Hand-built 927-LOC AST diff slicer written solely to patch single-shot diff-only PR review prompts (udiff-05 Defect-A); superseded by upstream reviewers with native read-only repo tools and codebase-memory-mcp."
+
+[files."evals/pr_review_eval_v2/meter_and_grade.py"]
+how = "integrate"
+upstream = "inspect-ai"
+adr = "ADR-0057"
+secondary_upstreams = ["promptfoo", "decimal"]
+disposition = "frozen_self_invention_debt"
+feature = "Legacy unified-diff PR review runner, regex grader, and duplicated FRONTIER_PRICING/WorstCaseDecimalBudgetGuard (frozen in debt register)"
+why = "Self-invented PR-review eval harness & mechanism-coupled regex grader that also duplicates FRONTIER_PRICING and WorstCaseDecimalBudgetGuard alongside canonical evals/decimal_meter.py."
+
+[files."evals/prompt_cache_bank.py"]
+how = "integrate"
+upstream = "httpx2"
+adr = "ADR-0018"
+secondary_upstreams = ["anthropic", "openai"]
+feature = "Thin Wave 13 Delete-to-Add off-hot-path SDK transport core (httpx2==2.18.0, anthropic==2.17.0, openai==3.66.0)"
+why = "Thin 607-LOC strict allowlist httpx2 client factory and prompt-prefix SHA-256 stability helper wrapping official anthropic==2.17.0 and openai==3.66.0 SDKs."
+
+[files."evals/prompt_registry.py"]
+how = "integrate"
+upstream = "mlflow"
+adr = "ADR-0048"
+feature = "MLflow 3.18.1 Prompt Registry registration CLI for SHA-256-pinned champion prompts"
+why = "Thin 457-LOC wrapper directly invoking upstream mlflow==3.18.1 MlflowClient.register_prompt with loopback URI enforcement."
+
+[files."evals/promptfoo_live/grade_live_harness.cjs"]
+how = "integrate"
+upstream = "promptfoo"
+adr = "ADR-0018"
+feature = "Exact JSON contract assertion grader plugin for Promptfoo 0.127.0 live/offline harness"
+why = "Thin 96-LOC Promptfoo JS assertion callback verified by test_wave36 and test_w58."
+
+[files."evals/promptfoo_live/offline_provider.cjs"]
+how = "integrate"
+upstream = "promptfoo"
+adr = "ADR-0018"
+feature = "Deterministic zero-network echo provider for CI --network none Promptfoo regression"
+why = "Thin 55-LOC Promptfoo offline custom provider executed in sota-eval-builder-and-lane-convergence.yml."
+
+[files."evals/sota_frameworks_power_router.py"]
+how = "integrate"
+upstream = "omniroute"
+adr = "ADR-0055"
+secondary_upstreams = ["pydantic", "decimal"]
+disposition = "frozen_self_invention_debt"
+feature = "Legacy 5,296-LOC standalone multi-provider banked-API power router & duplicate pricing table (frozen in debt register)"
+why = "Monolithic 5,296-LOC self-invented LLM routing control plane importing zero upstream LLM SDKs or evals.* modules; duplicates OmniRoute v3.8.54, Bifrost v2.7.0, evals/decimal_meter.py, and evals/banked_api_pool_ledger.py."
+
+[files."evals/t4_promptfoo/grade.cjs"]
+how = "integrate"
+upstream = "promptfoo"
+adr = "ADR-0018"
+feature = "T4 public synthetic replay contract grader for Promptfoo 0.127.0 CI (t4-promptfoo.yml)"
+why = "Thin 52-LOC Promptfoo grader executed in t4-promptfoo.yml and ci.yml."
+
+[files."evals/t4_promptfoo/grade.test.cjs"]
+how = "integrate"
+upstream = "promptfoo"
+adr = "ADR-0018"
+feature = "Node native node:test unit suite for evals/t4_promptfoo/grade.cjs"
+why = "Thin 76-LOC CI unit test run in t4-promptfoo.yml."
+
+[files."evals/t4_promptfoo/promptfooconfig.cjs"]
+how = "integrate"
+upstream = "promptfoo"
+adr = "ADR-0018"
+feature = "Native Promptfoo 0.127.0 echo-provider configuration for T4 public replay CI"
+why = "Thin 40-LOC native Promptfoo config file executed in t4-promptfoo.yml and sota-eval-builder-and-lane-convergence.yml."
+
+[files."evals/t4_promptfoo/solver-inputs.cjs"]
+how = "integrate"
+upstream = "promptfoo"
+adr = "ADR-0018"
+feature = "Native Promptfoo 0.127.0 solver-input rendering config for T4 CI"
+why = "Thin 18-LOC Promptfoo config file executed in t4-promptfoo.yml."
+
+[files."evals/t4_promptfoo/verify-results.cjs"]
+how = "integrate"
+upstream = "promptfoo"
+adr = "ADR-0018"
+feature = "CI result verifier checking T4 Promptfoo rendered inputs and replay hashes"
+why = "Thin 63-LOC CI verification script executed in t4-promptfoo.yml."
+
+[files."evals/t4_promptfoo/verify-results.test.cjs"]
+how = "integrate"
+upstream = "promptfoo"
+adr = "ADR-0018"
+feature = "Node native node:test unit suite for evals/t4_promptfoo/verify-results.cjs"
+why = "Thin 47-LOC CI unit test executed in t4-promptfoo.yml."
+
+[files."evals/tier0_inspect_eval.py"]
+how = "integrate"
+upstream = "inspect-ai"
+adr = "ADR-0018"
+secondary_upstreams = ["mlflow", "pydantic"]
+feature = "Canonical Inspect AI 0.3.297 Tier-0 safety & philosophy convergence evaluation suite"
+why = "Authoritative Inspect AI safety CI gate executed in ci.yml, release.yml, and compounding-sota-audit.yml (tested by 10 tests)."
+
+[files."evals/tiers_review_policy.py"]
+how = "integrate"
+upstream = "omniroute"
+adr = "ADR-0057"
+secondary_upstreams = ["decimal"]
+disposition = "frozen_self_invention_debt"
+feature = "Legacy Tier-S opposite-family reviewer policy engine & duplicate Fable daily ledger (frozen in debt register)"
+why = "Bespoke 1,433-LOC opposite-family review seat selector and custom in-memory PaidApiFableDailyLedger duplicating laude-institute/rev-engine native multi-seat/disjoint-verifier routing and evals/banked_api_pool_ledger.py."
+
+[files."scripts/archive_worktree_env.sh"]
+how = "integrate"
+upstream = "orca"
+adr = "ADR-0033"
+secondary_upstreams = ["uv", "shellcheck"]
+feature = "Official Orca scripts.archive cleanup hook for isolated WSL worker uv venvs"
+why = "Thin 111-LOC fail-closed Orca archive hook cleaning isolated worker .venv directories without touching shared repo venvs."
+
+[files."scripts/bootstrap_env.sh"]
+how = "integrate"
+upstream = "uv"
+adr = "ADR-0033"
+secondary_upstreams = ["mise", "shellcheck"]
+feature = "Deterministic WSL2/Linux uv + mise virtual environment bootstrap helper"
+why = "Thin 172-LOC wrapper resolving pinned uv==0.13 and mise toolchains for isolated worktrees."
+
+[files."scripts/build_decision_quality_and_24x5_preset_manifest.py"]
+how = "integrate"
+upstream = "duckdb"
+adr = "ADR-0039"
+secondary_upstreams = ["pydantic"]
+feature = "CLI wrapper building offline FIT decision-quality & 24/5 preset manifests via tier0_sota.decision_quality_calibration"
+why = "Thin CLI adapter over src/tier0_sota/decision_quality_calibration.py and DuckDB==2.0.1."
+
+[files."scripts/build_persymbol_e2e_manifest.py"]
+how = "integrate"
+upstream = "polars"
+adr = "ADR-0021"
+secondary_upstreams = ["duckdb"]
+feature = "Pre-wall 2020-2026 per-symbol E2E strategy performance JSON/Parquet manifest builder"
+why = "Active Polars==2.2.0 + DuckDB==2.0.1 pre-wall manifest aggregator invoked by justfile and 8 test suites."
+
+[files."scripts/build_persymbol_mtf_playback_manifest.py"]
+how = "integrate"
+upstream = "polars"
+adr = "ADR-0040"
+secondary_upstreams = ["pyarrow", "duckdb", "numpy"]
+feature = "Pre-wall per-symbol MTF volume playback quality manifest & Table-2 FIT Parquet exporter"
+why = "Active Polars==2.2.0 + PyArrow==26.0.1 + DuckDB==2.0.1 Table-2 FIT exporter consumed by enrich_table2_playback_events.py, build_decision_quality, justfile, and 6 tests."
+
+[files."scripts/build_sizing_calibration.py"]
+how = "integrate"
+upstream = "polars"
+adr = "ADR-0046"
+secondary_upstreams = ["decimal"]
+feature = "ADR-0046 pre-wall Alpaca SIP minute-bar sizing calibration Parquet builder"
+why = "Focused 507-LOC Polars==2.2.0 + exact-Decimal sizing calibration generator feeding tier0_sota.calibration."
+
+[files."scripts/build_sota_tracking_manifest.py"]
+how = "integrate"
+upstream = "pydantic"
+adr = "ADR-0033"
+secondary_upstreams = ["pyyaml"]
+feature = "CI compounding-sota-audit.yml multi-runtime tracking & GitHub automation manifest builder/verifier"
+why = "Canonical CI audit gate executed in .github/workflows/compounding-sota-audit.yml and 5 tests."
+
+[files."scripts/check.sh"]
+how = "integrate"
+upstream = "ruff"
+adr = "ADR-0012"
+secondary_upstreams = ["ty", "pytest", "ast-grep", "gitleaks", "deptry", "shellcheck"]
+feature = "Canonical local & CI unified verification gate runner (ruff, ty, pytest, ast-grep, gitleaks, Z3)"
+why = "Primary deterministic quality gate entrypoint invoked across justfile and GitHub Actions workflows."
+
+[files."scripts/check_sizing_calibration_consumer.py"]
+how = "integrate"
+upstream = "decimal"
+adr = "ADR-0046"
+feature = "Thin 35-LOC in-process ADR-0046 sizing calibration startup verification probe"
+why = "Thin verification CLI delegating directly to tier0_sota.calibration.startup_check (tested by test_sizing_calibration.py)."
+
+[files."scripts/check_workstation_parallel_contract.py"]
+how = "integrate"
+upstream = "pytest-xdist"
+adr = "ADR-0057"
+secondary_upstreams = ["mise"]
+feature = "Fail-closed Item 1220 60-vCPU workstation + parallel pytest runtime contract gate"
+why = "Canonical workstation parallelism & thread-cap verifier tested by test_item1220_workstation_parallel_runtime.py."
+
+[files."scripts/configure_paper_farm_ui.sh"]
+how = "integrate"
+upstream = "duckdb"
+adr = "ADR-0021"
+secondary_upstreams = ["grafana", "shellcheck"]
+feature = "Declarative Paper Farm Parquet-to-DuckDB/Grafana UI wiring script"
+why = "Thin 129-LOC shell wrapper verifying risk.py SHA-256 and registering Paper Farm Parquet tables in DuckDB/Grafana."
+
+[files."scripts/enrich_table2_playback_events.py"]
+how = "integrate"
+upstream = "polars"
+adr = "ADR-0040"
+secondary_upstreams = ["pyarrow"]
+feature = "CLI wrapper adding causal decision-time enrichment columns to verified Table-2 FIT Parquet exports"
+why = "Focused 563-LOC Polars==2.2.0 / PyArrow==26.0.1 CLI delegating enrichment logic to tier0_sota.table2_event_enrichment."
+
+[files."scripts/generate_1000rpm_lossless_manifest.py"]
+how = "integrate"
+upstream = "pydantic"
+adr = "ADR-0029"
+feature = "Thin 96-LOC CLI wrapper generating tier0.1000rpm-lossless-workflow.v1 via tier0_sota.live.workflow_manifest"
+why = "Textbook 96-LOC thin CLI entrypoint delegating directly to mapped src/tier0_sota/live/workflow_manifest.py."
+
+[files."scripts/generate_l15_audit.py"]
+how = "integrate"
+upstream = "z3-solver"
+adr = "ADR-0028"
+secondary_upstreams = ["inspect-ai", "pschanely/CrossHair", "prometheus"]
+feature = "Reproducible L15 formal (Z3/CrossHair/Inspect AI) & supply-chain audit manifest gate"
+why = "Canonical L15 verification aggregator composing upstream Z3, CrossHair, Inspect AI, and UPSTREAM_SKILLS_LOCK receipts."
+
+[files."scripts/generate_ledger_broker_reconciliation.py"]
+how = "integrate"
+upstream = "alpaca-py"
+adr = "ADR-0009"
+secondary_upstreams = ["duckdb", "decimal"]
+feature = "Read-only Alpaca paper ledger-vs-broker reconciliation CLI"
+why = "Focused 408-LOC read-only alpaca-py==0.45.0 + DuckDB==2.0.1 reconciliation adapter."
+
+[files."scripts/grand_reset/01_wsl_bootstrap.sh"]
+how = "integrate"
+upstream = "mise"
+adr = "ADR-0023"
+secondary_upstreams = ["uv", "fnox", "age", "shellcheck"]
+feature = "WSL2 host toolchain & encrypted fnox/age environment bootstrap script"
+why = "Focused 275-LOC declarative host setup invoking pinned mise, uv, fnox, and age installers."
+
+[files."scripts/grand_reset/clean_legacy_hooks.sh"]
+how = "integrate"
+upstream = "shellcheck"
+adr = "ADR-0033"
+secondary_upstreams = ["orca"]
+disposition = "deprecated_historical_study_archive"
+feature = "One-off cross-OS surgical legacy OMX/OMC hook & V1 config migration cleaner"
+why = "One-off V1-to-V2 migration cleanup script for retired OMX/OMC hooks (still referenced by tests/test_grand_reset_kit.py)."
+
+[files."scripts/grand_reset/verify_e2e_grand_checklist.sh"]
+how = "integrate"
+upstream = "shellcheck"
+adr = "ADR-0001"
+secondary_upstreams = ["gitleaks", "orca"]
+feature = "Read-only 37-gate 3-plane E2E verification checklist runner"
+why = "Read-only cross-plane verification gate tested by test_e2e_grand_checklist.py and test_wave24_github_governance.py."
+
+[files."scripts/live_release.sh"]
+how = "integrate"
+upstream = "systemd"
+adr = "ADR-0045"
+secondary_upstreams = ["uv", "shellcheck"]
+feature = "Frozen src/ release bundle builder with SHA-256 manifest for tier0-live-supervisor.service"
+why = "Focused 225-LOC release packaging script producing RELEASE_MANIFEST.sha256 verified by src/tier0_sota/release_digest.py."
+
+[files."scripts/nautilus_mcp_server.py"]
+how = "integrate"
+upstream = "mcp"
+adr = "ADR-0025"
+secondary_upstreams = ["nautilus_trader", "pydantic", "polars", "duckdb"]
+feature = "Canonical repo stdio MCP server exposing Tier-0 NautilusTrader v2, risk, and research tools"
+why = "One of the 4 canonical repo stdio MCP servers (mcp==2.3.0 / nautilus_trader==2.0.0rc10) configured across all 6 repo MCP configs and tested by 21 suites."
+
+[files."scripts/orca_account_failover.py"]
+how = "integrate"
+upstream = "orca"
+adr = "ADR-0033"
+secondary_upstreams = ["omniroute", "bifrost"]
+disposition = "frozen_self_invention_debt"
+feature = "Legacy 5,034-LOC multi-account failover, gateway probe & opposite-family reviewer picker (frozen in debt register)"
+why = "5,034-LOC custom failover/rotation/reviewer-selection engine duplicating stablyai/orca native account pools, OmniRoute/Bifrost health endpoints, laude-institute/rev-engine reviewer seating, and colliding with agy-sota-convergence dispatch_route.py (2,308 LOC) + mac-sota-ecosystem mac_account_rotation_precheck.py (3,749 LOC) = 11,091 LOC cross-repo duplication."
+
+[files."scripts/preflight_resume.sh"]
+how = "integrate"
+upstream = "systemd"
+adr = "ADR-0017"
+secondary_upstreams = ["fnox", "uv", "mise", "shellcheck"]
+feature = "Idempotent WSL2 post-restart systemd/portal/fnox preflight & seamless resume wrapper"
+why = "Operational WSL2 post-reboot orchestrator delegating service lifecycle to native systemd, Docker Compose, mise, and fnox."
+
+[files."scripts/prune_wsl_tmp.py"]
+how = "integrate"
+upstream = "systemd"
+adr = "ADR-0026"
+feature = "Systemd-triggered WSL2 /tmp tmpfs age-pruner keeping tmpfs under 2 GiB safely"
+why = "Focused 543-LOC stdlib helper invoked by docker/systemd/tier0-wsl-tmp-prune.service with active-PID /proc safety guards."
+
+[files."scripts/refresh_live_tier1_telemetry.py"]
+how = "integrate"
+upstream = "alpaca-py"
+adr = "ADR-0029"
+secondary_upstreams = ["fnox", "decimal"]
+feature = "Strictly read-only ADR-0029 Tier-1 live account telemetry refresher via fnox + alpaca-py"
+why = "Read-only alpaca-py==0.45.0 telemetry adapter reading get_account/get_all_positions/get_orders(OPEN) and delegating Rule-612 stop math to immutable risk.py."
+
+[files."scripts/remote/noesis_remote_doctor.sh"]
+how = "integrate"
+upstream = "shellcheck"
+adr = "ADR-0034"
+secondary_upstreams = ["openssh", "tailscale", "orca"]
+feature = "Read-only 11-check WSL2 dual-machine remote & Orca readiness doctor"
+why = "Canonical read-only remote host health verification script invoked by justfile and test_dual_machine_remote.py."
+
+[files."scripts/remote/setup_noesis_wsl_remote_host.sh"]
+how = "integrate"
+upstream = "openssh"
+adr = "ADR-0034"
+secondary_upstreams = ["tailscale", "orca", "systemd", "shellcheck"]
+feature = "Idempotent WSL2 loopback OpenSSH (127.0.0.1:12222), Tailscale & Orca remote host bootstrap"
+why = "Provisioning script wiring official OpenSSH, Tailscale, systemd, and Orca remote transport per ADR-0034."
+
+[files."scripts/resolve_tailnet_host.py"]
+how = "integrate"
+upstream = "tailscale"
+adr = "ADR-0034"
+feature = "Deterministic fail-closed Tailnet hostname resolver calling official `tailscale status --json`"
+why = "Focused 416-LOC wrapper over official Tailscale CLI status JSON for loopback portal routing."
+
+[files."scripts/run_adr0040_real_order_e2e.py"]
+how = "integrate"
+upstream = "alpaca-py"
+adr = "ADR-0040"
+secondary_upstreams = ["pydantic", "polars", "duckdb"]
+feature = "ADR-0040 sim & real Alpaca paper-order E2E lifecycle verification harness"
+why = "Paper-only E2E verification proof harness invoked via justfile and tested by test_adr0040_real_order_e2e.py."
+
+[files."scripts/run_compounding_reflection.py"]
+how = "integrate"
+upstream = "dspy"
+adr = "ADR-0018"
+secondary_upstreams = ["inspect-ai", "optuna", "mlflow", "polars"]
+feature = "Dual-Flywheel compounding self-reflection & empirical PBO optimization CLI"
+why = "Active CLI integrating pinned dspy==3.5.0, inspect-ai==0.3.297, optuna==5.1.0, and mlflow==3.18.1 (invoked by justfile and 10 test suites)."
+
+[files."scripts/run_grand_reversal_playback_study.py"]
+how = "integrate"
+upstream = "polars"
+adr = "ADR-0044"
+secondary_upstreams = ["ml4t-diagnostic", "river", "ruptures", "stumpy", "numpy"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical ADR-0044 grand pre-wall reversal & NVDA observational playback study (0 test refs, 0 CI/justfile refs)"
+why = "Completed historical pre-wall reversal playback study with zero active tests, zero justfile recipes, and zero workflow consumers (2,084 LOC)."
+
+[files."scripts/run_h110_prewall_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0016"
+secondary_upstreams = ["polars", "mlflow", "pyarrow"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H110 pre-wall (<=2026-10-15) payoff-asymmetry & sim-to-paper 6-gate study"
+why = "Completed pre-wall historical hypothesis study H110 (superseded by later consolidated research pipelines)."
+
+[files."scripts/run_h111_prewall_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0014"
+secondary_upstreams = ["polars", "lightgbm", "catboost", "mapie", "mlflow"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H111 pre-wall asymmetric PIT catalyst + conformal multi-day 6-gate study"
+why = "Completed pre-wall historical hypothesis study H111."
+
+[files."scripts/run_h112_prewall_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0015"
+secondary_upstreams = ["polars", "lightgbm", "catboost", "mapie", "mlflow"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H112 pre-wall dual-leg + auto-reverse / 60s re-entry study"
+why = "Completed pre-wall historical hypothesis study H112."
+
+[files."scripts/run_h113_prewall_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0028"
+secondary_upstreams = ["polars", "lightgbm", "catboost", "scipy", "mlflow"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H113 pre-wall causal DML dual-leg + climax auto-reverse study"
+why = "Completed pre-wall historical hypothesis study H113."
+
+[files."scripts/run_h114_prewall_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0016"
+secondary_upstreams = ["polars", "duckdb", "mlflow"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H114 pre-wall Wave-2 SimulationModules + calibrated fast-sell auto-reverse study"
+why = "Completed pre-wall historical hypothesis study H114."
+
+[files."scripts/run_h115_prewall_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0016"
+secondary_upstreams = ["polars", "mlflow"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H115 pre-wall decoupled dual-leg SSR uptick + inverse-ETF + EOD guard study"
+why = "Completed pre-wall historical hypothesis study H115."
+
+[files."scripts/run_h117_prewall_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0016"
+secondary_upstreams = ["polars", "lightgbm", "optuna", "mlflow", "shap", "ml4t-diagnostic"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H117 opening-session extreme-mover pre-wall experiment"
+why = "Completed frozen pre-wall historical hypothesis study H117."
+
+[files."scripts/run_h118_prewall_study.py"]
+how = "integrate"
+upstream = "polars"
+adr = "ADR-0035"
+secondary_upstreams = ["numpy"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H118 SEC-accepted conviction opening extreme-mover pre-wall study"
+why = "Completed pre-wall historical hypothesis study H118."
+
+[files."scripts/run_h119_prewall_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0039"
+secondary_upstreams = ["polars", "lightgbm", "optuna", "mlflow", "shap", "ml4t-diagnostic"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H119 decision-regime A/B pre-wall study"
+why = "Completed frozen pre-wall historical hypothesis study H119."
+
+[files."scripts/run_h120_prewall_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0039"
+secondary_upstreams = ["polars", "lightgbm", "optuna", "mlflow", "shap", "ml4t-diagnostic"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H120 owner-philosophy A/B pre-wall study"
+why = "Completed frozen pre-wall historical hypothesis study H120."
+
+[files."scripts/run_h121_prewall_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0037"
+secondary_upstreams = ["polars", "lightgbm", "catboost", "optuna", "mlflow", "shap", "ml4t-diagnostic"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H121 multi-feed causal meta-ensemble + conformal adverse-cut A/B pre-wall study"
+why = "Completed frozen pre-wall historical hypothesis study H121."
+
+[files."scripts/run_h122_prewall_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0037"
+secondary_upstreams = ["polars", "lightgbm", "optuna", "mlflow", "shap", "ml4t-diagnostic"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H122 MTF-sync + passive-midpoint collar + markout/AVWAP pre-wall study"
+why = "Completed frozen pre-wall historical hypothesis study H122."
+
+[files."scripts/run_h123_upstream_tv_parity_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0027"
+secondary_upstreams = ["polars", "ml4t-engineer", "ml4t-diagnostic", "optuna", "mlflow"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H123 upstream TradingView / Nautilus strategy parity falsification study"
+why = "Completed frozen pre-wall historical parity study H123 (still asserted by tests/test_zero_self_invention_strategies.py)."
+
+[files."scripts/run_h124_h126_positive_skew_study.py"]
+how = "integrate"
+upstream = "nautilus_trader"
+adr = "ADR-0044"
+secondary_upstreams = ["polars", "ml4t-diagnostic", "optuna", "mlflow"]
+disposition = "deprecated_historical_study_archive"
+feature = "Historical frozen H124-H126 pre-wall positive-skew falsification suite"
+why = "Completed frozen pre-wall historical hypothesis suite H124-H126."
+
+[files."scripts/run_parallel_pytest_item1220.sh"]
+how = "integrate"
+upstream = "pytest-xdist"
+adr = "ADR-0057"
+secondary_upstreams = ["pytest-split", "shellcheck"]
+feature = "Item 1220 bounded parallel pytest-xdist + Mode B .test_durations timing gate helper"
+why = "Canonical bounded-thread pytest-xdist / pytest-split execution wrapper tested by test_item1220_workstation_parallel_runtime.py."
+
+[files."scripts/run_promptfoo_live.py"]
+how = "integrate"
+upstream = "promptfoo"
+adr = "ADR-0048"
+secondary_upstreams = ["mlflow", "opentelemetry-sdk"]
+disposition = "frozen_self_invention_debt"
+feature = "Legacy 2,235-LOC bespoke Promptfoo live runner, preflight projector & OTel/MLflow emitter (frozen in debt register; Google path paused per DECISION.md)"
+why = "2,235-LOC bespoke Python orchestrator wrapping a single upstream CLI (`promptfoo eval`) with hand-rolled token projection and usage scraping, currently paused by evals/promptfoo_live/DECISION.md (GOOGLE_HTTP_STATUS_UNAVAILABLE)."
+
+[files."scripts/sample_protection_gap_history.py"]
+how = "integrate"
+upstream = "duckdb"
+adr = "ADR-0029"
+secondary_upstreams = ["pydantic"]
+feature = "Thin 16-LOC CLI entrypoint for tier0_sota.live.protection_gap_sampler"
+why = "Ultra-thin 16-LOC CLI delegating directly to mapped src/tier0_sota/live/protection_gap_sampler.py."
+
+[files."scripts/sota_upstream_convergence_gate.py"]
+how = "integrate"
+upstream = "ast-grep"
+adr = "ADR-0058"
+secondary_upstreams = ["pyyaml", "ruff"]
+feature = "Offline deterministic CI SOTA upstream & telemetry convergence gate"
+why = "Canonical CI gate run in .github/workflows/ci.yml enforcing cooldowns, ast-grep rules, and telemetry hygiene."
+
+[files."scripts/sync_manifest.py"]
+how = "integrate"
+upstream = "pydantic"
+adr = "ADR-0024"
+secondary_upstreams = ["pyyaml"]
+feature = "Programmatic SSOT synchronizer & CI --check gate for ARCHITECTURE_MANIFEST.json"
+why = "Canonical CI manifest parity gate executed across 6 GitHub workflows and 24 test suites."
+
+[files."scripts/tier0_ext4_restic_backup.sh"]
+how = "integrate"
+upstream = "restic"
+adr = "ADR-0017"
+secondary_upstreams = ["systemd", "shellcheck"]
+feature = "Native restic + systemd ext4 backup script for Tier-0 state and unit configs"
+why = "Focused 482-LOC operational wrapper over official OSI restic backup CLI and systemd."
+
+[files."scripts/tv_console.sh"]
+how = "integrate"
+upstream = "pinescript-mcp"
+adr = "ADR-0038"
+secondary_upstreams = ["pydantic", "shellcheck"]
+feature = "Display-only TradingView operator CLI (macOS/WSL2/Linux) for Pine v6 sync & Order Preset cards"
+why = "Operator CLI wrapping tier0_sota.tv.tickets and admitted TradingView/pinescript-mcp display contracts (zero CDP, semi_auto_confirmed=false)."
+
+[self_invention_debt_register]
+ratchet_cap = 9
+policy = "ratchet_only_delete_to_add"
+primary_upstream_replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine", "inspect-ai", "promptfoo"]
+e3_verified_primary_target = "alibaba/open-code-review@v1.14.11 (3e206f47fdebbd38ad1e71b674eb3ba103e53764, Apache-2.0)"
+e2_held_pilot_target = "laude-institute/rev-engine@028dbfa442ae58b55d9299c8030c7dab30428b2e (Apache-2.0; held at E2 pilot pending BLOCKER-REV-1 MAX_OUTPUT_TOKENS cap & BLOCKER-REV-2 REVIEW.md discovery)"
+note = "Ratchet-only freeze of 9 legacy custom runners scheduled for Delete-to-Add retirement into verified OSI upstreams. Count and ratchet_cap may only decrease, never increase, and no new unmapped runner may be admitted."
+
+[[self_invention_debt_register.runners]]
+path = "evals/banked_api_failover.py"
+adr = "ADR-0057"
+status = "frozen_delete_to_add"
+replacement_targets = ["cheaper-inference/OmniRoute", "stablyai/orca", "jdx/fnox"]
+retirement_plan = "Freeze in [self_invention_debt_register]; sever import dependency on meter_and_grade.py and tiers_review_policy.py, delegate failover to OmniRoute + fnox profiles + Orca native pools, and retire module."
+
+[[self_invention_debt_register.runners]]
+path = "evals/banked_api_sota/planner.py"
+adr = "ADR-0057"
+status = "frozen_delete_to_add"
+replacement_targets = ["dagster", "pydantic", "cheaper-inference/OmniRoute"]
+retirement_plan = "Freeze in [self_invention_debt_register]; shrink into <=250-LOC Pydantic v2 schema loader over workloads.json delegating scheduling to Dagster 1.13.31 and spend guards strictly to evals/decimal_meter.py + evals/banked_api_pool_ledger.py."
+
+[[self_invention_debt_register.runners]]
+path = "evals/jev_decision_engine.py"
+adr = "ADR-0056"
+status = "frozen_delete_to_add"
+replacement_targets = ["mapie", "inspect-ai", "pydantic"]
+retirement_plan = "Freeze strictly at 6,717 LOC in [self_invention_debt_register] (zero growth); decompose into thin MAPIE/scikit-learn calibrator, native inspect-ai blind-audit task, and existing evals/advisory_contract.py + src/tier0_sota/paper_jev_shadow_advisor.py, then delete monolith."
+
+[[self_invention_debt_register.runners]]
+path = "evals/pr_review_eval_v2/ast_diff_context.py"
+adr = "ADR-0057"
+status = "frozen_delete_to_add"
+replacement_targets = ["alibaba/open-code-review", "laude-institute/rev-engine", "codebase-memory-mcp"]
+retirement_plan = "Keep frozen in [self_invention_debt_register]; alibaba/open-code-review@v1.14.11 is E3_VERIFIED on eval-03/eval-07, while laude-institute/rev-engine@028dbfa4 is held at E2 pilot pending BLOCKER-REV-1/2. Delete strictly after ocr passes udiff-05 parent-class Defect-A and rev-engine clears BLOCKER-REV-1/2."
+
+[[self_invention_debt_register.runners]]
+path = "evals/pr_review_eval_v2/meter_and_grade.py"
+adr = "ADR-0057"
+status = "frozen_delete_to_add"
+replacement_targets = ["alibaba/open-code-review", "inspect-ai", "promptfoo", "laude-institute/rev-engine"]
+retirement_plan = "Keep frozen in [self_invention_debt_register]; promote E3_VERIFIED alibaba/open-code-review@v1.14.11 as primary local/CI PR reviewer, delete duplicated pricing/budget guard in favor of evals/decimal_meter.py, migrate 20 blinded cases into native inspect_ai.Task + offline Promptfoo schema gate, and retire module."
+
+[[self_invention_debt_register.runners]]
+path = "evals/sota_frameworks_power_router.py"
+adr = "ADR-0055"
+status = "frozen_delete_to_add"
+replacement_targets = ["cheaper-inference/OmniRoute", "maximhq/bifrost", "pydantic"]
+retirement_plan = "Freeze at 5,296 LOC in [self_invention_debt_register] (zero new functions); migrate tests/test_sota_frameworks_api_power_router.py and test_w50_* onto canonical evals/decimal_meter.py + evals/banked_api_pool_ledger.py + OmniRoute native health/routing contract, then delete module."
+
+[[self_invention_debt_register.runners]]
+path = "evals/tiers_review_policy.py"
+adr = "ADR-0057"
+status = "frozen_delete_to_add"
+replacement_targets = ["laude-institute/rev-engine", "alibaba/open-code-review"]
+retirement_plan = "Freeze in [self_invention_debt_register]; replace custom opposite-family seat planning with declarative rev-engine config and consolidate Fable daily caps into canonical evals/banked_api_pool_ledger.py, then delete."
+
+[[self_invention_debt_register.runners]]
+path = "scripts/orca_account_failover.py"
+adr = "ADR-0033"
+status = "frozen_delete_to_add"
+replacement_targets = ["stablyai/orca", "cheaper-inference/OmniRoute", "maximhq/bifrost", "laude-institute/rev-engine"]
+retirement_plan = "Freeze at 5,034 LOC in [self_invention_debt_register]; delegate account selection to native Orca CLI + single shared agy-sota-practice dispatch_route contract and reviewer routing to rev-engine, then retire module."
+
+[[self_invention_debt_register.runners]]
+path = "scripts/run_promptfoo_live.py"
+adr = "ADR-0048"
+status = "frozen_delete_to_add"
+replacement_targets = ["promptfoo", "inspect-ai", "mlflow"]
+retirement_plan = "Freeze at 2,235 LOC in [self_invention_debt_register]; use native Promptfoo 0.127.0 offline CI (`evals/t4_promptfoo/`) and Inspect AI 0.3.297 + <=200-LOC decimal_meter pre-budget wrapper for live evals, then retire script."
 
 [official_upstream_org_audit]
 verified_date = "2026-11-27"
