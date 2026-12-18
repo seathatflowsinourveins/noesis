@@ -562,6 +562,69 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         obs_stall401.call("sip", 0.5, lambda: sc_stall401._enrich_sip(["NVDA"], datetime.now(UTC)))
     assert stall_err.value.response is not None and stall_err.value.response.status_code == 401
 
+    # Closed-reader / close() errors on 403 never discard latched auth failure in adapter or TRF.
+    class _BrokenBodyResponse(Response):
+        @property
+        def content(self) -> bytes:
+            raise ValueError("I/O operation on closed file")
+
+        def close(self) -> None:
+            raise RuntimeError("socket cleanup failed")
+
+    def _broken_403_send(*_a, **_kw):
+        bad_resp = _BrokenBodyResponse()
+        bad_resp.status_code = 403
+        bad_resp.reason = "Forbidden"
+        bad_resp.url = "https://fixture.invalid/trades/NVDA"
+        return bad_resp
+
+    obs_broken = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sess_broken = Session()
+    sess_broken.trust_env = False
+    data_broken = SimpleNamespace(
+        _session=sess_broken,
+        get_stock_trades=lambda req: sess_broken.get(
+            f"https://fixture.invalid/trades/{req.symbol_or_symbols}"
+        ).json(),
+    )
+    obs_broken.mount(data_broken)
+    sc_broken = scanner.ExtremeMoverScanner(
+        observer=obs_broken, pin_symbols=("NVDA",), data_client=data_broken
+    )
+    with (
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars),
+        patch.object(HTTPAdapter, "send", _broken_403_send),
+        patch.object(
+            scanner,
+            "fetch_stock_trades_paginated",
+            side_effect=lambda dc, req, **_kw: {req.symbol_or_symbols: dc.get_stock_trades(req)},
+        ),
+        pytest.raises(HTTPError) as broken_err,
+    ):
+        obs_broken.call("sip", 5.0, lambda: sc_broken._enrich_sip(["NVDA"], datetime.now(UTC)))
+    assert broken_err.value.response is not None and broken_err.value.response.status_code == 403
+
+    def _latched_401_then_value_error(*_a, **_kw):
+        r401 = Response()
+        r401.status_code = 401
+        obs_broken._record_failure(HTTPError("401 Unauthorized", response=r401))
+        raise ValueError("I/O operation on closed file")
+
+    obs_broken.failure = None
+    with (
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars),
+        patch.object(
+            scanner.ExtremeMoverScanner,
+            "_fetch_trf_window",
+            side_effect=_latched_401_then_value_error,
+        ),
+        pytest.raises(HTTPError) as fallback_err,
+    ):
+        obs_broken.call("sip", 5.0, lambda: sc_broken._enrich_sip(["NVDA"], datetime.now(UTC)))
+    assert (
+        fallback_err.value.response is not None and fallback_err.value.response.status_code == 401
+    )
+
 
 if __name__ == "__main__":
     _child(Path(sys.argv[1]), sys.argv[2], datetime.fromisoformat(sys.argv[3]))

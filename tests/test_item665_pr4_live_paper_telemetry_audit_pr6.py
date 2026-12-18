@@ -4520,6 +4520,55 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
     # 5 - 1 (get_order_by_id) - 1 (timed-out post-fill get_account) = 3 persisted.
     assert real_out is not None and real_out["remaining_lookups"] == 3
 
+    # Pass 2 timeout inside real reconcile_fills preserves decremented remaining_lookups (29 -> 28).
+    class _Pass2OrderTimeoutBroker:
+        def get(self, _path: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "20261208161001::exec-p2-to",
+                    "order_id": "ord-p2-timeout",
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "120.00",
+                    "transaction_time": now.isoformat(),
+                }
+            ]
+
+        def get_order_by_id(self, _oid: str, _req: Any = None) -> Any:
+            raise requests.exceptions.Timeout("get_order_by_id timed out in pass 2")
+
+    pa_acct.trading_client = _Pass2OrderTimeoutBroker()
+    runner._set_last_reconcile_outcome(
+        pa_acct,
+        {
+            "reconcile_clean": False,
+            "backlog_remaining": True,
+            "zero_progress_deferral": False,
+            "reconcile_deferred_by_deadline": True,
+            "reconcile_parked_fills_count": 0,
+            "reconcile_caught_up": False,
+            "remaining_lookups": 29,
+            "error": None,
+        },
+    )
+    with monkeypatch.context() as mp_real:
+        mp_real.setattr(runner, "reconcile_fills", real_reconcile_fills)
+        p2_clean, p2_err, _p2_parked, p2_fault, p2_out = runner._reconcile_lane_observation(
+            pa_acct,
+            shared_data,
+            lane_deadline=time.monotonic() + 3.0,
+            run_parked_step=False,
+            catchup_after_progress=True,
+        )
+    assert p2_clean is None and p2_err is None and p2_fault is False
+    assert p2_out is not None
+    assert p2_out["reconcile_deferred_by_deadline"] is True
+    assert p2_out["remaining_lookups"] == 28
+    p2_saved = runner.last_reconcile_outcome(pa_acct)
+    assert p2_saved is not None and p2_saved["remaining_lookups"] == 28
+
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(
     tmp_path: Path,

@@ -4581,6 +4581,14 @@ def reconcile_fills(
         pending_unattributable.clear()
         return unresolved
 
+    def _persist_budget_on_abort() -> None:
+        if lookup_budget is None:
+            return
+        cur_out = last_reconcile_outcome(lane)
+        if cur_out is not None:
+            cur_out["remaining_lookups"] = max(0, int(lookup_budget[0]))
+            _set_last_reconcile_outcome(lane, cur_out)
+
     while True:
         if max_pages is not None and pages_processed >= max_pages:
             backlog_remaining = True
@@ -4626,6 +4634,10 @@ def reconcile_fills(
                     existing_token,
                 )
                 break
+            _persist_budget_on_abort()
+            raise
+        except Exception:
+            _persist_budget_on_abort()
             raise
         if not activities:
             caught_up = True
@@ -5137,9 +5149,11 @@ def reconcile_fills(
                 )
             else:
                 page_aborted = True
+                _persist_budget_on_abort()
                 raise
         except Exception:
             page_aborted = True
+            _persist_budget_on_abort()
             raise
         finally:
             if page_aborted and last_completed_fill is not None:
@@ -5604,9 +5618,12 @@ def _reconcile_lane_observation(
             and prior_outcome is not None
             and _is_reconcile_timeout_error(exc)
         ):
+            latest_outcome = last_reconcile_outcome(lane)
             restored = dict(prior_outcome)
             restored["backlog_remaining"] = True
             restored["reconcile_deferred_by_deadline"] = True
+            if isinstance(latest_outcome, dict) and "remaining_lookups" in latest_outcome:
+                restored["remaining_lookups"] = latest_outcome["remaining_lookups"]
             _set_last_reconcile_outcome(lane, restored)
             return (
                 None,

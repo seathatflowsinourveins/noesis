@@ -736,7 +736,9 @@ FEED_BOUNDARY_FIRST_MINUTE_NO_BARS = "FEED_BOUNDARY_FIRST_MINUTE_NO_BARS"
 ObserverRequestException = RequestException
 
 
-def _http_exc_status_code(exc: BaseException) -> int | None:
+def _http_exc_status_code(exc: BaseException | None) -> int | None:
+    if exc is None:
+        return None
     code = getattr(exc, "status_code", None)
     if code is None:
         code = getattr(getattr(exc, "response", None), "status_code", None)
@@ -898,13 +900,9 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
             self.cycle._record_failure(exc)
             raise
         if auth_exc is not None:
-            if not stream:
-                try:
-                    _ = response.content
-                except (RequestException, TimeoutError, OSError):
-                    response.close()
-                    raise auth_exc from None
-            return response
+            with contextlib.suppress(Exception):
+                response.close()
+            raise auth_exc from None
         self.cycle.remaining()
         return response
 
@@ -9102,10 +9100,20 @@ class ExtremeMoverScanner:
                 limit=limit,
             )
         except (APIError, OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
-            if _http_exc_status_code(exc) in (401, 403) or time.monotonic() >= obs.deadline:
+            with obs._failure_lock:
+                latched_failure = obs.failure
+            if _http_exc_status_code(exc) in (401, 403):
+                raise
+            if latched_failure is not None and _http_exc_status_code(latched_failure) in (401, 403):
+                raise latched_failure from exc
+            if _http_exc_status_code(prior_failure) in (401, 403) and prior_failure is not None:
+                raise prior_failure from exc
+            if time.monotonic() >= obs.deadline:
                 raise
             if prior_failure is None:
-                obs.failure = None
+                with obs._failure_lock:
+                    if _http_exc_status_code(obs.failure) not in (401, 403):
+                        obs.failure = None
             obs.status["trf"] = "timeout" if isinstance(exc, Timeout) else "unavailable"
             logging.getLogger(__name__).warning(
                 "Scanner TRF enrichment degraded (%s: %s); preserving required SIP bars",
