@@ -458,6 +458,8 @@ class TvDisplayAlertV1(BaseModel):
     def _require_finite_non_bool_price(cls, value: Any) -> Any:
         if isinstance(value, bool):
             raise ValueError("trigger_price must not be bool")
+        if isinstance(value, str) and len(value.strip()) > 128:
+            raise ValueError("trigger_price token exceeds max 128 characters")
         if isinstance(value, float):
             if not math.isfinite(value):
                 raise ValueError("trigger_price must be finite")
@@ -510,8 +512,25 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
 
 
+_MAX_JSON_NUMBER_TOKEN_LEN = 128
+_MAX_EXACT_DECIMAL_RAW_DIGITS = 128
+_MAX_EXACT_DECIMAL_SIG_DIGITS = 64
+
+
+def _parse_json_finite_float(text: str) -> float:
+    """Decode JSON floats strictly as finite IEEE floats (preserves JSON types)."""
+    if len(text) > _MAX_JSON_NUMBER_TOKEN_LEN:
+        raise ValueError(f"JSON numeric token exceeds {_MAX_JSON_NUMBER_TOKEN_LEN} characters")
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(f"Non-finite JSON number not allowed: {text!r}")
+    return value
+
+
 def _parse_json_decimal_strict(text: str) -> Decimal:
-    """Decode JSON floats as exact finite Decimal to preserve high-precision distinct prices."""
+    """Decode display-alert JSON floats as bounded exact finite Decimal (O(1) token cap)."""
+    if len(text) > _MAX_JSON_NUMBER_TOKEN_LEN:
+        raise ValueError(f"JSON numeric token exceeds {_MAX_JSON_NUMBER_TOKEN_LEN} characters")
     try:
         value = Decimal(text)
     except InvalidOperation as exc:
@@ -521,36 +540,59 @@ def _parse_json_decimal_strict(text: str) -> Decimal:
     return value
 
 
-def _loads_strict_json(raw_text: str) -> Any:
-    """Parse JSON strictly: unique object keys, no NaN/Infinity, lossless Decimal floats."""
+def _loads_strict_json(raw_text: str, *, preserve_decimal_floats: bool = False) -> Any:
+    """Parse JSON strictly: unique object keys, no NaN/Infinity, bounded numeric tokens.
+
+    Stageable ``TvAlertV1`` payloads preserve standard finite JSON ``float`` types (so nested
+    metadata such as ``momentum_trigger_reason`` stays JSON-serializable and wire float bounds
+    cannot diverge from exact validation); read-only ``TvDisplayAlertV1`` payloads opt into
+    bounded ``Decimal`` float parsing.
+    """
     try:
         return json.loads(
             raw_text,
             object_pairs_hook=_strict_unique_object,
             parse_constant=_reject_json_constant,
-            parse_float=_parse_json_decimal_strict,
+            parse_float=(
+                _parse_json_decimal_strict if preserve_decimal_floats else _parse_json_finite_float
+            ),
         )
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON payload: {exc}") from exc
 
 
 def _format_decimal_exact_no_round(value: Decimal) -> str:
-    """Format a finite positive Decimal without ambient context rounding (no normalize())."""
+    """Format a finite positive Decimal without ambient rounding or large-coefficient expansion.
+
+    Supported exact display domain: ``0 < float(value) < 1e9``, ``<= 128`` raw tuple digits,
+    ``<= 64`` significant digits, and normalized exponent in ``[-330, 9]``.
+    """
     if not value.is_finite():
         raise ValueError("trigger_price must be finite")
     sign, digits, exponent = value.as_tuple()
     if sign or not isinstance(exponent, int):
         raise ValueError("trigger_price must be a positive finite Decimal")
-    raw = "".join(str(d) for d in digits).lstrip("0")
-    if not raw:
+    n_digits = len(digits)
+    if n_digits > _MAX_EXACT_DECIMAL_RAW_DIGITS:
+        raise ValueError(
+            f"trigger_price exceeds max {_MAX_EXACT_DECIMAL_RAW_DIGITS} raw decimal digits"
+        )
+    start = 0
+    while start < n_digits and digits[start] == 0:
+        start += 1
+    if start == n_digits:
         raise ValueError("trigger_price must be strictly positive")
-    stripped = raw.rstrip("0")
-    exp = exponent + (len(raw) - len(stripped))
-    if len(stripped) > 64 or exp < -324 or exp > 9:
+    end = n_digits
+    while end > start and digits[end - 1] == 0:
+        end -= 1
+    sig_len = end - start
+    exp = exponent + (n_digits - end)
+    if sig_len > _MAX_EXACT_DECIMAL_SIG_DIGITS or exp < -330 or exp > 9:
         raise ValueError("trigger_price exceeds supported exact decimal precision")
+    stripped = "".join(str(d) for d in digits[start:end])
     if exp >= 0:
         return stripped + ("0" * exp)
-    pos = len(stripped) + exp
+    pos = sig_len + exp
     if pos > 0:
         return f"{stripped[:pos]}.{stripped[pos:]}"
     return "0." + ("0" * (-pos)) + stripped
@@ -2647,6 +2689,29 @@ def validate_tv_alert_payload(
     if m.momentum_trigger_reason:
         reason_raw = {**m.momentum_trigger_reason, **reason_raw}
 
+    trig_f = float(m.trigger_price)
+    stop_f = float(q_stop)
+    stop_dist_f = float(stop_dist_pct)
+    natr_f = float(m.natr_pct)
+    if not math.isfinite(trig_f) or trig_f <= 0.0 or trig_f >= 1e9:
+        raise ValueError(
+            f"Serialized trigger_price {m.trigger_price} overflows or underflows (0, 1e9)"
+        )
+    if not math.isfinite(stop_f) or stop_f <= 0.0 or stop_f >= 1e9:
+        raise ValueError(f"Serialized stop_price {q_stop} overflows or underflows (0, 1e9)")
+    if m.side == "BUY" and stop_f >= trig_f:
+        raise ValueError(
+            f"Serialized BUY stop {stop_f} must stay strictly < trigger {trig_f} after float cast"
+        )
+    if m.side == "SELL" and stop_f <= trig_f:
+        raise ValueError(
+            f"Serialized SELL stop {stop_f} must stay strictly > trigger {trig_f} after float cast"
+        )
+    if not math.isfinite(natr_f) or natr_f <= 0.0:
+        raise ValueError(f"Serialized natr_pct {m.natr_pct} must stay positive and finite")
+    if not math.isfinite(stop_dist_f) or stop_dist_f <= 0.0:
+        raise ValueError(f"Serialized stop_distance_pct {stop_dist_pct} must stay positive")
+
     staged: dict[str, Any] = {
         "alert_id": staged_alert_id,
         "schema_version": m.schema_version,
@@ -2659,14 +2724,14 @@ def validate_tv_alert_payload(
         "venue_profile": resolved_vp,
         "session": m.session,
         "order_type": m.order_type,
-        "trigger_price": float(m.trigger_price),
-        "stop_price": float(q_stop),
-        "stop_distance_pct": float(stop_dist_pct),
+        "trigger_price": trig_f,
+        "stop_price": stop_f,
+        "stop_distance_pct": stop_dist_f,
         "limit_collar_bps": m.limit_collar_bps
         if m.order_type == "STOP_LIMIT"
         else float(prof.limit_collar_pct * 10_000),
         "trailing_schedule": m.trailing_schedule,
-        "natr_pct": float(m.natr_pct),
+        "natr_pct": natr_f,
         "auto_reverse": m.auto_reverse,
         "auto_reentry": m.auto_reentry,
         "reentry_cooldown_secs": m.reentry_cooldown_secs,
@@ -2744,6 +2809,10 @@ def stage_tv_alert_preset(
         if close_session == "CLOSED":
             raise ValueError("Cannot stage an OVERNIGHT bar while XNYS was closed")
         _check_bar_start(close_ms, close_session)
+    try:
+        json.dumps(preset, allow_nan=False)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"Staged preset is not strictly JSON-serializable: {exc}") from exc
     with _staged_file_lock(staged_path):
         if live_intake and staged_path.is_file():
             prune_and_archive_staged_presets(
@@ -7641,19 +7710,21 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "cannot enter --live-intake"
             )
         if a.validate_display_alert == "-":
-            raw_disp = _loads_strict_json(sys.stdin.read())
+            raw_disp_text = sys.stdin.read()
         else:
-            raw_disp = _loads_strict_json(
-                _read_regular_bytes_nofollow(Path(a.validate_display_alert)).decode("utf-8")
+            raw_disp_text = _read_regular_bytes_nofollow(Path(a.validate_display_alert)).decode(
+                "utf-8"
             )
+        raw_disp = _loads_strict_json(raw_disp_text, preserve_decimal_floats=True)
         disp_items = raw_disp if isinstance(raw_disp, list) else [raw_disp]
         print(json.dumps(_build_read_only_display_alert_receipt(disp_items), indent=2))
         return
     if a.ingest_stdin or a.ingest_file is not None:
         if a.ingest_stdin:
-            raw = _loads_strict_json(sys.stdin.read())
+            raw_ingest_text = sys.stdin.read()
         else:
-            raw = _loads_strict_json(_read_regular_bytes_nofollow(a.ingest_file).decode("utf-8"))
+            raw_ingest_text = _read_regular_bytes_nofollow(a.ingest_file).decode("utf-8")
+        raw = _loads_strict_json(raw_ingest_text, preserve_decimal_floats=False)
         items = raw if isinstance(raw, list) else [raw]
         has_display = any(is_tv_display_alert_payload(item) for item in items)
         if has_display:
@@ -7667,7 +7738,11 @@ def main(argv: Sequence[str] | None = None) -> None:
                     "Cannot mix read-only tier0.tv-display-alert.v1 with stageable "
                     "tier0.tv-alert.v1 payloads in one batch"
                 )
-            print(json.dumps(_build_read_only_display_alert_receipt(items), indent=2))
+            raw_disp_exact = _loads_strict_json(raw_ingest_text, preserve_decimal_floats=True)
+            disp_exact_items = (
+                raw_disp_exact if isinstance(raw_disp_exact, list) else [raw_disp_exact]
+            )
+            print(json.dumps(_build_read_only_display_alert_receipt(disp_exact_items), indent=2))
             return
         # Stage the exact already-parsed immutable batch (zero file-reopen TOCTOU).
         staged = [
