@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import copy
+import decimal
 import hashlib
 import json
 import logging
@@ -18,6 +19,7 @@ from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_CEILING, ROUND_FLOOR, ROUND_HALF_UP, Decimal, InvalidOperation
+from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any, Literal, cast, get_args
@@ -348,6 +350,12 @@ class TvAlertV1(BaseModel):
     def _reject_bool(cls, v: Any) -> Any:
         if isinstance(v, bool):
             raise ValueError("numeric alert field must not be bool")
+        if isinstance(v, str) and len(v) > _MAX_JSON_NUMBER_TOKEN_LEN:
+            raise ValueError(
+                f"numeric alert token exceeds max {_MAX_JSON_NUMBER_TOKEN_LEN} characters"
+            )
+        if isinstance(v, Decimal):
+            _preflight_bounded_decimal(v, label="numeric alert field", allow_zero=True)
         return str(v) if isinstance(v, float) else v
 
     @field_validator(
@@ -458,14 +466,16 @@ class TvDisplayAlertV1(BaseModel):
     def _require_finite_non_bool_price(cls, value: Any) -> Any:
         if isinstance(value, bool):
             raise ValueError("trigger_price must not be bool")
-        if isinstance(value, str) and len(value.strip()) > 128:
-            raise ValueError("trigger_price token exceeds max 128 characters")
+        if isinstance(value, str) and len(value) > _MAX_JSON_NUMBER_TOKEN_LEN:
+            raise ValueError(
+                f"trigger_price token exceeds max {_MAX_JSON_NUMBER_TOKEN_LEN} characters"
+            )
         if isinstance(value, float):
             if not math.isfinite(value):
                 raise ValueError("trigger_price must be finite")
             return str(value)
-        if isinstance(value, Decimal) and not value.is_finite():
-            raise ValueError("trigger_price must be finite")
+        if isinstance(value, Decimal):
+            _preflight_bounded_decimal(value, label="trigger_price")
         return value
 
     @field_validator("symbol", mode="before")
@@ -497,14 +507,45 @@ def is_tv_display_alert_payload(payload: Any) -> bool:
     )
 
 
-def _strict_unique_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
-    """Reject duplicate JSON object keys fail-closed (matches publisher.py strict decoding)."""
-    result: dict[str, Any] = {}
-    for key, val in items:
-        if key in result:
-            raise ValueError(f"Duplicate JSON key: {key!r}")
-        result[key] = val
-    return result
+_MAX_JSON_PAYLOAD_BYTES = 10_000_000
+_MAX_JSON_NUMBER_TOKEN_LEN = 512
+_MAX_JSON_INT_TOKEN_LEN = 64
+_MAX_EXACT_DECIMAL_RAW_DIGITS = 512
+_MAX_EXACT_DECIMAL_SIG_DIGITS = 64
+_DECIMAL_PREFLIGHT_CTX = decimal.Context(
+    prec=600, traps=[decimal.Rounded, decimal.InvalidOperation]
+)
+_DECIMAL_QUANTUM_FLOOR = Decimal("1e-330")
+_GOVERNED_EXACT_DECIMAL_KEYS: frozenset[str] = frozenset(
+    {"trigger_price", "stop_price", "natr_pct"}
+)
+
+
+class _JsonDecimal(Decimal):
+    """Marker Decimal produced by JSON float parsing so governed vs metadata keys split cleanly."""
+
+
+def _preflight_bounded_decimal(
+    value: Decimal, *, label: str = "trigger_price", allow_zero: bool = False
+) -> None:
+    """Reject non-finite or huge-coefficient Decimals in O(1) memory before as_tuple()/str()."""
+    if not value.is_finite():
+        raise ValueError(f"{label} must be finite")
+    if sys.getsizeof(value) > 4096:
+        raise ValueError(f"{label} exceeds supported exact decimal size")
+    if value.is_zero():
+        if allow_zero:
+            return
+        raise ValueError(f"{label} must be strictly positive")
+    if value.is_signed():
+        raise ValueError(f"{label} must be strictly positive")
+    adj = value.adjusted()
+    if adj < -330 or adj > 9:
+        raise ValueError(f"{label} outside supported finite domain (0, 1e9)")
+    try:
+        _DECIMAL_PREFLIGHT_CTX.quantize(value, _DECIMAL_QUANTUM_FLOOR)
+    except decimal.DecimalException as exc:
+        raise ValueError(f"{label} exceeds supported exact decimal precision") from exc
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -512,27 +553,19 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
 
 
-_MAX_JSON_NUMBER_TOKEN_LEN = 128
-_MAX_EXACT_DECIMAL_RAW_DIGITS = 128
-_MAX_EXACT_DECIMAL_SIG_DIGITS = 64
+def _parse_json_int_strict(text: str) -> int:
+    """Decode JSON integers with an O(1) token-length cap."""
+    if len(text) > _MAX_JSON_INT_TOKEN_LEN:
+        raise ValueError(f"JSON integer token exceeds {_MAX_JSON_INT_TOKEN_LEN} characters")
+    return int(text)
 
 
-def _parse_json_finite_float(text: str) -> float:
-    """Decode JSON floats strictly as finite IEEE floats (preserves JSON types)."""
-    if len(text) > _MAX_JSON_NUMBER_TOKEN_LEN:
-        raise ValueError(f"JSON numeric token exceeds {_MAX_JSON_NUMBER_TOKEN_LEN} characters")
-    value = float(text)
-    if not math.isfinite(value):
-        raise ValueError(f"Non-finite JSON number not allowed: {text!r}")
-    return value
-
-
-def _parse_json_decimal_strict(text: str) -> Decimal:
-    """Decode display-alert JSON floats as bounded exact finite Decimal (O(1) token cap)."""
+def _parse_json_decimal_marker(text: str) -> _JsonDecimal:
+    """Decode JSON floats as O(1)-bounded exact ``_JsonDecimal`` tokens."""
     if len(text) > _MAX_JSON_NUMBER_TOKEN_LEN:
         raise ValueError(f"JSON numeric token exceeds {_MAX_JSON_NUMBER_TOKEN_LEN} characters")
     try:
-        value = Decimal(text)
+        value = _JsonDecimal(text)
     except InvalidOperation as exc:
         raise ValueError(f"Invalid JSON decimal number: {text!r}") from exc
     if not value.is_finite():
@@ -540,35 +573,111 @@ def _parse_json_decimal_strict(text: str) -> Decimal:
     return value
 
 
-def _loads_strict_json(raw_text: str, *, preserve_decimal_floats: bool = False) -> Any:
-    """Parse JSON strictly: unique object keys, no NaN/Infinity, bounded numeric tokens.
+def _coerce_json_decimal_value(value: Any, *, keep_exact: bool) -> Any:
+    """Convert ``_JsonDecimal`` to exact ``Decimal`` or finite ``float`` recursively."""
+    if isinstance(value, _JsonDecimal):
+        if keep_exact:
+            return Decimal(value)
+        flt = float(value)
+        if not math.isfinite(flt):
+            raise ValueError(f"Non-finite JSON float value not allowed: {value!r}")
+        return flt
+    if isinstance(value, list):
+        return [_coerce_json_decimal_value(v, keep_exact=keep_exact) for v in value]
+    return value
 
-    Stageable ``TvAlertV1`` payloads preserve standard finite JSON ``float`` types (so nested
-    metadata such as ``momentum_trigger_reason`` stays JSON-serializable and wire float bounds
-    cannot diverge from exact validation); read-only ``TvDisplayAlertV1`` payloads opt into
-    bounded ``Decimal`` float parsing.
+
+def _strict_unique_object(
+    items: list[tuple[str, Any]],
+    *,
+    preserve_decimal_floats: bool = False,
+    exact_governed_fields: bool = False,
+) -> dict[str, Any]:
+    """Reject duplicate JSON object keys and split governed Decimal vs metadata float decoding."""
+    result: dict[str, Any] = {}
+    for key, val in items:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        keep = preserve_decimal_floats or (
+            exact_governed_fields and key in _GOVERNED_EXACT_DECIMAL_KEYS
+        )
+        result[key] = _coerce_json_decimal_value(val, keep_exact=keep)
+    return result
+
+
+def _loads_strict_json(
+    raw_text: str,
+    *,
+    preserve_decimal_floats: bool = False,
+    exact_governed_fields: bool = False,
+) -> Any:
+    """Parse JSON strictly: bounded size/tokens, unique keys, no NaN/Infinity.
+
+    When ``exact_governed_fields=True`` (stageable alert intake), governed numeric keys
+    (``trigger_price``, ``stop_price``, ``natr_pct``) preserve exact ``Decimal`` precision
+    through validation while metadata decodes as finite JSON ``float``; read-only display alerts
+    opt into ``preserve_decimal_floats=True``.
     """
+    if len(raw_text.encode("utf-8")) > _MAX_JSON_PAYLOAD_BYTES:
+        raise ValueError(f"JSON payload exceeds max {_MAX_JSON_PAYLOAD_BYTES} bytes")
     try:
-        return json.loads(
+        parsed = json.loads(
             raw_text,
-            object_pairs_hook=_strict_unique_object,
-            parse_constant=_reject_json_constant,
-            parse_float=(
-                _parse_json_decimal_strict if preserve_decimal_floats else _parse_json_finite_float
+            object_pairs_hook=lambda pairs: _strict_unique_object(
+                pairs,
+                preserve_decimal_floats=preserve_decimal_floats,
+                exact_governed_fields=exact_governed_fields,
             ),
+            parse_constant=_reject_json_constant,
+            parse_int=_parse_json_int_strict,
+            parse_float=_parse_json_decimal_marker,
         )
     except json.JSONDecodeError as exc:
         raise ValueError(f"Invalid JSON payload: {exc}") from exc
+    return _coerce_json_decimal_value(parsed, keep_exact=preserve_decimal_floats)
+
+
+def _validate_strict_json_value(value: Any, *, path: str = "$") -> None:
+    """Recursively reject non-str mapping keys, non-finite floats, and non-JSON types."""
+    if value is None or isinstance(value, (bool, str)):
+        return
+    if isinstance(value, int):
+        if value.bit_length() > 213:  # > 64 decimal digits
+            raise ValueError(f"Integer exceeds bounded 64-digit JSON limit at {path}")
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise ValueError(f"Non-finite float at {path}")
+        return
+    if isinstance(value, list):
+        for idx, item in enumerate(value):
+            _validate_strict_json_value(item, path=f"{path}[{idx}]")
+        return
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if type(k) is not str:
+                raise ValueError(
+                    f"Non-string mapping key {k!r} ({type(k).__name__}) refused at {path}"
+                )
+            _validate_strict_json_value(v, path=f"{path}.{k}")
+        return
+    raise ValueError(f"Non-JSON-serializable value type {type(value).__name__} at {path}")
+
+
+def _require_native_bridge_path(path: Path) -> None:
+    """Enforce shared native operational filesystem check (rejects symlinks, 9p, drvfs)."""
+    from tier0_sota.tv import publisher
+
+    publisher._require_native(path)
 
 
 def _format_decimal_exact_no_round(value: Decimal) -> str:
     """Format a finite positive Decimal without ambient rounding or large-coefficient expansion.
 
-    Supported exact display domain: ``0 < float(value) < 1e9``, ``<= 128`` raw tuple digits,
+    Supported exact display domain: ``0 < float(value) < 1e9``, ``<= 512`` raw tuple digits,
     ``<= 64`` significant digits, and normalized exponent in ``[-330, 9]``.
     """
-    if not value.is_finite():
-        raise ValueError("trigger_price must be finite")
+    _preflight_bounded_decimal(value, label="trigger_price")
     sign, digits, exponent = value.as_tuple()
     if sign or not isinstance(exponent, int):
         raise ValueError("trigger_price must be a positive finite Decimal")
@@ -602,6 +711,11 @@ def validate_tv_display_alert_payload(payload: Mapping[str, Any]) -> dict[str, A
     """Validate a read-only tier0.tv-display-alert.v1 payload fail-closed (never stageable)."""
     if not isinstance(payload, Mapping):
         raise ValueError("Display alert payload must be a mapping")
+    raw_tp = payload.get("trigger_price")
+    if isinstance(raw_tp, str) and len(raw_tp) > _MAX_JSON_NUMBER_TOKEN_LEN:
+        raise ValueError(f"trigger_price token exceeds max {_MAX_JSON_NUMBER_TOKEN_LEN} characters")
+    if isinstance(raw_tp, Decimal):
+        _preflight_bounded_decimal(raw_tp, label="trigger_price")
     refuse_live_endpoints(payload)
     try:
         m = TvDisplayAlertV1.model_validate(dict(payload))
@@ -704,7 +818,9 @@ def refuse_live_endpoints(payload: Mapping[str, Any]) -> None:
     syntax, explicit port/cdp/endpoint/live markers, or values under endpoint/port/host/url/cdp
     keys — never false-positiving on arbitrary numeric prices, timestamps, volumes, or hex IDs.
     """
-    raw = json.dumps(dict(payload), default=str).lower()
+    raw = json.dumps(
+        dict(payload), default=lambda x: "<DEC>" if isinstance(x, Decimal) else str(x)
+    ).lower()
     live_alpaca = "alpaca" in raw and "paper-api" not in raw and "markets" in raw
     if live_alpaca or _LIVE_ALPACA_RE.search(raw):
         raise ValueError(_REFUSE_LIVE_ENDPOINT_MSG)
@@ -1215,68 +1331,134 @@ def _staged_file_lock(
                 depths.pop(lock_path, None)
 
 
+def _validate_existing_staged_preset_row(item: Any) -> dict[str, Any]:
+    """Fail-closed validation of every pre-existing staged row before re-publishing."""
+    if not isinstance(item, Mapping):
+        raise ValueError("Pre-existing staged preset entry must be a JSON object")
+    aid = str(item.get("alert_id") or "").strip()
+    if not aid or not _HEX_ALERT_ID_RE.fullmatch(aid):
+        raise ValueError(f"Pre-existing staged preset has invalid alert_id: {aid!r}")
+    if type(item.get("qty")) is not int or item.get("qty") != 1:
+        raise ValueError(f"Pre-existing staged preset {aid} violates qty=1 lock")
+    if item.get("semi_auto_confirmed") is not False:
+        raise ValueError(
+            f"Pre-existing staged preset {aid} violates semi_auto_confirmed=False lock"
+        )
+    if (
+        item.get("paper_only") is False
+        or item.get("live_execution_enabled") is True
+        or item.get("order_eligible") is True
+    ):
+        raise ValueError(f"Pre-existing staged preset {aid} violates paper-only safety lock")
+    if item.get("bar_confirmed") is False:
+        raise ValueError(f"Pre-existing staged preset {aid} violates bar_confirmed lock")
+    refuse_live_endpoints(item)
+    _validate_strict_json_value(item, path=f"$.presets[{aid}]")
+    return dict(item)
+
+
+def _persist_staged_preset_batch_locked(
+    staged_path: Path,
+    presets: Sequence[Mapping[str, Any]],
+    *,
+    source: str,
+    status: str = "ACTIVE_STAGED",
+    input_form: str = "tv_alert_v1",
+) -> list[dict[str, Any]]:
+    """Pre-validate prior store + merged JSON BEFORE committing DuckDB/Parquet & staged JSON."""
+    if not presets:
+        raise ValueError("Cannot persist an empty preset batch")
+    _require_native_bridge_path(staged_path)
+    audit_db = _resolve_tv_audit_duckdb_path(staged_path)
+    _require_native_bridge_path(audit_db)
+
+    prepared: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+    for preset in presets:
+        aid = str(preset.get("alert_id") or "").strip()
+        if not aid:
+            raise ValueError("Staged preset must carry a stable non-empty alert_id")
+        _validate_strict_json_value(preset, path=f"$.preset[{aid}]")
+        contract = extract_active_preset_contract(preset, input_form=input_form)
+        prepared.append((aid, dict(preset), contract))
+
+    with _staged_file_lock(staged_path):
+        existing: Mapping[str, Any] = {}
+        if staged_path.is_file():
+            raw_existing_text = _read_regular_bytes_nofollow(staged_path).decode("utf-8")
+            loaded = _loads_strict_json(raw_existing_text, preserve_decimal_floats=False)
+            if not isinstance(loaded, Mapping):
+                raise ValueError(
+                    f"Existing staged presets file is not a JSON object: {staged_path}"
+                )
+            existing = loaded
+
+        merged_presets: dict[str, Any] = {}
+        raw_existing_presets = existing.get("presets")
+        if raw_existing_presets is not None:
+            if not isinstance(raw_existing_presets, list):
+                raise ValueError("Existing staged presets 'presets' field must be a list")
+            for item in raw_existing_presets:
+                validated_item = _validate_existing_staged_preset_row(item)
+                merged_presets[str(validated_item["alert_id"])] = validated_item
+
+        raw_contracts = existing.get("preset_contracts_by_alert_id")
+        merged_contracts: dict[str, Any] = {}
+        if raw_contracts is not None:
+            if not isinstance(raw_contracts, Mapping):
+                raise ValueError("Existing preset_contracts_by_alert_id must be a mapping")
+            for k, v in raw_contracts.items():
+                _validate_strict_json_value(v, path=f"$.contracts[{k}]")
+                merged_contracts[str(k)] = v
+
+        for aid, p_copy, contract in prepared:
+            merged_presets[aid] = p_copy
+            merged_contracts[aid] = contract
+
+        merged_doc = {
+            "schema_version": "tier0.staged-tv-presets.v1",
+            "updated_at_utc": datetime.now(UTC).isoformat(),
+            "paper_only": True,
+            "semi_auto_confirmed": False,
+            "live_execution_enabled": False,
+            "presets": list(merged_presets.values()),
+            "preset_contracts_by_alert_id": merged_contracts,
+        }
+        # Pre-serialize merged bytes BEFORE any DuckDB/Parquet commit so JSON write cannot fail.
+        _validate_strict_json_value(merged_doc, path="$")
+        rendered_json = json.dumps(merged_doc, indent=2, allow_nan=False) + "\n"
+
+        for _, p_copy, contract in prepared:
+            persist_tv_preset_duckdb(
+                audit_db,
+                p_copy,
+                source=source,
+                status=status,
+                input_form=contract["input_form"],
+            )
+        staged_path.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=staged_path.parent, prefix=f".{staged_path.name}.tmp.") as td:
+            tmp_f = Path(td) / staged_path.name
+            tmp_f.write_text(rendered_json, encoding="utf-8")
+            os.replace(tmp_f, staged_path)
+    return [c for _, _, c in prepared]
+
+
 def persist_staged_preset_record(
     staged_path: Path,
     preset: Mapping[str, Any],
     *,
-    source: str = "tv_bridge",
+    source: str,
     status: str = "ACTIVE_STAGED",
-    input_form: str | None = None,
+    input_form: str = "tv_alert_v1",
 ) -> dict[str, Any]:
-    """Commit DuckDB audit first, then merge-upsert staged JSON preserving prior tickets."""
-    aid = str(preset.get("alert_id") or "").strip()
-    if not aid:
-        raise ValueError("Staged preset must carry a stable non-empty alert_id")
-    contract = extract_active_preset_contract(preset, input_form=input_form)
-    with _staged_file_lock(staged_path):
-        existing: Mapping[str, Any] = {}
-        if staged_path.is_file():
-            loaded = json.loads(staged_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, Mapping):
-                existing = loaded
-        merged_presets: dict[str, Any] = {}
-        legacy_idx = 0
-        raw_existing_presets = existing.get("presets")
-        if isinstance(raw_existing_presets, list):
-            for item in raw_existing_presets:
-                if not isinstance(item, Mapping):
-                    continue
-                item_aid = str(item.get("alert_id") or "").strip()
-                key = item_aid if item_aid else f"__legacy_{legacy_idx}"
-                if not item_aid:
-                    legacy_idx += 1
-                merged_presets[key] = dict(item)
-        merged_presets[aid] = dict(preset)
-
-        raw_contracts = existing.get("preset_contracts_by_alert_id")
-        merged_contracts: dict[str, Any] = (
-            {str(k): v for k, v in raw_contracts.items()}
-            if isinstance(raw_contracts, Mapping)
-            else {}
-        )
-        merged_contracts[aid] = contract
-
-        # Commit durable DuckDB audit + Parquet snapshot BEFORE publishing active JSON ticket.
-        persist_tv_preset_duckdb(
-            _resolve_tv_audit_duckdb_path(staged_path),
-            preset,
-            source=source,
-            status=status,
-            input_form=contract["input_form"],
-        )
-        _atomic_write_json(
-            staged_path,
-            {
-                "schema_version": "tier0.staged-tv-presets.v1",
-                "updated_at_utc": datetime.now(UTC).isoformat(),
-                "paper_only": True,
-                "semi_auto_confirmed": False,
-                "live_execution_enabled": False,
-                "presets": list(merged_presets.values()),
-                "preset_contracts_by_alert_id": merged_contracts,
-            },
-        )
-    return contract
+    """Commit DuckDB audit first, then merge-upsert staged JSON preserving valid prior tickets."""
+    return _persist_staged_preset_batch_locked(
+        staged_path,
+        [preset],
+        source=source,
+        status=status,
+        input_form=input_form,
+    )[0]
 
 
 def sync_tv_audit_duckdb_snapshot(duckdb_path: Path) -> bool:
@@ -1838,7 +2020,9 @@ def validate_session_preset_contract(
                         f"SELL stop {raw_stop_d} (quantized {q_stop}) must be > trigger {ref_price}"
                     )
                 dist_pct = abs(ref_price - q_stop) / ref_price
-                if dist_pct > _risk.MAX_STOP_LOSS_PCT:
+                if abs(Fraction(ref_price) - Fraction(q_stop)) > Fraction(
+                    _risk.MAX_STOP_LOSS_PCT
+                ) * Fraction(ref_price):
                     raise ValueError(f"Stop distance {dist_pct} exceeds {_risk.MAX_STOP_LOSS_PCT}")
             validated_local_stop = q_stop
 
@@ -2505,6 +2689,12 @@ def validate_tv_alert_payload(
     """Validate a tier0.tv-alert.v1 payload fail-closed and return normalized staged preset."""
     if not isinstance(payload, Mapping):
         raise ValueError("Alert payload must be a mapping")
+    for _gk in ("trigger_price", "stop_price", "natr_pct", "limit_collar_bps"):
+        _gv = payload.get(_gk)
+        if isinstance(_gv, str) and len(_gv) > _MAX_JSON_NUMBER_TOKEN_LEN:
+            raise ValueError(f"{_gk} token exceeds max {_MAX_JSON_NUMBER_TOKEN_LEN} characters")
+        if isinstance(_gv, Decimal):
+            _preflight_bounded_decimal(_gv, label=_gk, allow_zero=True)
     refuse_live_endpoints(payload)
     try:
         m = TvAlertV1.model_validate(dict(payload))
@@ -2538,6 +2728,11 @@ def validate_tv_alert_payload(
     prof = contract["profile"]
 
     q_stop = _risk.quantize_rule_612(m.stop_price, side=route_side, is_stop=True)
+    if m.stop_price != q_stop:
+        raise ValueError(
+            f"Off-grid stop_price {m.stop_price} violates Rule-612 initial stop tick "
+            f"(expected {q_stop})"
+        )
     if m.side == "BUY" and q_stop >= m.trigger_price:
         raise ValueError(
             f"BUY stop {m.stop_price} (quantized {q_stop}) must be < trigger {m.trigger_price}"
@@ -2547,7 +2742,9 @@ def validate_tv_alert_payload(
             f"SELL stop {m.stop_price} (quantized {q_stop}) must be > trigger {m.trigger_price}"
         )
     stop_dist_pct = abs(m.trigger_price - q_stop) / m.trigger_price
-    if stop_dist_pct > _risk.MAX_STOP_LOSS_PCT:
+    if abs(Fraction(m.trigger_price) - Fraction(q_stop)) > Fraction(
+        _risk.MAX_STOP_LOSS_PCT
+    ) * Fraction(m.trigger_price):
         raise ValueError(f"Stop distance {stop_dist_pct} exceeds {_risk.MAX_STOP_LOSS_PCT}")
 
     wl_entry = _lookup_watchlist_entry(watchlist_manifest, m.symbol)
@@ -2693,12 +2890,22 @@ def validate_tv_alert_payload(
     stop_f = float(q_stop)
     stop_dist_f = float(stop_dist_pct)
     natr_f = float(m.natr_pct)
-    if not math.isfinite(trig_f) or trig_f <= 0.0 or trig_f >= 1e9:
+    if (
+        not math.isfinite(trig_f)
+        or trig_f <= 0.0
+        or trig_f >= 1e9
+        or Decimal(str(trig_f)) != m.trigger_price
+    ):
         raise ValueError(
-            f"Serialized trigger_price {m.trigger_price} overflows or underflows (0, 1e9)"
+            f"Serialized trigger_price {m.trigger_price} loses precision or overflows (0, 1e9)"
         )
-    if not math.isfinite(stop_f) or stop_f <= 0.0 or stop_f >= 1e9:
-        raise ValueError(f"Serialized stop_price {q_stop} overflows or underflows (0, 1e9)")
+    if (
+        not math.isfinite(stop_f)
+        or stop_f <= 0.0
+        or stop_f >= 1e9
+        or Decimal(str(stop_f)) != q_stop
+    ):
+        raise ValueError(f"Serialized stop_price {q_stop} loses precision or overflows (0, 1e9)")
     if m.side == "BUY" and stop_f >= trig_f:
         raise ValueError(
             f"Serialized BUY stop {stop_f} must stay strictly < trigger {trig_f} after float cast"
@@ -2707,8 +2914,10 @@ def validate_tv_alert_payload(
         raise ValueError(
             f"Serialized SELL stop {stop_f} must stay strictly > trigger {trig_f} after float cast"
         )
-    if not math.isfinite(natr_f) or natr_f <= 0.0:
-        raise ValueError(f"Serialized natr_pct {m.natr_pct} must stay positive and finite")
+    if not math.isfinite(natr_f) or natr_f <= 0.0 or Decimal(str(natr_f)) != m.natr_pct:
+        raise ValueError(
+            f"Serialized natr_pct {m.natr_pct} must stay positive, finite, and lossless"
+        )
     if not math.isfinite(stop_dist_f) or stop_dist_f <= 0.0:
         raise ValueError(f"Serialized stop_distance_pct {stop_dist_pct} must stay positive")
 
@@ -2809,7 +3018,9 @@ def stage_tv_alert_preset(
         if close_session == "CLOSED":
             raise ValueError("Cannot stage an OVERNIGHT bar while XNYS was closed")
         _check_bar_start(close_ms, close_session)
+    _require_native_bridge_path(staged_path)
     try:
+        _validate_strict_json_value(preset, path="$")
         json.dumps(preset, allow_nan=False)
     except (TypeError, ValueError) as exc:
         raise ValueError(f"Staged preset is not strictly JSON-serializable: {exc}") from exc
@@ -2827,6 +3038,73 @@ def stage_tv_alert_preset(
             input_form="tv_alert_v1",
         )
     return preset
+
+
+def _stage_tv_alert_batch(
+    items: Sequence[Any],
+    *,
+    staged_path: Path = DEFAULT_STAGED_PATH,
+    watchlist_path: Path = DEFAULT_WATCHLIST_PATH,
+    venue: str = "IBKR",
+    live_intake: bool = False,
+) -> list[dict[str, Any]]:
+    """Validate an entire alert batch fail-closed before committing atomically to all stores."""
+    if not items:
+        raise ValueError("Empty alert batch refused")
+    if len(items) == 1:
+        item = items[0]
+        if not isinstance(item, Mapping):
+            raise ValueError("Alert batch entry must be a JSON object")
+        return [
+            stage_tv_alert_preset(
+                item,
+                staged_path=staged_path,
+                watchlist_path=watchlist_path,
+                venue=venue,
+                live_intake=live_intake,
+            )
+        ]
+    _require_native_bridge_path(staged_path)
+    wl_manifest = _load_watchlist_manifest(watchlist_path)
+    validated: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, Mapping):
+            raise ValueError("Alert batch entry must be a JSON object")
+        preset = validate_tv_alert_payload(
+            item,
+            watchlist_manifest=wl_manifest,
+            venue=venue,
+            live_intake=live_intake,
+        )
+        if not live_intake and preset["session"] == "OVERNIGHT":
+            close_ms = preset["ts_utc_ms"]
+            if close_ms % 60_000 != 0:
+                raise ValueError("Expected a confirmed whole-minute bar close")
+            close_session = _eng.classify_us_equity_session_et(close_ms * 1_000_000)
+            if close_session == "CLOSED":
+                raise ValueError("Cannot stage an OVERNIGHT bar while XNYS was closed")
+            _check_bar_start(close_ms, close_session)
+        try:
+            _validate_strict_json_value(preset, path="$")
+            json.dumps(preset, allow_nan=False)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"Staged preset is not strictly JSON-serializable: {exc}") from exc
+        validated.append(preset)
+
+    with _staged_file_lock(staged_path):
+        if live_intake and staged_path.is_file():
+            prune_and_archive_staged_presets(
+                staged_path=staged_path,
+                now_utc=datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=UTC),
+            )
+        _persist_staged_preset_batch_locked(
+            staged_path,
+            validated,
+            source="tv_bridge",
+            status="ACTIVE_STAGED",
+            input_form="tv_alert_v1",
+        )
+    return validated
 
 
 def _build_alpaca_paper_data_client() -> Any:
@@ -3131,32 +3409,109 @@ def resolve_or_stage_symbol_alert(
     raw = symbol_or_alert_id.strip()
     if not raw:
         raise ValueError("symbol_or_alert_id must be non-empty")
-    if _HEX_ALERT_ID_RE.match(raw):
-        return {"ok": True, "reused": True, "alert_id": raw.lower()}
+    _require_native_bridge_path(staged_path)
+    now = (now_utc or datetime.now(UTC)).astimezone(UTC)
+
+    def _row_is_valid_reusable(row: Any, *, require_session: str | None = None) -> bool:
+        if not isinstance(row, Mapping):
+            return False
+        aid = str(row.get("alert_id") or "").strip()
+        if not _HEX_ALERT_ID_RE.fullmatch(aid):
+            return False
+        if row.get("schema_version") != "tier0.tv-alert.v1":
+            return False
+        if type(row.get("qty")) is not int or row.get("qty") != 1:
+            return False
+        if row.get("semi_auto_confirmed") is not False:
+            return False
+        if (
+            row.get("paper_only") is False
+            or row.get("live_execution_enabled") is True
+            or row.get("order_eligible") is True
+        ):
+            return False
+        if row.get("bar_confirmed") is not True:
+            return False
+        if str(row.get("side") or "").strip().upper() not in {"BUY", "SELL"}:
+            return False
+        if str(row.get("venue") or "").strip().upper() not in {"IBKR", "ALPACA"}:
+            return False
+        ds = row.get("data_source")
+        if not isinstance(ds, str) or not ds.strip():
+            return False
+        tp = row.get("trigger_price")
+        sp = row.get("stop_price")
+        if (
+            isinstance(tp, bool)
+            or isinstance(sp, bool)
+            or not isinstance(tp, (int, float))
+            or not isinstance(sp, (int, float))
+            or not math.isfinite(float(tp))
+            or not math.isfinite(float(sp))
+            or float(tp) <= 0.0
+            or float(sp) <= 0.0
+        ):
+            return False
+        try:
+            refuse_live_endpoints(row)
+        except ValueError:
+            return False
+        ts_ms = row.get("ts_utc_ms")
+        if type(ts_ms) is not int or ts_ms <= 0:
+            return False
+        row_dt = datetime.fromtimestamp(ts_ms / 1000.0, tz=UTC)
+        age_secs = (now - row_dt).total_seconds()
+        if age_secs < -300.0 or age_secs > 86_400.0:
+            return False
+        return (
+            require_session is None
+            or str(row.get("session") or "").strip().upper() == require_session
+        )
+
+    if _HEX_ALERT_ID_RE.fullmatch(raw):
+        target_aid = raw.lower()
+        for cand_path in (staged_path, staged_path.parent / "staged_scan_presets.json"):
+            if not cand_path.is_file() or cand_path.is_symlink():
+                continue
+            try:
+                doc = _loads_strict_json(_read_regular_bytes_nofollow(cand_path).decode("utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+            if not isinstance(doc, Mapping):
+                continue
+            for row in doc.get("presets", ()):
+                if (
+                    _row_is_valid_reusable(row)
+                    and str(row.get("alert_id") or "").strip().lower() == target_aid
+                ):
+                    return {
+                        "ok": True,
+                        "reused": True,
+                        "alert_id": target_aid,
+                        "preset": dict(row),
+                    }
+        raise ValueError(f"Active valid staged preset not found for alert_id={target_aid}")
 
     sym = TvAlertV1._clean_symbol(raw)
     side_u = side.strip().upper()
     vu = venue.strip().upper()
-    now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     cur_sess = _eng.classify_us_equity_session_et(int(now.timestamp() * 1_000_000_000))
     if not refresh_quote and cur_sess != "CLOSED":
         for cand_path in (staged_path, staged_path.parent / "staged_scan_presets.json"):
-            if not cand_path.is_file():
+            if not cand_path.is_file() or cand_path.is_symlink():
                 continue
             try:
-                doc = json.loads(cand_path.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError):
+                doc = _loads_strict_json(_read_regular_bytes_nofollow(cand_path).decode("utf-8"))
+            except (OSError, UnicodeDecodeError, ValueError):
+                continue
+            if not isinstance(doc, Mapping):
                 continue
             for row in doc.get("presets", ()):
-                if not isinstance(row, Mapping):
-                    continue
                 if (
-                    str(row.get("symbol") or "").strip().upper() == sym
+                    _row_is_valid_reusable(row, require_session=cur_sess)
+                    and str(row.get("symbol") or "").strip().upper() == sym
                     and str(row.get("side") or "").strip().upper() == side_u
                     and str(row.get("venue") or "").strip().upper() == vu
-                    and str(row.get("session") or "").strip().upper() == cur_sess
-                    and row.get("semi_auto_confirmed") is False
-                    and row.get("alert_id")
                 ):
                     return {
                         "ok": True,
@@ -3186,19 +3541,18 @@ def ingest_alerts_file(
     venue: str = "IBKR",
     live_intake: bool = False,
 ) -> list[dict[str, Any]]:
-    """Ingest one alert JSON object or list of alert objects from disk."""
-    raw = json.loads(alert_file.read_text(encoding="utf-8"))
+    """Ingest one alert JSON object or list of alert objects from disk strictly & atomically."""
+    _require_native_bridge_path(alert_file)
+    raw_text = _read_regular_bytes_nofollow(alert_file).decode("utf-8")
+    raw = _loads_strict_json(raw_text, preserve_decimal_floats=False, exact_governed_fields=True)
     items = raw if isinstance(raw, list) else [raw]
-    return [
-        stage_tv_alert_preset(
-            cast(Mapping[str, Any], i),
-            staged_path=staged_path,
-            watchlist_path=watchlist_path,
-            venue=venue,
-            live_intake=live_intake,
-        )
-        for i in items
-    ]
+    return _stage_tv_alert_batch(
+        items,
+        staged_path=staged_path,
+        watchlist_path=watchlist_path,
+        venue=venue,
+        live_intake=live_intake,
+    )
 
 
 def _first_hint_rank_score(entry: Mapping[str, Any]) -> float:
@@ -7073,7 +7427,7 @@ def _verify_alert_manifest_receipt(
         expected_companion_published_at_utc=expected_companion_published_at_utc,
         expected_publisher_code_digest=expected_publisher_code_digest,
     )
-    parsed = json.loads(raw_bytes.decode("utf-8"))
+    parsed = _loads_strict_json(raw_bytes.decode("utf-8"), preserve_decimal_floats=False)
     if not isinstance(parsed, dict):
         raise ValueError("Verified alert manifest must be a JSON object")
     return parsed
@@ -7121,10 +7475,12 @@ def ingest_decision11_publisher_manifest(
             f"Decision-11 publisher intake allows only LICENSED_LOCAL or ORIGINAL_SYNTHETIC, "
             f"got {source_kind!r}"
         )
+    _require_native_bridge_path(alert_manifest_path)
     raw_bytes = _read_regular_bytes_nofollow(alert_manifest_path)
     eff_receipt_path = receipt_path or alert_manifest_path.with_name(
         alert_manifest_path.name + ".receipt.json"
     )
+    _require_native_bridge_path(eff_receipt_path)
     manifest = _verify_alert_manifest_receipt(
         eff_receipt_path,
         raw_bytes,
@@ -7139,32 +7495,16 @@ def ingest_decision11_publisher_manifest(
         )
 
     db_path = resolve_decision11_intake_db_path(intake_db_path, data_root=data_root)
-    raw_alerts = manifest["alerts"]
-    if not raw_alerts:
-        return {
-            "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
-            "ok": True,
-            "source_kind": source_kind,
-            "ingested_count": 0,
-            "accepted_count": 0,
-            "duplicate_count": 0,
-            "rejected_count": 0,
-            "staged_count": 0,
-            "paper_only": True,
-            "semi_auto_confirmed": False,
-            "live_execution_enabled": False,
-            "qty": 1,
-            "intake_db_path": str(db_path),
-            "staged_path": str(staged_path) if staged_path is not None else None,
-            "results": [],
-        }
-
+    _require_native_bridge_path(db_path)
+    if staged_path is not None:
+        _require_native_bridge_path(staged_path)
     eff_movers = movers_doc
     eff_movers_sha = movers_sha256
     if eff_movers is None and movers_path is not None:
+        _require_native_bridge_path(movers_path)
         m_bytes = _read_regular_bytes_nofollow(movers_path)
         eff_movers_sha = hashlib.sha256(m_bytes).hexdigest()
-        loaded_m = json.loads(m_bytes.decode("utf-8"))
+        loaded_m = _loads_strict_json(m_bytes.decode("utf-8"), preserve_decimal_floats=False)
         if not isinstance(loaded_m, Mapping):
             raise ValueError("Held movers manifest must be a JSON object")
         eff_movers = loaded_m
@@ -7177,9 +7517,10 @@ def ingest_decision11_publisher_manifest(
     eff_standalone_ranking = standalone_ranking_doc
     eff_standalone_sha = standalone_ranking_sha256
     if ranking_path is not None:
+        _require_native_bridge_path(ranking_path)
         r_bytes = _read_regular_bytes_nofollow(ranking_path)
         eff_standalone_sha = hashlib.sha256(r_bytes).hexdigest()
-        loaded_r = json.loads(r_bytes.decode("utf-8"))
+        loaded_r = _loads_strict_json(r_bytes.decode("utf-8"), preserve_decimal_floats=False)
         if not isinstance(loaded_r, Mapping):
             raise ValueError("Held ranking manifest must be a JSON object")
         eff_standalone_ranking = loaded_r
@@ -7202,8 +7543,11 @@ def ingest_decision11_publisher_manifest(
     eff_cal_pin = calibration_pin
     eff_cal_bytes = calibration_raw_bytes
     if eff_cal_bytes is None and calibration_pin_path is not None:
+        _require_native_bridge_path(calibration_pin_path)
         eff_cal_bytes = _read_regular_bytes_nofollow(calibration_pin_path)
-        loaded_cal = json.loads(eff_cal_bytes.decode("utf-8"))
+        loaded_cal = _loads_strict_json(
+            eff_cal_bytes.decode("utf-8"), preserve_decimal_floats=False
+        )
         if not isinstance(loaded_cal, Mapping):
             raise ValueError("Calibration pin artifact must be a JSON object")
         eff_cal_pin = loaded_cal
@@ -7223,6 +7567,62 @@ def ingest_decision11_publisher_manifest(
             raise ValueError("Held calibration pin SHA-256 does not match published manifest")
         if calibration_sha256 is not None and calibration_sha256 != expected_cal_sha:
             raise ValueError("Supplied calibration_sha256 does not match published manifest")
+
+    raw_alerts = manifest["alerts"]
+    if not raw_alerts:
+        pub_meta = manifest.get("publication")
+        if not isinstance(pub_meta, Mapping):
+            raise ValueError("Zero-alert publisher manifest missing publication metadata")
+        pub_at_raw = pub_meta.get("published_at_utc")
+        max_age = pub_meta.get("max_age_secs")
+        if not isinstance(pub_at_raw, str) or type(max_age) is not int or max_age <= 0:
+            raise ValueError(
+                "Zero-alert publisher manifest missing publication.published_at_utc or max_age_secs"
+            )
+        pub_norm = f"{pub_at_raw[:-1]}+00:00" if pub_at_raw.endswith(("Z", "z")) else pub_at_raw
+        pub_dt_raw = datetime.fromisoformat(pub_norm)
+        if pub_dt_raw.tzinfo is None:
+            raise ValueError(
+                f"Zero-alert publisher published_at_utc must be timezone-aware: {pub_at_raw!r}"
+            )
+        pub_dt = pub_dt_raw.astimezone(UTC)
+        eff_now_z: datetime | None = now_utc
+        if eff_now_z is None and isinstance(receiver_clock_evidence, Mapping):
+            for ck in ("wall_utc", "observed_at_utc", "received_at_utc", "now_utc"):
+                cv = receiver_clock_evidence.get(ck)
+                if isinstance(cv, str) and cv.strip():
+                    cn = f"{cv[:-1]}+00:00" if cv.endswith(("Z", "z")) else cv
+                    dt_c = datetime.fromisoformat(cn)
+                    if dt_c.tzinfo is None:
+                        raise ValueError(
+                            f"receiver_clock_evidence.{ck} must be timezone-aware: {cv!r}"
+                        )
+                    eff_now_z = dt_c.astimezone(UTC)
+                    break
+        if eff_now_z is None:
+            eff_now_z = datetime.now(UTC)
+        age_z = (eff_now_z.astimezone(UTC) - pub_dt).total_seconds()
+        if age_z < -5.0 or age_z > float(max_age):
+            raise ValueError(
+                f"Stale or future zero-alert publication (age_secs={age_z:.2f}s, max={max_age}s)"
+            )
+        return {
+            "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
+            "ok": True,
+            "source_kind": source_kind,
+            "ingested_count": 0,
+            "accepted_count": 0,
+            "duplicate_count": 0,
+            "rejected_count": 0,
+            "staged_count": 0,
+            "paper_only": True,
+            "semi_auto_confirmed": False,
+            "live_execution_enabled": False,
+            "qty": 1,
+            "intake_db_path": str(db_path),
+            "staged_path": str(staged_path) if staged_path is not None else None,
+            "results": [],
+        }
 
     gen_at = source_scan.get("scan_generated_at_utc")
     scan_digest = source_scan.get("scan_code_digest")
@@ -7469,18 +7869,24 @@ def main(argv: Sequence[str] | None = None) -> None:
     p.add_argument("--print-alert-id", action="store_true")
     p.add_argument("--live-intake", action="store_true")
     a = p.parse_args(argv)
+    if getattr(a, "no_stage", False) and a.ingest_decision11 is None:
+        raise ValueError("--no-stage is only supported with --ingest-decision11")
     if a.ingest_decision11 is not None:
         eff_staged = None if a.no_stage else a.staged_path
         retained_acq: dict[str, Any] | None = (
             {"entitlement_ref": str(a.entitlement_ref).strip()} if a.entitlement_ref else None
         )
         if a.ingest_decision11 == "-":
-            raw_obj = json.loads(sys.stdin.read())
+            raw_obj = _loads_strict_json(sys.stdin.read(), preserve_decimal_floats=False)
             is_manifest = False
             input_path = None
         else:
             input_path = Path(a.ingest_decision11)
-            raw_obj = json.loads(_read_regular_bytes_nofollow(input_path).decode("utf-8"))
+            _require_native_bridge_path(input_path)
+            raw_obj = _loads_strict_json(
+                _read_regular_bytes_nofollow(input_path).decode("utf-8"),
+                preserve_decimal_floats=False,
+            )
             is_manifest = (
                 isinstance(raw_obj, Mapping)
                 and raw_obj.get("schema_version") == "tier0.tv-alert-publication.v1"
@@ -7505,6 +7911,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             return
 
         envelopes = raw_obj if isinstance(raw_obj, list) else [raw_obj]
+        if not envelopes:
+            raise ValueError("Empty unreceipted Decision-11 envelope batch refused")
         eff_movers = (
             json.loads(_read_regular_bytes_nofollow(a.movers_path).decode("utf-8"))
             if a.movers_path is not None
@@ -7712,9 +8120,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         if a.validate_display_alert == "-":
             raw_disp_text = sys.stdin.read()
         else:
-            raw_disp_text = _read_regular_bytes_nofollow(Path(a.validate_display_alert)).decode(
-                "utf-8"
-            )
+            disp_path = Path(a.validate_display_alert)
+            _require_native_bridge_path(disp_path)
+            raw_disp_text = _read_regular_bytes_nofollow(disp_path).decode("utf-8")
         raw_disp = _loads_strict_json(raw_disp_text, preserve_decimal_floats=True)
         disp_items = raw_disp if isinstance(raw_disp, list) else [raw_disp]
         print(json.dumps(_build_read_only_display_alert_receipt(disp_items), indent=2))
@@ -7723,9 +8131,14 @@ def main(argv: Sequence[str] | None = None) -> None:
         if a.ingest_stdin:
             raw_ingest_text = sys.stdin.read()
         else:
+            _require_native_bridge_path(a.ingest_file)
             raw_ingest_text = _read_regular_bytes_nofollow(a.ingest_file).decode("utf-8")
-        raw = _loads_strict_json(raw_ingest_text, preserve_decimal_floats=False)
+        raw = _loads_strict_json(
+            raw_ingest_text, preserve_decimal_floats=False, exact_governed_fields=True
+        )
         items = raw if isinstance(raw, list) else [raw]
+        if not items:
+            raise ValueError("Empty alert batch refused")
         has_display = any(is_tv_display_alert_payload(item) for item in items)
         if has_display:
             if a.live_intake:
@@ -7744,17 +8157,14 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
             print(json.dumps(_build_read_only_display_alert_receipt(disp_exact_items), indent=2))
             return
-        # Stage the exact already-parsed immutable batch (zero file-reopen TOCTOU).
-        staged = [
-            stage_tv_alert_preset(
-                cast(Mapping[str, Any], item),
-                staged_path=a.staged_path,
-                watchlist_path=a.watchlist_path,
-                venue=a.venue,
-                live_intake=a.live_intake,
-            )
-            for item in items
-        ]
+        # Validate and commit the entire immutable batch atomically (zero partial store commits).
+        staged = _stage_tv_alert_batch(
+            items,
+            staged_path=a.staged_path,
+            watchlist_path=a.watchlist_path,
+            venue=a.venue,
+            live_intake=a.live_intake,
+        )
         print(json.dumps({"ok": True, "staged_count": len(staged), "presets": staged}, indent=2))
         return
     raise ValueError("No bridge action flag specified")

@@ -8849,6 +8849,19 @@ def refresh_tickets_from_paths(
     ):
         raise ValueError("unverified diagnostic artifacts in ticket pack")
     movers = json.loads(movers_bytes)
+    if not isinstance(movers, Mapping) or not any(
+        k in movers
+        for k in (
+            "entries",
+            "early_stage_ignition_movers",
+            "movers",
+            "candidates",
+            "grand_market_ranking",
+        )
+    ):
+        raise ValueError(
+            "Movers manifest must be a JSON object with a valid entries/movers section"
+        )
     bundle = (
         json.loads(bundle_path.read_text(encoding="utf-8"))
         if bundle_path is not None and bundle_path.is_file()
@@ -11648,8 +11661,26 @@ def main() -> None:
         if not res.get("ok"):
             raise SystemExit(1)
         return
+    movers_cli_path = a.manifest_dir / "live_whole_market_movers_manifest.json"
+    if movers_cli_path.is_file() and not movers_cli_path.is_symlink():
+        _m_cli = json.loads(movers_cli_path.read_bytes())
+        if (
+            isinstance(_m_cli, Mapping)
+            and _m_cli.get("schema_version") == "tier0.whole-market-movers.v2"
+            and isinstance(_m_cli.get("generated_at_utc"), str)
+        ):
+            _g_raw = str(_m_cli["generated_at_utc"])
+            _g_norm = f"{_g_raw[:-1]}+00:00" if _g_raw.endswith(("Z", "z")) else _g_raw
+            _g_dt_raw = datetime.fromisoformat(_g_norm)
+            if _g_dt_raw.tzinfo is None:
+                raise ValueError(f"Movers manifest generated_at_utc must be tz-aware: {_g_raw!r}")
+            _age_s = (datetime.now(UTC) - _g_dt_raw.astimezone(UTC)).total_seconds()
+            if _age_s > 86_400.0 or _age_s < -300.0:
+                raise ValueError(
+                    f"Refusing stale or future v2 movers manifest generated_at_utc={_g_raw!r}"
+                )
     doc = refresh_tickets_from_paths(
-        movers_path=a.manifest_dir / "live_whole_market_movers_manifest.json",
+        movers_path=movers_cli_path,
         diagnostics_dir=a.diagnostics_dir,
         diagnostics_sha256=a.diagnostics_sha256,
         bundle_path=a.manifest_dir / "live_lane_order_preset_bundle.json",

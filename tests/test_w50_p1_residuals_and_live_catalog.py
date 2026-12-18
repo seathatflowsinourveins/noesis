@@ -541,9 +541,9 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
 
     # W86 ASTRA Finding 3: large numeric coefficients fail closed in O(1) before digit expansion.
     for huge_tok in ("1." + "0" * 100_000, "1." + "1" * 100_000):
-        with pytest.raises(ValueError, match="128"):
+        with pytest.raises(ValueError, match="512"):
             bridge.validate_tv_display_alert_payload({**base, "trigger_price": huge_tok})
-        with pytest.raises(ValueError, match="128"):
+        with pytest.raises(ValueError, match="512"):
             bridge._loads_strict_json(
                 json.dumps({**base, "trigger_price": "__H__"}).replace('"__H__"', huge_tok),
                 preserve_decimal_floats=True,
@@ -772,6 +772,206 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
         cli_unq_ids.append(cli_unq_out["display_alerts"][0]["display_alert_id"])
     assert cli_unq_ids[0] != cli_unq_ids[1]
     assert not (tmp_path / "unq_disp_staged.json").exists()
+
+    # W87 ASTRA R3 regressions:
+    # (1) Display roundtrip of 1e-127 (len 129) & 3.3e-324 (len 327) exact decimal strings
+    for tiny_tok in ("1e-127", "3.3e-324"):
+        d1 = bridge.validate_tv_display_alert_payload({**base, "trigger_price": tiny_tok})
+        d2 = bridge.validate_tv_display_alert_payload(
+            {**base, "trigger_price": d1["trigger_price_decimal"]}
+        )
+        assert d2["trigger_price_decimal"] == d1["trigger_price_decimal"]
+        assert d2["display_alert_id"] == d1["display_alert_id"]
+
+    # (2) O(1) constant-memory rejection of prebuilt 1M-digit Decimal, 100k spaces, 129-digit int
+    with pytest.raises(ValueError):
+        bridge.validate_tv_display_alert_payload({**base, "trigger_price": " " * 100_000 + "1"})
+    big_dec = Decimal("1." + "0" * 100_000)
+    with pytest.raises(ValueError):
+        bridge.validate_tv_display_alert_payload({**base, "trigger_price": big_dec})
+    with pytest.raises(ValueError):
+        bridge._loads_strict_json(f'{{"avwap_price": {"9" * 129}}}')
+
+    # (3) Stageable precision, exact Fraction 2% cap, tick grid, and natr_pct > 1 rejection
+    for raw_bad_json in (
+        json.dumps({**real_alert, "trigger_price": "__T__", "stop_price": 98}).replace(
+            '"__T__"', "100.00000000000000001"
+        ),
+        json.dumps(
+            {
+                **real_alert,
+                "trigger_price": "100." + "0" * 32 + "1",
+                "stop_price": 98,
+            }
+        ),
+        json.dumps(
+            {
+                **real_alert,
+                "trailing_schedule": "wide_natr_adaptive",
+                "natr_pct": "__N__",
+            }
+        ).replace('"__N__"', "1.00000000000000001"),
+    ):
+        with monkeypatch.context() as mp:
+            mp.setattr(sys, "stdin", io.StringIO(raw_bad_json))
+            with pytest.raises(ValueError):
+                bridge.main(
+                    [
+                        "--ingest-stdin",
+                        "--staged-path",
+                        str(tmp_path / "r3_prec_rej.json"),
+                        "--watchlist-path",
+                        str(tmp_path / "no_wl.json"),
+                    ]
+                )
+    assert not (tmp_path / "r3_prec_rej.json").exists()
+
+    # (4) --no-stage refused on --ingest-stdin (no silent writes), empty [] refused,
+    #     partial-batch [R, {}] leaves ZERO writes, non-str dict key {1:'one','1':'two'} refused,
+    #     preseeded qty=999 / NaN rejected before DB write, bogus hex --resolve-symbol refused
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "stdin", io.StringIO(json.dumps(real_alert)))
+        with pytest.raises(ValueError, match="--no-stage"):
+            bridge.main(
+                [
+                    "--ingest-stdin",
+                    "--no-stage",
+                    "--staged-path",
+                    str(tmp_path / "r3_nostage.json"),
+                    "--watchlist-path",
+                    str(tmp_path / "no_wl.json"),
+                ]
+            )
+    assert not (tmp_path / "r3_nostage.json").exists()
+
+    for empty_cmd in (["--ingest-stdin"], ["--ingest-decision11", "-"]):
+        with monkeypatch.context() as mp:
+            mp.setattr(sys, "stdin", io.StringIO("[]"))
+            with pytest.raises(ValueError):
+                bridge.main(empty_cmd)
+
+    partial_staged = tmp_path / "r3_partial" / "staged_tv_presets.json"
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "stdin", io.StringIO(json.dumps([real_alert, {}])))
+        with pytest.raises(ValueError):
+            bridge.main(
+                [
+                    "--ingest-stdin",
+                    "--staged-path",
+                    str(partial_staged),
+                    "--watchlist-path",
+                    str(tmp_path / "no_wl.json"),
+                ]
+            )
+    assert not partial_staged.exists()
+    assert not (partial_staged.parent / "tv_half_auto_audit.duckdb").exists()
+
+    with pytest.raises(ValueError, match="Non-string mapping key"):
+        bridge.stage_tv_alert_preset(
+            {**real_alert, "momentum_trigger_reason": {"nested": {1: "one", "1": "two"}}},
+            staged_path=tmp_path / "r3_nonstr.json",
+            watchlist_path=tmp_path / "no_wl.json",
+        )
+
+    dup_file = tmp_path / "r3_dup_ingest.json"
+    dup_file.write_text(
+        json.dumps(real_alert)[:-1]
+        + ', "semi_auto_confirmed": true, "semi_auto_confirmed": false}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Duplicate JSON key"):
+        bridge.ingest_alerts_file(
+            dup_file,
+            staged_path=tmp_path / "r3_dup_staged.json",
+            watchlist_path=tmp_path / "no_wl.json",
+        )
+
+    bad_prior_dir = tmp_path / "r3_bad_prior"
+    bad_prior_dir.mkdir()
+    bad_prior = bad_prior_dir / "staged_tv_presets.json"
+    bad_prior.write_text(
+        json.dumps({"presets": [{"alert_id": "a" * 16, "qty": 999, "semi_auto_confirmed": True}]}),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="qty=1"):
+        bridge.stage_tv_alert_preset(
+            real_alert,
+            staged_path=bad_prior,
+            watchlist_path=tmp_path / "no_wl.json",
+        )
+    assert not (bad_prior_dir / "tv_half_auto_audit.duckdb").exists()
+
+    with pytest.raises(ValueError, match="not found"):
+        bridge.resolve_or_stage_symbol_alert(
+            "a" * 16,
+            staged_path=tmp_path / "r3_no_store" / "staged_tv_presets.json",
+            watchlist_path=tmp_path / "no_wl.json",
+        )
+
+    # (5) Off-grid stop_price (>= $1.00 sub-penny), synthetic 9p mountinfo refusal,
+    #     O(1) peak-memory prebuilt 100k-digit Decimal probe, and bare {} movers refusal.
+    with pytest.raises(ValueError, match="Rule-612"):
+        bridge.validate_tv_alert_payload(
+            {**real_alert, "stop_price": "138.251"},
+            venue="IBKR",
+        )
+
+    mem_probe_code = (
+        "import json, tracemalloc\n"
+        "from decimal import Decimal\n"
+        "from tier0_sota.tv import bridge\n"
+        f"base = {base!r}\n"
+        "big_d = Decimal('1.' + '0' * 100_000)\n"
+        "if tracemalloc.is_tracing(): tracemalloc.stop()\n"
+        "tracemalloc.start()\n"
+        "c0, _ = tracemalloc.get_traced_memory()\n"
+        "err = ''\n"
+        "try:\n"
+        "    bridge.validate_tv_display_alert_payload({**base, 'trigger_price': big_d})\n"
+        "except ValueError as exc:\n"
+        "    err = str(exc)\n"
+        "_, p1 = tracemalloc.get_traced_memory()\n"
+        "tracemalloc.stop()\n"
+        "print(json.dumps({'err': err, 'peak_delta': p1 - c0}))\n"
+    )
+    sub_big = subprocess.run(
+        [sys.executable, "-B", *(["-O"] * sys.flags.optimize), "-c", mem_probe_code],
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=True,
+    )
+    big_out = json.loads(sub_big.stdout)
+    assert "exceeds supported exact decimal size" in big_out["err"]
+    assert big_out["peak_delta"] < 50_000
+
+    mi_root = tmp_path / "mi_test"
+    mi_9p = mi_root / "mnt_9p"
+    mi_9p.mkdir(parents=True)
+    mi_file = tmp_path / "fake_mountinfo"
+    mi_file.write_text(
+        f"1 0 8:1 / / rw - ext4 /dev/sda1 rw\n2 1 0:42 / {mi_9p.resolve()} rw - 9p drvfs rw\n",
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as mp:
+        mp.setenv("TIER0_MOUNTINFO_PATH", str(mi_file))
+        with pytest.raises(ValueError, match="redirected diagnostic path"):
+            bridge.stage_tv_alert_preset(
+                real_alert,
+                staged_path=mi_9p / "staged_tv_presets.json",
+                watchlist_path=tmp_path / "no_wl.json",
+            )
+
+    from tier0_sota.tv import tickets as tv_tickets
+
+    bare_movers = tmp_path / "bare_movers.json"
+    bare_movers.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="entries/movers"):
+        tv_tickets.refresh_tickets_from_paths(
+            movers_path=bare_movers,
+            out_dir=tmp_path / "bare_out",
+        )
 
     # CLI `--validate-display-alert` and `--ingest-stdin` handle display alerts read-only
     # without writing staged_tv_presets.json or DuckDB.
