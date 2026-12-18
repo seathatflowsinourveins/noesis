@@ -1147,3 +1147,174 @@ def test_w7_r5_p2_01_boundary_overflow_fails_closed_without_exceptions() -> None
     ):
         assert feeds._parse_tz_aware_utc_and_ns_strict(raw) is None, raw
         assert feeds._parse_tz_aware_utc_strict(raw) is None, raw
+
+
+# ---------------------------------------------------------------------------
+# Wave 7 Sentinel R6 catalyst parser closure (P1-1, P1-2, P2-1)
+# ---------------------------------------------------------------------------
+
+
+def test_w7_r6_p1_01_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_polars() -> None:
+    """R6 P1-1: Spring-forward DST gap & ambiguous fall-back fail closed in BOTH Python & Polars."""
+    for bad_sec14 in ("20260308023000", "20251102013000"):
+        assert feeds._parse_tz_aware_utc_and_ns_strict(bad_sec14) is None, bad_sec14
+        assert _r5_polars_parse(bad_sec14) is None, bad_sec14
+        res = feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="DSTG",
+            trigger_ts_utc=datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC),
+            filings=[
+                {"symbol": "DSTG", "form": "8-K", "items": "2.02", "accepted": bad_sec14},
+            ],
+            prewall_enforced=True,
+        )
+        assert res["catalyst_confirmed"] is False, bad_sec14
+        assert res["excluded_unverified_timestamp_count"] == 1, bad_sec14
+
+    # Normal non-ambiguous SEC 14-digit ET timestamp still parses with Python == Polars parity.
+    valid_sec14 = "20261001100000"  # 10:00:00 EDT == 14:00:00 UTC
+    py_ok = feeds._parse_tz_aware_utc_and_ns_strict(valid_sec14)
+    pl_ok = _r5_polars_parse(valid_sec14)
+    expected_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+    assert py_ok is not None and py_ok[1] == expected_ns
+    assert pl_ok is not None and feeds._dt_to_ns(pl_ok) == expected_ns
+
+
+def test_w7_r6_p1_02_multi_timestamp_rw_cannot_clear_active_s3_veto() -> None:
+    """R6 P1-2: RW with past `accepted` + future `known_at_ns` MUST NOT clear active S-3 veto."""
+    trigger_dt = datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC)
+    trigger_ns = feeds._dt_to_ns(trigger_dt)
+    s3_filing = {
+        "symbol": "MTIM",
+        "form": "S-3",
+        "accepted": "2026-09-20T14:00:00Z",
+        "file_number": "333-44444",
+    }
+
+    # Case A: Mapping RW with past `accepted` AND future `known_at_ns = trigger_ns + 1`
+    res_future_dict = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="MTIM",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            s3_filing,
+            {
+                "symbol": "MTIM",
+                "form": "RW",
+                "accepted": "2026-10-01T13:59Z",
+                "known_at_ns": trigger_ns + 1,
+                "file_number": "333-44444",
+            },
+        ],
+        prewall_enforced=True,
+    )
+    assert res_future_dict["block_chase"] is True
+    assert res_future_dict["excluded_lookahead_count"] == 1
+
+    # Case B: Mapping RW with past `accepted` AND malformed `accepted_at` -> fails closed
+    res_malformed_dict = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="MTIM",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            s3_filing,
+            {
+                "symbol": "MTIM",
+                "form": "RW",
+                "accepted": "2026-10-01T13:59Z",
+                "accepted_at": "2026-10-01T13:59:00",  # naive -> unverified
+                "file_number": "333-44444",
+            },
+        ],
+        prewall_enforced=True,
+    )
+    assert res_malformed_dict["block_chase"] is True
+    assert res_malformed_dict["excluded_unverified_timestamp_count"] == 1
+
+    # Case C: Object RW with past `accepted` AND future `known_at_ns = trigger_ns + 1`
+    obj_rw = SimpleNamespace(
+        symbol="MTIM",
+        form="RW",
+        accepted="2026-10-01T13:59Z",
+        known_at_ns=trigger_ns + 1,
+        file_number="333-44444",
+    )
+    res_future_obj = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="MTIM",
+        trigger_ts_utc=trigger_ns,
+        filings=[s3_filing, obj_rw],
+        prewall_enforced=True,
+    )
+    assert res_future_obj["block_chase"] is True
+    assert res_future_obj["excluded_lookahead_count"] == 1
+
+
+def test_w7_r6_p2_01_polars_clamps_typed_datetime_and_pre_epoch_utc_window(tmp_path: Path) -> None:
+    """R6 P2-1: Typed Datetime 1969/2611 & offset pre-epoch '1970-01-01T00:00+01' fail closed."""
+    # String offset rolling before 1970-01-01T00:00:00Z -> None in BOTH Python & Polars
+    assert feeds._parse_tz_aware_utc_and_ns_strict("1970-01-01T00:00+01") is None
+    assert _r5_polars_parse("1970-01-01T00:00+01") is None
+
+    # Typed Polars Datetime("us", "UTC") containing 1969, valid 2026, and 2611 -> no crash, clamped
+    typed_df = pl.DataFrame(
+        {
+            "accepted": [
+                datetime(1969, 12, 31, 23, 59, 59, tzinfo=UTC),
+                datetime(2026, 10, 1, 13, 0, 0, tzinfo=UTC),
+                datetime(2611, 4, 1, 13, 59, 59, tzinfo=UTC),
+            ]
+        },
+        schema={"accepted": pl.Datetime("us", "UTC")},
+    )
+    parsed = typed_df.select(
+        feeds._polars_sec_accepted_utc_expr(pl.Datetime("us", "UTC"), allow_naive_utc=True).alias(
+            "p"
+        )
+    )["p"].to_list()
+    assert parsed[0] is None
+    assert parsed[1] == datetime(2026, 10, 1, 13, 0, 0, tzinfo=UTC)
+    assert parsed[2] is None
+
+    # Full offline Parquet schedule & guard replay with typed Datetime 1969/2611 never raises
+    sec_symbols = tmp_path / "r6_typed_syms.parquet"
+    sec_filings = tmp_path / "r6_typed_fils.parquet"
+    pl.DataFrame(
+        {"cik": [919], "symbol": ["CLMP"], "sic": ["2834"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    pl.DataFrame(
+        {
+            "cik": [919, 919, 919],
+            "filed": ["1969-12-31", "2026-10-01", "2026-10-01"],
+            "accepted": [
+                datetime(1969, 12, 31, 23, 59, 59, tzinfo=UTC),
+                datetime(2026, 10, 1, 13, 0, 0, tzinfo=UTC),
+                datetime(2611, 4, 1, 13, 59, 59, tzinfo=UTC),
+            ],
+            "form": ["S-3", "8-K", "S-3"],
+            "items": ["", "2.02", ""],
+        },
+        schema={
+            "cik": pl.Int64,
+            "filed": pl.String,
+            "accepted": pl.Datetime("us", "UTC"),
+            "form": pl.String,
+            "items": pl.String,
+        },
+    ).write_parquet(sec_filings)
+    as_of_dt = datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC)
+    sched = feeds.load_sec_catalyst_schedule(
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        as_of_ns=feeds._dt_to_ns(as_of_dt),
+        allow_network=False,
+        prewall_enforced=True,
+        symbols=["CLMP"],
+    )
+    assert len(sched) == 1 and sched[0].metadata["form"] == "8-K"
+    guard = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="CLMP",
+        trigger_ts_utc=as_of_dt,
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        prewall_enforced=True,
+        allow_network=False,
+    )
+    assert guard["catalyst_confirmed"] is True
+    assert guard["block_chase"] is False

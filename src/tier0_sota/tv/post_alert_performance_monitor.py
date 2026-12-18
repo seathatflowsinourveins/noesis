@@ -198,7 +198,8 @@ FORWARD_SNAPSHOT_RECORD_SCHEMA: Final[str] = "tier0.sip-forward-snapshot.v1"
 
 _ISO_UTC_NS_RE: Final[re.Pattern[str]] = re.compile(
     r"^(?P<date>\d{4}-\d{2}-\d{2}|\d{8})[Tt ](?P<time>\d{2}:\d{2}:\d{2}|\d{6})"
-    r"(?:[.,](?P<frac>\d+))?(?P<tz>Z|z|[+-]\d{2}:?\d{2})$"
+    r"(?:[.,](?P<frac>\d+))?(?P<tz>Z|z|[+-]\d{2}:?\d{2})$",
+    re.ASCII,
 )
 _MAX_EPOCH_NS: Final[int] = 9_999_999_999 * 1_000_000_000
 _MIN_EPOCH_NS: Final[int] = 1_000_000_000_000_000_000
@@ -454,7 +455,7 @@ def _parse_utc_dt(value: datetime | str | int | float, *, field_name: str) -> da
             raw = f"{raw[:-1]}+00:00"
         try:
             dt = datetime.fromisoformat(raw)
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             raise CausalGuardViolationError(
                 f"{field_name} is not a valid ISO-8601 timestamp: {value!r}"
             ) from exc
@@ -470,8 +471,118 @@ def _parse_utc_dt(value: datetime | str | int | float, *, field_name: str) -> da
         raise CausalGuardViolationError(f"{field_name} UTC conversion overflow: {value!r}") from exc
 
 
+def _dt_to_epoch_ns(dt: datetime, *, field_name: str = "timestamp") -> int:
+    """Convert any timezone-aware datetime (year 0001..9999) to exact signed epoch ns."""
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        raise CausalGuardViolationError(f"{field_name} must be timezone-aware")
+    try:
+        utc_dt = dt.astimezone(UTC)
+    except OverflowError as exc:
+        raise CausalGuardViolationError(f"{field_name} UTC conversion overflow: {dt!r}") from exc
+    delta = utc_dt - _EPOCH_UTC
+    return (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC + delta.microseconds * 1_000
+
+
+def _parse_utc_dt_and_ns(
+    value: Any,
+    *,
+    field_name: str,
+) -> tuple[datetime, int]:
+    """Parse timezone-aware timestamp into (UTC datetime, exact integer epoch ns)."""
+    if isinstance(value, str):
+        raw = value.strip()
+        if not raw:
+            raise CausalGuardViolationError(
+                f"{field_name} must be a timezone-aware datetime, ISO-8601 string, or epoch ms"
+            )
+        match = _ISO_UTC_NS_RE.match(raw)
+        if match is not None:
+            frac = match.group("frac") or ""
+            if len(frac) > 9:
+                raise CausalGuardViolationError(
+                    f"{field_name} exceeds nanosecond precision: {value!r}"
+                )
+            tz_str = match.group("tz")
+            norm_tz = "+00:00" if tz_str in {"Z", "z"} else tz_str
+            base_iso = f"{match.group('date')}T{match.group('time')}{norm_tz}"
+            try:
+                base_dt = datetime.fromisoformat(base_iso).astimezone(UTC)
+            except (ValueError, OverflowError) as exc:
+                raise CausalGuardViolationError(
+                    f"{field_name} is not a valid ISO-8601 timestamp: {value!r}"
+                ) from exc
+            sub_ns = int(frac.ljust(9, "0")) if frac else 0
+            try:
+                dt_utc = base_dt + timedelta(microseconds=sub_ns // 1_000)
+            except OverflowError as exc:
+                raise CausalGuardViolationError(
+                    f"{field_name} UTC conversion overflow: {value!r}"
+                ) from exc
+            return dt_utc, _dt_to_epoch_ns(base_dt, field_name=field_name) + sub_ns
+    dt_utc = _parse_utc_dt(value, field_name=field_name)
+    return dt_utc, _dt_to_epoch_ns(dt_utc, field_name=field_name)
+
+
 def _format_utc(dt: datetime) -> str:
     return dt.astimezone(UTC).isoformat()
+
+
+def _format_utc_exact(dt: datetime, ts_ns: int) -> str:
+    """Format UTC ISO timestamp preserving sub-microsecond nanoseconds when present."""
+    sub_ns = ts_ns % _NS_PER_SEC
+    if sub_ns % 1_000 == 0:
+        return _format_utc(dt)
+    base = dt.astimezone(UTC).replace(microsecond=0).isoformat()
+    return f"{base[:-6]}.{sub_ns:09d}+00:00"
+
+
+def _first_non_none(mapping: Mapping[str, Any], keys: Sequence[str]) -> Any:
+    """Return the first key's value that is explicitly not ``None`` (never uses truthiness)."""
+    for key in keys:
+        val = mapping.get(key)
+        if val is not None:
+            return val
+    return None
+
+
+def _split_jsonl_lines(text: str) -> list[str]:
+    """Split JSONL strictly on LF (``\\n``), stripping one optional trailing CR (``\\r``)."""
+    if not text:
+        return []
+    return [line[:-1] if line.endswith("\r") else line for line in text.split("\n")]
+
+
+def _resolve_snapshot_dt_and_ns(
+    raw_dt: Any,
+    explicit_ns: int | None,
+    *,
+    field_name: str,
+) -> tuple[datetime, int]:
+    """Resolve and cross-validate a snapshot timestamp + optional exact integer ns."""
+    if explicit_ns is not None and (
+        isinstance(explicit_ns, bool) or not isinstance(explicit_ns, int)
+    ):
+        raise CausalGuardViolationError(
+            f"{field_name}_ns must be an exact integer, got {explicit_ns!r}"
+        )
+    if isinstance(raw_dt, datetime):
+        dt_utc = _parse_utc_dt(raw_dt, field_name=field_name)
+        dt_ns = _dt_to_epoch_ns(dt_utc, field_name=field_name)
+        if explicit_ns is not None:
+            if not (0 <= explicit_ns - dt_ns < 1_000):
+                raise CausalGuardViolationError(
+                    f"{field_name} ({dt_ns} ns) disagrees with {field_name}_ns ({explicit_ns})"
+                )
+            return dt_utc, explicit_ns
+        return dt_utc, dt_ns
+    dt_utc, parsed_ns = _parse_utc_dt_and_ns(raw_dt, field_name=field_name)
+    if explicit_ns is not None:
+        if explicit_ns != parsed_ns:
+            raise CausalGuardViolationError(
+                f"{field_name} ({parsed_ns} ns) disagrees with {field_name}_ns ({explicit_ns})"
+            )
+        return dt_utc, explicit_ns
+    return dt_utc, parsed_ns
 
 
 def _parse_optional_decimal(
@@ -724,12 +835,19 @@ class ForwardPriceSnapshot:
     source: str = "forward_snapshot"
     bid: Decimal | None = None
     ask: Decimal | None = None
+    eval_ts_ns: int | None = None
+    bar_open_ts_ns: int | None = None
 
     def __post_init__(self) -> None:
         sym, _ = _normalize_symbol(self.symbol)
         object.__setattr__(self, "symbol", sym)
-        eval_dt = _parse_utc_dt(self.eval_ts_utc, field_name="eval_ts_utc")
+        eval_dt, eval_ns = _resolve_snapshot_dt_and_ns(
+            self.eval_ts_utc,
+            self.eval_ts_ns,
+            field_name="eval_ts_utc",
+        )
         object.__setattr__(self, "eval_ts_utc", eval_dt)
+        object.__setattr__(self, "eval_ts_ns", eval_ns)
 
         interval_sec = _parse_optional_int(
             self.bar_interval_sec, field_name="bar_interval_sec", min_value=1
@@ -737,19 +855,44 @@ class ForwardPriceSnapshot:
         object.__setattr__(self, "bar_interval_sec", interval_sec)
 
         open_dt: datetime | None
+        open_ns: int | None
         if self.bar_open_ts_utc is not None:
-            open_dt = _parse_utc_dt(self.bar_open_ts_utc, field_name="bar_open_ts_utc")
+            open_dt, open_ns = _resolve_snapshot_dt_and_ns(
+                self.bar_open_ts_utc,
+                self.bar_open_ts_ns,
+                field_name="bar_open_ts_utc",
+            )
             if interval_sec is not None:
                 try:
-                    expected_delta = timedelta(seconds=interval_sec)
+                    _ = timedelta(seconds=interval_sec)
                 except OverflowError as exc:
                     raise CausalGuardViolationError(
                         f"bar_interval_sec out of range: {interval_sec!r}"
                     ) from exc
-                if eval_dt - open_dt != expected_delta:
+                if eval_ns - open_ns != interval_sec * _NS_PER_SEC:
                     raise CausalGuardViolationError(
-                        f"bar_open_ts_utc ({_format_utc(open_dt)}) and eval_ts_utc "
-                        f"({_format_utc(eval_dt)}) disagree with bar_interval_sec={interval_sec}"
+                        f"bar_open_ts_utc ({_format_utc_exact(open_dt, open_ns)}) and eval_ts_utc "
+                        f"({_format_utc_exact(eval_dt, eval_ns)}) disagree with "
+                        f"bar_interval_sec={interval_sec}"
+                    )
+        elif self.bar_open_ts_ns is not None:
+            open_dt, open_ns = _parse_exact_utc_dt_and_ns(
+                None,
+                field_name="bar_open_ts_utc",
+                explicit_ns=self.bar_open_ts_ns,
+            )
+            if interval_sec is not None:
+                try:
+                    _ = timedelta(seconds=interval_sec)
+                except OverflowError as exc:
+                    raise CausalGuardViolationError(
+                        f"bar_interval_sec out of range: {interval_sec!r}"
+                    ) from exc
+                if eval_ns - open_ns != interval_sec * _NS_PER_SEC:
+                    raise CausalGuardViolationError(
+                        f"bar_open_ts_utc ({_format_utc_exact(open_dt, open_ns)}) and eval_ts_utc "
+                        f"({_format_utc_exact(eval_dt, eval_ns)}) disagree with "
+                        f"bar_interval_sec={interval_sec}"
                     )
         elif interval_sec is not None:
             try:
@@ -758,15 +901,18 @@ class ForwardPriceSnapshot:
                 raise CausalGuardViolationError(
                     f"bar_interval_sec out of range: {interval_sec!r}"
                 ) from exc
+            open_ns = eval_ns - interval_sec * _NS_PER_SEC
         else:
             open_dt = None
+            open_ns = None
 
-        if open_dt is not None and open_dt > eval_dt:
+        if open_dt is not None and open_ns is not None and open_ns > eval_ns:
             raise CausalGuardViolationError(
-                f"bar_open_ts_utc ({_format_utc(open_dt)}) cannot exceed "
-                f"eval_ts_utc ({_format_utc(eval_dt)})"
+                f"bar_open_ts_utc ({_format_utc_exact(open_dt, open_ns)}) cannot exceed "
+                f"eval_ts_utc ({_format_utc_exact(eval_dt, eval_ns)})"
             )
         object.__setattr__(self, "bar_open_ts_utc", open_dt)
+        object.__setattr__(self, "bar_open_ts_ns", open_ns)
 
         px = _parse_optional_decimal(self.price, field_name="price", strictly_positive=True)
         if px is None:
@@ -797,8 +943,8 @@ class ForwardPriceSnapshot:
         object.__setattr__(self, "bid", bid_px)
         object.__setattr__(self, "ask", ask_px)
         if (
-            open_dt is not None
-            and open_dt == eval_dt
+            open_ns is not None
+            and open_ns == eval_ns
             and self.has_ohlc
             and self.effective_high != self.effective_low
         ):
@@ -1002,25 +1148,39 @@ def _snapshot_source_priority(source: str) -> int:
     return 5
 
 
+def _snap_eval_ts_ns(snap: ForwardPriceSnapshot) -> int:
+    return (
+        snap.eval_ts_ns
+        if snap.eval_ts_ns is not None
+        else _dt_to_epoch_ns(snap.eval_ts_utc, field_name="eval_ts_utc")
+    )
+
+
+def _snap_bar_open_ts_ns(snap: ForwardPriceSnapshot) -> int | None:
+    if snap.bar_open_ts_ns is not None:
+        return snap.bar_open_ts_ns
+    if snap.bar_open_ts_utc is not None:
+        return _dt_to_epoch_ns(snap.bar_open_ts_utc, field_name="bar_open_ts_utc")
+    return None
+
+
 def _canonicalize_symbol_snapshots(
     snapshots: Sequence[ForwardPriceSnapshot],
 ) -> list[ForwardPriceSnapshot]:
-    """Deterministically deduplicate tied (eval_ts_utc, bar_open_ts_utc) intervals and order."""
-    by_interval: dict[tuple[datetime, datetime | None], list[ForwardPriceSnapshot]] = defaultdict(
-        list
-    )
+    """Deterministically deduplicate tied (eval_ts_ns, bar_open_ts_ns) intervals and order."""
+    by_interval: dict[tuple[int, int | None], list[ForwardPriceSnapshot]] = defaultdict(list)
     for snap in snapshots:
-        by_interval[(snap.eval_ts_utc, snap.bar_open_ts_utc)].append(snap)
+        by_interval[(_snap_eval_ts_ns(snap), _snap_bar_open_ts_ns(snap))].append(snap)
 
     ordered: list[ForwardPriceSnapshot] = []
-    # Sort by eval_ts_utc ascending; for bars sharing the same close time, put wider
-    # (earlier bar_open_ts_utc) OHLC bars before narrower OHLC bars and point quotes last.
+    # Sort by eval_ts_ns ascending; for bars sharing the same close time, put wider
+    # (earlier bar_open_ts_ns) OHLC bars before narrower OHLC bars and point quotes last.
     sorted_keys = sorted(
         by_interval.keys(),
         key=lambda k: (
             k[0],
             0 if k[1] is not None else 1,
-            k[1] if k[1] is not None else _UTC_MIN,
+            k[1] if k[1] is not None else 0,
         ),
     )
     for key in sorted_keys:
@@ -1058,13 +1218,13 @@ def _alert_event_uid(alert: AlertEventRecord) -> str:
 
 
 def _contiguous_ohlc_coverage(
-    start: datetime,
-    intervals: Sequence[tuple[datetime, datetime, Decimal]],
+    start: int,
+    intervals: Sequence[tuple[int, int, Decimal]],
     *,
-    strictly_before: datetime,
+    strictly_before: int,
     side: AlertSide,
-) -> tuple[datetime, Decimal | None]:
-    """Return ``(covered_through, worst_adverse_px)`` over surviving bars (< strictly_before)."""
+) -> tuple[int, Decimal | None]:
+    """Return ``(covered_through_ns, worst_adverse_px)`` over surviving bars (< strictly_before)."""
     eligible = sorted(
         (iv for iv in intervals if iv[1] < strictly_before and iv[1] > start),
         key=lambda iv: (iv[0], iv[1]),
@@ -1092,6 +1252,7 @@ def _grade_single_alert(
     candidate_snapshots: Sequence[ForwardPriceSnapshot],
     cost_bps_per_side: Decimal,
     generated_at_utc: datetime,
+    generated_at_ns: int | None = None,
     min_horizon_sec: int,
     max_horizon_sec: int,
     alert_id_collision: bool = False,
@@ -1110,27 +1271,35 @@ def _grade_single_alert(
     over_horizon_bars: list[ForwardPriceSnapshot] = []
     in_window_bars: list[ForwardPriceSnapshot] = []
 
-    max_horizon_delta = timedelta(seconds=max_horizon_sec)
+    gen_ns = (
+        generated_at_ns
+        if generated_at_ns is not None
+        else _dt_to_epoch_ns(generated_at_utc, field_name="generated_at_utc")
+    )
+    alert_ts_ns = _dt_to_epoch_ns(alert.alert_ts_utc, field_name="alert_ts_utc")
+    max_horizon_ns = max_horizon_sec * _NS_PER_SEC
+    min_horizon_ns = min_horizon_sec * _NS_PER_SEC
     holdout_bars: list[ForwardPriceSnapshot] = []
     for snap in candidate_snapshots:
+        snap_eval_ns = _snap_eval_ts_ns(snap)
         if _is_sealed_holdout_dt(snap.eval_ts_utc) or (
             snap.bar_open_ts_utc is not None and _is_sealed_holdout_dt(snap.bar_open_ts_utc)
         ):
             holdout_bars.append(snap)
-        elif snap.eval_ts_utc > generated_at_utc:
+        elif snap_eval_ns > gen_ns:
             future_clock_bars.append(snap)
-        elif snap.eval_ts_utc <= alert.alert_ts_utc:
+        elif snap_eval_ns <= alert_ts_ns:
             lookahead_bars.append(snap)
-        elif snap.eval_ts_utc - alert.alert_ts_utc > max_horizon_delta:
+        elif snap_eval_ns - alert_ts_ns > max_horizon_ns:
             over_horizon_bars.append(snap)
         else:
             in_window_bars.append(snap)
 
     in_window_bars.sort(
         key=lambda s: (
-            s.eval_ts_utc,
-            0 if s.bar_open_ts_utc is not None else 1,
-            s.bar_open_ts_utc if s.bar_open_ts_utc is not None else _UTC_MIN,
+            _snap_eval_ts_ns(s),
+            0 if _snap_bar_open_ts_ns(s) is not None else 1,
+            open_ns if (open_ns := _snap_bar_open_ts_ns(s)) is not None else 0,
         )
     )
     rejected_bars_count = len(lookahead_bars) + len(future_clock_bars) + len(holdout_bars)
@@ -1215,7 +1384,7 @@ def _grade_single_alert(
         base_record["pending_reason"] = "SEALED_HOLDOUT_WINDOW_REJECTED"
         return base_record, rejected_bars_count, False, True
 
-    if alert.alert_ts_utc > generated_at_utc:
+    if alert_ts_ns > gen_ns:
         base_record["causal_rejected"] = True
         base_record["pending_reason"] = "FUTURE_ALERT_TIMESTAMP_AFTER_GENERATED_AT"
         return base_record, rejected_bars_count, False, True
@@ -1284,37 +1453,34 @@ def _grade_single_alert(
         return base_record, 0, False, False
 
     def _bar_is_full_ohlc(snap: ForwardPriceSnapshot) -> bool:
-        return (
-            snap.has_complete_hl
-            and snap.bar_open_ts_utc is not None
-            and snap.bar_open_ts_utc >= alert.alert_ts_utc
-        )
+        open_ns = _snap_bar_open_ts_ns(snap)
+        return snap.has_complete_hl and open_ns is not None and open_ns >= alert_ts_ns
 
     # Per-alert ordering: at any shared close timestamp, evaluate post-alert full-OHLC
     # bars (earliest open first) BEFORE clipped straddling/partial bars and point quotes.
     in_window_bars.sort(
         key=lambda b: (
-            b.eval_ts_utc,
+            _snap_eval_ts_ns(b),
             0 if _bar_is_full_ohlc(b) else 1,
-            b.bar_open_ts_utc if b.bar_open_ts_utc is not None else _UTC_MIN,
+            open_ns if (open_ns := _snap_bar_open_ts_ns(b)) is not None else 0,
         )
     )
-    full_ohlc_close_timestamps: set[datetime] = {
-        b.eval_ts_utc for b in in_window_bars if _bar_is_full_ohlc(b)
+    full_ohlc_close_timestamps: set[int] = {
+        _snap_eval_ts_ns(b) for b in in_window_bars if _bar_is_full_ohlc(b)
     }
-    max_eval_ts = in_window_bars[-1].eval_ts_utc
+    max_eval_ns = _snap_eval_ts_ns(in_window_bars[-1])
     max_ts_full_ohlc = [
-        b for b in in_window_bars if b.eval_ts_utc == max_eval_ts and _bar_is_full_ohlc(b)
+        b for b in in_window_bars if _snap_eval_ts_ns(b) == max_eval_ns and _bar_is_full_ohlc(b)
     ]
     final_bar = max_ts_full_ohlc[-1] if max_ts_full_ohlc else in_window_bars[-1]
-    elapsed = final_bar.eval_ts_utc - alert.alert_ts_utc
-    if elapsed < timedelta(seconds=min_horizon_sec):
+    elapsed_ns = _snap_eval_ts_ns(final_bar) - alert_ts_ns
+    if elapsed_ns < min_horizon_ns:
         base_record["pending_reason"] = "IMMATURE_HORIZON_BELOW_MIN_SEC"
         return base_record, rejected_bars_count, False, False
-    horizon_sec = int(elapsed // timedelta(seconds=1))
+    horizon_sec = int(elapsed_ns // _NS_PER_SEC)
 
     # 6. Run strictly causal bar-by-bar excursion & lossless ladder simulation.
-    # Track full surviving state after every observation (ts, stop, tier_rank,
+    # Track full surviving state after every observation (ts_ns, stop, tier_rank,
     # pre_stop_mfe_abs, pre_stop_mae_abs) plus surviving full-OHLC bar intervals and
     # adverse extremes so overlapping aggregate bars respect contiguous finer coverage.
     sign = _ONE if side == "LONG" else Decimal("-1")
@@ -1325,20 +1491,21 @@ def _grade_single_alert(
     t4_trigger_move = _T4_TRIGGER_R * risk_abs
 
     active_stop = effective_stop
-    active_stop_changed_ts: datetime = alert.alert_ts_utc
+    active_stop_changed_ns: int = alert_ts_ns
     # Record full surviving state after EVERY surviving observation so overlapping bars
     # restore exact stop, tier_rank, MFE, and MAE without staleness. Also track surviving
     # full-OHLC bar intervals + adverse extremes (excluding point quotes) so aggregate
     # bars respect contiguous finer-bar coverage proven before the aggregate's tail.
-    stop_history: list[tuple[datetime, Decimal, int, Decimal, Decimal]] = [
-        (alert.alert_ts_utc, effective_stop, 0, _ZERO, _ZERO)
+    stop_history: list[tuple[int, Decimal, int, Decimal, Decimal]] = [
+        (alert_ts_ns, effective_stop, 0, _ZERO, _ZERO)
     ]
-    surviving_ohlc_intervals: list[tuple[datetime, datetime, Decimal]] = []
+    surviving_ohlc_intervals: list[tuple[int, int, Decimal]] = []
     tier_rank = 0
     stopped_out = False
     stopped_out_before_be10bp = False
     ladder_exit_price: Decimal | None = None
     stop_exit_ts_utc: datetime | None = None
+    stop_exit_ts_ns: int | None = None
     straddling_clipped_count = 0
 
     full_horizon_mfe_bps = _ZERO
@@ -1349,20 +1516,25 @@ def _grade_single_alert(
     # Stop-check-only open events for every post-alert full-OHLC bar, merged chronologically
     # with bar closes (closes at timestamp t run BEFORE opens at timestamp t). Never arm tiers
     # from open events; exit at ev_open_px using the stop/tier/MFE/MAE already in force at t.
-    open_events: list[tuple[datetime, datetime, Decimal]] = sorted(
+    open_events: list[tuple[int, int, Decimal, datetime]] = sorted(
         (
-            (b.bar_open_ts_utc, b.eval_ts_utc, b.open)
+            (open_ns, _snap_eval_ts_ns(b), b.open, b.bar_open_ts_utc)
             for b in in_window_bars
-            if _bar_is_full_ohlc(b) and b.bar_open_ts_utc is not None and b.open is not None
+            if _bar_is_full_ohlc(b)
+            and (open_ns := _snap_bar_open_ts_ns(b)) is not None
+            and b.bar_open_ts_utc is not None
+            and b.open is not None
         ),
         key=lambda ev: (ev[0], ev[1], ev[2]),
     )
     open_ev_idx = 0
 
     for bar_idx, bar in enumerate(in_window_bars):
+        bar_eval_ns = _snap_eval_ts_ns(bar)
+        bar_open_ns = _snap_bar_open_ts_ns(bar)
         # Drain all full-OHLC bar-open stop checks strictly before this bar's close timestamp.
-        while open_ev_idx < len(open_events) and open_events[open_ev_idx][0] < bar.eval_ts_utc:
-            ev_open_ts, _, ev_open_px = open_events[open_ev_idx]
+        while open_ev_idx < len(open_events) and open_events[open_ev_idx][0] < bar_eval_ns:
+            ev_open_ns, _, ev_open_px, ev_open_dt = open_events[open_ev_idx]
             open_ev_idx += 1
             if stopped_out:
                 continue
@@ -1372,7 +1544,8 @@ def _grade_single_alert(
             if open_hit:
                 stopped_out = True
                 ladder_exit_price = ev_open_px
-                stop_exit_ts_utc = ev_open_ts
+                stop_exit_ts_utc = ev_open_dt
+                stop_exit_ts_ns = ev_open_ns
                 if tier_rank == 0:
                     stopped_out_before_be10bp = True
                 exit_adv_move = min(
@@ -1382,7 +1555,7 @@ def _grade_single_alert(
                     pre_stop_mae_abs = exit_adv_move
 
         # Use OHLC extremes ONLY when BOTH high and low are present AND
-        # bar_open_ts_utc is proven >= alert_ts_utc; otherwise clip fail-closed to close.
+        # bar_open_ts_ns is proven >= alert_ts_ns; otherwise clip fail-closed to close.
         use_full_ohlc = _bar_is_full_ohlc(bar)
         if bar.has_ohlc and not use_full_ohlc:
             straddling_clipped_count += 1
@@ -1410,30 +1583,28 @@ def _grade_single_alert(
         # When a post-alert full-OHLC bar closes at this exact timestamp, skip clipped
         # straddling/partial bars and same-close point quotes for stop simulation so they
         # never pre-empt the finer bar or re-test a lock the sibling just armed.
-        if not use_full_ohlc and bar.eval_ts_utc in full_ohlc_close_timestamps:
+        if not use_full_ohlc and bar_eval_ns in full_ohlc_close_timestamps:
             continue
 
         overlaps_later_state = (
-            use_full_ohlc
-            and bar.bar_open_ts_utc is not None
-            and bar.bar_open_ts_utc < stop_history[-1][0]
+            use_full_ohlc and bar_open_ns is not None and bar_open_ns < stop_history[-1][0]
         )
 
-        if overlaps_later_state and bar.bar_open_ts_utc is not None:
+        if overlaps_later_state and bar_open_ns is not None:
             covered_through, covered_adv_px = _contiguous_ohlc_coverage(
-                bar.bar_open_ts_utc,
+                bar_open_ns,
                 surviving_ohlc_intervals,
-                strictly_before=bar.eval_ts_utc,
+                strictly_before=bar_eval_ns,
                 side=side,
             )
-            # If surviving finer OHLC bars cover from bar_open_ts_utc up to a finer sibling
-            # full-OHLC bar closing at the same eval_ts_utc, the aggregate bar is completely
+            # If surviving finer OHLC bars cover from bar_open_ts_ns up to a finer sibling
+            # full-OHLC bar closing at the same eval_ts_ns, the aggregate bar is completely
             # partitioned by finer bars; defer to the finer sibling bar for the tail interval.
-            if covered_through > bar.bar_open_ts_utc and any(
-                other.eval_ts_utc == bar.eval_ts_utc
+            if covered_through > bar_open_ns and any(
+                _snap_eval_ts_ns(other) == bar_eval_ns
                 and _bar_is_full_ohlc(other)
-                and other.bar_open_ts_utc is not None
-                and bar.bar_open_ts_utc < other.bar_open_ts_utc <= covered_through
+                and (other_open_ns := _snap_bar_open_ts_ns(other)) is not None
+                and bar_open_ns < other_open_ns <= covered_through
                 for other in in_window_bars[bar_idx + 1 :]
             ):
                 continue
@@ -1442,11 +1613,11 @@ def _grade_single_alert(
             # extreme strictly exceeds the covering bars' worst adverse extreme, proving
             # the breach occurred in the uncovered tail after covered_through.
             tail_proven_new_adverse = (
-                covered_through > bar.bar_open_ts_utc
+                covered_through > bar_open_ns
                 and covered_adv_px is not None
                 and ((adv_px < covered_adv_px) if side == "LONG" else (adv_px > covered_adv_px))
             )
-            effective_open = covered_through if tail_proven_new_adverse else bar.bar_open_ts_utc
+            effective_open = covered_through if tail_proven_new_adverse else bar_open_ns
             # Find the exact surviving state in force at effective_open.
             bar_open_stop = effective_stop
             bar_open_tier_rank = 0
@@ -1464,7 +1635,7 @@ def _grade_single_alert(
             )
             if hit_open_stop:
                 # If bar.open itself breaches the pre-bar stop (when not using a later
-                # covered_through lock), the stop-out is already proven at bar_open_ts_utc
+                # covered_through lock), the stop-out is already proven at bar_open_ts_ns
                 # before any finer bars armed later locks; never defer that proven breach.
                 open_proves_breach = (
                     not tail_proven_new_adverse
@@ -1479,10 +1650,10 @@ def _grade_single_alert(
                 # this aggregate bar's adverse extreme, defer stop simulation to that finer
                 # sibling regardless of earlier missing-bar gaps so later locks persist.
                 if not open_proves_breach and any(
-                    other.eval_ts_utc == bar.eval_ts_utc
+                    _snap_eval_ts_ns(other) == bar_eval_ns
                     and _bar_is_full_ohlc(other)
-                    and other.bar_open_ts_utc is not None
-                    and bar.bar_open_ts_utc < other.bar_open_ts_utc
+                    and (other_open_ns := _snap_bar_open_ts_ns(other)) is not None
+                    and bar_open_ns < other_open_ns
                     and (
                         (other.effective_low <= adv_px)
                         if side == "LONG"
@@ -1506,6 +1677,7 @@ def _grade_single_alert(
                     )
                 ladder_exit_price = fill_px
                 stop_exit_ts_utc = bar.eval_ts_utc
+                stop_exit_ts_ns = bar_eval_ns
                 tier_rank = bar_open_tier_rank
                 pre_stop_mfe_abs = bar_open_mfe_abs
                 pre_stop_mae_abs = bar_open_mae_abs
@@ -1518,10 +1690,10 @@ def _grade_single_alert(
                 continue
 
             # Bar's earlier extremes survived bar_open_stop; test bar.price (strictly at
-            # eval_ts_utc >= stop_history[-1][0]) against the later armed active_stop.
+            # eval_ts_ns >= stop_history[-1][0]) against the later armed active_stop.
             # When active_stop was armed at this exact timestamp, require strict breach
             # so equal-price same-instant observations never falsely stop out a new lock.
-            same_instant_lock = bar.eval_ts_utc == active_stop_changed_ts
+            same_instant_lock = bar_eval_ns == active_stop_changed_ns
             if same_instant_lock:
                 close_hit_active = (
                     (bar.price < active_stop) if side == "LONG" else (bar.price > active_stop)
@@ -1534,10 +1706,10 @@ def _grade_single_alert(
                 # Defer to a nested same-close full-OHLC sibling that also breaches
                 # active_stop so its finer open price governs gap-through fill realism.
                 if any(
-                    other.eval_ts_utc == bar.eval_ts_utc
+                    _snap_eval_ts_ns(other) == bar_eval_ns
                     and _bar_is_full_ohlc(other)
-                    and other.bar_open_ts_utc is not None
-                    and bar.bar_open_ts_utc < other.bar_open_ts_utc
+                    and (other_open_ns := _snap_bar_open_ts_ns(other)) is not None
+                    and bar_open_ns < other_open_ns
                     and (
                         (other.effective_low <= active_stop)
                         if side == "LONG"
@@ -1549,6 +1721,7 @@ def _grade_single_alert(
                 stopped_out = True
                 ladder_exit_price = active_stop
                 stop_exit_ts_utc = bar.eval_ts_utc
+                stop_exit_ts_ns = bar_eval_ns
                 if tier_rank == 0:
                     stopped_out_before_be10bp = True
                 exit_adv_move = min(
@@ -1558,7 +1731,7 @@ def _grade_single_alert(
                     pre_stop_mae_abs = exit_adv_move
                 continue
         else:
-            same_instant_lock = bar.eval_ts_utc == active_stop_changed_ts
+            same_instant_lock = bar_eval_ns == active_stop_changed_ns
             if same_instant_lock:
                 hit_stop = (adv_px < active_stop) if side == "LONG" else (adv_px > active_stop)
             else:
@@ -1573,6 +1746,7 @@ def _grade_single_alert(
                 )
                 ladder_exit_price = fill_px
                 stop_exit_ts_utc = bar.eval_ts_utc
+                stop_exit_ts_ns = bar_eval_ns
                 if tier_rank == 0:
                     stopped_out_before_be10bp = True
                 exit_adv_move = min(
@@ -1611,7 +1785,7 @@ def _grade_single_alert(
             active_stop = max(active_stop, be_px) if side == "LONG" else min(active_stop, be_px)
 
         if active_stop != prev_active_stop:
-            active_stop_changed_ts = bar.eval_ts_utc
+            active_stop_changed_ns = bar_eval_ns
             # Same-bar arm-and-reverse: bar reached fav_px (arming a tighter stop) and
             # subsequently closed at or through the newly armed lock level.
             reversed_through_new_stop = (
@@ -1623,13 +1797,14 @@ def _grade_single_alert(
                 stopped_out = True
                 ladder_exit_price = active_stop
                 stop_exit_ts_utc = bar.eval_ts_utc
+                stop_exit_ts_ns = bar_eval_ns
 
         if not stopped_out:
             stop_history.append(
-                (bar.eval_ts_utc, active_stop, tier_rank, pre_stop_mfe_abs, pre_stop_mae_abs)
+                (bar_eval_ns, active_stop, tier_rank, pre_stop_mfe_abs, pre_stop_mae_abs)
             )
-            if use_full_ohlc and bar.bar_open_ts_utc is not None:
-                surviving_ohlc_intervals.append((bar.bar_open_ts_utc, bar.eval_ts_utc, adv_px))
+            if use_full_ohlc and bar_open_ns is not None:
+                surviving_ohlc_intervals.append((bar_open_ns, bar_eval_ns, adv_px))
 
     roundtrip_cost_bps = _TWO * cost_bps_per_side
     cost_price_equiv = (roundtrip_cost_bps / _BPS_MULT) * entry
@@ -1672,11 +1847,13 @@ def _grade_single_alert(
         {
             "straddling_bars_clipped_count": straddling_clipped_count,
             "forward_bars_evaluated": len(in_window_bars),
-            "eval_ts_utc": _format_utc(final_bar.eval_ts_utc),
+            "eval_ts_utc": _format_utc_exact(final_bar.eval_ts_utc, _snap_eval_ts_ns(final_bar)),
             "eval_price": _dec_str(final_bar.price),
             "realized_exit_price": _dec_str(realized_exit_price),
             "stop_exit_ts_utc": (
-                _format_utc(stop_exit_ts_utc) if stop_exit_ts_utc is not None else None
+                _format_utc_exact(stop_exit_ts_utc, stop_exit_ts_ns)
+                if stop_exit_ts_utc is not None and stop_exit_ts_ns is not None
+                else None
             ),
             "horizon_sec": horizon_sec,
             "mfe_bps": _dec_str(pre_stop_mfe_bps),
@@ -2708,11 +2885,11 @@ def build_post_alert_performance_manifest(
                     label=f"forward_snapshot_open:{snap.symbol}",
                 )
 
-    gen_dt = (
-        _parse_utc_dt(generated_at_utc, field_name="generated_at_utc")
-        if generated_at_utc is not None
-        else datetime.now(tz=UTC)
-    )
+    if generated_at_utc is not None:
+        gen_dt, gen_ns = _parse_utc_dt_and_ns(generated_at_utc, field_name="generated_at_utc")
+    else:
+        gen_dt = datetime.now(tz=UTC)
+        gen_ns = _dt_to_epoch_ns(gen_dt, field_name="generated_at_utc")
 
     raw_snaps_by_symbol: dict[str, list[ForwardPriceSnapshot]] = defaultdict(list)
     for snap in forward_snapshots:
@@ -2799,6 +2976,7 @@ def build_post_alert_performance_manifest(
             candidate_snapshots=snaps_by_symbol.get(alert.symbol, ()),
             cost_bps_per_side=cost_dec,
             generated_at_utc=gen_dt,
+            generated_at_ns=gen_ns,
             min_horizon_sec=validated_min_h,
             max_horizon_sec=validated_max_h,
             alert_id_collision=alert.alert_id in colliding_alert_ids,
@@ -3002,11 +3180,14 @@ def _normalize_forward_snapshot_payload(
 ) -> dict[str, Any]:
     if isinstance(item, ForwardPriceSnapshot):
         raw_sym = item.symbol
-        eval_dt, eval_ns = _parse_exact_utc_dt_and_ns(item.eval_ts_utc, field_name="eval_ts_utc")
+        eval_dt = item.eval_ts_utc
+        eval_ns = _snap_eval_ts_ns(item)
+        if eval_ns <= 0 or eval_ns > _MAX_EPOCH_NS:
+            raise CausalGuardViolationError(f"eval_ts_utc timestamp out of bounds: {eval_dt!r}")
         open_dt: datetime | None = item.bar_open_ts_utc
-        open_ns: int | None = (
-            _exact_dt_to_ns(open_dt, field_name="bar_open_ts_utc") if open_dt is not None else None
-        )
+        open_ns: int | None = _snap_bar_open_ts_ns(item)
+        if open_ns is not None and (open_ns <= 0 or open_ns > _MAX_EPOCH_NS):
+            raise CausalGuardViolationError(f"bar_open_ts_utc timestamp out of bounds: {open_dt!r}")
         interval_sec = item.bar_interval_sec
         px_dec: Decimal | None = item.price
         op_dec = item.open
@@ -3016,7 +3197,7 @@ def _normalize_forward_snapshot_payload(
         ask_dec = item.ask
         source_val = str(item.source or default_source).strip() or default_source
     elif isinstance(item, Mapping):
-        raw_sym = item.get("symbol") or item.get("tv_symbol")
+        raw_sym = _first_non_none(item, ("symbol", "tv_symbol"))
         if not isinstance(raw_sym, str) or not raw_sym.strip():
             raise CausalGuardViolationError("Forward snapshot record requires non-empty symbol")
         if "paper_only" in item and item["paper_only"] is not True:
@@ -3037,51 +3218,26 @@ def _normalize_forward_snapshot_payload(
                 "Forward snapshot semi_auto_confirmed must be False, "
                 f"got {item['semi_auto_confirmed']!r}"
             )
-        ts_raw = (
-            item.get("eval_ts_utc")
-            if item.get("eval_ts_utc") is not None
-            else (
-                item.get("bar_close_utc")
-                if item.get("bar_close_utc") is not None
-                else (
-                    item.get("bar_close_ts_utc")
-                    if item.get("bar_close_ts_utc") is not None
-                    else (
-                        item.get("quote_ts_utc")
-                        if item.get("quote_ts_utc") is not None
-                        else item.get("ts_utc")
-                    )
-                )
-            )
+        ts_raw = _first_non_none(
+            item,
+            ("eval_ts_utc", "bar_close_utc", "bar_close_ts_utc", "quote_ts_utc", "ts_utc"),
         )
         eval_dt, eval_ns = _parse_exact_utc_dt_and_ns(
             ts_raw,
             field_name="eval_ts_utc",
             explicit_ns=item.get("eval_ts_ns"),
         )
-        open_ts_raw = (
-            item.get("bar_open_ts_utc")
-            if item.get("bar_open_ts_utc") is not None
-            else (
-                item.get("bar_start_utc")
-                if item.get("bar_start_utc") is not None
-                else item.get("bar_open_utc")
-            )
+        open_ts_raw = _first_non_none(
+            item,
+            ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc"),
         )
         open_ns_raw = item.get("bar_open_ts_ns")
-        interval_raw = (
-            item.get("bar_interval_sec")
-            if item.get("bar_interval_sec") is not None
-            else (
-                item.get("interval_sec")
-                if item.get("interval_sec") is not None
-                else item.get("resolution_sec")
-            )
+        interval_raw = _first_non_none(
+            item,
+            ("bar_interval_sec", "interval_sec", "resolution_sec"),
         )
         interval_sec = _parse_optional_int(interval_raw, field_name="bar_interval_sec", min_value=1)
-        if (open_ts_raw is not None and open_ts_raw != "") or (
-            open_ns_raw is not None and open_ns_raw != ""
-        ):
+        if open_ts_raw is not None or open_ns_raw is not None:
             open_dt, open_ns = _parse_exact_utc_dt_and_ns(
                 open_ts_raw,
                 field_name="bar_open_ts_utc",
@@ -3093,7 +3249,12 @@ def _normalize_forward_snapshot_payload(
                 raise CausalGuardViolationError(
                     f"bar_interval_sec out of range for eval_ts_ns: {interval_sec}"
                 )
-            open_dt = eval_dt - timedelta(seconds=interval_sec)
+            try:
+                open_dt = eval_dt - timedelta(seconds=interval_sec)
+            except OverflowError as exc:
+                raise CausalGuardViolationError(
+                    f"bar_interval_sec out of range for eval_ts_ns: {interval_sec}"
+                ) from exc
         else:
             open_dt, open_ns = None, None
 
@@ -3166,6 +3327,8 @@ def _normalize_forward_snapshot_payload(
         source=source_val,
         bid=bid_dec,
         ask=ask_dec,
+        eval_ts_ns=eval_ns,
+        bar_open_ts_ns=open_ns,
     )
     if (
         open_ns is not None
@@ -3258,8 +3421,8 @@ def append_forward_snapshot_records(
     seen_keys: set[str] = set()
     if target.exists() or target.is_symlink():
         raw_existing = _read_regular_file_bytes_nofollow(target, field_name="out_path")
-        for idx, raw_line in enumerate(raw_existing.decode("utf-8").splitlines(), start=1):
-            stripped = raw_line.strip()
+        for idx, raw_line in enumerate(_split_jsonl_lines(raw_existing.decode("utf-8")), start=1):
+            stripped = raw_line.strip(" \t")
             if not stripped:
                 continue
             try:
@@ -3272,22 +3435,9 @@ def append_forward_snapshot_records(
                 raise CausalGuardViolationError(
                     f"Existing JSONL line {idx} in {target} must be a JSON object"
                 )
-            existing_eval_raw = (
-                parsed_existing.get("eval_ts_utc")
-                if parsed_existing.get("eval_ts_utc") is not None
-                else (
-                    parsed_existing.get("bar_close_utc")
-                    if parsed_existing.get("bar_close_utc") is not None
-                    else (
-                        parsed_existing.get("bar_close_ts_utc")
-                        if parsed_existing.get("bar_close_ts_utc") is not None
-                        else (
-                            parsed_existing.get("quote_ts_utc")
-                            if parsed_existing.get("quote_ts_utc") is not None
-                            else parsed_existing.get("ts_utc")
-                        )
-                    )
-                )
+            existing_eval_raw = _first_non_none(
+                parsed_existing,
+                ("eval_ts_utc", "bar_close_utc", "bar_close_ts_utc", "quote_ts_utc", "ts_utc"),
             )
             existing_eval_dt, existing_eval_ns = _parse_exact_utc_dt_and_ns(
                 existing_eval_raw,
@@ -3299,20 +3449,13 @@ def append_forward_snapshot_records(
                     f"Existing JSONL line {idx} in {target} violates sealed holdout "
                     f"({SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
                 )
-            existing_open_raw = (
-                parsed_existing.get("bar_open_ts_utc")
-                if parsed_existing.get("bar_open_ts_utc") is not None
-                else (
-                    parsed_existing.get("bar_start_utc")
-                    if parsed_existing.get("bar_start_utc") is not None
-                    else parsed_existing.get("bar_open_utc")
-                )
+            existing_open_raw = _first_non_none(
+                parsed_existing,
+                ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc"),
             )
             existing_open_ns_raw = parsed_existing.get("bar_open_ts_ns")
             existing_open_ns: int | None = None
-            if (existing_open_raw is not None and existing_open_raw != "") or (
-                existing_open_ns_raw is not None and existing_open_ns_raw != ""
-            ):
+            if existing_open_raw is not None or existing_open_ns_raw is not None:
                 existing_open_dt, existing_open_ns = _parse_exact_utc_dt_and_ns(
                     existing_open_raw,
                     field_name=f"existing[{idx}].bar_open_ts_utc",
@@ -3400,8 +3543,8 @@ def _load_raw_snapshot_inputs(path: Path) -> list[Mapping[str, Any]]:
         return [dict(row) for row in pl.read_parquet(io.BytesIO(raw_bytes)).to_dicts()]
     if suffix == ".jsonl":
         items: list[Mapping[str, Any]] = []
-        for idx, line in enumerate(raw_bytes.decode("utf-8").splitlines(), start=1):
-            stripped = line.strip()
+        for idx, line in enumerate(_split_jsonl_lines(raw_bytes.decode("utf-8")), start=1):
+            stripped = line.strip(" \t")
             if not stripped:
                 continue
             parsed = json.loads(stripped)
@@ -4681,11 +4824,7 @@ def _ingest_tv_cloud_alerts(
 
 
 def _exact_dt_to_ns(dt: datetime, *, field_name: str) -> int:
-    if dt.tzinfo is None or dt.utcoffset() is None:
-        raise CausalGuardViolationError(f"{field_name} must be timezone-aware")
-    utc_dt = dt.astimezone(UTC)
-    delta = utc_dt - _EPOCH_UTC
-    ts_ns = (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC + delta.microseconds * 1_000
+    ts_ns = _dt_to_epoch_ns(dt, field_name=field_name)
     if ts_ns <= 0 or ts_ns > _MAX_EPOCH_NS:
         raise CausalGuardViolationError(f"{field_name} timestamp out of bounds: {dt!r}")
     return ts_ns
@@ -4699,7 +4838,7 @@ def _parse_exact_utc_dt_and_ns(
 ) -> tuple[datetime, int]:
     """Parse exact UTC datetime + integer epoch nanoseconds without float loss."""
     parsed_ns: int | None = None
-    if explicit_ns is not None and explicit_ns != "":
+    if explicit_ns is not None:
         if isinstance(explicit_ns, bool) or not isinstance(explicit_ns, int):
             raise CausalGuardViolationError(
                 f"{field_name}_ns must be an exact integer, got {explicit_ns!r}"
@@ -4710,7 +4849,7 @@ def _parse_exact_utc_dt_and_ns(
             )
         parsed_ns = explicit_ns
 
-    if value is None or value == "":
+    if value is None:
         if parsed_ns is None:
             raise CausalGuardViolationError(f"{field_name} is required")
         sec, sub_ns = divmod(parsed_ns, _NS_PER_SEC)
@@ -4738,7 +4877,14 @@ def _parse_exact_utc_dt_and_ns(
         return dt_utc, value
 
     if isinstance(value, datetime):
-        dt_utc = value.astimezone(UTC) if value.tzinfo is not None else value
+        if value.tzinfo is None or value.utcoffset() is None:
+            raise CausalGuardViolationError(f"{field_name} must be timezone-aware")
+        try:
+            dt_utc = value.astimezone(UTC)
+        except OverflowError as exc:
+            raise CausalGuardViolationError(
+                f"{field_name} UTC conversion overflow: {value!r}"
+            ) from exc
         ts_ns = _exact_dt_to_ns(dt_utc, field_name=field_name)
         if parsed_ns is not None and parsed_ns != ts_ns:
             raise CausalGuardViolationError(
@@ -4762,18 +4908,25 @@ def _parse_exact_utc_dt_and_ns(
             base_iso = f"{match.group('date')}T{match.group('time')}{norm_tz}"
             try:
                 base_dt = datetime.fromisoformat(base_iso).astimezone(UTC)
-            except ValueError as exc:
+            except (ValueError, OverflowError) as exc:
                 raise CausalGuardViolationError(
                     f"{field_name} is not a valid ISO-8601 timestamp: {value!r}"
                 ) from exc
             sub_ns = int(frac.ljust(9, "0")) if frac else 0
-            ts_ns = _exact_dt_to_ns(base_dt, field_name=field_name) + sub_ns
-            dt_utc = base_dt + timedelta(microseconds=sub_ns // 1_000)
+            ts_ns = _dt_to_epoch_ns(base_dt, field_name=field_name) + sub_ns
+            if ts_ns <= 0 or ts_ns > _MAX_EPOCH_NS:
+                raise CausalGuardViolationError(f"{field_name} timestamp out of bounds: {value!r}")
+            try:
+                dt_utc = base_dt + timedelta(microseconds=sub_ns // 1_000)
+            except OverflowError as exc:
+                raise CausalGuardViolationError(
+                    f"{field_name} UTC conversion overflow: {value!r}"
+                ) from exc
         else:
             norm = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
             try:
                 parsed_dt = datetime.fromisoformat(norm)
-            except ValueError as exc:
+            except (ValueError, OverflowError) as exc:
                 raise CausalGuardViolationError(
                     f"{field_name} is not a valid timezone-aware ISO-8601 timestamp: {value!r}"
                 ) from exc
@@ -4781,7 +4934,12 @@ def _parse_exact_utc_dt_and_ns(
                 raise CausalGuardViolationError(
                     f"{field_name} must be timezone-aware, got {value!r}"
                 )
-            dt_utc = parsed_dt.astimezone(UTC)
+            try:
+                dt_utc = parsed_dt.astimezone(UTC)
+            except OverflowError as exc:
+                raise CausalGuardViolationError(
+                    f"{field_name} UTC conversion overflow: {value!r}"
+                ) from exc
             ts_ns = _exact_dt_to_ns(dt_utc, field_name=field_name)
         if parsed_ns is not None and parsed_ns != ts_ns:
             raise CausalGuardViolationError(
@@ -4821,8 +4979,8 @@ def _load_forward_snapshots_with_meta(
         df = pl.read_parquet(io.BytesIO(raw_bytes))
         raw_items = list(df.to_dicts())
     elif suffix == ".jsonl":
-        for line in raw_bytes.decode("utf-8").splitlines():
-            stripped = line.strip()
+        for line in _split_jsonl_lines(raw_bytes.decode("utf-8")):
+            stripped = line.strip(" \t")
             if stripped:
                 raw_items.append(json.loads(stripped))
     else:
@@ -4849,21 +5007,14 @@ def _load_forward_snapshots_with_meta(
         if not isinstance(row, Mapping):
             skipped_malformed += 1
             continue
-        raw_sym = row.get("symbol") or row.get("tv_symbol")
-        ts_raw = (
-            row.get("eval_ts_utc")
-            or row.get("bar_close_utc")
-            or row.get("bar_close_ts_utc")
-            or row.get("quote_ts_utc")
+        raw_sym = _first_non_none(row, ("symbol", "tv_symbol"))
+        ts_raw = _first_non_none(
+            row, ("eval_ts_utc", "bar_close_utc", "bar_close_ts_utc", "quote_ts_utc")
         )
         has_ohlc_fields = any(row.get(k) is not None for k in ("open", "high", "low"))
         if ts_raw is None and not has_ohlc_fields:
             ts_raw = row.get("ts_utc")
-        px_raw = (
-            row.get("price")
-            if row.get("price") is not None
-            else (row.get("close") if row.get("close") is not None else row.get("last_price"))
-        )
+        px_raw = _first_non_none(row, ("price", "close", "last_price"))
         eval_ns_raw = row.get("eval_ts_ns")
         if (
             not isinstance(raw_sym, str)
@@ -4873,43 +5024,34 @@ def _load_forward_snapshots_with_meta(
         ):
             skipped_malformed += 1
             continue
-        open_ts_raw = (
-            row.get("bar_open_ts_utc") or row.get("bar_start_utc") or row.get("bar_open_utc")
-        )
-        interval_raw = (
-            row.get("bar_interval_sec")
-            if row.get("bar_interval_sec") is not None
-            else (
-                row.get("interval_sec")
-                if row.get("interval_sec") is not None
-                else row.get("resolution_sec")
-            )
-        )
+        open_ts_raw = _first_non_none(row, ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc"))
+        interval_raw = _first_non_none(row, ("bar_interval_sec", "interval_sec", "resolution_sec"))
         try:
             px_dec = _parse_optional_decimal(px_raw, field_name="price", strictly_positive=True)
             if px_dec is None:
                 skipped_malformed += 1
                 continue
             if eval_ns_raw is not None or isinstance(ts_raw, int):
-                eval_dt, _ = _parse_exact_utc_dt_and_ns(
+                eval_dt, eval_ns = _parse_exact_utc_dt_and_ns(
                     ts_raw,
                     field_name="eval_ts_utc",
                     explicit_ns=eval_ns_raw,
                 )
             else:
-                eval_dt = _parse_utc_dt(ts_raw, field_name="eval_ts_utc")
+                eval_dt, eval_ns = _parse_utc_dt_and_ns(ts_raw, field_name="eval_ts_utc")
             open_ns_raw = row.get("bar_open_ts_ns")
             open_dt: datetime | None
+            open_ns: int | None
             if open_ns_raw is not None or isinstance(open_ts_raw, int):
-                open_dt, _ = _parse_exact_utc_dt_and_ns(
+                open_dt, open_ns = _parse_exact_utc_dt_and_ns(
                     open_ts_raw,
                     field_name="bar_open_ts_utc",
                     explicit_ns=open_ns_raw,
                 )
-            elif open_ts_raw is not None and open_ts_raw != "":
-                open_dt = _parse_utc_dt(open_ts_raw, field_name="bar_open_ts_utc")
+            elif open_ts_raw is not None:
+                open_dt, open_ns = _parse_utc_dt_and_ns(open_ts_raw, field_name="bar_open_ts_utc")
             else:
-                open_dt = None
+                open_dt, open_ns = None, None
             interval_sec = _parse_optional_int(
                 interval_raw, field_name="bar_interval_sec", min_value=1
             )
@@ -4936,9 +5078,11 @@ def _load_forward_snapshots_with_meta(
                     ask=_parse_optional_decimal(
                         row.get("ask"), field_name="ask", strictly_positive=True
                     ),
+                    eval_ts_ns=eval_ns,
+                    bar_open_ts_ns=open_ns,
                 )
             )
-        except (CausalGuardViolationError, ValueError):
+        except (CausalGuardViolationError, ValueError, OverflowError):
             skipped_malformed += 1
             continue
 
@@ -5248,17 +5392,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.snapshot_input is not None:
             raw_records = _load_raw_snapshot_inputs(args.snapshot_input)
         elif not sys.stdin.isatty():
-            stdin_text = sys.stdin.read().strip()
-            if stdin_text:
+            raw_stdin = sys.stdin.read()
+            if raw_stdin.strip(" \t\r\n"):
                 try:
-                    parsed_stdin: Any = json.loads(stdin_text)
+                    parsed_stdin: Any = json.loads(raw_stdin)
                 except json.JSONDecodeError:
                     jsonl_rows: list[Mapping[str, Any]] = []
-                    for line_no, ln in enumerate(stdin_text.splitlines(), start=1):
-                        if not ln.strip():
+                    for line_no, ln in enumerate(_split_jsonl_lines(raw_stdin), start=1):
+                        stripped_ln = ln.strip(" \t")
+                        if not stripped_ln:
                             continue
                         try:
-                            line_obj = json.loads(ln)
+                            line_obj = json.loads(stripped_ln)
                         except json.JSONDecodeError as exc:
                             raise CausalGuardViolationError(
                                 f"stdin snapshot JSONL line {line_no} is malformed JSON: {exc.msg}"

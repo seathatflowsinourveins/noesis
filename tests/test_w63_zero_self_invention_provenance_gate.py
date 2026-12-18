@@ -8,6 +8,7 @@ for gate enforcement).
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import hashlib
 import os
@@ -20,7 +21,7 @@ from typing import Any
 
 import pytest
 import yaml
-from packaging.requirements import Requirement
+from packaging.requirements import InvalidRequirement, Requirement
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 EXPECTED_RISK_SHA256 = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
@@ -108,13 +109,53 @@ def _load_valid_adr_ids(repo_root: Path) -> set[str]:
     return accepted_ids
 
 
+_BOILERPLATE_INIT_TARGETS: frozenset[str] = frozenset({"__all__", "__version__"})
+
+
+def _is_static_literal_value(node: ast.expr) -> bool:
+    """True iff `node` is an `ast.Constant` or a flat list/tuple of `ast.Constant` only."""
+    if isinstance(node, ast.Constant):
+        return True
+    if isinstance(node, (ast.List, ast.Tuple)):
+        return all(isinstance(elt, ast.Constant) for elt in node.elts)
+    return False
+
+
+def _is_static_dotted_name(node: ast.expr) -> bool:
+    """True iff `node` is a bare identifier or dotted attribute chain rooted at `ast.Name`."""
+    if isinstance(node, ast.Name):
+        return True
+    if isinstance(node, ast.Attribute):
+        return _is_static_dotted_name(node.value)
+    return False
+
+
+def _is_static_annotation(node: ast.expr) -> bool:
+    """True iff `node` is a purely static type annotation with no executable AST nodes."""
+    if isinstance(node, (ast.Name, ast.Constant)):
+        return True
+    if isinstance(node, ast.Attribute):
+        return _is_static_dotted_name(node)
+    if isinstance(node, ast.Subscript):
+        return _is_static_dotted_name(node.value) and _is_static_annotation(node.slice)
+    if isinstance(node, (ast.Tuple, ast.List)):
+        return all(_is_static_annotation(elt) for elt in node.elts)
+    if isinstance(node, ast.BinOp):
+        return (
+            isinstance(node.op, ast.BitOr)
+            and _is_static_annotation(node.left)
+            and _is_static_annotation(node.right)
+        )
+    return False
+
+
 def _is_boilerplate_init_py(path: Path) -> bool:
     """Return True iff __init__.py contains only docstring/import/__all__ boilerplate."""
     if not path.is_file():
-        return True
+        return False
     try:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-    except SyntaxError:
+    except (SyntaxError, OSError, UnicodeDecodeError):
         return False
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
@@ -127,18 +168,19 @@ def _is_boilerplate_init_py(path: Path) -> bool:
             continue
         if isinstance(node, ast.Assign):
             targets_ok = all(
-                isinstance(t, ast.Name) and t.id in {"__all__", "__version__"} for t in node.targets
+                isinstance(t, ast.Name) and t.id in _BOILERPLATE_INIT_TARGETS for t in node.targets
             )
-            if targets_ok and isinstance(node.value, (ast.List, ast.Tuple, ast.Constant)):
+            if targets_ok and _is_static_literal_value(node.value):
                 continue
             return False
         if isinstance(node, ast.AnnAssign):
-            target_ok = isinstance(node.target, ast.Name) and node.target.id in {
-                "__all__",
-                "__version__",
-            }
-            if target_ok and (
-                node.value is None or isinstance(node.value, (ast.List, ast.Tuple, ast.Constant))
+            target_ok = (
+                isinstance(node.target, ast.Name) and node.target.id in _BOILERPLATE_INIT_TARGETS
+            )
+            if (
+                target_ok
+                and _is_static_annotation(node.annotation)
+                and (node.value is None or _is_static_literal_value(node.value))
             ):
                 continue
             return False
@@ -162,11 +204,14 @@ def discover_tracked_provenance_files(repo_root: Path) -> list[str]:
             str(repo_root),
             "ls-files",
             "--cached",
+            "-z",
             "--",
             *PROVENANCE_ROOTS,
         ],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="surrogateescape",
         check=False,
         env=_clean_git_env(),
     )
@@ -176,8 +221,9 @@ def discover_tracked_provenance_files(repo_root: Path) -> list[str]:
     )
 
     governed: list[str] = []
-    for raw_line in proc.stdout.splitlines():
-        rel = raw_line.strip()
+    # NUL-delimited (`-z`) output is never C-quoted, so non-ASCII / special-character
+    # paths (e.g. `scripts/café.py`) are discovered verbatim instead of as `"...\303\251..."`.
+    for rel in proc.stdout.split("\x00"):
         if not rel:
             continue
         if not rel.lower().endswith(PROVENANCE_SUFFIXES):
@@ -235,27 +281,44 @@ def validate_provenance_coverage(
     return errors
 
 
-def _load_base_debt_register(repo_root: Path) -> dict[str, Any] | None:
-    """Read [self_invention_debt_register] from origin/main or main for monotonicity checks."""
+def _load_base_debt_register(repo_root: Path) -> dict[str, Any]:
+    """Read [self_invention_debt_register] from origin/main or main; fail closed on failure."""
     git_exe = shutil.which("git")
     if git_exe is None:
-        return None
+        raise RuntimeError("base_debt_register_unavailable:git_executable_missing")
     safe_dir = f"safe.directory={repo_root.resolve().as_posix()}"
     env = _clean_git_env()
+    failures: list[str] = []
     for ref_spec in ("origin/main:upstream-map.toml", "main:upstream-map.toml"):
-        proc = subprocess.run(
-            [git_exe, "-c", safe_dir, "-C", str(repo_root), "show", ref_spec],
-            capture_output=True,
-            text=True,
-            check=False,
-            env=env,
-        )
-        if proc.returncode != 0 or not proc.stdout.strip():
+        try:
+            proc = subprocess.run(
+                [git_exe, "-c", safe_dir, "-C", str(repo_root), "show", ref_spec],
+                capture_output=True,
+                text=True,
+                check=False,
+                env=env,
+            )
+        except OSError as exc:
+            raise RuntimeError(f"base_debt_register_unavailable:git_exec_error:{exc}") from exc
+        if proc.returncode != 0:
+            err_detail = proc.stderr.strip() or f"rc={proc.returncode}"
+            failures.append(f"{ref_spec}({err_detail})")
             continue
-        base_doc = tomllib.loads(proc.stdout)
+        if not proc.stdout.strip():
+            raise RuntimeError(f"base_debt_register_unavailable:{ref_spec}(empty_file)")
+        try:
+            base_doc = tomllib.loads(proc.stdout)
+        except tomllib.TOMLDecodeError as exc:
+            raise RuntimeError(
+                f"base_debt_register_unavailable:{ref_spec}(invalid_toml:{exc})"
+            ) from exc
         reg = base_doc.get("self_invention_debt_register")
-        return reg if isinstance(reg, dict) else None
-    return None
+        if not isinstance(reg, dict):
+            raise RuntimeError(
+                f"base_debt_register_unavailable:{ref_spec}(missing_self_invention_debt_register)"
+            )
+        return reg
+    raise RuntimeError(f"base_debt_register_unavailable:{'; '.join(failures)}")
 
 
 def validate_self_invention_debt_register(
@@ -264,6 +327,7 @@ def validate_self_invention_debt_register(
     valid_adr_ids: set[str],
     *,
     base_debt_register: dict[str, Any] | None = None,
+    require_base: bool = True,
 ) -> list[str]:
     """Enforce zero-slack ratchet cap, merge-base monotonicity, and zero new/unmapped runners."""
     errors: list[str] = []
@@ -370,17 +434,31 @@ def validate_self_invention_debt_register(
         if unregistered_debt:
             errors.append(f"unregistered_frozen_debt_in_files:{sorted(unregistered_debt)}")
 
-    if base_debt_register is not None:
+    if base_debt_register is None:
+        if require_base:
+            errors.append("missing_base_debt_register")
+    elif not isinstance(base_debt_register, dict):
+        errors.append("invalid_base_debt_register")
+    else:
         base_cap = base_debt_register.get("ratchet_cap")
-        if isinstance(base_cap, int) and not isinstance(base_cap, bool) and ratchet_cap > base_cap:
+        if isinstance(base_cap, bool) or not isinstance(base_cap, int):
+            errors.append(f"invalid_base_debt_ratchet_cap:{base_cap!r}")
+        elif ratchet_cap > base_cap:
             errors.append(f"debt_ratchet_cap_regressed_vs_base:{ratchet_cap}>{base_cap}")
         base_runners = base_debt_register.get("runners")
-        if isinstance(base_runners, list):
-            base_paths = {
-                str(r["path"])
-                for r in base_runners
-                if isinstance(r, dict) and isinstance(r.get("path"), str)
-            }
+        if not isinstance(base_runners, list):
+            errors.append("invalid_base_debt_runners")
+        else:
+            base_paths: set[str] = set()
+            for base_idx, base_entry in enumerate(base_runners):
+                if (
+                    not isinstance(base_entry, dict)
+                    or not isinstance(base_entry.get("path"), str)
+                    or not base_entry["path"].strip()
+                ):
+                    errors.append(f"invalid_base_debt_runner_entry:{base_idx}")
+                    continue
+                base_paths.add(base_entry["path"])
             reintroduced = sorted(seen_paths - base_paths)
             if reintroduced:
                 errors.append(f"debt_runner_reintroduced_vs_base:{reintroduced}")
@@ -420,6 +498,16 @@ def _extract_pyproject_dependency_tokens(
                 if token:
                     pkg_names.add(_normalize_pkg_name(token))
 
+    build_system = pyproject_doc.get("build-system")
+    if isinstance(build_system, dict):
+        _collect_req_list(build_system.get("requires"))
+        build_backend = build_system.get("build-backend")
+        if isinstance(build_backend, str) and build_backend.strip():
+            raw_specs.append(build_backend.lower())
+            backend_root = build_backend.split(":", 1)[0].split(".", 1)[0].strip()
+            if backend_root:
+                pkg_names.add(_normalize_pkg_name(backend_root))
+
     project = pyproject_doc.get("project", {})
     if isinstance(project, dict):
         _collect_req_list(project.get("dependencies"))
@@ -433,13 +521,86 @@ def _extract_pyproject_dependency_tokens(
         for group_reqs in dep_groups.values():
             _collect_req_list(group_reqs)
 
-    uv_sources = pyproject_doc.get("tool", {}).get("uv", {}).get("sources", {})
-    if isinstance(uv_sources, dict):
-        for pkg_key, src_spec in uv_sources.items():
-            pkg_names.add(_normalize_pkg_name(str(pkg_key)))
-            raw_specs.append(str(src_spec).lower())
+    tool_sec = pyproject_doc.get("tool")
+    uv_cfg = tool_sec.get("uv") if isinstance(tool_sec, dict) else None
+    if isinstance(uv_cfg, dict):
+        uv_sources = uv_cfg.get("sources")
+        if isinstance(uv_sources, dict):
+            for pkg_key, src_spec in uv_sources.items():
+                pkg_names.add(_normalize_pkg_name(str(pkg_key)))
+                raw_specs.append(str(src_spec).lower())
+        for uv_req_key in (
+            "dev-dependencies",
+            "constraint-dependencies",
+            "override-dependencies",
+        ):
+            _collect_req_list(uv_cfg.get(uv_req_key))
 
     return pkg_names, raw_specs
+
+
+def _collect_workflow_run_scripts(node: Any, out: list[str]) -> None:
+    """Recursively collect all GitHub Actions `run:` script strings from parsed workflow YAML."""
+    if isinstance(node, dict):
+        for key, val in node.items():
+            if isinstance(key, str) and key.lower() == "run" and isinstance(val, str):
+                out.append(val)
+            else:
+                _collect_workflow_run_scripts(val, out)
+    elif isinstance(node, list):
+        for item in node:
+            _collect_workflow_run_scripts(item, out)
+
+
+def _extract_workflow_run_tokens(script: str) -> set[str]:
+    """Extract normalized package/CLI tokens referenced inside a workflow `run:` script."""
+    tokens: set[str] = set()
+    joined = re.sub(r"\\\r?\n", " ", script)
+    # Strip POSIX shell comments (only `#` at line start or preceded by horizontal whitespace).
+    no_comments = re.sub(r"(?m)(?:^|(?<=[ \t]))#[^\n]*", "", joined)
+    raw_words = re.split(r"[\s;|&()<>`\"']+", no_comments)
+
+    def _add_candidate(raw: str) -> None:
+        cand = raw.strip()
+        if not cand or cand.startswith("-"):
+            return
+        if cand.startswith("@") and "/" in cand:
+            cand = cand.split("/", 1)[1]
+        cand = cand.strip(",:")
+        if not cand:
+            return
+        with contextlib.suppress(InvalidRequirement):
+            req = Requirement(cand)
+            tokens.add(_normalize_pkg_name(req.name))
+        head = re.split(r"[@\[<>=!~;,:#]", cand, maxsplit=1)[0].strip()
+        if head:
+            tokens.add(_normalize_pkg_name(head))
+            if "/" in head:
+                tail = head.rsplit("/", 1)[-1]
+                if tail:
+                    tokens.add(_normalize_pkg_name(tail))
+                    if "." in tail:
+                        tokens.add(_normalize_pkg_name(tail.split(".", 1)[0]))
+            elif "." in head:
+                tokens.add(_normalize_pkg_name(head.split(".", 1)[0]))
+
+    def _add_word_and_parts(raw: str) -> None:
+        _add_candidate(raw)
+        if "," in raw:
+            for item in raw.split(","):
+                _add_candidate(item)
+
+    for word in raw_words:
+        if not word:
+            continue
+        _add_word_and_parts(word)
+        if "=" in word:
+            _add_word_and_parts(word.split("=", 1)[1])
+            _add_word_and_parts(word.rsplit("=", 1)[-1])
+        if "#egg=" in word.lower():
+            egg_part = re.split(r"#egg=", word, maxsplit=1, flags=re.IGNORECASE)[1]
+            _add_word_and_parts(egg_part.split("&", 1)[0])
+    return tokens
 
 
 def _extract_uv_lock_tokens(uv_lock_doc: dict[str, Any]) -> tuple[set[str], list[str]]:
@@ -503,9 +664,41 @@ def validate_pr_review_ecosystem_firewall(
     py_text_lower = pyproject_text.lower()
     lock_text_lower = uv_lock_text.lower()
 
-    for repo_slug, pkg_tokens in sorted(FIREWALLED_PR_REVIEW_FRAMEWORKS.items()):
+    firewall_targets: dict[str, set[str]] = {
+        repo_slug: {_normalize_pkg_name(tok) for tok in pkg_tokens}
+        for repo_slug, pkg_tokens in FIREWALLED_PR_REVIEW_FRAMEWORKS.items()
+    }
+    for repo_slug, entry in declared_repos.items():
+        tokens = firewall_targets.setdefault(repo_slug, set())
+        raw_pkgs = entry.get("packages")
+        if isinstance(raw_pkgs, list):
+            for pkg in raw_pkgs:
+                if isinstance(pkg, str) and pkg.strip():
+                    tokens.add(_normalize_pkg_name(pkg))
+        if repo_slug not in FIREWALLED_PR_REVIEW_FRAMEWORKS:
+            repo_tail = repo_slug.rsplit("/", 1)[-1].strip()
+            if repo_tail:
+                tokens.add(_normalize_pkg_name(repo_tail))
+
+    parsed_workflows: dict[str, tuple[str, set[str]]] = {}
+    if workflow_texts:
+        for wf_name, wf_body in sorted(workflow_texts.items()):
+            wf_run_tokens: set[str] = set()
+            try:
+                wf_docs = list(yaml.safe_load_all(wf_body))
+            except yaml.YAMLError:
+                errors.append(f"invalid_workflow_yaml:{wf_name}")
+                wf_run_tokens.update(_extract_workflow_run_tokens(wf_body))
+            else:
+                run_scripts: list[str] = []
+                for wf_doc in wf_docs:
+                    _collect_workflow_run_scripts(wf_doc, run_scripts)
+                for script in run_scripts:
+                    wf_run_tokens.update(_extract_workflow_run_tokens(script))
+            parsed_workflows[wf_name] = (wf_body.lower(), wf_run_tokens)
+
+    for repo_slug, norm_tokens in sorted(firewall_targets.items()):
         slug_lower = repo_slug.lower()
-        norm_tokens = {_normalize_pkg_name(tok) for tok in pkg_tokens}
         if (
             slug_lower in py_text_lower
             or any(slug_lower in spec for spec in py_specs)
@@ -518,12 +711,9 @@ def validate_pr_review_ecosystem_firewall(
             or bool(norm_tokens & lock_pkgs)
         ):
             errors.append(f"firewalled_pr_review_framework_in_uv_lock:{repo_slug}")
-        if workflow_texts:
-            for wf_name, wf_body in sorted(workflow_texts.items()):
-                if slug_lower in wf_body.lower():
-                    errors.append(
-                        f"firewalled_pr_review_framework_in_workflow:{wf_name}:{repo_slug}"
-                    )
+        for wf_name, (wf_body_lower, wf_run_tokens) in sorted(parsed_workflows.items()):
+            if slug_lower in wf_body_lower or bool(norm_tokens & wf_run_tokens):
+                errors.append(f"firewalled_pr_review_framework_in_workflow:{wf_name}:{repo_slug}")
 
     return errors
 
@@ -543,11 +733,17 @@ def test_w63_live_repo_zero_self_invention_provenance_gate_passes() -> None:
     cov_errors = validate_provenance_coverage(tracked_files, upstream_doc, valid_adrs)
     _require(cov_errors == [], f"Provenance coverage failures: {cov_errors}")
 
+    base_debt_register = _load_base_debt_register(REPO_ROOT)
+    _require(
+        isinstance(base_debt_register, dict),
+        "Base debt register must resolve to a dict under enforcement",
+    )
     debt_errors = validate_self_invention_debt_register(
         upstream_doc,
         REPO_ROOT,
         valid_adrs,
-        base_debt_register=_load_base_debt_register(REPO_ROOT),
+        base_debt_register=base_debt_register,
+        require_base=True,
     )
     _require(debt_errors == [], f"Debt register failures: {debt_errors}")
 
@@ -868,3 +1064,361 @@ def test_w63_negative_firewalled_pr_review_frameworks_blocked_in_deps(
         f"firewalled_pr_review_framework_in_workflow:review.yml:{repo_slug}" in errs_wf,
         str(errs_wf),
     )
+
+
+def _init_git_repo(repo: Path) -> str:
+    """Initialize a clean local git repo for adversarial provenance tests."""
+    git_exe = shutil.which("git")
+    _require(git_exe is not None, "git executable required")
+    if git_exe is None:  # pragma: no cover
+        raise AssertionError("git executable missing")
+    env = _clean_git_env()
+    env["GIT_AUTHOR_NAME"] = "w7-r6-test"
+    env["GIT_AUTHOR_EMAIL"] = "w7-r6-test@example.invalid"
+    env["GIT_COMMITTER_NAME"] = "w7-r6-test"
+    env["GIT_COMMITTER_EMAIL"] = "w7-r6-test@example.invalid"
+    subprocess.run([git_exe, "-C", str(repo), "init", "-q"], check=True, env=env)
+    return git_exe
+
+
+def test_w7_r6_p1_5_executable_init_py_rhs_and_annotation_cannot_bypass_provenance(
+    tmp_path: Path,
+) -> None:
+    """P1-5: executable RHS or annotation in __init__.py MUST NOT qualify as boilerplate."""
+    adversarial_cases = {
+        "call_in_all_list": "__all__ = [run()]\n",
+        "call_in_all_tuple": "__all__ = (run(),)\n",
+        "name_in_all_list": "__all__ = [dynamic_name]\n",
+        "binop_in_all_list": '__all__ = ["a" + "b"]\n',
+        "starred_in_all_list": "__all__ = [*run()]\n",
+        "nested_list_in_all": "__all__ = [[run()]]\n",
+        "call_in_version_rhs": "__version__ = run()\n",
+        "call_in_version_annotation": '__version__: run() = "1"\n',
+        "call_in_bare_annotation": "__version__: run()\n",
+        "call_inside_subscript_annotation": '__version__: list[run()] = "1"\n',
+        "call_inside_union_annotation": '__version__: str | run() = "1"\n',
+        "walrus_in_annotation": '__version__: (x := run()) = "1"\n',
+        "fstring_in_annotation": '__version__: f"{run()}" = "1"\n',
+        "lambda_in_annotation": '__version__: (lambda: "1") = "1"\n',
+        "comp_in_annotation": '__version__: [run() for _ in (1,)] = "1"\n',
+        "non_name_attr_in_annotation": '__version__: "".__class__ = "1"\n',
+        "static_ann_exec_rhs": "__all__: list[str] = [run()]\n",
+    }
+    for case_name, source in adversarial_cases.items():
+        init_path = tmp_path / case_name / "__init__.py"
+        init_path.parent.mkdir(parents=True, exist_ok=True)
+        init_path.write_text(source, encoding="utf-8")
+        _require(
+            not _is_boilerplate_init_py(init_path),
+            f"P1-5 bypass: {case_name} ({source!r}) falsely treated as boilerplate",
+        )
+
+    # Missing file on disk must fail closed (not treated as boilerplate).
+    _require(
+        not _is_boilerplate_init_py(tmp_path / "missing" / "__init__.py"),
+        "Missing __init__.py must fail closed as non-boilerplate",
+    )
+
+    # Pure static literal + static type annotation boilerplate remains exempt.
+    static_init = tmp_path / "static_ok" / "__init__.py"
+    static_init.parent.mkdir(parents=True, exist_ok=True)
+    static_init.write_text(
+        '"""Static package."""\n'
+        "from __future__ import annotations\n"
+        "import typing\n"
+        '__version__: str = "1.0.0"\n'
+        '__all__: typing.Final[tuple[str, ...]] = ("a", "b")\n',
+        encoding="utf-8",
+    )
+    _require(
+        _is_boilerplate_init_py(static_init),
+        "Pure static boilerplate __init__.py should remain exempt",
+    )
+
+    # End-to-end discovery + provenance gate catches both primary audit counterexamples.
+    repo = tmp_path / "repo_p1_5"
+    repo.mkdir()
+    exec_rhs_rel = "evals/exec_rhs_pkg/__init__.py"
+    exec_ann_rel = "scripts/exec_ann_pkg/__init__.py"
+    static_rel = "src/static_pkg/__init__.py"
+    for rel, body in (
+        (exec_rhs_rel, "__all__ = [run()]\n"),
+        (exec_ann_rel, '__version__: run() = "1"\n'),
+        (static_rel, '"""pkg"""\n__version__: str | None = None\n__all__: list[str] = ["x"]\n'),
+    ):
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+    git_exe = _init_git_repo(repo)
+    subprocess.run([git_exe, "-C", str(repo), "add", "."], check=True, env=_clean_git_env())
+
+    discovered = discover_tracked_provenance_files(repo)
+    _require(exec_rhs_rel in discovered, f"Executable RHS __init__.py missed: {discovered}")
+    _require(exec_ann_rel in discovered, f"Executable annotation __init__.py missed: {discovered}")
+    _require(
+        static_rel not in discovered, f"Static boilerplate __init__.py not exempt: {discovered}"
+    )
+
+    upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    valid_adrs = _load_valid_adr_ids(REPO_ROOT)
+    cov_errors = validate_provenance_coverage(discovered, upstream_doc, valid_adrs)
+    _require(f"unmapped_tracked_file:{exec_rhs_rel}" in cov_errors, str(cov_errors))
+    _require(f"unmapped_tracked_file:{exec_ann_rel}" in cov_errors, str(cov_errors))
+
+
+def test_w7_r6_p1_6_non_ascii_and_quoted_tracked_paths_discovered_via_nul_delimited_git(
+    tmp_path: Path,
+) -> None:
+    """P1-6: git ls-files -z discovers non-ASCII paths (e.g. scripts/café.py) without C-quoting."""
+    repo = tmp_path / "repo_p1_6"
+    repo.mkdir()
+
+    cafe_py = "scripts/caf\u00e9.py"
+    naive_py = "evals/na\u00efve_runner.py"
+    cafe_exec_init = "scripts/caf\u00e9/__init__.py"
+    cafe_static_init = "src/caf\u00e9_pkg/__init__.py"
+
+    for rel, body in (
+        (cafe_py, "# unmapped non-ASCII script\n"),
+        (naive_py, "# unmapped non-ASCII eval\n"),
+        (cafe_exec_init, "__all__ = [run()]\n"),
+        (cafe_static_init, '"""café pkg"""\n__all__ = ["ok"]\n'),
+    ):
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+    git_exe = _init_git_repo(repo)
+    env = _clean_git_env()
+    # Explicitly force core.quotePath=true to prove -z bypasses git octal/C-quoting.
+    subprocess.run(
+        [git_exe, "-C", str(repo), "config", "core.quotePath", "true"],
+        check=True,
+        env=env,
+    )
+    subprocess.run([git_exe, "-C", str(repo), "add", "."], check=True, env=env)
+
+    discovered = discover_tracked_provenance_files(repo)
+    _require(cafe_py in discovered, f"Non-ASCII path {cafe_py!r} missed: {discovered}")
+    _require(naive_py in discovered, f"Non-ASCII path {naive_py!r} missed: {discovered}")
+    _require(
+        cafe_exec_init in discovered,
+        f"Non-ASCII executable __init__.py missed: {discovered}",
+    )
+    _require(
+        cafe_static_init not in discovered,
+        f"Non-ASCII static boilerplate __init__.py should remain exempt: {discovered}",
+    )
+    _require(
+        all('"' not in p and "\\303" not in p for p in discovered),
+        f"Quoted path leaked into discovery output: {discovered}",
+    )
+
+    upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    valid_adrs = _load_valid_adr_ids(REPO_ROOT)
+    cov_errors = validate_provenance_coverage(discovered, upstream_doc, valid_adrs)
+    _require(f"unmapped_tracked_file:{cafe_py}" in cov_errors, str(cov_errors))
+    _require(f"unmapped_tracked_file:{naive_py}" in cov_errors, str(cov_errors))
+    _require(f"unmapped_tracked_file:{cafe_exec_init}" in cov_errors, str(cov_errors))
+
+
+def test_w7_r6_p1_7_pr_review_firewall_blocks_build_system_requires_and_workflow_run_steps() -> (
+    None
+):
+    """P1-7: firewall blocks [build-system].requires and workflow run: invocations."""
+    upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    clean_pyproject = (
+        '[build-system]\nrequires = ["hatchling"]\nbuild-backend = "hatchling.build"\n\n'
+        '[project]\nname = "demo"\ndependencies = ["pydantic>=2.0"]\n'
+    )
+    clean_uv_lock = 'version = 1\n\n[[package]]\nname = "pydantic"\nversion = "2.14.4"\n'
+
+    # 1. [build-system] requires = ["pr-agent"] and normalized underscore/version variants
+    for bad_req, expected_slug in (
+        ("pr-agent", "The-PR-Agent/pr-agent"),
+        ("PR_Agent>=0.2.0", "The-PR-Agent/pr-agent"),
+        ("kodus-ai", "kodustech/kodus-ai"),
+        ("qodo-merge[cli]", "The-PR-Agent/pr-agent"),
+    ):
+        bad_pyproject = (
+            f'[build-system]\nrequires = ["hatchling", "{bad_req}"]\n'
+            'build-backend = "hatchling.build"\n'
+        )
+        errs = validate_pr_review_ecosystem_firewall(upstream_doc, bad_pyproject, clean_uv_lock)
+        _require(
+            f"firewalled_pr_review_framework_in_pyproject:{expected_slug}" in errs,
+            f"Expected [build-system].requires block for {bad_req!r}, got: {errs}",
+        )
+
+    # 2. Workflow run: invocations (uvx, uv tool run, pip install, npx, bunx, --with=...)
+    workflow_cases = (
+        ("uvx-pr-agent.yml", "steps:\n  - run: uvx pr-agent\n", "The-PR-Agent/pr-agent"),
+        (
+            "uv-tool-run.yml",
+            (
+                "jobs:\n  review:\n    runs-on: ubuntu-latest\n    steps:\n"
+                "      - run: |\n"
+                "          set -euo pipefail\n"
+                "          uv tool run --from pr_agent==0.2.0 pr-agent\n"
+            ),
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "uv-with-qodo.yml",
+            "steps:\n  - run: uv run --with=pydantic,qodo-merge python -c 'print(1)'\n",
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "pip-kodus.yml",
+            "steps:\n  - run: pip install kodus-ai>=1.0\n",
+            "kodustech/kodus-ai",
+        ),
+        (
+            "npx-kodus.yml",
+            "steps:\n  - run: npx @kodustech/kodus-ai@latest\n",
+            "kodustech/kodus-ai",
+        ),
+        (
+            "bunx-proval.yml",
+            "steps:\n  - run: bunx proval\n",
+            "seoes/proval",
+        ),
+    )
+    for wf_name, wf_body, expected_slug in workflow_cases:
+        errs = validate_pr_review_ecosystem_firewall(
+            upstream_doc,
+            clean_pyproject,
+            clean_uv_lock,
+            workflow_texts={wf_name: wf_body},
+        )
+        _require(
+            f"firewalled_pr_review_framework_in_workflow:{wf_name}:{expected_slug}" in errs,
+            f"Expected workflow run: block for {wf_name}, got: {errs}",
+        )
+
+    # 3. Extra entry declared in upstream-map.toml pr_review_ecosystem_firewall is also enforced
+    extended_doc = copy.deepcopy(upstream_doc)
+    extended_doc["rules"]["pr_review_ecosystem_firewall"].append(
+        {
+            "repo": "acme/shadow-reviewer",
+            "license": "AGPL-3.0",
+            "reason": "Synthetic extra firewalled reviewer",
+        }
+    )
+    errs_ext_py = validate_pr_review_ecosystem_firewall(
+        extended_doc,
+        '[build-system]\nrequires = ["shadow-reviewer"]\n',
+        clean_uv_lock,
+    )
+    _require(
+        "firewalled_pr_review_framework_in_pyproject:acme/shadow-reviewer" in errs_ext_py,
+        str(errs_ext_py),
+    )
+    errs_ext_wf = validate_pr_review_ecosystem_firewall(
+        extended_doc,
+        clean_pyproject,
+        clean_uv_lock,
+        workflow_texts={"ext.yml": "steps:\n  - run: uvx shadow-reviewer\n"},
+    )
+    _require(
+        "firewalled_pr_review_framework_in_workflow:ext.yml:acme/shadow-reviewer" in errs_ext_wf,
+        str(errs_ext_wf),
+    )
+
+    # 4. Malformed workflow YAML fails closed instead of silently skipping run: scanning
+    errs_bad_yaml = validate_pr_review_ecosystem_firewall(
+        upstream_doc,
+        clean_pyproject,
+        clean_uv_lock,
+        workflow_texts={"broken.yml": "steps:\n  - run: [unclosed\n"},
+    )
+    _require("invalid_workflow_yaml:broken.yml" in errs_bad_yaml, str(errs_bad_yaml))
+
+    # 5. Benign workflow tokens (e.g. approval/mirage/comments) must NOT false-positive
+    benign_wf = (
+        "jobs:\n  ci:\n    runs-on: ubuntu-latest\n    steps:\n"
+        "      - run: |\n"
+        "          # uvx pr-agent is banned\n"
+        '          echo "approval granted for mirage review"\n'
+    )
+    errs_benign = validate_pr_review_ecosystem_firewall(
+        upstream_doc,
+        clean_pyproject,
+        clean_uv_lock,
+        workflow_texts={"benign.yml": benign_wf},
+    )
+    _require(errs_benign == [], f"Benign workflow falsely flagged: {errs_benign}")
+
+
+def test_w7_r6_p2_5_base_debt_register_retrieval_failure_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-5: missing/unreadable base debt register MUST fail closed under enforcement."""
+    upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    valid_adrs = _load_valid_adr_ids(REPO_ROOT)
+
+    # 1. Git repo without origin/main or main ref raises instead of returning None
+    orphan_repo = tmp_path / "orphan_repo"
+    orphan_repo.mkdir()
+    _init_git_repo(orphan_repo)
+    with pytest.raises(RuntimeError, match="base_debt_register_unavailable:"):
+        _load_base_debt_register(orphan_repo)
+
+    # 2. Base main branch whose upstream-map.toml lacks [self_invention_debt_register] raises
+    no_reg_repo = tmp_path / "no_reg_repo"
+    no_reg_repo.mkdir()
+    git_exe = _init_git_repo(no_reg_repo)
+    env = _clean_git_env()
+    env["GIT_AUTHOR_NAME"] = "w7-r6-test"
+    env["GIT_AUTHOR_EMAIL"] = "w7-r6-test@example.invalid"
+    env["GIT_COMMITTER_NAME"] = "w7-r6-test"
+    env["GIT_COMMITTER_EMAIL"] = "w7-r6-test@example.invalid"
+    (no_reg_repo / "upstream-map.toml").write_text("[rules]\n", encoding="utf-8")
+    subprocess.run(
+        [git_exe, "-C", str(no_reg_repo), "checkout", "-q", "-b", "main"], check=True, env=env
+    )
+    subprocess.run(
+        [git_exe, "-C", str(no_reg_repo), "add", "upstream-map.toml"], check=True, env=env
+    )
+    subprocess.run(
+        [git_exe, "-C", str(no_reg_repo), "commit", "-q", "-m", "init"], check=True, env=env
+    )
+    with pytest.raises(RuntimeError, match="missing_self_invention_debt_register"):
+        _load_base_debt_register(no_reg_repo)
+
+    # 3. Missing git executable raises instead of returning None
+    with monkeypatch.context() as mp:
+        mp.setattr(shutil, "which", lambda _name: None)
+        with pytest.raises(RuntimeError, match="git_executable_missing"):
+            _load_base_debt_register(REPO_ROOT)
+
+    # 4. Passing base_debt_register=None under enforcement reports failure (never [])
+    errs_missing_base = validate_self_invention_debt_register(
+        upstream_doc, REPO_ROOT, valid_adrs, base_debt_register=None
+    )
+    _require("missing_base_debt_register" in errs_missing_base, str(errs_missing_base))
+
+    # 5. Malformed base debt register fails closed instead of silently skipping checks
+    errs_malformed_base = validate_self_invention_debt_register(
+        upstream_doc,
+        REPO_ROOT,
+        valid_adrs,
+        base_debt_register={"ratchet_cap": "9", "runners": "not-a-list"},
+    )
+    _require("invalid_base_debt_ratchet_cap:'9'" in errs_malformed_base, str(errs_malformed_base))
+    _require("invalid_base_debt_runners" in errs_malformed_base, str(errs_malformed_base))
+
+    # 6. Live repo enforcement test fails closed if base retrieval raises OR returns None
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            f"{__name__}._load_base_debt_register",
+            lambda _root: (_ for _ in ()).throw(RuntimeError("base_debt_register_unavailable:sim")),
+        )
+        with pytest.raises(RuntimeError, match="base_debt_register_unavailable:sim"):
+            test_w63_live_repo_zero_self_invention_provenance_gate_passes()
+
+    with monkeypatch.context() as mp:
+        mp.setattr(f"{__name__}._load_base_debt_register", lambda _root: None)
+        with pytest.raises(AssertionError, match="Base debt register"):
+            test_w63_live_repo_zero_self_invention_provenance_gate_passes()
