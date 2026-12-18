@@ -1634,6 +1634,12 @@ def test_w7_r8_p2_02_property_raising_value_error_on_backing_fails_closed() -> N
     assert res["excluded_unverified_timestamp_count"] == 1
 
 
+def _require(condition: bool, message: str = "assertion failed") -> None:
+    """Non-removable assertion helper that stays enforced under `python -O`."""
+    if not condition:
+        raise AssertionError(message)
+
+
 def test_w7_r9_p2_01_filing_property_raising_value_error_fails_closed() -> None:
     """R9 P2-01: `@property` raising ValueError on `_filing` or metadata fails closed."""
     trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
@@ -1672,8 +1678,11 @@ def test_w7_r9_p2_01_filing_property_raising_value_error_fails_closed() -> None:
         ],
         prewall_enforced=True,
     )
-    assert res["block_chase"] is True
-    assert res["excluded_unverified_timestamp_count"] == 2
+    _require(res["block_chase"] is True, f"expected block_chase=True, got {res}")
+    _require(
+        res["excluded_unverified_timestamp_count"] == 2,
+        f"expected 2 unverified, got {res['excluded_unverified_timestamp_count']}",
+    )
 
 
 def test_w7_r9_p1_04_live_edgar_header_exception_fails_closed_no_eod_fallback() -> None:
@@ -1717,8 +1726,11 @@ def test_w7_r9_p1_04_live_edgar_header_exception_fails_closed_no_eod_fallback() 
         prewall_enforced=True,
         allow_network=True,
     )
-    assert res_net["block_chase"] is True
-    assert res_net["excluded_unverified_timestamp_count"] == 1
+    _require(res_net["block_chase"] is True, f"expected block_chase=True, got {res_net}")
+    _require(
+        res_net["excluded_unverified_timestamp_count"] == 1,
+        f"expected 1 unverified, got {res_net['excluded_unverified_timestamp_count']}",
+    )
 
     res_off = feeds.classify_edgar_dilution_and_catalyst_risk(
         symbol="HDRX",
@@ -1727,9 +1739,14 @@ def test_w7_r9_p1_04_live_edgar_header_exception_fails_closed_no_eod_fallback() 
         prewall_enforced=True,
         allow_network=False,
     )
-    assert res_off["catalyst_confirmed"] is False
-    assert res_off["evaluated_filings_count"] == 0
-    assert res_off["excluded_unverified_timestamp_count"] == 1
+    _require(
+        res_off["catalyst_confirmed"] is False, f"expected catalyst_confirmed=False: {res_off}"
+    )
+    _require(res_off["evaluated_filings_count"] == 0, f"expected 0 evaluated: {res_off}")
+    _require(
+        res_off["excluded_unverified_timestamp_count"] == 1,
+        f"expected 1 unverified: {res_off}",
+    )
 
 
 def test_w7_r9_p1_01_02_acceptance_ns_never_promoted_from_known_at_ns() -> None:
@@ -1757,7 +1774,7 @@ def test_w7_r9_p1_01_02_acceptance_ns_never_promoted_from_known_at_ns() -> None:
     res_a = feeds.classify_edgar_dilution_and_catalyst_risk(
         symbol="ACPT", trigger_ts_utc=trigger_ns, filings=[s3_filing, w_a], prewall_enforced=True
     )
-    assert res_a["block_chase"] is True
+    _require(res_a["block_chase"] is True, f"case a failed: {res_a}")
 
     # (b) Wrapper RW known_at_ns=Sep 28 + backing accepted=Sep 20 -> keeps S-3 veto!
     w_b = SimpleNamespace(
@@ -1770,7 +1787,7 @@ def test_w7_r9_p1_01_02_acceptance_ns_never_promoted_from_known_at_ns() -> None:
     res_b = feeds.classify_edgar_dilution_and_catalyst_risk(
         symbol="ACPT", trigger_ts_utc=trigger_ns, filings=[s3_filing, w_b], prewall_enforced=True
     )
-    assert res_b["block_chase"] is True
+    _require(res_b["block_chase"] is True, f"case b failed: {res_b}")
 
     # (c) Direct mapping RW with ONLY known_at_ns=Sep 28 (no accepted) -> unverified, keeps S-3!
     res_c = feeds.classify_edgar_dilution_and_catalyst_risk(
@@ -1787,8 +1804,8 @@ def test_w7_r9_p1_01_02_acceptance_ns_never_promoted_from_known_at_ns() -> None:
         ],
         prewall_enforced=True,
     )
-    assert res_c["block_chase"] is True
-    assert res_c["excluded_unverified_timestamp_count"] == 1
+    _require(res_c["block_chase"] is True, f"case c failed: {res_c}")
+    _require(res_c["excluded_unverified_timestamp_count"] == 1, f"case c unverified: {res_c}")
 
     # (d) Direct object & wrapper RW with ONLY known_at_ns=Sep 28 -> unverified, keeps S-3!
     res_d = feeds.classify_edgar_dilution_and_catalyst_risk(
@@ -1808,8 +1825,8 @@ def test_w7_r9_p1_01_02_acceptance_ns_never_promoted_from_known_at_ns() -> None:
         ],
         prewall_enforced=True,
     )
-    assert res_d["block_chase"] is True
-    assert res_d["excluded_unverified_timestamp_count"] == 2
+    _require(res_d["block_chase"] is True, f"case d failed: {res_d}")
+    _require(res_d["excluded_unverified_timestamp_count"] == 2, f"case d unverified: {res_d}")
 
     # (e) Positive control: wrapper accepted=Sep 20 + backing accepted=Sep 28 clears Sep 25 S-3!
     w_ok = SimpleNamespace(
@@ -1822,8 +1839,8 @@ def test_w7_r9_p1_01_02_acceptance_ns_never_promoted_from_known_at_ns() -> None:
     res_ok = feeds.classify_edgar_dilution_and_catalyst_risk(
         symbol="ACPT", trigger_ts_utc=trigger_ns, filings=[s3_filing, w_ok], prewall_enforced=True
     )
-    assert res_ok["block_chase"] is False
-    assert res_ok["shelf_withdrawn_after_filing"] is True
+    _require(res_ok["block_chase"] is False, f"case e failed: {res_ok}")
+    _require(res_ok["shelf_withdrawn_after_filing"] is True, f"case e withdrawal: {res_ok}")
 
 
 def test_w7_r9_p1_03_duplicate_8k_benign_before_atm_never_drops_dilution_veto() -> None:
@@ -1858,7 +1875,225 @@ def test_w7_r9_p1_03_duplicate_8k_benign_before_atm_never_drops_dilution_veto() 
         filings=[atm_8k, benign_8k],
         prewall_enforced=True,
     )
-    assert res_benign_first["block_chase"] is True
-    assert res_atm_first["block_chase"] is True
-    assert "TOXIC_8K_DILUTIVE_FINANCING" in res_benign_first["reason_codes"]
-    assert "TOXIC_8K_DILUTIVE_FINANCING" in res_atm_first["reason_codes"]
+    _require(res_benign_first["block_chase"] is True, f"benign first failed: {res_benign_first}")
+    _require(res_atm_first["block_chase"] is True, f"atm first failed: {res_atm_first}")
+    _require(
+        "TOXIC_8K_DILUTIVE_FINANCING" in res_benign_first["reason_codes"],
+        f"missing reason benign first: {res_benign_first['reason_codes']}",
+    )
+    _require(
+        "TOXIC_8K_DILUTIVE_FINANCING" in res_atm_first["reason_codes"],
+        f"missing reason atm first: {res_atm_first['reason_codes']}",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Wave 7 Sentinel R10 catalyst regressions (P1-01/02/03, P2-01, P2-03 -O safe)
+# ---------------------------------------------------------------------------
+
+
+def test_w7_r10_p1_01_declared_property_raising_attribute_error_fails_closed() -> None:
+    """R10 P1-01: Declared `@property` raising AttributeError MUST fail closed (not absent)."""
+    trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+
+    class _DeclaredAttrErrRW:
+        symbol = "ATTE"
+        form = "RW"
+        file_number = "333-81001"
+        filing_date = "2026-09-28"
+
+        @property
+        def accepted_at(self) -> str:
+            raise AttributeError("inner header missing")
+
+    class _DeclaredAttrErr8K:
+        symbol = "ATTE"
+        form = "8-K"
+        items = "2.02"
+        filing_date = "2026-09-28"
+
+        @property
+        def accepted(self) -> str:
+            raise AttributeError("broken descriptor")
+
+    present, val, failed = feeds._safe_getattr_present(_DeclaredAttrErrRW(), "accepted_at")
+    _require(present is True and val is None and failed is True, f"got {(present, val, failed)}")
+    p_miss, v_miss, f_miss = feeds._safe_getattr_present(SimpleNamespace(a=1), "accepted_at")
+    _require(
+        p_miss is False and v_miss is None and f_miss is False,
+        f"truly absent attr failed: {(p_miss, v_miss, f_miss)}",
+    )
+
+    res_rw = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="ATTE",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            {
+                "symbol": "ATTE",
+                "form": "S-3",
+                "accepted": "2026-09-20T14:00:00Z",
+                "file_number": "333-81001",
+            },
+            _DeclaredAttrErrRW(),
+        ],
+        prewall_enforced=True,
+    )
+    _require(res_rw["block_chase"] is True, f"RW AttributeError cleared S-3: {res_rw}")
+    _require(res_rw["excluded_unverified_timestamp_count"] == 1, f"expected 1 unverified: {res_rw}")
+
+    res_8k = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="ATTE",
+        trigger_ts_utc=trigger_ns,
+        filings=[_DeclaredAttrErr8K()],
+        prewall_enforced=True,
+    )
+    _require(res_8k["catalyst_confirmed"] is False, f"8-K fell back to EOD: {res_8k}")
+    _require(res_8k["excluded_unverified_timestamp_count"] == 1, f"expected 1 unverified: {res_8k}")
+
+
+def test_w7_r10_p1_02_unverified_s3_header_error_blocks_catalyst_confirmed() -> None:
+    """R10 P1-02: Unverified S-3 / header error MUST NOT vanish behind 8-K as CATALYST_CONFIRMED."""
+    trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+    valid_8k = {
+        "symbol": "S3HD",
+        "form": "8-K",
+        "items": "2.02",
+        "accepted": "2026-09-30T14:00:00Z",
+        "headline": "Q3 earnings beat",
+    }
+
+    class _LiveEdgarS3HeaderErr:
+        __module__ = "edgar.entity.filings"
+        symbol = "S3HD"
+        form = "S-3"
+        filing_date = "2026-09-20"
+        reported_acceptance_datetime = "2026-09-20T14:00:00Z"
+
+        @property
+        def accepted_at(self) -> str:
+            raise RuntimeError("SEC header timeout")
+
+    # (a) Live edgartools S-3 with valid reported_acceptance_datetime + crashing accepted_at + 8-K
+    res_live = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="S3HD",
+        trigger_ts_utc=trigger_ns,
+        filings=[valid_8k, _LiveEdgarS3HeaderErr()],
+        prewall_enforced=True,
+        allow_network=True,
+    )
+    _require(res_live["block_chase"] is True, f"unverified S-3 allowed chase: {res_live}")
+    _require(
+        res_live["risk_tier"] != "CATALYST_CONFIRMED",
+        f"unverified S-3 authorized CATALYST_CONFIRMED: {res_live}",
+    )
+    _require(res_live["catalyst_confirmed"] is False, f"catalyst_confirmed leaked: {res_live}")
+    _require(
+        "UNVERIFIED_DILUTION_FILING_FAIL_CLOSED" in res_live["reason_codes"],
+        f"missing fail-closed reason code: {res_live['reason_codes']}",
+    )
+
+    # (b) Naive/unverified S-3 dict alongside valid 8-K also blocks chase fail-closed
+    res_naive = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="S3HD",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            valid_8k,
+            {"symbol": "S3HD", "form": "S-3", "filing_ts_utc": "2026-09-20T14:00:00"},
+        ],
+        prewall_enforced=True,
+    )
+    _require(res_naive["block_chase"] is True, f"naive S-3 allowed chase: {res_naive}")
+    _require(res_naive["catalyst_confirmed"] is False, f"naive S-3 leaked catalyst: {res_naive}")
+
+
+def test_w7_r10_p1_03_duplicate_424b5_never_fabricates_debt_exemption_across_records() -> None:
+    """R10 P1-03: Separate 424B5 texts MUST NOT concat across boundaries to match debt shelf."""
+    trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+    rec_a = {
+        "symbol": "DBTF",
+        "form": "424B5",
+        "accession_number": "0001234567-26-000555",
+        "accepted": "2026-09-29T13:30:00Z",
+        "headline": "Debt securities classified as senior",
+    }
+    rec_b = {
+        "symbol": "DBTF",
+        "form": "424B5",
+        "accession_number": "0001234567-26-000555",
+        "accepted": "2026-09-29T13:30:00Z",
+        "headline": "Notes to financial statements",
+    }
+    for pair in ([rec_a, rec_b], [rec_b, rec_a]):
+        res = feeds.classify_edgar_dilution_and_catalyst_risk(
+            symbol="DBTF",
+            trigger_ts_utc=trigger_ns,
+            filings=pair,
+            prewall_enforced=True,
+        )
+        _require(res["block_chase"] is True, f"fabricated debt exemption: {res}")
+        _require(res["risk_tier"] == "TOXIC_DILUTION_BLOCK", f"wrong tier: {res}")
+        _require("TOXIC_FORM_424B5" in res["reason_codes"], f"missing toxic code: {res}")
+
+
+def test_w7_r10_p2_01_load_sec_catalyst_schedule_preserves_exact_ns_acceptance(
+    tmp_path: Path,
+) -> None:
+    """R10 P2-01: `load_sec_catalyst_schedule` preserves exact-ns `accepted` on CatalystEventV1."""
+    sec_symbols = tmp_path / "r10_p201_syms.parquet"
+    sec_filings = tmp_path / "r10_p201_fils.parquet"
+    trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+    pl.DataFrame(
+        {"cik": [988], "symbol": ["P201S"], "sic": ["2834"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    pl.DataFrame(
+        {
+            "cik": [988, 988],
+            "filed": ["2026-09-25", "2026-09-25"],
+            "accepted": [
+                "2026-09-25T14:00:00.000000000Z",
+                "2026-09-25T14:00:00.000000001Z",  # +1 ns after S-3!
+            ],
+            "form": ["S-3", "RW"],
+            "items": ["", ""],
+            "accession_number": ["0000988-26-000001", "0000988-26-000002"],
+            "file_number": ["333-81002", "333-81002"],
+        }
+    ).write_parquet(sec_filings)
+
+    sched = feeds.load_sec_catalyst_schedule(
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        as_of_ns=trigger_ns,
+        prewall_enforced=True,
+    )
+    _require(len(sched) == 2, f"expected 2 schedule events, got {len(sched)}")
+    _require(
+        all("accepted" in ev.metadata and ev.metadata["accepted"] for ev in sched),
+        f"missing accepted metadata on CatalystEventV1: {[ev.metadata for ev in sched]}",
+    )
+
+    res_via_sched = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="P201S",
+        trigger_ts_utc=trigger_ns,
+        filings=sched,
+        prewall_enforced=True,
+    )
+    res_direct = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="P201S",
+        trigger_ts_utc=trigger_ns,
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        prewall_enforced=True,
+        allow_network=False,
+    )
+    _require(
+        res_via_sched["block_chase"] is False
+        and res_via_sched["shelf_withdrawn_after_filing"] is True,
+        f"schedule RW (+1 ns) failed to match direct Parquet: {res_via_sched}",
+    )
+    _require(
+        res_via_sched["block_chase"] == res_direct["block_chase"]
+        and res_via_sched["shelf_withdrawn_after_filing"]
+        == res_direct["shelf_withdrawn_after_filing"],
+        f"schedule vs direct parity mismatch: {res_via_sched} vs {res_direct}",
+    )

@@ -7170,6 +7170,12 @@ def test_w7_r8_p2_03_epoch_millisecond_quote_and_ts_utc_ms_supported(tmp_path: P
 # ---------------------------------------------------------------------------
 
 
+def _require(condition: bool, message: str = "assertion failed") -> None:
+    """Non-removable assertion helper that stays enforced under `python -O`."""
+    if not condition:
+        raise AssertionError(message)
+
+
 def test_w7_r9_p1_05_real_bridge_delayed_staging_accepted_while_backdated_rejected(
     tmp_path: Path,
 ) -> None:
@@ -7229,9 +7235,9 @@ def test_w7_r9_p1_05_real_bridge_delayed_staging_accepted_while_backdated_reject
         encoding="utf-8",
     )
     alerts, meta = pam._ingest_staged_presets_json(staged_path, {})
-    assert [a.alert_id for a in alerts] == ["bridge_delayed_ok"]
-    assert alerts[0].alert_ts_ns == delayed_staged_ns
-    assert meta["skipped_reasons"].get("invalid_timestamp") == 3
+    _require([a.alert_id for a in alerts] == ["bridge_delayed_ok"], f"alerts={alerts}")
+    _require(alerts[0].alert_ts_ns == delayed_staged_ns, f"ns={alerts[0].alert_ts_ns}")
+    _require(meta["skipped_reasons"].get("invalid_timestamp") == 3, f"meta={meta}")
 
     # Grand-rank embedded real bridge preset with delayed staging also passes cleanly
     gr_path = tmp_path / "r9_grand_rank.json"
@@ -7258,9 +7264,9 @@ def test_w7_r9_p1_05_real_bridge_delayed_staging_accepted_while_backdated_reject
         encoding="utf-8",
     )
     gr_alerts, gr_meta = pam._ingest_grand_rank_alerts(gr_path, {})
-    assert [a.alert_id for a in gr_alerts] == ["gr_bridge_delayed_ok"]
-    assert gr_alerts[0].alert_ts_ns == delayed_staged_ns
-    assert gr_meta["skipped_malformed_rows"] == 0
+    _require([a.alert_id for a in gr_alerts] == ["gr_bridge_delayed_ok"], f"gr={gr_alerts}")
+    _require(gr_alerts[0].alert_ts_ns == delayed_staged_ns, f"gr_ns={gr_alerts[0].alert_ts_ns}")
+    _require(gr_meta["skipped_malformed_rows"] == 0, f"gr_meta={gr_meta}")
 
 
 def test_w7_r9_p1_06_float_timestamps_rejected_fail_closed(tmp_path: Path) -> None:
@@ -7298,8 +7304,8 @@ def test_w7_r9_p1_06_float_timestamps_rejected_fail_closed(tmp_path: Path) -> No
         encoding="utf-8",
     )
     alerts, meta = pam._ingest_staged_presets_json(staged_path, {})
-    assert alerts == []
-    assert meta["skipped_reasons"].get("invalid_timestamp") == 2
+    _require(alerts == [], f"expected no alerts, got {alerts}")
+    _require(meta["skipped_reasons"].get("invalid_timestamp") == 2, f"meta={meta}")
 
     fwd_path = tmp_path / "r9_float_fwd.jsonl"
     fwd_path.write_text(
@@ -7307,8 +7313,8 @@ def test_w7_r9_p1_06_float_timestamps_rejected_fail_closed(tmp_path: Path) -> No
         encoding="utf-8",
     )
     snaps, fmeta = pam._load_forward_snapshots_with_meta(fwd_path)
-    assert snaps == []
-    assert fmeta["skipped_malformed_rows"] == 1
+    _require(snaps == [], f"expected no snaps, got {snaps}")
+    _require(fmeta["skipped_malformed_rows"] == 1, f"fmeta={fmeta}")
 
 
 def test_w7_r9_p1_07_movers_manifest_checks_all_timestamp_aliases(tmp_path: Path) -> None:
@@ -7343,9 +7349,9 @@ def test_w7_r9_p1_07_movers_manifest_checks_all_timestamp_aliases(tmp_path: Path
         encoding="utf-8",
     )
     ctx_map, snaps, meta = pam._parse_movers_manifest(movers_path, grading_mode="FIT_PREWALL")
-    assert meta["malformed_rows_quarantined"] == 2
-    assert list(ctx_map.keys()) == ["AGREEOK"]
-    assert [s.symbol for s in snaps] == ["AGREEOK"]
+    _require(meta["malformed_rows_quarantined"] == 2, f"meta={meta}")
+    _require(list(ctx_map.keys()) == ["AGREEOK"], f"ctx={list(ctx_map.keys())}")
+    _require([s.symbol for s in snaps] == ["AGREEOK"], f"snaps={snaps}")
 
     # Sealed-holdout alias MUST raise temporal wall violation (never masked as quarantine!)
     holdout_movers = tmp_path / "r9_movers_holdout_alias.json"
@@ -7383,5 +7389,226 @@ def test_w7_r9_p1_07_movers_manifest_checks_all_timestamp_aliases(tmp_path: Path
         encoding="utf-8",
     )
     fwd_snaps, fwd_meta = pam._load_forward_snapshots_with_meta(fwd_alias)
-    assert fwd_snaps == []
-    assert fwd_meta["skipped_malformed_rows"] == 1
+    _require(fwd_snaps == [], f"fwd_snaps={fwd_snaps}")
+    _require(fwd_meta["skipped_malformed_rows"] == 1, f"fwd_meta={fwd_meta}")
+
+
+# ---------------------------------------------------------------------------
+# Wave 7 Sentinel R10 post-alert regressions (P1-04/05, P2-02/03 -O safe)
+# ---------------------------------------------------------------------------
+
+
+def test_w7_r10_p1_04_delayed_staging_crossing_oct15_et_holdout_never_hides_signal(
+    tmp_path: Path,
+) -> None:
+    """R10 P1-04: Oct 15 23:59:59 ET signal staged Oct 16 00:00:01 ET MUST trip holdout guard."""
+    # 2026-10-15T23:59:59-04:00 == 2026-10-16T03:59:59Z (Oct 15 ET -> INSIDE SEALED HOLDOUT!)
+    sig_dt = datetime(2026, 10, 16, 3, 59, 59, tzinfo=UTC)
+    sig_ms = int(sig_dt.timestamp() * 1000)
+    # 2026-10-16T00:00:01-04:00 == 2026-10-16T04:00:01Z (Oct 16 ET & UTC -> outside holdout!)
+    stg_iso = "2026-10-16T04:00:01+00:00"
+
+    mdir = tmp_path / "r10_p104_mdir"
+    mdir.mkdir()
+    (mdir / "staged_tv_presets.json").write_text(
+        json.dumps(
+            {
+                "presets": [
+                    {
+                        "alert_id": "cross_holdout_midnight",
+                        "symbol": "HMDN",
+                        "side": "BUY",
+                        "ts_utc_ms": sig_ms,
+                        "staged_at_utc": stg_iso,
+                        "trigger_price": "100.00",
+                        "stop_price": "98.00",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # (a) strict_holdout_raise=True (default) MUST raise HoldoutLeakageError!
+    with pytest.raises(pam.HoldoutLeakageError):
+        run_monitor_from_manifest_dir(
+            manifest_dir=mdir,
+            grading_mode="LIVE_RECORD_SHADOW",
+            strict_holdout_raise=True,
+            generated_at_utc="2026-10-16T15:00:00Z",
+        )
+
+    # (b) LIVE_RECORD_SHADOW with strict_holdout_raise=False MUST redact & contaminate optuna!
+    shadow = run_monitor_from_manifest_dir(
+        manifest_dir=mdir,
+        grading_mode="LIVE_RECORD_SHADOW",
+        strict_holdout_raise=False,
+        generated_at_utc="2026-10-16T15:00:00Z",
+    )
+    _require(shadow["holdout_rows_opened"] == 0, f"holdout opened: {shadow['holdout_rows_opened']}")
+    _require(
+        shadow["compounding_tuning_signals"]["holdout_contaminated"] is True,
+        f"expected holdout_contaminated=True: {shadow['compounding_tuning_signals']}",
+    )
+    _require(
+        shadow["compounding_tuning_signals"]["optuna_ready"] is False,
+        f"expected optuna_ready=False: {shadow['compounding_tuning_signals']}",
+    )
+    _require(
+        shadow["records"][0]["pending_reason"] == "SEALED_HOLDOUT_WINDOW_REJECTED",
+        f"expected redacted holdout record: {shadow['records'][0]}",
+    )
+
+
+def test_w7_r10_p1_05_malformed_or_disagreeing_sibling_never_swallows_holdout_leakage(
+    tmp_path: Path,
+) -> None:
+    """R10 P1-05: Bad/disagreeing sibling alias MUST NOT quarantine away HoldoutLeakageError."""
+    # (a) Movers row: malformed quote_ts_utc + sealed-holdout price_ts_utc under FIT_PREWALL
+    movers_bad_sibling = tmp_path / "r10_movers_bad_sib.json"
+    movers_bad_sibling.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-10-01T16:00:00Z",
+                "full_market_top_movers": [
+                    {
+                        "symbol": "MSIB",
+                        "last_price": "101.00",
+                        "quote_ts_utc": "not-a-timestamp",
+                        "price_ts_utc": "2026-10-05T15:00:00Z",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(pam.HoldoutLeakageError):
+        pam._parse_movers_manifest(movers_bad_sibling, grading_mode="FIT_PREWALL")
+
+    # (b) Forward snapshot JSONL: disagreeing pre-wall + sealed-holdout aliases under FIT_PREWALL
+    mdir_fwd = tmp_path / "r10_fwd_disagree"
+    mdir_fwd.mkdir()
+    (mdir_fwd / "forward_snapshots.jsonl").write_text(
+        json.dumps(
+            {
+                "symbol": "FSIB",
+                "eval_ts_utc": "2026-10-01T15:00:00Z",
+                "bar_close_utc": "2026-10-05T15:00:00Z",
+                "price": "102.00",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(pam.HoldoutLeakageError):
+        run_monitor_from_manifest_dir(
+            manifest_dir=mdir_fwd,
+            grading_mode="FIT_PREWALL",
+            generated_at_utc="2026-10-01T16:00:00Z",
+        )
+
+    # (c) Forward snapshot JSONL: malformed eval_ts_utc + sealed-holdout bar_close_utc
+    mdir_fwd_bad = tmp_path / "r10_fwd_bad_sib"
+    mdir_fwd_bad.mkdir()
+    (mdir_fwd_bad / "forward_snapshots.jsonl").write_text(
+        json.dumps(
+            {
+                "symbol": "FSIB2",
+                "eval_ts_utc": "bad-ts",
+                "bar_close_utc": "2026-10-05T15:00:00Z",
+                "price": "102.00",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(pam.HoldoutLeakageError):
+        run_monitor_from_manifest_dir(
+            manifest_dir=mdir_fwd_bad,
+            grading_mode="FIT_PREWALL",
+            generated_at_utc="2026-10-01T16:00:00Z",
+        )
+    # In LIVE_RECORD_SHADOW (strict_holdout_raise=False), skipped row still taints optuna_ready!
+    shadow_fwd = run_monitor_from_manifest_dir(
+        manifest_dir=mdir_fwd_bad,
+        grading_mode="LIVE_RECORD_SHADOW",
+        strict_holdout_raise=False,
+        generated_at_utc="2026-12-16T16:00:00Z",
+    )
+    _require(
+        shadow_fwd["compounding_tuning_signals"]["holdout_contaminated"] is True,
+        f"skipped holdout snapshot failed to taint shadow manifest: {shadow_fwd}",
+    )
+    _require(
+        shadow_fwd["compounding_tuning_signals"]["optuna_ready"] is False,
+        f"optuna_ready leaked: {shadow_fwd}",
+    )
+
+    # (d) Staged preset with malformed staged_at_utc + sealed-holdout alert_ts_utc under FIT_PREWALL
+    mdir_stg = tmp_path / "r10_stg_bad_sib"
+    mdir_stg.mkdir()
+    (mdir_stg / "staged_tv_presets.json").write_text(
+        json.dumps(
+            {
+                "presets": [
+                    {
+                        "alert_id": "bad_sib_holdout",
+                        "symbol": "SSIB",
+                        "side": "BUY",
+                        "staged_at_utc": "not-a-timestamp",
+                        "alert_ts_utc": "2026-10-05T15:00:00Z",
+                        "trigger_price": "50.00",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    with pytest.raises(pam.HoldoutLeakageError):
+        run_monitor_from_manifest_dir(
+            manifest_dir=mdir_stg,
+            grading_mode="FIT_PREWALL",
+            generated_at_utc="2026-10-01T16:00:00Z",
+        )
+
+
+def test_w7_r10_p2_02_integer_epoch_seconds_alert_ts_accepted_while_floats_rejected(
+    tmp_path: Path,
+) -> None:
+    """R10 P2-02: Integer epoch seconds on `alert_ts_utc` pass; floats and 16-digit us fail."""
+    sec_epoch = 1_790_870_280  # 2026-10-01T15:58:00Z
+    staged_path = tmp_path / "r10_epoch_sec.json"
+    staged_path.write_text(
+        json.dumps(
+            {
+                "presets": [
+                    {
+                        "alert_id": "int_sec_ok",
+                        "symbol": "SECO",
+                        "side": "LONG",
+                        "alert_ts_utc": sec_epoch,
+                        "trigger_price": "80.00",
+                    },
+                    {
+                        "alert_id": "float_sec_bad",
+                        "symbol": "SECF",
+                        "side": "LONG",
+                        "alert_ts_utc": 1790870280.0000002,
+                        "trigger_price": "80.00",
+                    },
+                    {
+                        "alert_id": "us_int_bad",
+                        "symbol": "SECU",
+                        "side": "LONG",
+                        "alert_ts_utc": sec_epoch * 1_000_000,
+                        "trigger_price": "80.00",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    alerts, meta = pam._ingest_staged_presets_json(staged_path, {})
+    _require([a.alert_id for a in alerts] == ["int_sec_ok"], f"alerts={alerts}")
+    _require(alerts[0].alert_ts_ns == sec_epoch * 1_000_000_000, f"ns={alerts[0].alert_ts_ns}")
+    _require(meta["skipped_reasons"].get("invalid_timestamp") == 2, f"meta={meta}")
