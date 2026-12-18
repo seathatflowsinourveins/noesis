@@ -7035,3 +7035,131 @@ def test_w7_r7_p2_b_manifest_generated_at_utc_preserves_exact_ns(tmp_path: Path)
             forward_snapshots=snaps,
             generated_at_utc="2026-W51-3T16:00:00.000000001Z",
         )
+
+
+# ---------------------------------------------------------------------------
+# Wave 7 Sentinel R8 post-alert regressions (P1-02 conflicting ts, P2-03 ms)
+# ---------------------------------------------------------------------------
+
+
+def test_w7_r8_p1_02_conflicting_staged_and_alert_ts_ns_rejected_fail_closed(
+    tmp_path: Path,
+) -> None:
+    """R8 P1-02: Conflicting staged_at_ns vs alert_ts_ns MUST be rejected (no pre-alert stop)."""
+    base_ns = 1_790_870_280_000_000_000  # 2026-10-01T15:58:00Z
+    staged_path = tmp_path / "staged_tv_presets.json"
+    staged_path.write_text(
+        json.dumps(
+            {
+                "presets": [
+                    {
+                        "alert_id": "conflict_ns_1",
+                        "symbol": "CONF",
+                        "side": "LONG",
+                        "staged_at_ns": base_ns,
+                        "alert_ts_ns": base_ns + 9,
+                        "trigger_price": "100.00",
+                        "stop_price": "98.00",
+                    },
+                    {
+                        "alert_id": "agree_ns_1",
+                        "symbol": "AGRE",
+                        "side": "LONG",
+                        "staged_at_ns": base_ns + 9,
+                        "alert_ts_ns": base_ns + 9,
+                        "trigger_price": "100.00",
+                        "stop_price": "98.00",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    alerts, meta = pam._ingest_staged_presets_json(staged_path, {})
+    assert [a.alert_id for a in alerts] == ["agree_ns_1"]
+    assert alerts[0].alert_ts_ns == base_ns + 9
+    assert meta["skipped_reasons"].get("invalid_timestamp") == 1
+
+
+def test_w7_r8_p2_03_epoch_millisecond_quote_and_ts_utc_ms_supported(tmp_path: Path) -> None:
+    """R8 P2-03: Epoch-ms `quote_ts_utc` and `ts_utc_ms` parse cleanly and cross-check agreement."""
+    quote_ms = 1_790_870_400_000  # 2026-10-01T16:00:00Z
+    alert_ms = 1_790_870_280_000  # 2026-10-01T15:58:00Z
+    dt_q, ns_q = pam._parse_exact_utc_dt_and_ns(
+        quote_ms, field_name="movers.row_quote_ts_utc", allow_epoch_ms=True
+    )
+    assert ns_q == quote_ms * 1_000_000
+    assert dt_q == datetime(2026, 10, 1, 16, 0, 0, tzinfo=UTC)
+
+    # Disagreement between epoch-ms and explicit_ns still fails closed
+    with pytest.raises(pam.CausalGuardViolationError, match="disagrees"):
+        pam._parse_exact_utc_dt_and_ns(
+            quote_ms,
+            field_name="movers.row_quote_ts_utc",
+            explicit_ns=quote_ms * 1_000_000 + 1,
+            allow_epoch_ms=True,
+        )
+
+    # Staged preset with ts_utc_ms only AND ts_utc_ms + agreeing/disagreeing alert_ts_ns
+    staged_path = tmp_path / "staged_ms.json"
+    staged_path.write_text(
+        json.dumps(
+            {
+                "presets": [
+                    {
+                        "alert_id": "ms_only",
+                        "symbol": "MSOK",
+                        "side": "LONG",
+                        "ts_utc_ms": alert_ms,
+                        "trigger_price": "50.00",
+                    },
+                    {
+                        "alert_id": "ms_agree",
+                        "symbol": "MSAG",
+                        "side": "LONG",
+                        "ts_utc_ms": alert_ms,
+                        "alert_ts_ns": alert_ms * 1_000_000,
+                        "trigger_price": "50.00",
+                    },
+                    {
+                        "alert_id": "ms_conflict",
+                        "symbol": "MSCF",
+                        "side": "LONG",
+                        "ts_utc_ms": alert_ms,
+                        "alert_ts_ns": alert_ms * 1_000_000 + 5,
+                        "trigger_price": "50.00",
+                    },
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    alerts, meta = pam._ingest_staged_presets_json(staged_path, {})
+    assert [a.alert_id for a in alerts] == ["ms_only", "ms_agree"]
+    assert all(a.alert_ts_ns == alert_ms * 1_000_000 for a in alerts)
+    assert meta["skipped_reasons"].get("invalid_timestamp") == 1
+
+    # Movers manifest with integer epoch-ms quote_ts_utc parses without quarantining
+    movers_path = tmp_path / "movers_ms.json"
+    movers_path.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-10-01T16:00:00Z",
+                "full_market_top_movers": [
+                    {
+                        "symbol": "MSOK",
+                        "last_price": "51.25",
+                        "quote_ts_utc": quote_ms,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    ctx_map, snaps, movers_meta = pam._parse_movers_manifest(
+        movers_path, grading_mode="FIT_PREWALL"
+    )
+    assert movers_meta["malformed_rows_quarantined"] == 0
+    assert "MSOK" in ctx_map
+    assert len(snaps) == 1 and snaps[0].eval_ts_ns == quote_ms * 1_000_000
+    assert ctx_map["MSOK"].observations[0].obs_ts_ns == quote_ms * 1_000_000

@@ -839,6 +839,12 @@ def _tokenize_shell_words(script: str) -> list[str]:
             i += 2
             continue
 
+        if ch == "$" and i + 1 < n and script[i + 1] == "(":
+            _flush()
+            cmdsub_stack.append((None, 1))
+            i += 2
+            continue
+
         if ch == "'":
             quote = "'"
             has_word = True
@@ -2044,3 +2050,14 @@ def test_w7_r7_p2_c_git_ls_files_raw_bytes_preserves_cr_vs_lf_paths(
         mp.setattr(subprocess, "run", _fake_fail_run)
         with pytest.raises(AssertionError, match=r"git ls-files failed \(rc=128\)"):
             discover_tracked_provenance_files(tmp_path)
+
+
+def test_w7_r8_p1_03_unquoted_cmdsub_hash_suffix_does_not_hide_pr_agent() -> None:
+    """R8 P1-03: `echo $(printf x)#tag; uvx pr-agent` must not treat `#tag; ...` as a comment."""
+    tokens = _extract_workflow_run_tokens("echo $(printf x)#tag; uvx pr-agent")
+    assert "pr-agent" in tokens, f"Unquoted $(...)#tag hid pr-agent! tokens={tokens}"
+
+    tokens_nested = _extract_workflow_run_tokens(
+        "echo $(echo $(printf y))#suffix && pip install pr-agent"
+    )
+    assert "pr-agent" in tokens_nested, f"Nested $(...)#suffix hid pr-agent! tokens={tokens_nested}"
