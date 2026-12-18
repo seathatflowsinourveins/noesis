@@ -769,17 +769,24 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     assert openbb_cfg["Install"]["WantedBy"] == "multi-user.target"
     exec_pre = openbb_cfg["Service"]["ExecStartPre"]
     exec_start = openbb_cfg["Service"]["ExecStart"]
-    assert "/usr/bin/true" not in exec_pre and "/bin/true" not in exec_pre
-    assert "/usr/bin/true" not in exec_start and "/bin/true" not in exec_start
-    assert not re.search(r"\bexit\s+0\b", exec_pre)
-    assert not re.search(r"(?:^|[;&|]\s*)true(?:\s|$)", exec_pre)
-    assert not re.search(r"\bexit\s+0\b", exec_start)
-    assert "sha256" in exec_pre.lower()
-    assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in exec_pre
-    assert ":9223" in exec_pre and all(f":{port}" in exec_pre for port in LIVE_PORTS)
-    assert "uvicorn" in exec_start and ".venv/bin/" in exec_start
-    assert '--app-dir "$${repo_root}/src"' in exec_start
-    assert "tier0_sota.openbb_backend.main:app --host 127.0.0.1 --port 16900" in exec_start
+    exec_pre_active = "\n".join(
+        line for line in exec_pre.splitlines() if not line.lstrip().startswith("#")
+    )
+    exec_start_active = "\n".join(
+        line for line in exec_start.splitlines() if not line.lstrip().startswith("#")
+    )
+    assert "/usr/bin/true" not in exec_pre_active and "/bin/true" not in exec_pre_active
+    assert "/usr/bin/true" not in exec_start_active and "/bin/true" not in exec_start_active
+    assert not re.search(r"\bexit\s+0\b", exec_pre_active)
+    assert not re.search(r"(?:^|[;&|]\s*)true(?:\s|$)", exec_pre_active)
+    assert not re.search(r"\bexit\s+0\b", exec_start_active)
+    assert not re.search(r"(?:^|[;&|]\s*)true(?:\s|$)", exec_start_active)
+    assert "sha256" in exec_pre_active.lower()
+    assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in exec_pre_active
+    assert ":9223" in exec_pre_active and all(f":{port}" in exec_pre_active for port in LIVE_PORTS)
+    assert "uvicorn" in exec_start_active and ".venv/bin/" in exec_start_active
+    assert '--app-dir "$${repo_root}/src"' in exec_start_active
+    assert "tier0_sota.openbb_backend.main:app --host 127.0.0.1 --port 16900" in exec_start_active
     assert "LIVE_EXECUTION_ENABLED=false" in openbb_unit
     assert "%h" not in openbb_unit
     assert "openbb-tier0-backend" not in openbb_unit
@@ -874,28 +881,40 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     tailscale_ps1 = (
         REPO_ROOT / "scripts" / "remote" / "setup_noesis_windows_tailscale_serve.ps1"
     ).read_text(encoding="utf-8")
-    served_blocks = re.findall(
-        r"\$(?:Tcp|Https)ServePortMap\s*=\s*\[ordered\]@\{([^}]*)\}",
-        tailscale_ps1,
-        flags=re.DOTALL,
+    tcp_block = re.search(
+        r"\$TcpServePortMap\s*=\s*\[ordered\]@\{([^}]*)\}", tailscale_ps1, re.DOTALL
     )
-    assert len(served_blocks) == 2
-    served_pairs = {
-        int(ext): int(internal)
-        for block in served_blocks
-        for ext, internal in re.findall(r"(\d+)\s*=\s*(\d+)", block)
+    https_block = re.search(
+        r"\$HttpsServePortMap\s*=\s*\[ordered\]@\{([^}]*)\}", tailscale_ps1, re.DOTALL
+    )
+    assert tcp_block is not None and https_block is not None
+    tcp_pairs = {int(e): int(i) for e, i in re.findall(r"(\d+)\s*=\s*(\d+)", tcp_block.group(1))}
+    https_pairs = {
+        int(e): int(i) for e, i in re.findall(r"(\d+)\s*=\s*(\d+)", https_block.group(1))
     }
+    served_pairs = {**tcp_pairs, **https_pairs}
     assert len(served_pairs) in (13, 14)
     assert all(internal == ext + 10000 for ext, internal in served_pairs.items())
     assert served_pairs.get(6900) == 16900
+    for ext, internal in sorted(tcp_pairs.items()):
+        assert f"TCP {ext} -> 127.0.0.1:{internal}" in playbook_txt
+    for ext, internal in sorted(https_pairs.items()):
+        assert str(ext) in playbook_txt and str(internal) in playbook_txt
     assert "| 13 | OpenBB Backend (Tailnet / Mac tunnel -> WSL `127.0.0.1:16900`) |" in playbook_txt
     assert "`http://127.0.0.1:6900/`" in playbook_txt
+    assert "openbb-backend" in playbook_txt and "openbb-finos-backend" not in playbook_txt
     assert "restic_backup_fresh" in playbook_txt
-    assert "TCP 2222 -> 127.0.0.1:12222" in playbook_txt
-    assert "TCP 6768 -> 127.0.0.1:16768" in playbook_txt
 
     rollout_runbook = (REPO_ROOT / "docs" / "GRAND_RESET_WSL_HYGIENE_ROLLOUT_RUNBOOK.md").read_text(
         encoding="utf-8"
+    )
+    runbook_blocks = re.findall(r"```bash\n(.*?)```", rollout_runbook, flags=re.DOTALL)
+    assert len(runbook_blocks) == 14
+    runbook_active_code = "\n".join(
+        line
+        for blk in runbook_blocks
+        for line in blk.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
     )
     for token in (
         "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
@@ -906,16 +925,18 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "manifests/workstation_preflight_resume_manifest.json",
         "manifests/paper_farm_live_performance_manifest.json",
         "docker/marimo/post_alert_sota_cockpit.py",
-        "#524",
-        "17/17",
-        "Rollback",
+        "otel/opentelemetry-collector-contrib:0.167.0",
+        "logs/filelog",
+        "limit_mib",
+        "jq -se",
     ):
-        assert token in rollout_runbook, (
-            f"GRAND_RESET_WSL_HYGIENE_ROLLOUT_RUNBOOK.md missing {token!r}"
+        assert token in runbook_active_code, (
+            f"GRAND_RESET_WSL_HYGIENE_ROLLOUT_RUNBOOK.md active bash missing {token!r}"
         )
+    assert "Rollback" in rollout_runbook
     assert "reports/workstation_preflight_resume_manifest.json" not in rollout_runbook
     assert not re.search(r"/(?:home|Users)/[A-Za-z0-9._-]+", rollout_runbook)
-    assert not re.search(r"(?m)^\s*!\s+grep\b", rollout_runbook)
+    assert not re.search(r"(?m)^\s*!\s+grep\b", runbook_active_code)
     assert not BANNED_IMPORT_RE.search(rollout_runbook)
     assert not LIVE_ENABLE_RE.search(rollout_runbook)
 
