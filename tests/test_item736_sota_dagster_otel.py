@@ -565,6 +565,7 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     pipelines = otel_cfg["service"]["pipelines"]
     for pname in ("metrics", "logs", "logs/filelog", "traces"):
         assert "memory_limiter" in pipelines[pname]["processors"]
+    assert "batch/logs" in pipelines["logs"]["processors"]
     assert pipelines["logs/filelog"]["receivers"] == ["filelog"]
     assert not any(proc.startswith("batch") for proc in pipelines["logs/filelog"]["processors"])
     assert "memory_limiter" not in pipelines["metrics/self"]["processors"]
@@ -594,7 +595,8 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     assert 'exported_job=""' in str(rules_by_alert["Tier0OtelCollectorTargetDown"]["expr"])
     refusal_expr = str(rules_by_alert["Tier0OtelCollectorMemoryRefusingData"]["expr"])
     assert "absent(" not in refusal_expr
-    assert "otelcol_processor_refused_" in refusal_expr
+    assert "otelcol_processor_memory_limiter_refused_log_records_total" in refusal_expr
+    assert "otelcol_processor_memory_limiter_refused_metric_points_total" in refusal_expr
     assert "absent(otelcol_process_memory_rss" in str(
         rules_by_alert["Tier0OtelCollectorTelemetryMissing"]["expr"]
     )

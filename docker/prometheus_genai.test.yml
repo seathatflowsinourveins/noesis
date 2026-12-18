@@ -1968,7 +1968,7 @@ tests:
               lane: workstation
             exp_annotations:
               summary: "Tier-0 OTel collector refusing logs or metrics"
-              description: "otelcol_{receiver,processor}_refused_* advancing on telemetry-exporter:9464 (memory_limiter or downstream rejection); inspect RSS headroom and Loki/MLflow health."
+              description: "otelcol_receiver_refused_* or otelcol_processor_memory_limiter_refused_* advancing on telemetry-exporter:9464 (memory_limiter or downstream rejection); inspect RSS headroom and Loki/MLflow health."
 
   - name: otel collector missing self-telemetry RSS alert
     interval: 30s
@@ -2072,6 +2072,36 @@ tests:
         values: '2'
       - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="+Inf"}'
         values: '2'
+    promql_expr_test:
+      - expr: 'tier0:gen_ai_client_operation_duration_snapshot_p50_seconds'
+        eval_time: 1m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_client_operation_duration_snapshot_p95_seconds'
+        eval_time: 1m
+        exp_samples: []
+
+  - name: otel collector processor memory_limiter refused log records alert
+    interval: 30s
+    input_series:
+      - series: 'otelcol_processor_memory_limiter_refused_log_records_total{job="tier0_sota_telemetry",processor="memory_limiter"}'
+        values: '0 0 5 10 15 20 25 30 35'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: Tier0OtelCollectorMemoryRefusingData
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector refusing logs or metrics"
+              description: "otelcol_receiver_refused_* or otelcol_processor_memory_limiter_refused_* advancing on telemetry-exporter:9464 (memory_limiter or downstream rejection); inspect RSS headroom and Loki/MLflow health."
+
+  - name: gen_ai client operation duration snapshot quantiles reject incomplete single-bucket histogram
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="1.0"}'
+        values: '1 1'
     promql_expr_test:
       - expr: 'tier0:gen_ai_client_operation_duration_snapshot_p50_seconds'
         eval_time: 1m
