@@ -50,7 +50,7 @@ import tempfile
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from typing import Any, Final, Literal
@@ -196,9 +196,16 @@ HOLDOUT_ROWS_OPENED: Final[Literal[0]] = 0
 DEFAULT_FORWARD_SNAPSHOTS_FILENAME: Final[str] = "forward_snapshots.jsonl"
 FORWARD_SNAPSHOT_RECORD_SCHEMA: Final[str] = "tier0.sip-forward-snapshot.v1"
 
-_ISO_UTC_NS_RE: Final[re.Pattern[str]] = re.compile(
-    r"^(?P<date>\d{4}-\d{2}-\d{2}|\d{8})[Tt ](?P<time>\d{2}:\d{2}:\d{2}|\d{6})"
-    r"(?:[.,](?P<frac>\d+))?(?P<tz>Z|z|[+-]\d{2}:?\d{2})$",
+_ISO_STRICT_EXT_TZ_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<year>\d{4})-(?P<month>\d{2})-(?P<day>\d{2})[Tt ]"
+    r"(?P<hour>\d{2}):(?P<minute>\d{2})(?::(?P<second>\d{2})(?:[.,](?P<frac>\d+))?)?"
+    r"(?P<tz>[Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)\Z",
+    re.ASCII,
+)
+_ISO_STRICT_BASIC_TZ_RE: Final[re.Pattern[str]] = re.compile(
+    r"^(?P<year>\d{4})(?P<month>\d{2})(?P<day>\d{2})[Tt ]"
+    r"(?P<hour>\d{2})(?P<minute>\d{2})(?:(?P<second>\d{2})(?:[.,](?P<frac>\d+))?)?"
+    r"(?P<tz>[Zz]|[+-](?:[01]\d|2[0-3])(?::?[0-5]\d)?)\Z",
     re.ASCII,
 )
 _MAX_EPOCH_NS: Final[int] = 9_999_999_999 * 1_000_000_000
@@ -429,36 +436,106 @@ def _parse_optional_int(
     return parsed
 
 
+def _parse_strict_iso_utc_dt_and_ns(
+    raw_value: str,
+    *,
+    field_name: str,
+) -> tuple[datetime, int]:
+    """Parse strict ASCII calendar ISO-8601 timezone-aware string into (UTC dt, exact ns).
+
+    Supports extended (``YYYY-MM-DD[Tt ]HH:MM[:SS[.,frac]]TZ``) and basic
+    (``YYYYMMDD[Tt ]HHMM[SS[.,frac]]TZ``) calendar forms with ``Z``/``z`` or
+    ``[+-]HH`` / ``[+-]HHMM`` / ``[+-]HH:MM`` offsets. Never falls back to
+    ``datetime.fromisoformat`` and never silently truncates sub-microsecond
+    nanoseconds (week-dates, ordinal dates, naive strings, >9 fractional digits,
+    and malformed offsets fail closed).
+    """
+    raw = raw_value.strip()
+    if not raw:
+        raise CausalGuardViolationError(f"{field_name} cannot be empty")
+    match = _ISO_STRICT_EXT_TZ_RE.match(raw) or _ISO_STRICT_BASIC_TZ_RE.match(raw)
+    if match is None:
+        raise CausalGuardViolationError(
+            f"{field_name} is not a valid timezone-aware ISO-8601 timestamp: {raw_value!r}"
+        )
+    frac = match.group("frac") or ""
+    if len(frac) > 9:
+        raise CausalGuardViolationError(f"{field_name} exceeds nanosecond precision: {raw_value!r}")
+    sub_ns = int(frac.ljust(9, "0")) if frac else 0
+
+    tz_str = match.group("tz")
+    if tz_str in {"Z", "z"}:
+        offset_td = timedelta(0)
+    else:
+        sign = 1 if tz_str[0] == "+" else -1
+        tz_body = tz_str[1:].replace(":", "")
+        tz_h = int(tz_body[:2])
+        tz_m = int(tz_body[2:4]) if len(tz_body) == 4 else 0
+        offset_td = timedelta(minutes=sign * (tz_h * 60 + tz_m))
+
+    year = int(match.group("year"))
+    month = int(match.group("month"))
+    day = int(match.group("day"))
+    hour = int(match.group("hour"))
+    minute = int(match.group("minute"))
+    second = int(match.group("second")) if match.group("second") is not None else 0
+    try:
+        local_dt = datetime(
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            tzinfo=timezone(offset_td),
+        )
+        base_utc = local_dt.astimezone(UTC)
+    except (ValueError, OverflowError) as exc:
+        raise CausalGuardViolationError(
+            f"{field_name} is not a valid ISO-8601 timestamp: {raw_value!r}"
+        ) from exc
+
+    dt_utc = base_utc.replace(microsecond=sub_ns // 1_000)
+    ts_ns = _dt_to_epoch_ns(base_utc, field_name=field_name) + sub_ns
+    return dt_utc, ts_ns
+
+
 def _parse_utc_dt(value: datetime | str | int | float, *, field_name: str) -> datetime:
-    """Parse timezone-aware ISO-8601 string, datetime, or epoch-ms into UTC."""
+    """Parse timezone-aware ISO-8601 string, datetime, or epoch-ms/ns into UTC."""
     if isinstance(value, bool):
         raise CausalGuardViolationError(f"{field_name} cannot be bool")
     if isinstance(value, datetime):
         dt = value
-    elif isinstance(value, (int, float)):
-        try:
-            fval = float(value)
-        except OverflowError as exc:
-            raise CausalGuardViolationError(f"{field_name} epoch out of range: {value!r}") from exc
-        if not math.isfinite(fval) or fval <= 0:
+    elif isinstance(value, int):
+        if value <= 0 or value > _MAX_EPOCH_NS:
             raise CausalGuardViolationError(
                 f"{field_name} epoch must be finite and positive, got {value!r}"
             )
-        epoch_sec = fval / 1000.0 if fval > 1e11 else fval
+        if _MIN_EPOCH_NS <= value <= _MAX_EPOCH_NS:
+            sec, sub_ns = divmod(value, _NS_PER_SEC)
+            return _EPOCH_UTC + timedelta(seconds=sec, microseconds=sub_ns // 1_000)
+        if value >= 10**15:
+            raise CausalGuardViolationError(f"{field_name} epoch out of range: {value!r}")
+        try:
+            if value > 10**11:
+                sec, ms = divmod(value, 1_000)
+                return _EPOCH_UTC + timedelta(seconds=sec, milliseconds=ms)
+            return _EPOCH_UTC + timedelta(seconds=value)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise CausalGuardViolationError(f"{field_name} epoch out of range: {value!r}") from exc
+    elif isinstance(value, float):
+        if not math.isfinite(value) or value <= 0:
+            raise CausalGuardViolationError(
+                f"{field_name} epoch must be finite and positive, got {value!r}"
+            )
+        epoch_sec = value / 1000.0 if value > 1e11 else value
         try:
             return datetime.fromtimestamp(epoch_sec, tz=UTC)
         except (OverflowError, OSError, ValueError) as exc:
             raise CausalGuardViolationError(f"{field_name} epoch out of range: {value!r}") from exc
-    elif isinstance(value, str) and value.strip():
-        raw = value.strip()
-        if raw.endswith(("Z", "z")):
-            raw = f"{raw[:-1]}+00:00"
-        try:
-            dt = datetime.fromisoformat(raw)
-        except (ValueError, OverflowError) as exc:
-            raise CausalGuardViolationError(
-                f"{field_name} is not a valid ISO-8601 timestamp: {value!r}"
-            ) from exc
+    elif isinstance(value, str):
+        dt_utc, _ = _parse_strict_iso_utc_dt_and_ns(value, field_name=field_name)
+        return dt_utc
     else:
         raise CausalGuardViolationError(
             f"{field_name} must be a timezone-aware datetime, ISO-8601 string, or epoch ms"
@@ -489,38 +566,62 @@ def _parse_utc_dt_and_ns(
     field_name: str,
 ) -> tuple[datetime, int]:
     """Parse timezone-aware timestamp into (UTC datetime, exact integer epoch ns)."""
+    if isinstance(value, bool):
+        raise CausalGuardViolationError(f"{field_name} cannot be bool")
     if isinstance(value, str):
-        raw = value.strip()
-        if not raw:
+        return _parse_strict_iso_utc_dt_and_ns(value, field_name=field_name)
+    if isinstance(value, int):
+        if value <= 0 or value > _MAX_EPOCH_NS:
             raise CausalGuardViolationError(
-                f"{field_name} must be a timezone-aware datetime, ISO-8601 string, or epoch ms"
+                f"{field_name} epoch must be finite and positive, got {value!r}"
             )
-        match = _ISO_UTC_NS_RE.match(raw)
-        if match is not None:
-            frac = match.group("frac") or ""
-            if len(frac) > 9:
-                raise CausalGuardViolationError(
-                    f"{field_name} exceeds nanosecond precision: {value!r}"
-                )
-            tz_str = match.group("tz")
-            norm_tz = "+00:00" if tz_str in {"Z", "z"} else tz_str
-            base_iso = f"{match.group('date')}T{match.group('time')}{norm_tz}"
-            try:
-                base_dt = datetime.fromisoformat(base_iso).astimezone(UTC)
-            except (ValueError, OverflowError) as exc:
-                raise CausalGuardViolationError(
-                    f"{field_name} is not a valid ISO-8601 timestamp: {value!r}"
-                ) from exc
-            sub_ns = int(frac.ljust(9, "0")) if frac else 0
-            try:
-                dt_utc = base_dt + timedelta(microseconds=sub_ns // 1_000)
-            except OverflowError as exc:
-                raise CausalGuardViolationError(
-                    f"{field_name} UTC conversion overflow: {value!r}"
-                ) from exc
-            return dt_utc, _dt_to_epoch_ns(base_dt, field_name=field_name) + sub_ns
+        if _MIN_EPOCH_NS <= value <= _MAX_EPOCH_NS:
+            sec, sub_ns = divmod(value, _NS_PER_SEC)
+            dt_utc = _EPOCH_UTC + timedelta(seconds=sec, microseconds=sub_ns // 1_000)
+            return dt_utc, value
+        if value >= 10**15:
+            raise CausalGuardViolationError(f"{field_name} epoch out of range: {value!r}")
+        try:
+            if value > 10**11:
+                sec, ms = divmod(value, 1_000)
+                dt_utc = _EPOCH_UTC + timedelta(seconds=sec, milliseconds=ms)
+                return dt_utc, value * 1_000_000
+            dt_utc = _EPOCH_UTC + timedelta(seconds=value)
+            return dt_utc, value * _NS_PER_SEC
+        except (OverflowError, OSError, ValueError) as exc:
+            raise CausalGuardViolationError(f"{field_name} epoch out of range: {value!r}") from exc
     dt_utc = _parse_utc_dt(value, field_name=field_name)
     return dt_utc, _dt_to_epoch_ns(dt_utc, field_name=field_name)
+
+
+def _polars_frame_to_dicts_preserving_ns(df: pl.DataFrame) -> list[dict[str, Any]]:
+    """Convert a Polars DataFrame to row dicts without truncating ``Datetime('ns', tz)``.
+
+    ``pl.DataFrame.to_dicts()`` converts Polars ``Datetime('ns', tz)`` to Python
+    ``datetime``, silently truncating sub-microsecond nanoseconds. Extract exact
+    integer epoch nanoseconds via ``dt.epoch('ns')`` in Polars for every
+    timezone-aware nanosecond Datetime column before ``.to_dicts()`` and render
+    non-null entries as exact nanosecond UTC ISO strings. Timezone-naive Datetime
+    columns are left untouched so downstream timezone validation fails closed.
+    """
+    ns_cols: list[str] = [
+        name
+        for name, dtype in df.schema.items()
+        if isinstance(dtype, pl.Datetime)
+        and dtype.time_unit == "ns"
+        and dtype.time_zone is not None
+    ]
+    if not ns_cols:
+        return [dict(row) for row in df.to_dicts()]
+    converted = df.with_columns(pl.col(col).dt.epoch("ns").alias(col) for col in ns_cols)
+    rows: list[dict[str, Any]] = []
+    for row in converted.to_dicts():
+        for col in ns_cols:
+            raw_ns = row.get(col)
+            if isinstance(raw_ns, int) and not isinstance(raw_ns, bool):
+                row[col] = _format_utc_ns(raw_ns)
+        rows.append(row)
+    return rows
 
 
 def _format_utc(dt: datetime) -> str:
@@ -729,6 +830,7 @@ class AlertEventRecord:
     mover_context_fields: frozenset[str] = frozenset()
     rejected_stop_price: Decimal | None = None
     ingestion_invalid_reason: str | None = None
+    alert_ts_ns: int | None = None
 
     def __post_init__(self) -> None:
         if not self.alert_id.strip():
@@ -739,11 +841,13 @@ class AlertEventRecord:
             object.__setattr__(self, "tv_symbol", parsed_tv)
         if self.side is not None:
             object.__setattr__(self, "side", _normalize_side(self.side))
-        object.__setattr__(
-            self,
-            "alert_ts_utc",
-            _parse_utc_dt(self.alert_ts_utc, field_name="alert_ts_utc"),
+        alert_dt, alert_ns = _resolve_snapshot_dt_and_ns(
+            self.alert_ts_utc,
+            self.alert_ts_ns,
+            field_name="alert_ts_utc",
         )
+        object.__setattr__(self, "alert_ts_utc", alert_dt)
+        object.__setattr__(self, "alert_ts_ns", alert_ns)
         entry = _parse_optional_decimal(
             self.entry_price, field_name="entry_price", strictly_positive=True
         )
@@ -997,6 +1101,7 @@ class _MoverContextObservation:
     early_momentum_rocket: bool | None
     rvol: Decimal | None
     natr_pct: Decimal | None
+    obs_ts_ns: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1148,6 +1253,14 @@ def _snapshot_source_priority(source: str) -> int:
     return 5
 
 
+def _alert_ts_ns(alert: AlertEventRecord) -> int:
+    return (
+        alert.alert_ts_ns
+        if alert.alert_ts_ns is not None
+        else _dt_to_epoch_ns(alert.alert_ts_utc, field_name="alert_ts_utc")
+    )
+
+
 def _snap_eval_ts_ns(snap: ForwardPriceSnapshot) -> int:
     return (
         snap.eval_ts_ns
@@ -1205,7 +1318,7 @@ def _alert_event_uid(alert: AlertEventRecord) -> str:
         [
             alert.alert_id,
             alert.symbol,
-            _format_utc(alert.alert_ts_utc),
+            _format_utc_exact(alert.alert_ts_utc, _alert_ts_ns(alert)),
             alert.source,
             alert.side or "",
             str(alert.entry_price) if alert.entry_price is not None else "",
@@ -1276,7 +1389,7 @@ def _grade_single_alert(
         if generated_at_ns is not None
         else _dt_to_epoch_ns(generated_at_utc, field_name="generated_at_utc")
     )
-    alert_ts_ns = _dt_to_epoch_ns(alert.alert_ts_utc, field_name="alert_ts_utc")
+    alert_ts_ns = _alert_ts_ns(alert)
     max_horizon_ns = max_horizon_sec * _NS_PER_SEC
     min_horizon_ns = min_horizon_sec * _NS_PER_SEC
     holdout_bars: list[ForwardPriceSnapshot] = []
@@ -1318,7 +1431,7 @@ def _grade_single_alert(
         "setup_archetype": alert.setup_archetype,
         "opportunity_track": alert.opportunity_track,
         "track": track,
-        "alert_ts_utc": _format_utc(alert.alert_ts_utc),
+        "alert_ts_utc": _format_utc_exact(alert.alert_ts_utc, alert_ts_ns),
         "entry_price": _dec_str(alert.entry_price),
         "stop_price": _dec_str(alert.stop_price),
         "rejected_stop_price": _dec_str(alert.rejected_stop_price),
@@ -2035,6 +2148,7 @@ def _assert_dual_utc_et_temporal_wall(
     *,
     mode: GradingMode,
     label: str = "timestamp",
+    ts_ns: int | None = None,
 ) -> None:
     """Enforce dual UTC + America/New_York sealed-holdout firewall (2026-10-02..2026-10-15).
 
@@ -2056,9 +2170,8 @@ def _assert_dual_utc_et_temporal_wall(
         )
 
     if 1970 <= dt_utc.year <= 2200:
-        delta = dt_utc - _EPOCH_UTC
-        ts_ns = (delta.days * 86_400 + delta.seconds) * _NS_PER_SEC + delta.microseconds * 1_000
-        assert_temporal_wall_allowed(ts_ns, mode=mode, label=label)
+        effective_ns = ts_ns if ts_ns is not None else _dt_to_epoch_ns(dt_utc, field_name=label)
+        assert_temporal_wall_allowed(effective_ns, mode=mode, label=label)
         return
 
     # Extreme out-of-epoch timestamps (e.g. year 9999 stress fixtures): still check ET date safely.
@@ -2778,6 +2891,7 @@ def _merge_duplicate_alert(
         mover_context_fields=new_mover_frozenset,
         rejected_stop_price=primary.rejected_stop_price,
         ingestion_invalid_reason=primary.ingestion_invalid_reason,
+        alert_ts_ns=_alert_ts_ns(primary),
     )
     return merged, conflicts
 
@@ -2797,7 +2911,8 @@ def build_post_alert_performance_manifest(
     cpcv_pbo_by_track: Mapping[str, float | None] | None = None,
     grading_mode: GradingMode = DEFAULT_GRADING_MODE,
     strict_holdout_raise: bool = False,
-    generated_at_utc: datetime | None = None,
+    generated_at_utc: datetime | str | int | None = None,
+    generated_at_ns: int | None = None,
     source_provenance: Mapping[str, Any] | None = None,
     ingestion_summary: Mapping[str, Any] | None = None,
     mover_ref_prices: Mapping[str, Decimal] | None = None,
@@ -2871,22 +2986,35 @@ def build_post_alert_performance_manifest(
                 alert.alert_ts_utc,
                 mode=validated_mode,
                 label=f"alert:{alert.alert_id}",
+                ts_ns=_alert_ts_ns(alert),
             )
         for snap in forward_snapshots:
             _assert_dual_utc_et_temporal_wall(
                 snap.eval_ts_utc,
                 mode=validated_mode,
                 label=f"forward_snapshot:{snap.symbol}",
+                ts_ns=_snap_eval_ts_ns(snap),
             )
             if snap.bar_open_ts_utc is not None:
                 _assert_dual_utc_et_temporal_wall(
                     snap.bar_open_ts_utc,
                     mode=validated_mode,
                     label=f"forward_snapshot_open:{snap.symbol}",
+                    ts_ns=_snap_bar_open_ts_ns(snap),
                 )
 
     if generated_at_utc is not None:
-        gen_dt, gen_ns = _parse_utc_dt_and_ns(generated_at_utc, field_name="generated_at_utc")
+        gen_dt, gen_ns = _resolve_snapshot_dt_and_ns(
+            generated_at_utc,
+            generated_at_ns,
+            field_name="generated_at_utc",
+        )
+    elif generated_at_ns is not None:
+        gen_dt, gen_ns = _parse_exact_utc_dt_and_ns(
+            None,
+            field_name="generated_at_utc",
+            explicit_ns=generated_at_ns,
+        )
     else:
         gen_dt = datetime.now(tz=UTC)
         gen_ns = _dt_to_epoch_ns(gen_dt, field_name="generated_at_utc")
@@ -2912,7 +3040,7 @@ def build_post_alert_performance_manifest(
         exact_key = (
             alert.alert_id,
             alert.symbol,
-            alert.alert_ts_utc,
+            _alert_ts_ns(alert),
             alert.side,
             alert.entry_price,
             alert.stop_price,
@@ -2943,7 +3071,7 @@ def build_post_alert_performance_manifest(
     ordered_entries = sorted(
         retained_entries,
         key=lambda pair: (
-            pair[0].alert_ts_utc,
+            _alert_ts_ns(pair[0]),
             pair[0].symbol,
             pair[0].source,
             pair[0].alert_id,
@@ -3088,7 +3216,7 @@ def build_post_alert_performance_manifest(
     sealed_window_str = f"{SEALED_HOLDOUT_START.isoformat()}..{SEALED_HOLDOUT_END.isoformat()}"
     manifest: dict[str, Any] = {
         "schema_version": SCHEMA_VERSION,
-        "generated_at_utc": _format_utc(gen_dt),
+        "generated_at_utc": _format_utc_exact(gen_dt, gen_ns),
         "grading_mode": validated_mode,
         "fit_cutoff_date": FIT_CUTOFF_DATE.isoformat(),
         "sealed_holdout_window": sealed_window_str,
@@ -3301,9 +3429,10 @@ def _normalize_forward_snapshot_payload(
             f"{_format_utc_ns(eval_ns)}; blocked {SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
         )
     if open_dt is not None and _is_sealed_holdout_dt(open_dt):
+        open_label = _format_utc_ns(open_ns) if open_ns is not None else _format_utc(open_dt)
         raise HoldoutLeakageError(
             f"Sealed holdout bar_open timestamp refused in forward snapshot ({raw_sym} "
-            f"{_format_utc(open_dt)}; blocked {SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
+            f"{open_label}; blocked {SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
         )
 
     if grading_mode == "FIT_PREWALL":
@@ -3540,7 +3669,10 @@ def _load_raw_snapshot_inputs(path: Path) -> list[Mapping[str, Any]]:
     raw_bytes, _ = _read_bytes_and_sha256(resolved)
     suffix = resolved.suffix.lower()
     if suffix == ".parquet":
-        return [dict(row) for row in pl.read_parquet(io.BytesIO(raw_bytes)).to_dicts()]
+        parquet_rows: list[Mapping[str, Any]] = list(
+            _polars_frame_to_dicts_preserving_ns(pl.read_parquet(io.BytesIO(raw_bytes)))
+        )
+        return parquet_rows
     if suffix == ".jsonl":
         items: list[Mapping[str, Any]] = []
         for idx, line in enumerate(_split_jsonl_lines(raw_bytes.decode("utf-8")), start=1):
@@ -3602,11 +3734,12 @@ def _parse_movers_manifest(
 
     payload, file_sha = _load_json_dict_with_sha256(path)
     manifest_ts_raw = payload.get("generated_at_utc")
-    manifest_ts = (
-        _parse_utc_dt(manifest_ts_raw, field_name="movers.generated_at_utc")
-        if manifest_ts_raw
-        else None
-    )
+    manifest_ts: datetime | None = None
+    manifest_ts_ns: int | None = None
+    if manifest_ts_raw is not None and manifest_ts_raw != "":
+        manifest_ts, manifest_ts_ns = _parse_utc_dt_and_ns(
+            manifest_ts_raw, field_name="movers.generated_at_utc"
+        )
 
     obs_by_sym: dict[str, list[_MoverContextObservation]] = defaultdict(list)
     snapshots_by_sym: dict[str, list[ForwardPriceSnapshot]] = defaultdict(list)
@@ -3670,16 +3803,20 @@ def _parse_movers_manifest(
 
             # Strict fail-closed timestamping: require an explicit per-symbol quote/bar
             # timestamp on the row itself; NEVER inherit manifest generated_at_utc.
-            ts_raw = (
-                item.get("bar_close_utc")
-                or item.get("quote_ts_utc")
-                or item.get("price_ts_utc")
-                or item.get("eval_ts_utc")
+            ts_raw = _first_non_none(
+                item,
+                ("bar_close_utc", "quote_ts_utc", "price_ts_utc", "eval_ts_utc"),
             )
+            eval_ns_raw = item.get("eval_ts_ns")
             eval_ts: datetime | None = None
-            if ts_raw is not None and ts_raw != "":
+            eval_ts_ns: int | None = None
+            if ts_raw is not None or eval_ns_raw is not None:
                 try:
-                    eval_ts = _parse_utc_dt(ts_raw, field_name="movers.row_quote_ts_utc")
+                    eval_ts, eval_ts_ns = _parse_exact_utc_dt_and_ns(
+                        ts_raw,
+                        field_name="movers.row_quote_ts_utc",
+                        explicit_ns=eval_ns_raw,
+                    )
                 except CausalGuardViolationError:
                     malformed_rows_quarantined += 1
                     continue
@@ -3687,6 +3824,7 @@ def _parse_movers_manifest(
                     eval_ts,
                     mode=grading_mode,
                     label=f"mover:{sym}",
+                    ts_ns=eval_ts_ns,
                 )
 
             obs_by_sym[sym].append(
@@ -3707,17 +3845,19 @@ def _parse_movers_manifest(
                     early_momentum_rocket=early_rocket_val,
                     rvol=rvol_val,
                     natr_pct=natr_val,
+                    obs_ts_ns=eval_ts_ns,
                 )
             )
 
             if px is not None:
-                if eval_ts is None:
+                if eval_ts is None or eval_ts_ns is None:
                     unstamped_price_rows_rejected += 1
                 else:
                     snapshots_by_sym[sym].append(
                         ForwardPriceSnapshot(
                             symbol=sym,
                             eval_ts_utc=eval_ts,
+                            eval_ts_ns=eval_ts_ns,
                             price=px,
                             source=f"live_whole_market_movers:{section}",
                         )
@@ -3735,7 +3875,11 @@ def _parse_movers_manifest(
         "present": True,
         "path": str(path),
         "sha256": file_sha,
-        "generated_at_utc": _format_utc(manifest_ts) if manifest_ts is not None else None,
+        "generated_at_utc": (
+            _format_utc_exact(manifest_ts, manifest_ts_ns)
+            if manifest_ts is not None and manifest_ts_ns is not None
+            else None
+        ),
         "raw_rows_seen": raw_rows_seen,
         "symbols_indexed": len(contexts),
         "forward_snapshots_extracted": len(snapshots),
@@ -3751,6 +3895,7 @@ def _resolve_causal_mover_context(
     mover_ctx: _MoverContext | None,
     alert_ts_utc: datetime,
     *,
+    alert_ts_ns: int | None = None,
     max_context_age_sec: int = DEFAULT_MAX_MOVER_CONTEXT_AGE_SEC,
 ) -> tuple[dict[str, Any], str]:
     """Attach mover context fields ONLY when ``alert_ts - max_age <= obs_ts <= alert_ts``."""
@@ -3771,20 +3916,34 @@ def _resolve_causal_mover_context(
     if mover_ctx is None or not mover_ctx.observations:
         return empty, "NONE"
 
-    max_age = timedelta(seconds=max_context_age_sec)
-    causal_obs: list[_MoverContextObservation] = []
+    effective_alert_ns = (
+        alert_ts_ns
+        if alert_ts_ns is not None
+        else _dt_to_epoch_ns(alert_ts_utc, field_name="alert_ts_utc")
+    )
+    max_age_ns = max_context_age_sec * _NS_PER_SEC
+    causal_obs: list[tuple[int, _MoverContextObservation]] = []
     has_post_alert = False
     has_unstamped = False
     has_stale = False
     for obs in mover_ctx.observations:
-        if obs.obs_ts_utc is None:
+        obs_ns = (
+            obs.obs_ts_ns
+            if obs.obs_ts_ns is not None
+            else (
+                _dt_to_epoch_ns(obs.obs_ts_utc, field_name="mover.obs_ts_utc")
+                if obs.obs_ts_utc is not None
+                else None
+            )
+        )
+        if obs_ns is None:
             has_unstamped = True
-        elif obs.obs_ts_utc > alert_ts_utc:
+        elif obs_ns > effective_alert_ns:
             has_post_alert = True
-        elif alert_ts_utc - obs.obs_ts_utc > max_age:
+        elif effective_alert_ns - obs_ns > max_age_ns:
             has_stale = True
         else:
-            causal_obs.append(obs)
+            causal_obs.append((obs_ns, obs))
 
     if not causal_obs:
         if has_post_alert:
@@ -3793,18 +3952,15 @@ def _resolve_causal_mover_context(
             return empty, "OMITTED_STALE_CONTEXT"
         return empty, "OMITTED_UNSTAMPED_CONTEXT"
 
-    # Prefer the most recent point-in-time observation (<= alert_ts_utc),
+    # Prefer the most recent point-in-time observation (<= alert_ts_ns),
     # breaking ties by canonical mover section priority.
     causal_obs.sort(
-        key=lambda o: (
-            -(
-                (o.obs_ts_utc - _UTC_MIN) // timedelta(microseconds=1)
-                if o.obs_ts_utc is not None
-                else 0
-            ),
-            _MOVER_SECTION_PRIORITY.get(o.section, 50),
+        key=lambda pair: (
+            -pair[0],
+            _MOVER_SECTION_PRIORITY.get(pair[1].section, 50),
         )
     )
+    ordered_obs = [obs for _, obs in causal_obs]
 
     resolved = dict(empty)
     for field in (
@@ -3819,14 +3975,14 @@ def _resolve_causal_mover_context(
         "rvol",
         "natr_pct",
     ):
-        for obs in causal_obs:
+        for obs in ordered_obs:
             val = getattr(obs, field)
             if val is not None:
                 resolved[field] = val
                 break
 
     for bool_field in ("is_flagship_liquid", "early_momentum_rocket"):
-        for obs in causal_obs:
+        for obs in ordered_obs:
             bval = getattr(obs, bool_field)
             if bval is not None:
                 resolved[bool_field] = bool(bval)
@@ -3979,6 +4135,7 @@ def _build_alert_with_context(
     raw_symbol: str,
     raw_side: Any,
     alert_ts_utc: datetime,
+    alert_ts_ns: int | None = None,
     raw_entry_price: Any,
     raw_stop_price: Any,
     source: str,
@@ -4009,7 +4166,9 @@ def _build_alert_with_context(
         raw_entry=raw_entry_price,
         raw_stop=raw_stop_price,
     )
-    causal_ctx, ctx_status = _resolve_causal_mover_context(mover_ctx, alert_ts_utc)
+    causal_ctx, ctx_status = _resolve_causal_mover_context(
+        mover_ctx, alert_ts_utc, alert_ts_ns=alert_ts_ns
+    )
 
     validated_explicit_track = _coerce_track_name(
         explicit_track, malformed_counter=malformed_counter
@@ -4076,6 +4235,7 @@ def _build_alert_with_context(
         mover_context_fields=frozenset(mover_filled_fields),
         rejected_stop_price=rejected_stop,
         ingestion_invalid_reason=invalid_reason,
+        alert_ts_ns=alert_ts_ns,
     )
 
 
@@ -4116,12 +4276,22 @@ def _ingest_staged_presets_json(
         except ValueError:
             skipped_reasons["invalid_symbol"] += 1
             continue
-        ts_raw = item.get("staged_at_utc") or item.get("ts_utc_ms") or item.get("alert_ts_utc")
-        if ts_raw is None or ts_raw == "":
+        ts_raw = _first_non_none(item, ("staged_at_utc", "ts_utc_ms", "alert_ts_utc"))
+        ts_ns_raw = _first_non_none(item, ("staged_at_ns", "alert_ts_ns"))
+        if (ts_raw is None or ts_raw == "") and ts_ns_raw is None:
             skipped_reasons["missing_timestamp"] += 1
             continue
         try:
-            alert_ts = _parse_utc_dt(ts_raw, field_name="staged_preset.staged_at_utc")
+            if ts_ns_raw is not None:
+                alert_ts, alert_ts_ns = _parse_exact_utc_dt_and_ns(
+                    ts_raw,
+                    field_name="staged_preset.staged_at_utc",
+                    explicit_ns=ts_ns_raw,
+                )
+            else:
+                alert_ts, alert_ts_ns = _parse_utc_dt_and_ns(
+                    ts_raw, field_name="staged_preset.staged_at_utc"
+                )
         except CausalGuardViolationError:
             skipped_reasons["invalid_timestamp"] += 1
             continue
@@ -4137,6 +4307,7 @@ def _ingest_staged_presets_json(
                 raw_symbol=raw_sym,
                 raw_side=item.get("side"),
                 alert_ts_utc=alert_ts,
+                alert_ts_ns=alert_ts_ns,
                 raw_entry_price=raw_entry,
                 raw_stop_price=item.get("stop_price"),
                 source="staged_tv_presets",
@@ -4246,7 +4417,7 @@ def _ingest_archived_staged_presets(
         raw_bytes, file_sha = _read_bytes_and_sha256(pq_path)
         try:
             df = pl.read_parquet(io.BytesIO(raw_bytes))
-            rows = df.to_dicts()
+            rows = _polars_frame_to_dicts_preserving_ns(df)
         except Exception as exc:  # noqa: BLE001
             return [], {
                 "present": True,
@@ -4314,7 +4485,8 @@ def _ingest_archived_staged_presets(
     malformed_meta = [0]
     for idx, item in enumerate(rows):
         raw_sym = item.get("symbol")
-        ts_raw = item.get("staged_at_utc")
+        ts_raw = _first_non_none(item, ("staged_at_utc", "alert_ts_utc"))
+        ts_ns_raw = _first_non_none(item, ("staged_at_ns", "alert_ts_ns"))
         if not isinstance(raw_sym, str) or not raw_sym.strip():
             skipped_reasons["missing_symbol"] += 1
             continue
@@ -4323,11 +4495,20 @@ def _ingest_archived_staged_presets(
         except ValueError:
             skipped_reasons["invalid_symbol"] += 1
             continue
-        if ts_raw is None or ts_raw == "":
+        if (ts_raw is None or ts_raw == "") and ts_ns_raw is None:
             skipped_reasons["missing_timestamp"] += 1
             continue
         try:
-            alert_ts = _parse_utc_dt(ts_raw, field_name="archive.staged_at_utc")
+            if ts_ns_raw is not None:
+                alert_ts, alert_ts_ns = _parse_exact_utc_dt_and_ns(
+                    ts_raw,
+                    field_name="archive.staged_at_utc",
+                    explicit_ns=ts_ns_raw,
+                )
+            else:
+                alert_ts, alert_ts_ns = _parse_utc_dt_and_ns(
+                    ts_raw, field_name="archive.staged_at_utc"
+                )
         except CausalGuardViolationError:
             skipped_reasons["invalid_timestamp"] += 1
             continue
@@ -4338,6 +4519,7 @@ def _ingest_archived_staged_presets(
                 raw_symbol=raw_sym,
                 raw_side=item.get("side"),
                 alert_ts_utc=alert_ts,
+                alert_ts_ns=alert_ts_ns,
                 raw_entry_price=item.get("trigger_price"),
                 raw_stop_price=item.get("stop_price"),
                 source="staged_tv_presets_archive",
@@ -4408,13 +4590,15 @@ def _ingest_grand_rank_alerts(
         alerts_list = []
         schema_drift = "ALERTS_NOT_LIST"
 
-    outer_gen_ts: datetime | None = None
+    outer_gen_ns: int | None = None
     outer_gen_raw = payload.get("generated_at_utc")
     if outer_gen_raw is not None and outer_gen_raw != "":
         try:
-            outer_gen_ts = _parse_utc_dt(outer_gen_raw, field_name="grand_rank.generated_at_utc")
+            _, outer_gen_ns = _parse_utc_dt_and_ns(
+                outer_gen_raw, field_name="grand_rank.generated_at_utc"
+            )
         except CausalGuardViolationError:
-            outer_gen_ts = None
+            outer_gen_ns = None
 
     out: list[AlertEventRecord] = []
     skipped_reasons: dict[str, int] = defaultdict(int)
@@ -4438,23 +4622,33 @@ def _ingest_grand_rank_alerts(
             skipped_reasons["invalid_symbol"] += 1
             continue
 
-        ts_raw = (
-            inner_map.get("staged_at_utc")
-            or inner_map.get("ts_utc_ms")
-            or inner_map.get("alert_ts_utc")
-            or item.get("staged_at_utc")
-            or item.get("alert_ts_utc")
-        )
-        if ts_raw is None or ts_raw == "":
+        ts_raw = _first_non_none(inner_map, ("staged_at_utc", "ts_utc_ms", "alert_ts_utc"))
+        if ts_raw is None:
+            ts_raw = _first_non_none(item, ("staged_at_utc", "alert_ts_utc"))
+        ts_ns_raw = _first_non_none(inner_map, ("staged_at_ns", "alert_ts_ns"))
+        if ts_ns_raw is None:
+            ts_ns_raw = _first_non_none(item, ("staged_at_ns", "alert_ts_ns"))
+        if (ts_raw is None or ts_raw == "") and ts_ns_raw is None:
             skipped_reasons["missing_timestamp"] += 1
             continue
         try:
-            alert_ts = _parse_utc_dt(ts_raw, field_name="grand_rank.alert_ts_utc")
+            if ts_ns_raw is not None:
+                alert_ts, alert_ts_ns = _parse_exact_utc_dt_and_ns(
+                    ts_raw,
+                    field_name="grand_rank.alert_ts_utc",
+                    explicit_ns=ts_ns_raw,
+                )
+            else:
+                alert_ts, alert_ts_ns = _parse_utc_dt_and_ns(
+                    ts_raw, field_name="grand_rank.alert_ts_utc"
+                )
         except CausalGuardViolationError:
             skipped_reasons["invalid_timestamp"] += 1
             continue
 
-        fallback_key = f"{sym}|{item.get('alert_type')}|{_format_utc(alert_ts)}|{idx}"
+        fallback_key = (
+            f"{sym}|{item.get('alert_type')}|{_format_utc_exact(alert_ts, alert_ts_ns)}|{idx}"
+        )
         fallback_id = f"gr_{hashlib.sha256(fallback_key.encode('utf-8')).hexdigest()[:16]}"
         alert_id = _resolve_alert_id(
             inner_map.get("alert_id")
@@ -4464,8 +4658,8 @@ def _ingest_grand_rank_alerts(
         )
 
         # Prefer alert-time inner payload over outer wrapper for ALL wrapper fields;
-        # fall back to outer wrapper ONLY when outer generated_at_utc <= alert_ts.
-        outer_is_causal = outer_gen_ts is not None and outer_gen_ts <= alert_ts
+        # fall back to outer wrapper ONLY when outer generated_at_ns <= alert_ts_ns.
+        outer_is_causal = outer_gen_ns is not None and outer_gen_ns <= alert_ts_ns
 
         raw_entry = (
             inner_map.get("trigger_price")
@@ -4554,6 +4748,7 @@ def _ingest_grand_rank_alerts(
                 raw_symbol=raw_sym,
                 raw_side=raw_side,
                 alert_ts_utc=alert_ts,
+                alert_ts_ns=alert_ts_ns,
                 raw_entry_price=raw_entry,
                 raw_stop_price=raw_stop,
                 source="tv_grand_rank_alerts",
@@ -4738,12 +4933,22 @@ def _ingest_tv_cloud_alerts(
         except ValueError:
             skipped_reasons["invalid_symbol"] += 1
             continue
-        fired_at = evt.get("fired_at") or evt.get("alert_ts_utc")
-        if fired_at is None or fired_at == "":
+        fired_at = _first_non_none(evt, ("fired_at", "alert_ts_utc"))
+        fired_at_ns = _first_non_none(evt, ("fired_at_ns", "alert_ts_ns"))
+        if (fired_at is None or fired_at == "") and fired_at_ns is None:
             skipped_reasons["missing_timestamp"] += 1
             continue
         try:
-            alert_ts = _parse_utc_dt(fired_at, field_name="tv_cloud.fired_at")
+            if fired_at_ns is not None:
+                alert_ts, alert_ts_ns = _parse_exact_utc_dt_and_ns(
+                    fired_at,
+                    field_name="tv_cloud.fired_at",
+                    explicit_ns=fired_at_ns,
+                )
+            else:
+                alert_ts, alert_ts_ns = _parse_utc_dt_and_ns(
+                    fired_at, field_name="tv_cloud.fired_at"
+                )
         except CausalGuardViolationError:
             skipped_reasons["invalid_timestamp"] += 1
             continue
@@ -4754,7 +4959,7 @@ def _ingest_tv_cloud_alerts(
         elif evt.get("fire_id") is not None and str(evt.get("fire_id")).strip():
             alert_id = f"cloud_fire_{str(evt['fire_id']).strip()}"
         else:
-            key = f"{raw_sym}|{_format_utc(alert_ts)}|{res}|{idx}"
+            key = f"{raw_sym}|{_format_utc_exact(alert_ts, alert_ts_ns)}|{res}|{idx}"
             alert_id = f"cloud_{hashlib.sha256(key.encode('utf-8')).hexdigest()[:16]}"
 
         # Per-event side resolution: explicit side -> exact ID config match -> None (fail closed).
@@ -4786,6 +4991,7 @@ def _ingest_tv_cloud_alerts(
                 raw_symbol=raw_sym,
                 raw_side=raw_side,
                 alert_ts_utc=alert_ts,
+                alert_ts_ns=alert_ts_ns,
                 raw_entry_price=raw_entry,
                 raw_stop_price=evt.get("stop_price"),
                 source="tv_cloud_alerts_live_cache",
@@ -4893,54 +5099,9 @@ def _parse_exact_utc_dt_and_ns(
         return dt_utc, ts_ns
 
     if isinstance(value, str):
-        raw = value.strip()
-        if not raw:
-            raise CausalGuardViolationError(f"{field_name} cannot be empty")
-        match = _ISO_UTC_NS_RE.match(raw)
-        if match is not None:
-            frac = match.group("frac") or ""
-            if len(frac) > 9:
-                raise CausalGuardViolationError(
-                    f"{field_name} exceeds nanosecond precision: {value!r}"
-                )
-            tz_str = match.group("tz")
-            norm_tz = "+00:00" if tz_str in {"Z", "z"} else tz_str
-            base_iso = f"{match.group('date')}T{match.group('time')}{norm_tz}"
-            try:
-                base_dt = datetime.fromisoformat(base_iso).astimezone(UTC)
-            except (ValueError, OverflowError) as exc:
-                raise CausalGuardViolationError(
-                    f"{field_name} is not a valid ISO-8601 timestamp: {value!r}"
-                ) from exc
-            sub_ns = int(frac.ljust(9, "0")) if frac else 0
-            ts_ns = _dt_to_epoch_ns(base_dt, field_name=field_name) + sub_ns
-            if ts_ns <= 0 or ts_ns > _MAX_EPOCH_NS:
-                raise CausalGuardViolationError(f"{field_name} timestamp out of bounds: {value!r}")
-            try:
-                dt_utc = base_dt + timedelta(microseconds=sub_ns // 1_000)
-            except OverflowError as exc:
-                raise CausalGuardViolationError(
-                    f"{field_name} UTC conversion overflow: {value!r}"
-                ) from exc
-        else:
-            norm = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw
-            try:
-                parsed_dt = datetime.fromisoformat(norm)
-            except (ValueError, OverflowError) as exc:
-                raise CausalGuardViolationError(
-                    f"{field_name} is not a valid timezone-aware ISO-8601 timestamp: {value!r}"
-                ) from exc
-            if parsed_dt.tzinfo is None or parsed_dt.utcoffset() is None:
-                raise CausalGuardViolationError(
-                    f"{field_name} must be timezone-aware, got {value!r}"
-                )
-            try:
-                dt_utc = parsed_dt.astimezone(UTC)
-            except OverflowError as exc:
-                raise CausalGuardViolationError(
-                    f"{field_name} UTC conversion overflow: {value!r}"
-                ) from exc
-            ts_ns = _exact_dt_to_ns(dt_utc, field_name=field_name)
+        dt_utc, ts_ns = _parse_strict_iso_utc_dt_and_ns(value, field_name=field_name)
+        if ts_ns <= 0 or ts_ns > _MAX_EPOCH_NS:
+            raise CausalGuardViolationError(f"{field_name} timestamp out of bounds: {value!r}")
         if parsed_ns is not None and parsed_ns != ts_ns:
             raise CausalGuardViolationError(
                 f"{field_name} ({ts_ns} ns) disagrees with {field_name}_ns ({parsed_ns})"
@@ -4952,7 +5113,10 @@ def _parse_exact_utc_dt_and_ns(
 
 def _format_utc_ns(ts_ns: int) -> str:
     sec, sub_ns = divmod(ts_ns, _NS_PER_SEC)
-    base = (_EPOCH_UTC + timedelta(seconds=sec)).strftime("%Y-%m-%dT%H:%M:%S")
+    dt = _EPOCH_UTC + timedelta(seconds=sec)
+    base = (
+        f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}"
+    )
     if sub_ns == 0:
         return f"{base}+00:00"
     if sub_ns % 1_000 == 0:
@@ -4977,7 +5141,7 @@ def _load_forward_snapshots_with_meta(
     schema_drift: str | None = None
     if suffix == ".parquet":
         df = pl.read_parquet(io.BytesIO(raw_bytes))
-        raw_items = list(df.to_dicts())
+        raw_items = _polars_frame_to_dicts_preserving_ns(df)
     elif suffix == ".jsonl":
         for line in _split_jsonl_lines(raw_bytes.decode("utf-8")):
             stripped = line.strip(" \t")
@@ -5122,7 +5286,8 @@ def run_monitor_from_manifest_dir(
     grading_mode: GradingMode = DEFAULT_GRADING_MODE,
     strict_holdout_raise: bool = True,
     include_archived_presets: bool = True,
-    generated_at_utc: datetime | None = None,
+    generated_at_utc: datetime | str | int | None = None,
+    generated_at_ns: int | None = None,
     risk_kernel_path: Path | None = None,
 ) -> dict[str, Any]:
     """Read-only ingestion across TV alert & mover manifests, emitting a sealed manifest."""
@@ -5250,6 +5415,7 @@ def run_monitor_from_manifest_dir(
         grading_mode=validated_mode,
         strict_holdout_raise=strict_holdout_raise,
         generated_at_utc=generated_at_utc,
+        generated_at_ns=generated_at_ns,
         source_provenance=provenance,
         ingestion_summary=ingestion_summary,
         mover_ref_prices=None,
@@ -5380,11 +5546,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     cost_dec = _parse_optional_decimal(args.cost_bps_per_side, field_name="--cost-bps-per-side")
     if cost_dec is None or cost_dec < _ZERO:
         raise ValueError("--cost-bps-per-side must be a non-negative Decimal")
-    gen_dt = (
-        _parse_utc_dt(args.generated_at_utc, field_name="--generated-at-utc")
-        if args.generated_at_utc
-        else None
-    )
+    gen_dt: datetime | None = None
+    gen_ns: int | None = None
+    if args.generated_at_utc:
+        gen_dt, gen_ns = _parse_utc_dt_and_ns(
+            args.generated_at_utc, field_name="--generated-at-utc"
+        )
     validated_mode = _validate_grading_mode(args.grading_mode)
 
     if args.write_forward_snapshots is not None:
@@ -5468,6 +5635,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         grading_mode=validated_mode,
         include_archived_presets=not args.no_archived_presets,
         generated_at_utc=gen_dt,
+        generated_at_ns=gen_ns,
     )
     if args.out is not None:
         write_manifest_atomic(manifest, args.out)

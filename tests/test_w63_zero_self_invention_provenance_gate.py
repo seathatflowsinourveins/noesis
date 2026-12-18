@@ -16,6 +16,7 @@ import re
 import shutil
 import subprocess
 import tomllib
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -110,6 +111,107 @@ def _load_valid_adr_ids(repo_root: Path) -> set[str]:
 
 
 _BOILERPLATE_INIT_TARGETS: frozenset[str] = frozenset({"__all__", "__version__"})
+_STATIC_BUILTIN_GENERIC_NAMES: frozenset[str] = frozenset(
+    {"list", "tuple", "dict", "set", "frozenset", "type"}
+)
+_STATIC_TYPING_GENERIC_NAMES: frozenset[str] = frozenset(
+    {"Final", "Literal", "Optional", "Union", "Sequence", "Mapping", "ClassVar", "Annotated"}
+)
+_STATIC_COLLECTIONS_ABC_GENERIC_NAMES: frozenset[str] = frozenset({"Sequence", "Mapping"})
+_STATIC_BUILTIN_LEAF_TYPE_NAMES: frozenset[str] = (
+    frozenset({"str", "bytes", "int", "float", "bool", "object"}) | _STATIC_BUILTIN_GENERIC_NAMES
+)
+_STATIC_TYPING_LEAF_TYPE_NAMES: frozenset[str] = (
+    frozenset({"Any", "LiteralString", "Never", "NoReturn"}) | _STATIC_TYPING_GENERIC_NAMES
+)
+
+
+@dataclass
+class _AnnotationBindingEnv:
+    """Import/rebinding table for validating static-only annotations in boilerplate __init__.py."""
+
+    safe_modules: dict[str, str] = field(default_factory=dict)
+    safe_symbols: dict[str, tuple[str, str]] = field(default_factory=dict)
+    unsafe_names: set[str] = field(default_factory=set)
+    collections_abc_via_collections: bool = False
+    typing_star_imported: bool = False
+    collections_abc_star_imported: bool = False
+    has_unsafe_star_import: bool = False
+
+
+def _collect_boilerplate_annotation_env(body: list[ast.stmt]) -> _AnnotationBindingEnv:
+    """Record module/symbol imports across a module body, failing closed on any unsafe binding."""
+    env = _AnnotationBindingEnv()
+    for node in body:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                bound = alias.asname if alias.asname else alias.name.split(".", 1)[0]
+                if alias.name == "typing":
+                    if bound not in env.unsafe_names:
+                        env.safe_modules[bound] = "typing"
+                        env.safe_symbols.pop(bound, None)
+                elif alias.name == "collections.abc":
+                    if alias.asname is None:
+                        if "collections" not in env.unsafe_names:
+                            env.collections_abc_via_collections = True
+                    elif bound not in env.unsafe_names:
+                        env.safe_modules[bound] = "collections.abc"
+                        env.safe_symbols.pop(bound, None)
+                elif alias.name == "collections" and alias.asname is None:
+                    # Stdlib `import collections` neither exposes `collections.abc` on its own
+                    # nor shadows `collections` with a user module.
+                    continue
+                else:
+                    env.unsafe_names.add(bound)
+                    env.safe_modules.pop(bound, None)
+                    env.safe_symbols.pop(bound, None)
+                    if bound == "collections":
+                        env.collections_abc_via_collections = False
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0 and node.module == "typing":
+                for alias in node.names:
+                    if alias.name == "*":
+                        env.typing_star_imported = True
+                    else:
+                        bound = alias.asname or alias.name
+                        if bound not in env.unsafe_names:
+                            env.safe_symbols[bound] = ("typing", alias.name)
+                            env.safe_modules.pop(bound, None)
+            elif node.level == 0 and node.module == "collections.abc":
+                for alias in node.names:
+                    if alias.name == "*":
+                        env.collections_abc_star_imported = True
+                    else:
+                        bound = alias.asname or alias.name
+                        if bound not in env.unsafe_names:
+                            env.safe_symbols[bound] = ("collections.abc", alias.name)
+                            env.safe_modules.pop(bound, None)
+            elif node.level == 0 and node.module == "collections":
+                for alias in node.names:
+                    if alias.name == "*":
+                        env.has_unsafe_star_import = True
+                    elif alias.name == "abc":
+                        bound = alias.asname or "abc"
+                        if bound not in env.unsafe_names:
+                            env.safe_modules[bound] = "collections.abc"
+                            env.safe_symbols.pop(bound, None)
+                    else:
+                        bound = alias.asname or alias.name
+                        env.unsafe_names.add(bound)
+                        env.safe_modules.pop(bound, None)
+                        env.safe_symbols.pop(bound, None)
+            else:
+                for alias in node.names:
+                    if alias.name == "*":
+                        env.has_unsafe_star_import = True
+                    else:
+                        bound = alias.asname or alias.name
+                        env.unsafe_names.add(bound)
+                        env.safe_modules.pop(bound, None)
+                        env.safe_symbols.pop(bound, None)
+                        if bound == "collections":
+                            env.collections_abc_via_collections = False
+    return env
 
 
 def _is_static_literal_value(node: ast.expr) -> bool:
@@ -121,31 +223,106 @@ def _is_static_literal_value(node: ast.expr) -> bool:
     return False
 
 
-def _is_static_dotted_name(node: ast.expr) -> bool:
-    """True iff `node` is a bare identifier or dotted attribute chain rooted at `ast.Name`."""
-    if isinstance(node, ast.Name):
+def _is_allowed_annotation_name(
+    name: str,
+    env: _AnnotationBindingEnv,
+    *,
+    generic_only: bool,
+) -> bool:
+    """True iff bare `name` resolves cleanly to a whitelisted builtin/typing generic or type."""
+    if env.has_unsafe_star_import or name in env.unsafe_names or name in env.safe_modules:
+        return False
+    if name in env.safe_symbols:
+        mod, orig = env.safe_symbols[name]
+        if mod == "typing":
+            allowed = (
+                _STATIC_TYPING_GENERIC_NAMES if generic_only else _STATIC_TYPING_LEAF_TYPE_NAMES
+            )
+            return orig in allowed
+        if mod == "collections.abc":
+            return orig in _STATIC_COLLECTIONS_ABC_GENERIC_NAMES
+        return False
+    if env.typing_star_imported:
+        allowed_typing = (
+            _STATIC_TYPING_GENERIC_NAMES if generic_only else _STATIC_TYPING_LEAF_TYPE_NAMES
+        )
+        if name in allowed_typing:
+            return True
+    if env.collections_abc_star_imported and name in _STATIC_COLLECTIONS_ABC_GENERIC_NAMES:
         return True
-    if isinstance(node, ast.Attribute):
-        return _is_static_dotted_name(node.value)
+    allowed_builtins = (
+        _STATIC_BUILTIN_GENERIC_NAMES if generic_only else _STATIC_BUILTIN_LEAF_TYPE_NAMES
+    )
+    return name in allowed_builtins
+
+
+def _is_allowed_annotation_attr(
+    node: ast.Attribute,
+    env: _AnnotationBindingEnv,
+    *,
+    generic_only: bool,
+) -> bool:
+    """True iff dotted attribute resolves strictly to `typing.<X>` or `collections.abc.<X>`."""
+    if env.has_unsafe_star_import:
+        return False
+    if isinstance(node.value, ast.Name):
+        mod_alias = node.value.id
+        if mod_alias in env.unsafe_names:
+            return False
+        mod_name = env.safe_modules.get(mod_alias)
+        if mod_name == "typing":
+            allowed = (
+                _STATIC_TYPING_GENERIC_NAMES if generic_only else _STATIC_TYPING_LEAF_TYPE_NAMES
+            )
+            return node.attr in allowed
+        if mod_name == "collections.abc":
+            return node.attr in _STATIC_COLLECTIONS_ABC_GENERIC_NAMES
+        return False
+    if (
+        isinstance(node.value, ast.Attribute)
+        and isinstance(node.value.value, ast.Name)
+        and node.value.value.id == "collections"
+        and node.value.attr == "abc"
+    ):
+        if "collections" in env.unsafe_names or not env.collections_abc_via_collections:
+            return False
+        return node.attr in _STATIC_COLLECTIONS_ABC_GENERIC_NAMES
     return False
 
 
-def _is_static_annotation(node: ast.expr) -> bool:
-    """True iff `node` is a purely static type annotation with no executable AST nodes."""
-    if isinstance(node, (ast.Name, ast.Constant)):
+def _is_static_annotation(
+    node: ast.expr,
+    env: _AnnotationBindingEnv,
+    *,
+    allow_collection: bool = False,
+) -> bool:
+    """True iff `node` is a strictly static builtin/typing annotation with no executable AST."""
+    if isinstance(node, ast.Constant):
         return True
+    if isinstance(node, ast.Name):
+        return _is_allowed_annotation_name(node.id, env, generic_only=False)
     if isinstance(node, ast.Attribute):
-        return _is_static_dotted_name(node)
+        return _is_allowed_annotation_attr(node, env, generic_only=False)
     if isinstance(node, ast.Subscript):
-        return _is_static_dotted_name(node.value) and _is_static_annotation(node.slice)
-    if isinstance(node, (ast.Tuple, ast.List)):
-        return all(_is_static_annotation(elt) for elt in node.elts)
+        if isinstance(node.value, ast.Name):
+            base_ok = _is_allowed_annotation_name(node.value.id, env, generic_only=True)
+        elif isinstance(node.value, ast.Attribute):
+            base_ok = _is_allowed_annotation_attr(node.value, env, generic_only=True)
+        else:
+            base_ok = False
+        return base_ok and _is_static_annotation(node.slice, env, allow_collection=True)
+    if allow_collection and isinstance(node, (ast.Tuple, ast.List)):
+        return all(_is_static_annotation(elt, env, allow_collection=True) for elt in node.elts)
     if isinstance(node, ast.BinOp):
-        return (
-            isinstance(node.op, ast.BitOr)
-            and _is_static_annotation(node.left)
-            and _is_static_annotation(node.right)
+        if not isinstance(node.op, ast.BitOr):
+            return False
+        left_ok = (isinstance(node.left, ast.Constant) and node.left.value is None) or (
+            not isinstance(node.left, ast.Constant) and _is_static_annotation(node.left, env)
         )
+        right_ok = (isinstance(node.right, ast.Constant) and node.right.value is None) or (
+            not isinstance(node.right, ast.Constant) and _is_static_annotation(node.right, env)
+        )
+        return left_ok and right_ok
     return False
 
 
@@ -157,6 +334,7 @@ def _is_boilerplate_init_py(path: Path) -> bool:
         tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     except (SyntaxError, OSError, UnicodeDecodeError):
         return False
+    annotation_env = _collect_boilerplate_annotation_env(tree.body)
     for node in tree.body:
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             continue
@@ -179,7 +357,7 @@ def _is_boilerplate_init_py(path: Path) -> bool:
             )
             if (
                 target_ok
-                and _is_static_annotation(node.annotation)
+                and _is_static_annotation(node.annotation, annotation_env)
                 and (node.value is None or _is_static_literal_value(node.value))
             ):
                 continue
@@ -209,23 +387,23 @@ def discover_tracked_provenance_files(repo_root: Path) -> list[str]:
             *PROVENANCE_ROOTS,
         ],
         capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="surrogateescape",
+        text=False,
         check=False,
         env=_clean_git_env(),
     )
+    stderr_text = proc.stderr.decode("utf-8", errors="replace").strip()
     _require(
         proc.returncode == 0,
-        f"git ls-files failed (rc={proc.returncode}): {proc.stderr.strip()}",
+        f"git ls-files failed (rc={proc.returncode}): {stderr_text}",
     )
 
     governed: list[str] = []
-    # NUL-delimited (`-z`) output is never C-quoted, so non-ASCII / special-character
-    # paths (e.g. `scripts/café.py`) are discovered verbatim instead of as `"...\303\251..."`.
-    for rel in proc.stdout.split("\x00"):
-        if not rel:
+    # Raw NUL-delimited (`-z`) bytes avoid both git C-quoting and Python universal-newline
+    # translation (`\r` -> `\n`), keeping non-ASCII and `\r` vs `\n` paths verbatim & distinct.
+    for raw_rel in proc.stdout.split(b"\x00"):
+        if not raw_rel:
             continue
+        rel = raw_rel.decode("utf-8", errors="surrogateescape")
         if not rel.lower().endswith(PROVENANCE_SUFFIXES):
             continue
         if Path(rel).name == "__init__.py" and _is_boilerplate_init_py(repo_root / rel):
@@ -552,13 +730,163 @@ def _collect_workflow_run_scripts(node: Any, out: list[str]) -> None:
             _collect_workflow_run_scripts(item, out)
 
 
+_SHELL_WORD_DELIMITERS: frozenset[str] = frozenset(" \t\r\n;|&()<>`")
+
+
+def _tokenize_shell_words(script: str) -> list[str]:
+    """Tokenize a POSIX shell script into words, stripping `#` comments ONLY outside quotes.
+
+    Preserves quoted `#` inside single quotes (`'...'`, where backslashes are literal),
+    ANSI-C quotes (`$'...'`), and double quotes (`"..."`, including backslash escapes and
+    nested `$(...)` command substitutions), as well as escaped `\\#`, mid-word `#`, and
+    line continuations outside single quotes and comments.
+    """
+    words: list[str] = []
+    current: list[str] = []
+    has_word = False
+    quote: str | None = None
+    cmdsub_stack: list[tuple[str | None, int]] = []
+
+    def _flush() -> None:
+        nonlocal has_word
+        if has_word:
+            if current:
+                words.append("".join(current))
+                current.clear()
+            has_word = False
+
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+
+        if quote == "'":
+            if ch == "'":
+                quote = None
+            else:
+                current.append(ch)
+            i += 1
+            continue
+
+        if quote == "$'":
+            if ch == "'":
+                quote = None
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < n:
+                current.append(script[i + 1])
+                i += 2
+                continue
+            current.append(ch)
+            i += 1
+            continue
+
+        if quote == '"':
+            if ch == '"':
+                quote = None
+                i += 1
+                continue
+            if ch == "\\":
+                if i + 1 < n and script[i + 1] == "\n":
+                    i += 2
+                    continue
+                if i + 2 < n and script[i + 1] == "\r" and script[i + 2] == "\n":
+                    i += 3
+                    continue
+                if i + 1 < n and script[i + 1] in ('"', "\\", "$", "`"):
+                    current.append(script[i + 1])
+                    i += 2
+                    continue
+                current.append(ch)
+                i += 1
+                continue
+            if ch == "$" and i + 1 < n and script[i + 1] == "(":
+                _flush()
+                cmdsub_stack.append((quote, 1))
+                quote = None
+                i += 2
+                continue
+            current.append(ch)
+            i += 1
+            continue
+
+        if ch == "\\":
+            if i + 1 < n and script[i + 1] == "\n":
+                i += 2
+                continue
+            if i + 2 < n and script[i + 1] == "\r" and script[i + 2] == "\n":
+                i += 3
+                continue
+            if i + 1 < n:
+                current.append(script[i + 1])
+                has_word = True
+                i += 2
+                continue
+            current.append(ch)
+            has_word = True
+            i += 1
+            continue
+
+        if ch == "#" and not has_word:
+            i += 1
+            while i < n and script[i] != "\n":
+                i += 1
+            continue
+
+        if ch == "$" and i + 1 < n and script[i + 1] == "'":
+            quote = "$'"
+            has_word = True
+            i += 2
+            continue
+
+        if ch == "'":
+            quote = "'"
+            has_word = True
+            i += 1
+            continue
+
+        if ch == '"':
+            quote = '"'
+            has_word = True
+            i += 1
+            continue
+
+        if cmdsub_stack:
+            if ch == "(":
+                _flush()
+                saved_q, depth = cmdsub_stack[-1]
+                cmdsub_stack[-1] = (saved_q, depth + 1)
+                i += 1
+                continue
+            if ch == ")":
+                _flush()
+                saved_q, depth = cmdsub_stack[-1]
+                if depth <= 1:
+                    cmdsub_stack.pop()
+                    quote = saved_q
+                    has_word = True
+                else:
+                    cmdsub_stack[-1] = (saved_q, depth - 1)
+                i += 1
+                continue
+
+        if ch in _SHELL_WORD_DELIMITERS:
+            _flush()
+            i += 1
+            continue
+
+        current.append(ch)
+        has_word = True
+        i += 1
+
+    _flush()
+    return words
+
+
 def _extract_workflow_run_tokens(script: str) -> set[str]:
     """Extract normalized package/CLI tokens referenced inside a workflow `run:` script."""
     tokens: set[str] = set()
-    joined = re.sub(r"\\\r?\n", " ", script)
-    # Strip POSIX shell comments (only `#` at line start or preceded by horizontal whitespace).
-    no_comments = re.sub(r"(?m)(?:^|(?<=[ \t]))#[^\n]*", "", joined)
-    raw_words = re.split(r"[\s;|&()<>`\"']+", no_comments)
+    shell_words = _tokenize_shell_words(script)
 
     def _add_candidate(raw: str) -> None:
         cand = raw.strip()
@@ -590,9 +918,9 @@ def _extract_workflow_run_tokens(script: str) -> set[str]:
             for item in raw.split(","):
                 _add_candidate(item)
 
-    for word in raw_words:
+    def _scan_word(word: str) -> None:
         if not word:
-            continue
+            return
         _add_word_and_parts(word)
         if "=" in word:
             _add_word_and_parts(word.split("=", 1)[1])
@@ -600,6 +928,16 @@ def _extract_workflow_run_tokens(script: str) -> set[str]:
         if "#egg=" in word.lower():
             egg_part = re.split(r"#egg=", word, maxsplit=1, flags=re.IGNORECASE)[1]
             _add_word_and_parts(egg_part.split("&", 1)[0])
+
+    for word in shell_words:
+        _scan_word(word)
+        for subword in re.split(r"[\s;|&()<>`\"']+", word):
+            if subword and subword != word:
+                _scan_word(subword)
+        if any(ch in word for ch in ("'", '"', "\\")):
+            for nested_word in _tokenize_shell_words(word):
+                if nested_word and nested_word != word:
+                    _scan_word(nested_word)
     return tokens
 
 
@@ -1422,3 +1760,287 @@ def test_w7_r6_p2_5_base_debt_register_retrieval_failure_fails_closed(
         mp.setattr(f"{__name__}._load_base_debt_register", lambda _root: None)
         with pytest.raises(AssertionError, match="Base debt register"):
             test_w63_live_repo_zero_self_invention_provenance_gate_passes()
+
+
+def test_w7_r7_p1_d_boilerplate_init_blocks_arbitrary_subscripts_and_shadowed_typing(
+    tmp_path: Path,
+) -> None:
+    """P1-D: __init__.py boilerplate rejects arbitrary/shadowed subscripts and user names."""
+    adversarial_cases = {
+        "bare_probe_subscript": "__all__: Probe[42] = []\n",
+        "imported_probe_subscript": "from evil import Probe\n__all__: Probe[42] = []\n",
+        "shadowed_final_import": "from evil import Final\n__all__: Final[list[str]] = []\n",
+        "shadowed_final_with_future": (
+            "from __future__ import annotations\n"
+            "from evil import Final\n"
+            "__all__: Final[list[str]] = []\n"
+        ),
+        "shadowed_typing_module": (
+            "import evil as typing\n__all__: typing.Final[list[str]] = []\n"
+        ),
+        "relative_typing_import": "from .typing import Final\n__all__: Final[list[str]] = []\n",
+        "shadowed_builtin_list": "from evil import list\n__all__: list[str] = []\n",
+        "shadowed_builtin_str_in_slice": "from evil import str\n__all__: list[str] = []\n",
+        "shadowed_builtin_str_in_union": ("from evil import str\n__version__: str | None = None\n"),
+        "user_name_in_slice": "from evil import Probe\n__all__: list[Probe] = []\n",
+        "user_name_bare_annotation": 'from evil import Probe\n__version__: Probe = "1"\n',
+        "user_name_in_union": "from evil import Probe\n__version__: Probe | None = None\n",
+        "unsafe_star_import_shadowing": "from evil import *\n__all__: list[str] = []\n",
+        "typing_non_generic_aliased_to_final": (
+            "from typing import cast as Final\n__all__: Final[list[str]] = []\n"
+        ),
+        "call_inside_typing_final_slice": (
+            "from typing import Final\n__all__: Final[run()] = []\n"
+        ),
+        "nested_probe_inside_typing_final": (
+            "from typing import Final\n__all__: Final[Probe[42]] = []\n"
+        ),
+        "chained_subscript_on_generic": (
+            "from typing import Final\n__all__: Final[list[str]][0] = []\n"
+        ),
+        "shadowed_collections_module": (
+            "import evil as collections\n__all__: collections.abc.Sequence[str] = ()\n"
+        ),
+        "unimported_final_fails_closed": '__all__: Final[list[str]] = ["a"]\n',
+        "slice_node_inside_builtin_subscript": "__all__: list[1:2] = []\n",
+        "unimported_typing_attr_fails_closed": '__all__: typing.Final[list[str]] = ["a"]\n',
+    }
+    for case_name, source in adversarial_cases.items():
+        init_path = tmp_path / "neg" / case_name / "__init__.py"
+        init_path.parent.mkdir(parents=True, exist_ok=True)
+        init_path.write_text(source, encoding="utf-8")
+        _require(
+            not _is_boilerplate_init_py(init_path),
+            f"P1-D bypass: {case_name} ({source!r}) falsely treated as boilerplate",
+        )
+
+    positive_cases = {
+        "typing_final_list_str": 'from typing import Final\n__all__: Final[list[str]] = ["a"]\n',
+        "typing_module_final_tuple": (
+            "import typing\n__all__: typing.Final[tuple[str, ...]] = ('a', 'b')\n"
+        ),
+        "collections_abc_from_import": (
+            'from collections.abc import Sequence\n__all__: Sequence[str] = ("a",)\n'
+        ),
+        "collections_abc_dotted": (
+            'import collections.abc\n__all__: collections.abc.Sequence[str] = ("a",)\n'
+        ),
+        "typing_annotated_literal": (
+            "from typing import Annotated, Literal\n"
+            '__version__: Annotated[Literal["1.0.0"], "semver"] = "1.0.0"\n'
+        ),
+        "typing_optional_str": "from typing import Optional\n__version__: Optional[str] = None\n",
+    }
+    for case_name, source in positive_cases.items():
+        init_path = tmp_path / "pos" / case_name / "__init__.py"
+        init_path.parent.mkdir(parents=True, exist_ok=True)
+        init_path.write_text(source, encoding="utf-8")
+        _require(
+            _is_boilerplate_init_py(init_path),
+            f"P1-D false positive: valid static boilerplate {case_name} rejected",
+        )
+
+    # End-to-end discovery + provenance coverage check for P1-D counterexamples.
+    repo = tmp_path / "repo_p1_d"
+    repo.mkdir()
+    probe_rel = "evals/probe_sub/__init__.py"
+    evil_final_rel = "scripts/evil_final/__init__.py"
+    valid_final_rel = "src/valid_final/__init__.py"
+    for rel, body in (
+        (probe_rel, "from evil import Probe\n__all__: Probe[42] = []\n"),
+        (evil_final_rel, "from evil import Final\n__all__: Final[list[str]] = []\n"),
+        (valid_final_rel, 'from typing import Final\n__all__: Final[list[str]] = ["a"]\n'),
+    ):
+        p = repo / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(body, encoding="utf-8")
+
+    git_exe = _init_git_repo(repo)
+    subprocess.run([git_exe, "-C", str(repo), "add", "."], check=True, env=_clean_git_env())
+
+    discovered = discover_tracked_provenance_files(repo)
+    _require(probe_rel in discovered, f"Probe[42] __init__.py missed: {discovered}")
+    _require(evil_final_rel in discovered, f"evil Final __init__.py missed: {discovered}")
+    _require(
+        valid_final_rel not in discovered,
+        f"Valid typing.Final boilerplate __init__.py not exempt: {discovered}",
+    )
+
+    upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    valid_adrs = _load_valid_adr_ids(REPO_ROOT)
+    cov_errors = validate_provenance_coverage(discovered, upstream_doc, valid_adrs)
+    _require(f"unmapped_tracked_file:{probe_rel}" in cov_errors, str(cov_errors))
+    _require(f"unmapped_tracked_file:{evil_final_rel}" in cov_errors, str(cov_errors))
+
+
+def test_w7_r7_p1_e_workflow_run_firewall_does_not_truncate_at_quoted_hash() -> None:
+    """P1-E: quoted/escaped `#` in workflow `run:` MUST NOT hide firewalled commands."""
+    upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    clean_pyproject = '[project]\nname = "demo"\ndependencies = ["pydantic>=2.0"]\n'
+    clean_uv_lock = 'version = 1\n\n[[package]]\nname = "pydantic"\nversion = "2.14.4"\n'
+
+    # Direct tokenizer checks on primary P1-E counterexamples.
+    _require(
+        "pr-agent" in _extract_workflow_run_tokens("echo 'x # y'; uvx pr-agent"),
+        "Single-quoted `#` hid `uvx pr-agent`",
+    )
+    _require(
+        "pr-agent" in _extract_workflow_run_tokens('echo "a # b" && uvx pr-agent'),
+        "Double-quoted `#` hid `uvx pr-agent`",
+    )
+
+    adversarial_workflows = (
+        (
+            "single-quoted-hash-block.yml",
+            "steps:\n  - run: |\n      echo 'x # y'; uvx pr-agent\n",
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "single-quoted-hash-inline.yml",
+            "steps:\n  - run: \"echo 'x # y'; uvx pr-agent\"\n",
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "double-quoted-hash.yml",
+            'steps:\n  - run: |\n      echo "a # b" && uvx pr-agent\n',
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "escaped-dquote-before-hash.yml",
+            'steps:\n  - run: |\n      echo "a \\" # b" && uvx pr-agent\n',
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "nested-cmdsub-dquote-hash.yml",
+            'steps:\n  - run: |\n      echo "x $(echo "a # b") # y" && uvx pr-agent\n',
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "escaped-unquoted-hash.yml",
+            "steps:\n  - run: |\n      echo \\# ; uvx pr-agent\n",
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "ansi-c-quoted-hash.yml",
+            "steps:\n  - run: |\n      echo $'a \\' # b'; uvx pr-agent\n",
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "comment-trailing-backslash.yml",
+            "steps:\n  - run: |\n      # innocent comment \\\n      uvx pr-agent\n",
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "egg-fragment-hash.yml",
+            (
+                "steps:\n  - run: |\n"
+                "      pip install git+https://example.com/org/repo.git#egg=pr-agent\n"
+            ),
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "param-expansion-hash.yml",
+            "steps:\n  - run: |\n      echo ${foo#bar} && uvx pr-agent\n",
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "quote-concat-token.yml",
+            'steps:\n  - run: |\n      uvx pr"-"agent\n',
+            "The-PR-Agent/pr-agent",
+        ),
+        (
+            "line-continuation-split-token.yml",
+            "steps:\n  - run: |\n      uvx pr-\\\nagent\n",
+            "The-PR-Agent/pr-agent",
+        ),
+    )
+    for wf_name, wf_body, expected_slug in adversarial_workflows:
+        errs = validate_pr_review_ecosystem_firewall(
+            upstream_doc,
+            clean_pyproject,
+            clean_uv_lock,
+            workflow_texts={wf_name: wf_body},
+        )
+        _require(
+            f"firewalled_pr_review_framework_in_workflow:{wf_name}:{expected_slug}" in errs,
+            f"P1-E bypass in {wf_name}: expected firewall hit for {expected_slug}, got {errs}",
+        )
+
+    # Real comments AFTER balanced quotes (including escaped trailing backslash) still strip.
+    benign_workflows = {
+        "trailing-comment-after-dquote.yml": (
+            'steps:\n  - run: |\n      echo "a # b" # uvx pr-agent is banned\n'
+        ),
+        "trailing-comment-after-squote.yml": (
+            "steps:\n  - run: |\n      echo 'x # y' # uvx pr-agent is banned\n"
+        ),
+        "escaped-backslash-closes-dquote.yml": (
+            'steps:\n  - run: |\n      echo "a \\\\" # uvx pr-agent is banned\n'
+        ),
+    }
+    errs_benign = validate_pr_review_ecosystem_firewall(
+        upstream_doc,
+        clean_pyproject,
+        clean_uv_lock,
+        workflow_texts=benign_workflows,
+    )
+    _require(errs_benign == [], f"Benign commented workflows falsely flagged: {errs_benign}")
+
+
+def test_w7_r7_p2_c_git_ls_files_raw_bytes_preserves_cr_vs_lf_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P2-C: git ls-files -z runs in raw bytes mode so `\\r` and `\\n` paths stay distinct."""
+    observed_kwargs: dict[str, Any] = {}
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        observed_kwargs.clear()
+        observed_kwargs.update(kwargs)
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=0,
+            stdout=b"scripts/a\rb.py\x00scripts/a\nb.py\x00scripts/raw_\xff.py\x00",
+            stderr=b"",
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "run", _fake_run)
+        discovered = discover_tracked_provenance_files(tmp_path)
+
+    _require(
+        observed_kwargs.get("text") is False,
+        f"Expected text=False for raw bytes git ls-files -z, got: {observed_kwargs}",
+    )
+    _require(
+        "encoding" not in observed_kwargs and "errors" not in observed_kwargs,
+        f"encoding/errors must not be passed with text=False: {observed_kwargs}",
+    )
+    _require(
+        "universal_newlines" not in observed_kwargs,
+        f"universal_newlines must not be passed: {observed_kwargs}",
+    )
+    _require(
+        discovered == ["scripts/a\nb.py", "scripts/a\rb.py", "scripts/raw_\udcff.py"],
+        f"Expected distinct LF/CR/surrogate paths, got: {discovered!r}",
+    )
+
+    upstream_doc = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+    valid_adrs = _load_valid_adr_ids(REPO_ROOT)
+    cov_errors = validate_provenance_coverage(discovered, upstream_doc, valid_adrs)
+    _require("unmapped_tracked_file:scripts/a\rb.py" in cov_errors, str(cov_errors))
+    _require("unmapped_tracked_file:scripts/a\nb.py" in cov_errors, str(cov_errors))
+    _require("unmapped_tracked_file:scripts/raw_\udcff.py" in cov_errors, str(cov_errors))
+
+    # Non-zero exit with raw bytes stderr fails closed with clean decoded message.
+    def _fake_fail_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[bytes]:
+        return subprocess.CompletedProcess(
+            args=cmd,
+            returncode=128,
+            stdout=b"",
+            stderr=b"fatal: not a git repository\xff\n",
+        )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(subprocess, "run", _fake_fail_run)
+        with pytest.raises(AssertionError, match=r"git ls-files failed \(rc=128\)"):
+            discover_tracked_provenance_files(tmp_path)
