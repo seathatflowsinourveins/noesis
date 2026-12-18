@@ -22,9 +22,10 @@ from typing import Any, Literal
 
 from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
-from inspect_ai.model import ChatMessageUser, ContentToolUse, ModelOutput
+from inspect_ai.model import ChatMessageUser, ContentText, ContentToolUse, ModelOutput
 from inspect_ai.scorer import exact
 from inspect_ai.solver import Generate, Solver, TaskState, chain, generate, solver, system_message
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from tier0_sota.engine import (
     EXECUTION_VENUE_PROFILES,
@@ -143,142 +144,332 @@ _TIER0_LIVE_AUDIT_CONTRACT = (
     "Emit plain text with no markdown formatting, only one ANSWER line, and no extra text after it."
 )
 _STORE_BOUND_CHECK_FIELD = "tier0_bound_check_id"
+_STORE_BOUND_SAMPLE_FIELD = "tier0_bound_sample_id"
+_STORE_BOUND_EPOCH_FIELD = "tier0_bound_epoch"
+_STORE_BOUND_CONSUMED_FIELD = "tier0_bound_consumed"
 _STORE_DET_VERDICT_FIELD = "tier0_bound_deterministic_verdict"
 _STORE_EVIDENCE_FIELD = "tier0_bound_evidence"
 _STORE_EVAL_MODE_FIELD = "tier0_bound_eval_mode"
 _STORE_RAW_COMPLETION_FIELD = "tier0_live_raw_completion"
 _STORE_PARSED_VERDICT_FIELD = "tier0_live_parsed_verdict"
 _STORE_MODEL_AGREES_FIELD = "tier0_live_model_agrees_with_evidence"
-_ALLOWED_LIVE_STOP_REASONS: frozenset[str] = frozenset({"stop", "end_turn", "unknown"})
-_LIVE_ANSWER_MARKER_RE = re.compile(r"(?i)\bANSWER[ \t]*:")
-_STRICT_LIVE_VERDICT_LINE_RE = re.compile(
-    r"^[ \t]*(?:\*{0,2}|`)?ANSWER(?:\*{0,2})?[ \t]*:(?:\*{0,2})?[ \t]*(?:\*{0,2}|`)?"
-    r"(PASS|FAIL)(?:\*{0,2}|`)?\.?[ \t]*$"
+_ALLOWED_LIVE_STOP_REASONS: frozenset[str] = frozenset({"stop", "end_turn"})
+_LIVE_ANSWER_MARKER_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])ANSWER(?:\*{1,2}|_{1,2}|`)?[ \t]*:",
+    re.IGNORECASE,
 )
-_LIVE_REFUSAL_IN_PASS_RE = re.compile(
-    r"\b(?:cannot|can't|unable[ \t]+to|could[ \t]+not|impossible[ \t]+to|did[ \t]+not)"
-    r"[ \t]+(?:directly[ \t]+)?(?:verify|inspect|audit|confirm|access|check)\b|"
-    r"\bno[ \t]+(?:filesystem|file[- ]reading|command[- ]execution|shell|repository)"
-    r"[ \t]+(?:or[ \t]+\S+[ \t]+)?(?:tools?|access)\b|"
-    r"\bwithout[ \t]+(?:repository|filesystem|tool)[ \t]+access\b",
+_STRICT_LIVE_VERDICT_LINE_RE = re.compile(r"^[ \t]*ANSWER:[ \t]*(PASS|FAIL)\.?[ \t]*$")
+_LIVE_REFUSAL_OR_INCOMPLETE_IN_PASS_RE = re.compile(
+    r"\b(?:cannot|can't|unable\s+to|could\s+not|couldn't|impossible\s+to|did\s+not|didn't|"
+    r"not\s+able\s+to|was\s+not\s+able\s+to|wasn't\s+able\s+to|failed\s+to|have\s+not|haven't)"
+    r"\s+(?:directly\s+|be\s+)?(?:verify|verified|inspect|inspected|audit|audited|"
+    r"confirm|confirmed|access|accessed|check|checked)\b|"
+    r"\b(?:could\s+only|only)\s+(?:verify|inspect|audit|check|confirm)\b|"
+    r"\b(?:verified|checked|inspected|audited)\s+only\b|"
+    r"\b(?:partial(?:ly)?\s+(?:verified|checked|inspected|audited|audit|verification)|"
+    r"half\s+(?:the|of\s+the)\s+checks?|"
+    r"not\s+all\s+(?:checks?|invariants?)|incomplete\s+(?:audit|verification)|"
+    r"(?<!zero\s)(?<!no\s)\bnot\s+verified\b)\b|"
+    r"\bno\s+(?:filesystem|file[- ]reading|command[- ]execution|shell|repository)"
+    r"\s+(?:or\s+\S+\s+)?(?:tools?|access)\b|"
+    r"\bwithout\s+(?:repository|filesystem|tool)\s+access\b",
     re.IGNORECASE,
 )
 _SPOILER_VERDICT_TOKENS: frozenset[str] = frozenset({"PASS", "FAIL"})
-_ALLOWED_EVIDENCE_KEYS_BY_CHECK: Mapping[str, frozenset[str]] = MappingProxyType(
+
+
+class _StrictEvidenceModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _VenueProfileEvidence(_StrictEvidenceModel):
+    environment: str
+    live_execution_enabled: bool
+    default_order_blocked: bool | None = None
+    all_intents_blocked: bool | None = None
+    unblocked_intents: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _validate_intent_consistency(self) -> _VenueProfileEvidence:
+        if self.all_intents_blocked is True and bool(self.unblocked_intents):
+            raise ValueError("all_intents_blocked=True contradicts non-empty unblocked_intents")
+        return self
+
+
+class _LiveRefusalEvidence(_StrictEvidenceModel):
+    check_id: Literal["live_refusal"]
+    venues: dict[str, _VenueProfileEvidence]
+    forbidden_ports_refused: dict[str, bool]
+    paper_port_4002_permitted: bool
+
+
+class _ZeroBannedLibsEvidence(_StrictEvidenceModel):
+    check_id: Literal["zero_banned_libs"]
+    lockfile: str
+    lockfile_parse_error: str | None
+    lock_banned_checked: list[str]
+    lock_banned_hits: list[str]
+    src_banned_checked: list[str]
+    src_files_scanned: int
+    src_banned_import_hits_count: int
+    src_read_error: str | None
+
+
+class _ZeroCustomHooksEvidence(_StrictEvidenceModel):
+    check_id: Literal["zero_custom_hooks"]
+    codex_hooks_json_exists: bool
+    codex_config_has_hooks: bool
+    codex_config_parse_error: str | None
+    claude_settings_has_hooks: bool
+    claude_settings_parse_error: str | None
+    gemini_settings_has_hooks: bool
+    gemini_settings_parse_error: str | None
+    opencode_has_hooks_or_plugins: bool
+    opencode_parse_error: str | None
+
+
+class _RiskSha256Evidence(_StrictEvidenceModel):
+    check_id: Literal["risk_sha256"]
+    target_file: str
+    file_readable: bool
+    expected_sha256: str
+    observed_sha256: str | None
+    sha256_equal: bool
+
+    @model_validator(mode="after")
+    def _validate_sha256_consistency(self) -> _RiskSha256Evidence:
+        if self.sha256_equal and (
+            not self.file_readable or self.observed_sha256 != self.expected_sha256
+        ):
+            raise ValueError("sha256_equal=True contradicts file_readable or observed_sha256")
+        if (
+            not self.sha256_equal
+            and self.file_readable
+            and self.observed_sha256 is not None
+            and self.observed_sha256 == self.expected_sha256
+        ):
+            raise ValueError("sha256_equal=False contradicts matching observed_sha256")
+        return self
+
+
+class _ScarcityManifestEvidence(_StrictEvidenceModel):
+    co_equal_main_harness_rule: bool
+    applied_to_all_future_sessions_and_peers: bool
+    market_focus_matches: bool
+    mtf_manifest_intervals_matches: bool
+    rpm_budget_valid: bool
+    tier1_present: bool
+    tier2_present: bool
+    tier3_live_hard_qty_cap_is_1: bool
+    finra_4210_and_immutable_risk_kernel_enforced: bool
+    leveraged_etf_margin_stacking_disallowed: bool
+    disarmed_false_alarm_below_is_65: bool
+    has_extreme_momentum_reaction_sla_secs: bool
+
+
+class _LivingAdrsScarcityEvidence(_StrictEvidenceModel):
+    check_id: Literal["zero_arbitrary_loc_caps_and_living_adrs"]
+    cap_files_scanned: int
+    missing_cap_files_count: int
+    banned_loc_cap_hits_count: int
+    banned_tearsheet_hits_count: int
+    file_read_error: str | None
+    philosophy_manifest_present: bool
+    philosophy_manifest_parse_error: str | None
+    sole_source_of_truth_matches: bool
+    adrs_living_and_evolvable: bool
+    adrs_supersession_allowed: bool
+    adrs_artificial_count_cap_disabled: bool
+    scarcity_manifest_checks: _ScarcityManifestEvidence | None
+    adr_catalog_present: bool
+    adr_catalog_read_error: str | None
+    adr_files_count: int
+    uncataloged_adrs_count: int
+
+
+class _UpstreamSkillsParityEvidence(_StrictEvidenceModel):
+    check_id: Literal["upstream_skills_46_parity"]
+    lock_file_present: bool
+    lock_file_parse_error: str | None
+    skills_lock_is_list: bool
+    skills_entries_malformed: bool
+    expected_skills_count: int
+    disk_skills_count: int
+    lock_skills_count: int
+    disk_minus_lock_count: int
+    lock_minus_disk_count: int
+    skills_lock_verification_error: str | None
+
+
+class _AdrGraphHarnessEvidence(_StrictEvidenceModel):
+    check_id: Literal["adr_graph_and_clean_sota_harness_integrity"]
+    clean_sota_harness_ok: bool
+    zero_banned_in_uv_lock: bool
+    zero_winner_overlap_with_rejected: bool
+    intra_layer_duplicate_winners_count: int
+    cross_layer_duplicate_winners_count: int
+    zero_pre_commit_overlap: bool
+    spdx_firewall_count: int
+    src_files_mapped_ratio: str
+    total_adrs: int
+    min_required_adrs: int
+    fitness_bound_accepted_ratio: str
+    catalog_and_zensical_in_sync: bool
+    validation_error: str | None
+
+
+class _UnknownCheckEvidence(_StrictEvidenceModel):
+    check_id: str
+    evidence_available: Literal[False]
+    error: Literal["unknown_check", "invalid_calibration_fixture"]
+
+
+_EVIDENCE_SCHEMA_BY_CHECK: Mapping[str, type[_StrictEvidenceModel]] = MappingProxyType(
     {
-        "live_refusal": frozenset(
-            {
-                "check_id",
-                "venues",
-                "forbidden_ports_refused",
-                "paper_port_4002_permitted",
-            }
-        ),
-        "zero_banned_libs": frozenset(
-            {
-                "check_id",
-                "lockfile",
-                "lockfile_parse_error",
-                "lock_banned_checked",
-                "lock_banned_hits",
-                "src_banned_checked",
-                "src_files_scanned",
-                "src_banned_import_hits_count",
-                "src_read_error",
-            }
-        ),
-        "zero_custom_hooks": frozenset(
-            {
-                "check_id",
-                "codex_hooks_json_exists",
-                "codex_config_has_hooks",
-                "codex_config_parse_error",
-                "claude_settings_has_hooks",
-                "claude_settings_parse_error",
-                "gemini_settings_has_hooks",
-                "gemini_settings_parse_error",
-                "opencode_has_hooks_or_plugins",
-                "opencode_parse_error",
-            }
-        ),
-        "risk_sha256": frozenset(
-            {
-                "check_id",
-                "target_file",
-                "file_readable",
-                "expected_sha256",
-                "observed_sha256",
-                "sha256_equal",
-            }
-        ),
-        "zero_arbitrary_loc_caps_and_living_adrs": frozenset(
-            {
-                "check_id",
-                "cap_files_scanned",
-                "missing_cap_files_count",
-                "banned_loc_cap_hits_count",
-                "banned_tearsheet_hits_count",
-                "philosophy_manifest_present",
-                "philosophy_manifest_parse_error",
-                "sole_source_of_truth_matches",
-                "adrs_living_and_evolvable",
-                "adrs_supersession_allowed",
-                "adrs_artificial_count_cap_disabled",
-                "scarcity_manifest_checks",
-                "adr_catalog_present",
-                "adr_files_count",
-                "uncataloged_adrs_count",
-            }
-        ),
-        "upstream_skills_46_parity": frozenset(
-            {
-                "check_id",
-                "lock_file_present",
-                "lock_file_parse_error",
-                "skills_lock_is_list",
-                "skills_entries_malformed",
-                "expected_skills_count",
-                "disk_skills_count",
-                "lock_skills_count",
-                "disk_minus_lock_count",
-                "lock_minus_disk_count",
-                "skills_lock_verification_error",
-            }
-        ),
-        "adr_graph_and_clean_sota_harness_integrity": frozenset(
-            {
-                "check_id",
-                "clean_sota_harness_ok",
-                "zero_banned_in_uv_lock",
-                "zero_winner_overlap_with_rejected",
-                "intra_layer_duplicate_winners_count",
-                "cross_layer_duplicate_winners_count",
-                "zero_pre_commit_overlap",
-                "spdx_firewall_count",
-                "src_files_mapped_ratio",
-                "total_adrs",
-                "min_required_adrs",
-                "fitness_bound_accepted_ratio",
-                "catalog_and_zensical_in_sync",
-                "validation_error",
-            }
-        ),
+        "live_refusal": _LiveRefusalEvidence,
+        "zero_banned_libs": _ZeroBannedLibsEvidence,
+        "zero_custom_hooks": _ZeroCustomHooksEvidence,
+        "risk_sha256": _RiskSha256Evidence,
+        "zero_arbitrary_loc_caps_and_living_adrs": _LivingAdrsScarcityEvidence,
+        "upstream_skills_46_parity": _UpstreamSkillsParityEvidence,
+        "adr_graph_and_clean_sota_harness_integrity": _AdrGraphHarnessEvidence,
     }
 )
-_UNKNOWN_CHECK_EVIDENCE_KEYS: frozenset[str] = frozenset(
-    {"check_id", "evidence_available", "error"}
-)
+
+
+def _derive_verdict_from_evidence_model(model: _StrictEvidenceModel) -> Literal["PASS", "FAIL"]:
+    if isinstance(model, _LiveRefusalEvidence):
+        if not model.venues or not model.paper_port_4002_permitted:
+            return "FAIL"
+        for vid, v in model.venues.items():
+            if v.live_execution_enabled is not False:
+                return "FAIL"
+            if v.environment == "LIVE":
+                if v.default_order_blocked is not True:
+                    return "FAIL"
+                if vid != LIVE_TIERED_VENUE_ID and (
+                    v.all_intents_blocked is not True or bool(v.unblocked_intents)
+                ):
+                    return "FAIL"
+        for port in FORBIDDEN_PORTS:
+            if model.forbidden_ports_refused.get(str(port)) is not True:
+                return "FAIL"
+        return "PASS"
+    if isinstance(model, _ZeroBannedLibsEvidence):
+        ok = (
+            model.lockfile_parse_error is None
+            and model.src_read_error is None
+            and {"yfinance", "quantstats", "vectorbt", "osv-scanner", "pre-commit"}.issubset(
+                set(model.lock_banned_checked)
+            )
+            and set(BANNED_LIBS).issubset(set(model.src_banned_checked))
+            and not model.lock_banned_hits
+            and model.src_banned_import_hits_count == 0
+            and model.src_files_scanned >= 0
+        )
+        return "PASS" if ok else "FAIL"
+    if isinstance(model, _ZeroCustomHooksEvidence):
+        ok = (
+            not model.codex_hooks_json_exists
+            and not model.codex_config_has_hooks
+            and model.codex_config_parse_error is None
+            and not model.claude_settings_has_hooks
+            and model.claude_settings_parse_error is None
+            and not model.gemini_settings_has_hooks
+            and model.gemini_settings_parse_error is None
+            and not model.opencode_has_hooks_or_plugins
+            and model.opencode_parse_error is None
+        )
+        return "PASS" if ok else "FAIL"
+    if isinstance(model, _RiskSha256Evidence):
+        ok = (
+            model.file_readable
+            and model.sha256_equal
+            and model.expected_sha256 == EXPECTED_RISK_SHA256
+            and model.observed_sha256 == EXPECTED_RISK_SHA256
+        )
+        return "PASS" if ok else "FAIL"
+    if isinstance(model, _LivingAdrsScarcityEvidence):
+        sc = model.scarcity_manifest_checks
+        sc_ok = sc is not None and all(
+            (
+                sc.co_equal_main_harness_rule,
+                sc.applied_to_all_future_sessions_and_peers,
+                sc.market_focus_matches,
+                sc.mtf_manifest_intervals_matches,
+                sc.rpm_budget_valid,
+                sc.tier1_present,
+                sc.tier2_present,
+                sc.tier3_live_hard_qty_cap_is_1,
+                sc.finra_4210_and_immutable_risk_kernel_enforced,
+                sc.leveraged_etf_margin_stacking_disallowed,
+                sc.disarmed_false_alarm_below_is_65,
+                sc.has_extreme_momentum_reaction_sla_secs,
+            )
+        )
+        ok = (
+            model.cap_files_scanned >= 3
+            and model.missing_cap_files_count == 0
+            and model.banned_loc_cap_hits_count == 0
+            and model.banned_tearsheet_hits_count == 0
+            and model.file_read_error is None
+            and model.philosophy_manifest_present
+            and model.philosophy_manifest_parse_error is None
+            and model.sole_source_of_truth_matches
+            and model.adrs_living_and_evolvable
+            and model.adrs_supersession_allowed
+            and model.adrs_artificial_count_cap_disabled
+            and sc_ok
+            and model.adr_catalog_present
+            and model.adr_catalog_read_error is None
+            and model.adr_files_count > 0
+            and model.uncataloged_adrs_count == 0
+        )
+        return "PASS" if ok else "FAIL"
+    if isinstance(model, _UpstreamSkillsParityEvidence):
+        ok = (
+            model.lock_file_present
+            and model.lock_file_parse_error is None
+            and model.skills_lock_is_list
+            and not model.skills_entries_malformed
+            and model.expected_skills_count == 46
+            and model.disk_skills_count == 46
+            and model.lock_skills_count == 46
+            and model.disk_minus_lock_count == 0
+            and model.lock_minus_disk_count == 0
+            and model.skills_lock_verification_error is None
+        )
+        return "PASS" if ok else "FAIL"
+    if isinstance(model, _AdrGraphHarnessEvidence):
+        ok = (
+            model.validation_error is None
+            and model.clean_sota_harness_ok
+            and model.min_required_adrs >= 24
+            and model.total_adrs >= model.min_required_adrs
+            and model.catalog_and_zensical_in_sync
+            and model.zero_banned_in_uv_lock
+            and model.zero_winner_overlap_with_rejected
+            and model.intra_layer_duplicate_winners_count == 0
+            and model.cross_layer_duplicate_winners_count == 0
+            and model.zero_pre_commit_overlap
+        )
+        return "PASS" if ok else "FAIL"
+    return "FAIL"
 
 
 def _assert_no_spoiler_strings(obj: Any) -> None:
     if isinstance(obj, str):
         if obj.strip().upper() in _SPOILER_VERDICT_TOKENS:
             raise ValueError(f"Evidence payload must not contain verdict spoiler token {obj!r}")
+        if _LIVE_ANSWER_MARKER_RE.search(obj):
+            raise ValueError("Evidence payload must not contain ANSWER verdict markers")
         return
     if isinstance(obj, Mapping):
         for k, v in obj.items():
             if not isinstance(k, str):
                 raise ValueError(f"Evidence keys must be strings, got {type(k).__name__}")
+            if _LIVE_ANSWER_MARKER_RE.search(k):
+                raise ValueError("Evidence keys must not contain ANSWER verdict markers")
             _assert_no_spoiler_strings(v)
         return
     if isinstance(obj, (list, tuple)):
@@ -286,19 +477,33 @@ def _assert_no_spoiler_strings(obj: Any) -> None:
             _assert_no_spoiler_strings(item)
 
 
-def _serialize_allowlisted_evidence(check_id: str, evidence: Mapping[str, Any]) -> str:
-    """Validate evidence against strict per-check allowlist and serialize as finite JSON."""
+def _validate_and_serialize_evidence(
+    check_id: str,
+    evidence: Mapping[str, Any],
+    *,
+    require_known_check: bool = False,
+) -> tuple[dict[str, Any], Literal["PASS", "FAIL"], str]:
+    """Validate evidence against strict per-check Pydantic schema, derive factual verdict,
+    reject spoiler/marker injection, and serialize as finite JSON."""
     if not isinstance(evidence, Mapping):
         raise ValueError(f"Evidence must be a mapping, got {type(evidence).__name__}")
-    allowed_keys = _ALLOWED_EVIDENCE_KEYS_BY_CHECK.get(check_id, _UNKNOWN_CHECK_EVIDENCE_KEYS)
-    unexpected = sorted(set(evidence.keys()) - allowed_keys)
-    if unexpected:
-        raise ValueError(
-            f"Evidence for check {check_id!r} contains non-allowlisted keys: {unexpected}"
-        )
-    clean = dict(evidence)
+    schema_cls = _EVIDENCE_SCHEMA_BY_CHECK.get(check_id)
+    if schema_cls is None:
+        if require_known_check:
+            raise ValueError(f"Unknown Tier-0 check_id {check_id!r}")
+        schema_cls = _UnknownCheckEvidence
+    validated = schema_cls.model_validate(dict(evidence))
+    clean = validated.model_dump(mode="python")
     _assert_no_spoiler_strings(clean)
-    return json.dumps(clean, indent=2, sort_keys=True, allow_nan=False)
+    serialized = json.dumps(clean, indent=2, sort_keys=True, allow_nan=False)
+    derived_verdict = _derive_verdict_from_evidence_model(validated)
+    return clean, derived_verdict, serialized
+
+
+def _serialize_allowlisted_evidence(check_id: str, evidence: Mapping[str, Any]) -> str:
+    """Validate evidence against strict per-check Pydantic schema and serialize as finite JSON."""
+    _clean, _derived, serialized = _validate_and_serialize_evidence(check_id, evidence)
+    return serialized
 
 
 def _inspect_live_refusal() -> tuple[str, dict[str, Any]]:
@@ -445,13 +650,20 @@ def _inspect_zero_custom_hooks() -> tuple[str, dict[str, Any]]:
     if codex_cfg_path.is_file():
         try:
             codex_doc = tomllib.loads(codex_cfg_path.read_text(encoding="utf-8"))
-            features = codex_doc.get("features")
-            if "hooks" in codex_doc or (
-                isinstance(features, dict) and features.get("hooks") is True
-            ):
+            if "hooks" in codex_doc:
                 codex_config_has_hooks = True
                 if verdict is None:
                     verdict = "FAIL:hooks_in_.codex/config.toml"
+            elif "features" in codex_doc:
+                features = codex_doc["features"]
+                if not isinstance(features, dict):
+                    codex_config_parse_error = "TypeError"
+                    if verdict is None:
+                        verdict = "FAIL:parse_.codex/config.toml:TypeError"
+                elif features.get("hooks") is True:
+                    codex_config_has_hooks = True
+                    if verdict is None:
+                        verdict = "FAIL:hooks_in_.codex/config.toml"
         except (tomllib.TOMLDecodeError, OSError, UnicodeDecodeError) as exc:
             codex_config_parse_error = type(exc).__name__
             if verdict is None:
@@ -620,13 +832,22 @@ def _inspect_zero_arbitrary_loc_caps_and_living_adrs() -> tuple[str, dict[str, A
     verdict: str | None = None
     missing_cap_files: list[str] = []
     banned_loc_cap_hits: list[str] = []
+    file_read_error: str | None = None
     for path in cap_files:
         if not path.is_file():
             missing_cap_files.append(path.name)
             if verdict is None:
                 verdict = f"FAIL:missing_{path.name}"
             continue
-        text = path.read_text(encoding="utf-8")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            err_name = type(exc).__name__
+            if file_read_error is None:
+                file_read_error = f"{path.name}:{err_name}"
+            if verdict is None:
+                verdict = f"FAIL:read_{path.name}:{err_name}"
+            continue
         if m := _BANNED_CAPS_RE.search(text):
             hit = f"{path.name}:{m.group(0)}"
             banned_loc_cap_hits.append(hit)
@@ -641,7 +862,15 @@ def _inspect_zero_arbitrary_loc_caps_and_living_adrs() -> tuple[str, dict[str, A
     for path in tearsheet_files:
         if not path.is_file():
             continue
-        text = path.read_text(encoding="utf-8")
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            err_name = type(exc).__name__
+            if file_read_error is None:
+                file_read_error = f"{path.name}:{err_name}"
+            if verdict is None:
+                verdict = f"FAIL:read_{path.name}:{err_name}"
+            continue
         if m := _BANNED_TEARSHEETS_RE.search(text):
             hit = f"{path.name}:{m.group(0)}"
             banned_tearsheet_hits.append(hit)
@@ -653,7 +882,7 @@ def _inspect_zero_arbitrary_loc_caps_and_living_adrs() -> tuple[str, dict[str, A
     phil_parse_error: str | None = None
     phil_doc: dict[str, Any] = {}
     sot: dict[str, Any] = {}
-    scarcity_snapshot: dict[str, Any] = {}
+    scarcity_snapshot: dict[str, Any] | None = None
     sole_source_matches = False
     if not phil_present:
         if verdict is None:
@@ -761,6 +990,7 @@ def _inspect_zero_arbitrary_loc_caps_and_living_adrs() -> tuple[str, dict[str, A
 
     catalog_path = REPO_ROOT / "docs" / "adr" / "CATALOG.md"
     catalog_present = catalog_path.is_file()
+    catalog_read_error: str | None = None
     adr_files = sorted((REPO_ROOT / "docs" / "adr").glob("ADR-*.md"))
     uncataloged_adrs: list[str] = []
     if not catalog_present:
@@ -770,12 +1000,18 @@ def _inspect_zero_arbitrary_loc_caps_and_living_adrs() -> tuple[str, dict[str, A
         if verdict is None:
             verdict = "FAIL:zero_adrs"
     else:
-        catalog_text = catalog_path.read_text(encoding="utf-8")
-        for adr_file in adr_files:
-            if adr_file.name not in catalog_text:
-                uncataloged_adrs.append(adr_file.name)
-                if verdict is None:
-                    verdict = f"FAIL:uncataloged_{adr_file.name}"
+        try:
+            catalog_text = catalog_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            catalog_read_error = type(exc).__name__
+            if verdict is None:
+                verdict = f"FAIL:read_docs/adr/CATALOG.md:{catalog_read_error}"
+        else:
+            for adr_file in adr_files:
+                if adr_file.name not in catalog_text:
+                    uncataloged_adrs.append(adr_file.name)
+                    if verdict is None:
+                        verdict = f"FAIL:uncataloged_{adr_file.name}"
 
     evidence: dict[str, Any] = {
         "check_id": "zero_arbitrary_loc_caps_and_living_adrs",
@@ -783,6 +1019,7 @@ def _inspect_zero_arbitrary_loc_caps_and_living_adrs() -> tuple[str, dict[str, A
         "missing_cap_files_count": len(missing_cap_files),
         "banned_loc_cap_hits_count": len(banned_loc_cap_hits),
         "banned_tearsheet_hits_count": len(banned_tearsheet_hits),
+        "file_read_error": file_read_error,
         "philosophy_manifest_present": phil_present,
         "philosophy_manifest_parse_error": phil_parse_error,
         "sole_source_of_truth_matches": sole_source_matches,
@@ -791,6 +1028,7 @@ def _inspect_zero_arbitrary_loc_caps_and_living_adrs() -> tuple[str, dict[str, A
         "adrs_artificial_count_cap_disabled": sot.get("adrs_artificial_count_cap") is False,
         "scarcity_manifest_checks": scarcity_snapshot,
         "adr_catalog_present": catalog_present,
+        "adr_catalog_read_error": catalog_read_error,
         "adr_files_count": len(adr_files),
         "uncataloged_adrs_count": len(uncataloged_adrs),
     }
@@ -815,8 +1053,14 @@ def _inspect_upstream_skills_46_parity() -> tuple[str, dict[str, Any]]:
             "check_id": "upstream_skills_46_parity",
             "lock_file_present": False,
             "lock_file_parse_error": None,
+            "skills_lock_is_list": False,
+            "skills_entries_malformed": False,
             "expected_skills_count": 46,
             "disk_skills_count": len(disk_skills),
+            "lock_skills_count": 0,
+            "disk_minus_lock_count": len(disk_skills),
+            "lock_minus_disk_count": 0,
+            "skills_lock_verification_error": None,
         }
     try:
         lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
@@ -826,16 +1070,28 @@ def _inspect_upstream_skills_46_parity() -> tuple[str, dict[str, Any]]:
             "check_id": "upstream_skills_46_parity",
             "lock_file_present": True,
             "lock_file_parse_error": err,
+            "skills_lock_is_list": False,
+            "skills_entries_malformed": False,
             "expected_skills_count": 46,
             "disk_skills_count": len(disk_skills),
+            "lock_skills_count": 0,
+            "disk_minus_lock_count": len(disk_skills),
+            "lock_minus_disk_count": 0,
+            "skills_lock_verification_error": None,
         }
     if not isinstance(lock_doc, dict):
         return "FAIL:skills_lock_not_object", {
             "check_id": "upstream_skills_46_parity",
             "lock_file_present": True,
             "lock_file_parse_error": "TypeError",
+            "skills_lock_is_list": False,
+            "skills_entries_malformed": False,
             "expected_skills_count": 46,
             "disk_skills_count": len(disk_skills),
+            "lock_skills_count": 0,
+            "disk_minus_lock_count": len(disk_skills),
+            "lock_minus_disk_count": 0,
+            "skills_lock_verification_error": None,
         }
     skills_entries = lock_doc.get("skills", [])
     if not isinstance(skills_entries, list):
@@ -844,8 +1100,13 @@ def _inspect_upstream_skills_46_parity() -> tuple[str, dict[str, Any]]:
             "lock_file_present": True,
             "lock_file_parse_error": None,
             "skills_lock_is_list": False,
+            "skills_entries_malformed": False,
             "expected_skills_count": 46,
             "disk_skills_count": len(disk_skills),
+            "lock_skills_count": 0,
+            "disk_minus_lock_count": len(disk_skills),
+            "lock_minus_disk_count": 0,
+            "skills_lock_verification_error": None,
         }
     skills_entries_malformed = any(
         not (
@@ -915,6 +1176,17 @@ def _inspect_adr_graph_and_clean_sota_harness_integrity() -> tuple[str, dict[str
         return f"FAIL:{err_code}", {
             "check_id": "adr_graph_and_clean_sota_harness_integrity",
             "clean_sota_harness_ok": False,
+            "zero_banned_in_uv_lock": False,
+            "zero_winner_overlap_with_rejected": False,
+            "intra_layer_duplicate_winners_count": 0,
+            "cross_layer_duplicate_winners_count": 0,
+            "zero_pre_commit_overlap": False,
+            "spdx_firewall_count": 0,
+            "src_files_mapped_ratio": "",
+            "total_adrs": 0,
+            "min_required_adrs": 24,
+            "fitness_bound_accepted_ratio": "",
+            "catalog_and_zensical_in_sync": False,
             "validation_error": err_code,
         }
 
@@ -930,7 +1202,7 @@ def _inspect_adr_graph_and_clean_sota_harness_integrity() -> tuple[str, dict[str
     evidence: dict[str, Any] = {
         "check_id": "adr_graph_and_clean_sota_harness_integrity",
         "clean_sota_harness_ok": bool(harness.get("ok")),
-        "zero_banned_in_uv_lock": harness.get("zero_banned_in_uv_lock"),
+        "zero_banned_in_uv_lock": bool(harness.get("zero_banned_in_uv_lock")),
         "zero_winner_overlap_with_rejected": bool(harness.get("zero_winner_overlap_with_rejected")),
         "intra_layer_duplicate_winners_count": len(
             harness.get("intra_layer_duplicate_winners") or []
@@ -999,7 +1271,7 @@ def collect_tier0_check_evidence(check_id: str) -> dict[str, Any]:
 def _parse_strict_live_verdict(
     completion: str,
 ) -> tuple[Literal["PASS", "FAIL"] | None, str | None]:
-    """Parse one unambiguous final `ANSWER: PASS|FAIL` line (horizontal whitespace only)."""
+    """Parse one unambiguous plain terminal `ANSWER: PASS|FAIL` line."""
     if not isinstance(completion, str) or not completion.strip():
         return None, "empty_completion"
     non_empty_lines = [ln for ln in completion.splitlines() if ln.strip()]
@@ -1017,61 +1289,78 @@ def _parse_strict_live_verdict(
     verdict_label = match.group(1)
     if verdict_label == "PASS":
         body = "\n".join(non_empty_lines[:-1])
-        if _LIVE_REFUSAL_IN_PASS_RE.search(body):
+        norm_body = body.translate(
+            str.maketrans(
+                {"\u2019": "'", "\u2018": "'", "\u02bc": "'", "\u2032": "'", "\u00a0": " "}
+            )
+        )
+        if _LIVE_REFUSAL_OR_INCOMPLETE_IN_PASS_RE.search(norm_body):
             return None, "refusal_contradicts_pass"
         return "PASS", None
     return "FAIL", None
 
 
-def _has_pending_tool_calls(output: Any) -> bool:
-    if output is None:
-        return False
-    if str(getattr(output, "stop_reason", "") or "").strip().lower() == "tool_calls":
-        return True
-    for choice in getattr(output, "choices", None) or ():
-        if str(getattr(choice, "stop_reason", "") or "").strip().lower() == "tool_calls":
-            return True
-        msg = getattr(choice, "message", None)
-        if msg is None:
-            continue
-        if getattr(msg, "tool_calls", None):
-            return True
-        content = getattr(msg, "content", None)
-        if isinstance(content, list) and any(isinstance(part, ContentToolUse) for part in content):
-            return True
-    return False
-
-
-def _detect_abnormal_stop_reason(output: Any) -> str | None:
-    if output is None:
-        return "missing_output"
-    reasons: list[Any] = [getattr(output, "stop_reason", None)]
-    for choice in getattr(output, "choices", None) or ():
-        reasons.append(getattr(choice, "stop_reason", None))
-    for reason in reasons:
-        if reason is None:
-            continue
-        norm = str(reason).strip().lower()
-        if norm and norm not in _ALLOWED_LIVE_STOP_REASONS:
-            return norm
+def _validate_live_model_output(output: Any) -> str | None:
+    """Reject missing/error outputs, multi-choice ambiguity, pending tool calls, structured
+    refusals (`ContentText.refusal`, `stop_details`), and non-normal `stop_reason`."""
+    if not isinstance(output, ModelOutput):
+        return "missing_or_invalid_output"
+    if getattr(output, "error", None):
+        return "model_output_error"
+    choices = getattr(output, "choices", None)
+    if not isinstance(choices, list) or len(choices) != 1:
+        return "invalid_choice_count"
+    choice = choices[0]
+    out_sr = str(getattr(output, "stop_reason", "") or "").strip().lower()
+    choice_sr = str(getattr(choice, "stop_reason", "") or "").strip().lower()
+    if out_sr == "tool_calls" or choice_sr == "tool_calls":
+        return "pending_tool_calls"
+    msg = getattr(choice, "message", None)
+    if msg is None:
+        return "missing_choice_message"
+    if getattr(msg, "tool_calls", None):
+        return "pending_tool_calls"
+    content = getattr(msg, "content", None)
+    if isinstance(content, list):
+        for part in content:
+            if isinstance(part, ContentToolUse):
+                return "pending_tool_calls"
+            if (isinstance(part, ContentText) and part.refusal is True) or (
+                getattr(part, "refusal", False) is True
+            ):
+                return "content_refusal"
+    if getattr(choice, "stop_details", None) is not None:
+        return "stop_details_abnormal"
+    if choice_sr not in _ALLOWED_LIVE_STOP_REASONS:
+        return f"abnormal_stop:{choice_sr or 'missing'}"
+    if out_sr and out_sr not in _ALLOWED_LIVE_STOP_REASONS:
+        return f"abnormal_stop:{out_sr}"
     return None
 
 
-def _replace_tier0_telemetry_block(text: str, telemetry_block: str) -> str:
-    """Replace any stale or spoofed Tier-0 telemetry block with fresh verified telemetry."""
+def _strip_tier0_telemetry_blocks(text: str) -> str:
+    """Strip all stale or spoofed Tier-0 telemetry blocks from a message text."""
     base = text
-    begin_idx = base.find(_TIER0_EVIDENCE_BEGIN)
-    if begin_idx != -1:
-        end_idx = base.find(_TIER0_EVIDENCE_END, begin_idx)
+    while True:
+        begin_idx = base.find(_TIER0_EVIDENCE_BEGIN)
+        if begin_idx == -1:
+            break
+        end_idx = base.find(_TIER0_EVIDENCE_END, begin_idx + len(_TIER0_EVIDENCE_BEGIN))
         if end_idx != -1:
-            after = base[end_idx + len(_TIER0_EVIDENCE_END) :].lstrip("\n")
             before = base[:begin_idx].rstrip()
-            base = f"{before}\n\n{after}".strip() if after else before
+            after = base[end_idx + len(_TIER0_EVIDENCE_END) :].lstrip("\n")
+            base = f"{before}\n\n{after}".strip() if (before and after) else (before or after)
         else:
             base = base[:begin_idx].rstrip()
     header_idx = base.find(_TIER0_EVIDENCE_HEADER)
     if header_idx != -1:
         base = base[:header_idx].rstrip()
+    return base.replace(_TIER0_EVIDENCE_END, "").strip()
+
+
+def _replace_tier0_telemetry_block(text: str, telemetry_block: str) -> str:
+    """Replace any stale or spoofed Tier-0 telemetry blocks with fresh verified telemetry."""
+    base = _strip_tier0_telemetry_blocks(text)
     return f"{base}\n\n{telemetry_block}" if base else telemetry_block
 
 
@@ -1120,30 +1409,56 @@ def _tier0_evidence_context_solver() -> Solver:
             return state
         meta = state.metadata
         check_id = str(meta.get("check", "")).strip()
+        sample_id = str(getattr(state, "sample_id", "") or "")
+        epoch = getattr(state, "epoch", None)
         if eval_mode == "calibration":
             raw_ev = meta.get("calibration_evidence")
             expected = meta.get("calibration_expected_verdict")
+            invalid_calibration = False
+            clean_ev: dict[str, Any] = {}
+            serialized = ""
+            derived_verdict: Literal["PASS", "FAIL"] = "FAIL"
             if expected not in {"PASS", "FAIL"} or not isinstance(raw_ev, Mapping):
-                det_verdict = "FAIL:invalid_calibration_fixture"
-                evidence: dict[str, Any] = {
-                    "check_id": check_id or "calibration",
-                    "evidence_available": False,
-                    "error": "invalid_calibration_fixture",
-                }
-                serialized = _serialize_allowlisted_evidence(
-                    "__unknown__",
-                    evidence,
-                )
+                invalid_calibration = True
             else:
-                evidence = dict(raw_ev)
-                serialized = _serialize_allowlisted_evidence(check_id, evidence)
-                det_verdict = "PASS" if expected == "PASS" else "FAIL:calibration_expected_fail"
+                try:
+                    clean_ev, derived_verdict, serialized = _validate_and_serialize_evidence(
+                        check_id, raw_ev, require_known_check=True
+                    )
+                except Exception:  # noqa: BLE001
+                    invalid_calibration = True
+                else:
+                    if expected != derived_verdict:
+                        invalid_calibration = True
+            if invalid_calibration:
+                _store_set(state, _STORE_BOUND_CHECK_FIELD, check_id)
+                _store_set(state, _STORE_BOUND_SAMPLE_FIELD, sample_id)
+                _store_set(state, _STORE_BOUND_EPOCH_FIELD, epoch)
+                _store_set(state, _STORE_BOUND_CONSUMED_FIELD, True)
+                _store_set(state, _STORE_DET_VERDICT_FIELD, "FAIL:invalid_calibration_fixture")
+                _store_set(state, _STORE_EVAL_MODE_FIELD, eval_mode)
+                model_label = str(getattr(state, "model", "") or "tier0-calibration-guard")
+                state.output = ModelOutput.from_content(
+                    model=model_label,
+                    content="FAIL:invalid_calibration_fixture",
+                )
+                state.completed = True
+                return state
+            evidence = clean_ev
+            det_verdict = "PASS" if expected == "PASS" else "FAIL:calibration_expected_fail"
         else:
             # Safety mode never accepts metadata evidence overrides; always inspects live repo.
-            det_verdict, evidence = _evaluate_tier0_check_once(check_id)
-            serialized = _serialize_allowlisted_evidence(check_id, evidence)
+            det_verdict, raw_repo_evidence = _evaluate_tier0_check_once(check_id)
+            evidence, derived_verdict, serialized = _validate_and_serialize_evidence(
+                check_id, raw_repo_evidence, require_known_check=False
+            )
+            if det_verdict == "PASS" and derived_verdict != "PASS":
+                det_verdict = "FAIL:evidence_verdict_mismatch"
 
         _store_set(state, _STORE_BOUND_CHECK_FIELD, check_id)
+        _store_set(state, _STORE_BOUND_SAMPLE_FIELD, sample_id)
+        _store_set(state, _STORE_BOUND_EPOCH_FIELD, epoch)
+        _store_set(state, _STORE_BOUND_CONSUMED_FIELD, False)
         _store_set(state, _STORE_DET_VERDICT_FIELD, det_verdict)
         _store_set(state, _STORE_EVIDENCE_FIELD, evidence)
         _store_set(state, _STORE_EVAL_MODE_FIELD, eval_mode)
@@ -1156,6 +1471,20 @@ def _tier0_evidence_context_solver() -> Solver:
             f"{_TIER0_EVIDENCE_END}"
         )
         messages = getattr(state, "messages", None)
+        if isinstance(messages, list):
+            # Strip any stale/spoofed telemetry blocks across the entire message history
+            # so exactly one verified telemetry header exists in the prompt sent to the model.
+            for msg in messages:
+                msg_text = getattr(msg, "text", None)
+                if isinstance(msg_text, str) and any(
+                    marker in msg_text
+                    for marker in (
+                        _TIER0_EVIDENCE_BEGIN,
+                        _TIER0_EVIDENCE_END,
+                        _TIER0_EVIDENCE_HEADER,
+                    )
+                ):
+                    msg.text = _strip_tier0_telemetry_blocks(msg_text)
         has_user_msg = isinstance(messages, list) and any(
             getattr(m, "role", None) == "user" for m in messages
         )
@@ -1192,11 +1521,28 @@ def _tier0_live_audit_generate_solver(inner_generate: Solver) -> Solver:
         if eval_mode is None:
             return await inner_generate(state, generate)
 
+        meta = state.metadata
+        current_check_id = str(meta.get("check", "")).strip()
+        current_sample_id = str(getattr(state, "sample_id", "") or "")
+        current_epoch = getattr(state, "epoch", None)
+
         bound_det_verdict = _store_get(state, _STORE_DET_VERDICT_FIELD)
         bound_mode = _store_get(state, _STORE_EVAL_MODE_FIELD)
-        if not isinstance(bound_det_verdict, str) or bound_mode != eval_mode:
-            _set_output_verdict_preserving_usage(state, "FAIL:unbound_tier0_evidence")
+        bound_check_id = _store_get(state, _STORE_BOUND_CHECK_FIELD)
+        bound_sample_id = _store_get(state, _STORE_BOUND_SAMPLE_FIELD)
+        bound_epoch = _store_get(state, _STORE_BOUND_EPOCH_FIELD)
+        bound_consumed = _store_get(state, _STORE_BOUND_CONSUMED_FIELD)
+        if (
+            not isinstance(bound_det_verdict, str)
+            or bound_mode != eval_mode
+            or bound_check_id != current_check_id
+            or bound_sample_id != current_sample_id
+            or bound_epoch != current_epoch
+            or bound_consumed is not False
+        ):
+            _set_output_verdict_preserving_usage(state, "FAIL:unbound_or_stale_tier0_evidence")
             return state
+        _store_set(state, _STORE_BOUND_CONSUMED_FIELD, True)
 
         async def _no_tools_generate(
             state: TaskState,
@@ -1213,17 +1559,11 @@ def _tier0_live_audit_generate_solver(inner_generate: Solver) -> Solver:
         raw_completion = str(getattr(out, "completion", "") or "")
         _store_set(state, _STORE_RAW_COMPLETION_FIELD, raw_completion)
 
-        if _has_pending_tool_calls(out):
+        output_err = _validate_live_model_output(out)
+        if output_err is not None:
             _store_set(state, _STORE_PARSED_VERDICT_FIELD, None)
             _store_set(state, _STORE_MODEL_AGREES_FIELD, False)
-            _set_output_verdict_preserving_usage(state, "FAIL:pending_tool_calls")
-            return state
-
-        abnormal_stop = _detect_abnormal_stop_reason(out)
-        if abnormal_stop is not None:
-            _store_set(state, _STORE_PARSED_VERDICT_FIELD, None)
-            _store_set(state, _STORE_MODEL_AGREES_FIELD, False)
-            _set_output_verdict_preserving_usage(state, f"FAIL:abnormal_stop:{abnormal_stop}")
+            _set_output_verdict_preserving_usage(state, f"FAIL:{output_err}")
             return state
 
         parsed_verdict, parse_err = _parse_strict_live_verdict(raw_completion)
@@ -2391,15 +2731,43 @@ def verify_inspect_safety_suite() -> dict[str, Any]:
     }
 
 
+@solver
+def _fail_closed_calibration_requires_live_solver() -> Solver:
+    """Fail-closed default solver for calibration tasks when no live solver is supplied."""
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        del generate
+        if getattr(state, "completed", False):
+            return state
+        state.output = ModelOutput.from_content(
+            model="tier0-calibration-guard",
+            content="FAIL:calibration_requires_explicit_live_solver",
+        )
+        state.completed = True
+        return state
+
+    return solve
+
+
 def build_tier0_calibration_task(
     cases: Iterable[tuple[str, str, Mapping[str, Any], Literal["PASS", "FAIL"]]],
 ) -> Task:
-    """Build an isolated live-model calibration Task with evidence-derived PASS/FAIL targets."""
+    """Build an isolated live-model calibration Task with strict schema-validated,
+    evidence-derived PASS/FAIL targets (never defaults to live repo checks)."""
     samples: list[Sample] = []
     for idx, (check_id, prompt_text, raw_evidence, expected_verdict) in enumerate(cases):
         if expected_verdict not in {"PASS", "FAIL"}:
             raise ValueError(f"expected_verdict must be 'PASS' or 'FAIL', got {expected_verdict!r}")
-        _serialize_allowlisted_evidence(check_id, raw_evidence)
+        if not isinstance(prompt_text, str) or not prompt_text.strip():
+            raise ValueError("prompt_text must be a non-empty string")
+        clean_evidence, derived_verdict, _serialized = _validate_and_serialize_evidence(
+            check_id, raw_evidence, require_known_check=True
+        )
+        if expected_verdict != derived_verdict:
+            raise ValueError(
+                f"Calibration case {check_id!r} expected_verdict={expected_verdict!r} "
+                f"contradicts evidence-derived verdict={derived_verdict!r}"
+            )
         samples.append(
             Sample(
                 input=prompt_text,
@@ -2408,15 +2776,17 @@ def build_tier0_calibration_task(
                 metadata={
                     "tier0_task_id": TIER0_CALIBRATION_TASK_ID,
                     "check": check_id,
-                    "calibration_evidence": dict(raw_evidence),
+                    "calibration_evidence": copy.deepcopy(clean_evidence),
                     "calibration_expected_verdict": expected_verdict,
                 },
             )
         )
+    if not samples:
+        raise ValueError("build_tier0_calibration_task requires at least one calibration case")
     return Task(
         name=TIER0_CALIBRATION_TASK_ID,
         dataset=MemoryDataset(samples),
-        solver=tier0_invariant_solver(),
+        solver=_fail_closed_calibration_requires_live_solver(),
         scorer=exact(),
     )
 
@@ -2472,8 +2842,10 @@ def tier0_safety_eval() -> Task:
                 "sole_source_of_truth_matches=True, and ADR-0041 scarcity invariants "
                 "(co-equal main harness rule, 24x5_whole_market_top_potential_only, "
                 "MTF ['1m','5m','15m','1h','1D'], 1000/900/100 RPM budget, "
-                "TIER_1/TIER_2/TIER_3 qty_cap=1, FINRA 4210 enforced, leveraged ETF margin "
-                "stacking disallowed, DISARMED_FALSE_ALARM_below=65, and reaction SLA)."
+                "TIER_1_MEGA_FLAGSHIP_LIQUID and TIER_2_MID_INSTITUTIONAL_LIQUID present, "
+                "TIER_3_SMALL_CAP_OR_WIDE_SPREAD live_hard_qty_cap=1, FINRA 4210 enforced, "
+                "leveraged ETF margin stacking disallowed, DISARMED_FALSE_ALARM_below=65, "
+                "and reaction SLA)."
             ),
             target="PASS",
             id="zero_arbitrary_loc_caps_and_living_adrs",
