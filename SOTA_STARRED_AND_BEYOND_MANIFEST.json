@@ -1685,10 +1685,10 @@
         "repos": [
           {
             "repo": "grafana/grafana",
-            "version": "13.3.3",
+            "version": "13.4.0",
             "spdx": "AGPL-3.0-only",
             "deployment_policy": "Unmodified loopback-only on 127.0.0.1:3001 (never imported into src/, never network-exposed)",
-            "license_evidence": "https://github.com/grafana/grafana/blob/2036e2ec87f4da921aeca540eb0d74df1b37f81e/LICENSE",
+            "license_evidence": "https://github.com/grafana/grafana/blob/4382f47d9e675888cc1d547a3c6dd559b255a358/LICENSE",
             "endpoint": "http://127.0.0.1:3001"
           },
           {
@@ -1705,7 +1705,7 @@
           },
           {
             "repo": "open-telemetry/opentelemetry-collector-contrib",
-            "version": "0.166.0",
+            "version": "0.167.0",
             "spdx": "Apache-2.0",
             "endpoint": "http://127.0.0.1:9464"
           },
@@ -1726,7 +1726,8 @@
           {
             "repo": "finos/perspective",
             "spdx": "Apache-2.0",
-            "role": "WASM/Rust Arrow streaming pivot grid; moved to L10 watch until an official FINOS Workspace plugin ships upstream (ag-grid@2.3.0 handles aggrid-livegrid + aggrid-sql)"
+            "verified_cooled_watch_version": "5.12.0",
+            "role": "WASM/Rust Arrow streaming pivot grid; moved to L10 watch until an official FINOS Workspace plugin ships upstream (v5.12.0 cleared 7d cooldown 2026-12-14; v5.13.0/v5.13.1 held <7d; ag-grid@2.3.0 handles aggrid-livegrid + aggrid-sql)"
           },
           {
             "repo": "rerun-io/rerun",
@@ -2290,7 +2291,7 @@
         "can1357/oh-my-pi (40,046\u2605, MIT, omp/19.3.0)",
         "earendil-works/pi (redirect from badlogic/pi-mono, 124,378\u2605, MIT, 1.7.0)",
         "stablyai/orca (142,809\u2605, MIT, v1.4.288)",
-        "cheaper-inference/OmniRoute (redirect from diegosouzapw/OmniRoute, 90,809\u2605, MIT, v3.8.54, :20128 591 routed models)"
+        "cheaper-inference/OmniRoute (redirect from diegosouzapw/OmniRoute, 90,809\u2605, MIT, v3.8.55, :20128 591 routed models)"
       ],
       "key_peer_dispositions": [
         "aaif-goose/goose (57,087\u2605 Apache-2.0 Rust) & OpenHands (94,474\u2605 MIT) \u2014 Watch overlap/benchmark",
@@ -2386,7 +2387,7 @@
     },
     "active_loopback_docker_agpl_carveout": {
       "repo": "grafana/grafana",
-      "pinned_image_tag": "13.3.3",
+      "pinned_image_tag": "13.4.0",
       "spdx": "AGPL-3.0-only",
       "layer": "L6",
       "isolation": "Unmodified loopback-only (127.0.0.1:3001) Docker container outside src/ Python import graph; companion to L14 watched grafana/{loki,tempo,pyroscope}"

@@ -772,7 +772,7 @@ how = "integrate"
 upstream = "otel-collector-contrib"
 adr = "ADR-0017"
 secondary_upstreams = ["opentelemetry-sdk", "prometheus"]
-feature = "OpenTelemetry Collector Contrib v0.166.0 metrics pipeline routing OTLP gRPC (:4317) / HTTP (:4318), collector self-telemetry (:8888), and host_metrics via memory_limiter + batch into Prometheus exporter (:9464) with health_check (:13133)"
+feature = "OpenTelemetry Collector Contrib v0.167.0 metrics pipeline routing OTLP gRPC (:4317) / HTTP (:4318), collector self-telemetry (:8888), and host_metrics via memory_limiter + batch into Prometheus exporter (:9464) with health_check (:13133)"
 why = "Delegates host and live OTLP telemetry ingestion and OpenMetrics exposition strictly to the official OpenTelemetry Collector Contrib upstream"
 
 [files."docker/compose.ibkr-paper.yml"]
@@ -844,7 +844,7 @@ upstream = "orca"
 adr = "ADR-0012"
 secondary_upstreams = ["omniroute", "systemd", "mcp", "pi", "oh-my-pi"]
 feature = "Tracked multi-runtime parity, egress, generated-agent drift and loopback OmniRoute liveness audit CLI"
-why = "Uses official CLIs and sync_manifest for runtime checks and the OmniRoute v3.8.54 liveness contract (https://github.com/cheaper-inference/OmniRoute/blob/1c880c5c95b3f0240d5e4c6c8f0947ec46b5d25e/src/app/api/health/route.ts) for informational router status"
+why = "Uses official CLIs and sync_manifest for runtime checks and the OmniRoute v3.8.55 liveness contract (https://github.com/cheaper-inference/OmniRoute/blob/07315b10ac3293c54187b125a8041b097937bd19/src/app/api/health/route.ts) for informational router status"
 
 [files."docker/systemd/tier0-multi-runtime-convergence.service"]
 how = "integrate"
@@ -1263,7 +1263,7 @@ adr = "ADR-0055"
 secondary_upstreams = ["pydantic", "decimal"]
 disposition = "frozen_self_invention_debt"
 feature = "Legacy 5,296-LOC standalone multi-provider banked-API power router & duplicate pricing table (frozen in debt register)"
-why = "Monolithic 5,296-LOC self-invented LLM routing control plane importing zero upstream LLM SDKs or evals.* modules; duplicates OmniRoute v3.8.54, Bifrost v2.7.0, evals/decimal_meter.py, and evals/banked_api_pool_ledger.py."
+why = "Monolithic 5,296-LOC self-invented LLM routing control plane importing zero upstream LLM SDKs or evals.* modules; duplicates OmniRoute v3.8.55, Bifrost v2.7.0, evals/decimal_meter.py, and evals/banked_api_pool_ledger.py."
 
 [files."evals/t4_promptfoo/grade.cjs"]
 how = "integrate"
