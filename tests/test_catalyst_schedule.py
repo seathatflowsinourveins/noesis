@@ -2074,3 +2074,30 @@ def test_adverse_underscore_token_matching_and_q4_periodic_window(tmp_path: Path
     assert sneaky_probe.text_calls == 1
     assert res_sneaky["risk_tier"] == "TOXIC_DILUTION_BLOCK"
     assert res_sneaky["block_chase"] is True
+
+    # Wave 74 regression: SEC 14-digit spring-forward DST gap fails closed to null,
+    # and >9 fractional digits in Parquet pushdown match strict +1ns ceil parity.
+    dst_and_subns = pl.DataFrame(
+        {
+            "accepted": [
+                "20260308023000",
+                "2026-05-01T12:00:00.1234567895Z",
+                "2026-05-01T12:00:00.1234567890Z",
+            ]
+        }
+    ).select(
+        feeds._polars_sec_accepted_utc_expr(pl.String(), allow_naive_utc=False).alias("parsed")
+    )
+    parsed_vals = dst_and_subns["parsed"].to_list()
+    assert parsed_vals[0] is None
+    assert parsed_vals[1] is not None
+    assert parsed_vals[2] is not None
+    _, ceil_ns = feeds._parse_tz_aware_utc_and_ns_strict("2026-05-01T12:00:00.1234567895Z") or (
+        None,
+        None,
+    )
+    _, exact_ns = feeds._parse_tz_aware_utc_and_ns_strict("2026-05-01T12:00:00.1234567890Z") or (
+        None,
+        None,
+    )
+    assert dst_and_subns["parsed"].cast(pl.Int64).to_list() == [None, ceil_ns, exact_ns]
