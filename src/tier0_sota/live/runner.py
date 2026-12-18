@@ -5329,6 +5329,7 @@ def reconcile_fills(
                 cur_outcome = last_reconcile_outcome(lane)
                 if cur_outcome is not None:
                     cur_outcome["remaining_lookups"] = lookup_budget[0]
+                    _set_last_reconcile_outcome(lane, cur_outcome)
     return recorded
 
 
@@ -5558,11 +5559,19 @@ def _reconcile_lane_observation(
             if reconcile_outcome.get("zero_progress_deferral"):
                 if catchup_after_progress and prior_outcome is not None:
                     # Pass 1 committed durable fills; keep backlog state instead of faulting.
+                    pass2_err = str(reconcile_outcome.get("error") or "").lower()
+                    pass2_deferred_by_deadline = bool(
+                        reconcile_outcome.get("reconcile_deferred_by_deadline")
+                    ) or ("deadline" in pass2_err and "lookup budget" not in pass2_err)
                     lane.counters["reconcile_faults"] = prior_faults
-                    lane.counters["reconcile_over_budget_deferrals"] = prior_over_budget
+                    if pass2_deferred_by_deadline:
+                        lane.counters["reconcile_over_budget_deferrals"] = prior_over_budget
                     restored = dict(prior_outcome)
                     restored["backlog_remaining"] = True
-                    restored["reconcile_deferred_by_deadline"] = True
+                    restored["reconcile_deferred_by_deadline"] = pass2_deferred_by_deadline
+                    restored["zero_progress_deferral"] = not pass2_deferred_by_deadline
+                    if "remaining_lookups" in reconcile_outcome:
+                        restored["remaining_lookups"] = reconcile_outcome["remaining_lookups"]
                     _set_last_reconcile_outcome(lane, restored)
                     return None, None, lane_parked_count, False, restored
                 lane_reconcile_clean = False

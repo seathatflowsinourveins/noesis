@@ -4152,6 +4152,25 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
                 },
             )
             return 0
+        if lane.account == "ALPACA_PA1" and pass2_mode[0] == "lookup_budget_zp":
+            lane.counters["reconcile_faults"] = int(lane.counters.get("reconcile_faults", 0)) + 1
+            lane.counters["reconcile_over_budget_deferrals"] = (
+                int(lane.counters.get("reconcile_over_budget_deferrals", 0)) + 1
+            )
+            runner._set_last_reconcile_outcome(
+                lane,
+                {
+                    "reconcile_clean": False,
+                    "backlog_remaining": True,
+                    "zero_progress_deferral": True,
+                    "reconcile_deferred_by_deadline": False,
+                    "reconcile_parked_fills_count": 0,
+                    "reconcile_caught_up": False,
+                    "remaining_lookups": 0,
+                    "error": "reconcile lookup budget exhausted during exit_context for order_id=x",
+                },
+            )
+            return 0
         if lane.account == "ALPACA_PA1" and pass2_mode[0] == "parked_fault":
             runner._set_last_reconcile_outcome(
                 lane,
@@ -4399,10 +4418,107 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         assert pa1_q0["reconcile_status"] == "UNVERIFIED"
         assert pa1_q0["reconcile_cycle_deferred_by_deadline"] is True
 
-    # Real reconcile_fills stamps remaining_lookups into last_reconcile_outcome.
-    assert real_reconcile_fills(pa1, shared_data, max_lookups=5) == 0
-    real_out = runner.last_reconcile_outcome(pa1)
-    assert real_out is not None and real_out["remaining_lookups"] == 5
+        # Pass 2 lookup-budget zero-progress keeps over_budget reason & consumed lookups.
+        pass_calls["ALPACA_PA1"] = 0
+        pass2_mode[0] = "lookup_budget_zp"
+        pass1_remaining_lookups[0] = 4
+        pa1.counters["reconcile_faults"] = 0
+        pa1.counters["reconcile_over_budget_deferrals"] = 0
+        cycle_lb = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_lb.mount(client)
+        cycle_lb.mount(shared_data)
+        cycle = cycle_lb
+        cycle_lb.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        assert pa1.counters["reconcile_faults"] == 0
+        assert pa1.counters["reconcile_over_budget_deferrals"] == 1
+        pa1_lb = json.loads(pa1.status_path.read_text())
+        assert pa1_lb["reconcile_status"] == "UNVERIFIED"
+        assert pa1_lb["reconcile_cycle_over_budget_deferred"] is True
+        assert pa1_lb["reconcile_cycle_deferred_by_deadline"] is False
+        lb_out = runner.last_reconcile_outcome(pa1)
+        assert lb_out is not None and lb_out["remaining_lookups"] == 0
+
+    # Real reconcile_fills persists post-fill get_account() lookup decrement even on timeout.
+    acct_dir = tmp_path / "post_fill_acct_budget"
+    acct_dir.mkdir()
+
+    class _PostFillAcctTimeoutBroker:
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token") == "20261208161000::exec-postfill":
+                return []
+            return [
+                {
+                    "id": "20261208161000::exec-postfill",
+                    "order_id": "ord-postfill-acct",
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "120.00",
+                    "transaction_time": now.isoformat(),
+                }
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            return SimpleNamespace(
+                id=oid,
+                client_order_id="cid-acct-dec",
+                symbol="NVDA",
+                side=SimpleNamespace(value="buy"),
+                replaces=None,
+                submitted_at=now - timedelta(seconds=5),
+                filled_at=now,
+            )
+
+        def get_account(self) -> Any:
+            raise requests.exceptions.Timeout("post-fill equity read timed out")
+
+    pa_acct = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=_PostFillAcctTimeoutBroker(),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=acct_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(
+        pa_acct.duckdb_path,
+        {
+            "cid-acct-dec": (
+                "NVDA",
+                "LONG",
+                Decimal("120.00"),
+                Decimal("120.00"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                now - timedelta(minutes=1),
+            )
+        },
+    )
+    with runner.open_bounded_duckdb(pa_acct.duckdb_path) as con_acct:
+        runner.ensure_tca_table(con_acct)
+        runner.ensure_wire_table(con_acct)
+        runner.ensure_parked_fills_table(con_acct)
+    assert real_reconcile_fills(pa_acct, shared_data, max_lookups=5) == 1
+    real_out = runner.last_reconcile_outcome(pa_acct)
+    # 5 - 1 (get_order_by_id) - 1 (timed-out post-fill get_account) = 3 persisted.
+    assert real_out is not None and real_out["remaining_lookups"] == 3
 
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(

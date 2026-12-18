@@ -529,6 +529,39 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     assert "alpaca_sip" in doc_trf["feed_sources"]
     assert "finra_trf_exchange_d" not in doc_trf["feed_sources"]
 
+    # Stalled 401 body over a real socket fails closed with HTTPError (headers beat body stall).
+    obs_stall401 = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sess_stall401 = Session()
+    sess_stall401.trust_env = False
+    data_stall401 = SimpleNamespace(
+        _session=sess_stall401,
+        get_stock_trades=lambda req: sess_stall401.get(
+            f"http://fixture.invalid/trades/{req.symbol_or_symbols}"
+        ).json(),
+    )
+    obs_stall401.mount(data_stall401)
+    sc_stall401 = scanner.ExtremeMoverScanner(
+        observer=obs_stall401,
+        pin_symbols=("NVDA",),
+        data_client=data_stall401,
+    )
+    r_401, p_401 = socket.socketpair()
+    p_401.sendall(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 20\r\n\r\n")
+    with (
+        r_401,
+        p_401,
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars),
+        patch("urllib3.connection.HTTPConnection._new_conn", lambda _conn: r_401),
+        patch.object(
+            scanner,
+            "fetch_stock_trades_paginated",
+            side_effect=lambda dc, req, **_kw: {req.symbol_or_symbols: dc.get_stock_trades(req)},
+        ),
+        pytest.raises(HTTPError) as stall_err,
+    ):
+        obs_stall401.call("sip", 0.5, lambda: sc_stall401._enrich_sip(["NVDA"], datetime.now(UTC)))
+    assert stall_err.value.response is not None and stall_err.value.response.status_code == 401
+
 
 if __name__ == "__main__":
     _child(Path(sys.argv[1]), sys.argv[2], datetime.fromisoformat(sys.argv[3]))

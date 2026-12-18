@@ -870,13 +870,17 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
         connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
         connect = min(2.0, eff_remaining / 4, connect if connect is not None else eff_remaining)
         read = min(5.0, eff_remaining - connect, read if read is not None else eff_remaining)
+        auth_exc: RequestException | None = None
         try:
-            response = super().send(request, stream, (connect, read), verify, cert, proxies)
-            if not stream:
+            response = super().send(request, True, (connect, read), verify, cert, proxies)
+            if getattr(response, "status_code", None) in (401, 403):
+                try:
+                    response.raise_for_status()
+                except RequestException as exc:
+                    auth_exc = exc
+                    self.cycle._record_failure(auth_exc)
+            elif not stream:
                 _ = response.content
-            if getattr(response, "status_code", None) not in (401, 403):
-                self.cycle.remaining()
-            return response
         except RequestException as exc:
             # Requests wraps a body socket timeout in ConnectionError after headers.
             cause: BaseException | None = exc
@@ -893,6 +897,16 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                 cause = cause.__cause__ or cause.__context__
             self.cycle._record_failure(exc)
             raise
+        if auth_exc is not None:
+            if not stream:
+                try:
+                    _ = response.content
+                except (RequestException, TimeoutError, OSError):
+                    response.close()
+                    raise auth_exc from None
+            return response
+        self.cycle.remaining()
+        return response
 
 
 def _is_alpaca_trading_url(url: Any) -> bool:
