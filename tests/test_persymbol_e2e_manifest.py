@@ -1969,6 +1969,9 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
                     "live_execution_enabled": False,
                     "account_alias": "IBKR_DU_4002",
                     "account_id": "DU4002",
+                    "ready": True,
+                    "tcp_reachable": True,
+                    "worker_active": True,
                     "native_submitter_wired": True,
                     "native_covered_shares": total_native,
                     "enforceable_managed_covered_shares": 0,
@@ -2338,12 +2341,17 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
     sym_pa1.unlink()
     live_src.unlink()
 
-    # P1-6 & P2-3: Verify momentum batch_epoch_seconds emission, per-symbol dedup, and >100 scores
+    # P1-6 & P2-3 & P2-05: genuine price_observed_at_utc drives observation epoch (no gen fallback)
+    obs_nvda_iso = (now_dt - timedelta(seconds=15)).isoformat()
+    obs_amd_iso = (now_dt - timedelta(seconds=25)).isoformat()
+    m_present["tv_half_auto"]["momentum_stale"] = False
+    m_present["tv_half_auto"]["momentum_all_fresh_movers"] = None
     m_present["tv_half_auto"]["momentum_movers"] = [
         {
             "symbol": "NVDA",
             "calibrated_category": "B",
             "session": "RTH",
+            "price_observed_at_utc": obs_nvda_iso,
             "score": 160.0,
             "rvol": 5.0,
         },
@@ -2351,6 +2359,7 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
             "symbol": "NVDA",
             "calibrated_category": "A",
             "session": "RTH",
+            "price_observed_at_utc": obs_amd_iso,
             "score": 140.0,
             "rvol": 4.0,
         },
@@ -2358,6 +2367,7 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
             "symbol": "AMD",
             "calibrated_category": "A",
             "session": "RTH",
+            "price_observed_at_utc": obs_amd_iso,
             "score": 120.0,
             "rvol": 3.0,
         },
@@ -2379,9 +2389,14 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
     by_sym = {lbl["symbol"]: val for lbl, val in score_samples}
     assert by_sym == {"NVDA": 160.0, "AMD": 120.0}
     assert by_sym["NVDA"] > by_sym["AMD"] > 100.0
-    expected_epoch = datetime.fromisoformat(m_present["generated_at_utc"]).timestamp()
     assert len(epoch_samples) == 2
-    assert all(val == pytest.approx(expected_epoch, abs=1e-3) for _, val in epoch_samples)
+    epoch_by_sym = {lbl["symbol"]: val for lbl, val in epoch_samples}
+    assert epoch_by_sym["NVDA"] == pytest.approx(
+        datetime.fromisoformat(obs_nvda_iso).timestamp(), abs=1e-3
+    )
+    assert epoch_by_sym["AMD"] == pytest.approx(
+        datetime.fromisoformat(obs_amd_iso).timestamp(), abs=1e-3
+    )
 
     # Evaluate Panel 8 PromQL dedup + freshness semantics against OTel 5m stale-category ghost case
     eval_now = now_dt.timestamp()
@@ -2473,6 +2488,9 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
                 "live_execution_enabled": False,
                 "account_alias": "IBKR_DU_4002",
                 "account_id": "DUT999001",
+                "ready": True,
+                "tcp_reachable": True,
+                "worker_active": True,
                 "native_submitter_wired": True,
                 "position_shares_total": 10,
                 "native_covered_shares": 0,
@@ -2550,7 +2568,7 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
             "symbol": f"SYM{i:02d}",
             "calibrated_category": "PREMARKET_CATALYST_LEADER" if i == 15 else "OTHER",
             "session": "RTH",
-            "score": 190.0 if i == 15 else float(50 + i),
+            "score": 10.0 if i == 15 else float(100 + i),
             "rvol": 4.0,
             "price_observed_at_utc": (
                 now_dt - timedelta(seconds=(1 if i == 15 else 2 + i))
@@ -2564,11 +2582,19 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
     )
     m_16 = agg.aggregate(now_utc=now_dt)
     assert len(m_16["tv_half_auto"]["momentum_movers"]) == 15
-    assert m_16["tv_half_auto"]["momentum_movers"][0]["symbol"] == "SYM15"
+    assert "SYM15" not in {m["symbol"] for m in m_16["tv_half_auto"]["momentum_movers"]}
     assert m_16["tv_half_auto"]["momentum_ignition_count"] == 1
+    reg_16, _ = perf.export_prometheus_metrics(m_16)
+    ign_16 = [
+        s.value
+        for mf in reg_16.collect()
+        for s in mf.samples
+        if s.name == "tier0_momentum_ignition_count"
+    ]
+    assert ign_16 == [1.0]
     (manifests / "live_whole_market_movers_manifest.json").unlink()
 
-    # 4) P2-03: 3 fills with NULL IS -> tca_is_sample_count=0, mean_is_bps=None
+    # 4) P2-03 & P1-03: NULL IS -> Prom NaN / OTel omitted (never 0.0); cross-lane rejected
     null_is_db = manifests / "paper_lane_pa1.duckdb"
     with duckdb.connect(str(null_is_db)) as conn:
         conn.execute(
@@ -2582,8 +2608,26 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
             "('ALPACA_PA1','AMD','BUY',1,100.0,NULL,NULL,NULL),"
             "('ALPACA_PA1','SOXL','BUY',1,50.0,NULL,NULL,NULL)"
         )
+        conn.execute("CREATE TABLE paper_roundtrips (account VARCHAR, realized_pnl_usd DOUBLE)")
+        conn.execute("INSERT INTO paper_roundtrips VALUES ('ALPACA_PA2', 751.25)")
     m_null_is = agg.aggregate(now_utc=now_dt)
-    assert m_null_is["summary"]["tca_fills_count"] == 3
-    assert m_null_is["summary"]["tca_is_sample_count"] == 0
+    assert m_null_is["summary"]["tca_fills_count"] == 0  # PA2 roundtrips contamination rejected DB
+    assert m_null_is["per_lane"]["ALPACA_PA1"]["realized_pnl_usd"] == 0.0
     assert m_null_is["summary"]["mean_is_bps"] is None
+    with duckdb.connect(str(null_is_db)) as conn:
+        conn.execute("DROP TABLE paper_roundtrips")
+    m_null_is_ok = agg.aggregate(now_utc=now_dt)
+    assert m_null_is_ok["summary"]["tca_fills_count"] == 3
+    assert m_null_is_ok["summary"]["tca_is_sample_count"] == 0
+    assert m_null_is_ok["summary"]["mean_is_bps"] is None
+    reg_null_is, _ = perf.export_prometheus_metrics(m_null_is_ok)
+    null_is_prom = [
+        s.value
+        for mf in reg_null_is.collect()
+        for s in mf.samples
+        if s.name == "tier0_paper_farm_combined_tca_mean_is_bps"
+    ]
+    assert len(null_is_prom) == 1 and math.isnan(null_is_prom[0])
+    tel_null = perf.record_paper_farm_telemetry(m_null_is_ok)
+    assert "tier0.paper_farm.combined_tca_mean_is_bps" not in set(tel_null["otel_metric_names"])
     null_is_db.unlink()

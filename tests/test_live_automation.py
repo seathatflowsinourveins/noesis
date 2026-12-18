@@ -6304,6 +6304,8 @@ def test_performance_manifest_1000rpm_open_positions_and_restore_settle_guard(
         json.dumps(
             {
                 "generated_at_utc": now.isoformat(),
+                "paper_only": True,
+                "live_execution_enabled": False,
                 "status": "SUPERVISING",
                 "active_session": "PRE_MARKET",
                 "entry_fault": False,
@@ -6517,6 +6519,8 @@ def test_performance_momentum_trailing_and_combined_equity_telemetry(tmp_path: P
         json.dumps(
             {
                 "schema_version": "tier0.staged-tv-presets.v1",
+                "paper_only": True,
+                "live_execution_enabled": False,
                 "semi_auto_confirmed": False,
                 "presets": [
                     {
@@ -6598,8 +6602,6 @@ def test_performance_momentum_trailing_and_combined_equity_telemetry(tmp_path: P
 
     expected_otel = {
         "tier0.paper_farm.combined_equity_usd",
-        "tier0.paper_farm.combined_tca_mean_is_bps",
-        "tier0.paper_farm.combined_tca_p95_is_bps",
         "tier0.paper_farm.combined_tca_borrow_fee_usd",
         "tier0.paper_farm.live_used_rpm_60s",
         "tier0.paper_farm.live_rpm_utilization_pct",

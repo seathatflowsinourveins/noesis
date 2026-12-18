@@ -2173,7 +2173,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                     {
                         "alert_id": f"adr43-{i}",
                         "track": "TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
-                        "alert_ts_utc": "2026-12-17T15:00:00Z",
+                        "alert_ts_utc": "2026-12-14T15:00:00Z",
                         "classification": "TRUE_EARLY_META_TREND",
                         "net_bps": "25.0",
                     }
@@ -4864,6 +4864,7 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     live_dir.mkdir(parents=True)
     monkeypatch.setattr(main, "MANIFEST_DIR", manifests)
     monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", live_dir)
+    monkeypatch.setattr(main, "TV_PACK_DIR", manifests / "tv_sota_pack")
     client = TestClient(main.app)
 
     # P1-4: Empty inputs -> MANIFEST_UNAVAILABLE (never PROTECTED)
@@ -5355,7 +5356,7 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     assert weekend_doc == "0/20 NYSE sessions (graded=0, optuna_locked)"
 
     # P1-5 boundary & hardening regressions:
-    # a) Unrounded DSR 0.9499999 < 0.95 -> optuna_locked
+    # a) Unrounded DSR 0.9499999 < 0.95 -> optuna_locked (with valid SIP provenance)
     near_dsr = json.loads(json.dumps(full_ok_signals))
     near_dsr["by_track_signals"]["TRACK_1_TECHNICAL_SECTOR_MID_LARGE"]["dsr"] = 0.9499999
     assert "optuna_locked" in _write_alert_doc(
@@ -5365,6 +5366,7 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
             "live_execution_enabled": False,
             "order_eligible": False,
             "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP"},
             "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
             "compounding_tuning_signals": near_dsr,
             "records": base_records,
@@ -5603,6 +5605,7 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     assert all(
         r.get("symbol") != "UNST" for r in client.get("/tier0/persymbol-tca-parity-strata").json()
     )
+    (manifests / "tca_parity_reconciliation_manifest.json").unlink()
     # P1-02: LIVE coverage row rejects PROTECTED & IBKR identity mismatch rejects IBKR adverse gap
     _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
     _cov_p = manifests / "lossless_coverage_manifest.json"
@@ -5770,6 +5773,129 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     fb_row = next(r for r in fb_tca_rows if r.get("plane") == "PAPER_TCA_FALLBACK")
     assert fb_row["within_envelope"] is None
     assert fb_row["mean_is_bps"] is None
+
+    # f) P1-02 blank account + LV1_LOSSLESS_TRAIL in DuckDB rejected; P1-06 IBKR total mismatch
+    with _ddb.connect(str(pa1_db)) as _con:
+        _con.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, account_alias VARCHAR, "
+            "lane_id VARCHAR, symbol VARCHAR, side VARCHAR, session VARCHAR, "
+            "protective_stop_mode VARCHAR, filled_qty DOUBLE, fill_price DOUBLE, "
+            "implementation_shortfall_bps DOUBLE, total_net_cost_bps DOUBLE, "
+            "markout_60s_bps DOUBLE)"
+        )
+        _con.execute(
+            "INSERT INTO paper_tca_fills VALUES "
+            "(NULL,'ALPACA_PA2','LV1_LOSSLESS_TRAIL','NVDA','BUY','RTH','STOP_MARKET',"
+            "1,100.0,1.0,1.0,2.0)"
+        )
+    assert not any(
+        r.get("leg_or_lane") == "ALPACA_PA1"
+        for r in client.get("/tier0/sim-vs-paper-tca-reconciliation").json()
+    )
+    pa1_db.unlink()
+
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    _ibkr_tot_mismatch = json.loads(
+        (manifests / "ibkr_du_4002_live_automation_status.json").read_text(encoding="utf-8")
+    )
+    _ibkr_tot_mismatch["account_id"] = "DUT999001"
+    _ibkr_tot_mismatch["position_shares_total"] = 10
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(
+        json.dumps(_ibkr_tot_mismatch), encoding="utf-8"
+    )
+    _perf_dut = json.loads(
+        (manifests / "paper_lanes_only_performance_manifest.json").read_text(encoding="utf-8")
+    )
+    _perf_dut["per_lane"]["IBKR_DU_4002"]["account_id"] = "DUT999001"
+    (manifests / "paper_lanes_only_performance_manifest.json").write_text(
+        json.dumps(_perf_dut), encoding="utf-8"
+    )
+    _l05_tot_bad = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L05"}).json()[0]
+    assert _l05_tot_bad["protection_status"] != "PROTECTED"
+
+    # g) P1-08 nested LIVE alias & missing IBKR account_id fail closed; DUT999001 passes cleanly
+    _ibkr_tot_mismatch["position_shares_total"] = 0
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(
+        json.dumps(_ibkr_tot_mismatch), encoding="utf-8"
+    )
+    _l05_dut_ok = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L05"}).json()[0]
+    assert _l05_dut_ok["protection_status"] == "PROTECTED"
+    _perf_dut["per_lane"]["IBKR_DU_4002"].pop("account_id")
+    (manifests / "paper_lanes_only_performance_manifest.json").write_text(
+        json.dumps(_perf_dut), encoding="utf-8"
+    )
+    assert (
+        client.get("/tier0/all-lanes-provenance", params={"lane_id": "L05"}).json()[0][
+            "protection_status"
+        ]
+        == "UNVERIFIED_PROVENANCE"
+    )
+
+    # h) P1-10 poisoned prewall block rejected; P1-11/12/13 Optuna counterexamples locked
+    (manifests / "prewall_h111_falsification_dossier.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": "H111_POISON",
+                "prewall_cutoff_iso": "2026-10-15",
+                "l1_queue_markout": {
+                    "LONG": {
+                        "environment": "LIVE",
+                        "passive_filled": 5,
+                        "n_slices_evaluated": 10,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert not any(
+        "H111" in str(r.get("venue_or_model"))
+        for r in client.get("/tier0/sim-vs-paper-tca-reconciliation").json()
+    )
+    (manifests / "prewall_h111_falsification_dossier.json").unlink()
+
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": True,
+            "source_provenance": {"source": "ALPACA_SIP"},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": base_records,
+        }
+    )
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "source_provenance": {"note": "no SIP available"},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": base_records,
+        }
+    )
+    chase_recs = [
+        {**r, "classification": "POST_INCENTIVE_CHASE_TRAP", "net_bps": "5.0"} for r in base_records
+    ]
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP"},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": chase_recs,
+        }
+    )
 
 
 def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(

@@ -243,7 +243,7 @@
       },
       "targets": [
         {
-          "expr": "max((tier0_momentum_ignition_count and ((time() - timestamp(tier0_momentum_ignition_count)) <= 120)))",
+          "expr": "max((tier0_momentum_ignition_count and ((time() - tier0_momentum_observed_epoch_seconds) <= 120) and ((time() - timestamp(tier0_momentum_ignition_count)) <= 120)))",
           "instant": true,
           "refId": "A"
         }
@@ -304,7 +304,7 @@
       },
       "targets": [
         {
-          "expr": "max((tier0_momentum_climax_reversal_count and ((time() - timestamp(tier0_momentum_climax_reversal_count)) <= 120))) + max((tier0_paper_farm_peak_reverse_armed_count and ((time() - timestamp(tier0_paper_farm_peak_reverse_armed_count)) <= 120)))",
+          "expr": "max((tier0_momentum_climax_reversal_count and ((time() - tier0_momentum_observed_epoch_seconds) <= 120) and ((time() - timestamp(tier0_momentum_climax_reversal_count)) <= 120))) + max((tier0_paper_farm_peak_reverse_armed_count and ((time() - timestamp(tier0_paper_farm_peak_reverse_armed_count)) <= 120)))",
           "instant": true,
           "refId": "A"
         }
@@ -674,7 +674,7 @@
       },
       "targets": [
         {
-          "expr": "topk(12, max by (symbol, calibrated_category) (tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"} and ((tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"} or timestamp(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"})) == on(symbol) group_left() max by (symbol) (tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"} or timestamp(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"}))) and ((time() - (tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"} or timestamp(tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"}))) <= 120)))",
+          "expr": "topk(12, max by (symbol, calibrated_category) (tier0_momentum_top_score{symbol=~\"$symbol\", symbol!=\"\"} and (tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"} == on(symbol) group_left() max by (symbol) (tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"})) and ((time() - tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"}) <= 120)))",
           "legendFormat": "{{symbol}} \u00b7 {{calibrated_category}}",
           "instant": true,
           "refId": "A"
@@ -757,12 +757,12 @@
       },
       "targets": [
         {
-          "expr": "topk(8, max by (symbol, session) (tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"} and (timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"}) == on(symbol) group_left() max by (symbol) (timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"}))) and ((time() - timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"})) <= 120)))",
+          "expr": "topk(8, max by (symbol, session) (tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"} and on(symbol) ((time() - max by (symbol) (tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"})) <= 120)))",
           "legendFormat": "RVOL \u00b7 {{symbol}} ({{session}})",
           "refId": "A"
         },
         {
-          "expr": "topk(8, max by (symbol) ((tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\", symbol!=\"\"} and ((time() - timestamp(tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\", symbol!=\"\"})) <= 120))))",
+          "expr": "topk(8, max by (symbol) (tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\", symbol!=\"\"} and on(symbol) ((time() - max by (symbol) (tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"})) <= 120)))",
           "legendFormat": "TRF \u00b7 {{symbol}}",
           "refId": "B"
         }
