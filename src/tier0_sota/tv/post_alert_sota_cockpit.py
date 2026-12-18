@@ -278,7 +278,7 @@ _PINE_ALERTCONDITION_CALL_RE: Final[re.Pattern[str]] = re.compile(
 )
 _PINE_PLOTSHAPE_CALL_RE: Final[re.Pattern[str]] = re.compile(r"(?<![.\w])(plotshape)\s*\(")
 _PINE_PLOT_ONLY_CALL_RE: Final[re.Pattern[str]] = re.compile(r"(?<![.\w])(plot)\s*\(")
-_PINE_REQ_CALL_RE: Final[re.Pattern[str]] = re.compile(r"(?<![.\w])request\.[a-z_]+\s*\(")
+_PINE_REQ_CALL_RE: Final[re.Pattern[str]] = re.compile(r"(?<![.\w])(request\.[a-z_]+)\s*\(")
 _PINE_SEC_CALL_RE: Final[re.Pattern[str]] = re.compile(
     r"(?<![.\w])request\.security(?:_lower_tf)?\s*\("
 )
@@ -291,7 +291,7 @@ _PINE_PLOT_SLOT_WEIGHTS: Final[dict[str, int]] = {
     "plotarrow": 1,
     "bgcolor": 1,
     "barcolor": 1,
-    "fill": 1,
+    "fill": 0,
     "alertcondition": 1,
 }
 _PINE_POS_COLOR_INDICES: Final[dict[str, frozenset[int]]] = {
@@ -301,8 +301,9 @@ _PINE_POS_COLOR_INDICES: Final[dict[str, frozenset[int]]] = {
     "plotarrow": frozenset({2, 3}),
     "plotbar": frozenset({5}),
     "plotcandle": frozenset({5, 6, 9}),
+    "fill": frozenset({2, 4, 5}),
 }
-_PINE_CONST_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^color\.[A-Za-z_][A-Za-z0-9_]*$")
+_PINE_CONST_COLOR_RE: Final[re.Pattern[str]] = re.compile(r"^(?:na|color\.[A-Za-z_][A-Za-z0-9_]*)$")
 _BANNED_MAP_STATUS_RE: Final[re.Pattern[str]] = re.compile(
     r"\b(?:revoked|deprecated|archived|suspended|banned)\b", re.IGNORECASE
 )
@@ -745,6 +746,8 @@ def _count_pine_plot_slots_strict(code_only: str) -> int:
                         "bordercolor",
                         "colorup",
                         "colordown",
+                        "top_color",
+                        "bottom_color",
                     } and not _PINE_CONST_COLOR_RE.fullmatch(val):
                         total += 1
                 else:
@@ -758,52 +761,157 @@ def _count_pine_plot_slots_strict(code_only: str) -> int:
     return total
 
 
-def _extract_toplevel_bool_decl(code_only: str, var_name: str) -> str | None:
-    """Extract a single top-level ``bool <var_name> = <expr>`` including indented continuations."""
+def _has_top_level_comma(expr: str) -> bool:
+    """Return True if ``expr`` contains a comma at parenthesis/bracket depth 0."""
+    depth = 0
+    for ch in expr:
+        if ch in "([":
+            depth += 1
+        elif ch in ")]":
+            depth = max(0, depth - 1)
+        elif ch == "," and depth == 0:
+            return True
+    return False
+
+
+def _join_pine_logical_statements(code_only: str) -> list[tuple[int, str]]:
+    """Join Pine v6 indented and open-delimiter continuations into ``(indent, stmt)`` pairs."""
     lines = code_only.splitlines()
-    decl_re = re.compile(rf"^bool\s+{re.escape(var_name)}\s*=\s*(.+)$")
-    matched_exprs: list[str] = []
+    stmts: list[tuple[int, str]] = []
     i = 0
     while i < len(lines):
         ln = lines[i]
-        m = decl_re.match(ln)
+        if not ln.strip():
+            i += 1
+            continue
+        base_indent = len(ln) - len(ln.lstrip(" \t"))
+        parts = [ln.strip()]
+        depth = sum(1 for c in ln if c in "([") - sum(1 for c in ln if c in ")]")
+        j = i + 1
+        while j < len(lines):
+            nxt = lines[j]
+            if not nxt.strip():
+                j += 1
+                continue
+            nxt_indent = len(nxt) - len(nxt.lstrip(" \t"))
+            if depth > 0 or (
+                base_indent == 0 and nxt_indent > 0 and not re.match(r"^[^\n]*=>", ln)
+            ):
+                parts.append(nxt.strip())
+                depth += sum(1 for c in nxt if c in "([") - sum(1 for c in nxt if c in ")]")
+                j += 1
+                continue
+            break
+        stmts.append((base_indent, " ".join(parts)))
+        i = j
+    return stmts
+
+
+def _extract_toplevel_bool_decl(code_only: str, var_name: str) -> str | None:
+    """Extract a single top-level ``bool <var_name> = <expr>`` without comma-statement packing."""
+    decl_re = re.compile(rf"^bool\s+{re.escape(var_name)}\s*=\s*(.+)$")
+    matched_exprs: list[str] = []
+    for indent, stmt in _join_pine_logical_statements(code_only):
+        if indent != 0:
+            continue
+        m = decl_re.match(stmt)
         if m:
-            parts = [m.group(1).strip()]
+            rhs = m.group(1).strip()
+            if _has_top_level_comma(rhs):
+                return None
+            matched_exprs.append(rhs)
+    if len(matched_exprs) != 1:
+        return None
+    if re.search(rf"(?m)^[ \t]+(?:bool\s+)?{re.escape(var_name)}\s*=", code_only):
+        return None
+    if re.search(rf"(?m)(?:,|\s)\b{re.escape(var_name)}\s*:?=", code_only) and not re.search(
+        rf"(?m)^bool\s+{re.escape(var_name)}\s*=", code_only
+    ):
+        return None
+    return matched_exprs[0]
+
+
+def _collect_pine_var_deps(code_only: str) -> dict[str, set[str]]:
+    """Collect multiline variable & function-body identifier dependencies across ``code_only``."""
+    deps: dict[str, set[str]] = {}
+    assign_re = re.compile(
+        r"^(?:(?:var|varip)\s+)?(?:(?:bool|int|float|string|color)\s+)?"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|\+=|-=|\*=|/=|%=|=)(?!=)\s*(.+)$"
+    )
+    fn_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*=>\s*(.*)$")
+    lines = code_only.splitlines()
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        stripped = ln.strip()
+        if not stripped:
+            i += 1
+            continue
+        m_fn = fn_re.match(stripped)
+        if m_fn:
+            fn_name = m_fn.group(1)
+            fn_tokens = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", m_fn.group(2)))
+            base_ind = len(ln) - len(ln.lstrip(" \t"))
             j = i + 1
             while j < len(lines):
                 nxt = lines[j]
                 if not nxt.strip():
                     j += 1
                     continue
-                if nxt[0] in (" ", "\t"):
-                    parts.append(nxt.strip())
+                nxt_ind = len(nxt) - len(nxt.lstrip(" \t"))
+                if nxt_ind <= base_ind:
+                    break
+                fn_tokens.update(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", nxt))
+                j += 1
+            deps.setdefault(fn_name, set()).update(fn_tokens)
+            i = j
+            continue
+        m_tup = re.match(r"^\[([^\]]+)\]\s*=\s*(.+)$", stripped)
+        if m_tup:
+            lhs_vars = [
+                v.strip() for v in m_tup.group(1).split(",") if v.strip() and v.strip() != "_"
+            ]
+            rhs_parts = [m_tup.group(2)]
+            depth = sum(1 for c in ln if c in "([") - sum(1 for c in ln if c in ")]")
+            j = i + 1
+            while j < len(lines):
+                nxt = lines[j]
+                if not nxt.strip():
+                    j += 1
+                    continue
+                if depth > 0 or (len(ln) - len(ln.lstrip(" \t")) == 0 and nxt[0] in (" ", "\t")):
+                    rhs_parts.append(nxt.strip())
+                    depth += sum(1 for c in nxt if c in "([") - sum(1 for c in nxt if c in ")]")
                     j += 1
                     continue
                 break
-            matched_exprs.append(" ".join(parts))
+            rhs_toks = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", " ".join(rhs_parts)))
+            for lv in lhs_vars:
+                deps.setdefault(lv, set()).update(rhs_toks)
+            i = j
+            continue
+        m_asgn = assign_re.match(stripped)
+        if m_asgn:
+            lhs = m_asgn.group(1)
+            rhs_parts = [m_asgn.group(2)]
+            depth = sum(1 for c in ln if c in "([") - sum(1 for c in ln if c in ")]")
+            j = i + 1
+            while j < len(lines):
+                nxt = lines[j]
+                if not nxt.strip():
+                    j += 1
+                    continue
+                if depth > 0 or (len(ln) - len(ln.lstrip(" \t")) == 0 and nxt[0] in (" ", "\t")):
+                    rhs_parts.append(nxt.strip())
+                    depth += sum(1 for c in nxt if c in "([") - sum(1 for c in nxt if c in ")]")
+                    j += 1
+                    continue
+                break
+            rhs_toks = set(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", " ".join(rhs_parts)))
+            deps.setdefault(lhs, set()).update(rhs_toks)
             i = j
             continue
         i += 1
-    if len(matched_exprs) != 1:
-        return None
-    if re.search(rf"(?m)^[ \t]+(?:bool\s+)?{re.escape(var_name)}\s*=", code_only):
-        return None
-    return matched_exprs[0]
-
-
-def _collect_pine_var_deps(code_only: str) -> dict[str, set[str]]:
-    """Collect simple identifier assignment dependencies across ``code_only``."""
-    deps: dict[str, set[str]] = {}
-    assign_re = re.compile(
-        r"^(?:(?:var|varip)\s+)?(?:(?:bool|int|float|string|color)\s+)?"
-        r"([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(.+)$"
-    )
-    for ln in code_only.splitlines():
-        m = assign_re.match(ln.strip())
-        if not m:
-            continue
-        lhs, rhs = m.group(1), m.group(2)
-        deps.setdefault(lhs, set()).update(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", rhs))
     return deps
 
 
@@ -834,7 +942,7 @@ def _verify_alertconditions_strict(comments_stripped: str, code_only: str) -> tu
 
     var_deps = _collect_pine_var_deps(code_only)
     for raw_name in ("raw_ign_long", "raw_ign_short", "raw_chase_warn"):
-        if re.search(rf"\b{raw_name}\s*:=", code_only):
+        if re.search(rf"\b{raw_name}\s*(?::=|\+=|-=|\*=|/=|%=)", code_only):
             return len(exec_calls), False
         raw_expr = _extract_toplevel_bool_decl(code_only, raw_name)
         if raw_expr is None:
@@ -851,7 +959,7 @@ def _verify_alertconditions_strict(comments_stripped: str, code_only: str) -> tu
         "chase_warn": "raw_chase_warn",
     }
     for sig_var, raw_dep in expected_derivations.items():
-        if re.search(rf"\b{sig_var}\s*:=", code_only):
+        if re.search(rf"\b{sig_var}\s*(?::=|\+=|-=|\*=|/=|%=)", code_only):
             return len(exec_calls), False
         sig_expr = _extract_toplevel_bool_decl(code_only, sig_var)
         if sig_expr is None:
@@ -871,7 +979,7 @@ def _verify_alertconditions_strict(comments_stripped: str, code_only: str) -> tu
         except ValueError:
             return len(exec_calls), False
         args = _split_top_level_args(args_text)
-        if len(args) < 3:
+        if len(args) != 3:
             return len(exec_calls), False
         cond_expr = args[0].strip()
         expected_contract = _EXPECTED_ALERT_CONTRACTS.get(cond_expr)
@@ -881,18 +989,19 @@ def _verify_alertconditions_strict(comments_stripped: str, code_only: str) -> tu
         kw: dict[str, str] = {}
         for arg in args[1:]:
             m_kw = _PINE_KWARG_RE.match(arg)
-            if m_kw:
-                k_name = m_kw.group(1)
-                if k_name in kw:
-                    return len(exec_calls), False
-                kw[k_name] = m_kw.group(2).strip()
+            if not m_kw:
+                return len(exec_calls), False
+            k_name = m_kw.group(1)
+            if k_name not in {"title", "message"} or k_name in kw:
+                return len(exec_calls), False
+            kw[k_name] = m_kw.group(2).strip()
         title_val = _unquote_single_pine_string(kw.get("title", ""))
         msg_inner = _unquote_single_pine_string(kw.get("message", ""))
         if title_val != expected_title or msg_inner is None:
             return len(exec_calls), False
-        if not re.search(r'"symbol"\s*:\s*"\{\{ticker\}\}"', msg_inner):
+        if not re.search(r'"symbol"\s*:\s*"\{\{ticker\}\}"(?=\s*[,}])', msg_inner):
             return len(exec_calls), False
-        if not re.search(r'"trigger_price"\s*:\s*\{\{close\}\}', msg_inner):
+        if not re.search(r'"trigger_price"\s*:\s*\{\{close\}\}(?=\s*[,}])', msg_inner):
             return len(exec_calls), False
         rendered = msg_inner.replace("{{ticker}}", "NVDA", 1).replace("{{close}}", "142.50", 1)
         if "{{" in rendered or "}}" in rendered:
@@ -922,18 +1031,59 @@ def _verify_alertconditions_strict(comments_stripped: str, code_only: str) -> tu
     return len(exec_calls), seen_signals == _ALLOWED_ALERT_SIGNAL_VARS
 
 
+def _is_pure_shifted_pine_operand(expr: str, shift_var: str) -> bool:
+    """Verify ``expr`` is a balanced ``<ident_or_call>[<shift_var>]`` with no unshifted ops."""
+    s = expr.strip()
+    suffix = f"[{shift_var}]"
+    if not s.endswith(suffix):
+        return False
+    base = s[: -len(suffix)].strip()
+    if not base:
+        return False
+    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*", base):
+        return True
+    m_call = re.match(r"^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*\s*\(", base)
+    if not m_call:
+        return False
+    depth = 0
+    for idx in range(m_call.end() - 1, len(base)):
+        ch = base[idx]
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                return idx == len(base) - 1
+    return False
+
+
 def _verify_htf_request_causal_bindings(code_only: str) -> bool:
     """Verify every request.security* call binds [idx_htf] per output & [idx_cur] per result var."""
+    htf_decls = re.findall(
+        r"(?m)^\s*(?:int\s+)?idx_htf\s*(?::=|\+=|-=|\*=|/=|%=|=)(?!=)(.+)$", code_only
+    )
+    cur_decls = re.findall(
+        r"(?m)^\s*(?:int\s+)?idx_cur\s*(?::=|\+=|-=|\*=|/=|%=|=)(?!=)(.+)$", code_only
+    )
+    if len(htf_decls) != 1 or len(cur_decls) != 1:
+        return False
+    if re.search(r"\bidx_(?:htf|cur)\s*(?::=|\+=|-=|\*=|/=|%=|=)(?!=)", code_only):
+        # Allow exactly the 2 top-level declarations checked below.
+        all_assigns = re.findall(
+            r"(?:^|[,\s])(?:int\s+)?(idx_(?:htf|cur))\s*(?::=|\+=|-=|\*=|/=|%=|=)(?!=)",
+            code_only,
+        )
+        if sorted(all_assigns) != ["idx_cur", "idx_htf"]:
+            return False
     if not (
         re.search(
-            r"(?m)^\s*int\s+idx_htf\s*=\s*barstate\.isrealtime\s*\?\s*1\s*:\s*0\s*$",
+            r"(?m)^int\s+idx_htf\s*=\s*barstate\.isrealtime\s*\?\s*1\s*:\s*0\s*$",
             code_only,
         )
         and re.search(
-            r"(?m)^\s*int\s+idx_cur\s*=\s*barstate\.isrealtime\s*\?\s*0\s*:\s*1\s*$",
+            r"(?m)^int\s+idx_cur\s*=\s*barstate\.isrealtime\s*\?\s*0\s*:\s*1\s*$",
             code_only,
         )
-        and not re.search(r"\bidx_(?:htf|cur)\s*:=", code_only)
     ):
         return False
 
@@ -986,9 +1136,11 @@ def _verify_htf_request_causal_bindings(code_only: str) -> bool:
 
         if ret_expr.startswith("[") and ret_expr.endswith("]"):
             ret_elems = _split_top_level_args(ret_expr[1:-1])
-            if not ret_elems or not all(el.endswith("[idx_htf]") for el in ret_elems):
+            if not ret_elems or not all(
+                _is_pure_shifted_pine_operand(el, "idx_htf") for el in ret_elems
+            ):
                 return False
-        elif not ret_expr.endswith("[idx_htf]"):
+        elif not _is_pure_shifted_pine_operand(ret_expr, "idx_htf"):
             return False
 
         call_line_idx = code_only[: m_sec.start()].count("\n")
@@ -1013,7 +1165,7 @@ def _verify_htf_request_causal_bindings(code_only: str) -> bool:
             return False
         tail_code = "\n".join(code_lines[call_line_idx + 1 :])
         for var in assigned_vars:
-            if re.search(rf"\b{re.escape(var)}\s*:=", tail_code):
+            if re.search(rf"\b{re.escape(var)}\s*(?::=|\+=|-=|\*=|/=|%=|=)(?!=)", tail_code):
                 return False
             uses = list(re.finditer(rf"\b{re.escape(var)}\b", tail_code))
             if not uses:
@@ -1026,56 +1178,103 @@ def _verify_htf_request_causal_bindings(code_only: str) -> bool:
 
 def _verify_display_guards_strict(
     comments_stripped: str, code_only: str
-) -> tuple[bool, bool, bool]:
-    """Verify actual ``i_show_card`` guard, VWAP default-off, and multiline clean display args."""
+) -> tuple[bool, bool, bool, set[str]]:
+    """Verify ``i_show_card`` guard, VWAP default-off, clean display args, and screener plots."""
     show_card_input = bool(_tv_layout._SHOW_CARD_FALSE_RE.search(comments_stripped))
     show_card_guarded = False
-    if show_card_input and not re.search(r"\bi_show_card\s*:=", code_only):
+    if show_card_input and not re.search(r"\bi_show_card\s*(?::=|\+=|-=|\*=|/=|%=)", code_only):
         card_lines = code_only.splitlines()
+        # Collect any user functions that draw into a table so wrapped helpers cannot bypass.
+        card_helper_fns: set[str] = {"f_row"}
+        fn_bodies: dict[str, str] = {}
+        i_fn = 0
+        while i_fn < len(card_lines):
+            ln_fn = card_lines[i_fn]
+            m_fdef = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\)\s*=>\s*(.*)$", ln_fn)
+            if m_fdef:
+                fname = m_fdef.group(1)
+                b_parts = [m_fdef.group(2)]
+                j_fn = i_fn + 1
+                while j_fn < len(card_lines):
+                    nxt_fn = card_lines[j_fn]
+                    if not nxt_fn.strip():
+                        j_fn += 1
+                        continue
+                    if (len(nxt_fn) - len(nxt_fn.lstrip(" \t"))) == 0:
+                        break
+                    b_parts.append(nxt_fn.strip())
+                    j_fn += 1
+                fn_bodies[fname] = " ".join(b_parts)
+                i_fn = j_fn
+                continue
+            i_fn += 1
+        changed = True
+        while changed:
+            changed = False
+            for fname, fbody in fn_bodies.items():
+                if fname not in card_helper_fns and (
+                    re.search(r"\btable\.cell\s*\(", fbody)
+                    or any(re.search(rf"\b{re.escape(hf)}\s*\(", fbody) for hf in card_helper_fns)
+                ):
+                    card_helper_fns.add(fname)
+                    changed = True
+
         if_stack: list[tuple[int, bool]] = []
-        in_f_row_def = False
+        in_fn_def = False
         saw_card_row = False
         all_card_rows_guarded = True
-        for ln in card_lines:
+        idx_ln = 0
+        while idx_ln < len(card_lines):
+            ln = card_lines[idx_ln]
             if not ln.strip():
+                idx_ln += 1
                 continue
             indent = len(ln) - len(ln.lstrip(" \t"))
-            if in_f_row_def and indent == 0:
-                in_f_row_def = False
-            if re.match(r"^f_row\s*\(", ln):
-                in_f_row_def = True
+            if in_fn_def and indent == 0:
+                in_fn_def = False
+            if re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\)\s*=>", ln):
+                in_fn_def = True
+                idx_ln += 1
+                continue
+            if in_fn_def:
+                idx_ln += 1
                 continue
             while if_stack and indent <= if_stack[-1][0]:
                 if_stack.pop()
             m_if = re.match(r"^\s*if\s+(.+)$", ln)
             if m_if:
-                cond_parts = _split_top_level_and_strict(m_if.group(1))
-                if_stack.append((indent, bool(cond_parts and "i_show_card" in cond_parts)))
+                cond_parts = [m_if.group(1).strip()]
+                j_if = idx_ln + 1
+                while j_if < len(card_lines):
+                    nxt_if = card_lines[j_if]
+                    if not nxt_if.strip():
+                        j_if += 1
+                        continue
+                    nxt_indent = len(nxt_if) - len(nxt_if.lstrip(" \t"))
+                    if nxt_indent > indent and re.match(
+                        r"^(?:and|or|\?|:|\)|\])\b|^(?:and|or)\s", nxt_if.strip()
+                    ):
+                        cond_parts.append(nxt_if.strip())
+                        j_if += 1
+                        continue
+                    break
+                full_cond = " ".join(cond_parts)
+                parsed_parts = _split_top_level_and_strict(full_cond)
+                if_stack.append((indent, bool(parsed_parts and "i_show_card" in parsed_parts)))
+                idx_ln = j_if
                 continue
-            is_card_draw = bool(re.search(r"(?<![.\w])f_row\s*\(\s*card\s*,", ln)) or (
-                not in_f_row_def and bool(re.search(r"(?<![.\w])table\.cell\s*\(\s*card\s*,", ln))
+            is_card_draw = bool(re.search(r"(?<![.\w])table\.cell\s*\(", ln)) or any(
+                bool(re.search(rf"(?<![.\w]){re.escape(hf)}\s*\(", ln)) for hf in card_helper_fns
             )
             if is_card_draw:
                 saw_card_row = True
                 if not any(guarded for _, guarded in if_stack):
                     all_card_rows_guarded = False
                     break
+            idx_ln += 1
         show_card_guarded = saw_card_row and all_card_rows_guarded
 
-    plot_vwap_input = bool(_tv_layout._PLOT_VWAP_FALSE_RE.search(comments_stripped))
-    plot_calls = _iter_executable_pine_calls(comments_stripped, _PINE_PLOT_ONLY_CALL_RE)
-    vwap_call_args_list: list[str] = []
-    for _, _, open_idx in plot_calls:
-        try:
-            pargs, _ = _extract_balanced_call_args(comments_stripped, open_idx)
-        except ValueError:
-            return False, False, False
-        parts = _split_top_level_args(pargs)
-        if parts and re.fullmatch(r"i_plot_vwap\s*\?\s*vwap_val\s*:\s*na", parts[0].strip()):
-            vwap_call_args_list.append(pargs)
-    plot_vwap_default_false = plot_vwap_input and len(vwap_call_args_list) == 1
-
-    def _has_clean_display_kw(args_text: str) -> bool:
+    def _has_clean_display_kw(args_text: str, *, require_data_window: bool = False) -> bool:
         kw_display: str | None = None
         for a in _split_top_level_args(args_text):
             m_kw = _PINE_KWARG_RE.match(a)
@@ -1086,7 +1285,46 @@ def _verify_display_guards_strict(
             return False
         if "display.status_line" in kw_display or "display.all" in kw_display:
             return False
+        if require_data_window:
+            return "display.data_window" in kw_display
         return "display.pane" in kw_display or "display.data_window" in kw_display
+
+    plot_vwap_input = bool(_tv_layout._PLOT_VWAP_FALSE_RE.search(comments_stripped))
+    plot_calls = _iter_executable_pine_calls(comments_stripped, _PINE_PLOT_ONLY_CALL_RE)
+    vwap_call_args_list: list[str] = []
+    extra_vwap_or_dirty = False
+    exec_screener_titles: set[str] = set()
+    for _, _, open_idx in plot_calls:
+        try:
+            pargs, _ = _extract_balanced_call_args(comments_stripped, open_idx)
+        except ValueError:
+            return False, False, False, set()
+        parts = _split_top_level_args(pargs)
+        if not parts:
+            continue
+        series_expr = parts[0].strip()
+        kw_map: dict[str, str] = {}
+        for a in parts[1:]:
+            m_kw = _PINE_KWARG_RE.match(a)
+            if m_kw:
+                kw_map[m_kw.group(1)] = m_kw.group(2).strip()
+        if "display" in kw_map and (
+            "display.status_line" in kw_map["display"] or "display.all" in kw_map["display"]
+        ):
+            extra_vwap_or_dirty = True
+        if re.fullmatch(r"i_plot_vwap\s*\?\s*vwap_val\s*:\s*na", series_expr):
+            vwap_call_args_list.append(pargs)
+        elif re.search(r"\bvwap_val\b", series_expr):
+            extra_vwap_or_dirty = True
+        t_val = _unquote_single_pine_string(kw_map.get("title", ""))
+        if t_val and t_val.startswith("T0_TA14_"):
+            if not _has_clean_display_kw(pargs, require_data_window=True):
+                extra_vwap_or_dirty = True
+            else:
+                exec_screener_titles.add(t_val)
+    plot_vwap_default_false = (
+        plot_vwap_input and len(vwap_call_args_list) == 1 and not extra_vwap_or_dirty
+    )
 
     plotshape_calls = _iter_executable_pine_calls(comments_stripped, _PINE_PLOTSHAPE_CALL_RE)
     plotshape_args_list: list[str] = []
@@ -1094,15 +1332,16 @@ def _verify_display_guards_strict(
         try:
             ps_args, _ = _extract_balanced_call_args(comments_stripped, open_idx)
         except ValueError:
-            return False, False, False
+            return False, False, False, set()
         plotshape_args_list.append(ps_args)
 
     clean_status_line = (
-        bool(plotshape_args_list)
+        not extra_vwap_or_dirty
+        and bool(plotshape_args_list)
         and bool(vwap_call_args_list)
         and all(_has_clean_display_kw(a) for a in (*plotshape_args_list, *vwap_call_args_list))
     )
-    return show_card_guarded, plot_vwap_default_false, clean_status_line
+    return show_card_guarded, plot_vwap_default_false, clean_status_line, exec_screener_titles
 
 
 class PineCompanionCockpitSummary(BaseModel):
@@ -1242,12 +1481,23 @@ def _audit_pine_companion_from_bytes(
     raw_alert_calls = len(_RAW_ALERT_CALL_RE.findall(code_only))
     ac_count, ac_payloads_ok = _verify_alertconditions_strict(comments_stripped, code_only)
 
-    screener_titles = set(_tv_layout._SCREENER_PLOT_RE.findall(comments_stripped))
+    show_card_default_false, plot_vwap_default_false, clean_status_line, screener_titles = (
+        _verify_display_guards_strict(comments_stripped, code_only)
+    )
     expected_titles = {col.plot_title for col in _tv_layout.get_screener_column_contract()}
     screener_ok = expected_titles.issubset(screener_titles)
 
     has_lookahead_on = "barmerge.lookahead_on" in code_only
-    has_1t = '"1T"' in comments_stripped or "'1T'" in comments_stripped
+    has_1t = False
+    for _, _, req_open_idx in _iter_executable_pine_calls(comments_stripped, _PINE_REQ_CALL_RE):
+        try:
+            req_args_txt, _ = _extract_balanced_call_args(comments_stripped, req_open_idx)
+        except ValueError:
+            has_1t = True
+            break
+        if '"1T"' in req_args_txt or "'1T'" in req_args_txt:
+            has_1t = True
+            break
     has_varip = bool(re.search(r"\bvarip\b", code_only))
     has_confirmed = "barstate.isconfirmed" in code_only
     has_risk_dup = bool(_tv_layout._DUPLICATED_RISK_MATH_RE.search(code_only))
@@ -1255,9 +1505,6 @@ def _audit_pine_companion_from_bytes(
     raw_ign_exprs = _tv_layout._RAW_IGNITION_LINE_RE.findall(code_only)
     mtf_delays_ignition = any(
         bool(_tv_layout._LAGGING_MTF_HARD_GATE_RE.search(expr)) for expr in raw_ign_exprs
-    )
-    show_card_default_false, plot_vwap_default_false, clean_status_line = (
-        _verify_display_guards_strict(comments_stripped, code_only)
     )
 
     slot_ceiling = min(
@@ -1768,6 +2015,39 @@ def _nyse_24x5_session_date(ts_utc: datetime) -> date | None:
     return cand if cand in valid_days else None
 
 
+def _parse_aware_utc(raw: Any) -> datetime | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    norm = f"{raw[:-1]}+00:00" if raw.endswith(("Z", "z")) else raw.strip()
+    try:
+        dt = datetime.fromisoformat(norm)
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() is None:
+        return None
+    try:
+        return dt.astimezone(UTC)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _record_is_as_of(rec: Mapping[str, Any], eff_now: datetime) -> tuple[bool, datetime | None]:
+    """Return ``(is_visible_as_of, alert_dt_utc)`` checking both alert & eval timestamps."""
+    alert_raw = rec.get("alert_ts_utc")
+    eval_raw = rec.get("eval_ts_utc")
+    alert_dt = _parse_aware_utc(alert_raw) if alert_raw is not None else None
+    eval_dt = _parse_aware_utc(eval_raw) if eval_raw is not None else None
+    if alert_raw is not None and alert_dt is None:
+        return False, None
+    if eval_raw is not None and eval_dt is None:
+        return False, None
+    if alert_dt is not None and alert_dt > eff_now:
+        return False, None
+    if eval_dt is not None and eval_dt > eff_now:
+        return False, None
+    return True, alert_dt or eval_dt
+
+
 def _count_distinct_ny_sessions_by_track(
     post_alert_doc: Mapping[str, Any] | None,
     *,
@@ -1791,60 +2071,13 @@ def _count_distinct_ny_sessions_by_track(
         if cls in {"", "PENDING_OUTCOME"}:
             continue
         track = str(rec.get("track") or TRACK_1_TECHNICAL_SECTOR_MID_LARGE)
-        ts_raw = rec.get("alert_ts_utc") or rec.get("eval_ts_utc")
-        if isinstance(ts_raw, str) and ts_raw.strip():
-            norm = f"{ts_raw[:-1]}+00:00" if ts_raw.endswith(("Z", "z")) else ts_raw
-            try:
-                dt = datetime.fromisoformat(norm)
-            except ValueError:
-                continue
-            if dt.tzinfo is None or dt.utcoffset() is None:
-                continue
-            dt_utc = dt.astimezone(UTC)
-            if dt_utc > eff_now:
-                continue
-            sess_d = _nyse_24x5_session_date(dt_utc)
-            if sess_d is not None:
-                by_track_dates.setdefault(track, set()).add(sess_d)
+        ok, dt_utc = _record_is_as_of(rec, eff_now)
+        if not ok or dt_utc is None:
+            continue
+        sess_d = _nyse_24x5_session_date(dt_utc)
+        if sess_d is not None:
+            by_track_dates.setdefault(track, set()).add(sess_d)
     return {k: len(v) for k, v in by_track_dates.items()}
-
-
-def _count_future_mature_records_by_track(
-    post_alert_doc: Mapping[str, Any] | None,
-    *,
-    now_utc: datetime,
-) -> dict[str, int]:
-    """Count mature records dated strictly after ``now_utc`` per track."""
-    counts: dict[str, int] = {
-        TRACK_1_TECHNICAL_SECTOR_MID_LARGE: 0,
-        TRACK_2_SMALL_CAP_EARLY_EXTREME: 0,
-    }
-    if not isinstance(post_alert_doc, Mapping):
-        return counts
-    recs = post_alert_doc.get("records")
-    if not isinstance(recs, list):
-        return counts
-    for rec in recs:
-        if not isinstance(rec, Mapping):
-            continue
-        cls = str(rec.get("classification") or "").upper()
-        if cls in {"", "PENDING_OUTCOME"}:
-            continue
-        ts_raw = rec.get("alert_ts_utc") or rec.get("eval_ts_utc")
-        if isinstance(ts_raw, str) and ts_raw.strip():
-            norm = f"{ts_raw[:-1]}+00:00" if ts_raw.endswith(("Z", "z")) else ts_raw
-            try:
-                dt = datetime.fromisoformat(norm)
-            except ValueError:
-                continue
-            if (
-                dt.tzinfo is not None
-                and dt.utcoffset() is not None
-                and dt.astimezone(UTC) > now_utc
-            ):
-                track = str(rec.get("track") or TRACK_1_TECHNICAL_SECTOR_MID_LARGE)
-                counts[track] = counts.get(track, 0) + 1
-    return counts
 
 
 def build_post_alert_progress(
@@ -1855,13 +2088,28 @@ def build_post_alert_progress(
     """Build Track 1 & Track 2 promotion-gate progress models and graded outcome table."""
     eff_now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     sessions_by_track = _count_distinct_ny_sessions_by_track(post_alert_doc, now_utc=eff_now)
-    future_mature_by_track = _count_future_mature_records_by_track(post_alert_doc, now_utc=eff_now)
     by_track_raw = (
         post_alert_doc.get("by_track")
         if isinstance(post_alert_doc, Mapping)
         and isinstance(post_alert_doc.get("by_track"), Mapping)
         else {}
     )
+    raw_recs = (
+        post_alert_doc.get("records")
+        if isinstance(post_alert_doc, Mapping) and isinstance(post_alert_doc.get("records"), list)
+        else None
+    )
+    as_of_recs: list[Mapping[str, Any]] = []
+    future_by_track: set[str] = set()
+    if raw_recs is not None:
+        for rec in raw_recs:
+            if not isinstance(rec, Mapping):
+                continue
+            ok, _ = _record_is_as_of(rec, eff_now)
+            if ok:
+                as_of_recs.append(rec)
+            else:
+                future_by_track.add(str(rec.get("track") or TRACK_1_TECHNICAL_SECTOR_MID_LARGE))
 
     progress_list: list[TrackPromotionProgress] = []
     for track_name in (TRACK_1_TECHNICAL_SECTOR_MID_LARGE, TRACK_2_SMALL_CAP_EARLY_EXTREME):
@@ -1871,38 +2119,123 @@ def build_post_alert_progress(
         counts = tdoc.get("classification_counts")
         if not isinstance(counts, Mapping):
             counts = {}
-        reported_mature = int(tdoc.get("usable_denominator") or 0)
-        mature_n = max(0, reported_mature - future_mature_by_track.get(track_name, 0))
+        if raw_recs is not None and track_name in future_by_track:
+            t_recs = [
+                r
+                for r in as_of_recs
+                if str(r.get("track") or TRACK_1_TECHNICAL_SECTOR_MID_LARGE) == track_name
+            ]
+            mature_recs = [
+                r
+                for r in t_recs
+                if str(r.get("classification") or "").upper() not in {"", "PENDING_OUTCOME"}
+            ]
+            if True:
+                total_alerts_n = len(t_recs)
+                mature_n = len(mature_recs)
+                c_true = sum(
+                    1
+                    for r in t_recs
+                    if str(r.get("classification") or "").upper() == "TRUE_EARLY_META_TREND"
+                )
+                c_trap = sum(
+                    1
+                    for r in t_recs
+                    if str(r.get("classification") or "").upper() == "POST_INCENTIVE_CHASE_TRAP"
+                )
+                c_noise = sum(
+                    1
+                    for r in t_recs
+                    if str(r.get("classification") or "").upper() == "FALSE_ALARM_NOISE"
+                )
+                c_pend = sum(
+                    1
+                    for r in t_recs
+                    if str(r.get("classification") or "").upper() in {"", "PENDING_OUTCOME"}
+                )
+
+                def _mean_str(vals: list[float]) -> str | None:
+                    return f"{sum(vals) / len(vals):.2f}" if vals else None
+
+                m_net = _mean_str(
+                    [
+                        v
+                        for r in mature_recs
+                        if (v := _first_finite_float(r, ("net_bps", "mark_to_horizon_net_bps")))
+                        is not None
+                    ]
+                )
+                m_mfe = _mean_str(
+                    [
+                        v
+                        for r in mature_recs
+                        if (v := _first_finite_float(r, ("mfe_bps", "full_horizon_mfe_bps")))
+                        is not None
+                    ]
+                )
+                m_mae = _mean_str(
+                    [
+                        v
+                        for r in mature_recs
+                        if (v := _first_finite_float(r, ("mae_bps", "full_horizon_mae_bps")))
+                        is not None
+                    ]
+                )
+                m_r = _mean_str(
+                    [
+                        v
+                        for r in mature_recs
+                        if (v := _first_finite_float(r, ("net_r_multiple", "gross_r_multiple")))
+                        is not None
+                    ]
+                )
+            else:
+                total_alerts_n = int(tdoc.get("total_alerts") or 0)
+                mature_n = int(tdoc.get("usable_denominator") or 0)
+                c_true = int(counts.get("TRUE_EARLY_META_TREND") or 0)
+                c_trap = int(counts.get("POST_INCENTIVE_CHASE_TRAP") or 0)
+                c_noise = int(counts.get("FALSE_ALARM_NOISE") or 0)
+                c_pend = int(counts.get("PENDING_OUTCOME") or 0)
+                m_net = str(tdoc["mean_net_bps"]) if tdoc.get("mean_net_bps") is not None else None
+                m_mfe = str(tdoc["mean_mfe_bps"]) if tdoc.get("mean_mfe_bps") is not None else None
+                m_mae = str(tdoc["mean_mae_bps"]) if tdoc.get("mean_mae_bps") is not None else None
+                m_r = (
+                    str(tdoc["mean_r_multiple"])
+                    if tdoc.get("mean_r_multiple") is not None
+                    else None
+                )
+        else:
+            total_alerts_n = int(tdoc.get("total_alerts") or 0)
+            mature_n = int(tdoc.get("usable_denominator") or 0)
+            c_true = int(counts.get("TRUE_EARLY_META_TREND") or 0)
+            c_trap = int(counts.get("POST_INCENTIVE_CHASE_TRAP") or 0)
+            c_noise = int(counts.get("FALSE_ALARM_NOISE") or 0)
+            c_pend = int(counts.get("PENDING_OUTCOME") or 0)
+            m_net = str(tdoc["mean_net_bps"]) if tdoc.get("mean_net_bps") is not None else None
+            m_mfe = str(tdoc["mean_mfe_bps"]) if tdoc.get("mean_mfe_bps") is not None else None
+            m_mae = str(tdoc["mean_mae_bps"]) if tdoc.get("mean_mae_bps") is not None else None
+            m_r = str(tdoc["mean_r_multiple"]) if tdoc.get("mean_r_multiple") is not None else None
+
         sessions_n = sessions_by_track.get(track_name, 0)
         gate_ok = mature_n >= MIN_MATURE_N and sessions_n >= MIN_NYSE_SESSIONS
         progress_list.append(
             TrackPromotionProgress(
                 track=track_name,
-                total_alerts=int(tdoc.get("total_alerts") or 0),
+                total_alerts=total_alerts_n,
                 mature_n=mature_n,
                 mature_progress_pct=round(min(100.0, (mature_n / MIN_MATURE_N) * 100.0), 1),
                 nyse_sessions_observed=sessions_n,
                 nyse_sessions_progress_pct=round(
                     min(100.0, (sessions_n / MIN_NYSE_SESSIONS) * 100.0), 1
                 ),
-                true_early_meta_trend=int(counts.get("TRUE_EARLY_META_TREND") or 0),
-                post_incentive_chase_trap=int(counts.get("POST_INCENTIVE_CHASE_TRAP") or 0),
-                false_alarm_noise=int(counts.get("FALSE_ALARM_NOISE") or 0),
-                pending_outcome=int(counts.get("PENDING_OUTCOME") or 0),
-                mean_net_bps=(
-                    str(tdoc["mean_net_bps"]) if tdoc.get("mean_net_bps") is not None else None
-                ),
-                mean_mfe_bps=(
-                    str(tdoc["mean_mfe_bps"]) if tdoc.get("mean_mfe_bps") is not None else None
-                ),
-                mean_mae_bps=(
-                    str(tdoc["mean_mae_bps"]) if tdoc.get("mean_mae_bps") is not None else None
-                ),
-                mean_r_multiple=(
-                    str(tdoc["mean_r_multiple"])
-                    if tdoc.get("mean_r_multiple") is not None
-                    else None
-                ),
+                true_early_meta_trend=c_true,
+                post_incentive_chase_trap=c_trap,
+                false_alarm_noise=c_noise,
+                pending_outcome=c_pend,
+                mean_net_bps=m_net,
+                mean_mfe_bps=m_mfe,
+                mean_mae_bps=m_mae,
+                mean_r_multiple=m_r,
                 promotion_gate_status=(
                     "ELIGIBLE_FOR_AB_EVALUATION" if gate_ok else "INSUFFICIENT_SAMPLE"
                 ),
@@ -1923,34 +2256,31 @@ def build_post_alert_progress(
         "alert_ts_utc": pl.String,
     }
     rows: list[dict[str, Any]] = []
-    if isinstance(post_alert_doc, Mapping) and isinstance(post_alert_doc.get("records"), list):
-        for rec in post_alert_doc["records"]:
-            if not isinstance(rec, Mapping):
-                continue
-            norm_s = normalize_side(rec.get("side"))
-            rows.append(
-                {
-                    "symbol": sanitize_display_text(rec.get("symbol") or "").upper(),
-                    "track": sanitize_display_text(
-                        rec.get("track") or TRACK_1_TECHNICAL_SECTOR_MID_LARGE
-                    ),
-                    "side": norm_s if norm_s is not None else "UNKNOWN",
-                    "classification": sanitize_display_text(
-                        rec.get("classification") or "PENDING_OUTCOME"
-                    ),
-                    "entry_price": (
-                        str(rec.get("entry_price")) if rec.get("entry_price") is not None else "N/A"
-                    ),
-                    "net_bps": _first_finite_float(rec, ("net_bps", "mark_to_horizon_net_bps")),
-                    "mfe_bps": _first_finite_float(rec, ("mfe_bps", "full_horizon_mfe_bps")),
-                    "mae_bps": _first_finite_float(rec, ("mae_bps", "full_horizon_mae_bps")),
-                    "r_multiple": _first_finite_float(rec, ("net_r_multiple", "gross_r_multiple")),
-                    "lossless_tier": sanitize_display_text(
-                        rec.get("highest_lossless_tier_reached") or "NONE"
-                    ),
-                    "alert_ts_utc": sanitize_display_text(rec.get("alert_ts_utc") or ""),
-                }
-            )
+    for rec in as_of_recs:
+        norm_s = normalize_side(rec.get("side"))
+        rows.append(
+            {
+                "symbol": sanitize_display_text(rec.get("symbol") or "").upper(),
+                "track": sanitize_display_text(
+                    rec.get("track") or TRACK_1_TECHNICAL_SECTOR_MID_LARGE
+                ),
+                "side": norm_s if norm_s is not None else "UNKNOWN",
+                "classification": sanitize_display_text(
+                    rec.get("classification") or "PENDING_OUTCOME"
+                ),
+                "entry_price": (
+                    str(rec.get("entry_price")) if rec.get("entry_price") is not None else "N/A"
+                ),
+                "net_bps": _first_finite_float(rec, ("net_bps", "mark_to_horizon_net_bps")),
+                "mfe_bps": _first_finite_float(rec, ("mfe_bps", "full_horizon_mfe_bps")),
+                "mae_bps": _first_finite_float(rec, ("mae_bps", "full_horizon_mae_bps")),
+                "r_multiple": _first_finite_float(rec, ("net_r_multiple", "gross_r_multiple")),
+                "lossless_tier": sanitize_display_text(
+                    rec.get("highest_lossless_tier_reached") or "NONE"
+                ),
+                "alert_ts_utc": sanitize_display_text(rec.get("alert_ts_utc") or ""),
+            }
+        )
     records_df = pl.DataFrame(rows, schema=rec_schema) if rows else pl.DataFrame(schema=rec_schema)
     if records_df.height > 0:
         records_df = records_df.sort(
@@ -2630,8 +2960,16 @@ def _parse_midpoint_shadow_json(
     illusion_pct = _extract_pct_metric(
         summary, "queue_illusion_pct", "queue_priority_fill_rate_illusion"
     )
+    if strict_pct is not None and not (0.0 <= strict_pct <= 100.0):
+        return None
+    if aot_pct is not None and not (0.0 <= aot_pct <= 100.0):
+        return None
+    if strict_pct is not None and aot_pct is not None and strict_pct > aot_pct:
+        return None
     if illusion_pct is None and strict_pct is not None and aot_pct is not None:
         illusion_pct = round(aot_pct - strict_pct, 2)
+    if illusion_pct is not None and not (0.0 <= illusion_pct <= 100.0):
+        return None
     rt_cost = _first_finite_float(summary, ("mean_effective_rt_cost_bps", "mean_rt_cost_bps"))
     return {
         "source": source_name,
@@ -2798,22 +3136,26 @@ def _validate_perf_manifest_integrity(
     if not isinstance(perf_doc, Mapping):
         return False, "missing_perf_doc"
     schema_v = perf_doc.get("schema_version")
-    if schema_v not in _ALLOWED_PERF_SCHEMAS:
+    if not isinstance(schema_v, str) or schema_v not in _ALLOWED_PERF_SCHEMAS:
         return False, f"invalid_perf_schema:{schema_v!r}"
     gen_raw = perf_doc.get("generated_at_utc")
     if not isinstance(gen_raw, str) or not gen_raw.strip():
         return False, "missing_perf_generated_at_utc"
-    norm = f"{gen_raw[:-1]}+00:00" if gen_raw.endswith(("Z", "z")) else gen_raw
+    norm = f"{gen_raw[:-1]}+00:00" if gen_raw.endswith(("Z", "z")) else gen_raw.strip()
     try:
         gen_dt = datetime.fromisoformat(norm)
     except ValueError:
         return False, "invalid_perf_generated_at_utc"
     if gen_dt.tzinfo is None or gen_dt.utcoffset() is None:
         return False, "naive_perf_generated_at_utc"
-    gen_utc = gen_dt.astimezone(UTC)
-    if gen_utc > now_utc + timedelta(minutes=5):
+    try:
+        gen_utc = gen_dt.astimezone(UTC)
+        age_secs = (now_utc.astimezone(UTC) - gen_utc).total_seconds()
+    except (ValueError, OverflowError):
+        return False, "out_of_range_perf_generated_at_utc"
+    if age_secs < -60.0:
         return False, "future_perf_generated_at_utc"
-    if now_utc - gen_utc > timedelta(hours=24):
+    if age_secs > 900.0:
         return False, "stale_perf_generated_at_utc"
     declared_sha = perf_doc.get(_PERF_DIGEST_FIELD)
     if not isinstance(declared_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", declared_sha):
@@ -2828,19 +3170,20 @@ def _validate_perf_manifest_integrity(
         witness_path = perf_path.with_name(f"{perf_path.name}.sha256")
         if witness_path.is_symlink():
             return False, "symlink_perf_witness"
-        if witness_path.exists():
-            if not witness_path.is_file() or perf_raw_bytes is None:
-                return False, "unreadable_perf_witness"
-            try:
-                w_text = witness_path.read_bytes().decode("utf-8").strip()
-            except (OSError, UnicodeDecodeError):
-                return False, "corrupt_perf_witness"
-            m_w = _SHA256_WITNESS_RE.fullmatch(w_text)
-            if not m_w or m_w.group(2) != perf_path.name:
-                return False, "malformed_perf_witness"
-            file_sha = hashlib.sha256(perf_raw_bytes).hexdigest()
-            if not hmac.compare_digest(m_w.group(1), file_sha):
-                return False, "perf_witness_sha256_mismatch"
+        if not witness_path.exists():
+            return False, "missing_perf_witness"
+        if not witness_path.is_file() or perf_raw_bytes is None:
+            return False, "unreadable_perf_witness"
+        try:
+            w_text = witness_path.read_bytes().decode("utf-8").strip()
+        except (OSError, UnicodeDecodeError):
+            return False, "corrupt_perf_witness"
+        m_w = _SHA256_WITNESS_RE.fullmatch(w_text)
+        if not m_w or m_w.group(2) != perf_path.name:
+            return False, "malformed_perf_witness"
+        file_sha = hashlib.sha256(perf_raw_bytes).hexdigest()
+        if not hmac.compare_digest(m_w.group(1), file_sha):
+            return False, "perf_witness_sha256_mismatch"
     return True, None
 
 
@@ -2876,8 +3219,14 @@ def _extract_verified_unprotected_count(perf_doc: Mapping[str, Any] | None) -> i
             return None
         lane_sum = 0
         saw_lane_unprot = False
+        missing_open_coverage = False
         for lane_obj in per_lane.values():
             if not isinstance(lane_obj, Mapping):
+                return None
+            if (
+                "all_shares_protected" in lane_obj
+                and type(lane_obj.get("all_shares_protected")) is not bool
+            ):
                 return None
             if lane_obj.get("all_shares_protected") is False:
                 return None
@@ -2888,12 +3237,38 @@ def _extract_verified_unprotected_count(perf_doc: Mapping[str, Any] | None) -> i
                 and lane_obj.get("live_execution_enabled") is not False
             ):
                 return None
+            lane_eh = lane_obj.get("entry_hold")
+            if isinstance(lane_eh, Mapping) and (
+                lane_eh.get("held") is True
+                or lane_eh.get("has_unprotected") is True
+                or bool(lane_eh.get("positions"))
+                or bool(lane_eh.get("unprotected_reason"))
+                or bool(lane_eh.get("unprotected_reasons"))
+            ):
+                return None
+            has_open_pos = (
+                (
+                    isinstance(lane_obj.get("position_shares_total"), (int, float))
+                    and not isinstance(lane_obj.get("position_shares_total"), bool)
+                    and lane_obj.get("position_shares_total", 0) > 0
+                )
+                or (
+                    isinstance(lane_obj.get("open_positions_count"), int)
+                    and not isinstance(lane_obj.get("open_positions_count"), bool)
+                    and lane_obj.get("open_positions_count", 0) > 0
+                )
+                or (isinstance(lane_obj.get("positions"), list) and len(lane_obj["positions"]) > 0)
+            )
             if "unprotected_shares_count" in lane_obj:
                 lu = lane_obj.get("unprotected_shares_count")
                 if type(lu) is not int or lu < 0:
                     return None
                 saw_lane_unprot = True
                 lane_sum += lu
+            elif has_open_pos:
+                missing_open_coverage = True
+        if missing_open_coverage:
+            return None
         if saw_lane_unprot:
             if top_val is None:
                 top_val = lane_sum
@@ -3062,12 +3437,20 @@ def build_cockpit_snapshot(
                 elif parsed_db is not None:
                     live_shadow_stats = parsed_db
 
+    raw_unprotected = _extract_verified_unprotected_count(perf_doc)
+    perf_integrity_ok, perf_integrity_err = _validate_perf_manifest_integrity(
+        perf_doc,
+        perf_path=perf_path_found,
+        perf_raw_bytes=perf_raw_bytes,
+        now_utc=effective_now,
+    )
+
     ranker_df = build_early_mover_ranker_df(movers_doc, finos_tv_doc)
     track_progress, post_alert_records_df = build_post_alert_progress(
         post_alert_doc, now_utc=effective_now
     )
     optuna_cpcv_df = build_optuna_cpcv_df(optuna_doc, sim_db_stats)
-    lossless_tier_df = build_lossless_tier_df(ranker_df, perf_doc)
+    lossless_tier_df = build_lossless_tier_df(ranker_df, perf_doc if perf_integrity_ok else None)
 
     effective_repo = repo_root if repo_root is not None else Path(__file__).resolve().parents[3]
     shared_admitted_libs: frozenset[str] = frozenset()
@@ -3090,13 +3473,6 @@ def build_cockpit_snapshot(
         pine_companion=pine_companion,
     )
 
-    raw_unprotected = _extract_verified_unprotected_count(perf_doc)
-    perf_integrity_ok, perf_integrity_err = _validate_perf_manifest_integrity(
-        perf_doc,
-        perf_path=perf_path_found,
-        perf_raw_bytes=perf_raw_bytes,
-        now_utc=effective_now,
-    )
     llp_map = (
         perf_doc.get("live_lane_performance")
         if isinstance(perf_doc, Mapping)
@@ -3119,9 +3495,23 @@ def build_cockpit_snapshot(
     )
     entry_hold = perf_doc.get("entry_hold") if isinstance(perf_doc, Mapping) else None
     entry_hold_pos = perf_doc.get("entry_hold_positions") if isinstance(perf_doc, Mapping) else None
-    entry_hold_clean = not (
-        isinstance(entry_hold, Mapping) and entry_hold.get("has_unprotected") is True
-    ) and not (isinstance(entry_hold_pos, list) and len(entry_hold_pos) > 0)
+    top_unprot_reason = (
+        perf_doc.get("unprotected_reason") if isinstance(perf_doc, Mapping) else None
+    )
+    entry_hold_clean = (
+        not (
+            isinstance(entry_hold, Mapping)
+            and (
+                entry_hold.get("held") is True
+                or entry_hold.get("has_unprotected") is True
+                or bool(entry_hold.get("positions"))
+                or bool(entry_hold.get("unprotected_reason"))
+                or bool(entry_hold.get("unprotected_reasons"))
+            )
+        )
+        and not (isinstance(entry_hold_pos, list) and len(entry_hold_pos) > 0)
+        and not (isinstance(top_unprot_reason, str) and bool(top_unprot_reason.strip()))
+    )
     safety_flags_compatible = (
         isinstance(perf_doc, Mapping)
         and perf_doc.get("paper_only") is True
@@ -3138,8 +3528,14 @@ def build_cockpit_snapshot(
     )
     if raw_unprotected is not None and raw_unprotected > 0:
         unprotected: int | None = raw_unprotected
-        protection_verified = True
         all_protected = False
+        if perf_integrity_ok and safety_flags_compatible:
+            protection_verified = True
+        else:
+            protection_verified = False
+            if perf_integrity_err:
+                degraded.append(f"unverified_protection:{perf_integrity_err}")
+            degraded.append(f"adverse_unprotected_shares_reported:{raw_unprotected}")
     elif (
         raw_unprotected == 0
         and perf_integrity_ok

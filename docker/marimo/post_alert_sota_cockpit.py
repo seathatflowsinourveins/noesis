@@ -99,13 +99,24 @@ def _(
                 and _safety.unprotected_shares_count is not None
                 and _safety.unprotected_shares_count > 0
             )
-            else "UNVERIFIED (NO DATA)"
+            else (
+                "ALERT: UNPROTECTED (UNVERIFIED)"
+                if (
+                    _safety.unprotected_shares_count is not None
+                    and _safety.unprotected_shares_count > 0
+                )
+                else "UNVERIFIED (NO DATA)"
+            )
         )
     )
     _unprot_txt = (
         str(_safety.unprotected_shares_count)
         if _safety.protection_verified and _safety.unprotected_shares_count is not None
-        else "UNVERIFIED"
+        else (
+            f"{_safety.unprotected_shares_count} (UNVERIFIED)"
+            if _safety.unprotected_shares_count is not None and _safety.unprotected_shares_count > 0
+            else "UNVERIFIED"
+        )
     )
     _staged_txt = (
         f"{_safety.staged_presets_total} (semi_auto_true={_safety.staged_semi_auto_confirmed_true})"
