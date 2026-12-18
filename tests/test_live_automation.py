@@ -6398,6 +6398,7 @@ def test_performance_momentum_trailing_and_combined_equity_telemetry(tmp_path: P
                     "generated_at_utc": now_iso,
                     "account_alias": acct,
                     "lane_id": lid,
+                    **({"account_id": "DU4002"} if acct == "IBKR_DU_4002" else {}),
                     "paper_only": True,
                     "live_execution_enabled": False,
                     "ready": True,
@@ -6616,6 +6617,36 @@ def test_performance_momentum_trailing_and_combined_equity_telemetry(tmp_path: P
         "tier0.staged_alert.stale_count",
     }
     assert expected_otel <= set(tel["otel_metric_names"])
+    assert "tier0_paper_farm_provenance_verified 1.0" in prom_text
+    assert "tier0.paper_farm.provenance_verified" in set(tel["otel_metric_names"])
+
+    # P1-18 & P2-02: Unverified provenance -> Prom NaN, OTel omitted, shared clock
+    from copy import deepcopy
+    from datetime import timedelta
+
+    unv_perf = deepcopy(perf)
+    unv_perf["summary"]["provenance_verified"] = False
+    unv_perf["per_lane"]["ALPACA_PA1"]["status_provenance_verified"] = False
+    unv_tel = record_paper_farm_telemetry(unv_perf, prom_output_path=tmp_path / "unv.prom")
+    unv_prom = unv_tel["prometheus_text"]
+    assert "tier0_paper_farm_provenance_verified 0.0" in unv_prom
+    assert "tier0_paper_farm_combined_equity_usd NaN" in unv_prom
+    assert (
+        'tier0_paper_farm_lane_provenance_verified{account="ALPACA_PA1",lane_id="L1_ORB_BURST"} 0.0'
+        in unv_prom
+    )
+    assert (
+        'tier0_paper_farm_equity_usd{account="ALPACA_PA1",lane_id="L1_ORB_BURST"} NaN' in unv_prom
+    )
+    assert "tier0.paper_farm.combined_equity_usd" not in set(unv_tel["otel_metric_names"])
+    assert "tier0.paper_farm.provenance_verified" in set(unv_tel["otel_metric_names"])
+
+    stale_ts = datetime.now(UTC) + timedelta(minutes=10)
+    stale_tel = record_paper_farm_telemetry(
+        perf, prom_output_path=tmp_path / "stale_clk.prom", now_utc=stale_ts
+    )
+    assert "tier0_momentum_top_score{" not in stale_tel["prometheus_text"]
+    assert "tier0.momentum.top_score" not in set(stale_tel["otel_metric_names"])
 
 
 def test_confirm_tv_alert_optional_account_lane_target_and_fail_closed(

@@ -1017,68 +1017,69 @@ def test_finos_wave21_three_endpoints_filters_sorting_and_advisory_invariants(
         ]
     )
     df = ranker.compute_all_market_5pillar_polars(sample_rows).sort("symbol", descending=True)
-    monkeypatch.setattr(
-        openbb_main,
-        "_load_finos_all_market_5pillar_snapshot",
-        lambda: {
-            "source_path": "PARQUET_LIVE",
-            "as_of_utc": "2026-12-08T01:01:00+00:00",
-            "parquet_age_seconds": 1.0,
-            "feed_source": "alpaca_boats",
-            "session": "OVERNIGHT",
-            "total_symbols_ranked": df.height,
-            "price_status": dict.fromkeys(df["symbol"], "CURRENT"),
-            "price_age_seconds": dict.fromkeys(df["symbol"], 1.0),
-            "measurements": ranker._observed_measurements(sample_rows, df),
-            "price_observed_at_utc": dict.fromkeys(df["symbol"], "2026-12-08T01:01:00+00:00"),
-            "ranked_df": df,
-        },
-    )
-    client = TestClient(openbb_main.app)
-    paths = client.get("/openapi.json").json()["paths"]
-    for route in ("/tier0/finos-sector-rotation", "/tier0/finos-sector-rotation-quadrant"):
-        assert route not in paths and client.get(route).status_code == 404
-    route = "/tier0/finos-all-market-5pillar"
-    assert {p["name"] for p in paths[route]["get"]["parameters"]} == {
-        "exclude_etf",
-        "min_price",
-        "limit",
-    }
-    rows = client.get(route, params={"limit": 0}).json()
-    assert len(rows) == df.height
-    assert [r["symbol"] for r in rows[:2]] == ["AAA", "ZZZ"]
-    assert [(r["symbol"], r["daily_chg_pct"]) for r in rows[-3:]] == [
-        ("NOCHANGE", 0.0),
-        ("JPM", -2.5),
-        ("UNMEASURED", None),
-    ]
-    assert rows[-3]["avwap_dist_pct"] == 0.0 and rows[-1]["avwap_dist_pct"] is None
-    assert all(r["order_eligible"] is False for r in rows)
-    for key in rows[0]:
-        assert not any(
-            w in key
-            for w in (
-                "sector",
-                "subtheme",
-                "peer",
-                "score",
-                "rank",
-                "tier",
-                "alpha",
-                "sic",
-                "stage",
-                "band",
-            )
+    with monkeypatch.context() as mp_5p:
+        mp_5p.setattr(
+            openbb_main,
+            "_load_finos_all_market_5pillar_snapshot",
+            lambda: {
+                "source_path": "PARQUET_LIVE",
+                "as_of_utc": "2026-12-08T01:01:00+00:00",
+                "parquet_age_seconds": 1.0,
+                "feed_source": "alpaca_boats",
+                "session": "OVERNIGHT",
+                "total_symbols_ranked": df.height,
+                "price_status": dict.fromkeys(df["symbol"], "CURRENT"),
+                "price_age_seconds": dict.fromkeys(df["symbol"], 1.0),
+                "measurements": ranker._observed_measurements(sample_rows, df),
+                "price_observed_at_utc": dict.fromkeys(df["symbol"], "2026-12-08T01:01:00+00:00"),
+                "ranked_df": df,
+            },
         )
-    first = client.get(
-        route, params={"limit": 1, "pillar_sort": "composite", "sector": "XLK"}
-    ).json()[0]
-    assert first["symbol"] == "AAA" and first["capped_count"] == len(rows) - 1
-    filtered = client.get(route, params={"exclude_etf": True, "min_price": 10}).json()
-    assert not {"XLK", "SPY", "PENNY"}.intersection(r["symbol"] for r in filtered)
-    assert filtered[0]["below_floor_count"] == 1
-    assert filtered[0]["not_stock_count"] == 2
-    assert filtered[0]["halted_count"] is filtered[0]["missing_prior_close_count"] is None
+        client = TestClient(openbb_main.app)
+        paths = client.get("/openapi.json").json()["paths"]
+        for route in ("/tier0/finos-sector-rotation", "/tier0/finos-sector-rotation-quadrant"):
+            assert route not in paths and client.get(route).status_code == 404
+        route = "/tier0/finos-all-market-5pillar"
+        assert {p["name"] for p in paths[route]["get"]["parameters"]} == {
+            "exclude_etf",
+            "min_price",
+            "limit",
+        }
+        rows = client.get(route, params={"limit": 0}).json()
+        assert len(rows) == df.height
+        assert [r["symbol"] for r in rows[:2]] == ["AAA", "ZZZ"]
+        assert [(r["symbol"], r["daily_chg_pct"]) for r in rows[-3:]] == [
+            ("NOCHANGE", 0.0),
+            ("JPM", -2.5),
+            ("UNMEASURED", None),
+        ]
+        assert rows[-3]["avwap_dist_pct"] == 0.0 and rows[-1]["avwap_dist_pct"] is None
+        assert all(r["order_eligible"] is False for r in rows)
+        for key in rows[0]:
+            assert not any(
+                w in key
+                for w in (
+                    "sector",
+                    "subtheme",
+                    "peer",
+                    "score",
+                    "rank",
+                    "tier",
+                    "alpha",
+                    "sic",
+                    "stage",
+                    "band",
+                )
+            )
+        first = client.get(
+            route, params={"limit": 1, "pillar_sort": "composite", "sector": "XLK"}
+        ).json()[0]
+        assert first["symbol"] == "AAA" and first["capped_count"] == len(rows) - 1
+        filtered = client.get(route, params={"exclude_etf": True, "min_price": 10}).json()
+        assert not {"XLK", "SPY", "PENNY"}.intersection(r["symbol"] for r in filtered)
+        assert filtered[0]["below_floor_count"] == 1
+        assert filtered[0]["not_stock_count"] == 2
+        assert filtered[0]["halted_count"] is filtered[0]["missing_prior_close_count"] is None
     _assert_paper_apps_mounted_widgets_never_read_live_or_mixed_sources(
         tmp_path / "mounted_isolation", monkeypatch
     )

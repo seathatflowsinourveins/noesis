@@ -121,7 +121,7 @@
       },
       "targets": [
         {
-          "expr": "max((tier0_paper_farm_combined_equity_usd and ((time() - timestamp(tier0_paper_farm_combined_equity_usd)) <= 120)))",
+          "expr": "max(tier0_paper_farm_combined_equity_usd) and (min(tier0_paper_farm_provenance_verified) == 1) and ((time() - min(tier0_paper_farm_provenance_observed_epoch_seconds)) <= 120) and ((time() - max(timestamp(tier0_paper_farm_combined_equity_usd))) <= 120)",
           "instant": true,
           "refId": "A"
         }
@@ -536,7 +536,7 @@
       },
       "targets": [
         {
-          "expr": "max by (account, lane_id) ((tier0_paper_farm_equity_usd_USD{account=~\"$account\", account!=\"\"} and ((time() - timestamp(tier0_paper_farm_equity_usd_USD{account=~\"$account\", account!=\"\"})) <= 120)))",
+          "expr": "max by (account, lane_id) ((tier0_paper_farm_equity_usd_USD{account=~\"$account\", account!=\"\"} or tier0_paper_farm_equity_usd{account=~\"$account\", account!=\"\"}) and on(account, lane_id) ((tier0_paper_farm_lane_provenance_verified == 1) and ((time() - tier0_paper_farm_lane_observed_epoch_seconds) <= 120)) and ((time() - timestamp(tier0_paper_farm_equity_usd_USD{account=~\"$account\", account!=\"\"} or tier0_paper_farm_equity_usd{account=~\"$account\", account!=\"\"})) <= 120))",
           "legendFormat": "{{account}} ({{lane_id}})",
           "instant": true,
           "refId": "A"
@@ -757,12 +757,12 @@
       },
       "targets": [
         {
-          "expr": "topk(8, max by (symbol, session) (tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"} and on(symbol) ((time() - max by (symbol) (tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"})) <= 120)))",
+          "expr": "topk(8, max by (symbol, session) (tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"} and on(symbol, session) ((time() - max by (symbol, session) (tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"})) <= 120) and on(symbol, session) ((time() - timestamp(tier0_momentum_rvol{symbol=~\"$symbol\", symbol!=\"\"})) <= 120)))",
           "legendFormat": "RVOL \u00b7 {{symbol}} ({{session}})",
           "refId": "A"
         },
         {
-          "expr": "topk(8, max by (symbol) (tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\", symbol!=\"\"} and on(symbol) ((time() - max by (symbol) (tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"})) <= 120)))",
+          "expr": "topk(8, max by (symbol) (tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\", symbol!=\"\"} and on(symbol) ((time() - max by (symbol) (tier0_momentum_batch_epoch_seconds{symbol=~\"$symbol\", symbol!=\"\"})) <= 120) and on(symbol) ((time() - timestamp(tier0_momentum_darkpool_trf_ratio{symbol=~\"$symbol\", symbol!=\"\"})) <= 120) and on() ((time() - min(tier0_momentum_observed_epoch_seconds)) <= 120)))",
           "legendFormat": "TRF \u00b7 {{symbol}}",
           "refId": "B"
         }
@@ -1001,12 +1001,12 @@
           "refId": "D"
         },
         {
-          "expr": "min(tier0_paper_farm_broker_protected_shares_ratio) and ((time() - min(tier0_paper_farm_broker_coverage_observed_epoch_seconds)) <= 120) and ((time() - max(timestamp(tier0_paper_farm_broker_protected_shares_ratio))) <= 120)",
+          "expr": "min(tier0_paper_farm_broker_protected_shares_ratio) and (min(tier0_paper_farm_broker_coverage_verified) == 1) and ((time() - min(tier0_paper_farm_broker_coverage_observed_epoch_seconds)) <= 120) and ((time() - max(timestamp(tier0_paper_farm_broker_protected_shares_ratio))) <= 120)",
           "legendFormat": "Broker Cover Ratio",
           "refId": "E"
         },
         {
-          "expr": "max(tier0_paper_farm_broker_unprotected_shares_count) and ((time() - min(tier0_paper_farm_broker_coverage_observed_epoch_seconds)) <= 120) and ((time() - max(timestamp(tier0_paper_farm_broker_unprotected_shares_count))) <= 120)",
+          "expr": "max(tier0_paper_farm_broker_unprotected_shares_count) and (min(tier0_paper_farm_broker_coverage_verified) == 1) and ((time() - min(tier0_paper_farm_broker_coverage_observed_epoch_seconds)) <= 120) and ((time() - max(timestamp(tier0_paper_farm_broker_unprotected_shares_count))) <= 120)",
           "legendFormat": "Broker Unprotected Shares",
           "refId": "F"
         }

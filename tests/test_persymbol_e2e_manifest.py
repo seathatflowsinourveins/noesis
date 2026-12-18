@@ -1918,7 +1918,8 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
     assert "tier0_momentum_batch_epoch_seconds" in p8_expr
     assert "on(symbol) group_left() max by (symbol)" in p8_expr
     p9_expr_a = ord_panels[9]["targets"][0]["expr"]
-    assert "and on(symbol," not in p9_expr_a
+    assert "and on(symbol, category)" not in p9_expr_a
+    assert "and on(symbol, session)" in p9_expr_a
     # P2-3: Panel 8 autoscales above 100 (no max=100 saturation)
     assert "max" not in ord_panels[8]["fieldConfig"]["defaults"]
 
@@ -1972,6 +1973,7 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
                     "ready": True,
                     "tcp_reachable": True,
                     "worker_active": True,
+                    "worker_heartbeat_utc": obs_ts or now_dt.isoformat(),
                     "native_submitter_wired": True,
                     "native_covered_shares": total_native,
                     "enforceable_managed_covered_shares": 0,
@@ -2004,6 +2006,8 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
 
     r_abs, u_abs = _collect_broker_cov(m_absent)
     assert math.isnan(r_abs) and math.isnan(u_abs)
+
+    _seed_ibkr()
 
     # Stale (>180s) broker coverage -> NaN
     (manifests / "lossless_coverage_manifest.json").write_text(
@@ -2456,6 +2460,52 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
         ("AMD", "A", 120.0),
         ("SMCI", "A", 160.0),
     ]
+    # Verify actual Grafana dashboard JSON expressions carry structural freshness & provenance gates
+    dash_path = (
+        Path(__file__).resolve().parents[1]
+        / "docker"
+        / "grafana"
+        / "dashboards"
+        / "tier0-order-presets-momentum.json"
+    )
+    dash_panels = {
+        int(p["id"]): [str(t.get("expr", "")) for t in p.get("targets", [])]
+        for p in json.loads(dash_path.read_text(encoding="utf-8")).get("panels", [])
+        if "id" in p
+    }
+    assert any(
+        "tier0_paper_farm_provenance_verified) == 1" in e
+        and "tier0_paper_farm_provenance_observed_epoch_seconds)) <= 120" in e
+        for e in dash_panels[1]
+    )
+    assert any(
+        "tier0_paper_farm_lane_provenance_verified == 1" in e
+        and "tier0_paper_farm_lane_observed_epoch_seconds) <= 120" in e
+        for e in dash_panels[6]
+    )
+    assert any(
+        "max by (symbol)" in e
+        and "calibrated_category" in e
+        and "tier0_momentum_batch_epoch_seconds" in e
+        and "<= 120" in e
+        for e in dash_panels[8]
+    )
+    assert any(
+        "on(symbol, session)" in e and "tier0_momentum_batch_epoch_seconds" in e and "<= 120" in e
+        for e in dash_panels[9]
+    )
+    assert any(
+        "on(symbol)" in e
+        and "tier0_momentum_darkpool_trf_ratio" in e
+        and "tier0_momentum_observed_epoch_seconds)) <= 120" in e
+        for e in dash_panels[9]
+    )
+    assert (
+        sum(
+            1 for e in dash_panels[11] if "min(tier0_paper_farm_broker_coverage_verified) == 1" in e
+        )
+        == 2
+    )
 
     # Round 4 P1-01/03/04/14 & P2-03 regressions:
     # 1) P1-01: IBKR position_shares_total=10 with zero native/managed/unprot MUST fail closed
@@ -2631,3 +2681,143 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
     tel_null = perf.record_paper_farm_telemetry(m_null_is_ok)
     assert "tier0.paper_farm.combined_tca_mean_is_bps" not in set(tel_null["otel_metric_names"])
     null_is_db.unlink()
+
+    # Round 5 regressions (P1-01/09/10/11/17):
+    # a) P1-01: empty share_protection_table with shares>0 & orders_readable=False/zero stops fail
+    _seed_ibkr()
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "position_shares_total": 5,
+                "natively_protected_shares": 5,
+                "synthetically_supervised_shares": 0,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": 0.0,
+                "all_shares_protected": True,
+                "accounts_not_read": [],
+                "orders_unreadable_accounts": [],
+                "share_protection_table": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_empty_tbl, u_empty_tbl = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert math.isnan(r_empty_tbl) and math.isnan(u_empty_tbl)
+
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "position_shares_total": 5,
+                "natively_protected_shares": 5,
+                "synthetically_supervised_shares": 0,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": 0.0,
+                "all_shares_protected": True,
+                "accounts_not_read": [],
+                "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_PA1",
+                        "symbol": "NVDA",
+                        "side": "LONG",
+                        "environment": "PAPER",
+                        "paper_only": True,
+                        "whole_shares": 5,
+                        "natively_protected_shares": 5,
+                        "synthetically_supervised_shares": 0,
+                        "unprotected_shares_count": 0,
+                        "fractional_unprotected_qty": "0",
+                        "orders_readable": False,
+                        "resting_stop_shares": 0,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_unreadable, u_unreadable = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert math.isnan(r_unreadable) and math.isnan(u_unreadable)
+    (manifests / "lossless_coverage_manifest.json").unlink()
+
+    # b) P1-09: account_id='PA2', lane_id='IBKR', paper_only='false', NULL id, cross-lane
+    pa1_iso_db = manifests / "paper_lane_pa1.duckdb"
+    for bad_sql in (
+        "INSERT INTO paper_tca_fills VALUES "
+        "('ALPACA_PA1','PA2','L1','TRUE','NVDA','BUY',1,100.0,1.0,1.0,2.0)",
+        "INSERT INTO paper_tca_fills VALUES "
+        "('ALPACA_PA1','PA1','IBKR','TRUE','NVDA','BUY',1,100.0,1.0,1.0,2.0)",
+        "INSERT INTO paper_tca_fills VALUES "
+        "('ALPACA_PA1','PA1','L1','false','NVDA','BUY',1,100.0,1.0,1.0,2.0)",
+        "INSERT INTO paper_tca_fills VALUES "
+        "(NULL,NULL,NULL,'TRUE','NVDA','BUY',1,100.0,1.0,1.0,2.0)",
+    ):
+        with duckdb.connect(str(pa1_iso_db)) as conn:
+            conn.execute("DROP TABLE IF EXISTS paper_tca_fills")
+            conn.execute(
+                "CREATE TABLE paper_tca_fills ("
+                "account VARCHAR, account_id VARCHAR, lane_id VARCHAR, "
+                "paper_only VARCHAR, symbol VARCHAR, side VARCHAR, filled_qty DOUBLE, "
+                "fill_price DOUBLE, implementation_shortfall_bps DOUBLE, "
+                "total_net_cost_bps DOUBLE, markout_60s_bps DOUBLE)"
+            )
+            conn.execute(bad_sql)
+        assert agg.aggregate(now_utc=now_dt)["summary"]["tca_fills_count"] == 0, bad_sql
+    with duckdb.connect(str(pa1_iso_db)) as conn:
+        conn.execute("DROP TABLE IF EXISTS paper_tca_fills")
+        conn.execute("CREATE TABLE paper_activity_cursor (account VARCHAR, updated_at_utc VARCHAR)")
+        conn.execute(
+            "INSERT INTO paper_activity_cursor VALUES ('ALPACA_PA2', '2026-10-15T15:00:00Z')"
+        )
+    assert (
+        agg.aggregate(now_utc=now_dt)["per_lane"]["ALPACA_PA1"]["status_provenance_verified"]
+        is False
+    )
+    pa1_iso_db.unlink()
+
+    # c) P1-10: PermissionError from lstat raises _UnsafeDuckDBError fail-closed
+    with pytest.MonkeyPatch.context() as mp_sc:
+        mp_sc.setattr(
+            Path,
+            "lstat",
+            lambda _self: (_ for _ in ()).throw(PermissionError("denied")),
+        )
+        with pytest.raises(perf._UnsafeDuckDBError):
+            perf._sidecar_snapshot_state(manifests / "missing.duckdb")
+
+    # d) P1-17: sweep_records supplies price_observed_at_utc; bar_close_utc-only fails
+    (manifests / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_dt.isoformat(),
+                "entries": [{"symbol": "NVDA", "session": "RTH", "score": 115.0, "rvol": 3.5}],
+                "sweep_records": [
+                    {
+                        "symbol": "NVDA",
+                        "price_observed_at_utc": (now_dt - timedelta(seconds=5)).isoformat(),
+                    }
+                ],
+                "top_movers": [
+                    {
+                        "symbol": "AMD",
+                        "session": "RTH",
+                        "score": 110.0,
+                        "bar_close_utc": now_dt.isoformat(),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_swp = agg.aggregate(now_utc=now_dt)["tv_half_auto"]["momentum_movers"]
+    assert [m["symbol"] for m in m_swp] == ["NVDA"]
+    (manifests / "live_whole_market_movers_manifest.json").unlink()

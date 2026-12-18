@@ -2124,6 +2124,9 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
                 "tcp_reachable": True,
                 "session": "RTH",
                 "active_session": "RTH",
+                "worker_active": True,
+                "native_submitter_wired": True,
+                "worker_heartbeat_utc": rth_iso,
                 "native_covered_shares": 0,
                 "enforceable_managed_covered_shares": 0,
                 "unprotected_shares_count": 0,
@@ -2889,6 +2892,9 @@ def evidence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict[str, Path]
         account_id="DU4002",
         ready=True,
         tcp_reachable=True,
+        worker_active=True,
+        native_submitter_wired=True,
+        worker_heartbeat_utc=stamp,
         native_covered_shares=0,
         enforceable_managed_covered_shares=0,
         unprotected_shares_count=0,
@@ -4838,6 +4844,9 @@ def _seed_clean_paper_provenance_suite(
                 "tcp_reachable": True,
                 "session": "RTH",
                 "active_session": "RTH",
+                "worker_active": True,
+                "native_submitter_wired": True,
+                "worker_heartbeat_utc": iso,
                 "native_covered_shares": 0,
                 "enforceable_managed_covered_shares": 0,
                 "unprotected_shares_count": 0,
@@ -5304,6 +5313,7 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
             "live_execution_enabled": False,
             "order_eligible": False,
             "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
             "ingestion_degraded": True,
             "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
             "compounding_tuning_signals": full_ok_signals,
@@ -5323,6 +5333,7 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
             "live_execution_enabled": False,
             "order_eligible": False,
             "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
             "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 31}},
             "compounding_tuning_signals": full_ok_signals,
             "records": [*base_records, holdout_rec],
@@ -5897,6 +5908,152 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
         }
     )
 
+    # Round 5 regressions (P1-03/04/05/06/07/08/12/13/14/15/16):
+    # i) P1-03/04/05: nested LIVE IBKR, stale worker heartbeat
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    _ibkr_r5 = json.loads(
+        (manifests / "ibkr_du_4002_live_automation_status.json").read_text(encoding="utf-8")
+    )
+    _ibkr_r5["broker_meta"] = {"environment": "LIVE"}
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(
+        json.dumps(_ibkr_r5), encoding="utf-8"
+    )
+    assert (
+        client.get("/tier0/all-lanes-provenance", params={"lane_id": "L05"}).json()[0][
+            "protection_status"
+        ]
+        == "UNVERIFIED_PROVENANCE"
+    )
+
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    _ibkr_r5_stale = json.loads(
+        (manifests / "ibkr_du_4002_live_automation_status.json").read_text(encoding="utf-8")
+    )
+    _ibkr_r5_stale["worker_heartbeat_utc"] = (_RTH - timedelta(seconds=120)).isoformat()
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(
+        json.dumps(_ibkr_r5_stale), encoding="utf-8"
+    )
+    assert (
+        client.get("/tier0/all-lanes-provenance", params={"lane_id": "L05"}).json()[0][
+            "protection_status"
+        ]
+        != "PROTECTED"
+    )
+
+    # j) P1-06: fractional string qty unprotected -> UNPROTECTED_FRACTIONAL_SHARES
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    _cov_frac = json.loads(
+        (manifests / "lossless_coverage_manifest.json").read_text(encoding="utf-8")
+    )
+    _cov_frac["position_shares_total"] = 1
+    _cov_frac["natively_protected_shares"] = 1
+    _cov_frac["synthetically_supervised_shares"] = 0
+    _cov_frac["unprotected_shares_count"] = 0
+    _cov_frac["fractional_unprotected_qty"] = "0.25"
+    _cov_frac["all_shares_protected"] = False
+    _cov_frac["share_protection_table"] = [
+        {
+            "account": "ALPACA_PA1",
+            "symbol": "NVDA",
+            "side": "LONG",
+            "environment": "PAPER",
+            "paper_only": True,
+            "whole_shares": 1,
+            "natively_protected_shares": 1,
+            "synthetically_supervised_shares": 0,
+            "unprotected_shares_count": 0,
+            "fractional_unprotected_qty": "0.25",
+            "orders_readable": True,
+            "resting_stop_shares": 1,
+        }
+    ]
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(_cov_frac), encoding="utf-8"
+    )
+    _l02_frac = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L02"}).json()[0]
+    assert _l02_frac["protection_status"] == "PROTECTION_GAP"
+
+    # k) P1-07: inert ALPACA_LIVE_PRO_LINE_1000 under venue_order_handles allowed on paper tickets
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    tv_pack_r4.mkdir(parents=True, exist_ok=True)
+    (tv_pack_r4 / "staged_tv_presets.json").write_text(
+        json.dumps(
+            {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+                "semi_auto_confirmed": False,
+                "venue_profile": "ALPACA_PAPER_200",
+                "presets": [
+                    {
+                        "alert_id": "tv-inert-1",
+                        "symbol": "NVDA",
+                        "paper_only": True,
+                        "live_execution_enabled": False,
+                        "semi_auto_confirmed": False,
+                        "venue_profile": "ALPACA_PAPER_200",
+                        "venue_order_handles": {"live": "ALPACA_LIVE_PRO_LINE_1000"},
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert any(
+        r.get("alert_id") == "tv-inert-1" for r in client.get("/tier0/tv-half-auto-tickets").json()
+    )
+
+    # l) P1-12/13/14/15/16: prewall bad cutoff/hypothesis & Optuna per-record SIP / lookahead
+    (manifests / "prewall_h111_falsification_dossier.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": "H999",
+                "prewall_cutoff_iso": "2026-13-45",
+                "l1_queue_markout": {
+                    "LONG": {"passive_filled": 5, "n_slices_evaluated": 10, "mean_markout_bps": 1.0}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert not any(
+        "H111" in str(r.get("venue_or_model"))
+        for r in client.get("/tier0/sim-vs-paper-tca-reconciliation").json()
+    )
+    (manifests / "prewall_h111_falsification_dossier.json").unlink()
+
+    bad_sip_recs = json.loads(json.dumps(base_records))
+    bad_sip_recs[0]["source"] = "IEX"
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": bad_sip_recs,
+        }
+    )
+    lookahead_recs = json.loads(json.dumps(base_records))
+    lookahead_recs[0]["alert_ts_utc"] = "2026-09-30T15:00:00Z"
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "generated_at_utc": "2026-09-29T16:00:00Z",
+            "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": lookahead_recs,
+        }
+    )
+
 
 def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
     monkeypatch: pytest.MonkeyPatch,
@@ -5934,6 +6091,8 @@ def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
         url = req.full_url if hasattr(req, "full_url") else str(req)
         if ":13001/" in url:
             raise OSError("WSL Grafana down")
+        if ":3001/" in url and "fail=1" in url:
+            return _StubResp(200, b'{"database":"fail","version":"13.3.3"}', url)
         if ":3001/" in url:
             return _StubResp(200, b'{"database":"ok","version":"13.3.3"}', url)
         if ":13000/" in url or ":18010/" in url or ":17575/" in url:
@@ -5945,7 +6104,11 @@ def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
         if ":15000/" in url:
             return _StubResp(200, b"OK", url)
         if ":6901/" in url:
-            return _StubResp(200, b'{"openapi":"3.1.0","info":{"title":"OpenBB"}}', url)
+            return _StubResp(
+                200,
+                b'{"tier0_all_lanes":{"endpoint":"/tier0/all-lanes-provenance","type":"table"}}',
+                url,
+            )
         return _StubResp(
             200,
             b"<html>optuna dagster duckdb inspect finos allure zensical tearsheet</html>",
@@ -5962,12 +6125,28 @@ def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
 
     monkeypatch.setattr(main.urllib.request, "urlopen", _forbid_urlopen)
     monkeypatch.setattr(main.urllib.request, "build_opener", lambda *a, **kw: _StubOpener())
-    # P2-03: Grafana {"database":"fail","version":"13.3.3"} MUST fail identity check
-    assert main._probe_single_url(
-        "http://127.0.0.1:3001/api/health",
-        portal_name="Grafana 13 + Prometheus + Alertmanager + OTel",
-        expected_markers=("database", "version"),
-    )[0] in {"UP", "IDENTITY_MISMATCH"}
+    # P2-04 & P2-05: Grafana healthy -> UP; failing probe -> IDENTITY_MISMATCH; >8KB Optuna -> True
+    assert (
+        main._probe_single_url(
+            "http://127.0.0.1:3001/api/health",
+            portal_name="Grafana 13 + Prometheus + Alertmanager + OTel",
+            expected_markers=("database", "version"),
+        )[0]
+        == "UP"
+    )
+    assert (
+        main._probe_single_url(
+            "http://127.0.0.1:3001/api/health?fail=1",
+            portal_name="Grafana 13 + Prometheus + Alertmanager + OTel",
+            expected_markers=("database", "version"),
+        )[0]
+        == "IDENTITY_MISMATCH"
+    )
+    big_optuna = json.dumps({"pad": "x" * 16384, "study_summaries": [{"study_name": "s1"}]})
+    assert (
+        main._match_portal_identity("Optuna Unified Dashboard", big_optuna, None, ("optuna",))
+        is True
+    )
     assert (
         main._match_portal_identity(
             "Grafana 13 + Prometheus + Alertmanager + OTel",
