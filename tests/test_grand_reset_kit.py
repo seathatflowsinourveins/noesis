@@ -756,21 +756,36 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     assert "127.0.0.1:12718" not in sh_txt
     assert "tier0-marimo-workbench.service" not in sh_txt
 
-    openbb_unit_raw = (REPO_ROOT / "ops" / "systemd" / "tier0-openbb-backend.service").read_bytes()
+    import configparser
+
+    openbb_unit_path = REPO_ROOT / "ops" / "systemd" / "tier0-openbb-backend.service"
+    openbb_unit_raw = openbb_unit_path.read_bytes()
     assert b"\r\n" not in openbb_unit_raw, "ops/systemd/tier0-openbb-backend.service must use LF"
     openbb_unit = openbb_unit_raw.decode("utf-8")
-    for tok in (
-        "--host 127.0.0.1 --port 16900",
-        "tier0_sota.openbb_backend.main:app",
-        "LIVE_EXECUTION_ENABLED=false",
-        "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
-        "WantedBy=multi-user.target",
-    ):
-        assert tok in openbb_unit, f"tier0-openbb-backend.service missing {tok!r}"
+    openbb_cfg = configparser.ConfigParser(strict=False, interpolation=None)
+    openbb_cfg.optionxform = lambda optionstr: optionstr
+    openbb_cfg.read_string(openbb_unit)
+    assert openbb_cfg["Service"]["WorkingDirectory"] == "~"
+    assert openbb_cfg["Install"]["WantedBy"] == "multi-user.target"
+    exec_pre = openbb_cfg["Service"]["ExecStartPre"]
+    exec_start = openbb_cfg["Service"]["ExecStart"]
+    assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in exec_pre
+    assert all(port in exec_pre for port in LIVE_PORTS)
+    assert '--app-dir "$${repo_root}/src"' in exec_start
+    assert "tier0_sota.openbb_backend.main:app --host 127.0.0.1 --port 16900" in exec_start
+    assert "LIVE_EXECUTION_ENABLED=false" in openbb_unit
     assert "%h" not in openbb_unit
     assert "openbb-tier0-backend" not in openbb_unit
     assert "16902" not in openbb_unit
-    assert all(port in openbb_unit for port in LIVE_PORTS)
+    sa_exe = shutil.which("systemd-analyze")
+    if os.name != "nt" and sa_exe is not None:
+        sa = subprocess.run(
+            [sa_exe, "verify", "--man=no", str(openbb_unit_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sa.returncode == 0, sa.stdout + sa.stderr
 
     marimo_unit = (REPO_ROOT / "docker" / "systemd" / "tier0-marimo-workbench.service").read_text(
         encoding="utf-8"
