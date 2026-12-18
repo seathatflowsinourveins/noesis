@@ -1192,12 +1192,7 @@ def _check_live_intake(
             or not all(wl_entry.get(k) is True for k in ("shortable", "easy_to_borrow"))
         ):
             raise ValueError(f"No affirmative {venue} watchlist borrow evidence for SELL")
-        try:
-            obs = datetime.fromisoformat(str(wl_entry.get("borrow_as_of_utc")))
-        except ValueError as exc:
-            raise ValueError("Missing or invalid watchlist borrow observation time") from exc
-        if obs.tzinfo is None or not 0 <= now_ms - obs.timestamp() * 1000 <= MAX_INPUT_AGE_MS:
-            raise ValueError("Stale or future watchlist borrow observation")
+        _parse_borrow_observation_utc(wl_entry.get("borrow_as_of_utc"), now_ms=now_ms)
 
 
 def _render_json_decimal_default(obj: Any) -> Any:
@@ -3518,6 +3513,18 @@ def prune_and_archive_staged_presets(
     }
 
 
+def _parse_borrow_observation_utc(raw_obs: Any, *, now_ms: int) -> None:
+    """Validate non-empty, tz-aware, non-stale, non-future borrow observation timestamp."""
+    if not isinstance(raw_obs, str) or not raw_obs.strip():
+        raise ValueError("Missing or invalid watchlist borrow observation time")
+    try:
+        obs = datetime.fromisoformat(raw_obs.strip())
+    except ValueError as exc:
+        raise ValueError("Missing or invalid watchlist borrow observation time") from exc
+    if obs.tzinfo is None or not 0 <= now_ms - obs.timestamp() * 1000 <= MAX_INPUT_AGE_MS:
+        raise ValueError("Stale or future watchlist borrow observation")
+
+
 def _require_affirmative_short_borrow(
     symbol: str,
     *,
@@ -3538,15 +3545,27 @@ def _require_affirmative_short_borrow(
             f"SELL preset rejected by watchlist borrow gate "
             f"(no affirmative {venue} borrow evidence; source mismatch) for {symbol}"
         )
-    raw_obs = wl_entry.get("borrow_as_of_utc")
-    if not isinstance(raw_obs, str) or not raw_obs.strip():
-        raise ValueError("Missing watchlist borrow observation time")
-    try:
-        obs = datetime.fromisoformat(raw_obs.strip())
-    except ValueError as exc:
-        raise ValueError("Missing or invalid watchlist borrow observation time") from exc
-    if obs.tzinfo is None or not 0 <= now_ms - obs.timestamp() * 1000 <= MAX_INPUT_AGE_MS:
-        raise ValueError("Stale or future watchlist borrow observation")
+    _parse_borrow_observation_utc(wl_entry.get("borrow_as_of_utc"), now_ms=now_ms)
+
+
+def _check_non_live_short_borrow(
+    symbol: str,
+    *,
+    venue: str,
+    wl_entry: Mapping[str, Any] | None,
+    now_ms: int,
+    require_affirmative_borrow: bool,
+) -> None:
+    """Enforce short borrow rules for non-live staging while preserving optional watchlist mode."""
+    if require_affirmative_borrow:
+        _require_affirmative_short_borrow(symbol, venue=venue, wl_entry=wl_entry, now_ms=now_ms)
+        return
+    if wl_entry is None:
+        return
+    if wl_entry.get("shortable") is not True or wl_entry.get("easy_to_borrow") is not True:
+        raise ValueError(f"SELL preset rejected by watchlist borrow gate for {symbol}")
+    if "borrow_as_of_utc" in wl_entry:
+        _parse_borrow_observation_utc(wl_entry.get("borrow_as_of_utc"), now_ms=now_ms)
 
 
 def validate_tv_alert_payload(
@@ -3627,17 +3646,25 @@ def validate_tv_alert_payload(
 
     wl_entry = _lookup_watchlist_entry(watchlist_manifest, m.symbol)
     now_ms = time.time_ns() // 1_000_000
-    if m.side == "SELL":
+    if live_intake:
+        if m.side == "SELL":
+            if m.shortable is False or m.easy_to_borrow is False:
+                raise ValueError(f"SELL preset rejected for non-ETB symbol {m.symbol}")
+            if wl_entry is not None and (
+                wl_entry.get("shortable") is not True or wl_entry.get("easy_to_borrow") is not True
+            ):
+                raise ValueError(f"SELL preset rejected by watchlist borrow gate for {m.symbol}")
+        _check_live_intake(m, vu, now_ms, prof, wl_entry, expected_source)
+    elif m.side == "SELL":
         if m.shortable is False or m.easy_to_borrow is False:
             raise ValueError(f"SELL preset rejected for non-ETB symbol {m.symbol}")
-        if require_affirmative_borrow or live_intake:
-            _require_affirmative_short_borrow(m.symbol, venue=vu, wl_entry=wl_entry, now_ms=now_ms)
-        elif wl_entry is not None and (
-            not wl_entry.get("shortable", True) or not wl_entry.get("easy_to_borrow", True)
-        ):
-            raise ValueError(f"SELL preset rejected by watchlist borrow gate for {m.symbol}")
-    if live_intake:
-        _check_live_intake(m, vu, now_ms, prof, wl_entry, expected_source)
+        _check_non_live_short_borrow(
+            m.symbol,
+            venue=vu,
+            wl_entry=wl_entry,
+            now_ms=now_ms,
+            require_affirmative_borrow=require_affirmative_borrow,
+        )
 
     resolved_vp = m.venue_profile or _resolve_default_paper_venue_profile(vu)
     trig_norm = _format_decimal_hash_token(m.trigger_price)
@@ -3886,6 +3913,7 @@ def stage_tv_alert_preset(
     watchlist_path: Path = DEFAULT_WATCHLIST_PATH,
     venue: str = "IBKR",
     live_intake: bool = False,
+    require_affirmative_borrow: bool = False,
     expected_source: _IntakeSource = "tradingview_pine_v6",
     observed_data_source: str | None = None,
     observed_data_ts_utc_ms: int | None = None,
@@ -3897,7 +3925,7 @@ def stage_tv_alert_preset(
         watchlist_manifest=wl_data,
         venue=venue,
         live_intake=live_intake,
-        require_affirmative_borrow=True,
+        require_affirmative_borrow=require_affirmative_borrow,
         expected_source=expected_source,
         observed_data_source=observed_data_source,
         observed_data_ts_utc_ms=observed_data_ts_utc_ms,
@@ -3941,6 +3969,7 @@ def _stage_tv_alert_batch(
     watchlist_path: Path = DEFAULT_WATCHLIST_PATH,
     venue: str = "IBKR",
     live_intake: bool = False,
+    require_affirmative_borrow: bool = False,
 ) -> list[dict[str, Any]]:
     """Validate an entire alert batch fail-closed before committing atomically to all stores."""
     if not items:
@@ -3956,6 +3985,7 @@ def _stage_tv_alert_batch(
                 watchlist_path=watchlist_path,
                 venue=venue,
                 live_intake=live_intake,
+                require_affirmative_borrow=require_affirmative_borrow,
             )
         ]
     _require_native_bridge_path(staged_path)
@@ -3969,7 +3999,7 @@ def _stage_tv_alert_batch(
             watchlist_manifest=wl_manifest,
             venue=venue,
             live_intake=live_intake,
-            require_affirmative_borrow=True,
+            require_affirmative_borrow=require_affirmative_borrow,
         )
         if not live_intake and preset["session"] == "OVERNIGHT":
             close_ms = preset["ts_utc_ms"]

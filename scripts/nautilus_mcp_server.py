@@ -2149,6 +2149,7 @@ def _stage_minimal_order_preset(
     staged_path: str | None,
     venue: str,
     watchlist_path: str | None = None,
+    require_affirmative_borrow: bool = False,
 ) -> dict[str, Any]:
     refuse_live_endpoints(src)
     sym = str(src.get("symbol") or "").strip().upper()
@@ -2178,9 +2179,9 @@ def _stage_minimal_order_preset(
     import time
 
     from tier0_sota.tv.bridge import (
+        _check_non_live_short_borrow,
         _format_decimal_hash_token,
         _preflight_numeric_token,
-        _require_affirmative_short_borrow,
         _require_float_roundtrip_exact,
     )
 
@@ -2230,8 +2231,12 @@ def _stage_minimal_order_preset(
         w_path = DEFAULT_WATCHLIST_PATH if watchlist_path is None else Path(watchlist_path)
         wl_data = _load_watchlist_manifest(w_path)
         wl_entry = _lookup_watchlist_entry(wl_data, sym)
-        _require_affirmative_short_borrow(
-            sym, venue=vu, wl_entry=wl_entry, now_ms=time.time_ns() // 1_000_000
+        _check_non_live_short_borrow(
+            sym,
+            venue=vu,
+            wl_entry=wl_entry,
+            now_ms=time.time_ns() // 1_000_000,
+            require_affirmative_borrow=require_affirmative_borrow,
         )
 
     raw_cd = src.get("reentry_cooldown_secs", 60)

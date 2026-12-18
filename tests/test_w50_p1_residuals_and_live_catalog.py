@@ -2176,12 +2176,22 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
     )
     assert d11_pin["venue_profile"] == "ALPACA_PAPER_200"
 
-    # P1-15: Ordinary/minimal SELL without watchlist borrow fails closed
+    # P1-15: Strict affirmative borrow rejects missing/incomplete watchlist evidence; non-live
+    # watchlist entries require strict booleans + fresh timestamps when present.
+    wl_incomplete = tmp_path / "r5f_wl_incomplete.json"
+    wl_incomplete.write_text(json.dumps({"entries": [{"symbol": "NVDA"}]}), encoding="utf-8")
     with pytest.raises(ValueError, match="borrow gate"):
         bridge.stage_tv_alert_preset(
             {**real_alert, "side": "SELL", "trigger_price": 140.0, "stop_price": 141.4},
             staged_path=tmp_path / "r5f_sell_nobl.json",
             watchlist_path=tmp_path / "missing_wl.json",
+            require_affirmative_borrow=True,
+        )
+    with pytest.raises(ValueError, match="borrow gate"):
+        bridge.stage_tv_alert_preset(
+            {**real_alert, "side": "SELL", "trigger_price": 140.0, "stop_price": 141.4},
+            staged_path=tmp_path / "r5f_sell_incomplete.json",
+            watchlist_path=wl_incomplete,
         )
     with pytest.raises(ValueError, match="borrow gate"):
         mcp_srv._stage_minimal_order_preset(
@@ -2189,6 +2199,27 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
             staged_path=None,
             venue="IBKR",
             watchlist_path=str(tmp_path / "missing_wl.json"),
+            require_affirmative_borrow=True,
+        )
+    with pytest.raises(ValueError, match="borrow gate"):
+        mcp_srv._stage_minimal_order_preset(
+            {"symbol": "NVDA", "side": "SELL", "session": "RTH", "trigger_price": "100.00"},
+            staged_path=None,
+            venue="IBKR",
+            watchlist_path=str(wl_incomplete),
+        )
+    with pytest.raises(ValueError, match="borrow gate"):
+        bridge._validate_decision11_staged_preset(
+            {
+                "paper_route": "IBKR_PAPER_4002",
+                "payload": {
+                    **real_alert,
+                    "side": "SELL",
+                    "trigger_price": 140.0,
+                    "stop_price": 141.4,
+                },
+            },
+            watchlist_manifest={"entries": []},
         )
 
     # P1-16: Order card rejects off-grid live_price, off-grid override & malformed string
