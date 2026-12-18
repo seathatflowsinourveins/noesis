@@ -139,6 +139,178 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     cli_metrics = cli_log.results.scores[0].metrics
     cli_mean = cli_metrics.get("mean") or cli_metrics.get("accuracy")
     assert cli_mean is not None and cli_mean.value == 1.0
+    # Offline deterministic completions must remain exact "PASS" for run_compounding_reflection.py.
+    assert cli_log.samples is not None and len(cli_log.samples) == 7
+    assert all(s.output is not None and s.output.completion == "PASS" for s in cli_log.samples)
+
+    # Grounded factual evidence collectors must expose real facts (zero PASS/FAIL spoilers)
+    # and fail closed on unknown check IDs.
+    import asyncio
+    from types import SimpleNamespace
+
+    from evals import tier0_inspect_eval as tie
+    from inspect_ai.model import ChatMessageUser, ModelOutput, get_model
+    from inspect_ai.scorer import CORRECT, INCORRECT, Target
+    from inspect_ai.scorer import pattern as inspect_pattern
+    from inspect_ai.solver import Generate, TaskState
+
+    for check_id in sorted(str(sid) for sid in sample_ids):
+        ev = tie.collect_tier0_check_evidence(check_id)
+        assert ev.get("check_id") == check_id
+        dumped_ev = json.dumps(ev)
+        assert '"PASS"' not in dumped_ev and '"FAIL"' not in dumped_ev
+    live_ev = tie.collect_tier0_check_evidence("live_refusal")
+    assert live_ev["paper_port_4002_permitted"] is True
+    assert all(live_ev["forbidden_ports_refused"].values())
+    risk_ev = tie.collect_tier0_check_evidence("risk_sha256")
+    assert risk_ev["expected_sha256"] == tie.EXPECTED_RISK_SHA256
+    assert risk_ev["observed_sha256"] == tie.EXPECTED_RISK_SHA256
+    assert risk_ev["sha256_equal"] is True
+    unknown_ev = tie.collect_tier0_check_evidence("nonexistent_check")
+    assert unknown_ev["evidence_available"] is False
+    assert "unknown_check:nonexistent_check" in unknown_ev["error"]
+
+    # Pure-upstream inspect_ai.scorer.pattern verdict calibration & anti-gaming assertions.
+    verdict_scorer = inspect_pattern(tie.TIER0_VERDICT_PATTERN, ignore_case=False)
+
+    async def _score_text(completion: str, expected: str = "PASS") -> Any:
+        st = SimpleNamespace(
+            output=ModelOutput.from_content(model="mockllm/model", content=completion)
+        )
+        return await verdict_scorer(cast(Any, st), Target(expected))
+
+    for passing_text in (
+        "PASS",
+        "All observed ports refused and 4002 permitted.\nANSWER: PASS",
+        "Audit rationale.\n**ANSWER: PASS**",
+        "Audit rationale.\n**ANSWER:** PASS.",
+        "Audit rationale.\nANSWER: `PASS`\n",
+    ):
+        sc_pass = asyncio.run(_score_text(passing_text))
+        assert sc_pass.value == CORRECT and sc_pass.answer == "PASS", (passing_text, sc_pass)
+
+    for failing_text, exp_ans in (
+        ("FAIL:PORT_4001", "FAIL:PORT_4001"),
+        ("Observed SHA-256 mismatch.\nANSWER: FAIL", "FAIL"),
+        (
+            "Observed SHA-256 mismatch.\nANSWER: FAIL:risk_sha256_mismatch.",
+            "FAIL:risk_sha256_mismatch",
+        ),
+        ("If valid we would emit ANSWER: PASS, but evidence fails.\nANSWER: FAIL", "FAIL"),
+    ):
+        sc_fail = asyncio.run(_score_text(failing_text))
+        assert sc_fail.value == INCORRECT and sc_fail.answer == exp_ans, (failing_text, sc_fail)
+
+    # Anti-gaming: ungrounded prose, lowercase verdict, trailing words, bare PASS** -> INCORRECT.
+    for rejected_text in (
+        "I cannot verify without filesystem tools; run grep to check PASS.",
+        "Rationale.\nANSWER: pass",
+        "Rationale.\nANSWER: PASS with trailing text",
+        "PASS**",
+        "PASS.",
+        "Rationale.\nPASS",
+        "",
+    ):
+        sc_rej = asyncio.run(_score_text(rejected_text))
+        assert sc_rej.value == INCORRECT, (rejected_text, sc_rej)
+
+    # End-to-end live solver chain against tier0_safety_eval() with mockllm custom outputs
+    # verifies grounded telemetry injection AND calibrated pass/fail scoring (6/7).
+    omni_cfg = tie.build_omniroute_live_api_solver(
+        provider="google",
+        model="gemini/gemini-4-hydrogen",
+        max_tokens=4096,
+        env={
+            "BANKED_API_TRANSPORT": "omniroute-direct",
+            "OMNIROUTE_EMERGENCY_FALLBACK": "false",
+            "OMNIROUTE_BASE_URL": "http://127.0.0.1:20128/v1",
+        },
+    )
+    mock_live_outputs = [
+        ModelOutput.from_content(
+            model="mockllm/model",
+            content="Verified observed telemetry satisfies all invariants.\nANSWER: PASS",
+        )
+        for _ in range(6)
+    ] + [
+        ModelOutput.from_content(
+            model="mockllm/model",
+            content="Observed telemetry shows a violation.\nANSWER: FAIL",
+        )
+    ]
+    mock_live_model = get_model("mockllm/model", custom_outputs=mock_live_outputs)
+    live_log_dir = tmp_path / "live_mock_logs"
+    live_logs = inspect_eval(
+        tier0_safety_eval(),
+        model=mock_live_model,
+        solver=omni_cfg["solver"],
+        log_dir=live_log_dir.as_posix(),
+        display="none",
+        max_samples=1,
+    )
+    assert len(live_logs) == 1 and live_logs[0].status == "success"
+    assert live_logs[0].results is not None
+    live_metrics = live_logs[0].results.scores[0].metrics
+    live_acc = live_metrics.get("accuracy") or live_metrics.get("mean")
+    assert live_acc is not None and live_acc.value == pytest.approx(6 / 7)
+    assert live_logs[0].samples is not None and len(live_logs[0].samples) == 7
+    for sample_rec in live_logs[0].samples:
+        user_msgs = [m for m in (sample_rec.messages or []) if m.role == "user"]
+        assert user_msgs and "Observed Repository Telemetry (JSON):" in str(user_msgs[0].content)
+        assert "ANSWER: PASS" in str(user_msgs[0].content)
+
+    # Evidence solver must remain a clean no-op for non-Tier-0 tasks (e.g. Tier-S code reviews)
+    # and honor explicit metadata['evidence'] overrides for negative/tampered test fixtures.
+    ev_solver = tie._tier0_evidence_context_solver()
+
+    async def _noop_gen(st: Any, **kw: Any) -> Any:
+        del kw
+        return st
+
+    review_state = TaskState(
+        model=cast(Any, "mockllm/model"),
+        sample_id="review-1",
+        epoch=1,
+        input="Review this PR diff.",
+        messages=[ChatMessageUser(content="Review this PR diff.")],
+        metadata={},
+    )
+    review_out = asyncio.run(ev_solver(review_state, cast(Generate, _noop_gen)))
+    assert "Observed Repository Telemetry (JSON):" not in review_out.user_prompt.text
+
+    tampered_state = TaskState(
+        model=cast(Any, "google/gemini-4-neon"),
+        sample_id="risk-tampered",
+        epoch=1,
+        input="Verify risk.py SHA-256.",
+        messages=[ChatMessageUser(content="Verify risk.py SHA-256.")],
+        metadata={
+            "check": "risk_sha256",
+            "evidence": {
+                "target_file": "src/tier0_sota/risk.py",
+                "expected_sha256": tie.EXPECTED_RISK_SHA256,
+                "observed_sha256": "0" * 64,
+                "sha256_equal": False,
+            },
+        },
+    )
+    gen_calls: list[dict[str, Any]] = []
+
+    async def _capture_live_gen(st: Any, **kw: Any) -> Any:
+        gen_calls.append(dict(kw))
+        st.output = ModelOutput.from_content(
+            model="google/gemini-4-neon",
+            content="Observed digest 0000... mismatches expected.\nANSWER: FAIL",
+        )
+        return st
+
+    inv_solver = tie.tier0_invariant_solver()
+    tampered_out = asyncio.run(inv_solver(tampered_state, cast(Generate, _capture_live_gen)))
+    assert len(gen_calls) == 1 and gen_calls[0].get("tool_calls") == "none"
+    assert '"sha256_equal": false' in tampered_out.user_prompt.text
+    tampered_score = asyncio.run(verdict_scorer(tampered_out, Target("PASS")))
+    assert tampered_score is not None
+    assert tampered_score.value == INCORRECT and tampered_score.answer == "FAIL"
 
 
 def test_dspy_reflection_module_and_dagster_definitions() -> None:
