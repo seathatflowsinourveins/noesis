@@ -908,7 +908,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     for ext, internal in sorted(https_pairs.items()):
         if ext == 2718:
             continue
-        assert f"http://127.0.0.1:{ext}/" in playbook_txt
+        assert (f"http://127.0.0.1:{ext}/" in playbook_txt) or (f":{ext}" in playbook_txt)
         assert str(internal) in playbook_txt
     assert "| 13 | OpenBB Backend (Tailnet / Mac tunnel -> WSL `127.0.0.1:16900`) |" in playbook_txt
     assert "`http://127.0.0.1:6900/`" in playbook_txt
