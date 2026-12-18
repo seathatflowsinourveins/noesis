@@ -772,6 +772,8 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     assert loc_fn_m is not None
     assert "http://127.0.0.1:16900/widgets.json" in loc_fn_m.group(1)
     assert "widgets=$obbWidgets widgets_http=$obbCode" in loc_fn_m.group(1)
+    assert "ConvertFrom-Json -NoEnumerate" in loc_fn_m.group(1)
+    assert '$wRaw.StartsWith("{")' in loc_fn_m.group(1)
     loc_catch_m = re.search(
         r"\}\s*catch\s*\{(.*?^\s{8}\})",
         loc_fn_m.group(1),
@@ -984,6 +986,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     )
     runbook_blocks = re.findall(r"```bash\n(.*?)```", rollout_runbook, flags=re.DOTALL)
     assert len(runbook_blocks) == 14
+    assert all('[[ "$-" == *x* ]]' in blk for blk in runbook_blocks)
     runbook_active_code = "\n".join(
         re.sub(r"\s+#.*$", "", line)
         for blk in runbook_blocks
@@ -1273,18 +1276,25 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
                         "probe_checked_at_utc": now_iso,
                         "heartbeat_utc": now_iso,
                         "worker_heartbeat_utc": now_iso,
+                        "unprotected_shares_count_at_utc": now_iso,
                         "account_alias": "IBKR_DU_4002",
+                        "account_id": "DUTEST01",
                         "venue_profile": "IBKR_PAPER_4002",
                         "paper_only": True,
                         "live_execution_enabled": False,
                         "ready": True,
                         "tcp_reachable": True,
                         "worker_active": True,
+                        "worker_client_id": 11,
                         "native_submitter_wired": True,
                         "reconnecting": False,
                         "entitlement_fault": False,
                         "last_read_fault": None,
                         "probe_error": None,
+                        "native_covered_shares": 0,
+                        "enforceable_managed_covered_shares": 0,
+                        "synthetic_supervisor_armed": False,
+                        "synthetic_exit_route_verified": False,
                         "unprotected_shares_count": 0,
                     }
                 ),
@@ -1381,6 +1391,47 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         )
         assert neg5.returncode != 0
 
+        # Positive boundary: 89.5s-old worker_heartbeat_utc (< 90.0s strict) must pass
+        _write_valid_snaps()
+        ibkr_895 = json.loads((td / "ibkr_du_4002_live_automation_status.json").read_text())
+        ibkr_895["worker_heartbeat_utc"] = (datetime.now(UTC) - timedelta(seconds=89.5)).isoformat()
+        (td / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_895))
+        ok_895 = subprocess.run(
+            [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+            input=step5_validator_src,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ok_895.returncode == 0, ok_895.stderr or ok_895.stdout
+
+        # Negative 6..10: +30s future heartbeat, cid=97, invalid account_id,
+        # stale unprotected_shares_count_at_utc, unverified managed coverage
+        for mut_fn in (
+            lambda d: d.__setitem__(
+                "worker_heartbeat_utc", (datetime.now(UTC) + timedelta(seconds=30)).isoformat()
+            ),
+            lambda d: d.__setitem__("worker_client_id", 97),
+            lambda d: d.__setitem__("account_id", "INVALID"),
+            lambda d: d.__setitem__(
+                "unprotected_shares_count_at_utc",
+                (datetime.now(UTC) - timedelta(seconds=5000)).isoformat(),
+            ),
+            lambda d: d.__setitem__("enforceable_managed_covered_shares", 10),
+        ):
+            _write_valid_snaps()
+            ibkr_m = json.loads((td / "ibkr_du_4002_live_automation_status.json").read_text())
+            mut_fn(ibkr_m)
+            (td / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_m))
+            neg_m = subprocess.run(
+                [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+                input=step5_validator_src,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert neg_m.returncode != 0
+
     # Executable bash fixture check for verify_mac_marimo_pid from Step 1
     if (
         os.name != "nt"
@@ -1446,6 +1497,35 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
             assert (
                 subprocess.run([bash_exe, "-c", harness], env=bad_lsof_env, check=False).returncode
                 != 0
+            )
+            bad_mid_marimo_env = {
+                **good_env,
+                "FAKE_COMM": "python3.13",
+                "FAKE_ARGS": (
+                    "python3.13 other.py /bin/marimo run "
+                    f"{fake_home}/Documents/noesis/docker/marimo/post_alert_sota_cockpit.py "
+                    "--port 12736"
+                ),
+            }
+            assert (
+                subprocess.run(
+                    [bash_exe, "-c", harness], env=bad_mid_marimo_env, check=False
+                ).returncode
+                != 0
+            )
+            good_uv_env = {
+                **good_env,
+                "FAKE_COMM": "uv",
+                "FAKE_ARGS": (
+                    f"/usr/local/bin/uv --directory {fake_home}/Documents/noesis "
+                    "run --with marimo marimo run "
+                    f"{fake_home}/Documents/noesis/docker/marimo/post_alert_sota_cockpit.py "
+                    "--host 127.0.0.1 --port 12736"
+                ),
+            }
+            assert (
+                subprocess.run([bash_exe, "-c", harness], env=good_uv_env, check=False).returncode
+                == 0
             )
 
     z_cfg = tomllib.loads((REPO_ROOT / "zensical.toml").read_text(encoding="utf-8"))

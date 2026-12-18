@@ -212,9 +212,16 @@ function Invoke-PortalProbes {
                 $wResp = Invoke-WebRequest -Uri "http://127.0.0.1:16900/widgets.json" -TimeoutSec 3 -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
                 $obbCode = [int]$wResp.StatusCode
                 if ($obbCode -eq 200) {
-                    $wObj = ([string]$wResp.Content | ConvertFrom-Json -ErrorAction Stop)
-                    if ($null -ne $wObj -and -not ($wObj -is [System.Array])) {
-                        $obbWidgets = @($wObj.PSObject.Properties).Count
+                    $wRaw = ([string]$wResp.Content).TrimStart()
+                    if ($wRaw.StartsWith("{")) {
+                        $wObj = ($wRaw | ConvertFrom-Json -NoEnumerate -ErrorAction Stop)
+                        if (
+                            $null -ne $wObj -and
+                            -not ($wObj -is [System.Array]) -and
+                            ($wObj -is [System.Collections.IDictionary] -or $wObj -is [System.Management.Automation.PSCustomObject])
+                        ) {
+                            $obbWidgets = @($wObj.PSObject.Properties).Count
+                        }
                     }
                 }
                 $ok = ($obbCode -eq 200 -and $obbWidgets -ge 10)

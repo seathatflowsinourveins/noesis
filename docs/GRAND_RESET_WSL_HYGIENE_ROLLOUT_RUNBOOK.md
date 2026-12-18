@@ -45,27 +45,86 @@ sup_exec="$(systemctl show -p ExecStart --value tier0-live-supervisor.service)"
 sup_cmdline="$(tr '\0' ' ' < "/proc/${sup_pid}/cmdline")"
 sup_exe_tok="${sup_cmdline%% *}"
 
-if [[ "$sup_wd" != "$expected_rel" ]]; then
+if [[ "$sup_wd" != "" && "$sup_wd" != "$expected_rel" ]]; then
   echo "ABORT: tier0-live-supervisor WorkingDirectory mismatch" >&2
   exit 1
 fi
-if grep -qE 'tier0-live-releases/current|20261201T034403Z-d079b85d3ee8[^/[:space:]]' <<<"${sup_wd} ${sup_exec} ${sup_cmdline}"; then
-  echo "ABORT: supervisor references current symlink or non-canonical release suffix" >&2
+cur_rc=0
+grep -qE 'tier0-live-releases/current|20261201T034403Z-d079b85d3ee8[^/[:space:]]' <<<"${sup_wd} ${sup_exec} ${sup_cmdline}" || cur_rc=$?
+if [[ "$cur_rc" -ne 1 ]]; then
+  echo "ABORT: supervisor references current/non-canonical release suffix or grep failed (rc=$cur_rc)" >&2
   exit 1
 fi
-# Ensure configured ExecStart AND runtime cmdline point strictly to expected_rel (zero stale release refs)
-if ! grep -qE -- "${expected_rel}/" <<<"$sup_exec"; then
-  echo "ABORT: configured ExecStart is not anchored to canonical release" >&2
+rel_rc=0
+rel_hits="$(grep -oE 'tier0-live-releases/[0-9]{8}T[0-9]{6}Z-[0-9a-f]+' <<<"${sup_wd} ${sup_exec} ${sup_cmdline}")" || rel_rc=$?
+if [[ "$rel_rc" -gt 1 ]]; then
+  echo "ABORT: grep scan for dated releases failed (rc=$rel_rc)" >&2
   exit 1
 fi
-other_rel_hits="$(grep -oE 'tier0-live-releases/[0-9]{8}T[0-9]{6}Z-[0-9a-f]+' <<<"${sup_exec} ${sup_cmdline}" | grep -Fxv 'tier0-live-releases/20261201T034403Z-d079b85d3ee8' || true)"
-if [[ -n "$other_rel_hits" ]]; then
-  echo "ABORT: supervisor references unexpected dated release" >&2
+if [[ "$rel_rc" -eq 0 && -n "$rel_hits" ]]; then
+  other_rc=0
+  other_rel_hits="$(grep -Fxv 'tier0-live-releases/20261201T034403Z-d079b85d3ee8' <<<"$rel_hits")" || other_rc=$?
+  if [[ "$other_rc" -ne 1 || -n "$other_rel_hits" ]]; then
+    echo "ABORT: supervisor references unexpected dated release or grep failed (rc=$other_rc)" >&2
+    exit 1
+  fi
+fi
+
+# Verify canonical release pinning across both direct-venv units and fnox wrapper units
+sup_mode="direct_venv"
+env_target_pid="$sup_pid"
+fnox_rc=0
+grep -qE -- "^(\\{[[:space:]]*path=)?/usr/bin/env([[:space:];]|$)" <<<"$sup_exec" || fnox_rc=$?
+if [[ "$fnox_rc" -gt 1 ]]; then
+  echo "ABORT: ExecStart fnox probe grep failed (rc=$fnox_rc)" >&2
   exit 1
 fi
-if ! grep -qE -- "^${expected_rel}/\\.venv/bin/python([0-9]+(\\.[0-9]+)*)?$" <<<"$sup_exe_tok"; then
-  echo "ABORT: live supervisor PID $sup_pid exe not anchored to canonical release venv" >&2
-  exit 1
+if [[ "$fnox_rc" -eq 0 ]] \
+   && { # shellcheck disable=SC2016
+     grep -qF -- 'cd -P "$HOME/tier0-live-releases/20261201T034403Z-d079b85d3ee8"' <<<"$sup_exec"; } \
+   && grep -qE -- 'exec[[:space:]]+fnox[[:space:]]+exec[[:space:]]+--profile[[:space:]]+live[[:space:]]+--no-defaults([[:space:]]|$)' <<<"$sup_exec" \
+   && { # shellcheck disable=SC2016
+     grep -qE -- '"\$HOME/noesis/\.venv/bin/python"[[:space:]]+-P[[:space:]]+-B[[:space:]]+-m[[:space:]]+tier0_sota\.live\.runner[[:space:]]+--supervise-live' <<<"$sup_exec"; }; then
+  sup_mode="fnox_wrapper"
+  sup_pid_cwd="$(readlink -f "/proc/${sup_pid}/cwd")"
+  if [[ "$sup_pid_cwd" != "$expected_rel" ]]; then
+    echo "ABORT: live supervisor PID $sup_pid cwd mismatch ($sup_pid_cwd != $expected_rel)" >&2
+    exit 1
+  fi
+  child_py_pid=""
+  while IFS= read -r cpid; do
+    [[ -z "$cpid" ]] && continue
+    ccmd="$(tr '\0' ' ' < "/proc/${cpid}/cmdline" 2>/dev/null || true)"
+    cexe="${ccmd%% *}"
+    c_exe_rc=0
+    grep -qE -- "^${HOME}/noesis/\\.venv/bin/python([0-9]+(\\.[0-9]+)*)?$" <<<"$cexe" || c_exe_rc=$?
+    c_mod_rc=0
+    grep -qE -- '(^|[[:space:]])-m[[:space:]]+tier0_sota\.live\.runner[[:space:]]+--supervise-live([[:space:]]|$)' <<<"$ccmd" || c_mod_rc=$?
+    if [[ "$c_exe_rc" -eq 0 && "$c_mod_rc" -eq 0 ]]; then
+      child_py_pid="$cpid"
+      break
+    fi
+  done < <(pgrep -P "$sup_pid")
+  test -n "$child_py_pid"
+  test "$(readlink -f "/proc/${child_py_pid}/cwd")" = "$expected_rel"
+  env_target_pid="$child_py_pid"
+else
+  if [[ "$sup_wd" != "$expected_rel" ]]; then
+    echo "ABORT: tier0-live-supervisor WorkingDirectory mismatch" >&2
+    exit 1
+  fi
+  exec_rc=0
+  grep -qE -- "^(\\{[[:space:]]*path=)?${expected_rel}/\\.venv/bin/python([0-9]+(\\.[0-9]+)*)?([[:space:];]|$)" <<<"$sup_exec" || exec_rc=$?
+  if [[ "$exec_rc" -ne 0 ]]; then
+    echo "ABORT: configured ExecStart executable not anchored to canonical release (rc=$exec_rc)" >&2
+    exit 1
+  fi
+  exe_rc=0
+  grep -qE -- "^${expected_rel}/\\.venv/bin/python([0-9]+(\\.[0-9]+)*)?$" <<<"$sup_exe_tok" || exe_rc=$?
+  if [[ "$exe_rc" -ne 0 ]]; then
+    echo "ABORT: live supervisor PID $sup_pid exe not anchored to canonical release venv (rc=$exe_rc)" >&2
+    exit 1
+  fi
 fi
 
 # Enumerate effective unit fragment + drop-in dir synchronously (fail closed on sudo/stat/find error)
@@ -95,38 +154,86 @@ elif [[ "$dropin_kind" != "ABSENT" ]]; then
   exit 1
 fi
 
-# Scan unit files in-memory with shlex-aware Python (handles unquoted, '...', "...", and extra tokens; prints 0 values)
-for uf in "${unit_files[@]}"; do
-  sudo python3 -I - "$uf" <<'PY'
-import shlex, sys
-path = sys.argv[1]
-with open(path, encoding="utf-8") as fh:
-    for lineno, raw in enumerate(fh, 1):
-        line = raw.strip()
-        if not line or line.startswith(("#", ";")):
-            continue
-        if line.startswith("Environment="):
-            rhs = line.split("=", 1)[1].strip()
+# Scan all unit + drop-in files in-memory (handles Environment = ..., quotes, continuations; requires exact single false)
+sudo python3 -I - "$sup_mode" "${unit_files[@]}" <<'PY'
+import re, shlex, sys
+
+mode = sys.argv[1]
+paths = sys.argv[2:]
+env_false = 0
+exec_false = 0
+
+def read_logical_lines(path: str):
+    with open(path, encoding="utf-8") as fh:
+        buf = ""
+        start_ln = 1
+        for lineno, raw in enumerate(fh, 1):
+            stripped = raw.rstrip("\r\n")
+            if not buf:
+                if not stripped.strip() or stripped.lstrip().startswith(("#", ";")):
+                    continue
+                start_ln = lineno
+            if stripped.endswith("\\"):
+                buf += stripped[:-1] + " "
+                continue
+            full = (buf + stripped).strip()
+            buf = ""
+            if full:
+                yield start_ln, full
+        if buf.strip():
+            yield start_ln, buf.strip()
+
+for path in paths:
+    for lineno, line in read_logical_lines(path):
+        m_env = re.match(r"^Environment\s*=(.*)$", line)
+        if m_env:
+            rhs = m_env.group(1).strip()
             for tok in shlex.split(rhs, posix=True):
-                if tok.startswith("LIVE_EXECUTION_ENABLED=") and tok != "LIVE_EXECUTION_ENABLED=false":
-                    raise SystemExit(f"ABORT: unsafe LIVE_EXECUTION_ENABLED token in {path}:{lineno}")
-        elif "LIVE_EXECUTION_ENABLED" in line and not any(
-            tok == "LIVE_EXECUTION_ENABLED=false" for tok in shlex.split(line, posix=True)
-        ):
-            raise SystemExit(f"ABORT: unsafe LIVE_EXECUTION_ENABLED line in {path}:{lineno}")
-PY
-done
+                if tok.split("=", 1)[0] == "LIVE_EXECUTION_ENABLED":
+                    if tok != "LIVE_EXECUTION_ENABLED=false":
+                        raise SystemExit(f"ABORT: unsafe LIVE_EXECUTION_ENABLED token in {path}:{lineno}")
+                    env_false += 1
+            continue
+        m_exec = re.match(r"^ExecStart(?:Pre|Post)?\s*=(.*)$", line)
+        if m_exec and "LIVE_EXECUTION_ENABLED" in line:
+            for tok in shlex.split(m_exec.group(1).strip(), posix=True):
+                subtoks = shlex.split(tok, posix=True) if any(c in tok for c in (" ", "\t", "\n")) else [tok]
+                for subtok in subtoks:
+                    if subtok.split("=", 1)[0] == "LIVE_EXECUTION_ENABLED":
+                        if subtok != "LIVE_EXECUTION_ENABLED=false":
+                            raise SystemExit(f"ABORT: unsafe LIVE_EXECUTION_ENABLED token in {path}:{lineno}")
+                        exec_false += 1
+        elif "LIVE_EXECUTION_ENABLED" in line:
+            for tok in shlex.split(line, posix=True):
+                if tok.split("=", 1)[0] == "LIVE_EXECUTION_ENABLED" and tok != "LIVE_EXECUTION_ENABLED=false":
+                    raise SystemExit(f"ABORT: unsafe LIVE_EXECUTION_ENABLED line in {path}:{lineno}")
 
-# Validate systemd Environment property + /proc/<pid>/environ in memory with zero value disclosure
+if mode == "direct_venv":
+    if env_false != 1:
+        raise SystemExit(f"ABORT: unit Environment= must define exact single LIVE_EXECUTION_ENABLED=false (got {env_false})")
+elif env_false + exec_false != 1:
+    raise SystemExit(f"ABORT: unit must define exact single LIVE_EXECUTION_ENABLED=false (got {env_false + exec_false})")
+PY
+
+# Validate systemd Environment property via stdin (zero env/secret argv exposure) + /proc/<pid>/environ
 sup_sys_env="$(systemctl show -p Environment --value tier0-live-supervisor.service)"
-python3 -I - "$sup_sys_env" <<'PY'
+printf '%s' "$sup_sys_env" | python3 -I -c '
 import shlex, sys
-for tok in shlex.split(sys.argv[1], posix=True):
-    if tok.startswith("LIVE_EXECUTION_ENABLED=") and tok != "LIVE_EXECUTION_ENABLED=false":
-        raise SystemExit("ABORT: unsafe LIVE_EXECUTION_ENABLED in systemd Environment property")
-PY
+mode = sys.argv[1]
+raw = sys.stdin.read().strip()
+tokens = shlex.split(raw, posix=True) if raw else []
+live_vals = [tok for tok in tokens if tok.split("=", 1)[0] == "LIVE_EXECUTION_ENABLED"]
+if any(tok != "LIVE_EXECUTION_ENABLED=false" for tok in live_vals):
+    raise SystemExit("ABORT: unsafe LIVE_EXECUTION_ENABLED in systemd Environment property")
+if mode == "direct_venv" and len(live_vals) != 1:
+    raise SystemExit(
+        f"ABORT: systemd Environment property must contain exact single LIVE_EXECUTION_ENABLED=false (got {len(live_vals)})"
+    )
+if mode != "direct_venv" and len(live_vals) > 1:
+    raise SystemExit("ABORT: duplicate LIVE_EXECUTION_ENABLED in systemd Environment property")
+' "$sup_mode"
 
-live_flag_counts="$(sudo cat "/proc/${sup_pid}/environ" | tr '\0' '\n' | awk -F= '
+live_flag_counts="$(sudo cat "/proc/${env_target_pid}/environ" | tr '\0' '\n' | awk -F= '
   $1 == "LIVE_EXECUTION_ENABLED" {
     if ($0 == "LIVE_EXECUTION_ENABLED=true") t++;
     else if ($0 == "LIVE_EXECUTION_ENABLED=false") f++;
@@ -136,7 +243,7 @@ live_flag_counts="$(sudo cat "/proc/${sup_pid}/environ" | tr '\0' '\n' | awk -F=
 ')"
 read -r true_cnt false_cnt other_cnt <<<"$live_flag_counts"
 if [[ "$true_cnt" -ne 0 || "$other_cnt" -ne 0 || "$false_cnt" -ne 1 ]]; then
-  echo "ABORT: /proc/${sup_pid}/environ LIVE_EXECUTION_ENABLED counts invalid (true=$true_cnt false=$false_cnt other=$other_cnt)" >&2
+  echo "ABORT: /proc/${env_target_pid}/environ LIVE_EXECUTION_ENABLED counts invalid (true=$true_cnt false=$false_cnt other=$other_cnt)" >&2
   exit 1
 fi
 
@@ -185,10 +292,10 @@ verify_mac_marimo_pid() {
   args="$(ps -p "$target_pid" -o args=)" || return 1
   listeners="$(lsof -nP -a -p "$target_pid" -iTCP:12736 -sTCP:LISTEN 2>&1)" || lsof_pid_rc=$?
   [[ "$lsof_pid_rc" -eq 0 ]] || return 1
-  grep -qE -- '^(.*/)?(marimo|python([0-9]+(\.[0-9]+)*)?|uv)$' <<<"$comm" || return 1
-  if ! grep -qE -- "^(.*/)?marimo[[:space:]]+run([[:space:]]+[^[:space:]]+)*[[:space:]]+${cockpit_re}([[:space:]]|$)" <<<"$args" \
-     && ! grep -qE -- "^(.*/)?python([0-9]+(\.[0-9]+)*)?([[:space:]]+-[^[:space:]]+)*[[:space:]]+-m[[:space:]]+marimo[[:space:]]+run([[:space:]]+[^[:space:]]+)*[[:space:]]+${cockpit_re}([[:space:]]|$)" <<<"$args" \
-     && ! grep -qE -- "^(.*/)?uv([[:space:]]+[^[:space:]]+)*[[:space:]]+run([[:space:]]+[^[:space:]]+)*[[:space:]]+marimo[[:space:]]+run([[:space:]]+[^[:space:]]+)*[[:space:]]+${cockpit_re}([[:space:]]|$)" <<<"$args"; then
+  grep -qE -- '^([^[:space:]]*/)?(marimo|python([0-9]+(\.[0-9]+)*)?|uv)$' <<<"$comm" || return 1
+  if ! grep -qE -- "^([^[:space:]]*/)?marimo[[:space:]]+run([[:space:]]+[^[:space:]]+)*[[:space:]]+${cockpit_re}([[:space:]]|$)" <<<"$args" \
+     && ! grep -qE -- "^([^[:space:]]*/)?python([0-9]+(\.[0-9]+)*)?([[:space:]]+-[A-Za-z]+)*[[:space:]]+-m[[:space:]]+marimo[[:space:]]+run([[:space:]]+[^[:space:]]+)*[[:space:]]+${cockpit_re}([[:space:]]|$)" <<<"$args" \
+     && ! grep -qE -- "^([^[:space:]]*/)?uv([[:space:]]+(--[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?|-[A-Za-z]+))*[[:space:]]+run([[:space:]]+(--[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?|-[A-Za-z]+))*[[:space:]]+marimo[[:space:]]+run([[:space:]]+[^[:space:]]+)*[[:space:]]+${cockpit_re}([[:space:]]|$)" <<<"$args"; then
     return 1
   fi
   grep -qE -- '(^|[[:space:]])--port(=|[[:space:]]+)12736([[:space:]]|$)' <<<"$args" || return 1
@@ -197,8 +304,12 @@ verify_mac_marimo_pid() {
 
 disc_rc=0
 pids="$(lsof -tiTCP:12736 -sTCP:LISTEN 2>/dev/null)" || disc_rc=$?
-if [[ "$disc_rc" -gt 1 ]]; then
-  echo "ABORT: lsof discovery failed on :12736 (rc=$disc_rc)" >&2
+if [[ "$disc_rc" -eq 1 && -z "$pids" ]]; then
+  :
+elif [[ "$disc_rc" -eq 0 && -n "$pids" ]]; then
+  :
+else
+  echo "ABORT: lsof discovery failed or inconsistent on :12736 (rc=$disc_rc)" >&2
   exit 1
 fi
 
@@ -249,6 +360,10 @@ Only if emergency historical reference is temporarily required before full depre
 
 ```bash
 set -euo pipefail
+if [[ "$-" == *x* ]]; then
+  echo "ABORT: disable shell xtrace (set +x)" >&2
+  exit 1
+fi
 cockpit_abs="$HOME/Documents/noesis/docker/marimo/post_alert_sota_cockpit.py"
 nohup uv --directory "$HOME/Documents/noesis" run --with marimo \
   marimo run "$cockpit_abs" --host 127.0.0.1 --port 12736 \
@@ -396,7 +511,7 @@ while IFS=$'\t' read -r u rec_load rec_frag rec_sha; do
     fi
     act_rc=0
     act_state="$(systemctl --user is-active "$u" 2>&1)" || act_rc=$?
-    if [[ "$act_rc" -ne 3 || "$act_state" != "inactive" ]]; then
+    if [[ ( "$act_rc" -ne 3 && "$act_rc" -ne 4 ) || "$act_state" != "inactive" ]]; then
       echo "ABORT: unbacked unit $u unexpected is-active state='$act_state' rc=$act_rc" >&2
       exit 1
     fi
@@ -442,11 +557,17 @@ for u in tier0-marimo-workbench.service tier0-openbb-finos-16902.service tier0-f
       test "$en_rc" -eq 0
       systemctl --user disable --runtime "$u"
       ;;
-    disabled)
+    disabled|linked|linked-runtime)
       test "$en_rc" -eq 1
       ;;
-    static|indirect|transient|generated|linked|linked-runtime)
+    static|indirect|generated|alias)
       test "$en_rc" -eq 0
+      ;;
+    transient)
+      if [[ "$en_rc" -ne 0 && "$en_rc" -ne 1 ]]; then
+        echo "ABORT: unexpected is-enabled transient rc=$en_rc for $u" >&2
+        exit 1
+      fi
       ;;
     *)
       echo "ABORT: unexpected is-enabled state '$en_state' (rc=$en_rc) for $u" >&2
@@ -456,8 +577,16 @@ for u in tier0-marimo-workbench.service tier0-openbb-finos-16902.service tier0-f
 
   post_act_rc=0
   post_act="$(systemctl --user is-active "$u" 2>&1)" || post_act_rc=$?
-  test "$post_act_rc" -eq 3 && test "$post_act" = "inactive"
-  test "$(systemctl --user show -p ActiveState --value "$u")" = "inactive"
+  if [[ "$post_act_rc" -ne 3 || "$post_act" != "inactive" ]]; then
+    echo "ABORT: post-stop is-active failed for $u (rc=$post_act_rc state=$post_act)" >&2
+    exit 1
+  fi
+  post_show_rc=0
+  post_show="$(systemctl --user show -p ActiveState --value "$u" 2>&1)" || post_show_rc=$?
+  if [[ "$post_show_rc" -ne 0 || "$post_show" != "inactive" ]]; then
+    echo "ABORT: post-stop ActiveState check failed for $u (rc=$post_show_rc state=$post_show)" >&2
+    exit 1
+  fi
 done
 
 # Fail-closed check: capture stderr too and require ss rc=0 with 0 lines
@@ -477,6 +606,10 @@ echo "PASS: WSL :12718 and :16902 cleared."
 
 ```bash
 set -euo pipefail
+if [[ "$-" == *x* ]]; then
+  echo "ABORT: disable shell xtrace (set +x)" >&2
+  exit 1
+fi
 systemctl --user enable --now tier0-marimo-workbench.service
 systemctl --user is-active --quiet tier0-marimo-workbench.service
 
@@ -660,8 +793,18 @@ UNIT_FRAG_BEFORE=""
 unit_etc="/etc/systemd/system/tier0-openbb-backend.service"
 dropin_dir="/etc/systemd/system/tier0-openbb-backend.service.d"
 
-load_state="$(systemctl show -p LoadState --value tier0-openbb-backend.service)"
-UNIT_FRAG_BEFORE="$(systemctl show -p FragmentPath --value tier0-openbb-backend.service)"
+load_rc=0
+load_state="$(systemctl show -p LoadState --value tier0-openbb-backend.service 2>&1)" || load_rc=$?
+if [[ "$load_rc" -ne 0 ]]; then
+  echo "ABORT: systemctl show LoadState failed (rc=$load_rc)" >&2
+  exit 1
+fi
+frag_rc=0
+UNIT_FRAG_BEFORE="$(systemctl show -p FragmentPath --value tier0-openbb-backend.service 2>&1)" || frag_rc=$?
+if [[ "$frag_rc" -ne 0 ]]; then
+  echo "ABORT: systemctl show FragmentPath failed (rc=$frag_rc)" >&2
+  exit 1
+fi
 
 # Single atomic sudo inspection so sudo failure cannot mimic ABSENT
 etc_kind="$(sudo /usr/bin/env bash -c 'if [ -L "$1" ]; then echo SYMLINK; elif [ -f "$1" ]; then echo REGULAR; elif [ -e "$1" ]; then stat -c "%F" "$1"; else echo ABSENT; fi' _ "$unit_etc")"
@@ -670,7 +813,7 @@ if [[ "$etc_kind" == "SYMLINK" || ( "$etc_kind" != "ABSENT" && "$etc_kind" != "R
   exit 1
 fi
 
-if [[ "$load_state" == "loaded" || "$etc_kind" == "REGULAR" ]]; then
+if [[ "$load_state" == "loaded" ]]; then
   UNIT_EXISTED=1
   active_rc=0
   UNIT_ACTIVE_BEFORE="$(systemctl is-active tier0-openbb-backend.service 2>&1)" || active_rc=$?
@@ -697,13 +840,18 @@ if [[ "$load_state" == "loaded" || "$etc_kind" == "REGULAR" ]]; then
       exit 1
       ;;
   esac
-elif [[ "$load_state" != "not-found" ]]; then
+elif [[ "$load_state" == "not-found" ]]; then
+  if [[ "$etc_kind" != "ABSENT" ]]; then
+    echo "ABORT: $unit_etc has '$etc_kind' while LoadState=not-found" >&2
+    exit 1
+  fi
+else
   echo "ABORT: unsupported tier0-openbb-backend.service LoadState='$load_state'" >&2
   exit 1
 fi
 
-# Copy regular unit file only AFTER rejecting symlinks/masked states
-if [[ "$etc_kind" == "REGULAR" ]]; then
+# Copy regular unit file ONLY when LoadState == "loaded" AND etc_kind == "REGULAR"
+if [[ "$load_state" == "loaded" && "$etc_kind" == "REGULAR" ]]; then
   UNIT_ETC_EXISTED=1
   if ! sudo cp -a "$unit_etc" "$BACKUP_DIR/openbb-systemd/"; then
     echo "ABORT: failed to back up $unit_etc" >&2
@@ -841,15 +989,21 @@ if [[ -d "$retired_dir" && ! -e "$HOME/sota-data/openbb-tier0-backend" ]]; then
   mv "$retired_dir" "$HOME/sota-data/openbb-tier0-backend"
 fi
 
-# Clear apply-added persistent & runtime enablement cleanly (never mask errors on rc > 1)
+# Clear apply-added persistent & runtime enablement cleanly (reject unexpected rc/state combinations)
 cur_en_rc=0
 cur_en="$(systemctl is-enabled tier0-openbb-backend.service 2>&1)" || cur_en_rc=$?
 if [[ "$cur_en_rc" -eq 0 && "$cur_en" == "enabled" ]]; then
   sudo systemctl disable tier0-openbb-backend.service
 elif [[ "$cur_en_rc" -eq 0 && "$cur_en" == "enabled-runtime" ]]; then
   sudo systemctl disable --runtime tier0-openbb-backend.service
-elif [[ "$cur_en_rc" -gt 1 ]]; then
-  echo "ABORT: systemctl is-enabled failed (rc=$cur_en_rc state=$cur_en)" >&2
+elif [[ "$cur_en_rc" -eq 1 && "$cur_en" == "disabled" ]]; then
+  :
+elif [[ "$cur_en_rc" -eq 0 && ( "$cur_en" == "static" || "$cur_en" == "indirect" || "$cur_en" == "generated" || "$cur_en" == "alias" ) ]]; then
+  :
+elif [[ "$cur_en_rc" -eq 4 && "$cur_en" == "not-found" ]]; then
+  :
+else
+  echo "ABORT: unexpected systemctl is-enabled result (rc=$cur_en_rc state=$cur_en)" >&2
   exit 1
 fi
 
@@ -891,7 +1045,9 @@ if [[ "$UNIT_EXISTED" == "1" ]]; then
   if [[ "$UNIT_ACTIVE_BEFORE" == "active" ]]; then
     sudo systemctl restart tier0-openbb-backend.service
     sudo systemctl is-active --quiet tier0-openbb-backend.service
-    rb_pid="$(systemctl show -p MainPID --value tier0-openbb-backend.service)"
+    rb_pid_rc=0
+    rb_pid="$(systemctl show -p MainPID --value tier0-openbb-backend.service 2>&1)" || rb_pid_rc=$?
+    test "$rb_pid_rc" -eq 0
     test "$rb_pid" -gt 1
     rb_ss=""
     for _ in $(seq 1 15); do
@@ -911,24 +1067,34 @@ if [[ "$UNIT_EXISTED" == "1" ]]; then
     cur_act="$(systemctl is-active tier0-openbb-backend.service 2>&1)" || cur_act_rc=$?
     if [[ "$cur_act_rc" -eq 0 && "$cur_act" == "active" ]]; then
       sudo systemctl stop tier0-openbb-backend.service
-    elif [[ "$cur_act_rc" -ne 3 ]]; then
+    elif [[ "$cur_act_rc" -ne 3 || "$cur_act" != "inactive" ]]; then
       echo "ABORT: unexpected is-active state '$cur_act' rc=$cur_act_rc" >&2
       exit 1
     fi
-    test "$(systemctl show -p ActiveState --value tier0-openbb-backend.service)" = "inactive"
+    act_show_rc=0
+    act_show="$(systemctl show -p ActiveState --value tier0-openbb-backend.service 2>&1)" || act_show_rc=$?
+    if [[ "$act_show_rc" -ne 0 || "$act_show" != "inactive" ]]; then
+      echo "ABORT: rollback ActiveState check failed (rc=$act_show_rc state=$act_show)" >&2
+      exit 1
+    fi
   fi
 else
   cur_act_rc=0
   cur_act="$(systemctl is-active tier0-openbb-backend.service 2>&1)" || cur_act_rc=$?
   if [[ "$cur_act_rc" -eq 0 && "$cur_act" == "active" ]]; then
     sudo systemctl stop tier0-openbb-backend.service
-  elif [[ "$cur_act_rc" -ne 3 ]]; then
+  elif [[ ( "$cur_act_rc" -ne 3 && "$cur_act_rc" -ne 4 ) || "$cur_act" != "inactive" ]]; then
     echo "ABORT: unexpected is-active state '$cur_act' rc=$cur_act_rc" >&2
     exit 1
   fi
   sudo rm -f /etc/systemd/system/tier0-openbb-backend.service
   sudo systemctl daemon-reload
-  test "$(systemctl show -p LoadState --value tier0-openbb-backend.service)" = "not-found"
+  ls_show_rc=0
+  ls_show="$(systemctl show -p LoadState --value tier0-openbb-backend.service 2>&1)" || ls_show_rc=$?
+  if [[ "$ls_show_rc" -ne 0 || "$ls_show" != "not-found" ]]; then
+    echo "ABORT: rollback LoadState check failed (rc=$ls_show_rc state=$ls_show)" >&2
+    exit 1
+  fi
 fi
 ```
 
@@ -1113,9 +1279,16 @@ def require_zero_int(val: object, label: str) -> None:
     if type(val) is not int or val != 0:
         raise SystemExit(f"{label} must be strict int 0 (got type={type(val).__name__})")
 
-def require_fresh(val: object, label: str, max_age_s: int = 900) -> datetime:
+def require_fresh(
+    val: object,
+    label: str,
+    max_age_s: float = 900.0,
+    max_future_s: float = 60.0,
+    strict_max_age: bool = False,
+) -> datetime:
     dt = parse_utc(val, label)
-    if dt < now_utc - timedelta(seconds=max_age_s) or dt > now_utc + timedelta(seconds=60):
+    age_s = (now_utc - dt).total_seconds()
+    if age_s < -max_future_s or (age_s >= max_age_s if strict_max_age else age_s > max_age_s):
         raise SystemExit(f"Stale or future timestamp: {label}")
     return dt
 
@@ -1311,6 +1484,31 @@ require_fresh(paper_cov_doc.get("generated_at_utc"), "paper_cov.generated_at_utc
 
 if ibkr_doc.get("schema_version") != "tier0.ibkr-paper-lane.v1":
     raise SystemExit("ibkr status schema_version invalid")
+ibkr_acct_raw = ibkr_doc.get("account_id")
+ibkr_acct = ibkr_acct_raw.strip().upper() if isinstance(ibkr_acct_raw, str) else ""
+ibkr_cid = ibkr_doc.get("worker_client_id")
+ibkr_managed_cov = ibkr_doc.get("enforceable_managed_covered_shares")
+ibkr_native_cov = ibkr_doc.get("native_covered_shares")
+if (
+    type(ibkr_cid) is not int
+    or ibkr_cid <= 0
+    or ibkr_cid == 97
+    or not ibkr_acct.startswith("DU")
+    or len(ibkr_acct) < 6
+    or not ibkr_acct[2:].isalnum()
+    or type(ibkr_native_cov) is not int
+    or ibkr_native_cov < 0
+    or type(ibkr_managed_cov) is not int
+    or ibkr_managed_cov < 0
+    or (
+        ibkr_managed_cov > 0
+        and (
+            ibkr_doc.get("synthetic_supervisor_armed") is not True
+            or ibkr_doc.get("synthetic_exit_route_verified") is not True
+        )
+    )
+):
+    raise SystemExit("ibkr_du_4002_live_automation_status worker_client_id/account_id/coverage invalid")
 if (
     ibkr_doc.get("account_alias") != "IBKR_DU_4002"
     or ibkr_doc.get("venue_profile") != "IBKR_PAPER_4002"
@@ -1330,8 +1528,15 @@ require_zero_int(ibkr_doc.get("unprotected_shares_count"), "ibkr.unprotected_sha
 require_fresh(ibkr_doc.get("generated_at_utc"), "ibkr.generated_at_utc")
 require_fresh(ibkr_doc.get("probe_checked_at_utc"), "ibkr.probe_checked_at_utc")
 require_fresh(ibkr_doc.get("heartbeat_utc"), "ibkr.heartbeat_utc")
-require_fresh(ibkr_doc.get("worker_heartbeat_utc"), "ibkr.worker_heartbeat_utc", max_age_s=89)
-if ibkr_doc.get("coverage_observed_at_utc") is not None:
+require_fresh(
+    ibkr_doc.get("worker_heartbeat_utc"),
+    "ibkr.worker_heartbeat_utc",
+    max_age_s=90.0,
+    max_future_s=0.0,
+    strict_max_age=True,
+)
+require_fresh(ibkr_doc.get("unprotected_shares_count_at_utc"), "ibkr.unprotected_shares_count_at_utc")
+if "coverage_observed_at_utc" in ibkr_doc:
     require_fresh(ibkr_doc.get("coverage_observed_at_utc"), "ibkr.coverage_observed_at_utc")
 
 print(
