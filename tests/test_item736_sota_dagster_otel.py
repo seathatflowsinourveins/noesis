@@ -544,23 +544,23 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     # Verify OTel collector memory/filelog/queue bounds and Prometheus OTel/gen_ai rules.
     mem_lim = otel_cfg["processors"]["memory_limiter"]
     assert mem_lim["check_interval"] == "1s"
-    assert mem_lim["limit_mib"] <= 256
-    assert mem_lim["spike_limit_mib"] <= 64
+    assert 0 < mem_lim["limit_mib"] <= 256
+    assert 0 < mem_lim["spike_limit_mib"] <= 64
 
     filelog = otel_cfg["receivers"]["filelog"]
     assert filelog["retry_on_failure"]["enabled"] is True
     assert filelog["max_log_size"] == "64KiB"
-    assert filelog["max_concurrent_files"] <= 4
+    assert 0 < filelog["max_concurrent_files"] <= 4
     assert filelog["poll_interval"] == "5s"
 
-    assert otel_cfg["processors"]["batch"]["send_batch_max_size"] <= 512
-    assert otel_cfg["processors"]["batch/logs"]["send_batch_max_size"] <= 256
-    assert otel_cfg["processors"]["batch/mlflow"]["send_batch_max_size"] <= 128
+    assert 0 < otel_cfg["processors"]["batch"]["send_batch_max_size"] <= 512
+    assert 0 < otel_cfg["processors"]["batch/logs"]["send_batch_max_size"] <= 256
+    assert 0 < otel_cfg["processors"]["batch/mlflow"]["send_batch_max_size"] <= 128
     assert otel_cfg["exporters"]["otlp_http/loki"]["sending_queue"]["enabled"] is False
     mlflow_sq = otel_cfg["exporters"]["otlp_http/mlflow"]["sending_queue"]
     assert mlflow_sq["enabled"] is True
     assert mlflow_sq["sizer"] == "bytes"
-    assert mlflow_sq["queue_size"] <= 8388608
+    assert 0 < mlflow_sq["queue_size"] <= 8388608
 
     pipelines = otel_cfg["service"]["pipelines"]
     for pname in ("metrics", "logs", "logs/filelog", "traces"):
@@ -592,7 +592,9 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
         "Tier0OtelCollectorHighMemoryRss",
     }.issubset(rules_by_alert.keys())
     assert 'exported_job=""' in str(rules_by_alert["Tier0OtelCollectorTargetDown"]["expr"])
-    assert "absent(" not in str(rules_by_alert["Tier0OtelCollectorMemoryRefusingData"]["expr"])
+    refusal_expr = str(rules_by_alert["Tier0OtelCollectorMemoryRefusingData"]["expr"])
+    assert "absent(" not in refusal_expr
+    assert "otelcol_processor_refused_" in refusal_expr
     assert "absent(otelcol_process_memory_rss" in str(
         rules_by_alert["Tier0OtelCollectorTelemetryMissing"]["expr"]
     )

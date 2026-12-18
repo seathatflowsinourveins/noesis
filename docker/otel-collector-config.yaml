@@ -3,9 +3,9 @@
 # (CPU/memory/load) through memory_limiter into the unprefixed Prometheus scrape
 # exporter (:9464/metrics), keeps collector self-telemetry (:8888) on a separate
 # pipeline exempt from memory_limiter so refusal/RSS telemetry never drops under load,
-# ships OTLP + bounded filelog logs synchronously (sending_queue disabled so Loki
-# outages apply backpressure via filelog retry_on_failure without dropping acked logs),
-# and routes OTLP HTTP traces (:4318/v1/traces) with byte-bounded queue to MLflow.
+# routes filelog via a synchronous no-batch pipeline so Loki outages apply
+# backpressure to filelog retry_on_failure (discarding only if max_elapsed_time: 5m
+# exhausts), ships OTLP logs via bounded batch/logs, and routes OTLP HTTP traces to MLflow.
 #
 # Memory bounds against docker/compose.sota.yml (mem_limit: 512m, GOMAXPROCS=1):
 # - memory_limiter polls every 1s with soft limit 192 MiB / hard limit 256 MiB

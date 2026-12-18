@@ -244,15 +244,15 @@ groups:
           description: "Prometheus failed to scrape telemetry-exporter:9464/metrics for 2m; check docker-telemetry-exporter-1 health (:13133)."
 
       - alert: Tier0OtelCollectorMemoryRefusingData
-        expr: (sum(rate(otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_receiver_refused_metric_points_total{job="tier0_sota_telemetry"}[5m])) > 0)
+        expr: (sum(rate(otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_receiver_refused_metric_points_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_processor_refused_log_records_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_processor_refused_metric_points_total{job="tier0_sota_telemetry"}[5m])) > 0)
         for: 1m
         labels:
           severity: warning
           category: risk_ops
           lane: workstation
         annotations:
-          summary: "Tier-0 OTel collector memory_limiter refusing logs or metrics"
-          description: "otelcol_receiver_refused_* advancing on telemetry-exporter:9464; inspect filelog backpressure and memory_limiter headroom."
+          summary: "Tier-0 OTel collector refusing logs or metrics"
+          description: "otelcol_{receiver,processor}_refused_* advancing on telemetry-exporter:9464 (memory_limiter or downstream rejection); inspect RSS headroom and Loki/MLflow health."
 
       - alert: Tier0OtelCollectorTelemetryMissing
         expr: (max(up{job="tier0_sota_telemetry", exported_job=""}) == 1) and on() absent(otelcol_process_memory_rss{job="tier0_sota_telemetry"})
@@ -391,11 +391,24 @@ groups:
           histogram_quantile(
             0.50,
             sum by (le, gen_ai_request_model) (
-              last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
+              (
+                last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
               and (count_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) >= 2)
               and (resets(gen_ai_client_operation_duration_seconds_bucket[24h]) == 0)
               and (min_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) >= 0)
               and (sum_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) < +Inf)
+              )
+              and ignoring (le) (
+                count without (le) (last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h]))
+                ==
+                count without (le) (
+                  last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
+              and (count_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) >= 2)
+              and (resets(gen_ai_client_operation_duration_seconds_bucket[24h]) == 0)
+              and (min_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) >= 0)
+              and (sum_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) < +Inf)
+                )
+              )
             )
           ) >= 0 < +Inf
       - record: tier0:gen_ai_client_operation_duration_snapshot_p95_seconds
@@ -403,11 +416,24 @@ groups:
           histogram_quantile(
             0.95,
             sum by (le, gen_ai_request_model) (
-              last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
+              (
+                last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
               and (count_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) >= 2)
               and (resets(gen_ai_client_operation_duration_seconds_bucket[24h]) == 0)
               and (min_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) >= 0)
               and (sum_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) < +Inf)
+              )
+              and ignoring (le) (
+                count without (le) (last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h]))
+                ==
+                count without (le) (
+                  last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
+              and (count_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) >= 2)
+              and (resets(gen_ai_client_operation_duration_seconds_bucket[24h]) == 0)
+              and (min_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) >= 0)
+              and (sum_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) < +Inf)
+                )
+              )
             )
           ) >= 0 < +Inf
 
