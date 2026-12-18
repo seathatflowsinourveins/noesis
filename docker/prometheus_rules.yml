@@ -244,7 +244,7 @@ groups:
           description: "Prometheus failed to scrape telemetry-exporter:9464/metrics for 2m; check docker-telemetry-exporter-1 health (:13133)."
 
       - alert: Tier0OtelCollectorMemoryRefusingData
-        expr: (sum(rate(otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_receiver_refused_metric_points_total{job="tier0_sota_telemetry"}[5m])) > 0) or ((max(up{job="tier0_sota_telemetry", exported_job=""}) == 1) and on() absent(otelcol_process_memory_rss{job="tier0_sota_telemetry"}))
+        expr: (sum(rate(otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_receiver_refused_metric_points_total{job="tier0_sota_telemetry"}[5m])) > 0)
         for: 1m
         labels:
           severity: warning
@@ -253,6 +253,17 @@ groups:
         annotations:
           summary: "Tier-0 OTel collector memory_limiter refusing logs or metrics"
           description: "otelcol_receiver_refused_* advancing on telemetry-exporter:9464; inspect filelog backpressure and memory_limiter headroom."
+
+      - alert: Tier0OtelCollectorTelemetryMissing
+        expr: (max(up{job="tier0_sota_telemetry", exported_job=""}) == 1) and on() absent(otelcol_process_memory_rss{job="tier0_sota_telemetry"})
+        for: 1m
+        labels:
+          severity: warning
+          category: risk_ops
+          lane: workstation
+        annotations:
+          summary: "Tier-0 OTel collector self-telemetry RSS metric missing while :9464 is up"
+          description: "telemetry-exporter:9464 scrape is up but otelcol_process_memory_rss is absent; inspect collector internal telemetry scrape (:8888 -> metrics/self)."
 
       - alert: Tier0OtelCollectorHighMemoryRss
         expr: max(otelcol_process_memory_rss{job="tier0_sota_telemetry"}) > 402653184
@@ -337,13 +348,14 @@ groups:
           summary: "Tier-0 catalyst pre-binary de-levering active on {{ $labels.symbol }} ({{ $value }}x)"
           description: "PrePlannedCatalystFactorV1 lowered auto-leverage cap below 1.00x on {{ $labels.symbol }} ahead of a binary catalyst window."
 
-  # Historical batch snapshots over (now - 24h, now]. Collector expiry
-  # does not shorten that range. The two maxima select the largest last
-  # value among qualifying series per key. All three require at least two
-  # stored samples and no resets. One valid timestamped export alone is
-  # unavailable, never zero, even if scraped repeatedly. Presence also
-  # counts token series with missing instances or other scopes that the
-  # maxima exclude. None measures invocations, live activity or full spend.
+  # Historical cumulative batch snapshots over (now - 24h, now]. Collector
+  # expiry does not shorten that range. Cost/token maxima and duration snapshot
+  # quantiles read the latest cumulative snapshot per series (fresh cumulative
+  # MeterProvider per batch invocation, not 24h delta distributions). All
+  # require at least two stored samples and zero resets. One valid timestamped
+  # export alone is unavailable, never zero, even if scraped repeatedly.
+  # Presence also counts token series with missing instances or other scopes
+  # that the maxima exclude. None measures invocations, live activity or spend.
   - name: tier0_sota_genai_eval_recording_rules
     interval: 1m
     rules:
@@ -374,20 +386,28 @@ groups:
             and (min_over_time(gen_ai_client_token_usage_total[24h]) >= 0)
             and (sum_over_time(gen_ai_client_token_usage_total[24h]) < +Inf)
           )
-      - record: tier0:gen_ai_client_operation_duration_p50_seconds
+      - record: tier0:gen_ai_client_operation_duration_snapshot_p50_seconds
         expr: |
           histogram_quantile(
             0.50,
             sum by (le, gen_ai_request_model) (
-              increase(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
+              last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
+              and (count_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) >= 2)
+              and (resets(gen_ai_client_operation_duration_seconds_bucket[24h]) == 0)
+              and (min_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) >= 0)
+              and (sum_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) < +Inf)
             )
           ) >= 0 < +Inf
-      - record: tier0:gen_ai_client_operation_duration_p95_seconds
+      - record: tier0:gen_ai_client_operation_duration_snapshot_p95_seconds
         expr: |
           histogram_quantile(
             0.95,
             sum by (le, gen_ai_request_model) (
-              increase(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
+              last_over_time(gen_ai_client_operation_duration_seconds_bucket{exported_instance!="",otel_scope_name=~"tier0_sota[.]live[.]performance|noesis[.](edgar_catalyst_workflow|promptfoo_live)",otel_scope_version!=""}[24h])
+              and (count_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) >= 2)
+              and (resets(gen_ai_client_operation_duration_seconds_bucket[24h]) == 0)
+              and (min_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) >= 0)
+              and (sum_over_time(gen_ai_client_operation_duration_seconds_bucket[24h]) < +Inf)
             )
           ) >= 0 < +Inf
 

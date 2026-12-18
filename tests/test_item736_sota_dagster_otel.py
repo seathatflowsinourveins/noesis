@@ -550,18 +550,23 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     filelog = otel_cfg["receivers"]["filelog"]
     assert filelog["retry_on_failure"]["enabled"] is True
     assert filelog["max_log_size"] == "64KiB"
-    assert filelog["max_concurrent_files"] <= 8
+    assert filelog["max_concurrent_files"] <= 4
     assert filelog["poll_interval"] == "5s"
 
     assert otel_cfg["processors"]["batch"]["send_batch_max_size"] <= 512
     assert otel_cfg["processors"]["batch/logs"]["send_batch_max_size"] <= 256
+    assert otel_cfg["processors"]["batch/mlflow"]["send_batch_max_size"] <= 128
     assert otel_cfg["exporters"]["otlp_http/loki"]["sending_queue"]["enabled"] is False
     mlflow_sq = otel_cfg["exporters"]["otlp_http/mlflow"]["sending_queue"]
     assert mlflow_sq["enabled"] is True
     assert mlflow_sq["sizer"] == "bytes"
-    assert mlflow_sq["queue_size"] <= 16 * 1024 * 1024
+    assert mlflow_sq["queue_size"] <= 8388608
 
     pipelines = otel_cfg["service"]["pipelines"]
+    for pname in ("metrics", "logs", "logs/filelog", "traces"):
+        assert "memory_limiter" in pipelines[pname]["processors"]
+    assert pipelines["logs/filelog"]["receivers"] == ["filelog"]
+    assert not any(proc.startswith("batch") for proc in pipelines["logs/filelog"]["processors"])
     assert "memory_limiter" not in pipelines["metrics/self"]["processors"]
     assert "prometheus" in pipelines["metrics/self"]["receivers"]
 
@@ -583,18 +588,20 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     assert {
         "Tier0OtelCollectorTargetDown",
         "Tier0OtelCollectorMemoryRefusingData",
+        "Tier0OtelCollectorTelemetryMissing",
         "Tier0OtelCollectorHighMemoryRss",
     }.issubset(rules_by_alert.keys())
     assert 'exported_job=""' in str(rules_by_alert["Tier0OtelCollectorTargetDown"]["expr"])
+    assert "absent(" not in str(rules_by_alert["Tier0OtelCollectorMemoryRefusingData"]["expr"])
     assert "absent(otelcol_process_memory_rss" in str(
-        rules_by_alert["Tier0OtelCollectorMemoryRefusingData"]["expr"]
+        rules_by_alert["Tier0OtelCollectorTelemetryMissing"]["expr"]
     )
     for rec_name in (
-        "tier0:gen_ai_client_operation_duration_p50_seconds",
-        "tier0:gen_ai_client_operation_duration_p95_seconds",
+        "tier0:gen_ai_client_operation_duration_snapshot_p50_seconds",
+        "tier0:gen_ai_client_operation_duration_snapshot_p95_seconds",
     ):
         assert rec_name in record_by_name
-        assert "increase(" in str(record_by_name[rec_name]["expr"])
+        assert "last_over_time(" in str(record_by_name[rec_name]["expr"])
 
     prom_cfg = yaml.safe_load((REPO_ROOT / "docker" / "prometheus.yml").read_text(encoding="utf-8"))
     for job in prom_cfg.get("scrape_configs", []):

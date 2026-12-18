@@ -146,8 +146,12 @@ service:
       processors: [batch]
       exporters: [prometheus]
     logs:
-      receivers: [otlp, filelog]
-      processors: [memory_limiter, resource/filelog, batch/logs]
+      receivers: [otlp]
+      processors: [memory_limiter, batch/logs]
+      exporters: [otlp_http/loki]
+    logs/filelog:
+      receivers: [filelog]
+      processors: [memory_limiter, resource/filelog]
       exporters: [otlp_http/loki]
     traces:
       receivers: [otlp]
