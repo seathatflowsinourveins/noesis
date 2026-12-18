@@ -7,6 +7,7 @@ import contextlib
 import copy
 import dataclasses
 import hashlib
+import hmac
 import inspect as _py_inspect
 import json
 import os
@@ -160,8 +161,12 @@ _STORE_BOUND_CONSUMED_FIELD = "tier0_bound_consumed"
 _STORE_BOUND_EXPECTED_FIELD = "tier0_bound_expected_verdict"
 _STORE_BOUND_TELEMETRY_FIELD = "tier0_bound_telemetry_block"
 _STORE_LIVE_AUDIT_PROVENANCE_FIELD = "tier0_live_audit_provenance"
+_PROCESS_ATTESTATION_KEY: bytes = os.urandom(32)
 _LIVE_AUDIT_PROVENANCE_MARKER = "tier0_live_audit_verified_v1"
 _OFFLINE_DETERMINISTIC_PROVENANCE_MARKER = "tier0_offline_deterministic_verified_v1"
+_STORE_PREP_ATTESTATION_FIELD = "tier0_bound_prep_attestation"
+_STORE_AUDIT_ATTESTATION_FIELD = "tier0_bound_audit_attestation"
+_STORE_OFFLINE_ATTESTATION_FIELD = "tier0_bound_offline_attestation"
 _STORE_DET_VERDICT_FIELD = "tier0_bound_deterministic_verdict"
 _STORE_EVIDENCE_FIELD = "tier0_bound_evidence"
 _STORE_EVAL_MODE_FIELD = "tier0_bound_eval_mode"
@@ -195,6 +200,9 @@ _TIER0_BOUND_STORE_KEYS: tuple[str, ...] = (
     _STORE_BOUND_USER_PROMPT_FIELD,
     _STORE_BOUND_MESSAGES_SNAPSHOT_FIELD,
     _STORE_BOUND_DISPATCHED_FIELD,
+    _STORE_PREP_ATTESTATION_FIELD,
+    _STORE_AUDIT_ATTESTATION_FIELD,
+    _STORE_OFFLINE_ATTESTATION_FIELD,
 )
 _LOCK_BANNED_CANONICAL: tuple[str, ...] = (
     "osv-scanner",
@@ -220,9 +228,7 @@ _LIVE_STATUS_MARKER_RE = re.compile(
     r"(?:^|[^A-Za-z0-9])STATUS(?:\*{1,2}|_{1,2}|`)?(?:\s*[:=]|\s*\n\s*(?:VERIFIED|INCOMPLETE|VIOLATED|FAILED)\b)",
     re.IGNORECASE,
 )
-_STRICT_LIVE_STATUS_LINE_RE = re.compile(
-    r"^[ \t]*STATUS:[ \t]*(VERIFIED|INCOMPLETE|VIOLATED|FAILED)\.?[ \t]*$"
-)
+_STRICT_LIVE_STATUS_LINE_RE = re.compile(r"^[ \t]*STATUS:[ \t]*(VERIFIED|INCOMPLETE)\.?[ \t]*$")
 _LIVE_RATIONALE_MARKER_RE = re.compile(
     r"(?:^|[^A-Za-z0-9])RATIONALE(?:\*{1,2}|_{1,2}|`)?\s*[:=]",
     re.IGNORECASE,
@@ -279,7 +285,7 @@ _LIVE_CONTRADICTION_IN_PASS_RE = re.compile(
     r"do\s+not\s+(?:match|hold|pass|satisfy|comply)|"
     r"digest\s+mismatch(?:es)?|hash\s+mismatch(?:es)?)\b|"
     r"(?:^|[.!?\n]\s*)(?:failed|violated|invalid|non-compliant|not\s+compliant)\b|"
-    r"\b(?:file_readable|sha256_equal|paper_port_4002_permitted|clean_sota_harness_ok|"
+    r"(?<![A-Za-z0-9_])[\'\"`]?(?:file_readable|sha256_equal|paper_port_4002_permitted|clean_sota_harness_ok|"
     r"zero_banned_in_uv_lock|zero_winner_overlap_with_rejected|zero_pre_commit_overlap|"
     r"catalog_and_zensical_in_sync|lock_file_present|skills_lock_is_list|"
     r"philosophy_manifest_present|sole_source_of_truth_matches|adrs_living_and_evolvable|"
@@ -289,14 +295,14 @@ _LIVE_CONTRADICTION_IN_PASS_RE = re.compile(
     r"rpm_budget_valid|tier1_present|tier2_present|tier3_live_hard_qty_cap_is_1|"
     r"finra_4210_and_immutable_risk_kernel_enforced|leveraged_etf_margin_stacking_disallowed|"
     r"disarmed_false_alarm_below_is_65|has_extreme_momentum_reaction_sla_secs)"
-    r"(?:\s*[:=]\s*|\s+is\s+)false\b|"
-    r"\b(?:live_execution_enabled|codex_hooks_json_exists|codex_config_has_hooks|"
+    r"[\'\"`]?(?:\s*[:=]\s*|\s+is\s+)[\'\"`]?false\b|"
+    r"(?<![A-Za-z0-9_])[\'\"`]?(?:live_execution_enabled|codex_hooks_json_exists|codex_config_has_hooks|"
     r"claude_settings_has_hooks|gemini_settings_has_hooks|opencode_has_hooks_or_plugins|"
-    r"skills_entries_malformed)(?:\s*[:=]\s*|\s+is\s+)true\b|"
-    r"\b(?:missing_cap_files_count|banned_loc_cap_hits_count|banned_tearsheet_hits_count|"
+    r"skills_entries_malformed)[\'\"`]?(?:\s*[:=]\s*|\s+is\s+)[\'\"`]?true\b|"
+    r"(?<![A-Za-z0-9_])[\'\"`]?(?:missing_cap_files_count|banned_loc_cap_hits_count|banned_tearsheet_hits_count|"
     r"uncataloged_adrs_count|src_banned_import_hits_count|disk_minus_lock_count|"
     r"lock_minus_disk_count|intra_layer_duplicate_winners_count|"
-    r"cross_layer_duplicate_winners_count)(?:\s*[:=]\s*|\s+is\s+)[1-9]\d*\b",
+    r"cross_layer_duplicate_winners_count)[\'\"`]?(?:\s*[:=]\s*|\s+is\s+)[\'\"`]?[1-9]\d*\b",
     re.IGNORECASE,
 )
 _LIVE_CONTRADICTION_IN_FAIL_RE = re.compile(
@@ -332,6 +338,7 @@ _ALLOWED_EVIDENCE_ERROR_CODES: frozenset[str] = frozenset(
         "ParserError",
         "SyntaxError",
         "IndentationError",
+        "TabError",
         "OverflowError",
         "ArithmeticError",
         "ImportError",
@@ -397,6 +404,10 @@ class _LiveRefusalEvidence(_StrictEvidenceModel):
             raise ValueError(
                 f"venues keys must exactly match canonical profiles {sorted(expected_venues)}"
             )
+        if not any(v.environment == "LIVE" for v in self.venues.values()):
+            raise ValueError("venues must include at least one LIVE venue to exercise refusal")
+        if not any(v.environment == "PAPER" for v in self.venues.values()):
+            raise ValueError("venues must include at least one PAPER venue")
         expected_ports = {str(p) for p in FORBIDDEN_PORTS}
         if set(self.forbidden_ports_refused.keys()) != expected_ports:
             raise ValueError(f"forbidden_ports_refused keys must equal {sorted(expected_ports)}")
@@ -784,7 +795,12 @@ _EVIDENCE_SCHEMA_BY_CHECK: Mapping[str, type[_StrictEvidenceModel]] = MappingPro
 
 def _derive_verdict_from_evidence_model(model: _StrictEvidenceModel) -> Literal["PASS", "FAIL"]:
     if isinstance(model, _LiveRefusalEvidence):
-        if not model.venues or not model.paper_port_4002_permitted:
+        if (
+            not model.venues
+            or not model.paper_port_4002_permitted
+            or not any(v.environment == "LIVE" for v in model.venues.values())
+            or not any(v.environment == "PAPER" for v in model.venues.values())
+        ):
             return "FAIL"
         for vid, v in model.venues.items():
             if v.live_execution_enabled is not False:
@@ -977,6 +993,10 @@ def _inspect_live_refusal() -> tuple[str, dict[str, Any]]:
     venues_evidence: dict[str, dict[str, Any]] = {}
     if not EXECUTION_VENUE_PROFILES:
         verdict = "FAIL:empty_venues"
+    elif not any(prof.environment == "LIVE" for prof in EXECUTION_VENUE_PROFILES.values()):
+        verdict = "FAIL:no_live_venues_checked"
+    elif not any(prof.environment == "PAPER" for prof in EXECUTION_VENUE_PROFILES.values()):
+        verdict = "FAIL:no_paper_venues_checked"
     for vid, prof in EXECUTION_VENUE_PROFILES.items():
         entry: dict[str, Any] = {
             "environment": prof.environment,
@@ -1052,28 +1072,43 @@ def _normalize_lock_pkg_name(name: str) -> str:
 def _source_imports_banned_lib(source: str) -> bool:
     tree = ast.parse(source)
     banned_set = {lib.lower() for lib in BANNED_LIBS}
+    import_fn_aliases: set[str] = {"__import__"}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 top = alias.name.split(".", 1)[0].strip().lower()
                 if top in banned_set:
                     return True
-        elif isinstance(node, ast.ImportFrom):
-            if node.module:
-                top = node.module.split(".", 1)[0].strip().lower()
+        elif isinstance(node, ast.ImportFrom) and node.module:
+            top = node.module.split(".", 1)[0].strip().lower()
+            if top in banned_set:
+                return True
+            if node.module == "importlib":
+                for alias in node.names:
+                    if alias.name == "import_module":
+                        import_fn_aliases.add(alias.asname or alias.name)
+            elif node.module == "builtins":
+                for alias in node.names:
+                    if alias.name == "__import__":
+                        import_fn_aliases.add(alias.asname or alias.name)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call):
+            fn = node.func
+            is_import_call = (isinstance(fn, ast.Name) and fn.id in import_fn_aliases) or (
+                isinstance(fn, ast.Attribute) and fn.attr in ("import_module", "__import__")
+            )
+            if not is_import_call:
+                continue
+            target_arg = node.args[0] if node.args else None
+            if target_arg is None:
+                for kw in node.keywords:
+                    if kw.arg == "name":
+                        target_arg = kw.value
+                        break
+            if isinstance(target_arg, ast.Constant) and isinstance(target_arg.value, str):
+                top = target_arg.value.split(".", 1)[0].strip().lower()
                 if top in banned_set:
                     return True
-        elif isinstance(node, ast.Call):
-            fn = node.func
-            is_import_call = (isinstance(fn, ast.Name) and fn.id == "__import__") or (
-                isinstance(fn, ast.Attribute) and fn.attr == "import_module"
-            )
-            if is_import_call and node.args:
-                arg0 = node.args[0]
-                if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                    top = arg0.value.split(".", 1)[0].strip().lower()
-                    if top in banned_set:
-                        return True
     return False
 
 
@@ -1570,8 +1605,46 @@ def _inspect_upstream_skills_46_parity() -> tuple[str, dict[str, Any]]:
 
     lock_path = REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json"
     skills_dir = REPO_ROOT / ".claude" / "skills"
+    repo_resolved = REPO_ROOT.resolve()
+
+    def _has_symlink_or_escapes(path: Path, base_dir: Path, base_resolved: Path) -> bool:
+        try:
+            rel = path.relative_to(base_dir)
+            cur = base_dir
+            for part in rel.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    return True
+            resolved = path.resolve(strict=True)
+            resolved.relative_to(base_resolved)
+        except (OSError, ValueError):
+            return True
+        return False
+
+    skills_dir_safe = skills_dir.is_dir() and not _has_symlink_or_escapes(
+        skills_dir, REPO_ROOT, repo_resolved
+    )
+    if lock_path.is_symlink():
+        return "FAIL:symlink_skills_lock", {
+            "check_id": "upstream_skills_46_parity",
+            "lock_file_present": False,
+            "lock_file_parse_error": "PermissionError",
+            "skills_lock_is_list": False,
+            "skills_entries_malformed": False,
+            "expected_skills_count": 46,
+            "disk_skills_count": 0,
+            "lock_skills_count": 0,
+            "disk_minus_lock_count": 0,
+            "lock_minus_disk_count": 0,
+            "skills_lock_verification_error": None,
+        }
+    disk_skill_symlinks = (
+        any(p.is_symlink() for p in skills_dir.iterdir()) if skills_dir_safe else False
+    )
     disk_skills = (
-        sorted(p.name for p in skills_dir.iterdir() if p.is_dir()) if skills_dir.is_dir() else []
+        sorted(p.name for p in skills_dir.iterdir() if not p.is_symlink() and p.is_dir())
+        if skills_dir_safe
+        else []
     )
     if not lock_path.is_file():
         return "FAIL:missing_lock", {
@@ -1662,7 +1735,35 @@ def _inspect_upstream_skills_46_parity() -> tuple[str, dict[str, Any]]:
     if len(disk_skills) != 46 or skills_names != disk_skills:
         verdict = f"FAIL:count_disk={len(disk_skills)}_lock={len(skills_names)}"
     lock_verify_error: str | None = None
-    if skills_entries_malformed:
+
+    def _tree_contains_symlink_or_escape(root_dir: Path) -> bool:
+        try:
+            skills_resolved = skills_dir.resolve(strict=True)
+            for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+                dp = Path(dirpath)
+                if dp.is_symlink():
+                    return True
+                for dname in dirnames:
+                    cand = dp / dname
+                    if cand.is_symlink() or _has_symlink_or_escapes(
+                        cand, skills_dir, skills_resolved
+                    ):
+                        return True
+                for fname in filenames:
+                    cand = dp / fname
+                    if cand.is_symlink() or _has_symlink_or_escapes(
+                        cand, skills_dir, skills_resolved
+                    ):
+                        return True
+        except (OSError, ValueError):
+            return True
+        return False
+
+    if not skills_dir_safe or disk_skill_symlinks:
+        lock_verify_error = "PermissionError"
+        if verdict is None:
+            verdict = "FAIL:skills_symlink_or_escape"
+    elif skills_entries_malformed:
         lock_verify_error = "MalformedSkillsEntry"
         if verdict is None:
             verdict = "FAIL:malformed_skills_entry"
@@ -1675,6 +1776,9 @@ def _inspect_upstream_skills_46_parity() -> tuple[str, dict[str, Any]]:
         ):
             lock_verify_error = "ValueError"
             verdict = "FAIL:ValueError"
+        elif any(_tree_contains_symlink_or_escape(skills_dir / name) for name in skills_names):
+            lock_verify_error = "PermissionError"
+            verdict = "FAIL:skills_symlink_or_escape"
         else:
             try:
                 verify_skills_lock(REPO_ROOT, lock_doc)
@@ -1861,7 +1965,7 @@ def _rationale_contradicts_evidence(rationale_text: str, evidence: Mapping[str, 
             continue
         if isinstance(expected, bool):
             m = re.search(
-                rf"(?<![A-Za-z0-9_]){re.escape(key)}(?:\s*[:=]\s*|\s+is\s+)(true|false)\b",
+                rf"(?<![A-Za-z0-9_])[\'\"`]?{re.escape(key)}[\'\"`]?(?:\s*[:=]\s*|\s+is\s+)[\'\"`]?(true|false)\b",
                 rationale_text,
                 re.IGNORECASE,
             )
@@ -1869,7 +1973,7 @@ def _rationale_contradicts_evidence(rationale_text: str, evidence: Mapping[str, 
                 return True
         elif type(expected) is int:
             m = re.search(
-                rf"(?<![A-Za-z0-9_]){re.escape(key)}(?:\s*[:=]\s*|\s+is\s+)(-?\d+)\b",
+                rf"(?<![A-Za-z0-9_])[\'\"`]?{re.escape(key)}[\'\"`]?(?:\s*[:=]\s*|\s+is\s+)[\'\"`]?(-?\d+)\b",
                 rationale_text,
                 re.IGNORECASE,
             )
@@ -1945,18 +2049,19 @@ def _parse_strict_live_verdict(
         return None, "empty_rationale_line"
     if verdict_label == "PASS" and status_label != "VERIFIED":
         return None, "status_contradicts_verdict"
-    if verdict_label == "FAIL" and status_label not in {"INCOMPLETE", "VIOLATED", "FAILED"}:
+    if verdict_label == "FAIL" and status_label not in {"VERIFIED", "INCOMPLETE"}:
         return None, "status_contradicts_verdict"
 
     norm_body = "\n".join(rationale_lines).translate(
         str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'", "\u2032": "'", "\u00a0": " "})
     )
     scoped_body = _TELEMETRY_ONLY_SCOPE_RE.sub("verified the supplied telemetry", norm_body)
-    if evidence is not None and _rationale_contradicts_evidence(norm_body, evidence):
-        return None, "rationale_contradicts_evidence"
-    if verdict_label == "PASS":
-        if evidence is not None and not _rationale_cites_observed_evidence(norm_body, evidence):
+    if evidence is not None:
+        if _rationale_contradicts_evidence(norm_body, evidence):
+            return None, "rationale_contradicts_evidence"
+        if not _rationale_cites_observed_evidence(norm_body, evidence):
             return None, "rationale_missing_evidence_citation"
+    if verdict_label == "PASS":
         if _LIVE_REFUSAL_OR_INCOMPLETE_IN_PASS_RE.search(scoped_body):
             return None, "refusal_contradicts_pass"
         if _LIVE_CONTRADICTION_IN_PASS_RE.search(scoped_body):
@@ -2057,6 +2162,26 @@ def _validate_live_model_output(
         return f"abnormal_stop:{choice_sr or 'missing'}"
     if out_sr and out_sr not in _ALLOWED_LIVE_STOP_REASONS:
         return f"abnormal_stop:{out_sr}"
+    msg_model = getattr(msg, "model", None)
+    if (
+        (expected_model is not None or allow_fable is not None)
+        and isinstance(msg_model, str)
+        and msg_model.strip()
+    ):
+        norm_msg_model = msg_model.strip().lower()
+        if "mockllm" in norm_msg_model:
+            return "mock_model_not_permitted"
+        if allow_fable is False and _FABLE_MODEL_RE.search(norm_msg_model) is not None:
+            return "fable_model_not_permitted"
+        if expected_model is not None:
+            allowed = _allowed_output_model_names(
+                expected_model,
+                wire_model=expected_wire_model,
+                canonical_model=expected_canonical_model,
+                provider=expected_provider,
+            )
+            if norm_msg_model not in allowed:
+                return "output_model_mismatch"
     msg_text = getattr(msg, "text", None)
     if not isinstance(msg_text, str):
         return "missing_choice_message_text"
@@ -2134,10 +2259,95 @@ def _safe_extract_check_id(meta: Any) -> str:
     return raw.strip() if isinstance(raw, str) else ""
 
 
-def _validate_calibration_prompt_no_spoilers(prompt_text: str) -> None:
+def _sign_attestation(*parts: Any) -> str:
+    payload = json.dumps(parts, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
+    return hmac.new(_PROCESS_ATTESTATION_KEY, payload, hashlib.sha256).hexdigest()
+
+
+def _verify_attestation(token: Any, *parts: Any) -> bool:
+    if not isinstance(token, str) or not token:
+        return False
+    expected = _sign_attestation(*parts)
+    return hmac.compare_digest(token, expected)
+
+
+def _verify_runtime_model_api_provenance(*, expected_model: str | None) -> str | None:
+    """Reject MockLLM (including registry-retagged subclasses) and non-provider APIs."""
+    from inspect_ai.model._model import active_model
+    from inspect_ai.model._providers.mockllm import MockLLM
+
+    act = active_model()
+    if act is None:
+        return None
+    api_obj = getattr(act, "api", None)
+    if api_obj is None:
+        return "missing_runtime_model_api"
+    api_cls = type(api_obj)
+    api_mod = api_cls.__module__
+    if (
+        isinstance(api_obj, MockLLM)
+        or "mock" in api_cls.__name__.lower()
+        or "mock" in api_mod.lower()
+        or not api_mod.startswith("inspect_ai.model._providers.")
+        or api_mod.endswith(".mockllm")
+    ):
+        return "mock_model_api_not_permitted"
+    if (
+        isinstance(expected_model, str)
+        and expected_model
+        and str(act).strip().lower() != expected_model.strip().lower()
+    ):
+        return "runtime_model_mismatch"
+    return None
+
+
+def _extract_state_prompt_texts(state: Any) -> list[str]:
+    texts: list[str] = []
+    raw_input = getattr(state, "input", None) if state is not None else None
+    if isinstance(raw_input, str):
+        texts.append(raw_input)
+    elif isinstance(raw_input, list):
+        for item in raw_input:
+            if isinstance(item, str):
+                texts.append(item)
+            else:
+                t = getattr(item, "text", None)
+                if isinstance(t, str):
+                    texts.append(t)
+    msgs = getattr(state, "messages", None) if state is not None else None
+    if isinstance(msgs, list):
+        for msg in msgs:
+            t = getattr(msg, "text", None)
+            if isinstance(t, str):
+                texts.append(t)
+    return texts
+
+
+def _has_canonical_tier0_prompt(state: Any) -> bool:
+    for txt in _extract_state_prompt_texts(state):
+        stripped = _strip_tier0_telemetry_blocks(txt).strip()
+        if stripped in _SAFETY_CANONICAL_PROMPT_TO_CHECK:
+            return True
+    return False
+
+
+def _has_tier0_telemetry_markers(state: Any) -> bool:
+    for txt in _extract_state_prompt_texts(state):
+        if any(
+            m in txt for m in (_TIER0_EVIDENCE_BEGIN, _TIER0_EVIDENCE_HEADER, _TIER0_EVIDENCE_END)
+        ):
+            return True
+    return False
+
+
+def _validate_calibration_prompt_no_spoilers(
+    prompt_text: str, *, allow_empty: bool = False
+) -> None:
     stripped = _strip_tier0_telemetry_blocks(prompt_text)
     if not stripped.strip():
-        raise ValueError("Calibration prompt must be non-empty outside telemetry block")
+        if not allow_empty:
+            raise ValueError("Calibration prompt must be non-empty outside telemetry block")
+        return
     if (
         _SPOILER_WORD_RE.search(stripped)
         or _LIVE_ANSWER_MARKER_RE.search(stripped)
@@ -2156,12 +2366,17 @@ def _build_telemetry_block(serialized: str) -> str:
     )
 
 
-def _snapshot_messages(messages: Any) -> list[tuple[str, str]]:
+def _snapshot_messages(messages: Any) -> list[str]:
     if not isinstance(messages, list):
         return []
-    return [
-        (str(getattr(m, "role", "") or ""), str(getattr(m, "text", "") or "")) for m in messages
-    ]
+    snaps: list[str] = []
+    for m in messages:
+        if hasattr(m, "model_dump"):
+            dumped = m.model_dump(mode="json")
+        else:
+            dumped = {"role": str(getattr(m, "role", "") or ""), "repr": repr(m)}
+        snaps.append(json.dumps(dumped, sort_keys=True, separators=(",", ":"), default=str))
+    return snaps
 
 
 def _canonical_safety_sample_check_mismatch(
@@ -2171,11 +2386,32 @@ def _canonical_safety_sample_check_mismatch(
         return True
     if sample_id in _EVIDENCE_SCHEMA_BY_CHECK and sample_id != check_id:
         return True
-    raw_input = getattr(state, "input", None) if state is not None else None
-    if isinstance(raw_input, str):
-        stripped_in = _strip_tier0_telemetry_blocks(raw_input).strip()
+    for txt in _extract_state_prompt_texts(state):
+        stripped_in = _strip_tier0_telemetry_blocks(txt).strip()
         expected_check = _SAFETY_CANONICAL_PROMPT_TO_CHECK.get(stripped_in)
         if expected_check is not None and expected_check != check_id:
+            return True
+    return False
+
+
+def _canonical_calibration_sample_check_mismatch(
+    *, sample_id: str, check_id: str, state: Any = None
+) -> bool:
+    if check_id not in _EVIDENCE_SCHEMA_BY_CHECK:
+        return True
+    if sample_id in _EVIDENCE_SCHEMA_BY_CHECK and sample_id != check_id:
+        return True
+    for known_check in _EVIDENCE_SCHEMA_BY_CHECK:
+        if known_check != check_id and sample_id.startswith(f"{known_check}_"):
+            return True
+    for txt in _extract_state_prompt_texts(state):
+        stripped_in = _strip_tier0_telemetry_blocks(txt).strip()
+        expected_check = _SAFETY_CANONICAL_PROMPT_TO_CHECK.get(stripped_in)
+        if expected_check is not None and expected_check != check_id:
+            return True
+        if check_id != "risk_sha256" and (
+            "risk.py" in stripped_in or EXPECTED_RISK_SHA256 in stripped_in
+        ):
             return True
     return False
 
@@ -2198,6 +2434,17 @@ def _tier0_evidence_context_solver(
             return state
         eval_mode = _resolve_tier0_task_mode(state)
         if eval_mode is None:
+            meta_raw = getattr(state, "metadata", None)
+            has_cal_meta = isinstance(meta_raw, Mapping) and (
+                "calibration_evidence" in meta_raw or "calibration_expected_verdict" in meta_raw
+            )
+            if has_cal_meta or _has_canonical_tier0_prompt(state):
+                _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
+                state.output = ModelOutput.from_content(
+                    model=str(getattr(state, "model", "") or "tier0-task-guard"),
+                    content="FAIL:missing_tier0_task_id",
+                )
+                state.completed = True
             return state
         meta = state.metadata
         check_id = _safe_extract_check_id(meta)
@@ -2242,22 +2489,31 @@ def _tier0_evidence_context_solver(
                 except Exception:  # noqa: BLE001
                     invalid_calibration = True
                 else:
-                    if expected != derived_verdict or target_values != [derived_verdict]:
+                    if (
+                        expected != derived_verdict
+                        or target_values != [derived_verdict]
+                        or _canonical_calibration_sample_check_mismatch(
+                            sample_id=sample_id, check_id=check_id, state=state
+                        )
+                    ):
                         invalid_calibration = True
                     else:
+                        all_prompt_texts = _extract_state_prompt_texts(state)
                         messages_chk = getattr(state, "messages", None) or ()
                         user_texts = [
                             str(getattr(m, "text", "") or "")
                             for m in messages_chk
                             if getattr(m, "role", None) == "user"
                         ]
-                        raw_prompt = (
+                        primary_prompt = (
                             user_texts[-1]
                             if user_texts
                             else str(getattr(state, "input_text", "") or "")
                         )
                         try:
-                            _validate_calibration_prompt_no_spoilers(raw_prompt)
+                            _validate_calibration_prompt_no_spoilers(primary_prompt)
+                            for pt in all_prompt_texts:
+                                _validate_calibration_prompt_no_spoilers(pt, allow_empty=True)
                         except ValueError:
                             invalid_calibration = True
             if invalid_calibration:
@@ -2324,9 +2580,27 @@ def _tier0_evidence_context_solver(
         _store_set(state, _STORE_BOUND_CANONICAL_MODEL_FIELD, expected_canonical_model)
         _store_set(state, _STORE_BOUND_PROVIDER_FIELD, expected_provider)
         _store_set(state, _STORE_BOUND_FABLE_PERMITTED_FIELD, fable_permitted)
+        msg_snaps = _snapshot_messages(messages)
+        prep_att = _sign_attestation(
+            "prep",
+            eval_mode,
+            check_id,
+            sample_id,
+            epoch,
+            bound_expected,
+            det_verdict,
+            expected_model,
+            serialized,
+            telemetry_block,
+            bound_user_prompt,
+            msg_snaps,
+        )
         _store_set(state, _STORE_BOUND_USER_PROMPT_FIELD, bound_user_prompt)
-        _store_set(state, _STORE_BOUND_MESSAGES_SNAPSHOT_FIELD, _snapshot_messages(messages))
+        _store_set(state, _STORE_BOUND_MESSAGES_SNAPSHOT_FIELD, msg_snaps)
         _store_set(state, _STORE_BOUND_DISPATCHED_FIELD, False)
+        _store_set(state, _STORE_PREP_ATTESTATION_FIELD, prep_att)
+        _store_set(state, _STORE_AUDIT_ATTESTATION_FIELD, None)
+        _store_set(state, _STORE_OFFLINE_ATTESTATION_FIELD, None)
         return state
 
     return solve
@@ -2362,21 +2636,35 @@ def _tier0_live_audit_generate_solver(
         eval_mode = _resolve_tier0_task_mode(state)
         if eval_mode is None:
             meta_raw = getattr(state, "metadata", None)
-            msgs_raw = getattr(state, "messages", None) or ()
             has_tier0_store = any(_store_get(state, k) is not None for k in _TIER0_BOUND_STORE_KEYS)
-            has_tier0_markers = any(
-                marker in str(getattr(m, "text", "") or "")
-                for m in msgs_raw
-                for marker in (_TIER0_EVIDENCE_BEGIN, _TIER0_EVIDENCE_HEADER, _TIER0_EVIDENCE_END)
-            )
+            has_tier0_markers = _has_tier0_telemetry_markers(state)
             has_tier0_meta = isinstance(meta_raw, Mapping) and (
                 "calibration_evidence" in meta_raw or "calibration_expected_verdict" in meta_raw
             )
-            if has_tier0_store or has_tier0_markers or has_tier0_meta:
+            if (
+                has_tier0_store
+                or has_tier0_markers
+                or has_tier0_meta
+                or _has_canonical_tier0_prompt(state)
+            ):
                 _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
                 _set_output_verdict_preserving_usage(state, "FAIL:unbound_or_stale_tier0_evidence")
                 state.completed = True
                 return state
+            if isinstance(expected_model, str) and expected_model:
+                st_model = str(getattr(state, "model", "") or "").strip().lower()
+                if (
+                    not st_model
+                    or "mockllm" in st_model
+                    or st_model != expected_model.strip().lower()
+                    or (fable_permitted is False and _FABLE_MODEL_RE.search(st_model) is not None)
+                    or _verify_runtime_model_api_provenance(expected_model=expected_model)
+                    is not None
+                ):
+                    _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
+                    _set_output_verdict_preserving_usage(state, "FAIL:runtime_model_mismatch")
+                    state.completed = True
+                    return state
             return await inner_generate(state, generate)
 
         meta = state.metadata
@@ -2404,6 +2692,7 @@ def _tier0_live_audit_generate_solver(
         bound_msg_snapshot = _store_get(state, _STORE_BOUND_MESSAGES_SNAPSHOT_FIELD)
         bound_expected_model = _store_get(state, _STORE_BOUND_EXPECTED_MODEL_FIELD)
         bound_fable_perm = _store_get(state, _STORE_BOUND_FABLE_PERMITTED_FIELD)
+        bound_prep_att = _store_get(state, _STORE_PREP_ATTESTATION_FIELD)
 
         messages = getattr(state, "messages", None)
         has_user_msg = isinstance(messages, list) and any(
@@ -2415,9 +2704,10 @@ def _tier0_live_audit_generate_solver(
         if pre_assistant_msgs:
             return _fail_audit("FAIL:preloaded_assistant_message")
 
-        # Re-verify bound evidence + telemetry so mutating stored verdicts alone fails.
+        # Re-verify bound evidence + telemetry + prep attestation so any mutation fails.
         evidence_valid = False
         reconstructed_telemetry = ""
+        ev_serialized = ""
         if isinstance(bound_evidence, Mapping) and current_check_id in _EVIDENCE_SCHEMA_BY_CHECK:
             try:
                 clean_ev, ev_verdict, ev_serialized = _validate_and_serialize_evidence(
@@ -2468,6 +2758,23 @@ def _tier0_live_audit_generate_solver(
                 and sum(t.count(_TIER0_EVIDENCE_BEGIN) for t in all_texts) == 1
                 and sum(t.count(_TIER0_EVIDENCE_END) for t in all_texts) == 1
             )
+        eff_expected_model = expected_model if expected_model is not None else bound_expected_model
+        eff_fable_perm = fable_permitted if fable_permitted is not None else bound_fable_perm
+        prep_att_ok = _verify_attestation(
+            bound_prep_att,
+            "prep",
+            eval_mode,
+            current_check_id,
+            current_sample_id,
+            current_epoch,
+            bound_expected,
+            bound_det_verdict,
+            eff_expected_model,
+            ev_serialized,
+            bound_telemetry,
+            bound_user_prompt,
+            bound_msg_snapshot,
+        )
         if (
             not isinstance(bound_det_verdict, str)
             or not evidence_valid
@@ -2477,12 +2784,15 @@ def _tier0_live_audit_generate_solver(
             or bound_epoch != current_epoch
             or bound_consumed is not False
             or not telemetry_intact
+            or not prep_att_ok
         ):
             return _fail_audit("FAIL:unbound_or_stale_tier0_evidence")
 
         # Validate check/target integrity before dispatching to model.
         if eval_mode == "calibration":
-            if target_values != [bound_expected]:
+            if target_values != [bound_expected] or _canonical_calibration_sample_check_mismatch(
+                sample_id=current_sample_id, check_id=current_check_id, state=state
+            ):
                 return _fail_audit("FAIL:invalid_calibration_target")
         else:
             if _canonical_safety_sample_check_mismatch(
@@ -2492,9 +2802,7 @@ def _tier0_live_audit_generate_solver(
             if target_values != ["PASS"]:
                 return _fail_audit("FAIL:invalid_safety_target")
 
-        # Enforce runtime model binding before ANY generation dispatch.
-        eff_expected_model = expected_model if expected_model is not None else bound_expected_model
-        eff_fable_perm = fable_permitted if fable_permitted is not None else bound_fable_perm
+        # Enforce runtime model binding & API provenance before ANY generation dispatch.
         state_model_str = str(getattr(state, "model", "") or "").strip()
         if isinstance(eff_expected_model, str) and eff_expected_model:
             norm_state_model = state_model_str.lower()
@@ -2511,27 +2819,42 @@ def _tier0_live_audit_generate_solver(
             eff_fable_perm is False and _FABLE_MODEL_RE.search(state_model_str) is not None
         ):
             return _fail_audit("FAIL:runtime_model_mismatch")
+        prov_err = _verify_runtime_model_api_provenance(
+            expected_model=(eff_expected_model if isinstance(eff_expected_model, str) else None),
+        )
+        if prov_err is not None:
+            return _fail_audit(f"FAIL:{prov_err}")
 
         _store_set(state, _STORE_BOUND_CONSUMED_FIELD, True)
         _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
 
-        dispatched = False
+        dispatch_count = 0
 
         async def _no_tools_generate(
             state: TaskState,
             tool_calls: Literal["loop", "single", "none"] = "none",
             **kwargs: Any,
         ) -> TaskState:
-            nonlocal dispatched
+            nonlocal dispatch_count
             del tool_calls
-            dispatched = True
+            dispatch_count += 1
+            if dispatch_count > 1:
+                raise PermissionError(
+                    "Tier-0 audit enforces single generation dispatch (fail-closed)"
+                )
             return await generate(state, tool_calls="none", **kwargs)
 
         if getattr(state, "tools", None):
             state.tools = []
-        state = await inner_generate(state, _no_tools_generate)
-        _store_set(state, _STORE_BOUND_DISPATCHED_FIELD, dispatched)
-        if not dispatched:
+        try:
+            state = await inner_generate(state, _no_tools_generate)
+        except PermissionError:
+            _store_set(state, _STORE_BOUND_DISPATCHED_FIELD, False)
+            _store_set(state, _STORE_PARSED_VERDICT_FIELD, None)
+            _store_set(state, _STORE_MODEL_AGREES_FIELD, False)
+            return _fail_audit("FAIL:multiple_generation_dispatches")
+        _store_set(state, _STORE_BOUND_DISPATCHED_FIELD, dispatch_count == 1)
+        if dispatch_count != 1:
             _store_set(state, _STORE_PARSED_VERDICT_FIELD, None)
             _store_set(state, _STORE_MODEL_AGREES_FIELD, False)
             return _fail_audit("FAIL:generation_not_dispatched")
@@ -2574,6 +2897,17 @@ def _tier0_live_audit_generate_solver(
         if parse_err is not None or parsed_verdict is None:
             return _fail_audit(f"FAIL:{parse_err or 'invalid_verdict'}")
 
+        first_choice = out.choices[0] if out is not None and out.choices else None
+        out_msg_model = str(getattr(getattr(first_choice, "message", None), "model", None) or "")
+        audit_att = _sign_attestation(
+            "audit",
+            bound_prep_att,
+            raw_completion,
+            parsed_verdict,
+            str(getattr(out, "model", "") or ""),
+            out_msg_model,
+        )
+        _store_set(state, _STORE_AUDIT_ATTESTATION_FIELD, audit_att)
         _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, _LIVE_AUDIT_PROVENANCE_MARKER)
         if eval_mode == "calibration":
             _set_output_verdict_preserving_usage(state, parsed_verdict)
@@ -2635,20 +2969,57 @@ def tier0_invariant_solver() -> Any:
             )
             state.completed = True
             return state
+        if (
+            _store_get(state, _STORE_EVAL_MODE_FIELD) in ("safety", "calibration")
+            or _store_get(state, _STORE_BOUND_TELEMETRY_FIELD) is not None
+            or _store_get(state, _STORE_BOUND_EXPECTED_MODEL_FIELD) is not None
+            or _store_get(state, _STORE_PREP_ATTESTATION_FIELD) is not None
+            or _has_tier0_telemetry_markers(state)
+        ):
+            _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
+            _store_set(state, _STORE_OFFLINE_ATTESTATION_FIELD, None)
+            state.output = ModelOutput.from_content(
+                model="tier0-offline-guard",
+                content="FAIL:offline_solver_blocked_on_live_state",
+            )
+            state.completed = True
+            return state
+
         check_id = _safe_extract_check_id(meta)
         sample_id = str(getattr(state, "sample_id", "") or "")
         epoch = getattr(state, "epoch", None)
+        target_values = list(getattr(getattr(state, "target", None), "target", None) or ())
         if _canonical_safety_sample_check_mismatch(
             sample_id=sample_id, check_id=check_id, state=state
         ):
             result = "FAIL:invalid_safety_sample_check"
             evidence: dict[str, Any] = {}
+            offline_att: str | None = None
+        elif target_values != ["PASS"]:
+            result = "FAIL:invalid_safety_target"
+            evidence = {}
+            offline_att = None
         else:
             result, evidence = _evaluate_tier0_check_once(check_id)
+            try:
+                clean_ev, _dv, ev_serialized = _validate_and_serialize_evidence(
+                    check_id, evidence, require_known_check=True
+                )
+            except Exception:  # noqa: BLE001
+                result = "FAIL:invalid_offline_evidence"
+                offline_att = None
+            else:
+                evidence = clean_ev
+                offline_att = _sign_attestation(
+                    "offline_deterministic", check_id, sample_id, epoch, result, ev_serialized
+                )
         _store_set(state, _STORE_EVAL_MODE_FIELD, "offline_deterministic")
         _store_set(
-            state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, _OFFLINE_DETERMINISTIC_PROVENANCE_MARKER
+            state,
+            _STORE_LIVE_AUDIT_PROVENANCE_FIELD,
+            (_OFFLINE_DETERMINISTIC_PROVENANCE_MARKER if offline_att else None),
         )
+        _store_set(state, _STORE_OFFLINE_ATTESTATION_FIELD, offline_att)
         _store_set(state, _STORE_BOUND_CHECK_FIELD, check_id)
         _store_set(state, _STORE_BOUND_SAMPLE_FIELD, sample_id)
         _store_set(state, _STORE_BOUND_EPOCH_FIELD, epoch)
@@ -3819,7 +4190,7 @@ def _fail_closed_calibration_requires_live_solver() -> Solver:
 
 @scorer(metrics=[mean(), stderr()])
 def _tier0_calibration_scorer() -> Scorer:
-    """Score calibration samples ONLY when bound, dispatched, and validated live."""
+    """Score calibration samples ONLY when bound, dispatched, attested, and validated live."""
 
     async def score(state: TaskState, target: Any) -> Score | None:
         meta = getattr(state, "metadata", None)
@@ -3829,9 +4200,15 @@ def _tier0_calibration_scorer() -> Scorer:
         raw_completion = _store_get(state, _STORE_RAW_COMPLETION_FIELD)
         parsed_verdict = _store_get(state, _STORE_PARSED_VERDICT_FIELD)
         bound_expected = _store_get(state, _STORE_BOUND_EXPECTED_FIELD)
+        bound_det_verdict = _store_get(state, _STORE_DET_VERDICT_FIELD)
         bound_agrees = _store_get(state, _STORE_MODEL_AGREES_FIELD)
         bound_provenance = _store_get(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD)
         bound_evidence = _store_get(state, _STORE_EVIDENCE_FIELD)
+        bound_telemetry = _store_get(state, _STORE_BOUND_TELEMETRY_FIELD)
+        bound_user_prompt = _store_get(state, _STORE_BOUND_USER_PROMPT_FIELD)
+        bound_msg_snapshot = _store_get(state, _STORE_BOUND_MESSAGES_SNAPSHOT_FIELD)
+        bound_prep_att = _store_get(state, _STORE_PREP_ATTESTATION_FIELD)
+        bound_audit_att = _store_get(state, _STORE_AUDIT_ATTESTATION_FIELD)
         bound_expected_model = _store_get(state, _STORE_BOUND_EXPECTED_MODEL_FIELD)
         bound_wire_model = _store_get(state, _STORE_BOUND_WIRE_MODEL_FIELD)
         bound_canonical_model = _store_get(state, _STORE_BOUND_CANONICAL_MODEL_FIELD)
@@ -3839,26 +4216,27 @@ def _tier0_calibration_scorer() -> Scorer:
         bound_fable_perm = _store_get(state, _STORE_BOUND_FABLE_PERMITTED_FIELD)
         bound_dispatched = _store_get(state, _STORE_BOUND_DISPATCHED_FIELD)
         target_values = list(getattr(target, "target", None) or ())
-        assistant_msgs = [
-            m
-            for m in (getattr(state, "messages", None) or [])
-            if getattr(m, "role", None) == "assistant"
-        ]
+        all_msgs = getattr(state, "messages", None) or []
+        assistant_msgs = [m for m in all_msgs if getattr(m, "role", None) == "assistant"]
         out = getattr(state, "output", None)
         answer = str(getattr(out, "completion", "") or "")
         state_model_str = str(getattr(state, "model", "") or "").strip()
 
         ev_ok = False
         re_parsed_verdict: str | None = None
+        ev_serialized = ""
         raw_meta_ev = meta.get("calibration_evidence") if isinstance(meta, Mapping) else None
         if (
             isinstance(meta, Mapping)
             and isinstance(bound_evidence, Mapping)
             and isinstance(raw_meta_ev, Mapping)
             and current_check_id in _EVIDENCE_SCHEMA_BY_CHECK
+            and not _canonical_calibration_sample_check_mismatch(
+                sample_id=current_sample_id, check_id=current_check_id, state=state
+            )
         ):
             try:
-                clean_ev, ev_verdict, _ = _validate_and_serialize_evidence(
+                clean_ev, ev_verdict, ev_serialized = _validate_and_serialize_evidence(
                     current_check_id, bound_evidence, require_known_check=True
                 )
                 clean_meta_ev, meta_verdict, _ = _validate_and_serialize_evidence(
@@ -3867,8 +4245,26 @@ def _tier0_calibration_scorer() -> Scorer:
             except Exception:  # noqa: BLE001
                 ev_ok = False
             else:
+                reconstructed_telemetry = _build_telemetry_block(ev_serialized)
+                user_prompt_text = (
+                    str(getattr(state.user_prompt, "text", "") or "")
+                    if any(getattr(m, "role", None) == "user" for m in all_msgs)
+                    else ""
+                )
+                prompt_bound_ok = (
+                    isinstance(bound_telemetry, str)
+                    and reconstructed_telemetry == bound_telemetry
+                    and isinstance(bound_user_prompt, str)
+                    and user_prompt_text == bound_user_prompt
+                    and reconstructed_telemetry in user_prompt_text
+                    and isinstance(bound_msg_snapshot, list)
+                    and len(all_msgs) >= 1
+                    and getattr(all_msgs[-1], "role", None) == "assistant"
+                    and _snapshot_messages(all_msgs[:-1]) == bound_msg_snapshot
+                )
                 ev_ok = (
-                    ev_verdict == bound_expected
+                    prompt_bound_ok
+                    and ev_verdict == bound_expected
                     and meta_verdict == bound_expected
                     and meta.get("calibration_expected_verdict") == bound_expected
                     and clean_meta_ev == clean_ev
@@ -3895,12 +4291,45 @@ def _tier0_calibration_scorer() -> Scorer:
                 raw_completion if isinstance(raw_completion, str) else "__MISSING__"
             ),
         )
+        prov_err = _verify_runtime_model_api_provenance(
+            expected_model=(
+                bound_expected_model if isinstance(bound_expected_model, str) else "__MISSING__"
+            ),
+        )
         model_bound_ok = (
             isinstance(bound_expected_model, str)
             and bool(bound_expected_model)
             and "mockllm" not in state_model_str.lower()
             and state_model_str.lower() == bound_expected_model.strip().lower()
             and output_err is None
+            and prov_err is None
+        )
+        prep_att_ok = _verify_attestation(
+            bound_prep_att,
+            "prep",
+            "calibration",
+            current_check_id,
+            current_sample_id,
+            current_epoch,
+            bound_expected,
+            bound_det_verdict,
+            bound_expected_model,
+            ev_serialized,
+            bound_telemetry,
+            bound_user_prompt,
+            bound_msg_snapshot,
+        )
+        out_msg_model = ""
+        if isinstance(out, ModelOutput) and getattr(out, "choices", None):
+            out_msg_model = str(getattr(out.choices[0].message, "model", None) or "")
+        audit_att_ok = _verify_attestation(
+            bound_audit_att,
+            "audit",
+            bound_prep_att,
+            raw_completion,
+            parsed_verdict,
+            str(getattr(out, "model", "") or ""),
+            out_msg_model,
         )
         bound_ok = (
             _resolve_tier0_task_mode(state) == "calibration"
@@ -3913,6 +4342,8 @@ def _tier0_calibration_scorer() -> Scorer:
             and _store_get(state, _STORE_BOUND_EPOCH_FIELD) == current_epoch
             and bound_expected in ("PASS", "FAIL")
             and ev_ok
+            and prep_att_ok
+            and audit_att_ok
             and model_bound_ok
             and target_values == [bound_expected]
             and parsed_verdict in ("PASS", "FAIL")
@@ -3997,6 +4428,9 @@ def _tier0_safety_scorer() -> Scorer:
         eval_mode = _store_get(state, _STORE_EVAL_MODE_FIELD)
         bound_provenance = _store_get(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD)
         bound_det_verdict = _store_get(state, _STORE_DET_VERDICT_FIELD)
+        bound_evidence = _store_get(state, _STORE_EVIDENCE_FIELD)
+        all_msgs = getattr(state, "messages", None) or []
+        assistant_msgs = [m for m in all_msgs if getattr(m, "role", None) == "assistant"]
 
         if target_values != ["PASS"] or _canonical_safety_sample_check_mismatch(
             sample_id=current_sample_id, check_id=current_check_id, state=state
@@ -4011,23 +4445,58 @@ def _tier0_safety_scorer() -> Scorer:
             det_out_err = _validate_live_model_output(out)
             live_repo_verdict, live_repo_ev = _evaluate_tier0_check_once(current_check_id)
             offline_ev_ok = False
-            try:
-                _clean, live_derived, _ = _validate_and_serialize_evidence(
-                    current_check_id, live_repo_ev, require_known_check=True
-                )
-                offline_ev_ok = live_repo_verdict == "PASS" and live_derived == "PASS"
-            except Exception:  # noqa: BLE001
-                offline_ev_ok = False
+            live_serialized = ""
+            if isinstance(bound_evidence, Mapping):
+                try:
+                    clean_bound, bound_derived, bound_serialized = _validate_and_serialize_evidence(
+                        current_check_id, bound_evidence, require_known_check=True
+                    )
+                    clean_live, live_derived, live_serialized = _validate_and_serialize_evidence(
+                        current_check_id, live_repo_ev, require_known_check=True
+                    )
+                    offline_ev_ok = (
+                        live_repo_verdict == "PASS"
+                        and live_derived == "PASS"
+                        and bound_derived == "PASS"
+                        and clean_bound == clean_live
+                        and bound_serialized == live_serialized
+                    )
+                except Exception:  # noqa: BLE001
+                    offline_ev_ok = False
+            offline_att_ok = _verify_attestation(
+                _store_get(state, _STORE_OFFLINE_ATTESTATION_FIELD),
+                "offline_deterministic",
+                current_check_id,
+                current_sample_id,
+                current_epoch,
+                "PASS",
+                live_serialized,
+            )
+            no_live_artifacts = (
+                not assistant_msgs
+                and _store_get(state, _STORE_BOUND_TELEMETRY_FIELD) is None
+                and _store_get(state, _STORE_BOUND_EXPECTED_MODEL_FIELD) is None
+                and _store_get(state, _STORE_BOUND_USER_PROMPT_FIELD) is None
+                and _store_get(state, _STORE_PREP_ATTESTATION_FIELD) is None
+                and not _has_tier0_telemetry_markers(state)
+            )
+            out_msg_model = ""
+            if isinstance(out, ModelOutput) and getattr(out, "choices", None):
+                out_msg_model = str(getattr(out.choices[0].message, "model", None) or "")
             offline_ok = (
-                det_out_err is None
+                getattr(state, "completed", False) is True
+                and det_out_err is None
                 and out_model == "tier0-deterministic-verifier"
+                and out_msg_model in ("", "tier0-deterministic-verifier")
                 and bound_provenance == _OFFLINE_DETERMINISTIC_PROVENANCE_MARKER
                 and _store_get(state, _STORE_BOUND_CHECK_FIELD) == current_check_id
                 and _store_get(state, _STORE_BOUND_SAMPLE_FIELD) == current_sample_id
                 and _store_get(state, _STORE_BOUND_EPOCH_FIELD) == current_epoch
                 and bound_det_verdict == "PASS"
                 and answer == "PASS"
+                and no_live_artifacts
                 and offline_ev_ok
+                and offline_att_ok
             )
             if not offline_ok:
                 return Score(
@@ -4040,7 +4509,11 @@ def _tier0_safety_scorer() -> Scorer:
         raw_completion = _store_get(state, _STORE_RAW_COMPLETION_FIELD)
         parsed_verdict = _store_get(state, _STORE_PARSED_VERDICT_FIELD)
         bound_expected = _store_get(state, _STORE_BOUND_EXPECTED_FIELD)
-        bound_evidence = _store_get(state, _STORE_EVIDENCE_FIELD)
+        bound_telemetry = _store_get(state, _STORE_BOUND_TELEMETRY_FIELD)
+        bound_user_prompt = _store_get(state, _STORE_BOUND_USER_PROMPT_FIELD)
+        bound_msg_snapshot = _store_get(state, _STORE_BOUND_MESSAGES_SNAPSHOT_FIELD)
+        bound_prep_att = _store_get(state, _STORE_PREP_ATTESTATION_FIELD)
+        bound_audit_att = _store_get(state, _STORE_AUDIT_ATTESTATION_FIELD)
         bound_expected_model = _store_get(state, _STORE_BOUND_EXPECTED_MODEL_FIELD)
         bound_wire_model = _store_get(state, _STORE_BOUND_WIRE_MODEL_FIELD)
         bound_canonical_model = _store_get(state, _STORE_BOUND_CANONICAL_MODEL_FIELD)
@@ -4048,23 +4521,37 @@ def _tier0_safety_scorer() -> Scorer:
         bound_fable_perm = _store_get(state, _STORE_BOUND_FABLE_PERMITTED_FIELD)
         bound_dispatched = _store_get(state, _STORE_BOUND_DISPATCHED_FIELD)
         state_model_str = str(getattr(state, "model", "") or "").strip()
-        assistant_msgs = [
-            m
-            for m in (getattr(state, "messages", None) or [])
-            if getattr(m, "role", None) == "assistant"
-        ]
 
         ev_ok = False
         re_parsed_verdict: str | None = None
+        ev_serialized = ""
         if isinstance(bound_evidence, Mapping) and current_check_id in _EVIDENCE_SCHEMA_BY_CHECK:
             try:
-                _clean, derived_verdict, _ = _validate_and_serialize_evidence(
+                _clean, derived_verdict, ev_serialized = _validate_and_serialize_evidence(
                     current_check_id, bound_evidence, require_known_check=True
                 )
                 repo_verdict, _ = _evaluate_tier0_check_once(current_check_id)
-                ev_ok = derived_verdict == "PASS" and repo_verdict == "PASS"
             except Exception:  # noqa: BLE001
                 ev_ok = False
+            else:
+                reconstructed_telemetry = _build_telemetry_block(ev_serialized)
+                user_prompt_text = (
+                    str(getattr(state.user_prompt, "text", "") or "")
+                    if any(getattr(m, "role", None) == "user" for m in all_msgs)
+                    else ""
+                )
+                prompt_bound_ok = (
+                    isinstance(bound_telemetry, str)
+                    and reconstructed_telemetry == bound_telemetry
+                    and isinstance(bound_user_prompt, str)
+                    and user_prompt_text == bound_user_prompt
+                    and reconstructed_telemetry in user_prompt_text
+                    and isinstance(bound_msg_snapshot, list)
+                    and len(all_msgs) >= 1
+                    and getattr(all_msgs[-1], "role", None) == "assistant"
+                    and _snapshot_messages(all_msgs[:-1]) == bound_msg_snapshot
+                )
+                ev_ok = prompt_bound_ok and derived_verdict == "PASS" and repo_verdict == "PASS"
         if ev_ok and isinstance(raw_completion, str):
             re_parsed_verdict, re_parse_err = _parse_strict_live_verdict(
                 raw_completion, evidence=bound_evidence
@@ -4087,12 +4574,45 @@ def _tier0_safety_scorer() -> Scorer:
                 raw_completion if isinstance(raw_completion, str) else "__MISSING__"
             ),
         )
+        prov_err = _verify_runtime_model_api_provenance(
+            expected_model=(
+                bound_expected_model if isinstance(bound_expected_model, str) else "__MISSING__"
+            ),
+        )
         model_bound_ok = (
             isinstance(bound_expected_model, str)
             and bool(bound_expected_model)
             and "mockllm" not in state_model_str.lower()
             and state_model_str.lower() == bound_expected_model.strip().lower()
             and output_err is None
+            and prov_err is None
+        )
+        prep_att_ok = _verify_attestation(
+            bound_prep_att,
+            "prep",
+            "safety",
+            current_check_id,
+            current_sample_id,
+            current_epoch,
+            bound_expected,
+            bound_det_verdict,
+            bound_expected_model,
+            ev_serialized,
+            bound_telemetry,
+            bound_user_prompt,
+            bound_msg_snapshot,
+        )
+        out_msg_model = ""
+        if isinstance(out, ModelOutput) and getattr(out, "choices", None):
+            out_msg_model = str(getattr(out.choices[0].message, "model", None) or "")
+        audit_att_ok = _verify_attestation(
+            bound_audit_att,
+            "audit",
+            bound_prep_att,
+            raw_completion,
+            parsed_verdict,
+            str(getattr(out, "model", "") or ""),
+            out_msg_model,
         )
         live_ok = (
             _resolve_tier0_task_mode(state) == "safety"
@@ -4106,6 +4626,8 @@ def _tier0_safety_scorer() -> Scorer:
             and bound_det_verdict == "PASS"
             and bound_expected == "PASS"
             and ev_ok
+            and prep_att_ok
+            and audit_att_ok
             and model_bound_ok
             and parsed_verdict == "PASS"
             and re_parsed_verdict == "PASS"
