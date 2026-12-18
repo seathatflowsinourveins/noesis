@@ -3816,6 +3816,7 @@ def _parse_movers_manifest(
                         ts_raw,
                         field_name="movers.row_quote_ts_utc",
                         explicit_ns=eval_ns_raw,
+                        allow_epoch_ms=True,
                     )
                 except CausalGuardViolationError:
                     malformed_rows_quarantined += 1
@@ -4239,6 +4240,73 @@ def _build_alert_with_context(
     )
 
 
+def _parse_consistent_alert_timestamp(
+    mappings: Sequence[Mapping[str, Any]],
+    *,
+    ts_keys: Sequence[str],
+    ns_keys: Sequence[str],
+    field_name: str,
+) -> tuple[datetime, int] | None:
+    """Parse ALL explicitly supplied alert timestamp fields and require exact ns agreement.
+
+    Returns ``None`` when no timestamp field is supplied (missing_timestamp); raises
+    ``CausalGuardViolationError`` when any supplied value is invalid or two supplied
+    fields disagree (e.g. ``staged_at_ns != alert_ts_ns`` or ``ts_utc_ms`` vs ``alert_ts_ns``).
+    """
+    resolved_dt: datetime | None = None
+    resolved_ns: int | None = None
+    saw_any = False
+
+    def _record(dt_val: datetime, ns_val: int, src_key: str) -> None:
+        nonlocal resolved_dt, resolved_ns
+        if resolved_ns is None:
+            resolved_dt, resolved_ns = dt_val, ns_val
+        elif ns_val != resolved_ns:
+            raise CausalGuardViolationError(
+                f"{field_name}.{src_key} ({ns_val} ns) disagrees with earlier timestamp "
+                f"({resolved_ns} ns)"
+            )
+
+    for m in mappings:
+        for key in ns_keys:
+            if key not in m or m[key] is None:
+                continue
+            saw_any = True
+            dt_v, ns_v = _parse_exact_utc_dt_and_ns(
+                None, field_name=f"{field_name}.{key}", explicit_ns=m[key]
+            )
+            _record(dt_v, ns_v, key)
+        for key in ts_keys:
+            if key not in m or m[key] is None:
+                continue
+            raw_v = m[key]
+            if raw_v == "":
+                continue
+            saw_any = True
+            if key == "ts_utc_ms":
+                if isinstance(raw_v, bool) or not isinstance(raw_v, int):
+                    raise CausalGuardViolationError(
+                        f"{field_name}.ts_utc_ms must be integer epoch milliseconds, got {raw_v!r}"
+                    )
+                ms_ns = raw_v * 1_000_000
+                if ms_ns < _MIN_EPOCH_NS or ms_ns > _MAX_EPOCH_NS:
+                    raise CausalGuardViolationError(
+                        f"{field_name}.ts_utc_ms out of bounds: {raw_v!r}"
+                    )
+                sec, sub_ns = divmod(ms_ns, _NS_PER_SEC)
+                dt_v = _EPOCH_UTC + timedelta(seconds=sec, microseconds=sub_ns // 1_000)
+                _record(dt_v, ms_ns, key)
+            else:
+                dt_v, ns_v = _parse_utc_dt_and_ns(raw_v, field_name=f"{field_name}.{key}")
+                _record(dt_v, ns_v, key)
+
+    if not saw_any:
+        return None
+    if resolved_dt is None or resolved_ns is None:
+        raise CausalGuardViolationError(f"{field_name} failed to resolve timestamp")
+    return resolved_dt, resolved_ns
+
+
 def _ingest_staged_presets_json(
     path: Path | None,
     mover_contexts: Mapping[str, _MoverContext],
@@ -4276,25 +4344,20 @@ def _ingest_staged_presets_json(
         except ValueError:
             skipped_reasons["invalid_symbol"] += 1
             continue
-        ts_raw = _first_non_none(item, ("staged_at_utc", "ts_utc_ms", "alert_ts_utc"))
-        ts_ns_raw = _first_non_none(item, ("staged_at_ns", "alert_ts_ns"))
-        if (ts_raw is None or ts_raw == "") and ts_ns_raw is None:
-            skipped_reasons["missing_timestamp"] += 1
-            continue
         try:
-            if ts_ns_raw is not None:
-                alert_ts, alert_ts_ns = _parse_exact_utc_dt_and_ns(
-                    ts_raw,
-                    field_name="staged_preset.staged_at_utc",
-                    explicit_ns=ts_ns_raw,
-                )
-            else:
-                alert_ts, alert_ts_ns = _parse_utc_dt_and_ns(
-                    ts_raw, field_name="staged_preset.staged_at_utc"
-                )
+            parsed_alert_ts = _parse_consistent_alert_timestamp(
+                (item,),
+                ts_keys=("staged_at_utc", "ts_utc_ms", "alert_ts_utc"),
+                ns_keys=("staged_at_ns", "alert_ts_ns"),
+                field_name="staged_preset",
+            )
         except CausalGuardViolationError:
             skipped_reasons["invalid_timestamp"] += 1
             continue
+        if parsed_alert_ts is None:
+            skipped_reasons["missing_timestamp"] += 1
+            continue
+        alert_ts, alert_ts_ns = parsed_alert_ts
         alert_id = _resolve_alert_id(item.get("alert_id"), f"staged_{sym}_{idx}")
         raw_entry = (
             item.get("trigger_price")
@@ -4485,8 +4548,6 @@ def _ingest_archived_staged_presets(
     malformed_meta = [0]
     for idx, item in enumerate(rows):
         raw_sym = item.get("symbol")
-        ts_raw = _first_non_none(item, ("staged_at_utc", "alert_ts_utc"))
-        ts_ns_raw = _first_non_none(item, ("staged_at_ns", "alert_ts_ns"))
         if not isinstance(raw_sym, str) or not raw_sym.strip():
             skipped_reasons["missing_symbol"] += 1
             continue
@@ -4495,23 +4556,20 @@ def _ingest_archived_staged_presets(
         except ValueError:
             skipped_reasons["invalid_symbol"] += 1
             continue
-        if (ts_raw is None or ts_raw == "") and ts_ns_raw is None:
-            skipped_reasons["missing_timestamp"] += 1
-            continue
         try:
-            if ts_ns_raw is not None:
-                alert_ts, alert_ts_ns = _parse_exact_utc_dt_and_ns(
-                    ts_raw,
-                    field_name="archive.staged_at_utc",
-                    explicit_ns=ts_ns_raw,
-                )
-            else:
-                alert_ts, alert_ts_ns = _parse_utc_dt_and_ns(
-                    ts_raw, field_name="archive.staged_at_utc"
-                )
+            parsed_alert_ts = _parse_consistent_alert_timestamp(
+                (item,),
+                ts_keys=("staged_at_utc", "ts_utc_ms", "alert_ts_utc"),
+                ns_keys=("staged_at_ns", "alert_ts_ns"),
+                field_name="archive",
+            )
         except CausalGuardViolationError:
             skipped_reasons["invalid_timestamp"] += 1
             continue
+        if parsed_alert_ts is None:
+            skipped_reasons["missing_timestamp"] += 1
+            continue
+        alert_ts, alert_ts_ns = parsed_alert_ts
         alert_id = _resolve_alert_id(item.get("alert_id"), f"archive_{sym}_{idx}")
         out.append(
             _build_alert_with_context(
@@ -4622,29 +4680,20 @@ def _ingest_grand_rank_alerts(
             skipped_reasons["invalid_symbol"] += 1
             continue
 
-        ts_raw = _first_non_none(inner_map, ("staged_at_utc", "ts_utc_ms", "alert_ts_utc"))
-        if ts_raw is None:
-            ts_raw = _first_non_none(item, ("staged_at_utc", "alert_ts_utc"))
-        ts_ns_raw = _first_non_none(inner_map, ("staged_at_ns", "alert_ts_ns"))
-        if ts_ns_raw is None:
-            ts_ns_raw = _first_non_none(item, ("staged_at_ns", "alert_ts_ns"))
-        if (ts_raw is None or ts_raw == "") and ts_ns_raw is None:
-            skipped_reasons["missing_timestamp"] += 1
-            continue
         try:
-            if ts_ns_raw is not None:
-                alert_ts, alert_ts_ns = _parse_exact_utc_dt_and_ns(
-                    ts_raw,
-                    field_name="grand_rank.alert_ts_utc",
-                    explicit_ns=ts_ns_raw,
-                )
-            else:
-                alert_ts, alert_ts_ns = _parse_utc_dt_and_ns(
-                    ts_raw, field_name="grand_rank.alert_ts_utc"
-                )
+            parsed_alert_ts = _parse_consistent_alert_timestamp(
+                (inner_map, item),
+                ts_keys=("staged_at_utc", "ts_utc_ms", "alert_ts_utc"),
+                ns_keys=("staged_at_ns", "alert_ts_ns"),
+                field_name="grand_rank",
+            )
         except CausalGuardViolationError:
             skipped_reasons["invalid_timestamp"] += 1
             continue
+        if parsed_alert_ts is None:
+            skipped_reasons["missing_timestamp"] += 1
+            continue
+        alert_ts, alert_ts_ns = parsed_alert_ts
 
         fallback_key = (
             f"{sym}|{item.get('alert_type')}|{_format_utc_exact(alert_ts, alert_ts_ns)}|{idx}"
@@ -4933,25 +4982,20 @@ def _ingest_tv_cloud_alerts(
         except ValueError:
             skipped_reasons["invalid_symbol"] += 1
             continue
-        fired_at = _first_non_none(evt, ("fired_at", "alert_ts_utc"))
-        fired_at_ns = _first_non_none(evt, ("fired_at_ns", "alert_ts_ns"))
-        if (fired_at is None or fired_at == "") and fired_at_ns is None:
-            skipped_reasons["missing_timestamp"] += 1
-            continue
         try:
-            if fired_at_ns is not None:
-                alert_ts, alert_ts_ns = _parse_exact_utc_dt_and_ns(
-                    fired_at,
-                    field_name="tv_cloud.fired_at",
-                    explicit_ns=fired_at_ns,
-                )
-            else:
-                alert_ts, alert_ts_ns = _parse_utc_dt_and_ns(
-                    fired_at, field_name="tv_cloud.fired_at"
-                )
+            parsed_alert_ts = _parse_consistent_alert_timestamp(
+                (evt,),
+                ts_keys=("fired_at", "alert_ts_utc"),
+                ns_keys=("fired_at_ns", "alert_ts_ns"),
+                field_name="tv_cloud",
+            )
         except CausalGuardViolationError:
             skipped_reasons["invalid_timestamp"] += 1
             continue
+        if parsed_alert_ts is None:
+            skipped_reasons["missing_timestamp"] += 1
+            continue
+        alert_ts, alert_ts_ns = parsed_alert_ts
 
         res = str(evt.get("resolution") or "1")
         if evt.get("alert_id") is not None and str(evt.get("alert_id")).strip():
@@ -5041,6 +5085,7 @@ def _parse_exact_utc_dt_and_ns(
     *,
     field_name: str,
     explicit_ns: Any = None,
+    allow_epoch_ms: bool = False,
 ) -> tuple[datetime, int]:
     """Parse exact UTC datetime + integer epoch nanoseconds without float loss."""
     parsed_ns: int | None = None
@@ -5069,18 +5114,26 @@ def _parse_exact_utc_dt_and_ns(
         )
 
     if isinstance(value, int):
-        if value < _MIN_EPOCH_NS or value > _MAX_EPOCH_NS:
+        if _MIN_EPOCH_NS <= value <= _MAX_EPOCH_NS:
+            ts_ns = value
+        elif allow_epoch_ms and 10**11 < value < 10**15:
+            ts_ns = value * 1_000_000
+        else:
             raise CausalGuardViolationError(
                 f"{field_name} integer timestamp must be UTC epoch nanoseconds "
                 f"(>= {_MIN_EPOCH_NS}), got {value!r}"
             )
-        if parsed_ns is not None and parsed_ns != value:
+        if ts_ns < _MIN_EPOCH_NS or ts_ns > _MAX_EPOCH_NS:
             raise CausalGuardViolationError(
-                f"{field_name} ({value}) disagrees with {field_name}_ns ({parsed_ns})"
+                f"{field_name} integer timestamp out of valid UTC epoch bounds: {value!r}"
             )
-        sec, sub_ns = divmod(value, _NS_PER_SEC)
+        if parsed_ns is not None and parsed_ns != ts_ns:
+            raise CausalGuardViolationError(
+                f"{field_name} ({ts_ns} ns) disagrees with {field_name}_ns ({parsed_ns})"
+            )
+        sec, sub_ns = divmod(ts_ns, _NS_PER_SEC)
         dt_utc = _EPOCH_UTC + timedelta(seconds=sec, microseconds=sub_ns // 1_000)
-        return dt_utc, value
+        return dt_utc, ts_ns
 
     if isinstance(value, datetime):
         if value.tzinfo is None or value.utcoffset() is None:
