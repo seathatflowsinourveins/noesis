@@ -541,12 +541,7 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     ).hexdigest()
     assert risk_sha == EXPECTED_RISK_SHA256
 
-
-def test_otel_collector_memory_bounds_and_prometheus_otel_alerts() -> None:
-    """Verify OTel collector memory/filelog/queue bounds and Prometheus OTel/gen_ai rules."""
-    otel_cfg = yaml.safe_load(
-        (REPO_ROOT / "docker" / "otel-collector-config.yaml").read_text(encoding="utf-8")
-    )
+    # Verify OTel collector memory/filelog/queue bounds and Prometheus OTel/gen_ai rules.
     mem_lim = otel_cfg["processors"]["memory_limiter"]
     assert mem_lim["check_interval"] == "1s"
     assert mem_lim["limit_mib"] <= 384
