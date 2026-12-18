@@ -4569,6 +4569,41 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
     p2_saved = runner.last_reconcile_outcome(pa_acct)
     assert p2_saved is not None and p2_saved["remaining_lookups"] == 28
 
+    # Pass 2 native TimeoutError restores Pass 1 progress with consumed lookups (29 -> 28).
+    class _Pass2NativeTimeoutBroker(_Pass2OrderTimeoutBroker):
+        def get_order_by_id(self, _oid: str, _req: Any = None) -> Any:
+            raise TimeoutError("native socket read timeout in pass 2")
+
+    pa_acct.trading_client = _Pass2NativeTimeoutBroker()
+    runner._set_last_reconcile_outcome(
+        pa_acct,
+        {
+            "reconcile_clean": False,
+            "backlog_remaining": True,
+            "zero_progress_deferral": False,
+            "reconcile_deferred_by_deadline": True,
+            "reconcile_parked_fills_count": 0,
+            "reconcile_caught_up": False,
+            "remaining_lookups": 29,
+            "error": None,
+        },
+    )
+    with monkeypatch.context() as mp_native:
+        mp_native.setattr(runner, "reconcile_fills", real_reconcile_fills)
+        n_clean, n_err, _n_parked, n_fault, n_out = runner._reconcile_lane_observation(
+            pa_acct,
+            shared_data,
+            lane_deadline=time.monotonic() + 3.0,
+            run_parked_step=False,
+            catchup_after_progress=True,
+        )
+    assert n_clean is None and n_err is None and n_fault is False
+    assert n_out is not None
+    assert n_out["reconcile_deferred_by_deadline"] is True
+    assert n_out["remaining_lookups"] == 28
+    n_saved = runner.last_reconcile_outcome(pa_acct)
+    assert n_saved is not None and n_saved["remaining_lookups"] == 28
+
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(
     tmp_path: Path,

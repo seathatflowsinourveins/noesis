@@ -931,6 +931,8 @@ def _is_deferrable_markout_error(exc: BaseException) -> bool:
 
     Permanent 4xx (400/404/422) and auth (401/403) are never swallowed.
     """
+    if isinstance(exc, TimeoutError):
+        return True
     if isinstance(exc, ObserverRequestException):
         return _is_transient_reconcile_observer_error(exc)
     if isinstance(exc, APIError):
@@ -1546,6 +1548,8 @@ def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
     """Return True when a best-effort reconcile fault may defer without aborting observe."""
     if _is_fail_closed_auth_error(exc):
         return False
+    if isinstance(exc, TimeoutError):
+        return True
     if isinstance(exc, ObserverRequestException):
         return _is_transient_reconcile_observer_error(exc)
     if isinstance(exc, APIError):
@@ -2925,6 +2929,8 @@ def _is_transient_broker_error(exc: BaseException) -> bool:
     """Return True for retryable broker faults: timeouts/transport, HTTP 429 and 5xx."""
     if _is_fail_closed_auth_error(exc):
         return False
+    if isinstance(exc, TimeoutError):
+        return True
     if isinstance(exc, ObserverRequestException):
         return _is_transient_reconcile_observer_error(exc)
     status = _http_status_code(exc)
@@ -5604,7 +5610,7 @@ def _reconcile_lane_observation(
 
             refresh_paper_tca_calibration_manifest(lane.manifest_dir)
         run_markouts = not _reconcile_blocks_markout_refresh(lane)
-    except (APIError, ObserverRequestException, ValueError) as exc:
+    except (APIError, ObserverRequestException, TimeoutError, ValueError) as exc:
         if not _is_deferrable_reconcile_error(exc):
             raise
         _clear_handled_observer_failure(

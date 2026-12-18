@@ -625,6 +625,43 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         fallback_err.value.response is not None and fallback_err.value.response.status_code == 401
     )
 
+    # Permanent HTTP 404 on /v2/stocks/trades must fail closed, never degrade as unavailable.
+    obs_404 = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sess_404 = Session()
+    sess_404.trust_env = False
+    data_404 = SimpleNamespace(
+        _session=sess_404,
+        get_stock_trades=lambda req: sess_404.get(
+            f"https://data.alpaca.markets/v2/stocks/trades?symbols={req.symbol_or_symbols}"
+        ).json(),
+    )
+    obs_404.mount(data_404)
+    sc_404 = scanner.ExtremeMoverScanner(
+        observer=obs_404, pin_symbols=("NVDA",), data_client=data_404
+    )
+
+    def _send_404(*_a, **_kw):
+        resp_404 = Response()
+        resp_404.status_code = 404
+        resp_404.url = "https://data.alpaca.markets/v2/stocks/trades?symbols=NVDA"
+        resp_404._content = b'{"message":"not found"}'
+        resp_404._content_consumed = True
+        return resp_404
+
+    with (
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars),
+        patch.object(HTTPAdapter, "send", _send_404),
+        patch.object(
+            scanner,
+            "fetch_stock_trades_paginated",
+            side_effect=lambda dc, req, **_kw: {req.symbol_or_symbols: dc.get_stock_trades(req)},
+        ),
+        pytest.raises(HTTPError) as err_404,
+    ):
+        obs_404.call("sip", 5.0, lambda: sc_404._enrich_sip(["NVDA"], datetime.now(UTC)))
+    assert err_404.value.response is not None and err_404.value.response.status_code == 404
+    assert obs_404.status["sip"] == "unavailable"
+
 
 if __name__ == "__main__":
     _child(Path(sys.argv[1]), sys.argv[2], datetime.fromisoformat(sys.argv[3]))

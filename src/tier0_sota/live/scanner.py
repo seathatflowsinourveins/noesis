@@ -736,6 +736,11 @@ FEED_BOUNDARY_FIRST_MINUTE_NO_BARS = "FEED_BOUNDARY_FIRST_MINUTE_NO_BARS"
 ObserverRequestException = RequestException
 
 
+_TRANSIENT_TRF_TRANSPORT_ERROR_NAMES = frozenset(
+    {"Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError", "ChunkedEncodingError"}
+)
+
+
 def _http_exc_status_code(exc: BaseException | None) -> int | None:
     if exc is None:
         return None
@@ -743,6 +748,20 @@ def _http_exc_status_code(exc: BaseException | None) -> int | None:
     if code is None:
         code = getattr(getattr(exc, "response", None), "status_code", None)
     return int(code) if isinstance(code, int) else None
+
+
+def _is_transient_trf_error(exc: BaseException) -> bool:
+    """Return True only for transient TRF transport failures (Timeout/Connection/429/5xx)."""
+    status = _http_exc_status_code(exc)
+    if status is not None:
+        return status == 429 or 500 <= status <= 599
+    if isinstance(exc, (TimeoutError, ConnectionError)):
+        return True
+    return any(
+        cls.__name__ in _TRANSIENT_TRF_TRANSPORT_ERROR_NAMES
+        and cls.__module__.startswith("requests.")
+        for cls in type(exc).__mro__
+    )
 
 
 class ObserverCycle:
@@ -7746,6 +7765,7 @@ class ExtremeMoverScanner:
                 batches: list[list[Any]] = []
                 first_exc: BaseException | None = None
                 auth_exc: BaseException | None = None
+                non_transient_exc: BaseException | None = None
                 for fut in futs:
                     try:
                         batches.append(fut.result())
@@ -7754,8 +7774,12 @@ class ExtremeMoverScanner:
                             first_exc = exc
                         if auth_exc is None and _http_exc_status_code(exc) in (401, 403):
                             auth_exc = exc
+                        if non_transient_exc is None and not _is_transient_trf_error(exc):
+                            non_transient_exc = exc
                 if auth_exc is not None:
                     raise auth_exc
+                if non_transient_exc is not None:
+                    raise non_transient_exc
                 if first_exc is not None:
                     raise first_exc
                 for batch in batches:
@@ -9104,17 +9128,26 @@ class ExtremeMoverScanner:
                 latched_failure = obs.failure
             if _http_exc_status_code(exc) in (401, 403):
                 raise
-            if latched_failure is not None and _http_exc_status_code(latched_failure) in (401, 403):
+            if (
+                latched_failure is not None
+                and not _is_transient_trf_error(latched_failure)
+                and (
+                    _http_exc_status_code(latched_failure) in (401, 403)
+                    or _is_transient_trf_error(exc)
+                )
+            ):
                 raise latched_failure from exc
             if _http_exc_status_code(prior_failure) in (401, 403) and prior_failure is not None:
                 raise prior_failure from exc
-            if time.monotonic() >= obs.deadline:
+            if not _is_transient_trf_error(exc) or time.monotonic() >= obs.deadline:
                 raise
             if prior_failure is None:
                 with obs._failure_lock:
-                    if _http_exc_status_code(obs.failure) not in (401, 403):
+                    if obs.failure is None or _is_transient_trf_error(obs.failure):
                         obs.failure = None
-            obs.status["trf"] = "timeout" if isinstance(exc, Timeout) else "unavailable"
+            obs.status["trf"] = (
+                "timeout" if isinstance(exc, (Timeout, TimeoutError)) else "unavailable"
+            )
             logging.getLogger(__name__).warning(
                 "Scanner TRF enrichment degraded (%s: %s); preserving required SIP bars",
                 type(exc).__name__,
