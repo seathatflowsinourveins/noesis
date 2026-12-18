@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import threading
 from collections import OrderedDict, deque
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Generator, Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -194,41 +194,40 @@ def _open_regular_nofollow_fd(path: Path, *, allowed_root: Path | None = None) -
         return None
 
 
-def _resolve_safe_duckdb_path(root: Path, path: Path) -> Path | None:
-    """Verify non-symlink ancestor & file identity under root before opening DuckDB."""
+@contextlib.contextmanager
+def _open_pinned_safe_duckdb(
+    root: Path, path: Path
+) -> Generator[tuple[duckdb.DuckDBPyConnection, int]]:
+    """Open read-only DuckDB while pinning validated file descriptor under dir_fd containment."""
     import stat as _stat
 
-    if root.is_symlink() or path.is_symlink():
-        return None
-    root_res = root.resolve(strict=False)
-    try:
-        rel_parts = path.resolve(strict=False).relative_to(root_res).parts
-    except ValueError:
-        return None
-    if not rel_parts:
-        return None
-    cur = root_res
-    for part in rel_parts:
-        cur = cur / part
-        if cur.is_symlink():
-            return None
     fd = _open_regular_nofollow_fd(path, allowed_root=root)
     if fd is None:
-        return None
+        raise OSError("Unsafe or missing DuckDB path")
+    conn: duckdb.DuckDBPyConnection | None = None
     try:
+        for sidecar in (path.with_name(path.name + ".wal"), path.with_name(path.name + ".tmp")):
+            if sidecar.is_symlink():
+                raise OSError("Symlink DuckDB sidecar rejected")
         st_fd = os.fstat(fd)
         st_p = path.lstat()
         if not _stat.S_ISREG(st_fd.st_mode) or (st_fd.st_dev, st_fd.st_ino) != (
             st_p.st_dev,
             st_p.st_ino,
         ):
-            return None
-    except OSError:
-        return None
+            raise OSError("DuckDB path inode mismatch before open")
+        conn = open_bounded_duckdb(path, read_only=True)
+        st_fd_after = os.fstat(fd)
+        st_p_after = path.lstat()
+        if (st_fd_after.st_dev, st_fd_after.st_ino) != (st_p_after.st_dev, st_p_after.st_ino):
+            raise OSError("DuckDB path swapped during open")
+        yield conn, fd
     finally:
+        if conn is not None:
+            with contextlib.suppress(OSError, duckdb.Error):
+                conn.close()
         with contextlib.suppress(OSError):
             os.close(fd)
-    return path
 
 
 def _read_json_safe(path: Path, *, allowed_root: Path | None = None) -> dict[str, Any]:
@@ -305,7 +304,7 @@ def _is_unsafe_paper_source_doc(
             return True
     if expected_account == IBKR_PAPER_ACCOUNT:
         acct_id_s = str(doc.get("account_id") or "").strip()
-        if acct_id_s and not re.fullmatch(r"DU[0-9]{4,}", acct_id_s):
+        if acct_id_s and not re.fullmatch(r"DU[A-Z0-9]{4,}", acct_id_s):
             return True
     return False
 
@@ -321,10 +320,13 @@ def _is_affirmatively_verified_paper_doc(
     """Require non-symlink regular file + affirmative paper custody flags, freshness & identity."""
     if not doc or _is_unsafe_paper_source_doc(path, doc, expected_account=expected_account):
         return False
+    env_raw = doc.get("environment")
     if (
         doc.get("paper_only") is not True
         or doc.get("live_execution_enabled") is not False
-        or str(doc.get("environment") or "").strip().upper() != "PAPER"
+        or doc.get("order_eligible", False) is not False
+        or doc.get("semi_auto_confirmed", False) is not False
+        or (env_raw is not None and str(env_raw).strip().upper() != "PAPER")
     ):
         return False
     gen_ts = _parse_receipt_iso_utc(doc.get("generated_at_utc"))
@@ -339,7 +341,7 @@ def _is_affirmatively_verified_paper_doc(
             return False
         if expected_account == IBKR_PAPER_ACCOUNT:
             acct_id_s = str(doc.get("account_id") or "").strip()
-            if not re.fullmatch(r"DU[0-9]{4,}", acct_id_s):
+            if not re.fullmatch(r"DU[A-Z0-9]{4,}", acct_id_s):
                 return False
     return True
 
@@ -390,17 +392,17 @@ def _summarize_tca_fill_details(details: list[dict[str, Any]]) -> dict[str, Any]
     if not details:
         return {
             "unique_orders_count": 0,
-            "order_mean_is_bps": 0.0,
-            "order_median_is_bps": 0.0,
-            "notional_weighted_is_bps": 0.0,
-            "mean_execution_bps": 0.0,
-            "order_mean_execution_bps": 0.0,
-            "mean_delay_bps": 0.0,
+            "order_mean_is_bps": None,
+            "order_median_is_bps": None,
+            "notional_weighted_is_bps": None,
+            "mean_execution_bps": None,
+            "order_mean_execution_bps": None,
+            "mean_delay_bps": None,
             "liquid_ge10_fills_count": 0,
             "liquid_ge10_orders_count": 0,
-            "liquid_ge10_mean_is_bps": 0.0,
-            "liquid_ge10_order_mean_is_bps": 0.0,
-            "liquid_ge10_notional_weighted_is_bps": 0.0,
+            "liquid_ge10_mean_is_bps": None,
+            "liquid_ge10_order_mean_is_bps": None,
+            "liquid_ge10_notional_weighted_is_bps": None,
         }
 
     def _agg(sub: list[dict[str, Any]]) -> tuple[int, Decimal, Decimal, Decimal, Decimal, Decimal]:
@@ -1324,20 +1326,25 @@ def _post_anchor_written_off_fills(
     return out
 
 
-def _read_lane_anchor_ledger(duck_path: Path) -> dict[str, Any]:
+def _read_lane_anchor_ledger(
+    duck_path: Path,
+    *,
+    allowed_root: Path | None = None,
+    expected_account: str | None = None,
+) -> dict[str, Any]:
     """The anchored-accounting inputs of one lane ledger, read-only and without a copy.
 
     ``ledger_read_ok`` is True only after a complete read; a missing or unreadable file gives
     False and no rows, which every caller treats as "position unknown", never as "flat".
     """
     out: dict[str, Any] = {"ledger_read_ok": False, "anchor_ledger_rows": [], "test_fill_keys": {}}
-    if not duck_path.is_file():
-        return out
     try:
-        with open_bounded_duckdb(duck_path, read_only=True) as conn:
+        with _open_pinned_safe_duckdb(allowed_root or duck_path.parent, duck_path) as (conn, _fd):
             tables = {str(row[0]) for row in conn.execute("SHOW TABLES").fetchall()}
             rows: list[dict[str, Any]] = []
             if "paper_tca_fills" in tables:
+                if _table_has_live_or_wrong_account_rows(conn, "paper_tca_fills", expected_account):
+                    return out
                 cursor = conn.execute("SELECT * FROM paper_tca_fills")
                 idx = {str(desc[0]): i for i, desc in enumerate(cursor.description or ())}
                 present = [name for name in _ANCHOR_LEDGER_COLUMNS if name in idx]
@@ -1354,8 +1361,68 @@ def _read_lane_anchor_ledger(duck_path: Path) -> dict[str, Any]:
     return {"ledger_read_ok": True, "anchor_ledger_rows": rows, "test_fill_keys": test_keys}
 
 
+def _table_has_live_or_wrong_account_rows(
+    conn: duckdb.DuckDBPyConnection, table_name: str, expected_account: str | None
+) -> bool:
+    """Return True if a paper ledger table contains LIVE/357054653 or cross-lane account rows."""
+    cols = {
+        str(r[1]).lower(): str(r[1])
+        for r in conn.execute(f"PRAGMA table_info('{table_name}')").fetchall()  # noqa: S608
+    }
+    exp_acct = str(expected_account or "").strip().upper()
+    exp_lane = (
+        str(ALPACA_LANE_PROFILES[exp_acct]["lane_id"]).strip().upper()
+        if exp_acct in ALPACA_LANE_PROFILES
+        else ("IBKR_SMART_24X5" if exp_acct == IBKR_PAPER_ACCOUNT else "")
+    )
+    for col_key, col_sql in cols.items():
+        if col_key in {"account", "account_alias", "account_id"}:
+            vals = conn.execute(
+                f"SELECT DISTINCT upper(trim(CAST({col_sql} AS VARCHAR))) FROM {table_name} "  # noqa: S608
+                f"WHERE {col_sql} IS NOT NULL AND trim(CAST({col_sql} AS VARCHAR)) != ''"
+            ).fetchall()
+            for (v_raw,) in vals:
+                v = str(v_raw or "").upper()
+                if "LIVE" in v or "357054653" in v:
+                    return True
+                if col_key == "account" and exp_acct and v in ALL_FARM_ACCOUNTS and v != exp_acct:
+                    return True
+        elif col_key in {"lane", "lane_id"}:
+            vals = conn.execute(
+                f"SELECT DISTINCT upper(trim(CAST({col_sql} AS VARCHAR))) FROM {table_name} "  # noqa: S608
+                f"WHERE {col_sql} IS NOT NULL AND trim(CAST({col_sql} AS VARCHAR)) != ''"
+            ).fetchall()
+            for (v_raw,) in vals:
+                v = str(v_raw or "").upper()
+                if "LIVE" in v or "357054653" in v:
+                    return True
+                if exp_lane and v != exp_lane and v.startswith(("L1_", "L2_", "L3_", "IBKR_")):
+                    return True
+        elif col_key == "environment":
+            vals = conn.execute(
+                f"SELECT DISTINCT upper(trim(CAST({col_sql} AS VARCHAR))) FROM {table_name} "  # noqa: S608
+                f"WHERE {col_sql} IS NOT NULL AND trim(CAST({col_sql} AS VARCHAR)) != ''"
+            ).fetchall()
+            for (v_raw,) in vals:
+                if str(v_raw or "").upper() != "PAPER":
+                    return True
+        elif col_key in {"paper_only", "live_execution_enabled"}:
+            vals = conn.execute(
+                f"SELECT DISTINCT {col_sql} FROM {table_name} WHERE {col_sql} IS NOT NULL"  # noqa: S608
+            ).fetchall()
+            bad_bool = col_key != "paper_only"
+            for (v_raw,) in vals:
+                if bool(v_raw) is bad_bool:
+                    return True
+    return False
+
+
 def _populate_duckdb_counts(
-    conn: duckdb.DuckDBPyConnection, out: dict[str, Any], today_et: date
+    conn: duckdb.DuckDBPyConnection,
+    out: dict[str, Any],
+    today_et: date,
+    *,
+    expected_account: str | None = None,
 ) -> None:
     tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
     if "paper_wire_orders" in tables:
@@ -1488,7 +1555,21 @@ def _populate_duckdb_counts(
                 else None
             )
             out["worker_fills"] = count[0] if count else 0
-        cursor = conn.execute("SELECT * FROM paper_tca_fills")
+        if _table_has_live_or_wrong_account_rows(conn, "paper_tca_fills", expected_account):
+            raise duckdb.InvalidInputException("LIVE or cross-account row in paper_tca_fills")
+        tca_cols = {
+            str(r[1]).lower()
+            for r in conn.execute("PRAGMA table_info('paper_tca_fills')").fetchall()
+        }
+        if "account" in tca_cols and expected_account:
+            cursor = conn.execute(
+                "SELECT * FROM paper_tca_fills WHERE account IS NULL "
+                "OR trim(CAST(account AS VARCHAR)) = '' "
+                "OR upper(trim(CAST(account AS VARCHAR))) = ?",
+                [expected_account.upper()],
+            )
+        else:
+            cursor = conn.execute("SELECT * FROM paper_tca_fills")
         col_idx = {desc[0]: idx for idx, desc in enumerate(cursor.description or ())}
         tca_rows = cursor.fetchall()
         out["tca_fills_count"] = len(tca_rows)
@@ -1620,9 +1701,8 @@ def _populate_duckdb_counts(
     out["ledger_read_ok"] = True
 
 
-def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[str, Any]:
-    today_et = today_et or datetime.now(_NY_TZ).date()
-    out: dict[str, Any] = {
+def _empty_duckdb_counts() -> dict[str, Any]:
+    return {
         "duckdb_orders": 0,
         "duckdb_entries": 0,
         "roundtrips": 0,
@@ -1662,32 +1742,49 @@ def _read_duckdb_counts(duck_path: Path, today_et: date | None = None) -> dict[s
         # zeros must never read as a ledger that was checked and found empty.
         "ledger_read_ok": False,
     }
-    if not duck_path.is_file():
+
+
+def _read_duckdb_counts(
+    duck_path: Path,
+    today_et: date | None = None,
+    *,
+    allowed_root: Path | None = None,
+    expected_account: str | None = None,
+) -> dict[str, Any]:
+    today_et = today_et or datetime.now(_NY_TZ).date()
+    out = _empty_duckdb_counts()
+    root_dir = allowed_root or duck_path.parent
+    pinned_fd = _open_regular_nofollow_fd(duck_path, allowed_root=root_dir)
+    if pinned_fd is None:
         return out
     try:
-        with open_bounded_duckdb(duck_path, read_only=True) as conn:
-            _populate_duckdb_counts(conn, out, today_et)
+        try:
+            with _open_pinned_safe_duckdb(root_dir, duck_path) as (conn, _fd):
+                _populate_duckdb_counts(conn, out, today_et, expected_account=expected_account)
+            return out
+        except (OSError, duckdb.Error):
+            out = _empty_duckdb_counts()
+        # Fallback snapshot copied directly from pinned fd (never reopened by path).
+        tmp: Path | None = None
+        try:
+            os.lseek(pinned_fd, 0, os.SEEK_SET)
+            with tempfile.NamedTemporaryFile(suffix=".duckdb", delete=False) as tf:
+                tmp = Path(tf.name)
+                with os.fdopen(os.dup(pinned_fd), "rb", closefd=True) as src_fh:
+                    shutil.copyfileobj(src_fh, tf)
+            with open_bounded_duckdb(tmp, read_only=True) as conn:
+                _populate_duckdb_counts(conn, out, today_et, expected_account=expected_account)
+            out["ledger_read_ok"] = False
+            out["ledger_read_snapshot_without_wal"] = True
+        except (OSError, duckdb.Error):
+            out = _empty_duckdb_counts()
+        finally:
+            if tmp is not None:
+                tmp.unlink(missing_ok=True)
         return out
-    except (OSError, duckdb.Error):
-        out["ledger_read_ok"] = False
-    # Fall back to a temporary snapshot when an active writer holds a Windows file lock.
-    tmp: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(suffix=".duckdb", delete=False) as tf:
-            tmp = Path(tf.name)
-        shutil.copy2(duck_path, tmp)
-        with open_bounded_duckdb(tmp, read_only=True) as conn:
-            _populate_duckdb_counts(conn, out, today_et)
-        # The copy holds the main file only, never the writer's WAL: its rows can be older than
-        # the ledger. Good enough for display counters, never a complete read for the verdict.
-        out["ledger_read_ok"] = False
-        out["ledger_read_snapshot_without_wal"] = True
-    except (OSError, duckdb.Error):
-        out["ledger_read_ok"] = False
     finally:
-        if tmp is not None:
-            tmp.unlink(missing_ok=True)
-    return out
+        with contextlib.suppress(OSError):
+            os.close(pinned_fd)
 
 
 _IGNITION_CATEGORIES = frozenset(
@@ -1710,10 +1807,8 @@ def _collect_executed_tv_alert_ids(
             executed.add(cid.removeprefix("noesis-tv-"))
     for acct in ALPACA_LANE_PROFILES:
         db_path = manifest_dir / _duckdb_filename(acct)
-        if not db_path.is_file():
-            continue
         try:
-            with open_bounded_duckdb(db_path, read_only=True) as conn:
+            with _open_pinned_safe_duckdb(manifest_dir, db_path) as (conn, _fd):
                 tables = {str(r[0]).lower() for r in conn.execute("SHOW TABLES").fetchall()}
                 if "paper_entry_decisions" not in tables:
                     continue
@@ -1736,19 +1831,36 @@ def _collect_tv_half_auto_telemetry(
     """Read TV Half-Auto pack, compounding manifest, movers & DuckDB audit (semi_auto=False)."""
     ref_now = (now_utc or datetime.now(UTC)).astimezone(UTC)
     pack_dir = manifest_dir / "tv_sota_pack"
-    tickets_doc = _read_json_safe(pack_dir / "live_half_auto_tickets.json")
-    compounding_doc = _read_json_safe(pack_dir / "tv_compounding_manifest.json")
-    movers_doc = _read_json_safe(manifest_dir / "live_whole_market_movers_manifest.json")
-    cockpit_doc = _read_json_safe(pack_dir / "finos_tv_cockpit.json")
-    coord_doc = _read_json_safe(pack_dir / "tv_engine_coordination_manifest.json")
+    tickets_doc = _read_json_safe(
+        pack_dir / "live_half_auto_tickets.json", allowed_root=manifest_dir
+    )
+    compounding_doc = _read_json_safe(
+        pack_dir / "tv_compounding_manifest.json", allowed_root=manifest_dir
+    )
+    movers_doc = _read_json_safe(
+        manifest_dir / "live_whole_market_movers_manifest.json", allowed_root=manifest_dir
+    )
+    cockpit_doc = _read_json_safe(pack_dir / "finos_tv_cockpit.json", allowed_root=manifest_dir)
+    coord_path = pack_dir / "tv_engine_coordination_manifest.json"
+    raw_coord_doc = _read_json_safe(coord_path, allowed_root=manifest_dir)
+    coord_tainted = _is_unsafe_paper_source_doc(coord_path, raw_coord_doc) or (
+        bool(raw_coord_doc)
+        and (
+            raw_coord_doc.get("paper_only") is not True
+            or raw_coord_doc.get("live_execution_enabled") is not False
+        )
+    )
+    coord_doc = {} if coord_tainted else raw_coord_doc
     exec_path = manifest_dir / "paper_farm_execution_status.json"
     raw_exec_doc = _read_json_safe(exec_path, allowed_root=manifest_dir)
     exec_tainted = _is_unsafe_paper_source_doc(exec_path, raw_exec_doc)
     exec_doc = {} if exec_tainted else raw_exec_doc
-    scan_presets_doc = _read_json_safe(pack_dir / "staged_scan_presets.json")
-    manual_presets_doc = _read_json_safe(pack_dir / "staged_tv_presets.json") or _read_json_safe(
-        manifest_dir / "staged_tv_presets.json"
+    scan_presets_doc = _read_json_safe(
+        pack_dir / "staged_scan_presets.json", allowed_root=manifest_dir
     )
+    manual_presets_doc = _read_json_safe(
+        pack_dir / "staged_tv_presets.json", allowed_root=manifest_dir
+    ) or _read_json_safe(manifest_dir / "staged_tv_presets.json", allowed_root=manifest_dir)
     tickets_list = tickets_doc.get("tickets")
     standby_list = tickets_doc.get("standby_presets")
     scan_list = scan_presets_doc.get("presets")
@@ -1760,18 +1872,17 @@ def _collect_tv_half_auto_telemetry(
         pack_dir / "tv_half_auto_audit.duckdb",
         manifest_dir / "tv_half_auto_audit.duckdb",
     ):
-        if audit_db.is_file():
-            try:
-                with open_bounded_duckdb(audit_db, read_only=True) as conn:
-                    tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
-                    if "tv_staged_presets" in tables:
-                        for (aid,) in conn.execute(
-                            "SELECT DISTINCT alert_id FROM tv_staged_presets"
-                        ).fetchall():
-                            if aid is not None:
-                                audit_ids.add(str(aid))
-            except (OSError, duckdb.Error):
-                continue
+        try:
+            with _open_pinned_safe_duckdb(manifest_dir, audit_db) as (conn, _fd):
+                tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
+                if "tv_staged_presets" in tables:
+                    for (aid,) in conn.execute(
+                        "SELECT DISTINCT alert_id FROM tv_staged_presets"
+                    ).fetchall():
+                        if aid is not None:
+                            audit_ids.add(str(aid))
+        except (OSError, duckdb.Error):
+            continue
     audit_rows = len(audit_ids)
 
     t_items = (
@@ -1785,50 +1896,60 @@ def _collect_tv_half_auto_telemetry(
         if isinstance(movers_entries, list)
         else []
     )
-    movers_obs_raw = (
-        movers_doc.get("price_observed_at_utc")
-        or movers_doc.get("generated_at_utc")
-        or movers_doc.get("as_of_utc")
+    movers_price_obs_raw = movers_doc.get("price_observed_at_utc") or movers_doc.get(
+        "observed_at_utc"
     )
-    movers_obs_ts = _parse_receipt_iso_utc(movers_obs_raw) if movers_obs_raw is not None else None
+    movers_obs_ts = (
+        _parse_receipt_iso_utc(movers_price_obs_raw) if movers_price_obs_raw is not None else None
+    )
     movers_obs_fresh = (
         movers_obs_ts is not None and -60.0 <= (ref_now.timestamp() - movers_obs_ts) <= 120.0
     )
     movers_obs_iso = (
-        str(movers_obs_raw).strip()
-        if movers_obs_fresh and isinstance(movers_obs_raw, str)
+        str(movers_price_obs_raw).strip()
+        if movers_obs_fresh and isinstance(movers_price_obs_raw, str)
         else None
     )
-    # P1-14 & P2-02: prefer scanner price_observed_at_utc; keep latest valid observation per symbol.
+    # P1-14 & P2-02: require genuine price observation timestamps (no bar/gen fallback).
     best_by_sym: dict[str, tuple[float, int, dict[str, Any], str | None]] = {}
-    if movers_obs_fresh and movers_obs_ts is not None:
-        for idx, m in enumerate(m_items_raw):
-            sym_k = str(m.get("symbol") or "").strip().upper()
-            if not sym_k:
+    for idx, m in enumerate(m_items_raw):
+        sym_k = str(m.get("symbol") or "").strip().upper()
+        if not sym_k:
+            continue
+        if "price_observed_at_utc" in m or "observed_at_utc" in m:
+            row_ts_raw = m.get("price_observed_at_utc") or m.get("observed_at_utc")
+            if row_ts_raw is None:
                 continue
-            row_ts_raw = (
-                m.get("price_observed_at_utc")
-                or m.get("observed_at_utc")
-                or m.get("as_of_utc")
-                or m.get("generated_at_utc")
-                or m.get("bar_close_utc")
-                or m.get("ts")
-            )
-            if row_ts_raw is not None:
-                row_ts = _parse_receipt_iso_utc(row_ts_raw)
-                if row_ts is None or not (-60.0 <= (ref_now.timestamp() - row_ts) <= 120.0):
-                    continue
-                eff_ts = row_ts
-                eff_iso = str(row_ts_raw).strip() if isinstance(row_ts_raw, str) else movers_obs_iso
-            else:
-                eff_ts = float(movers_obs_ts)
-                eff_iso = movers_obs_iso
-            prev = best_by_sym.get(sym_k)
-            if prev is None or (eff_ts, -idx) > (prev[0], prev[1]):
-                best_by_sym[sym_k] = (eff_ts, -idx, m, eff_iso)
-    m_items_sorted = sorted(best_by_sym.values(), key=lambda it: (-it[0], -it[1]))
-    m_items: list[dict[str, Any]] = [it[2] for it in m_items_sorted]
+        else:
+            row_ts_raw = movers_price_obs_raw
+        if row_ts_raw is None:
+            continue
+        row_ts = _parse_receipt_iso_utc(row_ts_raw)
+        if row_ts is None or not (-60.0 <= (ref_now.timestamp() - row_ts) <= 120.0):
+            continue
+        eff_iso = str(row_ts_raw).strip() if isinstance(row_ts_raw, str) else movers_obs_iso
+        prev = best_by_sym.get(sym_k)
+        if prev is None or (row_ts, -idx) > (prev[0], prev[1]):
+            best_by_sym[sym_k] = (row_ts, -idx, m, eff_iso)
+
+    def _mover_rank_score(entry: tuple[float, int, dict[str, Any], str | None]) -> float:
+        raw_s = entry[2].get("score")
+        if (
+            isinstance(raw_s, (int, float))
+            and not isinstance(raw_s, bool)
+            and math.isfinite(float(raw_s))
+        ):
+            return float(raw_s)
+        return 0.0
+
+    m_items_sorted = sorted(
+        best_by_sym.values(), key=lambda it: (-_mover_rank_score(it), -it[0], -it[1])
+    )
+    m_items_fresh: list[dict[str, Any]] = [it[2] for it in m_items_sorted]
     m_item_obs_iso: dict[int, str | None] = {id(it[2]): it[3] for it in m_items_sorted}
+    m_items = m_items_raw
+    if movers_obs_iso is None and m_items_sorted:
+        movers_obs_iso = max(m_items_sorted, key=lambda it: it[0])[3]
     tickets_n = len(t_items)
     standby_n = len(s_items)
     scan_n = len(scan_list) if isinstance(scan_list, list) else 0
@@ -1905,7 +2026,18 @@ def _collect_tv_half_auto_telemetry(
         if isinstance(cockpit_doc.get("openbb_rows"), list)
         else top_symbols
     )
-    active_pos_raw = exec_doc.get("active_positions") or coord_doc.get("active_positions")
+    # P1-04: Distinguish empty exec_doc active_positions vs missing; reject untrusted coord_doc.
+    if not exec_tainted and "active_positions" in exec_doc:
+        active_pos_raw = exec_doc.get("active_positions")
+        pos_source_trusted = not exec_tainted
+    elif not coord_tainted and coord_doc and not exec_tainted:
+        active_pos_raw = coord_doc.get("active_positions")
+        pos_source_trusted = (
+            coord_doc.get("paper_only") is True and coord_doc.get("live_execution_enabled") is False
+        )
+    else:
+        active_pos_raw = None
+        pos_source_trusted = False
     active_positions = (
         [
             p
@@ -1915,7 +2047,7 @@ def _collect_tv_half_auto_telemetry(
             and p.get("paper_only", True) is True
             and p.get("live_execution_enabled", False) is False
         ]
-        if isinstance(active_pos_raw, list) and not exec_tainted
+        if pos_source_trusted and isinstance(active_pos_raw, list)
         else []
     )
     venue_handles_raw = exec_doc.get("venue_order_handles") or coord_doc.get("venue_order_handles")
@@ -1957,8 +2089,8 @@ def _collect_tv_half_auto_telemetry(
         .strip()
         .upper()
     )
-    momentum_movers: list[dict[str, Any]] = []
-    for row in m_items[:15]:
+    all_fresh_momentum_movers: list[dict[str, Any]] = []
+    for row in m_items_fresh:
         sym = str(row.get("symbol") or "").strip().upper()
         if not sym:
             continue
@@ -1975,8 +2107,8 @@ def _collect_tv_half_auto_telemetry(
             else row.get("rvol")
         )
         trf_raw = row.get("darkpool_trf_ratio")
-        row_obs_iso = m_item_obs_iso.get(id(row)) or movers_obs_iso
-        momentum_movers.append(
+        row_obs_iso = m_item_obs_iso.get(id(row))
+        all_fresh_momentum_movers.append(
             {
                 "symbol": sym,
                 "calibrated_category": cat,
@@ -1995,14 +2127,16 @@ def _collect_tv_half_auto_telemetry(
                 "peak_confirmed": bool(row.get("peak_confirmed") is True),
             }
         )
+    # P1-14: compute full-population fresh counts BEFORE [:15] display truncation.
     momentum_ignition_n = sum(
-        1 for m in momentum_movers if m["calibrated_category"] in _IGNITION_CATEGORIES
+        1 for m in all_fresh_momentum_movers if m["calibrated_category"] in _IGNITION_CATEGORIES
     )
     momentum_climax_n = sum(
         1
-        for m in momentum_movers
+        for m in all_fresh_momentum_movers
         if m["calibrated_category"] == "PARABOLIC_CLIMAX_SHORT_REVERSAL" or m["peak_confirmed"]
     )
+    momentum_movers = all_fresh_momentum_movers[:15]
     executed_alert_ids = _collect_executed_tv_alert_ids(manifest_dir, active_positions)
     manual_dicts = (
         [p for p in manual_list if isinstance(p, dict)] if isinstance(manual_list, list) else []
@@ -2047,6 +2181,7 @@ def _collect_tv_half_auto_telemetry(
             1 for m in m_items if m.get("extreme_mover_eligible") is True
         ),
         "momentum_movers": momentum_movers,
+        "momentum_fresh_symbols_count": len(all_fresh_momentum_movers),
         "momentum_observed_at_utc": movers_obs_iso,
         "momentum_stale": bool((m_items_raw and not momentum_movers) or not momentum_movers),
         "momentum_ignition_count": momentum_ignition_n,
@@ -2496,12 +2631,13 @@ def _collect_paper_broker_coverage_metrics(
         ibkr_path, ibkr_doc, expected_account=IBKR_PAPER_ACCOUNT
     ):
         return fail
+    ibkr_env = ibkr_doc.get("environment")
     if (
         ibkr_doc.get("paper_only") is not True
-        or ibkr_doc.get("live_execution_enabled", False) is not False
-        or ibkr_doc.get("environment") != "PAPER"
+        or ibkr_doc.get("live_execution_enabled") is not False
+        or (ibkr_env is not None and str(ibkr_env).strip().upper() != "PAPER")
         or ibkr_doc.get("account_alias") != IBKR_PAPER_ACCOUNT
-        or not re.fullmatch(r"DU[0-9]{4,}", str(ibkr_doc.get("account_id") or ""))
+        or not re.fullmatch(r"DU[A-Z0-9]{4,}", str(ibkr_doc.get("account_id") or ""))
         or ibkr_doc.get("native_submitter_wired") is not True
     ):
         return fail
@@ -2543,9 +2679,8 @@ def _collect_paper_broker_coverage_metrics(
     ibkr_exp_dec = ibkr_native_dec + ibkr_managed_dec + ibkr_unprot_dec
     if "position_shares_total" in ibkr_doc:
         ibkr_reported_tot = _exact_nonneg_decimal(ibkr_doc.get("position_shares_total"))
-        if ibkr_reported_tot is None or ibkr_reported_tot < ibkr_unprot_dec:
+        if ibkr_reported_tot is None or ibkr_reported_tot != ibkr_exp_dec:
             return fail
-        ibkr_exp_dec = max(ibkr_exp_dec, ibkr_reported_tot)
 
     if ibkr_in_table:
         if ibkr_unprot_dec != table_ibkr_unprot:
@@ -3363,7 +3498,7 @@ def verify_lane_inventory_parity(
     """
     block = _lane_anchored_block_with_parity(
         account,
-        _read_lane_anchor_ledger(Path(duckdb_path)),
+        _read_lane_anchor_ledger(Path(duckdb_path), expected_account=account),
         live_positions=live_positions,
         checked_at_utc=checked_at_utc,
         flat_anchors=flat_anchors,
@@ -3410,11 +3545,11 @@ class PaperPerformanceAggregator:
         status = {} if status_tainted else raw_status
         today_et = ref_now.astimezone(_NY_TZ).date()
         resolved_db = self._resolve_duckdb_path(account)
-        safe_db = _resolve_safe_duckdb_path(self.manifest_dir, resolved_db)
-        duck = (
-            _read_duckdb_counts(safe_db, today_et)
-            if safe_db is not None
-            else _read_duckdb_counts(self.manifest_dir / "__nonexistent_blocked__.duckdb", today_et)
+        duck = _read_duckdb_counts(
+            resolved_db,
+            today_et,
+            allowed_root=self.manifest_dir,
+            expected_account=account,
         )
         default_lane = (
             ALPACA_LANE_PROFILES[account]["lane_id"]
@@ -3647,10 +3782,17 @@ class PaperPerformanceAggregator:
                 duck.get("tca_missing_causal_quote_fills_count") or 0
             ),
             "unique_orders_count": lane_tca_detail["unique_orders_count"],
-            "mean_is_bps": round(float(_mean_decimal(is_vals)), 6),
-            "median_is_bps": round(float(_percentile_decimal(is_vals, Decimal("0.50"))), 6),
-            "p90_is_bps": round(float(_percentile_decimal(is_vals, Decimal("0.90"))), 6),
-            "p95_is_bps": round(float(_percentile_decimal(is_vals, Decimal("0.95"))), 6),
+            "tca_is_sample_count": len(is_vals),
+            "mean_is_bps": round(float(_mean_decimal(is_vals)), 6) if is_vals else None,
+            "median_is_bps": round(float(_percentile_decimal(is_vals, Decimal("0.50"))), 6)
+            if is_vals
+            else None,
+            "p90_is_bps": round(float(_percentile_decimal(is_vals, Decimal("0.90"))), 6)
+            if is_vals
+            else None,
+            "p95_is_bps": round(float(_percentile_decimal(is_vals, Decimal("0.95"))), 6)
+            if is_vals
+            else None,
             "order_mean_is_bps": lane_tca_detail["order_mean_is_bps"],
             "order_median_is_bps": lane_tca_detail["order_median_is_bps"],
             "notional_weighted_is_bps": lane_tca_detail["notional_weighted_is_bps"],
@@ -3664,7 +3806,9 @@ class PaperPerformanceAggregator:
             "liquid_ge10_notional_weighted_is_bps": lane_tca_detail[
                 "liquid_ge10_notional_weighted_is_bps"
             ],
-            "mean_total_net_cost_bps": round(float(_mean_decimal(net_vals)), 6),
+            "mean_total_net_cost_bps": round(float(_mean_decimal(net_vals)), 6)
+            if net_vals
+            else None,
             "total_borrow_fee_usd": round(float(borrow_usd), 6),
             "mean_borrow_bps": round(float(_mean_decimal(borrow_bps_vals)), 6),
             "mean_markout_60s_bps": (
@@ -3878,12 +4022,19 @@ class PaperPerformanceAggregator:
                 int(m["tca_missing_causal_quote_fills_count"]) for m in lanes.values()
             ),
             "unique_orders_count": combined_tca_detail["unique_orders_count"],
+            "tca_is_sample_count": len(all_is),
             "orders_submitted": total_submitted,
             "fills_confirmed": total_fills,
-            "mean_is_bps": round(float(_mean_decimal(all_is)), 6),
-            "median_is_bps": round(float(_percentile_decimal(all_is, Decimal("0.50"))), 6),
-            "p90_is_bps": round(float(_percentile_decimal(all_is, Decimal("0.90"))), 6),
-            "p95_is_bps": round(float(_percentile_decimal(all_is, Decimal("0.95"))), 6),
+            "mean_is_bps": round(float(_mean_decimal(all_is)), 6) if all_is else None,
+            "median_is_bps": round(float(_percentile_decimal(all_is, Decimal("0.50"))), 6)
+            if all_is
+            else None,
+            "p90_is_bps": round(float(_percentile_decimal(all_is, Decimal("0.90"))), 6)
+            if all_is
+            else None,
+            "p95_is_bps": round(float(_percentile_decimal(all_is, Decimal("0.95"))), 6)
+            if all_is
+            else None,
             "order_mean_is_bps": combined_tca_detail["order_mean_is_bps"],
             "order_median_is_bps": combined_tca_detail["order_median_is_bps"],
             "notional_weighted_is_bps": combined_tca_detail["notional_weighted_is_bps"],
@@ -3897,7 +4048,7 @@ class PaperPerformanceAggregator:
             "liquid_ge10_notional_weighted_is_bps": combined_tca_detail[
                 "liquid_ge10_notional_weighted_is_bps"
             ],
-            "mean_total_net_cost_bps": round(float(_mean_decimal(all_net)), 6),
+            "mean_total_net_cost_bps": round(float(_mean_decimal(all_net)), 6) if all_net else None,
             "total_borrow_fee_usd": round(float(total_borrow_usd), 6),
             "mean_borrow_bps": round(float(_mean_decimal(all_borrow_bps)), 6),
             "mean_markout_60s_bps": (
@@ -3945,6 +4096,7 @@ class PaperPerformanceAggregator:
             "roundtrips": int(df["roundtrips"].sum()),
             "realized_pnl_usd": round(float(df["realized_pnl_usd"].sum()), 2),
             "tca_fills_count": tca_summary["tca_fills_count"],
+            "tca_is_sample_count": tca_summary["tca_is_sample_count"],
             "unique_orders_count": tca_summary["unique_orders_count"],
             "mean_is_bps": tca_summary["mean_is_bps"],
             "median_is_bps": tca_summary["median_is_bps"],
@@ -4999,14 +5151,21 @@ def export_prometheus_metrics(
         for idx, mover in enumerate(mom_raw_movers):
             if not isinstance(mover, dict) or not mover.get("symbol"):
                 continue
-            obs_raw = (
-                mover.get("price_observed_at_utc")
-                or mover.get("observed_at_utc")
-                or mover.get("as_of_utc")
-                or mover.get("ts")
-                or tv_doc.get("momentum_observed_at_utc")
-            )
-            obs_ts = _parse_receipt_iso_utc(obs_raw) if obs_raw is not None else mom_batch_ts
+            if "price_observed_at_utc" in mover or "observed_at_utc" in mover:
+                obs_raw = mover.get("price_observed_at_utc") or mover.get("observed_at_utc")
+                if obs_raw is None:
+                    continue
+                obs_ts = _parse_receipt_iso_utc(obs_raw)
+            elif (
+                "bar_close_utc" in mover
+                or "as_of_utc" in mover
+                or "generated_at_utc" in mover
+                or "ts" in mover
+            ):
+                continue
+            else:
+                obs_raw = tv_doc.get("momentum_observed_at_utc")
+                obs_ts = _parse_receipt_iso_utc(obs_raw) if obs_raw is not None else mom_batch_ts
             if obs_ts is None or not (-60.0 <= (mom_batch_ts - obs_ts) <= 120.0):
                 continue
             sym_l = str(mover["symbol"]).strip().upper()
@@ -5027,20 +5186,41 @@ def export_prometheus_metrics(
         bool(mom_raw_movers) and not mom_candidates
     )
     if mom_candidates:
-        ign_cnt = float(
-            sum(
-                1
-                for _, _, m in mom_candidates.values()
-                if str(m.get("calibrated_category") or "").strip().upper() in _IGNITION_CATEGORIES
+        raw_syms = {
+            str(m.get("symbol") or "").strip().upper()
+            for m in mom_raw_movers
+            if isinstance(m, dict) and m.get("symbol")
+        }
+        use_pretrunc = (
+            len(mom_candidates) == len(raw_syms)
+            and isinstance(tv_doc.get("momentum_fresh_symbols_count"), int)
+            and int(tv_doc["momentum_fresh_symbols_count"]) > len(mom_candidates)
+            and isinstance(tv_doc.get("momentum_ignition_count"), (int, float))
+            and isinstance(tv_doc.get("momentum_climax_reversal_count"), (int, float))
+        )
+        ign_cnt = (
+            float(tv_doc["momentum_ignition_count"])
+            if use_pretrunc
+            else float(
+                sum(
+                    1
+                    for _, _, m in mom_candidates.values()
+                    if str(m.get("calibrated_category") or "").strip().upper()
+                    in _IGNITION_CATEGORIES
+                )
             )
         )
-        clim_cnt = float(
-            sum(
-                1
-                for _, _, m in mom_candidates.values()
-                if str(m.get("calibrated_category") or "").strip().upper()
-                == "PARABOLIC_CLIMAX_SHORT_REVERSAL"
-                or m.get("peak_confirmed") is True
+        clim_cnt = (
+            float(tv_doc["momentum_climax_reversal_count"])
+            if use_pretrunc
+            else float(
+                sum(
+                    1
+                    for _, _, m in mom_candidates.values()
+                    if str(m.get("calibrated_category") or "").strip().upper()
+                    == "PARABOLIC_CLIMAX_SHORT_REVERSAL"
+                    or m.get("peak_confirmed") is True
+                )
             )
         )
     elif mom_stale_flag:
@@ -5741,16 +5921,23 @@ def record_otel_metrics(
             for idx, mover in enumerate(mom_raw_ot):
                 if not isinstance(mover, dict) or not mover.get("symbol"):
                     continue
-                obs_raw = (
-                    mover.get("price_observed_at_utc")
-                    or mover.get("observed_at_utc")
-                    or mover.get("as_of_utc")
-                    or mover.get("ts")
-                    or tv_doc.get("momentum_observed_at_utc")
-                )
-                obs_ts_ot = (
-                    _parse_receipt_iso_utc(obs_raw) if obs_raw is not None else mom_batch_ts_ot
-                )
+                if "price_observed_at_utc" in mover or "observed_at_utc" in mover:
+                    obs_raw = mover.get("price_observed_at_utc") or mover.get("observed_at_utc")
+                    if obs_raw is None:
+                        continue
+                    obs_ts_ot = _parse_receipt_iso_utc(obs_raw)
+                elif (
+                    "bar_close_utc" in mover
+                    or "as_of_utc" in mover
+                    or "generated_at_utc" in mover
+                    or "ts" in mover
+                ):
+                    continue
+                else:
+                    obs_raw = tv_doc.get("momentum_observed_at_utc")
+                    obs_ts_ot = (
+                        _parse_receipt_iso_utc(obs_raw) if obs_raw is not None else mom_batch_ts_ot
+                    )
                 if obs_ts_ot is None or not (-60.0 <= (mom_batch_ts_ot - obs_ts_ot) <= 120.0):
                     continue
                 sym_l = str(mover["symbol"]).strip().upper()
@@ -5780,21 +5967,41 @@ def record_otel_metrics(
             bool(mom_raw_ot) and not mom_cands_ot
         )
         if mom_cands_ot:
-            ign_ot = float(
-                sum(
-                    1
-                    for _, _, m in mom_cands_ot.values()
-                    if str(m.get("calibrated_category") or "").strip().upper()
-                    in _IGNITION_CATEGORIES
+            raw_syms_ot = {
+                str(m.get("symbol") or "").strip().upper()
+                for m in mom_raw_ot
+                if isinstance(m, dict) and m.get("symbol")
+            }
+            use_pretrunc_ot = (
+                len(mom_cands_ot) == len(raw_syms_ot)
+                and isinstance(tv_doc.get("momentum_fresh_symbols_count"), int)
+                and int(tv_doc["momentum_fresh_symbols_count"]) > len(mom_cands_ot)
+                and isinstance(tv_doc.get("momentum_ignition_count"), (int, float))
+                and isinstance(tv_doc.get("momentum_climax_reversal_count"), (int, float))
+            )
+            ign_ot = (
+                float(tv_doc["momentum_ignition_count"])
+                if use_pretrunc_ot
+                else float(
+                    sum(
+                        1
+                        for _, _, m in mom_cands_ot.values()
+                        if str(m.get("calibrated_category") or "").strip().upper()
+                        in _IGNITION_CATEGORIES
+                    )
                 )
             )
-            clim_ot = float(
-                sum(
-                    1
-                    for _, _, m in mom_cands_ot.values()
-                    if str(m.get("calibrated_category") or "").strip().upper()
-                    == "PARABOLIC_CLIMAX_SHORT_REVERSAL"
-                    or m.get("peak_confirmed") is True
+            clim_ot = (
+                float(tv_doc["momentum_climax_reversal_count"])
+                if use_pretrunc_ot
+                else float(
+                    sum(
+                        1
+                        for _, _, m in mom_cands_ot.values()
+                        if str(m.get("calibrated_category") or "").strip().upper()
+                        == "PARABOLIC_CLIMAX_SHORT_REVERSAL"
+                        or m.get("peak_confirmed") is True
+                    )
                 )
             )
         elif mom_stale_ot:

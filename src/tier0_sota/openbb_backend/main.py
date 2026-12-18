@@ -29,7 +29,7 @@ import tomllib
 import urllib.error
 import urllib.parse
 import urllib.request
-from collections.abc import Callable
+from collections.abc import Callable, Generator, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal, InvalidOperation
@@ -205,32 +205,115 @@ def _open_trusted_regular_fd(
         return None, "UNREADABLE"
 
 
-def _resolve_trusted_paper_duckdb(root: Path, filename: str) -> Path | None:
-    """Verify non-symlink ancestor/file identity inside disjoint PAPER root for DuckDB."""
+@contextlib.contextmanager
+def _open_pinned_trusted_fd(root: Path, filename: str) -> Generator[tuple[Path, int]]:
+    """Pin validated regular non-symlink file descriptor under disjoint PAPER root during use."""
     import stat as _stat
 
     if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
-        return None
+        raise OSError("INVALID_FILENAME")
     if root.is_symlink() or _paths_overlap(root, LIVE_MANIFEST_DIR):
-        return None
+        raise OSError("OVERLAPPING_LIVE_ROOT")
     candidate = root / filename
     fd, err = _open_trusted_regular_fd(candidate, allowed_root=root)
     if err is not None or fd is None:
-        return None
+        raise OSError(err or "UNTRUSTED_PATH")
     try:
+        for sidecar in (
+            candidate.with_name(candidate.name + ".wal"),
+            candidate.with_name(candidate.name + ".tmp"),
+        ):
+            if sidecar.is_symlink():
+                raise OSError("SYMLINK_REJECTED")
         st_fd = os.fstat(fd)
         st_p = candidate.lstat()
         if not _stat.S_ISREG(st_fd.st_mode) or (st_fd.st_dev, st_fd.st_ino) != (
             st_p.st_dev,
             st_p.st_ino,
         ):
-            return None
-    except OSError:
-        return None
+            raise OSError("PATH_INODE_MISMATCH")
+        yield candidate, fd
+        st_fd_after = os.fstat(fd)
+        st_p_after = candidate.lstat()
+        if (st_fd_after.st_dev, st_fd_after.st_ino) != (st_p_after.st_dev, st_p_after.st_ino):
+            raise OSError("PATH_SWAPPED")
     finally:
         with contextlib.suppress(OSError):
             os.close(fd)
-    return candidate
+
+
+@contextlib.contextmanager
+def _open_trusted_paper_duckdb(root: Path, filename: str) -> Generator[tuple[Any, Path]]:
+    """Connect read-only DuckDB while pinning validated file descriptor through execution."""
+    if duckdb is None:
+        raise OSError("DUCKDB_UNAVAILABLE")
+    with _open_pinned_trusted_fd(root, filename) as (candidate, fd):
+        con = duckdb.connect(str(candidate), read_only=True)
+        try:
+            st_fd = os.fstat(fd)
+            st_p = candidate.lstat()
+            if (st_fd.st_dev, st_fd.st_ino) != (st_p.st_dev, st_p.st_ino):
+                raise OSError("PATH_SWAPPED_ON_CONNECT")
+            yield con, candidate
+        finally:
+            with contextlib.suppress(*_DUCKDB_ERRORS):
+                con.close()
+
+
+def _duckdb_table_is_paper_clean(
+    con: Any, table_name: str, expected_account: str
+) -> tuple[bool, bool]:
+    """Check ledger table has zero LIVE/cross-lane rows; return (clean, has_account)."""
+    cols = {
+        str(r[1]).lower(): str(r[1])
+        for r in con.execute(f"PRAGMA table_info('{table_name}')").fetchall()  # noqa: S608
+    }
+    exp_acct = expected_account.strip().upper()
+    exp_lane = {
+        "ALPACA_PA1": "L1_ORB_BURST",
+        "ALPACA_PA2": "L2_STRUCTURAL_TREND",
+        "ALPACA_PA3": "L3_AVWAP_TIGHT_LOCK",
+    }.get(exp_acct, "")
+    for col_key, col_sql in cols.items():
+        if col_key in {"account", "account_alias", "account_id"}:
+            vals = con.execute(
+                f"SELECT DISTINCT upper(trim(CAST({col_sql} AS VARCHAR))) FROM {table_name} "  # noqa: S608
+                f"WHERE {col_sql} IS NOT NULL AND trim(CAST({col_sql} AS VARCHAR)) != ''"
+            ).fetchall()
+            for (v_raw,) in vals:
+                v = str(v_raw or "").upper()
+                if "LIVE" in v or "357054653" in v:
+                    return False, "account" in cols
+                if col_key == "account" and v in _PAPER_ACCOUNTS and v != exp_acct:
+                    return False, "account" in cols
+        elif col_key in {"lane", "lane_id"}:
+            vals = con.execute(
+                f"SELECT DISTINCT upper(trim(CAST({col_sql} AS VARCHAR))) FROM {table_name} "  # noqa: S608
+                f"WHERE {col_sql} IS NOT NULL AND trim(CAST({col_sql} AS VARCHAR)) != ''"
+            ).fetchall()
+            for (v_raw,) in vals:
+                v = str(v_raw or "").upper()
+                if "LIVE" in v or "357054653" in v:
+                    return False, "account" in cols
+                if exp_lane and v != exp_lane and v.startswith(("L1_", "L2_", "L3_", "IBKR_")):
+                    return False, "account" in cols
+        elif col_key == "environment":
+            vals = con.execute(
+                f"SELECT DISTINCT upper(trim(CAST({col_sql} AS VARCHAR))) FROM {table_name} "  # noqa: S608
+                f"WHERE {col_sql} IS NOT NULL AND trim(CAST({col_sql} AS VARCHAR)) != ''"
+            ).fetchall()
+            for (v_raw,) in vals:
+                if str(v_raw or "").upper() != "PAPER":
+                    return False, "account" in cols
+        elif col_key in {"paper_only", "live_execution_enabled"}:
+            vals = con.execute(
+                f"SELECT DISTINCT {col_sql} FROM {table_name} WHERE {col_sql} IS NOT NULL"  # noqa: S608
+            ).fetchall()
+            bad_bool = col_key != "paper_only"
+            for (v_raw,) in vals:
+                if bool(v_raw) is bad_bool:
+                    return False, "account" in cols
+    return True, "account" in cols
 
 
 def _is_explicitly_live_or_unsafe_paper_doc(obj: Any) -> bool:
@@ -264,6 +347,13 @@ def _is_explicitly_live_or_unsafe_paper_doc(obj: Any) -> bool:
             ):
                 return True
     return _has_forbidden_mixed_or_live_keys(obj)
+
+
+def _is_affirmatively_paper_doc(obj: Any) -> bool:
+    """Require affirmative paper_only=True & live_execution_enabled=False custody markers."""
+    if not isinstance(obj, dict) or not obj or _is_explicitly_live_or_unsafe_paper_doc(obj):
+        return False
+    return obj.get("paper_only") is True and obj.get("live_execution_enabled") is False
 
 
 def _load_json(
@@ -378,13 +468,11 @@ WIDGETS: dict[str, dict[str, Any]] = {
                         "field": "adverse_observed_at_utc",
                         "headerName": "Gap Obs UTC",
                         "width": 155,
-                        "hide": True,
                     },
                     {
                         "field": "adverse_unverified_reasons",
                         "headerName": "Gap Issues",
                         "width": 160,
-                        "hide": True,
                     },
                     {
                         "field": "tca_mean_is_bps",
@@ -2070,13 +2158,23 @@ def _match_portal_identity(
         )
     if portal_name == "MLflow 3 Tracking & Backtest Manifest":
         return stripped == "ok" or ("mlflow" in lower_body and "error" not in stripped)
+    if portal_name == "Optuna Unified Dashboard":
+        try:
+            odoc = json.loads(body_text)
+        except ValueError:
+            return False
+        return isinstance(odoc, dict) and (
+            isinstance(odoc.get("study_summaries"), list) or isinstance(odoc.get("studies"), list)
+        )
     if portal_name == "OpenBB Official ODP API (Apache-2.0)":
         try:
             odoc = json.loads(body_text)
         except ValueError:
             return False
+        if not isinstance(odoc, dict):
+            return False
         title = str(_as_dict(odoc.get("info")).get("title") or "").lower()
-        return isinstance(odoc, dict) and bool(odoc.get("openapi")) and "openbb" in title
+        return bool(odoc.get("openapi")) and "openbb" in title
     req_all = _PORTAL_REQUIRED_ALL_MARKERS.get(portal_name, ())
     if req_all:
         return all(m in lower_body for m in req_all)
@@ -2236,10 +2334,14 @@ def tv_staged_presets() -> list[dict[str, Any]]:
         return combined
     for fname in ("staged_tv_presets.json", "staged_scan_presets.json"):
         doc = _load_json(TV_PACK_DIR / fname, {}, allowed_root=TV_PACK_DIR)
-        if not doc or _is_explicitly_live_or_unsafe_paper_doc(doc):
+        if not _is_affirmatively_paper_doc(doc):
             continue
         for row in doc.get("presets") or []:
-            if not isinstance(row, dict) or _is_explicitly_live_or_unsafe_paper_doc(row):
+            if (
+                not isinstance(row, dict)
+                or _is_explicitly_live_or_unsafe_paper_doc(row)
+                or row.get("semi_auto_confirmed", False) is not False
+            ):
                 continue
             aid = str(row.get("alert_id") or "")
             if aid and aid in seen_ids:
@@ -2275,7 +2377,7 @@ def tv_staged_presets() -> list[dict[str, Any]]:
     combined.sort(key=lambda item: item.get("staged_at_utc", ""), reverse=True)
     if not combined:
         tvc = _load_json(TV_PACK_DIR / "tv_compounding_manifest.json", {}, allowed_root=TV_PACK_DIR)
-        if not isinstance(tvc, dict) or (tvc and _is_explicitly_live_or_unsafe_paper_doc(tvc)):
+        if not _is_affirmatively_paper_doc(tvc):
             tvc = {}
         combined.append(
             {
@@ -2568,7 +2670,13 @@ def _position_symbol(row: dict[str, Any], account: str, *, observer: bool) -> st
     return symbol
 
 
-def _positions(rows: Any, account: str, *, observer: bool = False) -> dict[str, dict[str, Any]]:
+def _positions(
+    rows: Any,
+    account: str,
+    *,
+    observer: bool = False,
+    require_paper_plane: bool | None = None,
+) -> dict[str, dict[str, Any]]:
     if not isinstance(rows, list):
         raise _InvalidEvidence("POSITIONS_MISSING_OR_INVALID")
     positions: dict[str, dict[str, Any]] = {}
@@ -2578,6 +2686,11 @@ def _positions(rows: Any, account: str, *, observer: bool = False) -> dict[str, 
         symbol = _position_symbol(row, account, observer=observer)
         if symbol is None:
             continue
+        if require_paper_plane is not None and (
+            not _matches_plane(row, require_paper_plane)
+            or (require_paper_plane and row.get("live_execution_enabled", False) is not False)
+        ):
+            raise _InvalidEvidence("POSITION_PLANE_MISMATCH")
         if symbol in positions:
             raise _InvalidEvidence("INVALID_OR_DUPLICATE_POSITION")
         _check_guard(row)
@@ -2877,7 +2990,8 @@ def _adverse_gap(
         elif ibkr.get("account_alias") != "IBKR_DU_4002":
             issues.append("BROKER_WRONG_ACCOUNT")
         elif "account_id" in ibkr and (
-            not re.fullmatch(r"DU[0-9]{4,}", str(account_id))
+            not re.fullmatch(r"DU[A-Z0-9]{4,}", str(account_id))
+            or "LIVE" in str(account_id).upper()
             or (broker_metrics or {}).get("account_id", account_id) != account_id
         ):
             issues.append("BROKER_INVALID_IDENTITY")
@@ -3042,8 +3156,8 @@ def _verified_positions(
             ):
                 raise _InvalidEvidence(key.upper())
     _check_summary(cov, exe)
-    coverage = _positions(cov["share_protection_table"], account)
-    active = _positions(exe.get("active_positions"), account)
+    coverage = _positions(cov["share_protection_table"], account, require_paper_plane=paper)
+    active = _positions(exe.get("active_positions"), account, require_paper_plane=paper)
     if _shares(exe.get("active_positions_count", len(exe["active_positions"]))) != len(
         exe["active_positions"]
     ):
@@ -5445,36 +5559,40 @@ def _extract_six_gate_rows_from_dossier(
     return rows
 
 
-def _load_h111_dossier() -> dict[str, Any]:
-    for name in ("h111_prewall_dossier.json", "prewall_h111_falsification_dossier.json"):
-        doc = _load_json(MANIFEST_DIR / name, {})
-        if isinstance(doc, dict) and doc:
-            return doc
+def _load_trusted_prewall_dossier(*names: str) -> dict[str, Any]:
+    """Read isolated prewall dossier inside MANIFEST_DIR, rejecting LIVE contamination."""
+    for name in names:
+        doc, err = _read_trusted_paper_json(name)
+        if err is not None or not doc:
+            continue
+        if _is_explicitly_live_or_unsafe_paper_doc(doc) or _has_forbidden_mixed_or_live_keys(doc):
+            return {}
+        return doc
     return {}
+
+
+def _load_h111_dossier() -> dict[str, Any]:
+    return _load_trusted_prewall_dossier(
+        "h111_prewall_dossier.json", "prewall_h111_falsification_dossier.json"
+    )
 
 
 def _load_h112_dossier() -> dict[str, Any]:
-    for name in ("h112_prewall_dossier.json", "prewall_h112_falsification_dossier.json"):
-        doc = _load_json(MANIFEST_DIR / name, {})
-        if isinstance(doc, dict) and doc:
-            return doc
-    return {}
+    return _load_trusted_prewall_dossier(
+        "h112_prewall_dossier.json", "prewall_h112_falsification_dossier.json"
+    )
 
 
 def _load_h113_dossier() -> dict[str, Any]:
-    for name in ("h113_prewall_dossier.json", "prewall_h113_falsification_dossier.json"):
-        doc = _load_json(MANIFEST_DIR / name, {})
-        if isinstance(doc, dict) and doc:
-            return doc
-    return {}
+    return _load_trusted_prewall_dossier(
+        "h113_prewall_dossier.json", "prewall_h113_falsification_dossier.json"
+    )
 
 
 def _load_h114_dossier() -> dict[str, Any]:
-    for name in ("h114_prewall_dossier.json", "prewall_h114_falsification_dossier.json"):
-        doc = _load_json(MANIFEST_DIR / name, {})
-        if isinstance(doc, dict) and doc:
-            return doc
-    return {}
+    return _load_trusted_prewall_dossier(
+        "h114_prewall_dossier.json", "prewall_h114_falsification_dossier.json"
+    )
 
 
 def _norm_filter(val: str | None) -> str:
@@ -5494,9 +5612,9 @@ def prewall_trial_six_gate_scoreboard(
     h113 = _load_h113_dossier()
     h112 = _load_h112_dossier()
     h111 = _load_h111_dossier()
-    h110 = _load_json(MANIFEST_DIR / "prewall_h110_falsification_dossier.json", {})
-    h109 = _load_json(MANIFEST_DIR / "prewall_h109_falsification_dossier.json", {})
-    h108 = _load_json(MANIFEST_DIR / "prewall_alpha_ablation_dossier.json", {})
+    h110 = _load_trusted_prewall_dossier("prewall_h110_falsification_dossier.json")
+    h109 = _load_trusted_prewall_dossier("prewall_h109_falsification_dossier.json")
+    h108 = _load_trusted_prewall_dossier("prewall_alpha_ablation_dossier.json")
     refl = _load_json(MANIFEST_DIR / "compounding_reflection_status.json", {}) or _load_json(
         MANIFEST_DIR / "compounding_self_reflection_manifest.json", {}
     )
@@ -5763,84 +5881,99 @@ def sim_vs_paper_tca_reconciliation(
 
     for lane in ("pa1", "pa2", "pa3"):
         lane_label = f"ALPACA_{lane.upper()}"
-        db_path = _resolve_trusted_paper_duckdb(MANIFEST_DIR, f"paper_lane_{lane}.duckdb")
-        if duckdb is None or db_path is None:
+        if duckdb is None:
             duckdb_errors.append(f"{lane_label}:missing")
             continue
-        con = None
         try:
-            con = duckdb.connect(str(db_path), read_only=True)
-            where_sql = " WHERE upper(symbol) = ?" if sym_f else ""
-            q_params = [sym_f] if sym_f else []
-            agg = con.execute(
-                f"""
-                SELECT
-                    COUNT(*) AS n_fills,
-                    AVG(CAST(implementation_shortfall_bps AS DOUBLE)) AS mean_is,
-                    MEDIAN(CAST(implementation_shortfall_bps AS DOUBLE)) AS med_is,
-                    AVG(CAST(total_net_cost_bps AS DOUBLE)) AS mean_cost,
-                    AVG(CAST(markout_60s_bps AS DOUBLE)) AS mean_m60,
-                    SUM(CASE WHEN upper(side) IN ('BUY', 'LONG') THEN 1 ELSE 0 END) AS n_buy,
-                    SUM(CASE WHEN upper(side) IN ('SELL', 'SHORT') THEN 1 ELSE 0 END) AS n_sell
-                FROM paper_tca_fills{where_sql}
-                """,  # noqa: S608
-                q_params,
-            ).fetchone()
-            raw_vals = con.execute(
-                f"""
-                SELECT
-                    CAST(implementation_shortfall_bps AS DOUBLE),
-                    CAST(total_net_cost_bps AS DOUBLE),
-                    CAST(markout_60s_bps AS DOUBLE)
-                FROM paper_tca_fills{where_sql}
-                """,  # noqa: S608
-                q_params,
-            ).fetchall()
-            for is_v, c_v, m_v in raw_vals:
-                if is_v is not None:
-                    all_is_vals.append(float(is_v))
-                if c_v is not None:
-                    all_cost_vals.append(float(c_v))
-                if m_v is not None:
-                    all_m60_vals.append(float(m_v))
-            n_fills = int(agg[0] or 0) if agg else 0
-            mean_is = _opt_num(agg[1], 3) if agg else None
-            med_is = _opt_num(agg[2], 3) if agg else None
-            mean_cost = _opt_num(agg[3], 3) if agg else None
-            mean_m60 = _opt_num(agg[4], 3) if agg else None
-            n_buy = int(agg[5] or 0) if agg else 0
-            n_sell = int(agg[6] or 0) if agg else 0
-            total_fills += n_fills
-            total_buys += n_buy
-            total_sells += n_sell
-            delta_vs_tgt = round(mean_is - target_is_bps, 3) if mean_is is not None else None
-            if not sym_f or n_fills > 0:
-                rows.append(
-                    {
-                        "venue_or_model": f"DuckDB {db_path.name}",
-                        "plane": "PAPER_TCA_LIVE",
-                        "leg_or_lane": lane_label,
-                        "fills_count": n_fills,
-                        "mean_is_bps": mean_is,
-                        "median_is_bps": med_is,
-                        "target_is_bps": target_is_bps,
-                        "delta_vs_target_bps": delta_vs_tgt,
-                        "l1_markout_bps": mean_m60,
-                        "net_cost_bps": mean_cost,
-                        "fill_rate_pct": 100.0 if n_fills > 0 else 0.0,
-                        "within_envelope": bool(mean_is is not None and mean_is <= target_is_bps),
-                        "notes": (
-                            f"read_only DuckDB | symbol={sym_f or 'ALL'} | "
-                            f"buy={n_buy} sell={n_sell} | 60s_markout_bps={mean_m60}"
-                        ),
-                    }
+            with _open_trusted_paper_duckdb(MANIFEST_DIR, f"paper_lane_{lane}.duckdb") as (
+                con,
+                db_path,
+            ):
+                is_clean, has_acct_col = _duckdb_table_is_paper_clean(
+                    con, "paper_tca_fills", lane_label
                 )
+                if not is_clean:
+                    duckdb_errors.append(f"{lane_label}:LIVE_CONTAMINATION")
+                    continue
+                clauses: list[str] = []
+                q_params: list[Any] = []
+                if sym_f:
+                    clauses.append("upper(symbol) = ?")
+                    q_params.append(sym_f)
+                if has_acct_col:
+                    clauses.append(
+                        "(account IS NULL OR trim(CAST(account AS VARCHAR)) = '' "
+                        "OR upper(trim(CAST(account AS VARCHAR))) = ?)"
+                    )
+                    q_params.append(lane_label)
+                where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+                agg = con.execute(
+                    f"""
+                    SELECT
+                        COUNT(*) AS n_fills,
+                        AVG(CAST(implementation_shortfall_bps AS DOUBLE)) AS mean_is,
+                        MEDIAN(CAST(implementation_shortfall_bps AS DOUBLE)) AS med_is,
+                        AVG(CAST(total_net_cost_bps AS DOUBLE)) AS mean_cost,
+                        AVG(CAST(markout_60s_bps AS DOUBLE)) AS mean_m60,
+                        SUM(CASE WHEN upper(side) IN ('BUY', 'LONG') THEN 1 ELSE 0 END) AS n_buy,
+                        SUM(CASE WHEN upper(side) IN ('SELL', 'SHORT') THEN 1 ELSE 0 END) AS n_sell
+                    FROM paper_tca_fills{where_sql}
+                    """,  # noqa: S608
+                    q_params,
+                ).fetchone()
+                raw_vals = con.execute(
+                    f"""
+                    SELECT
+                        CAST(implementation_shortfall_bps AS DOUBLE),
+                        CAST(total_net_cost_bps AS DOUBLE),
+                        CAST(markout_60s_bps AS DOUBLE)
+                    FROM paper_tca_fills{where_sql}
+                    """,  # noqa: S608
+                    q_params,
+                ).fetchall()
+                for is_v, c_v, m_v in raw_vals:
+                    if is_v is not None:
+                        all_is_vals.append(float(is_v))
+                    if c_v is not None:
+                        all_cost_vals.append(float(c_v))
+                    if m_v is not None:
+                        all_m60_vals.append(float(m_v))
+                n_fills = int(agg[0] or 0) if agg else 0
+                mean_is = _opt_num(agg[1], 3) if agg else None
+                med_is = _opt_num(agg[2], 3) if agg else None
+                mean_cost = _opt_num(agg[3], 3) if agg else None
+                mean_m60 = _opt_num(agg[4], 3) if agg else None
+                n_buy = int(agg[5] or 0) if agg else 0
+                n_sell = int(agg[6] or 0) if agg else 0
+                total_fills += n_fills
+                total_buys += n_buy
+                total_sells += n_sell
+                delta_vs_tgt = round(mean_is - target_is_bps, 3) if mean_is is not None else None
+                if not sym_f or n_fills > 0:
+                    rows.append(
+                        {
+                            "venue_or_model": f"DuckDB {db_path.name}",
+                            "plane": "PAPER_TCA_LIVE",
+                            "leg_or_lane": lane_label,
+                            "fills_count": n_fills,
+                            "mean_is_bps": mean_is,
+                            "median_is_bps": med_is,
+                            "target_is_bps": target_is_bps,
+                            "delta_vs_target_bps": delta_vs_tgt,
+                            "l1_markout_bps": mean_m60,
+                            "net_cost_bps": mean_cost,
+                            "fill_rate_pct": 100.0 if n_fills > 0 else 0.0,
+                            "within_envelope": bool(
+                                mean_is is not None and mean_is <= target_is_bps
+                            ),
+                            "notes": (
+                                f"read_only DuckDB | symbol={sym_f or 'ALL'} | "
+                                f"buy={n_buy} sell={n_sell} | 60s_markout_bps={mean_m60}"
+                            ),
+                        }
+                    )
         except _DUCKDB_ERRORS as exc:
             duckdb_errors.append(f"{lane_label}:{type(exc).__name__}")
-        finally:
-            if con is not None:
-                with contextlib.suppress(*_DUCKDB_ERRORS):
-                    con.close()
 
     if total_fills > 0 and all_is_vals:
         all_is_sorted = sorted(all_is_vals)
@@ -5902,7 +6035,14 @@ def sim_vs_paper_tca_reconciliation(
             perf_err = _validate_paper_perf_doc(perf, datetime.now(UTC))
         summ = _as_dict(perf.get("summary")) if perf_err is None else {}
         fb_fills = int(summ.get("tca_fills_count") or 0)
-        fb_is = _opt_num(summ.get("mean_is_bps"), 3) if fb_fills > 0 else None
+        fb_null_is = _opt_int(summ.get("tca_null_is_fills_count")) or 0
+        fb_measured_n = _opt_int(summ.get("tca_is_sample_count"))
+        has_measured_is = (
+            fb_measured_n > 0
+            if fb_measured_n is not None
+            else (fb_fills > fb_null_is and fb_fills > 0)
+        )
+        fb_is = _opt_num(summ.get("mean_is_bps"), 3) if has_measured_is else None
         rows.append(
             {
                 "venue_or_model": "paper_lanes_only_performance_manifest.json (fallback)",
@@ -5933,8 +6073,8 @@ def sim_vs_paper_tca_reconciliation(
     h113 = _load_h113_dossier()
     h112 = _load_h112_dossier()
     h111 = _load_h111_dossier()
-    h110 = _load_json(MANIFEST_DIR / "prewall_h110_falsification_dossier.json", {})
-    h109 = _load_json(MANIFEST_DIR / "prewall_h109_falsification_dossier.json", {})
+    h110 = _load_trusted_prewall_dossier("prewall_h110_falsification_dossier.json")
+    h109 = _load_trusted_prewall_dossier("prewall_h109_falsification_dossier.json")
     # P1-01: Never read compounding_self_reflection_manifest.json in mounted PAPER TCA widget
     # (producer includes live_counterfactual); strictly verify PAPER reflection status only.
     refl_raw, refl_err = _read_trusted_paper_json("compounding_reflection_status.json")
@@ -6302,36 +6442,34 @@ def _load_persymbol_manifest() -> dict[str, Any]:
     return doc if isinstance(doc, dict) else {}
 
 
-def _resolve_trusted_paper_parquet(filename: str) -> Path | None:
-    """Resolve a non-symlink parquet file strictly inside MANIFEST_DIR, disjoint from LIVE."""
-    return _resolve_trusted_paper_duckdb(MANIFEST_DIR, filename)
-
-
 @app.get("/tier0/persymbol-e2e-options/symbols")
 def persymbol_e2e_symbol_options() -> list[dict[str, str]]:
     """Pure pre-wall/PAPER optionsEndpoint for Per-Symbol Inspector (zero mixed/LIVE reads)."""
     opts: list[dict[str, str]] = [{"label": "All Symbols (Core + 2020–2026)", "value": "ALL"}]
     seen: set[str] = set()
-    pq_path = _resolve_trusted_paper_parquet("persymbol_e2e_2020_2026_rows.parquet")
-    if duckdb is not None and pq_path is not None:
+    if duckdb is not None:
         con = None
         try:
-            con = duckdb.connect(database=":memory:")
-            cur = con.execute(
-                """
-                SELECT DISTINCT upper(symbol) AS sym
-                FROM read_parquet(?)
-                WHERE prewall_only = true AND postwall_observational = false
-                ORDER BY 1
-                LIMIT 500
-                """,
-                [str(pq_path)],
-            )
-            for (sym,) in cur.fetchall():
-                tok = str(sym or "").strip().upper()
-                if tok and tok not in seen:
-                    seen.add(tok)
-                    opts.append({"label": tok, "value": tok})
+            with _open_pinned_trusted_fd(MANIFEST_DIR, "persymbol_e2e_2020_2026_rows.parquet") as (
+                pq_path,
+                _pq_fd,
+            ):
+                con = duckdb.connect(database=":memory:")
+                cur = con.execute(
+                    """
+                    SELECT DISTINCT upper(symbol) AS sym
+                    FROM read_parquet(?)
+                    WHERE prewall_only = true AND postwall_observational = false
+                    ORDER BY 1
+                    LIMIT 500
+                    """,
+                    [str(pq_path)],
+                )
+                for (sym,) in cur.fetchall():
+                    tok = str(sym or "").strip().upper()
+                    if tok and tok not in seen:
+                        seen.add(tok)
+                        opts.append({"label": tok, "value": tok})
         except _DUCKDB_ERRORS:
             pass
         finally:
@@ -6344,11 +6482,7 @@ def persymbol_e2e_symbol_options() -> list[dict[str, str]]:
             {},
             allowed_root=MANIFEST_DIR,
         )
-        if (
-            isinstance(tca_doc, dict)
-            and tca_doc
-            and not _is_explicitly_live_or_unsafe_paper_doc(tca_doc)
-        ):
+        if _is_affirmatively_paper_doc(tca_doc):
             for st in tca_doc.get("strata") or []:
                 if isinstance(st, dict) and not _is_explicitly_live_or_unsafe_paper_doc(st):
                     tok = str(st.get("symbol") or "").strip().upper()
@@ -6374,67 +6508,70 @@ def persymbol_e2e_matrix(
     yr_f = _norm_filter(year_regime)
     leg_f = _norm_filter(leg)
 
-    pq_path = _resolve_trusted_paper_parquet("persymbol_e2e_2020_2026_rows.parquet")
     rows: list[dict[str, Any]] = []
-    if duckdb is not None and pq_path is not None and strat_f != "COVERAGE_2020_2026":
-        clauses: list[str] = ["prewall_only = true", "postwall_observational = false"]
-        params: list[Any] = [str(pq_path)]
-        if sym_f:
-            clauses.append("upper(symbol) = ?")
-            params.append(sym_f)
-        if strat_f:
-            clauses.append("upper(strategy_id) = ?")
-            params.append(strat_f)
-        if yr_f:
-            if yr_f.isdigit():
-                clauses.append("year = ?")
-                params.append(int(yr_f))
-            else:
-                clauses.append("upper(year_regime) LIKE ?")
-                params.append(f"%{yr_f}%")
-        if leg_f:
-            clauses.append("upper(leg) = ?")
-            params.append(leg_f)
-        where_sql = " AND ".join(clauses)
-        limit_n = 500 if not sym_f else 200
+    if duckdb is not None and strat_f != "COVERAGE_2020_2026":
         con = None
         try:
-            con = duckdb.connect(database=":memory:")
-            q = f"""
-                SELECT
-                    symbol, strategy_id, arm_id, leg, year, year_regime,
-                    trades_count, fills_count, win_rate, gross_pnl_usd, net_pnl_usd,
-                    commissions_usd, avg_winner_usd, avg_loser_usd, payoff_ratio,
-                    profit_factor, expectancy_usd, stops_attached, trailing_ratchets,
-                    max_lock_tier_max, six_gate_status, six_gate_verdict, l1_markout_bps,
-                    rth_min_trailing_pct, natr_pct, mover_score, category,
-                    in_full_prewall_60, in_bear_2022_2023_13,
-                    tearsheet_html_url, mlflow_run_url, notes
-                FROM read_parquet(?)
-                WHERE {where_sql}
-                ORDER BY symbol, year DESC, strategy_id, arm_id, leg
-                LIMIT {limit_n}
-            """  # noqa: S608
-            cur = con.execute(q, params)
-            cols = [d[0] for d in cur.description]
-            for tup in cur.fetchall():
-                rec = dict(zip(cols, tup, strict=False))
-                wr = rec.pop("win_rate", None)
-                rec["win_rate_pct"] = _opt_num(float(wr) * 100.0, 2) if wr is not None else None
-                for k in (
-                    "gross_pnl_usd",
-                    "net_pnl_usd",
-                    "commissions_usd",
-                    "avg_winner_usd",
-                    "avg_loser_usd",
-                    "expectancy_usd",
-                ):
-                    rec[k] = _opt_num(rec.get(k), 2)
-                for k in ("payoff_ratio", "profit_factor", "l1_markout_bps", "mover_score"):
-                    rec[k] = _opt_num(rec.get(k), 4)
-                for k in ("rth_min_trailing_pct", "natr_pct"):
-                    rec[k] = _opt_num(rec.get(k), 6)
-                rows.append(rec)
+            with _open_pinned_trusted_fd(MANIFEST_DIR, "persymbol_e2e_2020_2026_rows.parquet") as (
+                pq_path,
+                _pq_fd,
+            ):
+                clauses: list[str] = ["prewall_only = true", "postwall_observational = false"]
+                params: list[Any] = [str(pq_path)]
+                if sym_f:
+                    clauses.append("upper(symbol) = ?")
+                    params.append(sym_f)
+                if strat_f:
+                    clauses.append("upper(strategy_id) = ?")
+                    params.append(strat_f)
+                if yr_f:
+                    if yr_f.isdigit():
+                        clauses.append("year = ?")
+                        params.append(int(yr_f))
+                    else:
+                        clauses.append("upper(year_regime) LIKE ?")
+                        params.append(f"%{yr_f}%")
+                if leg_f:
+                    clauses.append("upper(leg) = ?")
+                    params.append(leg_f)
+                where_sql = " AND ".join(clauses)
+                limit_n = 500 if not sym_f else 200
+                con = duckdb.connect(database=":memory:")
+                q = f"""
+                    SELECT
+                        symbol, strategy_id, arm_id, leg, year, year_regime,
+                        trades_count, fills_count, win_rate, gross_pnl_usd, net_pnl_usd,
+                        commissions_usd, avg_winner_usd, avg_loser_usd, payoff_ratio,
+                        profit_factor, expectancy_usd, stops_attached, trailing_ratchets,
+                        max_lock_tier_max, six_gate_status, six_gate_verdict, l1_markout_bps,
+                        rth_min_trailing_pct, natr_pct, mover_score, category,
+                        in_full_prewall_60, in_bear_2022_2023_13,
+                        tearsheet_html_url, mlflow_run_url, notes
+                    FROM read_parquet(?)
+                    WHERE {where_sql}
+                    ORDER BY symbol, year DESC, strategy_id, arm_id, leg
+                    LIMIT {limit_n}
+                """  # noqa: S608
+                cur = con.execute(q, params)
+                cols = [d[0] for d in cur.description]
+                for tup in cur.fetchall():
+                    rec = dict(zip(cols, tup, strict=False))
+                    wr = rec.pop("win_rate", None)
+                    rec["win_rate_pct"] = _opt_num(float(wr) * 100.0, 2) if wr is not None else None
+                    for k in (
+                        "gross_pnl_usd",
+                        "net_pnl_usd",
+                        "commissions_usd",
+                        "avg_winner_usd",
+                        "avg_loser_usd",
+                        "expectancy_usd",
+                    ):
+                        rec[k] = _opt_num(rec.get(k), 2)
+                    for k in ("payoff_ratio", "profit_factor", "l1_markout_bps", "mover_score"):
+                        rec[k] = _opt_num(rec.get(k), 4)
+                    for k in ("rth_min_trailing_pct", "natr_pct"):
+                        rec[k] = _opt_num(rec.get(k), 6)
+                    rows.append(rec)
         except _DUCKDB_ERRORS:
             rows = []
         finally:
@@ -6743,9 +6880,7 @@ def persymbol_tca_parity_strata(
         {},
         allowed_root=MANIFEST_DIR,
     )
-    if not isinstance(tca_doc, dict) or (
-        tca_doc and _is_explicitly_live_or_unsafe_paper_doc(tca_doc)
-    ):
+    if tca_doc and not _is_affirmatively_paper_doc(tca_doc):
         return rows
     for st in tca_doc.get("strata") or []:
         if not isinstance(st, dict) or _is_explicitly_live_or_unsafe_paper_doc(st):
@@ -6779,69 +6914,78 @@ def persymbol_tca_parity_strata(
 
     if duckdb is not None:
         for lane in ("pa1", "pa2", "pa3"):
-            db_path = _resolve_trusted_paper_duckdb(MANIFEST_DIR, f"paper_lane_{lane}.duckdb")
-            if db_path is None:
-                continue
-            con = None
+            lane_label = f"ALPACA_{lane.upper()}"
             try:
-                con = duckdb.connect(str(db_path), read_only=True)
-                clauses: list[str] = []
-                params: list[Any] = []
-                if sym_f:
-                    clauses.append("upper(symbol) = ?")
-                    params.append(sym_f)
-                if leg_f:
-                    clauses.append("upper(side) IN (?, ?)")
-                    params.extend(["BUY", "LONG"] if leg_f == "LONG" else ["SELL", "SHORT"])
-                where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-                cur = con.execute(
-                    f"""
-                    SELECT
-                        upper(symbol) AS sym,
-                        upper(side) AS side,
-                        upper(session) AS sess,
-                        upper(protective_stop_mode) AS mode,
-                        COUNT(*) AS fills,
-                        SUM(CAST(filled_qty AS DOUBLE) * CAST(fill_price AS DOUBLE)) AS notional,
-                        AVG(CAST(implementation_shortfall_bps AS DOUBLE)) AS mean_is,
-                        AVG(CAST(markout_60s_bps AS DOUBLE)) AS mean_m60
-                    FROM paper_tca_fills
-                    {where_sql}
-                    GROUP BY 1, 2, 3, 4
-                    ORDER BY fills DESC
-                    LIMIT 100
-                    """,  # noqa: S608
-                    params,
-                )
-                for sym, side, sess, mode, fills, notional, mean_is, mean_m60 in cur.fetchall():
-                    rows.append(
-                        {
-                            "source": f"DUCKDB_{lane.upper()}",
-                            "symbol": str(sym or ""),
-                            "leg": str(side or ""),
-                            "session_bucket": str(sess or ""),
-                            "order_type": str(mode or ""),
-                            "paper_orders": None,
-                            "paper_fills": int(fills or 0),
-                            "sim_fills": None,
-                            "notional_usd": _opt_num(notional, 2),
-                            "paper_slip_bps": _opt_num(mean_is, 3),
-                            "sim_slip_bps": None,
-                            "slip_drift_bps": None,
-                            "fill_rate_drift": None,
-                            "stop_trigger_drift": None,
-                            "pnl_drift_bps": _opt_num(mean_m60, 3),
-                            "parity_within_2x": bool(
-                                mean_is is not None and abs(float(mean_is)) <= 16.0
-                            ),
-                        }
+                with _open_trusted_paper_duckdb(MANIFEST_DIR, f"paper_lane_{lane}.duckdb") as (
+                    con,
+                    _db_path,
+                ):
+                    is_clean, has_acct_col = _duckdb_table_is_paper_clean(
+                        con, "paper_tca_fills", lane_label
                     )
+                    if not is_clean:
+                        continue
+                    clauses: list[str] = []
+                    params: list[Any] = []
+                    if sym_f:
+                        clauses.append("upper(symbol) = ?")
+                        params.append(sym_f)
+                    if leg_f:
+                        clauses.append("upper(side) IN (?, ?)")
+                        params.extend(["BUY", "LONG"] if leg_f == "LONG" else ["SELL", "SHORT"])
+                    if has_acct_col:
+                        clauses.append(
+                            "(account IS NULL OR trim(CAST(account AS VARCHAR)) = '' "
+                            "OR upper(trim(CAST(account AS VARCHAR))) = ?)"
+                        )
+                        params.append(lane_label)
+                    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+                    cur = con.execute(
+                        f"""
+                        SELECT
+                            upper(symbol) AS sym,
+                            upper(side) AS side,
+                            upper(session) AS sess,
+                            upper(protective_stop_mode) AS mode,
+                            COUNT(*) AS fills,
+                            SUM(
+                            CAST(filled_qty AS DOUBLE) * CAST(fill_price AS DOUBLE)
+                        ) AS notional,
+                            AVG(CAST(implementation_shortfall_bps AS DOUBLE)) AS mean_is,
+                            AVG(CAST(markout_60s_bps AS DOUBLE)) AS mean_m60
+                        FROM paper_tca_fills
+                        {where_sql}
+                        GROUP BY 1, 2, 3, 4
+                        ORDER BY fills DESC
+                        LIMIT 100
+                        """,  # noqa: S608
+                        params,
+                    )
+                    for sym, side, sess, mode, fills, notional, mean_is, mean_m60 in cur.fetchall():
+                        rows.append(
+                            {
+                                "source": f"DUCKDB_{lane.upper()}",
+                                "symbol": str(sym or ""),
+                                "leg": str(side or ""),
+                                "session_bucket": str(sess or ""),
+                                "order_type": str(mode or ""),
+                                "paper_orders": None,
+                                "paper_fills": int(fills or 0),
+                                "sim_fills": None,
+                                "notional_usd": _opt_num(notional, 2),
+                                "paper_slip_bps": _opt_num(mean_is, 3),
+                                "sim_slip_bps": None,
+                                "slip_drift_bps": None,
+                                "fill_rate_drift": None,
+                                "stop_trigger_drift": None,
+                                "pnl_drift_bps": _opt_num(mean_m60, 3),
+                                "parity_within_2x": bool(
+                                    mean_is is not None and abs(float(mean_is)) <= 16.0
+                                ),
+                            }
+                        )
             except _DUCKDB_ERRORS:
                 pass
-            finally:
-                if con is not None:
-                    with contextlib.suppress(*_DUCKDB_ERRORS):
-                        con.close()
 
     if not rows:
         rows.append(
@@ -6873,59 +7017,55 @@ def persymbol_trailing_live_protection(symbol: str = "NVDA") -> list[dict[str, A
     sym_f = _norm_filter(symbol)
     cal_trail: dict[str, dict[str, Any]] = {}
     cal_prof: dict[str, dict[str, Any]] = {}
-    cal_db = MANIFEST_DIR / "historical_extreme_mover_calibration.duckdb"
-    if duckdb is not None and cal_db.is_file():
-        con = None
+    if duckdb is not None:
         try:
-            con = duckdb.connect(str(cal_db), read_only=True)
-            where_sql = "WHERE upper(symbol) = ?" if sym_f else ""
-            params = [sym_f] if sym_f else []
-            cur = con.execute(
-                f"""
-                SELECT upper(symbol), category, archetype, preferred_side, natr_pct,
-                       rth_min_trailing_pct, premarket_min_trailing_pct,
-                       afterhours_min_trailing_pct, overnight_min_trailing_pct
-                FROM latest_per_symbol_min_trailing {where_sql}
-                """,  # noqa: S608
-                params,
-            )
-            for row in cur.fetchall():
-                cal_trail[str(row[0])] = {
-                    "category": row[1],
-                    "archetype": row[2],
-                    "preferred_side": row[3],
-                    "natr_pct": _opt_num(row[4], 5),
-                    "rth_min_trailing_pct": _opt_num(row[5], 5),
-                    "premarket_min_trailing_pct": _opt_num(row[6], 5),
-                    "afterhours_min_trailing_pct": _opt_num(row[7], 5),
-                    "overnight_min_trailing_pct": _opt_num(row[8], 5),
-                }
-            cur = con.execute(
-                f"""
-                SELECT upper(symbol), primary_bar_interval, confirmation_bar_interval,
-                       r_lock_preset, adaptive_breakeven_trigger_pct,
-                       fast_sell_non_noise_reversal_pct,
-                       spread_bps, ultra_liquid_tier
-                FROM latest_per_symbol_indicator_profiles {where_sql}
-                """,  # noqa: S608
-                params,
-            )
-            for row in cur.fetchall():
-                cal_prof[str(row[0])] = {
-                    "primary_bar": row[1],
-                    "confirm_bar": row[2],
-                    "r_lock_preset": row[3],
-                    "be_trigger_pct": _opt_num(row[4], 5),
-                    "fast_sell_pct": _opt_num(row[5], 5),
-                    "spread_bps": _opt_num(row[6], 2),
-                    "ultra_liquid_tier": row[7],
-                }
+            with _open_trusted_paper_duckdb(
+                MANIFEST_DIR, "historical_extreme_mover_calibration.duckdb"
+            ) as (con, _cal_path):
+                where_sql = "WHERE upper(symbol) = ?" if sym_f else ""
+                params = [sym_f] if sym_f else []
+                cur = con.execute(
+                    f"""
+                    SELECT upper(symbol), category, archetype, preferred_side, natr_pct,
+                           rth_min_trailing_pct, premarket_min_trailing_pct,
+                           afterhours_min_trailing_pct, overnight_min_trailing_pct
+                    FROM latest_per_symbol_min_trailing {where_sql}
+                    """,  # noqa: S608
+                    params,
+                )
+                for row in cur.fetchall():
+                    cal_trail[str(row[0])] = {
+                        "category": row[1],
+                        "archetype": row[2],
+                        "preferred_side": row[3],
+                        "natr_pct": _opt_num(row[4], 5),
+                        "rth_min_trailing_pct": _opt_num(row[5], 5),
+                        "premarket_min_trailing_pct": _opt_num(row[6], 5),
+                        "afterhours_min_trailing_pct": _opt_num(row[7], 5),
+                        "overnight_min_trailing_pct": _opt_num(row[8], 5),
+                    }
+                cur = con.execute(
+                    f"""
+                    SELECT upper(symbol), primary_bar_interval, confirmation_bar_interval,
+                           r_lock_preset, adaptive_breakeven_trigger_pct,
+                           fast_sell_non_noise_reversal_pct,
+                           spread_bps, ultra_liquid_tier
+                    FROM latest_per_symbol_indicator_profiles {where_sql}
+                    """,  # noqa: S608
+                    params,
+                )
+                for row in cur.fetchall():
+                    cal_prof[str(row[0])] = {
+                        "primary_bar": row[1],
+                        "confirm_bar": row[2],
+                        "r_lock_preset": row[3],
+                        "be_trigger_pct": _opt_num(row[4], 5),
+                        "fast_sell_pct": _opt_num(row[5], 5),
+                        "spread_bps": _opt_num(row[6], 2),
+                        "ultra_liquid_tier": row[7],
+                    }
         except _DUCKDB_ERRORS:
             pass
-        finally:
-            if con is not None:
-                with contextlib.suppress(*_DUCKDB_ERRORS):
-                    con.close()
 
     live_by_sym, raw = _raw_telemetry()
     exec_doc, _ = _read_evidence(MANIFEST_DIR / _EXECUTION)
@@ -9915,10 +10055,22 @@ def _filter_valid_nyse_dates(raw_dates: set[str]) -> set[str]:
         return set()
 
 
+def _canonical_num_token(val: Any) -> str:
+    if val is None or isinstance(val, bool):
+        return ""
+    try:
+        d = Decimal(str(val).strip())
+    except (InvalidOperation, ValueError):
+        return str(val).strip()
+    if not d.is_finite():
+        return ""
+    return format(d.normalize(), "f")
+
+
 def _extract_record_nyse_sessions(
     records: list[Any], track: str | None = None
-) -> tuple[int, int, bool]:
-    """Count validated NYSE sessions & mature alerts from real-SIP non-holdout records."""
+) -> tuple[int, int, bool, list[dict[str, Any]], int]:
+    """Extract deduplicated valid NYSE sessions, mature records & track total."""
     from zoneinfo import ZoneInfo
 
     ny_tz = ZoneInfo("America/New_York")
@@ -9928,25 +10080,32 @@ def _extract_record_nyse_sessions(
         "POST_INCENTIVE_CHASE_TRAP",
         "FALSE_ALARM_NOISE",
     }
-    candidate_dates: list[str] = []
+    candidate_items: list[tuple[str, dict[str, Any]]] = []
     seen_event_keys: set[tuple[str, ...]] = set()
+    seen_total_keys: set[tuple[str, ...]] = set()
     holdout_touched = False
     malformed_mature = False
     date_only_pat = re.compile(r"\d{4}-\d{2}-\d{2}")
     for rec in records:
         if not isinstance(rec, dict):
             continue
-        # Dual UTC + ET holdout scan on all timestamp fields (including stop_exit_ts_utc).
+        # P1-13: Fail closed on holdout dates AND malformed/naive supplied exit/eval timestamps.
         for ts_key in (
             "alert_ts_utc",
             "signal_ts_utc",
             "eval_ts_utc",
             "stop_exit_ts_utc",
+            "exit_ts_utc",
+            "entry_ts_utc",
             "horizon_end_utc",
             "closed_at_utc",
             "session_date",
         ):
+            if ts_key not in rec or rec.get(ts_key) is None:
+                continue
             raw_v = rec.get(ts_key)
+            if isinstance(raw_v, str) and not raw_v.strip():
+                continue
             dt_chk = _parse_utc_iso(raw_v)
             if dt_chk is not None:
                 if (
@@ -9958,16 +10117,36 @@ def _extract_record_nyse_sessions(
                 try:
                     d_chk = datetime.strptime(raw_v.strip(), "%Y-%m-%d").date()
                 except ValueError:
+                    malformed_mature = True
+                    holdout_touched = True
                     d_chk = None
                 if d_chk is not None and _NYSE_HOLDOUT_START <= d_chk <= _NYSE_HOLDOUT_END:
                     holdout_touched = True
+            else:
+                malformed_mature = True
+                holdout_touched = True
         if track is not None and rec.get("track") != track:
             continue
         cls_val = str(rec.get("classification") or "").strip().upper()
-        if cls_val not in valid_classes:
-            continue
         raw_ts = rec.get("alert_ts_utc") or rec.get("session_date")
         dt_val = _parse_utc_iso(raw_ts)
+        ts_norm = dt_val.isoformat() if dt_val is not None else str(raw_ts or "").strip()
+        aid = str(rec.get("alert_id") or rec.get("event_id") or "").strip()
+        ev_key: tuple[str, ...] = (
+            ("ID", str(rec.get("track") or ""), aid)
+            if aid
+            else (
+                "TS",
+                str(rec.get("track") or ""),
+                str(rec.get("symbol") or "").strip().upper(),
+                ts_norm,
+                cls_val,
+                _canonical_num_token(rec.get("net_bps")),
+            )
+        )
+        seen_total_keys.add(ev_key)
+        if cls_val not in valid_classes:
+            continue
         if dt_val is not None:
             utc_d = dt_val.date()
             ny_d = dt_val.astimezone(ny_tz).date()
@@ -9992,26 +10171,57 @@ def _extract_record_nyse_sessions(
         else:
             malformed_mature = True
             continue
-        # P1-12: Deduplicate repeated alert observations before maturity counting.
-        aid = str(rec.get("alert_id") or rec.get("event_id") or "").strip()
-        if aid:
-            ev_key: tuple[str, ...] = ("ID", str(rec.get("track") or ""), aid)
-        else:
-            ev_key = (
-                "TS",
-                str(rec.get("track") or ""),
-                str(rec.get("symbol") or "").strip().upper(),
-                str(raw_ts).strip(),
-                cls_val,
-                str(rec.get("net_bps") or ""),
-            )
         if ev_key in seen_event_keys:
             continue
         seen_event_keys.add(ev_key)
-        candidate_dates.append(d_resolved)
-    valid_set = _filter_valid_nyse_dates(set(candidate_dates))
-    mature_n = 0 if malformed_mature else sum(1 for d_tok in candidate_dates if d_tok in valid_set)
-    return len(valid_set), mature_n, holdout_touched
+        candidate_items.append((d_resolved, rec))
+    valid_set = _filter_valid_nyse_dates({d_tok for d_tok, _ in candidate_items})
+    dedup_mature = (
+        [] if malformed_mature else [rec for d_tok, rec in candidate_items if d_tok in valid_set]
+    )
+    return len(valid_set), len(dedup_mature), holdout_touched, dedup_mature, len(seen_total_keys)
+
+
+def _has_verified_real_sip_provenance(prov_raw: Any, alert_doc: Mapping[str, Any]) -> bool:
+    """Validate structured, affirmative real-SIP provenance (never naive 'SIP' substring)."""
+    if alert_doc.get("sip") is False or alert_doc.get("real_sip") is False:
+        return False
+    bad_tokens = (
+        "NON_SIP",
+        "NO_SIP",
+        "NOT_SIP",
+        "SYNTHETIC",
+        "REPLAY",
+        "MOCK",
+        "FAKE",
+        "SIMULATED",
+    )
+    sip_tok_re = re.compile(
+        r"(?:^|[^A-Z0-9_])(?:ALPACA_)?(?:REAL_|POLYGON_)?SIP(?:_NBBO)?(?:$|[^A-Z0-9_])"
+    )
+    found_positive = False
+
+    def _walk(node: Any) -> bool:
+        nonlocal found_positive
+        if isinstance(node, Mapping):
+            if node.get("sip") is False or node.get("real_sip") is False:
+                return False
+            if node.get("sip") is True or node.get("real_sip") is True:
+                found_positive = True
+            return all(_walk(v) for v in node.values())
+        if isinstance(node, list):
+            return all(_walk(item) for item in node)
+        if isinstance(node, str):
+            up = node.strip().upper()
+            if any(tok in up for tok in bad_tokens):
+                return False
+            if sip_tok_re.search(up):
+                found_positive = True
+        return True
+
+    if not prov_raw or not _walk(prov_raw):
+        return False
+    return found_positive
 
 
 def _raw_opt_float(val: Any) -> float | None:
@@ -10046,6 +10256,7 @@ def _extract_alert_after_maturity() -> str:
             return f"0/20 NYSE sessions (alert_after {read_err.lower()}, optuna_locked)"
         return "0/20 NYSE sessions (alert_after manifest absent, optuna_locked)"
 
+    alert_env = alert_doc.get("environment")
     if (
         ("paper_only" in alert_doc and alert_doc.get("paper_only") is not True)
         or (
@@ -10053,17 +10264,15 @@ def _extract_alert_after_maturity() -> str:
             and alert_doc.get("live_execution_enabled") is not False
         )
         or ("order_eligible" in alert_doc and alert_doc.get("order_eligible") is not False)
+        or (alert_env is not None and str(alert_env).strip().upper() != "PAPER")
+        or _has_forbidden_mixed_or_live_keys(alert_doc)
         or _safe_int(alert_doc.get("holdout_rows_opened"), 0) != 0
     ):
         return "0/20 NYSE sessions (graded=0, optuna_locked)"
 
     prov_raw = alert_doc.get("source_provenance")
+    has_real_sip = _has_verified_real_sip_provenance(prov_raw, alert_doc)
     prov_txt = json.dumps(prov_raw or "").upper()
-    has_real_sip = (
-        bool(prov_raw)
-        and "SIP" in prov_txt
-        and not any(tok in prov_txt for tok in ("SYNTHETIC", "REPLAY", "MOCK", "FAKE", "SIMULATED"))
-    )
     if any(tok in prov_txt for tok in ("SYNTHETIC", "REPLAY", "MOCK", "FAKE")):
         return "0/20 NYSE sessions (graded=0, optuna_locked)"
 
@@ -10074,7 +10283,7 @@ def _extract_alert_after_maturity() -> str:
     records = _as_list(alert_doc.get("records"))
     if not records and isinstance(alert_doc.get("rows"), list):
         records = _as_list(alert_doc.get("rows"))
-    _, _, any_rec_holdout = _extract_record_nyse_sessions(records)
+    _, _, any_rec_holdout, _, _ = _extract_record_nyse_sessions(records)
 
     def _eval_track_gate(
         *,
@@ -10139,14 +10348,20 @@ def _extract_alert_after_maturity() -> str:
         for tk in track_keys:
             tsig = _as_dict(by_track_signals.get(tk))
             tgrp = _as_dict(by_track.get(tk))
-            rec_sess, rec_mat, tk_holdout = _extract_record_nyse_sessions(records, track=tk)
+            rec_sess, rec_mat, tk_holdout, dedup_tk_recs, tk_total_dedup = (
+                _extract_record_nyse_sessions(records, track=tk)
+            )
             sess_rep = _opt_int(tsig.get("nyse_sessions_observed"))
             mat_rep = _opt_int(
                 _first_non_none(tsig.get("usable_denominator"), tgrp.get("usable_denominator"))
             )
             req_sess = max(req_sess_global, _opt_int(tsig.get("min_nyse_sessions")) or 20)
-            # P1-11: Strict track isolation — never borrow portfolio-level PBO/DSR/SPA/coverage.
-            cov_ratio = _raw_opt_float(tsig.get("coverage_ratio"))
+            # P1-11 & P1-12: Strict track isolation + empirical coverage against dedup track total.
+            rep_cov = _raw_opt_float(tsig.get("coverage_ratio"))
+            emp_cov = (rec_mat / tk_total_dedup) if tk_total_dedup > 0 else None
+            cov_ratio = (
+                min(rep_cov, emp_cov) if (rep_cov is not None and emp_cov is not None) else rep_cov
+            )
             pbo = _raw_opt_float(tsig.get("cpcv_pbo"))
             dsr = _raw_opt_float(
                 _first_non_none(
@@ -10162,20 +10377,8 @@ def _extract_alert_after_maturity() -> str:
                     tsig.get("hansen_spa_p"),
                 )
             )
-            # P1-12 / ADR-0056 §98: positive net expectancy & monotonic objective check per track.
-            tk_net_vals = [
-                _raw_opt_float(r.get("net_bps"))
-                for r in records
-                if isinstance(r, dict)
-                and r.get("track") == tk
-                and str(r.get("classification") or "").strip().upper()
-                in {
-                    "TRUE_EARLY_META_TREND",
-                    "EXTENDED_ENTRY_WINNER",
-                    "POST_INCENTIVE_CHASE_TRAP",
-                    "FALSE_ALARM_NOISE",
-                }
-            ]
+            # P1-11 & P1-12 / ADR-0056 §98: dedup track mean_net + canonical monotonic objective.
+            tk_net_vals = [_raw_opt_float(r.get("net_bps")) for r in dedup_tk_recs]
             tk_mean_net = (
                 sum(v for v in tk_net_vals if v is not None) / len(tk_net_vals)
                 if tk_net_vals and all(v is not None for v in tk_net_vals)
@@ -10190,17 +10393,19 @@ def _extract_alert_after_maturity() -> str:
             )
             rep_obj = _raw_opt_float(
                 _first_non_none(
+                    tsig.get("monotonic_optuna_objective_bps"),
                     tsig.get("monotonic_objective_bps"),
                     tsig.get("optuna_objective_bps"),
+                    tgrp.get("monotonic_optuna_objective_bps"),
                     tgrp.get("monotonic_objective_bps"),
                 )
             )
             exp_bad: list[str] = []
             if tk_mean_net is None or tk_mean_net <= 0.0:
                 exp_bad.append("NON_POSITIVE_TRACK_NET_EXPECTANCY")
-            if rep_exp is not None and rep_exp <= 0.0:
+            if rep_exp is None or rep_exp <= 0.0:
                 exp_bad.append("NON_POSITIVE_REPORTED_NET_EXPECTANCY")
-            if rep_obj is not None and rep_obj <= 0.0:
+            if rep_obj is None or rep_obj <= 0.0:
                 exp_bad.append("NON_POSITIVE_MONOTONIC_OBJECTIVE")
             refusals = (
                 [r for r in _as_list(tsig.get("optuna_refusal_reasons")) if r]
@@ -10262,18 +10467,61 @@ def _extract_alert_after_maturity() -> str:
         for tk, ts_val in track_summaries.items():
             if not isinstance(ts_val, dict):
                 continue
-            tk_sess, tk_mat, tk_holdout = _extract_record_nyse_sessions(records, track=str(tk))
+            tk_sess, tk_mat, tk_holdout, dedup_ts_recs, ts_total_dedup = (
+                _extract_record_nyse_sessions(records, track=str(tk))
+            )
             s_rep = _opt_int(ts_val.get("nyse_sessions_observed"))
             g_rep = _opt_int(
                 _first_non_none(ts_val.get("usable_denominator"), ts_val.get("graded_count"))
             )
-            cov_ratio = _raw_opt_float(ts_val.get("coverage_ratio"))
+            rep_cov = _raw_opt_float(ts_val.get("coverage_ratio"))
+            emp_cov = (tk_mat / ts_total_dedup) if ts_total_dedup > 0 else None
+            cov_ratio = (
+                min(rep_cov, emp_cov) if (rep_cov is not None and emp_cov is not None) else rep_cov
+            )
             pbo = _raw_opt_float(ts_val.get("cpcv_pbo"))
-            dsr = _raw_opt_float(_first_non_none(ts_val.get("dsr"), ts_val.get("oos_dsr")))
-            spa_p = _raw_opt_float(_first_non_none(ts_val.get("spa_p"), ts_val.get("spa_p_value")))
-            refusals = [
-                r for r in _as_list(ts_val.get("optuna_refusal_reasons")) if r
-            ] + port_ref_fb
+            dsr = _raw_opt_float(
+                _first_non_none(
+                    ts_val.get("dsr"),
+                    ts_val.get("oos_dsr"),
+                    ts_val.get("deflated_sharpe_ratio"),
+                )
+            )
+            spa_p = _raw_opt_float(
+                _first_non_none(
+                    ts_val.get("spa_p"),
+                    ts_val.get("spa_p_value"),
+                    ts_val.get("hansen_spa_p"),
+                )
+            )
+            ts_net_vals = [_raw_opt_float(r.get("net_bps")) for r in dedup_ts_recs]
+            ts_mean_net = (
+                sum(v for v in ts_net_vals if v is not None) / len(ts_net_vals)
+                if ts_net_vals and all(v is not None for v in ts_net_vals)
+                else None
+            )
+            ts_rep_exp = _raw_opt_float(
+                _first_non_none(ts_val.get("mean_net_bps"), ts_val.get("net_expectancy_bps"))
+            )
+            ts_rep_obj = _raw_opt_float(
+                _first_non_none(
+                    ts_val.get("monotonic_optuna_objective_bps"),
+                    ts_val.get("monotonic_objective_bps"),
+                    ts_val.get("optuna_objective_bps"),
+                )
+            )
+            ts_exp_bad: list[str] = []
+            if ts_mean_net is None or ts_mean_net <= 0.0:
+                ts_exp_bad.append("NON_POSITIVE_TRACK_NET_EXPECTANCY")
+            if ts_rep_exp is None or ts_rep_exp <= 0.0:
+                ts_exp_bad.append("NON_POSITIVE_REPORTED_NET_EXPECTANCY")
+            if ts_rep_obj is None or ts_rep_obj <= 0.0:
+                ts_exp_bad.append("NON_POSITIVE_MONOTONIC_OBJECTIVE")
+            refusals = (
+                [r for r in _as_list(ts_val.get("optuna_refusal_reasons")) if r]
+                + port_ref_fb
+                + ts_exp_bad
+            )
             sess_n, grad_n, elig = _eval_track_gate(
                 sessions_reported=s_rep,
                 mature_reported=g_rep,
@@ -10303,7 +10551,7 @@ def _extract_alert_after_maturity() -> str:
             gate_lbl = "optuna_eligible" if elig else "optuna_locked"
             return f"{sess_n}/{req_s} NYSE sessions (graded={grad_n}, {gate_lbl})"
 
-    rec_sess, rec_mat, rec_holdout = _extract_record_nyse_sessions(records)
+    rec_sess, rec_mat, rec_holdout, _, _ = _extract_record_nyse_sessions(records)
     cohort = _as_dict(alert_doc.get("cohort_summary"))
     sess_rep = _opt_int(
         _first_non_none(
@@ -10548,7 +10796,7 @@ def _validate_paper_lane_metrics(
     if acct_id is not None:
         if "LIVE" in str(acct_id).upper():
             return None, "UNVERIFIED_PROVENANCE"
-        if account == "IBKR_DU_4002" and not re.fullmatch(r"DU[0-9]{4,}", str(acct_id)):
+        if account == "IBKR_DU_4002" and not re.fullmatch(r"DU[A-Z0-9]{4,}", str(acct_id)):
             return None, "UNVERIFIED_PROVENANCE"
     return raw, None
 
@@ -10559,13 +10807,16 @@ def _validate_ibkr_paper_doc(
     """Validate IBKR DU paper identity, flags, and freshness before publishing."""
     if not ibkr_doc:
         return "MISSING"
+    ibkr_env = ibkr_doc.get("environment")
+    ibkr_aid_s = str(ibkr_doc.get("account_id") or "")
     if (
         ibkr_doc.get("paper_only") is not True
         or ibkr_doc.get("live_execution_enabled") is not False
         or ibkr_doc.get("order_eligible", False) is not False
-        or ibkr_doc.get("environment", "PAPER") != "PAPER"
+        or (ibkr_env is not None and str(ibkr_env).strip().upper() != "PAPER")
         or ibkr_doc.get("account_alias") != "IBKR_DU_4002"
-        or not re.fullmatch(r"DU[0-9]{4,}", str(ibkr_doc.get("account_id") or ""))
+        or "LIVE" in ibkr_aid_s.upper()
+        or not re.fullmatch(r"DU[A-Z0-9]{4,}", ibkr_aid_s)
     ):
         return "UNVERIFIED_PROVENANCE"
     if not _fresh(ibkr_doc, now, True):
@@ -10615,9 +10866,11 @@ def _account_adverse_gap(
     if account == "IBKR_DU_4002" and ibkr:
         ibkr_stamp = _report_time(ibkr, "BROKER", now, True, issues)
         if ibkr_stamp is not None:
+            ibkr_aid = str(ibkr.get("account_id") or "")
             if (
                 ibkr.get("account_alias") == "IBKR_DU_4002"
-                and re.fullmatch(r"DU[0-9]{4,}", str(ibkr.get("account_id") or ""))
+                and "LIVE" not in ibkr_aid.upper()
+                and re.fullmatch(r"DU[A-Z0-9]{4,}", ibkr_aid)
                 and (broker_metrics or {}).get("account_id", ibkr.get("account_id"))
                 == ibkr.get("account_id")
             ):
@@ -10734,7 +10987,10 @@ def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str,
             and (
                 exe_doc.get("paper_only") is not True
                 or exe_doc.get("live_execution_enabled") is not False
-                or exe_doc.get("environment") != "PAPER"
+                or (
+                    exe_doc.get("environment") is not None
+                    and str(exe_doc.get("environment")).strip().upper() != "PAPER"
+                )
                 or _has_forbidden_mixed_or_live_keys(exe_doc)
             )
         )
@@ -10744,7 +11000,10 @@ def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str,
             and (
                 cov_doc.get("paper_only") is not True
                 or cov_doc.get("live_execution_enabled", False) is not False
-                or cov_doc.get("environment") != "PAPER"
+                or (
+                    cov_doc.get("environment") is not None
+                    and str(cov_doc.get("environment")).strip().upper() != "PAPER"
+                )
                 or _has_forbidden_mixed_or_live_keys(cov_doc)
             )
         )
@@ -10754,7 +11013,10 @@ def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str,
             and (
                 auto_doc.get("paper_only") is not True
                 or auto_doc.get("live_execution_enabled") is not False
-                or auto_doc.get("environment") != "PAPER"
+                or (
+                    auto_doc.get("environment") is not None
+                    and str(auto_doc.get("environment")).strip().upper() != "PAPER"
+                )
                 or _has_forbidden_mixed_or_live_keys(auto_doc)
             )
         )
@@ -10879,11 +11141,11 @@ def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str,
         adverse_gap, adverse_obs_utc, adverse_issues = _account_adverse_gap(
             cov_doc if (cov_err is None and not cov_live_tainted) else {},
             exe_doc if (exe_err is None and not exe_live_tainted) else {},
-            ibkr_doc if (is_ibkr and ibkr_err is None) else {},
+            ibkr_doc if (is_ibkr and acct_ibkr_err is None) else {},
             account=account,
             now=now,
             issues=issues,
-            broker_metrics=valid_metrics,
+            broker_metrics=lane_metrics,
         )
 
         # Evaluate full certification using segregated per-account evidence
@@ -10924,8 +11186,18 @@ def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str,
             and (not is_ibkr or acct_ibkr_err == "MISSING")
         )
 
-        if provenance_bad:
+        # P1-02: Any plane mismatch or invalid broker identity rejects certification.
+        has_plane_or_id_issue = any(
+            iss.endswith("_PLANE_MISMATCH") or iss == "BROKER_INVALID_IDENTITY"
+            for iss in adverse_issues
+        )
+        if is_ibkr and acct_ibkr_err in _bad_errs:
+            adverse_gap = None
+            adverse_obs_utc = None
+        if provenance_bad or has_plane_or_id_issue:
             prot_status = "UNVERIFIED_PROVENANCE"
+            if cert_reason is None:
+                cert_reason = "UNVERIFIED_PROVENANCE"
             hold_cause = lane_err or acct_ibkr_err or "UNVERIFIED_PROVENANCE"
         elif all_absent:
             prot_status = "MANIFEST_UNAVAILABLE"
@@ -10973,9 +11245,8 @@ def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str,
             "protection_status": prot_status,
             "protection_reason": cert_reason,
             "realized_pnl_completeness_verified": (
-                bool(valid_metrics.get("realized_pnl_completeness_verified"))
+                valid_metrics.get("realized_pnl_completeness_verified") is True
                 if valid_metrics is not None
-                and "realized_pnl_completeness_verified" in valid_metrics
                 else False
             ),
             "adverse_unprotected_shares": float(adverse_gap) if adverse_gap is not None else None,
@@ -11130,7 +11401,8 @@ def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str,
                 account="IBKR_DU_4002",
                 strategy_variant="IBKR SMART 24/5 & Overnight Short-Capable Paper Lane",
                 risk_profile=(
-                    "RTH STOP_LIMIT | OVERNIGHT SYNTHETIC_SUPERVISOR_COLLARED_LIMIT "
+                    "RTH STOP_MARKET (NATIVE_OTO_STOP_MARKET) | PRE/AFTER STOP_LIMIT | "
+                    "OVERNIGHT SYNTHETIC_SUPERVISOR_COLLARED_LIMIT "
                     "(no resting stop, 50bp collar, <=1.00% stop) | 3,000 rpm (300 exit)"
                 ),
                 sourced_upstreams=_select_lane_upstreams(

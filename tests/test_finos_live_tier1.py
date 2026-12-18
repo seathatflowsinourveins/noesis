@@ -2225,6 +2225,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     assert by_lane["L04"]["jev_shadow_status"] == "NOT_DESIGNATED"
     assert by_lane["L05"]["equity_usd"] == 995380.06
     assert by_lane["L05"]["protection_status"] == "PROTECTED"
+    assert "RTH STOP_MARKET (NATIVE_OTO_STOP_MARKET)" in by_lane["L05"]["risk_stop_profile"]
     assert by_lane["L06"]["disposition"] == "KEEP_HARD_LOCKED"
     assert by_lane["L06"]["protection_status"] == "KEEP_HARD_LOCKED"
     assert by_lane["L06"]["equity_usd"] is None
@@ -2262,6 +2263,8 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
         probed_urls.append(url_str)
         if "/api/health" in url_str:
             return _FakeResp(b'{"database":"ok","version":"13.3.3"}')
+        if "/api/studies" in url_str:
+            return _FakeResp(b'{"study_summaries":[]}')
         if "/openapi.json" in url_str:
             return _FakeResp(b'{"openapi":"3.1.0","info":{"title":"OpenBB"}}')
         return _FakeResp(b"mlflow optuna dagster duckdb inspect finos allure zensical tearsheet")
@@ -5585,6 +5588,189 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     assert "JEV Paper Shadow" not in l04_row["active_strategy_variant"]
     assert l04_row["jev_shadow_status"] == "NOT_DESIGNATED"
 
+    # Round 4 regressions (P1-02/03/04/05/07/10/11/12/13 & P2-02/03):
+    # a) P1-04 unstamped staged_tv_presets & parity strata rejected
+    tv_pack_r4 = manifests / "tv_sota_pack"
+    tv_pack_r4.mkdir(parents=True, exist_ok=True)
+    (tv_pack_r4 / "staged_tv_presets.json").write_text(
+        json.dumps({"presets": [{"alert_id": "unstamped-1", "symbol": "NVDA"}]}), encoding="utf-8"
+    )
+    staged_rows = client.get("/tier0/tv-half-auto-tickets").json()
+    assert all(r.get("alert_id") != "unstamped-1" for r in staged_rows)
+    (manifests / "tca_parity_reconciliation_manifest.json").write_text(
+        json.dumps({"strata": [{"symbol": "UNST", "leg": "LONG"}]}), encoding="utf-8"
+    )
+    assert all(
+        r.get("symbol") != "UNST" for r in client.get("/tier0/persymbol-tca-parity-strata").json()
+    )
+    # P1-02: LIVE coverage row rejects PROTECTED & IBKR identity mismatch rejects IBKR adverse gap
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    _cov_p = manifests / "lossless_coverage_manifest.json"
+    _cov_live_row = json.loads(_cov_p.read_text(encoding="utf-8"))
+    _cov_live_row["share_protection_table"] = [
+        {
+            "account": "ALPACA_PA1",
+            "symbol": "NVDA",
+            "side": "LONG",
+            "environment": "LIVE",
+            "paper_only": False,
+            "whole_shares": 1,
+            "natively_protected_shares": 1,
+            "synthetically_supervised_shares": 0,
+            "unprotected_shares_count": 0,
+            "fractional_unprotected_qty": "0",
+            "qty": 1,
+            "resting_stop_shares": 1,
+            "orders_readable": True,
+            "mode": "NATIVE_BROKER_STOP",
+        }
+    ]
+    _cov_p.write_text(json.dumps(_cov_live_row), encoding="utf-8")
+    _l02_live_cov = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L02"}).json()[0]
+    assert _l02_live_cov["protection_status"] == "UNVERIFIED_PROVENANCE"
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    _ibkr_p2 = manifests / "ibkr_du_4002_live_automation_status.json"
+    _ibkr_bad_id = json.loads(_ibkr_p2.read_text(encoding="utf-8"))
+    _ibkr_bad_id["account_id"] = "DU999999"
+    _ibkr_bad_id["unprotected_shares_count"] = 5
+    _ibkr_p2.write_text(json.dumps(_ibkr_bad_id), encoding="utf-8")
+    _l05_bad_id = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L05"}).json()[0]
+    assert _l05_bad_id["protection_status"] == "UNVERIFIED_PROVENANCE"
+    assert _l05_bad_id["adverse_unprotected_shares"] is None
+
+    # b) P1-05 prewall H111 dossier marked LIVE rejected in TCA scoreboard
+    (manifests / "prewall_h111_falsification_dossier.json").write_text(
+        json.dumps(
+            {
+                "environment": "LIVE",
+                "paper_only": False,
+                "l1_queue_markout": {
+                    "LONG": {"passive_filled": 5, "n_slices_evaluated": 10, "mean_markout_bps": 9.0}
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    tca_rows = client.get("/tier0/sim-vs-paper-tca-reconciliation").json()
+    assert not any("H111" in str(r.get("venue_or_model")) for r in tca_rows)
+    (manifests / "prewall_h111_falsification_dossier.json").unlink()
+
+    # c) P1-07 DuckDB row isolation rejects ALPACA_LIVE1 inside paper_lane_pa1.duckdb
+    import duckdb as _ddb
+
+    pa1_db = manifests / "paper_lane_pa1.duckdb"
+    with _ddb.connect(str(pa1_db)) as _con:
+        _con.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, side VARCHAR, "
+            "session VARCHAR, protective_stop_mode VARCHAR, filled_qty DOUBLE, "
+            "fill_price DOUBLE, implementation_shortfall_bps DOUBLE, "
+            "total_net_cost_bps DOUBLE, markout_60s_bps DOUBLE)"
+        )
+        _con.execute(
+            "INSERT INTO paper_tca_fills VALUES "
+            "('ALPACA_LIVE1','NVDA','BUY','RTH','STOP_MARKET',1,100.0,1.0,1.0,2.0)"
+        )
+    assert not any(
+        r.get("leg_or_lane") == "ALPACA_PA1"
+        for r in client.get("/tier0/sim-vs-paper-tca-reconciliation").json()
+    )
+    assert not any(
+        r.get("source") == "DUCKDB_PA1"
+        for r in client.get("/tier0/persymbol-tca-parity-strata").json()
+    )
+    pa1_db.unlink()
+
+    # d) P1-10/11/12/13 Optuna SIP provenance, canonical monotonic_optuna_objective_bps,
+    #    coverage vs pending rows, dedup formatting, and malformed/exit holdout timestamps
+    for bad_prov in ({"source": "IEX", "sip": False}, {"source": "NON_SIP"}):
+        assert "optuna_locked" in _write_alert_doc(
+            {
+                "schema_version": "tier0.alert-after-performance.v1",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+                "holdout_rows_opened": 0,
+                "source_provenance": bad_prov,
+                "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+                "compounding_tuning_signals": full_ok_signals,
+                "records": base_records,
+            }
+        )
+    neg_obj_sig = json.loads(json.dumps(full_ok_signals))
+    neg_obj_sig["by_track_signals"]["TRACK_1_TECHNICAL_SECTOR_MID_LARGE"][
+        "monotonic_optuna_objective_bps"
+    ] = -5.0
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP"},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": neg_obj_sig,
+            "records": base_records,
+        }
+    )
+    pending_70 = [
+        {
+            "track": "TRACK_1_TECHNICAL_SECTOR_MID_LARGE",
+            "symbol": f"PND{i}",
+            "alert_ts_utc": "2026-09-01T15:00:00Z",
+            "classification": "PENDING_OUTCOME",
+        }
+        for i in range(70)
+    ]
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP"},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": [*base_records, *pending_70],
+        }
+    )
+    garb_recs = json.loads(json.dumps(base_records))
+    garb_recs[0]["stop_exit_ts_utc"] = "2026-10-05T15:00:00Zgarbage"
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP"},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": garb_recs,
+        }
+    )
+
+    # e) P2-02 bool("false") -> False & P2-03 null-IS fallback -> within_envelope=None
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    perf_str_bool = json.loads(
+        (manifests / "paper_lanes_only_performance_manifest.json").read_text(encoding="utf-8")
+    )
+    perf_str_bool["per_lane"]["ALPACA_PA1"]["realized_pnl_completeness_verified"] = "false"
+    perf_summ = perf_str_bool.setdefault("summary", {})
+    perf_summ["tca_fills_count"] = 3
+    perf_summ["tca_is_sample_count"] = 0
+    perf_summ["mean_is_bps"] = 0.0
+    (manifests / "paper_lanes_only_performance_manifest.json").write_text(
+        json.dumps(perf_str_bool), encoding="utf-8"
+    )
+    l02_chk = client.get("/tier0/all-lanes-provenance", params={"lane_id": "L02"}).json()[0]
+    assert l02_chk["realized_pnl_completeness_verified"] is False
+    fb_tca_rows = client.get("/tier0/sim-vs-paper-tca-reconciliation").json()
+    fb_row = next(r for r in fb_tca_rows if r.get("plane") == "PAPER_TCA_FALLBACK")
+    assert fb_row["within_envelope"] is None
+    assert fb_row["mean_is_bps"] is None
+
 
 def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
     monkeypatch: pytest.MonkeyPatch,
@@ -5627,7 +5813,7 @@ def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
         if ":13000/" in url or ":18010/" in url or ":17575/" in url:
             return _StubResp(200, b"<html>wrong service</html>", url)
         if ":18080/" in url:
-            return _StubResp(200, b"<html>optuna</html>", "https://evil.invalid/login")
+            return _StubResp(200, b'{"study_summaries":[]}', "https://evil.invalid/login")
         if ":18793/test-reports/allure/" in url:
             return _StubResp(302, b"", url, headers={"Location": "http://127.0.0.1:9999/hijack"})
         if ":15000/" in url:
@@ -5671,6 +5857,33 @@ def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
             '{"openapi":"3.1.0","info":{"title":"OtherAPI"}}',
             None,
             ("openapi", "openbb"),
+        )
+        is False
+    )
+    assert (
+        main._match_portal_identity(
+            "OpenBB Official ODP API (Apache-2.0)",
+            "[]",
+            None,
+            ("openapi", "openbb"),
+        )
+        is False
+    )
+    assert (
+        main._match_portal_identity(
+            "Optuna Unified Dashboard",
+            '{"study_summaries":[]}',
+            None,
+            ("optuna",),
+        )
+        is True
+    )
+    assert (
+        main._match_portal_identity(
+            "Optuna Unified Dashboard",
+            "<html>Optuna unavailable</html>",
+            None,
+            ("optuna",),
         )
         is False
     )

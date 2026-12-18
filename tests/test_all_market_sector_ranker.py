@@ -1173,6 +1173,10 @@ def _assert_paper_apps_mounted_widgets_never_read_live_or_mixed_sources(
         .get("columnsDefs", [])
     )
     assert any(c.get("field") == "protection_status" and not c.get("hide") for c in col_defs)
+    assert any(c.get("field") == "adverse_observed_at_utc" and not c.get("hide") for c in col_defs)
+    assert any(
+        c.get("field") == "adverse_unverified_reasons" and not c.get("hide") for c in col_defs
+    )
     assert any(c.get("hide") is True for c in col_defs)
     for wid in mounted_ids:
         spec = widgets[wid]

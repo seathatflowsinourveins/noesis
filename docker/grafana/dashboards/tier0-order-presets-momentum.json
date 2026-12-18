@@ -882,7 +882,7 @@
               },
               {
                 "id": "decimals",
-                "value": 1
+                "value": 6
               },
               {
                 "id": "custom.axisPlacement",
@@ -956,6 +956,10 @@
                   "mode": "fixed",
                   "fixedColor": "#F87171"
                 }
+              },
+              {
+                "id": "decimals",
+                "value": 7
               }
             ]
           }
@@ -967,7 +971,7 @@
           "placement": "bottom",
           "showLegend": true,
           "calcs": [
-            "lastNotNull"
+            "last"
           ]
         },
         "tooltip": {

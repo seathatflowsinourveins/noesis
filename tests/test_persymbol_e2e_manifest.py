@@ -1922,10 +1922,17 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
     # P2-3: Panel 8 autoscales above 100 (no max=100 saturation)
     assert "max" not in ord_panels[8]["fieldConfig"]["defaults"]
 
-    # P1-6: Panel 11 distinguishes Ext-Hrs Order History Ratio from Broker Cover Ratio
+    # P1-6 & P1-08: Panel 11 distinguishes ratios, preserves micro decimals, and uses calc 'last'
     p11_legends = {t.get("legendFormat") for t in ord_panels[11]["targets"]}
     assert "Ext-Hrs Order History Ratio" in p11_legends
     assert "Broker Cover Ratio" in p11_legends
+    assert "Broker Unprotected Shares" in p11_legends
+    assert ord_panels[11]["options"]["legend"]["calcs"] == ["last"]
+    p11_ovs = {ov["matcher"]["options"]: dict(ov["properties"]) for ov in []}
+    for ov in ord_panels[11]["fieldConfig"]["overrides"]:
+        p11_ovs[ov["matcher"]["options"]] = {pr["id"]: pr["value"] for pr in ov["properties"]}
+    assert p11_ovs["Broker Cover Ratio"]["decimals"] >= 5
+    assert p11_ovs["Broker Unprotected Shares"]["decimals"] >= 6
     assert "tier0_paper_farm_broker_protected_shares_ratio" in json.dumps(ord_panels[11]["targets"])
 
     # Verify performance.py emits physically isolated pure-PAPER projection, batch epoch, and NaN
@@ -2434,3 +2441,149 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
         ("AMD", "A", 120.0),
         ("SMCI", "A", 160.0),
     ]
+
+    # Round 4 P1-01/03/04/14 & P2-03 regressions:
+    # 1) P1-01: IBKR position_shares_total=10 with zero native/managed/unprot MUST fail closed
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.lossless-coverage.v1",
+                "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "complete": True,
+                "position_shares_total": 0,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": 0.0,
+                "all_shares_protected": True,
+                "accounts_not_read": [],
+                "orders_unreadable_accounts": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_dt.isoformat(),
+                "unprotected_shares_count_at_utc": now_dt.isoformat(),
+                "submitter_telemetry_copied": False,
+                "environment": "PAPER",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "account_alias": "IBKR_DU_4002",
+                "account_id": "DUT999001",
+                "native_submitter_wired": True,
+                "position_shares_total": 10,
+                "native_covered_shares": 0,
+                "enforceable_managed_covered_shares": 0,
+                "unprotected_shares_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    r_inconsistent, _ = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert math.isnan(r_inconsistent)
+
+    # 2) P1-04: empty valid exec active_positions must NOT fall through to LIVE coord_doc
+    (manifests / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_dt.isoformat(),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "active_positions": [],
+            }
+        ),
+        encoding="utf-8",
+    )
+    pack_dir_r4 = manifests / "tv_sota_pack"
+    pack_dir_r4.mkdir(parents=True, exist_ok=True)
+    (pack_dir_r4 / "tv_engine_coordination_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_dt.isoformat(),
+                "paper_only": False,
+                "live_execution_enabled": True,
+                "active_positions": [
+                    {
+                        "symbol": "SPY",
+                        "account": "ALPACA_PA1",
+                        "paper_only": True,
+                        "live_execution_enabled": False,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_empty_pos = agg.aggregate(now_utc=now_dt)
+    assert m_empty_pos["tv_half_auto"]["active_trailed_positions"] == []
+    (pack_dir_r4 / "tv_engine_coordination_manifest.json").unlink()
+    (manifests / "paper_farm_execution_status.json").unlink()
+
+    # 3) P1-14: missing price_observed_at_utc rejects bar_close_utc; 16 fresh symbols keep counts
+    (manifests / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_dt.isoformat(),
+                "entries": [
+                    {
+                        "symbol": "NOOBS",
+                        "calibrated_category": "PREMARKET_CATALYST_LEADER",
+                        "session": "RTH",
+                        "score": 180.0,
+                        "rvol": 5.0,
+                        "bar_close_utc": now_dt.isoformat(),
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_no_obs = agg.aggregate(now_utc=now_dt)
+    assert m_no_obs["tv_half_auto"]["momentum_movers"] == []
+    assert m_no_obs["tv_half_auto"]["momentum_stale"] is True
+
+    entries_16 = [
+        {
+            "symbol": f"SYM{i:02d}",
+            "calibrated_category": "PREMARKET_CATALYST_LEADER" if i == 15 else "OTHER",
+            "session": "RTH",
+            "score": 190.0 if i == 15 else float(50 + i),
+            "rvol": 4.0,
+            "price_observed_at_utc": (
+                now_dt - timedelta(seconds=(1 if i == 15 else 2 + i))
+            ).isoformat(),
+        }
+        for i in range(16)
+    ]
+    (manifests / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps({"generated_at_utc": now_dt.isoformat(), "entries": entries_16}),
+        encoding="utf-8",
+    )
+    m_16 = agg.aggregate(now_utc=now_dt)
+    assert len(m_16["tv_half_auto"]["momentum_movers"]) == 15
+    assert m_16["tv_half_auto"]["momentum_movers"][0]["symbol"] == "SYM15"
+    assert m_16["tv_half_auto"]["momentum_ignition_count"] == 1
+    (manifests / "live_whole_market_movers_manifest.json").unlink()
+
+    # 4) P2-03: 3 fills with NULL IS -> tca_is_sample_count=0, mean_is_bps=None
+    null_is_db = manifests / "paper_lane_pa1.duckdb"
+    with duckdb.connect(str(null_is_db)) as conn:
+        conn.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, side VARCHAR, "
+            "filled_qty DOUBLE, fill_price DOUBLE, implementation_shortfall_bps DOUBLE, "
+            "total_net_cost_bps DOUBLE, markout_60s_bps DOUBLE)"
+        )
+        conn.execute(
+            "INSERT INTO paper_tca_fills VALUES "
+            "('ALPACA_PA1','NVDA','BUY',1,100.0,NULL,NULL,NULL),"
+            "('ALPACA_PA1','AMD','BUY',1,100.0,NULL,NULL,NULL),"
+            "('ALPACA_PA1','SOXL','BUY',1,50.0,NULL,NULL,NULL)"
+        )
+    m_null_is = agg.aggregate(now_utc=now_dt)
+    assert m_null_is["summary"]["tca_fills_count"] == 3
+    assert m_null_is["summary"]["tca_is_sample_count"] == 0
+    assert m_null_is["summary"]["mean_is_bps"] is None
+    null_is_db.unlink()
