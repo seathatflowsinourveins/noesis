@@ -10,6 +10,7 @@ All adapters enforce:
 from __future__ import annotations
 
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -257,6 +258,21 @@ _MACRO_COMPONENT_WEIGHTS: dict[str, float] = {
 
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+_ATTR_MISSING = object()
+
+
+def _ns_to_utc_iso_exact(ts_ns: int) -> str:
+    """Format exact integer UTC epoch nanoseconds into ISO-8601 preserving sub-us ns."""
+    sec, sub_ns = divmod(ts_ns, 1_000_000_000)
+    dt = _EPOCH_UTC + timedelta(seconds=sec)
+    base = (
+        f"{dt.year:04d}-{dt.month:02d}-{dt.day:02d}T{dt.hour:02d}:{dt.minute:02d}:{dt.second:02d}"
+    )
+    if sub_ns == 0:
+        return f"{base}+00:00"
+    if sub_ns % 1_000 == 0:
+        return f"{base}.{sub_ns // 1_000:06d}+00:00"
+    return f"{base}.{sub_ns:09d}+00:00"
 
 
 def _ns_to_utc_dt(ts_ns: int) -> datetime:
@@ -907,7 +923,12 @@ def load_ipo_schedule(
             else CatalystDirection.NEUTRAL,
             impact_score=Decimal("74.00") if form_val in {"424B4", "EFFECT"} else Decimal("60.00"),
             binary_risk_flag=False,
-            metadata={"cik": cik_val, "form": form_val, "filed": filed_str},
+            metadata={
+                "cik": cik_val,
+                "form": form_val,
+                "filed": filed_str,
+                "accepted": _ns_to_utc_iso_exact(known_ns),
+            },
             citation=citation,
         )
 
@@ -1284,6 +1305,7 @@ def load_sec_catalyst_schedule(
                 "cik": int(row["cik"]),
                 "form": form,
                 "filed": filed,
+                "accepted": _ns_to_utc_iso_exact(known_ns),
                 "items": items_raw,
                 "accession_number": acc_no,
                 "file_number": file_no,
@@ -1470,14 +1492,19 @@ def _is_live_edgartools_filing(obj: Any) -> bool:
 
 
 def _safe_getattr_present(target: Any, attr_name: str) -> tuple[bool, Any, bool]:
-    """Read ``target.<attr_name>`` without leaking property exceptions.
+    """Read ``target.<attr_name>`` without leaking property/descriptor exceptions.
 
-    Returns ``(is_present, value, read_failed)`` where ``AttributeError`` means absent,
-    and any other exception from a descriptor/property signals a fail-closed read failure.
+    Returns ``(is_present, value, read_failed)``. Checks ``inspect.getattr_static`` first so
+    a declared ``@property``/descriptor whose getter raises ``AttributeError`` is treated as
+    a fail-closed read failure ``(True, None, True)``, NEVER as absent.
     """
+    is_declared = inspect.getattr_static(target, attr_name, _ATTR_MISSING) is not _ATTR_MISSING
     try:
         return True, getattr(target, attr_name), False
-    except AttributeError:
+    except AttributeError as exc:
+        if is_declared:
+            logger.debug("Declared SEC filing attr %s raised AttributeError: %s", attr_name, exc)
+            return True, None, True
         return False, None, False
     except Exception as exc:  # fail closed on edgartools ParsingError / getter ValueError
         logger.debug("Unreadable SEC filing timestamp attr %s: %s", attr_name, exc)
@@ -1914,10 +1941,37 @@ def _extract_filing_fields(
             )
         )
     ):
+        # Preserve already-materialized __dict__ items/text only (zero descriptor/network I/O)
+        # so unverified 8-K dilution/adverse filings still trigger fail-closed protection.
+        safe_dict = vars(raw) if hasattr(raw, "__dict__") else {}
+        backing_safe_dict = (
+            vars(backing) if backing is not None and hasattr(backing, "__dict__") else {}
+        )
+        early_items = (
+            _normalize_8k_items(safe_dict.get("items"))
+            if "items" in safe_dict
+            else (
+                _normalize_8k_items(backing_safe_dict.get("items"))
+                if "items" in backing_safe_dict
+                else ()
+            )
+        )
+        early_text = " ".join(
+            val.strip()
+            for src_d in (safe_dict, backing_safe_dict)
+            for val in (
+                src_d.get("headline"),
+                src_d.get("title"),
+                src_d.get("summary"),
+                src_d.get("description"),
+                src_d.get("text"),
+            )
+            if isinstance(val, str) and val.strip()
+        )
         return {
             "symbol": sym,
             "form": form,
-            "items": (),
+            "items": early_items,
             "filing_ns": ts_ns,
             "filing_dt": ts_dt,
             "acceptance_ns": accept_ns,
@@ -1926,7 +1980,7 @@ def _extract_filing_fields(
             "timestamp_precision": precision,
             "accession": accession,
             "file_number": file_number,
-            "text": "",
+            "text": early_text,
         }
 
     is_live_edgar_obj = _is_live_edgartools_filing(raw) or (
@@ -2299,6 +2353,30 @@ def classify_edgar_dilution_and_catalyst_risk(
 
     pit_filings: list[dict[str, Any]] = []
     seen_records: dict[tuple[str, int, str, str, tuple[str, ...]], dict[str, Any]] = {}
+    unverified_dilution_risk_records: list[dict[str, Any]] = []
+
+    def _is_unverified_dilution_or_adverse_risk(record: Mapping[str, Any]) -> bool:
+        r_form = str(record.get("form") or "").strip().upper()
+        if not r_form:
+            return True
+        if (
+            r_form in _TOXIC_OFFERING_FORMS
+            or r_form in _SHELF_DILUTION_FORMS
+            or r_form in _DEBT_SHELF_CANDIDATE_FORMS
+            or r_form in _DELISTING_SEC_FORMS
+        ):
+            return True
+        if r_form.startswith("8-K"):
+            r_items = set(record.get("items") or ())
+            r_text = str(record.get("text") or "")
+            if (
+                (r_items & _DILUTIVE_8K_ITEMS)
+                or (r_items & _ADVERSE_8K_ITEMS)
+                or bool(r_text and _DILUTIVE_OFFERING_TEXT_RE.search(r_text))
+                or bool(r_text and _ADVERSE_CATALYST_RE.search(r_text))
+            ):
+                return True
+        return False
 
     for raw in raw_filings:
         rec = _extract_filing_fields(
@@ -2328,6 +2406,8 @@ def classify_edgar_dilution_and_catalyst_risk(
             or rw_missing_accept
         ):
             excluded_unverified_timestamp_count += 1
+            if _is_unverified_dilution_or_adverse_risk(rec):
+                unverified_dilution_risk_records.append(rec)
             continue
         if eff_known_ns > trigger_ns:
             if rec["timestamp_precision"] == "date_only_conservative_eod":
@@ -2356,20 +2436,15 @@ def classify_edgar_dilution_and_catalyst_risk(
             cover = _read_debt_shelf_cover_text(raw)
             if cover:
                 rec["text"] = f"{rec['text']} {cover}".strip()
+        rec["_texts"] = [str(rec.get("text") or "")]
         existing = seen_records.get(dedup_key)
         if existing is not None:
-            # Merge duplicate text deterministically & order-invariantly so a benign 8-K
-            # before an ATM-offering 8-K with identical metadata never drops the dilution veto.
-            parts = existing.setdefault("_merged_texts", [])
-            if not parts:
-                old_text = str(existing.get("text") or "").strip()
-                if old_text:
-                    parts.append(old_text)
-            new_text = str(rec.get("text") or "").strip()
-            if new_text and new_text not in parts:
-                parts.append(new_text)
-                parts.sort()
-                existing["text"] = " ".join(parts)
+            # Keep each duplicate filing's text separate (never concatenate across record
+            # boundaries so cross-record phrases cannot fabricate debt exemptions while
+            # order-invariant `any()`/`all()` preserves every dilution/adverse veto!).
+            existing.setdefault("_texts", [str(existing.get("text") or "")]).append(
+                str(rec.get("text") or "")
+            )
             continue
         seen_records[dedup_key] = rec
         pit_filings.append(rec)
@@ -2406,9 +2481,9 @@ def classify_edgar_dilution_and_catalyst_risk(
         items: tuple[str, ...] = rec["items"]
         filing_ns = int(rec["filing_ns"])
         filing_iso = rec["filing_dt"].isoformat()
-        text = rec["text"]
-        has_dilutive_text = bool(text and _DILUTIVE_OFFERING_TEXT_RE.search(text))
-        has_adverse_text = bool(text and _ADVERSE_CATALYST_RE.search(text))
+        texts: list[str] = list(rec.get("_texts") or [str(rec.get("text") or "")])
+        has_dilutive_text = any(bool(t and _DILUTIVE_OFFERING_TEXT_RE.search(t)) for t in texts)
+        has_adverse_text = any(bool(t and _ADVERSE_CATALYST_RE.search(t)) for t in texts)
 
         base_sig = {
             "form": form,
@@ -2420,8 +2495,10 @@ def classify_edgar_dilution_and_catalyst_risk(
             "timestamp_precision": rec["timestamp_precision"],
         }
 
-        if form in _DEBT_SHELF_CANDIDATE_FORMS and _is_verified_non_convertible_debt_shelf(
-            form=form, text=text
+        if (
+            form in _DEBT_SHELF_CANDIDATE_FORMS
+            and bool(texts)
+            and all(_is_verified_non_convertible_debt_shelf(form=form, text=t) for t in texts)
         ):
             candidate_debt_shelf_signals.append(
                 {**base_sig, "classification": f"NON_DILUTIVE_DEBT_SHELF_{_slug(form)}"}
@@ -2568,6 +2645,18 @@ def classify_edgar_dilution_and_catalyst_risk(
         block_chase = True
         dilution_risk_score = Decimal("0.00")
         auto_leverage_cap = Decimal("0.25")
+    elif unverified_dilution_risk_records:
+        # Fail closed when a shelf/toxic/adverse/unknown-form filing failed timestamp
+        # verification: never discard dilution risk behind an 8-K as CATALYST_CONFIRMED!
+        risk_tier = "UNVERIFIED_DILUTION_RISK_BLOCK"
+        action = "VETO_CHASE_UNVERIFIED_DILUTION"
+        block_chase = True
+        catalyst_confirmed = False
+        dilution_risk_score = Decimal("80.00")
+        auto_leverage_cap = Decimal("0.25")
+        reason_codes.add("UNVERIFIED_DILUTION_FILING_FAIL_CLOSED")
+        if catalyst_signals:
+            reason_codes.add("MIXED_CATALYST_OVERRIDDEN_BY_UNVERIFIED_DILUTION")
     elif catalyst_signals:
         risk_tier = "CATALYST_CONFIRMED"
         action = "ALLOW_IGNITION_CATALYST"
