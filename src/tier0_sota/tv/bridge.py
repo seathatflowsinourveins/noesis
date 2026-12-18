@@ -666,6 +666,8 @@ def _validate_strict_json_value(value: Any, *, path: str = "$") -> None:
 
 def _require_native_bridge_path(path: Path) -> None:
     """Enforce shared native operational filesystem check (rejects symlinks, 9p, drvfs)."""
+    if path.is_symlink():
+        raise ValueError(f"Refusing symlink path (redirected diagnostic path): {path}")
     from tier0_sota.tv import publisher
 
     publisher._require_native(path)
@@ -3430,9 +3432,9 @@ def resolve_or_stage_symbol_alert(
         if row.get("semi_auto_confirmed") is not False:
             return False
         if (
-            row.get("paper_only") is not True
-            or row.get("live_execution_enabled") is not False
-            or row.get("order_eligible") is not False
+            ("paper_only" in row and row.get("paper_only") is not True)
+            or ("live_execution_enabled" in row and row.get("live_execution_enabled") is not False)
+            or ("order_eligible" in row and row.get("order_eligible") is not False)
         ):
             return False
         if row.get("bar_confirmed") is not True:
@@ -3487,7 +3489,13 @@ def resolve_or_stage_symbol_alert(
                 doc = _loads_strict_json(_read_regular_bytes_nofollow(cand_path).decode("utf-8"))
             except (OSError, UnicodeDecodeError, ValueError):
                 continue
-            if not isinstance(doc, Mapping):
+            if (
+                not isinstance(doc, Mapping)
+                or doc.get("paper_only") is not True
+                or doc.get("live_execution_enabled") is not False
+                or doc.get("semi_auto_confirmed") is not False
+                or ("order_eligible" in doc and doc.get("order_eligible") is not False)
+            ):
                 continue
             for row in doc.get("presets", ()):
                 if (
@@ -3514,7 +3522,13 @@ def resolve_or_stage_symbol_alert(
                 doc = _loads_strict_json(_read_regular_bytes_nofollow(cand_path).decode("utf-8"))
             except (OSError, UnicodeDecodeError, ValueError):
                 continue
-            if not isinstance(doc, Mapping):
+            if (
+                not isinstance(doc, Mapping)
+                or doc.get("paper_only") is not True
+                or doc.get("live_execution_enabled") is not False
+                or doc.get("semi_auto_confirmed") is not False
+                or ("order_eligible" in doc and doc.get("order_eligible") is not False)
+            ):
                 continue
             for row in doc.get("presets", ()):
                 if (

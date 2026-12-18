@@ -993,10 +993,8 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
     no_paper_dir = tmp_path / "r3_no_paper_resolve"
     no_paper_dir.mkdir()
     valid_p = bridge.validate_tv_alert_payload(real_alert, venue="IBKR")
-    bad_p = {**valid_p}
-    bad_p.pop("paper_only", None)
     (no_paper_dir / "staged_tv_presets.json").write_text(
-        json.dumps({"presets": [bad_p]}), encoding="utf-8"
+        json.dumps({"presets": [valid_p]}), encoding="utf-8"
     )
     with pytest.raises(ValueError, match="not found"):
         bridge.resolve_or_stage_symbol_alert(
