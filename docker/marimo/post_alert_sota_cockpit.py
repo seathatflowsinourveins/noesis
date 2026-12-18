@@ -40,18 +40,30 @@ def _():
         format_ranker_display_df,
     )
 
-    raw_data_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
-    data_root = Path(raw_data_root) if raw_data_root else None
-    snapshot = build_cockpit_snapshot(data_root=data_root, repo_root=repo_root)
+    refresh_btn = mo.ui.run_button(label="Refresh Snapshot")
     return (
         TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
         TRACK_2_SMALL_CAP_EARLY_EXTREME,
+        build_cockpit_snapshot,
         filter_early_mover_ranker_df,
         format_ranker_display_df,
         mo,
+        os,
         pl,
-        snapshot,
+        refresh_btn,
+        repo_root,
     )
+
+
+@app.cell
+def _(build_cockpit_snapshot, os, refresh_btn, repo_root):
+    from pathlib import Path as _Path
+
+    _ = refresh_btn.value
+    raw_data_root = os.environ.get("TIER0_DATA_ROOT", "").strip()
+    data_root = _Path(raw_data_root) if raw_data_root else None
+    snapshot = build_cockpit_snapshot(data_root=data_root, repo_root=repo_root)
+    return (snapshot,)
 
 
 @app.cell
@@ -59,6 +71,7 @@ def _(
     TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
     TRACK_2_SMALL_CAP_EARLY_EXTREME,
     mo,
+    refresh_btn,
     snapshot,
 ):
     _safety = snapshot.safety
@@ -123,6 +136,11 @@ def _(
         if _safety.tv_audit_db_present
         else "UNAVAILABLE"
     )
+    _prot_exp_txt = (
+        f"Expires: {_safety.protection_expires_at_utc[:19]}Z"
+        if _safety.protection_expires_at_utc
+        else "Expires: UNVERIFIED"
+    )
 
     kpi_grid = mo.vstack(
         [
@@ -137,7 +155,9 @@ def _(
                     mo.stat(
                         value=_prot_val,
                         label="Native Stop Coverage",
-                        caption=f"Unprotected: {_unprot_txt} | Staged: {_staged_txt}",
+                        caption=(
+                            f"Unprotected: {_unprot_txt} | Staged: {_staged_txt} | {_prot_exp_txt}"
+                        ),
                         bordered=True,
                     ),
                 ],
@@ -194,7 +214,7 @@ def _(
     )
 
     toolbar = mo.hstack(
-        [track_picker, hide_chase_switch, symbol_search],
+        [track_picker, hide_chase_switch, symbol_search, refresh_btn],
         justify="start",
         align="end",
         gap=1.25,
@@ -282,19 +302,39 @@ def _(
     ]
     _track_summary_df = pl.DataFrame(_track_rows)
 
-    _all_insufficient = all(
-        tp.promotion_gate_status == "INSUFFICIENT_SAMPLE" for tp in snapshot.track_progress
-    )
-    _gate_callout = mo.callout(
-        mo.plain_text(
+    _cleared_tracks = [
+        tp.track
+        for tp in snapshot.track_progress
+        if tp.promotion_clearance_status == "PAPER_PROMOTION_ELIGIBLE"
+    ]
+    _ab_tracks = [
+        tp.track
+        for tp in snapshot.track_progress
+        if tp.promotion_gate_status == "ELIGIBLE_FOR_AB_EVALUATION"
+    ]
+    if _cleared_tracks:
+        _gate_txt = (
+            "PROMOTION CLEARED (PAPER_PROMOTION_ELIGIBLE) for "
+            + ", ".join(_cleared_tracks)
+            + ": >=30 mature real-SIP outcomes, >=20 NYSE sessions, coverage>=0.60, "
+            "net_bps>0, obj>0, CPCV PBO<0.50, and DSR>=0.95."
+        )
+        _gate_kind = "success"
+    elif _ab_tracks:
+        _gate_txt = (
+            "RESEARCH A/B ELIGIBLE ONLY (PAPER_SHADOW_ONLY) for "
+            + ", ".join(_ab_tracks)
+            + ": threshold mutation stays locked until real-SIP + DSR>=0.95."
+        )
+        _gate_kind = "warn"
+    else:
+        _gate_txt = (
             "PROMOTION GATE FAIL-CLOSED (INSUFFICIENT_SAMPLE):\n"
             "Threshold mutation stays locked until >=30 mature real-SIP outcomes,\n"
-            ">=20 NYSE sessions, coverage>=0.80, net_bps>0, obj>0, and CPCV PBO<0.50."
-            if _all_insufficient
-            else "PROMOTION GATE ELIGIBLE: >=30 mature outcomes and >=20 NYSE sessions met."
-        ),
-        kind="warn" if _all_insufficient else "success",
-    )
+            ">=20 NYSE sessions, coverage>=0.60, net_bps>0, obj>0, CPCV PBO<0.50, and DSR>=0.95."
+        )
+        _gate_kind = "warn"
+    _gate_callout = mo.callout(mo.plain_text(_gate_txt), kind=_gate_kind)
 
     _view2_parts = [
         _gate_callout,
@@ -653,7 +693,7 @@ def _(
                         caption=(
                             f"i_show_card={str(not _pine.show_card_default_false).lower()} | "
                             f"i_plot_vwap={str(not _pine.plot_vwap_default_false).lower()} | "
-                            f"clean_status={_pine.clean_status_line} | 0 CDP"
+                            f"clean_status={_pine.clean_status_line} | 0 static CDP tokens"
                             if _pine_verified
                             else "Layout & companion flags UNVERIFIED (fail-closed)"
                         ),
@@ -690,7 +730,7 @@ def _(
             mo.plain_text(
                 "Direct SOTA Upstream Legacy Retirement & Institutional 2-Pane Scoreboard (#462)\n"
                 + (
-                    f"(22->0 custom blocks | 0 active CDP :9223 | {_pine.admitted_ta_pin} | "
+                    f"(22->0 custom blocks | 0 static CDP tokens | {_pine.admitted_ta_pin} | "
                     f"{_pine.loc} LOC)"
                     if _pine_verified
                     else "(Custom blocks & CDP verification: UNVERIFIED / AUDIT_DRIFT)"

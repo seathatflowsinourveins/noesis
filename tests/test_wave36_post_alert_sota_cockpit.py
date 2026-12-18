@@ -562,6 +562,7 @@ def test_empty_missing_and_corrupt_manifests_fail_closed_gracefully(tmp_path: Pa
     w82_companion_dir.mkdir(parents=True, exist_ok=True)
     w82_catalog_dir.mkdir(parents=True, exist_ok=True)
     _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(w82_companion_dir)
+    _assert_round7_p1_p2_remediations_and_fail_closed_invariants(tmp_path / "r7_fold")
     _assert_w82_tv_upstream_catalog_fail_closed_with_explicit_repo_root(w82_catalog_dir)
     _assert_w82_retirement_scoreboard_per_metric_ceilings_and_dynamic_alert_delta()
 
@@ -803,6 +804,10 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
                     "symbol": f"SYM{i:02d}",
                     "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
                     "classification": "TRUE_EARLY_META_TREND",
+                    "side": "BUY",
+                    "entry_price": 100.0,
+                    "net_bps": 12.5,
+                    "r_multiple": 1.2,
                     "alert_ts_utc": f"2026-12-16T14:{i:02d}:00Z",
                     "eval_ts_utc": f"2026-12-16T14:{i + 15:02d}:00Z",
                 }
@@ -823,6 +828,10 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
                     "symbol": f"CAL{i:02d}",
                     "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
                     "classification": "TRUE_EARLY_META_TREND",
+                    "side": "BUY",
+                    "entry_price": 100.0,
+                    "net_bps": 12.5,
+                    "r_multiple": 1.2,
                     "alert_ts_utc": f"2026-11-{(i % 20) + 1:02d}T15:00:00Z",
                     "eval_ts_utc": f"2026-11-{(i % 20) + 1:02d}T15:30:00Z",
                 }
@@ -865,6 +874,9 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
     twenty_nyse_days = sorted(cockpit._nyse_valid_days_set(2026, 2026))[:20]
     real_20d_doc = _seal_post_alert_doc(
         {
+            "source_provenance": {
+                "forward_snapshots_file": {"present": True, "source": "alpaca_sip"}
+            },
             "records": [
                 {
                     "symbol": f"NVDA{i:02d}",
@@ -993,6 +1005,9 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
                     "symbol": "NETR",
                     "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
                     "classification": "FALSE_ALARM_NOISE",
+                    "side": "BUY",
+                    "entry_price": 100.0,
+                    "net_bps": -10.0,
                     "alert_ts_utc": "2026-12-16T15:00:00Z",
                     "eval_ts_utc": "2026-12-16T15:30:00Z",
                     "r_multiple": -0.10,
@@ -1169,8 +1184,8 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
     with duckdb.connect(str(sim_db)) as conn:
         conn.execute("CREATE TABLE cpcv_folds (id INT)")
         conn.execute("INSERT INTO cpcv_folds VALUES (1), (2), (3)")
-        conn.execute("CREATE TABLE six_gate_verdicts (id INT)")
-        conn.execute("INSERT INTO six_gate_verdicts VALUES (1)")
+        conn.execute("CREATE TABLE six_gate_verdicts (id INT, passed BOOLEAN)")
+        conn.execute("INSERT INTO six_gate_verdicts VALUES (1, true)")
     snap_fb = cockpit.build_cockpit_snapshot(
         data_root=tmp_path / "fb", repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
     )
@@ -1221,7 +1236,10 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
     assert board["Runtime Plot Slots"]["reduction_delta"] == "-129 (-90.85%)"
     assert board["Custom Indicator Blocks"]["legacy_main"] == "22 custom blocks"
     assert "0 custom indicators" in board["Custom Indicator Blocks"]["direct_upstream_target"]
-    assert "0 active hooks" in board["CDP :9223 Browser Hooks"]["direct_upstream_target"]
+    assert (
+        "0 static CDP tokens in Pine (runtime not probed)"
+        in board["CDP :9223 Browser Hooks"]["direct_upstream_target"]
+    )
     assert (
         "2-Pane (>=65% Candles, <=1 VolDelta)"
         in (board["Live TV Layout 3 (#462)"]["direct_upstream_target"])
@@ -2070,7 +2088,7 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
                 },
             },
             None,
-            "unverified_protection:missing_lane_unprotected_count",
+            "unverified_protection:incomplete_or_invalid_lane_fields",
         ),
         (
             "string_false_all_prot",
@@ -2081,14 +2099,17 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
                     "IBKR_DU_4002": {
                         "paper_only": True,
                         "live_execution_enabled": False,
+                        "status_present": True,
+                        "worker_verified": True,
                         "ready": True,
+                        "tcp_reachable": True,
                         "unprotected_shares_count": 0,
                         "all_shares_protected": "false",
                     },
                 },
             },
             None,
-            "unverified_protection:invalid_lane_bool_type",
+            "unverified_protection:incomplete_or_invalid_lane_fields",
         ),
         (
             "entry_hold_held_true",
@@ -2231,7 +2252,11 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
     assert prog_mix[0].mature_n == 29
     assert prog_mix[0].promotion_gate_status == "INSUFFICIENT_SAMPLE"
     assert prog_mix[0].mean_net_bps == "10.00"
-    assert "FUTURE_EVAL" not in set(df_mix["symbol"].to_list())
+    assert prog_mix[0].pending_outcome == 1
+    fut_rows = [r for r in df_mix.to_dicts() if r["symbol"] == "FUTURE_EVAL"]
+    assert len(fut_rows) == 1
+    assert fut_rows[0]["classification"] == "PENDING_OUTCOME"
+    assert fut_rows[0]["net_bps"] is None and fut_rows[0]["r_multiple"] is None
 
     # 7. Midpoint shadow rejects wrong schema, inconsistent counts, and out-of-range fill rates
     assert (
@@ -2663,7 +2688,7 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
                         },
                     },
                 },
-                "unverified_protection:invalid_lane_bool_type",
+                "unverified_protection:incomplete_or_invalid_lane_fields",
             ),
             (
                 {
@@ -2676,7 +2701,7 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
                         },
                     },
                 },
-                "unverified_protection:invalid_lane_bool_type",
+                "unverified_protection:incomplete_or_invalid_lane_fields",
             ),
             (
                 {
@@ -2689,7 +2714,7 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
                         },
                     },
                 },
-                "unverified_protection:invalid_lane_bool_type",
+                "unverified_protection:incomplete_or_invalid_lane_fields",
             ),
         )
     ):
@@ -2850,10 +2875,12 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
         ),
         now_utc=FIXED_NOW_UTC,
     )
-    assert set(df_r5_r["symbol"].to_list()) == {"STOP1", "CONF1"}
+    assert set(df_r5_r["symbol"].to_list()) == {"STOP1", "CONF1", "SUB60"}
     r5_by_s = {r["symbol"]: r for r in df_r5_r.to_dicts()}
     assert r5_by_s["STOP1"]["r_multiple"] is None
     assert r5_by_s["CONF1"]["r_multiple"] is None
+    assert r5_by_s["SUB60"]["r_multiple"] is None
+    assert r5_by_s["SUB60"]["classification"] == "PENDING_OUTCOME"
 
     # P1-09..12 + P2-01: isolated witness Pine baseline + individual R5 mutations
     r5_base_dir = tmp_path / "r5_pine_base"
@@ -2884,13 +2911,22 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
         ),
         (
             "mtf_if_taint",
-            canon_pine
-            + "\nbool ok = true\nif not htf_agree_long\n"
-            + "    ok := false\nraw_ign_long := ok and raw_ign_long\n",
+            canon_pine.replace(
+                "bool raw_ign_long    = barstate.isconfirmed",
+                "bool mtf_if_ok = true\nif not htf_agree_long\n"
+                "    mtf_if_ok := false\n"
+                "bool raw_ign_long    = mtf_if_ok and barstate.isconfirmed",
+                1,
+            ),
         ),
         (
             "mtf_series_bool_decl",
-            canon_pine + "\nseries bool go_now = htf_agree_long\nearly_ign_long := go_now\n",
+            canon_pine.replace(
+                "bool early_ign_long  = raw_ign_long",
+                "series bool go_now = htf_agree_long\n"
+                "bool early_ign_long  = go_now and raw_ign_long",
+                1,
+            ),
         ),
         (
             "card_tbl_method_cell",
@@ -2945,6 +2981,8 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
             "track1_blocked_n": 20,
             "track2_evaluated_n": 10,
             "opt_in_disabled_n": 100,
+            "strict_fill_rate_pct": 50.0,
+            "at_or_through_fill_rate_pct": 60.0,
         },
         {
             "total_events": 100,
@@ -2952,12 +2990,15 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
             "track2_evaluated_n": 10,
             "strict_through_filled_n": 11,
             "strict_fill_rate_pct": 50.0,
+            "at_or_through_fill_rate_pct": 60.0,
         },
         {
             "total_events": 100,
             "track1_blocked_n": 90,
             "track2_evaluated_n": 10,
+            "strict_through_filled_n": 0,
             "at_or_through_filled_n": 0,
+            "strict_fill_rate_pct": 0.0,
             "at_or_through_fill_rate_pct": 60.0,
         },
         {
@@ -2966,6 +3007,7 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
             "track2_evaluated_n": 10,
             "strict_fill_rate_pct": 50.0,
             "strict_fill_rate_frac": 0.9,
+            "at_or_through_fill_rate_pct": 60.0,
         },
     ):
         assert (
@@ -3098,7 +3140,7 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
         now_utc=FIXED_NOW_UTC,
     )
     assert p_eval_gt[0].mature_n == 29
-    _, df_pend = cockpit.build_post_alert_progress(
+    pg_pend, df_pend = cockpit.build_post_alert_progress(
         _seal_post_alert_doc(
             {
                 "generated_at_utc": f"{r6_days[19].isoformat()}T15:30:00Z",
@@ -3106,17 +3148,19 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
                     _r6_rec(
                         0,
                         symbol="PENDING1",
-                        eval_ts_utc=f"{r6_days[19].isoformat()}T16:00:00Z",
-                        stop_exit_ts_utc=f"{r6_days[19].isoformat()}T16:00:00Z",
+                        eval_ts_utc=f"{r6_days[19].isoformat()}T15:40:00Z",
                     )
                 ],
             }
         ),
-        now_utc=datetime(2026, 1, 30, 15, 30, tzinfo=UTC),
+        now_utc=datetime(2026, 1, 30, 16, 0, tzinfo=UTC),
     )
-    if df_pend.height:
-        pend_row = df_pend.to_dicts()[0]
-        assert pend_row["net_bps"] is None and pend_row["r_multiple"] is None
+    assert df_pend.height == 1
+    assert pg_pend[0].pending_outcome == 1
+    assert pg_pend[0].mature_n == 0
+    pend_row = df_pend.to_dicts()[0]
+    assert pend_row["classification"] == "PENDING_OUTCOME"
+    assert pend_row["net_bps"] is None and pend_row["r_multiple"] is None
     p_hold, df_hold = cockpit.build_post_alert_progress(
         _seal_post_alert_doc(
             {
@@ -3158,10 +3202,26 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
             {
                 "records": [
                     _r6_rec(
-                        0, symbol="DD1", alert_id={"bad": 1}, entry_price="50.0", stop_price="49.00"
+                        0,
+                        symbol="DD1",
+                        alert_id="DUP_AID_1",
+                        entry_price="50.0",
+                        stop_price="49.00",
                     ),
-                    _r6_rec(0, symbol="DD1", entry_price="50.00", stop_price="49.0"),
-                    _r6_rec(0, symbol="DD1", entry_price="50.00", stop_price="48.50"),
+                    _r6_rec(
+                        0,
+                        symbol="DD1",
+                        alert_id="DUP_AID_1",
+                        entry_price="50.00",
+                        stop_price="49.0",
+                    ),
+                    _r6_rec(
+                        0,
+                        symbol="DD1",
+                        alert_id="DUP_AID_2",
+                        entry_price="50.00",
+                        stop_price="48.50",
+                    ),
                 ]
             }
         ),
@@ -3176,17 +3236,23 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
     r6_pine_muts = (
         (
             "switch_mtf_taint",
-            canon_pine
-            + "\nbool sw_sig = false\nswitch close > open\n"
-            + "    true => sw_sig := htf_agree_long\n"
-            + "raw_ign_long := raw_ign_long and sw_sig\n",
+            canon_pine.replace(
+                "bool raw_ign_long    = barstate.isconfirmed",
+                "bool sw_sig = false\nswitch close > open\n"
+                "    true => sw_sig := htf_agree_long\n"
+                "bool raw_ign_long    = sw_sig and barstate.isconfirmed",
+                1,
+            ),
         ),
         (
             "for_array_mtf_taint",
-            canon_pine
-            + "\nvar bool[] hist = array.new_bool()\nfor idx = 0 to 0\n"
-            + "    array.push(hist, htf_agree_long)\nbool arr_ok = array.get(hist, 0)\n"
-            + "raw_ign_long := raw_ign_long and arr_ok\n",
+            canon_pine.replace(
+                "bool raw_ign_long    = barstate.isconfirmed",
+                "var bool[] hist = array.new_bool()\nfor idx = 0 to 0\n"
+                "    array.push(hist, htf_agree_long)\nbool arr_ok = array.get(hist, 0)\n"
+                "bool raw_ign_long    = arr_ok and barstate.isconfirmed",
+                1,
+            ),
         ),
         (
             "cond_concat_1t",
@@ -3201,10 +3267,13 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
         ),
         (
             "cond_unknown_var_tf",
-            canon_pine
-            + '\nstring u_tf = input.string("5")\n'
-            + "float x_u = request.security(syminfo.tickerid, "
-            + 'close > open ? u_tf : "5", close[idx_htf])\n',
+            canon_pine.replace(
+                "string eff_htf_tf  = timeframe.isticks ? safe_htf_tf : "
+                "(timeframe.in_seconds(safe_htf_tf) >= timeframe.in_seconds(timeframe.period) "
+                "? safe_htf_tf : timeframe.period)",
+                'string u_tf = input.string("5")\nstring eff_htf_tf  = close > open ? u_tf : "5"',
+                1,
+            ),
         ),
         (
             "screener_const_one",
@@ -3253,11 +3322,14 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
             "track1_blocked_n": 4,
             "track2_evaluated_n": 12,
             "strict_through_fill_rate": 0.715,
+            "at_or_through_fill_rate_pct": 80.0,
         },
         {
             "total_events": 16,
             "track1_blocked_n": 4,
             "track2_evaluated_n": 12,
+            "strict_fill_rate_pct": 50.0,
+            "at_or_through_fill_rate_pct": 60.0,
             "mean_effective_rt_cost_bps": 18.84,
             "effective_rt_cost_bps": 22.00,
         },
@@ -3266,6 +3338,8 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
             "track1_blocked_n": 4,
             "track2_evaluated_n": 12,
             "strict_through_filled_n": 0,
+            "strict_fill_rate_pct": 0.0,
+            "at_or_through_fill_rate_pct": 0.0,
             "strict_filled_e0_mean_net_bps": 5.0,
         },
     ):
@@ -3521,3 +3595,374 @@ def _assert_w82_retirement_scoreboard_per_metric_ceilings_and_dynamic_alert_delt
     omitted_rows = {r["surface"]: r for r in omitted_board_df.to_dicts()}
     assert omitted_rows["Pine v6 Companion LOC"]["status"] == "AUDIT_DRIFT"
     assert omitted_rows["Live TV Layout 3 (#462)"]["status"] == "AUDIT_DRIFT"
+
+
+def _assert_round7_p1_p2_remediations_and_fail_closed_invariants(tmp_path: Path) -> None:
+    """Exhaustive Round 7 regression controls covering all 22 P1 and 6 P2 findings."""
+    companion_rel = Path("pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine")
+    canon_pine = (REPO_ROOT / companion_rel).read_text(encoding="utf-8")
+    canon_umap = (REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8")
+
+    def _mk_r7_root(
+        tag: str,
+        cov_doc: dict[str, Any] | None,
+        perf_doc: dict[str, Any] | None,
+        *,
+        with_sidecars: bool = True,
+    ) -> Path:
+        root = tmp_path / tag
+        manifests = root / "manifests"
+        manifests.mkdir(parents=True, exist_ok=True)
+        if cov_doc is not None:
+            cf = _write_json(manifests / "lossless_coverage_manifest.json", cov_doc)
+            if with_sidecars:
+                ch = hashlib.sha256(cf.read_bytes()).hexdigest()
+                cf.with_name(f"{cf.name}.sha256").write_text(f"{ch}  {cf.name}\n", encoding="utf-8")
+        if perf_doc is not None:
+            pdoc = dict(perf_doc)
+            if "payload_sha256" not in pdoc:
+                pdoc["payload_sha256"] = cockpit._compute_perf_payload_sha256(pdoc)
+            pf = _write_json(manifests / "paper_farm_live_performance_manifest.json", pdoc)
+            if with_sidecars:
+                ph = hashlib.sha256(pf.read_bytes()).hexdigest()
+                pf.with_name(f"{pf.name}.sha256").write_text(f"{ph}  {pf.name}\n", encoding="utf-8")
+        return root
+
+    base_perf, base_cov = _valid_perf_and_cov_dicts()
+
+    # P1-01 / P1-02: Missing worker_verified or all_shares_protected fails closed even when 0
+    for lbl, ov_perf, ov_cov in (
+        (
+            "ibkr_missing_worker_verified",
+            {
+                "per_lane": {
+                    **base_perf["per_lane"],
+                    "IBKR_DU_4002": {
+                        k: v
+                        for k, v in base_perf["per_lane"]["IBKR_DU_4002"].items()
+                        if k != "worker_verified"
+                    },
+                }
+            },
+            {},
+        ),
+        (
+            "ibkr_missing_status_present",
+            {
+                "per_lane": {
+                    **base_perf["per_lane"],
+                    "IBKR_DU_4002": {
+                        k: v
+                        for k, v in base_perf["per_lane"]["IBKR_DU_4002"].items()
+                        if k != "status_present"
+                    },
+                }
+            },
+            {},
+        ),
+        (
+            "cov_missing_all_prot",
+            {},
+            {k: v for k, v in base_cov.items() if k != "all_shares_protected"},
+        ),
+        (
+            "cov_pos_gt_native",
+            {},
+            {"positions_total": 3, "native_protected_positions": 2},
+        ),
+    ):
+        r_bad = _mk_r7_root(f"r7_{lbl}", ov_cov if ov_cov else base_cov, {**base_perf, **ov_perf})
+        s_bad = cockpit.build_cockpit_snapshot(
+            data_root=r_bad, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+        )
+        assert s_bad.safety.protection_verified is False, lbl
+        assert s_bad.safety.all_shares_protected is False, lbl
+
+    # P1-03 / P1-04: Cross-artifact timestamp drift >30s fails closed + expiry bound populated
+    r_valid = _mk_r7_root("r7_valid", base_cov, base_perf)
+    s_valid = cockpit.build_cockpit_snapshot(
+        data_root=r_valid, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert s_valid.safety.protection_verified is True
+    assert s_valid.safety.all_shares_protected is True
+    assert s_valid.safety.protection_expires_at_utc is not None
+    sb_rows = {r["surface"]: r for r in s_valid.upstream_retirement_scoreboard_df.to_dicts()}
+    assert (
+        sb_rows["CDP :9223 Browser Hooks"]["direct_upstream_target"]
+        == "0 static CDP tokens in Pine (runtime not probed)"
+    )
+    marimo_txt = MARIMO_APP.read_text(encoding="utf-8")
+    assert "coverage>=0.60" in marimo_txt and "DSR>=0.95" in marimo_txt
+
+    r_skew = _mk_r7_root(
+        "r7_skew_31s",
+        {**base_cov, "generated_at_utc": (FIXED_NOW_UTC - timedelta(seconds=31)).isoformat()},
+        base_perf,
+    )
+    s_skew = cockpit.build_cockpit_snapshot(
+        data_root=r_skew, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert s_skew.safety.protection_verified is False
+    assert "stale_or_invalid_lossless_coverage" in s_skew.safety.degraded_notices
+
+    # P1-21: Sidecar trailing junk / mismatched filename fails closed
+    r_bad_sc = _mk_r7_root("r7_bad_sc", base_cov, base_perf, with_sidecars=False)
+    pf_sc = r_bad_sc / "manifests" / "paper_farm_live_performance_manifest.json"
+    cf_sc = r_bad_sc / "manifests" / "lossless_coverage_manifest.json"
+    cf_sc.with_name(f"{cf_sc.name}.sha256").write_text(
+        f"{hashlib.sha256(cf_sc.read_bytes()).hexdigest()}  {cf_sc.name}\n", encoding="utf-8"
+    )
+    pf_sc.with_name(f"{pf_sc.name}.sha256").write_text(
+        f"{hashlib.sha256(pf_sc.read_bytes()).hexdigest()}  wrong_name.json\n", encoding="utf-8"
+    )
+    s_bad_sc = cockpit.build_cockpit_snapshot(
+        data_root=r_bad_sc, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert s_bad_sc.safety.protection_verified is False
+
+    # P1-05: Synthetic source stays PAPER_SHADOW_ONLY even with DSR; real SIP + DSR>=0.95 clears
+    r7_days = sorted(cockpit._nyse_valid_days_set(2026, 2026))[:20]
+
+    def _mk_20d_rec(i: int, **ov: Any) -> dict[str, Any]:
+        rec: dict[str, Any] = {
+            "symbol": f"R7T{i:02d}",
+            "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+            "classification": "TRUE_EARLY_META_TREND",
+            "side": "BUY",
+            "entry_price": 100.0,
+            "net_bps": 12.5,
+            "r_multiple": 1.2,
+            "alert_ts_utc": f"{r7_days[i % 20].isoformat()}T15:00:00Z",
+            "eval_ts_utc": f"{r7_days[i % 20].isoformat()}T15:30:00Z",
+        }
+        rec.update(ov)
+        return rec
+
+    recs_30 = [_mk_20d_rec(i) for i in range(30)]
+    doc_syn = _seal_post_alert_doc(
+        {
+            "source_provenance": {
+                "forward_snapshots_file": {"present": True, "source": "synthetic"}
+            },
+            "compounding_tuning_signals": {
+                "holdout_contaminated": False,
+                "cpcv_pbo": 0.20,
+                "optuna_ready": True,
+                "oos_dsr": 0.99,
+            },
+            "records": recs_30,
+        }
+    )
+    p_syn, _ = cockpit.build_post_alert_progress(doc_syn, now_utc=FIXED_NOW_UTC)
+    assert p_syn[0].real_sip_verified is False
+    assert p_syn[0].promotion_gate_status == "INSUFFICIENT_SAMPLE"
+    assert p_syn[0].promotion_clearance_status == "PAPER_SHADOW_ONLY"
+
+    doc_sip_nodsr = _seal_post_alert_doc(
+        {
+            "source_provenance": {
+                "forward_snapshots_file": {"present": True, "source": "alpaca_sip"}
+            },
+            "compounding_tuning_signals": {
+                "holdout_contaminated": False,
+                "cpcv_pbo": 0.20,
+                "optuna_ready": True,
+            },
+            "records": recs_30,
+        }
+    )
+    p_nodsr, _ = cockpit.build_post_alert_progress(doc_sip_nodsr, now_utc=FIXED_NOW_UTC)
+    assert p_nodsr[0].real_sip_verified is True
+    assert p_nodsr[0].promotion_gate_status == "ELIGIBLE_FOR_AB_EVALUATION"
+    assert p_nodsr[0].promotion_clearance_status == "PAPER_SHADOW_ONLY"
+
+    doc_sip_dsr = _seal_post_alert_doc(
+        {
+            "source_provenance": {
+                "forward_snapshots_file": {"present": True, "source": "alpaca_sip"}
+            },
+            "compounding_tuning_signals": {
+                "holdout_contaminated": False,
+                "cpcv_pbo": 0.20,
+                "optuna_ready": True,
+                "oos_dsr": 0.96,
+            },
+            "records": recs_30,
+        }
+    )
+    p_clear, _ = cockpit.build_post_alert_progress(doc_sip_dsr, now_utc=FIXED_NOW_UTC)
+    assert p_clear[0].real_sip_verified is True
+    assert p_clear[0].dsr_value == pytest.approx(0.96)
+    assert p_clear[0].promotion_clearance_status == "PAPER_PROMOTION_ELIGIBLE"
+
+    # P1-06 / P1-08: SUB60 stays in denominator as PENDING_OUTCOME; missing/conflicting side dropped
+    p_sub60, df_sub60 = cockpit.build_post_alert_progress(
+        _seal_post_alert_doc(
+            {
+                "records": [
+                    _mk_20d_rec(
+                        0,
+                        symbol="SUB59",
+                        eval_ts_utc=f"{r7_days[0].isoformat()}T15:00:59Z",
+                    ),
+                    _mk_20d_rec(1, symbol="CONFL", side="BUY", raw_side="SELL"),
+                    {k: v for k, v in _mk_20d_rec(2, symbol="NOSIDE").items() if k != "side"},
+                ]
+            }
+        ),
+        now_utc=FIXED_NOW_UTC,
+    )
+    assert set(df_sub60["symbol"].to_list()) == {"SUB59", "CONFL", "NOSIDE"}
+    assert p_sub60[0].pending_outcome == 3
+    assert p_sub60[0].mature_n == 0
+    for row_s in df_sub60.to_dicts():
+        assert row_s["classification"] == "PENDING_OUTCOME"
+        assert row_s["net_bps"] is None and row_s["r_multiple"] is None
+
+    # P1-07: Naive timestamp Optuna + DuckDB verdicts=false / id-only fail closed
+    opt_root = _mk_r7_root("r7_optuna_bad", base_cov, base_perf)
+    _write_json(
+        opt_root / "manifests" / "paper_farm_ui" / "optuna_manifest.json",
+        {
+            "generated_at_utc": "2026-12-16T22:00:00",  # naive timestamp
+            "holdout_contaminated": False,
+            "trials": 50,
+            "status": "COMPLETED",
+            "cpcv_pbo": 0.15,
+            "optuna_ready": True,
+        },
+    )
+    sim_bad = opt_root / "manifests" / "paper_farm_ui" / "sim_prewall_audit.duckdb"
+    sim_bad.parent.mkdir(parents=True, exist_ok=True)
+    with duckdb.connect(str(sim_bad)) as conn:
+        conn.execute("CREATE TABLE cpcv_folds (id INT)")
+        conn.execute("INSERT INTO cpcv_folds VALUES (1), (2)")
+        conn.execute("CREATE TABLE six_gate_verdicts (id INT, passed BOOLEAN)")
+        conn.execute("INSERT INTO six_gate_verdicts VALUES (1, true), (2, false)")
+    s_opt = cockpit.build_cockpit_snapshot(
+        data_root=opt_root, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert s_opt.optuna_cpcv_df["falsification_passed"].to_list() == [False]
+    assert s_opt.optuna_cpcv_df["folds"].to_list() == [2]
+    assert s_opt.optuna_cpcv_df["verdict"].to_list() != ["COMPLETED"]
+    sim_id_only = (
+        tmp_path / "r7_sim_id_only" / "manifests" / "paper_farm_ui" / "sim_prewall_audit.duckdb"
+    )
+    sim_id_only.parent.mkdir(parents=True, exist_ok=True)
+    with duckdb.connect(str(sim_id_only)) as conn:
+        conn.execute("CREATE TABLE cpcv_folds (id INT)")
+        conn.execute("INSERT INTO cpcv_folds VALUES (1), (2), (3)")
+        conn.execute("CREATE TABLE six_gate_verdicts (id INT)")
+        conn.execute("INSERT INTO six_gate_verdicts VALUES (1)")
+    s_id = cockpit.build_cockpit_snapshot(
+        data_root=tmp_path / "r7_sim_id_only", repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert s_id.optuna_cpcv_df["falsification_passed"].to_list() == [False]
+
+    # P1-09..17: Round 7 Pine regressions
+    r7_pine_muts = (
+        (
+            "r7_lookahead_on",
+            canon_pine.replace(
+                "lookahead=barmerge.lookahead_off", "lookahead=barmerge.lookahead_on", 1
+            ),
+        ),
+        (
+            "r7_nonuniform_idx_mix",
+            canon_pine.replace(
+                "[r_all[idx_htf], st_d[idx_htf], ta.roc(close, 5)[idx_htf]]",
+                "[r_all[idx_htf], st_d[0], ta.roc(close, 5)[idx_htf]]",
+                1,
+            ),
+        ),
+        (
+            "r7_htf_defval_1t",
+            canon_pine.replace(
+                'i_htf_tf        = input.timeframe("5"',
+                'i_htf_tf        = input.timeframe("1T"',
+                1,
+            ),
+        ),
+        (
+            "r7_card_or_true",
+            canon_pine.replace(
+                "if barstate.islast and i_show_card",
+                "if barstate.islast and i_show_card or true",
+                1,
+            ),
+        ),
+        (
+            "r7_self_cancel_screener",
+            canon_pine.replace(
+                'plot(tv_rvol,             title="T0_TA14_RVOL_BURST",',
+                'plot(tv_rvol - tv_rvol,   title="T0_TA14_RVOL_BURST",',
+                1,
+            ),
+        ),
+        (
+            "r7_display_alias_status",
+            canon_pine.replace(
+                "display=display.data_window",
+                "display=d_bad",
+                1,
+            ).replace("// ── 5.", "d_bad = display.pane + display.status_line\n// ── 5.", 1),
+        ),
+        (
+            "r7_plot_budget_17",
+            canon_pine
+            + "\n".join(
+                f"plotchar(false, title='P{k}', char='x', display=display.data_window)"
+                for k in range(5)
+            ),
+        ),
+        (
+            "r7_missing_ta_lib",
+            canon_pine.replace("import TradingView/TechnicalRating/3 as tvtr", "// removed", 1),
+        ),
+    )
+    for m_lbl, m_src in r7_pine_muts:
+        assert m_src != canon_pine, m_lbl
+        md7 = tmp_path / f"r7_{m_lbl}"
+        (md7 / companion_rel).parent.mkdir(parents=True, exist_ok=True)
+        (md7 / companion_rel).write_text(m_src, encoding="utf-8")
+        (md7 / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+        assert cockpit.load_pine_companion_summary(md7).passes_v2_contract is False, m_lbl
+
+    # P1-18 / P1-20: Midpoint opt_in_disabled reconciliation & _MAX_ABS_INT overflow guard
+    assert (
+        cockpit._parse_midpoint_shadow_json(
+            {
+                "schema_version": "tier0.w39-midpoint-passive-shadow.v1",
+                "summary": {
+                    "total_events": 100,
+                    "track1_blocked_n": 40,
+                    "track2_evaluated_n": 40,
+                    "opt_in_disabled_n": 10,  # 40+40+10 != 100
+                    "strict_fill_rate_pct": 50.0,
+                    "at_or_through_fill_rate_pct": 60.0,
+                },
+            },
+            "bad_opt.json",
+        )
+        is None
+    )
+    assert (
+        cockpit._parse_midpoint_shadow_json(
+            {
+                "schema_version": "tier0.w39-midpoint-passive-shadow.v1",
+                "summary": {
+                    "total_events": 2_000_000_001,
+                    "track1_blocked_n": 1,
+                    "track2_evaluated_n": 2_000_000_000,
+                    "strict_fill_rate_pct": 50.0,
+                    "at_or_through_fill_rate_pct": 60.0,
+                },
+            },
+            "bad_huge.json",
+        )
+        is None
+    )
+
+    # P1-22: Account ID / token scrubbing in live_feed_source & ranker symbols
+    assert cockpit._safe_symbol_validated("PA" + "12345678") is None
+    assert "ALPACA_" not in cockpit.sanitize_display_text("feed " + "ALPACA_" + "PA1_SECRET")
