@@ -447,6 +447,8 @@ def _strip_pine_comments_and_strings(src: str) -> tuple[str, str]:
             if len(quote) == 3:
                 if ch == "\\" and i + 1 < n:
                     comments_out.append(src[i : i + 2])
+                    if src[i + 1] == "\n":
+                        code_out.append("\n")
                     i += 2
                     continue
                 if src[i : i + 3] == quote:
@@ -756,23 +758,91 @@ def _count_pine_plot_slots_strict(code_only: str) -> int:
     return total
 
 
+def _extract_toplevel_bool_decl(code_only: str, var_name: str) -> str | None:
+    """Extract a single top-level ``bool <var_name> = <expr>`` including indented continuations."""
+    lines = code_only.splitlines()
+    decl_re = re.compile(rf"^bool\s+{re.escape(var_name)}\s*=\s*(.+)$")
+    matched_exprs: list[str] = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        m = decl_re.match(ln)
+        if m:
+            parts = [m.group(1).strip()]
+            j = i + 1
+            while j < len(lines):
+                nxt = lines[j]
+                if not nxt.strip():
+                    j += 1
+                    continue
+                if nxt[0] in (" ", "\t"):
+                    parts.append(nxt.strip())
+                    j += 1
+                    continue
+                break
+            matched_exprs.append(" ".join(parts))
+            i = j
+            continue
+        i += 1
+    if len(matched_exprs) != 1:
+        return None
+    if re.search(rf"(?m)^[ \t]+(?:bool\s+)?{re.escape(var_name)}\s*=", code_only):
+        return None
+    return matched_exprs[0]
+
+
+def _collect_pine_var_deps(code_only: str) -> dict[str, set[str]]:
+    """Collect simple identifier assignment dependencies across ``code_only``."""
+    deps: dict[str, set[str]] = {}
+    assign_re = re.compile(
+        r"^(?:(?:var|varip)\s+)?(?:(?:bool|int|float|string|color)\s+)?"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*:?=\s*(.+)$"
+    )
+    for ln in code_only.splitlines():
+        m = assign_re.match(ln.strip())
+        if not m:
+            continue
+        lhs, rhs = m.group(1), m.group(2)
+        deps.setdefault(lhs, set()).update(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", rhs))
+    return deps
+
+
+def _expr_depends_on_lagging_mtf(expr: str, deps: Mapping[str, set[str]]) -> bool:
+    """Return True if ``expr`` directly or transitively references lagging MTF/ST/TR signals."""
+    if _tv_layout._LAGGING_MTF_HARD_GATE_RE.search(expr):
+        return True
+    visited: set[str] = set()
+    queue = list(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", expr))
+    while queue:
+        ident = queue.pop()
+        if ident in visited:
+            continue
+        visited.add(ident)
+        if _tv_layout._LAGGING_MTF_HARD_GATE_RE.search(ident):
+            return True
+        for nxt in deps.get(ident, ()):
+            if nxt not in visited:
+                queue.append(nxt)
+    return False
+
+
 def _verify_alertconditions_strict(comments_stripped: str, code_only: str) -> tuple[int, bool]:
     """Verify exact 3 executable confirmed-bar display-only alertcondition(...) calls & schemas."""
     exec_calls = _iter_executable_pine_calls(comments_stripped, _PINE_ALERTCONDITION_CALL_RE)
     if len(exec_calls) != 3:
         return len(exec_calls), False
 
+    var_deps = _collect_pine_var_deps(code_only)
     for raw_name in ("raw_ign_long", "raw_ign_short", "raw_chase_warn"):
         if re.search(rf"\b{raw_name}\s*:=", code_only):
             return len(exec_calls), False
-        m_raws = list(re.finditer(rf"(?m)^\s*bool\s+{raw_name}\s*=\s*(.+)$", code_only))
-        if len(m_raws) != 1:
+        raw_expr = _extract_toplevel_bool_decl(code_only, raw_name)
+        if raw_expr is None:
             return len(exec_calls), False
-        raw_expr = m_raws[0].group(1)
         conjuncts = _split_top_level_and_strict(raw_expr)
         if not conjuncts or "barstate.isconfirmed" not in conjuncts:
             return len(exec_calls), False
-        if _tv_layout._LAGGING_MTF_HARD_GATE_RE.search(raw_expr):
+        if _expr_depends_on_lagging_mtf(raw_expr, var_deps):
             return len(exec_calls), False
 
     expected_derivations = {
@@ -783,18 +853,19 @@ def _verify_alertconditions_strict(comments_stripped: str, code_only: str) -> tu
     for sig_var, raw_dep in expected_derivations.items():
         if re.search(rf"\b{sig_var}\s*:=", code_only):
             return len(exec_calls), False
-        m_sigs = list(re.finditer(rf"(?m)^\s*bool\s+{sig_var}\s*=\s*(.+)$", code_only))
-        if len(m_sigs) != 1:
+        sig_expr = _extract_toplevel_bool_decl(code_only, sig_var)
+        if sig_expr is None:
             return len(exec_calls), False
-        sig_expr = m_sigs[0].group(1)
         sig_conjuncts = _split_top_level_and_strict(sig_expr)
         if not sig_conjuncts or raw_dep not in sig_conjuncts:
             return len(exec_calls), False
-        if _tv_layout._LAGGING_MTF_HARD_GATE_RE.search(sig_expr):
+        if _expr_depends_on_lagging_mtf(sig_expr, var_deps):
             return len(exec_calls), False
 
     seen_signals: set[str] = set()
-    for _, _, open_paren_idx in exec_calls:
+    for _, call_start, open_paren_idx in exec_calls:
+        if call_start > 0 and comments_stripped[call_start - 1] != "\n":
+            return len(exec_calls), False
         try:
             args_text, _ = _extract_balanced_call_args(comments_stripped, open_paren_idx)
         except ValueError:
@@ -811,7 +882,10 @@ def _verify_alertconditions_strict(comments_stripped: str, code_only: str) -> tu
         for arg in args[1:]:
             m_kw = _PINE_KWARG_RE.match(arg)
             if m_kw:
-                kw[m_kw.group(1)] = m_kw.group(2).strip()
+                k_name = m_kw.group(1)
+                if k_name in kw:
+                    return len(exec_calls), False
+                kw[k_name] = m_kw.group(2).strip()
         title_val = _unquote_single_pine_string(kw.get("title", ""))
         msg_inner = _unquote_single_pine_string(kw.get("message", ""))
         if title_val != expected_title or msg_inner is None:
@@ -958,26 +1032,32 @@ def _verify_display_guards_strict(
     show_card_guarded = False
     if show_card_input and not re.search(r"\bi_show_card\s*:=", code_only):
         card_lines = code_only.splitlines()
-        active_if_indent: int | None = None
-        active_if_guards_card = False
+        if_stack: list[tuple[int, bool]] = []
+        in_f_row_def = False
         saw_card_row = False
         all_card_rows_guarded = True
         for ln in card_lines:
             if not ln.strip():
                 continue
             indent = len(ln) - len(ln.lstrip(" \t"))
-            if active_if_indent is not None and indent <= active_if_indent:
-                active_if_indent = None
-                active_if_guards_card = False
+            if in_f_row_def and indent == 0:
+                in_f_row_def = False
+            if re.match(r"^f_row\s*\(", ln):
+                in_f_row_def = True
+                continue
+            while if_stack and indent <= if_stack[-1][0]:
+                if_stack.pop()
             m_if = re.match(r"^\s*if\s+(.+)$", ln)
             if m_if:
                 cond_parts = _split_top_level_and_strict(m_if.group(1))
-                active_if_indent = indent
-                active_if_guards_card = bool(cond_parts and "i_show_card" in cond_parts)
+                if_stack.append((indent, bool(cond_parts and "i_show_card" in cond_parts)))
                 continue
-            if re.search(r"(?<![.\w])f_row\s*\(\s*card\s*,", ln):
+            is_card_draw = bool(re.search(r"(?<![.\w])f_row\s*\(\s*card\s*,", ln)) or (
+                not in_f_row_def and bool(re.search(r"(?<![.\w])table\.cell\s*\(\s*card\s*,", ln))
+            )
+            if is_card_draw:
                 saw_card_row = True
-                if not active_if_guards_card:
+                if not any(guarded for _, guarded in if_stack):
                     all_card_rows_guarded = False
                     break
         show_card_guarded = saw_card_row and all_card_rows_guarded
@@ -2799,6 +2879,15 @@ def _extract_verified_unprotected_count(perf_doc: Mapping[str, Any] | None) -> i
         for lane_obj in per_lane.values():
             if not isinstance(lane_obj, Mapping):
                 return None
+            if lane_obj.get("all_shares_protected") is False:
+                return None
+            if "paper_only" in lane_obj and lane_obj.get("paper_only") is not True:
+                return None
+            if (
+                "live_execution_enabled" in lane_obj
+                and lane_obj.get("live_execution_enabled") is not False
+            ):
+                return None
             if "unprotected_shares_count" in lane_obj:
                 lu = lane_obj.get("unprotected_shares_count")
                 if type(lu) is not int or lu < 0:
@@ -3028,10 +3117,24 @@ def build_cockpit_snapshot(
         if sum_map is None or "all_shares_protected" not in sum_map
         else sum_map.get("all_shares_protected") is True
     )
+    entry_hold = perf_doc.get("entry_hold") if isinstance(perf_doc, Mapping) else None
+    entry_hold_pos = perf_doc.get("entry_hold_positions") if isinstance(perf_doc, Mapping) else None
+    entry_hold_clean = not (
+        isinstance(entry_hold, Mapping) and entry_hold.get("has_unprotected") is True
+    ) and not (isinstance(entry_hold_pos, list) and len(entry_hold_pos) > 0)
     safety_flags_compatible = (
         isinstance(perf_doc, Mapping)
         and perf_doc.get("paper_only") is True
         and perf_doc.get("live_execution_enabled") is False
+        and (llp_map is None or ("paper_only" not in llp_map or llp_map.get("paper_only") is True))
+        and (
+            llp_map is None
+            or (
+                "live_execution_enabled" not in llp_map
+                or llp_map.get("live_execution_enabled") is False
+            )
+        )
+        and entry_hold_clean
     )
     if raw_unprotected is not None and raw_unprotected > 0:
         unprotected: int | None = raw_unprotected

@@ -1383,6 +1383,27 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
             "multiline_dirty_plotshape",
             canon_pine + "\nplotshape(\n    early_ign_long,\n    display=display.all\n)\n",
         ),
+        (
+            "multiline_or_true_cont",
+            canon_pine.replace(
+                "bool raw_ign_long    = barstate.isconfirmed and vwap_ready",
+                "bool raw_ign_long    = barstate.isconfirmed and vwap_ready\n  or true",
+                1,
+            ),
+        ),
+        (
+            "indirect_mtf_alias",
+            canon_pine.replace(
+                "bool raw_ign_long    = barstate.isconfirmed and vwap_ready",
+                "bool my_mtf_gate = htf_agree_long\n"
+                "bool raw_ign_long    = barstate.isconfirmed and my_mtf_gate and vwap_ready",
+                1,
+            ),
+        ),
+        (
+            "unguarded_direct_table_cell",
+            canon_pine + "\nif barstate.islast\n    table.cell(card, 0, 0, 'UNPROTECTED_LEAK')\n",
+        ),
     )
     for lbl, m_pine in r3_muts:
         assert m_pine != canon_pine, f"r3 no-op: {lbl}"
@@ -1502,6 +1523,18 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
                 "live_execution_enabled": False,
                 "summary": {"unprotected_shares_count": 0},
                 "per_lane": {"PA1": {"unprotected_shares_count": 3}},
+            },
+            None,
+        ),
+        (
+            "lane_all_prot_false",
+            {
+                "schema_version": "tier0.paper-farm-live-performance.v1",
+                "generated_at_utc": FIXED_NOW_UTC.isoformat(),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "summary": {"unprotected_shares_count": 0},
+                "per_lane": {"PA1": {"all_shares_protected": False}},
             },
             None,
         ),
