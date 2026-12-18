@@ -144,6 +144,9 @@
         "defaults": {"unit": "currencyUSD", "decimals": 2},
         "overrides": []
       },
+      "options": {
+        "graphMode": "none"
+      },
       "targets": [
         {
           "expr": "sum(tier0_persymbol_sim_net_pnl_usd{symbol=~\"$symbol\", strategy_id=~\"$strategy_id\", regime=~\"$regime\"})",
@@ -185,7 +188,18 @@
       "gridPos": {"h": 8, "w": 14, "x": 0, "y": 5},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "transformations": [
-        {"id": "merge", "options": {}}
+        {"id": "merge", "options": {}},
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "__name__": true,
+              "exported_instance": true,
+              "exported_job": true,
+              "instance": true
+            }
+          }
+        }
       ],
       "targets": [
         {
@@ -284,7 +298,18 @@
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 13},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "transformations": [
-        {"id": "merge", "options": {}}
+        {"id": "merge", "options": {}},
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "__name__": true,
+              "exported_instance": true,
+              "exported_job": true,
+              "instance": true
+            }
+          }
+        }
       ],
       "targets": [
         {
@@ -373,7 +398,18 @@
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 21},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "transformations": [
-        {"id": "merge", "options": {}}
+        {"id": "merge", "options": {}},
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "__name__": true,
+              "exported_instance": true,
+              "exported_job": true,
+              "instance": true
+            }
+          }
+        }
       ],
       "fieldConfig": {
         "defaults": {
