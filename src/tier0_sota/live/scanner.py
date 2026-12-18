@@ -7705,12 +7705,34 @@ class ExtremeMoverScanner:
                 out_trades.append(tr)
             return out_trades
 
+        def _http_exc_status_code(exc: BaseException) -> int | None:
+            code = getattr(exc, "status_code", None)
+            if code is None:
+                code = getattr(getattr(exc, "response", None), "status_code", None)
+            return int(code) if isinstance(code, int) else None
+
         flat: list[Any] = []
         if len(unique_syms) == 1:
             flat.extend(_query_one(unique_syms[0]))
         else:
             with ThreadPoolExecutor(max_workers=min(8, len(unique_syms))) as pool:
-                for batch in pool.map(_query_one, unique_syms):
+                futs = [pool.submit(_query_one, sym) for sym in unique_syms]
+                batches: list[list[Any]] = []
+                first_exc: BaseException | None = None
+                auth_exc: BaseException | None = None
+                for fut in futs:
+                    try:
+                        batches.append(fut.result())
+                    except BaseException as exc:
+                        if first_exc is None:
+                            first_exc = exc
+                        if auth_exc is None and _http_exc_status_code(exc) in (401, 403):
+                            auth_exc = exc
+                if auth_exc is not None:
+                    raise auth_exc
+                if first_exc is not None:
+                    raise first_exc
+                for batch in batches:
                     flat.extend(batch)
         agg = aggregate_finra_trf_ratios(flat)
         for rec in agg.values():

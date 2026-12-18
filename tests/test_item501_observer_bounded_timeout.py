@@ -9,6 +9,7 @@ import random
 import socket
 import subprocess
 import sys
+import threading
 import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -18,7 +19,7 @@ from unittest.mock import patch
 import pytest
 from requests import Response, Session
 from requests.adapters import HTTPAdapter
-from requests.exceptions import ReadTimeout, Timeout
+from requests.exceptions import HTTPError, ReadTimeout, Timeout
 
 from tier0_sota.live import runner, scanner
 
@@ -385,6 +386,35 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         pytest.raises(Timeout),
     ):
         sc._enrich_sip(["NVDA"], datetime.now(UTC))
+
+    # Concurrent TRF timeout on one symbol must not mask HTTP 403 auth failure on another.
+    obs.deadline = time.monotonic() + 10.0
+    obs.failure = None
+    timeout_done = threading.Event()
+    resp_403 = Response()
+    resp_403.status_code = 403
+
+    def _trf_timeout_plus_403(_dc, req, **_kwargs):
+        if req.symbol_or_symbols == "AAA":
+            timeout_done.set()
+            raise Timeout("Observer response body timed out")
+        timeout_done.wait(timeout=2.0)
+        raise HTTPError("403 Forbidden", response=resp_403)
+
+    with (
+        patch.object(
+            scanner.ExtremeMoverScanner,
+            "_fetch_bars_batched",
+            return_value={
+                "AAA": [SimpleNamespace(close=10.0)],
+                "BBB": [SimpleNamespace(close=20.0)],
+            },
+        ),
+        patch.object(scanner, "fetch_stock_trades_paginated", side_effect=_trf_timeout_plus_403),
+        pytest.raises(HTTPError) as auth_err,
+    ):
+        obs.call("sip", 10.0, lambda: sc._enrich_sip(["AAA", "BBB"], datetime.now(UTC)))
+    assert auth_err.value.response is not None and auth_err.value.response.status_code == 403
 
 
 if __name__ == "__main__":

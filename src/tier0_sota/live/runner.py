@@ -5478,6 +5478,12 @@ def _reconcile_lane_observation(
 ) -> tuple[bool | None, str | None, int | None, bool, dict[str, Any] | None]:
     """Run one bounded reconcile/markout observation slice for ``lane``."""
     prior_outcome = last_reconcile_outcome(lane) if catchup_after_progress else None
+    prior_faults = int(lane.counters.get("reconcile_faults", 0)) if catchup_after_progress else 0
+    prior_over_budget = (
+        int(lane.counters.get("reconcile_over_budget_deferrals", 0))
+        if catchup_after_progress
+        else 0
+    )
     lane_reconcile_clean: bool | None = True
     lane_reconcile_err: str | None = None
     lane_parked_count: int | None = None
@@ -5504,6 +5510,8 @@ def _reconcile_lane_observation(
             if reconcile_outcome.get("zero_progress_deferral"):
                 if catchup_after_progress and prior_outcome is not None:
                     # Pass 1 committed durable fills; keep backlog state instead of faulting.
+                    lane.counters["reconcile_faults"] = prior_faults
+                    lane.counters["reconcile_over_budget_deferrals"] = prior_over_budget
                     restored = dict(prior_outcome)
                     restored["backlog_remaining"] = True
                     restored["reconcile_deferred_by_deadline"] = True
@@ -5550,6 +5558,7 @@ def _reconcile_lane_observation(
                 False,
                 restored,
             )
+        _clear_last_reconcile_outcome(lane)
         lane_reconcile_clean = False
         lane_reconcile_err = str(exc)[:240]
         reconcile_handled_fault = True
@@ -5586,12 +5595,13 @@ def _drain_backlogged_lanes_under_deadline(
     shared_data: Any,
     reconcile_deadline: float | None,
     refresh_tca_on_fills: bool = False,
-) -> None:
+) -> set[str]:
     """Use leftover cycle reconcile budget to drain lanes that still had backlog after Pass 1."""
+    faulted_accts: set[str] = set()
     if reconcile_deadline is None or not backlogged_lanes:
-        return
+        return faulted_accts
     if reconcile_deadline - time.monotonic() < _RECONCILE_CATCHUP_MIN_HEADROOM_SECS:
-        return
+        return faulted_accts
     total_backlogged = len(backlogged_lanes)
     for idx, (acct, lane) in enumerate(backlogged_lanes):
         remaining = reconcile_deadline - time.monotonic()
@@ -5605,7 +5615,7 @@ def _drain_backlogged_lanes_under_deadline(
             lane_reconcile_clean,
             lane_reconcile_err,
             lane_parked_count,
-            _handled_fault,
+            handled_fault,
             outcome,
         ) = _reconcile_lane_observation(
             lane,
@@ -5615,12 +5625,15 @@ def _drain_backlogged_lanes_under_deadline(
             refresh_tca_on_fills=refresh_tca_on_fills,
             catchup_after_progress=True,
         )
+        if handled_fault:
+            faulted_accts.add(acct)
         kwargs = pending_status_kwargs.get(acct)
         if kwargs is not None:
             kwargs["reconcile_clean"] = lane_reconcile_clean
             kwargs["last_reconcile_error"] = lane_reconcile_err
             kwargs["reconcile_parked_fills_count"] = lane_parked_count
             kwargs["reconcile_cycle"] = outcome
+    return faulted_accts
 
 
 def _try_refresh_accounts_from_execution_manifests(
@@ -5969,7 +5982,7 @@ def refresh_accounts(
                 "publication_generation_id": publication_generation_id,
             }
     if publish:
-        _drain_backlogged_lanes_under_deadline(
+        pass2_faulted = _drain_backlogged_lanes_under_deadline(
             direct_backlogged,
             direct_pending_status,
             shared_data=shared_data,
@@ -5980,7 +5993,11 @@ def refresh_accounts(
             status_kwargs = dict(direct_pending_status[acct])
             parity_positions: Any = positions
             parity_checked_at = snapshots_read_at
-            if _lane_has_flat_anchor(lane) and not reconcile_handled_fault:
+            if (
+                _lane_has_flat_anchor(lane)
+                and not reconcile_handled_fault
+                and acct not in pass2_faulted
+            ):
                 post_reconcile_positions = _read_live_positions_for_parity(lane, shared_data)
                 if post_reconcile_positions is not None:
                     parity_positions = post_reconcile_positions

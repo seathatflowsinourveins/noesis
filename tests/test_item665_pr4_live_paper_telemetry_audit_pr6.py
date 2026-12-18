@@ -4128,6 +4128,28 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
             exc = requests.exceptions.Timeout("Observer response body timed out")
             cycle.failure = exc
             raise exc
+        if lane.account == "ALPACA_PA1" and pass2_mode[0] == "zero_progress":
+            lane.counters["reconcile_faults"] = int(lane.counters.get("reconcile_faults", 0)) + 1
+            lane.counters["reconcile_over_budget_deferrals"] = (
+                int(lane.counters.get("reconcile_over_budget_deferrals", 0)) + 1
+            )
+            runner._set_last_reconcile_outcome(
+                lane,
+                {
+                    "reconcile_clean": False,
+                    "backlog_remaining": True,
+                    "zero_progress_deferral": True,
+                    "reconcile_deferred_by_deadline": True,
+                    "reconcile_parked_fills_count": 0,
+                    "reconcile_caught_up": False,
+                    "error": None,
+                },
+            )
+            return 0
+        if lane.account == "ALPACA_PA1" and pass2_mode[0] == "http503":
+            resp_503 = requests.Response()
+            resp_503.status_code = 503
+            raise requests.exceptions.HTTPError("503 Service Unavailable", response=resp_503)
         runner._set_last_reconcile_outcome(
             lane,
             {
@@ -4197,6 +4219,37 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         assert pa1_partial["reconcile_status"] == "UNVERIFIED"
         assert pa1_partial["reconcile_cycle_deferred_by_deadline"] is True
 
+        # Pass 2 zero-progress deferral after Pass 1 progress restores counters & Pass 1 outcome.
+        pass_calls["ALPACA_PA1"] = 0
+        pass2_mode[0] = "zero_progress"
+        pa1.counters["reconcile_faults"] = 0
+        pa1.counters["reconcile_over_budget_deferrals"] = 0
+        cycle_zp = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_zp.mount(client)
+        cycle_zp.mount(shared_data)
+        cycle = cycle_zp
+        cycle_zp.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        assert pa1.counters["reconcile_faults"] == 0
+        assert pa1.counters["reconcile_over_budget_deferrals"] == 0
+        pa1_zp = json.loads(pa1.status_path.read_text())
+        assert pa1_zp["reconcile_status"] == "UNVERIFIED"
+        assert pa1_zp["reconcile_faults"] == 0
+        assert pa1_zp["reconcile_cycle_deferred_by_deadline"] is True
+
         # Zero-progress fault (reconcile_cycle=None) clears stale deadline deferral flag.
         pa1_fault = pa1.write_status(
             observation=True,
@@ -4208,6 +4261,42 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         assert pa1_fault["reconcile_cycle_deferred_by_deadline"] is False
         assert pa1_fault["reconcile_cycle_over_budget_deferred"] is False
         assert pa1_fault["reconcile_caught_up"] is False
+
+        # Pass 2 non-timeout 503 clears Pass 1 deadline deferral & skips post-reconcile parity read.
+        parity_reads: list[str] = []
+        mp.setattr(runner, "_lane_has_flat_anchor", lambda lane: lane.account == "ALPACA_PA1")
+        mp.setattr(
+            runner,
+            "_read_live_positions_for_parity",
+            lambda lane, _data: parity_reads.append(lane.account) or None,
+        )
+        pass_calls["ALPACA_PA1"] = 0
+        pass2_mode[0] = "http503"
+        pa1.counters["reconcile_faults"] = 0
+        cycle_503 = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_503.mount(client)
+        cycle_503.mount(shared_data)
+        cycle = cycle_503
+        cycle_503.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        assert pa1.counters["reconcile_faults"] == 1
+        assert parity_reads == []
+        pa1_503 = json.loads(pa1.status_path.read_text())
+        assert pa1_503["reconcile_status"] == "FAILING"
+        assert pa1_503["reconcile_cycle_deferred_by_deadline"] is False
 
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(
