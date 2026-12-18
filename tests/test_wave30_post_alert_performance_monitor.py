@@ -6310,3 +6310,728 @@ def test_w7_r6_p2_4_jsonl_splits_strictly_on_lf_blocking_vt_ls_injection(
         # 2d) append_forward_snapshot_records on poisoned existing file must fail closed.
         with pytest.raises(CausalGuardViolationError, match="malformed JSON"):
             append_forward_snapshot_records(records=[rec_a], out_path=poisoned_file)
+
+
+def test_w7_r7_p1_b_exact_ns_across_hour_offset_weekdate_polars_and_movers(
+    tmp_path: Path,
+) -> None:
+    """W7 R7 P1-B: Preserve exact ns across hour offsets, Polars Datetime('ns'), and movers."""
+    gen_dt = FIXED_GENERATED_AT  # 2026-12-16T16:00:00+00:00
+    gen_ns = pam._dt_to_epoch_ns(gen_dt)
+    alert_ns = pam._dt_to_epoch_ns(BASE_TS)  # 2026-12-16T14:30:00+00:00
+
+    # 1) Hour-only offsets ([+-]HH): exact boundary passes, +1 ns future fails closed.
+    hour_rows: list[dict[str, Any]] = [
+        {"symbol": "HR_OK_Z", "eval_ts_utc": "2026-12-16T16:00:00+00", "price": "104.00"},
+        {
+            "symbol": "HR_OK_NY",
+            "eval_ts_utc": "2026-12-16T11:00:00.000000000-05",
+            "price": "104.50",
+        },
+        {
+            "symbol": "HR_FUT_00",
+            "eval_ts_utc": "2026-12-16T16:00:00.000000001+00",
+            "price": "199.00",
+        },
+        {
+            "symbol": "HR_FUT_05",
+            "eval_ts_utc": "2026-12-16T11:00:00.000000001-05",
+            "price": "199.00",
+        },
+        {
+            "symbol": "HR_FUT_BASIC",
+            "eval_ts_utc": "20261216T160000.000000001+00",
+            "price": "199.00",
+        },
+        {
+            "symbol": "HR_FUT_COMMA",
+            "eval_ts_utc": "2026-12-16T16:00:00,000000001+00",
+            "price": "199.00",
+        },
+    ]
+    hour_jsonl = tmp_path / "hour_offsets.jsonl"
+    hour_jsonl.write_text("".join(json.dumps(r) + "\n" for r in hour_rows), encoding="utf-8")
+    hour_snaps = load_forward_snapshots_file(hour_jsonl)
+    by_sym_hr = {s.symbol: s for s in hour_snaps}
+    assert by_sym_hr["HR_OK_Z"].eval_ts_ns == gen_ns
+    assert by_sym_hr["HR_OK_NY"].eval_ts_ns == gen_ns
+    for fut_sym in ("HR_FUT_00", "HR_FUT_05", "HR_FUT_BASIC", "HR_FUT_COMMA"):
+        assert by_sym_hr[fut_sym].eval_ts_ns == gen_ns + 1
+
+    # append_forward_snapshot_records also preserves exact +1 ns for hour-only offset ISO.
+    appended_hr = tmp_path / "appended_hr.jsonl"
+    append_forward_snapshot_records(records=[hour_rows[2]], out_path=appended_hr)
+    reloaded_hr = load_forward_snapshots_file(appended_hr)
+    assert len(reloaded_hr) == 1
+    assert reloaded_hr[0].eval_ts_ns == gen_ns + 1
+
+    m_hr = build_post_alert_performance_manifest(
+        alerts=[
+            _alert(alert_id=f"a-{r['symbol']}", symbol=r["symbol"], alert_ts_utc=BASE_TS)
+            for r in hour_rows
+        ],
+        forward_snapshots=hour_snaps,
+        generated_at_utc=gen_dt,
+    )
+    assert m_hr["usable_denominator"] == 2
+    assert m_hr["causal_rejected_alerts_count"] == 4
+    by_id_hr = {r["alert_id"]: r for r in m_hr["records"]}
+    for fut_sym in ("HR_FUT_00", "HR_FUT_05", "HR_FUT_BASIC", "HR_FUT_COMMA"):
+        rec = by_id_hr[f"a-{fut_sym}"]
+        assert rec["causal_rejected"] is True
+        assert rec["future_clock_rejected_bars_count"] == 1
+        assert rec["pending_reason"] == "FUTURE_CLOCK_SNAPSHOT_REJECTED_NO_FORWARD_HORIZON"
+
+    # 2) ISO week-dates with +1 ns, malformed offsets, and >9 fractional digits fail closed
+    #    (never fall back to datetime.fromisoformat truncation).
+    bad_iso_values = (
+        "2026-W51-3T16:00:00.000000001Z",
+        "2026W513T160000.000000001+00:00",
+        "2026-W51-3T16:00:00,000000001+00",
+        "2026-12-16T16:00:00.000000001+24",
+        "2026-12-16T16:00:00.000000001+00:60",
+        "2026-12-16T16:00:00.000000001+00:00:01",
+        "2026-12-16T16:00:00.0000000001+00",
+    )
+    bad_iso_jsonl = tmp_path / "bad_iso_weekdate_and_offsets.jsonl"
+    bad_iso_jsonl.write_text(
+        "".join(
+            json.dumps({"symbol": f"BAD{i}", "eval_ts_utc": raw_iso, "price": "105.00"}) + "\n"
+            for i, raw_iso in enumerate(bad_iso_values)
+        ),
+        encoding="utf-8",
+    )
+    bad_loaded, bad_meta = pam._load_forward_snapshots_with_meta(bad_iso_jsonl)
+    assert bad_loaded == []
+    assert bad_meta["skipped_malformed_rows"] == len(bad_iso_values)
+
+    bad_append_path = tmp_path / "bad_iso_append.jsonl"
+    for raw_iso in bad_iso_values:
+        with pytest.raises(CausalGuardViolationError):
+            append_forward_snapshot_records(
+                records=[{"symbol": "BAD", "eval_ts_utc": raw_iso, "price": "105.00"}],
+                out_path=bad_append_path,
+            )
+        with pytest.raises(CausalGuardViolationError):
+            ForwardPriceSnapshot(
+                symbol="BAD",
+                eval_ts_utc=cast(datetime, raw_iso),
+                price=Decimal("105.00"),
+            )
+        with pytest.raises(CausalGuardViolationError):
+            AlertEventRecord(
+                alert_id="bad-iso-alert",
+                symbol="BAD",
+                side="LONG",
+                alert_ts_utc=cast(datetime, raw_iso),
+                entry_price=Decimal("100.00"),
+                stop_price=Decimal("99.00"),
+            )
+    assert not bad_append_path.exists()
+
+    # 3) Polars Datetime("ns", "UTC") & Datetime("ns", "America/New_York") Parquet frames
+    #    preserve exact sub-us ns (no .to_dicts() truncation), while naive Datetime("ns", None)
+    #    still fails closed.
+    pq_ns_path = tmp_path / "polars_dt_ns_utc.parquet"
+    pl.DataFrame(
+        {
+            "symbol": ["PL_OK", "PL_FUT"],
+            "eval_ts_utc": pl.Series([gen_ns, gen_ns + 1], dtype=pl.Datetime("ns", "UTC")),
+            "bar_open_ts_utc": pl.Series(
+                [alert_ns + 1, alert_ns + 1], dtype=pl.Datetime("ns", "UTC")
+            ),
+            "open": [100.5, 100.5],
+            "high": [105.0, 199.0],
+            "low": [100.0, 100.0],
+            "price": [104.0, 199.0],
+        }
+    ).write_parquet(pq_ns_path)
+    pq_snaps = load_forward_snapshots_file(pq_ns_path)
+    by_pq = {s.symbol: s for s in pq_snaps}
+    assert by_pq["PL_OK"].eval_ts_ns == gen_ns
+    assert by_pq["PL_OK"].bar_open_ts_ns == alert_ns + 1
+    assert by_pq["PL_FUT"].eval_ts_ns == gen_ns + 1
+
+    m_pq = build_post_alert_performance_manifest(
+        alerts=[
+            _alert(alert_id="a-pl-ok", symbol="PL_OK", alert_ts_utc=BASE_TS),
+            _alert(alert_id="a-pl-fut", symbol="PL_FUT", alert_ts_utc=BASE_TS),
+        ],
+        forward_snapshots=pq_snaps,
+        generated_at_utc=gen_dt,
+    )
+    assert m_pq["usable_denominator"] == 1
+    assert m_pq["causal_rejected_alerts_count"] == 1
+    by_pq_rec = {r["alert_id"]: r for r in m_pq["records"]}
+    assert by_pq_rec["a-pl-fut"]["future_clock_rejected_bars_count"] == 1
+    assert (
+        by_pq_rec["a-pl-fut"]["pending_reason"]
+        == "FUTURE_CLOCK_SNAPSHOT_REJECTED_NO_FORWARD_HORIZON"
+    )
+
+    # Polars non-UTC tz-aware Datetime("ns", "America/New_York") also preserves +1 ns.
+    pq_ny_path = tmp_path / "polars_dt_ns_ny.parquet"
+    pl.DataFrame(
+        {
+            "symbol": ["PL_NY_FUT"],
+            "eval_ts_utc": pl.Series(
+                [gen_ns + 1], dtype=pl.Datetime("ns", "UTC")
+            ).dt.convert_time_zone("America/New_York"),
+            "price": [199.0],
+        }
+    ).write_parquet(pq_ny_path)
+    ny_snaps = load_forward_snapshots_file(pq_ny_path)
+    assert len(ny_snaps) == 1
+    assert ny_snaps[0].eval_ts_ns == gen_ns + 1
+
+    # _load_raw_snapshot_inputs (--snapshot-input) + append_forward_snapshot_records preserve ns.
+    raw_pq_rows = pam._load_raw_snapshot_inputs(pq_ns_path)
+    pq_appended = tmp_path / "polars_appended.jsonl"
+    append_forward_snapshot_records(records=raw_pq_rows, out_path=pq_appended)
+    pq_reloaded = load_forward_snapshots_file(pq_appended)
+    assert {s.symbol: s.eval_ts_ns for s in pq_reloaded} == {
+        "PL_OK": gen_ns,
+        "PL_FUT": gen_ns + 1,
+    }
+
+    # Naive Polars Datetime("ns", None) MUST still fail closed (never treated as UTC).
+    pq_naive_path = tmp_path / "polars_dt_ns_naive.parquet"
+    pl.DataFrame(
+        {
+            "symbol": ["PL_NAIVE"],
+            "eval_ts_utc": pl.Series([gen_ns], dtype=pl.Datetime("ns", None)),
+            "price": [104.0],
+        }
+    ).write_parquet(pq_naive_path)
+    naive_loaded, naive_meta = pam._load_forward_snapshots_with_meta(pq_naive_path)
+    assert naive_loaded == []
+    assert naive_meta["skipped_malformed_rows"] == 1
+
+    # 4) Movers manifest quote ingestion preserves exact +1 ns (and rejects week-dates).
+    mdir = tmp_path / "movers_ns_dir"
+    pdir = mdir / "tv_sota_pack"
+    pdir.mkdir(parents=True)
+    (pdir / "staged_tv_presets.json").write_text(
+        json.dumps(
+            {
+                "presets": [
+                    {
+                        "alert_id": f"m-{sym}",
+                        "symbol": sym,
+                        "side": "BUY",
+                        "trigger_price": 100.0,
+                        "stop_price": 99.0,
+                        "staged_at_utc": "2026-12-16T14:30:00+00:00",
+                    }
+                    for sym in ("MOV_OK", "MOV_FUT_Z", "MOV_FUT_HR", "MOV_CTX_LEAK")
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (mdir / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": "2026-12-16T16:00:00.000000001+00",
+                "entries": [
+                    {
+                        "symbol": "MOV_OK",
+                        "last_price": 104.0,
+                        "quote_ts_utc": "2026-12-16T16:00:00+00",
+                    },
+                    {
+                        "symbol": "MOV_FUT_Z",
+                        "last_price": 199.0,
+                        "quote_ts_utc": "2026-12-16T16:00:00.000000001Z",
+                    },
+                    {
+                        "symbol": "MOV_FUT_HR",
+                        "last_price": 199.0,
+                        "bar_close_utc": "2026-12-16T16:00:00.000000001+00",
+                    },
+                    {
+                        "symbol": "MOV_WEEK",
+                        "last_price": 199.0,
+                        "quote_ts_utc": "2026-W51-3T16:00:00.000000001Z",
+                    },
+                    {
+                        "symbol": "MOV_CTX_LEAK",
+                        "last_price": 101.0,
+                        "stage": "PARABOLIC_CLIMAX_SURGE",
+                        "quote_ts_utc": "2026-12-16T14:30:00.000000001Z",
+                    },
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_mov = run_monitor_from_manifest_dir(
+        manifest_dir=mdir,
+        generated_at_utc=gen_dt,
+    )
+    mov_meta = m_mov["source_provenance"]["live_whole_market_movers_manifest"]
+    assert mov_meta["generated_at_utc"] == "2026-12-16T16:00:00.000000001+00:00"
+    assert mov_meta["malformed_rows_quarantined"] == 1
+    by_mov = {r["alert_id"]: r for r in m_mov["records"]}
+    assert by_mov["m-MOV_OK"]["classification"] != "PENDING_OUTCOME"
+    for fut_id in ("m-MOV_FUT_Z", "m-MOV_FUT_HR"):
+        assert by_mov[fut_id]["causal_rejected"] is True
+        assert by_mov[fut_id]["future_clock_rejected_bars_count"] == 1
+        assert (
+            by_mov[fut_id]["pending_reason"] == "FUTURE_CLOCK_SNAPSHOT_REJECTED_NO_FORWARD_HORIZON"
+        )
+    # Mover context +1 ns after alert MUST NOT attach onto MOV_CTX_LEAK.
+    assert by_mov["m-MOV_CTX_LEAK"]["mover_context_status"] == "OMITTED_POST_ALERT_LOOKAHEAD"
+    assert by_mov["m-MOV_CTX_LEAK"]["stage"] is None
+
+
+def test_w7_r7_p1_c_alert_ts_ns_blocks_pre_alert_sub_us_stop_trigger(tmp_path: Path) -> None:
+    """W7 R7 P1-C: Preserve exact alert_ts_ns so pre-alert sub-us quotes never trigger stops."""
+    alert_base_dt = datetime(2026, 12, 16, 15, 58, 0, tzinfo=UTC)
+    alert_base_ns = pam._dt_to_epoch_ns(alert_base_dt)
+    alert_9ns_iso = "2026-12-16T15:58:00.000000009Z"
+    pre_alert_5ns_iso = "2026-12-16T15:58:00.000000005Z"
+    post_alert_10ns_iso = "2026-12-16T15:58:00.000000010Z"
+    gen_dt = FIXED_GENERATED_AT  # 2026-12-16T16:00:00+00:00
+    gen_ns = pam._dt_to_epoch_ns(gen_dt)
+
+    # 1) Exact #516 causal regression reproducer:
+    #    alert at 15:58:00.000000009Z vs pre-alert quote at 15:58:00.000000005Z (4 ns BEFORE alert!)
+    alert_from_iso = AlertEventRecord(
+        alert_id="r7-p1c-iso",
+        symbol="NVDA",
+        side="LONG",
+        alert_ts_utc=cast(datetime, alert_9ns_iso),
+        entry_price=Decimal("100.00"),
+        stop_price=Decimal("99.00"),
+        source="staged_tv_presets",
+        stage="EARLY_STAGE_IGNITION",
+        early_ignition_detected=True,
+        liquidity_tier="LARGE_CAP_LIQUID",
+        dollar_vol=Decimal("200000000"),
+    )
+    assert alert_from_iso.alert_ts_ns == alert_base_ns + 9
+
+    alert_from_dt_ns = AlertEventRecord(
+        alert_id="r7-p1c-dtns",
+        symbol="AMD",
+        side="LONG",
+        alert_ts_utc=alert_base_dt,
+        alert_ts_ns=alert_base_ns + 9,
+        entry_price=Decimal("100.00"),
+        stop_price=Decimal("99.00"),
+        source="staged_tv_presets",
+        stage="EARLY_STAGE_IGNITION",
+        early_ignition_detected=True,
+        liquidity_tier="LARGE_CAP_LIQUID",
+        dollar_vol=Decimal("200000000"),
+    )
+    assert alert_from_dt_ns.alert_ts_ns == alert_base_ns + 9
+
+    # Default alert_ts_ns when omitted equals _dt_to_epoch_ns(alert_ts_utc).
+    default_alert = _alert(alert_id="r7-default-ns", symbol="MSFT", alert_ts_utc=alert_base_dt)
+    assert default_alert.alert_ts_ns == alert_base_ns
+
+    snaps_repro = [
+        # 4 ns BEFORE alert at 95.00 -> MUST be rejected as pre-alert lookahead, NEVER stop out!
+        ForwardPriceSnapshot(
+            symbol="NVDA",
+            eval_ts_utc=cast(datetime, pre_alert_5ns_iso),
+            price=Decimal("95.00"),
+        ),
+        ForwardPriceSnapshot(
+            symbol="NVDA",
+            eval_ts_utc=gen_dt,
+            price=Decimal("102.00"),
+        ),
+        ForwardPriceSnapshot(
+            symbol="AMD",
+            eval_ts_utc=alert_base_dt,
+            eval_ts_ns=alert_base_ns + 5,
+            price=Decimal("95.00"),
+        ),
+        ForwardPriceSnapshot(
+            symbol="AMD",
+            eval_ts_utc=gen_dt,
+            price=Decimal("102.00"),
+        ),
+        # Contrast: MSFT alert is at .000000000Z so .000000005Z IS 5 ns post-alert and stops out.
+        ForwardPriceSnapshot(
+            symbol="MSFT",
+            eval_ts_utc=cast(datetime, pre_alert_5ns_iso),
+            price=Decimal("95.00"),
+        ),
+        ForwardPriceSnapshot(
+            symbol="MSFT",
+            eval_ts_utc=gen_dt,
+            price=Decimal("102.00"),
+        ),
+    ]
+    m_repro = build_post_alert_performance_manifest(
+        alerts=[alert_from_iso, alert_from_dt_ns, default_alert],
+        forward_snapshots=snaps_repro,
+        min_horizon_sec=60,
+        generated_at_utc=gen_dt,
+    )
+    by_id = {r["alert_id"]: r for r in m_repro["records"]}
+    for aid in ("r7-p1c-iso", "r7-p1c-dtns"):
+        rec = by_id[aid]
+        assert rec["alert_ts_utc"] == "2026-12-16T15:58:00.000000009+00:00"
+        assert rec["lookahead_rejected_bars_count"] == 1
+        assert rec["causal_rejected_bars_count"] == 1
+        assert rec["stopped_out"] is False
+        assert rec["stop_exit_ts_utc"] is None
+        assert Decimal(rec["realized_exit_price"]) == Decimal("102.0000")
+        assert rec["classification"] == "TRUE_EARLY_META_TREND"
+
+    # Contrast: MSFT (alert at .000000000Z) DOES stop out at .000000005Z.
+    assert by_id["r7-default-ns"]["alert_ts_utc"] == "2026-12-16T15:58:00+00:00"
+    assert by_id["r7-default-ns"]["stopped_out"] is True
+    assert by_id["r7-default-ns"]["stop_exit_ts_utc"] == "2026-12-16T15:58:00.000000005+00:00"
+    assert Decimal(by_id["r7-default-ns"]["realized_exit_price"]) == Decimal("95.0000")
+
+    # 2) Post-alert +1 ns quote (15:58:00.000000010Z) DOES trigger stop; straddling OHLC bar
+    #    opening 4 ns before alert clips to close-only; min-horizon & future-alert enforce ns.
+    m_bounds = build_post_alert_performance_manifest(
+        alerts=[
+            alert_from_iso,
+            AlertEventRecord(
+                alert_id="r7-straddle",
+                symbol="STRAD",
+                side="LONG",
+                alert_ts_utc=cast(datetime, alert_9ns_iso),
+                entry_price=Decimal("100.00"),
+                stop_price=Decimal("99.00"),
+            ),
+            AlertEventRecord(
+                alert_id="r7-immature",
+                symbol="IMMAT",
+                side="LONG",
+                alert_ts_utc=cast(datetime, alert_9ns_iso),
+                entry_price=Decimal("100.00"),
+                stop_price=Decimal("99.00"),
+            ),
+            AlertEventRecord(
+                alert_id="r7-fut-alert",
+                symbol="FUTA",
+                side="LONG",
+                alert_ts_utc=cast(datetime, "2026-12-16T16:00:00.000000001Z"),
+                entry_price=Decimal("100.00"),
+                stop_price=Decimal("99.00"),
+            ),
+        ],
+        forward_snapshots=[
+            ForwardPriceSnapshot(
+                symbol="NVDA",
+                eval_ts_utc=cast(datetime, post_alert_10ns_iso),
+                price=Decimal("95.00"),
+            ),
+            ForwardPriceSnapshot(
+                symbol="NVDA",
+                eval_ts_utc=gen_dt,
+                price=Decimal("102.00"),
+            ),
+            # Bar opens 4 ns before alert -> straddling -> low=95 must be clipped to close=102.
+            ForwardPriceSnapshot(
+                symbol="STRAD",
+                eval_ts_utc=gen_dt,
+                bar_open_ts_utc=cast(datetime, pre_alert_5ns_iso),
+                open=Decimal("100.00"),
+                high=Decimal("103.00"),
+                low=Decimal("95.00"),
+                price=Decimal("102.00"),
+            ),
+            # 59.999999996s elapsed (< 60s min_horizon_sec) -> immature!
+            ForwardPriceSnapshot(
+                symbol="IMMAT",
+                eval_ts_utc=cast(datetime, "2026-12-16T15:59:00.000000005Z"),
+                price=Decimal("102.00"),
+            ),
+        ],
+        min_horizon_sec=60,
+        generated_at_utc=gen_dt,
+    )
+    by_b = {r["alert_id"]: r for r in m_bounds["records"]}
+    assert by_b["r7-p1c-iso"]["stopped_out"] is True
+    assert by_b["r7-p1c-iso"]["stop_exit_ts_utc"] == "2026-12-16T15:58:00.000000010+00:00"
+    assert by_b["r7-straddle"]["straddling_bars_clipped_count"] == 1
+    assert by_b["r7-straddle"]["stopped_out"] is False
+    assert Decimal(by_b["r7-straddle"]["realized_exit_price"]) == Decimal("102.0000")
+    assert by_b["r7-immature"]["pending_reason"] == "IMMATURE_HORIZON_BELOW_MIN_SEC"
+    assert by_b["r7-fut-alert"]["causal_rejected"] is True
+    assert by_b["r7-fut-alert"]["pending_reason"] == "FUTURE_ALERT_TIMESTAMP_AFTER_GENERATED_AT"
+
+    # 3) All 4 alert loaders (staged JSON, Parquet archive Datetime('ns','UTC'), grand rank, cloud)
+    #    preserve exact alert_ts_ns and block the pre-alert 15:58:00.000000005Z quote at 95.
+    mdir = tmp_path / "p1c_all_loaders"
+    pdir = mdir / "tv_sota_pack"
+    pdir.mkdir(parents=True)
+    (pdir / "staged_tv_presets.json").write_text(
+        json.dumps(
+            {
+                "presets": [
+                    {
+                        "alert_id": "ldr-staged",
+                        "symbol": "STG1",
+                        "side": "BUY",
+                        "trigger_price": 100.0,
+                        "stop_price": 99.0,
+                        "staged_at_utc": alert_9ns_iso,
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    pl.DataFrame(
+        {
+            "alert_id": ["ldr-parquet"],
+            "symbol": ["PRQ1"],
+            "side": ["BUY"],
+            "session": ["REGULAR"],
+            "trigger_price": [100.0],
+            "stop_price": [99.0],
+            "staged_at_utc": pl.Series([alert_base_ns + 9], dtype=pl.Datetime("ns", "UTC")),
+        }
+    ).write_parquet(pdir / "tv_staged_presets.parquet")
+    (pdir / "tv_grand_rank_alerts.json").write_text(
+        json.dumps(
+            {
+                # Outer generated_at_utc is +1 ns AFTER alert -> MUST NOT be treated as causal!
+                "generated_at_utc": post_alert_10ns_iso,
+                "active_session": "LEAKED_SESSION",
+                "alerts": [
+                    {
+                        "symbol": "GRK1",
+                        "stage": "PARABOLIC_CLIMAX_SURGE",
+                        "payload": {
+                            "alert_id": "ldr-grandrank",
+                            "symbol": "GRK1",
+                            "side": "BUY",
+                            "trigger_price": 100.0,
+                            "stop_price": 99.0,
+                            "staged_at_utc": alert_9ns_iso,
+                        },
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pdir / "tv_cloud_alerts_live_cache.json").write_text(
+        json.dumps(
+            {
+                "recent_alert_log_events": [
+                    {
+                        "alert_id": "ldr-cloud",
+                        "symbol": "CLD1",
+                        "side": "BUY",
+                        "entry_price": 100.0,
+                        "stop_price": 99.0,
+                        "fired_at": "2026-12-16T15:58:00.000000009+00",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    snaps_jsonl = tmp_path / "p1c_snaps.jsonl"
+    snaps_jsonl.write_text(
+        "".join(
+            json.dumps(row) + "\n"
+            for sym in ("STG1", "PRQ1", "GRK1", "CLD1")
+            for row in (
+                {"symbol": sym, "eval_ts_utc": pre_alert_5ns_iso, "price": "95.00"},
+                {"symbol": sym, "eval_ts_ns": gen_ns, "price": "102.00"},
+            )
+        ),
+        encoding="utf-8",
+    )
+    m_ldr = run_monitor_from_manifest_dir(
+        manifest_dir=mdir,
+        forward_snapshots_path=snaps_jsonl,
+        min_horizon_sec=60,
+        generated_at_utc=gen_dt,
+    )
+    assert m_ldr["usable_denominator"] == 4
+    by_ldr = {r["alert_id"]: r for r in m_ldr["records"]}
+    for aid in ("ldr-staged", "ldr-parquet", "ldr-grandrank", "ldr-cloud"):
+        rec = by_ldr[aid]
+        assert rec["alert_ts_utc"] == "2026-12-16T15:58:00.000000009+00:00"
+        assert rec["lookahead_rejected_bars_count"] == 1
+        assert rec["stopped_out"] is False
+        assert rec["stop_exit_ts_utc"] is None
+        assert Decimal(rec["realized_exit_price"]) == Decimal("102.0000")
+    # Grand-rank outer wrapper at +1 ns post-alert was rejected as non-causal.
+    assert by_ldr["ldr-grandrank"]["session"] is None
+    assert by_ldr["ldr-grandrank"]["stage"] is None
+
+    # 4) AlertEventRecord rejects inconsistent / bool alert_ts_ns; duplicate merge preserves ns.
+    with pytest.raises(CausalGuardViolationError):
+        AlertEventRecord(
+            alert_id="bad-ns",
+            symbol="NVDA",
+            side="LONG",
+            alert_ts_utc=alert_base_dt,
+            alert_ts_ns=alert_base_ns + 1_000,
+            entry_price=Decimal("100.00"),
+            stop_price=Decimal("99.00"),
+        )
+    with pytest.raises(CausalGuardViolationError):
+        AlertEventRecord(
+            alert_id="bad-bool-ns",
+            symbol="NVDA",
+            side="LONG",
+            alert_ts_utc=alert_base_dt,
+            alert_ts_ns=cast(int, False),
+            entry_price=Decimal("100.00"),
+            stop_price=Decimal("99.00"),
+        )
+    dup_primary = AlertEventRecord(
+        alert_id="dup-ns",
+        symbol="NVDA",
+        side="LONG",
+        alert_ts_utc=alert_base_dt,
+        alert_ts_ns=alert_base_ns + 9,
+        entry_price=Decimal("100.00"),
+        stop_price=Decimal("99.00"),
+    )
+    dup_incoming = AlertEventRecord(
+        alert_id="dup-ns",
+        symbol="NVDA",
+        side="LONG",
+        alert_ts_utc=alert_base_dt,
+        alert_ts_ns=alert_base_ns + 9,
+        entry_price=Decimal("100.00"),
+        stop_price=Decimal("99.00"),
+        stage="EARLY_STAGE_IGNITION",
+    )
+    merged_dup, _ = pam._merge_duplicate_alert(dup_primary, dup_incoming)
+    assert merged_dup.alert_ts_ns == alert_base_ns + 9
+    assert merged_dup.stage == "EARLY_STAGE_IGNITION"
+
+
+def test_w7_r7_p2_b_manifest_generated_at_utc_preserves_exact_ns(tmp_path: Path) -> None:
+    """W7 R7 P2-B: Manifest generated_at_utc preserves exact ns matching eval_ts_utc."""
+    gen_base = FIXED_GENERATED_AT  # 2026-12-16T16:00:00+00:00
+    gen_ns_1 = pam._dt_to_epoch_ns(gen_base) + 1
+    expected_iso = "2026-12-16T16:00:00.000000001+00:00"
+
+    alert = _alert(
+        alert_id="p2b-alert",
+        symbol="NVDA",
+        alert_ts_utc=datetime(2026, 12, 16, 15, 58, 0, tzinfo=UTC),
+    )
+    snaps = [
+        ForwardPriceSnapshot(
+            symbol="NVDA",
+            eval_ts_utc=gen_base,
+            eval_ts_ns=gen_ns_1,
+            price=Decimal("103.00"),
+        ),
+        # +1 ns after generated_at_ns -> MUST be rejected as future!
+        ForwardPriceSnapshot(
+            symbol="NVDA",
+            eval_ts_utc=gen_base,
+            eval_ts_ns=gen_ns_1 + 1,
+            price=Decimal("199.00"),
+        ),
+    ]
+
+    variants: tuple[tuple[str, dict[str, Any]], ...] = (
+        ("iso_z", {"generated_at_utc": "2026-12-16T16:00:00.000000001Z"}),
+        ("iso_hour_offset", {"generated_at_utc": "2026-12-16T16:00:00.000000001+00"}),
+        ("int_ns", {"generated_at_utc": gen_ns_1}),
+        ("dt_and_ns", {"generated_at_utc": gen_base, "generated_at_ns": gen_ns_1}),
+        ("ns_only", {"generated_at_utc": None, "generated_at_ns": gen_ns_1}),
+    )
+    for label, gen_kwargs in variants:
+        manifest = build_post_alert_performance_manifest(
+            alerts=[alert],
+            forward_snapshots=snaps,
+            min_horizon_sec=60,
+            **gen_kwargs,
+        )
+        assert manifest["generated_at_utc"] == expected_iso, label
+        assert manifest["usable_denominator"] == 1, label
+        rec = manifest["records"][0]
+        assert rec["eval_ts_utc"] == expected_iso, label
+        assert manifest["generated_at_utc"] == rec["eval_ts_utc"], label
+        assert rec["future_clock_rejected_bars_count"] == 1, label
+        assert Decimal(rec["eval_price"]) == Decimal("103.0000"), label
+        assert verify_manifest_sha256(manifest) is True, label
+
+    # CLI --generated-at-utc with sub-us ns also emits matching generated_at_utc & eval_ts_utc.
+    mdir = tmp_path / "p2b_cli_dir"
+    pdir = mdir / "tv_sota_pack"
+    pdir.mkdir(parents=True)
+    (pdir / "staged_tv_presets.json").write_text(
+        json.dumps(
+            {
+                "presets": [
+                    {
+                        "alert_id": "p2b-cli",
+                        "symbol": "NVDA",
+                        "side": "BUY",
+                        "trigger_price": 100.0,
+                        "stop_price": 99.0,
+                        "staged_at_utc": "2026-12-16T15:58:00Z",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    fwd_jsonl = tmp_path / "p2b_cli_snaps.jsonl"
+    fwd_jsonl.write_text(
+        json.dumps(
+            {"symbol": "NVDA", "eval_ts_utc": "2026-12-16T16:00:00.000000001Z", "price": "103.00"}
+        )
+        + "\n"
+        + json.dumps(
+            {"symbol": "NVDA", "eval_ts_utc": "2026-12-16T16:00:00.000000002Z", "price": "199.00"}
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    out_manifest = tmp_path / "p2b_cli_out.json"
+    rc = main(
+        [
+            "--manifest-dir",
+            str(mdir),
+            "--forward-snapshots",
+            str(fwd_jsonl),
+            "--generated-at-utc",
+            "2026-12-16T16:00:00.000000001Z",
+            "--out",
+            str(out_manifest),
+        ]
+    )
+    assert rc == 0
+    cli_manifest = json.loads(out_manifest.read_text(encoding="utf-8"))
+    assert cli_manifest["generated_at_utc"] == expected_iso
+    assert cli_manifest["records"][0]["eval_ts_utc"] == expected_iso
+    assert cli_manifest["records"][0]["future_clock_rejected_bars_count"] == 1
+    assert verify_manifest_sha256(cli_manifest) is True
+
+    # Fail-closed validation on disagreeing generated_at_ns, bool, or week-date.
+    with pytest.raises(CausalGuardViolationError):
+        build_post_alert_performance_manifest(
+            alerts=[alert],
+            forward_snapshots=snaps,
+            generated_at_utc="2026-12-16T16:00:00.000000001Z",
+            generated_at_ns=gen_ns_1 + 1,
+        )
+    with pytest.raises(CausalGuardViolationError):
+        build_post_alert_performance_manifest(
+            alerts=[alert],
+            forward_snapshots=snaps,
+            generated_at_utc=None,
+            generated_at_ns=cast(int, False),
+        )
+    with pytest.raises(CausalGuardViolationError):
+        build_post_alert_performance_manifest(
+            alerts=[alert],
+            forward_snapshots=snaps,
+            generated_at_utc="2026-W51-3T16:00:00.000000001Z",
+        )
