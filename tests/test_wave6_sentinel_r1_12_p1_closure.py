@@ -1021,3 +1021,129 @@ def test_w6_r4_p2_02_hour_only_iso_offset_parses_exact_ns_python_and_polars(tmp_
         allow_network=False,
     )
     assert res_polars["block_chase"] is True
+
+
+# ---------------------------------------------------------------------------
+# Wave 7 / Sentinel R5 strict ISO-8601 grammar closure (7 counterexamples)
+# ---------------------------------------------------------------------------
+
+
+def _r5_polars_parse(raw: str) -> Any:
+    return (
+        pl.DataFrame({"accepted": [raw]})
+        .select(feeds._polars_sec_accepted_utc_expr(pl.String(), allow_naive_utc=False).alias("p"))
+        .item()
+    )
+
+
+def _r5_guard_single_s3(tmp_path: Path, accepted: str) -> dict[str, Any]:
+    sec_symbols = tmp_path / "r5_symbols.parquet"
+    pl.DataFrame(
+        {"cik": [909], "symbol": ["RFIV"], "sic": ["2834"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    sec_filings = tmp_path / f"r5_{abs(hash(accepted))}.parquet"
+    pl.DataFrame(
+        {
+            "cik": [909],
+            "filed": ["2026-10-01"],
+            "accepted": [accepted],
+            "form": ["S-3"],
+            "items": [""],
+        }
+    ).write_parquet(sec_filings)
+    return feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="RFIV",
+        trigger_ts_utc=datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC),
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        prewall_enforced=True,
+        allow_network=False,
+    )
+
+
+def test_w7_r5_p1_01_subnanosecond_trigger_floors_never_admits_future_filing() -> None:
+    """R5 P1-1: sub-ns trigger digits floor (never push the trigger clock forward)."""
+    res = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="SUBN",
+        trigger_ts_utc="2026-10-01T14:00:00.0000000001Z",
+        filings=[
+            {
+                "symbol": "SUBN",
+                "form": "8-K",
+                "items": "2.02",
+                "accepted": "2026-10-01T14:00:00.000000001Z",
+            }
+        ],
+        prewall_enforced=True,
+    )
+    assert res["catalyst_confirmed"] is False
+    assert res["excluded_lookahead_count"] == 1
+    t14 = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+    floor = feeds._parse_tz_aware_utc_and_ns_strict(
+        "2026-10-01T14:00:00.0000000001Z", subns_rounding="floor"
+    )
+    ceil = feeds._parse_tz_aware_utc_and_ns_strict("2026-10-01T14:00:00.0000000001Z")
+    assert floor is not None and floor[1] == t14
+    assert ceil is not None and ceil[1] == t14 + 1
+
+
+def test_w7_r5_p1_02_polars_ten_digit_trailing_zero_s3_still_blocks(tmp_path: Path) -> None:
+    """R5 P1-2 (closed by #511, locked here): >9-digit trailing-zero S-3 keeps its veto."""
+    res = _r5_guard_single_s3(tmp_path, "2026-10-01T13:59:59.9999999990Z")
+    assert res["block_chase"] is True
+
+
+def test_w7_r5_p1_03_minute_precision_iso_parses_in_python_and_blocks_s3(tmp_path: Path) -> None:
+    """R5 P1-3: ISO-8601 `HH:MM` / `HHMM` (no seconds) parses with sec=0 and keeps S-3 veto."""
+    t1359 = feeds._dt_to_ns(datetime(2026, 10, 1, 13, 59, 0, tzinfo=UTC))
+    for raw in ("2026-10-01T13:59Z", "2026-10-01T09:59-04:00", "20261001T1359Z"):
+        py = feeds._parse_tz_aware_utc_and_ns_strict(raw)
+        assert py is not None and py[1] == t1359, raw
+        pl_val = _r5_polars_parse(raw)
+        assert pl_val is not None, raw
+        assert feeds._dt_to_ns(pl_val) == t1359, raw
+    for raw in ("2026-10-01T13:59Z", "20261001T1359Z"):
+        assert _r5_guard_single_s3(tmp_path, raw)["block_chase"] is True, raw
+
+
+def test_w7_r5_p1_04_non_ascii_unicode_digits_rejected_python_and_polars() -> None:
+    """R5 P1-4: fullwidth / non-ASCII digits never parse (ASCII-only grammar)."""
+    for raw in (
+        "2026-10-01T14:30:00+0\uff11:00",
+        "\uff12026-10-01T14:30:00Z",
+        "2026-10-01T14:30:0\u0660Z",
+        "2026100114300\uff10",
+    ):
+        assert feeds._parse_tz_aware_utc_and_ns_strict(raw) is None, raw
+        assert _r5_polars_parse(raw) is None, raw
+
+
+def test_w7_r5_p1_05_and_06_polars_rejects_leap_second_and_ns_overflow_years(
+    tmp_path: Path,
+) -> None:
+    """R5 P1-5/P1-6: sec=60 never rolls over; year 2611 never wraps int64 ns into 2026."""
+    for raw in (
+        "20261001T135860Z",
+        "2026-10-01T13:58:60Z",
+        "2026-10-01T24:00:00Z",
+        "2026-13-01T00:00:00Z",
+        "26110401T135959Z",
+        "2611-04-01T13:59:59Z",
+        "16000101T000000Z",
+        "26110401135959",
+    ):
+        assert _r5_polars_parse(raw) is None, raw
+    assert _r5_guard_single_s3(tmp_path, "26110401T135959Z")["block_chase"] is False
+    py_2611 = feeds._parse_tz_aware_utc_and_ns_strict("2611-04-01T13:59:59Z")
+    assert py_2611 is not None and py_2611[0].year == 2611
+
+
+def test_w7_r5_p2_01_boundary_overflow_fails_closed_without_exceptions() -> None:
+    """R5 P2-1: year-10000 ceil and year-1 offset underflow return None, never raise."""
+    for raw in (
+        "9999-12-31T23:59:59.9999999999Z",
+        "0001-01-01T00:00:00+01",
+        "99991231235959",
+    ):
+        assert feeds._parse_tz_aware_utc_and_ns_strict(raw) is None, raw
+        assert feeds._parse_tz_aware_utc_strict(raw) is None, raw
