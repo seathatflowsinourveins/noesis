@@ -1126,6 +1126,252 @@ def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path:
     )
     assert cockpit.load_pine_companion_summary(mixed_repo).passes_v2_contract is False
 
+    # Case I (W86 P1.1): single-quoted 'https://a' + indented alert("x") + 'https://b' is caught,
+    # while triple-quoted string containing alert(x) is NOT falsely counted.
+    url_alert_repo = tmp_path / "url_alert_repo"
+    url_alert_pine = url_alert_repo / companion_rel
+    url_alert_pine.parent.mkdir(parents=True)
+    url_alert_pine.write_text(
+        canon_pine
+        + "\nif barstate.isconfirmed and str.length('https://a') > 0\n"
+        + '    alert("x")\n'
+        + "string trailing = 'https://b'\n",
+        encoding="utf-8",
+    )
+    (url_alert_repo / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+    sum_url_alert = cockpit.load_pine_companion_summary(url_alert_repo)
+    assert sum_url_alert.raw_alert_calls == 1
+    assert sum_url_alert.passes_v2_contract is False
+
+    # Nested quotes & // inside valid Pine strings are ignored; unclosed strings fail closed.
+    quoted_ok_repo = tmp_path / "quoted_str_repo"
+    quoted_ok_pine = quoted_ok_repo / companion_rel
+    quoted_ok_pine.parent.mkdir(parents=True)
+    quoted_ok_pine.write_text(
+        canon_pine
+        + """\nstring doc_sq = 'quote " alert(x) " // not comment' """
+        + """\nstring doc_dq = "quote ' alert(x) ' // not comment"\n""",
+        encoding="utf-8",
+    )
+    (quoted_ok_repo / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+    sum_quoted = cockpit.load_pine_companion_summary(quoted_ok_repo)
+    assert sum_quoted.raw_alert_calls == 0
+    assert sum_quoted.passes_v2_contract is True
+
+    unclosed_repo = tmp_path / "unclosed_str_repo"
+    unclosed_pine = unclosed_repo / companion_rel
+    unclosed_pine.parent.mkdir(parents=True)
+    unclosed_pine.write_text(canon_pine + '\nstring bad_s = "unclosed\n', encoding="utf-8")
+    (unclosed_repo / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+    assert cockpit.load_pine_companion_summary(unclosed_repo).passes_v2_contract is False
+
+    # Case J (W86 P1.3): aliasless extra import, duplicate ta/14, //@version=60, ambiguous map pin
+    for label, mutated_pine, mutated_umap in (
+        (
+            "aliasless_rv4",
+            canon_pine.replace(
+                "import PineCoders/Time/5 as pctime\n",
+                "import PineCoders/Time/5 as pctime\nimport TradingView/RelativeValue/4\n",
+            ),
+            canon_umap,
+        ),
+        (
+            "dup_ta14",
+            canon_pine.replace(
+                "import TradingView/ta/14 as tvta\n",
+                "import TradingView/ta/14 as tvta\nimport TradingView/ta/14 as tvta\n",
+            ),
+            canon_umap,
+        ),
+        (
+            "ver60",
+            canon_pine.replace("//@version=6", "//@version=60", 1),
+            canon_umap,
+        ),
+        (
+            "revoked_pin",
+            canon_pine,
+            canon_umap.replace('"TradingView/ta/14"', '"TradingView/ta/14 (REVOKED)"'),
+        ),
+        (
+            "double_pin_token",
+            canon_pine,
+            canon_umap.replace('"TradingView/ta/14"', '"TradingView/ta/14 TradingView/ta/10"'),
+        ),
+    ):
+        rdir = tmp_path / f"p13_{label}"
+        pfile = rdir / companion_rel
+        pfile.parent.mkdir(parents=True)
+        pfile.write_text(mutated_pine, encoding="utf-8")
+        (rdir / "upstream-map.toml").write_text(mutated_umap, encoding="utf-8")
+        assert cockpit.load_pine_companion_summary(rdir).passes_v2_contract is False, label
+
+    # Case K (W86 P1.4): assigned plot calls, plotarrow, positional series color exceed 16 slots
+    for label, extra_code in (
+        ("assigned_plots", "\np0=plot(close)\np1=plot(close)\np2=plot(close)\np3=plot(close)\n"),
+        (
+            "plotarrows",
+            "\nplotarrow(close)\nplotarrow(close)\nplotarrow(close)\nplotarrow(close)\n",
+        ),
+        (
+            "pos_series_color",
+            '\nplot(close, "a", my_dyn_col)\nplot(close, "b", my_dyn_col)\n',
+        ),
+    ):
+        rdir = tmp_path / f"p14_{label}"
+        pfile = rdir / companion_rel
+        pfile.parent.mkdir(parents=True)
+        pfile.write_text(canon_pine + extra_code, encoding="utf-8")
+        (rdir / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+        s_p14 = cockpit.load_pine_companion_summary(rdir)
+        assert s_p14.plot_slots >= 17, label
+        assert s_p14.passes_v2_contract is False, label
+
+    # Case L (W86 P1.5 & P2.2): stripped [idx_htf]/[idx_cur], order_eligible=true, condition=true,
+    # barstate.isconfirmed OR-bypass, and signal := reassignment all fail closed; string containing
+    # 'request.security( request.security(' does NOT inflate request_calls.
+    for label, mutated_pine in (
+        ("no_htf_idx", canon_pine.replace("[idx_htf]", "").replace("[idx_cur]", "")),
+        (
+            "order_elig_true",
+            canon_pine.replace(r"order_eligible\":false", r"order_eligible\":true", 1),
+        ),
+        (
+            "cond_true",
+            canon_pine.replace("alertcondition(early_ign_long,", "alertcondition(true,", 1),
+        ),
+        (
+            "raw_or_bypass",
+            canon_pine.replace(
+                "bool raw_ign_long    = barstate.isconfirmed and",
+                "bool raw_ign_long    = barstate.isconfirmed or true and",
+                1,
+            ),
+        ),
+        (
+            "sig_reassigned",
+            canon_pine + "\nearly_ign_long := true\n",
+        ),
+    ):
+        assert mutated_pine != canon_pine, f"mutation no-op: {label}"
+        rdir = tmp_path / f"p15_{label}"
+        pfile = rdir / companion_rel
+        pfile.parent.mkdir(parents=True)
+        pfile.write_text(mutated_pine, encoding="utf-8")
+        (rdir / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+        assert cockpit.load_pine_companion_summary(rdir).passes_v2_contract is False, label
+
+    # Case K2 (W86 P1.4 positional dynamic color after `==` expression)
+    pos_dyn_dir = tmp_path / "p14_pos_dyn_eq"
+    pos_dyn_pine = pos_dyn_dir / companion_rel
+    pos_dyn_pine.parent.mkdir(parents=True)
+    pos_dyn_pine.write_text(
+        canon_pine
+        + "\nplot(close == open ? 1 : 0, 'x', close > open ? color.lime : color.red)"
+        + "\nplot(close == open ? 1 : 0, 'y', close > open ? color.lime : color.red)\n",
+        encoding="utf-8",
+    )
+    (pos_dyn_dir / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+    s_pos_dyn = cockpit.load_pine_companion_summary(pos_dyn_dir)
+    assert s_pos_dyn.plot_slots >= 17
+    assert s_pos_dyn.passes_v2_contract is False
+
+    # Case M (W86 P1.2 single-read TOCTOU immunity + P1.6 Marimo UI fail-closed branches)
+    orig_read_bytes = Path.read_bytes
+    orig_read_text = Path.read_text
+    companion_reads = 0
+    umap_reads = 0
+
+    def _counting_read_bytes(self: Path) -> bytes:
+        nonlocal companion_reads, umap_reads
+        if self.name == "tier0_pure_upstream_sota_24x5.pine":
+            companion_reads += 1
+        elif self.name == "upstream-map.toml":
+            umap_reads += 1
+        return orig_read_bytes(self)
+
+    def _counting_read_text(
+        self: Path,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> str:
+        nonlocal umap_reads
+        if self.name == "upstream-map.toml":
+            umap_reads += 1
+        return orig_read_text(self, encoding=encoding, errors=errors, newline=newline)
+
+    from unittest.mock import patch
+
+    with (
+        patch.object(Path, "read_bytes", _counting_read_bytes),
+        patch.object(Path, "read_text", _counting_read_text),
+    ):
+        snap_once = cockpit.build_cockpit_snapshot(
+            data_root=tmp_path / "no_data_once",
+            repo_root=REPO_ROOT,
+        )
+    assert snap_once.pine_companion.passes_v2_contract is True
+    assert companion_reads == 1, f"expected 1 companion read, got {companion_reads}"
+    assert umap_reads == 1, f"expected 1 upstream-map.toml read, got {umap_reads}"
+
+    marimo_src = MARIMO_APP.read_text(encoding="utf-8")
+    assert "_pine_verified" in marimo_src
+    assert "UNAVAILABLE / AUDIT_DRIFT" in marimo_src
+
+    str_req_repo = tmp_path / "p22_str_req"
+    str_req_pine = str_req_repo / companion_rel
+    str_req_pine.parent.mkdir(parents=True)
+    str_req_pine.write_text(
+        canon_pine.replace("lookahead=barmerge.lookahead_off", "lookahead = barmerge.lookahead_off")
+        + "\nstring note = 'request.security( request.security('\n",
+        encoding="utf-8",
+    )
+    (str_req_repo / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+    sum_p22 = cockpit.load_pine_companion_summary(str_req_repo)
+    assert sum_p22.request_calls == 1
+    assert sum_p22.passes_v2_contract is True
+
+    # Case M (W86 P1.6 + Adjacent Inherited P1): map-only repo strips live/verified notes,
+    # duplicate unprotected_shares_count & incompatible paper_only fail closed.
+    map_only_repo = tmp_path / "map_only_repo"
+    map_only_repo.mkdir(parents=True)
+    (map_only_repo / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+    snap_map_only = cockpit.build_cockpit_snapshot(
+        data_root=_build_synthetic_data_root(tmp_path / "data_map_only"),
+        repo_root=map_only_repo,
+        now_utc=FIXED_NOW_UTC,
+    )
+    assert snap_map_only.pine_companion.passes_v2_contract is False
+    for row in snap_map_only.tv_upstream_catalog_df.to_dicts():
+        if row["kind"] == "Pine v6 Library":
+            assert "AUDIT_DRIFT" in row["notes"]
+
+    dup_prot_root = _build_synthetic_data_root(tmp_path / "dup_prot_data")
+    (dup_prot_root / "manifests" / "paper_farm_live_performance_manifest.json").write_text(
+        '{"paper_only": true, "live_execution_enabled": false, '
+        '"live_lane_performance": {"unprotected_shares_count": 9, "unprotected_shares_count": 0}}',
+        encoding="utf-8",
+    )
+    snap_dup_prot = cockpit.build_cockpit_snapshot(
+        data_root=dup_prot_root, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert snap_dup_prot.safety.protection_verified is False
+    assert snap_dup_prot.safety.all_shares_protected is False
+
+    conflict_prot_root = _build_synthetic_data_root(tmp_path / "conflict_prot_data")
+    (conflict_prot_root / "manifests" / "paper_farm_live_performance_manifest.json").write_text(
+        '{"paper_only": true, "live_execution_enabled": false, '
+        '"live_lane_performance": {"unprotected_shares_count": 0}, '
+        '"summary": {"unprotected_shares_count": 3}}',
+        encoding="utf-8",
+    )
+    snap_conflict = cockpit.build_cockpit_snapshot(
+        data_root=conflict_prot_root, repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    )
+    assert snap_conflict.safety.protection_verified is False
+    assert snap_conflict.safety.all_shares_protected is False
+
 
 def _assert_w82_tv_upstream_catalog_fail_closed_with_explicit_repo_root(tmp_path: Path) -> None:
     """W81-OCR-COCKPIT-02: explicit repo_root fails closed on missing/invalid upstream-map.toml."""
@@ -1315,3 +1561,31 @@ def _assert_w82_retirement_scoreboard_per_metric_ceilings_and_dynamic_alert_delt
         )
     }
     assert card_on_rows["Live TV Layout 3 (#462)"]["status"] == "AUDIT_DRIFT"
+    assert nominal_rows["Live TV Layout 3 (#462)"]["status"] == "STATIC_CONTRACT_OK"
+
+    # W86 P2.1: direct API exposure enforces exact ta/14 pin, pane>=65%, subpanes<=1, and
+    # omitted pine_companion fails closed instead of manufacturing green.
+    for bad_sum, bad_surface in (
+        (
+            cockpit.PineCompanionCockpitSummary(admitted_ta_pin="TradingView/ta/10"),
+            "Pine v6 Companion LOC",
+        ),
+        (cockpit.PineCompanionCockpitSummary(admitted_ta_pin=""), "Pine v6 Companion LOC"),
+        (
+            cockpit.PineCompanionCockpitSummary(min_price_pane_height_pct=64),
+            "Live TV Layout 3 (#462)",
+        ),
+        (cockpit.PineCompanionCockpitSummary(max_lower_subpanes=2), "Live TV Layout 3 (#462)"),
+    ):
+        brows = {
+            r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(bad_sum)
+        }
+        assert brows[bad_surface]["status"] == "AUDIT_DRIFT"
+
+    _, omitted_board_df = cockpit.build_midpoint_shadow_and_upstream_dfs(
+        cockpit.build_midpoint_shadow_status(None),
+        pine_companion=None,
+    )
+    omitted_rows = {r["surface"]: r for r in omitted_board_df.to_dicts()}
+    assert omitted_rows["Pine v6 Companion LOC"]["status"] == "AUDIT_DRIFT"
+    assert omitted_rows["Live TV Layout 3 (#462)"]["status"] == "AUDIT_DRIFT"

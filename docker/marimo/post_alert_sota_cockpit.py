@@ -497,19 +497,29 @@ def _(
 
     # ── View 4: Pure-Upstream TV Indicator Catalog & Admitted ta/14 Parity ────
     _pine = snapshot.pine_companion
-    _loc_red_pct = round((1.0 - (_pine.loc / 2771.0)) * 100.0, 1)
+    _pine_verified = (
+        _pine.passes_v2_contract and _pine.loc > 0 and _pine.admitted_ta_pin == "TradingView/ta/14"
+    )
+    _loc_red_pct = round((1.0 - (_pine.loc / 2771.0)) * 100.0, 1) if _pine_verified else None
+    _view4_header = (
+        f"Active Pure-Upstream TradingView Pine v6 Companion "
+        f"({_pine.loc} LOC, {_pine.plot_slots}/{_pine.max_plot_slots} slots, "
+        f"{_pine.admitted_ta_pin}, #462)\n"
+        f"Institutional 2-Pane (>={_pine.min_price_pane_height_pct}% Candles, "
+        f"<={_pine.max_lower_subpanes} Volume delta sub-pane | "
+        f"i_show_card={str(not _pine.show_card_default_false).lower()} | "
+        f"i_plot_vwap={str(not _pine.plot_vwap_default_false).lower()} | "
+        f"clean_status_line={_pine.clean_status_line})"
+        if _pine_verified
+        else (
+            "UNAVAILABLE / AUDIT_DRIFT — Pure-Upstream TradingView Pine v6 Companion\n"
+            "(Companion script or upstream-map.toml failed strict fail-closed audit; "
+            "static contract unverified)"
+        )
+    )
     view4_body = mo.vstack(
         [
-            mo.plain_text(
-                f"Active Pure-Upstream TradingView Pine v6 Companion "
-                f"({_pine.loc} LOC, {_pine.plot_slots}/{_pine.max_plot_slots} slots, "
-                f"{_pine.admitted_ta_pin}, #462)\n"
-                f"Institutional 2-Pane (>={_pine.min_price_pane_height_pct}% Candles, "
-                f"<={_pine.max_lower_subpanes} Volume delta sub-pane | "
-                f"i_show_card={str(not _pine.show_card_default_false).lower()} | "
-                f"i_plot_vwap={str(not _pine.plot_vwap_default_false).lower()} | "
-                f"clean_status_line={_pine.clean_status_line})"
-            ),
+            mo.plain_text(_view4_header),
             mo.ui.table(
                 snapshot.tv_upstream_catalog_df,
                 selection=None,
@@ -525,9 +535,9 @@ def _(
                 },
             ),
             mo.plain_text(
-                "Admitted TradingView/ta/14 (+10 Exports), RelativeValue/3 & "
-                "PineCoders/Time/5 Status\n"
-                "(Derived from tv_indicator_layout_manifest.py & upstream-map.toml per ADR-0055)"
+                "TradingView Upstream Library Admission Status "
+                "(ta/14, RelativeValue/3 & PineCoders/Time/5)\n"
+                "(Derived live from upstream-map.toml per ADR-0055; fail-closed on drift)"
             ),
             mo.ui.table(
                 snapshot.ta14_upgrade_diff_df,
@@ -600,22 +610,28 @@ def _(
             mo.hstack(
                 [
                     mo.stat(
-                        value=f"2,771 -> {_pine.loc} LOC",
+                        value=(f"2,771 -> {_pine.loc} LOC" if _pine_verified else "UNAVAILABLE"),
                         label="Direct Upstream Pine LOC (#462)",
                         caption=(
                             f"-{_loc_red_pct:.1f}% | {_pine.admitted_ta_pin} | "
                             f"2-pane (>={_pine.min_price_pane_height_pct}% candles, "
                             f"<={_pine.max_lower_subpanes} sub-pane)"
+                            if _pine_verified and _loc_red_pct is not None
+                            else "AUDIT_DRIFT / fail-closed (companion audit unavailable)"
                         ),
                         bordered=True,
                     ),
                     mo.stat(
-                        value=f"142 -> {_pine.plot_slots} Slots",
+                        value=(
+                            f"142 -> {_pine.plot_slots} Slots" if _pine_verified else "AUDIT_DRIFT"
+                        ),
                         label="Plot Slots & Institutional 2-Pane",
                         caption=(
                             f"i_show_card={str(not _pine.show_card_default_false).lower()} | "
                             f"i_plot_vwap={str(not _pine.plot_vwap_default_false).lower()} | "
                             f"clean_status={_pine.clean_status_line} | 0 CDP"
+                            if _pine_verified
+                            else "Layout & companion flags UNVERIFIED (fail-closed) | 0 CDP"
                         ),
                         bordered=True,
                     ),
@@ -648,9 +664,13 @@ def _(
                 },
             ),
             mo.plain_text(
-                f"Direct SOTA Upstream Legacy Retirement & Institutional 2-Pane Scoreboard (#462)\n"
-                f"(22->0 custom blocks | 0 active CDP :9223 | {_pine.admitted_ta_pin} | "
-                f"{_pine.loc} LOC)"
+                "Direct SOTA Upstream Legacy Retirement & Institutional 2-Pane Scoreboard (#462)\n"
+                + (
+                    f"(22->0 custom blocks | 0 active CDP :9223 | {_pine.admitted_ta_pin} | "
+                    f"{_pine.loc} LOC)"
+                    if _pine_verified
+                    else "(22->0 custom blocks | 0 active CDP :9223 | AUDIT_DRIFT / UNVERIFIED)"
+                )
             ),
             mo.ui.table(
                 snapshot.upstream_retirement_scoreboard_df,
