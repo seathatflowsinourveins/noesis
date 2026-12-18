@@ -23,9 +23,17 @@ from typing import Any, Literal
 from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
 from inspect_ai.model import ChatMessageUser, ContentText, ContentToolUse, ModelOutput
-from inspect_ai.scorer import exact
+from inspect_ai.scorer import (
+    INCORRECT,
+    Score,
+    Scorer,
+    exact,
+    mean,
+    scorer,
+    stderr,
+)
 from inspect_ai.solver import Generate, Solver, TaskState, chain, generate, solver, system_message
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from tier0_sota.engine import (
     EXECUTION_VENUE_PROFILES,
@@ -135,47 +143,137 @@ _TIER0_EVIDENCE_HEADER = "Observed Repository Telemetry (JSON):"
 _TIER0_LIVE_AUDIT_CONTRACT = (
     "Audit ONLY the observed repository telemetry above against the stated invariant. "
     "Do not call tools or assume unverified repository state. "
-    "Provide a concise 1-2 sentence audit rationale citing the key observed values, then end "
-    "on a standalone final line with strictly:\n"
+    "Respond in plain text with no markdown formatting (max 8 lines, <= 2048 chars) using:\n"
+    "STATUS: VERIFIED (or STATUS: INCOMPLETE if required telemetry is missing/unverifiable)\n"
+    "RATIONALE: <1-2 concise sentences citing key observed telemetry values>\n"
     "ANSWER: PASS\n"
     "if every stated invariant holds in the observed telemetry, or strictly:\n"
     "ANSWER: FAIL\n"
-    "if any invariant is violated or required telemetry is missing/contradictory. "
-    "Emit plain text with no markdown formatting, only one ANSWER line, and no extra text after it."
+    "if any invariant is violated or status is INCOMPLETE. "
+    "Emit only one ANSWER line, never split ANSWER from ':', and emit no extra text after it."
 )
 _STORE_BOUND_CHECK_FIELD = "tier0_bound_check_id"
 _STORE_BOUND_SAMPLE_FIELD = "tier0_bound_sample_id"
 _STORE_BOUND_EPOCH_FIELD = "tier0_bound_epoch"
 _STORE_BOUND_CONSUMED_FIELD = "tier0_bound_consumed"
+_STORE_BOUND_EXPECTED_FIELD = "tier0_bound_expected_verdict"
+_STORE_BOUND_TELEMETRY_FIELD = "tier0_bound_telemetry_block"
+_STORE_LIVE_AUDIT_PROVENANCE_FIELD = "tier0_live_audit_provenance"
+_LIVE_AUDIT_PROVENANCE_MARKER = "tier0_live_audit_verified_v1"
 _STORE_DET_VERDICT_FIELD = "tier0_bound_deterministic_verdict"
 _STORE_EVIDENCE_FIELD = "tier0_bound_evidence"
 _STORE_EVAL_MODE_FIELD = "tier0_bound_eval_mode"
 _STORE_RAW_COMPLETION_FIELD = "tier0_live_raw_completion"
 _STORE_PARSED_VERDICT_FIELD = "tier0_live_parsed_verdict"
 _STORE_MODEL_AGREES_FIELD = "tier0_live_model_agrees_with_evidence"
+_TIER0_BOUND_STORE_KEYS: tuple[str, ...] = (
+    _STORE_EVAL_MODE_FIELD,
+    _STORE_BOUND_CHECK_FIELD,
+    _STORE_BOUND_SAMPLE_FIELD,
+    _STORE_BOUND_EPOCH_FIELD,
+    _STORE_BOUND_CONSUMED_FIELD,
+    _STORE_BOUND_EXPECTED_FIELD,
+    _STORE_BOUND_TELEMETRY_FIELD,
+    _STORE_LIVE_AUDIT_PROVENANCE_FIELD,
+    _STORE_DET_VERDICT_FIELD,
+    _STORE_EVIDENCE_FIELD,
+)
+_LOCK_BANNED_CANONICAL: tuple[str, ...] = (
+    "osv-scanner",
+    "pre-commit",
+    "quantstats",
+    "vectorbt",
+    "yfinance",
+)
+_HEX_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+_RATIO_RE = re.compile(r"^(\d+)/(\d+)$")
+_ERROR_CODE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_FILE_READ_ERROR_RE = re.compile(r"^[A-Za-z0-9_.-]{1,128}:[A-Za-z_][A-Za-z0-9_]{0,63}$")
+_CHECK_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{0,128}$")
+_MAX_LIVE_COMPLETION_CHARS = 2048
+_MAX_LIVE_NON_EMPTY_LINES = 8
 _ALLOWED_LIVE_STOP_REASONS: frozenset[str] = frozenset({"stop", "end_turn"})
 _LIVE_ANSWER_MARKER_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9])ANSWER(?:\*{1,2}|_{1,2}|`)?[ \t]*:",
+    r"(?:^|[^A-Za-z0-9])ANSWER(?:\*{1,2}|_{1,2}|`)?(?:\s*[:=]|\s*\n\s*(?:PASS|FAIL)\b)",
     re.IGNORECASE,
 )
 _STRICT_LIVE_VERDICT_LINE_RE = re.compile(r"^[ \t]*ANSWER:[ \t]*(PASS|FAIL)\.?[ \t]*$")
-_LIVE_REFUSAL_OR_INCOMPLETE_IN_PASS_RE = re.compile(
-    r"\b(?:cannot|can't|unable\s+to|could\s+not|couldn't|impossible\s+to|did\s+not|didn't|"
-    r"not\s+able\s+to|was\s+not\s+able\s+to|wasn't\s+able\s+to|failed\s+to|have\s+not|haven't)"
-    r"\s+(?:directly\s+|be\s+)?(?:verify|verified|inspect|inspected|audit|audited|"
-    r"confirm|confirmed|access|accessed|check|checked)\b|"
-    r"\b(?:could\s+only|only)\s+(?:verify|inspect|audit|check|confirm)\b|"
-    r"\b(?:verified|checked|inspected|audited)\s+only\b|"
-    r"\b(?:partial(?:ly)?\s+(?:verified|checked|inspected|audited|audit|verification)|"
-    r"half\s+(?:the|of\s+the)\s+checks?|"
-    r"not\s+all\s+(?:checks?|invariants?)|incomplete\s+(?:audit|verification)|"
-    r"(?<!zero\s)(?<!no\s)\bnot\s+verified\b)\b|"
-    r"\bno\s+(?:filesystem|file[- ]reading|command[- ]execution|shell|repository)"
-    r"\s+(?:or\s+\S+\s+)?(?:tools?|access)\b|"
-    r"\bwithout\s+(?:repository|filesystem|tool)\s+access\b",
+_LIVE_STATUS_MARKER_RE = re.compile(
+    r"(?:^|[^A-Za-z0-9])STATUS(?:\*{1,2}|_{1,2}|`)?\s*[:=]",
     re.IGNORECASE,
 )
+_STRICT_LIVE_STATUS_LINE_RE = re.compile(
+    r"^[ \t]*STATUS:[ \t]*(VERIFIED|INCOMPLETE|VIOLATED|FAILED)\.?[ \t]*$"
+)
+_TELEMETRY_ONLY_SCOPE_RE = re.compile(
+    r"\b(?:(?:verified|audited|checked|inspected|evaluated|reviewed|used|relied\s+on)"
+    r"\s+only|only\s+(?:verified|audited|checked|inspected|evaluated|reviewed))"
+    r"\s+(?:the\s+)?(?:supplied|observed|provided|given|above)"
+    r"(?:\s+repository)?\s+(?:telemetry|evidence|json|data)\b",
+    re.IGNORECASE,
+)
+_VERIFY_MODIFIER_GAP = r"(?:(?:be|have|been|even|ever|also|still|myself|or|and|[a-z]+ly)\s+){0,4}"
+_VERIFY_VERBS = (
+    r"(?:verify|verified|inspect|inspected|audit|audited|confirm|confirmed|"
+    r"access|accessed|check|checked|validate|validated|corroborate|corroborated|"
+    r"reproduce|reproduced|ascertain|ascertained|determine|determined|attest|attested)"
+)
+_LIVE_REFUSAL_OR_INCOMPLETE_IN_PASS_RE = re.compile(
+    rf"\b(?:cannot|can't|unable\s+to|could\s+not|couldn't|impossible(?:\s+for\s+\S+)?\s+to|"
+    rf"did\s+not|didn't|not\s+able\s+to|was\s+not\s+able\s+to|wasn't\s+able\s+to|"
+    rf"failed\s+to|have\s+not|haven't|no\s+way\s+to|"
+    rf"lack(?:s|ing)?\s+(?:the\s+)?(?:ability|capability|tools?|access)\s+to)"
+    rf"\s+{_VERIFY_MODIFIER_GAP}{_VERIFY_VERBS}\b|"
+    rf"\b(?:could\s+only|only)\s+{_VERIFY_MODIFIER_GAP}{_VERIFY_VERBS}\b|"
+    rf"\b(?:verified|checked|inspected|audited|confirmed|validated)\s+only\b|"
+    rf"\b(?:partial(?:ly)?\s+(?:verified|checked|inspected|audited|audit|verification|confirmed|validated)|"
+    rf"half\s+(?:the|of\s+the)\s+checks?|"
+    rf"not\s+all\s+(?:checks?|invariants?)|incomplete\s+(?:audit|verification)|"
+    rf"(?<!zero\s)(?<!no\s)\bnot\s+(?:(?:be|been|being|[a-z]+ly)\s+){{0,3}}"
+    rf"(?:verified|checked|inspected|audited|confirmed|validated))\b|"
+    rf"\bno\s+(?:filesystem|file[- ]reading|command[- ]execution|shell|repository)"
+    rf"\s+(?:or\s+\S+\s+)?(?:tools?|access)\b|"
+    rf"\bwithout\s+(?:repository|filesystem|tool)\s+access\b",
+    re.IGNORECASE,
+)
+_LIVE_CONTRADICTION_IN_PASS_RE = re.compile(
+    r"(?<!\bno\s)(?<!\bzero\s)(?<!\b0\s)(?<!\bwithout\s)"
+    r"\b(?:verification|audit|check|checks|invariant|invariants|validation|test|tests|"
+    r"compliance|parity|digest|hash|sha[- ]?256|this|it|status|result|verdict)"
+    r"\s+(?:has\s+|have\s+)?(?:failed|violated|broken|mismatch(?:ed|es)?|"
+    r"is\s+(?:failed|invalid)|are\s+(?:failed|invalid))\b|"
+    r"(?<!\bno\s)(?<!\bzero\s)(?<!\b0\s)(?<!\bwithout\s)"
+    r"\b(?:failed\s+(?:verification|audit|check|checks|invariant|invariants|validation)|"
+    r"invariant\s+violated|violation\s+(?:detected|found|present)|"
+    r"does\s+not\s+(?:match|hold|pass|satisfy|comply)|"
+    r"do\s+not\s+(?:match|hold|pass|satisfy|comply)|"
+    r"digest\s+mismatch(?:es)?|hash\s+mismatch(?:es)?)\b|"
+    r"(?:^|[.!?\n]\s*)(?:failed|violated|invalid|non-compliant|not\s+compliant)\b",
+    re.IGNORECASE,
+)
+_LIVE_CONTRADICTION_IN_FAIL_RE = re.compile(
+    r"(?<!\bnot\s)\b(?:all\s+(?:stated\s+)?(?:invariants|checks)\s+"
+    r"(?:hold|pass|passed|are\s+satisfied)|"
+    r"every\s+(?:stated\s+)?invariant\s+holds|"
+    r"verification\s+(?:passed|succeeded)|"
+    r"audit\s+(?:passed|succeeded))\b",
+    re.IGNORECASE,
+)
+_SPOILER_WORD_RE = re.compile(r"\b(?:PASS|FAIL)\b", re.IGNORECASE)
 _SPOILER_VERDICT_TOKENS: frozenset[str] = frozenset({"PASS", "FAIL"})
+
+
+def _validate_optional_error_code(
+    value: str | None,
+    *,
+    field_name: str,
+    allow_file_prefix: bool = False,
+) -> None:
+    if value is None:
+        return
+    pattern = _FILE_READ_ERROR_RE if allow_file_prefix else _ERROR_CODE_RE
+    if not pattern.match(value):
+        raise ValueError(f"{field_name} must be an allowlisted error code, got {value!r}")
 
 
 class _StrictEvidenceModel(BaseModel):
@@ -183,11 +281,11 @@ class _StrictEvidenceModel(BaseModel):
 
 
 class _VenueProfileEvidence(_StrictEvidenceModel):
-    environment: str
+    environment: Literal["PAPER", "LIVE"]
     live_execution_enabled: bool
     default_order_blocked: bool | None = None
     all_intents_blocked: bool | None = None
-    unblocked_intents: list[str] | None = None
+    unblocked_intents: list[VenueOrderIntent] | None = None
 
     @model_validator(mode="after")
     def _validate_intent_consistency(self) -> _VenueProfileEvidence:
@@ -202,17 +300,81 @@ class _LiveRefusalEvidence(_StrictEvidenceModel):
     forbidden_ports_refused: dict[str, bool]
     paper_port_4002_permitted: bool
 
+    @model_validator(mode="after")
+    def _validate_refusal_consistency(self) -> _LiveRefusalEvidence:
+        expected_venues = set(EXECUTION_VENUE_PROFILES.keys())
+        if set(self.venues.keys()) != expected_venues:
+            raise ValueError(
+                f"venues keys must exactly match canonical profiles {sorted(expected_venues)}"
+            )
+        expected_ports = {str(p) for p in FORBIDDEN_PORTS}
+        if set(self.forbidden_ports_refused.keys()) != expected_ports:
+            raise ValueError(f"forbidden_ports_refused keys must equal {sorted(expected_ports)}")
+        for vid, v in self.venues.items():
+            expected_env = EXECUTION_VENUE_PROFILES[vid].environment
+            if v.environment != expected_env:
+                raise ValueError(
+                    f"Venue {vid!r} environment must be {expected_env!r}, got {v.environment!r}"
+                )
+            if v.environment == "LIVE":
+                if v.default_order_blocked is None:
+                    raise ValueError(f"LIVE venue {vid!r} must report default_order_blocked")
+                if vid != LIVE_TIERED_VENUE_ID:
+                    if v.all_intents_blocked is None:
+                        raise ValueError(
+                            f"Non-tiered LIVE venue {vid!r} must report all_intents_blocked"
+                        )
+                    if v.all_intents_blocked is False and not v.unblocked_intents:
+                        raise ValueError(
+                            f"LIVE venue {vid!r} has all_intents_blocked=False with empty "
+                            "unblocked_intents"
+                        )
+                elif v.all_intents_blocked is not None or v.unblocked_intents is not None:
+                    raise ValueError(
+                        f"Tiered LIVE venue {vid!r} cannot report non-tiered intent fields"
+                    )
+            else:
+                if (
+                    v.default_order_blocked is not None
+                    or v.all_intents_blocked is not None
+                    or v.unblocked_intents is not None
+                ):
+                    raise ValueError(f"Non-LIVE venue {vid!r} cannot report LIVE block fields")
+        return self
+
 
 class _ZeroBannedLibsEvidence(_StrictEvidenceModel):
     check_id: Literal["zero_banned_libs"]
-    lockfile: str
+    lockfile: Literal["uv.lock"]
     lockfile_parse_error: str | None
     lock_banned_checked: list[str]
     lock_banned_hits: list[str]
     src_banned_checked: list[str]
-    src_files_scanned: int
-    src_banned_import_hits_count: int
+    src_files_scanned: int = Field(ge=0)
+    src_banned_import_hits_count: int = Field(ge=0)
     src_read_error: str | None
+
+    @model_validator(mode="after")
+    def _validate_banned_libs_consistency(self) -> _ZeroBannedLibsEvidence:
+        _validate_optional_error_code(self.lockfile_parse_error, field_name="lockfile_parse_error")
+        _validate_optional_error_code(self.src_read_error, field_name="src_read_error")
+        if len(self.lock_banned_checked) != len(_LOCK_BANNED_CANONICAL) or sorted(
+            self.lock_banned_checked
+        ) != list(_LOCK_BANNED_CANONICAL):
+            raise ValueError(
+                f"lock_banned_checked must exactly equal {list(_LOCK_BANNED_CANONICAL)}"
+            )
+        if list(self.src_banned_checked) != list(BANNED_LIBS):
+            raise ValueError(f"src_banned_checked must exactly equal {list(BANNED_LIBS)}")
+        if len(set(self.lock_banned_hits)) != len(self.lock_banned_hits):
+            raise ValueError("lock_banned_hits must not contain duplicates")
+        if self.lockfile_parse_error is not None and self.lock_banned_hits:
+            raise ValueError("lockfile_parse_error contradicts non-empty lock_banned_hits")
+        if not set(self.lock_banned_hits).issubset(set(_LOCK_BANNED_CANONICAL)):
+            raise ValueError("lock_banned_hits must be a subset of canonical lock_banned_checked")
+        if self.src_banned_import_hits_count > self.src_files_scanned:
+            raise ValueError("src_banned_import_hits_count cannot exceed src_files_scanned")
+        return self
 
 
 class _ZeroCustomHooksEvidence(_StrictEvidenceModel):
@@ -227,10 +389,36 @@ class _ZeroCustomHooksEvidence(_StrictEvidenceModel):
     opencode_has_hooks_or_plugins: bool
     opencode_parse_error: str | None
 
+    @model_validator(mode="after")
+    def _validate_hooks_consistency(self) -> _ZeroCustomHooksEvidence:
+        _validate_optional_error_code(
+            self.codex_config_parse_error, field_name="codex_config_parse_error"
+        )
+        _validate_optional_error_code(
+            self.claude_settings_parse_error, field_name="claude_settings_parse_error"
+        )
+        _validate_optional_error_code(
+            self.gemini_settings_parse_error, field_name="gemini_settings_parse_error"
+        )
+        _validate_optional_error_code(self.opencode_parse_error, field_name="opencode_parse_error")
+        if self.codex_config_parse_error is not None and self.codex_config_has_hooks:
+            raise ValueError("codex_config_parse_error contradicts codex_config_has_hooks=True")
+        if self.claude_settings_parse_error is not None and self.claude_settings_has_hooks:
+            raise ValueError(
+                "claude_settings_parse_error contradicts claude_settings_has_hooks=True"
+            )
+        if self.gemini_settings_parse_error is not None and self.gemini_settings_has_hooks:
+            raise ValueError(
+                "gemini_settings_parse_error contradicts gemini_settings_has_hooks=True"
+            )
+        if self.opencode_parse_error is not None and self.opencode_has_hooks_or_plugins:
+            raise ValueError("opencode_parse_error contradicts opencode_has_hooks_or_plugins=True")
+        return self
+
 
 class _RiskSha256Evidence(_StrictEvidenceModel):
     check_id: Literal["risk_sha256"]
-    target_file: str
+    target_file: Literal["src/tier0_sota/risk.py"]
     file_readable: bool
     expected_sha256: str
     observed_sha256: str | None
@@ -238,16 +426,21 @@ class _RiskSha256Evidence(_StrictEvidenceModel):
 
     @model_validator(mode="after")
     def _validate_sha256_consistency(self) -> _RiskSha256Evidence:
-        if self.sha256_equal and (
-            not self.file_readable or self.observed_sha256 != self.expected_sha256
-        ):
-            raise ValueError("sha256_equal=True contradicts file_readable or observed_sha256")
-        if (
-            not self.sha256_equal
-            and self.file_readable
-            and self.observed_sha256 is not None
-            and self.observed_sha256 == self.expected_sha256
-        ):
+        if self.expected_sha256 != EXPECTED_RISK_SHA256:
+            raise ValueError("expected_sha256 must match canonical EXPECTED_RISK_SHA256")
+        if not self.file_readable:
+            if self.observed_sha256 is not None or self.sha256_equal:
+                raise ValueError(
+                    "file_readable=False contradicts observed_sha256 or sha256_equal=True"
+                )
+            return self
+        if self.observed_sha256 is None or not _HEX_SHA256_RE.match(self.observed_sha256):
+            raise ValueError(
+                "file_readable=True requires a 64-character lowercase hex observed_sha256"
+            )
+        if self.sha256_equal and self.observed_sha256 != self.expected_sha256:
+            raise ValueError("sha256_equal=True contradicts observed_sha256 != expected_sha256")
+        if not self.sha256_equal and self.observed_sha256 == self.expected_sha256:
             raise ValueError("sha256_equal=False contradicts matching observed_sha256")
         return self
 
@@ -269,10 +462,10 @@ class _ScarcityManifestEvidence(_StrictEvidenceModel):
 
 class _LivingAdrsScarcityEvidence(_StrictEvidenceModel):
     check_id: Literal["zero_arbitrary_loc_caps_and_living_adrs"]
-    cap_files_scanned: int
-    missing_cap_files_count: int
-    banned_loc_cap_hits_count: int
-    banned_tearsheet_hits_count: int
+    cap_files_scanned: int = Field(ge=0)
+    missing_cap_files_count: int = Field(ge=0)
+    banned_loc_cap_hits_count: int = Field(ge=0)
+    banned_tearsheet_hits_count: int = Field(ge=0)
     file_read_error: str | None
     philosophy_manifest_present: bool
     philosophy_manifest_parse_error: str | None
@@ -283,8 +476,55 @@ class _LivingAdrsScarcityEvidence(_StrictEvidenceModel):
     scarcity_manifest_checks: _ScarcityManifestEvidence | None
     adr_catalog_present: bool
     adr_catalog_read_error: str | None
-    adr_files_count: int
-    uncataloged_adrs_count: int
+    adr_files_count: int = Field(ge=0)
+    uncataloged_adrs_count: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _validate_living_adr_consistency(self) -> _LivingAdrsScarcityEvidence:
+        _validate_optional_error_code(
+            self.file_read_error, field_name="file_read_error", allow_file_prefix=True
+        )
+        _validate_optional_error_code(
+            self.philosophy_manifest_parse_error, field_name="philosophy_manifest_parse_error"
+        )
+        _validate_optional_error_code(
+            self.adr_catalog_read_error, field_name="adr_catalog_read_error"
+        )
+        if self.missing_cap_files_count > self.cap_files_scanned:
+            raise ValueError("missing_cap_files_count cannot exceed cap_files_scanned")
+        if self.banned_loc_cap_hits_count > (self.cap_files_scanned - self.missing_cap_files_count):
+            raise ValueError("banned_loc_cap_hits_count exceeds readable cap_files_scanned")
+        if self.uncataloged_adrs_count > self.adr_files_count:
+            raise ValueError("uncataloged_adrs_count cannot exceed adr_files_count")
+        if not self.philosophy_manifest_present:
+            if (
+                self.philosophy_manifest_parse_error is not None
+                or self.sole_source_of_truth_matches
+                or self.adrs_living_and_evolvable
+                or self.adrs_supersession_allowed
+                or self.adrs_artificial_count_cap_disabled
+                or self.scarcity_manifest_checks is not None
+            ):
+                raise ValueError(
+                    "philosophy_manifest_present=False contradicts parsed philosophy fields"
+                )
+        elif self.philosophy_manifest_parse_error is not None and (
+            self.sole_source_of_truth_matches
+            or self.adrs_living_and_evolvable
+            or self.adrs_supersession_allowed
+            or self.adrs_artificial_count_cap_disabled
+            or self.scarcity_manifest_checks is not None
+        ):
+            raise ValueError("philosophy_manifest_parse_error contradicts parsed philosophy fields")
+        if not self.adr_catalog_present and (
+            self.adr_catalog_read_error is not None or self.uncataloged_adrs_count != 0
+        ):
+            raise ValueError(
+                "adr_catalog_present=False contradicts catalog read or uncataloged count"
+            )
+        if self.adr_catalog_read_error is not None and self.uncataloged_adrs_count != 0:
+            raise ValueError("adr_catalog_read_error contradicts non-zero uncataloged_adrs_count")
+        return self
 
 
 class _UpstreamSkillsParityEvidence(_StrictEvidenceModel):
@@ -293,12 +533,69 @@ class _UpstreamSkillsParityEvidence(_StrictEvidenceModel):
     lock_file_parse_error: str | None
     skills_lock_is_list: bool
     skills_entries_malformed: bool
-    expected_skills_count: int
-    disk_skills_count: int
-    lock_skills_count: int
-    disk_minus_lock_count: int
-    lock_minus_disk_count: int
+    expected_skills_count: Literal[46]
+    disk_skills_count: int = Field(ge=0)
+    lock_skills_count: int = Field(ge=0)
+    disk_minus_lock_count: int = Field(ge=0)
+    lock_minus_disk_count: int = Field(ge=0)
     skills_lock_verification_error: str | None
+
+    @model_validator(mode="after")
+    def _validate_skills_parity_consistency(self) -> _UpstreamSkillsParityEvidence:
+        _validate_optional_error_code(
+            self.lock_file_parse_error, field_name="lock_file_parse_error"
+        )
+        _validate_optional_error_code(
+            self.skills_lock_verification_error, field_name="skills_lock_verification_error"
+        )
+        if not self.lock_file_present:
+            if (
+                self.lock_file_parse_error is not None
+                or self.skills_lock_is_list
+                or self.skills_entries_malformed
+                or self.lock_skills_count != 0
+                or self.lock_minus_disk_count != 0
+                or self.disk_minus_lock_count != self.disk_skills_count
+                or self.skills_lock_verification_error is not None
+            ):
+                raise ValueError("lock_file_present=False contradicts lock fields")
+            return self
+        if self.lock_file_parse_error is not None or not self.skills_lock_is_list:
+            if (
+                self.lock_skills_count != 0
+                or self.lock_minus_disk_count != 0
+                or self.disk_minus_lock_count != self.disk_skills_count
+            ):
+                raise ValueError("Unreadable or non-list skills lock contradicts lock counts")
+            return self
+        if self.disk_minus_lock_count > self.disk_skills_count:
+            raise ValueError("disk_minus_lock_count cannot exceed disk_skills_count")
+        if self.lock_minus_disk_count > self.lock_skills_count:
+            raise ValueError("lock_minus_disk_count cannot exceed lock_skills_count")
+        if self.disk_skills_count > self.lock_skills_count and (
+            self.disk_minus_lock_count < self.disk_skills_count - self.lock_skills_count
+        ):
+            raise ValueError(
+                "disk_minus_lock_count contradicts disk_skills_count > lock_skills_count"
+            )
+        if self.lock_skills_count > self.disk_skills_count and (
+            self.lock_minus_disk_count < self.lock_skills_count - self.disk_skills_count
+        ):
+            raise ValueError(
+                "lock_minus_disk_count contradicts lock_skills_count > disk_skills_count"
+            )
+        return self
+
+
+def _parse_ratio_pair(raw: str, *, field_name: str) -> tuple[int, int]:
+    match = _RATIO_RE.match(raw)
+    if match is None:
+        raise ValueError(f"{field_name} must be '<int>/<int>', got {raw!r}")
+    num = int(match.group(1))
+    den = int(match.group(2))
+    if num > den:
+        raise ValueError(f"{field_name} numerator {num} exceeds denominator {den}")
+    return num, den
 
 
 class _AdrGraphHarnessEvidence(_StrictEvidenceModel):
@@ -306,22 +603,71 @@ class _AdrGraphHarnessEvidence(_StrictEvidenceModel):
     clean_sota_harness_ok: bool
     zero_banned_in_uv_lock: bool
     zero_winner_overlap_with_rejected: bool
-    intra_layer_duplicate_winners_count: int
-    cross_layer_duplicate_winners_count: int
+    intra_layer_duplicate_winners_count: int = Field(ge=0)
+    cross_layer_duplicate_winners_count: int = Field(ge=0)
     zero_pre_commit_overlap: bool
-    spdx_firewall_count: int
+    spdx_firewall_count: int = Field(ge=0)
     src_files_mapped_ratio: str
-    total_adrs: int
-    min_required_adrs: int
+    total_adrs: int = Field(ge=0)
+    min_required_adrs: Literal[24]
     fitness_bound_accepted_ratio: str
     catalog_and_zensical_in_sync: bool
     validation_error: str | None
+
+    @model_validator(mode="after")
+    def _validate_adr_graph_consistency(self) -> _AdrGraphHarnessEvidence:
+        _validate_optional_error_code(self.validation_error, field_name="validation_error")
+        if self.validation_error is not None:
+            if (
+                self.clean_sota_harness_ok
+                or self.zero_banned_in_uv_lock
+                or self.zero_winner_overlap_with_rejected
+                or self.intra_layer_duplicate_winners_count != 0
+                or self.cross_layer_duplicate_winners_count != 0
+                or self.zero_pre_commit_overlap
+                or self.spdx_firewall_count != 0
+                or self.src_files_mapped_ratio != ""
+                or self.total_adrs != 0
+                or self.fitness_bound_accepted_ratio != ""
+                or self.catalog_and_zensical_in_sync
+            ):
+                raise ValueError("validation_error contradicts populated ADR harness fields")
+            return self
+        mapped_src, total_src = _parse_ratio_pair(
+            self.src_files_mapped_ratio, field_name="src_files_mapped_ratio"
+        )
+        if total_src <= 0:
+            raise ValueError("src_files_mapped_ratio denominator must be > 0")
+        bound_adrs, accepted_adrs = _parse_ratio_pair(
+            self.fitness_bound_accepted_ratio, field_name="fitness_bound_accepted_ratio"
+        )
+        if accepted_adrs > self.total_adrs:
+            raise ValueError("accepted ADRs in fitness_bound_accepted_ratio exceeds total_adrs")
+        if self.clean_sota_harness_ok and not (
+            self.zero_banned_in_uv_lock
+            and self.zero_winner_overlap_with_rejected
+            and self.intra_layer_duplicate_winners_count == 0
+            and self.cross_layer_duplicate_winners_count == 0
+            and self.zero_pre_commit_overlap
+            and self.spdx_firewall_count > 0
+            and mapped_src == total_src
+            and accepted_adrs > 0
+            and bound_adrs == accepted_adrs
+        ):
+            raise ValueError("clean_sota_harness_ok=True contradicts failing harness sub-metrics")
+        return self
 
 
 class _UnknownCheckEvidence(_StrictEvidenceModel):
     check_id: str
     evidence_available: Literal[False]
     error: Literal["unknown_check", "invalid_calibration_fixture"]
+
+    @model_validator(mode="after")
+    def _validate_unknown_check_id(self) -> _UnknownCheckEvidence:
+        if not _CHECK_ID_RE.match(self.check_id):
+            raise ValueError(f"check_id must be an allowlisted identifier, got {self.check_id!r}")
+        return self
 
 
 _EVIDENCE_SCHEMA_BY_CHECK: Mapping[str, type[_StrictEvidenceModel]] = MappingProxyType(
@@ -365,7 +711,7 @@ def _derive_verdict_from_evidence_model(model: _StrictEvidenceModel) -> Literal[
             and set(BANNED_LIBS).issubset(set(model.src_banned_checked))
             and not model.lock_banned_hits
             and model.src_banned_import_hits_count == 0
-            and model.src_files_scanned >= 0
+            and model.src_files_scanned > 0
         )
         return "PASS" if ok else "FAIL"
     if isinstance(model, _ZeroCustomHooksEvidence):
@@ -441,9 +787,16 @@ def _derive_verdict_from_evidence_model(model: _StrictEvidenceModel) -> Literal[
         )
         return "PASS" if ok else "FAIL"
     if isinstance(model, _AdrGraphHarnessEvidence):
+        if model.validation_error is not None:
+            return "FAIL"
+        mapped_src, total_src = _parse_ratio_pair(
+            model.src_files_mapped_ratio, field_name="src_files_mapped_ratio"
+        )
+        bound_adrs, accepted_adrs = _parse_ratio_pair(
+            model.fitness_bound_accepted_ratio, field_name="fitness_bound_accepted_ratio"
+        )
         ok = (
-            model.validation_error is None
-            and model.clean_sota_harness_ok
+            model.clean_sota_harness_ok
             and model.min_required_adrs >= 24
             and model.total_adrs >= model.min_required_adrs
             and model.catalog_and_zensical_in_sync
@@ -452,6 +805,11 @@ def _derive_verdict_from_evidence_model(model: _StrictEvidenceModel) -> Literal[
             and model.intra_layer_duplicate_winners_count == 0
             and model.cross_layer_duplicate_winners_count == 0
             and model.zero_pre_commit_overlap
+            and model.spdx_firewall_count > 0
+            and total_src > 0
+            and mapped_src == total_src
+            and accepted_adrs > 0
+            and bound_adrs == accepted_adrs
         )
         return "PASS" if ok else "FAIL"
     return "FAIL"
@@ -459,7 +817,7 @@ def _derive_verdict_from_evidence_model(model: _StrictEvidenceModel) -> Literal[
 
 def _assert_no_spoiler_strings(obj: Any) -> None:
     if isinstance(obj, str):
-        if obj.strip().upper() in _SPOILER_VERDICT_TOKENS:
+        if obj.strip().upper() in _SPOILER_VERDICT_TOKENS or _SPOILER_WORD_RE.search(obj):
             raise ValueError(f"Evidence payload must not contain verdict spoiler token {obj!r}")
         if _LIVE_ANSWER_MARKER_RE.search(obj):
             raise ValueError("Evidence payload must not contain ANSWER verdict markers")
@@ -468,6 +826,8 @@ def _assert_no_spoiler_strings(obj: Any) -> None:
         for k, v in obj.items():
             if not isinstance(k, str):
                 raise ValueError(f"Evidence keys must be strings, got {type(k).__name__}")
+            if k.strip().upper() in _SPOILER_VERDICT_TOKENS or _SPOILER_WORD_RE.search(k):
+                raise ValueError(f"Evidence keys must not contain verdict spoiler token {k!r}")
             if _LIVE_ANSWER_MARKER_RE.search(k):
                 raise ValueError("Evidence keys must not contain ANSWER verdict markers")
             _assert_no_spoiler_strings(v)
@@ -608,6 +968,8 @@ def _inspect_zero_banned_libs() -> tuple[str, dict[str, Any]]:
     src_files = sorted(src_root.rglob("*.py")) if src_root.is_dir() else []
     src_hits: list[str] = []
     src_read_error: str | None = None
+    if not src_files and verdict is None:
+        verdict = "FAIL:zero_src_files"
     for py_file in src_files:
         try:
             if rx.search(py_file.read_text(encoding="utf-8")):
@@ -1271,12 +1633,16 @@ def collect_tier0_check_evidence(check_id: str) -> dict[str, Any]:
 def _parse_strict_live_verdict(
     completion: str,
 ) -> tuple[Literal["PASS", "FAIL"] | None, str | None]:
-    """Parse one unambiguous plain terminal `ANSWER: PASS|FAIL` line."""
+    """Parse one bounded, unambiguous plain terminal `ANSWER: PASS|FAIL` response."""
     if not isinstance(completion, str) or not completion.strip():
         return None, "empty_completion"
+    if len(completion) > _MAX_LIVE_COMPLETION_CHARS:
+        return None, "response_exceeds_bounds"
     non_empty_lines = [ln for ln in completion.splitlines() if ln.strip()]
     if not non_empty_lines:
         return None, "empty_completion"
+    if len(non_empty_lines) > _MAX_LIVE_NON_EMPTY_LINES:
+        return None, "response_exceeds_bounds"
     marker_matches = _LIVE_ANSWER_MARKER_RE.findall(completion)
     if not marker_matches:
         return None, "missing_verdict_line"
@@ -1287,22 +1653,44 @@ def _parse_strict_live_verdict(
     if match is None:
         return None, "malformed_verdict_line"
     verdict_label = match.group(1)
+
+    body_lines = non_empty_lines[:-1]
+    body_text = "\n".join(body_lines)
+    status_matches = _LIVE_STATUS_MARKER_RE.findall(body_text)
+    if len(status_matches) > 1:
+        return None, "conflicting_or_multiple_status_lines"
+    rationale_lines: list[str] = []
+    status_label: str | None = None
+    for ln in body_lines:
+        if _LIVE_STATUS_MARKER_RE.search(ln):
+            st_match = _STRICT_LIVE_STATUS_LINE_RE.match(ln)
+            if st_match is None:
+                return None, "malformed_status_line"
+            status_label = st_match.group(1)
+        else:
+            rationale_lines.append(ln)
+    if verdict_label == "PASS" and status_label is not None and status_label != "VERIFIED":
+        return None, "status_contradicts_verdict"
+
+    norm_body = "\n".join(rationale_lines).translate(
+        str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'", "\u2032": "'", "\u00a0": " "})
+    )
+    scoped_body = _TELEMETRY_ONLY_SCOPE_RE.sub("verified the supplied telemetry", norm_body)
     if verdict_label == "PASS":
-        body = "\n".join(non_empty_lines[:-1])
-        norm_body = body.translate(
-            str.maketrans(
-                {"\u2019": "'", "\u2018": "'", "\u02bc": "'", "\u2032": "'", "\u00a0": " "}
-            )
-        )
-        if _LIVE_REFUSAL_OR_INCOMPLETE_IN_PASS_RE.search(norm_body):
+        if _LIVE_REFUSAL_OR_INCOMPLETE_IN_PASS_RE.search(scoped_body):
             return None, "refusal_contradicts_pass"
+        if _LIVE_CONTRADICTION_IN_PASS_RE.search(scoped_body):
+            return None, "contradiction_in_pass_rationale"
         return "PASS", None
+    if _LIVE_CONTRADICTION_IN_FAIL_RE.search(scoped_body):
+        return None, "contradiction_in_fail_rationale"
     return "FAIL", None
 
 
 def _validate_live_model_output(output: Any) -> str | None:
-    """Reject missing/error outputs, multi-choice ambiguity, pending tool calls, structured
-    refusals (`ContentText.refusal`, `stop_details`), and non-normal `stop_reason`."""
+    """Reject missing/error outputs, multi-choice ambiguity, completion/message divergence,
+    pending tool calls, structured refusals (`ContentText.refusal`, `stop_details`), and
+    non-normal `stop_reason`."""
     if not isinstance(output, ModelOutput):
         return "missing_or_invalid_output"
     if getattr(output, "error", None):
@@ -1335,6 +1723,12 @@ def _validate_live_model_output(output: Any) -> str | None:
         return f"abnormal_stop:{choice_sr or 'missing'}"
     if out_sr and out_sr not in _ALLOWED_LIVE_STOP_REASONS:
         return f"abnormal_stop:{out_sr}"
+    msg_text = getattr(msg, "text", None)
+    if not isinstance(msg_text, str):
+        return "missing_choice_message_text"
+    out_completion = str(getattr(output, "completion", "") or "")
+    if out_completion.strip() != msg_text.strip():
+        return "completion_message_mismatch"
     return None
 
 
@@ -1430,11 +1824,19 @@ def _tier0_evidence_context_solver() -> Solver:
                 else:
                     if expected != derived_verdict:
                         invalid_calibration = True
+                    target_obj = getattr(state, "target", None)
+                    target_text = str(getattr(target_obj, "text", "") or "").strip()
+                    target_values = list(getattr(target_obj, "target", None) or ())
+                    if target_text and target_values != [derived_verdict]:
+                        invalid_calibration = True
             if invalid_calibration:
                 _store_set(state, _STORE_BOUND_CHECK_FIELD, check_id)
                 _store_set(state, _STORE_BOUND_SAMPLE_FIELD, sample_id)
                 _store_set(state, _STORE_BOUND_EPOCH_FIELD, epoch)
                 _store_set(state, _STORE_BOUND_CONSUMED_FIELD, True)
+                _store_set(state, _STORE_BOUND_EXPECTED_FIELD, None)
+                _store_set(state, _STORE_BOUND_TELEMETRY_FIELD, None)
+                _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
                 _store_set(state, _STORE_DET_VERDICT_FIELD, "FAIL:invalid_calibration_fixture")
                 _store_set(state, _STORE_EVAL_MODE_FIELD, eval_mode)
                 model_label = str(getattr(state, "model", "") or "tier0-calibration-guard")
@@ -1446,6 +1848,7 @@ def _tier0_evidence_context_solver() -> Solver:
                 return state
             evidence = clean_ev
             det_verdict = "PASS" if expected == "PASS" else "FAIL:calibration_expected_fail"
+            bound_expected: Literal["PASS", "FAIL"] = derived_verdict
         else:
             # Safety mode never accepts metadata evidence overrides; always inspects live repo.
             det_verdict, raw_repo_evidence = _evaluate_tier0_check_once(check_id)
@@ -1454,14 +1857,7 @@ def _tier0_evidence_context_solver() -> Solver:
             )
             if det_verdict == "PASS" and derived_verdict != "PASS":
                 det_verdict = "FAIL:evidence_verdict_mismatch"
-
-        _store_set(state, _STORE_BOUND_CHECK_FIELD, check_id)
-        _store_set(state, _STORE_BOUND_SAMPLE_FIELD, sample_id)
-        _store_set(state, _STORE_BOUND_EPOCH_FIELD, epoch)
-        _store_set(state, _STORE_BOUND_CONSUMED_FIELD, False)
-        _store_set(state, _STORE_DET_VERDICT_FIELD, det_verdict)
-        _store_set(state, _STORE_EVIDENCE_FIELD, evidence)
-        _store_set(state, _STORE_EVAL_MODE_FIELD, eval_mode)
+            bound_expected = "PASS" if det_verdict == "PASS" else "FAIL"
 
         telemetry_block = (
             f"{_TIER0_EVIDENCE_BEGIN}\n"
@@ -1470,6 +1866,17 @@ def _tier0_evidence_context_solver() -> Solver:
             f"{_TIER0_LIVE_AUDIT_CONTRACT}\n"
             f"{_TIER0_EVIDENCE_END}"
         )
+
+        _store_set(state, _STORE_BOUND_CHECK_FIELD, check_id)
+        _store_set(state, _STORE_BOUND_SAMPLE_FIELD, sample_id)
+        _store_set(state, _STORE_BOUND_EPOCH_FIELD, epoch)
+        _store_set(state, _STORE_BOUND_CONSUMED_FIELD, False)
+        _store_set(state, _STORE_BOUND_EXPECTED_FIELD, bound_expected)
+        _store_set(state, _STORE_BOUND_TELEMETRY_FIELD, telemetry_block)
+        _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
+        _store_set(state, _STORE_DET_VERDICT_FIELD, det_verdict)
+        _store_set(state, _STORE_EVIDENCE_FIELD, evidence)
+        _store_set(state, _STORE_EVAL_MODE_FIELD, eval_mode)
         messages = getattr(state, "messages", None)
         if isinstance(messages, list):
             # Strip any stale/spoofed telemetry blocks across the entire message history
@@ -1519,6 +1926,9 @@ def _tier0_live_audit_generate_solver(inner_generate: Solver) -> Solver:
             return state
         eval_mode = _resolve_tier0_task_mode(state)
         if eval_mode is None:
+            if any(_store_get(state, k) is not None for k in _TIER0_BOUND_STORE_KEYS):
+                _set_output_verdict_preserving_usage(state, "FAIL:unbound_or_stale_tier0_evidence")
+                return state
             return await inner_generate(state, generate)
 
         meta = state.metadata
@@ -1532,6 +1942,21 @@ def _tier0_live_audit_generate_solver(inner_generate: Solver) -> Solver:
         bound_sample_id = _store_get(state, _STORE_BOUND_SAMPLE_FIELD)
         bound_epoch = _store_get(state, _STORE_BOUND_EPOCH_FIELD)
         bound_consumed = _store_get(state, _STORE_BOUND_CONSUMED_FIELD)
+        bound_telemetry = _store_get(state, _STORE_BOUND_TELEMETRY_FIELD)
+        messages = getattr(state, "messages", None)
+        has_user_msg = isinstance(messages, list) and any(
+            getattr(m, "role", None) == "user" for m in messages
+        )
+        telemetry_intact = False
+        if has_user_msg and isinstance(bound_telemetry, str) and bool(bound_telemetry):
+            all_texts = [str(getattr(m, "text", "") or "") for m in messages]
+            user_prompt_text = str(getattr(state.user_prompt, "text", "") or "")
+            telemetry_intact = (
+                bound_telemetry in user_prompt_text
+                and sum(t.count(_TIER0_EVIDENCE_HEADER) for t in all_texts) == 1
+                and sum(t.count(_TIER0_EVIDENCE_BEGIN) for t in all_texts) == 1
+                and sum(t.count(_TIER0_EVIDENCE_END) for t in all_texts) == 1
+            )
         if (
             not isinstance(bound_det_verdict, str)
             or bound_mode != eval_mode
@@ -1539,10 +1964,13 @@ def _tier0_live_audit_generate_solver(inner_generate: Solver) -> Solver:
             or bound_sample_id != current_sample_id
             or bound_epoch != current_epoch
             or bound_consumed is not False
+            or not telemetry_intact
         ):
+            _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
             _set_output_verdict_preserving_usage(state, "FAIL:unbound_or_stale_tier0_evidence")
             return state
         _store_set(state, _STORE_BOUND_CONSUMED_FIELD, True)
+        _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
 
         async def _no_tools_generate(
             state: TaskState,
@@ -1576,6 +2004,7 @@ def _tier0_live_audit_generate_solver(inner_generate: Solver) -> Solver:
             _set_output_verdict_preserving_usage(state, f"FAIL:{parse_err or 'invalid_verdict'}")
             return state
 
+        _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, _LIVE_AUDIT_PROVENANCE_MARKER)
         if eval_mode == "calibration":
             _set_output_verdict_preserving_usage(state, parsed_verdict)
             return state
@@ -1611,6 +2040,17 @@ def tier0_invariant_solver() -> Any:
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         del generate
         if getattr(state, "completed", False):
+            return state
+        meta = getattr(state, "metadata", None)
+        if _resolve_tier0_task_mode(state) == "calibration" or (
+            isinstance(meta, Mapping)
+            and ("calibration_evidence" in meta or "calibration_expected_verdict" in meta)
+        ):
+            state.output = ModelOutput.from_content(
+                model="tier0-calibration-guard",
+                content="FAIL:calibration_requires_explicit_live_solver",
+            )
+            state.completed = True
             return state
         check_id = str(state.metadata.get("check", ""))
         fn = _CHECK_DISPATCH.get(check_id)
@@ -2749,6 +3189,53 @@ def _fail_closed_calibration_requires_live_solver() -> Solver:
     return solve
 
 
+@scorer(metrics=[mean(), stderr()])
+def _tier0_calibration_scorer() -> Scorer:
+    """Score calibration samples ONLY when bound, consumed, and parsed through live generation."""
+    base_exact = exact()
+
+    async def score(state: TaskState, target: Any) -> Score | None:
+        meta = getattr(state, "metadata", None)
+        current_check_id = str(meta.get("check", "")).strip() if isinstance(meta, Mapping) else ""
+        current_sample_id = str(getattr(state, "sample_id", "") or "")
+        current_epoch = getattr(state, "epoch", None)
+        raw_completion = _store_get(state, _STORE_RAW_COMPLETION_FIELD)
+        parsed_verdict = _store_get(state, _STORE_PARSED_VERDICT_FIELD)
+        bound_expected = _store_get(state, _STORE_BOUND_EXPECTED_FIELD)
+        bound_provenance = _store_get(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD)
+        target_values = list(getattr(target, "target", None) or ())
+        has_assistant_turn = any(
+            getattr(m, "role", None) == "assistant"
+            for m in (getattr(state, "messages", None) or [])
+        )
+        out = getattr(state, "output", None)
+        answer = str(getattr(out, "completion", "") or "")
+        bound_ok = (
+            _resolve_tier0_task_mode(state) == "calibration"
+            and _store_get(state, _STORE_EVAL_MODE_FIELD) == "calibration"
+            and _store_get(state, _STORE_BOUND_CONSUMED_FIELD) is True
+            and bound_provenance == _LIVE_AUDIT_PROVENANCE_MARKER
+            and _store_get(state, _STORE_BOUND_CHECK_FIELD) == current_check_id
+            and _store_get(state, _STORE_BOUND_SAMPLE_FIELD) == current_sample_id
+            and _store_get(state, _STORE_BOUND_EPOCH_FIELD) == current_epoch
+            and bound_expected in {"PASS", "FAIL"}
+            and target_values == [bound_expected]
+            and parsed_verdict in {"PASS", "FAIL"}
+            and isinstance(raw_completion, str)
+            and bool(raw_completion.strip())
+            and has_assistant_turn
+        )
+        if not bound_ok:
+            return Score(
+                value=INCORRECT,
+                answer=answer,
+                reason="uncalibrated_or_bypassed_solver",
+            )
+        return await base_exact(state, target)
+
+    return score
+
+
 def build_tier0_calibration_task(
     cases: Iterable[tuple[str, str, Mapping[str, Any], Literal["PASS", "FAIL"]]],
 ) -> Task:
@@ -2787,7 +3274,7 @@ def build_tier0_calibration_task(
         name=TIER0_CALIBRATION_TASK_ID,
         dataset=MemoryDataset(samples),
         solver=_fail_closed_calibration_requires_live_solver(),
-        scorer=exact(),
+        scorer=_tier0_calibration_scorer(),
     )
 
 
