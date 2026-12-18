@@ -5130,6 +5130,15 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
 
     bp = json.loads((out_dir / "tv_layout_blueprints.json").read_text(encoding="utf-8"))
     assert bp["primary_focus_symbol"] == "NASDAQ:NVDA"
+    layout_a = next(
+        lay for lay in bp["tradingview_layouts"] if lay["layout_id"] == "LAYOUT_A_OMNI_4PANE_ACTIVE"
+    )
+    panes_by_slot = {pane["slot"]: pane for pane in layout_a["panes"]}
+    assert panes_by_slot["Top-Left"]["scripts"] == ["STD;VWAP", "STD;Volume%1Delta"]
+    assert panes_by_slot["Bottom-Left"]["scripts"] == [
+        "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+        "STD;VWAP",
+    ]
     quickstart = (out_dir / "TV_LAYOUT_AND_PRESET_QUICKSTART.md").read_text(encoding="utf-8")
     assert "5/5" not in quickstart
     assert "(`10` tools" not in quickstart
@@ -5159,10 +5168,23 @@ def test_first_hint_watchlist_header_focus_selection_and_blueprints(tmp_path: Pa
         "T0_TA14_VWAP_Z_DIST",
         "T0_TA14_TRACK_BADGE",
     }
+    vwap_z_flag = next(
+        p for p in abp["pine_screener_plot_flags"] if p["plot_title"] == "T0_TA14_VWAP_Z_DIST"
+    )
+    assert vwap_z_flag["condition"] == "abs(z) <= 2.0 (anti-chase ceiling)"
+    assert "|" not in vwap_z_flag["condition"]
     assert abp["decisive_min_score"] == 70.0
     assert isinstance(abp["decisive_candidates"], list)
     assert "disarmed_false_alarms_count" in abp
     assert (out_dir / "TV_ALERTS_AND_SCREENER_PLAYBOOK.md").is_file()
+    alerts_playbook = (out_dir / "TV_ALERTS_AND_SCREENER_PLAYBOOK.md").read_text(encoding="utf-8")
+    screener_sec = alerts_playbook.split("## 2. Native Pine Screener Plot Series", 1)[1].split(
+        "## 3.", 1
+    )[0]
+    screener_table_lines = [ln for ln in screener_sec.splitlines() if ln.startswith("|")]
+    assert len(screener_table_lines) == 7
+    for tbl_line in screener_table_lines:
+        assert tbl_line.count("|") == 5
 
     conv = json.loads(
         (out_dir / "tv_upstream_sota_convergence_manifest.json").read_text(encoding="utf-8")

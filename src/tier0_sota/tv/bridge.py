@@ -505,13 +505,14 @@ def validate_tv_display_alert_payload(payload: Mapping[str, Any]) -> dict[str, A
     except ValidationError as exc:
         raise ValueError(f"Invalid TV display alert schema: {exc}") from exc
 
-    trig_exact = format(m.trigger_price.normalize(), "f")
     trig_float = float(m.trigger_price)
     if not math.isfinite(trig_float) or trig_float <= 0.0 or trig_float >= 1e9:
+        trig_preview = format(m.trigger_price, ".17g")
         raise ValueError(
-            f"trigger_price {trig_exact!r} cannot be represented within (0, 1e9) without "
+            f"trigger_price {trig_preview!r} cannot be represented within (0, 1e9) without "
             "float underflow or upper-bound overflow"
         )
+    trig_exact = format(m.trigger_price.normalize(), "f")
     digest_src = (
         f"{TV_DISPLAY_ALERT_SCHEMA_VERSION}:{m.signal}:{m.symbol}:{m.side}:{trig_exact}:{m.qty}"
     )
@@ -7528,7 +7529,7 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         print(json.dumps(res, indent=2))
         return
-    if a.quote_symbol:
+    if a.quote_symbol is not None:
         res = fetch_live_quote_stage_inputs(
             a.quote_symbol,
             side=cast(Literal["BUY", "SELL"], a.side.upper()),
@@ -7538,8 +7539,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         )
         print(json.dumps(res, indent=2))
         return
-    if a.stage_symbol or a.resolve_symbol:
-        if a.stage_symbol:
+    if a.stage_symbol is not None or a.resolve_symbol is not None:
+        if a.stage_symbol is not None:
             res = stage_symbol_from_live_quote(
                 a.stage_symbol,
                 side=cast(Literal["BUY", "SELL"], a.side.upper()),
@@ -7550,7 +7551,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
         else:
             res = resolve_or_stage_symbol_alert(
-                a.resolve_symbol,
+                cast(str, a.resolve_symbol),
                 side=cast(Literal["BUY", "SELL"], a.side.upper()),
                 staged_path=a.staged_path,
                 watchlist_path=a.watchlist_path,
@@ -7618,7 +7619,9 @@ def main(argv: Sequence[str] | None = None) -> None:
             )
             for item in items
         ]
-    print(json.dumps({"ok": True, "staged_count": len(staged), "presets": staged}, indent=2))
+        print(json.dumps({"ok": True, "staged_count": len(staged), "presets": staged}, indent=2))
+        return
+    raise ValueError("No bridge action flag specified")
 
 
 if __name__ == "__main__":

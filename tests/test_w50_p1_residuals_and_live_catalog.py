@@ -14,6 +14,7 @@ and `python -O` execution:
 
 from __future__ import annotations
 
+import argparse
 import ast
 import hashlib
 import inspect
@@ -26,6 +27,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tracemalloc
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
@@ -494,6 +496,22 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
         with pytest.raises(ValueError):
             bridge.validate_tv_display_alert_payload(mutated)
 
+    # W78-OCR-BRIDGE-01 regression: subnormal scientific-notation Decimals (e.g. "1e-999999" at
+    # decimal Emin) MUST fail closed on float underflow BEFORE `format(..., "f")` expands ~1 MB.
+    was_tracing = tracemalloc.is_tracing()
+    if not was_tracing:
+        tracemalloc.start()
+    try:
+        tracemalloc.reset_peak()
+        with pytest.raises(ValueError, match=r"cannot be represented within \(0, 1e9\)") as exc_sub:
+            bridge.validate_tv_display_alert_payload({**base, "trigger_price": "1e-999999"})
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        if not was_tracing:
+            tracemalloc.stop()
+    assert peak_bytes < 250_000
+    assert len(str(exc_sub.value)) <= 200
+
     # Astra P1-4 regression: distinct high-precision Decimals keep distinct IDs & lossless string.
     hp_a = bridge.validate_tv_display_alert_payload(
         {**base, "trigger_price": "100.0000000000000001"}
@@ -576,6 +594,34 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
     assert out_file_stage["ok"] is True
     assert out_file_stage["staged_count"] == 1
     assert staged_calls == [stageable_item]
+
+    # W78-OCR-BRIDGE-02 regression: empty-string CLI symbol flags MUST enter their action branches
+    # (`is not None`) and fail closed with ValueError rather than falling through to `staged`
+    # UnboundLocalError; an action-less fallthrough raises ValueError("No bridge action flag...").
+    for empty_flag in ("--quote-symbol", "--stage-symbol"):
+        with pytest.raises(ValueError, match="Invalid symbol"):
+            bridge.main([empty_flag, ""])
+    with pytest.raises(ValueError, match="symbol_or_alert_id must be non-empty"):
+        bridge.main(["--resolve-symbol", ""])
+
+    empty_ns = argparse.Namespace(
+        ingest_file=None,
+        ingest_stdin=False,
+        validate_display_alert=None,
+        ingest_decision11=None,
+        prune_stale=False,
+        quote_symbol=None,
+        stage_symbol=None,
+        resolve_symbol=None,
+        stage_first_hint_top=None,
+    )
+    monkeypatch.setattr(
+        argparse.ArgumentParser,
+        "parse_args",
+        lambda _self, _argv=None: empty_ns,
+    )
+    with pytest.raises(ValueError, match="No bridge action flag specified"):
+        bridge.main([])
 
 
 # ---------------------------------------------------------------------------
