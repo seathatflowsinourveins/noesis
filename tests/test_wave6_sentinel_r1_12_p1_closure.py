@@ -1465,3 +1465,170 @@ def test_w7_r7_p2_a_huge_known_at_ns_fails_closed_without_overflow_error() -> No
     )
     assert res_obj["catalyst_confirmed"] is False
     assert res_obj["excluded_unverified_timestamp_count"] == 1
+
+
+# ---------------------------------------------------------------------------
+# Wave 7 Sentinel R8 catalyst regression closure (P1-01, P2-01, P2-02)
+# ---------------------------------------------------------------------------
+
+
+def test_w7_r8_p1_01_older_rw_with_later_known_at_ns_never_clears_newer_s3(tmp_path: Path) -> None:
+    """R8 P1-01: Filing chronology (accepted) stays separate from PIT eligibility (known_at_ns)."""
+    trigger_dt = datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC)
+    trigger_ns = feeds._dt_to_ns(trigger_dt)
+    s3_ts = datetime(2026, 9, 25, 14, 0, 0, tzinfo=UTC)
+    older_rw_ts = datetime(2026, 9, 20, 14, 0, 0, tzinfo=UTC)
+    later_known_ns = feeds._dt_to_ns(datetime(2026, 9, 28, 14, 0, 0, tzinfo=UTC))
+
+    # (a) Dict RW filed BEFORE S-3 (Sep 20 < Sep 25) with later known_at_ns (Sep 28 <= trigger):
+    #     must NOT clear the Sep 25 S-3!
+    res_dict = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="CHRN",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            {
+                "symbol": "CHRN",
+                "form": "S-3",
+                "accepted": s3_ts.isoformat(),
+                "file_number": "333-88888",
+            },
+            {
+                "symbol": "CHRN",
+                "form": "RW",
+                "accepted": older_rw_ts.isoformat(),
+                "known_at_ns": later_known_ns,
+                "file_number": "333-88888",
+            },
+        ],
+        prewall_enforced=True,
+    )
+    assert res_dict["block_chase"] is True
+
+    # (b) Object RW filed BEFORE S-3 with later known_at_ns on backing `_filing`: keeps S-3 veto
+    rw_obj = SimpleNamespace(
+        symbol="CHRN",
+        form="RW",
+        accepted=older_rw_ts.isoformat(),
+        file_number="333-88888",
+        _filing=SimpleNamespace(known_at_ns=later_known_ns),
+    )
+    res_obj = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="CHRN",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            {
+                "symbol": "CHRN",
+                "form": "S-3",
+                "accepted": s3_ts.isoformat(),
+                "file_number": "333-88888",
+            },
+            rw_obj,
+        ],
+        prewall_enforced=True,
+    )
+    assert res_obj["block_chase"] is True
+
+    # (c) Offline Parquet RW with NULL/empty `accepted` + valid `known_at_ns`: MUST stay unverified
+    #     and NEVER synthesize acceptance time from `known_at_ns` to clear active S-3!
+    sec_symbols = tmp_path / "r8_null_acc_syms.parquet"
+    sec_filings = tmp_path / "r8_null_acc_fils.parquet"
+    pl.DataFrame(
+        {"cik": [939], "symbol": ["CHRN"], "sic": ["2834"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    pl.DataFrame(
+        {
+            "cik": [939, 939],
+            "filed": ["2026-09-25", "2026-09-28"],
+            "accepted": [s3_ts.isoformat(), None],
+            "known_at_ns": [feeds._dt_to_ns(s3_ts), later_known_ns],
+            "form": ["S-3", "RW"],
+            "items": ["", ""],
+            "file_number": ["333-88888", "333-88888"],
+        }
+    ).write_parquet(sec_filings)
+    res_null = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="CHRN",
+        trigger_ts_utc=trigger_ns,
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        prewall_enforced=True,
+        allow_network=False,
+    )
+    assert res_null["block_chase"] is True
+    assert res_null["excluded_unverified_timestamp_count"] == 1
+
+
+def test_w7_r8_p2_01_uint64_oversized_known_at_ns_parquet_does_not_crash(tmp_path: Path) -> None:
+    """R8 P2-01: UInt64 oversized `known_at_ns` in Parquet MUST fail closed without Polars crash."""
+    sec_symbols = tmp_path / "r8_u64_syms.parquet"
+    sec_filings = tmp_path / "r8_u64_fils.parquet"
+    trigger_dt = datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC)
+    pl.DataFrame(
+        {"cik": [949], "symbol": ["U64X"], "sic": ["2834"], "exchange": ["NASDAQ"]}
+    ).write_parquet(sec_symbols)
+    pl.DataFrame(
+        {
+            "cik": [949, 949],
+            "filed": ["2026-09-20", "2026-10-01"],
+            "accepted": ["2026-09-20T14:00:00Z", "2026-10-01T13:59:00Z"],
+            "known_at_ns": [
+                feeds._dt_to_ns(datetime(2026, 9, 20, 14, 0, 0, tzinfo=UTC)),
+                (1 << 63) + 42,  # exceeds signed Int64 max!
+            ],
+            "form": ["S-3", "RW"],
+            "items": ["", ""],
+            "file_number": ["333-99999", "333-99999"],
+        },
+        schema={
+            "cik": pl.Int64,
+            "filed": pl.String,
+            "accepted": pl.String,
+            "known_at_ns": pl.UInt64,
+            "form": pl.String,
+            "items": pl.String,
+            "file_number": pl.String,
+        },
+    ).write_parquet(sec_filings)
+    res = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="U64X",
+        trigger_ts_utc=trigger_dt,
+        sec_filings_path=sec_filings,
+        sec_symbols_path=sec_symbols,
+        prewall_enforced=True,
+        allow_network=False,
+    )
+    assert res["block_chase"] is True
+
+
+def test_w7_r8_p2_02_property_raising_value_error_on_backing_fails_closed() -> None:
+    """R8 P2-02: `@property` raising ValueError on backing `_filing` fails closed (no crash)."""
+    trigger_ns = feeds._dt_to_ns(datetime(2026, 10, 1, 14, 0, 0, tzinfo=UTC))
+
+    class _BadPropBacking:
+        @property
+        def accepted_at(self) -> str:
+            raise ValueError("corrupted header")
+
+    wrapper = SimpleNamespace(
+        symbol="PROP",
+        form="RW",
+        accepted="2026-10-01T13:59:00Z",
+        file_number="333-12345",
+        _filing=_BadPropBacking(),
+    )
+    res = feeds.classify_edgar_dilution_and_catalyst_risk(
+        symbol="PROP",
+        trigger_ts_utc=trigger_ns,
+        filings=[
+            {
+                "symbol": "PROP",
+                "form": "S-3",
+                "accepted": "2026-09-20T14:00:00Z",
+                "file_number": "333-12345",
+            },
+            wrapper,
+        ],
+        prewall_enforced=True,
+    )
+    assert res["block_chase"] is True
+    assert res["excluded_unverified_timestamp_count"] == 1

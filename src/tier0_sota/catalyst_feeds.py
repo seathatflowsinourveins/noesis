@@ -15,7 +15,7 @@ import logging
 import math
 import os
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from pathlib import Path
@@ -1469,80 +1469,98 @@ def _is_live_edgartools_filing(obj: Any) -> bool:
     return isinstance(mod, str) and mod.startswith("edgar.")
 
 
+def _safe_getattr_present(target: Any, attr_name: str) -> tuple[bool, Any, bool]:
+    """Read ``target.<attr_name>`` without leaking property exceptions.
+
+    Returns ``(is_present, value, read_failed)`` where ``AttributeError`` means absent,
+    and any other exception from a descriptor/property signals a fail-closed read failure.
+    """
+    try:
+        return True, getattr(target, attr_name), False
+    except AttributeError:
+        return False, None, False
+    except Exception as exc:  # fail closed on edgartools ParsingError / getter ValueError
+        logger.debug("Unreadable SEC filing timestamp attr %s: %s", attr_name, exc)
+        return True, None, True
+
+
 def _read_object_explicit_timestamp(
     target: Any,
     *,
     allow_network: bool,
     min_date_for_network: date | None = None,
-) -> tuple[bool, datetime | None, int | None, str]:
-    """Read an explicit timestamp from a Filing/EntityFiling/EightK object without network leaks."""
+) -> tuple[bool, datetime | None, int | None, int | None, str]:
+    """Read explicit filing acceptance timestamp AND optional PIT `known_at_ns` separately.
+
+    Returns ``(saw_any_explicit_ts, filing_dt, filing_ns, known_at_ns, precision)`` so callers
+    keep **filing chronology** (`filing_ns`, from SEC acceptance fields) distinct from
+    **PIT eligibility** (`effective_known_ns = max(filing_ns, known_at_ns)`).
+    """
     is_live_edgar = _is_live_edgartools_filing(target)
-    obj_dict = vars(target) if hasattr(target, "__dict__") else {}
+    try:
+        obj_dict = vars(target)
+    except TypeError:
+        obj_dict = {}
     can_read_accepted_at = (not is_live_edgar) or ("accepted_at" in obj_dict)
     if allow_network and is_live_edgar and not can_read_accepted_at:
         # P2: skip SEC index-headers HTTP fetch for clearly stale filings outside lookback window.
-        raw_d = _parse_date_strict(
-            getattr(target, "filing_date", None) or getattr(target, "filed", None)
-        )
+        _, f_date, _ = _safe_getattr_present(target, "filing_date")
+        _, f_filed, _ = _safe_getattr_present(target, "filed")
+        raw_d = _parse_date_strict(f_date or f_filed)
         can_read_accepted_at = (
             min_date_for_network is None or raw_d is None or raw_d >= min_date_for_network
         )
 
-    ts_readers: list[tuple[str, bool, Callable[[Any], Any]]] = [
-        ("filing_ts_utc", hasattr(target, "filing_ts_utc"), lambda o: o.filing_ts_utc),
-        ("accepted", hasattr(target, "accepted"), lambda o: o.accepted),
-        (
-            "accepted_at",
-            can_read_accepted_at and hasattr(target, "accepted_at"),
-            lambda o: o.accepted_at,
-        ),
-        (
-            "reported_acceptance_datetime",
-            hasattr(target, "reported_acceptance_datetime"),
-            lambda o: o.reported_acceptance_datetime,
-        ),
-        (
-            "acceptance_datetime",
-            (not (is_live_edgar and hasattr(target, "reported_acceptance_datetime")))
-            and hasattr(target, "acceptance_datetime"),
-            lambda o: o.acceptance_datetime,
-        ),
-    ]
-    # Inspect EVERY readable explicit timestamp: any present-but-unparseable value fails closed,
-    # otherwise the conservative (latest) instant wins so an earlier key can never mask a
-    # future one (e.g. RW `accepted` vs a later `known_at_ns`).
-    found_any = False
-    latest: tuple[datetime, int] | None = None
-    for attr_name, can_read, reader in ts_readers:
-        if not can_read:
+    saw_any = False
+    filing_latest: tuple[datetime, int] | None = None
+    saw_reported_accept = False
+    for attr_name in (
+        "filing_ts_utc",
+        "accepted",
+        "accepted_at",
+        "reported_acceptance_datetime",
+        "acceptance_datetime",
+    ):
+        if attr_name == "accepted_at" and not can_read_accepted_at:
             continue
-        try:
-            val = reader(target)
-        except Exception as exc:  # fail closed on edgartools ParsingError / header errors
-            logger.debug("Unreadable SEC filing timestamp attr %s: %s", attr_name, exc)
-            val = None
+        if attr_name == "acceptance_datetime" and is_live_edgar and saw_reported_accept:
+            continue
+        present, val, read_failed = _safe_getattr_present(target, attr_name)
+        if not present:
+            continue
+        if attr_name == "reported_acceptance_datetime":
+            saw_reported_accept = True
+        if read_failed:
+            if is_live_edgar:
+                # Live edgartools header ParsingError degrades gracefully unless no other ts exists.
+                continue
+            return True, None, None, None, "unverified"
         if val is None or (isinstance(val, str) and not val.strip()):
             continue
-        found_any = True
+        saw_any = True
         parsed = _parse_tz_aware_utc_and_ns_strict(val)
         if parsed is None:
-            return True, None, None, "unverified"
-        if latest is None or parsed[1] > latest[1]:
-            latest = parsed
+            return True, None, None, None, "unverified"
+        if filing_latest is None or parsed[1] > filing_latest[1]:
+            filing_latest = parsed
 
-    if hasattr(target, "known_at_ns"):
-        raw_ns = getattr(target, "known_at_ns", None)
+    known_ns_val: int | None = None
+    k_present, raw_ns, k_failed = _safe_getattr_present(target, "known_at_ns")
+    if k_present:
+        if k_failed:
+            return True, None, None, None, "unverified"
         if raw_ns is not None:
-            found_any = True
+            saw_any = True
             parsed_ns = _parse_known_at_ns_strict(raw_ns)
             if parsed_ns is None:
-                return True, None, None, "unverified"
-            if latest is None or parsed_ns[1] > latest[1]:
-                latest = parsed_ns
+                return True, None, None, None, "unverified"
+            known_ns_val = parsed_ns[1]
 
-    if latest is not None:
-        return True, latest[0], latest[1], "exact_utc"
-    return found_any, None, None, "unverified"
+    if filing_latest is not None:
+        return True, filing_latest[0], filing_latest[1], known_ns_val, "exact_utc"
+    if known_ns_val is not None:
+        return True, _ns_to_utc_dt(known_ns_val), known_ns_val, known_ns_val, "exact_utc"
+    return saw_any, None, None, None, "unverified"
 
 
 def _extract_filing_fields(
@@ -1571,6 +1589,8 @@ def _extract_filing_fields(
             "items": _normalize_8k_items(meta.get("items")),
             "filing_ns": known_ns,
             "filing_dt": _ns_to_utc_dt(known_ns),
+            "effective_known_ns": known_ns,
+            "effective_known_dt": _ns_to_utc_dt(known_ns),
             "timestamp_precision": "exact_utc",
             "accession": str(meta.get("accession_number") or raw.event_id).strip(),
             "file_number": str(
@@ -1608,6 +1628,7 @@ def _extract_filing_fields(
 
         ts_dt: datetime | None = None
         ts_ns: int | None = None
+        known_ns_opt: int | None = None
         precision = "unverified"
         unverified_rec = {
             "symbol": sym,
@@ -1615,14 +1636,17 @@ def _extract_filing_fields(
             "items": items,
             "filing_ns": None,
             "filing_dt": None,
+            "effective_known_ns": None,
+            "effective_known_dt": None,
             "timestamp_precision": "unverified",
             "accession": accession,
             "file_number": file_number,
             "text": text,
         }
-        # Inspect EVERY present explicit timestamp key (never stop at the first): any
-        # naive/malformed value fails closed, and the latest instant wins so an earlier
-        # `accepted` can never override a future `known_at_ns` (or vice versa).
+        # Inspect EVERY present acceptance timestamp key (filing chronology) separately from
+        # `known_at_ns` (PIT eligibility): an older RW with a later `known_at_ns` MUST stay
+        # ordered by its acceptance time while still failing PIT if `known_at_ns > trigger_ns`.
+        saw_explicit_accept_key = False
         for key in (
             "filing_ts_utc",
             "accepted_at",
@@ -1630,21 +1654,33 @@ def _extract_filing_fields(
             "reported_acceptance_datetime",
             "acceptance_datetime",
         ):
-            if key in raw and raw[key] is not None and str(raw[key]).strip() != "":
-                parsed = _parse_tz_aware_utc_and_ns_strict(raw[key])
-                if parsed is None:
+            if key not in raw:
+                continue
+            raw_v = raw[key]
+            if raw_v is None or (isinstance(raw_v, str) and raw_v.strip() == ""):
+                if key == "accepted" and raw.get("_require_accepted_ts"):
                     return unverified_rec
-                if ts_ns is None or parsed[1] > ts_ns:
-                    ts_dt, ts_ns = parsed
-                    precision = "exact_utc"
+                continue
+            saw_explicit_accept_key = True
+            parsed = _parse_tz_aware_utc_and_ns_strict(raw_v)
+            if parsed is None:
+                return unverified_rec
+            if ts_ns is None or parsed[1] > ts_ns:
+                ts_dt, ts_ns = parsed
+                precision = "exact_utc"
         if "known_at_ns" in raw and raw["known_at_ns"] is not None:
             parsed_ns = _parse_known_at_ns_strict(raw["known_at_ns"])
             if parsed_ns is None:
                 return unverified_rec
-            if ts_ns is None or parsed_ns[1] > ts_ns:
+            known_ns_opt = parsed_ns[1]
+            if (
+                ts_ns is None
+                and not saw_explicit_accept_key
+                and not raw.get("_require_accepted_ts")
+            ):
                 ts_dt, ts_ns = parsed_ns
                 precision = "exact_utc"
-        if ts_ns is None:
+        if ts_ns is None and not raw.get("_require_accepted_ts"):
             raw_date = raw.get("filing_date") or raw.get("filed")
             parsed_d = _parse_date_strict(raw_date)
             if parsed_d is not None:
@@ -1655,12 +1691,18 @@ def _extract_filing_fields(
                 ts_ns = _dt_to_ns(ts_dt)
                 precision = "date_only_conservative_eod"
 
+        eff_ns = (
+            max(ts_ns, known_ns_opt) if (ts_ns is not None and known_ns_opt is not None) else ts_ns
+        )
+        eff_dt = _ns_to_utc_dt(eff_ns) if eff_ns is not None else None
         return {
             "symbol": sym,
             "form": form,
             "items": items,
             "filing_ns": ts_ns,
             "filing_dt": ts_dt,
+            "effective_known_ns": eff_ns,
+            "effective_known_dt": eff_dt,
             "timestamp_precision": precision,
             "accession": accession,
             "file_number": file_number,
@@ -1714,17 +1756,17 @@ def _extract_filing_fields(
     )
 
     # Enforce PIT timestamp extraction FIRST before touching lazy properties like EightK.items!
-    # Inspect BOTH wrapper AND backing `_filing` timestamps unconditionally so a past timestamp
-    # on a wrapper can never mask a future or malformed timestamp on `_filing` (or vice versa).
-    raw_saw, raw_dt, raw_ns, raw_prec = _read_object_explicit_timestamp(
+    # Inspect BOTH wrapper AND backing `_filing` timestamps unconditionally, keeping filing
+    # acceptance chronology (`ts_ns`) separate from PIT availability (`effective_known_ns`).
+    raw_saw, raw_dt, raw_ns, raw_known_ns, raw_prec = _read_object_explicit_timestamp(
         raw,
         allow_network=allow_network,
         min_date_for_network=min_date_for_network,
     )
     saw_explicit_ts = raw_saw
-    ts_dt, ts_ns, precision = raw_dt, raw_ns, raw_prec
+    ts_dt, ts_ns, obj_known_ns, precision = raw_dt, raw_ns, raw_known_ns, raw_prec
     if backing is not None:
-        b_saw, b_dt, b_ns, b_prec = _read_object_explicit_timestamp(
+        b_saw, b_dt, b_ns, b_known_ns, b_prec = _read_object_explicit_timestamp(
             backing,
             allow_network=allow_network,
             min_date_for_network=min_date_for_network,
@@ -1734,9 +1776,21 @@ def _extract_filing_fields(
             raw_failed = raw_saw and (raw_ns is None or raw_prec == "unverified")
             b_failed = b_ns is None or b_prec == "unverified"
             if raw_failed or b_failed:
-                ts_dt, ts_ns, precision = None, None, "unverified"
-            elif ts_ns is None or (b_ns is not None and b_ns > ts_ns):
-                ts_dt, ts_ns, precision = b_dt, b_ns, b_prec
+                ts_dt, ts_ns, obj_known_ns, precision = None, None, None, "unverified"
+            else:
+                if b_known_ns is not None:
+                    obj_known_ns = (
+                        max(obj_known_ns, b_known_ns) if obj_known_ns is not None else b_known_ns
+                    )
+                # Overwrite filing acceptance ts only when backing supplied an acceptance ts
+                # (not solely a known_at_ns) or when wrapper had no acceptance ts.
+                backing_only_known = (
+                    b_known_ns is not None and b_ns == b_known_ns and raw_ns is not None
+                )
+                if not backing_only_known and (
+                    ts_ns is None or (b_ns is not None and b_ns > ts_ns)
+                ):
+                    ts_dt, ts_ns, precision = b_dt, b_ns, b_prec
 
     if ts_ns is None and not saw_explicit_ts:
         raw_date = (
@@ -1751,14 +1805,23 @@ def _extract_filing_fields(
             ts_ns = _dt_to_ns(ts_dt)
             precision = "date_only_conservative_eod"
 
+    eff_known_ns = (
+        max(ts_ns, obj_known_ns) if (ts_ns is not None and obj_known_ns is not None) else ts_ns
+    )
+    eff_known_dt = _ns_to_utc_dt(eff_known_ns) if eff_known_ns is not None else None
+
     if (
         ts_ns is None
+        or eff_known_ns is None
         or precision == "unverified"
-        or (trigger_ns is not None and ts_ns > trigger_ns)
+        or (trigger_ns is not None and eff_known_ns > trigger_ns)
         or (
             prewall_enforced
-            and ts_dt is not None
-            and (ts_ns > EFFECTIVE_PREWALL_NS or _is_in_sealed_holdout_utc_or_et(ts_dt))
+            and (
+                eff_known_ns > EFFECTIVE_PREWALL_NS
+                or (ts_dt is not None and _is_in_sealed_holdout_utc_or_et(ts_dt))
+                or (eff_known_dt is not None and _is_in_sealed_holdout_utc_or_et(eff_known_dt))
+            )
         )
     ):
         return {
@@ -1767,6 +1830,8 @@ def _extract_filing_fields(
             "items": (),
             "filing_ns": ts_ns,
             "filing_dt": ts_dt,
+            "effective_known_ns": eff_known_ns,
+            "effective_known_dt": eff_known_dt,
             "timestamp_precision": precision,
             "accession": accession,
             "file_number": file_number,
@@ -1838,6 +1903,8 @@ def _extract_filing_fields(
         "items": items,
         "filing_ns": ts_ns,
         "filing_dt": ts_dt,
+        "effective_known_ns": eff_known_ns,
+        "effective_known_dt": eff_known_dt,
         "timestamp_precision": precision,
         "accession": accession,
         "file_number": file_number,
@@ -1953,9 +2020,11 @@ def _load_offline_sec_guard_rows(
             else resolved_trigger_ns
         )
         if known_dtype.is_integer():
-            k_i64 = pl.col("known_at_ns").cast(pl.Int64)
+            k_i64 = pl.col("known_at_ns").cast(pl.Int64, strict=False)
             k_utc = pl.from_epoch(
-                pl.when((k_i64 > 0) & (k_i64 <= _PL_MAX_UTC_NS)).then(k_i64).otherwise(None),
+                pl.when(k_i64.is_not_null() & (k_i64 > 0) & (k_i64 <= _PL_MAX_UTC_NS))
+                .then(k_i64)
+                .otherwise(None),
                 time_unit="ns",
             ).dt.replace_time_zone("UTC")
             k_ok = k_utc.is_not_null() & (k_i64 <= effective_cutoff_ns)
@@ -1966,6 +2035,8 @@ def _load_offline_sec_guard_rows(
                     (k_utc_d >= _SEALED_HOLDOUT_START_DATE) & (k_utc_d <= _SEALED_HOLDOUT_END_DATE)
                 ) | ((k_et_d >= _SEALED_HOLDOUT_START_DATE) & (k_et_d <= _SEALED_HOLDOUT_END_DATE))
                 k_ok = k_ok & ~k_in_holdout
+            # Preserve null `known_at_ns`; reject out-of-range/overflowing/future non-null values
+            # fail-closed before `.collect()` without crashing on UInt64/Int128 casts.
             fil_lf = fil_lf.filter(pl.col("known_at_ns").is_null() | k_ok)
         else:
             # Non-integer `known_at_ns` column: only null values pass; non-null fails closed.
@@ -2005,6 +2076,7 @@ def _load_offline_sec_guard_rows(
             "form": row["form"],
             "items": row["items"],
             "accepted": acc_val,
+            "_require_accepted_ts": True,
             "accession_number": row.get("accession_number", ""),
             "file_number": row.get("file_number", ""),
         }
@@ -2152,18 +2224,21 @@ def classify_edgar_dilution_and_catalyst_risk(
             continue
 
         filing_ns = rec["filing_ns"]
-        if filing_ns is None or rec["timestamp_precision"] == "unverified":
+        eff_known_ns = rec.get("effective_known_ns", filing_ns)
+        eff_known_dt = rec.get("effective_known_dt", rec["filing_dt"])
+        if filing_ns is None or eff_known_ns is None or rec["timestamp_precision"] == "unverified":
             excluded_unverified_timestamp_count += 1
             continue
-        if filing_ns > trigger_ns:
+        if eff_known_ns > trigger_ns:
             if rec["timestamp_precision"] == "date_only_conservative_eod":
                 excluded_unverified_timestamp_count += 1
             else:
                 excluded_lookahead_count += 1
             continue
         if prewall_enforced and (
-            filing_ns > EFFECTIVE_PREWALL_NS
+            eff_known_ns > EFFECTIVE_PREWALL_NS
             or (rec["filing_dt"] is not None and _is_in_sealed_holdout_utc_or_et(rec["filing_dt"]))
+            or (eff_known_dt is not None and _is_in_sealed_holdout_utc_or_et(eff_known_dt))
         ):
             excluded_postwall_count += 1
             continue

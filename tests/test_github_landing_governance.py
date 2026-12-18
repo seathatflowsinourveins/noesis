@@ -4905,7 +4905,7 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
     "local_delta": {
         "attribution": "local_single_process_pytest_junit",
         "conclusion": "success",
-        "measured_at": "2026-12-18T16:00:42Z",
+        "measured_at": "2026-12-18T16:27:41Z",
         "base_pair_count": 11215,
         "base_pairs_sha256": "5522f89633a9f8384a84b18b2b95b0f0cc6610d81d578cfb877f014e4da06614",
         "unchanged_pair_count": 11215,
@@ -5037,6 +5037,10 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "it_ls_files_raw_bytes_preserves_cr_vs_lf_paths"
             ),
             (
+                "tests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r8_p1_03_"
+                "unquoted_cmdsub_hash_suffix_does_not_hide_pr_agent"
+            ),
+            (
                 "tests/test_wave30_post_alert_performance_monitor.py::test_w7_r6_p1_4_exa"
                 "ct_eval_ts_ns_preserved_and_plus_1ns_future_rejected"
             ),
@@ -5063,6 +5067,14 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             (
                 "tests/test_wave30_post_alert_performance_monitor.py::test_w7_r7_p2_b_man"
                 "ifest_generated_at_utc_preserves_exact_ns"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_w7_r8_p1_02_co"
+                "nflicting_staged_and_alert_ts_ns_rejected_fail_closed"
+            ),
+            (
+                "tests/test_wave30_post_alert_performance_monitor.py::test_w7_r8_p2_03_ep"
+                "och_millisecond_quote_and_ts_utc_ms_supported"
             ),
             (
                 "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_01_schedule"
@@ -5160,6 +5172,18 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
                 "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r7_p2_a_huge_know"
                 "n_at_ns_fails_closed_without_overflow_error"
             ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r8_p1_01_older_rw"
+                "_with_later_known_at_ns_never_clears_newer_s3"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r8_p2_01_uint64_o"
+                "versized_known_at_ns_parquet_does_not_crash"
+            ),
+            (
+                "tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r8_p2_02_property"
+                "_raising_value_error_on_backing_fails_closed"
+            ),
         ],
         "removed_node_ids": [],
         "command": (
@@ -5220,66 +5244,76 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
             "_shadowed_typing tests/test_w63_zero_self_invention_provenance_gate.py::"
             "test_w7_r7_p1_e_workflow_run_firewall_does_not_truncate_at_quoted_hash t"
             "ests/test_w63_zero_self_invention_provenance_gate.py::test_w7_r7_p2_c_gi"
-            "t_ls_files_raw_bytes_preserves_cr_vs_lf_paths tests/test_wave30_post_ale"
-            "rt_performance_monitor.py::test_w7_r6_p1_4_exact_eval_ts_ns_preserved_an"
-            "d_plus_1ns_future_rejected tests/test_wave30_post_alert_performance_moni"
-            "tor.py::test_w7_r6_p2_2_explicit_falsy_ts_fields_never_fall_back_to_eval"
-            "_ts_ns tests/test_wave30_post_alert_performance_monitor.py::test_w7_r6_p"
-            "2_3_boundary_iso_overflow_rejects_record_and_keeps_loading tests/test_wa"
-            "ve30_post_alert_performance_monitor.py::test_w7_r6_p2_4_jsonl_splits_str"
-            "ictly_on_lf_blocking_vt_ls_injection tests/test_wave30_post_alert_perfor"
-            "mance_monitor.py::test_w7_r7_p1_b_exact_ns_across_hour_offset_weekdate_p"
-            "olars_and_movers tests/test_wave30_post_alert_performance_monitor.py::te"
-            "st_w7_r7_p1_c_alert_ts_ns_blocks_pre_alert_sub_us_stop_trigger tests/tes"
-            "t_wave30_post_alert_performance_monitor.py::test_w7_r7_p2_b_manifest_gen"
-            "erated_at_utc_preserves_exact_ns tests/test_wave6_sentinel_r1_12_p1_clos"
-            "ure.py::test_w6_r2_p1_01_schedule_and_space_iso_preserve_exact_ns tests/"
-            "test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_02_pushdown_block"
-            "s_oct6_acceptance_and_schedule_before_collect tests/test_wave6_sentinel_"
-            "r1_12_p1_closure.py::test_w6_r2_p1_03_simultaneous_s3_filings_without_ac"
-            "cession_do_not_collapse tests/test_wave6_sentinel_r1_12_p1_closure.py::t"
-            "est_w6_r2_p1_04_shared_accession_dilution_veto_is_order_invariant tests/"
-            "test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_08_convergence_ga"
-            "te_blocks_annassign_annotation_bypass tests/test_wave6_sentinel_r1_12_p1"
-            "_closure.py::test_w6_r2_p1_11_midpoint_shadow_rejects_contradictory_symb"
-            "ol_and_ticker tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_"
-            "iso_comma_fractional_ns_and_lowercase_t_reject_lookahead tests/test_wave"
-            "6_sentinel_r1_12_p1_closure.py::test_w6_r3_pushdown_blocks_lowercase_t_a"
-            "nd_unparseable_nonempty_before_collect tests/test_wave6_sentinel_r1_12_p"
-            "1_closure.py::test_w6_r4_p1_01_week_date_plus_1ns_rejected_fail_closed t"
-            "ests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_02_malformed"
-            "_tz_minutes_rejected_fail_closed tests/test_wave6_sentinel_r1_12_p1_clos"
-            "ure.py::test_w6_r4_p1_03_polars_basic_iso_z_and_row_order_preserve_s3_ve"
-            "to tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_04_and_p"
-            "2_01_malformed_double_colon_and_whitespace_never_collect tests/test_wave"
-            "6_sentinel_r1_12_p1_closure.py::test_w6_r4_p2_02_hour_only_iso_offset_pa"
-            "rses_exact_ns_python_and_polars tests/test_wave6_sentinel_r1_12_p1_closu"
-            "re.py::test_w7_r5_p1_01_subnanosecond_trigger_floors_never_admits_future"
-            "_filing tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_02_"
-            "polars_ten_digit_trailing_zero_s3_still_blocks tests/test_wave6_sentinel"
-            "_r1_12_p1_closure.py::test_w7_r5_p1_03_minute_precision_iso_parses_in_py"
-            "thon_and_blocks_s3 tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w"
-            "7_r5_p1_04_non_ascii_unicode_digits_rejected_python_and_polars tests/tes"
-            "t_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_05_and_06_polars_rej"
-            "ects_leap_second_and_ns_overflow_years tests/test_wave6_sentinel_r1_12_p"
-            "1_closure.py::test_w7_r5_p2_01_boundary_overflow_fails_closed_without_ex"
-            "ceptions tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p1_01"
-            "_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_polars test"
-            "s/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p1_02_multi_timest"
-            "amp_rw_cannot_clear_active_s3_veto tests/test_wave6_sentinel_r1_12_p1_cl"
-            "osure.py::test_w7_r6_p2_01_polars_clamps_typed_datetime_and_pre_epoch_ut"
-            "c_window tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r7_p1_a_"
-            "multi_timestamp_rw_object_wrapper_and_offline_parquet tests/test_wave6_s"
-            "entinel_r1_12_p1_closure.py::test_w7_r7_p2_a_huge_known_at_ns_fails_clos"
-            "ed_without_overflow_error"
+            "t_ls_files_raw_bytes_preserves_cr_vs_lf_paths tests/test_w63_zero_self_i"
+            "nvention_provenance_gate.py::test_w7_r8_p1_03_unquoted_cmdsub_hash_suffi"
+            "x_does_not_hide_pr_agent tests/test_wave30_post_alert_performance_monito"
+            "r.py::test_w7_r6_p1_4_exact_eval_ts_ns_preserved_and_plus_1ns_future_rej"
+            "ected tests/test_wave30_post_alert_performance_monitor.py::test_w7_r6_p2"
+            "_2_explicit_falsy_ts_fields_never_fall_back_to_eval_ts_ns tests/test_wav"
+            "e30_post_alert_performance_monitor.py::test_w7_r6_p2_3_boundary_iso_over"
+            "flow_rejects_record_and_keeps_loading tests/test_wave30_post_alert_perfo"
+            "rmance_monitor.py::test_w7_r6_p2_4_jsonl_splits_strictly_on_lf_blocking_"
+            "vt_ls_injection tests/test_wave30_post_alert_performance_monitor.py::tes"
+            "t_w7_r7_p1_b_exact_ns_across_hour_offset_weekdate_polars_and_movers test"
+            "s/test_wave30_post_alert_performance_monitor.py::test_w7_r7_p1_c_alert_t"
+            "s_ns_blocks_pre_alert_sub_us_stop_trigger tests/test_wave30_post_alert_p"
+            "erformance_monitor.py::test_w7_r7_p2_b_manifest_generated_at_utc_preserv"
+            "es_exact_ns tests/test_wave30_post_alert_performance_monitor.py::test_w7"
+            "_r8_p1_02_conflicting_staged_and_alert_ts_ns_rejected_fail_closed tests/"
+            "test_wave30_post_alert_performance_monitor.py::test_w7_r8_p2_03_epoch_mi"
+            "llisecond_quote_and_ts_utc_ms_supported tests/test_wave6_sentinel_r1_12_"
+            "p1_closure.py::test_w6_r2_p1_01_schedule_and_space_iso_preserve_exact_ns"
+            " tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_02_pushdow"
+            "n_blocks_oct6_acceptance_and_schedule_before_collect tests/test_wave6_se"
+            "ntinel_r1_12_p1_closure.py::test_w6_r2_p1_03_simultaneous_s3_filings_wit"
+            "hout_accession_do_not_collapse tests/test_wave6_sentinel_r1_12_p1_closur"
+            "e.py::test_w6_r2_p1_04_shared_accession_dilution_veto_is_order_invariant"
+            " tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r2_p1_08_converg"
+            "ence_gate_blocks_annassign_annotation_bypass tests/test_wave6_sentinel_r"
+            "1_12_p1_closure.py::test_w6_r2_p1_11_midpoint_shadow_rejects_contradicto"
+            "ry_symbol_and_ticker tests/test_wave6_sentinel_r1_12_p1_closure.py::test"
+            "_w6_r3_iso_comma_fractional_ns_and_lowercase_t_reject_lookahead tests/te"
+            "st_wave6_sentinel_r1_12_p1_closure.py::test_w6_r3_pushdown_blocks_lowerc"
+            "ase_t_and_unparseable_nonempty_before_collect tests/test_wave6_sentinel_"
+            "r1_12_p1_closure.py::test_w6_r4_p1_01_week_date_plus_1ns_rejected_fail_c"
+            "losed tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_02_ma"
+            "lformed_tz_minutes_rejected_fail_closed tests/test_wave6_sentinel_r1_12_"
+            "p1_closure.py::test_w6_r4_p1_03_polars_basic_iso_z_and_row_order_preserv"
+            "e_s3_veto tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p1_0"
+            "4_and_p2_01_malformed_double_colon_and_whitespace_never_collect tests/te"
+            "st_wave6_sentinel_r1_12_p1_closure.py::test_w6_r4_p2_02_hour_only_iso_of"
+            "fset_parses_exact_ns_python_and_polars tests/test_wave6_sentinel_r1_12_p"
+            "1_closure.py::test_w7_r5_p1_01_subnanosecond_trigger_floors_never_admits"
+            "_future_filing tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5"
+            "_p1_02_polars_ten_digit_trailing_zero_s3_still_blocks tests/test_wave6_s"
+            "entinel_r1_12_p1_closure.py::test_w7_r5_p1_03_minute_precision_iso_parse"
+            "s_in_python_and_blocks_s3 tests/test_wave6_sentinel_r1_12_p1_closure.py:"
+            ":test_w7_r5_p1_04_non_ascii_unicode_digits_rejected_python_and_polars te"
+            "sts/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r5_p1_05_and_06_pol"
+            "ars_rejects_leap_second_and_ns_overflow_years tests/test_wave6_sentinel_"
+            "r1_12_p1_closure.py::test_w7_r5_p2_01_boundary_overflow_fails_closed_wit"
+            "hout_exceptions tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r"
+            "6_p1_01_sec14_dst_gap_and_ambiguous_fallback_fail_closed_python_and_pola"
+            "rs tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r6_p1_02_multi"
+            "_timestamp_rw_cannot_clear_active_s3_veto tests/test_wave6_sentinel_r1_1"
+            "2_p1_closure.py::test_w7_r6_p2_01_polars_clamps_typed_datetime_and_pre_e"
+            "poch_utc_window tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r"
+            "7_p1_a_multi_timestamp_rw_object_wrapper_and_offline_parquet tests/test_"
+            "wave6_sentinel_r1_12_p1_closure.py::test_w7_r7_p2_a_huge_known_at_ns_fai"
+            "ls_closed_without_overflow_error tests/test_wave6_sentinel_r1_12_p1_clos"
+            "ure.py::test_w7_r8_p1_01_older_rw_with_later_known_at_ns_never_clears_ne"
+            "wer_s3 tests/test_wave6_sentinel_r1_12_p1_closure.py::test_w7_r8_p2_01_u"
+            "int64_oversized_known_at_ns_parquet_does_not_crash tests/test_wave6_sent"
+            "inel_r1_12_p1_closure.py::test_w7_r8_p2_02_property_raising_value_error_"
+            "on_backing_fails_closed"
         ),
         "junit_xml_path": ".github/test-durations-delta.xml",
-        "junit_xml_sha256": "8fce9f57d87f24c29b2b1bd16d656e4a402b6321b314a420f382f1e473c51387",
-        "delta_pairs_sha256": "0ef6c2b302f346daefb2a8b85579cf4dcd8c20f736cda267f6e43e68bec26003",
+        "junit_xml_sha256": "bc857e75d244a1763f62507776d00618350cc47c22be7749c61f58d694477b66",
+        "delta_pairs_sha256": "c790ef9ef2e97eb6a32e6a03b0e150226a8fdd041e767e3190ac70a9f4b003a3",
     },
-    "pair_count": 11276,
-    "pairs_sha256": "d577b14582915c5cf309c11da38fd58c9f93b7e6d3aaa0e32f4193d6cfe6bf37",
-    "provenance_sha256": "637abe4dd243677c6dc9277b31b48ac93ac7cf1bec8f0e8aa1f7af8d0e661198",
+    "pair_count": 11282,
+    "pairs_sha256": "f82c5a981db595e9b59e35f1ceb5bae175063948e1b1938655bb66c8bce70733",
+    "provenance_sha256": "6d61b488df5fc98368c918a0463f804d9ef389c2fe4018d219afd6eda03a0993",
 }
 
 
