@@ -1522,7 +1522,11 @@ def _staged_file_lock(
 
 
 def _validate_staged_price_stop_contract(
-    row: Mapping[str, Any], *, label: str, require_prices: bool = True
+    row: Mapping[str, Any],
+    *,
+    label: str,
+    require_prices: bool = True,
+    allow_entry_limit_base: bool = False,
 ) -> None:
     """Enforce side ordering, Rule-612 stop tick parity, and <=2% stop cap on stored items."""
     tp = row.get("trigger_price")
@@ -1555,10 +1559,34 @@ def _validate_staged_price_stop_contract(
     q_stop = _risk.quantize_rule_612(sp_dec, side=route_side, is_stop=True)
     if sp_dec != q_stop:
         raise ValueError(f"{label} has off-grid Rule-612 stop_price {sp_dec} (expected {q_stop})")
-    if abs(Fraction(tp_dec) - Fraction(q_stop)) > Fraction(_risk.MAX_STOP_LOSS_PCT) * Fraction(
-        tp_dec
-    ):
-        raise ValueError(f"{label} stop distance exceeds {_risk.MAX_STOP_LOSS_PCT}")
+    exceeds_trigger_cap = abs(Fraction(tp_dec) - Fraction(q_stop)) > Fraction(
+        _risk.MAX_STOP_LOSS_PCT
+    ) * Fraction(tp_dec)
+    if exceeds_trigger_cap:
+        entry_limit_ok = False
+        if allow_entry_limit_base:
+            sess = str(row.get("session") or "").strip().upper()
+            sp_map = row.get("session_order_presets")
+            active_sp = sp_map.get(sess) if isinstance(sp_map, Mapping) else None
+            if isinstance(active_sp, Mapping):
+                lim_raw = active_sp.get("entry_limit_price")
+                init_raw = active_sp.get("initial_stop_price")
+                if (
+                    isinstance(lim_raw, (int, float))
+                    and not isinstance(lim_raw, bool)
+                    and math.isfinite(float(lim_raw))
+                    and float(lim_raw) > 0.0
+                    and isinstance(init_raw, (int, float))
+                    and not isinstance(init_raw, bool)
+                    and Decimal(str(float(init_raw))) == q_stop
+                ):
+                    lim_dec = Decimal(str(float(lim_raw)))
+                    if abs(Fraction(lim_dec) - Fraction(q_stop)) <= Fraction(
+                        _risk.MAX_STOP_LOSS_PCT
+                    ) * Fraction(lim_dec):
+                        entry_limit_ok = True
+        if not entry_limit_ok:
+            raise ValueError(f"{label} stop distance exceeds {_risk.MAX_STOP_LOSS_PCT}")
 
 
 def _validate_existing_staged_preset_row(item: Any) -> dict[str, Any]:
@@ -1706,7 +1734,10 @@ def _persist_staged_preset_batch_locked(
             raise ValueError(f"Staged preset {aid} violates qty=1 / paper-only safety locks")
         _validate_strict_json_value(preset, path=f"$.preset[{aid}]")
         _validate_staged_price_stop_contract(
-            preset, label=f"Staged preset {aid}", require_prices=True
+            preset,
+            label=f"Staged preset {aid}",
+            require_prices=True,
+            allow_entry_limit_base=(input_form == "minimal"),
         )
         contract = extract_active_preset_contract(preset, input_form=input_form)
         prepared.append((aid, dict(preset), contract))
