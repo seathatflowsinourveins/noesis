@@ -9017,6 +9017,56 @@ class ExtremeMoverScanner:
                 return None
         return None
 
+    def _fetch_trf_with_observer_degradation(
+        self,
+        trf_targets: Sequence[str],
+        *,
+        start_utc: datetime,
+        end_utc: datetime,
+        source: str,
+        as_of_iso: str,
+        sort: Sort | None = None,
+        limit: int = 1000,
+    ) -> dict[str, dict[str, Any]]:
+        """Run FINRA TRF enrichment while allowing transient per-request timeouts to degrade."""
+        obs = self.observer
+        if obs is None:
+            return self._fetch_trf_window(
+                trf_targets,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                source=source,
+                as_of_iso=as_of_iso,
+                sort=sort,
+                limit=limit,
+            )
+        prior_failure = obs.failure
+        try:
+            return self._fetch_trf_window(
+                trf_targets,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                source=source,
+                as_of_iso=as_of_iso,
+                sort=sort,
+                limit=limit,
+            )
+        except (APIError, OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+            status_code = getattr(exc, "status_code", None)
+            if status_code is None:
+                status_code = getattr(getattr(exc, "response", None), "status_code", None)
+            if status_code in (401, 403) or time.monotonic() >= obs.deadline:
+                raise
+            if prior_failure is None:
+                obs.failure = None
+            obs.status["trf"] = "timeout" if isinstance(exc, Timeout) else "unavailable"
+            logging.getLogger(__name__).warning(
+                "Scanner TRF enrichment degraded (%s: %s); preserving required SIP bars",
+                type(exc).__name__,
+                exc,
+            )
+            return {}
+
     def _enrich_sip(
         self,
         syms: Sequence[str],
@@ -9037,7 +9087,7 @@ class ExtremeMoverScanner:
             if not trf_targets:
                 return bars_map, {}
             tr_start, tr_end = _resolve_prior_sip_trf_window(now_utc)
-            trf_stats = self._fetch_trf_window(
+            trf_stats = self._fetch_trf_with_observer_degradation(
                 trf_targets,
                 start_utc=tr_start,
                 end_utc=tr_end,
@@ -9050,7 +9100,7 @@ class ExtremeMoverScanner:
 
         tr_end = now_utc.replace(second=0, microsecond=0) - timedelta(microseconds=1)
         tr_start = tr_end - timedelta(minutes=15) + timedelta(microseconds=1)
-        if len(syms) <= 10:
+        if len(syms) <= 10 and self.observer is None:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 bars_fut = pool.submit(self._fetch_bars_batched, syms, now_utc, feed)
                 trf_fut = pool.submit(
@@ -9066,8 +9116,12 @@ class ExtremeMoverScanner:
             return bars_map, trf_stats
 
         bars_map = self._fetch_bars_batched(syms, now_utc, feed)
-        trf_targets = self._select_trf_targets(syms, bars_map, priority_symbols, max_targets=32)
-        trf_stats = self._fetch_trf_window(
+        trf_targets = (
+            list(syms)
+            if len(syms) <= 10
+            else self._select_trf_targets(syms, bars_map, priority_symbols, max_targets=32)
+        )
+        trf_stats = self._fetch_trf_with_observer_degradation(
             trf_targets,
             start_utc=tr_start,
             end_utc=tr_end,

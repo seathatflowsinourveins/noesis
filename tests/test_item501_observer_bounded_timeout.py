@@ -350,6 +350,42 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         }
     print(json.dumps(failure))
 
+    # Regression: TRF per-request timeout before observer.deadline degrades without aborting SIP.
+    obs = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sc = scanner.ExtremeMoverScanner(
+        observer=obs,
+        pin_symbols=("NVDA",),
+        data_client=SimpleNamespace(get_stock_trades=lambda *_a, **_k: {}),
+    )
+    sample_bars = {"NVDA": [SimpleNamespace(close=120.0)]}
+
+    def _timeout_trf(*_a, **_k):
+        exc = Timeout("Observer response body timed out")
+        obs.failure = exc
+        raise exc
+
+    with (
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars),
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_trf_window", side_effect=_timeout_trf),
+    ):
+        bars_out, trf_out = obs.call(
+            "sip", 10.0, lambda: sc._enrich_sip(["NVDA"], datetime.now(UTC))
+        )
+    assert bars_out == sample_bars
+    assert trf_out == {}
+    assert obs.status["sip"] == "ok"
+    assert obs.status["trf"] == "timeout"
+    assert obs.failure is None
+
+    # Expired deadline still fails closed on TRF timeout.
+    obs.deadline = time.monotonic() - 1.0
+    with (
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars),
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_trf_window", side_effect=_timeout_trf),
+        pytest.raises(Timeout),
+    ):
+        sc._enrich_sip(["NVDA"], datetime.now(UTC))
+
 
 if __name__ == "__main__":
     _child(Path(sys.argv[1]), sys.argv[2], datetime.fromisoformat(sys.argv[3]))

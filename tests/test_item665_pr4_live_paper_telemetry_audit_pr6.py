@@ -4096,6 +4096,119 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
     ]
     assert all(isinstance(cap, float) and 0.02 <= cap <= 2.0 for cap in seen_req_caps)
 
+    # Regression: leftover reconcile_deadline budget after fast PA2/PA3 drains backlogged PA1 in
+    # Pass 2, and a Pass 2 transient timeout preserves Pass 1 progress without incrementing faults.
+    pass_calls: dict[str, int] = {"ALPACA_PA1": 0, "ALPACA_PA2": 0, "ALPACA_PA3": 0}
+    pass2_mode: list[str] = ["drain"]
+
+    def _catchup_reconcile(
+        lane: paper_farm.AlpacaPaperLane,
+        _data: Any,
+        *,
+        max_pages: int | None = None,
+        deadline_mono: float | None = None,
+    ) -> int:
+        assert max_pages == 2 and deadline_mono is not None
+        pass_calls[lane.account] += 1
+        if lane.account == "ALPACA_PA1" and pass_calls["ALPACA_PA1"] == 1:
+            runner._set_last_reconcile_outcome(
+                lane,
+                {
+                    "reconcile_clean": False,
+                    "backlog_remaining": True,
+                    "zero_progress_deferral": False,
+                    "reconcile_deferred_by_deadline": True,
+                    "reconcile_parked_fills_count": 0,
+                    "reconcile_caught_up": False,
+                    "error": None,
+                },
+            )
+            return 2
+        if lane.account == "ALPACA_PA1" and pass2_mode[0] == "timeout":
+            exc = requests.exceptions.Timeout("Observer response body timed out")
+            cycle.failure = exc
+            raise exc
+        runner._set_last_reconcile_outcome(
+            lane,
+            {
+                "reconcile_clean": True,
+                "backlog_remaining": False,
+                "zero_progress_deferral": False,
+                "reconcile_deferred_by_deadline": False,
+                "reconcile_parked_fills_count": 0,
+                "reconcile_caught_up": True,
+                "error": None,
+            },
+        )
+        return 1 if lane.account == "ALPACA_PA1" else 0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "reconcile_fills", _catchup_reconcile)
+        pa1 = farm.lanes["ALPACA_PA1"]
+        pa1.counters["reconcile_faults"] = 0
+        cycle_drain = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_drain.mount(client)
+        cycle_drain.mount(shared_data)
+        cycle = cycle_drain
+        cycle_drain.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        pa1_doc = json.loads(pa1.status_path.read_text())
+        assert pa1_doc["reconcile_status"] == "OK"
+        assert pa1_doc["reconcile_caught_up"] is True
+        assert pa1_doc["reconcile_cycle_deferred_by_deadline"] is False
+
+        pass_calls["ALPACA_PA1"] = 0
+        pass2_mode[0] = "timeout"
+        cycle_to = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_to.mount(client)
+        cycle_to.mount(shared_data)
+        cycle = cycle_to
+        cycle_to.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        assert pa1.counters["reconcile_faults"] == 0
+        assert cycle_to.failure is None
+        pa1_partial = json.loads(pa1.status_path.read_text())
+        assert pa1_partial["reconcile_status"] == "UNVERIFIED"
+        assert pa1_partial["reconcile_cycle_deferred_by_deadline"] is True
+
+        # Zero-progress fault (reconcile_cycle=None) clears stale deadline deferral flag.
+        pa1_fault = pa1.write_status(
+            observation=True,
+            reconcile_clean=False,
+            last_reconcile_error="Observer response body timed out",
+            reconcile_cycle=None,
+        )
+        assert pa1_fault["reconcile_status"] == "FAILING"
+        assert pa1_fault["reconcile_cycle_deferred_by_deadline"] is False
+        assert pa1_fault["reconcile_cycle_over_budget_deferred"] is False
+        assert pa1_fault["reconcile_caught_up"] is False
+
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(
     tmp_path: Path,

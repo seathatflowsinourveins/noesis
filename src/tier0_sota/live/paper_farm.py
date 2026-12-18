@@ -10081,6 +10081,10 @@ class AlpacaPaperLane:
         elif observation and is_paper:
             # A request can fail before producing an outcome. Never reuse a previous poll.
             payload["reconcile_caught_up"] = False
+            if reconcile_clean is False:
+                payload["reconcile_cycle_over_budget_deferred"] = False
+                payload["reconcile_cycle_deferred_by_deadline"] = False
+                payload["reconcile_cycle_backlog_remaining"] = True
         payload["markout_refresh_deferrals"] = max(
             int(self.counters.get("markout_refresh_deferrals", 0)),
             int(prior.get("markout_refresh_deferrals") or 0),
