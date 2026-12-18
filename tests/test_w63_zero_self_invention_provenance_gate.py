@@ -2055,9 +2055,12 @@ def test_w7_r7_p2_c_git_ls_files_raw_bytes_preserves_cr_vs_lf_paths(
 def test_w7_r8_p1_03_unquoted_cmdsub_hash_suffix_does_not_hide_pr_agent() -> None:
     """R8 P1-03: `echo $(printf x)#tag; uvx pr-agent` must not treat `#tag; ...` as a comment."""
     tokens = _extract_workflow_run_tokens("echo $(printf x)#tag; uvx pr-agent")
-    assert "pr-agent" in tokens, f"Unquoted $(...)#tag hid pr-agent! tokens={tokens}"
+    _require("pr-agent" in tokens, f"Unquoted $(...)#tag hid pr-agent! tokens={tokens}")
 
     tokens_nested = _extract_workflow_run_tokens(
         "echo $(echo $(printf y))#suffix && pip install pr-agent"
     )
-    assert "pr-agent" in tokens_nested, f"Nested $(...)#suffix hid pr-agent! tokens={tokens_nested}"
+    _require(
+        "pr-agent" in tokens_nested,
+        f"Nested $(...)#suffix hid pr-agent! tokens={tokens_nested}",
+    )

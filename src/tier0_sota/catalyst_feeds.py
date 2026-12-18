@@ -1489,12 +1489,12 @@ def _read_object_explicit_timestamp(
     *,
     allow_network: bool,
     min_date_for_network: date | None = None,
-) -> tuple[bool, datetime | None, int | None, int | None, str]:
+) -> tuple[bool, bool, int | None, int | None]:
     """Read explicit filing acceptance timestamp AND optional PIT `known_at_ns` separately.
 
-    Returns ``(saw_any_explicit_ts, filing_dt, filing_ns, known_at_ns, precision)`` so callers
-    keep **filing chronology** (`filing_ns`, from SEC acceptance fields) distinct from
-    **PIT eligibility** (`effective_known_ns = max(filing_ns, known_at_ns)`).
+    Returns ``(saw_any_explicit_ts, failed_unverified, acceptance_ns, known_at_ns)`` so callers
+    merge wrapper & backing ``acceptance_ns`` strictly independently from ``known_at_ns`` without
+    ever promoting ``known_at_ns`` into ``acceptance_ns`` when both are merged or checked.
     """
     is_live_edgar = _is_live_edgartools_filing(target)
     try:
@@ -1512,7 +1512,7 @@ def _read_object_explicit_timestamp(
         )
 
     saw_any = False
-    filing_latest: tuple[datetime, int] | None = None
+    accept_ns: int | None = None
     saw_reported_accept = False
     for attr_name in (
         "filing_ts_utc",
@@ -1531,36 +1531,30 @@ def _read_object_explicit_timestamp(
         if attr_name == "reported_acceptance_datetime":
             saw_reported_accept = True
         if read_failed:
-            if is_live_edgar:
-                # Live edgartools header ParsingError degrades gracefully unless no other ts exists.
-                continue
-            return True, None, None, None, "unverified"
+            # Fail closed immediately on any getter/header error (never fall through to date-only!).
+            return True, True, None, None
         if val is None or (isinstance(val, str) and not val.strip()):
             continue
         saw_any = True
         parsed = _parse_tz_aware_utc_and_ns_strict(val)
         if parsed is None:
-            return True, None, None, None, "unverified"
-        if filing_latest is None or parsed[1] > filing_latest[1]:
-            filing_latest = parsed
+            return True, True, None, None
+        if accept_ns is None or parsed[1] > accept_ns:
+            accept_ns = parsed[1]
 
     known_ns_val: int | None = None
     k_present, raw_ns, k_failed = _safe_getattr_present(target, "known_at_ns")
     if k_present:
         if k_failed:
-            return True, None, None, None, "unverified"
+            return True, True, None, None
         if raw_ns is not None:
             saw_any = True
             parsed_ns = _parse_known_at_ns_strict(raw_ns)
             if parsed_ns is None:
-                return True, None, None, None, "unverified"
+                return True, True, None, None
             known_ns_val = parsed_ns[1]
 
-    if filing_latest is not None:
-        return True, filing_latest[0], filing_latest[1], known_ns_val, "exact_utc"
-    if known_ns_val is not None:
-        return True, _ns_to_utc_dt(known_ns_val), known_ns_val, known_ns_val, "exact_utc"
-    return saw_any, None, None, None, "unverified"
+    return saw_any, False, accept_ns, known_ns_val
 
 
 def _extract_filing_fields(
@@ -1583,25 +1577,66 @@ def _extract_filing_fields(
         known_ns = raw.known_at_ns
         if isinstance(known_ns, bool) or not isinstance(known_ns, int) or known_ns <= 0:
             return None
-        return {
-            "symbol": str(raw.symbol or "").strip().upper(),
-            "form": form,
-            "items": _normalize_8k_items(meta.get("items")),
-            "filing_ns": known_ns,
-            "filing_dt": _ns_to_utc_dt(known_ns),
-            "effective_known_ns": known_ns,
-            "effective_known_dt": _ns_to_utc_dt(known_ns),
-            "timestamp_precision": "exact_utc",
-            "accession": str(meta.get("accession_number") or raw.event_id).strip(),
-            "file_number": str(
+        ce_sym = str(raw.symbol or "").strip().upper()
+        ce_items = _normalize_8k_items(meta.get("items"))
+        ce_acc = str(meta.get("accession_number") or raw.event_id).strip()
+        ce_fn = (
+            str(
                 meta.get("file_number")
                 or meta.get("file_no")
                 or meta.get("registration_number")
                 or ""
             )
             .strip()
-            .upper(),
-            "text": str(raw.title or "").strip(),
+            .upper()
+        )
+        ce_text = str(raw.title or "").strip()
+        ce_accept_ns: int | None = None
+        for akey in (
+            "filing_ts_utc",
+            "accepted_at",
+            "accepted",
+            "reported_acceptance_datetime",
+            "acceptance_datetime",
+        ):
+            if akey not in meta:
+                continue
+            aval = meta[akey]
+            if aval is None or (isinstance(aval, str) and not aval.strip()):
+                continue
+            parsed_a = _parse_tz_aware_utc_and_ns_strict(aval)
+            if parsed_a is None:
+                return {
+                    "symbol": ce_sym,
+                    "form": form,
+                    "items": ce_items,
+                    "filing_ns": None,
+                    "filing_dt": None,
+                    "acceptance_ns": None,
+                    "effective_known_ns": None,
+                    "effective_known_dt": None,
+                    "timestamp_precision": "unverified",
+                    "accession": ce_acc,
+                    "file_number": ce_fn,
+                    "text": ce_text,
+                }
+            if ce_accept_ns is None or parsed_a[1] > ce_accept_ns:
+                ce_accept_ns = parsed_a[1]
+        ce_filing_ns = ce_accept_ns if ce_accept_ns is not None else known_ns
+        ce_eff_ns = max(ce_filing_ns, known_ns)
+        return {
+            "symbol": ce_sym,
+            "form": form,
+            "items": ce_items,
+            "filing_ns": ce_filing_ns,
+            "filing_dt": _ns_to_utc_dt(ce_filing_ns),
+            "acceptance_ns": ce_accept_ns,
+            "effective_known_ns": ce_eff_ns,
+            "effective_known_dt": _ns_to_utc_dt(ce_eff_ns),
+            "timestamp_precision": "exact_utc",
+            "accession": ce_acc,
+            "file_number": ce_fn,
+            "text": ce_text,
         }
 
     if isinstance(raw, Mapping):
@@ -1626,8 +1661,7 @@ def _extract_filing_fields(
             if raw.get(k)
         ).strip()
 
-        ts_dt: datetime | None = None
-        ts_ns: int | None = None
+        accept_ns: int | None = None
         known_ns_opt: int | None = None
         precision = "unverified"
         unverified_rec = {
@@ -1636,6 +1670,7 @@ def _extract_filing_fields(
             "items": items,
             "filing_ns": None,
             "filing_dt": None,
+            "acceptance_ns": None,
             "effective_known_ns": None,
             "effective_known_dt": None,
             "timestamp_precision": "unverified",
@@ -1644,9 +1679,8 @@ def _extract_filing_fields(
             "text": text,
         }
         # Inspect EVERY present acceptance timestamp key (filing chronology) separately from
-        # `known_at_ns` (PIT eligibility): an older RW with a later `known_at_ns` MUST stay
-        # ordered by its acceptance time while still failing PIT if `known_at_ns > trigger_ns`.
-        saw_explicit_accept_key = False
+        # `known_at_ns` (PIT eligibility): NEVER promote `known_at_ns` into `acceptance_ns`!
+        saw_any_explicit_key = False
         for key in (
             "filing_ts_utc",
             "accepted_at",
@@ -1661,26 +1695,30 @@ def _extract_filing_fields(
                 if key == "accepted" and raw.get("_require_accepted_ts"):
                     return unverified_rec
                 continue
-            saw_explicit_accept_key = True
+            saw_any_explicit_key = True
             parsed = _parse_tz_aware_utc_and_ns_strict(raw_v)
             if parsed is None:
                 return unverified_rec
-            if ts_ns is None or parsed[1] > ts_ns:
-                ts_dt, ts_ns = parsed
+            if accept_ns is None or parsed[1] > accept_ns:
+                accept_ns = parsed[1]
                 precision = "exact_utc"
         if "known_at_ns" in raw and raw["known_at_ns"] is not None:
+            saw_any_explicit_key = True
             parsed_ns = _parse_known_at_ns_strict(raw["known_at_ns"])
             if parsed_ns is None:
                 return unverified_rec
             known_ns_opt = parsed_ns[1]
-            if (
-                ts_ns is None
-                and not saw_explicit_accept_key
-                and not raw.get("_require_accepted_ts")
-            ):
-                ts_dt, ts_ns = parsed_ns
+            if precision == "unverified":
                 precision = "exact_utc"
-        if ts_ns is None and not raw.get("_require_accepted_ts"):
+
+        # Separate filing chronology (`acceptance_ns`) from PIT eligibility (`effective_known_ns`):
+        # - For RW withdrawal chronology, `acceptance_ns` MUST be present (an RW carrying only
+        #   `known_at_ns` without an acceptance timestamp cannot establish withdrawal chronology
+        #   to clear an active S-3 shelf!).
+        # - For date-only filings with zero explicit timestamps, use conservative EOD UTC.
+        ts_ns: int | None = accept_ns
+        ts_dt: datetime | None = _ns_to_utc_dt(accept_ns) if accept_ns is not None else None
+        if accept_ns is None and not saw_any_explicit_key and not raw.get("_require_accepted_ts"):
             raw_date = raw.get("filing_date") or raw.get("filed")
             parsed_d = _parse_date_strict(raw_date)
             if parsed_d is not None:
@@ -1690,9 +1728,16 @@ def _extract_filing_fields(
                 )
                 ts_ns = _dt_to_ns(ts_dt)
                 precision = "date_only_conservative_eod"
+        elif accept_ns is None and known_ns_opt is not None and not raw.get("_require_accepted_ts"):
+            # `known_at_ns`-only direct record: eligible for PIT catalyst/lookahead evaluation,
+            # while `acceptance_ns` stays None so RW-vs-S-3 chronology never uses `known_at_ns`.
+            ts_ns = known_ns_opt
+            ts_dt = _ns_to_utc_dt(known_ns_opt)
 
         eff_ns = (
-            max(ts_ns, known_ns_opt) if (ts_ns is not None and known_ns_opt is not None) else ts_ns
+            max(ts_ns, known_ns_opt)
+            if (ts_ns is not None and known_ns_opt is not None)
+            else (ts_ns if ts_ns is not None else known_ns_opt)
         )
         eff_dt = _ns_to_utc_dt(eff_ns) if eff_ns is not None else None
         return {
@@ -1701,6 +1746,7 @@ def _extract_filing_fields(
             "items": items,
             "filing_ns": ts_ns,
             "filing_dt": ts_dt,
+            "acceptance_ns": accept_ns,
             "effective_known_ns": eff_ns,
             "effective_known_dt": eff_dt,
             "timestamp_precision": precision,
@@ -1710,108 +1756,152 @@ def _extract_filing_fields(
         }
 
     # Duck-typed / native edgartools==6.4.0 Filing, EntityFiling, or EightK (CurrentReport) object
-    backing = getattr(raw, "_filing", None)
-    form = (
-        str(
-            getattr(raw, "form", "")
-            or (getattr(backing, "form", "") if backing is not None else "")
-            or ""
+    _, backing, backing_failed = _safe_getattr_present(raw, "_filing")
+    if backing_failed:
+        _, raw_sym_val, raw_sym_failed = _safe_getattr_present(raw, "symbol")
+        err_sym = (
+            ""
+            if raw_sym_failed or not isinstance(raw_sym_val, str)
+            else raw_sym_val.strip().upper()
         )
-        .strip()
-        .upper()
+        return {
+            "symbol": err_sym,
+            "form": "",
+            "items": (),
+            "filing_ns": None,
+            "filing_dt": None,
+            "acceptance_ns": None,
+            "effective_known_ns": None,
+            "effective_known_dt": None,
+            "timestamp_precision": "unverified",
+            "accession": "",
+            "file_number": "",
+            "text": "",
+        }
+
+    def _read_first_safe_str(objs: tuple[Any, ...], attrs: tuple[str, ...]) -> tuple[str, bool]:
+        for obj in objs:
+            if obj is None:
+                continue
+            for attr in attrs:
+                present, val, failed = _safe_getattr_present(obj, attr)
+                if failed:
+                    return "", True
+                if present and val:
+                    return str(val).strip(), False
+        return "", False
+
+    objs = (raw, backing)
+    form_raw, form_failed = _read_first_safe_str(objs, ("form",))
+    sym_raw, sym_failed = _read_first_safe_str(objs, ("symbol", "ticker"))
+    acc_raw, acc_failed = _read_first_safe_str(
+        objs, ("accession_number", "accession_no", "event_id")
     )
+    fn_raw, fn_failed = _read_first_safe_str(
+        objs, ("file_number", "file_no", "registration_number")
+    )
+    if form_failed or sym_failed or acc_failed or fn_failed:
+        return {
+            "symbol": "" if sym_failed else sym_raw.upper(),
+            "form": "" if form_failed else form_raw.upper(),
+            "items": (),
+            "filing_ns": None,
+            "filing_dt": None,
+            "acceptance_ns": None,
+            "effective_known_ns": None,
+            "effective_known_dt": None,
+            "timestamp_precision": "unverified",
+            "accession": "" if acc_failed else acc_raw,
+            "file_number": "" if fn_failed else fn_raw.upper(),
+            "text": "",
+        }
+    form = form_raw.upper()
     if not form:
         return None
-    sym = (
-        str(
-            getattr(raw, "symbol", None)
-            or getattr(raw, "ticker", None)
-            or (getattr(backing, "symbol", None) if backing is not None else None)
-            or (getattr(backing, "ticker", None) if backing is not None else None)
-            or ""
-        )
-        .strip()
-        .upper()
-    )
-    accession = str(
-        getattr(raw, "accession_number", None)
-        or getattr(raw, "accession_no", None)
-        or getattr(raw, "event_id", None)
-        or (getattr(backing, "accession_number", None) if backing is not None else None)
-        or (getattr(backing, "accession_no", None) if backing is not None else None)
-        or ""
-    ).strip()
-    file_number = (
-        str(
-            getattr(raw, "file_number", None)
-            or getattr(raw, "file_no", None)
-            or getattr(raw, "registration_number", None)
-            or (getattr(backing, "file_number", None) if backing is not None else None)
-            or (getattr(backing, "file_no", None) if backing is not None else None)
-            or (getattr(backing, "registration_number", None) if backing is not None else None)
-            or ""
-        )
-        .strip()
-        .upper()
-    )
+    sym = sym_raw.upper()
+    accession = acc_raw
+    file_number = fn_raw.upper()
 
     # Enforce PIT timestamp extraction FIRST before touching lazy properties like EightK.items!
-    # Inspect BOTH wrapper AND backing `_filing` timestamps unconditionally, keeping filing
-    # acceptance chronology (`ts_ns`) separate from PIT availability (`effective_known_ns`).
-    raw_saw, raw_dt, raw_ns, raw_known_ns, raw_prec = _read_object_explicit_timestamp(
+    # Inspect BOTH wrapper AND backing `_filing` explicitly returning separate
+    # `(acceptance_ns, known_at_ns)` — merge acceptance_ns ONLY across acceptance timestamps
+    # and merge known_at_ns ONLY across known_at_ns (no heuristic, no cross-promotion).
+    raw_saw, raw_failed, raw_accept_ns, raw_known_ns = _read_object_explicit_timestamp(
         raw,
         allow_network=allow_network,
         min_date_for_network=min_date_for_network,
     )
     saw_explicit_ts = raw_saw
-    ts_dt, ts_ns, obj_known_ns, precision = raw_dt, raw_ns, raw_known_ns, raw_prec
-    if backing is not None:
-        b_saw, b_dt, b_ns, b_known_ns, b_prec = _read_object_explicit_timestamp(
+    failed_unverified = raw_failed
+    accept_ns = raw_accept_ns
+    obj_known_ns = raw_known_ns
+    if backing is not None and not failed_unverified:
+        b_saw, b_failed, b_accept_ns, b_known_ns = _read_object_explicit_timestamp(
             backing,
             allow_network=allow_network,
             min_date_for_network=min_date_for_network,
         )
         if b_saw:
             saw_explicit_ts = True
-            raw_failed = raw_saw and (raw_ns is None or raw_prec == "unverified")
-            b_failed = b_ns is None or b_prec == "unverified"
-            if raw_failed or b_failed:
-                ts_dt, ts_ns, obj_known_ns, precision = None, None, None, "unverified"
-            else:
-                if b_known_ns is not None:
-                    obj_known_ns = (
-                        max(obj_known_ns, b_known_ns) if obj_known_ns is not None else b_known_ns
-                    )
-                # Overwrite filing acceptance ts only when backing supplied an acceptance ts
-                # (not solely a known_at_ns) or when wrapper had no acceptance ts.
-                backing_only_known = (
-                    b_known_ns is not None and b_ns == b_known_ns and raw_ns is not None
+        if b_failed:
+            failed_unverified = True
+        else:
+            if b_accept_ns is not None:
+                accept_ns = max(accept_ns, b_accept_ns) if accept_ns is not None else b_accept_ns
+            if b_known_ns is not None:
+                obj_known_ns = (
+                    max(obj_known_ns, b_known_ns) if obj_known_ns is not None else b_known_ns
                 )
-                if not backing_only_known and (
-                    ts_ns is None or (b_ns is not None and b_ns > ts_ns)
-                ):
-                    ts_dt, ts_ns, precision = b_dt, b_ns, b_prec
 
-    if ts_ns is None and not saw_explicit_ts:
-        raw_date = (
-            getattr(raw, "filing_date", None)
-            or getattr(raw, "filed", None)
-            or (getattr(backing, "filing_date", None) if backing is not None else None)
-            or (getattr(backing, "filed", None) if backing is not None else None)
-        )
-        parsed_d = _parse_date_strict(raw_date)
-        if parsed_d is not None:
-            ts_dt = datetime(parsed_d.year, parsed_d.month, parsed_d.day, 23, 59, 59, tzinfo=UTC)
-            ts_ns = _dt_to_ns(ts_dt)
-            precision = "date_only_conservative_eod"
+    ts_ns: int | None = None
+    ts_dt: datetime | None = None
+    precision = "unverified"
+    if not failed_unverified:
+        if accept_ns is not None:
+            ts_ns = accept_ns
+            ts_dt = _ns_to_utc_dt(accept_ns)
+            precision = "exact_utc"
+        elif obj_known_ns is not None:
+            # known_at_ns-only object: PIT eligible, but `acceptance_ns` stays None so RW
+            # chronology cannot clear an active S-3 without an explicit acceptance timestamp.
+            ts_ns = obj_known_ns
+            ts_dt = _ns_to_utc_dt(obj_known_ns)
+            precision = "exact_utc"
+        elif not saw_explicit_ts:
+            _, d1, f1 = _safe_getattr_present(raw, "filing_date")
+            _, d2, f2 = _safe_getattr_present(raw, "filed")
+            _, d3, f3 = (
+                _safe_getattr_present(backing, "filing_date")
+                if backing is not None
+                else (False, None, False)
+            )
+            _, d4, f4 = (
+                _safe_getattr_present(backing, "filed")
+                if backing is not None
+                else (False, None, False)
+            )
+            if f1 or f2 or f3 or f4:
+                failed_unverified = True
+            else:
+                raw_date = d1 or d2 or d3 or d4
+                parsed_d = _parse_date_strict(raw_date)
+                if parsed_d is not None:
+                    ts_dt = datetime(
+                        parsed_d.year, parsed_d.month, parsed_d.day, 23, 59, 59, tzinfo=UTC
+                    )
+                    ts_ns = _dt_to_ns(ts_dt)
+                    precision = "date_only_conservative_eod"
 
     eff_known_ns = (
-        max(ts_ns, obj_known_ns) if (ts_ns is not None and obj_known_ns is not None) else ts_ns
+        max(ts_ns, obj_known_ns)
+        if (ts_ns is not None and obj_known_ns is not None)
+        else (ts_ns if ts_ns is not None else obj_known_ns)
     )
     eff_known_dt = _ns_to_utc_dt(eff_known_ns) if eff_known_ns is not None else None
 
     if (
-        ts_ns is None
+        failed_unverified
+        or ts_ns is None
         or eff_known_ns is None
         or precision == "unverified"
         or (trigger_ns is not None and eff_known_ns > trigger_ns)
@@ -1830,6 +1920,7 @@ def _extract_filing_fields(
             "items": (),
             "filing_ns": ts_ns,
             "filing_dt": ts_dt,
+            "acceptance_ns": accept_ns,
             "effective_known_ns": eff_known_ns,
             "effective_known_dt": eff_known_dt,
             "timestamp_precision": precision,
@@ -1903,6 +1994,7 @@ def _extract_filing_fields(
         "items": items,
         "filing_ns": ts_ns,
         "filing_dt": ts_dt,
+        "acceptance_ns": accept_ns,
         "effective_known_ns": eff_known_ns,
         "effective_known_dt": eff_known_dt,
         "timestamp_precision": precision,
@@ -1916,11 +2008,11 @@ def _read_debt_shelf_cover_text(raw: Any, *, max_chars: int = 8192) -> str:
     """Read bounded prospectus cover text from a PIT-verified 424B5/S-3ASR live filing."""
     if raw is None or isinstance(raw, Mapping | CatalystEventV1):
         return ""
-    for candidate in (raw, getattr(raw, "_filing", None)):
-        if candidate is None:
-            continue
-        text_attr = getattr(candidate, "text", None)
-        if isinstance(text_attr, str) and text_attr.strip():
+    _, backing, backing_failed = _safe_getattr_present(raw, "_filing")
+    candidates = (raw,) if (backing_failed or backing is None) else (raw, backing)
+    for candidate in candidates:
+        _, text_attr, text_failed = _safe_getattr_present(candidate, "text")
+        if not text_failed and isinstance(text_attr, str) and text_attr.strip():
             return text_attr.strip()[:max_chars]
         if callable(text_attr):
             try:
@@ -2206,7 +2298,7 @@ def classify_edgar_dilution_and_catalyst_risk(
     ignored_other_symbol_count = 0
 
     pit_filings: list[dict[str, Any]] = []
-    seen_keys: set[tuple[str, int, str, str, tuple[str, ...]]] = set()
+    seen_records: dict[tuple[str, int, str, str, tuple[str, ...]], dict[str, Any]] = {}
 
     for raw in raw_filings:
         rec = _extract_filing_fields(
@@ -2226,7 +2318,15 @@ def classify_edgar_dilution_and_catalyst_risk(
         filing_ns = rec["filing_ns"]
         eff_known_ns = rec.get("effective_known_ns", filing_ns)
         eff_known_dt = rec.get("effective_known_dt", rec["filing_dt"])
-        if filing_ns is None or eff_known_ns is None or rec["timestamp_precision"] == "unverified":
+        # RW filings require a verified acceptance timestamp (never `known_at_ns`-only) to
+        # establish withdrawal chronology vs an active S-3 shelf.
+        rw_missing_accept = rec["form"] == "RW" and rec.get("acceptance_ns") is None
+        if (
+            filing_ns is None
+            or eff_known_ns is None
+            or rec["timestamp_precision"] == "unverified"
+            or rw_missing_accept
+        ):
             excluded_unverified_timestamp_count += 1
             continue
         if eff_known_ns > trigger_ns:
@@ -2248,9 +2348,6 @@ def classify_edgar_dilution_and_catalyst_risk(
 
         file_no_norm = str(rec.get("file_number") or "").strip().upper()
         dedup_key = (rec["form"], filing_ns, rec["accession"], file_no_norm, rec["items"])
-        if dedup_key in seen_keys:
-            continue
-        seen_keys.add(dedup_key)
         if (
             allow_network
             and rec["form"] in _DEBT_SHELF_CANDIDATE_FORMS
@@ -2259,6 +2356,22 @@ def classify_edgar_dilution_and_catalyst_risk(
             cover = _read_debt_shelf_cover_text(raw)
             if cover:
                 rec["text"] = f"{rec['text']} {cover}".strip()
+        existing = seen_records.get(dedup_key)
+        if existing is not None:
+            # Merge duplicate text deterministically & order-invariantly so a benign 8-K
+            # before an ATM-offering 8-K with identical metadata never drops the dilution veto.
+            parts = existing.setdefault("_merged_texts", [])
+            if not parts:
+                old_text = str(existing.get("text") or "").strip()
+                if old_text:
+                    parts.append(old_text)
+            new_text = str(rec.get("text") or "").strip()
+            if new_text and new_text not in parts:
+                parts.append(new_text)
+                parts.sort()
+                existing["text"] = " ".join(parts)
+            continue
+        seen_records[dedup_key] = rec
         pit_filings.append(rec)
 
     pit_filings.sort(
@@ -2274,10 +2387,11 @@ def classify_edgar_dilution_and_catalyst_risk(
     for rec in pit_filings:
         if rec["form"] == "RW":
             rw_fn = str(rec.get("file_number") or "").strip().upper()
-            if rw_fn:
+            rw_accept_ns = rec.get("acceptance_ns")
+            if rw_fn and isinstance(rw_accept_ns, int):
                 latest_rw_ns_by_file_number[rw_fn] = max(
                     latest_rw_ns_by_file_number.get(rw_fn, 0),
-                    int(rec["filing_ns"]),
+                    rw_accept_ns,
                 )
 
     toxic_signals: list[dict[str, Any]] = []

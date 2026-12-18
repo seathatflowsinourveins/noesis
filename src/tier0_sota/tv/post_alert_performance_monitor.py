@@ -500,10 +500,10 @@ def _parse_strict_iso_utc_dt_and_ns(
     return dt_utc, ts_ns
 
 
-def _parse_utc_dt(value: datetime | str | int | float, *, field_name: str) -> datetime:
-    """Parse timezone-aware ISO-8601 string, datetime, or epoch-ms/ns into UTC."""
-    if isinstance(value, bool):
-        raise CausalGuardViolationError(f"{field_name} cannot be bool")
+def _parse_utc_dt(value: datetime | str | int, *, field_name: str) -> datetime:
+    """Parse timezone-aware ISO-8601 string, datetime, or integer epoch-ms/ns into UTC."""
+    if isinstance(value, (bool, float)):
+        raise CausalGuardViolationError(f"{field_name} cannot be {type(value).__name__}: {value!r}")
     if isinstance(value, datetime):
         dt = value
     elif isinstance(value, int):
@@ -523,22 +523,12 @@ def _parse_utc_dt(value: datetime | str | int | float, *, field_name: str) -> da
             return _EPOCH_UTC + timedelta(seconds=value)
         except (OverflowError, OSError, ValueError) as exc:
             raise CausalGuardViolationError(f"{field_name} epoch out of range: {value!r}") from exc
-    elif isinstance(value, float):
-        if not math.isfinite(value) or value <= 0:
-            raise CausalGuardViolationError(
-                f"{field_name} epoch must be finite and positive, got {value!r}"
-            )
-        epoch_sec = value / 1000.0 if value > 1e11 else value
-        try:
-            return datetime.fromtimestamp(epoch_sec, tz=UTC)
-        except (OverflowError, OSError, ValueError) as exc:
-            raise CausalGuardViolationError(f"{field_name} epoch out of range: {value!r}") from exc
     elif isinstance(value, str):
         dt_utc, _ = _parse_strict_iso_utc_dt_and_ns(value, field_name=field_name)
         return dt_utc
     else:
         raise CausalGuardViolationError(
-            f"{field_name} must be a timezone-aware datetime, ISO-8601 string, or epoch ms"
+            f"{field_name} must be a timezone-aware datetime, ISO-8601 string, or int epoch"
         )
     if dt.tzinfo is None or dt.utcoffset() is None:
         raise CausalGuardViolationError(f"{field_name} must be timezone-aware, got {value!r}")
@@ -566,8 +556,8 @@ def _parse_utc_dt_and_ns(
     field_name: str,
 ) -> tuple[datetime, int]:
     """Parse timezone-aware timestamp into (UTC datetime, exact integer epoch ns)."""
-    if isinstance(value, bool):
-        raise CausalGuardViolationError(f"{field_name} cannot be bool")
+    if isinstance(value, (bool, float)):
+        raise CausalGuardViolationError(f"{field_name} cannot be {type(value).__name__}: {value!r}")
     if isinstance(value, str):
         return _parse_strict_iso_utc_dt_and_ns(value, field_name=field_name)
     if isinstance(value, int):
@@ -3346,31 +3336,28 @@ def _normalize_forward_snapshot_payload(
                 "Forward snapshot semi_auto_confirmed must be False, "
                 f"got {item['semi_auto_confirmed']!r}"
             )
-        ts_raw = _first_non_none(
+        eval_parsed = _parse_consistent_ts_aliases(
             item,
             ("eval_ts_utc", "bar_close_utc", "bar_close_ts_utc", "quote_ts_utc", "ts_utc"),
-        )
-        eval_dt, eval_ns = _parse_exact_utc_dt_and_ns(
-            ts_raw,
+            explicit_ns_key="eval_ts_ns",
             field_name="eval_ts_utc",
-            explicit_ns=item.get("eval_ts_ns"),
         )
-        open_ts_raw = _first_non_none(
-            item,
-            ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc"),
-        )
-        open_ns_raw = item.get("bar_open_ts_ns")
+        if eval_parsed is None:
+            raise CausalGuardViolationError("eval_ts_utc is required")
+        eval_dt, eval_ns = eval_parsed
         interval_raw = _first_non_none(
             item,
             ("bar_interval_sec", "interval_sec", "resolution_sec"),
         )
         interval_sec = _parse_optional_int(interval_raw, field_name="bar_interval_sec", min_value=1)
-        if open_ts_raw is not None or open_ns_raw is not None:
-            open_dt, open_ns = _parse_exact_utc_dt_and_ns(
-                open_ts_raw,
-                field_name="bar_open_ts_utc",
-                explicit_ns=open_ns_raw,
-            )
+        open_parsed = _parse_consistent_ts_aliases(
+            item,
+            ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc"),
+            explicit_ns_key="bar_open_ts_ns",
+            field_name="bar_open_ts_utc",
+        )
+        if open_parsed is not None:
+            open_dt, open_ns = open_parsed
         elif interval_sec is not None:
             open_ns = eval_ns - interval_sec * _NS_PER_SEC
             if open_ns <= 0:
@@ -3564,49 +3551,54 @@ def append_forward_snapshot_records(
                 raise CausalGuardViolationError(
                     f"Existing JSONL line {idx} in {target} must be a JSON object"
                 )
-            existing_eval_raw = _first_non_none(
+            existing_eval_aliases = _parse_all_ts_aliases(
                 parsed_existing,
                 ("eval_ts_utc", "bar_close_utc", "bar_close_ts_utc", "quote_ts_utc", "ts_utc"),
-            )
-            existing_eval_dt, existing_eval_ns = _parse_exact_utc_dt_and_ns(
-                existing_eval_raw,
+                explicit_ns_key="eval_ts_ns",
                 field_name=f"existing[{idx}].eval_ts_utc",
-                explicit_ns=parsed_existing.get("eval_ts_ns"),
             )
-            if _is_sealed_holdout_dt(existing_eval_dt):
-                raise HoldoutLeakageError(
-                    f"Existing JSONL line {idx} in {target} violates sealed holdout "
-                    f"({SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
+            if not existing_eval_aliases:
+                raise CausalGuardViolationError(
+                    f"Existing JSONL line {idx} in {target} missing eval_ts_utc"
                 )
-            existing_open_raw = _first_non_none(
+            for dt_e, ns_e in existing_eval_aliases:
+                if _is_sealed_holdout_dt(dt_e):
+                    raise HoldoutLeakageError(
+                        f"Existing JSONL line {idx} in {target} violates sealed holdout "
+                        f"({SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
+                    )
+                if validated_mode == "FIT_PREWALL":
+                    assert_temporal_wall_allowed(
+                        ns_e,
+                        mode=validated_mode,
+                        label=f"existing_forward_snapshot[{idx}]",
+                    )
+            if len({ns_e for _, ns_e in existing_eval_aliases}) > 1:
+                raise CausalGuardViolationError(
+                    f"Existing JSONL line {idx} in {target} has conflicting eval_ts aliases"
+                )
+            existing_open_aliases = _parse_all_ts_aliases(
                 parsed_existing,
                 ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc"),
+                explicit_ns_key="bar_open_ts_ns",
+                field_name=f"existing[{idx}].bar_open_ts_utc",
             )
-            existing_open_ns_raw = parsed_existing.get("bar_open_ts_ns")
-            existing_open_ns: int | None = None
-            if existing_open_raw is not None or existing_open_ns_raw is not None:
-                existing_open_dt, existing_open_ns = _parse_exact_utc_dt_and_ns(
-                    existing_open_raw,
-                    field_name=f"existing[{idx}].bar_open_ts_utc",
-                    explicit_ns=existing_open_ns_raw,
-                )
-                if _is_sealed_holdout_dt(existing_open_dt):
+            for dt_o, ns_o in existing_open_aliases:
+                if _is_sealed_holdout_dt(dt_o):
                     raise HoldoutLeakageError(
                         f"Existing JSONL line {idx} bar_open in {target} violates sealed holdout "
                         f"({SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
                     )
-            if validated_mode == "FIT_PREWALL":
-                assert_temporal_wall_allowed(
-                    existing_eval_ns,
-                    mode=validated_mode,
-                    label=f"existing_forward_snapshot[{idx}]",
-                )
-                if existing_open_ns is not None:
+                if validated_mode == "FIT_PREWALL":
                     assert_temporal_wall_allowed(
-                        existing_open_ns,
+                        ns_o,
                         mode=validated_mode,
                         label=f"existing_forward_snapshot_open[{idx}]",
                     )
+            if len({ns_o for _, ns_o in existing_open_aliases}) > 1:
+                raise CausalGuardViolationError(
+                    f"Existing JSONL line {idx} in {target} has conflicting bar_open aliases"
+                )
             existing_lines.append(stripped)
             seen_keys.add(_snapshot_dedup_key(parsed_existing))
 
@@ -3801,32 +3793,41 @@ def _parse_movers_manifest(
                 malformed_rows_quarantined += 1
                 continue
 
-            # Strict fail-closed timestamping: require an explicit per-symbol quote/bar
-            # timestamp on the row itself; NEVER inherit manifest generated_at_utc.
-            ts_raw = _first_non_none(
-                item,
-                ("bar_close_utc", "quote_ts_utc", "price_ts_utc", "eval_ts_utc"),
-            )
-            eval_ns_raw = item.get("eval_ts_ns")
+            # Strict fail-closed timestamping: inspect ALL supplied per-symbol quote/bar
+            # timestamp aliases with exact ns — fail closed if any supplied alias is invalid
+            # or if two supplied aliases disagree (never let an earlier alias mask a +1 ns future!).
             eval_ts: datetime | None = None
             eval_ts_ns: int | None = None
-            if ts_raw is not None or eval_ns_raw is not None:
+            mover_ts_keys = ("bar_close_utc", "quote_ts_utc", "price_ts_utc", "eval_ts_utc")
+            eval_ns_raw = item.get("eval_ts_ns")
+            has_any_mover_ts = eval_ns_raw is not None or any(
+                item.get(k) is not None for k in mover_ts_keys
+            )
+            if has_any_mover_ts:
                 try:
-                    eval_ts, eval_ts_ns = _parse_exact_utc_dt_and_ns(
-                        ts_raw,
-                        field_name="movers.row_quote_ts_utc",
-                        explicit_ns=eval_ns_raw,
+                    parsed_aliases = _parse_all_ts_aliases(
+                        item,
+                        mover_ts_keys,
+                        explicit_ns_key="eval_ts_ns",
+                        field_name="movers",
                         allow_epoch_ms=True,
                     )
                 except CausalGuardViolationError:
                     malformed_rows_quarantined += 1
                     continue
-                _assert_dual_utc_et_temporal_wall(
-                    eval_ts,
-                    mode=grading_mode,
-                    label=f"mover:{sym}",
-                    ts_ns=eval_ts_ns,
-                )
+                for dt_k, ns_k in parsed_aliases:
+                    _assert_dual_utc_et_temporal_wall(
+                        dt_k,
+                        mode=grading_mode,
+                        label=f"mover:{sym}",
+                        ts_ns=ns_k,
+                    )
+                distinct_ns = {ns_k for _, ns_k in parsed_aliases}
+                if len(distinct_ns) > 1:
+                    malformed_rows_quarantined += 1
+                    continue
+                if parsed_aliases:
+                    eval_ts, eval_ts_ns = parsed_aliases[0]
 
             obs_by_sym[sym].append(
                 _MoverContextObservation(
@@ -4243,68 +4244,96 @@ def _build_alert_with_context(
 def _parse_consistent_alert_timestamp(
     mappings: Sequence[Mapping[str, Any]],
     *,
-    ts_keys: Sequence[str],
-    ns_keys: Sequence[str],
+    signal_ts_keys: Sequence[str],
+    signal_ns_keys: Sequence[str],
+    staging_ts_keys: Sequence[str] = (),
+    staging_ns_keys: Sequence[str] = (),
     field_name: str,
 ) -> tuple[datetime, int] | None:
-    """Parse ALL explicitly supplied alert timestamp fields and require exact ns agreement.
+    """Parse ALL explicitly supplied alert timestamp fields cleanly in two semantic groups.
 
-    Returns ``None`` when no timestamp field is supplied (missing_timestamp); raises
-    ``CausalGuardViolationError`` when any supplied value is invalid or two supplied
-    fields disagree (e.g. ``staged_at_ns != alert_ts_ns`` or ``ts_utc_ms`` vs ``alert_ts_ns``).
+    - **Group A (signal/bar/fire time):** `alert_ts_ns`, `alert_ts_utc`, `ts_utc_ms`,
+      `fired_at`, `fired_at_ns`. All supplied fields within Group A MUST agree to the exact ns.
+    - **Group B (staging time):** `staged_at_ns`, `staged_at_utc`. All supplied fields within
+      Group B MUST agree to the exact ns.
+    - **Cross-group causality:** When BOTH Group A and Group B are present (as emitted by
+      `bridge.py::validate_tv_alert_payload`, where `ts_utc_ms` is bar close and `staged_at_utc`
+      is staging time `>= ts_utc_ms`), reject fail-closed if `staging_ns < signal_ns` (blocks
+      pre-alert backdating), and otherwise return conservative `max(signal_ns, staging_ns)`
+      (`staging_ns`). Floats are strictly rejected fail-closed (never silently rounded).
     """
-    resolved_dt: datetime | None = None
-    resolved_ns: int | None = None
-    saw_any = False
 
-    def _record(dt_val: datetime, ns_val: int, src_key: str) -> None:
-        nonlocal resolved_dt, resolved_ns
-        if resolved_ns is None:
-            resolved_dt, resolved_ns = dt_val, ns_val
-        elif ns_val != resolved_ns:
-            raise CausalGuardViolationError(
-                f"{field_name}.{src_key} ({ns_val} ns) disagrees with earlier timestamp "
-                f"({resolved_ns} ns)"
-            )
+    def _parse_group(
+        ts_keys: Sequence[str], ns_keys: Sequence[str], group_label: str
+    ) -> tuple[datetime, int] | None:
+        g_dt: datetime | None = None
+        g_ns: int | None = None
 
-    for m in mappings:
-        for key in ns_keys:
-            if key not in m or m[key] is None:
-                continue
-            saw_any = True
-            dt_v, ns_v = _parse_exact_utc_dt_and_ns(
-                None, field_name=f"{field_name}.{key}", explicit_ns=m[key]
-            )
-            _record(dt_v, ns_v, key)
-        for key in ts_keys:
-            if key not in m or m[key] is None:
-                continue
-            raw_v = m[key]
-            if raw_v == "":
-                continue
-            saw_any = True
-            if key == "ts_utc_ms":
-                if isinstance(raw_v, bool) or not isinstance(raw_v, int):
+        def _rec(dt_v: datetime, ns_v: int, src_key: str) -> None:
+            nonlocal g_dt, g_ns
+            if g_ns is None:
+                g_dt, g_ns = dt_v, ns_v
+            elif ns_v != g_ns:
+                raise CausalGuardViolationError(
+                    f"{field_name}.{group_label}.{src_key} ({ns_v} ns) disagrees with "
+                    f"earlier {group_label} timestamp ({g_ns} ns)"
+                )
+
+        for m in mappings:
+            for key in ns_keys:
+                if key not in m or m[key] is None:
+                    continue
+                dt_v, ns_v = _parse_exact_utc_dt_and_ns(
+                    None, field_name=f"{field_name}.{key}", explicit_ns=m[key]
+                )
+                _rec(dt_v, ns_v, key)
+            for key in ts_keys:
+                if key not in m or m[key] is None:
+                    continue
+                raw_v = m[key]
+                if raw_v == "":
+                    continue
+                if isinstance(raw_v, (bool, float)):
                     raise CausalGuardViolationError(
-                        f"{field_name}.ts_utc_ms must be integer epoch milliseconds, got {raw_v!r}"
+                        f"{field_name}.{key} cannot be {type(raw_v).__name__}: {raw_v!r}"
                     )
-                ms_ns = raw_v * 1_000_000
-                if ms_ns < _MIN_EPOCH_NS or ms_ns > _MAX_EPOCH_NS:
-                    raise CausalGuardViolationError(
-                        f"{field_name}.ts_utc_ms out of bounds: {raw_v!r}"
+                if key == "ts_utc_ms":
+                    if not isinstance(raw_v, int):
+                        raise CausalGuardViolationError(
+                            f"{field_name}.ts_utc_ms must be integer epoch milliseconds, "
+                            f"got {raw_v!r}"
+                        )
+                    ms_ns = raw_v * 1_000_000
+                    if ms_ns < _MIN_EPOCH_NS or ms_ns > _MAX_EPOCH_NS:
+                        raise CausalGuardViolationError(
+                            f"{field_name}.ts_utc_ms out of bounds: {raw_v!r}"
+                        )
+                    sec, sub_ns = divmod(ms_ns, _NS_PER_SEC)
+                    dt_v = _EPOCH_UTC + timedelta(seconds=sec, microseconds=sub_ns // 1_000)
+                    _rec(dt_v, ms_ns, key)
+                else:
+                    dt_v, ns_v = _parse_exact_utc_dt_and_ns(
+                        raw_v,
+                        field_name=f"{field_name}.{key}",
+                        allow_epoch_ms=True,
                     )
-                sec, sub_ns = divmod(ms_ns, _NS_PER_SEC)
-                dt_v = _EPOCH_UTC + timedelta(seconds=sec, microseconds=sub_ns // 1_000)
-                _record(dt_v, ms_ns, key)
-            else:
-                dt_v, ns_v = _parse_utc_dt_and_ns(raw_v, field_name=f"{field_name}.{key}")
-                _record(dt_v, ns_v, key)
+                    _rec(dt_v, ns_v, key)
+        if g_dt is None or g_ns is None:
+            return None
+        return g_dt, g_ns
 
-    if not saw_any:
+    sig = _parse_group(signal_ts_keys, signal_ns_keys, "signal")
+    stg = _parse_group(staging_ts_keys, staging_ns_keys, "staging")
+    if sig is None and stg is None:
         return None
-    if resolved_dt is None or resolved_ns is None:
-        raise CausalGuardViolationError(f"{field_name} failed to resolve timestamp")
-    return resolved_dt, resolved_ns
+    if sig is not None and stg is not None:
+        if stg[1] < sig[1]:
+            raise CausalGuardViolationError(
+                f"{field_name} staging timestamp ({stg[1]} ns) precedes alert signal timestamp "
+                f"({sig[1]} ns)"
+            )
+        return stg
+    return stg if stg is not None else sig
 
 
 def _ingest_staged_presets_json(
@@ -4347,8 +4376,10 @@ def _ingest_staged_presets_json(
         try:
             parsed_alert_ts = _parse_consistent_alert_timestamp(
                 (item,),
-                ts_keys=("staged_at_utc", "ts_utc_ms", "alert_ts_utc"),
-                ns_keys=("staged_at_ns", "alert_ts_ns"),
+                signal_ts_keys=("ts_utc_ms", "alert_ts_utc"),
+                signal_ns_keys=("alert_ts_ns",),
+                staging_ts_keys=("staged_at_utc",),
+                staging_ns_keys=("staged_at_ns",),
                 field_name="staged_preset",
             )
         except CausalGuardViolationError:
@@ -4559,8 +4590,10 @@ def _ingest_archived_staged_presets(
         try:
             parsed_alert_ts = _parse_consistent_alert_timestamp(
                 (item,),
-                ts_keys=("staged_at_utc", "ts_utc_ms", "alert_ts_utc"),
-                ns_keys=("staged_at_ns", "alert_ts_ns"),
+                signal_ts_keys=("ts_utc_ms", "alert_ts_utc"),
+                signal_ns_keys=("alert_ts_ns",),
+                staging_ts_keys=("staged_at_utc",),
+                staging_ns_keys=("staged_at_ns",),
                 field_name="archive",
             )
         except CausalGuardViolationError:
@@ -4683,8 +4716,10 @@ def _ingest_grand_rank_alerts(
         try:
             parsed_alert_ts = _parse_consistent_alert_timestamp(
                 (inner_map, item),
-                ts_keys=("staged_at_utc", "ts_utc_ms", "alert_ts_utc"),
-                ns_keys=("staged_at_ns", "alert_ts_ns"),
+                signal_ts_keys=("ts_utc_ms", "alert_ts_utc"),
+                signal_ns_keys=("alert_ts_ns",),
+                staging_ts_keys=("staged_at_utc",),
+                staging_ns_keys=("staged_at_ns",),
                 field_name="grand_rank",
             )
         except CausalGuardViolationError:
@@ -4985,8 +5020,8 @@ def _ingest_tv_cloud_alerts(
         try:
             parsed_alert_ts = _parse_consistent_alert_timestamp(
                 (evt,),
-                ts_keys=("fired_at", "alert_ts_utc"),
-                ns_keys=("fired_at_ns", "alert_ts_ns"),
+                signal_ts_keys=("fired_at", "alert_ts_utc"),
+                signal_ns_keys=("fired_at_ns", "alert_ts_ns"),
                 field_name="tv_cloud",
             )
         except CausalGuardViolationError:
@@ -5164,6 +5199,62 @@ def _parse_exact_utc_dt_and_ns(
     raise CausalGuardViolationError(f"Unsupported timestamp type for {field_name}: {value!r}")
 
 
+def _parse_all_ts_aliases(
+    mapping: Mapping[str, Any],
+    ts_keys: Sequence[str],
+    *,
+    explicit_ns_key: str | None = None,
+    field_name: str,
+    allow_epoch_ms: bool = False,
+) -> list[tuple[datetime, int]]:
+    """Parse ALL supplied timestamp aliases with exact ns (fail closed on any invalid value)."""
+    parsed: list[tuple[datetime, int]] = []
+    if explicit_ns_key is not None and mapping.get(explicit_ns_key) is not None:
+        parsed.append(
+            _parse_exact_utc_dt_and_ns(
+                None,
+                field_name=f"{field_name}.{explicit_ns_key}",
+                explicit_ns=mapping[explicit_ns_key],
+            )
+        )
+    for k in ts_keys:
+        if k not in mapping or mapping[k] is None:
+            continue
+        parsed.append(
+            _parse_exact_utc_dt_and_ns(
+                mapping[k],
+                field_name=f"{field_name}.{k}",
+                allow_epoch_ms=allow_epoch_ms,
+            )
+        )
+    return parsed
+
+
+def _parse_consistent_ts_aliases(
+    mapping: Mapping[str, Any],
+    ts_keys: Sequence[str],
+    *,
+    explicit_ns_key: str | None = None,
+    field_name: str,
+    allow_epoch_ms: bool = False,
+) -> tuple[datetime, int] | None:
+    """Parse ALL supplied timestamp aliases and require exact ns agreement."""
+    parsed = _parse_all_ts_aliases(
+        mapping,
+        ts_keys,
+        explicit_ns_key=explicit_ns_key,
+        field_name=field_name,
+        allow_epoch_ms=allow_epoch_ms,
+    )
+    if not parsed:
+        return None
+    if len({ns for _, ns in parsed}) > 1:
+        raise CausalGuardViolationError(
+            f"{field_name} supplied timestamp aliases disagree: {[ns for _, ns in parsed]}"
+        )
+    return parsed[0]
+
+
 def _format_utc_ns(ts_ns: int) -> str:
     sec, sub_ns = divmod(ts_ns, _NS_PER_SEC)
     dt = _EPOCH_UTC + timedelta(seconds=sec)
@@ -5225,50 +5316,48 @@ def _load_forward_snapshots_with_meta(
             skipped_malformed += 1
             continue
         raw_sym = _first_non_none(row, ("symbol", "tv_symbol"))
-        ts_raw = _first_non_none(
-            row, ("eval_ts_utc", "bar_close_utc", "bar_close_ts_utc", "quote_ts_utc")
-        )
         has_ohlc_fields = any(row.get(k) is not None for k in ("open", "high", "low"))
-        if ts_raw is None and not has_ohlc_fields:
-            ts_raw = row.get("ts_utc")
+        eval_ts_keys: tuple[str, ...] = (
+            ("eval_ts_utc", "bar_close_utc", "bar_close_ts_utc", "quote_ts_utc")
+            if has_ohlc_fields
+            else ("eval_ts_utc", "bar_close_utc", "bar_close_ts_utc", "quote_ts_utc", "ts_utc")
+        )
         px_raw = _first_non_none(row, ("price", "close", "last_price"))
         eval_ns_raw = row.get("eval_ts_ns")
+        has_any_eval_ts = eval_ns_raw is not None or any(
+            row.get(k) is not None for k in eval_ts_keys
+        )
         if (
             not isinstance(raw_sym, str)
             or not raw_sym.strip()
-            or (ts_raw is None and eval_ns_raw is None)
+            or not has_any_eval_ts
             or px_raw is None
         ):
             skipped_malformed += 1
             continue
-        open_ts_raw = _first_non_none(row, ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc"))
         interval_raw = _first_non_none(row, ("bar_interval_sec", "interval_sec", "resolution_sec"))
         try:
             px_dec = _parse_optional_decimal(px_raw, field_name="price", strictly_positive=True)
             if px_dec is None:
                 skipped_malformed += 1
                 continue
-            if eval_ns_raw is not None or isinstance(ts_raw, int):
-                eval_dt, eval_ns = _parse_exact_utc_dt_and_ns(
-                    ts_raw,
-                    field_name="eval_ts_utc",
-                    explicit_ns=eval_ns_raw,
-                )
-            else:
-                eval_dt, eval_ns = _parse_utc_dt_and_ns(ts_raw, field_name="eval_ts_utc")
-            open_ns_raw = row.get("bar_open_ts_ns")
-            open_dt: datetime | None
-            open_ns: int | None
-            if open_ns_raw is not None or isinstance(open_ts_raw, int):
-                open_dt, open_ns = _parse_exact_utc_dt_and_ns(
-                    open_ts_raw,
-                    field_name="bar_open_ts_utc",
-                    explicit_ns=open_ns_raw,
-                )
-            elif open_ts_raw is not None:
-                open_dt, open_ns = _parse_utc_dt_and_ns(open_ts_raw, field_name="bar_open_ts_utc")
-            else:
-                open_dt, open_ns = None, None
+            eval_parsed = _parse_consistent_ts_aliases(
+                row,
+                eval_ts_keys,
+                explicit_ns_key="eval_ts_ns",
+                field_name="eval_ts_utc",
+            )
+            if eval_parsed is None:
+                skipped_malformed += 1
+                continue
+            eval_dt, eval_ns = eval_parsed
+            open_parsed = _parse_consistent_ts_aliases(
+                row,
+                ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc"),
+                explicit_ns_key="bar_open_ts_ns",
+                field_name="bar_open_ts_utc",
+            )
+            open_dt, open_ns = open_parsed if open_parsed is not None else (None, None)
             interval_sec = _parse_optional_int(
                 interval_raw, field_name="bar_interval_sec", min_value=1
             )
