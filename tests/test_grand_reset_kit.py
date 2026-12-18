@@ -770,7 +770,11 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         flags=re.DOTALL | re.MULTILINE,
     )
     assert ext_fn_m is not None
-    ext_catch_m = re.search(r"\}\s*catch\s*\{(.*?)\}", ext_fn_m.group(1), flags=re.DOTALL)
+    ext_catch_m = re.search(
+        r"\}\s*catch\s*\{(.*?^\s{8}\})",
+        ext_fn_m.group(1),
+        flags=re.DOTALL | re.MULTILINE,
+    )
     assert ext_catch_m is not None
     assert "$ok = $false" in ext_catch_m.group(1) and "$ok = $true" not in ext_catch_m.group(1)
 
