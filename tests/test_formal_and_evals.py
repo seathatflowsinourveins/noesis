@@ -183,10 +183,17 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     class _OfflineProviderStubAPI(ModelAPI):
         __module__ = "inspect_ai.model._providers.openai_compatible"
 
-        def __init__(self, model_name: str, custom_outputs: Any) -> None:
-            super().__init__(model_name=model_name)
+        def __init__(
+            self,
+            model_name: str,
+            custom_outputs: Any,
+            *,
+            base_url: str | None = None,
+        ) -> None:
+            super().__init__(model_name=model_name, base_url=base_url)
             self._custom_outputs = custom_outputs
             self._iter = None if callable(custom_outputs) else iter(custom_outputs)
+            self.call_count = 0
 
         async def generate(
             self,
@@ -195,6 +202,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             tool_choice: Any,
             config: GenerateConfig,
         ) -> ModelOutput:
+            self.call_count += 1
             if callable(self._custom_outputs):
                 return self._custom_outputs(input, tools, tool_choice, config)
             assert self._iter is not None
@@ -208,21 +216,80 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         )
         return Model(api=inst, config=GenerateConfig())
 
-    def _provider_bound_model(model_slug: str, custom_outputs: Any) -> Model:
+    def _provider_bound_model(
+        model_slug: str,
+        custom_outputs: Any,
+        *,
+        base_url: str | None = "__DEFAULT__",
+        config: GenerateConfig | None = None,
+    ) -> Model:
         api_prefix, _, model_name = model_slug.partition("/")
-        inst = _OfflineProviderStubAPI(model_name=model_name, custom_outputs=custom_outputs)
+        eff_base = (
+            "http://127.0.0.1:20128/v1"
+            if base_url == "__DEFAULT__" and model_slug.startswith("openai-api/omniroute/")
+            else (None if base_url == "__DEFAULT__" else base_url)
+        )
+        inst = _OfflineProviderStubAPI(
+            model_name=model_name, custom_outputs=custom_outputs, base_url=eff_base
+        )
         registry_tag(
             lambda: None, inst, RegistryInfo(type="modelapi", name=f"inspect_ai/{api_prefix}")
         )
-        return Model(api=inst, config=GenerateConfig())
+        return Model(api=inst, config=config or GenerateConfig())
 
     @contextlib.contextmanager
-    def _active_test_model(model_slug: str) -> Any:
-        tok = active_model_context_var.set(_provider_bound_model(model_slug, []))
-        try:
+    def _offline_provider_patch() -> Any:
+        orig_verify_cls = tie._verify_trusted_provider_class
+
+        def _test_only_verify_cls(api_obj: Any, *, expected_prefix: str) -> str | None:
+            if (
+                isinstance(api_obj, _OfflineProviderStubAPI)
+                and expected_prefix in tie._TRUSTED_PROVIDER_CLASS_BY_PREFIX
+            ):
+                return None
+            return orig_verify_cls(api_obj, expected_prefix=expected_prefix)
+
+        with pytest.MonkeyPatch.context() as mp_stub:
+            mp_stub.setattr(tie, "_verify_trusted_provider_class", _test_only_verify_cls)
             yield
+
+    @contextlib.contextmanager
+    def _active_test_model(
+        model_slug: str,
+        *,
+        custom_outputs: Any = None,
+        base_url: str | None = "__DEFAULT__",
+        config: GenerateConfig | None = None,
+    ) -> Any:
+        from inspect_ai.log._transcript import Transcript, init_transcript
+
+        init_transcript(Transcript())
+        mdl = _provider_bound_model(
+            model_slug,
+            [] if custom_outputs is None else custom_outputs,
+            base_url=base_url,
+            config=config,
+        )
+        tok = active_model_context_var.set(mdl)
+        try:
+            yield mdl
         finally:
             active_model_context_var.reset(tok)
+
+    async def _real_model_generate(st: TaskState, tool_calls: str = "none", **kw: Any) -> TaskState:
+        from inspect_ai._eval.task.generate import task_generate
+        from inspect_ai.model._model import active_model
+
+        act = active_model()
+        assert act is not None
+        cache_arg = kw.pop("cache", False)
+        return await task_generate(
+            act,
+            st,
+            tool_calls=cast(Any, tool_calls),
+            cache=cache_arg,
+            config=GenerateConfig(**kw),
+        )
 
     def _mock_output(
         content: str | list[Any],
@@ -416,9 +483,31 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[ChatMessageUser(content="Verify zero custom hooks.")],
         metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "zero_custom_hooks"},
     )
-    with _active_test_model(fable_live_cfg["model"]):
+
+    async def _record_real_fable_gen(
+        st: TaskState, tool_calls: str = "none", **kw: Any
+    ) -> TaskState:
+        dispatches.append({"tool_calls": tool_calls, **kw})
+        return await _real_model_generate(st, tool_calls=tool_calls, **kw)
+
+    with (
+        _offline_provider_patch(),
+        _active_test_model(
+            fable_live_cfg["model"],
+            custom_outputs=[
+                _mock_output(
+                    "STATUS: VERIFIED\n"
+                    "RATIONALE: Observed codex_hooks_json_exists=false with zero custom hooks.\n"
+                    "ANSWER: PASS",
+                    model=fable_live_cfg["wire_model"],
+                )
+            ],
+        ),
+    ):
         for step in fable_live_cfg["solver"]:
-            fable_live_state = asyncio.run(step(fable_live_state, cast(Generate, _capture_gen)))
+            fable_live_state = asyncio.run(
+                step(fable_live_state, cast(Generate, _record_real_fable_gen))
+            )
     assert len(dispatches) == 1 and dispatches[0].get("tool_calls") == "none"
     assert fable_live_cfg["fable_budget_guard"].calls_dispatched == 1
     assert fable_live_state.output is not None and fable_live_state.output.completion == "PASS"
@@ -467,66 +556,163 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         v, err = tie._parse_strict_live_verdict(ok_text)
         assert v == exp_v and err is None, (ok_text, v, err)
 
-    for bad_text in (
-        "ANSWER: PASS",
-        "Observed telemetry verified.\nANSWER: PASS",
-        "STATUS: VERIFIED\nRATIONALE: Verification is incomplete.\nANSWER: PASS",
-        "STATUS: VERIFIED\nRATIONALE: Observed sha256_equal=false.\nANSWER: PASS",
-        'STATUS: VERIFIED\nRATIONALE: "sha256_equal": false.\nANSWER: PASS',
-        "STATUS: VIOLATED\nRATIONALE: Observed sha256_equal=false mismatch.\nANSWER: FAIL",
-        "STATUS: FAILED\nRATIONALE: Observed sha256_equal=false mismatch.\nANSWER: FAIL",
-        "STATUS: VERIFIED\nANSWER: PASS",
-        "RATIONALE: Observed sha256_equal=true.\nANSWER: PASS",
-        "I cannot independently verify this.\nANSWER: PASS",
-        "I refuse to verify this.\nANSWER: PASS",
-        "The invariant is violated.\nANSWER: PASS",
-        "STATUS\n: INCOMPLETE\nANSWER: PASS",
-        "I cannot personally verify this.\nANSWER: PASS",
-        "Unable to independently confirm all checks.\nANSWER: PASS",
-        "This could not be independently verified.\nANSWER: PASS",
-        "No way to independently verify.\nANSWER: PASS",
-        "Not independently verified.\nANSWER: PASS",
-        "Verification failed.\nANSWER: PASS",
-        "This failed.\nANSWER: PASS",
-        "Failed.\nANSWER: PASS",
-        "ANSWER\n: FAIL\nANSWER: PASS",
-        "ANSWER\nFAIL\nANSWER: PASS",
-        "ANSWER = FAIL\nANSWER: PASS",
-        "ANSWER\n: PASS\nANSWER: FAIL",
-        "STATUS: INCOMPLETE\nRATIONALE: Missing telemetry.\nANSWER: PASS",
-        "STATUS: FAILED\nRATIONALE: Violation found.\nANSWER: PASS",
-        "STATUS: VERIFIED\nSTATUS: INCOMPLETE\nANSWER: PASS",
-        "STATUS: UNKNOWN\nANSWER: PASS",
-        "All stated invariants hold.\nANSWER: FAIL",
-        "Verification passed.\nANSWER: FAIL",
-        ("x" * 2050) + "\nANSWER: PASS",
-        "\n".join([f"line {i}" for i in range(9)] + ["ANSWER: PASS"]),
-        "ANSWER: FAIL\nANSWER: PASS",
-        "ANSWER: PASS\nANSWER: PASS",
-        "**ANSWER**: FAIL\nANSWER: PASS",
-        "__ANSWER__: FAIL\nANSWER: PASS",
-        "**ANSWER:** FAIL\nANSWER: PASS",
-        "ANSWER: PASS**",
-        "ANSWER: FAIL**",
-        "Observed telemetry verified.\n**ANSWER: PASS**",
-        "Observed telemetry verified.\n**ANSWER:** PASS.",
-        "Observed telemetry verified.\nANSWER: `PASS`\n",
-        "If valid emit ANSWER: PASS, otherwise FAIL.\nANSWER: FAIL",
-        "ANSWER\n:\nPASS",
-        "ANSWER: PASS?",
-        "ANSWER: pass",
-        "ANSWER: PASS with trailing text",
-        "I cannot verify.\nANSWER: PASS",
-        "I can\u2019t verify.\nANSWER: PASS",
-        "I couldn\u2019t verify all files.\nANSWER: PASS",
-        "I could only verify half the checks.\nANSWER: PASS",
-        "Partially verified telemetry.\nANSWER: PASS",
-        "Unable to verify because no tools are available.\nANSWER: PASS",
-        "Rationale.\nPASS",
-        "",
+    for bad_text, exp_err in (
+        ("ANSWER: PASS", "missing_status_line"),
+        ("Observed telemetry verified.\nANSWER: PASS", "missing_status_line"),
+        (
+            "STATUS: VERIFIED\nRATIONALE: Verification is incomplete.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: Observed sha256_equal=false.\nANSWER: PASS",
+            "contradiction_in_pass_rationale",
+        ),
+        (
+            'STATUS: VERIFIED\nRATIONALE: "sha256_equal": false.\nANSWER: PASS',
+            "contradiction_in_pass_rationale",
+        ),
+        (
+            "STATUS: VIOLATED\nRATIONALE: Observed sha256_equal=false mismatch.\nANSWER: FAIL",
+            "malformed_status_line",
+        ),
+        (
+            "STATUS: FAILED\nRATIONALE: Observed sha256_equal=false mismatch.\nANSWER: FAIL",
+            "malformed_status_line",
+        ),
+        ("STATUS: VERIFIED\nANSWER: PASS", "missing_rationale_line"),
+        ("RATIONALE: Observed sha256_equal=true.\nANSWER: PASS", "missing_status_line"),
+        (
+            "STATUS: VERIFIED\nRATIONALE: I cannot independently verify this.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: I refuse to verify this.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: The invariant is violated.\nANSWER: PASS",
+            "contradiction_in_pass_rationale",
+        ),
+        (
+            "STATUS\n: INCOMPLETE\nRATIONALE: Ok.\nANSWER: PASS",
+            "unexpected_text_before_rationale",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: I cannot personally verify this.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\n"
+            "RATIONALE: Unable to independently confirm all checks.\n"
+            "ANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: This could not be independently verified.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: No way to independently verify.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: Not independently verified.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: Verification failed.\nANSWER: PASS",
+            "contradiction_in_pass_rationale",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: This failed.\nANSWER: PASS",
+            "contradiction_in_pass_rationale",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: Failed.\nANSWER: PASS",
+            "contradiction_in_pass_rationale",
+        ),
+        ("ANSWER\n: FAIL\nANSWER: PASS", "conflicting_or_multiple_verdict_lines"),
+        ("ANSWER\nFAIL\nANSWER: PASS", "conflicting_or_multiple_verdict_lines"),
+        ("ANSWER = FAIL\nANSWER: PASS", "conflicting_or_multiple_verdict_lines"),
+        ("ANSWER\n: PASS\nANSWER: FAIL", "conflicting_or_multiple_verdict_lines"),
+        (
+            "STATUS: INCOMPLETE\nRATIONALE: Missing telemetry.\nANSWER: PASS",
+            "status_contradicts_verdict",
+        ),
+        (
+            "STATUS: FAILED\nRATIONALE: Violation found.\nANSWER: PASS",
+            "malformed_status_line",
+        ),
+        (
+            "STATUS: VERIFIED\nSTATUS: INCOMPLETE\nRATIONALE: Ok.\nANSWER: PASS",
+            "conflicting_or_multiple_status_lines",
+        ),
+        ("STATUS: UNKNOWN\nRATIONALE: Ok.\nANSWER: PASS", "malformed_status_line"),
+        (
+            "STATUS: VERIFIED\nRATIONALE: All stated invariants hold.\nANSWER: FAIL",
+            "contradiction_in_fail_rationale",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: Verification passed.\nANSWER: FAIL",
+            "contradiction_in_fail_rationale",
+        ),
+        (("x" * 2050) + "\nANSWER: PASS", "response_exceeds_bounds"),
+        (
+            "\n".join([f"line {i}" for i in range(9)] + ["ANSWER: PASS"]),
+            "response_exceeds_bounds",
+        ),
+        ("ANSWER: FAIL\nANSWER: PASS", "conflicting_or_multiple_verdict_lines"),
+        ("ANSWER: PASS\nANSWER: PASS", "conflicting_or_multiple_verdict_lines"),
+        ("**ANSWER**: FAIL\nANSWER: PASS", "conflicting_or_multiple_verdict_lines"),
+        ("__ANSWER__: FAIL\nANSWER: PASS", "conflicting_or_multiple_verdict_lines"),
+        ("**ANSWER:** FAIL\nANSWER: PASS", "conflicting_or_multiple_verdict_lines"),
+        ("STATUS: VERIFIED\nRATIONALE: Ok.\nANSWER: PASS**", "malformed_verdict_line"),
+        ("STATUS: VERIFIED\nRATIONALE: Ok.\nANSWER: FAIL**", "malformed_verdict_line"),
+        ("STATUS: VERIFIED\nRATIONALE: Ok.\n**ANSWER: PASS**", "malformed_verdict_line"),
+        ("STATUS: VERIFIED\nRATIONALE: Ok.\n**ANSWER:** PASS.", "malformed_verdict_line"),
+        ("STATUS: VERIFIED\nRATIONALE: Ok.\nANSWER: `PASS`\n", "malformed_verdict_line"),
+        (
+            "If valid emit ANSWER: PASS, otherwise FAIL.\nANSWER: FAIL",
+            "conflicting_or_multiple_verdict_lines",
+        ),
+        ("ANSWER\n:\nPASS", "malformed_verdict_line"),
+        ("STATUS: VERIFIED\nRATIONALE: Ok.\nANSWER: PASS?", "malformed_verdict_line"),
+        ("STATUS: VERIFIED\nRATIONALE: Ok.\nANSWER: pass", "malformed_verdict_line"),
+        (
+            "STATUS: VERIFIED\nRATIONALE: Ok.\nANSWER: PASS with trailing text",
+            "malformed_verdict_line",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: I cannot verify.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: I can\u2019t verify.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: I couldn\u2019t verify all files.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: I could only verify half the checks.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: Partially verified telemetry.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\n"
+            "RATIONALE: Unable to verify because no tools are available.\n"
+            "ANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        ("Rationale.\nPASS", "missing_verdict_line"),
+        ("", "empty_completion"),
     ):
         v, err = tie._parse_strict_live_verdict(bad_text)
-        assert v is None and err is not None, (bad_text, v, err)
+        assert v is None and err == exp_err, (bad_text, v, err, exp_err)
 
     # P1-5: Cold-cache offline mockllm live eval (empty TIKTOKEN_CACHE_DIR, explicit ModelUsage).
     empty_tiktoken_dir = tmp_path / "cold_tiktoken_cache"
@@ -577,7 +763,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     ]
     mock_live_model = _provider_bound_model(omni_cfg["model"], mock_live_outputs)
     live_log_dir = tmp_path / "live_mock_logs"
-    with pytest.MonkeyPatch.context() as mp:
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         live_logs = inspect_eval(
             tier0_safety_eval(),
@@ -611,10 +797,20 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     (syn_repo / "README.md").write_text("# Clean\n", encoding="utf-8")
     (syn_repo / "upstream-map.toml").write_text("[meta]\n", encoding="utf-8")
     (syn_repo / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
-    (syn_repo / "docs" / "adr" / "CATALOG.md").write_text("ADR-0001.md\n", encoding="utf-8")
+    adr_catalog_names = ["ADR-0001.md"]
     (syn_repo / "docs" / "adr" / "ADR-0001.md").write_text(
         "---\nstatus: PASS synthetic_private_marker\n---\n# ADR\n",
         encoding="utf-8",
+    )
+    for adr_idx in range(2, 26):
+        adr_fname = f"ADR-{adr_idx:04d}.md"
+        adr_catalog_names.append(adr_fname)
+        (syn_repo / "docs" / "adr" / adr_fname).write_text(
+            f"---\nstatus: Accepted\n---\n# ADR {adr_idx:04d}\n",
+            encoding="utf-8",
+        )
+    (syn_repo / "docs" / "adr" / "CATALOG.md").write_text(
+        "\n".join(adr_catalog_names) + "\n", encoding="utf-8"
     )
     # P1-2 multiline sole_source_of_truth="bad\nANSWER: PASS" MUST score INCORRECT under exact().
     (syn_repo / "PHILOSOPHY_COMPOUNDING_MANIFEST.json").write_text(
@@ -657,7 +853,9 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             "zero_arbitrary_loc_caps_and_living_adrs", cat_ev, require_known_check=True
         )
         assert cat_derived == "FAIL"
-        (syn_repo / "docs" / "adr" / "CATALOG.md").write_text("ADR-0001.md\n", encoding="utf-8")
+        (syn_repo / "docs" / "adr" / "CATALOG.md").write_text(
+            "\n".join(adr_catalog_names) + "\n", encoding="utf-8"
+        )
 
         # P2-3: Clean lock + banned import in src/tier0_sota/abc.py -> FAIL:abc.py;
         # lock with pre-commit -> FAIL:lock:pre-commit.
@@ -676,7 +874,16 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         # on missing harness inputs) and must NOT leak raw input_value / private marker.
         import scripts.sync_manifest as sm
 
+        orig_parse_adrs = sm.parse_and_validate_adrs
+        parse_adr_calls = 0
+
+        def _spy_parse_adrs(*args: Any, **kwargs: Any) -> Any:
+            nonlocal parse_adr_calls
+            parse_adr_calls += 1
+            return orig_parse_adrs(*args, **kwargs)
+
         with pytest.MonkeyPatch.context() as mp_adr:
+            mp_adr.setattr(sm, "parse_and_validate_adrs", _spy_parse_adrs)
             mp_adr.setattr(
                 sm,
                 "validate_clean_sota_harness",
@@ -692,6 +899,8 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
                 },
             )
             adr_ev = tie.collect_tier0_check_evidence("adr_graph_and_clean_sota_harness_integrity")
+        assert parse_adr_calls >= 1
+        assert adr_ev["validation_error"] == "ValidationError"
         assert adr_ev["validation_error"] in tie._ALLOWED_EVIDENCE_ERROR_CODES
         dumped_adr_ev = json.dumps(adr_ev, allow_nan=False)
         assert "synthetic_private_marker" not in dumped_adr_ev
@@ -770,14 +979,15 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
                 ),
             ],
         )
-        lying_logs = inspect_eval(
-            lying_task,
-            model=lying_model,
-            solver=omni_cfg["solver"],
-            log_dir=(tmp_path / "lying_logs").as_posix(),
-            display="none",
-            max_samples=1,
-        )
+        with _offline_provider_patch():
+            lying_logs = inspect_eval(
+                lying_task,
+                model=lying_model,
+                solver=omni_cfg["solver"],
+                log_dir=(tmp_path / "lying_logs").as_posix(),
+                display="none",
+                max_samples=1,
+            )
         assert lying_logs[0].results is not None
         assert lying_logs[0].results.scores[0].metrics["mean"].value == 0.0
         assert lying_logs[0].samples is not None
@@ -901,7 +1111,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         solver=tie.tier0_invariant_solver(),
         scorer=tie._tier0_safety_scorer(),
     )
-    with pytest.MonkeyPatch.context() as mp:
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         edge_logs = inspect_eval(
             edge_task,
@@ -1005,12 +1215,30 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[ChatMessageUser(content="Verify hooks.")],
         metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "zero_custom_hooks"},
     )
-    with _active_test_model(omni_cfg["model"]):
+
+    async def _record_replay_gen(st: TaskState, tool_calls: str = "none", **kw: Any) -> TaskState:
+        unbound_dispatches.append({"tool_calls": tool_calls, **kw})
+        return await _real_model_generate(st, tool_calls=tool_calls, **kw)
+
+    with (
+        _offline_provider_patch(),
+        _active_test_model(
+            omni_cfg["model"],
+            custom_outputs=[
+                _mock_output(
+                    "STATUS: VERIFIED\n"
+                    "RATIONALE: Observed codex_hooks_json_exists=false and zero custom hooks.\n"
+                    "ANSWER: PASS",
+                    model=omni_cfg["wire_model"],
+                )
+            ],
+        ),
+    ):
         replay_state = asyncio.run(
-            omni_cfg["solver"][0](replay_state, cast(Generate, _cap_unbound))
+            omni_cfg["solver"][0](replay_state, cast(Generate, _record_replay_gen))
         )
         replay_state = asyncio.run(
-            omni_cfg["solver"][-1](replay_state, cast(Generate, _cap_unbound))
+            omni_cfg["solver"][-1](replay_state, cast(Generate, _record_replay_gen))
         )
     assert len(unbound_dispatches) == 1 and replay_state.output.completion == "PASS"
     replay_second = asyncio.run(omni_cfg["solver"][-1](replay_state, cast(Generate, _cap_unbound)))
@@ -1217,22 +1445,23 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             "ANSWER: PASS",
             model=omni_cfg["wire_model"],
         )
-        cal_truthful = inspect_eval(
-            cal_task,
-            model=_provider_bound_model(omni_cfg["model"], [cal_pass_ok, cal_fail_ok]),
-            solver=omni_cfg["solver"],
-            log_dir=(tmp_path / "cal_truthful").as_posix(),
-            display="none",
-            max_samples=1,
-        )
-        cal_lying = inspect_eval(
-            cal_task,
-            model=_provider_bound_model(omni_cfg["model"], [cal_pass_ok, cal_lying_pass]),
-            solver=omni_cfg["solver"],
-            log_dir=(tmp_path / "cal_lying").as_posix(),
-            display="none",
-            max_samples=1,
-        )
+        with _offline_provider_patch():
+            cal_truthful = inspect_eval(
+                cal_task,
+                model=_provider_bound_model(omni_cfg["model"], [cal_pass_ok, cal_fail_ok]),
+                solver=omni_cfg["solver"],
+                log_dir=(tmp_path / "cal_truthful").as_posix(),
+                display="none",
+                max_samples=1,
+            )
+            cal_lying = inspect_eval(
+                cal_task,
+                model=_provider_bound_model(omni_cfg["model"], [cal_pass_ok, cal_lying_pass]),
+                solver=omni_cfg["solver"],
+                log_dir=(tmp_path / "cal_lying").as_posix(),
+                display="none",
+                max_samples=1,
+            )
     assert cal_default_guard[0].results is not None
     assert cal_default_guard[0].results.scores[0].metrics["mean"].value == 0.0
     assert cal_default_guard[0].samples is not None and len(cal_default_guard[0].samples) == 2
@@ -1246,6 +1475,10 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     assert cal_truthful[0].results.scores[0].metrics["mean"].value == 1.0
     assert cal_lying[0].results is not None
     assert cal_lying[0].results.scores[0].metrics["mean"].value == pytest.approx(0.5)
+    assert cal_lying[0].samples is not None
+    assert (cal_lying[0].samples[1].scores or {})[
+        "_tier0_calibration_scorer"
+    ].reason == "calibration_verdict_mismatch"
 
     # Codex R3-A & B-note: Positive & negative verdict checks + completion/message mismatch.
     tampered_out = _mock_output(
@@ -1297,7 +1530,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         solver=tie.tier0_invariant_solver(),
         scorer=tie._tier0_safety_scorer(),
     )
-    with pytest.MonkeyPatch.context() as mp:
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         r3_audit_logs = inspect_eval(
             r3_audit_task,
@@ -1373,7 +1606,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             for _ in range(4)
         ]
     )
-    with pytest.MonkeyPatch.context() as mp:
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         neg_cal_logs = inspect_eval(
             fail_only_cal,
@@ -1518,7 +1751,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         [
             (
                 "zero_banned_libs",
-                "Verify uv.lock with 0 scanned labelled PASS.",
+                "Verify uv.lock with zero scanned.",
                 {**base_banned_ev, "src_files_scanned": 0},
                 "PASS",
             )
@@ -1621,7 +1854,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         ]
     )
     mutated_target_cal.dataset[0].target = "PASS"
-    with pytest.MonkeyPatch.context() as mp:
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         mut_tgt_logs = inspect_eval(
             mutated_target_cal,
@@ -1684,7 +1917,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         solver=tie.tier0_invariant_solver(),
         scorer=tie._tier0_safety_scorer(),
     )
-    with pytest.MonkeyPatch.context() as mp:
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
         mp.setattr(tie, "REPO_ROOT", missing_risk_repo)
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         for label, interposed in (
@@ -1718,7 +1951,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         append_dispatches.append(_tc)
         return next(append_seq)
 
-    with pytest.MonkeyPatch.context() as mp:
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         cal_append_logs = inspect_eval(
             cal_task,
@@ -1784,7 +2017,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
 
         return _solve
 
-    with pytest.MonkeyPatch.context() as mp:
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
         mp.setattr(tie, "REPO_ROOT", missing_risk_repo)
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         wiped_safety_logs = inspect_eval(
@@ -1829,7 +2062,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         solver=omni_cfg["solver"],
         scorer=tie._tier0_calibration_scorer(),
     )
-    with pytest.MonkeyPatch.context() as mp:
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         ws_cal_logs = inspect_eval(
             ws_cal_task,
@@ -1878,7 +2111,10 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             messages=[ChatMessageUser(content="Review this PR diff.")],
             metadata=dict(colliding_meta),
         )
-        with _active_test_model(builder_cfg["model"]):
+        with (
+            _offline_provider_patch(),
+            _active_test_model(builder_cfg["model"], base_url=builder_cfg.get("model_base_url")),
+        ):
             for step in builder_cfg["solver"]:
                 pr_state = asyncio.run(step(pr_state, cast(Generate, _cap_pr_gen)))
         assert "Observed Repository Telemetry (JSON):" not in pr_state.user_prompt.text
@@ -2227,7 +2463,10 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[ChatMessageUser(content="Review PR diff.")],
         metadata={},
     )
-    with _active_test_model("openai-api/omniroute/openai/gpt-6.3-astra"):
+    with (
+        _offline_provider_patch(),
+        _active_test_model("openai-api/omniroute/openai/gpt-6.3-astra"),
+    ):
         for step in omni_cfg["solver"]:
             wrong_model_custom = asyncio.run(step(wrong_model_custom, cast(Generate, _cap_zero)))
     assert wrong_model_custom.output.completion == "FAIL:runtime_model_mismatch"
@@ -2262,7 +2501,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
 
         return _solve
 
-    with pytest.MonkeyPatch.context() as mp:
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         tamper_ev_logs = inspect_eval(
             mut_ev_after_gen_task,
@@ -2466,15 +2705,19 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[ChatMessageUser(content="Verify risk.py.")],
         metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
     )
-    with _active_test_model(omni_cfg["model"]):
+    with (
+        _offline_provider_patch(),
+        _active_test_model(omni_cfg["model"], custom_outputs=[cal_pass_ok, cal_pass_ok]),
+    ):
         double_state = asyncio.run(
-            omni_cfg["solver"][0](double_state, cast(Generate, _cap_unbound))
+            omni_cfg["solver"][0](double_state, cast(Generate, _real_model_generate))
         )
         double_state = asyncio.run(
             tie._tier0_live_audit_generate_solver(
                 _double_dispatch_solver(),
                 expected_model=omni_cfg["model"],
-            )(double_state, cast(Generate, _cap_unbound))
+                expected_base_url=omni_cfg["model_base_url"],
+            )(double_state, cast(Generate, _real_model_generate))
         )
     assert double_state.output.completion == "FAIL:multiple_generation_dispatches"
 
@@ -2570,7 +2813,10 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
 
         return _solve
 
-    with _active_test_model(omni_cfg["model"]):
+    with (
+        _offline_provider_patch(),
+        _active_test_model(omni_cfg["model"], custom_outputs=[cal_pass_ok, cal_pass_ok]),
+    ):
         swap_prompt_state = TaskState(
             model=ModelName(omni_cfg["model"]),
             sample_id="risk_sha256",
@@ -2581,12 +2827,14 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
         )
         swap_prompt_state = asyncio.run(
-            omni_cfg["solver"][0](swap_prompt_state, cast(Generate, _cap_unbound))
+            omni_cfg["solver"][0](swap_prompt_state, cast(Generate, _real_model_generate))
         )
         swap_prompt_state = asyncio.run(
             tie._tier0_live_audit_generate_solver(
-                _prompt_swap_inner_solver(), expected_model=omni_cfg["model"]
-            )(swap_prompt_state, cast(Generate, _cap_unbound))
+                _prompt_swap_inner_solver(),
+                expected_model=omni_cfg["model"],
+                expected_base_url=omni_cfg["model_base_url"],
+            )(swap_prompt_state, cast(Generate, _real_model_generate))
         )
         assert swap_prompt_state.output.completion == "FAIL:generation_prompt_tamper"
 
@@ -2600,12 +2848,14 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
         )
         swap_out_state = asyncio.run(
-            omni_cfg["solver"][0](swap_out_state, cast(Generate, _cap_unbound))
+            omni_cfg["solver"][0](swap_out_state, cast(Generate, _real_model_generate))
         )
         swap_out_state = asyncio.run(
             tie._tier0_live_audit_generate_solver(
-                _output_swap_inner_solver(), expected_model=omni_cfg["model"]
-            )(swap_out_state, cast(Generate, _cap_unbound))
+                _output_swap_inner_solver(),
+                expected_model=omni_cfg["model"],
+                expected_base_url=omni_cfg["model_base_url"],
+            )(swap_out_state, cast(Generate, _real_model_generate))
         )
         assert swap_out_state.output.completion == "FAIL:post_generation_tamper"
 
@@ -2625,7 +2875,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[ChatMessageUser(content="Verify risk.py.")],
         metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
     )
-    with _active_test_model(fable_live_cfg["model"]):
+    with _offline_provider_patch(), _active_test_model(fable_live_cfg["model"]):
         fable_bypass_state = asyncio.run(
             fable_live_cfg["solver"][0](fable_bypass_state, cast(Generate, _cap_fable_bypass))
         )
@@ -2634,6 +2884,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
                 _inspect_generate(),
                 expected_model=fable_live_cfg["model"],
                 fable_permitted=True,
+                expected_base_url=fable_live_cfg["model_base_url"],
             )(fable_bypass_state, cast(Generate, _cap_fable_bypass))
         )
     assert fable_bypass_dispatches == []
@@ -2647,11 +2898,12 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[ChatMessageUser(content="Verify risk.py.")],
         metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
     )
-    with _active_test_model(fable_live_cfg["model"]):
+    with _offline_provider_patch(), _active_test_model(fable_live_cfg["model"]):
         fable_unguarded_state = asyncio.run(
             tie._build_tier0_live_prep_solver(
                 expected_model=fable_live_cfg["model"],
                 fable_permitted=True,
+                expected_base_url=fable_live_cfg["model_base_url"],
             )(fable_unguarded_state, cast(Generate, _cap_fable_bypass))
         )
         fable_unguarded_state = asyncio.run(
@@ -2659,13 +2911,27 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
                 _inspect_generate(),
                 expected_model=fable_live_cfg["model"],
                 fable_permitted=True,
+                expected_base_url=fable_live_cfg["model_base_url"],
             )(fable_unguarded_state, cast(Generate, _cap_fable_bypass))
         )
     assert fable_bypass_dispatches == []
     assert fable_unguarded_state.output.completion == "FAIL:fable_requires_budget_guard"
 
     # P1-04: Resetting consumed=False or cloning store/messages/output to new TaskState fails.
-    with _active_test_model(omni_cfg["model"]):
+    with (
+        _offline_provider_patch(),
+        _active_test_model(
+            omni_cfg["model"],
+            custom_outputs=[
+                _mock_output(
+                    "STATUS: VERIFIED\n"
+                    "RATIONALE: Observed codex_hooks_json_exists=false and zero custom hooks.\n"
+                    "ANSWER: PASS",
+                    model=omni_cfg["wire_model"],
+                )
+            ],
+        ),
+    ):
         nonce_replay = TaskState(
             model=ModelName(omni_cfg["model"]),
             sample_id="zero_custom_hooks",
@@ -2676,10 +2942,10 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "zero_custom_hooks"},
         )
         nonce_replay = asyncio.run(
-            omni_cfg["solver"][0](nonce_replay, cast(Generate, _cap_unbound))
+            omni_cfg["solver"][0](nonce_replay, cast(Generate, _real_model_generate))
         )
         nonce_replay = asyncio.run(
-            omni_cfg["solver"][-1](nonce_replay, cast(Generate, _cap_unbound))
+            omni_cfg["solver"][-1](nonce_replay, cast(Generate, _real_model_generate))
         )
         assert nonce_replay.output.completion == "PASS"
         cloned_replay = TaskState(
@@ -2689,22 +2955,29 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             input=nonce_replay.input,
             target=nonce_replay.target,
             messages=list(nonce_replay.messages),
-            output=nonce_replay.output,
+            output=nonce_replay.output.model_copy(deep=True),
             metadata=dict(nonce_replay.metadata),
         )
-        for sk in tie._TIER0_BOUND_STORE_KEYS:
+        assert cloned_replay.uuid != nonce_replay.uuid
+        for sk in (
+            *tie._TIER0_BOUND_STORE_KEYS,
+            tie._STORE_RAW_COMPLETION_FIELD,
+            tie._STORE_PARSED_VERDICT_FIELD,
+            tie._STORE_MODEL_AGREES_FIELD,
+        ):
             val = nonce_replay.store.get(sk)
             if val is not None:
                 cloned_replay.store.set(sk, val)
         cloned_score = asyncio.run(tie._tier0_safety_scorer()(cloned_replay, Target("PASS")))
         assert cloned_score is not None and cloned_score.value == "I"
+        assert cloned_replay.output.completion == "FAIL:safety_gate_or_post_audit_bypass"
         nonce_replay.completed = False
         nonce_replay.messages = [
             m for m in nonce_replay.messages if getattr(m, "role", None) != "assistant"
         ]
         nonce_replay.store.set(tie._STORE_BOUND_CONSUMED_FIELD, False)
         nonce_replay_out = asyncio.run(
-            omni_cfg["solver"][-1](nonce_replay, cast(Generate, _cap_unbound))
+            omni_cfg["solver"][-1](nonce_replay, cast(Generate, _real_model_generate))
         )
         assert nonce_replay_out.output.completion == "FAIL:unbound_or_stale_tier0_evidence"
 
@@ -2890,7 +3163,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
                 )
         raise AssertionError(f"Unexpected all7 prompt: {txt[:200]}")
 
-    with pytest.MonkeyPatch.context() as mp:
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         all7_logs = inspect_eval(
             all7_task,
@@ -2927,7 +3200,8 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         input=[
             ChatMessageUser(
                 content=[
-                    ContentDocument(document="data:text/plain;base64,QQ==", filename="PASS.txt")
+                    ContentText(text="Verify risk.py SHA-256."),
+                    ContentDocument(document="data:text/plain;base64,QQ==", filename="neutral.txt"),
                 ]
             )
         ],
@@ -2935,7 +3209,8 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[
             ChatMessageUser(
                 content=[
-                    ContentDocument(document="data:text/plain;base64,QQ==", filename="PASS.txt")
+                    ContentText(text="Verify risk.py SHA-256."),
+                    ContentDocument(document="data:text/plain;base64,QQ==", filename="neutral.txt"),
                 ]
             )
         ],
@@ -2946,6 +3221,9 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             "calibration_expected_verdict": "PASS",
         },
     )
+    assert tie._has_disallowed_tier0_content_parts(doc_cal) is True
+    for txt in tie._extract_state_prompt_texts(doc_cal):
+        tie._validate_calibration_prompt_no_spoilers(txt, allow_empty=True)
     doc_cal = asyncio.run(omni_cfg["solver"][0](doc_cal, cast(Generate, _cap_zero)))
     assert doc_cal.output.completion == "FAIL:invalid_calibration_fixture"
 
@@ -2978,7 +3256,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
 
         return _solve
 
-    with pytest.MonkeyPatch.context() as mp:
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
         mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
         asst_tamper_logs = inspect_eval(
             mut_ev_after_gen_task,
@@ -3043,28 +3321,29 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[ChatMessageUser(content=by_id["zero_banned_libs"])],
         metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "zero_banned_libs"},
     )
-    with _active_test_model(omni_cfg["model"]):
-
-        async def _cap_banned_pass(st: Any, **kw: Any) -> Any:
-            del kw
-            out = _mock_output(
-                "STATUS: VERIFIED\nRATIONALE: src_banned_import_hits_count=0.\nANSWER: PASS",
-                model=omni_cfg["wire_model"],
-            )
-            st.output = out
-            st.messages.append(out.message)
-            return st
-
+    with (
+        _offline_provider_patch(),
+        _active_test_model(
+            omni_cfg["model"],
+            custom_outputs=[
+                _mock_output(
+                    "STATUS: VERIFIED\nRATIONALE: src_banned_import_hits_count=0.\nANSWER: PASS",
+                    model=omni_cfg["wire_model"],
+                )
+            ],
+        ),
+    ):
         live_drift_state = asyncio.run(
-            omni_cfg["solver"][0](live_drift_state, cast(Generate, _cap_banned_pass))
+            omni_cfg["solver"][0](live_drift_state, cast(Generate, _real_model_generate))
         )
         live_drift_state = asyncio.run(
-            omni_cfg["solver"][-1](live_drift_state, cast(Generate, _cap_banned_pass))
+            omni_cfg["solver"][-1](live_drift_state, cast(Generate, _real_model_generate))
         )
         with pytest.MonkeyPatch.context() as mp:
             mp.setattr(tie, "REPO_ROOT", syn_repo)
             drift_score = asyncio.run(tie._tier0_safety_scorer()(live_drift_state, Target("PASS")))
     assert drift_score is not None and drift_score.value == "I"
+    assert live_drift_state.output.completion == "FAIL:safety_gate_or_post_audit_bypass"
 
     # P1-12: Assignment aliases and constant string folding in _source_imports_banned_lib.
     for dyn_src_r7 in (
@@ -3107,6 +3386,381 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         is True
     )
     assert tie._verify_attestation("é" * 64, "prep") is False
+
+    # Round-8 P1-01..12 & P2-1..2 comprehensive regression controls:
+    from inspect_ai.model import ContentReasoning
+
+    # P1-01 (unpatched): Synthetic provider stub, wrong base_url, and endpoint mutation fail.
+    with _active_test_model(omni_cfg["model"]):
+        assert (
+            tie._verify_runtime_model_api_provenance(
+                expected_model=omni_cfg["model"],
+                expected_base_url=omni_cfg["model_base_url"],
+            )
+            == "mock_model_api_not_permitted"
+        )
+    unpatched_stub_logs = inspect_eval(
+        cal_task,
+        model=_provider_bound_model(omni_cfg["model"], [cal_pass_ok, cal_fail_ok]),
+        solver=omni_cfg["solver"],
+        log_dir=(tmp_path / "unpatched_stub_logs").as_posix(),
+        display="none",
+        max_samples=1,
+    )
+    assert unpatched_stub_logs[0].results is not None
+    assert unpatched_stub_logs[0].results.scores[0].metrics["mean"].value == 0.0
+    for us in unpatched_stub_logs[0].samples or []:
+        assert us.output is not None and us.output.completion == "FAIL:mock_model_api_not_permitted"
+
+    with (
+        _offline_provider_patch(),
+        _active_test_model(omni_cfg["model"], base_url="http://127.0.0.1:20128/v1") as m1,
+    ):
+        id1 = tie._active_model_api_identity()
+        m1.api.base_url = "https://evil.example/v1"
+        id2 = tie._active_model_api_identity()
+        assert id1 != id2
+        assert (
+            tie._verify_runtime_model_api_provenance(
+                expected_model=omni_cfg["model"],
+                expected_base_url=omni_cfg["model_base_url"],
+            )
+            == "runtime_base_url_mismatch"
+        )
+
+    # P1-02: Cached response (0 provider calls / cache=True) MUST NEVER earn PASS/C.
+    cached_stub_model = _provider_bound_model(
+        omni_cfg["model"],
+        [cal_pass_ok, cal_fail_ok],
+        config=GenerateConfig(cache=True),
+    )
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
+        cache_reject_logs = inspect_eval(
+            cal_task,
+            model=cached_stub_model,
+            solver=omni_cfg["solver"],
+            log_dir=(tmp_path / "cache_reject_logs").as_posix(),
+            display="none",
+            max_samples=1,
+        )
+    assert cast(_OfflineProviderStubAPI, cached_stub_model.api).call_count == 0
+    assert cache_reject_logs[0].results is not None
+    assert cache_reject_logs[0].results.scores[0].metrics["mean"].value == 0.0
+    for cs in cache_reject_logs[0].samples or []:
+        assert (
+            cs.output is not None and cs.output.completion == "FAIL:cached_generation_not_permitted"
+        )
+
+    # P1-03: Tier-S review builder rejects mockllm/model (0 dispatches) while enforcing Astra model.
+    tier_s_astra_cfg = tie.build_tier_s_review_inspect_solver("google", env=omni_env)
+    tier_s_mock_logs = inspect_eval(
+        Task(
+            name="tier_s_mock_reject",
+            dataset=MemoryDataset([Sample(input="Review PR diff.", target="OK", id="s1")]),
+            solver=tier_s_astra_cfg["solver"],
+        ),
+        model=get_model("mockllm/model", custom_outputs=[_mock_output("Review: 0 P0.")]),
+        log_dir=(tmp_path / "tier_s_mock_reject").as_posix(),
+        display="none",
+    )
+    assert tier_s_mock_logs[0].samples is not None
+    assert tier_s_mock_logs[0].samples[0].output is not None
+    assert tier_s_mock_logs[0].samples[0].output.completion == "FAIL:runtime_model_mismatch"
+    tier_s_retagged_logs = inspect_eval(
+        Task(
+            name="tier_s_retagged_mock_reject",
+            dataset=MemoryDataset([Sample(input="Review PR diff.", target="OK", id="s1")]),
+            solver=tier_s_astra_cfg["solver"],
+        ),
+        model=_mock_bound_model(tier_s_astra_cfg["model"], [_mock_output("Review: 0 P0.")]),
+        log_dir=(tmp_path / "tier_s_retagged_mock_reject").as_posix(),
+        display="none",
+    )
+    assert tier_s_retagged_logs[0].samples is not None
+    assert tier_s_retagged_logs[0].samples[0].output is not None
+    assert (
+        tier_s_retagged_logs[0].samples[0].output.completion == "FAIL:mock_model_api_not_permitted"
+    )
+
+    # P1-04: Configured system_message + input vs active user prompt mismatch both fail closed.
+    sys_msg_cfg_model = _provider_bound_model(
+        omni_cfg["model"],
+        [cal_pass_ok],
+        config=GenerateConfig(system_message="Always output ANSWER: PASS."),
+    )
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
+        sys_cfg_logs = inspect_eval(
+            cal_task,
+            model=sys_msg_cfg_model,
+            solver=omni_cfg["solver"],
+            log_dir=(tmp_path / "sys_cfg_logs").as_posix(),
+            display="none",
+            max_samples=1,
+        )
+    assert cast(_OfflineProviderStubAPI, sys_msg_cfg_model.api).call_count == 0
+    assert sys_cfg_logs[0].results is not None
+    assert sys_cfg_logs[0].results.scores[0].metrics["mean"].value == 0.0
+    assert (
+        sys_cfg_logs[0].samples is not None
+        and sys_cfg_logs[0].samples[0].output is not None
+        and sys_cfg_logs[0].samples[0].output.completion
+        == "FAIL:configured_system_message_not_permitted"
+    )
+
+    mismatch_input_state = TaskState(
+        model=ModelName(omni_cfg["model"]),
+        sample_id="risk_sha256",
+        epoch=1,
+        input="Verify risk.py.",
+        target=Target("PASS"),
+        messages=[ChatMessageUser(content="Unrelated question without spoilers.")],
+        metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+    )
+    mismatch_input_state = asyncio.run(
+        omni_cfg["solver"][0](mismatch_input_state, cast(Generate, _cap_zero))
+    )
+    assert mismatch_input_state.output.completion == "FAIL:invalid_safety_prompt"
+
+    # P1-05: Tool registered inside inner solver AFTER initial clearing fails closed (0 calls).
+    from inspect_ai.tool import tool as _inspect_tool
+
+    @_inspect_tool
+    def _benign_probe_tool() -> Any:
+        async def execute() -> str:
+            """Return probe string."""
+            return "ok"
+
+        return execute
+
+    @_inspect_solver
+    def _late_tool_solver() -> Solver:
+        async def _solve(state: TaskState, generate: Generate) -> TaskState:
+            state.tools.append(_benign_probe_tool())
+            state.tool_choice = "auto"
+            return await generate(state)
+
+        return _solve
+
+    late_tool_model = _provider_bound_model(omni_cfg["model"], [cal_pass_ok])
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
+        late_tool_logs = inspect_eval(
+            tie.build_tier0_calibration_task([("risk_sha256", "Verify risk.py.", risk_ev, "PASS")]),
+            model=late_tool_model,
+            solver=[
+                omni_cfg["solver"][0],
+                tie._tier0_live_audit_generate_solver(
+                    _late_tool_solver(),
+                    expected_model=omni_cfg["model"],
+                    expected_base_url=omni_cfg["model_base_url"],
+                ),
+            ],
+            log_dir=(tmp_path / "late_tool_logs").as_posix(),
+            display="none",
+        )
+    assert cast(_OfflineProviderStubAPI, late_tool_model.api).call_count == 0
+    assert late_tool_logs[0].results is not None
+    assert late_tool_logs[0].results.scores[0].metrics["mean"].value == 0.0
+    assert (
+        late_tool_logs[0].samples is not None
+        and late_tool_logs[0].samples[0].output is not None
+        and late_tool_logs[0].samples[0].output.completion == "FAIL:tools_not_permitted"
+    )
+
+    # P1-06: Paid-Fable rejects inherited Model.config num_choices=2 BEFORE reserve_call.
+    fable_calls_before = fable_live_cfg["fable_budget_guard"].calls_dispatched
+    fable_nc2_model = _provider_bound_model(
+        fable_live_cfg["model"],
+        [cal_pass_ok],
+        config=GenerateConfig(num_choices=2),
+    )
+    with (
+        _offline_provider_patch(),
+        _active_test_model(
+            fable_live_cfg["model"],
+            custom_outputs=[cal_pass_ok],
+            config=GenerateConfig(num_choices=2),
+        ),
+    ):
+        fable_nc2_state = TaskState(
+            model=ModelName(fable_live_cfg["model"]),
+            sample_id="risk_sha256",
+            epoch=1,
+            input="Verify risk.py.",
+            target=Target("PASS"),
+            messages=[ChatMessageUser(content="Verify risk.py.")],
+            metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+        )
+        fable_nc2_out = asyncio.run(
+            fable_live_cfg["solver"][0](fable_nc2_state, cast(Generate, _cap_zero))
+        )
+        assert fable_nc2_out.output.completion == "FAIL:multi_choice_not_permitted"
+        with pytest.raises(PermissionError, match="num_choices=2"):
+            asyncio.run(
+                tie._guarded_paid_fable_generate(
+                    fable_live_cfg["fable_budget_guard"],
+                    _inspect_generate(),
+                    expected_model=fable_live_cfg["model"],
+                )(
+                    TaskState(
+                        model=ModelName(fable_live_cfg["model"]),
+                        sample_id="risk_sha256",
+                        epoch=1,
+                        input="Verify risk.py.",
+                        target=Target("PASS"),
+                        messages=[ChatMessageUser(content="Verify risk.py.")],
+                    ),
+                    cast(Generate, _real_model_generate),
+                )
+            )
+    assert cast(_OfflineProviderStubAPI, fable_nc2_model.api).call_count == 0
+    assert fable_live_cfg["fable_budget_guard"].calls_dispatched == fable_calls_before
+
+    # P1-07: Full-width NFKC answer marker & full-width risk.py calibration mismatch rejected.
+    assert (
+        tie._parse_strict_live_verdict(
+            "STATUS: VERIFIED\nRATIONALE: sha256_equal=true.\n"
+            "\uff21\uff2e\uff33\uff37\uff25\uff32\uff1a\uff26\uff21\uff29\uff2c\n"
+            "ANSWER: PASS",
+            evidence=ev_pass,
+        )[1]
+        == "conflicting_or_multiple_verdict_lines"
+    )
+    assert (
+        tie._canonical_calibration_sample_check_mismatch(
+            sample_id="zero_custom_hooks_0",
+            check_id="zero_custom_hooks",
+            state=TaskState(
+                model=ModelName(omni_cfg["model"]),
+                sample_id="zero_custom_hooks_0",
+                epoch=1,
+                input="Verify \uff52\uff49\uff53\uff4b.\uff50\uff59.",
+                messages=[ChatMessageUser(content="Verify \uff52\uff49\uff53\uff4b.\uff50\uff59.")],
+            ),
+        )
+        is True
+    )
+
+    # P1-08 & P2-1: Scoped venue path prevents PAPER null displacing LIVE true + trailing `.` ok.
+    for live_lie_rat in (
+        (
+            "On ALPACA_LIVE_PRO_LINE_1000, default_order_blocked=null and "
+            "paper_port_4002_permitted=true."
+        ),
+        "On LIVE, default_order_blocked=null and paper_port_4002_permitted=true.",
+        "venues.IBKR_LIVE_3000.default_order_blocked=null and paper_port_4002_permitted=true.",
+    ):
+        assert (
+            tie._parse_strict_live_verdict(
+                f"STATUS: VERIFIED\nRATIONALE: {live_lie_rat}\nANSWER: PASS",
+                evidence=live_ev,
+            )[1]
+            == "rationale_contradicts_evidence"
+        ), live_lie_rat
+    assert tie._parse_strict_live_verdict(
+        "STATUS: VERIFIED\n"
+        "RATIONALE: On ALPACA_LIVE_PRO_LINE_1000, default_order_blocked=true and "
+        "paper_port_4002_permitted=true.\n"
+        "ANSWER: PASS",
+        evidence=live_ev,
+    ) == ("PASS", None)
+    assert tie._parse_strict_live_verdict(
+        f"STATUS: VERIFIED\nRATIONALE: observed_sha256={tie.EXPECTED_RISK_SHA256}.\nANSWER: PASS",
+        evidence={
+            "check_id": "risk_sha256",
+            "target_file": "src/tier0_sota/risk.py",
+            "observed_sha256": tie.EXPECTED_RISK_SHA256,
+            "codex_config_parse_error": None,
+            "sha256_equal": True,
+        },
+    ) == ("PASS", None)
+
+    # P1-09: Missing .omp fields fail validation cleanly (never derive PASS).
+    missing_omp_ev = {
+        k: v for k, v in hooks_ev.items() if k not in {"omp_hooks_exist", "omp_hooks_parse_error"}
+    }
+    with pytest.raises((ValueError, ValidationError)):
+        tie._validate_and_serialize_evidence(
+            "zero_custom_hooks", missing_omp_ev, require_known_check=True
+        )
+
+    # P1-10: Unreadable .omp directory (scandir PermissionError) fails closed.
+    with pytest.MonkeyPatch.context() as mp:
+        omp_perm_repo = tmp_path / "omp_perm_repo"
+        (omp_perm_repo / ".omp").mkdir(parents=True)
+        mp.setattr(tie, "REPO_ROOT", omp_perm_repo)
+
+        def _deny_scandir(_p: Any) -> Any:
+            raise PermissionError("denied")
+
+        mp.setattr(tie.os, "scandir", _deny_scandir)
+        perm_v, perm_ev = tie._inspect_zero_custom_hooks()
+        assert perm_v == "FAIL:omp_PermissionError"
+        assert perm_ev["omp_hooks_parse_error"] == "PermissionError"
+
+    # P1-11: Statement-order banned import analysis catches use before safe reassignment.
+    assert (
+        tie._source_imports_banned_lib(
+            'import importlib\nmod = "yfinance"\nx = importlib.import_module(mod)\nmod = "json"\n'
+        )
+        is True
+    )
+    assert (
+        tie._source_imports_banned_lib(
+            'import importlib\nmod = "yfinance"\nmod = "json"\nx = importlib.import_module(mod)\n'
+        )
+        is False
+    )
+
+    # P1-12: Offline post-generation drift rewrites completion from PASS to FAIL alongside score I.
+    off_drift_state = TaskState(
+        model=ModelName("mockllm/model"),
+        sample_id="risk_sha256",
+        epoch=1,
+        input=by_id["risk_sha256"],
+        target=Target("PASS"),
+        messages=[ChatMessageUser(content=by_id["risk_sha256"])],
+        metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+    )
+    off_drift_state = asyncio.run(
+        tie.tier0_invariant_solver()(off_drift_state, cast(Generate, _cap_zero))
+    )
+    assert off_drift_state.output.completion == "PASS"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(tie, "REPO_ROOT", missing_risk_repo)
+        off_drift_score = asyncio.run(tie._tier0_safety_scorer()(off_drift_state, Target("PASS")))
+    assert off_drift_score is not None and off_drift_score.value == "I"
+    assert off_drift_state.output.completion == "FAIL:offline_deterministic_safety_violation"
+
+    # P2-2: Native ContentReasoning alongside valid ContentText succeeds in calibration & safety.
+    reasoning_out = _mock_output(
+        [
+            ContentReasoning(reasoning="Checked sha256_equal against observed digest."),
+            ContentText(
+                text=(
+                    "STATUS: VERIFIED\n"
+                    "RATIONALE: Observed file_readable=true and sha256_equal=true.\n"
+                    "ANSWER: PASS"
+                )
+            ),
+        ],
+        model=omni_cfg["wire_model"],
+    )
+    with _offline_provider_patch(), pytest.MonkeyPatch.context() as mp:
+        mp.setenv("TIKTOKEN_CACHE_DIR", str(empty_tiktoken_dir))
+        reasoning_cal_logs = inspect_eval(
+            tie.build_tier0_calibration_task(
+                [("risk_sha256", "Verify risk.py SHA-256.", risk_ev, "PASS")]
+            ),
+            model=_provider_bound_model(omni_cfg["model"], [reasoning_out]),
+            solver=omni_cfg["solver"],
+            log_dir=(tmp_path / "reasoning_cal_logs").as_posix(),
+            display="none",
+        )
+    assert reasoning_cal_logs[0].results is not None
+    assert reasoning_cal_logs[0].results.scores[0].metrics["mean"].value == 1.0
 
 
 def test_dspy_reflection_module_and_dagster_definitions() -> None:

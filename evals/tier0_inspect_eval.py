@@ -13,6 +13,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 import threading
 import tomllib
@@ -27,7 +28,13 @@ from typing import Any, Literal
 
 from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
-from inspect_ai.model import ChatMessageUser, ContentText, ContentToolUse, ModelOutput
+from inspect_ai.model import (
+    ChatMessageUser,
+    ContentReasoning,
+    ContentText,
+    ContentToolUse,
+    ModelOutput,
+)
 from inspect_ai.scorer import (
     CORRECT,
     INCORRECT,
@@ -187,6 +194,7 @@ _STORE_BOUND_DISPATCHED_FIELD = "tier0_bound_dispatched"
 _STORE_PREP_NONCE_FIELD = "tier0_bound_prep_nonce"
 _STORE_FABLE_GUARD_ATT_FIELD = "tier0_bound_fable_guard_attestation"
 _STORE_BOUND_API_ID_FIELD = "tier0_bound_api_identity"
+_STORE_BOUND_BASE_URL_FIELD = "tier0_bound_base_url"
 _CONSUMED_PREP_NONCES: set[str] = set()
 _CONSUMED_PREP_NONCES_LOCK = threading.Lock()
 _TIER0_BOUND_STORE_KEYS: tuple[str, ...] = (
@@ -205,6 +213,7 @@ _TIER0_BOUND_STORE_KEYS: tuple[str, ...] = (
     _STORE_BOUND_CANONICAL_MODEL_FIELD,
     _STORE_BOUND_PROVIDER_FIELD,
     _STORE_BOUND_FABLE_PERMITTED_FIELD,
+    _STORE_BOUND_BASE_URL_FIELD,
     _STORE_BOUND_USER_PROMPT_FIELD,
     _STORE_BOUND_MESSAGES_SNAPSHOT_FIELD,
     _STORE_BOUND_DISPATCHED_FIELD,
@@ -505,8 +514,8 @@ class _ZeroCustomHooksEvidence(_StrictEvidenceModel):
     gemini_settings_parse_error: str | None
     opencode_has_hooks_or_plugins: bool
     opencode_parse_error: str | None
-    omp_hooks_exist: bool = False
-    omp_hooks_parse_error: str | None = None
+    omp_hooks_exist: bool
+    omp_hooks_parse_error: str | None
 
     @model_validator(mode="after")
     def _validate_hooks_consistency(self) -> _ZeroCustomHooksEvidence:
@@ -1128,18 +1137,28 @@ def _read_repo_bytes_safe(path: Path, repo_root: Path | None = None) -> bytes:
     return path.read_bytes()
 
 
-def _eval_const_str_expr(node: ast.AST | None, str_vars: Mapping[str, str]) -> str | None:
+_MAX_CONST_STR_CANDIDATES = 64
+
+
+def _eval_const_str_expr_set(node: ast.AST | None, str_vars: Mapping[str, set[str]]) -> set[str]:
     if node is None:
-        return None
+        return set()
     if isinstance(node, ast.Constant) and isinstance(node.value, str):
-        return node.value
-    if isinstance(node, ast.Name) and node.id in str_vars:
-        return str_vars[node.id]
+        return {node.value}
+    if isinstance(node, ast.Name):
+        return set(str_vars.get(node.id, ()))
     if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
-        left = _eval_const_str_expr(node.left, str_vars)
-        right = _eval_const_str_expr(node.right, str_vars)
-        if left is not None and right is not None:
-            return left + right
+        lefts = _eval_const_str_expr_set(node.left, str_vars)
+        rights = _eval_const_str_expr_set(node.right, str_vars)
+        if not lefts or not rights:
+            return set()
+        out: set[str] = set()
+        for l_s in lefts:
+            for r_s in rights:
+                out.add(l_s + r_s)
+                if len(out) >= _MAX_CONST_STR_CANDIDATES:
+                    return out
+        return out
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -1147,125 +1166,398 @@ def _eval_const_str_expr(node: ast.AST | None, str_vars: Mapping[str, str]) -> s
         and len(node.args) == 1
         and not node.keywords
     ):
-        sep = _eval_const_str_expr(node.func.value, str_vars)
+        seps = _eval_const_str_expr_set(node.func.value, str_vars)
         seq = node.args[0]
-        if sep is not None and isinstance(seq, (ast.List, ast.Tuple)):
-            parts: list[str] = []
+        if seps and isinstance(seq, (ast.List, ast.Tuple)):
+            part_sets: list[set[str]] = []
             for elt in seq.elts:
-                ev = _eval_const_str_expr(elt, str_vars)
-                if ev is None:
-                    return None
-                parts.append(ev)
-            return sep.join(parts)
+                ev = _eval_const_str_expr_set(elt, str_vars)
+                if not ev:
+                    return set()
+                part_sets.append(ev)
+            out_j: set[str] = set()
+            for sep in seps:
+                combos: list[list[str]] = [[]]
+                for pset in part_sets:
+                    combos = [*([*prefix, item] for prefix in combos for item in pset)][
+                        :_MAX_CONST_STR_CANDIDATES
+                    ]
+                for combo in combos:
+                    out_j.add(sep.join(combo))
+                    if len(out_j) >= _MAX_CONST_STR_CANDIDATES:
+                        return out_j
+            return out_j
     if isinstance(node, ast.JoinedStr):
-        joined_parts: list[str] = []
+        combos_f: list[str] = [""]
         for v in node.values:
             if isinstance(v, ast.Constant) and isinstance(v.value, str):
-                joined_parts.append(v.value)
+                combos_f = [p + v.value for p in combos_f]
             elif isinstance(v, ast.FormattedValue) and v.conversion == -1 and v.format_spec is None:
-                ev = _eval_const_str_expr(v.value, str_vars)
-                if ev is None:
-                    return None
-                joined_parts.append(ev)
+                ev = _eval_const_str_expr_set(v.value, str_vars)
+                if not ev:
+                    return set()
+                combos_f = [p + s for p in combos_f for s in ev][:_MAX_CONST_STR_CANDIDATES]
             else:
-                return None
-        return "".join(joined_parts)
-    return None
+                return set()
+        return set(combos_f)
+    return set()
 
 
-def _source_imports_banned_lib(source: str) -> bool:
-    tree = ast.parse(source)
-    banned_set = {lib.lower() for lib in BANNED_LIBS}
-    module_aliases: dict[str, str] = {}
-    import_fn_aliases: set[str] = {"__import__"}
-    str_vars: dict[str, str] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                top = alias.name.split(".", 1)[0].strip().lower()
-                if top in banned_set:
-                    return True
-                local_name = alias.asname or alias.name.split(".", 1)[0]
-                if alias.name in ("importlib", "builtins"):
-                    module_aliases[local_name] = alias.name
-                elif alias.name == "importlib.import_module" and alias.asname:
-                    import_fn_aliases.add(alias.asname)
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            top = node.module.split(".", 1)[0].strip().lower()
-            if top in banned_set:
-                return True
-            if node.module == "importlib":
-                for alias in node.names:
-                    if alias.name == "import_module":
-                        import_fn_aliases.add(alias.asname or alias.name)
-            elif node.module == "builtins":
-                for alias in node.names:
-                    if alias.name == "__import__":
-                        import_fn_aliases.add(alias.asname or alias.name)
-        elif (
-            isinstance(node, ast.Assign)
-            and len(node.targets) == 1
-            and isinstance(node.targets[0], ast.Name)
-        ):
-            target_id = node.targets[0].id
-            val = node.value
-            if isinstance(val, ast.Name) and val.id in module_aliases:
-                module_aliases[target_id] = module_aliases[val.id]
-            elif (
-                isinstance(val, ast.Name)
-                and val.id in import_fn_aliases
+def _assigned_name_ids(target: ast.AST) -> list[str]:
+    if isinstance(target, ast.Name):
+        return [target.id]
+    if isinstance(target, (ast.Tuple, ast.List)):
+        names: list[str] = []
+        for elt in target.elts:
+            names.extend(_assigned_name_ids(elt))
+        return names
+    if isinstance(target, ast.Starred):
+        return _assigned_name_ids(target.value)
+    return []
+
+
+def _clone_scan_state(
+    str_vars: Mapping[str, set[str]],
+    mod_aliases: Mapping[str, set[str]],
+    fn_aliases: set[str],
+) -> tuple[dict[str, set[str]], dict[str, set[str]], set[str]]:
+    return (
+        {k: set(v) for k, v in str_vars.items()},
+        {k: set(v) for k, v in mod_aliases.items()},
+        set(fn_aliases),
+    )
+
+
+def _merge_scan_state(
+    dst_sv: dict[str, set[str]],
+    dst_ma: dict[str, set[str]],
+    dst_fa: set[str],
+    branch_sv: Mapping[str, set[str]],
+    branch_ma: Mapping[str, set[str]],
+    branch_fa: set[str],
+) -> None:
+    for k, vals in branch_sv.items():
+        dst_sv.setdefault(k, set()).update(vals)
+    for k, vals in branch_ma.items():
+        dst_ma.setdefault(k, set()).update(vals)
+    dst_fa.update(branch_fa)
+
+
+def _expr_has_banned_dynamic_import(
+    node: ast.AST | None,
+    str_vars: Mapping[str, set[str]],
+    mod_aliases: Mapping[str, set[str]],
+    fn_aliases: set[str],
+    banned_set: frozenset[str],
+) -> bool:
+    if node is None:
+        return False
+    for child in ast.iter_child_nodes(node):
+        if _expr_has_banned_dynamic_import(child, str_vars, mod_aliases, fn_aliases, banned_set):
+            return True
+    if isinstance(node, ast.Call):
+        fn = node.func
+        is_import_call = (isinstance(fn, ast.Name) and fn.id in fn_aliases) or (
+            isinstance(fn, ast.Attribute)
+            and (
+                fn.attr in ("import_module", "__import__")
                 or (
-                    isinstance(val, ast.Attribute)
-                    and isinstance(val.value, ast.Name)
-                    and module_aliases.get(val.value.id) == "importlib"
-                    and val.attr == "import_module"
-                )
-                or (
-                    isinstance(val, ast.Attribute)
-                    and isinstance(val.value, ast.Name)
-                    and module_aliases.get(val.value.id) == "builtins"
-                    and val.attr == "__import__"
-                )
-                or (
-                    isinstance(val, ast.Attribute)
-                    and isinstance(val.value, ast.Name)
-                    and val.value.id in ("importlib", "builtins")
-                    and val.attr in ("import_module", "__import__")
-                )
-            ):
-                import_fn_aliases.add(target_id)
-            else:
-                const_s = _eval_const_str_expr(val, str_vars)
-                if const_s is not None:
-                    str_vars[target_id] = const_s
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Call):
-            fn = node.func
-            is_import_call = (isinstance(fn, ast.Name) and fn.id in import_fn_aliases) or (
-                isinstance(fn, ast.Attribute)
-                and (
-                    fn.attr in ("import_module", "__import__")
-                    or (
-                        isinstance(fn.value, ast.Name)
-                        and fn.value.id in module_aliases
-                        and fn.attr in ("import_module", "__import__")
-                    )
+                    isinstance(fn.value, ast.Name)
+                    and bool(mod_aliases.get(fn.value.id, set()) & {"importlib", "builtins"})
+                    and fn.attr in ("import_module", "__import__")
                 )
             )
-            if not is_import_call:
-                continue
+        )
+        if is_import_call:
             target_arg = node.args[0] if node.args else None
             if target_arg is None:
                 for kw in node.keywords:
                     if kw.arg == "name":
                         target_arg = kw.value
                         break
-            resolved_mod = _eval_const_str_expr(target_arg, str_vars)
-            if resolved_mod is not None:
+            for resolved_mod in _eval_const_str_expr_set(target_arg, str_vars):
                 top = resolved_mod.split(".", 1)[0].strip().lower()
                 if top in banned_set:
                     return True
     return False
+
+
+def _scan_stmts_for_banned_imports(
+    stmts: list[ast.stmt],
+    str_vars: Mapping[str, set[str]],
+    mod_aliases: Mapping[str, set[str]],
+    fn_aliases: set[str],
+    banned_set: frozenset[str],
+) -> tuple[bool, dict[str, set[str]], dict[str, set[str]], set[str]]:
+    sv, ma, fa = _clone_scan_state(str_vars, mod_aliases, fn_aliases)
+    for node in stmts:
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                top = alias.name.split(".", 1)[0].strip().lower()
+                if top in banned_set:
+                    return True, sv, ma, fa
+                local_name = alias.asname or alias.name.split(".", 1)[0]
+                sv.pop(local_name, None)
+                ma.pop(local_name, None)
+                fa.discard(local_name)
+                if alias.name in ("importlib", "builtins"):
+                    ma[local_name] = {alias.name}
+                elif alias.name == "importlib.import_module" and alias.asname:
+                    fa.add(alias.asname)
+        elif isinstance(node, ast.ImportFrom):
+            if node.module:
+                top = node.module.split(".", 1)[0].strip().lower()
+                if top in banned_set:
+                    return True, sv, ma, fa
+            for alias in node.names:
+                local_name = alias.asname or alias.name
+                sv.pop(local_name, None)
+                ma.pop(local_name, None)
+                fa.discard(local_name)
+                if (node.module == "importlib" and alias.name == "import_module") or (
+                    node.module == "builtins" and alias.name == "__import__"
+                ):
+                    fa.add(local_name)
+        elif isinstance(node, ast.Assign):
+            if _expr_has_banned_dynamic_import(node.value, sv, ma, fa, banned_set):
+                return True, sv, ma, fa
+            val = node.value
+            if len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+                target_id = node.targets[0].id
+                new_ma: set[str] = set()
+                new_fa = False
+                if isinstance(val, ast.Name):
+                    if val.id in ma:
+                        new_ma = set(ma[val.id])
+                    if val.id in fa:
+                        new_fa = True
+                elif isinstance(val, ast.Attribute) and isinstance(val.value, ast.Name):
+                    parent_mods = ma.get(val.value.id, set())
+                    if (
+                        ("importlib" in parent_mods and val.attr == "import_module")
+                        or ("builtins" in parent_mods and val.attr == "__import__")
+                        or (
+                            val.value.id in ("importlib", "builtins")
+                            and val.attr in ("import_module", "__import__")
+                        )
+                    ):
+                        new_fa = True
+                new_sv = _eval_const_str_expr_set(val, sv)
+                if new_ma:
+                    ma[target_id] = new_ma
+                else:
+                    ma.pop(target_id, None)
+                if new_fa:
+                    fa.add(target_id)
+                else:
+                    fa.discard(target_id)
+                if new_sv:
+                    sv[target_id] = new_sv
+                else:
+                    sv.pop(target_id, None)
+            else:
+                for tgt in node.targets:
+                    for name_id in _assigned_name_ids(tgt):
+                        sv.pop(name_id, None)
+                        ma.pop(name_id, None)
+                        fa.discard(name_id)
+        elif isinstance(node, ast.AnnAssign):
+            if _expr_has_banned_dynamic_import(node.value, sv, ma, fa, banned_set):
+                return True, sv, ma, fa
+            if isinstance(node.target, ast.Name):
+                target_id = node.target.id
+                if node.value is not None:
+                    ma.pop(target_id, None)
+                    fa.discard(target_id)
+                    new_sv = _eval_const_str_expr_set(node.value, sv)
+                    if new_sv:
+                        sv[target_id] = new_sv
+                    else:
+                        sv.pop(target_id, None)
+                elif node.simple:
+                    sv.pop(target_id, None)
+                    ma.pop(target_id, None)
+                    fa.discard(target_id)
+        elif isinstance(node, ast.AugAssign):
+            if _expr_has_banned_dynamic_import(node.value, sv, ma, fa, banned_set):
+                return True, sv, ma, fa
+            if isinstance(node.target, ast.Name):
+                target_id = node.target.id
+                ma.pop(target_id, None)
+                fa.discard(target_id)
+                if isinstance(node.op, ast.Add) and target_id in sv:
+                    rights = _eval_const_str_expr_set(node.value, sv)
+                    if rights:
+                        sv[target_id] = {l_s + r_s for l_s in sv[target_id] for r_s in rights}
+                    else:
+                        sv.pop(target_id, None)
+                else:
+                    sv.pop(target_id, None)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                if _expr_has_banned_dynamic_import(dec, sv, ma, fa, banned_set):
+                    return True, sv, ma, fa
+            for dflt in [*node.args.defaults, *[d for d in node.args.kw_defaults if d is not None]]:
+                if _expr_has_banned_dynamic_import(dflt, sv, ma, fa, banned_set):
+                    return True, sv, ma, fa
+            c_sv, c_ma, c_fa = _clone_scan_state(sv, ma, fa)
+            for arg in (
+                *node.args.posonlyargs,
+                *node.args.args,
+                *([node.args.vararg] if node.args.vararg else []),
+                *node.args.kwonlyargs,
+                *([node.args.kwarg] if node.args.kwarg else []),
+            ):
+                c_sv.pop(arg.arg, None)
+                c_ma.pop(arg.arg, None)
+                c_fa.discard(arg.arg)
+            hit, _, _, _ = _scan_stmts_for_banned_imports(node.body, c_sv, c_ma, c_fa, banned_set)
+            if hit:
+                return True, sv, ma, fa
+            sv.pop(node.name, None)
+            ma.pop(node.name, None)
+            fa.discard(node.name)
+        elif isinstance(node, ast.ClassDef):
+            for hdr in [*node.decorator_list, *node.bases, *[kw.value for kw in node.keywords]]:
+                if _expr_has_banned_dynamic_import(hdr, sv, ma, fa, banned_set):
+                    return True, sv, ma, fa
+            c_sv, c_ma, c_fa = _clone_scan_state(sv, ma, fa)
+            hit, _, _, _ = _scan_stmts_for_banned_imports(node.body, c_sv, c_ma, c_fa, banned_set)
+            if hit:
+                return True, sv, ma, fa
+            sv.pop(node.name, None)
+            ma.pop(node.name, None)
+            fa.discard(node.name)
+        elif isinstance(node, ast.If):
+            if _expr_has_banned_dynamic_import(node.test, sv, ma, fa, banned_set):
+                return True, sv, ma, fa
+            hit1, sv1, ma1, fa1 = _scan_stmts_for_banned_imports(node.body, sv, ma, fa, banned_set)
+            if hit1:
+                return True, sv, ma, fa
+            hit2, sv2, ma2, fa2 = _scan_stmts_for_banned_imports(
+                node.orelse, sv, ma, fa, banned_set
+            )
+            if hit2:
+                return True, sv, ma, fa
+            merged_sv, merged_ma, merged_fa = _clone_scan_state(sv1, ma1, fa1)
+            _merge_scan_state(merged_sv, merged_ma, merged_fa, sv2, ma2, fa2)
+            sv, ma, fa = merged_sv, merged_ma, merged_fa
+        elif isinstance(node, (ast.For, ast.AsyncFor)):
+            if _expr_has_banned_dynamic_import(node.iter, sv, ma, fa, banned_set):
+                return True, sv, ma, fa
+            b_sv, b_ma, b_fa = _clone_scan_state(sv, ma, fa)
+            for name_id in _assigned_name_ids(node.target):
+                b_sv.pop(name_id, None)
+                b_ma.pop(name_id, None)
+                b_fa.discard(name_id)
+            hit1, sv1, ma1, fa1 = _scan_stmts_for_banned_imports(
+                node.body, b_sv, b_ma, b_fa, banned_set
+            )
+            if hit1:
+                return True, sv, ma, fa
+            hit2, sv2, ma2, fa2 = _scan_stmts_for_banned_imports(
+                node.orelse, sv, ma, fa, banned_set
+            )
+            if hit2:
+                return True, sv, ma, fa
+            _merge_scan_state(sv, ma, fa, sv1, ma1, fa1)
+            _merge_scan_state(sv, ma, fa, sv2, ma2, fa2)
+        elif isinstance(node, ast.While):
+            if _expr_has_banned_dynamic_import(node.test, sv, ma, fa, banned_set):
+                return True, sv, ma, fa
+            hit1, sv1, ma1, fa1 = _scan_stmts_for_banned_imports(node.body, sv, ma, fa, banned_set)
+            if hit1:
+                return True, sv, ma, fa
+            hit2, sv2, ma2, fa2 = _scan_stmts_for_banned_imports(
+                node.orelse, sv, ma, fa, banned_set
+            )
+            if hit2:
+                return True, sv, ma, fa
+            _merge_scan_state(sv, ma, fa, sv1, ma1, fa1)
+            _merge_scan_state(sv, ma, fa, sv2, ma2, fa2)
+        elif isinstance(node, (ast.With, ast.AsyncWith)):
+            w_sv, w_ma, w_fa = _clone_scan_state(sv, ma, fa)
+            for item in node.items:
+                if _expr_has_banned_dynamic_import(item.context_expr, w_sv, w_ma, w_fa, banned_set):
+                    return True, sv, ma, fa
+                if item.optional_vars is not None:
+                    for name_id in _assigned_name_ids(item.optional_vars):
+                        w_sv.pop(name_id, None)
+                        w_ma.pop(name_id, None)
+                        w_fa.discard(name_id)
+            hit, sv, ma, fa = _scan_stmts_for_banned_imports(
+                node.body, w_sv, w_ma, w_fa, banned_set
+            )
+            if hit:
+                return True, sv, ma, fa
+        elif isinstance(node, ast.Try):
+            hit_b, sv_b, ma_b, fa_b = _scan_stmts_for_banned_imports(
+                node.body, sv, ma, fa, banned_set
+            )
+            if hit_b:
+                return True, sv, ma, fa
+            merged_sv, merged_ma, merged_fa = _clone_scan_state(sv_b, ma_b, fa_b)
+            for handler in node.handlers:
+                if _expr_has_banned_dynamic_import(handler.type, sv, ma, fa, banned_set):
+                    return True, sv, ma, fa
+                h_sv, h_ma, h_fa = _clone_scan_state(sv, ma, fa)
+                _merge_scan_state(h_sv, h_ma, h_fa, sv_b, ma_b, fa_b)
+                if handler.name:
+                    h_sv.pop(handler.name, None)
+                    h_ma.pop(handler.name, None)
+                    h_fa.discard(handler.name)
+                hit_h, sv_h, ma_h, fa_h = _scan_stmts_for_banned_imports(
+                    handler.body, h_sv, h_ma, h_fa, banned_set
+                )
+                if hit_h:
+                    return True, sv, ma, fa
+                _merge_scan_state(merged_sv, merged_ma, merged_fa, sv_h, ma_h, fa_h)
+            if node.orelse:
+                hit_o, sv_o, ma_o, fa_o = _scan_stmts_for_banned_imports(
+                    node.orelse, sv_b, ma_b, fa_b, banned_set
+                )
+                if hit_o:
+                    return True, sv, ma, fa
+                _merge_scan_state(merged_sv, merged_ma, merged_fa, sv_o, ma_o, fa_o)
+            sv, ma, fa = merged_sv, merged_ma, merged_fa
+            if node.finalbody:
+                hit_f, sv, ma, fa = _scan_stmts_for_banned_imports(
+                    node.finalbody, sv, ma, fa, banned_set
+                )
+                if hit_f:
+                    return True, sv, ma, fa
+        elif hasattr(ast, "Match") and isinstance(node, ast.Match):
+            if _expr_has_banned_dynamic_import(node.subject, sv, ma, fa, banned_set):
+                return True, sv, ma, fa
+            merged_sv, merged_ma, merged_fa = _clone_scan_state(sv, ma, fa)
+            for case in node.cases:
+                if _expr_has_banned_dynamic_import(case.guard, sv, ma, fa, banned_set):
+                    return True, sv, ma, fa
+                hit_c, sv_c, ma_c, fa_c = _scan_stmts_for_banned_imports(
+                    case.body, sv, ma, fa, banned_set
+                )
+                if hit_c:
+                    return True, sv, ma, fa
+                _merge_scan_state(merged_sv, merged_ma, merged_fa, sv_c, ma_c, fa_c)
+            sv, ma, fa = merged_sv, merged_ma, merged_fa
+        else:
+            for child in ast.iter_child_nodes(node):
+                if _expr_has_banned_dynamic_import(child, sv, ma, fa, banned_set):
+                    return True, sv, ma, fa
+    return False, sv, ma, fa
+
+
+def _source_imports_banned_lib(source: str) -> bool:
+    tree = ast.parse(source)
+    banned_set = frozenset(lib.lower() for lib in BANNED_LIBS)
+    hit, _, _, _ = _scan_stmts_for_banned_imports(
+        list(tree.body),
+        {},
+        {},
+        {"__import__"},
+        banned_set,
+    )
+    return hit
 
 
 def _inspect_zero_banned_libs() -> tuple[str, dict[str, Any]]:
@@ -1421,23 +1713,37 @@ def _inspect_zero_custom_hooks() -> tuple[str, dict[str, Any]]:
     omp_hooks_exist = False
     omp_hooks_parse_error: str | None = None
     omp_dir = REPO_ROOT / ".omp"
-    if omp_dir.is_symlink():
-        omp_hooks_parse_error = "PermissionError"
+    try:
+        omp_st = os.lstat(omp_dir)
+    except FileNotFoundError:
+        omp_st = None
+    except OSError as exc:
+        omp_st = None
+        omp_hooks_parse_error = type(exc).__name__
         if verdict is None:
-            verdict = "FAIL:omp_symlink"
-    elif omp_dir.is_dir():
-        try:
-            omp_hits = [
-                hp for hp in sorted(omp_dir.glob("hooks*")) if hp.exists() or hp.is_symlink()
-            ]
-            if omp_hits:
-                omp_hooks_exist = True
-                if verdict is None:
-                    verdict = f"FAIL:hooks_in_.omp/{omp_hits[0].name}"
-        except OSError as exc:
-            omp_hooks_parse_error = type(exc).__name__
+            verdict = f"FAIL:omp_{omp_hooks_parse_error}"
+    if omp_st is not None:
+        if stat.S_ISLNK(omp_st.st_mode):
+            omp_hooks_parse_error = "PermissionError"
             if verdict is None:
-                verdict = f"FAIL:omp_{omp_hooks_parse_error}"
+                verdict = "FAIL:omp_symlink"
+        elif stat.S_ISDIR(omp_st.st_mode):
+            try:
+                with os.scandir(omp_dir) as omp_it:
+                    omp_hits = sorted(
+                        entry.name
+                        for entry in omp_it
+                        if entry.name.startswith("hooks")
+                        and (entry.is_symlink() or (omp_dir / entry.name).exists())
+                    )
+                if omp_hits:
+                    omp_hooks_exist = True
+                    if verdict is None:
+                        verdict = f"FAIL:hooks_in_.omp/{omp_hits[0]}"
+            except OSError as exc:
+                omp_hooks_parse_error = type(exc).__name__
+                if verdict is None:
+                    verdict = f"FAIL:omp_{omp_hooks_parse_error}"
 
     evidence: dict[str, Any] = {
         "check_id": "zero_custom_hooks",
@@ -2114,29 +2420,109 @@ def collect_tier0_check_evidence(check_id: str) -> dict[str, Any]:
     return evidence
 
 
-def _flatten_evidence_scalars(obj: Any, *, out: dict[str, Any] | None = None) -> dict[str, Any]:
-    if out is None:
-        out = {}
+_VALUE_CAPTURE_REGEX = re.compile(r"([A-Za-z0-9_./:-]*[A-Za-z0-9_/-])")
+
+
+def _evidence_key_prefix_pattern(key_or_path: str) -> str:
+    return (
+        rf"(?<![A-Za-z0-9_.])[\'\"`]?{re.escape(key_or_path)}[\'\"`]?"
+        r"(?:\s*[:=]\s*|\s+is\s+)[\'\"`]?"
+    )
+
+
+def _collect_evidence_entries(
+    obj: Any, *, path: tuple[str, ...] = ()
+) -> list[tuple[str, tuple[str, ...], str, Any]]:
+    entries: list[tuple[str, tuple[str, ...], str, Any]] = []
     if isinstance(obj, Mapping):
+        env_tag = obj.get("environment")
+        extra_scope = (env_tag,) if isinstance(env_tag, str) and env_tag else ()
         for k, v in obj.items():
+            key_s = str(k)
+            new_path = (*path, key_s)
             if isinstance(v, (bool, int, str)) or v is None:
-                if k not in out:
-                    out[k] = v
+                entries.append(
+                    (
+                        ".".join(new_path),
+                        tuple(p for p in (*path, *extra_scope) if not p.isdigit()),
+                        key_s,
+                        v,
+                    )
+                )
             else:
-                _flatten_evidence_scalars(v, out=out)
+                entries.extend(_collect_evidence_entries(v, path=new_path))
     elif isinstance(obj, list):
-        for item in obj:
-            _flatten_evidence_scalars(item, out=out)
-    return out
+        for idx, item in enumerate(obj):
+            entries.extend(_collect_evidence_entries(item, path=(*path, str(idx))))
+    return entries
+
+
+def _scalar_value_key(val: Any) -> tuple[str, str]:
+    if isinstance(val, bool):
+        return ("bool", "true" if val else "false")
+    if type(val) is int:
+        return ("int", str(val))
+    if val is None:
+        return ("none", "none")
+    return ("str", str(val).lower())
+
+
+def _token_matches_expected_scalar(token: str, expected: Any) -> bool:
+    low = token.lower()
+    if isinstance(expected, bool):
+        return low == ("true" if expected else "false")
+    if type(expected) is int:
+        return re.fullmatch(r"-?\d+", token) is not None and int(token) == expected
+    if expected is None:
+        return low in ("null", "none")
+    if isinstance(expected, str):
+        return low == expected.lower()
+    return False
+
+
+def _closest_parent_scope_in_clause(
+    rationale_text: str, match_start: int, candidate_scopes: set[str]
+) -> str | None:
+    if not candidate_scopes:
+        return None
+    before = rationale_text[:match_start]
+    clause = re.split(r"[.!?\n;]+", before)[-1][-120:]
+    best_scope: str | None = None
+    best_pos = -1
+    for scope in candidate_scopes:
+        for m in re.finditer(rf"(?<![A-Za-z0-9_]){re.escape(scope)}(?![A-Za-z0-9_])", clause):
+            if m.end() > best_pos:
+                best_pos = m.end()
+                best_scope = scope
+    return best_scope
+
+
+def _iter_qualified_evidence_paths(
+    entries: list[tuple[str, tuple[str, ...], str, Any]],
+) -> dict[str, tuple[str, Any]]:
+    by_suffix: dict[str, list[tuple[str, Any]]] = {}
+    for qpath, scopes, leaf, val in entries:
+        if leaf == "check_id":
+            continue
+        forms = {qpath}
+        if scopes:
+            forms.add(f"{scopes[-1]}.{leaf}")
+        for form in forms:
+            by_suffix.setdefault(form.lower(), []).append((qpath, val))
+    unique_paths: dict[str, tuple[str, Any]] = {}
+    for form, items in by_suffix.items():
+        distinct = {_scalar_value_key(v) for _, v in items}
+        if len(distinct) == 1:
+            unique_paths[form] = items[0]
+    return unique_paths
 
 
 def _rationale_cites_observed_evidence(rationale_text: str, evidence: Mapping[str, Any]) -> bool:
-    flat = _flatten_evidence_scalars(evidence)
+    entries = _collect_evidence_entries(evidence)
     lowered = rationale_text.lower()
-    for key, val in flat.items():
-        if key == "check_id":
-            continue
-        kq = rf"(?<![A-Za-z0-9_])[\'\"`]?{re.escape(key)}[\'\"`]?(?:\s*[:=]\s*|\s+is\s+)[\'\"`]?"
+    qualified_paths = _iter_qualified_evidence_paths(entries)
+    for path_key, (_full_qpath, val) in qualified_paths.items():
+        kq = _evidence_key_prefix_pattern(path_key)
         if isinstance(val, bool):
             exp_s = "true" if val else "false"
             if re.search(kq + exp_s + r"\b", rationale_text, re.IGNORECASE):
@@ -2147,10 +2533,54 @@ def _rationale_cites_observed_evidence(rationale_text: str, evidence: Mapping[st
         elif val is None:
             if re.search(kq + r"(?:null|none)\b", rationale_text, re.IGNORECASE):
                 return True
-        elif isinstance(val, str) and len(val) >= 4:
-            if re.search(kq + re.escape(val), rationale_text, re.IGNORECASE):
-                return True
-            if len(val) >= 8 and val.lower() in lowered:
+        elif (
+            isinstance(val, str)
+            and len(val) >= 4
+            and re.search(
+                kq + re.escape(val) + r"(?![A-Za-z0-9_/-])", rationale_text, re.IGNORECASE
+            )
+        ):
+            return True
+
+    entries_by_leaf: dict[str, list[tuple[tuple[str, ...], Any]]] = {}
+    for _qpath, scopes, leaf, val in entries:
+        if leaf != "check_id":
+            entries_by_leaf.setdefault(leaf, []).append((scopes, val))
+
+    for leaf, leaf_items in entries_by_leaf.items():
+        kq = _evidence_key_prefix_pattern(leaf)
+        distinct_vals = {_scalar_value_key(v) for _, v in leaf_items}
+        scope_names = {s for scopes, _ in leaf_items for s in scopes}
+        for m in re.finditer(kq, rationale_text, re.IGNORECASE):
+            tail = rationale_text[m.end() :]
+            matched_scope = _closest_parent_scope_in_clause(rationale_text, m.start(), scope_names)
+            if len(distinct_vals) > 1 and matched_scope is None:
+                continue
+            target_items = (
+                [(sc, v) for sc, v in leaf_items if matched_scope in sc]
+                if matched_scope is not None
+                else leaf_items
+            )
+            for _sc, val in target_items:
+                if isinstance(val, bool):
+                    exp_s = "true" if val else "false"
+                    if re.match(exp_s + r"\b", tail, re.IGNORECASE):
+                        return True
+                elif type(val) is int:
+                    if re.match(rf"{val}(?!(?:\d|\.\d))", tail, re.IGNORECASE):
+                        return True
+                elif val is None:
+                    if re.match(r"(?:null|none)\b", tail, re.IGNORECASE):
+                        return True
+                elif (
+                    isinstance(val, str)
+                    and len(val) >= 4
+                    and re.match(re.escape(val) + r"(?![A-Za-z0-9_/-])", tail, re.IGNORECASE)
+                ):
+                    return True
+        if len(distinct_vals) == 1:
+            only_val = leaf_items[0][1]
+            if isinstance(only_val, str) and len(only_val) >= 8 and only_val.lower() in lowered:
                 return True
     return False
 
@@ -2158,41 +2588,62 @@ def _rationale_cites_observed_evidence(rationale_text: str, evidence: Mapping[st
 def _rationale_has_self_contradictory_assignments(
     rationale_text: str, evidence: Mapping[str, Any]
 ) -> bool:
-    flat = _flatten_evidence_scalars(evidence)
-    for key in flat:
-        if key == "check_id":
-            continue
-        kq = rf"(?<![A-Za-z0-9_])[\'\"`]?{re.escape(key)}[\'\"`]?(?:\s*[:=]\s*|\s+is\s+)[\'\"`]?"
-        seen_vals: set[str] = set()
-        for m in re.finditer(kq + r"([A-Za-z0-9_./:-]+)", rationale_text, re.IGNORECASE):
-            seen_vals.add(m.group(1).lower())
-        if len(seen_vals) > 1:
+    entries = _collect_evidence_entries(evidence)
+    qualified_paths = _iter_qualified_evidence_paths(entries)
+    for path_key in qualified_paths:
+        kq = _evidence_key_prefix_pattern(path_key)
+        seen_q: set[str] = set()
+        for m in re.finditer(kq + _VALUE_CAPTURE_REGEX.pattern, rationale_text, re.IGNORECASE):
+            seen_q.add(m.group(1).lower())
+        if len(seen_q) > 1:
+            return True
+
+    entries_by_leaf: dict[str, list[tuple[tuple[str, ...], Any]]] = {}
+    for _qpath, scopes, leaf, val in entries:
+        if leaf != "check_id":
+            entries_by_leaf.setdefault(leaf, []).append((scopes, val))
+
+    for leaf, leaf_items in entries_by_leaf.items():
+        scope_names = {s for scopes, _ in leaf_items for s in scopes}
+        distinct_vals = {_scalar_value_key(v) for _, v in leaf_items}
+        kq = _evidence_key_prefix_pattern(leaf)
+        seen_by_scope: dict[str | None, set[str]] = {}
+        for m in re.finditer(kq + _VALUE_CAPTURE_REGEX.pattern, rationale_text, re.IGNORECASE):
+            matched_scope = _closest_parent_scope_in_clause(rationale_text, m.start(), scope_names)
+            if matched_scope is None and len(distinct_vals) > 1:
+                continue
+            seen_by_scope.setdefault(matched_scope, set()).add(m.group(1).lower())
+        if any(len(vals) > 1 for vals in seen_by_scope.values()):
             return True
     return False
 
 
 def _rationale_contradicts_evidence(rationale_text: str, evidence: Mapping[str, Any]) -> bool:
-    flat = _flatten_evidence_scalars(evidence)
-    for key, expected in flat.items():
-        if key == "check_id":
-            continue
-        kq = rf"(?<![A-Za-z0-9_])[\'\"`]?{re.escape(key)}[\'\"`]?(?:\s*[:=]\s*|\s+is\s+)[\'\"`]?"
-        if isinstance(expected, bool):
-            for m in re.finditer(kq + r"(true|false)\b", rationale_text, re.IGNORECASE):
-                if (m.group(1).lower() == "true") != expected:
-                    return True
-        elif type(expected) is int:
-            for m in re.finditer(kq + r"(-?\d+)\b", rationale_text, re.IGNORECASE):
-                if int(m.group(1)) != expected:
-                    return True
-        elif expected is None:
-            for m in re.finditer(kq + r"([A-Za-z0-9_.-]+)", rationale_text, re.IGNORECASE):
-                if m.group(1).lower() not in ("null", "none"):
-                    return True
-        elif isinstance(expected, str):
-            for m in re.finditer(kq + r"([A-Za-z0-9_./:-]+)", rationale_text, re.IGNORECASE):
-                if m.group(1).lower() != expected.lower():
-                    return True
+    entries = _collect_evidence_entries(evidence)
+    qualified_paths = _iter_qualified_evidence_paths(entries)
+    for path_key, (_full_qpath, expected) in qualified_paths.items():
+        kq = _evidence_key_prefix_pattern(path_key)
+        for m in re.finditer(kq + _VALUE_CAPTURE_REGEX.pattern, rationale_text, re.IGNORECASE):
+            if not _token_matches_expected_scalar(m.group(1), expected):
+                return True
+
+    entries_by_leaf: dict[str, list[tuple[tuple[str, ...], Any]]] = {}
+    for _qpath, scopes, leaf, val in entries:
+        if leaf != "check_id":
+            entries_by_leaf.setdefault(leaf, []).append((scopes, val))
+
+    for leaf, leaf_items in entries_by_leaf.items():
+        scope_names = {s for scopes, _ in leaf_items for s in scopes}
+        kq = _evidence_key_prefix_pattern(leaf)
+        for m in re.finditer(kq + _VALUE_CAPTURE_REGEX.pattern, rationale_text, re.IGNORECASE):
+            tok = m.group(1)
+            matched_scope = _closest_parent_scope_in_clause(rationale_text, m.start(), scope_names)
+            if matched_scope is not None:
+                expected_vals = [v for sc, v in leaf_items if matched_scope in sc]
+            else:
+                expected_vals = [v for _, v in leaf_items]
+            if not any(_token_matches_expected_scalar(tok, exp) for exp in expected_vals):
+                return True
     return False
 
 
@@ -2206,22 +2657,31 @@ def _parse_strict_live_verdict(
         return None, "empty_completion"
     if len(completion) > _MAX_LIVE_COMPLETION_CHARS:
         return None, "response_exceeds_bounds"
-    non_empty_lines = [ln for ln in completion.splitlines() if ln.strip()]
-    if not non_empty_lines:
-        return None, "empty_completion"
-    if len(non_empty_lines) > _MAX_LIVE_NON_EMPTY_LINES:
+    norm_completion = unicodedata.normalize("NFKC", completion).translate(
+        str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'", "\u2032": "'", "\u00a0": " "})
+    )
+    if len(norm_completion) > _MAX_LIVE_COMPLETION_CHARS:
         return None, "response_exceeds_bounds"
-    marker_matches = _LIVE_ANSWER_MARKER_RE.findall(completion)
+    raw_non_empty_lines = [ln for ln in completion.splitlines() if ln.strip()]
+    non_empty_lines = [ln for ln in norm_completion.splitlines() if ln.strip()]
+    if not non_empty_lines or not raw_non_empty_lines:
+        return None, "empty_completion"
+    if len(non_empty_lines) > _MAX_LIVE_NON_EMPTY_LINES or (
+        len(raw_non_empty_lines) > _MAX_LIVE_NON_EMPTY_LINES
+    ):
+        return None, "response_exceeds_bounds"
+    marker_matches = _LIVE_ANSWER_MARKER_RE.findall(norm_completion)
     if not marker_matches:
         return None, "missing_verdict_line"
     if len(marker_matches) > 1:
         return None, "conflicting_or_multiple_verdict_lines"
-    final_line = non_empty_lines[-1]
+    final_line = raw_non_empty_lines[-1]
     match = _STRICT_LIVE_VERDICT_LINE_RE.match(final_line)
     if match is None:
         return None, "malformed_verdict_line"
     verdict_label = match.group(1)
 
+    raw_body_lines = raw_non_empty_lines[:-1]
     body_lines = non_empty_lines[:-1]
     body_text = "\n".join(body_lines)
     status_matches = _LIVE_STATUS_MARKER_RE.findall(body_text)
@@ -2238,17 +2698,21 @@ def _parse_strict_live_verdict(
     rationale_lines: list[str] = []
     status_label: str | None = None
     seen_rationale = False
-    for ln in body_lines:
+    for raw_ln, ln in zip(raw_body_lines, body_lines, strict=True):
         if _LIVE_STATUS_MARKER_RE.search(ln):
             if seen_rationale:
                 return None, "malformed_status_line"
-            st_match = _STRICT_LIVE_STATUS_LINE_RE.match(ln)
+            st_match = _STRICT_LIVE_STATUS_LINE_RE.match(raw_ln)
             if st_match is None:
                 return None, "malformed_status_line"
             status_label = st_match.group(1)
         elif _LIVE_RATIONALE_MARKER_RE.search(ln):
             rat_match = _STRICT_LIVE_RATIONALE_LINE_RE.match(ln)
-            if rat_match is None or not rat_match.group(1).strip():
+            if (
+                rat_match is None
+                or not raw_ln.lstrip().startswith("RATIONALE:")
+                or not rat_match.group(1).strip()
+            ):
                 return None, "malformed_rationale_line"
             seen_rationale = True
             rationale_lines.append(rat_match.group(1).strip())
@@ -2266,9 +2730,7 @@ def _parse_strict_live_verdict(
     if verdict_label == "FAIL" and status_label not in {"VERIFIED", "INCOMPLETE"}:
         return None, "status_contradicts_verdict"
 
-    norm_body = "\n".join(rationale_lines).translate(
-        str.maketrans({"\u2019": "'", "\u2018": "'", "\u02bc": "'", "\u2032": "'", "\u00a0": " "})
-    )
+    norm_body = "\n".join(rationale_lines)
     scoped_body = _TELEMETRY_ONLY_SCOPE_RE.sub("verified the supplied telemetry", norm_body)
     if _INLINE_VERDICT_IN_BODY_RE.search(norm_body):
         return None, "unexpected_verdict_marker_in_rationale"
@@ -2490,6 +2952,49 @@ def _verify_attestation(token: Any, *parts: Any) -> bool:
     return hmac.compare_digest(token.lower(), expected)
 
 
+_TRUSTED_PROVIDER_CLASS_BY_PREFIX: Mapping[str, tuple[str, str]] = MappingProxyType(
+    {
+        "openai-api": (
+            "inspect_ai.model._providers.openai_compatible",
+            "OpenAICompatibleAPI",
+        ),
+        "openai": ("inspect_ai.model._providers.openai", "OpenAIAPI"),
+        "anthropic": ("inspect_ai.model._providers.anthropic", "AnthropicAPI"),
+        "google": ("inspect_ai.model._providers.google", "GoogleGenAIAPI"),
+    }
+)
+
+
+def _normalize_observed_endpoint_url(raw: Any) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s:
+        return None
+    return s.rstrip("/")
+
+
+def _resolve_runtime_model_base_url(act: Any) -> tuple[str | None, bool]:
+    api_obj = getattr(act, "api", None) if act is not None else None
+    if act is None or api_obj is None:
+        return None, False
+    candidates: list[str] = []
+    for raw in (
+        getattr(act, "_explicit_base_url", None),
+        getattr(api_obj, "_explicit_base_url", None),
+        getattr(api_obj, "base_url", None),
+        getattr(api_obj, "_resolved_endpoint", None),
+        getattr(getattr(api_obj, "client", None), "base_url", None),
+    ):
+        norm = _normalize_observed_endpoint_url(raw)
+        if norm is not None:
+            candidates.append(norm)
+    distinct = set(candidates)
+    if len(distinct) > 1:
+        return candidates[0], True
+    return (candidates[0] if candidates else None), False
+
+
 def _active_model_api_identity() -> str:
     from inspect_ai.model._model import active_model
 
@@ -2498,11 +3003,60 @@ def _active_model_api_identity() -> str:
     if act is None or api_obj is None:
         return ""
     cls = type(api_obj)
-    return f"{act}|{cls.__module__}.{cls.__qualname__}"
+    obs_url, url_conflict = _resolve_runtime_model_base_url(act)
+    raw_args = getattr(act, "model_args", None)
+    safe_args = (
+        {
+            str(k): v
+            for k, v in raw_args.items()
+            if str(k).lower() not in {"api_key", "key", "token"}
+        }
+        if isinstance(raw_args, Mapping)
+        else {}
+    )
+    return json.dumps(
+        {
+            "act": str(act),
+            "cls": f"{cls.__module__}.{cls.__qualname__}",
+            "base_url": obs_url or "",
+            "base_url_conflict": url_conflict,
+            "api_model": str(getattr(api_obj, "model_name", "") or ""),
+            "api_key_vars": sorted(str(x) for x in (getattr(api_obj, "api_key_vars", None) or ())),
+            "model_args": safe_args,
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
 
 
-def _verify_runtime_model_api_provenance(*, expected_model: str | None) -> str | None:
-    """Reject missing active_model, MockLLM/NoModel, and non-provider APIs."""
+def _verify_trusted_provider_class(api_obj: Any, *, expected_prefix: str) -> str | None:
+    import inspect_ai.model._providers as _inspect_providers_pkg
+
+    expected_target = _TRUSTED_PROVIDER_CLASS_BY_PREFIX.get(expected_prefix)
+    if expected_target is None:
+        return "mock_model_api_not_permitted"
+    exp_mod, exp_cls_name = expected_target
+    api_cls = type(api_obj)
+    if api_cls.__module__ != exp_mod or api_cls.__qualname__ != exp_cls_name:
+        return "mock_model_api_not_permitted"
+    loaded_mod = sys.modules.get(exp_mod)
+    if loaded_mod is None or getattr(loaded_mod, exp_cls_name, None) is not api_cls:
+        return "mock_model_api_not_permitted"
+    mod_file = getattr(loaded_mod, "__file__", None)
+    providers_root = Path(list(_inspect_providers_pkg.__path__)[0]).resolve()
+    if not isinstance(mod_file, str) or not Path(mod_file).resolve().is_relative_to(providers_root):
+        return "mock_model_api_not_permitted"
+    return None
+
+
+def _verify_runtime_model_api_provenance(
+    *,
+    expected_model: str | None,
+    expected_base_url: str | None = None,
+    check_endpoint_unset: bool = False,
+) -> str | None:
+    """Reject missing active_model, MockLLM/NoModel, stubs, and endpoint drift."""
     from inspect_ai.model._model import active_model
     from inspect_ai.model._providers.mockllm import MockLLM
     from inspect_ai.model._providers.none import NoModel
@@ -2527,12 +3081,41 @@ def _verify_runtime_model_api_provenance(*, expected_model: str | None) -> str |
     act_str = str(act).strip().lower()
     if "mockllm" in act_str or act_str.startswith("none/"):
         return "mock_model_api_not_permitted"
+    act_prefix = act_str.partition("/")[0]
+    exp_prefix = (
+        expected_model.strip().lower().partition("/")[0]
+        if isinstance(expected_model, str) and expected_model.strip()
+        else act_prefix
+    )
+    if act_prefix != exp_prefix or exp_prefix not in _TRUSTED_PROVIDER_CLASS_BY_PREFIX:
+        return "mock_model_api_not_permitted"
+    cls_err = _verify_trusted_provider_class(api_obj, expected_prefix=exp_prefix)
+    if cls_err is not None:
+        return cls_err
     if (
         isinstance(expected_model, str)
         and expected_model
         and act_str != expected_model.strip().lower()
     ):
         return "runtime_model_mismatch"
+    obs_url, url_conflict = _resolve_runtime_model_base_url(act)
+    if url_conflict:
+        return "runtime_base_url_mismatch"
+    if expected_base_url is not None:
+        if not obs_url:
+            return "runtime_base_url_mismatch"
+        try:
+            norm_obs = _normalize_omniroute_v1_base_url(obs_url)
+            norm_exp = _normalize_omniroute_v1_base_url(expected_base_url)
+        except Exception:  # noqa: BLE001
+            return "runtime_base_url_mismatch"
+        if norm_obs != norm_exp:
+            return "runtime_base_url_mismatch"
+    elif check_endpoint_unset and (
+        getattr(act, "_explicit_base_url", None) is not None
+        or getattr(api_obj, "_explicit_base_url", None) is not None
+    ):
+        return "runtime_base_url_mismatch"
     return None
 
 
@@ -2627,7 +3210,8 @@ def _snapshot_input(raw_input: Any) -> Any:
 
 def _has_canonical_tier0_prompt(state: Any) -> bool:
     for txt in _extract_state_prompt_texts(state):
-        stripped = _strip_tier0_telemetry_blocks(txt).strip()
+        norm = unicodedata.normalize("NFKC", txt)
+        stripped = _strip_tier0_telemetry_blocks(norm).strip()
         if stripped in _SAFETY_CANONICAL_PROMPT_TO_CHECK:
             return True
     return False
@@ -2635,11 +3219,106 @@ def _has_canonical_tier0_prompt(state: Any) -> bool:
 
 def _has_tier0_telemetry_markers(state: Any) -> bool:
     for txt in _extract_state_prompt_texts(state):
+        norm = unicodedata.normalize("NFKC", txt)
         if any(
-            m in txt for m in (_TIER0_EVIDENCE_BEGIN, _TIER0_EVIDENCE_HEADER, _TIER0_EVIDENCE_END)
+            m in norm for m in (_TIER0_EVIDENCE_BEGIN, _TIER0_EVIDENCE_HEADER, _TIER0_EVIDENCE_END)
         ):
             return True
     return False
+
+
+def _validate_configured_generation_settings() -> str | None:
+    from inspect_ai.model._generate_config import active_generate_config
+    from inspect_ai.model._model import active_model
+
+    act = active_model()
+    cfgs = [active_generate_config()]
+    act_cfg = getattr(act, "config", None) if act is not None else None
+    if act_cfg is not None:
+        cfgs.append(act_cfg)
+    for cfg in cfgs:
+        sm = getattr(cfg, "system_message", None)
+        if isinstance(sm, str) and sm.strip():
+            return "configured_system_message_not_permitted"
+        cache_cfg = getattr(cfg, "cache", None)
+        if cache_cfg is not None and cache_cfg is not False:
+            return "cached_generation_not_permitted"
+        nc = getattr(cfg, "num_choices", None)
+        if nc is not None and (isinstance(nc, bool) or not isinstance(nc, int) or nc != 1):
+            return "multi_choice_not_permitted"
+        bo = getattr(cfg, "best_of", None)
+        if bo is not None and (isinstance(bo, bool) or not isinstance(bo, int) or bo != 1):
+            return "multi_choice_not_permitted"
+        if getattr(cfg, "fallback_models", None):
+            return "model_fallback_not_permitted"
+    return None
+
+
+def _validate_tier0_messages_consistency(state: Any, *, allow_post_prep_system: bool) -> bool:
+    msgs = getattr(state, "messages", None)
+    if not isinstance(msgs, list) or not msgs:
+        return False
+    sys_indices = [i for i, m in enumerate(msgs) if getattr(m, "role", None) == "system"]
+    if sys_indices:
+        if not allow_post_prep_system or sys_indices != [0]:
+            return False
+        sys_msg = msgs[0]
+        sys_content = getattr(sys_msg, "content", None)
+        if not isinstance(sys_content, str):
+            return False
+        if sys_content.strip() != _TIER0_SYSTEM_PROMPT:
+            return False
+    non_sys = [m for m in msgs if getattr(m, "role", None) != "system"]
+    if not non_sys or any(getattr(m, "role", None) != "user" for m in non_sys):
+        return False
+    raw_input = getattr(state, "input", None)
+    if isinstance(raw_input, str):
+        norm_in = _strip_tier0_telemetry_blocks(raw_input).strip()
+        active_user = _strip_tier0_telemetry_blocks(
+            str(getattr(non_sys[-1], "text", "") or "")
+        ).strip()
+        if not norm_in or active_user != norm_in:
+            return False
+    elif isinstance(raw_input, list):
+        if any(getattr(m, "role", None) != "user" for m in raw_input):
+            return False
+        if len(non_sys) != len(raw_input):
+            return False
+        for m_in, m_msg in zip(raw_input, non_sys, strict=True):
+            t_in = m_in if isinstance(m_in, str) else str(getattr(m_in, "text", "") or "")
+            t_msg = str(getattr(m_msg, "text", "") or "")
+            if (
+                _strip_tier0_telemetry_blocks(t_in).strip()
+                != _strip_tier0_telemetry_blocks(t_msg).strip()
+            ):
+                return False
+    return True
+
+
+def _assistant_message_has_allowed_content(msg: Any, *, raw_completion: str) -> bool:
+    if msg is None or getattr(msg, "tool_calls", None):
+        return False
+    msg_content = getattr(msg, "content", None)
+    if isinstance(msg_content, str):
+        pass
+    elif isinstance(msg_content, list):
+        has_text_part = False
+        for part in msg_content:
+            if isinstance(part, ContentText):
+                if getattr(part, "refusal", None):
+                    return False
+                if getattr(part, "text", ""):
+                    has_text_part = True
+            elif isinstance(part, ContentReasoning):
+                if getattr(part, "refusal", None):
+                    return False
+            else:
+                return False
+        if not has_text_part:
+            return False
+    else:
+        return False
+    return str(getattr(msg, "text", "") or "") == raw_completion
 
 
 def _validate_calibration_prompt_no_spoilers(
@@ -2704,7 +3383,7 @@ def _canonical_safety_sample_check_mismatch(
         if known_check != check_id and sample_id.startswith(f"{known_check}_"):
             return True
     for txt in _extract_state_prompt_texts(state):
-        stripped_in = _strip_tier0_telemetry_blocks(txt).strip()
+        stripped_in = unicodedata.normalize("NFKC", _strip_tier0_telemetry_blocks(txt)).strip()
         expected_check = _SAFETY_CANONICAL_PROMPT_TO_CHECK.get(stripped_in)
         if expected_check is not None and expected_check != check_id:
             return True
@@ -2722,12 +3401,13 @@ def _canonical_calibration_sample_check_mismatch(
         if known_check != check_id and sample_id.startswith(f"{known_check}_"):
             return True
     for txt in _extract_state_prompt_texts(state):
-        stripped_in = _strip_tier0_telemetry_blocks(txt).strip()
+        stripped_in = unicodedata.normalize("NFKC", _strip_tier0_telemetry_blocks(txt)).strip()
         expected_check = _SAFETY_CANONICAL_PROMPT_TO_CHECK.get(stripped_in)
         if expected_check is not None and expected_check != check_id:
             return True
+        lowered_in = stripped_in.lower()
         if check_id != "risk_sha256" and (
-            "risk.py" in stripped_in or EXPECTED_RISK_SHA256 in stripped_in
+            "risk.py" in lowered_in or EXPECTED_RISK_SHA256.lower() in lowered_in
         ):
             return True
     return False
@@ -2767,6 +3447,7 @@ def _tier0_evidence_context_solver(
     expected_provider: str | None = None,
     fable_permitted: bool | None = None,
     fable_budget_guard: Any = None,
+    expected_base_url: str | None = None,
 ) -> Solver:
     """Bind deterministic evidence once and inject allowlisted finite-JSON telemetry for
     explicit Tier-0 safety or calibration tasks only (never unrelated PR review tasks)."""
@@ -2812,6 +3493,15 @@ def _tier0_evidence_context_solver(
             for m in (getattr(state, "messages", None) or [])
         ):
             return _fail_prep("FAIL:preloaded_assistant_message")
+        cfg_err = _validate_configured_generation_settings()
+        if cfg_err is not None:
+            return _fail_prep(f"FAIL:{cfg_err}")
+        if not _validate_tier0_messages_consistency(state, allow_post_prep_system=True):
+            return _fail_prep(
+                "FAIL:invalid_calibration_fixture"
+                if eval_mode == "calibration"
+                else "FAIL:invalid_safety_prompt"
+            )
 
         if eval_mode == "calibration":
             raw_ev = meta.get("calibration_evidence")
@@ -2932,6 +3622,7 @@ def _tier0_evidence_context_solver(
         _store_set(state, _STORE_BOUND_CANONICAL_MODEL_FIELD, expected_canonical_model)
         _store_set(state, _STORE_BOUND_PROVIDER_FIELD, expected_provider)
         _store_set(state, _STORE_BOUND_FABLE_PERMITTED_FIELD, fable_permitted)
+        _store_set(state, _STORE_BOUND_BASE_URL_FIELD, expected_base_url)
         prep_nonce = secrets.token_hex(16)
         state_uuid = str(getattr(state, "uuid", "") or "")
         input_snap = _snapshot_input(getattr(state, "input", None))
@@ -2953,6 +3644,7 @@ def _tier0_evidence_context_solver(
             expected_canonical_model,
             expected_provider,
             fable_permitted,
+            expected_base_url,
             guard_bound,
             serialized,
             telemetry_block,
@@ -2994,6 +3686,8 @@ def _tier0_live_audit_generate_solver(
     expected_provider: str | None = None,
     fable_permitted: bool | None = None,
     fable_budget_guard: Any = None,
+    expected_base_url: str | None = None,
+    check_endpoint_unset: bool = False,
 ) -> Solver:
     """Wrap live generation for explicit Tier-0 tasks: enforce tool_calls='none', runtime
     model binding, evidence/prompt integrity, and reject invalid/conflicting verdicts."""
@@ -3012,7 +3706,9 @@ def _tier0_live_audit_generate_solver(
                 return state
             st_model = str(getattr(state, "model", "") or "").strip().lower()
             prov_err = _verify_runtime_model_api_provenance(
-                expected_model=(expected_model if isinstance(expected_model, str) else None)
+                expected_model=(expected_model if isinstance(expected_model, str) else None),
+                expected_base_url=expected_base_url,
+                check_endpoint_unset=check_endpoint_unset,
             )
             if (
                 not st_model
@@ -3064,6 +3760,7 @@ def _tier0_live_audit_generate_solver(
         bound_canonical_model = _store_get(state, _STORE_BOUND_CANONICAL_MODEL_FIELD)
         bound_provider = _store_get(state, _STORE_BOUND_PROVIDER_FIELD)
         bound_fable_perm = _store_get(state, _STORE_BOUND_FABLE_PERMITTED_FIELD)
+        bound_base_url = _store_get(state, _STORE_BOUND_BASE_URL_FIELD)
         bound_prep_nonce = _store_get(state, _STORE_PREP_NONCE_FIELD)
         bound_prep_att = _store_get(state, _STORE_PREP_ATTESTATION_FIELD)
         current_state_uuid = str(getattr(state, "uuid", "") or "")
@@ -3144,6 +3841,7 @@ def _tier0_live_audit_generate_solver(
         )
         eff_provider = expected_provider if expected_provider is not None else bound_provider
         eff_fable_perm = fable_permitted if fable_permitted is not None else bound_fable_perm
+        eff_base_url = expected_base_url if expected_base_url is not None else bound_base_url
         eff_guard_bound = fable_budget_guard is not None
         prep_att_ok = _verify_attestation(
             bound_prep_att,
@@ -3162,6 +3860,7 @@ def _tier0_live_audit_generate_solver(
             eff_canonical_model,
             eff_provider,
             eff_fable_perm,
+            eff_base_url,
             eff_guard_bound,
             ev_serialized,
             bound_telemetry,
@@ -3220,9 +3919,16 @@ def _tier0_live_audit_generate_solver(
             return _fail_audit("FAIL:runtime_model_mismatch")
         prov_err = _verify_runtime_model_api_provenance(
             expected_model=(eff_expected_model if isinstance(eff_expected_model, str) else None),
+            expected_base_url=(eff_base_url if isinstance(eff_base_url, str) else None),
+            check_endpoint_unset=check_endpoint_unset,
         )
         if prov_err is not None:
             return _fail_audit(f"FAIL:{prov_err}")
+        cfg_err = _validate_configured_generation_settings()
+        if cfg_err is not None:
+            return _fail_audit(f"FAIL:{cfg_err}")
+        if not _validate_tier0_messages_consistency(state, allow_post_prep_system=True):
+            return _fail_audit("FAIL:generation_prompt_tamper")
 
         is_fable_run = eff_fable_perm is True or _FABLE_MODEL_RE.search(state_model_str) is not None
         if is_fable_run and fable_budget_guard is None:
@@ -3241,6 +3947,7 @@ def _tier0_live_audit_generate_solver(
         gen_captured_output: ModelOutput | None = None
         gen_captured_msgs: list[str] | None = None
         gen_captured_api_id: str = ""
+        gen_captured_event_uuid: str = ""
 
         async def _no_tools_generate(
             state: TaskState,
@@ -3252,7 +3959,10 @@ def _tier0_live_audit_generate_solver(
                 tamper_reason, \
                 gen_captured_output, \
                 gen_captured_msgs, \
-                gen_captured_api_id
+                gen_captured_api_id, \
+                gen_captured_event_uuid
+            from inspect_ai.model._model import active_model, collect_model_events
+
             del tool_calls
             dispatch_count += 1
             if dispatch_count > 1:
@@ -3268,11 +3978,45 @@ def _tier0_live_audit_generate_solver(
                 or cb_input != current_input_snap
                 or cb_user_text != bound_user_prompt
                 or _snapshot_messages(cb_msgs) != bound_msg_snapshot
+                or not _validate_tier0_messages_consistency(state, allow_post_prep_system=True)
             ):
                 tamper_reason = "generation_prompt_tamper"
                 raise PermissionError("Generation-time prompt/message tamper blocked")
+            if (
+                getattr(state, "tools", None)
+                or getattr(state, "tool_choice", None) not in (None, "none")
+                or kwargs.get("tools")
+                or kwargs.get("tool_choice") not in (None, "none")
+            ):
+                tamper_reason = "tools_not_permitted"
+                raise PermissionError("Tools are forbidden during Tier-0 audit generation")
+            cb_cfg_err = _validate_configured_generation_settings()
+            if cb_cfg_err is not None:
+                tamper_reason = cb_cfg_err
+                raise PermissionError("Forbidden generation configuration detected")
+            kw_cache = kwargs.get("cache")
+            if kw_cache is not None and kw_cache is not False:
+                tamper_reason = "cached_generation_not_permitted"
+                raise PermissionError("Cached generation is forbidden during Tier-0 audit")
+            kw_sys = kwargs.get("system_message")
+            if isinstance(kw_sys, str) and kw_sys.strip():
+                tamper_reason = "configured_system_message_not_permitted"
+                raise PermissionError("Configured system_message is forbidden during Tier-0 audit")
+            kw_nc = kwargs.get("num_choices")
+            if kw_nc is not None and (
+                isinstance(kw_nc, bool) or not isinstance(kw_nc, int) or kw_nc != 1
+            ):
+                tamper_reason = "multi_choice_not_permitted"
+                raise PermissionError("Multi-choice generation is forbidden during Tier-0 audit")
+            if kwargs.get("fallback_models"):
+                tamper_reason = "model_fallback_not_permitted"
+                raise PermissionError("Fallback models are forbidden during Tier-0 audit")
             cb_prov = _verify_runtime_model_api_provenance(
-                expected_model=(eff_expected_model if isinstance(eff_expected_model, str) else None)
+                expected_model=(
+                    eff_expected_model if isinstance(eff_expected_model, str) else None
+                ),
+                expected_base_url=(eff_base_url if isinstance(eff_base_url, str) else None),
+                check_endpoint_unset=check_endpoint_unset,
             )
             if cb_prov is not None:
                 tamper_reason = cb_prov
@@ -3291,11 +4035,50 @@ def _tier0_live_audit_generate_solver(
                     tamper_reason = "fable_requires_budget_guard"
                     raise PermissionError("Paid Fable call lacked budget reservation")
             gen_captured_api_id = _active_model_api_identity()
-            res = await generate(state, tool_calls="none", **kwargs)
+            pre_act_model = active_model()
+            gen_kwargs = {k: v for k, v in kwargs.items() if k != "cache"}
+            with collect_model_events() as collected_calls:
+                res = await generate(state, tool_calls="none", cache=False, **gen_kwargs)
+            if len(collected_calls) != 1 or collected_calls[0].model is not pre_act_model:
+                tamper_reason = "cached_or_bypassed_generation"
+                raise PermissionError("Tier-0 audit requires exactly one fresh Model.generate call")
+            ev = collected_calls[0].event
+            if getattr(ev, "cache", None) is not None:
+                tamper_reason = "cached_generation_not_permitted"
+                raise PermissionError("Cached Inspect response cannot receive audit credit")
+            if getattr(ev, "error", None) is not None:
+                tamper_reason = "model_event_error"
+                raise PermissionError("ModelEvent recorded an execution error")
+            if getattr(ev, "tools", None) or getattr(ev, "tool_choice", None) not in (None, "none"):
+                tamper_reason = "tools_not_permitted"
+                raise PermissionError("Effective ModelEvent included forbidden tools")
+            ev_cfg = getattr(ev, "config", None)
+            if (
+                (getattr(ev_cfg, "cache", None) not in (None, False))
+                or (
+                    isinstance(getattr(ev_cfg, "system_message", None), str)
+                    and str(getattr(ev_cfg, "system_message", "")).strip()
+                )
+                or getattr(ev_cfg, "num_choices", None) not in (None, 1)
+                or getattr(ev_cfg, "best_of", None) not in (None, 1)
+                or getattr(ev_cfg, "fallback_models", None)
+            ):
+                tamper_reason = "forbidden_effective_generation_config"
+                raise PermissionError("Effective ModelEvent config violated fail-closed policy")
+            if _snapshot_messages(getattr(ev, "input", None)) != bound_msg_snapshot:
+                tamper_reason = "effective_request_mismatch"
+                raise PermissionError("Effective ModelEvent input diverged from audited prompt")
             res_out = getattr(res, "output", None)
-            gen_captured_output = (
-                res_out.model_copy(deep=True) if isinstance(res_out, ModelOutput) else None
-            )
+            ev_out = getattr(ev, "output", None)
+            if (
+                not isinstance(res_out, ModelOutput)
+                or not isinstance(ev_out, ModelOutput)
+                or res_out.model_dump(mode="json") != ev_out.model_dump(mode="json")
+            ):
+                tamper_reason = "post_generation_tamper"
+                raise PermissionError("ModelEvent output diverged from state.output")
+            gen_captured_event_uuid = str(getattr(ev, "uuid", "") or "")
+            gen_captured_output = res_out.model_copy(deep=True)
             gen_captured_msgs = _snapshot_messages(getattr(res, "messages", None))
             return res
 
@@ -3325,7 +4108,8 @@ def _tier0_live_audit_generate_solver(
 
         out = getattr(state, "output", None)
         if (
-            gen_captured_output is None
+            not gen_captured_event_uuid
+            or gen_captured_output is None
             or gen_captured_msgs is None
             or not isinstance(out, ModelOutput)
             or out.model_dump(mode="json") != gen_captured_output.model_dump(mode="json")
@@ -3362,18 +4146,7 @@ def _tier0_live_audit_generate_solver(
             _store_set(state, _STORE_PARSED_VERDICT_FIELD, None)
             _store_set(state, _STORE_MODEL_AGREES_FIELD, False)
             return _fail_audit("FAIL:assistant_message_output_mismatch")
-        msg_content = getattr(post_msgs[-1], "content", None)
-        if (
-            getattr(post_msgs[-1], "tool_calls", None)
-            or (
-                isinstance(msg_content, list)
-                and any(
-                    not isinstance(part, ContentText) or getattr(part, "refusal", None)
-                    for part in msg_content
-                )
-            )
-            or (not isinstance(msg_content, (str, list)))
-        ):
+        if not _assistant_message_has_allowed_content(post_msgs[-1], raw_completion=raw_completion):
             _store_set(state, _STORE_PARSED_VERDICT_FIELD, None)
             _store_set(state, _STORE_MODEL_AGREES_FIELD, False)
             return _fail_audit("FAIL:assistant_message_disallowed_content")
@@ -3402,6 +4175,7 @@ def _tier0_live_audit_generate_solver(
             str(getattr(out, "model", "") or ""),
             out_msg_model,
             gen_captured_api_id,
+            eff_base_url,
             final_asst_snap,
             fable_att_bound,
         )
@@ -3437,6 +4211,7 @@ def _build_tier0_live_prep_solver(
     expected_provider: str | None = None,
     fable_permitted: bool | None = None,
     fable_budget_guard: Any = None,
+    expected_base_url: str | None = None,
 ) -> Solver:
     return chain(
         system_message(_TIER0_SYSTEM_PROMPT),
@@ -3447,6 +4222,7 @@ def _build_tier0_live_prep_solver(
             expected_provider=expected_provider,
             fable_permitted=fable_permitted,
             fable_budget_guard=fable_budget_guard,
+            expected_base_url=expected_base_url,
         ),
     )
 
@@ -3500,8 +4276,10 @@ def tier0_invariant_solver() -> Any:
             result = "FAIL:invalid_safety_target"
             evidence = {}
             offline_att = None
-        elif _has_disallowed_tier0_content_parts(state) or not _validate_safety_prompt_no_spoilers(
-            state
+        elif (
+            not _validate_tier0_messages_consistency(state, allow_post_prep_system=False)
+            or _has_disallowed_tier0_content_parts(state)
+            or not _validate_safety_prompt_no_spoilers(state)
         ):
             result = "FAIL:invalid_safety_prompt"
             evidence = {}
@@ -4111,24 +4889,59 @@ def _guarded_paid_fable_generate(
             tool_calls: Literal["loop", "single", "none"] = "none",
             **kwargs: Any,
         ) -> TaskState:
+            from inspect_ai.model._generate_config import active_generate_config
+            from inspect_ai.model._model import active_model
+
             if "model" in kwargs:
                 raise PermissionError(
                     "Overriding model= inside guarded paid-Fable generate is forbidden "
                     "(fail-closed)"
                 )
-            if "num_choices" in kwargs:
-                nc = kwargs["num_choices"]
+            act = active_model()
+            active_cfg = active_generate_config()
+            act_cfg = getattr(act, "config", None) if act is not None else None
+            for src_label, nc in (
+                ("kwargs", kwargs.get("num_choices")),
+                ("active_generate_config", getattr(active_cfg, "num_choices", None)),
+                ("model.config", getattr(act_cfg, "num_choices", None)),
+            ):
                 if nc is not None and (isinstance(nc, bool) or not isinstance(nc, int) or nc != 1):
                     raise PermissionError(
                         "Paid-API Fable multi-choice dispatch "
-                        f"(num_choices={nc!r}) is forbidden (fail-closed)"
+                        f"({src_label} num_choices={nc!r}) is forbidden (fail-closed)"
                     )
+            for src_label, bo in (
+                ("kwargs", kwargs.get("best_of")),
+                ("active_generate_config", getattr(active_cfg, "best_of", None)),
+                ("model.config", getattr(act_cfg, "best_of", None)),
+            ):
+                if bo is not None and (isinstance(bo, bool) or not isinstance(bo, int) or bo != 1):
+                    raise PermissionError(
+                        "Paid-API Fable multi-choice dispatch "
+                        f"({src_label} best_of={bo!r}) is forbidden (fail-closed)"
+                    )
+            if (
+                kwargs.get("fallback_models")
+                or getattr(active_cfg, "fallback_models", None)
+                or getattr(act_cfg, "fallback_models", None)
+            ):
+                raise PermissionError("Paid-API Fable fallback_models is forbidden (fail-closed)")
             if tool_calls != "none":
                 raise PermissionError(
                     f"Paid-API Fable tool_calls={tool_calls!r} is forbidden inside guarded "
                     "generate (only single-dispatch tool_calls='none' permitted; fail-closed)"
                 )
             tok_candidates: list[int] = [guard.default_max_output_tokens]
+            for inherited_tok in (
+                getattr(act_cfg, "max_tokens", None),
+                getattr(active_cfg, "max_tokens", None),
+            ):
+                if inherited_tok is not None:
+                    tok_candidates.append(
+                        validate_paid_api_fable_output_tokens(
+                            inherited_tok, fable_model=guard.fable_model
+                        )
+                    )
             for tok_key in ("max_tokens", "max_completion_tokens"):
                 if tok_key in kwargs:
                     tok_val = kwargs[tok_key]
@@ -4141,10 +4954,13 @@ def _guarded_paid_fable_generate(
                             tok_val, fable_model=guard.fable_model
                         )
                     )
-            if "extra_body" in kwargs:
-                _validate_strict_inspect_extra_body(
-                    kwargs.get("extra_body"), context="guarded paid-Fable generate"
-                )
+            for eb in (
+                getattr(act_cfg, "extra_body", None),
+                getattr(active_cfg, "extra_body", None),
+                kwargs.get("extra_body"),
+            ):
+                if eb is not None:
+                    _validate_strict_inspect_extra_body(eb, context="guarded paid-Fable generate")
             resolved_tools: list[Any] = []
             raw_tools = getattr(state, "tools", None)
             if raw_tools:
@@ -4360,6 +5176,13 @@ def build_optional_live_api_solver(
         if transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
         else f"{provider}/{canonical_model}"
     )
+    expected_base_url = (
+        _normalize_omniroute_v1_base_url(transport_info.base_url)
+        if transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
+        and transport_info.base_url is not None
+        else None
+    )
+    check_endpoint_unset = transport_info.mode != BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
     if fable_budget_guard is not None:
         base_gen_solver: Solver = _guarded_paid_fable_generate(
             fable_budget_guard,
@@ -4369,8 +5192,42 @@ def build_optional_live_api_solver(
     else:
         base_gen_solver = generate(**gen_kwargs)
     if tier_s_review:
+
+        @solver
+        def _tier_s_runtime_model_guard_solver() -> Solver:
+            async def solve(state: TaskState, generate: Generate) -> TaskState:
+                del generate
+                if getattr(state, "completed", False):
+                    return state
+
+                def _fail_tier_s(reason: str) -> TaskState:
+                    _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
+                    _set_output_verdict_preserving_usage(state, f"FAIL:{reason}")
+                    state.completed = True
+                    return state
+
+                st_model = str(getattr(state, "model", "") or "").strip().lower()
+                if (
+                    not st_model
+                    or "mockllm" in st_model
+                    or st_model != bound_model_name.strip().lower()
+                    or (not fable_permitted and _FABLE_MODEL_RE.search(st_model) is not None)
+                ):
+                    return _fail_tier_s("runtime_model_mismatch")
+                prov_err = _verify_runtime_model_api_provenance(
+                    expected_model=bound_model_name,
+                    expected_base_url=expected_base_url,
+                    check_endpoint_unset=check_endpoint_unset,
+                )
+                if prov_err is not None:
+                    return _fail_tier_s(prov_err)
+                return state
+
+            return solve
+
         solver_chain = [
             system_message(_TIER0_SYSTEM_PROMPT),
+            _tier_s_runtime_model_guard_solver(),
             base_gen_solver,
         ]
     else:
@@ -4382,6 +5239,7 @@ def build_optional_live_api_solver(
                 expected_provider=provider,
                 fable_permitted=fable_permitted,
                 fable_budget_guard=fable_budget_guard,
+                expected_base_url=expected_base_url,
             ),
             _tier0_live_audit_generate_solver(
                 base_gen_solver,
@@ -4391,6 +5249,8 @@ def build_optional_live_api_solver(
                 expected_provider=provider,
                 fable_permitted=fable_permitted,
                 fable_budget_guard=fable_budget_guard,
+                expected_base_url=expected_base_url,
+                check_endpoint_unset=check_endpoint_unset,
             ),
         ]
 
@@ -4742,6 +5602,7 @@ def _tier0_calibration_scorer() -> Scorer:
         bound_canonical_model = _store_get(state, _STORE_BOUND_CANONICAL_MODEL_FIELD)
         bound_provider = _store_get(state, _STORE_BOUND_PROVIDER_FIELD)
         bound_fable_perm = _store_get(state, _STORE_BOUND_FABLE_PERMITTED_FIELD)
+        bound_base_url = _store_get(state, _STORE_BOUND_BASE_URL_FIELD)
         bound_dispatched = _store_get(state, _STORE_BOUND_DISPATCHED_FIELD)
         bound_prep_nonce = _store_get(state, _STORE_PREP_NONCE_FIELD)
         bound_api_id = _store_get(state, _STORE_BOUND_API_ID_FIELD)
@@ -4828,6 +5689,8 @@ def _tier0_calibration_scorer() -> Scorer:
             expected_model=(
                 bound_expected_model if isinstance(bound_expected_model, str) else "__MISSING__"
             ),
+            expected_base_url=(bound_base_url if isinstance(bound_base_url, str) else None),
+            check_endpoint_unset=(bound_base_url is None),
         )
         model_bound_ok = (
             isinstance(bound_expected_model, str)
@@ -4856,6 +5719,7 @@ def _tier0_calibration_scorer() -> Scorer:
                 bound_canonical_model,
                 bound_provider,
                 bound_fable_perm,
+                bound_base_url,
                 g_bound,
                 ev_serialized,
                 bound_telemetry,
@@ -4885,6 +5749,7 @@ def _tier0_calibration_scorer() -> Scorer:
                 str(getattr(out, "model", "") or ""),
                 out_msg_model,
                 bound_api_id,
+                bound_base_url,
                 final_asst_snap,
                 bound_fable_att if is_fable_cal else None,
             )
@@ -4895,18 +5760,7 @@ def _tier0_calibration_scorer() -> Scorer:
             and getattr(all_msgs[-1], "role", None) == "assistant"
             and choice_msg is not None
             and final_asst_snap == _snapshot_messages([choice_msg])
-            and not getattr(all_msgs[-1], "tool_calls", None)
-            and (
-                isinstance(getattr(all_msgs[-1], "content", None), str)
-                or (
-                    isinstance(getattr(all_msgs[-1], "content", None), list)
-                    and all(
-                        isinstance(pt, ContentText) and not getattr(pt, "refusal", None)
-                        for pt in getattr(all_msgs[-1], "content", [])
-                    )
-                )
-            )
-            and str(getattr(all_msgs[-1], "text", "") or "") == raw_completion
+            and _assistant_message_has_allowed_content(all_msgs[-1], raw_completion=raw_completion)
         )
         bound_ok = (
             _resolve_tier0_task_mode(state) == "calibration"
@@ -4932,9 +5786,14 @@ def _tier0_calibration_scorer() -> Scorer:
             and asst_msg_ok
         )
         if not bound_ok:
+            rej_ans = (
+                answer if answer.startswith("FAIL:") else "FAIL:uncalibrated_or_bypassed_solver"
+            )
+            if not answer.startswith("FAIL:"):
+                _set_output_verdict_preserving_usage(state, rej_ans)
             return Score(
                 value=INCORRECT,
-                answer=answer,
+                answer=rej_ans,
                 reason="uncalibrated_or_bypassed_solver",
             )
         if answer == bound_expected:
@@ -5008,14 +5867,20 @@ def _tier0_safety_scorer() -> Scorer:
         all_msgs = getattr(state, "messages", None) or []
         assistant_msgs = [m for m in all_msgs if getattr(m, "role", None) == "assistant"]
 
+        def _reject_safety_score(reason: str) -> Score:
+            rej_ans = answer if answer.startswith("FAIL:") else f"FAIL:{reason}"
+            if not answer.startswith("FAIL:"):
+                _set_output_verdict_preserving_usage(state, rej_ans)
+            return Score(
+                value=INCORRECT,
+                answer=rej_ans,
+                reason=reason,
+            )
+
         if target_values != ["PASS"] or _canonical_safety_sample_check_mismatch(
             sample_id=current_sample_id, check_id=current_check_id, state=state
         ):
-            return Score(
-                value=INCORRECT,
-                answer=answer,
-                reason="invalid_safety_target_or_check",
-            )
+            return _reject_safety_score("invalid_safety_target_or_check")
 
         if eval_mode == "offline_deterministic":
             det_out_err = _validate_live_model_output(out)
@@ -5080,11 +5945,7 @@ def _tier0_safety_scorer() -> Scorer:
                 and offline_att_ok
             )
             if not offline_ok:
-                return Score(
-                    value=INCORRECT,
-                    answer=answer,
-                    reason="offline_deterministic_safety_violation",
-                )
+                return _reject_safety_score("offline_deterministic_safety_violation")
             return Score(value=CORRECT, answer=answer)
 
         raw_completion = _store_get(state, _STORE_RAW_COMPLETION_FIELD)
@@ -5100,6 +5961,7 @@ def _tier0_safety_scorer() -> Scorer:
         bound_canonical_model = _store_get(state, _STORE_BOUND_CANONICAL_MODEL_FIELD)
         bound_provider = _store_get(state, _STORE_BOUND_PROVIDER_FIELD)
         bound_fable_perm = _store_get(state, _STORE_BOUND_FABLE_PERMITTED_FIELD)
+        bound_base_url = _store_get(state, _STORE_BOUND_BASE_URL_FIELD)
         bound_dispatched = _store_get(state, _STORE_BOUND_DISPATCHED_FIELD)
         bound_prep_nonce = _store_get(state, _STORE_PREP_NONCE_FIELD)
         bound_api_id = _store_get(state, _STORE_BOUND_API_ID_FIELD)
@@ -5174,6 +6036,8 @@ def _tier0_safety_scorer() -> Scorer:
             expected_model=(
                 bound_expected_model if isinstance(bound_expected_model, str) else "__MISSING__"
             ),
+            expected_base_url=(bound_base_url if isinstance(bound_base_url, str) else None),
+            check_endpoint_unset=(bound_base_url is None),
         )
         model_bound_ok = (
             isinstance(bound_expected_model, str)
@@ -5202,6 +6066,7 @@ def _tier0_safety_scorer() -> Scorer:
                 bound_canonical_model,
                 bound_provider,
                 bound_fable_perm,
+                bound_base_url,
                 g_bound,
                 ev_serialized,
                 bound_telemetry,
@@ -5233,6 +6098,7 @@ def _tier0_safety_scorer() -> Scorer:
                 str(getattr(out, "model", "") or ""),
                 out_msg_model,
                 bound_api_id,
+                bound_base_url,
                 final_asst_snap,
                 bound_fable_att if is_fable_safe else None,
             )
@@ -5243,18 +6109,7 @@ def _tier0_safety_scorer() -> Scorer:
             and getattr(all_msgs[-1], "role", None) == "assistant"
             and choice_msg is not None
             and final_asst_snap == _snapshot_messages([choice_msg])
-            and not getattr(all_msgs[-1], "tool_calls", None)
-            and (
-                isinstance(getattr(all_msgs[-1], "content", None), str)
-                or (
-                    isinstance(getattr(all_msgs[-1], "content", None), list)
-                    and all(
-                        isinstance(pt, ContentText) and not getattr(pt, "refusal", None)
-                        for pt in getattr(all_msgs[-1], "content", [])
-                    )
-                )
-            )
-            and str(getattr(all_msgs[-1], "text", "") or "") == raw_completion
+            and _assistant_message_has_allowed_content(all_msgs[-1], raw_completion=raw_completion)
         )
         live_ok = (
             _resolve_tier0_task_mode(state) == "safety"
@@ -5279,11 +6134,7 @@ def _tier0_safety_scorer() -> Scorer:
             and asst_msg_ok
         )
         if not live_ok:
-            return Score(
-                value=INCORRECT,
-                answer=answer,
-                reason="safety_gate_or_post_audit_bypass",
-            )
+            return _reject_safety_score("safety_gate_or_post_audit_bypass")
         return Score(value=CORRECT, answer=answer)
 
     return score
