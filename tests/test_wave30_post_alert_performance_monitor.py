@@ -16,6 +16,7 @@ import duckdb
 import polars as pl
 import pytest
 
+from tier0_sota.tv import post_alert_performance_monitor as pam
 from tier0_sota.tv.post_alert_performance_monitor import (
     DEFAULT_FORWARD_SNAPSHOTS_FILENAME,
     DEFAULT_MIN_OPTUNA_USABLE_ALERTS,
@@ -1618,7 +1619,9 @@ def test_ratchet_stop_locks_profit_after_t2_reversal_and_widen_noise_signal() ->
     assert sig_w["recommended_confirm_window_adjustment"]["recommended_track2_confirm_sec"] == 83
 
 
-def test_forward_snapshots_file_and_archived_parquet_dedup_vs_collision(tmp_path: Path) -> None:
+def test_forward_snapshots_file_and_archived_parquet_dedup_vs_collision(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """P1-10: Exact duplicates deduplicate cleanly while colliding alert_ids are preserved."""
     manifest_dir = tmp_path / "manifests"
     pack_dir = manifest_dir / "tv_sota_pack"
@@ -2078,6 +2081,89 @@ def test_forward_snapshots_file_and_archived_parquet_dedup_vs_collision(tmp_path
         "TRUE_EARLY_META_TREND",
         "EXTENDED_ENTRY_WINNER",
     }
+
+    # W77 ocr Fix 1: 16-digit microsecond epochs can never masquerade as nanoseconds.
+    ns_eval = 1797519600000000000  # 2026-12-17T15:00:00Z
+    eval_expected = datetime(2026, 12, 17, 15, 0, 0, tzinfo=UTC)
+    for us_like in (ns_eval // 1_000, 999_999_999_999_999_999):
+        with pytest.raises(CausalGuardViolationError, match="nanosecond"):
+            pam._parse_exact_utc_dt_and_ns(us_like, field_name="eval_ts_utc")
+        with pytest.raises(CausalGuardViolationError, match="nanosecond"):
+            pam._parse_exact_utc_dt_and_ns(None, field_name="eval_ts_utc", explicit_ns=us_like)
+    with pytest.raises(CausalGuardViolationError):
+        append_forward_snapshot_records(
+            records=[{"symbol": "NVDA", "eval_ts_ns": ns_eval // 1_000, "price": "136.5"}],
+            out_path=tmp_path / "us_epoch_probe.jsonl",
+        )
+    assert not (tmp_path / "us_epoch_probe.jsonl").exists()
+
+    # W77 ocr Fix 2: O_NOFOLLOW reader opens the expanded path, never a literal "~".
+    home_probe = tmp_path / "home_probe"
+    home_probe.mkdir()
+    (home_probe / "tilde.json").write_bytes(b"[]")
+    with monkeypatch.context() as mp:
+        mp.setenv("HOME", str(home_probe))
+        tilde_bytes = pam._read_regular_file_bytes_nofollow(
+            Path("~/tilde.json"), field_name="tilde_probe"
+        )
+    assert tilde_bytes == b"[]"
+
+    # W77 ocr Fix 3: eval_ts_ns / bar_open_ts_ns / int-ns rows route through the exact parser.
+    ns_only_jsonl = tmp_path / "ns_only_fields.jsonl"
+    ns_only_rows: list[dict[str, Any]] = [
+        {"symbol": "NVDA", "eval_ts_ns": ns_eval + 7, "price": "140.10"},
+        {"symbol": "NVDA", "eval_ts_utc": ns_eval, "price": "140.20"},
+        {
+            "symbol": "NVDA",
+            "eval_ts_utc": "2026-12-17T15:00:00Z",
+            "bar_open_ts_ns": ns_eval - 300 * 1_000_000_000,
+            "open": "139.00",
+            "high": "140.50",
+            "low": "138.90",
+            "price": "140.30",
+        },
+        {"symbol": "NVDA", "eval_ts_utc": ns_eval // 1_000_000, "price": "140.40"},
+        {"symbol": "NVDA", "eval_ts_ns": ns_eval // 1_000, "price": "140.50"},
+    ]
+    ns_only_jsonl.write_text("".join(json.dumps(r) + "\n" for r in ns_only_rows), encoding="utf-8")
+    ns_snaps, ns_meta = pam._load_forward_snapshots_with_meta(ns_only_jsonl)
+    assert ns_meta["snapshots_loaded"] == 3 and ns_meta["skipped_malformed_rows"] == 2
+    assert [s.eval_ts_utc for s in ns_snaps] == [eval_expected] * 3
+    assert ns_snaps[0].bar_open_ts_utc is None
+    assert ns_snaps[2].bar_open_ts_utc == eval_expected - timedelta(minutes=5)
+
+    # W77 ocr Fix 4: multi-line JSONL on stdin (first char "{") parses line-by-line fail-closed.
+    stdin_out = tmp_path / "stdin_forward_snapshots.jsonl"
+    stdin_jsonl = "".join(
+        json.dumps(r) + "\n"
+        for r in (
+            {"symbol": "NVDA", "eval_ts_ns": ns_eval, "price": "140.60", "source": "alpaca_sip"},
+            {"symbol": "LIME", "eval_ts_utc": "2026-12-17T15:00:00Z", "price": "16.90"},
+        )
+    )
+    stdin_cmd = [
+        sys.executable,
+        "-O",
+        "-m",
+        "tier0_sota.tv.post_alert_performance_monitor",
+        "--write-forward-snapshots",
+        str(stdin_out),
+    ]
+    proc_stdin = subprocess.run(
+        stdin_cmd, input=stdin_jsonl, capture_output=True, text=True, check=False, env=env
+    )
+    assert proc_stdin.returncode == 0, proc_stdin.stderr
+    assert json.loads(proc_stdin.stdout)["written_count"] == 2
+    for bad_stdin, bad_match in (
+        (stdin_jsonl + "{not json}\n", "malformed JSON"),
+        (stdin_jsonl + "[1, 2]\n", "must be a JSON object"),
+        ("42", "JSON object, array"),
+    ):
+        proc_bad = subprocess.run(
+            stdin_cmd, input=bad_stdin, capture_output=True, text=True, check=False, env=env
+        )
+        assert proc_bad.returncode != 0 and bad_match in proc_bad.stderr, proc_bad.stderr
+    assert len(stdin_out.read_text(encoding="utf-8").splitlines()) == 2
 
 
 def test_movers_manifest_deduplicates_symbol_and_blocks_post_alert_context(tmp_path: Path) -> None:
