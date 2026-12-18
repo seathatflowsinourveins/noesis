@@ -414,6 +414,16 @@ def test_empty_missing_and_corrupt_manifests_fail_closed_gracefully(tmp_path: Pa
     assert snap_alert.safety.unprotected_shares_count == 5
     assert snap_alert.safety.all_shares_protected is False
 
+    # Case D (Wave 82): fold fail-closed companion, catalog & scoreboard checks
+    # into this node_id to preserve Mode B .test_durations bijection.
+    w82_companion_dir = tmp_path / "w82_cockpit_01"
+    w82_catalog_dir = tmp_path / "w82_cockpit_02"
+    w82_companion_dir.mkdir(parents=True, exist_ok=True)
+    w82_catalog_dir.mkdir(parents=True, exist_ok=True)
+    _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(w82_companion_dir)
+    _assert_w82_tv_upstream_catalog_fail_closed_with_explicit_repo_root(w82_catalog_dir)
+    _assert_w82_retirement_scoreboard_per_metric_ceilings_and_dynamic_alert_delta()
+
 
 def test_side_normalization_buy_sell_short_stop_and_fail_closed_unknown() -> None:
     """P0-1 regression: SELL->SHORT (stop ABOVE entry), BUY->LONG, unknown fails closed."""
@@ -973,7 +983,7 @@ def test_tab5_midpoint_shadow_json_duckdb_and_corrupt_fail_closed(tmp_path: Path
     )
 
 
-def test_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path: Path) -> None:
+def _assert_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path: Path) -> None:
     """W81-OCR-COCKPIT-01: missing/corrupt companion or upstream-map fails closed (AUDIT_DRIFT)."""
     audited_surfaces = (
         "Pine v6 Companion LOC",
@@ -1029,7 +1039,7 @@ def test_w82_fail_closed_pine_companion_summary_missing_and_corrupt(tmp_path: Pa
     assert cockpit.load_pine_companion_summary(ta10_only_repo).passes_v2_contract is False
 
 
-def test_w82_tv_upstream_catalog_fail_closed_with_explicit_repo_root(tmp_path: Path) -> None:
+def _assert_w82_tv_upstream_catalog_fail_closed_with_explicit_repo_root(tmp_path: Path) -> None:
     """W81-OCR-COCKPIT-02: explicit repo_root fails closed on missing/invalid upstream-map.toml."""
     gated_libs = ("TradingView/ta", "TradingView/RelativeValue", "PineCoders/Time")
 
@@ -1086,7 +1096,7 @@ def test_w82_tv_upstream_catalog_fail_closed_with_explicit_repo_root(tmp_path: P
     assert diff_ta10_by_lib["TradingView/RelativeValue"]["current_pin"] == "Indirect via ta/10"
 
 
-def test_w82_retirement_scoreboard_per_metric_ceilings_and_dynamic_alert_delta() -> None:
+def _assert_w82_retirement_scoreboard_per_metric_ceilings_and_dynamic_alert_delta() -> None:
     """W81-OCR-COCKPIT-03: scoreboard rows enforce passes_v2_contract, ceilings & dynamic ac %."""
     audited_surfaces = (
         "Pine v6 Companion LOC",
