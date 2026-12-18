@@ -2,9 +2,9 @@
 
 Sole AAIF SSOT (8 runtimes: CLAUDE.md->@AGENTS.md, AGY/Codex/Gemini/OpenCode/Orca/omp/pi; docs/AGENT_HARNESS_RUNBOOK.md); AGY-only non-authoritative companion: .agents/rules/project-charter.md.
 
-- **Autonomy/PR:** Upstream Convergence governs; owner-only: login/2FA, live orders, card, restarts, attended window; PR-only main (worktrees, not ~/noesis); hold on real failure.
+- **Autonomy/PR:** Upstream Convergence governs; owner-only: login/2FA, live orders, card, restarts, attended window; PR-only main (worktrees); hold on real failure.
 - **Safety (sim/paper/live):** Sim==Paper==Live <= 2026-10-15; risk.py ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847; live_execution_enabled=False; live E2E stage: scanner entries 1 share, sizing flags off; live IBKR ports unwired; unprotected_shares_count == 0; 127.0.0.1, USD 25, gitleaks, pass+reject.
 - **Scarcity (1,000 RPM, Capital Utilization):** ADR-0041 24/5 movers, 1m/5m/15m/1h/1D MTF, leverage.
 - **Auth/Core (One tool/job, Delete-to-Add):** Native auth (AGY, Codex/Claude/Pi); banked-API SDKs (meter cost; OAuth off gateway); Orca + staged Pydantic AI/DBOS; Promptfoo/Inspect AI/DSPy+GEPA; OTel/MLflow/Inspect View; Bifrost optional; 0 overlaps.
-- **Substance>Name (REVIEW.md §8):** Enact clean upstream substance—leading signals, unobstructed 2-pane UI (read_file pixel audit), 0 bespoke shims; never name-only SOTA.
+- **Substance>Name & Zero-Self-Invention (REVIEW.md §5/§8):** Upstream substance, 2-pane UI (read_file audit), 0 shims; upstream-map.toml provenance+ADR before merge; 0 unreferenced custom scripts.
 - **SSOT/Verify:** PHILOSOPHY_COMPOUNDING_MANIFEST.json, LLM_HARNESS_MANIFEST.json, ARCHITECTURE_MANIFEST.json (scripts/sync_manifest.py), SOTA_STARRED_AND_BEYOND_MANIFEST.json, upstream-map.toml, docs/adr/ADR-*.md; ruff/ty/deptry/ast-grep/z3/zizmor/trivy; 0 hooks; just check & prek run --all-files.
