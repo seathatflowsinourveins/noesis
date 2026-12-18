@@ -764,6 +764,21 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     assert "-eq 200" in ps1_txt and "-MaximumRedirection 0" in ps1_txt
     assert "http://127.0.0.1:18080/dashboard" in ps1_txt
     assert "http://127.0.0.1:19090/-/ready" in ps1_txt
+    loc_fn_m = re.search(
+        r"function Invoke-PortalProbes\s*\{(.*?)^\}",
+        ps1_txt,
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    assert loc_fn_m is not None
+    assert "http://127.0.0.1:16900/widgets.json" in loc_fn_m.group(1)
+    assert "widgets=$obbWidgets widgets_http=$obbCode" in loc_fn_m.group(1)
+    loc_catch_m = re.search(
+        r"\}\s*catch\s*\{(.*?^\s{8}\})",
+        loc_fn_m.group(1),
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    assert loc_catch_m is not None
+    assert "$ok = $false" in loc_catch_m.group(1) and "$ok = $true" not in loc_catch_m.group(1)
     ext_fn_m = re.search(
         r"function Invoke-ExtendedPortalProbes\s*\{(.*?)^\}",
         ps1_txt,
@@ -1001,9 +1016,15 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         'pa1.get("inventory_checked_at_utc")',
         'require_zero_int(pa1.get("reconcile_faults")',
         'live_doc.get("paper_only") is not False',
+        'live_cov_doc.get("environment") != "LIVE"',
         'live_cov_doc.get("paper_only") is not False',
+        'pa1_lane_doc.get("paper_only") is not True',
+        'live_sum.get("present") is not True',
+        'ibkr_doc.get("worker_active") is not True',
+        'ibkr_doc.get("native_submitter_wired") is not True',
         'ibkr_doc.get("heartbeat_utc")',
         'ibkr_doc.get("probe_checked_at_utc")',
+        'ibkr_doc.get("worker_heartbeat_utc")',
         (
             'select(.Name == "/docker-grafana-1") | '
             '(.State.Status == "running") and (.State.Health.Status == "healthy")'
@@ -1024,6 +1045,408 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     assert not re.search(r"(?m)^\s*!\s+grep\b", runbook_active_code)
     assert not BANNED_IMPORT_RE.search(rollout_runbook)
     assert not LIVE_ENABLE_RE.search(rollout_runbook)
+
+    # Executable positive & negative fixture checks against extracted Step 5 custody validator
+    import hashlib
+    import tempfile
+    from datetime import UTC, datetime, timedelta
+
+    step5_py_m = re.search(
+        r'python3 -I -S - "\$snap_dir" "\$TARGET_SHA" "\$ROLLOUT_START_UTC" <<\'PY\'\n'
+        r"(.*?)^PY$",
+        rollout_blocks := "\n".join(runbook_blocks),
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    assert step5_py_m is not None
+    step5_validator_src = step5_py_m.group(1)
+    with tempfile.TemporaryDirectory() as td_raw:
+        td = Path(td_raw)
+        now_dt = datetime.now(UTC)
+        now_iso = now_dt.isoformat()
+        start_iso = (now_dt - timedelta(seconds=30)).isoformat()
+        target_sha = "a" * 40
+        script_bytes = (REPO_ROOT / "scripts" / "preflight_resume.sh").read_bytes()
+        (td / "preflight_resume.sh").write_bytes(script_bytes)
+        script_sha = hashlib.sha256(script_bytes).hexdigest()
+        expected_portal_rows = [
+            {"name": "xerj", "url": "http://127.0.0.1:19200/", "ok": True, "status_code": 200},
+            {"name": "zensical", "url": "http://127.0.0.1:18010/", "ok": True, "status_code": 200},
+            {"name": "mlflow", "url": "http://127.0.0.1:15000/", "ok": True, "status_code": 200},
+            {"name": "dagster", "url": "http://127.0.0.1:13000/", "ok": True, "status_code": 200},
+            {
+                "name": "optuna-dashboard",
+                "url": "http://127.0.0.1:18080/dashboard",
+                "ok": True,
+                "status_code": 200,
+            },
+            {
+                "name": "inspect-view",
+                "url": "http://127.0.0.1:17575/",
+                "ok": True,
+                "status_code": 200,
+            },
+            {
+                "name": "prometheus",
+                "url": "http://127.0.0.1:19090/-/ready",
+                "ok": True,
+                "status_code": 200,
+            },
+            {"name": "grafana", "url": "http://127.0.0.1:13001/", "ok": True, "status_code": 200},
+            {
+                "name": "otel-telemetry",
+                "url": "http://127.0.0.1:9464/metrics",
+                "ok": True,
+                "status_code": 200,
+            },
+            {
+                "name": "tearsheets",
+                "url": "http://127.0.0.1:18793/",
+                "ok": True,
+                "status_code": 200,
+            },
+            {
+                "name": "finos-workspace",
+                "url": "http://127.0.0.1:11420/",
+                "ok": True,
+                "status_code": 200,
+            },
+            {
+                "name": "finos-api",
+                "url": "http://127.0.0.1:8000/health",
+                "ok": True,
+                "status_code": 200,
+            },
+            {
+                "name": "openbb-backend",
+                "url": "http://127.0.0.1:16900/",
+                "ok": True,
+                "status_code": 200,
+            },
+            {
+                "name": "duckdb-ui",
+                "url": "http://127.0.0.1:4213/",
+                "ok": True,
+                "status_code": 200,
+            },
+            {
+                "name": "otel-health",
+                "url": "http://127.0.0.1:13133/",
+                "ok": True,
+                "status_code": 200,
+            },
+        ]
+
+        def _write_valid_snaps() -> None:
+            paper_doc = {
+                "schema_version": "tier0.paper-farm-live-performance.v1",
+                "generated_at_utc": now_iso,
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "publication_generation_id": "pub-gen-1",
+                "per_lane": {
+                    "ALPACA_PA1": {
+                        "account": "ALPACA_PA1",
+                        "paper_only": True,
+                        "live_execution_enabled": False,
+                        "inventory_parity_ok": True,
+                        "inventory_parity_reason": "ok",
+                        "reconcile_faults": 0,
+                        "reconcile_parked_fills_count": 0,
+                        "inventory_checked_at_utc": now_iso,
+                        "publication_generation_id": "pub-gen-1",
+                    }
+                },
+            }
+            canon = json.dumps(
+                paper_doc, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False
+            ).encode("utf-8")
+            paper_doc["payload_sha256"] = hashlib.sha256(canon).hexdigest()
+            paper_raw = (json.dumps(paper_doc, indent=2) + "\n").encode("utf-8")
+            paper_sha_hex = hashlib.sha256(paper_raw).hexdigest()
+            (td / "paper_farm_live_performance_manifest.json").write_bytes(paper_raw)
+            (td / "paper_farm_live_performance_manifest.json.sha256").write_text(
+                f"{paper_sha_hex}  paper_farm_live_performance_manifest.json\n",
+                encoding="utf-8",
+            )
+            (td / "workstation_preflight_resume_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "tier0.workstation-preflight-resume.v1",
+                        "generated_at_utc": now_iso,
+                        "verdict": "PASS",
+                        "passed": True,
+                        "gates_passed": 17,
+                        "gates_total": 17,
+                        "portals_healthy": 15,
+                        "portals_total": 15,
+                        "paper_only": True,
+                        "live_execution_enabled": False,
+                        "portals": expected_portal_rows,
+                        "guard_run": {
+                            "attempts": [
+                                {
+                                    "verdict": "PASS",
+                                    "paper_ok": True,
+                                    "guard_checkout_sha": target_sha,
+                                    "guard_script_sha256": script_sha,
+                                    "paper_generated_at_utc": now_iso,
+                                }
+                            ]
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (td / "alpaca_pa1_live_automation_status.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "tier0.alpaca-paper-lane.v1",
+                        "generated_at_utc": now_iso,
+                        "account_alias": "ALPACA_PA1",
+                        "paper_only": True,
+                        "live_execution_enabled": False,
+                        "reconcile_status": "OK",
+                        "reconcile_caught_up": True,
+                        "reconcile_cycle_backlog_remaining": False,
+                        "inventory_parity_ok": True,
+                        "inventory_parity_reason": "ok",
+                        "reconcile_faults": 0,
+                        "reconcile_parked_fills_count": 0,
+                        "inventory_checked_at_utc": now_iso,
+                        "publication_generation_id": "pub-gen-1",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (td / "live_lane_performance_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "tier0.live-lane-performance-manifest.v1",
+                        "generated_at_utc": now_iso,
+                        "account": "ALPACA_LIVE1",
+                        "paper_only": False,
+                        "live_execution_enabled": False,
+                        "all_shares_protected": True,
+                        "unprotected_shares_count": 0,
+                        "live_summary": {
+                            "present": True,
+                            "account": "ALPACA_LIVE1",
+                            "all_shares_protected": True,
+                            "unprotected_shares_count": 0,
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (td / "live_lossless_coverage_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "tier0.lossless-coverage.v1",
+                        "generated_at_utc": now_iso,
+                        "environment": "LIVE",
+                        "paper_only": False,
+                        "live_execution_enabled": False,
+                        "all_shares_protected": True,
+                        "unprotected_shares_count": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (td / "paper_lossless_coverage_manifest.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "tier0.lossless-coverage.v1",
+                        "generated_at_utc": now_iso,
+                        "paper_only": True,
+                        "live_execution_enabled": False,
+                        "all_shares_protected": True,
+                        "unprotected_shares_count": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (td / "ibkr_du_4002_live_automation_status.json").write_text(
+                json.dumps(
+                    {
+                        "schema_version": "tier0.ibkr-paper-lane.v1",
+                        "generated_at_utc": now_iso,
+                        "probe_checked_at_utc": now_iso,
+                        "heartbeat_utc": now_iso,
+                        "worker_heartbeat_utc": now_iso,
+                        "account_alias": "IBKR_DU_4002",
+                        "venue_profile": "IBKR_PAPER_4002",
+                        "paper_only": True,
+                        "live_execution_enabled": False,
+                        "ready": True,
+                        "tcp_reachable": True,
+                        "worker_active": True,
+                        "native_submitter_wired": True,
+                        "reconnecting": False,
+                        "entitlement_fault": False,
+                        "last_read_fault": None,
+                        "probe_error": None,
+                        "unprotected_shares_count": 0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+
+        _write_valid_snaps()
+        ok_res = subprocess.run(
+            [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+            input=step5_validator_src,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert ok_res.returncode == 0, ok_res.stderr or ok_res.stdout
+
+        # Negative 1: boolean False in integer zero field (False == 0 trap) must fail closed
+        _write_valid_snaps()
+        live_cov = json.loads((td / "live_lossless_coverage_manifest.json").read_text())
+        live_cov["unprotected_shares_count"] = False
+        (td / "live_lossless_coverage_manifest.json").write_text(json.dumps(live_cov))
+        neg1 = subprocess.run(
+            [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+            input=step5_validator_src,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert neg1.returncode != 0
+
+        # Negative 2: duplicate JSON keys ("12" then "0") must fail closed
+        _write_valid_snaps()
+        (td / "live_lossless_coverage_manifest.json").write_text(
+            '{"schema_version":"tier0.lossless-coverage.v1","generated_at_utc":"'
+            + now_iso
+            + '","environment":"LIVE","paper_only":false,"live_execution_enabled":false,'
+            + '"all_shares_protected":true,"unprotected_shares_count":12,'
+            + '"unprotected_shares_count":0}'
+        )
+        neg2 = subprocess.run(
+            [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+            input=step5_validator_src,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert neg2.returncode != 0
+
+        # Negative 3: IBKR worker_active=False must fail closed
+        _write_valid_snaps()
+        ibkr_bad = json.loads((td / "ibkr_du_4002_live_automation_status.json").read_text())
+        ibkr_bad["worker_active"] = False
+        (td / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_bad))
+        neg3 = subprocess.run(
+            [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+            input=step5_validator_src,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert neg3.returncode != 0
+
+        # Negative 4: live/manifests/lossless_coverage_manifest with environment="PAPER" fails
+        _write_valid_snaps()
+        live_cov_p = json.loads((td / "live_lossless_coverage_manifest.json").read_text())
+        live_cov_p["environment"] = "PAPER"
+        (td / "live_lossless_coverage_manifest.json").write_text(json.dumps(live_cov_p))
+        neg4 = subprocess.run(
+            [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+            input=step5_validator_src,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert neg4.returncode != 0
+
+        # Negative 5: forged zero paper_farm payload_sha256 fails closed
+        _write_valid_snaps()
+        pf_bad = json.loads((td / "paper_farm_live_performance_manifest.json").read_text())
+        pf_bad["payload_sha256"] = "0" * 64
+        pf_raw = (json.dumps(pf_bad, indent=2) + "\n").encode("utf-8")
+        pf_sha_hex = hashlib.sha256(pf_raw).hexdigest()
+        (td / "paper_farm_live_performance_manifest.json").write_bytes(pf_raw)
+        (td / "paper_farm_live_performance_manifest.json.sha256").write_text(
+            f"{pf_sha_hex}  paper_farm_live_performance_manifest.json\n",
+            encoding="utf-8",
+        )
+        neg5 = subprocess.run(
+            [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+            input=step5_validator_src,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert neg5.returncode != 0
+
+    # Executable bash fixture check for verify_mac_marimo_pid from Step 1
+    if (
+        os.name != "nt"
+        and bash_exe is not None
+        and not bash_exe.lower().endswith("\\system32\\bash.exe")
+    ):
+        fn_m = re.search(
+            r"(verify_mac_marimo_pid\(\) \{.*?^\})",
+            rollout_blocks,
+            flags=re.DOTALL | re.MULTILINE,
+        )
+        assert fn_m is not None
+        with tempfile.TemporaryDirectory() as bd_raw:
+            bd = Path(bd_raw)
+            (bd / "ps").write_text(
+                '#!/bin/sh\nif [ "$4" = "comm=" ]; then echo "${FAKE_COMM}"; '
+                'else echo "${FAKE_ARGS}"; fi\n',
+                encoding="utf-8",
+            )
+            (bd / "lsof").write_text(
+                '#!/bin/sh\necho "${FAKE_LSOF}"; exit "${FAKE_LSOF_RC:-0}"\n',
+                encoding="utf-8",
+            )
+            (bd / "ps").chmod(0o755)
+            (bd / "lsof").chmod(0o755)
+            harness = (
+                "set -euo pipefail\n"
+                'cockpit_re="${HOME}/Documents/noesis/docker/marimo/post_alert_sota_cockpit\\\\.py"\n'
+                + fn_m.group(1)
+                + "\nverify_mac_marimo_pid 99999\n"
+            )
+            fake_home = str(bd / "fakehome")
+            good_env = {
+                **os.environ,
+                "PATH": f"{bd}:{os.environ['PATH']}",
+                "HOME": fake_home,
+                "FAKE_COMM": "/usr/local/bin/marimo",
+                "FAKE_ARGS": (
+                    "/usr/local/bin/marimo run "
+                    f"{fake_home}/Documents/noesis/docker/marimo/post_alert_sota_cockpit.py "
+                    "--host 127.0.0.1 --port 12736"
+                ),
+                "FAKE_LSOF": "TCP 127.0.0.1:12736 (LISTEN)",
+                "FAKE_LSOF_RC": "0",
+            }
+            assert (
+                subprocess.run([bash_exe, "-c", harness], env=good_env, check=False).returncode == 0
+            )
+            bad_cmd_env = {
+                **good_env,
+                "FAKE_COMM": "python3.13",
+                "FAKE_ARGS": (
+                    "python3.13 other.py marimo run "
+                    f"{fake_home}/Documents/noesis/docker/marimo/post_alert_sota_cockpit.py "
+                    "--port 12736"
+                ),
+            }
+            assert (
+                subprocess.run([bash_exe, "-c", harness], env=bad_cmd_env, check=False).returncode
+                != 0
+            )
+            bad_lsof_env = {**good_env, "FAKE_LSOF_RC": "2"}
+            assert (
+                subprocess.run([bash_exe, "-c", harness], env=bad_lsof_env, check=False).returncode
+                != 0
+            )
 
     z_cfg = tomllib.loads((REPO_ROOT / "zensical.toml").read_text(encoding="utf-8"))
     nav_targets = [next(iter(item.values())) for item in z_cfg["project"]["nav"]]

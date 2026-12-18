@@ -206,8 +206,22 @@ function Invoke-PortalProbes {
                 $body = ([string]$resp.Content).Trim()
                 $ok = ($body -match '"success"\s*:\s*true')
                 $note = "health_ok=$ok"
+            } elseif ($httpOk -and $spec.Name -eq "openbb-backend") {
+                $obbWidgets = 0
+                $obbCode = 0
+                $wResp = Invoke-WebRequest -Uri "http://127.0.0.1:16900/widgets.json" -TimeoutSec 3 -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
+                $obbCode = [int]$wResp.StatusCode
+                if ($obbCode -eq 200) {
+                    $wObj = ([string]$wResp.Content | ConvertFrom-Json -ErrorAction Stop)
+                    if ($null -ne $wObj -and -not ($wObj -is [System.Array])) {
+                        $obbWidgets = @($wObj.PSObject.Properties).Count
+                    }
+                }
+                $ok = ($obbCode -eq 200 -and $obbWidgets -ge 10)
+                $note = "widgets=$obbWidgets widgets_http=$obbCode"
             }
         } catch {
+            $ok = $false
             $respProp = $_.Exception.PSObject.Properties["Response"]
             if ($null -ne $respProp -and $null -ne $respProp.Value) {
                 $statusCode = [int]$respProp.Value.StatusCode

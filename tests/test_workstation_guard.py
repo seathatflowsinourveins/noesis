@@ -315,18 +315,34 @@ esac
 """
 CURL = r"""
 url=${!#}
-case "$url" in
-  */widgets.json) echo '{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10}'; exit ;;
-  *20128*) echo '{"status":"ok"}'; exit ;;
-esac
+out_file=""
+write_fmt=""
 while (($#)); do
   case "$1" in
     -D) printf 'Server: Caddy\r\n' > "$2"; shift ;;
-    -o) printf 'noesis\notelcol_up 1\n{"success":true}\n' > "$2"; shift ;;
+    -o) out_file="$2"; shift ;;
+    -w) write_fmt="$2"; shift ;;
   esac
   shift
 done
-if [[ "$HOLD_UI" == yes && "$url" == *:4213/* ]]; then echo 503; else echo 200; fi
+body='noesis
+otelcol_up 1
+{"success":true}
+'
+code=200
+case "$url" in
+  */widgets.json) body='{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10}' ;;
+  *20128*) body='{"status":"ok"}' ;;
+  *) if [[ "$HOLD_UI" == yes && "$url" == *:4213/* ]]; then code=503; fi ;;
+esac
+if [[ -n "$out_file" ]]; then
+  printf '%s' "$body" > "$out_file"
+  if [[ -n "$write_fmt" ]]; then printf '%s' "$code"; fi
+elif [[ -n "$write_fmt" ]]; then
+  printf '%s' "$code"
+else
+  printf '%s' "$body"
+fi
 """
 
 

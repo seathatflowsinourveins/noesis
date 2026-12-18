@@ -367,19 +367,30 @@ def test_premarket_wsl_fails_closed(tmp_path: Path) -> None:
         "python": 'echo "paper adapter smoke $0"',
         "curl": """
             url=${!#}
-            case "$url" in
-              */api/health) echo '{"status":"ok"}'; exit ;;
-              */widgets.json)
-                echo '{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"i":1,"j":1}'; exit ;;
-            esac
+            out_file=""
+            write_fmt=""
             while (( $# > 1 )); do
               case "$1" in
                 -D) echo "${SERVER_HEADER-sErVeR: Caddy}" > "$2"; shift ;;
-                -o) printf 'otelcol_test 1\\nnoesis\\n{"success":true}' > "$2"; shift ;;
+                -o) out_file="$2"; shift ;;
+                -w) write_fmt="$2"; shift ;;
               esac
               shift
             done
-            echo "${HTTP_STATUS:-200}"
+            body='otelcol_test 1\\nnoesis\\n{"success":true}'
+            case "$url" in
+              */api/health) body='{"status":"ok"}' ;;
+              */widgets.json)
+                body='{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"i":1,"j":1}' ;;
+            esac
+            if [[ -n "$out_file" ]]; then
+              printf '%b' "$body" > "$out_file"
+              if [[ -n "$write_fmt" ]]; then printf '%s' "${HTTP_STATUS:-200}"; fi
+            elif [[ -n "$write_fmt" ]]; then
+              printf '%s' "${HTTP_STATUS:-200}"
+            else
+              printf '%b' "$body"
+            fi
         """,
     }
     for name, script in scripts.items():
