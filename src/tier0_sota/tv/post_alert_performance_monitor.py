@@ -821,6 +821,8 @@ class AlertEventRecord:
     rejected_stop_price: Decimal | None = None
     ingestion_invalid_reason: str | None = None
     alert_ts_ns: int | None = None
+    signal_ts_utc: datetime | None = None
+    signal_ts_ns: int | None = None
 
     def __post_init__(self) -> None:
         if not self.alert_id.strip():
@@ -838,6 +840,21 @@ class AlertEventRecord:
         )
         object.__setattr__(self, "alert_ts_utc", alert_dt)
         object.__setattr__(self, "alert_ts_ns", alert_ns)
+        if self.signal_ts_utc is not None or self.signal_ts_ns is not None:
+            if self.signal_ts_utc is not None:
+                sig_dt, sig_ns = _resolve_snapshot_dt_and_ns(
+                    self.signal_ts_utc,
+                    self.signal_ts_ns,
+                    field_name="signal_ts_utc",
+                )
+            else:
+                sig_dt, sig_ns = _parse_exact_utc_dt_and_ns(
+                    None,
+                    field_name="signal_ts_utc",
+                    explicit_ns=self.signal_ts_ns,
+                )
+            object.__setattr__(self, "signal_ts_utc", sig_dt)
+            object.__setattr__(self, "signal_ts_ns", sig_ns)
         entry = _parse_optional_decimal(
             self.entry_price, field_name="entry_price", strictly_positive=True
         )
@@ -1468,8 +1485,10 @@ def _grade_single_alert(
     }
 
     # 1. Reject alerts inside the sealed holdout window (2026-10-02..2026-10-15, UTC/ET)
-    #    or timestamped in the future relative to manifest clock.
-    if _is_sealed_holdout_dt(alert.alert_ts_utc):
+    #    on EITHER staging/effective time OR original signal time, or future vs manifest clock.
+    if _is_sealed_holdout_dt(alert.alert_ts_utc) or (
+        alert.signal_ts_utc is not None and _is_sealed_holdout_dt(alert.signal_ts_utc)
+    ):
         # Strip all sealed-holdout price/stop/return/signal fields so holdout_rows_opened=0
         # truly retains zero sealed-holdout market data inside the emitted manifest.
         base_record["entry_price"] = None
@@ -2840,6 +2859,19 @@ def _merge_duplicate_alert(
     if primary.mover_context_status == "NONE" and incoming.mover_context_status != "NONE":
         updates["mover_context_status"] = incoming.mover_context_status
 
+    merged_signal_utc = primary.signal_ts_utc
+    merged_signal_ns = primary.signal_ts_ns
+    if incoming.signal_ts_utc is not None and (
+        merged_signal_utc is None
+        or (
+            _is_sealed_holdout_dt(incoming.signal_ts_utc)
+            and not _is_sealed_holdout_dt(merged_signal_utc)
+        )
+    ):
+        merged_signal_utc = incoming.signal_ts_utc
+        merged_signal_ns = incoming.signal_ts_ns
+        updates["signal_ts_utc"] = merged_signal_utc
+
     new_mover_frozenset = frozenset(merged_mover_fields)
     if not updates and new_mover_frozenset == primary.mover_context_fields:
         return primary, conflicts
@@ -2882,6 +2914,8 @@ def _merge_duplicate_alert(
         rejected_stop_price=primary.rejected_stop_price,
         ingestion_invalid_reason=primary.ingestion_invalid_reason,
         alert_ts_ns=_alert_ts_ns(primary),
+        signal_ts_utc=merged_signal_utc,
+        signal_ts_ns=merged_signal_ns,
     )
     return merged, conflicts
 
@@ -2978,6 +3012,13 @@ def build_post_alert_performance_manifest(
                 label=f"alert:{alert.alert_id}",
                 ts_ns=_alert_ts_ns(alert),
             )
+            if alert.signal_ts_utc is not None:
+                _assert_dual_utc_et_temporal_wall(
+                    alert.signal_ts_utc,
+                    mode=validated_mode,
+                    label=f"alert_signal:{alert.alert_id}",
+                    ts_ns=alert.signal_ts_ns,
+                )
         for snap in forward_snapshots:
             _assert_dual_utc_et_temporal_wall(
                 snap.eval_ts_utc,
@@ -3129,10 +3170,17 @@ def build_post_alert_performance_manifest(
     by_track: dict[str, dict[str, Any]] = {
         track: _summarize_group([r for r in records if r["track"] == track]) for track in ALL_TRACKS
     }
-    holdout_contaminated = any(_record_touches_sealed_holdout(r) for r in records) or any(
-        _is_sealed_holdout_dt(snap.eval_ts_utc)
-        or (snap.bar_open_ts_utc is not None and _is_sealed_holdout_dt(snap.bar_open_ts_utc))
-        for snap in forward_snapshots
+    holdout_contaminated = (
+        bool(ingestion_summary and ingestion_summary.get("holdout_contaminated_skipped_rows"))
+        or any(_record_touches_sealed_holdout(r) for r in records)
+        or any(
+            a.signal_ts_utc is not None and _is_sealed_holdout_dt(a.signal_ts_utc) for a in alerts
+        )
+        or any(
+            _is_sealed_holdout_dt(snap.eval_ts_utc)
+            or (snap.bar_open_ts_utc is not None and _is_sealed_holdout_dt(snap.bar_open_ts_utc))
+            for snap in forward_snapshots
+        )
     )
     tuning_signals = _build_compounding_tuning_signals(
         records,
@@ -3336,28 +3384,59 @@ def _normalize_forward_snapshot_payload(
                 "Forward snapshot semi_auto_confirmed must be False, "
                 f"got {item['semi_auto_confirmed']!r}"
             )
-        eval_parsed = _parse_consistent_ts_aliases(
+        eval_valid, eval_err = _scan_parseable_ts_aliases(
             item,
             ("eval_ts_utc", "bar_close_utc", "bar_close_ts_utc", "quote_ts_utc", "ts_utc"),
             explicit_ns_key="eval_ts_ns",
             field_name="eval_ts_utc",
         )
-        if eval_parsed is None:
-            raise CausalGuardViolationError("eval_ts_utc is required")
-        eval_dt, eval_ns = eval_parsed
-        interval_raw = _first_non_none(
-            item,
-            ("bar_interval_sec", "interval_sec", "resolution_sec"),
-        )
-        interval_sec = _parse_optional_int(interval_raw, field_name="bar_interval_sec", min_value=1)
-        open_parsed = _parse_consistent_ts_aliases(
+        open_valid, open_err = _scan_parseable_ts_aliases(
             item,
             ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc"),
             explicit_ns_key="bar_open_ts_ns",
             field_name="bar_open_ts_utc",
         )
-        if open_parsed is not None:
-            open_dt, open_ns = open_parsed
+        # Scan all parseable aliases for sealed holdout FIRST so a malformed/disagreeing
+        # sibling alias can never mask HoldoutLeakageError.
+        for dt_e, ns_e in eval_valid:
+            if _is_sealed_holdout_dt(dt_e):
+                raise HoldoutLeakageError(
+                    f"Forward snapshot violates sealed holdout "
+                    f"({SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
+                )
+            if grading_mode == "FIT_PREWALL":
+                assert_temporal_wall_allowed(ns_e, mode=grading_mode, label="forward_snapshot")
+        for dt_o, ns_o in open_valid:
+            if _is_sealed_holdout_dt(dt_o):
+                raise HoldoutLeakageError(
+                    f"Forward snapshot bar_open violates sealed holdout "
+                    f"({SEALED_HOLDOUT_START}..{SEALED_HOLDOUT_END})"
+                )
+            if grading_mode == "FIT_PREWALL":
+                assert_temporal_wall_allowed(ns_o, mode=grading_mode, label="forward_snapshot_open")
+        if eval_err is not None:
+            raise eval_err
+        if not eval_valid:
+            raise CausalGuardViolationError("eval_ts_utc is required")
+        if len({ns for _, ns in eval_valid}) > 1:
+            raise CausalGuardViolationError(
+                f"eval_ts_utc supplied timestamp aliases disagree: {[ns for _, ns in eval_valid]}"
+            )
+        eval_dt, eval_ns = eval_valid[0]
+        interval_raw = _first_non_none(
+            item,
+            ("bar_interval_sec", "interval_sec", "resolution_sec"),
+        )
+        interval_sec = _parse_optional_int(interval_raw, field_name="bar_interval_sec", min_value=1)
+        if open_err is not None:
+            raise open_err
+        if len({ns for _, ns in open_valid}) > 1:
+            raise CausalGuardViolationError(
+                "bar_open_ts_utc supplied timestamp aliases disagree: "
+                f"{[ns for _, ns in open_valid]}"
+            )
+        if open_valid:
+            open_dt, open_ns = open_valid[0]
         elif interval_sec is not None:
             open_ns = eval_ns - interval_sec * _NS_PER_SEC
             if open_ns <= 0:
@@ -3551,16 +3630,18 @@ def append_forward_snapshot_records(
                 raise CausalGuardViolationError(
                     f"Existing JSONL line {idx} in {target} must be a JSON object"
                 )
-            existing_eval_aliases = _parse_all_ts_aliases(
+            existing_eval_aliases, existing_eval_err = _scan_parseable_ts_aliases(
                 parsed_existing,
                 ("eval_ts_utc", "bar_close_utc", "bar_close_ts_utc", "quote_ts_utc", "ts_utc"),
                 explicit_ns_key="eval_ts_ns",
                 field_name=f"existing[{idx}].eval_ts_utc",
             )
-            if not existing_eval_aliases:
-                raise CausalGuardViolationError(
-                    f"Existing JSONL line {idx} in {target} missing eval_ts_utc"
-                )
+            existing_open_aliases, existing_open_err = _scan_parseable_ts_aliases(
+                parsed_existing,
+                ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc"),
+                explicit_ns_key="bar_open_ts_ns",
+                field_name=f"existing[{idx}].bar_open_ts_utc",
+            )
             for dt_e, ns_e in existing_eval_aliases:
                 if _is_sealed_holdout_dt(dt_e):
                     raise HoldoutLeakageError(
@@ -3573,16 +3654,6 @@ def append_forward_snapshot_records(
                         mode=validated_mode,
                         label=f"existing_forward_snapshot[{idx}]",
                     )
-            if len({ns_e for _, ns_e in existing_eval_aliases}) > 1:
-                raise CausalGuardViolationError(
-                    f"Existing JSONL line {idx} in {target} has conflicting eval_ts aliases"
-                )
-            existing_open_aliases = _parse_all_ts_aliases(
-                parsed_existing,
-                ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc"),
-                explicit_ns_key="bar_open_ts_ns",
-                field_name=f"existing[{idx}].bar_open_ts_utc",
-            )
             for dt_o, ns_o in existing_open_aliases:
                 if _is_sealed_holdout_dt(dt_o):
                     raise HoldoutLeakageError(
@@ -3595,6 +3666,18 @@ def append_forward_snapshot_records(
                         mode=validated_mode,
                         label=f"existing_forward_snapshot_open[{idx}]",
                     )
+            if existing_eval_err is not None:
+                raise existing_eval_err
+            if not existing_eval_aliases:
+                raise CausalGuardViolationError(
+                    f"Existing JSONL line {idx} in {target} missing eval_ts_utc"
+                )
+            if len({ns_e for _, ns_e in existing_eval_aliases}) > 1:
+                raise CausalGuardViolationError(
+                    f"Existing JSONL line {idx} in {target} has conflicting eval_ts aliases"
+                )
+            if existing_open_err is not None:
+                raise existing_open_err
             if len({ns_o for _, ns_o in existing_open_aliases}) > 1:
                 raise CausalGuardViolationError(
                     f"Existing JSONL line {idx} in {target} has conflicting bar_open aliases"
@@ -3720,6 +3803,7 @@ def _parse_movers_manifest(
     path: Path | None,
     *,
     grading_mode: GradingMode = DEFAULT_GRADING_MODE,
+    strict_holdout_raise: bool = True,
 ) -> tuple[dict[str, _MoverContext], list[ForwardPriceSnapshot], dict[str, Any]]:
     if path is None:
         return {}, [], {"present": False}
@@ -3738,7 +3822,9 @@ def _parse_movers_manifest(
     unstamped_price_rows_rejected = 0
     malformed_rows_quarantined = 0
     raw_rows_seen = 0
+    movers_holdout_contaminated = False
     schema_drift_sections: list[str] = []
+    mover_ts_keys = ("bar_close_utc", "quote_ts_utc", "price_ts_utc", "eval_ts_utc")
 
     for section in _MOVER_SECTIONS:
         if section not in payload or payload[section] is None:
@@ -3753,6 +3839,29 @@ def _parse_movers_manifest(
                 malformed_rows_quarantined += 1
                 continue
             raw_sym = item.get("symbol") or item.get("tv_symbol")
+            sym_label = (
+                raw_sym.strip().upper()
+                if isinstance(raw_sym, str) and raw_sym.strip()
+                else "UNKNOWN"
+            )
+            # Scan ALL parseable timestamp aliases for sealed-holdout contamination FIRST —
+            # before symbol/price/malformed/disagreeing quarantine can swallow HoldoutLeakageError!
+            parsed_aliases, alias_err = _scan_parseable_ts_aliases(
+                item,
+                mover_ts_keys,
+                explicit_ns_key="eval_ts_ns",
+                field_name="movers",
+                allow_epoch_ms=True,
+            )
+            if _enforce_aliases_holdout_guard(
+                parsed_aliases,
+                grading_mode=grading_mode,
+                strict_holdout_raise=strict_holdout_raise,
+                label=f"mover:{sym_label}",
+            ):
+                movers_holdout_contaminated = True
+                malformed_rows_quarantined += 1
+                continue
             if not isinstance(raw_sym, str) or not raw_sym.strip():
                 malformed_rows_quarantined += 1
                 continue
@@ -3793,37 +3902,14 @@ def _parse_movers_manifest(
                 malformed_rows_quarantined += 1
                 continue
 
-            # Strict fail-closed timestamping: inspect ALL supplied per-symbol quote/bar
-            # timestamp aliases with exact ns — fail closed if any supplied alias is invalid
-            # or if two supplied aliases disagree (never let an earlier alias mask a +1 ns future!).
             eval_ts: datetime | None = None
             eval_ts_ns: int | None = None
-            mover_ts_keys = ("bar_close_utc", "quote_ts_utc", "price_ts_utc", "eval_ts_utc")
             eval_ns_raw = item.get("eval_ts_ns")
             has_any_mover_ts = eval_ns_raw is not None or any(
                 item.get(k) is not None for k in mover_ts_keys
             )
             if has_any_mover_ts:
-                try:
-                    parsed_aliases = _parse_all_ts_aliases(
-                        item,
-                        mover_ts_keys,
-                        explicit_ns_key="eval_ts_ns",
-                        field_name="movers",
-                        allow_epoch_ms=True,
-                    )
-                except CausalGuardViolationError:
-                    malformed_rows_quarantined += 1
-                    continue
-                for dt_k, ns_k in parsed_aliases:
-                    _assert_dual_utc_et_temporal_wall(
-                        dt_k,
-                        mode=grading_mode,
-                        label=f"mover:{sym}",
-                        ts_ns=ns_k,
-                    )
-                distinct_ns = {ns_k for _, ns_k in parsed_aliases}
-                if len(distinct_ns) > 1:
+                if alias_err is not None or len({ns_k for _, ns_k in parsed_aliases}) > 1:
                     malformed_rows_quarantined += 1
                     continue
                 if parsed_aliases:
@@ -3890,6 +3976,8 @@ def _parse_movers_manifest(
     }
     if schema_drift_sections:
         meta["schema_drift_sections"] = schema_drift_sections
+    if movers_holdout_contaminated:
+        meta["holdout_contaminated"] = True
     return contexts, snapshots, meta
 
 
@@ -4138,6 +4226,8 @@ def _build_alert_with_context(
     raw_side: Any,
     alert_ts_utc: datetime,
     alert_ts_ns: int | None = None,
+    signal_ts_utc: datetime | None = None,
+    signal_ts_ns: int | None = None,
     raw_entry_price: Any,
     raw_stop_price: Any,
     source: str,
@@ -4238,6 +4328,8 @@ def _build_alert_with_context(
         rejected_stop_price=rejected_stop,
         ingestion_invalid_reason=invalid_reason,
         alert_ts_ns=alert_ts_ns,
+        signal_ts_utc=signal_ts_utc,
+        signal_ts_ns=signal_ts_ns,
     )
 
 
@@ -4249,81 +4341,110 @@ def _parse_consistent_alert_timestamp(
     staging_ts_keys: Sequence[str] = (),
     staging_ns_keys: Sequence[str] = (),
     field_name: str,
-) -> tuple[datetime, int] | None:
+    grading_mode: GradingMode | None = None,
+    strict_holdout_raise: bool = False,
+    holdout_flag: list[bool] | None = None,
+) -> tuple[datetime, int, datetime | None, int | None] | None:
     """Parse ALL explicitly supplied alert timestamp fields cleanly in two semantic groups.
 
     - **Group A (signal/bar/fire time):** `alert_ts_ns`, `alert_ts_utc`, `ts_utc_ms`,
       `fired_at`, `fired_at_ns`. All supplied fields within Group A MUST agree to the exact ns.
     - **Group B (staging time):** `staged_at_ns`, `staged_at_utc`. All supplied fields within
       Group B MUST agree to the exact ns.
-    - **Cross-group causality:** When BOTH Group A and Group B are present (as emitted by
-      `bridge.py::validate_tv_alert_payload`, where `ts_utc_ms` is bar close and `staged_at_utc`
-      is staging time `>= ts_utc_ms`), reject fail-closed if `staging_ns < signal_ns` (blocks
-      pre-alert backdating), and otherwise return conservative `max(signal_ns, staging_ns)`
-      (`staging_ns`). Floats are strictly rejected fail-closed (never silently rounded).
+    - **Cross-group causality & holdout:** Always scans ALL parseable signal & staging timestamps
+      for sealed-holdout contamination FIRST so malformed or backdated siblings can never mask
+      `HoldoutLeakageError`. Returns `(effective_dt, effective_ns, signal_dt, signal_ns)` so
+      delayed staging crossing Oct 15 23:59:59 ET -> Oct 16 00:00:00 ET preserves and enforces
+      the signal's holdout timestamp too. Floats are strictly rejected fail-closed; integer epoch
+      seconds/ms/ns are accepted on non-`ts_utc_ms` keys.
     """
 
-    def _parse_group(
+    def _scan_group(
         ts_keys: Sequence[str], ns_keys: Sequence[str], group_label: str
-    ) -> tuple[datetime, int] | None:
-        g_dt: datetime | None = None
-        g_ns: int | None = None
-
-        def _rec(dt_v: datetime, ns_v: int, src_key: str) -> None:
-            nonlocal g_dt, g_ns
-            if g_ns is None:
-                g_dt, g_ns = dt_v, ns_v
-            elif ns_v != g_ns:
-                raise CausalGuardViolationError(
-                    f"{field_name}.{group_label}.{src_key} ({ns_v} ns) disagrees with "
-                    f"earlier {group_label} timestamp ({g_ns} ns)"
-                )
+    ) -> tuple[list[tuple[datetime, int]], CausalGuardViolationError | None]:
+        valid: list[tuple[datetime, int]] = []
+        first_err: CausalGuardViolationError | None = None
 
         for m in mappings:
             for key in ns_keys:
                 if key not in m or m[key] is None:
                     continue
-                dt_v, ns_v = _parse_exact_utc_dt_and_ns(
-                    None, field_name=f"{field_name}.{key}", explicit_ns=m[key]
-                )
-                _rec(dt_v, ns_v, key)
+                try:
+                    valid.append(
+                        _parse_exact_utc_dt_and_ns(
+                            None, field_name=f"{field_name}.{key}", explicit_ns=m[key]
+                        )
+                    )
+                except CausalGuardViolationError as exc:
+                    if first_err is None:
+                        first_err = exc
             for key in ts_keys:
                 if key not in m or m[key] is None:
                     continue
                 raw_v = m[key]
                 if raw_v == "":
                     continue
-                if isinstance(raw_v, (bool, float)):
-                    raise CausalGuardViolationError(
-                        f"{field_name}.{key} cannot be {type(raw_v).__name__}: {raw_v!r}"
-                    )
-                if key == "ts_utc_ms":
-                    if not isinstance(raw_v, int):
+                try:
+                    if isinstance(raw_v, (bool, float)):
                         raise CausalGuardViolationError(
-                            f"{field_name}.ts_utc_ms must be integer epoch milliseconds, "
-                            f"got {raw_v!r}"
+                            f"{field_name}.{key} cannot be {type(raw_v).__name__}: {raw_v!r}"
                         )
-                    ms_ns = raw_v * 1_000_000
-                    if ms_ns < _MIN_EPOCH_NS or ms_ns > _MAX_EPOCH_NS:
-                        raise CausalGuardViolationError(
-                            f"{field_name}.ts_utc_ms out of bounds: {raw_v!r}"
+                    if key == "ts_utc_ms":
+                        if not isinstance(raw_v, int):
+                            raise CausalGuardViolationError(
+                                f"{field_name}.ts_utc_ms must be integer epoch milliseconds, "
+                                f"got {raw_v!r}"
+                            )
+                        ms_ns = raw_v * 1_000_000
+                        if ms_ns < _MIN_EPOCH_NS or ms_ns > _MAX_EPOCH_NS:
+                            raise CausalGuardViolationError(
+                                f"{field_name}.ts_utc_ms out of bounds: {raw_v!r}"
+                            )
+                        sec, sub_ns = divmod(ms_ns, _NS_PER_SEC)
+                        dt_v = _EPOCH_UTC + timedelta(seconds=sec, microseconds=sub_ns // 1_000)
+                        valid.append((dt_v, ms_ns))
+                    else:
+                        valid.append(
+                            _parse_exact_utc_dt_and_ns(
+                                raw_v,
+                                field_name=f"{field_name}.{key}",
+                                allow_epoch_ms=True,
+                                allow_epoch_sec=True,
+                            )
                         )
-                    sec, sub_ns = divmod(ms_ns, _NS_PER_SEC)
-                    dt_v = _EPOCH_UTC + timedelta(seconds=sec, microseconds=sub_ns // 1_000)
-                    _rec(dt_v, ms_ns, key)
-                else:
-                    dt_v, ns_v = _parse_exact_utc_dt_and_ns(
-                        raw_v,
-                        field_name=f"{field_name}.{key}",
-                        allow_epoch_ms=True,
-                    )
-                    _rec(dt_v, ns_v, key)
-        if g_dt is None or g_ns is None:
-            return None
-        return g_dt, g_ns
+                except CausalGuardViolationError as exc:
+                    if first_err is None:
+                        first_err = exc
+        if first_err is None and len({ns_v for _, ns_v in valid}) > 1:
+            first_err = CausalGuardViolationError(
+                f"{field_name}.{group_label} supplied timestamps disagree: "
+                f"{[ns_v for _, ns_v in valid]}"
+            )
+        return valid, first_err
 
-    sig = _parse_group(signal_ts_keys, signal_ns_keys, "signal")
-    stg = _parse_group(staging_ts_keys, staging_ns_keys, "staging")
+    sig_valid, sig_err = _scan_group(signal_ts_keys, signal_ns_keys, "signal")
+    stg_valid, stg_err = _scan_group(staging_ts_keys, staging_ns_keys, "staging")
+
+    # Enforce sealed-holdout firewall across ALL parseable signal & staging timestamps FIRST!
+    all_valid = [*sig_valid, *stg_valid]
+    if (
+        _enforce_aliases_holdout_guard(
+            all_valid,
+            grading_mode=grading_mode,
+            strict_holdout_raise=strict_holdout_raise,
+            label=field_name,
+        )
+        and holdout_flag is not None
+    ):
+        holdout_flag[0] = True
+
+    if sig_err is not None:
+        raise sig_err
+    if stg_err is not None:
+        raise stg_err
+
+    sig = sig_valid[0] if sig_valid else None
+    stg = stg_valid[0] if stg_valid else None
     if sig is None and stg is None:
         return None
     if sig is not None and stg is not None:
@@ -4332,13 +4453,20 @@ def _parse_consistent_alert_timestamp(
                 f"{field_name} staging timestamp ({stg[1]} ns) precedes alert signal timestamp "
                 f"({sig[1]} ns)"
             )
-        return stg
-    return stg if stg is not None else sig
+        return stg[0], stg[1], sig[0], sig[1]
+    if stg is not None:
+        return stg[0], stg[1], None, None
+    if sig is None:
+        return None
+    return sig[0], sig[1], sig[0], sig[1]
 
 
 def _ingest_staged_presets_json(
     path: Path | None,
     mover_contexts: Mapping[str, _MoverContext],
+    *,
+    grading_mode: GradingMode | None = None,
+    strict_holdout_raise: bool = False,
 ) -> tuple[list[AlertEventRecord], dict[str, Any]]:
     if path is None:
         return [], {
@@ -4360,9 +4488,31 @@ def _ingest_staged_presets_json(
     out: list[AlertEventRecord] = []
     skipped_reasons: dict[str, int] = defaultdict(int)
     malformed_meta = [0]
+    holdout_flag = [False]
     for idx, item in enumerate(presets):
         if not isinstance(item, Mapping):
             skipped_reasons["non_mapping_row"] += 1
+            continue
+        try:
+            parsed_alert_ts = _parse_consistent_alert_timestamp(
+                (item,),
+                signal_ts_keys=("ts_utc_ms", "alert_ts_utc"),
+                signal_ns_keys=("alert_ts_ns",),
+                staging_ts_keys=("staged_at_utc",),
+                staging_ns_keys=("staged_at_ns",),
+                field_name="staged_preset",
+                grading_mode=grading_mode,
+                strict_holdout_raise=strict_holdout_raise,
+                holdout_flag=holdout_flag,
+            )
+        except HoldoutLeakageError:
+            raise
+        except CausalGuardViolationError:
+            raw_sym_check = item.get("symbol")
+            if not isinstance(raw_sym_check, str) or not raw_sym_check.strip():
+                skipped_reasons["missing_symbol"] += 1
+            else:
+                skipped_reasons["invalid_timestamp"] += 1
             continue
         raw_sym = item.get("symbol")
         if not isinstance(raw_sym, str) or not raw_sym.strip():
@@ -4373,22 +4523,10 @@ def _ingest_staged_presets_json(
         except ValueError:
             skipped_reasons["invalid_symbol"] += 1
             continue
-        try:
-            parsed_alert_ts = _parse_consistent_alert_timestamp(
-                (item,),
-                signal_ts_keys=("ts_utc_ms", "alert_ts_utc"),
-                signal_ns_keys=("alert_ts_ns",),
-                staging_ts_keys=("staged_at_utc",),
-                staging_ns_keys=("staged_at_ns",),
-                field_name="staged_preset",
-            )
-        except CausalGuardViolationError:
-            skipped_reasons["invalid_timestamp"] += 1
-            continue
         if parsed_alert_ts is None:
             skipped_reasons["missing_timestamp"] += 1
             continue
-        alert_ts, alert_ts_ns = parsed_alert_ts
+        alert_ts, alert_ts_ns, sig_ts, sig_ts_ns = parsed_alert_ts
         alert_id = _resolve_alert_id(item.get("alert_id"), f"staged_{sym}_{idx}")
         raw_entry = (
             item.get("trigger_price")
@@ -4402,6 +4540,8 @@ def _ingest_staged_presets_json(
                 raw_side=item.get("side"),
                 alert_ts_utc=alert_ts,
                 alert_ts_ns=alert_ts_ns,
+                signal_ts_utc=sig_ts,
+                signal_ts_ns=sig_ts_ns,
                 raw_entry_price=raw_entry,
                 raw_stop_price=item.get("stop_price"),
                 source="staged_tv_presets",
@@ -4490,12 +4630,17 @@ def _ingest_staged_presets_json(
     }
     if schema_drift is not None:
         meta["schema_drift"] = schema_drift
+    if holdout_flag[0]:
+        meta["holdout_contaminated"] = True
     return out, meta
 
 
 def _ingest_archived_staged_presets(
     manifest_dir: Path,
     mover_contexts: Mapping[str, _MoverContext],
+    *,
+    grading_mode: GradingMode | None = None,
+    strict_holdout_raise: bool = False,
 ) -> tuple[list[AlertEventRecord], dict[str, Any]]:
     """Read optional archived staged presets from Parquet (preferred) or read-only DuckDB."""
     pq_path = _resolve_manifest_file(manifest_dir, "tv_staged_presets.parquet")
@@ -4577,7 +4722,29 @@ def _ingest_archived_staged_presets(
     out: list[AlertEventRecord] = []
     skipped_reasons: dict[str, int] = defaultdict(int)
     malformed_meta = [0]
+    holdout_flag = [False]
     for idx, item in enumerate(rows):
+        try:
+            parsed_alert_ts = _parse_consistent_alert_timestamp(
+                (item,),
+                signal_ts_keys=("ts_utc_ms", "alert_ts_utc"),
+                signal_ns_keys=("alert_ts_ns",),
+                staging_ts_keys=("staged_at_utc",),
+                staging_ns_keys=("staged_at_ns",),
+                field_name="archive",
+                grading_mode=grading_mode,
+                strict_holdout_raise=strict_holdout_raise,
+                holdout_flag=holdout_flag,
+            )
+        except HoldoutLeakageError:
+            raise
+        except CausalGuardViolationError:
+            raw_sym_check = item.get("symbol")
+            if not isinstance(raw_sym_check, str) or not raw_sym_check.strip():
+                skipped_reasons["missing_symbol"] += 1
+            else:
+                skipped_reasons["invalid_timestamp"] += 1
+            continue
         raw_sym = item.get("symbol")
         if not isinstance(raw_sym, str) or not raw_sym.strip():
             skipped_reasons["missing_symbol"] += 1
@@ -4587,22 +4754,10 @@ def _ingest_archived_staged_presets(
         except ValueError:
             skipped_reasons["invalid_symbol"] += 1
             continue
-        try:
-            parsed_alert_ts = _parse_consistent_alert_timestamp(
-                (item,),
-                signal_ts_keys=("ts_utc_ms", "alert_ts_utc"),
-                signal_ns_keys=("alert_ts_ns",),
-                staging_ts_keys=("staged_at_utc",),
-                staging_ns_keys=("staged_at_ns",),
-                field_name="archive",
-            )
-        except CausalGuardViolationError:
-            skipped_reasons["invalid_timestamp"] += 1
-            continue
         if parsed_alert_ts is None:
             skipped_reasons["missing_timestamp"] += 1
             continue
-        alert_ts, alert_ts_ns = parsed_alert_ts
+        alert_ts, alert_ts_ns, sig_ts, sig_ts_ns = parsed_alert_ts
         alert_id = _resolve_alert_id(item.get("alert_id"), f"archive_{sym}_{idx}")
         out.append(
             _build_alert_with_context(
@@ -4611,6 +4766,8 @@ def _ingest_archived_staged_presets(
                 raw_side=item.get("side"),
                 alert_ts_utc=alert_ts,
                 alert_ts_ns=alert_ts_ns,
+                signal_ts_utc=sig_ts,
+                signal_ts_ns=sig_ts_ns,
                 raw_entry_price=item.get("trigger_price"),
                 raw_stop_price=item.get("stop_price"),
                 source="staged_tv_presets_archive",
@@ -4657,12 +4814,17 @@ def _ingest_archived_staged_presets(
     }
     if concurrent_mod:
         meta_out["concurrent_modification_detected"] = True
+    if holdout_flag[0]:
+        meta_out["holdout_contaminated"] = True
     return out, meta_out
 
 
 def _ingest_grand_rank_alerts(
     path: Path | None,
     mover_contexts: Mapping[str, _MoverContext],
+    *,
+    grading_mode: GradingMode | None = None,
+    strict_holdout_raise: bool = False,
 ) -> tuple[list[AlertEventRecord], dict[str, Any]]:
     if path is None:
         return [], {
@@ -4694,6 +4856,7 @@ def _ingest_grand_rank_alerts(
     out: list[AlertEventRecord] = []
     skipped_reasons: dict[str, int] = defaultdict(int)
     malformed_meta = [0]
+    holdout_flag = [False]
     for idx, item in enumerate(alerts_list):
         if not isinstance(item, Mapping):
             skipped_reasons["non_mapping_row"] += 1
@@ -4703,6 +4866,27 @@ def _ingest_grand_rank_alerts(
         stops = item.get("lossless_trailing_stops")
         stops_map: Mapping[str, Any] = stops if isinstance(stops, Mapping) else {}
 
+        try:
+            parsed_alert_ts = _parse_consistent_alert_timestamp(
+                (inner_map, item),
+                signal_ts_keys=("ts_utc_ms", "alert_ts_utc"),
+                signal_ns_keys=("alert_ts_ns",),
+                staging_ts_keys=("staged_at_utc",),
+                staging_ns_keys=("staged_at_ns",),
+                field_name="grand_rank",
+                grading_mode=grading_mode,
+                strict_holdout_raise=strict_holdout_raise,
+                holdout_flag=holdout_flag,
+            )
+        except HoldoutLeakageError:
+            raise
+        except CausalGuardViolationError:
+            raw_sym_check = item.get("tv_symbol") or item.get("symbol") or inner_map.get("symbol")
+            if not isinstance(raw_sym_check, str) or not raw_sym_check.strip():
+                skipped_reasons["missing_symbol"] += 1
+            else:
+                skipped_reasons["invalid_timestamp"] += 1
+            continue
         raw_sym = item.get("tv_symbol") or item.get("symbol") or inner_map.get("symbol")
         if not isinstance(raw_sym, str) or not raw_sym.strip():
             skipped_reasons["missing_symbol"] += 1
@@ -4712,23 +4896,10 @@ def _ingest_grand_rank_alerts(
         except ValueError:
             skipped_reasons["invalid_symbol"] += 1
             continue
-
-        try:
-            parsed_alert_ts = _parse_consistent_alert_timestamp(
-                (inner_map, item),
-                signal_ts_keys=("ts_utc_ms", "alert_ts_utc"),
-                signal_ns_keys=("alert_ts_ns",),
-                staging_ts_keys=("staged_at_utc",),
-                staging_ns_keys=("staged_at_ns",),
-                field_name="grand_rank",
-            )
-        except CausalGuardViolationError:
-            skipped_reasons["invalid_timestamp"] += 1
-            continue
         if parsed_alert_ts is None:
             skipped_reasons["missing_timestamp"] += 1
             continue
-        alert_ts, alert_ts_ns = parsed_alert_ts
+        alert_ts, alert_ts_ns, sig_ts, sig_ts_ns = parsed_alert_ts
 
         fallback_key = (
             f"{sym}|{item.get('alert_type')}|{_format_utc_exact(alert_ts, alert_ts_ns)}|{idx}"
@@ -4833,6 +5004,8 @@ def _ingest_grand_rank_alerts(
                 raw_side=raw_side,
                 alert_ts_utc=alert_ts,
                 alert_ts_ns=alert_ts_ns,
+                signal_ts_utc=sig_ts,
+                signal_ts_ns=sig_ts_ns,
                 raw_entry_price=raw_entry,
                 raw_stop_price=raw_stop,
                 source="tv_grand_rank_alerts",
@@ -4943,6 +5116,8 @@ def _ingest_grand_rank_alerts(
     }
     if schema_drift is not None:
         meta["schema_drift"] = schema_drift
+    if holdout_flag[0]:
+        meta["holdout_contaminated"] = True
     return out, meta
 
 
@@ -4967,6 +5142,9 @@ def _resolve_cloud_config_side(cfg: Mapping[str, Any] | None) -> str | None:
 def _ingest_tv_cloud_alerts(
     path: Path | None,
     mover_contexts: Mapping[str, _MoverContext],
+    *,
+    grading_mode: GradingMode | None = None,
+    strict_holdout_raise: bool = False,
 ) -> tuple[list[AlertEventRecord], dict[str, Any]]:
     if path is None:
         return [], {
@@ -5004,9 +5182,29 @@ def _ingest_tv_cloud_alerts(
     out: list[AlertEventRecord] = []
     skipped_reasons: dict[str, int] = defaultdict(int)
     malformed_meta = [0]
+    holdout_flag = [False]
     for idx, evt in enumerate(events):
         if not isinstance(evt, Mapping):
             skipped_reasons["non_mapping_row"] += 1
+            continue
+        try:
+            parsed_alert_ts = _parse_consistent_alert_timestamp(
+                (evt,),
+                signal_ts_keys=("fired_at", "alert_ts_utc"),
+                signal_ns_keys=("fired_at_ns", "alert_ts_ns"),
+                field_name="tv_cloud",
+                grading_mode=grading_mode,
+                strict_holdout_raise=strict_holdout_raise,
+                holdout_flag=holdout_flag,
+            )
+        except HoldoutLeakageError:
+            raise
+        except CausalGuardViolationError:
+            raw_sym_check = evt.get("symbol")
+            if not isinstance(raw_sym_check, str) or not raw_sym_check.strip():
+                skipped_reasons["missing_symbol"] += 1
+            else:
+                skipped_reasons["invalid_timestamp"] += 1
             continue
         raw_sym = evt.get("symbol")
         if not isinstance(raw_sym, str) or not raw_sym.strip():
@@ -5017,20 +5215,10 @@ def _ingest_tv_cloud_alerts(
         except ValueError:
             skipped_reasons["invalid_symbol"] += 1
             continue
-        try:
-            parsed_alert_ts = _parse_consistent_alert_timestamp(
-                (evt,),
-                signal_ts_keys=("fired_at", "alert_ts_utc"),
-                signal_ns_keys=("fired_at_ns", "alert_ts_ns"),
-                field_name="tv_cloud",
-            )
-        except CausalGuardViolationError:
-            skipped_reasons["invalid_timestamp"] += 1
-            continue
         if parsed_alert_ts is None:
             skipped_reasons["missing_timestamp"] += 1
             continue
-        alert_ts, alert_ts_ns = parsed_alert_ts
+        alert_ts, alert_ts_ns, sig_ts, sig_ts_ns = parsed_alert_ts
 
         res = str(evt.get("resolution") or "1")
         if evt.get("alert_id") is not None and str(evt.get("alert_id")).strip():
@@ -5071,6 +5259,8 @@ def _ingest_tv_cloud_alerts(
                 raw_side=raw_side,
                 alert_ts_utc=alert_ts,
                 alert_ts_ns=alert_ts_ns,
+                signal_ts_utc=sig_ts,
+                signal_ts_ns=sig_ts_ns,
                 raw_entry_price=raw_entry,
                 raw_stop_price=evt.get("stop_price"),
                 source="tv_cloud_alerts_live_cache",
@@ -5105,6 +5295,8 @@ def _ingest_tv_cloud_alerts(
     }
     if schema_drifts:
         meta["schema_drift"] = ",".join(schema_drifts)
+    if holdout_flag[0]:
+        meta["holdout_contaminated"] = True
     return out, meta
 
 
@@ -5121,6 +5313,7 @@ def _parse_exact_utc_dt_and_ns(
     field_name: str,
     explicit_ns: Any = None,
     allow_epoch_ms: bool = False,
+    allow_epoch_sec: bool = False,
 ) -> tuple[datetime, int]:
     """Parse exact UTC datetime + integer epoch nanoseconds without float loss."""
     parsed_ns: int | None = None
@@ -5153,6 +5346,8 @@ def _parse_exact_utc_dt_and_ns(
             ts_ns = value
         elif allow_epoch_ms and 10**11 < value < 10**15:
             ts_ns = value * 1_000_000
+        elif allow_epoch_sec and 1 <= value <= 10**11:
+            ts_ns = value * _NS_PER_SEC
         else:
             raise CausalGuardViolationError(
                 f"{field_name} integer timestamp must be UTC epoch nanoseconds "
@@ -5199,6 +5394,72 @@ def _parse_exact_utc_dt_and_ns(
     raise CausalGuardViolationError(f"Unsupported timestamp type for {field_name}: {value!r}")
 
 
+def _scan_parseable_ts_aliases(
+    mapping: Mapping[str, Any],
+    ts_keys: Sequence[str],
+    *,
+    explicit_ns_key: str | None = None,
+    field_name: str,
+    allow_epoch_ms: bool = False,
+    allow_epoch_sec: bool = False,
+) -> tuple[list[tuple[datetime, int]], CausalGuardViolationError | None]:
+    """Parse every supplied timestamp alias independently so bad siblings never mask holdout."""
+    parsed: list[tuple[datetime, int]] = []
+    first_err: CausalGuardViolationError | None = None
+    if explicit_ns_key is not None and mapping.get(explicit_ns_key) is not None:
+        try:
+            parsed.append(
+                _parse_exact_utc_dt_and_ns(
+                    None,
+                    field_name=f"{field_name}.{explicit_ns_key}",
+                    explicit_ns=mapping[explicit_ns_key],
+                )
+            )
+        except CausalGuardViolationError as exc:
+            first_err = exc
+    for k in ts_keys:
+        if k not in mapping or mapping[k] is None:
+            continue
+        try:
+            parsed.append(
+                _parse_exact_utc_dt_and_ns(
+                    mapping[k],
+                    field_name=f"{field_name}.{k}",
+                    allow_epoch_ms=allow_epoch_ms,
+                    allow_epoch_sec=allow_epoch_sec,
+                )
+            )
+        except CausalGuardViolationError as exc:
+            if first_err is None:
+                first_err = exc
+    return parsed, first_err
+
+
+def _enforce_aliases_holdout_guard(
+    parsed_aliases: Sequence[tuple[datetime, int]],
+    *,
+    grading_mode: GradingMode | None,
+    strict_holdout_raise: bool,
+    label: str,
+) -> bool:
+    """Check EVERY parseable alias for sealed-holdout/pre-wall violations before any skip.
+
+    Raises ``HoldoutLeakageError`` when ``grading_mode == "FIT_PREWALL"`` or
+    ``strict_holdout_raise=True``; returns ``True`` if any alias touches sealed holdout under
+    ``LIVE_RECORD_SHADOW`` (non-raising shadow mode) so callers propagate
+    ``holdout_contaminated=True`` -> ``optuna_ready=False``.
+    """
+    enforce_raise = grading_mode == "FIT_PREWALL" or strict_holdout_raise
+    eff_mode: GradingMode = grading_mode if grading_mode is not None else DEFAULT_GRADING_MODE
+    touched_holdout = False
+    for dt_k, ns_k in parsed_aliases:
+        if enforce_raise:
+            _assert_dual_utc_et_temporal_wall(dt_k, mode=eff_mode, label=label, ts_ns=ns_k)
+        elif _is_sealed_holdout_dt(dt_k):
+            touched_holdout = True
+    return touched_holdout
+
+
 def _parse_all_ts_aliases(
     mapping: Mapping[str, Any],
     ts_keys: Sequence[str],
@@ -5208,25 +5469,15 @@ def _parse_all_ts_aliases(
     allow_epoch_ms: bool = False,
 ) -> list[tuple[datetime, int]]:
     """Parse ALL supplied timestamp aliases with exact ns (fail closed on any invalid value)."""
-    parsed: list[tuple[datetime, int]] = []
-    if explicit_ns_key is not None and mapping.get(explicit_ns_key) is not None:
-        parsed.append(
-            _parse_exact_utc_dt_and_ns(
-                None,
-                field_name=f"{field_name}.{explicit_ns_key}",
-                explicit_ns=mapping[explicit_ns_key],
-            )
-        )
-    for k in ts_keys:
-        if k not in mapping or mapping[k] is None:
-            continue
-        parsed.append(
-            _parse_exact_utc_dt_and_ns(
-                mapping[k],
-                field_name=f"{field_name}.{k}",
-                allow_epoch_ms=allow_epoch_ms,
-            )
-        )
+    parsed, first_err = _scan_parseable_ts_aliases(
+        mapping,
+        ts_keys,
+        explicit_ns_key=explicit_ns_key,
+        field_name=field_name,
+        allow_epoch_ms=allow_epoch_ms,
+    )
+    if first_err is not None:
+        raise first_err
     return parsed
 
 
@@ -5277,6 +5528,9 @@ def _canonical_decimal_str(dec: Decimal) -> str:
 
 def _load_forward_snapshots_with_meta(
     path: Path,
+    *,
+    grading_mode: GradingMode | None = None,
+    strict_holdout_raise: bool = False,
 ) -> tuple[list[ForwardPriceSnapshot], dict[str, Any]]:
     _assert_no_symlink_path(path, field_name="forward_snapshots_path")
     suffix = path.suffix.lower()
@@ -5311,16 +5565,49 @@ def _load_forward_snapshots_with_meta(
 
     snapshots: list[ForwardPriceSnapshot] = []
     skipped_malformed = 0
+    fwd_holdout_contaminated = False
+    all_eval_scan_keys: tuple[str, ...] = (
+        "eval_ts_utc",
+        "bar_close_utc",
+        "bar_close_ts_utc",
+        "quote_ts_utc",
+        "ts_utc",
+    )
+    open_ts_keys: tuple[str, ...] = ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc")
     for row in raw_items:
         if not isinstance(row, Mapping):
             skipped_malformed += 1
             continue
         raw_sym = _first_non_none(row, ("symbol", "tv_symbol"))
+        sym_label = (
+            raw_sym.strip().upper() if isinstance(raw_sym, str) and raw_sym.strip() else "UNKNOWN"
+        )
+        # Scan ALL parseable timestamp aliases for sealed-holdout contamination FIRST —
+        # before missing symbol/price, malformed sibling alias, or disagreement quarantine!
+        eval_scan_valid, _ = _scan_parseable_ts_aliases(
+            row,
+            all_eval_scan_keys,
+            explicit_ns_key="eval_ts_ns",
+            field_name="eval_ts_utc",
+        )
+        open_scan_valid, _ = _scan_parseable_ts_aliases(
+            row,
+            open_ts_keys,
+            explicit_ns_key="bar_open_ts_ns",
+            field_name="bar_open_ts_utc",
+        )
+        if _enforce_aliases_holdout_guard(
+            [*eval_scan_valid, *open_scan_valid],
+            grading_mode=grading_mode,
+            strict_holdout_raise=strict_holdout_raise,
+            label=f"forward_snapshot:{sym_label}",
+        ):
+            fwd_holdout_contaminated = True
         has_ohlc_fields = any(row.get(k) is not None for k in ("open", "high", "low"))
         eval_ts_keys: tuple[str, ...] = (
             ("eval_ts_utc", "bar_close_utc", "bar_close_ts_utc", "quote_ts_utc")
             if has_ohlc_fields
-            else ("eval_ts_utc", "bar_close_utc", "bar_close_ts_utc", "quote_ts_utc", "ts_utc")
+            else all_eval_scan_keys
         )
         px_raw = _first_non_none(row, ("price", "close", "last_price"))
         eval_ns_raw = row.get("eval_ts_ns")
@@ -5353,7 +5640,7 @@ def _load_forward_snapshots_with_meta(
             eval_dt, eval_ns = eval_parsed
             open_parsed = _parse_consistent_ts_aliases(
                 row,
-                ("bar_open_ts_utc", "bar_start_utc", "bar_open_utc"),
+                open_ts_keys,
                 explicit_ns_key="bar_open_ts_ns",
                 field_name="bar_open_ts_utc",
             )
@@ -5388,6 +5675,8 @@ def _load_forward_snapshots_with_meta(
                     bar_open_ts_ns=open_ns,
                 )
             )
+        except HoldoutLeakageError:
+            raise
         except (CausalGuardViolationError, ValueError, OverflowError):
             skipped_malformed += 1
             continue
@@ -5402,6 +5691,8 @@ def _load_forward_snapshots_with_meta(
     }
     if schema_drift is not None:
         meta["schema_drift"] = schema_drift
+    if fwd_holdout_contaminated:
+        meta["holdout_contaminated"] = True
     return snapshots, meta
 
 
@@ -5440,11 +5731,18 @@ def run_monitor_from_manifest_dir(
 
     movers_path = _resolve_manifest_file(root, "live_whole_market_movers_manifest.json")
     mover_contexts, mover_snapshots, movers_meta = _parse_movers_manifest(
-        movers_path, grading_mode=validated_mode
+        movers_path,
+        grading_mode=validated_mode,
+        strict_holdout_raise=strict_holdout_raise,
     )
 
     staged_path = _resolve_manifest_file(root, "staged_tv_presets.json")
-    staged_alerts, staged_meta = _ingest_staged_presets_json(staged_path, mover_contexts)
+    staged_alerts, staged_meta = _ingest_staged_presets_json(
+        staged_path,
+        mover_contexts,
+        grading_mode=validated_mode,
+        strict_holdout_raise=strict_holdout_raise,
+    )
 
     archived_alerts: list[AlertEventRecord] = []
     archived_meta: dict[str, Any] = {
@@ -5455,14 +5753,29 @@ def run_monitor_from_manifest_dir(
         "skipped_malformed_rows": 0,
     }
     if include_archived_presets:
-        archived_alerts, archived_meta = _ingest_archived_staged_presets(root, mover_contexts)
+        archived_alerts, archived_meta = _ingest_archived_staged_presets(
+            root,
+            mover_contexts,
+            grading_mode=validated_mode,
+            strict_holdout_raise=strict_holdout_raise,
+        )
         archived_meta["enabled"] = True
 
     gr_path = _resolve_manifest_file(root, "tv_grand_rank_alerts.json")
-    gr_alerts, gr_meta = _ingest_grand_rank_alerts(gr_path, mover_contexts)
+    gr_alerts, gr_meta = _ingest_grand_rank_alerts(
+        gr_path,
+        mover_contexts,
+        grading_mode=validated_mode,
+        strict_holdout_raise=strict_holdout_raise,
+    )
 
     cloud_path = _resolve_manifest_file(root, "tv_cloud_alerts_live_cache.json")
-    cloud_alerts, cloud_meta = _ingest_tv_cloud_alerts(cloud_path, mover_contexts)
+    cloud_alerts, cloud_meta = _ingest_tv_cloud_alerts(
+        cloud_path,
+        mover_contexts,
+        grading_mode=validated_mode,
+        strict_holdout_raise=strict_holdout_raise,
+    )
 
     file_snapshots: list[ForwardPriceSnapshot] = []
     fwd_meta: dict[str, Any] = {"present": False}
@@ -5476,7 +5789,11 @@ def run_monitor_from_manifest_dir(
     if resolved_fwd is not None:
         _assert_no_symlink_path(resolved_fwd, field_name="forward_snapshots_path")
         resolved_fwd = resolved_fwd.resolve()
-        file_snapshots, fwd_meta = _load_forward_snapshots_with_meta(resolved_fwd)
+        file_snapshots, fwd_meta = _load_forward_snapshots_with_meta(
+            resolved_fwd,
+            grading_mode=validated_mode,
+            strict_holdout_raise=strict_holdout_raise,
+        )
         fwd_meta["auto_discovered"] = auto_discovered
 
     # Exact-duplicate dedup precedence: live staged -> archive -> grand rank -> cloud
@@ -5541,6 +5858,10 @@ def run_monitor_from_manifest_dir(
         "raw_source_rows_seen": raw_source_rows_seen,
         "skipped_malformed_source_rows": skipped_malformed_source_rows,
         "degraded_reasons": degraded_reasons,
+        "holdout_contaminated_skipped_rows": any(
+            bool(m.get("holdout_contaminated"))
+            for m in (movers_meta, staged_meta, archived_meta, gr_meta, cloud_meta, fwd_meta)
+        ),
     }
     return build_post_alert_performance_manifest(
         alerts=all_alerts,
