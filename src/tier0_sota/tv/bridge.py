@@ -495,6 +495,67 @@ def is_tv_display_alert_payload(payload: Any) -> bool:
     )
 
 
+def _strict_unique_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    """Reject duplicate JSON object keys fail-closed (matches publisher.py strict decoding)."""
+    result: dict[str, Any] = {}
+    for key, val in items:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        result[key] = val
+    return result
+
+
+def _reject_json_constant(token: str) -> Any:
+    """Reject NaN/Infinity/-Infinity JSON constants fail-closed."""
+    raise ValueError(f"Non-finite JSON constant not allowed: {token!r}")
+
+
+def _parse_json_decimal_strict(text: str) -> Decimal:
+    """Decode JSON floats as exact finite Decimal to preserve high-precision distinct prices."""
+    try:
+        value = Decimal(text)
+    except InvalidOperation as exc:
+        raise ValueError(f"Invalid JSON decimal number: {text!r}") from exc
+    if not value.is_finite():
+        raise ValueError(f"Non-finite JSON number not allowed: {text!r}")
+    return value
+
+
+def _loads_strict_json(raw_text: str) -> Any:
+    """Parse JSON strictly: unique object keys, no NaN/Infinity, lossless Decimal floats."""
+    try:
+        return json.loads(
+            raw_text,
+            object_pairs_hook=_strict_unique_object,
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_json_decimal_strict,
+        )
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"Invalid JSON payload: {exc}") from exc
+
+
+def _format_decimal_exact_no_round(value: Decimal) -> str:
+    """Format a finite positive Decimal without ambient context rounding (no normalize())."""
+    if not value.is_finite():
+        raise ValueError("trigger_price must be finite")
+    sign, digits, exponent = value.as_tuple()
+    if sign or not isinstance(exponent, int):
+        raise ValueError("trigger_price must be a positive finite Decimal")
+    raw = "".join(str(d) for d in digits).lstrip("0")
+    if not raw:
+        raise ValueError("trigger_price must be strictly positive")
+    stripped = raw.rstrip("0")
+    exp = exponent + (len(raw) - len(stripped))
+    if len(stripped) > 64 or exp < -324 or exp > 9:
+        raise ValueError("trigger_price exceeds supported exact decimal precision")
+    if exp >= 0:
+        return stripped + ("0" * exp)
+    pos = len(stripped) + exp
+    if pos > 0:
+        return f"{stripped[:pos]}.{stripped[pos:]}"
+    return "0." + ("0" * (-pos)) + stripped
+
+
 def validate_tv_display_alert_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Validate a read-only tier0.tv-display-alert.v1 payload fail-closed (never stageable)."""
     if not isinstance(payload, Mapping):
@@ -512,7 +573,7 @@ def validate_tv_display_alert_payload(payload: Mapping[str, Any]) -> dict[str, A
             f"trigger_price {trig_preview!r} cannot be represented within (0, 1e9) without "
             "float underflow or upper-bound overflow"
         )
-    trig_exact = format(m.trigger_price.normalize(), "f")
+    trig_exact = _format_decimal_exact_no_round(m.trigger_price)
     digest_src = (
         f"{TV_DISPLAY_ALERT_SCHEMA_VERSION}:{m.signal}:{m.symbol}:{m.side}:{trig_exact}:{m.qty}"
     )
@@ -7580,9 +7641,9 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "cannot enter --live-intake"
             )
         if a.validate_display_alert == "-":
-            raw_disp = json.loads(sys.stdin.read())
+            raw_disp = _loads_strict_json(sys.stdin.read())
         else:
-            raw_disp = json.loads(
+            raw_disp = _loads_strict_json(
                 _read_regular_bytes_nofollow(Path(a.validate_display_alert)).decode("utf-8")
             )
         disp_items = raw_disp if isinstance(raw_disp, list) else [raw_disp]
@@ -7590,9 +7651,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         return
     if a.ingest_stdin or a.ingest_file is not None:
         if a.ingest_stdin:
-            raw = json.loads(sys.stdin.read())
+            raw = _loads_strict_json(sys.stdin.read())
         else:
-            raw = json.loads(_read_regular_bytes_nofollow(a.ingest_file).decode("utf-8"))
+            raw = _loads_strict_json(_read_regular_bytes_nofollow(a.ingest_file).decode("utf-8"))
         items = raw if isinstance(raw, list) else [raw]
         has_display = any(is_tv_display_alert_payload(item) for item in items)
         if has_display:

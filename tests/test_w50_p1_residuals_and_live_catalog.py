@@ -27,7 +27,6 @@ import shutil
 import stat
 import subprocess
 import sys
-import tracemalloc
 from decimal import Decimal
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from threading import Thread
@@ -496,23 +495,41 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
         with pytest.raises(ValueError):
             bridge.validate_tv_display_alert_payload(mutated)
 
-    # W78-OCR-BRIDGE-01 regression: subnormal scientific-notation Decimals (e.g. "1e-999999" at
-    # decimal Emin) MUST fail closed on float underflow BEFORE `format(..., "f")` expands ~1 MB.
-    was_tracing = tracemalloc.is_tracing()
-    if not was_tracing:
-        tracemalloc.start()
-    try:
-        tracemalloc.reset_peak()
-        with pytest.raises(ValueError, match=r"cannot be represented within \(0, 1e9\)") as exc_sub:
-            bridge.validate_tv_display_alert_payload({**base, "trigger_price": "1e-999999"})
-        _, peak_bytes = tracemalloc.get_traced_memory()
-    finally:
-        if not was_tracing:
-            tracemalloc.stop()
-    assert peak_bytes < 250_000
-    assert len(str(exc_sub.value)) <= 200
+    # W78-OCR-BRIDGE-01 + W85 ASTRA P2-1 regression: measure peak memory in an isolated fresh
+    # subprocess so pre-existing host tracemalloc state/peaks are never clobbered or counted.
+    import os
+    from decimal import localcontext
 
-    # Astra P1-4 regression: distinct high-precision Decimals keep distinct IDs & lossless string.
+    probe_code = (
+        "import json, tracemalloc\n"
+        "from tier0_sota.tv import bridge\n"
+        f"base = {base!r}\n"
+        "tracemalloc.start()\n"
+        "tracemalloc.reset_peak()\n"
+        "err = ''\n"
+        "try:\n"
+        "    bridge.validate_tv_display_alert_payload({**base, 'trigger_price': '1e-999999'})\n"
+        "except ValueError as exc:\n"
+        "    err = str(exc)\n"
+        "_, peak = tracemalloc.get_traced_memory()\n"
+        "tracemalloc.stop()\n"
+        "print(json.dumps({'err': err, 'peak': peak}))\n"
+    )
+    sub_env = {**os.environ, "PYTHONPATH": str(REPO_ROOT / "src")}
+    sub = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        env=sub_env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    probe_out = json.loads(sub.stdout)
+    assert "cannot be represented within (0, 1e9)" in probe_out["err"]
+    assert len(probe_out["err"]) <= 200
+    assert probe_out["peak"] < 250_000
+
+    # Astra P1-4 + W85 P2-2 regression: exact decimal formatting ignores ambient context precision
+    # and never collapses distinct high-precision Decimals (incl. unquoted JSON floats via CLI).
     hp_a = bridge.validate_tv_display_alert_payload(
         {**base, "trigger_price": "100.0000000000000001"}
     )
@@ -522,6 +539,75 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
     assert hp_a["trigger_price_decimal"] == "100.0000000000000001"
     assert hp_b["trigger_price_decimal"] == "100.0000000000000002"
     assert hp_a["display_alert_id"] != hp_b["display_alert_id"]
+
+    hp_28_a = bridge.validate_tv_display_alert_payload(
+        {**base, "trigger_price": Decimal("1.0000000000000000000000000001")}
+    )
+    hp_28_b = bridge.validate_tv_display_alert_payload(
+        {**base, "trigger_price": Decimal("1.0000000000000000000000000002")}
+    )
+    assert hp_28_a["trigger_price_decimal"] == "1.0000000000000000000000000001"
+    assert hp_28_b["trigger_price_decimal"] == "1.0000000000000000000000000002"
+    assert hp_28_a["display_alert_id"] != hp_28_b["display_alert_id"]
+
+    with localcontext() as ctx:
+        ctx.prec = 3
+        hp_p3 = bridge.validate_tv_display_alert_payload(
+            {**base, "trigger_price": Decimal("999999999")}
+        )
+    assert hp_p3["trigger_price_decimal"] == "999999999"
+
+    # W85 ASTRA P1 + P2-2 CLI regressions: strict JSON rejects duplicate keys & NaN in all modes,
+    # and preserves unquoted high-precision JSON numbers without float collapse.
+    base_json = json.dumps(base)
+    dup_paper = base_json.replace(
+        '"paper_only": true', '"paper_only": false, "paper_only": true', 1
+    )
+    nan_paper = base_json.replace('"paper_only": true', '"paper_only": NaN, "paper_only": true', 1)
+    dup_schema = base_json.replace(
+        f'"schema_version": "{bridge.TV_DISPLAY_ALERT_SCHEMA_VERSION}"',
+        f'"schema_version": "{bridge.TV_DISPLAY_ALERT_SCHEMA_VERSION}", '
+        '"schema_version": "tier0.tv-alert.v1"',
+        1,
+    )
+    # Verify actual CLI entrypoints (--validate-display-alert, --ingest-file, --ingest-stdin)
+    # reject duplicate keys / NaN before dispatch (0 stage calls).
+    import io
+
+    stage_calls = 0
+
+    def _boom_stager(*_args: object, **_kwargs: object) -> dict[str, object]:
+        nonlocal stage_calls
+        stage_calls += 1
+        raise AssertionError("stage_tv_alert_preset must never be called on invalid strict JSON")
+
+    monkeypatch.setattr(bridge, "stage_tv_alert_preset", _boom_stager)
+    bad_file = tmp_path / "bad_strict.json"
+    for bad_raw in (dup_paper, nan_paper, dup_schema):
+        bad_file.write_text(bad_raw, encoding="utf-8")
+        for argv in (
+            ["bridge.py", "--validate-display-alert", str(bad_file)],
+            ["bridge.py", "--ingest-file", str(bad_file)],
+        ):
+            monkeypatch.setattr(sys, "argv", argv)
+            with pytest.raises(ValueError):
+                bridge.main()
+        monkeypatch.setattr(sys, "argv", ["bridge.py", "--ingest-stdin"])
+        monkeypatch.setattr(sys, "stdin", io.StringIO(bad_raw))
+        with pytest.raises(ValueError):
+            bridge.main()
+    assert stage_calls == 0
+
+    raw_tpl = json.dumps({**base, "trigger_price": "__PRICE__"})
+    unq_a = bridge.validate_tv_display_alert_payload(
+        bridge._loads_strict_json(raw_tpl.replace('"__PRICE__"', "100.0000000000000001"))
+    )
+    unq_b = bridge.validate_tv_display_alert_payload(
+        bridge._loads_strict_json(raw_tpl.replace('"__PRICE__"', "100.0000000000000002"))
+    )
+    assert unq_a["trigger_price_decimal"] == "100.0000000000000001"
+    assert unq_b["trigger_price_decimal"] == "100.0000000000000002"
+    assert unq_a["display_alert_id"] != unq_b["display_alert_id"]
 
     # CLI `--validate-display-alert` and `--ingest-stdin` handle display alerts read-only
     # without writing staged_tv_presets.json or DuckDB.
