@@ -71,7 +71,7 @@ repos:
       - id: ast-grep-rules
         name: ast-grep full scan on rule or config changes
         entry: *ast-scan
-        args: [ast-grep-rules, --filter, '^(?:no-banned-library-import|no-live-execution-enabled-|no-claude-|no-banned-wrapper-)', --no-ignore, hidden, --]
+        args: [ast-grep-rules, --no-ignore, hidden, --]
         language: system
         files: '^(sgconfig\.yml|rules/)'
         pass_filenames: false

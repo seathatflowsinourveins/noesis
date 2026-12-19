@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ast
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -707,6 +708,146 @@ def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
         "no-claude-unharnessed-bypass-permissions-json",
     ) in str_fail_open_hits
 
+    # 6b5. autoAllowBashIfSandboxed false, omitted, or stringified under bypass must fail.
+    auto_allow_cases: tuple[tuple[str, dict[str, object]], ...] = (
+        (
+            "auto_allow_false",
+            {
+                "enabled": True,
+                "failIfUnavailable": True,
+                "allowUnsandboxedCommands": False,
+                "autoAllowBashIfSandboxed": False,
+            },
+        ),
+        (
+            "auto_allow_omitted",
+            {
+                "enabled": True,
+                "failIfUnavailable": True,
+                "allowUnsandboxedCommands": False,
+            },
+        ),
+        (
+            "auto_allow_stringified",
+            {
+                "enabled": True,
+                "failIfUnavailable": True,
+                "allowUnsandboxedCommands": False,
+                "autoAllowBashIfSandboxed": "true",
+            },
+        ),
+    )
+    for case_name, sandbox_payload in auto_allow_cases:
+        case_repo = _build_clean_repo(tmp_path / f"hidden_{case_name}", with_ast_grep_rules=True)
+        _write(
+            case_repo / ".claude" / "settings.json",
+            json.dumps(
+                {
+                    "permissions": {
+                        "defaultMode": "bypassPermissions",
+                        "deny": ["Read(.env)"],
+                        "ask": [],
+                    },
+                    "sandbox": sandbox_payload,
+                },
+                indent=2,
+            ),
+        )
+        rc_case = gate.main(
+            [
+                "--repo-root",
+                str(case_repo),
+                "--as-of-date",
+                "2026-12-16",
+                "--report-only",
+                "--json",
+            ]
+        )
+        assert rc_case == 2, f"{case_name} must fail closed"
+        rec_case = json.loads(capsys.readouterr().out)
+        case_hits = {
+            (f["path"], f["code"], f["severity"], f["evidence"].get("rule_id"))
+            for f in rec_case["checks"]["review_and_safety_invariants"]["findings"]
+        }
+        assert (
+            ".claude/settings.json",
+            "cli_native_safety_violation",
+            "P0",
+            "no-claude-unharnessed-bypass-permissions-json",
+        ) in case_hits, f"{case_name} missed unharnessed bypass rule: {case_hits}"
+        direct_case = subprocess.run(
+            [ag_bin, "scan", "--config", "sgconfig.yml", "--no-ignore", "hidden", "--threads", "2"],
+            cwd=case_repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert direct_case.returncode == 1, f"{case_name} direct ast-grep must fail"
+        assert (
+            "no-claude-unharnessed-bypass-permissions-json"
+            in direct_case.stdout + direct_case.stderr
+        )
+
+    # 6b6. Escaped-whitespace-only and mixed blank/non-string deny lists must fail closed.
+    raw_deny_cases: tuple[tuple[str, str], ...] = (
+        ("deny_escaped_tab", r'["\t"]'),
+        ("deny_escaped_newline", r'["\n"]'),
+        ("deny_escaped_crlf_ff", r'["\r\n", "\f"]'),
+        ("deny_escaped_u0020", r'["\u0020"]'),
+        ("deny_escaped_u00a0_lower", r'["\u00a0"]'),
+        ("deny_escaped_u00A0_upper", r'["\u00A0"]'),
+        ("deny_escaped_mixed_ws", r'[" \t\n\u0020\u3000 "]'),
+        ("deny_mixed_empty", r'["Read(.env)", ""]'),
+        ("deny_mixed_escaped_tab", r'["Read(.env)", "\t"]'),
+        ("deny_mixed_escaped_nbsp", r'["Read(.env)", "\u00a0"]'),
+        ("deny_mixed_non_string_num", r'["Read(.env)", 123]'),
+        ("deny_mixed_non_string_null", r'["Read(.env)", null]'),
+    )
+    for case_name, raw_deny_json in raw_deny_cases:
+        deny_repo = _build_clean_repo(tmp_path / f"hidden_{case_name}", with_ast_grep_rules=True)
+        raw_settings = (
+            '{\n  "permissions": {\n    "defaultMode": "bypassPermissions",\n'
+            f'    "deny": {raw_deny_json},\n    "ask": []\n  }},\n'
+            '  "sandbox": {\n    "enabled": true,\n    "failIfUnavailable": true,\n'
+            '    "allowUnsandboxedCommands": false,\n'
+            '    "autoAllowBashIfSandboxed": true\n  }\n}\n'
+        )
+        _write(deny_repo / ".claude" / "settings.json", raw_settings)
+        rc_deny = gate.main(
+            [
+                "--repo-root",
+                str(deny_repo),
+                "--as-of-date",
+                "2026-12-16",
+                "--report-only",
+                "--json",
+            ]
+        )
+        assert rc_deny == 2, f"{case_name} must fail closed"
+        rec_deny = json.loads(capsys.readouterr().out)
+        deny_hits = {
+            (f["path"], f["code"], f["severity"], f["evidence"].get("rule_id"))
+            for f in rec_deny["checks"]["review_and_safety_invariants"]["findings"]
+        }
+        assert (
+            ".claude/settings.json",
+            "cli_native_safety_violation",
+            "P0",
+            "no-claude-unharnessed-bypass-permissions-json",
+        ) in deny_hits, f"{case_name} missed unharnessed bypass rule: {deny_hits}"
+        direct_deny = subprocess.run(
+            [ag_bin, "scan", "--config", "sgconfig.yml", "--no-ignore", "hidden", "--threads", "2"],
+            cwd=deny_repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert direct_deny.returncode == 1, f"{case_name} direct ast-grep must fail"
+        assert (
+            "no-claude-unharnessed-bypass-permissions-json"
+            in direct_deny.stdout + direct_deny.stderr
+        )
+
     # 6c. Harnessed bypassPermissions (4-flag sandbox + non-empty deny list) passes with 0 hits.
     ok_claude = _build_clean_repo(tmp_path / "hidden_claude_ok", with_ast_grep_rules=True)
     _write(
@@ -894,6 +1035,22 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
     assert sandbox["failIfUnavailable"] is True
     assert sandbox["allowUnsandboxedCommands"] is False
     assert sandbox["autoAllowBashIfSandboxed"] is True
+
+    # Verify .pre-commit-config.yaml keeps ast-grep-rules unfiltered AND covers hidden dotfiles.
+    precommit_doc = yaml.safe_load((REPO_ROOT / ".pre-commit-config.yaml").read_text("utf-8"))
+    hooks_by_id = {h["id"]: h for r in precommit_doc["repos"] for h in r["hooks"]}
+    for hook_id in ("ast-grep", "ast-grep-rules"):
+        hook_args = " ".join(str(a) for a in hooks_by_id[hook_id].get("args", []))
+        assert not re.search(
+            r"--(?:off|filter|rule|min-severity|warning|hint|info)\b", hook_args
+        ), f"{hook_id} must remain unfiltered: {hook_args}"
+    rules_args = [str(a) for a in hooks_by_id["ast-grep-rules"].get("args", [])]
+    assert "--no-ignore" in rules_args and "hidden" in rules_args
+
+    # Verify Stage 3 MLflow loopback port aligns on :15000 (never stale :5000).
+    loop_doc = (REPO_ROOT / "docs" / "COMPOUNDING_SELF_REFLECTION_LOOP.md").read_text("utf-8")
+    assert ":5000" not in loop_doc
+    assert ":15000" in loop_doc
 
 
 def test_missing_ast_grep_or_config_fails_closed_p0(

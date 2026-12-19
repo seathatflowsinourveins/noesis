@@ -87,7 +87,7 @@ rule:
 id: no-claude-unharnessed-bypass-permissions-json
 language: json
 severity: error
-message: Claude Code permissions.defaultMode="bypassPermissions" requires an enforced sandbox (enabled=true, failIfUnavailable=true, allowUnsandboxedCommands=false) and a non-empty permissions.deny list.
+message: Claude Code permissions.defaultMode="bypassPermissions" requires an enforced sandbox (enabled=true, failIfUnavailable=true, allowUnsandboxedCommands=false, autoAllowBashIfSandboxed=true) and a non-empty permissions.deny list of non-blank strings.
 ignores:
   - 'tests/**'
   - 'docs/**'
@@ -142,6 +142,11 @@ rule:
                           all:
                             - has: { field: key, regex: '^"allowUnsandboxedCommands"$' }
                             - has: { field: value, kind: "false" }
+                      - has:
+                          kind: pair
+                          all:
+                            - has: { field: key, regex: '^"autoAllowBashIfSandboxed"$' }
+                            - has: { field: value, kind: "true" }
         - not:
             has:
               kind: pair
@@ -159,7 +164,30 @@ rule:
                             kind: array
                             has:
                               kind: string
-                              regex: '^".*\S.*"$'
+        - has:
+            kind: pair
+            all:
+              - has: { field: key, regex: '^"permissions"$' }
+              - has:
+                  field: value
+                  kind: object
+                  has:
+                    kind: pair
+                    all:
+                      - has: { field: key, regex: '^"deny"$' }
+                      - has:
+                          field: value
+                          kind: array
+                          has:
+                            any:
+                              - kind: string
+                                regex: '^"(?:[\s\u{200b}-\u{200d}\u{feff}]|\\[tnrf]|\\u(?i:00(?:0[9a-d]|1[c-f]|20|85|a0)|1680|20(?:0[0-9a-d]|2[89]|2f|5f)|3000|feff))*"$'
+                              - kind: number
+                              - kind: "true"
+                              - kind: "false"
+                              - kind: "null"
+                              - kind: object
+                              - kind: array
 ---
 id: no-claude-sandbox-fail-open-json
 language: json
