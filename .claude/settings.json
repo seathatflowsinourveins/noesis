@@ -51,6 +51,7 @@
     }
   },
   "permissions": {
+    "defaultMode": "auto",
     "deny": [
       "Edit(~/Documents/upstream/**)",
       "Read(~/Documents/upstream/**)",
@@ -113,5 +114,11 @@
       "mcp__nautilus-engine__stage_semi_auto_order_preset"
     ],
     "ask": []
+  },
+  "sandbox": {
+    "enabled": true,
+    "failIfUnavailable": true,
+    "allowUnsandboxedCommands": false,
+    "autoAllowBashIfSandboxed": false
   }
 }

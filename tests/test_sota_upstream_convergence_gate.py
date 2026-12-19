@@ -525,7 +525,12 @@ def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
         json.dumps(
             {
                 "permissions": {"defaultMode": "auto", "ask": []},
-                "sandbox": {"enabled": True, "allowUnsandboxedCommands": False},
+                "sandbox": {
+                    "enabled": True,
+                    "failIfUnavailable": True,
+                    "allowUnsandboxedCommands": False,
+                    "autoAllowBashIfSandboxed": False,
+                },
             },
             indent=2,
         ),
@@ -660,13 +665,31 @@ def test_gate_zero_self_invention_stdlib_pyyaml_only_zero_custom_parsers_and_zer
 
 
 def test_live_worktree_safety_invariants_hermetic() -> None:
-    """Verify check (d) incl. declarative ast-grep rules directly on REPO_ROOT."""
+    """Verify check (d) incl. declarative ast-grep rules and claude.dev sandbox on REPO_ROOT."""
     findings, meta = gate._check_review_and_safety_invariants(REPO_ROOT)
     assert findings == [], f"Unexpected safety invariant findings on REPO_ROOT: {findings}"
     assert meta["risk_py_sha256_actual"] == gate.EXPECTED_RISK_PY_SHA256
     assert meta["safety_manifests_verified"] == 2
     assert meta["ast_grep_safety_scan"] == {"ran": True, "hits": 0}
     assert all(status == "present" for status in meta["review_file_statuses"].values())
+
+    claude_cfg = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    perms = claude_cfg["permissions"]
+    assert perms["defaultMode"] == "auto"
+    deny_rules = set(perms["deny"])
+    assert {
+        "Edit(src/tier0_sota/risk.py)",
+        "Write(src/tier0_sota/risk.py)",
+        "Edit(/.claude/settings*.json)",
+        "Write(/.claude/settings*.json)",
+        "Edit(/.claude/hooks/**)",
+        "Write(/.claude/hooks/**)",
+    }.issubset(deny_rules)
+    sandbox = claude_cfg["sandbox"]
+    assert sandbox["enabled"] is True
+    assert sandbox["failIfUnavailable"] is True
+    assert sandbox["allowUnsandboxedCommands"] is False
+    assert sandbox["autoAllowBashIfSandboxed"] is False
 
 
 def test_missing_ast_grep_or_config_fails_closed_p0(
