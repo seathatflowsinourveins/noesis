@@ -1806,6 +1806,8 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
         ((2026, 12, 20, 12, 0), None, "2026-12-18", "UNAVAILABLE"),
         ((2026, 12, 20, 20, 15), "2026-12-21", "2026-12-18", "PENDING"),
         ((2026, 12, 21, 10, 0), "2026-12-21", "2026-12-18", "PENDING"),
+        ((2026, 12, 24, 20, 15), "2026-12-24", "2026-12-23", "CLOSED"),
+        ((2026, 12, 25, 12, 0), None, "2026-12-24", "UNAVAILABLE"),
     )
     frozen_out = tmp_path / "frozen_out"
     frozen_state = tmp_path / "frozen_state"
@@ -1856,9 +1858,11 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
 
     live_scan_clock = rc.capture_observer_clock_evidence(read_host_clock=True)
     live_pub_dt = datetime.fromisoformat(live_scan_clock["wall_utc"])
-    scan_delta_us = max(50_000, (live_scan_clock["clock_resolution_us"] or 1) * 4000)
+    res_us = live_scan_clock["clock_resolution_us"] or 1
+    rel_us = live_scan_clock.get("relative_error_bound_us") or 0
+    scan_delta_us = min(5_000_000, max(50_000, 4 * (res_us + rel_us)))
     live_scan_dt, shifted_scan_clock = _shift_clock_back(live_scan_clock, scan_delta_us)
-    live_doc, _ = _build_scan_for_clock(
+    live_doc, (exp_live_cur, exp_live_prior, exp_live_state) = _build_scan_for_clock(
         live_scan_dt, shifted_scan_clock, session_ref_dt=live_pub_dt
     )
     movers.write_text(json.dumps(live_doc), encoding="utf-8")
@@ -1885,6 +1889,15 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
         calibration=cal,
         calibration_sha256=cal_sha,
         prepare=p._prepare_publication,
+    )
+    live_meta = p.MetaManifest.model_validate_json((out / p.META_FILE).read_text(encoding="utf-8"))
+    live_daily = live_meta.rows[0].timeframes.daily
+    assert live_daily.current_session_date == (
+        None if exp_live_cur is None else exp_live_cur.isoformat()
+    )
+    assert live_daily.prior_session_date == exp_live_prior.isoformat()
+    assert live_daily.current_bar_state == (
+        "UNAVAILABLE" if exp_live_state is None else exp_live_state
     )
     if not hasattr(time, "CLOCK_BOOTTIME") and (
         live_scan_clock["boot_id"] is None or live_scan_clock["boottime_ns"] is None
