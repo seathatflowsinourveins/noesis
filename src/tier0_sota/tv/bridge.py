@@ -4492,6 +4492,12 @@ def stage_tv_alert_preset(
         observed_data_ts_utc_ms=observed_data_ts_utc_ms,
         now_ms=eff_now_ms,
     )
+    if eff_now_ms is None and not live_intake:
+        replay_ts_ms = preset.get("ts_utc_ms")
+        if type(replay_ts_ms) is int and 0 < replay_ts_ms <= (time.time_ns() // 1_000_000):
+            preset["staged_at_utc"] = datetime.fromtimestamp(
+                replay_ts_ms / 1000, tz=UTC
+            ).isoformat()
     # Preview may replay a historical bar under an overnight profile, but cannot
     # stage a sub-minute, closed-market, or cross-session bell bar.
     if not live_intake and preset["session"] == "OVERNIGHT":
@@ -4542,6 +4548,8 @@ def _stage_tv_alert_batch(
     venue: str = "IBKR",
     live_intake: bool = False,
     require_affirmative_borrow: bool = True,
+    now_ms: int | None = None,
+    now_utc: datetime | None = None,
 ) -> list[dict[str, Any]]:
     """Validate an entire alert batch fail-closed before committing atomically to all stores."""
     if not require_affirmative_borrow:
@@ -4562,10 +4570,18 @@ def _stage_tv_alert_batch(
                 venue=venue,
                 live_intake=live_intake,
                 require_affirmative_borrow=require_affirmative_borrow,
+                now_ms=now_ms,
+                now_utc=now_utc,
             )
         ]
     _require_native_bridge_path(staged_path)
     wl_manifest = _load_watchlist_manifest(watchlist_path)
+    wall_now_ms = time.time_ns() // 1_000_000
+    eff_now_ms = (
+        now_ms
+        if now_ms is not None
+        else (int(now_utc.astimezone(UTC).timestamp() * 1000) if now_utc is not None else None)
+    )
     validated: list[dict[str, Any]] = []
     for item in items:
         if not isinstance(item, Mapping):
@@ -4576,7 +4592,14 @@ def _stage_tv_alert_batch(
             venue=venue,
             live_intake=live_intake,
             require_affirmative_borrow=require_affirmative_borrow,
+            now_ms=eff_now_ms,
         )
+        if eff_now_ms is None and not live_intake:
+            replay_ts_ms = preset.get("ts_utc_ms")
+            if type(replay_ts_ms) is int and 0 < replay_ts_ms <= wall_now_ms:
+                preset["staged_at_utc"] = datetime.fromtimestamp(
+                    replay_ts_ms / 1000, tz=UTC
+                ).isoformat()
         if not live_intake and preset["session"] == "OVERNIGHT":
             close_ms = preset["ts_utc_ms"]
             if close_ms % 60_000 != 0:
@@ -4594,9 +4617,17 @@ def _stage_tv_alert_batch(
 
     with _staged_file_lock(staged_path):
         if live_intake and staged_path.is_file():
+            prune_now = (
+                now_utc.astimezone(UTC)
+                if now_utc is not None
+                else datetime.fromtimestamp(
+                    (eff_now_ms / 1000.0) if eff_now_ms is not None else (wall_now_ms / 1000.0),
+                    tz=UTC,
+                )
+            )
             prune_and_archive_staged_presets(
                 staged_path=staged_path,
-                now_utc=datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=UTC),
+                now_utc=prune_now,
             )
         _persist_staged_preset_batch_locked(
             staged_path,
@@ -4883,6 +4914,7 @@ def stage_symbol_from_live_quote(
         expected_source=cast(_IntakeSource, quote_res["payload"]["data_source"]),
         observed_data_source=quote_res["observed_data_source"],
         observed_data_ts_utc_ms=quote_res["observed_data_ts_utc_ms"],
+        now_utc=now_utc,
     )
     return {
         "ok": True,
