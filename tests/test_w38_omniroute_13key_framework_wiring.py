@@ -628,7 +628,7 @@ def test_inspect_ai_omniroute_direct_admits_all_3_paid_families(
     assert cfg["transport"] == "omniroute-direct"
     assert cfg["base_url"] == "http://127.0.0.1:20128/v1"
     assert cfg["model_base_url"] == "http://127.0.0.1:20128/v1"
-    assert cfg["model_args"] == {"api_key_var": "OMNIROUTE_API_KEY"}
+    assert cfg["model_args"] == {"api_key_var": "OMNIROUTE_API_KEY", "max_retries": 0}
     assert cfg["provider"] == provider
     assert cfg["wire_model"] == expected_wire
     assert cfg["model"] == expected_inspect_model
@@ -645,7 +645,7 @@ def test_inspect_ai_omniroute_direct_admits_all_3_paid_families(
     eval_kwargs = inspect_eval.resolve_inspect_eval_kwargs(cfg)
     assert eval_kwargs["model"] == expected_inspect_model
     assert eval_kwargs["model_base_url"] == "http://127.0.0.1:20128/v1"
-    assert eval_kwargs["model_args"] == {"api_key_var": "OMNIROUTE_API_KEY"}
+    assert eval_kwargs["model_args"] == {"api_key_var": "OMNIROUTE_API_KEY", "max_retries": 0}
 
 
 def test_inspect_ai_omniroute_binds_key_env_var_and_rejects_base_url_env_drift() -> None:
@@ -655,7 +655,10 @@ def test_inspect_ai_omniroute_binds_key_env_var_and_rejects_base_url_env_drift()
         provider="google", model="gemini/gemini-4-hydrogen", env=master_env
     )
     assert cfg_master["api_key_env_var"] == "OMNIROUTE_MASTER_API_KEY"
-    assert cfg_master["model_args"] == {"api_key_var": "OMNIROUTE_MASTER_API_KEY"}
+    assert cfg_master["model_args"] == {
+        "api_key_var": "OMNIROUTE_MASTER_API_KEY",
+        "max_retries": 0,
+    }
 
     # Scoped OMNIROUTE_API_KEY takes least-privilege precedence over OMNIROUTE_MASTER_API_KEY.
     scoped_env = {**master_env, "OMNIROUTE_API_KEY": "scoped-token-placeholder"}
@@ -663,7 +666,7 @@ def test_inspect_ai_omniroute_binds_key_env_var_and_rejects_base_url_env_drift()
         provider="google", model="gemini/gemini-4-hydrogen", env=scoped_env
     )
     assert cfg_scoped["api_key_env_var"] == "OMNIROUTE_API_KEY"
-    assert cfg_scoped["model_args"] == {"api_key_var": "OMNIROUTE_API_KEY"}
+    assert cfg_scoped["model_args"] == {"api_key_var": "OMNIROUTE_API_KEY", "max_retries": 0}
 
     # Conflicting OMNIROUTE_BASE_URL in environment vs explicit omniroute_base_url fails closed.
     drift_env = {
