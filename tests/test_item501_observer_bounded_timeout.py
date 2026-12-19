@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import os
 import random
@@ -14,6 +15,7 @@ import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -30,16 +32,6 @@ from requests.exceptions import (
     Timeout,
 )
 from requests.exceptions import ConnectionError as RequestsConnectionError
-from urllib3.connection import HTTPConnection
-from urllib3.connectionpool import HTTPConnectionPool
-from urllib3.exceptions import (
-    ConnectTimeoutError,
-    MaxRetryError,
-    NameResolutionError,
-    NewConnectionError,
-    ProtocolError,
-    ReadTimeoutError,
-)
 
 from tier0_sota.live import runner, scanner
 
@@ -939,10 +931,13 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     _run_batched_worker_prio(_bars_422_plus_kbi, KeyboardInterrupt)
 
     # R10-P1: Wrapped urllib3.ReadTimeoutError keeps rank 3 so JSONDecodeError always wins.
+    u3_conn_mod: Any = importlib.import_module("urllib3.connection")
+    u3_pool_mod: Any = importlib.import_module("urllib3.connectionpool")
+    u3_exc: Any = importlib.import_module("urllib3.exceptions")
     try:
         raise RequestsConnectionError(
-            ReadTimeoutError(
-                HTTPConnectionPool("data.alpaca.markets"),
+            u3_exc.ReadTimeoutError(
+                u3_pool_mod.HTTPConnectionPool("data.alpaca.markets"),
                 "http://data.alpaca.markets/v2/stocks/bars",
                 "Read timed out.",
             )
@@ -972,13 +967,13 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     _run_batched_worker_prio(_bars_json_error_first, JSONDecodeError)
 
     # R11-P1-1: MaxRetryError(ConnectTimeoutError) keeps rank 3 so JSONDecodeError always wins.
-    u3_pool = HTTPConnectionPool("data.alpaca.markets")
+    u3_pool = u3_pool_mod.HTTPConnectionPool("data.alpaca.markets")
     try:
         raise ConnectTimeout(
-            MaxRetryError(
+            u3_exc.MaxRetryError(
                 u3_pool,
                 "/v2/stocks/bars",
-                reason=ConnectTimeoutError("connect timed out"),
+                reason=u3_exc.ConnectTimeoutError("connect timed out"),
             )
         )
     except ConnectTimeout as raw_connect_timeout:
@@ -1004,19 +999,23 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     _run_batched_worker_prio(_bars_json_before_connect_timeout, JSONDecodeError)
 
     # R11-P1-2 & P2-1: Excluded transport & non-transport RequestExceptions fail closed.
-    u3_conn = HTTPConnection("data.alpaca.markets")
+    u3_conn = u3_conn_mod.HTTPConnection("data.alpaca.markets")
     excluded_trf_excs = (
-        NewConnectionError(u3_conn, "connection refused"),
-        NameResolutionError("data.alpaca.markets", u3_conn, socket.gaierror("dns lookup failed")),
-        ProtocolError("connection aborted"),
-        RequestsConnectionError(NewConnectionError(u3_conn, "wrapped refusal")),
-        RequestsConnectionError(
-            NameResolutionError("data.alpaca.markets", u3_conn, socket.gaierror("wrapped dns"))
+        u3_exc.NewConnectionError(u3_conn, "connection refused"),
+        u3_exc.NameResolutionError(
+            "data.alpaca.markets", u3_conn, socket.gaierror("dns lookup failed")
         ),
-        RequestsConnectionError(ProtocolError("wrapped protocol abort")),
+        u3_exc.ProtocolError("connection aborted"),
+        RequestsConnectionError(u3_exc.NewConnectionError(u3_conn, "wrapped refusal")),
+        RequestsConnectionError(
+            u3_exc.NameResolutionError(
+                "data.alpaca.markets", u3_conn, socket.gaierror("wrapped dns")
+            )
+        ),
+        RequestsConnectionError(u3_exc.ProtocolError("wrapped protocol abort")),
         RequestsConnectionError(InvalidURL("bad url")),
         RequestsConnectionError(json_decode_exc),
-        MaxRetryError(u3_pool, "/v2/stocks/trades", reason=None),
+        u3_exc.MaxRetryError(u3_pool, "/v2/stocks/trades", reason=None),
     )
     for perm_trf_exc in excluded_trf_excs:
         assert not scanner._is_transient_trf_error(perm_trf_exc)
@@ -1030,7 +1029,7 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         pin_symbols=("NVDA",),
         data_client=SimpleNamespace(get_stock_trades=lambda *_a, **_k: {}),
     )
-    raw_u3_read_to = ReadTimeoutError(
+    raw_u3_read_to = u3_exc.ReadTimeoutError(
         u3_pool, "http://data.alpaca.markets/v2/stocks/trades", "Read timed out."
     )
     with (
@@ -1051,9 +1050,9 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         patch.object(
             scanner.ExtremeMoverScanner,
             "_fetch_trf_window",
-            side_effect=NewConnectionError(u3_conn, "connection refused"),
+            side_effect=u3_exc.NewConnectionError(u3_conn, "connection refused"),
         ),
-        pytest.raises(NewConnectionError),
+        pytest.raises(u3_exc.NewConnectionError),
     ):
         obs_u3_perm.call("sip", 5.0, lambda: sc_u3_perm._enrich_sip(["NVDA"], datetime.now(UTC)))
     assert obs_u3_perm.status["sip"] == "unavailable"
@@ -1111,6 +1110,83 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     assert stalled_503_err.value.response.status_code == 503
     assert not runner._is_reconcile_timeout_error(stalled_503_err.value)
     assert runner._is_deferrable_reconcile_error(stalled_503_err.value)
+
+    # R13-P1-1: Stalled HTTP 429 body still notifies attached budgeter of Retry-After immediately.
+    obs_429_b = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sess_429_b = Session()
+    sess_429_b.trust_env = False
+    data_429_b = SimpleNamespace(_session=sess_429_b)
+    budgeter_429 = scanner.AlgoTraderPlusBudgeter(limit_rpm=10_000, safety_floor=0)
+    budgeter_429.observer = obs_429_b
+    budgeter_429.attach_to_client(data_429_b)
+    obs_429_b.mount(data_429_b)
+    r_429_b, p_429_b = socket.socketpair()
+    p_429_b.sendall(
+        b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 99\r\n\r\n"
+    )
+    with (
+        r_429_b,
+        p_429_b,
+        patch("urllib3.connection.HTTPConnection._new_conn", lambda _conn: r_429_b),
+        pytest.raises(Timeout) as stalled_429_err,
+    ):
+        obs_429_b.call(
+            "sip",
+            0.4,
+            lambda: sess_429_b.get("http://data.alpaca.markets/v2/stocks/trades?symbols=NVDA"),
+        )
+    assert stalled_429_err.value.response is not None
+    assert stalled_429_err.value.response.status_code == 429
+    assert budgeter_429.rate_limit_429_count == 1
+    with pytest.raises(Timeout, match="Quota reset exceeds observer deadline"):
+        obs_429_b.call("sip", 0.5, lambda: budgeter_429.acquire(1))
+
+    # R13-P1-2 & P2-2: Non-transport PermissionError/OSError chains & reasonless MaxRetryError(503).
+    perm_read_chain = PermissionError("denied")
+    perm_read_chain.__cause__ = raw_u3_read_to
+    timeout_from_perm = Timeout("wrapped perm")
+    timeout_from_perm.__cause__ = PermissionError("denied")
+    reasonless_503 = u3_exc.MaxRetryError(u3_pool, "/test", reason=None)
+    reasonless_503.response = resp_503
+    for non_trans in (
+        perm_read_chain,
+        timeout_from_perm,
+        RequestsConnectionError(OSError("disk error")),
+        reasonless_503,
+    ):
+        assert not scanner._is_transient_trf_error(non_trans)
+        assert scanner._worker_error_rank(non_trans) == 2
+        assert not runner._is_reconcile_timeout_error(non_trans)
+        assert not runner._is_deferrable_reconcile_error(non_trans)
+
+    # R13-P2-1: Completed 503 response hitting remaining() deadline preserves response=503.
+    obs_rem_503 = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sess_rem_503 = Session()
+    sess_rem_503.trust_env = False
+    obs_rem_503.mount(SimpleNamespace(_session=sess_rem_503))
+    r_rem, p_rem = socket.socketpair()
+    p_rem.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 2\r\n\r\nok")
+    rem_calls = 0
+
+    def _remaining_expires_after_body() -> float:
+        nonlocal rem_calls
+        rem_calls += 1
+        if rem_calls >= 2:
+            raise Timeout("Observer stage deadline expired")
+        return 5.0
+
+    with (
+        r_rem,
+        p_rem,
+        patch("urllib3.connection.HTTPConnection._new_conn", lambda _conn: r_rem),
+        patch.object(obs_rem_503, "remaining", side_effect=_remaining_expires_after_body),
+        pytest.raises(Timeout) as post_body_503,
+    ):
+        sess_rem_503.get("http://data.alpaca.markets/v2/stocks/trades?symbols=NVDA")
+    assert post_body_503.value.response is not None
+    assert post_body_503.value.response.status_code == 503
+    assert not runner._is_reconcile_timeout_error(post_body_503.value)
+    assert runner._is_deferrable_reconcile_error(post_body_503.value)
 
 
 if __name__ == "__main__":

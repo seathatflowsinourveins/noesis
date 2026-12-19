@@ -794,10 +794,13 @@ def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
 
 
 def _is_non_transient_node(node: BaseException, *, root: BaseException | None = None) -> bool:
-    """Return True if a single chain node is permanent, excluded transport, or non-transport."""
+    """Return True if a chain node is permanent, excluded transport, or unrecognized."""
     mro = type(node).__mro__
     if any(cls.__name__ in NON_TRANSIENT_TRANSPORT_ERROR_NAMES for cls in mro):
         return True
+    if isinstance(node, APIError):
+        status = _http_exc_status_code(node)
+        return not (status is not None and (status == 429 or 500 <= status <= 599))
     if isinstance(node, RequestException):
         if not any(
             cls.__name__ in (_TRANSIENT_REQUEST_WRAPPER_NAMES | {"HTTPError"})
@@ -805,23 +808,35 @@ def _is_non_transient_node(node: BaseException, *, root: BaseException | None = 
             for cls in mro
         ):
             return True
-    elif type(node).__module__.startswith("urllib3.") and not (
-        any(
+        status = _http_exc_status_code(node)
+        if status is not None:
+            return not (status == 429 or 500 <= status <= 599)
+        return any(
+            cls.__name__ == "HTTPError" and cls.__module__.startswith("requests.") for cls in mro
+        )
+    if type(node).__module__.startswith("urllib3."):
+        if any(
             cls.__name__ in _TRANSIENT_URLLIB3_TIMEOUT_NAMES
             and cls.__module__.startswith("urllib3.")
             for cls in mro
-        )
-        or type(node).__name__ == "MaxRetryError"
-    ):
+        ):
+            status = _http_exc_status_code(node)
+            return status is not None and not (status == 429 or 500 <= status <= 599)
+        if type(node).__name__ == "MaxRetryError":
+            has_cause = (
+                isinstance(getattr(node, "reason", None), BaseException)
+                or node.__cause__ is not None
+                or any(isinstance(arg, BaseException) for arg in node.args)
+            )
+            if not has_cause:
+                return True
+            status = _http_exc_status_code(node)
+            return status is not None and not (status == 429 or 500 <= status <= 599)
         return True
-    status = _http_exc_status_code(node)
-    if status is not None:
-        return not (status == 429 or 500 <= status <= 599)
-    if isinstance(node, RequestException) and any(
-        cls.__name__ == "HTTPError" and cls.__module__.startswith("requests.") for cls in mro
-    ):
-        return True
-    return isinstance(node, ValueError) and node is not root
+    if isinstance(node, (TimeoutError, ConnectionError)):
+        status = _http_exc_status_code(node)
+        return status is not None and not (status == 429 or 500 <= status <= 599)
+    return not (node is root and isinstance(node, ValueError))
 
 
 def _is_timeout_node(node: BaseException) -> bool:
@@ -980,7 +995,8 @@ class ObserverCycle:
         }
 
     def mount(self, client: Any) -> None:
-        adapter = ObserverDeadlineHTTPAdapter(self)
+        session = getattr(client, "_session", None)
+        adapter = ObserverDeadlineHTTPAdapter(self, session=session)
         for prefix in ("https://", "http://"):
             client._session.mount(prefix, adapter)
         # Run after the quota hook, before alpaca-py can enter its fixed retry sleep.
@@ -1000,10 +1016,64 @@ class ObserverCycle:
             raise
 
 
+def _record_budgeter_response(budgeter: AlgoTraderPlusBudgeter, response: Any) -> None:
+    """Update one budgeter from response headers at most once per Response object."""
+    seen_ids = getattr(response, "_tier0_budgeter_ids", None)
+    if not isinstance(seen_ids, set):
+        seen_ids = set()
+        with contextlib.suppress(AttributeError, TypeError):
+            response._tier0_budgeter_ids = seen_ids
+    bid = id(budgeter)
+    if bid in seen_ids:
+        return
+    seen_ids.add(bid)
+    headers = getattr(response, "headers", None)
+    status_code = getattr(response, "status_code", None)
+    req = getattr(response, "request", None)
+    resp_url = getattr(response, "url", None) or getattr(req, "url", None)
+    budgeter.update_from_headers(
+        headers if isinstance(headers, Mapping) else None,
+        status_code=int(status_code) if isinstance(status_code, int) else None,
+        url=str(resp_url) if resp_url is not None else None,
+    )
+
+
+def _notify_session_budgeters(session: Any, response: Any) -> None:
+    """Synchronize attached AlgoTraderPlusBudgeters as soon as HTTP headers arrive."""
+    attached_map = getattr(session, "_tier0_budgeters", None)
+    if isinstance(attached_map, weakref.WeakSet):
+        for budgeter in list(attached_map):
+            _record_budgeter_response(budgeter, response)
+
+
+def _transient_status_response(resp_obj: Any) -> Any | None:
+    """Return closed Response when status is 429/5xx so timeouts keep retryable HTTP code."""
+    resp_status = getattr(resp_obj, "status_code", None)
+    if (
+        isinstance(resp_status, int)
+        and not isinstance(resp_status, bool)
+        and (resp_status == 429 or 500 <= resp_status <= 599)
+    ):
+        with contextlib.suppress(Exception):
+            resp_obj.close()
+        return resp_obj
+    return None
+
+
 class ObserverDeadlineHTTPAdapter(HTTPAdapter):
-    def __init__(self, cycle: ObserverCycle) -> None:
+    def __init__(self, cycle: ObserverCycle, session: Any = None) -> None:
         super().__init__(max_retries=0)
         self.cycle = cycle
+        self._session_ref: weakref.ref[Any] | None = None
+        self._session_obj: Any = None
+        if session is not None:
+            try:
+                self._session_ref = weakref.ref(session)
+            except TypeError:
+                self._session_obj = session
+
+    def _bound_session(self) -> Any:
+        return self._session_ref() if self._session_ref is not None else self._session_obj
 
     def send(
         self,
@@ -1033,6 +1103,7 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
         response: Response | None = None
         try:
             response = super().send(request, True, (connect, read), verify, cert, proxies)
+            _notify_session_budgeters(self._bound_session(), response)
             status_code = getattr(response, "status_code", None)
             if (
                 isinstance(status_code, int)
@@ -1078,18 +1149,9 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                         if time.monotonic() >= self.cycle.deadline
                         else "Observer response body timed out"
                     )
-                    resp_obj = getattr(exc, "response", None) or response
-                    resp_status = getattr(resp_obj, "status_code", None)
-                    preserve_resp = (
-                        resp_obj
-                        if isinstance(resp_status, int)
-                        and not isinstance(resp_status, bool)
-                        and (resp_status == 429 or 500 <= resp_status <= 599)
-                        else None
+                    preserve_resp = _transient_status_response(
+                        getattr(exc, "response", None) or response
                     )
-                    if preserve_resp is not None:
-                        with contextlib.suppress(Exception):
-                            preserve_resp.close()
                     to_exc = Timeout(msg, response=preserve_resp, request=request)
                     self.cycle._record_failure(to_exc)
                     raise to_exc from exc
@@ -1099,7 +1161,15 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
             with contextlib.suppress(Exception):
                 response.close()
             raise perm_exc from None
-        self.cycle.remaining()
+        try:
+            self.cycle.remaining()
+        except Timeout as exc:
+            preserve_resp = _transient_status_response(response)
+            if preserve_resp is not None and getattr(exc, "response", None) is None:
+                to_exc = Timeout(str(exc), response=preserve_resp, request=request)
+                self.cycle._record_failure(to_exc)
+                raise to_exc from exc
+            raise
         return response
 
 
@@ -1265,32 +1335,25 @@ class AlgoTraderPlusBudgeter:
         if not isinstance(resp_hooks, list):
             return client
         with self._lock:
+            attached_map = getattr(session, "_tier0_budgeters", None)
+            if not isinstance(attached_map, weakref.WeakSet):
+                attached_map = weakref.WeakSet()
+                with contextlib.suppress(AttributeError, TypeError):
+                    session._tier0_budgeters = attached_map
             try:
                 if client in self._attached_clients:
+                    attached_map.add(self)
                     return client
                 self._attached_clients.add(client)
             except TypeError:
-                attached_map = getattr(session, "_tier0_budgeters", None)
-                if not isinstance(attached_map, weakref.WeakSet):
-                    attached_map = weakref.WeakSet()
-                    with contextlib.suppress(AttributeError, TypeError):
-                        session._tier0_budgeters = attached_map
                 if self in attached_map:
                     return client
-                attached_map.add(self)
+            attached_map.add(self)
         with contextlib.suppress(AttributeError, TypeError):
             session._tier0_budgeter_attached = True
 
         def _on_response(response: Any, *_args: Any, **_kwargs: Any) -> None:
-            headers = getattr(response, "headers", None)
-            status_code = getattr(response, "status_code", None)
-            req = getattr(response, "request", None)
-            resp_url = getattr(response, "url", None) or getattr(req, "url", None)
-            self.update_from_headers(
-                headers if isinstance(headers, Mapping) else None,
-                status_code=int(status_code) if isinstance(status_code, int) else None,
-                url=str(resp_url) if resp_url is not None else None,
-            )
+            _record_budgeter_response(self, response)
 
         resp_hooks.append(_on_response)
         return client

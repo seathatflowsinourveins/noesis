@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import importlib
 import json
 import logging
 import socket
@@ -20,15 +21,6 @@ import requests
 from alpaca.common.exceptions import APIError
 from alpaca.trading.client import TradingClient
 from requests.adapters import HTTPAdapter
-from urllib3.connection import HTTPConnection
-from urllib3.connectionpool import HTTPConnectionPool
-from urllib3.exceptions import (
-    ConnectTimeoutError,
-    NameResolutionError,
-    NewConnectionError,
-    ProtocolError,
-    ReadTimeoutError,
-)
 
 from tier0_sota import risk
 from tier0_sota.live import (
@@ -4991,23 +4983,39 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
     _assert_pass2_wrapped_perm_raises("bp_422", _BetweenPagesPermBroker(), bp_perm_exc)
 
     # R11-P1-2, P2-1 & P2-2: Raw/excluded urllib3 errors and Timeout-wrapped 429/503 handling.
-    r11_pool = HTTPConnectionPool("paper-api.alpaca.markets")
-    r11_conn = HTTPConnection("paper-api.alpaca.markets")
+    u3_conn_mod: Any = importlib.import_module("urllib3.connection")
+    u3_pool_mod: Any = importlib.import_module("urllib3.connectionpool")
+    u3_exc: Any = importlib.import_module("urllib3.exceptions")
+    r11_pool = u3_pool_mod.HTTPConnectionPool("paper-api.alpaca.markets")
+    r11_conn = u3_conn_mod.HTTPConnection("paper-api.alpaca.markets")
     for raw_u3_to in (
-        ReadTimeoutError(r11_pool, "/v2/account/activities/FILL", "Read timed out."),
-        ConnectTimeoutError("connect timed out"),
+        u3_exc.ReadTimeoutError(r11_pool, "/v2/account/activities/FILL", "Read timed out."),
+        u3_exc.ConnectTimeoutError("connect timed out"),
     ):
         assert runner._is_reconcile_timeout_error(raw_u3_to)
         assert runner._is_deferrable_reconcile_error(raw_u3_to)
 
+    perm_from_u3 = PermissionError("denied")
+    perm_from_u3.__cause__ = u3_exc.ReadTimeoutError(
+        r11_pool, "/v2/account/activities/FILL", "Read timed out."
+    )
+    timeout_from_perm = requests.exceptions.Timeout("wrapped perm")
+    timeout_from_perm.__cause__ = PermissionError("denied")
+    for non_trans_exc in (perm_from_u3, timeout_from_perm):
+        assert not runner._is_reconcile_timeout_error(non_trans_exc)
+        assert not runner._is_deferrable_reconcile_error(non_trans_exc)
+        assert not runner._is_deferrable_markout_error(non_trans_exc)
+
     for excl_idx, excl_exc in enumerate(
         (
-            NewConnectionError(r11_conn, "connection refused"),
-            NameResolutionError(
+            u3_exc.NewConnectionError(r11_conn, "connection refused"),
+            u3_exc.NameResolutionError(
                 "paper-api.alpaca.markets", r11_conn, socket.gaierror("dns failed")
             ),
-            requests.exceptions.ConnectionError(ProtocolError("aborted")),
+            requests.exceptions.ConnectionError(u3_exc.ProtocolError("aborted")),
             requests.exceptions.ConnectionError(requests.exceptions.InvalidURL("bad url")),
+            perm_from_u3,
+            timeout_from_perm,
         )
     ):
         assert not runner._is_reconcile_timeout_error(excl_exc)
@@ -5087,7 +5095,7 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
 
     raw_read_res, raw_read_counters, _ = _run_pass2_page1_exc(
         "raw_read_to",
-        ReadTimeoutError(r11_pool, "/v2/account/activities/FILL", "Read timed out."),
+        u3_exc.ReadTimeoutError(r11_pool, "/v2/account/activities/FILL", "Read timed out."),
     )
     assert raw_read_res[0] is None and raw_read_res[3] is False
     assert raw_read_counters.get("reconcile_faults", 0) == 0
@@ -5104,7 +5112,7 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
                 APIError('{"message":"upstream 503"}', http_error=_make_http_error(503)),
             ),
             _with_cause(
-                ReadTimeoutError(r11_pool, "/v2/account/activities/FILL", "Read timed out."),
+                u3_exc.ReadTimeoutError(r11_pool, "/v2/account/activities/FILL", "Read timed out."),
                 _make_http_error(429),
             ),
         )
@@ -5122,7 +5130,7 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
 
     class _PostFillU3TimeoutBroker(_PostFillAcctTimeoutBroker):
         def get_account(self) -> Any:
-            raise ReadTimeoutError(r11_pool, "/v2/account", "Read timed out.")
+            raise u3_exc.ReadTimeoutError(r11_pool, "/v2/account", "Read timed out.")
 
     pa_u3_acct = paper_farm.AlpacaPaperLane(
         account="ALPACA_PA1",
