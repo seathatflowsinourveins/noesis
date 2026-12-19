@@ -203,7 +203,9 @@ def _encode_png_and_luma_stats(img: Image.Image) -> tuple[bytes, float, float]:
 def test_cv_e2e_verifier_real_pillow_png_luma_and_blank_frame_rejection() -> None:
     """Test verify_cv_e2e_capture threshold logic on synthetic Pillow PNG fixtures.
 
-    Exercises real Pillow PNG rendering and luma/contrast math — not live Playwright capture or OCR.
+    Cases 1-3 render real Pillow PNG bytes and compute grayscale luma/contrast statistics; Case 4
+    passes synthetic ``CvPixelAndOcrAudit`` statistics to isolate ``luma_stddev < 2.0`` while
+    keeping ``contrast_p99_p01=150.0`` (not live Playwright capture or OCR).
     """
     width, height = 1440, 900
     prewall_ts = datetime(2026, 9, 24, 15, 0, tzinfo=UTC)
@@ -292,8 +294,7 @@ def test_cv_e2e_verifier_real_pillow_png_luma_and_blank_frame_rejection() -> Non
     lc_audit = ok_audit.model_copy(update={"luma_stddev": lc_std, "contrast_p99_p01": lc_contrast})
     lc_receipt = cv.verify_cv_e2e_capture(capture=lc_cap, pixel_ocr=lc_audit, now_utc=prewall_ts)
     assert lc_receipt.verdict == "FAIL"
-    assert "low_ink_contrast_p99_p01:40.0" in lc_receipt.reasons
-    assert not any(r.startswith("blank_or_flat_canvas") for r in lc_receipt.reasons)
+    assert lc_receipt.reasons == ("low_ink_contrast_p99_p01:40.0",)
 
     # 4. Low-luma-only isolated threshold check (luma_stddev=1.0 < 2.0, contrast=150.0 >= 120.0)
     low_luma_audit = ok_audit.model_copy(update={"luma_stddev": 1.0, "contrast_p99_p01": 150.0})
@@ -301,5 +302,4 @@ def test_cv_e2e_verifier_real_pillow_png_luma_and_blank_frame_rejection() -> Non
         capture=ok_cap, pixel_ocr=low_luma_audit, now_utc=prewall_ts
     )
     assert ll_receipt.verdict == "FAIL"
-    assert "blank_or_flat_canvas:luma_stddev=1.000" in ll_receipt.reasons
-    assert not any(r.startswith("low_ink_contrast_p99_p01") for r in ll_receipt.reasons)
+    assert ll_receipt.reasons == ("blank_or_flat_canvas:luma_stddev=1.000",)

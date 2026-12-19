@@ -176,8 +176,8 @@ def test_river_adwin_detects_step_shift_and_ignores_stationary() -> None:
             shift_drifts += 1
     assert shift_drifts >= 1
 
-    # Also exercise ADWIN through the real repository consumer (discovery.py:543-547)
-    # with VIX held flat at 15.0 so regime=-1 is driven by price/return drift, not VIX stress.
+    # Also exercise ADWIN through the real repository consumer (compute_causal_market_regime)
+    # with VIX held flat at 15.0 and oscillating shocks so bar 159 triggers -1 strictly via ADWIN.
     def _spy_vix_frame(returns: list[float]) -> pl.DataFrame:
         rows: list[dict[str, Any]] = []
         px = 500.0
@@ -210,21 +210,56 @@ def test_river_adwin_detects_step_shift_and_ignores_stationary() -> None:
             px = c
         return pl.DataFrame(rows).with_columns(pl.col("t_ns").cast(pl.Int64))
 
-    calm_rets = [0.0] + [0.0002] * 159
-    shock_rets = [0.0] + [0.0002] * 79 + [-0.20] * 80
+    from ml4t.engineer.features.regime import market_regime_classifier
+
+    calm_rets = [0.0] + [0.0002] * 164
+    shock_rets = [0.0] + [0.0002] * 64 + ([-0.20, 0.25] * 50)
+    shock_df = _spy_vix_frame(shock_rets)
+    tw = 30
+    col = pl.col
+    mdf = shock_df.with_columns(
+        col("symbol").cast(pl.Utf8).str.to_uppercase(),
+        (col("t_ns") + discovery.BAR_DURATION_NS).alias("t_close_ns"),
+    )
+    exprs = [
+        discovery._ny_date_expr("t_close_ns", "ny_day"),
+        (col("c") / col("c").shift(tw).clip(lower_bound=1e-6) - 1.0)
+        .fill_null(0.0)
+        .alias("win_ret"),
+        (col("c") / col("c").shift(1).clip(lower_bound=1e-6) - 1.0).fill_null(0.0).alias("bar_ret"),
+        col("c").rolling_mean(tw, min_samples=1).alias("ma"),
+        market_regime_classifier("h", "l", "c", "v").fill_null(0).alias("mrc"),
+    ]
+    sdf = discovery._with_daily_vwap(
+        mdf.filter(col("symbol") == "SPY").sort("t_ns").with_columns(exprs)
+    )
+    cl, vws, mas, wrs, brs = (
+        sdf[k].to_numpy().astype(float) for k in ("c", "vw", "ma", "win_ret", "bar_ret")
+    )
+    mrcs = sdf["mrc"].to_numpy().astype(int)
+    wcal = np.abs(wrs[tw : discovery.WARMUP_BARS])
+    cal_thr = max(1e-4, discovery._pelt_threshold(wcal))
     consumer_adwin = ADWIN(delta=0.01)
     drift_indices = [
         i
-        for i, b in enumerate(shock_rets)
-        if (consumer_adwin.update(abs(b)), consumer_adwin.drift_detected and b < 0)[1]
+        for i, b in enumerate(brs)
+        if (consumer_adwin.update(abs(float(b))), consumer_adwin.drift_detected and b < 0)[1]
     ]
-    assert drift_indices
+    adwin_only_indices = [
+        idx
+        for idx in drift_indices
+        if idx >= discovery.WARMUP_BARS
+        and cl[idx] < vws[idx]
+        and wrs[idx] > -cal_thr
+        and not (cl[idx] < mas[idx] and mrcs[idx] == 1)
+    ]
+    assert 159 in adwin_only_indices
 
     calm_reg = discovery.compute_causal_market_regime(_spy_vix_frame(calm_rets))
-    shock_reg = discovery.compute_causal_market_regime(_spy_vix_frame(shock_rets))
+    shock_reg = discovery.compute_causal_market_regime(shock_df)
     assert -1 not in calm_reg.values()
     shock_ts = sorted(shock_reg)
-    assert all(shock_reg[shock_ts[idx]] == -1 for idx in drift_indices)
+    assert all(shock_reg[shock_ts[idx]] == -1 for idx in adwin_only_indices)
 
 
 def test_compute_causal_market_regime_prefix_non_lookahead() -> None:
@@ -445,7 +480,7 @@ class LivePromotionStateMachine(RuleBasedStateMachine):
         next_now = self.now + timedelta(days=1)
         if next_now <= _MERIT_MAX_PREWALL_TS:
             self.now = next_now
-        self.seen_transitions.add("advance_clock_prewall")
+            self.seen_transitions.add("advance_clock_prewall")
 
     @rule()
     def step_clean_merit_pass(self) -> None:
@@ -471,6 +506,15 @@ class LivePromotionStateMachine(RuleBasedStateMachine):
                 assert cooloff is not None
                 completed = cooloff["cooloff_sessions_completed"]
                 if cooloff["released"] is True:
+                    assert (
+                        completed is not None
+                        and completed >= _MERIT_THRESHOLDS.demotion_cooloff_sessions
+                    )
+                    assert cooloff["evidence_newer_than_demotion"] is True
+                    if cooloff["live_causes"]:
+                        assert (
+                            cooloff["live_confirmed_round_trips_after_demotion"] or 0
+                        ) >= merit.LIVE_CAUSE_RELEASE_CONFIRMED_ROUND_TRIPS
                     assert entry["status"] == "PROMOTED"
                     assert entry["live_entry_eligible"] is True
                 else:
@@ -553,15 +597,52 @@ def test_live_promotion_paper_to_promoted_to_demoted_liveness() -> None:
     assert "DEMOTION_LATCHED" in s3["legs"]["LONG"]["hold_reasons"]
     assert s3["legs"]["LONG"]["live_entry_eligible"] is False
 
-    # Post-cooloff (>= 5 XNYS sessions, still strictly <= 2026-09-30) with fresh manifests
-    # newer than demotion and required clean operator-confirmed live round trips -> re-promoted.
+    # Near-boundary 1: enough sessions, 1 confirmed live round trip short -> stays DEMOTED.
     post_cooloff_ts = _MERIT_MAX_PREWALL_TS
     rec_post = fixture.evaluate(s2, post_cooloff_ts)
+    one_trip_short = tlm._trips(
+        merit.LIVE_CAUSE_RELEASE_CONFIRMED_ROUND_TRIPS - 1,
+        start=_MERIT_NOW_TS + timedelta(minutes=5),
+        authority="OPERATOR_CONFIRMED",
+    )
+    s_short_trips = merit.next_promotion_state(
+        s2,
+        rec_post,
+        live_evidence=tlm._live(one_trip_short),
+        now_utc=post_cooloff_ts,
+        thresholds=_MERIT_THRESHOLDS,
+    )
+    assert s_short_trips["legs"]["LONG"]["status"] == "DEMOTED"
+    assert s_short_trips["legs"]["LONG"]["cooloff"]["released"] is False
+    assert "DEMOTION_LATCHED" in s_short_trips["legs"]["LONG"]["hold_reasons"]
+    assert s_short_trips["legs"]["LONG"]["live_entry_eligible"] is False
+
+    # Near-boundary 2: enough confirmed trips, 1 XNYS session short (4 < 5) -> stays DEMOTED.
+    short_cooloff_ts = datetime(2026, 9, 28, 15, 0, 0, tzinfo=UTC)
+    rec_short_cooloff = fixture.evaluate(s2, short_cooloff_ts)
     confirmed_trips = tlm._trips(
         merit.LIVE_CAUSE_RELEASE_CONFIRMED_ROUND_TRIPS,
         start=_MERIT_NOW_TS + timedelta(minutes=5),
         authority="OPERATOR_CONFIRMED",
     )
+    s_short_sessions = merit.next_promotion_state(
+        s2,
+        rec_short_cooloff,
+        live_evidence=tlm._live(confirmed_trips),
+        now_utc=short_cooloff_ts,
+        thresholds=_MERIT_THRESHOLDS,
+    )
+    assert s_short_sessions["legs"]["LONG"]["status"] == "DEMOTED"
+    assert s_short_sessions["legs"]["LONG"]["cooloff"]["released"] is False
+    assert (
+        s_short_sessions["legs"]["LONG"]["cooloff"]["cooloff_sessions_completed"]
+        < _MERIT_THRESHOLDS.demotion_cooloff_sessions
+    )
+    assert "DEMOTION_LATCHED" in s_short_sessions["legs"]["LONG"]["hold_reasons"]
+    assert s_short_sessions["legs"]["LONG"]["live_entry_eligible"] is False
+
+    # Post-cooloff (>= 5 XNYS sessions, still strictly <= 2026-09-30) with fresh manifests
+    # newer than demotion and required clean operator-confirmed live round trips -> re-promoted.
     s4 = merit.next_promotion_state(
         s2,
         rec_post,
