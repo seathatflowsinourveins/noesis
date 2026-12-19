@@ -4117,7 +4117,7 @@ def build_default_sota_framework_workloads() -> tuple[FrameworkWorkloadSpec, ...
         FrameworkWorkloadSpec(
             workload_id="w36-pydantic-ai-edgar-catalyst-google",
             framework="pydantic-ai",
-            framework_version_pin="pydantic-ai-slim==2.79.0",
+            framework_version_pin="pydantic-ai-slim==2.81.0",
             repo_entrypoint="evals/edgar_catalyst_workflow.py",
             description=(
                 "Structured Pydantic AI SEC EDGAR & catalyst extraction bounded by causal "
