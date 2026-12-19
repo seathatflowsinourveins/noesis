@@ -2834,7 +2834,12 @@ def verify_matched_publication_pair(
     }
 
 
-def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> dict[str, Any]:
+def _build_entry_hold_surface(
+    manifest_dir: Path,
+    worker: Mapping[str, Any],
+    *,
+    now_utc: datetime | None = None,
+) -> dict[str, Any]:
     """Surface ``entry_hold.positions`` and ``unprotected_reason`` from supervisor & coverage."""
 
     def _safe_finite_float(raw_val: Any) -> float | None:
@@ -2855,7 +2860,18 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
         except (ValueError, OverflowError):
             return None
 
+    ref_now = (
+        (_opt_utc(now_utc.isoformat()) or datetime.now(UTC))
+        if isinstance(now_utc, datetime)
+        else datetime.now(UTC)
+    )
     raw_eh = worker.get("entry_hold")
+    worker_malformed_eh = (
+        bool(worker)
+        and "entry_hold" in worker
+        and raw_eh is not None
+        and not isinstance(raw_eh, Mapping)
+    )
     has_worker_eh = (
         bool(worker) and isinstance(raw_eh, Mapping) and isinstance(raw_eh.get("held"), bool)
     )
@@ -2873,25 +2889,67 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
 
     coverage = _read_json_safe(manifest_dir / "lossless_coverage_manifest.json")
     raw_cov_eh = coverage.get("entry_hold")
+    cov_malformed_eh = (
+        "entry_hold" in coverage and raw_cov_eh is not None and not isinstance(raw_cov_eh, Mapping)
+    )
     cov_eh = raw_cov_eh if isinstance(raw_cov_eh, Mapping) else {}
+    raw_cov_pos_top = coverage.get("entry_hold_positions")
+    cov_malformed_pos = (
+        "entry_hold_positions" in coverage
+        and raw_cov_pos_top is not None
+        and not isinstance(raw_cov_pos_top, list)
+    )
+    raw_table = coverage.get("share_protection_table")
+    cov_malformed_table = (
+        "share_protection_table" in coverage
+        and raw_table is not None
+        and not isinstance(raw_table, list)
+    )
     worker_dt = _opt_utc(worker.get("generated_at_utc"))
     cov_dt = _opt_utc(coverage.get("generated_at_utc"))
-    # When worker explicitly reports entry_hold strictly AFTER coverage, do not resurrect
-    # older coverage holds or protection-table rows. At equal/older/unknown timestamps, preserve
-    # worker holds (including HALT) alongside active coverage gaps.
+    worker_fresh = worker_dt is not None and -5.0 <= (ref_now - worker_dt).total_seconds() < 90.0
+    cov_not_future = cov_dt is not None and (ref_now - cov_dt).total_seconds() >= -5.0
+    raw_worker_cov = worker.get("lossless_coverage")
+    worker_cov: Mapping[str, Any] = raw_worker_cov if isinstance(raw_worker_cov, Mapping) else {}
+    cov_gen = (
+        coverage.get("coverage_generation_id")
+        or coverage.get("publication_generation_id")
+        or coverage.get("inputs_hash")
+    )
+    worker_gen = (
+        worker.get("coverage_generation_id")
+        or worker.get("publication_generation_id")
+        or worker_cov.get("inputs_hash")
+    )
+    worker_cov_dt = _opt_utc(worker_cov.get("generated_at_utc"))
+    generation_bound = (cov_gen is None and worker_gen is None) or (
+        cov_gen is not None and worker_gen is not None and str(worker_gen) == str(cov_gen)
+    )
+    if worker_cov_dt is not None and cov_dt is not None and worker_cov_dt < cov_dt:
+        generation_bound = False
+    # A fresh, non-future, generation-bound worker heartbeat may clear stale coverage hold
+    # metadata (entry_hold / entry_hold_positions), but explicit share_protection_table rows
+    # with unprotected_shares_count > 0 or malformed payloads are NEVER skipped.
     worker_strictly_newer = (
-        has_worker_eh and worker_dt is not None and cov_dt is not None and worker_dt > cov_dt
+        has_worker_eh
+        and worker_fresh
+        and cov_not_future
+        and worker_dt is not None
+        and cov_dt is not None
+        and worker_dt > cov_dt
+        and generation_bound
     )
 
-    has_unprotected_row = False
+    cov_meta_hold = False
     if not worker_strictly_newer:
-        for raw_cov_pos in (coverage.get("entry_hold_positions"), cov_eh.get("positions")):
+        for raw_cov_pos in (raw_cov_pos_top, cov_eh.get("positions")):
             if isinstance(raw_cov_pos, list):
                 for p in raw_cov_pos:
                     ps = str(p).strip()
                     if ps and ps not in pos_set:
                         positions.append(ps)
                         pos_set.add(ps)
+                        cov_meta_hold = True
         raw_cov_reasons = cov_eh.get("unprotected_reasons")
         if isinstance(raw_cov_reasons, Mapping):
             for k, v in raw_cov_reasons.items():
@@ -2899,66 +2957,77 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
                 val_s = str(v).strip() if v is not None else ""
                 if key_s and val_s and key_s not in reasons_by_pos:
                     reasons_by_pos[key_s] = val_s
-        initial_pos_set = set(positions)
-        table = coverage.get("share_protection_table")
-        if isinstance(table, list):
-            cov_session_s = str(coverage.get("session") or "").strip().upper()
-            for row in table:
-                if not isinstance(row, Mapping):
-                    continue
-                key_s = (
-                    f"{str(row.get('account') or '').strip()}:"
-                    f"{str(row.get('symbol') or '').strip()}"
-                )
-                unprot_shares = _safe_finite_float(row.get("unprotected_shares_count"))
-                malformed_unprot = unprot_shares is None or unprot_shares < 0
-                raw_reason_s = str(row.get("unprotected_reason") or "").strip()
-                raw_trans_s = str(row.get("owner_criterion_held_transition") or "").strip()
-                raw_mode_s = str(row.get("mode") or "").strip()
-                is_closed_row = (
-                    cov_session_s == "CLOSED"
-                    or raw_reason_s == "MARKET_CLOSED"
-                    or raw_trans_s == "CLOSED_SESSION_EXECUTION_IMPOSSIBLE"
-                    or raw_mode_s == "UNPROTECTED:MARKET_CLOSED"
-                )
-                whole_f = _safe_finite_float(row.get("whole_shares"))
-                resting_f = _safe_finite_float(row.get("resting_stop_shares"))
-                exit_f = _safe_finite_float(row.get("exit_in_flight_shares")) or 0.0
-                dormant_closed_covered = (
-                    not malformed_unprot
-                    and is_closed_row
-                    and whole_f is not None
-                    and resting_f is not None
-                    and whole_f >= 1.0
-                    and resting_f + exit_f >= whole_f
-                )
-                if dormant_closed_covered:
-                    continue
-                raw_r = row.get("unprotected_reason") or row.get("owner_criterion_held_transition")
-                row_unprotected = malformed_unprot or (
-                    (unprot_shares is not None and unprot_shares > 0) or bool(raw_reason_s)
-                )
-                if row_unprotected:
-                    has_unprotected_row = True
-                    if key_s != ":" and key_s not in pos_set:
-                        positions.append(key_s)
-                        pos_set.add(key_s)
-                elif key_s not in initial_pos_set:
-                    continue
-                if raw_r is not None and str(raw_r).strip() and key_s not in reasons_by_pos:
-                    reasons_by_pos[key_s] = str(raw_r).strip()
-                elif malformed_unprot and key_s != ":" and key_s not in reasons_by_pos:
-                    reasons_by_pos[key_s] = "UNPROTECTED_SHARES_COUNT_MISSING_OR_UNPARSEABLE"
+        if cov_eh.get("held") is True:
+            cov_meta_hold = True
 
-    cov_active_hold = (
-        False
-        if worker_strictly_newer
-        else bool(cov_eh.get("held") is True or bool(positions) or has_unprotected_row)
+    has_unprotected_row = bool(
+        worker_malformed_eh or cov_malformed_eh or cov_malformed_pos or cov_malformed_table
     )
+    if worker_malformed_eh:
+        reasons_by_pos.setdefault("WORKER", "ENTRY_HOLD_MALFORMED")
+    if cov_malformed_eh:
+        reasons_by_pos.setdefault("COVERAGE", "COVERAGE_ENTRY_HOLD_MALFORMED")
+    if cov_malformed_pos:
+        reasons_by_pos.setdefault("COVERAGE", "COVERAGE_POSITIONS_MALFORMED")
+    if cov_malformed_table:
+        reasons_by_pos.setdefault("COVERAGE", "COVERAGE_TABLE_MALFORMED")
+
+    initial_pos_set = set(positions)
+    if isinstance(raw_table, list):
+        cov_session_s = str(coverage.get("session") or "").strip().upper()
+        for row in raw_table:
+            if not isinstance(row, Mapping):
+                has_unprotected_row = True
+                reasons_by_pos.setdefault("COVERAGE", "COVERAGE_ROW_MALFORMED")
+                continue
+            key_s = (
+                f"{str(row.get('account') or '').strip()}:{str(row.get('symbol') or '').strip()}"
+            )
+            unprot_shares = _safe_finite_float(row.get("unprotected_shares_count"))
+            malformed_unprot = unprot_shares is None or unprot_shares < 0
+            raw_reason_s = str(row.get("unprotected_reason") or "").strip()
+            raw_trans_s = str(row.get("owner_criterion_held_transition") or "").strip()
+            raw_mode_s = str(row.get("mode") or "").strip()
+            is_closed_row = (
+                cov_session_s == "CLOSED"
+                or raw_reason_s == "MARKET_CLOSED"
+                or raw_trans_s == "CLOSED_SESSION_EXECUTION_IMPOSSIBLE"
+                or raw_mode_s == "UNPROTECTED:MARKET_CLOSED"
+            )
+            whole_f = _safe_finite_float(row.get("whole_shares"))
+            resting_f = _safe_finite_float(row.get("resting_stop_shares"))
+            exit_f = _safe_finite_float(row.get("exit_in_flight_shares")) or 0.0
+            dormant_closed_covered = (
+                not malformed_unprot
+                and is_closed_row
+                and whole_f is not None
+                and resting_f is not None
+                and whole_f >= 1.0
+                and resting_f + exit_f >= whole_f
+            )
+            if dormant_closed_covered:
+                continue
+            raw_r = row.get("unprotected_reason") or row.get("owner_criterion_held_transition")
+            row_unprotected = malformed_unprot or (
+                (unprot_shares is not None and unprot_shares > 0) or bool(raw_reason_s)
+            )
+            if row_unprotected:
+                has_unprotected_row = True
+                if key_s != ":" and key_s not in pos_set:
+                    positions.append(key_s)
+                    pos_set.add(key_s)
+            elif key_s not in initial_pos_set:
+                continue
+            if raw_r is not None and str(raw_r).strip() and key_s not in reasons_by_pos:
+                reasons_by_pos[key_s] = str(raw_r).strip()
+            elif malformed_unprot and key_s != ":" and key_s not in reasons_by_pos:
+                reasons_by_pos[key_s] = "UNPROTECTED_SHARES_COUNT_MISSING_OR_UNPARSEABLE"
+
+    cov_active_hold = bool(has_unprotected_row or cov_meta_hold)
     if worker_strictly_newer:
-        held = eh.get("held") is True
+        held = bool(eh.get("held") is True or has_unprotected_row or worker_malformed_eh)
     else:
-        held = bool(eh.get("held") is True or cov_active_hold)
+        held = bool(worker_malformed_eh or eh.get("held") is True or cov_active_hold)
     if not held:
         positions = []
         reasons_by_pos = {}
@@ -2970,7 +3039,7 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
     )
     holds_raw = (
         eh.get("holds_total")
-        if worker_strictly_newer
+        if worker_strictly_newer and not has_unprotected_row
         else (eh.get("holds_total") or cov_eh.get("holds_total"))
     )
     if not holds_raw:
@@ -2978,12 +3047,15 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
     holds_f = _safe_finite_float(holds_raw)
     holds_total = int(holds_f) if holds_f is not None and holds_f >= 0 else (1 if held else 0)
     cause_val = (
-        (eh.get("cause") or ("HALT" if held and not cov_active_hold else None))
+        (
+            eh.get("cause")
+            or ("PROTECTION_GAP" if has_unprotected_row else ("HALT" if held else None))
+        )
         if worker_strictly_newer
         else (eh.get("cause") or cov_eh.get("cause"))
     )
     since_val = (
-        eh.get("since_utc")
+        (eh.get("since_utc") or (cov_eh.get("since_utc") if has_unprotected_row else None))
         if worker_strictly_newer
         else (eh.get("since_utc") or cov_eh.get("since_utc"))
     )
@@ -3693,7 +3765,10 @@ class PaperPerformanceAggregator:
                 metrics["worker_verified"] = bool(ibkr_worker_live_healthy and ibkr_fills_ok)
             else:
                 metrics["worker_verified"] = False
-        entry_hold_surface = _build_entry_hold_surface(self.manifest_dir, worker)
+        resolved_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+        entry_hold_surface = _build_entry_hold_surface(
+            self.manifest_dir, worker, now_utc=resolved_now
+        )
         cursor_max_lag_threshold = 600.0
         deployed_blockers: list[str] = []
         if entry_hold_surface.get("held") is True:
@@ -3863,7 +3938,6 @@ class PaperPerformanceAggregator:
             rpm_activity_breakdown_60s=rpm_activity,
             multi_interval_sota_decisions=multi_interval_summary,
         )
-        resolved_now = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
         eff_max_age = (
             DEFAULT_GENAI_RECEIPT_MAX_AGE_SECONDS
             if genai_max_age_seconds is None

@@ -5360,6 +5360,152 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
     assert deferred_none["ALPACA_PA1"]["inventory_parity"]["inventory_parity_ok"] is False
     assert deferred_none["ALPACA_PA1"]["inventory_parity"]["inventory_parity_reason"] != "ok"
 
+    # Phase-12 P1-2: dropped keep-alive sockets, MaxRetryError(NewConnectionError), and DNS
+    # failures defer cleanly while auth/TLS/schema stay strict; multi-lane permanent failures still
+    # publish healthy siblings and FAILING status on the failing lane before raising.
+    import http.client as _http_client
+    import socket as _socket
+
+    for trans_exc in (
+        requests.exceptions.ConnectionError(
+            _fake_u3(
+                "ProtocolError",
+                "Connection aborted.",
+                _http_client.RemoteDisconnected("Remote end closed connection without response"),
+            )
+        ),
+        _fake_u3(
+            "MaxRetryError",
+            "retries exhausted",
+            reason=_fake_u3("NewConnectionError", "connect dropped"),
+        ),
+        requests.exceptions.ConnectionError(
+            _fake_u3(
+                "MaxRetryError",
+                "retries exhausted",
+                reason=_fake_u3("NewConnectionError", "connect dropped"),
+            )
+        ),
+        _socket.gaierror(-3, "Temporary failure in name resolution"),
+        _fake_u3(
+            "NameResolutionError",
+            "dns lookup failed",
+            _socket.gaierror(-3, "Temporary failure in name resolution"),
+        ),
+    ):
+        assert runner._is_deferrable_reconcile_error(trans_exc), repr(trans_exc)
+        assert runner._is_deferrable_markout_error(trans_exc), repr(trans_exc)
+        assert runner._is_transient_broker_error(trans_exc), repr(trans_exc)
+
+    for strict_exc in (
+        requests.exceptions.SSLError("tls handshake failed"),
+        requests.exceptions.ChunkedEncodingError("bad chunk"),
+        _make_http_error(401),
+        _fake_u3(
+            "MaxRetryError",
+            "retries exhausted",
+            reason=requests.exceptions.SSLError("tls failed"),
+        ),
+    ):
+        assert not runner._is_deferrable_reconcile_error(strict_exc), repr(strict_exc)
+        assert not runner._is_deferrable_markout_error(strict_exc), repr(strict_exc)
+
+    pa_drop = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=SimpleNamespace(
+            get=lambda *_a, **_k: (_ for _ in ()).throw(
+                requests.exceptions.ConnectionError(
+                    _fake_u3(
+                        "ProtocolError",
+                        "Connection aborted.",
+                        _http_client.RemoteDisconnected("Remote end closed connection"),
+                    )
+                )
+            ),
+            get_all_positions=lambda: [],
+        ),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=park401_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    with monkeypatch.context() as mp_drop:
+        mp_drop.setattr(runner, "reconcile_fills", real_reconcile_fills)
+        drop_clean, _drop_err, _drop_parked, drop_fault, _drop_out = (
+            runner._reconcile_lane_observation(
+                pa_drop,
+                shared_data,
+                lane_deadline=time.monotonic() + 10.0,
+                run_parked_step=False,
+            )
+        )
+    assert drop_clean is False and drop_fault is True
+    assert pa_drop.counters.get("reconcile_faults", 0) == 1
+
+    iso_dir = tmp_path / "p12_multilane_iso"
+    iso_dir.mkdir()
+    _seed_healthy_paper_farm(iso_dir)
+
+    _iso_ids = {
+        "ALPACA_PA1": "00000000-0000-4000-8000-000000000001",
+        "ALPACA_PA2": "00000000-0000-4000-8000-000000000002",
+        "ALPACA_PA3": "00000000-0000-4000-8000-000000000003",
+    }
+
+    class _IsoBroker:
+        def __init__(self, acct: str, fail_401: bool) -> None:
+            self.acct = acct
+            self.fail_401 = fail_401
+
+        def get_account(self) -> SimpleNamespace:
+            return SimpleNamespace(
+                id=_iso_ids[self.acct],
+                equity="25000.00",
+                last_equity="25000.00",
+                status="ACTIVE",
+                trading_blocked=False,
+                account_blocked=False,
+                trade_suspended_by_user=False,
+            )
+
+        def get_all_positions(self) -> list[Any]:
+            return []
+
+        def get_orders(self, _req: Any = None) -> list[Any]:
+            return []
+
+        def get(self, _path: str, _params: dict[str, Any] | None = None) -> list[Any]:
+            if self.fail_401:
+                raise APIError('{"message":"unauthorized"}', http_error=_make_http_error(401))
+            return []
+
+    iso_clients = {
+        "ALPACA_PA1": _IsoBroker("ALPACA_PA1", False),
+        "ALPACA_PA2": _IsoBroker("ALPACA_PA2", True),
+        "ALPACA_PA3": _IsoBroker("ALPACA_PA3", False),
+    }
+    iso_farm = paper_farm.PaperFarmCoordinator(iso_dir, alpaca_clients=iso_clients)
+    with monkeypatch.context() as mp_iso:
+        mp_iso.setattr(runner, "reconcile_fills", real_reconcile_fills)
+        mp_iso.setattr(runner, "refresh_markouts", lambda *_a, **_k: 0)
+        mp_iso.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
+        with pytest.raises(APIError):
+            runner.refresh_accounts(
+                iso_farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=True,
+                reconcile_timeout_secs=10.0,
+            )
+    for ok_acct in ("ALPACA_PA1", "ALPACA_PA3"):
+        ok_doc = json.loads(iso_farm.lanes[ok_acct].status_path.read_text(encoding="utf-8"))
+        assert ok_doc["reconcile_status"] == "OK"
+    fail_doc = json.loads(iso_farm.lanes["ALPACA_PA2"].status_path.read_text(encoding="utf-8"))
+    assert fail_doc["reconcile_status"] == "FAILING"
+    assert "unauthorized" in str(fail_doc.get("last_reconcile_error") or "").lower()
+
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(
     tmp_path: Path,

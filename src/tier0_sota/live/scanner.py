@@ -758,6 +758,77 @@ _TRANSIENT_URLLIB3_TIMEOUT_NAMES = frozenset(
 )
 
 
+def _is_dropped_socket_exc(node: BaseException) -> bool:
+    """Return True for dropped keep-alive / reset socket exceptions without importing stdlib."""
+    if isinstance(node, (ConnectionResetError, BrokenPipeError)):
+        return True
+    return any(cls.__name__ == "RemoteDisconnected" for cls in type(node).__mro__)
+
+
+def _is_gaierror_node(node: BaseException) -> bool:
+    """Return True for ``socket.gaierror`` DNS lookup exceptions without importing ``socket``."""
+    return isinstance(node, OSError) and any(
+        cls.__name__ == "gaierror" and cls.__module__ == "socket" for cls in type(node).__mro__
+    )
+
+
+def _is_dropped_keepalive_protocol_error(node: BaseException) -> bool:
+    """Return True for a urllib3 ``ProtocolError`` caused solely by a dropped socket."""
+    if type(node).__name__ != "ProtocolError":
+        return False
+    inner = [c for c in _iter_exception_chain(node) if c is not node]
+    if not any(_is_dropped_socket_exc(c) for c in inner):
+        return False
+    return not any(
+        _http_exc_status_code(c) is not None
+        or type(c).__name__ in {"SSLError", "ChunkedEncodingError", "ContentDecodingError"}
+        for c in inner
+    )
+
+
+def _is_dns_failure_node(node: BaseException) -> bool:
+    """Return True for ``socket.gaierror`` or ``NameResolutionError`` wrapping one."""
+    if _is_gaierror_node(node):
+        return True
+    if type(node).__name__ != "NameResolutionError":
+        return False
+    inner = [c for c in _iter_exception_chain(node) if c is not node]
+    return any(_is_gaierror_node(c) for c in inner) and not any(
+        _http_exc_status_code(c) is not None
+        or type(c).__name__ in {"SSLError", "ChunkedEncodingError", "ContentDecodingError"}
+        for c in inner
+    )
+
+
+def _max_retry_wrapped_ids(chain: Sequence[BaseException]) -> set[int]:
+    """Return object ids of immediate causes wrapped by a ``urllib3.exceptions.MaxRetryError``."""
+    wrapped: set[int] = set()
+    for node in chain:
+        if type(node).__module__.startswith("urllib3.") and type(node).__name__ == "MaxRetryError":
+            for cand in (getattr(node, "reason", None), node.__cause__, *node.args):
+                if isinstance(cand, BaseException):
+                    wrapped.add(id(cand))
+    return wrapped
+
+
+def _chain_has_non_transient_node(chain: Sequence[BaseException]) -> bool:
+    """Return True if any chain node is non-transient outside transient MaxRetry/keepalive/DNS."""
+    wrapped_ids = _max_retry_wrapped_ids(chain)
+    for node in chain:
+        if _is_dns_failure_node(node) or _is_dropped_keepalive_protocol_error(node):
+            continue
+        if id(node) in wrapped_ids and type(node).__name__ in {
+            "NewConnectionError",
+            "NameResolutionError",
+        }:
+            inner = [c for c in _iter_exception_chain(node) if c is not node]
+            if not any(_is_non_transient_node(c) and not _is_dns_failure_node(c) for c in inner):
+                continue
+        if _is_non_transient_node(node):
+            return True
+    return False
+
+
 def _http_exc_status_code(exc: BaseException | None) -> int | None:
     if exc is None:
         return None
@@ -861,7 +932,13 @@ def _is_timeout_node(node: BaseException) -> bool:
 
 def _is_genuine_transient_node(node: BaseException) -> bool:
     """Return True if ``node`` itself is a genuine transient transport failure or 429/5xx."""
-    if _is_timeout_node(node) or isinstance(node, ConnectionError):
+    if _is_timeout_node(node) or isinstance(node, ConnectionError) or _is_gaierror_node(node):
+        return True
+    if (
+        type(node).__module__.startswith("urllib3.")
+        and type(node).__name__ == "MaxRetryError"
+        and isinstance(getattr(node, "reason", None), BaseException)
+    ):
         return True
     status = _http_exc_status_code(node)
     if status is not None:
@@ -877,21 +954,21 @@ def _is_pure_timeout_chain(exc: BaseException) -> bool:
     """Return True iff ``exc``'s chain is a pure timeout with 0 HTTP status or permanent causes."""
     chain = _iter_exception_chain(exc)
     if any(
-        _http_exc_status_code(node) is not None or _is_non_transient_node(node) for node in chain
-    ):
+        _http_exc_status_code(node) is not None for node in chain
+    ) or _chain_has_non_transient_node(chain):
         return False
     return any(_is_timeout_node(node) for node in chain)
 
 
 def _has_non_transient_cause(exc: BaseException) -> bool:
     """Return True if ``exc`` or its explicit cause/arg/reason chain carries a permanent error."""
-    return any(_is_non_transient_node(node) for node in _iter_exception_chain(exc))
+    return _chain_has_non_transient_node(_iter_exception_chain(exc))
 
 
 def _is_transient_trf_error(exc: BaseException) -> bool:
     """Return True only for genuine transient TRF failures with zero permanent causes."""
     chain = _iter_exception_chain(exc)
-    if any(_is_non_transient_node(node) for node in chain):
+    if _chain_has_non_transient_node(chain):
         return False
     return any(_is_genuine_transient_node(node) for node in chain)
 

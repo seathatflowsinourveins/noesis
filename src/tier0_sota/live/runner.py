@@ -86,6 +86,7 @@ from tier0_sota.live.scanner import (
     ExtremeMoverScanner,
     ObserverCycle,
     ObserverRequestException,
+    _has_non_transient_cause,
     _http_exc_status_code,
     _is_genuine_transient_node,
     _is_non_transient_node,
@@ -1520,7 +1521,7 @@ def _is_fail_closed_auth_error(exc: BaseException) -> bool:
 
 def _has_permanent_reconcile_cause(exc: BaseException) -> bool:
     """Return True if ``exc`` or its explicit cause/arg/reason chain holds a permanent failure."""
-    return any(_is_non_transient_node(node) for node in _iter_exception_chain(exc))
+    return _has_non_transient_cause(exc)
 
 
 def _is_reconcile_timeout_error(exc: BaseException) -> bool:
@@ -5711,13 +5712,14 @@ def _drain_backlogged_lanes_under_deadline(
     shared_data: Any,
     reconcile_deadline: float | None,
     refresh_tca_on_fills: bool = False,
-) -> set[str]:
+) -> tuple[set[str], Exception | None]:
     """Use leftover cycle reconcile budget to drain lanes that still had backlog after Pass 1."""
     faulted_accts: set[str] = set()
+    first_perm_error: Exception | None = None
     if reconcile_deadline is None or not backlogged_lanes:
-        return faulted_accts
+        return faulted_accts, first_perm_error
     if reconcile_deadline - time.monotonic() < _RECONCILE_CATCHUP_MIN_HEADROOM_SECS:
-        return faulted_accts
+        return faulted_accts, first_perm_error
     total_backlogged = len(backlogged_lanes)
     for idx, (acct, lane) in enumerate(backlogged_lanes):
         remaining = reconcile_deadline - time.monotonic()
@@ -5727,20 +5729,31 @@ def _drain_backlogged_lanes_under_deadline(
             reconcile_deadline,
             remaining_lanes=total_backlogged - idx,
         )
-        (
-            lane_reconcile_clean,
-            lane_reconcile_err,
-            lane_parked_count,
-            handled_fault,
-            outcome,
-        ) = _reconcile_lane_observation(
-            lane,
-            shared_data,
-            lane_deadline=extra_deadline,
-            run_parked_step=False,
-            refresh_tca_on_fills=refresh_tca_on_fills,
-            catchup_after_progress=True,
-        )
+        try:
+            (
+                lane_reconcile_clean,
+                lane_reconcile_err,
+                lane_parked_count,
+                handled_fault,
+                outcome,
+            ) = _reconcile_lane_observation(
+                lane,
+                shared_data,
+                lane_deadline=extra_deadline,
+                run_parked_step=False,
+                refresh_tca_on_fills=refresh_tca_on_fills,
+                catchup_after_progress=True,
+            )
+        except Exception as exc:
+            faulted_accts.add(acct)
+            if first_perm_error is None:
+                first_perm_error = exc
+            kwargs = pending_status_kwargs.get(acct)
+            if kwargs is not None:
+                kwargs["reconcile_clean"] = False
+                kwargs["last_reconcile_error"] = str(exc)[:240]
+                kwargs["reconcile_cycle"] = None
+            continue
         if handled_fault or lane_reconcile_clean is False:
             faulted_accts.add(acct)
         kwargs = pending_status_kwargs.get(acct)
@@ -5749,7 +5762,7 @@ def _drain_backlogged_lanes_under_deadline(
             kwargs["last_reconcile_error"] = lane_reconcile_err
             kwargs["reconcile_parked_fills_count"] = lane_parked_count
             kwargs["reconcile_cycle"] = outcome
-    return faulted_accts
+    return faulted_accts, first_perm_error
 
 
 def _publish_lane_statuses_with_parity(
@@ -5760,23 +5773,33 @@ def _publish_lane_statuses_with_parity(
     shared_data: Any,
     inventory_checks: dict[str, dict[str, Any]] | None,
     deferred_status_writes: dict[str, dict[str, Any]] | None,
-) -> None:
+) -> Exception | None:
     """Stamp post-reconcile inventory parity (never stale pre-reconcile) and publish status."""
+    first_perm_error: Exception | None = None
     for acct, lane, faulted_pass1 in lane_entries:
         status_kwargs = dict(pending_status[acct])
         if _lane_has_flat_anchor(lane) and not faulted_pass1 and acct not in pass2_faulted:
-            post_positions = _read_live_positions_for_parity(lane, shared_data)
-            status_kwargs["inventory_parity"] = _observe_lane_inventory_parity(
-                lane,
-                post_positions,
-                checked_at=datetime.now(UTC),
-                inventory_checks=inventory_checks,
-            )
+            try:
+                post_positions = _read_live_positions_for_parity(lane, shared_data)
+                status_kwargs["inventory_parity"] = _observe_lane_inventory_parity(
+                    lane,
+                    post_positions,
+                    checked_at=datetime.now(UTC),
+                    inventory_checks=inventory_checks,
+                )
+            except Exception as exc:
+                if first_perm_error is None:
+                    first_perm_error = exc
+                status_kwargs["reconcile_clean"] = False
+                status_kwargs["last_reconcile_error"] = str(exc)[:240]
+                status_kwargs["reconcile_cycle"] = None
+                status_kwargs.pop("inventory_parity", None)
         if deferred_status_writes is not None:
             deferred_status_writes[acct] = status_kwargs
         else:
             lane.write_status(**status_kwargs)
             export_ui_snapshot(lane)
+    return first_perm_error
 
 
 def _try_refresh_accounts_from_execution_manifests(
@@ -5861,6 +5884,8 @@ def _try_refresh_accounts_from_execution_manifests(
     pending_status_kwargs: dict[str, dict[str, Any]] = {}
     backlogged_lanes: list[tuple[str, AlpacaPaperLane]] = []
     exec_handled_faults: set[str] = set()
+    exec_perm_faults: set[str] = set()
+    exec_perm_error: Exception | None = None
     if publish and len(lane_items) > 1:
         rot_idx = _consume_reconcile_rotation_index(farm.manifest_dir, len(lane_items))
         lane_items = lane_items[rot_idx:] + lane_items[:rot_idx]
@@ -5886,18 +5911,35 @@ def _try_refresh_accounts_from_execution_manifests(
                 reconcile_deadline,
                 remaining_lanes=total_lanes - lane_pos,
             )
-            (
-                lane_reconcile_clean,
-                lane_reconcile_err,
-                lane_parked_count,
-                reconcile_handled_fault,
-                reconcile_outcome,
-            ) = _reconcile_lane_observation(
-                lane,
-                shared_data,
-                lane_deadline=lane_deadline,
-                run_parked_step=(lane_pos == total_lanes - 1),
-            )
+            try:
+                (
+                    lane_reconcile_clean,
+                    lane_reconcile_err,
+                    lane_parked_count,
+                    reconcile_handled_fault,
+                    reconcile_outcome,
+                ) = _reconcile_lane_observation(
+                    lane,
+                    shared_data,
+                    lane_deadline=lane_deadline,
+                    run_parked_step=(lane_pos == total_lanes - 1),
+                )
+            except Exception as exc:
+                exec_perm_faults.add(acct)
+                if exec_perm_error is None:
+                    exec_perm_error = exc
+                pending_status_kwargs[acct] = {
+                    "equity": float(equity),
+                    "session": session,
+                    "open_positions_count": len(active_by_acct[acct]),
+                    "observation": True,
+                    "reconcile_clean": False,
+                    "last_reconcile_error": str(exc)[:240],
+                    "reconcile_parked_fills_count": None,
+                    "reconcile_cycle": None,
+                    "publication_generation_id": publication_generation_id,
+                }
+                continue
             if reconcile_handled_fault:
                 exec_handled_faults.add(acct)
             elif (
@@ -5919,25 +5961,32 @@ def _try_refresh_accounts_from_execution_manifests(
                 "publication_generation_id": publication_generation_id,
             }
     if publish:
-        pass2_faulted = _drain_backlogged_lanes_under_deadline(
+        pass2_faulted, pass2_perm_error = _drain_backlogged_lanes_under_deadline(
             backlogged_lanes,
             pending_status_kwargs,
             shared_data=shared_data,
             reconcile_deadline=reconcile_deadline,
         )
+        any_perm_error = exec_perm_error or pass2_perm_error
         # Read broker positions after every lane's reconcile so a slow position read never takes
         # from a lane's reconcile budget, and write each lane's status once with its parity
-        # result (never exposing an intermediate ``not_checked`` status on disk). When the caller
-        # supplies ``deferred_status_writes`` (``run_cycle``), defer disk writes until matched
-        # back-to-back publication with the performance manifest under one shared generation id.
-        _publish_lane_statuses_with_parity(
-            [(acct, lane, acct in exec_handled_faults) for acct, lane in lane_items],
+        # result (never exposing an intermediate ``not_checked`` status on disk). On permanent
+        # faults, flush healthy lanes + explicit FAILING status to disk before re-raising.
+        parity_perm_error = _publish_lane_statuses_with_parity(
+            [
+                (acct, lane, acct in exec_handled_faults or acct in exec_perm_faults)
+                for acct, lane in lane_items
+            ],
             pending_status_kwargs,
-            pass2_faulted=pass2_faulted,
-            shared_data=shared_data,
+            pass2_faulted=pass2_faulted | exec_perm_faults,
+            shared_data=None if any_perm_error is not None else shared_data,
             inventory_checks=inventory_checks,
-            deferred_status_writes=deferred_status_writes,
+            deferred_status_writes=None if any_perm_error is not None else deferred_status_writes,
         )
+        if any_perm_error is not None:
+            raise any_perm_error
+        if parity_perm_error is not None:
+            raise parity_perm_error
     farm.symbol_lock.reconcile(owners)
     return active_by_acct
 
@@ -6049,6 +6098,8 @@ def refresh_accounts(
     direct_pending_status: dict[str, dict[str, Any]] = {}
     direct_parity_inputs: dict[str, tuple[AlpacaPaperLane, list[Any], bool]] = {}
     direct_backlogged: list[tuple[str, AlpacaPaperLane]] = []
+    direct_perm_faults: set[str] = set()
+    direct_perm_error: Exception | None = None
     for lane_pos, (lane, (account, positions, _orders, observed_at)) in enumerate(lane_snap_pairs):
         inventory[lane.account] = {p.symbol: p for p in positions}
         lane.margin_snapshot = conviction.extract_broker_margin_snapshot(account)
@@ -6085,19 +6136,38 @@ def refresh_accounts(
                 reconcile_deadline,
                 remaining_lanes=total_lanes - lane_pos,
             )
-            (
-                lane_reconcile_clean,
-                lane_reconcile_err,
-                lane_parked_count,
-                reconcile_handled_fault,
-                reconcile_outcome,
-            ) = _reconcile_lane_observation(
-                lane,
-                shared_data,
-                lane_deadline=lane_deadline,
-                run_parked_step=(lane_pos == total_lanes - 1),
-                refresh_tca_on_fills=True,
-            )
+            stated_equity = _finite_decimal(account.equity)
+            try:
+                (
+                    lane_reconcile_clean,
+                    lane_reconcile_err,
+                    lane_parked_count,
+                    reconcile_handled_fault,
+                    reconcile_outcome,
+                ) = _reconcile_lane_observation(
+                    lane,
+                    shared_data,
+                    lane_deadline=lane_deadline,
+                    run_parked_step=(lane_pos == total_lanes - 1),
+                    refresh_tca_on_fills=True,
+                )
+            except Exception as exc:
+                direct_perm_faults.add(lane.account)
+                if direct_perm_error is None:
+                    direct_perm_error = exc
+                direct_parity_inputs[lane.account] = (lane, positions, True)
+                direct_pending_status[lane.account] = {
+                    "equity": None if stated_equity is None else float(stated_equity),
+                    "session": session,
+                    "open_positions_count": len(positions),
+                    "observation": True,
+                    "reconcile_clean": False,
+                    "last_reconcile_error": str(exc)[:240],
+                    "reconcile_parked_fills_count": None,
+                    "reconcile_cycle": None,
+                    "publication_generation_id": publication_generation_id,
+                }
+                continue
             if (
                 not reconcile_handled_fault
                 and lane_reconcile_clean is None
@@ -6106,7 +6176,6 @@ def refresh_accounts(
                 and not reconcile_outcome.get("zero_progress_deferral")
             ):
                 direct_backlogged.append((lane.account, lane))
-            stated_equity = _finite_decimal(account.equity)
             direct_parity_inputs[lane.account] = (lane, positions, reconcile_handled_fault)
             direct_pending_status[lane.account] = {
                 "equity": None if stated_equity is None else float(stated_equity),
@@ -6120,16 +6189,17 @@ def refresh_accounts(
                 "publication_generation_id": publication_generation_id,
             }
     if publish:
-        pass2_faulted = _drain_backlogged_lanes_under_deadline(
+        pass2_faulted, pass2_perm_error = _drain_backlogged_lanes_under_deadline(
             direct_backlogged,
             direct_pending_status,
             shared_data=shared_data,
             reconcile_deadline=reconcile_deadline,
             refresh_tca_on_fills=True,
         )
-        _publish_lane_statuses_with_parity(
+        any_perm_error = direct_perm_error or pass2_perm_error
+        parity_perm_error = _publish_lane_statuses_with_parity(
             [
-                (acct, lane, reconcile_handled_fault)
+                (acct, lane, reconcile_handled_fault or acct in direct_perm_faults)
                 for acct, (
                     lane,
                     _positions,
@@ -6137,11 +6207,15 @@ def refresh_accounts(
                 ) in direct_parity_inputs.items()
             ],
             direct_pending_status,
-            pass2_faulted=pass2_faulted,
-            shared_data=shared_data,
+            pass2_faulted=pass2_faulted | direct_perm_faults,
+            shared_data=None if any_perm_error is not None else shared_data,
             inventory_checks=inventory_checks,
-            deferred_status_writes=deferred_status_writes,
+            deferred_status_writes=None if any_perm_error is not None else deferred_status_writes,
         )
+        if any_perm_error is not None:
+            raise any_perm_error
+        if parity_perm_error is not None:
+            raise parity_perm_error
     farm.symbol_lock.reconcile(owners)
     if raw_snapshots is not None:
         raw_snapshots.update(

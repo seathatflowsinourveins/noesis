@@ -1360,13 +1360,29 @@ def test_performance_manifest_surfaces_entry_hold_positions_and_unprotected_reas
     assert manifest_equal_halt["entry_hold"]["cause"] == "HALT"
     assert manifest_equal_halt["entry_hold"]["positions"] == ["ALPACA_PA1:NVDA", "ALPACA_PA3:BB"]
 
-    # When worker HALT is strictly newer than coverage, older PA3:BB gap is NOT resurrected.
+    # When worker HALT is strictly newer & bound to coverage without active table gaps,
+    # older PA3:BB metadata is NOT resurrected.
+    (tmp_path / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now.isoformat(),
+                "inputs_hash": "hash-halt",
+                "entry_hold_positions": ["ALPACA_PA3:BB"],
+                "share_protection_table": [],
+            }
+        ),
+        encoding="utf-8",
+    )
     (tmp_path / "paper_farm_execution_status.json").write_text(
         json.dumps(
             {
                 "status": "ENTRY_HELD",
                 "generated_at_utc": (now + timedelta(seconds=5)).isoformat(),
                 "entry_fault": True,
+                "lossless_coverage": {
+                    "inputs_hash": "hash-halt",
+                    "generated_at_utc": now.isoformat(),
+                },
                 "entry_hold": {
                     "held": True,
                     "cause": "HALT",
@@ -1464,6 +1480,99 @@ def test_performance_manifest_surfaces_entry_hold_positions_and_unprotected_reas
         assert m_p5["paper_live_deployed"] is False
         _, prom_p5 = performance.export_prometheus_metrics(m_p5)
         assert "tier0_paper_farm_live_deployed 0.0" in prom_p5
+
+    # Phase-12 P1-1 & P2-1: bound clear worker never erases share_protection_table gap;
+    # unbound/future/stale worker never clears metadata; malformed table/row/positions fail closed.
+    (tmp_path / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "status": "SUPERVISING",
+                "generated_at_utc": (now + timedelta(seconds=5)).isoformat(),
+                "entry_fault": False,
+                "lossless_coverage": {
+                    "inputs_hash": "gen-keep",
+                    "generated_at_utc": now.isoformat(),
+                },
+                "entry_hold": {"held": False, "positions": []},
+            }
+        ),
+        encoding="utf-8",
+    )
+    (tmp_path / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now.isoformat(),
+                "inputs_hash": "gen-keep",
+                "share_protection_table": [unprot_bb],
+            }
+        ),
+        encoding="utf-8",
+    )
+    m_keep_table = agg.aggregate(
+        accounts=(PA1, PA2, PA3),
+        output_path=tmp_path / "paper_farm_live_performance_manifest.json",
+        finos_output_path=tmp_path / "finos_paper_farm_performance.json",
+        now_utc=now + timedelta(seconds=5),
+    )
+    assert m_keep_table["entry_hold"]["held"] is True
+    assert m_keep_table["entry_hold"]["positions"] == ["ALPACA_PA3:BB"]
+    assert m_keep_table["paper_live_deployed"] is False
+
+    for bad_w_ts, bad_w_hash in (
+        ((now + timedelta(seconds=5)).isoformat(), "gen-mismatch"),
+        ((now + timedelta(seconds=30)).isoformat(), "gen-meta"),
+        ((now - timedelta(seconds=200)).isoformat(), "gen-meta"),
+    ):
+        (tmp_path / "paper_farm_execution_status.json").write_text(
+            json.dumps(
+                {
+                    "status": "SUPERVISING",
+                    "generated_at_utc": bad_w_ts,
+                    "entry_fault": False,
+                    "lossless_coverage": {"inputs_hash": bad_w_hash},
+                    "entry_hold": {"held": False, "positions": []},
+                }
+            ),
+            encoding="utf-8",
+        )
+        (tmp_path / "lossless_coverage_manifest.json").write_text(
+            json.dumps(
+                {
+                    "generated_at_utc": (now - timedelta(seconds=250)).isoformat(),
+                    "inputs_hash": "gen-meta",
+                    "entry_hold_positions": ["ALPACA_PA3:BB"],
+                    "share_protection_table": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        m_unbound = agg.aggregate(
+            accounts=(PA1, PA2, PA3),
+            output_path=tmp_path / "paper_farm_live_performance_manifest.json",
+            finos_output_path=tmp_path / "finos_paper_farm_performance.json",
+            now_utc=now + timedelta(seconds=5),
+        )
+        assert m_unbound["entry_hold"]["held"] is True
+        assert m_unbound["entry_hold"]["positions"] == ["ALPACA_PA3:BB"]
+
+    for bad_cov_payload in (
+        {"generated_at_utc": now.isoformat(), "share_protection_table": "not-a-list"},
+        {"generated_at_utc": now.isoformat(), "share_protection_table": ["bad-row"]},
+        {"generated_at_utc": now.isoformat(), "entry_hold_positions": "not-a-list"},
+    ):
+        (tmp_path / "paper_farm_execution_status.json").unlink(missing_ok=True)
+        (tmp_path / "lossless_coverage_manifest.json").write_text(
+            json.dumps(bad_cov_payload),
+            encoding="utf-8",
+        )
+        m_bad_shape = agg.aggregate(
+            accounts=(PA1, PA2, PA3),
+            output_path=tmp_path / "paper_farm_live_performance_manifest.json",
+            finos_output_path=tmp_path / "finos_paper_farm_performance.json",
+            now_utc=now,
+        )
+        assert m_bad_shape["entry_hold"]["held"] is True
+        assert m_bad_shape["paper_live_deployed"] is False
 
 
 def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
