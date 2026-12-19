@@ -1547,7 +1547,6 @@
   },
   "backtest_platform_and_dashboard_form_audit": {
     "verified_date": "2026-11-27",
-    "pins_verified_date": "2026-12-18",
     "authoritative_adrs": [
       "ADR-0003",
       "ADR-0016",
@@ -1689,9 +1688,9 @@
             "version": "13.4.0",
             "verified_date": "2026-12-18",
             "spdx": "AGPL-3.0-only",
-            "deployment_policy": "Unmodified loopback-only on 127.0.0.1:3001 (never imported into src/, never network-exposed)",
+            "deployment_policy": "Unmodified loopback-only on 127.0.0.1:13001 (never imported into src/, never network-exposed)",
             "license_evidence": "https://github.com/grafana/grafana/blob/4382f47d9e675888cc1d547a3c6dd559b255a358/LICENSE",
-            "endpoint": "http://127.0.0.1:3001"
+            "endpoint": "http://127.0.0.1:13001"
           },
           {
             "repo": "prometheus/prometheus",
@@ -2284,7 +2283,6 @@
       ]
     },
     "sota_runtimes_48entry_convergence_summary": {
-      "pins_verified_date": "2026-12-18",
       "source_manifest": "/mnt/z/sota-data/manifests/swarm_sota_runtimes_convergence_audit.json",
       "candidates_audited_total": 48,
       "active_8_runtimes_plus_router": [
@@ -2345,7 +2343,6 @@
   },
   "dual_ecosystem_zero_rebuild_hosting_resolution": {
     "verified_date": "2026-11-28",
-    "pins_verified_date": "2026-12-18",
     "asset_scope": "US Equities, Stocks & US Equity Options ONLY (zero crypto)",
     "verdict": "USE_UPSTREAM_NATIVE_SPECIALISTS_REBUILD_NOTHING",
     "authoritative_adrs": [
@@ -2397,7 +2394,7 @@
       "verified_date": "2026-12-18",
       "spdx": "AGPL-3.0-only",
       "layer": "L6",
-      "isolation": "Unmodified loopback-only (127.0.0.1:3001) Docker container outside src/ Python import graph; companion to L14 watched grafana/{loki,tempo,pyroscope}"
+      "isolation": "Unmodified loopback-only (127.0.0.1:13001) Docker container outside src/ Python import graph; companion to L14 watched grafana/{loki,tempo,pyroscope}"
     }
   },
   "sovereign_mac_companion": {
