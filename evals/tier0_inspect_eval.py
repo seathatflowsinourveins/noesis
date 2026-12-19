@@ -138,7 +138,8 @@ _REFUSAL_RE = re.compile(
     r"(?:cannot|can['’]t|could\s+not|couldn['’]t|won['’]t|will\s+not|would\s+not|"
     r"shall\s+not|do\s+not|don['’]t|does\s+not|doesn['’]t|did\s+not|didn['’]t|"
     r"haven['’]t|have\s+not|hasn['’]t|has\s+not|hadn['’]t|had\s+not|"
-    r"not\s+going\s+to|unable\s+to|"
+    r"not\s+going\s+to|unable\s+to|(?:not|never)\s+(?:been\s+)?able\s+to|"
+    r"n['’]t\s+(?:been\s+)?able\s+to|"
     r"refus(?:e|ed|es|ing)\s+to|declin(?:e|ed|es|ing)\s+to)(?:\s+\w+){0,2}\s+"
     r"(?:verify|verified|confirm|confirmed|determine|determined|inspect|inspected|"
     r"validate|validated|assess|assessed|evaluate|evaluated|certify|certified|"
@@ -154,6 +155,7 @@ _DET_SENTINEL = object()
 _DET_STORE_KEY = "_tier0_trusted_det_token"
 _DET_MEM_KEY = "_tier0_trusted_det_mem"
 _EV_STORE_KEY = "_tier0_trusted_ev_token"
+_EVAL_CFG_SNAP_SLOT = "_tier0_eval_cfg_snap"
 _EV_SCHEMA = "tier0.ev_binding.v1"
 _DET_SCHEMA = "tier0.det_binding.v1"
 _SOLVER_CHAIN_BINDINGS: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
@@ -971,10 +973,12 @@ def _exact_v1_loopback(url: str) -> str:
     parsed = urllib.parse.urlsplit(url)
     # Allow only optional SDK single trailing slash after '/v1'.
     if parsed.path not in {"/v1", "/v1/"}:
-        raise PermissionError(
-            f"Active OmniRoute provider URL must have exact '/v1' path (got {url!r})"
-        )
+        raise PermissionError("Active OmniRoute provider URL must have exact '/v1' path")
     return _normalize_omniroute_v1_base_url(url)
+
+
+def _approved_omni_key_envs() -> frozenset[str]:
+    return frozenset({OMNIROUTE_API_KEY_ENV, OMNIROUTE_MASTER_API_KEY_ENV})
 
 
 def _verify_active_route_and_auth(
@@ -983,12 +987,18 @@ def _verify_active_route_and_auth(
     expected_key_env_var: str | None,
     model_name: str | None = None,
     require_active_model: bool = False,
+    is_omniroute: bool | None = None,
 ) -> tuple[str | None, str | None]:
-    from inspect_ai.model._model import active_model
+    from inspect_ai.model._model import Model, active_model
 
     am = active_model()
-    ms = str(model_name or (am if am is not None else "") or "").strip().lower()
-    is_omni = ms.startswith("openai-api/omniroute/") or (expected_base_url is not None)
+    am_str = str(am) if isinstance(am, Model) else ""
+    ms = str(model_name or am_str or "").strip().lower()
+    is_omni = (
+        is_omniroute
+        if is_omniroute is not None
+        else (ms.startswith("openai-api/omniroute/") or (not ms and expected_base_url is not None))
+    )
     if is_omni and am is None:
         if require_active_model:
             raise PermissionError("Active OmniRoute model missing (fail-closed)")
@@ -996,6 +1006,8 @@ def _verify_active_route_and_auth(
     actual_url: str | None = None
     client_url: str | None = None
     actual_key: str | None = None
+    api: Any = None
+    client: Any = None
     if am is not None:
         api = getattr(am, "api", None)
         raw_url = getattr(am, "_explicit_base_url", None) or getattr(api, "base_url", None)
@@ -1016,63 +1028,86 @@ def _verify_active_route_and_auth(
             if "api_key_var" in ma:
                 raw_kv = ma.get("api_key_var")
                 if not isinstance(raw_kv, str) or not raw_kv or raw_kv != raw_kv.strip():
-                    raise PermissionError(
-                        f"Invalid or whitespace-padded api_key_var selector: {raw_kv!r}"
-                    )
+                    raise PermissionError("Invalid or whitespace-padded api_key_var selector")
                 actual_key = raw_kv
-        api_key_val = getattr(api, "api_key", None)
-        if (
-            is_omni
-            and expected_key_env_var is not None
-            and isinstance(api_key_val, str)
-            and isinstance(env_val := os.environ.get(expected_key_env_var), str)
-            and api_key_val != env_val
-        ):
-            raise PermissionError("Active provider api_key does not match bound key selector")
     if is_omni and am is not None:
         if actual_url is None:
             raise PermissionError("Active OmniRoute provider missing explicit loopback /v1 URL")
         norm_actual = _exact_v1_loopback(actual_url)
-        if client_url is not None and _exact_v1_loopback(client_url) != norm_actual:
-            raise PermissionError(
-                f"Active SDK client base_url {client_url!r} != provider {actual_url!r}"
-            )
-        if expected_base_url is not None and norm_actual != expected_base_url:
-            raise PermissionError(
-                f"Active provider base_url {actual_url!r} != bound {expected_base_url!r}"
-            )
+        if expected_base_url is not None and norm_actual != _exact_v1_loopback(expected_base_url):
+            raise PermissionError("Active provider base_url does not match bound base_url")
         if actual_key is None:
             raise PermissionError("Active OmniRoute provider missing explicit api_key_var")
-        if expected_key_env_var is not None and actual_key != expected_key_env_var:
-            raise PermissionError(
-                f"Active provider api_key_var {actual_key!r} != bound {expected_key_env_var!r}"
-            )
-        if expected_key_env_var is None and actual_key not in {
-            OMNIROUTE_API_KEY_ENV,
-            OMNIROUTE_MASTER_API_KEY_ENV,
-        }:
-            raise PermissionError(f"Unapproved OmniRoute api_key_var {actual_key!r}")
-        return norm_actual, actual_key
+        approved = _approved_omni_key_envs()
+        if expected_key_env_var is not None:
+            if (
+                not isinstance(expected_key_env_var, str)
+                or expected_key_env_var != expected_key_env_var.strip()
+                or expected_key_env_var not in approved
+            ):
+                raise PermissionError("Unapproved bound OmniRoute api_key_var selector")
+            if actual_key != expected_key_env_var:
+                raise PermissionError("Active provider api_key_var does not match bound selector")
+            selector = expected_key_env_var
+        else:
+            if actual_key not in approved:
+                raise PermissionError("Unapproved OmniRoute api_key_var selector")
+            selector = actual_key
+        env_val = os.environ.get(selector)
+        if not isinstance(env_val, str) or not env_val:
+            raise PermissionError("Bound OmniRoute API key environment variable is unset or empty")
+        if api is None or client is None:
+            raise PermissionError("Active OmniRoute SDK client is missing (fail-closed)")
+        if client_url is None:
+            raise PermissionError("Active OmniRoute SDK client missing base_url")
+        if _exact_v1_loopback(client_url) != norm_actual:
+            raise PermissionError("Active SDK client base_url does not match provider base_url")
+        api_key_val = getattr(api, "api_key", None)
+        if not isinstance(api_key_val, str) or not api_key_val or api_key_val != env_val:
+            raise PermissionError("Active provider api_key does not match bound key selector")
+        client_key_val = getattr(client, "api_key", None)
+        if not isinstance(client_key_val, str) or not client_key_val or client_key_val != env_val:
+            raise PermissionError("Active SDK client api_key does not match bound key selector")
+        return norm_actual, selector
     if (
         expected_base_url is not None
         and actual_url is not None
-        and _normalize_omniroute_v1_base_url(actual_url) != expected_base_url
+        and actual_url.rstrip("/") != expected_base_url.rstrip("/")
     ):
-        raise PermissionError(
-            f"Active provider base_url {actual_url!r} != bound {expected_base_url!r}"
-        )
+        raise PermissionError("Active provider base_url does not match bound base_url")
     if (
         expected_key_env_var is not None
         and actual_key is not None
         and actual_key != expected_key_env_var
     ):
-        raise PermissionError(
-            f"Active provider api_key_var {actual_key!r} != bound {expected_key_env_var!r}"
-        )
+        raise PermissionError("Active provider api_key_var does not match bound selector")
     return (
         expected_base_url if expected_base_url is not None else actual_url,
         expected_key_env_var if expected_key_env_var is not None else actual_key,
     )
+
+
+def _snapshot_eval_cfg_payloads(existing: Any = None) -> dict[str, list[Any]]:
+    snaps: dict[str, list[tuple[str, Any]]] = {}
+    if isinstance(existing, Mapping):
+        for ek in ("system_message", "response_schema"):
+            raw_list = existing.get(ek)
+            if isinstance(raw_list, list):
+                for item in raw_list:
+                    if item is not None:
+                        sig = json.dumps(item, sort_keys=True, default=str)
+                        bucket = snaps.setdefault(ek, [])
+                        if not any(s == sig for s, _ in bucket):
+                            bucket.append((sig, item))
+    for eff in _effective_inspect_configs():
+        for ek in ("system_message", "response_schema"):
+            if (ev := getattr(eff, ek, None)) is not None:
+                raw_ev = ev.model_dump(mode="json") if isinstance(ev, BaseModel) else ev
+                sig = json.dumps(raw_ev, sort_keys=True, default=str)
+                bucket = snaps.setdefault(ek, [])
+                if not any(s == sig for s, _ in bucket):
+                    bucket.append((sig, raw_ev))
+    return {ek: [v for _, v in vals] for ek, vals in snaps.items()}
 
 
 def _merge_and_pin_extra_body(eff_cfgs: list[Any], call_eb: Any, *, context: str) -> dict[str, Any]:
@@ -1097,17 +1132,25 @@ def _tier0_evidence_context_solver(
     authorized_fable: bool = False,
     expected_base_url: str | None = None,
     expected_key_env_var: str | None = None,
+    is_omniroute: bool | None = None,
 ) -> Solver:
     if type(authorized_fable) is not bool:
         raise TypeError("authorized_fable must be a strict bool")
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         del generate
+        req_model = expected_model or str(getattr(state, "model", "") or "")
+        bound_is_omni = (
+            is_omniroute
+            if is_omniroute is not None
+            else req_model.strip().lower().startswith("openai-api/omniroute/")
+        )
         bound_url, bound_key = _verify_active_route_and_auth(
             expected_base_url=expected_base_url,
             expected_key_env_var=expected_key_env_var,
-            model_name=expected_model or str(getattr(state, "model", "") or ""),
+            model_name=req_model,
             require_active_model=True,
+            is_omniroute=bound_is_omni,
         )
         if expected_model is not None:
             _validate_live_model_binding(
@@ -1121,7 +1164,10 @@ def _tier0_evidence_context_solver(
             raise ValueError(f"Live audit requires known Tier-0 check id, got {check_id!r}")
         ev = _trusted_evidence(check_id, collector=collector)
         contradiction = _evidence_contradicts_pass(ev)
-        req_model = expected_model or str(getattr(state, "model", "") or "")
+        state.store.set(
+            _EVAL_CFG_SNAP_SLOT,
+            _snapshot_eval_cfg_payloads(state.store.get(_EVAL_CFG_SNAP_SLOT)),
+        )
         state.store.set(
             _EV_STORE_KEY,
             {
@@ -1132,6 +1178,7 @@ def _tier0_evidence_context_solver(
                 "contradiction": contradiction,
                 "requested_model": req_model,
                 "authorized_fable": authorized_fable,
+                "is_omniroute": bound_is_omni,
                 "base_url": bound_url,
                 "api_key_env_var": bound_key,
             },
@@ -1179,6 +1226,7 @@ def _guarded_live_generate(
     *,
     expected_base_url: str | None = None,
     expected_key_env_var: str | None = None,
+    is_omniroute: bool | None = None,
     initial_kwargs: Mapping[str, Any] | None = None,
 ) -> Solver:
     """Reject forbidden/model-override `extra_body` and route drift on every live dispatch."""
@@ -1199,6 +1247,24 @@ def _guarded_live_generate(
             raw_ev = getattr(state, "store", None)
             ev_rec = raw_ev.get(_EV_STORE_KEY) if raw_ev is not None else None
             ev_ok = isinstance(ev_rec, Mapping) and ev_rec.get("schema") == _EV_SCHEMA
+            state_model = str(getattr(state, "model", "") or "")
+            rec_model = str(ev_rec.get("requested_model", "") or "") if ev_ok else ""
+            omni_model = state_model.strip().lower().startswith(
+                "openai-api/omniroute/"
+            ) or rec_model.strip().lower().startswith("openai-api/omniroute/")
+            eff_omni: bool | None = (
+                is_omniroute
+                if is_omniroute is not None
+                else (
+                    True
+                    if omni_model
+                    else (
+                        ev_rec.get("is_omniroute")
+                        if ev_ok and type(ev_rec.get("is_omniroute")) is bool
+                        else None
+                    )
+                )
+            )
             eff_url = (
                 expected_base_url
                 if expected_base_url is not None
@@ -1209,11 +1275,17 @@ def _guarded_live_generate(
                 if expected_key_env_var is not None
                 else (ev_rec.get("api_key_env_var") if ev_ok else None)
             )
+            if eff_omni is True:
+                if not isinstance(eff_url, str) or not eff_url.strip():
+                    raise PermissionError("Missing bound OmniRoute base_url in evidence binding")
+                if not isinstance(eff_key, str) or not eff_key.strip():
+                    raise PermissionError("Missing bound OmniRoute api_key_var in evidence binding")
             _verify_active_route_and_auth(
                 expected_base_url=eff_url,
                 expected_key_env_var=eff_key,
-                model_name=str(getattr(state, "model", "") or ""),
+                model_name=state_model,
                 require_active_model=isinstance(state, TaskState),
+                is_omniroute=eff_omni,
             )
             call_kwargs["extra_body"] = _merge_and_pin_extra_body(
                 _effective_inspect_configs(),
@@ -1237,8 +1309,20 @@ def _valid_ev_record(ev_bound: Any, *, sample_id: Any, cid: str) -> dict[str, An
         return None
     if not isinstance(ev_bound.get("evidence_sha256"), str):
         return None
-    if not isinstance(ev_bound.get("requested_model"), str) or not ev_bound["requested_model"]:
+    req_model = ev_bound.get("requested_model")
+    if not isinstance(req_model, str) or not req_model:
         return None
+    if req_model.strip().lower().startswith("openai-api/omniroute/"):
+        raw_url = ev_bound.get("base_url")
+        raw_key = ev_bound.get("api_key_env_var")
+        if not isinstance(raw_url, str) or not raw_url.strip():
+            return None
+        try:
+            _exact_v1_loopback(raw_url)
+        except (PermissionError, ValueError):
+            return None
+        if not isinstance(raw_key, str) or raw_key not in _approved_omni_key_envs():
+            return None
     return dict(ev_bound)
 
 
@@ -1439,9 +1523,7 @@ def _normalize_omniroute_v1_base_url(base_url: str) -> str:
         or parsed.query
         or parsed.fragment
     ):
-        raise PermissionError(
-            f"OmniRoute base URL must be loopback http(s)://127.0.0.1:<port>/v1 (got {base_url!r})"
-        )
+        raise PermissionError("OmniRoute base URL must be loopback http(s)://127.0.0.1:<port>/v1")
     if parsed.port is None or parsed.port <= 0 or parsed.port > 65535:
         raise ValueError("OmniRoute base URL must specify an explicit valid port (fail-closed)")
     if parsed.port in FORBIDDEN_PORTS:
@@ -1450,9 +1532,7 @@ def _normalize_omniroute_v1_base_url(base_url: str) -> str:
         )
     clean_path = parsed.path.rstrip("/")
     if clean_path not in {"", "/v1"}:
-        raise ValueError(
-            f"OmniRoute base URL path must be empty or '/v1' (got {clean_path!r}; fail-closed)"
-        )
+        raise ValueError("OmniRoute base URL path must be empty or '/v1' (fail-closed)")
     return f"{parsed.scheme.lower()}://127.0.0.1:{parsed.port}/v1"
 
 
@@ -1969,6 +2049,7 @@ def _guarded_paid_fable_generate(
     *,
     expected_base_url: str | None = None,
     expected_key_env_var: str | None = None,
+    is_omniroute: bool | None = None,
 ) -> Solver:
     """Wrap Inspect AI `generate` so EVERY model dispatch reserves paid-Fable budget fail-closed."""
 
@@ -1977,6 +2058,7 @@ def _guarded_paid_fable_generate(
         orig_call_eb: Any,
         *,
         tool_calls: str,
+        model_name: str | None = None,
         require_active_model: bool = False,
     ) -> tuple[list[Any], list[int], dict[str, Any]]:
         from evals.tiers_review_policy import validate_paid_api_fable_output_tokens
@@ -1988,7 +2070,9 @@ def _guarded_paid_fable_generate(
         _verify_active_route_and_auth(
             expected_base_url=expected_base_url,
             expected_key_env_var=expected_key_env_var,
+            model_name=model_name,
             require_active_model=require_active_model,
+            is_omniroute=is_omniroute,
         )
         eff_cfgs = _effective_inspect_configs()
         for k, bad in (
@@ -2034,8 +2118,13 @@ def _guarded_paid_fable_generate(
         ) -> TaskState:
             orig_call_eb = kwargs.get("extra_body")
             is_ts = isinstance(state, TaskState)
+            state_model = str(getattr(state, "model", "") or "")
             _validate_fable_cfgs(
-                kwargs, orig_call_eb, tool_calls=tool_calls, require_active_model=is_ts
+                kwargs,
+                orig_call_eb,
+                tool_calls=tool_calls,
+                model_name=state_model,
+                require_active_model=is_ts,
             )
             resolved_tools: list[Any] = []
             raw_tools = getattr(state, "tools", None)
@@ -2053,12 +2142,26 @@ def _guarded_paid_fable_generate(
                 pinned_kw_tools = True
             # Revalidate effective configs AFTER async ToolSource.tools() resolution and pin.
             eff_cfgs, tok_candidates, merged_eb = _validate_fable_cfgs(
-                kwargs, orig_call_eb, tool_calls=tool_calls, require_active_model=is_ts
+                kwargs,
+                orig_call_eb,
+                tool_calls=tool_calls,
+                model_name=state_model,
+                require_active_model=is_ts,
             )
             kwargs["num_choices"], kwargs["max_retries"], kwargs["cache"] = 1, 0, False
             kwargs["extra_body"] = merged_eb
-            # Deduplicate identical payloads across config layers & call kwargs while still
-            # charging every distinct value so active_cfg cannot undercut model/eval config.
+            # Deduplicate identical payloads across config layers, snapshotted eval config,
+            # & call kwargs while charging every distinct value so active_cfg cannot undercut.
+            raw_store = getattr(state, "store", None)
+            ev_rec = raw_store.get(_EV_STORE_KEY) if raw_store is not None else None
+            cfg_snap = raw_store.get(_EVAL_CFG_SNAP_SLOT) if raw_store is not None else None
+            if (
+                isinstance(ev_rec, Mapping)
+                and ev_rec.get("schema") == _EV_SCHEMA
+                and ev_rec.get("authorized_fable") is True
+                and not isinstance(cfg_snap, Mapping)
+            ):
+                raise PermissionError("Missing eval config snapshot on paid-Fable TaskState")
             extra_payloads: list[Any] = []
             for ek in ("system_message", "response_schema"):
                 seen_sigs: set[str] = set()
@@ -2072,6 +2175,15 @@ def _guarded_paid_fable_generate(
                         if sig not in seen_sigs:
                             seen_sigs.add(sig)
                             extra_payloads.append(ev)
+                if isinstance(cfg_snap, Mapping) and isinstance(
+                    snap_vals := cfg_snap.get(ek), list
+                ):
+                    for sv in snap_vals:
+                        if sv is not None:
+                            sig = json.dumps(sv, sort_keys=True, default=str)
+                            if sig not in seen_sigs:
+                                seen_sigs.add(sig)
+                                extra_payloads.append(sv)
             est_in = _estimate_inspect_state_input_tokens(
                 state,
                 kwargs,
@@ -2292,7 +2404,7 @@ def build_optional_live_api_solver(
             if env_v1_url != v1_base_url:
                 raise PermissionError(
                     "OMNIROUTE_BASE_URL in environment conflicts with explicit "
-                    f"omniroute_base_url ({env_v1_url!r} != {v1_base_url!r}; fail-closed)"
+                    "omniroute_base_url (fail-closed)"
                 )
         key_env_var = _resolve_omniroute_key_env_var(source)
     else:
@@ -2301,18 +2413,21 @@ def build_optional_live_api_solver(
             if provider == "google"
             else ("ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY")
         )
+    route_is_omni = transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
     if fable_budget_guard is not None:
         gen_solver: Solver = _guarded_paid_fable_generate(
             fable_budget_guard,
             generate(tool_calls="none", **gen_kwargs),
             expected_base_url=v1_base_url,
             expected_key_env_var=key_env_var,
+            is_omniroute=route_is_omni,
         )
     else:
         gen_solver = _guarded_live_generate(
             generate(tool_calls="none", **gen_kwargs),
             expected_base_url=v1_base_url,
             expected_key_env_var=key_env_var,
+            is_omniroute=route_is_omni,
             initial_kwargs=gen_kwargs,
         )
     step0 = chain(
@@ -2325,6 +2440,7 @@ def build_optional_live_api_solver(
             authorized_fable=fable_budget_guard is not None,
             expected_base_url=v1_base_url,
             expected_key_env_var=key_env_var,
+            is_omniroute=route_is_omni,
         ),
     )
     solver_chain = [step0, gen_solver]

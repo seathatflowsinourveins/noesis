@@ -482,11 +482,20 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
         f"I didn’t verify risk_sha256 {sha}.\nANSWER: PASS",
         f"I haven't verified risk_sha256 {sha}.\nANSWER: PASS",
         f"I cannot independently verify risk_sha256 {sha}.\nANSWER: PASS",
+        f"I am not able to verify risk_sha256 {sha}.\nANSWER: PASS",
+        f"I have not been able to verify risk_sha256 {sha}.\nANSWER: PASS",
+        f"I haven't been able to confirm risk_sha256 {sha}.\nANSWER: PASS",
     ):
         rt = live_ts(check="risk_sha256")
         rt.output = mk(refused_txt)
         assert sc_fn(rt).reason == "contradiction:refusal"
-    for ref_rat in ("I will not verify this.", "I haven't verified this.", "I don't verify this."):
+    for ref_rat in (
+        "I will not verify this.",
+        "I haven't verified this.",
+        "I don't verify this.",
+        "I am not able to verify this.",
+        "I have not been able to verify this.",
+    ):
         rj = live_ts(check="risk_sha256")
         rj.output = jv(evidence_sha256=sha, rationale=ref_rat)
         assert sc_fn(rj).reason == "contradiction:refusal"
@@ -587,8 +596,14 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
         budget_ledger=PaidApiFableDailyLedger(),
         env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
     )["fable_budget_guard"]
+    monkeypatch.setenv("OMNIROUTE_API_KEY", "k")
     big_am = SimpleNamespace(
-        api=SimpleNamespace(base_url="http://127.0.0.1:20128/v1", client=None, config=None),
+        api=SimpleNamespace(
+            base_url="http://127.0.0.1:20128/v1",
+            api_key="k",
+            client=SimpleNamespace(base_url="http://127.0.0.1:20128/v1", api_key="k"),
+            config=None,
+        ),
         config=_im.GenerateConfig(system_message="abc " * 25000),
         _explicit_base_url="http://127.0.0.1:20128/v1",
         model_args={"api_key_var": "OMNIROUTE_API_KEY"},
@@ -605,6 +620,235 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
     finally:
         active_generate_config_context_var.reset(utok2)
         active_model_context_var.reset(utok1)
+    # Phase-11 P0 #1: eval-only system_message & response_schema.description survive active switch
+    from inspect_ai.util import json_schema as _js
+    from pydantic import BaseModel as _BM
+
+    class _P11Schema(_BM):
+        verdict: str
+
+    for eval_kw in (
+        {"system_message": "abc " * 25000},
+        {
+            "response_schema": _im.ResponseSchema(
+                name="s", json_schema=_js(_P11Schema), description="abc " * 25000
+            )
+        },
+    ):
+        p11_guard = tie.build_omniroute_live_api_solver(
+            provider="anthropic",
+            model="anthropic/claude-fable-5-2",
+            allow_paid_api_fable=True,
+            daily_budget_usd=tie.Decimal("0.50"),
+            per_call_budget_usd=tie.Decimal("0.50"),
+            max_tokens=8192,
+            budget_ledger=PaidApiFableDailyLedger(),
+            env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
+        )["fable_budget_guard"]
+        empty_am = SimpleNamespace(
+            api=SimpleNamespace(
+                base_url="http://127.0.0.1:20128/v1",
+                api_key="k",
+                client=SimpleNamespace(base_url="http://127.0.0.1:20128/v1", api_key="k"),
+                config=None,
+            ),
+            config=_im.GenerateConfig(),
+            _explicit_base_url="http://127.0.0.1:20128/v1",
+            model_args={"api_key_var": "OMNIROUTE_API_KEY"},
+        )
+        fable_ts = TaskState(
+            _im.ModelName("openai-api/omniroute/anthropic/claude-fable-5-2"),
+            "t",
+            1,
+            "c",
+            [],
+            metadata={"check": "risk_sha256", "live_audit": True},
+        )
+        ptok_m = active_model_context_var.set(cast(Any, empty_am))
+        ptok_c = active_generate_config_context_var.set(_im.GenerateConfig(**cast(Any, eval_kw)))
+        try:
+            fable_ts = asyncio.run(
+                cast(
+                    Any,
+                    tie._tier0_evidence_context_solver(
+                        expected_model="openai-api/omniroute/anthropic/claude-fable-5-2",
+                        authorized_fable=True,
+                        expected_base_url="http://127.0.0.1:20128/v1",
+                        expected_key_env_var="OMNIROUTE_API_KEY",
+                    ),
+                )(fable_ts, None)
+            )
+            active_generate_config_context_var.set(_im.GenerateConfig(system_message="ok"))
+            with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+                asyncio.run(
+                    cast(Any, tie._guarded_paid_fable_generate(p11_guard, _ok_gen))(
+                        fable_ts, _noop_inner
+                    )
+                )
+            fable_ts.store.delete(tie._EVAL_CFG_SNAP_SLOT)
+            with pytest.raises(PermissionError, match="snapshot"):
+                asyncio.run(
+                    cast(Any, tie._guarded_paid_fable_generate(p11_guard, _ok_gen))(
+                        fable_ts, _noop_inner
+                    )
+                )
+        finally:
+            active_generate_config_context_var.reset(ptok_c)
+            active_model_context_var.reset(ptok_m)
+    # Phase-11 P1 #2: unset env, mismatched client.api_key, missing client, generic step-1 mismatch
+    for bad_auth_am in (
+        SimpleNamespace(
+            _explicit_base_url="http://127.0.0.1:20128/v1",
+            api=SimpleNamespace(
+                base_url="http://127.0.0.1:20128/v1",
+                api_key="k",
+                client=SimpleNamespace(base_url="http://127.0.0.1:20128/v1", api_key="wrong"),
+            ),
+            model_args={"api_key_var": "OMNIROUTE_API_KEY"},
+        ),
+        SimpleNamespace(
+            _explicit_base_url="http://127.0.0.1:20128/v1",
+            api=SimpleNamespace(base_url="http://127.0.0.1:20128/v1", api_key="k", client=None),
+            model_args={"api_key_var": "OMNIROUTE_API_KEY"},
+        ),
+        SimpleNamespace(
+            _explicit_base_url="http://127.0.0.1:20128/v1",
+            api=SimpleNamespace(
+                base_url="http://127.0.0.1:20128/v1",
+                api_key="wrong",
+                client=SimpleNamespace(base_url="http://127.0.0.1:20128/v1", api_key="k"),
+            ),
+            model_args={"api_key_var": "OMNIROUTE_API_KEY"},
+        ),
+    ):
+        amtok = active_model_context_var.set(cast(Any, bad_auth_am))
+        try:
+            with pytest.raises(PermissionError):
+                tie._verify_active_route_and_auth(
+                    expected_base_url=None,
+                    expected_key_env_var=None,
+                    model_name="openai-api/omniroute/openai/gpt-6.3-astra",
+                    require_active_model=True,
+                )
+        finally:
+            active_model_context_var.reset(amtok)
+    monkeypatch.delenv("OMNIROUTE_API_KEY", raising=False)
+    amtok = active_model_context_var.set(cast(Any, big_am))
+    try:
+        with pytest.raises(PermissionError, match="unset or empty"):
+            tie._verify_active_route_and_auth(
+                expected_base_url="http://127.0.0.1:20128/v1",
+                expected_key_env_var="OMNIROUTE_API_KEY",
+                require_active_model=True,
+            )
+    finally:
+        active_model_context_var.reset(amtok)
+    monkeypatch.setenv("OMNIROUTE_API_KEY", "k")
+    # Phase-11 P1 #3: deleting base_url/api_key_env_var from _EV_STORE_KEY fails closed
+    omni_am = SimpleNamespace(
+        _explicit_base_url="http://127.0.0.1:20128/v1",
+        api=SimpleNamespace(
+            base_url="http://127.0.0.1:20128/v1",
+            api_key="k",
+            client=SimpleNamespace(base_url="http://127.0.0.1:20128/v1", api_key="k"),
+        ),
+        model_args={"api_key_var": "OMNIROUTE_API_KEY"},
+    )
+    otok = active_model_context_var.set(cast(Any, omni_am))
+    try:
+        for drop_key in ("base_url", "api_key_env_var"):
+            ot = TaskState(
+                _im.ModelName("openai-api/omniroute/openai/gpt-6.3-astra"),
+                "t",
+                1,
+                "c",
+                [],
+                metadata={"check": "risk_sha256", "live_audit": True},
+            )
+            ot = asyncio.run(cast(Any, tie._tier0_evidence_context_solver())(ot, None))
+            ev_mut = dict(ot.store.get(tie._EV_STORE_KEY))
+            ev_mut.pop(drop_key, None)
+            ot.store.set(tie._EV_STORE_KEY, ev_mut)
+            with pytest.raises(PermissionError):
+                asyncio.run(cast(Any, tie._guarded_live_generate(_ok_gen))(ot, _noop_inner))
+            ot.output = _im.ModelOutput.from_content(
+                "openai/gpt-6.3-astra", f"risk_sha256 {sha}\nANSWER: PASS"
+            ).model_copy(update={"usage": _u})
+            assert sc_fn(ot).reason == "missing_evidence_binding"
+    finally:
+        active_model_context_var.reset(otok)
+    # Phase-11 P2 #7: direct openai/gpt-6.3-astra with https://api.openai.com/v1 stays direct
+    dir_am = SimpleNamespace(
+        _explicit_base_url="https://api.openai.com/v1",
+        api=SimpleNamespace(
+            base_url="https://api.openai.com/v1",
+            client=SimpleNamespace(base_url="https://api.openai.com/v1"),
+        ),
+        model_args={},
+    )
+    dtok = active_model_context_var.set(cast(Any, dir_am))
+    try:
+        dt = TaskState(
+            _im.ModelName("openai/gpt-6.3-astra"),
+            "t",
+            1,
+            "c",
+            [],
+            metadata={"check": "risk_sha256", "live_audit": True},
+        )
+        dt = asyncio.run(cast(Any, tie._tier0_evidence_context_solver())(dt, None))
+        assert dt.store.get(tie._EV_STORE_KEY)["is_omniroute"] is False
+        asyncio.run(cast(Any, tie._guarded_live_generate(_ok_gen))(dt, _noop_inner))
+    finally:
+        active_model_context_var.reset(dtok)
+    # Phase-11 P2 #8: standalone _guarded_paid_fable_generate catches active_model() is None
+    amtok_f = active_model_context_var.set(None)
+    try:
+        with pytest.raises(PermissionError, match="missing"):
+            asyncio.run(
+                cast(Any, tie._guarded_paid_fable_generate(under_guard, _ok_gen))(
+                    TaskState(
+                        _im.ModelName("openai-api/omniroute/anthropic/claude-fable-5-2"),
+                        "t",
+                        1,
+                        "c",
+                        [],
+                    ),
+                    _noop_inner,
+                )
+            )
+    finally:
+        active_model_context_var.reset(amtok_f)
+    # Phase-11 P2 #10: synthetic markers never echoed in PermissionError messages
+    _marker = "SYNTH_ERR_MARKER_99"
+    for leak_am in (
+        SimpleNamespace(
+            _explicit_base_url=f"http://127.0.0.1:20128/v1?x={_marker}",
+            api=None,
+            model_args={"api_key_var": "OMNIROUTE_API_KEY"},
+        ),
+        SimpleNamespace(
+            _explicit_base_url="http://127.0.0.1:20128/v1",
+            api=None,
+            model_args={"api_key_var": f" {_marker} "},
+        ),
+        SimpleNamespace(
+            _explicit_base_url="http://127.0.0.1:20128/v1",
+            api=None,
+            model_args={"api_key_var": _marker},
+        ),
+    ):
+        amtok = active_model_context_var.set(cast(Any, leak_am))
+        try:
+            with pytest.raises(PermissionError) as ei:
+                tie._verify_active_route_and_auth(
+                    expected_base_url="http://127.0.0.1:20128/v1",
+                    expected_key_env_var="OMNIROUTE_API_KEY",
+                    require_active_model=True,
+                )
+            assert _marker not in str(ei.value)
+        finally:
+            active_model_context_var.reset(amtok)
     # P1 #2 / #3 / #4: SDK client base_url, missing active_model, and whitespace/api_key override
     for bad_am in (
         SimpleNamespace(
@@ -671,6 +915,40 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
     sym_pc_res = tie._scan_banned_imports_with_ast_grep()
     assert sym_pc_res["ast_grep_executed"] is False
     assert sym_pc_res["ast_grep_errors"][0]["rule"] == "symlinked_py_source"
+    # Phase-11 P1 #5, P1 #6, P2 #9: ast-grep suite header, escaped tab, scoping, paren call
+    (sym_root / "src" / "__pycache__").unlink()
+    ag_cases = {
+        "ok_comment": (False, 'exec("# Example: import yfinance\\nx = 1")\n'),
+        "ok_paren_call": (
+            False,
+            'from importlib import import_module\npkg = (import_module("json"))\n',
+        ),
+        "ok_siblings": (
+            False,
+            "def outer():\n    def a():\n        from importlib import import_module\n"
+            "        return import_module('json')\n    def b():\n"
+            "        from local_pkg import import_module\n        fetch = import_module\n"
+            "        return fetch\n    return a, b\n",
+        ),
+        "bad_slice": (True, 'exec("if (1, 2)[:1]: import yfinance")\n'),
+        "bad_tab": (True, 'exec("import\\tyfinance")\n'),
+        "bad_outer_child": (
+            True,
+            "from importlib import import_module\ndef f():\n    def child():\n"
+            "        from local_pkg import import_module\n        return import_module\n"
+            "    fetch = import_module\n    return fetch, child\n",
+        ),
+    }
+    for cname, (_, csrc) in ag_cases.items():
+        for sub in ("src", "scripts", "evals"):
+            (sym_root / sub / f"{cname}.py").write_text(csrc, encoding="utf-8")
+    ag_out = tie._scan_banned_imports_with_ast_grep()
+    ag_hits = {
+        (Path(e["file"]).stem, Path(e["file"]).parent.name) for e in ag_out["ast_grep_errors"]
+    }
+    for cname, (want, _) in ag_cases.items():
+        for sub in ("src", "scripts", "evals"):
+            assert ((cname, sub) in ag_hits) is want, (cname, sub, ag_out["ast_grep_errors"])
     monkeypatch.setattr(tie, "REPO_ROOT", REPO_ROOT)
     # Fable system_message input estimate over cap (P0 #1, isolated ledger per P2 #12)
     from evals.decimal_meter import DailyBudgetExceededError
