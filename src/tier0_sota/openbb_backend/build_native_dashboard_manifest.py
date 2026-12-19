@@ -190,15 +190,21 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
     if apps_path.is_file():
         try:
             apps_doc = json.loads(apps_path.read_text(encoding="utf-8"))
+            tabs = (
+                apps_doc[0].get("tabs")
+                if isinstance(apps_doc, list) and apps_doc and isinstance(apps_doc[0], dict)
+                else None
+            )
             if (
-                isinstance(apps_doc, list)
-                and apps_doc
-                and isinstance(apps_doc[0], dict)
-                and isinstance(apps_doc[0].get("tabs"), dict)
-                and apps_doc[0]["tabs"]
+                isinstance(tabs, dict)
+                and tabs
+                and all(
+                    isinstance(t, dict) and isinstance(t.get("layout"), list) and bool(t["layout"])
+                    for t in tabs.values()
+                )
             ):
-                obb_tabs = len(apps_doc[0]["tabs"])
-        except (OSError, json.JSONDecodeError):
+                obb_tabs = len(tabs)
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
             obb_tabs = "UNKNOWN"
 
     surfaces: list[dict[str, Any]] = [

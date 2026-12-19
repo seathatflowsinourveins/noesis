@@ -667,6 +667,7 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
     manifest_src = (
         REPO_ROOT / "src" / "tier0_sota" / "openbb_backend" / "build_native_dashboard_manifest.py"
     ).read_text(encoding="utf-8")
+    prompts_text = json.dumps(client.get("/prompts.json").json())
     for token in (
         "tier0_finos_live_tier1",
         "357054653",
@@ -678,12 +679,14 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
     ):
         assert token not in apps_text
         assert token not in widgets_text
+        assert token not in prompts_text
         assert token not in manifest_src
     for stale_h in ("H109", "H110", "H111", "H112", "H113", "H114"):
         assert stale_h not in apps_text
         assert stale_h not in widgets_text
+        assert stale_h not in prompts_text
     mounted_ids = [item["i"] for tab in apps[0]["tabs"].values() for item in tab["layout"]]
-    assert len(mounted_ids) == 14
+    assert len(mounted_ids) == len(set(mounted_ids)) == 14
     assert "tier0_finos_live_tier1" not in mounted_ids
     assert all(wid in widgets for wid in mounted_ids)
     for tab in apps[0]["tabs"].values():
@@ -694,37 +697,33 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
                 oy = a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"]
                 assert not (ox and oy)
 
-    # P2 #17: isolate BOTH OPENBB_PORT and CADDY_PORT for defaults, then test overrides.
-    import importlib
+    # P2 #17 & P2-1: check port defaults & overrides in isolated subprocesses (no reload leak).
     import os
+    import subprocess
+    import sys
 
     from tier0_sota.openbb_backend import build_native_dashboard_manifest as bndm
 
-    saved_env = {k: os.environ.pop(k, None) for k in ("OPENBB_PORT", "CADDY_PORT")}
-    saved_globals = {
-        k: getattr(bndm, k)
-        for k in ("MANIFEST_DIR", "TEARSHEETS_DIR", "TV_RECEIPT_PATH", "OUT_PATH")
+    base_env = {
+        **{k: v for k, v in os.environ.items() if k not in ("OPENBB_PORT", "CADDY_PORT")},
+        "PYTHONPATH": str(REPO_ROOT / "src"),
     }
-    try:
-        reloaded = importlib.reload(bndm)
-        assert reloaded.DEFAULT_OPENBB_PORT == 16900
-        assert reloaded.OPENBB_PORT == 16900
-        assert reloaded.DEFAULT_CADDY_PORT == 18793
-        assert reloaded.CADDY_PORT == 18793
-        os.environ["OPENBB_PORT"] = "16999"
-        os.environ["CADDY_PORT"] = "18794"
-        overridden = importlib.reload(bndm)
-        assert overridden.OPENBB_PORT == 16999
-        assert overridden.CADDY_PORT == 18794
-    finally:
-        for k, v in saved_env.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
-        importlib.reload(bndm)
-        for k, v in saved_globals.items():
-            setattr(bndm, k, v)
+    probe_code = (
+        "from tier0_sota.openbb_backend import build_native_dashboard_manifest as m; "
+        "print(m.DEFAULT_OPENBB_PORT, m.OPENBB_PORT, m.DEFAULT_CADDY_PORT, m.CADDY_PORT)"
+    )
+    res_def = subprocess.run(
+        [sys.executable, "-c", probe_code], env=base_env, capture_output=True, text=True, check=True
+    )
+    assert res_def.stdout.strip() == "16900 16900 18793 18793"
+    res_ovr = subprocess.run(
+        [sys.executable, "-c", probe_code],
+        env={**base_env, "OPENBB_PORT": "16999", "CADDY_PORT": "18794"},
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert res_ovr.stdout.strip() == "16900 16999 18793 18794"
     assert "lossless_unprotected_shares == 0" in apps_text
     assert (
         "lossless_unprotected_shares == 0"

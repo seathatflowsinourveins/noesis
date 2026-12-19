@@ -3263,9 +3263,11 @@ def paper_farm() -> list[dict[str, Any]]:
                 "pending_reverse_count": runtime["pending_reverse_count"],
                 "rapid_reentries_admitted_total": _safe_int(counters.get("reentries"), 0),
                 "auto_reverses_dispatched_total": _safe_int(counters.get("reverses"), 0),
-                "adverse_below_entry_cuts_total": _safe_int(
-                    counters.get("adverse_below_entry_cuts"),
-                    wave8["adverse_below_entry_cuts_total"],
+                "adverse_below_entry_cuts_total": (
+                    _safe_int(counters["adverse_below_entry_cuts"], 0)
+                    if counters.get("adverse_below_entry_cuts") is not None
+                    and not isinstance(counters.get("adverse_below_entry_cuts"), bool)
+                    else None
                 ),
                 "micro_live_1share_enabled": wave8["micro_live_1share_enabled"],
                 "micro_live_max_qty": wave8["micro_live_max_qty"],
