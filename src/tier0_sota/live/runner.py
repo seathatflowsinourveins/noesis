@@ -86,6 +86,11 @@ from tier0_sota.live.scanner import (
     ExtremeMoverScanner,
     ObserverCycle,
     ObserverRequestException,
+    _http_exc_status_code,
+    _is_genuine_transient_node,
+    _is_non_transient_node,
+    _is_pure_timeout_chain,
+    _iter_exception_chain,
     build_live_lane_preset_bundle,
 )
 from tier0_sota.tv.tickets import refresh_tickets_from_paths
@@ -931,12 +936,7 @@ def _is_deferrable_markout_error(exc: BaseException) -> bool:
 
     Permanent 4xx (400/404/422) and auth (401/403) are never swallowed.
     """
-    if isinstance(exc, ObserverRequestException):
-        return _is_transient_reconcile_observer_error(exc)
-    if isinstance(exc, APIError):
-        status = _http_status_code(exc)
-        return status is not None and (status == 429 or 500 <= status <= 599)
-    return False
+    return _is_transient_reconcile_chain(exc)
 
 
 def _refresh_markouts_best_effort(
@@ -955,7 +955,7 @@ def _refresh_markouts_best_effort(
     try:
         with _clamp_observer_deadlines(lane_deadline, lane.trading_client, data):
             refresh_markouts(lane, data)
-    except (APIError, ObserverRequestException) as exc:
+    except Exception as exc:
         if not _is_deferrable_markout_error(exc):
             raise
         _clear_handled_observer_failure(
@@ -1311,6 +1311,7 @@ _ACCOUNT_REFRESH_RECONCILE_TIMEOUT_SECS = 3.5
 _OBSERVER_RECONCILE_HEADROOM_SECS = 2.0
 _LANE_RECONCILE_REQUEST_TIMEOUT_FRACTION = 1.0
 _RECONCILE_NEXT_FILL_MIN_HEADROOM_SECS = 0.25
+_RECONCILE_CATCHUP_MIN_HEADROOM_SECS = 0.75
 _RECONCILE_LANE_ROTATION_FILENAME = ".reconcile_lane_rotation.json"
 
 
@@ -1437,8 +1438,6 @@ _TRANSIENT_OBSERVER_TRANSPORT_ERROR_NAMES = frozenset(
         "ReadTimeout",
         "ConnectionError",
         "ProxyError",
-        "SSLError",
-        "ChunkedEncodingError",
         "RetryError",
     }
 )
@@ -1500,58 +1499,63 @@ def _http_status_code(exc: BaseException) -> int | None:
 
 
 def _is_http_404_error(exc: BaseException) -> bool:
-    """Return True when ``exc`` represents an HTTP 404 from alpaca-py or observer transport."""
-    return _http_status_code(exc) == 404
+    """Return True when ``exc`` is an HTTP 404 with zero conflicting/permanent inner causes."""
+    if _http_status_code(exc) != 404:
+        return False
+    for node in _iter_exception_chain(exc):
+        if node is exc:
+            continue
+        node_code = _http_exc_status_code(node)
+        if node_code is not None and node_code != 404:
+            return False
+        if node_code is None and _is_non_transient_node(node):
+            return False
+    return True
 
 
 def _is_fail_closed_auth_error(exc: BaseException) -> bool:
-    """Return True for HTTP 401/403 authentication or authorization failures."""
-    return _http_status_code(exc) in {401, 403}
+    """Return True for HTTP 401/403 anywhere in ``exc``'s explicit cause chain."""
+    return any(_http_exc_status_code(node) in {401, 403} for node in _iter_exception_chain(exc))
+
+
+def _has_permanent_reconcile_cause(exc: BaseException) -> bool:
+    """Return True if ``exc`` or its explicit cause/arg/reason chain holds a permanent failure."""
+    return any(_is_non_transient_node(node) for node in _iter_exception_chain(exc))
 
 
 def _is_reconcile_timeout_error(exc: BaseException) -> bool:
-    """Return True when ``exc`` is a pure observer/requests timeout (never HTTP 4xx/5xx)."""
-    if _http_status_code(exc) is not None:
+    """Return True only for pure observer/requests/urllib3 timeouts (no HTTP status/cause)."""
+    return _is_pure_timeout_chain(exc)
+
+
+def _is_transient_reconcile_chain(exc: BaseException) -> bool:
+    """Return True iff ``exc`` has a transient transport/API chain and 0 permanent causes."""
+    if _has_permanent_reconcile_cause(exc):
         return False
-    if isinstance(exc, TimeoutError):
-        return True
-    return any(
-        cls.__name__ in {"Timeout", "ConnectTimeout", "ReadTimeout"}
-        and cls.__module__.startswith("requests.")
-        for cls in type(exc).__mro__
-    )
+    return any(_is_genuine_transient_node(node) for node in _iter_exception_chain(exc))
 
 
 def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> bool:
     """Return True for transient observer transport failures (Timeout/Connection/429/5xx).
 
-    Auth failures (401/403), 4xx client errors, and non-transport response-less errors
-    (InvalidURL, MissingSchema, InvalidSchema, URLRequired, JSONDecodeError, etc.) stay
-    strictly fail-closed.
+    Auth failures (401/403), 4xx client errors, excluded transport errors (SSLError,
+    ChunkedEncodingError, ContentDecodingError, ProtocolError, NewConnectionError,
+    NameResolutionError), and non-transport request errors (JSONDecodeError, InvalidURL, etc.)
+    stay strictly fail-closed.
     """
-    status = _http_status_code(exc)
-    if status is None:
-        if isinstance(exc, (TimeoutError, ConnectionError)):
-            return True
-        return any(
-            cls.__name__ in _TRANSIENT_OBSERVER_TRANSPORT_ERROR_NAMES
-            and cls.__module__.startswith("requests.")
-            for cls in type(exc).__mro__
-        )
-    return status == 429 or 500 <= status <= 599
+    return _is_transient_reconcile_chain(exc)
 
 
 def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
     """Return True when a best-effort reconcile fault may defer without aborting observe."""
     if _is_fail_closed_auth_error(exc):
         return False
-    if isinstance(exc, ObserverRequestException):
-        return _is_transient_reconcile_observer_error(exc)
-    if isinstance(exc, APIError):
-        return True
-    if isinstance(exc, ValueError):
-        return "causal quote" in str(exc)
-    return False
+    if type(exc) in (ValueError, _OwnedExitAwaitsCausalQuote):
+        return (
+            isinstance(exc, _OwnedExitAwaitsCausalQuote)
+            or "Owned exit awaits a causal quote" in str(exc)
+        ) and not any(node is not exc for node in _iter_exception_chain(exc))
+    return _is_transient_reconcile_chain(exc)
 
 
 def _mounted_observer_cycles(*clients: Any) -> list[Any]:
@@ -2922,14 +2926,7 @@ def _load_recorded_tca_keys(conn: Any, account: str) -> tuple[set[str], set[str]
 
 def _is_transient_broker_error(exc: BaseException) -> bool:
     """Return True for retryable broker faults: timeouts/transport, HTTP 429 and 5xx."""
-    if _is_fail_closed_auth_error(exc):
-        return False
-    if isinstance(exc, ObserverRequestException):
-        return _is_transient_reconcile_observer_error(exc)
-    status = _http_status_code(exc)
-    if status is not None:
-        return status == 429 or 500 <= status <= 599
-    return isinstance(exc, (TimeoutError, ConnectionError))
+    return not _is_fail_closed_auth_error(exc) and _is_transient_reconcile_chain(exc)
 
 
 def _budget_or_deadline_spent(lookup_budget: list[int], deadline_mono: float) -> bool:
@@ -3164,16 +3161,33 @@ def _adjudicate_one_parked_fill(
         if getattr(context, "is_repeg", False) and owner_cid is not None:
             return "owned_recorded", f"{_OWNER_CID_DETAIL_PREFIX}{owner_cid}"
     except ValueError as exc:
+        if (
+            type(exc) not in (ValueError, _OwnedExitAwaitsCausalQuote)
+            or _is_fail_closed_auth_error(exc)
+            or any(node is not exc for node in _iter_exception_chain(exc))
+        ):
+            raise
         return "left_parked_value_error", str(exc)[:240]
     except (duckdb.IntegrityError, duckdb.DataError) as exc:
         return "left_parked_integrity_error", f"{type(exc).__name__}: {exc}"[:240]
-    except (APIError, ObserverRequestException, TimeoutError, ConnectionError) as exc:
+    except Exception as exc:
         if _is_transient_broker_error(exc):
             return "left_parked_transient", str(exc)[:240]
-        if _is_fail_closed_auth_error(exc):
+        if _is_fail_closed_auth_error(exc) or any(
+            _is_non_transient_node(node) and _http_exc_status_code(node) is None
+            for node in _iter_exception_chain(exc)
+        ):
             raise
         status = _http_status_code(exc)
-        if status is not None and 400 <= status <= 499:
+        if (
+            status is not None
+            and 400 <= status <= 499
+            and all(
+                _http_exc_status_code(node) in (None, status)
+                and not _is_genuine_transient_node(node)
+                for node in _iter_exception_chain(exc)
+            )
+        ):
             return "left_parked_broker_4xx", f"HTTP {status}: {str(exc)[:220]}"
         raise
     return "owned_recorded", None
@@ -4381,6 +4395,9 @@ def reconcile_fills(
                     "reconcile_replaces_chain_limited": 0,
                     "reconcile_causal_filter_dropped": 0,
                     "reconcile_caught_up": False,
+                    "remaining_lookups": (
+                        max(0, int(max_lookups)) if max_lookups is not None else None
+                    ),
                     "error": (
                         f"unresolved_parked_fills={unresolved_parked_initial}"
                         if unresolved_parked_initial > 0
@@ -4438,6 +4455,9 @@ def reconcile_fills(
                     "reconcile_replaces_chain_limited": 0,
                     "reconcile_causal_filter_dropped": 0,
                     "reconcile_caught_up": False,
+                    "remaining_lookups": (
+                        max(0, int(max_lookups)) if max_lookups is not None else None
+                    ),
                     "error": (
                         f"unresolved_parked_fills={unresolved_parked_initial}"
                         if unresolved_parked_initial > 0
@@ -4574,6 +4594,14 @@ def reconcile_fills(
         pending_unattributable.clear()
         return unresolved
 
+    def _persist_budget_on_abort() -> None:
+        if lookup_budget is None:
+            return
+        cur_out = last_reconcile_outcome(lane)
+        if cur_out is not None:
+            cur_out["remaining_lookups"] = max(0, int(lookup_budget[0]))
+            _set_last_reconcile_outcome(lane, cur_out)
+
     while True:
         if max_pages is not None and pages_processed >= max_pages:
             backlog_remaining = True
@@ -4598,7 +4626,7 @@ def reconcile_fills(
             break
         try:
             activities = broker.get("/account/activities/FILL", params)
-        except ObserverRequestException as exc:
+        except Exception as exc:
             if _is_reconcile_timeout_error(exc) and pages_processed > 0:
                 _clear_handled_observer_failure(
                     lane.trading_client,
@@ -4619,6 +4647,7 @@ def reconcile_fills(
                     existing_token,
                 )
                 break
+            _persist_budget_on_abort()
             raise
         if not activities:
             caught_up = True
@@ -5105,7 +5134,7 @@ def reconcile_fills(
                         order.client_order_id,
                     )
                 last_completed_fill = fill
-        except ObserverRequestException as exc:
+        except Exception as exc:
             has_page_progress = last_completed_fill is not None and (
                 page_start_token is None or str(last_completed_fill["id"]) != page_start_token
             )
@@ -5130,10 +5159,8 @@ def reconcile_fills(
                 )
             else:
                 page_aborted = True
+                _persist_budget_on_abort()
                 raise
-        except Exception:
-            page_aborted = True
-            raise
         finally:
             if page_aborted and last_completed_fill is not None:
                 lc_token = str(last_completed_fill["id"])
@@ -5217,6 +5244,9 @@ def reconcile_fills(
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "reconcile_caught_up": caught_up,
+                "remaining_lookups": (
+                    max(0, int(lookup_budget[0])) if lookup_budget is not None else None
+                ),
                 "error": deferral_reason,
             },
         )
@@ -5240,6 +5270,9 @@ def reconcile_fills(
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "reconcile_caught_up": caught_up,
+                "remaining_lookups": (
+                    max(0, int(lookup_budget[0])) if lookup_budget is not None else None
+                ),
                 "error": parked_err,
             },
         )
@@ -5257,6 +5290,9 @@ def reconcile_fills(
                 "reconcile_replaces_chain_limited": cycle_replaces_limited,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "reconcile_caught_up": caught_up,
+                "remaining_lookups": (
+                    max(0, int(lookup_budget[0])) if lookup_budget is not None else None
+                ),
                 "error": None,
             },
         )
@@ -5274,6 +5310,9 @@ def reconcile_fills(
                 "reconcile_replaces_chain_limited": 0,
                 "reconcile_causal_filter_dropped": cycle_causal_dropped[0],
                 "reconcile_caught_up": caught_up,
+                "remaining_lookups": (
+                    max(0, int(lookup_budget[0])) if lookup_budget is not None else None
+                ),
                 "error": None,
             },
         )
@@ -5292,10 +5331,10 @@ def reconcile_fills(
     ):
         try:
             account = broker.get_account()
-        except (APIError, ObserverRequestException, TimeoutError) as exc:
-            if _is_fail_closed_auth_error(exc):
+        except Exception as exc:
+            if not _is_deferrable_markout_error(exc):
                 raise
-            _clear_handled_observer_failure(broker, prior_failures=prior_observer_failures)
+            _clear_handled_observer_failure(broker, prior_failures=prior_observer_failures, exc=exc)
             LOG.warning("Post-fill equity unavailable on %s (%s)", lane.account, type(exc).__name__)
         else:
             observed_at = datetime.now(UTC)
@@ -5304,6 +5343,13 @@ def reconcile_fills(
                 lane.observe_paper_equity(
                     equity, observed_at, broker_id=str(getattr(account, "id", "") or "")
                 )
+        finally:
+            if lookup_budget is not None:
+                lookup_budget[0] = max(0, lookup_budget[0] - 1)
+                cur_outcome = last_reconcile_outcome(lane)
+                if cur_outcome is not None:
+                    cur_outcome["remaining_lookups"] = lookup_budget[0]
+                    _set_last_reconcile_outcome(lane, cur_outcome)
     return recorded
 
 
@@ -5387,6 +5433,16 @@ def _lane_has_flat_anchor(lane: AlpacaPaperLane) -> bool:
     )
 
 
+def _normalize_broker_positions_strict(raw_positions: Any) -> dict[str, Decimal] | None:
+    """Normalize broker positions fail-closed; ``None`` or invalid payloads stay ``None``."""
+    if raw_positions is None or isinstance(raw_positions, (str, bytes)):
+        return None
+    norm_input = (
+        raw_positions if isinstance(raw_positions, (Mapping, Sequence)) else list(raw_positions)
+    )
+    return normalize_live_positions(norm_input)
+
+
 def _read_live_positions_for_parity(lane: AlpacaPaperLane, data: Any) -> dict[str, Decimal] | None:
     """The lane's broker positions as ``{symbol: signed shares}``; ``None`` when not readable.
 
@@ -5409,9 +5465,12 @@ def _read_live_positions_for_parity(lane: AlpacaPaperLane, data: Any) -> dict[st
         try:
             with _clamp_observer_deadlines(deadline, lane.trading_client, data):
                 raw_positions = lane.trading_client.get_all_positions()
-            positions = normalize_live_positions(list(raw_positions or ()))
-            if positions is None:
-                fault = "broker returned a position without a symbol or a readable quantity"
+            if raw_positions is None:
+                fault = "broker returned None positions"
+            else:
+                positions = _normalize_broker_positions_strict(raw_positions)
+                if positions is None:
+                    fault = "broker returned a position without a symbol or a readable quantity"
         except Exception as exc:
             if _is_fail_closed_auth_error(exc):
                 raise
@@ -5464,6 +5523,260 @@ def _observe_lane_inventory_parity(
             json.dumps(parity["inventory_mismatch_symbols"], sort_keys=True),
         )
     return parity
+
+
+def _reconcile_lane_observation(
+    lane: AlpacaPaperLane,
+    shared_data: Any,
+    *,
+    lane_deadline: float | None,
+    run_parked_step: bool,
+    refresh_tca_on_fills: bool = False,
+    catchup_after_progress: bool = False,
+) -> tuple[bool | None, str | None, int | None, bool, dict[str, Any] | None]:
+    """Run one bounded reconcile/markout observation slice for ``lane``."""
+    prior_outcome = last_reconcile_outcome(lane) if catchup_after_progress else None
+    prior_faults = int(lane.counters.get("reconcile_faults", 0)) if catchup_after_progress else 0
+    prior_over_budget = (
+        int(lane.counters.get("reconcile_over_budget_deferrals", 0))
+        if catchup_after_progress
+        else 0
+    )
+    prior_remaining_lookups: int | None = None
+    if catchup_after_progress and isinstance(prior_outcome, dict):
+        raw_remaining = prior_outcome.get("remaining_lookups")
+        if isinstance(raw_remaining, int) and not isinstance(raw_remaining, bool):
+            prior_remaining_lookups = max(0, raw_remaining)
+    if (
+        catchup_after_progress
+        and prior_outcome is not None
+        and prior_remaining_lookups is not None
+        and prior_remaining_lookups <= 0
+    ):
+        # Pass 1 already spent the per-lane lookup cap; preserve Pass 1 backlog state cleanly.
+        return (
+            None,
+            None,
+            int(prior_outcome.get("reconcile_parked_fills_count") or 0)
+            if "reconcile_parked_fills_count" in prior_outcome
+            else None,
+            False,
+            prior_outcome,
+        )
+    lane_reconcile_clean: bool | None = True
+    lane_reconcile_err: str | None = None
+    lane_parked_count: int | None = None
+    reconcile_handled_fault = False
+    if not catchup_after_progress:
+        _clear_last_reconcile_outcome(lane)
+    prior_observer_failures = _snapshot_observer_failures(lane.trading_client, shared_data)
+    run_markouts = False
+    try:
+        with _clamp_observer_deadlines(lane_deadline, lane.trading_client, shared_data):
+            reconcile_kw: dict[str, Any] = {}
+            if prior_remaining_lookups is not None:
+                reconcile_kw["max_lookups"] = prior_remaining_lookups
+            if lane_deadline is not None:
+                new_fills = reconcile_fills(
+                    lane, shared_data, max_pages=2, deadline_mono=lane_deadline, **reconcile_kw
+                )
+            else:
+                new_fills = reconcile_fills(lane, shared_data, **reconcile_kw)
+        reconcile_outcome = last_reconcile_outcome(lane)
+        if reconcile_outcome is not None:
+            if "reconcile_parked_fills_count" in reconcile_outcome:
+                lane_parked_count = int(reconcile_outcome.get("reconcile_parked_fills_count") or 0)
+            parked_n = lane_parked_count or 0
+            capped_n = int(reconcile_outcome.get("reconcile_exit_context_capped") or 0)
+            replaces_n = int(reconcile_outcome.get("reconcile_replaces_chain_limited") or 0)
+            if reconcile_outcome.get("zero_progress_deferral"):
+                if catchup_after_progress and prior_outcome is not None:
+                    # Pass 1 committed durable fills; keep backlog state instead of faulting.
+                    pass2_err = str(reconcile_outcome.get("error") or "").lower()
+                    pass2_deferred_by_deadline = bool(
+                        reconcile_outcome.get("reconcile_deferred_by_deadline")
+                    ) or ("deadline" in pass2_err and "lookup budget" not in pass2_err)
+                    lane.counters["reconcile_faults"] = prior_faults
+                    if pass2_deferred_by_deadline:
+                        lane.counters["reconcile_over_budget_deferrals"] = prior_over_budget
+                    restored = dict(prior_outcome)
+                    restored["backlog_remaining"] = True
+                    restored["reconcile_deferred_by_deadline"] = pass2_deferred_by_deadline
+                    restored["zero_progress_deferral"] = not pass2_deferred_by_deadline
+                    if "remaining_lookups" in reconcile_outcome:
+                        restored["remaining_lookups"] = reconcile_outcome["remaining_lookups"]
+                    _set_last_reconcile_outcome(lane, restored)
+                    return None, None, lane_parked_count, False, restored
+                lane_reconcile_clean = False
+                lane_reconcile_err = str(
+                    reconcile_outcome.get("error") or "reconcile_over_budget_deferral"
+                )[:240]
+            elif parked_n > 0 or capped_n > 0 or replaces_n > 0:
+                lane_reconcile_clean = False
+                lane_reconcile_err = str(
+                    reconcile_outcome.get("error") or f"unresolved_parked_fills={parked_n}"
+                )[:240]
+            elif reconcile_outcome.get("backlog_remaining"):
+                lane_reconcile_clean = None
+        if refresh_tca_on_fills and new_fills > 0 and lane.environment == "PAPER":
+            from tier0_sota.live.execution import refresh_paper_tca_calibration_manifest
+
+            refresh_paper_tca_calibration_manifest(lane.manifest_dir)
+        run_markouts = not _reconcile_blocks_markout_refresh(lane)
+    except Exception as exc:
+        if not _is_deferrable_reconcile_error(exc):
+            raise
+        _clear_handled_observer_failure(
+            lane.trading_client,
+            shared_data,
+            prior_failures=prior_observer_failures,
+            exc=exc,
+        )
+        if (
+            catchup_after_progress
+            and prior_outcome is not None
+            and _is_reconcile_timeout_error(exc)
+        ):
+            latest_outcome = last_reconcile_outcome(lane)
+            actual_parked = 0
+            if lane.duckdb_path.is_file():
+                with open_bounded_duckdb(lane.duckdb_path, read_only=True) as conn_p2:
+                    p2_tables = {
+                        str(row[0]).lower() for row in conn_p2.execute("SHOW TABLES").fetchall()
+                    }
+                    if "paper_parked_fills" in p2_tables:
+                        actual_parked = _count_unresolved_parked_fills(conn_p2, lane.account)
+            prior_parked = int(prior_outcome.get("reconcile_parked_fills_count") or 0)
+            if actual_parked > prior_parked:
+                lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
+                lane.counters["reconcile_parked_fills_count"] = actual_parked
+                fault_err = f"unresolved_parked_fills={actual_parked}"
+                fault_out = dict(prior_outcome)
+                fault_out["reconcile_clean"] = False
+                fault_out["backlog_remaining"] = True
+                fault_out["reconcile_deferred_by_deadline"] = True
+                fault_out["reconcile_parked_fills_count"] = actual_parked
+                fault_out["error"] = fault_err
+                if isinstance(latest_outcome, dict) and "remaining_lookups" in latest_outcome:
+                    fault_out["remaining_lookups"] = latest_outcome["remaining_lookups"]
+                _set_last_reconcile_outcome(lane, fault_out)
+                return False, fault_err, actual_parked, True, fault_out
+            restored = dict(prior_outcome)
+            restored["backlog_remaining"] = True
+            restored["reconcile_deferred_by_deadline"] = True
+            if isinstance(latest_outcome, dict) and "remaining_lookups" in latest_outcome:
+                restored["remaining_lookups"] = latest_outcome["remaining_lookups"]
+            _set_last_reconcile_outcome(lane, restored)
+            return (
+                None,
+                None,
+                int(restored.get("reconcile_parked_fills_count") or 0),
+                False,
+                restored,
+            )
+        _clear_last_reconcile_outcome(lane)
+        lane_reconcile_clean = False
+        lane_reconcile_err = str(exc)[:240]
+        reconcile_handled_fault = True
+        lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
+        LOG.warning(
+            "Lane %s fill/markout reconciliation deferred (%s); "
+            "continuing cycle so scanner stays fresh",
+            lane.account,
+            exc,
+        )
+    # Outside the reconcile handler: only transient markout faults defer (inside the
+    # helper); a permanent 4xx must surface rather than be re-labelled a reconcile fault.
+    if run_markouts and (lane_deadline is None or time.monotonic() < lane_deadline):
+        _refresh_markouts_best_effort(lane, shared_data, lane_deadline)
+    lane_reconcile_clean, lane_reconcile_err, lane_parked_count = _observe_parked_step_outcome(
+        lane,
+        shared_data,
+        (lane_reconcile_clean, lane_reconcile_err, lane_parked_count),
+        run=run_parked_step and not reconcile_handled_fault,
+    )
+    return (
+        lane_reconcile_clean,
+        lane_reconcile_err,
+        lane_parked_count,
+        reconcile_handled_fault,
+        last_reconcile_outcome(lane),
+    )
+
+
+def _drain_backlogged_lanes_under_deadline(
+    backlogged_lanes: Sequence[tuple[str, AlpacaPaperLane]],
+    pending_status_kwargs: dict[str, dict[str, Any]],
+    *,
+    shared_data: Any,
+    reconcile_deadline: float | None,
+    refresh_tca_on_fills: bool = False,
+) -> set[str]:
+    """Use leftover cycle reconcile budget to drain lanes that still had backlog after Pass 1."""
+    faulted_accts: set[str] = set()
+    if reconcile_deadline is None or not backlogged_lanes:
+        return faulted_accts
+    if reconcile_deadline - time.monotonic() < _RECONCILE_CATCHUP_MIN_HEADROOM_SECS:
+        return faulted_accts
+    total_backlogged = len(backlogged_lanes)
+    for idx, (acct, lane) in enumerate(backlogged_lanes):
+        remaining = reconcile_deadline - time.monotonic()
+        if remaining < _RECONCILE_CATCHUP_MIN_HEADROOM_SECS:
+            break
+        extra_deadline = _lane_reconcile_deadline(
+            reconcile_deadline,
+            remaining_lanes=total_backlogged - idx,
+        )
+        (
+            lane_reconcile_clean,
+            lane_reconcile_err,
+            lane_parked_count,
+            handled_fault,
+            outcome,
+        ) = _reconcile_lane_observation(
+            lane,
+            shared_data,
+            lane_deadline=extra_deadline,
+            run_parked_step=False,
+            refresh_tca_on_fills=refresh_tca_on_fills,
+            catchup_after_progress=True,
+        )
+        if handled_fault or lane_reconcile_clean is False:
+            faulted_accts.add(acct)
+        kwargs = pending_status_kwargs.get(acct)
+        if kwargs is not None:
+            kwargs["reconcile_clean"] = lane_reconcile_clean
+            kwargs["last_reconcile_error"] = lane_reconcile_err
+            kwargs["reconcile_parked_fills_count"] = lane_parked_count
+            kwargs["reconcile_cycle"] = outcome
+    return faulted_accts
+
+
+def _publish_lane_statuses_with_parity(
+    lane_entries: Sequence[tuple[str, AlpacaPaperLane, bool]],
+    pending_status: Mapping[str, dict[str, Any]],
+    *,
+    pass2_faulted: Collection[str],
+    shared_data: Any,
+    inventory_checks: dict[str, dict[str, Any]] | None,
+    deferred_status_writes: dict[str, dict[str, Any]] | None,
+) -> None:
+    """Stamp post-reconcile inventory parity (never stale pre-reconcile) and publish status."""
+    for acct, lane, faulted_pass1 in lane_entries:
+        status_kwargs = dict(pending_status[acct])
+        if _lane_has_flat_anchor(lane) and not faulted_pass1 and acct not in pass2_faulted:
+            post_positions = _read_live_positions_for_parity(lane, shared_data)
+            status_kwargs["inventory_parity"] = _observe_lane_inventory_parity(
+                lane,
+                post_positions,
+                checked_at=datetime.now(UTC),
+                inventory_checks=inventory_checks,
+            )
+        if deferred_status_writes is not None:
+            deferred_status_writes[acct] = status_kwargs
+        else:
+            lane.write_status(**status_kwargs)
+            export_ui_snapshot(lane)
 
 
 def _try_refresh_accounts_from_execution_manifests(
@@ -5546,6 +5859,8 @@ def _try_refresh_accounts_from_execution_manifests(
     shared_data = data_client
     lane_items = list(farm.lanes.items())
     pending_status_kwargs: dict[str, dict[str, Any]] = {}
+    backlogged_lanes: list[tuple[str, AlpacaPaperLane]] = []
+    exec_handled_faults: set[str] = set()
     if publish and len(lane_items) > 1:
         rot_idx = _consume_reconcile_rotation_index(farm.manifest_dir, len(lane_items))
         lane_items = lane_items[rot_idx:] + lane_items[:rot_idx]
@@ -5571,72 +5886,27 @@ def _try_refresh_accounts_from_execution_manifests(
                 reconcile_deadline,
                 remaining_lanes=total_lanes - lane_pos,
             )
-            lane_reconcile_clean: bool | None = True
-            lane_reconcile_err: str | None = None
-            lane_parked_count: int | None = None
-            reconcile_handled_fault = False
-            _clear_last_reconcile_outcome(lane)
-            prior_observer_failures = _snapshot_observer_failures(lane.trading_client, shared_data)
-            run_markouts = False
-            try:
-                with _clamp_observer_deadlines(lane_deadline, lane.trading_client, shared_data):
-                    if lane_deadline is not None:
-                        reconcile_fills(lane, shared_data, max_pages=2, deadline_mono=lane_deadline)
-                    else:
-                        reconcile_fills(lane, shared_data)
-                reconcile_outcome = last_reconcile_outcome(lane)
-                if reconcile_outcome is not None:
-                    if "reconcile_parked_fills_count" in reconcile_outcome:
-                        lane_parked_count = int(
-                            reconcile_outcome.get("reconcile_parked_fills_count") or 0
-                        )
-                    parked_n = lane_parked_count or 0
-                    capped_n = int(reconcile_outcome.get("reconcile_exit_context_capped") or 0)
-                    replaces_n = int(reconcile_outcome.get("reconcile_replaces_chain_limited") or 0)
-                    if reconcile_outcome.get("zero_progress_deferral"):
-                        lane_reconcile_clean = False
-                        lane_reconcile_err = str(
-                            reconcile_outcome.get("error") or "reconcile_over_budget_deferral"
-                        )[:240]
-                    elif parked_n > 0 or capped_n > 0 or replaces_n > 0:
-                        lane_reconcile_clean = False
-                        lane_reconcile_err = str(
-                            reconcile_outcome.get("error") or f"unresolved_parked_fills={parked_n}"
-                        )[:240]
-                    elif reconcile_outcome.get("backlog_remaining"):
-                        lane_reconcile_clean = None
-                run_markouts = not _reconcile_blocks_markout_refresh(lane)
-            except (APIError, ObserverRequestException, ValueError) as exc:
-                if not _is_deferrable_reconcile_error(exc):
-                    raise
-                _clear_handled_observer_failure(
-                    lane.trading_client,
-                    shared_data,
-                    prior_failures=prior_observer_failures,
-                    exc=exc,
-                )
-                lane_reconcile_clean = False
-                lane_reconcile_err = str(exc)[:240]
-                reconcile_handled_fault = True
-                lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
-                LOG.warning(
-                    "Lane %s fill/markout reconciliation deferred (%s); "
-                    "continuing cycle so scanner stays fresh",
-                    lane.account,
-                    exc,
-                )
-            # Outside the reconcile handler: only transient markout faults defer (inside the
-            # helper); a permanent 4xx must surface rather than be re-labelled a reconcile fault.
-            if run_markouts and (lane_deadline is None or time.monotonic() < lane_deadline):
-                _refresh_markouts_best_effort(lane, shared_data, lane_deadline)
-            lane_reconcile_clean, lane_reconcile_err, lane_parked_count = (
-                _observe_parked_step_outcome(
-                    lane,
-                    shared_data,
-                    (lane_reconcile_clean, lane_reconcile_err, lane_parked_count),
-                    run=lane_pos == total_lanes - 1 and not reconcile_handled_fault,
-                )
+            (
+                lane_reconcile_clean,
+                lane_reconcile_err,
+                lane_parked_count,
+                reconcile_handled_fault,
+                reconcile_outcome,
+            ) = _reconcile_lane_observation(
+                lane,
+                shared_data,
+                lane_deadline=lane_deadline,
+                run_parked_step=(lane_pos == total_lanes - 1),
             )
+            if reconcile_handled_fault:
+                exec_handled_faults.add(acct)
+            elif (
+                lane_reconcile_clean is None
+                and isinstance(reconcile_outcome, dict)
+                and reconcile_outcome.get("backlog_remaining")
+                and not reconcile_outcome.get("zero_progress_deferral")
+            ):
+                backlogged_lanes.append((acct, lane))
             pending_status_kwargs[acct] = {
                 "equity": float(equity),
                 "session": session,
@@ -5645,29 +5915,29 @@ def _try_refresh_accounts_from_execution_manifests(
                 "reconcile_clean": lane_reconcile_clean,
                 "last_reconcile_error": lane_reconcile_err,
                 "reconcile_parked_fills_count": lane_parked_count,
-                "reconcile_cycle": last_reconcile_outcome(lane),
+                "reconcile_cycle": reconcile_outcome,
                 "publication_generation_id": publication_generation_id,
             }
     if publish:
+        pass2_faulted = _drain_backlogged_lanes_under_deadline(
+            backlogged_lanes,
+            pending_status_kwargs,
+            shared_data=shared_data,
+            reconcile_deadline=reconcile_deadline,
+        )
         # Read broker positions after every lane's reconcile so a slow position read never takes
         # from a lane's reconcile budget, and write each lane's status once with its parity
         # result (never exposing an intermediate ``not_checked`` status on disk). When the caller
         # supplies ``deferred_status_writes`` (``run_cycle``), defer disk writes until matched
         # back-to-back publication with the performance manifest under one shared generation id.
-        for acct, lane in lane_items:
-            kwargs = dict(pending_status_kwargs[acct])
-            if _lane_has_flat_anchor(lane):
-                kwargs["inventory_parity"] = _observe_lane_inventory_parity(
-                    lane,
-                    _read_live_positions_for_parity(lane, shared_data),
-                    checked_at=datetime.now(UTC),
-                    inventory_checks=inventory_checks,
-                )
-            if deferred_status_writes is not None:
-                deferred_status_writes[acct] = kwargs
-            else:
-                lane.write_status(**kwargs)
-                export_ui_snapshot(lane)
+        _publish_lane_statuses_with_parity(
+            [(acct, lane, acct in exec_handled_faults) for acct, lane in lane_items],
+            pending_status_kwargs,
+            pass2_faulted=pass2_faulted,
+            shared_data=shared_data,
+            inventory_checks=inventory_checks,
+            deferred_status_writes=deferred_status_writes,
+        )
     farm.symbol_lock.reconcile(owners)
     return active_by_acct
 
@@ -5747,7 +6017,6 @@ def refresh_accounts(
             snapshots = list(pool.map(_fetch_lane_broker_snapshot, lanes_list))
     else:
         snapshots = [_fetch_lane_broker_snapshot(lane) for lane in lanes_list]
-    snapshots_read_at = datetime.now(UTC)
 
     ids = set()
     inventory = {}
@@ -5777,6 +6046,9 @@ def refresh_accounts(
         rot_idx = _consume_reconcile_rotation_index(farm.manifest_dir, len(lane_snap_pairs))
         lane_snap_pairs = lane_snap_pairs[rot_idx:] + lane_snap_pairs[:rot_idx]
     total_lanes = len(lane_snap_pairs)
+    direct_pending_status: dict[str, dict[str, Any]] = {}
+    direct_parity_inputs: dict[str, tuple[AlpacaPaperLane, list[Any], bool]] = {}
+    direct_backlogged: list[tuple[str, AlpacaPaperLane]] = []
     for lane_pos, (lane, (account, positions, _orders, observed_at)) in enumerate(lane_snap_pairs):
         inventory[lane.account] = {p.symbol: p for p in positions}
         lane.margin_snapshot = conviction.extract_broker_margin_snapshot(account)
@@ -5813,93 +6085,30 @@ def refresh_accounts(
                 reconcile_deadline,
                 remaining_lanes=total_lanes - lane_pos,
             )
-            lane_reconcile_clean: bool | None = True
-            lane_reconcile_err: str | None = None
-            lane_parked_count: int | None = None
-            reconcile_handled_fault = False
-            _clear_last_reconcile_outcome(lane)
-            prior_observer_failures = _snapshot_observer_failures(lane.trading_client, shared_data)
-            run_markouts = False
-            try:
-                with _clamp_observer_deadlines(lane_deadline, lane.trading_client, shared_data):
-                    if lane_deadline is not None:
-                        new_fills = reconcile_fills(
-                            lane, shared_data, max_pages=2, deadline_mono=lane_deadline
-                        )
-                    else:
-                        new_fills = reconcile_fills(lane, shared_data)
-                reconcile_outcome = last_reconcile_outcome(lane)
-                if reconcile_outcome is not None:
-                    if "reconcile_parked_fills_count" in reconcile_outcome:
-                        lane_parked_count = int(
-                            reconcile_outcome.get("reconcile_parked_fills_count") or 0
-                        )
-                    parked_n = lane_parked_count or 0
-                    capped_n = int(reconcile_outcome.get("reconcile_exit_context_capped") or 0)
-                    replaces_n = int(reconcile_outcome.get("reconcile_replaces_chain_limited") or 0)
-                    if reconcile_outcome.get("zero_progress_deferral"):
-                        lane_reconcile_clean = False
-                        lane_reconcile_err = str(
-                            reconcile_outcome.get("error") or "reconcile_over_budget_deferral"
-                        )[:240]
-                    elif parked_n > 0 or capped_n > 0 or replaces_n > 0:
-                        lane_reconcile_clean = False
-                        lane_reconcile_err = str(
-                            reconcile_outcome.get("error") or f"unresolved_parked_fills={parked_n}"
-                        )[:240]
-                    elif reconcile_outcome.get("backlog_remaining"):
-                        lane_reconcile_clean = None
-                if new_fills > 0 and lane.environment == "PAPER":
-                    from tier0_sota.live.execution import refresh_paper_tca_calibration_manifest
-
-                    refresh_paper_tca_calibration_manifest(lane.manifest_dir)
-                run_markouts = not _reconcile_blocks_markout_refresh(lane)
-            except (APIError, ObserverRequestException, ValueError) as exc:
-                if not _is_deferrable_reconcile_error(exc):
-                    raise
-                _clear_handled_observer_failure(
-                    lane.trading_client,
-                    shared_data,
-                    prior_failures=prior_observer_failures,
-                    exc=exc,
-                )
-                lane_reconcile_clean = False
-                lane_reconcile_err = str(exc)[:240]
-                reconcile_handled_fault = True
-                lane.counters["reconcile_faults"] = lane.counters.get("reconcile_faults", 0) + 1
-                LOG.warning(
-                    "Lane %s fill/markout reconciliation deferred (%s); "
-                    "continuing cycle so scanner stays fresh",
-                    lane.account,
-                    exc,
-                )
-            # Outside the reconcile handler: only transient markout faults defer (inside the
-            # helper); a permanent 4xx must surface rather than be re-labelled a reconcile fault.
-            if run_markouts and (lane_deadline is None or time.monotonic() < lane_deadline):
-                _refresh_markouts_best_effort(lane, shared_data, lane_deadline)
-            lane_reconcile_clean, lane_reconcile_err, lane_parked_count = (
-                _observe_parked_step_outcome(
-                    lane,
-                    shared_data,
-                    (lane_reconcile_clean, lane_reconcile_err, lane_parked_count),
-                    run=lane_pos == total_lanes - 1 and not reconcile_handled_fault,
-                )
-            )
-            stated_equity = _finite_decimal(account.equity)
-            parity_positions: Any = positions
-            parity_checked_at = snapshots_read_at
-            if _lane_has_flat_anchor(lane) and not reconcile_handled_fault:
-                post_reconcile_positions = _read_live_positions_for_parity(lane, shared_data)
-                if post_reconcile_positions is not None:
-                    parity_positions = post_reconcile_positions
-                    parity_checked_at = datetime.now(UTC)
-            lane_parity = _observe_lane_inventory_parity(
+            (
+                lane_reconcile_clean,
+                lane_reconcile_err,
+                lane_parked_count,
+                reconcile_handled_fault,
+                reconcile_outcome,
+            ) = _reconcile_lane_observation(
                 lane,
-                parity_positions,
-                checked_at=parity_checked_at,
-                inventory_checks=inventory_checks,
+                shared_data,
+                lane_deadline=lane_deadline,
+                run_parked_step=(lane_pos == total_lanes - 1),
+                refresh_tca_on_fills=True,
             )
-            status_kwargs: dict[str, Any] = {
+            if (
+                not reconcile_handled_fault
+                and lane_reconcile_clean is None
+                and isinstance(reconcile_outcome, dict)
+                and reconcile_outcome.get("backlog_remaining")
+                and not reconcile_outcome.get("zero_progress_deferral")
+            ):
+                direct_backlogged.append((lane.account, lane))
+            stated_equity = _finite_decimal(account.equity)
+            direct_parity_inputs[lane.account] = (lane, positions, reconcile_handled_fault)
+            direct_pending_status[lane.account] = {
                 "equity": None if stated_equity is None else float(stated_equity),
                 "session": session,
                 "open_positions_count": len(positions),
@@ -5907,15 +6116,32 @@ def refresh_accounts(
                 "reconcile_clean": lane_reconcile_clean,
                 "last_reconcile_error": lane_reconcile_err,
                 "reconcile_parked_fills_count": lane_parked_count,
-                "reconcile_cycle": last_reconcile_outcome(lane),
-                "inventory_parity": lane_parity,
+                "reconcile_cycle": reconcile_outcome,
                 "publication_generation_id": publication_generation_id,
             }
-            if deferred_status_writes is not None:
-                deferred_status_writes[lane.account] = status_kwargs
-            else:
-                lane.write_status(**status_kwargs)
-                export_ui_snapshot(lane)
+    if publish:
+        pass2_faulted = _drain_backlogged_lanes_under_deadline(
+            direct_backlogged,
+            direct_pending_status,
+            shared_data=shared_data,
+            reconcile_deadline=reconcile_deadline,
+            refresh_tca_on_fills=True,
+        )
+        _publish_lane_statuses_with_parity(
+            [
+                (acct, lane, reconcile_handled_fault)
+                for acct, (
+                    lane,
+                    _positions,
+                    reconcile_handled_fault,
+                ) in direct_parity_inputs.items()
+            ],
+            direct_pending_status,
+            pass2_faulted=pass2_faulted,
+            shared_data=shared_data,
+            inventory_checks=inventory_checks,
+            deferred_status_writes=deferred_status_writes,
+        )
     farm.symbol_lock.reconcile(owners)
     if raw_snapshots is not None:
         raw_snapshots.update(
@@ -7877,15 +8103,18 @@ def backfill_lane_fills_since_anchor(
             test_execution_ids=lane_test_exec,
             test_order_ids=lane_test_orders,
         )
-        raw_positions = broker.get_all_positions()
-        broker_net = normalize_live_positions(list(raw_positions or ())) or {}
-        broker_excl_residuals = dict(broker_net)
-        for r_sym, r_qty in open_adopted_qty.items():
-            adj = broker_excl_residuals.get(r_sym, Decimal("0")) - r_qty
-            if adj == Decimal("0"):
-                broker_excl_residuals.pop(r_sym, None)
-            else:
-                broker_excl_residuals[r_sym] = adj
+        broker_net = _normalize_broker_positions_strict(broker.get_all_positions())
+        broker_excl_residuals: dict[str, Decimal] | None
+        if broker_net is None:
+            broker_excl_residuals = None
+        else:
+            broker_excl_residuals = dict(broker_net)
+            for r_sym, r_qty in open_adopted_qty.items():
+                adj = broker_excl_residuals.get(r_sym, Decimal("0")) - r_qty
+                if adj == Decimal("0"):
+                    broker_excl_residuals.pop(r_sym, None)
+                else:
+                    broker_excl_residuals[r_sym] = adj
         parity = compute_inventory_parity(
             anchored["_ledger_net_qty"],
             broker_excl_residuals,
@@ -7914,9 +8143,11 @@ def backfill_lane_fills_since_anchor(
                 "net_share_agreement_apart_from_residuals": {
                     "agrees": bool(parity["inventory_parity_ok"] is True),
                     "reason": parity["inventory_parity_reason"],
-                    "broker_net_qty_by_symbol": {
-                        k: float(v) for k, v in sorted(broker_net.items())
-                    },
+                    "broker_net_qty_by_symbol": (
+                        {k: float(v) for k, v in sorted(broker_net.items())}
+                        if broker_net is not None
+                        else None
+                    ),
                     "ledger_net_qty_by_symbol": dict(anchored["anchored_ledger_net_qty_by_symbol"]),
                     "named_residual_qty_by_symbol": {
                         k: float(v) for k, v in sorted(open_adopted_qty.items())

@@ -736,6 +736,195 @@ FEED_BOUNDARY_FIRST_MINUTE_NO_BARS = "FEED_BOUNDARY_FIRST_MINUTE_NO_BARS"
 ObserverRequestException = RequestException
 
 
+NON_TRANSIENT_TRANSPORT_ERROR_NAMES = frozenset(
+    {
+        "SSLError",
+        "ChunkedEncodingError",
+        "ContentDecodingError",
+        "ProtocolError",
+        "NewConnectionError",
+        "NameResolutionError",
+    }
+)
+_TRANSIENT_TRF_TRANSPORT_ERROR_NAMES = frozenset(
+    {"Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError"}
+)
+_TRANSIENT_REQUEST_WRAPPER_NAMES = _TRANSIENT_TRF_TRANSPORT_ERROR_NAMES | {
+    "RetryError",
+    "ProxyError",
+}
+_TRANSIENT_URLLIB3_TIMEOUT_NAMES = frozenset(
+    {"TimeoutError", "ReadTimeoutError", "ConnectTimeoutError"}
+)
+
+
+def _http_exc_status_code(exc: BaseException | None) -> int | None:
+    if exc is None:
+        return None
+    code = getattr(exc, "status_code", None)
+    if code is None:
+        code = getattr(getattr(exc, "response", None), "status_code", None)
+    return int(code) if isinstance(code, int) and not isinstance(code, bool) else None
+
+
+def _is_exempt_order_404(response: Response) -> bool:
+    return getattr(response, "status_code", None) == 404 and _is_alpaca_order_lookup_url(
+        str(getattr(response, "url", "") or "")
+    )
+
+
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    """Return ``exc`` and explicit ``__cause__``, ``.args``, and ``.reason`` nodes."""
+    stack: list[BaseException] = [exc]
+    seen: set[int] = set()
+    chain: list[BaseException] = []
+    while stack:
+        cur = stack.pop()
+        if id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        chain.append(cur)
+        reason = getattr(cur, "reason", None)
+        if isinstance(reason, BaseException):
+            stack.append(reason)
+        http_err = getattr(cur, "_http_error", None)
+        if isinstance(http_err, BaseException):
+            stack.append(http_err)
+        if cur.__cause__ is not None:
+            stack.append(cur.__cause__)
+        stack.extend(arg for arg in cur.args if isinstance(arg, BaseException))
+    return chain
+
+
+def _is_non_transient_node(node: BaseException, *, root: BaseException | None = None) -> bool:
+    """Return True if a chain node is permanent, excluded transport, or unrecognized."""
+    mro = type(node).__mro__
+    if any(cls.__name__ in NON_TRANSIENT_TRANSPORT_ERROR_NAMES for cls in mro):
+        return True
+    if isinstance(node, APIError):
+        status = _http_exc_status_code(node)
+        return not (status is not None and (status == 429 or 500 <= status <= 599))
+    if isinstance(node, RequestException):
+        if not any(
+            cls.__name__ in (_TRANSIENT_REQUEST_WRAPPER_NAMES | {"HTTPError"})
+            and cls.__module__.startswith("requests.")
+            for cls in mro
+        ):
+            return True
+        status = _http_exc_status_code(node)
+        if status is not None:
+            return not (status == 429 or 500 <= status <= 599)
+        return any(
+            cls.__name__ == "HTTPError" and cls.__module__.startswith("requests.") for cls in mro
+        )
+    if type(node).__module__.startswith("urllib3."):
+        if any(
+            cls.__name__ in _TRANSIENT_URLLIB3_TIMEOUT_NAMES
+            and cls.__module__.startswith("urllib3.")
+            for cls in mro
+        ):
+            status = _http_exc_status_code(node)
+            return status is not None and not (status == 429 or 500 <= status <= 599)
+        if type(node).__name__ == "MaxRetryError":
+            has_cause = (
+                isinstance(getattr(node, "reason", None), BaseException)
+                or node.__cause__ is not None
+                or any(isinstance(arg, BaseException) for arg in node.args)
+            )
+            if not has_cause:
+                return True
+            status = _http_exc_status_code(node)
+            return status is not None and not (status == 429 or 500 <= status <= 599)
+        return True
+    if isinstance(node, (TimeoutError, subprocess.TimeoutExpired, ConnectionError)):
+        status = _http_exc_status_code(node)
+        return status is not None and not (status == 429 or 500 <= status <= 599)
+    return True
+
+
+def _is_timeout_node(node: BaseException) -> bool:
+    """Return True if ``node`` itself represents a genuine stdlib/requests/urllib3 timeout."""
+    if isinstance(node, (TimeoutError, subprocess.TimeoutExpired)):
+        return True
+    mro = type(node).__mro__
+    if any(
+        cls.__name__ in {"Timeout", "ConnectTimeout", "ReadTimeout"}
+        and cls.__module__.startswith("requests.")
+        for cls in mro
+    ):
+        return True
+    return any(
+        cls.__name__ in _TRANSIENT_URLLIB3_TIMEOUT_NAMES and cls.__module__.startswith("urllib3.")
+        for cls in mro
+    )
+
+
+def _is_genuine_transient_node(node: BaseException) -> bool:
+    """Return True if ``node`` itself is a genuine transient transport failure or 429/5xx."""
+    if _is_timeout_node(node) or isinstance(node, ConnectionError):
+        return True
+    status = _http_exc_status_code(node)
+    if status is not None:
+        return status == 429 or 500 <= status <= 599
+    return any(
+        cls.__name__ in _TRANSIENT_TRF_TRANSPORT_ERROR_NAMES
+        and cls.__module__.startswith("requests.")
+        for cls in type(node).__mro__
+    )
+
+
+def _is_pure_timeout_chain(exc: BaseException) -> bool:
+    """Return True iff ``exc``'s chain is a pure timeout with 0 HTTP status or permanent causes."""
+    chain = _iter_exception_chain(exc)
+    if any(
+        _http_exc_status_code(node) is not None or _is_non_transient_node(node) for node in chain
+    ):
+        return False
+    return any(_is_timeout_node(node) for node in chain)
+
+
+def _has_non_transient_cause(exc: BaseException) -> bool:
+    """Return True if ``exc`` or its explicit cause/arg/reason chain carries a permanent error."""
+    return any(_is_non_transient_node(node) for node in _iter_exception_chain(exc))
+
+
+def _is_transient_trf_error(exc: BaseException) -> bool:
+    """Return True only for genuine transient TRF failures with zero permanent causes."""
+    chain = _iter_exception_chain(exc)
+    if any(_is_non_transient_node(node) for node in chain):
+        return False
+    return any(_is_genuine_transient_node(node) for node in chain)
+
+
+def _worker_error_rank(exc: BaseException) -> int:
+    chain = _iter_exception_chain(exc)
+    if any(_http_exc_status_code(node) in (401, 403) for node in chain):
+        return 0
+    if any(
+        (code := _http_exc_status_code(node)) is not None and 400 <= code < 500 and code != 429
+        for node in chain
+    ):
+        return 1
+    if not _is_transient_trf_error(exc):
+        return 2
+    return 3
+
+
+def _prioritized_worker_error(
+    errors: Sequence[BaseException], observer: ObserverCycle | None
+) -> BaseException | None:
+    """Return highest-precedence failure (401/403 > HTTP 4xx > non-transient > first)."""
+    if not errors:
+        return None
+    candidates: list[BaseException] = list(errors)
+    if observer is not None:
+        with observer._failure_lock:
+            latched = observer.failure
+        if latched is not None:
+            candidates.append(latched)
+    return min(candidates, key=_worker_error_rank)
+
+
 class ObserverCycle:
     """One activation's wall-clock evidence and monotonic I/O cutoff, shared by its workers."""
 
@@ -755,11 +944,20 @@ class ObserverCycle:
         self.status: dict[str, str] = {}
         self.visible: dict[str, str] = {}
         self.failure: RequestException | None = None
+        self._failure_lock = threading.Lock()
         self.request_timeout_cap: float | None = None
 
+    def _record_failure(self, exc: RequestException) -> None:
+        new_rank = _worker_error_rank(exc)
+        with self._failure_lock:
+            if self.failure is None or new_rank < _worker_error_rank(self.failure):
+                self.failure = exc
+
     def remaining(self) -> float:
-        if self.failure is not None:
-            raise self.failure
+        with self._failure_lock:
+            failure = self.failure
+        if failure is not None:
+            raise failure
         remaining = self.deadline - time.monotonic()
         if remaining <= 0:
             raise Timeout("Observer stage deadline expired")
@@ -776,7 +974,10 @@ class ObserverCycle:
             self.status[name] = "ok"
             return result
         except Exception as exc:
-            self.status[name] = "timeout" if isinstance(exc, Timeout) else "unavailable"
+            self.status[name] = "timeout" if _is_pure_timeout_chain(exc) else "unavailable"
+            raise
+        except BaseException:
+            self.status[name] = "unavailable"
             raise
         finally:
             self.timings[name] = time.monotonic() - started
@@ -801,16 +1002,15 @@ class ObserverCycle:
         }
 
     def mount(self, client: Any) -> None:
-        adapter = ObserverDeadlineHTTPAdapter(self)
+        session = getattr(client, "_session", None)
+        adapter = ObserverDeadlineHTTPAdapter(self, session=session)
         for prefix in ("https://", "http://"):
             client._session.mount(prefix, adapter)
         # Run after the quota hook, before alpaca-py can enter its fixed retry sleep.
         client._session.hooks["response"].append(self._check_response)
 
     def _check_response(self, response: Response, **_ignored: Any) -> None:
-        if response.status_code == 404 and _is_alpaca_order_lookup_url(
-            str(getattr(response, "url", "") or "")
-        ):
+        if _is_exempt_order_404(response):
             # Exempt benign purged-order 404s on single-order Alpaca Trading lookups so
             # alpaca-py converts them into APIError(404) without poisoning ObserverCycle.failure;
             # non-order 404s and non-404 errors remain fail-closed.
@@ -819,14 +1019,78 @@ class ObserverCycle:
             response.raise_for_status()
         except RequestException as exc:
             response.close()
-            self.failure = exc
+            self._record_failure(exc)
             raise
 
 
+def _record_budgeter_response(budgeter: AlgoTraderPlusBudgeter, response: Any) -> None:
+    """Update one budgeter from response headers at most once per Response object."""
+    seen_ids = getattr(response, "_tier0_budgeter_ids", None)
+    if not isinstance(seen_ids, set):
+        seen_ids = set()
+        with contextlib.suppress(AttributeError, TypeError):
+            response._tier0_budgeter_ids = seen_ids
+    bid = id(budgeter)
+    if bid in seen_ids:
+        return
+    seen_ids.add(bid)
+    headers = getattr(response, "headers", None)
+    status_code = getattr(response, "status_code", None)
+    req = getattr(response, "request", None)
+    resp_url = getattr(response, "url", None) or getattr(req, "url", None)
+    budgeter.update_from_headers(
+        headers if isinstance(headers, Mapping) else None,
+        status_code=int(status_code) if isinstance(status_code, int) else None,
+        url=str(resp_url) if resp_url is not None else None,
+    )
+
+
+def _notify_session_budgeters(session: Any, response: Any) -> None:
+    """Synchronize attached AlgoTraderPlusBudgeters as soon as HTTP headers arrive."""
+    attached_map = getattr(session, "_tier0_budgeters", None)
+    if isinstance(attached_map, weakref.WeakSet):
+        for budgeter in list(attached_map):
+            _record_budgeter_response(budgeter, response)
+
+
+def _transient_status_response(resp_obj: Any) -> Any | None:
+    """Return closed Response when status is 429/5xx so timeouts keep retryable HTTP code."""
+    resp_status = getattr(resp_obj, "status_code", None)
+    if (
+        isinstance(resp_status, int)
+        and not isinstance(resp_status, bool)
+        and (resp_status == 429 or 500 <= resp_status <= 599)
+    ):
+        with contextlib.suppress(Exception):
+            resp_obj.close()
+        return resp_obj
+    return None
+
+
+def _wrap_urllib3_body_error(exc: Exception, request: Any) -> RequestException | None:
+    """Translate raw ``urllib3`` body-read exceptions into ``Timeout`` or ``RequestException``."""
+    mro = type(exc).__mro__
+    if not any(cls.__module__.startswith("urllib3.") for cls in mro):
+        return None
+    if isinstance(exc, TimeoutError) or any("TimeoutError" in cls.__name__ for cls in mro):
+        return Timeout("Observer response body timed out", request=request)
+    return RequestException(exc, request=request)
+
+
 class ObserverDeadlineHTTPAdapter(HTTPAdapter):
-    def __init__(self, cycle: ObserverCycle) -> None:
+    def __init__(self, cycle: ObserverCycle, session: Any = None) -> None:
         super().__init__(max_retries=0)
         self.cycle = cycle
+        self._session_ref: weakref.ref[Any] | None = None
+        self._session_obj: Any = None
+        if session is not None:
+            try:
+                self._session_ref = weakref.ref(session)
+            except TypeError:
+                self._session_obj = session
+
+    def _bound_session(self) -> Any:
+        return self._session_ref() if self._session_ref is not None else self._session_obj
 
     def send(
         self,
@@ -852,27 +1116,151 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
         connect, read = timeout if isinstance(timeout, tuple) else (timeout, timeout)
         connect = min(2.0, eff_remaining / 4, connect if connect is not None else eff_remaining)
         read = min(5.0, eff_remaining - connect, read if read is not None else eff_remaining)
+        perm_exc: RequestException | None = None
+        response: Response | None = None
         try:
-            response = super().send(request, stream, (connect, read), verify, cert, proxies)
-            if not stream:
-                _ = response.content
-            self.cycle.remaining()
-            return response
-        except RequestException as exc:
-            # Requests wraps a body socket timeout in ConnectionError after headers.
-            cause: BaseException | None = exc
-            while cause is not None:
-                if isinstance(cause, TimeoutError):
-                    msg = (
-                        "Observer stage deadline expired"
-                        if time.monotonic() >= self.cycle.deadline
-                        else "Observer response body timed out"
+            response = super().send(request, True, (connect, read), verify, cert, proxies)
+            _notify_session_budgeters(self._bound_session(), response)
+            status_code = getattr(response, "status_code", None)
+            if (
+                isinstance(status_code, int)
+                and 400 <= status_code < 500
+                and status_code != 429
+                and not _is_exempt_order_404(response)
+            ):
+                try:
+                    response.raise_for_status()
+                except RequestException as exc:
+                    perm_exc = exc
+                    self.cycle._record_failure(perm_exc)
+            elif not stream and not getattr(response, "_content_consumed", False):
+                raw: Any = getattr(response, "raw", None)
+                raw_read1 = getattr(raw, "read1", None)
+                if (
+                    raw is not None
+                    and callable(raw_read1)
+                    and getattr(raw, "_fp", None) is not None
+                ):
+                    fp_obj = getattr(raw, "_fp", None)
+                    sock_io: Any = getattr(getattr(fp_obj, "fp", None), "raw", None)
+                    sock = getattr(getattr(raw, "_connection", None), "sock", None) or getattr(
+                        sock_io, "_sock", None
                     )
-                    self.cycle.failure = Timeout(msg)
-                    raise self.cycle.failure from exc
-                cause = cause.__cause__ or cause.__context__
-            self.cycle.failure = exc
+                    orig_fp_read = getattr(raw, "_fp_read", None)
+                    orig_readinto = getattr(sock_io, "readinto", None)
+
+                    def _sync_body_deadline() -> None:
+                        rem_body = self.cycle.deadline - time.monotonic()
+                        if rem_body <= 0:
+                            # Raise TimeoutError (SocketTimeout) inside urllib3 readers so
+                            # HTTPResponse._error_catcher treats it as a timeout, not ProtocolError.
+                            raise TimeoutError("Observer stage deadline expired")
+                        if sock is not None and callable(getattr(sock, "settimeout", None)):
+                            with contextlib.suppress(OSError):
+                                sock.settimeout(max(0.005, min(read, rem_body)))
+
+                    if callable(orig_fp_read):
+
+                        def _bounded_fp_read(
+                            amt: int | None = None, *, read1: bool = False
+                        ) -> bytes:
+                            _sync_body_deadline()
+                            data = orig_fp_read(amt, read1=read1)
+                            if time.monotonic() >= self.cycle.deadline:
+                                raise TimeoutError("Observer stage deadline expired")
+                            return data
+
+                        raw._fp_read = _bounded_fp_read
+                    if callable(orig_readinto):
+
+                        def _bounded_readinto(buf: Any) -> Any:
+                            _sync_body_deadline()
+                            n = orig_readinto(buf)
+                            if time.monotonic() >= self.cycle.deadline:
+                                raise TimeoutError("Observer stage deadline expired")
+                            return n
+
+                        sock_io.readinto = _bounded_readinto
+                    chunks: list[bytes] = []
+                    try:
+                        while True:
+                            rem_body = self.cycle.deadline - time.monotonic()
+                            if rem_body <= 0:
+                                raise Timeout("Observer stage deadline expired")
+                            if sock is not None and callable(getattr(sock, "settimeout", None)):
+                                with contextlib.suppress(OSError):
+                                    sock.settimeout(max(0.005, min(read, rem_body)))
+                            chunk = raw_read1(16384, decode_content=True)
+                            if chunk:
+                                chunks.append(chunk)
+                            if time.monotonic() >= self.cycle.deadline:
+                                raise Timeout("Observer stage deadline expired")
+                            is_closed = getattr(raw, "isclosed", None)
+                            if not chunk and (not callable(is_closed) or is_closed()):
+                                break
+                    except Exception as body_exc:
+                        if isinstance(body_exc, RequestException):
+                            raise
+                        if isinstance(body_exc, TimeoutError):
+                            raise Timeout(
+                                "Observer stage deadline expired", request=request
+                            ) from body_exc
+                        wrapped = _wrap_urllib3_body_error(body_exc, request)
+                        if wrapped is not None:
+                            raise wrapped from body_exc
+                        raise
+                    finally:
+                        if callable(orig_fp_read):
+                            raw._fp_read = orig_fp_read
+                        if callable(orig_readinto):
+                            sock_io.readinto = orig_readinto
+                    response._content = b"".join(chunks)
+                    response._content_consumed = True
+                    release_conn = getattr(raw, "release_conn", None)
+                    if callable(release_conn):
+                        with contextlib.suppress(Exception):
+                            release_conn()
+                else:
+                    _ = response.content
+        except RequestException as exc:
+            # Requests wraps body/connect/retry timeouts across __cause__, .args, and .reason.
+            # Never reclassify SSLError, ChunkedEncodingError, or unrelated __context__ errors.
+            if _is_transient_trf_error(exc) and any(
+                _is_timeout_node(node) for node in _iter_exception_chain(exc)
+            ):
+                msg = (
+                    "Observer stage deadline expired"
+                    if time.monotonic() >= self.cycle.deadline
+                    else "Observer response body timed out"
+                )
+                preserve_resp = _transient_status_response(
+                    getattr(exc, "response", None) or response
+                )
+                if response is not None and preserve_resp is None:
+                    with contextlib.suppress(Exception):
+                        response.close()
+                to_exc = Timeout(msg, response=preserve_resp, request=request)
+                self.cycle._record_failure(to_exc)
+                raise to_exc from exc
+            if response is not None:
+                with contextlib.suppress(Exception):
+                    response.close()
+            self.cycle._record_failure(exc)
             raise
+        if perm_exc is not None:
+            with contextlib.suppress(Exception):
+                response.close()
+            raise perm_exc from None
+        try:
+            self.cycle.remaining()
+        except Timeout as exc:
+            preserve_resp = _transient_status_response(response)
+            if preserve_resp is not None and getattr(exc, "response", None) is None:
+                to_exc = Timeout(str(exc), response=preserve_resp, request=request)
+                self.cycle._record_failure(to_exc)
+                raise to_exc from exc
+            raise
+        return response
 
 
 def _is_alpaca_trading_url(url: Any) -> bool:
@@ -1037,32 +1425,25 @@ class AlgoTraderPlusBudgeter:
         if not isinstance(resp_hooks, list):
             return client
         with self._lock:
+            attached_map = getattr(session, "_tier0_budgeters", None)
+            if not isinstance(attached_map, weakref.WeakSet):
+                attached_map = weakref.WeakSet()
+                with contextlib.suppress(AttributeError, TypeError):
+                    session._tier0_budgeters = attached_map
             try:
                 if client in self._attached_clients:
+                    attached_map.add(self)
                     return client
                 self._attached_clients.add(client)
             except TypeError:
-                attached_map = getattr(session, "_tier0_budgeters", None)
-                if not isinstance(attached_map, weakref.WeakSet):
-                    attached_map = weakref.WeakSet()
-                    with contextlib.suppress(AttributeError, TypeError):
-                        session._tier0_budgeters = attached_map
                 if self in attached_map:
                     return client
-                attached_map.add(self)
+            attached_map.add(self)
         with contextlib.suppress(AttributeError, TypeError):
             session._tier0_budgeter_attached = True
 
         def _on_response(response: Any, *_args: Any, **_kwargs: Any) -> None:
-            headers = getattr(response, "headers", None)
-            status_code = getattr(response, "status_code", None)
-            req = getattr(response, "request", None)
-            resp_url = getattr(response, "url", None) or getattr(req, "url", None)
-            self.update_from_headers(
-                headers if isinstance(headers, Mapping) else None,
-                status_code=int(status_code) if isinstance(status_code, int) else None,
-                url=str(resp_url) if resp_url is not None else None,
-            )
+            _record_budgeter_response(self, response)
 
         resp_hooks.append(_on_response)
         return client
@@ -7710,7 +8091,17 @@ class ExtremeMoverScanner:
             flat.extend(_query_one(unique_syms[0]))
         else:
             with ThreadPoolExecutor(max_workers=min(8, len(unique_syms))) as pool:
-                for batch in pool.map(_query_one, unique_syms):
+                futs = [pool.submit(_query_one, sym) for sym in unique_syms]
+                batches: list[list[Any]] = []
+                errors: list[BaseException] = []
+                for fut in futs:
+                    try:
+                        batches.append(fut.result())
+                    except Exception as exc:
+                        errors.append(exc)
+                if (worker_exc := _prioritized_worker_error(errors, self.observer)) is not None:
+                    raise worker_exc
+                for batch in batches:
                     flat.extend(batch)
         agg = aggregate_finra_trf_ratios(flat)
         for rec in agg.values():
@@ -7777,8 +8168,15 @@ class ExtremeMoverScanner:
         chunks = [req_syms[i : i + chunk_size] for i in range(0, len(req_syms), chunk_size)]
         merged: dict[str, list[Any]] = {}
         with ThreadPoolExecutor(max_workers=min(4, len(chunks))) as pool:
-            for part in pool.map(_one_chunk, chunks):
-                merged.update(part)
+            futs = [pool.submit(_one_chunk, chunk) for chunk in chunks]
+            errors: list[BaseException] = []
+            for fut in futs:
+                try:
+                    merged.update(fut.result())
+                except Exception as exc:
+                    errors.append(exc)
+            if (worker_exc := _prioritized_worker_error(errors, self.observer)) is not None:
+                raise worker_exc
         return attest_closed_historical_1m_bars(merged, now_utc=now_utc, feed=feed)
 
     def _fetch_regime_warmup_bars(
@@ -9017,6 +9415,67 @@ class ExtremeMoverScanner:
                 return None
         return None
 
+    def _fetch_trf_with_observer_degradation(
+        self,
+        trf_targets: Sequence[str],
+        *,
+        start_utc: datetime,
+        end_utc: datetime,
+        source: str,
+        as_of_iso: str,
+        sort: Sort | None = None,
+        limit: int = 1000,
+    ) -> dict[str, dict[str, Any]]:
+        """Run FINRA TRF enrichment while allowing transient per-request timeouts to degrade."""
+        obs = self.observer
+        if obs is None:
+            return self._fetch_trf_window(
+                trf_targets,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                source=source,
+                as_of_iso=as_of_iso,
+                sort=sort,
+                limit=limit,
+            )
+        prior_failure = obs.failure
+        try:
+            return self._fetch_trf_window(
+                trf_targets,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                source=source,
+                as_of_iso=as_of_iso,
+                sort=sort,
+                limit=limit,
+            )
+        except Exception as exc:
+            with obs._failure_lock:
+                latched_failure = obs.failure
+            if not _is_transient_trf_error(exc):
+                if latched_failure is not None and _worker_error_rank(
+                    latched_failure
+                ) < _worker_error_rank(exc):
+                    raise latched_failure from exc
+                raise
+            if latched_failure is not None and not _is_transient_trf_error(latched_failure):
+                raise latched_failure from exc
+            if prior_failure is not None and not _is_transient_trf_error(prior_failure):
+                raise prior_failure from exc
+            if time.monotonic() >= obs.deadline:
+                raise
+            if prior_failure is None:
+                with obs._failure_lock:
+                    if obs.failure is None or _is_transient_trf_error(obs.failure):
+                        obs.failure = None
+            obs.status["trf"] = "timeout" if _is_pure_timeout_chain(exc) else "unavailable"
+            logging.getLogger(__name__).warning(
+                "Scanner TRF enrichment degraded (%s: %s); preserving required SIP bars",
+                type(exc).__name__,
+                exc,
+            )
+            return {}
+
     def _enrich_sip(
         self,
         syms: Sequence[str],
@@ -9037,7 +9496,7 @@ class ExtremeMoverScanner:
             if not trf_targets:
                 return bars_map, {}
             tr_start, tr_end = _resolve_prior_sip_trf_window(now_utc)
-            trf_stats = self._fetch_trf_window(
+            trf_stats = self._fetch_trf_with_observer_degradation(
                 trf_targets,
                 start_utc=tr_start,
                 end_utc=tr_end,
@@ -9050,7 +9509,7 @@ class ExtremeMoverScanner:
 
         tr_end = now_utc.replace(second=0, microsecond=0) - timedelta(microseconds=1)
         tr_start = tr_end - timedelta(minutes=15) + timedelta(microseconds=1)
-        if len(syms) <= 10:
+        if len(syms) <= 10 and self.observer is None:
             with ThreadPoolExecutor(max_workers=2) as pool:
                 bars_fut = pool.submit(self._fetch_bars_batched, syms, now_utc, feed)
                 trf_fut = pool.submit(
@@ -9066,8 +9525,12 @@ class ExtremeMoverScanner:
             return bars_map, trf_stats
 
         bars_map = self._fetch_bars_batched(syms, now_utc, feed)
-        trf_targets = self._select_trf_targets(syms, bars_map, priority_symbols, max_targets=32)
-        trf_stats = self._fetch_trf_window(
+        trf_targets = (
+            list(syms)
+            if len(syms) <= 10
+            else self._select_trf_targets(syms, bars_map, priority_symbols, max_targets=32)
+        )
+        trf_stats = self._fetch_trf_with_observer_degradation(
             trf_targets,
             start_utc=tr_start,
             end_utc=tr_end,
@@ -10607,10 +11070,15 @@ class ExtremeMoverScanner:
                         stage="discovery",
                     )
                 )
+        trf_degraded = observer is not None and observer.status.get("trf") in (
+            "timeout",
+            "unavailable",
+        )
+        primary_source = "alpaca_boats" if feed == DataFeed.BOATS else "alpaca_sip"
         feed_sources = (
-            (["alpaca_boats", "finra_trf_exchange_d"] if trf_stats else ["alpaca_boats"])
-            if feed == DataFeed.BOATS
-            else ["alpaca_sip", "finra_trf_exchange_d"]
+            [primary_source, "finra_trf_exchange_d"]
+            if (bool(trf_stats) and not trf_degraded)
+            else [primary_source]
         )
         if opra_map:
             feed_sources.append("alpaca_opra_options")

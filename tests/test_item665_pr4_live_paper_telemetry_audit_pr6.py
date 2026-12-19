@@ -4048,6 +4048,7 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         )
         return 0
 
+    real_reconcile_fills = runner.reconcile_fills
     monkeypatch.setattr(runner, "reconcile_fills", _mock_reconcile)
     monkeypatch.setattr(runner, "refresh_markouts", lambda *_a, **_k: 0)
     monkeypatch.setattr(runner, "export_ui_snapshot", lambda *_a, **_k: None)
@@ -4095,6 +4096,1269 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         ["ALPACA_PA3", "ALPACA_PA1", "ALPACA_PA2"],
     ]
     assert all(isinstance(cap, float) and 0.02 <= cap <= 2.0 for cap in seen_req_caps)
+
+    # Regression: leftover reconcile_deadline budget after fast PA2/PA3 drains backlogged PA1 in
+    # Pass 2, and a Pass 2 transient timeout preserves Pass 1 progress without incrementing faults.
+    pass_calls: dict[str, int] = {"ALPACA_PA1": 0, "ALPACA_PA2": 0, "ALPACA_PA3": 0}
+    pass2_mode: list[str] = ["drain"]
+    pass1_remaining_lookups: list[int | None] = [None]
+    seen_pass2_lookups: list[int | None] = []
+
+    def _catchup_reconcile(
+        lane: paper_farm.AlpacaPaperLane,
+        _data: Any,
+        *,
+        max_pages: int | None = None,
+        deadline_mono: float | None = None,
+        max_lookups: int | None = None,
+    ) -> int:
+        assert max_pages == 2 and deadline_mono is not None
+        pass_calls[lane.account] += 1
+        if lane.account == "ALPACA_PA1" and pass_calls["ALPACA_PA1"] == 1:
+            outcome_p1: dict[str, Any] = {
+                "reconcile_clean": False,
+                "backlog_remaining": True,
+                "zero_progress_deferral": False,
+                "reconcile_deferred_by_deadline": True,
+                "reconcile_parked_fills_count": 0,
+                "reconcile_caught_up": False,
+                "error": None,
+            }
+            if pass1_remaining_lookups[0] is not None:
+                outcome_p1["remaining_lookups"] = pass1_remaining_lookups[0]
+            runner._set_last_reconcile_outcome(lane, outcome_p1)
+            return 2
+        if lane.account == "ALPACA_PA1" and pass_calls["ALPACA_PA1"] == 2:
+            seen_pass2_lookups.append(max_lookups)
+        if lane.account == "ALPACA_PA1" and pass2_mode[0] == "timeout":
+            exc = requests.exceptions.Timeout("Observer response body timed out")
+            cycle.failure = exc
+            raise exc
+        if lane.account == "ALPACA_PA1" and pass2_mode[0] == "zero_progress":
+            lane.counters["reconcile_faults"] = int(lane.counters.get("reconcile_faults", 0)) + 1
+            lane.counters["reconcile_over_budget_deferrals"] = (
+                int(lane.counters.get("reconcile_over_budget_deferrals", 0)) + 1
+            )
+            runner._set_last_reconcile_outcome(
+                lane,
+                {
+                    "reconcile_clean": False,
+                    "backlog_remaining": True,
+                    "zero_progress_deferral": True,
+                    "reconcile_deferred_by_deadline": True,
+                    "reconcile_parked_fills_count": 0,
+                    "reconcile_caught_up": False,
+                    "error": None,
+                },
+            )
+            return 0
+        if lane.account == "ALPACA_PA1" and pass2_mode[0] == "lookup_budget_zp":
+            lane.counters["reconcile_faults"] = int(lane.counters.get("reconcile_faults", 0)) + 1
+            lane.counters["reconcile_over_budget_deferrals"] = (
+                int(lane.counters.get("reconcile_over_budget_deferrals", 0)) + 1
+            )
+            runner._set_last_reconcile_outcome(
+                lane,
+                {
+                    "reconcile_clean": False,
+                    "backlog_remaining": True,
+                    "zero_progress_deferral": True,
+                    "reconcile_deferred_by_deadline": False,
+                    "reconcile_parked_fills_count": 0,
+                    "reconcile_caught_up": False,
+                    "remaining_lookups": 0,
+                    "error": "reconcile lookup budget exhausted during exit_context for order_id=x",
+                },
+            )
+            return 0
+        if lane.account == "ALPACA_PA1" and pass2_mode[0] == "parked_fault":
+            runner._set_last_reconcile_outcome(
+                lane,
+                {
+                    "reconcile_clean": False,
+                    "backlog_remaining": False,
+                    "zero_progress_deferral": False,
+                    "reconcile_deferred_by_deadline": False,
+                    "reconcile_parked_fills_count": 1,
+                    "reconcile_exit_context_capped": 1,
+                    "reconcile_caught_up": True,
+                    "error": "unresolved_parked_fills=1",
+                },
+            )
+            return 0
+        if lane.account == "ALPACA_PA1" and pass2_mode[0] == "http503":
+            resp_503 = requests.Response()
+            resp_503.status_code = 503
+            raise requests.exceptions.HTTPError("503 Service Unavailable", response=resp_503)
+        runner._set_last_reconcile_outcome(
+            lane,
+            {
+                "reconcile_clean": True,
+                "backlog_remaining": False,
+                "zero_progress_deferral": False,
+                "reconcile_deferred_by_deadline": False,
+                "reconcile_parked_fills_count": 0,
+                "reconcile_caught_up": True,
+                "error": None,
+            },
+        )
+        return 1 if lane.account == "ALPACA_PA1" else 0
+
+    with monkeypatch.context() as mp:
+        mp.setattr(runner, "reconcile_fills", _catchup_reconcile)
+        pa1 = farm.lanes["ALPACA_PA1"]
+        pa1.counters["reconcile_faults"] = 0
+        cycle_drain = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_drain.mount(client)
+        cycle_drain.mount(shared_data)
+        cycle = cycle_drain
+        cycle_drain.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        pa1_doc = json.loads(pa1.status_path.read_text())
+        assert pa1_doc["reconcile_status"] == "OK"
+        assert pa1_doc["reconcile_caught_up"] is True
+        assert pa1_doc["reconcile_cycle_deferred_by_deadline"] is False
+
+        pass_calls["ALPACA_PA1"] = 0
+        pass2_mode[0] = "timeout"
+        cycle_to = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_to.mount(client)
+        cycle_to.mount(shared_data)
+        cycle = cycle_to
+        cycle_to.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        assert pa1.counters["reconcile_faults"] == 0
+        assert cycle_to.failure is None
+        pa1_partial = json.loads(pa1.status_path.read_text())
+        assert pa1_partial["reconcile_status"] == "UNVERIFIED"
+        assert pa1_partial["reconcile_cycle_deferred_by_deadline"] is True
+
+        # Pass 2 zero-progress deferral after Pass 1 progress restores counters & Pass 1 outcome.
+        pass_calls["ALPACA_PA1"] = 0
+        pass2_mode[0] = "zero_progress"
+        pa1.counters["reconcile_faults"] = 0
+        pa1.counters["reconcile_over_budget_deferrals"] = 0
+        cycle_zp = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_zp.mount(client)
+        cycle_zp.mount(shared_data)
+        cycle = cycle_zp
+        cycle_zp.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        assert pa1.counters["reconcile_faults"] == 0
+        assert pa1.counters["reconcile_over_budget_deferrals"] == 0
+        pa1_zp = json.loads(pa1.status_path.read_text())
+        assert pa1_zp["reconcile_status"] == "UNVERIFIED"
+        assert pa1_zp["reconcile_faults"] == 0
+        assert pa1_zp["reconcile_cycle_deferred_by_deadline"] is True
+
+        # Zero-progress fault (reconcile_cycle=None) clears stale deadline deferral flag.
+        pa1_fault = pa1.write_status(
+            observation=True,
+            reconcile_clean=False,
+            last_reconcile_error="Observer response body timed out",
+            reconcile_cycle=None,
+        )
+        assert pa1_fault["reconcile_status"] == "FAILING"
+        assert pa1_fault["reconcile_cycle_deferred_by_deadline"] is False
+        assert pa1_fault["reconcile_cycle_over_budget_deferred"] is False
+        assert pa1_fault["reconcile_caught_up"] is False
+
+        # Pass 2 non-timeout 503 clears Pass 1 deadline deferral & skips post-reconcile parity read.
+        parity_reads: list[str] = []
+        mp.setattr(runner, "_lane_has_flat_anchor", lambda lane: lane.account == "ALPACA_PA1")
+        mp.setattr(
+            runner,
+            "_read_live_positions_for_parity",
+            lambda lane, _data: parity_reads.append(lane.account) or None,
+        )
+        pass_calls["ALPACA_PA1"] = 0
+        pass2_mode[0] = "http503"
+        pa1.counters["reconcile_faults"] = 0
+        cycle_503 = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_503.mount(client)
+        cycle_503.mount(shared_data)
+        cycle = cycle_503
+        cycle_503.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        assert pa1.counters["reconcile_faults"] == 1
+        assert parity_reads == []
+        pa1_503 = json.loads(pa1.status_path.read_text())
+        assert pa1_503["reconcile_status"] == "FAILING"
+        assert pa1_503["reconcile_cycle_deferred_by_deadline"] is False
+        assert pa1_503["inventory_parity_ok"] is False
+
+        # R16-P1-4: Direct refresh_accounts fails parity closed when post-reconcile read is None.
+        parity_reads.clear()
+        pa1.counters["reconcile_faults"] = 0
+        pass_calls["ALPACA_PA1"] = 0
+        cycle_unreadable = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_unreadable.mount(client)
+        cycle_unreadable.mount(shared_data)
+        cycle = cycle_unreadable
+        with monkeypatch.context() as mp_unread:
+            mp_unread.setattr(
+                runner,
+                "_reconcile_lane_observation",
+                lambda *_a, **_k: (True, None, 0, False, None),
+            )
+            cycle_unreadable.call(
+                "account_refresh",
+                runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+                lambda: runner.refresh_accounts(
+                    farm,
+                    now,
+                    "RTH",
+                    publish=True,
+                    data_client=shared_data,
+                    record_fuse=False,
+                    reconcile_timeout_secs=3.0,
+                ),
+            )
+        assert parity_reads == ["ALPACA_PA1"]
+        pa1_unreadable = json.loads(pa1.status_path.read_text())
+        assert pa1_unreadable["reconcile_status"] == "OK"
+        assert pa1_unreadable["inventory_parity_ok"] is False
+        assert pa1_unreadable["inventory_parity_reason"] == "live_positions_unreadable"
+
+        # Pass 2 returned reconciliation fault (parked_fault) also skips post-reconcile parity read.
+        parity_reads.clear()
+        pass_calls["ALPACA_PA1"] = 0
+        pass2_mode[0] = "parked_fault"
+        pa1.counters["reconcile_faults"] = 0
+        cycle_park = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_park.mount(client)
+        cycle_park.mount(shared_data)
+        cycle = cycle_park
+        cycle_park.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        assert parity_reads == []
+        pa1_park = json.loads(pa1.status_path.read_text())
+        assert pa1_park["reconcile_status"] == "FAILING"
+        assert pa1_park["reconcile_parked_fills_count"] == 1
+
+        # Pass 2 inherits remaining per-lane lookup quota (never resetting 32); 0 skips Pass 2.
+        seen_pass2_lookups.clear()
+        pass_calls["ALPACA_PA1"] = 0
+        pass2_mode[0] = "drain"
+        pass1_remaining_lookups[0] = 7
+        cycle_q7 = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_q7.mount(client)
+        cycle_q7.mount(shared_data)
+        cycle = cycle_q7
+        cycle_q7.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        assert seen_pass2_lookups == [7]
+
+        pass_calls["ALPACA_PA1"] = 0
+        pass1_remaining_lookups[0] = 0
+        cycle_q0 = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_q0.mount(client)
+        cycle_q0.mount(shared_data)
+        cycle = cycle_q0
+        cycle_q0.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 1
+        pa1_q0 = json.loads(pa1.status_path.read_text())
+        assert pa1_q0["reconcile_status"] == "UNVERIFIED"
+        assert pa1_q0["reconcile_cycle_deferred_by_deadline"] is True
+
+        # Pass 2 lookup-budget zero-progress keeps over_budget reason & consumed lookups.
+        pass_calls["ALPACA_PA1"] = 0
+        pass2_mode[0] = "lookup_budget_zp"
+        pass1_remaining_lookups[0] = 4
+        pa1.counters["reconcile_faults"] = 0
+        pa1.counters["reconcile_over_budget_deferrals"] = 0
+        cycle_lb = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_lb.mount(client)
+        cycle_lb.mount(shared_data)
+        cycle = cycle_lb
+        cycle_lb.call(
+            "account_refresh",
+            runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+            lambda: runner.refresh_accounts(
+                farm,
+                now,
+                "RTH",
+                publish=True,
+                data_client=shared_data,
+                record_fuse=False,
+                reconcile_timeout_secs=3.0,
+            ),
+        )
+        assert pass_calls["ALPACA_PA1"] == 2
+        assert pa1.counters["reconcile_faults"] == 0
+        assert pa1.counters["reconcile_over_budget_deferrals"] == 1
+        pa1_lb = json.loads(pa1.status_path.read_text())
+        assert pa1_lb["reconcile_status"] == "UNVERIFIED"
+        assert pa1_lb["reconcile_cycle_over_budget_deferred"] is True
+        assert pa1_lb["reconcile_cycle_deferred_by_deadline"] is False
+        lb_out = runner.last_reconcile_outcome(pa1)
+        assert lb_out is not None and lb_out["remaining_lookups"] == 0
+
+    # Real reconcile_fills persists post-fill get_account() lookup decrement even on timeout.
+    acct_dir = tmp_path / "post_fill_acct_budget"
+    acct_dir.mkdir()
+
+    class _PostFillAcctTimeoutBroker:
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token") == "20261208161000::exec-postfill":
+                return []
+            return [
+                {
+                    "id": "20261208161000::exec-postfill",
+                    "order_id": "ord-postfill-acct",
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "120.00",
+                    "transaction_time": now.isoformat(),
+                }
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            return SimpleNamespace(
+                id=oid,
+                client_order_id="cid-acct-dec",
+                symbol="NVDA",
+                side=SimpleNamespace(value="buy"),
+                replaces=None,
+                submitted_at=now - timedelta(seconds=5),
+                filled_at=now,
+            )
+
+        def get_account(self) -> Any:
+            raise requests.exceptions.Timeout("post-fill equity read timed out")
+
+    pa_acct = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=_PostFillAcctTimeoutBroker(),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=acct_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(
+        pa_acct.duckdb_path,
+        {
+            "cid-acct-dec": (
+                "NVDA",
+                "LONG",
+                Decimal("120.00"),
+                Decimal("120.00"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                now - timedelta(minutes=1),
+            )
+        },
+    )
+    with runner.open_bounded_duckdb(pa_acct.duckdb_path) as con_acct:
+        runner.ensure_tca_table(con_acct)
+        runner.ensure_wire_table(con_acct)
+        runner.ensure_parked_fills_table(con_acct)
+    assert real_reconcile_fills(pa_acct, shared_data, max_lookups=5) == 1
+    real_out = runner.last_reconcile_outcome(pa_acct)
+    # 5 - 1 (get_order_by_id) - 1 (timed-out post-fill get_account) = 3 persisted.
+    assert real_out is not None and real_out["remaining_lookups"] == 3
+
+    # Pass 2 timeout inside real reconcile_fills preserves decremented remaining_lookups (29 -> 28).
+    class _Pass2OrderTimeoutBroker:
+        def get(self, _path: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+            return [
+                {
+                    "id": "20261208161001::exec-p2-to",
+                    "order_id": "ord-p2-timeout",
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "120.00",
+                    "transaction_time": now.isoformat(),
+                }
+            ]
+
+        def get_order_by_id(self, _oid: str, _req: Any = None) -> Any:
+            raise requests.exceptions.Timeout("get_order_by_id timed out in pass 2")
+
+    pa_acct.trading_client = _Pass2OrderTimeoutBroker()
+    runner._set_last_reconcile_outcome(
+        pa_acct,
+        {
+            "reconcile_clean": False,
+            "backlog_remaining": True,
+            "zero_progress_deferral": False,
+            "reconcile_deferred_by_deadline": True,
+            "reconcile_parked_fills_count": 0,
+            "reconcile_caught_up": False,
+            "remaining_lookups": 29,
+            "error": None,
+        },
+    )
+    with monkeypatch.context() as mp_real:
+        mp_real.setattr(runner, "reconcile_fills", real_reconcile_fills)
+        p2_clean, p2_err, _p2_parked, p2_fault, p2_out = runner._reconcile_lane_observation(
+            pa_acct,
+            shared_data,
+            lane_deadline=time.monotonic() + 3.0,
+            run_parked_step=False,
+            catchup_after_progress=True,
+        )
+    assert p2_clean is None and p2_err is None and p2_fault is False
+    assert p2_out is not None
+    assert p2_out["reconcile_deferred_by_deadline"] is True
+    assert p2_out["remaining_lookups"] == 28
+    p2_saved = runner.last_reconcile_outcome(pa_acct)
+    assert p2_saved is not None and p2_saved["remaining_lookups"] == 28
+
+    # Pass 2 native TimeoutError restores Pass 1 progress with consumed lookups (29 -> 28).
+    class _Pass2NativeTimeoutBroker(_Pass2OrderTimeoutBroker):
+        def get_order_by_id(self, _oid: str, _req: Any = None) -> Any:
+            raise TimeoutError("native socket read timeout in pass 2")
+
+    pa_acct.trading_client = _Pass2NativeTimeoutBroker()
+    runner._set_last_reconcile_outcome(
+        pa_acct,
+        {
+            "reconcile_clean": False,
+            "backlog_remaining": True,
+            "zero_progress_deferral": False,
+            "reconcile_deferred_by_deadline": True,
+            "reconcile_parked_fills_count": 0,
+            "reconcile_caught_up": False,
+            "remaining_lookups": 29,
+            "error": None,
+        },
+    )
+    with monkeypatch.context() as mp_native:
+        mp_native.setattr(runner, "reconcile_fills", real_reconcile_fills)
+        n_clean, n_err, _n_parked, n_fault, n_out = runner._reconcile_lane_observation(
+            pa_acct,
+            shared_data,
+            lane_deadline=time.monotonic() + 3.0,
+            run_parked_step=False,
+            catchup_after_progress=True,
+        )
+    assert n_clean is None and n_err is None and n_fault is False
+    assert n_out is not None
+    assert n_out["reconcile_deferred_by_deadline"] is True
+    assert n_out["remaining_lookups"] == 28
+    n_saved = runner.last_reconcile_outcome(pa_acct)
+    assert n_saved is not None and n_saved["remaining_lookups"] == 28
+
+    # Pass 2 mid-page native TimeoutError after parking a cyclic fill preserves fault/parked count.
+    mid_dir = tmp_path / "p2_mid_parked_native_timeout"
+    mid_dir.mkdir()
+
+    class _Pass2MidParkedTimeoutBroker:
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token") == "20261208161100::exec-mid-2":
+                return []
+            return [
+                {
+                    "id": "20261208161100::exec-mid-1",
+                    "order_id": "ord-mid-cyclic",
+                    "symbol": "NVDA",
+                    "side": "sell",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "121.00",
+                    "transaction_time": now.isoformat(),
+                },
+                {
+                    "id": "20261208161100::exec-mid-2",
+                    "order_id": "ord-mid-timeout",
+                    "symbol": "NVDA",
+                    "side": "buy",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "120.00",
+                    "transaction_time": (now + timedelta(seconds=1)).isoformat(),
+                },
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            if oid == "ord-mid-timeout":
+                raise TimeoutError("mid-page native socket timeout")
+            return SimpleNamespace(
+                id=oid,
+                client_order_id="unowned-cyclic",
+                symbol="NVDA",
+                side=SimpleNamespace(value="sell"),
+                replaces=oid,
+                submitted_at=now - timedelta(seconds=5),
+                filled_at=now,
+            )
+
+    pa_mid = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=_Pass2MidParkedTimeoutBroker(),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=mid_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(
+        pa_mid.duckdb_path,
+        {
+            "cid-mid-seed": (
+                "NVDA",
+                "LONG",
+                Decimal("120.00"),
+                Decimal("120.00"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                now - timedelta(minutes=1),
+            )
+        },
+    )
+    with runner.open_bounded_duckdb(pa_mid.duckdb_path) as con_mid:
+        runner.ensure_tca_table(con_mid)
+        runner.ensure_wire_table(con_mid)
+        runner.ensure_parked_fills_table(con_mid)
+    runner._set_last_reconcile_outcome(
+        pa_mid,
+        {
+            "reconcile_clean": False,
+            "backlog_remaining": True,
+            "zero_progress_deferral": False,
+            "reconcile_deferred_by_deadline": True,
+            "reconcile_parked_fills_count": 0,
+            "reconcile_caught_up": False,
+            "remaining_lookups": 30,
+            "error": None,
+        },
+    )
+    with monkeypatch.context() as mp_mid:
+        mp_mid.setattr(runner, "reconcile_fills", real_reconcile_fills)
+        m_clean, m_err, m_parked, m_fault, _m_out = runner._reconcile_lane_observation(
+            pa_mid,
+            shared_data,
+            lane_deadline=time.monotonic() + 3.0,
+            run_parked_step=False,
+            catchup_after_progress=True,
+        )
+    assert m_clean is False
+    assert m_parked == 1
+    assert m_err is not None and "unresolved_parked_fills=1" in m_err
+    assert not m_fault
+    assert pa_mid.counters["reconcile_faults"] >= 1
+
+    # Pass 2 between-pages native TimeoutError after parking on page 1 also keeps parked fault.
+    bp_dir = tmp_path / "p2_between_pages_parked_native_timeout"
+    bp_dir.mkdir()
+
+    class _Pass2BetweenPagesTimeoutBroker:
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token"):
+                raise TimeoutError("between-pages native socket timeout")
+            return [
+                {
+                    "id": f"20261208161200::exec-bp-{idx:03d}",
+                    "order_id": "ord-bp-cyclic",
+                    "symbol": "NVDA",
+                    "side": "sell",
+                    "qty": "1",
+                    "cum_qty": "1",
+                    "price": "121.00",
+                    "transaction_time": (now + timedelta(seconds=idx)).isoformat(),
+                }
+                for idx in range(100)
+            ]
+
+        def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+            return SimpleNamespace(
+                id=oid,
+                client_order_id="unowned-bp-cyclic",
+                symbol="NVDA",
+                side=SimpleNamespace(value="sell"),
+                replaces=oid,
+                submitted_at=now - timedelta(seconds=5),
+                filled_at=now,
+            )
+
+    pa_bp = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=_Pass2BetweenPagesTimeoutBroker(),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=bp_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(
+        pa_bp.duckdb_path,
+        {
+            "cid-bp-seed": (
+                "NVDA",
+                "LONG",
+                Decimal("120.00"),
+                Decimal("120.00"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                now - timedelta(minutes=1),
+            )
+        },
+    )
+    with runner.open_bounded_duckdb(pa_bp.duckdb_path) as con_bp:
+        runner.ensure_tca_table(con_bp)
+        runner.ensure_wire_table(con_bp)
+        runner.ensure_parked_fills_table(con_bp)
+    runner._set_last_reconcile_outcome(
+        pa_bp,
+        {
+            "reconcile_clean": False,
+            "backlog_remaining": True,
+            "zero_progress_deferral": False,
+            "reconcile_deferred_by_deadline": True,
+            "reconcile_parked_fills_count": 0,
+            "reconcile_caught_up": False,
+            "remaining_lookups": 30,
+            "error": None,
+        },
+    )
+    with monkeypatch.context() as mp_bp:
+        mp_bp.setattr(runner, "reconcile_fills", real_reconcile_fills)
+        bp_clean, bp_err, bp_parked, bp_fault, _bp_out = runner._reconcile_lane_observation(
+            pa_bp,
+            shared_data,
+            lane_deadline=time.monotonic() + 30.0,
+            run_parked_step=False,
+            catchup_after_progress=True,
+        )
+    assert bp_clean is False
+    assert bp_parked == 100
+    assert bp_err is not None and "unresolved_parked_fills=100" in bp_err
+    assert not bp_fault
+    assert pa_bp.counters["reconcile_faults"] >= 1
+
+    # _refresh_markouts_best_effort defers cleanly on native TimeoutError.
+    with monkeypatch.context() as mp_mk:
+        mp_mk.setattr(
+            runner,
+            "refresh_markouts",
+            lambda *_a, **_k: (_ for _ in ()).throw(TimeoutError("native markout quote timeout")),
+        )
+        prior_mk = int(pa_acct.counters.get("markout_refresh_deferrals", 0))
+        runner._refresh_markouts_best_effort(pa_acct, shared_data, time.monotonic() + 2.0)
+        assert pa_acct.counters["markout_refresh_deferrals"] == prior_mk + 1
+
+    # Post-fill get_account() fails closed through _reconcile_lane_observation on permanent errors.
+    def _with_cause(exc: BaseException, cause: BaseException) -> BaseException:
+        exc.__cause__ = cause
+        return exc
+
+    for acct_idx, perm_acct_exc in enumerate(
+        (
+            _make_http_error(422),
+            _make_http_error(404),
+            APIError('{"message":"unprocessable"}', http_error=_make_http_error(422)),
+            APIError('{"message":"not found"}', http_error=_make_http_error(404)),
+            requests.exceptions.ChunkedEncodingError("bad chunk"),
+            requests.exceptions.SSLError("cert failed"),
+            _with_cause(TimeoutError("wrapped timeout from 403"), _make_http_error(403)),
+            TimeoutError(requests.exceptions.SSLError("cert failed")),
+            _with_cause(
+                APIError('{"message":"upstream 503"}', http_error=_make_http_error(503)),
+                APIError('{"message":"unprocessable"}', http_error=_make_http_error(422)),
+            ),
+        )
+    ):
+        perm_dir = tmp_path / f"post_fill_perm_{acct_idx}"
+        perm_dir.mkdir()
+
+        class _PostFillPermBroker(_PostFillAcctTimeoutBroker):
+            def __init__(self, exc_to_raise: BaseException, tag: int) -> None:
+                self._exc_to_raise = exc_to_raise
+                self._tag = tag
+
+            def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+                if params.get("page_token") == f"20261208161300::exec-perm-{self._tag}":
+                    return []
+                return [
+                    {
+                        "id": f"20261208161300::exec-perm-{self._tag}",
+                        "order_id": f"ord-postfill-perm-{self._tag}",
+                        "symbol": "NVDA",
+                        "side": "buy",
+                        "qty": "1",
+                        "cum_qty": "1",
+                        "price": "120.00",
+                        "transaction_time": now.isoformat(),
+                    }
+                ]
+
+            def get_account(self) -> Any:
+                raise self._exc_to_raise
+
+        pa_perm = paper_farm.AlpacaPaperLane(
+            account="ALPACA_PA1",
+            trading_client=_PostFillPermBroker(perm_acct_exc, acct_idx),
+            symbol_lock=paper_farm.CrossLaneSymbolLock(),
+            manifest_dir=perm_dir,
+            paper_only=True,
+            live_execution_enabled=False,
+        )
+        _seed_reconcile_decisions_db(
+            pa_perm.duckdb_path,
+            {
+                "cid-acct-dec": (
+                    "NVDA",
+                    "LONG",
+                    Decimal("120.00"),
+                    Decimal("120.00"),
+                    "RTH",
+                    "TREND_ALIGNED_LONG",
+                    Decimal("0.0"),
+                    Decimal("119.00"),
+                    now - timedelta(minutes=1),
+                )
+            },
+        )
+        with runner.open_bounded_duckdb(pa_perm.duckdb_path) as con_perm:
+            runner.ensure_tca_table(con_perm)
+            runner.ensure_wire_table(con_perm)
+            runner.ensure_parked_fills_table(con_perm)
+        with monkeypatch.context() as mp_perm:
+            mp_perm.setattr(runner, "reconcile_fills", real_reconcile_fills)
+            with pytest.raises(type(perm_acct_exc)):
+                runner._reconcile_lane_observation(
+                    pa_perm,
+                    shared_data,
+                    lane_deadline=time.monotonic() + 10.0,
+                    run_parked_step=False,
+                )
+
+    # R9-P1-2: Mid-page & between-pages timeout wrappers with permanent causes fail closed.
+    def _assert_pass2_wrapped_perm_raises(
+        tag: str, broker: Any, wrapped_exc: BaseException
+    ) -> None:
+        assert not runner._is_reconcile_timeout_error(wrapped_exc)
+        assert not runner._is_deferrable_reconcile_error(wrapped_exc)
+        case_dir = tmp_path / f"p2_wrapped_perm_{tag}"
+        case_dir.mkdir()
+        pa_case = paper_farm.AlpacaPaperLane(
+            account="ALPACA_PA1",
+            trading_client=broker,
+            symbol_lock=paper_farm.CrossLaneSymbolLock(),
+            manifest_dir=case_dir,
+            paper_only=True,
+            live_execution_enabled=False,
+        )
+        _seed_reconcile_decisions_db(
+            pa_case.duckdb_path,
+            {
+                f"cid-case-{tag}": (
+                    "NVDA",
+                    "LONG",
+                    Decimal("120.00"),
+                    Decimal("120.00"),
+                    "RTH",
+                    "TREND_ALIGNED_LONG",
+                    Decimal("0.0"),
+                    Decimal("119.00"),
+                    now - timedelta(minutes=1),
+                )
+            },
+        )
+        with runner.open_bounded_duckdb(pa_case.duckdb_path) as con_case:
+            runner.ensure_tca_table(con_case)
+            runner.ensure_wire_table(con_case)
+            runner.ensure_parked_fills_table(con_case)
+        runner._set_last_reconcile_outcome(
+            pa_case,
+            {
+                "reconcile_clean": False,
+                "backlog_remaining": True,
+                "zero_progress_deferral": False,
+                "reconcile_deferred_by_deadline": True,
+                "reconcile_parked_fills_count": 0,
+                "reconcile_caught_up": False,
+                "remaining_lookups": 30,
+                "error": None,
+            },
+        )
+        with monkeypatch.context() as mp_case:
+            mp_case.setattr(runner, "reconcile_fills", real_reconcile_fills)
+            with pytest.raises(type(wrapped_exc)):
+                runner._reconcile_lane_observation(
+                    pa_case,
+                    shared_data,
+                    lane_deadline=time.monotonic() + 30.0,
+                    run_parked_step=False,
+                    catchup_after_progress=True,
+                )
+
+    for mid_idx, mid_perm_exc in enumerate(
+        (
+            _with_cause(requests.exceptions.ReadTimeout("mid 403"), _make_http_error(403)),
+            _with_cause(TimeoutError("mid 401"), _make_http_error(401)),
+        )
+    ):
+
+        class _MidPagePermBroker(_Pass2MidParkedTimeoutBroker):
+            def __init__(self, exc_to_raise: BaseException) -> None:
+                self._exc_to_raise = exc_to_raise
+
+            def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+                if oid == "ord-mid-timeout":
+                    raise self._exc_to_raise
+                return super().get_order_by_id(oid, _req)
+
+        _assert_pass2_wrapped_perm_raises(
+            f"mid_{mid_idx}", _MidPagePermBroker(mid_perm_exc), mid_perm_exc
+        )
+
+    bp_perm_exc = _with_cause(requests.exceptions.Timeout("bp 422"), _make_http_error(422))
+
+    class _BetweenPagesPermBroker(_Pass2BetweenPagesTimeoutBroker):
+        def get(self, _path: str, params: dict[str, Any]) -> list[dict[str, Any]]:
+            if params.get("page_token"):
+                raise bp_perm_exc
+            return super().get(_path, params)
+
+    _assert_pass2_wrapped_perm_raises("bp_422", _BetweenPagesPermBroker(), bp_perm_exc)
+
+    # R11-P1-2, P2-1 & P2-2: Local fake urllib3 doubles (zero direct/importlib urllib3 imports).
+    def _fake_u3(
+        name: str,
+        *args: Any,
+        base: type[Exception] = Exception,
+        **attrs: Any,
+    ) -> Exception:
+        cls = type(name, (base,), {"__module__": "urllib3.exceptions"})
+        inst = cls(*args)
+        for attr_k, attr_v in attrs.items():
+            setattr(inst, attr_k, attr_v)
+        return inst
+
+    raw_u3_read_to = _fake_u3("ReadTimeoutError", "Read timed out.")
+    raw_u3_max_retry = _fake_u3(
+        "MaxRetryError",
+        "retries exhausted",
+        reason=_fake_u3("ReadTimeoutError", "Read timed out."),
+    )
+    for raw_u3_to in (
+        raw_u3_read_to,
+        _fake_u3("ConnectTimeoutError", "connect timed out"),
+        raw_u3_max_retry,
+    ):
+        assert runner._is_reconcile_timeout_error(raw_u3_to)
+        assert runner._is_deferrable_reconcile_error(raw_u3_to)
+
+    perm_from_u3 = PermissionError("denied")
+    perm_from_u3.__cause__ = raw_u3_read_to
+    timeout_from_perm = requests.exceptions.Timeout("wrapped perm")
+    timeout_from_perm.__cause__ = PermissionError("denied")
+    native_to_from_403 = TimeoutError("wrapped 403")
+    native_to_from_403.__cause__ = _make_http_error(403)
+    conn_from_perm = ConnectionError("wrapped perm")
+    conn_from_perm.__cause__ = PermissionError("denied")
+    for non_trans_exc in (
+        perm_from_u3,
+        timeout_from_perm,
+        native_to_from_403,
+        conn_from_perm,
+    ):
+        assert not runner._is_reconcile_timeout_error(non_trans_exc)
+        assert not runner._is_deferrable_reconcile_error(non_trans_exc)
+        assert not runner._is_deferrable_markout_error(non_trans_exc)
+        assert not runner._is_transient_broker_error(non_trans_exc)
+
+    for excl_idx, excl_exc in enumerate(
+        (
+            _fake_u3("NewConnectionError", "connection refused"),
+            _fake_u3("NameResolutionError", "dns failed"),
+            requests.exceptions.ConnectionError(_fake_u3("ProtocolError", "aborted")),
+            requests.exceptions.ConnectionError(requests.exceptions.InvalidURL("bad url")),
+            perm_from_u3,
+            timeout_from_perm,
+        )
+    ):
+        assert not runner._is_reconcile_timeout_error(excl_exc)
+        assert not runner._is_deferrable_reconcile_error(excl_exc)
+
+        class _ExclMidBroker(_Pass2MidParkedTimeoutBroker):
+            def __init__(self, exc_to_raise: BaseException) -> None:
+                self._exc_to_raise = exc_to_raise
+
+            def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+                if oid == "ord-mid-timeout":
+                    raise self._exc_to_raise
+                return super().get_order_by_id(oid, _req)
+
+        _assert_pass2_wrapped_perm_raises(f"excl_{excl_idx}", _ExclMidBroker(excl_exc), excl_exc)
+
+    # P2-2: Timeout wrapping 429/503 in Pass 2 must count reconcile_faults (not 0-fault defer).
+    def _run_pass2_page1_exc(
+        tag: str, exc_to_raise: BaseException
+    ) -> tuple[Any, dict[str, Any], Any]:
+        case_dir = tmp_path / f"p2_fault_mode_{tag}"
+        case_dir.mkdir()
+
+        class _Page1FailBroker(_Pass2BetweenPagesTimeoutBroker):
+            def get(self, _path: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+                raise exc_to_raise
+
+        pa_case = paper_farm.AlpacaPaperLane(
+            account="ALPACA_PA1",
+            trading_client=_Page1FailBroker(),
+            symbol_lock=paper_farm.CrossLaneSymbolLock(),
+            manifest_dir=case_dir,
+            paper_only=True,
+            live_execution_enabled=False,
+        )
+        _seed_reconcile_decisions_db(
+            pa_case.duckdb_path,
+            {
+                f"cid-fault-mode-{tag}": (
+                    "NVDA",
+                    "LONG",
+                    Decimal("120.00"),
+                    Decimal("120.00"),
+                    "RTH",
+                    "TREND_ALIGNED_LONG",
+                    Decimal("0.0"),
+                    Decimal("119.00"),
+                    now - timedelta(minutes=1),
+                )
+            },
+        )
+        with runner.open_bounded_duckdb(pa_case.duckdb_path) as con_case:
+            runner.ensure_tca_table(con_case)
+            runner.ensure_wire_table(con_case)
+            runner.ensure_parked_fills_table(con_case)
+        prior = {
+            "reconcile_clean": False,
+            "backlog_remaining": True,
+            "zero_progress_deferral": False,
+            "reconcile_deferred_by_deadline": True,
+            "reconcile_parked_fills_count": 0,
+            "reconcile_caught_up": False,
+            "remaining_lookups": 30,
+            "error": None,
+        }
+        runner._set_last_reconcile_outcome(pa_case, prior)
+        with monkeypatch.context() as mp_case:
+            mp_case.setattr(runner, "reconcile_fills", real_reconcile_fills)
+            res = runner._reconcile_lane_observation(
+                pa_case,
+                shared_data,
+                lane_deadline=time.monotonic() + 30.0,
+                run_parked_step=False,
+                catchup_after_progress=True,
+            )
+        return res, dict(pa_case.counters), runner.last_reconcile_outcome(pa_case)
+
+    for to_tag, to_exc in (
+        ("raw_read_to", raw_u3_read_to),
+        ("raw_max_retry_to", raw_u3_max_retry),
+    ):
+        raw_read_res, raw_read_counters, _ = _run_pass2_page1_exc(to_tag, to_exc)
+        assert raw_read_res[0] is None and raw_read_res[3] is False
+        assert raw_read_counters.get("reconcile_faults", 0) == 0
+
+    for transient_idx, wrapped_http_exc in enumerate(
+        (
+            _with_cause(
+                requests.exceptions.Timeout("wrapped 503"),
+                APIError('{"message":"upstream 503"}', http_error=_make_http_error(503)),
+            ),
+            _with_cause(requests.exceptions.Timeout("wrapped 429"), _make_http_error(429)),
+            _with_cause(
+                TimeoutError("native wrapped 503"),
+                APIError('{"message":"upstream 503"}', http_error=_make_http_error(503)),
+            ),
+            _with_cause(
+                _fake_u3("ReadTimeoutError", "Read timed out."),
+                _make_http_error(429),
+            ),
+        )
+    ):
+        assert not runner._is_reconcile_timeout_error(wrapped_http_exc)
+        assert runner._is_deferrable_reconcile_error(wrapped_http_exc)
+        w_res, w_counters, w_out = _run_pass2_page1_exc(f"http_{transient_idx}", wrapped_http_exc)
+        assert w_res[0] is False and w_res[3] is True
+        assert w_counters["reconcile_faults"] == 1
+        assert w_out is None
+
+    # R12-P2-3: Post-fill get_account() defers cleanly on raw urllib3 ReadTimeoutError.
+    postfill_u3_dir = tmp_path / "post_fill_u3_read_timeout"
+    postfill_u3_dir.mkdir()
+
+    class _PostFillU3TimeoutBroker(_PostFillAcctTimeoutBroker):
+        def get_account(self) -> Any:
+            raise raw_u3_read_to
+
+    pa_u3_acct = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=_PostFillU3TimeoutBroker(),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=postfill_u3_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(
+        pa_u3_acct.duckdb_path,
+        {
+            "cid-acct-dec": (
+                "NVDA",
+                "LONG",
+                Decimal("120.00"),
+                Decimal("120.00"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                now - timedelta(minutes=1),
+            )
+        },
+    )
+    with runner.open_bounded_duckdb(pa_u3_acct.duckdb_path) as con_u3_acct:
+        runner.ensure_tca_table(con_u3_acct)
+        runner.ensure_wire_table(con_u3_acct)
+        runner.ensure_parked_fills_table(con_u3_acct)
+    with monkeypatch.context() as mp_u3_acct:
+        mp_u3_acct.setattr(runner, "reconcile_fills", real_reconcile_fills)
+        u3_clean, _u3_err, _u3_parked, u3_fault, _u3_out = runner._reconcile_lane_observation(
+            pa_u3_acct,
+            shared_data,
+            lane_deadline=time.monotonic() + 10.0,
+            run_parked_step=False,
+        )
+    assert u3_clean is True and not u3_fault
+
+    # R15-P1-1 & P1-2: APIError._http_error chain & parked-fill adjudication fail closed.
+    err_503_from_403 = _make_http_error(503)
+    err_503_from_403.__cause__ = _make_http_error(403)
+    api_503_403 = APIError('{"message":"503"}', http_error=err_503_from_403)
+    assert not runner._is_deferrable_reconcile_error(api_503_403)
+    assert not runner._is_deferrable_markout_error(api_503_403)
+    assert not runner._is_transient_broker_error(api_503_403)
+
+    # R16-P1-1 & P1-2: Conflicting 404->403 & ValueError->401/ReadTimeout chains fail closed.
+    err_404_from_403 = _make_http_error(404)
+    err_404_from_403.__cause__ = _make_http_error(403)
+    api_404_from_403 = APIError('{"message":"not found"}', http_error=err_404_from_403)
+    assert not runner._is_http_404_error(api_404_from_403)
+    assert runner._is_http_404_error(
+        APIError('{"message":"not found"}', http_error=_make_http_error(404))
+    )
+
+    val_from_read = ValueError("invalid BB quote schema")
+    val_from_read.__cause__ = requests.exceptions.ReadTimeout("timed out")
+    assert not runner._is_deferrable_markout_error(val_from_read)
+    assert not runner._is_deferrable_reconcile_error(val_from_read)
+    assert not runner._is_transient_broker_error(val_from_read)
+
+    val_from_401 = ValueError("bad value after 401")
+    val_from_401.__cause__ = _make_http_error(401)
+    assert runner._is_fail_closed_auth_error(val_from_401)
+
+    # End-to-end reconcile_fills raises on APIError(404 from 403) instead of advancing cursor.
+    _assert_pass2_wrapped_perm_raises(
+        "404_from_403", _MidPagePermBroker(api_404_from_403), api_404_from_403
+    )
+
+    # End-to-end parked-fill adjudication raises on ValueError(from 401) instead of parking.
+    park401_dir = tmp_path / "parked_val_from_401"
+    park401_dir.mkdir()
+    _seed_healthy_paper_farm(park401_dir)
+    park401_fill = {
+        "id": "20261208161500::exec-val401",
+        "order_id": "ord-val401",
+        "symbol": "NVDA",
+        "side": "buy",
+        "qty": "1",
+        "price": "120.00",
+        "transaction_time": now.isoformat(),
+    }
+    pa_p401 = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=SimpleNamespace(
+            get=lambda *_a, **_k: [park401_fill],
+            get_order_by_id=lambda *_a, **_k: (_ for _ in ()).throw(val_from_401),
+        ),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=park401_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    with runner.open_bounded_duckdb(pa_p401.duckdb_path) as con_p401:
+        runner.ensure_parked_fills_table(con_p401)
+        runner._park_reconcile_fill(
+            con_p401,
+            lane_account="ALPACA_PA1",
+            fill=park401_fill,
+            order=None,
+            reason="unresolved_fill",
+            details={"reason": "test"},
+        )
+    with pytest.raises(ValueError, match="bad value after 401"):
+        runner._adjudicate_parked_fills_locked(
+            pa_p401,
+            shared_data,
+            audit_ref="test-val401",
+            max_rows=10,
+            max_lookups=10,
+            deadline_mono=time.monotonic() + 10.0,
+            execution_ids=None,
+            now_utc=now,
+            dry_run=False,
+        )
+
+    # Phase-3 P1-2: json.JSONDecodeError or chained causal-quote ValueError stay non-deferrable,
+    # and chained ValueError inside parked-fill adjudication raises instead of parking.
+    json_causal = json.JSONDecodeError("Owned exit awaits a causal quote", "", 0)
+    assert not runner._is_deferrable_reconcile_error(json_causal)
+    val_causal_chained = ValueError("Owned exit awaits a causal quote at broker submission")
+    val_causal_chained.__cause__ = requests.exceptions.ReadTimeout("timed out")
+    assert not runner._is_deferrable_reconcile_error(val_causal_chained)
+
+    val_from_422 = ValueError("bad value wrapping 422")
+    val_from_422.__cause__ = _make_http_error(422)
+    pa_p422 = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=SimpleNamespace(
+            get=lambda *_a, **_k: [park401_fill],
+            get_order_by_id=lambda *_a, **_k: (_ for _ in ()).throw(val_from_422),
+        ),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=park401_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    with pytest.raises(ValueError, match="bad value wrapping 422"):
+        runner._adjudicate_parked_fills_locked(
+            pa_p422,
+            shared_data,
+            audit_ref="test-val422",
+            max_rows=10,
+            max_lookups=10,
+            deadline_mono=time.monotonic() + 10.0,
+            execution_ids=None,
+            now_utc=now,
+            dry_run=False,
+        )
+
+    # Phase-3 P1-4: Broker returning None positions never validates flat parity as True.
+    pa_none_pos = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=SimpleNamespace(get_all_positions=lambda: None),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=park401_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    assert runner._read_live_positions_for_parity(pa_none_pos, None) is None
+    assert pa_none_pos.counters.get("inventory_parity_read_faults", 0) == 1
+    deferred_none: dict[str, dict[str, Any]] = {}
+    runner._publish_lane_statuses_with_parity(
+        [("ALPACA_PA1", pa_none_pos, False)],
+        {"ALPACA_PA1": {"equity": 25000.0, "session": "RTH"}},
+        pass2_faulted=set(),
+        shared_data=None,
+        inventory_checks=None,
+        deferred_status_writes=deferred_none,
+    )
+    assert deferred_none["ALPACA_PA1"]["inventory_parity"]["inventory_parity_ok"] is False
+    assert deferred_none["ALPACA_PA1"]["inventory_parity"]["inventory_parity_reason"] != "ok"
 
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(
