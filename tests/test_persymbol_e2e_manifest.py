@@ -2068,6 +2068,19 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
                 "all_shares_protected": False,
                 "accounts_not_read": [],
                 "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_PA1",
+                        "symbol": "NVDA",
+                        "whole_shares": 0,
+                        "natively_protected_shares": 0,
+                        "synthetically_supervised_shares": 0,
+                        "unprotected_shares_count": 0,
+                        "fractional_unprotected_qty": "0.25",
+                        "position_qty": "0.25",
+                        "orders_readable": True,
+                    }
+                ],
             }
         ),
         encoding="utf-8",
@@ -2091,6 +2104,20 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
                 "all_shares_protected": False,
                 "accounts_not_read": [],
                 "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_PA1",
+                        "symbol": "NVDA",
+                        "whole_shares": 1,
+                        "natively_protected_shares": 1,
+                        "synthetically_supervised_shares": 0,
+                        "unprotected_shares_count": 0,
+                        "fractional_unprotected_qty": "0.0000001",
+                        "position_qty": "1.0000001",
+                        "orders_readable": True,
+                        "resting_stop_shares": 1,
+                    }
+                ],
             }
         ),
         encoding="utf-8",
@@ -2138,6 +2165,20 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
                 "all_shares_protected": False,
                 "accounts_not_read": [],
                 "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_PA1",
+                        "symbol": "NVDA",
+                        "whole_shares": 10,
+                        "natively_protected_shares": 8,
+                        "synthetically_supervised_shares": 0,
+                        "unprotected_shares_count": 2,
+                        "fractional_unprotected_qty": "0",
+                        "position_qty": 10,
+                        "orders_readable": True,
+                        "resting_stop_shares": 8,
+                    }
+                ],
             }
         ),
         encoding="utf-8",
@@ -2184,6 +2225,20 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
                 "all_shares_protected": False,
                 "accounts_not_read": [],
                 "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_PA1",
+                        "symbol": "NVDA",
+                        "whole_shares": 10,
+                        "natively_protected_shares": 8,
+                        "synthetically_supervised_shares": 0,
+                        "unprotected_shares_count": 2,
+                        "fractional_unprotected_qty": "0",
+                        "position_qty": 10,
+                        "orders_readable": True,
+                        "resting_stop_shares": 8,
+                    }
+                ],
             }
         ),
         encoding="utf-8",
@@ -2258,6 +2313,20 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
                 "all_shares_protected": False,
                 "accounts_not_read": [],
                 "orders_unreadable_accounts": [],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_PA1",
+                        "symbol": "NVDA",
+                        "whole_shares": 10,
+                        "natively_protected_shares": 8,
+                        "synthetically_supervised_shares": 0,
+                        "unprotected_shares_count": 2,
+                        "fractional_unprotected_qty": "0",
+                        "position_qty": 10,
+                        "orders_readable": True,
+                        "resting_stop_shares": 8,
+                    }
+                ],
             }
         ),
         encoding="utf-8",
@@ -2495,8 +2564,9 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
         for e in dash_panels[9]
     )
     assert any(
-        "on(symbol)" in e
+        "on(symbol, session)" in e
         and "tier0_momentum_darkpool_trf_ratio" in e
+        and "tier0_momentum_batch_epoch_seconds" in e
         and "tier0_momentum_observed_epoch_seconds)) <= 120" in e
         for e in dash_panels[9]
     )
@@ -2541,6 +2611,7 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
                 "ready": True,
                 "tcp_reachable": True,
                 "worker_active": True,
+                "worker_heartbeat_utc": now_dt.isoformat(),
                 "native_submitter_wired": True,
                 "position_shares_total": 10,
                 "native_covered_shares": 0,
@@ -2772,15 +2843,43 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
             )
             conn.execute(bad_sql)
         assert agg.aggregate(now_utc=now_dt)["summary"]["tca_fills_count"] == 0, bad_sql
+    pa1_status_p = manifests / "alpaca_pa1_live_automation_status.json"
+    orig_pa1_bytes = pa1_status_p.read_text(encoding="utf-8") if pa1_status_p.exists() else None
+    pa1_status_p.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_dt.isoformat(),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+                "environment": "PAPER",
+                "account_alias": "ALPACA_PA1",
+                "account_id": "PA1",
+                "lane_id": "L1_ORB_BURST",
+                "equity": 100000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    pa1_iso_db.unlink(missing_ok=True)
     with duckdb.connect(str(pa1_iso_db)) as conn:
-        conn.execute("DROP TABLE IF EXISTS paper_tca_fills")
         conn.execute("CREATE TABLE paper_activity_cursor (account VARCHAR, updated_at_utc VARCHAR)")
         conn.execute(
-            "INSERT INTO paper_activity_cursor VALUES ('ALPACA_PA2', '2026-10-15T15:00:00Z')"
+            "INSERT INTO paper_activity_cursor VALUES ('ALPACA_PA1', ?)",
+            [now_dt.isoformat()],
+        )
+    clean_pa1_lane = agg.aggregate(now_utc=now_dt)["per_lane"]["ALPACA_PA1"]
+    assert clean_pa1_lane["status_provenance_verified"] is True
+    assert clean_pa1_lane["activity_cursor_updated_at_utc"] == now_dt.isoformat()
+    with duckdb.connect(str(pa1_iso_db)) as conn:
+        conn.execute("DELETE FROM paper_activity_cursor")
+        conn.execute(
+            "INSERT INTO paper_activity_cursor VALUES ('ALPACA_PA2', ?)",
+            [now_dt.isoformat()],
         )
     assert (
-        agg.aggregate(now_utc=now_dt)["per_lane"]["ALPACA_PA1"]["status_provenance_verified"]
-        is False
+        agg.aggregate(now_utc=now_dt)["per_lane"]["ALPACA_PA1"]["activity_cursor_updated_at_utc"]
+        is None
     )
     pa1_iso_db.unlink()
 
@@ -2794,17 +2893,26 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
         with pytest.raises(perf._UnsafeDuckDBError):
             perf._sidecar_snapshot_state(manifests / "missing.duckdb")
 
-    # d) P1-17: sweep_records supplies price_observed_at_utc; bar_close_utc-only fails
+    # d) P1-13 & P1-17: same-session sweep_records supplies ts; cross-session & bar_close fail
     (manifests / "live_whole_market_movers_manifest.json").write_text(
         json.dumps(
             {
                 "generated_at_utc": now_dt.isoformat(),
-                "entries": [{"symbol": "NVDA", "session": "RTH", "score": 115.0, "rvol": 3.5}],
+                "entries": [
+                    {"symbol": "NVDA", "session": "RTH", "score": 115.0, "rvol": 3.5},
+                    {"symbol": "MSFT", "session": "PRE_MARKET", "score": 120.0, "rvol": 3.0},
+                ],
                 "sweep_records": [
                     {
                         "symbol": "NVDA",
+                        "session": "RTH",
                         "price_observed_at_utc": (now_dt - timedelta(seconds=5)).isoformat(),
-                    }
+                    },
+                    {
+                        "symbol": "MSFT",
+                        "session": "RTH",
+                        "price_observed_at_utc": (now_dt - timedelta(seconds=5)).isoformat(),
+                    },
                 ],
                 "top_movers": [
                     {
@@ -2821,3 +2929,137 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
     m_swp = agg.aggregate(now_utc=now_dt)["tv_half_auto"]["momentum_movers"]
     assert [m["symbol"] for m in m_swp] == ["NVDA"]
     (manifests / "live_whole_market_movers_manifest.json").unlink()
+
+    # Round 6 regressions (P1-01/02/03/04/05/06/08/13 & P2-03):
+    _seed_ibkr()
+    cov_125 = {
+        "schema_version": "tier0.lossless-coverage.v1",
+        "generated_at_utc": now_dt.isoformat(),
+        "environment": "PAPER",
+        "paper_only": True,
+        "complete": True,
+        "position_shares_total": 1,
+        "unprotected_shares_count": 0,
+        "fractional_unprotected_qty": "0",
+        "all_shares_protected": True,
+        "accounts_not_read": [],
+        "orders_unreadable_accounts": [],
+        "share_protection_table": [
+            {
+                "account": "ALPACA_PA1",
+                "symbol": "NVDA",
+                "whole_shares": 1,
+                "natively_protected_shares": 1,
+                "synthetically_supervised_shares": 0,
+                "unprotected_shares_count": 0,
+                "fractional_unprotected_qty": "0",
+                "position_qty": "1.25",
+                "orders_readable": True,
+                "resting_stop_shares": 1,
+            }
+        ],
+    }
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(cov_125), encoding="utf-8"
+    )
+    assert math.isnan(_collect_broker_cov(agg.aggregate(now_utc=now_dt))[0])
+
+    cov_feed = json.loads(json.dumps(cov_125))
+    cov_feed["share_protection_table"][0]["position_qty"] = "1"
+    cov_feed["share_protection_table"][0]["guard_heartbeat_age_secs"] = 900
+    cov_feed["share_protection_table"][0]["feed_status"] = "FEED_DOWN"
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        json.dumps(cov_feed), encoding="utf-8"
+    )
+    assert math.isnan(_collect_broker_cov(agg.aggregate(now_utc=now_dt))[0])
+
+    # 1e-400 fractional gap & duplicate key fail closed (P1-02)
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        '{"schema_version":"tier0.lossless-coverage.v1","generated_at_utc":"'
+        + now_dt.isoformat()
+        + '","environment":"PAPER","paper_only":true,"paper_only":false,"complete":true,'
+        '"position_shares_total":0,"unprotected_shares_count":0,"all_shares_protected":true,'
+        '"accounts_not_read":[],"orders_unreadable_accounts":[],"share_protection_table":[]}',
+        encoding="utf-8",
+    )
+    assert math.isnan(_collect_broker_cov(agg.aggregate(now_utc=now_dt))[0])
+
+    (manifests / "lossless_coverage_manifest.json").write_text(
+        '{"schema_version":"tier0.lossless-coverage.v1","generated_at_utc":"'
+        + now_dt.isoformat()
+        + '","environment":"PAPER","paper_only":true,"complete":true,'
+        '"position_shares_total":0,"unprotected_shares_count":0,'
+        '"fractional_unprotected_qty":1e-400,"all_shares_protected":true,'
+        '"accounts_not_read":[],"orders_unreadable_accounts":[],"share_protection_table":[]}',
+        encoding="utf-8",
+    )
+    assert math.isnan(_collect_broker_cov(agg.aggregate(now_utc=now_dt))[0])
+    (manifests / "lossless_coverage_manifest.json").unlink()
+
+    pa1_status_p.write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_dt.isoformat(),
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+                "environment": "PAPER",
+                "account_alias": "ALPACA_PA1",
+                "account_id": "PA2",
+                "lane_id": "L2_STRUCTURAL_TREND",
+                "equity": 100000.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert (
+        agg.aggregate(now_utc=now_dt)["per_lane"]["ALPACA_PA1"]["status_provenance_verified"]
+        is False
+    )
+    with duckdb.connect(str(pa1_iso_db)) as conn:
+        conn.execute(
+            "CREATE TABLE paper_daily_fuse (account VARCHAR, day VARCHAR, tripped BOOLEAN)"
+        )
+        conn.execute(
+            "INSERT INTO paper_daily_fuse VALUES ('ALPACA_PA2', ?, TRUE)",
+            [now_dt.date().isoformat()],
+        )
+    assert agg.aggregate(now_utc=now_dt)["per_lane"]["ALPACA_PA1"]["breaker_latched"] is False
+    pa1_iso_db.unlink()
+    if orig_pa1_bytes is None:
+        pa1_status_p.unlink(missing_ok=True)
+    else:
+        pa1_status_p.write_text(orig_pa1_bytes, encoding="utf-8")
+
+    sc_test = manifests / "sc_gen_test.duckdb"
+    sc_wal = manifests / "sc_gen_test.duckdb.wal"
+    sc_test.write_bytes(b"db")
+    sc_wal.write_bytes(b"w1")
+    g_a = perf._sidecar_snapshot_state(sc_test)
+    import os as _os_ut
+
+    _os_ut.utime(sc_wal, ns=(1_700_000_000_000_000_000, 1_700_000_000_000_000_000))
+    g_b = perf._sidecar_snapshot_state(sc_test)
+    assert g_a != g_b
+    sc_test.unlink()
+    sc_wal.unlink()
+    assert perf._read_duckdb_counts(manifests / "disappearing.duckdb")["ledger_read_ok"] is False
+    assert (
+        perf._doc_contains_forbidden_live_tokens(
+            {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+                "venue_order_handles": {
+                    "ALPACA_LIVE_PRO_LINE_1000": {
+                        "executable_now": False,
+                        "live_execution_enabled": False,
+                        "paper_only": False,
+                        "environment": "LIVE",
+                        "nested": {"live_execution_enabled": True},
+                    }
+                },
+            }
+        )
+        is True
+    )

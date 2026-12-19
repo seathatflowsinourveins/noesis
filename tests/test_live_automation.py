@@ -6576,7 +6576,7 @@ def test_performance_momentum_trailing_and_combined_equity_telemetry(tmp_path: P
             'session="PRE_MARKET",symbol="NVDA"} 88.5'
         ),
         'tier0_momentum_rvol{session="PRE_MARKET",symbol="NVDA"} 4.2',
-        'tier0_momentum_darkpool_trf_ratio{symbol="NVDA"} 0.48',
+        'tier0_momentum_darkpool_trf_ratio{session="PRE_MARKET",symbol="NVDA"} 0.48',
         "tier0_momentum_ignition_count 2.0",
         "tier0_momentum_climax_reversal_count 1.0",
         (

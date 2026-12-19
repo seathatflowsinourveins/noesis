@@ -1859,7 +1859,7 @@ def test_r3_f3_ws_finos_live_movers_preserves_new_gen_valkey_quote_across_watche
         return orig_build_rows(source=source, channel=channel)
 
     monkeypatch.setattr(backend_main, "MANIFEST_DIR", manifest_dir)
-    monkeypatch.setattr(backend_main, "LIVE_MANIFEST_DIR", manifest_dir)
+    monkeypatch.setattr(backend_main, "LIVE_MANIFEST_DIR", tmp_path / "live_manifests")
     monkeypatch.setattr(backend_main, "VALKEY_HOST", "127.0.0.1")
     monkeypatch.setattr(backend_main, "VALKEY_PORT", server_port)
     monkeypatch.setattr(backend_main, "_build_live_movers_stream_rows", _gated_build_rows)

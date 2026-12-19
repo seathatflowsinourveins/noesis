@@ -1098,7 +1098,7 @@ def _assert_paper_apps_mounted_widgets_never_read_live_or_mixed_sources(
     monkeypatch.setattr(openbb_main, "MANIFEST_DIR", manifests)
     monkeypatch.setattr(openbb_main, "LIVE_MANIFEST_DIR", live_dir)
     monkeypatch.setattr(openbb_main, "TV_PACK_DIR", tv_pack)
-    monkeypatch.setattr(openbb_main.display_store, "DISPLAY_ROOT", tmp_path / "display_root")
+    monkeypatch.setattr(openbb_main.display_store, "DISPLAY_ROOT", tmp_path / "noesis-openbb")
 
     forbidden_names = {
         "live_account_tier1_telemetry_manifest.json",

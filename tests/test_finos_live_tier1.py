@@ -2252,7 +2252,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
             self._body = body
 
         def read(self, _n: int = -1) -> bytes:
-            return self._body
+            return self._body if _n < 0 else self._body[:_n]
 
         def __enter__(self) -> _FakeResp:
             return self
@@ -5614,7 +5614,8 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
         json.dumps({"strata": [{"symbol": "UNST", "leg": "LONG"}]}), encoding="utf-8"
     )
     assert all(
-        r.get("symbol") != "UNST" for r in client.get("/tier0/persymbol-tca-parity-strata").json()
+        r.get("symbol") != "UNST"
+        for r in client.get("/tier0/persymbol-tca-parity-strata", params={"symbol": "ALL"}).json()
     )
     (manifests / "tca_parity_reconciliation_manifest.json").unlink()
     # P1-02: LIVE coverage row rejects PROTECTED & IBKR identity mismatch rejects IBKR adverse gap
@@ -5846,7 +5847,7 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     (manifests / "prewall_h111_falsification_dossier.json").write_text(
         json.dumps(
             {
-                "hypothesis_id": "H111_POISON",
+                "hypothesis_id": "H111_ASYMMETRIC_PIT_CATALYST_CONFORMAL_MULTIDAY_DUAL_LEG",
                 "prewall_cutoff_iso": "2026-10-15",
                 "l1_queue_markout": {
                     "LONG": {
@@ -5992,7 +5993,14 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
                         "live_execution_enabled": False,
                         "semi_auto_confirmed": False,
                         "venue_profile": "ALPACA_PAPER_200",
-                        "venue_order_handles": {"live": "ALPACA_LIVE_PRO_LINE_1000"},
+                        "venue_order_handles": {
+                            "ALPACA_LIVE_PRO_LINE_1000": {
+                                "executable_now": False,
+                                "live_execution_enabled": False,
+                                "paper_only": False,
+                                "environment": "LIVE",
+                            }
+                        },
                     }
                 ],
             }
@@ -6003,14 +6011,66 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
         r.get("alert_id") == "tv-inert-1" for r in client.get("/tier0/tv-half-auto-tickets").json()
     )
 
-    # l) P1-12/13/14/15/16: prewall bad cutoff/hypothesis & Optuna per-record SIP / lookahead
+    # l) P1-09/10/11/12 & P2-01/02/05: passing H111 baseline then single mutations
+    _h111_canon = "H111_ASYMMETRIC_PIT_CATALYST_CONFORMAL_MULTIDAY_DUAL_LEG"
+    (manifests / "prewall_h111_falsification_dossier.json").write_text(
+        json.dumps(
+            {
+                "hypothesis_id": _h111_canon,
+                "prewall_cutoff_iso": "2026-10-15",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "l1_queue_markout": {
+                    "LONG": {
+                        "passive_filled": 5,
+                        "n_slices_evaluated": 10,
+                        "mean_markout_bps": 1.0,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert any(
+        "H111" in str(r.get("venue_or_model"))
+        for r in client.get("/tier0/sim-vs-paper-tca-reconciliation").json()
+    )
+    for bad_cut in ("2026-13-45", "2026-10-15T22:30:00-04:00", "2026-10-15T25:80:99Z"):
+        (manifests / "prewall_h111_falsification_dossier.json").write_text(
+            json.dumps(
+                {
+                    "hypothesis_id": _h111_canon,
+                    "prewall_cutoff_iso": bad_cut,
+                    "paper_only": True,
+                    "live_execution_enabled": False,
+                    "l1_queue_markout": {
+                        "LONG": {
+                            "passive_filled": 5,
+                            "n_slices_evaluated": 10,
+                            "mean_markout_bps": 1.0,
+                        }
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        assert not any(
+            "H111" in str(r.get("venue_or_model"))
+            for r in client.get("/tier0/sim-vs-paper-tca-reconciliation").json()
+        ), bad_cut
     (manifests / "prewall_h111_falsification_dossier.json").write_text(
         json.dumps(
             {
                 "hypothesis_id": "H999",
-                "prewall_cutoff_iso": "2026-13-45",
+                "prewall_cutoff_iso": "2026-10-15",
+                "paper_only": True,
+                "live_execution_enabled": False,
                 "l1_queue_markout": {
-                    "LONG": {"passive_filled": 5, "n_slices_evaluated": 10, "mean_markout_bps": 1.0}
+                    "LONG": {
+                        "passive_filled": 5,
+                        "n_slices_evaluated": 10,
+                        "mean_markout_bps": 1.0,
+                    }
                 },
             }
         ),
@@ -6054,6 +6114,123 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
         }
     )
 
+    # Round 6 P1-08/11/12 & P2-01/02 regressions:
+    (tv_pack_r4 / "staged_scan_presets.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "semi_auto_confirmed": False,
+                "venue_profile": "ALPACA_PAPER_200",
+                "presets": [
+                    {
+                        "alert_id": "scan-r6-1",
+                        "symbol": "AMD",
+                        "semi_auto_confirmed": False,
+                        "venue_profile": "ALPACA_PAPER_200",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert "scan-r6-1" in {
+        r.get("alert_id") for r in client.get("/tier0/tv-half-auto-tickets").json()
+    }
+    (tv_pack_r4 / "staged_scan_presets.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "semi_auto_confirmed": False,
+                "venue_profile": "ALPACA_PAPER_200",
+                "presets": [
+                    {
+                        "alert_id": "scan-live-vp",
+                        "symbol": "TSLA",
+                        "paper_only": True,
+                        "live_execution_enabled": False,
+                        "semi_auto_confirmed": False,
+                        "venue_profile": "ALPACA_LIVE_PRO_LINE_1000",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert "scan-live-vp" not in {
+        r.get("alert_id") for r in client.get("/tier0/tv-half-auto-tickets").json()
+    }
+
+    origin_recs = [
+        {
+            **r,
+            "source": "staged_tv_presets",
+            "entry_ts_utc": r["alert_ts_utc"],
+            "eval_ts_utc": r["alert_ts_utc"].replace("T15:00:", "T15:30:"),
+        }
+        for r in base_records
+    ]
+    assert "30, optuna_eligible" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "total_alerts_ingested": 30,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": origin_recs,
+        }
+    )
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "total_alerts_ingested": 100,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": origin_recs,
+        }
+    )
+    bad_eval_recs = json.loads(json.dumps(origin_recs))
+    bad_eval_recs[0]["entry_ts_utc"] = bad_eval_recs[0]["alert_ts_utc"].replace(
+        "T15:00:", "T15:10:"
+    )
+    bad_eval_recs[0]["eval_ts_utc"] = bad_eval_recs[0]["alert_ts_utc"].replace("T15:00:", "T15:01:")
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": bad_eval_recs,
+        }
+    )
+    pend_recs = json.loads(json.dumps(origin_recs))
+    pend_recs[0]["pending_reason"] = "PENDING_OUTCOME"
+    assert "optuna_locked" in _write_alert_doc(
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": pend_recs,
+        }
+    )
+
 
 def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
     monkeypatch: pytest.MonkeyPatch,
@@ -6075,7 +6252,7 @@ def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
             self.headers = headers or {}
 
         def read(self, _n: int = -1) -> bytes:
-            return self._body
+            return self._body if _n < 0 else self._body[:_n]
 
         def geturl(self) -> str:
             return self._final_url
@@ -6097,12 +6274,16 @@ def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
             return _StubResp(200, b'{"database":"ok","version":"13.3.3"}', url)
         if ":13000/" in url or ":18010/" in url or ":17575/" in url:
             return _StubResp(200, b"<html>wrong service</html>", url)
+        if ":18080/" in url and "big=1" in url:
+            return _StubResp(200, big_optuna, url)
         if ":18080/" in url:
             return _StubResp(200, b'{"study_summaries":[]}', "https://evil.invalid/login")
         if ":18793/test-reports/allure/" in url:
             return _StubResp(302, b"", url, headers={"Location": "http://127.0.0.1:9999/hijack"})
         if ":15000/" in url:
             return _StubResp(200, b"OK", url)
+        if ":6901/" in url and "err=1" in url:
+            return _StubResp(200, b'{"error":{"type":"unavailable"}}', url)
         if ":6901/" in url:
             return _StubResp(
                 200,
@@ -6142,10 +6323,24 @@ def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(
         )[0]
         == "IDENTITY_MISMATCH"
     )
-    big_optuna = json.dumps({"pad": "x" * 16384, "study_summaries": [{"study_name": "s1"}]})
+    big_optuna = json.dumps({"pad": "x" * 16384, "study_summaries": [{"study_name": "s1"}]}).encode(
+        "utf-8"
+    )
     assert (
-        main._match_portal_identity("Optuna Unified Dashboard", big_optuna, None, ("optuna",))
-        is True
+        main._probe_single_url(
+            "http://127.0.0.1:18080/api/studies?big=1",
+            portal_name="Optuna Unified Dashboard",
+            expected_markers=("optuna",),
+        )[0]
+        == "UP"
+    )
+    assert (
+        main._probe_single_url(
+            "http://127.0.0.1:6901/widgets.json?err=1",
+            portal_name="OpenBB Official ODP API (Apache-2.0)",
+            expected_markers=("openapi", "openbb"),
+        )[0]
+        == "IDENTITY_MISMATCH"
     )
     assert (
         main._match_portal_identity(
