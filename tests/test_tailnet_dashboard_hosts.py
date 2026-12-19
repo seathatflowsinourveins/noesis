@@ -401,11 +401,18 @@ def test_justfile_launchers_resolve_tailnet_host_via_cli_and_pass_overlays(tmp_p
     docker_shim.chmod(docker_shim.stat().st_mode | stat.S_IXUSR)
     (bin_dir / "python3").symlink_to(sys.executable)
 
+    fake_mountinfo = tmp_path / "mountinfo"
+    fake_mountinfo.write_text(
+        "22 1 8:16 / / rw,relatime - ext4 /dev/sdc rw\n",
+        encoding="utf-8",
+    )
+
     base_env = {
         "HOME": str(fake_home),
         "PATH": f"{bin_dir}:{os.environ['PATH']}",
         "TIER0_DATA_ROOT": str(fake_data),
         "TIER0_TAILSCALE_BIN": str(tailscale_shim),
+        "TIER0_MOUNTINFO_PATH": str(fake_mountinfo),
     }
 
     for recipe_name, rendered_override in (

@@ -4,9 +4,9 @@ severity: error
 message: Banned/self-built or crypto-only library import prohibited under Tier-0 Upstream-Only US Equities Charter.
 rule:
   any:
-    - { kind: import_statement, regex: '\b(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta)\b' }
-    - { kind: import_from_statement, regex: '^from\s+(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta)\b' }
-    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta|fastapi|starlette|httpx|httpx2|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh|uvicorn|quart|sanic|tornado|http\.server)(?:\..*)?$', stopBy: end } }]
+    - { all: [{ kind: import_statement }, { has: { kind: dotted_name, has: { kind: identifier, regex: '^(?:yfinance|quantstats|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|tradingview_screener|tvdatafeed|tradingview_scraper|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta)$', not: { follows: { kind: identifier, stopBy: end } } }, stopBy: end } }] }
+    - { all: [{ kind: import_from_statement }, { has: { field: module_name, kind: dotted_name, has: { kind: identifier, regex: '^(?:yfinance|quantstats|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|tradingview_screener|tvdatafeed|tradingview_scraper|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta)$', not: { follows: { kind: identifier, stopBy: end } } } } }] }
+    - all: [{ kind: call, regex: '(?:import_module|__import__)' }, { has: { kind: string_content, regex: '^(?:yfinance|quantstats|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|tradingview_screener|tvdatafeed|tradingview_scraper|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta|fastapi|starlette|httpx|httpx2|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh|uvicorn|quart|sanic|tornado|http\.server)(?:\..*)?$', stopBy: end } }]
 files: [src/**/*.py, scripts/**/*.py]
 ---
 id: no-live-broker-endpoint
@@ -110,60 +110,68 @@ severity: error
 message: Non-literal dynamic import prohibited under Tier-0 Upstream-Only Charter.
 rule: { any: [{ pattern: importlib.import_module($MOD) }, { pattern: $OBJ.import_module($MOD) }, { pattern: __import__($MOD) }, { pattern: $OBJ.__import__($MOD) }] }
 constraints: { MOD: { not: { kind: string } } }
-files: [src/**/*.py, scripts/**/*.py]
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-nonliteral-dynamic-import-kwarg
 language: python
 severity: error
 message: Keyword/unpacked dynamic import prohibited under Tier-0 Upstream-Only Charter.
 rule: { all: [{ kind: call, regex: '(?:import_module|__import__)\s*\(' }, { has: { any: [{ kind: list_splat }, { kind: dictionary_splat }, { kind: keyword_argument, regex: '^name\s*=' }], stopBy: end } }] }
-files: [src/**/*.py, scripts/**/*.py]
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-nonliteral-dynamic-import-alias
 language: python
 severity: error
 message: Aliased dynamic import call prohibited under Tier-0 Upstream-Only Charter.
 rule:
-  all:
-    - { pattern: $FN($$$ARGS) }
-    - inside: { kind: module, stopBy: end, has: { stopBy: end, any: [{ pattern: from importlib import import_module as $FN }, { pattern: from builtins import __import__ as $FN }, { pattern: $FN = importlib.import_module }, { pattern: $FN = __import__ }] } }
-files: [src/**/*.py, scripts/**/*.py]
+  any:
+    - { pattern: import_module($$$ARGS) }
+    - { pattern: __import__($$$ARGS) }
+    - { all: [{ kind: aliased_import }, { has: { field: name, kind: dotted_name, regex: '^(?:import_module|__import__)$' } }, { inside: { kind: import_from_statement, has: { field: module_name, kind: dotted_name, regex: '^(?:importlib|builtins)$' } } }] }
+    - { all: [{ kind: assignment }, { has: { field: right, any: [{ all: [{ kind: attribute }, { has: { field: object, kind: identifier, regex: '^importlib$' } }, { has: { field: attribute, kind: identifier, regex: '^import_module$' } }] }, { all: [{ kind: attribute }, { has: { field: object, kind: identifier, regex: '^builtins$' } }, { has: { field: attribute, kind: identifier, regex: '^__import__$' } }] }, { kind: identifier, regex: '^__import__$' }] } }] }
+  not:
+    any:
+      - { all: [{ kind: call }, { regex: '^(?:import_module|__import__)\(\s*["''][A-Za-z0-9_.]+["'']\s*\)$' }] }
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-nonliteral-getattr-dynamic-import
 language: python
 severity: error
 message: Non-literal getattr/__getattribute__ dynamic import prohibited under Tier-0 Upstream-Only Charter.
 rule: { kind: call, regex: '(?:getattr|__getattribute__)\s*\([^)]*(?:importlib|builtins|__builtins__|import_|__import|_module)[^)]*\)\s*\(' }
-files: [src/**/*.py, scripts/**/*.py]
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-nonliteral-getattr-alias-dynamic-import
 language: python
 severity: error
 message: Aliased getattr/__getattribute__/sys.modules dynamic import prohibited under Tier-0 Upstream-Only Charter.
-rule: { kind: assignment, regex: '=\s*(?:(?:builtins\.)?getattr|(?:object\.)?__getattribute__|[\w.]+\.__getattribute__|sys\.modules).*(?:import_|__import|_module|importlib)' }
-files: [src/**/*.py, scripts/**/*.py]
+rule:
+  all:
+    - { kind: assignment, regex: '=\s*(?:(?:builtins\.)?getattr|(?:object\.)?__getattribute__|[\w.]+\.__getattribute__|sys\.modules).*(?:import_|__import|_module|importlib)' }
+    - not: { all: [{ regex: '=\s*(?:builtins\.)?getattr\(\s*[\w.]+\s*,\s*["''][A-Za-z0-9_]*["'']\s*(?:,[^()]*)?\)$' }, { not: { regex: 'import|_module["'']|importlib|__builtins__|builtins\s*,' } }] }
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-banned-exec-eval-literal
 language: python
 severity: error
 message: Dynamic exec()/eval() containing banned library, dynamic import, or live broker endpoint prohibited.
-rule: { all: [{ kind: call, regex: '(?:^|\.|["''])(?:exec|eval)(?:["'']\s*\]|["'']\s*\))?\s*\(' }, { has: { kind: string_content, regex: '(?i)(?:\b(?:import|from)\s+(?:[^\n;]*?\b)?(?:yfinance|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|pybroker|pynecore|pandas_ta|fastapi|starlette|httpx|httpx2|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh)\b|__import__\s*\(|import_module\s*\(|api\.alpaca\.markets|(?:PORT\s*=\s*|:\s*)(?:4001|7496|8798|8796)\b|\bpaper(?:_trading|_mode)?\s*=\s*(?:False|0)\b)', stopBy: end } }] }
+rule: { all: [{ kind: call, regex: '(?:^|\.|["''])(?:exec|eval)(?:["'']\s*\]|["'']\s*\))?\s*\(' }, { has: { kind: string_content, regex: '(?i)(?:(?:^|[\r\n;])[ \t]*from[ \t]+(?:yfinance|quantstats|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|tradingview_screener|tvdatafeed|tradingview_scraper|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta|fastapi|starlette|httpx|httpx2|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh)(?:[ \t]*\.|[ \t]+import\b)|(?:^|[\r\n;])[ \t]*import[ \t]+(?:[A-Za-z_][A-Za-z0-9_.]*(?:[ \t]+as[ \t]+[A-Za-z_][A-Za-z0-9_]*)?[ \t]*,[ \t]*)*(?:yfinance|quantstats|backtrader|backtesting|mlfinlab|tcapy|vollib|py_vollib|abides|tradingview_ta|tradingview_screener|tvdatafeed|tradingview_scraper|pandas_datareader|talib|vectorbt|zipline|pypfopt|pyportfolioopt|riskfolio|alphalens|wandb|clearml|neptune|prefect|deepeval|streamlit|finrl|fingpt|rdagent|rd_agent|mkdocs|sktime|freqtrade|ccxt|hummingbot|jesse|pybroker|pynecore|pandas_ta|fastapi|starlette|httpx|httpx2|aiohttp|ib_async|requests|flask|dash|gradio|nicegui|panel|bokeh)(?:[ \t]*\.|[ \t]+as\b|[ \t]*,|[ \t]*;|[ \t]*#|[ \t]*[\r\n]|[ \t]*$)|__import__\s*\(|import_module\s*\(|api\.alpaca\.markets|(?:PORT\s*=\s*|:\s*)(?:4001|7496|8798|8796)\b|\bpaper(?:_trading|_mode)?\s*=\s*(?:False|0)\b)', stopBy: end } }] }
 files: [src/**/*.py, scripts/**/*.py]
 ---
 id: no-aliased-exec-eval
 language: python
 severity: error
-message: Aliased or reflected exec()/eval() prohibited in src/ and scripts/ under Tier-0 Upstream-Only Charter.
+message: Aliased or reflected exec()/eval() prohibited in src/, scripts/, and evals/ under Tier-0 Upstream-Only Charter.
 rule: { kind: assignment, regex: '=\s*(?:(?:(?:builtins|__builtins__)\.)?(?:exec|eval)|__builtins__\[["''](?:exec|eval)["'']\]|(?:builtins\.)?getattr\([^,]+,\s*["''](?:exec|eval)["'']\))$' }
-files: [src/**/*.py, scripts/**/*.py]
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-nonliteral-exec-eval
 language: python
 severity: error
-message: Non-literal exec()/eval() prohibited in src/ and scripts/ under Tier-0 Upstream-Only Charter.
+message: Non-literal exec()/eval() prohibited in src/, scripts/, and evals/ under Tier-0 Upstream-Only Charter.
 rule: { any: [{ pattern: exec($CODE) }, { pattern: eval($CODE) }, { pattern: builtins.exec($CODE) }, { pattern: builtins.eval($CODE) }] }
 constraints: { CODE: { any: [{ not: { kind: string } }, { has: { kind: interpolation } }] } }
-files: [src/**/*.py, scripts/**/*.py]
+files: [src/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-risk-engine-bypass
 language: python
@@ -184,7 +192,7 @@ language: python
 severity: error
 message: Hardcoded live_execution_enabled=True or paper_live_deployed=True is prohibited.
 rule: { any: [{ pattern: live_execution_enabled = True }, { pattern: 'live_execution_enabled: bool = True' }, { pattern: paper_live_deployed = True }, { pattern: 'paper_live_deployed: bool = True' }] }
-files: [src/tier0_sota/**/*.py, scripts/**/*.py]
+files: [src/tier0_sota/**/*.py, scripts/**/*.py, evals/**/*.py]
 ---
 id: no-custom-shadow-engine-wrapper-class
 language: python
