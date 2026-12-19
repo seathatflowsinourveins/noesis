@@ -1188,18 +1188,63 @@ def validate_clean_sota_harness(
             f"only_up={sorted(up_fw - st_fw)} only_starred={sorted(st_fw - up_fw)}"
         )
 
-    fw_tokens = {r.lower() for r in up_fw} | {_normalize_pkg_token(r) for r in up_fw}
+    audit_doc = starred.get("dec2026_grand_reset_adr0060_audit", {})
+    spdx_excluded_slugs = set(up_fw)
+    for entry in starred.get("rejected_frontier_candidates", []):
+        if "excluded_spdx" in str(entry.get("decision", "")):
+            slug = str(entry.get("slug", "")).strip()
+            if slug:
+                spdx_excluded_slugs.add(slug)
+    if isinstance(audit_doc, dict):
+        for raw_slug in audit_doc.get("spdx_firewall_exclusions_added", []):
+            slug = str(raw_slug).strip()
+            if slug:
+                spdx_excluded_slugs.add(slug)
+    fw_tokens = {r.lower() for r in spdx_excluded_slugs} | {
+        _normalize_pkg_token(r) for r in spdx_excluded_slugs
+    }
     for layer_key, layer_doc in starred["active_winners_by_layer"].items():
         for w in layer_doc.get("winners", []):
             if str(w).strip().lower() in fw_tokens or _normalize_pkg_token(str(w)) in fw_tokens:
                 raise ValueError(f"SOTA_STARRED active {layer_key} includes firewalled {w!r}")
             if _normalize_pkg_token(str(w)) == "pre-commit":
                 raise ValueError(f"SOTA_STARRED active {layer_key} includes overlapping pre-commit")
+    allowed_osi_spdx = {
+        "MIT",
+        "Apache-2.0",
+        "BSD-2-Clause",
+        "BSD-3-Clause",
+        "ISC",
+        "MPL-2.0",
+        "PSF-2.0",
+        "NCSA",
+        "Zlib",
+        "MIT OR Apache-2.0",
+    }
+
+    def _assert_slug_not_firewalled(raw_slug: str, context: str) -> None:
+        pkg = raw_slug.split("/", 1)[-1]
+        for token in (
+            raw_slug.lower(),
+            pkg.lower(),
+            _normalize_pkg_token(raw_slug),
+            _normalize_pkg_token(pkg),
+        ):
+            if token in fw_tokens:
+                raise ValueError(f"SOTA_STARRED {context} includes firewalled {raw_slug!r}")
+
     for layer_key, layer_doc in starred["earned_trigger_frontier_l11_to_l15"].items():
         for cand in layer_doc.get("candidates", []):
-            slug = str(cand.get("slug", ""))
-            if slug.lower() in fw_tokens or _normalize_pkg_token(slug) in fw_tokens:
-                raise ValueError(f"SOTA_STARRED frontier {layer_key} includes firewalled {slug!r}")
+            _assert_slug_not_firewalled(str(cand.get("slug", "")), f"frontier {layer_key}")
+        for raw_slug in layer_doc.get("unadmitted_watch_candidates", []):
+            _assert_slug_not_firewalled(str(raw_slug), f"watch {layer_key}")
+    if isinstance(audit_doc, dict):
+        for watch in audit_doc.get("earned_trigger_watches", []):
+            slug = str(watch.get("slug", ""))
+            _assert_slug_not_firewalled(slug, "adr0060_audit")
+            spdx = str(watch.get("spdx", "")).strip()
+            if spdx not in allowed_osi_spdx:
+                raise ValueError(f"SOTA_STARRED adr0060_audit {slug!r} has non-OSI SPDX {spdx!r}")
 
     # Verify 100% of src/tier0_sota/**/*.py is mapped in upstream-map.toml [files.*]
     mapped_files = set(upstream_doc.get("files", {}).keys())
