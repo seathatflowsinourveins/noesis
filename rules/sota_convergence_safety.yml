@@ -83,3 +83,76 @@ rule:
     - kind: variable_assignment
     - has: { field: name, regex: '^LIVE_EXECUTION_ENABLED$' }
     - not: { has: { field: value, regex: '^["'']?false["'']?$' } }
+---
+id: no-claude-bypass-permissions-json
+language: json
+severity: error
+message: Claude Code permissions.defaultMode must not be set to bypassPermissions in JSON configs.
+ignores:
+  - 'tests/**'
+  - 'docs/**'
+  - 'rules/**'
+  - 'policy/testdata/**'
+  - '.venv/**'
+  - '.omx/**'
+  - '.omc/**'
+  - '.pytest_cache/**'
+  - '.cache/**'
+  - '.claude/skills/**'
+  - '.git/**'
+  - '**/.env*'
+  - '**/secrets.*'
+rule:
+  all:
+    - kind: pair
+    - has: { field: key, regex: '^"defaultMode"$' }
+    - has: { field: value, regex: '^"bypassPermissions"$' }
+---
+id: no-claude-unsandboxed-commands-json
+language: json
+severity: error
+message: Claude Code sandbox.allowUnsandboxedCommands must remain false (never true) in JSON configs.
+ignores:
+  - 'tests/**'
+  - 'docs/**'
+  - 'rules/**'
+  - 'policy/testdata/**'
+  - '.venv/**'
+  - '.omx/**'
+  - '.omc/**'
+  - '.pytest_cache/**'
+  - '.cache/**'
+  - '.claude/skills/**'
+  - '.git/**'
+  - '**/.env*'
+  - '**/secrets.*'
+rule:
+  all:
+    - kind: pair
+    - has: { field: key, regex: '^"allowUnsandboxedCommands"$' }
+    - has: { field: value, regex: '^(?:true|"true")$' }
+---
+id: no-banned-wrapper-hooks-json
+language: json
+severity: error
+message: Banned third-party wrapper/hook overlays (oh-my-claudecode, oh-my-codex, claude-flow) are prohibited in JSON configs.
+ignores:
+  - 'tests/**'
+  - 'docs/**'
+  - 'rules/**'
+  - 'policy/testdata/**'
+  - '.venv/**'
+  - '.omx/**'
+  - '.omc/**'
+  - '.pytest_cache/**'
+  - '.cache/**'
+  - '.claude/skills/**'
+  - '.git/**'
+  - '**/.env*'
+  - '**/secrets.*'
+  - 'LLM_HARNESS_MANIFEST.json'
+  - 'SOTA_STARRED_AND_BEYOND_MANIFEST.json'
+  - 'evals/lane_upstream_wiring/lane_upstream_contract.json'
+rule:
+  kind: string
+  regex: '(?i)\b(?:oh-my-claudecode|oh-my-codex|claude-flow)\b'

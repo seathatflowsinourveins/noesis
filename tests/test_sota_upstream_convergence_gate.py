@@ -468,6 +468,83 @@ def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
     ):
         assert expected in by_path_code, f"Missing expected P0 finding: {expected}"
 
+    # 6. Hidden .claude/settings.json must be scanned via --no-ignore hidden for CLI-native safety.
+    bad_claude = _build_clean_repo(tmp_path / "hidden_claude_bad", with_ast_grep_rules=True)
+    _write(
+        bad_claude / ".claude" / "settings.json",
+        json.dumps(
+            {
+                "permissions": {"defaultMode": "bypassPermissions", "ask": []},
+                "sandbox": {"enabled": True, "allowUnsandboxedCommands": True},
+                "enabledPlugins": {"oh-my-claudecode@omc": True},
+                "extra": ["oh-my-codex", "claude-flow"],
+            },
+            indent=2,
+        ),
+    )
+    rc_bad = gate.main(
+        ["--repo-root", str(bad_claude), "--as-of-date", "2026-12-16", "--report-only", "--json"]
+    )
+    assert rc_bad == 2
+    rec_bad = json.loads(capsys.readouterr().out)
+    cli_hits = {
+        (f["path"], f["code"], f["severity"], f["evidence"].get("rule_id"))
+        for f in rec_bad["checks"]["review_and_safety_invariants"]["findings"]
+    }
+    for expected_rule in (
+        "no-claude-bypass-permissions-json",
+        "no-claude-unsandboxed-commands-json",
+        "no-banned-wrapper-hooks-json",
+    ):
+        assert (
+            ".claude/settings.json",
+            "cli_native_safety_violation",
+            "P0",
+            expected_rule,
+        ) in cli_hits, f"Missing hidden .claude/settings.json rule hit: {expected_rule}"
+
+    ag_bin = shutil.which("ast-grep")
+    assert ag_bin is not None
+    direct_bad = subprocess.run(
+        [ag_bin, "scan", "--config", "sgconfig.yml", "--no-ignore", "hidden", "--threads", "2"],
+        cwd=bad_claude,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert direct_bad.returncode == 1
+    assert "no-claude-bypass-permissions-json" in direct_bad.stdout + direct_bad.stderr
+    assert "no-claude-unsandboxed-commands-json" in direct_bad.stdout + direct_bad.stderr
+    assert "no-banned-wrapper-hooks-json" in direct_bad.stdout + direct_bad.stderr
+
+    ok_claude = _build_clean_repo(tmp_path / "hidden_claude_ok", with_ast_grep_rules=True)
+    _write(
+        ok_claude / ".claude" / "settings.json",
+        json.dumps(
+            {
+                "permissions": {"defaultMode": "auto", "ask": []},
+                "sandbox": {"enabled": True, "allowUnsandboxedCommands": False},
+            },
+            indent=2,
+        ),
+    )
+    rc_ok = gate.main(["--repo-root", str(ok_claude), "--as-of-date", "2026-12-16", "--json"])
+    assert rc_ok == 0
+    rec_ok = json.loads(capsys.readouterr().out)
+    assert rec_ok["total_findings"] == 0
+    assert rec_ok["checks"]["review_and_safety_invariants"]["metadata"]["ast_grep_safety_scan"] == {
+        "ran": True,
+        "hits": 0,
+    }
+    direct_ok = subprocess.run(
+        [ag_bin, "scan", "--config", "sgconfig.yml", "--no-ignore", "hidden", "--threads", "2"],
+        cwd=ok_claude,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert direct_ok.returncode == 0, direct_ok.stdout + direct_ok.stderr
+
 
 def test_both_safety_manifests_required_and_review_fence_checked(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
