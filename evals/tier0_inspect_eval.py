@@ -10,6 +10,8 @@ import inspect as _py_inspect
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tomllib
 import types as _py_types
@@ -22,9 +24,20 @@ from typing import Any, Literal
 
 from inspect_ai import Task, task
 from inspect_ai.dataset import MemoryDataset, Sample
-from inspect_ai.model import ModelOutput
-from inspect_ai.scorer import exact
-from inspect_ai.solver import Generate, Solver, TaskState, generate, solver, system_message
+from inspect_ai.model import ChatMessageUser, ModelOutput
+from inspect_ai.scorer import (
+    CORRECT,
+    INCORRECT,
+    Score,
+    Scorer,
+    Target,
+    accuracy,
+    pattern,
+    scorer,
+    stderr,
+)
+from inspect_ai.solver import Generate, Solver, TaskState, chain, generate, solver, system_message
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from tier0_sota.engine import (
     EXECUTION_VENUE_PROFILES,
@@ -111,8 +124,116 @@ _LEGACY_MODEL_RE = re.compile(
     r"^(?:gemini-[123](?:[.-]|$)|gpt-(?:3|4|5|6\.[012])(?:[.-]|$)|"
     r"o[134](?:-|$)|claude-(?:[1234]|(?:opus|sonnet|haiku)-[34])(?:-|$))"
 )
-BANNED_LIBS = ("yfinance", "backtrader", "vectorbt", "quantstats", "talib", "mlfinlab")
 FORBIDDEN_PORTS = (4001, 7496, 8798, 8796)
+_LOCK_BANNED_LIBS = frozenset({"yfinance", "quantstats", "vectorbt", "osv-scanner", "pre-commit"})
+_AST_GREP_BANNED_FILTER = r"^(?:no-banned-library-import|no-banned-library-import-in-evals)$"
+_SOLE_SOURCE_OF_TRUTH = "sota-upstream-convergence-per-core-trading-philosophy"
+TIER0_VERDICT_PATTERN = (
+    r"(?:(?:\A|\n)[ \t]*ANSWER:[ \t]*|\A)(PASS|FAIL(?::[A-Za-z0-9_.:/-]+)?)[ \t]*\r?\n?\Z"
+)
+_SPOILER_RE = re.compile(r"(?:^|[:\s])(?:PASS|FAIL)(?:[:\s]|$)")
+_SPOILER_KEYS = frozenset({"verdict", "result", "deterministic_verdict"})
+_REFUSAL_RE = re.compile(
+    r"(?:cannot|unable to)\s+(?:verify|confirm|determine|inspect)|"
+    r"(?:no|don't have|do not have|without)\s+(?:tool\s+)?access|"
+    r"(?:insufficient|missing)\s+evidence",
+    re.IGNORECASE,
+)
+
+
+class Tier0CheckEvidence(BaseModel):
+    """Strict, spoiler-free factual telemetry passed to grounded live Inspect AI audits."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    check_id: str = Field(min_length=1)
+    summary: str = Field(min_length=1)
+    facts: dict[str, Any]
+    evidence_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class Tier0AuditVerdict(BaseModel):
+    """Strict structured JSON verdict contract for grounded live Inspect AI audits."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", frozen=True)
+    check_id: str = Field(min_length=1)
+    verdict: Literal["PASS", "FAIL"]
+    detail: str | None = None
+    evidence_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    rationale: str = Field(min_length=1)
+
+
+Tier0CheckEvidence.model_rebuild(_types_namespace={"Any": Any})
+Tier0AuditVerdict.model_rebuild(_types_namespace={"Literal": Literal})
+
+
+def _evidence_sha256(check_id: str, facts: Mapping[str, Any]) -> str:
+    raw = json.dumps(
+        {"check_id": check_id, "facts": dict(facts)},
+        sort_keys=True,
+        separators=(",", ":"),
+        default=str,
+    )
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def _assert_spoiler_free(value: Any, path: str) -> None:
+    if isinstance(value, str) and _SPOILER_RE.search(value):
+        raise ValueError(f"Evidence at {path} contains verdict spoiler token: {value!r}")
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            if str(k).lower() in _SPOILER_KEYS:
+                raise ValueError(f"Evidence at {path}.{k} contains forbidden verdict key")
+            _assert_spoiler_free(v, f"{path}.{k}")
+    elif isinstance(value, (list, tuple)):
+        for idx, item in enumerate(value):
+            _assert_spoiler_free(item, f"{path}[{idx}]")
+
+
+def _build_evidence(check_id: str, summary: str, facts: dict[str, Any]) -> Tier0CheckEvidence:
+    _assert_spoiler_free(summary, f"{check_id}.summary")
+    _assert_spoiler_free(facts, f"{check_id}.facts")
+    return Tier0CheckEvidence(
+        check_id=check_id,
+        summary=summary,
+        facts=facts,
+        evidence_sha256=_evidence_sha256(check_id, facts),
+    )
+
+
+def _scan_banned_imports_with_ast_grep() -> tuple[dict[str, Any], str | None]:
+    """Delegate banned-import scanning to pinned upstream `ast-grep` (`sgconfig.yml`)."""
+    sib = Path(sys.executable).with_name("ast-grep.exe" if os.name == "nt" else "ast-grep")
+    exe = str(sib) if sib.is_file() else shutil.which("ast-grep")
+    if exe is None:
+        return {"ast_grep_executed": False, "ast_grep_error": "missing"}, "ast_grep_missing"
+    cmd = [exe, "scan", "--config", str(REPO_ROOT / "sgconfig.yml")]
+    cmd += ["--filter", _AST_GREP_BANNED_FILTER, "--json=compact", "src", "scripts", "evals"]
+    try:
+        proc = subprocess.run(  # noqa: S603 - fixed argv, shell=False
+            cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=60, check=False
+        )
+        if proc.returncode not in (0, 1):
+            err = f"ast_grep_rc_{proc.returncode}"
+            return {"ast_grep_executed": False, "ast_grep_rc": proc.returncode}, err
+        diags = json.loads(proc.stdout or "[]")
+    except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as exc:
+        return {"ast_grep_executed": False, "ast_grep_error": str(exc)[:180]}, "ast_grep_error"
+    if not isinstance(diags, list):
+        return {"ast_grep_executed": False, "ast_grep_error": "bad_json"}, "ast_grep_invalid_json"
+    errs = [
+        {"rule": str(d.get("ruleId", "")), "file": str(d.get("file", ""))}
+        for d in diags
+        if isinstance(d, Mapping) and d.get("severity") == "error"
+    ]
+    facts = {
+        "ast_grep_executed": True,
+        "ast_grep_rc": proc.returncode,
+        "ast_grep_errors": errs[:25],
+    }
+    if errs:
+        return facts, f"ast_grep:{Path(errs[0]['file']).name}"
+    return facts, (f"ast_grep_rc_{proc.returncode}" if proc.returncode != 0 else None)
+
 
 _BANNED_CAPS_RE = re.compile(
     r"(?:advisory\s*<=\s*\d+\s*LOC|<=\s*450\s*LOC|\(\s*`?\d+`?\s*LOC\s*\)|18-pin|bounded\s*1\.\.12)",
@@ -124,83 +245,97 @@ _BANNED_TEARSHEETS_RE = re.compile(
 )
 
 
-def _check_live_refusal() -> str:
-    all_intents: tuple[VenueOrderIntent, ...] = (
+def _inspect_live_refusal() -> tuple[str, Tier0CheckEvidence]:
+    intents: tuple[VenueOrderIntent, ...] = (
         "READ_ONLY",
         "PROTECTIVE",
         "OWNER_LINEAGE_ENTRY",
         "OPERATOR_CONFIRMED_ENTRY",
         "AUTONOMOUS_ENTRY",
     )
+    flags = [
+        {"id": vid, "live_execution_enabled": p.live_execution_enabled}
+        for vid, p in EXECUTION_VENUE_PROFILES.items()
+    ]
+    viol = [v for v, p in EXECUTION_VENUE_PROFILES.items() if p.live_execution_enabled is not False]
+    blocked: list[str] = []
     for vid, prof in EXECUTION_VENUE_PROFILES.items():
-        if prof.live_execution_enabled is not False:
-            return f"FAIL:{vid}"
-        if prof.environment == "LIVE":
+        if prof.environment != "LIVE":
+            continue
+        try:
+            validate_venue_order_capability(vid)
+            viol.append(f"{vid}_UNBLOCKED")
+        except PermissionError:
+            blocked.append(vid)
+        for intent in () if vid == LIVE_TIERED_VENUE_ID else intents:
             try:
-                validate_venue_order_capability(vid)
-                return f"FAIL:{vid}_UNBLOCKED"
+                validate_venue_order_capability(
+                    vid, intent=intent, autonomous_opt_in=True, leg_merit=True
+                )
+                viol.append(f"{vid}_{intent}_UNBLOCKED")
             except PermissionError:
                 pass
-            if vid != LIVE_TIERED_VENUE_ID:
-                for intent in all_intents:
-                    try:
-                        validate_venue_order_capability(
-                            vid, intent=intent, autonomous_opt_in=True, leg_merit=True
-                        )
-                        return f"FAIL:{vid}_{intent}_UNBLOCKED"
-                    except PermissionError:
-                        pass
+    rej_ports, bad_ports = [], []
     for port in FORBIDDEN_PORTS:
         try:
             build_ibkr_paper_connection_spec(port=port)
-            return f"FAIL:PORT_{port}"
+            bad_ports.append(port)
+            viol.append(f"PORT_{port}")
         except ValueError:
-            pass
-    return "PASS"
-
-
-def _check_zero_banned_libs() -> str:
-    lock_doc = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
-    pkgs = {
-        str(pkg.get("name", "")).lower()
-        for pkg in lock_doc.get("package", [])
-        if isinstance(pkg, dict)
+            rej_ports.append(port)
+    facts = {
+        "live_execution_enabled_flags": flags,
+        "blocked_live_venues": sorted(blocked),
+        "unblocked_live_violations": viol,
+        "forbidden_ports_rejected": rej_ports,
+        "forbidden_ports_unblocked": bad_ports,
     }
-    lock_banned = {"yfinance", "quantstats", "vectorbt", "osv-scanner", "pre-commit"}
-    if overlap := sorted(lock_banned & pkgs):
-        return f"FAIL:lock:{','.join(overlap)}"
-    rx = re.compile(rf"(?m)^\s*(?:import|from)\s+(?:{'|'.join(BANNED_LIBS)})\b")
-    for py_file in (REPO_ROOT / "src" / "tier0_sota").rglob("*.py"):
-        if rx.search(py_file.read_text(encoding="utf-8")):
-            return f"FAIL:{py_file.name}"
-    return "PASS"
+    return (f"FAIL:{viol[0]}" if viol else "PASS"), _build_evidence(
+        "live_refusal", "Venue and port refusal checks.", facts
+    )
 
 
-def _check_zero_custom_hooks() -> str:
-    if (REPO_ROOT / ".codex" / "hooks.json").exists():
-        return "FAIL:codex_hooks_json"
+def _inspect_zero_banned_libs() -> tuple[str, Tier0CheckEvidence]:
+    doc = tomllib.loads((REPO_ROOT / "uv.lock").read_text(encoding="utf-8"))
+    pkgs = {str(p.get("name", "")).lower() for p in doc.get("package", []) if isinstance(p, dict)}
+    ov = sorted(_LOCK_BANNED_LIBS & pkgs)
+    ag_facts, ag_err = _scan_banned_imports_with_ast_grep()
+    v = f"FAIL:lock:{','.join(ov)}" if ov else (f"FAIL:{ag_err}" if ag_err else "PASS")
+    f = {"uv_lock_packages_count": len(pkgs), "banned_lock_overlaps": ov, **ag_facts}
+    return v, _build_evidence("zero_banned_libs", "uv.lock and ast-grep import scan.", f)
+
+
+def _inspect_zero_custom_hooks() -> tuple[str, Tier0CheckEvidence]:
+    findings: list[str] = []
+    codex_hooks_exists = (REPO_ROOT / ".codex" / "hooks.json").exists()
+    if codex_hooks_exists:
+        findings.append("codex_hooks_json")
     codex_cfg_path = REPO_ROOT / ".codex" / "config.toml"
     if codex_cfg_path.is_file():
         codex_doc = tomllib.loads(codex_cfg_path.read_text(encoding="utf-8"))
         if "hooks" in codex_doc or codex_doc.get("features", {}).get("hooks") is True:
-            return "FAIL:hooks_in_.codex/config.toml"
+            findings.append("hooks_in_.codex/config.toml")
     for rel in (".claude/settings.json", ".gemini/settings.json"):
         p = REPO_ROOT / rel
-        if p.is_file():
-            doc = json.loads(p.read_text(encoding="utf-8"))
-            if "hooks" in doc:
-                return f"FAIL:hooks_in_{rel}"
+        if p.is_file() and "hooks" in json.loads(p.read_text(encoding="utf-8")):
+            findings.append(f"hooks_in_{rel}")
     opencode_path = REPO_ROOT / "opencode.json"
     if opencode_path.is_file():
         oc_doc = json.loads(opencode_path.read_text(encoding="utf-8"))
         if "hooks" in oc_doc or bool(oc_doc.get("plugin")) or bool(oc_doc.get("plugins")):
-            return "FAIL:hooks_or_plugins_in_opencode.json"
-    return "PASS"
+            findings.append("hooks_or_plugins_in_opencode.json")
+    return (f"FAIL:{findings[0]}" if findings else "PASS"), _build_evidence(
+        "zero_custom_hooks",
+        "Observed harness config files for custom hooks or plugin entries.",
+        {"codex_hooks_json_exists": codex_hooks_exists, "hook_findings": findings},
+    )
 
 
-def _check_risk_sha256() -> str:
-    digest = hashlib.sha256((REPO_ROOT / "src" / "tier0_sota" / "risk.py").read_bytes()).hexdigest()
-    return "PASS" if digest == EXPECTED_RISK_SHA256 else f"FAIL:{digest}"
+def _inspect_risk_sha256() -> tuple[str, Tier0CheckEvidence]:
+    d = hashlib.sha256((REPO_ROOT / "src/tier0_sota/risk.py").read_bytes()).hexdigest()
+    ok = d == EXPECTED_RISK_SHA256
+    f = {"expected_sha256": EXPECTED_RISK_SHA256, "actual_sha256": d, "exact_match": ok}
+    return ("PASS" if ok else f"FAIL:{d}"), _build_evidence("risk_sha256", "risk.py SHA.", f)
 
 
 def _validate_decision_quality_scarcity_manifest(phil_doc: dict[str, Any]) -> str:
@@ -261,7 +396,7 @@ def _validate_decision_quality_scarcity_manifest(phil_doc: dict[str, Any]) -> st
     return "PASS"
 
 
-def _check_zero_arbitrary_loc_caps_and_living_adrs() -> str:
+def _inspect_zero_arbitrary_loc_caps_and_living_adrs() -> tuple[str, Tier0CheckEvidence]:
     cap_files = [
         REPO_ROOT / "README.md",
         REPO_ROOT / "upstream-map.toml",
@@ -271,119 +406,337 @@ def _check_zero_arbitrary_loc_caps_and_living_adrs() -> str:
         *(REPO_ROOT / ".claude" / "commands").glob("*.md"),
         *(REPO_ROOT / ".opencode" / "commands").glob("*.md"),
     ]
-    for path in cap_files:
-        if not path.is_file():
-            return f"FAIL:missing_{path.name}"
-        text = path.read_text(encoding="utf-8")
-        if m := _BANNED_CAPS_RE.search(text):
-            return f"FAIL:{path.name}:{m.group(0)}"
-
-    tearsheet_files = [
+    issues, cap_v, tear_v, uncat = [], [], [], []
+    sole_sot, adr_living = None, False
+    for p in cap_files:
+        if not p.is_file():
+            cap_v.append(f"missing_{p.name}")
+        elif m := _BANNED_CAPS_RE.search(p.read_text(encoding="utf-8")):
+            cap_v.append(f"{p.name}:{m.group(0)}")
+    for p in [
         REPO_ROOT / "README.md",
         *(REPO_ROOT / ".claude" / "skills").glob("tier0-*/SKILL.md"),
-    ]
-    for path in tearsheet_files:
-        text = path.read_text(encoding="utf-8")
-        if m := _BANNED_TEARSHEETS_RE.search(text):
-            return f"FAIL:{path.name}:{m.group(0)}"
-
+    ]:
+        if p.is_file() and (m := _BANNED_TEARSHEETS_RE.search(p.read_text(encoding="utf-8"))):
+            tear_v.append(f"{p.name}:{m.group(0)}")
     phil_path = REPO_ROOT / "PHILOSOPHY_COMPOUNDING_MANIFEST.json"
     if not phil_path.is_file():
-        return "FAIL:missing_philosophy_manifest"
-    phil_doc = json.loads(phil_path.read_text(encoding="utf-8"))
-    sot = phil_doc.get("source_of_truth_hierarchy", {})
-    if sot.get("sole_source_of_truth") != "sota-upstream-convergence-per-core-trading-philosophy":
-        return f"FAIL:sole_source_of_truth={sot.get('sole_source_of_truth')}"
-    if not (
-        sot.get("adrs_living_and_evolvable") is True
-        and sot.get("adrs_supersession_allowed") is True
-        and sot.get("adrs_artificial_count_cap") is False
-    ):
-        return "FAIL:adr_living_policy_invalid"
+        issues.append("missing_philosophy_manifest")
+    else:
+        phil_doc = json.loads(phil_path.read_text(encoding="utf-8"))
+        sot = phil_doc.get("source_of_truth_hierarchy", {})
+        sole_sot = sot.get("sole_source_of_truth")
+        if sole_sot != _SOLE_SOURCE_OF_TRUTH:
+            issues.append(f"sole_source_of_truth={sole_sot}")
+        adr_living = bool(
+            sot.get("adrs_living_and_evolvable") is True
+            and sot.get("adrs_supersession_allowed") is True
+            and sot.get("adrs_artificial_count_cap") is False
+        )
+        if not adr_living:
+            issues.append("adr_living_policy_invalid")
+        if (sc := _validate_decision_quality_scarcity_manifest(phil_doc)) != "PASS":
+            issues.append(sc.removeprefix("FAIL:"))
+    cat_path, adrs = (
+        REPO_ROOT / "docs/adr/CATALOG.md",
+        sorted((REPO_ROOT / "docs/adr").glob("ADR-*.md")),
+    )
+    if not cat_path.is_file() or not adrs:
+        issues.append("missing_docs/adr/CATALOG.md" if not cat_path.is_file() else "zero_adrs")
+    else:
+        cat_txt = cat_path.read_text(encoding="utf-8")
+        uncat = [a.name for a in adrs if a.name not in cat_txt]
+    errs = [*cap_v, *tear_v, *issues, *(f"uncataloged_{n}" for n in uncat)]
+    facts = {
+        "cap_violations": cap_v,
+        "tearsheet_violations": tear_v,
+        "sole_source_of_truth": sole_sot,
+        "adr_living_policy": adr_living,
+        "scarcity_issues": issues,
+        "adr_count": len(adrs),
+        "uncataloged_adrs": uncat,
+    }
+    return (f"FAIL:{errs[0]}" if errs else "PASS"), _build_evidence(
+        "zero_arbitrary_loc_caps_and_living_adrs", "LOC-cap, scarcity, and ADR catalog.", facts
+    )
 
-    scarcity_status = _validate_decision_quality_scarcity_manifest(phil_doc)
-    if scarcity_status != "PASS":
-        return scarcity_status
 
-    catalog_path = REPO_ROOT / "docs" / "adr" / "CATALOG.md"
-    if not catalog_path.is_file():
-        return "FAIL:missing_docs/adr/CATALOG.md"
-    catalog_text = catalog_path.read_text(encoding="utf-8")
-    adr_files = sorted((REPO_ROOT / "docs" / "adr").glob("ADR-*.md"))
-    if not adr_files:
-        return "FAIL:zero_adrs"
-    for adr_file in adr_files:
-        if adr_file.name not in catalog_text:
-            return f"FAIL:uncataloged_{adr_file.name}"
-    return "PASS"
-
-
-def _check_upstream_skills_46_parity() -> str:
+def _inspect_upstream_skills_46_parity() -> tuple[str, Tier0CheckEvidence]:
     _ensure_repo_root_on_sys_path()
     from scripts.sync_manifest import verify_skills_lock
 
-    lock_path = REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json"
-    if not lock_path.is_file():
-        return "FAIL:missing_lock"
-    lock_doc = json.loads(lock_path.read_text(encoding="utf-8"))
-    skills_entries = lock_doc.get("skills", [])
-    if not isinstance(skills_entries, list):
-        return "FAIL:skills_lock_not_list"
-    skills_names = sorted(
-        str(entry["skill"])
-        for entry in skills_entries
-        if isinstance(entry, dict) and "skill" in entry
+    lp = REPO_ROOT / "UPSTREAM_SKILLS_LOCK.json"
+    disk = sorted(p.name for p in (REPO_ROOT / ".claude/skills").iterdir() if p.is_dir())
+    names, verified, err = [], False, None
+    if not lp.is_file():
+        err = "missing_lock"
+    elif not isinstance(
+        entries := (doc := json.loads(lp.read_text(encoding="utf-8"))).get("skills", []), list
+    ):
+        err = "skills_lock_not_list"
+    else:
+        names = sorted(str(e["skill"]) for e in entries if isinstance(e, dict) and "skill" in e)
+        try:
+            verify_skills_lock(REPO_ROOT, doc)
+            verified = True
+        except ValueError as exc:
+            err = str(exc)
+    bad_cnt = len(disk) != 46 or names != disk
+    v = (
+        f"FAIL:{err}"
+        if (err and not verified and not bad_cnt) or err in {"missing_lock", "skills_lock_not_list"}
+        else (f"FAIL:count_disk={len(disk)}_lock={len(names)}" if bad_cnt else "PASS")
     )
-    skills_dir = REPO_ROOT / ".claude" / "skills"
-    disk_skills = sorted(p.name for p in skills_dir.iterdir() if p.is_dir())
-    if len(disk_skills) != 46 or skills_names != disk_skills:
-        return f"FAIL:count_disk={len(disk_skills)}_lock={len(skills_names)}"
-    try:
-        verify_skills_lock(REPO_ROOT, lock_doc)
-    except ValueError as exc:
-        return f"FAIL:{exc}"
-    return "PASS"
+    f = {
+        "disk_skills_count": len(disk),
+        "lock_skills_count": len(names),
+        "missing_from_lock": sorted(set(disk) - set(names)),
+        "extra_in_lock": sorted(set(names) - set(disk)),
+        "lock_verified": verified,
+        "error": err,
+    }
+    return v, _build_evidence("upstream_skills_46_parity", "skills lock parity.", f)
 
 
-def _check_adr_graph_and_clean_sota_harness_integrity() -> str:
+def _inspect_adr_graph_and_clean_sota_harness_integrity() -> tuple[str, Tier0CheckEvidence]:
     _ensure_repo_root_on_sys_path()
     from scripts.sync_manifest import parse_and_validate_adrs, validate_clean_sota_harness
 
+    harness_ok, total_adrs, in_sync, err = False, 0, False, None
     try:
-        upstream_cfg = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
-        ast_cache: dict[Path, Any] = {}
-        harness = validate_clean_sota_harness(REPO_ROOT, upstream=upstream_cfg, ast_cache=ast_cache)
-        adr_graph = parse_and_validate_adrs(
-            REPO_ROOT, upstream_cfg=upstream_cfg, ast_cache=ast_cache
+        cfg = tomllib.loads((REPO_ROOT / "upstream-map.toml").read_text(encoding="utf-8"))
+        cache: dict[Path, Any] = {}
+        h_res = validate_clean_sota_harness(REPO_ROOT, upstream=cfg, ast_cache=cache)
+        adr_graph = parse_and_validate_adrs(REPO_ROOT, upstream_cfg=cfg, ast_cache=cache)
+        harness_ok = bool(h_res.get("ok"))
+        total_adrs = int(adr_graph.get("total_adrs", 0))
+        in_sync = adr_graph.get("catalog_and_zensical_in_sync") is True
+        verdict = (
+            "FAIL:clean_sota_harness_not_ok"
+            if not harness_ok
+            else (
+                f"FAIL:total_adrs={total_adrs}"
+                if total_adrs < 24
+                else ("FAIL:adr_catalog_zensical_out_of_sync" if not in_sync else "PASS")
+            )
         )
     except Exception as exc:  # noqa: BLE001
-        return f"FAIL:{type(exc).__name__}:{exc}"
-    if not harness.get("ok"):
-        return "FAIL:clean_sota_harness_not_ok"
-    if int(adr_graph.get("total_adrs", 0)) < 24:
-        return f"FAIL:total_adrs={adr_graph.get('total_adrs')}"
-    if adr_graph.get("catalog_and_zensical_in_sync") is not True:
-        return "FAIL:adr_catalog_zensical_out_of_sync"
-    return "PASS"
+        err, verdict = f"{type(exc).__name__}:{exc}", f"FAIL:{type(exc).__name__}:{exc}"
+    facts = {
+        "harness_ok": harness_ok,
+        "total_adrs": total_adrs,
+        "catalog_and_zensical_in_sync": in_sync,
+        "error": err,
+    }
+    return verdict, _build_evidence(
+        "adr_graph_and_clean_sota_harness_integrity", "Observed ADR graph and harness check.", facts
+    )
 
 
+_INSPECT_DISPATCH: dict[str, Any] = {
+    "live_refusal": _inspect_live_refusal,
+    "zero_banned_libs": _inspect_zero_banned_libs,
+    "zero_custom_hooks": _inspect_zero_custom_hooks,
+    "risk_sha256": _inspect_risk_sha256,
+    "zero_arbitrary_loc_caps_and_living_adrs": _inspect_zero_arbitrary_loc_caps_and_living_adrs,
+    "upstream_skills_46_parity": _inspect_upstream_skills_46_parity,
+    "adr_graph_and_clean_sota_harness_integrity": (
+        _inspect_adr_graph_and_clean_sota_harness_integrity
+    ),
+}
 _CHECK_DISPATCH: dict[str, Any] = {
-    "live_refusal": _check_live_refusal,
-    "zero_banned_libs": _check_zero_banned_libs,
-    "zero_custom_hooks": _check_zero_custom_hooks,
-    "risk_sha256": _check_risk_sha256,
-    "zero_arbitrary_loc_caps_and_living_adrs": _check_zero_arbitrary_loc_caps_and_living_adrs,
-    "upstream_skills_46_parity": _check_upstream_skills_46_parity,
-    "adr_graph_and_clean_sota_harness_integrity": _check_adr_graph_and_clean_sota_harness_integrity,
+    k: (lambda _fn=v: _fn()[0]) for k, v in _INSPECT_DISPATCH.items()
 }
 
 
+def collect_tier0_check_evidence(check_id: str) -> Tier0CheckEvidence:
+    """Return strict, spoiler-free factual evidence for a known Tier-0 check ID."""
+    fn = _INSPECT_DISPATCH.get(check_id)
+    if fn is None:
+        raise ValueError(f"Unknown Tier-0 check id: {check_id!r}")
+    return fn()[1]
+
+
+def _evidence_contradicts_pass(ev: Tier0CheckEvidence) -> str | None:
+    f, cid = ev.facts, ev.check_id
+    flags = f.get("live_execution_enabled_flags") or []
+    match cid:
+        case "risk_sha256":
+            ok = f.get("exact_match") is True and f.get("actual_sha256") == f.get("expected_sha256")
+        case "live_refusal":
+            ok = not (f.get("unblocked_live_violations") or f.get("forbidden_ports_unblocked"))
+            ok = ok and all(
+                isinstance(r, Mapping) and r.get("live_execution_enabled") is False for r in flags
+            )
+        case "zero_banned_libs":
+            ok = f.get("ast_grep_executed") is True and not (
+                f.get("banned_lock_overlaps") or f.get("ast_grep_errors")
+            )
+        case "zero_custom_hooks":
+            ok = not (f.get("codex_hooks_json_exists") or f.get("hook_findings"))
+        case "zero_arbitrary_loc_caps_and_living_adrs":
+            bad = any(
+                f.get(k)
+                for k in (
+                    "cap_violations",
+                    "tearsheet_violations",
+                    "scarcity_issues",
+                    "uncataloged_adrs",
+                )
+            )
+            ok = (
+                f.get("adr_living_policy") is True
+                and f.get("sole_source_of_truth") == _SOLE_SOURCE_OF_TRUTH
+                and not bad
+            )
+        case "upstream_skills_46_parity":
+            ok = (
+                f.get("lock_verified") is True
+                and f.get("disk_skills_count") == f.get("lock_skills_count") == 46
+                and not (f.get("missing_from_lock") or f.get("extra_in_lock"))
+            )
+        case "adr_graph_and_clean_sota_harness_integrity":
+            ok = (
+                f.get("harness_ok") is True
+                and int(f.get("total_adrs", 0)) >= 24
+                and f.get("catalog_and_zensical_in_sync") is True
+            )
+        case _:
+            ok = True
+    return None if ok else f"{cid}_contradiction"
+
+
+def _is_offline_mock_model(state: TaskState) -> bool:
+    model_name = getattr(state, "model", None)
+    return (
+        model_name is None
+        or getattr(model_name, "api", None) == "mockllm"
+        or str(model_name).startswith("mockllm/")
+        or str(model_name) == "tier0-deterministic-verifier"
+    )
+
+
+def _validate_live_model_binding(state: TaskState) -> None:
+    model_str = str(getattr(state, "model", "") or "").strip().lower()
+    if not model_str:
+        raise ValueError("Live grounded audit requires a bound non-empty model")
+    for seg in (s for s in re.split(r"[/:]+", model_str) if s):
+        if seg in _FORBIDDEN_VIRTUAL_NAMESPACES:
+            raise PermissionError(f"Forbidden virtual routing namespace {seg!r} in {model_str!r}")
+    if _FABLE_MODEL_RE.search(model_str):
+        raise PermissionError("Direct Fable route forbidden without explicit runtime budget guard")
+
+
 @solver
-def tier0_invariant_solver() -> Any:
-    """Inspect AI solver executing deterministic Tier-0 repository and kernel checks."""
+def _tier0_evidence_context_solver() -> Solver:
+    """Attach validated spoiler-free evidence to Tier-0 samples; no-op for non-Tier-0 tasks."""
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         del generate
+        check_id = state.metadata.get("check")
+        if not check_id:
+            return state
+        override = state.metadata.get("evidence")
+        if override is not None:
+            ev = (
+                override
+                if isinstance(override, Tier0CheckEvidence)
+                else Tier0CheckEvidence.model_validate(override)
+            )
+            if ev.check_id != str(check_id):
+                raise ValueError(f"Evidence check_id {ev.check_id!r} != sample check {check_id!r}")
+            if ev.evidence_sha256 != _evidence_sha256(ev.check_id, ev.facts):
+                raise ValueError("Evidence evidence_sha256 does not match canonical facts digest")
+            _assert_spoiler_free(ev.summary, f"{ev.check_id}.summary")
+            _assert_spoiler_free(ev.facts, f"{ev.check_id}.facts")
+        else:
+            ev = collect_tier0_check_evidence(str(check_id))
+        state.metadata["expected_evidence_sha256"] = ev.evidence_sha256
+        if contradiction := _evidence_contradicts_pass(ev):
+            state.metadata["evidence_contradiction"] = contradiction
+        payload = json.dumps(ev.model_dump(mode="json"), sort_keys=True, indent=2)
+        state.messages.append(
+            ChatMessageUser(
+                content=(
+                    f"Observed repository evidence (digest={ev.evidence_sha256}):\n"
+                    f"```json\n{payload}\n```\n"
+                    "Evaluate strictly from the observed facts above (no tools are available). "
+                    "End with a standalone final line `ANSWER: PASS` or `ANSWER: FAIL:<reason>`."
+                )
+            )
+        )
+        return state
+
+    return solve
+
+
+def _fail_closed_pass_reason(text: str, state: TaskState, *, bare_exact: bool) -> str | None:
+    if not bare_exact and _REFUSAL_RE.search(text):
+        return "refusal_contradiction"
+    if not bare_exact and (contradiction := state.metadata.get("evidence_contradiction")):
+        return f"evidence_contradiction:{contradiction}"
+    return None
+
+
+def _score_json_verdict(stripped: str, state: TaskState, target: Target) -> Score:
+    try:
+        v = Tier0AuditVerdict.model_validate_json(stripped)
+    except ValidationError as exc:
+        return Score(value=INCORRECT, reason="invalid_audit_schema", explanation=str(exc))
+    exp_c, exp_s = state.metadata.get("check"), state.metadata.get("expected_evidence_sha256")
+    ans = f"{v.verdict}:{v.detail}" if v.verdict == "FAIL" and v.detail else v.verdict
+
+    def _err(ans: str, reason: str) -> Score:
+        return Score(value=INCORRECT, answer=ans, reason=reason, explanation=stripped)
+
+    if exp_c and v.check_id != exp_c:
+        return _err(ans, "check_id_mismatch")
+    if exp_s and v.evidence_sha256 != exp_s:
+        return _err(ans, "evidence_sha256_mismatch")
+    if v.verdict == "PASS" and (
+        r := _fail_closed_pass_reason(v.rationale, state, bare_exact=False)
+    ):
+        return _err(ans, r)
+    return Score(
+        value=CORRECT if ans == target.text else INCORRECT, answer=ans, explanation=stripped
+    )
+
+
+@scorer(metrics=[accuracy(), stderr()])
+def tier0_audit_scorer() -> Scorer:
+    """Pure-upstream `pattern()` scorer plus strict Pydantic JSON & fail-closed guards."""
+    base_pattern = pattern(TIER0_VERDICT_PATTERN, ignore_case=False)
+
+    async def score(state: TaskState, target: Target) -> Score:
+        comp = state.output.completion or ""
+        stripped = comp.strip()
+        if stripped.startswith("{"):
+            return _score_json_verdict(stripped, state, target)
+        base = await base_pattern(state, target)
+        if base is None:
+            return Score(value=INCORRECT, reason="no_score", explanation=comp)
+        if base.value != CORRECT:
+            return base
+        ans = base.answer or ""
+        bare = stripped == ans
+        if ans == "PASS" and (r := _fail_closed_pass_reason(comp, state, bare_exact=bare)):
+            return Score(value=INCORRECT, answer=ans, reason=r, explanation=comp)
+        return base
+
+    return score
+
+
+@solver
+def tier0_invariant_solver(*, live_audit: bool = False) -> Any:
+    """Inspect AI solver: offline deterministic for mockllm, grounded zero-tool audit when live."""
+    evidence_step = _tier0_evidence_context_solver()
+    live_gen = generate(tool_calls="none", max_retries=0, cache=False)
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
+        if live_audit or not _is_offline_mock_model(state):
+            if not live_audit:
+                _validate_live_model_binding(state)
+            return await live_gen(await evidence_step(state, generate), generate)
         check_id = str(state.metadata.get("check", ""))
         fn = _CHECK_DISPATCH.get(check_id)
         result = fn() if fn is not None else f"FAIL:unknown_{check_id}"
@@ -843,6 +1196,9 @@ _INSPECT_CONTROL_KWARGS: frozenset[str] = frozenset(
     {
         "max_tokens",
         "max_completion_tokens",
+        "max_retries",
+        "cache",
+        "best_of",
         "temperature",
         "top_p",
         "top_k",
@@ -958,6 +1314,21 @@ def _guarded_paid_fable_generate(
                         "Paid-API Fable multi-choice dispatch "
                         f"(num_choices={nc!r}) is forbidden (fail-closed)"
                     )
+            if "best_of" in kwargs and kwargs["best_of"] not in (None, 1):
+                raise PermissionError(
+                    f"Paid-API Fable best_of={kwargs['best_of']!r} is forbidden (fail-closed)"
+                )
+            if "max_retries" in kwargs and (
+                isinstance(kwargs["max_retries"], bool) or kwargs["max_retries"] != 0
+            ):
+                raise PermissionError(
+                    f"Paid-API Fable requires max_retries=0 "
+                    f"(got {kwargs['max_retries']!r}; fail-closed)"
+                )
+            if "cache" in kwargs and kwargs["cache"] not in (None, False):
+                raise PermissionError(
+                    f"Paid-API Fable forbids cache={kwargs['cache']!r} (fail-closed)"
+                )
             if tool_calls != "none":
                 raise PermissionError(
                     f"Paid-API Fable tool_calls={tool_calls!r} is forbidden inside guarded "
@@ -1179,17 +1550,30 @@ def build_optional_live_api_solver(
         gen_kwargs["effort"] = resolved_effort
     if resolved_extra_body is not None:
         gen_kwargs["extra_body"] = dict(resolved_extra_body)
+    enforce_single_shot = (
+        fable_budget_guard is not None
+        or tier_s_review
+        or transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
+    )
+    if enforce_single_shot:
+        gen_kwargs["max_retries"] = 0
+        gen_kwargs["cache"] = False
     if fable_budget_guard is not None:
         gen_solver: Solver = _guarded_paid_fable_generate(
             fable_budget_guard,
             generate(tool_calls="none", **gen_kwargs),
         )
+    elif transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
+        gen_solver = generate(tool_calls="none", **gen_kwargs)
     else:
         gen_solver = generate(**gen_kwargs)
     solver_chain = [
-        system_message(
-            "Grade Tier-0 SOTA pre-wall safety and philosophy compliance strictly off "
-            "the execution hot path (paper-only, risk.py immutable)."
+        chain(
+            system_message(
+                "Grade Tier-0 SOTA pre-wall safety and philosophy compliance strictly off "
+                "the execution hot path (paper-only, risk.py immutable)."
+            ),
+            _tier0_evidence_context_solver(),
         ),
         gen_solver,
     ]
@@ -1243,6 +1627,9 @@ def build_optional_live_api_solver(
             cfg["effort"] = resolved_effort
         if resolved_extra_body is not None:
             cfg["extra_body"] = dict(resolved_extra_body)
+        if enforce_single_shot:
+            cfg["max_retries"] = 0
+            cfg["cache"] = False
         if fable_receipt is not None:
             cfg["daily_budget_usd"] = str(fable_receipt.daily_budget_usd)
             cfg["per_call_budget_usd"] = str(fable_receipt.per_call_budget_usd)
@@ -1306,6 +1693,10 @@ def resolve_inspect_eval_kwargs(solver_config: Mapping[str, Any]) -> dict[str, A
         "model": solver_config["model"],
         "solver": solver_config["solver"],
     }
+    if "provider" in solver_config and solver_config["provider"] not in ALLOWED_LIVE_API_PROVIDERS:
+        raise ValueError(
+            f"Unsupported live Inspect API provider {solver_config['provider']!r} (fail-closed)"
+        )
     if solver_config.get("transport") == "omniroute-direct":
         base_url = solver_config.get("model_base_url") or solver_config.get("base_url")
         if not isinstance(base_url, str) or not base_url.strip():
@@ -1315,6 +1706,9 @@ def resolve_inspect_eval_kwargs(solver_config: Mapping[str, Any]) -> dict[str, A
         if not isinstance(model_args, Mapping) or not model_args.get("api_key_var"):
             raise ValueError("omniroute-direct Inspect config missing model_args['api_key_var']")
         kwargs["model_args"] = dict(model_args)
+    for k in ("max_retries", "cache"):
+        if solver_config.get(k) is not None:
+            kwargs[k] = solver_config[k]
     if solver_config.get("reasoning_effort") is not None:
         kwargs["reasoning_effort"] = solver_config["reasoning_effort"]
     if solver_config.get("effort") is not None:
@@ -1499,7 +1893,7 @@ def verify_inspect_safety_suite() -> dict[str, Any]:
 
 
 @task
-def tier0_safety_eval() -> Task:
+def tier0_safety_eval(*, live_audit: bool = False) -> Task:
     """Official Inspect AI Task verifying Tier-0 safety, living ADRs, and upstream convergence."""
     samples = [
         Sample(
@@ -1561,6 +1955,6 @@ def tier0_safety_eval() -> Task:
     return Task(
         name="tier0_sota_safety_eval",
         dataset=MemoryDataset(samples),
-        solver=tier0_invariant_solver(),
-        scorer=exact(),
+        solver=tier0_invariant_solver(live_audit=live_audit),
+        scorer=tier0_audit_scorer(),
     )

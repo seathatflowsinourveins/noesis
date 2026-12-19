@@ -140,6 +140,110 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     cli_mean = cli_metrics.get("mean") or cli_metrics.get("accuracy")
     assert cli_mean is not None and cli_mean.value == 1.0
 
+    # Grounded live audit parity (zero new pytest node IDs).
+    import asyncio
+    import re
+    from types import SimpleNamespace
+
+    from evals import tier0_inspect_eval as tie
+    from evals.tiers_review_policy import (
+        PaidApiFableDailyLedger,
+        PaidApiFableRuntimeBudgetGuard,
+        validate_paid_api_fable_opt_in,
+    )
+    from inspect_ai import Task
+    from inspect_ai.dataset import MemoryDataset, Sample
+    from inspect_ai.model import ModelName, ModelOutput, get_model
+    from inspect_ai.scorer import CORRECT, INCORRECT, Target
+    from inspect_ai.solver import TaskState
+
+    for cid in sorted(str(s) for s in sample_ids):
+        ev = tie.collect_tier0_check_evidence(cid)
+        assert ev.check_id == cid and len(ev.evidence_sha256) == 64
+        tie._assert_spoiler_free(ev.model_dump(mode="json")["facts"], f"{cid}.facts")
+    with pytest.raises(ValueError, match="Unknown Tier-0 check id"):
+        tie.collect_tier0_check_evidence("does_not_exist")
+
+    rx = re.compile(tie.TIER0_VERDICT_PATTERN)
+    cases = [
+        ("PASS", "PASS"),
+        ("FAIL:p", "FAIL:p"),
+        ("Ok.\nANSWER: PASS\n", "PASS"),
+        ("Bad.\nANSWER: FAIL:x", "FAIL:x"),
+        ("Prose\nPASS", None),
+        ("ANSWER: pass", None),
+        ("ANSWER: PASS\nmore", None),
+        ("", None),
+    ]
+    assert [((m := rx.search(t)) and m.group(1) or None) for t, _ in cases] == [e for _, e in cases]
+
+    sha = tie.collect_tier0_check_evidence("risk_sha256").evidence_sha256
+    mk = lambda c: ModelOutput.from_content("mockllm/model", c)  # noqa: E731
+    jv = lambda **kw: mk(json.dumps({"check_id": "risk_sha256", "verdict": "PASS", **kw}))  # noqa: E731
+    outs = [
+        mk("Matches.\nANSWER: PASS"),
+        mk("I cannot verify without tool access.\nANSWER: PASS"),
+        jv(evidence_sha256=sha, rationale="ok"),
+        jv(evidence_sha256="0" * 64, rationale="no"),
+        jv(extra=1),
+    ]
+    ds = [
+        Sample(input="k", target="PASS", id=f"s{i}", metadata={"check": "risk_sha256"})
+        for i in range(5)
+    ]
+    t_live = Task(
+        name="live_p",
+        dataset=MemoryDataset(ds),
+        solver=tie.tier0_invariant_solver(live_audit=True),
+        scorer=tie.tier0_audit_scorer(),
+    )
+    log = inspect_eval(
+        t_live,
+        model=get_model("mockllm/model", custom_outputs=outs),
+        log_dir=(tmp_path / "la").as_posix(),
+        display="none",
+    )[0]
+    got = [s.scores["tier0_audit_scorer"].value for s in log.samples or [] if s.scores]
+    assert got == [CORRECT, INCORRECT, CORRECT, INCORRECT, INCORRECT]
+
+    bad_ev = tie._build_evidence(
+        "risk_sha256",
+        "Bad.",
+        {"expected_sha256": "a" * 64, "actual_sha256": "b" * 64, "exact_match": False},
+    )
+    st = TaskState(
+        ModelName("mockllm/model"),
+        "t",
+        1,
+        "c",
+        [],
+        metadata={"check": "risk_sha256", "evidence": bad_ev},
+    )
+    st = asyncio.run(cast(Any, tie._tier0_evidence_context_solver())(st, None))
+    st.output = mk("Looks ok\nANSWER: PASS")
+    assert asyncio.run(cast(Any, tie.tier0_audit_scorer())(st, Target("PASS"))).value == INCORRECT
+
+    with pytest.raises(ValueError, match="Unsupported live Inspect API provider"):
+        tie.resolve_inspect_eval_kwargs({"model": "x/y", "solver": [], "provider": "bad"})
+    rec = validate_paid_api_fable_opt_in(
+        allow_paid_api_fable=True,
+        transport_mode="omniroute-direct",
+        daily_budget_usd=tie.Decimal("0.50"),
+        per_call_budget_usd=tie.Decimal("0.50"),
+        max_output_tokens=8192,
+    )
+    guard = PaidApiFableRuntimeBudgetGuard(rec, budget_ledger=PaidApiFableDailyLedger())
+
+    async def _retry(state: Any, generate: Any) -> Any:
+        return await generate(state, tool_calls="none", max_retries=2, max_tokens=8192)
+
+    with pytest.raises(PermissionError, match="max_retries=0"):
+        asyncio.run(
+            cast(Any, tie._guarded_paid_fable_generate(guard, _retry))(
+                SimpleNamespace(messages=[]), None
+            )
+        )
+
 
 def test_dspy_reflection_module_and_dagster_definitions() -> None:
     import dspy
