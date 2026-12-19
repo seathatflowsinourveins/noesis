@@ -61,7 +61,7 @@ from tier0_sota.terminal.radar import build_radar_benchmark_fixture
 from tier0_sota.terminal.router import create_terminal_app
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-EXPECTED_APPS_JSON_SHA256 = "98b718806f8e963c7e765219ab0209352e49244484d63b04667e26757c0ba28c"
+EXPECTED_APPS_JSON_SHA256 = "3e837ab1a9f5e88fe19fdb7a1e8d50df9e56c706ca09d552cb2c22d9a22cffbf"
 
 
 def _load_mcp_module() -> Any:
@@ -701,6 +701,10 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
     from tier0_sota.openbb_backend import build_native_dashboard_manifest as bndm
 
     saved_env = {k: os.environ.pop(k, None) for k in ("OPENBB_PORT", "CADDY_PORT")}
+    saved_globals = {
+        k: getattr(bndm, k)
+        for k in ("MANIFEST_DIR", "TEARSHEETS_DIR", "TV_RECEIPT_PATH", "OUT_PATH")
+    }
     try:
         reloaded = importlib.reload(bndm)
         assert reloaded.DEFAULT_OPENBB_PORT == 16900
@@ -719,6 +723,13 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
             else:
                 os.environ[k] = v
         importlib.reload(bndm)
+        for k, v in saved_globals.items():
+            setattr(bndm, k, v)
+    assert "lossless_unprotected_shares == 0" in apps_text
+    assert (
+        "lossless_unprotected_shares == 0"
+        in client.get("/prompts.json").json()["tier0_paper_positions_audit"]["prompt"]
+    )
 
     assert bndm._admitted_watchlist_id("357054653") == "UNKNOWN"
     assert bndm._admitted_watchlist_id(None) == "UNKNOWN"

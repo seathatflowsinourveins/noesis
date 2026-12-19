@@ -839,7 +839,7 @@ PROMPTS: dict[str, dict[str, Any]] = {
         "target_widgets": ["tier0_finos_live_positions", "tier0_paper_farm_status"],
         "prompt": (
             "Strictly read-only (zero order actions): Inspect tier0_finos_live_positions and "
-            "tier0_paper_farm_status. Verify paper_only=true and unprotected_shares_count == 0."
+            "tier0_paper_farm_status. Verify paper_only=true and lossless_unprotected_shares == 0."
         ),
     },
     "tier0_execution_tca_and_alerts": {

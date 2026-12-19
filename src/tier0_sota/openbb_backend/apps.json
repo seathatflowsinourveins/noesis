@@ -7,7 +7,7 @@
     "description": "Pure upstream-native PAPER-only Operate-mode cockpit (2 tabs, 14 widgets): 4-account paper farm status, live positions stream, staged half-auto tickets, TCA reconciliation, Alertmanager triage, all-market movers, watched movers, after-alert rank, Grafana (:13001), Optuna (:18080), Dagster (:13000), and live-probed portal directory. Zero live-account widgets mounted on PAPER tabs.",
     "allowCustomization": true,
     "prompts": [
-      "PAPER Positions & Protection Check (read-only, zero order actions): Inspect tier0_finos_live_positions and tier0_paper_farm_status. Verify paper_only=true and unprotected_shares_count == 0.",
+      "PAPER Positions & Protection Check (read-only, zero order actions): Inspect tier0_finos_live_positions and tier0_paper_farm_status. Verify paper_only=true and lossless_unprotected_shares == 0.",
       "Paper Farm TCA, Tickets & Alerts Triage (read-only): Combine tier0_paper_farm_status, tier0_tv_half_auto_tickets (verify semi_auto_confirmed=false), tier0_live_momentum_alerts, and tier0_sim_vs_paper_tca_reconciliation.",
       "Movers & Upstream Portals Check (read-only): Inspect tier0_finos_all_market_5pillar_movers, tier0_finos_live_movers, and tier0_official_portal_directory for any unreachable local or SaaS portals."
     ],

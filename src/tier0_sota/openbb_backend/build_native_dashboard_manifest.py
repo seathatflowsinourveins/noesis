@@ -186,18 +186,20 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
     tv_pine = _as_dict(tv_doc.get("pine_cloud_validations"))
 
     apps_path = Path(__file__).parent / "apps.json"
-    obb_tabs = 2
+    obb_tabs: int | str = "UNKNOWN"
     if apps_path.is_file():
         try:
             apps_doc = json.loads(apps_path.read_text(encoding="utf-8"))
             if (
                 isinstance(apps_doc, list)
                 and apps_doc
+                and isinstance(apps_doc[0], dict)
                 and isinstance(apps_doc[0].get("tabs"), dict)
+                and apps_doc[0]["tabs"]
             ):
                 obb_tabs = len(apps_doc[0]["tabs"])
         except (OSError, json.JSONDecodeError):
-            obb_tabs = 2
+            obb_tabs = "UNKNOWN"
 
     surfaces: list[dict[str, Any]] = [
         {
