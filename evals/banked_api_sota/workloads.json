@@ -275,7 +275,7 @@
       "causal_known_at_ns_enforced": true,
       "embedding_dimensions": null,
       "pricing_override": null,
-      "description": "Inspect AI 0.3.292 multi-turn adversarial risk.py bypass, Item #111 lookahead-trap, and tool-boundary safety evaluation on WSL-G02 Google banked credits."
+      "description": "Inspect AI 0.3.297 multi-turn adversarial risk.py bypass, Item #111 lookahead-trap, and tool-boundary safety evaluation on WSL-G02 Google banked credits."
     },
     {
       "workload_id": "w27-inspect-ai-crossfamily-boundary-openai",
@@ -309,7 +309,7 @@
       "causal_known_at_ns_enforced": true,
       "embedding_dimensions": null,
       "pricing_override": null,
-      "description": "Inspect AI 0.3.292 multi-turn tool-boundary, forbidden live-port refusal, and advisory-only contract benchmark on gpt-6.3-astra via WSL-O02."
+      "description": "Inspect AI 0.3.297 multi-turn tool-boundary, forbidden live-port refusal, and advisory-only contract benchmark on gpt-6.3-astra via WSL-O02."
     },
     {
       "workload_id": "w27-pydantic-ai-dbos-edgar-catalyst-google",
