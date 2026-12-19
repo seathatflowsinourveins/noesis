@@ -2693,7 +2693,10 @@
     ],
     "spdx_firewall_exclusions_added": [
       "stablyai/orca-plugins",
-      "NVIDIA-NeMo/Guardrails"
+      "NVIDIA-NeMo/Guardrails",
+      "stablyai/orca-community-plugins",
+      "openai/mle-bench",
+      "OpenSourceRisk/Engine"
     ],
     "falsified_overlaps_added": [
       "hatchet-dev/hatchet",
