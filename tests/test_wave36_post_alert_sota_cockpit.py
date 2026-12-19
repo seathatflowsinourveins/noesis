@@ -1080,6 +1080,39 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
             r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(ex_sum)
         }
         assert ex_rows["alertcondition / alert()"]["status"] == "MERGED_462"
+    # Phase-6 P1 #3/#4: mismatched closing bracket, positional args, and trailing extra token.
+    _long_line = next(
+        ln
+        for ln in pine_orig.splitlines()
+        if ln.lstrip().startswith("alertcondition(early_ign_long,")
+    )
+    p15_pine.write_text(
+        pine_orig.replace(_long_line, _long_line[:-1] + "]", 1),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    p15_pine.write_text(
+        pine_orig.replace(
+            _long_line,
+            _long_line.replace("title=", "").replace("message=", ""),
+            1,
+        ),
+        encoding="utf-8",
+    )
+    pos_sum = cockpit.load_pine_companion_summary(p15_root)
+    assert pos_sum.passes_v2_contract is True
+    assert {r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(pos_sum)}[
+        "alertcondition / alert()"
+    ]["status"] == "MERGED_462"
+    p15_pine.write_text(
+        pine_orig.replace(
+            "alertcondition(early_ign_long,",
+            'alertcondition(early_ign_long "extra",',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
     # P1-16: digest mismatch between file read and upstream audit fails closed.
     p15_pine.write_text(pine_orig, encoding="utf-8")
     from unittest.mock import patch

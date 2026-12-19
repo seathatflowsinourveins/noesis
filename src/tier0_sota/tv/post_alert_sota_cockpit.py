@@ -368,44 +368,45 @@ def _extract_alertcondition_args(
     lit_re = re.compile(r'^"((?:\\.|[^"\\])*)"$')
     ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
     kw_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*")
+    expected_closers = {"(": ")", "[": "]", "{": "}"}
     pos_names = ("condition", "title", "message")
     calls: list[tuple[str, str, str]] = []
     for m in re.finditer(r"(?<![\w.])alertcondition\s*\(", masked):
         lparen = m.end() - 1
-        depth = 1
+        stack: list[str] = [")"]
         j = lparen + 1
         n = len(masked)
         arg_spans: list[tuple[int, int]] = []
         a_start = j
-        while j < n and depth > 0:
+        while j < n and stack:
             c = masked[j]
-            if c in {"(", "["}:
-                depth += 1
-            elif c in {")", "]"}:
-                depth -= 1
-                if depth == 0:
+            if c in expected_closers:
+                stack.append(expected_closers[c])
+            elif c in {")", "]", "}"}:
+                if stack[-1] != c:
+                    return None
+                stack.pop()
+                if not stack:
                     arg_spans.append((a_start, j))
                     break
-            elif c == "," and depth == 1:
+            elif c == "," and len(stack) == 1:
                 arg_spans.append((a_start, j))
                 a_start = j + 1
             j += 1
-        if depth != 0 or len(arg_spans) > 3:
+        if stack or len(arg_spans) > 3:
             return None
         parsed: dict[str, str] = {}
         seen_kw = False
         for idx, (s, e) in enumerate(arg_spans):
-            m_arg = masked[s:e].strip()
             u_arg = uncommented[s:e].strip()
-            if not m_arg:
+            if not u_arg:
                 return None
-            km = kw_re.match(m_arg)
+            km = kw_re.match(u_arg)
             if km is not None:
                 seen_kw = True
                 key = km.group(1)
                 if key not in pos_names or key in parsed:
                     return None
-                val_m = m_arg[km.end() :].strip()
                 val_u = u_arg[km.end() :].strip()
             else:
                 if seen_kw or idx >= len(pos_names):
@@ -413,12 +414,11 @@ def _extract_alertcondition_args(
                 key = pos_names[idx]
                 if key in parsed:
                     return None
-                val_m = m_arg
                 val_u = u_arg
             if key == "condition":
-                if ident_re.match(val_m) is None:
+                if ident_re.match(val_u) is None:
                     return None
-                parsed[key] = val_m
+                parsed[key] = val_u
             else:
                 lm = lit_re.match(val_u)
                 if lm is None:

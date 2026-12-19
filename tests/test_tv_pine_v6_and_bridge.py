@@ -1302,6 +1302,26 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         assert mixed_c["panes"][0]["order_preset_incompatible_for_venue"] == (
             "ALPACA_PAPER_1000:SELL"
         )
+    # Phase-6 P1 #5: disarmed or symbol-less BUY row must NOT enable Alpaca overnight preset.
+    for _bad_ticket in (
+        {"symbol": "NVDA", "side": "BUY", "disarmed": True},
+        {"side": "BUY"},
+    ):
+        dis_bp = build_tv_layout_blueprints(
+            {
+                "active_session": "OVERNIGHT",
+                "venue": "ALPACA",
+                "venue_profile": "ALPACA_PAPER_1000",
+                "tickets": [_bad_ticket],
+            }
+        )
+        dis_c = next(
+            lyt
+            for lyt in dis_bp["tradingview_layouts"]
+            if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+        )
+        assert "order_preset" not in dis_c["panes"][0]
+        assert dis_c["panes"][0]["order_preset_incompatible_for_venue"] == "ALPACA_PAPER_1000"
     scr_bp = build_tv_alert_and_screener_blueprints({"active_session": "RTH"})
     z_flag = next(
         f for f in scr_bp["pine_screener_plot_flags"] if f["plot_title"] == "T0_TA14_VWAP_Z_DIST"
@@ -1452,6 +1472,142 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
     assert _active_meta["cloud_watchlist_id"] == "357504680"
     assert _active_meta["cloud_watchlist_name"] == "Example"
     assert _active_meta["cloud_watchlist_symbol_count"] == 2
+    # Phase-6 P1 #1/#2 & P2 #6: embedded sync/flat nested alert IDs, both payload paths, backfill.
+    _embedded_bad_payload = {
+        "watchlists": {
+            "active": {"id": "357504680"},
+            "alert_bound": {"id": "357553990"},
+        },
+        "tv_cloud_mcp_sync": {"cloud_watchlist_id": "357054653"},
+    }
+    _embedded_bad_receipt = {
+        "authenticated": True,
+        "watchlist_sync_payload": _embedded_bad_payload,
+    }
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        _summarize_tv_cloud_mcp_sync(_embedded_bad_receipt)
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_watchlist_sync_payload(
+            {"active_session": "RTH", "tickets": [], "standby_presets": []},
+            sync_receipt=_embedded_bad_receipt,
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_alert_and_screener_blueprints(
+            {"active_session": "RTH"}, watchlist_payload=_embedded_bad_payload
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_alert_and_screener_blueprints(
+            {"active_session": "RTH"}, watchlist_payload=_nested_alert_bad
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            watchlist_payload=_embedded_bad_payload,
+            tv_cloud_sync={"authenticated": True},
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            watchlist_payload=_nested_alert_bad,
+            tv_cloud_sync={"authenticated": True},
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            tv_cloud_sync=_embedded_bad_receipt,
+        )
+    _flat_nested_retired = {
+        "watchlist_sync_payload": {
+            "watchlist_id": "357504680",
+            "alert_bound_watchlist_id": "357054653",
+        }
+    }
+    _flat_nested_dup = {
+        "watchlist_sync_payload": {
+            "watchlist_id": "357504680",
+            "alert_bound_watchlist_id": "357504680",
+        }
+    }
+    _flat_nested_ok = {
+        "authenticated": True,
+        "watchlist_sync_payload": {
+            "watchlist_id": "357504680",
+            "alert_bound_watchlist_id": "357553990",
+        },
+    }
+    for _fn_bad in (_flat_nested_retired, _flat_nested_dup):
+        _exc = (
+            "Retired watchlist ID"
+            if _fn_bad is _flat_nested_retired
+            else "Duplicate watchlist destination"
+        )
+        with pytest.raises(ValueError, match=_exc):
+            _summarize_tv_cloud_mcp_sync(_fn_bad)
+        with pytest.raises(ValueError, match=_exc):
+            build_tv_watchlist_sync_payload(
+                {"active_session": "RTH", "tickets": [], "standby_presets": []},
+                sync_receipt=_fn_bad,
+            )
+        with pytest.raises(ValueError, match=_exc):
+            build_tv_upstream_sota_convergence_manifest(
+                {"active_session": "RTH", "tickets": []}, tv_cloud_sync=_fn_bad
+            )
+    _sync_ok = build_tv_watchlist_sync_payload(
+        {"active_session": "RTH", "tickets": [], "standby_presets": []},
+        sync_receipt=_flat_nested_ok,
+    )
+    assert _sync_ok["watchlists"]["active"]["watchlist_id"] == "357504680"
+    assert _sync_ok["watchlists"]["alert_bound"]["watchlist_id"] == "357553990"
+    _conv_ok = build_tv_upstream_sota_convergence_manifest(
+        {"active_session": "RTH", "tickets": []}, tv_cloud_sync=_flat_nested_ok
+    )
+    assert (
+        _conv_ok["official_tradingview_upstreams"]["tradingview_official_mcp"][
+            "verified_cloud_watchlists"
+        ]["active"]
+        == "357504680"
+    )
+    assert (
+        _conv_ok["official_tradingview_upstreams"]["tradingview_official_mcp"][
+            "verified_cloud_watchlists"
+        ]["alert_bound"]
+        == "357553990"
+    )
+    # P2 #6: ID-only cloud_watchlist backfills name/symbols from matching watchlists.active;
+    # explicit zero symbol_count / empty symbols list [] is preserved.
+    _backfill_meta = _summarize_tv_cloud_mcp_sync(
+        {
+            "cloud_watchlist": {"id": "357504680"},
+            "watchlists": {
+                "active": {
+                    "id": "357504680",
+                    "name": "Example",
+                    "symbols": ["NASDAQ:NVDA", "AMEX:SPY"],
+                }
+            },
+        }
+    )
+    assert _backfill_meta["cloud_watchlist_name"] == "Example"
+    assert _backfill_meta["cloud_watchlist_symbol_count"] == 2
+    _zero_meta = _summarize_tv_cloud_mcp_sync(
+        {
+            "cloud_watchlist": {"id": "357504680", "symbol_count": 0},
+            "watchlists": {
+                "active": {"id": "357504680", "name": "Empty", "symbols": ["NASDAQ:NVDA"]}
+            },
+        }
+    )
+    assert _zero_meta["cloud_watchlist_name"] == "Empty"
+    assert _zero_meta["cloud_watchlist_symbol_count"] == 0
+    _empty_list_meta = _summarize_tv_cloud_mcp_sync(
+        {
+            "cloud_watchlist": {"id": "357504680", "symbols": []},
+            "watchlists": {
+                "active": {"id": "357504680", "name": "Empty", "symbols": ["NASDAQ:NVDA"]}
+            },
+        }
+    )
+    assert _empty_list_meta["cloud_watchlist_symbol_count"] == 0
     # P1-12: live_intake=True rejects injected clock before mkdir/pruning.
     import tempfile
 
