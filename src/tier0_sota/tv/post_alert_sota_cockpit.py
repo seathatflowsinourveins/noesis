@@ -1,7 +1,8 @@
 """Read-Only SOTA Post-Alert Performance & Whole-Universe Early Meta-Trend Cockpit Data Engine.
 
-Pure-Python, testable, fail-closed data/view builders backing the native Marimo Operate-mode
-cockpit (`docker/marimo/post_alert_sota_cockpit.py`):
+Pure-Python, testable, fail-closed data/view builders retained for offline governance tests
+and native OpenBB/FINOS Operate-mode dashboards (the legacy Marimo UI in
+``docker/marimo/post_alert_sota_cockpit.py`` is retired):
   1. Early Meta-Trend Universe Ranker (Track 1 Technical Sector/Mid-Large vs Track 2 Small-Cap
      Early Extreme, `POST_INCENTIVE_CHASE_REJECT` badge, strictly post-decision optional MTF).
   2. After-Alert Performance & Compounding Monitor (`TRUE_EARLY_META_TREND` vs
@@ -278,11 +279,11 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
     companion_path = resolved / _tv_layout.V2_COMPANION_REL_PATH
     umap_path = resolved / "upstream-map.toml"
     if not companion_path.is_file() or not umap_path.is_file():
-        return PineCompanionCockpitSummary()
+        return PineCompanionCockpitSummary(passes_v2_contract=False)
     try:
         audit = _tv_layout.audit_pure_upstream_pine_script(companion_path, resolved)
     except (OSError, ValueError, _tv_layout.UpstreamMapAdmissionError):
-        return PineCompanionCockpitSummary()
+        return PineCompanionCockpitSummary(passes_v2_contract=False)
     ta_pin = next(
         (imp for imp in audit.imports_found if imp.startswith("TradingView/ta/")),
         "TradingView/ta/14",
@@ -300,7 +301,7 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
         min_price_pane_height_pct=_tv_layout.MIN_PRICE_PANE_HEIGHT_PCT,
         max_lower_subpanes=_tv_layout.MAX_LOWER_SUBPANES,
         admitted_ta_pin=ta_pin,
-        passes_v2_contract=audit.passes_v2_contract,
+        passes_v2_contract=bool(audit.passes_v2_contract and not audit.gated_upgrade_imports),
     )
 
 
@@ -1122,7 +1123,7 @@ def build_tv_upstream_catalog_dfs(
     catalog_rows: list[dict[str, str]] = []
     for item in _OFFICIAL_TV_BUILTINS:
         row = dict(item)
-        if row["kind"] == "Pine v6 Library" and admitted_libs:
+        if row["kind"] == "Pine v6 Library" and repo_root is not None:
             row["status"] = (
                 "ADMITTED_IN_UPSTREAM_MAP"
                 if row["component"] in admitted_libs
@@ -1133,7 +1134,7 @@ def build_tv_upstream_catalog_dfs(
     diff_rows: list[dict[str, str]] = []
     for item in _TA14_UPGRADE_DIFF:
         row = dict(item)
-        if admitted_libs:
+        if repo_root is not None:
             lib = row["library"]
             if lib == "TradingView/ta":
                 if "TradingView/ta/14" in admitted_libs:
@@ -1182,13 +1183,19 @@ def _build_upstream_retirement_scoreboard_rows(
     slots_red_pct = round((slots_removed / float(legacy_slots)) * 100.0, 2)
     req_removed = 36 - pine.request_calls
     req_red_pct = round((req_removed / 36.0) * 100.0, 2)
+    legacy_ac = 48
+    ac_red_pct = round(((legacy_ac - pine.alertcondition_count) / float(legacy_ac)) * 100.0, 2)
+    loc_ok = pine.passes_v2_contract and 0 < pine.loc <= _tv_layout.V2_COMPANION_MAX_LOC
+    slots_ok = pine.passes_v2_contract and pine.plot_slots <= pine.max_plot_slots
+    req_ok = pine.passes_v2_contract and pine.request_calls <= 1
+    ac_ok = pine.passes_v2_contract and pine.alertcondition_count <= 3
     return [
         {
             "surface": "Pine v6 Companion LOC",
             "legacy_main": "2,771 LOC (4 files)",
             "direct_upstream_target": f"{pine.loc} LOC ({pine.admitted_ta_pin}, #462)",
             "reduction_delta": f"-{loc_red_pct:.1f}% ({pine.loc}/2,771)",
-            "status": "MERGED_462" if pine.passes_v2_contract else "AUDIT_DRIFT",
+            "status": "MERGED_462" if loc_ok else "AUDIT_DRIFT",
         },
         {
             "surface": "Runtime Plot Slots",
@@ -1198,7 +1205,7 @@ def _build_upstream_retirement_scoreboard_rows(
                 f"(cap {pine.max_plot_slots})"
             ),
             "reduction_delta": f"-{slots_removed} (-{slots_red_pct:.2f}%)",
-            "status": "MERGED_462",
+            "status": "MERGED_462" if slots_ok else "AUDIT_DRIFT",
         },
         {
             "surface": "Custom Indicator Blocks",
@@ -1212,14 +1219,14 @@ def _build_upstream_retirement_scoreboard_rows(
             "legacy_main": "36 calls",
             "direct_upstream_target": f"{pine.request_calls} causal 2-idx HTF",
             "reduction_delta": f"-{req_removed} (-{req_red_pct:.2f}%)",
-            "status": "MERGED_462",
+            "status": "MERGED_462" if req_ok else "AUDIT_DRIFT",
         },
         {
             "surface": "alertcondition / alert()",
             "legacy_main": "48 ac / 17 alert()",
             "direct_upstream_target": f"{pine.alertcondition_count} display ac / 0 alert()",
-            "reduction_delta": "-93.75% / -100%",
-            "status": "MERGED_462",
+            "reduction_delta": f"-{ac_red_pct:.2f}% / -100%",
+            "status": "MERGED_462" if ac_ok else "AUDIT_DRIFT",
         },
         {
             "surface": "CDP :9223 Browser Hooks",

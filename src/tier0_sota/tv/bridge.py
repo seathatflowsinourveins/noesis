@@ -495,6 +495,15 @@ def is_tv_display_alert_payload(payload: Any) -> bool:
     )
 
 
+def _resolve_now_ms(now_utc: datetime | None) -> int:
+    """Resolve an explicit timezone-aware ``now_utc`` or current wall clock to UTC ms."""
+    if now_utc is None:
+        return time.time_ns() // 1_000_000
+    if now_utc.tzinfo is None or now_utc.utcoffset() is None:
+        raise ValueError("now_utc must be timezone-aware")
+    return int(now_utc.astimezone(UTC).timestamp() * 1000)
+
+
 def validate_tv_display_alert_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Validate a read-only tier0.tv-display-alert.v1 payload fail-closed (never stageable)."""
     if not isinstance(payload, Mapping):
@@ -505,13 +514,14 @@ def validate_tv_display_alert_payload(payload: Mapping[str, Any]) -> dict[str, A
     except ValidationError as exc:
         raise ValueError(f"Invalid TV display alert schema: {exc}") from exc
 
-    trig_exact = format(m.trigger_price.normalize(), "f")
     trig_float = float(m.trigger_price)
     if not math.isfinite(trig_float) or trig_float <= 0.0 or trig_float >= 1e9:
+        preview = format(m.trigger_price, ".17g")
         raise ValueError(
-            f"trigger_price {trig_exact!r} cannot be represented within (0, 1e9) without "
+            f"trigger_price {preview!r} cannot be represented within (0, 1e9) without "
             "float underflow or upper-bound overflow"
         )
+    trig_exact = format(m.trigger_price.normalize(), "f")
     digest_src = (
         f"{TV_DISPLAY_ALERT_SCHEMA_VERSION}:{m.signal}:{m.symbol}:{m.side}:{trig_exact}:{m.qty}"
     )
@@ -2397,10 +2407,12 @@ def validate_tv_alert_payload(
     expected_source: _IntakeSource = "tradingview_pine_v6",
     observed_data_source: str | None = None,
     observed_data_ts_utc_ms: int | None = None,
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Validate a tier0.tv-alert.v1 payload fail-closed and return normalized staged preset."""
     if not isinstance(payload, Mapping):
         raise ValueError("Alert payload must be a mapping")
+    now_ms = _resolve_now_ms(now_utc)
     refuse_live_endpoints(payload)
     try:
         m = TvAlertV1.model_validate(dict(payload))
@@ -2454,7 +2466,6 @@ def validate_tv_alert_payload(
             not wl_entry.get("shortable", True) or not wl_entry.get("easy_to_borrow", True)
         ):
             raise ValueError(f"SELL preset rejected by watchlist borrow gate for {m.symbol}")
-    now_ms = time.time_ns() // 1_000_000
     if live_intake:
         _check_live_intake(m, vu, now_ms, prof, wl_entry, expected_source)
 
@@ -2660,6 +2671,7 @@ def stage_tv_alert_preset(
     expected_source: _IntakeSource = "tradingview_pine_v6",
     observed_data_source: str | None = None,
     observed_data_ts_utc_ms: int | None = None,
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Validate, prune stale/executed on live intake, deduplicate, and atomically stage preset."""
     wl_data = _load_watchlist_manifest(watchlist_path)
@@ -2671,6 +2683,7 @@ def stage_tv_alert_preset(
         expected_source=expected_source,
         observed_data_source=observed_data_source,
         observed_data_ts_utc_ms=observed_data_ts_utc_ms,
+        now_utc=now_utc,
     )
     # Preview may replay a historical bar under an overnight profile, but cannot
     # stage a sub-minute, closed-market, or cross-session bell bar.
@@ -2686,7 +2699,7 @@ def stage_tv_alert_preset(
         if live_intake and staged_path.is_file():
             prune_and_archive_staged_presets(
                 staged_path=staged_path,
-                now_utc=datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=UTC),
+                now_utc=datetime.fromtimestamp(_resolve_now_ms(now_utc) / 1000, tz=UTC),
             )
         persist_staged_preset_record(
             staged_path,
@@ -3364,6 +3377,7 @@ def stage_first_hint_top_candidates(
                 venue=vu,
                 live_intake=live_intake,
                 expected_source=data_source,
+                now_utc=now_utc,
             )
         )
 

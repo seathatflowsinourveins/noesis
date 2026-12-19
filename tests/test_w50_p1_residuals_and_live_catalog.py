@@ -15,6 +15,7 @@ and `python -O` execution:
 from __future__ import annotations
 
 import ast
+import datetime as dt
 import hashlib
 import inspect
 import io
@@ -486,13 +487,18 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
         {**base, "signal": None},
         {**base, "symbol": "api.alpaca.markets"},
         {**base, "data_source": "http://127.0.0.1:4001"},
-        # Astra P1-4 regressions: float underflow to 0.0 and float rounding up to 1e9 fail closed.
+        # Astra P1-4 + W78-OCR-BRIDGE-01 regressions: underflow/huge decimals fail closed fast.
         {**base, "trigger_price": "1e-325"},
+        {**base, "trigger_price": "1e-50000"},
         {**base, "trigger_price": "999999999.999999999"},
     ]
     for mutated in bad_mutations:
         with pytest.raises(ValueError):
             bridge.validate_tv_display_alert_payload(mutated)
+    with pytest.raises(ValueError, match="1e-50000"):
+        bridge.validate_tv_display_alert_payload({**base, "trigger_price": "1e-50000"})
+    with pytest.raises(ValueError, match="timezone-aware"):
+        bridge.validate_tv_alert_payload(base, now_utc=dt.datetime(2026, 12, 18, 15, 0))
 
     # Astra P1-4 regression: distinct high-precision Decimals keep distinct IDs & lossless string.
     hp_a = bridge.validate_tv_display_alert_payload(

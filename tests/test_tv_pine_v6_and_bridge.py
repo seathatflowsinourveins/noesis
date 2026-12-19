@@ -1160,6 +1160,52 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
     assert "alertcondition()" in playbook
     assert "alert()" in playbook
 
+    from tier0_sota.tv.tickets import (
+        build_tv_alert_and_screener_blueprints,
+        build_tv_layout_blueprints,
+    )
+
+    layout_bp = build_tv_layout_blueprints({"active_session": "RTH"})
+    for layout in layout_bp["tradingview_layouts"]:
+        for pane in layout["panes"]:
+            assert "STD;Technical%1Ratings" not in pane["scripts"]
+    layout_a = next(
+        lyt
+        for lyt in layout_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_A_OMNI_4PANE_ACTIVE"
+    )
+    assert layout_a["panes"][0]["scripts"] == ["STD;VWAP", "STD;Volume%1Delta"]
+    assert layout_a["panes"][2]["scripts"] == [
+        "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+        "STD;VWAP",
+    ]
+    scr_bp = build_tv_alert_and_screener_blueprints({"active_session": "RTH"})
+    z_flag = next(
+        f for f in scr_bp["pine_screener_plot_flags"] if f["plot_title"] == "T0_TA14_VWAP_Z_DIST"
+    )
+    assert z_flag["condition"] == "abs(z) <= 2.0 (anti-chase ceiling)"
+    full_pb = render_tv_alerts_and_screener_playbook_markdown(scr_bp)
+    z_line = next(ln for ln in full_pb.splitlines() if "T0_TA14_VWAP_Z_DIST" in ln)
+    assert z_line.count("|") == 5
+    # Verify Draft 2020-12 schema_v1.json parity with Pydantic v2 TvAlertV1 dump
+    from jsonschema import FormatChecker
+
+    wire_fc = jsonschema.Draft202012Validator(schema_v1, format_checker=FormatChecker())
+    sample_wire = _build_canonical_rth_wire_payload(
+        symbol="NVDA",
+        side="BUY",
+        venue="IBKR",
+        venue_profile="IBKR_PAPER_4002",
+        trigger_px=Decimal("100.0"),
+        natr_pct=Decimal("0.012"),
+        bar_ms=1760542200000,
+        script_kind="indicator",
+    )
+    dumped = TvAlertV1.model_validate(sample_wire).model_dump(mode="json", exclude_none=True)
+    for k in ("trigger_price", "stop_price", "natr_pct"):
+        dumped[k] = float(dumped[k])
+    wire_fc.validate(dumped)
+
 
 def test_wave1b_pine_v6_parity_collars_htf_idx_1t_aggressor_hud_and_screener() -> None:
     """Pure-upstream companion bans varip/1T hacks and enforces two-index HTF, card & Screener."""

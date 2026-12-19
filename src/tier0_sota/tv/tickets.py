@@ -9434,8 +9434,8 @@ def build_tv_layout_blueprints(
                         "timeframe": "5m",
                         "extended_hours": True,
                         "scripts": [
-                            "STD;Technical%1Ratings",
                             "STD;VWAP",
+                            "STD;Volume%1Delta",
                         ],
                         "mode": "T0_MKT_STATUS",
                         "sync_group": "Independent",
@@ -9463,7 +9463,6 @@ def build_tv_layout_blueprints(
                         "scripts": [
                             "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
                             "STD;VWAP",
-                            "STD;Volume%1Delta",
                         ],
                         "mode": "PURE_UPSTREAM_HTF_CONTEXT",
                         "sync_group": "Blue",
@@ -9490,19 +9489,19 @@ def build_tv_layout_blueprints(
                         "slot": "Pane 1",
                         "symbol": "AMEX:SPY",
                         "timeframe": "5m",
-                        "scripts": ["STD;Technical%1Ratings", "STD;VWAP"],
+                        "scripts": ["STD;VWAP", "STD;Volume%1Delta"],
                     },
                     {
                         "slot": "Pane 2",
                         "symbol": "NASDAQ:QQQ",
                         "timeframe": "5m",
-                        "scripts": ["STD;Technical%1Ratings", "STD;VWAP"],
+                        "scripts": ["STD;VWAP", "STD;Volume%1Delta"],
                     },
                     {
                         "slot": "Pane 3",
                         "symbol": "NASDAQ:SOXX",
                         "timeframe": "5m",
-                        "scripts": ["STD;Technical%1Ratings", "STD;VWAP"],
+                        "scripts": ["STD;VWAP", "STD;Volume%1Delta"],
                     },
                     {
                         "slot": "Pane 4",
@@ -9553,7 +9552,7 @@ def build_tv_layout_blueprints(
                         "symbol": "AMEX:SPY",
                         "timeframe": "5m",
                         "extended_hours": True,
-                        "scripts": ["STD;Technical%1Ratings", "STD;VWAP"],
+                        "scripts": ["STD;VWAP", "STD;Volume%1Delta"],
                         "mode": "T0_MKT_STATUS",
                     },
                 ],
@@ -10766,7 +10765,7 @@ def build_tv_alert_and_screener_blueprints(
                 "plot_title": "T0_TA14_VWAP_Z_DIST",
                 "display_mode": "display.data_window",
                 "pine_scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
-                "condition": "|z| <= 2.0 (anti-chase ceiling)",
+                "condition": "abs(z) <= 2.0 (anti-chase ceiling)",
                 "signal_meaning": (
                     "Native Session VWAP Standard Deviation Distance (Anti-Chase Gate)"
                 ),

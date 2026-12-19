@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import ast
 import json
-import shutil
 import subprocess
+import sys
 import tempfile
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -585,7 +585,7 @@ def test_rule612_subpenny_and_penny_delegation_plus_redaction_and_risk_tamper(
 
 
 def test_zero_asserts_ast_hygiene_and_marimo_notebook_contract() -> None:
-    """Verify -O safety (0 asserts), zero hand-built charts/mo.md, and valid Marimo app export."""
+    """Verify -O safety (0 asserts), zero hand-built charts/mo.md, and Marimo retirement stub."""
     for path in (ENGINE_SRC, MARIMO_APP):
         src = path.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=str(path))
@@ -601,35 +601,29 @@ def test_zero_asserts_ast_hygiene_and_marimo_notebook_contract() -> None:
             assert forbidden not in src, f"Forbidden UI primitive {forbidden!r} in {path}"
 
     app_src = MARIMO_APP.read_text(encoding="utf-8")
-    assert '__generated_with = "0.26.1"' in app_src
-    assert "app = marimo.App(" in app_src
-    assert 'width="full"' in app_src
+    assert "RETIRED_MARIMO_COCKPIT: Final[bool] = True" in app_src
     assert 'if __name__ == "__main__":' in app_src
-    assert "app.run()" in app_src
-    assert "UNVERIFIED (NO DATA)" in app_src
-    assert "format_ranker_display_df(" in app_src
-    assert app_src.count("wrapped_columns=") >= 9
-    assert app_src.count("column_widths=") >= 9
-    for stale in (
-        "111 LOC",
-        "111 / 136",
-        "GATED_PENDING_UPSTREAM_MAP_BUMP",
-        "4/4 upstream",
-        "W39A 4/4 TV",
+    assert "raise SystemExit(" in app_src
+    for forbidden_marimo in (
+        "import marimo",
+        "marimo.App(",
+        "app.run(",
+        ":2718",
+        ":2719",
+        ":12720",
+        ":12736",
     ):
-        assert stale not in app_src, f"Stale pre-#462 copy {stale!r} still in {MARIMO_APP}"
-    assert '"Midpoint & Upstream": view5_body' in app_src
-    assert "TRACK1_PASSIVE_ENTRY_FORBIDDEN" in app_src
-
-    marimo_bin = shutil.which("marimo")
-    if marimo_bin is not None:
-        proc = subprocess.run(
-            [marimo_bin, "check", str(MARIMO_APP)],
-            capture_output=True,
-            text=True,
-            check=False,
+        assert forbidden_marimo not in app_src, (
+            f"Retired Marimo serving token {forbidden_marimo!r} still in {MARIMO_APP}"
         )
-        assert proc.returncode == 0, f"marimo check failed: {proc.stdout}\n{proc.stderr}"
+    proc = subprocess.run(
+        [sys.executable, "-B", "-O", str(MARIMO_APP)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode != 0
+    assert "retired" in proc.stderr.lower()
 
 
 def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
@@ -898,6 +892,33 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
     assert "Paper ($100k)" in board["Live TV Layout 3 (#462)"]["direct_upstream_target"]
     assert "i_show_card=false" in board["Live TV Layout 3 (#462)"]["reduction_delta"]
     assert "clean_status=True" in board["Live TV Layout 3 (#462)"]["reduction_delta"]
+
+    # W81 fail-closed regressions: missing companion/upstream-map.toml and drifted summary
+    missing_root = tmp_path / "missing_repo"
+    missing_root.mkdir()
+    missing_pine = cockpit.load_pine_companion_summary(missing_root)
+    assert missing_pine.passes_v2_contract is False
+    drift_cat_df, drift_diff_df = cockpit.build_tv_upstream_catalog_dfs(missing_root)
+    pine_lib_statuses = {
+        r["status"] for r in drift_cat_df.to_dicts() if r["kind"] == "Pine v6 Library"
+    }
+    assert pine_lib_statuses == {"NOT_IN_UPSTREAM_MAP"}
+    drift_gates = {r["library"]: r["migration_gate"] for r in drift_diff_df.to_dicts()}
+    assert drift_gates["TradingView/ta"] == "GATED_PENDING_UPSTREAM_MAP_BUMP"
+    drifted_summary = missing_pine.model_copy(
+        update={"loc": 180, "plot_slots": 20, "request_calls": 4, "alertcondition_count": 6}
+    )
+    drift_board = {
+        r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(drifted_summary)
+    }
+    for surf in (
+        "Pine v6 Companion LOC",
+        "Runtime Plot Slots",
+        "request.security* Calls",
+        "alertcondition / alert()",
+    ):
+        assert drift_board[surf]["status"] == "AUDIT_DRIFT"
+    assert drift_board["alertcondition / alert()"]["reduction_delta"] == "-87.50% / -100%"
 
 
 def test_tab5_midpoint_shadow_json_duckdb_and_corrupt_fail_closed(tmp_path: Path) -> None:
