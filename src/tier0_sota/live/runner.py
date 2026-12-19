@@ -35,6 +35,7 @@ from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.data.requests import StockQuotesRequest, StockTradesRequest
 from alpaca.trading.requests import GetOrderByIdRequest, GetOrdersRequest
+from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 
 from tier0_sota import conviction, engine, risk
 from tier0_sota.live.compounding_feedback import feedback_policy_fields
@@ -86,6 +87,11 @@ from tier0_sota.live.scanner import (
     ExtremeMoverScanner,
     ObserverCycle,
     ObserverRequestException,
+    _http_exc_status_code,
+    _is_genuine_transient_node,
+    _is_non_transient_node,
+    _is_timeout_node,
+    _iter_exception_chain,
     build_live_lane_preset_bundle,
 )
 from tier0_sota.tv.tickets import refresh_tickets_from_paths
@@ -933,12 +939,12 @@ def _is_deferrable_markout_error(exc: BaseException) -> bool:
     """
     if _has_permanent_reconcile_cause(exc):
         return False
-    if isinstance(exc, TimeoutError):
+    if _is_reconcile_timeout_error(exc):
         return True
     if isinstance(exc, ObserverRequestException):
         return _is_transient_reconcile_observer_error(exc)
     if isinstance(exc, APIError):
-        status = _http_status_code(exc)
+        status = _http_exc_status_code(exc)
         return status is not None and (status == 429 or 500 <= status <= 599)
     return False
 
@@ -959,7 +965,7 @@ def _refresh_markouts_best_effort(
     try:
         with _clamp_observer_deadlines(lane_deadline, lane.trading_client, data):
             refresh_markouts(lane, data)
-    except (APIError, ObserverRequestException, TimeoutError) as exc:
+    except (APIError, ObserverRequestException, TimeoutError, Urllib3TimeoutError) as exc:
         if not _is_deferrable_markout_error(exc):
             raise
         _clear_handled_observer_failure(
@@ -1513,84 +1519,32 @@ def _is_fail_closed_auth_error(exc: BaseException) -> bool:
 
 
 def _has_permanent_reconcile_cause(exc: BaseException) -> bool:
-    """Return True if ``exc`` or its explicit cause/arg chain holds a permanent failure."""
-    chain: list[BaseException] = [exc]
-    seen_ids: set[int] = set()
-    while chain:
-        cur = chain.pop()
-        if id(cur) in seen_ids:
-            continue
-        seen_ids.add(id(cur))
-        if any(
-            cls.__name__ in {"SSLError", "ChunkedEncodingError", "ContentDecodingError"}
-            for cls in type(cur).__mro__
-        ):
-            return True
-        cur_status = _http_status_code(cur)
-        if cur_status is None:
-            raw_code = getattr(cur, "status_code", None)
-            if raw_code is None:
-                raw_code = getattr(getattr(cur, "response", None), "status_code", None)
-            if isinstance(raw_code, int) and not isinstance(raw_code, bool):
-                cur_status = raw_code
-        if cur_status is not None and not (cur_status == 429 or 500 <= cur_status <= 599):
-            return True
-        if cur.__cause__ is not None:
-            chain.append(cur.__cause__)
-        chain.extend(arg for arg in cur.args if isinstance(arg, BaseException))
-    return False
+    """Return True if ``exc`` or its explicit cause/arg/reason chain holds a permanent failure."""
+    return any(_is_non_transient_node(node, root=exc) for node in _iter_exception_chain(exc))
 
 
 def _is_reconcile_timeout_error(exc: BaseException) -> bool:
-    """Return True when ``exc`` is a pure observer/requests timeout (never HTTP 4xx/5xx)."""
-    if _http_status_code(exc) is not None or _has_permanent_reconcile_cause(exc):
-        return False
-    if isinstance(exc, TimeoutError):
-        return True
-    mro = type(exc).__mro__
+    """Return True only for pure observer/requests/urllib3 timeouts (no HTTP status/cause)."""
+    chain = _iter_exception_chain(exc)
     if any(
-        cls.__name__ in {"Timeout", "ConnectTimeout", "ReadTimeout"}
-        and cls.__module__.startswith("requests.")
-        for cls in mro
+        _http_exc_status_code(node) is not None or _is_non_transient_node(node) for node in chain
     ):
-        return True
-    return any(
-        cls.__name__ in {"TimeoutError", "ReadTimeoutError", "ConnectTimeoutError"}
-        and cls.__module__.startswith("urllib3.")
-        for cls in mro
-    ) and not any(
-        cls.__name__
-        in {
-            "SSLError",
-            "ChunkedEncodingError",
-            "ContentDecodingError",
-            "ProtocolError",
-            "NewConnectionError",
-            "NameResolutionError",
-        }
-        for cls in mro
-    )
+        return False
+    return any(_is_timeout_node(node) for node in chain)
 
 
 def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> bool:
     """Return True for transient observer transport failures (Timeout/Connection/429/5xx).
 
-    Auth failures (401/403), 4xx client errors, and non-transport response-less errors
-    (InvalidURL, MissingSchema, InvalidSchema, URLRequired, JSONDecodeError, etc.) stay
-    strictly fail-closed.
+    Auth failures (401/403), 4xx client errors, excluded transport errors (SSLError,
+    ChunkedEncodingError, ContentDecodingError, ProtocolError, NewConnectionError,
+    NameResolutionError), and non-transport request errors (JSONDecodeError, InvalidURL, etc.)
+    stay strictly fail-closed.
     """
-    if _has_permanent_reconcile_cause(exc):
+    chain = _iter_exception_chain(exc)
+    if any(_is_non_transient_node(node, root=exc) for node in chain):
         return False
-    status = _http_status_code(exc)
-    if status is None:
-        if isinstance(exc, (TimeoutError, ConnectionError)):
-            return True
-        return any(
-            cls.__name__ in _TRANSIENT_OBSERVER_TRANSPORT_ERROR_NAMES
-            and cls.__module__.startswith("requests.")
-            for cls in type(exc).__mro__
-        )
-    return status == 429 or 500 <= status <= 599
+    return any(_is_genuine_transient_node(node) for node in chain)
 
 
 def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
@@ -1602,7 +1556,7 @@ def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
     if isinstance(exc, ObserverRequestException):
         return _is_transient_reconcile_observer_error(exc)
     if isinstance(exc, APIError):
-        status = _http_status_code(exc)
+        status = _http_exc_status_code(exc)
         return status is not None and (status == 429 or 500 <= status <= 599)
     if isinstance(exc, ValueError):
         return "causal quote" in str(exc)
@@ -4669,7 +4623,7 @@ def reconcile_fills(
             break
         try:
             activities = broker.get("/account/activities/FILL", params)
-        except (ObserverRequestException, TimeoutError) as exc:
+        except (ObserverRequestException, TimeoutError, Urllib3TimeoutError) as exc:
             if _is_reconcile_timeout_error(exc) and pages_processed > 0:
                 _clear_handled_observer_failure(
                     lane.trading_client,
@@ -5180,7 +5134,7 @@ def reconcile_fills(
                         order.client_order_id,
                     )
                 last_completed_fill = fill
-        except (ObserverRequestException, TimeoutError) as exc:
+        except (ObserverRequestException, TimeoutError, Urllib3TimeoutError) as exc:
             has_page_progress = last_completed_fill is not None and (
                 page_start_token is None or str(last_completed_fill["id"]) != page_start_token
             )
@@ -5660,7 +5614,13 @@ def _reconcile_lane_observation(
 
             refresh_paper_tca_calibration_manifest(lane.manifest_dir)
         run_markouts = not _reconcile_blocks_markout_refresh(lane)
-    except (APIError, ObserverRequestException, TimeoutError, ValueError) as exc:
+    except (
+        APIError,
+        ObserverRequestException,
+        TimeoutError,
+        Urllib3TimeoutError,
+        ValueError,
+    ) as exc:
         if not _is_deferrable_reconcile_error(exc):
             raise
         _clear_handled_observer_failure(

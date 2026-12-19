@@ -73,6 +73,7 @@ from nautilus_trader.indicators import (
 from requests import Response
 from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException, Timeout
+from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -736,11 +737,25 @@ FEED_BOUNDARY_FIRST_MINUTE_NO_BARS = "FEED_BOUNDARY_FIRST_MINUTE_NO_BARS"
 ObserverRequestException = RequestException
 
 
+NON_TRANSIENT_TRANSPORT_ERROR_NAMES = frozenset(
+    {
+        "SSLError",
+        "ChunkedEncodingError",
+        "ContentDecodingError",
+        "ProtocolError",
+        "NewConnectionError",
+        "NameResolutionError",
+    }
+)
 _TRANSIENT_TRF_TRANSPORT_ERROR_NAMES = frozenset(
     {"Timeout", "ConnectTimeout", "ReadTimeout", "ConnectionError"}
 )
-_NON_TRANSIENT_TIMEOUT_EXCLUSIONS = frozenset(
-    {"SSLError", "ChunkedEncodingError", "ContentDecodingError", "ProtocolError"}
+_TRANSIENT_REQUEST_WRAPPER_NAMES = _TRANSIENT_TRF_TRANSPORT_ERROR_NAMES | {
+    "RetryError",
+    "ProxyError",
+}
+_TRANSIENT_URLLIB3_TIMEOUT_NAMES = frozenset(
+    {"TimeoutError", "ReadTimeoutError", "ConnectTimeoutError"}
 )
 
 
@@ -750,7 +765,7 @@ def _http_exc_status_code(exc: BaseException | None) -> int | None:
     code = getattr(exc, "status_code", None)
     if code is None:
         code = getattr(getattr(exc, "response", None), "status_code", None)
-    return int(code) if isinstance(code, int) else None
+    return int(code) if isinstance(code, int) and not isinstance(code, bool) else None
 
 
 def _is_exempt_order_404(response: Response) -> bool:
@@ -759,77 +774,108 @@ def _is_exempt_order_404(response: Response) -> bool:
     )
 
 
-def _has_non_transient_cause(exc: BaseException) -> bool:
-    """Return True if ``exc`` or its explicit cause/arg chain carries a permanent error."""
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    """Return ``exc`` and explicit ``__cause__``, ``.args``, and ``.reason`` nodes."""
     stack: list[BaseException] = [exc]
     seen: set[int] = set()
+    chain: list[BaseException] = []
     while stack:
         cur = stack.pop()
         if id(cur) in seen:
             continue
         seen.add(id(cur))
-        if any(
-            cls.__name__ in {"SSLError", "ChunkedEncodingError", "ContentDecodingError"}
-            for cls in type(cur).__mro__
-        ):
-            return True
-        status = _http_exc_status_code(cur)
-        if status is not None and not (status == 429 or 500 <= status <= 599):
-            return True
+        chain.append(cur)
+        reason = getattr(cur, "reason", None)
+        if isinstance(reason, BaseException):
+            stack.append(reason)
         if cur.__cause__ is not None:
             stack.append(cur.__cause__)
         stack.extend(arg for arg in cur.args if isinstance(arg, BaseException))
-    return False
+    return chain
 
 
-def _is_transient_trf_error(exc: BaseException) -> bool:
-    """Return True only for transient TRF transport failures (Timeout/Connection/429/5xx)."""
-    if _has_non_transient_cause(exc):
-        return False
-    status = _http_exc_status_code(exc)
-    if status is not None:
-        return status == 429 or 500 <= status <= 599
-    if isinstance(exc, (TimeoutError, ConnectionError)):
+def _is_non_transient_node(node: BaseException, *, root: BaseException | None = None) -> bool:
+    """Return True if a single chain node is permanent, excluded transport, or non-transport."""
+    mro = type(node).__mro__
+    if any(cls.__name__ in NON_TRANSIENT_TRANSPORT_ERROR_NAMES for cls in mro):
         return True
-    mro = type(exc).__mro__
+    status = _http_exc_status_code(node)
+    if status is not None:
+        return not (status == 429 or 500 <= status <= 599)
+    if isinstance(node, RequestException):
+        return not any(
+            cls.__name__ in _TRANSIENT_REQUEST_WRAPPER_NAMES
+            and cls.__module__.startswith("requests.")
+            for cls in mro
+        )
+    if type(node).__module__.startswith("urllib3."):
+        return not (
+            any(
+                cls.__name__ in _TRANSIENT_URLLIB3_TIMEOUT_NAMES
+                and cls.__module__.startswith("urllib3.")
+                for cls in mro
+            )
+            or type(node).__name__ == "MaxRetryError"
+        )
+    return isinstance(node, ValueError) and node is not root
+
+
+def _is_timeout_node(node: BaseException) -> bool:
+    """Return True if ``node`` itself represents a genuine stdlib/requests/urllib3 timeout."""
+    if isinstance(node, TimeoutError):
+        return True
+    mro = type(node).__mro__
     if any(
-        cls.__name__ in _TRANSIENT_TRF_TRANSPORT_ERROR_NAMES
+        cls.__name__ in {"Timeout", "ConnectTimeout", "ReadTimeout"}
         and cls.__module__.startswith("requests.")
         for cls in mro
     ):
         return True
     return any(
-        "TimeoutError" in cls.__name__ and cls.__module__.startswith("urllib3.") for cls in mro
-    ) and not any(cls.__name__ in _NON_TRANSIENT_TIMEOUT_EXCLUSIONS for cls in mro)
+        cls.__name__ in _TRANSIENT_URLLIB3_TIMEOUT_NAMES and cls.__module__.startswith("urllib3.")
+        for cls in mro
+    )
 
 
-def _single_exception_rank(exc: BaseException) -> int:
-    code = _http_exc_status_code(exc)
-    if code in (401, 403):
+def _is_genuine_transient_node(node: BaseException) -> bool:
+    """Return True if ``node`` itself is a genuine transient transport failure or 429/5xx."""
+    if _is_timeout_node(node) or isinstance(node, ConnectionError):
+        return True
+    status = _http_exc_status_code(node)
+    if status is not None:
+        return status == 429 or 500 <= status <= 599
+    return any(
+        cls.__name__ in _TRANSIENT_TRF_TRANSPORT_ERROR_NAMES
+        and cls.__module__.startswith("requests.")
+        for cls in type(node).__mro__
+    )
+
+
+def _has_non_transient_cause(exc: BaseException) -> bool:
+    """Return True if ``exc`` or its explicit cause/arg/reason chain carries a permanent error."""
+    return any(_is_non_transient_node(node, root=exc) for node in _iter_exception_chain(exc))
+
+
+def _is_transient_trf_error(exc: BaseException) -> bool:
+    """Return True only for genuine transient TRF failures with zero permanent causes."""
+    chain = _iter_exception_chain(exc)
+    if any(_is_non_transient_node(node) for node in chain):
+        return False
+    return any(_is_genuine_transient_node(node) for node in chain)
+
+
+def _worker_error_rank(exc: BaseException) -> int:
+    chain = _iter_exception_chain(exc)
+    if any(_http_exc_status_code(node) in (401, 403) for node in chain):
         return 0
-    if code is not None and 400 <= code < 500 and code != 429:
+    if any(
+        (code := _http_exc_status_code(node)) is not None and 400 <= code < 500 and code != 429
+        for node in chain
+    ):
         return 1
     if not _is_transient_trf_error(exc):
         return 2
     return 3
-
-
-def _worker_error_rank(exc: BaseException) -> int:
-    stack: list[BaseException] = [exc]
-    seen: set[int] = set()
-    best = 3
-    while stack:
-        cur = stack.pop()
-        if id(cur) in seen:
-            continue
-        seen.add(id(cur))
-        best = min(best, _single_exception_rank(cur))
-        if best == 0:
-            return 0
-        if cur.__cause__ is not None:
-            stack.append(cur.__cause__)
-        stack.extend(arg for arg in cur.args if isinstance(arg, BaseException))
-    return best
 
 
 def _prioritized_worker_error(
@@ -9233,7 +9279,15 @@ class ExtremeMoverScanner:
                 sort=sort,
                 limit=limit,
             )
-        except (APIError, OSError, ValueError, TypeError, AttributeError, RuntimeError) as exc:
+        except (
+            APIError,
+            OSError,
+            ValueError,
+            TypeError,
+            AttributeError,
+            RuntimeError,
+            Urllib3TimeoutError,
+        ) as exc:
             with obs._failure_lock:
                 latched_failure = obs.failure
             if not _is_transient_trf_error(exc):
@@ -9255,7 +9309,9 @@ class ExtremeMoverScanner:
                     if obs.failure is None or _is_transient_trf_error(obs.failure):
                         obs.failure = None
             obs.status["trf"] = (
-                "timeout" if isinstance(exc, (Timeout, TimeoutError)) else "unavailable"
+                "timeout"
+                if isinstance(exc, (Timeout, TimeoutError, Urllib3TimeoutError))
+                else "unavailable"
             )
             logging.getLogger(__name__).warning(
                 "Scanner TRF enrichment degraded (%s: %s); preserving required SIP bars",

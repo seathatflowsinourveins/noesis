@@ -21,15 +21,25 @@ from requests import Request, Response, Session
 from requests.adapters import HTTPAdapter
 from requests.exceptions import (
     ChunkedEncodingError,
+    ConnectTimeout,
     HTTPError,
+    InvalidURL,
     JSONDecodeError,
     ReadTimeout,
     SSLError,
     Timeout,
 )
 from requests.exceptions import ConnectionError as RequestsConnectionError
+from urllib3.connection import HTTPConnection
 from urllib3.connectionpool import HTTPConnectionPool
-from urllib3.exceptions import ReadTimeoutError
+from urllib3.exceptions import (
+    ConnectTimeoutError,
+    MaxRetryError,
+    NameResolutionError,
+    NewConnectionError,
+    ProtocolError,
+    ReadTimeoutError,
+)
 
 from tier0_sota.live import runner, scanner
 
@@ -960,6 +970,93 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
 
     _run_batched_worker_prio(_bars_body_timeout_first, JSONDecodeError)
     _run_batched_worker_prio(_bars_json_error_first, JSONDecodeError)
+
+    # R11-P1-1: MaxRetryError(ConnectTimeoutError) keeps rank 3 so JSONDecodeError always wins.
+    u3_pool = HTTPConnectionPool("data.alpaca.markets")
+    try:
+        raise ConnectTimeout(
+            MaxRetryError(
+                u3_pool,
+                "/v2/stocks/bars",
+                reason=ConnectTimeoutError("connect timed out"),
+            )
+        )
+    except ConnectTimeout as raw_connect_timeout:
+        try:
+            raise Timeout("Observer stage deadline expired") from raw_connect_timeout
+        except Timeout as wrapped_connect_timeout:
+            connect_timeout_exc = wrapped_connect_timeout
+
+    assert scanner._is_transient_trf_error(connect_timeout_exc)
+    assert scanner._worker_error_rank(connect_timeout_exc) == 3
+
+    def _bars_connect_timeout_first(_dc, req, **_kw):
+        if "S000" in req.symbol_or_symbols:
+            raise connect_timeout_exc
+        raise json_decode_exc
+
+    def _bars_json_before_connect_timeout(_dc, req, **_kw):
+        if "S000" in req.symbol_or_symbols:
+            raise json_decode_exc
+        raise connect_timeout_exc
+
+    _run_batched_worker_prio(_bars_connect_timeout_first, JSONDecodeError)
+    _run_batched_worker_prio(_bars_json_before_connect_timeout, JSONDecodeError)
+
+    # R11-P1-2 & P2-1: Excluded transport & non-transport RequestExceptions fail closed.
+    u3_conn = HTTPConnection("data.alpaca.markets")
+    excluded_trf_excs = (
+        NewConnectionError(u3_conn, "connection refused"),
+        NameResolutionError("data.alpaca.markets", u3_conn, socket.gaierror("dns lookup failed")),
+        ProtocolError("connection aborted"),
+        RequestsConnectionError(NewConnectionError(u3_conn, "wrapped refusal")),
+        RequestsConnectionError(
+            NameResolutionError("data.alpaca.markets", u3_conn, socket.gaierror("wrapped dns"))
+        ),
+        RequestsConnectionError(ProtocolError("wrapped protocol abort")),
+        RequestsConnectionError(InvalidURL("bad url")),
+        RequestsConnectionError(json_decode_exc),
+        MaxRetryError(u3_pool, "/v2/stocks/trades", reason=None),
+    )
+    for perm_trf_exc in excluded_trf_excs:
+        assert not scanner._is_transient_trf_error(perm_trf_exc)
+        assert scanner._worker_error_rank(perm_trf_exc) == 2
+        assert not runner._is_deferrable_reconcile_error(perm_trf_exc)
+
+    # Raw urllib3 ReadTimeoutError degrades TRF cleanly, while raw NewConnectionError raises.
+    obs_u3_to = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sc_u3_to = scanner.ExtremeMoverScanner(
+        observer=obs_u3_to,
+        pin_symbols=("NVDA",),
+        data_client=SimpleNamespace(get_stock_trades=lambda *_a, **_k: {}),
+    )
+    raw_u3_read_to = ReadTimeoutError(
+        u3_pool, "http://data.alpaca.markets/v2/stocks/trades", "Read timed out."
+    )
+    with (
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars),
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_trf_window", side_effect=raw_u3_read_to),
+    ):
+        obs_u3_to.call("sip", 5.0, lambda: sc_u3_to._enrich_sip(["NVDA"], datetime.now(UTC)))
+    assert obs_u3_to.status["trf"] == "timeout"
+
+    obs_u3_perm = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sc_u3_perm = scanner.ExtremeMoverScanner(
+        observer=obs_u3_perm,
+        pin_symbols=("NVDA",),
+        data_client=SimpleNamespace(get_stock_trades=lambda *_a, **_k: {}),
+    )
+    with (
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars),
+        patch.object(
+            scanner.ExtremeMoverScanner,
+            "_fetch_trf_window",
+            side_effect=NewConnectionError(u3_conn, "connection refused"),
+        ),
+        pytest.raises(NewConnectionError),
+    ):
+        obs_u3_perm.call("sip", 5.0, lambda: sc_u3_perm._enrich_sip(["NVDA"], datetime.now(UTC)))
+    assert obs_u3_perm.status["sip"] == "unavailable"
 
 
 if __name__ == "__main__":

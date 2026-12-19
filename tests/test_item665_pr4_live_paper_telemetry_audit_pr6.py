@@ -5,6 +5,7 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
+import socket
 import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -19,6 +20,15 @@ import requests
 from alpaca.common.exceptions import APIError
 from alpaca.trading.client import TradingClient
 from requests.adapters import HTTPAdapter
+from urllib3.connection import HTTPConnection
+from urllib3.connectionpool import HTTPConnectionPool
+from urllib3.exceptions import (
+    ConnectTimeoutError,
+    NameResolutionError,
+    NewConnectionError,
+    ProtocolError,
+    ReadTimeoutError,
+)
 
 from tier0_sota import risk
 from tier0_sota.live import (
@@ -4979,6 +4989,124 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
             return super().get(_path, params)
 
     _assert_pass2_wrapped_perm_raises("bp_422", _BetweenPagesPermBroker(), bp_perm_exc)
+
+    # R11-P1-2, P2-1 & P2-2: Raw/excluded urllib3 errors and Timeout-wrapped 429/503 handling.
+    r11_pool = HTTPConnectionPool("paper-api.alpaca.markets")
+    r11_conn = HTTPConnection("paper-api.alpaca.markets")
+    for raw_u3_to in (
+        ReadTimeoutError(r11_pool, "/v2/account/activities/FILL", "Read timed out."),
+        ConnectTimeoutError("connect timed out"),
+    ):
+        assert runner._is_reconcile_timeout_error(raw_u3_to)
+        assert runner._is_deferrable_reconcile_error(raw_u3_to)
+
+    for excl_idx, excl_exc in enumerate(
+        (
+            NewConnectionError(r11_conn, "connection refused"),
+            NameResolutionError(
+                "paper-api.alpaca.markets", r11_conn, socket.gaierror("dns failed")
+            ),
+            requests.exceptions.ConnectionError(ProtocolError("aborted")),
+            requests.exceptions.ConnectionError(requests.exceptions.InvalidURL("bad url")),
+        )
+    ):
+        assert not runner._is_reconcile_timeout_error(excl_exc)
+        assert not runner._is_deferrable_reconcile_error(excl_exc)
+
+        class _ExclMidBroker(_Pass2MidParkedTimeoutBroker):
+            def __init__(self, exc_to_raise: BaseException) -> None:
+                self._exc_to_raise = exc_to_raise
+
+            def get_order_by_id(self, oid: str, _req: Any = None) -> SimpleNamespace:
+                if oid == "ord-mid-timeout":
+                    raise self._exc_to_raise
+                return super().get_order_by_id(oid, _req)
+
+        _assert_pass2_wrapped_perm_raises(f"excl_{excl_idx}", _ExclMidBroker(excl_exc), excl_exc)
+
+    # P2-2: Timeout wrapping 429/503 in Pass 2 must count reconcile_faults (not 0-fault defer).
+    def _run_pass2_page1_exc(
+        tag: str, exc_to_raise: BaseException
+    ) -> tuple[Any, dict[str, Any], Any]:
+        case_dir = tmp_path / f"p2_fault_mode_{tag}"
+        case_dir.mkdir()
+
+        class _Page1FailBroker(_Pass2BetweenPagesTimeoutBroker):
+            def get(self, _path: str, _params: dict[str, Any]) -> list[dict[str, Any]]:
+                raise exc_to_raise
+
+        pa_case = paper_farm.AlpacaPaperLane(
+            account="ALPACA_PA1",
+            trading_client=_Page1FailBroker(),
+            symbol_lock=paper_farm.CrossLaneSymbolLock(),
+            manifest_dir=case_dir,
+            paper_only=True,
+            live_execution_enabled=False,
+        )
+        _seed_reconcile_decisions_db(
+            pa_case.duckdb_path,
+            {
+                f"cid-fault-mode-{tag}": (
+                    "NVDA",
+                    "LONG",
+                    Decimal("120.00"),
+                    Decimal("120.00"),
+                    "RTH",
+                    "TREND_ALIGNED_LONG",
+                    Decimal("0.0"),
+                    Decimal("119.00"),
+                    now - timedelta(minutes=1),
+                )
+            },
+        )
+        with runner.open_bounded_duckdb(pa_case.duckdb_path) as con_case:
+            runner.ensure_tca_table(con_case)
+            runner.ensure_wire_table(con_case)
+            runner.ensure_parked_fills_table(con_case)
+        prior = {
+            "reconcile_clean": False,
+            "backlog_remaining": True,
+            "zero_progress_deferral": False,
+            "reconcile_deferred_by_deadline": True,
+            "reconcile_parked_fills_count": 0,
+            "reconcile_caught_up": False,
+            "remaining_lookups": 30,
+            "error": None,
+        }
+        runner._set_last_reconcile_outcome(pa_case, prior)
+        with monkeypatch.context() as mp_case:
+            mp_case.setattr(runner, "reconcile_fills", real_reconcile_fills)
+            res = runner._reconcile_lane_observation(
+                pa_case,
+                shared_data,
+                lane_deadline=time.monotonic() + 30.0,
+                run_parked_step=False,
+                catchup_after_progress=True,
+            )
+        return res, dict(pa_case.counters), runner.last_reconcile_outcome(pa_case)
+
+    raw_read_res, raw_read_counters, _ = _run_pass2_page1_exc(
+        "raw_read_to",
+        ReadTimeoutError(r11_pool, "/v2/account/activities/FILL", "Read timed out."),
+    )
+    assert raw_read_res[0] is None and raw_read_res[3] is False
+    assert raw_read_counters.get("reconcile_faults", 0) == 0
+
+    for transient_idx, wrapped_http_exc in enumerate(
+        (
+            _with_cause(
+                requests.exceptions.Timeout("wrapped 503"),
+                APIError('{"message":"upstream 503"}', http_error=_make_http_error(503)),
+            ),
+            _with_cause(requests.exceptions.Timeout("wrapped 429"), _make_http_error(429)),
+        )
+    ):
+        assert not runner._is_reconcile_timeout_error(wrapped_http_exc)
+        assert runner._is_deferrable_reconcile_error(wrapped_http_exc)
+        w_res, w_counters, w_out = _run_pass2_page1_exc(f"http_{transient_idx}", wrapped_http_exc)
+        assert w_res[0] is False and w_res[3] is True
+        assert w_counters["reconcile_faults"] == 1
+        assert w_out is None
 
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(
