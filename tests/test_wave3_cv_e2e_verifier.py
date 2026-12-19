@@ -201,11 +201,14 @@ def _encode_png_and_luma_stats(img: Image.Image) -> tuple[bytes, float, float]:
 
 
 def test_cv_e2e_verifier_real_pillow_png_luma_and_blank_frame_rejection() -> None:
-    """Real Pillow PNG frames verify luma stddev, p99-p01 contrast, and solid-black rejection."""
+    """Test verify_cv_e2e_capture threshold logic on synthetic Pillow PNG fixtures.
+
+    Exercises real Pillow PNG rendering and luma/contrast math — not live Playwright capture or OCR.
+    """
     width, height = 1440, 900
     prewall_ts = datetime(2026, 9, 24, 15, 0, tzinfo=UTC)
 
-    # 1. Realistic dark-mode dashboard frame rendered with Pillow primitives
+    # 1. Synthetic dark-mode dashboard frame rendered with Pillow primitives
     frame = Image.new("RGB", (width, height), color=(15, 20, 28))
     draw = ImageDraw.Draw(frame)
     # Bright safety header banner + high-contrast KPI panels & table rows (>=2% bright ink)
@@ -223,9 +226,9 @@ def test_cv_e2e_verifier_real_pillow_png_luma_and_blank_frame_rejection() -> Non
     assert contrast_p99_p01 >= 120.0
 
     ok_cap = cv.CvCaptureArtifact(
-        surface="marimo_cockpit_2719",
+        surface="grafana_13001",
         capture_method="playwright_loopback",
-        target_uri="http://127.0.0.1:2719/",
+        target_uri="http://127.0.0.1:13001/",
         viewport_width=width,
         viewport_height=height,
         image_sha256=cv.compute_capture_sha256(png_bytes),
@@ -273,3 +276,30 @@ def test_cv_e2e_verifier_real_pillow_png_luma_and_blank_frame_rejection() -> Non
     assert blank_receipt.verdict == "FAIL"
     assert "blank_or_flat_canvas:luma_stddev=0.000" in blank_receipt.reasons
     assert "low_ink_contrast_p99_p01:0.0" in blank_receipt.reasons
+
+    # 3. Low-contrast-only real Pillow PNG (luma_stddev=20.0 >= 2.0, contrast=40.0 < 120.0)
+    low_contrast_frame = Image.new("RGB", (width, height), color=(40, 40, 40))
+    ImageDraw.Draw(low_contrast_frame).rectangle([0, 0, width // 2 - 1, height], fill=(80, 80, 80))
+    lc_bytes, lc_std, lc_contrast = _encode_png_and_luma_stats(low_contrast_frame)
+    assert lc_std == pytest.approx(20.0)
+    assert lc_contrast == 40.0
+    lc_cap = ok_cap.model_copy(
+        update={
+            "image_sha256": cv.compute_capture_sha256(lc_bytes),
+            "image_bytes_len": len(lc_bytes),
+        }
+    )
+    lc_audit = ok_audit.model_copy(update={"luma_stddev": lc_std, "contrast_p99_p01": lc_contrast})
+    lc_receipt = cv.verify_cv_e2e_capture(capture=lc_cap, pixel_ocr=lc_audit, now_utc=prewall_ts)
+    assert lc_receipt.verdict == "FAIL"
+    assert "low_ink_contrast_p99_p01:40.0" in lc_receipt.reasons
+    assert not any(r.startswith("blank_or_flat_canvas") for r in lc_receipt.reasons)
+
+    # 4. Low-luma-only isolated threshold check (luma_stddev=1.0 < 2.0, contrast=150.0 >= 120.0)
+    low_luma_audit = ok_audit.model_copy(update={"luma_stddev": 1.0, "contrast_p99_p01": 150.0})
+    ll_receipt = cv.verify_cv_e2e_capture(
+        capture=ok_cap, pixel_ocr=low_luma_audit, now_utc=prewall_ts
+    )
+    assert ll_receipt.verdict == "FAIL"
+    assert "blank_or_flat_canvas:luma_stddev=1.000" in ll_receipt.reasons
+    assert not any(r.startswith("low_ink_contrast_p99_p01") for r in ll_receipt.reasons)

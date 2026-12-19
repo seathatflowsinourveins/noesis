@@ -1,7 +1,10 @@
 """Wave 89 upstream SOTA tests for discovery (Pandera/River/skchange/ruptures) & promotion merit.
 
-Zero mocks, zero ``monkeypatch``, and zero holdout timestamps (all synthetic timestamps are
-strictly ``<= 2026-09-25T23:59:59Z``).
+Zero mocks, zero ``monkeypatch``, and zero holdout timestamps: all positive synthetic timestamps
+are strictly ``<= 2026-09-25T23:59:59Z`` (post-cooloff promotion checks clamp ``<= 2026-09-30``),
+explicitly exempting the in-memory post-wall negative control
+``DISCOVERY_WALL_UTC_NS + BAR_DURATION_NS`` in
+``test_discovery_validate_causal_bars_rejects_invalid_frames``.
 """
 
 from __future__ import annotations
@@ -173,6 +176,56 @@ def test_river_adwin_detects_step_shift_and_ignores_stationary() -> None:
             shift_drifts += 1
     assert shift_drifts >= 1
 
+    # Also exercise ADWIN through the real repository consumer (discovery.py:543-547)
+    # with VIX held flat at 15.0 so regime=-1 is driven by price/return drift, not VIX stress.
+    def _spy_vix_frame(returns: list[float]) -> pl.DataFrame:
+        rows: list[dict[str, Any]] = []
+        px = 500.0
+        for i, ret in enumerate(returns):
+            t_ns = _PREWALL_START_NS + i * discovery.BAR_DURATION_NS
+            o = px
+            c = px * (1.0 + ret)
+            rows.append(
+                {
+                    "symbol": "SPY",
+                    "t_ns": t_ns,
+                    "o": o,
+                    "h": max(o, c) * 1.0001,
+                    "l": min(o, c) * 0.9999,
+                    "c": c,
+                    "v": 10_000.0,
+                }
+            )
+            rows.append(
+                {
+                    "symbol": "VIX",
+                    "t_ns": t_ns,
+                    "o": 15.0,
+                    "h": 15.1,
+                    "l": 14.9,
+                    "c": 15.0,
+                    "v": 1_000.0,
+                }
+            )
+            px = c
+        return pl.DataFrame(rows).with_columns(pl.col("t_ns").cast(pl.Int64))
+
+    calm_rets = [0.0] + [0.0002] * 159
+    shock_rets = [0.0] + [0.0002] * 79 + [-0.20] * 80
+    consumer_adwin = ADWIN(delta=0.01)
+    drift_indices = [
+        i
+        for i, b in enumerate(shock_rets)
+        if (consumer_adwin.update(abs(b)), consumer_adwin.drift_detected and b < 0)[1]
+    ]
+    assert drift_indices
+
+    calm_reg = discovery.compute_causal_market_regime(_spy_vix_frame(calm_rets))
+    shock_reg = discovery.compute_causal_market_regime(_spy_vix_frame(shock_rets))
+    assert -1 not in calm_reg.values()
+    shock_ts = sorted(shock_reg)
+    assert all(shock_reg[shock_ts[idx]] == -1 for idx in drift_indices)
+
 
 def test_compute_causal_market_regime_prefix_non_lookahead() -> None:
     k = 80
@@ -255,17 +308,28 @@ def test_ruptures_pelt_threshold_parity_short_and_shifted() -> None:
 # --- 5. Hypothesis RuleBasedStateMachine (live promotion parity) ----------------------------------
 
 
+_MERIT_MAX_PREWALL_TS = datetime(2026, 9, 30, 15, 0, 0, tzinfo=UTC)
+
+
 class _MeritEvidenceFixture:
-    """Module-level temporary pre-wall merit evidence directory (zero mocks)."""
+    """Module-level temporary pre-wall merit evidence cache (zero mocks)."""
 
     def __init__(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory(prefix="noesis-w89-merit-")
-        plan = tlm._base_plan(before=_MERIT_NOW_TS)
-        self.manifests_dir = tlm._write_plan(Path(self._tmpdir.name), plan, now=_MERIT_NOW_TS)
-        self.evidence = merit._read_evidence(self.manifests_dir)
+        self._cache: dict[datetime, Any] = {}
+        self._get_evidence(_MERIT_NOW_TS)
+
+    def _get_evidence(self, now: datetime) -> Any:
+        if now not in self._cache:
+            subdir = Path(self._tmpdir.name) / now.strftime("%Y%m%dT%H%M%SZ")
+            subdir.mkdir(parents=True, exist_ok=True)
+            plan = tlm._base_plan(before=now)
+            manifests_dir = tlm._write_plan(subdir, plan, now=now)
+            self._cache[now] = merit._read_evidence(manifests_dir)
+        return self._cache[now]
 
     def evaluate(self, prior_state: dict[str, Any] | None, now: datetime) -> dict[str, Any]:
-        return merit._evaluate(self.evidence, _MERIT_THRESHOLDS, now, prior_state)
+        return merit._evaluate(self._get_evidence(now), _MERIT_THRESHOLDS, now, prior_state)
 
 
 _SHARED_EVIDENCE: _MeritEvidenceFixture | None = None
@@ -377,6 +441,13 @@ class LivePromotionStateMachine(RuleBasedStateMachine):
             assert self.state["legs"][leg]["live_entry_eligible"] is False
 
     @rule()
+    def step_advance_clock_prewall(self) -> None:
+        next_now = self.now + timedelta(days=1)
+        if next_now <= _MERIT_MAX_PREWALL_TS:
+            self.now = next_now
+        self.seen_transitions.add("advance_clock_prewall")
+
+    @rule()
     def step_clean_merit_pass(self) -> None:
         prior_statuses = {leg: self.state["legs"][leg]["status"] for leg in merit.LEGS}
         record = self._fixture.evaluate(self.state, self.now)
@@ -399,7 +470,20 @@ class LivePromotionStateMachine(RuleBasedStateMachine):
                 cooloff = entry["cooloff"]
                 assert cooloff is not None
                 completed = cooloff["cooloff_sessions_completed"]
-                if completed is None or completed < _MERIT_THRESHOLDS.demotion_cooloff_sessions:
+                if cooloff["released"] is True:
+                    assert entry["status"] == "PROMOTED"
+                    assert entry["live_entry_eligible"] is True
+                else:
+                    assert (
+                        completed is None
+                        or completed < _MERIT_THRESHOLDS.demotion_cooloff_sessions
+                        or cooloff["evidence_newer_than_demotion"] is not True
+                        or (
+                            cooloff["live_causes"]
+                            and (cooloff["live_confirmed_round_trips_after_demotion"] or 0)
+                            < merit.LIVE_CAUSE_RELEASE_CONFIRMED_ROUND_TRIPS
+                        )
+                    )
                     assert entry["status"] == "DEMOTED"
                     assert "DEMOTION_LATCHED" in entry["hold_reasons"]
                     assert entry["live_entry_eligible"] is False
@@ -453,6 +537,8 @@ def test_live_promotion_paper_to_promoted_to_demoted_liveness() -> None:
     assert s2["legs"]["LONG"]["transition"] == "DEMOTED"
     assert s2["legs"]["LONG"]["live_entry_eligible"] is False
     assert "LIVE_PROTECTION_FAULT" in s2["legs"]["LONG"]["demotion_reasons"]
+    assert s2["legs"]["SHORT"]["status"] == "PROMOTED"
+    assert s2["legs"]["SHORT"]["live_entry_eligible"] is True
 
     # Re-evaluating cleanly during cooloff (< 5 sessions) keeps LONG latched DEMOTED.
     rec2 = fixture.evaluate(s2, _MERIT_NOW_TS)
@@ -466,3 +552,28 @@ def test_live_promotion_paper_to_promoted_to_demoted_liveness() -> None:
     assert s3["legs"]["LONG"]["status"] == "DEMOTED"
     assert "DEMOTION_LATCHED" in s3["legs"]["LONG"]["hold_reasons"]
     assert s3["legs"]["LONG"]["live_entry_eligible"] is False
+
+    # Post-cooloff (>= 5 XNYS sessions, still strictly <= 2026-09-30) with fresh manifests
+    # newer than demotion and required clean operator-confirmed live round trips -> re-promoted.
+    post_cooloff_ts = _MERIT_MAX_PREWALL_TS
+    rec_post = fixture.evaluate(s2, post_cooloff_ts)
+    confirmed_trips = tlm._trips(
+        merit.LIVE_CAUSE_RELEASE_CONFIRMED_ROUND_TRIPS,
+        start=_MERIT_NOW_TS + timedelta(minutes=5),
+        authority="OPERATOR_CONFIRMED",
+    )
+    s4 = merit.next_promotion_state(
+        s2,
+        rec_post,
+        live_evidence=tlm._live(confirmed_trips),
+        now_utc=post_cooloff_ts,
+        thresholds=_MERIT_THRESHOLDS,
+    )
+    assert s4["legs"]["LONG"]["status"] == "PROMOTED"
+    assert s4["legs"]["LONG"]["transition"] == "PROMOTED"
+    assert s4["legs"]["LONG"]["live_entry_eligible"] is True
+    assert s4["legs"]["LONG"]["cooloff"]["released"] is True
+    assert (
+        s4["legs"]["LONG"]["cooloff"]["cooloff_sessions_completed"]
+        >= _MERIT_THRESHOLDS.demotion_cooloff_sessions
+    )
