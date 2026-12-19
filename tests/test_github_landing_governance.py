@@ -6073,9 +6073,9 @@ TEST_DURATIONS_PROVENANCE: dict[str, Any] = {
         "junit_xml_sha256": "6ad78f9f4344739255cb6529e62fbf84ea12262de5b0b1a7d8f481cb7dcf89d7",
         "delta_pairs_sha256": "32e680650b272db29835600f1390e3d845ffd8645e9b52d2b3d94c59fedd5120",
     },
-    "pair_count": 11258,
+    "pair_count": 11259,
     "pairs_sha256": "0f2d607ba1f4ef71d5eae6250f4b36eb69700eef1ecf76d91da268218a60f060",
-    "provenance_sha256": "a1e623dfc9f1c1dbedb4c034101ff602aef8ab328ed3a1eab1e724a3792ed39e",
+    "provenance_sha256": "7d6de7635ffe92e03da99cde4fe3044dbefd1fccc08c4b7c0edbb2c2222193b9",
 }
 
 
