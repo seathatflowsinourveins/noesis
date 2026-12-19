@@ -23,7 +23,9 @@ from decimal import Decimal, InvalidOperation
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Final, Literal
+from zoneinfo import ZoneInfo
 
+import pandas_market_calendars as mcal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic.dataclasses import dataclass
 
@@ -2452,11 +2454,47 @@ CLOSING_INCENTIVE_RTH_CLOSE_COLLAR_BPS: Final[Decimal] = Decimal("15")
 CLOSING_INCENTIVE_RISK_PER_TRADE_PCT: Final[Decimal] = Decimal("0.0050")
 CLOSING_INCENTIVE_MAX_NOTIONAL_PCT: Final[Decimal] = Decimal("0.35")
 _FORBIDDEN_LANE_ACCOUNT_TOKENS: Final[tuple[str, ...]] = ("live", "funded", "prod", "real")
-_H128_CLIMAX_REJECT_BANDS: Final[frozenset[str]] = frozenset(
-    {"CLIMAX_EXHAUSTION", "H128_CLIMAX_EXHAUSTION", "CHASING_EXTREME"}
+_H128_ADMITTED_BANDS: Final[frozenset[str]] = frozenset(
+    {"CALM_FOLLOW_THROUGH", "NORMAL_CONTINUATION", "EARLY_NON_CHASED"}
 )
+_ALLOWED_US_EXCHANGES: Final[frozenset[str]] = frozenset(
+    {"NASDAQ", "NYSE", "AMEX", "ARCA", "BATS", "IEX"}
+)
+_CANONICAL_SYMBOL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z][A-Z0-9.\-]{0,14}$")
+_CLOSING_INCENTIVE_NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _BPS_DIVISOR: Final[Decimal] = Decimal("10000")
-_DEFAULT_RISK_FILE_PATH: Final[Path] = Path(__file__).resolve().parents[1] / "risk.py"
+_MAX_PRICE_USD: Final[Decimal] = Decimal("1000000")
+
+
+def _derive_nyse_closing_window(ts_utc: datetime) -> str | None:
+    """Derive authoritative NYSE closing-incentive window from a UTC timestamp.
+
+    Uses ``pandas_market_calendars`` NYSE schedule (handles holidays & early closes):
+    - ``POWER_HOUR``: ``[market_close - 60m, market_close - 10m)``
+    - ``MOC_IMBALANCE``: ``[market_close - 10m, market_close)``
+    - ``AFTER_HOURS``: ``[market_close, 20:00 ET)``
+    """
+    utc_dt = ts_utc.astimezone(UTC)
+    et_dt = utc_dt.astimezone(_CLOSING_INCENTIVE_NY_TZ)
+    ny_d = et_dt.date()
+    nyse = mcal.get_calendar("NYSE")
+    sched = nyse.schedule(start_date=ny_d, end_date=ny_d)
+    if sched.empty:
+        return None
+    market_close_utc = sched.iloc[0]["market_close"].to_pydatetime().astimezone(UTC)
+    ah_end_et = datetime(ny_d.year, ny_d.month, ny_d.day, 20, 0, tzinfo=_CLOSING_INCENTIVE_NY_TZ)
+    ah_end_utc = ah_end_et.astimezone(UTC)
+    if (
+        market_close_utc - timedelta(minutes=60)
+        <= utc_dt
+        < market_close_utc - timedelta(minutes=10)
+    ):
+        return "POWER_HOUR"
+    if market_close_utc - timedelta(minutes=10) <= utc_dt < market_close_utc:
+        return "MOC_IMBALANCE"
+    if market_close_utc <= utc_dt < ah_end_utc:
+        return "AFTER_HOURS"
+    return None
 
 
 def _coerce_finite_decimal(value: Any, *, field_name: str) -> Decimal:
@@ -2479,9 +2517,12 @@ def _coerce_finite_decimal(value: Any, *, field_name: str) -> Decimal:
     return dec
 
 
-def _verify_live_risk_kernel_sha256(risk_file_path: Path | None) -> bool:
-    """Hash ``src/tier0_sota/risk.py`` directly and verify exact match to ``RISK_KERNEL_SHA256``."""
-    target = risk_file_path if risk_file_path is not None else _DEFAULT_RISK_FILE_PATH
+def _verify_live_risk_kernel_sha256() -> bool:
+    """Hash the actual imported ``tier0_sota.risk`` module file (zero caller override)."""
+    risk_mod_file = getattr(_risk, "__file__", None)
+    if not isinstance(risk_mod_file, str) or not risk_mod_file:
+        return False
+    target = Path(risk_mod_file).resolve()
     try:
         actual = hashlib.sha256(target.read_bytes()).hexdigest()
     except OSError:
@@ -2615,6 +2656,7 @@ class ClosingIncentiveEntryDecision(BaseModel):
     designated_account: str
     designated_lane_id: str
     canonical_symbol: str | None
+    exchange: str
     side: Literal["LONG", "SHORT"]
     session_window: str
     blocking_reasons: tuple[str, ...]
@@ -2641,27 +2683,25 @@ def _compute_decision_sha256(payload: Mapping[str, Any]) -> str:
 
 def evaluate_large_cap_closing_incentive_entry(
     candidate: ClosingIncentiveEntryCandidate,
-    *,
-    risk_file_path: Path | None = None,
 ) -> ClosingIncentiveEntryDecision:
     """Evaluate a large-cap closing-incentive candidate strictly for ``ALPACA_PA2``.
 
-    Enforces immutable ``risk.py`` SHA-256 verification, paper-only custody locks,
-    liquidity/ADV/market-cap/spread/Rule-612/halt-free filters, attested ``1m`` & ``5m``
-    closed-bar finality, ``H128`` anti-chase collar, and atomic 100% Rule-612 bracket /
-    stop-limit protection sizing with zero runtime ``assert`` statements.
+    Enforces imported ``tier0_sota.risk`` SHA-256 verification (no caller path override),
+    paper-only custody locks, canonical symbol + exchange allowlist, NYSE schedule-verified
+    closing window, liquidity/ADV/market-cap/spread/Rule-612/halt-free filters, attested
+    ``1m`` & ``5m`` closed-bar finality, strict ``H128`` allowlist + anti-chase collar, and
+    atomic 100% Rule-612 stop-limit worst-case loss-bounded sizing with zero runtime ``assert``.
     """
     reasons: list[str] = []
     acct_u = candidate.designated_account.strip().upper()
     lane_u = candidate.designated_lane_id.strip().upper()
     sess_u = candidate.session_window.strip().upper()
+    exch_u = candidate.exchange.strip().upper()
     tier_u = candidate.symbol_quality_tier.strip().upper()
     h128_u = candidate.h128_advisory_band.strip().upper()
 
-    # 1. Immutable risk kernel SHA-256 & paper-only custody locks
-    if candidate.risk_kernel_sha256 != RISK_KERNEL_SHA256 or not _verify_live_risk_kernel_sha256(
-        risk_file_path
-    ):
+    # 1. Immutable risk kernel SHA-256 (verified directly against imported _risk) & custody locks
+    if candidate.risk_kernel_sha256 != RISK_KERNEL_SHA256 or not _verify_live_risk_kernel_sha256():
         reasons.append("RISK_KERNEL_SHA256_MISMATCH")
     if candidate.paper_only is not True:
         reasons.append("PAPER_ONLY_REQUIRED")
@@ -2680,11 +2720,17 @@ def evaluate_large_cap_closing_incentive_entry(
     if lane_u != DESIGNATED_CLOSING_INCENTIVE_LANE_ID:
         reasons.append("DESIGNATED_LANE_ID_MISMATCH")
 
-    # 2. Canonical symbol identity & market microstructure / Rule-612 / halt-free filters
+    # 2. Canonical symbol + exchange identity & market microstructure / Rule-612 / halt filters
     sym_id = resolve_canonical_symbol_identity({"symbol": candidate.symbol})
     canonical_sym = sym_id.canonical_symbol
-    if canonical_sym is None or sym_id.malformed_reason is not None:
+    if (
+        canonical_sym is None
+        or sym_id.malformed_reason is not None
+        or not _CANONICAL_SYMBOL_RE.match(canonical_sym)
+    ):
         reasons.append(MALFORMED_SYMBOL_IDENTITY)
+    if exch_u not in _ALLOWED_US_EXCHANGES:
+        reasons.append("UNSUPPORTED_EXCHANGE")
 
     if candidate.disarmed:
         reasons.append("SYMBOL_DISARMED")
@@ -2697,8 +2743,8 @@ def evaluate_large_cap_closing_incentive_entry(
 
     if candidate.entry_price < CLOSING_INCENTIVE_MIN_PRICE_USD:
         reasons.append("PRICE_BELOW_LARGE_CAP_FLOOR")
-    if candidate.entry_price <= Decimal("0"):
-        reasons.append("ENTRY_PRICE_NON_POSITIVE")
+    if candidate.entry_price <= Decimal("0") or candidate.entry_price > _MAX_PRICE_USD:
+        reasons.append("ENTRY_PRICE_OUT_OF_RANGE")
     else:
         q_entry = _risk.quantize_rule_612(candidate.entry_price, side=candidate.side, is_stop=False)
         if candidate.entry_price != q_entry:
@@ -2715,9 +2761,28 @@ def evaluate_large_cap_closing_incentive_entry(
     if tier_u not in CLOSING_INCENTIVE_LARGE_CAP_TIERS:
         reasons.append("SYMBOL_QUALITY_TIER_INELIGIBLE")
 
-    # 3. Closing-incentive signal gate (window, rank, quality, 1m+5m finality, H128 anti-chase)
+    # 3. Closing-incentive signal gate (authoritative NYSE schedule, rank, quality, 1m+5m, H128)
     if sess_u not in CLOSING_INCENTIVE_ALLOWED_SESSIONS:
         reasons.append("SESSION_OUTSIDE_CLOSING_INCENTIVE_WINDOW")
+    as_of_dt = _parse_utc_instant(candidate.as_of_utc) if candidate.as_of_utc else None
+    if as_of_dt is None:
+        reasons.append("AS_OF_UTC_MISSING_OR_INVALID")
+    else:
+        utc_d = as_of_dt.date()
+        ny_d = as_of_dt.astimezone(_CLOSING_INCENTIVE_NY_TZ).date()
+        if date(2026, 10, 2) <= utc_d <= date(2026, 10, 15) or (
+            date(2026, 10, 2) <= ny_d <= date(2026, 10, 15)
+        ):
+            reasons.append("SEALED_HOLDOUT_WINDOW_REJECTED")
+        derived_window = _derive_nyse_closing_window(as_of_dt)
+        if derived_window is None:
+            reasons.append("TIMESTAMP_OUTSIDE_NYSE_CLOSING_SCHEDULE")
+        elif sess_u != derived_window:
+            reasons.append("SESSION_WINDOW_TIMESTAMP_MISMATCH")
+
+    if candidate.account_equity_usd <= Decimal("0"):
+        reasons.append("ACCOUNT_EQUITY_NON_POSITIVE")
+
     if (
         candidate.grand_rank is None
         or candidate.grand_rank < 1
@@ -2727,6 +2792,7 @@ def evaluate_large_cap_closing_incentive_entry(
     if candidate.opportunity_quality_score < CLOSING_INCENTIVE_MIN_QUALITY_SCORE:
         reasons.append("OPPORTUNITY_QUALITY_BELOW_FLOOR")
 
+    expected_vote = 1 if candidate.side == "LONG" else -1
     for iv in CLOSING_INCENTIVE_REQUIRED_FINALITY_SLOTS:
         slot = candidate.mtf_bar_slots.get(iv)
         verdict = evaluate_bar_finality(
@@ -2741,15 +2807,18 @@ def evaluate_large_cap_closing_incentive_entry(
             or verdict.get("finality_attested") is not True
         ):
             reasons.append(f"BAR_FINALITY_UNATTESTED_{iv.upper()}")
+        elif verdict.get("vote") != expected_vote:
+            reasons.append(f"BAR_DIRECTION_MISMATCH_{iv.upper()}")
 
+    # Strict allowlist: empty/unknown/misspelled/climax H128 bands ALL fail closed.
     if (
-        h128_u in _H128_CLIMAX_REJECT_BANDS
+        h128_u not in _H128_ADMITTED_BANDS
         or candidate.h128_chase_excursion_bps < Decimal("0")
         or candidate.h128_chase_excursion_bps > CLOSING_INCENTIVE_H128_MAX_CHASE_BPS
     ):
         reasons.append("H128_ANTI_CHASE_COLLAR_BREACH")
 
-    # 4. Atomic 100% Rule-612 bracket / stop-limit protection invariants
+    # 4. Atomic 100% Rule-612 stop-limit worst-case loss-bounded sizing
     if candidate.unprotected_shares_count != 0:
         reasons.append("UNPROTECTED_SHARES_NONZERO")
     if candidate.extended_hours_protected_ratio != Decimal("1.0"):
@@ -2758,26 +2827,34 @@ def evaluate_large_cap_closing_incentive_entry(
     protection: ClosingIncentiveProtectionSpec | None = None
     if not reasons:
         try:
+            collar_bps = (
+                CLOSING_INCENTIVE_AFTER_HOURS_COLLAR_BPS
+                if sess_u == "AFTER_HOURS"
+                else CLOSING_INCENTIVE_RTH_CLOSE_COLLAR_BPS
+            )
+            collar_frac = collar_bps / _BPS_DIVISOR
+            effective_max_loss_pct = (
+                _risk.MAX_STOP_LOSS_PCT
+                if candidate.desired_stop_price is not None
+                else max(
+                    Decimal("0.0010"),
+                    _risk.MAX_STOP_LOSS_PCT - collar_frac - Decimal("0.0005"),
+                )
+            )
             stop_px = _risk.compute_capped_stop_price(
                 candidate.entry_price,
                 candidate.side,
-                max_loss_pct=_risk.MAX_STOP_LOSS_PCT,
+                max_loss_pct=effective_max_loss_pct,
                 desired_stop=candidate.desired_stop_price,
             )
-            stop_loss_pct = abs(candidate.entry_price - stop_px) / candidate.entry_price
+            trigger_loss_pct = abs(candidate.entry_price - stop_px) / candidate.entry_price
             if (
-                stop_loss_pct <= Decimal("0")
-                or stop_loss_pct > _risk.MAX_STOP_LOSS_PCT
+                trigger_loss_pct <= Decimal("0")
+                or trigger_loss_pct > _risk.MAX_STOP_LOSS_PCT
                 or _risk.quantize_rule_612(stop_px, side=candidate.side, is_stop=True) != stop_px
             ):
                 reasons.append("RULE_612_STOP_INVARIANT_VIOLATION")
             else:
-                collar_bps = (
-                    CLOSING_INCENTIVE_AFTER_HOURS_COLLAR_BPS
-                    if sess_u == "AFTER_HOURS"
-                    else CLOSING_INCENTIVE_RTH_CLOSE_COLLAR_BPS
-                )
-                collar_frac = collar_bps / _BPS_DIVISOR
                 raw_limit = (
                     stop_px * (Decimal("1") - collar_frac)
                     if candidate.side == "LONG"
@@ -2789,6 +2866,22 @@ def evaluate_large_cap_closing_incentive_entry(
                     side=candidate.side,
                     is_stop=False,
                 )
+                # Enforce trigger-to-limit ordering and worst-case loss <= MAX_STOP_LOSS_PCT.
+                ordering_ok = (
+                    stop_limit_px <= stop_px
+                    if candidate.side == "LONG"
+                    else stop_limit_px >= stop_px
+                )
+                worst_case_loss_pct = (
+                    abs(candidate.entry_price - stop_limit_px) / candidate.entry_price
+                )
+                if not ordering_ok:
+                    reasons.append("STOP_LIMIT_COLLAR_ORDERING_VIOLATION")
+                elif (
+                    worst_case_loss_pct <= Decimal("0")
+                    or worst_case_loss_pct > _risk.MAX_STOP_LOSS_PCT
+                ):
+                    reasons.append("COLLARED_STOP_LIMIT_EXCEEDS_MAX_LOSS")
                 tp_px: Decimal | None = None
                 if candidate.desired_take_profit_price is not None:
                     tp_px = _risk.quantize_rule_612(
@@ -2804,7 +2897,7 @@ def evaluate_large_cap_closing_incentive_entry(
                     qty = _risk.size_position_by_risk(
                         equity=candidate.account_equity_usd,
                         entry_price=candidate.entry_price,
-                        stop_price=stop_px,
+                        stop_price=stop_limit_px,
                         risk_per_trade_pct=CLOSING_INCENTIVE_RISK_PER_TRADE_PCT,
                         max_notional_pct=CLOSING_INCENTIVE_MAX_NOTIONAL_PCT,
                     )
@@ -2825,7 +2918,7 @@ def evaluate_large_cap_closing_incentive_entry(
                             stop_price_rule612=stop_px,
                             stop_limit_price_rule612=stop_limit_px,
                             take_profit_price_rule612=tp_px,
-                            stop_loss_pct=stop_loss_pct,
+                            stop_loss_pct=worst_case_loss_pct,
                             qty_shares=qty,
                             unprotected_shares_count=0,
                             extended_hours_protected_ratio=Decimal("1.0"),
@@ -2842,6 +2935,7 @@ def evaluate_large_cap_closing_incentive_entry(
         "designated_account": acct_u,
         "designated_lane_id": lane_u,
         "canonical_symbol": canonical_sym,
+        "exchange": exch_u,
         "side": candidate.side,
         "session_window": sess_u,
         "blocking_reasons": tuple(reasons),
@@ -2857,6 +2951,7 @@ def evaluate_large_cap_closing_incentive_entry(
         designated_account=acct_u,
         designated_lane_id=lane_u,
         canonical_symbol=canonical_sym,
+        exchange=exch_u,
         side=candidate.side,
         session_window=sess_u,
         blocking_reasons=tuple(reasons),

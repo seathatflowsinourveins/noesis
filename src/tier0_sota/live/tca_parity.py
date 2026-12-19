@@ -20,7 +20,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -1485,14 +1485,19 @@ def run_tca_parity_reconciliation(
 CLOSING_INCENTIVE_TCA_BRIDGE_SCHEMA: Final[str] = (
     "tier0.closing-incentive-tca-alert-after-bridge.v1"
 )
+ADR_0056_MIN_NYSE_SESSIONS: Final[int] = 20
 _CLOSING_INCENTIVE_NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
 _SEALED_HOLDOUT_START_DATE: Final[date] = date(2026, 10, 2)
 _SEALED_HOLDOUT_END_DATE: Final[date] = date(2026, 10, 15)
 _BPS_SCALE: Final[Decimal] = Decimal("10000")
 _BPS_QUANT: Final[Decimal] = Decimal("0.000001")
+_MAX_TCA_PRICE_USD: Final[Decimal] = Decimal("1000000")
+_TCA_CANONICAL_SYMBOL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z][A-Z0-9.\-]{0,14}$")
 
 
-def _strict_positive_decimal_value(value: Any, *, field_name: str) -> Decimal:
+def _strict_positive_decimal_value(
+    value: Any, *, field_name: str, max_value: Decimal | None = None
+) -> Decimal:
     """Strictly convert positive finite numeric input to ``Decimal`` (rejects ``bool``/float)."""
     if isinstance(value, bool):
         raise ValueError(f"{field_name} rejects bool")
@@ -1509,6 +1514,8 @@ def _strict_positive_decimal_value(value: Any, *, field_name: str) -> Decimal:
         raise ValueError(f"{field_name} requires Decimal, int, or decimal string, got {value!r}")
     if not dec.is_finite() or dec <= Decimal("0"):
         raise ValueError(f"{field_name} must be finite and strictly positive, got {value!r}")
+    if max_value is not None and dec > max_value:
+        raise ValueError(f"{field_name} exceeds maximum supported bound {max_value}: {value!r}")
     return dec
 
 
@@ -1527,12 +1534,35 @@ def _assert_outside_dual_sealed_holdout(ts_utc: datetime) -> datetime:
     return norm
 
 
+def _matches_nyse_closing_window(ts_utc: datetime, session_window: str, schedule: Any) -> bool:
+    """Verify ``ts_utc`` falls strictly inside the actual scheduled NYSE window."""
+    ny_d = ts_utc.astimezone(_CLOSING_INCENTIVE_NY_TZ).date()
+    if ny_d not in schedule:
+        return False
+    market_close_utc: datetime = schedule[ny_d]
+    ah_end_utc = datetime(
+        ny_d.year, ny_d.month, ny_d.day, 20, 0, tzinfo=_CLOSING_INCENTIVE_NY_TZ
+    ).astimezone(UTC)
+    if session_window == "POWER_HOUR":
+        return (
+            market_close_utc - timedelta(minutes=60)
+            <= ts_utc
+            < market_close_utc - timedelta(minutes=10)
+        )
+    if session_window == "MOC_IMBALANCE":
+        return market_close_utc - timedelta(minutes=10) <= ts_utc < market_close_utc
+    if session_window == "AFTER_HOURS":
+        return market_close_utc <= ts_utc < ah_end_utc
+    return False
+
+
 class ClosingIncentiveTcaFillRecord(BaseModel):
     """Exact-Decimal fill record feeding ``alert_after_performance_manifest.json``."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     symbol: str = Field(min_length=1)
+    exchange: Literal["NASDAQ", "NYSE", "AMEX", "ARCA", "BATS", "IEX"] = "NASDAQ"
     designated_account: Literal["ALPACA_PA2"] = "ALPACA_PA2"
     designated_lane_id: Literal["L2_STRUCTURAL_TREND"] = "L2_STRUCTURAL_TREND"
     side: LegSide
@@ -1549,8 +1579,8 @@ class ClosingIncentiveTcaFillRecord(BaseModel):
     @classmethod
     def _norm_symbol(cls, value: str) -> str:
         text = value.strip().upper()
-        if not text:
-            raise ValueError("symbol must be non-blank")
+        if not text or not _TCA_CANONICAL_SYMBOL_RE.match(text):
+            raise ValueError(f"MALFORMED_SYMBOL_IDENTITY: {value!r}")
         return text
 
     @field_validator("decision_ts_utc")
@@ -1561,7 +1591,9 @@ class ClosingIncentiveTcaFillRecord(BaseModel):
     @field_validator("arrival_price", "decision_price", "fill_price", mode="before")
     @classmethod
     def _validate_prices(cls, value: Any, info: Any) -> Decimal:
-        return _strict_positive_decimal_value(value, field_name=str(info.field_name))
+        return _strict_positive_decimal_value(
+            value, field_name=str(info.field_name), max_value=_MAX_TCA_PRICE_USD
+        )
 
     @field_validator("qty", mode="before")
     @classmethod
@@ -1582,73 +1614,132 @@ class ClosingIncentiveTcaFillRecord(BaseModel):
 def build_closing_incentive_tca_alert_after_bridge(
     fills: Sequence[ClosingIncentiveTcaFillRecord],
     *,
-    min_nyse_sessions: int = 20,
+    min_nyse_sessions: int = ADR_0056_MIN_NYSE_SESSIONS,
 ) -> dict[str, Any]:
     """Decompose ``mean_exec_bps`` vs ``mean_delay_bps`` for ``alert_after_performance_manifest``.
 
-    Uses exact ``Decimal`` arithmetic with zero runtime ``assert`` guards, enforces dual UTC+ET
-    sealed-holdout refusal (``holdout_rows_opened == 0``), and tracks honest NYSE ET session
-    progression toward the ``ADR-0056`` Optuna unlock gate (``1/20 -> 20/20``).
+    Uses exact high-precision ``Decimal`` arithmetic (no runtime ``assert`` guards):
+    - ``delay_bps = sign * ((arrival - decision) / decision) * 10_000``
+    - ``exec_bps = sign * ((fill - arrival) / decision) * 10_000`` (common decision denominator
+      so exact additive identity ``delay_bps + exec_bps == is_bps`` always holds)
+    - ``is_bps = sign * ((fill - decision) / decision) * 10_000``
+    - ``exec_vs_arrival_bps = sign * ((fill - arrival) / arrival) * 10_000``
+
+    Enforces ``min_nyse_sessions >= 20`` (ADR-0056), dual UTC+ET sealed-holdout refusal
+    (``holdout_rows_opened == 0``), and real NYSE schedule window verification (handles holidays
+    and early closes such as Black Friday 13:00 ET).
     """
     if isinstance(min_nyse_sessions, bool) or not isinstance(min_nyse_sessions, int):
         raise ValueError("min_nyse_sessions must be strict int")
-    if min_nyse_sessions <= 0:
-        raise ValueError("min_nyse_sessions must be > 0")
+    if min_nyse_sessions < ADR_0056_MIN_NYSE_SESSIONS:
+        raise ValueError(f"min_nyse_sessions must be >= {ADR_0056_MIN_NYSE_SESSIONS}")
+
+    schedule_by_date: dict[date, datetime] = {}
+    if fills:
+        all_ny_dates = [
+            _assert_outside_dual_sealed_holdout(r.decision_ts_utc)
+            .astimezone(_CLOSING_INCENTIVE_NY_TZ)
+            .date()
+            for r in fills
+        ]
+        nyse_cal = mcal.get_calendar("NYSE")
+        sched = nyse_cal.schedule(start_date=min(all_ny_dates), end_date=max(all_ny_dates))
+        for idx_val, close_ts in zip(
+            sched.index,
+            sched["market_close"].dt.to_pydatetime(),
+            strict=True,
+        ):
+            schedule_by_date[date.fromisoformat(str(idx_val)[:10])] = close_ts.astimezone(UTC)
 
     exec_sum = Decimal("0")
+    exec_arr_sum = Decimal("0")
     delay_sum = Decimal("0")
     is_sum = Decimal("0")
+    verified_fills_count = 0
+    unverified_window_fills_count = 0
     nyse_dates: set[date] = set()
     rows_out: list[dict[str, Any]] = []
 
-    for rec in fills:
-        norm_ts = _assert_outside_dual_sealed_holdout(rec.decision_ts_utc)
-        sign = Decimal("1") if rec.side == "LONG" else Decimal("-1")
-        exec_bps = sign * ((rec.fill_price - rec.arrival_price) / rec.arrival_price) * _BPS_SCALE
-        delay_bps = (
-            sign * ((rec.arrival_price - rec.decision_price) / rec.decision_price) * _BPS_SCALE
-        )
-        is_bps = exec_bps + delay_bps
-        exec_sum += exec_bps
-        delay_sum += delay_bps
-        is_sum += is_bps
-        ny_d = norm_ts.astimezone(_CLOSING_INCENTIVE_NY_TZ).date()
-        nyse_dates.add(ny_d)
-        rows_out.append(
-            {
-                "symbol": rec.symbol,
-                "side": rec.side,
-                "session_window": rec.session_window,
-                "decision_ts_utc": norm_ts.isoformat(),
-                "nyse_session_date_et": ny_d.isoformat(),
-                "qty": rec.qty,
-                "exec_bps": str(exec_bps.quantize(_BPS_QUANT)),
-                "delay_bps": str(delay_bps.quantize(_BPS_QUANT)),
-                "is_bps": str(is_bps.quantize(_BPS_QUANT)),
-            }
-        )
+    with localcontext() as ctx:
+        ctx.prec = 50
+        for rec in fills:
+            norm_ts = _assert_outside_dual_sealed_holdout(rec.decision_ts_utc)
+            sign = Decimal("1") if rec.side == "LONG" else Decimal("-1")
+            delay_bps = (
+                sign * ((rec.arrival_price - rec.decision_price) / rec.decision_price) * _BPS_SCALE
+            )
+            exec_bps = (
+                sign * ((rec.fill_price - rec.arrival_price) / rec.decision_price) * _BPS_SCALE
+            )
+            exec_vs_arrival_bps = (
+                sign * ((rec.fill_price - rec.arrival_price) / rec.arrival_price) * _BPS_SCALE
+            )
+            is_bps = (
+                sign * ((rec.fill_price - rec.decision_price) / rec.decision_price) * _BPS_SCALE
+            )
+            ny_d = norm_ts.astimezone(_CLOSING_INCENTIVE_NY_TZ).date()
+            window_verified = _matches_nyse_closing_window(
+                norm_ts, rec.session_window, schedule_by_date
+            )
+            if window_verified:
+                verified_fills_count += 1
+                exec_sum += exec_bps
+                exec_arr_sum += exec_vs_arrival_bps
+                delay_sum += delay_bps
+                is_sum += is_bps
+                nyse_dates.add(ny_d)
+            else:
+                unverified_window_fills_count += 1
+            rows_out.append(
+                {
+                    "symbol": rec.symbol,
+                    "exchange": rec.exchange,
+                    "side": rec.side,
+                    "session_window": rec.session_window,
+                    "session_window_verified": window_verified,
+                    "decision_ts_utc": norm_ts.isoformat(),
+                    "nyse_session_date_et": ny_d.isoformat(),
+                    "qty": rec.qty,
+                    "exec_bps": str(exec_bps.quantize(_BPS_QUANT)),
+                    "exec_vs_arrival_bps": str(exec_vs_arrival_bps.quantize(_BPS_QUANT)),
+                    "delay_bps": str(delay_bps.quantize(_BPS_QUANT)),
+                    "is_bps": str(is_bps.quantize(_BPS_QUANT)),
+                }
+            )
 
-    n = len(rows_out)
-    count_d = Decimal(n)
-    mean_exec = (exec_sum / count_d).quantize(_BPS_QUANT) if n else Decimal("0.000000")
-    mean_delay = (delay_sum / count_d).quantize(_BPS_QUANT) if n else Decimal("0.000000")
-    mean_is = (is_sum / count_d).quantize(_BPS_QUANT) if n else Decimal("0.000000")
-    sessions_observed = 0
-    if nyse_dates:
-        nyse_cal = mcal.get_calendar("NYSE")
-        valid_days = nyse_cal.valid_days(
-            start_date=min(nyse_dates),
-            end_date=max(nyse_dates),
+        n = len(rows_out)
+        v_count_d = Decimal(verified_fills_count)
+        mean_exec = (
+            (exec_sum / v_count_d).quantize(_BPS_QUANT)
+            if verified_fills_count
+            else Decimal("0.000000")
         )
-        valid_session_dates = {ts.date() for ts in valid_days}
-        sessions_observed = len(nyse_dates & valid_session_dates)
+        mean_exec_arr = (
+            (exec_arr_sum / v_count_d).quantize(_BPS_QUANT)
+            if verified_fills_count
+            else Decimal("0.000000")
+        )
+        mean_delay = (
+            (delay_sum / v_count_d).quantize(_BPS_QUANT)
+            if verified_fills_count
+            else Decimal("0.000000")
+        )
+        mean_is = (
+            (is_sum / v_count_d).quantize(_BPS_QUANT)
+            if verified_fills_count
+            else Decimal("0.000000")
+        )
+    sessions_observed = len(nyse_dates)
 
     core_doc: dict[str, Any] = {
         "schema_version": CLOSING_INCENTIVE_TCA_BRIDGE_SCHEMA,
         "designated_account": "ALPACA_PA2",
         "designated_lane_id": "L2_STRUCTURAL_TREND",
         "fills_count": n,
+        "verified_fills_count": verified_fills_count,
+        "unverified_window_fills_count": unverified_window_fills_count,
         "mean_exec_bps": str(mean_exec),
+        "mean_exec_vs_arrival_bps": str(mean_exec_arr),
         "mean_delay_bps": str(mean_delay),
         "mean_is_bps": str(mean_is),
         "nyse_sessions_observed": sessions_observed,
