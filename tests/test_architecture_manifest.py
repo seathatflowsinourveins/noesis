@@ -1076,6 +1076,67 @@ def test_clean_sota_harness_rejects_cross_layer_duplicate_winners() -> None:
     with pytest.raises(ValueError, match=r"\[layers\.L1\] must declare a non-empty winners list"):
         validate_clean_sota_harness(REPO_ROOT, upstream=empty_winners_upstream)
 
+    base_lock_text = (REPO_ROOT / "uv.lock").read_text(encoding="utf-8")
+    for banned_alias in (
+        "nemoguardrails",
+        "open-source-risk-engine",
+        "arize-phoenix-otel",
+        "mlebench",
+    ):
+        injected_lock = (
+            f'{base_lock_text}\n[[package]]\nname = "{banned_alias}"\nversion = "0.1.0"\n'
+        )
+        with pytest.raises(
+            ValueError, match=rf"Banned/non-OSI packages present in uv\.lock:.*{banned_alias}"
+        ):
+            validate_clean_sota_harness(REPO_ROOT, uv_lock_text=injected_lock)
+
+    # Overly broad bare repo names (engine, guardrails) must not false-positive in uv.lock
+    bare_names_lock = (
+        f'{base_lock_text}\n[[package]]\nname = "engine"\nversion = "0.1.0"\n'
+        f'\n[[package]]\nname = "guardrails"\nversion = "0.1.0"\n'
+    )
+    assert validate_clean_sota_harness(REPO_ROOT, uv_lock_text=bare_names_lock)["ok"] is True
+
+    # Fail-closed dec2026_grand_reset_adr0060_audit & spdx-derived exclusions
+    starred_doc = json.loads(
+        (REPO_ROOT / "SOTA_STARRED_AND_BEYOND_MANIFEST.json").read_text(encoding="utf-8")
+    )
+    missing_audit = copy.deepcopy(starred_doc)
+    del missing_audit["dec2026_grand_reset_adr0060_audit"]
+    with pytest.raises(ValueError, match=r"missing dec2026_grand_reset_adr0060_audit"):
+        validate_clean_sota_harness(REPO_ROOT, starred=missing_audit)
+
+    empty_added = copy.deepcopy(starred_doc)
+    empty_added["dec2026_grand_reset_adr0060_audit"]["spdx_firewall_exclusions_added"] = []
+    with pytest.raises(
+        ValueError, match=r"spdx_firewall_exclusions_added must be a non-empty list"
+    ):
+        validate_clean_sota_harness(REPO_ROOT, starred=empty_added)
+
+    bad_slug_added = copy.deepcopy(starred_doc)
+    bad_slug_added["dec2026_grand_reset_adr0060_audit"]["spdx_firewall_exclusions_added"] = [
+        "noslash"
+    ]
+    with pytest.raises(ValueError, match=r"invalid spdx_firewall_exclusions_added entry"):
+        validate_clean_sota_harness(REPO_ROOT, starred=bad_slug_added)
+
+    spdx_derived = copy.deepcopy(starred_doc)
+    spdx_derived["rejected_frontier_candidates"].append(
+        {
+            "slug": "evil/non-osi-wrapper",
+            "spdx": "NOASSERTION",
+            "layer": "L15",
+            "decision": "rejected_other",
+            "reason": "negative control for spdx-derived exclusion",
+        }
+    )
+    derived_lock = f'{base_lock_text}\n[[package]]\nname = "non-osi-wrapper"\nversion = "0.1.0"\n'
+    with pytest.raises(
+        ValueError, match=r"Banned/non-OSI packages present in uv\.lock:.*non-osi-wrapper"
+    ):
+        validate_clean_sota_harness(REPO_ROOT, starred=spdx_derived, uv_lock_text=derived_lock)
+
 
 def test_workstation_lazy_imports_and_thread_bounds_fitness(
     tmp_path: pathlib.Path, monkeypatch: pytest.MonkeyPatch
