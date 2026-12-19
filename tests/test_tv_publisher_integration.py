@@ -1725,48 +1725,116 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
     cal = tmp_path / "cal.json"
 
     # Publish with a live host clock so real two-stage 60s freshness passes in subprocess checks.
+    from datetime import date
     from zoneinfo import ZoneInfo
+
+    from tier0_sota.engine import us_equity_session_bounds_et
+
+    ny_tz = ZoneInfo("America/New_York")
+
+    def _build_scan_for_clock(
+        dt_utc: datetime, obs_clock: dict
+    ) -> tuple[dict, tuple[date | None, date, str | None]]:
+        local_et = dt_utc.astimezone(ny_tz)
+        if p.current_et_session(local_et) == "OVERNIGHT" and local_et.hour >= 20:
+            cur_sess_dt = (local_et + timedelta(days=1)).date()
+            cur_bar_state: str | None = "PENDING"
+        elif (day_bounds := us_equity_session_bounds_et(local_et.date())) is not None:
+            cur_sess_dt = local_et.date()
+            cur_bar_state = "PENDING" if local_et < day_bounds.post_close else "CLOSED"
+        else:
+            cur_sess_dt = None
+            cur_bar_state = None
+        prior_sess_dt = (
+            (cur_sess_dt - timedelta(days=1)) if cur_sess_dt is not None else local_et.date()
+        )
+        while (prior_bounds := us_equity_session_bounds_et(prior_sess_dt)) is None:
+            prior_sess_dt -= timedelta(days=1)
+        prior_close_iso = prior_bounds.regular_close.astimezone(UTC).isoformat()
+        close_iso = dt_utc.isoformat(timespec="microseconds")
+        doc = _licensed_scan(movers, digest=digest)
+        scan_id = rc.build_scan_id(close_iso, digest)
+        doc["generated_at_utc"] = close_iso
+        doc["scan_clock_evidence"] = rc.capture_scan_clock_evidence(
+            generated_at_utc=close_iso,
+            scan_code_digest=digest,
+            wall_utc=close_iso,
+            boot_id=obs_clock["boot_id"],
+            boottime_ns=obs_clock["boottime_ns"],
+            monotonic_ns=obs_clock["monotonic_ns"],
+            clock_resolution_us=obs_clock["clock_resolution_us"],
+            read_host_clock=False,
+        )
+        doc["grand_market_ranking"]["generated_at_utc"] = close_iso
+        doc["grand_market_ranking"]["scan_clock_evidence"] = doc["scan_clock_evidence"]
+        cand = doc["grand_market_ranking"]["top_candidates"][0]
+        for iv in rc.INTRADAY_TIMEFRAME_SLOTS:
+            cand["mtf_bar_slots"][iv]["bar_close_utc"] = close_iso
+            cand["mtf_bar_slots"][iv]["producer_finality"]["bar_close_utc"] = close_iso
+            cand["mtf_bar_slots"][iv]["producer_finality"]["scan_id"] = scan_id
+        d1 = cand["mtf_bar_slots"]["1D"]
+        d1["prior_session_date"] = prior_sess_dt.isoformat()
+        d1["current_session_date"] = None if cur_sess_dt is None else cur_sess_dt.isoformat()
+        d1["current_bar_state"] = cur_bar_state
+        d1["prior_close_utc"] = prior_close_iso
+        d1["current_session_1m_bar_close_utc"] = close_iso
+        d1["producer_finality"]["prior_close_utc"] = prior_close_iso
+        d1["producer_finality"]["scan_id"] = scan_id
+        return doc, (cur_sess_dt, prior_sess_dt, cur_bar_state)
+
+    cal_sha = _licensed_calibration(cal)
+    monkeypatch.setattr(rc, "verify_release_code_digest", lambda release_dir=None: (digest, None))
+
+    frozen_expectations = (
+        ((2026, 12, 18, 20, 15), "2026-12-18", "2026-12-17", "CLOSED"),
+        ((2026, 12, 19, 12, 0), None, "2026-12-18", None),
+        ((2026, 12, 20, 12, 0), None, "2026-12-18", None),
+        ((2026, 12, 20, 20, 15), "2026-12-21", "2026-12-18", "PENDING"),
+        ((2026, 12, 21, 10, 0), "2026-12-21", "2026-12-18", "PENDING"),
+    )
+    frozen_out = tmp_path / "frozen_out"
+    frozen_state = tmp_path / "frozen_state"
+    frozen_out.mkdir(mode=0o700)
+    frozen_state.mkdir(mode=0o700)
+    for (y, m, d, hh, mm), exp_cur, exp_prior, exp_state in frozen_expectations:
+        frozen_utc = datetime(y, m, d, hh, mm, tzinfo=ny_tz).astimezone(UTC)
+        frozen_obs = rc.capture_observer_clock_evidence(
+            wall_utc=frozen_utc.isoformat(timespec="microseconds"),
+            boot_id="frozen-boot",
+            boottime_ns=1_000_000_000,
+            monotonic_ns=1_000_000_000,
+            clock_resolution_us=1,
+            read_host_clock=False,
+        )
+        frozen_doc, (got_cur, got_prior, got_state) = _build_scan_for_clock(frozen_utc, frozen_obs)
+        assert (None if got_cur is None else got_cur.isoformat()) == exp_cur
+        assert got_prior.isoformat() == exp_prior
+        assert got_state == exp_state
+        movers.write_text(json.dumps(frozen_doc), encoding="utf-8")
+        monkeypatch.setattr(
+            p,
+            "_capture_publication_clock",
+            lambda gates, _obs=frozen_obs: (
+                p.ClockBracket(boottime_before_ns=999_999_990, boottime_after_ns=1_000_000_010),
+                {**_obs, "host_clock_read": True},
+            ),
+        )
+        monkeypatch.setattr(p, "_wall_now", lambda _dt=frozen_utc: _dt)
+        p.publish_generation(
+            movers=movers,
+            ranking=None,
+            out=frozen_out,
+            state=frozen_state,
+            release=release,
+            calibration=cal,
+            calibration_sha256=cal_sha,
+            prepare=p._prepare_publication,
+        )
 
     live_scan_clock = rc.capture_observer_clock_evidence(read_host_clock=True)
     live_dt = datetime.fromisoformat(live_scan_clock["wall_utc"])
-    live_close = live_scan_clock["wall_utc"]
-    live_et = live_dt.astimezone(ZoneInfo("America/New_York"))
-    cur_sess_dt = (live_et + timedelta(days=1)).date() if live_et.hour >= 20 else live_et.date()
-    prior_sess_dt = cur_sess_dt - timedelta(days=1)
-    while prior_sess_dt.weekday() >= 5:
-        prior_sess_dt -= timedelta(days=1)
-    prior_close_iso = datetime(
-        prior_sess_dt.year, prior_sess_dt.month, prior_sess_dt.day, 21, 0, tzinfo=UTC
-    ).isoformat()
-    live_doc = _licensed_scan(movers, digest=digest)
-    live_scan_id = rc.build_scan_id(live_close, digest)
-    live_doc["generated_at_utc"] = live_close
-    live_doc["scan_clock_evidence"] = rc.capture_scan_clock_evidence(
-        generated_at_utc=live_close,
-        scan_code_digest=digest,
-        wall_utc=live_close,
-        boot_id=live_scan_clock["boot_id"],
-        boottime_ns=live_scan_clock["boottime_ns"],
-        monotonic_ns=live_scan_clock["monotonic_ns"],
-        clock_resolution_us=live_scan_clock["clock_resolution_us"],
-        read_host_clock=False,
-    )
-    live_doc["grand_market_ranking"]["generated_at_utc"] = live_close
-    live_doc["grand_market_ranking"]["scan_clock_evidence"] = live_doc["scan_clock_evidence"]
-    cand = live_doc["grand_market_ranking"]["top_candidates"][0]
-    for iv in rc.INTRADAY_TIMEFRAME_SLOTS:
-        cand["mtf_bar_slots"][iv]["bar_close_utc"] = live_close
-        cand["mtf_bar_slots"][iv]["producer_finality"]["bar_close_utc"] = live_close
-        cand["mtf_bar_slots"][iv]["producer_finality"]["scan_id"] = live_scan_id
-    d1 = cand["mtf_bar_slots"]["1D"]
-    d1["prior_session_date"] = prior_sess_dt.isoformat()
-    d1["current_session_date"] = cur_sess_dt.isoformat()
-    d1["prior_close_utc"] = prior_close_iso
-    d1["current_session_1m_bar_close_utc"] = live_close
-    d1["producer_finality"]["prior_close_utc"] = prior_close_iso
-    d1["producer_finality"]["scan_id"] = live_scan_id
+    live_doc, _ = _build_scan_for_clock(live_dt, live_scan_clock)
     movers.write_text(json.dumps(live_doc), encoding="utf-8")
-    cal_sha = _licensed_calibration(cal)
 
     def _live_capture(gates):
         obs = gates.capture_observer_clock_evidence(read_host_clock=True)
