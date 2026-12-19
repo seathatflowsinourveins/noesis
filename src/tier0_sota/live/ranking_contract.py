@@ -2466,6 +2466,16 @@ _BPS_DIVISOR: Final[Decimal] = Decimal("10000")
 _MAX_PRICE_USD: Final[Decimal] = Decimal("1000000")
 
 
+def _is_in_dual_sealed_holdout(ts_utc: datetime) -> bool:
+    """Return True if timestamp falls inside 2026-10-02..2026-10-15 in UTC or ET."""
+    utc_dt = ts_utc.astimezone(UTC)
+    utc_d = utc_dt.date()
+    ny_d = utc_dt.astimezone(_CLOSING_INCENTIVE_NY_TZ).date()
+    return (date(2026, 10, 2) <= utc_d <= date(2026, 10, 15)) or (
+        date(2026, 10, 2) <= ny_d <= date(2026, 10, 15)
+    )
+
+
 def _derive_nyse_closing_window(ts_utc: datetime) -> str | None:
     """Derive authoritative NYSE closing-incentive window from a UTC timestamp.
 
@@ -2657,6 +2667,7 @@ class ClosingIncentiveEntryDecision(BaseModel):
     designated_lane_id: str
     canonical_symbol: str | None
     exchange: str
+    canonical_instrument_id: str | None
     side: Literal["LONG", "SHORT"]
     session_window: str
     blocking_reasons: tuple[str, ...]
@@ -2700,9 +2711,44 @@ def evaluate_large_cap_closing_incentive_entry(
     tier_u = candidate.symbol_quality_tier.strip().upper()
     h128_u = candidate.h128_advisory_band.strip().upper()
 
-    # 1. Immutable risk kernel SHA-256 (verified directly against imported _risk) & custody locks
+    # 1. Immutable risk kernel SHA-256 — fail IMMEDIATELY before calling any _risk function.
     if candidate.risk_kernel_sha256 != RISK_KERNEL_SHA256 or not _verify_live_risk_kernel_sha256():
-        reasons.append("RISK_KERNEL_SHA256_MISMATCH")
+        tamper_payload = {
+            "schema_version": CLOSING_INCENTIVE_ENTRY_CONTRACT_SCHEMA,
+            "admitted": False,
+            "designated_account": acct_u,
+            "designated_lane_id": lane_u,
+            "canonical_symbol": None,
+            "exchange": exch_u,
+            "canonical_instrument_id": None,
+            "side": candidate.side,
+            "session_window": sess_u,
+            "blocking_reasons": ("RISK_KERNEL_SHA256_MISMATCH",),
+            "protection": None,
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "semi_auto_confirmed": False,
+            "order_eligible": False,
+            "risk_kernel_sha256": RISK_KERNEL_SHA256,
+        }
+        return ClosingIncentiveEntryDecision(
+            admitted=False,
+            designated_account=acct_u,
+            designated_lane_id=lane_u,
+            canonical_symbol=None,
+            exchange=exch_u,
+            canonical_instrument_id=None,
+            side=candidate.side,
+            session_window=sess_u,
+            blocking_reasons=("RISK_KERNEL_SHA256_MISMATCH",),
+            protection=None,
+            paper_only=True,
+            live_execution_enabled=False,
+            semi_auto_confirmed=False,
+            order_eligible=False,
+            risk_kernel_sha256=RISK_KERNEL_SHA256,
+            decision_sha256=_compute_decision_sha256(tamper_payload),
+        )
     if candidate.paper_only is not True:
         reasons.append("PAPER_ONLY_REQUIRED")
     if candidate.live_execution_enabled is not False:
@@ -2731,6 +2777,16 @@ def evaluate_large_cap_closing_incentive_entry(
         reasons.append(MALFORMED_SYMBOL_IDENTITY)
     if exch_u not in _ALLOWED_US_EXCHANGES:
         reasons.append("UNSUPPORTED_EXCHANGE")
+    canonical_instrument_id = (
+        f"{exch_u}:{canonical_sym}"
+        if (
+            canonical_sym is not None
+            and sym_id.malformed_reason is None
+            and _CANONICAL_SYMBOL_RE.match(canonical_sym)
+            and exch_u in _ALLOWED_US_EXCHANGES
+        )
+        else None
+    )
 
     if candidate.disarmed:
         reasons.append("SYMBOL_DISARMED")
@@ -2762,23 +2818,36 @@ def evaluate_large_cap_closing_incentive_entry(
         reasons.append("SYMBOL_QUALITY_TIER_INELIGIBLE")
 
     # 3. Closing-incentive signal gate (authoritative NYSE schedule, rank, quality, 1m+5m, H128)
+    holdout_hit = False
     if sess_u not in CLOSING_INCENTIVE_ALLOWED_SESSIONS:
         reasons.append("SESSION_OUTSIDE_CLOSING_INCENTIVE_WINDOW")
     as_of_dt = _parse_utc_instant(candidate.as_of_utc) if candidate.as_of_utc else None
     if as_of_dt is None:
         reasons.append("AS_OF_UTC_MISSING_OR_INVALID")
     else:
-        utc_d = as_of_dt.date()
-        ny_d = as_of_dt.astimezone(_CLOSING_INCENTIVE_NY_TZ).date()
-        if date(2026, 10, 2) <= utc_d <= date(2026, 10, 15) or (
-            date(2026, 10, 2) <= ny_d <= date(2026, 10, 15)
-        ):
-            reasons.append("SEALED_HOLDOUT_WINDOW_REJECTED")
+        if _is_in_dual_sealed_holdout(as_of_dt):
+            holdout_hit = True
         derived_window = _derive_nyse_closing_window(as_of_dt)
         if derived_window is None:
             reasons.append("TIMESTAMP_OUTSIDE_NYSE_CLOSING_SCHEDULE")
         elif sess_u != derived_window:
             reasons.append("SESSION_WINDOW_TIMESTAMP_MISMATCH")
+
+    # Firewall every supplied bar timestamp across mtf_bar_slots against dual UTC+ET holdout.
+    for slot_data in candidate.mtf_bar_slots.values():
+        if not isinstance(slot_data, Mapping):
+            continue
+        pf = slot_data.get("producer_finality")
+        for raw_ts in (
+            slot_data.get("bar_close_utc"),
+            slot_data.get("source_bar_close_utc"),
+            pf.get("bar_close_utc") if isinstance(pf, Mapping) else None,
+        ):
+            parsed = _parse_utc_instant(raw_ts) if raw_ts is not None else None
+            if parsed is not None and _is_in_dual_sealed_holdout(parsed):
+                holdout_hit = True
+    if holdout_hit:
+        reasons.append("SEALED_HOLDOUT_WINDOW_REJECTED")
 
     if candidate.account_equity_usd <= Decimal("0"):
         reasons.append("ACCOUNT_EQUITY_NON_POSITIVE")
@@ -2809,6 +2878,15 @@ def evaluate_large_cap_closing_incentive_entry(
             reasons.append(f"BAR_FINALITY_UNATTESTED_{iv.upper()}")
         elif verdict.get("vote") != expected_vote:
             reasons.append(f"BAR_DIRECTION_MISMATCH_{iv.upper()}")
+        else:
+            pf = slot.get("producer_finality") if isinstance(slot, Mapping) else None
+            pf_exch = (
+                pf.get("exchange").strip().upper()
+                if isinstance(pf, Mapping) and isinstance(pf.get("exchange"), str)
+                else ""
+            )
+            if not pf_exch or pf_exch != exch_u:
+                reasons.append(f"BAR_EXCHANGE_MISMATCH_{iv.upper()}")
 
     # Strict allowlist: empty/unknown/misspelled/climax H128 bands ALL fail closed.
     if (
@@ -2936,6 +3014,7 @@ def evaluate_large_cap_closing_incentive_entry(
         "designated_lane_id": lane_u,
         "canonical_symbol": canonical_sym,
         "exchange": exch_u,
+        "canonical_instrument_id": canonical_instrument_id,
         "side": candidate.side,
         "session_window": sess_u,
         "blocking_reasons": tuple(reasons),
@@ -2952,6 +3031,7 @@ def evaluate_large_cap_closing_incentive_entry(
         designated_lane_id=lane_u,
         canonical_symbol=canonical_sym,
         exchange=exch_u,
+        canonical_instrument_id=canonical_instrument_id,
         side=candidate.side,
         session_window=sess_u,
         blocking_reasons=tuple(reasons),

@@ -1380,6 +1380,7 @@ def _attested_closing_slots(
     bar_1m_close_utc: str = "2026-12-18T21:47:00+00:00",
     bar_5m_close_utc: str = "2026-12-18T21:45:00+00:00",
     vote: int = 1,
+    exchange: str = "NASDAQ",
 ) -> dict[str, dict[str, Any]]:
     return {
         "1m": {
@@ -1393,6 +1394,7 @@ def _attested_closing_slots(
                 "attested": True,
                 "finality_source": "alpaca_stream_closed_bar",
                 "symbol": symbol,
+                "exchange": exchange,
                 "interval": "1m",
                 "bar_close_utc": bar_1m_close_utc,
                 "scan_id": scan_id,
@@ -1410,6 +1412,7 @@ def _attested_closing_slots(
                 "attested": True,
                 "finality_source": "alpaca_stream_closed_bar",
                 "symbol": symbol,
+                "exchange": exchange,
                 "interval": "5m",
                 "bar_close_utc": bar_5m_close_utc,
                 "scan_id": scan_id,
@@ -1486,6 +1489,7 @@ def test_large_cap_closing_incentive_admits_qualified_nasdaq_ant_on_pa2_only() -
     assert decision.designated_lane_id == "L2_STRUCTURAL_TREND"
     assert decision.canonical_symbol == "ANT"
     assert decision.exchange == "NASDAQ"
+    assert decision.canonical_instrument_id == "NASDAQ:ANT"
     assert decision.paper_only is True
     assert decision.live_execution_enabled is False
     assert decision.semi_auto_confirmed is False
@@ -1602,9 +1606,16 @@ def test_large_cap_closing_incentive_admits_qualified_nasdaq_ant_on_pa2_only() -
     ],
 )
 def test_large_cap_closing_incentive_rejects_wrong_lanes_live_flags_and_risk_sha(
-    overrides: dict[str, Any], expected_reason: str
+    overrides: dict[str, Any], expected_reason: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from tier0_sota.live.ranking_contract import evaluate_large_cap_closing_incentive_entry
+
+    if expected_reason == "RISK_KERNEL_SHA256_MISMATCH":
+
+        def _forbid_risk_call(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("risk kernel must not execute on SHA mismatch")
+
+        monkeypatch.setattr(risk, "quantize_rule_612", _forbid_risk_call)
 
     decision = evaluate_large_cap_closing_incentive_entry(_valid_nasdaq_ant_candidate(**overrides))
     assert decision.admitted is False
@@ -1672,6 +1683,56 @@ def test_large_cap_closing_incentive_enforces_liquidity_rule612_halt_finality_an
     assert "BAR_DIRECTION_MISMATCH_1M" in dec_opp.blocking_reasons
     assert "BAR_DIRECTION_MISMATCH_5M" in dec_opp.blocking_reasons
 
+    # Bar timestamp inside sealed holdout fails even when as_of_utc is outside holdout.
+    holdout_bar_slots = _attested_closing_slots(
+        "ANT",
+        cand_forming.scan_id,
+        bar_1m_close_utc="2026-10-05T20:55:00+00:00",
+    )
+    dec_holdout_bar = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(mtf_bar_slots=holdout_bar_slots)
+    )
+    assert dec_holdout_bar.admitted is False
+    assert "SEALED_HOLDOUT_WINDOW_REJECTED" in dec_holdout_bar.blocking_reasons
+
+    # Exchange mismatch between candidate and bar attestation fails closed.
+    nyse_slots = _attested_closing_slots("ANT", cand_forming.scan_id, exchange="NYSE")
+    dec_exch_mismatch = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(mtf_bar_slots=nyse_slots)
+    )
+    assert dec_exch_mismatch.admitted is False
+    assert "BAR_EXCHANGE_MISMATCH_1M" in dec_exch_mismatch.blocking_reasons
+    assert "BAR_EXCHANGE_MISMATCH_5M" in dec_exch_mismatch.blocking_reasons
+
+
+def _tca_fill(**overrides: Any) -> Any:
+    from tier0_sota.live.tca_parity import ClosingIncentiveTcaFillRecord
+
+    ts = overrides.pop("decision_ts_utc", datetime(2026, 12, 18, 21, 5, tzinfo=UTC))
+    base: dict[str, Any] = {
+        "symbol": "ANT",
+        "exchange": "NASDAQ",
+        "designated_account": "ALPACA_PA2",
+        "designated_lane_id": "L2_STRUCTURAL_TREND",
+        "side": "LONG",
+        "session_window": "AFTER_HOURS",
+        "decision_ts_utc": ts,
+        "arrival_ts_utc": ts + timedelta(seconds=1),
+        "fill_ts_utc": ts + timedelta(seconds=2),
+        "decision_price": D("100.00"),
+        "arrival_price": D("100.00"),
+        "fill_price": D("100.02"),
+        "qty": 1,
+        "unprotected_shares_count": 0,
+        "extended_hours_protected_ratio": D("1.0"),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "semi_auto_confirmed": False,
+        "order_eligible": False,
+    }
+    base.update(overrides)
+    return ClosingIncentiveTcaFillRecord(**base)
+
 
 def test_closing_incentive_tca_bridge_decomposes_exec_vs_delay_and_blocks_holdout() -> None:
     from pydantic import ValidationError
@@ -1682,26 +1743,41 @@ def test_closing_incentive_tca_bridge_decomposes_exec_vs_delay_and_blocks_holdou
         build_closing_incentive_tca_alert_after_bridge,
     )
 
-    f1 = ClosingIncentiveTcaFillRecord(
+    # Omitting explicit custody/protection fields fails closed (no manufactured compliance).
+    with pytest.raises(ValidationError):
+        ClosingIncentiveTcaFillRecord.model_validate(
+            {
+                "symbol": "ANT",
+                "side": "LONG",
+                "session_window": "AFTER_HOURS",
+                "decision_ts_utc": datetime(2026, 12, 18, 21, 5, tzinfo=UTC),
+                "arrival_ts_utc": datetime(2026, 12, 18, 21, 5, 1, tzinfo=UTC),
+                "fill_ts_utc": datetime(2026, 12, 18, 21, 5, 2, tzinfo=UTC),
+                "decision_price": D("100.00"),
+                "arrival_price": D("100.00"),
+                "fill_price": D("100.02"),
+                "qty": 1,
+            }
+        )
+
+    f1 = _tca_fill(
         symbol="ANT",
-        exchange="NASDAQ",
         side="LONG",
         session_window="AFTER_HOURS",
         decision_ts_utc=datetime(2026, 12, 18, 21, 5, tzinfo=UTC),
         decision_price=D("100.00"),
         arrival_price=D("110.00"),  # delay = +1000 bps (decision denom)
-        fill_price=D("121.00"),  # exec on decision denom = +1100 bps, IS = +2100 bps
+        fill_price=D("121.00"),  # exec residual = +1100 bps, IS = +2100 bps
         qty=10,
     )
-    f2 = ClosingIncentiveTcaFillRecord(
+    f2 = _tca_fill(
         symbol="NVDA",
-        exchange="NASDAQ",
         side="SHORT",
         session_window="MOC_IMBALANCE",
         decision_ts_utc=datetime(2026, 12, 17, 20, 55, tzinfo=UTC),
         decision_price=D("200.00"),
         arrival_price=D("199.80"),  # SHORT delay = +10 bps
-        fill_price=D("199.70"),  # SHORT exec on decision denom = +5 bps, IS = +15 bps
+        fill_price=D("199.70"),  # SHORT exec residual = +5 bps, IS = +15 bps
         qty=5,
     )
     bridge = build_closing_incentive_tca_alert_after_bridge([f1, f2], min_nyse_sessions=20)
@@ -1728,46 +1804,38 @@ def test_closing_incentive_tca_bridge_decomposes_exec_vs_delay_and_blocks_holdou
     assert bridge["fills"][0]["is_bps"] == "2100.000000"
     assert D(bridge["mean_delay_bps"]) + D(bridge["mean_exec_bps"]) == D(bridge["mean_is_bps"])
 
+    # Repeating-third residual allocation keeps exact additive identity at row & mean levels.
+    f_third = _tca_fill(
+        decision_price=D("30.00"),
+        arrival_price=D("30.01"),
+        fill_price=D("30.02"),
+    )
+    b_third = build_closing_incentive_tca_alert_after_bridge([f_third], min_nyse_sessions=20)
+    row_t = b_third["fills"][0]
+    assert row_t["delay_bps"] == "3.333333"
+    assert row_t["exec_bps"] == "3.333334"
+    assert row_t["is_bps"] == "6.666667"
+    assert D(row_t["delay_bps"]) + D(row_t["exec_bps"]) == D(row_t["is_bps"])
+    assert D(b_third["mean_delay_bps"]) + D(b_third["mean_exec_bps"]) == D(b_third["mean_is_bps"])
+
     # Optuna unlock threshold cannot be lowered below ADR-0056 minimum (20).
     with pytest.raises(ValueError, match="min_nyse_sessions must be >= 20"):
         build_closing_incentive_tca_alert_after_bridge([f1], min_nyse_sessions=1)
 
-    # Malformed symbols, invalid exchanges, and extreme unbounded prices fail closed.
+    # Malformed symbols, invalid exchanges, non-causal timestamps, and extreme prices fail closed.
     with pytest.raises(ValidationError, match="MALFORMED_SYMBOL_IDENTITY"):
-        ClosingIncentiveTcaFillRecord(
-            symbol="!!!",
-            side="LONG",
-            session_window="AFTER_HOURS",
-            decision_ts_utc=datetime(2026, 12, 18, 21, 5, tzinfo=UTC),
-            decision_price=D("100.00"),
-            arrival_price=D("100.00"),
-            fill_price=D("100.00"),
-            qty=1,
-        )
+        _tca_fill(symbol="!!!")
     with pytest.raises(ValidationError):
-        ClosingIncentiveTcaFillRecord.model_validate(
-            {
-                "symbol": "ANT",
-                "exchange": "CRYPTO",
-                "side": "LONG",
-                "session_window": "AFTER_HOURS",
-                "decision_ts_utc": datetime(2026, 12, 18, 21, 5, tzinfo=UTC),
-                "decision_price": D("100.00"),
-                "arrival_price": D("100.00"),
-                "fill_price": D("100.00"),
-                "qty": 1,
-            }
-        )
+        _tca_fill(exchange="CRYPTO")
     with pytest.raises(ValidationError, match="exceeds maximum supported bound"):
-        ClosingIncentiveTcaFillRecord(
-            symbol="ANT",
-            side="LONG",
-            session_window="AFTER_HOURS",
-            decision_ts_utc=datetime(2026, 12, 18, 21, 5, tzinfo=UTC),
-            decision_price=D("1"),
-            arrival_price=D("1"),
-            fill_price=D("1e30"),
-            qty=1,
+        _tca_fill(decision_price=D("1"), arrival_price=D("1"), fill_price=D("1e30"))
+    with pytest.raises(ValidationError, match="below minimum supported bound"):
+        _tca_fill(decision_price=D("1e-60"), arrival_price=D("1e-60"), fill_price=D("1"))
+    with pytest.raises(ValidationError, match="NON_CAUSAL_TCA_TIMESTAMP_ORDER"):
+        _tca_fill(
+            decision_ts_utc=datetime(2026, 12, 18, 21, 5, 10, tzinfo=UTC),
+            arrival_ts_utc=datetime(2026, 12, 18, 21, 5, 5, tzinfo=UTC),
+            fill_ts_utc=datetime(2026, 12, 18, 21, 5, 2, tzinfo=UTC),
         )
 
     # 20 distinct real NYSE sessions (Nov 2026, excl. weekends & Thanksgiving 2026-11-26),
@@ -1795,15 +1863,9 @@ def test_closing_incentive_tca_bridge_decomposes_exec_vs_delay_and_blocks_holdou
         (30, 20, 45),
     ]
     twenty_fills = [
-        ClosingIncentiveTcaFillRecord(
-            symbol="ANT",
-            side="LONG",
+        _tca_fill(
             session_window="POWER_HOUR",
             decision_ts_utc=datetime(2026, 11, day, hour, minute, tzinfo=UTC),
-            decision_price=D("100.00"),
-            arrival_price=D("100.00"),
-            fill_price=D("100.02"),
-            qty=1,
         )
         for day, hour, minute in nyse_nov_2026
     ]
@@ -1817,16 +1879,7 @@ def test_closing_incentive_tca_bridge_decomposes_exec_vs_delay_and_blocks_holdou
     # Holiday, weekend, and impossible post-early-close timestamps do NOT earn session credit
     # or pollute TCA means.
     non_session_fills = [
-        ClosingIncentiveTcaFillRecord(
-            symbol="ANT",
-            side="LONG",
-            session_window=win,
-            decision_ts_utc=ts,
-            decision_price=D("100.00"),
-            arrival_price=D("100.00"),
-            fill_price=D("105.00"),
-            qty=1,
-        )
+        _tca_fill(session_window=win, decision_ts_utc=ts, fill_price=D("105.00"))
         for win, ts in (
             ("AFTER_HOURS", datetime(2026, 11, 26, 20, 45, tzinfo=UTC)),  # Thanksgiving
             ("AFTER_HOURS", datetime(2026, 11, 28, 20, 45, tzinfo=UTC)),  # Saturday
@@ -1846,20 +1899,23 @@ def test_closing_incentive_tca_bridge_decomposes_exec_vs_delay_and_blocks_holdou
     assert bridge_ns["nyse_session_progress"] == "0/20"
     assert bridge_ns["optuna_unlock_session_gate_met"] is False
 
-    # Dual UTC+ET sealed holdout firewall:
+    # Dual UTC+ET sealed holdout firewall across decision, arrival, and fill timestamps:
     # 2026-10-02 UTC AND 2026-10-16T03:30Z (2026-10-15T23:30 ET).
     for bad_ts in (
         datetime(2026, 10, 2, 0, 0, tzinfo=UTC),
         datetime(2026, 10, 16, 3, 30, tzinfo=UTC),
     ):
         with pytest.raises(ValidationError, match="SEALED_HOLDOUT_WINDOW_REJECTED"):
-            ClosingIncentiveTcaFillRecord(
-                symbol="ANT",
-                side="LONG",
-                session_window="AFTER_HOURS",
-                decision_ts_utc=bad_ts,
-                decision_price=D("100.00"),
-                arrival_price=D("100.00"),
-                fill_price=D("100.00"),
-                qty=1,
-            )
+            _tca_fill(decision_ts_utc=bad_ts)
+    with pytest.raises(ValidationError, match="SEALED_HOLDOUT_WINDOW_REJECTED"):
+        _tca_fill(
+            decision_ts_utc=datetime(2026, 10, 1, 23, 59, tzinfo=UTC),
+            arrival_ts_utc=datetime(2026, 10, 2, 0, 0, tzinfo=UTC),
+            fill_ts_utc=datetime(2026, 10, 2, 0, 1, tzinfo=UTC),
+        )
+    with pytest.raises(ValidationError, match="SEALED_HOLDOUT_WINDOW_REJECTED"):
+        _tca_fill(
+            decision_ts_utc=datetime(2026, 10, 1, 23, 58, tzinfo=UTC),
+            arrival_ts_utc=datetime(2026, 10, 1, 23, 59, tzinfo=UTC),
+            fill_ts_utc=datetime(2026, 10, 2, 0, 0, tzinfo=UTC),
+        )

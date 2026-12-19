@@ -29,7 +29,7 @@ from zoneinfo import ZoneInfo
 
 import pandas_market_calendars as mcal
 import polars as pl
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from tier0_sota.discovery import BAR_DURATION_NS
 from tier0_sota.engine import (
@@ -1491,12 +1491,17 @@ _SEALED_HOLDOUT_START_DATE: Final[date] = date(2026, 10, 2)
 _SEALED_HOLDOUT_END_DATE: Final[date] = date(2026, 10, 15)
 _BPS_SCALE: Final[Decimal] = Decimal("10000")
 _BPS_QUANT: Final[Decimal] = Decimal("0.000001")
+_MIN_TCA_PRICE_USD: Final[Decimal] = Decimal("0.0001")
 _MAX_TCA_PRICE_USD: Final[Decimal] = Decimal("1000000")
 _TCA_CANONICAL_SYMBOL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z][A-Z0-9.\-]{0,14}$")
 
 
 def _strict_positive_decimal_value(
-    value: Any, *, field_name: str, max_value: Decimal | None = None
+    value: Any,
+    *,
+    field_name: str,
+    min_value: Decimal | None = None,
+    max_value: Decimal | None = None,
 ) -> Decimal:
     """Strictly convert positive finite numeric input to ``Decimal`` (rejects ``bool``/float)."""
     if isinstance(value, bool):
@@ -1514,6 +1519,8 @@ def _strict_positive_decimal_value(
         raise ValueError(f"{field_name} requires Decimal, int, or decimal string, got {value!r}")
     if not dec.is_finite() or dec <= Decimal("0"):
         raise ValueError(f"{field_name} must be finite and strictly positive, got {value!r}")
+    if min_value is not None and dec < min_value:
+        raise ValueError(f"{field_name} below minimum supported bound {min_value}: {value!r}")
     if max_value is not None and dec > max_value:
         raise ValueError(f"{field_name} exceeds maximum supported bound {max_value}: {value!r}")
     return dec
@@ -1557,23 +1564,33 @@ def _matches_nyse_closing_window(ts_utc: datetime, session_window: str, schedule
 
 
 class ClosingIncentiveTcaFillRecord(BaseModel):
-    """Exact-Decimal fill record feeding ``alert_after_performance_manifest.json``."""
+    """Exact-Decimal fill record feeding ``alert_after_performance_manifest.json``.
+
+    Requires explicit custody, protection, exchange, and full timestamp provenance
+    (``decision_ts_utc <= arrival_ts_utc <= fill_ts_utc``) — zero defaults.
+    """
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     symbol: str = Field(min_length=1)
-    exchange: Literal["NASDAQ", "NYSE", "AMEX", "ARCA", "BATS", "IEX"] = "NASDAQ"
-    designated_account: Literal["ALPACA_PA2"] = "ALPACA_PA2"
-    designated_lane_id: Literal["L2_STRUCTURAL_TREND"] = "L2_STRUCTURAL_TREND"
+    exchange: Literal["NASDAQ", "NYSE", "AMEX", "ARCA", "BATS", "IEX"]
+    designated_account: Literal["ALPACA_PA2"]
+    designated_lane_id: Literal["L2_STRUCTURAL_TREND"]
     side: LegSide
     session_window: Literal["POWER_HOUR", "MOC_IMBALANCE", "AFTER_HOURS"]
     decision_ts_utc: AwareDatetime
+    arrival_ts_utc: AwareDatetime
+    fill_ts_utc: AwareDatetime
     arrival_price: Decimal
     decision_price: Decimal
     fill_price: Decimal
     qty: int = Field(gt=0)
-    unprotected_shares_count: Literal[0] = 0
-    extended_hours_protected_ratio: Decimal = Decimal("1.0")
+    unprotected_shares_count: Literal[0]
+    extended_hours_protected_ratio: Decimal
+    paper_only: Literal[True]
+    live_execution_enabled: Literal[False]
+    semi_auto_confirmed: Literal[False]
+    order_eligible: Literal[False]
 
     @field_validator("symbol")
     @classmethod
@@ -1583,16 +1600,25 @@ class ClosingIncentiveTcaFillRecord(BaseModel):
             raise ValueError(f"MALFORMED_SYMBOL_IDENTITY: {value!r}")
         return text
 
-    @field_validator("decision_ts_utc")
+    @field_validator("decision_ts_utc", "arrival_ts_utc", "fill_ts_utc")
     @classmethod
     def _guard_holdout_dual(cls, value: datetime) -> datetime:
         return _assert_outside_dual_sealed_holdout(value)
+
+    @model_validator(mode="after")
+    def _validate_causal_ts_order(self) -> ClosingIncentiveTcaFillRecord:
+        if not (self.decision_ts_utc <= self.arrival_ts_utc <= self.fill_ts_utc):
+            raise ValueError("NON_CAUSAL_TCA_TIMESTAMP_ORDER")
+        return self
 
     @field_validator("arrival_price", "decision_price", "fill_price", mode="before")
     @classmethod
     def _validate_prices(cls, value: Any, info: Any) -> Decimal:
         return _strict_positive_decimal_value(
-            value, field_name=str(info.field_name), max_value=_MAX_TCA_PRICE_USD
+            value,
+            field_name=str(info.field_name),
+            min_value=_MIN_TCA_PRICE_USD,
+            max_value=_MAX_TCA_PRICE_USD,
         )
 
     @field_validator("qty", mode="before")
@@ -1636,12 +1662,14 @@ def build_closing_incentive_tca_alert_after_bridge(
 
     schedule_by_date: dict[date, datetime] = {}
     if fills:
-        all_ny_dates = [
-            _assert_outside_dual_sealed_holdout(r.decision_ts_utc)
-            .astimezone(_CLOSING_INCENTIVE_NY_TZ)
-            .date()
-            for r in fills
-        ]
+        all_ny_dates: list[date] = []
+        for r in fills:
+            for ts in (r.decision_ts_utc, r.arrival_ts_utc, r.fill_ts_utc):
+                all_ny_dates.append(
+                    _assert_outside_dual_sealed_holdout(ts)
+                    .astimezone(_CLOSING_INCENTIVE_NY_TZ)
+                    .date()
+                )
         nyse_cal = mcal.get_calendar("NYSE")
         sched = nyse_cal.schedule(start_date=min(all_ny_dates), end_date=max(all_ny_dates))
         for idx_val, close_ts in zip(
@@ -1651,7 +1679,6 @@ def build_closing_incentive_tca_alert_after_bridge(
         ):
             schedule_by_date[date.fromisoformat(str(idx_val)[:10])] = close_ts.astimezone(UTC)
 
-    exec_sum = Decimal("0")
     exec_arr_sum = Decimal("0")
     delay_sum = Decimal("0")
     is_sum = Decimal("0")
@@ -1664,12 +1691,11 @@ def build_closing_incentive_tca_alert_after_bridge(
         ctx.prec = 50
         for rec in fills:
             norm_ts = _assert_outside_dual_sealed_holdout(rec.decision_ts_utc)
+            norm_arr_ts = _assert_outside_dual_sealed_holdout(rec.arrival_ts_utc)
+            norm_fill_ts = _assert_outside_dual_sealed_holdout(rec.fill_ts_utc)
             sign = Decimal("1") if rec.side == "LONG" else Decimal("-1")
             delay_bps = (
                 sign * ((rec.arrival_price - rec.decision_price) / rec.decision_price) * _BPS_SCALE
-            )
-            exec_bps = (
-                sign * ((rec.fill_price - rec.arrival_price) / rec.decision_price) * _BPS_SCALE
             )
             exec_vs_arrival_bps = (
                 sign * ((rec.fill_price - rec.arrival_price) / rec.arrival_price) * _BPS_SCALE
@@ -1677,13 +1703,19 @@ def build_closing_incentive_tca_alert_after_bridge(
             is_bps = (
                 sign * ((rec.fill_price - rec.decision_price) / rec.decision_price) * _BPS_SCALE
             )
+            # Exact additive residual allocation: delay_q + exec_q == is_q identically.
+            is_q = is_bps.quantize(_BPS_QUANT)
+            delay_q = delay_bps.quantize(_BPS_QUANT)
+            exec_q = is_q - delay_q
             ny_d = norm_ts.astimezone(_CLOSING_INCENTIVE_NY_TZ).date()
-            window_verified = _matches_nyse_closing_window(
-                norm_ts, rec.session_window, schedule_by_date
+            fill_ny_d = norm_fill_ts.astimezone(_CLOSING_INCENTIVE_NY_TZ).date()
+            window_verified = (
+                ny_d == fill_ny_d
+                and _matches_nyse_closing_window(norm_ts, rec.session_window, schedule_by_date)
+                and _matches_nyse_closing_window(norm_fill_ts, rec.session_window, schedule_by_date)
             )
             if window_verified:
                 verified_fills_count += 1
-                exec_sum += exec_bps
                 exec_arr_sum += exec_vs_arrival_bps
                 delay_sum += delay_bps
                 is_sum += is_bps
@@ -1698,24 +1730,21 @@ def build_closing_incentive_tca_alert_after_bridge(
                     "session_window": rec.session_window,
                     "session_window_verified": window_verified,
                     "decision_ts_utc": norm_ts.isoformat(),
+                    "arrival_ts_utc": norm_arr_ts.isoformat(),
+                    "fill_ts_utc": norm_fill_ts.isoformat(),
                     "nyse_session_date_et": ny_d.isoformat(),
                     "qty": rec.qty,
-                    "exec_bps": str(exec_bps.quantize(_BPS_QUANT)),
+                    "exec_bps": str(exec_q),
                     "exec_vs_arrival_bps": str(exec_vs_arrival_bps.quantize(_BPS_QUANT)),
-                    "delay_bps": str(delay_bps.quantize(_BPS_QUANT)),
-                    "is_bps": str(is_bps.quantize(_BPS_QUANT)),
+                    "delay_bps": str(delay_q),
+                    "is_bps": str(is_q),
                 }
             )
 
         n = len(rows_out)
         v_count_d = Decimal(verified_fills_count)
-        mean_exec = (
-            (exec_sum / v_count_d).quantize(_BPS_QUANT)
-            if verified_fills_count
-            else Decimal("0.000000")
-        )
-        mean_exec_arr = (
-            (exec_arr_sum / v_count_d).quantize(_BPS_QUANT)
+        mean_is = (
+            (is_sum / v_count_d).quantize(_BPS_QUANT)
             if verified_fills_count
             else Decimal("0.000000")
         )
@@ -1724,8 +1753,9 @@ def build_closing_incentive_tca_alert_after_bridge(
             if verified_fills_count
             else Decimal("0.000000")
         )
-        mean_is = (
-            (is_sum / v_count_d).quantize(_BPS_QUANT)
+        mean_exec = mean_is - mean_delay
+        mean_exec_arr = (
+            (exec_arr_sum / v_count_d).quantize(_BPS_QUANT)
             if verified_fills_count
             else Decimal("0.000000")
         )
