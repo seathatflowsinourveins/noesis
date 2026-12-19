@@ -1019,8 +1019,9 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         'pa1.get("inventory_checked_at_utc")',
         'require_zero_int(pa1.get("reconcile_faults")',
         'live_doc.get("paper_only") is not False',
-        'live_cov_doc.get("environment") != "LIVE"',
-        'live_cov_doc.get("paper_only") is not False',
+        'validate_lossless_cov(live_cov_doc, "LIVE", False, "live_cov")',
+        'validate_lossless_cov(paper_cov_doc, None, True, "paper_cov")',
+        'cov.get("paper_only") is not expected_paper_only',
         'pa1_lane_doc.get("paper_only") is not True',
         'live_sum.get("present") is not True',
         'ibkr_doc.get("worker_active") is not True',
@@ -1250,6 +1251,11 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
                         "paper_only": False,
                         "live_execution_enabled": False,
                         "all_shares_protected": True,
+                        "complete": True,
+                        "accounts_not_read": [],
+                        "orders_unreadable_accounts": [],
+                        "entry_hold_positions": [],
+                        "fractional_unprotected_qty": "0",
                         "unprotected_shares_count": 0,
                     }
                 ),
@@ -1260,9 +1266,15 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
                     {
                         "schema_version": "tier0.lossless-coverage.v1",
                         "generated_at_utc": now_iso,
+                        "environment": "PAPER",
                         "paper_only": True,
                         "live_execution_enabled": False,
                         "all_shares_protected": True,
+                        "complete": True,
+                        "accounts_not_read": [],
+                        "orders_unreadable_accounts": [],
+                        "entry_hold_positions": [],
+                        "fractional_unprotected_qty": "0",
                         "unprotected_shares_count": 0,
                     }
                 ),
@@ -1467,6 +1479,53 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
             )
             assert neg_m.returncode != 0
 
+        # Negative 13..18: contradictory coverage records (complete=False, orders_readable=False,
+        # fractional="0.5", paper env="LIVE") + non-ASCII DU12ß/DU12ı4 -> ASCII upper trap
+        for cov_fname, cov_mut in (
+            ("live_lossless_coverage_manifest.json", lambda d: d.__setitem__("complete", False)),
+            (
+                "live_lossless_coverage_manifest.json",
+                lambda d: d.__setitem__("orders_readable", False),
+            ),
+            (
+                "live_lossless_coverage_manifest.json",
+                lambda d: d.__setitem__("fractional_unprotected_qty", "0.5"),
+            ),
+            (
+                "paper_lossless_coverage_manifest.json",
+                lambda d: d.__setitem__("environment", "LIVE"),
+            ),
+        ):
+            _write_valid_snaps()
+            cov_d = json.loads((td / cov_fname).read_text())
+            cov_mut(cov_d)
+            (td / cov_fname).write_text(json.dumps(cov_d))
+            assert (
+                subprocess.run(
+                    [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+                    input=step5_validator_src,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).returncode
+                != 0
+            )
+        for bad_acct in ("DU12\u00df", "DU12\u01314"):
+            _write_valid_snaps()
+            ibkr_u = json.loads((td / "ibkr_du_4002_live_automation_status.json").read_text())
+            ibkr_u["account_id"] = bad_acct
+            (td / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_u))
+            assert (
+                subprocess.run(
+                    [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+                    input=step5_validator_src,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).returncode
+                != 0
+            )
+
     # Executable bash fixture check for verify_mac_marimo_pid from Step 1
     if (
         os.name != "nt"
@@ -1575,6 +1634,18 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
                     [bash_exe, "-c", harness], env=bad_dashdash_env, check=False
                 ).returncode
                 != 0
+            )
+            good_py_m_env = {
+                **good_env,
+                "FAKE_COMM": "python3.13",
+                "FAKE_ARGS": (
+                    "python3.13 -m marimo run --port 12736 "
+                    f"{fake_home}/Documents/noesis/docker/marimo/post_alert_sota_cockpit.py"
+                ),
+            }
+            assert (
+                subprocess.run([bash_exe, "-c", harness], env=good_py_m_env, check=False).returncode
+                == 0
             )
 
     z_cfg = tomllib.loads((REPO_ROOT / "zensical.toml").read_text(encoding="utf-8"))

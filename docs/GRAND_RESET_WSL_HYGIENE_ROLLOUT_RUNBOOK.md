@@ -43,12 +43,12 @@ sup_frag="$(systemctl show -p FragmentPath --value tier0-live-supervisor.service
 sup_dropins="$(systemctl show -p DropInPaths --value tier0-live-supervisor.service)"
 sup_exec="$(systemctl show -p ExecStart --value tier0-live-supervisor.service)"
 sup_cmdline_data="$(python3 -I -c '
-import os, re, sys
+import sys
 pid = sys.argv[1]
 raw = open(f"/proc/{pid}/cmdline", "rb").read()
 args = [a.decode("utf-8", "surrogateescape") for a in raw.split(b"\0") if a]
-if not args:
-    raise SystemExit("ABORT: empty /proc cmdline")
+if not args or any("\n" in a or "\r" in a for a in args):
+    raise SystemExit("ABORT: empty or newline-containing /proc cmdline")
 print(args[0])
 print(" ".join(args))
 ' "$sup_pid")"
@@ -110,25 +110,40 @@ if [[ "$fnox_rc" -eq 0 ]] \
     echo "ABORT: pgrep failed or found no child process under $sup_pid (rc=$pgrep_rc)" >&2
     exit 1
   fi
+  # Inspect ALL children without early exit; abort on any unreadable /proc entry or mismatched cwd
   child_py_pid="$(printf '%s\n' "$pgrep_out" | python3 -I -c '
 import os, re, sys
 home_dir, exp_rel = sys.argv[1:3]
-exe_re = re.compile(rf"^{re.escape(home_dir)}/noesis/\.venv/bin/python([0-9]+(\.[0-9]+)*)?$")
+exe_re = re.compile(rf"^{re.escape(home_dir)}/noesis/\.venv/bin/python(?:[0-9]+(?:\.[0-9]+)*)?$")
+
+def is_worker_argv(argv: list[str]) -> bool:
+    if not argv or any("\n" in a or "\r" in a for a in argv) or not exe_re.fullmatch(argv[0]):
+        return False
+    i = 1
+    while i < len(argv) and argv[i] != "-m":
+        if argv[i] == "-c" or not re.fullmatch(r"-[A-Za-z]+", argv[i]):
+            return False
+        i += 1
+    return argv[i:] == ["-m", "tier0_sota.live.runner", "--supervise-live"]
+
+matched: list[str] = []
 for line in sys.stdin:
     cpid = line.strip()
     if not cpid:
         continue
     raw = open(f"/proc/{cpid}/cmdline", "rb").read()
     argv = [a.decode("utf-8", "surrogateescape") for a in raw.split(b"\0") if a]
-    if not argv or not exe_re.fullmatch(argv[0]):
-        continue
-    for idx in range(1, len(argv) - 2):
-        if argv[idx : idx + 3] == ["-m", "tier0_sota.live.runner", "--supervise-live"]:
-            if os.path.realpath(f"/proc/{cpid}/cwd") != exp_rel:
-                raise SystemExit(f"ABORT: child python PID {cpid} cwd mismatch")
-            print(cpid)
-            raise SystemExit(0)
-raise SystemExit("ABORT: no canonical child python worker PID found under supervisor")
+    if not argv or any("\n" in a or "\r" in a for a in argv):
+        raise SystemExit(f"ABORT: invalid/newline /proc/{cpid}/cmdline")
+    if is_worker_argv(argv):
+        cwd_real = os.path.realpath(f"/proc/{cpid}/cwd")
+        if cwd_real != exp_rel:
+            raise SystemExit(f"ABORT: child python PID {cpid} cwd mismatch ({cwd_real} != {exp_rel})")
+        matched.append(cpid)
+
+if len(matched) != 1:
+    raise SystemExit(f"ABORT: expected 1 canonical child python worker under supervisor (got {len(matched)})")
+print(matched[0])
 ' "$HOME" "$expected_rel")"
   test -n "$child_py_pid"
   env_target_pid="$child_py_pid"
@@ -137,18 +152,39 @@ else
     echo "ABORT: tier0-live-supervisor WorkingDirectory mismatch" >&2
     exit 1
   fi
-  exec_rc=0
-  grep -qE -- "^(\\{[[:space:]]*path=)?${expected_rel}/\\.venv/bin/python([0-9]+(\.[0-9]+)*)?([[:space:];]|$)" <<<"$sup_exec" || exec_rc=$?
-  if [[ "$exec_rc" -ne 0 ]]; then
-    echo "ABORT: configured ExecStart executable not anchored to canonical release (rc=$exec_rc)" >&2
-    exit 1
-  fi
-  exe_rc=0
-  grep -qE -- "^${expected_rel}/\\.venv/bin/python([0-9]+(\.[0-9]+)*)?$" <<<"$sup_exe_tok" || exe_rc=$?
-  if [[ "$exe_rc" -ne 0 ]]; then
-    echo "ABORT: live supervisor PID $sup_pid exe not anchored to canonical release venv (rc=$exe_rc)" >&2
-    exit 1
-  fi
+  printf '%s' "$sup_exec" | python3 -I -c '
+import re, shlex, sys
+pid, exp_rel = sys.argv[1:3]
+raw_exec = sys.stdin.read().strip()
+if not raw_exec or "\n" in raw_exec or "\r" in raw_exec:
+    raise SystemExit("ABORT: configured ExecStart empty or multi-line")
+exe_re = re.compile(rf"^{re.escape(exp_rel)}/\.venv/bin/python(?:[0-9]+(?:\.[0-9]+)*)?$")
+
+def check_worker_tokens(toks: list[str], label: str) -> None:
+    if not toks or any("\n" in t or "\r" in t for t in toks) or not exe_re.fullmatch(toks[0]):
+        raise SystemExit(f"ABORT: {label} exe not anchored to canonical release venv")
+    i = 1
+    while i < len(toks) and toks[i] != "-m":
+        if toks[i] == "-c" or not re.fullmatch(r"-[A-Za-z]+", toks[i]):
+            raise SystemExit(f"ABORT: {label} contains invalid token before -m")
+        i += 1
+    if toks[i:] != ["-m", "tier0_sota.live.runner", "--supervise-live"]:
+        raise SystemExit(f"ABORT: {label} must invoke exact -m tier0_sota.live.runner --supervise-live")
+
+if raw_exec.startswith("{"):
+    m = re.fullmatch(r"\{\s*path=([^;\s]+)\s*;\s*argv\[\]=([^;]+);.*\}", raw_exec)
+    if not m or raw_exec.count("{") != 1:
+        raise SystemExit("ABORT: configured ExecStart systemd struct invalid")
+    if not exe_re.fullmatch(m.group(1)):
+        raise SystemExit("ABORT: configured ExecStart path= not anchored to canonical release")
+    check_worker_tokens(shlex.split(m.group(2).strip(), posix=True), "ExecStart argv[]")
+else:
+    check_worker_tokens(shlex.split(raw_exec, posix=True), "configured ExecStart")
+
+raw_cmd = open(f"/proc/{pid}/cmdline", "rb").read()
+proc_argv = [a.decode("utf-8", "surrogateescape") for a in raw_cmd.split(b"\0") if a]
+check_worker_tokens(proc_argv, f"/proc/{pid}/cmdline")
+' "$sup_pid" "$expected_rel"
 fi
 
 # Enumerate effective unit fragment + drop-in dir synchronously & deduplicate resolved paths
@@ -361,7 +397,9 @@ if b0 == "marimo" and len(toks) >= 2 and toks[1] == "run":
     idx = 2
 elif re.fullmatch(r"python([0-9]+(\.[0-9]+)*)?", b0):
     i = 1
-    while i < len(toks) and re.fullmatch(r"-[A-Za-z]+", toks[i]):
+    while i < len(toks) and toks[i] != "-m" and re.fullmatch(r"-[A-Za-z]+", toks[i]):
+        if toks[i] == "-c":
+            raise SystemExit(1)
         i += 1
     if i + 2 >= len(toks) or toks[i : i + 3] != ["-m", "marimo", "run"]:
         raise SystemExit(1)
@@ -733,11 +771,11 @@ for u in tier0-marimo-workbench.service tier0-openbb-finos-16902.service tier0-f
     post_show="$(systemctl --user show -p ActiveState --value "$u" 2>&1)" || post_show_rc=$?
     post_load_rc=0
     post_load="$(systemctl --user show -p LoadState --value "$u" 2>&1)" || post_load_rc=$?
-    if [[ "$post_show_rc" -ne 0 || "$post_show" != "inactive" || "$post_load_rc" -ne 0 ]]; then
-      echo "ABORT: post-stop state check failed for $u (act_show=$post_show/$post_show_rc load_rc=$post_load_rc)" >&2
+    if [[ "$post_show_rc" -ne 0 || "$post_show" != "inactive" || "$post_load_rc" -ne 0 || ( "$post_load" != "loaded" && "$post_load" != "not-found" ) ]]; then
+      echo "ABORT: post-stop state check failed for $u (act_show=$post_show/$post_show_rc load=$post_load/$post_load_rc)" >&2
       exit 1
     fi
-    if [[ "$post_act_rc" -eq 3 && "$post_act" == "inactive" ]]; then
+    if [[ "$post_act_rc" -eq 3 && "$post_act" == "inactive" && "$post_load" == "loaded" ]]; then
       :
     elif [[ "$post_act_rc" -eq 4 && "$post_act" == "inactive" && "$post_load" == "not-found" ]]; then
       :
@@ -847,10 +885,12 @@ if [[ -n "$lock_diff" ]]; then
     echo "ABORT: pyproject.toml/uv.lock changed ($lock_diff) while SUP_MODE=${SUP_MODE:-unknown} shares $HOME/noesis/.venv with tier0-live-supervisor." >&2
     exit 1
   fi
-  noesis_py_real="$(readlink -f "$HOME/noesis/.venv/bin/python" || true)"
-  sup_py_real="$(readlink -f "${SUP_EXE:-}" || true)"
-  if [[ -z "$sup_py_real" || "$noesis_py_real" == "$sup_py_real" ]]; then
-    echo "ABORT: $HOME/noesis/.venv matches running supervisor exe; refusing uv sync." >&2
+  noesis_rc=0
+  noesis_py_real="$(readlink -e "$HOME/noesis/.venv/bin/python" 2>&1)" || noesis_rc=$?
+  sup_rc=0
+  sup_py_real="$(readlink -e "${SUP_EXE:-}" 2>&1)" || sup_rc=$?
+  if [[ "$noesis_rc" -ne 0 || -z "$noesis_py_real" || "$sup_rc" -ne 0 || -z "$sup_py_real" || "$noesis_py_real" == "$sup_py_real" ]]; then
+    echo "ABORT: failed to verify disjoint $HOME/noesis/.venv ($noesis_rc) vs supervisor ($sup_rc); refusing uv sync." >&2
     exit 1
   fi
   if [[ "${OWNER_APPROVED_UV_SYNC:-0}" != "1" ]]; then
@@ -876,7 +916,7 @@ fi
 
 if [[ -n "$lock_diff" ]]; then
   printf 'SYNC_APPLIED=1\n' >> "$BACKUP_DIR/repo_state.env"
-  uv --project "$HOME/noesis" sync --frozen
+  UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" uv --project "$HOME/noesis" sync --frozen
 fi
 
 grep -Fx "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847  $HOME/noesis/src/tier0_sota/risk.py" <(sha256sum "$HOME/noesis/src/tier0_sota/risk.py")
@@ -922,10 +962,12 @@ if [[ "${SYNC_APPLIED:-0}" == "1" || -n "$rollback_lock_diff" ]]; then
     echo "ABORT: rolling back past pyproject.toml/uv.lock change while SUP_MODE=${SUP_MODE:-unknown} shares $HOME/noesis/.venv is forbidden." >&2
     exit 1
   fi
-  noesis_py_real="$(readlink -f "$HOME/noesis/.venv/bin/python" || true)"
-  sup_py_real="$(readlink -f "${SUP_EXE:-}" || true)"
-  if [[ -z "$sup_py_real" || "$noesis_py_real" == "$sup_py_real" ]]; then
-    echo "ABORT: $HOME/noesis/.venv matches running supervisor exe; refusing rollback uv sync." >&2
+  noesis_rc=0
+  noesis_py_real="$(readlink -e "$HOME/noesis/.venv/bin/python" 2>&1)" || noesis_rc=$?
+  sup_rc=0
+  sup_py_real="$(readlink -e "${SUP_EXE:-}" 2>&1)" || sup_rc=$?
+  if [[ "$noesis_rc" -ne 0 || -z "$noesis_py_real" || "$sup_rc" -ne 0 || -z "$sup_py_real" || "$noesis_py_real" == "$sup_py_real" ]]; then
+    echo "ABORT: failed to verify disjoint $HOME/noesis/.venv ($noesis_rc) vs supervisor ($sup_rc); refusing rollback uv sync." >&2
     exit 1
   fi
   if [[ "${OWNER_APPROVED_UV_SYNC:-0}" != "1" ]]; then
@@ -942,7 +984,7 @@ if [[ "$(git -C "$HOME/noesis" rev-parse HEAD)" != "$PREV_SHA" ]]; then
 fi
 
 if [[ "${SYNC_APPLIED:-0}" == "1" || -n "$rollback_lock_diff" ]]; then
-  uv --project "$HOME/noesis" sync --frozen
+  UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" uv --project "$HOME/noesis" sync --frozen
 fi
 echo "ROLLED BACK: $HOME/noesis restored to $PREV_SHA"
 ```
@@ -1446,6 +1488,7 @@ install -m 0444 "$script_src" "${snap_dir}/preflight_resume.sh"
 
 python3 -I -S - "$snap_dir" "$TARGET_SHA" "$ROLLOUT_START_UTC" <<'PY'
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal, InvalidOperation
 import hashlib, json, os, re, sys
 
 snap_dir, target_sha, start_iso = sys.argv[1:4]
@@ -1648,36 +1691,56 @@ require_fresh(live_doc.get("generated_at_utc"), "live_doc.generated_at_utc")
 if live_doc.get("coverage_observed_at_utc") is not None:
     require_fresh(live_doc.get("coverage_observed_at_utc"), "live_doc.coverage_observed_at_utc")
 
-if live_cov_doc.get("schema_version") != "tier0.lossless-coverage.v1":
-    raise SystemExit("live lossless_coverage schema_version invalid")
-if (
-    live_cov_doc.get("environment") != "LIVE"
-    or live_cov_doc.get("paper_only") is not False
-    or live_cov_doc.get("live_execution_enabled") is not False
-    or live_cov_doc.get("all_shares_protected") is not True
-):
-    raise SystemExit("live/manifests/lossless_coverage_manifest.json LIVE1 custody failed")
-require_zero_int(live_cov_doc.get("unprotected_shares_count"), "live_cov.unprotected_shares_count")
-require_fresh(live_cov_doc.get("generated_at_utc"), "live_cov.generated_at_utc")
-if live_cov_doc.get("coverage_observed_at_utc") is not None:
-    require_fresh(live_cov_doc.get("coverage_observed_at_utc"), "live_cov.coverage_observed_at_utc")
+def validate_lossless_cov(cov: dict[str, object], expected_env: str | None, expected_paper_only: bool, label: str) -> None:
+    if cov.get("schema_version") != "tier0.lossless-coverage.v1":
+        raise SystemExit(f"{label} schema_version invalid")
+    env_val = cov.get("environment")
+    if expected_env is not None:
+        if env_val != expected_env:
+            raise SystemExit(f"{label} environment != {expected_env!r}")
+    elif env_val not in (None, "PAPER"):
+        raise SystemExit(f"{label} paper environment invalid: {env_val!r}")
+    if (
+        cov.get("paper_only") is not expected_paper_only
+        or cov.get("live_execution_enabled") is not False
+        or cov.get("all_shares_protected") is not True
+        or cov.get("complete") is not True
+        or cov.get("accounts_not_read") != []
+        or cov.get("orders_unreadable_accounts") != []
+        or cov.get("entry_hold_positions") != []
+    ):
+        raise SystemExit(f"{label} custody/completeness/readability failed")
+    if "orders_readable" in cov and cov.get("orders_readable") is not True:
+        raise SystemExit(f"{label} orders_readable is not True")
+    if "accounts_unreadable" in cov and cov.get("accounts_unreadable") not in (False, [], 0):
+        raise SystemExit(f"{label} accounts_unreadable set")
+    if "unreadable_accounts" in cov and cov.get("unreadable_accounts") not in ([], 0, False):
+        raise SystemExit(f"{label} unreadable_accounts set")
+    frac_raw = cov.get("fractional_unprotected_qty")
+    if not isinstance(frac_raw, str) or "_" in frac_raw or frac_raw != frac_raw.strip():
+        raise SystemExit(f"{label} fractional_unprotected_qty invalid")
+    try:
+        frac_dec = Decimal(frac_raw)
+    except InvalidOperation as exc:
+        raise SystemExit(f"{label} fractional_unprotected_qty unparseable") from exc
+    if not frac_dec.is_finite() or frac_dec != Decimal("0"):
+        raise SystemExit(f"{label} non-zero fractional_unprotected_qty: {frac_raw!r}")
+    require_zero_int(cov.get("unprotected_shares_count"), f"{label}.unprotected_shares_count")
+    require_fresh(cov.get("generated_at_utc"), f"{label}.generated_at_utc")
+    if cov.get("coverage_observed_at_utc") is not None:
+        require_fresh(cov.get("coverage_observed_at_utc"), f"{label}.coverage_observed_at_utc")
+
+validate_lossless_cov(live_cov_doc, "LIVE", False, "live_cov")
 
 # 4. Paper farm lossless coverage + unconditional IBKR DU4002 live-worker parity (performance.py:3541-3555)
-if paper_cov_doc.get("schema_version") != "tier0.lossless-coverage.v1":
-    raise SystemExit("paper lossless_coverage schema_version invalid")
-if (
-    paper_cov_doc.get("paper_only") is not True
-    or paper_cov_doc.get("live_execution_enabled") is not False
-    or paper_cov_doc.get("all_shares_protected") is not True
-):
-    raise SystemExit("manifests/lossless_coverage_manifest.json paper custody failed")
-require_zero_int(paper_cov_doc.get("unprotected_shares_count"), "paper_cov.unprotected_shares_count")
-require_fresh(paper_cov_doc.get("generated_at_utc"), "paper_cov.generated_at_utc")
+validate_lossless_cov(paper_cov_doc, None, True, "paper_cov")
 
 if ibkr_doc.get("schema_version") != "tier0.ibkr-paper-lane.v1":
     raise SystemExit("ibkr status schema_version invalid")
 ibkr_acct_raw = ibkr_doc.get("account_id")
-ibkr_acct = ibkr_acct_raw.strip().upper() if isinstance(ibkr_acct_raw, str) else ""
+if not isinstance(ibkr_acct_raw, str) or not ibkr_acct_raw.isascii():
+    raise SystemExit("ibkr account_id must be ASCII string")
+ibkr_acct = ibkr_acct_raw.strip().upper()
 ibkr_cid = ibkr_doc.get("worker_client_id")
 ibkr_managed_cov = ibkr_doc.get("enforceable_managed_covered_shares")
 ibkr_native_cov = ibkr_doc.get("native_covered_shares")
