@@ -2833,21 +2833,38 @@ def evaluate_large_cap_closing_incentive_entry(
         elif sess_u != derived_window:
             reasons.append("SESSION_WINDOW_TIMESTAMP_MISMATCH")
 
-    # Firewall every supplied bar timestamp across mtf_bar_slots against dual UTC+ET holdout.
+    # Firewall every supplied bar timestamp (incl. nested producer_finality) against holdout.
+    _ts_field_keys = ("bar_close_utc", "source_bar_close_utc")
     for slot_data in candidate.mtf_bar_slots.values():
         if not isinstance(slot_data, Mapping):
             continue
+        mappings_to_check: list[Mapping[str, Any]] = [slot_data]
         pf = slot_data.get("producer_finality")
-        for raw_ts in (
-            slot_data.get("bar_close_utc"),
-            slot_data.get("source_bar_close_utc"),
-            pf.get("bar_close_utc") if isinstance(pf, Mapping) else None,
-        ):
-            parsed = _parse_utc_instant(raw_ts) if raw_ts is not None else None
-            if parsed is not None and _is_in_dual_sealed_holdout(parsed):
-                holdout_hit = True
+        if isinstance(pf, Mapping):
+            mappings_to_check.append(pf)
+        for m in mappings_to_check:
+            for ts_key in _ts_field_keys:
+                raw_ts = m.get(ts_key)
+                if raw_ts is None:
+                    continue
+                parsed = _parse_utc_instant(raw_ts)
+                if parsed is None:
+                    reasons.append("MALFORMED_BAR_TIMESTAMP")
+                elif _is_in_dual_sealed_holdout(parsed):
+                    holdout_hit = True
     if holdout_hit:
         reasons.append("SEALED_HOLDOUT_WINDOW_REJECTED")
+
+    if candidate.desired_stop_price is not None and (
+        candidate.desired_stop_price <= Decimal("0")
+        or candidate.desired_stop_price > _MAX_PRICE_USD
+    ):
+        reasons.append("DESIRED_STOP_PRICE_OUT_OF_RANGE")
+    if candidate.desired_take_profit_price is not None and (
+        candidate.desired_take_profit_price <= Decimal("0")
+        or candidate.desired_take_profit_price > _MAX_PRICE_USD
+    ):
+        reasons.append("DESIRED_TAKE_PROFIT_PRICE_OUT_OF_RANGE")
 
     if candidate.account_equity_usd <= Decimal("0"):
         reasons.append("ACCOUNT_EQUITY_NON_POSITIVE")

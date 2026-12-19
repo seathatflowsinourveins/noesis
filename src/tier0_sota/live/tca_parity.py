@@ -20,7 +20,7 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from decimal import Decimal, InvalidOperation, localcontext
+from decimal import ROUND_HALF_EVEN, Context, Decimal, InvalidOperation, localcontext
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -1493,6 +1493,7 @@ _BPS_SCALE: Final[Decimal] = Decimal("10000")
 _BPS_QUANT: Final[Decimal] = Decimal("0.000001")
 _MIN_TCA_PRICE_USD: Final[Decimal] = Decimal("0.0001")
 _MAX_TCA_PRICE_USD: Final[Decimal] = Decimal("1000000")
+_TCA_DECIMAL_CONTEXT: Final[Context] = Context(prec=50, rounding=ROUND_HALF_EVEN)
 _TCA_CANONICAL_SYMBOL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Z][A-Z0-9.\-]{0,14}$")
 
 
@@ -1660,10 +1661,19 @@ def build_closing_incentive_tca_alert_after_bridge(
     if min_nyse_sessions < ADR_0056_MIN_NYSE_SESSIONS:
         raise ValueError(f"min_nyse_sessions must be >= {ADR_0056_MIN_NYSE_SESSIONS}")
 
+    # Revalidate every fill record at the bridge boundary so model_copy(update=...) cannot bypass
+    # custody, protection, holdout, price-bound, or causal timestamp invariants.
+    validated_fills: list[ClosingIncentiveTcaFillRecord] = [
+        ClosingIncentiveTcaFillRecord.model_validate(
+            r.model_dump() if isinstance(r, BaseModel) else r
+        )
+        for r in fills
+    ]
+
     schedule_by_date: dict[date, datetime] = {}
-    if fills:
+    if validated_fills:
         all_ny_dates: list[date] = []
-        for r in fills:
+        for r in validated_fills:
             for ts in (r.decision_ts_utc, r.arrival_ts_utc, r.fill_ts_utc):
                 all_ny_dates.append(
                     _assert_outside_dual_sealed_holdout(ts)
@@ -1687,9 +1697,8 @@ def build_closing_incentive_tca_alert_after_bridge(
     nyse_dates: set[date] = set()
     rows_out: list[dict[str, Any]] = []
 
-    with localcontext() as ctx:
-        ctx.prec = 50
-        for rec in fills:
+    with localcontext(_TCA_DECIMAL_CONTEXT.copy()):
+        for rec in validated_fills:
             norm_ts = _assert_outside_dual_sealed_holdout(rec.decision_ts_utc)
             norm_arr_ts = _assert_outside_dual_sealed_holdout(rec.arrival_ts_utc)
             norm_fill_ts = _assert_outside_dual_sealed_holdout(rec.fill_ts_utc)

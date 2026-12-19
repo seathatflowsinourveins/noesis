@@ -1704,6 +1704,34 @@ def test_large_cap_closing_incentive_enforces_liquidity_rule612_halt_finality_an
     assert "BAR_EXCHANGE_MISMATCH_1M" in dec_exch_mismatch.blocking_reasons
     assert "BAR_EXCHANGE_MISMATCH_5M" in dec_exch_mismatch.blocking_reasons
 
+    # Nested producer_finality.source_bar_close_utc in sealed holdout & malformed bar ts fail.
+    nested_holdout_slots = {
+        **cand_forming.mtf_bar_slots,
+        "15m": {"producer_finality": {"source_bar_close_utc": "2026-10-05T20:55:00+00:00"}},
+    }
+    dec_nested_ho = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(mtf_bar_slots=nested_holdout_slots)
+    )
+    assert dec_nested_ho.admitted is False
+    assert "SEALED_HOLDOUT_WINDOW_REJECTED" in dec_nested_ho.blocking_reasons
+
+    malformed_ts_slots = {
+        **cand_forming.mtf_bar_slots,
+        "15m": {"bar_close_utc": "not-a-timestamp"},
+    }
+    dec_mal_ts = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(mtf_bar_slots=malformed_ts_slots)
+    )
+    assert dec_mal_ts.admitted is False
+    assert "MALFORMED_BAR_TIMESTAMP" in dec_mal_ts.blocking_reasons
+
+    # Optional take-profit / stop prices above _MAX_PRICE_USD fail closed.
+    dec_tp_oob = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(desired_take_profit_price=D("1000001.00"))
+    )
+    assert dec_tp_oob.admitted is False
+    assert "DESIRED_TAKE_PROFIT_PRICE_OUT_OF_RANGE" in dec_tp_oob.blocking_reasons
+
 
 def _tca_fill(**overrides: Any) -> Any:
     from tier0_sota.live.tca_parity import ClosingIncentiveTcaFillRecord
@@ -1821,6 +1849,35 @@ def test_closing_incentive_tca_bridge_decomposes_exec_vs_delay_and_blocks_holdou
     # Optuna unlock threshold cannot be lowered below ADR-0056 minimum (20).
     with pytest.raises(ValueError, match="min_nyse_sessions must be >= 20"):
         build_closing_incentive_tca_alert_after_bridge([f1], min_nyse_sessions=1)
+
+    # Forged model_copy(update=...) records are re-validated fail-closed at the bridge boundary.
+    tampered = f1.model_copy(
+        update={
+            "paper_only": False,
+            "unprotected_shares_count": 10,
+            "arrival_ts_utc": f1.fill_ts_utc + timedelta(hours=1),
+        }
+    )
+    with pytest.raises(ValidationError):
+        build_closing_incentive_tca_alert_after_bridge([tampered], min_nyse_sessions=20)
+
+    # Caller Decimal rounding mode & Inexact trap do NOT affect deterministic bridge output.
+    from decimal import ROUND_HALF_UP, Inexact, localcontext
+
+    f_half = _tca_fill(
+        decision_price=D("100"),
+        arrival_price=D("100.000000005"),
+        fill_price=D("100.000000005"),
+    )
+    with localcontext() as caller_ctx:
+        caller_ctx.rounding = ROUND_HALF_UP
+        caller_ctx.traps[Inexact] = True
+        b_caller = build_closing_incentive_tca_alert_after_bridge([f_half], min_nyse_sessions=20)
+        b_third_trap = build_closing_incentive_tca_alert_after_bridge(
+            [f_third], min_nyse_sessions=20
+        )
+    assert b_caller["fills"][0]["delay_bps"] == "0.000000"
+    assert b_third_trap["payload_sha256"] == b_third["payload_sha256"]
 
     # Malformed symbols, invalid exchanges, non-causal timestamps, and extreme prices fail closed.
     with pytest.raises(ValidationError, match="MALFORMED_SYMBOL_IDENTITY"):
