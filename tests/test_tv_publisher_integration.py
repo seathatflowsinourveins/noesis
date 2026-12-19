@@ -1733,9 +1733,9 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
     ny_tz = ZoneInfo("America/New_York")
 
     def _build_scan_for_clock(
-        dt_utc: datetime, obs_clock: dict
+        dt_utc: datetime, obs_clock: dict, *, session_ref_dt: datetime | None = None
     ) -> tuple[dict, tuple[date | None, date, str | None]]:
-        local_et = dt_utc.astimezone(ny_tz)
+        local_et = (session_ref_dt or dt_utc).astimezone(ny_tz)
         if p.current_et_session(local_et) == "OVERNIGHT" and local_et.hour >= 20:
             cur_sess_dt = (local_et + timedelta(days=1)).date()
             cur_bar_state: str | None = "PENDING"
@@ -1782,6 +1782,21 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
         d1["producer_finality"]["scan_id"] = scan_id
         return doc, (cur_sess_dt, prior_sess_dt, cur_bar_state)
 
+    def _shift_clock_back(obs_clock: dict, delta_us: int) -> tuple[datetime, dict]:
+        dt = datetime.fromisoformat(obs_clock["wall_utc"]) - timedelta(microseconds=delta_us)
+        delta_ns = delta_us * 1000
+        bt = obs_clock["boottime_ns"]
+        mono = obs_clock["monotonic_ns"]
+        shifted = rc.capture_observer_clock_evidence(
+            wall_utc=dt.isoformat(timespec="microseconds"),
+            boot_id=obs_clock["boot_id"],
+            boottime_ns=(None if bt is None else max(0, bt - delta_ns)),
+            monotonic_ns=(None if mono is None else max(0, mono - delta_ns)),
+            clock_resolution_us=obs_clock["clock_resolution_us"],
+            read_host_clock=False,
+        )
+        return dt, shifted
+
     cal_sha = _licensed_calibration(cal)
     monkeypatch.setattr(rc, "verify_release_code_digest", lambda release_dir=None: (digest, None))
 
@@ -1806,7 +1821,10 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
             clock_resolution_us=1,
             read_host_clock=False,
         )
-        frozen_doc, _ = _build_scan_for_clock(frozen_utc, frozen_obs)
+        frozen_scan_dt, frozen_scan_obs = _shift_clock_back(frozen_obs, 50_000)
+        frozen_doc, _ = _build_scan_for_clock(
+            frozen_scan_dt, frozen_scan_obs, session_ref_dt=frozen_utc
+        )
         movers.write_text(json.dumps(frozen_doc), encoding="utf-8")
         monkeypatch.setattr(
             p,
@@ -1817,7 +1835,7 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
             ),
         )
         monkeypatch.setattr(p, "_wall_now", lambda _dt=frozen_utc: _dt)
-        p.publish_generation(
+        _, _, frozen_verdict = p.publish_generation(
             movers=movers,
             ranking=None,
             out=frozen_out,
@@ -1827,6 +1845,7 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
             calibration_sha256=cal_sha,
             prepare=p._prepare_publication,
         )
+        assert frozen_verdict == "pass"
         written_meta = p.MetaManifest.model_validate_json(
             (frozen_out / p.META_FILE).read_text(encoding="utf-8")
         )
@@ -1836,8 +1855,12 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
         assert written_daily.current_bar_state == exp_state
 
     live_scan_clock = rc.capture_observer_clock_evidence(read_host_clock=True)
-    live_dt = datetime.fromisoformat(live_scan_clock["wall_utc"])
-    live_doc, _ = _build_scan_for_clock(live_dt, live_scan_clock)
+    live_pub_dt = datetime.fromisoformat(live_scan_clock["wall_utc"])
+    scan_delta_us = max(50_000, (live_scan_clock["clock_resolution_us"] or 1) * 4000)
+    live_scan_dt, shifted_scan_clock = _shift_clock_back(live_scan_clock, scan_delta_us)
+    live_doc, _ = _build_scan_for_clock(
+        live_scan_dt, shifted_scan_clock, session_ref_dt=live_pub_dt
+    )
     movers.write_text(json.dumps(live_doc), encoding="utf-8")
 
     def _live_capture(_gates):
@@ -1851,7 +1874,7 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
         )
 
     monkeypatch.setattr(p, "_capture_publication_clock", _live_capture)
-    monkeypatch.setattr(p, "_wall_now", lambda: live_dt)
+    monkeypatch.setattr(p, "_wall_now", lambda: live_pub_dt)
     monkeypatch.setattr(rc, "verify_release_code_digest", lambda release_dir=None: (digest, None))
     _, _, verdict = p.publish_generation(
         movers=movers,
