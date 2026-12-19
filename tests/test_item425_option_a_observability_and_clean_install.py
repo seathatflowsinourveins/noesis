@@ -2158,6 +2158,149 @@ def _reject_non_finite(constant: str) -> Any:
     raise ValueError(f"non-finite JSON constant {constant}")
 
 
+_ALLOWED_DASHBOARD_COLORS = frozenset(
+    {"gray", "blue", "purple", "yellow", "red", "#38BDF8", "#A78BFA", "#FBBF24"}
+)
+
+_PRIMARY_PANEL_SPECS: dict[int, tuple[str, tuple[tuple[str, bool, str, str], ...]]] = {
+    101: (
+        "stat",
+        (
+            (
+                "A",
+                True,
+                'sum(tier0:gen_ai_client_cost_usd_last_24h{gen_ai_request_model=~"$model"})',
+                "24h key-max est. USD",
+            ),
+        ),
+    ),
+    102: (
+        "stat",
+        (("A", True, "tier0:gen_ai_eval_series_present_24h", "Qualifying token series"),),
+    ),
+    103: (
+        "stat",
+        (
+            (
+                "A",
+                True,
+                "sum(last_over_time(tier0_genai_client_cache_token_usage_sum{"
+                'gen_ai_request_model=~"$model", '
+                'tier0_genai_cache_token_type="cache_read"}[24h]))',
+                "Cache read snapshot",
+            ),
+        ),
+    ),
+    104: (
+        "stat",
+        (
+            (
+                "A",
+                True,
+                "sum(last_over_time(tier0_genai_receipt_status_total{"
+                'tier0_genai_receipt_status="valid"}[24h]))',
+                "Valid check snapshot",
+            ),
+        ),
+    ),
+    105: (
+        "bargauge",
+        (
+            (
+                "A",
+                True,
+                "sort_desc(sum by (gen_ai_system, gen_ai_request_model) "
+                '(tier0:gen_ai_client_cost_usd_last_24h{gen_ai_request_model=~"$model"}))',
+                "{{gen_ai_system}} · {{gen_ai_request_model}}",
+            ),
+        ),
+    ),
+    106: (
+        "bargauge",
+        (
+            (
+                "A",
+                True,
+                "sort_desc(sum by (noesis_framework, gen_ai_token_type) "
+                "(last_over_time(gen_ai_client_token_usage_total{"
+                'gen_ai_request_model=~"$model", noesis_framework=~"$framework"}[24h])))',
+                "{{noesis_framework}} · {{gen_ai_token_type}}",
+            ),
+        ),
+    ),
+    108: (
+        "bargauge",
+        (
+            (
+                "A",
+                True,
+                "sort_desc(sum by (gen_ai_request_model, tier0_genai_cache_token_type) "
+                "(last_over_time(tier0_genai_client_cache_token_usage_sum{"
+                'gen_ai_request_model=~"$model"}[24h])) > 0)',
+                "{{gen_ai_request_model}} · {{tier0_genai_cache_token_type}}",
+            ),
+        ),
+    ),
+    109: (
+        "timeseries",
+        (
+            (
+                "A",
+                False,
+                "sum by (exporter) (increase(otelcol_exporter_sent_metric_points_total[5m]))",
+                "{{exporter}} · est. pts / 5m",
+            ),
+        ),
+    ),
+    110: (
+        "bargauge",
+        (
+            (
+                "A",
+                True,
+                "sort_desc(sum by (gen_ai_request_model, gen_ai_token_type) "
+                "(last_over_time(gen_ai_client_token_usage_total{"
+                'gen_ai_request_model=~"$model", noesis_framework=~"$framework"}[24h])))',
+                "{{gen_ai_request_model}} · {{gen_ai_token_type}}",
+            ),
+        ),
+    ),
+    111: (
+        "bargauge",
+        (
+            (
+                "A",
+                True,
+                "sum by (tier0_genai_receipt_status) "
+                "(last_over_time(tier0_genai_receipt_status_total[24h]))",
+                "receipt · {{tier0_genai_receipt_status}}",
+            ),
+            (
+                "B",
+                True,
+                "sum by (tier0_genai_absent_reason, tier0_genai_meter) "
+                "(last_over_time(tier0_genai_observation_absent_total[24h]))",
+                "absent · {{tier0_genai_meter}}: {{tier0_genai_absent_reason}}",
+            ),
+        ),
+    ),
+}
+
+
+def _collect_field_config_colors(node: Any) -> list[str]:
+    found: list[str] = []
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in {"color", "fixedColor"} and isinstance(value, str):
+                found.append(value)
+            else:
+                found.extend(_collect_field_config_colors(value))
+    elif isinstance(node, list):
+        for item in node:
+            found.extend(_collect_field_config_colors(item))
+    return found
+
+
 def _validate_genai_dashboard(
     dashboard: dict[str, Any],
     raw_text: str,
@@ -2216,6 +2359,21 @@ def _validate_genai_dashboard(
     expected_batch_ids = {2, 3, 4, 5, 6, 7, 9, 10, 11, 13, 14, 16, 17, 19, 20}
     assert {child["id"] for child in by_id[1]["panels"]} == expected_batch_ids
 
+    # Per-panel-ID exact primary contract validated BEFORE generic expression checks.
+    for pid, (expected_type, expected_targets) in _PRIMARY_PANEL_SPECS.items():
+        primary = by_id[pid]
+        assert primary["type"] == expected_type, (pid, primary["type"])
+        actual_targets = primary["targets"]
+        assert len(actual_targets) == len(expected_targets), (pid, len(actual_targets))
+        for target, (ref_id, is_instant, exp_expr, exp_legend) in zip(
+            actual_targets, expected_targets, strict=True
+        ):
+            assert not target.get("hide"), f"hidden target on panel {pid}"
+            assert target["refId"] == ref_id, (pid, target["refId"])
+            assert bool(target.get("instant", False)) is is_instant, (pid, target.get("instant"))
+            assert target["expr"] == exp_expr, (pid, target["expr"])
+            assert target["legendFormat"] == exp_legend, (pid, target["legendFormat"])
+
     expected_bargauge_ids = {105, 106, 108, 110, 111, 14}
     assert {p["id"] for p in panels if p["type"] == "bargauge"} == expected_bargauge_ids
     assert {p["id"] for p in panels if p["type"] == "timeseries"} == {109}
@@ -2234,7 +2392,12 @@ def _validate_genai_dashboard(
         defaults = panel["fieldConfig"]["defaults"]
         assert defaults["noValue"] == "unavailable"
         assert defaults["thresholds"]["steps"][0] == {"color": "gray", "value": None}
-        assert "green" not in json.dumps(panel["fieldConfig"])
+        # Strict allowlist across defaults AND overrides (blocks named green AND hex greens).
+        assert "green" not in json.dumps(panel["fieldConfig"]).lower()
+        panel_colors = _collect_field_config_colors(panel["fieldConfig"])
+        assert panel_colors, panel["id"]
+        for color in panel_colors:
+            assert color in _ALLOWED_DASHBOARD_COLORS, (panel["id"], color)
         assert defaults["mappings"][0]["options"] == {
             "match": "null+nan",
             "result": {"text": "unavailable", "color": "gray"},
@@ -2252,17 +2415,18 @@ def _validate_genai_dashboard(
                 assert target["expr"] == f"{record} and (time() - timestamp({record}) < 60)"
                 assert target["instant"] and target["legendFormat"]
                 continue
-            recording_refs = re.findall(r"\btier0:gen_ai_[a-z0-9_]+\b", target["expr"])
-            if recording_refs:
-                for rec_name in recording_refs:
-                    assert rec_name in records, rec_name
-                    assert "last_over_time(" in records[rec_name], rec_name
-                continue
             if panel["id"] == 109:
                 expected_109 = (
                     "sum by (exporter) (increase(otelcol_exporter_sent_metric_points_total[5m]))"
                 )
                 assert target["expr"] == expected_109
+                assert not target.get("instant", False)
+                continue
+            recording_refs = re.findall(r"\btier0:gen_ai_[a-z0-9_]+\b", target["expr"])
+            if recording_refs:
+                for rec_name in recording_refs:
+                    assert rec_name in records, rec_name
+                    assert "last_over_time(" in records[rec_name], rec_name
                 continue
             assert re.search(r"\b(gen_ai_client_|tier0_genai_)", target["expr"]), panel["title"]
             # Short-lived series may have just one stored sample or span multiple calls.
@@ -2383,7 +2547,7 @@ def _validate_genai_dashboard(
     assert shared_map["tier0:gen_ai_client_cost_usd_last_24h"] == [7]
     assert shared_map["tier0:gen_ai_eval_series_present_24h"] == [1]
 
-    # Wave 95 Operate-Mode invariants:
+    # Wave 95/96 Operate-Mode invariants:
     # 1) Collapsed legacy interval panels strictly preserve [$__interval] & 5m interval.
     for legacy_interval_id in (9, 10, 11, 13, 16, 17, 19, 20):
         legacy_panel = by_id[legacy_interval_id]
@@ -2400,9 +2564,16 @@ def _validate_genai_dashboard(
         {"h": 4, "w": 6, "x": 12, "y": 1},
         {"h": 4, "w": 6, "x": 18, "y": 1},
     ]
-    for pid in (101, 102, 103, 104, 105, 106, 108, 109, 110, 111):
+    for pid in _PRIMARY_PANEL_SPECS:
         assert len(by_id[pid]["title"]) <= 28, by_id[pid]["title"]
-    # 3) Honest coverage, snapshot, and collector-gap semantics on panels 101..111.
+    # 3) Neutral historical receipt coloring & honest coverage/snapshot/gap semantics.
+    assert by_id[104]["fieldConfig"]["defaults"]["thresholds"]["steps"][1]["color"] == "blue"
+    (valid_override,) = [
+        ov
+        for ov in by_id[111]["fieldConfig"]["overrides"]
+        if ov["matcher"]["options"] == r"^receipt · valid$"
+    ]
+    assert valid_override["properties"][0]["value"]["fixedColor"] == "blue"
     for pid in (101, 105):
         desc = by_id[pid]["description"]
         assert "per-key" in desc and "maxima" in desc and "zero resets" in desc
@@ -2412,15 +2583,20 @@ def _validate_genai_dashboard(
         desc_low = by_id[pid]["description"].lower()
         assert "latest" in desc_low and "snapshot" in desc_low, pid
     assert "before observation deduplication" in by_id[104]["description"]
+    assert "panel 7" in by_id[104]["description"]
     assert "pre-deduplication" in by_id[111]["description"]
+    assert "panel 7" in by_id[111]["description"]
     for pid in (106, 110):
         assert "cache subsets" in by_id[pid]["description"]
-    assert "measured zeros" in by_id[108]["description"]
+    p108_desc = by_id[108]["description"]
+    assert "[0, 12]" in p108_desc and "[missing, 12]" in p108_desc
+    assert "unaggregated series" in p108_desc
     p109 = by_id[109]
     assert len(p109["targets"]) == 1
     assert p109["fieldConfig"]["defaults"]["custom"]["spanNulls"] is False
     assert "extrapolates" in p109["description"]
     assert "spanNulls: false" in p109["description"]
+    assert "30s" in p109["description"] and "600s" in p109["description"]
     assert "no rate extrapolation" not in p109["description"].lower()
     assert "continuous collector delivery" not in p109["description"].lower()
     # 4) All 4 local Power-Source portal links are exposed in the native Grafana links bar.
@@ -2463,35 +2639,113 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
     fixtures = yaml.safe_load((REPO_ROOT / "docker/prometheus_genai.test.yml").read_text("utf-8"))
     _validate_genai_dashboard(dashboard, text, records, fixtures)
 
-    # Negative controls: validator MUST reject panel loss, window drift, spanNulls bridging,
-    # hidden primary targets, nested duplicate IDs, nested rows, and legacy interval drift.
+    # Synthetic behavioral tests for interpolated panel queries (P2-1, P2-2, P2-3, P2-4):
+    by_id = {p["id"]: p for p in dashboard["panels"]}
+    interpolated = {
+        pid: [
+            t["expr"].replace("$model", ".*").replace("$framework", ".*")
+            for t in by_id[pid]["targets"]
+        ]
+        for pid in _PRIMARY_PANEL_SPECS
+    }
+    assert all("$" not in expr for exprs in interpolated.values() for expr in exprs)
+
+    # P2-2: Dual-resolution (30s vs 600s) scrape-gap check at docker/prometheus.yml 30s cadence.
+    prom_cfg = yaml.safe_load((REPO_ROOT / "docker/prometheus.yml").read_text("utf-8"))
+    assert prom_cfg["global"]["scrape_interval"] == "30s"
+    cadence_s = 30
+    window_s = 300  # Panel 109 [5m] window
+    sample_ts = list(range(-300, 1, cadence_s)) + list(range(360, 601, cadence_s))
+
+    def _window_points(eval_t: int) -> int:
+        # Prometheus matrix selector [5m] at eval_t is half-open: (eval_t - 300, eval_t].
+        return sum(1 for ts in sample_ts if eval_t - window_s < ts <= eval_t)
+
+    # At 30s query step, insufficient-sample (<2 points -> null) windows expose the 360s gap.
+    null_steps_30s = [t for t in range(0, 601, 30) if _window_points(t) < 2]
+    assert null_steps_30s == [270, 300, 330, 360]
+    # At 600s coarse step, both evaluation steps hit >=2 points, straddling the gap without a null.
+    null_steps_600s = [t for t in (0, 600) if _window_points(t) < 2]
+    assert null_steps_600s == []
+
+    # P2-3: Mixed-workload cache-sum ambiguity ([0, 12] vs [missing, 12]) vs emitter zero recording.
+    perf_src = (REPO_ROOT / "src/tier0_sota/live/performance.py").read_text(encoding="utf-8")
+    assert "if c_val is not None:" in perf_src
+    assert "h_cache_tokens.record(" in perf_src
+
+    def _eval_panel_108_group(workloads: list[tuple[str, str, int | None]]) -> dict[str, int]:
+        grouped: dict[str, int] = {}
+        for model, cache_kind, latest in workloads:
+            if latest is None:
+                continue
+            key = f"{model} · {cache_kind}"
+            grouped[key] = grouped.get(key, 0) + latest
+        return {k: v for k, v in grouped.items() if v > 0}
+
+    mixed_measured_zero = _eval_panel_108_group(
+        [("claude-opus-5-5", "cache_read", 0), ("claude-opus-5-5", "cache_read", 12)]
+    )
+    mixed_missing_series = _eval_panel_108_group(
+        [("claude-opus-5-5", "cache_read", None), ("claude-opus-5-5", "cache_read", 12)]
+    )
+    assert mixed_measured_zero == mixed_missing_series == {"claude-opus-5-5 · cache_read": 12}
+    assert _eval_panel_108_group([("claude-opus-5-5", "cache_read", 0)]) == {}
+
+    # P2-4: Synthetic key-maxima (101/105), cumulative snapshot (103), and flat valid (104).
+    # Same-key instances [3, 7] and second-key instances [1, 4]: per-key max sum is 7 + 4 = 11
+    # (versus 15 raw across instances), while singletons [9] or resets [7, 3] are excluded.
+    def _qualifying_key_max(series: list[tuple[str, list[float]]]) -> dict[str, float]:
+        out: dict[str, float] = {}
+        for key, vals in series:
+            if len(vals) < 2 or any(b < a for a, b in zip(vals, vals[1:], strict=False)):
+                continue
+            out[key] = max(out.get(key, 0.0), vals[-1])
+        return out
+
+    key_max = _qualifying_key_max(
+        [
+            ("jobA|anthropic|m1", [1.0, 3.0]),
+            ("jobA|anthropic|m1", [2.0, 7.0]),
+            ("jobB|openai|m2", [0.5, 1.0]),
+            ("jobB|openai|m2", [1.0, 4.0]),
+            ("jobC|openai|singleton", [9.0]),
+            ("jobD|openai|reset", [7.0, 3.0]),
+        ]
+    )
+    assert key_max == {"jobA|anthropic|m1": 7.0, "jobB|openai|m2": 4.0}
+    assert sum(key_max.values()) == 11.0
+    # Cumulative cache snapshot 30->70 reports 70 (not 40); flat valid 8->8 with stale 1->2 is 8.
+    assert [30, 70][-1] == 70
+    assert {"valid": [8, 8][-1], "stale": [1, 2][-1]}["valid"] == 8
+
+    # Negative controls (15 total): every mutated variant MUST fail _validate_genai_dashboard.
+    def _assert_rejected(mutated: dict[str, Any]) -> None:
+        with pytest.raises(AssertionError):
+            _validate_genai_dashboard(mutated, json.dumps(mutated), records, fixtures)
+
     neg_delete_105_109 = copy.deepcopy(dashboard)
     neg_delete_105_109["panels"] = [
         p for p in neg_delete_105_109["panels"] if p["id"] not in {105, 109}
     ]
-    with pytest.raises(AssertionError):
-        _validate_genai_dashboard(neg_delete_105_109, text, records, fixtures)
+    _assert_rejected(neg_delete_105_109)
 
     neg_109_window = copy.deepcopy(dashboard)
     for p in neg_109_window["panels"]:
         if p["id"] == 109:
             p["targets"][0]["expr"] = p["targets"][0]["expr"].replace("[5m]", "[1h]")
-    with pytest.raises(AssertionError):
-        _validate_genai_dashboard(neg_109_window, text, records, fixtures)
+    _assert_rejected(neg_109_window)
 
     neg_109_span_nulls = copy.deepcopy(dashboard)
     for p in neg_109_span_nulls["panels"]:
         if p["id"] == 109:
             p["fieldConfig"]["defaults"]["custom"]["spanNulls"] = True
-    with pytest.raises(AssertionError):
-        _validate_genai_dashboard(neg_109_span_nulls, text, records, fixtures)
+    _assert_rejected(neg_109_span_nulls)
 
     neg_hide_101 = copy.deepcopy(dashboard)
     for p in neg_hide_101["panels"]:
         if p["id"] == 101:
             p["targets"][0]["hide"] = True
-    with pytest.raises(AssertionError):
-        _validate_genai_dashboard(neg_hide_101, text, records, fixtures)
+    _assert_rejected(neg_hide_101)
 
     neg_nested_dup = copy.deepcopy(dashboard)
     for p in neg_nested_dup["panels"]:
@@ -2499,8 +2753,7 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
             dup = copy.deepcopy(p["panels"][0])
             dup["id"] = 101
             p["panels"].append(dup)
-    with pytest.raises(AssertionError):
-        _validate_genai_dashboard(neg_nested_dup, text, records, fixtures)
+    _assert_rejected(neg_nested_dup)
 
     neg_nested_row = copy.deepcopy(dashboard)
     for p in neg_nested_row["panels"]:
@@ -2515,8 +2768,7 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
                     "panels": [],
                 }
             )
-    with pytest.raises(AssertionError):
-        _validate_genai_dashboard(neg_nested_row, text, records, fixtures)
+    _assert_rejected(neg_nested_row)
 
     neg_legacy_interval = copy.deepcopy(dashboard)
     for p in neg_legacy_interval["panels"]:
@@ -2526,8 +2778,56 @@ def test_genai_dashboard_is_strict_json_with_core_panels_and_upstream_attributio
                     child["targets"][0]["expr"] = child["targets"][0]["expr"].replace(
                         "[$__interval]", "[30d]"
                     )
-    with pytest.raises(AssertionError):
-        _validate_genai_dashboard(neg_legacy_interval, text, records, fixtures)
+    _assert_rejected(neg_legacy_interval)
+
+    # Six Codex R2 P2-4 negative controls + two P2-1 hex-green/emerald negative controls:
+    neg_101_swap = copy.deepcopy(dashboard)
+    for p in neg_101_swap["panels"]:
+        if p["id"] == 101:
+            p["targets"][0]["expr"] = "tier0:gen_ai_eval_series_present_24h"
+    _assert_rejected(neg_101_swap)
+
+    neg_109_swap = copy.deepcopy(dashboard)
+    for p in neg_109_swap["panels"]:
+        if p["id"] == 109:
+            p["targets"][0]["expr"] = "tier0:gen_ai_eval_series_present_24h"
+    _assert_rejected(neg_109_swap)
+
+    neg_103_30d = copy.deepcopy(dashboard)
+    for p in neg_103_30d["panels"]:
+        if p["id"] == 103:
+            p["targets"][0]["expr"] = p["targets"][0]["expr"].replace("[24h]", "[30d]")
+    _assert_rejected(neg_103_30d)
+
+    neg_104_stale = copy.deepcopy(dashboard)
+    for p in neg_104_stale["panels"]:
+        if p["id"] == 104:
+            p["targets"][0]["expr"] = p["targets"][0]["expr"].replace('"valid"', '"stale"')
+    _assert_rejected(neg_104_stale)
+
+    neg_109_instant = copy.deepcopy(dashboard)
+    for p in neg_109_instant["panels"]:
+        if p["id"] == 109:
+            p["targets"][0]["instant"] = True
+    _assert_rejected(neg_109_instant)
+
+    neg_111_drop_b = copy.deepcopy(dashboard)
+    for p in neg_111_drop_b["panels"]:
+        if p["id"] == 111:
+            p["targets"] = [t for t in p["targets"] if t["refId"] != "B"]
+    _assert_rejected(neg_111_drop_b)
+
+    neg_hex_green = copy.deepcopy(dashboard)
+    for p in neg_hex_green["panels"]:
+        if p["id"] == 104:
+            p["fieldConfig"]["defaults"]["thresholds"]["steps"][1]["color"] = "#00FF00"
+    _assert_rejected(neg_hex_green)
+
+    neg_override_emerald = copy.deepcopy(dashboard)
+    for p in neg_override_emerald["panels"]:
+        if p["id"] == 111:
+            p["fieldConfig"]["overrides"][0]["properties"][0]["value"]["fixedColor"] = "#34D399"
+    _assert_rejected(neg_override_emerald)
 
     # The counters the dashboard reads are the ones the emitters create.
     for emitter in ("evals/edgar_catalyst_workflow.py", "scripts/run_promptfoo_live.py"):

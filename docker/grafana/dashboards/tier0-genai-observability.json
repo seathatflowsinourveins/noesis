@@ -246,7 +246,7 @@
                 "value": null
               },
               {
-                "color": "#34D399",
+                "color": "#38BDF8",
                 "value": 0
               }
             ]
@@ -404,7 +404,7 @@
       "id": 104,
       "type": "stat",
       "title": "Valid Receipt Checks Snap",
-      "description": "Sum of the latest stored cumulative tier0_genai_receipt_status_total{tier0_genai_receipt_status=\"valid\"} counter snapshot per series seen in the last 24h. Validation status increments before observation deduplication, so this reflects cumulative validation check snapshots rather than a 24h count of unique receipts or newly measured observations; a flat counter repeats its unchanged value with no evidence of a new check.",
+      "description": "Sum of the latest stored cumulative tier0_genai_receipt_status_total{tier0_genai_receipt_status=\"valid\"} counter snapshot per series seen in the last 24h. Validation status increments before observation deduplication, so this reflects cumulative validation check snapshots rather than a 24h count of unique receipts or newly measured observations; a flat counter repeats its unchanged value even when only stale or invalid checks advance. Rendered in neutral blue rather than a healthy status color; inspect collapsed panel 7 for fresh five-minute validation changes.",
       "gridPos": {
         "h": 4,
         "w": 6,
@@ -430,7 +430,7 @@
                 "value": null
               },
               {
-                "color": "#34D399",
+                "color": "blue",
                 "value": 0
               }
             ]
@@ -700,7 +700,7 @@
       "id": 108,
       "type": "bargauge",
       "title": "Cache Snapshots >0 · Model",
-      "description": "Positive (>0) latest stored cumulative tier0_genai_client_cache_token_usage_sum snapshots seen in the last 24h by model and cache token type (filtered by Model). Shows cumulative counter snapshots rather than 24h deltas and intentionally filters out zero-valued series (including measured zeros) and missing series; inspect collapsed batch diagnostics to distinguish measured zero cache series.",
+      "description": "Positive (>0) summed latest stored cumulative tier0_genai_client_cache_token_usage_sum snapshots seen in the last 24h by model and cache token type (filtered by Model). Shows cumulative counter snapshots rather than 24h deltas and filters out non-positive group sums after summation. Because multi-workload series are summed per (model, cache_type), a positive group sum cannot distinguish a mixed-workload measured zero [0, 12] from a missing series [missing, 12] even though the emitter records genuine zeros and omits missing fields; neither collapsed panel 10 (summed by kind) nor panel 6 (strict 5m single-series delta) recovers that 24h per-series distinction — inspect unaggregated series directly when per-workload zero versus missing proof is required.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -726,7 +726,7 @@
                 "value": null
               },
               {
-                "color": "#34D399",
+                "color": "#A78BFA",
                 "value": 0
               }
             ]
@@ -793,7 +793,7 @@
       "id": 109,
       "type": "timeseries",
       "title": "Collector Points Est. (5m)",
-      "description": "Per-exporter five-minute metric point estimate from Prometheus increase(otelcol_exporter_sent_metric_points_total[5m]). Prometheus increase() adjusts for counter resets and extrapolates across scrape boundaries and sparse windows. Null intervals are not bridged (spanNulls: false) so scrape gaps longer than five minutes remain visible; this estimate is not a proof of uninterrupted delivery.",
+      "description": "Per-exporter five-minute metric point estimate from Prometheus increase(otelcol_exporter_sent_metric_points_total[5m]). Prometheus increase() adjusts for counter resets and extrapolates across scrape boundaries and sparse windows. With spanNulls: false, null evaluation steps are not bridged, so scrape gaps are exposed only when query steps land on insufficient-sample (<2 points) windows (for example, a 30s query step at the 30s scrape cadence exposes a 360s gap, whereas a coarse 600s step can straddle that gap without emitting a null); this estimate is not a proof of uninterrupted delivery.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -988,7 +988,7 @@
       "id": 111,
       "type": "bargauge",
       "title": "Receipt & Absent Snapshots",
-      "description": "Latest stored cumulative counter snapshots seen in the last 24h for tier0_genai_receipt_status_total (pre-deduplication validation check counters) and tier0_genai_observation_absent_total by meter and reason. Flat or repeated counter values provide no evidence of new checks in the last 24h; only verified_empty identifies a verified empty receipt.",
+      "description": "Latest stored cumulative counter snapshots seen in the last 24h for tier0_genai_receipt_status_total (pre-deduplication validation check counters) and tier0_genai_observation_absent_total by meter and reason. Flat or repeated counter values provide no evidence of new checks in the last 24h (valid snapshots stay neutral blue; inspect collapsed panel 7 for fresh 5m validation changes); only verified_empty identifies a verified empty receipt.",
       "gridPos": {
         "h": 8,
         "w": 12,
@@ -1061,7 +1061,7 @@
                 "id": "color",
                 "value": {
                   "mode": "fixed",
-                  "fixedColor": "#34D399"
+                  "fixedColor": "blue"
                 }
               }
             ]
