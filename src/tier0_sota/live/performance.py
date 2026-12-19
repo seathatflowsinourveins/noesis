@@ -2836,93 +2836,15 @@ def verify_matched_publication_pair(
 
 def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> dict[str, Any]:
     """Surface ``entry_hold.positions`` and ``unprotected_reason`` from supervisor & coverage."""
-    raw_eh = worker.get("entry_hold")
-    eh = raw_eh if isinstance(raw_eh, Mapping) else {}
-    positions: list[str] = [str(p).strip() for p in (eh.get("positions") or ()) if str(p).strip()]
-    reasons_by_pos: dict[str, str] = {}
-    raw_reasons = eh.get("unprotected_reasons")
-    if isinstance(raw_reasons, Mapping):
-        for k, v in raw_reasons.items():
-            key_s = str(k).strip()
-            val_s = str(v).strip() if v is not None else ""
-            if key_s and val_s:
-                reasons_by_pos[key_s] = val_s
-    coverage = _read_json_safe(manifest_dir / "lossless_coverage_manifest.json")
-    raw_cov_eh = coverage.get("entry_hold")
-    cov_eh = raw_cov_eh if isinstance(raw_cov_eh, Mapping) else {}
-    if not positions and isinstance(coverage.get("entry_hold_positions"), list):
-        positions = [str(p).strip() for p in coverage["entry_hold_positions"] if str(p).strip()]
-    if not positions and isinstance(cov_eh.get("positions"), list):
-        positions = [str(p).strip() for p in cov_eh["positions"] if str(p).strip()]
-    raw_cov_reasons = cov_eh.get("unprotected_reasons")
-    if isinstance(raw_cov_reasons, Mapping):
-        for k, v in raw_cov_reasons.items():
-            key_s = str(k).strip()
-            val_s = str(v).strip() if v is not None else ""
-            if key_s and val_s and key_s not in reasons_by_pos:
-                reasons_by_pos[key_s] = val_s
-    pos_set = set(positions)
 
     def _safe_finite_float(raw_val: Any) -> float | None:
         if raw_val is None or isinstance(raw_val, bool):
             return None
         try:
             parsed = float(raw_val)
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             return None
         return parsed if math.isfinite(parsed) else None
-
-    table = coverage.get("share_protection_table")
-    has_unprotected_row = False
-    if isinstance(table, list):
-        cov_session_s = str(coverage.get("session") or "").strip().upper()
-        for row in table:
-            if not isinstance(row, Mapping):
-                continue
-            key_s = (
-                f"{str(row.get('account') or '').strip()}:{str(row.get('symbol') or '').strip()}"
-            )
-            raw_unprot = row.get("unprotected_shares_count")
-            unprot_shares = 0.0 if raw_unprot is None else _safe_finite_float(raw_unprot)
-            malformed_unprot = unprot_shares is None or unprot_shares < 0
-            raw_reason_s = str(row.get("unprotected_reason") or "").strip()
-            raw_trans_s = str(row.get("owner_criterion_held_transition") or "").strip()
-            raw_mode_s = str(row.get("mode") or "").strip()
-            is_closed_row = (
-                cov_session_s == "CLOSED"
-                or raw_reason_s == "MARKET_CLOSED"
-                or raw_trans_s == "CLOSED_SESSION_EXECUTION_IMPOSSIBLE"
-                or raw_mode_s == "UNPROTECTED:MARKET_CLOSED"
-            )
-            whole_f = _safe_finite_float(row.get("whole_shares"))
-            resting_f = _safe_finite_float(row.get("resting_stop_shares"))
-            exit_f = _safe_finite_float(row.get("exit_in_flight_shares")) or 0.0
-            dormant_closed_covered = (
-                not malformed_unprot
-                and is_closed_row
-                and whole_f is not None
-                and resting_f is not None
-                and whole_f >= 1.0
-                and resting_f + exit_f >= whole_f
-            )
-            raw_r = row.get("unprotected_reason") or row.get("owner_criterion_held_transition")
-            row_unprotected = malformed_unprot or (
-                not dormant_closed_covered
-                and ((unprot_shares is not None and unprot_shares > 0) or bool(raw_reason_s))
-            )
-            if row_unprotected:
-                has_unprotected_row = True
-                if key_s != ":" and key_s not in pos_set:
-                    positions.append(key_s)
-                    pos_set.add(key_s)
-            if pos_set and key_s not in pos_set:
-                continue
-            if raw_r is not None and str(raw_r).strip() and key_s not in reasons_by_pos:
-                reasons_by_pos[key_s] = str(raw_r).strip()
-            elif malformed_unprot and key_s != ":" and key_s not in reasons_by_pos:
-                reasons_by_pos[key_s] = "UNPROTECTED_SHARES_COUNT_UNPARSEABLE"
-    worker_explicitly_clear = bool(worker) and "held" in eh and eh.get("held") is False
-    cov_active_hold = bool(cov_eh.get("held") is True or bool(positions) or has_unprotected_row)
 
     def _opt_utc(raw_ts: Any) -> datetime | None:
         if not isinstance(raw_ts, str) or not raw_ts.strip():
@@ -2933,13 +2855,106 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
             return None
         return None if dt.tzinfo is None else dt.astimezone(UTC)
 
-    if worker_explicitly_clear and cov_active_hold:
-        # Respect explicit worker clearance only when BOTH timestamps exist and worker
-        # strictly post-dates coverage; equal or missing timestamps fail closed.
-        worker_dt = _opt_utc(worker.get("generated_at_utc"))
-        cov_dt = _opt_utc(coverage.get("generated_at_utc"))
-        worker_clearly_newer = worker_dt is not None and cov_dt is not None and worker_dt > cov_dt
-        held = not worker_clearly_newer
+    raw_eh = worker.get("entry_hold")
+    has_worker_eh = bool(worker) and isinstance(raw_eh, Mapping)
+    eh = raw_eh if isinstance(raw_eh, Mapping) else {}
+    positions: list[str] = [str(p).strip() for p in (eh.get("positions") or ()) if str(p).strip()]
+    pos_set = set(positions)
+    reasons_by_pos: dict[str, str] = {}
+    raw_reasons = eh.get("unprotected_reasons")
+    if isinstance(raw_reasons, Mapping):
+        for k, v in raw_reasons.items():
+            key_s = str(k).strip()
+            val_s = str(v).strip() if v is not None else ""
+            if key_s and val_s:
+                reasons_by_pos[key_s] = val_s
+
+    coverage = _read_json_safe(manifest_dir / "lossless_coverage_manifest.json")
+    raw_cov_eh = coverage.get("entry_hold")
+    cov_eh = raw_cov_eh if isinstance(raw_cov_eh, Mapping) else {}
+    worker_dt = _opt_utc(worker.get("generated_at_utc"))
+    cov_dt = _opt_utc(coverage.get("generated_at_utc"))
+    # When worker explicitly reports entry_hold strictly AFTER coverage, do not resurrect
+    # older coverage holds or protection-table rows. At equal/older/unknown timestamps, preserve
+    # worker holds (including HALT) alongside active coverage gaps.
+    worker_strictly_newer = (
+        has_worker_eh and worker_dt is not None and cov_dt is not None and worker_dt > cov_dt
+    )
+
+    has_unprotected_row = False
+    if not worker_strictly_newer:
+        for raw_cov_pos in (coverage.get("entry_hold_positions"), cov_eh.get("positions")):
+            if isinstance(raw_cov_pos, list):
+                for p in raw_cov_pos:
+                    ps = str(p).strip()
+                    if ps and ps not in pos_set:
+                        positions.append(ps)
+                        pos_set.add(ps)
+        raw_cov_reasons = cov_eh.get("unprotected_reasons")
+        if isinstance(raw_cov_reasons, Mapping):
+            for k, v in raw_cov_reasons.items():
+                key_s = str(k).strip()
+                val_s = str(v).strip() if v is not None else ""
+                if key_s and val_s and key_s not in reasons_by_pos:
+                    reasons_by_pos[key_s] = val_s
+        initial_pos_set = set(positions)
+        table = coverage.get("share_protection_table")
+        if isinstance(table, list):
+            cov_session_s = str(coverage.get("session") or "").strip().upper()
+            for row in table:
+                if not isinstance(row, Mapping):
+                    continue
+                key_s = (
+                    f"{str(row.get('account') or '').strip()}:"
+                    f"{str(row.get('symbol') or '').strip()}"
+                )
+                unprot_shares = _safe_finite_float(row.get("unprotected_shares_count"))
+                malformed_unprot = unprot_shares is None or unprot_shares < 0
+                raw_reason_s = str(row.get("unprotected_reason") or "").strip()
+                raw_trans_s = str(row.get("owner_criterion_held_transition") or "").strip()
+                raw_mode_s = str(row.get("mode") or "").strip()
+                is_closed_row = (
+                    cov_session_s == "CLOSED"
+                    or raw_reason_s == "MARKET_CLOSED"
+                    or raw_trans_s == "CLOSED_SESSION_EXECUTION_IMPOSSIBLE"
+                    or raw_mode_s == "UNPROTECTED:MARKET_CLOSED"
+                )
+                whole_f = _safe_finite_float(row.get("whole_shares"))
+                resting_f = _safe_finite_float(row.get("resting_stop_shares"))
+                exit_f = _safe_finite_float(row.get("exit_in_flight_shares")) or 0.0
+                dormant_closed_covered = (
+                    not malformed_unprot
+                    and is_closed_row
+                    and whole_f is not None
+                    and resting_f is not None
+                    and whole_f >= 1.0
+                    and resting_f + exit_f >= whole_f
+                )
+                if dormant_closed_covered:
+                    continue
+                raw_r = row.get("unprotected_reason") or row.get("owner_criterion_held_transition")
+                row_unprotected = malformed_unprot or (
+                    (unprot_shares is not None and unprot_shares > 0) or bool(raw_reason_s)
+                )
+                if row_unprotected:
+                    has_unprotected_row = True
+                    if key_s != ":" and key_s not in pos_set:
+                        positions.append(key_s)
+                        pos_set.add(key_s)
+                elif key_s not in initial_pos_set:
+                    continue
+                if raw_r is not None and str(raw_r).strip() and key_s not in reasons_by_pos:
+                    reasons_by_pos[key_s] = str(raw_r).strip()
+                elif malformed_unprot and key_s != ":" and key_s not in reasons_by_pos:
+                    reasons_by_pos[key_s] = "UNPROTECTED_SHARES_COUNT_MISSING_OR_UNPARSEABLE"
+
+    cov_active_hold = (
+        False
+        if worker_strictly_newer
+        else bool(cov_eh.get("held") is True or bool(positions) or has_unprotected_row)
+    )
+    if worker_strictly_newer:
+        held = eh.get("held") is True
     else:
         held = bool(eh.get("held") is True or cov_active_hold)
     if not held:
@@ -2951,18 +2966,35 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
         if len(unique_reasons) == 1
         else (", ".join(unique_reasons) if unique_reasons else None)
     )
-    holds_raw = eh.get("holds_total") or cov_eh.get("holds_total") or (1 if held else 0)
+    holds_raw = (
+        eh.get("holds_total")
+        if worker_strictly_newer
+        else (eh.get("holds_total") or cov_eh.get("holds_total"))
+    )
+    if not holds_raw:
+        holds_raw = 1 if held else 0
     holds_f = _safe_finite_float(holds_raw)
     holds_total = int(holds_f) if holds_f is not None and holds_f >= 0 else (1 if held else 0)
+    cause_val = (
+        (eh.get("cause") or ("HALT" if held and not cov_active_hold else None))
+        if worker_strictly_newer
+        else (eh.get("cause") or cov_eh.get("cause"))
+    )
+    since_val = (
+        eh.get("since_utc")
+        if worker_strictly_newer
+        else (eh.get("since_utc") or cov_eh.get("since_utc"))
+    )
     return {
         "held": held,
-        "cause": (eh.get("cause") or cov_eh.get("cause") or "PROTECTION_GAP") if held else None,
-        "since_utc": (eh.get("since_utc") or cov_eh.get("since_utc")) if held else None,
+        "cause": (cause_val or "PROTECTION_GAP") if held else None,
+        "since_utc": since_val if held else None,
         "positions": positions,
         "unprotected_reason": summary_reason,
         "unprotected_reasons": dict(sorted(reasons_by_pos.items())),
         "holds_total": holds_total,
-        "last_cleared_utc": eh.get("last_cleared_utc") or cov_eh.get("last_cleared_utc"),
+        "last_cleared_utc": eh.get("last_cleared_utc")
+        or (None if worker_strictly_newer else cov_eh.get("last_cleared_utc")),
     }
 
 
