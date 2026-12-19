@@ -1005,6 +1005,38 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
         encoding="utf-8",
     )
     assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # Phase-4 P1 #3: single-quoted URL literal must not swallow the following alert() call.
+    p15_pine.write_text(
+        pine_orig
+        + "\nif early_ign_long\n"
+        + "    string link = 'https://example.com'\n"
+        + "    alert(link)\n",
+        encoding="utf-8",
+    )
+    url_sum = cockpit.load_pine_companion_summary(p15_root)
+    assert url_sum.raw_alert_calls == 1
+    assert url_sum.passes_v2_contract is False
+    # Phase-4 P1 #4: alertcondition() lines inside triple-quoted literals must not count.
+    ac_block_lines = [
+        ln for ln in pine_orig.splitlines() if ln.lstrip().startswith("alertcondition(")
+    ]
+    non_ac_src = "\n".join(
+        ln for ln in pine_orig.splitlines() if not ln.lstrip().startswith("alertcondition(")
+    )
+    p15_pine.write_text(
+        non_ac_src + "\nstring examples = '''\n" + "\n".join(ac_block_lines) + "\n'''\n",
+        encoding="utf-8",
+    )
+    triple_sum = cockpit.load_pine_companion_summary(p15_root)
+    assert triple_sum.alertcondition_count == 0
+    assert triple_sum.passes_v2_contract is False
+    triple_rows = {
+        r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(triple_sum)
+    }
+    assert triple_rows["alertcondition / alert()"]["status"] != "MERGED_462"
+    # Unterminated string literal fails closed.
+    p15_pine.write_text(pine_orig + "\nstring broken = 'unclosed\n", encoding="utf-8")
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
     # P1-16: digest mismatch between file read and upstream audit fails closed.
     p15_pine.write_text(pine_orig, encoding="utf-8")
     from unittest.mock import patch

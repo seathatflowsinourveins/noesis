@@ -7181,6 +7181,19 @@ CANONICAL_TV_WATCHLIST_IDS: frozenset[str] = frozenset({"357504680", "357553990"
 RETIRED_TV_WATCHLIST_IDS: frozenset[str] = frozenset({"357054653"})
 
 
+def _wl_aliases(obj: Any) -> tuple[Any, ...]:
+    if not isinstance(obj, Mapping):
+        return ()
+    return tuple(obj.get(k) for k in ("cloud_watchlist_id", "watchlist_id", "id"))
+
+
+def _wl_role_aliases(container: Any, role: str) -> tuple[Any, ...]:
+    if not isinstance(container, Mapping):
+        return ()
+    wls = container.get("watchlists")
+    return _wl_aliases(wls.get(role) if isinstance(wls, Mapping) else None)
+
+
 def _resolve_authorized_watchlist_id(*candidates: Any, label: str) -> str | None:
     """Validate watchlist IDs against canonical authorized destinations (reject retired/drift)."""
     found: list[str] = []
@@ -7293,16 +7306,11 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
         "compiled_pass_count": compiled_pass,
         "compiled_total_count": compiled_total,
         "cloud_watchlist_id": _resolve_authorized_watchlist_id(
-            *(
-                m.get(k)
-                for m in (
-                    doc.get("cloud_watchlist"),
-                    doc.get("watchlist_sync_payload"),
-                    doc.get("watchlist"),
-                )
-                if isinstance(m, Mapping)
-                for k in ("cloud_watchlist_id", "watchlist_id", "id")
-            ),
+            *_wl_aliases(doc.get("cloud_watchlist")),
+            *_wl_aliases(doc.get("watchlist_sync_payload")),
+            *_wl_aliases(doc.get("watchlist")),
+            *_wl_role_aliases(doc, "active"),
+            *_wl_role_aliases(doc.get("watchlist_sync_payload"), "active"),
             doc.get("cloud_watchlist_id"),
             doc.get("watchlist_id"),
             label="tv_mcp_sync_receipt.cloud_watchlist",
@@ -8163,24 +8171,14 @@ def build_tv_watchlist_sync_payload(
     top10_syms = list(active_syms[:10])
     top10_membership_sha256 = hashlib.sha256(",".join(top10_syms).encode("utf-8")).hexdigest()
     tv_cloud_sync = _summarize_tv_cloud_mcp_sync(sync_receipt)
-    raw_receipt_wls = sync_receipt.get("watchlists") if isinstance(sync_receipt, Mapping) else None
-
-    def _nested_wl_ids(role: str) -> tuple[Any, ...]:
-        if not isinstance(raw_receipt_wls, Mapping):
-            return ()
-        entry = raw_receipt_wls.get(role)
-        if not isinstance(entry, Mapping):
-            return ()
-        return tuple(entry.get(k) for k in ("cloud_watchlist_id", "watchlist_id", "id"))
-
     active_cloud_wl_id = _resolve_authorized_watchlist_id(
         tv_cloud_sync.get("cloud_watchlist_id"),
-        *_nested_wl_ids("active"),
+        *_wl_role_aliases(sync_receipt, "active"),
         label="watchlists.active",
     )
     alert_cloud_wl_id = _resolve_authorized_watchlist_id(
         sync_receipt.get("alert_bound_watchlist_id") if isinstance(sync_receipt, Mapping) else None,
-        *_nested_wl_ids("alert_bound"),
+        *_wl_role_aliases(sync_receipt, "alert_bound"),
         label="watchlists.alert_bound",
     )
     if active_cloud_wl_id and alert_cloud_wl_id and active_cloud_wl_id == alert_cloud_wl_id:
@@ -9263,15 +9261,15 @@ def refresh_tickets_from_paths(
     return doc
 
 
-def _select_primary_focus_symbol(
+def _select_primary_focus_row(
     tickets_list: Sequence[Mapping[str, Any]],
     standby_list: Sequence[Mapping[str, Any]],
     *,
     movers: Mapping[str, Any] | None = None,
     exchange_map: Mapping[str, str] | None = None,
     grand_ranking: Mapping[str, Any] | None = None,
-) -> str:
-    """Pick non-disarmed Grand Ranking / liquid First-Hint leader over disarmed or wide junk."""
+) -> tuple[str, str]:
+    """Pick non-disarmed Grand Ranking / liquid First-Hint leader as ``(tv_symbol, side)``."""
     merged_ex: dict[str, str] = dict(exchange_map or {})
     first_hint = [
         r
@@ -9304,6 +9302,9 @@ def _select_primary_focus_symbol(
     def _tv_sym(row: Mapping[str, Any]) -> str:
         return _format_tv_row_symbol(row, exchange_map=merged_ex)
 
+    def _row_side(row: Mapping[str, Any]) -> str:
+        return str(row.get("side") or "").strip().upper()
+
     def _is_grand_leader_eligible(row: Mapping[str, Any]) -> bool:
         if _row_is_disarmed_or_wide_spread(row, disarmed_syms=disarmed_syms):
             return False
@@ -9331,13 +9332,13 @@ def _select_primary_focus_symbol(
                 if str(cand.get("symbol") or "").strip().upper() == summary_base and (
                     tv := _tv_sym(cand)
                 ):
-                    return tv
+                    return tv, _row_side(cand)
         for target_tier in ("DECISIVE_TIER_S", "CONFIDENT_TIER_A"):
             for cand in grand_sa:
                 if str(cand.get("confidence_tier") or "").strip().upper() == target_tier and (
                     tv := _tv_sym(cand)
                 ):
-                    return tv
+                    return tv, _row_side(cand)
 
     def _is_liquid_tight(
         row: Mapping[str, Any],
@@ -9369,7 +9370,7 @@ def _select_primary_focus_symbol(
         if _is_liquid_tight(
             row, max_spread=25.0, min_dollar_vol=10_000_000.0, max_abs_move=12.0
         ) and (tv := _tv_sym(row)):
-            return tv
+            return tv, _row_side(row)
 
     # Tier 2: tight-spread (<=25 bps) liquid (>= $10, >= $10M) non-disarmed leader.
     for pool in (early_stage, tickets_list, standby_list):
@@ -9377,7 +9378,7 @@ def _select_primary_focus_symbol(
             if _is_liquid_tight(
                 row, max_spread=25.0, min_dollar_vol=10_000_000.0, max_abs_move=25.0
             ) and (tv := _tv_sym(row)):
-                return tv
+                return tv, _row_side(row)
 
     # Tier 3: relaxed non-disarmed threshold (<=35 bps, >= $5M, >= $10).
     for pool in (first_hint, early_stage, tickets_list, standby_list):
@@ -9385,12 +9386,12 @@ def _select_primary_focus_symbol(
             if _is_liquid_tight(
                 row, max_spread=35.0, min_dollar_vol=5_000_000.0, max_abs_move=25.0
             ) and (tv := _tv_sym(row)):
-                return tv
+                return tv, _row_side(row)
 
     # Tier 3b: remaining non-disarmed Grand Ranking candidate (e.g. APPROACHING_WATCH).
     for cand in grand_top:
         if _is_grand_leader_eligible(cand) and (tv := _tv_sym(cand)):
-            return tv
+            return tv, _row_side(cand)
 
     # Tier 4 fallback: legacy minimal fixture compatibility (prefer non-disarmed rows first).
     for pool in (tickets_list, standby_list, first_hint):
@@ -9398,9 +9399,30 @@ def _select_primary_focus_symbol(
             if not _row_is_disarmed_or_wide_spread(row, disarmed_syms=disarmed_syms) and (
                 tv := _tv_sym(row)
             ):
-                return tv
+                return tv, _row_side(row)
     primary_row = tickets_list[0] if tickets_list else (standby_list[0] if standby_list else {})
-    return _tv_sym(primary_row) or str(primary_row.get("tv_symbol") or "NASDAQ:TQQQ")
+    return (
+        _tv_sym(primary_row) or str(primary_row.get("tv_symbol") or "NASDAQ:TQQQ"),
+        _row_side(primary_row),
+    )
+
+
+def _select_primary_focus_symbol(
+    tickets_list: Sequence[Mapping[str, Any]],
+    standby_list: Sequence[Mapping[str, Any]],
+    *,
+    movers: Mapping[str, Any] | None = None,
+    exchange_map: Mapping[str, str] | None = None,
+    grand_ranking: Mapping[str, Any] | None = None,
+) -> str:
+    """Pick non-disarmed Grand Ranking / liquid First-Hint leader over disarmed or wide junk."""
+    return _select_primary_focus_row(
+        tickets_list,
+        standby_list,
+        movers=movers,
+        exchange_map=exchange_map,
+        grand_ranking=grand_ranking,
+    )[0]
 
 
 def build_tv_layout_blueprints(
@@ -9424,7 +9446,7 @@ def build_tv_layout_blueprints(
     regime_int = int(macro.get("regime", 0))
     tickets_list = [t for t in doc.get("tickets", []) if isinstance(t, Mapping)]
     standby_list = [s for s in doc.get("standby_presets", []) if isinstance(s, Mapping)]
-    primary_sym = _select_primary_focus_symbol(
+    primary_sym, _primary_side = _select_primary_focus_row(
         tickets_list,
         standby_list,
         movers=movers,
@@ -9463,28 +9485,6 @@ def build_tv_layout_blueprints(
         "volume_role": "pane0_overlay",
         "lower_subpane": "STD;Volume%1Delta",
     }
-    _primary_bare = primary_sym.split(":", 1)[-1].strip().upper()
-    _grand_pool = (
-        (grand_ranking or {}).get("top_candidates") if isinstance(grand_ranking, Mapping) else ()
-    )
-    _mov_pool = (
-        (
-            *((movers or {}).get("first_hint_unusual_volume_movers") or ()),
-            *((movers or {}).get("early_stage_ignition_movers") or ()),
-        )
-        if isinstance(movers, Mapping)
-        else ()
-    )
-    _primary_side = next(
-        (
-            str(item.get("side") or "").strip().upper()
-            for item in (*tickets_list, *standby_list, *(_grand_pool or ()), *_mov_pool)
-            if isinstance(item, Mapping)
-            and str(item.get("symbol") or "").split(":", 1)[-1].strip().upper() == _primary_bare
-            and str(item.get("side") or "").strip()
-        ),
-        "",
-    )
     _overnight_preset_ok = vp == "IBKR_PAPER_4002" or (
         vp == "ALPACA_PAPER_1000" and _primary_side in {"LONG", "BUY", "HEDGE"}
     )
@@ -10802,7 +10802,8 @@ def build_tv_alert_and_screener_blueprints(
             "watchlist_file": "tier0_sota_tv_movers_first_live.txt",
             "active_cloud_watchlist_id": (
                 _resolve_authorized_watchlist_id(
-                    wl_active.get("watchlist_id"), label="screener.active_cloud_watchlist_id"
+                    *_wl_aliases(wl_active),
+                    label="screener.active_cloud_watchlist_id",
                 )
                 or "unknown"
             ),
@@ -11066,26 +11067,16 @@ def build_tv_upstream_sota_convergence_manifest(
         )
 
     _cloud_sync_sum = _summarize_tv_cloud_mcp_sync(cloud_doc) if cloud_doc else {}
-    _cloud_wls = (
-        cloud_doc.get("watchlists") if isinstance(cloud_doc.get("watchlists"), Mapping) else {}
-    )
-
-    def _cloud_role_ids(role: str) -> tuple[Any, ...]:
-        entry = _cloud_wls.get(role) if isinstance(_cloud_wls, Mapping) else None
-        if not isinstance(entry, Mapping):
-            return ()
-        return tuple(entry.get(k) for k in ("cloud_watchlist_id", "watchlist_id", "id"))
-
     _conv_active_wl = _resolve_authorized_watchlist_id(
-        wl_active.get("watchlist_id"),
+        *_wl_aliases(wl_active),
         _cloud_sync_sum.get("cloud_watchlist_id"),
-        *_cloud_role_ids("active"),
+        *_wl_role_aliases(cloud_doc, "active"),
         label="convergence.verified_cloud_watchlists.active",
     )
     _conv_alert_wl = _resolve_authorized_watchlist_id(
-        wl_alert.get("watchlist_id"),
+        *_wl_aliases(wl_alert),
         cloud_doc.get("alert_bound_watchlist_id"),
-        *_cloud_role_ids("alert_bound"),
+        *_wl_role_aliases(cloud_doc, "alert_bound"),
         label="convergence.verified_cloud_watchlists.alert_bound",
     )
     if _conv_active_wl and _conv_alert_wl and _conv_active_wl == _conv_alert_wl:

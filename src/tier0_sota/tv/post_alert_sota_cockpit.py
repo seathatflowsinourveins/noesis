@@ -282,39 +282,97 @@ _EXPECTED_DISPLAY_CONDITIONS: Final[dict[str, tuple[str, str]]] = {
 }
 
 
-def _strip_pine_strings(src: str) -> str:
-    """Replace single- and double-quoted Pine string literals (respecting escapes) with blanks."""
-    out: list[str] = []
+def _scan_pine_code(src: str) -> tuple[str, str, bool]:
+    """Scan Pine comments and strings in one pass; return ``(code_only, uncommented, ok)``."""
+    masked: list[str] = []
+    uncommented: list[str] = []
     i = 0
     n = len(src)
     while i < n:
         ch = src[i]
-        if ch in {"'", '"'}:
-            quote = ch
-            out.append(quote)
-            i += 1
+        if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            i += 2
+            while i < n and src[i] != "\n":
+                i += 1
+            continue
+        triple = src[i : i + 3]
+        if triple in {"'''", '"""'}:
+            masked.append("   ")
+            uncommented.append(triple)
+            i += 3
+            closed = False
             while i < n:
                 c = src[i]
                 if c == "\\" and i + 1 < n:
+                    nxt = src[i + 1]
+                    masked.append(" \n" if nxt == "\n" else "  ")
+                    uncommented.append(src[i : i + 2])
+                    i += 2
+                    continue
+                if src[i : i + 3] == triple:
+                    masked.append("   ")
+                    uncommented.append(triple)
+                    i += 3
+                    closed = True
+                    break
+                masked.append("\n" if c == "\n" else " ")
+                uncommented.append(c)
+                i += 1
+            if not closed:
+                return "", "", False
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            masked.append(" ")
+            uncommented.append(quote)
+            i += 1
+            closed = False
+            while i < n:
+                c = src[i]
+                if c == "\n":
+                    return "", "", False
+                if c == "\\" and i + 1 < n:
+                    nxt = src[i + 1]
+                    if nxt == "\n":
+                        return "", "", False
+                    masked.append("  ")
+                    uncommented.append(src[i : i + 2])
                     i += 2
                     continue
                 if c == quote:
+                    masked.append(" ")
+                    uncommented.append(quote)
                     i += 1
+                    closed = True
                     break
+                masked.append(" ")
+                uncommented.append(c)
                 i += 1
-            out.append(quote)
+            if not closed:
+                return "", "", False
             continue
-        out.append(ch)
+        masked.append(ch)
+        uncommented.append(ch)
         i += 1
-    return "".join(out)
+    return "".join(masked), "".join(uncommented), True
 
 
-def _validate_pine_display_messages(stripped: str) -> bool:
-    """Validate all 3 alertcondition JSON messages strictly (sole literal, exact placeholders)."""
+def _validate_pine_display_messages(masked: str, uncommented: str) -> bool:
+    """Validate all 3 executable alertcondition JSON messages strictly."""
     from tier0_sota.tv import bridge as _bridge
     from tier0_sota.tv.publisher import _invalid_constant, _unique_object
 
-    ac_lines = [ln for ln in stripped.splitlines() if re.match(r"^\s*alertcondition\s*\(", ln)]
+    if len(re.findall(r"(?<![\w.])alertcondition\s*\(", masked)) != 3:
+        return False
+    masked_lines = masked.splitlines()
+    orig_lines = uncommented.splitlines()
+    if len(masked_lines) != len(orig_lines):
+        return False
+    ac_lines = [
+        orig_lines[idx]
+        for idx, mline in enumerate(masked_lines)
+        if re.match(r"^\s*alertcondition\s*\(", mline)
+    ]
     if len(ac_lines) != 3:
         return False
     line_re = re.compile(
@@ -365,10 +423,12 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
     try:
         raw_src = companion_path.read_text(encoding="utf-8")
         raw_sha = hashlib.sha256(raw_src.encode("utf-8")).hexdigest()
-        stripped = _tv_layout._strip_pine_comments(raw_src)
-        code_no_strings = _strip_pine_strings(stripped)
-        raw_alert_calls = len(re.findall(r"(?m)(?<![\w.])alert\s*\(", code_no_strings))
-        display_msgs_ok = _validate_pine_display_messages(stripped)
+        code_only, uncommented, scan_ok = _scan_pine_code(raw_src)
+        if not scan_ok:
+            return PineCompanionCockpitSummary()
+        raw_alert_calls = len(re.findall(r"(?m)(?<![\w.])alert\s*\(", code_only))
+        exec_ac_count = len(re.findall(r"(?<![\w.])alertcondition\s*\(", code_only))
+        display_msgs_ok = _validate_pine_display_messages(code_only, uncommented)
         audit = _tv_layout.audit_pure_upstream_pine_script(companion_path, resolved)
     except (OSError, UnicodeDecodeError, ValueError, _tv_layout.UpstreamMapAdmissionError):
         return PineCompanionCockpitSummary()
@@ -383,6 +443,7 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
         and not audit.gated_upgrade_imports
         and ta_pin == "TradingView/ta/14"
         and raw_alert_calls == 0
+        and exec_ac_count == 3
         and display_msgs_ok
     )
     return PineCompanionCockpitSummary(
@@ -391,7 +452,7 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
         plot_slots=audit.plot_slots,
         max_plot_slots=audit.max_plot_slots,
         request_calls=audit.request_calls,
-        alertcondition_count=audit.alertcondition_count,
+        alertcondition_count=exec_ac_count,
         raw_alert_calls=raw_alert_calls,
         show_card_default_false=audit.show_card_default_false,
         plot_vwap_default_false=audit.plot_vwap_default_false,

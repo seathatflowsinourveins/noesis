@@ -1273,6 +1273,35 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
     )
     assert "order_preset" not in sell_c["panes"][0]
     assert sell_c["panes"][0]["order_preset_incompatible_for_venue"] == "ALPACA_PAPER_1000:SELL"
+    # Phase-4 P1 #1: held BUY ticket must not mask a selected grand_ranking SELL (incl. via movers).
+    _sell_cand = {
+        "symbol": "NVDA",
+        "side": "SELL",
+        "confidence_tier": "DECISIVE_TIER_S",
+        "last_price": 140.0,
+        "spread_bps": 4.0,
+    }
+    _mixed_doc = {
+        "active_session": "OVERNIGHT",
+        "venue": "ALPACA",
+        "venue_profile": "ALPACA_PAPER_1000",
+        "tickets": [{"symbol": "NVDA", "side": "BUY"}],
+    }
+    for mixed_bp in (
+        build_tv_layout_blueprints(_mixed_doc, grand_ranking={"top_candidates": [_sell_cand]}),
+        build_tv_layout_blueprints(
+            _mixed_doc, movers={"grand_market_ranking": {"top_candidates": [_sell_cand]}}
+        ),
+    ):
+        mixed_c = next(
+            lyt
+            for lyt in mixed_bp["tradingview_layouts"]
+            if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+        )
+        assert "order_preset" not in mixed_c["panes"][0]
+        assert mixed_c["panes"][0]["order_preset_incompatible_for_venue"] == (
+            "ALPACA_PAPER_1000:SELL"
+        )
     scr_bp = build_tv_alert_and_screener_blueprints({"active_session": "RTH"})
     z_flag = next(
         f for f in scr_bp["pine_screener_plot_flags"] if f["plot_title"] == "T0_TA14_VWAP_Z_DIST"
@@ -1338,6 +1367,43 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
                 }
             },
             tv_cloud_sync={"authenticated": True, "cloud_watchlist": {"id": "357054653"}},
+        )
+    # Phase-4 P1 #2: contradictory aliases rejected in convergence, screener, and layout summary.
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            watchlist_payload={
+                "watchlists": {
+                    "active": {"watchlist_id": "357504680", "id": "357054653"},
+                    "alert_bound": {"watchlist_id": "357553990"},
+                }
+            },
+            tv_cloud_sync={"authenticated": True},
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            watchlist_payload={
+                "watchlists": {
+                    "active": {"watchlist_id": "357504680"},
+                    "alert_bound": {"watchlist_id": "357553990", "id": "357054653"},
+                }
+            },
+            tv_cloud_sync={"authenticated": True},
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_alert_and_screener_blueprints(
+            {"active_session": "RTH"},
+            watchlist_payload={
+                "watchlists": {"active": {"watchlist_id": "357504680", "id": "357054653"}}
+            },
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        _summarize_tv_cloud_mcp_sync(
+            {
+                "cloud_watchlist": {"id": "357504680"},
+                "watchlists": {"active": {"cloud_watchlist_id": "357054653"}},
+            }
         )
     # P1-12: live_intake=True rejects injected clock before mkdir/pruning.
     import tempfile
