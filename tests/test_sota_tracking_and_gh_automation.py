@@ -381,7 +381,10 @@ def test_premarket_wsl_fails_closed(tmp_path: Path) -> None:
             case "$url" in
               */api/health) body='{"status":"ok"}' ;;
               */widgets.json)
-                body='{"a":1,"b":1,"c":1,"d":1,"e":1,"f":1,"g":1,"h":1,"i":1,"j":1}' ;;
+                body='{"w1":1,"w2":1,"w3":1,"w4":1,"w5":1,"w6":1,"w7":1,"w8":1,"w9":1,'
+                body+='"w10":1,"w11":1,"w12":1,"w13":1,"w14":1,"w15":1,"w16":1,"w17":1,'
+                body+='"w18":1,"w19":1,"w20":1,"w21":1,"w22":1,"w23":1,"w24":1,"w25":1,'
+                body+='"w26":1,"w27":1,"w28":1,"w29":1,"w30":1,"w31":1,"w32":1}' ;;
             esac
             if [[ -n "$out_file" ]]; then
               printf '%b' "$body" > "$out_file"
