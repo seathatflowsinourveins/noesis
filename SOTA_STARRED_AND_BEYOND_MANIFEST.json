@@ -221,6 +221,55 @@
       "layer": "L15",
       "decision": "deferred_missing_first_party_license",
       "reason": "Upstream v1.0.0 (0aa7562cc) ships orca-plugin.json plus change-handoff and repository-review skills (not issue-autopilot) with no license file or manifest license field (GitHub license API returns 404); excluded from OSI-verified frontier until a first-party OSI license grant is published."
+    },
+    {
+      "slug": "stablyai/orca-plugins",
+      "spdx": "NONE",
+      "layer": "L15",
+      "decision": "excluded_spdx_firewall",
+      "reason": "64 stars, no release, SPDX=NONE; excluded under SPDX OSI firewall (ADR-0060)."
+    },
+    {
+      "slug": "NVIDIA-NeMo/Guardrails",
+      "spdx": "NOASSERTION",
+      "layer": "L15",
+      "decision": "excluded_spdx_firewall",
+      "reason": "7,726 stars, v0.25.0, GitHub SPDX=NOASSERTION and overlaps ast-grep/Pydantic/Promptfoo/Inspect AI; excluded under SPDX OSI firewall (ADR-0060)."
+    },
+    {
+      "slug": "OpenByteInc/QuantDinger",
+      "spdx": "Apache-2.0",
+      "layer": "L12",
+      "decision": "rejected_overlap_layer_b_only",
+      "reason": "14,512 stars, v7.1.1; Layer-B overlapping research surface superseded by NautilusTrader v2 / OpenBB / FINOS Workspace; NEVER cite in Layer-A (ADR-0060)."
+    },
+    {
+      "slug": "hummingbot/hummingbot",
+      "spdx": "Apache-2.0",
+      "layer": "L13",
+      "decision": "rejected_overlap_layer_b_only",
+      "reason": "21,781 stars, v2.18.0; Layer-B overlapping execution engine superseded by nautilus_trader==2.0.0rc10 + hftbacktest==2.4.4; NEVER cite in Layer-A (ADR-0060)."
+    },
+    {
+      "slug": "hatchet-dev/hatchet",
+      "spdx": "MIT",
+      "layer": "L14",
+      "decision": "rejected_overlap",
+      "reason": "8,479 stars, 1.46.1 (7.1d; 2.1.1 held); overlaps pinned DBOS + Dagster durable orchestration (ADR-0060)."
+    },
+    {
+      "slug": "dapr/dapr-agents",
+      "spdx": "Apache-2.0",
+      "layer": "L15",
+      "decision": "rejected_overlap",
+      "reason": "784 stars, 1.2.0 (14.2d; 1.3.0 held); overlaps pinned PydanticAI + DBOS (ADR-0060)."
+    },
+    {
+      "slug": "EleutherAI/lm-evaluation-harness",
+      "spdx": "MIT",
+      "layer": "L15",
+      "decision": "rejected_overlap",
+      "reason": "14,702 stars, 0.4.13 (109.3d); overlaps pinned Inspect AI + Promptfoo + DSPy + SkillEvaluator (ADR-0060)."
     }
   ],
   "active_winners_by_layer": {
@@ -1046,7 +1095,8 @@
           "slug": "meridianlabs-ai/inspect_scout",
           "spdx": "MIT",
           "status": "earned_trigger_watch",
-          "trigger": "agent transcript failure scanner"
+          "trigger": "agent transcript failure scanner",
+          "cooled_candidate": "0.7.1 (10.3d >= 7d; 0.7.2 2.6d held)"
         },
         {
           "slug": "SakanaAI/ShinkaEvolve",
@@ -2579,5 +2629,73 @@
     "zero_cdp_9223": true,
     "zero_tou_scrapers": true,
     "zero_custom_html_js": true
+  },
+  "dec2026_grand_reset_adr0060_audit": {
+    "authoritative_adr": "ADR-0060",
+    "verified_utc": "2026-12-19T04:45:00Z",
+    "baseline_commit": "64273b0d562412abd9fd4dd2da74d0c967020c22",
+    "paper_only": true,
+    "live_execution_enabled": false,
+    "semi_auto_confirmed": false,
+    "risk_kernel_sha256": "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+    "earned_trigger_watches": [
+      {
+        "slug": "meridianlabs-ai/inspect_scout",
+        "spdx": "MIT",
+        "latest_cooled": "0.7.1",
+        "cooldown_days": 10.3,
+        "held": "0.7.2 (2.6d)"
+      },
+      {
+        "slug": "meridianlabs-ai/inspect_swe",
+        "spdx": "MIT",
+        "latest_cooled": "0.3.5",
+        "cooldown_days": 10.3,
+        "held": "0.3.6 (3.2d)"
+      },
+      {
+        "slug": "pschanely/hypothesis-crosshair",
+        "spdx": "MIT",
+        "latest_cooled": "0.0.33",
+        "cooldown_days": 17.2
+      },
+      {
+        "slug": "apple/container",
+        "spdx": "Apache-2.0",
+        "held": "1.8.0 (2026-12-15 <7d)"
+      },
+      {
+        "slug": "open-telemetry/semantic-conventions",
+        "spdx": "Apache-2.0",
+        "held": "v1.46.0 (2026-12-14 <7d)",
+        "pinned_lock": "0.67b1 + sdk 1.46.1"
+      },
+      {
+        "slug": "ml-explore/mlx-lm",
+        "spdx": "MIT",
+        "latest_cooled": "0.32.2",
+        "cooldown_days": 64.1,
+        "boundary": "embeddings-only GPU"
+      },
+      {
+        "slug": "mlc-ai/xgrammar",
+        "spdx": "Apache-2.0",
+        "latest_cooled": "0.2.9",
+        "cooldown_days": 39.5,
+        "boundary": "embeddings-only GPU"
+      }
+    ],
+    "spdx_firewall_exclusions_added": [
+      "stablyai/orca-plugins",
+      "NVIDIA-NeMo/Guardrails"
+    ],
+    "falsified_overlaps_added": [
+      "hatchet-dev/hatchet",
+      "dapr/dapr-agents",
+      "google/adk-python",
+      "EleutherAI/lm-evaluation-harness",
+      "OpenByteInc/QuantDinger",
+      "hummingbot/hummingbot"
+    ]
   }
 }
