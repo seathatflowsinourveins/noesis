@@ -144,6 +144,9 @@
         "defaults": {"unit": "currencyUSD", "decimals": 2},
         "overrides": []
       },
+      "options": {
+        "graphMode": "none"
+      },
       "targets": [
         {
           "expr": "sum(tier0_persymbol_sim_net_pnl_usd{symbol=~\"$symbol\", strategy_id=~\"$strategy_id\", regime=~\"$regime\"})",
@@ -159,7 +162,7 @@
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "fieldConfig": {
         "defaults": {
-          "unit": "bps",
+          "unit": "suffix: bps",
           "decimals": 2,
           "thresholds": {
             "mode": "absolute",
@@ -185,7 +188,31 @@
       "gridPos": {"h": 8, "w": 14, "x": 0, "y": 5},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "transformations": [
-        {"id": "merge", "options": {}}
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "__name__": true,
+              "exported_instance": true,
+              "exported_job": true,
+              "instance": true
+            }
+          }
+        },
+        {"id": "merge", "options": {}},
+        {
+          "id": "organize",
+          "options": {
+            "renameByName": {
+              "Value #A": "Qty",
+              "Value #B": "Protected Shares",
+              "Value #C": "Unprotected Shares",
+              "Value #D": "Ext-Hours Protected",
+              "Value #E": "Rule-612 Compliant",
+              "Value #F": "Unrealized PnL (USD)"
+            }
+          }
+        }
       ],
       "targets": [
         {
@@ -247,11 +274,13 @@
       "targets": [
         {
           "expr": "tier0_live_position_unprotected_shares{symbol=~\"$symbol\"}",
+          "instant": true,
           "legendFormat": "Unprotected {{symbol}} ({{side}})",
           "refId": "A"
         },
         {
           "expr": "tier0_live_position_qty{symbol=~\"$symbol\"} - tier0_live_position_ext_hours_protected_shares{symbol=~\"$symbol\"}",
+          "instant": true,
           "legendFormat": "Ext-Hours Uncovered {{symbol}} ({{side}})",
           "refId": "B"
         }
@@ -282,7 +311,31 @@
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 13},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "transformations": [
-        {"id": "merge", "options": {}}
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "__name__": true,
+              "exported_instance": true,
+              "exported_job": true,
+              "instance": true
+            }
+          }
+        },
+        {"id": "merge", "options": {}},
+        {
+          "id": "organize",
+          "options": {
+            "renameByName": {
+              "Value #A": "Net PnL (USD)",
+              "Value #B": "Win Rate",
+              "Value #C": "Profit Factor",
+              "Value #D": "Trades",
+              "Value #E": "Trailing Ratchets",
+              "Value #F": "Max Lock Tier"
+            }
+          }
+        }
       ],
       "targets": [
         {
@@ -331,7 +384,7 @@
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "fieldConfig": {
         "defaults": {
-          "unit": "bps",
+          "unit": "suffix: bps",
           "decimals": 2,
           "thresholds": {
             "mode": "absolute",
@@ -371,7 +424,28 @@
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 21},
       "datasource": {"type": "prometheus", "uid": "tier0-prometheus"},
       "transformations": [
-        {"id": "merge", "options": {}}
+        {
+          "id": "organize",
+          "options": {
+            "excludeByName": {
+              "__name__": true,
+              "exported_instance": true,
+              "exported_job": true,
+              "instance": true
+            }
+          }
+        },
+        {"id": "merge", "options": {}},
+        {
+          "id": "organize",
+          "options": {
+            "renameByName": {
+              "Value #A": "Slippage Drift (bps)",
+              "Value #B": "Fill Rate Drift",
+              "Value #C": "Within 2x Envelope"
+            }
+          }
+        }
       ],
       "fieldConfig": {
         "defaults": {
