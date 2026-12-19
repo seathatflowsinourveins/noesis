@@ -1372,3 +1372,607 @@ def test_adverse_below_entry_cut_triggers_before_initial_stop_with_confirmation(
         )
         is False
     )
+
+
+def _attested_closing_slots(
+    symbol: str,
+    scan_id: str,
+    bar_1m_close_utc: str = "2026-12-18T21:47:00+00:00",
+    bar_5m_close_utc: str = "2026-12-18T21:45:00+00:00",
+    vote: int = 1,
+    exchange: str = "NASDAQ",
+) -> dict[str, dict[str, Any]]:
+    return {
+        "1m": {
+            "interval": "1m",
+            "bar_state": "CLOSED",
+            "bar_complete": True,
+            "bar_close_utc": bar_1m_close_utc,
+            "vote": vote,
+            "finality_attested": True,
+            "producer_finality": {
+                "attested": True,
+                "finality_source": "alpaca_stream_closed_bar",
+                "symbol": symbol,
+                "exchange": exchange,
+                "interval": "1m",
+                "bar_close_utc": bar_1m_close_utc,
+                "scan_id": scan_id,
+                "source_ref": f"alpaca_stream_closed_bar:{symbol}:1m:{bar_1m_close_utc}",
+            },
+        },
+        "5m": {
+            "interval": "5m",
+            "bar_state": "CLOSED",
+            "bar_complete": True,
+            "bar_close_utc": bar_5m_close_utc,
+            "vote": vote,
+            "finality_attested": True,
+            "producer_finality": {
+                "attested": True,
+                "finality_source": "alpaca_stream_closed_bar",
+                "symbol": symbol,
+                "exchange": exchange,
+                "interval": "5m",
+                "bar_close_utc": bar_5m_close_utc,
+                "scan_id": scan_id,
+                "source_ref": f"alpaca_stream_closed_bar:{symbol}:5m:{bar_5m_close_utc}",
+            },
+        },
+    }
+
+
+def _valid_nasdaq_ant_candidate(**overrides: Any) -> Any:
+    from tier0_sota.live.ranking_contract import (
+        DESIGNATED_CLOSING_INCENTIVE_LANE_ID,
+        DESIGNATED_CLOSING_INCENTIVE_PAPER_ACCOUNT,
+        RISK_KERNEL_SHA256,
+        ClosingIncentiveEntryCandidate,
+    )
+
+    # Fri 2026-12-18 16:47:05 ET (21:47:05 UTC) — real NYSE AFTER_HOURS window.
+    scan_id = (
+        "e17dadbd3b60d27343776428cabb490c9f6a24a61dc8276072a37e81326230db@2026-12-18T21:47:03+00:00"
+    )
+    as_of_utc = "2026-12-18T21:47:05+00:00"
+    base: dict[str, Any] = {
+        "symbol": "ANT",
+        "exchange": "NASDAQ",
+        "side": "LONG",
+        "designated_account": DESIGNATED_CLOSING_INCENTIVE_PAPER_ACCOUNT,
+        "designated_lane_id": DESIGNATED_CLOSING_INCENTIVE_LANE_ID,
+        "session_window": "AFTER_HOURS",
+        "entry_price": D("153.52"),
+        "market_cap_usd": D("45000000000"),
+        "adv_usd": D("180000000"),
+        "spread_bps": D("4.5"),
+        "grand_rank": 16,
+        "opportunity_quality_score": D("77.9"),
+        "symbol_quality_tier": "TIER_2_MID_INSTITUTIONAL_LIQUID",
+        "halted": False,
+        "luld_paused": False,
+        "ssr_active": False,
+        "nbbo_verified": True,
+        "disarmed": False,
+        "h128_advisory_band": "CALM_FOLLOW_THROUGH",
+        "h128_chase_excursion_bps": D("85"),
+        "mtf_bar_slots": _attested_closing_slots("ANT", scan_id),
+        "scan_id": scan_id,
+        "as_of_utc": as_of_utc,
+        "account_equity_usd": D("93893.12"),
+        "unprotected_shares_count": 0,
+        "extended_hours_protected_ratio": D("1.0"),
+        "desired_stop_price": D("151.50"),
+        "desired_take_profit_price": D("158.00"),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "semi_auto_confirmed": False,
+        "order_eligible": False,
+        "risk_kernel_sha256": RISK_KERNEL_SHA256,
+    }
+    base.update(overrides)
+    return ClosingIncentiveEntryCandidate(**base)
+
+
+def test_large_cap_closing_incentive_admits_qualified_nasdaq_ant_on_pa2_only() -> None:
+    from tier0_sota.live.ranking_contract import (
+        CLOSING_INCENTIVE_ENTRY_CONTRACT_SCHEMA,
+        RISK_KERNEL_SHA256,
+        evaluate_large_cap_closing_incentive_entry,
+    )
+
+    decision = evaluate_large_cap_closing_incentive_entry(_valid_nasdaq_ant_candidate())
+    assert decision.schema_version == CLOSING_INCENTIVE_ENTRY_CONTRACT_SCHEMA
+    assert decision.admitted is True
+    assert decision.blocking_reasons == ()
+    assert decision.designated_account == "ALPACA_PA2"
+    assert decision.designated_lane_id == "L2_STRUCTURAL_TREND"
+    assert decision.canonical_symbol == "ANT"
+    assert decision.exchange == "NASDAQ"
+    assert decision.canonical_instrument_id == "NASDAQ:ANT"
+    assert decision.paper_only is True
+    assert decision.live_execution_enabled is False
+    assert decision.semi_auto_confirmed is False
+    assert decision.order_eligible is False
+    assert decision.risk_kernel_sha256 == RISK_KERNEL_SHA256
+    assert len(decision.decision_sha256) == 64
+
+    prot = decision.protection
+    assert prot is not None
+    assert prot.protection_mode == "COLLARED_STOP_LIMIT_SUPERVISED"
+    assert prot.outside_rth is True
+    assert prot.unprotected_shares_count == 0
+    assert prot.extended_hours_protected_ratio == D("1.0")
+    assert D("0") < prot.stop_loss_pct <= risk.MAX_STOP_LOSS_PCT
+    assert prot.stop_price_rule612 == risk.quantize_rule_612(
+        prot.stop_price_rule612, side="LONG", is_stop=True
+    )
+    assert prot.stop_limit_price_rule612 <= prot.stop_price_rule612
+    assert prot.qty_shares == risk.size_position_by_risk(
+        equity=D("93893.12"),
+        entry_price=D("153.52"),
+        stop_price=prot.stop_limit_price_rule612,
+        risk_per_trade_pct=D("0.0050"),
+        max_notional_pct=D("0.35"),
+    )
+
+    # Default stop (desired_stop_price=None) still yields valid collared stop-limit <= 2%.
+    default_stop = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(desired_stop_price=None)
+    )
+    assert default_stop.admitted is True
+    assert default_stop.protection is not None
+    assert D("0") < default_stop.protection.stop_loss_pct <= risk.MAX_STOP_LOSS_PCT
+    assert default_stop.protection.stop_limit_price_rule612 <= (
+        default_stop.protection.stop_price_rule612
+    )
+
+    # Symmetric SHORT case with vote=-1 and valid collared stop-limit sizing.
+    short_scan_id = (
+        "e17dadbd3b60d27343776428cabb490c9f6a24a61dc8276072a37e81326230db@2026-12-18T21:47:03+00:00"
+    )
+    short_dec = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(
+            side="SHORT",
+            desired_stop_price=D("155.50"),
+            desired_take_profit_price=D("149.00"),
+            mtf_bar_slots=_attested_closing_slots("ANT", short_scan_id, vote=-1),
+        )
+    )
+    assert short_dec.admitted is True
+    assert short_dec.protection is not None
+    assert short_dec.protection.stop_limit_price_rule612 >= short_dec.protection.stop_price_rule612
+    assert D("0") < short_dec.protection.stop_loss_pct <= risk.MAX_STOP_LOSS_PCT
+    assert short_dec.protection.qty_shares == risk.size_position_by_risk(
+        equity=D("93893.12"),
+        entry_price=D("153.52"),
+        stop_price=short_dec.protection.stop_limit_price_rule612,
+        risk_per_trade_pct=D("0.0050"),
+        max_notional_pct=D("0.35"),
+    )
+
+    # Real MOC_IMBALANCE timestamp: Fri 2026-12-18 15:55:05 ET (20:55:05 UTC).
+    moc_scan_id = (
+        "e17dadbd3b60d27343776428cabb490c9f6a24a61dc8276072a37e81326230db@2026-12-18T20:55:03+00:00"
+    )
+    rth_close = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(
+            session_window="MOC_IMBALANCE",
+            scan_id=moc_scan_id,
+            as_of_utc="2026-12-18T20:55:05+00:00",
+            mtf_bar_slots=_attested_closing_slots(
+                "ANT",
+                moc_scan_id,
+                bar_1m_close_utc="2026-12-18T20:55:00+00:00",
+                bar_5m_close_utc="2026-12-18T20:55:00+00:00",
+            ),
+        )
+    )
+    assert rth_close.admitted is True
+    assert rth_close.protection is not None
+    assert rth_close.protection.protection_mode == "NATIVE_BRACKET_STOP"
+    assert rth_close.protection.outside_rth is False
+
+    # Forged session label during AFTER_HOURS fails closed.
+    forged_moc = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(session_window="MOC_IMBALANCE")
+    )
+    assert forged_moc.admitted is False
+    assert "SESSION_WINDOW_TIMESTAMP_MISMATCH" in forged_moc.blocking_reasons
+
+    # Stop whose collared stop-limit breaches MAX_STOP_LOSS_PCT (2.00%) fails closed.
+    over_collar = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(desired_stop_price=D("150.50"))
+    )
+    assert over_collar.admitted is False
+    assert "COLLARED_STOP_LIMIT_EXCEEDS_MAX_LOSS" in over_collar.blocking_reasons
+
+
+@pytest.mark.parametrize(
+    ("overrides", "expected_reason"),
+    [
+        ({"designated_account": "ALPACA_PA1"}, "DESIGNATED_ACCOUNT_MISMATCH"),
+        ({"designated_account": "ALPACA_PA3"}, "DESIGNATED_ACCOUNT_MISMATCH"),
+        ({"designated_account": "IBKR_DU_4002"}, "DESIGNATED_ACCOUNT_MISMATCH"),
+        ({"designated_account": "ALPACA_LIVE1"}, "FORBIDDEN_LIVE_OR_FUNDED_LANE_TOKEN"),
+        ({"designated_lane_id": "L1_ORB_BURST"}, "DESIGNATED_LANE_ID_MISMATCH"),
+        ({"paper_only": False}, "PAPER_ONLY_REQUIRED"),
+        ({"live_execution_enabled": True}, "LIVE_EXECUTION_FORBIDDEN"),
+        ({"semi_auto_confirmed": True}, "SEMI_AUTO_CONFIRMED_MUST_BE_FALSE"),
+        ({"order_eligible": True}, "ORDER_ELIGIBLE_MUST_BE_FALSE"),
+        ({"risk_kernel_sha256": "0" * 64}, "RISK_KERNEL_SHA256_MISMATCH"),
+        ({"unprotected_shares_count": 1}, "UNPROTECTED_SHARES_NONZERO"),
+        ({"extended_hours_protected_ratio": D("0.99")}, "EXTENDED_HOURS_PROTECTION_INCOMPLETE"),
+    ],
+)
+def test_large_cap_closing_incentive_rejects_wrong_lanes_live_flags_and_risk_sha(
+    overrides: dict[str, Any], expected_reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tier0_sota.live.ranking_contract import evaluate_large_cap_closing_incentive_entry
+
+    if expected_reason == "RISK_KERNEL_SHA256_MISMATCH":
+
+        def _forbid_risk_call(*args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("risk kernel must not execute on SHA mismatch")
+
+        monkeypatch.setattr(risk, "quantize_rule_612", _forbid_risk_call)
+
+    decision = evaluate_large_cap_closing_incentive_entry(_valid_nasdaq_ant_candidate(**overrides))
+    assert decision.admitted is False
+    assert decision.protection is None
+    assert expected_reason in decision.blocking_reasons
+
+
+def test_large_cap_closing_incentive_enforces_liquidity_rule612_halt_finality_and_h128_collar() -> (
+    None
+):
+    from tier0_sota.live.ranking_contract import evaluate_large_cap_closing_incentive_entry
+
+    cases: list[tuple[dict[str, Any], str]] = [
+        ({"entry_price": D("4.50")}, "PRICE_BELOW_LARGE_CAP_FLOOR"),
+        ({"entry_price": D("153.525")}, "ENTRY_PRICE_OFF_RULE_612_GRID"),
+        ({"adv_usd": D("5000000")}, "ADV_BELOW_LIQUIDITY_FLOOR"),
+        ({"market_cap_usd": D("2000000000")}, "MARKET_CAP_BELOW_LARGE_CAP_FLOOR"),
+        ({"spread_bps": D("25")}, "SPREAD_ABOVE_MAX_BPS"),
+        ({"symbol_quality_tier": "TIER_4_MICRO_ILLIQUID"}, "SYMBOL_QUALITY_TIER_INELIGIBLE"),
+        ({"halted": True}, "SYMBOL_HALTED_OR_LULD_PAUSED"),
+        ({"luld_paused": True}, "SYMBOL_HALTED_OR_LULD_PAUSED"),
+        ({"disarmed": True}, "SYMBOL_DISARMED"),
+        (
+            {"side": "SHORT", "ssr_active": True, "nbbo_verified": False},
+            "SSR_SHORT_NBBO_UNVERIFIED",
+        ),
+        ({"session_window": "RTH"}, "SESSION_OUTSIDE_CLOSING_INCENTIVE_WINDOW"),
+        ({"grand_rank": 30}, "GRAND_RANK_OUT_OF_BOUNDS"),
+        ({"opportunity_quality_score": D("68.0")}, "OPPORTUNITY_QUALITY_BELOW_FLOOR"),
+        ({"h128_advisory_band": "CLIMAX_EXHAUSTION"}, "H128_ANTI_CHASE_COLLAR_BREACH"),
+        ({"h128_advisory_band": ""}, "H128_ANTI_CHASE_COLLAR_BREACH"),
+        ({"h128_advisory_band": "UNKNOWN_TYPO"}, "H128_ANTI_CHASE_COLLAR_BREACH"),
+        ({"exchange": "CRYPTO"}, "UNSUPPORTED_EXCHANGE"),
+        ({"symbol": "!!!"}, "MALFORMED_SYMBOL_IDENTITY"),
+        ({"account_equity_usd": D("0")}, "ACCOUNT_EQUITY_NON_POSITIVE"),
+        ({"as_of_utc": "2026-10-05T20:55:00+00:00"}, "SEALED_HOLDOUT_WINDOW_REJECTED"),
+        ({"h128_chase_excursion_bps": D("260")}, "H128_ANTI_CHASE_COLLAR_BREACH"),
+    ]
+    for overrides, expected_reason in cases:
+        dec = evaluate_large_cap_closing_incentive_entry(_valid_nasdaq_ant_candidate(**overrides))
+        assert dec.admitted is False, overrides
+        assert expected_reason in dec.blocking_reasons, (overrides, dec.blocking_reasons)
+
+    # Forming 1m bar or missing 5m bar fails closed on finality.
+    cand_forming = _valid_nasdaq_ant_candidate()
+    forming_slots = {**cand_forming.mtf_bar_slots, "1m": {"interval": "1m", "bar_state": "FORMING"}}
+    dec_forming = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(mtf_bar_slots=forming_slots)
+    )
+    assert dec_forming.admitted is False
+    assert "BAR_FINALITY_UNATTESTED_1M" in dec_forming.blocking_reasons
+
+    only_1m_slots = {"1m": cand_forming.mtf_bar_slots["1m"]}
+    dec_no_5m = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(mtf_bar_slots=only_1m_slots)
+    )
+    assert dec_no_5m.admitted is False
+    assert "BAR_FINALITY_UNATTESTED_5M" in dec_no_5m.blocking_reasons
+
+    opposing_slots = _attested_closing_slots("ANT", cand_forming.scan_id, vote=-1)
+    dec_opp = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(mtf_bar_slots=opposing_slots)
+    )
+    assert dec_opp.admitted is False
+    assert "BAR_DIRECTION_MISMATCH_1M" in dec_opp.blocking_reasons
+    assert "BAR_DIRECTION_MISMATCH_5M" in dec_opp.blocking_reasons
+
+    # Bar timestamp inside sealed holdout fails even when as_of_utc is outside holdout.
+    holdout_bar_slots = _attested_closing_slots(
+        "ANT",
+        cand_forming.scan_id,
+        bar_1m_close_utc="2026-10-05T20:55:00+00:00",
+    )
+    dec_holdout_bar = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(mtf_bar_slots=holdout_bar_slots)
+    )
+    assert dec_holdout_bar.admitted is False
+    assert "SEALED_HOLDOUT_WINDOW_REJECTED" in dec_holdout_bar.blocking_reasons
+
+    # Exchange mismatch between candidate and bar attestation fails closed.
+    nyse_slots = _attested_closing_slots("ANT", cand_forming.scan_id, exchange="NYSE")
+    dec_exch_mismatch = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(mtf_bar_slots=nyse_slots)
+    )
+    assert dec_exch_mismatch.admitted is False
+    assert "BAR_EXCHANGE_MISMATCH_1M" in dec_exch_mismatch.blocking_reasons
+    assert "BAR_EXCHANGE_MISMATCH_5M" in dec_exch_mismatch.blocking_reasons
+
+    # Nested producer_finality.source_bar_close_utc in sealed holdout & malformed bar ts fail.
+    nested_holdout_slots = {
+        **cand_forming.mtf_bar_slots,
+        "15m": {"producer_finality": {"source_bar_close_utc": "2026-10-05T20:55:00+00:00"}},
+    }
+    dec_nested_ho = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(mtf_bar_slots=nested_holdout_slots)
+    )
+    assert dec_nested_ho.admitted is False
+    assert "SEALED_HOLDOUT_WINDOW_REJECTED" in dec_nested_ho.blocking_reasons
+
+    malformed_ts_slots = {
+        **cand_forming.mtf_bar_slots,
+        "15m": {"bar_close_utc": "not-a-timestamp"},
+    }
+    dec_mal_ts = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(mtf_bar_slots=malformed_ts_slots)
+    )
+    assert dec_mal_ts.admitted is False
+    assert "MALFORMED_BAR_TIMESTAMP" in dec_mal_ts.blocking_reasons
+
+    # Optional take-profit / stop prices above _MAX_PRICE_USD fail closed.
+    dec_tp_oob = evaluate_large_cap_closing_incentive_entry(
+        _valid_nasdaq_ant_candidate(desired_take_profit_price=D("1000001.00"))
+    )
+    assert dec_tp_oob.admitted is False
+    assert "DESIRED_TAKE_PROFIT_PRICE_OUT_OF_RANGE" in dec_tp_oob.blocking_reasons
+
+
+def _tca_fill(**overrides: Any) -> Any:
+    from tier0_sota.live.tca_parity import ClosingIncentiveTcaFillRecord
+
+    ts = overrides.pop("decision_ts_utc", datetime(2026, 12, 18, 21, 5, tzinfo=UTC))
+    base: dict[str, Any] = {
+        "symbol": "ANT",
+        "exchange": "NASDAQ",
+        "designated_account": "ALPACA_PA2",
+        "designated_lane_id": "L2_STRUCTURAL_TREND",
+        "side": "LONG",
+        "session_window": "AFTER_HOURS",
+        "decision_ts_utc": ts,
+        "arrival_ts_utc": ts + timedelta(seconds=1),
+        "fill_ts_utc": ts + timedelta(seconds=2),
+        "decision_price": D("100.00"),
+        "arrival_price": D("100.00"),
+        "fill_price": D("100.02"),
+        "qty": 1,
+        "unprotected_shares_count": 0,
+        "extended_hours_protected_ratio": D("1.0"),
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "semi_auto_confirmed": False,
+        "order_eligible": False,
+    }
+    base.update(overrides)
+    return ClosingIncentiveTcaFillRecord(**base)
+
+
+def test_closing_incentive_tca_bridge_decomposes_exec_vs_delay_and_blocks_holdout() -> None:
+    from pydantic import ValidationError
+
+    from tier0_sota.live.tca_parity import (
+        CLOSING_INCENTIVE_TCA_BRIDGE_SCHEMA,
+        ClosingIncentiveTcaFillRecord,
+        build_closing_incentive_tca_alert_after_bridge,
+    )
+
+    # Omitting explicit custody/protection fields fails closed (no manufactured compliance).
+    with pytest.raises(ValidationError):
+        ClosingIncentiveTcaFillRecord.model_validate(
+            {
+                "symbol": "ANT",
+                "side": "LONG",
+                "session_window": "AFTER_HOURS",
+                "decision_ts_utc": datetime(2026, 12, 18, 21, 5, tzinfo=UTC),
+                "arrival_ts_utc": datetime(2026, 12, 18, 21, 5, 1, tzinfo=UTC),
+                "fill_ts_utc": datetime(2026, 12, 18, 21, 5, 2, tzinfo=UTC),
+                "decision_price": D("100.00"),
+                "arrival_price": D("100.00"),
+                "fill_price": D("100.02"),
+                "qty": 1,
+            }
+        )
+
+    f1 = _tca_fill(
+        symbol="ANT",
+        side="LONG",
+        session_window="AFTER_HOURS",
+        decision_ts_utc=datetime(2026, 12, 18, 21, 5, tzinfo=UTC),
+        decision_price=D("100.00"),
+        arrival_price=D("110.00"),  # delay = +1000 bps (decision denom)
+        fill_price=D("121.00"),  # exec residual = +1100 bps, IS = +2100 bps
+        qty=10,
+    )
+    f2 = _tca_fill(
+        symbol="NVDA",
+        side="SHORT",
+        session_window="MOC_IMBALANCE",
+        decision_ts_utc=datetime(2026, 12, 17, 20, 55, tzinfo=UTC),
+        decision_price=D("200.00"),
+        arrival_price=D("199.80"),  # SHORT delay = +10 bps
+        fill_price=D("199.70"),  # SHORT exec residual = +5 bps, IS = +15 bps
+        qty=5,
+    )
+    bridge = build_closing_incentive_tca_alert_after_bridge([f1, f2], min_nyse_sessions=20)
+    assert bridge["schema_version"] == CLOSING_INCENTIVE_TCA_BRIDGE_SCHEMA
+    assert bridge["fills_count"] == 2
+    assert bridge["verified_fills_count"] == 2
+    assert bridge["unverified_window_fills_count"] == 0
+    assert bridge["nyse_sessions_observed"] == 2
+    assert bridge["nyse_session_progress"] == "2/20"
+    assert bridge["optuna_unlock_session_gate_met"] is False
+    assert bridge["holdout_rows_opened"] == 0
+    assert bridge["unprotected_shares_count"] == 0
+    assert bridge["extended_hours_protected_ratio"] == "1.0"
+    assert bridge["paper_only"] is True
+    assert bridge["live_execution_enabled"] is False
+    assert bridge["order_eligible"] is False
+    assert bridge["semi_auto_confirmed"] is False
+    assert len(bridge["payload_sha256"]) == 64
+
+    # Exact common-denominator shortfall identity: delay + exec == IS (no compounding error).
+    assert bridge["fills"][0]["delay_bps"] == "1000.000000"
+    assert bridge["fills"][0]["exec_bps"] == "1100.000000"
+    assert bridge["fills"][0]["exec_vs_arrival_bps"] == "1000.000000"
+    assert bridge["fills"][0]["is_bps"] == "2100.000000"
+    assert D(bridge["mean_delay_bps"]) + D(bridge["mean_exec_bps"]) == D(bridge["mean_is_bps"])
+
+    # Repeating-third residual allocation keeps exact additive identity at row & mean levels.
+    f_third = _tca_fill(
+        decision_price=D("30.00"),
+        arrival_price=D("30.01"),
+        fill_price=D("30.02"),
+    )
+    b_third = build_closing_incentive_tca_alert_after_bridge([f_third], min_nyse_sessions=20)
+    row_t = b_third["fills"][0]
+    assert row_t["delay_bps"] == "3.333333"
+    assert row_t["exec_bps"] == "3.333334"
+    assert row_t["is_bps"] == "6.666667"
+    assert D(row_t["delay_bps"]) + D(row_t["exec_bps"]) == D(row_t["is_bps"])
+    assert D(b_third["mean_delay_bps"]) + D(b_third["mean_exec_bps"]) == D(b_third["mean_is_bps"])
+
+    # Optuna unlock threshold cannot be lowered below ADR-0056 minimum (20).
+    with pytest.raises(ValueError, match="min_nyse_sessions must be >= 20"):
+        build_closing_incentive_tca_alert_after_bridge([f1], min_nyse_sessions=1)
+
+    # Forged model_copy(update=...) records are re-validated fail-closed at the bridge boundary.
+    tampered = f1.model_copy(
+        update={
+            "paper_only": False,
+            "unprotected_shares_count": 10,
+            "arrival_ts_utc": f1.fill_ts_utc + timedelta(hours=1),
+        }
+    )
+    with pytest.raises(ValidationError):
+        build_closing_incentive_tca_alert_after_bridge([tampered], min_nyse_sessions=20)
+
+    # Caller Decimal rounding mode & Inexact trap do NOT affect deterministic bridge output.
+    from decimal import ROUND_HALF_UP, Inexact, localcontext
+
+    f_half = _tca_fill(
+        decision_price=D("100"),
+        arrival_price=D("100.000000005"),
+        fill_price=D("100.000000005"),
+    )
+    with localcontext() as caller_ctx:
+        caller_ctx.rounding = ROUND_HALF_UP
+        caller_ctx.traps[Inexact] = True
+        b_caller = build_closing_incentive_tca_alert_after_bridge([f_half], min_nyse_sessions=20)
+        b_third_trap = build_closing_incentive_tca_alert_after_bridge(
+            [f_third], min_nyse_sessions=20
+        )
+    assert b_caller["fills"][0]["delay_bps"] == "0.000000"
+    assert b_third_trap["payload_sha256"] == b_third["payload_sha256"]
+
+    # Malformed symbols, invalid exchanges, non-causal timestamps, and extreme prices fail closed.
+    with pytest.raises(ValidationError, match="MALFORMED_SYMBOL_IDENTITY"):
+        _tca_fill(symbol="!!!")
+    with pytest.raises(ValidationError):
+        _tca_fill(exchange="CRYPTO")
+    with pytest.raises(ValidationError, match="exceeds maximum supported bound"):
+        _tca_fill(decision_price=D("1"), arrival_price=D("1"), fill_price=D("1e30"))
+    with pytest.raises(ValidationError, match="below minimum supported bound"):
+        _tca_fill(decision_price=D("1e-60"), arrival_price=D("1e-60"), fill_price=D("1"))
+    with pytest.raises(ValidationError, match="NON_CAUSAL_TCA_TIMESTAMP_ORDER"):
+        _tca_fill(
+            decision_ts_utc=datetime(2026, 12, 18, 21, 5, 10, tzinfo=UTC),
+            arrival_ts_utc=datetime(2026, 12, 18, 21, 5, 5, tzinfo=UTC),
+            fill_ts_utc=datetime(2026, 12, 18, 21, 5, 2, tzinfo=UTC),
+        )
+
+    # 20 distinct real NYSE sessions (Nov 2026, excl. weekends & Thanksgiving 2026-11-26),
+    # with Black Friday 2026-11-27 at 12:45 ET (17:45 UTC) inside its 13:00 ET early close!
+    nyse_nov_2026 = [
+        (2, 20, 45),
+        (3, 20, 45),
+        (4, 20, 45),
+        (5, 20, 45),
+        (6, 20, 45),
+        (9, 20, 45),
+        (10, 20, 45),
+        (11, 20, 45),
+        (12, 20, 45),
+        (13, 20, 45),
+        (16, 20, 45),
+        (17, 20, 45),
+        (18, 20, 45),
+        (19, 20, 45),
+        (20, 20, 45),
+        (23, 20, 45),
+        (24, 20, 45),
+        (25, 20, 45),
+        (27, 17, 45),  # Early close 13:00 ET (18:00 UTC) -> 12:45 ET is real POWER_HOUR
+        (30, 20, 45),
+    ]
+    twenty_fills = [
+        _tca_fill(
+            session_window="POWER_HOUR",
+            decision_ts_utc=datetime(2026, 11, day, hour, minute, tzinfo=UTC),
+        )
+        for day, hour, minute in nyse_nov_2026
+    ]
+    bridge_20 = build_closing_incentive_tca_alert_after_bridge(twenty_fills, min_nyse_sessions=20)
+    assert bridge_20["nyse_session_progress"] == "20/20"
+    assert bridge_20["verified_fills_count"] == 20
+    assert bridge_20["unverified_window_fills_count"] == 0
+    assert bridge_20["optuna_unlock_session_gate_met"] is True
+    assert bridge_20["holdout_rows_opened"] == 0
+
+    # Holiday, weekend, and impossible post-early-close timestamps do NOT earn session credit
+    # or pollute TCA means.
+    non_session_fills = [
+        _tca_fill(session_window=win, decision_ts_utc=ts, fill_price=D("105.00"))
+        for win, ts in (
+            ("AFTER_HOURS", datetime(2026, 11, 26, 20, 45, tzinfo=UTC)),  # Thanksgiving
+            ("AFTER_HOURS", datetime(2026, 11, 28, 20, 45, tzinfo=UTC)),  # Saturday
+            (
+                "POWER_HOUR",
+                datetime(2026, 11, 27, 20, 45, tzinfo=UTC),
+            ),  # 15:45 ET after 13:00 close
+        )
+    ]
+    bridge_ns = build_closing_incentive_tca_alert_after_bridge(
+        non_session_fills, min_nyse_sessions=20
+    )
+    assert bridge_ns["nyse_sessions_observed"] == 0
+    assert bridge_ns["verified_fills_count"] == 0
+    assert bridge_ns["unverified_window_fills_count"] == 3
+    assert bridge_ns["mean_is_bps"] == "0.000000"
+    assert bridge_ns["nyse_session_progress"] == "0/20"
+    assert bridge_ns["optuna_unlock_session_gate_met"] is False
+
+    # Dual UTC+ET sealed holdout firewall across decision, arrival, and fill timestamps:
+    # 2026-10-02 UTC AND 2026-10-16T03:30Z (2026-10-15T23:30 ET).
+    for bad_ts in (
+        datetime(2026, 10, 2, 0, 0, tzinfo=UTC),
+        datetime(2026, 10, 16, 3, 30, tzinfo=UTC),
+    ):
+        with pytest.raises(ValidationError, match="SEALED_HOLDOUT_WINDOW_REJECTED"):
+            _tca_fill(decision_ts_utc=bad_ts)
+    with pytest.raises(ValidationError, match="SEALED_HOLDOUT_WINDOW_REJECTED"):
+        _tca_fill(
+            decision_ts_utc=datetime(2026, 10, 1, 23, 59, tzinfo=UTC),
+            arrival_ts_utc=datetime(2026, 10, 2, 0, 0, tzinfo=UTC),
+            fill_ts_utc=datetime(2026, 10, 2, 0, 1, tzinfo=UTC),
+        )
+    with pytest.raises(ValidationError, match="SEALED_HOLDOUT_WINDOW_REJECTED"):
+        _tca_fill(
+            decision_ts_utc=datetime(2026, 10, 1, 23, 58, tzinfo=UTC),
+            arrival_ts_utc=datetime(2026, 10, 1, 23, 59, tzinfo=UTC),
+            fill_ts_utc=datetime(2026, 10, 2, 0, 0, tzinfo=UTC),
+        )
