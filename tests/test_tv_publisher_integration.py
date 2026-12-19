@@ -1926,7 +1926,8 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
         assert written_daily.current_bar_state == exp_state
         assert written_daily.prior_close_utc == exp_prior_close_utc
 
-    # Negative controls at 2026-12-18 20:15 ET: reject stale weekend date & wrong bar state.
+    # Negative controls at 2026-12-18 20:15 ET:
+    # reject weekend non-trading date & post-close wrong bar state.
     neg_utc = datetime(2026, 12, 18, 20, 15, tzinfo=ny_tz).astimezone(UTC)
     neg_obs = rc.capture_observer_clock_evidence(
         wall_utc=neg_utc.isoformat(timespec="microseconds"),
@@ -1972,6 +1973,45 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
                 calibration_sha256=cal_sha,
                 prepare=p._prepare_publication,
             )
+
+    # Negative control at Christmas 2026-12-25 12:00 ET (prior half-day 2026-12-24 closes 18:00Z,
+    # post_close 22:00Z): reject prior_close_utc after extended session close.
+    xmas_utc = datetime(2026, 12, 25, 12, 0, tzinfo=ny_tz).astimezone(UTC)
+    xmas_obs = rc.capture_observer_clock_evidence(
+        wall_utc=xmas_utc.isoformat(timespec="microseconds"),
+        boot_id="frozen-boot",
+        boottime_ns=1_000_000_000,
+        monotonic_ns=1_000_000_000,
+        clock_resolution_us=1,
+        read_host_clock=False,
+    )
+    xmas_scan_dt, xmas_scan_obs = _shift_clock_back(xmas_obs, 50_000)
+    monkeypatch.setattr(
+        p,
+        "_capture_publication_clock",
+        lambda gates, _obs=xmas_obs: (
+            p.ClockBracket(boottime_before_ns=999_999_990, boottime_after_ns=1_000_000_010),
+            {**_obs, "host_clock_read": True},
+        ),
+    )
+    monkeypatch.setattr(p, "_wall_now", lambda _dt=xmas_utc: _dt)
+    xmas_doc, _ = _build_scan_for_clock(xmas_scan_dt, xmas_scan_obs, session_ref_dt=xmas_utc)
+    bad_prior_close = "2026-12-24T23:00:00+00:00"
+    xmas_d1 = xmas_doc["grand_market_ranking"]["top_candidates"][0]["mtf_bar_slots"]["1D"]
+    xmas_d1["prior_close_utc"] = bad_prior_close
+    xmas_d1["producer_finality"]["prior_close_utc"] = bad_prior_close
+    movers.write_text(json.dumps(xmas_doc), encoding="utf-8")
+    with pytest.raises(ValidationError, match="prior daily close outside its extended session"):
+        p.publish_generation(
+            movers=movers,
+            ranking=None,
+            out=frozen_out,
+            state=frozen_state,
+            release=release,
+            calibration=cal,
+            calibration_sha256=cal_sha,
+            prepare=p._prepare_publication,
+        )
 
     live_scan_clock = rc.capture_observer_clock_evidence(read_host_clock=True)
     live_pub_dt = datetime.fromisoformat(live_scan_clock["wall_utc"])
