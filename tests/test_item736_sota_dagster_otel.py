@@ -615,24 +615,54 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     ):
         assert metric in exporter_fail_expr
     assert "offset 5m" in exporter_fail_expr
-    prom_test_text = (REPO_ROOT / "docker" / "prometheus_genai.test.yml").read_text(
-        encoding="utf-8"
+    prom_tests_doc = yaml.safe_load(
+        (REPO_ROOT / "docker" / "prometheus_genai.test.yml").read_text(encoding="utf-8")
     )
-    for metric in (
+    expected_refusal_metrics = {
         "otelcol_receiver_refused_log_records_total",
         "otelcol_receiver_refused_metric_points_total",
         "otelcol_receiver_refused_spans_total",
         "otelcol_processor_memory_limiter_refused_log_records_total",
         "otelcol_processor_memory_limiter_refused_metric_points_total",
         "otelcol_processor_memory_limiter_refused_spans_total",
+    }
+    expected_exporter_metrics = {
         "otelcol_exporter_send_failed_log_records_total",
         "otelcol_exporter_send_failed_metric_points_total",
         "otelcol_exporter_send_failed_spans_total",
         "otelcol_exporter_enqueue_failed_log_records_total",
         "otelcol_exporter_enqueue_failed_metric_points_total",
         "otelcol_exporter_enqueue_failed_spans_total",
-    ):
-        assert metric in prom_test_text, f"missing promtool test coverage for {metric}"
+    }
+    positive_series_by_alert: dict[str, set[str]] = {
+        "Tier0OtelCollectorMemoryRefusingData": set(),
+        "Tier0OtelCollectorExporterSendFailed": set(),
+    }
+    negative_controls_by_alert: dict[str, int] = {
+        "Tier0OtelCollectorMemoryRefusingData": 0,
+        "Tier0OtelCollectorExporterSendFailed": 0,
+    }
+    for case in prom_tests_doc.get("tests", []):
+        series_names = {
+            str(entry["series"]).split("{", 1)[0].strip() for entry in case.get("input_series", [])
+        }
+        for alert_check in case.get("alert_rule_test", []):
+            aname = str(alert_check.get("alertname", ""))
+            if aname not in positive_series_by_alert:
+                continue
+            exp_alerts = alert_check.get("exp_alerts") or []
+            if exp_alerts:
+                positive_series_by_alert[aname].update(series_names)
+            else:
+                negative_controls_by_alert[aname] += 1
+    assert expected_refusal_metrics.issubset(
+        positive_series_by_alert["Tier0OtelCollectorMemoryRefusingData"]
+    )
+    assert expected_exporter_metrics.issubset(
+        positive_series_by_alert["Tier0OtelCollectorExporterSendFailed"]
+    )
+    assert negative_controls_by_alert["Tier0OtelCollectorMemoryRefusingData"] >= 1
+    assert negative_controls_by_alert["Tier0OtelCollectorExporterSendFailed"] >= 1
     assert "absent(otelcol_process_memory_rss" in str(
         rules_by_alert["Tier0OtelCollectorTelemetryMissing"]["expr"]
     )

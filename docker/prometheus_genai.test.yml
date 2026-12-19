@@ -2469,3 +2469,18 @@ tests:
       - eval_time: 12m
         alertname: Tier0OtelCollectorExporterSendFailed
         exp_alerts: []
+
+  - name: otel collector exporter send-failed scrape-gap recovery does not false-alert
+    interval: 30s
+    input_series:
+      - series: 'up{job="tier0_sota_telemetry"}'
+        values: '1+0x12 0x3 1+0x12'
+      - series: 'otelcol_exporter_send_failed_log_records_total{job="tier0_sota_telemetry",exporter="otlp_http/loki"}'
+        values: '5+0x12 stale _x3 5+0x12'
+    alert_rule_test:
+      - eval_time: 12m30s
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: Tier0OtelCollectorExporterSendFailed
+        exp_alerts: []
