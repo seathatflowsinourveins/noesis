@@ -529,6 +529,7 @@ class CreditPoolSpec(BaseModel):
     pool_floor_usd: str
     monthly_cap_usd: str
     notes: str = Field(min_length=1)
+    shared_credit_member_pool_ids: tuple[str, ...] = ()
 
     @model_validator(mode="after")
     def _validate_pool_fields(self) -> Self:
@@ -1440,8 +1441,10 @@ def load_workload_catalog(catalog_path: Path | None = None) -> WorkloadCatalog:
             raise CatalogValidationError(f"Duplicate pool_id {pool.pool_id!r} in catalog")
         seen_pools.add(pool.pool_id)
 
-    seen_workloads: set[str] = set()
     pools_by_id = {pool.pool_id: pool for pool in catalog.credit_pools}
+    _validate_shared_credit_links(pools_by_id)
+
+    seen_workloads: set[str] = set()
     for workload in catalog.workloads:
         if workload.workload_id in seen_workloads:
             raise CatalogValidationError(
@@ -1766,6 +1769,61 @@ def _project_workload_cost(
     )
 
 
+def _validate_shared_credit_links(pools_by_id: Mapping[str, CreditPoolSpec]) -> None:
+    """Validate optional shared-credit member pool links fail-closed."""
+    for pool in pools_by_id.values():
+        seen_members: set[str] = set()
+        for member_id in pool.shared_credit_member_pool_ids:
+            if member_id == pool.pool_id:
+                raise CatalogValidationError(
+                    f"Pool {pool.pool_id}: shared_credit_member_pool_ids must not self-reference"
+                )
+            if member_id not in pools_by_id:
+                raise CatalogValidationError(
+                    f"Pool {pool.pool_id}: unknown shared_credit_member_pool_id {member_id!r}"
+                )
+            if member_id in seen_members:
+                raise CatalogValidationError(
+                    f"Pool {pool.pool_id}: duplicate shared_credit_member_pool_id {member_id!r}"
+                )
+            seen_members.add(member_id)
+
+
+def _enforce_shared_credit_ceilings(
+    pools_by_id: Mapping[str, CreditPoolSpec],
+    pool_totals: Mapping[str, Decimal],
+) -> None:
+    """Enforce order-independent coupled 31-day ceilings across shared-credit pool members."""
+    _validate_shared_credit_links(pools_by_id)
+    for pool in pools_by_id.values():
+        if not pool.shared_credit_member_pool_ids:
+            continue
+        member_ids = (pool.pool_id, *sorted(pool.shared_credit_member_pool_ids))
+        coupled_daily = sum(
+            (pool_totals.get(pid, Decimal("0")) for pid in member_ids), Decimal("0")
+        )
+        coupled_31d = coupled_daily * Decimal("31")
+        balance = _parse_finite_decimal(
+            pool.credit_balance_usd, name=f"{pool.pool_id}.credit_balance_usd"
+        )
+        floor = _parse_finite_decimal(pool.pool_floor_usd, name=f"{pool.pool_id}.pool_floor_usd")
+        usable_above_floor = balance - floor
+        monthly_cap = _parse_finite_decimal(
+            pool.monthly_cap_usd, name=f"{pool.pool_id}.monthly_cap_usd"
+        )
+        if coupled_31d > usable_above_floor:
+            raise DailyBudgetExceededError(
+                f"Shared credit pool {pool.pool_id} members={list(member_ids)}: "
+                f"projected 31d spend USD {coupled_31d} exceeds usable headroom "
+                f"USD {usable_above_floor} above floor USD {floor}"
+            )
+        if coupled_31d > monthly_cap:
+            raise DailyBudgetExceededError(
+                f"Shared credit pool {pool.pool_id} members={list(member_ids)}: "
+                f"projected 31d spend USD {coupled_31d} exceeds monthly cap USD {monthly_cap}"
+            )
+
+
 def build_utilization_plan(
     *,
     catalog: WorkloadCatalog | None = None,
@@ -1864,6 +1922,8 @@ def build_utilization_plan(
             pool_totals.get(proj.pool_id, Decimal("0")) + proj.daily_projected_usd
         )
         projections.append(proj)
+
+    _enforce_shared_credit_ceilings(pools_by_id, pool_totals)
 
     if (
         balance.remaining_above_floor_usd is not None

@@ -612,11 +612,11 @@ def validate_self_invention_debt_register(
             errors.append(f"unregistered_frozen_debt_in_files:{sorted(unregistered_debt)}")
 
     retired_runners = reg.get("retired_runners")
+    seen_retired: set[str] = set()
     if retired_runners is not None:
         if not isinstance(retired_runners, list):
             errors.append("invalid_retired_runners_list")
         else:
-            seen_retired: set[str] = set()
             for r_idx, r_entry in enumerate(retired_runners):
                 if not isinstance(r_entry, dict):
                     errors.append(f"invalid_retired_runner_entry:{r_idx}")
@@ -636,6 +636,12 @@ def validate_self_invention_debt_register(
                     errors.append(
                         f"retired_runner_invalid_status:{r_rel}:{r_entry.get('status')!r}"
                     )
+                r_loc = r_entry.get("retired_loc")
+                if isinstance(r_loc, bool) or not isinstance(r_loc, int) or r_loc <= 0:
+                    errors.append(f"retired_runner_invalid_loc:{r_rel}:{r_loc!r}")
+                r_lane = r_entry.get("retired_from_lane")
+                if not isinstance(r_lane, str) or not r_lane.strip():
+                    errors.append(f"retired_runner_missing_lane:{r_rel}")
                 if r_rel in seen_paths:
                     errors.append(f"retired_runner_still_in_active_runners:{r_rel}")
                 if r_rel in mapped_files:
@@ -654,11 +660,11 @@ def validate_self_invention_debt_register(
             errors.append(f"invalid_base_debt_ratchet_cap:{base_cap!r}")
         elif ratchet_cap > base_cap:
             errors.append(f"debt_ratchet_cap_regressed_vs_base:{ratchet_cap}>{base_cap}")
+        base_paths: set[str] = set()
         base_runners = base_debt_register.get("runners")
         if not isinstance(base_runners, list):
             errors.append("invalid_base_debt_runners")
         else:
-            base_paths: set[str] = set()
             for base_idx, base_entry in enumerate(base_runners):
                 if (
                     not isinstance(base_entry, dict)
@@ -671,6 +677,34 @@ def validate_self_invention_debt_register(
             reintroduced = sorted(seen_paths - base_paths)
             if reintroduced:
                 errors.append(f"debt_runner_reintroduced_vs_base:{reintroduced}")
+        base_retired_raw = base_debt_register.get("retired_runners", [])
+        if not isinstance(base_retired_raw, list):
+            errors.append("invalid_base_debt_retired_runners")
+        else:
+            base_retired_paths: set[str] = set()
+            for br_idx, br_entry in enumerate(base_retired_raw):
+                if (
+                    not isinstance(br_entry, dict)
+                    or not isinstance(br_entry.get("path"), str)
+                    or not br_entry["path"].strip()
+                ):
+                    errors.append(f"invalid_base_debt_retired_runner_entry:{br_idx}")
+                    continue
+                base_retired_paths.add(br_entry["path"])
+            dropped_retired = sorted(base_retired_paths - seen_retired)
+            if dropped_retired:
+                errors.append(f"retired_runner_history_dropped:{dropped_retired}")
+            if isinstance(base_runners, list):
+                newly_retired = seen_retired - base_retired_paths
+                removed_active = base_paths - seen_paths
+                fictitious_retired = sorted(newly_retired - removed_active)
+                if fictitious_retired:
+                    errors.append(f"retired_runner_not_in_base_active:{fictitious_retired}")
+                unrecorded_removed = sorted(removed_active - newly_retired)
+                if unrecorded_removed:
+                    errors.append(
+                        f"removed_active_runner_missing_retirement_record:{unrecorded_removed}"
+                    )
 
     if runners:
         missing_primary = sorted(REQUIRED_DEBT_REPLACEMENT_TARGETS - primary_targets)
@@ -1453,6 +1487,61 @@ def test_w63_negative_debt_register_cap_overflow_and_new_unmapped_runner_fail_ga
     _require(
         f"unregistered_frozen_debt_in_files:['{extra_debt_path}']" in errs_extra_debt,
         str(errs_extra_debt),
+    )
+
+    # 8. W115 P2-1: fictitious retired runner, invalid retired_loc, missing lane, dropped history.
+    doc_fictitious = copy.deepcopy(base_doc)
+    doc_fictitious["self_invention_debt_register"]["retired_runners"].append(
+        {
+            "path": "evals/never_registered.py",
+            "adr": "ADR-0055",
+            "status": "retired_deleted",
+            "retired_from_lane": "eval_and_durable_agent",
+            "retired_loc": -1,
+        }
+    )
+    errs_fict = validate_self_invention_debt_register(
+        doc_fictitious,
+        REPO_ROOT,
+        valid_adrs,
+        base_debt_register=copy.deepcopy(base_doc["self_invention_debt_register"]),
+        require_base=True,
+    )
+    _require(
+        "retired_runner_not_in_base_active:['evals/never_registered.py']" in errs_fict,
+        str(errs_fict),
+    )
+    _require(
+        "retired_runner_invalid_loc:evals/never_registered.py:-1" in errs_fict,
+        str(errs_fict),
+    )
+    for bad_loc in (0, True):
+        doc_bad_loc = copy.deepcopy(base_doc)
+        doc_bad_loc["self_invention_debt_register"]["retired_runners"][0]["retired_loc"] = bad_loc
+        errs_bad_loc = validate_self_invention_debt_register(doc_bad_loc, REPO_ROOT, valid_adrs)
+        _require(
+            f"retired_runner_invalid_loc:{retired_router}:{bad_loc!r}" in errs_bad_loc,
+            str(errs_bad_loc),
+        )
+    doc_no_lane = copy.deepcopy(base_doc)
+    doc_no_lane["self_invention_debt_register"]["retired_runners"][0].pop("retired_from_lane")
+    errs_no_lane = validate_self_invention_debt_register(doc_no_lane, REPO_ROOT, valid_adrs)
+    _require(
+        f"retired_runner_missing_lane:{retired_router}" in errs_no_lane,
+        str(errs_no_lane),
+    )
+    doc_dropped = copy.deepcopy(base_doc)
+    doc_dropped["self_invention_debt_register"]["retired_runners"] = []
+    errs_dropped = validate_self_invention_debt_register(
+        doc_dropped,
+        REPO_ROOT,
+        valid_adrs,
+        base_debt_register=copy.deepcopy(base_doc["self_invention_debt_register"]),
+        require_base=True,
+    )
+    _require(
+        f"retired_runner_history_dropped:['{retired_router}']" in errs_dropped,
+        str(errs_dropped),
     )
 
 

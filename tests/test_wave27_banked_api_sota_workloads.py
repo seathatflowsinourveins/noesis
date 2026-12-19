@@ -1533,3 +1533,126 @@ print("OK")
     )
     assert api_res.returncode == 0, f"stdout={api_res.stdout!r}\nstderr={api_res.stderr!r}"
     assert api_res.stdout.strip() == "OK"
+
+
+def test_w115_p2_shared_credit_ceiling_fails_closed_in_both_orders(tmp_path: Path) -> None:
+    """Migrated shared-credit negative control: both workload orders reject joint over-commit."""
+    cat = planner.load_workload_catalog()
+    # Select two distinct Google workloads whose individual 31-day projections each fit
+    # inside a shared $100 usable headroom, while their combined 31-day spend exceeds $100.
+    wl_a = next(
+        w
+        for w in cat.workloads
+        if w.provider == "google" and w.workload_id == "w27-promptfoo-trading-regression-google"
+    )
+    wl_b = next(
+        w
+        for w in cat.workloads
+        if w.provider == "google" and w.workload_id == "w27-dspy-rubric-calibration-google"
+    )
+    # Use a gateway/primary pool coupled to a direct/member pool.
+    gateway_pool = next(p for p in cat.credit_pools if p.pool_id == "WSL-G01")
+    member_pool = next(p for p in cat.credit_pools if p.pool_id == "WSL-G02")
+    wl_direct = wl_a.model_copy(
+        update={
+            "pool_id": member_pool.pool_id,
+            "workload_id": "w115-shared-direct",
+        }
+    )
+    wl_gateway = wl_b.model_copy(
+        update={
+            "pool_id": gateway_pool.pool_id,
+            "workload_id": "w115-shared-gateway",
+        }
+    )
+    cost_a = planner._project_workload_cost(
+        wl_direct,
+        daily_budget_cap_usd=Decimal("20.00"),
+        prior_daily_spend_usd=Decimal("0"),
+        isolated_env_policy={},
+    ).daily_projected_usd * Decimal("31")
+    cost_b = planner._project_workload_cost(
+        wl_gateway,
+        daily_budget_cap_usd=Decimal("20.00"),
+        prior_daily_spend_usd=Decimal("0"),
+        isolated_env_policy={},
+    ).daily_projected_usd * Decimal("31")
+    assert cost_a > Decimal("0") and cost_b > Decimal("0")
+    # Shared usable allowance sits strictly between max(cost_a, cost_b) and cost_a + cost_b.
+    shared_usable = max(cost_a, cost_b) + (min(cost_a, cost_b) / Decimal("2"))
+    shared_usable = shared_usable.quantize(Decimal("0.01"))
+    assert cost_a <= shared_usable and cost_b <= shared_usable
+    assert cost_a + cost_b > shared_usable
+    tight_balance = str(shared_usable + BANKED_API_POOL_FLOOR_USD)
+    tight_cap = str(shared_usable + Decimal("10.00"))
+    updated_pools = []
+    for p in cat.credit_pools:
+        if p.pool_id == gateway_pool.pool_id:
+            updated_pools.append(
+                p.model_copy(
+                    update={
+                        "credit_balance_usd": tight_balance,
+                        "monthly_cap_usd": tight_cap,
+                        "shared_credit_member_pool_ids": (member_pool.pool_id,),
+                    }
+                )
+            )
+        elif p.pool_id == member_pool.pool_id:
+            updated_pools.append(
+                p.model_copy(
+                    update={
+                        "credit_balance_usd": tight_balance,
+                        "monthly_cap_usd": tight_cap,
+                    }
+                )
+            )
+        else:
+            updated_pools.append(p)
+
+    # Order 1: direct first, gateway second -> fails closed!
+    cat_direct_first = cat.model_copy(
+        update={
+            "credit_pools": tuple(updated_pools),
+            "workloads": (wl_direct, wl_gateway),
+        }
+    )
+    with pytest.raises(DailyBudgetExceededError, match="Shared credit pool WSL-G01"):
+        planner.build_utilization_plan(
+            catalog=cat_direct_first,
+            daily_budget_usd=Decimal("20.00"),
+            env=_clean_env(tmp_path),
+        )
+
+    # Order 2: gateway first, direct second -> ALSO fails closed!
+    cat_gateway_first = cat.model_copy(
+        update={
+            "credit_pools": tuple(updated_pools),
+            "workloads": (wl_gateway, wl_direct),
+        }
+    )
+    with pytest.raises(DailyBudgetExceededError, match="Shared credit pool WSL-G01"):
+        planner.build_utilization_plan(
+            catalog=cat_gateway_first,
+            daily_budget_usd=Decimal("20.00"),
+            env=_clean_env(tmp_path),
+        )
+
+    # Self-reference and unknown member links fail closed.
+    bad_self = {
+        p.pool_id: p.model_copy(update={"shared_credit_member_pool_ids": (p.pool_id,)})
+        if p.pool_id == "WSL-G01"
+        else p
+        for p in cat.credit_pools
+    }
+    with pytest.raises(planner.CatalogValidationError, match="must not self-reference"):
+        planner._validate_shared_credit_links(bad_self)
+    bad_unknown = {
+        p.pool_id: p.model_copy(update={"shared_credit_member_pool_ids": ("WSL-G99",)})
+        if p.pool_id == "WSL-G01"
+        else p
+        for p in cat.credit_pools
+    }
+    with pytest.raises(
+        planner.CatalogValidationError, match="unknown shared_credit_member_pool_id"
+    ):
+        planner._validate_shared_credit_links(bad_unknown)

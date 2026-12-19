@@ -1805,6 +1805,7 @@ retirement_plan = "Freeze at 2,235 LOC in [self_invention_debt_register]; use na
 path = "evals/sota_frameworks_power_router.py"
 adr = "ADR-0055"
 status = "retired_deleted"
+retired_from_lane = "eval_and_durable_agent"
 retired_date = "2026-12-19"
 retired_loc = 5296
 replacement_targets = ["cheaper-inference/OmniRoute", "maximhq/bifrost", "pydantic"]

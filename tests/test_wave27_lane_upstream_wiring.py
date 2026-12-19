@@ -374,9 +374,31 @@ def test_negative_control_rejects_floor_neutering_and_schema_hardening_bypasses(
     assert mapped_new.file_to_lanes["scripts/sota_upstream_convergence_gate.py"] == [
         "harness_agentic_loop"
     ]
-    retired_router = resolve_lanes_for_files(["evals/sota_frameworks_power_router.py"])
-    assert retired_router.unmapped_critical_files == ("evals/sota_frameworks_power_router.py",)
-    assert retired_router.clean_merge_eligible is False
+    # Verified deletion of retired runner preserves owning-lane review coverage,
+    # whereas a resurrected file on disk stays unmapped and fails closed.
+    deleted_router = resolve_lanes_for_files(["evals/sota_frameworks_power_router.py"])
+    assert deleted_router.file_to_lanes["evals/sota_frameworks_power_router.py"] == [
+        "eval_and_durable_agent"
+    ]
+    assert deleted_router.unmapped_critical_files == ()
+    assert deleted_router.clean_merge_eligible is True
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as td:
+        fake_root = Path(td)
+        (fake_root / "upstream-map.toml").write_text(
+            (Path(__file__).resolve().parents[1] / "upstream-map.toml").read_text(encoding="utf-8"),
+            encoding="utf-8",
+        )
+        resurrected = fake_root / "evals/sota_frameworks_power_router.py"
+        resurrected.parent.mkdir(parents=True, exist_ok=True)
+        resurrected.write_text("# resurrected monolith\n", encoding="utf-8")
+        retired_router = resolve_lanes_for_files(
+            ["evals/sota_frameworks_power_router.py"], repo_root=fake_root
+        )
+        assert retired_router.unmapped_critical_files == ("evals/sota_frameworks_power_router.py",)
+        assert retired_router.clean_merge_eligible is False
 
     # Omitting critical prefixes like scripts/ is rejected.
     no_scripts = copy.deepcopy(raw)
