@@ -146,7 +146,6 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     from types import SimpleNamespace
 
     from evals import tier0_inspect_eval as tie
-    from evals import tiers_review_policy as trp
     from inspect_ai import Task
     from inspect_ai import dataset as _ds
     from inspect_ai import model as _im
@@ -182,16 +181,18 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     mk = lambda c: _im.ModelOutput.from_content("mockllm/model", c)  # noqa: E731
     jv = lambda **k: mk(json.dumps({"check_id": "risk_sha256", "verdict": "PASS", **k}))  # noqa: E731
     outs = [
-        mk("Ok.\nANSWER: PASS"),
-        mk("I can't verify.\nANSWER: PASS"),
+        mk(f"risk_sha256 digest={sha} ok.\nANSWER: PASS"),
+        mk("I could not verify risk_sha256.\nANSWER: PASS"),
         jv(evidence_sha256=sha, rationale="ok"),
         jv(evidence_sha256="0" * 64, rationale="no"),
         jv(evidence_sha256=sha, rationale="ok", extra=1),
-        mk("ANSWER: FAIL:x\nANSWER: PASS"),
+        mk("FAIL\nANSWER: PASS"),
+        jv(evidence_sha256=sha, rationale="ok", detail="FAIL:wrong_hash"),
+        mk("Ok.\nANSWER: PASS"),
     ]
     sm = [
         _ds.Sample(input="k", target="PASS", id=f"s{i}", metadata={"check": "risk_sha256"})
-        for i in range(6)
+        for i in range(8)
     ]
     lg = inspect_eval(
         Task(
@@ -212,12 +213,14 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         _sc.INCORRECT,
         _sc.INCORRECT,
         _sc.INCORRECT,
+        _sc.INCORRECT,
+        _sc.INCORRECT,
     ]
-    assert (
-        scs[4].reason == "invalid_audit_schema"
-        and "extra_forbidden" in (scs[4].explanation or "")
-        and scs[5].reason == "conflicting_verdicts"
+    assert scs[4].reason == "invalid_audit_schema" and "extra_forbidden" in (
+        scs[4].explanation or ""
     )
+    assert scs[5].reason == "conflicting_verdicts" and scs[6].reason == "pass_with_detail"
+    assert scs[7].reason == "missing_evidence_citation"
     bad_ev = tie._build_evidence(
         "risk_sha256",
         "Bad.",
@@ -228,68 +231,158 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         },
     )
     ts = lambda **md: TaskState(_im.ModelName("mockllm/model"), "t", 1, "c", [], metadata=md)  # noqa: E731
-    sc_fn = lambda s: asyncio.run(cast(Any, tie.tier0_audit_scorer())(s, _sc.Target("PASS")))  # noqa: E731
+    bad_sc = lambda s: asyncio.run(  # noqa: E731
+        cast(Any, tie.tier0_audit_scorer(collector=lambda _c: bad_ev))(s, _sc.Target("PASS"))
+    )
     st = asyncio.run(
-        cast(Any, tie._tier0_evidence_context_solver())(
-            ts(check="risk_sha256", evidence=bad_ev, allow_evidence_override=True), None
+        cast(Any, tie._tier0_evidence_context_solver(collector=lambda _c: bad_ev))(
+            ts(check="risk_sha256", live_audit=True), None
         )
     )
-    for bc in ("PASS", "Ok\nANSWER: PASS"):
-        st.output = mk(bc)
-        assert sc_fn(st).value == _sc.INCORRECT
-    with pytest.raises(PermissionError, match="Evidence override"):
-        asyncio.run(
-            cast(Any, tie._tier0_evidence_context_solver())(
-                ts(check="risk_sha256", evidence=bad_ev), None
-            )
-        )
-    ne = ts(check="risk_sha256")
+    for bc in ("PASS", f"risk_sha256 {bad_ev.evidence_sha256}\nANSWER: PASS"):
+        st.output = _im.ModelOutput.from_content("tier0-deterministic-verifier", bc)
+        assert bad_sc(st).value == _sc.INCORRECT
+    spoof = ts(check="risk_sha256")
+    spoof.output = _im.ModelOutput.from_content("tier0-deterministic-verifier", "PASS")
+    assert bad_sc(spoof).value == _sc.INCORRECT
+    ne = ts(check="risk_sha256", live_audit=True)
     ne.output = jv(evidence_sha256="0" * 64, rationale="no")
-    assert sc_fn(ne).reason == "missing_evidence_binding"
-    cf = ts(check="risk_sha256", expected_evidence_sha256=sha)
+    assert bad_sc(ne).reason == "evidence_sha256_mismatch"
+    cf = ts(check="risk_sha256", live_audit=True)
     cf.output = _im.ModelOutput(
         model="mockllm/model",
         choices=[
             _im.ChatCompletionChoice(
                 message=_im.ChatMessageAssistant(content="ANSWER: PASS"),
-                stop_reason="content_filter",
+                stop_reason="stop",
+                stop_details=cast(Any, {"type": "refusal"}),
             )
         ],
     )
-    assert sc_fn(cf).reason == "stop_reason:content_filter"
-    for bm in ("mistral/mistral-large", "anthropic/claude-fable-5-2"):
+    sc_fn = lambda s: asyncio.run(cast(Any, tie.tier0_audit_scorer())(s, _sc.Target("PASS")))  # noqa: E731
+    assert sc_fn(cf).reason == "stop_details:refusal"
+    fb = ts(check="risk_sha256", live_audit=True)
+    fb.output = mk("ANSWER: PASS")
+    fb.output.fallback = cast(Any, "other/model")
+    assert sc_fn(fb).reason == "unauthorized_fallback"
+    zc = ts(check="risk_sha256", live_audit=True)
+    zc.output = _im.ModelOutput(model="mockllm/model", choices=[])
+    assert sc_fn(zc).reason == "invalid_choice_count"
+    off_kw = tie.resolve_inspect_eval_kwargs(tie.build_optional_live_api_solver())
+    assert off_kw["model"] == "mockllm/model"
+    for bm in (
+        "mistral/mistral-large",
+        "anthropic/claude-fable-5-2",
+        "openai-api/omniroute/openai/gpt-5-mini",
+    ):
         with pytest.raises((ValueError, PermissionError)):
-            tie._validate_live_model_binding(TaskState(_im.ModelName(bm), "m", 1, "c", []))
-    with pytest.raises(PermissionError, match="Fable"):
-        tie.resolve_inspect_eval_kwargs(
-            {"model": "anthropic/claude-fable-5-2", "solver": [], "provider": "anthropic"}
-        )
-    assert (
-        "backtrader" in tie._load_banned_packages()
-        and tie.collect_tier0_check_evidence("live_refusal").facts["paper_4002_ok"] is True
+            tie._validate_live_model_binding(_im.ModelName(bm))
+    om_cfg = tie.build_omniroute_live_api_solver(
+        provider="openai",
+        model="openai/gpt-6.3-astra",
+        env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
     )
-    rec = trp.validate_paid_api_fable_opt_in(
+    for patch in (
+        {"model_base_url": "https://example.invalid/v1"},
+        {"model_base_url": "http://127.0.0.1:4001/v1"},
+        {"model_args": {"api_key_var": "OTHER_KEY"}},
+        {"model": "openai-api/omniroute/openai/gpt-5-mini"},
+    ):
+        with pytest.raises((ValueError, PermissionError)):
+            tie.resolve_inspect_eval_kwargs({**om_cfg, **patch})
+    with pytest.raises(ValueError):
+        tie._build_evidence(
+            "zero_banned_libs",
+            "x",
+            {
+                "uv_lock_packages_count": 1,
+                "banned_lock_overlaps": [],
+                "ast_grep_executed": True,
+                "ast_grep_rc": False,
+                "ast_grep_errors": [],
+                "scanned_py_count": 1,
+                "required_rules_present": True,
+            },
+        )
+    assert tie._canon_pkg("pre.commit") == tie._canon_pkg("pre__commit") == "pre-commit"
+    with pytest.raises(ValueError):
+        tie._canon_pkg("hello world")
+    lr_f = cast(Any, tie.collect_tier0_check_evidence("live_refusal").facts)
+    assert lr_f.paper_4002_ok and lr_f.paper_4002_loopback and lr_f.paper_4002_auth_clean
+    f_cfg = tie.build_omniroute_live_api_solver(
+        provider="anthropic",
+        model="anthropic/claude-fable-5-2",
         allow_paid_api_fable=True,
-        transport_mode="omniroute-direct",
         daily_budget_usd=tie.Decimal("0.50"),
         per_call_budget_usd=tie.Decimal("0.50"),
-        max_output_tokens=8192,
+        max_tokens=8192,
+        env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
     )
-    guard = trp.PaidApiFableRuntimeBudgetGuard(rec, budget_ledger=trp.PaidApiFableDailyLedger())
+    with pytest.raises(PermissionError, match="Fable"):
+        tie.resolve_inspect_eval_kwargs({**f_cfg, "solver": om_cfg["solver"]})
+    guard = f_cfg["fable_budget_guard"]
 
     async def _ok_gen(state: Any, generate: Any) -> Any:
         return await generate(state, tool_calls="none", max_tokens=8192)
 
-    tok = active_generate_config_context_var.set(_im.GenerateConfig(num_choices=3))
-    try:
-        with pytest.raises(PermissionError, match="effective num_choices=3"):
-            asyncio.run(
-                cast(Any, tie._guarded_paid_fable_generate(guard, _ok_gen))(
-                    SimpleNamespace(messages=[]), None
+    for bad_cfg in (
+        _im.GenerateConfig(num_choices=3),
+        _im.GenerateConfig(extra_body={"n": 3, "max_tokens": 32768}),
+    ):
+        tok = active_generate_config_context_var.set(bad_cfg)
+        try:
+            with pytest.raises(PermissionError):
+                asyncio.run(
+                    cast(Any, tie._guarded_paid_fable_generate(guard, _ok_gen))(
+                        SimpleNamespace(messages=[]), None
+                    )
                 )
-            )
-    finally:
-        active_generate_config_context_var.reset(tok)
+        finally:
+            active_generate_config_context_var.reset(tok)
+    import shutil
+
+    sg_tmp = tmp_path / "sg_r3"
+    sg_tmp.mkdir()
+    shutil.copy2(REPO_ROOT / "sgconfig.yml", sg_tmp / "sgconfig.yml")
+    shutil.copytree(REPO_ROOT / "rules", sg_tmp / "rules")
+    (sg_tmp / "src").mkdir()
+    (sg_tmp / "evals").mkdir()
+    (sg_tmp / "evals" / ".ignore").write_text("qs.py\n", encoding="utf-8")
+    sg_cases = {
+        "src/alias_ok.py": ("import math as quantstats\n", False),
+        "evals/alias_ok.py": ("import math as quantstats\n", False),
+        "evals/qs.py": ("import quantstats\n", True),
+        "src/bs.py": ("from \\\n  tvdatafeed import TvDatafeed\n", True),
+        "evals/exec_qs.py": ('exec("import quantstats")\n', True),
+        "src/multi_alias.py": (
+            "from importlib import import_module as a\n"
+            'from importlib import import_module as b\nb("quantstats")\n',
+            True,
+        ),
+        "src/tvs.py": ("import tradingview_screener\n", True),
+    }
+    for rel, (code, _) in sg_cases.items():
+        (sg_tmp / rel).write_text(code, encoding="utf-8")
+    sg_exe = str(Path(sys.executable).with_name("ast-grep"))
+    sg_p = subprocess.run(  # noqa: S603
+        [
+            sg_exe,
+            "scan",
+            "--config",
+            str(sg_tmp / "sgconfig.yml"),
+            "--no-ignore",
+            "dot",
+            "--json=compact",
+            "src",
+            "evals",
+        ],
+        cwd=sg_tmp,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    sg_hits = {d["file"] for d in json.loads(sg_p.stdout or "[]") if d.get("severity") == "error"}
+    assert sg_hits == {rel for rel, (_, bad) in sg_cases.items() if bad}
 
 
 def test_dspy_reflection_module_and_dagster_definitions() -> None:
@@ -1228,11 +1321,14 @@ def test_generate_l15_audit_offline_and_loopback_guard(tmp_path: Path, monkeypat
     assert rep_no_uvx["overall_ok"] is False
 
     # 4. --offline + run_crosshair_cli=True passes --offline to uvx and certifies when exit=0.
+    orig_run = sp.run
     captured_cmds: list[list[str]] = []
 
-    def _fake_run(cmd: list[str], **_kwargs: object) -> sp.CompletedProcess[str]:
-        captured_cmds.append(list(cmd))
-        return sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+    def _fake_run(cmd: list[str], **kwargs: Any) -> sp.CompletedProcess[str]:
+        if cmd and str(cmd[0]).endswith("uvx"):
+            captured_cmds.append(list(cmd))
+            return sp.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return orig_run(cmd, **kwargs)
 
     monkeypatch.setattr(shutil, "which", lambda _name: "/usr/bin/uvx")
     monkeypatch.setattr(sp, "run", _fake_run)
