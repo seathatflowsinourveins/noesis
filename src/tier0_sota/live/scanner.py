@@ -836,15 +836,15 @@ def _is_non_transient_node(node: BaseException, *, root: BaseException | None = 
             status = _http_exc_status_code(node)
             return status is not None and not (status == 429 or 500 <= status <= 599)
         return True
-    if isinstance(node, (TimeoutError, ConnectionError)):
+    if isinstance(node, (TimeoutError, subprocess.TimeoutExpired, ConnectionError)):
         status = _http_exc_status_code(node)
         return status is not None and not (status == 429 or 500 <= status <= 599)
-    return not (node is root and isinstance(node, ValueError))
+    return True
 
 
 def _is_timeout_node(node: BaseException) -> bool:
     """Return True if ``node`` itself represents a genuine stdlib/requests/urllib3 timeout."""
-    if isinstance(node, TimeoutError):
+    if isinstance(node, (TimeoutError, subprocess.TimeoutExpired)):
         return True
     mro = type(node).__mro__
     if any(
@@ -873,9 +873,19 @@ def _is_genuine_transient_node(node: BaseException) -> bool:
     )
 
 
+def _is_pure_timeout_chain(exc: BaseException) -> bool:
+    """Return True iff ``exc``'s chain is a pure timeout with 0 HTTP status or permanent causes."""
+    chain = _iter_exception_chain(exc)
+    if any(
+        _http_exc_status_code(node) is not None or _is_non_transient_node(node) for node in chain
+    ):
+        return False
+    return any(_is_timeout_node(node) for node in chain)
+
+
 def _has_non_transient_cause(exc: BaseException) -> bool:
     """Return True if ``exc`` or its explicit cause/arg/reason chain carries a permanent error."""
-    return any(_is_non_transient_node(node, root=exc) for node in _iter_exception_chain(exc))
+    return any(_is_non_transient_node(node) for node in _iter_exception_chain(exc))
 
 
 def _is_transient_trf_error(exc: BaseException) -> bool:
@@ -938,15 +948,9 @@ class ObserverCycle:
         self.request_timeout_cap: float | None = None
 
     def _record_failure(self, exc: RequestException) -> None:
-        is_perm = not _is_transient_trf_error(exc)
-        is_auth = _http_exc_status_code(exc) in (401, 403)
+        new_rank = _worker_error_rank(exc)
         with self._failure_lock:
-            if self.failure is None:
-                self.failure = exc
-                return
-            cur_perm = not _is_transient_trf_error(self.failure)
-            cur_auth = _http_exc_status_code(self.failure) in (401, 403)
-            if (is_auth and not cur_auth) or (is_perm and not cur_perm):
+            if self.failure is None or new_rank < _worker_error_rank(self.failure):
                 self.failure = exc
 
     def remaining(self) -> float:
@@ -970,7 +974,7 @@ class ObserverCycle:
             self.status[name] = "ok"
             return result
         except Exception as exc:
-            self.status[name] = "timeout" if isinstance(exc, Timeout) else "unavailable"
+            self.status[name] = "timeout" if _is_pure_timeout_chain(exc) else "unavailable"
             raise
         except BaseException:
             self.status[name] = "unavailable"
@@ -1063,6 +1067,16 @@ def _transient_status_response(resp_obj: Any) -> Any | None:
     return None
 
 
+def _wrap_urllib3_body_error(exc: Exception, request: Any) -> RequestException | None:
+    """Translate raw ``urllib3`` body-read exceptions into ``Timeout`` or ``RequestException``."""
+    mro = type(exc).__mro__
+    if not any(cls.__module__.startswith("urllib3.") for cls in mro):
+        return None
+    if isinstance(exc, TimeoutError) or any("TimeoutError" in cls.__name__ for cls in mro):
+        return Timeout("Observer response body timed out", request=request)
+    return RequestException(exc, request=request)
+
+
 class ObserverDeadlineHTTPAdapter(HTTPAdapter):
     def __init__(self, cycle: ObserverCycle, session: Any = None) -> None:
         super().__init__(max_retries=0)
@@ -1120,59 +1134,62 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                     perm_exc = exc
                     self.cycle._record_failure(perm_exc)
             elif not stream and not getattr(response, "_content_consumed", False):
-                if callable(getattr(response, "iter_content", None)):
+                raw = getattr(response, "raw", None)
+                raw_read1 = getattr(raw, "read1", None)
+                if callable(raw_read1) and getattr(raw, "_fp", None) is not None:
+                    sock = getattr(getattr(raw, "_connection", None), "sock", None)
                     chunks: list[bytes] = []
-                    for chunk in response.iter_content(chunk_size=16384):
-                        if time.monotonic() >= self.cycle.deadline:
-                            raise Timeout("Observer stage deadline expired")
-                        if chunk:
-                            chunks.append(chunk)
-                        if time.monotonic() >= self.cycle.deadline:
-                            raise Timeout("Observer stage deadline expired")
+                    try:
+                        while True:
+                            rem_body = self.cycle.deadline - time.monotonic()
+                            if rem_body <= 0:
+                                raise Timeout("Observer stage deadline expired")
+                            if sock is not None and callable(getattr(sock, "settimeout", None)):
+                                with contextlib.suppress(OSError):
+                                    sock.settimeout(max(0.005, min(read, rem_body)))
+                            chunk = raw_read1(16384, decode_content=True)
+                            if chunk:
+                                chunks.append(chunk)
+                            if time.monotonic() >= self.cycle.deadline:
+                                raise Timeout("Observer stage deadline expired")
+                            is_closed = getattr(raw, "isclosed", None)
+                            if not chunk and (not callable(is_closed) or is_closed()):
+                                break
+                    except Exception as body_exc:
+                        if isinstance(body_exc, RequestException):
+                            raise
+                        wrapped = _wrap_urllib3_body_error(body_exc, request)
+                        if wrapped is not None:
+                            raise wrapped from body_exc
+                        raise
                     response._content = b"".join(chunks)
                     response._content_consumed = True
+                    release_conn = getattr(raw, "release_conn", None)
+                    if callable(release_conn):
+                        with contextlib.suppress(Exception):
+                            release_conn()
                 else:
                     _ = response.content
         except RequestException as exc:
-            # Requests wraps body/connect timeouts in ConnectionError(ReadTimeoutError) or Timeout.
+            # Requests wraps body/connect/retry timeouts across __cause__, .args, and .reason.
             # Never reclassify SSLError, ChunkedEncodingError, or unrelated __context__ errors.
-            if _is_transient_trf_error(exc):
-                timeout_hit = isinstance(exc, Timeout)
-                if not timeout_hit:
-                    candidates: list[BaseException] = []
-                    if exc.__cause__ is not None:
-                        candidates.append(exc.__cause__)
-                    candidates.extend(arg for arg in exc.args if isinstance(arg, BaseException))
-                    seen_ids: set[int] = set()
-                    while candidates:
-                        cur = candidates.pop(0)
-                        if id(cur) in seen_ids:
-                            continue
-                        seen_ids.add(id(cur))
-                        if isinstance(cur, TimeoutError) or (
-                            "TimeoutError" in type(cur).__name__
-                            and type(cur).__module__.startswith("urllib3.")
-                        ):
-                            timeout_hit = True
-                            break
-                        if cur.__cause__ is not None:
-                            candidates.append(cur.__cause__)
-                        candidates.extend(arg for arg in cur.args if isinstance(arg, BaseException))
-                if timeout_hit:
-                    msg = (
-                        "Observer stage deadline expired"
-                        if time.monotonic() >= self.cycle.deadline
-                        else "Observer response body timed out"
-                    )
-                    preserve_resp = _transient_status_response(
-                        getattr(exc, "response", None) or response
-                    )
-                    if response is not None and preserve_resp is None:
-                        with contextlib.suppress(Exception):
-                            response.close()
-                    to_exc = Timeout(msg, response=preserve_resp, request=request)
-                    self.cycle._record_failure(to_exc)
-                    raise to_exc from exc
+            if _is_transient_trf_error(exc) and any(
+                _is_timeout_node(node) for node in _iter_exception_chain(exc)
+            ):
+                msg = (
+                    "Observer stage deadline expired"
+                    if time.monotonic() >= self.cycle.deadline
+                    else "Observer response body timed out"
+                )
+                preserve_resp = _transient_status_response(
+                    getattr(exc, "response", None) or response
+                )
+                if response is not None and preserve_resp is None:
+                    with contextlib.suppress(Exception):
+                        response.close()
+                to_exc = Timeout(msg, response=preserve_resp, request=request)
+                self.cycle._record_failure(to_exc)
+                raise to_exc from exc
             if response is not None:
                 with contextlib.suppress(Exception):
                     response.close()
@@ -9384,11 +9401,9 @@ class ExtremeMoverScanner:
             with obs._failure_lock:
                 latched_failure = obs.failure
             if not _is_transient_trf_error(exc):
-                if (
-                    latched_failure is not None
-                    and _http_exc_status_code(latched_failure) in (401, 403)
-                    and _http_exc_status_code(exc) not in (401, 403)
-                ):
+                if latched_failure is not None and _worker_error_rank(
+                    latched_failure
+                ) < _worker_error_rank(exc):
                     raise latched_failure from exc
                 raise
             if latched_failure is not None and not _is_transient_trf_error(latched_failure):
@@ -9401,7 +9416,7 @@ class ExtremeMoverScanner:
                 with obs._failure_lock:
                     if obs.failure is None or _is_transient_trf_error(obs.failure):
                         obs.failure = None
-            obs.status["trf"] = "timeout" if _is_timeout_node(exc) else "unavailable"
+            obs.status["trf"] = "timeout" if _is_pure_timeout_chain(exc) else "unavailable"
             logging.getLogger(__name__).warning(
                 "Scanner TRF enrichment degraded (%s: %s); preserving required SIP bars",
                 type(exc).__name__,

@@ -89,7 +89,7 @@ from tier0_sota.live.scanner import (
     _http_exc_status_code,
     _is_genuine_transient_node,
     _is_non_transient_node,
-    _is_timeout_node,
+    _is_pure_timeout_chain,
     _iter_exception_chain,
     build_live_lane_preset_bundle,
 )
@@ -1499,8 +1499,18 @@ def _http_status_code(exc: BaseException) -> int | None:
 
 
 def _is_http_404_error(exc: BaseException) -> bool:
-    """Return True when ``exc`` represents an HTTP 404 from alpaca-py or observer transport."""
-    return _http_status_code(exc) == 404
+    """Return True when ``exc`` is an HTTP 404 with zero conflicting/permanent inner causes."""
+    if _http_status_code(exc) != 404:
+        return False
+    for node in _iter_exception_chain(exc):
+        if node is exc:
+            continue
+        node_code = _http_exc_status_code(node)
+        if node_code is not None and node_code != 404:
+            return False
+        if node_code is None and _is_non_transient_node(node):
+            return False
+    return True
 
 
 def _is_fail_closed_auth_error(exc: BaseException) -> bool:
@@ -1510,17 +1520,12 @@ def _is_fail_closed_auth_error(exc: BaseException) -> bool:
 
 def _has_permanent_reconcile_cause(exc: BaseException) -> bool:
     """Return True if ``exc`` or its explicit cause/arg/reason chain holds a permanent failure."""
-    return any(_is_non_transient_node(node, root=exc) for node in _iter_exception_chain(exc))
+    return any(_is_non_transient_node(node) for node in _iter_exception_chain(exc))
 
 
 def _is_reconcile_timeout_error(exc: BaseException) -> bool:
     """Return True only for pure observer/requests/urllib3 timeouts (no HTTP status/cause)."""
-    chain = _iter_exception_chain(exc)
-    if any(
-        _http_exc_status_code(node) is not None or _is_non_transient_node(node) for node in chain
-    ):
-        return False
-    return any(_is_timeout_node(node) for node in chain)
+    return _is_pure_timeout_chain(exc)
 
 
 def _is_transient_reconcile_chain(exc: BaseException) -> bool:
@@ -1543,10 +1548,12 @@ def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> boo
 
 def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
     """Return True when a best-effort reconcile fault may defer without aborting observe."""
-    if _is_fail_closed_auth_error(exc) or _has_permanent_reconcile_cause(exc):
+    if _is_fail_closed_auth_error(exc):
         return False
     if isinstance(exc, ValueError) and not isinstance(exc, ObserverRequestException):
-        return "causal quote" in str(exc)
+        return "causal quote" in str(exc) and not any(
+            _is_non_transient_node(node) for node in _iter_exception_chain(exc) if node is not exc
+        )
     return _is_transient_reconcile_chain(exc)
 
 
@@ -3153,6 +3160,8 @@ def _adjudicate_one_parked_fill(
         if getattr(context, "is_repeg", False) and owner_cid is not None:
             return "owned_recorded", f"{_OWNER_CID_DETAIL_PREFIX}{owner_cid}"
     except ValueError as exc:
+        if _is_fail_closed_auth_error(exc):
+            raise
         return "left_parked_value_error", str(exc)[:240]
     except (duckdb.IntegrityError, duckdb.DataError) as exc:
         return "left_parked_integrity_error", f"{type(exc).__name__}: {exc}"[:240]
@@ -3160,7 +3169,7 @@ def _adjudicate_one_parked_fill(
         if _is_transient_broker_error(exc):
             return "left_parked_transient", str(exc)[:240]
         if _is_fail_closed_auth_error(exc) or any(
-            _is_non_transient_node(node, root=exc) and _http_exc_status_code(node) is None
+            _is_non_transient_node(node) and _http_exc_status_code(node) is None
             for node in _iter_exception_chain(exc)
         ):
             raise
@@ -5717,6 +5726,33 @@ def _drain_backlogged_lanes_under_deadline(
     return faulted_accts
 
 
+def _publish_lane_statuses_with_parity(
+    lane_entries: Sequence[tuple[str, AlpacaPaperLane, bool]],
+    pending_status: Mapping[str, dict[str, Any]],
+    *,
+    pass2_faulted: Collection[str],
+    shared_data: Any,
+    inventory_checks: dict[str, dict[str, Any]] | None,
+    deferred_status_writes: dict[str, dict[str, Any]] | None,
+) -> None:
+    """Stamp post-reconcile inventory parity (never stale pre-reconcile) and publish status."""
+    for acct, lane, faulted_pass1 in lane_entries:
+        status_kwargs = dict(pending_status[acct])
+        if _lane_has_flat_anchor(lane) and not faulted_pass1 and acct not in pass2_faulted:
+            post_positions = _read_live_positions_for_parity(lane, shared_data)
+            status_kwargs["inventory_parity"] = _observe_lane_inventory_parity(
+                lane,
+                post_positions,
+                checked_at=datetime.now(UTC),
+                inventory_checks=inventory_checks,
+            )
+        if deferred_status_writes is not None:
+            deferred_status_writes[acct] = status_kwargs
+        else:
+            lane.write_status(**status_kwargs)
+            export_ui_snapshot(lane)
+
+
 def _try_refresh_accounts_from_execution_manifests(
     farm: PaperFarmCoordinator,
     now: datetime,
@@ -5868,24 +5904,14 @@ def _try_refresh_accounts_from_execution_manifests(
         # result (never exposing an intermediate ``not_checked`` status on disk). When the caller
         # supplies ``deferred_status_writes`` (``run_cycle``), defer disk writes until matched
         # back-to-back publication with the performance manifest under one shared generation id.
-        for acct, lane in lane_items:
-            kwargs = dict(pending_status_kwargs[acct])
-            if (
-                _lane_has_flat_anchor(lane)
-                and acct not in exec_handled_faults
-                and acct not in pass2_faulted
-            ):
-                kwargs["inventory_parity"] = _observe_lane_inventory_parity(
-                    lane,
-                    _read_live_positions_for_parity(lane, shared_data),
-                    checked_at=datetime.now(UTC),
-                    inventory_checks=inventory_checks,
-                )
-            if deferred_status_writes is not None:
-                deferred_status_writes[acct] = kwargs
-            else:
-                lane.write_status(**kwargs)
-                export_ui_snapshot(lane)
+        _publish_lane_statuses_with_parity(
+            [(acct, lane, acct in exec_handled_faults) for acct, lane in lane_items],
+            pending_status_kwargs,
+            pass2_faulted=pass2_faulted,
+            shared_data=shared_data,
+            inventory_checks=inventory_checks,
+            deferred_status_writes=deferred_status_writes,
+        )
     farm.symbol_lock.reconcile(owners)
     return active_by_acct
 
@@ -5965,7 +5991,6 @@ def refresh_accounts(
             snapshots = list(pool.map(_fetch_lane_broker_snapshot, lanes_list))
     else:
         snapshots = [_fetch_lane_broker_snapshot(lane) for lane in lanes_list]
-    snapshots_read_at = datetime.now(UTC)
 
     ids = set()
     inventory = {}
@@ -6076,30 +6101,21 @@ def refresh_accounts(
             reconcile_deadline=reconcile_deadline,
             refresh_tca_on_fills=True,
         )
-        for acct, (lane, positions, reconcile_handled_fault) in direct_parity_inputs.items():
-            status_kwargs = dict(direct_pending_status[acct])
-            parity_positions: Any = positions
-            parity_checked_at = snapshots_read_at
-            if (
-                _lane_has_flat_anchor(lane)
-                and not reconcile_handled_fault
-                and acct not in pass2_faulted
-            ):
-                post_reconcile_positions = _read_live_positions_for_parity(lane, shared_data)
-                if post_reconcile_positions is not None:
-                    parity_positions = post_reconcile_positions
-                    parity_checked_at = datetime.now(UTC)
-            status_kwargs["inventory_parity"] = _observe_lane_inventory_parity(
-                lane,
-                parity_positions,
-                checked_at=parity_checked_at,
-                inventory_checks=inventory_checks,
-            )
-            if deferred_status_writes is not None:
-                deferred_status_writes[acct] = status_kwargs
-            else:
-                lane.write_status(**status_kwargs)
-                export_ui_snapshot(lane)
+        _publish_lane_statuses_with_parity(
+            [
+                (acct, lane, reconcile_handled_fault)
+                for acct, (
+                    lane,
+                    _positions,
+                    reconcile_handled_fault,
+                ) in direct_parity_inputs.items()
+            ],
+            direct_pending_status,
+            pass2_faulted=pass2_faulted,
+            shared_data=shared_data,
+            inventory_checks=inventory_checks,
+            deferred_status_writes=deferred_status_writes,
+        )
     farm.symbol_lock.reconcile(owners)
     if raw_snapshots is not None:
         raw_snapshots.update(

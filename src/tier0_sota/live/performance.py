@@ -2848,10 +2848,22 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
             if key_s and val_s:
                 reasons_by_pos[key_s] = val_s
     coverage = _read_json_safe(manifest_dir / "lossless_coverage_manifest.json")
+    raw_cov_eh = coverage.get("entry_hold")
+    cov_eh = raw_cov_eh if isinstance(raw_cov_eh, Mapping) else {}
     if not positions and isinstance(coverage.get("entry_hold_positions"), list):
         positions = [str(p).strip() for p in coverage["entry_hold_positions"] if str(p).strip()]
+    if not positions and isinstance(cov_eh.get("positions"), list):
+        positions = [str(p).strip() for p in cov_eh["positions"] if str(p).strip()]
+    raw_cov_reasons = cov_eh.get("unprotected_reasons")
+    if isinstance(raw_cov_reasons, Mapping):
+        for k, v in raw_cov_reasons.items():
+            key_s = str(k).strip()
+            val_s = str(v).strip() if v is not None else ""
+            if key_s and val_s and key_s not in reasons_by_pos:
+                reasons_by_pos[key_s] = val_s
     pos_set = set(positions)
     table = coverage.get("share_protection_table")
+    has_unprotected_row = False
     if isinstance(table, list):
         for row in table:
             if not isinstance(row, Mapping):
@@ -2859,9 +2871,18 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
             key_s = (
                 f"{str(row.get('account') or '').strip()}:{str(row.get('symbol') or '').strip()}"
             )
+            unprot_shares = int(row.get("unprotected_shares_count") or 0)
+            raw_r = row.get("unprotected_reason") or row.get("owner_criterion_held_transition")
+            row_unprotected = unprot_shares > 0 or bool(
+                raw_r is not None and str(raw_r).strip() and row.get("unprotected_reason")
+            )
+            if row_unprotected:
+                has_unprotected_row = True
+                if key_s != ":" and key_s not in pos_set:
+                    positions.append(key_s)
+                    pos_set.add(key_s)
             if pos_set and key_s not in pos_set:
                 continue
-            raw_r = row.get("unprotected_reason") or row.get("owner_criterion_held_transition")
             if raw_r is not None and str(raw_r).strip() and key_s not in reasons_by_pos:
                 reasons_by_pos[key_s] = str(raw_r).strip()
     unique_reasons = sorted(set(reasons_by_pos.values()))
@@ -2870,15 +2891,38 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
         if len(unique_reasons) == 1
         else (", ".join(unique_reasons) if unique_reasons else None)
     )
+    worker_explicitly_clear = bool(worker) and "held" in eh and eh.get("held") is False
+    cov_active_hold = bool(cov_eh.get("held") is True or bool(positions) or has_unprotected_row)
+
+    def _opt_utc(raw_ts: Any) -> datetime | None:
+        if not isinstance(raw_ts, str) or not raw_ts.strip():
+            return None
+        try:
+            dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return dt.replace(tzinfo=UTC) if dt.tzinfo is None else dt.astimezone(UTC)
+
+    if worker_explicitly_clear and cov_active_hold:
+        # Respect newer explicit worker clearance when worker status post-dates coverage;
+        # otherwise surface active coverage gap when worker status is missing/stale.
+        worker_dt = _opt_utc(worker.get("generated_at_utc"))
+        cov_dt = _opt_utc(coverage.get("generated_at_utc"))
+        use_cov = worker_dt is None or (cov_dt is not None and cov_dt > worker_dt)
+        held = use_cov
+    else:
+        held = bool(eh.get("held") is True or cov_active_hold)
     return {
-        "held": bool(eh.get("held") is True),
-        "cause": eh.get("cause"),
-        "since_utc": eh.get("since_utc"),
+        "held": held,
+        "cause": eh.get("cause") or cov_eh.get("cause") or ("PROTECTION_GAP" if held else None),
+        "since_utc": eh.get("since_utc") or cov_eh.get("since_utc"),
         "positions": positions,
         "unprotected_reason": summary_reason,
         "unprotected_reasons": dict(sorted(reasons_by_pos.items())),
-        "holds_total": int(eh.get("holds_total") or 0),
-        "last_cleared_utc": eh.get("last_cleared_utc"),
+        "holds_total": int(
+            eh.get("holds_total") or cov_eh.get("holds_total") or (1 if held else 0)
+        ),
+        "last_cleared_utc": eh.get("last_cleared_utc") or cov_eh.get("last_cleared_utc"),
     }
 
 

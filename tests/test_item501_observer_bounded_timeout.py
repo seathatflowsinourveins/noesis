@@ -27,6 +27,7 @@ from requests.exceptions import (
     InvalidURL,
     JSONDecodeError,
     ReadTimeout,
+    RetryError,
     SSLError,
     Timeout,
 )
@@ -1200,7 +1201,7 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     assert scanner._worker_error_rank(api_503_from_perm) == 2
     assert not runner._is_deferrable_reconcile_error(api_503_from_perm)
 
-    # R15-P2-2: Trickle-chunk response past obs.deadline aborts mid-stream without blocking.
+    # R15-P2-2 & R16-P1-3: Sustained continuous trickle aborts promptly at obs.deadline.
     obs_trickle = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
     sess_trickle = Session()
     sess_trickle.trust_env = False
@@ -1209,13 +1210,17 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
 
     def _trickle_sender() -> None:
         with p_tr:
-            p_tr.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcde")
-            time.sleep(0.25)
-            with contextlib.suppress(OSError):
-                p_tr.sendall(b"fghij")
+            p_tr.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 20\r\n\r\n")
+            for _ in range(20):
+                time.sleep(0.15)
+                try:
+                    p_tr.sendall(b"x")
+                except OSError:
+                    break
 
     t_tr = threading.Thread(target=_trickle_sender, daemon=True)
     t_tr.start()
+    trickle_t0 = time.monotonic()
     with (
         r_tr,
         patch("urllib3.connection.HTTPConnection._new_conn", lambda _conn: r_tr),
@@ -1223,10 +1228,47 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     ):
         obs_trickle.call(
             "sip",
-            0.12,
+            0.35,
             lambda: sess_trickle.get("http://data.alpaca.markets/v2/stocks/trades?symbols=NVDA"),
         )
+    assert time.monotonic() - trickle_t0 < 1.0
     t_tr.join(timeout=1.0)
+
+    # R16-P2-1: TRF RetryError(MaxRetryError(reason=ConnectTimeoutError)) marks status=timeout.
+    obs_retry_trf = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sc_retry_trf = scanner.ExtremeMoverScanner(
+        observer=obs_retry_trf,
+        pin_symbols=("NVDA",),
+        data_client=SimpleNamespace(get_stock_trades=lambda *_a, **_k: {}),
+    )
+    retry_reason_exc = RetryError(
+        _fake_u3(
+            "MaxRetryError",
+            "retries exhausted",
+            reason=_fake_u3("ConnectTimeoutError", "connect timed out"),
+        )
+    )
+    with (
+        patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars),
+        patch.object(
+            scanner.ExtremeMoverScanner, "_fetch_trf_window", side_effect=retry_reason_exc
+        ),
+    ):
+        obs_retry_trf.call(
+            "sip", 5.0, lambda: sc_retry_trf._enrich_sip(["NVDA"], datetime.now(UTC))
+        )
+    assert obs_retry_trf.status["trf"] == "timeout"
+
+    # R16-P2-2: Shared failure latch prioritizes 401/403 (even wrapped) over 422 in any order.
+    obs_latch = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    err_422_latch = HTTPError("422", response=resp_bars_422)
+    err_403_wrapped = RequestsConnectionError("auth denial")
+    err_403_wrapped.__cause__ = HTTPError("403", response=resp_403_inner)
+    obs_latch._record_failure(err_422_latch)
+    obs_latch._record_failure(err_403_wrapped)
+    assert obs_latch.failure is err_403_wrapped
+    obs_latch._record_failure(err_422_latch)
+    assert obs_latch.failure is err_403_wrapped
 
 
 if __name__ == "__main__":

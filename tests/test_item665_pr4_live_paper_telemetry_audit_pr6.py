@@ -4337,6 +4337,41 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         pa1_503 = json.loads(pa1.status_path.read_text())
         assert pa1_503["reconcile_status"] == "FAILING"
         assert pa1_503["reconcile_cycle_deferred_by_deadline"] is False
+        assert pa1_503["inventory_parity_ok"] is False
+
+        # R16-P1-4: Direct refresh_accounts fails parity closed when post-reconcile read is None.
+        parity_reads.clear()
+        pa1.counters["reconcile_faults"] = 0
+        pass_calls["ALPACA_PA1"] = 0
+        cycle_unreadable = ObserverCycle(now, time.monotonic(), [])
+        for client in brokers.values():
+            cycle_unreadable.mount(client)
+        cycle_unreadable.mount(shared_data)
+        cycle = cycle_unreadable
+        with monkeypatch.context() as mp_unread:
+            mp_unread.setattr(
+                runner,
+                "_reconcile_lane_observation",
+                lambda *_a, **_k: (True, None, 0, False, None),
+            )
+            cycle_unreadable.call(
+                "account_refresh",
+                runner._ACCOUNT_REFRESH_STAGE_TIMEOUT_SECS,
+                lambda: runner.refresh_accounts(
+                    farm,
+                    now,
+                    "RTH",
+                    publish=True,
+                    data_client=shared_data,
+                    record_fuse=False,
+                    reconcile_timeout_secs=3.0,
+                ),
+            )
+        assert parity_reads == ["ALPACA_PA1"]
+        pa1_unreadable = json.loads(pa1.status_path.read_text())
+        assert pa1_unreadable["reconcile_status"] == "OK"
+        assert pa1_unreadable["inventory_parity_ok"] is False
+        assert pa1_unreadable["inventory_parity_reason"] == "live_positions_unreadable"
 
         # Pass 2 returned reconciliation fault (parked_fault) also skips post-reconcile parity read.
         parity_reads.clear()
@@ -5196,6 +5231,77 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
     assert not runner._is_deferrable_reconcile_error(api_503_403)
     assert not runner._is_deferrable_markout_error(api_503_403)
     assert not runner._is_transient_broker_error(api_503_403)
+
+    # R16-P1-1 & P1-2: Conflicting 404->403 & ValueError->401/ReadTimeout chains fail closed.
+    err_404_from_403 = _make_http_error(404)
+    err_404_from_403.__cause__ = _make_http_error(403)
+    api_404_from_403 = APIError('{"message":"not found"}', http_error=err_404_from_403)
+    assert not runner._is_http_404_error(api_404_from_403)
+    assert runner._is_http_404_error(
+        APIError('{"message":"not found"}', http_error=_make_http_error(404))
+    )
+
+    val_from_read = ValueError("invalid BB quote schema")
+    val_from_read.__cause__ = requests.exceptions.ReadTimeout("timed out")
+    assert not runner._is_deferrable_markout_error(val_from_read)
+    assert not runner._is_deferrable_reconcile_error(val_from_read)
+    assert not runner._is_transient_broker_error(val_from_read)
+
+    val_from_401 = ValueError("bad value after 401")
+    val_from_401.__cause__ = _make_http_error(401)
+    assert runner._is_fail_closed_auth_error(val_from_401)
+
+    # End-to-end reconcile_fills raises on APIError(404 from 403) instead of advancing cursor.
+    _assert_pass2_wrapped_perm_raises(
+        "404_from_403", _MidPagePermBroker(api_404_from_403), api_404_from_403
+    )
+
+    # End-to-end parked-fill adjudication raises on ValueError(from 401) instead of parking.
+    park401_dir = tmp_path / "parked_val_from_401"
+    park401_dir.mkdir()
+    _seed_healthy_paper_farm(park401_dir)
+    park401_fill = {
+        "id": "20261208161500::exec-val401",
+        "order_id": "ord-val401",
+        "symbol": "NVDA",
+        "side": "buy",
+        "qty": "1",
+        "price": "120.00",
+        "transaction_time": now.isoformat(),
+    }
+    pa_p401 = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=SimpleNamespace(
+            get=lambda *_a, **_k: [park401_fill],
+            get_order_by_id=lambda *_a, **_k: (_ for _ in ()).throw(val_from_401),
+        ),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=park401_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    with runner.open_bounded_duckdb(pa_p401.duckdb_path) as con_p401:
+        runner.ensure_parked_fills_table(con_p401)
+        runner._park_reconcile_fill(
+            con_p401,
+            lane_account="ALPACA_PA1",
+            fill=park401_fill,
+            order=None,
+            reason="unresolved_fill",
+            details={"reason": "test"},
+        )
+    with pytest.raises(ValueError, match="bad value after 401"):
+        runner._adjudicate_parked_fills_locked(
+            pa_p401,
+            shared_data,
+            audit_ref="test-val401",
+            max_rows=10,
+            max_lookups=10,
+            deadline_mono=time.monotonic() + 10.0,
+            execution_ids=None,
+            now_utc=now,
+            dry_run=False,
+        )
 
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(

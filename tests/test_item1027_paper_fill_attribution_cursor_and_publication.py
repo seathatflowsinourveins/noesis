@@ -1112,6 +1112,38 @@ def test_performance_manifest_surfaces_entry_hold_positions_and_unprotected_reas
     assert manifest["entry_hold"]["unprotected_reasons"] == {"ALPACA_PA1:NVDA": "NO_WORKING_STOP"}
     assert manifest["unprotected_reason"] == "NO_WORKING_STOP"
 
+    # R16-P1-5: Active protection gap in coverage surfaces held=True even without worker status.
+    (tmp_path / "paper_farm_execution_status.json").unlink()
+    (tmp_path / "lossless_coverage_manifest.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now.isoformat(),
+                "entry_hold_positions": ["ALPACA_PA3:BB"],
+                "share_protection_table": [
+                    {
+                        "account": "ALPACA_PA3",
+                        "symbol": "BB",
+                        "unprotected_shares_count": 5,
+                        "unprotected_reason": "NO_WORKING_STOP",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    manifest_missing_worker = agg.aggregate(
+        accounts=(PA1, PA2, PA3),
+        output_path=tmp_path / "paper_farm_live_performance_manifest.json",
+        finos_output_path=tmp_path / "finos_paper_farm_performance.json",
+        now_utc=now,
+    )
+    assert manifest_missing_worker["entry_hold"]["held"] is True
+    assert manifest_missing_worker["entry_hold"]["cause"] == "PROTECTION_GAP"
+    assert manifest_missing_worker["entry_hold"]["positions"] == ["ALPACA_PA3:BB"]
+    assert manifest_missing_worker["entry_hold"]["unprotected_reason"] == "NO_WORKING_STOP"
+    assert manifest_missing_worker["entry_hold_positions"] == ["ALPACA_PA3:BB"]
+    assert manifest_missing_worker["unprotected_reason"] == "NO_WORKING_STOP"
+
 
 def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
     record_path = tmp_path / "entry_hold_records.jsonl"
