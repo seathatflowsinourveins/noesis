@@ -1801,19 +1801,88 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
     monkeypatch.setattr(rc, "verify_release_code_digest", lambda release_dir=None: (digest, None))
 
     frozen_expectations = (
-        ((2026, 12, 18, 20, 15), "2026-12-18", "2026-12-17", "CLOSED"),
-        ((2026, 12, 19, 12, 0), None, "2026-12-18", "UNAVAILABLE"),
-        ((2026, 12, 20, 12, 0), None, "2026-12-18", "UNAVAILABLE"),
-        ((2026, 12, 20, 20, 15), "2026-12-21", "2026-12-18", "PENDING"),
-        ((2026, 12, 21, 10, 0), "2026-12-21", "2026-12-18", "PENDING"),
-        ((2026, 12, 24, 20, 15), "2026-12-24", "2026-12-23", "CLOSED"),
-        ((2026, 12, 25, 12, 0), None, "2026-12-24", "UNAVAILABLE"),
+        (
+            (2026, 7, 15, 14, 0),
+            "2026-07-15",
+            "2026-07-14",
+            "PENDING",
+            "2026-07-14T20:00:00+00:00",
+        ),
+        (
+            (2026, 12, 18, 20, 15),
+            "2026-12-18",
+            "2026-12-17",
+            "CLOSED",
+            "2026-12-17T21:00:00+00:00",
+        ),
+        (
+            (2026, 12, 19, 12, 0),
+            None,
+            "2026-12-18",
+            "UNAVAILABLE",
+            "2026-12-18T21:00:00+00:00",
+        ),
+        (
+            (2026, 12, 20, 12, 0),
+            None,
+            "2026-12-18",
+            "UNAVAILABLE",
+            "2026-12-18T21:00:00+00:00",
+        ),
+        (
+            (2026, 12, 20, 20, 15),
+            "2026-12-21",
+            "2026-12-18",
+            "PENDING",
+            "2026-12-18T21:00:00+00:00",
+        ),
+        (
+            (2026, 12, 21, 10, 0),
+            "2026-12-21",
+            "2026-12-18",
+            "PENDING",
+            "2026-12-18T21:00:00+00:00",
+        ),
+        (
+            (2026, 12, 21, 20, 15),
+            "2026-12-22",
+            "2026-12-21",
+            "PENDING",
+            "2026-12-21T21:00:00+00:00",
+        ),
+        (
+            (2026, 12, 22, 2, 0),
+            "2026-12-22",
+            "2026-12-21",
+            "PENDING",
+            "2026-12-21T21:00:00+00:00",
+        ),
+        (
+            (2026, 12, 24, 20, 15),
+            "2026-12-24",
+            "2026-12-23",
+            "CLOSED",
+            "2026-12-23T21:00:00+00:00",
+        ),
+        (
+            (2026, 12, 25, 12, 0),
+            None,
+            "2026-12-24",
+            "UNAVAILABLE",
+            "2026-12-24T18:00:00+00:00",
+        ),
     )
     frozen_out = tmp_path / "frozen_out"
     frozen_state = tmp_path / "frozen_state"
     frozen_out.mkdir(mode=0o700)
     frozen_state.mkdir(mode=0o700)
-    for (y, m, d, hh, mm), exp_cur, exp_prior, exp_state in frozen_expectations:
+    for (
+        (y, m, d, hh, mm),
+        exp_cur,
+        exp_prior,
+        exp_state,
+        exp_prior_close_utc,
+    ) in frozen_expectations:
         frozen_utc = datetime(y, m, d, hh, mm, tzinfo=ny_tz).astimezone(UTC)
         frozen_obs = rc.capture_observer_clock_evidence(
             wall_utc=frozen_utc.isoformat(timespec="microseconds"),
@@ -1855,6 +1924,54 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
         assert written_daily.current_session_date == exp_cur
         assert written_daily.prior_session_date == exp_prior
         assert written_daily.current_bar_state == exp_state
+        assert written_daily.prior_close_utc == exp_prior_close_utc
+
+    # Negative controls at 2026-12-18 20:15 ET: reject stale weekend date & wrong bar state.
+    neg_utc = datetime(2026, 12, 18, 20, 15, tzinfo=ny_tz).astimezone(UTC)
+    neg_obs = rc.capture_observer_clock_evidence(
+        wall_utc=neg_utc.isoformat(timespec="microseconds"),
+        boot_id="frozen-boot",
+        boottime_ns=1_000_000_000,
+        monotonic_ns=1_000_000_000,
+        clock_resolution_us=1,
+        read_host_clock=False,
+    )
+    neg_scan_dt, neg_scan_obs = _shift_clock_back(neg_obs, 50_000)
+    monkeypatch.setattr(
+        p,
+        "_capture_publication_clock",
+        lambda gates, _obs=neg_obs: (
+            p.ClockBracket(boottime_before_ns=999_999_990, boottime_after_ns=1_000_000_010),
+            {**_obs, "host_clock_read": True},
+        ),
+    )
+    monkeypatch.setattr(p, "_wall_now", lambda _dt=neg_utc: _dt)
+    from pydantic import ValidationError
+
+    for bad_field, bad_value, err_match in (
+        ("current_session_date", "2026-12-19", "invalid daily session order"),
+        (
+            "current_bar_state",
+            "PENDING",
+            "daily current session disagrees with publication instant",
+        ),
+    ):
+        neg_doc, _ = _build_scan_for_clock(neg_scan_dt, neg_scan_obs, session_ref_dt=neg_utc)
+        neg_doc["grand_market_ranking"]["top_candidates"][0]["mtf_bar_slots"]["1D"][bad_field] = (
+            bad_value
+        )
+        movers.write_text(json.dumps(neg_doc), encoding="utf-8")
+        with pytest.raises(ValidationError, match=err_match):
+            p.publish_generation(
+                movers=movers,
+                ranking=None,
+                out=frozen_out,
+                state=frozen_state,
+                release=release,
+                calibration=cal,
+                calibration_sha256=cal_sha,
+                prepare=p._prepare_publication,
+            )
 
     live_scan_clock = rc.capture_observer_clock_evidence(read_host_clock=True)
     live_pub_dt = datetime.fromisoformat(live_scan_clock["wall_utc"])
