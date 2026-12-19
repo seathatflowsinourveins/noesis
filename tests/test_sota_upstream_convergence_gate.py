@@ -886,6 +886,61 @@ def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
     )
     assert direct_ok.returncode == 0, direct_ok.stdout + direct_ok.stderr
 
+    # 6d. Stricter defaultMode (omitted/"default") passes with enforced sandbox, while
+    # sandbox fail-open / disabled / unsandboxed flags still fail closed even without bypass.
+    strict_ok = _build_clean_repo(tmp_path / "hidden_claude_strict_ok", with_ast_grep_rules=True)
+    _write(
+        strict_ok / ".claude" / "settings.json",
+        json.dumps(
+            {
+                "permissions": {"deny": ["Read(.env)"], "ask": []},
+                "sandbox": {
+                    "enabled": True,
+                    "failIfUnavailable": True,
+                    "allowUnsandboxedCommands": False,
+                    "autoAllowBashIfSandboxed": True,
+                },
+            },
+            indent=2,
+        ),
+    )
+    rc_strict_ok = gate.main(
+        ["--repo-root", str(strict_ok), "--as-of-date", "2026-12-16", "--json"]
+    )
+    assert rc_strict_ok == 0
+    assert json.loads(capsys.readouterr().out)["total_findings"] == 0
+
+    strict_bad = _build_clean_repo(tmp_path / "hidden_claude_strict_bad", with_ast_grep_rules=True)
+    _write(
+        strict_bad / ".claude" / "settings.json",
+        json.dumps(
+            {
+                "permissions": {"defaultMode": "default", "deny": ["Read(.env)"], "ask": []},
+                "sandbox": {
+                    "enabled": False,
+                    "failIfUnavailable": False,
+                    "allowUnsandboxedCommands": True,
+                },
+            },
+            indent=2,
+        ),
+    )
+    rc_strict_bad = gate.main(
+        ["--repo-root", str(strict_bad), "--as-of-date", "2026-12-16", "--report-only", "--json"]
+    )
+    assert rc_strict_bad == 2
+    rec_strict_bad = json.loads(capsys.readouterr().out)
+    strict_bad_rules = {
+        f["evidence"].get("rule_id")
+        for f in rec_strict_bad["checks"]["review_and_safety_invariants"]["findings"]
+        if f["path"] == ".claude/settings.json"
+    }
+    assert {
+        "no-claude-sandbox-fail-open-json",
+        "no-claude-unsandboxed-commands-json",
+        "no-claude-sandbox-disabled-json",
+    }.issubset(strict_bad_rules)
+
 
 def test_both_safety_manifests_required_and_review_fence_checked(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -1007,17 +1062,56 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
     assert meta["ast_grep_safety_scan"] == {"ran": True, "hits": 0}
     assert all(status == "present" for status in meta["review_file_statuses"].values())
 
-    claude_cfg = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
+    claude_raw = (REPO_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8")
+    assert "/Users/" not in claude_raw
+    claude_cfg = json.loads(claude_raw)
+    assert "hooks" not in claude_cfg
     perms = claude_cfg["permissions"]
-    assert perms["defaultMode"] == "bypassPermissions"
+    assert perms.get("defaultMode") in (None, "default", "plan", "acceptEdits", "bypassPermissions")
     assert perms["ask"] == []
     deny_list = perms["deny"]
     assert isinstance(deny_list, list) and all(isinstance(d, str) and d.strip() for d in deny_list)
     deny_rules = set(deny_list)
-    assert len(deny_list) == len(deny_rules) == 59
-    assert {
+    assert len(deny_list) == len(deny_rules) == 86
+    expected_section5_mcp_denies = {
+        "mcp__codebase-memory__delete_project",
+        "mcp__codebase-memory__index_repository",
+        "mcp__codebase-memory__ingest_traces",
+        "mcp__codebase-memory__manage_adr",
+        "mcp__xerj__xerj_autoindex_remove",
+        "mcp__xerj__xerj_brain_link",
+        "mcp__xerj__xerj_brain_unlink",
+        "mcp__xerj__xerj_corpus_feedback",
+        "mcp__xerj__xerj_field_report",
+        "mcp__xerj__xerj_hub_ask",
+        "mcp__xerj__xerj_hub_def",
+        "mcp__xerj__xerj_hybrid_search",
+        "mcp__xerj__xerj_memory_store",
+        "mcp__xerj__xerj_search",
+        "mcp__xerj__xerj_sources",
+        "mcp__nautilus-engine__stage_semi_auto_order_preset",
+    }
+    expected_control_file_denies = {
         "Edit(src/tier0_sota/risk.py)",
         "Write(src/tier0_sota/risk.py)",
+        "Edit(/.claude/settings*.json)",
+        "Write(/.claude/settings*.json)",
+        "Edit(/.claude/hooks/**)",
+        "Write(/.claude/hooks/**)",
+        "Edit(/.claude/mcp-lanes/**)",
+        "Write(/.claude/mcp-lanes/**)",
+        "Edit(/.mcp.json)",
+        "Write(/.mcp.json)",
+        "Edit(/.codex/config.toml)",
+        "Write(/.codex/config.toml)",
+        "Edit(/.gemini/settings.json)",
+        "Write(/.gemini/settings.json)",
+        "Edit(/rules/**)",
+        "Write(/rules/**)",
+        "Edit(//**/.claude/settings.json)",
+        "Write(//**/.claude/settings.json)",
+    }
+    assert {
         "Bash(git * --hard*)",
         "Bash(git checkout -- *)",
         "Bash(git stash drop *)",
@@ -1025,11 +1119,10 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
         "Bash(git restore *)",
         "Bash(gh pr merge *)",
         "Bash(gh api *merge*)",
-        "Edit(/.claude/settings*.json)",
-        "Write(/.claude/settings*.json)",
-        "Edit(/.claude/hooks/**)",
-        "Write(/.claude/hooks/**)",
+        *expected_section5_mcp_denies,
+        *expected_control_file_denies,
     }.issubset(deny_rules)
+    assert not any("~/" in entry for entry in expected_control_file_denies)
     sandbox = claude_cfg["sandbox"]
     assert sandbox["enabled"] is True
     assert sandbox["failIfUnavailable"] is True
