@@ -5680,10 +5680,10 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     (manifests / "prewall_h111_falsification_dossier.json").unlink()
 
     # c) P1-07 DuckDB row isolation rejects ALPACA_LIVE1 inside paper_lane_pa1.duckdb
-    import duckdb as _ddb
+    import duckdb
 
     pa1_db = manifests / "paper_lane_pa1.duckdb"
-    with _ddb.connect(str(pa1_db)) as _con:
+    with duckdb.connect(str(pa1_db)) as _con:
         _con.execute(
             "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, side VARCHAR, "
             "session VARCHAR, protective_stop_mode VARCHAR, filled_qty DOUBLE, "
@@ -5796,7 +5796,7 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
     assert fb_row["mean_is_bps"] is None
 
     # f) P1-02 blank account + LV1_LOSSLESS_TRAIL in DuckDB rejected; P1-06 IBKR total mismatch
-    with _ddb.connect(str(pa1_db)) as _con:
+    with duckdb.connect(str(pa1_db)) as _con:
         _con.execute(
             "CREATE TABLE paper_tca_fills (account VARCHAR, account_alias VARCHAR, "
             "lane_id VARCHAR, symbol VARCHAR, side VARCHAR, session VARCHAR, "
@@ -6239,6 +6239,302 @@ def _assert_w87_pr523_p1_isolation_provenance_protection_and_optuna_gates(
             "records": pend_recs,
         }
     )
+
+    # Round 8 P1/P2 regressions (no new node IDs):
+    # R8 P1-01: Cached leaderboard rejects LIVE flags & LIVE rows
+    live_cache_p = manifests / "after_alert_performance_live_rank_manifest.json"
+    live_cache_p.write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.after-alert-performance-live-rank.v1",
+                "generated_at_utc": _RTH.isoformat(),
+                "mode": "prospective_paper",
+                "environment": "LIVE",
+                "paper_only": False,
+                "live_execution_enabled": False,
+                "order_eligible": False,
+                "rows": [
+                    {
+                        "symbol": "LIVEONLY",
+                        "account": "ALPACA_LIVE1",
+                        "equity": 42.0,
+                        "order_eligible": True,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert not any(
+        r.get("account") == "ALPACA_LIVE1"
+        for r in client.get("/tier0/finos-live-after-alert-rank").json()["rowData"]
+    )
+    live_cache_p.unlink()
+
+    # R8 P1-02 & P2-01 & P2-03: symlink watcher & intermediate symlink & 5-pillar overlap
+    sym_target = live_dir / "sym_watch_target.json"
+    sym_target.write_text("{}", encoding="utf-8")
+    sym_watch = manifests / "after_alert_performance_live_rank_manifest.json"
+    sym_watch.symlink_to(sym_target)
+    assert main._files_content_signature((sym_watch,))[0].startswith("UNSAFE:")
+    sym_watch.unlink()
+    sym_dir = manifests / "tv_sota_pack"
+    if sym_dir.exists() and not sym_dir.is_symlink():
+        import shutil as _sh
+
+        _sh.rmtree(sym_dir)
+    real_tv = manifests / "_real_tv_pack"
+    real_tv.mkdir(exist_ok=True)
+    (real_tv / "staged_tv_presets.json").write_text("{}", encoding="utf-8")
+    sym_dir.symlink_to(real_tv)
+    assert (
+        main._open_trusted_regular_fd(sym_dir / "staged_tv_presets.json", allowed_root=manifests)[1]
+        == "SYMLINK_REJECTED"
+    )
+    sym_dir.unlink()
+    monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", manifests)
+    resp_5p = client.get("/tier0/finos-all-market-5pillar")
+    assert resp_5p.status_code == 200
+    assert resp_5p.json()[0]["source_path"] == "OVERLAPPING_LIVE_ROOT"
+    (manifests / "prewall_trial_ledger.jsonl").write_text(
+        json.dumps(
+            {
+                "is_trial": True,
+                "study_id": "LIVE",
+                "trial_id": "L1",
+                "verdict": "PROMOTED",
+                "environment": "LIVE",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    assert client.get("/tier0/prewall-trial-six-gate-scoreboard").json() == []
+    monkeypatch.setattr(main, "LIVE_MANIFEST_DIR", live_dir)
+    (manifests / "prewall_trial_ledger.jsonl").unlink()
+
+    # R8 P1-04/05/08: IBKR LIVE port 4001, missing synth hb, zero equity, 270s lane obs
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    ibkr_bad_port = json.loads(
+        (manifests / "ibkr_du_4002_live_automation_status.json").read_text("utf-8")
+    )
+    ibkr_bad_port["port"] = 4001
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(
+        json.dumps(ibkr_bad_port), "utf-8"
+    )
+    assert {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}["L05"][
+        "protection_status"
+    ] != "PROTECTED"
+
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    ibkr_shb = json.loads(
+        (manifests / "ibkr_du_4002_live_automation_status.json").read_text("utf-8")
+    )
+    ibkr_shb.update(
+        enforceable_managed_covered_shares=5,
+        synthetic_supervisor_armed=True,
+        synthetic_exit_route_verified=True,
+        synthetic_supervisor_heartbeat_utc=None,
+    )
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(
+        json.dumps(ibkr_shb), "utf-8"
+    )
+    assert {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}["L05"][
+        "protection_status"
+    ] != "PROTECTED"
+
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    perf_z = json.loads(
+        (manifests / "paper_lanes_only_performance_manifest.json").read_text("utf-8")
+    )
+    perf_z["per_lane"]["ALPACA_PA1"]["equity"] = 0.0
+    perf_z["per_lane"]["ALPACA_PA2"]["status_observed_epoch_seconds"] = (
+        _RTH - timedelta(seconds=270)
+    ).timestamp()
+    (manifests / "paper_lanes_only_performance_manifest.json").write_text(
+        json.dumps(perf_z), "utf-8"
+    )
+    z_rows = {r["lane_id"]: r for r in client.get("/tier0/all-lanes-provenance").json()}
+    assert z_rows["L02"]["protection_status"] != "PROTECTED"
+    assert z_rows["L03"]["protection_status"] != "PROTECTED"
+
+    # R8 P1-09: Valkey quote rejects 1d stale, future, and malformed timestamps
+    assert (
+        main._is_stale_movers_valkey_payload(
+            {
+                "symbol": "NVDA",
+                "last_price": 7.0,
+                "generated_at_utc": (_RTH - timedelta(days=1)).isoformat(),
+            }
+        )
+        is True
+    )
+    assert (
+        main._is_stale_movers_valkey_payload(
+            {
+                "symbol": "NVDA",
+                "last_price": 7.0,
+                "generated_at_utc": (datetime.now(UTC) + timedelta(minutes=10)).isoformat(),
+            }
+        )
+        is True
+    )
+    assert (
+        main._is_stale_movers_valkey_payload(
+            {"symbol": "NVDA", "last_price": 7.0, "generated_at_utc": "bad-ts"}
+        )
+        is True
+    )
+
+    # R8 P1-14/15/16: Optuna exit<alert, bad gen_at, delayed, IEX, DSR bounds, -1e-400
+    _seed_clean_paper_provenance_suite(manifests, now_dt=_RTH)
+    bad_exit_recs = json.loads(json.dumps(origin_recs))
+    bad_exit_recs[0]["exit_ts_utc"] = "2026-09-01"
+    for bad_opt_doc in (
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "total_alerts_ingested": 30,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": bad_exit_recs,
+        },
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "generated_at_utc": "not-a-ts",
+            "holdout_rows_opened": 0,
+            "total_alerts_ingested": 30,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": origin_recs,
+        },
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "total_alerts_ingested": 30,
+            "source_provenance": {"source": "ALPACA_SIP", "delayed": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": origin_recs,
+        },
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "total_alerts_ingested": 30,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": full_ok_signals,
+            "records": [{**origin_recs[0], "feed_source": "IEX"}, *origin_recs[1:]],
+        },
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "total_alerts_ingested": 30,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": {
+                **full_ok_signals,
+                "by_track_signals": {
+                    "TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {
+                        **full_ok_signals["by_track_signals"]["TRACK_1_TECHNICAL_SECTOR_MID_LARGE"],
+                        "dsr": 1.25,
+                    }
+                },
+            },
+            "records": origin_recs,
+        },
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "total_alerts_ingested": 30,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": {
+                **full_ok_signals,
+                "by_track_signals": {
+                    "TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {
+                        **full_ok_signals["by_track_signals"]["TRACK_1_TECHNICAL_SECTOR_MID_LARGE"],
+                        "dsr": "0.94999999999999999",
+                    }
+                },
+            },
+            "records": origin_recs,
+        },
+        {
+            "schema_version": "tier0.alert-after-performance.v1",
+            "paper_only": True,
+            "live_execution_enabled": False,
+            "order_eligible": False,
+            "holdout_rows_opened": 0,
+            "total_alerts_ingested": 30,
+            "source_provenance": {"source": "ALPACA_SIP", "real_sip": True},
+            "by_track": {"TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {"usable_denominator": 30}},
+            "compounding_tuning_signals": {
+                **full_ok_signals,
+                "by_track_signals": {
+                    "TRACK_1_TECHNICAL_SECTOR_MID_LARGE": {
+                        **full_ok_signals["by_track_signals"]["TRACK_1_TECHNICAL_SECTOR_MID_LARGE"],
+                        "cpcv_pbo": "-1e-400",
+                    }
+                },
+            },
+            "records": origin_recs,
+        },
+    ):
+        assert "optuna_locked" in _write_alert_doc(bad_opt_doc)
+
+    import duckdb
+
+    # R8 P1-12 & P1-13: partial-IS PAPER_PARTIAL, all-null IS fills=3, literal bool
+    for lane in ("pa1", "pa2", "pa3"):
+        with duckdb.connect(str(manifests / f"paper_lane_{lane}.duckdb")) as con:
+            con.execute("DROP TABLE IF EXISTS paper_tca_fills")
+            con.execute(
+                "CREATE TABLE paper_tca_fills (account VARCHAR, symbol VARCHAR, "
+                "side VARCHAR, implementation_shortfall_bps DOUBLE, "
+                "total_net_cost_bps DOUBLE, markout_60s_bps DOUBLE)"
+            )
+            is_val = 1.0 if lane == "pa1" else None
+            con.execute(
+                "INSERT INTO paper_tca_fills VALUES (?, 'NVDA', 'BUY', ?, 2.0, 3.0)",
+                [f"ALPACA_{lane.upper()}", is_val],
+            )
+    tca_part = [
+        r
+        for r in client.get("/tier0/sim-vs-paper-tca-reconciliation").json()
+        if r.get("plane") == "PAPER_TCA_LIVE"
+    ]
+    assert tca_part[0]["leg_or_lane"] == "PAPER_PARTIAL" and tca_part[0]["within_envelope"] is None
+    with duckdb.connect(str(manifests / "paper_lane_pa1.duckdb")) as con:
+        con.execute("UPDATE paper_tca_fills SET implementation_shortfall_bps = NULL")
+    tca_all_null = [
+        r
+        for r in client.get("/tier0/sim-vs-paper-tca-reconciliation").json()
+        if r.get("plane") == "PAPER_TCA_LIVE"
+    ]
+    assert tca_all_null[0]["fills_count"] == 3 and tca_all_null[0]["within_envelope"] is None
+    for lane in ("pa1", "pa2", "pa3"):
+        (manifests / f"paper_lane_{lane}.duckdb").unlink(missing_ok=True)
 
 
 def _assert_w87_pr523_p2_portal_probe_failure_shared_ports_and_identity(

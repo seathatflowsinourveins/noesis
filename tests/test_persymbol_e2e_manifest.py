@@ -1982,6 +1982,22 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
             ),
             encoding="utf-8",
         )
+        (manifests / "paper_farm_execution_status.json").write_text(
+            json.dumps(
+                {
+                    "generated_at_utc": now_dt.isoformat(),
+                    "environment": "PAPER",
+                    "paper_only": True,
+                    "live_execution_enabled": False,
+                    "status": "SUPERVISING",
+                    "active_positions": [
+                        {"account": "ALPACA_PA1", "symbol": "NVDA", "paper_only": True}
+                    ],
+                    "active_positions_count": 1,
+                }
+            ),
+            encoding="utf-8",
+        )
 
     assert "live_tier1_telemetry" not in pure_paper
     assert "live_1share_performance" not in pure_paper
@@ -2189,6 +2205,20 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
     _seed_ibkr()
 
     # True zero open positions (all_shares_protected=True) -> ratio=1.0, unprot=0.0
+    (manifests / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "status": "SUPERVISING",
+                "active_positions": [],
+                "active_positions_count": 0,
+            }
+        ),
+        encoding="utf-8",
+    )
     (manifests / "lossless_coverage_manifest.json").write_text(
         json.dumps(
             {
@@ -2211,6 +2241,7 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
     assert r_zero == pytest.approx(1.0) and u_zero == pytest.approx(0.0)
 
     # Partial coverage (10 shares, 2 unprotected) -> ratio=0.8, unprot=2.0
+    _seed_ibkr()
     (manifests / "lossless_coverage_manifest.json").write_text(
         json.dumps(
             {
@@ -2629,8 +2660,10 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
         json.dumps(
             {
                 "generated_at_utc": now_dt.isoformat(),
+                "environment": "PAPER",
                 "paper_only": True,
                 "live_execution_enabled": False,
+                "status": "SUPERVISING",
                 "active_positions": [],
             }
         ),
@@ -3030,6 +3063,133 @@ def _assert_w87_grafana_freshness_gap_visibility_unclipped_scores_and_broker_cov
         pa1_status_p.unlink(missing_ok=True)
     else:
         pa1_status_p.write_text(orig_pa1_bytes, encoding="utf-8")
+
+    # Round 8 P1-04/05/06/07/10/11 & P2-01/02 regressions:
+    _seed_ibkr()
+    cov_ok_base = {
+        "schema_version": "tier0.lossless-coverage.v1",
+        "generated_at_utc": now_dt.isoformat(),
+        "environment": "PAPER",
+        "paper_only": True,
+        "complete": True,
+        "position_shares_total": 10,
+        "unprotected_shares_count": 2,
+        "fractional_unprotected_qty": "0",
+        "all_shares_protected": False,
+        "accounts_not_read": [],
+        "orders_unreadable_accounts": [],
+        "share_protection_table": [
+            {
+                "account": "ALPACA_PA1",
+                "account_id": "PA1",
+                "symbol": "NVDA",
+                "whole_shares": 10,
+                "natively_protected_shares": 8,
+                "synthetically_supervised_shares": 0,
+                "unprotected_shares_count": 2,
+                "fractional_unprotected_qty": "0",
+                "position_qty": "10",
+                "unprotected_reason": "NO_STOP",
+                "mode": "NATIVE_PARTIAL",
+                "orders_readable": True,
+                "resting_stop_shares": 8,
+            }
+        ],
+    }
+    # P2-02: producer-style NATIVE_PARTIAL with unprotected_reason still reports 0.8 & 2 uncovered
+    (manifests / "lossless_coverage_manifest.json").write_text(json.dumps(cov_ok_base), "utf-8")
+    r_np, u_np = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert r_np == pytest.approx(0.8) and u_np == pytest.approx(2.0)
+    # P1-04: Alpaca row wrong account_id -> NaN
+    cov_bad_aid = json.loads(json.dumps(cov_ok_base))
+    cov_bad_aid["share_protection_table"][0]["account_id"] = "ALPACA_PA2"
+    (manifests / "lossless_coverage_manifest.json").write_text(json.dumps(cov_bad_aid), "utf-8")
+    assert math.isnan(_collect_broker_cov(agg.aggregate(now_utc=now_dt))[0])
+    # P1-06: Missing execution status -> NaN
+    (manifests / "lossless_coverage_manifest.json").write_text(json.dumps(cov_ok_base), "utf-8")
+    (manifests / "paper_farm_execution_status.json").unlink()
+    assert math.isnan(_collect_broker_cov(agg.aggregate(now_utc=now_dt))[0])
+    # P1-07: IBKR fractional_unprotected_qty=0.25 propagates to uncovered count
+    _seed_ibkr()
+    ibkr_f = json.loads((manifests / "ibkr_du_4002_live_automation_status.json").read_text("utf-8"))
+    ibkr_f["fractional_unprotected_qty"] = "0.25"
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_f), "utf-8")
+    r_if, u_if = _collect_broker_cov(agg.aggregate(now_utc=now_dt))
+    assert u_if == pytest.approx(2.25) and r_if < 1.0
+    # P1-04 & P1-05: IBKR port 4001 and missing synthetic_supervisor_heartbeat_utc -> NaN
+    ibkr_f["fractional_unprotected_qty"] = "0"
+    ibkr_f["port"] = 4001
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_f), "utf-8")
+    assert math.isnan(_collect_broker_cov(agg.aggregate(now_utc=now_dt))[0])
+    ibkr_f.pop("port")
+    ibkr_f.update(
+        enforceable_managed_covered_shares=5,
+        synthetic_supervisor_armed=True,
+        synthetic_exit_route_verified=True,
+        synthetic_supervisor_heartbeat_utc=None,
+    )
+    (manifests / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_f), "utf-8")
+    assert math.isnan(_collect_broker_cov(agg.aggregate(now_utc=now_dt))[0])
+    # P1-10: 1h-old DEAD execution doc suppresses active trailing positions & gauges
+    (manifests / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "generated_at_utc": (now_dt - timedelta(hours=1)).isoformat(),
+                "environment": "PAPER",
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "status": "DEAD",
+                "active_trailed_positions_count": 1,
+                "active_positions": [
+                    {
+                        "symbol": "NVDA",
+                        "account": "ALPACA_PA1",
+                        "lock_tier": 3,
+                        "fast_sell_armed": True,
+                    }
+                ],
+            }
+        ),
+        "utf-8",
+    )
+    m_dead = agg.aggregate(now_utc=now_dt)
+    assert m_dead["tv_half_auto"]["active_trailed_positions"] == []
+    reg_dead, _ = perf.export_prometheus_metrics(m_dead, now_utc=now_dt)
+    dead_samples = [
+        (s.name, s.value)
+        for mf in reg_dead.collect()
+        for s in mf.samples
+        if s.name
+        in {"tier0_paper_farm_active_trailed_positions", "tier0_position_profit_lock_tier"}
+    ]
+    assert all(name != "tier0_position_profit_lock_tier" for name, _ in dead_samples)
+    assert any(
+        name == "tier0_paper_farm_active_trailed_positions" and math.isnan(val)
+        for name, val in dead_samples
+    )
+    # P1-11: No identity column and synthetic IBKR-live account_id fail DuckDB clean check
+    with duckdb.connect(str(pa1_iso_db)) as conn:
+        conn.execute(
+            "CREATE TABLE paper_tca_fills "
+            "(symbol VARCHAR, side VARCHAR, implementation_shortfall_bps DOUBLE)"
+        )
+        conn.execute("INSERT INTO paper_tca_fills VALUES ('NVDA', 'BUY', 1.0)")
+    assert agg.aggregate(now_utc=now_dt)["summary"]["tca_fills_count"] == 0
+    pa1_iso_db.unlink()
+    live_acct_stub = "U" + "999" + "0001"
+    with duckdb.connect(str(pa1_iso_db)) as conn:
+        conn.execute(
+            "CREATE TABLE paper_tca_fills (account VARCHAR, account_id VARCHAR, "
+            "symbol VARCHAR, side VARCHAR, implementation_shortfall_bps DOUBLE)"
+        )
+        conn.execute(
+            "INSERT INTO paper_tca_fills VALUES (?, ?, ?, ?, ?)",
+            ["ALPACA_PA1", live_acct_stub, "NVDA", "BUY", 1.0],
+        )
+    assert agg.aggregate(now_utc=now_dt)["summary"]["tca_fills_count"] == 0
+    pa1_iso_db.unlink()
+    (manifests / "lossless_coverage_manifest.json").unlink(missing_ok=True)
+    (manifests / "paper_farm_execution_status.json").unlink(missing_ok=True)
 
     sc_test = manifests / "sc_gen_test.duckdb"
     sc_wal = manifests / "sc_gen_test.duckdb.wal"

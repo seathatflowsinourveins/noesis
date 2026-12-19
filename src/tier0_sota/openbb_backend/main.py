@@ -151,13 +151,21 @@ def _open_trusted_regular_fd(
     if path.is_symlink():
         return None, "SYMLINK_REJECTED"
     if allowed_root is not None:
-        if allowed_root.is_symlink():
-            return None, "SYMLINK_REJECTED"
-        root = allowed_root.resolve(strict=False)
+        if allowed_root.is_symlink() or ".." in path.parts or ".." in allowed_root.parts:
+            return (
+                None,
+                "SYMLINK_REJECTED" if allowed_root.is_symlink() else "PATH_BOUNDARY_VIOLATION",
+            )
+        walk_root = allowed_root
         try:
-            rel_parts = path.resolve(strict=False).relative_to(root).parts
+            rel_parts = path.relative_to(walk_root).parts
         except ValueError:
-            return None, "PATH_BOUNDARY_VIOLATION"
+            walk_root = allowed_root.resolve(strict=False)
+            try:
+                rel_parts = path.relative_to(walk_root).parts
+            except ValueError:
+                return None, "PATH_BOUNDARY_VIOLATION"
+        root = walk_root
         if not rel_parts or any(part in ("", ".", "..") for part in rel_parts):
             return None, "PATH_BOUNDARY_VIOLATION"
         cur = root
@@ -438,7 +446,12 @@ def _duckdb_table_is_paper_clean(
     id_cols = [
         cols[c] for c in ("account", "account_alias", "account_id", "lane", "lane_id") if c in cols
     ]
-    if id_cols:
+    if not id_cols:
+        if table_name != "paper_entry_decisions":
+            cnt_r = con.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()  # noqa: S608
+            if cnt_r and int(cnt_r[0] or 0) > 0:
+                return False, False
+    else:
         blank_pred = " AND ".join(
             f"({c} IS NULL OR trim(CAST({c} AS VARCHAR)) = '')" for c in id_cols
         )
@@ -456,26 +469,24 @@ def _duckdb_table_is_paper_clean(
             ).fetchall()
             for (v_raw,) in vals:
                 v = str(v_raw or "").upper()
-                if "LIVE" in v or _BLOCKED_LIVE_ACCT_TOKEN in v or v.startswith("LV"):
+                if (
+                    "LIVE" in v
+                    or _BLOCKED_LIVE_ACCT_TOKEN in v
+                    or v.startswith("LV")
+                    or bool(re.fullmatch(r"U[A-Z0-9]{4,}", v))
+                ):
                     return False, "account" in cols
                 if v in _PAPER_ACCOUNTS and v != exp_acct:
                     return False, "account" in cols
                 if col_key in {"account", "account_alias"}:
-                    if (
-                        v.startswith(("ALPACA_", "IBKR_", "DU"))
-                        or v in {"PA1", "PA2", "PA3", "IBKR"}
-                    ) and v not in allowed_accts:
+                    if v not in allowed_accts:
                         return False, "account" in cols
                 elif col_key == "account_id":
                     is_du = bool(re.fullmatch(r"DU[A-Z0-9]{4,}", v))
                     if exp_acct == "IBKR_DU_4002":
                         if not is_du and v not in allowed_accts:
                             return False, "account" in cols
-                    elif (
-                        is_du
-                        or v.startswith(("ALPACA_", "IBKR_", "DU"))
-                        or v in {"PA1", "PA2", "PA3", "IBKR"}
-                    ) and v not in allowed_accts:
+                    elif v not in allowed_accts:
                         return False, "account" in cols
             if col_key == "account_id":
                 distinct_du = {
@@ -542,7 +553,15 @@ def _is_explicitly_live_or_unsafe_paper_doc(obj: Any) -> bool:
     if env_v is not None and str(env_v).strip().upper() != "PAPER":
         return True
     sv = str(obj.get("schema_version") or "").strip().lower()
-    if sv and "live" in sv and "paper" not in sv:
+    if (
+        sv
+        and "live" in sv
+        and "paper" not in sv
+        and not (
+            sv == "tier0.after-alert-performance-live-rank.v1"
+            and obj.get("mode") == "prospective_paper"
+        )
+    ):
         return True
     for k in (
         "account",
@@ -2861,6 +2880,57 @@ def _finite_float(text: str) -> float:
     return number
 
 
+def _strict_json_decimal(text: str) -> Decimal:
+    val = Decimal(text)
+    if not val.is_finite():
+        raise _InvalidEvidence("INVALID_NUMBER")
+    if float(val) == 0.0 and val != 0:
+        raise _InvalidEvidence("UNDERFLOW_NUMBER")
+    return val
+
+
+_VALID_IBKR_PAPER_PORTS = frozenset({4002, 7497})
+_LIVE_IBKR_PORTS = frozenset({4001, 7496})
+
+
+def _has_live_or_invalid_ibkr_port(doc: Any) -> bool:
+    """Return True if IBKR status carries LIVE port (4001/7496) or non-paper endpoint."""
+    port_keys = frozenset({"port", "ibkr_port", "tws_port", "gateway_port", "broker_port"})
+    url_keys = frozenset({"endpoint", "host", "broker_endpoint", "gateway_url", "tws_endpoint"})
+
+    def _walk(node: Any) -> bool:
+        if isinstance(node, dict):
+            for kr, vr in node.items():
+                kl = str(kr).strip().lower()
+                if kl in port_keys and vr is not None:
+                    if isinstance(vr, bool):
+                        return True
+                    try:
+                        pv = int(vr)
+                    except (TypeError, ValueError):
+                        return True
+                    if pv in _LIVE_IBKR_PORTS or pv not in _VALID_IBKR_PAPER_PORTS:
+                        return True
+                elif kl in url_keys and isinstance(vr, str) and vr.strip():
+                    vu = vr.strip().upper()
+                    if (
+                        "LIVE" in vu
+                        or "IBKR_LIVE" in vu
+                        or any(
+                            int(pt) not in _VALID_IBKR_PAPER_PORTS
+                            for pt in re.findall(r":(\d{4,5})\b", vu)
+                        )
+                    ):
+                        return True
+                elif _walk(vr):
+                    return True
+        elif isinstance(node, list):
+            return any(_walk(it) for it in node)
+        return False
+
+    return _walk(doc)
+
+
 def _read_evidence(path: Path) -> tuple[dict[str, Any], str | None]:
     """Uncached. Keep missing, unreadable and malformed distinct from an empty book."""
     try:
@@ -2933,6 +3003,21 @@ def _position_symbol(row: dict[str, Any], account: str, *, observer: bool) -> st
         raise _InvalidEvidence("INVALID_ACCOUNT")
     elif owner != account:
         return None
+    if account not in (_LIVE_ACCOUNT, "IBKR_DU_4002"):
+        acct_short = account.removeprefix("ALPACA_")
+        r_aid = _key(row.get("account_id"))
+        if r_aid and r_aid not in {account, acct_short}:
+            raise _InvalidEvidence("WRONG_ACCOUNT_ID")
+        exp_lane = {
+            "ALPACA_PA1": "L1_ORB_BURST",
+            "ALPACA_PA2": "L2_STRUCTURAL_TREND",
+            "ALPACA_PA3": "L3_AVWAP_TIGHT_LOCK",
+        }.get(account, "")
+        exp_lane_s = exp_lane.split("_", 1)[0] if exp_lane else ""
+        for lk in ("lane", "lane_id"):
+            lv = _key(row.get(lk))
+            if lv and lv not in {account, acct_short, exp_lane, exp_lane_s}:
+                raise _InvalidEvidence("WRONG_LANE_ID")
     symbol = _key(row.get("symbol"))
     if not _is_valid_symbol_token(symbol) or _key(row.get("side")) not in ("LONG", "SHORT"):
         raise _InvalidEvidence("INVALID_OR_DUPLICATE_POSITION")
@@ -2983,13 +3068,27 @@ def _row_gap(row: dict[str, Any]) -> Decimal:
     if row.get("orders_readable") is not True:
         raise _InvalidEvidence("ORDERS_UNREADABLE")
     _check_guard(row, synthetic=bool(synth))
+    if row.get("synthetic_guard_heartbeat_utc") is not None:
+        sgh_dt = _parse_utc_iso(row.get("synthetic_guard_heartbeat_utc"))
+        if sgh_dt is None or not (-60.0 <= (datetime.now(UTC) - sgh_dt).total_seconds() <= 60.0):
+            raise _InvalidEvidence("INVALID_SYNTHETIC_GUARD_HEARTBEAT")
+    if native > 0 and (
+        row.get("native_protected_verified") is False
+        or row.get("protected_by_native_stop") is False
+    ):
+        raise _InvalidEvidence("NATIVE_STOP_UNVERIFIED")
+    if synth > 0 and (
+        row.get("synthetic_supervisor_armed") is False
+        or row.get("synthetic_exit_route_verified") is False
+    ):
+        raise _InvalidEvidence("SYNTHETIC_SUPERVISOR_UNARMED")
     mode = _key(row.get("mode"))
     if not (
         (mode == "NATIVE_BROKER_STOP" and native == whole)
         or (mode == "NATIVE_PARTIAL" and 0 < native < whole)
         or (mode == "SYNTHETIC_TICK_SUPERVISED" and synth > 0)
         or (mode.startswith("UNPROTECTED") and uncovered == whole)
-    ) or (row.get("unprotected_reason") not in ("", None) and (native or synth)):
+    ) or (row.get("unprotected_reason") not in ("", None) and not uncovered and not fractional):
         raise _InvalidEvidence("ADVERSE_MODE_CONFLICT")
     return uncovered + fractional
 
@@ -3559,6 +3658,7 @@ def _check_paper_lane(
         not _fresh(ibkr, now, True)
         or ibkr.get("account_alias") != account
         or not re.fullmatch(r"DU[A-Z0-9]{4,}", ibkr_acct_id)
+        or _has_live_or_invalid_ibkr_port(ibkr)
         or "LIVE" in ibkr_acct_id.upper()
         or _has_conflicting_nested_account_ids(ibkr, ibkr_acct_id)
         or _has_conflicting_nested_account_ids(metrics, ibkr_acct_id)
@@ -3687,11 +3787,24 @@ def _check_paper_lane(
         ibkr_tot_q = _quantity(ibkr.get("position_shares_total"))
         if ibkr_tot_q != expected_ibkr_tot or ibkr_tot_q != declared_ibkr_sum:
             raise _InvalidEvidence("IBKR_COVERAGE_CONFLICT")
-    if ibkr["enforceable_managed_covered_shares"] and (
-        ibkr.get("synthetic_supervisor_armed") is not True
-        or ibkr.get("synthetic_exit_route_verified") is not True
+    if (
+        "synthetic_supervisor_heartbeat_utc" in ibkr
+        and ibkr.get("synthetic_supervisor_heartbeat_utc") is not None
     ):
-        raise _InvalidEvidence("IBKR_MANAGED_COVERAGE_UNVERIFIED")
+        shb_opt = _parse_utc_iso(ibkr.get("synthetic_supervisor_heartbeat_utc"))
+        if shb_opt is None or not (
+            -_PAPER_FUTURE_SKEW_SECS <= (now - shb_opt).total_seconds() <= 120
+        ):
+            raise _InvalidEvidence("IBKR_MANAGED_COVERAGE_UNVERIFIED")
+    if ibkr["enforceable_managed_covered_shares"]:
+        shb_dt = _parse_utc_iso(ibkr.get("synthetic_supervisor_heartbeat_utc"))
+        if (
+            ibkr.get("synthetic_supervisor_armed") is not True
+            or ibkr.get("synthetic_exit_route_verified") is not True
+            or shb_dt is None
+            or not (-_PAPER_FUTURE_SKEW_SECS <= (now - shb_dt).total_seconds() <= 120)
+        ):
+            raise _InvalidEvidence("IBKR_MANAGED_COVERAGE_UNVERIFIED")
     if ibkr["unprotected_shares_count"]:
         raise _InvalidEvidence("IBKR_UNPROTECTED")
 
@@ -6064,6 +6177,56 @@ def _norm_filter(val: str | None) -> str:
     return "" if s in ("", "ALL", "*") else s
 
 
+def _read_trusted_paper_jsonl(filename: str) -> list[dict[str, Any]]:
+    raw_txt, err = _read_trusted_paper_text(filename)
+    if err is not None or not raw_txt:
+        return []
+    rows: list[dict[str, Any]] = []
+    for line in raw_txt.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        try:
+            obj = json.loads(
+                s,
+                object_pairs_hook=_unique_fields,
+                parse_float=_finite_float,
+                parse_constant=_finite_float,
+            )
+        except (ValueError, RecursionError, _InvalidEvidence):
+            continue
+        if (
+            not isinstance(obj, dict)
+            or _is_explicitly_live_or_unsafe_paper_doc(obj)
+            or _has_forbidden_mixed_or_live_keys(obj)
+            or obj.get("holdout_contaminated") is True
+            or obj.get("postwall_included") is True
+            or (
+                "holdout_rows_opened" in obj
+                and (
+                    type(obj.get("holdout_rows_opened")) is not int
+                    or obj["holdout_rows_opened"] != 0
+                )
+            )
+        ):
+            continue
+        if any(
+            ck in obj
+            and obj.get(ck) is not None
+            and not _is_valid_prewall_cutoff_value(obj.get(ck))
+            for ck in (
+                "prewall_cutoff_iso",
+                "prewall_cutoff",
+                "cutoff_iso",
+                "split_cutoff",
+                "max_date_utc",
+            )
+        ):
+            continue
+        rows.append(obj)
+    return rows
+
+
 @app.get("/tier0/prewall-trial-six-gate-scoreboard")
 def prewall_trial_six_gate_scoreboard(
     hypothesis_id: str = "ALL",
@@ -6071,7 +6234,9 @@ def prewall_trial_six_gate_scoreboard(
     symbol: str = "ALL",
 ) -> list[dict[str, Any]]:
     """Pre-wall cumulative trial K ledger + H108..H114/reflection 6-gate falsification scoreboard."""  # noqa: E501
-    ledger_rows = _load_jsonl(MANIFEST_DIR / "prewall_trial_ledger.jsonl")
+    if MANIFEST_DIR.is_symlink() or _paths_overlap(MANIFEST_DIR, LIVE_MANIFEST_DIR):
+        return []
+    ledger_rows = _read_trusted_paper_jsonl("prewall_trial_ledger.jsonl")
     h114 = _load_h114_dossier()
     h113 = _load_h113_dossier()
     h112 = _load_h112_dossier()
@@ -6087,8 +6252,24 @@ def prewall_trial_six_gate_scoreboard(
         expected_hypothesis_id="H109",
     )
     h108 = _load_trusted_prewall_dossier("prewall_alpha_ablation_dossier.json")
-    refl = _load_json(MANIFEST_DIR / "compounding_reflection_status.json", {}) or _load_json(
-        MANIFEST_DIR / "compounding_self_reflection_manifest.json", {}
+    refl_raw, refl_err = _read_trusted_paper_json("compounding_reflection_status.json")
+    refl = (
+        refl_raw
+        if refl_err is None
+        and not _is_explicitly_live_or_unsafe_paper_doc(refl_raw)
+        and not _has_forbidden_mixed_or_live_keys(refl_raw)
+        and refl_raw.get("paper_only") is True
+        and refl_raw.get("live_execution_enabled") is False
+        and refl_raw.get("holdout_contaminated") is not True
+        and refl_raw.get("postwall_included") is not True
+        and (
+            "holdout_rows_opened" not in refl_raw
+            or (
+                type(refl_raw.get("holdout_rows_opened")) is int
+                and refl_raw["holdout_rows_opened"] == 0
+            )
+        )
+        else {}
     )
 
     k_freeze = 0
@@ -6467,19 +6648,25 @@ def sim_vs_paper_tca_reconciliation(
         except (*_DUCKDB_ERRORS, OSError) as exc:
             duckdb_errors.append(f"{lane_label}:{type(exc).__name__}")
 
-    if total_fills > 0 and all_is_vals:
-        all_is_sorted = sorted(all_is_vals)
-        mid = len(all_is_sorted) // 2
-        comb_med = (
-            all_is_sorted[mid]
-            if len(all_is_sorted) % 2 == 1
-            else (all_is_sorted[mid - 1] + all_is_sorted[mid]) / 2.0
-        )
-        comb_mean = sum(all_is_vals) / len(all_is_vals)
+    if total_fills > 0:
+        if all_is_vals:
+            all_is_sorted = sorted(all_is_vals)
+            mid = len(all_is_sorted) // 2
+            comb_med: float | None = (
+                all_is_sorted[mid]
+                if len(all_is_sorted) % 2 == 1
+                else (all_is_sorted[mid - 1] + all_is_sorted[mid]) / 2.0
+            )
+            comb_mean: float | None = sum(all_is_vals) / len(all_is_vals)
+        else:
+            comb_med = None
+            comb_mean = None
         comb_cost = sum(all_cost_vals) / len(all_cost_vals) if all_cost_vals else None
         comb_m60 = sum(all_m60_vals) / len(all_m60_vals) if all_m60_vals else None
         live_lanes_ok = sum(1 for r in rows if r.get("plane") == "PAPER_TCA_LIVE")
-        all_lanes_verified = not duckdb_errors and live_lanes_ok == 3
+        all_is_measured = len(all_is_vals) == total_fills
+        all_lanes_verified = not duckdb_errors and live_lanes_ok == 3 and all_is_measured
+        is_cov_ratio = len(all_is_vals) / total_fills
         rows.insert(
             0,
             {
@@ -6491,21 +6678,31 @@ def sim_vs_paper_tca_reconciliation(
                 "plane": "PAPER_TCA_LIVE",
                 "leg_or_lane": "PAPER_COMBINED" if all_lanes_verified else "PAPER_PARTIAL",
                 "fills_count": total_fills,
-                "mean_is_bps": round(comb_mean, 3),
-                "median_is_bps": round(comb_med, 3),
+                "mean_is_bps": round(comb_mean, 3) if comb_mean is not None else None,
+                "median_is_bps": round(comb_med, 3) if comb_med is not None else None,
                 "target_is_bps": target_is_bps,
-                "delta_vs_target_bps": round(comb_mean - target_is_bps, 3),
+                "delta_vs_target_bps": (
+                    round(comb_mean - target_is_bps, 3) if comb_mean is not None else None
+                ),
                 "l1_markout_bps": _opt_num(comb_m60, 3),
                 "net_cost_bps": _opt_num(comb_cost, 3),
                 "fill_rate_pct": (
-                    100.0 if all_lanes_verified else round(100.0 * live_lanes_ok / 3.0, 1)
+                    100.0
+                    if all_lanes_verified
+                    else round(100.0 * min(is_cov_ratio, live_lanes_ok / 3.0), 1)
                 ),
-                "within_envelope": (comb_mean <= target_is_bps) if all_lanes_verified else None,
+                "within_envelope": (
+                    (comb_mean <= target_is_bps)
+                    if (all_lanes_verified and comb_mean is not None)
+                    else None
+                ),
                 "coverage_complete": all_lanes_verified,
                 "notes": (
                     f"symbol={sym_f or 'ALL'} | buy={total_buys} sell={total_sells}"
                     + (
-                        f" | partial_lanes={live_lanes_ok}/3 errors={','.join(duckdb_errors)}"
+                        f" | partial_lanes={live_lanes_ok}/3 "
+                        f"measured={len(all_is_vals)}/{total_fills} "
+                        f"errors={','.join(duckdb_errors)}"
                         if not all_lanes_verified
                         else " | all 3 lanes read-only OK"
                     )
@@ -6631,7 +6828,7 @@ def sim_vs_paper_tca_reconciliation(
                     "l1_markout_bps": _opt_num(l1.get("mean_markout_bps"), 3),
                     "net_cost_bps": 4.0,
                     "fill_rate_pct": fill_pct,
-                    "within_envelope": bool(l1.get("gate_1_passed", False)),
+                    "within_envelope": l1.get("gate_1_passed") is True,
                     "notes": f"slices={submitted} | data={l1.get('data_source') or 'prewall_lake_orb_l1'}",  # noqa: E501
                 }
             )
@@ -6657,7 +6854,7 @@ def sim_vs_paper_tca_reconciliation(
                         "fill_rate_pct": _opt_num((pl.get("fill_rate") or 0.0) * 100.0, 2)
                         if pl.get("fill_rate") is not None
                         else None,
-                        "within_envelope": bool(pl.get("gate_1_passed", False)),
+                        "within_envelope": pl.get("gate_1_passed") is True,
                         "notes": "ProbQueueModel sensitivity check",
                     }
                 )
@@ -7421,7 +7618,7 @@ def persymbol_tca_parity_strata(
                 "fill_rate_drift": _opt_num(st.get("fill_rate_drift"), 4),
                 "stop_trigger_drift": _opt_num(st.get("stop_trigger_drift"), 4),
                 "pnl_drift_bps": _opt_num(st.get("pnl_attribution_drift"), 3),
-                "parity_within_2x": bool(st.get("parity_within_2x_envelope", False)),
+                "parity_within_2x": st.get("parity_within_2x_envelope") is True,
             }
         )
 
@@ -7793,9 +7990,26 @@ def _is_stale_movers_valkey_payload(
     payload_scan_id = str(parsed.get("scan_id") or "").strip()
     if payload_scan_id and cur_scan_id and payload_scan_id != cur_scan_id:
         return True
-    for ts_key in ("decision_scan_utc", "as_of_utc", "asof_utc", "generated_at_utc"):
+    now_vk = datetime.now(UTC)
+    for ts_key in (
+        "decision_scan_utc",
+        "as_of_utc",
+        "asof_utc",
+        "generated_at_utc",
+        "quote_ts_utc",
+        "timestamp_utc",
+        "ts_utc",
+    ):
+        if ts_key not in parsed or parsed.get(ts_key) is None:
+            continue
         payload_dt = _parse_utc_iso(parsed.get(ts_key))
-        if payload_dt is not None and disk_scan_dt is not None and payload_dt < disk_scan_dt:
+        if payload_dt is None:
+            return True
+        if payload_dt > now_vk + timedelta(seconds=60):
+            return True
+        if (now_vk - payload_dt).total_seconds() > 180.0:
+            return True
+        if disk_scan_dt is not None and payload_dt < disk_scan_dt:
             return True
     return False
 
@@ -8932,10 +9146,14 @@ def _files_content_signature(paths: tuple[Path, ...]) -> tuple[str, ...]:
         try:
             if path.name in {movers.MOVERS, movers.RANKING, TERMINAL_FEED_MANIFEST_FILENAME}:
                 digests.append(hashlib.sha256(display_store.read_bytes(path)).hexdigest())
-            elif not path.stat().st_mode & 0o444:
-                digests.append("UNREADABLE")
-            else:
-                digests.append(hashlib.sha256(path.read_bytes()).hexdigest())
+                continue
+            allowed = MANIFEST_DIR if path.parent == MANIFEST_DIR else None
+            fd, err = _open_trusted_regular_fd(path, allowed_root=allowed)
+            if err is not None or fd is None:
+                digests.append(f"UNSAFE:{err or 'UNREADABLE'}")
+                continue
+            with os.fdopen(fd, "rb") as fh:
+                digests.append(hashlib.sha256(fh.read()).hexdigest())
         except OSError as exc:
             digests.append(f"{type(exc).__name__}:{exc.errno}")
     return tuple(digests)
@@ -9532,6 +9750,12 @@ def _build_live_after_alert_rank_rows(
         and manifest_doc.get("schema_version") == AFTER_ALERT_LIVE_RANK_SCHEMA
         and isinstance(manifest_doc.get("rows"), list)
         and manifest_doc.get("mode") == "prospective_paper"
+        and not _is_explicitly_live_or_unsafe_paper_doc(manifest_doc)
+        and not _has_forbidden_mixed_or_live_keys(manifest_doc)
+        and manifest_doc.get("environment") in (None, "PAPER")
+        and manifest_doc.get("paper_only", True) is True
+        and manifest_doc.get("live_execution_enabled", False) is False
+        and manifest_doc.get("order_eligible", False) is False
     ):
         cached_gen_dt = _parse_strict_utc_iso(manifest_doc.get("generated_at_utc"))
         if cached_gen_dt is not None:
@@ -9602,7 +9826,17 @@ def _build_live_after_alert_rank_rows(
             if identity_ok:
                 for raw_row in manifest_doc["rows"]:
                     if not isinstance(raw_row, dict):
-                        continue
+                        identity_ok = False
+                        break
+                    row_acct_chk = str(raw_row.get("account") or "").strip().upper()
+                    if (
+                        _is_explicitly_live_or_unsafe_paper_doc(raw_row)
+                        or _has_forbidden_mixed_or_live_keys(raw_row)
+                        or raw_row.get("order_eligible") is True
+                        or (row_acct_chk and row_acct_chk not in _PAPER_ACCOUNTS)
+                    ):
+                        identity_ok = False
+                        break
                     row_sid = raw_row.get("scan_id")
                     if row_sid is not None and (
                         parse_canonical_scan_id(
@@ -9716,6 +9950,7 @@ def _build_live_after_alert_rank_rows(
                 row["shared_gate_eligible"] = False
                 row["shared_gate_entry_authorized_long"] = False
                 row["shared_gate_entry_authorized_short"] = False
+            row["order_eligible"] = False
             row["ducklake_snapshot_version"] = dl_ver
             row["stream_source"] = source
             row["stream_channel"] = channel
@@ -10364,7 +10599,7 @@ def _load_finos_all_market_5pillar_snapshot() -> dict[str, Any]:
             "sweep_floor_usd": None,
             "missing_snapshot_count": 0,
             "stale_count": 0,
-            "total_symbols_ranked": 0,
+            "total_symbols_ranked": None,
             "price_status": {},
             "price_age_seconds": {},
             "measurements": {},
@@ -10609,7 +10844,9 @@ def _read_trusted_paper_text(filename: str) -> tuple[str | None, str | None]:
         return None, "UNREADABLE"
 
 
-def _read_trusted_paper_json(filename: str) -> tuple[dict[str, Any], str | None]:
+def _read_trusted_paper_json(
+    filename: str, *, strict_decimal: bool = False
+) -> tuple[dict[str, Any], str | None]:
     """Strictly read and parse a trusted paper JSON object inside MANIFEST_DIR."""
     raw, err = _read_trusted_paper_text(filename)
     if err is not None or raw is None:
@@ -10618,7 +10855,7 @@ def _read_trusted_paper_json(filename: str) -> tuple[dict[str, Any], str | None]
         doc = json.loads(
             raw,
             object_pairs_hook=_unique_fields,
-            parse_float=_finite_float,
+            parse_float=_strict_json_decimal if strict_decimal else _finite_float,
             parse_constant=_finite_float,
         )
     except _InvalidEvidence as exc:
@@ -10733,6 +10970,7 @@ def _extract_record_nyse_sessions(
         ):
             holdout_touched = True
         parsed_ts_by_key: dict[str, datetime] = {}
+        parsed_date_by_key: dict[str, Any] = {}
         # P1-13 & P1-14: Fail closed on holdout/future dates, causal order, and bad timestamps.
         for ts_key in (
             "alert_ts_utc",
@@ -10753,6 +10991,7 @@ def _extract_record_nyse_sessions(
             dt_chk = _parse_utc_iso(raw_v)
             if dt_chk is not None:
                 parsed_ts_by_key[ts_key] = dt_chk
+                parsed_date_by_key[ts_key] = dt_chk.astimezone(ny_tz).date()
                 if (
                     _NYSE_HOLDOUT_START <= dt_chk.date() <= _NYSE_HOLDOUT_END
                     or _NYSE_HOLDOUT_START <= dt_chk.astimezone(ny_tz).date() <= _NYSE_HOLDOUT_END
@@ -10767,6 +11006,8 @@ def _extract_record_nyse_sessions(
                     malformed_mature = True
                     holdout_touched = True
                     d_chk = None
+                if d_chk is not None:
+                    parsed_date_by_key[ts_key] = d_chk
                 gen_ny = (
                     generated_at_dt.astimezone(ny_tz).date()
                     if generated_at_dt is not None
@@ -10795,6 +11036,10 @@ def _extract_record_nyse_sessions(
             malformed_mature = True
             holdout_touched = True
         alert_dt = al_dt or sig_dt
+        alert_ny_d = parsed_date_by_key.get("alert_ts_utc") or parsed_date_by_key.get(
+            "signal_ts_utc"
+        )
+        ent_ny_d = parsed_date_by_key.get("entry_ts_utc")
         for post_k in (
             "eval_ts_utc",
             "stop_exit_ts_utc",
@@ -10803,6 +11048,7 @@ def _extract_record_nyse_sessions(
             "horizon_end_utc",
         ):
             post_dt = parsed_ts_by_key.get(post_k)
+            post_d = parsed_date_by_key.get(post_k)
             if post_dt is not None:
                 if alert_dt is not None and post_dt < alert_dt:
                     malformed_mature = True
@@ -10811,6 +11057,13 @@ def _extract_record_nyse_sessions(
                     malformed_mature = True
                     holdout_touched = True
                 if generated_at_dt is not None and post_dt > generated_at_dt:
+                    malformed_mature = True
+                    holdout_touched = True
+            elif post_d is not None:
+                if alert_ny_d is not None and post_d < alert_ny_d:
+                    malformed_mature = True
+                    holdout_touched = True
+                if ent_ny_d is not None and post_d < ent_ny_d:
                     malformed_mature = True
                     holdout_touched = True
         if track is not None and rec.get("track") != track:
@@ -10915,7 +11168,15 @@ def _has_verified_real_sip_provenance(prov_raw: Any, alert_doc: Mapping[str, Any
     def _walk(node: Any, key_name: str | None = None) -> bool:
         nonlocal found_positive
         if isinstance(node, Mapping):
-            if node.get("sip") is False or node.get("real_sip") is False:
+            if (
+                node.get("sip") is False
+                or node.get("real_sip") is False
+                or node.get("delayed") is True
+                or node.get("synthetic") is True
+                or node.get("is_replay") is True
+                or node.get("simulated") is True
+                or node.get("mock") is True
+            ):
                 return False
             if node.get("sip") is True or node.get("real_sip") is True:
                 found_positive = True
@@ -10944,6 +11205,22 @@ def _raw_opt_float(val: Any) -> float | None:
     except (TypeError, ValueError):
         return None
     return fv if math.isfinite(fv) else None
+
+
+def _raw_opt_decimal(val: Any) -> Decimal | None:
+    """Parse exact finite Decimal so 0.94999999999999999 and -1e-400 never round or underflow."""
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        if isinstance(val, Decimal):
+            dv = val
+        elif isinstance(val, str):
+            dv = Decimal(val.strip())
+        else:
+            dv = Decimal(str(val))
+    except (InvalidOperation, ValueError):
+        return None
+    return dv if dv.is_finite() else None
 
 
 def _compute_track_monotonic_objective_bps(recs: list[dict[str, Any]]) -> float | None:
@@ -10982,7 +11259,7 @@ def _extract_alert_after_maturity() -> str:
         "w30_live_alert_after_performance_manifest.json",
         "alert_after_performance_manifest.json",
     ):
-        loaded, err = _read_trusted_paper_json(fname)
+        loaded, err = _read_trusted_paper_json(fname, strict_decimal=True)
         if err is None and loaded:
             alert_doc = loaded
             read_err = None
@@ -11010,12 +11287,15 @@ def _extract_alert_after_maturity() -> str:
 
     prov_raw = alert_doc.get("source_provenance")
     has_real_sip = _has_verified_real_sip_provenance(prov_raw, alert_doc)
-    doc_txt = json.dumps(alert_doc).upper()
+    doc_txt = json.dumps(alert_doc, default=str).upper()
     if any(tok in doc_txt for tok in ("SYNTHETIC", "REPLAY", "MOCK", "FAKE")):
         return "0/20 NYSE sessions (graded=0, optuna_locked)"
 
     now_utc = datetime.now(UTC)
-    gen_dt = _parse_utc_iso(alert_doc.get("generated_at_utc"))
+    has_gen_key = "generated_at_utc" in alert_doc
+    gen_dt = _parse_utc_iso(alert_doc.get("generated_at_utc")) if has_gen_key else None
+    if has_gen_key and (gen_dt is None or gen_dt > now_utc + timedelta(seconds=60)):
+        return "0/20 NYSE sessions (graded=0, optuna_locked)"
     ingestion_degraded = bool(alert_doc.get("ingestion_degraded"))
     tuning = _as_dict(alert_doc.get("compounding_tuning_signals"))
     by_track_signals = _as_dict(tuning.get("by_track_signals"))
@@ -11025,7 +11305,7 @@ def _extract_alert_after_maturity() -> str:
         records = _as_list(alert_doc.get("rows"))
 
     def _record_sip_compromised(rec: dict[str, Any]) -> bool:
-        if rec.get("sip") is False or rec.get("real_sip") is False:
+        if rec.get("sip") is False or rec.get("real_sip") is False or rec.get("delayed") is True:
             return True
         if rec.get("source_provenance") is not None and not _has_verified_real_sip_provenance(
             rec.get("source_provenance"), rec
@@ -11044,7 +11324,14 @@ def _extract_alert_after_maturity() -> str:
         )
         feed_fields = {
             k: rec[k]
-            for k in ("feed", "sip_feed", "market_data_feed", "provider", "data_source")
+            for k in (
+                "feed",
+                "feed_source",
+                "sip_feed",
+                "market_data_feed",
+                "provider",
+                "data_source",
+            )
             if k in rec and rec[k] is not None
         }
         src_val = rec.get("source")
@@ -11079,9 +11366,9 @@ def _extract_alert_after_maturity() -> str:
         req_alerts: int,
         cov_ratio: float | None,
         min_cov_req: float,
-        pbo: float | None,
-        dsr: float | None,
-        spa_p: float | None,
+        pbo: Decimal | None,
+        dsr: Decimal | None,
+        spa_p: Decimal | None,
         upstream_ready: bool | None,
         refusals: list[Any],
         cal_status: str,
@@ -11111,11 +11398,11 @@ def _extract_alert_after_maturity() -> str:
             and cov_ratio is not None
             and cov_ratio >= max(_OPTUNA_MIN_COVERAGE, min_cov_req)
             and pbo is not None
-            and 0.0 <= pbo < _OPTUNA_MAX_PBO_EXCLUSIVE
+            and Decimal("0") <= pbo < Decimal("0.50")
             and dsr is not None
-            and dsr >= _OPTUNA_MIN_DSR_INCLUSIVE
+            and Decimal("0.95") <= dsr <= Decimal("1")
             and spa_p is not None
-            and 0.0 <= spa_p < _OPTUNA_MAX_SPA_P_EXCLUSIVE
+            and Decimal("0") <= spa_p < Decimal("0.05")
         )
         return sess_n, grad_n, eligible
 
@@ -11220,15 +11507,15 @@ def _extract_alert_after_maturity() -> str:
                 )
                 or _OPTUNA_MIN_COVERAGE
             )
-            pbo = _raw_opt_float(tsig.get("cpcv_pbo"))
-            dsr = _raw_opt_float(
+            pbo = _raw_opt_decimal(tsig.get("cpcv_pbo"))
+            dsr = _raw_opt_decimal(
                 _first_non_none(
                     tsig.get("dsr"),
                     tsig.get("oos_dsr"),
                     tsig.get("deflated_sharpe_ratio"),
                 )
             )
-            spa_p = _raw_opt_float(
+            spa_p = _raw_opt_decimal(
                 _first_non_none(
                     tsig.get("spa_p"),
                     tsig.get("spa_p_value"),
@@ -11407,15 +11694,15 @@ def _extract_alert_after_maturity() -> str:
                 )
                 or _OPTUNA_MIN_COVERAGE
             )
-            pbo = _raw_opt_float(ts_val.get("cpcv_pbo"))
-            dsr = _raw_opt_float(
+            pbo = _raw_opt_decimal(ts_val.get("cpcv_pbo"))
+            dsr = _raw_opt_decimal(
                 _first_non_none(
                     ts_val.get("dsr"),
                     ts_val.get("oos_dsr"),
                     ts_val.get("deflated_sharpe_ratio"),
                 )
             )
-            spa_p = _raw_opt_float(
+            spa_p = _raw_opt_decimal(
                 _first_non_none(
                     ts_val.get("spa_p"),
                     ts_val.get("spa_p_value"),
@@ -11487,7 +11774,9 @@ def _extract_alert_after_maturity() -> str:
             gate_lbl = "optuna_eligible" if elig else "optuna_locked"
             return f"{sess_n}/{req_s} NYSE sessions (graded={grad_n}, {gate_lbl})"
 
-    rec_sess, rec_mat, rec_holdout, _, _ = _extract_record_nyse_sessions(records)
+    rec_sess, rec_mat, rec_holdout, _, _ = _extract_record_nyse_sessions(
+        records, generated_at_dt=gen_dt, now_dt=now_utc
+    )
     cohort = _as_dict(alert_doc.get("cohort_summary"))
     sess_rep = _opt_int(
         _first_non_none(
@@ -11515,8 +11804,8 @@ def _extract_alert_after_maturity() -> str:
             )
             or _OPTUNA_MIN_COVERAGE
         ),
-        pbo=_raw_opt_float(_first_non_none(tuning.get("cpcv_pbo"), alert_doc.get("cpcv_pbo"))),
-        dsr=_raw_opt_float(
+        pbo=_raw_opt_decimal(_first_non_none(tuning.get("cpcv_pbo"), alert_doc.get("cpcv_pbo"))),
+        dsr=_raw_opt_decimal(
             _first_non_none(
                 tuning.get("dsr"),
                 tuning.get("oos_dsr"),
@@ -11524,7 +11813,7 @@ def _extract_alert_after_maturity() -> str:
                 alert_doc.get("oos_dsr"),
             )
         ),
-        spa_p=_raw_opt_float(
+        spa_p=_raw_opt_decimal(
             _first_non_none(
                 tuning.get("spa_p"),
                 tuning.get("spa_p_value"),
@@ -11865,7 +12154,7 @@ def _validate_paper_perf_doc(perf_doc: dict[str, Any], now: datetime) -> str | N
 
 
 def _validate_paper_lane_metrics(
-    account: str, per_lane: dict[str, Any]
+    account: str, per_lane: dict[str, Any], *, now_utc: datetime | None = None
 ) -> tuple[dict[str, Any] | None, str | None]:
     """Validate per-lane paper metrics identity and custody flags before publishing."""
     if any(_key(k) == account and k != account for k in per_lane):
@@ -11938,6 +12227,25 @@ def _validate_paper_lane_metrics(
                 )
             ):
                 return None, "UNVERIFIED_PROVENANCE"
+    eff_now = now_utc or datetime.now(UTC)
+    now_ep = eff_now.timestamp()
+    raw_obs_ep = raw.get("status_observed_epoch_seconds")
+    if "status_observed_epoch_seconds" in raw:
+        obs_ep_f = _raw_opt_float(raw_obs_ep)
+        if obs_ep_f is None or not (-60.0 <= (now_ep - obs_ep_f) <= 180.0):
+            return None, "STALE_LANE_OBSERVATION"
+    for obs_k in (
+        "status_generated_at_utc",
+        "status_observed_at_utc",
+        "observed_at_utc",
+        "generated_at_utc",
+        "as_of_utc",
+        "updated_at_utc",
+    ):
+        if obs_k in raw and raw.get(obs_k) is not None:
+            obs_dt = _parse_utc_iso(raw.get(obs_k))
+            if obs_dt is None or not (-60.0 <= (eff_now - obs_dt).total_seconds() <= 180.0):
+                return None, "STALE_LANE_OBSERVATION"
     if account == "IBKR_DU_4002" and _has_conflicting_nested_account_ids(
         raw, str(acct_id).strip() if acct_id is not None else ""
     ):
@@ -11967,10 +12275,18 @@ def _validate_ibkr_paper_doc(
         _is_explicitly_live_or_unsafe_paper_doc(ibkr_doc)
         or _has_forbidden_mixed_or_live_keys(ibkr_doc)
         or _has_conflicting_nested_account_ids(ibkr_doc, ibkr_aid_s)
+        or _has_live_or_invalid_ibkr_port(ibkr_doc)
     ):
         return "UNVERIFIED_PROVENANCE"
     if not _fresh(ibkr_doc, now, True):
         return "STALE_IBKR"
+    for obs_k in ("observed_at_utc", "status_observed_at_utc", "last_observer_utc"):
+        if obs_k in ibkr_doc and ibkr_doc.get(obs_k) is not None:
+            obs_dt = _parse_utc_iso(ibkr_doc.get(obs_k))
+            if obs_dt is None or not (
+                -_PAPER_FUTURE_SKEW_SECS <= (now - obs_dt).total_seconds() <= 180.0
+            ):
+                return "STALE_IBKR"
     if metrics is not None and (
         metrics.get("account_id") != ibkr_doc["account_id"]
         or _has_forbidden_mixed_or_live_keys(metrics)
@@ -12122,7 +12438,7 @@ def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str,
         lane_metrics: dict[str, Any] | None = None
         lane_err = perf_err
         if lane_err is None:
-            lane_metrics, lane_err = _validate_paper_lane_metrics(account, per_lane)
+            lane_metrics, lane_err = _validate_paper_lane_metrics(account, per_lane, now_utc=now)
 
         acct_ibkr_err: str | None = None
         if is_ibkr:
@@ -12401,6 +12717,8 @@ def _build_all_lanes_provenance_rows(lane_filter: str = "ALL") -> list[dict[str,
                 prot_status = "BREAKER_LATCHED"
             elif (reconcile_faults or 0) > 0 or hold_active:
                 prot_status = "FAULT_HELD"
+            elif equity is None or equity <= 0.0:
+                prot_status = "UNKNOWN"
             else:
                 prot_status = "PROTECTED"
 

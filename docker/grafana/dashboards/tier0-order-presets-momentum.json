@@ -182,7 +182,7 @@
       },
       "targets": [
         {
-          "expr": "max((tier0_paper_farm_active_trailed_positions and ((time() - timestamp(tier0_paper_farm_active_trailed_positions)) <= 120)))",
+          "expr": "max((tier0_paper_farm_active_trailed_positions and ((time() - timestamp(tier0_paper_farm_active_trailed_positions)) <= 120) and on() ((time() - tier0_execution_status_observed_epoch_seconds) <= 120)))",
           "instant": true,
           "refId": "A"
         }
@@ -596,12 +596,12 @@
       },
       "targets": [
         {
-          "expr": "max by (symbol, account, session, order_mode) ((tier0_position_profit_lock_tier{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"} and ((time() - timestamp(tier0_position_profit_lock_tier{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"})) <= 120)))",
+          "expr": "max by (symbol, account, session, order_mode) ((tier0_position_profit_lock_tier{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"} and ((time() - timestamp(tier0_position_profit_lock_tier{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"})) <= 120) and on() ((time() - tier0_execution_status_observed_epoch_seconds) <= 120)))",
           "legendFormat": "Lock Tier \u00b7 {{symbol}} ({{account}} / {{session}})",
           "refId": "A"
         },
         {
-          "expr": "max by (symbol, account) ((tier0_position_fast_sell_armed{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"} and ((time() - timestamp(tier0_position_fast_sell_armed{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"})) <= 120)))",
+          "expr": "max by (symbol, account) ((tier0_position_fast_sell_armed{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"} and ((time() - timestamp(tier0_position_fast_sell_armed{symbol=~\"$symbol\", account=~\"$account\", symbol!=\"\"})) <= 120) and on() ((time() - tier0_execution_status_observed_epoch_seconds) <= 120)))",
           "legendFormat": "Fast-Sell \u00b7 {{symbol}} ({{account}})",
           "refId": "B"
         }

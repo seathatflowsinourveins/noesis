@@ -606,8 +606,14 @@ def test_performance_aggregator_and_finos_openbb_export(tmp_path: Path) -> None:
         )
         lane.write_status(equity=102_500.0, session="RTH")
         with duckdb.connect(str(lane.duckdb_path)) as conn:
-            conn.execute("CREATE TABLE paper_roundtrips (ts_utc VARCHAR, realized_pnl_usd DOUBLE)")
-            conn.execute("INSERT INTO paper_roundtrips VALUES ('2026-10-15T15:00:00Z', 125.5)")
+            conn.execute(
+                "CREATE TABLE paper_roundtrips "
+                "(account VARCHAR, ts_utc VARCHAR, realized_pnl_usd DOUBLE)"
+            )
+            conn.execute(
+                "INSERT INTO paper_roundtrips VALUES (?, '2026-10-15T15:00:00Z', 125.5)",
+                [lane.account],
+            )
     coord.ibkr.write_status(gateway_ready=True, equity=250_000.0)
 
     manifest = aggregate_paper_farm_performance(tmp_path)
@@ -3738,6 +3744,7 @@ def test_phase3_1000rpm_3000rpm_venue_handles_tv_coordination_and_mcp(
     (tmp_path / "paper_farm_execution_status.json").write_text(
         json.dumps(
             {
+                "generated_at_utc": datetime.now(UTC).isoformat(),
                 "status": "SUPERVISING",
                 "paper_only": True,
                 "live_execution_enabled": False,
@@ -5173,6 +5180,12 @@ def test_phase4_auto_adoption_premarket_nvda_synthetic_trailing_climax_reverse_a
     assert (
         status_doc["active_positions"][0]["execution_mechanism"]
         == "SYNTHETIC_TICK_SUPERVISED_COLLARED_LIMIT"
+    )
+    # Restore active SUPERVISING state after run_execution shutdown for telemetry export.
+    status_doc["status"] = "SUPERVISING"
+    status_doc["generated_at_utc"] = datetime.now(UTC).isoformat()
+    (e2e_dir / "paper_farm_execution_status.json").write_text(
+        json.dumps(status_doc), encoding="utf-8"
     )
 
     coord_doc = reconcile_staged_tv_presets_for_engine(

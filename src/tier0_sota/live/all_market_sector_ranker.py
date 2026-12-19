@@ -21,12 +21,14 @@ Implements:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import logging
 import math
 import os
 import re
+import stat
 import tempfile
 import time
 from collections.abc import Mapping, Sequence
@@ -2082,12 +2084,38 @@ def _session_feed(instant: datetime) -> tuple[str, str]:
     return session, resolve_session_market_feed(session, ns).value
 
 
+def _read_regular_bytes(directory: Path, filename: str) -> bytes:
+    """Open a regular non-symlink file inside non-symlink directory via dir_fd + O_NOFOLLOW."""
+    if "/" in filename or "\\" in filename or filename in ("", ".", ".."):
+        raise ValueError(f"Unsafe filename: {filename}")
+    if directory.is_symlink():
+        raise ValueError(f"Symlinked directory rejected: {directory}")
+    o_dir = getattr(os, "O_DIRECTORY", 0)
+    no_follow = getattr(os, "O_NOFOLLOW", 0)
+    dir_fd = os.open(directory, os.O_RDONLY | o_dir | no_follow)
+    try:
+        file_fd = os.open(filename, os.O_RDONLY | no_follow, dir_fd=dir_fd)
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(dir_fd)
+    try:
+        st = os.fstat(file_fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            raise ValueError(f"Non-regular or hardlinked file rejected: {directory / filename}")
+        with os.fdopen(file_fd, "rb") as fh:
+            return fh.read()
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.close(file_fd)
+        raise
+
+
 def _source_bytes(directory: Path) -> tuple[bytes, bytes]:
     from tier0_sota.live.scanner import DEFAULT_GRAND_MARKET_RANKING_FILENAME
 
-    return (directory / _MOVERS).read_bytes(), (
-        directory / DEFAULT_GRAND_MARKET_RANKING_FILENAME
-    ).read_bytes()
+    return _read_regular_bytes(directory, _MOVERS), _read_regular_bytes(
+        directory, DEFAULT_GRAND_MARKET_RANKING_FILENAME
+    )
 
 
 def _identity(raw: tuple[bytes, bytes], doc: dict[str, Any]) -> dict[str, Any]:
@@ -2511,7 +2539,7 @@ def load_live_all_market_5pillar_snapshot(
     }
     try:
         _guard_paths(data_root, directory)
-        movers = (directory / _MOVERS).read_bytes()
+        movers = _read_regular_bytes(directory, _MOVERS)
         doc = json.loads(movers)
         instant = rc._parse_utc_instant(doc["generated_at_utc"])
         now = now_utc or datetime.now(UTC)
@@ -2525,7 +2553,7 @@ def load_live_all_market_5pillar_snapshot(
             return result
         identity = _identity(raw, doc)
         result.update(feed_source=identity["feed_source"], session=identity["session"])
-        receipt = (directory / _RECEIPT).read_bytes()
+        receipt = _read_regular_bytes(directory, _RECEIPT)
         record = json.loads(receipt)
         observed = rc._nonneg_int(record["observed_snapshots"])
         below = rc._nonneg_int(record["below_sweep_floor"])
@@ -2537,7 +2565,7 @@ def load_live_all_market_5pillar_snapshot(
         ):
             return result
         identity.update(observed_snapshots=observed, below_sweep_floor=below)
-        content = [(directory / name).read_bytes() for name in _FILES]
+        content = [_read_regular_bytes(directory, name) for name in _FILES]
         ranked, board = (pl.read_parquet(data) for data in content)
         expected = {**identity, "row_count": ranked.height, "board_count": board.height}
         metadata = json.dumps(expected, sort_keys=True)

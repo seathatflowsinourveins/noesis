@@ -145,13 +145,18 @@ def _open_regular_nofollow_fd(path: Path, *, allowed_root: Path | None = None) -
     if path.is_symlink():
         return None
     if allowed_root is not None:
-        if allowed_root.is_symlink():
+        if allowed_root.is_symlink() or ".." in path.parts or ".." in allowed_root.parts:
             return None
-        root = allowed_root.resolve(strict=False)
+        walk_root = allowed_root
         try:
-            rel_parts = path.resolve(strict=False).relative_to(root).parts
+            rel_parts = path.relative_to(walk_root).parts
         except ValueError:
-            return None
+            walk_root = allowed_root.resolve(strict=False)
+            try:
+                rel_parts = path.relative_to(walk_root).parts
+            except ValueError:
+                return None
+        root = walk_root
         if not rel_parts or any(part in ("", ".", "..") for part in rel_parts):
             return None
         cur = root
@@ -519,6 +524,48 @@ def _doc_contains_forbidden_live_tokens(
     return False
 
 
+_VALID_IBKR_PAPER_PORTS = frozenset({4002, 7497})
+_LIVE_IBKR_PORTS = frozenset({4001, 7496})
+
+
+def _has_live_or_invalid_ibkr_port(doc: Any) -> bool:
+    """Return True if an IBKR status doc carries LIVE gateway ports (4001/7496) or endpoints."""
+    port_keys = frozenset({"port", "ibkr_port", "tws_port", "gateway_port", "broker_port"})
+    url_keys = frozenset({"endpoint", "host", "broker_endpoint", "gateway_url", "tws_endpoint"})
+
+    def _walk(node: Any) -> bool:
+        if isinstance(node, Mapping):
+            for kr, vr in node.items():
+                kl = str(kr).strip().lower()
+                if kl in port_keys and vr is not None:
+                    if isinstance(vr, bool):
+                        return True
+                    try:
+                        pv = int(vr)
+                    except (TypeError, ValueError):
+                        return True
+                    if pv in _LIVE_IBKR_PORTS or pv not in _VALID_IBKR_PAPER_PORTS:
+                        return True
+                elif kl in url_keys and isinstance(vr, str) and vr.strip():
+                    vu = vr.strip().upper()
+                    if (
+                        "LIVE" in vu
+                        or "IBKR_LIVE" in vu
+                        or any(
+                            int(pt) not in _VALID_IBKR_PAPER_PORTS
+                            for pt in re.findall(r":(\d{4,5})\b", vu)
+                        )
+                    ):
+                        return True
+                elif _walk(vr):
+                    return True
+        elif isinstance(node, (list, tuple)):
+            return any(_walk(it) for it in node)
+        return False
+
+    return _walk(doc)
+
+
 def _is_unsafe_paper_source_doc(
     path: Path,
     doc: Mapping[str, Any],
@@ -634,6 +681,8 @@ def _is_unsafe_paper_source_doc(
         _collect_dus(doc)
         if len(du_ids) > 1 or any(not re.fullmatch(r"DU[A-Z0-9]{4,}", d) for d in du_ids):
             return True
+        if _has_live_or_invalid_ibkr_port(doc):
+            return True
     return False
 
 
@@ -663,13 +712,20 @@ def _is_affirmatively_verified_paper_doc(
     age = now_utc.timestamp() - gen_ts
     if not (-60.0 <= age <= max_age_secs):
         return False
+    for obs_k in ("observed_at_utc", "status_observed_at_utc", "last_observer_utc"):
+        if obs_k in doc and doc.get(obs_k) is not None:
+            obs_ts = _parse_receipt_iso_utc(doc.get(obs_k))
+            if obs_ts is None or not (-60.0 <= (now_utc.timestamp() - obs_ts) <= max_age_secs):
+                return False
     if expected_account is not None:
         alias = str(doc.get("account_alias") or doc.get("account") or "").strip()
         if alias != expected_account:
             return False
         if expected_account == IBKR_PAPER_ACCOUNT:
             acct_id_s = str(doc.get("account_id") or "").strip()
-            if not re.fullmatch(r"DU[A-Z0-9]{4,}", acct_id_s):
+            if not re.fullmatch(r"DU[A-Z0-9]{4,}", acct_id_s) or _has_live_or_invalid_ibkr_port(
+                doc
+            ):
                 return False
     return True
 
@@ -1700,7 +1756,11 @@ def _read_lane_anchor_ledger(
 
 
 def _table_has_live_or_wrong_account_rows(
-    conn: duckdb.DuckDBPyConnection, table_name: str, expected_account: str | None
+    conn: duckdb.DuckDBPyConnection,
+    table_name: str,
+    expected_account: str | None,
+    *,
+    expected_account_id: str | None = None,
 ) -> bool:
     """Return True if a paper ledger table contains LIVE/account-id blocklist or cross-lane rows."""
     cols = {
@@ -1741,16 +1801,23 @@ def _table_has_live_or_wrong_account_rows(
     id_cols = [
         cols[c] for c in ("account", "account_alias", "account_id", "lane", "lane_id") if c in cols
     ]
-    if exp_acct and id_cols:
-        blank_pred = " AND ".join(
-            f"({c} IS NULL OR trim(CAST({c} AS VARCHAR)) = '')" for c in id_cols
-        )
-        null_cnt_row = conn.execute(
-            f"SELECT COUNT(*) FROM {table_name} WHERE {blank_pred}"  # noqa: S608
-        ).fetchone()
-        if null_cnt_row and int(null_cnt_row[0] or 0) > 0:
-            return True
+    if exp_acct:
+        if not id_cols:
+            if table_name != "paper_entry_decisions":
+                cnt_r = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()  # noqa: S608
+                if cnt_r and int(cnt_r[0] or 0) > 0:
+                    return True
+        else:
+            blank_pred = " AND ".join(
+                f"({c} IS NULL OR trim(CAST({c} AS VARCHAR)) = '')" for c in id_cols
+            )
+            null_cnt_row = conn.execute(
+                f"SELECT COUNT(*) FROM {table_name} WHERE {blank_pred}"  # noqa: S608
+            ).fetchone()
+            if null_cnt_row and int(null_cnt_row[0] or 0) > 0:
+                return True
 
+    exp_aid_u = str(expected_account_id or "").strip().upper()
     for col_key, col_sql in cols.items():
         if col_key in {"account", "account_alias", "account_id"}:
             vals = conn.execute(
@@ -1759,27 +1826,34 @@ def _table_has_live_or_wrong_account_rows(
             ).fetchall()
             for (v_raw,) in vals:
                 v = str(v_raw or "").upper()
-                if "LIVE" in v or _BLOCKED_LIVE_ACCT_NUM in v or v.startswith("LV"):
+                if (
+                    "LIVE" in v
+                    or _BLOCKED_LIVE_ACCT_NUM in v
+                    or v.startswith("LV")
+                    or bool(re.fullmatch(r"U[A-Z0-9]{4,}", v))
+                ):
                     return True
                 if exp_acct:
                     if v in ALL_FARM_ACCOUNTS and v != exp_acct:
                         return True
                     if col_key in {"account", "account_alias"}:
-                        if (
-                            v.startswith(("ALPACA_", "IBKR_", "DU"))
-                            or v in {"PA1", "PA2", "PA3", "IBKR"}
-                        ) and v not in allowed_accts:
+                        if v not in allowed_accts:
                             return True
                     elif col_key == "account_id":
                         is_du = bool(re.fullmatch(r"DU[A-Z0-9]{4,}", v))
                         if exp_acct == IBKR_PAPER_ACCOUNT:
                             if not is_du and v not in allowed_accts:
                                 return True
-                        elif (
-                            is_du
-                            or v.startswith(("ALPACA_", "IBKR_", "DU"))
-                            or v in {"PA1", "PA2", "PA3", "IBKR"}
-                        ) and v not in allowed_accts:
+                            if is_du and (not exp_aid_u or v != exp_aid_u):
+                                return True
+                        elif table_name == "paper_daily_fuse":
+                            if (
+                                is_du
+                                or v.startswith(("ALPACA_", "IBKR_", "DU"))
+                                or v in {"PA1", "PA2", "PA3", "IBKR"}
+                            ) and v not in allowed_accts:
+                                return True
+                        elif v not in allowed_accts:
                             return True
             if col_key == "account_id":
                 distinct_du = {
@@ -1835,6 +1909,7 @@ def _populate_duckdb_counts(
     today_et: date,
     *,
     expected_account: str | None = None,
+    expected_account_id: str | None = None,
     paper_strict: bool = True,
 ) -> None:
     tables = {row[0] for row in conn.execute("SHOW TABLES").fetchall()}
@@ -1851,7 +1926,7 @@ def _populate_duckdb_counts(
             "paper_daily_fuse",
         ):
             if tbl_name in tables and _table_has_live_or_wrong_account_rows(
-                conn, tbl_name, expected_account
+                conn, tbl_name, expected_account, expected_account_id=expected_account_id
             ):
                 raise _UnsafeDuckDBError(f"LIVE or cross-account row in {tbl_name}")
     if "paper_wire_orders" in tables:
@@ -2182,6 +2257,7 @@ def _read_duckdb_counts(
     *,
     allowed_root: Path | None = None,
     expected_account: str | None = None,
+    expected_account_id: str | None = None,
     paper_strict: bool = True,
 ) -> dict[str, Any]:
     today_et = today_et or datetime.now(_NY_TZ).date()
@@ -2209,6 +2285,7 @@ def _read_duckdb_counts(
                     staged,
                     today_et,
                     expected_account=expected_account,
+                    expected_account_id=expected_account_id,
                     paper_strict=paper_strict,
                 )
             return staged
@@ -2255,6 +2332,7 @@ def _read_duckdb_counts(
                     snap_staged,
                     today_et,
                     expected_account=expected_account,
+                    expected_account_id=expected_account_id,
                     paper_strict=paper_strict,
                 )
             snap_staged["ledger_read_ok"] = False
@@ -2376,9 +2454,30 @@ def _collect_tv_half_auto_telemetry(
             or raw_coord_doc.get("live_execution_enabled") is not False
         )
     )
+    coord_gen_ts = (
+        _parse_receipt_iso_utc(raw_coord_doc.get("generated_at_utc"))
+        if isinstance(raw_coord_doc, Mapping) and raw_coord_doc
+        else None
+    )
+    coord_fresh = (
+        coord_gen_ts is not None and -60.0 <= (ref_now.timestamp() - coord_gen_ts) <= 120.0
+    )
+    coord_live_ok = bool(raw_coord_doc) and not coord_tainted and coord_fresh
     coord_doc = {} if coord_tainted else raw_coord_doc
     exec_path = manifest_dir / "paper_farm_execution_status.json"
     raw_exec_doc = _read_json_safe(exec_path, allowed_root=manifest_dir)
+    exec_gen_ts = (
+        _parse_receipt_iso_utc(raw_exec_doc.get("generated_at_utc"))
+        if isinstance(raw_exec_doc, Mapping) and raw_exec_doc
+        else None
+    )
+    exec_fresh = exec_gen_ts is not None and -60.0 <= (ref_now.timestamp() - exec_gen_ts) <= 120.0
+    exec_status_u = (
+        str(raw_exec_doc.get("status") or "").strip().upper()
+        if isinstance(raw_exec_doc, Mapping)
+        else ""
+    )
+    exec_healthy = exec_status_u == "SUPERVISING"
     exec_tainted = _is_unsafe_paper_source_doc(exec_path, raw_exec_doc) or (
         bool(raw_exec_doc)
         and (
@@ -2386,7 +2485,8 @@ def _collect_tv_half_auto_telemetry(
             or raw_exec_doc.get("live_execution_enabled") is not False
         )
     )
-    exec_doc = {} if exec_tainted else raw_exec_doc
+    exec_live_ok = bool(raw_exec_doc) and not exec_tainted and exec_fresh and exec_healthy
+    exec_doc = raw_exec_doc if exec_live_ok else {}
     scan_list = _trusted_preset_list(pack_dir / "staged_scan_presets.json")
     manual_pack_path = pack_dir / "staged_tv_presets.json"
     manual_root_path = manifest_dir / "staged_tv_presets.json"
@@ -2598,57 +2698,94 @@ def _collect_tv_half_auto_telemetry(
         if isinstance(cockpit_doc.get("openbb_rows"), list)
         else top_symbols
     )
-    # P1-04: Distinguish empty exec_doc active_positions vs missing; reject untrusted coord_doc.
-    if not exec_tainted and "active_positions" in exec_doc:
+    # P1-04 & R8 P1-10: Require fresh healthy SUPERVISING exec_doc (never DEAD/stale fallback).
+    if exec_live_ok and "active_positions" in exec_doc:
         active_pos_raw = exec_doc.get("active_positions")
-        pos_source_trusted = not exec_tainted
-    elif not coord_tainted and coord_doc and not exec_tainted:
+        pos_source_trusted = True
+        exec_obs_epoch: float | None = float(exec_gen_ts) if exec_gen_ts is not None else None
+    elif not raw_exec_doc and coord_live_ok:
         active_pos_raw = coord_doc.get("active_positions")
         pos_source_trusted = (
             coord_doc.get("paper_only") is True and coord_doc.get("live_execution_enabled") is False
         )
+        exec_obs_epoch = (
+            float(coord_gen_ts) if (pos_source_trusted and coord_gen_ts is not None) else None
+        )
     else:
         active_pos_raw = None
         pos_source_trusted = False
+        exec_obs_epoch = float(exec_gen_ts) if (exec_live_ok and exec_gen_ts is not None) else None
+
+    def _active_pos_item_ok(pos_item: Any) -> bool:
+        if not isinstance(pos_item, dict):
+            return False
+        if (
+            str(pos_item.get("account") or "").strip().upper() not in ALL_FARM_ACCOUNTS
+            or pos_item.get("paper_only", True) is not True
+            or pos_item.get("live_execution_enabled", False) is not False
+        ):
+            return False
+        pst = str(pos_item.get("status") or "").strip().upper()
+        if pst in {"DEAD", "STOPPED", "CLOSED", "DOWN", "ERROR", "HALTED", "FAULT"}:
+            return False
+        for pk in ("observed_at_utc", "generated_at_utc", "updated_at_utc"):
+            if pk in pos_item and pos_item.get(pk) is not None:
+                pts = _parse_receipt_iso_utc(pos_item.get(pk))
+                if pts is None or not (-60.0 <= (ref_now.timestamp() - pts) <= 120.0):
+                    return False
+        return True
+
     active_positions = (
-        [
-            p
-            for p in active_pos_raw
-            if isinstance(p, dict)
-            and str(p.get("account") or "").strip().upper() in ALL_FARM_ACCOUNTS
-            and p.get("paper_only", True) is True
-            and p.get("live_execution_enabled", False) is False
-        ]
+        [p for p in active_pos_raw if _active_pos_item_ok(p)]
         if pos_source_trusted and isinstance(active_pos_raw, list)
         else []
     )
-    venue_handles_raw = exec_doc.get("venue_order_handles") or coord_doc.get("venue_order_handles")
+    venue_handles_raw = exec_doc.get("venue_order_handles") or (
+        coord_doc.get("venue_order_handles") if coord_live_ok else None
+    )
     venue_order_handles = dict(venue_handles_raw) if isinstance(venue_handles_raw, dict) else {}
-    live_rpm_raw = exec_doc.get("rate_budget_live_rpm")
+    live_rpm_raw = exec_doc.get("rate_budget_live_rpm") if exec_live_ok else None
     rate_budget_live_rpm = dict(live_rpm_raw) if isinstance(live_rpm_raw, dict) else {}
-    adopted_external_n = max(
-        int(exec_doc.get("adopted_external_positions_count") or 0),
-        int(coord_doc.get("adopted_external_positions_count") or 0),
-        sum(1 for p in active_positions if p.get("adopted_external") is True),
+    exec_counts_valid = exec_live_ok or (not raw_exec_doc and coord_live_ok)
+    adopted_external_n: int | None = (
+        max(
+            int(exec_doc.get("adopted_external_positions_count") or 0) if exec_live_ok else 0,
+            int(coord_doc.get("adopted_external_positions_count") or 0) if not raw_exec_doc else 0,
+            sum(1 for p in active_positions if p.get("adopted_external") is True),
+        )
+        if exec_counts_valid
+        else None
     )
-    synthetic_offhours_n = max(
-        int(exec_doc.get("synthetic_offhours_trailed_count") or 0),
-        int(coord_doc.get("synthetic_offhours_trailed_count") or 0),
-        sum(
-            1
-            for p in active_positions
-            if str(p.get("execution_mechanism") or "").startswith("SYNTHETIC_")
-        ),
+    synthetic_offhours_n: int | None = (
+        max(
+            int(exec_doc.get("synthetic_offhours_trailed_count") or 0) if exec_live_ok else 0,
+            int(coord_doc.get("synthetic_offhours_trailed_count") or 0) if not raw_exec_doc else 0,
+            sum(
+                1
+                for p in active_positions
+                if str(p.get("execution_mechanism") or "").startswith("SYNTHETIC_")
+            ),
+        )
+        if exec_counts_valid
+        else None
     )
-    peak_reverse_n = max(
-        int(exec_doc.get("peak_reverse_armed_count") or 0),
-        int(coord_doc.get("peak_reverse_armed_count") or 0),
-        sum(1 for p in active_positions if p.get("peak_reverse_armed") is True),
+    peak_reverse_n: int | None = (
+        max(
+            int(exec_doc.get("peak_reverse_armed_count") or 0) if exec_live_ok else 0,
+            int(coord_doc.get("peak_reverse_armed_count") or 0) if not raw_exec_doc else 0,
+            sum(1 for p in active_positions if p.get("peak_reverse_armed") is True),
+        )
+        if exec_counts_valid
+        else None
     )
-    rapid_reentry_n = max(
-        int(exec_doc.get("rapid_reentry_ready_count") or 0),
-        int(coord_doc.get("rapid_reentry_ready_count") or 0),
-        sum(1 for p in active_positions if p.get("rapid_reentry_ready") is True),
+    rapid_reentry_n: int | None = (
+        max(
+            int(exec_doc.get("rapid_reentry_ready_count") or 0) if exec_live_ok else 0,
+            int(coord_doc.get("rapid_reentry_ready_count") or 0) if not raw_exec_doc else 0,
+            sum(1 for p in active_positions if p.get("rapid_reentry_ready") is True),
+        )
+        if exec_counts_valid
+        else None
     )
     active_session = (
         str(
@@ -2770,8 +2907,10 @@ def _collect_tv_half_auto_telemetry(
         "coordination_evaluated_count": int(coord_doc.get("staged_alerts_evaluated") or 0),
         "coordination_ready_count": int(coord_doc.get("ready_for_operator_confirm_count") or 0),
         "coordination_blocked_count": int(coord_doc.get("blocked_count") or 0),
+        "execution_status_verified": exec_counts_valid and exec_obs_epoch is not None,
+        "execution_observed_epoch_seconds": exec_obs_epoch,
         "active_trailed_positions": active_positions,
-        "active_trailed_positions_count": len(active_positions),
+        "active_trailed_positions_count": len(active_positions) if exec_counts_valid else None,
         "adopted_external_positions_count": adopted_external_n,
         "synthetic_offhours_trailed_count": synthetic_offhours_n,
         "peak_reverse_armed_count": peak_reverse_n,
@@ -3197,6 +3336,20 @@ def _collect_paper_broker_coverage_metrics(
         row_acct = str(row.get("account") or "").strip().upper()
         if row_acct not in ALL_FARM_ACCOUNTS:
             return fail
+        if row_acct != IBKR_PAPER_ACCOUNT:
+            row_short = row_acct.removeprefix("ALPACA_")
+            if "account_id" in row and row.get("account_id") is not None:
+                r_aid_s = str(row.get("account_id") or "").strip().upper()
+                if r_aid_s and r_aid_s not in {row_acct, row_short}:
+                    return fail
+            if row_acct in ALPACA_LANE_PROFILES:
+                exp_row_lane = str(ALPACA_LANE_PROFILES[row_acct]["lane_id"]).strip().upper()
+                exp_row_lane_s = exp_row_lane.split("_", 1)[0]
+                for lk in ("lane", "lane_id"):
+                    if lk in row and row.get(lk) is not None:
+                        rl_s = str(row.get(lk) or "").strip().upper()
+                        if rl_s and rl_s not in {row_acct, row_short, exp_row_lane, exp_row_lane_s}:
+                            return fail
         if (
             row.get("paper_only", True) is not True
             or row.get("live_execution_enabled", False) is not False
@@ -3266,7 +3419,7 @@ def _collect_paper_broker_coverage_metrics(
             sgh_ts = _parse_receipt_iso_utc(row.get("synthetic_guard_heartbeat_utc"))
             if sgh_ts is None or not (-60.0 <= (now.timestamp() - sgh_ts) <= 60.0):
                 return fail
-        if (rn > _DEC_ZERO or rs > _DEC_ZERO) and row.get("unprotected_reason") not in ("", None):
+        if ru == _DEC_ZERO and rf == _DEC_ZERO and row.get("unprotected_reason") not in ("", None):
             return fail
         if rn > _DEC_ZERO:
             if "resting_stop_shares" in row:
@@ -3340,6 +3493,7 @@ def _collect_paper_broker_coverage_metrics(
         or (ibkr_env is not None and str(ibkr_env).strip().upper() != "PAPER")
         or ibkr_doc.get("account_alias") != IBKR_PAPER_ACCOUNT
         or not re.fullmatch(r"DU[A-Z0-9]{4,}", ibkr_acct_id)
+        or _has_live_or_invalid_ibkr_port(ibkr_doc)
         or ibkr_doc.get("native_submitter_wired") is not True
         or ibkr_doc.get("ready") is not True
         or ibkr_doc.get("tcp_reachable") is not True
@@ -3360,20 +3514,68 @@ def _collect_paper_broker_coverage_metrics(
         return fail
     exec_st_path = manifest_dir / "paper_farm_execution_status.json"
     exec_st_raw = _read_json_safe(exec_st_path, allowed_root=manifest_dir)
-    if exec_st_raw and not _is_unsafe_paper_source_doc(exec_st_path, exec_st_raw):
-        if (
-            "ibkr_account_id" in exec_st_raw
-            and str(exec_st_raw.get("ibkr_account_id") or "").strip().upper() != ibkr_acct_id
-        ):
+    exec_st_ts = (
+        _parse_receipt_iso_utc(exec_st_raw.get("generated_at_utc"))
+        if isinstance(exec_st_raw, Mapping) and exec_st_raw
+        else None
+    )
+    if (
+        not exec_st_raw
+        or _is_unsafe_paper_source_doc(exec_st_path, exec_st_raw)
+        or exec_st_raw.get("paper_only") is not True
+        or exec_st_raw.get("live_execution_enabled") is not False
+        or exec_st_raw.get("environment", "PAPER") != "PAPER"
+        or str(exec_st_raw.get("status") or "").strip().upper() != "SUPERVISING"
+        or exec_st_ts is None
+        or not (-60.0 <= (now.timestamp() - exec_st_ts) <= 120.0)
+        or (
+            "active_session" in exec_st_raw
+            and "session" in doc
+            and exec_st_raw.get("active_session") != doc.get("session")
+        )
+        or bool(exec_st_raw.get("accounts_not_read"))
+        or bool(exec_st_raw.get("orders_unreadable_accounts"))
+    ):
+        return fail
+    if (
+        "ibkr_account_id" in exec_st_raw
+        and str(exec_st_raw.get("ibkr_account_id") or "").strip().upper() != ibkr_acct_id
+    ):
+        return fail
+    exec_pos_list = exec_st_raw.get("active_positions")
+    if exec_pos_list is not None and not isinstance(exec_pos_list, list):
+        return fail
+    if (total_whole_dec > _DEC_ZERO or frac_dec > _DEC_ZERO) and (
+        not isinstance(exec_pos_list, list) or not exec_pos_list
+    ):
+        return fail
+    if isinstance(exec_pos_list, list):
+        if "active_positions_count" in exec_st_raw and exec_st_raw.get(
+            "active_positions_count"
+        ) != len(exec_pos_list):
             return fail
-        for pos in exec_st_raw.get("active_positions") or ():
-            if (
-                isinstance(pos, Mapping)
-                and str(pos.get("account") or "").strip().upper() == IBKR_PAPER_ACCOUNT
-            ):
+        table_acct_syms: set[tuple[str, str]] = {
+            (
+                str(r.get("account") or "").strip().upper(),
+                str(r.get("symbol") or "").strip().upper(),
+            )
+            for r in table
+        }
+        exec_acct_syms: set[tuple[str, str]] = set()
+        for pos in exec_pos_list:
+            if not isinstance(pos, Mapping):
+                return fail
+            p_acct = str(pos.get("account") or "").strip().upper()
+            p_sym = str(pos.get("symbol") or "").strip().upper()
+            if not p_acct or not p_sym:
+                return fail
+            exec_acct_syms.add((p_acct, p_sym))
+            if p_acct == IBKR_PAPER_ACCOUNT:
                 p_aid = str(pos.get("account_id") or "").strip().upper()
                 if p_aid and p_aid != ibkr_acct_id:
                     return fail
+        if table_acct_syms != exec_acct_syms:
+            return fail
 
     ibkr_gen_ts = _parse_receipt_iso_utc(ibkr_doc.get("generated_at_utc"))
     ibkr_obs_ts = _parse_receipt_iso_utc(ibkr_doc.get("last_observer_utc"))
@@ -3412,16 +3614,39 @@ def _collect_paper_broker_coverage_metrics(
     ):
         return fail
     ibkr_unprot_dec = _exact_nonneg_decimal(ibkr_doc.get("unprotected_shares_count"))
+    ibkr_frac_dec = _exact_nonneg_decimal(ibkr_doc.get("fractional_unprotected_qty", 0))
     ibkr_native_dec = _exact_nonneg_decimal(ibkr_doc.get("native_covered_shares"))
     ibkr_managed_dec = _exact_nonneg_decimal(ibkr_doc.get("enforceable_managed_covered_shares"))
-    if ibkr_unprot_dec is None or ibkr_native_dec is None or ibkr_managed_dec is None:
-        return fail
-    if ibkr_managed_dec > _DEC_ZERO and (
-        ibkr_doc.get("synthetic_supervisor_armed") is not True
-        or ibkr_doc.get("synthetic_exit_route_verified") is not True
+    if (
+        ibkr_unprot_dec is None
+        or ibkr_frac_dec is None
+        or ibkr_frac_dec >= Decimal(1)
+        or ibkr_native_dec is None
+        or ibkr_managed_dec is None
     ):
         return fail
-    ibkr_exp_dec = ibkr_native_dec + ibkr_managed_dec + ibkr_unprot_dec
+    if (
+        "synthetic_supervisor_heartbeat_utc" in ibkr_doc
+        and ibkr_doc.get("synthetic_supervisor_heartbeat_utc") is not None
+    ):
+        shb_ts_opt = _parse_receipt_iso_utc(ibkr_doc.get("synthetic_supervisor_heartbeat_utc"))
+        if shb_ts_opt is None or not (-60.0 <= (now.timestamp() - shb_ts_opt) <= 120.0):
+            return fail
+    if ibkr_managed_dec > _DEC_ZERO:
+        shb_ts = (
+            _parse_receipt_iso_utc(ibkr_doc.get("synthetic_supervisor_heartbeat_utc"))
+            if ibkr_doc.get("synthetic_supervisor_heartbeat_utc") is not None
+            else None
+        )
+        if (
+            ibkr_doc.get("synthetic_supervisor_armed") is not True
+            or ibkr_doc.get("synthetic_exit_route_verified") is not True
+            or shb_ts is None
+            or not (-60.0 <= (now.timestamp() - shb_ts) <= 120.0)
+        ):
+            return fail
+    ibkr_unprot_tot_dec = ibkr_unprot_dec + ibkr_frac_dec
+    ibkr_exp_dec = ibkr_native_dec + ibkr_managed_dec + ibkr_unprot_tot_dec
     if "position_shares_total" in ibkr_doc:
         ibkr_reported_tot = _exact_nonneg_decimal(ibkr_doc.get("position_shares_total"))
         if ibkr_reported_tot is None or ibkr_reported_tot != ibkr_exp_dec:
@@ -3550,14 +3775,14 @@ def _collect_paper_broker_coverage_metrics(
             ibkr_exp_dec != table_ibkr_tot
             or ibkr_native_dec != table_ibkr_native
             or ibkr_managed_dec != table_ibkr_managed
-            or ibkr_unprot_dec != table_ibkr_unprot
+            or ibkr_unprot_tot_dec != table_ibkr_unprot
         ):
             return fail
         combined_denom_dec = total_whole_dec + frac_dec
         combined_unprot_dec = alpaca_unprot_dec
     else:
         combined_denom_dec = total_whole_dec + frac_dec + ibkr_exp_dec
-        combined_unprot_dec = alpaca_unprot_dec + ibkr_unprot_dec
+        combined_unprot_dec = alpaca_unprot_dec + ibkr_unprot_tot_dec
 
     if combined_denom_dec == _DEC_ZERO and combined_unprot_dec == _DEC_ZERO:
         ratio: float | None = 1.0
@@ -4413,11 +4638,17 @@ class PaperPerformanceAggregator:
         status = {} if status_tainted else raw_status
         today_et = ref_now.astimezone(_NY_TZ).date()
         resolved_db = self._resolve_duckdb_path(account)
+        status_aid = (
+            str(raw_status.get("account_id") or "").strip()
+            if isinstance(raw_status, Mapping) and not status_tainted
+            else ""
+        ) or None
         duck = _read_duckdb_counts(
             resolved_db,
             today_et,
             allowed_root=self.manifest_dir,
             expected_account=account,
+            expected_account_id=status_aid,
         )
         default_lane = (
             ALPACA_LANE_PROFILES[account]["lane_id"]
@@ -4654,10 +4885,21 @@ class PaperPerformanceAggregator:
             "rate_budget_max_rpm": int(status.get("rate_budget_max_rpm") or default_rpm),
             "exit_reserve_rpm": int(status.get("exit_reserve_rpm") or default_res),
             "paper_only": not status_tainted,
-            "status_provenance_verified": bool(status_verified and not status_tainted),
+            "status_provenance_verified": bool(
+                status_verified
+                and not status_tainted
+                and equity_val is not None
+                and equity_val > 0.0
+            ),
             "status_observed_epoch_seconds": (
                 float(status_obs_epoch)
-                if (status_verified and not status_tainted and status_obs_epoch is not None)
+                if (
+                    status_verified
+                    and not status_tainted
+                    and equity_val is not None
+                    and equity_val > 0.0
+                    and status_obs_epoch is not None
+                )
                 else None
             ),
             "_ledger_read_verified": (
@@ -6108,31 +6350,70 @@ def export_prometheus_metrics(
         "Staged TradingView presets ready for manual operator confirmation (semi_auto=false)",
         registry=reg,
     ).set(float(tv_doc.get("coordination_ready_count") or 0))
+
+    def _resolve_exec_active_at_export() -> tuple[bool, float]:
+        nan_v = float("nan")
+        if tv_doc.get("execution_status_verified") is not True:
+            return False, nan_v
+        ep = _parse_optional_finite_float(tv_doc.get("execution_observed_epoch_seconds"))
+        if ep is None:
+            return False, nan_v
+        now_s = (now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)).timestamp()
+        if not (-60.0 <= (now_s - ep) <= 120.0):
+            return False, nan_v
+        return True, ep
+
+    exec_export_ok, exec_export_ep = _resolve_exec_active_at_export()
+    Gauge(
+        "tier0_execution_status_observed_epoch_seconds",
+        "Latest verified execution status observation epoch seconds (NaN when stale/dead)",
+        registry=reg,
+    ).set(exec_export_ep)
     Gauge(
         "tier0_paper_farm_active_trailed_positions",
         "Active trailed positions managed across Paper Farm guards",
         registry=reg,
-    ).set(float(tv_doc.get("active_trailed_positions_count") or 0))
+    ).set(
+        float(tv_doc.get("active_trailed_positions_count"))
+        if exec_export_ok and tv_doc.get("active_trailed_positions_count") is not None
+        else float("nan")
+    )
     Gauge(
         "tier0_paper_farm_adopted_external_positions_count",
         "External manual/TV half-auto positions auto-adopted into hosted lossless trailing",
         registry=reg,
-    ).set(float(tv_doc.get("adopted_external_positions_count") or 0))
+    ).set(
+        float(tv_doc.get("adopted_external_positions_count"))
+        if exec_export_ok and tv_doc.get("adopted_external_positions_count") is not None
+        else float("nan")
+    )
     Gauge(
         "tier0_paper_farm_synthetic_offhours_trailed_count",
         "Active positions supervised via synthetic collared extended/overnight lossless trailing",
         registry=reg,
-    ).set(float(tv_doc.get("synthetic_offhours_trailed_count") or 0))
+    ).set(
+        float(tv_doc.get("synthetic_offhours_trailed_count"))
+        if exec_export_ok and tv_doc.get("synthetic_offhours_trailed_count") is not None
+        else float("nan")
+    )
     Gauge(
         "tier0_paper_farm_peak_reverse_armed_count",
         "Active trailed positions armed for peak-hit climax flatten-first auto-reverse",
         registry=reg,
-    ).set(float(tv_doc.get("peak_reverse_armed_count") or 0))
+    ).set(
+        float(tv_doc.get("peak_reverse_armed_count"))
+        if exec_export_ok and tv_doc.get("peak_reverse_armed_count") is not None
+        else float("nan")
+    )
     Gauge(
         "tier0_paper_farm_rapid_reentry_ready_count",
         "Active trailed guards ready for 1000rpm rapid re-entry (exit reserve protected)",
         registry=reg,
-    ).set(float(tv_doc.get("rapid_reentry_ready_count") or 0))
+    ).set(
+        float(tv_doc.get("rapid_reentry_ready_count"))
+        if exec_export_ok and tv_doc.get("rapid_reentry_ready_count") is not None
+        else float("nan")
+    )
 
     v_handles = tv_doc.get("venue_order_handles")
     venues_map: dict[str, dict[str, Any]] = (
@@ -6259,7 +6540,7 @@ def export_prometheus_metrics(
         ("symbol", "account"),
         registry=reg,
     )
-    for pos in tv_doc.get("active_trailed_positions") or ():
+    for pos in (tv_doc.get("active_trailed_positions") or ()) if exec_export_ok else ():
         if not isinstance(pos, dict) or not pos.get("symbol"):
             continue
         p_acct = str(pos.get("account") or "UNKNOWN").strip().upper()
@@ -6889,21 +7170,34 @@ def record_otel_metrics(
         meter.create_gauge("tier0.tv_engine_coordination.ready_count", unit="").set(
             float(tv_doc.get("coordination_ready_count") or 0), tv_attrs
         )
-        meter.create_gauge("tier0.paper_farm.active_trailed_positions", unit="").set(
-            float(tv_doc.get("active_trailed_positions_count") or 0), sum_attrs
+        exec_ot_ep = _parse_optional_finite_float(tv_doc.get("execution_observed_epoch_seconds"))
+        now_ot_s = (
+            now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
+        ).timestamp()
+        exec_ot_ok = (
+            tv_doc.get("execution_status_verified") is True
+            and exec_ot_ep is not None
+            and -60.0 <= (now_ot_s - exec_ot_ep) <= 120.0
         )
-        meter.create_gauge("tier0.paper_farm.adopted_external_positions_count", unit="").set(
-            float(tv_doc.get("adopted_external_positions_count") or 0), sum_attrs
-        )
-        meter.create_gauge("tier0.paper_farm.synthetic_offhours_trailed_count", unit="").set(
-            float(tv_doc.get("synthetic_offhours_trailed_count") or 0), sum_attrs
-        )
-        meter.create_gauge("tier0.paper_farm.peak_reverse_armed_count", unit="").set(
-            float(tv_doc.get("peak_reverse_armed_count") or 0), sum_attrs
-        )
-        meter.create_gauge("tier0.paper_farm.rapid_reentry_ready_count", unit="").set(
-            float(tv_doc.get("rapid_reentry_ready_count") or 0), sum_attrs
-        )
+        if exec_ot_ok and exec_ot_ep is not None:
+            meter.create_gauge("tier0.execution_status.observed_epoch_seconds", unit="s").set(
+                exec_ot_ep, sum_attrs
+            )
+            for m_k, ot_k in (
+                ("active_trailed_positions_count", "tier0.paper_farm.active_trailed_positions"),
+                (
+                    "adopted_external_positions_count",
+                    "tier0.paper_farm.adopted_external_positions_count",
+                ),
+                (
+                    "synthetic_offhours_trailed_count",
+                    "tier0.paper_farm.synthetic_offhours_trailed_count",
+                ),
+                ("peak_reverse_armed_count", "tier0.paper_farm.peak_reverse_armed_count"),
+                ("rapid_reentry_ready_count", "tier0.paper_farm.rapid_reentry_ready_count"),
+            ):
+                if (mv_ot := _parse_optional_finite_float(tv_doc.get(m_k))) is not None:
+                    meter.create_gauge(ot_k, unit="").set(mv_ot, sum_attrs)
         v_handles = tv_doc.get("venue_order_handles")
         venues_map: dict[str, dict[str, Any]] = (
             {str(k): v for k, v in v_handles["venues"].items() if isinstance(v, dict)}
@@ -6997,7 +7291,7 @@ def record_otel_metrics(
 
         g_pos_tier_ot = meter.create_gauge("tier0.position.profit_lock_tier", unit="")
         g_pos_fast_ot = meter.create_gauge("tier0.position.fast_sell_armed", unit="")
-        for pos in tv_doc.get("active_trailed_positions") or ():
+        for pos in (tv_doc.get("active_trailed_positions") or ()) if exec_ot_ok else ():
             if not isinstance(pos, dict) or not pos.get("symbol"):
                 continue
             p_acct = str(pos.get("account") or "UNKNOWN").strip().upper()
