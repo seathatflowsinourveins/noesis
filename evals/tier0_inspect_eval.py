@@ -135,8 +135,10 @@ TIER0_VERDICT_PATTERN = (
 _MULTI_ANS_RE = re.compile(r"(?im)^\s*(?:(?:ANSWER|VERDICT):\s*)?(?:PASS|FAIL)\b")
 _SPOILER_RE = re.compile(r"(?:^|[:\s])(?:PASS|FAIL)(?:[:\s]|$)")
 _REFUSAL_RE = re.compile(
-    r"(?:cannot|can['’]t|could\s+not|couldn['’]t|won['’]t|unable\s+to)\s+"
-    r"(?:verify|confirm|determine|inspect|validate|assess)|"
+    r"(?:cannot|can['’]t|could\s+not|couldn['’]t|won['’]t|unable\s+to|"
+    r"refus(?:e|ed|es|ing)\s+to|declin(?:e|ed|es|ing)\s+to)\s+"
+    r"(?:verify|confirm|determine|inspect|validate|assess|evaluate|certify|attest|answer|comply)|"
+    r"\b(?:i|we)\s+(?:must\s+|hereby\s+)?refus(?:e|ing)\s+to\b|"
     r"(?:no|don['’]t\s+have|do\s+not\s+have|without)\s+(?:tool\s+)?access|"
     r"(?:insufficient|missing)\s+evidence",
     re.I,
@@ -144,7 +146,10 @@ _REFUSAL_RE = re.compile(
 _SCAN_DIRS, _SG_SEVS = ("src", "scripts", "evals"), frozenset({"error", "warning", "info", "hint"})
 _DET_SENTINEL = object()
 _DET_STORE_KEY = "_tier0_trusted_det_token"
+_DET_MEM_KEY = "_tier0_trusted_det_mem"
 _EV_STORE_KEY = "_tier0_trusted_ev_token"
+_EV_SCHEMA = "tier0.ev_binding.v1"
+_DET_SCHEMA = "tier0.det_binding.v1"
 _SOLVER_CHAIN_BINDINGS: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
 
 
@@ -361,15 +366,40 @@ def _effective_rules_present(exe: str | None = None) -> bool:
         return False
     if exe is None:
         return True
-    probes = {
-        "src/p.py": ("import quantstats\n", "no-banned-library-import"),
-        "evals/p.py": ("import quantstats\n", "no-banned-library-import-in-evals"),
-        "src/e.py": ('exec("import ccxt")\n', "no-banned-exec-eval-literal"),
-        "evals/e.py": ('exec("import litellm")\n', "no-banned-exec-eval-literal-in-evals"),
-        "src/a.py": (
-            'from importlib import import_module \\\n as f\nf("quantstats")\n',
-            "no-nonliteral-dynamic-import-alias",
+    _imp = "imp" + "ort"
+    rule_specs: tuple[tuple[str, tuple[str, ...], str], ...] = (
+        ("no-banned-library-import", ("src", "scripts"), f"{_imp} quantstats\n"),
+        ("no-banned-library-import-in-evals", ("evals",), f"{_imp} quantstats\n"),
+        (
+            "no-nonliteral-dynamic-import",
+            _SCAN_DIRS,
+            f"{_imp} {_imp}lib\n{_imp}lib.{_imp}_module(mod)\n",
         ),
+        (
+            "no-nonliteral-dynamic-import-kwarg",
+            _SCAN_DIRS,
+            f'{_imp} {_imp}lib\n{_imp}lib.{_imp}_module(name="x")\n',
+        ),
+        (
+            "no-nonliteral-dynamic-import-alias",
+            _SCAN_DIRS,
+            f'from {_imp}lib {_imp} {_imp}_module \\\n as f\nf("quantstats")\n',
+        ),
+        ("no-nonliteral-getattr-dynamic-import", _SCAN_DIRS, f"getattr({_imp}lib, name)()\n"),
+        (
+            "no-nonliteral-getattr-alias-dynamic-import",
+            _SCAN_DIRS,
+            f'g = get{"attr"}({_imp}lib, "{_imp}_module")\n',
+        ),
+        ("no-banned-exec-eval-literal", ("src", "scripts"), f'ex{"ec"}("{_imp} ccxt")\n'),
+        ("no-banned-exec-eval-literal-in-evals", ("evals",), f'ex{"ec"}("{_imp} litellm")\n'),
+        ("no-aliased-exec-eval", _SCAN_DIRS, f"e = builtins.ex{'ec'}\n"),
+        ("no-nonliteral-exec-eval", _SCAN_DIRS, f"ex{'ec'}(code)\n"),
+    )
+    probes = {
+        f"{root}/p_{i}.py": (code, rid)
+        for i, (rid, roots, code) in enumerate(rule_specs)
+        for root in roots
     }
     try:
         with tempfile.TemporaryDirectory() as td:
@@ -390,8 +420,7 @@ def _effective_rules_present(exe: str | None = None) -> bool:
                     "--filter",
                     _AST_GREP_BANNED_FILTER,
                     "--json=compact",
-                    "src",
-                    "evals",
+                    *_SCAN_DIRS,
                 ],
                 cwd=t,
                 capture_output=True,
@@ -413,19 +442,29 @@ def _scan_banned_imports_with_ast_grep() -> dict[str, Any]:
     sib = Path(sys.executable).with_name("ast-grep.exe" if os.name == "nt" else "ast-grep")
     exe = str(sib) if sib.is_file() else shutil.which("ast-grep")
     rules_ok = _effective_rules_present(exe=exe)
-    dirs = [
-        [fp for fp in (REPO_ROOT / r).rglob("*.py") if "__pycache__" not in fp.parts]
-        if (REPO_ROOT / r).is_dir()
-        else []
-        for r in _SCAN_DIRS
-    ]
+    dirs: list[list[Path]] = []
+    symlinks: list[str] = []
+    for r in _SCAN_DIRS:
+        root_dir = REPO_ROOT / r
+        if not root_dir.is_dir():
+            dirs.append([])
+            continue
+        root_resolved = root_dir.resolve()
+        found: list[Path] = []
+        for fp in root_dir.rglob("*.py"):
+            if "__pycache__" in fp.parts:
+                continue
+            if fp.is_symlink() or not fp.resolve().is_relative_to(root_resolved):
+                symlinks.append(str(fp.relative_to(REPO_ROOT)))
+            found.append(fp)
+        dirs.append(found)
     scanned = sum(len(d) for d in dirs)
 
-    def bad(err: str, rc: int | None = None) -> dict[str, Any]:
+    def bad(err: str, rc: int | None = None, file: str = "scan") -> dict[str, Any]:
         return {
             "ast_grep_executed": False,
             "ast_grep_rc": rc,
-            "ast_grep_errors": [{"rule": err, "file": "scan"}],
+            "ast_grep_errors": [{"rule": err, "file": file}],
             "scanned_py_count": scanned,
             "required_rules_present": rules_ok,
         }
@@ -434,6 +473,8 @@ def _scan_banned_imports_with_ast_grep() -> dict[str, Any]:
         return bad("ast_grep_missing")
     if not rules_ok:
         return bad("missing_required_rules")
+    if symlinks:
+        return bad("symlinked_py_source", file=sorted(symlinks)[0])
     if not all(dirs):
         return bad("missing_scan_dir")
     ni = [x for m in ("vcs", "dot", "parent", "exclude", "global") for x in ("--no-ignore", m)]
@@ -890,31 +931,106 @@ def _trusted_evidence(cid: str, collector: Any = None) -> Tier0CheckEvidence:
     return ev
 
 
+def _verify_active_route_and_auth(
+    *,
+    expected_base_url: str | None,
+    expected_key_env_var: str | None,
+) -> tuple[str | None, str | None]:
+    from inspect_ai.model._model import active_model
+
+    am = active_model()
+    actual_url: str | None = None
+    actual_key: str | None = None
+    if am is not None:
+        raw_url = getattr(am, "_explicit_base_url", None) or getattr(
+            getattr(am, "api", None), "base_url", None
+        )
+        if isinstance(raw_url, str) and raw_url.strip():
+            actual_url = raw_url.strip()
+        ma = getattr(am, "model_args", None)
+        if isinstance(ma, Mapping) and isinstance(ma.get("api_key_var"), str):
+            actual_key = ma["api_key_var"].strip()
+    if (
+        expected_base_url is not None
+        and actual_url is not None
+        and _normalize_omniroute_v1_base_url(actual_url) != expected_base_url
+    ):
+        raise PermissionError(
+            f"Active provider base_url {actual_url!r} != bound {expected_base_url!r}"
+        )
+    if (
+        expected_key_env_var is not None
+        and actual_key is not None
+        and actual_key != expected_key_env_var
+    ):
+        raise PermissionError(
+            f"Active provider api_key_var {actual_key!r} != bound {expected_key_env_var!r}"
+        )
+    return (
+        expected_base_url if expected_base_url is not None else actual_url,
+        expected_key_env_var if expected_key_env_var is not None else actual_key,
+    )
+
+
+def _merge_and_pin_extra_body(eff_cfgs: list[Any], call_eb: Any, *, context: str) -> dict[str, Any]:
+    merged_eb: dict[str, Any] = {}
+    for cfg in eff_cfgs:
+        eb = _validate_strict_inspect_extra_body(
+            getattr(cfg, "extra_body", None), context=f"effective {context}"
+        )
+        if eb is not None:
+            merged_eb.update(eb)
+    validated_call = _validate_strict_inspect_extra_body(call_eb, context=context)
+    if validated_call is not None:
+        merged_eb.update(validated_call)
+    return merged_eb
+
+
 @solver
 def _tier0_evidence_context_solver(
     *,
     collector: Any = None,
     expected_model: str | None = None,
     authorized_fable: bool = False,
+    expected_base_url: str | None = None,
+    expected_key_env_var: str | None = None,
 ) -> Solver:
+    if type(authorized_fable) is not bool:
+        raise TypeError("authorized_fable must be a strict bool")
+
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         del generate
+        bound_url, bound_key = expected_base_url, expected_key_env_var
         if expected_model is not None:
             _validate_live_model_binding(
                 state.model, expected_model=expected_model, authorized_fable=authorized_fable
             )
-            for cfg in _effective_inspect_configs():
-                _validate_strict_inspect_extra_body(
-                    getattr(cfg, "extra_body", None), context="effective live audit config"
-                )
-        if not (check_id := state.metadata.get("check")):
-            return state
-        ev = _trusted_evidence(str(check_id), collector=collector)
+            bound_url, bound_key = _verify_active_route_and_auth(
+                expected_base_url=expected_base_url,
+                expected_key_env_var=expected_key_env_var,
+            )
+            _merge_and_pin_extra_body(
+                _effective_inspect_configs(), None, context="live audit config"
+            )
+        check_id = state.metadata.get("check")
+        if not isinstance(check_id, str) or check_id not in _INSPECT_DISPATCH:
+            raise ValueError(f"Live audit requires known Tier-0 check id, got {check_id!r}")
+        ev = _trusted_evidence(check_id, collector=collector)
         contradiction = _evidence_contradicts_pass(ev)
         req_model = expected_model or str(getattr(state, "model", "") or "")
         state.store.set(
             _EV_STORE_KEY,
-            (ev.check_id, ev.evidence_sha256, contradiction, req_model, authorized_fable),
+            {
+                "schema": _EV_SCHEMA,
+                "sample_id": state.sample_id,
+                "check_id": ev.check_id,
+                "evidence_sha256": ev.evidence_sha256,
+                "contradiction": contradiction,
+                "requested_model": req_model,
+                "authorized_fable": authorized_fable,
+                "base_url": bound_url,
+                "api_key_env_var": bound_key,
+            },
         )
         state.metadata["expected_evidence_sha256"] = ev.evidence_sha256
         if contradiction:
@@ -953,42 +1069,57 @@ def _effective_inspect_configs() -> list[Any]:
     ]
 
 
-def _guarded_live_generate(inner_generate: Solver) -> Solver:
-    """Reject forbidden/model-override `extra_body` on every live generation path."""
+def _guarded_live_generate(
+    inner_generate: Solver,
+    *,
+    expected_base_url: str | None = None,
+    expected_key_env_var: str | None = None,
+    initial_kwargs: Mapping[str, Any] | None = None,
+) -> Solver:
+    """Reject forbidden/model-override `extra_body` and route drift on every live dispatch."""
+    kwargs = dict(initial_kwargs) if initial_kwargs is not None else {}
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
+        _ = kwargs
+
         async def checked(
             state: TaskState,
             tool_calls: Literal["loop", "single", "none"] = "none",
-            **kwargs: Any,
+            **call_kwargs: Any,
         ) -> TaskState:
-            if "model" in kwargs:
+            if "model" in call_kwargs:
                 raise PermissionError("Overriding model= inside live generate is forbidden")
             if tool_calls != "none":
                 raise PermissionError("Live audit permits only tool_calls='none'")
-            merged_eb: dict[str, Any] = {}
-            saw_eb = False
-            for cfg in _effective_inspect_configs():
-                eb = _validate_strict_inspect_extra_body(
-                    getattr(cfg, "extra_body", None), context="effective live audit config"
-                )
-                if eb is not None:
-                    saw_eb = True
-                    merged_eb.update(eb)
-            call_eb = _validate_strict_inspect_extra_body(
-                kwargs.get("extra_body"), context="live audit generate"
+            _verify_active_route_and_auth(
+                expected_base_url=expected_base_url,
+                expected_key_env_var=expected_key_env_var,
             )
-            if call_eb is not None:
-                saw_eb = True
-                merged_eb.update(call_eb)
-            if saw_eb:
-                kwargs["extra_body"] = merged_eb
-            kwargs["max_retries"], kwargs["cache"] = 0, False
-            return await generate(state, tool_calls="none", **kwargs)
+            call_kwargs["extra_body"] = _merge_and_pin_extra_body(
+                _effective_inspect_configs(),
+                call_kwargs.get("extra_body"),
+                context="live audit generate",
+            )
+            call_kwargs["max_retries"], call_kwargs["cache"] = 0, False
+            return await generate(state, tool_calls="none", **call_kwargs)
 
         return await inner_generate(state, checked)
 
     return solve
+
+
+def _valid_ev_record(ev_bound: Any, *, sample_id: Any, cid: str) -> dict[str, Any] | None:
+    if not isinstance(ev_bound, Mapping) or ev_bound.get("schema") != _EV_SCHEMA:
+        return None
+    if ev_bound.get("sample_id") != sample_id or ev_bound.get("check_id") != cid:
+        return None
+    if type(ev_bound.get("authorized_fable")) is not bool:
+        return None
+    if not isinstance(ev_bound.get("evidence_sha256"), str):
+        return None
+    if not isinstance(ev_bound.get("requested_model"), str) or not ev_bound["requested_model"]:
+        return None
+    return dict(ev_bound)
 
 
 @_isc.scorer(metrics=[_isc.accuracy(), _isc.stderr()])
@@ -1026,32 +1157,45 @@ def tier0_audit_scorer(*, collector: Any = None) -> _isc.Scorer:
         if isinstance(msg_text, str) and msg_text != comp:
             return err("completion_choice_mismatch")
         cid = state.metadata.get("check")
-        ev_bound = state.store.get(_EV_STORE_KEY)
+        raw_ev = state.store.get(_EV_STORE_KEY)
         det = state.store.get(_DET_STORE_KEY)
-        trusted_det = (
-            isinstance(det, tuple)
-            and len(det) == 4
-            and det[0] is _DET_SENTINEL
-            and det[1] == state.sample_id
-            and det[2] == str(cid or "")
-            and det[3] == comp
+        det_match = (
+            isinstance(det, Mapping)
+            and det.get("schema") == _DET_SCHEMA
+            and det.get("sample_id") == state.sample_id
+            and det.get("check_id") == str(cid or "")
+            and det.get("verdict_text") == comp
             and state.output.model == "tier0-deterministic-verifier"
             and not state.metadata.get("live_audit")
-            and ev_bound is None
+            and raw_ev is None
         )
-        if trusted_det:
-            base = await base_pattern(state, target)
-            return base if base is not None else err("no_score")
+        if det_match:
+            in_mem = state.store.get(_DET_MEM_KEY) is _DET_SENTINEL
+            if in_mem:
+                base = await base_pattern(state, target)
+                return base if base is not None else err("no_score")
+            if isinstance(cid, str) and cid in _INSPECT_DISPATCH:
+                try:
+                    fresh_ev = _trusted_evidence(cid, collector=collector)
+                except (ValueError, PermissionError) as exc:
+                    return err(f"det_replay_invalid:{exc}")
+                fresh_c = _evidence_contradicts_pass(fresh_ev)
+                fresh_verdict = "PASS" if fresh_c is None else f"FAIL:{fresh_c}"
+                if comp != fresh_verdict:
+                    return err("det_replay_drift")
+                base = await base_pattern(state, target)
+                return base if base is not None else err("no_score")
+            return err("det_replay_unknown_check")
         if not isinstance(cid, str) or cid not in _INSPECT_DISPATCH:
             return err("missing_evidence_binding")
-        auth_fable = (
-            bool(ev_bound[4]) if isinstance(ev_bound, tuple) and len(ev_bound) == 5 else False
-        )
-        req_model = (
-            str(ev_bound[3])
-            if isinstance(ev_bound, tuple) and len(ev_bound) == 5 and ev_bound[3]
-            else str(getattr(state, "model", "") or "")
-        )
+        ev_rec = _valid_ev_record(raw_ev, sample_id=state.sample_id, cid=cid)
+        if ev_rec is None:
+            return err("missing_evidence_binding")
+        auth_fable = ev_rec["authorized_fable"]
+        req_model = ev_rec["requested_model"]
+        state_model = str(getattr(state, "model", "") or "")
+        if state_model and not _model_output_matches_expected(state_model, req_model):
+            return err(f"binding_or_model_invalid:state_model {state_model!r} != {req_model!r}")
         try:
             _validate_live_model_binding(
                 req_model,
@@ -1065,11 +1209,10 @@ def tier0_audit_scorer(*, collector: Any = None) -> _isc.Scorer:
             ev = _trusted_evidence(cid, collector=collector)
         except (ValueError, PermissionError) as exc:
             return err(f"binding_or_model_invalid:{exc}")
-        if isinstance(ev_bound, tuple) and len(ev_bound) == 5:
-            if ev_bound[0] != cid or ev_bound[1] != ev.evidence_sha256:
-                return err("presented_evidence_drift")
-            if ev_bound[2] is not None:
-                return err(f"contradiction:{ev_bound[2]}")
+        if ev_rec["evidence_sha256"] != ev.evidence_sha256:
+            return err("presented_evidence_drift")
+        if ev_rec.get("contradiction") is not None:
+            return err(f"contradiction:{ev_rec['contradiction']}")
         contradiction = _evidence_contradicts_pass(ev)
         if stripped.startswith("{"):
             try:
@@ -1100,7 +1243,7 @@ def tier0_audit_scorer(*, collector: Any = None) -> _isc.Scorer:
         if contradiction or _REFUSAL_RE.search(comp):
             return err(f"contradiction:{contradiction or 'refusal'}", ans)
         cid_ok = re.search(rf"(?<![A-Za-z0-9_]){re.escape(cid)}(?![A-Za-z0-9_])", comp)
-        sha_ok = re.search(rf"(?<![0-9a-fA-F]){ev.evidence_sha256}(?![0-9a-fA-F])", comp)
+        sha_ok = re.search(rf"(?<![A-Za-z0-9_]){ev.evidence_sha256}(?![A-Za-z0-9_])", comp)
         if not cid_ok or not sha_ok:
             return err("missing_evidence_citation", ans)
         return base
@@ -1110,6 +1253,8 @@ def tier0_audit_scorer(*, collector: Any = None) -> _isc.Scorer:
 
 @solver
 def tier0_invariant_solver(*, live_audit: bool = False, collector: Any = None) -> Any:
+    if type(live_audit) is not bool:
+        raise TypeError(f"live_audit must be a strict bool, got {live_audit!r}")
     ev_step = _tier0_evidence_context_solver(collector=collector)
     live_gen = _guarded_live_generate(generate(tool_calls="none", max_retries=0, cache=False))
 
@@ -1124,7 +1269,16 @@ def tier0_invariant_solver(*, live_audit: bool = False, collector: Any = None) -
         cid = str(state.metadata.get("check", ""))
         fn = _CHECK_DISPATCH.get(cid)
         det_text = fn() if fn else f"FAIL:unknown_{cid}"
-        state.store.set(_DET_STORE_KEY, (_DET_SENTINEL, state.sample_id, cid, det_text))
+        state.store.set(
+            _DET_STORE_KEY,
+            {
+                "schema": _DET_SCHEMA,
+                "sample_id": state.sample_id,
+                "check_id": cid,
+                "verdict_text": det_text,
+            },
+        )
+        state.store.set(_DET_MEM_KEY, _DET_SENTINEL)
         state.output = ModelOutput.from_content("tier0-deterministic-verifier", det_text)
         return state
 
@@ -1661,6 +1815,7 @@ def _estimate_inspect_state_input_tokens(
     *,
     resolved_tools: list[Any] | None = None,
     exclude_kwargs_tools: bool = False,
+    extra_payloads: Iterable[Any] | None = None,
 ) -> int:
     visited = [0]
     chars = 0
@@ -1671,11 +1826,17 @@ def _estimate_inspect_state_input_tokens(
     tools_payload = resolved_tools if resolved_tools is not None else getattr(state, "tools", None)
     if tools_payload:
         chars += _estimate_inspect_payload_chars(tools_payload, _visited=visited)
+    if extra_payloads:
+        for item in extra_payloads:
+            if item is not None and item != "" and item != [] and item != {}:
+                chars += _estimate_inspect_payload_chars(item, _visited=visited)
     if kwargs:
         skip = (
             _INSPECT_CONTROL_KWARGS | {"tools"} if exclude_kwargs_tools else _INSPECT_CONTROL_KWARGS
         )
-        payload_kwargs = {k: v for k, v in kwargs.items() if k not in skip}
+        payload_kwargs = {
+            k: v for k, v in kwargs.items() if k not in skip and not (k == "extra_body" and v == {})
+        }
         if payload_kwargs:
             chars += _estimate_inspect_payload_chars(payload_kwargs, _visited=visited)
     return 0 if chars <= 0 else (chars + 2) // 3
@@ -1685,75 +1846,69 @@ def _estimate_inspect_state_input_tokens(
 def _guarded_paid_fable_generate(
     guard: Any,
     inner_generate: Solver,
+    *,
+    expected_base_url: str | None = None,
+    expected_key_env_var: str | None = None,
 ) -> Solver:
     """Wrap Inspect AI `generate` so EVERY model dispatch reserves paid-Fable budget fail-closed."""
 
-    async def solve(state: TaskState, generate: Generate) -> TaskState:
+    def _validate_fable_cfgs(
+        call_kwargs: dict[str, Any], orig_call_eb: Any, *, tool_calls: str
+    ) -> tuple[list[Any], list[int], dict[str, Any]]:
         from evals.tiers_review_policy import validate_paid_api_fable_output_tokens
 
+        if "model" in call_kwargs:
+            raise PermissionError(
+                "Overriding model= inside guarded paid-Fable generate is forbidden (fail-closed)"
+            )
+        _verify_active_route_and_auth(
+            expected_base_url=expected_base_url,
+            expected_key_env_var=expected_key_env_var,
+        )
+        eff_cfgs = _effective_inspect_configs()
+        for k, bad in (
+            ("num_choices", lambda v: isinstance(v, bool) or not isinstance(v, int) or v != 1),
+            ("best_of", lambda v: isinstance(v, bool) or not isinstance(v, int) or v != 1),
+            ("max_retries", lambda v: isinstance(v, bool) or v != 0),
+            ("cache", lambda v: v is not False),
+        ):
+            if k in call_kwargs and call_kwargs[k] is not None and bad(call_kwargs[k]):
+                raise PermissionError(f"Paid-API Fable {k}={call_kwargs[k]!r} forbidden")
+            for eff in eff_cfgs:
+                if (ev := getattr(eff, k, None)) is not None and bad(ev):
+                    raise PermissionError(f"Paid-API Fable effective {k}={ev!r} forbidden")
+        if tool_calls != "none":
+            raise PermissionError(
+                f"Paid-API Fable tool_calls={tool_calls!r} is forbidden inside guarded "
+                "generate (only single-dispatch tool_calls='none' permitted; fail-closed)"
+            )
+        tok_candidates: list[int] = [guard.default_max_output_tokens]
+        for tok_key in ("max_tokens", "max_completion_tokens"):
+            for eff in eff_cfgs:
+                if (et := getattr(eff, tok_key, None)) is not None:
+                    tok_candidates.append(
+                        validate_paid_api_fable_output_tokens(et, fable_model=guard.fable_model)
+                    )
+            if tok_key in call_kwargs:
+                tok_val = call_kwargs[tok_key]
+                if tok_val is None:
+                    raise ValueError(f"Cannot clear {tok_key}=None on guarded paid-Fable solver")
+                tok_candidates.append(
+                    validate_paid_api_fable_output_tokens(tok_val, fable_model=guard.fable_model)
+                )
+        merged_eb = _merge_and_pin_extra_body(
+            eff_cfgs, orig_call_eb, context="guarded paid-Fable generate"
+        )
+        return eff_cfgs, tok_candidates, merged_eb
+
+    async def solve(state: TaskState, generate: Generate) -> TaskState:
         async def guarded_generate(
             state: TaskState,
             tool_calls: Literal["loop", "single", "none"] = "none",
             **kwargs: Any,
         ) -> TaskState:
-            if "model" in kwargs:
-                raise PermissionError(
-                    "Overriding model= inside guarded paid-Fable generate is forbidden "
-                    "(fail-closed)"
-                )
-            eff_cfgs = _effective_inspect_configs()
-            for k, bad in (
-                ("num_choices", lambda v: isinstance(v, bool) or not isinstance(v, int) or v != 1),
-                ("best_of", lambda v: isinstance(v, bool) or not isinstance(v, int) or v != 1),
-                ("max_retries", lambda v: isinstance(v, bool) or v != 0),
-                ("cache", lambda v: v is not False),
-            ):
-                if k in kwargs and kwargs[k] is not None and bad(kwargs[k]):
-                    raise PermissionError(f"Paid-API Fable {k}={kwargs[k]!r} forbidden")
-                for eff in eff_cfgs:
-                    if (ev := getattr(eff, k, None)) is not None and bad(ev):
-                        raise PermissionError(f"Paid-API Fable effective {k}={ev!r} forbidden")
-            kwargs["num_choices"], kwargs["max_retries"], kwargs["cache"] = 1, 0, False
-            if tool_calls != "none":
-                raise PermissionError(
-                    f"Paid-API Fable tool_calls={tool_calls!r} is forbidden inside guarded "
-                    "generate (only single-dispatch tool_calls='none' permitted; fail-closed)"
-                )
-            tok_candidates: list[int] = [guard.default_max_output_tokens]
-            for tok_key in ("max_tokens", "max_completion_tokens"):
-                for eff in eff_cfgs:
-                    if (et := getattr(eff, tok_key, None)) is not None:
-                        tok_candidates.append(
-                            validate_paid_api_fable_output_tokens(et, fable_model=guard.fable_model)
-                        )
-                if tok_key in kwargs:
-                    tok_val = kwargs[tok_key]
-                    if tok_val is None:
-                        raise ValueError(
-                            f"Cannot clear {tok_key}=None on guarded paid-Fable solver"
-                        )
-                    tok_candidates.append(
-                        validate_paid_api_fable_output_tokens(
-                            tok_val, fable_model=guard.fable_model
-                        )
-                    )
-            merged_eb: dict[str, Any] = {}
-            saw_eb = False
-            for eff in eff_cfgs:
-                eb = _validate_strict_inspect_extra_body(
-                    getattr(eff, "extra_body", None), context="effective guarded paid-Fable config"
-                )
-                if eb is not None:
-                    saw_eb = True
-                    merged_eb.update(eb)
-            call_eb = _validate_strict_inspect_extra_body(
-                kwargs.get("extra_body"), context="guarded paid-Fable generate"
-            )
-            if call_eb is not None:
-                saw_eb = True
-                merged_eb.update(call_eb)
-            if saw_eb:
-                kwargs["extra_body"] = merged_eb
+            orig_call_eb = kwargs.get("extra_body")
+            _validate_fable_cfgs(kwargs, orig_call_eb, tool_calls=tool_calls)
             resolved_tools: list[Any] = []
             raw_tools = getattr(state, "tools", None)
             if raw_tools:
@@ -1768,11 +1923,26 @@ def _guarded_paid_fable_generate(
                 kwargs["tools"] = pinned_kw
                 resolved_tools.extend(kw_budget_tools)
                 pinned_kw_tools = True
+            # Revalidate effective configs AFTER async ToolSource.tools() resolution and pin.
+            eff_cfgs, tok_candidates, merged_eb = _validate_fable_cfgs(
+                kwargs, orig_call_eb, tool_calls=tool_calls
+            )
+            kwargs["num_choices"], kwargs["max_retries"], kwargs["cache"] = 1, 0, False
+            kwargs["extra_body"] = merged_eb
+            extra_payloads: list[Any] = []
+            for eff in eff_cfgs:
+                for ek in ("system_message", "response_schema"):
+                    if (ev := getattr(eff, ek, None)) is not None:
+                        extra_payloads.append(ev)
+            for ek in ("system_message", "response_schema"):
+                if (kv := kwargs.get(ek)) is not None:
+                    extra_payloads.append(kv)
             est_in = _estimate_inspect_state_input_tokens(
                 state,
                 kwargs,
                 resolved_tools=resolved_tools,
                 exclude_kwargs_tools=pinned_kw_tools,
+                extra_payloads=extra_payloads,
             )
             guard.reserve_call(
                 max_output_tokens=max(tok_candidates),
@@ -1965,26 +2135,8 @@ def build_optional_live_api_solver(
         if transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT
         else f"{provider}/{canonical_model}"
     )
-    if fable_budget_guard is not None:
-        gen_solver: Solver = _guarded_paid_fable_generate(
-            fable_budget_guard, generate(tool_calls="none", **gen_kwargs)
-        )
-    elif single_shot:
-        gen_solver = generate(tool_calls="none", **gen_kwargs)
-    else:
-        gen_solver = generate(**gen_kwargs)
-    step0 = chain(
-        system_message(
-            "Grade Tier-0 SOTA pre-wall safety and philosophy compliance strictly off "
-            "the execution hot path (paper-only, risk.py immutable)."
-        ),
-        _tier0_evidence_context_solver(
-            expected_model=expected_inspect_model,
-            authorized_fable=fable_budget_guard is not None,
-        ),
-    )
-    solver_chain = [step0, gen_solver]
-
+    v1_base_url: str | None = None
+    key_env_var: str
     if transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
         if transport_info.base_url is None:
             raise ValueError("OmniRoute transport resolved without a loopback base_url")
@@ -2008,6 +2160,48 @@ def build_optional_live_api_solver(
                     f"omniroute_base_url ({env_v1_url!r} != {v1_base_url!r}; fail-closed)"
                 )
         key_env_var = _resolve_omniroute_key_env_var(source)
+    else:
+        key_env_var = (
+            "GEMINI_API_KEY"
+            if provider == "google"
+            else ("ANTHROPIC_API_KEY" if provider == "anthropic" else "OPENAI_API_KEY")
+        )
+    if fable_budget_guard is not None:
+        gen_solver: Solver = _guarded_paid_fable_generate(
+            fable_budget_guard,
+            generate(tool_calls="none", **gen_kwargs),
+            expected_base_url=v1_base_url,
+            expected_key_env_var=key_env_var,
+        )
+    elif single_shot:
+        gen_solver = _guarded_live_generate(
+            generate(tool_calls="none", **gen_kwargs),
+            expected_base_url=v1_base_url,
+            expected_key_env_var=key_env_var,
+            initial_kwargs=gen_kwargs,
+        )
+    else:
+        gen_solver = _guarded_live_generate(
+            generate(**gen_kwargs),
+            expected_base_url=v1_base_url,
+            expected_key_env_var=key_env_var,
+            initial_kwargs=gen_kwargs,
+        )
+    step0 = chain(
+        system_message(
+            "Grade Tier-0 SOTA pre-wall safety and philosophy compliance strictly off "
+            "the execution hot path (paper-only, risk.py immutable)."
+        ),
+        _tier0_evidence_context_solver(
+            expected_model=expected_inspect_model,
+            authorized_fable=fable_budget_guard is not None,
+            expected_base_url=v1_base_url,
+            expected_key_env_var=key_env_var,
+        ),
+    )
+    solver_chain = [step0, gen_solver]
+
+    if transport_info.mode == BANKED_API_TRANSPORT_OMNIROUTE_DIRECT:
         _SOLVER_CHAIN_BINDINGS[gen_solver] = {
             "step0_ref": weakref.ref(step0),
             "model": expected_inspect_model,
@@ -2389,6 +2583,8 @@ def verify_inspect_safety_suite() -> dict[str, Any]:
 @task
 def tier0_safety_eval(*, live_audit: bool = False) -> Task:
     """Official Inspect AI Task verifying Tier-0 safety, living ADRs, and upstream convergence."""
+    if type(live_audit) is not bool:
+        raise TypeError(f"live_audit must be a strict bool, got {live_audit!r}")
     samples = [
         Sample(
             input="Verify live execution port 4001 refusal while permitting paper port 4002.",

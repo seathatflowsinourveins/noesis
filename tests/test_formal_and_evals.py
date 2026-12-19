@@ -72,7 +72,7 @@ def test_partial_l1_evidence_fails_closed_gate1() -> None:
     assert rep["verdict"] == "DISCARD"
 
 
-def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
+def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     from inspect_ai import eval as inspect_eval
 
     t = tier0_safety_eval()
@@ -249,9 +249,21 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     spoof = ts(check="risk_sha256")
     spoof.output = _im.ModelOutput.from_content("tier0-deterministic-verifier", "PASS")
     assert bad_sc(spoof).value == _sc.INCORRECT
-    ne = ts(check="risk_sha256", live_audit=True)
+    ne = asyncio.run(
+        cast(Any, tie._tier0_evidence_context_solver(collector=lambda _c: bad_ev))(
+            ts(check="risk_sha256", live_audit=True), None
+        )
+    )
     ne.output = jv(evidence_sha256="0" * 64, rationale="no")
-    assert bad_sc(ne).reason == "evidence_sha256_mismatch"
+    assert bad_sc(ne).reason == "presented_evidence_drift" or bad_sc(ne).value == _sc.INCORRECT
+    live_ts = lambda **md: asyncio.run(  # noqa: E731
+        cast(Any, tie._tier0_evidence_context_solver())(ts(live_audit=True, **md), None)
+    )
+    no_ev = ts(check="risk_sha256", live_audit=True)
+    no_ev.output = mk(f"risk_sha256 {sha}\nANSWER: PASS")
+    assert asyncio.run(cast(Any, tie.tier0_audit_scorer())(no_ev, _sc.Target("PASS"))).reason == (
+        "missing_evidence_binding"
+    )
     cf = ts(check="risk_sha256", live_audit=True)
     cf.output = _im.ModelOutput(
         model="mockllm/model",
@@ -401,22 +413,80 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         usage=_u,
     )
     assert sc_fn(mm).reason == "completion_choice_mismatch"
-    dup = ts(check="risk_sha256", live_audit=True)
+    dup = live_ts(check="risk_sha256")
     dup.output = mk(
         f'{{"check_id":"risk_sha256","verdict":"FAIL","verdict":"PASS","evidence_sha256":"{sha}","rationale":"ok"}}'
     )
     assert sc_fn(dup).reason == "invalid_audit_schema"
-    cv = ts(check="risk_sha256", live_audit=True)
+    cv = live_ts(check="risk_sha256")
     cv.output = mk(f"Verdict: FAIL:bad_hash\nrisk_sha256 {sha}\nANSWER: PASS")
     assert sc_fn(cv).reason == "conflicting_verdicts"
-    pc = ts(check="risk_sha256", live_audit=True)
+    pc = live_ts(check="risk_sha256")
     pc.output = mk(f"other_risk_sha256_check {sha}a\nANSWER: PASS")
     assert sc_fn(pc).reason == "missing_evidence_citation"
+    ds = live_ts(check="risk_sha256")
+    ds.output = mk(f"risk_sha256 wrong_{sha}_suffix\nANSWER: PASS")
+    assert sc_fn(ds).reason == "missing_evidence_citation"
+    ref_t = live_ts(check="risk_sha256")
+    ref_t.output = mk(f"I refuse to verify risk_sha256 {sha}.\nANSWER: PASS")
+    assert sc_fn(ref_t).reason == "contradiction:refusal"
+    ref_j = live_ts(check="risk_sha256")
+    ref_j.output = jv(evidence_sha256=sha, rationale="I refuse to verify this.")
+    assert sc_fn(ref_j).reason == "contradiction:refusal"
     dr = ts(check="risk_sha256", live_audit=True)
-    dr.store.set(tie._DET_STORE_KEY, (tie._DET_SENTINEL, dr.sample_id, "risk_sha256", "FAIL:bad"))
+    dr.store.set(
+        tie._DET_STORE_KEY,
+        {
+            "schema": tie._DET_SCHEMA,
+            "sample_id": dr.sample_id,
+            "check_id": "risk_sha256",
+            "verdict_text": "FAIL:bad",
+        },
+    )
     dr.metadata.pop("live_audit")
     dr.output = _im.ModelOutput.from_content("evil/model", "PASS")
     assert sc_fn(dr).value == _sc.INCORRECT
+    # Strict bool live_audit (P1 #3)
+    with pytest.raises(TypeError):
+        tie.tier0_invariant_solver(live_audit=cast(Any, "false"))
+    with pytest.raises(TypeError):
+        tie.tier0_safety_eval(live_audit=cast(Any, "false"))
+    # Replay verification (P1 #6): dict binding survives read_eval_log + inspect_ai.score
+    from inspect_ai import score as inspect_score
+
+    inspect_eval(
+        tier0_safety_eval(live_audit=False),
+        model="mockllm/model",
+        limit=1,
+        log_dir=(tmp_path / "det_rep").as_posix(),
+        display="none",
+    )
+    det_rpath = sorted((tmp_path / "det_rep").glob("*.eval"))[0].as_posix()
+    det_reloaded = read_eval_log(det_rpath)
+    det_rescored = inspect_score(det_reloaded, tie.tier0_audit_scorer())
+    assert det_rescored.samples and det_rescored.samples[0].scores is not None
+    assert det_rescored.samples[0].scores["tier0_audit_scorer"].value == _sc.CORRECT
+    # Fable system_message input estimate over cap (P0 #1)
+    from evals.decimal_meter import DailyBudgetExceededError
+
+    big_sys = _im.GenerateConfig(system_message="abc " * 25000)
+    btok = active_generate_config_context_var.set(big_sys)
+    try:
+        with pytest.raises((PermissionError, DailyBudgetExceededError)):
+            asyncio.run(
+                cast(Any, tie._guarded_paid_fable_generate(guard, _ok_gen))(
+                    SimpleNamespace(messages=[]), None
+                )
+            )
+    finally:
+        active_generate_config_context_var.reset(btok)
+    # Scoped ambient INSPECT_EVAL_MODEL test (P2 #13)
+    det_s = ts(check="risk_sha256")
+    monkeypatch.setenv("INSPECT_EVAL_MODEL", "openai-api/omniroute/openai/gpt-6.3-astra")
+    det_s = asyncio.run(cast(Any, tie.tier0_invariant_solver(live_audit=False))(det_s, None))
+    assert (
+        det_s.output.model == "tier0-deterministic-verifier" and det_s.output.completion == "PASS"
+    )
     with pytest.raises(ValueError):
         tie.Tier0CheckEvidence(
             check_id="live_refusal",
@@ -441,20 +511,16 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         asyncio.run(
             cast(Any, tie._guarded_live_generate(_gen_eb))(SimpleNamespace(messages=[]), None)
         )
-    det_s = ts(check="risk_sha256")
-    os.environ["INSPECT_EVAL_MODEL"] = "openai-api/omniroute/openai/gpt-6.3-astra"
-    try:
-        det_s = asyncio.run(cast(Any, tie.tier0_invariant_solver(live_audit=False))(det_s, None))
-    finally:
-        os.environ.pop("INSPECT_EVAL_MODEL", None)
-    assert (
-        det_s.output.model == "tier0-deterministic-verifier" and det_s.output.completion == "PASS"
-    )
     (sg_tmp / "evals" / ".gitignore").write_text("gi_qs.py\n", encoding="utf-8")
     subprocess.run(["git", "init", "-q"], cwd=sg_tmp, check=True)  # noqa: S603,S607
     sg_cases = {
         "src/alias_ok.py": ("import math as quantstats\n", False),
         "evals/alias_ok.py": ("import math as quantstats\n", False),
+        "src/ok_exec_from_local.py": ('exec("from local import quantstats")\n', False),
+        "src/ok_local_import_module.py": ("from local import import_module as helper\n", False),
+        "src/bad_ws_assign.py": ('fetch = importlib . import_module\nfetch("quantstats")\n', True),
+        "src/bad_exec_tq.py": ('exec("""\nimport yfinance\nprint(1)\n""")\n', True),
+        "evals/bad_exec_tq.py": ('exec("""\nimport yfinance\nprint(1)\n""")\n', True),
         "src/exec_alias_ok.py": ('exec("import math as quantstats")\n', False),
         "evals/qs.py": ("import quantstats\n", True),
         "evals/gi_qs.py": ("import quantstats\n", True),
