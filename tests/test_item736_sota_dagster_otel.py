@@ -615,6 +615,24 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     ):
         assert metric in exporter_fail_expr
     assert "offset 5m" in exporter_fail_expr
+    prom_test_text = (REPO_ROOT / "docker" / "prometheus_genai.test.yml").read_text(
+        encoding="utf-8"
+    )
+    for metric in (
+        "otelcol_receiver_refused_log_records_total",
+        "otelcol_receiver_refused_metric_points_total",
+        "otelcol_receiver_refused_spans_total",
+        "otelcol_processor_memory_limiter_refused_log_records_total",
+        "otelcol_processor_memory_limiter_refused_metric_points_total",
+        "otelcol_processor_memory_limiter_refused_spans_total",
+        "otelcol_exporter_send_failed_log_records_total",
+        "otelcol_exporter_send_failed_metric_points_total",
+        "otelcol_exporter_send_failed_spans_total",
+        "otelcol_exporter_enqueue_failed_log_records_total",
+        "otelcol_exporter_enqueue_failed_metric_points_total",
+        "otelcol_exporter_enqueue_failed_spans_total",
+    ):
+        assert metric in prom_test_text, f"missing promtool test coverage for {metric}"
     assert "absent(otelcol_process_memory_rss" in str(
         rules_by_alert["Tier0OtelCollectorTelemetryMissing"]["expr"]
     )
