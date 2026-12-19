@@ -401,7 +401,7 @@ class BankedApiPoolLedgerStateMachine(RuleBasedStateMachine):
     @rule(data=st.data())
     def settle_provider_usage(self, data: st.DataObject) -> None:
         assert self.ledger is not None
-        reserve_id = data.draw(st.sampled_from(sorted(self.pending)))
+        reserve_id = data.draw(st.sampled_from(list(self.pending)))
         res, res_day = self.pending[reserve_id]
         max_cents = int((res.amount_usd * Decimal("100")).to_integral_value())
         settled_cents = data.draw(st.integers(min_value=0, max_value=max_cents))
@@ -425,7 +425,7 @@ class BankedApiPoolLedgerStateMachine(RuleBasedStateMachine):
     @rule(data=st.data())
     def release_zero(self, data: st.DataObject) -> None:
         assert self.ledger is not None
-        reserve_id = data.draw(st.sampled_from(sorted(self.pending)))
+        reserve_id = data.draw(st.sampled_from(list(self.pending)))
         res, res_day = self.pending[reserve_id]
         # PoolLedger models release as a provider_usage settlement at $0.00.
         settlement = self.ledger.settle(
@@ -446,7 +446,7 @@ class BankedApiPoolLedgerStateMachine(RuleBasedStateMachine):
     @rule(data=st.data())
     def settle_worst_case(self, data: st.DataObject) -> None:
         assert self.ledger is not None
-        reserve_id = data.draw(st.sampled_from(sorted(self.pending)))
+        reserve_id = data.draw(st.sampled_from(list(self.pending)))
         res, _res_day = self.pending[reserve_id]
         settlement = self.ledger.settle(
             res,
@@ -463,7 +463,7 @@ class BankedApiPoolLedgerStateMachine(RuleBasedStateMachine):
     @rule(data=st.data())
     def reject_duplicate_settle(self, data: st.DataObject) -> None:
         assert self.ledger is not None
-        reserve_id = data.draw(st.sampled_from(sorted(self.settled_reservations)))
+        reserve_id = data.draw(st.sampled_from(list(self.settled_reservations)))
         res = self.settled_reservations[reserve_id]
         with pytest.raises(PoolLedgerError, match="already settled"):
             self.ledger.settle(

@@ -1135,8 +1135,8 @@ how = "integrate"
 upstream = "pydantic-ai-slim"
 adr = "ADR-0054"
 secondary_upstreams = ["dbos", "edgartools", "mlflow", "opentelemetry-sdk"]
-feature = "Durable off-hot-path Pydantic AI 2.79.0 + DBOS 3.7.0 SEC EDGAR catalyst extraction workflow"
-why = "Integrates pinned pydantic-ai-slim==2.79.0, dbos==3.7.0, edgartools==6.4.0, mlflow==3.18.1, and opentelemetry-sdk==1.46.1 (tested by 14 tests and ci.yml)."
+feature = "Durable off-hot-path Pydantic AI 2.81.0 + DBOS 3.7.0 SEC EDGAR catalyst extraction workflow"
+why = "Integrates pinned pydantic-ai-slim==2.81.0, dbos==3.7.0, edgartools==6.4.0, mlflow==3.18.1, and opentelemetry-sdk==1.46.1 (tested by 14 tests and ci.yml)."
 
 [files."evals/formal_risk_z3.py"]
 how = "integrate"
