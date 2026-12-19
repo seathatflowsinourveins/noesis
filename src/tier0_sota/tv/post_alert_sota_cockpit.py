@@ -1100,7 +1100,7 @@ def _join_pine_logical_statements(code_only: str) -> list[tuple[int, str]]:
     stmts: list[tuple[int, str]] = []
     cont_start_re = re.compile(r"^(?:\?|:|\)|\]|,|and\b|or\b|==|!=|<=|>=|<|>|\+|-|\*|/|%|\.(?!\d))")
     cont_end_re = re.compile(
-        r"(?:\?|:|:=|=|==|!=|<=|>=|(?<![:=])<|(?<![=:-])>|\band|\bor|\+|-|\*|/|%|,)$"
+        r"(?:\?|:|:=|=|==|!=|<=|>=|(?<![:=])<|(?<![=:-])>|\band|\bor|\bnot|\+|-|\*|/|%|,)$"
     )
     i = 0
     while i < len(lines):
@@ -1770,16 +1770,16 @@ def _expr_has_trivial_self_cancel(expr: str) -> bool:
             atom_map[norm_tok] = f"_pine_atom_{len(atom_map)}"
         return atom_map[norm_tok]
 
-    py_expr = re.sub(
-        r"\b(?:nz|math\.abs)\s*\(\s*[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^\]]+\])?\s*\)",
-        lambda m: _atom_sym(m.group(0)),
-        py_expr,
+    _sub_atom_re = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\s*\[[^\[\]]+\]")
+    _call_atom_re = re.compile(
+        r"\b(?:[A-Za-z_][A-Za-z0-9_]*\.)?[A-Za-z_][A-Za-z0-9_]*\s*\([^()]*\)"
     )
-    py_expr = re.sub(
-        r"\b[A-Za-z_][A-Za-z0-9_]*\s*\[[^\]]+\]",
-        lambda m: _atom_sym(m.group(0)),
-        py_expr,
-    )
+    for _ in range(8):
+        nxt_py = _sub_atom_re.sub(lambda m: _atom_sym(m.group(0)), py_expr)
+        nxt_py = _call_atom_re.sub(lambda m: _atom_sym(m.group(0)), nxt_py)
+        if nxt_py == py_expr:
+            break
+        py_expr = nxt_py
     if "[" in py_expr or "]" in py_expr:
         return False
     try:
@@ -1902,6 +1902,33 @@ def _screener_expr_is_substantive(
             if m_as_s:
                 rhs_by_var.setdefault(m_as_s.group(1), []).append(m_as_s.group(2))
 
+    def _expand_aliases(expr_raw: str) -> str:
+        cur_e = expr_raw.strip()
+        for _ in range(4):
+            changed_a = False
+
+            def _rep_alias(m_a: re.Match[str]) -> str:
+                nonlocal changed_a
+                tok_a = m_a.group(0)
+                rhs_l = rhs_by_var.get(tok_a)
+                if not rhs_l or len(rhs_l) != 1:
+                    return tok_a
+                r0 = rhs_l[0].strip()
+                if re.search(rf"\b{re.escape(tok_a)}\b", r0):
+                    return tok_a
+                changed_a = True
+                if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*(?:\s*\[[^\[\]]+\])?", r0):
+                    return r0
+                return f"({r0})"
+
+            nxt_e = re.sub(r"(?<![.\w])[A-Za-z_][A-Za-z0-9_]*(?!\s*\()", _rep_alias, cur_e)
+            cur_e = nxt_e
+            if not changed_a:
+                break
+        return cur_e
+
+    if _expr_has_trivial_self_cancel(_expand_aliases(s)):
+        return False
     visited: set[str] = set()
     queue = list(re.findall(r"\b[A-Za-z_][A-Za-z0-9_]*\b", s))
     saw_root = False
@@ -1916,7 +1943,9 @@ def _screener_expr_is_substantive(
         if ident in needed_sources:
             saw_source = True
         for rhs_item in rhs_by_var.get(ident, ()):
-            if _expr_has_trivial_self_cancel(rhs_item):
+            if _expr_has_trivial_self_cancel(rhs_item) or _expr_has_trivial_self_cancel(
+                _expand_aliases(rhs_item)
+            ):
                 return False
         for nxt in var_deps.get(ident, ()):
             if nxt not in visited:
@@ -2023,6 +2052,15 @@ def _verify_display_guards_strict(
             m_if = re.match(r"^\s*if\s+(.+)$", ln)
             if m_if:
                 cond_parts = [m_if.group(1).strip()]
+                cond_depth = sum(1 for c in cond_parts[0] if c in "([") - sum(
+                    1 for c in cond_parts[0] if c in ")]"
+                )
+                _if_cstart = re.compile(
+                    r"^(?:\?|:|\)|\]|,|and\b|or\b|==|!=|<=|>=|<|>|\+|-|\*|/|%|\.(?!\d))"
+                )
+                _if_cend = re.compile(
+                    r"(?:\?|:|:=|=|==|!=|<=|>=|(?<![:=])<|(?<![=:-])>|\band|\bor|\bnot|\+|-|\*|/|%|,)$"
+                )
                 j_if = idx_ln + 1
                 while j_if < len(card_lines):
                     nxt_if = card_lines[j_if]
@@ -2030,11 +2068,15 @@ def _verify_display_guards_strict(
                         j_if += 1
                         continue
                     nxt_indent = len(nxt_if) - len(nxt_if.lstrip(" \t"))
-                    if nxt_indent > indent and re.match(
-                        r"^(?:and\b|or\b|==|!=|<=|>=|<|>|\?|:|\)|\]|\+|-|\*|/)",
-                        nxt_if.strip(),
+                    nxt_s = nxt_if.strip()
+                    if cond_depth > 0 or (
+                        nxt_indent > indent
+                        and (_if_cstart.match(nxt_s) or _if_cend.search(cond_parts[-1].rstrip()))
                     ):
-                        cond_parts.append(nxt_if.strip())
+                        cond_parts.append(nxt_s)
+                        cond_depth += sum(1 for c in nxt_if if c in "([") - sum(
+                            1 for c in nxt_if if c in ")]"
+                        )
                         j_if += 1
                         continue
                     break
@@ -2043,8 +2085,15 @@ def _verify_display_guards_strict(
                 has_bypass_op = bool(re.search(r"\?|:", full_cond)) or bool(
                     re.search(r"\bor\b", full_cond)
                 )
+                has_dangling_op = parsed_parts is None or any(
+                    _if_cend.search(cp.strip()) or _if_cstart.match(cp.strip())
+                    for cp in parsed_parts
+                )
                 is_strict_card_guard = (
-                    not has_bypass_op and parsed_parts is not None and "i_show_card" in parsed_parts
+                    not has_bypass_op
+                    and not has_dangling_op
+                    and parsed_parts is not None
+                    and "i_show_card" in parsed_parts
                 )
                 if_stack.append((indent, is_strict_card_guard))
                 idx_ln = j_if
@@ -2110,89 +2159,103 @@ def _verify_display_guards_strict(
             return False
         return _is_safe_display_expr(kw_display, require_data_window=require_data_window)
 
+    _AUTH_SCREENER_TITLES = frozenset(
+        col.plot_title for col in _tv_layout.get_screener_column_contract()
+    )
+
+    def _parse_plot_args_strict(
+        pargs_in: str,
+    ) -> tuple[str, str, str, str, str | None, list[str], dict[str, str]]:
+        parts_p = _split_top_level_args(pargs_in)
+        pos_p: list[str] = []
+        kw_p: dict[str, str] = {}
+        for a_p in parts_p:
+            m_kp = _PINE_KWARG_RE.match(a_p)
+            if m_kp:
+                kw_p[m_kp.group(1)] = m_kp.group(2).strip()
+            else:
+                pos_p.append(a_p.strip())
+        ser_p = kw_p.get("series") or (pos_p[0] if pos_p else "")
+        ttl_raw = kw_p.get("title") or (pos_p[1] if len(pos_p) >= 2 else "")
+        ttl_p = _unquote_single_pine_string(ttl_raw) or ""
+        clr_p = (kw_p.get("color") or (pos_p[2] if len(pos_p) >= 3 else "")).strip()
+        off_p = (kw_p.get("offset") or (pos_p[7] if len(pos_p) >= 8 else "0")).strip()
+        disp_p = (
+            kw_p.get("display") if "display" in kw_p else (pos_p[11] if len(pos_p) >= 12 else None)
+        )
+        return ser_p, ttl_p, clr_p, off_p, disp_p, pos_p, kw_p
+
     plot_vwap_input = _extract_input_bool_default_false(comments_stripped, code_only, "i_plot_vwap")
     var_deps_disp = _collect_pine_var_deps(code_only)
     plot_calls = _iter_executable_pine_calls(comments_stripped, _PINE_PLOT_ONLY_CALL_RE)
     vwap_call_args_list: list[str] = []
     extra_vwap_or_dirty = False
     exec_screener_titles: set[str] = set()
+    seen_kama_count = 0
+    seen_scr_titles: list[str] = []
     for _, _, open_idx in plot_calls:
         try:
             pargs, _ = _extract_balanced_call_args(comments_stripped, open_idx)
         except ValueError:
             return False, False, False, set()
-        parts = _split_top_level_args(pargs)
-        if not parts:
+        if not pargs.strip():
             continue
-        pos_args: list[str] = []
-        kw_map: dict[str, str] = {}
-        for a in parts:
-            m_kw = _PINE_KWARG_RE.match(a)
-            if m_kw:
-                kw_map[m_kw.group(1)] = m_kw.group(2).strip()
-            else:
-                pos_args.append(a.strip())
-        series_expr = kw_map.get("series") or (pos_args[0] if pos_args else "")
-        if "display" in kw_map and not _is_safe_display_expr(kw_map["display"]):
+        series_expr, t_val, clr_val, off_val, disp_expr, pos_args, kw_map = _parse_plot_args_strict(
+            pargs
+        )
+        if any("display.status_line" in pa or "display.all" in pa for pa in pos_args[1:]):
             extra_vwap_or_dirty = True
-        t_val = _unquote_single_pine_string(kw_map.get("title", ""))
-        is_screener = bool(t_val and t_val.startswith("T0_TA14_"))
-        if re.fullmatch(r"i_plot_vwap\s*\?\s*vwap_val\s*:\s*na", series_expr):
+        if disp_expr is not None and not _is_safe_display_expr(disp_expr):
+            extra_vwap_or_dirty = True
+        if off_val not in {"0", "+0", "-0"}:
+            extra_vwap_or_dirty = True
+
+        is_kama = (
+            series_expr == "tv_kama"
+            and t_val == "Official ta/14 KAMA"
+            and clr_val != "na"
+            and off_val in {"0", "+0", "-0"}
+            and (disp_expr is None or _is_safe_display_expr(disp_expr))
+        )
+        is_vwap = bool(re.fullmatch(r"i_plot_vwap\s*\?\s*vwap_val\s*:\s*na", series_expr)) and (
+            t_val in {"", "Official Session VWAP"}
+            and off_val in {"0", "+0", "-0"}
+            and disp_expr is not None
+            and _is_safe_display_expr(disp_expr)
+        )
+        is_screener = t_val in _AUTH_SCREENER_TITLES
+        is_na_helper = clr_val == "na" and (disp_expr is None or _is_safe_display_expr(disp_expr))
+        if is_kama:
+            seen_kama_count += 1
+        elif is_vwap:
             vwap_call_args_list.append(pargs)
-        elif (not is_screener) and (
-            _var_depends_on_ident(series_expr, "vwap_val", var_deps_disp)
-            or _var_depends_on_ident(series_expr, "vwap", var_deps_disp)
-        ):
-            extra_vwap_or_dirty = True
-        if is_screener and t_val is not None:
-            if kw_map.get(
-                "display", ""
-            ).strip() != "display.data_window" or not _screener_expr_is_substantive(
-                t_val, series_expr, var_deps_disp, code_only
+        elif is_screener:
+            seen_scr_titles.append(t_val)
+            if (
+                disp_expr is None
+                or disp_expr.strip() != "display.data_window"
+                or off_val not in {"0", "+0", "-0"}
+                or not _screener_expr_is_substantive(t_val, series_expr, var_deps_disp, code_only)
             ):
                 extra_vwap_or_dirty = True
             else:
                 exec_screener_titles.add(t_val)
+        elif not is_na_helper:
+            extra_vwap_or_dirty = True
+        if (
+            (not is_screener)
+            and (not is_vwap)
+            and (
+                _var_depends_on_ident(series_expr, "vwap_val", var_deps_disp)
+                or _var_depends_on_ident(series_expr, "vwap", var_deps_disp)
+            )
+        ):
+            extra_vwap_or_dirty = True
+    if seen_kama_count != 1 or len(seen_scr_titles) != len(set(seen_scr_titles)):
+        extra_vwap_or_dirty = True
     plot_vwap_default_false = (
         plot_vwap_input and len(vwap_call_args_list) == 1 and not extra_vwap_or_dirty
     )
-
-    seen_kama_plot = False
-    for _fn_name, _, open_idx in plot_calls:
-        try:
-            pargs, _ = _extract_balanced_call_args(comments_stripped, open_idx)
-        except ValueError:
-            return False, False, False, set()
-        parts = _split_top_level_args(pargs)
-        pos_args_chk: list[str] = []
-        kw_chk: dict[str, str] = {}
-        for a in parts:
-            m_kw = _PINE_KWARG_RE.match(a)
-            if m_kw:
-                kw_chk[m_kw.group(1)] = m_kw.group(2).strip()
-            else:
-                pos_args_chk.append(a.strip())
-        series_chk = kw_chk.get("series") or (pos_args_chk[0] if pos_args_chk else "")
-        title_chk = _unquote_single_pine_string(kw_chk.get("title", "")) or (
-            _unquote_single_pine_string(pos_args_chk[1]) if len(pos_args_chk) >= 2 else ""
-        )
-        if any("display.status_line" in pa or "display.all" in pa for pa in pos_args_chk[1:]):
-            extra_vwap_or_dirty = True
-        is_kama = series_chk == "tv_kama" and title_chk == "Official ta/14 KAMA"
-        if is_kama:
-            seen_kama_plot = True
-        is_vwap_chk = bool(re.fullmatch(r"i_plot_vwap\s*\?\s*vwap_val\s*:\s*na", series_chk))
-        is_scr_chk = bool(title_chk and title_chk.startswith("T0_TA14_"))
-        is_na_helper = kw_chk.get("color", "").strip() == "na"
-        if not (is_kama or is_vwap_chk or is_scr_chk or is_na_helper):
-            extra_vwap_or_dirty = True
-        if "display" in kw_chk:
-            if not _has_clean_display_kw(pargs):
-                extra_vwap_or_dirty = True
-        elif not (is_kama or is_na_helper):
-            extra_vwap_or_dirty = True
-    if not seen_kama_plot:
-        extra_vwap_or_dirty = True
 
     shape_like_calls = _iter_executable_pine_calls(
         comments_stripped,
@@ -2506,7 +2569,7 @@ def _audit_pine_companion_from_bytes(
 
     str_asgn_re = re.compile(
         r"^(?:(?:var|varip|series|simple|const)\s+)*(?:string\s+)?"
-        r"([A-Za-z_][A-Za-z0-9_]*)\s*(?::=|=)(?!=)\s*(.+)$"
+        r"([A-Za-z_][A-Za-z0-9_]*)\s*(:=|\+=|=)(?!=)\s*(.+)$"
     )
     cand_1t_stmts = [
         sub_st.strip()
@@ -2514,15 +2577,21 @@ def _audit_pine_companion_from_bytes(
         for sub_st in _split_top_level_args(raw_st_1t)
         if sub_st.strip()
     ]
-    # Collect ALL assigned RHS expressions per variable cleanly (no overwrite of earlier "1T").
     _tf_raw_exprs: dict[str, list[str]] = {}
     for stmt_tf in cand_1t_stmts:
         m_stf = str_asgn_re.match(stmt_tf)
         if m_stf:
             lhs_tf = m_stf.group(1)
-            rhs_tf = m_stf.group(2).strip()
+            op_tf = m_stf.group(2)
+            rhs_tf = m_stf.group(3).strip()
             _tf_raw_exprs.setdefault(lhs_tf, [])
-            if rhs_tf not in _tf_raw_exprs[lhs_tf]:
+            if op_tf == "+=":
+                if _tf_raw_exprs[lhs_tf]:
+                    combined_rhs = f"{_tf_raw_exprs[lhs_tf][-1]} + {rhs_tf}"
+                    _tf_raw_exprs[lhs_tf][-1] = combined_rhs
+                if rhs_tf not in _tf_raw_exprs[lhs_tf]:
+                    _tf_raw_exprs[lhs_tf].append(rhs_tf)
+            elif rhs_tf not in _tf_raw_exprs[lhs_tf]:
                 _tf_raw_exprs[lhs_tf].append(rhs_tf)
     for _pass in range(3):
         for fn_n, fn_b in fn_bodies_str.items():
@@ -2566,15 +2635,30 @@ def _audit_pine_companion_from_bytes(
             return False
         if rhs_htf[rhs_end:].strip() != "":
             return False
+        if '"1T"' in in_args_txt.upper() or "'1T'" in in_args_txt.upper():
+            return False
         in_parts = _split_top_level_args(in_args_txt)
         defval_s: str | None = None
+        opts_raw: str | None = None
         pos_in: list[str] = []
         for a_in in in_parts:
             m_ki = _PINE_KWARG_RE.match(a_in)
             if m_ki and m_ki.group(1) == "defval":
                 defval_s = m_ki.group(2).strip()
+            elif m_ki and m_ki.group(1) == "options":
+                opts_raw = m_ki.group(2).strip()
             elif not m_ki:
                 pos_in.append(a_in.strip())
+        if opts_raw is None and len(pos_in) >= 3 and pos_in[2].startswith("["):
+            opts_raw = pos_in[2]
+        if opts_raw is not None:
+            inner_opts = opts_raw.strip()
+            if inner_opts.startswith("[") and inner_opts.endswith("]"):
+                inner_opts = inner_opts[1:-1]
+            for opt_item in _split_top_level_args(inner_opts):
+                opt_lit = _eval_pine_str_expr(opt_item)
+                if opt_lit is not None and opt_lit.strip().upper() == "1T":
+                    return False
         chosen_tf = defval_s if defval_s is not None else (pos_in[0] if pos_in else "")
         lit = _eval_pine_str_expr(chosen_tf)
         return lit is not None and lit.strip().upper() != "1T"
@@ -2742,7 +2826,11 @@ def _audit_pine_companion_from_bytes(
     )
     cdp_token_count = len(_cdp_re.findall(raw_src))
     _all_plot_exec = _iter_executable_pine_calls(comments_stripped, _PINE_PLOT_ONLY_CALL_RE)
+    _auth_scr_titles_b = frozenset(
+        col.plot_title for col in _tv_layout.get_screener_column_contract()
+    )
     _visible_custom_plots = 0
+    _seen_b_titles: set[str] = set()
     for _, _, _p_open in _all_plot_exec:
         try:
             _p_args, _ = _extract_balanced_call_args(comments_stripped, _p_open)
@@ -2762,13 +2850,47 @@ def _audit_pine_companion_from_bytes(
         _p_title = _unquote_single_pine_string(_p_kw.get("title", "")) or (
             _unquote_single_pine_string(_p_pos[1]) if len(_p_pos) >= 2 else ""
         )
-        _has_na_color = _p_kw.get("color", "").strip() == "na"
-        _is_auth_plot = (
-            (_p_ser == "tv_kama" and _p_title == "Official ta/14 KAMA")
-            or bool(re.fullmatch(r"i_plot_vwap\s*\?\s*vwap_val\s*:\s*na", _p_ser))
-            or bool(_p_title and _p_title.startswith("T0_TA14_"))
+        _p_clr = (_p_kw.get("color") or (_p_pos[2] if len(_p_pos) >= 3 else "")).strip()
+        _p_off = (_p_kw.get("offset") or (_p_pos[7] if len(_p_pos) >= 8 else "0")).strip()
+        _p_disp = (
+            _p_kw.get("display")
+            if "display" in _p_kw
+            else (_p_pos[11] if len(_p_pos) >= 12 else None)
         )
-        if not _has_na_color and not _is_auth_plot:
+        _off_ok = _p_off in {"0", "+0", "-0"}
+        _disp_clean = _p_disp is None or (
+            "display.status_line" not in _p_disp and "display.all" not in _p_disp
+        )
+        _has_na_color = _p_clr == "na" and _disp_clean
+        _is_kama_b = (
+            _p_ser == "tv_kama"
+            and _p_title == "Official ta/14 KAMA"
+            and _p_clr != "na"
+            and _off_ok
+            and _disp_clean
+            and "KAMA" not in _seen_b_titles
+        )
+        _is_vwap_b = (
+            bool(re.fullmatch(r"i_plot_vwap\s*\?\s*vwap_val\s*:\s*na", _p_ser))
+            and _p_title in {"", "Official Session VWAP"}
+            and _off_ok
+            and _p_disp is not None
+            and _disp_clean
+            and "VWAP" not in _seen_b_titles
+        )
+        _is_scr_b = (
+            _p_title in _auth_scr_titles_b
+            and _off_ok
+            and (_p_disp or "").strip() == "display.data_window"
+            and _p_title not in _seen_b_titles
+        )
+        if _is_kama_b:
+            _seen_b_titles.add("KAMA")
+        elif _is_vwap_b:
+            _seen_b_titles.add("VWAP")
+        elif _is_scr_b:
+            _seen_b_titles.add(_p_title)
+        elif not _has_na_color:
             _visible_custom_plots += 1
     _all_shape_exec = _iter_executable_pine_calls(
         comments_stripped,
@@ -2939,9 +3061,11 @@ def _safe_decimal(value: Any) -> Decimal | None:
         return None
     try:
         dec = value if isinstance(value, Decimal) else Decimal(str(value).strip())
-    except (InvalidOperation, ValueError):
+        if not dec.is_finite() or abs(dec.adjusted()) > 20:
+            return None
+    except (InvalidOperation, OverflowError, ValueError, Exception):
         return None
-    return dec if dec.is_finite() else None
+    return dec
 
 
 def _safe_load_json_with_bytes(
@@ -3046,12 +3170,22 @@ def _read_sim_prewall_duckdb_stats(db_path: Path) -> dict[str, Any]:
             verdicts = 0
             passed_verdicts = 0
             failed_verdicts = 0
-            verdict_verified = False
             generic_folds = 0
+            generic_folds_ok = True
             h109_folds = 0
+            h109_folds_ok = True
+            saw_generic_f = False
+            saw_h109_f = False
             saw_generic_v = False
             saw_h109_v = False
-            verdict_has_all_rows_ok = True
+            generic_v_ok = True
+            h109_v_ok = True
+            generic_passed = 0
+            generic_failed = 0
+            h109_passed = 0
+            h109_failed = 0
+            _FOLD_ID_RE = re.compile(r"^(?:(?:split|fold)[_-]?)?\d+$", re.IGNORECASE)
+            _PASS_TOKS = {"PASS", "PASSED", "ACCEPTED", "OK", "ALL_6_GATES_PASSED"}
             for tbl_raw, _est_size in meta_rows:
                 tbl_name = str(tbl_raw)
                 low = tbl_name.lower()
@@ -3060,6 +3194,7 @@ def _read_sim_prewall_duckdb_stats(db_path: Path) -> dict[str, Any]:
                     f_cols = [str(col).lower() for col in rel_c.columns]
                     f_rows = rel_c.fetchall()
                     non_null_rows = [r for r in f_rows if any(v is not None for v in r)]
+                    fold_row_ok = bool(f_rows) and len(non_null_rows) == len(f_rows)
                     split_col_idx = next(
                         (
                             i
@@ -3069,25 +3204,50 @@ def _read_sim_prewall_duckdb_stats(db_path: Path) -> dict[str, Any]:
                         None,
                     )
                     if split_col_idx is not None:
-                        valid_cnt = len(
-                            {
-                                r[split_col_idx]
-                                for r in non_null_rows
-                                if r[split_col_idx] is not None
-                            }
-                        )
+                        seen_splits: set[str] = set()
+                        for r in non_null_rows:
+                            sv = r[split_col_idx]
+                            if sv is None or isinstance(sv, bool):
+                                fold_row_ok = False
+                            elif isinstance(sv, int):
+                                if sv < 0:
+                                    fold_row_ok = False
+                                else:
+                                    seen_splits.add(str(sv))
+                            elif isinstance(sv, str) and _FOLD_ID_RE.fullmatch(sv.strip()):
+                                seen_splits.add(sv.strip().lower())
+                            else:
+                                fold_row_ok = False
+                        valid_cnt = len(seen_splits) if fold_row_ok else 0
                     else:
-                        valid_cnt = len(non_null_rows)
+                        valid_cnt = len(non_null_rows) if fold_row_ok else 0
                     if "passed" in f_cols:
                         fp_idx = f_cols.index("passed")
-                        if any(r[fp_idx] is False for r in non_null_rows):
+                        if any(r[fp_idx] is not True for r in non_null_rows):
+                            fold_row_ok = False
                             valid_cnt = 0
+                    for f_st_col in ("status", "verdict"):
+                        if f_st_col in f_cols:
+                            fs_idx = f_cols.index(f_st_col)
+                            if any(
+                                str(r[fs_idx] or "").strip().upper() not in _PASS_TOKS
+                                for r in non_null_rows
+                            ):
+                                fold_row_ok = False
+                                valid_cnt = 0
                     if low == "h109_cpcv_folds":
+                        saw_h109_f = True
                         h109_folds += valid_cnt
+                        if not fold_row_ok:
+                            h109_folds_ok = False
                     else:
+                        saw_generic_f = True
                         generic_folds += valid_cnt
+                        if not fold_row_ok:
+                            generic_folds_ok = False
                 elif low in {"six_gate_verdicts", "h109_six_gate_verdicts"}:
-                    if low == "h109_six_gate_verdicts":
+                    is_h109 = low == "h109_six_gate_verdicts"
+                    if is_h109:
                         saw_h109_v = True
                     else:
                         saw_generic_v = True
@@ -3096,8 +3256,7 @@ def _read_sim_prewall_duckdb_stats(db_path: Path) -> dict[str, Any]:
                     cols = {c: c for c in col_names}
                     rows_v = rel_v.fetchall()
                     verdicts += len(rows_v)
-                    if not rows_v:
-                        verdict_has_all_rows_ok = False
+                    fam_ok = bool(rows_v)
                     gp_idx = col_names.index("gates_passed") if "gates_passed" in cols else -1
                     p_idx = col_names.index("passed") if "passed" in cols else -1
                     v_idx = col_names.index("verdict") if "verdict" in cols else -1
@@ -3106,12 +3265,13 @@ def _read_sim_prewall_duckdb_stats(db_path: Path) -> dict[str, Any]:
                         leg_idx = col_names.index("leg")
                         legs_seen = {str(r[leg_idx] or "").strip().upper() for r in rows_v}
                         if not {"LONG", "SHORT"}.issubset(legs_seen):
-                            verdict_has_all_rows_ok = False
+                            fam_ok = False
+                    fam_pass = 0
+                    fam_fail = 0
                     if p_idx < 0 and v_idx < 0:
-                        verdict_verified = False
-                        failed_verdicts += max(1, len(rows_v))
+                        fam_ok = False
+                        fam_fail = max(1, len(rows_v))
                     else:
-                        verdict_verified = bool(rows_v)
                         for r in rows_v:
                             gp_ok = gp_idx < 0 or (type(r[gp_idx]) is int and r[gp_idx] >= 6)
                             p_ok = p_idx < 0 or r[p_idx] is True
@@ -3122,30 +3282,56 @@ def _read_sim_prewall_duckdb_stats(db_path: Path) -> dict[str, Any]:
                             st_ok = True
                             if st_idx >= 0:
                                 st_tok = str(r[st_idx] or "").strip().upper()
-                                st_ok = st_tok in {
-                                    "PASS",
-                                    "PASSED",
-                                    "ACCEPTED",
-                                    "OK",
-                                    "ALL_6_GATES_PASSED",
-                                }
+                                st_ok = st_tok in _PASS_TOKS
                             if gp_ok and p_ok and v_ok and st_ok:
-                                passed_verdicts += 1
+                                fam_pass += 1
                             else:
-                                failed_verdicts += 1
-            if saw_h109_v:
-                folds = h109_folds
-                if h109_folds <= 0:
-                    verdict_has_all_rows_ok = False
-            elif saw_generic_v:
-                folds = generic_folds
-                if generic_folds <= 0:
-                    verdict_has_all_rows_ok = False
-            else:
-                folds = generic_folds + h109_folds
-                verdict_has_all_rows_ok = False
-            if not verdict_has_all_rows_ok:
-                verdict_verified = False
+                                fam_fail += 1
+                                fam_ok = False
+                    passed_verdicts += fam_pass
+                    failed_verdicts += fam_fail
+                    if is_h109:
+                        h109_passed += fam_pass
+                        h109_failed += fam_fail
+                        if not fam_ok:
+                            h109_v_ok = False
+                    else:
+                        generic_passed += fam_pass
+                        generic_failed += fam_fail
+                        if not fam_ok:
+                            generic_v_ok = False
+            saw_generic = saw_generic_f or saw_generic_v
+            saw_h109 = saw_h109_f or saw_h109_v
+            generic_family_ok = (not saw_generic) or (
+                saw_generic_f
+                and saw_generic_v
+                and generic_folds_ok
+                and generic_folds > 0
+                and generic_v_ok
+                and generic_passed > 0
+                and generic_failed == 0
+            )
+            h109_family_ok = (not saw_h109) or (
+                saw_h109_f
+                and saw_h109_v
+                and h109_folds_ok
+                and h109_folds > 0
+                and h109_v_ok
+                and h109_passed > 0
+                and h109_failed == 0
+            )
+            folds = (
+                h109_folds
+                if saw_h109_v and not saw_generic_v
+                else (
+                    generic_folds
+                    if saw_generic_v and not saw_h109_v
+                    else generic_folds + h109_folds
+                )
+            )
+            verdict_verified = bool(
+                (saw_generic or saw_h109) and generic_family_ok and h109_family_ok
+            )
             return {
                 "present": True,
                 "cpcv_folds": folds,
@@ -3336,6 +3522,26 @@ def build_early_mover_ranker_df(
     )
 
 
+_TRACK_FILTER_ALIASES: Final[dict[str, str]] = {
+    "All Tracks": "ALL",
+    "ALL": "ALL",
+    "Track 1: Mid/Large": TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+    "T1": TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+    "T1 Mid/Large": TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+    TRACK_1_TECHNICAL_SECTOR_MID_LARGE: TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+    "Track 2: Small-Cap": TRACK_2_SMALL_CAP_EARLY_EXTREME,
+    "T2": TRACK_2_SMALL_CAP_EARLY_EXTREME,
+    "T2 Small-Cap": TRACK_2_SMALL_CAP_EARLY_EXTREME,
+    TRACK_2_SMALL_CAP_EARLY_EXTREME: TRACK_2_SMALL_CAP_EARLY_EXTREME,
+}
+
+
+def normalize_track_filter(raw: Any) -> str:
+    """Normalize dropdown/label track selector variants cleanly into canonical track IDs."""
+    tok = str(raw or "ALL").strip()
+    return _TRACK_FILTER_ALIASES.get(tok, tok or "ALL")
+
+
 def filter_early_mover_ranker_df(
     df: pl.DataFrame,
     *,
@@ -3345,8 +3551,9 @@ def filter_early_mover_ranker_df(
 ) -> pl.DataFrame:
     """Apply interactive Operate-mode filters to the universe ranker DataFrame."""
     out = df
-    if track_filter in {TRACK_1_TECHNICAL_SECTOR_MID_LARGE, TRACK_2_SMALL_CAP_EARLY_EXTREME}:
-        out = out.filter(pl.col("track") == track_filter)
+    norm_track = normalize_track_filter(track_filter)
+    if norm_track in {TRACK_1_TECHNICAL_SECTOR_MID_LARGE, TRACK_2_SMALL_CAP_EARLY_EXTREME}:
+        out = out.filter(pl.col("track") == norm_track)
     if hide_chase_rejected:
         out = out.filter(pl.col("chase_status") != "POST_INCENTIVE_CHASE_REJECT")
     q = symbol_query.strip().upper()
@@ -3531,10 +3738,9 @@ def _record_has_valid_realized_outcome(rec: Mapping[str, Any]) -> bool:
         return False
     if (net_v > 0.0 and r_v < 0.0) or (net_v < 0.0 and r_v > 0.0):
         return False
-    if "forward_bars_evaluated" in rec:
-        fb = rec["forward_bars_evaluated"]
-        if type(fb) is not int or fb <= 0:
-            return False
+    fb = rec.get("forward_bars_evaluated")
+    if type(fb) is not int or fb <= 0:
+        return False
     if (
         "stopped_out" in rec
         and rec["stopped_out"] is False
@@ -3562,7 +3768,7 @@ def _record_has_valid_realized_outcome(rec: Mapping[str, Any]) -> bool:
         ext_entry_v if has_ext_entry else (ext_legacy_v if has_ext_legacy else None)
     )
     if cls in {"TRUE_EARLY_META_TREND", "EXTENDED_ENTRY_WINNER"}:
-        if net_v < 0.0 or r_v < 0.0:
+        if net_v <= 0.0 or r_v <= 0.0:
             return False
         if rec.get("stopped_out_before_be10bp") is True:
             return False
@@ -3588,7 +3794,10 @@ def _format_valid_price_str(raw: Any) -> str:
     s = str(raw).strip()
     if re.fullmatch(r"\d+(?:\.\d+)?", s):
         return s
-    return format(dec.normalize(), "f")
+    try:
+        return format(dec.normalize(), "f")
+    except (InvalidOperation, OverflowError, ValueError, Exception):
+        return "N/A"
 
 
 def _canon_price_key(raw: Any) -> str:
@@ -3598,13 +3807,15 @@ def _canon_price_key(raw: Any) -> str:
         return "N/A"
     try:
         dec = Decimal(p_str).normalize()
+        if abs(dec.adjusted()) > 20:
+            return "N/A"
         sign, digits, exp = dec.as_tuple()
         if isinstance(exp, int):
             if exp >= 0:
                 return f"{''.join(str(d) for d in digits)}{'0' * exp}"
             return str(dec)
-    except (InvalidOperation, ValueError):
-        pass
+    except (InvalidOperation, OverflowError, ValueError, Exception):
+        return p_str
     return p_str
 
 
@@ -3642,22 +3853,39 @@ def _manifest_has_real_sip_provenance(doc: Mapping[str, Any] | None) -> bool:
     sp = doc.get("source_provenance")
     if not isinstance(sp, Mapping) or len(sp) == 0:
         return False
-    if bool(sp.get("synthetic")) or str(
-        sp.get("origin") or sp.get("mode") or ""
-    ).strip().upper() in {
-        "SYNTHETIC",
-        "MOCK",
-        "REPLAYED",
-        "BACKTEST_SYNTHETIC",
-    }:
+    _BAD_PROV_FLAGS = (
+        "synthetic",
+        "holdout_contaminated",
+        "replay",
+        "replayed",
+        "iex",
+        "simulated",
+        "mock",
+        "backtest",
+        "delayed",
+    )
+    _BAD_PROV_SUBS = ("synthetic", "replay", "backtest", "simulated", "iex", "mock")
+
+    def _has_bad_prov_flags_or_values(obj: Any) -> bool:
+        if isinstance(obj, Mapping):
+            for fk in _BAD_PROV_FLAGS:
+                if fk in obj:
+                    fv = obj[fk]
+                    if fv is not False and fv is not None:
+                        return True
+            return any(_has_bad_prov_flags_or_values(v) for v in obj.values())
+        if isinstance(obj, list):
+            return any(_has_bad_prov_flags_or_values(v) for v in obj)
+        if isinstance(obj, str):
+            low_s = obj.strip().lower()
+            return any(bt in low_s for bt in _BAD_PROV_SUBS)
         return False
-    if isinstance(ing, Mapping) and ing.get("holdout_contaminated_skipped_rows") is True:
+
+    if _has_bad_prov_flags_or_values(sp):
         return False
-    if sp.get("holdout_contaminated") is True:
-        return False
-    raw_sp_txt = json.dumps(sp, sort_keys=True, default=str).lower()
-    if any(
-        bad_tok in raw_sp_txt for bad_tok in ("synthetic", "replay", "backtest", "simulated", "iex")
+    if isinstance(ing, Mapping) and (
+        _has_bad_prov_flags_or_values(ing)
+        or ing.get("holdout_contaminated_skipped_rows") not in (None, False)
     ):
         return False
     count_keys = (
@@ -3671,7 +3899,7 @@ def _manifest_has_real_sip_provenance(doc: Mapping[str, Any] | None) -> bool:
     )
     for container in (ing if isinstance(ing, Mapping) else {}, sp):
         for ck in count_keys:
-            if ck in container and container[ck] is not None:
+            if ck in container:
                 cv = container[ck]
                 if type(cv) is not int or cv <= 0:
                     return False
@@ -3696,13 +3924,23 @@ def _manifest_has_real_sip_provenance(doc: Mapping[str, Any] | None) -> bool:
     fwd = sp.get("forward_snapshots_file")
     if not isinstance(fwd, Mapping) or fwd.get("present") is not True:
         return False
-    if fwd.get("holdout_contaminated") is True or bool(fwd.get("synthetic")):
+    if _has_bad_prov_flags_or_values(fwd):
         return False
     for ck in count_keys:
-        if ck in fwd and fwd[ck] is not None:
+        if ck in fwd:
             cv = fwd[ck]
             if type(cv) is not int or cv <= 0:
                 return False
+    if (
+        "path" in fwd
+        and fwd["path"] is not None
+        and not (isinstance(fwd["path"], str) and fwd["path"].strip())
+    ):
+        return False
+    if "sha256" in fwd:
+        f_sha = fwd["sha256"]
+        if not isinstance(f_sha, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", f_sha):
+            return False
     loaded_n = next(
         (
             fwd.get(k)
@@ -3727,8 +3965,9 @@ def _manifest_has_real_sip_provenance(doc: Mapping[str, Any] | None) -> bool:
     ]
     if any(tok in disallowed_sources or "iex" in tok for tok in fwd_toks):
         return False
-    fwd_path = str(fwd.get("path") or "").strip().lower()
-    if fwd_path and any(b in fwd_path for b in ("iex", "synthetic", "replay", "mock")):
+    fwd_path_raw = fwd.get("path")
+    fwd_path = fwd_path_raw.strip().lower() if isinstance(fwd_path_raw, str) else ""
+    if fwd_path and any(b in fwd_path for b in _BAD_PROV_SUBS):
         return False
     all_toks = [*fwd_toks, *sp_toks]
     if all_toks and any(tok not in real_sip_sources for tok in all_toks):
@@ -3738,8 +3977,9 @@ def _manifest_has_real_sip_provenance(doc: Mapping[str, Any] | None) -> bool:
         for r_sip in recs_sip:
             if not isinstance(r_sip, Mapping):
                 continue
-            if r_sip.get("holdout_contaminated") is True or bool(r_sip.get("synthetic")):
-                return False
+            for fk in _BAD_PROV_FLAGS:
+                if fk in r_sip and r_sip[fk] is not False and r_sip[fk] is not None:
+                    return False
             for rk in (
                 "source",
                 "data_source",
@@ -3750,17 +3990,15 @@ def _manifest_has_real_sip_provenance(doc: Mapping[str, Any] | None) -> bool:
                 "mode",
             ):
                 rv = str(r_sip.get(rk) or "").strip().lower()
-                if rv and (
-                    rv in disallowed_sources
-                    or any(b in rv for b in ("synthetic", "replay", "iex", "mock", "backtest"))
-                ):
+                if rv and (rv in disallowed_sources or any(b in rv for b in _BAD_PROV_SUBS)):
                     return False
+    has_raw_seen = type(fwd.get("raw_rows_seen")) is int and int(fwd["raw_rows_seen"]) > 0
+    if not has_raw_seen:
+        return False
     if any(tok in real_sip_sources for tok in fwd_toks):
         return True
-    # Real monitor fwd_meta emits sha256 + path + raw_rows_seen + snapshots_loaded.
     fwd_sha = fwd.get("sha256")
-    has_mon_sha = isinstance(fwd_sha, str) and bool(re.fullmatch(r"[0-9a-f]{64}", fwd_sha))
-    has_raw_seen = type(fwd.get("raw_rows_seen")) is int and int(fwd["raw_rows_seen"]) > 0
+    has_mon_sha = isinstance(fwd_sha, str) and bool(re.fullmatch(r"[0-9a-fA-F]{64}", fwd_sha))
     return bool(has_mon_sha and fwd_path and has_raw_seen)
 
 
@@ -3778,7 +4016,11 @@ def _record_is_mature_as_of(
     Known non-holdout alerts remain visible in the denominator with ``is_valid_mature=False``
     whenever evaluations are post-generation, out-of-horizon, causal-rejected, or incomplete.
     """
-    if _post_alert_monitor._record_touches_sealed_holdout(rec):
+    if _post_alert_monitor._record_touches_sealed_holdout(rec) or (
+        "holdout_contaminated" in rec
+        and rec["holdout_contaminated"] is not False
+        and rec["holdout_contaminated"] is not None
+    ):
         return False, False, None, None
     for h_ts_k in (
         "alert_ts_utc",
@@ -3940,7 +4182,11 @@ def _verify_post_alert_manifest_provenance(
         for rec in recs_raw:
             if not isinstance(rec, Mapping):
                 continue
-            if _post_alert_monitor._record_touches_sealed_holdout(rec):
+            if _post_alert_monitor._record_touches_sealed_holdout(rec) or (
+                "holdout_contaminated" in rec
+                and rec["holdout_contaminated"] is not False
+                and rec["holdout_contaminated"] is not None
+            ):
                 return False, _MIN_EVAL_HORIZON_NS, None, None
             for ts_k in (
                 "alert_ts_utc",
@@ -3992,7 +4238,11 @@ def _deduplicate_post_alert_records(
             _first_finite_float(m, ("mfe_bps", "full_horizon_mfe_bps")),
             _first_finite_float(m, ("mae_bps", "full_horizon_mae_bps")),
             _extract_realized_net_r(m),
-            m.get("stopped_out"),
+            (
+                m.get("stopped_out")
+                if (m.get("stopped_out") is None or type(m.get("stopped_out")) is bool)
+                else ("__INVALID__", repr(m.get("stopped_out")))
+            ),
             ev_p[1] if ev_p is not None else None,
             st_p[1] if st_p is not None else None,
         )
@@ -4124,11 +4374,12 @@ def build_post_alert_progress(
         else None
     )
     tuning_map: Mapping[str, Any] = raw_tuning if isinstance(raw_tuning, Mapping) else {}
+    has_bt_key = "by_track_signals" in tuning_map
     raw_bt = tuning_map.get("by_track_signals")
-    bt_container_bad = (
-        "by_track_signals" in tuning_map and raw_bt is not None and not isinstance(raw_bt, Mapping)
-    )
+    bt_container_bad = has_bt_key and (not isinstance(raw_bt, Mapping) or len(raw_bt) == 0)
     by_track_tuning: Mapping[str, Any] = raw_bt if isinstance(raw_bt, Mapping) else {}
+    if isinstance(raw_bt, Mapping) and not set(raw_bt.keys()).issubset(_VALID_TRACKS):
+        bt_container_bad = True
     populated_tracks = [
         tr
         for tr in _VALID_TRACKS
@@ -4265,13 +4516,22 @@ def build_post_alert_progress(
                     track_sig_malformed = True
             if t_sig.get("holdout_contaminated") is True:
                 track_sig_malformed = True
-        single_pop = len(populated_tracks) == 1 and populated_tracks[0] == track_name
+        top_track_tag = tuning_map.get("track")
+        top_track_ok = top_track_tag is None or (
+            isinstance(top_track_tag, str) and top_track_tag == track_name
+        )
+        single_pop = (
+            not has_bt_key
+            and top_track_ok
+            and len(populated_tracks) == 1
+            and populated_tracks[0] == track_name
+        )
         has_track_sig = isinstance(raw_ts, Mapping)
-        if track_sig_malformed:
+        if track_sig_malformed or not (has_track_sig or single_pop):
             raw_pbo = None
         elif has_track_sig and "cpcv_pbo" in t_sig:
             raw_pbo = t_sig.get("cpcv_pbo")
-        elif has_track_sig or not single_pop:
+        elif has_track_sig:
             raw_pbo = None
         else:
             raw_pbo = tuning_map.get("cpcv_pbo")
@@ -4333,6 +4593,27 @@ def build_post_alert_progress(
             _post_alert_monitor.DEFAULT_MAX_CPCV_PBO_EXCLUSIVE,
             take_max=False,
         )
+        decl_src_chk = t_sig if has_track_sig else (tuning_map if single_pop else {})
+        decl_counts_ok = True
+        for dk in ("usable_denominator", "mature_n"):
+            if dk in decl_src_chk:
+                dv = decl_src_chk[dk]
+                if type(dv) is not int or dv < eff_min_n or dv <= 0:
+                    decl_counts_ok = False
+        for sk in ("nyse_sessions_observed", "sessions_observed"):
+            if sk in decl_src_chk:
+                sv = decl_src_chk[sk]
+                if type(sv) is not int or sv < eff_min_sess or sv <= 0:
+                    decl_counts_ok = False
+        if "coverage_ratio" in decl_src_chk:
+            cv_d = decl_src_chk["coverage_ratio"]
+            if (
+                isinstance(cv_d, bool)
+                or not isinstance(cv_d, (int, float))
+                or not math.isfinite(float(cv_d))
+                or float(cv_d) < eff_min_cov
+            ):
+                decl_counts_ok = False
         thresholds_valid = (
             ok_n
             and ok_n_t
@@ -4341,6 +4622,7 @@ def build_post_alert_progress(
             and ok_p
             and eff_max_pbo > 0.0
             and not track_sig_malformed
+            and decl_counts_ok
         )
         top_pbo_ok = True
         if "cpcv_pbo" in tuning_map and tuning_map.get("cpcv_pbo") is not None:
@@ -4512,14 +4794,28 @@ def build_optuna_cpcv_df(
     if isinstance(optuna_doc, Mapping):
         doc_hs_p = _parse_aware_utc_ns(optuna_doc.get("holdout_start_utc"))
         doc_hs_bad = optuna_doc.get("holdout_start_utc") is not None and doc_hs_p is None
+        all_study_hs: list[int] = [doc_hs_p[1]] if doc_hs_p is not None else []
+        for _sn, _pl in optuna_doc.items():
+            if (
+                isinstance(_pl, Mapping)
+                and "verdict" in _pl
+                and _pl.get("holdout_start_utc") is not None
+            ):
+                _shp = _parse_aware_utc_ns(_pl.get("holdout_start_utc"))
+                if _shp is not None:
+                    all_study_hs.append(_shp[1])
+        earliest_hs_ns = min(all_study_hs) if all_study_hs else None
 
         def _ts_clean_opt(raw_t: Any, *, hs_ns: int | None = None) -> bool:
             if raw_t is None:
                 return True
             gp = _parse_aware_utc_ns(raw_t)
-            eff_hs = doc_hs_p[1] if doc_hs_p is not None else hs_ns
-            if hs_ns is not None and (eff_hs is None or hs_ns < eff_hs):
-                eff_hs = hs_ns
+            cands_hs = [
+                x
+                for x in (earliest_hs_ns, doc_hs_p[1] if doc_hs_p is not None else None, hs_ns)
+                if x is not None
+            ]
+            eff_hs = min(cands_hs) if cands_hs else None
             return (
                 gp is not None
                 and gp[1] <= eff_now_ns_opt
@@ -4532,9 +4828,15 @@ def build_optuna_cpcv_df(
             and _ts_clean_opt(optuna_doc.get("generated_at_utc"))
             and _ts_clean_opt(optuna_doc.get("as_of_utc"))
         )
-        doc_contam = optuna_doc.get("holdout_contaminated") is True
+        doc_contam = (
+            "holdout_contaminated" in optuna_doc
+            and optuna_doc.get("holdout_contaminated") is not False
+            and optuna_doc.get("holdout_contaminated") is not None
+        )
         doc_refused = (
             ("optuna_ready" in optuna_doc and optuna_doc.get("optuna_ready") is not True)
+            or ("accepted" in optuna_doc and optuna_doc.get("accepted") is not True)
+            or ("passed" in optuna_doc and optuna_doc.get("passed") is not True)
             or bool(optuna_doc.get("optuna_refusal_reasons"))
             or bool(optuna_doc.get("refusal_reasons"))
         )
@@ -4556,7 +4858,11 @@ def build_optuna_cpcv_df(
                 and _ts_clean_opt(payload.get("generated_at_utc"), hs_ns=st_hs_ns)
                 and _ts_clean_opt(payload.get("as_of_utc"), hs_ns=st_hs_ns)
             )
-            st_contam = payload.get("holdout_contaminated") is True
+            st_contam = (
+                "holdout_contaminated" in payload
+                and payload.get("holdout_contaminated") is not False
+                and payload.get("holdout_contaminated") is not None
+            )
             st_refused = (
                 ("optuna_ready" in payload and payload.get("optuna_ready") is not True)
                 or ("accepted" in payload and payload.get("accepted") is not True)
@@ -4579,9 +4885,33 @@ def build_optuna_cpcv_df(
                 if isinstance(payload.get("falsification"), Mapping)
                 else {}
             )
-            fals_refused = any(
-                bool(fals.get(rk))
-                for rk in ("rejection_reasons", "refusal_reasons", "reasons", "error")
+            fals_contam = (
+                "holdout_contaminated" in fals
+                and fals.get("holdout_contaminated") is not False
+                and fals.get("holdout_contaminated") is not None
+            )
+            fals_hs_p = _parse_aware_utc_ns(fals.get("holdout_start_utc"))
+            fals_hs_bad = fals.get("holdout_start_utc") is not None and fals_hs_p is None
+            fals_gen_ok = (
+                not fals_hs_bad
+                and _ts_clean_opt(
+                    fals.get("generated_at_utc"),
+                    hs_ns=fals_hs_p[1] if fals_hs_p is not None else st_hs_ns,
+                )
+                and _ts_clean_opt(
+                    fals.get("as_of_utc"),
+                    hs_ns=fals_hs_p[1] if fals_hs_p is not None else st_hs_ns,
+                )
+            )
+            fals_refused = (
+                fals_contam
+                or not fals_gen_ok
+                or ("accepted" in fals and fals.get("accepted") is not True)
+                or ("optuna_ready" in fals and fals.get("optuna_ready") is not True)
+                or any(
+                    bool(fals.get(rk))
+                    for rk in ("rejection_reasons", "refusal_reasons", "reasons", "error")
+                )
             )
             prov_ok = (
                 doc_gen_ok
@@ -5451,7 +5781,7 @@ def _validate_midpoint_metrics_mapping(
     if len(cost_vals) > 1 and max(cost_vals) - min(cost_vals) > 0.05:
         return False, 0, 0, 0, 0, None, None, None, None
     rt_cost = round(cost_vals[0], 2) if cost_vals else None
-    zero_strict_fills = (strict_n == 0) or (s_raw is not None and s_raw == 0.0)
+    zero_strict_fills = (raw_t2 == 0) or (strict_n == 0) or (s_raw is not None and s_raw == 0.0)
     if zero_strict_fills and (
         len(cost_vals) > 0
         or summary.get("strict_filled_e0_mean_net_bps") is not None
@@ -5745,25 +6075,50 @@ def _assess_perf_protection(
             return count_val is None or count_val == 0
         return count_val is not None and count_val > 0
 
+    def _parse_exact_nonneg_int_fields(
+        m_obj: Mapping[str, Any], keys: tuple[str, ...]
+    ) -> tuple[bool, int | None]:
+        vals: list[int] = []
+        for k in keys:
+            if k in m_obj and m_obj[k] is not None:
+                raw_v = m_obj[k]
+                if type(raw_v) is int:
+                    if raw_v < 0:
+                        return False, None
+                    vals.append(raw_v)
+                else:
+                    dec_v = _safe_decimal(raw_v)
+                    if dec_v is None or dec_v < _ZERO or dec_v != dec_v.to_integral_value():
+                        return False, None
+                    vals.append(int(dec_v))
+        if not vals:
+            return True, None
+        if len(set(vals)) != 1:
+            return False, None
+        return True, vals[0]
+
     def _share_protection_table_check(
         doc_map: Mapping[str, Any] | None,
-    ) -> tuple[bool, int | None, str | None]:
+    ) -> tuple[bool, int | None, str | None, dict[str, int], int]:
         if doc_map is None or "share_protection_table" not in doc_map:
-            return True, None, None
+            return True, None, None, {}, 0
         raw_tbl = doc_map.get("share_protection_table")
         if not isinstance(raw_tbl, list):
-            return False, None, "invalid_share_protection_table"
+            return False, None, "invalid_share_protection_table", {}, 0
         tbl_unprot = 0
+        by_acct: dict[str, int] = {}
+        unattributed_tbl = 0
         first_err: str | None = None
         for row_t in raw_tbl:
             if not isinstance(row_t, Mapping):
                 first_err = first_err or "invalid_share_protection_row"
                 continue
             ru = row_t.get("unprotected_shares_count")
+            row_adv = 0
             if type(ru) is not int or ru < 0:
                 first_err = first_err or "invalid_share_protection_row_count"
             else:
-                tbl_unprot += ru
+                row_adv = ru
             if "all_shares_protected" in row_t and row_t.get("all_shares_protected") is not True:
                 first_err = first_err or "share_protection_row_unprotected"
             r_eh_ok, r_eh_dirty = _entry_hold_flags_dirty(row_t.get("entry_hold"))
@@ -5790,47 +6145,54 @@ def _assess_perf_protection(
                 "NATIVE_PARTIAL",
             }:
                 first_err = first_err or "share_protection_row_non_native"
-            r_pos_raw = next(
-                (
-                    row_t[k]
-                    for k in ("whole_shares", "position_shares", "shares", "qty", "position_qty")
-                    if k in row_t and row_t[k] is not None
-                ),
-                None,
+            pos_ok_t, r_pos_int = _parse_exact_nonneg_int_fields(
+                row_t, ("whole_shares", "position_shares", "shares", "qty", "position_qty")
             )
-            r_pos_int: int | None = None
-            if r_pos_raw is not None:
-                if type(r_pos_raw) is int:
-                    r_pos_int = r_pos_raw if r_pos_raw >= 0 else None
-                else:
-                    r_pos_d = _safe_decimal(r_pos_raw)
-                    if r_pos_d is not None and r_pos_d >= _ZERO:
-                        r_pos_int = int(r_pos_d)
-                if r_pos_int is None:
-                    first_err = first_err or "invalid_share_protection_row"
-            r_nat = next(
-                (
-                    row_t[k]
-                    for k in (
-                        "natively_protected_shares",
-                        "native_protected_shares",
-                        "native_shares",
-                        "native_stop_qty",
-                    )
-                    if k in row_t and row_t[k] is not None
-                ),
-                None,
-            )
-            if r_pos_int is not None and r_pos_int > 0:
-                if type(r_nat) is not int or r_nat != r_pos_int:
-                    first_err = first_err or "share_protection_row_non_native"
-            elif r_nat is not None and (type(r_nat) is not int or r_nat < 0):
+            if not pos_ok_t:
                 first_err = first_err or "invalid_share_protection_row"
+            nat_ok_t, r_nat = _parse_exact_nonneg_int_fields(
+                row_t,
+                (
+                    "natively_protected_shares",
+                    "native_protected_shares",
+                    "native_shares",
+                    "native_stop_qty",
+                ),
+            )
+            if not nat_ok_t:
+                first_err = first_err or "invalid_share_protection_row"
+            elif r_pos_int is not None and r_pos_int > 0:
+                if r_nat is None or r_nat != r_pos_int:
+                    first_err = first_err or "share_protection_row_non_native"
+                    if r_nat is not None and r_nat < r_pos_int:
+                        row_adv = max(row_adv, r_pos_int - r_nat)
+            elif r_nat is not None and r_pos_int == 0 and r_nat > 0:
+                first_err = first_err or "invalid_share_protection_row"
+            tbl_unprot += row_adv
+            acct_raw = next(
+                (
+                    row_t[ak]
+                    for ak in ("account", "account_id", "lane", "lane_id")
+                    if ak in row_t and isinstance(row_t[ak], str) and row_t[ak].strip()
+                ),
+                None,
+            )
+            if acct_raw is not None:
+                ak_u = acct_raw.strip().upper()
+                by_acct[ak_u] = by_acct.get(ak_u, 0) + row_adv
+            else:
+                unattributed_tbl += row_adv
         if tbl_unprot > 0:
-            return False, tbl_unprot, first_err or "share_protection_row_unprotected"
+            return (
+                False,
+                tbl_unprot,
+                first_err or "share_protection_row_unprotected",
+                by_acct,
+                unattributed_tbl,
+            )
         if first_err is not None:
-            return False, None, first_err
-        return True, None, None
+            return False, None, first_err, by_acct, unattributed_tbl
+        return True, None, None, by_acct, unattributed_tbl
 
     if not isinstance(perf_doc, Mapping):
         cov_adv_only: int | None = None
@@ -5839,7 +6201,7 @@ def _assess_perf_protection(
             cu = coverage_doc.get("unprotected_shares_count")
             if type(cu) is int and cu > 0:
                 cands_m.append(cu)
-            _, c_tu, _ = _share_protection_table_check(coverage_doc)
+            _, c_tu, _, _, _ = _share_protection_table_check(coverage_doc)
             if c_tu is not None and c_tu > 0:
                 cands_m.append(c_tu)
             if cands_m:
@@ -5917,23 +6279,19 @@ def _assess_perf_protection(
     cov_frac_bad = False
     cov_native_ok = True
     cov_tbl_unprot: int | None = None
+    cov_tbl_by_acct: dict[str, int] = {}
+    cov_tbl_unattr = 0
     if isinstance(coverage_doc, Mapping):
         if coverage_doc.get("_invalid_coverage_envelope") is True:
             cov_bad = True
+        perf_pub_has = "publication_generation_id" in perf_doc
+        cov_pub_has = "publication_generation_id" in coverage_doc
         perf_pub_raw = perf_doc.get("publication_generation_id")
         cov_pub_raw = coverage_doc.get("publication_generation_id")
         if (
-            (
-                "publication_generation_id" in perf_doc
-                and perf_pub_raw is not None
-                and (not isinstance(perf_pub_raw, str) or not perf_pub_raw.strip())
-            )
-            or (
-                "publication_generation_id" in coverage_doc
-                and cov_pub_raw is not None
-                and (not isinstance(cov_pub_raw, str) or not cov_pub_raw.strip())
-            )
-            or (perf_pub_raw is not None) != (cov_pub_raw is not None)
+            (perf_pub_has and (not isinstance(perf_pub_raw, str) or not perf_pub_raw.strip()))
+            or (cov_pub_has and (not isinstance(cov_pub_raw, str) or not cov_pub_raw.strip()))
+            or (perf_pub_has != cov_pub_has)
             or (
                 isinstance(perf_pub_raw, str)
                 and isinstance(cov_pub_raw, str)
@@ -5997,15 +6355,37 @@ def _assess_perf_protection(
         else:
             cov_bad = True
         cov_prot_ok = _prot_flag_consistent(coverage_doc, cov_val, require_flag=True)
-        cov_tbl_ok, cov_tbl_unprot, _ = _share_protection_table_check(coverage_doc)
+        cov_tbl_ok, cov_tbl_unprot, _, cov_tbl_by_acct, cov_tbl_unattr = (
+            _share_protection_table_check(coverage_doc)
+        )
         if not cov_tbl_ok:
             cov_bad = True
-        # Distinguish native stop protection from synthetic/process-only supervision (P1-03).
-        pos_tot_raw = coverage_doc.get("position_shares_total")
-        nat_tot_raw = coverage_doc.get("natively_protected_shares")
+        pos_tot_ok, pos_tot_raw = _parse_exact_nonneg_int_fields(
+            coverage_doc,
+            (
+                "position_shares_total",
+                "whole_shares",
+                "position_shares",
+                "position_qty",
+                "open_shares_total",
+                "shares_total",
+            ),
+        )
+        nat_tot_ok, nat_tot_raw = _parse_exact_nonneg_int_fields(
+            coverage_doc,
+            (
+                "natively_protected_shares",
+                "native_protected_shares",
+                "native_covered_shares",
+                "native_shares",
+            ),
+        )
         syn_tot_raw = coverage_doc.get("synthetically_supervised_shares")
         proc_tot_raw = coverage_doc.get("process_only_armed_shares")
-        for share_v in (pos_tot_raw, nat_tot_raw, syn_tot_raw, proc_tot_raw):
+        if not pos_tot_ok or not nat_tot_ok:
+            cov_bad = True
+            cov_native_ok = False
+        for share_v in (syn_tot_raw, proc_tot_raw):
             if share_v is not None and (type(share_v) is not int or share_v < 0):
                 cov_bad = True
         if isinstance(syn_tot_raw, int) and syn_tot_raw > 0:
@@ -6067,6 +6447,8 @@ def _assess_perf_protection(
     has_non_alpaca_explicit = False
     alpaca_explicit_n = 0
     alpaca_cov_n = 0
+    alpaca_acct_adv: dict[str, int] = {}
+    other_acct_adv: dict[str, int] = {}
     per_lane = perf_doc.get("per_lane")
     if not isinstance(per_lane, Mapping) or len(per_lane) == 0:
         lane_compat = False
@@ -6080,13 +6462,11 @@ def _assess_perf_protection(
             lane_compat = False
             lane_reason = "incomplete_paper_lane_roster"
         declared_lane_gens: set[str] = set()
+        missing_lane_gen = False
+        root_gen_has = "publication_generation_id" in perf_doc
         root_gen_raw = perf_doc.get("publication_generation_id")
         root_gen_ok = isinstance(root_gen_raw, str) and bool(root_gen_raw.strip())
-        if (
-            "publication_generation_id" in perf_doc
-            and perf_doc["publication_generation_id"] is not None
-            and not root_gen_ok
-        ):
+        if root_gen_has and not root_gen_ok:
             lane_compat = False
             lane_reason = lane_reason or "invalid_root_publication_generation"
 
@@ -6107,10 +6487,7 @@ def _assess_perf_protection(
                     if bk in lane_obj and type(lane_obj.get(bk)) is not bool:
                         bad_bool_key = True
                         break
-            if (
-                "publication_generation_id" in lane_obj
-                and lane_obj.get("publication_generation_id") is not None
-            ):
+            if "publication_generation_id" in lane_obj:
                 lg_raw = lane_obj.get("publication_generation_id")
                 if not isinstance(lg_raw, str) or not lg_raw.strip():
                     lane_compat = False
@@ -6123,6 +6500,8 @@ def _assess_perf_protection(
                     elif not root_gen_ok and len(declared_lane_gens) > 1:
                         lane_compat = False
                         lane_reason = lane_reason or "mixed_lane_publication_generations"
+            else:
+                missing_lane_gen = True
             if not bad_bool_key and not is_alpaca_lane:
                 for ibk in ("ready", "tcp_reachable"):
                     if ibk not in lane_obj or type(lane_obj.get(ibk)) is not bool:
@@ -6157,9 +6536,11 @@ def _assess_perf_protection(
                     if is_alpaca_lane:
                         alpaca_explicit_n += 1
                         explicit_alpaca_sum += lu
+                        alpaca_acct_adv[lane_name_u] = max(alpaca_acct_adv.get(lane_name_u, 0), lu)
                     else:
                         has_non_alpaca_explicit = True
                         explicit_non_alpaca_sum += lu
+                        other_acct_adv[lane_name_u] = max(other_acct_adv.get(lane_name_u, 0), lu)
                 else:
                     lane_compat = False
                     lane_reason = lane_reason or "invalid_lane_unprotected_count"
@@ -6212,75 +6593,100 @@ def _assess_perf_protection(
                         else "lane_not_all_protected"
                     )
             elif (
-                isinstance(lane_obj.get("open_positions"), list)
-                and len(lane_obj["open_positions"]) > 0
+                lane_obj.get("open_positions") is not None
+                and not (
+                    isinstance(lane_obj.get("open_positions"), list)
+                    and len(lane_obj["open_positions"]) == 0
+                )
                 and not lane_uses_cov
             ):
                 lane_compat = False
                 lane_reason = lane_reason or "open_positions_unverified"
             if not is_alpaca_lane:
+                has_op_key = "open_positions" in lane_obj
                 op_list = lane_obj.get("open_positions")
+                if has_op_key and op_list is not None and not isinstance(op_list, list):
+                    cov_native_ok = False
+                    lane_compat = False
+                    lane_reason = lane_reason or "invalid_ibkr_open_positions_type"
                 op_cnt_raw = lane_obj.get("open_positions_count")
-                if op_cnt_raw is not None:
-                    if type(op_cnt_raw) is not int or op_cnt_raw < 0:
-                        lane_compat = False
-                        lane_reason = lane_reason or "invalid_ibkr_open_positions_count"
-                    elif op_cnt_raw > 0 and (not isinstance(op_list, list) or len(op_list) == 0):
-                        lane_compat = False
-                        lane_reason = lane_reason or "ibkr_open_positions_count_mismatch"
+                if op_cnt_raw is not None and (type(op_cnt_raw) is not int or op_cnt_raw < 0):
+                    lane_compat = False
+                    lane_reason = lane_reason or "invalid_ibkr_open_positions_count"
+                elif (
+                    isinstance(op_cnt_raw, int)
+                    and isinstance(op_list, list)
+                    and len(op_list) != op_cnt_raw
+                ) or (
+                    isinstance(op_cnt_raw, int) and op_cnt_raw > 0 and not isinstance(op_list, list)
+                ):
+                    lane_compat = False
+                    lane_reason = lane_reason or "ibkr_open_positions_count_mismatch"
+                ibkr_nat_ok, ibkr_nat = _parse_exact_nonneg_int_fields(
+                    lane_obj,
+                    (
+                        "native_covered_shares",
+                        "natively_protected_shares",
+                        "native_protected_shares",
+                        "native_shares",
+                    ),
+                )
+                ibkr_tot_ok, ibkr_open_tot = _parse_exact_nonneg_int_fields(
+                    lane_obj,
+                    (
+                        "open_shares_total",
+                        "position_shares_total",
+                        "shares_total",
+                        "whole_shares",
+                        "position_qty",
+                    ),
+                )
+                if not ibkr_nat_ok or not ibkr_tot_ok:
+                    cov_native_ok = False
+                    lane_compat = False
+                    lane_reason = lane_reason or "invalid_ibkr_share_totals"
+                if (not isinstance(op_list, list) or len(op_list) == 0) and (
+                    (ibkr_open_tot is not None and ibkr_open_tot > 0)
+                    or (ibkr_nat is not None and ibkr_nat > 0 and ibkr_open_tot == 0)
+                ):
+                    cov_native_ok = False
+                    lane_compat = False
+                    lane_reason = lane_reason or "ibkr_open_position_missing_native_stop"
                 if isinstance(op_list, list) and len(op_list) > 0:
-                    if op_cnt_raw is not None and len(op_list) != op_cnt_raw:
-                        lane_compat = False
-                        lane_reason = lane_reason or "ibkr_open_positions_count_mismatch"
-                    ibkr_nat = (
-                        lane_obj.get("native_covered_shares")
-                        if "native_covered_shares" in lane_obj
-                        else lane_obj.get("natively_protected_shares")
-                    )
-                    ibkr_open_tot = next(
-                        (
-                            lane_obj[k]
-                            for k in ("open_shares_total", "position_shares_total", "shares_total")
-                            if k in lane_obj and lane_obj[k] is not None
-                        ),
-                        None,
-                    )
                     dict_ops = [op for op in op_list if isinstance(op, Mapping)]
-                    if dict_ops:
+                    if dict_ops and len(dict_ops) == len(op_list):
+                        sum_op_q = 0
+                        sum_op_nat = 0
+                        all_have_q = True
                         for op in dict_ops:
-                            op_q_raw = next(
-                                (
-                                    op[k]
-                                    for k in ("whole_shares", "shares", "qty", "position_qty")
-                                    if k in op and op[k] is not None
-                                ),
-                                None,
+                            op_q_ok, op_q = _parse_exact_nonneg_int_fields(
+                                op, ("whole_shares", "shares", "qty", "position_qty")
                             )
-                            op_nat_raw = next(
+                            op_n_ok, op_nat_raw = _parse_exact_nonneg_int_fields(
+                                op,
                                 (
-                                    op[k]
-                                    for k in (
-                                        "native_stop_qty",
-                                        "natively_protected_shares",
-                                        "native_protected_shares",
-                                        "native_shares",
-                                    )
-                                    if k in op and op[k] is not None
+                                    "native_stop_qty",
+                                    "natively_protected_shares",
+                                    "native_protected_shares",
+                                    "native_shares",
                                 ),
-                                None,
                             )
-                            op_q = (
-                                op_q_raw
-                                if type(op_q_raw) is int
-                                else (
-                                    int(d)
-                                    if (d := _safe_decimal(op_q_raw)) is not None and d >= _ZERO
-                                    else None
+                            if not op_q_ok or not op_n_ok:
+                                cov_native_ok = False
+                                lane_compat = False
+                                lane_reason = (
+                                    lane_reason or "ibkr_open_position_missing_native_stop"
                                 )
-                            )
+                                continue
+                            if op_q is None:
+                                all_have_q = False
+                            else:
+                                sum_op_q += op_q
+                            if op_nat_raw is not None:
+                                sum_op_nat += op_nat_raw
                             if (
                                 op.get("has_native_stop") is False
-                                or type(op_nat_raw) is not int
+                                or op_nat_raw is None
                                 or op_nat_raw <= 0
                                 or (op_q is not None and op_nat_raw != op_q)
                             ):
@@ -6289,7 +6695,13 @@ def _assess_perf_protection(
                                 lane_reason = (
                                     lane_reason or "ibkr_open_position_missing_native_stop"
                                 )
-                    elif (
+                        if (
+                            ibkr_open_tot is not None and all_have_q and sum_op_q != ibkr_open_tot
+                        ) or (ibkr_nat is not None and ibkr_nat != sum_op_nat):
+                            cov_native_ok = False
+                            lane_compat = False
+                            lane_reason = lane_reason or "ibkr_open_position_missing_native_stop"
+                    elif dict_ops or (
                         type(ibkr_nat) is not int
                         or ibkr_nat <= 0
                         or (type(ibkr_open_tot) is int and ibkr_nat < ibkr_open_tot)
@@ -6297,10 +6709,8 @@ def _assess_perf_protection(
                         cov_native_ok = False
                         lane_compat = False
                         lane_reason = lane_reason or "ibkr_open_position_missing_native_stop"
-                    if (
-                        type(ibkr_open_tot) is int
-                        and type(ibkr_nat) is int
-                        and ibkr_nat < ibkr_open_tot
+                    if isinstance(ibkr_open_tot, int) and (
+                        ibkr_nat is None or ibkr_nat < ibkr_open_tot
                     ):
                         cov_native_ok = False
                         lane_compat = False
@@ -6309,6 +6719,9 @@ def _assess_perf_protection(
             if not leh_ok or leh_dirty:
                 lane_compat = False
                 lane_reason = lane_reason or "lane_entry_hold_active"
+        if (root_gen_ok or declared_lane_gens) and missing_lane_gen:
+            lane_compat = False
+            lane_reason = lane_reason or "incomplete_lane_publication_generation"
 
     # Reconcile Alpaca explicit counts + sibling lossless_coverage_manifest without double-counting.
     alpaca_part: int | None = None
@@ -6351,13 +6764,46 @@ def _assess_perf_protection(
         lane_compat = False
         lane_reason = lane_reason or "top_open_positions_unverified"
 
-    perf_tbl_ok, perf_tbl_unprot, perf_tbl_reason = _share_protection_table_check(perf_doc)
+    perf_tbl_ok, perf_tbl_unprot, perf_tbl_reason, perf_tbl_by_acct, perf_tbl_unattr = (
+        _share_protection_table_check(perf_doc)
+    )
+    alp_accts = set(alpaca_acct_adv)
+    oth_accts = set(other_acct_adv)
+    for _tbl_map in (perf_tbl_by_acct, cov_tbl_by_acct):
+        for _ak in _tbl_map:
+            if _ak in ALPACA_LANE_PROFILES or "ALPACA" in _ak:
+                alp_accts.add(_ak)
+            else:
+                oth_accts.add(_ak)
+    alpaca_reconciled_by_acct = sum(
+        max(
+            alpaca_acct_adv.get(a, 0),
+            perf_tbl_by_acct.get(a, 0),
+            cov_tbl_by_acct.get(a, 0),
+        )
+        for a in alp_accts
+    )
+    other_reconciled_by_acct = sum(
+        max(
+            other_acct_adv.get(a, 0),
+            perf_tbl_by_acct.get(a, 0),
+            cov_tbl_by_acct.get(a, 0),
+        )
+        for a in oth_accts
+    )
     alpaca_adv_cands = [
-        x for x in (explicit_alpaca_sum, cov_val, cov_tbl_unprot) if x is not None and x > 0
+        x
+        for x in (
+            alpaca_reconciled_by_acct + cov_tbl_unattr,
+            explicit_alpaca_sum,
+            cov_val,
+            cov_tbl_unprot,
+        )
+        if x is not None and x > 0
     ]
     alpaca_adv_sum = max(alpaca_adv_cands) if alpaca_adv_cands else 0
-    ibkr_adv_sum = explicit_non_alpaca_sum if explicit_non_alpaca_sum > 0 else 0
-    combined_broker_adv = alpaca_adv_sum + ibkr_adv_sum
+    ibkr_adv_sum = max(other_reconciled_by_acct, explicit_non_alpaca_sum)
+    combined_broker_adv = alpaca_adv_sum + ibkr_adv_sum + perf_tbl_unattr
     adverse_totals = [
         x
         for x in (

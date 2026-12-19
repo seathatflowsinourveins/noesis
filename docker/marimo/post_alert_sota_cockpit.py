@@ -38,22 +38,52 @@ def _():
         build_cockpit_snapshot,
         filter_early_mover_ranker_df,
         format_ranker_display_df,
+        normalize_track_filter,
     )
 
     refresh_btn = mo.ui.run_button(label="Refresh Snapshot")
     live_clock = mo.ui.refresh(default_interval="5s")
+    track_picker = mo.ui.dropdown(
+        options={
+            "All Tracks": "ALL",
+            "Track 1: Mid/Large": TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+            "Track 2: Small-Cap": TRACK_2_SMALL_CAP_EARLY_EXTREME,
+        },
+        value="All Tracks",
+        label="Track",
+    )
+    hide_chase_switch = mo.ui.switch(
+        value=False,
+        label="Hide Chase Rejects",
+    )
+    symbol_search = mo.ui.text(
+        value="",
+        placeholder="NVDA, MU, MB...",
+        label="Symbol",
+    )
+    toolbar = mo.hstack(
+        [track_picker, hide_chase_switch, symbol_search, refresh_btn, live_clock],
+        justify="start",
+        align="end",
+        gap=1.25,
+    )
     return (
         TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
         TRACK_2_SMALL_CAP_EARLY_EXTREME,
         build_cockpit_snapshot,
         filter_early_mover_ranker_df,
         format_ranker_display_df,
+        hide_chase_switch,
         live_clock,
         mo,
+        normalize_track_filter,
         os,
         pl,
         refresh_btn,
         repo_root,
+        symbol_search,
+        toolbar,
+        track_picker,
     )
 
 
@@ -74,8 +104,8 @@ def _(
     TRACK_2_SMALL_CAP_EARLY_EXTREME,
     live_clock,
     mo,
-    refresh_btn,
     snapshot,
+    toolbar,
 ):
     _ = live_clock.value
     _safety = snapshot.safety
@@ -146,12 +176,17 @@ def _(
         )
     )
     _unprot_txt = (
-        str(_safety.unprotected_shares_count)
-        if _safety.protection_verified and _safety.unprotected_shares_count is not None
+        "EXPIRED (STALE COVERAGE)"
+        if _prot_is_expired
         else (
-            f"{_safety.unprotected_shares_count} (UNVERIFIED)"
-            if _safety.unprotected_shares_count is not None and _safety.unprotected_shares_count > 0
-            else "UNVERIFIED"
+            str(_safety.unprotected_shares_count)
+            if _safety.protection_verified and _safety.unprotected_shares_count is not None
+            else (
+                f"{_safety.unprotected_shares_count} (UNVERIFIED)"
+                if _safety.unprotected_shares_count is not None
+                and _safety.unprotected_shares_count > 0
+                else "UNVERIFIED"
+            )
         )
     )
     _staged_null_n = _safety.staged_semi_auto_confirmed_null or 0
@@ -231,32 +266,6 @@ def _(
         gap=0.75,
     )
 
-    track_picker = mo.ui.dropdown(
-        options={
-            "All Tracks": "ALL",
-            "Track 1: Mid/Large": TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-            "Track 2: Small-Cap": TRACK_2_SMALL_CAP_EARLY_EXTREME,
-        },
-        value="All Tracks",
-        label="Track",
-    )
-    hide_chase_switch = mo.ui.switch(
-        value=False,
-        label="Hide Chase Rejects",
-    )
-    symbol_search = mo.ui.text(
-        value="",
-        placeholder="NVDA, MU, MB...",
-        label="Symbol",
-    )
-
-    toolbar = mo.hstack(
-        [track_picker, hide_chase_switch, symbol_search, refresh_btn, live_clock],
-        justify="start",
-        align="end",
-        gap=1.25,
-    )
-
     _header = [safety_banner, kpi_grid, toolbar]
     if _safety.degraded_notices:
         _header.append(
@@ -266,18 +275,18 @@ def _(
             )
         )
     mo.output.replace(mo.vstack(_header, gap=0.75))
-    return hide_chase_switch, symbol_search, track_picker
+    return
 
 
 @app.cell
 def _(
     TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-    TRACK_2_SMALL_CAP_EARLY_EXTREME,
     filter_early_mover_ranker_df,
     format_ranker_display_df,
     hide_chase_switch,
     live_clock,
     mo,
+    normalize_track_filter,
     pl,
     snapshot,
     symbol_search,
@@ -326,17 +335,7 @@ def _(
 
     # ── View 2: After-Alert Performance & Compounding Monitor ─────────────────
     _raw_pick = str(track_picker.value) if track_picker is not None else "ALL"
-    _pick_alias = {
-        "All Tracks": "ALL",
-        "ALL": "ALL",
-        "Track 1: Mid/Large": TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-        "T1": TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-        TRACK_1_TECHNICAL_SECTOR_MID_LARGE: TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
-        "Track 2: Small-Cap": TRACK_2_SMALL_CAP_EARLY_EXTREME,
-        "T2": TRACK_2_SMALL_CAP_EARLY_EXTREME,
-        TRACK_2_SMALL_CAP_EARLY_EXTREME: TRACK_2_SMALL_CAP_EARLY_EXTREME,
-    }
-    _active_tp = _pick_alias.get(_raw_pick, _raw_pick)
+    _active_tp = normalize_track_filter(_raw_pick)
     _callout_scope = (
         list(snapshot.track_progress)
         if _active_tp == "ALL"
@@ -468,8 +467,8 @@ def _(
     ]
     _rec_df = snapshot.post_alert_records_df
     if _rec_df.height > 0:
-        if str(track_picker.value) != "ALL":
-            _rec_df = _rec_df.filter(pl.col("track") == str(track_picker.value))
+        if _active_tp != "ALL":
+            _rec_df = _rec_df.filter(pl.col("track") == _active_tp)
         _q = str(symbol_search.value).strip().upper()
         if _q:
             _rec_df = _rec_df.filter(pl.col("symbol").str.contains(_q, literal=True))
@@ -592,9 +591,17 @@ def _(
         ]
     )
     _tier_df = snapshot.lossless_tier_df
-    if _tier_df.height > 0 and str(track_picker.value) != "ALL":
-        _tier_df = _tier_df.filter(pl.col("track") == str(track_picker.value))
-    if _tier_df.height > 0:
+    if _tier_df.height > 0 and _active_tp != "ALL":
+        _tier_df = _tier_df.filter(pl.col("track") == _active_tp)
+    if _v3_expired:
+        _tier_widget = mo.callout(
+            mo.plain_text(
+                "Rule-612 position preview withheld: native-stop coverage snapshot expired — "
+                "refresh required."
+            ),
+            kind="warn",
+        )
+    elif _tier_df.height > 0:
         _tier_disp = _tier_df.select(
             pl.col("symbol"),
             pl.when(pl.col("track") == TRACK_1_TECHNICAL_SECTOR_MID_LARGE)
