@@ -783,7 +783,7 @@ def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutab
     widgets_resp = client.get("/widgets.json")
     assert widgets_resp.status_code == 200
     widgets = widgets_resp.json()
-    assert len(widgets) == 32
+    assert len(widgets) == 31
 
     # Invariant: EVERY ONE of the 32 widgets has zero '?'/'#' in endpoint and gridData.w <= 40
     for wid, spec in widgets.items():
@@ -827,11 +827,11 @@ def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutab
         assert url.netloc == "127.0.0.1:13001"
         assert parse_qs(url.query)["kiosk"] == ["1"]
 
-    # 977/e34120, e34121, e34126. Keep only the symbol widget on Tab 6.
+    # Clean 2-tab Operate-mode cockpit: symbol movers widget mounted on Tab 2.
     apps = client.get("/apps.json").json()
-    assert len(apps) == 1 and len(apps[0]["tabs"]) == 6
-    tab6 = apps[0]["tabs"]["all-market-movers"]
-    assert [item["i"] for item in tab6["layout"]] == ["tier0_finos_all_market_5pillar_movers"]
+    assert len(apps) == 1 and len(apps[0]["tabs"]) == 2
+    tab2 = apps[0]["tabs"]["market-research-observability"]
+    assert "tier0_finos_all_market_5pillar_movers" in [item["i"] for item in tab2["layout"]]
     assert "Sector Focus" not in json.dumps(apps)
     assert not any("sector_rotation" in key for key in widgets)
     for spec in (apps, widgets["tier0_finos_all_market_5pillar_movers"]):

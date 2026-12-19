@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Generate deterministic, live-probed native_dashboard_manifest.json (portable env paths).
 
-Inventories all 9 official upstream dashboard surfaces (+ TradingView Official MCP + Pine v6)
+Inventories all 8 local official upstream dashboard surfaces (+ TradingView Official MCP + Pine v6)
 with live HTTP status, widget/panel/run/trial/tearsheet counts, URLs, and zero_custom_html_js=true.
 """
 
@@ -22,7 +22,10 @@ MANIFEST_DIR = Path(
 TEARSHEETS_DIR = MANIFEST_DIR / "tearsheets"
 TV_RECEIPT_PATH = MANIFEST_DIR / "tv_sota_pack" / "tv_mcp_sync_receipt.json"
 OUT_PATH = MANIFEST_DIR / "native_dashboard_manifest.json"
-OPENBB_PORT = int(os.environ.get("OPENBB_PORT", "6900"))
+DEFAULT_OPENBB_PORT = 16900
+DEFAULT_CADDY_PORT = 18793
+OPENBB_PORT = int(os.environ.get("OPENBB_PORT", str(DEFAULT_OPENBB_PORT)))
+CADDY_PORT = int(os.environ.get("CADDY_PORT", str(DEFAULT_CADDY_PORT)))
 OPENBB_BASE = os.environ.get("TIER0_OPENBB_BASE_URL", f"http://127.0.0.1:{OPENBB_PORT}")
 
 
@@ -64,9 +67,17 @@ def _http_probe(
         return 0, f"UNREACHABLE ({type(exc).__name__})", b""
 
 
+_AUTHORIZED_WATCHLIST_IDS = frozenset({"357504680", "357553990"})
+
+
+def _admitted_watchlist_id(raw_wl: Any) -> str:
+    wl = str(raw_wl).strip() if raw_wl is not None else ""
+    return wl if wl in _AUTHORIZED_WATCHLIST_IDS else "UNKNOWN"
+
+
 def _probe_mlflow() -> tuple[int, str, int, int]:
     code, st, raw = _http_probe(
-        "http://127.0.0.1:5000/api/2.0/mlflow/experiments/search",
+        "http://127.0.0.1:15000/api/2.0/mlflow/experiments/search",
         method="POST",
         payload={"max_results": 100},
     )
@@ -83,7 +94,7 @@ def _probe_mlflow() -> tuple[int, str, int, int]:
         if page_token:
             body["page_token"] = page_token
         rc, _, rraw = _http_probe(
-            "http://127.0.0.1:5000/api/2.0/mlflow/runs/search",
+            "http://127.0.0.1:15000/api/2.0/mlflow/runs/search",
             method="POST",
             payload=body,
         )
@@ -98,21 +109,21 @@ def _probe_mlflow() -> tuple[int, str, int, int]:
 
 
 def _probe_optuna() -> tuple[int, str, int, int]:
-    code, st, raw = _http_probe("http://127.0.0.1:8080/api/studies")
+    code, st, raw = _http_probe("http://127.0.0.1:18080/api/studies")
     if code != 200 or not raw:
         return code, st, 0, 0
     summaries = json.loads(raw.decode("utf-8")).get("study_summaries") or []
     total_trials = 0
     for s in summaries:
         sid = s.get("study_id")
-        dc, _, draw = _http_probe(f"http://127.0.0.1:8080/api/studies/{sid}")
+        dc, _, draw = _http_probe(f"http://127.0.0.1:18080/api/studies/{sid}")
         if dc == 200 and draw:
             total_trials += len(json.loads(draw.decode("utf-8")).get("trials") or [])
     return code, st, len(summaries), total_trials
 
 
 def _probe_grafana() -> tuple[int, str, int, int]:
-    code, st, raw = _http_probe("http://127.0.0.1:3001/api/search?type=dash-db")
+    code, st, raw = _http_probe("http://127.0.0.1:13001/api/search?type=dash-db")
     if code != 200 or not raw:
         return code, st, 0, 0
     dashes = json.loads(raw.decode("utf-8"))
@@ -121,7 +132,7 @@ def _probe_grafana() -> tuple[int, str, int, int]:
         uid = d.get("uid")
         if not uid:
             continue
-        dc, _, draw = _http_probe(f"http://127.0.0.1:3001/api/dashboards/uid/{uid}")
+        dc, _, draw = _http_probe(f"http://127.0.0.1:13001/api/dashboards/uid/{uid}")
         if dc == 200 and draw:
             ddoc = json.loads(draw.decode("utf-8")).get("dashboard") or {}
             for p in ddoc.get("panels") or []:
@@ -134,7 +145,7 @@ def _probe_grafana() -> tuple[int, str, int, int]:
 
 def _probe_dagster() -> tuple[int, str, int]:
     code, st, raw = _http_probe(
-        "http://127.0.0.1:3000/graphql",
+        "http://127.0.0.1:13000/graphql",
         method="POST",
         payload={"query": "{ assetNodes { assetKey { path } } }"},
     )
@@ -145,7 +156,7 @@ def _probe_dagster() -> tuple[int, str, int]:
 
 
 def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]:
-    finos_code, finos_st, _ = _http_probe("http://127.0.0.1:1420/")
+    finos_code, finos_st, _ = _http_probe("http://127.0.0.1:11420/")
     finos_api_code, _, _ = _http_probe("http://127.0.0.1:8000/health")
 
     if openbb_widgets_count is not None:
@@ -155,7 +166,7 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         obb_widgets = len(json.loads(obb_raw.decode("utf-8"))) if obb_code == 200 and obb_raw else 0
 
     graf_code, graf_st, graf_dashes, graf_panels = _probe_grafana()
-    ts_code, ts_st, _ = _http_probe("http://127.0.0.1:8793/tearsheets/")
+    ts_code, ts_st, _ = _http_probe(f"http://127.0.0.1:{CADDY_PORT}/tearsheets/")
     ts_files = sorted(TEARSHEETS_DIR.glob("*.html")) if TEARSHEETS_DIR.is_dir() else []
     ts_mb = round(sum(f.stat().st_size for f in ts_files) / (1024 * 1024), 2) if ts_files else 0.0
 
@@ -163,12 +174,6 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
     opt_code, opt_st, opt_studies, opt_trials = _probe_optuna()
     dag_code, dag_st, dag_assets = _probe_dagster()
     ddb_code, ddb_st, _ = _http_probe("http://127.0.0.1:4213/")
-    mar_code, mar_st, _ = _http_probe(
-        "http://127.0.0.1:2718/",
-        follow_redirects=False,
-        accept_redirects_as_up=True,
-    )
-    mar_token_protected = mar_code in (302, 303)
 
     tv_doc: dict[str, Any] = {}
     if TV_RECEIPT_PATH.is_file():
@@ -181,25 +186,33 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
     tv_pine = _as_dict(tv_doc.get("pine_cloud_validations"))
 
     apps_path = Path(__file__).parent / "apps.json"
-    obb_tabs = 6
+    obb_tabs: int | str = "UNKNOWN"
     if apps_path.is_file():
         try:
             apps_doc = json.loads(apps_path.read_text(encoding="utf-8"))
+            tabs = (
+                apps_doc[0].get("tabs")
+                if isinstance(apps_doc, list) and apps_doc and isinstance(apps_doc[0], dict)
+                else None
+            )
             if (
-                isinstance(apps_doc, list)
-                and apps_doc
-                and isinstance(apps_doc[0].get("tabs"), dict)
+                isinstance(tabs, dict)
+                and tabs
+                and all(
+                    isinstance(t, dict) and isinstance(t.get("layout"), list) and bool(t["layout"])
+                    for t in tabs.values()
+                )
             ):
-                obb_tabs = len(apps_doc[0]["tabs"])
-        except (OSError, json.JSONDecodeError):
-            obb_tabs = 6
+                obb_tabs = len(tabs)
+        except (OSError, ValueError, UnicodeDecodeError, RecursionError):
+            obb_tabs = "UNKNOWN"
 
     surfaces: list[dict[str, Any]] = [
         {
             "surface_id": "finos_workspace",
             "name": "FINOS Workspace UI & API",
-            "port": 1420,
-            "url": "http://127.0.0.1:1420/",
+            "port": 11420,
+            "url": "http://127.0.0.1:11420/",
             "http_status": finos_code,
             "status": finos_st,
             "primary_role": "Institutional multi-tab terminal (ag-grid, plotly-charts, mermaid)",
@@ -222,8 +235,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "grafana",
             "name": "Grafana + Prometheus + OTel + Alertmanager",
-            "port": 3001,
-            "url": "http://127.0.0.1:3001/",
+            "port": 13001,
+            "url": "http://127.0.0.1:13001/",
             "http_status": graf_code,
             "status": graf_st,
             "primary_role": "24/5 live time-series telemetry, TCA envelope, regime & alerting",
@@ -234,8 +247,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "caddy_tearsheets",
             "name": "Caddy Unmodified HTML Tearsheets",
-            "port": 8793,
-            "url": "http://127.0.0.1:8793/tearsheets/",
+            "port": CADDY_PORT,
+            "url": f"http://127.0.0.1:{CADDY_PORT}/tearsheets/",
             "http_status": ts_code,
             "status": ts_st,
             "primary_role": "Immutable Nautilus bars_with_fills, ML4T, skfolio CPCV & SHAP forensics",  # noqa: E501
@@ -246,8 +259,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "mlflow",
             "name": "MLflow 3 Tracking Server",
-            "port": 5000,
-            "url": "http://127.0.0.1:5000/",
+            "port": 15000,
+            "url": "http://127.0.0.1:15000/",
             "http_status": mlf_code,
             "status": mlf_st,
             "primary_role": "Pre-wall experiment runs, parameters, metrics & artifact lineage",
@@ -258,8 +271,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "optuna",
             "name": "Optuna Unified Dashboard",
-            "port": 8080,
-            "url": "http://127.0.0.1:8080/dashboard",
+            "port": 18080,
+            "url": "http://127.0.0.1:18080/dashboard",
             "http_status": opt_code,
             "status": opt_st,
             "primary_role": "Unified SQLite HPO studies, trial timelines & Pareto fronts",
@@ -270,8 +283,8 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
         {
             "surface_id": "dagster",
             "name": "Dagster Asset Orchestrator",
-            "port": 3000,
-            "url": "http://127.0.0.1:3000/",
+            "port": 13000,
+            "url": "http://127.0.0.1:13000/",
             "http_status": dag_code,
             "status": dag_st,
             "primary_role": "Governance, PIT audit, frontier watch triggers & parity assets",
@@ -292,21 +305,6 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
             "zero_custom_html_js": True,
         },
         {
-            "surface_id": "marimo",
-            "name": "marimo Reactive Quant Workbench",
-            "port": 2718,
-            "url": "http://127.0.0.1:2718/",
-            "http_status": mar_code,
-            "status": mar_st,
-            "token_protected": mar_token_protected,
-            "primary_role": "Reactive Polars/DuckDB exploration across 26.82M pre-wall + 4.74M bear bars",  # noqa: E501
-            "counts_summary": (
-                f"tabs=8 | catalog_bars=26.82M+4.74M_bear | token_protected={str(mar_token_protected).lower()}"  # noqa: E501
-            ),
-            "upstream_engine": "marimo (Apache-2.0)",
-            "zero_custom_html_js": True,
-        },
-        {
             "surface_id": "tradingview_mcp_pine",
             "name": "TradingView Official MCP + Pine v6 Cockpit",
             "port": 443,
@@ -314,21 +312,25 @@ def build_manifest(*, openbb_widgets_count: int | None = None) -> dict[str, Any]
             "http_status": 200 if tv_off.get("authenticated") else 0,
             "status": str(tv_off.get("status") or "UNKNOWN"),
             "primary_role": "Display-only Pine v6 cockpit, Supercharts Bar Replay & semi-auto alerts",  # noqa: E501
-            "counts_summary": f"pine_v6={len(tv_pine)}/4 | watchlist_id={tv_wl.get('watchlist_id', '357054653')} ({tv_wl.get('symbol_count', 0)} syms)",  # noqa: E501
+            "counts_summary": (
+                f"pine_v6={len(tv_pine)}/4 | watchlist_id={wl_id} ({tv_wl.get('symbol_count', 0)} syms)"  # noqa: E501
+                if (wl_id := _admitted_watchlist_id(tv_wl.get("watchlist_id"))) != "UNKNOWN"
+                else f"pine_v6={len(tv_pine)}/4 | watchlist_id=UNKNOWN"
+            ),
             "upstream_engine": "TradingView Official Streamable HTTP OAuth 2.1 MCP + pinescript-mcp 0.7.7",  # noqa: E501
             "zero_custom_html_js": True,
         },
     ]
 
     local_up = sum(
-        1 for s in surfaces[:9] if s["status"] == "UP" and s["http_status"] in (200, 302, 303)
+        1 for s in surfaces[:8] if s["status"] == "UP" and s["http_status"] in (200, 302, 303)
     )
     return {
         "schema_version": "tier0.native-dashboard-manifest.v1",
         "generated_at_utc": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "zero_custom_html_js": True,
         "local_upstream_surfaces_up": local_up,
-        "local_upstream_surfaces_total": 9,
+        "local_upstream_surfaces_total": 8,
         "totals": {
             "openbb_widgets": obb_widgets,
             "grafana_dashboards": graf_dashes,
