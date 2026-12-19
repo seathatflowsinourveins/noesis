@@ -243,6 +243,9 @@ groups:
           summary: "Tier-0 OTel collector Prometheus scrape (:9464/metrics) is down"
           description: "Prometheus failed to scrape telemetry-exporter:9464/metrics for 2m; check docker-telemetry-exporter-1 health (:13133)."
 
+      # Note: the offset 5m liveness guard has two narrow limits: (1) a cold-start single burst
+      # arriving within ~1m after the first scrape, and (2) a collector restart reusing the same
+      # labelled series within 5m (unless ... offset 5m / equal-value counter).
       - alert: Tier0OtelCollectorMemoryRefusingData
         expr: (sum(rate(otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_receiver_refused_metric_points_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_receiver_refused_spans_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_processor_memory_limiter_refused_log_records_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_processor_memory_limiter_refused_metric_points_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_processor_memory_limiter_refused_spans_total{job="tier0_sota_telemetry"}[5m])) > 0) or (((sum(otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry"} > 0 unless (otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry"} offset 5m)) > 0) or (sum(otelcol_receiver_refused_metric_points_total{job="tier0_sota_telemetry"} > 0 unless (otelcol_receiver_refused_metric_points_total{job="tier0_sota_telemetry"} offset 5m)) > 0) or (sum(otelcol_receiver_refused_spans_total{job="tier0_sota_telemetry"} > 0 unless (otelcol_receiver_refused_spans_total{job="tier0_sota_telemetry"} offset 5m)) > 0) or (sum(otelcol_processor_memory_limiter_refused_log_records_total{job="tier0_sota_telemetry"} > 0 unless (otelcol_processor_memory_limiter_refused_log_records_total{job="tier0_sota_telemetry"} offset 5m)) > 0) or (sum(otelcol_processor_memory_limiter_refused_metric_points_total{job="tier0_sota_telemetry"} > 0 unless (otelcol_processor_memory_limiter_refused_metric_points_total{job="tier0_sota_telemetry"} offset 5m)) > 0) or (sum(otelcol_processor_memory_limiter_refused_spans_total{job="tier0_sota_telemetry"} > 0 unless (otelcol_processor_memory_limiter_refused_spans_total{job="tier0_sota_telemetry"} offset 5m)) > 0)) and on() (max(up{job="tier0_sota_telemetry", exported_job=""} offset 5m) == 1))
         for: 1m
@@ -251,8 +254,19 @@ groups:
           category: risk_ops
           lane: workstation
         annotations:
-          summary: "Tier-0 OTel collector refusing logs or metrics"
-          description: "otelcol_receiver_refused_* or otelcol_processor_memory_limiter_refused_* advancing on telemetry-exporter:9464 (memory_limiter or downstream rejection); inspect RSS headroom and Loki/MLflow health."
+          summary: "Tier-0 OTel collector refusing logs, metrics, or spans"
+          description: "otelcol_receiver_refused_* or otelcol_processor_memory_limiter_refused_* advancing (logs, metrics, or spans) on telemetry-exporter:9464 (memory_limiter or downstream rejection); inspect RSS headroom and Loki/MLflow health."
+
+      - alert: Tier0OtelCollectorExporterSendFailed
+        expr: (sum(rate(otelcol_exporter_send_failed_log_records_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_exporter_send_failed_metric_points_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_exporter_send_failed_spans_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_exporter_enqueue_failed_log_records_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_exporter_enqueue_failed_metric_points_total{job="tier0_sota_telemetry"}[5m])) > 0) or (sum(rate(otelcol_exporter_enqueue_failed_spans_total{job="tier0_sota_telemetry"}[5m])) > 0) or (((sum(otelcol_exporter_send_failed_log_records_total{job="tier0_sota_telemetry"} > 0 unless (otelcol_exporter_send_failed_log_records_total{job="tier0_sota_telemetry"} offset 5m)) > 0) or (sum(otelcol_exporter_send_failed_metric_points_total{job="tier0_sota_telemetry"} > 0 unless (otelcol_exporter_send_failed_metric_points_total{job="tier0_sota_telemetry"} offset 5m)) > 0) or (sum(otelcol_exporter_send_failed_spans_total{job="tier0_sota_telemetry"} > 0 unless (otelcol_exporter_send_failed_spans_total{job="tier0_sota_telemetry"} offset 5m)) > 0) or (sum(otelcol_exporter_enqueue_failed_log_records_total{job="tier0_sota_telemetry"} > 0 unless (otelcol_exporter_enqueue_failed_log_records_total{job="tier0_sota_telemetry"} offset 5m)) > 0) or (sum(otelcol_exporter_enqueue_failed_metric_points_total{job="tier0_sota_telemetry"} > 0 unless (otelcol_exporter_enqueue_failed_metric_points_total{job="tier0_sota_telemetry"} offset 5m)) > 0) or (sum(otelcol_exporter_enqueue_failed_spans_total{job="tier0_sota_telemetry"} > 0 unless (otelcol_exporter_enqueue_failed_spans_total{job="tier0_sota_telemetry"} offset 5m)) > 0)) and on() (max(up{job="tier0_sota_telemetry", exported_job=""} offset 5m) == 1))
+        for: 1m
+        labels:
+          severity: warning
+          category: risk_ops
+          lane: workstation
+        annotations:
+          summary: "Tier-0 OTel collector exporter send or enqueue failures"
+          description: "otelcol_exporter_send_failed_* or otelcol_exporter_enqueue_failed_* advancing (logs, metrics, or spans) on telemetry-exporter:9464; inspect Loki (:3100) and MLflow (:5000) health and exporter queue headroom."
 
       - alert: Tier0OtelCollectorTelemetryMissing
         expr: (max(up{job="tier0_sota_telemetry", exported_job=""}) == 1) and on() absent(otelcol_process_memory_rss{job="tier0_sota_telemetry"})
