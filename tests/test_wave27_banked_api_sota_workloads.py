@@ -1656,3 +1656,49 @@ def test_w115_p2_shared_credit_ceiling_fails_closed_in_both_orders(tmp_path: Pat
         planner.CatalogValidationError, match="unknown shared_credit_member_pool_id"
     ):
         planner._validate_shared_credit_links(bad_unknown)
+
+    # Nested shared-credit membership (G01 -> G02 -> G03) fails closed.
+    bad_nested = {
+        p.pool_id: (
+            p.model_copy(update={"shared_credit_member_pool_ids": ("WSL-G02",)})
+            if p.pool_id == "WSL-G01"
+            else p.model_copy(update={"shared_credit_member_pool_ids": ("WSL-G03",)})
+            if p.pool_id == "WSL-G02"
+            else p
+        )
+        for p in cat.credit_pools
+    }
+    with pytest.raises(planner.CatalogValidationError, match="must not nest"):
+        planner._validate_shared_credit_links(bad_nested)
+
+    # Single-workload admit_workload enforces the shared credit ceiling too.
+    admit_pool = gateway_pool.model_copy(
+        update={
+            "credit_balance_usd": str(BANKED_API_POOL_FLOOR_USD + Decimal("0.50")),
+            "monthly_cap_usd": "0.50",
+            "shared_credit_member_pool_ids": (member_pool.pool_id,),
+        }
+    )
+    admit_member = member_pool.model_copy(
+        update={
+            "credit_balance_usd": "100.00",
+            "monthly_cap_usd": "50.00",
+        }
+    )
+    admit_pools = tuple(
+        admit_pool if p.pool_id == "WSL-G01" else admit_member if p.pool_id == "WSL-G02" else p
+        for p in cat.credit_pools
+    )
+    admit_cat = cat.model_copy(update={"credit_pools": admit_pools})
+    _, env_g02, clock = _open_pool(
+        tmp_path, label="WSL-G02", monthly_cap_usd="50.00", metered_balance_usd="100.00"
+    )
+    with pytest.raises(DailyBudgetExceededError, match="Shared credit pool WSL-G01"):
+        planner.admit_workload(
+            wl_direct,
+            catalog=admit_cat,
+            env=env_g02,
+            now=clock,
+            daily_budget_usd=Decimal("20.00"),
+            monthly_cap_usd=Decimal("50.00"),
+        )
