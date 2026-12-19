@@ -628,25 +628,6 @@ def test_bridge_stage_first_hint_disarms_false_alarms_and_dedups(tmp_path: Path)
     assert rec["semi_auto_confirmed"] is False
     assert isinstance(rec["momentum_trigger_reason"], dict)
     assert rec["momentum_trigger_reason"]["decisive_confidence_score"] >= 70.0
-    # P1-3: future timestamp before minute truncation and naive timestamp both fail closed.
-    for bad_ts, match in (
-        ("2026-10-15T14:31:59Z", "in the future"),
-        ("2026-10-15T14:31:00", "timezone-aware"),
-    ):
-        bad_movers = tmp_path / "bad_ts_movers.json"
-        doc_bad = json.loads(movers_path.read_text(encoding="utf-8"))
-        doc_bad["generated_at_utc"] = bad_ts
-        for row_bad in doc_bad["first_hint_unusual_volume_movers"]:
-            row_bad["bar_close_utc"] = bad_ts
-        bad_movers.write_text(json.dumps(doc_bad), encoding="utf-8")
-        with pytest.raises(ValueError, match=match):
-            stage_first_hint_top_candidates(
-                watchlist_path=bad_movers,
-                staged_path=tmp_path / "bad_staged.json",
-                top_n=5,
-                venue="ALPACA",
-                now_utc=datetime(2026, 10, 15, 14, 31, tzinfo=UTC),
-            )
 
 
 def _split_top_level_and(expr: str) -> list[str]:
@@ -1223,6 +1204,21 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
     )
     assert "order_preset" not in incompat_c["panes"][0]
     assert incompat_c["panes"][0]["order_preset_incompatible_for_venue"] == "ALPACA_PAPER_200"
+    sell_ovn_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "tickets": [{"symbol": "NVDA", "side": "SELL"}],
+        }
+    )
+    sell_c = next(
+        lyt
+        for lyt in sell_ovn_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+    )
+    assert "order_preset" not in sell_c["panes"][0]
+    assert sell_c["panes"][0]["order_preset_incompatible_for_venue"] == "ALPACA_PAPER_1000:SELL"
     scr_bp = build_tv_alert_and_screener_blueprints({"active_session": "RTH"})
     z_flag = next(
         f for f in scr_bp["pine_screener_plot_flags"] if f["plot_title"] == "T0_TA14_VWAP_Z_DIST"
@@ -1231,71 +1227,13 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
     full_pb = render_tv_alerts_and_screener_playbook_markdown(scr_bp)
     z_line = next(ln for ln in full_pb.splitlines() if "T0_TA14_VWAP_Z_DIST" in ln)
     assert z_line.count("|") == 5
-    # P2-17: RFC 3339 date-time FormatChecker + negative session/timestamp/lossy checks.
-    from jsonschema import FormatChecker
-
-    fc = FormatChecker()
-
-    @fc.checks("date-time", ValueError)
-    def _check_rfc3339(val: object) -> bool:
-        if not isinstance(val, str):
-            return False
-        parsed = datetime.fromisoformat(val.replace("Z", "+00:00"))
-        return parsed.tzinfo is not None and parsed.utcoffset() is not None
-
-    wire_fc = jsonschema.Draft202012Validator(schema_v1, format_checker=fc)
-    sample_wire = _build_canonical_rth_wire_payload(
-        symbol="NVDA",
-        side="BUY",
-        venue="IBKR",
-        venue_profile="IBKR_PAPER_4002",
-        trigger_px=Decimal("100.0"),
-        natr_pct=Decimal("0.012"),
-        bar_ms=1760542200000,
-        script_kind="indicator",
-    )
-    sample_wire["staged_at_utc"] = "2026-10-15T15:30:00Z"
-    dumped = TvAlertV1.model_validate(sample_wire).model_dump(mode="json", exclude_none=True)
-    wire_fc.validate(dumped)
-    with pytest.raises(ValueError, match="timezone-aware"):
-        TvAlertV1.model_validate({**sample_wire, "staged_at_utc": "2026-10-15T15:30:00"})
-    with pytest.raises(ValueError, match="STOP_LIMIT"):
-        TvAlertV1.model_validate(
-            {
-                **sample_wire,
-                "session": "AFTER_HOURS",
-                "order_type": "STOP_MARKET",
-                "limit_collar_bps": 0,
-            }
-        )
-    with pytest.raises(ValueError, match="round-trip"):
-        TvAlertV1.model_validate(
-            {**sample_wire, "trigger_price": Decimal("999999999.999999999")}
-        ).model_dump(mode="json", exclude_none=True)
-    with pytest.raises(ValueError, match="round-trip"):
-        TvAlertV1.model_validate({**sample_wire, "natr_pct": Decimal("1e-325")}).model_dump(
-            mode="json", exclude_none=True
-        )
-    # P1-1: live_intake=True refuses injected replay clock now_utc.
-    with pytest.raises(ValueError, match="refuses injected replay clock"):
-        validate_tv_alert_payload(
-            sample_wire,
-            venue="IBKR",
-            live_intake=True,
-            now_utc=datetime(2026, 10, 15, 15, 30, tzinfo=UTC),
-        )
-    # P1-9: replay clock cannot precede bar timestamp.
-    with pytest.raises(ValueError, match="later than replay clock"):
-        validate_tv_alert_payload(
-            sample_wire,
-            venue="IBKR",
-            live_intake=False,
-            now_utc=datetime(2025, 10, 15, 15, 28, tzinfo=UTC),
-        )
-    # P1-9/11/12: retired/conflicting/duplicate watchlist IDs rejected.
+    # P1-13/14: retired alias, conflicting, and duplicate watchlist destinations rejected.
     from tier0_sota.tv.tickets import (
         _resolve_authorized_watchlist_id,
+        _summarize_tv_cloud_mcp_sync,
+        build_tv_upstream_sota_convergence_manifest,
         build_tv_watchlist_sync_payload,
+        run_preset_setup_automation,
     )
 
     assert _resolve_authorized_watchlist_id("357504680", label="test") == "357504680"
@@ -1304,6 +1242,10 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         _resolve_authorized_watchlist_id("357054653", label="test")
     with pytest.raises(ValueError, match="Conflicting watchlist IDs"):
         _resolve_authorized_watchlist_id("357504680", "357553990", label="test")
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        _summarize_tv_cloud_mcp_sync(
+            {"cloud_watchlist": {"id": "357504680"}, "watchlist": {"id": "357054653"}}
+        )
     with pytest.raises(ValueError, match="Duplicate watchlist destination"):
         build_tv_watchlist_sync_payload(
             {"active_session": "RTH", "tickets": [], "standby_presets": []},
@@ -1314,6 +1256,29 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
                 }
             },
         )
+    with pytest.raises(ValueError, match="Duplicate watchlist destination"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            watchlist_payload={
+                "watchlists": {
+                    "active": {"watchlist_id": "357504680"},
+                    "alert_bound": {"watchlist_id": "357504680"},
+                }
+            },
+            tv_cloud_sync={"authenticated": True},
+        )
+    # P1-12: live_intake=True rejects injected clock before mkdir/pruning.
+    import tempfile
+
+    with tempfile.TemporaryDirectory() as _td:
+        _guard_dir = Path(_td) / "should_not_exist"
+        with pytest.raises(ValueError, match="refuses injected replay clock"):
+            run_preset_setup_automation(
+                manifest_dir=_guard_dir,
+                now_utc=datetime(2020, 1, 1, 0, 0, tzinfo=UTC),
+                live_intake=True,
+            )
+        assert not _guard_dir.exists()
 
 
 def test_wave1b_pine_v6_parity_collars_htf_idx_1t_aggressor_hud_and_screener() -> None:

@@ -7293,24 +7293,17 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
         "compiled_pass_count": compiled_pass,
         "compiled_total_count": compiled_total,
         "cloud_watchlist_id": _resolve_authorized_watchlist_id(
-            wl_map.get("cloud_watchlist_id"),
-            wl_map.get("watchlist_id"),
-            wl_map.get("id"),
-            (
-                doc["watchlist_sync_payload"].get("watchlist_id")
-                if isinstance(doc.get("watchlist_sync_payload"), Mapping)
-                else None
+            *(
+                m.get(k)
+                for m in (
+                    doc.get("cloud_watchlist"),
+                    doc.get("watchlist_sync_payload"),
+                    doc.get("watchlist"),
+                )
+                if isinstance(m, Mapping)
+                for k in ("cloud_watchlist_id", "watchlist_id", "id")
             ),
-            (
-                doc["watchlist_sync_payload"].get("cloud_watchlist_id")
-                if isinstance(doc.get("watchlist_sync_payload"), Mapping)
-                else None
-            ),
-            (
-                doc["watchlist"].get("watchlist_id")
-                if isinstance(doc.get("watchlist"), Mapping)
-                else None
-            ),
+            doc.get("cloud_watchlist_id"),
             doc.get("watchlist_id"),
             label="tv_mcp_sync_receipt.cloud_watchlist",
         ),
@@ -9473,7 +9466,18 @@ def build_tv_layout_blueprints(
         "volume_role": "pane0_overlay",
         "lower_subpane": "STD;Volume%1Delta",
     }
-    _overnight_preset_ok = vp in {"IBKR_PAPER_4002", "ALPACA_PAPER_1000"}
+    _primary_bare = primary_sym.split(":", 1)[-1].strip().upper()
+    _primary_side = next(
+        (
+            str(item.get("side") or "").strip().upper()
+            for item in (*tickets_list, *standby_list)
+            if str(item.get("symbol") or "").split(":", 1)[-1].strip().upper() == _primary_bare
+        ),
+        "",
+    )
+    _overnight_preset_ok = vp == "IBKR_PAPER_4002" or (
+        vp == "ALPACA_PAPER_1000" and _primary_side != "SELL"
+    )
     return {
         "schema_version": "tier0.tv-layout-blueprints.v1",
         "generated_at_et": doc.get("generated_at_et"),
@@ -9601,7 +9605,11 @@ def build_tv_layout_blueprints(
                         **(
                             {"order_preset": "T0_OVERNIGHT_24X5_50BP"}
                             if _overnight_preset_ok
-                            else {"order_preset_incompatible_for_venue": vp}
+                            else {
+                                "order_preset_incompatible_for_venue": (
+                                    f"{vp}:{_primary_side}" if _primary_side else vp
+                                )
+                            }
                         ),
                     },
                     {
@@ -11047,6 +11055,18 @@ def build_tv_upstream_sota_convergence_manifest(
             "+ ###02_EARLY_STAGE_IGNITION_TOP"
         )
 
+    _conv_active_wl = _resolve_authorized_watchlist_id(
+        wl_active.get("watchlist_id"),
+        label="convergence.verified_cloud_watchlists.active",
+    )
+    _conv_alert_wl = _resolve_authorized_watchlist_id(
+        wl_alert.get("watchlist_id"),
+        label="convergence.verified_cloud_watchlists.alert_bound",
+    )
+    if _conv_active_wl and _conv_alert_wl and _conv_active_wl == _conv_alert_wl:
+        raise ValueError(
+            f"Duplicate watchlist destination {_conv_active_wl!r} for active and alert_bound"
+        )
     return {
         "schema_version": "tier0.tv-upstream-sota-convergence.v1",
         "generated_at_utc": ts_utc.isoformat(),
@@ -11082,20 +11102,8 @@ def build_tv_upstream_sota_convergence_manifest(
                     {
                         k: str(v)
                         for k, v in (
-                            (
-                                "active",
-                                _resolve_authorized_watchlist_id(
-                                    wl_active.get("watchlist_id"),
-                                    label="convergence.verified_cloud_watchlists.active",
-                                ),
-                            ),
-                            (
-                                "alert_bound",
-                                _resolve_authorized_watchlist_id(
-                                    wl_alert.get("watchlist_id"),
-                                    label="convergence.verified_cloud_watchlists.alert_bound",
-                                ),
-                            ),
+                            ("active", _conv_active_wl),
+                            ("alert_bound", _conv_alert_wl),
                         )
                         if v
                     }
@@ -11249,17 +11257,19 @@ def run_preset_setup_automation(
 
     if now_utc is not None and (now_utc.tzinfo is None or now_utc.utcoffset() is None):
         raise ValueError("now_utc must be timezone-aware")
-    if live_intake is True and now_utc is not None:
+    eff_live_intake = (now_utc is None) if live_intake is None else live_intake
+    if eff_live_intake:
         from tier0_sota.tv import bridge as _bridge
 
-        if abs(now_utc.timestamp() - (_bridge.time.time_ns() / 1_000_000_000)) > 1.0:
+        ts_utc = datetime.fromtimestamp(_bridge.time.time_ns() / 1_000_000_000, tz=UTC)
+        if now_utc is not None and now_utc.astimezone(UTC) != ts_utc:
             raise ValueError(
                 "live_intake=True refuses injected replay clock now_utc; use wall clock"
             )
+    else:
+        ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
     eff_out_dir.mkdir(parents=True, exist_ok=True)
-    ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
     active_sess = current_et_session(ts_utc.astimezone(NY_TZ))
-    eff_live_intake = (now_utc is None) if live_intake is None else live_intake
     audit_db_path = eff_out_dir / "tv_half_auto_audit.duckdb"
 
     # 1. Prune stale cross-session, legacy, and already-executed alerts into DuckDB audit.
@@ -11581,7 +11591,6 @@ def run_preset_setup_automation(
                     venue=vu,
                     live_intake=eff_live_intake,
                     expected_source=source,
-                    now_utc=None if eff_live_intake else ts_utc,
                 )
             except ValueError:
                 continue

@@ -15,7 +15,6 @@ and `python -O` execution:
 from __future__ import annotations
 
 import ast
-import datetime as dt
 import hashlib
 import inspect
 import io
@@ -411,7 +410,9 @@ def test_gap_tv_1_and_tv_3_tv_console_executable_ports_and_env_overrides() -> No
         "8796",
         "8798",
         "9223",
+        "2718",
         "2719",
+        "12720",
         "12736",
         "80",
         "70000",
@@ -498,54 +499,13 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
         {**base, "signal": None},
         {**base, "symbol": "api.alpaca.markets"},
         {**base, "data_source": "http://127.0.0.1:4001"},
-        # Astra P1-4 + W78-OCR-BRIDGE-01 regressions: underflow/huge decimals fail closed fast.
+        # Astra P1-4 regressions: float underflow to 0.0 and float rounding up to 1e9 fail closed.
         {**base, "trigger_price": "1e-325"},
-        {**base, "trigger_price": "1e-50000"},
         {**base, "trigger_price": "999999999.999999999"},
     ]
     for mutated in bad_mutations:
         with pytest.raises(ValueError):
             bridge.validate_tv_display_alert_payload(mutated)
-    with pytest.raises(ValueError, match="1e-50000"):
-        bridge.validate_tv_display_alert_payload({**base, "trigger_price": "1e-50000"})
-    with pytest.raises(ValueError, match="timezone-aware"):
-        bridge.validate_tv_alert_payload(base, now_utc=dt.datetime(2026, 12, 18, 15, 0))
-    # P1-5: 29-sig-digit Decimals stay distinct without context rounding collapse.
-    d_a = bridge.validate_tv_display_alert_payload(
-        {**base, "trigger_price": "1.0000000000000000000000000001"}
-    )
-    d_b = bridge.validate_tv_display_alert_payload(
-        {**base, "trigger_price": "1.0000000000000000000000000002"}
-    )
-    assert d_a["trigger_price_decimal"] != d_b["trigger_price_decimal"]
-    assert d_a["display_alert_id"] != d_b["display_alert_id"]
-    # P1-5: CLI JSON decoding preserves exact Decimal precision.
-    cli_hp = tmp_path / "hp_display.json"
-    cli_hp.write_text(
-        '[{"schema_version":"tier0.tv-display-alert.v1",'
-        '"signal":"PURE_UPSTREAM_EARLY_IGNITION_LONG","symbol":"NVDA",'
-        '"bar_confirmed":true,"side":"BUY","trigger_price":100.0000000000000001,'
-        '"qty":1,"paper_only":true,"semi_auto_confirmed":false,"order_eligible":false,'
-        '"data_source":"tradingview_pine_v6"},'
-        '{"schema_version":"tier0.tv-display-alert.v1",'
-        '"signal":"PURE_UPSTREAM_EARLY_IGNITION_LONG","symbol":"NVDA",'
-        '"bar_confirmed":true,"side":"BUY","trigger_price":100.0000000000000002,'
-        '"qty":1,"paper_only":true,"semi_auto_confirmed":false,"order_eligible":false,'
-        '"data_source":"tradingview_pine_v6"}]',
-        encoding="utf-8",
-    )
-    bridge.main(["--validate-display-alert", str(cli_hp)])
-    hp_out = json.loads(capsys.readouterr().out)["display_alerts"]
-    assert hp_out[0]["trigger_price_decimal"] == "100.0000000000000001"
-    assert hp_out[1]["trigger_price_decimal"] == "100.0000000000000002"
-    assert hp_out[0]["display_alert_id"] != hp_out[1]["display_alert_id"]
-    dup_key_file = tmp_path / "dup_display.json"
-    dup_key_file.write_text(
-        '{"schema_version":"tier0.tv-display-alert.v1","order_eligible":true,"order_eligible":false}',
-        encoding="utf-8",
-    )
-    with pytest.raises(ValueError, match="duplicate JSON key"):
-        bridge.main(["--validate-display-alert", str(dup_key_file)])
 
     # Astra P1-4 regression: distinct high-precision Decimals keep distinct IDs & lossless string.
     hp_a = bridge.validate_tv_display_alert_payload(

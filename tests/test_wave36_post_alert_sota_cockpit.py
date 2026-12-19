@@ -969,6 +969,33 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
         encoding="utf-8",
     )
     assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # P1-17: duplicate JSON keys or wrong condition->signal binding fail closed.
+    p15_pine.write_text(
+        pine_orig.replace(
+            '\\"order_eligible\\":false',
+            '\\"order_eligible\\":true,\\"order_eligible\\":false',
+        ),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    p15_pine.write_text(
+        pine_orig.replace(
+            "PURE_UPSTREAM_EARLY_IGNITION_SHORT", "PURE_UPSTREAM_EARLY_IGNITION_LONG"
+        ).replace('\\"side\\":\\"SELL\\"', '\\"side\\":\\"BUY\\"'),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # P1-16: digest mismatch between file read and upstream audit fails closed.
+    p15_pine.write_text(pine_orig, encoding="utf-8")
+    from unittest.mock import patch
+
+    real_audit = cockpit._tv_layout.audit_pure_upstream_pine_script(p15_pine, p15_root)
+    with patch.object(
+        cockpit._tv_layout,
+        "audit_pure_upstream_pine_script",
+        return_value=real_audit.model_copy(update={"script_sha256": "0" * 64}),
+    ):
+        assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
     bad_utf8_root = tmp_path / "bad_utf8_repo"
     bad_utf8_root.mkdir()
     (bad_utf8_root / "upstream-map.toml").write_bytes(b"\xff\xfe\x00")

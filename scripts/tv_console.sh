@@ -50,7 +50,7 @@ _tier0_validate_portal_port() {
     printf '[ERR] Out-of-range %s port %s (expected 1024..65535)\n' "$label" "$port" >&2
     return 2
   fi
-  if (( pnum == 4000 + 1 || pnum == 4000 + 2 || pnum == 7490 + 6 || pnum == 7490 + 7 || pnum == 8790 + 6 || pnum == 8790 + 8 || pnum == 9220 + 2 || pnum == 9220 + 3 || pnum == 9220 + 9 || pnum == 2719 || pnum == 12736 )); then
+  if (( pnum == 4000 + 1 || pnum == 4000 + 2 || pnum == 7490 + 6 || pnum == 7490 + 7 || pnum == 8790 + 6 || pnum == 8790 + 8 || pnum == 9220 + 2 || pnum == 9220 + 3 || pnum == 9220 + 9 || pnum == 2718 || pnum == 2719 || pnum == 12720 || pnum == 12736 )); then
     printf '[ERR] Forbidden or retired port rejected for %s: %s\n' "$label" "$port" >&2
     return 2
   fi

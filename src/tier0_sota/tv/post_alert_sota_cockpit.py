@@ -275,25 +275,47 @@ class PineCompanionCockpitSummary(BaseModel):
     passes_v2_contract: bool = False
 
 
-def _validate_pine_display_messages(stripped: str) -> bool:
-    """Validate all 3 alertcondition JSON messages against strict TvDisplayAlertV1 contract."""
-    from tier0_sota.tv import bridge as _bridge
+_EXPECTED_DISPLAY_CONDITIONS: Final[dict[str, tuple[str, str]]] = {
+    "early_ign_long": ("PURE_UPSTREAM_EARLY_IGNITION_LONG", "BUY"),
+    "early_ign_short": ("PURE_UPSTREAM_EARLY_IGNITION_SHORT", "SELL"),
+    "chase_warn": ("PURE_UPSTREAM_CHASE_EXHAUSTION_WARN", "NONE"),
+}
 
-    msgs = re.findall(
-        r'(?m)^\s*alertcondition\s*\([^\n]*?message\s*=\s*"((?:\\.|[^"\\])*)"', stripped
+
+def _validate_pine_display_messages(stripped: str) -> bool:
+    """Validate all 3 alertcondition JSON messages strictly (dup keys, placeholders, binding)."""
+    from tier0_sota.tv import bridge as _bridge
+    from tier0_sota.tv.publisher import _invalid_constant, _unique_object
+
+    pairs = re.findall(
+        r"(?m)^\s*alertcondition\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,[^\n]*?"
+        r'message\s*=\s*"((?:\\.|[^"\\])*)"',
+        stripped,
     )
-    if len(msgs) != 3:
+    if len(pairs) != 3:
         return False
-    for raw_esc in msgs:
-        rendered = (
-            raw_esc.replace('\\"', '"').replace("{{ticker}}", "SPY").replace("{{close}}", "100.0")
-        )
+    seen: set[str] = set()
+    for cond_name, raw_esc in pairs:
+        expected = _EXPECTED_DISPLAY_CONDITIONS.get(cond_name)
+        if expected is None or cond_name in seen:
+            return False
+        seen.add(cond_name)
+        unesc = raw_esc.replace('\\"', '"')
+        if '"symbol":"{{ticker}}"' not in unesc or '"trigger_price":{{close}}' not in unesc:
+            return False
+        rendered = unesc.replace("{{ticker}}", "SPY").replace("{{close}}", "100.0")
         try:
-            doc = json.loads(rendered)
-            _bridge.validate_tv_display_alert_payload(doc)
+            doc = json.loads(
+                rendered,
+                object_pairs_hook=_unique_object,
+                parse_constant=_invalid_constant,
+            )
+            validated = _bridge.validate_tv_display_alert_payload(doc)
         except (ValueError, json.JSONDecodeError):
             return False
-    return True
+        if (validated["signal"], validated["side"]) != expected:
+            return False
+    return seen == set(_EXPECTED_DISPLAY_CONDITIONS)
 
 
 def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionCockpitSummary:
@@ -305,12 +327,15 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
         return PineCompanionCockpitSummary()
     try:
         raw_src = companion_path.read_text(encoding="utf-8")
+        raw_sha = hashlib.sha256(raw_src.encode("utf-8")).hexdigest()
         stripped = _tv_layout._strip_pine_comments(raw_src)
         code_no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', stripped)
         raw_alert_calls = len(re.findall(r"(?m)(?<![\w.])alert\s*\(", code_no_strings))
         display_msgs_ok = _validate_pine_display_messages(stripped)
         audit = _tv_layout.audit_pure_upstream_pine_script(companion_path, resolved)
     except (OSError, UnicodeDecodeError, ValueError, _tv_layout.UpstreamMapAdmissionError):
+        return PineCompanionCockpitSummary()
+    if not hmac.compare_digest(audit.script_sha256, raw_sha):
         return PineCompanionCockpitSummary()
     ta_pin = next(
         (imp for imp in audit.imports_found if imp.startswith("TradingView/ta/")),
