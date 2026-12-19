@@ -1130,18 +1130,23 @@ def validate_clean_sota_harness(
             if slug:
                 spdx_excluded_slugs.add(slug)
 
+    _SPDX_PYPI_ALIASES: dict[str, tuple[str, ...]] = {
+        "arize-ai/phoenix": ("arize-phoenix", "arize-phoenix-client", "arize-phoenix-evals"),
+        "restatedev/restate": ("restate-sdk",),
+        "treeverse/lakefs": ("lakefs-client", "lakefs-sdk"),
+        "nvidia-nemo/guardrails": ("nemoguardrails",),
+        "openai/mle-bench": ("mlebench",),
+        "opensourcerisk/engine": ("open-source-risk-engine", "ore-swig"),
+    }
+
     def _expand_firewall_tokens(slugs: set[str]) -> set[str]:
         expanded: set[str] = set()
         for raw_slug in slugs:
             pkg = raw_slug.split("/", 1)[-1]
-            expanded.update(
-                (
-                    raw_slug.lower(),
-                    pkg.lower(),
-                    _normalize_pkg_token(raw_slug),
-                    _normalize_pkg_token(pkg),
-                )
-            )
+            candidates = (raw_slug, pkg, *_SPDX_PYPI_ALIASES.get(raw_slug.strip().lower(), ()))
+            for tok in candidates:
+                expanded.add(tok.lower())
+                expanded.add(_normalize_pkg_token(tok))
         return expanded
 
     fw_tokens = _expand_firewall_tokens(spdx_excluded_slugs)
