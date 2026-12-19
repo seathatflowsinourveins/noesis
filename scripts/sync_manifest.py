@@ -532,8 +532,19 @@ EXPECTED_ADR0060_FALSIFIED_OVERLAPS: frozenset[str] = frozenset(
     }
 )
 EXCLUDED_GPL_DIST_NAMES: frozenset[str] = frozenset({"tigramite", "fortitudo-tech", "cvxportfolio"})
+EXCLUDED_BANNED_AND_GPL_REPOS: frozenset[str] = frozenset(
+    {
+        "pre-commit/pre-commit",
+        "jakobrunge/tigramite",
+        "fortitudo-tech/fortitudo.tech",
+    }
+)
 _SLUG_RE = re.compile(r"^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$")
-_DISPLAY_ANNOTATION_RE = re.compile(r"\s*\([^)]*\)\s*$")
+_LEADING_IDENT_RE = re.compile(r"[\s(\[]")
+_PEP508_NAME_RE = re.compile(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)")
+_COOLED_NOTE_RE = re.compile(
+    r"^(?P<cooled>\S+)\s+\((?P<days>\d+(?:\.\d+)?)d\s*>=\s*7d(?:;\s*(?P<held>\S+)\s+[^)]*held)?\)$"
+)
 _SPDX_LEX_RE = re.compile(r"\s*(\(|\)|[A-Za-z0-9.-]+)\s*")
 _SPDX_PYPI_ALIASES: dict[str, tuple[str, ...]] = {
     "arize-ai/phoenix": (
@@ -547,12 +558,15 @@ _SPDX_PYPI_ALIASES: dict[str, tuple[str, ...]] = {
     "nvidia-nemo/guardrails": ("nemoguardrails",),
     "openai/mle-bench": ("mlebench",),
     "opensourcerisk/engine": ("open-source-risk-engine", "ore-swig"),
+    "google/adk-python": ("google-adk",),
 }
-_AMBIGUOUS_BARE_REPO_TOKENS: frozenset[str] = frozenset({"engine", "guardrails", "skills", "docs"})
+_AMBIGUOUS_BARE_REPO_TOKENS: frozenset[str] = frozenset(
+    {"engine", "guardrails", "skills", "docs", "python-sdk"}
+)
 
 
 def _strip_display_annotation(raw: str) -> str:
-    return _DISPLAY_ANNOTATION_RE.sub("", raw.strip()).strip()
+    return _LEADING_IDENT_RE.split(raw.strip(), maxsplit=1)[0].strip()
 
 
 def _canon_dist_name(raw: str) -> str:
@@ -561,8 +575,23 @@ def _canon_dist_name(raw: str) -> str:
     return re.sub(r"[-_.]+", "-", cleaned).lower()
 
 
+def _extract_pep508_dist_name(spec: str) -> str:
+    match = _PEP508_NAME_RE.match(spec)
+    raw = (
+        match.group(1)
+        if match is not None
+        else re.split(r"[<>=!~;\[\s(@]", spec.strip(), maxsplit=1)[0]
+    )
+    return re.sub(r"[-_.]+", "-", raw).lower()
+
+
 def _canon_repo_slug(raw: str) -> str:
     return _strip_display_annotation(raw).lower()
+
+
+def _canon_winner_ident(raw: str) -> str:
+    cleaned = _strip_display_annotation(raw)
+    return cleaned.lower() if "/" in cleaned else _canon_dist_name(cleaned)
 
 
 def parse_spdx_license_expression(raw_spdx: Any) -> tuple[str, ...]:
@@ -670,7 +699,7 @@ def validate_frontier_candidate_license(cand: Mapping[str, Any], layer_key: str)
             raise ValueError(
                 f"SOTA_STARRED frontier {layer_key} {slug!r} unauthorized loopback AGPL carveout"
             )
-        allowed = set(STRICT_PROJECT_ALLOWLIST_SPDX) | {"AGPL-3.0-only"}
+        allowed = set(STRICT_PROJECT_ALLOWLIST_SPDX) | set(WEAK_COPYLEFT_SPDX) | {"AGPL-3.0-only"}
     elif status == "earned_trigger_watch":
         allowed = set(STRICT_PROJECT_ALLOWLIST_SPDX) | set(WEAK_COPYLEFT_SPDX)
         if slug in LOOPBACK_DOCKER_AGPL_SLUGS:
@@ -720,12 +749,17 @@ def _assert_ident_not_in_namespaces(
     blocked_repos: set[str],
     blocked_dists: set[str],
     context: str,
+    *,
+    strict_basename_dists: set[str] | frozenset[str] = frozenset(),
 ) -> None:
     cleaned = _strip_display_annotation(raw_ident)
     if not cleaned:
         return
     if "/" in cleaned:
         if cleaned.lower() in blocked_repos:
+            raise ValueError(f"{context} {raw_ident!r} violates banned/SPDX firewall")
+        pkg_norm = _canon_dist_name(cleaned.rsplit("/", 1)[-1])
+        if pkg_norm in strict_basename_dists:
             raise ValueError(f"{context} {raw_ident!r} violates banned/SPDX firewall")
     elif _canon_dist_name(cleaned) in blocked_dists:
         raise ValueError(f"{context} {raw_ident!r} violates banned/SPDX firewall")
@@ -746,18 +780,24 @@ def _build_forbidden_upstream_tokens(upstream_cfg: dict[str, Any]) -> set[str]:
     return tokens
 
 
+def _build_strict_banned_dists(upstream_cfg: dict[str, Any]) -> set[str]:
+    rules = upstream_cfg.get("rules", {})
+    dists: set[str] = set(EXCLUDED_GPL_DIST_NAMES)
+    for key in ("banned_packages", "banned_libraries"):
+        for item in rules.get(key, []):
+            dists.add(_canon_dist_name(str(item)))
+    return dists
+
+
 def _build_expanded_firewall_policy(
     upstream_cfg: dict[str, Any],
     starred_doc: dict[str, Any] | None = None,
 ) -> tuple[set[str], set[str]]:
     """Build unified `(blocked_repos, blocked_dists)` across upstream-map + SOTA_STARRED."""
     rules = upstream_cfg.get("rules", {})
-    base_dists: set[str] = set(EXCLUDED_GPL_DIST_NAMES)
-    for key in ("banned_packages", "banned_libraries"):
-        for item in rules.get(key, []):
-            base_dists.add(_canon_dist_name(str(item)))
+    base_dists = _build_strict_banned_dists(upstream_cfg)
 
-    excluded_slugs: set[str] = {
+    excluded_slugs: set[str] = set(EXCLUDED_BANNED_AND_GPL_REPOS) | {
         str(entry["repo"]).strip() for entry in rules.get("spdx_license_firewall", [])
     }
     if starred_doc is not None:
@@ -1341,9 +1381,9 @@ def audit_zero_paper_winners(
 
     checked = sorted(
         {
-            re.split(r"[<>=!~;\[\s]", spec.strip(), maxsplit=1)[0].lower().replace("_", "-")
+            _extract_pep508_dist_name(spec)
             for spec in default_specs
-            if spec.strip()
+            if isinstance(spec, str) and spec.strip()
         }
     )
 
@@ -1417,13 +1457,54 @@ def validate_clean_sota_harness(
     if resolved_risk_sha != EXPECTED_RISK_SHA256:
         raise ValueError(f"risk.py SHA-256 mismatch: {resolved_risk_sha} != {EXPECTED_RISK_SHA256}")
 
-    up_fw = {entry["repo"] for entry in upstream_doc["rules"]["spdx_license_firewall"]}
-    st_fw = {entry["repo"] for entry in starred_doc["spdx_license_firewall"]}
+    up_fw_entries = upstream_doc["rules"]["spdx_license_firewall"]
+    st_fw_entries = starred_doc["spdx_license_firewall"]
+    up_fw_repos = [str(entry["repo"]) for entry in up_fw_entries]
+    st_fw_repos = [str(entry["repo"]) for entry in st_fw_entries]
+    if len(up_fw_repos) != len(set(up_fw_repos)) or len(st_fw_repos) != len(set(st_fw_repos)):
+        raise ValueError("Duplicate entries in legacy spdx_license_firewall")
+    up_fw = set(up_fw_repos)
+    st_fw = set(st_fw_repos)
     if up_fw != st_fw:
         raise ValueError(
             f"SPDX firewall drift between upstream-map.toml and SOTA_STARRED: "
             f"only_up={sorted(up_fw - st_fw)} only_starred={sorted(st_fw - up_fw)}"
         )
+    for entry in up_fw_entries:
+        try:
+            validate_spdx_tokens_allowed(
+                entry.get("license"),
+                STRICT_PROJECT_ALLOWLIST_SPDX,
+                "upstream-map.toml",
+                str(entry.get("repo", "")),
+            )
+        except ValueError:
+            pass
+        else:
+            raise ValueError(
+                f"upstream-map.toml spdx_license_firewall {entry.get('repo')!r} "
+                f"cannot carry allowed OSI SPDX {entry.get('license')!r}"
+            )
+    for entry in st_fw_entries:
+        if str(entry.get("decision", "")) != "excluded":
+            raise ValueError(
+                f"SOTA_STARRED spdx_license_firewall {entry.get('repo')!r} "
+                f"must have decision='excluded', got {entry.get('decision')!r}"
+            )
+        try:
+            validate_spdx_tokens_allowed(
+                entry.get("spdx"),
+                STRICT_PROJECT_ALLOWLIST_SPDX,
+                "SOTA_STARRED",
+                str(entry.get("repo", "")),
+            )
+        except ValueError:
+            pass
+        else:
+            raise ValueError(
+                f"SOTA_STARRED spdx_license_firewall {entry.get('repo')!r} "
+                f"cannot carry allowed OSI SPDX {entry.get('spdx')!r}"
+            )
 
     audit_doc = starred_doc.get("dec2026_grand_reset_adr0060_audit")
     if not isinstance(audit_doc, dict):
@@ -1508,9 +1589,11 @@ def validate_clean_sota_harness(
         )
 
     blocked_repos, blocked_dists = _build_expanded_firewall_policy(upstream_doc, starred_doc)
+    strict_basename_dists = _build_strict_banned_dists(upstream_doc)
 
-    # Check pyproject.toml (dependencies, dependency-groups, optional-dependencies)
-    all_declared_specs: list[str] = list(pyproject.get("project", {}).get("dependencies", []))
+    # Check pyproject.toml (build-system.requires, project.dependencies, groups, optional)
+    all_declared_specs: list[str] = list(pyproject.get("build-system", {}).get("requires", []))
+    all_declared_specs.extend(pyproject.get("project", {}).get("dependencies", []))
     for grp_deps in pyproject.get("dependency-groups", {}).values():
         if isinstance(grp_deps, list):
             all_declared_specs.extend(str(d) for d in grp_deps)
@@ -1518,9 +1601,9 @@ def validate_clean_sota_harness(
         if isinstance(opt_deps, list):
             all_declared_specs.extend(str(d) for d in opt_deps)
     declared_pkg_names = {
-        _canon_dist_name(re.split(r"[<>=!~;\[\s]", spec.strip(), maxsplit=1)[0])
+        _extract_pep508_dist_name(spec)
         for spec in all_declared_specs
-        if spec.strip()
+        if isinstance(spec, str) and spec.strip()
     }
     if "pre-commit" in declared_pkg_names:
         raise ValueError(
@@ -1532,11 +1615,21 @@ def validate_clean_sota_harness(
             f"Banned/non-OSI packages declared in pyproject.toml: {banned_in_pyproject}"
         )
 
-    lock_pkgs = {
-        _canon_dist_name(str(pkg.get("name", "")))
-        for pkg in lock_doc.get("package", [])
-        if isinstance(pkg, dict) and str(pkg.get("name", "")).strip()
-    }
+    lock_pkgs: set[str] = set()
+    for pkg in lock_doc.get("package", []):
+        if not isinstance(pkg, dict):
+            continue
+        pname = str(pkg.get("name", "")).strip()
+        if pname:
+            lock_pkgs.add(_canon_dist_name(pname))
+        for dep in pkg.get("dependencies", []):
+            if isinstance(dep, dict) and str(dep.get("name", "")).strip():
+                lock_pkgs.add(_canon_dist_name(str(dep["name"])))
+        for opt_list in pkg.get("optional-dependencies", {}).values():
+            if isinstance(opt_list, list):
+                for dep in opt_list:
+                    if isinstance(dep, dict) and str(dep.get("name", "")).strip():
+                        lock_pkgs.add(_canon_dist_name(str(dep["name"])))
     banned_in_lock = sorted(lock_pkgs & blocked_dists)
     if banned_in_lock:
         raise ValueError(f"Banned/non-OSI packages present in uv.lock: {banned_in_lock}")
@@ -1549,8 +1642,51 @@ def validate_clean_sota_harness(
                 overlap_slugs.add(slug)
     overlap_repos, overlap_dists = _expand_slugs_to_namespaces(overlap_slugs)
 
+    # Collect ALL unadmitted frontier watches across L11..L15 before checking active winners
+    all_watch_slugs: set[str] = set(EXPECTED_ADR0060_WATCHES)
+    all_watch_extra_dists: set[str] = set()
+    for layer_doc in starred_doc["earned_trigger_frontier_l11_to_l15"].values():
+        raw_unadm = layer_doc.get("unadmitted_watch_candidates", [])
+        if not isinstance(raw_unadm, list):
+            raise ValueError("SOTA_STARRED unadmitted_watch_candidates must be a list")
+        by_slug = {
+            str(c.get("slug", "")).strip(): c
+            for c in layer_doc.get("candidates", [])
+            if isinstance(c, dict) and str(c.get("slug", "")).strip()
+        }
+        for raw_slug in raw_unadm:
+            if not isinstance(raw_slug, str) or not raw_slug.strip():
+                raise ValueError(
+                    f"SOTA_STARRED unadmitted_watch_candidates invalid entry: {raw_slug!r}"
+                )
+            slug = raw_slug.strip()
+            all_watch_slugs.add(slug)
+            cand = by_slug.get(slug, {})
+            c_status = str(cand.get("status", "")).strip()
+            if (
+                not c_status
+                or c_status == "earned_trigger_watch"
+                or c_status.startswith("reference_only")
+            ):
+                for key in ("alias", "pypi"):
+                    val = cand.get(key)
+                    if isinstance(val, str) and val.strip():
+                        all_watch_extra_dists.add(_extract_pep508_dist_name(val))
+        for cand in layer_doc.get("candidates", []):
+            if not isinstance(cand, dict):
+                continue
+            c_status = str(cand.get("status", "")).strip()
+            if c_status == "earned_trigger_watch" or c_status.startswith("reference_only"):
+                c_slug = str(cand.get("slug", "")).strip()
+                if c_slug:
+                    all_watch_slugs.add(c_slug)
+                for key in ("alias", "pypi"):
+                    val = cand.get(key)
+                    if isinstance(val, str) and val.strip():
+                        all_watch_extra_dists.add(_extract_pep508_dist_name(val))
+    all_watch_extra_dists -= set(_AMBIGUOUS_BARE_REPO_TOKENS)
     watch_disallow_repos, watch_disallow_dists = _expand_slugs_to_namespaces(
-        set(EXPECTED_ADR0060_WATCHES)
+        all_watch_slugs, extra_dist_names=all_watch_extra_dists
     )
 
     # Verify required L0..L10 layers exist with non-empty winners, then check ALL [layers.*] tables
@@ -1580,20 +1716,27 @@ def validate_clean_sota_harness(
         if not isinstance(layer_winners, list):
             raise ValueError(f"upstream-map.toml [layers.{layer_name}].winners must be a list")
         for w in layer_winners:
-            w_str = str(w)
+            if not isinstance(w, str) or not w.strip():
+                raise ValueError(
+                    f"upstream-map.toml [layers.{layer_name}] invalid winner entry: {w!r}"
+                )
             _assert_ident_not_in_namespaces(
-                w_str, blocked_repos, blocked_dists, f"Layer {layer_name} winner"
+                w,
+                blocked_repos,
+                blocked_dists,
+                f"Layer {layer_name} winner",
+                strict_basename_dists=strict_basename_dists,
             )
             _assert_ident_not_in_namespaces(
-                w_str, overlap_repos, overlap_dists, f"Layer {layer_name} rejected overlap winner"
+                w, overlap_repos, overlap_dists, f"Layer {layer_name} rejected overlap winner"
             )
             _assert_ident_not_in_namespaces(
-                w_str,
+                w,
                 watch_disallow_repos,
                 watch_disallow_dists,
                 f"Layer {layer_name} unadmitted watch winner",
             )
-            norm_w = _normalize_pkg_token(w_str)
+            norm_w = _canon_winner_ident(w)
             if norm_w in seen_in_layer:
                 intra_layer_duplicate_winners.append(f"{norm_w}:{layer_name}")
             else:
@@ -1603,7 +1746,7 @@ def validate_clean_sota_harness(
             if layer_name not in layers_for_w:
                 layers_for_w.append(layer_name)
         for r in layer.get("rejected_overlaps", []):
-            all_rejected.add(_normalize_pkg_token(str(r)))
+            all_rejected.add(_canon_winner_ident(str(r)))
 
     intra_layer_duplicate_winners = sorted(set(intra_layer_duplicate_winners))
     if intra_layer_duplicate_winners:
@@ -1627,66 +1770,93 @@ def validate_clean_sota_harness(
 
     # Enforce SPDX firewall, overlap & watch isolation in SOTA_STARRED active winners
     for layer_key, layer_doc in starred_doc["active_winners_by_layer"].items():
-        for w in layer_doc.get("winners", []):
-            w_str = str(w)
+        winners_list = layer_doc.get("winners")
+        if not isinstance(winners_list, list):
+            raise ValueError(f"SOTA_STARRED active {layer_key} winners must be a list")
+        for w in winners_list:
+            if not isinstance(w, str) or not w.strip():
+                raise ValueError(f"SOTA_STARRED active {layer_key} invalid winner entry: {w!r}")
             _assert_ident_not_in_namespaces(
-                w_str, blocked_repos, blocked_dists, f"SOTA_STARRED active {layer_key}"
+                w,
+                blocked_repos,
+                blocked_dists,
+                f"SOTA_STARRED active {layer_key}",
+                strict_basename_dists=strict_basename_dists,
             )
             _assert_ident_not_in_namespaces(
-                w_str,
+                w,
                 overlap_repos,
                 overlap_dists,
                 f"SOTA_STARRED active {layer_key} overlap",
             )
             _assert_ident_not_in_namespaces(
-                w_str,
+                w,
                 watch_disallow_repos,
                 watch_disallow_dists,
                 f"SOTA_STARRED active {layer_key} unadmitted watch",
             )
-            if _canon_dist_name(w_str) == "pre-commit":
+            if _canon_dist_name(w) == "pre-commit":
                 raise ValueError(f"SOTA_STARRED active {layer_key} includes overlapping pre-commit")
 
-    frontier_cands_by_slug: dict[str, dict[str, Any]] = {}
+    frontier_cands_by_slug: dict[str, tuple[str, dict[str, Any]]] = {}
     unadmitted_by_layer: dict[str, set[str]] = {}
     expected_audit_by_layer: dict[str, set[str]] = {}
     for layer_key, layer_doc in starred_doc["earned_trigger_frontier_l11_to_l15"].items():
         candidate_slugs: set[str] = set()
         cooled_slugs: set[str] = set()
         for cand in layer_doc.get("candidates", []):
-            slug = str(cand.get("slug", "")).strip()
-            _assert_ident_not_in_namespaces(
-                slug, blocked_repos, blocked_dists, f"SOTA_STARRED frontier {layer_key}"
-            )
-            alias = cand.get("alias")
-            if isinstance(alias, str) and alias.strip():
-                alias_base = re.split(r"[<>=!~;\[\s]", alias.strip(), maxsplit=1)[0]
-                _assert_ident_not_in_namespaces(
-                    alias_base,
-                    blocked_repos,
-                    blocked_dists,
-                    f"SOTA_STARRED frontier {layer_key} alias",
+            if not isinstance(cand, dict):
+                raise ValueError(f"SOTA_STARRED frontier {layer_key} candidate must be a dict")
+            raw_cand_slug = cand.get("slug")
+            if not isinstance(raw_cand_slug, str) or not raw_cand_slug.strip():
+                raise ValueError(
+                    f"SOTA_STARRED frontier {layer_key} invalid candidate slug: {raw_cand_slug!r}"
                 )
-            if slug:
-                if slug in frontier_cands_by_slug:
-                    raise ValueError(f"Duplicate frontier candidate slug {slug!r}")
-                frontier_cands_by_slug[slug] = cand
-                candidate_slugs.add(slug)
-                if cand.get("cooled_candidate"):
-                    cooled_slugs.add(slug)
+            slug = raw_cand_slug.strip()
+            _assert_ident_not_in_namespaces(
+                slug,
+                blocked_repos,
+                blocked_dists,
+                f"SOTA_STARRED frontier {layer_key}",
+                strict_basename_dists=strict_basename_dists - {"cvxportfolio"},
+            )
+            for field_name in ("alias", "pypi"):
+                field_val = cand.get(field_name)
+                if isinstance(field_val, str) and field_val.strip():
+                    ident_val = (
+                        _strip_display_annotation(field_val)
+                        if "/" in field_val
+                        else _extract_pep508_dist_name(field_val)
+                    )
+                    _assert_ident_not_in_namespaces(
+                        ident_val,
+                        blocked_repos,
+                        blocked_dists,
+                        f"SOTA_STARRED frontier {layer_key} {field_name}",
+                        strict_basename_dists=strict_basename_dists - {"cvxportfolio"},
+                    )
+            if slug in frontier_cands_by_slug:
+                raise ValueError(f"Duplicate frontier candidate slug {slug!r}")
+            frontier_cands_by_slug[slug] = (layer_key, cand)
+            candidate_slugs.add(slug)
+            if cand.get("cooled_candidate"):
+                cooled_slugs.add(slug)
             validate_frontier_candidate_license(cand, layer_key)
         layer_unadmitted: set[str] = set()
         for raw_slug in layer_doc.get("unadmitted_watch_candidates", []):
-            slug = str(raw_slug).strip()
+            slug = raw_slug.strip()
             _assert_ident_not_in_namespaces(
-                slug, blocked_repos, blocked_dists, f"SOTA_STARRED watch {layer_key}"
+                slug,
+                blocked_repos,
+                blocked_dists,
+                f"SOTA_STARRED watch {layer_key}",
+                strict_basename_dists=strict_basename_dists - {"cvxportfolio"},
             )
-            if slug:
-                if slug in layer_unadmitted:
-                    raise ValueError(
-                        f"SOTA_STARRED {layer_key} duplicate unadmitted_watch_candidate {slug!r}"
-                    )
-                layer_unadmitted.add(slug)
+            if slug in layer_unadmitted:
+                raise ValueError(
+                    f"SOTA_STARRED {layer_key} duplicate unadmitted_watch_candidate {slug!r}"
+                )
+            layer_unadmitted.add(slug)
         unadmitted_by_layer[layer_key] = layer_unadmitted
         expected_layer_audit = (layer_unadmitted - candidate_slugs) | cooled_slugs
         if expected_layer_audit:
@@ -1731,38 +1901,99 @@ def validate_clean_sota_harness(
                     f"SOTA_STARRED adr0060_audit cooled watch {slug!r} requires "
                     f"finite cooldown_days >= 7.0, got {cd!r}"
                 )
+            held_on_cooled = watch.get("held")
+            if isinstance(held_on_cooled, str) and held_on_cooled.strip():
+                held_ver = held_on_cooled.strip().split()[0]
+                if held_ver == latest_cooled.strip():
+                    raise ValueError(
+                        f"SOTA_STARRED adr0060_audit watch {slug!r} latest_cooled "
+                        f"cannot equal held version {held_ver!r}"
+                    )
         else:
+            if "cooldown_days" in watch:
+                raise ValueError(
+                    f"SOTA_STARRED adr0060_audit held-only watch {slug!r} cannot set cooldown_days"
+                )
             held_val = watch.get("held")
             if not isinstance(held_val, str) or "<7d" not in held_val:
                 raise ValueError(
                     f"SOTA_STARRED adr0060_audit held-only watch {slug!r} must state `<7d` hold"
                 )
+        if slug == "meridianlabs-ai/inspect_scout" and slug not in frontier_cands_by_slug:
+            raise ValueError(
+                "SOTA_STARRED frontier L15 missing watch candidate meridianlabs-ai/inspect_scout"
+            )
         if slug in frontier_cands_by_slug:
-            fcand = frontier_cands_by_slug[slug]
+            flayer, fcand = frontier_cands_by_slug[slug]
+            if flayer != EXPECTED_ADR0060_WATCHES.get(slug):
+                raise ValueError(f"SOTA_STARRED frontier watch {slug!r} moved to layer {flayer!r}")
+            if fcand.get("status") != "earned_trigger_watch":
+                raise ValueError(
+                    f"SOTA_STARRED frontier watch {slug!r} must retain "
+                    f"status='earned_trigger_watch', got {fcand.get('status')!r}"
+                )
             if watch.get("spdx") != fcand.get("spdx"):
                 raise ValueError(
                     f"SOTA_STARRED adr0060_audit watch {slug!r} spdx={watch.get('spdx')!r} "
                     f"drifts from frontier spdx={fcand.get('spdx')!r}"
                 )
-            cooled_note = str(fcand.get("cooled_candidate", "")).strip()
-            if cooled_note:
-                match = re.match(
-                    r"^(?P<cooled>\S+)\s+\([^;)]*>=\s*7d(?:;\s*(?P<held>\S+)\s+[^)]*held)?\)",
-                    cooled_note,
+            raw_cooled = fcand.get("cooled_candidate")
+            if slug == "meridianlabs-ai/inspect_scout" and (
+                not isinstance(raw_cooled, str) or not raw_cooled.strip()
+            ):
+                raise ValueError(
+                    "SOTA_STARRED frontier meridianlabs-ai/inspect_scout missing cooled_candidate"
                 )
-                if match is not None:
-                    if watch.get("latest_cooled") != match.group("cooled"):
-                        raise ValueError(
-                            f"SOTA_STARRED adr0060_audit watch {slug!r} latest_cooled "
-                            f"{watch.get('latest_cooled')!r} != frontier {match.group('cooled')!r}"
-                        )
-                    exp_held = match.group("held")
-                    if exp_held and not str(watch.get("held", "")).startswith(exp_held):
-                        raise ValueError(
-                            f"SOTA_STARRED adr0060_audit watch {slug!r} held "
-                            f"{watch.get('held')!r} inconsistent with frontier {exp_held!r}"
-                        )
+            if raw_cooled is not None:
+                if not isinstance(raw_cooled, str) or not raw_cooled.strip():
+                    raise ValueError(
+                        f"SOTA_STARRED frontier {slug!r} invalid cooled_candidate: {raw_cooled!r}"
+                    )
+                match = _COOLED_NOTE_RE.match(raw_cooled.strip())
+                if match is None:
+                    raise ValueError(
+                        f"SOTA_STARRED frontier {slug!r} invalid cooled_candidate: {raw_cooled!r}"
+                    )
+                if watch.get("latest_cooled") != match.group("cooled"):
+                    raise ValueError(
+                        f"SOTA_STARRED adr0060_audit watch {slug!r} latest_cooled "
+                        f"{watch.get('latest_cooled')!r} != frontier {match.group('cooled')!r}"
+                    )
+                if not math.isclose(
+                    float(watch["cooldown_days"]), float(match.group("days")), abs_tol=1e-6
+                ):
+                    raise ValueError(
+                        f"SOTA_STARRED adr0060_audit watch {slug!r} cooldown_days "
+                        f"{watch['cooldown_days']!r} != frontier {match.group('days')!r}"
+                    )
+                exp_held = match.group("held")
+                if exp_held and not str(watch.get("held", "")).startswith(exp_held):
+                    raise ValueError(
+                        f"SOTA_STARRED adr0060_audit watch {slug!r} held "
+                        f"{watch.get('held')!r} inconsistent with frontier {exp_held!r}"
+                    )
         audit_watches_by_slug[slug] = watch
+
+    # Validate paid_additive_us_options_sidecar without Platform-OAuth-2.1 leakage
+    sidecar = starred_doc.get("us_equities_options_sota_convergence_audit", {}).get(
+        "paid_additive_us_options_sidecar", {}
+    )
+    if isinstance(sidecar, dict):
+        sidecar_allowed = set(STRICT_PROJECT_ALLOWLIST_SPDX) | {"LicenseRef-Commercial-Data-Feed"}
+        for grp_name in (
+            "earned_trigger_local_options_pricing_complements",
+            "paid_additive_stratum1_data_rails",
+            "paid_additive_stratum2_off_repo_sidecars",
+            "evaluated_runners_up",
+        ):
+            for entry in sidecar.get(grp_name, []):
+                if isinstance(entry, dict):
+                    validate_spdx_tokens_allowed(
+                        entry.get("spdx"),
+                        sidecar_allowed,
+                        f"sidecar.{grp_name}",
+                        str(entry.get("repo") or entry.get("provider") or ""),
+                    )
 
     expected_watch_slugs = set(EXPECTED_ADR0060_WATCHES)
     if set(audit_watches_by_slug) != expected_watch_slugs:

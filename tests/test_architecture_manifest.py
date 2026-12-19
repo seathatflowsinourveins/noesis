@@ -1303,6 +1303,11 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
     ]
     assert len(sota["spdx_license_firewall"]) == 7
     assert {e["repo"] for e in sota["spdx_license_firewall"]} == NON_OSI_REPOS
+    assert all(
+        e.get("decision") == "excluded"
+        and str(e.get("spdx", "")) not in STRICT_PROJECT_ALLOWLIST_SPDX
+        for e in sota["spdx_license_firewall"]
+    )
     assert (
         sota["full_ecosystem_sota_saturation_audit"]["coverage_metrics"][
             "spdx_license_firewall_preserved_exact_7"
@@ -1369,7 +1374,6 @@ def test_sota_manifest_frontier_spdx_zero_crypto_and_options_sidecar() -> None:
         "QuantLib is earned-trigger (not in uv.lock) and must not be listed as active core"
     )
     allowed_sidecar_spdx = set(STRICT_PROJECT_ALLOWLIST_SPDX) | {
-        "Platform-OAuth-2.1",
         "LicenseRef-Commercial-Data-Feed",
     }
     complements = sidecar["earned_trigger_local_options_pricing_complements"]
