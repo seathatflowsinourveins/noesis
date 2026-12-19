@@ -651,7 +651,7 @@ def _lane_upstream_contract_schema() -> dict[str, Any]:
                 "required": ["path", "sha256"],
                 "properties": {
                     "path": {"const": IMMUTABLE_RISK_RELPATH},
-                    "sha256": {"type": "string", "pattern": r"^[0-9a-f]{64}$"},
+                    "sha256": {"const": IMMUTABLE_RISK_SHA256},
                 },
             },
             "global_clean_merge_gate_rules": {
@@ -753,3 +753,12 @@ def test_lane_upstream_contract_jsonschema_rejects_governance_drift(mutator: Any
     mutator(doc)
     with pytest.raises(jsonschema.ValidationError):
         validator.validate(doc)
+    if mutator is _mutate_bad_risk_sha:
+        zero_sha_doc = json.loads(
+            (
+                REPO_ROOT / "evals" / "lane_upstream_wiring" / "lane_upstream_contract.json"
+            ).read_text(encoding="utf-8")
+        )
+        zero_sha_doc["immutable_risk_kernel"]["sha256"] = "0" * 64
+        with pytest.raises(jsonschema.ValidationError):
+            validator.validate(zero_sha_doc)

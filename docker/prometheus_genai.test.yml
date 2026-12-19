@@ -258,7 +258,7 @@ tests:
     input_series:
       - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="missing",type="output"}'
         values: '0+1x10'
-      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="other",session_id="s",model="unknown",type="input"}'
+      - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="",session_id="s",model="unknown",type="input"}'
         values: '0+1x10'
       - series: 'claude_code_token_usage_tokens_total{job="tier0_sota_telemetry",exported_instance="one",exported_job="claude-code",otel_scope_name="com.anthropic.claude_code",otel_scope_version="2.1.337",session_id="s",model="partial",type="output"}'
         values: '0+1x10'
@@ -1933,3 +1933,179 @@ tests:
       - series: 'gen_ai_client_cost_usd_total{exported_job="batch",exported_instance="worker",otel_scope_name="other",otel_scope_version="1.0.0",gen_ai_token_type="total"}'
         values: '3 3 stale'
     promql_expr_test: *batch_broad_presence
+
+  - name: otel collector memory RSS and refused log alerts
+    interval: 30s
+    input_series:
+      - series: 'up{job="tier0_sota_telemetry"}'
+        values: '1+0x8'
+      - series: 'up{job="tier0_sota_telemetry",exported_job="otel-collector"}'
+        values: '0+0x8'
+      - series: 'otelcol_process_memory_rss{job="tier0_sota_telemetry"}'
+        values: '450000000+0x8'
+      - series: 'otelcol_receiver_refused_log_records_total{job="tier0_sota_telemetry",receiver="filelog"}'
+        values: '0 0 10 20 30 40 50 60 70'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: Tier0OtelCollectorTargetDown
+        exp_alerts: []
+      - eval_time: 4m
+        alertname: Tier0OtelCollectorHighMemoryRss
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector RSS exceeded 384 MiB (429.2MiB vs 512 MiB limit)"
+              description: "telemetry-exporter RSS approached the 512 MiB container cgroup limit for 3m; inspect filelog volume or OTLP burst rate."
+      - eval_time: 4m
+        alertname: Tier0OtelCollectorMemoryRefusingData
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector refusing logs or metrics"
+              description: "otelcol_receiver_refused_* or otelcol_processor_memory_limiter_refused_* advancing on telemetry-exporter:9464 (memory_limiter or downstream rejection); inspect RSS headroom and Loki/MLflow health."
+
+  - name: otel collector missing self-telemetry RSS alert
+    interval: 30s
+    input_series:
+      - series: 'up{job="tier0_sota_telemetry"}'
+        values: '1+0x4'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: Tier0OtelCollectorMemoryRefusingData
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: Tier0OtelCollectorTelemetryMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector self-telemetry RSS metric missing while :9464 is up"
+              description: "telemetry-exporter:9464 scrape is up but otelcol_process_memory_rss is absent; inspect collector internal telemetry scrape (:8888 -> metrics/self)."
+
+  - name: otel collector target down fires on outer up==0
+    interval: 30s
+    input_series:
+      - series: 'up{job="tier0_sota_telemetry"}'
+        values: '0+0x5'
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: Tier0OtelCollectorTargetDown
+        exp_alerts:
+          - exp_labels:
+              alertname: Tier0OtelCollectorTargetDown
+              category: risk_ops
+              job: tier0_sota_telemetry
+              lane: workstation
+              severity: critical
+            exp_annotations:
+              summary: "Tier-0 OTel collector Prometheus scrape (:9464/metrics) is down"
+              description: "Prometheus failed to scrape telemetry-exporter:9464/metrics for 2m; check docker-telemetry-exporter-1 health (:13133)."
+
+  - name: otel collector target down fires on outer scrape absent
+    interval: 30s
+    alert_rule_test:
+      - eval_time: 2m30s
+        alertname: Tier0OtelCollectorTargetDown
+        exp_alerts:
+          - exp_labels:
+              alertname: Tier0OtelCollectorTargetDown
+              category: risk_ops
+              job: tier0_sota_telemetry
+              lane: workstation
+              severity: critical
+            exp_annotations:
+              summary: "Tier-0 OTel collector Prometheus scrape (:9464/metrics) is down"
+              description: "Prometheus failed to scrape telemetry-exporter:9464/metrics for 2m; check docker-telemetry-exporter-1 health (:13133)."
+
+  - name: gen_ai client operation duration snapshot quantiles over 24h
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="1.0"}'
+        values: '1 1'
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="5.0"}'
+        values: '2 2'
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="+Inf"}'
+        values: '2 2'
+    promql_expr_test:
+      - expr: 'tier0:gen_ai_client_operation_duration_snapshot_p50_seconds'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'tier0:gen_ai_client_operation_duration_snapshot_p50_seconds{gen_ai_request_model="gemini-4-neon"}'
+            value: 1
+      - expr: 'tier0:gen_ai_client_operation_duration_snapshot_p95_seconds'
+        eval_time: 1m
+        exp_samples:
+          - labels: 'tier0:gen_ai_client_operation_duration_snapshot_p95_seconds{gen_ai_request_model="gemini-4-neon"}'
+            value: 4.6
+
+  - name: gen_ai client operation duration snapshot quantiles reject partial bucket resets
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="1.0"}'
+        values: '2 1'
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="5.0"}'
+        values: '2 2'
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="+Inf"}'
+        values: '2 2'
+    promql_expr_test:
+      - expr: 'tier0:gen_ai_client_operation_duration_snapshot_p50_seconds'
+        eval_time: 1m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_client_operation_duration_snapshot_p95_seconds'
+        eval_time: 1m
+        exp_samples: []
+
+  - name: gen_ai client operation duration snapshot quantiles reject single-sample series
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="1.0"}'
+        values: '1'
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="5.0"}'
+        values: '2'
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="+Inf"}'
+        values: '2'
+    promql_expr_test:
+      - expr: 'tier0:gen_ai_client_operation_duration_snapshot_p50_seconds'
+        eval_time: 1m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_client_operation_duration_snapshot_p95_seconds'
+        eval_time: 1m
+        exp_samples: []
+
+  - name: otel collector processor memory_limiter refused log records alert
+    interval: 30s
+    input_series:
+      - series: 'otelcol_processor_memory_limiter_refused_log_records_total{job="tier0_sota_telemetry",processor="memory_limiter"}'
+        values: '0 0 5 10 15 20 25 30 35'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: Tier0OtelCollectorMemoryRefusingData
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector refusing logs or metrics"
+              description: "otelcol_receiver_refused_* or otelcol_processor_memory_limiter_refused_* advancing on telemetry-exporter:9464 (memory_limiter or downstream rejection); inspect RSS headroom and Loki/MLflow health."
+
+  - name: gen_ai client operation duration snapshot quantiles reject incomplete single-bucket histogram
+    interval: 30s
+    input_series:
+      - series: 'gen_ai_client_operation_duration_seconds_bucket{exported_instance="worker",otel_scope_name="tier0_sota.live.performance",otel_scope_version="1.0.0",gen_ai_request_model="gemini-4-neon",le="1.0"}'
+        values: '1 1'
+    promql_expr_test:
+      - expr: 'tier0:gen_ai_client_operation_duration_snapshot_p50_seconds'
+        eval_time: 1m
+        exp_samples: []
+      - expr: 'tier0:gen_ai_client_operation_duration_snapshot_p95_seconds'
+        eval_time: 1m
+        exp_samples: []
