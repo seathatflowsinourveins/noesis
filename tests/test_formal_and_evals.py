@@ -178,7 +178,10 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         None,
     ]
     sha = tie.collect_tier0_check_evidence("risk_sha256").evidence_sha256
-    mk = lambda c: _im.ModelOutput.from_content("mockllm/model", c)  # noqa: E731
+    _u = _im.ModelUsage(input_tokens=1, output_tokens=1, total_tokens=2)
+    mk = lambda c: _im.ModelOutput.from_content("mockllm/model", c).model_copy(  # noqa: E731
+        update={"usage": _u}
+    )
     jv = lambda **k: mk(json.dumps({"check_id": "risk_sha256", "verdict": "PASS", **k}))  # noqa: E731
     outs = [
         mk(f"risk_sha256 digest={sha} ok.\nANSWER: PASS"),
@@ -205,6 +208,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         log_dir=(tmp_path / "la").as_posix(),
         display="none",
     )[0]
+    assert lg.status == "success", lg.error
     scs = [s.scores["tier0_audit_scorer"] for s in lg.samples or [] if s.scores]
     assert [x.value for x in scs] == [
         _sc.CORRECT,
@@ -348,12 +352,121 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     (sg_tmp / "src").mkdir()
     (sg_tmp / "evals").mkdir()
     (sg_tmp / "evals" / ".ignore").write_text("qs.py\n", encoding="utf-8")
+    # R3 closeout regressions (P0 #1-#3, P1 #4-#15, P2 #16)
+    with pytest.raises(PermissionError, match="chain"):
+        tie.resolve_inspect_eval_kwargs(
+            {**f_cfg, "solver": [om_cfg["solver"][0], f_cfg["solver"][1]]}
+        )
+    f_kw = tie.resolve_inspect_eval_kwargs(f_cfg)
+    assert f_kw["solver"] is not f_cfg["solver"] and f_kw["solver"] == f_cfg["solver"]
+    with pytest.raises(TypeError):
+        tie.resolve_inspect_eval_kwargs({**om_cfg, "model": _im.get_model("mockllm/model")})
+    for drift in (
+        {"base_url": "http://127.0.0.1:20999/v1", "model_base_url": "http://127.0.0.1:20999/v1"},
+        {
+            "api_key_env_var": "OMNIROUTE_MASTER_API_KEY",
+            "model_args": {"api_key_var": "OMNIROUTE_MASTER_API_KEY"},
+        },
+    ):
+        with pytest.raises((ValueError, PermissionError)):
+            tie.resolve_inspect_eval_kwargs({**om_cfg, **drift})
+    assert tie._model_output_matches_expected("gemini-4-hydrogen", "google/gemini-4-hydrogen")
+    assert not tie._model_output_matches_expected(
+        "openai/gpt-5-mini", "openai-api/omniroute/openai/gpt-6.3-astra"
+    )
+    rf = ts(check="risk_sha256", live_audit=True)
+    rf.output = _im.ModelOutput(
+        model="mockllm/model",
+        choices=[
+            _im.ChatCompletionChoice(
+                message=_im.ChatMessageAssistant(
+                    content=[_im.ContentText(text=f"risk_sha256 {sha}\nANSWER: PASS", refusal=True)]
+                ),
+                stop_reason="stop",
+            )
+        ],
+        usage=_u,
+    )
+    assert sc_fn(rf).reason == "refusal_content_block"
+    mm = ts(check="risk_sha256", live_audit=True)
+    mm.output = _im.ModelOutput(
+        model="mockllm/model",
+        choices=[
+            _im.ChatCompletionChoice(
+                message=_im.ChatMessageAssistant(content="FAIL:wrong"),
+                stop_reason="stop",
+            )
+        ],
+        completion=f"risk_sha256 {sha}\nANSWER: PASS",
+        usage=_u,
+    )
+    assert sc_fn(mm).reason == "completion_choice_mismatch"
+    dup = ts(check="risk_sha256", live_audit=True)
+    dup.output = mk(
+        f'{{"check_id":"risk_sha256","verdict":"FAIL","verdict":"PASS","evidence_sha256":"{sha}","rationale":"ok"}}'
+    )
+    assert sc_fn(dup).reason == "invalid_audit_schema"
+    cv = ts(check="risk_sha256", live_audit=True)
+    cv.output = mk(f"Verdict: FAIL:bad_hash\nrisk_sha256 {sha}\nANSWER: PASS")
+    assert sc_fn(cv).reason == "conflicting_verdicts"
+    pc = ts(check="risk_sha256", live_audit=True)
+    pc.output = mk(f"other_risk_sha256_check {sha}a\nANSWER: PASS")
+    assert sc_fn(pc).reason == "missing_evidence_citation"
+    dr = ts(check="risk_sha256", live_audit=True)
+    dr.store.set(tie._DET_STORE_KEY, (tie._DET_SENTINEL, dr.sample_id, "risk_sha256", "FAIL:bad"))
+    dr.metadata.pop("live_audit")
+    dr.output = _im.ModelOutput.from_content("evil/model", "PASS")
+    assert sc_fn(dr).value == _sc.INCORRECT
+    with pytest.raises(ValueError):
+        tie.Tier0CheckEvidence(
+            check_id="live_refusal",
+            summary="x",
+            facts=bad_ev.facts,
+            evidence_sha256=tie._evidence_sha256("live_refusal", bad_ev.facts),
+        )
+    ev_dr = asyncio.run(
+        cast(Any, tie._tier0_evidence_context_solver(collector=lambda _c: bad_ev))(
+            ts(check="risk_sha256", live_audit=True), None
+        )
+    )
+    ev_dr.output = mk(f"risk_sha256 {sha}\nANSWER: PASS")
+    assert sc_fn(ev_dr).reason == "presented_evidence_drift"
+
+    async def _gen_eb(state: Any, generate: Any) -> Any:
+        return await generate(
+            state, tool_calls="none", extra_body={"model": "anthropic/claude-fable-5-2"}
+        )
+
+    with pytest.raises(PermissionError):
+        asyncio.run(
+            cast(Any, tie._guarded_live_generate(_gen_eb))(SimpleNamespace(messages=[]), None)
+        )
+    det_s = ts(check="risk_sha256")
+    os.environ["INSPECT_EVAL_MODEL"] = "openai-api/omniroute/openai/gpt-6.3-astra"
+    try:
+        det_s = asyncio.run(cast(Any, tie.tier0_invariant_solver(live_audit=False))(det_s, None))
+    finally:
+        os.environ.pop("INSPECT_EVAL_MODEL", None)
+    assert (
+        det_s.output.model == "tier0-deterministic-verifier" and det_s.output.completion == "PASS"
+    )
+    (sg_tmp / "evals" / ".gitignore").write_text("gi_qs.py\n", encoding="utf-8")
+    subprocess.run(["git", "init", "-q"], cwd=sg_tmp, check=True)  # noqa: S603,S607
     sg_cases = {
         "src/alias_ok.py": ("import math as quantstats\n", False),
         "evals/alias_ok.py": ("import math as quantstats\n", False),
+        "src/exec_alias_ok.py": ('exec("import math as quantstats")\n', False),
         "evals/qs.py": ("import quantstats\n", True),
+        "evals/gi_qs.py": ("import quantstats\n", True),
         "src/bs.py": ("from \\\n  tvdatafeed import TvDatafeed\n", True),
+        "src/ws_dot.py": ("from yfinance .utils import line\n", True),
         "evals/exec_qs.py": ('exec("import quantstats")\n', True),
+        "src/exec_ccxt.py": ('exec("import ccxt")\n', True),
+        "evals/exec_litellm.py": ('exec("import litellm")\n', True),
+        "src/bs_alias.py": (
+            'from importlib import import_module \\\n as fetch\nfetch("quantstats")\n',
+            True,
+        ),
         "src/multi_alias.py": (
             "from importlib import import_module as a\n"
             'from importlib import import_module as b\nb("quantstats")\n',
@@ -371,6 +484,8 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             "--config",
             str(sg_tmp / "sgconfig.yml"),
             "--no-ignore",
+            "vcs",
+            "--no-ignore",
             "dot",
             "--json=compact",
             "src",
@@ -381,6 +496,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         text=True,
         check=False,
     )
+    assert tie._effective_rules_present(exe=sg_exe) is True
     sg_hits = {d["file"] for d in json.loads(sg_p.stdout or "[]") if d.get("severity") == "error"}
     assert sg_hits == {rel for rel, (_, bad) in sg_cases.items() if bad}
 
