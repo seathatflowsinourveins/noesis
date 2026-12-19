@@ -1,8 +1,17 @@
 # Official upstream OpenTelemetry Collector Contrib config (v0.166.0).
-# Routes live application OTLP metrics (gRPC :4317, HTTP :4318), collector self-telemetry
-# (:8888), and host_metrics (CPU/memory/load) into the unprefixed Prometheus scrape
-# exporter (:9464/metrics), ships OTLP + execution filelog logs to loopback Loki OTLP,
-# and routes OTLP HTTP traces (:4318/v1/traces) to MLflow 3.18.0 (:5000/v1/traces).
+# Routes live application OTLP metrics (gRPC :4317, HTTP :4318) and host_metrics
+# (CPU/memory/load) through memory_limiter into the unprefixed Prometheus scrape
+# exporter (:9464/metrics), keeps collector self-telemetry (:8888) on a separate
+# pipeline exempt from memory_limiter so refusal/RSS telemetry never drops under load,
+# routes filelog via a synchronous no-batch pipeline so transient Loki outages
+# apply backpressure to filelog retry_on_failure (retrying transient errors up to
+# max_elapsed_time: 5m; permanent errors discard immediately without retry), ships
+# OTLP logs via bounded batch/logs, and routes OTLP HTTP traces to MLflow.
+#
+# Memory bounds against docker/compose.sota.yml (mem_limit: 512m, GOMAXPROCS=1):
+# - memory_limiter polls every 1s with soft limit 192 MiB / hard limit 256 MiB
+# - filelog bounds per-line size (64KiB), concurrent files (4), poll interval (5s)
+# - batch (512 metrics / 256 logs max) & otlp_http/mlflow (8MiB sizer: bytes) prevent OOM
 extensions:
   health_check:
     endpoint: 0.0.0.0:13133
@@ -43,22 +52,38 @@ receivers:
     start_at: end
     include_file_path: true
     include_file_name: true
+    poll_interval: 5s
+    max_log_size: 64KiB
+    max_concurrent_files: 4
+    fingerprint_size: 1KiB
+    # Permanent downstream errors discard immediately; transient failures retry up to max_elapsed_time.
+    retry_on_failure:
+      enabled: true
+      initial_interval: 1s
+      max_interval: 30s
+      max_elapsed_time: 5m
 
 processors:
   memory_limiter:
-    check_interval: 5s
-    limit_mib: 384
-    spike_limit_mib: 96
+    check_interval: 1s
+    limit_mib: 256
+    spike_limit_mib: 64
   resource/filelog:
     attributes:
       - key: service.name
         value: tier0-paper-farm
         action: insert
   batch:
-    send_batch_size: 1024
-    timeout: 10s
-  batch/mlflow:
     send_batch_size: 256
+    send_batch_max_size: 512
+    timeout: 5s
+  batch/logs:
+    send_batch_size: 128
+    send_batch_max_size: 256
+    timeout: 5s
+  batch/mlflow:
+    send_batch_size: 64
+    send_batch_max_size: 128
     timeout: 5s
     metadata_keys:
       - x-mlflow-experiment-id
@@ -72,10 +97,30 @@ exporters:
     enable_open_metrics: true
   otlp_http/loki:
     endpoint: http://loki:3100/otlp
+    timeout: 10s
+    sending_queue:
+      enabled: false
+    # Permanent HTTP 4xx errors discard immediately without waiting for max_elapsed_time.
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      max_interval: 30s
+      max_elapsed_time: 2m
     tls:
       insecure: true
   otlp_http/mlflow:
     traces_endpoint: http://mlflow:5000/v1/traces
+    timeout: 10s
+    sending_queue:
+      enabled: true
+      sizer: bytes
+      num_consumers: 2
+      queue_size: 8388608
+    retry_on_failure:
+      enabled: true
+      initial_interval: 2s
+      max_interval: 30s
+      max_elapsed_time: 2m
     tls:
       insecure: true
     headers:
@@ -96,12 +141,20 @@ service:
                 port: 8888
   pipelines:
     metrics:
-      receivers: [otlp, prometheus, host_metrics]
+      receivers: [otlp, host_metrics]
       processors: [memory_limiter, batch]
       exporters: [prometheus]
+    metrics/self:
+      receivers: [prometheus]
+      processors: [batch]
+      exporters: [prometheus]
     logs:
-      receivers: [otlp, filelog]
-      processors: [memory_limiter, resource/filelog, batch]
+      receivers: [otlp]
+      processors: [memory_limiter, batch/logs]
+      exporters: [otlp_http/loki]
+    logs/filelog:
+      receivers: [filelog]
+      processors: [memory_limiter, resource/filelog]
       exporters: [otlp_http/loki]
     traces:
       receivers: [otlp]
