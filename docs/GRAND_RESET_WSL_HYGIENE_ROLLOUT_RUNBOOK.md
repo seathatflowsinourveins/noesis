@@ -21,11 +21,13 @@ printf '%s  %s\n' "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d
 systemctl is-active --quiet tier0-live-supervisor.service
 systemctl show -p Id,LoadState,ActiveState,SubState,MainPID,FragmentPath,WorkingDirectory tier0-live-supervisor.service > "$BACKUP_DIR/supervisor.meta"
 sup_pid="$(systemctl show -p MainPID --value tier0-live-supervisor.service)"
-[[ "$sup_pid" =~ ^[0-9]+$ ]] && test "$sup_pid" -gt 0
+[[ "$sup_pid" =~ ^[0-9]+$ ]]
+test "$sup_pid" -gt 0
 printf '%s\n' "$sup_pid" > "$BACKUP_DIR/supervisor_mainpid.txt"
 test -L "$HOME/tier0-live-releases/current"
 cur_rel="$(readlink -f "$HOME/tier0-live-releases/current")"
-[[ "$cur_rel" == "$HOME/tier0-live-releases/"* && -d "$cur_rel" ]]
+[[ "$cur_rel" == "$HOME/tier0-live-releases/"* ]]
+test -d "$cur_rel"
 printf '%s\n' "$cur_rel" > "$BACKUP_DIR/live_release_current.txt"
 sup_exec="$(systemctl show -p ExecStart --value tier0-live-supervisor.service)"
 grep -qE 'tier0-live-releases/(20261201T034403Z-d079b85d3ee8|current)\b' <<<"$sup_exec"
@@ -39,9 +41,7 @@ if grep -qF 'LIVE_EXECUTION_ENABLED=true' <<<"$sup_exec"; then exit 1; fi
 set -euo pipefail
 pids=""; lsof_rc=0
 pids="$(lsof -t -nP -iTCP:12736 -sTCP:LISTEN 2>&1)" || lsof_rc=$?
-if [[ "$lsof_rc" -gt 1 || ( "$lsof_rc" -eq 1 && -n "$pids" ) ]]; then
-  echo "ABORT: lsof failed on :12736 (rc=$lsof_rc): $pids" >&2; exit 1
-fi
+if [[ "$lsof_rc" -gt 1 || ( "$lsof_rc" -eq 1 && -n "$pids" ) ]]; then echo "ABORT: lsof failed on :12736 (rc=$lsof_rc): $pids" >&2; exit 1; fi
 for pid in $pids; do
   ps -p "$pid" -o pid=,ppid=,comm=,args=
   cmd_args="$(ps -p "$pid" -o args=)"
@@ -89,7 +89,7 @@ while IFS= read -r unit; do
   [[ -n "$unit" ]] || continue
   unit_exec="$(systemctl show -p ExecStart --value "$unit")"
   unit_pid="$(systemctl show -p MainPID --value "$unit")"
-  if grep -qF 'tier0_sota.openbb_backend' <<<"$unit_exec" && grep -qE -- '(--port(=|[[:space:]]+)16902\b|:16902\b)' <<<"$unit_exec" && [[ "$unit_pid" =~ ^[0-9]+$ ]] && test "$unit_pid" -gt 0 && grep -qE "pid=${unit_pid}([^0-9]|$)" <<<"$port_16902_ss"; then
+  if grep -qE 'tier0_sota\.openbb_backend(\.main:app)?([[:space:]]|$)' <<<"$unit_exec" && grep -qE -- '(--port(=|[[:space:]]+)16902\b|:16902\b)' <<<"$unit_exec" && [[ "$unit_pid" =~ ^[0-9]+$ ]] && test "$unit_pid" -gt 0 && grep -qE "pid=${unit_pid}([^0-9]|$)" <<<"$port_16902_ss"; then
     if grep -qE -- '(--port(=|[[:space:]]+)16900\b|:16900\b)' <<<"$unit_exec"; then exit 1; fi
     sudo systemctl stop "$unit"
   fi
@@ -126,9 +126,7 @@ test "${target_risk_sha%% *}" = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220
 dep_diff="$(git -C "$HOME/noesis" diff --name-only "$PRE_SHA" "$TARGET_SHA" -- pyproject.toml uv.lock)"
 if [[ -n "$dep_diff" ]]; then
   venv_rc=0; venv_pids="$(pgrep -af "${HOME}/noesis/\.venv" 2>&1)" || venv_rc=$?
-  if [[ "$venv_rc" -gt 1 || ( "$venv_rc" -eq 0 && -n "$venv_pids" ) || "${OWNER_APPROVED_UV_SYNC:-0}" != "1" ]]; then
-    echo "ABORT: dep_diff requires quiet window with zero .venv processes & OWNER_APPROVED_UV_SYNC=1" >&2; exit 1
-  fi
+  if [[ "$venv_rc" -gt 1 || ( "$venv_rc" -eq 0 && -n "$venv_pids" ) || "${OWNER_APPROVED_UV_SYNC:-0}" != "1" ]]; then echo "ABORT: dep_diff requires quiet window with zero .venv processes & OWNER_APPROVED_UV_SYNC=1" >&2; exit 1; fi
 fi
 git -C "$HOME/noesis" merge --ff-only "$TARGET_SHA"
 test "$(git -C "$HOME/noesis" rev-parse HEAD)" = "$TARGET_SHA"
@@ -145,6 +143,10 @@ test "$(git -C "$HOME/noesis" symbolic-ref --quiet --short HEAD)" = "main"
 cur_dirty="$(git -C "$HOME/noesis" status --porcelain)"
 test -z "$cur_dirty"
 test "$(git -C "$HOME/noesis" rev-parse HEAD)" = "$TARGET_SHA"
+if [[ "${RAN_UV_SYNC:-0}" == "1" ]]; then
+  venv_rc=0; venv_pids="$(pgrep -af "${HOME}/noesis/\.venv" 2>&1)" || venv_rc=$?
+  if [[ "$venv_rc" -gt 1 || ( "$venv_rc" -eq 0 && -n "$venv_pids" ) || "${OWNER_APPROVED_UV_SYNC:-0}" != "1" ]]; then echo "ABORT: rollback uv sync requires quiet window with zero .venv processes & OWNER_APPROVED_UV_SYNC=1" >&2; exit 1; fi
+fi
 git -C "$HOME/noesis" reset --hard "$PRE_SHA"
 if [[ "${RAN_UV_SYNC:-0}" == "1" ]]; then UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" uv --project "$HOME/noesis" sync --frozen; fi
 ```
@@ -161,24 +163,23 @@ frag_before="$(systemctl show -p FragmentPath --value tier0-openbb-backend.servi
 active_before="$(systemctl show -p ActiveState --value tier0-openbb-backend.service)"
 en_rc=0; en_before="$(systemctl is-enabled tier0-openbb-backend.service 2>&1)" || en_rc=$?
 if [[ "$en_rc" -gt 1 && "$en_rc" -ne 4 ]]; then echo "ABORT: is-enabled rc=$en_rc ($en_before)" >&2; exit 1; fi
-printf 'OPENBB_LOAD_STATE=%q\nOPENBB_FRAG_BEFORE=%q\nOPENBB_ACTIVE_BEFORE=%q\nOPENBB_ENABLED_BEFORE=%q\n' \
-  "$load_state" "$frag_before" "$active_before" "$en_before" > "$BACKUP_DIR/openbb_state.env"
+if [[ "$load_state" == "masked" || "$en_before" == masked* ]]; then echo "ABORT: tier0-openbb-backend.service is masked" >&2; exit 1; fi
+printf 'OPENBB_LOAD_STATE=%q\nOPENBB_FRAG_BEFORE=%q\nOPENBB_ACTIVE_BEFORE=%q\nOPENBB_ENABLED_BEFORE=%q\n' "$load_state" "$frag_before" "$active_before" "$en_before" > "$BACKUP_DIR/openbb_state.env"
 for p in /etc/systemd/system/tier0-openbb-backend.service /etc/systemd/system/tier0-openbb-backend.service.d; do
-  if [[ -e "$p" ]]; then sudo cp -a "$p" "$BACKUP_DIR/openbb-systemd/"; fi
+  if [[ -L "$p" || -e "$p" ]]; then sudo cp -a "$p" "$BACKUP_DIR/openbb-systemd/"; fi
 done
+if [[ "$load_state" == "loaded" && "$frag_before" == "/etc/systemd/system/tier0-openbb-backend.service" ]]; then test -f "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service"; fi
 sudo rm -rf /etc/systemd/system/tier0-openbb-backend.service.d
 sudo install -m 0644 "$HOME/noesis/ops/systemd/tier0-openbb-backend.service" /etc/systemd/system/tier0-openbb-backend.service
 sudo install -d -m 0755 /etc/systemd/system/tier0-openbb-backend.service.d
-printf '[Service]\nUser=%s\nGroup=%s\n' "$(id -un)" "$(id -gn)" | \
-  sudo tee /etc/systemd/system/tier0-openbb-backend.service.d/00-user.conf > /dev/null
+printf '[Service]\nUser=%s\nGroup=%s\n' "$(id -un)" "$(id -gn)" | sudo tee /etc/systemd/system/tier0-openbb-backend.service.d/00-user.conf > /dev/null
 sudo chmod 0644 /etc/systemd/system/tier0-openbb-backend.service.d/00-user.conf
 sudo systemd-analyze verify --man=no /etc/systemd/system/tier0-openbb-backend.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now tier0-openbb-backend.service
 sudo systemctl restart tier0-openbb-backend.service
 sudo systemctl is-active --quiet tier0-openbb-backend.service
-curl -fsS --noproxy '*' --retry 10 --retry-delay 1 --retry-connrefused --max-time 5 \
-  "http://127.0.0.1:16900/widgets.json" | jq -se 'length == 1 and (.[0] | type == "object" and (keys | length) >= 32)' > /dev/null
+curl -fsS --noproxy '*' --retry 10 --retry-delay 1 --retry-connrefused --max-time 5 "http://127.0.0.1:16900/widgets.json" | jq -se 'length == 1 and (.[0] | type == "object" and (keys | length) >= 32)' > /dev/null
 if [[ -d "$HOME/sota-data/openbb-tier0-backend" ]]; then mv "$HOME/sota-data/openbb-tier0-backend" "$HOME/sota-data/openbb-tier0-backend.retired-${ROLLOUT_TS}"; fi
 ```
 ### Rollback (WSL)
@@ -188,14 +189,10 @@ set -euo pipefail
 source "$BACKUP_DIR/env.sh"
 # shellcheck source=/dev/null
 source "$BACKUP_DIR/openbb_state.env"
-if [[ -d "$HOME/sota-data/openbb-tier0-backend.retired-${ROLLOUT_TS}" && ! -e "$HOME/sota-data/openbb-tier0-backend" ]]; then
-  mv "$HOME/sota-data/openbb-tier0-backend.retired-${ROLLOUT_TS}" "$HOME/sota-data/openbb-tier0-backend"
-fi
+if [[ -d "$HOME/sota-data/openbb-tier0-backend.retired-${ROLLOUT_TS}" && ! -e "$HOME/sota-data/openbb-tier0-backend" ]]; then mv "$HOME/sota-data/openbb-tier0-backend.retired-${ROLLOUT_TS}" "$HOME/sota-data/openbb-tier0-backend"; fi
 sudo rm -rf /etc/systemd/system/tier0-openbb-backend.service.d
-if [[ -d "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d" ]]; then
-  sudo cp -a "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d" /etc/systemd/system/
-fi
-if [[ -f "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service" ]]; then
+if [[ -d "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d" ]]; then sudo cp -a "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d" /etc/systemd/system/; fi
+if [[ "${OPENBB_FRAG_BEFORE:-}" == "/etc/systemd/system/tier0-openbb-backend.service" && -f "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service" ]]; then
   sudo cp -a "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service" /etc/systemd/system/tier0-openbb-backend.service
 else
   if systemctl is-enabled --quiet tier0-openbb-backend.service 2>/dev/null; then sudo systemctl disable tier0-openbb-backend.service; fi
@@ -205,15 +202,14 @@ fi
 sudo systemctl daemon-reload
 case "${OPENBB_ENABLED_BEFORE:-}" in
   enabled) sudo systemctl enable tier0-openbb-backend.service ;;
+  enabled-runtime) sudo systemctl enable --runtime tier0-openbb-backend.service ;;
   disabled) sudo systemctl disable tier0-openbb-backend.service ;;
-  static|indirect|not-found) : ;;
+  masked) sudo systemctl mask tier0-openbb-backend.service ;;
+  masked-runtime) sudo systemctl mask --runtime tier0-openbb-backend.service ;;
+  static|indirect|generated|alias|not-found) : ;;
   *) echo "ABORT: unexpected OPENBB_ENABLED_BEFORE=${OPENBB_ENABLED_BEFORE:-}" >&2; exit 1 ;;
 esac
-if [[ "${OPENBB_ACTIVE_BEFORE:-}" == "active" ]]; then
-  sudo systemctl restart tier0-openbb-backend.service
-elif systemctl is-active --quiet tier0-openbb-backend.service; then
-  sudo systemctl stop tier0-openbb-backend.service
-fi
+if [[ "${OPENBB_ACTIVE_BEFORE:-}" == "active" ]]; then sudo systemctl restart tier0-openbb-backend.service; elif systemctl is-active --quiet tier0-openbb-backend.service; then sudo systemctl stop tier0-openbb-backend.service; fi
 ```
 
 ## Step 5: Recreate Telemetry/Grafana, Run Guard `17/17`, & Verify Custody Manifests
@@ -231,20 +227,27 @@ for ep in "http://127.0.0.1:13133/" "http://127.0.0.1:9464/metrics" "http://127.
 done
 bash "$HOME/noesis/scripts/preflight_resume.sh"
 data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
-now_s="$(date +%s)"
-jq_fresh() { jq -se --argjson now "$now_s" "def is_fresh: (type == \"string\" and test(\"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\\\.[0-9]{3,9})?(\\\\+00:00|Z)$\") and ((sub(\"(\\\\.[0-9]{3,9})?(\\\\+00:00|Z)$\"; \"Z\") | fromdateiso8601) as \$t | (\$t >= (\$now - 300) and \$t <= (\$now + 60)))); length == 1 and (.[0] | (.generated_at_utc | is_fresh) and ($2))" "$1" > /dev/null; }
+check_manifest() {
+  local f="$1" expr="$2" ts_expr="${3:-[[.generated_at_utc, 300]]}" ts_arr
+  jq -se "length == 1 and (.[0] | ($expr))" "$f" > /dev/null
+  ts_arr="$(jq -sce ".[0] | ($ts_expr)" "$f")"
+  python3 -I -c 'import json, sys; from datetime import datetime, timezone; now=datetime.now(timezone.utc); pairs=json.loads(sys.argv[1]); assert isinstance(pairs, list) and pairs and all(isinstance(s, str) and s==s.strip() and (dt:=datetime.fromisoformat(s)).tzinfo is not None and 0 <= (now-dt).total_seconds() < float(m) for s, m in pairs)' "$ts_arr"
+}
 (cd "$data_root/manifests" && sha256sum -c paper_farm_live_performance_manifest.json.sha256)
-jq_fresh "$data_root/manifests/workstation_preflight_resume_manifest.json" '.verdict == "PASS" and .passed == true and .gates_passed == 17 and .gates_total == 17 and .portals_healthy == 15 and .portals_total == 15 and .paper_only == true and .live_execution_enabled == false'
-jq_fresh "$data_root/manifests/paper_farm_live_performance_manifest.json" '.paper_only == true and .live_execution_enabled == false and .per_lane.ALPACA_PA1.inventory_parity_ok == true and .per_lane.ALPACA_PA1.reconcile_faults == 0'
-jq_fresh "$data_root/manifests/alpaca_pa1_live_automation_status.json" '.paper_only == true and .live_execution_enabled == false and .inventory_parity_ok == true and .reconcile_faults == 0 and .reconcile_parked_fills_count == 0'
-jq_fresh "$data_root/manifests/live_lane_performance_manifest.json" '.paper_only == false and .live_execution_enabled == false and .all_shares_protected == true and .unprotected_shares_count == 0'
-jq_fresh "$data_root/live/manifests/lossless_coverage_manifest.json" '.paper_only == false and .live_execution_enabled == false and .all_shares_protected == true and .complete == true and .unprotected_shares_count == 0 and .fractional_unprotected_qty == "0"'
-jq_fresh "$data_root/manifests/lossless_coverage_manifest.json" '.paper_only == true and .live_execution_enabled == false and .all_shares_protected == true and .complete == true and .unprotected_shares_count == 0 and .fractional_unprotected_qty == "0"'
-jq_fresh "$data_root/manifests/ibkr_du_4002_live_automation_status.json" '.paper_only == true and .live_execution_enabled == false and .ready == true and .tcp_reachable == true and .worker_active == true and .native_submitter_wired == true and .submitter_telemetry_copied == false and .last_read_fault == null and .entitlement_fault == false and .reconnecting == false and .unprotected_shares_count == 0 and (.unprotected_shares_count_at_utc | is_fresh) and (.worker_heartbeat_utc | is_fresh)'
+check_manifest "$data_root/manifests/workstation_preflight_resume_manifest.json" '.verdict == "PASS" and .passed == true and .gates_passed == 17 and .gates_total == 17 and .portals_healthy == 15 and .portals_total == 15 and .paper_only == true and .live_execution_enabled == false'
+check_manifest "$data_root/manifests/paper_farm_live_performance_manifest.json" '.paper_only == true and .live_execution_enabled == false and .per_lane.ALPACA_PA1.inventory_parity_ok == true and .per_lane.ALPACA_PA1.reconcile_faults == 0'
+check_manifest "$data_root/manifests/alpaca_pa1_live_automation_status.json" '.paper_only == true and .live_execution_enabled == false and .inventory_parity_ok == true and .reconcile_faults == 0 and .reconcile_parked_fills_count == 0'
+check_manifest "$data_root/manifests/live_lane_performance_manifest.json" '.paper_only == false and .live_execution_enabled == false and .all_shares_protected == true and .unprotected_shares_count == 0'
+check_manifest "$data_root/live/manifests/lossless_coverage_manifest.json" '.paper_only == false and .live_execution_enabled == false and .all_shares_protected == true and .complete == true and .unprotected_shares_count == 0 and .fractional_unprotected_qty == "0"'
+check_manifest "$data_root/manifests/lossless_coverage_manifest.json" '.paper_only == true and .live_execution_enabled == false and .all_shares_protected == true and .complete == true and .unprotected_shares_count == 0 and .fractional_unprotected_qty == "0"'
+check_manifest "$data_root/manifests/ibkr_du_4002_live_automation_status.json" '.paper_only == true and .live_execution_enabled == false and .ready == true and .tcp_reachable == true and .worker_active == true and .native_submitter_wired == true and (.worker_client_id | type == "number" and floor == . and . > 0 and . != 97) and .submitter_telemetry_copied == false and .last_read_fault == null and .entitlement_fault == false and .reconnecting == false and .unprotected_shares_count == 0 and (.enforceable_managed_covered_shares == 0 or (.synthetic_supervisor_armed == true and .synthetic_exit_route_verified == true)) and (.synthetic_supervisor_armed == false or .synthetic_exit_route_verified == true)' '[[.generated_at_utc, 300], [.worker_heartbeat_utc, 90], [.unprotected_shares_count_at_utc, 300], [(if .synthetic_supervisor_armed then .synthetic_supervisor_heartbeat_utc else .worker_heartbeat_utc end), 90]]'
 systemctl is-active --quiet tier0-live-supervisor.service
 sup_pid="$(systemctl show -p MainPID --value tier0-live-supervisor.service)"
-[[ "$sup_pid" =~ ^[0-9]+$ ]] && test "$sup_pid" -gt 0 && test "$sup_pid" = "$(cat "$BACKUP_DIR/supervisor_mainpid.txt")"
-test -L "$HOME/tier0-live-releases/current" && test "$(readlink -f "$HOME/tier0-live-releases/current")" = "$(cat "$BACKUP_DIR/live_release_current.txt")"
+[[ "$sup_pid" =~ ^[0-9]+$ ]]
+test "$sup_pid" -gt 0
+test "$sup_pid" = "$(cat "$BACKUP_DIR/supervisor_mainpid.txt")"
+test -L "$HOME/tier0-live-releases/current"
+test "$(readlink -f "$HOME/tier0-live-releases/current")" = "$(cat "$BACKUP_DIR/live_release_current.txt")"
 ```
 ### Rollback (WSL)
 ```bash
