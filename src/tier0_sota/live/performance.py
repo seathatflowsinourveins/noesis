@@ -2851,12 +2851,14 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
             return None
         try:
             dt = datetime.fromisoformat(raw_ts.strip().replace("Z", "+00:00"))
-        except ValueError:
+            return None if dt.tzinfo is None else dt.astimezone(UTC)
+        except (ValueError, OverflowError):
             return None
-        return None if dt.tzinfo is None else dt.astimezone(UTC)
 
     raw_eh = worker.get("entry_hold")
-    has_worker_eh = bool(worker) and isinstance(raw_eh, Mapping)
+    has_worker_eh = (
+        bool(worker) and isinstance(raw_eh, Mapping) and isinstance(raw_eh.get("held"), bool)
+    )
     eh = raw_eh if isinstance(raw_eh, Mapping) else {}
     positions: list[str] = [str(p).strip() for p in (eh.get("positions") or ()) if str(p).strip()]
     pos_set = set(positions)

@@ -1426,6 +1426,45 @@ def test_performance_manifest_surfaces_entry_hold_positions_and_unprotected_reas
         assert m_ord["entry_hold"]["positions"] == ["ALPACA_PA3:BB"]
         assert m_ord["entry_hold"]["unprotected_reasons"] == {"ALPACA_PA3:BB": "NO_WORKING_STOP"}
 
+    # Phase-5 P1 & P2: newer worker with {} / {"held": None} NEVER clears coverage hold;
+    # min-date OverflowError timestamp (0001-01-01T00:00:00+01:00) fails closed cleanly.
+    for bad_eh, cov_ts_str in (
+        ({}, now.isoformat()),
+        ({"held": None}, now.isoformat()),
+        ({"held": False}, "0001-01-01T00:00:00+01:00"),
+    ):
+        (tmp_path / "paper_farm_execution_status.json").write_text(
+            json.dumps(
+                {
+                    "status": "SUPERVISING",
+                    "generated_at_utc": (now + timedelta(seconds=5)).isoformat(),
+                    "entry_fault": False,
+                    "entry_hold": bad_eh,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (tmp_path / "lossless_coverage_manifest.json").write_text(
+            json.dumps(
+                {
+                    "generated_at_utc": cov_ts_str,
+                    "share_protection_table": [unprot_bb],
+                }
+            ),
+            encoding="utf-8",
+        )
+        m_p5 = agg.aggregate(
+            accounts=(PA1, PA2, PA3),
+            output_path=tmp_path / "paper_farm_live_performance_manifest.json",
+            finos_output_path=tmp_path / "finos_paper_farm_performance.json",
+            now_utc=now + timedelta(seconds=5),
+        )
+        assert m_p5["entry_hold"]["held"] is True
+        assert m_p5["entry_hold"]["positions"] == ["ALPACA_PA3:BB"]
+        assert m_p5["paper_live_deployed"] is False
+        _, prom_p5 = performance.export_prometheus_metrics(m_p5)
+        assert "tier0_paper_farm_live_deployed 0.0" in prom_p5
+
 
 def test_entry_hold_recorder_writes_one_record_per_hold(tmp_path: Path) -> None:
     record_path = tmp_path / "entry_hold_records.jsonl"
