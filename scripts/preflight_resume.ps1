@@ -224,7 +224,7 @@ function Invoke-PortalProbes {
                         }
                     }
                 }
-                $ok = ($obbCode -eq 200 -and $obbWidgets -ge 10)
+                $ok = ($obbCode -eq 200 -and $obbWidgets -ge 32)
                 $note = "widgets=$obbWidgets widgets_http=$obbCode"
             }
         } catch {

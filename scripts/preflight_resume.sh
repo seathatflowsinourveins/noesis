@@ -540,7 +540,7 @@ probe_all_portals() {
             obb_widgets="$(jq -r 'if type=="object" then length else 0 end' "$obb_tmp" 2>/dev/null || echo "0")"
           fi
           rm -f "$obb_tmp"
-          if [[ "$obb_rc" -ne 0 || "$obb_code" != "200" || ! "$obb_widgets" =~ ^[0-9]+$ || "$obb_widgets" -lt 10 ]]; then
+          if [[ "$obb_rc" -ne 0 || "$obb_code" != "200" || ! "$obb_widgets" =~ ^[0-9]+$ || "$obb_widgets" -lt 32 ]]; then
             pok="false"
           fi
           pnote="widgets=${obb_widgets} widgets_http=${obb_code}"

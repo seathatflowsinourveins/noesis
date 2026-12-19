@@ -671,7 +671,7 @@ def test_verify_grand_reset_legacy_regex_behavior(tmp_path: Path) -> None:
             assert counts[name] == 1, f"pwsh Select-String failed to match {name}: {counts}"
 
 
-def test_preflight_resume_kit_scripts_and_playbook() -> None:
+def test_preflight_resume_kit_scripts_and_playbook(tmp_path: Path) -> None:
     ps1_path = REPO_ROOT / "scripts" / "preflight_resume.ps1"
     sh_path = REPO_ROOT / "scripts" / "preflight_resume.sh"
     playbook_path = REPO_ROOT / "docs" / "POST_RESTART_RESUME_PLAYBOOK.md"
@@ -760,6 +760,8 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     assert "http://127.0.0.1:18080/dashboard" in sh_txt
     assert "http://127.0.0.1:19090/-/ready" in sh_txt
     assert 'obb_code" == "200"' in sh_txt and "widgets_http=" in sh_txt
+    assert '"$obb_widgets" -lt 32' in sh_txt
+    assert "$obbWidgets -ge 32" in ps1_txt
     assert "-lt 400" not in ps1_txt
     assert "-eq 200" in ps1_txt and "-MaximumRedirection 0" in ps1_txt
     assert "http://127.0.0.1:18080/dashboard" in ps1_txt
@@ -1004,6 +1006,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
         "20261201T034403Z-d079b85d3ee8",
         "tier0-live-supervisor.service",
+        "systemctl --user",
         "tier0-marimo-workbench.service",
         "tier0-openbb-backend.service",
         "127.0.0.1:16900",
@@ -1012,15 +1015,18 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "sha256sum -c",
         "systemctl",
         'git -C "$HOME/noesis" status --porcelain',
-        'git -C "$HOME/noesis" pull --ff-only origin main',
+        'git -C "$HOME/noesis" merge --ff-only "$TARGET_SHA"',
         "docker compose",
+        "telemetry-exporter",
+        "docker-telemetry-exporter-1",
+        "--retry-connrefused",
         "scripts/preflight_resume.sh",
         "curl -fsS",
-        "jq -e",
+        "jq -se",
         "paper_farm_live_performance_manifest.json.sha256",
         "manifests/workstation_preflight_resume_manifest.json",
         "manifests/paper_farm_live_performance_manifest.json",
-        "live/manifests/live_lane_performance_manifest.json",
+        "manifests/live_lane_performance_manifest.json",
         "live/manifests/lossless_coverage_manifest.json",
         "manifests/lossless_coverage_manifest.json",
         "manifests/alpaca_pa1_live_automation_status.json",
@@ -1032,9 +1038,13 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         assert token in runbook_active_code, (
             f"GRAND_RESET_WSL_HYGIENE_ROLLOUT_RUNBOOK.md active bash missing {token!r}"
         )
+    assert "docker-otel-collector-1" not in rollout_runbook
+    assert "recreate otel-collector" not in rollout_runbook
+    assert "live/manifests/live_lane_performance_manifest.json" not in rollout_runbook
     assert "Rollback" in rollout_runbook
     assert "MAC_BROKER_PORTS=0" in rollout_runbook
     assert not re.search(r"curl[^\n]*\|\|\s*true", runbook_active_code)
+    assert not re.search(r"lsof[^\n]*\|\|\s*true", runbook_active_code)
     assert "reports/workstation_preflight_resume_manifest.json" not in rollout_runbook
     assert not re.search(r"/(?:home|Users)/[A-Za-z0-9._-]+", rollout_runbook)
     assert not re.search(r"(?m)^\s*!\s+grep\b", runbook_active_code)
@@ -1042,31 +1052,28 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
     assert not LIVE_ENABLE_RE.search(rollout_runbook)
 
     for idx, blk in enumerate(runbook_blocks, 1):
-        blk_path = sh_path.parent / f"runbook_block_{idx}.sh"
+        blk_path = tmp_path / f"runbook_block_{idx}.sh"
         blk_path.write_text("#!/usr/bin/env bash\n" + blk, encoding="utf-8")
-        try:
-            if bash_exe is not None and not bash_exe.lower().endswith("\\system32\\bash.exe"):
-                bp = subprocess.run(
-                    [bash_exe, "-n", str(blk_path)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                assert bp.returncode == 0, (
-                    f"runbook block {idx} bash -n failed: {bp.stderr or bp.stdout}"
-                )
-            if shellcheck_exe is not None:
-                sp = subprocess.run(
-                    [shellcheck_exe, "-s", "bash", str(blk_path)],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                assert sp.returncode == 0, (
-                    f"runbook block {idx} shellcheck failed:\n{sp.stdout}{sp.stderr}"
-                )
-        finally:
-            blk_path.unlink(missing_ok=True)
+        if bash_exe is not None and not bash_exe.lower().endswith("\\system32\\bash.exe"):
+            bp = subprocess.run(
+                [bash_exe, "-n", str(blk_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert bp.returncode == 0, (
+                f"runbook block {idx} bash -n failed: {bp.stderr or bp.stdout}"
+            )
+        if shellcheck_exe is not None:
+            sp = subprocess.run(
+                [shellcheck_exe, "-s", "bash", str(blk_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert sp.returncode == 0, (
+                f"runbook block {idx} shellcheck failed:\n{sp.stdout}{sp.stderr}"
+            )
 
     z_cfg = tomllib.loads((REPO_ROOT / "zensical.toml").read_text(encoding="utf-8"))
     nav_targets = [next(iter(item.values())) for item in z_cfg["project"]["nav"]]
