@@ -132,6 +132,37 @@ rule:
     - has: { field: key, regex: '^"allowUnsandboxedCommands"$' }
     - has: { field: value, regex: '^(?:true|"true")$' }
 ---
+id: no-claude-sandbox-disabled-json
+language: json
+severity: error
+message: Claude Code sandbox.enabled must not be set to false in JSON configs.
+ignores:
+  - 'tests/**'
+  - 'docs/**'
+  - 'rules/**'
+  - 'policy/testdata/**'
+  - '.venv/**'
+  - '.omx/**'
+  - '.omc/**'
+  - '.pytest_cache/**'
+  - '.cache/**'
+  - '.claude/skills/**'
+  - '.git/**'
+  - '**/.env*'
+  - '**/secrets.*'
+rule:
+  all:
+    - kind: pair
+    - has: { field: key, regex: '^"sandbox"$' }
+    - has:
+        field: value
+        kind: object
+        has:
+          kind: pair
+          all:
+            - has: { field: key, regex: '^"enabled"$' }
+            - has: { field: value, regex: '^(?:false|"false")$' }
+---
 id: no-banned-wrapper-hooks-json
 language: json
 severity: error

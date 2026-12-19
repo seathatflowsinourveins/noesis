@@ -423,7 +423,7 @@ def test_git_ls_files_respects_gitignore_and_ignores_untracked_local_files(
 def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _build_clean_repo(tmp_path, with_ast_grep_rules=True)
+    repo = _build_clean_repo(tmp_path / "p0_repo", with_ast_grep_rules=True)
     # 1. Duplicate-key JSON smuggling in .mcp.json -> P0 strict JSON parse failure
     _write(
         repo / ".mcp.json",
@@ -475,7 +475,7 @@ def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
         json.dumps(
             {
                 "permissions": {"defaultMode": "bypassPermissions", "ask": []},
-                "sandbox": {"enabled": True, "allowUnsandboxedCommands": True},
+                "sandbox": {"enabled": False, "allowUnsandboxedCommands": True},
                 "enabledPlugins": {"oh-my-claudecode@omc": True},
                 "extra": ["oh-my-codex", "claude-flow"],
             },
@@ -494,6 +494,7 @@ def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
     for expected_rule in (
         "no-claude-bypass-permissions-json",
         "no-claude-unsandboxed-commands-json",
+        "no-claude-sandbox-disabled-json",
         "no-banned-wrapper-hooks-json",
     ):
         assert (
@@ -515,6 +516,7 @@ def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
     assert direct_bad.returncode == 1
     assert "no-claude-bypass-permissions-json" in direct_bad.stdout + direct_bad.stderr
     assert "no-claude-unsandboxed-commands-json" in direct_bad.stdout + direct_bad.stderr
+    assert "no-claude-sandbox-disabled-json" in direct_bad.stdout + direct_bad.stderr
     assert "no-banned-wrapper-hooks-json" in direct_bad.stdout + direct_bad.stderr
 
     ok_claude = _build_clean_repo(tmp_path / "hidden_claude_ok", with_ast_grep_rules=True)
