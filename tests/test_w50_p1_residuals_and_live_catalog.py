@@ -351,7 +351,8 @@ def test_gap_tv_1_and_tv_3_tv_console_executable_ports_and_env_overrides() -> No
     out = proc.stdout
     assert "http://127.0.0.1:4213/" in out
     assert "http://127.0.0.1:12718/" in out
-    assert "http://127.0.0.1:12736/" in out
+    assert ":12736" not in out
+    assert "Operate Cockpit :" in out
     if sys.platform == "darwin":
         assert "http://localhost:1420/" in out
         assert "http://127.0.0.1:6900/widgets.json" in out
@@ -375,7 +376,6 @@ def test_gap_tv_1_and_tv_3_tv_console_executable_ports_and_env_overrides() -> No
         "TIER0_DUCKDB_UI_PORT": "19999",
         "TIER0_CADDY_PACK_PORT": "20001",
         "TIER0_WSL_MARIMO_PORT": "20002",
-        "TIER0_MAC_MARIMO_PORT": "20003",
     }
     override_env.pop("TIER0_FINOS_URL", None)
     ov_proc = subprocess.run(
@@ -394,7 +394,6 @@ def test_gap_tv_1_and_tv_3_tv_console_executable_ports_and_env_overrides() -> No
         "http://127.0.0.1:19999/",
         "http://127.0.0.1:20001/tv_sota_pack/",
         "http://127.0.0.1:20002/",
-        "http://127.0.0.1:20003/",
     ):
         assert expected in ov_out, f"Missing overridden portal {expected!r} in:\n{ov_out}"
 
@@ -499,6 +498,35 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
         bridge.validate_tv_display_alert_payload({**base, "trigger_price": "1e-50000"})
     with pytest.raises(ValueError, match="timezone-aware"):
         bridge.validate_tv_alert_payload(base, now_utc=dt.datetime(2026, 12, 18, 15, 0))
+    # P1-5: 29-sig-digit Decimals stay distinct without context rounding collapse.
+    d_a = bridge.validate_tv_display_alert_payload(
+        {**base, "trigger_price": "1.0000000000000000000000000001"}
+    )
+    d_b = bridge.validate_tv_display_alert_payload(
+        {**base, "trigger_price": "1.0000000000000000000000000002"}
+    )
+    assert d_a["trigger_price_decimal"] != d_b["trigger_price_decimal"]
+    assert d_a["display_alert_id"] != d_b["display_alert_id"]
+    # P1-5: CLI JSON decoding preserves exact Decimal precision.
+    cli_hp = tmp_path / "hp_display.json"
+    cli_hp.write_text(
+        '[{"schema_version":"tier0.tv-display-alert.v1",'
+        '"signal":"PURE_UPSTREAM_EARLY_IGNITION_LONG","symbol":"NVDA",'
+        '"bar_confirmed":true,"side":"BUY","trigger_price":100.0000000000000001,'
+        '"qty":1,"paper_only":true,"semi_auto_confirmed":false,"order_eligible":false,'
+        '"data_source":"tradingview_pine_v6"},'
+        '{"schema_version":"tier0.tv-display-alert.v1",'
+        '"signal":"PURE_UPSTREAM_EARLY_IGNITION_LONG","symbol":"NVDA",'
+        '"bar_confirmed":true,"side":"BUY","trigger_price":100.0000000000000002,'
+        '"qty":1,"paper_only":true,"semi_auto_confirmed":false,"order_eligible":false,'
+        '"data_source":"tradingview_pine_v6"}]',
+        encoding="utf-8",
+    )
+    bridge.main(["--validate-display-alert", str(cli_hp)])
+    hp_out = json.loads(capsys.readouterr().out)["display_alerts"]
+    assert hp_out[0]["trigger_price_decimal"] == "100.0000000000000001"
+    assert hp_out[1]["trigger_price_decimal"] == "100.0000000000000002"
+    assert hp_out[0]["display_alert_id"] != hp_out[1]["display_alert_id"]
 
     # Astra P1-4 regression: distinct high-precision Decimals keep distinct IDs & lossless string.
     hp_a = bridge.validate_tv_display_alert_payload(

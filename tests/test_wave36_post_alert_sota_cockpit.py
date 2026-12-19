@@ -918,7 +918,40 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
         "alertcondition / alert()",
     ):
         assert drift_board[surf]["status"] == "AUDIT_DRIFT"
-    assert drift_board["alertcondition / alert()"]["reduction_delta"] == "-87.50% / -100%"
+    assert drift_board["alertcondition / alert()"]["reduction_delta"] == (
+        "-87.50% / DRIFT(UNVERIFIED)"
+    )
+    # P2-13: start from a passing summary and mutate each budget independently (incl. boundaries).
+    passing_pine = cockpit.load_pine_companion_summary(REPO_ROOT)
+    assert passing_pine.passes_v2_contract is True
+    assert passing_pine.raw_alert_calls == 0
+    assert passing_pine.cv_verified is False
+    pass_board = {
+        r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(passing_pine)
+    }
+    assert pass_board["Live TV Layout 3 (#462)"]["status"] == "UNVERIFIED_VISUAL"
+    for field_name, bad_val, surface in (
+        ("loc", 150, "Pine v6 Companion LOC"),
+        ("plot_slots", 17, "Runtime Plot Slots"),
+        ("request_calls", 2, "request.security* Calls"),
+        ("alertcondition_count", 4, "alertcondition / alert()"),
+        ("raw_alert_calls", 1, "alertcondition / alert()"),
+        ("admitted_ta_pin", "MISSING", "Pine v6 Companion LOC"),
+        ("show_card_default_false", False, "Live TV Layout 3 (#462)"),
+    ):
+        mut_board = {
+            r["surface"]: r
+            for r in cockpit._build_upstream_retirement_scoreboard_rows(
+                passing_pine.model_copy(update={field_name: bad_val})
+            )
+        }
+        assert mut_board[surface]["status"] == "AUDIT_DRIFT", f"{field_name}={bad_val}"
+    assert {
+        r["surface"]: r
+        for r in cockpit._build_upstream_retirement_scoreboard_rows(
+            passing_pine.model_copy(update={"plot_slots": 16})
+        )
+    }["Runtime Plot Slots"]["status"] == "MERGED_462"
 
 
 def test_tab5_midpoint_shadow_json_duckdb_and_corrupt_fail_closed(tmp_path: Path) -> None:

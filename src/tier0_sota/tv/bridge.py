@@ -35,6 +35,7 @@ from pydantic import (
     StrictBool,
     StrictInt,
     ValidationError,
+    field_serializer,
     field_validator,
     model_validator,
 )
@@ -329,6 +330,13 @@ class TvAlertV1(BaseModel):
     session_order_presets: dict[str, dict[str, Any]] | None = None
     momentum_trigger_reason: dict[str, Any] | None = None
 
+    @field_serializer("trigger_price", "stop_price", "natr_pct", when_used="json")
+    def _serialize_decimal_as_json_number(self, v: Decimal) -> float:
+        out = float(v)
+        if not math.isfinite(out):
+            raise ValueError("Decimal wire field must serialize to a finite JSON number")
+        return out
+
     @field_validator("qty", mode="before")
     @classmethod
     def _require_integer_qty(cls, value: Any) -> Any:
@@ -495,6 +503,28 @@ def is_tv_display_alert_payload(payload: Any) -> bool:
     )
 
 
+def _format_decimal_exact(d: Decimal) -> str:
+    """Format a finite Decimal to canonical fixed-point text without context rounding."""
+    sign, digits, exp = d.as_tuple()
+    if not isinstance(exp, int):
+        raise ValueError(f"Decimal must be finite, got {d!r}")
+    digs = "".join(str(x) for x in digits).lstrip("0") or "0"
+    if digs == "0":
+        return "0"
+    if exp >= 0:
+        out = digs + ("0" * exp)
+    else:
+        split = len(digs) + exp
+        if split > 0:
+            int_part = digs[:split]
+            frac_part = digs[split:].rstrip("0")
+        else:
+            int_part = "0"
+            frac_part = (("0" * (-split)) + digs).rstrip("0")
+        out = f"{int_part}.{frac_part}" if frac_part else int_part
+    return f"-{out}" if sign else out
+
+
 def _resolve_now_ms(now_utc: datetime | None) -> int:
     """Resolve an explicit timezone-aware ``now_utc`` or current wall clock to UTC ms."""
     if now_utc is None:
@@ -521,7 +551,7 @@ def validate_tv_display_alert_payload(payload: Mapping[str, Any]) -> dict[str, A
             f"trigger_price {preview!r} cannot be represented within (0, 1e9) without "
             "float underflow or upper-bound overflow"
         )
-    trig_exact = format(m.trigger_price.normalize(), "f")
+    trig_exact = _format_decimal_exact(m.trigger_price)
     digest_src = (
         f"{TV_DISPLAY_ALERT_SCHEMA_VERSION}:{m.signal}:{m.symbol}:{m.side}:{trig_exact}:{m.qty}"
     )
@@ -2410,9 +2440,34 @@ def validate_tv_alert_payload(
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Validate a tier0.tv-alert.v1 payload fail-closed and return normalized staged preset."""
+    if live_intake and now_utc is not None:
+        raise ValueError("live_intake=True refuses injected replay clock now_utc; use wall clock")
+    return _validate_tv_alert_payload_at(
+        payload,
+        watchlist_manifest=watchlist_manifest,
+        venue=venue,
+        live_intake=live_intake,
+        expected_source=expected_source,
+        observed_data_source=observed_data_source,
+        observed_data_ts_utc_ms=observed_data_ts_utc_ms,
+        now_ms=_resolve_now_ms(now_utc),
+    )
+
+
+def _validate_tv_alert_payload_at(
+    payload: Mapping[str, Any],
+    *,
+    watchlist_manifest: Mapping[str, Any] | None = None,
+    venue: str = "IBKR",
+    live_intake: bool = False,
+    expected_source: _IntakeSource = "tradingview_pine_v6",
+    observed_data_source: str | None = None,
+    observed_data_ts_utc_ms: int | None = None,
+    now_ms: int,
+) -> dict[str, Any]:
+    """Core validator using one caller-pinned ``now_ms`` (avoids rollover drift under lock)."""
     if not isinstance(payload, Mapping):
         raise ValueError("Alert payload must be a mapping")
-    now_ms = _resolve_now_ms(now_utc)
     refuse_live_endpoints(payload)
     try:
         m = TvAlertV1.model_validate(dict(payload))
@@ -2674,8 +2729,10 @@ def stage_tv_alert_preset(
     now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Validate, prune stale/executed on live intake, deduplicate, and atomically stage preset."""
+    if live_intake and now_utc is not None:
+        raise ValueError("live_intake=True refuses injected replay clock now_utc; use wall clock")
     wl_data = _load_watchlist_manifest(watchlist_path)
-    preset = validate_tv_alert_payload(
+    pre_preset = _validate_tv_alert_payload_at(
         payload,
         watchlist_manifest=wl_data,
         venue=venue,
@@ -2683,12 +2740,12 @@ def stage_tv_alert_preset(
         expected_source=expected_source,
         observed_data_source=observed_data_source,
         observed_data_ts_utc_ms=observed_data_ts_utc_ms,
-        now_utc=now_utc,
+        now_ms=_resolve_now_ms(now_utc),
     )
     # Preview may replay a historical bar under an overnight profile, but cannot
-    # stage a sub-minute, closed-market, or cross-session bell bar.
-    if not live_intake and preset["session"] == "OVERNIGHT":
-        close_ms = preset["ts_utc_ms"]
+    # stage a sub-minute, closed-market, or cross-session bell bar (before creating lock dir).
+    if not live_intake and pre_preset["session"] == "OVERNIGHT":
+        close_ms = pre_preset["ts_utc_ms"]
         if close_ms % 60_000 != 0:
             raise ValueError("Expected a confirmed whole-minute bar close")
         close_session = _eng.classify_us_equity_session_et(close_ms * 1_000_000)
@@ -2696,10 +2753,22 @@ def stage_tv_alert_preset(
             raise ValueError("Cannot stage an OVERNIGHT bar while XNYS was closed")
         _check_bar_start(close_ms, close_session)
     with _staged_file_lock(staged_path):
+        wl_data = _load_watchlist_manifest(watchlist_path)
+        lock_now_ms = _resolve_now_ms(now_utc)
+        preset = _validate_tv_alert_payload_at(
+            payload,
+            watchlist_manifest=wl_data,
+            venue=venue,
+            live_intake=live_intake,
+            expected_source=expected_source,
+            observed_data_source=observed_data_source,
+            observed_data_ts_utc_ms=observed_data_ts_utc_ms,
+            now_ms=lock_now_ms,
+        )
         if live_intake and staged_path.is_file():
             prune_and_archive_staged_presets(
                 staged_path=staged_path,
-                now_utc=datetime.fromtimestamp(_resolve_now_ms(now_utc) / 1000, tz=UTC),
+                now_utc=datetime.fromtimestamp(lock_now_ms / 1000, tz=UTC),
             )
         persist_staged_preset_record(
             staged_path,
@@ -2986,6 +3055,7 @@ def stage_symbol_from_live_quote(
         expected_source=cast(_IntakeSource, quote_res["payload"]["data_source"]),
         observed_data_source=quote_res["observed_data_source"],
         observed_data_ts_utc_ms=quote_res["observed_data_ts_utc_ms"],
+        now_utc=now_utc,
     )
     return {
         "ok": True,
@@ -3174,7 +3244,9 @@ def stage_first_hint_top_candidates(
     resolved_vp = (
         venue_profile.strip().upper() if venue_profile else _resolve_default_paper_venue_profile(vu)
     )
-    fallback_dt = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    if live_intake and now_utc is not None:
+        raise ValueError("live_intake=True refuses injected replay clock now_utc; use wall clock")
+    fallback_dt = datetime.fromtimestamp(_resolve_now_ms(now_utc) / 1000, tz=UTC)
     macro_doc = movers_doc.get("macro_regime")
     manifest_regime: int | None = None
     if isinstance(macro_doc, Mapping) and macro_doc.get("regime") in (-1, 0, 1):
@@ -3251,9 +3323,17 @@ def stage_first_hint_top_candidates(
 
         ts_raw = row.get("bar_close_utc") or movers_doc.get("generated_at_utc")
         if isinstance(ts_raw, str) and ts_raw.strip():
-            bar_dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00")).astimezone(UTC)
+            bar_dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
+            if bar_dt.tzinfo is None or bar_dt.utcoffset() is None:
+                raise ValueError(f"First-Hint bar timestamp must be timezone-aware: {ts_raw!r}")
+            bar_dt = bar_dt.astimezone(UTC)
         else:
             bar_dt = fallback_dt
+        if bar_dt > fallback_dt:
+            raise ValueError(
+                f"First-Hint bar timestamp {bar_dt.isoformat()} is in the future vs "
+                f"{fallback_dt.isoformat()}"
+            )
         bar_ms = (int(bar_dt.timestamp() * 1000) // 60_000) * 60_000
         session = _eng.classify_us_equity_session_et(bar_ms * 1_000_000)
         if session == "CLOSED":
@@ -7593,34 +7673,38 @@ def main(argv: Sequence[str] | None = None) -> None:
                 "cannot enter --live-intake"
             )
         if a.validate_display_alert == "-":
-            raw_disp = json.loads(sys.stdin.read())
+            raw_disp_text = sys.stdin.read()
         else:
-            raw_disp = json.loads(
-                _read_regular_bytes_nofollow(Path(a.validate_display_alert)).decode("utf-8")
+            raw_disp_text = _read_regular_bytes_nofollow(Path(a.validate_display_alert)).decode(
+                "utf-8"
             )
+        raw_disp = json.loads(raw_disp_text, parse_float=Decimal)
         disp_items = raw_disp if isinstance(raw_disp, list) else [raw_disp]
         print(json.dumps(_build_read_only_display_alert_receipt(disp_items), indent=2))
         return
     if a.ingest_stdin or a.ingest_file is not None:
         if a.ingest_stdin:
-            raw = json.loads(sys.stdin.read())
+            raw_text = sys.stdin.read()
         else:
-            raw = json.loads(_read_regular_bytes_nofollow(a.ingest_file).decode("utf-8"))
-        items = raw if isinstance(raw, list) else [raw]
-        has_display = any(is_tv_display_alert_payload(item) for item in items)
+            raw_text = _read_regular_bytes_nofollow(a.ingest_file).decode("utf-8")
+        raw_dec = json.loads(raw_text, parse_float=Decimal)
+        dec_items = raw_dec if isinstance(raw_dec, list) else [raw_dec]
+        has_display = any(is_tv_display_alert_payload(item) for item in dec_items)
         if has_display:
             if a.live_intake:
                 raise ValueError(
                     "tier0.tv-display-alert.v1 is strictly read-only display telemetry and "
                     "cannot enter --live-intake"
                 )
-            if not all(is_tv_display_alert_payload(item) for item in items):
+            if not all(is_tv_display_alert_payload(item) for item in dec_items):
                 raise ValueError(
                     "Cannot mix read-only tier0.tv-display-alert.v1 with stageable "
                     "tier0.tv-alert.v1 payloads in one batch"
                 )
-            print(json.dumps(_build_read_only_display_alert_receipt(items), indent=2))
+            print(json.dumps(_build_read_only_display_alert_receipt(dec_items), indent=2))
             return
+        raw = json.loads(raw_text)
+        items = raw if isinstance(raw, list) else [raw]
         # Stage the exact already-parsed immutable batch (zero file-reopen TOCTOU).
         staged = [
             stage_tv_alert_preset(

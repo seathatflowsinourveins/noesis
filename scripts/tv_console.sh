@@ -36,7 +36,6 @@ else
   TIER0_FINOS_URL="${_tier0_default_finos_url}"
 fi
 TIER0_WSL_MARIMO_PORT="${TIER0_WSL_MARIMO_PORT:-12718}"
-TIER0_MAC_MARIMO_PORT="${TIER0_MAC_MARIMO_PORT:-12736}"
 
 # Fail-closed validation of loopback portal ports and FINOS URL overrides (zero forbidden ports).
 _tier0_validate_portal_port() {
@@ -70,7 +69,6 @@ _tier0_validate_portal_endpoints() {
   _tier0_validate_portal_port "TIER0_DUCKDB_UI_PORT" "${TIER0_DUCKDB_UI_PORT}" || return $?
   _tier0_validate_portal_port "TIER0_CADDY_PACK_PORT" "${TIER0_CADDY_PACK_PORT}" || return $?
   _tier0_validate_portal_port "TIER0_WSL_MARIMO_PORT" "${TIER0_WSL_MARIMO_PORT}" || return $?
-  _tier0_validate_portal_port "TIER0_MAC_MARIMO_PORT" "${TIER0_MAC_MARIMO_PORT}" || return $?
 }
 
 # macOS ships Bash 3.2. Normalize ASCII identifiers without Bash 4 case expansion.
@@ -212,8 +210,8 @@ tv_mcp_status() {
   printf '[PORTALS-OPENBB] '
   curl -fsS --max-time 3 "http://127.0.0.1:${TIER0_OPENBB_PORT}/health" 2>/dev/null || printf 'offline'
   printf '\n'
-  printf '[PORTALS-COCKPIT] FINOS=%s OpenBB=http://127.0.0.1:%s WSLMarimo=http://127.0.0.1:%s MacMarimo=http://127.0.0.1:%s Chart=lightweight-charts@5 Role=signout-proof-primary\n' \
-    "${TIER0_FINOS_URL}" "${TIER0_OPENBB_PORT}" "${TIER0_WSL_MARIMO_PORT}" "${TIER0_MAC_MARIMO_PORT}"
+  printf '[PORTALS-COCKPIT] FINOS=%s OpenBB=http://127.0.0.1:%s WSLMarimo=http://127.0.0.1:%s Chart=lightweight-charts@5 Role=signout-proof-primary\n' \
+    "${TIER0_FINOS_URL}" "${TIER0_OPENBB_PORT}" "${TIER0_WSL_MARIMO_PORT}"
   local receipt_file="${TIER0_PACK_DIR}/tv_mcp_sync_receipt.json"
   if [[ -f "$receipt_file" ]]; then
     "$py" - "$receipt_file" <<'PY' || true
@@ -895,7 +893,7 @@ tv_portals() {
   printf 'DuckDB SQL UI   : http://127.0.0.1:%s/\n' "${TIER0_DUCKDB_UI_PORT}"
   printf 'Caddy TV Pack   : http://127.0.0.1:%s/tv_sota_pack/\n' "${TIER0_CADDY_PACK_PORT}"
   printf 'WSL Marimo      : http://127.0.0.1:%s/\n' "${TIER0_WSL_MARIMO_PORT}"
-  printf 'Mac Marimo      : http://127.0.0.1:%s/\n' "${TIER0_MAC_MARIMO_PORT}"
+  printf 'Operate Cockpit : %s\n' "${TIER0_FINOS_URL}"
 }
 
 tv_alerts() {

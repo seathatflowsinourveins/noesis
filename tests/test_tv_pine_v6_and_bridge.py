@@ -628,6 +628,25 @@ def test_bridge_stage_first_hint_disarms_false_alarms_and_dedups(tmp_path: Path)
     assert rec["semi_auto_confirmed"] is False
     assert isinstance(rec["momentum_trigger_reason"], dict)
     assert rec["momentum_trigger_reason"]["decisive_confidence_score"] >= 70.0
+    # P1-3: future timestamp before minute truncation and naive timestamp both fail closed.
+    for bad_ts, match in (
+        ("2026-10-15T14:31:59Z", "in the future"),
+        ("2026-10-15T14:31:00", "timezone-aware"),
+    ):
+        bad_movers = tmp_path / "bad_ts_movers.json"
+        doc_bad = json.loads(movers_path.read_text(encoding="utf-8"))
+        doc_bad["generated_at_utc"] = bad_ts
+        for row_bad in doc_bad["first_hint_unusual_volume_movers"]:
+            row_bad["bar_close_utc"] = bad_ts
+        bad_movers.write_text(json.dumps(doc_bad), encoding="utf-8")
+        with pytest.raises(ValueError, match=match):
+            stage_first_hint_top_candidates(
+                watchlist_path=bad_movers,
+                staged_path=tmp_path / "bad_staged.json",
+                top_n=5,
+                venue="ALPACA",
+                now_utc=datetime(2026, 10, 15, 14, 31, tzinfo=UTC),
+            )
 
 
 def _split_top_level_and(expr: str) -> list[str]:
@@ -1166,9 +1185,19 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
     )
 
     layout_bp = build_tv_layout_blueprints({"active_session": "RTH"})
+    preset_names = {p["preset_name"] for p in layout_bp["native_tv_order_panel_presets"]}
     for layout in layout_bp["tradingview_layouts"]:
         for pane in layout["panes"]:
             assert "STD;Technical%1Ratings" not in pane["scripts"]
+            if "order_preset" in pane:
+                assert pane["order_preset"] in preset_names
+            if "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine" in pane["scripts"] and (
+                pane.get("timeframe") == "1m"
+            ):
+                joined_s = " ".join(pane["scripts"])
+                assert "STD;Volume%1Delta" in joined_s
+                assert "SVP right<=20%" in joined_s
+                assert "STD;Volume (Pane 0 overlay)" in joined_s
     layout_a = next(
         lyt
         for lyt in layout_bp["tradingview_layouts"]
@@ -1179,6 +1208,12 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
         "STD;VWAP",
     ]
+    layout_c = next(
+        lyt
+        for lyt in layout_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+    )
+    assert layout_c["panes"][0]["order_preset"] == "T0_OVERNIGHT_24X5_50BP"
     scr_bp = build_tv_alert_and_screener_blueprints({"active_session": "RTH"})
     z_flag = next(
         f for f in scr_bp["pine_screener_plot_flags"] if f["plot_title"] == "T0_TA14_VWAP_Z_DIST"
@@ -1187,7 +1222,7 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
     full_pb = render_tv_alerts_and_screener_playbook_markdown(scr_bp)
     z_line = next(ln for ln in full_pb.splitlines() if "T0_TA14_VWAP_Z_DIST" in ln)
     assert z_line.count("|") == 5
-    # Verify Draft 2020-12 schema_v1.json parity with Pydantic v2 TvAlertV1 dump
+    # P2-12: untouched production Pydantic v2 JSON dump passes Draft 2020-12 directly.
     from jsonschema import FormatChecker
 
     wire_fc = jsonschema.Draft202012Validator(schema_v1, format_checker=FormatChecker())
@@ -1202,9 +1237,24 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         script_kind="indicator",
     )
     dumped = TvAlertV1.model_validate(sample_wire).model_dump(mode="json", exclude_none=True)
-    for k in ("trigger_price", "stop_price", "natr_pct"):
-        dumped[k] = float(dumped[k])
     wire_fc.validate(dumped)
+    # P1-1: live_intake=True refuses injected replay clock now_utc.
+    with pytest.raises(ValueError, match="refuses injected replay clock"):
+        validate_tv_alert_payload(
+            sample_wire,
+            venue="IBKR",
+            live_intake=True,
+            now_utc=datetime(2026, 10, 15, 15, 30, tzinfo=UTC),
+        )
+    # P1-9: retired/conflicting watchlist IDs rejected in production receipt handling.
+    from tier0_sota.tv.tickets import _resolve_authorized_watchlist_id
+
+    assert _resolve_authorized_watchlist_id("357504680", label="test") == "357504680"
+    assert _resolve_authorized_watchlist_id("357553990", label="test") == "357553990"
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        _resolve_authorized_watchlist_id("357054653", label="test")
+    with pytest.raises(ValueError, match="Conflicting watchlist IDs"):
+        _resolve_authorized_watchlist_id("357504680", "357553990", label="test")
 
 
 def test_wave1b_pine_v6_parity_collars_htf_idx_1t_aggressor_hud_and_screener() -> None:

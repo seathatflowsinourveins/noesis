@@ -7128,13 +7128,13 @@ def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_pari
         movers={"entries": []},
         sync_receipt={
             "watchlists": {
-                "active": {"watchlist_id": "wl-active-opt"},
-                "alert_bound": {"watchlist_id": "wl-alert-opt"},
+                "active": {"watchlist_id": "357504680"},
+                "alert_bound": {"watchlist_id": "357553990"},
             }
         },
     )
-    assert wl_nested["watchlists"]["active"]["watchlist_id"] == "wl-active-opt"
-    assert wl_nested["watchlists"]["alert_bound"]["watchlist_id"] == "wl-alert-opt"
+    assert wl_nested["watchlists"]["active"]["watchlist_id"] == "357504680"
+    assert wl_nested["watchlists"]["alert_bound"]["watchlist_id"] == "357553990"
     conv_unauth = tv_tickets.build_tv_upstream_sota_convergence_manifest(
         {"tickets": [], "venue_profile": "IBKR_PAPER_4002"},
         watchlist_payload=wl_nested,

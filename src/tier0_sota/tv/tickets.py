@@ -7177,6 +7177,30 @@ def _summarize_historical_audit(doc: Mapping[str, Any] | None) -> dict[str, Any]
     }
 
 
+CANONICAL_TV_WATCHLIST_IDS: frozenset[str] = frozenset({"357504680", "357553990"})
+RETIRED_TV_WATCHLIST_IDS: frozenset[str] = frozenset({"357054653"})
+
+
+def _resolve_authorized_watchlist_id(*candidates: Any, label: str) -> str | None:
+    """Validate watchlist IDs against canonical authorized destinations (reject retired/drift)."""
+    found: list[str] = []
+    for raw in candidates:
+        if raw is None:
+            continue
+        val = str(raw).strip()
+        if not val:
+            continue
+        if val in RETIRED_TV_WATCHLIST_IDS:
+            raise ValueError(f"Retired watchlist ID {val!r} rejected for {label}")
+        if val not in CANONICAL_TV_WATCHLIST_IDS:
+            raise ValueError(f"Unauthorized watchlist ID {val!r} rejected for {label}")
+        if val not in found:
+            found.append(val)
+    if len(found) > 1:
+        raise ValueError(f"Conflicting watchlist IDs {found!r} rejected for {label}")
+    return found[0] if found else None
+
+
 def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(doc, Mapping) or not doc:
         return {"present": False}
@@ -7268,11 +7292,12 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
         ),
         "compiled_pass_count": compiled_pass,
         "compiled_total_count": compiled_total,
-        "cloud_watchlist_id": (
-            wl_map.get("cloud_watchlist_id")
-            or wl_map.get("watchlist_id")
-            or wl_map.get("id")
-            or doc.get("watchlist_id")
+        "cloud_watchlist_id": _resolve_authorized_watchlist_id(
+            wl_map.get("cloud_watchlist_id"),
+            wl_map.get("watchlist_id"),
+            wl_map.get("id"),
+            doc.get("watchlist_id"),
+            label="tv_mcp_sync_receipt.cloud_watchlist",
         ),
         "cloud_watchlist_name": (
             wl_map.get("watchlist_name") or wl_map.get("name") or doc.get("watchlist_name")
@@ -8131,22 +8156,28 @@ def build_tv_watchlist_sync_payload(
     top10_membership_sha256 = hashlib.sha256(",".join(top10_syms).encode("utf-8")).hexdigest()
     tv_cloud_sync = _summarize_tv_cloud_mcp_sync(sync_receipt)
     raw_receipt_wls = sync_receipt.get("watchlists") if isinstance(sync_receipt, Mapping) else None
-    active_cloud_wl_id = tv_cloud_sync.get("cloud_watchlist_id")
-    if (
-        not active_cloud_wl_id
-        and isinstance(raw_receipt_wls, Mapping)
+    nested_active_wl_id = (
+        raw_receipt_wls["active"].get("watchlist_id")
+        if isinstance(raw_receipt_wls, Mapping)
         and isinstance(raw_receipt_wls.get("active"), Mapping)
-    ):
-        active_cloud_wl_id = raw_receipt_wls["active"].get("watchlist_id")
-    alert_cloud_wl_id = (
-        sync_receipt.get("alert_bound_watchlist_id") if isinstance(sync_receipt, Mapping) else None
+        else None
     )
-    if (
-        not alert_cloud_wl_id
-        and isinstance(raw_receipt_wls, Mapping)
+    active_cloud_wl_id = _resolve_authorized_watchlist_id(
+        tv_cloud_sync.get("cloud_watchlist_id"),
+        nested_active_wl_id,
+        label="watchlists.active",
+    )
+    nested_alert_wl_id = (
+        raw_receipt_wls["alert_bound"].get("watchlist_id")
+        if isinstance(raw_receipt_wls, Mapping)
         and isinstance(raw_receipt_wls.get("alert_bound"), Mapping)
-    ):
-        alert_cloud_wl_id = raw_receipt_wls["alert_bound"].get("watchlist_id")
+        else None
+    )
+    alert_cloud_wl_id = _resolve_authorized_watchlist_id(
+        sync_receipt.get("alert_bound_watchlist_id") if isinstance(sync_receipt, Mapping) else None,
+        nested_alert_wl_id,
+        label="watchlists.alert_bound",
+    )
     return {
         "schema_version": "tier0.tv-watchlist-sync-payload.v1",
         "generated_at_et": doc.get("generated_at_et"),
@@ -9475,6 +9506,9 @@ def build_tv_layout_blueprints(
                         "scripts": [
                             "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
                             "STD;VWAP",
+                            "Session Volume Profile (SVP right<=20%)",
+                            "STD;Volume (Pane 0 overlay)",
+                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
                         ],
                         "mode": "CRASH_DEFENSIVE_INVERSE",
                         "sync_group": "Independent",
@@ -9507,14 +9541,26 @@ def build_tv_layout_blueprints(
                         "slot": "Pane 4",
                         "symbol": "AMEX:SOXS",
                         "timeframe": "1m",
-                        "scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
+                        "scripts": [
+                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+                            "STD;VWAP",
+                            "Session Volume Profile (SVP right<=20%)",
+                            "STD;Volume (Pane 0 overlay)",
+                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
+                        ],
                         "mode": "CRASH_DEFENSIVE_INVERSE",
                     },
                     {
                         "slot": "Pane 5",
                         "symbol": "NASDAQ:SQQQ",
                         "timeframe": "1m",
-                        "scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
+                        "scripts": [
+                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+                            "STD;VWAP",
+                            "Session Volume Profile (SVP right<=20%)",
+                            "STD;Volume (Pane 0 overlay)",
+                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
+                        ],
                         "mode": "CRASH_DEFENSIVE_INVERSE",
                     },
                     {
@@ -9524,7 +9570,9 @@ def build_tv_layout_blueprints(
                         "scripts": [
                             "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
                             "STD;VWAP",
-                            "STD;Volume%1Delta",
+                            "Session Volume Profile (SVP right<=20%)",
+                            "STD;Volume (Pane 0 overlay)",
+                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
                         ],
                         "mode": "PARABOLIC_SHORT_EXHAUSTION",
                     },
@@ -9542,10 +9590,12 @@ def build_tv_layout_blueprints(
                         "scripts": [
                             "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
                             "STD;VWAP",
-                            "STD;Volume%1Delta",
+                            "Session Volume Profile (SVP right<=20%)",
+                            "STD;Volume (Pane 0 overlay)",
+                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
                         ],
                         "mode": "OVERNIGHT_24X5_IBKR",
-                        "order_preset": "OVERNIGHT_STOP_LIMIT_50BP",
+                        "order_preset": "T0_OVERNIGHT_24X5_50BP",
                     },
                     {
                         "slot": "Right (35%)",
@@ -11498,6 +11548,7 @@ def run_preset_setup_automation(
                     venue=vu,
                     live_intake=eff_live_intake,
                     expected_source=source,
+                    now_utc=None if eff_live_intake else ts_utc,
                 )
             except ValueError:
                 continue
