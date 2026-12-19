@@ -1142,15 +1142,6 @@ def validate_clean_sota_harness(
     loopback_docker_agpl_slugs = {"grafana/loki", "grafana/tempo", "grafana/pyroscope"}
     reference_only_gpl_slugs = {"cvxgrp/cvxportfolio"}
 
-    try:
-        from packaging.licenses import (
-            InvalidLicenseExpression,
-            canonicalize_license_expression,
-        )
-    except ImportError:  # pragma: no cover
-        canonicalize_license_expression = None  # type: ignore[assignment]
-        InvalidLicenseExpression = ValueError  # type: ignore[assignment,misc]
-
     def _assert_spdx_tokens_allowed(
         raw_spdx: str,
         allowed: set[str],
@@ -1162,13 +1153,7 @@ def validate_clean_sota_harness(
             raise ValueError(f"SOTA_STARRED {context} {slug!r} has non-OSI SPDX {raw_spdx!r}")
         if cleaned == "Platform-OAuth-2.1" and "Platform-OAuth-2.1" in allowed:
             return
-        if canonicalize_license_expression is not None:
-            try:
-                cleaned = canonicalize_license_expression(cleaned)
-            except InvalidLicenseExpression as exc:
-                raise ValueError(
-                    f"SOTA_STARRED {context} {slug!r} has non-OSI SPDX {raw_spdx!r}"
-                ) from exc
+        # Note: packaging is transitive-only under deptry (DEP003); keep stdlib SPDX parsing.
         tokens = [
             t.strip()
             for t in re.split(r"\s+(?:OR|AND|WITH)\s+", cleaned.replace("(", " ").replace(")", " "))

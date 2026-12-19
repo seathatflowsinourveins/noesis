@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 56,
+    "total_adrs": 57,
     "counts_by_status": {
-      "accepted": 52,
+      "accepted": 53,
       "superseded": 4
     },
     "supersession_edges": [
@@ -229,6 +229,7 @@
         "ADR-0055",
         "ADR-0057",
         "ADR-0058",
+        "ADR-0059",
         "ADR-0060"
       ],
       "L1": [
@@ -279,6 +280,7 @@
         "ADR-0056",
         "ADR-0057",
         "ADR-0058",
+        "ADR-0059",
         "ADR-0060"
       ],
       "L11": [
@@ -454,6 +456,7 @@
         "ADR-0056",
         "ADR-0057",
         "ADR-0058",
+        "ADR-0059",
         "ADR-0060"
       ],
       "L7": [
@@ -480,6 +483,7 @@
         "ADR-0056",
         "ADR-0057",
         "ADR-0058",
+        "ADR-0059",
         "ADR-0060"
       ],
       "L8": [
@@ -495,6 +499,7 @@
         "ADR-0055",
         "ADR-0057",
         "ADR-0058",
+        "ADR-0059",
         "ADR-0060"
       ],
       "L9": [
@@ -521,12 +526,13 @@
         "ADR-0055",
         "ADR-0057",
         "ADR-0058",
+        "ADR-0059",
         "ADR-0060"
       ]
     },
-    "fitness_bound_accepted_ratio": "52/52",
+    "fitness_bound_accepted_ratio": "53/53",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "763aff35dabeb2004c3599763a38b61df6feadcdc91e454c9106124eb42e308e"
+    "corpus_sha256": "e1f5a67e8049c45f4d3cb400a941f10533fcd162acf6263a892de788dd2e8c7c"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -839,6 +845,7 @@
         "docs/adr/ADR-0056.md",
         "docs/adr/ADR-0057.md",
         "docs/adr/ADR-0058.md",
+        "docs/adr/ADR-0059.md",
         "docs/adr/ADR-0060.md"
       ]
     },
@@ -1324,6 +1331,7 @@
     "docs/adr/ADR-0056.md",
     "docs/adr/ADR-0057.md",
     "docs/adr/ADR-0058.md",
+    "docs/adr/ADR-0059.md",
     "docs/adr/ADR-0060.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
