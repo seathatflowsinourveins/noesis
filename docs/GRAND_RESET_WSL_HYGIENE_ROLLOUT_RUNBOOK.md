@@ -8,7 +8,7 @@
 > 1. **NEVER** stop, restart, edit, or unlock `tier0-live-supervisor.service` (`LIVE_EXECUTION_ENABLED=false`, `L06 KEEP_HARD_LOCKED`, `$HOME/tier0-live-releases/20261201T034403Z-d079b85d3ee8` or `current`) or mutate `$HOME/tier0-live-releases/current`.
 > 2. **NEVER** modify `src/tier0_sota/risk.py` (`ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847`).
 > 3. **NEVER** open Mac broker ports (`MAC_BROKER_PORTS=0`) or inspect/emit `.env*`, `age.txt`, secret `config.json`, or `live_account_tier1_telemetry_manifest.json` (never run under `set -x`).
-> 4. **Preconditions for Steps 3–5:** Wait for PRs `#524`, `#525`, `#526`, and `#535` to merge to `origin/main`. Execute inside a quiet window if `pyproject.toml` or `uv.lock` changed.
+> 4. **Preconditions for Steps 3–5:** Wait for PRs `#524`, `#525`, `#526`, and `#535` to merge to `origin/main`. Abort Step 3 if `pyproject.toml` or `uv.lock` changed (requires offline supervisor maintenance window).
 
 ## Pre-Flight (WSL Custody & Backup Initialization)
 ```bash
@@ -75,7 +75,7 @@ while IFS= read -r unit; do
   if grep -qE '(^|[[:space:]'"'"'"=/])tier0_sota\.openbb_backend(\.main:app)?([[:space:]'"'"'";]|$)' <<<"$unit_exec" && grep -qE -- '(--port(=|[[:space:]]+)16902\b|:16902\b)' <<<"$unit_exec" && [[ "$unit_pid" =~ ^[0-9]+$ ]] && test "$unit_pid" -gt 0 && grep -qE "pid=${unit_pid}([^0-9]|$)" <<<"$port_16902_ss"; then
     if grep -qE -- '(--port(=|[[:space:]]+)16900\b|:16900\b)' <<<"$unit_exec"; then exit 1; fi
     t_user="$(systemctl show -p User --value "$unit")"; t_wd="$(systemctl show -p WorkingDirectory --value "$unit")"
-    python3 -I -c 'import json,os,sys; pid=int(sys.argv[2]); raw=open(os.path.join("/proc",str(pid),"cmdline"),"rb").read().rstrip(b"\x00"); argv=[x.decode("utf-8") for x in raw.split(b"\x00")]; assert argv and argv[0]; print(json.dumps({"unit":sys.argv[1],"user":sys.argv[3],"wd":sys.argv[4],"argv":argv}))' "$unit" "$unit_pid" "$t_user" "$t_wd" >> "$BACKUP_DIR/transient_16902.jsonl"
+    python3 -I -c 'import json,os,sys; pid=int(sys.argv[2]); raw=open(os.path.join("/proc",str(pid),"cmdline"),"rb").read(); raw=raw[:-1] if raw.endswith(b"\x00") else raw; argv=[x.decode("utf-8") for x in raw.split(b"\x00")]; assert argv and argv[0]; print(json.dumps({"unit":sys.argv[1],"user":sys.argv[3],"wd":sys.argv[4],"argv":argv}))' "$unit" "$unit_pid" "$t_user" "$t_wd" >> "$BACKUP_DIR/transient_16902.jsonl"
     sudo systemctl stop "$unit"
   fi
 done < <(awk '{print $1}' <<<"$transient_list")
@@ -112,13 +112,9 @@ git -C "$HOME/noesis" merge-base --is-ancestor "$PRE_SHA" "$TARGET_SHA"; git -C 
 target_risk_sha="$(git -C "$HOME/noesis" show "${TARGET_SHA}:src/tier0_sota/risk.py" | sha256sum)"
 test "${target_risk_sha%% *}" = "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847"
 dep_diff="$(git -C "$HOME/noesis" diff --name-only "$PRE_SHA" "$TARGET_SHA" -- pyproject.toml uv.lock)"
-if [[ -n "$dep_diff" ]]; then
-  ps_out="$(ps -eo pid=,unit=,args=)"; venv_rc=0; venv_pids="$(awk '$2 != "tier0-live-supervisor.service"' <<<"$ps_out" | grep -E '(/[.]venv/|^[.]venv/|[n]oesis/[.]venv|[t]ier0_sota[.])' 2>&1)" || venv_rc=$?
-  if [[ "$venv_rc" -gt 1 || ( "$venv_rc" -eq 0 && -n "$venv_pids" ) || "${OWNER_APPROVED_UV_SYNC:-0}" != "1" ]]; then echo "ABORT: dep_diff requires quiet window (zero non-supervisor .venv/tier0_sota procs) & OWNER_APPROVED_UV_SYNC=1" >&2; exit 1; fi
-fi
+if [[ -n "$dep_diff" ]]; then echo "ABORT: pyproject.toml/uv.lock changed ($dep_diff) — refusing to mutate active .venv while live supervisor runs" >&2; exit 1; fi
 git -C "$HOME/noesis" merge --ff-only "$TARGET_SHA"; test "$(git -C "$HOME/noesis" rev-parse HEAD)" = "$TARGET_SHA"
-printf 'PRE_SHA=%q\nTARGET_SHA=%q\nRAN_UV_SYNC=%q\n' "$PRE_SHA" "$TARGET_SHA" "${dep_diff:+1}" > "$BACKUP_DIR/step3_state.env"
-if [[ -n "$dep_diff" ]]; then UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" uv --project "$HOME/noesis" sync --frozen; fi
+printf 'PRE_SHA=%q\nTARGET_SHA=%q\n' "$PRE_SHA" "$TARGET_SHA" > "$BACKUP_DIR/step3_state.env"
 printf '%s  %s\n' "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" "$HOME/noesis/src/tier0_sota/risk.py" | sha256sum -c -
 ```
 ### Rollback (WSL)
@@ -129,12 +125,9 @@ source "$BACKUP_DIR/step3_state.env"
 test "$(git -C "$HOME/noesis" symbolic-ref --quiet --short HEAD)" = "main"
 cur_dirty="$(git -C "$HOME/noesis" status --porcelain)"; test -z "$cur_dirty"
 test "$(git -C "$HOME/noesis" rev-parse HEAD)" = "$TARGET_SHA"
-if [[ "${RAN_UV_SYNC:-0}" == "1" ]]; then
-  ps_out="$(ps -eo pid=,unit=,args=)"; venv_rc=0; venv_pids="$(awk '$2 != "tier0-live-supervisor.service"' <<<"$ps_out" | grep -E '(/[.]venv/|^[.]venv/|[n]oesis/[.]venv|[t]ier0_sota[.])' 2>&1)" || venv_rc=$?
-  if [[ "$venv_rc" -gt 1 || ( "$venv_rc" -eq 0 && -n "$venv_pids" ) || "${OWNER_APPROVED_UV_SYNC:-0}" != "1" ]]; then echo "ABORT: rollback uv sync requires quiet window (zero non-supervisor .venv/tier0_sota procs) & OWNER_APPROVED_UV_SYNC=1" >&2; exit 1; fi
-fi
+dep_diff="$(git -C "$HOME/noesis" diff --name-only "$PRE_SHA" "$TARGET_SHA" -- pyproject.toml uv.lock)"
+if [[ -n "$dep_diff" ]]; then echo "ABORT: rollback crosses pyproject.toml/uv.lock ($dep_diff) — requires offline supervisor maintenance window" >&2; exit 1; fi
 git -C "$HOME/noesis" reset --hard "$PRE_SHA"
-if [[ "${RAN_UV_SYNC:-0}" == "1" ]]; then UV_PROJECT_ENVIRONMENT="$HOME/noesis/.venv" uv --project "$HOME/noesis" sync --frozen; fi
 ```
 ## Step 4: Converge OpenBB Backend (`127.0.0.1:16900`) on Repo-Tracked Unit
 ### Apply (WSL)
@@ -148,6 +141,7 @@ en_rc=0; en_before="$(systemctl is-enabled tier0-openbb-backend.service 2>&1)" |
 case "$en_rc:$en_before" in 0:enabled|0:enabled-runtime|1:disabled|0:static|0:indirect|0:generated|4:not-found) : ;; 0:alias|1:masked|1:masked-runtime|1:linked|1:linked-runtime) echo "ABORT: unsupported prior unit state ($load_state / $en_before)" >&2; exit 1 ;; *) echo "ABORT: invalid is-enabled ($en_rc:$en_before)" >&2; exit 1 ;; esac
 case "$load_state:$en_before" in loaded:enabled|loaded:enabled-runtime|loaded:disabled|loaded:static|loaded:indirect|loaded:generated|not-found:not-found) : ;; *) echo "ABORT: incompatible unit LoadState ($load_state:$en_before)" >&2; exit 1 ;; esac
 for p in /etc/systemd/system/tier0-openbb-backend.service /etc/systemd/system/tier0-openbb-backend.service.d; do if [[ -L "$p" || -e "$p" ]]; then sudo cp -a "$p" "$BACKUP_DIR/openbb-systemd/"; fi; done
+: > "$BACKUP_DIR/openbb_wants.jsonl"; for wdir in /etc/systemd/system /run/systemd/system; do for wl in "$wdir"/*.wants/tier0-openbb-backend.service; do if [[ -L "$wl" ]]; then python3 -I -c 'import json,os,sys; print(json.dumps({"link":sys.argv[1],"target":os.readlink(sys.argv[1])}))' "$wl" >> "$BACKUP_DIR/openbb_wants.jsonl"; fi; done; done
 if [[ "$frag_before" == "/etc/systemd/system/tier0-openbb-backend.service" ]]; then test -r "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service"; fi
 printf 'OPENBB_LOAD_STATE=%q\nOPENBB_FRAG_BEFORE=%q\nOPENBB_ACTIVE_BEFORE=%q\nOPENBB_ENABLED_BEFORE=%q\n' "$load_state" "$frag_before" "$active_before" "$en_before" > "$BACKUP_DIR/openbb_state.env"
 sudo rm -rf /etc/systemd/system/tier0-openbb-backend.service.d
@@ -166,11 +160,11 @@ obb_ready=0; obb_pid=""; ss_16900=""; obb_deadline=$((SECONDS + 30))
 while (( SECONDS < obb_deadline )); do
   if systemctl is-active --quiet tier0-openbb-backend.service; then
     obb_pid="$(systemctl show -p MainPID --value tier0-openbb-backend.service)"; ss_16900="$(sudo ss -H -ltnp 'src 127.0.0.1 and sport = :16900' 2>&1)"
-    if [[ "$obb_pid" =~ ^[0-9]+$ && "$obb_pid" -gt 0 ]] && grep -qE "pid=${obb_pid}([^0-9]|$)" <<<"$ss_16900"; then obb_ready=1; break; fi
+    if [[ "$obb_pid" =~ ^[0-9]+$ && "$obb_pid" -gt 0 ]] && grep -qE "pid=${obb_pid}([^0-9]|$)" <<<"$ss_16900"; then test "$SECONDS" -le "$obb_deadline"; obb_ready=1; break; fi
   elif systemctl is-failed --quiet tier0-openbb-backend.service; then echo "ABORT: tier0-openbb-backend.service failed" >&2; exit 1; fi
   sleep 1
 done
-test "$obb_ready" -eq 1
+test "$SECONDS" -le "$obb_deadline" -a "$obb_ready" -eq 1
 curl -fsS --noproxy '*' --retry 10 --retry-delay 1 --retry-connrefused --max-time 5 "http://127.0.0.1:16900/widgets.json" | jq -se 'length == 1 and (.[0] | type == "object" and (keys | length) >= 32)' > /dev/null
 if [[ -d "$HOME/sota-data/openbb-tier0-backend" ]]; then mv "$HOME/sota-data/openbb-tier0-backend" "$HOME/sota-data/openbb-tier0-backend.retired-${ROLLOUT_TS}"; fi
 ```
@@ -185,6 +179,7 @@ case "${OPENBB_LOAD_STATE:-}:${OPENBB_ENABLED_BEFORE:-}" in loaded:enabled|loade
 case "${OPENBB_ACTIVE_BEFORE:-}" in active|inactive|failed|activating|deactivating) : ;; *) echo "ABORT: invalid OPENBB_ACTIVE_BEFORE=${OPENBB_ACTIVE_BEFORE:-}" >&2; exit 1 ;; esac
 if [[ "${OPENBB_FRAG_BEFORE:-}" == "/etc/systemd/system/tier0-openbb-backend.service" ]]; then test -r "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service"; fi
 if [[ -d "$HOME/sota-data/openbb-tier0-backend.retired-${ROLLOUT_TS}" && ! -e "$HOME/sota-data/openbb-tier0-backend" ]]; then mv "$HOME/sota-data/openbb-tier0-backend.retired-${ROLLOUT_TS}" "$HOME/sota-data/openbb-tier0-backend"; fi
+for wdir in /etc/systemd/system /run/systemd/system; do for wl in "$wdir"/*.wants/tier0-openbb-backend.service; do if [[ -L "$wl" ]]; then sudo rm -f "$wl"; fi; done; done
 sudo rm -rf /etc/systemd/system/tier0-openbb-backend.service.d
 if [[ -d "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d" ]]; then sudo cp -a "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d" /etc/systemd/system/; fi
 if [[ "${OPENBB_FRAG_BEFORE:-}" == "/etc/systemd/system/tier0-openbb-backend.service" ]]; then
@@ -194,12 +189,14 @@ else
   if systemctl is-active --quiet tier0-openbb-backend.service; then sudo systemctl stop tier0-openbb-backend.service; fi
   sudo rm -f /etc/systemd/system/tier0-openbb-backend.service
 fi
+if [[ -s "$BACKUP_DIR/openbb_wants.jsonl" ]]; then while IFS= read -r wj; do [[ -n "$wj" ]] || continue; mapfile -d '' -t wm < <(python3 -I -c 'import json,sys; d=json.loads(sys.argv[1]); sys.stdout.buffer.write(d["link"].encode()+b"\0"+d["target"].encode()+b"\0")' "$wj"); sudo mkdir -p "$(dirname "${wm[0]}")"; sudo ln -snf "${wm[1]}" "${wm[0]}"; done < "$BACKUP_DIR/openbb_wants.jsonl"; fi
 sudo systemctl daemon-reload
 post_en_rc=0; post_en="$(systemctl is-enabled tier0-openbb-backend.service 2>&1)" || post_en_rc=$?
 case "$post_en_rc:$post_en" in 0:enabled|0:enabled-runtime|1:disabled|0:static|0:indirect|0:generated|4:not-found|1:masked|1:masked-runtime) : ;; *) echo "ABORT: post-reload is-enabled failed ($post_en_rc:$post_en)" >&2; exit 1 ;; esac
 if [[ "$OPENBB_ENABLED_BEFORE" != "enabled" && "$post_en" == "enabled" ]]; then sudo systemctl disable tier0-openbb-backend.service; fi
 case "$OPENBB_ENABLED_BEFORE" in enabled) sudo systemctl enable tier0-openbb-backend.service ;; enabled-runtime) sudo systemctl enable --runtime tier0-openbb-backend.service ;; disabled) sudo systemctl disable tier0-openbb-backend.service ;; masked) sudo systemctl mask tier0-openbb-backend.service ;; masked-runtime) sudo systemctl mask --runtime tier0-openbb-backend.service ;; static|indirect|generated|not-found) : ;; esac
 test "$(systemctl show -p LoadState --value tier0-openbb-backend.service)" = "$OPENBB_LOAD_STATE"
+test "$(systemctl show -p FragmentPath --value tier0-openbb-backend.service)" = "$OPENBB_FRAG_BEFORE"
 test "$(systemctl is-enabled tier0-openbb-backend.service 2>&1 || true)" = "$OPENBB_ENABLED_BEFORE"
 if [[ "$OPENBB_ACTIVE_BEFORE" == "active" ]]; then sudo systemctl restart tier0-openbb-backend.service; elif systemctl is-active --quiet tier0-openbb-backend.service; then sudo systemctl stop tier0-openbb-backend.service; fi
 ```
@@ -219,23 +216,25 @@ data_root="${TIER0_DATA_ROOT:-$HOME/sota-data}"
 sup_exec="$(systemctl show -p ExecStart --value tier0-live-supervisor.service)"
 live_data_root="$(sed -nE 's/.*TIER0_DATA_ROOT=([^[:space:];"]+).*/\1/p' <<<"$sup_exec")"; test -n "$live_data_root" -a -d "$live_data_root"
 check_manifest() {
-  local f="$1" expr="$2" ts_expr="${3:-[[.generated_at_utc, 300]]}" mode="${4:-0}" sha_file="${5:-}" exp_ts="${6:-}" raw_b64 ts_arr exp_sha got_sha
+  local f="$1" expr="$2" ts_expr="${3:-[[.generated_at_utc, 300]]}" mode="${4:-0}" sha_file="${5:-}" extra="${6:-}" raw_b64 ts_arr exp_sha got_sha
   test -f "$f"; test -s "$f"; raw_b64="$(base64 < "$f")"; got_sha="$(base64 -d <<<"$raw_b64" | sha256sum)"; CHECK_LAST_SHA="${got_sha%% *}"
   if [[ -n "$sha_file" ]]; then test "$(wc -l < "$sha_file")" -eq 1; exp_sha="$(awk 'NF>=2 && $2=="paper_farm_live_performance_manifest.json"{print $1}' "$sha_file")"; test -n "$exp_sha" -a "$CHECK_LAST_SHA" = "$exp_sha"; fi
   base64 -d <<<"$raw_b64" | jq -se "length == 1 and (.[0] | ($expr))" > /dev/null
   ts_arr="$(base64 -d <<<"$raw_b64" | jq -sce ".[0] | ($ts_expr)")"
-  base64 -d <<<"$raw_b64" | python3 -I -c 'from decimal import Decimal; import json, re, sys; from datetime import datetime, timezone; now=datetime.now(timezone.utc); doc=json.loads(sys.stdin.buffer.read().decode("utf-8")); pairs=json.loads(sys.argv[1]); mode=sys.argv[2]; exp_ts=sys.argv[3]; assert isinstance(doc, dict) and isinstance(pairs, list) and pairs and all(isinstance(s, str) and s==s.strip() and (dt:=datetime.fromisoformat(s)).tzinfo is not None and 0 <= (now-dt).total_seconds() < float(m) for s, m in pairs); assert not exp_ts or datetime.fromisoformat(doc["generated_at_utc"]) == datetime.fromisoformat(exp_ts); assert mode != "perf" or (isinstance(doc.get("summary"), dict) and type(doc["summary"].get("reconcile_faults_total")) is int and doc["summary"]["reconcile_faults_total"] == 0); assert mode != "frac0" or (type(doc.get("unprotected_shares_count")) is int and doc["unprotected_shares_count"] == 0 and isinstance((fq:=doc.get("fractional_unprotected_qty")), str) and fq==fq.strip() and "_" not in fq and not fq.startswith(("+", "-")) and Decimal(fq).is_finite() and Decimal(fq) == 0); sys.exit(0 if (mode != "ibkr" or (type(doc.get("worker_client_id")) is int and doc["worker_client_id"] > 0 and doc["worker_client_id"] != 97 and isinstance(doc.get("account_id"), str) and re.fullmatch(r"DU[A-Z0-9]{4,}", doc["account_id"], re.ASCII))) else 1)' "$ts_arr" "$mode" "$exp_ts"
+  base64 -d <<<"$raw_b64" | python3 -I -c 'from decimal import Decimal; import json, re, sys; from datetime import datetime, timezone; now=datetime.now(timezone.utc); doc=json.loads(sys.stdin.buffer.read().decode("utf-8")); pairs=json.loads(sys.argv[1]); mode=sys.argv[2]; extra=sys.argv[3]; assert isinstance(doc, dict) and isinstance(pairs, list) and pairs and all(isinstance(s, str) and s==s.strip() and (dt:=datetime.fromisoformat(s)).tzinfo is not None and 0 <= (now-dt).total_seconds() < float(m) for s, m in pairs); sh=lambda v: (type(v) is int and 0<=v<=10**12); qdec=lambda s: (Decimal(s) if isinstance(s,str) and s==s.strip() and "_" not in s and not s.startswith(("+","-")) and Decimal(s).is_finite() and Decimal(s)>=0 and Decimal(s)==Decimal(s).quantize(Decimal("1e-12")) else None); assert mode!="perf" or (isinstance(doc.get("summary"),dict) and sh(doc["summary"].get("reconcile_faults_total")) and doc["summary"]["reconcile_faults_total"]==0 and datetime.fromisoformat(doc["generated_at_utc"])==datetime.fromisoformat(extra) and isinstance((ib_id:=doc["summary"].get("ibkr_account_id")),str) and re.fullmatch(r"DU[A-Z0-9]{4,}",ib_id,re.ASCII) and (doc.get("per_lane",{}).get("IBKR_DU_4002",{}).get("account_id") in (None,ib_id))); assert mode!="live_perf" or (sh(doc.get("unprotected_shares_count")) and doc["unprotected_shares_count"]==0); assert mode!="frac0" or (isinstance((tbl:=doc.get("share_protection_table")),list) and all(isinstance(r,dict) for r in tbl) and all((k not in doc and k!="unprotected_shares_count") or (sh(doc.get(k)) and all(sh(r.get(f)) for r in tbl) and doc[k]==sum(r[f] for r in tbl)) for k,f in (("unprotected_shares_count","unprotected_shares_count"),("position_shares_total","whole_shares"),("natively_protected_shares","natively_protected_shares"),("synthetically_supervised_shares","synthetically_supervised_shares"))) and doc["unprotected_shares_count"]==0 and qdec(doc.get("fractional_unprotected_qty"))==0 and all(qdec(r.get("fractional_unprotected_qty")) is not None for r in tbl) and sum(qdec(r.get("fractional_unprotected_qty")) for r in tbl)==0); assert mode!="ibkr" or (sh(doc.get("unprotected_shares_count")) and doc["unprotected_shares_count"]==0 and sh(doc.get("enforceable_managed_covered_shares")) and ("native_covered_shares" not in doc or sh(doc.get("native_covered_shares"))) and type(doc.get("worker_client_id")) is int and doc["worker_client_id"]>0 and doc["worker_client_id"]!=97 and isinstance(doc.get("account_id"),str) and re.fullmatch(r"DU[A-Z0-9]{4,}",doc["account_id"],re.ASCII) and doc["account_id"]==extra)' "$ts_arr" "$mode" "$extra"
   if [[ "$mode" == "guard" ]]; then CHECK_LAST_PAPER_TS="$(base64 -d <<<"$raw_b64" | jq -r '.guard_run.attempts[-1].paper_generated_at_utc')"; test -n "$CHECK_LAST_PAPER_TS"; fi
+  if [[ "$mode" == "perf" ]]; then CHECK_LAST_IBKR_ACCT="$(base64 -d <<<"$raw_b64" | jq -r '.summary.ibkr_account_id')"; test -n "$CHECK_LAST_IBKR_ACCT"; fi
 }
 check_manifest "$data_root/manifests/workstation_preflight_resume_manifest.json" '.verdict == "PASS" and .passed == true and .gates_passed == 17 and .gates_total == 17 and .portals_healthy == 15 and .portals_total == 15 and .paper_only == true and .live_execution_enabled == false and .gates.paper_farm_preflight.ok == true and (.gates.paper_farm_preflight.detail | type == "string" and contains("reconcile_health=ok") and contains("paper_live_deployed=true")) and (.guard_run.attempts[-1] | .paper_ok == true and (.paper_generated_at_utc | type == "string" and length > 0))' '[[.generated_at_utc, 300]]' "guard"
 guard_sha="$CHECK_LAST_SHA"; guard_paper_ts="$CHECK_LAST_PAPER_TS"
 check_manifest "$data_root/manifests/paper_farm_live_performance_manifest.json" '.paper_only == true and .live_execution_enabled == false and .paper_live_deployed == true and (.paper_live_deployed_blockers | type == "array" and length == 0) and (.summary.reconcile_faults_total | type == "number" and . == 0) and .per_lane.ALPACA_PA1.inventory_parity_ok == true and .per_lane.ALPACA_PA1.reconcile_faults == 0 and .per_lane.ALPACA_PA1.reconcile_parked_fills_count == 0 and .per_lane.ALPACA_PA2.inventory_parity_ok == true and .per_lane.ALPACA_PA2.reconcile_faults == 0 and .per_lane.ALPACA_PA2.reconcile_parked_fills_count == 0 and .per_lane.ALPACA_PA3.inventory_parity_ok == true and .per_lane.ALPACA_PA3.reconcile_faults == 0 and .per_lane.ALPACA_PA3.reconcile_parked_fills_count == 0' '[[.generated_at_utc, 300]]' "perf" "$data_root/manifests/paper_farm_live_performance_manifest.json.sha256" "$guard_paper_ts"
+ibkr_perf_acct="$CHECK_LAST_IBKR_ACCT"
 if [[ -n "${BACKUP_DIR:-}" && -d "${BACKUP_DIR:-}" ]]; then printf '%s  paper_farm_live_performance_manifest.json  guard_sha=%s  paper_generated_at_utc=%s\n' "$CHECK_LAST_SHA" "$guard_sha" "$guard_paper_ts" > "$BACKUP_DIR/guard_perf_binding.sha256"; fi
 check_manifest "$data_root/manifests/alpaca_pa1_live_automation_status.json" '.paper_only == true and .live_execution_enabled == false and .inventory_parity_ok == true and .reconcile_faults == 0 and .reconcile_parked_fills_count == 0'
-check_manifest "$live_data_root/manifests/live_lane_performance_manifest.json" '.paper_only == false and .live_execution_enabled == false and .all_shares_protected == true and .unprotected_shares_count == 0'
+check_manifest "$data_root/manifests/live_lane_performance_manifest.json" '.paper_only == false and .live_execution_enabled == false and .all_shares_protected == true and .unprotected_shares_count == 0' '[[.generated_at_utc, 300]]' "live_perf"
 check_manifest "$live_data_root/live/manifests/lossless_coverage_manifest.json" '.schema_version == "tier0.lossless-coverage.v1" and .environment == "LIVE" and .paper_only == false and .live_execution_enabled == false and .all_shares_protected == true and .complete == true and .unprotected_shares_count == 0 and (.accounts_not_read | type == "array" and length == 0) and (.orders_unreadable_accounts | type == "array" and length == 0) and (.entry_hold_positions | type == "array" and length == 0) and (.rate_budget | type == "object" and (keys | sort) == ["ALPACA_LIVE1"])' '[[.generated_at_utc, 5]]' "frac0"
 check_manifest "$data_root/manifests/lossless_coverage_manifest.json" '.schema_version == "tier0.lossless-coverage.v1" and .environment == "PAPER" and .paper_only == true and .live_execution_enabled == false and .all_shares_protected == true and .complete == true and .unprotected_shares_count == 0 and (.accounts_not_read | type == "array" and length == 0) and (.orders_unreadable_accounts | type == "array" and length == 0) and (.entry_hold_positions | type == "array" and length == 0) and (.rate_budget | type == "object" and (keys | sort) == ["ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3"])' '[[.generated_at_utc, 5]]' "frac0"
-check_manifest "$data_root/manifests/ibkr_du_4002_live_automation_status.json" '.paper_only == true and .live_execution_enabled == false and .endpoint == "ibkr://127.0.0.1:4002" and .ready == true and .tcp_reachable == true and .worker_active == true and .native_submitter_wired == true and .submitter_telemetry_copied == false and .last_read_fault == null and .entitlement_fault == false and .reconnecting == false and .unprotected_shares_count == 0 and (.enforceable_managed_covered_shares == 0 or (.synthetic_supervisor_armed == true and .synthetic_exit_route_verified == true)) and (.synthetic_supervisor_armed == false or .synthetic_exit_route_verified == true)' '[[.generated_at_utc, 300], [.worker_heartbeat_utc, 90], [.unprotected_shares_count_at_utc, 300], [(if .synthetic_supervisor_armed then .synthetic_supervisor_heartbeat_utc else .worker_heartbeat_utc end), 90]]' "ibkr"
+check_manifest "$data_root/manifests/ibkr_du_4002_live_automation_status.json" '.paper_only == true and .live_execution_enabled == false and .account_alias == "IBKR_DU_4002" and .endpoint == "ibkr://127.0.0.1:4002" and .ready == true and .tcp_reachable == true and .worker_active == true and .native_submitter_wired == true and .submitter_telemetry_copied == false and .last_read_fault == null and .entitlement_fault == false and .reconnecting == false and .unprotected_shares_count == 0 and (.enforceable_managed_covered_shares == 0 or (.synthetic_supervisor_armed == true and .synthetic_exit_route_verified == true)) and (.synthetic_supervisor_armed == false or .synthetic_exit_route_verified == true)' '[[.generated_at_utc, 300], [.worker_heartbeat_utc, 90], [.unprotected_shares_count_at_utc, 300], [(if .synthetic_supervisor_armed then .synthetic_supervisor_heartbeat_utc else .worker_heartbeat_utc end), 90]]' "ibkr" "" "$ibkr_perf_acct"
 systemctl is-active --quiet tier0-live-supervisor.service
 sup_pid="$(systemctl show -p MainPID --value tier0-live-supervisor.service)"; expected_pid="$(cat "$BACKUP_DIR/supervisor_mainpid.txt")"; expected_rel="$(cat "$BACKUP_DIR/live_release_current.txt")"
 test -n "$expected_pid" -a -n "$expected_rel"; [[ "$sup_pid" =~ ^[0-9]+$ && "$sup_pid" -gt 0 ]]; test "$sup_pid" = "$expected_pid"
