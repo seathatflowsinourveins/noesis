@@ -531,6 +531,12 @@ jobs:
             caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0 \
             caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 
+      - name: Hidden-file AST safety rules (--no-ignore hidden)
+        run: >-
+          uv run --no-sync ast-grep scan --config sgconfig.yml
+          --filter '^(?:no-live-execution-enabled-|no-claude-|no-banned-wrapper-)'
+          --no-ignore hidden --threads 4
+
       # Keep optional dependencies out of the ten duration-tracked default shards.
       - name: Credential-free workflow and governance contracts
         shell: bash

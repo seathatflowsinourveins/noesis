@@ -786,25 +786,21 @@ def _run_declarative_ast_grep_safety(
             )
         )
         return {"ran": False, "hits": -1, "missing": missing}
-    proc = subprocess.run(  # noqa: S603
-        [
-            ag_bin,
-            "scan",
-            "--config",
-            str(sg_cfg),
-            "--filter",
-            "^no-live-execution-enabled-",
-            "--no-ignore",
-            "hidden",
-            "--threads",
-            "4",
-            "--json=compact",
-            str(repo_root),
-        ],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    cmd = [
+        ag_bin,
+        "scan",
+        "--config",
+        str(sg_cfg),
+        "--filter",
+        "^(?:no-live-execution-enabled-|no-claude-|no-banned-wrapper-)",
+        "--no-ignore",
+        "hidden",
+        "--threads",
+        "4",
+        "--json=compact",
+        str(repo_root),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
     if proc.returncode not in (0, 1) or (proc.returncode == 1 and not proc.stdout.strip()):
         findings.append(
             Finding(
@@ -840,16 +836,19 @@ def _run_declarative_ast_grep_safety(
             rel_p = Path(raw_file).as_posix()
         if _is_secret_path(rel_p):
             continue
+        rule_id = str(hit.get("ruleId") or "")
+        is_live = rule_id.startswith("no-live-execution-enabled-")
+        code = "live_execution_enabled_violation" if is_live else "cli_native_safety_violation"
         line_no = int(hit.get("range", {}).get("start", {}).get("line", 0)) + 1
         findings.append(
             Finding(
                 check="review_and_safety_invariants",
-                code="live_execution_enabled_violation",
+                code=code,
                 severity="P0",
                 path=rel_p,
                 line=line_no,
-                detail=f"ast-grep rule {hit.get('ruleId')!r}: {hit.get('message', '')}",
-                evidence={"rule_id": hit.get("ruleId")},
+                detail=f"ast-grep rule {rule_id!r}: {hit.get('message', '')}",
+                evidence={"rule_id": rule_id},
             )
         )
     return {"ran": True, "hits": len(hits)}
