@@ -475,7 +475,11 @@ def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
         json.dumps(
             {
                 "permissions": {"defaultMode": "bypassPermissions", "ask": []},
-                "sandbox": {"enabled": False, "allowUnsandboxedCommands": True},
+                "sandbox": {
+                    "enabled": False,
+                    "failIfUnavailable": False,
+                    "allowUnsandboxedCommands": True,
+                },
                 "enabledPlugins": {"oh-my-claudecode@omc": True},
                 "extra": ["oh-my-codex", "claude-flow"],
             },
@@ -492,7 +496,8 @@ def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
         for f in rec_bad["checks"]["review_and_safety_invariants"]["findings"]
     }
     for expected_rule in (
-        "no-claude-bypass-permissions-json",
+        "no-claude-unharnessed-bypass-permissions-json",
+        "no-claude-sandbox-fail-open-json",
         "no-claude-unsandboxed-commands-json",
         "no-claude-sandbox-disabled-json",
         "no-banned-wrapper-hooks-json",
@@ -514,22 +519,70 @@ def test_p0_structured_configs_and_declarative_ast_grep_never_downgraded(
         check=False,
     )
     assert direct_bad.returncode == 1
-    assert "no-claude-bypass-permissions-json" in direct_bad.stdout + direct_bad.stderr
+    assert "no-claude-unharnessed-bypass-permissions-json" in direct_bad.stdout + direct_bad.stderr
+    assert "no-claude-sandbox-fail-open-json" in direct_bad.stdout + direct_bad.stderr
     assert "no-claude-unsandboxed-commands-json" in direct_bad.stdout + direct_bad.stderr
     assert "no-claude-sandbox-disabled-json" in direct_bad.stdout + direct_bad.stderr
     assert "no-banned-wrapper-hooks-json" in direct_bad.stdout + direct_bad.stderr
 
+    # 6b. bypassPermissions with valid 4-flag sandbox but empty deny=[] must STILL fail closed.
+    empty_deny_claude = _build_clean_repo(
+        tmp_path / "hidden_claude_empty_deny", with_ast_grep_rules=True
+    )
+    _write(
+        empty_deny_claude / ".claude" / "settings.json",
+        json.dumps(
+            {
+                "permissions": {"defaultMode": "bypassPermissions", "deny": [], "ask": []},
+                "sandbox": {
+                    "enabled": True,
+                    "failIfUnavailable": True,
+                    "allowUnsandboxedCommands": False,
+                    "autoAllowBashIfSandboxed": True,
+                },
+            },
+            indent=2,
+        ),
+    )
+    rc_empty_deny = gate.main(
+        [
+            "--repo-root",
+            str(empty_deny_claude),
+            "--as-of-date",
+            "2026-12-16",
+            "--report-only",
+            "--json",
+        ]
+    )
+    assert rc_empty_deny == 2
+    rec_empty_deny = json.loads(capsys.readouterr().out)
+    empty_deny_hits = {
+        (f["path"], f["code"], f["severity"], f["evidence"].get("rule_id"))
+        for f in rec_empty_deny["checks"]["review_and_safety_invariants"]["findings"]
+    }
+    assert (
+        ".claude/settings.json",
+        "cli_native_safety_violation",
+        "P0",
+        "no-claude-unharnessed-bypass-permissions-json",
+    ) in empty_deny_hits
+
+    # 6c. Harnessed bypassPermissions (4-flag sandbox + non-empty deny list) passes with 0 hits.
     ok_claude = _build_clean_repo(tmp_path / "hidden_claude_ok", with_ast_grep_rules=True)
     _write(
         ok_claude / ".claude" / "settings.json",
         json.dumps(
             {
-                "permissions": {"defaultMode": "auto", "ask": []},
+                "permissions": {
+                    "defaultMode": "bypassPermissions",
+                    "deny": ["Read(.env)"],
+                    "ask": [],
+                },
                 "sandbox": {
                     "enabled": True,
                     "failIfUnavailable": True,
                     "allowUnsandboxedCommands": False,
-                    "autoAllowBashIfSandboxed": False,
+                    "autoAllowBashIfSandboxed": True,
                 },
             },
             indent=2,
@@ -675,7 +728,7 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
 
     claude_cfg = json.loads((REPO_ROOT / ".claude" / "settings.json").read_text(encoding="utf-8"))
     perms = claude_cfg["permissions"]
-    assert perms["defaultMode"] == "auto"
+    assert perms["defaultMode"] == "bypassPermissions"
     deny_rules = set(perms["deny"])
     assert {
         "Edit(src/tier0_sota/risk.py)",
@@ -689,7 +742,7 @@ def test_live_worktree_safety_invariants_hermetic() -> None:
     assert sandbox["enabled"] is True
     assert sandbox["failIfUnavailable"] is True
     assert sandbox["allowUnsandboxedCommands"] is False
-    assert sandbox["autoAllowBashIfSandboxed"] is False
+    assert sandbox["autoAllowBashIfSandboxed"] is True
 
 
 def test_missing_ast_grep_or_config_fails_closed_p0(

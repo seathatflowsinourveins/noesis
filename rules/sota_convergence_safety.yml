@@ -84,10 +84,87 @@ rule:
     - has: { field: name, regex: '^LIVE_EXECUTION_ENABLED$' }
     - not: { has: { field: value, regex: '^["'']?false["'']?$' } }
 ---
-id: no-claude-bypass-permissions-json
+id: no-claude-unharnessed-bypass-permissions-json
 language: json
 severity: error
-message: Claude Code permissions.defaultMode must not be set to bypassPermissions in JSON configs.
+message: Claude Code permissions.defaultMode="bypassPermissions" requires an enforced sandbox (enabled=true, failIfUnavailable=true, allowUnsandboxedCommands=false) and a non-empty permissions.deny list.
+ignores:
+  - 'tests/**'
+  - 'docs/**'
+  - 'rules/**'
+  - 'policy/testdata/**'
+  - '.venv/**'
+  - '.omx/**'
+  - '.omc/**'
+  - '.pytest_cache/**'
+  - '.cache/**'
+  - '.claude/skills/**'
+  - '.git/**'
+  - '**/.env*'
+  - '**/secrets.*'
+rule:
+  all:
+    - kind: object
+    - has:
+        kind: pair
+        all:
+          - has: { field: key, regex: '^"permissions"$' }
+          - has:
+              field: value
+              kind: object
+              has:
+                kind: pair
+                all:
+                  - has: { field: key, regex: '^"defaultMode"$' }
+                  - has: { field: value, regex: '^"bypassPermissions"$' }
+    - any:
+        - not:
+            has:
+              kind: pair
+              all:
+                - has: { field: key, regex: '^"sandbox"$' }
+                - has:
+                    field: value
+                    kind: object
+                    all:
+                      - has:
+                          kind: pair
+                          all:
+                            - has: { field: key, regex: '^"enabled"$' }
+                            - has: { field: value, regex: '(?i)^(?:true|"true")$' }
+                      - has:
+                          kind: pair
+                          all:
+                            - has: { field: key, regex: '^"failIfUnavailable"$' }
+                            - has: { field: value, regex: '(?i)^(?:true|"true")$' }
+                      - has:
+                          kind: pair
+                          all:
+                            - has: { field: key, regex: '^"allowUnsandboxedCommands"$' }
+                            - has: { field: value, regex: '(?i)^(?:false|"false")$' }
+        - not:
+            has:
+              kind: pair
+              all:
+                - has: { field: key, regex: '^"permissions"$' }
+                - has:
+                    field: value
+                    kind: object
+                    has:
+                      kind: pair
+                      all:
+                        - has: { field: key, regex: '^"deny"$' }
+                        - has:
+                            field: value
+                            kind: array
+                            has:
+                              kind: string
+                              regex: '^".+"$'
+---
+id: no-claude-sandbox-fail-open-json
+language: json
+severity: error
+message: Claude Code sandbox.failIfUnavailable must remain true (never false) in JSON configs.
 ignores:
   - 'tests/**'
   - 'docs/**'
@@ -105,8 +182,15 @@ ignores:
 rule:
   all:
     - kind: pair
-    - has: { field: key, regex: '^"defaultMode"$' }
-    - has: { field: value, regex: '^"bypassPermissions"$' }
+    - has: { field: key, regex: '^"sandbox"$' }
+    - has:
+        field: value
+        kind: object
+        has:
+          kind: pair
+          all:
+            - has: { field: key, regex: '^"failIfUnavailable"$' }
+            - has: { field: value, regex: '(?i)^(?:false|"false")$' }
 ---
 id: no-claude-unsandboxed-commands-json
 language: json

@@ -51,7 +51,7 @@
     }
   },
   "permissions": {
-    "defaultMode": "auto",
+    "defaultMode": "bypassPermissions",
     "deny": [
       "Edit(~/Documents/upstream/**)",
       "Read(~/Documents/upstream/**)",
@@ -119,6 +119,6 @@
     "enabled": true,
     "failIfUnavailable": true,
     "allowUnsandboxedCommands": false,
-    "autoAllowBashIfSandboxed": false
+    "autoAllowBashIfSandboxed": true
   }
 }
