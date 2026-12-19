@@ -3,33 +3,98 @@
 import json
 from pathlib import Path
 
+import jsonschema
 import pytest
+from jsonschema import Draft202012Validator, FormatChecker
 
 from tier0_sota.tv import publisher as p
 
+GOVERNED_MODELS = [
+    ("live_meta_trend_manifest.v1.schema.json", p.MetaManifest),
+    ("tv_alert_publication.v1.schema.json", p.AlertManifest),
+    ("tv_watchlist_sync_payload.v2.schema.json", p.DisplayPayload),
+    ("tv_publication_receipt.v1.schema.json", p.PublicationReceipt),
+    ("tv_subminute_alert_receipt.v1.schema.json", p.SubMinuteAlertReceipt),
+]
 
-def _shapes(root):
-    shapes = {}
+FIXTURE_CASES = [
+    ("live_meta_trend_manifest.v1.schema.json", "meta", "rows", "not-an-array"),
+    ("tv_alert_publication.v1.schema.json", "alert", "alerts", "not-an-array"),
+    ("tv_watchlist_sync_payload.v2.schema.json", "display", "sections", "not-an-array"),
+    ("tv_publication_receipt.v1.schema.json", "receipt", "byte_length", "not-an-integer"),
+]
 
-    def visit(node, path):
+
+def _load_schema(filename: str) -> dict:
+    return json.loads(Path(p.__file__).with_name(filename).read_bytes())
+
+
+def _fixture_payloads() -> dict[str, dict]:
+    from tests.test_tv_publisher_previews import _fixture
+
+    frame = _fixture()
+    stamp = frame.publisher_clock.wall_utc
+    meta_doc = p.MetaManifest.model_validate(p._meta_document(frame)).model_dump(
+        by_alias=True, mode="json"
+    )
+    with p.duckdb.connect(":memory:") as db:
+        db.execute(p.LEDGER_SCHEMA)
+        alert_doc = p.AlertManifest.model_validate(
+            p._alert_document(db, frame, frame, stamp)
+        ).model_dump(by_alias=True, mode="json")
+    projected = p.build_sections(
+        meta_doc["rows"],
+        frame.darkpool_symbols,
+        disarmed=frame.disarmed,
+        source_available=frame.source.unavailable_reason is None,
+    )
+    display_doc = p.build_display_payload(
+        projected,
+        p.DisplayPublication(
+            output=p.PAYLOAD_FILE,
+            published_at_utc=stamp,
+            publisher_code_digest=frame.publisher_digest,
+        ),
+        p.SourceIdentity.model_validate(
+            frame.source.model_dump(include=set(p.SourceIdentity.model_fields))
+        ),
+    ).model_dump(by_alias=True, mode="json")
+    proof = p._receipt_context(frame.proof(p.META_FILE, None, None), p._json_bytes(meta_doc))
+    proof.update(
+        confirmed_at_utc=stamp,
+        confirmed_by="SAME_TICK",
+        readback_sha256=proof["document_sha256"],
+    )
+    receipt_doc = p._pinned_receipt(proof).model_dump(by_alias=True, mode="json")
+    return {
+        "meta": meta_doc,
+        "alert": alert_doc,
+        "display": display_doc,
+        "receipt": receipt_doc,
+    }
+
+
+def _shapes(root: dict) -> dict[str, set[str]]:
+    shapes: dict[str, set[str]] = {}
+    json_types = {
+        str: "string",
+        int: "integer",
+        bool: "boolean",
+        float: "number",
+        type(None): "null",
+    }
+
+    def visit(node: object, path: str) -> None:
         if not isinstance(node, dict):
             return
         if "$ref" in node:
             visit(root["$defs"][node["$ref"].split("/")[-1]], path)
             return
-        alternatives = node.get("anyOf", node.get("oneOf", ()))
-        for child in alternatives:
+        for child in node.get("anyOf", node.get("oneOf", ())):
             visit(child, path)
         declared = node.get("type", [])
         types = {declared} if isinstance(declared, str) else set(declared)
         if not types:
-            json_types = {
-                str: "string",
-                int: "integer",
-                bool: "boolean",
-                float: "number",
-                type(None): "null",
-            }
             for value in [node["const"]] if "const" in node else node.get("enum", []):
                 types.add(json_types[type(value)])
         if types:
@@ -49,19 +114,44 @@ def _shapes(root):
     return shapes
 
 
-@pytest.mark.parametrize(
-    ("filename", "model"),
-    [
-        ("live_meta_trend_manifest.v1.schema.json", p.MetaManifest),
-        ("tv_alert_publication.v1.schema.json", p.AlertManifest),
-        ("tv_watchlist_sync_payload.v2.schema.json", p.DisplayPayload),
-        ("tv_publication_receipt.v1.schema.json", p.PublicationReceipt),
-    ],
-)
-def test_governed_field_names_types_and_nullability(filename, model):
-    expected = _shapes(json.loads(Path(p.__file__).with_name(filename).read_bytes()))
-    actual = _shapes(model.model_json_schema())
-    assert actual == expected
+@pytest.mark.parametrize(("filename", "model"), GOVERNED_MODELS)
+def test_governed_schemas_are_valid_draft_2020_12_with_model_parity(filename, model):
+    schema = _load_schema(filename)
+    Draft202012Validator.check_schema(schema)
+    model_schema = model.model_json_schema()
+    assert set(model_schema["properties"]) == set(schema["properties"])
+    assert set(model_schema.get("required", ())) == set(schema.get("required", ()))
+    assert _shapes(model_schema) == _shapes(schema)
+
+
+def test_nested_nullability_drift_is_rejected_by_shape_parity():
+    schema = _load_schema("tv_publication_receipt.v1.schema.json")
+    model_schema = p.PublicationReceipt.model_json_schema()
+    model_schema["$defs"]["ProducerClock"]["properties"]["generated_at_utc"] = {
+        "type": ["string", "null"]
+    }
+    expected = _shapes(schema)
+    actual = _shapes(model_schema)
+    assert actual != expected
+    assert expected["$.producer_clock.generated_at_utc"] == {"string"}
+    assert actual["$.producer_clock.generated_at_utc"] == {"string", "null"}
+
+
+@pytest.mark.parametrize(("filename", "payload_key", "bad_field", "bad_value"), FIXTURE_CASES)
+def test_fixture_payloads_validate_and_fail_closed_under_jsonschema(
+    filename, payload_key, bad_field, bad_value
+):
+    schema = _load_schema(filename)
+    validator = Draft202012Validator(schema, format_checker=FormatChecker())
+    doc = _fixture_payloads()[payload_key]
+
+    validator.validate(doc)
+
+    with pytest.raises(jsonschema.ValidationError, match="Additional properties are not allowed"):
+        validator.validate({**doc, "unexpected_extra_field": True})
+
+    with pytest.raises(jsonschema.ValidationError, match="is not of type"):
+        validator.validate({**doc, bad_field: bad_value})
 
 
 @pytest.mark.parametrize(
