@@ -72,6 +72,7 @@ nav = [
   { "ADR-0056: Post-Alert, SIP Collared-Stop, CPCV PBO+DSR, JEV Shadow & :12736 SSOT" = "adr/ADR-0056.md" },
   { "ADR-0057: 4-Provider Banked-API, AST Tier-S Review, 6-Lane Verifier & Item 1220" = "adr/ADR-0057.md" },
   { "ADR-0058: Full SOTA Landscape Saturation Seal (TV Pine v6, Zero-CDP, EdgarTools PIT, CI Gate & Agentic Loops)" = "adr/ADR-0058.md" },
+  { "ADR-0060: Grand Reset Dec 2026 Full-Landscape SOTA Convergence Seal (4-Repo OSI Stack & Watches)" = "adr/ADR-0060.md" },
 ]
 
 [project.theme]

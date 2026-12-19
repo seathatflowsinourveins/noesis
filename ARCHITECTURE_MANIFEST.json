@@ -178,9 +178,9 @@
   ],
   "adr_graph": {
     "schema_version": "tier0.adr-graph.v1",
-    "total_adrs": 55,
+    "total_adrs": 56,
     "counts_by_status": {
-      "accepted": 51,
+      "accepted": 52,
       "superseded": 4
     },
     "supersession_edges": [
@@ -228,7 +228,8 @@
         "ADR-0049",
         "ADR-0055",
         "ADR-0057",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0060"
       ],
       "L1": [
         "ADR-0001",
@@ -250,7 +251,8 @@
         "ADR-0054",
         "ADR-0055",
         "ADR-0056",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0060"
       ],
       "L10": [
         "ADR-0001",
@@ -276,7 +278,8 @@
         "ADR-0055",
         "ADR-0056",
         "ADR-0057",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0060"
       ],
       "L11": [
         "ADR-0001",
@@ -333,7 +336,8 @@
         "ADR-0048",
         "ADR-0055",
         "ADR-0056",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0060"
       ],
       "L3": [
         "ADR-0001",
@@ -355,7 +359,8 @@
         "ADR-0048",
         "ADR-0055",
         "ADR-0056",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0060"
       ],
       "L4": [
         "ADR-0001",
@@ -389,7 +394,8 @@
         "ADR-0054",
         "ADR-0055",
         "ADR-0056",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0060"
       ],
       "L5": [
         "ADR-0001",
@@ -419,7 +425,8 @@
         "ADR-0054",
         "ADR-0055",
         "ADR-0056",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0060"
       ],
       "L6": [
         "ADR-0001",
@@ -446,7 +453,8 @@
         "ADR-0055",
         "ADR-0056",
         "ADR-0057",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0060"
       ],
       "L7": [
         "ADR-0001",
@@ -471,7 +479,8 @@
         "ADR-0055",
         "ADR-0056",
         "ADR-0057",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0060"
       ],
       "L8": [
         "ADR-0001",
@@ -485,7 +494,8 @@
         "ADR-0054",
         "ADR-0055",
         "ADR-0057",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0060"
       ],
       "L9": [
         "ADR-0001",
@@ -510,12 +520,13 @@
         "ADR-0054",
         "ADR-0055",
         "ADR-0057",
-        "ADR-0058"
+        "ADR-0058",
+        "ADR-0060"
       ]
     },
-    "fitness_bound_accepted_ratio": "51/51",
+    "fitness_bound_accepted_ratio": "52/52",
     "catalog_and_zensical_in_sync": true,
-    "corpus_sha256": "6f0245bb2447adcad405ae855d5c9ab17d10ee9eb0291ffb022837f4192a0de8"
+    "corpus_sha256": "c357ec83dce708ef1ea779d6c669021b935e190cc6fac1769cc7d78ab1164c28"
   },
   "clean_sota_harness": {
     "ok": true,
@@ -827,7 +838,8 @@
         "docs/adr/ADR-0055.md",
         "docs/adr/ADR-0056.md",
         "docs/adr/ADR-0057.md",
-        "docs/adr/ADR-0058.md"
+        "docs/adr/ADR-0058.md",
+        "docs/adr/ADR-0060.md"
       ]
     },
     "L7": {
@@ -1312,6 +1324,7 @@
     "docs/adr/ADR-0056.md",
     "docs/adr/ADR-0057.md",
     "docs/adr/ADR-0058.md",
+    "docs/adr/ADR-0060.md",
     "docs/adr/CATALOG.md",
     "docs/catalyst_schedule.md",
     "docs/evidence/prewall-early-entry/data_wall_receipt.json",
