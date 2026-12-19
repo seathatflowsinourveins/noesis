@@ -1191,7 +1191,8 @@ def validate_clean_sota_harness(
     audit_doc = starred.get("dec2026_grand_reset_adr0060_audit", {})
     spdx_excluded_slugs = set(up_fw)
     for entry in starred.get("rejected_frontier_candidates", []):
-        if "excluded_spdx" in str(entry.get("decision", "")):
+        decision = str(entry.get("decision", ""))
+        if "excluded_spdx" in decision or decision == "deferred_missing_first_party_license":
             slug = str(entry.get("slug", "")).strip()
             if slug:
                 spdx_excluded_slugs.add(slug)
@@ -1219,8 +1220,16 @@ def validate_clean_sota_harness(
         "PSF-2.0",
         "NCSA",
         "Zlib",
-        "MIT OR Apache-2.0",
     }
+    weak_copyleft_spdx = {
+        "LGPL-2.1",
+        "LGPL-2.1-only",
+        "LGPL-3.0",
+        "LGPL-3.0-only",
+        "LGPL-3.0-or-later",
+    }
+    loopback_docker_agpl_slugs = {"grafana/loki", "grafana/tempo", "grafana/pyroscope"}
+    reference_only_gpl_slugs = {"cvxgrp/cvxportfolio"}
 
     def _assert_slug_not_firewalled(raw_slug: str, context: str) -> None:
         pkg = raw_slug.split("/", 1)[-1]
@@ -1233,18 +1242,91 @@ def validate_clean_sota_harness(
             if token in fw_tokens:
                 raise ValueError(f"SOTA_STARRED {context} includes firewalled {raw_slug!r}")
 
+    def _assert_spdx_tokens_allowed(
+        raw_spdx: str,
+        allowed: set[str],
+        context: str,
+        slug: str,
+    ) -> None:
+        tokens = [t.strip() for t in re.split(r"\s+(?:OR|AND)\s+", raw_spdx.strip()) if t.strip()]
+        if not tokens or any(tok not in allowed for tok in tokens):
+            raise ValueError(f"SOTA_STARRED {context} {slug!r} has non-OSI SPDX {raw_spdx!r}")
+
+    unadmitted_by_layer: dict[str, set[str]] = {}
     for layer_key, layer_doc in starred["earned_trigger_frontier_l11_to_l15"].items():
         for cand in layer_doc.get("candidates", []):
-            _assert_slug_not_firewalled(str(cand.get("slug", "")), f"frontier {layer_key}")
+            slug = str(cand.get("slug", ""))
+            _assert_slug_not_firewalled(slug, f"frontier {layer_key}")
+            status = str(cand.get("status", ""))
+            allowed_cand = set(allowed_osi_spdx)
+            if (
+                slug == "tradingview/mcp-official"
+                and str(cand.get("spdx_carve_out_note", "")).strip()
+            ):
+                allowed_cand.add("Platform-OAuth-2.1")
+            if status in {
+                "earned_trigger_watch",
+                "admitted_loopback_docker_carveout",
+            } or status.startswith("reference_only"):
+                allowed_cand |= weak_copyleft_spdx
+                if slug in loopback_docker_agpl_slugs:
+                    allowed_cand.add("AGPL-3.0-only")
+                if status.startswith("reference_only") and slug in reference_only_gpl_slugs:
+                    allowed_cand.add("GPL-3.0")
+            _assert_spdx_tokens_allowed(
+                str(cand.get("spdx", "")),
+                allowed_cand,
+                f"frontier {layer_key}",
+                slug,
+            )
+        layer_unadmitted: set[str] = set()
         for raw_slug in layer_doc.get("unadmitted_watch_candidates", []):
-            _assert_slug_not_firewalled(str(raw_slug), f"watch {layer_key}")
+            slug = str(raw_slug).strip()
+            _assert_slug_not_firewalled(slug, f"watch {layer_key}")
+            if slug:
+                layer_unadmitted.add(slug)
+        unadmitted_by_layer[layer_key] = layer_unadmitted
     if isinstance(audit_doc, dict):
+        all_unadmitted = set().union(*unadmitted_by_layer.values())
+        watch_slugs: set[str] = set()
         for watch in audit_doc.get("earned_trigger_watches", []):
-            slug = str(watch.get("slug", ""))
+            slug = str(watch.get("slug", "")).strip()
+            if not slug:
+                raise ValueError("SOTA_STARRED adr0060_audit contains empty watch slug")
             _assert_slug_not_firewalled(slug, "adr0060_audit")
-            spdx = str(watch.get("spdx", "")).strip()
-            if spdx not in allowed_osi_spdx:
-                raise ValueError(f"SOTA_STARRED adr0060_audit {slug!r} has non-OSI SPDX {spdx!r}")
+            _assert_spdx_tokens_allowed(
+                str(watch.get("spdx", "")),
+                allowed_osi_spdx,
+                "adr0060_audit",
+                slug,
+            )
+            watch_slugs.add(slug)
+        missing_unadmitted = sorted(watch_slugs - all_unadmitted)
+        if missing_unadmitted:
+            raise ValueError(
+                f"SOTA_STARRED adr0060_audit watches missing from unadmitted_watch_candidates: "
+                f"{missing_unadmitted}"
+            )
+        reg_layers = audit_doc.get("unadmitted_watch_registered_layers", {})
+        if not isinstance(reg_layers, dict):
+            raise ValueError(
+                "SOTA_STARRED adr0060_audit unadmitted_watch_registered_layers must be dict"
+            )
+        reg_slugs: set[str] = set()
+        for reg_layer, reg_list in reg_layers.items():
+            reg_set = {str(s).strip() for s in reg_list if str(s).strip()}
+            missing_in_layer = sorted(reg_set - unadmitted_by_layer.get(reg_layer, set()))
+            if missing_in_layer:
+                raise ValueError(
+                    f"SOTA_STARRED adr0060_audit {reg_layer} watches missing from "
+                    f"unadmitted_watch_candidates: {missing_in_layer}"
+                )
+            reg_slugs |= reg_set
+        if reg_slugs != watch_slugs:
+            raise ValueError(
+                f"SOTA_STARRED adr0060_audit watch/layer parity drift: "
+                f"missing={sorted(watch_slugs - reg_slugs)} extra={sorted(reg_slugs - watch_slugs)}"
+            )
 
     # Verify 100% of src/tier0_sota/**/*.py is mapped in upstream-map.toml [files.*]
     mapped_files = set(upstream_doc.get("files", {}).keys())
