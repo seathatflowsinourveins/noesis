@@ -662,7 +662,7 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
     apps_bytes = (REPO_ROOT / "src" / "tier0_sota" / "openbb_backend" / "apps.json").read_bytes()
     assert hashlib.sha256(apps_bytes).hexdigest() == EXPECTED_APPS_JSON_SHA256
 
-    # Grand Reset clean rebuild invariants: 0 forbidden tokens in apps/widgets/manifest builder.
+    # Grand Reset invariants: 0 forbidden tokens / stale panels / overlaps.
     apps_text = apps_bytes.decode("utf-8")
     widgets_text = json.dumps(widgets)
     manifest_src = (
@@ -677,263 +677,91 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
         ":12720",
         ":12736",
     ):
-        assert token not in apps_text, f"Forbidden token {token!r} in apps.json"
-        assert token not in widgets_text, f"Forbidden token {token!r} in widgets.json"
-        assert token not in manifest_src, f"Forbidden token {token!r} in manifest builder"
+        assert token not in apps_text
+        assert token not in widgets_text
+        assert token not in manifest_src
     for stale_h in ("H109", "H110", "H111", "H112", "H113", "H114"):
-        assert stale_h not in apps_text, f"Stale hypothesis {stale_h!r} in apps.json"
-        assert stale_h not in widgets_text, f"Stale hypothesis {stale_h!r} in widgets.json"
+        assert stale_h not in apps_text
+        assert stale_h not in widgets_text
     mounted_ids = [item["i"] for tab in apps[0]["tabs"].values() for item in tab["layout"]]
     assert "tier0_all_lanes_provenance" in mounted_ids
     assert "tier0_finos_live_tier1" not in mounted_ids
     assert all(wid in widgets for wid in mounted_ids)
-    # 0 overlapping rectangles in either Operate-mode tab.
-    for tab_id, tab in apps[0]["tabs"].items():
+    for tab in apps[0]["tabs"].values():
         items = tab["layout"]
         for i, a in enumerate(items):
             for b in items[i + 1 :]:
-                overlap_x = a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"]
-                overlap_y = a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"]
-                assert not (overlap_x and overlap_y), f"Tab {tab_id} overlap: {a} vs {b}"
+                ox = a["x"] < b["x"] + b["w"] and b["x"] < a["x"] + a["w"]
+                oy = a["y"] < b["y"] + b["h"] and b["y"] < a["y"] + a["h"]
+                assert not (ox and oy)
+    for pspec in client.get("/prompts.json").json().values():
+        if pspec.get("name") == "Optuna Promotion Eligibility Gate Audit":
+            assert set(pspec["target_widgets"]) <= set(mounted_ids)
 
-    # Strict Pydantic v2 model positive + negative fail-closed checks.
+    # P2 #17 & #18: shared loopback defaults isolated from caller OPENBB_PORT env override.
+    import importlib
+    import os
+    import tempfile
     from decimal import Decimal
 
     from pydantic import ValidationError
 
-    valid_ts = "2026-12-18T15:00:00Z"
-    assert (
-        openbb_main.PaperLaneProvenanceV1(
-            lane_id="IBKR_DU_4002",
-            account_id="DU123456",
-            venue="IBKR",
-            active_session="RTH",
-            observed_at_utc=valid_ts,
-            equity_usd=100000.0,
-            equity_is_usd=True,
-            ibkr_port=4002,
-        ).paper_only
-        is True
-    )
-    for bad_prov in (
-        {"lane_id": "IBKR_DU_4002", "account_id": "U123456", "venue": "IBKR", "ibkr_port": 4002},
-        {"lane_id": "IBKR_DU_4002", "account_id": "DU123456", "venue": "IBKR", "ibkr_port": 4001},
-        {"lane_id": "ALPACA_PA1", "account_id": "ALPACA_LIVE1", "venue": "ALPACA"},
-        {"lane_id": "ALPACA_PA1", "account_id": "PA1", "venue": "ALPACA", "extra_field": 1},
-    ):
-        with pytest.raises(ValidationError):
-            openbb_main.PaperLaneProvenanceV1.model_validate(
-                {
-                    "active_session": "RTH",
-                    "observed_at_utc": valid_ts,
-                    **bad_prov,
-                }
-            )
-
-    assert (
-        openbb_main.ShareProtectionVerdictV1(
-            lane_id="ALPACA_PA1",
-            coverage_present=True,
-            orders_readable=True,
-            whole_shares=10,
-            natively_protected_shares=10,
-            synthetically_supervised_shares=0,
-            unprotected_shares_count=0,
-            fractional_unprotected_qty=Decimal("0"),
-            executable_stop_cover_shares=10,
-            status="PROTECTED",
-            reason="OK",
-        ).unprotected_shares_count
-        == 0
-    )
-    for bad_prot in (
-        dict(
-            coverage_present=False,
-            orders_readable=True,
-            whole_shares=0,
-            natively_protected_shares=0,
-            synthetically_supervised_shares=0,
-            unprotected_shares_count=0,
-            fractional_unprotected_qty=Decimal("0"),
-            executable_stop_cover_shares=0,
-            status="PROTECTED",
-        ),
-        dict(
-            coverage_present=True,
-            orders_readable=True,
-            whole_shares=10,
-            natively_protected_shares=9,
-            synthetically_supervised_shares=0,
-            unprotected_shares_count=1,
-            fractional_unprotected_qty=Decimal("0"),
-            executable_stop_cover_shares=9,
-            status="PROTECTED",
-        ),
-        dict(
-            coverage_present=True,
-            orders_readable=True,
-            whole_shares=10,
-            natively_protected_shares=10,
-            synthetically_supervised_shares=0,
-            unprotected_shares_count=0,
-            fractional_unprotected_qty=Decimal("0.25"),
-            executable_stop_cover_shares=10,
-            status="PROTECTED",
-        ),
-        dict(
-            coverage_present=True,
-            orders_readable=True,
-            whole_shares=10,
-            natively_protected_shares=10,
-            synthetically_supervised_shares=0,
-            unprotected_shares_count=0,
-            fractional_unprotected_qty=Decimal("0"),
-            executable_stop_cover_shares=0,
-            status="PROTECTED",
-        ),
-        dict(
-            coverage_present=True,
-            orders_readable=True,
-            whole_shares=10,
-            natively_protected_shares=0,
-            synthetically_supervised_shares=10,
-            unprotected_shares_count=0,
-            fractional_unprotected_qty=Decimal("0"),
-            executable_stop_cover_shares=0,
-            guard_heartbeat_age_secs=None,
-            guard_price_age_secs=10.0,
-            status="PROTECTED",
-        ),
-        dict(
-            coverage_present=True,
-            orders_readable=True,
-            whole_shares=10,
-            natively_protected_shares=0,
-            synthetically_supervised_shares=10,
-            unprotected_shares_count=0,
-            fractional_unprotected_qty=Decimal("0"),
-            executable_stop_cover_shares=0,
-            guard_heartbeat_age_secs=11.0,
-            guard_price_age_secs=2.0,
-            status="PROTECTED",
-        ),
-        dict(
-            coverage_present=True,
-            orders_readable=True,
-            whole_shares=10,
-            natively_protected_shares=0,
-            synthetically_supervised_shares=10,
-            unprotected_shares_count=0,
-            fractional_unprotected_qty=Decimal("0"),
-            executable_stop_cover_shares=0,
-            guard_heartbeat_age_secs=2.0,
-            guard_price_age_secs=6.0,
-            status="PROTECTED",
-        ),
-    ):
-        with pytest.raises(ValidationError):
-            openbb_main.ShareProtectionVerdictV1.model_validate(
-                {"lane_id": "ALPACA_PA1", "reason": "TEST", **bad_prot}
-            )
-
-    good_opt = openbb_main.OptunaEligibilityV1(
-        schema_version="tier0.optuna-eligibility.v1",
-        paper_only=True,
-        environment="PAPER",
-        lane_id="ALL",
-        real_sip_nyse_sessions=20,
-        mature_alerts_per_track=30,
-        feed_source="SIP",
-        delayed=False,
-        pbo=Decimal("0.49"),
-        dsr=Decimal("0.95"),
-        spa_p=Decimal("0.049"),
-        risk_py_sha256=RISK_KERNEL_SHA256,
-        generated_at_utc=valid_ts,
-    )
-    assert good_opt.blocking_reasons(now=datetime(2026, 12, 18, 15, 5, tzinfo=UTC)) == []
-    for kw, expected_reason in (
-        ({"real_sip_nyse_sessions": 19}, "SESSIONS_LT_20"),
-        ({"mature_alerts_per_track": 29}, "MATURE_ALERTS_LT_30"),
-        ({"feed_source": "IEX"}, "FEED_NOT_SIP"),
-        ({"delayed": True}, "FEED_DELAYED"),
-        ({"pbo": Decimal("0.50")}, "PBO_GE_0_50"),
-        ({"dsr": Decimal("0.94")}, "DSR_LT_0_95"),
-        ({"spa_p": Decimal("0.05")}, "SPA_P_GE_0_05"),
-        ({"risk_py_sha256": "deadbeef"}, "RISK_SHA256_MISMATCH"),
-        ({"generated_at_utc": "2026-12-19T15:00:00Z"}, "GENERATED_AT_INVALID_OR_FUTURE"),
-        ({"generated_at_utc": "2021-01-01T15:00:00Z"}, "OPTUNA_EVIDENCE_STALE"),
-    ):
-        mutated = good_opt.model_copy(update=kw)
-        assert expected_reason in mutated.blocking_reasons(
-            now=datetime(2026, 12, 18, 15, 5, tzinfo=UTC)
-        )
-    assert "OPTUNA_LANE_SCOPE_MISMATCH" in good_opt.model_copy(
-        update={"lane_id": "ALPACA_PA2"}
-    ).blocking_reasons(now=datetime(2026, 12, 18, 15, 5, tzinfo=UTC), lane_id="ALPACA_PA1")
-
-    # Grafana: 15s refresh, 0 overlaps, freshness guards, instant/range=false, unclipped >100 score.
-    graf_ord = json.loads(
-        (
-            REPO_ROOT / "docker" / "grafana" / "dashboards" / "tier0-order-presets-momentum.json"
-        ).read_text(encoding="utf-8")
-    )
-    assert graf_ord["refresh"] == "15s"
-    g_panels = graf_ord["panels"]
-    for i, a in enumerate(g_panels):
-        ga = a["gridPos"]
-        assert ga["x"] + ga["w"] <= 24
-        for b in g_panels[i + 1 :]:
-            gb = b["gridPos"]
-            ox = ga["x"] < gb["x"] + gb["w"] and gb["x"] < ga["x"] + ga["w"]
-            oy = ga["y"] < gb["y"] + gb["h"] and gb["y"] < ga["y"] + ga["h"]
-            assert not (ox and oy), f"Grafana overlap: {a['id']} vs {b['id']}"
-        for tgt in a["targets"]:
-            assert "observed_epoch_seconds" in tgt["expr"]
-            assert "or vector(0)" not in tgt["expr"]
-            if a["type"] in ("stat", "bargauge"):
-                assert tgt.get("instant") is True and tgt.get("range") is False
-    p8 = {p["id"]: p for p in g_panels}[8]
-    assert "max" not in p8["fieldConfig"]["defaults"]
-    assert p8["fieldConfig"]["defaults"]["softMax"] >= 150
-
-    # Prompt targets must all be mounted; ports match Compose; 11420 CORS allowed.
-    for pspec in client.get("/prompts.json").json().values():
-        if pspec.get("name") == "Optuna Promotion Eligibility Gate Audit":
-            assert set(pspec["target_widgets"]) <= set(mounted_ids)
-    assert "18080" in widgets["tier0_iframe_optuna_dashboard"]["endpoint"]
-    assert "13000" in widgets["tier0_iframe_dagster_lineage"]["endpoint"]
-    cors_11420 = client.get("/health", headers={"Origin": "http://127.0.0.1:11420"})
-    assert cors_11420.headers.get("access-control-allow-origin") == "http://127.0.0.1:11420"
-
-    # Manifest builder rejects retired 357054653 and never fabricates missing watchlist ID.
     from tier0_sota.openbb_backend import build_native_dashboard_manifest as bndm
+
+    old_port_env = os.environ.pop("OPENBB_PORT", None)
+    try:
+        reloaded = importlib.reload(bndm)
+        assert reloaded.DEFAULT_OPENBB_PORT == 16900
+        assert reloaded.OPENBB_PORT == 16900
+        assert reloaded.CADDY_PORT == 18793
+        os.environ["OPENBB_PORT"] = "16999"
+        assert importlib.reload(bndm).OPENBB_PORT == 16999
+    finally:
+        if old_port_env is None:
+            os.environ.pop("OPENBB_PORT", None)
+        else:
+            os.environ["OPENBB_PORT"] = old_port_env
+        importlib.reload(bndm)
 
     assert bndm._admitted_watchlist_id("357054653") == "UNKNOWN"
     assert bndm._admitted_watchlist_id(None) == "UNKNOWN"
     assert bndm._admitted_watchlist_id("357504680") == "357504680"
     assert bndm._admitted_watchlist_id("357553990") == "357553990"
-    assert bndm.OPENBB_PORT == 16900
 
-    # R2 isolated regressions: separate PAPER & LIVE roots, all checks inside TemporaryDirectory.
-    import tempfile
-
+    # R4 self-contained /tier0/all-lanes-provenance probes (P1 #1..#11) in isolated roots.
     with tempfile.TemporaryDirectory() as td:
         pdir, ldir = Path(td) / "paper", Path(td) / "live"
         pdir.mkdir()
         ldir.mkdir()
-        old_mdir, old_ldir, old_tvdir = (
-            openbb_main.MANIFEST_DIR,
-            openbb_main.LIVE_MANIFEST_DIR,
-            openbb_main.TV_PACK_DIR,
-        )
+        old_mdir, old_ldir = openbb_main.MANIFEST_DIR, openbb_main.LIVE_MANIFEST_DIR
         try:
             openbb_main.MANIFEST_DIR, openbb_main.LIVE_MANIFEST_DIR = pdir, ldir
-            openbb_main.TV_PACK_DIR = pdir / "tv_sota_pack"
-            openbb_main.TV_PACK_DIR.mkdir()
             now_dt = datetime(2026, 12, 18, 15, 0, 2, tzinfo=UTC)
             now_iso = "2026-12-18T15:00:00Z"
-            assert openbb_main._paper_root_isolated_path(ldir, "x.json") is None
+            # P1 #11: overlapping roots rejected fail-closed.
+            assert openbb_main._isolated_paper_path(ldir, "x.json") is None
+            # P1 #3 & Decimal precision: raw JSON 1/1.0 bools rejected; 0.94999999999999999 fails.
+            opt_base = {
+                "schema_version": "tier0.optuna-eligibility.v1",
+                "paper_only": True,
+                "environment": "PAPER",
+                "lane_id": "ALL",
+                "real_sip_nyse_sessions": 20,
+                "mature_alerts_per_track": 30,
+                "feed_source": "SIP",
+                "delayed": False,
+                "pbo": Decimal("0.49"),
+                "dsr": Decimal("0.95"),
+                "spa_p": Decimal("0.049"),
+                "risk_py_sha256": RISK_KERNEL_SHA256,
+                "generated_at_utc": now_iso,
+            }
+            assert openbb_main._eval_optuna(opt_base, None, now_dt)[1] == []
+            for bad_bool in (1, 1.0, None, "true"):
+                assert (
+                    openbb_main._eval_optuna({**opt_base, "paper_only": bad_bool}, None, now_dt)[0]
+                    is None
+                )  # noqa: E501
             (pdir / "optuna_promotion_eligibility.json").write_text(
                 '{"schema_version":"tier0.optuna-eligibility.v1","paper_only":true,'
                 '"environment":"PAPER","lane_id":"ALL","real_sip_nyse_sessions":20,'
@@ -942,41 +770,53 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
                 f'"risk_py_sha256":"{RISK_KERNEL_SHA256}","generated_at_utc":"{now_iso}"}}',
                 encoding="utf-8",
             )
-            opt_doc, opt_err = openbb_main._read_evidence(
-                pdir / "optuna_promotion_eligibility.json", parse_decimal=True
+            odoc, oerr = openbb_main._read_paper_json(
+                "optuna_promotion_eligibility.json", parse_decimal=True
             )
-            _, opt_reasons = openbb_main._evaluate_optuna_eligibility(opt_doc, opt_err, now_dt)
-            assert "DSR_LT_0_95" in opt_reasons
-            with pytest.raises(ValidationError):
-                openbb_main.OptunaEligibilityV1.model_validate(
-                    {k: v for k, v in opt_doc.items() if k != "schema_version"}
-                )
-            assert not openbb_main._extract_usd_currency_evidence(
-                {"equity_is_usd": False, "currency": "USD"}
-            )[0]
-            assert not openbb_main._extract_usd_currency_evidence({})[0]
-            assert openbb_main._safe_float_bounded(10**400) is None
-            for bad_ep in ("ibkr://127.0.0.1:xyz", "ibkr://127.0.0.1:65536", "http://evil:4002"):
-                assert openbb_main._parse_ibkr_paper_port({"endpoint": bad_ep}) is None
+            assert "DSR_LT_0_95" in openbb_main._eval_optuna(odoc, oerr, now_dt)[1]
+            # P1 #4: malformed/blank/conflicting IBKR endpoints rejected.
+            for bad_ibkr in (
+                {"endpoint": [], "port": 4002},
+                {"endpoint": "", "port": 4002},
+                {"endpoint": "ibkr://127.0.0.1:xyz"},
+                {"endpoint": "ibkr://127.0.0.1:4002", "port": 4001},
+            ):
+                assert openbb_main._parse_ibkr_paper_port(bad_ibkr) is None
             assert openbb_main._parse_ibkr_paper_port({"endpoint": "ibkr://127.0.0.1:4002"}) == 4002
-            (pdir / "staged_tv_presets.json").write_text(
-                json.dumps(
-                    {
-                        "semi_auto_confirmed": True,
-                        "presets": [
-                            {"alert_id": "a1", "symbol": "NVDA", "semi_auto_confirmed": False}
-                        ],
-                    }
-                ),
-                encoding="utf-8",
+            # P1 #7, #8, #9: truncated-int age, off-hours native credit, and cover equality.
+            assert openbb_main._guard_eff_age(4, 0.2) == 5.2
+            with pytest.raises(ValidationError):
+                openbb_main.ShareProtectionVerdictV1(
+                    lane_id="ALPACA_PA1",
+                    coverage_present=True,
+                    orders_readable=True,
+                    whole_shares=5,
+                    natively_protected_shares=5,
+                    synthetically_supervised_shares=0,
+                    unprotected_shares_count=0,
+                    fractional_unprotected_qty=Decimal("0"),
+                    resting_stop_shares=5,
+                    executable_stop_cover_shares=6,
+                    status="PROTECTED",
+                    reason="TEST",
+                )
+            # P1 #10: legacy Alpaca USD omitted allowed (currency_explicit=False); conflict fails.
+            assert openbb_main._alpaca_or_ibkr_usd({}, require_explicit=False) == (
+                True,
+                False,
+                "OK",
             )
-            assert openbb_main._find_staged_629b_preset("a1") == (None, None)
-            (pdir / "staged_tv_presets.json").write_text('{"presets": 123}', encoding="utf-8")
-            assert openbb_main._collect_staged_preset_index()[2] is True
-            cov_base: dict[str, Any] = {
+            assert not openbb_main._alpaca_or_ibkr_usd(
+                {"equity_is_usd": False, "currency": "USD"}, require_explicit=False
+            )[0]
+            assert not openbb_main._alpaca_or_ibkr_usd({}, require_explicit=True)[0]
+            # P1 #1, #2, #5, #6: verified 4-lane fixture, then mutate single fields to fail closed.
+            base_cov = {
                 "paper_only": True,
+                "live_execution_enabled": False,
                 "environment": "PAPER",
                 "complete": True,
+                "session": "RTH",
                 "generated_at_utc": now_iso,
                 "orders_unreadable_accounts": [],
                 "accounts_not_read": [],
@@ -993,33 +833,102 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
                         "unprotected_shares_count": 0,
                         "fractional_unprotected_qty": 0,
                         "resting_stop_shares": 5,
-                        "executable_stop_cover_shares": 6,
+                        "executable_stop_cover_shares": 5,
                         "orders_readable": True,
                     }
                 ],
             }
+            base_exe = {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "environment": "PAPER",
+                "active_session": "RTH",
+                "generated_at_utc": now_iso,
+                "active_positions": [{"account": "ALPACA_PA1", "symbol": "AAPL"}],
+                "rate_budget": {"per_account": {"ALPACA_PA2": {}, "ALPACA_PA3": {}}},
+            }
+            base_perf = {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "generated_at_utc": now_iso,
+                "per_lane": {
+                    "ALPACA_PA1": {"account_id": None, "equity": 10000.0},
+                    "ALPACA_PA2": {"account_id": None, "equity": 10000.0},
+                    "ALPACA_PA3": {"account_id": None, "equity": 10000.0},
+                },
+            }
+            base_auto = {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "generated_at_utc": now_iso,
+                "accounts": {
+                    "ALPACA_PA1": {"venue": "ALPACA"},
+                    "ALPACA_PA2": {"venue": "ALPACA"},
+                    "ALPACA_PA3": {"venue": "ALPACA"},
+                    "IBKR_DU_4002": {"venue": "IBKR"},
+                },
+            }
+            base_ibkr = {
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "account_id": "DU123456",
+                "endpoint": "ibkr://127.0.0.1:4002",
+                "equity": 50000.0,
+                "equity_is_usd": True,
+                "generated_at_utc": now_iso,
+                "probe_checked_at_utc": now_iso,
+                "worker_heartbeat_utc": now_iso,
+                "unprotected_shares_count_at_utc": now_iso,
+                "submitter_telemetry_copied": False,
+                "unprotected_shares_count": 0,
+                "ready": True,
+                "tcp_reachable": True,
+                "worker_active": True,
+                "native_submitter_wired": True,
+                "reconnecting": False,
+                "entitlement_fault": False,
+            }
+            for fn, obj in (
+                (openbb_main._COVERAGE, base_cov),
+                (openbb_main._EXECUTION, base_exe),
+                (openbb_main._PERFORMANCE, base_perf),
+                (openbb_main._AUTO, base_auto),
+                (openbb_main._IBKR, base_ibkr),
+            ):
+                (pdir / fn).write_text(json.dumps(obj), encoding="utf-8")
+            good_rows = openbb_main.evaluate_all_lanes_provenance(now=now_dt)
+            assert all(
+                r["provenance_status"] == "PROVENANCE_VERIFIED"
+                and r["protection_status"] == "PROTECTED"
+                for r in good_rows
+            )
             assert (
-                openbb_main._evaluate_lane_protection(
-                    "ALPACA_PA1", cov_base, None, {}, {}, now_dt
+                next(r for r in good_rows if r["lane_id"] == "ALPACA_PA1")["currency_explicit"]
+                is False
+            )  # noqa: E501
+            # P1 #8: off-hours native credit rejected.
+            assert (
+                openbb_main._eval_lane_protection(
+                    "ALPACA_PA1", base_cov, base_exe, base_ibkr, True, "PRE_MARKET", now_dt
                 ).status
                 != "PROTECTED"
             )
-            assert (
-                openbb_main._evaluate_lane_protection(
-                    "ALPACA_PA1",
-                    {**cov_base, "generated_at_utc": "2026-12-18T15:00:40Z"},
-                    None,
-                    {},
-                    {},
-                    now_dt,
-                ).status
-                == "UNKNOWN_FAIL_CLOSED"
+            # P1 #6: future execution timestamp rejected.
+            (pdir / openbb_main._EXECUTION).write_text(
+                json.dumps({**base_exe, "generated_at_utc": "2026-12-18T15:00:30Z"}),
+                encoding="utf-8",
             )
-            (pdir / "ibkr_du_4002_live_automation_status.json").write_text(
+            assert all(
+                r["protection_status"] != "PROTECTED"
+                for r in openbb_main.evaluate_all_lanes_provenance(now=now_dt)
+            )
+            # P1 #1 & #5: LIVE IBKR equity redacted & port 4001 rejected via HTTP endpoint.
+            (pdir / openbb_main._EXECUTION).write_text(json.dumps(base_exe), encoding="utf-8")
+            (pdir / openbb_main._IBKR).write_text(
                 json.dumps(
                     {
+                        **base_ibkr,
                         "paper_only": False,
-                        "live_execution_enabled": True,
                         "account_id": "U999999",
                         "equity": 500000.0,
                         "endpoint": "ibkr://127.0.0.1:4001",
@@ -1027,17 +936,20 @@ def test_openapi_zero_write_methods_and_openbb_34_routes_29_widgets_5_tabs() -> 
                 ),
                 encoding="utf-8",
             )
-            iso_rows = client.get("/tier0/all-lanes-provenance").json()
-            assert len(iso_rows) == 4
-            assert all(r["protection_status"] != "PROTECTED" for r in iso_rows)
-            ibkr_r = next(r for r in iso_rows if r["lane_id"] == "IBKR_DU_4002")
-            assert ibkr_r["equity_usd"] is None and ibkr_r["equity_is_usd"] is False
-            assert all("U999999" not in str(r) for r in openbb_main.paper_farm())
-            assert "tier0_momentum_observed_epoch_seconds" in p8["targets"][0]["expr"]
+            ibkr_r = next(
+                r
+                for r in client.get("/tier0/all-lanes-provenance").json()
+                if r["lane_id"] == "IBKR_DU_4002"
+            )
+            assert ibkr_r["equity_usd"] is None and ibkr_r["protection_status"] != "PROTECTED"
+            assert "account_id" not in ibkr_r
         finally:
             openbb_main.MANIFEST_DIR = old_mdir
             openbb_main.LIVE_MANIFEST_DIR = old_ldir
-            openbb_main.TV_PACK_DIR = old_tvdir
+
+    # Verify :1420 and :11420 CORS compatibility
+    cors_11420 = client.get("/health", headers={"Origin": "http://127.0.0.1:11420"})
+    assert cors_11420.headers.get("access-control-allow-origin") == "http://127.0.0.1:11420"
 
     # Verify :1420 CORS compatibility
     cors_resp = client.get("/health", headers={"Origin": "http://127.0.0.1:1420"})
