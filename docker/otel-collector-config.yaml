@@ -3,9 +3,10 @@
 # (CPU/memory/load) through memory_limiter into the unprefixed Prometheus scrape
 # exporter (:9464/metrics), keeps collector self-telemetry (:8888) on a separate
 # pipeline exempt from memory_limiter so refusal/RSS telemetry never drops under load,
-# routes filelog via a synchronous no-batch pipeline so transient Loki outages
-# apply backpressure to filelog retry_on_failure (retrying transient errors up to
-# max_elapsed_time: 5m; permanent errors discard immediately without retry), ships
+# routes filelog via a synchronous no-batch pipeline (logs/filelog nests otlp_http/loki
+# max_elapsed_time: 2m inside filelog max_elapsed_time: 5m); OTLP HTTP retries transient
+# errors (429, 502, 503, 504, network/timeout) while permanent HTTP 4xx (other than 429)
+# and HTTP 500 discard immediately without waiting for max_elapsed_time; ships
 # OTLP logs via bounded batch/logs, and routes OTLP HTTP traces to MLflow.
 #
 # Memory bounds against docker/compose.sota.yml (mem_limit: 512m, GOMAXPROCS=1):
@@ -56,7 +57,9 @@ receivers:
     max_log_size: 64KiB
     max_concurrent_files: 4
     fingerprint_size: 1KiB
-    # Permanent downstream errors discard immediately; transient failures retry up to max_elapsed_time.
+    # logs/filelog nests otlp_http/loki max_elapsed_time: 2m inside filelog max_elapsed_time: 5m;
+    # transient OTLP HTTP errors (429, 502, 503, 504, network/timeout) retry, while permanent
+    # HTTP 4xx (other than 429) and HTTP 500 discard immediately without waiting for max_elapsed_time.
     retry_on_failure:
       enabled: true
       initial_interval: 1s
@@ -100,7 +103,9 @@ exporters:
     timeout: 10s
     sending_queue:
       enabled: false
-    # Permanent HTTP 4xx errors discard immediately without waiting for max_elapsed_time.
+    # OTLP HTTP retries transient errors (429, 502, 503, 504, network/timeout); permanent HTTP 4xx
+    # (other than 429) and HTTP 500 discard immediately without waiting for max_elapsed_time.
+    # On logs/filelog this 2m budget is nested inside filelog retry_on_failure max_elapsed_time: 5m.
     retry_on_failure:
       enabled: true
       initial_interval: 2s

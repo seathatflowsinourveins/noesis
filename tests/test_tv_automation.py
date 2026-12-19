@@ -2843,7 +2843,7 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
                 "live_execution_enabled": False,
                 "post_fix_replay_status": "DEFERRED_DAILY_QUOTA_RESET",
                 "cloud_watchlist": {
-                    "watchlist_id": "357054653",
+                    "watchlist_id": "357504680",
                     "symbols": ["NASDAQ:NVDA", "NASDAQ:TQQQ"],
                 },
                 "technicals_ratings": {
@@ -2913,7 +2913,7 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
     assert wl_payload["live_execution_enabled"] is False and wl_payload["qty"] == 1
     assert wl_payload["mcp_optional_user_ide_oauth_only"] is True
     assert wl_payload["mcp_live_runtime_dependency"] is False
-    assert wl_payload["watchlists"]["active"]["watchlist_id"] == "357054653"
+    assert wl_payload["watchlists"]["active"]["watchlist_id"] == "357504680"
     assert wl_payload["watchlists"]["active"]["name"] == "tier0_sota_tv_movers_first_live"
     assert wl_payload["watchlists"]["alert_bound"]["watchlist_id"] is None
     assert "NASDAQ:NVDA" in wl_payload["watchlists"]["active"]["symbols"]
@@ -2927,7 +2927,7 @@ def test_watchlist_sync_payload_non_noise_engine_ssot_and_cloud_receipt(tmp_path
         "RTH",
     ]
     assert wl_payload["tv_cloud_mcp_sync"]["present"] is True
-    assert wl_payload["tv_cloud_mcp_sync"]["cloud_watchlist_id"] == "357054653"
+    assert wl_payload["tv_cloud_mcp_sync"]["cloud_watchlist_id"] == "357504680"
     assert wl_payload["tv_cloud_mcp_sync"]["technicals_ratings_count"] == 1
     assert wl_payload["calibration_metadata"]["early_weights_calibration"]["rvol_w"] == 0.35
 
@@ -3810,7 +3810,7 @@ def test_tv_mcp_sync_receipt_quota_and_cboe_bats_delta(tmp_path: Path) -> None:
                     "verbatim_error": "TOOL_QUOTA_EXCEEDED: daily limit reached",
                 },
                 "cloud_watchlist": {
-                    "watchlist_id": "357054653",
+                    "watchlist_id": "357504680",
                     "status": "SYNCED_LIVE_VERIFIED",
                     "append_error_code": "TOOL_QUOTA_EXCEEDED",
                     "symbols": ["NASDAQ:NVDA", "CBOE:DRAM"],
@@ -7128,13 +7128,13 @@ def test_wave1b_delete_to_add_retires_cloud_watchlist_ids_and_preserves_mcp_pari
         movers={"entries": []},
         sync_receipt={
             "watchlists": {
-                "active": {"watchlist_id": "wl-active-opt"},
-                "alert_bound": {"watchlist_id": "wl-alert-opt"},
+                "active": {"watchlist_id": "357504680"},
+                "alert_bound": {"watchlist_id": "357553990"},
             }
         },
     )
-    assert wl_nested["watchlists"]["active"]["watchlist_id"] == "wl-active-opt"
-    assert wl_nested["watchlists"]["alert_bound"]["watchlist_id"] == "wl-alert-opt"
+    assert wl_nested["watchlists"]["active"]["watchlist_id"] == "357504680"
+    assert wl_nested["watchlists"]["alert_bound"]["watchlist_id"] == "357553990"
     conv_unauth = tv_tickets.build_tv_upstream_sota_convergence_manifest(
         {"tickets": [], "venue_profile": "IBKR_PAPER_4002"},
         watchlist_payload=wl_nested,
