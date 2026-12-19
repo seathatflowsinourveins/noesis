@@ -315,18 +315,42 @@ esac
 """
 CURL = r"""
 url=${!#}
-case "$url" in
-  */widgets.json) echo '{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10}'; exit ;;
-  *20128*) echo '{"status":"ok"}'; exit ;;
-esac
+out_file=""
+write_fmt=""
 while (($#)); do
   case "$1" in
     -D) printf 'Server: Caddy\r\n' > "$2"; shift ;;
-    -o) printf 'noesis\notelcol_up 1\n{"success":true}\n' > "$2"; shift ;;
+    -o) out_file="$2"; shift ;;
+    -w) write_fmt="$2"; shift ;;
   esac
   shift
 done
-if [[ "$HOLD_UI" == yes && "$url" == *:4213/* ]]; then echo 503; else echo 200; fi
+body='noesis
+otelcol_up 1
+{"success":true}
+'
+code=200
+case "$url" in
+  */widgets.json)
+    body='{"w1":1,"w2":2,"w3":3,"w4":4,"w5":5,"w6":6,"w7":7,"w8":8,"w9":9,"w10":10,'
+    body+='"w11":11,"w12":12,"w13":13,"w14":14,"w15":15,"w16":16,"w17":17,"w18":18,'
+    body+='"w19":19,"w20":20,"w21":21,"w22":22,"w23":23,"w24":24,"w25":25,"w26":26,'
+    if [[ "${WIDGETS_SHORT:-no}" == "yes" ]]; then
+      body+='"w27":27,"w28":28,"w29":29,"w30":30,"w31":31}'
+    else
+      body+='"w27":27,"w28":28,"w29":29,"w30":30,"w31":31,"w32":32}'
+    fi ;;
+  *20128*) body='{"status":"ok"}' ;;
+  *) if [[ "$HOLD_UI" == yes && "$url" == *:4213/* ]]; then code=503; fi ;;
+esac
+if [[ -n "$out_file" ]]; then
+  printf '%s' "$body" > "$out_file"
+  if [[ -n "$write_fmt" ]]; then printf '%s' "$code"; fi
+elif [[ -n "$write_fmt" ]]; then
+  printf '%s' "$code"
+else
+  printf '%s' "$body"
+fi
 """
 
 
@@ -1213,6 +1237,15 @@ def test_preflight_entry_retired_bridge_active_fails_closed(preflight_entry) -> 
     assert svc_gate["ok"] is False
     assert "tier0-openbb-docker-bridge=active(retired_must_be_inactive)" in svc_gate["detail"]
     assert "tier0-openbb-odp-docker-bridge=active(retired_must_be_inactive)" in svc_gate["detail"]
+    short_proc, short_receipt, _ = preflight_entry(
+        reconcile=False, BRIDGE_STATE="inactive", WIDGETS_SHORT="yes"
+    )
+    assert short_proc.returncode == 1
+    assert short_receipt["gates"]["local_portals_15"]["ok"] is False
+    assert (
+        "openbb-backend(200:widgets=31 widgets_http=200)"
+        in short_receipt["gates"]["local_portals_15"]["detail"]
+    )
 
 
 def test_preflight_entry_frozen_research_surfaces_load_state(preflight_entry) -> None:

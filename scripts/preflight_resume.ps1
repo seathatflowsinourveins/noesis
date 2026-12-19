@@ -164,9 +164,9 @@ function Invoke-PortalProbes {
         @{ Name = "zensical";         Url = "http://127.0.0.1:18010/" },
         @{ Name = "mlflow";           Url = "http://127.0.0.1:15000/" },
         @{ Name = "dagster";          Url = "http://127.0.0.1:13000/" },
-        @{ Name = "optuna-dashboard"; Url = "http://127.0.0.1:18080/" },
+        @{ Name = "optuna-dashboard"; Url = "http://127.0.0.1:18080/dashboard" },
         @{ Name = "inspect-view";     Url = "http://127.0.0.1:17575/" },
-        @{ Name = "prometheus";       Url = "http://127.0.0.1:19090/" },
+        @{ Name = "prometheus";       Url = "http://127.0.0.1:19090/-/ready" },
         @{ Name = "grafana";          Url = "http://127.0.0.1:13001/" },
         @{ Name = "otel-telemetry";   Url = "http://127.0.0.1:9464/metrics" },
         @{ Name = "tearsheets";       Url = "http://127.0.0.1:18793/" },
@@ -183,9 +183,9 @@ function Invoke-PortalProbes {
         $ok = $false
         $note = ""
         try {
-            $resp = Invoke-WebRequest -Uri $spec.Url -TimeoutSec 3 -UseBasicParsing -ErrorAction Stop
+            $resp = Invoke-WebRequest -Uri $spec.Url -TimeoutSec 3 -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
             $statusCode = [int]$resp.StatusCode
-            $httpOk = ($statusCode -ge 200 -and $statusCode -lt 400)
+            $httpOk = ($statusCode -eq 200)
             $ok = $httpOk
 
             if ($httpOk -and $spec.Name -eq "otel-telemetry") {
@@ -206,8 +206,29 @@ function Invoke-PortalProbes {
                 $body = ([string]$resp.Content).Trim()
                 $ok = ($body -match '"success"\s*:\s*true')
                 $note = "health_ok=$ok"
+            } elseif ($httpOk -and $spec.Name -eq "openbb-backend") {
+                $obbWidgets = 0
+                $obbCode = 0
+                $wResp = Invoke-WebRequest -Uri "http://127.0.0.1:16900/widgets.json" -TimeoutSec 3 -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
+                $obbCode = [int]$wResp.StatusCode
+                if ($obbCode -eq 200) {
+                    $wRaw = ([string]$wResp.Content).TrimStart()
+                    if ($wRaw.StartsWith("{")) {
+                        $wObj = ($wRaw | ConvertFrom-Json -NoEnumerate -ErrorAction Stop)
+                        if (
+                            $null -ne $wObj -and
+                            -not ($wObj -is [System.Array]) -and
+                            ($wObj -is [System.Collections.IDictionary] -or $wObj -is [System.Management.Automation.PSCustomObject])
+                        ) {
+                            $obbWidgets = @($wObj.PSObject.Properties).Count
+                        }
+                    }
+                }
+                $ok = ($obbCode -eq 200 -and $obbWidgets -ge 32)
+                $note = "widgets=$obbWidgets widgets_http=$obbCode"
             }
         } catch {
+            $ok = $false
             $respProp = $_.Exception.PSObject.Properties["Response"]
             if ($null -ne $respProp -and $null -ne $respProp.Value) {
                 $statusCode = [int]$respProp.Value.StatusCode
@@ -228,7 +249,6 @@ function Invoke-PortalProbes {
 
 function Invoke-ExtendedPortalProbes {
     $extendedSpecs = @(
-        @{ Name = "marimo-workbench"; Url = "http://127.0.0.1:12718/" },
         @{ Name = "alertmanager";     Url = "http://127.0.0.1:19093/-/healthy" },
         @{ Name = "ntfy";             Url = "http://127.0.0.1:18090/v1/health" },
         @{ Name = "loki";             Url = "http://127.0.0.1:3100/ready" }
@@ -241,27 +261,15 @@ function Invoke-ExtendedPortalProbes {
         try {
             $resp = Invoke-WebRequest -Uri $spec.Url -TimeoutSec 3 -MaximumRedirection 0 -UseBasicParsing -ErrorAction Stop
             $statusCode = [int]$resp.StatusCode
-            $ok = ($statusCode -ge 200 -and $statusCode -lt 400)
-            $note = if ($spec.Name -eq "marimo-workbench" -and $statusCode -eq 200) {
-                "passwordless_loopback=true http_code=$statusCode"
-            } else {
-                "http_code=$statusCode"
-            }
+            $ok = ($statusCode -eq 200)
+            $note = "http_code=$statusCode"
         } catch {
             $respProp = $_.Exception.PSObject.Properties["Response"]
             if ($null -ne $respProp -and $null -ne $respProp.Value) {
                 $statusCode = [int]$respProp.Value.StatusCode
             }
-            if ($statusCode -ge 200 -and $statusCode -lt 400) {
-                $ok = $true
-                $note = if ($spec.Name -eq "marimo-workbench" -and ($statusCode -eq 302 -or $statusCode -eq 303)) {
-                    "token_guarded=true http_code=$statusCode"
-                } else {
-                    "http_code=$statusCode"
-                }
-            } else {
-                $note = $_.Exception.Message
-            }
+            $ok = $false
+            $note = $_.Exception.Message
         }
         $results.Add([ordered]@{
             name        = $spec.Name
@@ -561,7 +569,7 @@ if ($Reconcile) {
         $systemdReconcileB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($systemdReconcileScript))
         $sysRecOut = (& wsl.exe -d $ExpectedWslDistro -u root --exec sh -c "printf '%s' '$systemdReconcileB64' | base64 -d | sh -eu" 2>&1) -join "; "
         $sysRecOk = ($LASTEXITCODE -eq 0)
-        $userUnitsCmd = 'if systemctl --user list-unit-files tier0-marimo-workbench.service 2>/dev/null | grep -q "tier0-marimo-workbench.service"; then systemctl --user is-active --quiet tier0-marimo-workbench.service || systemctl --user start tier0-marimo-workbench.service || true; fi; if [ -f "$HOME/.config/systemd/user/orca-serve.service" ]; then systemctl --user is-active --quiet orca-serve.service || systemctl --user start orca-serve.service || true; fi'
+        $userUnitsCmd = 'if [ -f "$HOME/.config/systemd/user/orca-serve.service" ]; then systemctl --user is-active --quiet orca-serve.service || systemctl --user start orca-serve.service || true; fi'
         $userUnitsB64 = [Convert]::ToBase64String([System.Text.Encoding]::UTF8.GetBytes($userUnitsCmd + "`n"))
         & wsl.exe -d $ExpectedWslDistro --exec bash -lc "printf '%s' '$userUnitsB64' | base64 -d | bash" *> $null
         $ReconcileActions.Add([ordered]@{
@@ -753,7 +761,7 @@ Record-Gate -Name "local_portals_15" `
         down    = $DownPortals
     }
 
-# Companion extended loopback portals (non-blocking: Marimo :12718, Alertmanager :19093, ntfy :18090, Loki :3100)
+# Companion extended loopback portals (non-blocking: Alertmanager :19093, ntfy :18090, Loki :3100)
 $ExtendedPortalResults = Invoke-ExtendedPortalProbes
 $HealthyExtendedPortals = @($ExtendedPortalResults | Where-Object { $_.ok }).Count
 foreach ($ep in $ExtendedPortalResults) {

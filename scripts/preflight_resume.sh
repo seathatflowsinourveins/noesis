@@ -459,9 +459,9 @@ probe_all_portals() {
     "zensical|http://127.0.0.1:18010/"
     "mlflow|http://127.0.0.1:15000/"
     "dagster|http://127.0.0.1:13000/"
-    "optuna-dashboard|http://127.0.0.1:18080/"
+    "optuna-dashboard|http://127.0.0.1:18080/dashboard"
     "inspect-view|http://127.0.0.1:17575/"
-    "prometheus|http://127.0.0.1:19090/"
+    "prometheus|http://127.0.0.1:19090/-/ready"
     "grafana|http://127.0.0.1:13001/"
     "otel-telemetry|http://127.0.0.1:9464/metrics"
     "tearsheets|http://127.0.0.1:18793/"
@@ -492,8 +492,10 @@ probe_all_portals() {
 
     : >"$hdr_tmp"
     : >"$body_tmp"
-    if ! code="$(curl --noproxy '*' -sS -m 3 -D "$hdr_tmp" -o "$body_tmp" -w '%{http_code}' "$purl" 2>/dev/null)"; then code=000; fi
-    if [[ "$code" =~ ^[23][0-9][0-9]$ ]]; then
+    local curl_rc=0
+    code="$(curl --noproxy '*' -sS -m 3 -D "$hdr_tmp" -o "$body_tmp" -w '%{http_code}' "$purl" 2>/dev/null)" || curl_rc=$?
+    if [[ "$curl_rc" -ne 0 ]]; then code=000; fi
+    if [[ "$curl_rc" -eq 0 && "$code" == "200" ]]; then
       pok="true"
       case "$pname" in
         otel-telemetry)
@@ -531,12 +533,17 @@ probe_all_portals() {
           fi
           ;;
         openbb-backend)
-          local obb_widgets
-          obb_widgets="$(curl --noproxy '*' -sS -m 3 http://127.0.0.1:16900/widgets.json 2>/dev/null | jq -r 'if type=="object" then length else 0 end' 2>/dev/null || echo "0")"
-          if [[ ! "$obb_widgets" =~ ^[0-9]+$ || "$obb_widgets" -lt 10 ]]; then
+          local obb_widgets="0" obb_rc=0 obb_code="000" obb_tmp
+          obb_tmp="$(mktemp)"
+          obb_code="$(curl --noproxy '*' -sS -m 3 -o "$obb_tmp" -w '%{http_code}' http://127.0.0.1:16900/widgets.json 2>/dev/null)" || obb_rc=$?
+          if [[ "$obb_rc" -eq 0 && "$obb_code" == "200" ]]; then
+            obb_widgets="$(jq -r 'if type=="object" then length else 0 end' "$obb_tmp" 2>/dev/null || echo "0")"
+          fi
+          rm -f "$obb_tmp"
+          if [[ "$obb_rc" -ne 0 || "$obb_code" != "200" || ! "$obb_widgets" =~ ^[0-9]+$ || "$obb_widgets" -lt 32 ]]; then
             pok="false"
           fi
-          pnote="widgets=${obb_widgets}"
+          pnote="widgets=${obb_widgets} widgets_http=${obb_code}"
           ;;
       esac
     else
@@ -943,7 +950,7 @@ else
   record_gate "wsl_default_distro" "false" "distro=${ACTUAL_DISTRO:-unset} expected=${EXPECTED_WSL_DISTRO}"
 fi
 
-# Published listeners (including tier0-marimo-workbench.service), trading
+# Published listeners, trading
 # producers and Compose bindings have separate operating owners. Observe them
 # below. Only restart an already-enabled, non-parkable internal timer here,
 # and only after live broker port observation succeeded with zero traffic.
@@ -990,7 +997,7 @@ if [[ "$RECONCILE" == "true" ]]; then
   fi
 
   if [[ -b /dev/sdc && -r /proc/swaps ]]; then
-    if ! awk 'NR>1 {print $1}' /proc/swaps | grep -qx '/dev/sdc'; then
+    if ! awk 'NR>1 && $1 == "/dev/sdc" { found=1 } END { exit !found }' /proc/swaps; then
       log_line "RECONCILE" "Re-enabling WSL /dev/sdc swap..."
       if sudo -n swapon /dev/sdc >/dev/null 2>&1; then
         record_action "wsl_swap_reconcile" "true" "device=/dev/sdc enabled=true"
@@ -1247,9 +1254,8 @@ else
   record_gate "local_portals_15" "false" "healthy=${PORTALS_HEALTHY}/15 ${OTEL_NOTE} ${CADDY_NOTE} down=${PORTALS_DOWN[*]}"
 fi
 
-# Companion extended loopback portals (non-blocking observability & off-repo Marimo :12718)
+# Companion extended loopback portals (non-blocking observability)
 EXTENDED_PORTAL_SPECS=(
-  "marimo-workbench|http://127.0.0.1:12718/"
   "alertmanager|http://127.0.0.1:19093/-/healthy"
   "ntfy|http://127.0.0.1:18090/v1/health"
   "loki|http://127.0.0.1:3100/ready"
@@ -1259,17 +1265,15 @@ EXTENDED_PORTALS_HEALTHY=0
 for espec in "${EXTENDED_PORTAL_SPECS[@]}"; do
   epname="${espec%%|*}"
   epurl="${espec#*|}"
-  epcode="$(curl -sS -m 3 -o /dev/null -w '%{http_code}' "$epurl" 2>/dev/null || echo "000")"
+  epcode="000"
+  ep_rc=0
+  epcode="$(curl -sS -m 3 -o /dev/null -w '%{http_code}' "$epurl" 2>/dev/null)" || ep_rc=$?
+  if [[ "$ep_rc" -ne 0 ]]; then epcode="000"; fi
   epok="false"
   epnote="http_code=${epcode}"
-  if [[ "$epcode" =~ ^[23][0-9][0-9]$ ]]; then
+  if [[ "$ep_rc" -eq 0 && "$epcode" == "200" ]]; then
     epok="true"
     EXTENDED_PORTALS_HEALTHY=$((EXTENDED_PORTALS_HEALTHY + 1))
-    if [[ "$epname" == "marimo-workbench" && "$epcode" == "200" ]]; then
-      epnote="passwordless_loopback=true http_code=${epcode}"
-    elif [[ "$epname" == "marimo-workbench" && "$epcode" =~ ^30[23]$ ]]; then
-      epnote="token_guarded=true http_code=${epcode}"
-    fi
   fi
   log_line "INFO" "extended_portal.${epname}: ok=${epok} ${epnote}"
   EXTENDED_PORTALS_JSON="$(jq \
@@ -1687,7 +1691,7 @@ CG_LIVE_W="$(read_cgroup_int_or_null /sys/fs/cgroup/system.slice/tier0-live-supe
 CG_PAPER_W="$(read_cgroup_int_or_null /sys/fs/cgroup/system.slice/tier0-paper-farm-execution.service/cpu.weight)"
 
 SWAP_SDC_ACTIVE="false"
-if [[ -r /proc/swaps ]] && awk 'NR>1 {print $1}' /proc/swaps | grep -qx '/dev/sdc'; then
+if [[ -r /proc/swaps ]] && awk 'NR>1 && $1 == "/dev/sdc" { found=1 } END { exit !found }' /proc/swaps; then
   SWAP_SDC_ACTIVE="true"
 fi
 

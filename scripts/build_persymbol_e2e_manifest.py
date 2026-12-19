@@ -1802,7 +1802,6 @@ def discover_upstream_deep_links(
     grafana_base_url: str = "http://127.0.0.1:13001",
     optuna_base_url: str = "http://127.0.0.1:18080",
     duckdb_ui_url: str = "http://127.0.0.1:4213",
-    marimo_url: str = "http://127.0.0.1:12718",
 ) -> dict[str, Any]:
     """Index all unmodified Caddy HTML/.plotly.json tearsheets & upstream deep-link pointers."""
     ts_dir = data_root / "manifests" / "tearsheets"
@@ -1902,7 +1901,6 @@ def discover_upstream_deep_links(
                 f"{grafana_base_url.rstrip('/')}/d/tier0-order-presets-momentum"
             ),
             "duckdb_ui": f"{duckdb_ui_url.rstrip('/')}/",
-            "marimo": f"{marimo_url.rstrip('/')}/",
         },
         "sim_prewall_audit_duckdb": {
             "path": str(sim_audit_db),
@@ -2761,7 +2759,6 @@ def build_persymbol_e2e_manifest(
     grafana_base_url: str = "http://127.0.0.1:13001",
     optuna_base_url: str = "http://127.0.0.1:18080",
     duckdb_ui_url: str = "http://127.0.0.1:4213",
-    marimo_url: str = "http://127.0.0.1:12718",
 ) -> dict[str, Any]:
     """Build and atomically write the unified Per-Symbol 2020-2026 E2E manifest + Parquets."""
     t0 = time.monotonic()
@@ -2882,7 +2879,6 @@ def build_persymbol_e2e_manifest(
         grafana_base_url=grafana_base_url,
         optuna_base_url=optuna_base_url,
         duckdb_ui_url=duckdb_ui_url,
-        marimo_url=marimo_url,
     )
     naut_rows = _extract_nautilus_per_symbol_rows(
         sim_cov=sim_cov,

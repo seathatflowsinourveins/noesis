@@ -675,7 +675,7 @@ def test_verify_grand_reset_legacy_regex_behavior(tmp_path: Path) -> None:
             assert counts[name] == 1, f"pwsh Select-String failed to match {name}: {counts}"
 
 
-def test_preflight_resume_kit_scripts_and_playbook() -> None:
+def test_preflight_resume_kit_scripts_and_playbook(tmp_path: Path) -> None:
     ps1_path = REPO_ROOT / "scripts" / "preflight_resume.ps1"
     sh_path = REPO_ROOT / "scripts" / "preflight_resume.sh"
     playbook_path = REPO_ROOT / "docs" / "POST_RESTART_RESUME_PLAYBOOK.md"
@@ -702,10 +702,11 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "workstation_preflight_resume_manifest.json",
         "tier0.workstation-preflight-resume.v1",
         "finish_post_restart_cleanup.ps1",
-        "marimo-workbench",
-        "127.0.0.1:12718",
     ):
         assert token in ps1_txt, f"preflight_resume.ps1 missing required token {token!r}"
+    assert "marimo-workbench" not in ps1_txt
+    assert "127.0.0.1:12718" not in ps1_txt
+    assert "tier0-marimo-workbench.service" not in ps1_txt
     assert all(port in ps1_txt for port in LIVE_PORTS)
     for forbidden in ("wsl --shutdown", "Restart-Computer", "Stop-Computer"):
         assert forbidden not in ps1_txt
@@ -750,17 +751,114 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "tier0.workstation-preflight-resume.v1",
         "WSL_AGY_MCP_PATH",
         "scope=wsl2_agy",
-        "marimo-workbench",
-        "127.0.0.1:12718",
-        "tier0-marimo-workbench.service",
-        "systemctl --user",
         "orca_wsl_runtime_readiness",
         "orca_not_installed_ci_skip",
         "browser.headless.v1",
     ):
         assert token in sh_txt, f"preflight_resume.sh missing required token {token!r}"
-    assert "systemctl list-unit-files tier0-marimo-workbench.service" not in sh_txt
-    assert "systemctl start tier0-marimo-workbench.service" not in sh_txt
+    assert "marimo-workbench" not in sh_txt
+    assert "127.0.0.1:12718" not in sh_txt
+    assert "tier0-marimo-workbench.service" not in sh_txt
+    assert "^[23][0-9][0-9]$" not in sh_txt
+    assert '"$code" == "200"' in sh_txt and '"$epcode" == "200"' in sh_txt
+    assert "http://127.0.0.1:18080/dashboard" in sh_txt
+    assert "http://127.0.0.1:19090/-/ready" in sh_txt
+    assert 'obb_code" == "200"' in sh_txt and "widgets_http=" in sh_txt
+    assert '"$obb_widgets" -lt 32' in sh_txt
+    assert "$obbWidgets -ge 32" in ps1_txt
+    assert "-lt 400" not in ps1_txt
+    assert "-eq 200" in ps1_txt and "-MaximumRedirection 0" in ps1_txt
+    assert "http://127.0.0.1:18080/dashboard" in ps1_txt
+    assert "http://127.0.0.1:19090/-/ready" in ps1_txt
+    loc_fn_m = re.search(
+        r"function Invoke-PortalProbes\s*\{(.*?)^\}",
+        ps1_txt,
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    assert loc_fn_m is not None
+    assert "http://127.0.0.1:16900/widgets.json" in loc_fn_m.group(1)
+    assert "widgets=$obbWidgets widgets_http=$obbCode" in loc_fn_m.group(1)
+    assert "ConvertFrom-Json -NoEnumerate" in loc_fn_m.group(1)
+    assert '$wRaw.StartsWith("{")' in loc_fn_m.group(1)
+    loc_catch_m = re.search(
+        r"\}\s*catch\s*\{(.*?^\s{8}\})",
+        loc_fn_m.group(1),
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    assert loc_catch_m is not None
+    assert "$ok = $false" in loc_catch_m.group(1) and "$ok = $true" not in loc_catch_m.group(1)
+    ext_fn_m = re.search(
+        r"function Invoke-ExtendedPortalProbes\s*\{(.*?)^\}",
+        ps1_txt,
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    assert ext_fn_m is not None
+    ext_catch_m = re.search(
+        r"\}\s*catch\s*\{(.*?^\s{8}\})",
+        ext_fn_m.group(1),
+        flags=re.DOTALL | re.MULTILINE,
+    )
+    assert ext_catch_m is not None
+    assert "$ok = $false" in ext_catch_m.group(1) and "$ok = $true" not in ext_catch_m.group(1)
+
+    import configparser
+
+    openbb_unit_path = REPO_ROOT / "ops" / "systemd" / "tier0-openbb-backend.service"
+    openbb_unit_raw = openbb_unit_path.read_bytes()
+    assert b"\r\n" not in openbb_unit_raw, "ops/systemd/tier0-openbb-backend.service must use LF"
+    openbb_unit = openbb_unit_raw.decode("utf-8")
+    openbb_cfg = configparser.ConfigParser(strict=False, interpolation=None)
+    openbb_cfg.optionxform = lambda optionstr: optionstr
+    openbb_cfg.read_string(openbb_unit)
+    assert openbb_cfg["Service"]["WorkingDirectory"] == "~"
+    assert openbb_cfg["Install"]["WantedBy"] == "multi-user.target"
+    exec_pre = openbb_cfg["Service"]["ExecStartPre"]
+    exec_start = openbb_cfg["Service"]["ExecStart"]
+    exec_pre_active = "\n".join(
+        re.sub(r"\s+#.*$", "", line)
+        for line in exec_pre.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    exec_start_active = "\n".join(
+        re.sub(r"\s+#.*$", "", line)
+        for line in exec_start.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    assert "/usr/bin/true" not in exec_pre_active and "/bin/true" not in exec_pre_active
+    assert "/usr/bin/true" not in exec_start_active and "/bin/true" not in exec_start_active
+    assert not re.search(r"\bexit\b(?!\s+1\b)", exec_pre_active)
+    assert not re.search(r"(?:^|[;&|]\s*)true(?:\s|$)", exec_pre_active)
+    assert not re.search(r"\bexit\b(?!\s+1\b)", exec_start_active)
+    assert not re.search(r"(?:^|[;&|]\s*)true(?:\s|$)", exec_start_active)
+    assert "sha256sum --check --status" in exec_pre_active
+    assert "echo" not in exec_pre_active
+    assert "|| true" not in exec_pre_active and "|| true" not in exec_start_active
+    assert "set -euo pipefail" in exec_pre_active and "set -euo pipefail" in exec_start_active
+    assert "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847" in exec_pre_active
+    assert ":9223" in exec_pre_active and all(f":{port}" in exec_pre_active for port in LIVE_PORTS)
+    assert "uvicorn" in exec_start_active and ".venv/bin/" in exec_start_active
+    assert '--app-dir "$${repo_root}/src"' in exec_start_active
+    assert "tier0_sota.openbb_backend.main:app --host 127.0.0.1 --port 16900" in exec_start_active
+    openbb_active_lines = "\n".join(
+        re.sub(r"\s+#.*$", "", ln)
+        for ln in openbb_unit.splitlines()
+        if ln.strip() and not ln.lstrip().startswith("#")
+    )
+    assert "Environment=LIVE_EXECUTION_ENABLED=false" in openbb_active_lines
+    assert "LIVE_EXECUTION_ENABLED=false" in exec_start_active
+    assert "LIVE_EXECUTION_ENABLED=true" not in openbb_unit
+    assert "%h" not in openbb_unit
+    assert "openbb-tier0-backend" not in openbb_unit
+    assert "16902" not in openbb_unit
+    sa_exe = shutil.which("systemd-analyze")
+    if os.name != "nt" and sa_exe is not None:
+        sa = subprocess.run(
+            [sa_exe, "verify", "--man=no", str(openbb_unit_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert sa.returncode == 0, sa.stdout + sa.stderr
 
     marimo_unit = (REPO_ROOT / "docker" / "systemd" / "tier0-marimo-workbench.service").read_text(
         encoding="utf-8"
@@ -830,10 +928,163 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         "gh auth refresh",
         "just orca-doctor",
         "clean_legacy_hooks.sh",
+        "127.0.0.1:16900",
+        "http://127.0.0.1:6900/",
+        "17/17",
+        "GRAND_RESET_WSL_HYGIENE_ROLLOUT_RUNBOOK.md",
     ):
         assert token in playbook_txt, f"POST_RESTART_RESUME_PLAYBOOK.md missing {token!r}"
     assert not BANNED_IMPORT_RE.search(playbook_txt)
     assert not LIVE_ENABLE_RE.search(playbook_txt)
+
+    tailscale_ps1 = (
+        REPO_ROOT / "scripts" / "remote" / "setup_noesis_windows_tailscale_serve.ps1"
+    ).read_text(encoding="utf-8")
+    tcp_block = re.search(
+        r"\$TcpServePortMap\s*=\s*\[ordered\]@\{([^}]*)\}", tailscale_ps1, re.DOTALL
+    )
+    https_block = re.search(
+        r"\$HttpsServePortMap\s*=\s*\[ordered\]@\{([^}]*)\}", tailscale_ps1, re.DOTALL
+    )
+    assert tcp_block is not None and https_block is not None
+    tcp_active_lines = "\n".join(re.sub(r"#.*$", "", ln) for ln in tcp_block.group(1).splitlines())
+    https_active_lines = "\n".join(
+        re.sub(r"#.*$", "", ln) for ln in https_block.group(1).splitlines()
+    )
+    tcp_pairs = {int(e): int(i) for e, i in re.findall(r"(\d+)\s*=\s*(\d+)", tcp_active_lines)}
+    https_pairs = {int(e): int(i) for e, i in re.findall(r"(\d+)\s*=\s*(\d+)", https_active_lines)}
+    served_pairs = {**tcp_pairs, **https_pairs}
+    expected_tcp_pairs = {2222: 12222, 6768: 16768}
+    expected_https_core = {
+        1420: 11420,
+        3000: 13000,
+        3001: 13001,
+        5000: 15000,
+        6900: 16900,
+        7575: 17575,
+        8010: 18010,
+        8080: 18080,
+        8090: 18090,
+        8793: 18793,
+        9090: 19090,
+    }
+    assert tcp_pairs == expected_tcp_pairs
+    assert https_pairs in (expected_https_core, {**expected_https_core, 2718: 12718})
+    assert all(internal == ext + 10000 for ext, internal in served_pairs.items())
+    for ext, internal in sorted(tcp_pairs.items()):
+        assert f"TCP {ext} -> 127.0.0.1:{internal}" in playbook_txt
+    for ext, internal in sorted(https_pairs.items()):
+        if ext == 2718:
+            continue
+        assert (f"http://127.0.0.1:{ext}" in playbook_txt) or (f":{ext}" in playbook_txt)
+        assert str(internal) in playbook_txt
+    assert "http://127.0.0.1:8080/dashboard" in playbook_txt
+    assert "http://127.0.0.1:9090/-/ready" in playbook_txt
+    assert "`13` target endpoints (`2` TCP + `11` HTTPS)" in playbook_txt
+    assert "`11` post-retirement HTTPS portals" in playbook_txt
+    assert "| 13 | OpenBB Backend (Tailnet / Mac tunnel -> WSL `127.0.0.1:16900`) |" in playbook_txt
+    assert "`http://127.0.0.1:6900/`" in playbook_txt
+    assert "openbb-backend" in playbook_txt and "openbb-finos-backend" not in playbook_txt
+    assert "restic_backup_fresh" in playbook_txt
+
+    rollout_runbook = (REPO_ROOT / "docs" / "GRAND_RESET_WSL_HYGIENE_ROLLOUT_RUNBOOK.md").read_text(
+        encoding="utf-8"
+    )
+    runbook_lines = rollout_runbook.splitlines()
+    assert 150 <= len(runbook_lines) <= 260, (
+        f"GRAND_RESET_WSL_HYGIENE_ROLLOUT_RUNBOOK.md line count {len(runbook_lines)} out of range"
+    )
+    runbook_blocks = re.findall(r"```bash\n(.*?)```", rollout_runbook, flags=re.DOTALL)
+    assert len(runbook_blocks) == 11
+    for forbidden_embedded in ("<<'PY'", '<<"PY"', "<<PY", "/proc/", "shlex"):
+        assert forbidden_embedded not in rollout_runbook, (
+            f"Runbook must delegate to native OS/repo tools (found {forbidden_embedded!r})"
+        )
+    runbook_active_code = "\n".join(
+        re.sub(r"\s+#.*$", "", line)
+        for blk in runbook_blocks
+        for line in blk.splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    )
+    for token in (
+        "ad8071dcd4196c4c529c02107114ebfdda6692bc9d7c220031f1b19ea3e4d847",
+        "20261201T034403Z-d079b85d3ee8",
+        "tier0-live-supervisor.service",
+        "systemctl --user",
+        "tier0-marimo-workbench.service",
+        "tier0-openbb-backend.service",
+        "127.0.0.1:16900",
+        "widgets.json",
+        "(keys | length) >= 32",
+        "sha256sum -c",
+        "systemctl",
+        'git -C "$HOME/noesis" status --porcelain',
+        'git -C "$HOME/noesis" verify-commit "$TARGET_SHA"',
+        'git -C "$HOME/noesis" merge --ff-only "$TARGET_SHA"',
+        "docker compose",
+        "telemetry-exporter",
+        "docker-telemetry-exporter-1",
+        "docker inspect docker-telemetry-exporter-1 | jq -e",
+        "--retry-connrefused",
+        "scripts/preflight_resume.sh",
+        "curl -fsS",
+        "jq -se",
+        "datetime.fromisoformat",
+        "masked-runtime",
+        "OPENBB_FRAG_BEFORE",
+        "synthetic_supervisor_heartbeat_utc",
+        "submitter_telemetry_copied == false",
+        "paper_farm_live_performance_manifest.json.sha256",
+        "manifests/workstation_preflight_resume_manifest.json",
+        "manifests/paper_farm_live_performance_manifest.json",
+        "manifests/live_lane_performance_manifest.json",
+        "live/manifests/lossless_coverage_manifest.json",
+        "manifests/lossless_coverage_manifest.json",
+        "manifests/alpaca_pa1_live_automation_status.json",
+        "manifests/ibkr_du_4002_live_automation_status.json",
+        "docker/marimo/post_alert_sota_cockpit.py",
+        r"otel/opentelemetry-collector-contrib:0\.167\.0@sha256:[0-9a-f]{64}",
+        "logs/filelog",
+    ):
+        assert token in runbook_active_code, (
+            f"GRAND_RESET_WSL_HYGIENE_ROLLOUT_RUNBOOK.md active bash missing {token!r}"
+        )
+    assert "docker-otel-collector-1" not in rollout_runbook
+    assert "recreate otel-collector" not in rollout_runbook
+    assert "live/manifests/live_lane_performance_manifest.json" not in rollout_runbook
+    assert "Rollback" in rollout_runbook
+    assert "MAC_BROKER_PORTS=0" in rollout_runbook
+    assert not re.search(r"curl[^\n]*\|\|\s*true", runbook_active_code)
+    assert not re.search(r"lsof[^\n]*\|\|\s*true", runbook_active_code)
+    assert "reports/workstation_preflight_resume_manifest.json" not in rollout_runbook
+    assert not re.search(r"/(?:home|Users)/[A-Za-z0-9._-]+", rollout_runbook)
+    assert not re.search(r"(?m)^\s*!\s+grep\b", runbook_active_code)
+    assert not BANNED_IMPORT_RE.search(rollout_runbook)
+    assert not LIVE_ENABLE_RE.search(rollout_runbook)
+
+    for idx, blk in enumerate(runbook_blocks, 1):
+        blk_path = tmp_path / f"runbook_block_{idx}.sh"
+        blk_path.write_text("#!/usr/bin/env bash\n" + blk, encoding="utf-8")
+        if bash_exe is not None and not bash_exe.lower().endswith("\\system32\\bash.exe"):
+            bp = subprocess.run(
+                [bash_exe, "-n", str(blk_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert bp.returncode == 0, (
+                f"runbook block {idx} bash -n failed: {bp.stderr or bp.stdout}"
+            )
+        if shellcheck_exe is not None:
+            sp = subprocess.run(
+                [shellcheck_exe, "-s", "bash", str(blk_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert sp.returncode == 0, (
+                f"runbook block {idx} shellcheck failed:\n{sp.stdout}{sp.stderr}"
+            )
 
     z_cfg = tomllib.loads((REPO_ROOT / "zensical.toml").read_text(encoding="utf-8"))
     nav_targets = [next(iter(item.values())) for item in z_cfg["project"]["nav"]]
@@ -3932,7 +4183,7 @@ def test_wave_c_self_healing_automation_observability_and_ci_parity() -> None:
     assert "{{.Health}}" in ps1_text and "unhealthy" in ps1_text
     assert "TIER0_TAILSCALE_HOST" in ps1_text
     assert "orca-serve.service" in ps1_text
-    assert "tier0-marimo-workbench.service" in ps1_text
+    assert "tier0-marimo-workbench.service" not in ps1_text
     assert "$SystemdTimers = @(" in ps1_text
     assert 'Record-Gate -Name "wsl_systemd_timers"' in ps1_text
     assert "systemctl is-enabled" in ps1_text

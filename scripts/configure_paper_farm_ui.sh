@@ -70,7 +70,7 @@ if [[ -f "$tv_parquet" ]]; then
     mv -f "$tmp_tv" "$ui_dir/tv_audit.duckdb"
 fi
 
-# Build self-contained read-only SQL catalog for Marimo (enable_external_access=False) & DuckDB UI.
+# Build self-contained read-only SQL catalog for DuckDB UI (enable_external_access=False).
 tmp_ps="$ui_dir/.persymbol_manifest.duckdb.$$.tmp"
 rm -f "$tmp_ps"
 ps_rows_pq="$manifests_root/persymbol_e2e_2020_2026_rows.parquet"
