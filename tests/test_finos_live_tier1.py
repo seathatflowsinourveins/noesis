@@ -1911,7 +1911,7 @@ def test_adr0043_catalyst_schedule_widgets_and_endpoints(
     widgets_resp = client.get("/widgets.json")
     assert widgets_resp.status_code == 200
     widgets = widgets_resp.json()
-    assert len(widgets) == 32
+    assert len(widgets) == 31
     for wid in (
         "tier0_catalyst_timeline_lwc",
         "tier0_catalyst_schedule",

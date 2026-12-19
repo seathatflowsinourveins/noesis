@@ -783,7 +783,7 @@ def test_finos_34_widgets_zero_query_fragment_grafana_3part_fix_and_risk_immutab
     widgets_resp = client.get("/widgets.json")
     assert widgets_resp.status_code == 200
     widgets = widgets_resp.json()
-    assert len(widgets) == 32
+    assert len(widgets) == 31
 
     # Invariant: EVERY ONE of the 32 widgets has zero '?'/'#' in endpoint and gridData.w <= 40
     for wid, spec in widgets.items():
