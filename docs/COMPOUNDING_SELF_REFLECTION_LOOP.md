@@ -11,7 +11,7 @@ Pre-Wall Parquet Lake (<= 2026-10-15) -> NautilusTrader v2 + Rust hftbacktest
 Optuna 5.1.0 Study (optuna.db → Optuna Dashboard :8080) + skfolio / Clarabel.rs Weights
         │
         ▼ (Independent LONG / SHORT / COMBINED 6-Gate CPCV / DSR / Empirical PBO / Hansen SPA / HAC)
-MLflow 3.18.1 (:5000) + Inspect AI 0.3.297 (7/7 -> :7575) + DSPy 3.5.0 + dspy.GEPA (OmniRoute :20128)
+MLflow 3.18.1 (:15000) + Inspect AI 0.3.297 (7/7 -> :7575) + DSPy 3.5.0 + dspy.GEPA (OmniRoute :20128)
         │
         ├──► Caddy Manifests (:8793/compounding_self_reflection_manifest.json + /test-reports/allure/)
         ├──► Dagster 1.13.31 Schedule (:3000 — 9 active compounding assets / 13 total, Mon–Fri 18:00 America/New_York)
