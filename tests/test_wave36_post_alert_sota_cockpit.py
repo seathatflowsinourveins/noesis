@@ -877,7 +877,11 @@ def test_promotion_gate_nyse_calendar_zero_preservation_and_fallbacks(
     real_20d_doc = _seal_post_alert_doc(
         {
             "source_provenance": {
-                "forward_snapshots_file": {"present": True, "source": "alpaca_sip"}
+                "forward_snapshots_file": {
+                    "present": True,
+                    "source": "alpaca_sip",
+                    "snapshots_loaded": 30,
+                }
             },
             "records": [
                 {
@@ -3770,7 +3774,11 @@ def _assert_round7_p1_p2_remediations_and_fail_closed_invariants(tmp_path: Path)
     doc_sip_nodsr = _seal_post_alert_doc(
         {
             "source_provenance": {
-                "forward_snapshots_file": {"present": True, "source": "alpaca_sip"}
+                "forward_snapshots_file": {
+                    "present": True,
+                    "source": "alpaca_sip",
+                    "snapshots_loaded": 30,
+                }
             },
             "compounding_tuning_signals": {
                 "holdout_contaminated": False,
@@ -3788,7 +3796,11 @@ def _assert_round7_p1_p2_remediations_and_fail_closed_invariants(tmp_path: Path)
     doc_sip_dsr = _seal_post_alert_doc(
         {
             "source_provenance": {
-                "forward_snapshots_file": {"present": True, "source": "alpaca_sip"}
+                "forward_snapshots_file": {
+                    "present": True,
+                    "source": "alpaca_sip",
+                    "snapshots_loaded": 30,
+                }
             },
             "compounding_tuning_signals": {
                 "holdout_contaminated": False,
@@ -3896,7 +3908,11 @@ def _assert_round7_p1_p2_remediations_and_fail_closed_invariants(tmp_path: Path)
     dsr_zero_doc = _seal_post_alert_doc(
         {
             "source_provenance": {
-                "forward_snapshots_file": {"present": True, "source": "alpaca_sip"}
+                "forward_snapshots_file": {
+                    "present": True,
+                    "source": "alpaca_sip",
+                    "snapshots_loaded": 30,
+                }
             },
             "compounding_tuning_signals": {
                 "holdout_contaminated": False,
@@ -3917,13 +3933,16 @@ def _assert_round7_p1_p2_remediations_and_fail_closed_invariants(tmp_path: Path)
     contradict_pbo_doc = _seal_post_alert_doc(
         {
             "source_provenance": {
-                "forward_snapshots_file": {"present": True, "source": "alpaca_sip"}
+                "forward_snapshots_file": {
+                    "present": True,
+                    "source": "alpaca_sip",
+                    "snapshots_loaded": 30,
+                }
             },
             "compounding_tuning_signals": {
                 "holdout_contaminated": False,
                 "cpcv_pbo": 0.95,
                 "optuna_ready": True,
-                "optuna_refusal_reasons": ["CPCV_PBO_ABOVE_THRESHOLD"],
                 "by_track_signals": {
                     cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE: {
                         "cpcv_pbo": 0.20,
@@ -3946,7 +3965,11 @@ def _assert_round7_p1_p2_remediations_and_fail_closed_invariants(tmp_path: Path)
     hol_epoch_doc = _seal_post_alert_doc(
         {
             "source_provenance": {
-                "forward_snapshots_file": {"present": True, "source": "alpaca_sip"}
+                "forward_snapshots_file": {
+                    "present": True,
+                    "source": "alpaca_sip",
+                    "snapshots_loaded": 30,
+                }
             },
             "compounding_tuning_signals": {
                 "holdout_contaminated": False,
@@ -3967,7 +3990,25 @@ def _assert_round7_p1_p2_remediations_and_fail_closed_invariants(tmp_path: Path)
         {**_mk_20d_rec(i, symbol=f"BS{i:02d}"), "signal_ts_utc": "not-a-ts"} for i in range(21)
     ]
     p_cov_bad, _ = cockpit.build_post_alert_progress(
-        _seal_post_alert_doc({"records": cov_bad_sig}), now_utc=FIXED_NOW_UTC
+        _seal_post_alert_doc(
+            {
+                "source_provenance": {
+                    "forward_snapshots_file": {
+                        "present": True,
+                        "source": "alpaca_sip",
+                        "snapshots_loaded": 30,
+                    }
+                },
+                "compounding_tuning_signals": {
+                    "holdout_contaminated": False,
+                    "cpcv_pbo": 0.20,
+                    "optuna_ready": True,
+                    "oos_dsr": 0.98,
+                },
+                "records": cov_bad_sig,
+            }
+        ),
+        now_utc=FIXED_NOW_UTC,
     )
     assert (
         p_cov_bad[0].total_alerts == 51
@@ -4008,32 +4049,58 @@ def _assert_round7_p1_p2_remediations_and_fail_closed_invariants(tmp_path: Path)
         and p_ew.mature_progress_pct == 75.0
     )
 
-    # R8 P1-08..P1-12: row sum, non-native row, IBKR flat parity, expiry min, adverse missing perf
-    r8_multi_adv_perf, r8_multi_adv_cov = _valid_perf_and_cov_dicts(
+    # R8/R9 protection: row sum from passing baseline (perf=None, aggregate=0), multi-broker sum
+    _, r8_row_cov = _valid_perf_and_cov_dicts(
         extra_cov={
             "share_protection_table": [
                 {"symbol": "A", "unprotected_shares_count": 3, "all_shares_protected": False},
                 {"symbol": "B", "unprotected_shares_count": 5, "all_shares_protected": False},
             ],
-            "unprotected_shares_count": 8,
-            "all_shares_protected": False,
         }
     )
     s_multi = cockpit.build_cockpit_snapshot(
-        data_root=_mk_r7_root("r8_multi", r8_multi_adv_cov, r8_multi_adv_perf),
+        data_root=_mk_r7_root("r8_multi", r8_row_cov, None),
         repo_root=REPO_ROOT,
         now_utc=FIXED_NOW_UTC,
     )
     assert s_multi.safety.unprotected_shares_count == 8
-    # Real IBKR flat producer output omits all_shares_protected
+    assert s_multi.safety.protection_verified is False
+    r9_mb_perf, r9_mb_cov = _valid_perf_and_cov_dicts(
+        ibkr_unprotected=4,
+        extra_cov={
+            "share_protection_table": [
+                {"symbol": "A", "unprotected_shares_count": 8, "all_shares_protected": False}
+            ]
+        },
+    )
+    s_mb = cockpit.build_cockpit_snapshot(
+        data_root=_mk_r7_root("r9_mb", r9_mb_cov, r9_mb_perf),
+        repo_root=REPO_ROOT,
+        now_utc=FIXED_NOW_UTC,
+    )
+    assert s_mb.safety.unprotected_shares_count == 12
+    # Real IBKR flat producer output omits all_shares_protected & emits open_positions=[]
     ibkr_flat_perf, ibkr_flat_cov = _valid_perf_and_cov_dicts()
     ibkr_flat_perf["per_lane"]["IBKR_DU_4002"].pop("all_shares_protected")
+    ibkr_flat_perf["per_lane"]["IBKR_DU_4002"]["open_positions"] = []
+    ibkr_flat_perf["per_lane"]["IBKR_DU_4002"]["native_covered_shares"] = 0
     s_flat = cockpit.build_cockpit_snapshot(
         data_root=_mk_r7_root("r8_flat", ibkr_flat_cov, ibkr_flat_perf),
         repo_root=REPO_ROOT,
         now_utc=FIXED_NOW_UTC,
     )
     assert s_flat.safety.protection_verified is True and s_flat.safety.all_shares_protected is True
+    ibkr_bad_cnt = _valid_perf_and_cov_dicts()[0]
+    ibkr_bad_cnt["per_lane"]["IBKR_DU_4002"]["open_positions"] = []
+    ibkr_bad_cnt["per_lane"]["IBKR_DU_4002"]["open_positions_count"] = 1
+    assert (
+        cockpit.build_cockpit_snapshot(
+            data_root=_mk_r7_root("r9_bad_cnt", ibkr_flat_cov, ibkr_bad_cnt),
+            repo_root=REPO_ROOT,
+            now_utc=FIXED_NOW_UTC,
+        ).safety.protection_verified
+        is False
+    )
     # Expiry capped at 5s coverage TTL
     exp_cov = {
         **ibkr_flat_cov,
@@ -4100,7 +4167,8 @@ def _assert_round7_p1_p2_remediations_and_fail_closed_invariants(tmp_path: Path)
         (md8 / companion_rel).parent.mkdir(parents=True, exist_ok=True)
         (md8 / companion_rel).write_text(p_mut, encoding="utf-8")
         (md8 / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
-        assert cockpit.load_pine_companion_summary(md8).passes_v2_contract is False, p_lbl
+        pine_sum8 = cockpit.load_pine_companion_summary(md8)
+        assert pine_sum8.passes_v2_contract is False, p_lbl
 
     # R8 P1-19 / P1-20 / P2-06: DuckDB verdict_archive, non-numeric Optuna folds, NULL midpoint
     arch_db = tmp_path / "r8_arch" / "manifests" / "paper_farm_ui" / "sim_prewall_audit.duckdb"
@@ -4145,6 +4213,255 @@ def _assert_round7_p1_p2_remediations_and_fail_closed_invariants(tmp_path: Path)
         )
     }
     assert cb_rows["Custom Indicator Blocks"]["status"] == "AUDIT_DRIFT"
+
+    # R9 P1-01..P1-20 & P2-01..P2-03 additional targeted assertions
+    _, r9_whole_cov = _valid_perf_and_cov_dicts(
+        extra_cov={
+            "share_protection_table": [
+                {
+                    "symbol": "AAPL",
+                    "whole_shares": 10,
+                    "natively_protected_shares": 1,
+                    "unprotected_shares_count": 0,
+                    "all_shares_protected": True,
+                }
+            ],
+            "position_shares_total": 10,
+            "natively_protected_shares": 10,
+        }
+    )
+    assert (
+        cockpit.build_cockpit_snapshot(
+            data_root=_mk_r7_root("r9_whole", r9_whole_cov, base_perf),
+            repo_root=REPO_ROOT,
+            now_utc=FIXED_NOW_UTC,
+        ).safety.protection_verified
+        is False
+    )
+    # R9 P1-06 real monitor forward_snapshots_file without `source` key passes
+    mon_fwd_doc = _seal_post_alert_doc(
+        {
+            "source_provenance": {
+                "forward_snapshots_file": {
+                    "present": True,
+                    "path": "/data/fwd_sip.jsonl",
+                    "sha256": "a" * 64,
+                    "raw_rows_seen": 30,
+                    "snapshots_loaded": 30,
+                }
+            },
+            "records": recs_30,
+        }
+    )
+    assert cockpit._manifest_has_real_sip_provenance(mon_fwd_doc) is True
+    bad_iex_fwd = _seal_post_alert_doc(
+        {
+            "source_provenance": {
+                "forward_snapshots_file": {
+                    "present": True,
+                    "source": "alpaca_sip",
+                    "feed": "iex",
+                    "snapshots_loaded": 30,
+                }
+            },
+            "records": recs_30,
+        }
+    )
+    assert cockpit._manifest_has_real_sip_provenance(bad_iex_fwd) is False
+    # R9 P1-09/10/11/12/P2-01: bar>eval, 1e2 dedup, Z==+00:00 conflict, mae_r<-0.75
+    r9_bar_gt_eval = [
+        {**_mk_20d_rec(i), "bar_ts_utc": f"{r7_days[i % 20].isoformat()}T15:30:00.000000001Z"}
+        if i == 0
+        else _mk_20d_rec(i)
+        for i in range(30)
+    ]
+    assert (
+        cockpit.build_post_alert_progress(
+            _seal_post_alert_doc({"records": r9_bar_gt_eval}), now_utc=FIXED_NOW_UTC
+        )[0][0].mature_n
+        == 29
+    )
+    r9_1e2 = [_mk_20d_rec(i) for i in range(29)] + [{**_mk_20d_rec(0), "entry_price": "1e2"}]
+    assert (
+        cockpit.build_post_alert_progress(
+            _seal_post_alert_doc({"records": r9_1e2}), now_utc=FIXED_NOW_UTC
+        )[0][0].mature_n
+        == 29
+    )
+    r9_tz_eq = [
+        {**_mk_20d_rec(0)},
+        {**_mk_20d_rec(0), "eval_ts_utc": f"{r7_days[0].isoformat()}T15:30:00+00:00"},
+    ]
+    assert (
+        cockpit.build_post_alert_progress(
+            _seal_post_alert_doc({"records": r9_tz_eq}), now_utc=FIXED_NOW_UTC
+        )[0][0].mature_n
+        == 1
+    )
+    r9_mae_bad = _mk_20d_rec(0, mae_r=-2.0)
+    assert (
+        cockpit.build_post_alert_progress(
+            _seal_post_alert_doc({"records": [r9_mae_bad]}), now_utc=FIXED_NOW_UTC
+        )[0][0].mature_n
+        == 0
+    )
+    # R9 P1-13..18 & P2-02: pine leaks & Optuna Int64 overflow
+    for r9_plbl, r9_pmut in (
+        (
+            "p1_13_if_gt",
+            canon_pine.replace(
+                "bool raw_ign_long",
+                "bool leak_htf = false\nif close\n    > htf_rating\n"
+                "    leak_htf := true\nbool raw_ign_long",
+                1,
+            ).replace(
+                "barstate.isconfirmed and vwap_ready",
+                "barstate.isconfirmed and leak_htf and vwap_ready",
+                1,
+            ),
+        ),
+        (
+            "p1_16_sub_cancel",
+            canon_pine.replace("plot(tv_rvol,", "plot(tv_rvol[1] - tv_rvol[1],", 1),
+        ),
+        (
+            "p1_16_nz_cancel",
+            canon_pine.replace("plot(tv_rvol,", "plot(nz(tv_rvol) - nz(tv_rvol),", 1),
+        ),
+        (
+            "p1_17_pos_offset",
+            canon_pine.replace(
+                'plotshape(early_ign_long,  title="Pure Upstream Early Ignition Long",  '
+                "style=shape.triangleup,   location=location.belowbar, color=color.lime,   "
+                "size=size.small, display=display.pane + display.data_window)",
+                'plotshape(early_ign_long, "Pure Upstream Early Ignition Long", '
+                "shape.triangleup, location.belowbar, color.lime, -5, "
+                "size=size.small, display=display.pane + display.data_window)",
+                1,
+            ),
+        ),
+        ("p1_18_barcolor", canon_pine + "\nbarcolor(color.yellow)\n"),
+    ):
+        assert r9_pmut != canon_pine, r9_plbl
+        md9 = tmp_path / f"r9_{r9_plbl}"
+        (md9 / companion_rel).parent.mkdir(parents=True, exist_ok=True)
+        (md9 / companion_rel).write_text(r9_pmut, encoding="utf-8")
+        (md9 / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+        r9_sum = cockpit.load_pine_companion_summary(md9)
+        assert r9_sum.passes_v2_contract is False, r9_plbl
+    df_int64 = cockpit.build_optuna_cpcv_df(
+        {"s1": {"verdict": "ACCEPTED", "n_folds": 10**20, "falsification": {"passed": True}}},
+        {"present": False},
+        now_utc=FIXED_NOW_UTC,
+    )
+    assert df_int64["falsification_passed"].to_list() == [False]
+    # R9 P1-08/P1-11/P1-15/P1-18/P1-19/P1-20 additional assertions (0 new node IDs)
+    r9_null_track = _seal_post_alert_doc(
+        {
+            "source_provenance": {
+                "forward_snapshots_file": {
+                    "present": True,
+                    "source": "alpaca_sip",
+                    "snapshots_loaded": 30,
+                }
+            },
+            "compounding_tuning_signals": {
+                "holdout_contaminated": False,
+                "cpcv_pbo": 0.2,
+                "optuna_ready": True,
+                "oos_dsr": 0.96,
+                "by_track_signals": {cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE: None},
+            },
+            "records": recs_30,
+        }
+    )
+    assert (
+        cockpit.build_post_alert_progress(r9_null_track, now_utc=FIXED_NOW_UTC)[0][
+            0
+        ].promotion_clearance_status
+        == "PAPER_SHADOW_ONLY"
+    )
+    r9_x_a = [
+        {**_mk_20d_rec(0), "track": cockpit.TRACK_1_TECHNICAL_SECTOR_MID_LARGE},
+        {**_mk_20d_rec(0), "track": cockpit.TRACK_2_SMALL_CAP_EARLY_EXTREME},
+    ]
+    assert all(
+        tp.mature_n == 0
+        for tp in cockpit.build_post_alert_progress(
+            _seal_post_alert_doc({"records": r9_x_a}), now_utc=FIXED_NOW_UTC
+        )[0]
+    )
+    assert all(
+        tp.mature_n == 0
+        for tp in cockpit.build_post_alert_progress(
+            _seal_post_alert_doc({"records": list(reversed(r9_x_a))}), now_utc=FIXED_NOW_UTC
+        )[0]
+    )
+    for r9_extra_lbl, r9_extra_mut in (
+        (
+            "p1_15_htf_tern",
+            canon_pine.replace(
+                'i_htf_tf        = input.timeframe("5", '
+                '"MTF Agreement/Sizing Timeframe (Non-Gating)", group=grp_up)',
+                'i_htf_tf        = input.timeframe("5", '
+                '"MTF Agreement/Sizing Timeframe (Non-Gating)", group=grp_up) ? "1T" : "5"',
+                1,
+            ),
+        ),
+        (
+            "p1_18_kama_fake",
+            canon_pine.replace('title="Official ta/14 KAMA"', 'title="Fake KAMA"', 1),
+        ),
+    ):
+        assert r9_extra_mut != canon_pine, r9_extra_lbl
+        md9e = tmp_path / f"r9e_{r9_extra_lbl}"
+        (md9e / companion_rel).parent.mkdir(parents=True, exist_ok=True)
+        (md9e / companion_rel).write_text(r9_extra_mut, encoding="utf-8")
+        (md9e / "upstream-map.toml").write_text(canon_umap, encoding="utf-8")
+        r9e_sum = cockpit.load_pine_companion_summary(md9e)
+        assert r9e_sum.passes_v2_contract is False, r9_extra_lbl
+    r9_db_x = tmp_path / "r9_db_x" / "manifests" / "paper_farm_ui" / "sim_prewall_audit.duckdb"
+    r9_db_x.parent.mkdir(parents=True, exist_ok=True)
+    with duckdb.connect(str(r9_db_x)) as conn:
+        conn.execute("CREATE TABLE cpcv_folds (fold INT)")
+        conn.execute("INSERT INTO cpcv_folds VALUES (1), (NULL)")
+        conn.execute(
+            "CREATE TABLE h109_six_gate_verdicts (id INT, passed BOOLEAN, verdict VARCHAR)"
+        )
+        conn.execute("INSERT INTO h109_six_gate_verdicts VALUES (1, true, 'FAIL')")
+    assert cockpit.build_cockpit_snapshot(
+        data_root=tmp_path / "r9_db_x", repo_root=REPO_ROOT, now_utc=FIXED_NOW_UTC
+    ).optuna_cpcv_df["falsification_passed"].to_list() == [False]
+    assert cockpit.build_optuna_cpcv_df(
+        {
+            "optuna_ready": False,
+            "s1": {
+                "verdict": "ACCEPTED",
+                "n_folds": 3,
+                "holdout_contaminated": False,
+                "mode": "prewall_pit",
+                "generated_at_utc": "2026-12-16T22:00:00Z",
+                "falsification": {"passed": True},
+            },
+        },
+        {"present": False},
+        now_utc=FIXED_NOW_UTC,
+    )["falsification_passed"].to_list() == [False]
+    assert cockpit.build_optuna_cpcv_df(
+        {
+            "holdout_start_utc": "2026-12-01T00:00:00Z",
+            "s1": {
+                "verdict": "ACCEPTED",
+                "n_folds": 3,
+                "holdout_contaminated": False,
+                "mode": "prewall_pit",
+                "as_of_utc": "2026-12-10T00:00:00Z",
+                "falsification": {"passed": True},
+            },
+        },
+        {"present": False},
+        now_utc=FIXED_NOW_UTC,
+    )["falsification_passed"].to_list() == [False]
 
     # P1-09..17: Round 7 Pine regressions
     r7_pine_muts = (

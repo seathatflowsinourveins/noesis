@@ -41,12 +41,14 @@ def _():
     )
 
     refresh_btn = mo.ui.run_button(label="Refresh Snapshot")
+    live_clock = mo.ui.refresh(default_interval="5s")
     return (
         TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
         TRACK_2_SMALL_CAP_EARLY_EXTREME,
         build_cockpit_snapshot,
         filter_early_mover_ranker_df,
         format_ranker_display_df,
+        live_clock,
         mo,
         os,
         pl,
@@ -70,10 +72,12 @@ def _(build_cockpit_snapshot, os, refresh_btn, repo_root):
 def _(
     TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
     TRACK_2_SMALL_CAP_EARLY_EXTREME,
+    live_clock,
     mo,
     refresh_btn,
     snapshot,
 ):
+    _ = live_clock.value
     _safety = snapshot.safety
     _t1 = snapshot.track_progress[0]
     _t2 = snapshot.track_progress[1]
@@ -247,7 +251,7 @@ def _(
     )
 
     toolbar = mo.hstack(
-        [track_picker, hide_chase_switch, symbol_search, refresh_btn],
+        [track_picker, hide_chase_switch, symbol_search, refresh_btn, live_clock],
         justify="start",
         align="end",
         gap=1.25,
@@ -268,15 +272,19 @@ def _(
 @app.cell
 def _(
     TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+    TRACK_2_SMALL_CAP_EARLY_EXTREME,
     filter_early_mover_ranker_df,
     format_ranker_display_df,
     hide_chase_switch,
+    live_clock,
     mo,
     pl,
     snapshot,
     symbol_search,
     track_picker,
 ):
+    _ = live_clock.value
+
     def _short_track(val: str) -> str:
         return "T1 Mid/Large" if val == TRACK_1_TECHNICAL_SECTOR_MID_LARGE else "T2 Small-Cap"
 
@@ -317,6 +325,23 @@ def _(
         )
 
     # ── View 2: After-Alert Performance & Compounding Monitor ─────────────────
+    _raw_pick = str(track_picker.value) if track_picker is not None else "ALL"
+    _pick_alias = {
+        "All Tracks": "ALL",
+        "ALL": "ALL",
+        "Track 1: Mid/Large": TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+        "T1": TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+        TRACK_1_TECHNICAL_SECTOR_MID_LARGE: TRACK_1_TECHNICAL_SECTOR_MID_LARGE,
+        "Track 2: Small-Cap": TRACK_2_SMALL_CAP_EARLY_EXTREME,
+        "T2": TRACK_2_SMALL_CAP_EARLY_EXTREME,
+        TRACK_2_SMALL_CAP_EARLY_EXTREME: TRACK_2_SMALL_CAP_EARLY_EXTREME,
+    }
+    _active_tp = _pick_alias.get(_raw_pick, _raw_pick)
+    _callout_scope = (
+        list(snapshot.track_progress)
+        if _active_tp == "ALL"
+        else [tp for tp in snapshot.track_progress if tp.track == _active_tp]
+    )
     _track_rows = [
         {
             "track": _short_track(tp.track),
@@ -330,20 +355,16 @@ def _(
             "pending": tp.pending_outcome,
             "net_bps": tp.mean_net_bps if tp.mean_net_bps is not None else "N/A",
             "r_mult": tp.mean_r_multiple if tp.mean_r_multiple is not None else "N/A",
+            "real_sip": tp.real_sip_verified,
             "dsr": f"{tp.dsr_value:.2f}" if tp.dsr_value is not None else "N/A",
             "clearance": tp.promotion_clearance_status,
             "gate": tp.promotion_gate_status,
         }
-        for tp in snapshot.track_progress
+        for tp in _callout_scope
     ]
     _track_summary_df = pl.DataFrame(_track_rows)
+    _sip_scope_ok = bool(_callout_scope) and all(tp.real_sip_verified for tp in _callout_scope)
 
-    _active_tp = str(track_picker.value) if track_picker is not None else "ALL"
-    _callout_scope = (
-        list(snapshot.track_progress)
-        if _active_tp == "ALL"
-        else [tp for tp in snapshot.track_progress if tp.track == _active_tp]
-    )
     _cleared_tracks = [
         tp.track
         for tp in _callout_scope
@@ -354,24 +375,39 @@ def _(
         for tp in _callout_scope
         if tp.promotion_gate_status == "ELIGIBLE_FOR_AB_EVALUATION"
     ]
-    if _cleared_tracks:
+    _shadow_tracks = [
+        tp.track
+        for tp in _callout_scope
+        if tp.promotion_clearance_status != "PAPER_PROMOTION_ELIGIBLE"
+    ]
+    if _cleared_tracks and not _shadow_tracks:
         _gate_txt = (
-            "PROMOTION CLEARED (PAPER_PROMOTION_ELIGIBLE) for "
+            f"PROMOTION CLEARED (PAPER_PROMOTION_ELIGIBLE | real_sip_verified={_sip_scope_ok}) for "
             + ", ".join(_cleared_tracks)
             + ": >=30 mature real-SIP outcomes, >=20 NYSE sessions, coverage>=0.60, "
             "net_bps>0, obj>0, CPCV PBO<0.50, and DSR>=0.95."
         )
         _gate_kind = "success"
+    elif _cleared_tracks:
+        _gate_txt = (
+            f"PARTIAL CLEARANCE (real_sip_verified={_sip_scope_ok}) — CLEARED: "
+            + ", ".join(_cleared_tracks)
+            + " | PAPER_SHADOW_ONLY: "
+            + ", ".join(_shadow_tracks)
+        )
+        _gate_kind = "warn"
     elif _ab_tracks:
         _gate_txt = (
-            "RESEARCH A/B ELIGIBLE ONLY (PAPER_SHADOW_ONLY) for "
+            f"RESEARCH A/B ELIGIBLE ONLY (PAPER_SHADOW_ONLY | "
+            f"real_sip_verified={_sip_scope_ok}) for "
             + ", ".join(_ab_tracks)
             + ": threshold mutation stays locked until real-SIP + DSR>=0.95."
         )
         _gate_kind = "warn"
     else:
         _gate_txt = (
-            "PROMOTION GATE FAIL-CLOSED (INSUFFICIENT_SAMPLE):\n"
+            f"PROMOTION GATE FAIL-CLOSED (INSUFFICIENT_SAMPLE | "
+            f"real_sip_verified={_sip_scope_ok}):\n"
             "Threshold mutation stays locked until >=30 mature real-SIP outcomes,\n"
             ">=20 NYSE sessions, coverage>=0.60, net_bps>0, obj>0, CPCV PBO<0.50, and DSR>=0.95."
         )
@@ -481,6 +517,18 @@ def _(
 
     # ── View 3: Tiered Lossless Symbol Auto-Handle & Safety Telemetry ─────────
     _safety = snapshot.safety
+    from datetime import UTC as _UTC3
+    from datetime import datetime as _dt3
+
+    _v3_exp_dt = None
+    if _safety.protection_expires_at_utc:
+        try:
+            _v3_exp_dt = _dt3.fromisoformat(
+                _safety.protection_expires_at_utc.replace("Z", "+00:00")
+            ).astimezone(_UTC3)
+        except ValueError:
+            _v3_exp_dt = None
+    _v3_expired = _v3_exp_dt is not None and _dt3.now(_UTC3) >= _v3_exp_dt
     _safety_rows = pl.DataFrame(
         [
             {"invariant": "paper_only", "value": str(_safety.paper_only), "authority": "Immutable"},
@@ -512,13 +560,18 @@ def _(
             {
                 "invariant": "unprotected_shares",
                 "value": (
-                    str(_safety.unprotected_shares_count)
-                    if _safety.protection_verified and _safety.unprotected_shares_count is not None
+                    "EXPIRED (STALE COVERAGE)"
+                    if _v3_expired
                     else (
-                        f"{_safety.unprotected_shares_count} (UNVERIFIED)"
-                        if _safety.unprotected_shares_count is not None
-                        and _safety.unprotected_shares_count > 0
-                        else "UNVERIFIED (NO DATA)"
+                        str(_safety.unprotected_shares_count)
+                        if _safety.protection_verified
+                        and _safety.unprotected_shares_count is not None
+                        else (
+                            f"{_safety.unprotected_shares_count} (UNVERIFIED)"
+                            if _safety.unprotected_shares_count is not None
+                            and _safety.unprotected_shares_count > 0
+                            else "UNVERIFIED (NO DATA)"
+                        )
                     )
                 ),
                 "authority": "100% native-stop coverage",
