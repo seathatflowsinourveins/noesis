@@ -1405,6 +1405,53 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
                 "watchlists": {"active": {"cloud_watchlist_id": "357054653"}},
             }
         )
+    # Phase-5 P1 #2/#3 & P2 #6: nested alert_bound aliases, paired role checks & active metadata.
+    _nested_alert_bad = {
+        "authenticated": True,
+        "watchlists": {
+            "active": {"id": "357504680"},
+            "alert_bound": {"id": "357553990"},
+        },
+        "watchlist_sync_payload": {
+            "watchlists": {"alert_bound": {"id": "357054653"}},
+        },
+    }
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_watchlist_sync_payload(
+            {"active_session": "RTH", "tickets": [], "standby_presets": []},
+            sync_receipt=_nested_alert_bad,
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            tv_cloud_sync=_nested_alert_bad,
+        )
+    _pair_bad_wls = {
+        "watchlists": {
+            "active": {"watchlist_id": "357504680"},
+            "alert_bound": {"watchlist_id": "357553990", "id": "357054653"},
+        }
+    }
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        _summarize_tv_cloud_mcp_sync(_pair_bad_wls)
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_alert_and_screener_blueprints(
+            {"active_session": "RTH"}, watchlist_payload=_pair_bad_wls
+        )
+    _active_meta = _summarize_tv_cloud_mcp_sync(
+        {
+            "watchlists": {
+                "active": {
+                    "id": "357504680",
+                    "name": "Example",
+                    "symbols": ["NASDAQ:NVDA", "AMEX:SPY"],
+                }
+            }
+        }
+    )
+    assert _active_meta["cloud_watchlist_id"] == "357504680"
+    assert _active_meta["cloud_watchlist_name"] == "Example"
+    assert _active_meta["cloud_watchlist_symbol_count"] == 2
     # P1-12: live_intake=True rejects injected clock before mkdir/pruning.
     import tempfile
 

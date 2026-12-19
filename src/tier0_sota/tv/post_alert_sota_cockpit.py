@@ -283,7 +283,7 @@ _EXPECTED_DISPLAY_CONDITIONS: Final[dict[str, tuple[str, str]]] = {
 
 
 def _scan_pine_code(src: str) -> tuple[str, str, bool]:
-    """Scan Pine comments and strings in one pass; return ``(code_only, uncommented, ok)``."""
+    """Scan Pine comments and strings in one pass; preserve exact length/offsets of ``src``."""
     masked: list[str] = []
     uncommented: list[str] = []
     i = 0
@@ -291,9 +291,13 @@ def _scan_pine_code(src: str) -> tuple[str, str, bool]:
     while i < n:
         ch = src[i]
         if ch == "/" and i + 1 < n and src[i + 1] == "/":
+            start = i
             i += 2
             while i < n and src[i] != "\n":
                 i += 1
+            blank = " " * (i - start)
+            masked.append(blank)
+            uncommented.append(blank)
             continue
         triple = src[i : i + 3]
         if triple in {"'''", '"""'}:
@@ -357,36 +361,89 @@ def _scan_pine_code(src: str) -> tuple[str, str, bool]:
     return "".join(masked), "".join(uncommented), True
 
 
+def _extract_alertcondition_args(
+    masked: str, uncommented: str
+) -> list[tuple[str, str, str]] | None:
+    """Parse each executable ``alertcondition(...)`` call via balanced parens on masked source."""
+    lit_re = re.compile(r'^"((?:\\.|[^"\\])*)"$')
+    ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+    kw_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*")
+    pos_names = ("condition", "title", "message")
+    calls: list[tuple[str, str, str]] = []
+    for m in re.finditer(r"(?<![\w.])alertcondition\s*\(", masked):
+        lparen = m.end() - 1
+        depth = 1
+        j = lparen + 1
+        n = len(masked)
+        arg_spans: list[tuple[int, int]] = []
+        a_start = j
+        while j < n and depth > 0:
+            c = masked[j]
+            if c in {"(", "["}:
+                depth += 1
+            elif c in {")", "]"}:
+                depth -= 1
+                if depth == 0:
+                    arg_spans.append((a_start, j))
+                    break
+            elif c == "," and depth == 1:
+                arg_spans.append((a_start, j))
+                a_start = j + 1
+            j += 1
+        if depth != 0 or len(arg_spans) > 3:
+            return None
+        parsed: dict[str, str] = {}
+        seen_kw = False
+        for idx, (s, e) in enumerate(arg_spans):
+            m_arg = masked[s:e].strip()
+            u_arg = uncommented[s:e].strip()
+            if not m_arg:
+                return None
+            km = kw_re.match(m_arg)
+            if km is not None:
+                seen_kw = True
+                key = km.group(1)
+                if key not in pos_names or key in parsed:
+                    return None
+                val_m = m_arg[km.end() :].strip()
+                val_u = u_arg[km.end() :].strip()
+            else:
+                if seen_kw or idx >= len(pos_names):
+                    return None
+                key = pos_names[idx]
+                if key in parsed:
+                    return None
+                val_m = m_arg
+                val_u = u_arg
+            if key == "condition":
+                if ident_re.match(val_m) is None:
+                    return None
+                parsed[key] = val_m
+            else:
+                lm = lit_re.match(val_u)
+                if lm is None:
+                    return None
+                parsed[key] = lm.group(1)
+        if not all(k in parsed for k in pos_names):
+            return None
+        calls.append((parsed["condition"], parsed["title"], parsed["message"]))
+    return calls
+
+
 def _validate_pine_display_messages(masked: str, uncommented: str) -> bool:
-    """Validate all 3 executable alertcondition JSON messages strictly."""
+    """Validate all 3 executable alertcondition calls (condition, title, JSON message)."""
     from tier0_sota.tv import bridge as _bridge
     from tier0_sota.tv.publisher import _invalid_constant, _unique_object
 
-    if len(re.findall(r"(?<![\w.])alertcondition\s*\(", masked)) != 3:
+    calls = _extract_alertcondition_args(masked, uncommented)
+    if calls is None or len(calls) != 3:
         return False
-    masked_lines = masked.splitlines()
-    orig_lines = uncommented.splitlines()
-    if len(masked_lines) != len(orig_lines):
-        return False
-    ac_lines = [
-        orig_lines[idx]
-        for idx, mline in enumerate(masked_lines)
-        if re.match(r"^\s*alertcondition\s*\(", mline)
-    ]
-    if len(ac_lines) != 3:
-        return False
-    line_re = re.compile(
-        r"^\s*alertcondition\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,[^\n]*?"
-        r'\bmessage\s*=\s*"((?:\\.|[^"\\])*)"\s*\)\s*$'
-    )
     seen: set[str] = set()
-    for ln in ac_lines:
-        m = line_re.match(ln)
-        if m is None:
-            return False
-        cond_name, raw_esc = m.group(1), m.group(2)
+    for cond_name, raw_title, raw_esc in calls:
         expected = _EXPECTED_DISPLAY_CONDITIONS.get(cond_name)
         if expected is None or cond_name in seen:
+            return False
+        if raw_title != expected[0]:
             return False
         seen.add(cond_name)
         unesc = raw_esc.replace('\\"', '"')
@@ -413,8 +470,23 @@ def _validate_pine_display_messages(masked: str, uncommented: str) -> bool:
     return seen == set(_EXPECTED_DISPLAY_CONDITIONS)
 
 
+def _blank_non_exec_alertcondition_tokens(raw_src: str, code_only: str) -> str:
+    """Blank ``alertcondition(`` tokens inside comments/strings while preserving line layout."""
+    chars = list(raw_src)
+    changed = False
+    for m in re.finditer(r"(?<![\w.])alertcondition\s*\(", raw_src):
+        if code_only[m.start() : m.end()] != raw_src[m.start() : m.end()]:
+            changed = True
+            for k in range(m.start(), m.end()):
+                if chars[k] != "\n":
+                    chars[k] = " "
+    return "".join(chars) if changed else raw_src
+
+
 def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionCockpitSummary:
     """Audit the live canonical #462 Pine companion via ``tv_indicator_layout_manifest``."""
+    import tempfile
+
     resolved = repo_root if repo_root is not None else Path(__file__).resolve().parents[3]
     companion_path = resolved / _tv_layout.V2_COMPANION_REL_PATH
     umap_path = resolved / "upstream-map.toml"
@@ -428,11 +500,23 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
             return PineCompanionCockpitSummary()
         raw_alert_calls = len(re.findall(r"(?m)(?<![\w.])alert\s*\(", code_only))
         exec_ac_count = len(re.findall(r"(?<![\w.])alertcondition\s*\(", code_only))
+        masked_plot_slots = _tv_layout.estimate_pine_plot_slots(code_only)
         display_msgs_ok = _validate_pine_display_messages(code_only, uncommented)
-        audit = _tv_layout.audit_pure_upstream_pine_script(companion_path, resolved)
+        sanitized_src = _blank_non_exec_alertcondition_tokens(raw_src, code_only)
+        if sanitized_src == raw_src:
+            expected_audit_sha = raw_sha
+            audit = _tv_layout.audit_pure_upstream_pine_script(companion_path, resolved)
+            script_path = audit.script_path
+        else:
+            expected_audit_sha = hashlib.sha256(sanitized_src.encode("utf-8")).hexdigest()
+            with tempfile.TemporaryDirectory() as _td:
+                tmp_pine = Path(_td) / companion_path.name
+                tmp_pine.write_text(sanitized_src, encoding="utf-8")
+                audit = _tv_layout.audit_pure_upstream_pine_script(tmp_pine, resolved)
+            script_path = _tv_layout.V2_COMPANION_REL_PATH
     except (OSError, UnicodeDecodeError, ValueError, _tv_layout.UpstreamMapAdmissionError):
         return PineCompanionCockpitSummary()
-    if not hmac.compare_digest(audit.script_sha256, raw_sha):
+    if not hmac.compare_digest(audit.script_sha256, expected_audit_sha):
         return PineCompanionCockpitSummary()
     ta_pin = next(
         (imp for imp in audit.imports_found if imp.startswith("TradingView/ta/")),
@@ -444,12 +528,13 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
         and ta_pin == "TradingView/ta/14"
         and raw_alert_calls == 0
         and exec_ac_count == 3
+        and masked_plot_slots <= audit.max_plot_slots
         and display_msgs_ok
     )
     return PineCompanionCockpitSummary(
-        script_path=audit.script_path,
+        script_path=script_path,
         loc=audit.loc,
-        plot_slots=audit.plot_slots,
+        plot_slots=masked_plot_slots,
         max_plot_slots=audit.max_plot_slots,
         request_calls=audit.request_calls,
         alertcondition_count=exec_ac_count,

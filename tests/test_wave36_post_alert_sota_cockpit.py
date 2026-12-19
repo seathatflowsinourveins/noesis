@@ -1037,6 +1037,49 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
     # Unterminated string literal fails closed.
     p15_pine.write_text(pine_orig + "\nstring broken = 'unclosed\n", encoding="utf-8")
     assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # Phase-5 P1 #1: message= from a following log.info() call cannot satisfy alertcondition.
+    _long_msg = (
+        r'message="{\"schema_version\":\"tier0.tv-display-alert.v1\",'
+        r"\"signal\":\"PURE_UPSTREAM_EARLY_IGNITION_LONG\",\"symbol\":\"{{ticker}}\","
+        r"\"bar_confirmed\":true,\"side\":\"BUY\",\"trigger_price\":{{close}},"
+        r"\"qty\":1,\"paper_only\":true,\"semi_auto_confirmed\":false,"
+        r'\"order_eligible\":false,\"data_source\":\"tradingview_pine_v6\"}"'
+    )
+    p15_pine.write_text(
+        pine_orig.replace(
+            _long_msg,
+            'message="BAD"), log.info(' + _long_msg,
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # Phase-5 P1 #4: swapped LONG/SHORT alertcondition titles fail closed.
+    p15_pine.write_text(
+        pine_orig.replace('title="PURE_UPSTREAM_EARLY_IGNITION_LONG"', 'title="__SWAP_TMP__"', 1)
+        .replace(
+            'title="PURE_UPSTREAM_EARLY_IGNITION_SHORT"',
+            'title="PURE_UPSTREAM_EARLY_IGNITION_LONG"',
+            1,
+        )
+        .replace('title="__SWAP_TMP__"', 'title="PURE_UPSTREAM_EARLY_IGNITION_SHORT"', 1),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # Phase-5 P1 #5: triple-quoted alertcondition(false) example must not cause AUDIT_DRIFT.
+    for _delim in ("'''", '"""'):
+        p15_pine.write_text(
+            pine_orig + f"\nstring ex = {_delim}\nalertcondition(false)\n{_delim}\n",
+            encoding="utf-8",
+        )
+        ex_sum = cockpit.load_pine_companion_summary(p15_root)
+        assert ex_sum.alertcondition_count == 3
+        assert ex_sum.plot_slots == 13
+        assert ex_sum.passes_v2_contract is True
+        ex_rows = {
+            r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(ex_sum)
+        }
+        assert ex_rows["alertcondition / alert()"]["status"] == "MERGED_462"
     # P1-16: digest mismatch between file read and upstream audit fails closed.
     p15_pine.write_text(pine_orig, encoding="utf-8")
     from unittest.mock import patch

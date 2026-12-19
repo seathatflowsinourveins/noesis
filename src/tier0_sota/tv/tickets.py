@@ -7214,6 +7214,24 @@ def _resolve_authorized_watchlist_id(*candidates: Any, label: str) -> str | None
     return found[0] if found else None
 
 
+def _resolve_watchlist_pair(
+    active_candidates: Sequence[Any],
+    alert_candidates: Sequence[Any],
+    *,
+    label_prefix: str,
+) -> tuple[str | None, str | None]:
+    """Validate active and alert_bound watchlist destinations together (no retired/dup)."""
+    active_id = _resolve_authorized_watchlist_id(*active_candidates, label=f"{label_prefix}.active")
+    alert_id = _resolve_authorized_watchlist_id(
+        *alert_candidates, label=f"{label_prefix}.alert_bound"
+    )
+    if active_id and alert_id and active_id == alert_id:
+        raise ValueError(
+            f"Duplicate watchlist destination {active_id!r} for active and alert_bound"
+        )
+    return active_id, alert_id
+
+
 def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(doc, Mapping) or not doc:
         return {"present": False}
@@ -7257,13 +7275,48 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
     elif isinstance(compiles, Sequence) and not isinstance(compiles, (str, bytes)):
         compiled_total = len(compiles)
         compiled_pass = sum(1 for v in compiles if _script_verified(v))
-    wl = (
-        doc.get("cloud_watchlist")
-        or doc.get("watchlist_sync_payload")
-        or doc.get("watchlist")
-        or {}
+    raw_wls = doc.get("watchlists")
+    wl_active_doc = raw_wls.get("active") if isinstance(raw_wls, Mapping) else None
+    raw_sync_payload = doc.get("watchlist_sync_payload")
+    sync_wls = raw_sync_payload.get("watchlists") if isinstance(raw_sync_payload, Mapping) else None
+    wl_sync_active = sync_wls.get("active") if isinstance(sync_wls, Mapping) else None
+    active_id, _ = _resolve_watchlist_pair(
+        (
+            *_wl_aliases(doc.get("cloud_watchlist")),
+            *_wl_aliases(raw_sync_payload),
+            *_wl_aliases(doc.get("watchlist")),
+            *_wl_role_aliases(doc, "active"),
+            *_wl_role_aliases(raw_sync_payload, "active"),
+            doc.get("cloud_watchlist_id"),
+            doc.get("watchlist_id"),
+        ),
+        (
+            doc.get("alert_bound_watchlist_id"),
+            *_wl_role_aliases(doc, "alert_bound"),
+            *_wl_role_aliases(raw_sync_payload, "alert_bound"),
+        ),
+        label_prefix="tv_mcp_sync_receipt.watchlists",
     )
-    wl_map: Mapping[str, Any] = wl if isinstance(wl, Mapping) else {}
+    wl_records = [
+        m
+        for m in (
+            doc.get("cloud_watchlist"),
+            wl_active_doc,
+            wl_sync_active,
+            raw_sync_payload,
+            doc.get("watchlist"),
+        )
+        if isinstance(m, Mapping) and m
+    ]
+    wl_map: Mapping[str, Any] = next(
+        (
+            m
+            for m in wl_records
+            if active_id is not None
+            and active_id in {str(a).strip() for a in _wl_aliases(m) if a is not None}
+        ),
+        wl_records[0] if wl_records else {},
+    )
     wl_syms = wl_map.get("symbols") or doc.get("watchlist_symbols") or []
     backtests = (
         doc.get("cloud_backtests") or doc.get("backtests") or doc.get("backtest_sync_queue") or {}
@@ -7305,16 +7358,7 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
         ),
         "compiled_pass_count": compiled_pass,
         "compiled_total_count": compiled_total,
-        "cloud_watchlist_id": _resolve_authorized_watchlist_id(
-            *_wl_aliases(doc.get("cloud_watchlist")),
-            *_wl_aliases(doc.get("watchlist_sync_payload")),
-            *_wl_aliases(doc.get("watchlist")),
-            *_wl_role_aliases(doc, "active"),
-            *_wl_role_aliases(doc.get("watchlist_sync_payload"), "active"),
-            doc.get("cloud_watchlist_id"),
-            doc.get("watchlist_id"),
-            label="tv_mcp_sync_receipt.cloud_watchlist",
-        ),
+        "cloud_watchlist_id": active_id,
         "cloud_watchlist_name": (
             wl_map.get("watchlist_name") or wl_map.get("name") or doc.get("watchlist_name")
         ),
@@ -8171,20 +8215,24 @@ def build_tv_watchlist_sync_payload(
     top10_syms = list(active_syms[:10])
     top10_membership_sha256 = hashlib.sha256(",".join(top10_syms).encode("utf-8")).hexdigest()
     tv_cloud_sync = _summarize_tv_cloud_mcp_sync(sync_receipt)
-    active_cloud_wl_id = _resolve_authorized_watchlist_id(
-        tv_cloud_sync.get("cloud_watchlist_id"),
-        *_wl_role_aliases(sync_receipt, "active"),
-        label="watchlists.active",
+    receipt_payload = (
+        sync_receipt.get("watchlist_sync_payload") if isinstance(sync_receipt, Mapping) else None
     )
-    alert_cloud_wl_id = _resolve_authorized_watchlist_id(
-        sync_receipt.get("alert_bound_watchlist_id") if isinstance(sync_receipt, Mapping) else None,
-        *_wl_role_aliases(sync_receipt, "alert_bound"),
-        label="watchlists.alert_bound",
+    active_cloud_wl_id, alert_cloud_wl_id = _resolve_watchlist_pair(
+        (
+            tv_cloud_sync.get("cloud_watchlist_id"),
+            *_wl_role_aliases(sync_receipt, "active"),
+            *_wl_role_aliases(receipt_payload, "active"),
+        ),
+        (
+            sync_receipt.get("alert_bound_watchlist_id")
+            if isinstance(sync_receipt, Mapping)
+            else None,
+            *_wl_role_aliases(sync_receipt, "alert_bound"),
+            *_wl_role_aliases(receipt_payload, "alert_bound"),
+        ),
+        label_prefix="watchlists",
     )
-    if active_cloud_wl_id and alert_cloud_wl_id and active_cloud_wl_id == alert_cloud_wl_id:
-        raise ValueError(
-            f"Duplicate watchlist destination {active_cloud_wl_id!r} for active and alert_bound"
-        )
     return {
         "schema_version": "tier0.tv-watchlist-sync-payload.v1",
         "generated_at_et": doc.get("generated_at_et"),
@@ -10701,6 +10749,12 @@ def build_tv_alert_and_screener_blueprints(
     }
 
     wl_active = ((watchlist_payload or {}).get("watchlists") or {}).get("active") or {}
+    wl_alert = ((watchlist_payload or {}).get("watchlists") or {}).get("alert_bound") or {}
+    screener_active_wl_id, _ = _resolve_watchlist_pair(
+        (*_wl_aliases(wl_active),),
+        (*_wl_aliases(wl_alert),),
+        label_prefix="screener.watchlists",
+    )
     raw_pool: list[Mapping[str, Any]] = [
         r
         for r in (
@@ -10800,13 +10854,7 @@ def build_tv_alert_and_screener_blueprints(
                 )
             ),
             "watchlist_file": "tier0_sota_tv_movers_first_live.txt",
-            "active_cloud_watchlist_id": (
-                _resolve_authorized_watchlist_id(
-                    *_wl_aliases(wl_active),
-                    label="screener.active_cloud_watchlist_id",
-                )
-                or "unknown"
-            ),
+            "active_cloud_watchlist_id": screener_active_wl_id or "unknown",
             "filters": {
                 "exchange": ["NASDAQ", "NYSE", "AMEX", "BATS"],
                 "last_price_min_usd": 10.0,
@@ -11067,22 +11115,22 @@ def build_tv_upstream_sota_convergence_manifest(
         )
 
     _cloud_sync_sum = _summarize_tv_cloud_mcp_sync(cloud_doc) if cloud_doc else {}
-    _conv_active_wl = _resolve_authorized_watchlist_id(
-        *_wl_aliases(wl_active),
-        _cloud_sync_sum.get("cloud_watchlist_id"),
-        *_wl_role_aliases(cloud_doc, "active"),
-        label="convergence.verified_cloud_watchlists.active",
+    _cloud_payload = cloud_doc.get("watchlist_sync_payload")
+    _conv_active_wl, _conv_alert_wl = _resolve_watchlist_pair(
+        (
+            *_wl_aliases(wl_active),
+            _cloud_sync_sum.get("cloud_watchlist_id"),
+            *_wl_role_aliases(cloud_doc, "active"),
+            *_wl_role_aliases(_cloud_payload, "active"),
+        ),
+        (
+            *_wl_aliases(wl_alert),
+            cloud_doc.get("alert_bound_watchlist_id"),
+            *_wl_role_aliases(cloud_doc, "alert_bound"),
+            *_wl_role_aliases(_cloud_payload, "alert_bound"),
+        ),
+        label_prefix="convergence.verified_cloud_watchlists",
     )
-    _conv_alert_wl = _resolve_authorized_watchlist_id(
-        *_wl_aliases(wl_alert),
-        cloud_doc.get("alert_bound_watchlist_id"),
-        *_wl_role_aliases(cloud_doc, "alert_bound"),
-        label="convergence.verified_cloud_watchlists.alert_bound",
-    )
-    if _conv_active_wl and _conv_alert_wl and _conv_active_wl == _conv_alert_wl:
-        raise ValueError(
-            f"Duplicate watchlist destination {_conv_active_wl!r} for active and alert_bound"
-        )
     return {
         "schema_version": "tier0.tv-upstream-sota-convergence.v1",
         "generated_at_utc": ts_utc.isoformat(),
