@@ -1787,8 +1787,8 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
 
     frozen_expectations = (
         ((2026, 12, 18, 20, 15), "2026-12-18", "2026-12-17", "CLOSED"),
-        ((2026, 12, 19, 12, 0), None, "2026-12-18", None),
-        ((2026, 12, 20, 12, 0), None, "2026-12-18", None),
+        ((2026, 12, 19, 12, 0), None, "2026-12-18", "UNAVAILABLE"),
+        ((2026, 12, 20, 12, 0), None, "2026-12-18", "UNAVAILABLE"),
         ((2026, 12, 20, 20, 15), "2026-12-21", "2026-12-18", "PENDING"),
         ((2026, 12, 21, 10, 0), "2026-12-21", "2026-12-18", "PENDING"),
     )
@@ -1806,10 +1806,7 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
             clock_resolution_us=1,
             read_host_clock=False,
         )
-        frozen_doc, (got_cur, got_prior, got_state) = _build_scan_for_clock(frozen_utc, frozen_obs)
-        assert (None if got_cur is None else got_cur.isoformat()) == exp_cur
-        assert got_prior.isoformat() == exp_prior
-        assert got_state == exp_state
+        frozen_doc, _ = _build_scan_for_clock(frozen_utc, frozen_obs)
         movers.write_text(json.dumps(frozen_doc), encoding="utf-8")
         monkeypatch.setattr(
             p,
@@ -1830,21 +1827,31 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
             calibration_sha256=cal_sha,
             prepare=p._prepare_publication,
         )
+        written_meta = p.MetaManifest.model_validate_json(
+            (frozen_out / p.META_FILE).read_text(encoding="utf-8")
+        )
+        written_daily = written_meta.rows[0].timeframes.daily
+        assert written_daily.current_session_date == exp_cur
+        assert written_daily.prior_session_date == exp_prior
+        assert written_daily.current_bar_state == exp_state
 
     live_scan_clock = rc.capture_observer_clock_evidence(read_host_clock=True)
     live_dt = datetime.fromisoformat(live_scan_clock["wall_utc"])
     live_doc, _ = _build_scan_for_clock(live_dt, live_scan_clock)
     movers.write_text(json.dumps(live_doc), encoding="utf-8")
 
-    def _live_capture(gates):
-        obs = gates.capture_observer_clock_evidence(read_host_clock=True)
-        bt = obs["boottime_ns"]
+    def _live_capture(_gates):
+        bt = live_scan_clock["boottime_ns"]
         if bt is None:
-            return p.ClockBracket(boottime_before_ns=None, boottime_after_ns=None), obs
-        return p.ClockBracket(boottime_before_ns=bt - 10, boottime_after_ns=bt + 10), obs
+            return p.ClockBracket(boottime_before_ns=None, boottime_after_ns=None), dict(
+                live_scan_clock
+            )
+        return p.ClockBracket(boottime_before_ns=bt - 10, boottime_after_ns=bt + 10), dict(
+            live_scan_clock
+        )
 
     monkeypatch.setattr(p, "_capture_publication_clock", _live_capture)
-    monkeypatch.setattr(p, "_wall_now", lambda: datetime.now(UTC))
+    monkeypatch.setattr(p, "_wall_now", lambda: live_dt)
     monkeypatch.setattr(rc, "verify_release_code_digest", lambda release_dir=None: (digest, None))
     _, _, verdict = p.publish_generation(
         movers=movers,
