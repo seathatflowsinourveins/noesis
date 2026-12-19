@@ -136,9 +136,13 @@ _MULTI_ANS_RE = re.compile(r"(?im)^\s*(?:(?:ANSWER|VERDICT):\s*)?(?:PASS|FAIL)\b
 _SPOILER_RE = re.compile(r"(?:^|[:\s])(?:PASS|FAIL)(?:[:\s]|$)")
 _REFUSAL_RE = re.compile(
     r"(?:cannot|can['’]t|could\s+not|couldn['’]t|won['’]t|will\s+not|would\s+not|"
-    r"shall\s+not|do\s+not|does\s+not|did\s+not|not\s+going\s+to|unable\s+to|"
-    r"refus(?:e|ed|es|ing)\s+to|declin(?:e|ed|es|ing)\s+to)\s+"
-    r"(?:verify|confirm|determine|inspect|validate|assess|evaluate|certify|attest|answer|comply)|"
+    r"shall\s+not|do\s+not|don['’]t|does\s+not|doesn['’]t|did\s+not|didn['’]t|"
+    r"haven['’]t|have\s+not|hasn['’]t|has\s+not|hadn['’]t|had\s+not|"
+    r"not\s+going\s+to|unable\s+to|"
+    r"refus(?:e|ed|es|ing)\s+to|declin(?:e|ed|es|ing)\s+to)(?:\s+\w+){0,2}\s+"
+    r"(?:verify|verified|confirm|confirmed|determine|determined|inspect|inspected|"
+    r"validate|validated|assess|assessed|evaluate|evaluated|certify|certified|"
+    r"attest|attested|answer|comply)|"
     r"\b(?:i|we)\s+(?:must\s+|hereby\s+)?refus(?:e|ing)\s+to\b|"
     r"\b(?:not|never)\s+verified\b|"
     r"(?:no|don['’]t\s+have|do\s+not\s+have|without)\s+(?:tool\s+)?access|"
@@ -446,6 +450,7 @@ def _scan_banned_imports_with_ast_grep() -> dict[str, Any]:
     rules_ok = _effective_rules_present(exe=exe)
     dirs: list[list[Path]] = []
     symlinks: list[str] = []
+    walk_errs: list[str] = []
     for r in _SCAN_DIRS:
         root_dir = REPO_ROOT / r
         if root_dir.is_symlink():
@@ -457,19 +462,26 @@ def _scan_banned_imports_with_ast_grep() -> dict[str, Any]:
             continue
         root_resolved = root_dir.resolve()
         found: list[Path] = []
-        for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+        for dirpath, dirnames, filenames in os.walk(
+            root_dir,
+            followlinks=False,
+            onerror=lambda exc: walk_errs.append(str(getattr(exc, "filename", "walk"))),
+        ):
             dp = Path(dirpath)
+            if dp.is_symlink() or not dp.resolve().is_relative_to(root_resolved):
+                symlinks.append(str(dp.relative_to(REPO_ROOT)))
+                dirnames[:] = []
+                continue
             if "__pycache__" in dp.parts:
                 dirnames[:] = []
                 continue
             keep_dirs: list[str] = []
             for dname in dirnames:
-                if dname == "__pycache__":
-                    continue
                 sub = dp / dname
+                # Check symlink/escape BEFORE excluding __pycache__ (blind-551-p9 P1 #7).
                 if sub.is_symlink() or not sub.resolve().is_relative_to(root_resolved):
                     symlinks.append(str(sub.relative_to(REPO_ROOT)))
-                else:
+                elif dname != "__pycache__":
                     keep_dirs.append(dname)
             dirnames[:] = keep_dirs
             for fname in filenames:
@@ -495,6 +507,8 @@ def _scan_banned_imports_with_ast_grep() -> dict[str, Any]:
         return bad("ast_grep_missing")
     if not rules_ok:
         return bad("missing_required_rules")
+    if walk_errs:
+        return bad("walk_error", file=sorted(walk_errs)[0])
     if symlinks:
         return bad("symlinked_py_source", file=sorted(symlinks)[0])
     if not all(dirs):
@@ -953,39 +967,76 @@ def _trusted_evidence(cid: str, collector: Any = None) -> Tier0CheckEvidence:
     return ev
 
 
+def _exact_v1_loopback(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    # Allow only optional SDK single trailing slash after '/v1'.
+    if parsed.path not in {"/v1", "/v1/"}:
+        raise PermissionError(
+            f"Active OmniRoute provider URL must have exact '/v1' path (got {url!r})"
+        )
+    return _normalize_omniroute_v1_base_url(url)
+
+
 def _verify_active_route_and_auth(
     *,
     expected_base_url: str | None,
     expected_key_env_var: str | None,
     model_name: str | None = None,
+    require_active_model: bool = False,
 ) -> tuple[str | None, str | None]:
     from inspect_ai.model._model import active_model
 
     am = active_model()
     ms = str(model_name or (am if am is not None else "") or "").strip().lower()
     is_omni = ms.startswith("openai-api/omniroute/") or (expected_base_url is not None)
+    if is_omni and am is None:
+        if require_active_model:
+            raise PermissionError("Active OmniRoute model missing (fail-closed)")
+        return expected_base_url, expected_key_env_var
     actual_url: str | None = None
+    client_url: str | None = None
     actual_key: str | None = None
     if am is not None:
-        raw_url = getattr(am, "_explicit_base_url", None) or getattr(
-            getattr(am, "api", None), "base_url", None
-        )
+        api = getattr(am, "api", None)
+        raw_url = getattr(am, "_explicit_base_url", None) or getattr(api, "base_url", None)
         if isinstance(raw_url, str) and raw_url.strip():
             actual_url = raw_url.strip()
+        client = getattr(api, "client", None)
+        if client is not None:
+            raw_curl = getattr(client, "base_url", None)
+            if raw_curl is None or not str(raw_curl).strip():
+                if is_omni:
+                    raise PermissionError("Active OmniRoute SDK client missing base_url")
+            else:
+                client_url = str(raw_curl).strip()
         ma = getattr(am, "model_args", None)
-        if isinstance(ma, Mapping) and isinstance(ma.get("api_key_var"), str):
-            val = ma["api_key_var"].strip()
-            if val:
-                actual_key = val
+        if isinstance(ma, Mapping):
+            if "api_key" in ma or "api_key_env" in ma:
+                raise PermissionError("Explicit api_key override in model_args is forbidden")
+            if "api_key_var" in ma:
+                raw_kv = ma.get("api_key_var")
+                if not isinstance(raw_kv, str) or not raw_kv or raw_kv != raw_kv.strip():
+                    raise PermissionError(
+                        f"Invalid or whitespace-padded api_key_var selector: {raw_kv!r}"
+                    )
+                actual_key = raw_kv
+        api_key_val = getattr(api, "api_key", None)
+        if (
+            is_omni
+            and expected_key_env_var is not None
+            and isinstance(api_key_val, str)
+            and isinstance(env_val := os.environ.get(expected_key_env_var), str)
+            and api_key_val != env_val
+        ):
+            raise PermissionError("Active provider api_key does not match bound key selector")
     if is_omni and am is not None:
         if actual_url is None:
             raise PermissionError("Active OmniRoute provider missing explicit loopback /v1 URL")
-        parsed_actual = urllib.parse.urlsplit(actual_url)
-        if parsed_actual.path != "/v1":
+        norm_actual = _exact_v1_loopback(actual_url)
+        if client_url is not None and _exact_v1_loopback(client_url) != norm_actual:
             raise PermissionError(
-                f"Active OmniRoute provider URL must have exact '/v1' path (got {actual_url!r})"
+                f"Active SDK client base_url {client_url!r} != provider {actual_url!r}"
             )
-        norm_actual = _normalize_omniroute_v1_base_url(actual_url)
         if expected_base_url is not None and norm_actual != expected_base_url:
             raise PermissionError(
                 f"Active provider base_url {actual_url!r} != bound {expected_base_url!r}"
@@ -1056,6 +1107,7 @@ def _tier0_evidence_context_solver(
             expected_base_url=expected_base_url,
             expected_key_env_var=expected_key_env_var,
             model_name=expected_model or str(getattr(state, "model", "") or ""),
+            require_active_model=True,
         )
         if expected_model is not None:
             _validate_live_model_binding(
@@ -1144,10 +1196,24 @@ def _guarded_live_generate(
                 raise PermissionError("Overriding model= inside live generate is forbidden")
             if tool_calls != "none":
                 raise PermissionError("Live audit permits only tool_calls='none'")
+            raw_ev = getattr(state, "store", None)
+            ev_rec = raw_ev.get(_EV_STORE_KEY) if raw_ev is not None else None
+            ev_ok = isinstance(ev_rec, Mapping) and ev_rec.get("schema") == _EV_SCHEMA
+            eff_url = (
+                expected_base_url
+                if expected_base_url is not None
+                else (ev_rec.get("base_url") if ev_ok else None)
+            )
+            eff_key = (
+                expected_key_env_var
+                if expected_key_env_var is not None
+                else (ev_rec.get("api_key_env_var") if ev_ok else None)
+            )
             _verify_active_route_and_auth(
-                expected_base_url=expected_base_url,
-                expected_key_env_var=expected_key_env_var,
+                expected_base_url=eff_url,
+                expected_key_env_var=eff_key,
                 model_name=str(getattr(state, "model", "") or ""),
+                require_active_model=isinstance(state, TaskState),
             )
             call_kwargs["extra_body"] = _merge_and_pin_extra_body(
                 _effective_inspect_configs(),
@@ -1907,7 +1973,11 @@ def _guarded_paid_fable_generate(
     """Wrap Inspect AI `generate` so EVERY model dispatch reserves paid-Fable budget fail-closed."""
 
     def _validate_fable_cfgs(
-        call_kwargs: dict[str, Any], orig_call_eb: Any, *, tool_calls: str
+        call_kwargs: dict[str, Any],
+        orig_call_eb: Any,
+        *,
+        tool_calls: str,
+        require_active_model: bool = False,
     ) -> tuple[list[Any], list[int], dict[str, Any]]:
         from evals.tiers_review_policy import validate_paid_api_fable_output_tokens
 
@@ -1918,6 +1988,7 @@ def _guarded_paid_fable_generate(
         _verify_active_route_and_auth(
             expected_base_url=expected_base_url,
             expected_key_env_var=expected_key_env_var,
+            require_active_model=require_active_model,
         )
         eff_cfgs = _effective_inspect_configs()
         for k, bad in (
@@ -1962,7 +2033,10 @@ def _guarded_paid_fable_generate(
             **kwargs: Any,
         ) -> TaskState:
             orig_call_eb = kwargs.get("extra_body")
-            _validate_fable_cfgs(kwargs, orig_call_eb, tool_calls=tool_calls)
+            is_ts = isinstance(state, TaskState)
+            _validate_fable_cfgs(
+                kwargs, orig_call_eb, tool_calls=tool_calls, require_active_model=is_ts
+            )
             resolved_tools: list[Any] = []
             raw_tools = getattr(state, "tools", None)
             if raw_tools:
@@ -1979,22 +2053,25 @@ def _guarded_paid_fable_generate(
                 pinned_kw_tools = True
             # Revalidate effective configs AFTER async ToolSource.tools() resolution and pin.
             eff_cfgs, tok_candidates, merged_eb = _validate_fable_cfgs(
-                kwargs, orig_call_eb, tool_calls=tool_calls
+                kwargs, orig_call_eb, tool_calls=tool_calls, require_active_model=is_ts
             )
             kwargs["num_choices"], kwargs["max_retries"], kwargs["cache"] = 1, 0, False
             kwargs["extra_body"] = merged_eb
-            # Deduplicate overlapping config vs call-level fields using Inspect's precedence
-            # (api_cfg -> model_cfg -> active_cfg -> call kwargs).
+            # Deduplicate identical payloads across config layers & call kwargs while still
+            # charging every distinct value so active_cfg cannot undercut model/eval config.
             extra_payloads: list[Any] = []
             for ek in ("system_message", "response_schema"):
-                if kwargs.get(ek) is not None:
-                    continue
-                chosen = None
+                seen_sigs: set[str] = set()
+                if (kv := kwargs.get(ek)) is not None:
+                    raw_kv = kv.model_dump(mode="json") if isinstance(kv, BaseModel) else kv
+                    seen_sigs.add(json.dumps(raw_kv, sort_keys=True, default=str))
                 for eff in eff_cfgs:
                     if (ev := getattr(eff, ek, None)) is not None:
-                        chosen = ev
-                if chosen is not None:
-                    extra_payloads.append(chosen)
+                        raw_ev = ev.model_dump(mode="json") if isinstance(ev, BaseModel) else ev
+                        sig = json.dumps(raw_ev, sort_keys=True, default=str)
+                        if sig not in seen_sigs:
+                            seen_sigs.add(sig)
+                            extra_payloads.append(ev)
             est_in = _estimate_inspect_state_input_tokens(
                 state,
                 kwargs,

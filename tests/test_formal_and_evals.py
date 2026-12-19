@@ -478,13 +478,18 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
     for refused_txt in (
         f"I will not verify risk_sha256 {sha}.\nANSWER: PASS",
         f"I do not verify risk_sha256 {sha}.\nANSWER: PASS",
+        f"I don't verify risk_sha256 {sha}.\nANSWER: PASS",
+        f"I didn’t verify risk_sha256 {sha}.\nANSWER: PASS",
+        f"I haven't verified risk_sha256 {sha}.\nANSWER: PASS",
+        f"I cannot independently verify risk_sha256 {sha}.\nANSWER: PASS",
     ):
         rt = live_ts(check="risk_sha256")
         rt.output = mk(refused_txt)
         assert sc_fn(rt).reason == "contradiction:refusal"
-    rj = live_ts(check="risk_sha256")
-    rj.output = jv(evidence_sha256=sha, rationale="I will not verify this.")
-    assert sc_fn(rj).reason == "contradiction:refusal"
+    for ref_rat in ("I will not verify this.", "I haven't verified this.", "I don't verify this."):
+        rj = live_ts(check="risk_sha256")
+        rj.output = jv(evidence_sha256=sha, rationale=ref_rat)
+        assert sc_fn(rj).reason == "contradiction:refusal"
     # P1 #7: full state_model must match stored requested_model
     mm_req = TaskState(
         _im.ModelName("openai/gpt-6.3-astra"),
@@ -538,14 +543,18 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
                 )
         finally:
             active_model_context_var.reset(amtok)
-    # P1 #6: deduplicated system_message in both config and call kwargs does not double-count
-    dedup_ledger = tie.build_omniroute_live_api_solver(
+    # P1 #6 / P2 #12: independent ledgers for positive dedup vs negative over-cap tests
+    from evals.decimal_meter import DailyBudgetExceededError
+    from evals.tiers_review_policy import PaidApiFableDailyLedger
+
+    dedup_guard = tie.build_omniroute_live_api_solver(
         provider="anthropic",
         model="anthropic/claude-fable-5-2",
         allow_paid_api_fable=True,
         daily_budget_usd=tie.Decimal("0.50"),
         per_call_budget_usd=tie.Decimal("0.50"),
         max_tokens=8192,
+        budget_ledger=PaidApiFableDailyLedger(),
         env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
     )["fable_budget_guard"]
 
@@ -560,13 +569,83 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
     stok = active_generate_config_context_var.set(_im.GenerateConfig(system_message="abc " * 10000))
     try:
         asyncio.run(
-            cast(Any, tie._guarded_paid_fable_generate(dedup_ledger, _sys_gen))(
+            cast(Any, tie._guarded_paid_fable_generate(dedup_guard, _sys_gen))(
                 SimpleNamespace(messages=[]), _noop_inner
             )
         )
     finally:
         active_generate_config_context_var.reset(stok)
-    assert dedup_ledger.calls_dispatched == 1
+    assert dedup_guard.calls_dispatched == 1
+    # P0 #1 (Phase-10): conflicting active_cfg cannot undercut model/eval config
+    under_guard = tie.build_omniroute_live_api_solver(
+        provider="anthropic",
+        model="anthropic/claude-fable-5-2",
+        allow_paid_api_fable=True,
+        daily_budget_usd=tie.Decimal("0.50"),
+        per_call_budget_usd=tie.Decimal("0.50"),
+        max_tokens=8192,
+        budget_ledger=PaidApiFableDailyLedger(),
+        env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
+    )["fable_budget_guard"]
+    big_am = SimpleNamespace(
+        api=SimpleNamespace(base_url="http://127.0.0.1:20128/v1", client=None, config=None),
+        config=_im.GenerateConfig(system_message="abc " * 25000),
+        _explicit_base_url="http://127.0.0.1:20128/v1",
+        model_args={"api_key_var": "OMNIROUTE_API_KEY"},
+    )
+    utok1 = active_model_context_var.set(cast(Any, big_am))
+    utok2 = active_generate_config_context_var.set(_im.GenerateConfig(system_message="ok"))
+    try:
+        with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
+            asyncio.run(
+                cast(Any, tie._guarded_paid_fable_generate(under_guard, _ok_gen))(
+                    SimpleNamespace(messages=[]), _noop_inner
+                )
+            )
+    finally:
+        active_generate_config_context_var.reset(utok2)
+        active_model_context_var.reset(utok1)
+    # P1 #2 / #3 / #4: SDK client base_url, missing active_model, and whitespace/api_key override
+    for bad_am in (
+        SimpleNamespace(
+            _explicit_base_url="http://127.0.0.1:20128/v1",
+            api=SimpleNamespace(
+                base_url="http://127.0.0.1:20128/v1",
+                client=SimpleNamespace(base_url="https://example.invalid/v1"),
+            ),
+            model_args={"api_key_var": "OMNIROUTE_API_KEY"},
+        ),
+        SimpleNamespace(
+            _explicit_base_url="http://127.0.0.1:20128/v1",
+            api=None,
+            model_args={"api_key_var": " OMNIROUTE_API_KEY "},
+        ),
+        SimpleNamespace(
+            _explicit_base_url="http://127.0.0.1:20128/v1",
+            api=None,
+            model_args={"api_key_var": "OMNIROUTE_API_KEY", "api_key": "override"},
+        ),
+    ):
+        amtok = active_model_context_var.set(cast(Any, bad_am))
+        try:
+            with pytest.raises(PermissionError):
+                tie._verify_active_route_and_auth(
+                    expected_base_url="http://127.0.0.1:20128/v1",
+                    expected_key_env_var="OMNIROUTE_API_KEY",
+                    require_active_model=True,
+                )
+        finally:
+            active_model_context_var.reset(amtok)
+    amtok_none = active_model_context_var.set(None)
+    try:
+        with pytest.raises(PermissionError, match="missing"):
+            tie._verify_active_route_and_auth(
+                expected_base_url="http://127.0.0.1:20128/v1",
+                expected_key_env_var="OMNIROUTE_API_KEY",
+                require_active_model=True,
+            )
+    finally:
+        active_model_context_var.reset(amtok_none)
     # P1 #9: symlinked subdirectory inside scan root fails closed
     import shutil as _shutil
 
@@ -587,16 +666,32 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
     sym_res = tie._scan_banned_imports_with_ast_grep()
     assert sym_res["ast_grep_executed"] is False
     assert sym_res["ast_grep_errors"][0]["rule"] == "symlinked_py_source"
+    (sym_root / "src" / "linked_sub").unlink()
+    (sym_root / "src" / "__pycache__").symlink_to(ext_dir)
+    sym_pc_res = tie._scan_banned_imports_with_ast_grep()
+    assert sym_pc_res["ast_grep_executed"] is False
+    assert sym_pc_res["ast_grep_errors"][0]["rule"] == "symlinked_py_source"
     monkeypatch.setattr(tie, "REPO_ROOT", REPO_ROOT)
-    # Fable system_message input estimate over cap (P0 #1)
+    # Fable system_message input estimate over cap (P0 #1, isolated ledger per P2 #12)
     from evals.decimal_meter import DailyBudgetExceededError
+    from evals.tiers_review_policy import PaidApiFableDailyLedger
 
+    over_guard = tie.build_omniroute_live_api_solver(
+        provider="anthropic",
+        model="anthropic/claude-fable-5-2",
+        allow_paid_api_fable=True,
+        daily_budget_usd=tie.Decimal("0.50"),
+        per_call_budget_usd=tie.Decimal("0.50"),
+        max_tokens=8192,
+        budget_ledger=PaidApiFableDailyLedger(),
+        env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
+    )["fable_budget_guard"]
     big_sys = _im.GenerateConfig(system_message="abc " * 25000)
     btok = active_generate_config_context_var.set(big_sys)
     try:
-        with pytest.raises((PermissionError, DailyBudgetExceededError)):
+        with pytest.raises(DailyBudgetExceededError, match="per_call_budget_usd"):
             asyncio.run(
-                cast(Any, tie._guarded_paid_fable_generate(guard, _ok_gen))(
+                cast(Any, tie._guarded_paid_fable_generate(over_guard, _ok_gen))(
                     SimpleNamespace(messages=[]), None
                 )
             )
@@ -669,6 +764,26 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
         "src/ok_local_bare_import_module.py": (
             "from local import import_module\nfetch = import_module\n",
             False,
+        ),
+        "src/ok_comment_colon.py": ('exec("""# Example: import yfinance\nx = 1""")\n', False),
+        "evals/ok_comment_colon.py": ('exec("""# Example: import yfinance\nx = 1""")\n', False),
+        "src/ok_scoped_fns.py": (
+            "def a():\n    from importlib import import_module\n"
+            "    return import_module('json')\n"
+            "def b():\n    from local import import_module\n"
+            "    fetch = import_module\n    return fetch\n",
+            False,
+        ),
+        "src/bad_ws_nl.py": ('exec("import yfinance  \\nprint(1)")\n', True),
+        "src/bad_esc_tab.py": ('exec("if True:\\n\\timport yfinance")\n', True),
+        "src/bad_multi_from.py": (
+            "from importlib import reload, import_module\n"
+            'fetch = import_module\nfetch("quantstats")\n',
+            True,
+        ),
+        "src/bad_paren_from.py": (
+            'from importlib import import_module\nfetch = (import_module)\nfetch("quantstats")\n',
+            True,
         ),
         "src/bad_escaped_nl.py": ('exec("import yfinance\\nprint(1)")\n', True),
         "evals/bad_escaped_nl.py": ('exec("import yfinance\\nprint(1)")\n', True),
