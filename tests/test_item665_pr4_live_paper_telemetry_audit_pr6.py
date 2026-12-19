@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 import json
 import logging
-import socket
 import time
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -4982,37 +4980,57 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
 
     _assert_pass2_wrapped_perm_raises("bp_422", _BetweenPagesPermBroker(), bp_perm_exc)
 
-    # R11-P1-2, P2-1 & P2-2: Raw/excluded urllib3 errors and Timeout-wrapped 429/503 handling.
-    u3_conn_mod: Any = importlib.import_module("urllib3.connection")
-    u3_pool_mod: Any = importlib.import_module("urllib3.connectionpool")
-    u3_exc: Any = importlib.import_module("urllib3.exceptions")
-    r11_pool = u3_pool_mod.HTTPConnectionPool("paper-api.alpaca.markets")
-    r11_conn = u3_conn_mod.HTTPConnection("paper-api.alpaca.markets")
+    # R11-P1-2, P2-1 & P2-2: Local fake urllib3 doubles (zero direct/importlib urllib3 imports).
+    def _fake_u3(
+        name: str,
+        *args: Any,
+        base: type[Exception] = Exception,
+        **attrs: Any,
+    ) -> Exception:
+        cls = type(name, (base,), {"__module__": "urllib3.exceptions"})
+        inst = cls(*args)
+        for attr_k, attr_v in attrs.items():
+            setattr(inst, attr_k, attr_v)
+        return inst
+
+    raw_u3_read_to = _fake_u3("ReadTimeoutError", "Read timed out.")
+    raw_u3_max_retry = _fake_u3(
+        "MaxRetryError",
+        "retries exhausted",
+        reason=_fake_u3("ReadTimeoutError", "Read timed out."),
+    )
     for raw_u3_to in (
-        u3_exc.ReadTimeoutError(r11_pool, "/v2/account/activities/FILL", "Read timed out."),
-        u3_exc.ConnectTimeoutError("connect timed out"),
+        raw_u3_read_to,
+        _fake_u3("ConnectTimeoutError", "connect timed out"),
+        raw_u3_max_retry,
     ):
         assert runner._is_reconcile_timeout_error(raw_u3_to)
         assert runner._is_deferrable_reconcile_error(raw_u3_to)
 
     perm_from_u3 = PermissionError("denied")
-    perm_from_u3.__cause__ = u3_exc.ReadTimeoutError(
-        r11_pool, "/v2/account/activities/FILL", "Read timed out."
-    )
+    perm_from_u3.__cause__ = raw_u3_read_to
     timeout_from_perm = requests.exceptions.Timeout("wrapped perm")
     timeout_from_perm.__cause__ = PermissionError("denied")
-    for non_trans_exc in (perm_from_u3, timeout_from_perm):
+    native_to_from_403 = TimeoutError("wrapped 403")
+    native_to_from_403.__cause__ = _make_http_error(403)
+    conn_from_perm = ConnectionError("wrapped perm")
+    conn_from_perm.__cause__ = PermissionError("denied")
+    for non_trans_exc in (
+        perm_from_u3,
+        timeout_from_perm,
+        native_to_from_403,
+        conn_from_perm,
+    ):
         assert not runner._is_reconcile_timeout_error(non_trans_exc)
         assert not runner._is_deferrable_reconcile_error(non_trans_exc)
         assert not runner._is_deferrable_markout_error(non_trans_exc)
+        assert not runner._is_transient_broker_error(non_trans_exc)
 
     for excl_idx, excl_exc in enumerate(
         (
-            u3_exc.NewConnectionError(r11_conn, "connection refused"),
-            u3_exc.NameResolutionError(
-                "paper-api.alpaca.markets", r11_conn, socket.gaierror("dns failed")
-            ),
-            requests.exceptions.ConnectionError(u3_exc.ProtocolError("aborted")),
+            _fake_u3("NewConnectionError", "connection refused"),
+            _fake_u3("NameResolutionError", "dns failed"),
+            requests.exceptions.ConnectionError(_fake_u3("ProtocolError", "aborted")),
             requests.exceptions.ConnectionError(requests.exceptions.InvalidURL("bad url")),
             perm_from_u3,
             timeout_from_perm,
@@ -5093,12 +5111,13 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
             )
         return res, dict(pa_case.counters), runner.last_reconcile_outcome(pa_case)
 
-    raw_read_res, raw_read_counters, _ = _run_pass2_page1_exc(
-        "raw_read_to",
-        u3_exc.ReadTimeoutError(r11_pool, "/v2/account/activities/FILL", "Read timed out."),
-    )
-    assert raw_read_res[0] is None and raw_read_res[3] is False
-    assert raw_read_counters.get("reconcile_faults", 0) == 0
+    for to_tag, to_exc in (
+        ("raw_read_to", raw_u3_read_to),
+        ("raw_max_retry_to", raw_u3_max_retry),
+    ):
+        raw_read_res, raw_read_counters, _ = _run_pass2_page1_exc(to_tag, to_exc)
+        assert raw_read_res[0] is None and raw_read_res[3] is False
+        assert raw_read_counters.get("reconcile_faults", 0) == 0
 
     for transient_idx, wrapped_http_exc in enumerate(
         (
@@ -5112,7 +5131,7 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
                 APIError('{"message":"upstream 503"}', http_error=_make_http_error(503)),
             ),
             _with_cause(
-                u3_exc.ReadTimeoutError(r11_pool, "/v2/account/activities/FILL", "Read timed out."),
+                _fake_u3("ReadTimeoutError", "Read timed out."),
                 _make_http_error(429),
             ),
         )
@@ -5130,7 +5149,7 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
 
     class _PostFillU3TimeoutBroker(_PostFillAcctTimeoutBroker):
         def get_account(self) -> Any:
-            raise u3_exc.ReadTimeoutError(r11_pool, "/v2/account", "Read timed out.")
+            raise raw_u3_read_to
 
     pa_u3_acct = paper_farm.AlpacaPaperLane(
         account="ALPACA_PA1",
@@ -5169,6 +5188,14 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
             run_parked_step=False,
         )
     assert u3_clean is True and not u3_fault
+
+    # R15-P1-1 & P1-2: APIError._http_error chain & parked-fill adjudication fail closed.
+    err_503_from_403 = _make_http_error(503)
+    err_503_from_403.__cause__ = _make_http_error(403)
+    api_503_403 = APIError('{"message":"503"}', http_error=err_503_from_403)
+    assert not runner._is_deferrable_reconcile_error(api_503_403)
+    assert not runner._is_deferrable_markout_error(api_503_403)
+    assert not runner._is_transient_broker_error(api_503_403)
 
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(

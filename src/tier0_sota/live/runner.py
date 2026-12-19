@@ -1504,8 +1504,8 @@ def _is_http_404_error(exc: BaseException) -> bool:
 
 
 def _is_fail_closed_auth_error(exc: BaseException) -> bool:
-    """Return True for HTTP 401/403 authentication or authorization failures."""
-    return _http_status_code(exc) in {401, 403}
+    """Return True for HTTP 401/403 anywhere in ``exc``'s explicit cause chain."""
+    return any(_http_exc_status_code(node) in {401, 403} for node in _iter_exception_chain(exc))
 
 
 def _has_permanent_reconcile_cause(exc: BaseException) -> bool:
@@ -1526,11 +1526,6 @@ def _is_reconcile_timeout_error(exc: BaseException) -> bool:
 def _is_transient_reconcile_chain(exc: BaseException) -> bool:
     """Return True iff ``exc`` has a transient transport/API chain and 0 permanent causes."""
     if _has_permanent_reconcile_cause(exc):
-        return False
-    if not (
-        isinstance(exc, (APIError, ObserverRequestException, TimeoutError, ConnectionError))
-        or _is_timeout_node(exc)
-    ):
         return False
     return any(_is_genuine_transient_node(node) for node in _iter_exception_chain(exc))
 
@@ -2923,16 +2918,7 @@ def _load_recorded_tca_keys(conn: Any, account: str) -> tuple[set[str], set[str]
 
 def _is_transient_broker_error(exc: BaseException) -> bool:
     """Return True for retryable broker faults: timeouts/transport, HTTP 429 and 5xx."""
-    if _is_fail_closed_auth_error(exc):
-        return False
-    if isinstance(exc, TimeoutError):
-        return True
-    if isinstance(exc, ObserverRequestException):
-        return _is_transient_reconcile_observer_error(exc)
-    status = _http_status_code(exc)
-    if status is not None:
-        return status == 429 or 500 <= status <= 599
-    return isinstance(exc, (TimeoutError, ConnectionError))
+    return not _is_fail_closed_auth_error(exc) and _is_transient_reconcile_chain(exc)
 
 
 def _budget_or_deadline_spent(lookup_budget: list[int], deadline_mono: float) -> bool:
@@ -3170,10 +3156,13 @@ def _adjudicate_one_parked_fill(
         return "left_parked_value_error", str(exc)[:240]
     except (duckdb.IntegrityError, duckdb.DataError) as exc:
         return "left_parked_integrity_error", f"{type(exc).__name__}: {exc}"[:240]
-    except (APIError, ObserverRequestException, TimeoutError, ConnectionError) as exc:
+    except Exception as exc:
         if _is_transient_broker_error(exc):
             return "left_parked_transient", str(exc)[:240]
-        if _is_fail_closed_auth_error(exc):
+        if _is_fail_closed_auth_error(exc) or any(
+            _is_non_transient_node(node, root=exc) and _http_exc_status_code(node) is None
+            for node in _iter_exception_chain(exc)
+        ):
             raise
         status = _http_status_code(exc)
         if status is not None and 400 <= status <= 499:

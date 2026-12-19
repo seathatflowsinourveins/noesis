@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import importlib
 import json
 import os
 import random
@@ -930,18 +929,22 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
 
     _run_batched_worker_prio(_bars_422_plus_kbi, KeyboardInterrupt)
 
-    # R10-P1: Wrapped urllib3.ReadTimeoutError keeps rank 3 so JSONDecodeError always wins.
-    u3_conn_mod: Any = importlib.import_module("urllib3.connection")
-    u3_pool_mod: Any = importlib.import_module("urllib3.connectionpool")
-    u3_exc: Any = importlib.import_module("urllib3.exceptions")
+    # R10-P1: Fake/local urllib3 doubles avoid direct or importlib urllib3 test coupling.
+    def _fake_u3(
+        name: str,
+        *args: Any,
+        base: type[Exception] = Exception,
+        **attrs: Any,
+    ) -> Exception:
+        cls = type(name, (base,), {"__module__": "urllib3.exceptions"})
+        inst = cls(*args)
+        for attr_k, attr_v in attrs.items():
+            setattr(inst, attr_k, attr_v)
+        return inst
+
+    raw_u3_read_to = _fake_u3("ReadTimeoutError", "Read timed out.")
     try:
-        raise RequestsConnectionError(
-            u3_exc.ReadTimeoutError(
-                u3_pool_mod.HTTPConnectionPool("data.alpaca.markets"),
-                "http://data.alpaca.markets/v2/stocks/bars",
-                "Read timed out.",
-            )
-        )
+        raise RequestsConnectionError(raw_u3_read_to)
     except RequestsConnectionError as raw_body_timeout:
         try:
             raise Timeout("Observer response body timed out") from raw_body_timeout
@@ -967,13 +970,12 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     _run_batched_worker_prio(_bars_json_error_first, JSONDecodeError)
 
     # R11-P1-1: MaxRetryError(ConnectTimeoutError) keeps rank 3 so JSONDecodeError always wins.
-    u3_pool = u3_pool_mod.HTTPConnectionPool("data.alpaca.markets")
     try:
         raise ConnectTimeout(
-            u3_exc.MaxRetryError(
-                u3_pool,
-                "/v2/stocks/bars",
-                reason=u3_exc.ConnectTimeoutError("connect timed out"),
+            _fake_u3(
+                "MaxRetryError",
+                "retries exhausted",
+                reason=_fake_u3("ConnectTimeoutError", "connect timed out"),
             )
         )
     except ConnectTimeout as raw_connect_timeout:
@@ -999,23 +1001,16 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     _run_batched_worker_prio(_bars_json_before_connect_timeout, JSONDecodeError)
 
     # R11-P1-2 & P2-1: Excluded transport & non-transport RequestExceptions fail closed.
-    u3_conn = u3_conn_mod.HTTPConnection("data.alpaca.markets")
     excluded_trf_excs = (
-        u3_exc.NewConnectionError(u3_conn, "connection refused"),
-        u3_exc.NameResolutionError(
-            "data.alpaca.markets", u3_conn, socket.gaierror("dns lookup failed")
-        ),
-        u3_exc.ProtocolError("connection aborted"),
-        RequestsConnectionError(u3_exc.NewConnectionError(u3_conn, "wrapped refusal")),
-        RequestsConnectionError(
-            u3_exc.NameResolutionError(
-                "data.alpaca.markets", u3_conn, socket.gaierror("wrapped dns")
-            )
-        ),
-        RequestsConnectionError(u3_exc.ProtocolError("wrapped protocol abort")),
+        _fake_u3("NewConnectionError", "connection refused"),
+        _fake_u3("NameResolutionError", "dns lookup failed"),
+        _fake_u3("ProtocolError", "connection aborted"),
+        RequestsConnectionError(_fake_u3("NewConnectionError", "wrapped refusal")),
+        RequestsConnectionError(_fake_u3("NameResolutionError", "wrapped dns")),
+        RequestsConnectionError(_fake_u3("ProtocolError", "wrapped protocol abort")),
         RequestsConnectionError(InvalidURL("bad url")),
         RequestsConnectionError(json_decode_exc),
-        u3_exc.MaxRetryError(u3_pool, "/v2/stocks/trades", reason=None),
+        _fake_u3("MaxRetryError", "bare retries exhausted", reason=None),
     )
     for perm_trf_exc in excluded_trf_excs:
         assert not scanner._is_transient_trf_error(perm_trf_exc)
@@ -1028,9 +1023,6 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         observer=obs_u3_to,
         pin_symbols=("NVDA",),
         data_client=SimpleNamespace(get_stock_trades=lambda *_a, **_k: {}),
-    )
-    raw_u3_read_to = u3_exc.ReadTimeoutError(
-        u3_pool, "http://data.alpaca.markets/v2/stocks/trades", "Read timed out."
     )
     with (
         patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars),
@@ -1045,14 +1037,15 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         pin_symbols=("NVDA",),
         data_client=SimpleNamespace(get_stock_trades=lambda *_a, **_k: {}),
     )
+    raw_new_conn_err = _fake_u3("NewConnectionError", "connection refused")
     with (
         patch.object(scanner.ExtremeMoverScanner, "_fetch_bars_batched", return_value=sample_bars),
         patch.object(
             scanner.ExtremeMoverScanner,
             "_fetch_trf_window",
-            side_effect=u3_exc.NewConnectionError(u3_conn, "connection refused"),
+            side_effect=raw_new_conn_err,
         ),
-        pytest.raises(u3_exc.NewConnectionError),
+        pytest.raises(type(raw_new_conn_err)),
     ):
         obs_u3_perm.call("sip", 5.0, lambda: sc_u3_perm._enrich_sip(["NVDA"], datetime.now(UTC)))
     assert obs_u3_perm.status["sip"] == "unavailable"
@@ -1146,8 +1139,9 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     perm_read_chain.__cause__ = raw_u3_read_to
     timeout_from_perm = Timeout("wrapped perm")
     timeout_from_perm.__cause__ = PermissionError("denied")
-    reasonless_503 = u3_exc.MaxRetryError(u3_pool, "/test", reason=None)
-    reasonless_503.response = resp_503
+    reasonless_503 = _fake_u3(
+        "MaxRetryError", "bare retries exhausted", reason=None, response=resp_503
+    )
     for non_trans in (
         perm_read_chain,
         timeout_from_perm,
@@ -1187,6 +1181,52 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
     assert post_body_503.value.response.status_code == 503
     assert not runner._is_reconcile_timeout_error(post_body_503.value)
     assert runner._is_deferrable_reconcile_error(post_body_503.value)
+
+    # R15-P1-1: APIError._http_error carrying 403 or PermissionError overrides 503.
+    resp_403_inner = Response()
+    resp_403_inner.status_code = 403
+    http_503_from_403 = HTTPError("503", response=resp_503)
+    http_503_from_403.__cause__ = HTTPError("403", response=resp_403_inner)
+    api_503_from_403 = scanner.APIError('{"message":"503"}', http_error=http_503_from_403)
+    assert not scanner._is_transient_trf_error(api_503_from_403)
+    assert scanner._worker_error_rank(api_503_from_403) == 0
+    assert not runner._is_deferrable_reconcile_error(api_503_from_403)
+    assert not runner._is_deferrable_markout_error(api_503_from_403)
+
+    http_503_from_perm = HTTPError("503", response=resp_503)
+    http_503_from_perm.__cause__ = PermissionError("denied")
+    api_503_from_perm = scanner.APIError('{"message":"503"}', http_error=http_503_from_perm)
+    assert not scanner._is_transient_trf_error(api_503_from_perm)
+    assert scanner._worker_error_rank(api_503_from_perm) == 2
+    assert not runner._is_deferrable_reconcile_error(api_503_from_perm)
+
+    # R15-P2-2: Trickle-chunk response past obs.deadline aborts mid-stream without blocking.
+    obs_trickle = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sess_trickle = Session()
+    sess_trickle.trust_env = False
+    obs_trickle.mount(SimpleNamespace(_session=sess_trickle))
+    r_tr, p_tr = socket.socketpair()
+
+    def _trickle_sender() -> None:
+        with p_tr:
+            p_tr.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nabcde")
+            time.sleep(0.25)
+            with contextlib.suppress(OSError):
+                p_tr.sendall(b"fghij")
+
+    t_tr = threading.Thread(target=_trickle_sender, daemon=True)
+    t_tr.start()
+    with (
+        r_tr,
+        patch("urllib3.connection.HTTPConnection._new_conn", lambda _conn: r_tr),
+        pytest.raises(Timeout),
+    ):
+        obs_trickle.call(
+            "sip",
+            0.12,
+            lambda: sess_trickle.get("http://data.alpaca.markets/v2/stocks/trades?symbols=NVDA"),
+        )
+    t_tr.join(timeout=1.0)
 
 
 if __name__ == "__main__":

@@ -787,6 +787,9 @@ def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
         reason = getattr(cur, "reason", None)
         if isinstance(reason, BaseException):
             stack.append(reason)
+        http_err = getattr(cur, "_http_error", None)
+        if isinstance(http_err, BaseException):
+            stack.append(http_err)
         if cur.__cause__ is not None:
             stack.append(cur.__cause__)
         stack.extend(arg for arg in cur.args if isinstance(arg, BaseException))
@@ -1116,8 +1119,20 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                 except RequestException as exc:
                     perm_exc = exc
                     self.cycle._record_failure(perm_exc)
-            elif not stream:
-                _ = response.content
+            elif not stream and not getattr(response, "_content_consumed", False):
+                if callable(getattr(response, "iter_content", None)):
+                    chunks: list[bytes] = []
+                    for chunk in response.iter_content(chunk_size=16384):
+                        if time.monotonic() >= self.cycle.deadline:
+                            raise Timeout("Observer stage deadline expired")
+                        if chunk:
+                            chunks.append(chunk)
+                        if time.monotonic() >= self.cycle.deadline:
+                            raise Timeout("Observer stage deadline expired")
+                    response._content = b"".join(chunks)
+                    response._content_consumed = True
+                else:
+                    _ = response.content
         except RequestException as exc:
             # Requests wraps body/connect timeouts in ConnectionError(ReadTimeoutError) or Timeout.
             # Never reclassify SSLError, ChunkedEncodingError, or unrelated __context__ errors.
@@ -1152,9 +1167,15 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                     preserve_resp = _transient_status_response(
                         getattr(exc, "response", None) or response
                     )
+                    if response is not None and preserve_resp is None:
+                        with contextlib.suppress(Exception):
+                            response.close()
                     to_exc = Timeout(msg, response=preserve_resp, request=request)
                     self.cycle._record_failure(to_exc)
                     raise to_exc from exc
+            if response is not None:
+                with contextlib.suppress(Exception):
+                    response.close()
             self.cycle._record_failure(exc)
             raise
         if perm_exc is not None:
