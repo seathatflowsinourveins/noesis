@@ -1178,6 +1178,16 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
                 assert "STD;Volume%1Delta" in pane["scripts"]
                 assert "Session Volume Profile (SVP)" in pane["scripts"]
                 assert "STD;Volume" in pane["scripts"]
+                assert pane["pane_layout"] == {
+                    "pane0_min_height_pct": 65,
+                    "svp_placement": "right",
+                    "svp_max_width_pct": 20,
+                    "volume_role": "pane0_overlay",
+                    "volume_placement": "pane_0_bottom_overlay",
+                    "volume_height_pct": 15,
+                    "volume_max_height_pct": 20,
+                    "lower_subpane": "STD;Volume%1Delta",
+                }
     layout_a = next(
         lyt
         for lyt in layout_bp["tradingview_layouts"]
@@ -1322,6 +1332,22 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         )
         assert "order_preset" not in dis_c["panes"][0]
         assert dis_c["panes"][0]["order_preset_incompatible_for_venue"] == "ALPACA_PAPER_1000"
+    # P1-2: mismatched symbol/tv_symbol referencing disarmed AAPL must not emit BUY preset.
+    dis_mm_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "tickets": [{"symbol": "NVDA", "tv_symbol": "NASDAQ:AAPL", "side": "BUY"}],
+        },
+        grand_ranking={"disarmed_symbols": ["AAPL"]},
+    )
+    dis_mm_c = next(
+        lyt
+        for lyt in dis_mm_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+    )
+    assert "order_preset" not in dis_mm_c["panes"][0]
     scr_bp = build_tv_alert_and_screener_blueprints({"active_session": "RTH"})
     z_flag = next(
         f for f in scr_bp["pine_screener_plot_flags"] if f["plot_title"] == "T0_TA14_VWAP_Z_DIST"
@@ -1608,6 +1634,73 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         }
     )
     assert _empty_list_meta["cloud_watchlist_symbol_count"] == 0
+    # Final P1-1 & P2-5: role-record alert_bound/sync recursion + nested cloud_watchlist backfill.
+    for _role_doc, _match in (
+        (
+            {
+                "watchlists": {
+                    "active": {"id": "357504680"},
+                    "alert_bound": {
+                        "watchlist_id": "357553990",
+                        "alert_bound_watchlist_id": "357054653",
+                    },
+                }
+            },
+            "Retired watchlist ID",
+        ),
+        (
+            {
+                "watchlists": {
+                    "active": {"id": "357504680"},
+                    "alert_bound": {"alert_bound_watchlist_id": "357504680"},
+                }
+            },
+            "Duplicate watchlist destination",
+        ),
+        (
+            {
+                "watchlists": {
+                    "active": {
+                        "id": "357504680",
+                        "tv_cloud_sync": {"alert_bound_watchlist_id": "357054653"},
+                    }
+                }
+            },
+            "Retired watchlist ID",
+        ),
+    ):
+        with pytest.raises(ValueError, match=_match):
+            build_tv_upstream_sota_convergence_manifest(
+                {"active_session": "RTH", "tickets": []},
+                watchlist_payload=_role_doc,
+                tv_cloud_sync={"authenticated": True},
+            )
+        with pytest.raises(ValueError, match=_match):
+            build_tv_upstream_sota_convergence_manifest(
+                {"active_session": "RTH", "tickets": []},
+                tv_cloud_sync={"authenticated": True, "watchlist_sync_payload": _role_doc},
+            )
+    _deep_meta = _summarize_tv_cloud_mcp_sync(
+        {
+            "cloud_watchlist": {"id": "357504680"},
+            "watchlist_symbols": ["NVDA"],
+            "watchlist_sync_payload": {
+                "cloud_watchlist": {"id": "357504680", "name": "Desk", "symbols": ["NVDA", "AAPL"]}
+            },
+        }
+    )
+    assert (_deep_meta["cloud_watchlist_name"], _deep_meta["cloud_watchlist_symbol_count"]) == (
+        "Desk",
+        2,
+    )
+    _nested_zero = _summarize_tv_cloud_mcp_sync(
+        {
+            "cloud_watchlist": {"id": "357504680"},
+            "watchlist_symbols": ["NVDA"],
+            "watchlist_sync_payload": {"cloud_watchlist": {"id": "357504680", "symbols": []}},
+        }
+    )
+    assert _nested_zero["cloud_watchlist_symbol_count"] == 0
     # P1-12: live_intake=True rejects injected clock before mkdir/pruning.
     import tempfile
 

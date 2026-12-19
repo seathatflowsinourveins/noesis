@@ -7236,41 +7236,67 @@ def _collect_watchlist_pair_candidates(
     doc: Any,
     active_out: list[Any],
     alert_out: list[Any],
-    seen: set[int],
+    seen: set[tuple[int, str | None]],
+    *,
+    role: str | None = None,
+    active_records: list[Mapping[str, Any]] | None = None,
 ) -> None:
-    """Recursively collect active and alert_bound watchlist IDs across payload/sync/receipt."""
+    """Recursively collect active/alert_bound IDs across payloads, roles & sync subtrees."""
     if not isinstance(doc, Mapping):
         return
-    obj_id = id(doc)
-    if obj_id in seen:
+    key = (id(doc), role)
+    if key in seen:
         return
-    seen.add(obj_id)
-    active_out.append(doc.get("cloud_watchlist_id"))
-    active_out.append(doc.get("watchlist_id"))
-    alert_out.append(doc.get("alert_bound_watchlist_id"))
-    for key in ("cloud_watchlist", "watchlist"):
-        active_out.extend(_wl_aliases(doc.get(key)))
+    seen.add(key)
+    if role == "alert_bound":
+        alert_out.extend(_wl_aliases(doc))
+        alert_out.append(doc.get("alert_bound_watchlist_id"))
+    elif role == "active":
+        active_out.extend(_wl_aliases(doc))
+        alert_out.append(doc.get("alert_bound_watchlist_id"))
+        if active_records is not None and doc:
+            active_records.append(doc)
+    else:
+        active_out.append(doc.get("cloud_watchlist_id"))
+        active_out.append(doc.get("watchlist_id"))
+        alert_out.append(doc.get("alert_bound_watchlist_id"))
+    for k in ("cloud_watchlist", "watchlist"):
+        sub = doc.get(k)
+        if isinstance(sub, Mapping):
+            _collect_watchlist_pair_candidates(
+                sub, active_out, alert_out, seen, role="active", active_records=active_records
+            )
     wls = doc.get("watchlists")
     if isinstance(wls, Mapping):
-        active_out.extend(_wl_aliases(wls.get("active")))
-        alert_out.extend(_wl_aliases(wls.get("alert_bound")))
-    for nested_key in ("watchlist_sync_payload", "tv_cloud_mcp_sync", "tv_cloud_sync"):
-        nested = doc.get(nested_key)
-        if isinstance(nested, Mapping):
-            if nested_key == "watchlist_sync_payload":
-                active_out.append(nested.get("id"))
-            _collect_watchlist_pair_candidates(nested, active_out, alert_out, seen)
+        for rname in ("active", "alert_bound"):
+            sub = wls.get(rname)
+            if isinstance(sub, Mapping):
+                _collect_watchlist_pair_candidates(
+                    sub, active_out, alert_out, seen, role=rname, active_records=active_records
+                )
+    for nk in ("watchlist_sync_payload", "tv_cloud_mcp_sync", "tv_cloud_sync"):
+        sub = doc.get(nk)
+        if isinstance(sub, Mapping):
+            if nk == "watchlist_sync_payload":
+                (alert_out if role == "alert_bound" else active_out).append(sub.get("id"))
+            _collect_watchlist_pair_candidates(
+                sub, active_out, alert_out, seen, role=None, active_records=active_records
+            )
 
 
 def _resolve_watchlist_pair_from_docs(
-    *docs: Any, label_prefix: str
+    *docs: Any,
+    label_prefix: str,
+    active_records: list[Mapping[str, Any]] | None = None,
 ) -> tuple[str | None, str | None]:
     """Collect and validate active and alert_bound watchlist IDs from one or more docs."""
     active_cands: list[Any] = []
     alert_cands: list[Any] = []
-    seen: set[int] = set()
+    seen: set[tuple[int, str | None]] = set()
     for doc in docs:
-        _collect_watchlist_pair_candidates(doc, active_cands, alert_cands, seen)
+        _collect_watchlist_pair_candidates(
+            doc, active_cands, alert_cands, seen, active_records=active_records
+        )
     return _resolve_watchlist_pair(active_cands, alert_cands, label_prefix=label_prefix)
 
 
@@ -7317,25 +7343,13 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
     elif isinstance(compiles, Sequence) and not isinstance(compiles, (str, bytes)):
         compiled_total = len(compiles)
         compiled_pass = sum(1 for v in compiles if _script_verified(v))
-    raw_wls = doc.get("watchlists")
-    wl_active_doc = raw_wls.get("active") if isinstance(raw_wls, Mapping) else None
-    raw_sync_payload = doc.get("watchlist_sync_payload")
-    sync_wls = raw_sync_payload.get("watchlists") if isinstance(raw_sync_payload, Mapping) else None
-    wl_sync_active = sync_wls.get("active") if isinstance(sync_wls, Mapping) else None
+    wl_records: list[Mapping[str, Any]] = []
     active_id, _ = _resolve_watchlist_pair_from_docs(
-        doc, label_prefix="tv_mcp_sync_receipt.watchlists"
+        doc, label_prefix="tv_mcp_sync_receipt.watchlists", active_records=wl_records
     )
-    wl_records = [
-        m
-        for m in (
-            doc.get("cloud_watchlist"),
-            wl_active_doc,
-            wl_sync_active,
-            raw_sync_payload,
-            doc.get("watchlist"),
-        )
-        if isinstance(m, Mapping) and m
-    ]
+    raw_sync_payload = doc.get("watchlist_sync_payload")
+    if isinstance(raw_sync_payload, Mapping) and raw_sync_payload:
+        wl_records.append(raw_sync_payload)
     matching_wl_records = (
         [
             m
@@ -9388,6 +9402,22 @@ def _select_primary_focus_row(
     def _tv_sym(row: Mapping[str, Any]) -> str:
         return _format_tv_row_symbol(row, exchange_map=merged_ex)
 
+    def _base_ticker(val: Any) -> str:
+        s = str(val or "").strip().upper()
+        return s.split(":", 1)[-1].strip() if s else ""
+
+    def _safe_tv_sym(row: Mapping[str, Any]) -> str:
+        tv = _tv_sym(row)
+        if not tv:
+            return ""
+        disp_base = _base_ticker(tv)
+        row_base = _base_ticker(row.get("symbol"))
+        if (disp_base and disp_base in disarmed_syms) or (
+            row_base and disp_base and row_base != disp_base
+        ):
+            return ""
+        return tv
+
     def _row_side(row: Mapping[str, Any]) -> str:
         return str(row.get("side") or "").strip().upper()
 
@@ -9416,13 +9446,13 @@ def _select_primary_focus_row(
         if summary_base and summary_base not in disarmed_syms:
             for cand in grand_sa:
                 if str(cand.get("symbol") or "").strip().upper() == summary_base and (
-                    tv := _tv_sym(cand)
+                    tv := _safe_tv_sym(cand)
                 ):
                     return tv, _row_side(cand)
         for target_tier in ("DECISIVE_TIER_S", "CONFIDENT_TIER_A"):
             for cand in grand_sa:
                 if str(cand.get("confidence_tier") or "").strip().upper() == target_tier and (
-                    tv := _tv_sym(cand)
+                    tv := _safe_tv_sym(cand)
                 ):
                     return tv, _row_side(cand)
 
@@ -9455,7 +9485,7 @@ def _select_primary_focus_row(
     for row in first_hint:
         if _is_liquid_tight(
             row, max_spread=25.0, min_dollar_vol=10_000_000.0, max_abs_move=12.0
-        ) and (tv := _tv_sym(row)):
+        ) and (tv := _safe_tv_sym(row)):
             return tv, _row_side(row)
 
     # Tier 2: tight-spread (<=25 bps) liquid (>= $10, >= $10M) non-disarmed leader.
@@ -9463,7 +9493,7 @@ def _select_primary_focus_row(
         for row in pool:
             if _is_liquid_tight(
                 row, max_spread=25.0, min_dollar_vol=10_000_000.0, max_abs_move=25.0
-            ) and (tv := _tv_sym(row)):
+            ) and (tv := _safe_tv_sym(row)):
                 return tv, _row_side(row)
 
     # Tier 3: relaxed non-disarmed threshold (<=35 bps, >= $5M, >= $10).
@@ -9471,19 +9501,19 @@ def _select_primary_focus_row(
         for row in pool:
             if _is_liquid_tight(
                 row, max_spread=35.0, min_dollar_vol=5_000_000.0, max_abs_move=25.0
-            ) and (tv := _tv_sym(row)):
+            ) and (tv := _safe_tv_sym(row)):
                 return tv, _row_side(row)
 
     # Tier 3b: remaining non-disarmed Grand Ranking candidate (e.g. APPROACHING_WATCH).
     for cand in grand_top:
-        if _is_grand_leader_eligible(cand) and (tv := _tv_sym(cand)):
+        if _is_grand_leader_eligible(cand) and (tv := _safe_tv_sym(cand)):
             return tv, _row_side(cand)
 
     # Tier 4 fallback: legacy minimal fixture compatibility (prefer non-disarmed rows first).
     for pool in (tickets_list, standby_list, first_hint):
         for row in pool:
             if not _row_is_disarmed_or_wide_spread(row, disarmed_syms=disarmed_syms) and (
-                tv := _tv_sym(row)
+                tv := _safe_tv_sym(row)
             ):
                 return tv, _row_side(row)
     primary_row = tickets_list[0] if tickets_list else (standby_list[0] if standby_list else {})
@@ -9567,8 +9597,12 @@ def build_tv_layout_blueprints(
     ]
     _exec_pane_layout = {
         "pane0_min_height_pct": 65,
+        "svp_placement": "right",
         "svp_max_width_pct": 20,
         "volume_role": "pane0_overlay",
+        "volume_placement": "pane_0_bottom_overlay",
+        "volume_height_pct": 15,
+        "volume_max_height_pct": 20,
         "lower_subpane": "STD;Volume%1Delta",
     }
     _overnight_preset_ok = vp == "IBKR_PAPER_4002" or (

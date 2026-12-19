@@ -1113,6 +1113,31 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
         encoding="utf-8",
     )
     assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # Final P1-3 & P2-6: single-quoted positional title passes; card 'request.security()' ignored.
+    p15_pine.write_text(
+        pine_orig.replace(
+            _long_line,
+            _long_line.replace(
+                'title="PURE_UPSTREAM_EARLY_IGNITION_LONG"', "'PURE_UPSTREAM_EARLY_IGNITION_LONG'"
+            ).replace("message=", ""),
+            1,
+        ),
+        encoding="utf-8",
+    )
+    sq_sum = cockpit.load_pine_companion_summary(p15_root)
+    assert sq_sum.passes_v2_contract is True
+    assert {r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(sq_sum)}[
+        "alertcondition / alert()"
+    ]["status"] == "MERGED_462"
+    p15_pine.write_text(
+        pine_orig.replace("Pure Upstream Card", "request.security()"), encoding="utf-8"
+    )
+    req_sum = cockpit.load_pine_companion_summary(p15_root)
+    assert req_sum.request_calls == 1
+    assert req_sum.passes_v2_contract is True
+    assert {r["surface"]: r for r in cockpit._build_upstream_retirement_scoreboard_rows(req_sum)}[
+        "request.security* Calls"
+    ]["status"] == "MERGED_462"
     # P1-16: digest mismatch between file read and upstream audit fails closed.
     p15_pine.write_text(pine_orig, encoding="utf-8")
     from unittest.mock import patch

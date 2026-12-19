@@ -361,11 +361,31 @@ def _scan_pine_code(src: str) -> tuple[str, str, bool]:
     return "".join(masked), "".join(uncommented), True
 
 
+def _decode_pine_string_literal(raw: str) -> str | None:
+    """Match one complete single- or double-quoted Pine literal and decode escapes."""
+    if len(raw) < 2 or raw[0] not in {"'", '"'} or raw[-1] != raw[0]:
+        return None
+    quote, out, i, end = raw[0], [], 1, len(raw) - 1
+    esc_map = {"\\": "\\", "'": "'", '"': '"', "n": "\n", "t": "\t", "r": "\r"}
+    while i < end:
+        ch = raw[i]
+        if ch in {"\n", quote}:
+            return None
+        if ch == "\\":
+            if i + 1 >= end or raw[i + 1] not in esc_map:
+                return None
+            out.append(esc_map[raw[i + 1]])
+            i += 2
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _extract_alertcondition_args(
     masked: str, uncommented: str
 ) -> list[tuple[str, str, str]] | None:
     """Parse each executable ``alertcondition(...)`` call via balanced parens on masked source."""
-    lit_re = re.compile(r'^"((?:\\.|[^"\\])*)"$')
     ident_re = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
     kw_re = re.compile(r"^([A-Za-z_][A-Za-z0-9_]*)\s*=\s*")
     expected_closers = {"(": ")", "[": "]", "{": "}"}
@@ -420,10 +440,10 @@ def _extract_alertcondition_args(
                     return None
                 parsed[key] = val_u
             else:
-                lm = lit_re.match(val_u)
-                if lm is None:
+                decoded = _decode_pine_string_literal(val_u)
+                if decoded is None:
                     return None
-                parsed[key] = lm.group(1)
+                parsed[key] = decoded
         if not all(k in parsed for k in pos_names):
             return None
         calls.append((parsed["condition"], parsed["title"], parsed["message"]))
@@ -446,7 +466,7 @@ def _validate_pine_display_messages(masked: str, uncommented: str) -> bool:
         if raw_title != expected[0]:
             return False
         seen.add(cond_name)
-        unesc = raw_esc.replace('\\"', '"')
+        unesc = raw_esc
         if not re.search(r'"symbol"\s*:\s*"\{\{ticker\}\}"\s*[,}]', unesc):
             return False
         if not re.search(r'"trigger_price"\s*:\s*\{\{close\}\}\s*[,}]', unesc):
@@ -500,6 +520,7 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
             return PineCompanionCockpitSummary()
         raw_alert_calls = len(re.findall(r"(?m)(?<![\w.])alert\s*\(", code_only))
         exec_ac_count = len(re.findall(r"(?<![\w.])alertcondition\s*\(", code_only))
+        masked_req_calls = len(re.findall(r"(?<![\w.])request\.[a-z_]+\s*\(", code_only))
         masked_plot_slots = _tv_layout.estimate_pine_plot_slots(code_only)
         display_msgs_ok = _validate_pine_display_messages(code_only, uncommented)
         sanitized_src = _blank_non_exec_alertcondition_tokens(raw_src, code_only)
@@ -536,7 +557,7 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
         loc=audit.loc,
         plot_slots=masked_plot_slots,
         max_plot_slots=audit.max_plot_slots,
-        request_calls=audit.request_calls,
+        request_calls=masked_req_calls,
         alertcondition_count=exec_ac_count,
         raw_alert_calls=raw_alert_calls,
         show_card_default_false=audit.show_card_default_false,
