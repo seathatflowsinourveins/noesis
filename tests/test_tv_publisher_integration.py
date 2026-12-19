@@ -1714,6 +1714,7 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
     import os
     import shutil
     import subprocess
+    import time
     from pathlib import Path
 
     release, digest = frozen_release
@@ -1770,6 +1771,8 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
     def _live_capture(gates):
         obs = gates.capture_observer_clock_evidence(read_host_clock=True)
         bt = obs["boottime_ns"]
+        if bt is None:
+            return p.ClockBracket(boottime_before_ns=None, boottime_after_ns=None), obs
         return p.ClockBracket(boottime_before_ns=bt - 10, boottime_after_ns=bt + 10), obs
 
     monkeypatch.setattr(p, "_capture_publication_clock", _live_capture)
@@ -1785,6 +1788,72 @@ def test_wave1b_verify_display_cli_and_tv_console_receipt_gating(
         calibration_sha256=cal_sha,
         prepare=p._prepare_publication,
     )
+    if not hasattr(time, "CLOCK_BOOTTIME") and (
+        live_scan_clock["boot_id"] is None or live_scan_clock["boottime_ns"] is None
+    ):
+        assert verdict == "unavailable"
+        payload_doc = json.loads((out / p.PAYLOAD_FILE).read_text(encoding="utf-8"))
+        assert payload_doc["source_scan"]["unavailable_reason"] == rc.UNAVAILABLE_CLOCK_UNVERIFIED
+        assert (
+            p.main(
+                [
+                    "verify-display",
+                    "--out-dir",
+                    str(out),
+                    "--require-available",
+                    "--print-watchlist-path",
+                ]
+            )
+            == 1
+        )
+        capsys.readouterr()
+        assert (
+            p.main(
+                [
+                    "publish",
+                    "--movers",
+                    str(movers),
+                    "--out-dir",
+                    str(out),
+                    "--state-dir",
+                    str(state),
+                    "--release-dir",
+                    str(release),
+                    "--venue",
+                    "ALPACA",
+                    "--venue-profile",
+                    "IBKR_PAPER_4002",
+                ]
+            )
+            == 1
+        )
+        capsys.readouterr()
+        bash_bin = shutil.which("bash")
+        if bash_bin is not None:
+            repo_root = Path(__file__).resolve().parents[1]
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+            clip_out = tmp_path / "clipboard.txt"
+            for tool_name in ("clip.exe", "wl-copy", "xclip", "pbcopy"):
+                fake_clip = fake_bin / tool_name
+                fake_clip.write_text(f"#!/usr/bin/env bash\ncat > {clip_out}\n", encoding="utf-8")
+                fake_clip.chmod(0o755)
+            env = os.environ.copy()
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+            env["TIER0_TV_PUBLISHER_OUT_DIR"] = str(out)
+            env["PYTHONPATH"] = str(repo_root / "src")
+            bad_copy = subprocess.run(
+                [bash_bin, str(repo_root / "scripts" / "tv_console.sh"), "copy-watchlist"],
+                cwd=repo_root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            assert bad_copy.returncode != 0
+            assert not clip_out.exists()
+        return
+
     assert verdict == "pass"
 
     assert (
