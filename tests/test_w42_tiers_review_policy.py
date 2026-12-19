@@ -1279,14 +1279,86 @@ print("W42_PYTHON_DASH_O_OK")
     assert "W42_PYTHON_DASH_O_OK" in proc.stdout
 
 
+def _w42_active_fable_model(wire_model: str, base_url: str) -> Any:
+    import contextlib
+
+    from inspect_ai._util.registry import RegistryInfo, registry_tag
+    from inspect_ai.log._transcript import Transcript, _transcript, init_transcript
+    from inspect_ai.model import GenerateConfig, Model, ModelAPI, ModelOutput
+    from inspect_ai.model._model import active_model_context_var
+
+    class _W42FableStubAPI(ModelAPI):
+        __module__ = "inspect_ai.model._providers.openai_compatible"
+
+        def __init__(self, model_name: str, *, base_url: str) -> None:
+            super().__init__(model_name=model_name, base_url=base_url)
+
+        async def generate(
+            self, input: Any, tools: Any, tool_choice: Any, config: GenerateConfig
+        ) -> ModelOutput:
+            return ModelOutput.from_content(model=self.model_name, content="Review: OK")
+
+    @contextlib.contextmanager
+    def _ctx() -> Any:
+        prev_tx = _transcript.get()
+        init_transcript(Transcript())
+        api_model_name = wire_model.removeprefix("openai-api/")
+        if not api_model_name.startswith("omniroute/"):
+            api_model_name = f"omniroute/{api_model_name}"
+        stub = _W42FableStubAPI(model_name=api_model_name, base_url=base_url)
+        registry_tag(
+            lambda: None,
+            stub,
+            RegistryInfo(type="modelapi", name="inspect_ai/openai-api"),
+        )
+        orig_verify = inspect_eval._verify_trusted_provider_class
+        mdl = Model(api=stub, config=GenerateConfig())
+        tok = active_model_context_var.set(mdl)
+
+        def _allow_w42_stub(api_obj: Any, *, expected_prefix: str) -> str | None:
+            if isinstance(api_obj, _W42FableStubAPI):
+                return None
+            return orig_verify(api_obj, expected_prefix=expected_prefix)
+
+        try:
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(inspect_eval, "_verify_trusted_provider_class", _allow_w42_stub)
+                yield
+        finally:
+            active_model_context_var.reset(tok)
+            if prev_tx is not None:
+                init_transcript(prev_tx)
+            else:
+                _transcript.set(None)
+
+    return _ctx()
+
+
+async def _w42_dispatch_fable_gen(sink: list[dict[str, Any]], state: Any, **gen_kw: Any) -> Any:
+    from inspect_ai._eval.task.generate import task_generate
+    from inspect_ai.model import GenerateConfig
+    from inspect_ai.model._model import active_model
+
+    sink.append(dict(gen_kw))
+    act = active_model()
+    assert act is not None
+    kw_copy = dict(gen_kw)
+    tc = kw_copy.pop("tool_calls", "none")
+    cache_v = kw_copy.pop("cache", False)
+    return await task_generate(
+        act, state, tool_calls=tc, cache=cache_v, config=GenerateConfig(**kw_copy)
+    )
+
+
 def test_w4_sentinel_paid_fable_cumulative_runtime_budget_guard_inspect_and_dspy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Paid-API Fable Inspect solver & DSPy LM enforce cumulative daily cap across calls."""
     import asyncio
-    from types import SimpleNamespace
 
     import dspy
+    from inspect_ai.model import ModelName
+    from inspect_ai.solver import TaskState
 
     # 1. Inspect AI paid-Fable solver (isolated ledger): 1st call ($0.32768 <= $0.50) dispatches;
     # 2nd call ($0.80536 > $0.50) raises DailyBudgetExceededError BEFORE invoking generate_fn.
@@ -1309,19 +1381,32 @@ def test_w4_sentinel_paid_fable_cumulative_runtime_budget_guard_inspect_and_dspy
     inspect_dispatches: list[dict[str, Any]] = []
 
     async def _fake_generate(state: Any, **gen_kw: Any) -> Any:
-        inspect_dispatches.append(dict(gen_kw))
-        return state
+        return await _w42_dispatch_fable_gen(inspect_dispatches, state, **gen_kw)
 
     gen_solver = cfg["solver"][-1]
-    fake_state = SimpleNamespace(messages=[])
-    asyncio.run(gen_solver(fake_state, _fake_generate))
-    assert len(inspect_dispatches) == 1
-    assert inspect_dispatches[0]["tool_calls"] == "none"
-    assert guard.calls_dispatched == 1
-    assert guard.cumulative_spend_usd == Decimal("0.47768")
-
-    with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
+    fake_state = TaskState(
+        model=ModelName(cfg["model"]),
+        sample_id="w42-fable-budget",
+        epoch=1,
+        input=[],
+        messages=[],
+    )
+    with _w42_active_fable_model(cfg["wire_model"], cfg["model_base_url"]):
         asyncio.run(gen_solver(fake_state, _fake_generate))
+        assert len(inspect_dispatches) == 1
+        assert inspect_dispatches[0]["tool_calls"] == "none"
+        assert guard.calls_dispatched == 1
+        assert guard.cumulative_spend_usd == Decimal("0.47768")
+
+        fake_state_2 = TaskState(
+            model=ModelName(cfg["model"]),
+            sample_id="w42-fable-budget-2",
+            epoch=1,
+            input=[],
+            messages=[],
+        )
+        with pytest.raises(DailyBudgetExceededError, match="cumulative daily spend"):
+            asyncio.run(gen_solver(fake_state_2, _fake_generate))
     assert len(inspect_dispatches) == 1
     assert guard.calls_dispatched == 1
 
@@ -1558,11 +1643,21 @@ def test_w4_sentinel_adversarial_6_counterexamples_dspy_inspect_ledger_cache_ttl
         )
         ind_dispatches: list[Any] = []
 
-        async def _fake_ind_gen(st: Any, **kw: Any) -> Any:
-            ind_dispatches.append(kw)
-            return st
+        from inspect_ai.model import ModelName
+        from inspect_ai.solver import TaskState
 
-        asyncio.run(ind_inspect["solver"][-1](SimpleNamespace(messages=[]), _fake_ind_gen))
+        async def _fake_ind_gen(st: Any, **kw: Any) -> Any:
+            return await _w42_dispatch_fable_gen(ind_dispatches, st, **kw)
+
+        ind_state = TaskState(
+            model=ModelName(ind_inspect["model"]),
+            sample_id="w42-fable-ind",
+            epoch=1,
+            input=[],
+            messages=[],
+        )
+        with _w42_active_fable_model(ind_inspect["wire_model"], ind_inspect["model_base_url"]):
+            asyncio.run(ind_inspect["solver"][-1](ind_state, _fake_ind_gen))
         assert len(ind_dispatches) == 1
 
         # Independent DSPy builder sees the $0.47768 already spent in the shared default ledger!

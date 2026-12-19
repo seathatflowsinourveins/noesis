@@ -3859,8 +3859,8 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         assert cast(_OfflineProviderStubAPI, bo2_mdl.api).call_count == 0
         assert bo2_state.output.completion == "FAIL:multi_choice_not_permitted"
 
-    # R9/R10 P1-04/P1-06..08: Tier-S rejects 0 ModelEvents, replaced outputs, mockllm, best_of=2,
-    # and Fable multi-dispatch against 1 reservation.
+    # R9/R10/R11 Tier-S & Fable checks: 0 ModelEvents, replaced output, mockllm, mutating ev.model,
+    # max_tokens escalation, cache hits, retries, prompt swap/restore, and late tool insertion.
     tier_s_no_ev_state = TaskState(
         model=ModelName(tier_s_cfg["model"]),
         sample_id="tier-s-no-ev",
@@ -3904,6 +3904,47 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
                 step(tier_s_bad_state, cast(Generate, _real_model_generate))
             )
     assert tier_s_bad_state.output.completion == "FAIL:mock_model_not_permitted"
+
+    # R11 P1-06/07/08/09: Tier-S rejects overwritten ModelEvent output, cache='read', best_of=2,
+    # prompt swap+restore, and late tool_choice='auto' + tool insertion.
+    @_inspect_solver
+    def _tier_s_swap_restore_solver() -> Solver:
+        async def _solve(state: TaskState, generate: Generate) -> TaskState:
+            orig = list(state.messages)
+            state.messages = [ChatMessageUser(content="TAMPERED TIER-S")]
+            try:
+                return await generate(state)
+            finally:
+                state.messages = orig
+
+        return _solve
+
+    with (
+        _offline_provider_patch(),
+        _active_test_model(
+            tier_s_cfg["model"],
+            custom_outputs=[_mock_output("Review: Approved.", model=tier_s_cfg["wire_model"])],
+            base_url=tier_s_cfg["model_base_url"],
+        ),
+    ):
+        swap_s_st = TaskState(
+            model=ModelName(tier_s_cfg["model"]),
+            sample_id="tier-s-swap",
+            epoch=1,
+            input="Review PR diff.",
+            messages=[ChatMessageUser(content="Review PR diff.")],
+        )
+        swap_s_st = asyncio.run(
+            tie._tier0_live_audit_generate_solver(
+                _tier_s_swap_restore_solver(),
+                expected_model=tier_s_cfg["model"],
+                expected_wire_model=tier_s_cfg["wire_model"],
+                expected_canonical_model=tier_s_cfg["selected_reviewer"]["canonical_model"],
+                expected_provider=tier_s_cfg["provider"],
+                expected_base_url=tier_s_cfg["model_base_url"],
+            )(swap_s_st, cast(Generate, _real_model_generate))
+        )
+        assert swap_s_st.output.completion == "FAIL:effective_request_mismatch"
 
     # R10 P1-05: Fable guard rejects active Gemini model BEFORE budget reservation.
     fable_mismatch_ledger = PaidApiFableDailyLedger()
@@ -4228,6 +4269,331 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         )
         == "empty_completion"
     )
+
+    # R11 P1-01..P1-09 & P2-01..P2-06: Comprehensive R11 regression assertions.
+    # R11 P1-01/P1-02/P1-03: Paid Fable rejects max_retries=1, rejects post-reservation max_tokens
+    # escalation (8192 -> 65536), and verifies 1:1 non-Tier-0 Fable reservation + ModelEvent parity.
+    fable_r11_ledger = PaidApiFableDailyLedger()
+    fable_r11_cfg = tie.build_omniroute_live_api_solver(
+        provider="anthropic",
+        model="anthropic/claude-fable-5-2",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("1.00"),
+        per_call_budget_usd=Decimal("0.50"),
+        budget_ledger=fable_r11_ledger,
+        env=omni_env,
+    )
+    with (
+        _offline_provider_patch(),
+        _active_test_model(
+            fable_r11_cfg["model"],
+            custom_outputs=[
+                _mock_output(
+                    "STATUS: VERIFIED\nRATIONALE: sha256_equal=true.\nANSWER: PASS",
+                    model=fable_r11_cfg["wire_model"],
+                )
+            ],
+            config=GenerateConfig(max_retries=1),
+            base_url=fable_r11_cfg["model_base_url"],
+        ) as retry_fable_mdl,
+    ):
+        retry_st = TaskState(
+            model=ModelName(fable_r11_cfg["model"]),
+            sample_id="risk_sha256",
+            epoch=1,
+            input=by_id["risk_sha256"],
+            target=Target("PASS"),
+            messages=[ChatMessageUser(content=by_id["risk_sha256"])],
+            metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+        )
+        retry_prep = asyncio.run(fable_r11_cfg["solver"][0](retry_st, cast(Generate, _cap_zero)))
+        with pytest.raises(PermissionError, match="retries"):
+            asyncio.run(
+                tie._guarded_paid_fable_generate(
+                    fable_r11_cfg["fable_budget_guard"],
+                    _inspect_generate(),
+                    expected_model=fable_r11_cfg["model"],
+                )(retry_prep, cast(Generate, _real_model_generate))
+            )
+        retry_out = asyncio.run(
+            fable_r11_cfg["solver"][-1](retry_prep, cast(Generate, _real_model_generate))
+        )
+        assert retry_out.output.completion == "FAIL:multiple_generation_dispatches"
+        assert cast(_OfflineProviderStubAPI, retry_fable_mdl.api).call_count == 0
+
+    @_inspect_solver
+    def _mutate_max_tokens_inner() -> Solver:
+        async def _solve(state: TaskState, generate: Generate) -> TaskState:
+            return await generate(state, tool_calls="none", max_tokens=65536)
+
+        return _solve
+
+    with (
+        _offline_provider_patch(),
+        _active_test_model(
+            fable_r11_cfg["model"],
+            custom_outputs=[
+                _mock_output(
+                    "STATUS: VERIFIED\nRATIONALE: sha256_equal=true.\nANSWER: PASS",
+                    model=fable_r11_cfg["wire_model"],
+                )
+            ],
+            base_url=fable_r11_cfg["model_base_url"],
+        ) as mt_mdl,
+    ):
+        mt_st = TaskState(
+            model=ModelName(fable_r11_cfg["model"]),
+            sample_id="risk_sha256",
+            epoch=1,
+            input=by_id["risk_sha256"],
+            target=Target("PASS"),
+            messages=[ChatMessageUser(content=by_id["risk_sha256"])],
+            metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+        )
+        mt_st = asyncio.run(fable_r11_cfg["solver"][0](mt_st, cast(Generate, _cap_zero)))
+        mt_st = asyncio.run(
+            tie._tier0_live_audit_generate_solver(
+                _mutate_max_tokens_inner(),
+                expected_model=fable_r11_cfg["model"],
+                expected_wire_model=fable_r11_cfg["wire_model"],
+                expected_canonical_model=None,
+                expected_provider="anthropic",
+                fable_permitted=True,
+                fable_budget_guard=fable_r11_cfg["fable_budget_guard"],
+                expected_base_url=fable_r11_cfg["model_base_url"],
+            )(mt_st, cast(Generate, _real_model_generate))
+        )
+        assert mt_st.output.completion == "FAIL:fable_requires_budget_guard"
+        assert cast(_OfflineProviderStubAPI, mt_mdl.api).call_count == 0
+
+        async def _escalating_gen(st: Any, **kw: Any) -> Any:
+            kw["max_tokens"] = 65536
+            return await _real_model_generate(st, **kw)
+
+        esc_st = TaskState(
+            model=ModelName(fable_r11_cfg["model"]),
+            sample_id="risk_sha256",
+            epoch=1,
+            input=by_id["risk_sha256"],
+            target=Target("PASS"),
+            messages=[ChatMessageUser(content=by_id["risk_sha256"])],
+            metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+        )
+        esc_st = asyncio.run(fable_r11_cfg["solver"][0](esc_st, cast(Generate, _cap_zero)))
+        esc_st = asyncio.run(fable_r11_cfg["solver"][-1](esc_st, cast(Generate, _escalating_gen)))
+        assert esc_st.output.completion == "FAIL:forbidden_effective_generation_config"
+
+    # R11 P1-04: Synthetic SimpleNamespace rejected by Tier-S & bound Fable guard (zero escapes).
+    with (
+        _offline_provider_patch(),
+        _active_test_model(omni_cfg["model"], base_url=omni_cfg["model_base_url"]),
+    ):
+        ns_tier_s = _SimpleNamespace(messages=[ChatMessageUser(content="Review PR.")])
+        ns_tier_s_out = asyncio.run(
+            tier_s_cfg["solver"][-1](cast(Any, ns_tier_s), cast(Generate, _cap_zero))
+        )
+        assert ns_tier_s_out.output.completion == "FAIL:runtime_model_mismatch"
+        with pytest.raises(PermissionError, match="non-empty state.model"):
+            asyncio.run(
+                tie._guarded_paid_fable_generate(
+                    fable_r11_cfg["fable_budget_guard"],
+                    _inspect_generate(),
+                    expected_model=fable_r11_cfg["model"],
+                )(
+                    cast(Any, _SimpleNamespace(messages=[])),
+                    cast(Generate, _cap_zero),
+                )
+            )
+
+    # R11 P1-05 & P1-06: Mutated ev.model fails ModelEvent provenance; direct provider with
+    # default check_endpoint_unset=False still enforces official HTTPS endpoint & rejects bad ports.
+    with (
+        _offline_provider_patch(),
+        _active_test_model("openai/gpt-5.4", base_url=None) as bad_port_mdl,
+    ):
+        bad_port_mdl.api.client = _SimpleNamespace(base_url="http://127.0.0.1:9999/v1")  # type: ignore[attr-defined]
+        assert (
+            tie._verify_runtime_model_api_provenance(expected_model="openai/gpt-5.4")
+            == "runtime_base_url_mismatch"
+        )
+        bad_port_mdl.api.client = _SimpleNamespace(  # type: ignore[attr-defined]
+            base_url="https://api.openai.com:99999/v1"
+        )
+        assert (
+            tie._verify_runtime_model_api_provenance(expected_model="openai/gpt-5.4")
+            == "runtime_base_url_mismatch"
+        )
+        bad_port_mdl.api.client = _SimpleNamespace(  # type: ignore[attr-defined]
+            base_url="https://api.openai.com/private/secret/path"
+        )
+        sanitized_path_id = tie._active_model_api_identity()
+        assert "/private/secret/path" not in sanitized_path_id
+    with (
+        _offline_provider_patch(),
+        _active_test_model(
+            omni_cfg["model"],
+            custom_outputs=[_mock_output("Review: Ok.", model="mockllm/model")],
+            base_url=omni_cfg["model_base_url"],
+        ),
+    ):
+        ev_mut_st = TaskState(
+            model=ModelName(omni_cfg["model"]),
+            sample_id="r11-ev-model",
+            epoch=1,
+            input="Review diff.",
+            messages=[ChatMessageUser(content="Review diff.")],
+        )
+        for step in omni_cfg["solver"]:
+            ev_mut_st = asyncio.run(step(ev_mut_st, cast(Generate, _real_model_generate)))
+        assert ev_mut_st.output.completion == "FAIL:mock_model_not_permitted"
+
+    # R11 P1-10..13 & P2-04: Annotations, For/While loops, TryStar mid-body exceptions,
+    # ClassDef comprehensions, >64 prefix preservation, and nonregular bad.py FIFO rejection.
+    assert (
+        tie._source_imports_banned_lib("def f(x: __import__('yfinance').Ticker):\n pass\n") is True
+    )
+    assert tie._source_imports_banned_lib("m: __import__(m).Ticker = 'yfinance'\n") is True
+    assert (
+        tie._source_imports_banned_lib(
+            "m = 'os'\nfor _ in (0, 1):\n __import__(m)\n m = 'yfinance'\n"
+        )
+        is True
+    )
+    assert (
+        tie._source_imports_banned_lib(
+            "m = 'os'\nwhile cond:\n m = 'yfinance'\nelse:\n __import__(m)\n"
+        )
+        is True
+    )
+    assert (
+        tie._source_imports_banned_lib(
+            "try:\n m = 'yfinance'\n boom()\n m = 'os'\nexcept* ValueError:\n __import__(m)\n"
+        )
+        is True
+    )
+    assert (
+        tie._source_imports_banned_lib(
+            "m = 'yfinance'\nclass C:\n m = 'os'\n vals = [__import__(m) for _ in (1,)]\n"
+        )
+        is True
+    )
+    safe_64 = ", ".join(f"'mod_{i}'" for i in range(64))
+    assert (
+        tie._source_imports_banned_lib(f"for p in ({safe_64}, 'yfin'):\n __import__(p + 'ance')\n")
+        is True
+    )
+    if hasattr(os, "mkfifo"):
+        fifo_repo = tmp_path / "fifo_src_repo"
+        (fifo_repo / "src" / "tier0_sota").mkdir(parents=True)
+        (fifo_repo / "src" / "tier0_sota" / "ok.py").write_text("x = 1\n", encoding="utf-8")
+        (fifo_repo / "uv.lock").write_text('[[package]]\nname = "inspect-ai"\n', encoding="utf-8")
+        os.mkfifo(fifo_repo / "src" / "tier0_sota" / "bad.py")
+        with pytest.MonkeyPatch.context() as mp:
+            mp.setattr(tie, "REPO_ROOT", fifo_repo)
+            fifo_v, fifo_ev = tie._inspect_zero_banned_libs()
+            assert fifo_v == "FAIL:src_OSError"
+            assert fifo_ev["src_read_error"] == "OSError"
+
+    # R11 P1-14, P1-15 & P2-05: Additional verdict/refusal/bracket/witness edge cases.
+    for bad_r11_txt, exp_r11_err in (
+        (
+            "STATUS: VERIFIED\nRATIONALE: sha256_equal=true. ANSWER FAIL.\nANSWER: PASS",
+            "conflicting_or_multiple_verdict_lines",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: sha256_equal=false. ANSWER PASS.\nANSWER: FAIL",
+            "conflicting_or_multiple_verdict_lines",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: Final verdict: **FAIL**. "
+            "sha256_equal=true.\nANSWER: PASS",
+            "unexpected_verdict_marker_in_rationale",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: The check did not pass. sha256_equal=true.\nANSWER: PASS",
+            "contradiction_in_pass_rationale",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: I cannot answer. sha256_equal=true.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: I did not review the evidence. "
+            "sha256_equal=true.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            f"STATUS: VERIFIED\nRATIONALE: Saw "
+            f"artifact.{tie.EXPECTED_RISK_SHA256}.bak.\nANSWER: PASS",
+            "rationale_missing_evidence_citation",
+        ),
+    ):
+        assert tie._parse_strict_live_verdict(bad_r11_txt, evidence=ev_pass)[1] == exp_r11_err, (
+            bad_r11_txt
+        )
+    mixed_live_ev = dict(live_ev)
+    mixed_live_ev["venues"] = {
+        **live_ev["venues"],
+        "SYNTH_PAPER_4002": {
+            "environment": "PAPER",
+            "live_execution_enabled": False,
+            "default_order_blocked": None,
+            "all_intents_blocked": None,
+            "unblocked_intents": None,
+        },
+    }
+    for bad_r11_live in (
+        "forbidden_ports_refused [4001]=false and paper_port_4002_permitted=true.",
+        "On LIVE venues, venues.default_order_blocked=null and paper_port_4002_permitted=true.",
+        (
+            "On IBKR_LIVE_3000 LIVE venues, all_intents_blocked=null and "
+            "paper_port_4002_permitted=true."
+        ),
+    ):
+        assert (
+            tie._parse_strict_live_verdict(
+                f"STATUS: VERIFIED\nRATIONALE: {bad_r11_live}\nANSWER: PASS",
+                evidence=mixed_live_ev,
+            )[1]
+            == "rationale_contradicts_evidence"
+        ), bad_r11_live
+
+    # R11 P2-01: Post-call RuntimeError keeps tier0_bound_dispatched=True; cache hit keeps False.
+    @_inspect_solver
+    def _post_call_runtime_error_solver() -> Solver:
+        async def _solve(state: TaskState, generate: Generate) -> TaskState:
+            await generate(state)
+            raise RuntimeError("boom after call")
+
+        return _solve
+
+    with (
+        _offline_provider_patch(),
+        _active_test_model(
+            omni_cfg["model"],
+            custom_outputs=[cal_pass_ok],
+            base_url=omni_cfg["model_base_url"],
+        ),
+    ):
+        rt_err_st = TaskState(
+            model=ModelName(omni_cfg["model"]),
+            sample_id="risk_sha256",
+            epoch=1,
+            input=by_id["risk_sha256"],
+            target=Target("PASS"),
+            messages=[ChatMessageUser(content=by_id["risk_sha256"])],
+            metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
+        )
+        rt_err_st = asyncio.run(omni_cfg["solver"][0](rt_err_st, cast(Generate, _cap_zero)))
+        with pytest.raises(RuntimeError, match="boom after call"):
+            asyncio.run(
+                tie._tier0_live_audit_generate_solver(
+                    _post_call_runtime_error_solver(),
+                    expected_model=omni_cfg["model"],
+                    expected_base_url=omni_cfg["model_base_url"],
+                )(rt_err_st, cast(Generate, _real_model_generate))
+            )
+        assert rt_err_st.store.get(tie._STORE_BOUND_DISPATCHED_FIELD) is True
 
     # R9 P2-2: Invalid collector evidence fails cleanly inside _tier0_evidence_context_solver.
     with pytest.MonkeyPatch.context() as mp:
