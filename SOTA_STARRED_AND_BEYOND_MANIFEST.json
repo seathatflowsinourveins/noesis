@@ -804,7 +804,9 @@
         "temporalio/temporal",
         "grafana/tempo",
         "grafana/pyroscope",
-        "langfuse/langfuse"
+        "langfuse/langfuse",
+        "apple/container",
+        "open-telemetry/semantic-conventions"
       ],
       "candidates": [
         {
@@ -943,7 +945,11 @@
         "pydantic/skills",
         "dagster-io/skills",
         "anthropics/claude-plugins-official",
-        "openbb-mcp-server"
+        "openbb-mcp-server",
+        "meridianlabs-ai/inspect_swe",
+        "pschanely/hypothesis-crosshair",
+        "ml-explore/mlx-lm",
+        "mlc-ai/xgrammar"
       ],
       "candidates": [
         {
@@ -2696,6 +2702,19 @@
       "EleutherAI/lm-evaluation-harness",
       "OpenByteInc/QuantDinger",
       "hummingbot/hummingbot"
-    ]
+    ],
+    "unadmitted_watch_registered_layers": {
+      "L14": [
+        "apple/container",
+        "open-telemetry/semantic-conventions"
+      ],
+      "L15": [
+        "meridianlabs-ai/inspect_scout",
+        "meridianlabs-ai/inspect_swe",
+        "pschanely/hypothesis-crosshair",
+        "ml-explore/mlx-lm",
+        "mlc-ai/xgrammar"
+      ]
+    }
   }
 }
