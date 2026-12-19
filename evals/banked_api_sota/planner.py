@@ -1935,8 +1935,6 @@ def build_utilization_plan(
         )
         projections.append(proj)
 
-    _enforce_shared_credit_ceilings(pools_by_id, pool_totals)
-
     if (
         balance.remaining_above_floor_usd is not None
         and running_daily > balance.remaining_above_floor_usd
@@ -1952,6 +1950,14 @@ def build_utilization_plan(
         env=source,
         monthly_cap_usd=monthly_cap_usd,
         pool_spec=single_pool_spec,
+    )
+    effective_caps = (
+        {next(iter(selected_pools)): resolved_monthly_cap} if len(selected_pools) == 1 else None
+    )
+    _enforce_shared_credit_ceilings(
+        pools_by_id,
+        pool_totals,
+        effective_monthly_cap_by_pool=effective_caps,
     )
     balance_status = balance.to_dict()
     effective_plan_daily_cap = resolved_daily_cap

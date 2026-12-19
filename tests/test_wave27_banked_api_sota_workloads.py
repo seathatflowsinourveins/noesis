@@ -1702,3 +1702,27 @@ def test_w115_p2_shared_credit_ceiling_fails_closed_in_both_orders(tmp_path: Pat
             daily_budget_usd=Decimal("20.00"),
             monthly_cap_usd=Decimal("50.00"),
         )
+
+    # Ledger-backed build_utilization_plan also enforces resolved effective monthly_cap_usd.
+    plan_pool = gateway_pool.model_copy(
+        update={
+            "credit_balance_usd": "150.00",
+            "monthly_cap_usd": "100.00",
+            "shared_credit_member_pool_ids": (member_pool.pool_id,),
+        }
+    )
+    plan_pools = tuple(
+        plan_pool if p.pool_id == "WSL-G01" else admit_member if p.pool_id == "WSL-G02" else p
+        for p in cat.credit_pools
+    )
+    plan_cat = cat.model_copy(update={"credit_pools": plan_pools, "workloads": (wl_direct,)})
+    with pytest.raises(DailyBudgetExceededError, match="exceeds monthly cap USD 28.00"):
+        planner.build_utilization_plan(
+            catalog=plan_cat,
+            workload_ids=(wl_direct.workload_id,),
+            env=env_g02,
+            now=clock,
+            daily_budget_usd=Decimal("20.00"),
+            monthly_cap_usd=Decimal("28.00"),
+            require_ledger=True,
+        )
