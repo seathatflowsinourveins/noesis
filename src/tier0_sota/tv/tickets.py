@@ -541,6 +541,8 @@ def _extract_exchange_entries(
             norm = _normalize_tv_exchange(ex_tok) or ex_tok.strip().upper()
             tok_sym = tv_sym_tok.strip().upper()
             if norm and tok_sym:
+                if sym and sym.split(":", 1)[-1].strip().upper() != tok_sym:
+                    continue
                 dest[tok_sym] = norm
                 if sym:
                     dest[sym] = norm
@@ -7177,6 +7179,144 @@ def _summarize_historical_audit(doc: Mapping[str, Any] | None) -> dict[str, Any]
     }
 
 
+CANONICAL_TV_WATCHLIST_IDS: frozenset[str] = frozenset({"357504680", "357553990"})
+RETIRED_TV_WATCHLIST_IDS: frozenset[str] = frozenset({"357054653"})
+
+
+def _wl_aliases(obj: Any) -> tuple[Any, ...]:
+    if not isinstance(obj, Mapping):
+        return ()
+    return tuple(obj.get(k) for k in ("cloud_watchlist_id", "watchlist_id", "id"))
+
+
+def _wl_role_aliases(container: Any, role: str) -> tuple[Any, ...]:
+    if not isinstance(container, Mapping):
+        return ()
+    wls = container.get("watchlists")
+    return _wl_aliases(wls.get(role) if isinstance(wls, Mapping) else None)
+
+
+def _resolve_authorized_watchlist_id(*candidates: Any, label: str) -> str | None:
+    """Validate watchlist IDs against canonical authorized destinations (reject retired/drift)."""
+    found: list[str] = []
+    for raw in candidates:
+        if raw is None:
+            continue
+        val = str(raw).strip()
+        if not val:
+            continue
+        if val in RETIRED_TV_WATCHLIST_IDS:
+            raise ValueError(f"Retired watchlist ID {val!r} rejected for {label}")
+        if val not in CANONICAL_TV_WATCHLIST_IDS:
+            raise ValueError(f"Unauthorized watchlist ID {val!r} rejected for {label}")
+        if val not in found:
+            found.append(val)
+    if len(found) > 1:
+        raise ValueError(f"Conflicting watchlist IDs {found!r} rejected for {label}")
+    return found[0] if found else None
+
+
+def _resolve_watchlist_pair(
+    active_candidates: Sequence[Any],
+    alert_candidates: Sequence[Any],
+    *,
+    label_prefix: str,
+) -> tuple[str | None, str | None]:
+    """Validate active and alert_bound watchlist destinations together (no retired/dup)."""
+    active_id = _resolve_authorized_watchlist_id(*active_candidates, label=f"{label_prefix}.active")
+    alert_id = _resolve_authorized_watchlist_id(
+        *alert_candidates, label=f"{label_prefix}.alert_bound"
+    )
+    if active_id and alert_id and active_id == alert_id:
+        raise ValueError(
+            f"Duplicate watchlist destination {active_id!r} for active and alert_bound"
+        )
+    return active_id, alert_id
+
+
+def _collect_watchlist_pair_candidates(
+    doc: Any,
+    active_out: list[Any],
+    alert_out: list[Any],
+    seen: set[tuple[int, str | None]],
+    *,
+    role: str | None = None,
+    active_records: list[Mapping[str, Any]] | None = None,
+) -> None:
+    """Recursively collect active/alert_bound IDs across payloads, roles & sync subtrees."""
+    if not isinstance(doc, Mapping):
+        return
+    key = (id(doc), role)
+    if key in seen:
+        return
+    seen.add(key)
+    if role == "alert_bound":
+        alert_out.extend(_wl_aliases(doc))
+        alert_out.append(doc.get("alert_bound_watchlist_id"))
+    elif role == "active":
+        active_out.extend(_wl_aliases(doc))
+        alert_out.append(doc.get("alert_bound_watchlist_id"))
+        if active_records is not None and doc:
+            active_records.append(doc)
+    else:
+        active_out.append(doc.get("cloud_watchlist_id"))
+        active_out.append(doc.get("watchlist_id"))
+        alert_out.append(doc.get("alert_bound_watchlist_id"))
+        if (
+            active_records is not None
+            and doc
+            and any(doc.get(a) is not None for a in ("cloud_watchlist_id", "watchlist_id", "id"))
+            or (
+                active_records is not None
+                and doc
+                and any(
+                    k in doc
+                    for k in ("watchlist_name", "name", "symbols", "symbol_count", "symbols_count")
+                )
+            )
+        ):
+            active_records.append(doc)
+    for k in ("cloud_watchlist", "watchlist"):
+        sub = doc.get(k)
+        if isinstance(sub, Mapping):
+            child_role = role if role is not None else "active"
+            _collect_watchlist_pair_candidates(
+                sub, active_out, alert_out, seen, role=child_role, active_records=active_records
+            )
+    wls = doc.get("watchlists")
+    if isinstance(wls, Mapping):
+        for rname in ("active", "alert_bound"):
+            sub = wls.get(rname)
+            if isinstance(sub, Mapping):
+                _collect_watchlist_pair_candidates(
+                    sub, active_out, alert_out, seen, role=rname, active_records=active_records
+                )
+    for nk in ("watchlist_sync_payload", "tv_cloud_mcp_sync", "tv_cloud_sync"):
+        sub = doc.get(nk)
+        if isinstance(sub, Mapping):
+            if nk == "watchlist_sync_payload":
+                (alert_out if role == "alert_bound" else active_out).append(sub.get("id"))
+            _collect_watchlist_pair_candidates(
+                sub, active_out, alert_out, seen, role=role, active_records=active_records
+            )
+
+
+def _resolve_watchlist_pair_from_docs(
+    *docs: Any,
+    label_prefix: str,
+    active_records: list[Mapping[str, Any]] | None = None,
+) -> tuple[str | None, str | None]:
+    """Collect and validate active and alert_bound watchlist IDs from one or more docs."""
+    active_cands: list[Any] = []
+    alert_cands: list[Any] = []
+    seen: set[tuple[int, str | None]] = set()
+    for doc in docs:
+        _collect_watchlist_pair_candidates(
+            doc, active_cands, alert_cands, seen, active_records=active_records
+        )
+    return _resolve_watchlist_pair(active_cands, alert_cands, label_prefix=label_prefix)
+
+
 def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any]:
     if not isinstance(doc, Mapping) or not doc:
         return {"present": False}
@@ -7220,14 +7360,55 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
     elif isinstance(compiles, Sequence) and not isinstance(compiles, (str, bytes)):
         compiled_total = len(compiles)
         compiled_pass = sum(1 for v in compiles if _script_verified(v))
-    wl = (
-        doc.get("cloud_watchlist")
-        or doc.get("watchlist_sync_payload")
-        or doc.get("watchlist")
-        or {}
+    wl_records: list[Mapping[str, Any]] = []
+    active_id, _ = _resolve_watchlist_pair_from_docs(
+        doc, label_prefix="tv_mcp_sync_receipt.watchlists", active_records=wl_records
     )
-    wl_map: Mapping[str, Any] = wl if isinstance(wl, Mapping) else {}
-    wl_syms = wl_map.get("symbols") or doc.get("watchlist_symbols") or []
+    matching_wl_records = (
+        [
+            m
+            for m in wl_records
+            if active_id in {str(a).strip() for a in _wl_aliases(m) if a is not None}
+        ]
+        if active_id is not None
+        else wl_records
+    )
+    meta_records = matching_wl_records or wl_records
+    wl_name = next(
+        (
+            v
+            for m in meta_records
+            for v in (m.get("watchlist_name"), m.get("name"))
+            if v is not None and str(v).strip()
+        ),
+        None,
+    )
+    if wl_name is None:
+        wl_name = doc.get("watchlist_name")
+    wl_cnt: int | None = None
+    for m in meta_records:
+        raw_cnt = (
+            m.get("symbol_count") if m.get("symbol_count") is not None else m.get("symbols_count")
+        )
+        if raw_cnt is not None:
+            parsed_cnt = _opt_int(raw_cnt, min_val=0)
+            if parsed_cnt is not None:
+                wl_cnt = parsed_cnt
+                break
+        if (
+            "symbols" in m
+            and isinstance(m["symbols"], Sequence)
+            and not isinstance(m["symbols"], (str, bytes))
+        ):
+            wl_cnt = len(m["symbols"])
+            break
+    if wl_cnt is None:
+        doc_syms = doc.get("watchlist_symbols")
+        wl_cnt = (
+            len(doc_syms)
+            if isinstance(doc_syms, Sequence) and not isinstance(doc_syms, (str, bytes))
+            else 0
+        )
     backtests = (
         doc.get("cloud_backtests") or doc.get("backtests") or doc.get("backtest_sync_queue") or {}
     )
@@ -7244,12 +7425,6 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
     tech_map = _extract_tv_technicals_ratings(doc)
     official_status = str(official.get("status") or doc.get("official_tv_mcp_status") or "").strip()
     pine_ref_status = str(pine_ref.get("status") or "").strip()
-    wl_cnt = _opt_int(
-        wl_map.get("symbol_count")
-        if wl_map.get("symbol_count") is not None
-        else wl_map.get("symbols_count"),
-        min_val=0,
-    )
     return {
         "present": True,
         "schema_version": doc.get("schema_version"),
@@ -7268,18 +7443,9 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
         ),
         "compiled_pass_count": compiled_pass,
         "compiled_total_count": compiled_total,
-        "cloud_watchlist_id": (
-            wl_map.get("cloud_watchlist_id")
-            or wl_map.get("watchlist_id")
-            or wl_map.get("id")
-            or doc.get("watchlist_id")
-        ),
-        "cloud_watchlist_name": (
-            wl_map.get("watchlist_name") or wl_map.get("name") or doc.get("watchlist_name")
-        ),
-        "cloud_watchlist_symbol_count": (
-            wl_cnt if wl_cnt is not None else (len(wl_syms) if isinstance(wl_syms, Sequence) else 0)
-        ),
+        "cloud_watchlist_id": active_id,
+        "cloud_watchlist_name": wl_name,
+        "cloud_watchlist_symbol_count": wl_cnt,
         "cloud_backtests_count": bt_count,
         "technicals_ratings_count": len(tech_map),
         "zero_cdp": bool(doc.get("zero_cdp", True)),
@@ -8130,23 +8296,9 @@ def build_tv_watchlist_sync_payload(
     top10_syms = list(active_syms[:10])
     top10_membership_sha256 = hashlib.sha256(",".join(top10_syms).encode("utf-8")).hexdigest()
     tv_cloud_sync = _summarize_tv_cloud_mcp_sync(sync_receipt)
-    raw_receipt_wls = sync_receipt.get("watchlists") if isinstance(sync_receipt, Mapping) else None
-    active_cloud_wl_id = tv_cloud_sync.get("cloud_watchlist_id")
-    if (
-        not active_cloud_wl_id
-        and isinstance(raw_receipt_wls, Mapping)
-        and isinstance(raw_receipt_wls.get("active"), Mapping)
-    ):
-        active_cloud_wl_id = raw_receipt_wls["active"].get("watchlist_id")
-    alert_cloud_wl_id = (
-        sync_receipt.get("alert_bound_watchlist_id") if isinstance(sync_receipt, Mapping) else None
+    active_cloud_wl_id, alert_cloud_wl_id = _resolve_watchlist_pair_from_docs(
+        sync_receipt, label_prefix="watchlists"
     )
-    if (
-        not alert_cloud_wl_id
-        and isinstance(raw_receipt_wls, Mapping)
-        and isinstance(raw_receipt_wls.get("alert_bound"), Mapping)
-    ):
-        alert_cloud_wl_id = raw_receipt_wls["alert_bound"].get("watchlist_id")
     return {
         "schema_version": "tier0.tv-watchlist-sync-payload.v1",
         "generated_at_et": doc.get("generated_at_et"),
@@ -9223,15 +9375,15 @@ def refresh_tickets_from_paths(
     return doc
 
 
-def _select_primary_focus_symbol(
+def _select_primary_focus_row(
     tickets_list: Sequence[Mapping[str, Any]],
     standby_list: Sequence[Mapping[str, Any]],
     *,
     movers: Mapping[str, Any] | None = None,
     exchange_map: Mapping[str, str] | None = None,
     grand_ranking: Mapping[str, Any] | None = None,
-) -> str:
-    """Pick non-disarmed Grand Ranking / liquid First-Hint leader over disarmed or wide junk."""
+) -> tuple[str, str]:
+    """Pick non-disarmed Grand Ranking / liquid First-Hint leader as ``(tv_symbol, side)``."""
     merged_ex: dict[str, str] = dict(exchange_map or {})
     first_hint = [
         r
@@ -9255,14 +9407,32 @@ def _select_primary_focus_symbol(
     _extract_exchange_entries(tickets_list, merged_ex)
     _extract_exchange_entries(standby_list, merged_ex)
 
-    disarmed_syms = _extract_grand_disarmed_symbols(
+    def _base_ticker(val: Any) -> str:
+        s = str(val or "").strip().upper()
+        return s.split(":", 1)[-1].strip() if s else ""
+
+    raw_disarmed = _extract_grand_disarmed_symbols(
         movers,
         grand,
         extra_pools=(tickets_list, standby_list),
     )
+    disarmed_syms = {b for item in raw_disarmed if (b := _base_ticker(item))}
 
     def _tv_sym(row: Mapping[str, Any]) -> str:
         return _format_tv_row_symbol(row, exchange_map=merged_ex)
+
+    def _safe_tv_sym(row: Mapping[str, Any]) -> str:
+        tv = _tv_sym(row)
+        disp_base = _base_ticker(tv)
+        row_base = _base_ticker(row.get("symbol"))
+        if not disp_base:
+            return ""
+        if disp_base in disarmed_syms or (row_base and row_base != disp_base):
+            return ""
+        return tv
+
+    def _row_side(row: Mapping[str, Any]) -> str:
+        return str(row.get("side") or "").strip().upper()
 
     def _is_grand_leader_eligible(row: Mapping[str, Any]) -> bool:
         if _row_is_disarmed_or_wide_spread(row, disarmed_syms=disarmed_syms):
@@ -9289,15 +9459,15 @@ def _select_primary_focus_symbol(
         if summary_base and summary_base not in disarmed_syms:
             for cand in grand_sa:
                 if str(cand.get("symbol") or "").strip().upper() == summary_base and (
-                    tv := _tv_sym(cand)
+                    tv := _safe_tv_sym(cand)
                 ):
-                    return tv
+                    return tv, _row_side(cand)
         for target_tier in ("DECISIVE_TIER_S", "CONFIDENT_TIER_A"):
             for cand in grand_sa:
                 if str(cand.get("confidence_tier") or "").strip().upper() == target_tier and (
-                    tv := _tv_sym(cand)
+                    tv := _safe_tv_sym(cand)
                 ):
-                    return tv
+                    return tv, _row_side(cand)
 
     def _is_liquid_tight(
         row: Mapping[str, Any],
@@ -9328,39 +9498,56 @@ def _select_primary_focus_symbol(
     for row in first_hint:
         if _is_liquid_tight(
             row, max_spread=25.0, min_dollar_vol=10_000_000.0, max_abs_move=12.0
-        ) and (tv := _tv_sym(row)):
-            return tv
+        ) and (tv := _safe_tv_sym(row)):
+            return tv, _row_side(row)
 
     # Tier 2: tight-spread (<=25 bps) liquid (>= $10, >= $10M) non-disarmed leader.
     for pool in (early_stage, tickets_list, standby_list):
         for row in pool:
             if _is_liquid_tight(
                 row, max_spread=25.0, min_dollar_vol=10_000_000.0, max_abs_move=25.0
-            ) and (tv := _tv_sym(row)):
-                return tv
+            ) and (tv := _safe_tv_sym(row)):
+                return tv, _row_side(row)
 
     # Tier 3: relaxed non-disarmed threshold (<=35 bps, >= $5M, >= $10).
     for pool in (first_hint, early_stage, tickets_list, standby_list):
         for row in pool:
             if _is_liquid_tight(
                 row, max_spread=35.0, min_dollar_vol=5_000_000.0, max_abs_move=25.0
-            ) and (tv := _tv_sym(row)):
-                return tv
+            ) and (tv := _safe_tv_sym(row)):
+                return tv, _row_side(row)
 
     # Tier 3b: remaining non-disarmed Grand Ranking candidate (e.g. APPROACHING_WATCH).
     for cand in grand_top:
-        if _is_grand_leader_eligible(cand) and (tv := _tv_sym(cand)):
-            return tv
+        if _is_grand_leader_eligible(cand) and (tv := _safe_tv_sym(cand)):
+            return tv, _row_side(cand)
 
     # Tier 4 fallback: legacy minimal fixture compatibility (prefer non-disarmed rows first).
     for pool in (tickets_list, standby_list, first_hint):
         for row in pool:
             if not _row_is_disarmed_or_wide_spread(row, disarmed_syms=disarmed_syms) and (
-                tv := _tv_sym(row)
+                tv := _safe_tv_sym(row)
             ):
-                return tv
-    primary_row = tickets_list[0] if tickets_list else (standby_list[0] if standby_list else {})
-    return _tv_sym(primary_row) or str(primary_row.get("tv_symbol") or "NASDAQ:TQQQ")
+                return tv, _row_side(row)
+    return ("", "")
+
+
+def _select_primary_focus_symbol(
+    tickets_list: Sequence[Mapping[str, Any]],
+    standby_list: Sequence[Mapping[str, Any]],
+    *,
+    movers: Mapping[str, Any] | None = None,
+    exchange_map: Mapping[str, str] | None = None,
+    grand_ranking: Mapping[str, Any] | None = None,
+) -> str:
+    """Pick non-disarmed Grand Ranking / liquid First-Hint leader over disarmed or wide junk."""
+    return _select_primary_focus_row(
+        tickets_list,
+        standby_list,
+        movers=movers,
+        exchange_map=exchange_map,
+        grand_ranking=grand_ranking,
+    )[0]
 
 
 def build_tv_layout_blueprints(
@@ -9384,7 +9571,7 @@ def build_tv_layout_blueprints(
     regime_int = int(macro.get("regime", 0))
     tickets_list = [t for t in doc.get("tickets", []) if isinstance(t, Mapping)]
     standby_list = [s for s in doc.get("standby_presets", []) if isinstance(s, Mapping)]
-    primary_sym = _select_primary_focus_symbol(
+    primary_sym, _primary_side = _select_primary_focus_row(
         tickets_list,
         standby_list,
         movers=movers,
@@ -9410,6 +9597,27 @@ def build_tv_layout_blueprints(
         if isinstance(order_presets, Mapping)
         else build_venue_order_handles(session=active_sess)
     )
+    _exec_pane_studies = [
+        "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+        "STD;VWAP",
+        "Session Volume Profile (SVP)",
+        "STD;Volume",
+        "STD;Volume%1Delta",
+    ]
+    _exec_pane_layout = {
+        "pane0_min_height_pct": 65,
+        "svp_placement": "right",
+        "svp_max_width_pct": 20,
+        "volume_role": "pane0_overlay",
+        "volume_placement": "pane_0_bottom_overlay",
+        "volume_height_pct": 15,
+        "volume_max_height_pct": 20,
+        "lower_subpane": "STD;Volume%1Delta",
+    }
+    _overnight_preset_ok = bool(primary_sym) and (
+        vp == "IBKR_PAPER_4002"
+        or (vp == "ALPACA_PAPER_1000" and _primary_side in {"LONG", "BUY", "HEDGE"})
+    )
     return {
         "schema_version": "tier0.tv-layout-blueprints.v1",
         "generated_at_et": doc.get("generated_at_et"),
@@ -9434,8 +9642,8 @@ def build_tv_layout_blueprints(
                         "timeframe": "5m",
                         "extended_hours": True,
                         "scripts": [
-                            "STD;Technical%1Ratings",
                             "STD;VWAP",
+                            "STD;Volume%1Delta",
                         ],
                         "mode": "T0_MKT_STATUS",
                         "sync_group": "Independent",
@@ -9445,13 +9653,8 @@ def build_tv_layout_blueprints(
                         "symbol": primary_sym,
                         "timeframe": "1m",
                         "extended_hours": True,
-                        "scripts": [
-                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
-                            "STD;VWAP",
-                            "Session Volume Profile (SVP right<=20%)",
-                            "STD;Volume (Pane 0 overlay)",
-                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
-                        ],
+                        "scripts": list(_exec_pane_studies),
+                        "pane_layout": dict(_exec_pane_layout),
                         "mode": "AUTO_BY_LIQUIDITY",
                         "sync_group": "Blue",
                     },
@@ -9463,7 +9666,6 @@ def build_tv_layout_blueprints(
                         "scripts": [
                             "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
                             "STD;VWAP",
-                            "STD;Volume%1Delta",
                         ],
                         "mode": "PURE_UPSTREAM_HTF_CONTEXT",
                         "sync_group": "Blue",
@@ -9473,10 +9675,8 @@ def build_tv_layout_blueprints(
                         "symbol": "AMEX:SOXS",
                         "timeframe": "1m",
                         "extended_hours": True,
-                        "scripts": [
-                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
-                            "STD;VWAP",
-                        ],
+                        "scripts": list(_exec_pane_studies),
+                        "pane_layout": dict(_exec_pane_layout),
                         "mode": "CRASH_DEFENSIVE_INVERSE",
                         "sync_group": "Independent",
                     },
@@ -9490,43 +9690,42 @@ def build_tv_layout_blueprints(
                         "slot": "Pane 1",
                         "symbol": "AMEX:SPY",
                         "timeframe": "5m",
-                        "scripts": ["STD;Technical%1Ratings", "STD;VWAP"],
+                        "scripts": ["STD;VWAP", "STD;Volume%1Delta"],
                     },
                     {
                         "slot": "Pane 2",
                         "symbol": "NASDAQ:QQQ",
                         "timeframe": "5m",
-                        "scripts": ["STD;Technical%1Ratings", "STD;VWAP"],
+                        "scripts": ["STD;VWAP", "STD;Volume%1Delta"],
                     },
                     {
                         "slot": "Pane 3",
                         "symbol": "NASDAQ:SOXX",
                         "timeframe": "5m",
-                        "scripts": ["STD;Technical%1Ratings", "STD;VWAP"],
+                        "scripts": ["STD;VWAP", "STD;Volume%1Delta"],
                     },
                     {
                         "slot": "Pane 4",
                         "symbol": "AMEX:SOXS",
                         "timeframe": "1m",
-                        "scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
+                        "scripts": list(_exec_pane_studies),
+                        "pane_layout": dict(_exec_pane_layout),
                         "mode": "CRASH_DEFENSIVE_INVERSE",
                     },
                     {
                         "slot": "Pane 5",
                         "symbol": "NASDAQ:SQQQ",
                         "timeframe": "1m",
-                        "scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
+                        "scripts": list(_exec_pane_studies),
+                        "pane_layout": dict(_exec_pane_layout),
                         "mode": "CRASH_DEFENSIVE_INVERSE",
                     },
                     {
                         "slot": "Pane 6",
                         "symbol": primary_sym,
                         "timeframe": "1m",
-                        "scripts": [
-                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
-                            "STD;VWAP",
-                            "STD;Volume%1Delta",
-                        ],
+                        "scripts": list(_exec_pane_studies),
+                        "pane_layout": dict(_exec_pane_layout),
                         "mode": "PARABOLIC_SHORT_EXHAUSTION",
                     },
                 ],
@@ -9540,20 +9739,25 @@ def build_tv_layout_blueprints(
                         "symbol": primary_sym,
                         "timeframe": "1m",
                         "extended_hours": True,
-                        "scripts": [
-                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
-                            "STD;VWAP",
-                            "STD;Volume%1Delta",
-                        ],
+                        "scripts": list(_exec_pane_studies),
+                        "pane_layout": dict(_exec_pane_layout),
                         "mode": "OVERNIGHT_24X5_IBKR",
-                        "order_preset": "OVERNIGHT_STOP_LIMIT_50BP",
+                        **(
+                            {"order_preset": "T0_OVERNIGHT_24X5_50BP"}
+                            if _overnight_preset_ok
+                            else {
+                                "order_preset_incompatible_for_venue": (
+                                    f"{vp}:{_primary_side}" if _primary_side else vp
+                                )
+                            }
+                        ),
                     },
                     {
                         "slot": "Right (35%)",
                         "symbol": "AMEX:SPY",
                         "timeframe": "5m",
                         "extended_hours": True,
-                        "scripts": ["STD;Technical%1Ratings", "STD;VWAP"],
+                        "scripts": ["STD;VWAP", "STD;Volume%1Delta"],
                         "mode": "T0_MKT_STATUS",
                     },
                 ],
@@ -10415,126 +10619,136 @@ def build_tv_alert_and_screener_blueprints(
     standby_list = [s for s in doc.get("standby_presets", []) if isinstance(s, Mapping)]
     grand = _resolve_grand_market_ranking(movers, grand_ranking=grand_ranking)
     primary_tv_sym = str(
-        (layout_bp or {}).get("primary_focus_symbol") or ""
-    ) or _select_primary_focus_symbol(
-        tickets_list, standby_list, movers=movers, exchange_map=exchange_map, grand_ranking=grand
+        (layout_bp or {}).get("primary_focus_symbol")
+        if isinstance(layout_bp, Mapping) and "primary_focus_symbol" in layout_bp
+        else _select_primary_focus_symbol(
+            tickets_list,
+            standby_list,
+            movers=movers,
+            exchange_map=exchange_map,
+            grand_ranking=grand,
+        )
     )
-    focus_sym = primary_tv_sym.split(":", 1)[-1].strip().upper() or "NVDA"
-    focus_px = _compute_focus_px(primary_tv_sym, movers, tickets_list)
-    trigger_dec = Decimal(str(round(focus_px, 2)))
+    focus_sym = primary_tv_sym.split(":", 1)[-1].strip().upper() if primary_tv_sym else ""
     fh_sum = dict((movers or {}).get("first_hint_summary") or {})
-
-    templates = [
-        _build_validated_alert_template(
-            template_id="FIRST_HINT_UV_IGNITION",
-            title="First-Hint Pre-Parabolic Unusual Volume Ignition (LONG)",
-            symbol=focus_sym,
-            side="BUY",
-            session=active_sess,
-            venue=vu,
-            venue_profile=vp,
-            trigger_px=trigger_dec,
-            setup_archetype="HIDDEN_VOL_ACCUM",
-            script_kind="indicator",
-            order_preset_id="OMNI_FIRST_HINT_UV",
-            macro_regime=macro_int,
-            ts_utc=ts_utc,
-            extra_fields={
-                "rvol": 2.85,
-                "vol_buildup_ratio": 2.15,
-                "unusual_volume_buildup": True,
-                "momentum_trigger_reason": {
-                    "pine_screener_flag": "T0_PINE_SCREENER_FIRST_HINT",
-                    "ignition_window": "0.8%_to_8.0%_pre_parabolic",
+    focus_px = _compute_focus_px(primary_tv_sym, movers, tickets_list) if focus_sym else 0.0
+    if focus_sym:
+        trigger_dec = Decimal(str(round(focus_px, 2)))
+        templates = [
+            _build_validated_alert_template(
+                template_id="FIRST_HINT_UV_IGNITION",
+                title="First-Hint Pre-Parabolic Unusual Volume Ignition (LONG)",
+                symbol=focus_sym,
+                side="BUY",
+                session=active_sess,
+                venue=vu,
+                venue_profile=vp,
+                trigger_px=trigger_dec,
+                setup_archetype="HIDDEN_VOL_ACCUM",
+                script_kind="indicator",
+                order_preset_id="OMNI_FIRST_HINT_UV",
+                macro_regime=macro_int,
+                ts_utc=ts_utc,
+                extra_fields={
+                    "rvol": 2.85,
+                    "vol_buildup_ratio": 2.15,
+                    "unusual_volume_buildup": True,
+                    "momentum_trigger_reason": {
+                        "pine_screener_flag": "T0_PINE_SCREENER_FIRST_HINT",
+                        "ignition_window": "0.8%_to_8.0%_pre_parabolic",
+                    },
                 },
-            },
-        ),
-        _build_validated_alert_template(
-            template_id="DARKPOOL_BULL_BEAR_ABSORPTION",
-            title="Darkpool Bull / Bear Absorption (TRF >= 45% + Hidden Vol >= 1.8x)",
-            symbol=focus_sym,
-            side="BUY",
-            session=active_sess,
-            venue=vu,
-            venue_profile=vp,
-            trigger_px=trigger_dec,
-            setup_archetype="HIDDEN_VOL_ACCUM",
-            script_kind="indicator",
-            order_preset_id="DARKPOOL_UV_ABSORB",
-            macro_regime=macro_int,
-            ts_utc=ts_utc,
-            extra_fields={
-                "darkpool_trf_ratio": 0.58,
-                "hidden_volume_ratio": 2.1,
-                "unusual_volume_buildup": True,
-                "momentum_trigger_reason": {
-                    "pine_screener_flag": "T0_PINE_SCREENER_DP_ABSORB",
-                    "regime_filter": "TRF>=0.45_AND_RVOL>=2.0",
+            ),
+            _build_validated_alert_template(
+                template_id="DARKPOOL_BULL_BEAR_ABSORPTION",
+                title="Darkpool Bull / Bear Absorption (TRF >= 45% + Hidden Vol >= 1.8x)",
+                symbol=focus_sym,
+                side="BUY",
+                session=active_sess,
+                venue=vu,
+                venue_profile=vp,
+                trigger_px=trigger_dec,
+                setup_archetype="HIDDEN_VOL_ACCUM",
+                script_kind="indicator",
+                order_preset_id="DARKPOOL_UV_ABSORB",
+                macro_regime=macro_int,
+                ts_utc=ts_utc,
+                extra_fields={
+                    "darkpool_trf_ratio": 0.58,
+                    "hidden_volume_ratio": 2.1,
+                    "unusual_volume_buildup": True,
+                    "momentum_trigger_reason": {
+                        "pine_screener_flag": "T0_PINE_SCREENER_DP_ABSORB",
+                        "regime_filter": "TRF>=0.45_AND_RVOL>=2.0",
+                    },
                 },
-            },
-        ),
-        _build_validated_alert_template(
-            template_id="VCP_EP_BREAKOUT",
-            title="Minervini VCP / Stockbee EP Breakout (1m-1D Tight Base)",
-            symbol=focus_sym,
-            side="BUY",
-            session=active_sess,
-            venue=vu,
-            venue_profile=vp,
-            trigger_px=trigger_dec,
-            setup_archetype="VCP_BREAKOUT",
-            script_kind="strategy",
-            order_preset_id="MINERVINI_VCP_BREAKOUT",
-            macro_regime=macro_int,
-            ts_utc=ts_utc,
-            extra_fields={"technical_alignment_score": 82.0},
-        ),
-        _build_validated_alert_template(
-            template_id="MTF_1M_1D_ALIGNMENT",
-            title="Causal 1m/5m/15m/1h/1D Multi-Timeframe Alignment Continuation",
-            symbol=focus_sym,
-            side="BUY",
-            session=active_sess,
-            venue=vu,
-            venue_profile=vp,
-            trigger_px=trigger_dec,
-            setup_archetype="EARLY_EP_MOMENTUM_BURST",
-            script_kind="strategy",
-            order_preset_id="AUTO_REGIME_ADAPTIVE",
-            macro_regime=macro_int,
-            ts_utc=ts_utc,
-            extra_fields={
-                "technical_alignment_score": 86.0,
-                "momentum_trigger_reason": {
-                    "mtf_intervals": ["1m", "5m", "15m", "1h", "1D"],
-                    "barmerge": "gaps_off_lookahead_off",
+            ),
+            _build_validated_alert_template(
+                template_id="VCP_EP_BREAKOUT",
+                title="Minervini VCP / Stockbee EP Breakout (1m-1D Tight Base)",
+                symbol=focus_sym,
+                side="BUY",
+                session=active_sess,
+                venue=vu,
+                venue_profile=vp,
+                trigger_px=trigger_dec,
+                setup_archetype="VCP_BREAKOUT",
+                script_kind="strategy",
+                order_preset_id="MINERVINI_VCP_BREAKOUT",
+                macro_regime=macro_int,
+                ts_utc=ts_utc,
+                extra_fields={"technical_alignment_score": 82.0},
+            ),
+            _build_validated_alert_template(
+                template_id="MTF_1M_1D_ALIGNMENT",
+                title="Causal 1m/5m/15m/1h/1D Multi-Timeframe Alignment Continuation",
+                symbol=focus_sym,
+                side="BUY",
+                session=active_sess,
+                venue=vu,
+                venue_profile=vp,
+                trigger_px=trigger_dec,
+                setup_archetype="EARLY_EP_MOMENTUM_BURST",
+                script_kind="strategy",
+                order_preset_id="AUTO_REGIME_ADAPTIVE",
+                macro_regime=macro_int,
+                ts_utc=ts_utc,
+                extra_fields={
+                    "technical_alignment_score": 86.0,
+                    "momentum_trigger_reason": {
+                        "mtf_intervals": ["1m", "5m", "15m", "1h", "1D"],
+                        "barmerge": "gaps_off_lookahead_off",
+                    },
                 },
-            },
-        ),
-        _build_validated_alert_template(
-            template_id="PEAK_HIT_AUTO_REVERSE",
-            title="Parabolic Climax Peak-Hit Auto-Reverse (Flatten Long -> ETB Short / Inverse)",
-            symbol=focus_sym,
-            side="SELL",
-            session=active_sess,
-            venue=vu,
-            venue_profile=vp,
-            trigger_px=trigger_dec,
-            setup_archetype="PEAK_REVERSAL",
-            script_kind="strategy",
-            order_preset_id="PARABOLIC_EXHAUSTION_SHORT",
-            macro_regime=macro_int,
-            ts_utc=ts_utc,
-            extra_fields={
-                "peak_confirmed": True,
-                "auto_reverse_policy": "FLATTEN_FIRST_THEN_ETB_OR_INVERSE",
-                "momentum_trigger_reason": {
-                    "pine_screener_flag": "T0_PINE_SCREENER_PEAK_REV",
-                    "overnight_short_guard": "IBKR_OR_SOXS_SQQQ_IF_ALPACA_OVERNIGHT",
+            ),
+            _build_validated_alert_template(
+                template_id="PEAK_HIT_AUTO_REVERSE",
+                title=(
+                    "Parabolic Climax Peak-Hit Auto-Reverse (Flatten Long -> ETB Short / Inverse)"
+                ),
+                symbol=focus_sym,
+                side="SELL",
+                session=active_sess,
+                venue=vu,
+                venue_profile=vp,
+                trigger_px=trigger_dec,
+                setup_archetype="PEAK_REVERSAL",
+                script_kind="strategy",
+                order_preset_id="PARABOLIC_EXHAUSTION_SHORT",
+                macro_regime=macro_int,
+                ts_utc=ts_utc,
+                extra_fields={
+                    "peak_confirmed": True,
+                    "auto_reverse_policy": "FLATTEN_FIRST_THEN_ETB_OR_INVERSE",
+                    "momentum_trigger_reason": {
+                        "pine_screener_flag": "T0_PINE_SCREENER_PEAK_REV",
+                        "overnight_short_guard": "IBKR_OR_SOXS_SQQQ_IF_ALPACA_OVERNIGHT",
+                    },
                 },
-            },
-        ),
-    ]
+            ),
+        ]
+    else:
+        templates = []
 
     eff_layout = (
         dict(layout_bp)
@@ -10626,7 +10840,9 @@ def build_tv_alert_and_screener_blueprints(
         ),
     }
 
-    wl_active = ((watchlist_payload or {}).get("watchlists") or {}).get("active") or {}
+    screener_active_wl_id, _ = _resolve_watchlist_pair_from_docs(
+        watchlist_payload, label_prefix="screener.watchlists"
+    )
     raw_pool: list[Mapping[str, Any]] = [
         r
         for r in (
@@ -10726,7 +10942,7 @@ def build_tv_alert_and_screener_blueprints(
                 )
             ),
             "watchlist_file": "tier0_sota_tv_movers_first_live.txt",
-            "active_cloud_watchlist_id": wl_active.get("watchlist_id"),
+            "active_cloud_watchlist_id": screener_active_wl_id or "unknown",
             "filters": {
                 "exchange": ["NASDAQ", "NYSE", "AMEX", "BATS"],
                 "last_price_min_usd": 10.0,
@@ -10766,7 +10982,7 @@ def build_tv_alert_and_screener_blueprints(
                 "plot_title": "T0_TA14_VWAP_Z_DIST",
                 "display_mode": "display.data_window",
                 "pine_scripts": ["pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine"],
-                "condition": "|z| <= 2.0 (anti-chase ceiling)",
+                "condition": "abs(z) <= 2.0 (anti-chase ceiling)",
                 "signal_meaning": (
                     "Native Session VWAP Standard Deviation Distance (Anti-Chase Gate)"
                 ),
@@ -10986,6 +11202,12 @@ def build_tv_upstream_sota_convergence_manifest(
             "+ ###02_EARLY_STAGE_IGNITION_TOP"
         )
 
+    _cloud_sync_sum = _summarize_tv_cloud_mcp_sync(cloud_doc) if cloud_doc else {}
+    _conv_active_wl, _conv_alert_wl = _resolve_watchlist_pair_from_docs(
+        watchlist_payload,
+        cloud_doc,
+        label_prefix="convergence.verified_cloud_watchlists",
+    )
     return {
         "schema_version": "tier0.tv-upstream-sota-convergence.v1",
         "generated_at_utc": ts_utc.isoformat(),
@@ -11021,8 +11243,8 @@ def build_tv_upstream_sota_convergence_manifest(
                     {
                         k: str(v)
                         for k, v in (
-                            ("active", wl_active.get("watchlist_id")),
-                            ("alert_bound", wl_alert.get("watchlist_id")),
+                            ("active", _conv_active_wl),
+                            ("alert_bound", _conv_alert_wl),
                         )
                         if v
                     }
@@ -11174,10 +11396,21 @@ def run_preset_setup_automation(
     if vp not in {"IBKR_PAPER_4002", "ALPACA_PAPER_200", "ALPACA_PAPER_1000"}:
         raise ValueError(f"Refused non-paper venue_profile {vp!r} in preset setup automation")
 
-    eff_out_dir.mkdir(parents=True, exist_ok=True)
-    ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
-    active_sess = current_et_session(ts_utc.astimezone(NY_TZ))
+    if now_utc is not None and (now_utc.tzinfo is None or now_utc.utcoffset() is None):
+        raise ValueError("now_utc must be timezone-aware")
     eff_live_intake = (now_utc is None) if live_intake is None else live_intake
+    if eff_live_intake:
+        from tier0_sota.tv import bridge as _bridge
+
+        ts_utc = datetime.fromtimestamp(_bridge.time.time_ns() / 1_000_000_000, tz=UTC)
+        if now_utc is not None and now_utc.astimezone(UTC) != ts_utc:
+            raise ValueError(
+                "live_intake=True refuses injected replay clock now_utc; use wall clock"
+            )
+    else:
+        ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
+    eff_out_dir.mkdir(parents=True, exist_ok=True)
+    active_sess = current_et_session(ts_utc.astimezone(NY_TZ))
     audit_db_path = eff_out_dir / "tv_half_auto_audit.duckdb"
 
     # 1. Prune stale cross-session, legacy, and already-executed alerts into DuckDB audit.
