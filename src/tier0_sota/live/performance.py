@@ -2862,19 +2862,53 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
             if key_s and val_s and key_s not in reasons_by_pos:
                 reasons_by_pos[key_s] = val_s
     pos_set = set(positions)
+
+    def _safe_finite_float(raw_val: Any) -> float | None:
+        if raw_val is None or isinstance(raw_val, bool):
+            return None
+        try:
+            parsed = float(raw_val)
+        except (TypeError, ValueError):
+            return None
+        return parsed if math.isfinite(parsed) else None
+
     table = coverage.get("share_protection_table")
     has_unprotected_row = False
     if isinstance(table, list):
+        cov_session_s = str(coverage.get("session") or "").strip().upper()
         for row in table:
             if not isinstance(row, Mapping):
                 continue
             key_s = (
                 f"{str(row.get('account') or '').strip()}:{str(row.get('symbol') or '').strip()}"
             )
-            unprot_shares = float(row.get("unprotected_shares_count") or 0)
+            raw_unprot = row.get("unprotected_shares_count")
+            unprot_shares = 0.0 if raw_unprot is None else _safe_finite_float(raw_unprot)
+            malformed_unprot = unprot_shares is None or unprot_shares < 0
+            raw_reason_s = str(row.get("unprotected_reason") or "").strip()
+            raw_trans_s = str(row.get("owner_criterion_held_transition") or "").strip()
+            raw_mode_s = str(row.get("mode") or "").strip()
+            is_closed_row = (
+                cov_session_s == "CLOSED"
+                or raw_reason_s == "MARKET_CLOSED"
+                or raw_trans_s == "CLOSED_SESSION_EXECUTION_IMPOSSIBLE"
+                or raw_mode_s == "UNPROTECTED:MARKET_CLOSED"
+            )
+            whole_f = _safe_finite_float(row.get("whole_shares"))
+            resting_f = _safe_finite_float(row.get("resting_stop_shares"))
+            exit_f = _safe_finite_float(row.get("exit_in_flight_shares")) or 0.0
+            dormant_closed_covered = (
+                not malformed_unprot
+                and is_closed_row
+                and whole_f is not None
+                and resting_f is not None
+                and whole_f >= 1.0
+                and resting_f + exit_f >= whole_f
+            )
             raw_r = row.get("unprotected_reason") or row.get("owner_criterion_held_transition")
-            row_unprotected = unprot_shares > 0 or bool(
-                raw_r is not None and str(raw_r).strip() and row.get("unprotected_reason")
+            row_unprotected = malformed_unprot or (
+                not dormant_closed_covered
+                and ((unprot_shares is not None and unprot_shares > 0) or bool(raw_reason_s))
             )
             if row_unprotected:
                 has_unprotected_row = True
@@ -2885,6 +2919,8 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
                 continue
             if raw_r is not None and str(raw_r).strip() and key_s not in reasons_by_pos:
                 reasons_by_pos[key_s] = str(raw_r).strip()
+            elif malformed_unprot and key_s != ":" and key_s not in reasons_by_pos:
+                reasons_by_pos[key_s] = "UNPROTECTED_SHARES_COUNT_UNPARSEABLE"
     worker_explicitly_clear = bool(worker) and "held" in eh and eh.get("held") is False
     cov_active_hold = bool(cov_eh.get("held") is True or bool(positions) or has_unprotected_row)
 
@@ -2915,16 +2951,17 @@ def _build_entry_hold_surface(manifest_dir: Path, worker: Mapping[str, Any]) -> 
         if len(unique_reasons) == 1
         else (", ".join(unique_reasons) if unique_reasons else None)
     )
+    holds_raw = eh.get("holds_total") or cov_eh.get("holds_total") or (1 if held else 0)
+    holds_f = _safe_finite_float(holds_raw)
+    holds_total = int(holds_f) if holds_f is not None and holds_f >= 0 else (1 if held else 0)
     return {
         "held": held,
-        "cause": eh.get("cause") or cov_eh.get("cause") or ("PROTECTION_GAP" if held else None),
-        "since_utc": eh.get("since_utc") or cov_eh.get("since_utc"),
+        "cause": (eh.get("cause") or cov_eh.get("cause") or "PROTECTION_GAP") if held else None,
+        "since_utc": (eh.get("since_utc") or cov_eh.get("since_utc")) if held else None,
         "positions": positions,
         "unprotected_reason": summary_reason,
         "unprotected_reasons": dict(sorted(reasons_by_pos.items())),
-        "holds_total": int(
-            eh.get("holds_total") or cov_eh.get("holds_total") or (1 if held else 0)
-        ),
+        "holds_total": holds_total,
         "last_cleared_utc": eh.get("last_cleared_utc") or cov_eh.get("last_cleared_utc"),
     }
 
@@ -3622,8 +3659,12 @@ class PaperPerformanceAggregator:
                 metrics["worker_verified"] = bool(ibkr_worker_live_healthy and ibkr_fills_ok)
             else:
                 metrics["worker_verified"] = False
+        entry_hold_surface = _build_entry_hold_surface(self.manifest_dir, worker)
         cursor_max_lag_threshold = 600.0
         deployed_blockers: list[str] = []
+        if entry_hold_surface.get("held") is True:
+            hold_cause = entry_hold_surface.get("cause") or "PROTECTION_GAP"
+            deployed_blockers.append(f"SUPERVISOR:entry_hold:{hold_cause}")
         if not ibkr_tcp_ok:
             deployed_blockers.append("IBKR_DU_4002:tcp_unreachable")
         elif not ibkr_ready:
@@ -3808,7 +3849,6 @@ class PaperPerformanceAggregator:
             expected_source_ids=eff_source_ids,
             expected_content_sha256=eff_expected_sha,
         )
-        entry_hold_surface = _build_entry_hold_surface(self.manifest_dir, worker)
         manifest: dict[str, Any] = {
             "schema_version": "tier0.paper-farm-live-performance.v1",
             "generated_at_utc": now_iso,
