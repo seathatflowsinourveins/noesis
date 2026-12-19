@@ -83,6 +83,10 @@ if [[ "$rel_rc" -eq 0 && -n "$rel_hits" ]]; then
 fi
 
 # Verify canonical release pinning across both direct-venv units and fnox wrapper units
+if [[ "$sup_exec" == *$'\n'* || "$sup_exec" == *$'\r'* ]]; then
+  echo "ABORT: tier0-live-supervisor ExecStart contains unexpected newline/CR" >&2
+  exit 1
+fi
 sup_mode="direct_venv"
 env_target_pid="$sup_pid"
 fnox_rc=0
@@ -94,10 +98,10 @@ fi
 if [[ "$fnox_rc" -eq 0 ]] \
    && { # shellcheck disable=SC2016
      grep -qF -- 'cd -P "$HOME/tier0-live-releases/20261201T034403Z-d079b85d3ee8"' <<<"$sup_exec"; } \
-   && grep -qE -- 'exec[[:space:]]+fnox[[:space:]]+exec[[:space:]]+--profile[[:space:]]+live[[:space:]]+--no-defaults([[:space:]]|$)' <<<"$sup_exec" \
+   && grep -qE -- '(^|[[:space:];'\''"])exec[[:space:]]+fnox[[:space:]]+exec[[:space:]]+--profile[[:space:]]+live[[:space:]]+--no-defaults([[:space:]]|$)' <<<"$sup_exec" \
    && grep -qE -- '(^|[[:space:]])LIVE_EXECUTION_ENABLED=false([[:space:]]|$)' <<<"$sup_exec" \
    && { # shellcheck disable=SC2016
-     grep -qE -- '"\$HOME/noesis/\.venv/bin/python"[[:space:]]+-P[[:space:]]+-B[[:space:]]+-m[[:space:]]+tier0_sota\.live\.runner[[:space:]]+--supervise-live' <<<"$sup_exec"; }; then
+     grep -qE -- '(^|[[:space:];])"\$HOME/noesis/\.venv/bin/python"[[:space:]]+-P[[:space:]]+-B[[:space:]]+-m[[:space:]]+tier0_sota\.live\.runner[[:space:]]+--supervise-live([[:space:];'\''"]|$)' <<<"$sup_exec"; }; then
   sup_mode="fnox_wrapper"
   sup_pid_cwd="$(readlink -f "/proc/${sup_pid}/cwd")"
   if [[ "$sup_pid_cwd" != "$expected_rel" ]]; then
@@ -110,20 +114,27 @@ if [[ "$fnox_rc" -eq 0 ]] \
     echo "ABORT: pgrep failed or found no child process under $sup_pid (rc=$pgrep_rc)" >&2
     exit 1
   fi
-  # Inspect ALL children without early exit; abort on any unreadable /proc entry or mismatched cwd
+  # Inspect ALL children without early exit; abort on any unreadable /proc entry, rogue worker, or mismatched cwd
   child_py_pid="$(printf '%s\n' "$pgrep_out" | python3 -I -c '
 import os, re, sys
 home_dir, exp_rel = sys.argv[1:3]
 exe_re = re.compile(rf"^{re.escape(home_dir)}/noesis/\.venv/bin/python(?:[0-9]+(?:\.[0-9]+)*)?$")
+safe_flags = frozenset("bBdEIOiqPsSuvx")
 
 def is_worker_argv(argv: list[str]) -> bool:
     if not argv or any("\n" in a or "\r" in a for a in argv) or not exe_re.fullmatch(argv[0]):
         return False
     i = 1
     while i < len(argv) and argv[i] != "-m":
-        if argv[i] == "-c" or not re.fullmatch(r"-[A-Za-z]+", argv[i]):
+        t = argv[i]
+        if t in ("-X", "-W"):
+            if i + 1 >= len(argv) or any("\n" in x or "\r" in x for x in (t, argv[i + 1])):
+                return False
+            i += 2
+        elif len(t) >= 2 and t[0] == "-" and all(ch in safe_flags for ch in t[1:]):
+            i += 1
+        else:
             return False
-        i += 1
     return argv[i:] == ["-m", "tier0_sota.live.runner", "--supervise-live"]
 
 matched: list[str] = []
@@ -135,11 +146,14 @@ for line in sys.stdin:
     argv = [a.decode("utf-8", "surrogateescape") for a in raw.split(b"\0") if a]
     if not argv or any("\n" in a or "\r" in a for a in argv):
         raise SystemExit(f"ABORT: invalid/newline /proc/{cpid}/cmdline")
+    mentions_worker = "tier0_sota.live.runner" in argv or "--supervise-live" in argv
     if is_worker_argv(argv):
         cwd_real = os.path.realpath(f"/proc/{cpid}/cwd")
         if cwd_real != exp_rel:
             raise SystemExit(f"ABORT: child python PID {cpid} cwd mismatch ({cwd_real} != {exp_rel})")
         matched.append(cpid)
+    elif mentions_worker:
+        raise SystemExit(f"ABORT: child PID {cpid} runs rogue/unanchored worker invocation")
 
 if len(matched) != 1:
     raise SystemExit(f"ABORT: expected 1 canonical child python worker under supervisor (got {len(matched)})")
@@ -159,15 +173,22 @@ raw_exec = sys.stdin.read().strip()
 if not raw_exec or "\n" in raw_exec or "\r" in raw_exec:
     raise SystemExit("ABORT: configured ExecStart empty or multi-line")
 exe_re = re.compile(rf"^{re.escape(exp_rel)}/\.venv/bin/python(?:[0-9]+(?:\.[0-9]+)*)?$")
+safe_flags = frozenset("bBdEIOiqPsSuvx")
 
 def check_worker_tokens(toks: list[str], label: str) -> None:
     if not toks or any("\n" in t or "\r" in t for t in toks) or not exe_re.fullmatch(toks[0]):
         raise SystemExit(f"ABORT: {label} exe not anchored to canonical release venv")
     i = 1
     while i < len(toks) and toks[i] != "-m":
-        if toks[i] == "-c" or not re.fullmatch(r"-[A-Za-z]+", toks[i]):
-            raise SystemExit(f"ABORT: {label} contains invalid token before -m")
-        i += 1
+        t = toks[i]
+        if t in ("-X", "-W"):
+            if i + 1 >= len(toks):
+                raise SystemExit(f"ABORT: {label} missing option value for {t}")
+            i += 2
+        elif len(t) >= 2 and t[0] == "-" and all(ch in safe_flags for ch in t[1:]):
+            i += 1
+        else:
+            raise SystemExit(f"ABORT: {label} contains disallowed Python option/token before -m: {t!r}")
     if toks[i:] != ["-m", "tier0_sota.live.runner", "--supervise-live"]:
         raise SystemExit(f"ABORT: {label} must invoke exact -m tier0_sota.live.runner --supervise-live")
 
@@ -396,11 +417,18 @@ idx = 0
 if b0 == "marimo" and len(toks) >= 2 and toks[1] == "run":
     idx = 2
 elif re.fullmatch(r"python([0-9]+(\.[0-9]+)*)?", b0):
+    safe_flags = frozenset("bBdEIOiqPsSuvx")
     i = 1
-    while i < len(toks) and toks[i] != "-m" and re.fullmatch(r"-[A-Za-z]+", toks[i]):
-        if toks[i] == "-c":
+    while i < len(toks) and toks[i] != "-m":
+        t = toks[i]
+        if t in ("-X", "-W"):
+            if i + 1 >= len(toks):
+                raise SystemExit(1)
+            i += 2
+        elif len(t) >= 2 and t[0] == "-" and all(ch in safe_flags for ch in t[1:]):
+            i += 1
+        else:
             raise SystemExit(1)
-        i += 1
     if i + 2 >= len(toks) or toks[i : i + 3] != ["-m", "marimo", "run"]:
         raise SystemExit(1)
     idx = i + 3
@@ -775,7 +803,7 @@ for u in tier0-marimo-workbench.service tier0-openbb-finos-16902.service tier0-f
       echo "ABORT: post-stop state check failed for $u (act_show=$post_show/$post_show_rc load=$post_load/$post_load_rc)" >&2
       exit 1
     fi
-    if [[ "$post_act_rc" -eq 3 && "$post_act" == "inactive" && "$post_load" == "loaded" ]]; then
+    if [[ "$post_act_rc" -eq 3 && "$post_act" == "inactive" && ( "$post_load" == "loaded" || "$post_load" == "not-found" ) ]]; then
       :
     elif [[ "$post_act_rc" -eq 4 && "$post_act" == "inactive" && "$post_load" == "not-found" ]]; then
       :
@@ -1076,10 +1104,83 @@ else
   exit 1
 fi
 
-# Copy regular unit file ONLY when LoadState == "loaded" AND etc_kind == "REGULAR"
+# Copy regular unit file ONLY when LoadState == "loaded", etc_kind == "REGULAR",
+# zero raw secrets/EnvironmentFile exist, AND capture original octal permissions for rollback
+UNIT_ETC_MODE="0644"
+DROPIN_DIR_MODE="0755"
+: > "$BACKUP_DIR/openbb_dropins_meta.tsv"
+chmod 600 "$BACKUP_DIR/openbb_dropins_meta.tsv"
+
+validate_safe_openbb_unit() {
+  local target_file="$1"
+  sudo python3 -I - "$target_file" <<'PY'
+import re, shlex, sys
+path = sys.argv[1]
+allowed_sections = {"[Unit]", "[Service]", "[Install]"}
+allowed_keys = {
+    "Description", "After", "Wants", "Requires", "Documentation", "ConditionPathExists",
+    "Type", "User", "Group", "WorkingDirectory", "ExecStartPre", "ExecStart", "ExecStopPost",
+    "Restart", "RestartSec", "TimeoutStartSec", "TimeoutStopSec", "SuccessExitStatus", "KillMode",
+    "StandardOutput", "StandardError", "SyslogIdentifier", "Environment", "Nice", "IOSchedulingClass",
+    "LimitNOFILE", "MemoryMax", "MemoryHigh", "MemoryLow", "MemoryMin", "CPUQuota", "CPUWeight",
+    "OOMScoreAdjust", "ManagedOOMPreference", "NoNewPrivileges", "PrivateTmp", "WantedBy",
+}
+safe_env_keys = {
+    "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED", "LIVE_EXECUTION_ENABLED",
+    "PYTHONPATH", "HOST", "PORT", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
+    "OPENBB_HOST", "OPENBB_PORT", "TIER0_REPO_ROOT", "TIER0_DATA_ROOT",
+}
+secret_re = re.compile(r"(secret|token|password|passwd|credential|api[_-]?key|age\.txt|\.env|fnox\b)", re.IGNORECASE)
+with open(path, encoding="utf-8") as fh:
+    buf = ""
+    start_ln = 1
+    logical = []
+    for lineno, raw in enumerate(fh, 1):
+        stripped = raw.rstrip("\r\n")
+        if not buf:
+            if not stripped.strip() or stripped.lstrip().startswith(("#", ";")):
+                continue
+            start_ln = lineno
+        if stripped.endswith("\\"):
+            buf += stripped[:-1] + " "
+            continue
+        full = (buf + stripped).strip()
+        buf = ""
+        if full:
+            logical.append((start_ln, full))
+    if buf.strip():
+        logical.append((start_ln, buf.strip()))
+
+for lineno, line in logical:
+    if line.startswith("[") and line.endswith("]"):
+        if line not in allowed_sections:
+            raise SystemExit(f"ABORT: unexpected section {line!r} in {path}:{lineno}")
+        continue
+    if "=" not in line:
+        raise SystemExit(f"ABORT: malformed line in {path}:{lineno}")
+    key, val = (p.strip() for p in line.split("=", 1))
+    if key not in allowed_keys:
+        raise SystemExit(f"ABORT: disallowed directive {key!r} (possible EnvironmentFile/secret) in {path}:{lineno}")
+    if key == "Environment":
+        for tok in shlex.split(val, posix=True):
+            if "=" not in tok:
+                raise SystemExit(f"ABORT: invalid Environment token in {path}:{lineno}")
+            ek, ev = tok.split("=", 1)
+            if ek not in safe_env_keys or secret_re.search(tok):
+                raise SystemExit(f"ABORT: unsafe/secret Environment key {ek!r} in {path}:{lineno}")
+            if ek == "LIVE_EXECUTION_ENABLED" and ev != "false":
+                raise SystemExit(f"ABORT: unsafe LIVE_EXECUTION_ENABLED in {path}:{lineno}")
+    elif secret_re.search(val):
+        raise SystemExit(f"ABORT: potential secret in {path}:{lineno}")
+PY
+}
+
 if [[ "$load_state" == "loaded" && "$etc_kind" == "REGULAR" ]]; then
   UNIT_ETC_EXISTED=1
-  if ! sudo cp -a "$unit_etc" "$BACKUP_DIR/openbb-systemd/"; then
+  validate_safe_openbb_unit "$unit_etc"
+  UNIT_ETC_MODE="$(sudo stat -c '%a' "$unit_etc")"
+  grep -qE '^[0-7]{3,4}$' <<<"$UNIT_ETC_MODE"
+  if ! sudo cp "$unit_etc" "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service"; then
     echo "ABORT: failed to back up $unit_etc" >&2
     exit 1
   fi
@@ -1089,11 +1190,26 @@ fi
 dropin_kind="$(sudo /usr/bin/env bash -c 'if [ -L "$1" ]; then echo SYMLINK; elif [ -d "$1" ]; then echo DIR; elif [ -e "$1" ]; then stat -c "%F" "$1"; else echo ABSENT; fi' _ "$dropin_dir")"
 if [[ "$dropin_kind" == "DIR" ]]; then
   DROPIN_DIR_EXISTED=1
-  if ! sudo cp -a "$dropin_dir" "$BACKUP_DIR/openbb-systemd/"; then
-    echo "ABORT: failed to back up $dropin_dir" >&2
+  DROPIN_DIR_MODE="$(sudo stat -c '%a' "$dropin_dir")"
+  grep -qE '^[0-7]{3,4}$' <<<"$DROPIN_DIR_MODE"
+  mkdir -p "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d"
+  chmod 700 "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d"
+  bad_entries="$(sudo find "$dropin_dir" -mindepth 1 \( -type l -o -not -type f -o -not -name '*.conf' \) 2>&1)"
+  if [[ -n "$bad_entries" ]]; then
+    echo "ABORT: unexpected non-regular or non-.conf entries in $dropin_dir" >&2
     exit 1
   fi
-  sudo chmod -R go-rwx "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d"
+  dropin_confs="$(sudo find "$dropin_dir" -maxdepth 1 -type f -name '*.conf' 2>&1)"
+  while IFS= read -r df; do
+    [[ -z "$df" ]] && continue
+    validate_safe_openbb_unit "$df"
+    dmode="$(sudo stat -c '%a' "$df")"
+    grep -qE '^[0-7]{3,4}$' <<<"$dmode"
+    dbase="$(basename "$df")"
+    sudo cp "$df" "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d/${dbase}"
+    sudo chmod 600 "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d/${dbase}"
+    printf '%s\t%s\n' "$dmode" "$dbase" >> "$BACKUP_DIR/openbb_dropins_meta.tsv"
+  done <<<"$dropin_confs"
 elif [[ "$dropin_kind" != "ABSENT" ]]; then
   echo "ABORT: unexpected $dropin_dir type '$dropin_kind'" >&2
   exit 1
@@ -1102,7 +1218,9 @@ fi
 {
   printf 'UNIT_EXISTED=%q\n' "$UNIT_EXISTED"
   printf 'UNIT_ETC_EXISTED=%q\n' "$UNIT_ETC_EXISTED"
+  printf 'UNIT_ETC_MODE=%q\n' "$UNIT_ETC_MODE"
   printf 'DROPIN_DIR_EXISTED=%q\n' "$DROPIN_DIR_EXISTED"
+  printf 'DROPIN_DIR_MODE=%q\n' "$DROPIN_DIR_MODE"
   printf 'UNIT_ACTIVE_BEFORE=%q\n' "$UNIT_ACTIVE_BEFORE"
   printf 'UNIT_ENABLED_BEFORE=%q\n' "$UNIT_ENABLED_BEFORE"
   printf 'UNIT_FRAG_BEFORE=%q\n' "$UNIT_FRAG_BEFORE"
@@ -1235,14 +1353,20 @@ fi
 
 sudo rm -rf /etc/systemd/system/tier0-openbb-backend.service.d
 if [[ "$DROPIN_DIR_EXISTED" == "1" ]]; then
-  sudo cp -a "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d" /etc/systemd/system/
-  sudo chmod 755 /etc/systemd/system/tier0-openbb-backend.service.d
+  grep -qE '^[0-7]{3,4}$' <<<"$DROPIN_DIR_MODE"
+  sudo install -d -m "$DROPIN_DIR_MODE" /etc/systemd/system/tier0-openbb-backend.service.d
+  while IFS=$'\t' read -r dmode dbase; do
+    [[ -z "$dbase" ]] && continue
+    grep -qE '^[0-7]{3,4}$' <<<"$dmode"
+    sudo install -m "$dmode" "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d/${dbase}" "/etc/systemd/system/tier0-openbb-backend.service.d/${dbase}"
+  done < "$BACKUP_DIR/openbb_dropins_meta.tsv"
 fi
 
 if [[ "$UNIT_EXISTED" == "1" ]]; then
   sudo rm -f /etc/systemd/system/tier0-openbb-backend.service
   if [[ "$UNIT_ETC_EXISTED" == "1" ]]; then
-    sudo install -m 0644 "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service" /etc/systemd/system/tier0-openbb-backend.service
+    grep -qE '^[0-7]{3,4}$' <<<"$UNIT_ETC_MODE"
+    sudo install -m "$UNIT_ETC_MODE" "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service" /etc/systemd/system/tier0-openbb-backend.service
   fi
   sudo systemctl daemon-reload
   case "$UNIT_ENABLED_BEFORE" in
@@ -1691,15 +1815,20 @@ require_fresh(live_doc.get("generated_at_utc"), "live_doc.generated_at_utc")
 if live_doc.get("coverage_observed_at_utc") is not None:
     require_fresh(live_doc.get("coverage_observed_at_utc"), "live_doc.coverage_observed_at_utc")
 
-def validate_lossless_cov(cov: dict[str, object], expected_env: str | None, expected_paper_only: bool, label: str) -> None:
+def require_nonneg_int(val: object, label: str) -> int:
+    if type(val) is not int or val < 0:
+        raise SystemExit(f"{label} must be strict non-neg int (got type={type(val).__name__}, val={val!r})")
+    return val
+
+def validate_lossless_cov(cov: dict[str, object], expected_env: str, expected_paper_only: bool, label: str) -> None:
     if cov.get("schema_version") != "tier0.lossless-coverage.v1":
         raise SystemExit(f"{label} schema_version invalid")
-    env_val = cov.get("environment")
-    if expected_env is not None:
-        if env_val != expected_env:
-            raise SystemExit(f"{label} environment != {expected_env!r}")
-    elif env_val not in (None, "PAPER"):
-        raise SystemExit(f"{label} paper environment invalid: {env_val!r}")
+    if cov.get("environment") != expected_env:
+        raise SystemExit(f"{label} environment != {expected_env!r}")
+    expected_accts = {"ALPACA_LIVE1"} if expected_env == "LIVE" else {"ALPACA_PA1", "ALPACA_PA2", "ALPACA_PA3"}
+    rb = cov.get("rate_budget")
+    if not isinstance(rb, dict) or set(rb.keys()) != expected_accts or any(not isinstance(v, dict) for v in rb.values()):
+        raise SystemExit(f"{label} rate_budget invalid or missing expected accounts")
     if (
         cov.get("paper_only") is not expected_paper_only
         or cov.get("live_execution_enabled") is not False
@@ -1708,8 +1837,24 @@ def validate_lossless_cov(cov: dict[str, object], expected_env: str | None, expe
         or cov.get("accounts_not_read") != []
         or cov.get("orders_unreadable_accounts") != []
         or cov.get("entry_hold_positions") != []
+        or cov.get("orders_truncated") is True
+        or cov.get("order_book_truncated") is True
+        or cov.get("exhaustive_order_book") is False
+        or cov.get("exhaustive_order_book_certified") is False
     ):
         raise SystemExit(f"{label} custody/completeness/readability failed")
+    for flag_field in ("completeness_flags", "warnings", "tags"):
+        raw_flags = cov.get(flag_field)
+        if raw_flags is None:
+            continue
+        if isinstance(raw_flags, list):
+            if any("ORDERS_TRUNCATED" in str(fl).upper() for fl in raw_flags):
+                raise SystemExit(f"{label}.{flag_field} reports ORDERS_TRUNCATED")
+        elif isinstance(raw_flags, dict):
+            if any("TRUNCATED" in str(fk).upper() and fv for fk, fv in raw_flags.items()):
+                raise SystemExit(f"{label}.{flag_field} reports TRUNCATED")
+        else:
+            raise SystemExit(f"{label}.{flag_field} invalid type")
     if "orders_readable" in cov and cov.get("orders_readable") is not True:
         raise SystemExit(f"{label} orders_readable is not True")
     if "accounts_unreadable" in cov and cov.get("accounts_unreadable") not in (False, [], 0):
@@ -1725,15 +1870,57 @@ def validate_lossless_cov(cov: dict[str, object], expected_env: str | None, expe
         raise SystemExit(f"{label} fractional_unprotected_qty unparseable") from exc
     if not frac_dec.is_finite() or frac_dec != Decimal("0"):
         raise SystemExit(f"{label} non-zero fractional_unprotected_qty: {frac_raw!r}")
+    pos_total = require_nonneg_int(cov.get("position_shares_total"), f"{label}.position_shares_total")
+    native_total = require_nonneg_int(cov.get("natively_protected_shares"), f"{label}.natively_protected_shares")
+    synth_total = require_nonneg_int(cov.get("synthetically_supervised_shares"), f"{label}.synthetically_supervised_shares")
     require_zero_int(cov.get("unprotected_shares_count"), f"{label}.unprotected_shares_count")
-    require_fresh(cov.get("generated_at_utc"), f"{label}.generated_at_utc")
+    raw_table = cov.get("share_protection_table")
+    if not isinstance(raw_table, list):
+        raise SystemExit(f"{label}.share_protection_table must be a list")
+    session = str(cov.get("session") or "").strip().upper()
+    row_whole_sum = row_native_sum = row_synth_sum = row_unprot_sum = 0
+    for ridx, row in enumerate(raw_table):
+        if not isinstance(row, dict):
+            raise SystemExit(f"{label}.share_protection_table[{ridx}] not an object")
+        sym = row.get("symbol")
+        if not isinstance(sym, str) or not sym.strip():
+            raise SystemExit(f"{label}.share_protection_table[{ridx}] invalid symbol")
+        if row.get("orders_readable") not in (None, True):
+            raise SystemExit(f"{label}.share_protection_table[{ridx}] orders_readable failed")
+        w = require_nonneg_int(row.get("whole_shares"), f"{label}.row[{ridx}].whole_shares")
+        rn = require_nonneg_int(row.get("natively_protected_shares"), f"{label}.row[{ridx}].natively_protected_shares")
+        rs = require_nonneg_int(row.get("synthetically_supervised_shares"), f"{label}.row[{ridx}].synthetically_supervised_shares")
+        ru = require_nonneg_int(row.get("unprotected_shares_count"), f"{label}.row[{ridx}].unprotected_shares_count")
+        if ru != 0:
+            raise SystemExit(f"{label}.row[{ridx}].unprotected_shares_count != 0")
+        if row.get("resting_stop_shares") is not None:
+            require_nonneg_int(row.get("resting_stop_shares"), f"{label}.row[{ridx}].resting_stop_shares")
+        pq_raw = row.get("position_qty")
+        if not isinstance(pq_raw, (str, int)) or isinstance(pq_raw, bool):
+            raise SystemExit(f"{label}.row[{ridx}].position_qty invalid")
+        try:
+            pq_dec = Decimal(str(pq_raw))
+        except InvalidOperation as exc:
+            raise SystemExit(f"{label}.row[{ridx}].position_qty unparseable") from exc
+        if not pq_dec.is_finite():
+            raise SystemExit(f"{label}.row[{ridx}].position_qty non-finite")
+        if session != "CLOSED" and (rn + rs + ru != w):
+            raise SystemExit(f"{label}.row[{ridx}] share conservation failed ({rn}+{rs}+{ru} != {w})")
+        row_whole_sum += w
+        row_native_sum += rn
+        row_synth_sum += rs
+        row_unprot_sum += ru
+    if (row_whole_sum, row_native_sum, row_synth_sum, row_unprot_sum) != (pos_total, native_total, synth_total, 0):
+        raise SystemExit(f"{label} share_protection_table row sums do not match aggregate totals")
+    # COVERAGE_MAX_AGE_SECS = 5.0, 0 <= age <= 5.0 (execution.py:2114,13977)
+    require_fresh(cov.get("generated_at_utc"), f"{label}.generated_at_utc", max_age_s=5.0, max_future_s=0.0)
     if cov.get("coverage_observed_at_utc") is not None:
-        require_fresh(cov.get("coverage_observed_at_utc"), f"{label}.coverage_observed_at_utc")
+        require_fresh(cov.get("coverage_observed_at_utc"), f"{label}.coverage_observed_at_utc", max_age_s=5.0, max_future_s=0.0)
 
 validate_lossless_cov(live_cov_doc, "LIVE", False, "live_cov")
 
 # 4. Paper farm lossless coverage + unconditional IBKR DU4002 live-worker parity (performance.py:3541-3555)
-validate_lossless_cov(paper_cov_doc, None, True, "paper_cov")
+validate_lossless_cov(paper_cov_doc, "PAPER", True, "paper_cov")
 
 if ibkr_doc.get("schema_version") != "tier0.ibkr-paper-lane.v1":
     raise SystemExit("ibkr status schema_version invalid")

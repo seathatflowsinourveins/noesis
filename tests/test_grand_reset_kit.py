@@ -1020,7 +1020,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         'require_zero_int(pa1.get("reconcile_faults")',
         'live_doc.get("paper_only") is not False',
         'validate_lossless_cov(live_cov_doc, "LIVE", False, "live_cov")',
-        'validate_lossless_cov(paper_cov_doc, None, True, "paper_cov")',
+        'validate_lossless_cov(paper_cov_doc, "PAPER", True, "paper_cov")',
         'cov.get("paper_only") is not expected_paper_only',
         'pa1_lane_doc.get("paper_only") is not True',
         'live_sum.get("present") is not True',
@@ -1252,10 +1252,16 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
                         "live_execution_enabled": False,
                         "all_shares_protected": True,
                         "complete": True,
+                        "session": "RTH",
+                        "rate_budget": {"ALPACA_LIVE1": {"max_rpm": 200}},
                         "accounts_not_read": [],
                         "orders_unreadable_accounts": [],
                         "entry_hold_positions": [],
                         "fractional_unprotected_qty": "0",
+                        "position_shares_total": 0,
+                        "natively_protected_shares": 0,
+                        "synthetically_supervised_shares": 0,
+                        "share_protection_table": [],
                         "unprotected_shares_count": 0,
                     }
                 ),
@@ -1271,10 +1277,20 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
                         "live_execution_enabled": False,
                         "all_shares_protected": True,
                         "complete": True,
+                        "session": "RTH",
+                        "rate_budget": {
+                            "ALPACA_PA1": {"max_rpm": 200},
+                            "ALPACA_PA2": {"max_rpm": 200},
+                            "ALPACA_PA3": {"max_rpm": 200},
+                        },
                         "accounts_not_read": [],
                         "orders_unreadable_accounts": [],
                         "entry_hold_positions": [],
                         "fractional_unprotected_qty": "0",
+                        "position_shares_total": 0,
+                        "natively_protected_shares": 0,
+                        "synthetically_supervised_shares": 0,
+                        "share_protection_table": [],
                         "unprotected_shares_count": 0,
                     }
                 ),
@@ -1337,13 +1353,18 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         )
         assert neg1.returncode != 0
 
-        # Negative 2: duplicate JSON keys ("12" then "0") must fail closed
+        # Negative 2: duplicate JSON keys ("12" then "0") must fail specifically on duplicate key
         _write_valid_snaps()
         (td / "live_lossless_coverage_manifest.json").write_text(
             '{"schema_version":"tier0.lossless-coverage.v1","generated_at_utc":"'
             + now_iso
             + '","environment":"LIVE","paper_only":false,"live_execution_enabled":false,'
-            + '"all_shares_protected":true,"unprotected_shares_count":12,'
+            + '"all_shares_protected":true,"complete":true,"session":"RTH",'
+            + '"rate_budget":{"ALPACA_LIVE1":{"max_rpm":200}},'
+            + '"accounts_not_read":[],"orders_unreadable_accounts":[],"entry_hold_positions":[],'
+            + '"fractional_unprotected_qty":"0","position_shares_total":0,'
+            + '"natively_protected_shares":0,"synthetically_supervised_shares":0,'
+            + '"share_protection_table":[],"unprotected_shares_count":12,'
             + '"unprotected_shares_count":0}'
         )
         neg2 = subprocess.run(
@@ -1353,7 +1374,7 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
             text=True,
             check=False,
         )
-        assert neg2.returncode != 0
+        assert neg2.returncode != 0 and "Duplicate JSON key detected" in (neg2.stderr + neg2.stdout)
 
         # Negative 3: IBKR worker_active=False must fail closed
         _write_valid_snaps()
@@ -1526,6 +1547,73 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
                 != 0
             )
 
+        # Negative 19..23: R12 COVERAGE_MAX_AGE_SECS=5s (600s stale, +30s future),
+        # empty rate_budget, contradictory share_protection_table row
+        # (orders_readable=False / unprot=1)
+        pinned_cov = step5_validator_src.replace(
+            "now_utc = datetime.now(timezone.utc)",
+            f"now_utc = datetime.fromisoformat({pinned_now.isoformat()!r})",
+        )
+        for cov_mut in (
+            lambda d: d.__setitem__(
+                "generated_at_utc", (pinned_now - timedelta(seconds=600)).isoformat()
+            ),
+            lambda d: d.__setitem__(
+                "generated_at_utc", (pinned_now + timedelta(seconds=30)).isoformat()
+            ),
+            lambda d: d.__setitem__("rate_budget", {}),
+            lambda d: (
+                d.__setitem__("position_shares_total", 10),
+                d.__setitem__("synthetically_supervised_shares", 10),
+                d.__setitem__(
+                    "share_protection_table",
+                    [
+                        {
+                            "symbol": "SPY",
+                            "orders_readable": False,
+                            "whole_shares": 10,
+                            "natively_protected_shares": 0,
+                            "synthetically_supervised_shares": 10,
+                            "unprotected_shares_count": 0,
+                            "position_qty": "10",
+                        }
+                    ],
+                ),
+            ),
+            lambda d: (
+                d.__setitem__("position_shares_total", 10),
+                d.__setitem__("synthetically_supervised_shares", 9),
+                d.__setitem__(
+                    "share_protection_table",
+                    [
+                        {
+                            "symbol": "SPY",
+                            "orders_readable": True,
+                            "whole_shares": 10,
+                            "natively_protected_shares": 0,
+                            "synthetically_supervised_shares": 9,
+                            "unprotected_shares_count": 1,
+                            "position_qty": "10",
+                        }
+                    ],
+                ),
+            ),
+        ):
+            _write_valid_snaps()
+            c_bad = json.loads((td / "paper_lossless_coverage_manifest.json").read_text())
+            cov_mut(c_bad)
+            (td / "paper_lossless_coverage_manifest.json").write_text(json.dumps(c_bad))
+            assert (
+                subprocess.run(
+                    [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
+                    input=pinned_cov,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                ).returncode
+                != 0
+            )
+
     # Executable bash fixture check for verify_mac_marimo_pid from Step 1
     if (
         os.name != "nt"
@@ -1647,6 +1735,21 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
                 subprocess.run([bash_exe, "-c", harness], env=good_py_m_env, check=False).returncode
                 == 0
             )
+            for bad_py_flag in ("-cpass", "-mthis"):
+                bad_py_env = {
+                    **good_env,
+                    "FAKE_COMM": "python3.13",
+                    "FAKE_ARGS": (
+                        f"python3.13 {bad_py_flag} -m marimo run --port 12736 "
+                        f"{fake_home}/Documents/noesis/docker/marimo/post_alert_sota_cockpit.py"
+                    ),
+                }
+                assert (
+                    subprocess.run(
+                        [bash_exe, "-c", harness], env=bad_py_env, check=False
+                    ).returncode
+                    != 0
+                )
 
     z_cfg = tomllib.loads((REPO_ROOT / "zensical.toml").read_text(encoding="utf-8"))
     nav_targets = [next(iter(item.values())) for item in z_cfg["project"]["nav"]]
