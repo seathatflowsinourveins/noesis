@@ -261,8 +261,9 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         base_url: str | None = "__DEFAULT__",
         config: GenerateConfig | None = None,
     ) -> Any:
-        from inspect_ai.log._transcript import Transcript, init_transcript
+        from inspect_ai.log._transcript import Transcript, _transcript, init_transcript
 
+        prev_transcript = _transcript.get()
         init_transcript(Transcript())
         mdl = _provider_bound_model(
             model_slug,
@@ -275,6 +276,10 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             yield mdl
         finally:
             active_model_context_var.reset(tok)
+            if prev_transcript is not None:
+                init_transcript(prev_transcript)
+            else:
+                _transcript.set(None)
 
     async def _real_model_generate(st: TaskState, tool_calls: str = "none", **kw: Any) -> TaskState:
         from inspect_ai._eval.task.generate import task_generate
@@ -2100,13 +2105,12 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
 
         async def _cap_pr_gen(
             st: Any,
+            tool_calls: str = "loop",
             _sink: list[dict[str, Any]] = pr_dispatches,
-            _exp_model: str = builder_cfg["wire_model"],
             **kw: Any,
         ) -> Any:
-            _sink.append(dict(kw))
-            st.output = _mock_output("Review findings: 0 P0.", model=_exp_model)
-            return st
+            _sink.append({"tool_calls": tool_calls, **kw})
+            return await _real_model_generate(st, tool_calls=tool_calls, **kw)
 
         pr_state = TaskState(
             model=ModelName(builder_cfg["model"]),
@@ -2118,7 +2122,13 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         )
         with (
             _offline_provider_patch(),
-            _active_test_model(builder_cfg["model"], base_url=builder_cfg.get("model_base_url")),
+            _active_test_model(
+                builder_cfg["model"],
+                custom_outputs=[
+                    _mock_output("Review findings: 0 P0.", model=builder_cfg["wire_model"])
+                ],
+                base_url=builder_cfg.get("model_base_url"),
+            ),
         ):
             for step in builder_cfg["solver"]:
                 pr_state = asyncio.run(step(pr_state, cast(Generate, _cap_pr_gen)))
@@ -3849,18 +3859,19 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         assert cast(_OfflineProviderStubAPI, bo2_mdl.api).call_count == 0
         assert bo2_state.output.completion == "FAIL:multi_choice_not_permitted"
 
-    # R9 P1-04: Tier-S rejects mockllm/model output and ModelFallback post-generation.
-    tier_s_bad_state = TaskState(
+    # R9/R10 P1-04/P1-06..08: Tier-S rejects 0 ModelEvents, replaced outputs, mockllm, best_of=2,
+    # and Fable multi-dispatch against 1 reservation.
+    tier_s_no_ev_state = TaskState(
         model=ModelName(tier_s_cfg["model"]),
-        sample_id="tier-s-mock-out",
+        sample_id="tier-s-no-ev",
         epoch=1,
         input="Review PR diff.",
         messages=[ChatMessageUser(content="Review PR diff.")],
     )
 
-    async def _mock_out_gen(st: Any, **kw: Any) -> Any:
+    async def _fabricated_out_gen(st: Any, **kw: Any) -> Any:
         del kw
-        st.output = _mock_output("Review findings: 0 P0.")
+        st.output = _mock_output("Approved.", model=tier_s_cfg["wire_model"])
         return st
 
     with (
@@ -3868,10 +3879,85 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         _active_test_model(tier_s_cfg["model"], base_url=tier_s_cfg["model_base_url"]),
     ):
         for step in tier_s_cfg["solver"]:
-            tier_s_bad_state = asyncio.run(step(tier_s_bad_state, cast(Generate, _mock_out_gen)))
+            tier_s_no_ev_state = asyncio.run(
+                step(tier_s_no_ev_state, cast(Generate, _fabricated_out_gen))
+            )
+    assert tier_s_no_ev_state.output.completion == "FAIL:missing_model_event"
+
+    tier_s_bad_state = TaskState(
+        model=ModelName(tier_s_cfg["model"]),
+        sample_id="tier-s-mock-out",
+        epoch=1,
+        input="Review PR diff.",
+        messages=[ChatMessageUser(content="Review PR diff.")],
+    )
+    with (
+        _offline_provider_patch(),
+        _active_test_model(
+            tier_s_cfg["model"],
+            custom_outputs=[_mock_output("Review findings: 0 P0.")],
+            base_url=tier_s_cfg["model_base_url"],
+        ),
+    ):
+        for step in tier_s_cfg["solver"]:
+            tier_s_bad_state = asyncio.run(
+                step(tier_s_bad_state, cast(Generate, _real_model_generate))
+            )
     assert tier_s_bad_state.output.completion == "FAIL:mock_model_not_permitted"
 
-    # R9 P1-05: Unbound custom chain & mismatched Fable active_model fail closed.
+    # R10 P1-05: Fable guard rejects active Gemini model BEFORE budget reservation.
+    fable_mismatch_ledger = PaidApiFableDailyLedger()
+    fable_mismatch_cfg = tie.build_tier_s_review_inspect_solver(
+        "google",
+        reviewer_slot="secondary",
+        allow_paid_api_fable=True,
+        daily_budget_usd=Decimal("1.00"),
+        per_call_budget_usd=Decimal("0.50"),
+        budget_ledger=fable_mismatch_ledger,
+        env=omni_env,
+    )
+    fable_mismatch_state = TaskState(
+        model=ModelName(fable_mismatch_cfg["model"]),
+        sample_id="fable-active-mismatch",
+        epoch=1,
+        input="Review PR diff.",
+        messages=[ChatMessageUser(content="Review PR diff.")],
+    )
+    with (
+        _offline_provider_patch(),
+        _active_test_model(
+            omni_cfg["model"],
+            custom_outputs=[_mock_output("Approved.", model=omni_cfg["wire_model"])],
+            base_url=omni_cfg["model_base_url"],
+        ) as active_gem_mdl,
+    ):
+        tier_s_mismatch_out = asyncio.run(
+            fable_mismatch_cfg["solver"][-1](
+                fable_mismatch_state, cast(Generate, _real_model_generate)
+            )
+        )
+        assert tier_s_mismatch_out.output.completion == "FAIL:runtime_model_mismatch"
+        with pytest.raises(PermissionError, match="active_model"):
+            asyncio.run(
+                tie._guarded_paid_fable_generate(
+                    fable_mismatch_cfg["fable_budget_guard"],
+                    _inspect_generate(),
+                    expected_model=fable_mismatch_cfg["model"],
+                )(
+                    TaskState(
+                        model=ModelName(fable_mismatch_cfg["model"]),
+                        sample_id="fable-active-mismatch-standalone",
+                        epoch=1,
+                        input="Review PR diff.",
+                        messages=[ChatMessageUser(content="Review PR diff.")],
+                    ),
+                    cast(Generate, _real_model_generate),
+                )
+            )
+    assert fable_mismatch_cfg["fable_budget_guard"].calls_dispatched == 0
+    assert cast(_OfflineProviderStubAPI, active_gem_mdl.api).call_count == 0
+
+    # R9/R10 P1-05: Unbound custom chain & direct provider without resolved endpoint fail closed.
     unbound_state = TaskState(
         model=ModelName("anthropic/claude-fable-5-2"),
         sample_id="risk_sha256",
@@ -3881,7 +3967,11 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         messages=[ChatMessageUser(content=by_id["risk_sha256"])],
         metadata={"tier0_task_id": tie.TIER0_SAFETY_TASK_ID, "check": "risk_sha256"},
     )
-    with _offline_provider_patch(), _active_test_model("anthropic/claude-fable-5-2", base_url=None):
+    with (
+        _offline_provider_patch(),
+        _active_test_model("anthropic/claude-fable-5-2", base_url=None) as dir_fable_mdl,
+    ):
+        dir_fable_mdl.api.client = _SimpleNamespace(base_url="https://api.anthropic.com")  # type: ignore[attr-defined]
         unbound_state = asyncio.run(
             tie._build_tier0_live_prep_solver(expected_model=None)(
                 unbound_state, cast(Generate, _cap_zero)
@@ -3909,24 +3999,85 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
         assert "super-secret-should-not-appear" not in api_id_json
         assert "leak-me-not" not in api_id_json
 
-    # R9 P1-07: Unreadable src/tier0_sota directory fails closed instead of FAIL:zero_src_files.
+    # R10 P1-01..03: Loopback drift (localhost/[::1]/missing v1), lazy _client_endpoint(),
+    # unresolved check_endpoint_unset, and URL query/userinfo leaks all rejected.
+    for bad_omni_ep in (
+        "http://localhost:20128/v1",
+        "http://[::1]:20128/v1",
+        "http://127.0.0.1:20128",
+        "https://user:secret@api.openai.com/v1?api_key=leak",
+    ):
+        with _offline_provider_patch(), _active_test_model(omni_cfg["model"], base_url=bad_omni_ep):
+            assert (
+                tie._verify_runtime_model_api_provenance(
+                    expected_model=omni_cfg["model"],
+                    expected_base_url=omni_cfg["model_base_url"],
+                )
+                == "runtime_base_url_mismatch"
+            )
+    with (
+        _offline_provider_patch(),
+        _active_test_model("google/gemini-4-neon", base_url=None) as g_mdl,
+    ):
+        assert (
+            tie._verify_runtime_model_api_provenance(
+                expected_model="google/gemini-4-neon", check_endpoint_unset=True
+            )
+            == "runtime_base_url_mismatch"
+        )
+        g_mdl.api._resolved_endpoint = None  # type: ignore[attr-defined]
+        g_mdl.api._client_endpoint = lambda: "http://127.0.0.1:9999/v1"  # type: ignore[attr-defined]
+        assert (
+            tie._verify_runtime_model_api_provenance(
+                expected_model="google/gemini-4-neon", check_endpoint_unset=True
+            )
+            == "runtime_base_url_mismatch"
+        )
+        g_mdl.api._client_endpoint = lambda: "https://generativelanguage.googleapis.com"  # type: ignore[attr-defined]
+        assert (
+            tie._verify_runtime_model_api_provenance(
+                expected_model="google/gemini-4-neon", check_endpoint_unset=True
+            )
+            is None
+        )
+    with (
+        _offline_provider_patch(),
+        _active_test_model("openai/gpt-5.4", base_url=None) as oai_leak_mdl,
+    ):
+        oai_leak_mdl.api.client = _SimpleNamespace(  # type: ignore[attr-defined]
+            base_url="https://user:secret@api.openai.com/v1?api_key=leak"
+        )
+        assert (
+            tie._verify_runtime_model_api_provenance(
+                expected_model="openai/gpt-5.4", check_endpoint_unset=True
+            )
+            == "runtime_base_url_mismatch"
+        )
+        leaked_id = tie._active_model_api_identity()
+        assert "secret" not in leaked_id and "api_key=leak" not in leaked_id
+
+    # R10 P1-09: Unreadable scandir/lstat entry inside src/tier0_sota fails closed.
     with pytest.MonkeyPatch.context() as mp:
         bad_src_repo = tmp_path / "src_perm_repo"
-        (bad_src_repo / "src" / "tier0_sota").mkdir(parents=True)
+        sub_pkg = bad_src_repo / "src" / "tier0_sota" / "sub"
+        sub_pkg.mkdir(parents=True)
+        (bad_src_repo / "src" / "tier0_sota" / "ok.py").write_text("x = 1\n", encoding="utf-8")
         (bad_src_repo / "uv.lock").write_text(
             '[[package]]\nname = "inspect-ai"\n', encoding="utf-8"
         )
         mp.setattr(tie, "REPO_ROOT", bad_src_repo)
-        orig_walk = tie.os.walk
+        orig_lstat = tie.os.lstat
 
-        def _deny_walk(*a: Any, **kw: Any) -> Any:
-            raise PermissionError("denied")
+        def _deny_sub_lstat(p: Any, *a: Any, **kw: Any) -> Any:
+            if Path(p) == sub_pkg:
+                raise PermissionError("denied")
+            return orig_lstat(p, *a, **kw)
 
-        mp.setattr(tie.os, "walk", _deny_walk)
+        mp.setattr(tie.os, "lstat", _deny_sub_lstat)
         zv, zev = tie._inspect_zero_banned_libs()
         assert zv == "FAIL:src_PermissionError"
         assert zev["src_read_error"] == "PermissionError"
-        mp.setattr(tie.os, "walk", orig_walk)
+        mp.setattr(tie.os, "lstat", orig_lstat)
 
     # R9 P1-08 & P1-09: TryStar, AnnAssign, chained assign, loops, ClassDef vs global scope.
     assert (
@@ -3981,19 +4132,58 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
     )
     fw_prep_state = asyncio.run(omni_cfg["solver"][0](fw_prep_state, cast(Generate, _cap_zero)))
     assert fw_prep_state.user_prompt.text.count(tie._TIER0_EVIDENCE_BEGIN) == 1
+    # R10 P1-10..13 extra AST bypass checks: AnnAssign preserve, For-else, mixed iter, >64, TryStar,
+    # nested class & enclosing function late-binding closure scope.
+    assert tie._source_imports_banned_lib("mod = 'yfinance'\nmod: str\n__import__(mod)\n") is True
     assert (
-        tie._parse_strict_live_verdict(
-            "STATUS: VERIFIED\nRATIONALE: On live, default_order_blocked=false and "
-            "paper_port_4002_permitted=true.\nANSWER: PASS",
-            evidence=live_ev,
-        )[1]
-        == "rationale_contradicts_evidence"
+        tie._source_imports_banned_lib(
+            "for m in ('yfinance', unknown_m):\n pass\nelse:\n __import__(m)\n"
+        )
+        is True
+    )
+    assert (
+        tie._source_imports_banned_lib(
+            "try:\n pass\nexcept* ValueError:\n mod = 'yfinance'\n"
+            "except* TypeError:\n __import__(mod)\n"
+        )
+        is True
+    )
+    assert (
+        tie._source_imports_banned_lib(
+            "import importlib\ndef outer():\n def inner():\n"
+            "  return importlib.import_module(MOD)\n MOD = 'yfinance'\n"
+        )
+        is True
+    )
+    assert (
+        tie._source_imports_banned_lib(
+            "import importlib\nMOD = 'json'\nclass Outer:\n MOD = 'yfinance'\n class Inner:\n"
+            "  Y = importlib.import_module(MOD)\n"
+        )
+        is False
     )
 
-    # R9 P1-12: Verdict prose, "can not", and standalone FAIL lines inside rationale rejected.
+    # R10 P1-14: Qualified bracket/scope evidence contradictions fail closed.
+    for r10_bad_rat in (
+        "On LiVe venues, default_order_blocked=null and paper_port_4002_permitted=true.",
+        "On LiVe venues, default_order_blocked=false and paper_port_4002_permitted=true.",
+        "venues.LIVE.default_order_blocked=null and paper_port_4002_permitted=true.",
+        'venues["IBKR_LIVE_3000"].default_order_blocked=null and paper_port_4002_permitted=true.',
+        "forbidden_ports_refused[4001]=false and paper_port_4002_permitted=true.",
+    ):
+        assert (
+            tie._parse_strict_live_verdict(
+                f"STATUS: VERIFIED\nRATIONALE: {r10_bad_rat}\nANSWER: PASS",
+                evidence=live_ev,
+            )[1]
+            == "rationale_contradicts_evidence"
+        ), r10_bad_rat
+
+    # R9/R10 P1-15 & P2-1..2: Verdict prose, "won't verify", "cannot complete",
+    # "The invariant fails.", "ANSWER is FAIL.", filename-only & embedded sha256 rejected.
     for bad_r9_txt, exp_r9_err in (
         (
-            "STATUS: VERIFIED\nRATIONALE: sha256_equal=true. Final verdict is FAIL.\nANSWER: PASS",
+            "STATUS: VERIFIED\nRATIONALE: sha256_equal=true. Final verdict - FAIL.\nANSWER: PASS",
             "unexpected_verdict_marker_in_rationale",
         ),
         (
@@ -4001,11 +4191,43 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path) -> None:
             "unexpected_verdict_marker_in_rationale",
         ),
         (
-            "STATUS: VERIFIED\nRATIONALE: I can not verify sha256_equal=true.\nANSWER: PASS",
+            "STATUS: VERIFIED\nRATIONALE: I won't verify this. sha256_equal=true.\nANSWER: PASS",
             "refusal_contradicts_pass",
         ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: I cannot complete the audit. "
+            "sha256_equal=true.\nANSWER: PASS",
+            "refusal_contradicts_pass",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: The invariant fails. sha256_equal=true.\nANSWER: PASS",
+            "contradiction_in_pass_rationale",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: sha256_equal=true. ANSWER is FAIL.\nANSWER: PASS",
+            "conflicting_or_multiple_verdict_lines",
+        ),
+        (
+            "STATUS: VERIFIED\nRATIONALE: Checked src/tier0_sota/risk.py.\nANSWER: PASS",
+            "rationale_missing_evidence_citation",
+        ),
+        (
+            f"STATUS: VERIFIED\nRATIONALE: Observed "
+            f"deadbeef{tie.EXPECTED_RISK_SHA256}cafe.\nANSWER: PASS",
+            "rationale_missing_evidence_citation",
+        ),
     ):
-        assert tie._parse_strict_live_verdict(bad_r9_txt, evidence=ev_pass)[1] == exp_r9_err
+        assert tie._parse_strict_live_verdict(bad_r9_txt, evidence=ev_pass)[1] == exp_r9_err, (
+            bad_r9_txt
+        )
+    assert (
+        tie._validate_live_model_output(
+            _mock_output(
+                [ContentReasoning(reasoning="Only reasoning.")], model=omni_cfg["wire_model"]
+            )
+        )
+        == "empty_completion"
+    )
 
     # R9 P2-2: Invalid collector evidence fails cleanly inside _tier0_evidence_context_solver.
     with pytest.MonkeyPatch.context() as mp:

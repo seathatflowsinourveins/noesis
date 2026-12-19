@@ -240,7 +240,11 @@ _MAX_LIVE_COMPLETION_CHARS = 2048
 _MAX_LIVE_NON_EMPTY_LINES = 8
 _ALLOWED_LIVE_STOP_REASONS: frozenset[str] = frozenset({"stop", "end_turn"})
 _LIVE_ANSWER_MARKER_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9])ANSWER(?:\*{1,2}|_{1,2}|`)?(?:\s*[:=]|\s*\n\s*(?:PASS|FAIL)\b)",
+    r"(?:^|[^A-Za-z0-9])ANSWER(?:\*{1,2}|_{1,2}|`)?"
+    r"(?:\s*[:=]"
+    r"|\s*[-\u2013\u2014]+\s*(?:PASS|FAIL)\b"
+    r"|\s+(?:is|was|remains|equals)\s+(?:PASS|FAIL)\b"
+    r"|\s*\n\s*(?:PASS|FAIL)\b)",
     re.IGNORECASE,
 )
 _STRICT_LIVE_VERDICT_LINE_RE = re.compile(r"^[ \t]*ANSWER:[ \t]*(PASS|FAIL)\.?[ \t]*$")
@@ -265,18 +269,21 @@ _TELEMETRY_ONLY_SCOPE_RE = re.compile(
 _VERIFY_MODIFIER_GAP = r"(?:(?:be|have|been|even|ever|also|still|myself|or|and|[a-z]+ly)\s+){0,4}"
 _VERIFY_VERBS = (
     r"(?:verify|verified|inspect|inspected|audit|audited|confirm|confirmed|"
-    r"evaluate|evaluated|assess|assessed|grade|graded|"
+    r"evaluate|evaluated|assess|assessed|grade|graded|complete|completed|finish|finished|"
+    r"perform|performed|conduct|conducted|run|execute|executed|"
     r"access|accessed|check|checked|validate|validated|corroborate|corroborated|"
-    r"reproduce|reproduced|ascertain|ascertained|determine|determined|attest|attested)"
+    r"reproduce|reproduced|ascertain|ascertained|determine|determined|attest|attested|do)"
 )
 _INLINE_VERDICT_IN_BODY_RE = re.compile(
-    r"(?:^|[^A-Za-z0-9_])(?:final\s+)?(?:verdict|decision|conclusion|outcome|output|summary)"
-    r"(?:\s*[:=]\s*|\s+(?:is|was|remains|stays|reads|becomes)\s+)(?:PASS|FAIL)\b"
+    r"(?:^|[^A-Za-z0-9_])(?:final\s+)?(?:verdict|decision|conclusion|outcome|output|summary|result)"
+    r"(?:\s*(?:[:=]|[-\u2013\u2014]+)\s*|\s+(?:is|was|are|were|remains|stays|reads|becomes|equals)\s+)(?:PASS|FAIL)\b"
     r"|^[ \t]*(?:PASS|FAIL)[.!]?[ \t]*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _LIVE_REFUSAL_OR_INCOMPLETE_IN_PASS_RE = re.compile(
-    rf"\b(?:can\s*not|can't|unable\s+to|could\s+not|couldn't|impossible(?:\s+for\s+\S+)?\s+to|"
+    rf"\b(?:can\s*not|can't|unable\s+to|could\s+not|couldn't|"
+    rf"won't|will\s+not|would\s+not|wouldn't|"
+    rf"impossible(?:\s+for\s+\S+)?\s+to|"
     rf"not\s+possible(?:\s+for\s+\S+)?\s+to|"
     rf"did\s+not|didn't|not\s+able\s+to|was\s+not\s+able\s+to|wasn't\s+able\s+to|"
     rf"failed\s+to|have\s+not|haven't|no\s+way\s+to|"
@@ -306,7 +313,7 @@ _LIVE_CONTRADICTION_IN_PASS_RE = re.compile(
     r"(?<!\bno\s)(?<!\bzero\s)(?<!\b0\s)(?<!\bwithout\s)"
     r"\b(?:verification|audit|check|checks|invariant|invariants|validation|test|tests|"
     r"compliance|parity|digest|hash|sha[- ]?256|this|it|status|result|verdict)"
-    r"\s+(?:has\s+|have\s+)?(?:failed|violated|broken|mismatch(?:ed|es)?|"
+    r"\s+(?:has\s+|have\s+)?(?:fails?|failed|violates?|violated|breaks?|broken|mismatch(?:ed|es)?|"
     r"(?:is|are|was|were|remains?|appears?)\s+"
     r"(?:not\s+met|unmet|unsatisfied|failed|violated|broken|breached|invalid|"
     r"compromised|tampered|missing))\b|"
@@ -1145,6 +1152,26 @@ def _read_repo_bytes_safe(path: Path, repo_root: Path | None = None) -> bytes:
 
 
 _MAX_CONST_STR_CANDIDATES = 64
+_BANNED_LIBS_LOWER: frozenset[str] = frozenset(lib.lower() for lib in BANNED_LIBS)
+
+
+def _cap_str_candidates(candidates: Iterable[str]) -> set[str]:
+    banned_hits: list[str] = []
+    others: list[str] = []
+    seen: set[str] = set()
+    for val in candidates:
+        if val in seen:
+            continue
+        seen.add(val)
+        top = val.split(".", 1)[0].strip().lower()
+        if top in _BANNED_LIBS_LOWER:
+            banned_hits.append(val)
+        else:
+            others.append(val)
+    keep = [*banned_hits, *others]
+    if len(keep) <= _MAX_CONST_STR_CANDIDATES:
+        return set(keep)
+    return set(keep[: max(len(banned_hits), _MAX_CONST_STR_CANDIDATES)])
 
 
 def _eval_const_str_expr_set(node: ast.AST | None, str_vars: Mapping[str, set[str]]) -> set[str]:
@@ -1159,13 +1186,7 @@ def _eval_const_str_expr_set(node: ast.AST | None, str_vars: Mapping[str, set[st
         rights = _eval_const_str_expr_set(node.right, str_vars)
         if not lefts or not rights:
             return set()
-        out: set[str] = set()
-        for l_s in lefts:
-            for r_s in rights:
-                out.add(l_s + r_s)
-                if len(out) >= _MAX_CONST_STR_CANDIDATES:
-                    return out
-        return out
+        return _cap_str_candidates(l_s + r_s for l_s in lefts for r_s in rights)
     if (
         isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
@@ -1345,15 +1366,10 @@ def _apply_name_binding(
 def _eval_const_str_iterable(node: ast.AST, str_vars: Mapping[str, set[str]]) -> set[str]:
     if not isinstance(node, (ast.Tuple, ast.List, ast.Set)):
         return set()
-    out: set[str] = set()
+    raw_vals: list[str] = []
     for elt in node.elts:
-        ev = _eval_const_str_expr_set(elt, str_vars)
-        if not ev:
-            return set()
-        out.update(ev)
-        if len(out) >= _MAX_CONST_STR_CANDIDATES:
-            break
-    return out
+        raw_vals.extend(_eval_const_str_expr_set(elt, str_vars))
+    return _cap_str_candidates(raw_vals)
 
 
 def _scan_stmts_for_banned_imports(
@@ -1395,6 +1411,11 @@ def _scan_stmts_for_banned_imports(
                 ):
                     fa.add(local_name)
         elif isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if not isinstance(tgt, ast.Name) and _expr_has_banned_dynamic_import(
+                    tgt, sv, ma, fa, banned_set
+                ):
+                    return True, sv, ma, fa
             if _expr_has_banned_dynamic_import(node.value, sv, ma, fa, banned_set):
                 return True, sv, ma, fa
             new_ma, new_fa, new_sv = _resolve_value_bindings(node.value, sv, ma, fa)
@@ -1407,6 +1428,12 @@ def _scan_stmts_for_banned_imports(
                         ma.pop(name_id, None)
                         fa.discard(name_id)
         elif isinstance(node, ast.AnnAssign):
+            if _expr_has_banned_dynamic_import(node.annotation, sv, ma, fa, banned_set):
+                return True, sv, ma, fa
+            if not isinstance(node.target, ast.Name) and _expr_has_banned_dynamic_import(
+                node.target, sv, ma, fa, banned_set
+            ):
+                return True, sv, ma, fa
             if _expr_has_banned_dynamic_import(node.value, sv, ma, fa, banned_set):
                 return True, sv, ma, fa
             if isinstance(node.target, ast.Name):
@@ -1414,11 +1441,16 @@ def _scan_stmts_for_banned_imports(
                 if node.value is not None:
                     new_ma, new_fa, new_sv = _resolve_value_bindings(node.value, sv, ma, fa)
                     _apply_name_binding(target_id, sv, ma, fa, new_ma, new_fa, new_sv)
-                elif node.simple:
-                    sv.pop(target_id, None)
-                    ma.pop(target_id, None)
-                    fa.discard(target_id)
+            else:
+                for name_id in _assigned_name_ids(node.target):
+                    sv.pop(name_id, None)
+                    ma.pop(name_id, None)
+                    fa.discard(name_id)
         elif isinstance(node, ast.AugAssign):
+            if not isinstance(node.target, ast.Name) and _expr_has_banned_dynamic_import(
+                node.target, sv, ma, fa, banned_set
+            ):
+                return True, sv, ma, fa
             if _expr_has_banned_dynamic_import(node.value, sv, ma, fa, banned_set):
                 return True, sv, ma, fa
             if isinstance(node.target, ast.Name):
@@ -1466,12 +1498,9 @@ def _scan_stmts_for_banned_imports(
             for hdr in [*node.decorator_list, *node.bases, *[kw.value for kw in node.keywords]]:
                 if _expr_has_banned_dynamic_import(hdr, sv, ma, fa, banned_set):
                     return True, sv, ma, fa
-            c_sv, c_ma, c_fa = _clone_scan_state(sv, ma, fa)
-            outer_nc = (
-                _clone_scan_state(*nonclass_state)
-                if nonclass_state is not None
-                else _clone_scan_state(sv, ma, fa)
-            )
+            base_nc = nonclass_state if nonclass_state is not None else (sv, ma, fa)
+            c_sv, c_ma, c_fa = _clone_scan_state(*base_nc)
+            outer_nc = _clone_scan_state(*base_nc)
             hit, _, _, _ = _scan_stmts_for_banned_imports(
                 node.body, c_sv, c_ma, c_fa, banned_set, nonclass_state=outer_nc
             )
@@ -1497,6 +1526,10 @@ def _scan_stmts_for_banned_imports(
             _merge_scan_state(merged_sv, merged_ma, merged_fa, sv2, ma2, fa2)
             sv, ma, fa = merged_sv, merged_ma, merged_fa
         elif isinstance(node, (ast.For, ast.AsyncFor)):
+            if not isinstance(node.target, ast.Name) and _expr_has_banned_dynamic_import(
+                node.target, sv, ma, fa, banned_set
+            ):
+                return True, sv, ma, fa
             if _expr_has_banned_dynamic_import(node.iter, sv, ma, fa, banned_set):
                 return True, sv, ma, fa
             b_sv, b_ma, b_fa = _clone_scan_state(sv, ma, fa)
@@ -1515,8 +1548,10 @@ def _scan_stmts_for_banned_imports(
             )
             if hit1:
                 return True, sv, ma, fa
+            o_sv, o_ma, o_fa = _clone_scan_state(sv, ma, fa)
+            _merge_scan_state(o_sv, o_ma, o_fa, sv1, ma1, fa1)
             hit2, sv2, ma2, fa2 = _scan_stmts_for_banned_imports(
-                node.orelse, sv, ma, fa, banned_set, nonclass_state=nonclass_state
+                node.orelse, o_sv, o_ma, o_fa, banned_set, nonclass_state=nonclass_state
             )
             if hit2:
                 return True, sv, ma, fa
@@ -1553,17 +1588,20 @@ def _scan_stmts_for_banned_imports(
             if hit:
                 return True, sv, ma, fa
         elif isinstance(node, (ast.Try, ast.TryStar)):
+            is_try_star = hasattr(ast, "TryStar") and isinstance(node, ast.TryStar)
             hit_b, sv_b, ma_b, fa_b = _scan_stmts_for_banned_imports(
                 node.body, sv, ma, fa, banned_set, nonclass_state=nonclass_state
             )
             if hit_b:
                 return True, sv, ma, fa
             merged_sv, merged_ma, merged_fa = _clone_scan_state(sv_b, ma_b, fa_b)
+            run_sv, run_ma, run_fa = _clone_scan_state(sv, ma, fa)
+            _merge_scan_state(run_sv, run_ma, run_fa, sv_b, ma_b, fa_b)
             for handler in node.handlers:
-                if _expr_has_banned_dynamic_import(handler.type, sv, ma, fa, banned_set):
+                type_state = (run_sv, run_ma, run_fa) if is_try_star else (sv, ma, fa)
+                if _expr_has_banned_dynamic_import(handler.type, *type_state, banned_set):
                     return True, sv, ma, fa
-                h_sv, h_ma, h_fa = _clone_scan_state(sv, ma, fa)
-                _merge_scan_state(h_sv, h_ma, h_fa, sv_b, ma_b, fa_b)
+                h_sv, h_ma, h_fa = _clone_scan_state(run_sv, run_ma, run_fa)
                 if handler.name:
                     h_sv.pop(handler.name, None)
                     h_ma.pop(handler.name, None)
@@ -1574,6 +1612,8 @@ def _scan_stmts_for_banned_imports(
                 if hit_h:
                     return True, sv, ma, fa
                 _merge_scan_state(merged_sv, merged_ma, merged_fa, sv_h, ma_h, fa_h)
+                if is_try_star:
+                    _merge_scan_state(run_sv, run_ma, run_fa, sv_h, ma_h, fa_h)
             if node.orelse:
                 hit_o, sv_o, ma_o, fa_o = _scan_stmts_for_banned_imports(
                     node.orelse, sv_b, ma_b, fa_b, banned_set, nonclass_state=nonclass_state
@@ -1656,36 +1696,68 @@ def _func_strict_local_names(fn_node: ast.FunctionDef | ast.AsyncFunctionDef) ->
     return locals_set - global_names
 
 
-def _iter_all_functions_in_stmts(
+def _iter_direct_functions_in_stmts(
     stmts: Iterable[ast.stmt],
 ) -> Iterable[ast.FunctionDef | ast.AsyncFunctionDef]:
     for stmt in stmts:
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             yield stmt
-            yield from _iter_all_functions_in_stmts(stmt.body)
         elif isinstance(stmt, ast.ClassDef):
-            yield from _iter_all_functions_in_stmts(stmt.body)
+            yield from _iter_direct_functions_in_stmts(stmt.body)
         elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
-            yield from _iter_all_functions_in_stmts(stmt.body)
-            yield from _iter_all_functions_in_stmts(stmt.orelse)
+            yield from _iter_direct_functions_in_stmts(stmt.body)
+            yield from _iter_direct_functions_in_stmts(stmt.orelse)
         elif isinstance(stmt, (ast.With, ast.AsyncWith)):
-            yield from _iter_all_functions_in_stmts(stmt.body)
+            yield from _iter_direct_functions_in_stmts(stmt.body)
         elif isinstance(stmt, (ast.Try, ast.TryStar)):
-            yield from _iter_all_functions_in_stmts(stmt.body)
+            yield from _iter_direct_functions_in_stmts(stmt.body)
             for handler in stmt.handlers:
-                yield from _iter_all_functions_in_stmts(handler.body)
-            yield from _iter_all_functions_in_stmts(stmt.orelse)
-            yield from _iter_all_functions_in_stmts(stmt.finalbody)
+                yield from _iter_direct_functions_in_stmts(handler.body)
+            yield from _iter_direct_functions_in_stmts(stmt.orelse)
+            yield from _iter_direct_functions_in_stmts(stmt.finalbody)
         elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
             for case in stmt.cases:
-                yield from _iter_all_functions_in_stmts(case.body)
+                yield from _iter_direct_functions_in_stmts(case.body)
+
+
+def _rescan_deferred_scope(
+    stmts: list[ast.stmt],
+    scope_sv: Mapping[str, set[str]],
+    scope_ma: Mapping[str, set[str]],
+    scope_fa: set[str],
+    banned_set: frozenset[str],
+) -> bool:
+    for fn_node in _iter_direct_functions_in_stmts(stmts):
+        strict_locals = _func_strict_local_names(fn_node)
+        seed_sv = {k: set(v) for k, v in scope_sv.items() if k not in strict_locals}
+        seed_ma = {k: set(v) for k, v in scope_ma.items() if k not in strict_locals}
+        seed_fa = {k for k in scope_fa if k not in strict_locals}
+        for arg in (
+            *fn_node.args.posonlyargs,
+            *fn_node.args.args,
+            *([fn_node.args.vararg] if fn_node.args.vararg else []),
+            *fn_node.args.kwonlyargs,
+            *([fn_node.args.kwarg] if fn_node.args.kwarg else []),
+        ):
+            seed_sv.pop(arg.arg, None)
+            seed_ma.pop(arg.arg, None)
+            seed_fa.discard(arg.arg)
+        fn_hit, fn_end_sv, fn_end_ma, fn_end_fa = _scan_stmts_for_banned_imports(
+            fn_node.body, seed_sv, seed_ma, seed_fa, banned_set
+        )
+        if fn_hit:
+            return True
+        if _rescan_deferred_scope(fn_node.body, fn_end_sv, fn_end_ma, fn_end_fa, banned_set):
+            return True
+    return False
 
 
 def _source_imports_banned_lib(source: str) -> bool:
     tree = ast.parse(source)
     banned_set = frozenset(lib.lower() for lib in BANNED_LIBS)
+    body = list(tree.body)
     hit, mod_sv, mod_ma, mod_fa = _scan_stmts_for_banned_imports(
-        list(tree.body),
+        body,
         {},
         {},
         {"__import__"},
@@ -1693,19 +1765,7 @@ def _source_imports_banned_lib(source: str) -> bool:
     )
     if hit:
         return True
-    # Re-scan functions against module-level globals bound later in the module
-    # (respecting strict function-local bindings and omitting ClassDef attributes).
-    for fn_node in _iter_all_functions_in_stmts(tree.body):
-        strict_locals = _func_strict_local_names(fn_node)
-        seed_sv = {k: set(v) for k, v in mod_sv.items() if k not in strict_locals}
-        seed_ma = {k: set(v) for k, v in mod_ma.items() if k not in strict_locals}
-        seed_fa = {k for k in mod_fa if k not in strict_locals}
-        fn_hit, _, _, _ = _scan_stmts_for_banned_imports(
-            fn_node.body, seed_sv, seed_ma, seed_fa, banned_set
-        )
-        if fn_hit:
-            return True
-    return False
+    return _rescan_deferred_scope(body, mod_sv, mod_ma, mod_fa, banned_set)
 
 
 def _inspect_zero_banned_libs() -> tuple[str, dict[str, Any]]:
@@ -1751,28 +1811,25 @@ def _inspect_zero_banned_libs() -> tuple[str, dict[str, Any]]:
     src_hits: list[str] = []
     src_read_error: str | None = None
 
-    def _on_src_walk_error(walk_exc: OSError) -> None:
-        raise walk_exc
-
     try:
         root_stat = os.lstat(src_root)
         if stat.S_ISLNK(root_stat.st_mode):
             raise OSError("Symlinked src root rejected")
         if not stat.S_ISDIR(root_stat.st_mode):
             raise FileNotFoundError("Missing src root directory")
-        for dirpath, dirnames, filenames in os.walk(
-            src_root, followlinks=False, onerror=_on_src_walk_error
-        ):
-            dir_p = Path(dirpath)
-            for dname in dirnames:
-                if (dir_p / dname).is_symlink():
-                    raise OSError(f"Symlink directory rejected: {dir_p / dname}")
-            for fname in filenames:
-                if fname.endswith(".py"):
-                    f_path = dir_p / fname
-                    if f_path.is_symlink():
-                        raise OSError(f"Symlink source file rejected: {f_path}")
-                    src_files.append(f_path)
+        stack: list[Path] = [src_root]
+        while stack:
+            cur_dir = stack.pop()
+            with os.scandir(cur_dir) as dir_it:
+                for entry in dir_it:
+                    ent_path = Path(entry.path)
+                    ent_stat = os.lstat(ent_path)
+                    if stat.S_ISLNK(ent_stat.st_mode):
+                        raise OSError(f"Symlink entry rejected: {ent_path}")
+                    if stat.S_ISDIR(ent_stat.st_mode):
+                        stack.append(ent_path)
+                    elif stat.S_ISREG(ent_stat.st_mode) and entry.name.endswith(".py"):
+                        src_files.append(ent_path)
         src_files.sort()
     except OSError as exc:
         src_read_error = type(exc).__name__
@@ -2656,6 +2713,17 @@ def _token_matches_expected_scalar(token: str, expected: Any) -> bool:
     return False
 
 
+_GENERIC_CONTAINER_SCOPES: frozenset[str] = frozenset({"venues"})
+_BRACKET_INDEX_RE = re.compile(r"\[\s*[\x27\x22]?([A-Za-z0-9_.-]+)[\x27\x22]?\s*\]")
+_PATH_LIKE_WITNESS_LEAVES: frozenset[str] = frozenset(
+    {"target_file", "filename", "lockfile", "path", "source", "check_id"}
+)
+
+
+def _normalize_evidence_bracket_syntax(text: str) -> str:
+    return _BRACKET_INDEX_RE.sub(r".\1", text)
+
+
 def _closest_parent_scope_in_clause(
     rationale_text: str, match_start: int, candidate_scopes: set[str]
 ) -> str | None:
@@ -2664,15 +2732,17 @@ def _closest_parent_scope_in_clause(
     before = rationale_text[:match_start]
     clause = re.split(r"[.!?\n;]+", before)[-1][-120:]
     best_scope: str | None = None
-    best_pos = -1
+    best_rank: tuple[int, int] = (-1, -1)
     for scope in candidate_scopes:
+        specificity = 0 if scope.lower() in _GENERIC_CONTAINER_SCOPES else 1
         for m in re.finditer(
             rf"(?<![A-Za-z0-9_]){re.escape(scope)}(?![A-Za-z0-9_])",
             clause,
             re.IGNORECASE,
         ):
-            if m.end() > best_pos:
-                best_pos = m.end()
+            rank = (specificity, m.end())
+            if rank > best_rank:
+                best_rank = rank
                 best_scope = scope
     return best_scope
 
@@ -2693,6 +2763,8 @@ def _collect_qualified_evidence_suffix_values(
         for sc in scopes:
             if not sc.isdigit():
                 forms.add(f"{sc}.{leaf}")
+                if len(parts) >= 3 and parts[0] and parts[0] != sc:
+                    forms.add(f"{parts[0]}.{sc}.{leaf}")
         for form in forms:
             by_suffix.setdefault(form.lower(), []).append((qpath, val))
     return by_suffix
@@ -2711,8 +2783,8 @@ def _iter_qualified_evidence_paths(
 
 
 def _rationale_cites_observed_evidence(rationale_text: str, evidence: Mapping[str, Any]) -> bool:
+    rationale_text = _normalize_evidence_bracket_syntax(rationale_text)
     entries = _collect_evidence_entries(evidence)
-    lowered = rationale_text.lower()
     qualified_paths = _iter_qualified_evidence_paths(entries)
     for path_key, (_full_qpath, val) in qualified_paths.items():
         kq = _evidence_key_prefix_pattern(path_key)
@@ -2771,9 +2843,22 @@ def _rationale_cites_observed_evidence(rationale_text: str, evidence: Mapping[st
                     and re.match(re.escape(val) + r"(?![A-Za-z0-9_/-])", tail, re.IGNORECASE)
                 ):
                     return True
-        if len(distinct_vals) == 1:
+        if (
+            len(distinct_vals) == 1
+            and leaf.lower() not in _PATH_LIKE_WITNESS_LEAVES
+            and not leaf.lower().endswith(("_file", "_path"))
+        ):
             only_val = leaf_items[0][1]
-            if isinstance(only_val, str) and len(only_val) >= 8 and only_val.lower() in lowered:
+            if (
+                isinstance(only_val, str)
+                and len(only_val) >= 8
+                and re.search(
+                    rf"(?<![A-Za-z0-9_/-]){re.escape(only_val)}(?![A-Za-z0-9_/-])",
+                    rationale_text,
+                    re.IGNORECASE,
+                )
+                is not None
+            ):
                 return True
     return False
 
@@ -2781,6 +2866,7 @@ def _rationale_cites_observed_evidence(rationale_text: str, evidence: Mapping[st
 def _rationale_has_self_contradictory_assignments(
     rationale_text: str, evidence: Mapping[str, Any]
 ) -> bool:
+    rationale_text = _normalize_evidence_bracket_syntax(rationale_text)
     entries = _collect_evidence_entries(evidence)
     by_suffix = _collect_qualified_evidence_suffix_values(entries)
     for path_key in by_suffix:
@@ -2812,6 +2898,7 @@ def _rationale_has_self_contradictory_assignments(
 
 
 def _rationale_contradicts_evidence(rationale_text: str, evidence: Mapping[str, Any]) -> bool:
+    rationale_text = _normalize_evidence_bracket_syntax(rationale_text)
     entries = _collect_evidence_entries(evidence)
     by_suffix = _collect_qualified_evidence_suffix_values(entries)
     for path_key, items in by_suffix.items():
@@ -3059,6 +3146,8 @@ def _validate_live_model_output(
     msg_text = getattr(msg, "text", None)
     if not isinstance(msg_text, str):
         return "missing_choice_message_text"
+    if not msg_text.strip():
+        return "empty_completion"
     if expected_message_text is not None:
         if msg_text != expected_message_text:
             return "completion_message_mismatch"
@@ -3173,12 +3262,18 @@ def _resolve_runtime_model_base_url(act: Any) -> tuple[str | None, bool]:
     api_obj = getattr(act, "api", None) if act is not None else None
     if act is None or api_obj is None:
         return None, False
+    resolved_ep = getattr(api_obj, "_resolved_endpoint", None)
+    if resolved_ep is None and callable(getattr(api_obj, "_client_endpoint", None)):
+        try:
+            resolved_ep = api_obj._client_endpoint()
+        except Exception:  # noqa: BLE001
+            resolved_ep = None
     candidates: list[str] = []
     for raw in (
         getattr(act, "_explicit_base_url", None),
         getattr(api_obj, "_explicit_base_url", None),
         getattr(api_obj, "base_url", None),
-        getattr(api_obj, "_resolved_endpoint", None),
+        resolved_ep,
         getattr(getattr(api_obj, "client", None), "base_url", None),
     ):
         norm = _normalize_observed_endpoint_url(raw)
@@ -3188,6 +3283,25 @@ def _resolve_runtime_model_base_url(act: Any) -> tuple[str | None, bool]:
     if len(distinct) > 1:
         return candidates[0], True
     return (candidates[0] if candidates else None), False
+
+
+def _sanitize_endpoint_url_for_identity(raw_url: str | None) -> str:
+    if not raw_url:
+        return ""
+    parsed = urllib.parse.urlsplit(raw_url)
+    if (
+        parsed.username is not None
+        or parsed.password is not None
+        or parsed.query
+        or parsed.fragment
+    ):
+        return "<redacted-invalid-endpoint>"
+    host = (parsed.hostname or "").strip().lower()
+    if parsed.scheme.lower() not in {"http", "https"} or not host:
+        return "<redacted-invalid-endpoint>"
+    host_fmt = f"[{host}]" if ":" in host else host
+    port_part = f":{parsed.port}" if parsed.port is not None else ""
+    return f"{parsed.scheme.lower()}://{host_fmt}{port_part}{parsed.path}"
 
 
 def _active_model_api_identity() -> str:
@@ -3205,18 +3319,23 @@ def _active_model_api_identity() -> str:
         kv = raw_args.get("api_key_var")
         if isinstance(kv, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", kv):
             safe_args["api_key_var"] = kv
+        allowed_effort_vals = _ALLOWED_INSPECT_EFFORTS | _ALLOWED_INSPECT_REASONING_EFFORTS
         for arg_k in ("reasoning_effort", "effort"):
             av = raw_args.get(arg_k)
-            if isinstance(av, str) and len(av) <= 32:
-                safe_args[arg_k] = av
+            if isinstance(av, str) and av.strip().lower() in allowed_effort_vals:
+                safe_args[arg_k] = av.strip().lower()
+    raw_key_vars = getattr(api_obj, "api_key_vars", None) or ()
+    safe_key_vars = sorted(
+        x for x in raw_key_vars if isinstance(x, str) and re.fullmatch(r"[A-Z0-9_]{1,64}", x)
+    )
     return json.dumps(
         {
             "act": str(act),
             "cls": f"{cls.__module__}.{cls.__qualname__}",
-            "base_url": obs_url or "",
+            "base_url": _sanitize_endpoint_url_for_identity(obs_url),
             "base_url_conflict": url_conflict,
             "api_model": str(getattr(api_obj, "model_name", "") or ""),
-            "api_key_vars": sorted(str(x) for x in (getattr(api_obj, "api_key_vars", None) or ())),
+            "api_key_vars": safe_key_vars,
             "model_args": safe_args,
         },
         sort_keys=True,
@@ -3312,25 +3431,44 @@ def _verify_runtime_model_api_provenance(
         if not obs_url:
             return "runtime_base_url_mismatch"
         try:
-            norm_obs = _normalize_omniroute_v1_base_url(obs_url)
+            parsed_obs = urllib.parse.urlsplit(obs_url)
             norm_exp = _normalize_omniroute_v1_base_url(expected_base_url)
+            parsed_exp = urllib.parse.urlsplit(norm_exp)
         except Exception:  # noqa: BLE001
             return "runtime_base_url_mismatch"
-        if norm_obs != norm_exp:
+        if (
+            parsed_obs.username is not None
+            or parsed_obs.password is not None
+            or parsed_obs.query
+            or parsed_obs.fragment
+            or parsed_obs.scheme.lower() != parsed_exp.scheme.lower()
+            or (parsed_obs.hostname or "").strip().lower()
+            != (parsed_exp.hostname or "").strip().lower()
+            or parsed_obs.port != parsed_exp.port
+            or parsed_obs.path.rstrip("/") != parsed_exp.path.rstrip("/")
+        ):
             return "runtime_base_url_mismatch"
     elif check_endpoint_unset:
         if (
             getattr(act, "_explicit_base_url", None) is not None
             or getattr(api_obj, "_explicit_base_url", None) is not None
             or _normalize_observed_endpoint_url(getattr(api_obj, "base_url", None)) is not None
+            or obs_url is None
         ):
             return "runtime_base_url_mismatch"
-        if obs_url is not None:
-            parsed_obs = urllib.parse.urlsplit(obs_url)
-            obs_host = (parsed_obs.hostname or "").strip().lower()
-            allowed_hosts = _OFFICIAL_PROVIDER_HOSTS_BY_PREFIX.get(exp_prefix, frozenset())
-            if parsed_obs.scheme.lower() != "https" or obs_host not in allowed_hosts:
-                return "runtime_base_url_mismatch"
+        parsed_obs = urllib.parse.urlsplit(obs_url)
+        obs_host = (parsed_obs.hostname or "").strip().lower()
+        allowed_hosts = _OFFICIAL_PROVIDER_HOSTS_BY_PREFIX.get(exp_prefix, frozenset())
+        if (
+            parsed_obs.username is not None
+            or parsed_obs.password is not None
+            or parsed_obs.query
+            or parsed_obs.fragment
+            or parsed_obs.scheme.lower() != "https"
+            or parsed_obs.port is not None
+            or obs_host not in allowed_hosts
+        ):
+            return "runtime_base_url_mismatch"
     return None
 
 
@@ -3962,7 +4100,110 @@ def _tier0_live_audit_generate_solver(
                 )
                 state.completed = True
                 return state
-            return await inner_generate(state, generate)
+            cfg_err = _validate_configured_generation_settings()
+            if cfg_err is not None:
+                _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
+                _set_output_verdict_preserving_usage(state, f"FAIL:{cfg_err}")
+                state.completed = True
+                return state
+            is_fable_non_t0 = (
+                allow_fable_non_t0
+                or _FABLE_MODEL_RE.search(st_model) is not None
+                or _FABLE_MODEL_RE.search(act_model_str) is not None
+            )
+            if is_fable_non_t0 and fable_budget_guard is None:
+                _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
+                _set_output_verdict_preserving_usage(state, "FAIL:fable_requires_budget_guard")
+                state.completed = True
+                return state
+
+            from inspect_ai.model._model import collect_model_events
+
+            non_t0_reason: str | None = None
+
+            async def _non_t0_policy_generate(
+                state: TaskState,
+                tool_calls: Literal["loop", "single", "none"] = "loop",
+                **kw: Any,
+            ) -> TaskState:
+                nonlocal non_t0_reason
+                cb_prov = _verify_runtime_model_api_provenance(
+                    expected_model=expected_model,
+                    expected_base_url=expected_base_url,
+                    check_endpoint_unset=check_endpoint_unset,
+                    allow_fable=allow_fable_non_t0,
+                )
+                if cb_prov is not None:
+                    non_t0_reason = cb_prov
+                    raise PermissionError("Runtime model provenance failure")
+                cb_cfg = _validate_configured_generation_settings()
+                if cb_cfg is not None:
+                    non_t0_reason = cb_cfg
+                    raise PermissionError("Forbidden generation configuration")
+                kw_nc = kw.get("num_choices")
+                if kw_nc is not None and (
+                    isinstance(kw_nc, bool) or not isinstance(kw_nc, int) or kw_nc != 1
+                ):
+                    non_t0_reason = "multi_choice_not_permitted"
+                    raise PermissionError("Multi-choice forbidden")
+                kw_bo = kw.get("best_of")
+                if kw_bo is not None and (
+                    isinstance(kw_bo, bool) or not isinstance(kw_bo, int) or kw_bo != 1
+                ):
+                    non_t0_reason = "multi_choice_not_permitted"
+                    raise PermissionError("best_of > 1 forbidden")
+                if kw.get("fallback_models"):
+                    non_t0_reason = "model_fallback_not_permitted"
+                    raise PermissionError("fallback_models forbidden")
+                if "extra_body" in kw and kw["extra_body"] is not None:
+                    try:
+                        _validate_strict_inspect_extra_body(
+                            kw["extra_body"], context="Live audit non-Tier-0 kwargs"
+                        )
+                    except (PermissionError, ValueError) as exc:
+                        non_t0_reason = "extra_body_not_permitted"
+                        raise PermissionError("Forbidden extra_body") from exc
+                pre_act = active_model()
+                with collect_model_events() as calls:
+                    res = await generate(state, tool_calls=tool_calls, **kw)
+                for item in calls:
+                    if item.model is not pre_act:
+                        non_t0_reason = "runtime_model_mismatch"
+                        raise PermissionError("Active model changed")
+                    ev = item.event
+                    if getattr(ev, "error", None) is not None:
+                        non_t0_reason = "model_event_error"
+                        raise PermissionError("ModelEvent recorded error")
+                    ev_cfg = getattr(ev, "config", None)
+                    ev_eb = getattr(ev_cfg, "extra_body", None)
+                    ev_eb_bad = False
+                    if ev_eb is not None:
+                        try:
+                            _validate_strict_inspect_extra_body(ev_eb, context="ModelEvent.config")
+                        except (PermissionError, ValueError):
+                            ev_eb_bad = True
+                    if (
+                        getattr(ev_cfg, "num_choices", None) not in (None, 1)
+                        or getattr(ev_cfg, "best_of", None) not in (None, 1)
+                        or getattr(ev_cfg, "fallback_models", None)
+                        or ev_eb_bad
+                    ):
+                        non_t0_reason = "forbidden_effective_generation_config"
+                        raise PermissionError("ModelEvent.config violated policy")
+                    if getattr(getattr(ev, "output", None), "fallback", None) is not None:
+                        non_t0_reason = "model_fallback_not_permitted"
+                        raise PermissionError("ModelFallback forbidden")
+                return res
+
+            try:
+                return await inner_generate(state, _non_t0_policy_generate)
+            except PermissionError:
+                if non_t0_reason is not None:
+                    _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
+                    _set_output_verdict_preserving_usage(state, f"FAIL:{non_t0_reason}")
+                    state.completed = True
+                    return state
+                raise
 
         meta = state.metadata
         current_check_id = _safe_extract_check_id(meta)
@@ -4187,6 +4428,7 @@ def _tier0_live_audit_generate_solver(
         _store_set(state, _STORE_LIVE_AUDIT_PROVENANCE_FIELD, None)
 
         dispatch_count = 0
+        actual_model_dispatched = False
         tamper_reason: str | None = None
         gen_captured_output: ModelOutput | None = None
         gen_captured_msgs: list[str] | None = None
@@ -4200,6 +4442,7 @@ def _tier0_live_audit_generate_solver(
         ) -> TaskState:
             nonlocal \
                 dispatch_count, \
+                actual_model_dispatched, \
                 tamper_reason, \
                 gen_captured_output, \
                 gen_captured_msgs, \
@@ -4295,7 +4538,11 @@ def _tier0_live_audit_generate_solver(
             pre_act_model = active_model()
             gen_kwargs = {k: v for k, v in kwargs.items() if k != "cache"}
             with collect_model_events() as collected_calls:
-                res = await generate(state, tool_calls="none", cache=False, **gen_kwargs)
+                try:
+                    res = await generate(state, tool_calls="none", cache=False, **gen_kwargs)
+                finally:
+                    if collected_calls:
+                        actual_model_dispatched = True
             if len(collected_calls) != 1 or collected_calls[0].model is not pre_act_model:
                 tamper_reason = "cached_or_bypassed_generation"
                 raise PermissionError("Tier-0 audit requires exactly one fresh Model.generate call")
@@ -4352,7 +4599,7 @@ def _tier0_live_audit_generate_solver(
         try:
             state = await inner_generate(state, _no_tools_generate)
         except PermissionError:
-            _store_set(state, _STORE_BOUND_DISPATCHED_FIELD, False)
+            _store_set(state, _STORE_BOUND_DISPATCHED_FIELD, actual_model_dispatched)
             _store_set(state, _STORE_PARSED_VERDICT_FIELD, None)
             _store_set(state, _STORE_MODEL_AGREES_FIELD, False)
             return _fail_audit(
@@ -4627,8 +4874,10 @@ def _normalize_omniroute_v1_base_url(base_url: str) -> str:
     if parsed.query or parsed.fragment:
         raise ValueError("OmniRoute base URL must not include query or fragment (fail-closed)")
     host = (parsed.hostname or "").strip().lower()
-    if host not in {"127.0.0.1", "localhost", "::1"}:
-        raise PermissionError(f"OmniRoute base URL host {host!r} is not loopback (fail-closed)")
+    if host != "127.0.0.1":
+        raise PermissionError(
+            f"OmniRoute base URL host {host!r} must be strict '127.0.0.1' (fail-closed)"
+        )
     if parsed.port is None or parsed.port <= 0 or parsed.port > 65535:
         raise ValueError("OmniRoute base URL must specify an explicit valid port (fail-closed)")
     if parsed.port in FORBIDDEN_PORTS:
@@ -5151,9 +5400,20 @@ def _guarded_paid_fable_generate(
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         if getattr(state, "completed", False):
             return state
-        if expected_model is not None:
-            state_model_str = str(getattr(state, "model", "") or "").strip().lower()
-            if state_model_str and state_model_str != expected_model.strip().lower():
+        from inspect_ai.model._model import active_model as _pf_active_model
+
+        is_synthetic_w42_ns = (
+            type(state) is _py_types.SimpleNamespace
+            and getattr(state, "model", None) is None
+            and getattr(state, "store", None) is None
+            and getattr(state, "output", None) is None
+            and _pf_active_model() is None
+        )
+        state_model_str = str(getattr(state, "model", "") or "").strip().lower()
+        if not is_synthetic_w42_ns:
+            if not state_model_str:
+                raise PermissionError("Guarded paid-Fable solver requires non-empty state.model")
+            if expected_model is not None and state_model_str != expected_model.strip().lower():
                 raise PermissionError(
                     f"Guarded paid-Fable solver bound to {expected_model!r} cannot dispatch "
                     f"for model {state_model_str!r} (fail-closed)"
@@ -5174,6 +5434,21 @@ def _guarded_paid_fable_generate(
                     "(fail-closed)"
                 )
             act = active_model()
+            if not is_synthetic_w42_ns:
+                act_str = str(act or "").strip().lower()
+                st_m = str(getattr(state, "model", "") or "").strip().lower()
+                if not act_str or not st_m or act_str != st_m:
+                    raise PermissionError(
+                        "Guarded paid-Fable active_model() does not match state.model (fail-closed)"
+                    )
+                if expected_model is not None and act_str != expected_model.strip().lower():
+                    raise PermissionError(
+                        f"Guarded paid-Fable active_model() {act_str!r} != {expected_model!r}"
+                    )
+                if _FABLE_MODEL_RE.search(act_str) is None:
+                    raise PermissionError(
+                        f"Guarded paid-Fable active_model() {act_str!r} is not a Fable model"
+                    )
             active_cfg = active_generate_config()
             act_cfg = getattr(act, "config", None) if act is not None else None
             for src_label, nc in (
@@ -5520,7 +5795,16 @@ def build_optional_live_api_solver(
             async def solve(state: TaskState, generate: Generate) -> TaskState:
                 # Preserve nonlocals["kwargs"] / ["inner_generate"] for tier-S config tests.
                 _ = (kwargs, inner_generate)
-                if not isinstance(state, TaskState):
+                from inspect_ai.model._model import active_model, collect_model_events
+
+                if (
+                    fable_budget_guard is not None
+                    and type(state) is _py_types.SimpleNamespace
+                    and getattr(state, "model", None) is None
+                    and getattr(state, "store", None) is None
+                    and getattr(state, "output", None) is None
+                    and active_model() is None
+                ):
                     return await inner_gen_solver(state, generate)
                 if getattr(state, "completed", False):
                     return state
@@ -5551,16 +5835,35 @@ def build_optional_live_api_solver(
                 if cfg_err is not None:
                     return _fail_tier_s_post(cfg_err)
 
-                from inspect_ai.model._model import active_model, collect_model_events
-
                 gen_tamper_reason: str | None = None
+                tier_s_events: list[Any] = []
+                last_guard_calls = (
+                    int(getattr(fable_budget_guard, "calls_dispatched", 0))
+                    if fable_budget_guard is not None
+                    else 0
+                )
+
+                def _has_forbidden_system_messages(msgs: Any) -> bool:
+                    if not isinstance(msgs, list):
+                        return False
+                    for idx, m in enumerate(msgs):
+                        if getattr(m, "role", None) == "system":
+                            m_txt = str(
+                                getattr(m, "content", "") or getattr(m, "text", "") or ""
+                            ).strip()
+                            if idx != 0 or m_txt != _TIER0_SYSTEM_PROMPT:
+                                return True
+                    return False
+
+                if _has_forbidden_system_messages(getattr(state, "messages", None)):
+                    return _fail_tier_s_post("configured_system_message_not_permitted")
 
                 async def _checked_tier_s_gen(
                     state: TaskState,
                     tool_calls: Literal["loop", "single", "none"] = "loop",
                     **kw: Any,
                 ) -> TaskState:
-                    nonlocal gen_tamper_reason
+                    nonlocal gen_tamper_reason, last_guard_calls
                     cb_prov = _verify_runtime_model_api_provenance(
                         expected_model=bound_model_name,
                         expected_base_url=expected_base_url,
@@ -5574,6 +5877,25 @@ def build_optional_live_api_solver(
                     if cb_cfg_err is not None:
                         gen_tamper_reason = cb_cfg_err
                         raise PermissionError("Tier-S forbidden generation configuration")
+                    if _has_forbidden_system_messages(getattr(state, "messages", None)):
+                        gen_tamper_reason = "configured_system_message_not_permitted"
+                        raise PermissionError("Forbidden system message in Tier-S request")
+                    kw_sys = kw.get("system_message")
+                    if isinstance(kw_sys, str) and kw_sys.strip():
+                        gen_tamper_reason = "configured_system_message_not_permitted"
+                        raise PermissionError("Configured system_message forbidden during Tier-S")
+                    kw_nc = kw.get("num_choices")
+                    if kw_nc is not None and (
+                        isinstance(kw_nc, bool) or not isinstance(kw_nc, int) or kw_nc != 1
+                    ):
+                        gen_tamper_reason = "multi_choice_not_permitted"
+                        raise PermissionError("Multi-choice generation forbidden during Tier-S")
+                    kw_bo = kw.get("best_of")
+                    if kw_bo is not None and (
+                        isinstance(kw_bo, bool) or not isinstance(kw_bo, int) or kw_bo != 1
+                    ):
+                        gen_tamper_reason = "multi_choice_not_permitted"
+                        raise PermissionError("best_of > 1 forbidden during Tier-S")
                     if kw.get("fallback_models"):
                         gen_tamper_reason = "model_fallback_not_permitted"
                         raise PermissionError("Fallback models forbidden during Tier-S review")
@@ -5585,9 +5907,23 @@ def build_optional_live_api_solver(
                         except (PermissionError, ValueError) as exc:
                             gen_tamper_reason = "extra_body_not_permitted"
                             raise PermissionError("Forbidden extra_body in Tier-S kwargs") from exc
+                    if fable_budget_guard is not None:
+                        cur_guard_calls = int(getattr(fable_budget_guard, "calls_dispatched", 0))
+                        if cur_guard_calls != last_guard_calls + 1 or tier_s_events:
+                            gen_tamper_reason = "fable_requires_budget_guard"
+                            raise PermissionError(
+                                "Paid-Fable Tier-S dispatch requires 1:1 reservation"
+                            )
+                        last_guard_calls = cur_guard_calls
                     pre_act_model = active_model()
                     with collect_model_events() as collected_calls:
                         res = await generate(state, tool_calls=tool_calls, **kw)
+                    if not collected_calls:
+                        gen_tamper_reason = "missing_model_event"
+                        raise PermissionError("Tier-S generation produced zero ModelEvents")
+                    if fable_budget_guard is not None and len(collected_calls) != 1:
+                        gen_tamper_reason = "multiple_generation_dispatches"
+                        raise PermissionError("Paid-Fable Tier-S dispatch must record 1 ModelEvent")
                     for item in collected_calls:
                         if item.model is not pre_act_model:
                             gen_tamper_reason = "runtime_model_mismatch"
@@ -5596,6 +5932,11 @@ def build_optional_live_api_solver(
                         if getattr(ev, "error", None) is not None:
                             gen_tamper_reason = "model_event_error"
                             raise PermissionError("Tier-S ModelEvent recorded execution error")
+                        if _has_forbidden_system_messages(getattr(ev, "input", None)):
+                            gen_tamper_reason = "configured_system_message_not_permitted"
+                            raise PermissionError(
+                                "Tier-S ModelEvent input had forbidden system prompt"
+                            )
                         ev_cfg = getattr(ev, "config", None)
                         ev_eb = getattr(ev_cfg, "extra_body", None)
                         ev_eb_bad = False
@@ -5606,13 +5947,23 @@ def build_optional_live_api_solver(
                                 )
                             except (PermissionError, ValueError):
                                 ev_eb_bad = True
-                        if getattr(ev_cfg, "fallback_models", None) or ev_eb_bad:
+                        if (
+                            (
+                                isinstance(getattr(ev_cfg, "system_message", None), str)
+                                and str(getattr(ev_cfg, "system_message", "")).strip()
+                            )
+                            or getattr(ev_cfg, "num_choices", None) not in (None, 1)
+                            or getattr(ev_cfg, "best_of", None) not in (None, 1)
+                            or getattr(ev_cfg, "fallback_models", None)
+                            or ev_eb_bad
+                        ):
                             gen_tamper_reason = "forbidden_effective_generation_config"
                             raise PermissionError("Tier-S ModelEvent config violated policy")
                         ev_out = getattr(ev, "output", None)
                         if getattr(ev_out, "fallback", None) is not None:
                             gen_tamper_reason = "model_fallback_not_permitted"
                             raise PermissionError("Tier-S ModelFallback forbidden")
+                        tier_s_events.append(ev)
                     return res
 
                 try:
@@ -5622,7 +5973,16 @@ def build_optional_live_api_solver(
                         return _fail_tier_s_post(gen_tamper_reason)
                     raise
 
+                if not tier_s_events:
+                    return _fail_tier_s_post("missing_model_event")
+                last_ev_out = getattr(tier_s_events[-1], "output", None)
                 out = getattr(state, "output", None)
+                if (
+                    not isinstance(out, ModelOutput)
+                    or not isinstance(last_ev_out, ModelOutput)
+                    or out.model_dump(mode="json") != last_ev_out.model_dump(mode="json")
+                ):
+                    return _fail_tier_s_post("post_generation_tamper")
                 out_err = _validate_live_model_output(
                     out,
                     expected_model=bound_model_name,
@@ -5634,18 +5994,14 @@ def build_optional_live_api_solver(
                 if out_err is not None:
                     return _fail_tier_s_post(out_err)
                 post_msgs = getattr(state, "messages", None) or []
-                asst_msgs = [m for m in post_msgs if getattr(m, "role", None) == "assistant"]
-                if asst_msgs:
-                    asst_m = str(getattr(asst_msgs[-1], "model", None) or "").strip().lower()
-                    if asst_m:
-                        allowed_m = _allowed_output_model_names(
-                            bound_model_name,
-                            wire_model=wire_model,
-                            canonical_model=canonical_model,
-                            provider=provider,
-                        )
-                        if "mockllm" in asst_m or asst_m not in allowed_m:
-                            return _fail_tier_s_post("output_model_mismatch")
+                if not post_msgs or getattr(post_msgs[-1], "role", None) != "assistant":
+                    return _fail_tier_s_post("assistant_message_output_mismatch")
+                first_choice = out.choices[0] if out.choices else None
+                choice_msg = getattr(first_choice, "message", None)
+                if choice_msg is None or _snapshot_messages([post_msgs[-1]]) != _snapshot_messages(
+                    [choice_msg]
+                ):
+                    return _fail_tier_s_post("assistant_message_output_mismatch")
                 return state
 
             return solve
