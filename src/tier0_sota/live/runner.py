@@ -35,7 +35,6 @@ from alpaca.common.exceptions import APIError
 from alpaca.data.enums import DataFeed
 from alpaca.data.requests import StockQuotesRequest, StockTradesRequest
 from alpaca.trading.requests import GetOrderByIdRequest, GetOrdersRequest
-from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 
 from tier0_sota import conviction, engine, risk
 from tier0_sota.live.compounding_feedback import feedback_policy_fields
@@ -937,16 +936,7 @@ def _is_deferrable_markout_error(exc: BaseException) -> bool:
 
     Permanent 4xx (400/404/422) and auth (401/403) are never swallowed.
     """
-    if _has_permanent_reconcile_cause(exc):
-        return False
-    if _is_reconcile_timeout_error(exc):
-        return True
-    if isinstance(exc, ObserverRequestException):
-        return _is_transient_reconcile_observer_error(exc)
-    if isinstance(exc, APIError):
-        status = _http_exc_status_code(exc)
-        return status is not None and (status == 429 or 500 <= status <= 599)
-    return False
+    return _is_transient_reconcile_chain(exc)
 
 
 def _refresh_markouts_best_effort(
@@ -965,7 +955,7 @@ def _refresh_markouts_best_effort(
     try:
         with _clamp_observer_deadlines(lane_deadline, lane.trading_client, data):
             refresh_markouts(lane, data)
-    except (APIError, ObserverRequestException, TimeoutError, Urllib3TimeoutError) as exc:
+    except Exception as exc:
         if not _is_deferrable_markout_error(exc):
             raise
         _clear_handled_observer_failure(
@@ -1533,6 +1523,18 @@ def _is_reconcile_timeout_error(exc: BaseException) -> bool:
     return any(_is_timeout_node(node) for node in chain)
 
 
+def _is_transient_reconcile_chain(exc: BaseException) -> bool:
+    """Return True iff ``exc`` has a transient transport/API chain and 0 permanent causes."""
+    if _has_permanent_reconcile_cause(exc):
+        return False
+    if not (
+        isinstance(exc, (APIError, ObserverRequestException, TimeoutError, ConnectionError))
+        or _is_timeout_node(exc)
+    ):
+        return False
+    return any(_is_genuine_transient_node(node) for node in _iter_exception_chain(exc))
+
+
 def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> bool:
     """Return True for transient observer transport failures (Timeout/Connection/429/5xx).
 
@@ -1541,26 +1543,16 @@ def _is_transient_reconcile_observer_error(exc: ObserverRequestException) -> boo
     NameResolutionError), and non-transport request errors (JSONDecodeError, InvalidURL, etc.)
     stay strictly fail-closed.
     """
-    chain = _iter_exception_chain(exc)
-    if any(_is_non_transient_node(node, root=exc) for node in chain):
-        return False
-    return any(_is_genuine_transient_node(node) for node in chain)
+    return _is_transient_reconcile_chain(exc)
 
 
 def _is_deferrable_reconcile_error(exc: BaseException) -> bool:
     """Return True when a best-effort reconcile fault may defer without aborting observe."""
     if _is_fail_closed_auth_error(exc) or _has_permanent_reconcile_cause(exc):
         return False
-    if _is_reconcile_timeout_error(exc):
-        return True
-    if isinstance(exc, ObserverRequestException):
-        return _is_transient_reconcile_observer_error(exc)
-    if isinstance(exc, APIError):
-        status = _http_exc_status_code(exc)
-        return status is not None and (status == 429 or 500 <= status <= 599)
-    if isinstance(exc, ValueError):
+    if isinstance(exc, ValueError) and not isinstance(exc, ObserverRequestException):
         return "causal quote" in str(exc)
-    return False
+    return _is_transient_reconcile_chain(exc)
 
 
 def _mounted_observer_cycles(*clients: Any) -> list[Any]:
@@ -4623,7 +4615,7 @@ def reconcile_fills(
             break
         try:
             activities = broker.get("/account/activities/FILL", params)
-        except (ObserverRequestException, TimeoutError, Urllib3TimeoutError) as exc:
+        except Exception as exc:
             if _is_reconcile_timeout_error(exc) and pages_processed > 0:
                 _clear_handled_observer_failure(
                     lane.trading_client,
@@ -4644,9 +4636,6 @@ def reconcile_fills(
                     existing_token,
                 )
                 break
-            _persist_budget_on_abort()
-            raise
-        except Exception:
             _persist_budget_on_abort()
             raise
         if not activities:
@@ -5134,7 +5123,7 @@ def reconcile_fills(
                         order.client_order_id,
                     )
                 last_completed_fill = fill
-        except (ObserverRequestException, TimeoutError, Urllib3TimeoutError) as exc:
+        except Exception as exc:
             has_page_progress = last_completed_fill is not None and (
                 page_start_token is None or str(last_completed_fill["id"]) != page_start_token
             )
@@ -5161,10 +5150,6 @@ def reconcile_fills(
                 page_aborted = True
                 _persist_budget_on_abort()
                 raise
-        except Exception:
-            page_aborted = True
-            _persist_budget_on_abort()
-            raise
         finally:
             if page_aborted and last_completed_fill is not None:
                 lc_token = str(last_completed_fill["id"])
@@ -5335,7 +5320,7 @@ def reconcile_fills(
     ):
         try:
             account = broker.get_account()
-        except (APIError, ObserverRequestException, TimeoutError) as exc:
+        except Exception as exc:
             if not _is_deferrable_markout_error(exc):
                 raise
             _clear_handled_observer_failure(broker, prior_failures=prior_observer_failures, exc=exc)
@@ -5614,13 +5599,7 @@ def _reconcile_lane_observation(
 
             refresh_paper_tca_calibration_manifest(lane.manifest_dir)
         run_markouts = not _reconcile_blocks_markout_refresh(lane)
-    except (
-        APIError,
-        ObserverRequestException,
-        TimeoutError,
-        Urllib3TimeoutError,
-        ValueError,
-    ) as exc:
+    except Exception as exc:
         if not _is_deferrable_reconcile_error(exc):
             raise
         _clear_handled_observer_failure(

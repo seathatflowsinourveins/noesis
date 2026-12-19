@@ -73,7 +73,6 @@ from nautilus_trader.indicators import (
 from requests import Response
 from requests.adapters import HTTPAdapter
 from requests.exceptions import RequestException, Timeout
-from urllib3.exceptions import TimeoutError as Urllib3TimeoutError
 
 from tier0_sota import conviction as conv
 from tier0_sota import discovery as disc
@@ -799,24 +798,29 @@ def _is_non_transient_node(node: BaseException, *, root: BaseException | None = 
     mro = type(node).__mro__
     if any(cls.__name__ in NON_TRANSIENT_TRANSPORT_ERROR_NAMES for cls in mro):
         return True
+    if isinstance(node, RequestException):
+        if not any(
+            cls.__name__ in (_TRANSIENT_REQUEST_WRAPPER_NAMES | {"HTTPError"})
+            and cls.__module__.startswith("requests.")
+            for cls in mro
+        ):
+            return True
+    elif type(node).__module__.startswith("urllib3.") and not (
+        any(
+            cls.__name__ in _TRANSIENT_URLLIB3_TIMEOUT_NAMES
+            and cls.__module__.startswith("urllib3.")
+            for cls in mro
+        )
+        or type(node).__name__ == "MaxRetryError"
+    ):
+        return True
     status = _http_exc_status_code(node)
     if status is not None:
         return not (status == 429 or 500 <= status <= 599)
-    if isinstance(node, RequestException):
-        return not any(
-            cls.__name__ in _TRANSIENT_REQUEST_WRAPPER_NAMES
-            and cls.__module__.startswith("requests.")
-            for cls in mro
-        )
-    if type(node).__module__.startswith("urllib3."):
-        return not (
-            any(
-                cls.__name__ in _TRANSIENT_URLLIB3_TIMEOUT_NAMES
-                and cls.__module__.startswith("urllib3.")
-                for cls in mro
-            )
-            or type(node).__name__ == "MaxRetryError"
-        )
+    if isinstance(node, RequestException) and any(
+        cls.__name__ == "HTTPError" and cls.__module__.startswith("requests.") for cls in mro
+    ):
+        return True
     return isinstance(node, ValueError) and node is not root
 
 
@@ -1026,6 +1030,7 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
         connect = min(2.0, eff_remaining / 4, connect if connect is not None else eff_remaining)
         read = min(5.0, eff_remaining - connect, read if read is not None else eff_remaining)
         perm_exc: RequestException | None = None
+        response: Response | None = None
         try:
             response = super().send(request, True, (connect, read), verify, cert, proxies)
             status_code = getattr(response, "status_code", None)
@@ -1073,7 +1078,19 @@ class ObserverDeadlineHTTPAdapter(HTTPAdapter):
                         if time.monotonic() >= self.cycle.deadline
                         else "Observer response body timed out"
                     )
-                    to_exc = Timeout(msg)
+                    resp_obj = getattr(exc, "response", None) or response
+                    resp_status = getattr(resp_obj, "status_code", None)
+                    preserve_resp = (
+                        resp_obj
+                        if isinstance(resp_status, int)
+                        and not isinstance(resp_status, bool)
+                        and (resp_status == 429 or 500 <= resp_status <= 599)
+                        else None
+                    )
+                    if preserve_resp is not None:
+                        with contextlib.suppress(Exception):
+                            preserve_resp.close()
+                    to_exc = Timeout(msg, response=preserve_resp, request=request)
                     self.cycle._record_failure(to_exc)
                     raise to_exc from exc
             self.cycle._record_failure(exc)
@@ -9279,15 +9296,7 @@ class ExtremeMoverScanner:
                 sort=sort,
                 limit=limit,
             )
-        except (
-            APIError,
-            OSError,
-            ValueError,
-            TypeError,
-            AttributeError,
-            RuntimeError,
-            Urllib3TimeoutError,
-        ) as exc:
+        except Exception as exc:
             with obs._failure_lock:
                 latched_failure = obs.failure
             if not _is_transient_trf_error(exc):
@@ -9308,11 +9317,7 @@ class ExtremeMoverScanner:
                 with obs._failure_lock:
                     if obs.failure is None or _is_transient_trf_error(obs.failure):
                         obs.failure = None
-            obs.status["trf"] = (
-                "timeout"
-                if isinstance(exc, (Timeout, TimeoutError, Urllib3TimeoutError))
-                else "unavailable"
-            )
+            obs.status["trf"] = "timeout" if _is_timeout_node(exc) else "unavailable"
             logging.getLogger(__name__).warning(
                 "Scanner TRF enrichment degraded (%s: %s); preserving required SIP bars",
                 type(exc).__name__,

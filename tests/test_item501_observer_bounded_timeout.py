@@ -1058,6 +1058,60 @@ def test_required_failure_keeps_source(tmp_path, monkeypatch):
         obs_u3_perm.call("sip", 5.0, lambda: sc_u3_perm._enrich_sip(["NVDA"], datetime.now(UTC)))
     assert obs_u3_perm.status["sip"] == "unavailable"
 
+    # R12-P1-2: Attached 429/503 response never makes JSONDecodeError/InvalidURL transient.
+    resp_503 = Response()
+    resp_503.status_code = 503
+    resp_429 = Response()
+    resp_429.status_code = 429
+    json_503 = JSONDecodeError("Expecting value", "", 0, response=resp_503)
+    inv_429 = InvalidURL("bad url", response=resp_429)
+    for perm_with_http in (json_503, inv_429):
+        assert not scanner._is_transient_trf_error(perm_with_http)
+        assert scanner._worker_error_rank(perm_with_http) == 2
+        assert not runner._is_deferrable_reconcile_error(perm_with_http)
+
+    _run_batched_worker_prio(
+        lambda _dc, req, **_kw: (_ for _ in ()).throw(
+            body_timeout_exc if "S000" in req.symbol_or_symbols else json_503
+        ),
+        JSONDecodeError,
+    )
+    _run_batched_worker_prio(
+        lambda _dc, req, **_kw: (_ for _ in ()).throw(
+            json_503 if "S000" in req.symbol_or_symbols else body_timeout_exc
+        ),
+        JSONDecodeError,
+    )
+
+    # R12-P2-1: Stalled HTTP 503 body preserves status 503 on raised Timeout so faults still count.
+    obs_503 = scanner.ObserverCycle(datetime.now(UTC), time.monotonic(), [])
+    sess_503 = Session()
+    sess_503.trust_env = False
+    data_503 = SimpleNamespace(
+        _session=sess_503,
+        get_stock_trades=lambda req: sess_503.get(
+            f"http://data.alpaca.markets/v2/stocks/trades?symbols={req.symbol_or_symbols}"
+        ).json(),
+    )
+    obs_503.mount(data_503)
+    r_503, p_503 = socket.socketpair()
+    p_503.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 99\r\n\r\n")
+    with (
+        r_503,
+        p_503,
+        patch("urllib3.connection.HTTPConnection._new_conn", lambda _conn: r_503),
+        pytest.raises(Timeout) as stalled_503_err,
+    ):
+        obs_503.call(
+            "sip",
+            0.5,
+            lambda: sess_503.get("http://data.alpaca.markets/v2/stocks/trades?symbols=NVDA"),
+        )
+    assert stalled_503_err.value.response is not None
+    assert stalled_503_err.value.response.status_code == 503
+    assert not runner._is_reconcile_timeout_error(stalled_503_err.value)
+    assert runner._is_deferrable_reconcile_error(stalled_503_err.value)
+
 
 if __name__ == "__main__":
     _child(Path(sys.argv[1]), sys.argv[2], datetime.fromisoformat(sys.argv[3]))

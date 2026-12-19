@@ -5099,6 +5099,14 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
                 APIError('{"message":"upstream 503"}', http_error=_make_http_error(503)),
             ),
             _with_cause(requests.exceptions.Timeout("wrapped 429"), _make_http_error(429)),
+            _with_cause(
+                TimeoutError("native wrapped 503"),
+                APIError('{"message":"upstream 503"}', http_error=_make_http_error(503)),
+            ),
+            _with_cause(
+                ReadTimeoutError(r11_pool, "/v2/account/activities/FILL", "Read timed out."),
+                _make_http_error(429),
+            ),
         )
     ):
         assert not runner._is_reconcile_timeout_error(wrapped_http_exc)
@@ -5107,6 +5115,52 @@ def test_item665_bug6_per_lane_deadline_and_rotation_prevent_pa3_starvation(
         assert w_res[0] is False and w_res[3] is True
         assert w_counters["reconcile_faults"] == 1
         assert w_out is None
+
+    # R12-P2-3: Post-fill get_account() defers cleanly on raw urllib3 ReadTimeoutError.
+    postfill_u3_dir = tmp_path / "post_fill_u3_read_timeout"
+    postfill_u3_dir.mkdir()
+
+    class _PostFillU3TimeoutBroker(_PostFillAcctTimeoutBroker):
+        def get_account(self) -> Any:
+            raise ReadTimeoutError(r11_pool, "/v2/account", "Read timed out.")
+
+    pa_u3_acct = paper_farm.AlpacaPaperLane(
+        account="ALPACA_PA1",
+        trading_client=_PostFillU3TimeoutBroker(),
+        symbol_lock=paper_farm.CrossLaneSymbolLock(),
+        manifest_dir=postfill_u3_dir,
+        paper_only=True,
+        live_execution_enabled=False,
+    )
+    _seed_reconcile_decisions_db(
+        pa_u3_acct.duckdb_path,
+        {
+            "cid-acct-dec": (
+                "NVDA",
+                "LONG",
+                Decimal("120.00"),
+                Decimal("120.00"),
+                "RTH",
+                "TREND_ALIGNED_LONG",
+                Decimal("0.0"),
+                Decimal("119.00"),
+                now - timedelta(minutes=1),
+            )
+        },
+    )
+    with runner.open_bounded_duckdb(pa_u3_acct.duckdb_path) as con_u3_acct:
+        runner.ensure_tca_table(con_u3_acct)
+        runner.ensure_wire_table(con_u3_acct)
+        runner.ensure_parked_fills_table(con_u3_acct)
+    with monkeypatch.context() as mp_u3_acct:
+        mp_u3_acct.setattr(runner, "reconcile_fills", real_reconcile_fills)
+        u3_clean, _u3_err, _u3_parked, u3_fault, _u3_out = runner._reconcile_lane_observation(
+            pa_u3_acct,
+            shared_data,
+            lane_deadline=time.monotonic() + 10.0,
+            run_parked_step=False,
+        )
+    assert u3_clean is True and not u3_fault
 
 
 def test_item665_bug6_rejected_entry_decisions_excluded_from_fanout_while_filled_resolves(
