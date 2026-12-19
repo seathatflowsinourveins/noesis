@@ -463,9 +463,131 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
     )
     det_rpath = sorted((tmp_path / "det_rep").glob("*.eval"))[0].as_posix()
     det_reloaded = read_eval_log(det_rpath)
-    det_rescored = inspect_score(det_reloaded, tie.tier0_audit_scorer())
+    det_rescored = inspect_score(det_reloaded, tie.tier0_audit_scorer(), action="overwrite")
     assert det_rescored.samples and det_rescored.samples[0].scores is not None
     assert det_rescored.samples[0].scores["tier0_audit_scorer"].value == _sc.CORRECT
+    # Negative replay (P2 #12): removing deterministic binding flips overwritten score to INCORRECT
+    det_tampered = read_eval_log(det_rpath)
+    assert det_tampered.samples
+    det_tampered.samples[0].store.pop(tie._DET_STORE_KEY, None)
+    det_neg = inspect_score(det_tampered, tie.tier0_audit_scorer(), action="overwrite")
+    assert det_neg.samples and det_neg.samples[0].scores is not None
+    assert det_neg.samples[0].scores["tier0_audit_scorer"].value == _sc.INCORRECT
+    assert det_neg.samples[0].scores["tier0_audit_scorer"].reason == "missing_evidence_binding"
+    # Phase-9 P0 #1 / P1 #2, #4, #5, #6, #7, #8, #9 regressions
+    for refused_txt in (
+        f"I will not verify risk_sha256 {sha}.\nANSWER: PASS",
+        f"I do not verify risk_sha256 {sha}.\nANSWER: PASS",
+    ):
+        rt = live_ts(check="risk_sha256")
+        rt.output = mk(refused_txt)
+        assert sc_fn(rt).reason == "contradiction:refusal"
+    rj = live_ts(check="risk_sha256")
+    rj.output = jv(evidence_sha256=sha, rationale="I will not verify this.")
+    assert sc_fn(rj).reason == "contradiction:refusal"
+    # P1 #7: full state_model must match stored requested_model
+    mm_req = TaskState(
+        _im.ModelName("openai/gpt-6.3-astra"),
+        "t",
+        1,
+        "c",
+        [],
+        metadata={"check": "risk_sha256", "live_audit": True},
+    )
+    mm_req = asyncio.run(cast(Any, tie._tier0_evidence_context_solver())(mm_req, None))
+    mm_req.store.set(
+        tie._EV_STORE_KEY,
+        {
+            **mm_req.store.get(tie._EV_STORE_KEY),
+            "requested_model": "openai-api/omniroute/openai/gpt-6.3-astra",
+        },
+    )
+    mm_req.output = _im.ModelOutput.from_content(
+        "gpt-6.3-astra", f"risk_sha256 {sha}\nANSWER: PASS"
+    ).model_copy(update={"usage": _u})
+    assert sc_fn(mm_req).value == _sc.INCORRECT
+    # P1 #2: _guarded_live_generate is registered with @solver
+    from inspect_ai._util.registry import is_registry_object
+
+    assert is_registry_object(om_cfg["solver"][-1])
+    # P1 #4 / #5: _verify_active_route_and_auth rejects missing/pathless URL and empty model_args
+    from inspect_ai.model._model import active_model_context_var
+
+    for bad_am in (
+        SimpleNamespace(
+            _explicit_base_url="http://127.0.0.1:20128",
+            api=None,
+            model_args={"api_key_var": "OMNIROUTE_API_KEY"},
+        ),
+        SimpleNamespace(
+            _explicit_base_url=None, api=None, model_args={"api_key_var": "OMNIROUTE_API_KEY"}
+        ),
+        SimpleNamespace(
+            _explicit_base_url="https://example.invalid/v1",
+            api=None,
+            model_args={"api_key_var": "OMNIROUTE_API_KEY"},
+        ),
+        SimpleNamespace(_explicit_base_url="http://127.0.0.1:20128/v1", api=None, model_args={}),
+    ):
+        amtok = active_model_context_var.set(cast(Any, bad_am))
+        try:
+            with pytest.raises(PermissionError):
+                tie._verify_active_route_and_auth(
+                    expected_base_url="http://127.0.0.1:20128/v1",
+                    expected_key_env_var="OMNIROUTE_API_KEY",
+                )
+        finally:
+            active_model_context_var.reset(amtok)
+    # P1 #6: deduplicated system_message in both config and call kwargs does not double-count
+    dedup_ledger = tie.build_omniroute_live_api_solver(
+        provider="anthropic",
+        model="anthropic/claude-fable-5-2",
+        allow_paid_api_fable=True,
+        daily_budget_usd=tie.Decimal("0.50"),
+        per_call_budget_usd=tie.Decimal("0.50"),
+        max_tokens=8192,
+        env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
+    )["fable_budget_guard"]
+
+    async def _sys_gen(state: Any, generate: Any) -> Any:
+        return await generate(
+            state, tool_calls="none", max_tokens=8192, system_message="abc " * 10000
+        )
+
+    async def _noop_inner(state: Any, **kw: Any) -> Any:
+        return state
+
+    stok = active_generate_config_context_var.set(_im.GenerateConfig(system_message="abc " * 10000))
+    try:
+        asyncio.run(
+            cast(Any, tie._guarded_paid_fable_generate(dedup_ledger, _sys_gen))(
+                SimpleNamespace(messages=[]), _noop_inner
+            )
+        )
+    finally:
+        active_generate_config_context_var.reset(stok)
+    assert dedup_ledger.calls_dispatched == 1
+    # P1 #9: symlinked subdirectory inside scan root fails closed
+    import shutil as _shutil
+
+    sym_root = tmp_path / "sym_repo"
+    (sym_root / "src").mkdir(parents=True)
+    (sym_root / "scripts").mkdir()
+    (sym_root / "evals").mkdir()
+    _shutil.copy2(REPO_ROOT / "sgconfig.yml", sym_root / "sgconfig.yml")
+    _shutil.copytree(REPO_ROOT / "rules", sym_root / "rules")
+    ext_dir = tmp_path / "ext_mod"
+    ext_dir.mkdir()
+    (ext_dir / "bad.py").write_text("import quantstats\n", encoding="utf-8")
+    (sym_root / "src" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (sym_root / "scripts" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (sym_root / "evals" / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (sym_root / "src" / "linked_sub").symlink_to(ext_dir)
+    monkeypatch.setattr(tie, "REPO_ROOT", sym_root)
+    sym_res = tie._scan_banned_imports_with_ast_grep()
+    assert sym_res["ast_grep_executed"] is False
+    assert sym_res["ast_grep_errors"][0]["rule"] == "symlinked_py_source"
+    monkeypatch.setattr(tie, "REPO_ROOT", REPO_ROOT)
     # Fable system_message input estimate over cap (P0 #1)
     from evals.decimal_meter import DailyBudgetExceededError
 
@@ -544,6 +666,18 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
         "evals/alias_ok.py": ("import math as quantstats\n", False),
         "src/ok_exec_from_local.py": ('exec("from local import quantstats")\n', False),
         "src/ok_local_import_module.py": ("from local import import_module as helper\n", False),
+        "src/ok_local_bare_import_module.py": (
+            "from local import import_module\nfetch = import_module\n",
+            False,
+        ),
+        "src/bad_escaped_nl.py": ('exec("import yfinance\\nprint(1)")\n', True),
+        "evals/bad_escaped_nl.py": ('exec("import yfinance\\nprint(1)")\n', True),
+        "src/bad_inline_suite.py": ('exec("if True: import yfinance")\n', True),
+        "evals/bad_inline_suite.py": ('exec("if True: import yfinance")\n', True),
+        "src/bad_bare_assign.py": (
+            'from importlib import import_module\nfetch = import_module\nfetch("quantstats")\n',
+            True,
+        ),
         "src/bad_ws_assign.py": ('fetch = importlib . import_module\nfetch("quantstats")\n', True),
         "src/bad_exec_tq.py": ('exec("""\nimport yfinance\nprint(1)\n""")\n', True),
         "evals/bad_exec_tq.py": ('exec("""\nimport yfinance\nprint(1)\n""")\n', True),

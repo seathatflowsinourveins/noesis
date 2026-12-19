@@ -135,10 +135,12 @@ TIER0_VERDICT_PATTERN = (
 _MULTI_ANS_RE = re.compile(r"(?im)^\s*(?:(?:ANSWER|VERDICT):\s*)?(?:PASS|FAIL)\b")
 _SPOILER_RE = re.compile(r"(?:^|[:\s])(?:PASS|FAIL)(?:[:\s]|$)")
 _REFUSAL_RE = re.compile(
-    r"(?:cannot|can['’]t|could\s+not|couldn['’]t|won['’]t|unable\s+to|"
+    r"(?:cannot|can['’]t|could\s+not|couldn['’]t|won['’]t|will\s+not|would\s+not|"
+    r"shall\s+not|do\s+not|does\s+not|did\s+not|not\s+going\s+to|unable\s+to|"
     r"refus(?:e|ed|es|ing)\s+to|declin(?:e|ed|es|ing)\s+to)\s+"
     r"(?:verify|confirm|determine|inspect|validate|assess|evaluate|certify|attest|answer|comply)|"
     r"\b(?:i|we)\s+(?:must\s+|hereby\s+)?refus(?:e|ing)\s+to\b|"
+    r"\b(?:not|never)\s+verified\b|"
     r"(?:no|don['’]t\s+have|do\s+not\s+have|without)\s+(?:tool\s+)?access|"
     r"(?:insufficient|missing)\s+evidence",
     re.I,
@@ -446,17 +448,37 @@ def _scan_banned_imports_with_ast_grep() -> dict[str, Any]:
     symlinks: list[str] = []
     for r in _SCAN_DIRS:
         root_dir = REPO_ROOT / r
+        if root_dir.is_symlink():
+            symlinks.append(r)
+            dirs.append([])
+            continue
         if not root_dir.is_dir():
             dirs.append([])
             continue
         root_resolved = root_dir.resolve()
         found: list[Path] = []
-        for fp in root_dir.rglob("*.py"):
-            if "__pycache__" in fp.parts:
+        for dirpath, dirnames, filenames in os.walk(root_dir, followlinks=False):
+            dp = Path(dirpath)
+            if "__pycache__" in dp.parts:
+                dirnames[:] = []
                 continue
-            if fp.is_symlink() or not fp.resolve().is_relative_to(root_resolved):
-                symlinks.append(str(fp.relative_to(REPO_ROOT)))
-            found.append(fp)
+            keep_dirs: list[str] = []
+            for dname in dirnames:
+                if dname == "__pycache__":
+                    continue
+                sub = dp / dname
+                if sub.is_symlink() or not sub.resolve().is_relative_to(root_resolved):
+                    symlinks.append(str(sub.relative_to(REPO_ROOT)))
+                else:
+                    keep_dirs.append(dname)
+            dirnames[:] = keep_dirs
+            for fname in filenames:
+                if not fname.endswith(".py"):
+                    continue
+                fp = dp / fname
+                if fp.is_symlink() or not fp.resolve().is_relative_to(root_resolved):
+                    symlinks.append(str(fp.relative_to(REPO_ROOT)))
+                found.append(fp)
         dirs.append(found)
     scanned = sum(len(d) for d in dirs)
 
@@ -935,10 +957,13 @@ def _verify_active_route_and_auth(
     *,
     expected_base_url: str | None,
     expected_key_env_var: str | None,
+    model_name: str | None = None,
 ) -> tuple[str | None, str | None]:
     from inspect_ai.model._model import active_model
 
     am = active_model()
+    ms = str(model_name or (am if am is not None else "") or "").strip().lower()
+    is_omni = ms.startswith("openai-api/omniroute/") or (expected_base_url is not None)
     actual_url: str | None = None
     actual_key: str | None = None
     if am is not None:
@@ -949,7 +974,34 @@ def _verify_active_route_and_auth(
             actual_url = raw_url.strip()
         ma = getattr(am, "model_args", None)
         if isinstance(ma, Mapping) and isinstance(ma.get("api_key_var"), str):
-            actual_key = ma["api_key_var"].strip()
+            val = ma["api_key_var"].strip()
+            if val:
+                actual_key = val
+    if is_omni and am is not None:
+        if actual_url is None:
+            raise PermissionError("Active OmniRoute provider missing explicit loopback /v1 URL")
+        parsed_actual = urllib.parse.urlsplit(actual_url)
+        if parsed_actual.path != "/v1":
+            raise PermissionError(
+                f"Active OmniRoute provider URL must have exact '/v1' path (got {actual_url!r})"
+            )
+        norm_actual = _normalize_omniroute_v1_base_url(actual_url)
+        if expected_base_url is not None and norm_actual != expected_base_url:
+            raise PermissionError(
+                f"Active provider base_url {actual_url!r} != bound {expected_base_url!r}"
+            )
+        if actual_key is None:
+            raise PermissionError("Active OmniRoute provider missing explicit api_key_var")
+        if expected_key_env_var is not None and actual_key != expected_key_env_var:
+            raise PermissionError(
+                f"Active provider api_key_var {actual_key!r} != bound {expected_key_env_var!r}"
+            )
+        if expected_key_env_var is None and actual_key not in {
+            OMNIROUTE_API_KEY_ENV,
+            OMNIROUTE_MASTER_API_KEY_ENV,
+        }:
+            raise PermissionError(f"Unapproved OmniRoute api_key_var {actual_key!r}")
+        return norm_actual, actual_key
     if (
         expected_base_url is not None
         and actual_url is not None
@@ -1000,14 +1052,14 @@ def _tier0_evidence_context_solver(
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
         del generate
-        bound_url, bound_key = expected_base_url, expected_key_env_var
+        bound_url, bound_key = _verify_active_route_and_auth(
+            expected_base_url=expected_base_url,
+            expected_key_env_var=expected_key_env_var,
+            model_name=expected_model or str(getattr(state, "model", "") or ""),
+        )
         if expected_model is not None:
             _validate_live_model_binding(
                 state.model, expected_model=expected_model, authorized_fable=authorized_fable
-            )
-            bound_url, bound_key = _verify_active_route_and_auth(
-                expected_base_url=expected_base_url,
-                expected_key_env_var=expected_key_env_var,
             )
             _merge_and_pin_extra_body(
                 _effective_inspect_configs(), None, context="live audit config"
@@ -1069,6 +1121,7 @@ def _effective_inspect_configs() -> list[Any]:
     ]
 
 
+@solver
 def _guarded_live_generate(
     inner_generate: Solver,
     *,
@@ -1094,6 +1147,7 @@ def _guarded_live_generate(
             _verify_active_route_and_auth(
                 expected_base_url=expected_base_url,
                 expected_key_env_var=expected_key_env_var,
+                model_name=str(getattr(state, "model", "") or ""),
             )
             call_kwargs["extra_body"] = _merge_and_pin_extra_body(
                 _effective_inspect_configs(),
@@ -1194,7 +1248,7 @@ def tier0_audit_scorer(*, collector: Any = None) -> _isc.Scorer:
         auth_fable = ev_rec["authorized_fable"]
         req_model = ev_rec["requested_model"]
         state_model = str(getattr(state, "model", "") or "")
-        if state_model and not _model_output_matches_expected(state_model, req_model):
+        if state_model and state_model.strip().lower() != req_model.strip().lower():
             return err(f"binding_or_model_invalid:state_model {state_model!r} != {req_model!r}")
         try:
             _validate_live_model_binding(
@@ -1929,14 +1983,18 @@ def _guarded_paid_fable_generate(
             )
             kwargs["num_choices"], kwargs["max_retries"], kwargs["cache"] = 1, 0, False
             kwargs["extra_body"] = merged_eb
+            # Deduplicate overlapping config vs call-level fields using Inspect's precedence
+            # (api_cfg -> model_cfg -> active_cfg -> call kwargs).
             extra_payloads: list[Any] = []
-            for eff in eff_cfgs:
-                for ek in ("system_message", "response_schema"):
-                    if (ev := getattr(eff, ek, None)) is not None:
-                        extra_payloads.append(ev)
             for ek in ("system_message", "response_schema"):
-                if (kv := kwargs.get(ek)) is not None:
-                    extra_payloads.append(kv)
+                if kwargs.get(ek) is not None:
+                    continue
+                chosen = None
+                for eff in eff_cfgs:
+                    if (ev := getattr(eff, ek, None)) is not None:
+                        chosen = ev
+                if chosen is not None:
+                    extra_payloads.append(chosen)
             est_in = _estimate_inspect_state_input_tokens(
                 state,
                 kwargs,
