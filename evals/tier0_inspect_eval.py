@@ -2173,16 +2173,9 @@ def build_optional_live_api_solver(
             expected_base_url=v1_base_url,
             expected_key_env_var=key_env_var,
         )
-    elif single_shot:
-        gen_solver = _guarded_live_generate(
-            generate(tool_calls="none", **gen_kwargs),
-            expected_base_url=v1_base_url,
-            expected_key_env_var=key_env_var,
-            initial_kwargs=gen_kwargs,
-        )
     else:
         gen_solver = _guarded_live_generate(
-            generate(**gen_kwargs),
+            generate(tool_calls="none", **gen_kwargs),
             expected_base_url=v1_base_url,
             expected_key_env_var=key_env_var,
             initial_kwargs=gen_kwargs,

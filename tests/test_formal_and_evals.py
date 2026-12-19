@@ -511,6 +511,32 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
         asyncio.run(
             cast(Any, tie._guarded_live_generate(_gen_eb))(SimpleNamespace(messages=[]), None)
         )
+    direct_calls: list[tuple[str, dict[str, Any]]] = []
+
+    async def _direct_fake_gen(state: Any, tool_calls: str = "none", **call_kwargs: Any) -> Any:
+        direct_calls.append((tool_calls, call_kwargs))
+        return state
+
+    monkeypatch.setenv("GEMINI_API_KEY", "test-placeholder-only")
+    direct_cfg = tie.build_optional_live_api_solver(
+        allow_live_api=True,
+        provider="google",
+        model="gemini-4-neon",
+        transport="direct",
+        env={"GEMINI_API_KEY": "test-placeholder-only"},
+    )
+    from inspect_ai.solver import TaskState as _TaskState
+
+    direct_st = _TaskState(
+        model=_im.ModelName("google/gemini-4-neon"),
+        sample_id="s1",
+        epoch=1,
+        input="hi",
+        messages=[],
+        metadata={"check_id": "risk_immutable"},
+    )
+    asyncio.run(direct_cfg["solver"][1](direct_st, _direct_fake_gen))
+    assert len(direct_calls) == 1 and direct_calls[0][0] == "none"
     (sg_tmp / "evals" / ".gitignore").write_text("gi_qs.py\n", encoding="utf-8")
     subprocess.run(["git", "init", "-q"], cwd=sg_tmp, check=True)  # noqa: S603,S607
     sg_cases = {
