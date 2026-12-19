@@ -597,6 +597,9 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
     assert "absent(" not in refusal_expr
     assert "otelcol_processor_memory_limiter_refused_log_records_total" in refusal_expr
     assert "otelcol_processor_memory_limiter_refused_metric_points_total" in refusal_expr
+    assert "otelcol_receiver_refused_spans_total" in refusal_expr
+    assert "otelcol_processor_memory_limiter_refused_spans_total" in refusal_expr
+    assert "offset 5m" in refusal_expr
     assert "absent(otelcol_process_memory_rss" in str(
         rules_by_alert["Tier0OtelCollectorTelemetryMissing"]["expr"]
     )
@@ -609,8 +612,6 @@ def test_otel_collector_prometheus_pipeline_and_risk_kernel_sha256() -> None:
 
     prom_cfg = yaml.safe_load((REPO_ROOT / "docker" / "prometheus.yml").read_text(encoding="utf-8"))
     for job in prom_cfg.get("scrape_configs", []):
-        metrics_path = str(job.get("metrics_path", ""))
         for sc in job.get("static_configs", []):
             for tgt in sc.get("targets", []):
                 assert ":20128" not in str(tgt), (job, tgt)
-                assert not (":20128" in str(tgt) and "/metrics" in metrics_path)

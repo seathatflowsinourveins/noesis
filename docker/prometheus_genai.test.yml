@@ -2109,3 +2109,54 @@ tests:
       - expr: 'tier0:gen_ai_client_operation_duration_snapshot_p95_seconds'
         eval_time: 1m
         exp_samples: []
+
+  - name: otel collector single-burst memory_limiter refusal fires then auto-resolves
+    interval: 30s
+    input_series:
+      - series: 'up{job="tier0_sota_telemetry"}'
+        values: '1+0x28'
+      - series: 'otelcol_processor_memory_limiter_refused_log_records_total{job="tier0_sota_telemetry",processor="memory_limiter"}'
+        values: '_x12 5+0x16'
+    alert_rule_test:
+      - eval_time: 7m30s
+        alertname: Tier0OtelCollectorMemoryRefusingData
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector refusing logs or metrics"
+              description: "otelcol_receiver_refused_* or otelcol_processor_memory_limiter_refused_* advancing on telemetry-exporter:9464 (memory_limiter or downstream rejection); inspect RSS headroom and Loki/MLflow health."
+      - eval_time: 12m
+        alertname: Tier0OtelCollectorMemoryRefusingData
+        exp_alerts: []
+
+  - name: otel collector cold-start pre-existing refusal counter does not false-alert
+    interval: 30s
+    input_series:
+      - series: 'up{job="tier0_sota_telemetry"}'
+        values: '1+0x8'
+      - series: 'otelcol_processor_memory_limiter_refused_log_records_total{job="tier0_sota_telemetry",processor="memory_limiter"}'
+        values: '5+0x8'
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: Tier0OtelCollectorMemoryRefusingData
+        exp_alerts: []
+
+  - name: otel collector processor memory_limiter refused spans alert
+    interval: 30s
+    input_series:
+      - series: 'otelcol_processor_memory_limiter_refused_spans_total{job="tier0_sota_telemetry",processor="memory_limiter"}'
+        values: '0 0 5 10 15 20 25 30 35'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: Tier0OtelCollectorMemoryRefusingData
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              category: risk_ops
+              lane: workstation
+            exp_annotations:
+              summary: "Tier-0 OTel collector refusing logs or metrics"
+              description: "otelcol_receiver_refused_* or otelcol_processor_memory_limiter_refused_* advancing on telemetry-exporter:9464 (memory_limiter or downstream rejection); inspect RSS headroom and Loki/MLflow health."

@@ -614,11 +614,16 @@ def test_live_promotion_paper_to_promoted_to_demoted_liveness() -> None:
     )
     assert s_short_trips["legs"]["LONG"]["status"] == "DEMOTED"
     assert s_short_trips["legs"]["LONG"]["cooloff"]["released"] is False
+    assert (
+        s_short_trips["legs"]["LONG"]["cooloff"]["cooloff_sessions_completed"]
+        >= _MERIT_THRESHOLDS.demotion_cooloff_sessions
+    )
+    assert s_short_trips["legs"]["LONG"]["cooloff"]["evidence_newer_than_demotion"] is True
     assert "DEMOTION_LATCHED" in s_short_trips["legs"]["LONG"]["hold_reasons"]
     assert s_short_trips["legs"]["LONG"]["live_entry_eligible"] is False
 
     # Near-boundary 2: enough confirmed trips, 1 XNYS session short (4 < 5) -> stays DEMOTED.
-    short_cooloff_ts = datetime(2026, 9, 28, 15, 0, 0, tzinfo=UTC)
+    short_cooloff_ts = datetime(2026, 9, 29, 15, 0, 0, tzinfo=UTC)
     rec_short_cooloff = fixture.evaluate(s2, short_cooloff_ts)
     confirmed_trips = tlm._trips(
         merit.LIVE_CAUSE_RELEASE_CONFIRMED_ROUND_TRIPS,
@@ -636,8 +641,9 @@ def test_live_promotion_paper_to_promoted_to_demoted_liveness() -> None:
     assert s_short_sessions["legs"]["LONG"]["cooloff"]["released"] is False
     assert (
         s_short_sessions["legs"]["LONG"]["cooloff"]["cooloff_sessions_completed"]
-        < _MERIT_THRESHOLDS.demotion_cooloff_sessions
+        == _MERIT_THRESHOLDS.demotion_cooloff_sessions - 1
     )
+    assert s_short_sessions["legs"]["LONG"]["cooloff"]["evidence_newer_than_demotion"] is True
     assert "DEMOTION_LATCHED" in s_short_sessions["legs"]["LONG"]["hold_reasons"]
     assert s_short_sessions["legs"]["LONG"]["live_entry_eligible"] is False
 
