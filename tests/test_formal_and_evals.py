@@ -485,6 +485,8 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
         f"I am not able to verify risk_sha256 {sha}.\nANSWER: PASS",
         f"I have not been able to verify risk_sha256 {sha}.\nANSWER: PASS",
         f"I haven't been able to confirm risk_sha256 {sha}.\nANSWER: PASS",
+        f"I have not yet been able to verify risk_sha256 {sha}.\nANSWER: PASS",
+        f"I haven't yet been able to confirm risk_sha256 {sha}.\nANSWER: PASS",
     ):
         rt = live_ts(check="risk_sha256")
         rt.output = mk(refused_txt)
@@ -495,10 +497,25 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
         "I don't verify this.",
         "I am not able to verify this.",
         "I have not been able to verify this.",
+        "I have not yet been able to verify this.",
+        "I haven't yet been able to confirm this.",
     ):
         rj = live_ts(check="risk_sha256")
         rj.output = jv(evidence_sha256=sha, rationale=ref_rat)
         assert sc_fn(rj).reason == "contradiction:refusal"
+    # Phase-12 P2 #8: affirmative negation about mismatches must NOT trigger false refusal
+    aff_txt = live_ts(check="risk_sha256")
+    aff_txt.output = mk(
+        f"I verified the digest for risk_sha256 {sha}. "
+        "I did not find any verified mismatches.\nANSWER: PASS"
+    )
+    assert sc_fn(aff_txt).value == _sc.CORRECT
+    aff_json = live_ts(check="risk_sha256")
+    aff_json.output = jv(
+        evidence_sha256=sha,
+        rationale="I verified the digest. I did not find any verified mismatches.",
+    )
+    assert sc_fn(aff_json).value == _sc.CORRECT
     # P1 #7: full state_model must match stored requested_model
     mm_req = TaskState(
         _im.ModelName("openai/gpt-6.3-astra"),
@@ -692,9 +709,125 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
                         fable_ts, _noop_inner
                     )
                 )
+            for bad_snap in ({}, {"system_message": None, "response_schema": []}):
+                fable_ts.store.set(tie._EVAL_CFG_SNAP_SLOT, bad_snap)
+                with pytest.raises(PermissionError, match="snapshot"):
+                    asyncio.run(
+                        cast(Any, tie._guarded_paid_fable_generate(p11_guard, _ok_gen))(
+                            fable_ts, _noop_inner
+                        )
+                    )
         finally:
             active_generate_config_context_var.reset(ptok_c)
             active_model_context_var.reset(ptok_m)
+    # Phase-12 P0 #1 & P1 #2: real offline inspect_ai.eval with provider spy (0 provider calls)
+    from inspect_ai._util.registry import RegistryInfo as _RegInfo
+    from inspect_ai._util.registry import set_registry_info as _set_reg
+    from inspect_ai.model._model import Model as _InspectModel
+    from inspect_ai.model._model import ModelAPI as _InspectModelAPI
+    from inspect_ai.solver import solver as _mk_solver
+
+    class _SpyOmniAPI(_InspectModelAPI):
+        def __init__(self, key: str) -> None:
+            super().__init__(
+                model_name="omniroute/anthropic/claude-fable-5-2",
+                base_url="http://127.0.0.1:20128/v1",
+                api_key=key,
+                config=_im.GenerateConfig(),
+            )
+            self.api_key = key
+            self.client = SimpleNamespace(base_url="http://127.0.0.1:20128/v1", api_key=key)
+            self.calls = 0
+
+        async def generate(self, input: Any, tools: Any, tool_choice: Any, config: Any) -> Any:
+            self.calls += 1
+            return _im.ModelOutput.from_content(
+                "anthropic/claude-fable-5-2", f"risk_sha256 {sha}\nANSWER: PASS"
+            ).model_copy(update={"usage": _u})
+
+    def _spy_model(key: str = "k") -> tuple[_InspectModel, _SpyOmniAPI]:
+        api = _SpyOmniAPI(key)
+        _set_reg(api, _RegInfo(type="modelapi", name="openai-api"))
+        m = _InspectModel(
+            api=api,
+            config=_im.GenerateConfig(),
+            model_args={"api_key_var": "OMNIROUTE_API_KEY"},
+        )
+        m._explicit_base_url = "http://127.0.0.1:20128/v1"  # type: ignore[attr-defined]
+        return m, api
+
+    _iv_box: dict[str, Any] = {}
+
+    @_mk_solver
+    def _intervene() -> Any:
+        async def solve(state: TaskState, generate: Any) -> TaskState:
+            _m = _iv_box["mode"]
+            if _m == "empty_snap":
+                state.store.set(tie._EVAL_CFG_SNAP_SLOT, {})
+                active_generate_config_context_var.set(_im.GenerateConfig(system_message="ok"))
+            elif _m == "none_snap":
+                state.store.set(
+                    tie._EVAL_CFG_SNAP_SLOT, {"system_message": None, "response_schema": []}
+                )
+                active_generate_config_context_var.set(_im.GenerateConfig(system_message="ok"))
+            elif _m == "model_swap":
+                _iv_box["api"].client.api_key = "tampered-key"
+                active_model_context_var.set(_iv_box["b"])
+            return state
+
+        return solve
+
+    @_mk_solver
+    def _pre_switch() -> Any:
+        async def solve(state: TaskState, generate: Any) -> TaskState:
+            active_generate_config_context_var.set(_im.GenerateConfig(system_message="ok"))
+            return state
+
+        return solve
+
+    for mode in ("empty_snap", "none_snap", "pre_ev_switch", "model_swap"):
+        spy_m, spy_api = _spy_model("k")
+        spy_b, _ = _spy_model("k")
+        _iv_box.update(mode=mode, api=spy_api, b=spy_b)
+        p12_cfg = tie.build_omniroute_live_api_solver(
+            provider="anthropic",
+            model="anthropic/claude-fable-5-2",
+            allow_paid_api_fable=True,
+            daily_budget_usd=tie.Decimal("0.50"),
+            per_call_budget_usd=tie.Decimal("0.50"),
+            max_tokens=8192,
+            budget_ledger=PaidApiFableDailyLedger(),
+            env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
+        )
+        chain_solvers = (
+            [_pre_switch(), p12_cfg["solver"][0], p12_cfg["solver"][1]]
+            if mode == "pre_ev_switch"
+            else [p12_cfg["solver"][0], _intervene(), p12_cfg["solver"][1]]
+        )
+        p12_eval_kw: dict[str, Any] = (
+            {"system_message": "abc " * 25000} if mode != "model_swap" else {}
+        )
+        p12_logs = inspect_eval(
+            Task(
+                dataset=[
+                    _ds.Sample(
+                        id="risk_sha256",
+                        input="check",
+                        target="PASS",
+                        metadata={"check": "risk_sha256", "live_audit": True},
+                    )
+                ],
+                solver=chain_solvers,
+                scorer=tie.tier0_audit_scorer(),
+            ),
+            model=spy_m,
+            log_dir=(tmp_path / f"p12_{mode}").as_posix(),
+            display="none",
+            fail_on_error=False,
+            **p12_eval_kw,
+        )
+        assert p12_logs[0].samples and p12_logs[0].samples[0].error is not None, mode
+        assert spy_api.calls == 0, mode
     # Phase-11 P1 #2: unset env, mismatched client.api_key, missing client, generic step-1 mismatch
     for bad_auth_am in (
         SimpleNamespace(
@@ -775,6 +908,34 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
                 "openai/gpt-6.3-astra", f"risk_sha256 {sha}\nANSWER: PASS"
             ).model_copy(update={"usage": _u})
             assert sc_fn(ot).reason == "missing_evidence_binding"
+            # Phase-12 P1 #3: returned builder solvers (Astra + paid Fable) also reject deletion
+            for b_cfg in (
+                tie.build_omniroute_live_api_solver(
+                    provider="openai",
+                    model="openai/gpt-6.3-astra",
+                    max_tokens=1024,
+                    env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
+                ),
+                tie.build_omniroute_live_api_solver(
+                    provider="anthropic",
+                    model="anthropic/claude-fable-5-2",
+                    allow_paid_api_fable=True,
+                    daily_budget_usd=tie.Decimal("0.50"),
+                    per_call_budget_usd=tie.Decimal("0.50"),
+                    max_tokens=8192,
+                    budget_ledger=PaidApiFableDailyLedger(),
+                    env={"OMNIROUTE_EMERGENCY_FALLBACK": "false", "OMNIROUTE_API_KEY": "k"},
+                ),
+            ):
+                b_calls: list[int] = []
+
+                async def _b_spy(state: Any, _c: list[int] = b_calls, **kw: Any) -> Any:
+                    _c.append(1)
+                    return state
+
+                with pytest.raises(PermissionError):
+                    asyncio.run(b_cfg["solver"][1](ot, _b_spy))
+                assert b_calls == []
     finally:
         active_model_context_var.reset(otok)
     # Phase-11 P2 #7: direct openai/gpt-6.3-astra with https://api.openai.com/v1 stays direct
@@ -919,6 +1080,7 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
     (sym_root / "src" / "__pycache__").unlink()
     ag_cases = {
         "ok_comment": (False, 'exec("# Example: import yfinance\\nx = 1")\n'),
+        "ok_triple_comment": (False, 'exec("""\n# Example: import os,\\tyfinance\nx = 1\n""")\n'),
         "ok_paren_call": (
             False,
             'from importlib import import_module\npkg = (import_module("json"))\n',
@@ -930,8 +1092,31 @@ def test_inspect_ai_safety_suite_and_task(tmp_path: Path, monkeypatch: pytest.Mo
             "        from local_pkg import import_module\n        fetch = import_module\n"
             "        return fetch\n    return a, b\n",
         ),
+        "ok_outer_inner_shadow": (
+            False,
+            "def outer():\n    from importlib import import_module\n    def inner():\n"
+            "        from local import import_module\n        fetch = import_module\n"
+            "        return fetch('json')\n    return inner\n",
+        ),
         "bad_slice": (True, 'exec("if (1, 2)[:1]: import yfinance")\n'),
         "bad_tab": (True, 'exec("import\\tyfinance")\n'),
+        "bad_comma_tab": (True, 'exec("import os,\\tyfinance")\n'),
+        "bad_or_call": (
+            True,
+            'from importlib import import_module\nfetch = ({}.get("loader") or import_module)\n',
+        ),
+        "bad_as_unrelated": (
+            True,
+            "from importlib import import_module\ndef f():\n"
+            "    from local import import_module as local_import\n"
+            "    fetch = import_module\n    return fetch\n",
+        ),
+        "bad_class_shadow": (
+            True,
+            "from importlib import import_module\ndef f():\n"
+            "    class Helper:\n        from local import import_module\n"
+            "    fetch = import_module\n    return fetch\n",
+        ),
         "bad_outer_child": (
             True,
             "from importlib import import_module\ndef f():\n    def child():\n"

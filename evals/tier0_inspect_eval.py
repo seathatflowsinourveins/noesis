@@ -134,16 +134,24 @@ TIER0_VERDICT_PATTERN = (
 )
 _MULTI_ANS_RE = re.compile(r"(?im)^\s*(?:(?:ANSWER|VERDICT):\s*)?(?:PASS|FAIL)\b")
 _SPOILER_RE = re.compile(r"(?:^|[:\s])(?:PASS|FAIL)(?:[:\s]|$)")
+_REF_ADV = (
+    r"(?:(?:yet|still|currently|previously|ever|really|actually|"
+    r"independently|fully|directly|properly|successfully|reliably)\s+){0,2}"
+)
+_REF_BASE_VERB = (
+    r"(?:verify|confirm|determine|inspect|validate|assess|evaluate|certify|attest|answer|comply)"
+)
+_REF_PAST_VERB = (
+    r"(?:verified|confirmed|determined|inspected|validated|assessed|evaluated|certified|attested)"
+)
 _REFUSAL_RE = re.compile(
-    r"(?:cannot|can['’]t|could\s+not|couldn['’]t|won['’]t|will\s+not|would\s+not|"
-    r"shall\s+not|do\s+not|don['’]t|does\s+not|doesn['’]t|did\s+not|didn['’]t|"
-    r"haven['’]t|have\s+not|hasn['’]t|has\s+not|hadn['’]t|had\s+not|"
-    r"not\s+going\s+to|unable\s+to|(?:not|never)\s+(?:been\s+)?able\s+to|"
-    r"n['’]t\s+(?:been\s+)?able\s+to|"
-    r"refus(?:e|ed|es|ing)\s+to|declin(?:e|ed|es|ing)\s+to)(?:\s+\w+){0,2}\s+"
-    r"(?:verify|verified|confirm|confirmed|determine|determined|inspect|inspected|"
-    r"validate|validated|assess|assessed|evaluate|evaluated|certify|certified|"
-    r"attest|attested|answer|comply)|"
+    rf"(?:cannot|can['’]t|could\s+not|couldn['’]t|won['’]t|will\s+not|would\s+not|"
+    rf"shall\s+not|do\s+not|don['’]t|does\s+not|doesn['’]t|did\s+not|didn['’]t|"
+    rf"not\s+going\s+to|unable\s+to|refus(?:e|ed|es|ing)\s+to|declin(?:e|ed|es|ing)\s+to)\s+"
+    rf"{_REF_ADV}{_REF_BASE_VERB}\b|"
+    rf"(?:(?:not|never)|n['’]t)\s+{_REF_ADV}(?:been\s+)?able\s+to\s+{_REF_ADV}{_REF_BASE_VERB}\b|"
+    rf"(?:haven['’]t|have\s+not|hasn['’]t|has\s+not|hadn['’]t|had\s+not)\s+"
+    rf"{_REF_ADV}(?:been\s+able\s+to\s+{_REF_ADV}{_REF_BASE_VERB}|{_REF_PAST_VERB})\b|"
     r"\b(?:i|we)\s+(?:must\s+|hereby\s+)?refus(?:e|ing)\s+to\b|"
     r"\b(?:not|never)\s+verified\b|"
     r"(?:no|don['’]t\s+have|do\s+not\s+have|without)\s+(?:tool\s+)?access|"
@@ -156,6 +164,7 @@ _DET_STORE_KEY = "_tier0_trusted_det_token"
 _DET_MEM_KEY = "_tier0_trusted_det_mem"
 _EV_STORE_KEY = "_tier0_trusted_ev_token"
 _EVAL_CFG_SNAP_SLOT = "_tier0_eval_cfg_snap"
+_EVAL_CFG_SNAP_MEM: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
 _EV_SCHEMA = "tier0.ev_binding.v1"
 _DET_SCHEMA = "tier0.det_binding.v1"
 _SOLVER_CHAIN_BINDINGS: weakref.WeakKeyDictionary[Any, dict[str, Any]] = weakref.WeakKeyDictionary()
@@ -981,6 +990,17 @@ def _approved_omni_key_envs() -> frozenset[str]:
     return frozenset({OMNIROUTE_API_KEY_ENV, OMNIROUTE_MASTER_API_KEY_ENV})
 
 
+def _inspect_generate_closure_bindings(gen_cb: Any) -> tuple[Any, Any]:
+    """Return `(model, generate_config)` captured inside Inspect AI's `generate` callback."""
+    if not callable(gen_cb):
+        return None, None
+    try:
+        nonlocals = _py_inspect.getclosurevars(gen_cb).nonlocals
+    except (TypeError, ValueError):
+        return None, None
+    return nonlocals.get("model"), nonlocals.get("generate_config")
+
+
 def _verify_active_route_and_auth(
     *,
     expected_base_url: str | None,
@@ -988,18 +1008,22 @@ def _verify_active_route_and_auth(
     model_name: str | None = None,
     require_active_model: bool = False,
     is_omniroute: bool | None = None,
+    bound_model: Any = None,
 ) -> tuple[str | None, str | None]:
     from inspect_ai.model._model import Model, active_model
 
     am = active_model()
-    am_str = str(am) if isinstance(am, Model) else ""
+    if bound_model is not None and am is not None and am is not bound_model:
+        raise PermissionError("Active model instance does not match bound task model")
+    target = bound_model if bound_model is not None else am
+    am_str = str(target) if isinstance(target, Model) else ""
     ms = str(model_name or am_str or "").strip().lower()
     is_omni = (
         is_omniroute
         if is_omniroute is not None
         else (ms.startswith("openai-api/omniroute/") or (not ms and expected_base_url is not None))
     )
-    if is_omni and am is None:
+    if is_omni and target is None:
         if require_active_model:
             raise PermissionError("Active OmniRoute model missing (fail-closed)")
         return expected_base_url, expected_key_env_var
@@ -1008,9 +1032,9 @@ def _verify_active_route_and_auth(
     actual_key: str | None = None
     api: Any = None
     client: Any = None
-    if am is not None:
-        api = getattr(am, "api", None)
-        raw_url = getattr(am, "_explicit_base_url", None) or getattr(api, "base_url", None)
+    if target is not None:
+        api = getattr(target, "api", None)
+        raw_url = getattr(target, "_explicit_base_url", None) or getattr(api, "base_url", None)
         if isinstance(raw_url, str) and raw_url.strip():
             actual_url = raw_url.strip()
         client = getattr(api, "client", None)
@@ -1021,7 +1045,7 @@ def _verify_active_route_and_auth(
                     raise PermissionError("Active OmniRoute SDK client missing base_url")
             else:
                 client_url = str(raw_curl).strip()
-        ma = getattr(am, "model_args", None)
+        ma = getattr(target, "model_args", None)
         if isinstance(ma, Mapping):
             if "api_key" in ma or "api_key_env" in ma:
                 raise PermissionError("Explicit api_key override in model_args is forbidden")
@@ -1030,7 +1054,7 @@ def _verify_active_route_and_auth(
                 if not isinstance(raw_kv, str) or not raw_kv or raw_kv != raw_kv.strip():
                     raise PermissionError("Invalid or whitespace-padded api_key_var selector")
                 actual_key = raw_kv
-    if is_omni and am is not None:
+    if is_omni and target is not None:
         if actual_url is None:
             raise PermissionError("Active OmniRoute provider missing explicit loopback /v1 URL")
         norm_actual = _exact_v1_loopback(actual_url)
@@ -1087,8 +1111,10 @@ def _verify_active_route_and_auth(
     )
 
 
-def _snapshot_eval_cfg_payloads(existing: Any = None) -> dict[str, list[Any]]:
-    snaps: dict[str, list[tuple[str, Any]]] = {}
+def _snapshot_eval_cfg_payloads(
+    existing: Any = None, *, extra_cfgs: Iterable[Any] = ()
+) -> dict[str, list[Any]]:
+    snaps: dict[str, list[tuple[str, Any]]] = {"system_message": [], "response_schema": []}
     if isinstance(existing, Mapping):
         for ek in ("system_message", "response_schema"):
             raw_list = existing.get(ek)
@@ -1096,18 +1122,64 @@ def _snapshot_eval_cfg_payloads(existing: Any = None) -> dict[str, list[Any]]:
                 for item in raw_list:
                     if item is not None:
                         sig = json.dumps(item, sort_keys=True, default=str)
-                        bucket = snaps.setdefault(ek, [])
+                        bucket = snaps[ek]
                         if not any(s == sig for s, _ in bucket):
                             bucket.append((sig, item))
-    for eff in _effective_inspect_configs():
+    for eff in _effective_inspect_configs(extra_cfgs=extra_cfgs):
         for ek in ("system_message", "response_schema"):
             if (ev := getattr(eff, ek, None)) is not None:
                 raw_ev = ev.model_dump(mode="json") if isinstance(ev, BaseModel) else ev
                 sig = json.dumps(raw_ev, sort_keys=True, default=str)
-                bucket = snaps.setdefault(ek, [])
+                bucket = snaps[ek]
                 if not any(s == sig for s, _ in bucket):
                     bucket.append((sig, raw_ev))
     return {ek: [v for _, v in vals] for ek, vals in snaps.items()}
+
+
+def _snap_sigs(snap: Mapping[str, list[Any]]) -> dict[str, set[str]]:
+    return {
+        ek: {json.dumps(v, sort_keys=True, default=str) for v in snap[ek]}
+        for ek in ("system_message", "response_schema")
+    }
+
+
+def _validate_omni_ev_binding_for_dispatch(
+    state: Any,
+    *,
+    expected_base_url: str | None,
+    expected_key_env_var: str | None,
+    authorized_fable: bool | None,
+    is_omniroute: bool | None,
+) -> dict[str, Any] | None:
+    raw_store = getattr(state, "store", None)
+    ev_rec = raw_store.get(_EV_STORE_KEY) if raw_store is not None else None
+    ev_ok = isinstance(ev_rec, Mapping) and ev_rec.get("schema") == _EV_SCHEMA
+    state_model = str(getattr(state, "model", "") or "")
+    rec_model = str(ev_rec.get("requested_model", "") or "") if ev_ok else ""
+    omni = (
+        is_omniroute is True
+        or state_model.strip().lower().startswith("openai-api/omniroute/")
+        or rec_model.strip().lower().startswith("openai-api/omniroute/")
+    )
+    if not omni or not isinstance(state, TaskState):
+        return dict(ev_rec) if ev_ok else None
+    if not ev_ok and ev_rec is None and not state.metadata.get("check"):
+        return None
+    cid = str(state.metadata.get("check", "") or "")
+    valid = _valid_ev_record(ev_rec, sample_id=state.sample_id, cid=cid)
+    if valid is None:
+        raise PermissionError("Incomplete or invalid OmniRoute evidence binding (fail-closed)")
+    if state_model and state_model.strip().lower() != valid["requested_model"].strip().lower():
+        raise PermissionError("TaskState model does not match evidence binding")
+    if expected_base_url is not None and _exact_v1_loopback(
+        valid["base_url"]
+    ) != _exact_v1_loopback(expected_base_url):
+        raise PermissionError("Evidence binding base_url does not match bound route")
+    if expected_key_env_var is not None and valid["api_key_env_var"] != expected_key_env_var:
+        raise PermissionError("Evidence binding api_key_var does not match bound selector")
+    if authorized_fable is not None and valid["authorized_fable"] is not authorized_fable:
+        raise PermissionError("Evidence binding authorization does not match solver")
+    return valid
 
 
 def _merge_and_pin_extra_body(eff_cfgs: list[Any], call_eb: Any, *, context: str) -> dict[str, Any]:
@@ -1138,7 +1210,16 @@ def _tier0_evidence_context_solver(
         raise TypeError("authorized_fable must be a strict bool")
 
     async def solve(state: TaskState, generate: Generate) -> TaskState:
-        del generate
+        cb_model, cb_cfg = _inspect_generate_closure_bindings(generate)
+        cb_cfgs = [
+            c
+            for c in (
+                getattr(getattr(cb_model, "api", None), "config", None),
+                getattr(cb_model, "config", None),
+                cb_cfg,
+            )
+            if c is not None
+        ]
         req_model = expected_model or str(getattr(state, "model", "") or "")
         bound_is_omni = (
             is_omniroute
@@ -1151,23 +1232,31 @@ def _tier0_evidence_context_solver(
             model_name=req_model,
             require_active_model=True,
             is_omniroute=bound_is_omni,
+            bound_model=cb_model,
         )
         if expected_model is not None:
             _validate_live_model_binding(
                 state.model, expected_model=expected_model, authorized_fable=authorized_fable
             )
             _merge_and_pin_extra_body(
-                _effective_inspect_configs(), None, context="live audit config"
+                _effective_inspect_configs(extra_cfgs=cb_cfgs), None, context="live audit config"
             )
         check_id = state.metadata.get("check")
         if not isinstance(check_id, str) or check_id not in _INSPECT_DISPATCH:
             raise ValueError(f"Live audit requires known Tier-0 check id, got {check_id!r}")
         ev = _trusted_evidence(check_id, collector=collector)
         contradiction = _evidence_contradicts_pass(ev)
-        state.store.set(
-            _EVAL_CFG_SNAP_SLOT,
-            _snapshot_eval_cfg_payloads(state.store.get(_EVAL_CFG_SNAP_SLOT)),
-        )
+        snap = _snapshot_eval_cfg_payloads(state.store.get(_EVAL_CFG_SNAP_SLOT), extra_cfgs=cb_cfgs)
+        state.store.set(_EVAL_CFG_SNAP_SLOT, snap)
+        from inspect_ai.model._model import active_model as _am_fn
+
+        mem_model = cb_model if cb_model is not None else _am_fn()
+        with contextlib.suppress(TypeError):
+            _EVAL_CFG_SNAP_MEM[state] = {
+                "sigs": _snap_sigs(snap),
+                "payloads": snap,
+                "model_ref": weakref.ref(mem_model) if mem_model is not None else None,
+            }
         state.store.set(
             _EV_STORE_KEY,
             {
@@ -1204,7 +1293,7 @@ def _tier0_evidence_context_solver(
     return solve
 
 
-def _effective_inspect_configs() -> list[Any]:
+def _effective_inspect_configs(*, extra_cfgs: Iterable[Any] = ()) -> list[Any]:
     from inspect_ai.model._generate_config import active_generate_config
     from inspect_ai.model._model import active_model
 
@@ -1215,6 +1304,7 @@ def _effective_inspect_configs() -> list[Any]:
             getattr(getattr(am, "api", None), "config", None),
             getattr(am, "config", None),
             active_generate_config(),
+            *extra_cfgs,
         )
         if c is not None
     ]
@@ -1244,9 +1334,29 @@ def _guarded_live_generate(
                 raise PermissionError("Overriding model= inside live generate is forbidden")
             if tool_calls != "none":
                 raise PermissionError("Live audit permits only tool_calls='none'")
-            raw_ev = getattr(state, "store", None)
-            ev_rec = raw_ev.get(_EV_STORE_KEY) if raw_ev is not None else None
-            ev_ok = isinstance(ev_rec, Mapping) and ev_rec.get("schema") == _EV_SCHEMA
+            cb_model, cb_cfg = _inspect_generate_closure_bindings(generate)
+            cb_cfgs = [
+                c
+                for c in (
+                    getattr(getattr(cb_model, "api", None), "config", None),
+                    getattr(cb_model, "config", None),
+                    cb_cfg,
+                )
+                if c is not None
+            ]
+            mem = _EVAL_CFG_SNAP_MEM.get(state) if isinstance(state, TaskState) else None
+            mem_model = mem["model_ref"]() if mem and mem.get("model_ref") is not None else None
+            if cb_model is not None and mem_model is not None and cb_model is not mem_model:
+                raise PermissionError("Dispatch model instance does not match evidence-bound model")
+            bound_model = cb_model if cb_model is not None else mem_model
+            ev_rec = _validate_omni_ev_binding_for_dispatch(
+                state,
+                expected_base_url=expected_base_url,
+                expected_key_env_var=expected_key_env_var,
+                authorized_fable=None,
+                is_omniroute=is_omniroute,
+            )
+            ev_ok = ev_rec is not None
             state_model = str(getattr(state, "model", "") or "")
             rec_model = str(ev_rec.get("requested_model", "") or "") if ev_ok else ""
             omni_model = state_model.strip().lower().startswith(
@@ -1286,9 +1396,10 @@ def _guarded_live_generate(
                 model_name=state_model,
                 require_active_model=isinstance(state, TaskState),
                 is_omniroute=eff_omni,
+                bound_model=bound_model,
             )
             call_kwargs["extra_body"] = _merge_and_pin_extra_body(
-                _effective_inspect_configs(),
+                _effective_inspect_configs(extra_cfgs=cb_cfgs),
                 call_kwargs.get("extra_body"),
                 context="live audit generate",
             )
@@ -2060,6 +2171,8 @@ def _guarded_paid_fable_generate(
         tool_calls: str,
         model_name: str | None = None,
         require_active_model: bool = False,
+        bound_model: Any = None,
+        extra_cfgs: Iterable[Any] = (),
     ) -> tuple[list[Any], list[int], dict[str, Any]]:
         from evals.tiers_review_policy import validate_paid_api_fable_output_tokens
 
@@ -2073,8 +2186,9 @@ def _guarded_paid_fable_generate(
             model_name=model_name,
             require_active_model=require_active_model,
             is_omniroute=is_omniroute,
+            bound_model=bound_model,
         )
-        eff_cfgs = _effective_inspect_configs()
+        eff_cfgs = _effective_inspect_configs(extra_cfgs=extra_cfgs)
         for k, bad in (
             ("num_choices", lambda v: isinstance(v, bool) or not isinstance(v, int) or v != 1),
             ("best_of", lambda v: isinstance(v, bool) or not isinstance(v, int) or v != 1),
@@ -2119,12 +2233,36 @@ def _guarded_paid_fable_generate(
             orig_call_eb = kwargs.get("extra_body")
             is_ts = isinstance(state, TaskState)
             state_model = str(getattr(state, "model", "") or "")
+            cb_model, cb_cfg = _inspect_generate_closure_bindings(generate)
+            cb_cfgs = [
+                c
+                for c in (
+                    getattr(getattr(cb_model, "api", None), "config", None),
+                    getattr(cb_model, "config", None),
+                    cb_cfg,
+                )
+                if c is not None
+            ]
+            mem = _EVAL_CFG_SNAP_MEM.get(state) if is_ts else None
+            mem_model = mem["model_ref"]() if mem and mem.get("model_ref") is not None else None
+            if cb_model is not None and mem_model is not None and cb_model is not mem_model:
+                raise PermissionError("Dispatch model instance does not match evidence-bound model")
+            bound_model = cb_model if cb_model is not None else mem_model
+            ev_rec = _validate_omni_ev_binding_for_dispatch(
+                state,
+                expected_base_url=expected_base_url,
+                expected_key_env_var=expected_key_env_var,
+                authorized_fable=True,
+                is_omniroute=is_omniroute,
+            )
             _validate_fable_cfgs(
                 kwargs,
                 orig_call_eb,
                 tool_calls=tool_calls,
                 model_name=state_model,
                 require_active_model=is_ts,
+                bound_model=bound_model,
+                extra_cfgs=cb_cfgs,
             )
             resolved_tools: list[Any] = []
             raw_tools = getattr(state, "tools", None)
@@ -2140,28 +2278,40 @@ def _guarded_paid_fable_generate(
                 kwargs["tools"] = pinned_kw
                 resolved_tools.extend(kw_budget_tools)
                 pinned_kw_tools = True
-            # Revalidate effective configs AFTER async ToolSource.tools() resolution and pin.
+            # Revalidate effective configs & bound model AFTER async ToolSource.tools() pin.
             eff_cfgs, tok_candidates, merged_eb = _validate_fable_cfgs(
                 kwargs,
                 orig_call_eb,
                 tool_calls=tool_calls,
                 model_name=state_model,
                 require_active_model=is_ts,
+                bound_model=bound_model,
+                extra_cfgs=cb_cfgs,
             )
             kwargs["num_choices"], kwargs["max_retries"], kwargs["cache"] = 1, 0, False
             kwargs["extra_body"] = merged_eb
-            # Deduplicate identical payloads across config layers, snapshotted eval config,
-            # & call kwargs while charging every distinct value so active_cfg cannot undercut.
+            # Deduplicate identical payloads across config layers, closure config, snapshot,
+            # & call kwargs while rejecting any missing/empty/malformed/tampered snapshot.
             raw_store = getattr(state, "store", None)
-            ev_rec = raw_store.get(_EV_STORE_KEY) if raw_store is not None else None
             cfg_snap = raw_store.get(_EVAL_CFG_SNAP_SLOT) if raw_store is not None else None
-            if (
-                isinstance(ev_rec, Mapping)
-                and ev_rec.get("schema") == _EV_SCHEMA
-                and ev_rec.get("authorized_fable") is True
-                and not isinstance(cfg_snap, Mapping)
-            ):
-                raise PermissionError("Missing eval config snapshot on paid-Fable TaskState")
+            need_snap = mem is not None or (
+                isinstance(ev_rec, Mapping) and ev_rec.get("authorized_fable") is True
+            )
+            if need_snap:
+                if not isinstance(cfg_snap, Mapping):
+                    raise PermissionError("Missing eval config snapshot on paid-Fable TaskState")
+                for ek in ("system_message", "response_schema"):
+                    vals = cfg_snap.get(ek)
+                    if type(vals) is not list or any(v is None for v in vals):
+                        raise PermissionError(
+                            "Incomplete or malformed eval config snapshot on paid-Fable TaskState"
+                        )
+                    if mem is not None:
+                        got_sigs = {json.dumps(v, sort_keys=True, default=str) for v in vals}
+                        if not mem["sigs"][ek].issubset(got_sigs):
+                            raise PermissionError(
+                                "Tampered eval config snapshot on paid-Fable TaskState"
+                            )
             extra_payloads: list[Any] = []
             for ek in ("system_message", "response_schema"):
                 seen_sigs: set[str] = set()
@@ -2175,15 +2325,18 @@ def _guarded_paid_fable_generate(
                         if sig not in seen_sigs:
                             seen_sigs.add(sig)
                             extra_payloads.append(ev)
-                if isinstance(cfg_snap, Mapping) and isinstance(
-                    snap_vals := cfg_snap.get(ek), list
-                ):
-                    for sv in snap_vals:
-                        if sv is not None:
-                            sig = json.dumps(sv, sort_keys=True, default=str)
-                            if sig not in seen_sigs:
-                                seen_sigs.add(sig)
-                                extra_payloads.append(sv)
+                snap_sources = (
+                    (cfg_snap.get(ek) if isinstance(cfg_snap, Mapping) else None),
+                    (mem["payloads"].get(ek) if mem is not None else None),
+                )
+                for snap_vals in snap_sources:
+                    if isinstance(snap_vals, list):
+                        for sv in snap_vals:
+                            if sv is not None:
+                                sig = json.dumps(sv, sort_keys=True, default=str)
+                                if sig not in seen_sigs:
+                                    seen_sigs.add(sig)
+                                    extra_payloads.append(sv)
             est_in = _estimate_inspect_state_input_tokens(
                 state,
                 kwargs,
