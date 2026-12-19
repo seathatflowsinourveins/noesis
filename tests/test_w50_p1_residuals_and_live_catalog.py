@@ -404,8 +404,20 @@ def test_gap_tv_1_and_tv_3_tv_console_executable_ports_and_env_overrides() -> No
         )
         assert sc.returncode == 0, sc.stdout + sc.stderr
 
-    # Astra P1-2: forbidden live broker/CDP ports and non-loopback FINOS URLs fail closed.
-    for bad_port in ("4001", "7496", "8796", "8798", "9223", "80", "70000", "01420", "bad"):
+    # Astra P1-2: forbidden live broker/CDP/retired ports and non-loopback FINOS URLs fail closed.
+    for bad_port in (
+        "4001",
+        "7496",
+        "8796",
+        "8798",
+        "9223",
+        "2719",
+        "12736",
+        "80",
+        "70000",
+        "01420",
+        "bad",
+    ):
         bad_env = {**os.environ, "TIER0_OPENBB_PORT": bad_port}
         bad_proc = subprocess.run(
             [str(TV_CONSOLE_SH), "portals"],
@@ -527,6 +539,13 @@ def test_gap_tv_4_display_alert_v1_validates_all_pine_templates_and_stays_non_ex
     assert hp_out[0]["trigger_price_decimal"] == "100.0000000000000001"
     assert hp_out[1]["trigger_price_decimal"] == "100.0000000000000002"
     assert hp_out[0]["display_alert_id"] != hp_out[1]["display_alert_id"]
+    dup_key_file = tmp_path / "dup_display.json"
+    dup_key_file.write_text(
+        '{"schema_version":"tier0.tv-display-alert.v1","order_eligible":true,"order_eligible":false}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="duplicate JSON key"):
+        bridge.main(["--validate-display-alert", str(dup_key_file)])
 
     # Astra P1-4 regression: distinct high-precision Decimals keep distinct IDs & lossless string.
     hp_a = bridge.validate_tv_display_alert_payload(

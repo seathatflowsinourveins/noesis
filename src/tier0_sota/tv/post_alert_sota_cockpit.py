@@ -275,6 +275,27 @@ class PineCompanionCockpitSummary(BaseModel):
     passes_v2_contract: bool = False
 
 
+def _validate_pine_display_messages(stripped: str) -> bool:
+    """Validate all 3 alertcondition JSON messages against strict TvDisplayAlertV1 contract."""
+    from tier0_sota.tv import bridge as _bridge
+
+    msgs = re.findall(
+        r'(?m)^\s*alertcondition\s*\([^\n]*?message\s*=\s*"((?:\\.|[^"\\])*)"', stripped
+    )
+    if len(msgs) != 3:
+        return False
+    for raw_esc in msgs:
+        rendered = (
+            raw_esc.replace('\\"', '"').replace("{{ticker}}", "SPY").replace("{{close}}", "100.0")
+        )
+        try:
+            doc = json.loads(rendered)
+            _bridge.validate_tv_display_alert_payload(doc)
+        except (ValueError, json.JSONDecodeError):
+            return False
+    return True
+
+
 def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionCockpitSummary:
     """Audit the live canonical #462 Pine companion via ``tv_indicator_layout_manifest``."""
     resolved = repo_root if repo_root is not None else Path(__file__).resolve().parents[3]
@@ -285,9 +306,11 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
     try:
         raw_src = companion_path.read_text(encoding="utf-8")
         stripped = _tv_layout._strip_pine_comments(raw_src)
-        raw_alert_calls = len(re.findall(r"(?m)(?<!\w)alert\s*\(", stripped))
+        code_no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', stripped)
+        raw_alert_calls = len(re.findall(r"(?m)(?<![\w.])alert\s*\(", code_no_strings))
+        display_msgs_ok = _validate_pine_display_messages(stripped)
         audit = _tv_layout.audit_pure_upstream_pine_script(companion_path, resolved)
-    except (OSError, ValueError, _tv_layout.UpstreamMapAdmissionError):
+    except (OSError, UnicodeDecodeError, ValueError, _tv_layout.UpstreamMapAdmissionError):
         return PineCompanionCockpitSummary()
     ta_pin = next(
         (imp for imp in audit.imports_found if imp.startswith("TradingView/ta/")),
@@ -298,6 +321,7 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
         and not audit.gated_upgrade_imports
         and ta_pin == "TradingView/ta/14"
         and raw_alert_calls == 0
+        and display_msgs_ok
     )
     return PineCompanionCockpitSummary(
         script_path=audit.script_path,
@@ -1133,7 +1157,7 @@ def build_tv_upstream_catalog_dfs(
         try:
             admitted_libs = _tv_layout.load_admitted_tv_libraries(resolved)
             umap_ok = True
-        except (OSError, _tv_layout.UpstreamMapAdmissionError):
+        except (OSError, UnicodeDecodeError, ValueError, _tv_layout.UpstreamMapAdmissionError):
             admitted_libs = frozenset()
 
     catalog_rows: list[dict[str, str]] = []
@@ -1144,51 +1168,60 @@ def build_tv_upstream_catalog_dfs(
                 row["status"] = "ADMITTED_IN_UPSTREAM_MAP"
             else:
                 row["status"] = "NOT_IN_UPSTREAM_MAP"
-                if not umap_ok:
-                    row["notes"] = "upstream-map.toml missing or unreadable"
+                row["notes"] = (
+                    "Not admitted in upstream-map.toml"
+                    if umap_ok
+                    else "upstream-map.toml missing or unreadable"
+                )
         catalog_rows.append(row)
 
+    _lib_pins: dict[str, tuple[str, str, str, str]] = {
+        "TradingView/ta": (
+            "TradingView/ta/14",
+            "v14 (2026-08-04, 57 exports)",
+            "v14",
+            "NOT_ADMITTED",
+        ),
+        "TradingView/RelativeValue": (
+            "TradingView/RelativeValue/3",
+            "v3 (2024-11-26, 3 exports)",
+            "v3",
+            "NOT_ADMITTED",
+        ),
+        "PineCoders/Time": ("PineCoders/Time/5", "v5 (ADMITTED_ACTIVE)", "v5", "NOT_ADMITTED"),
+    }
     diff_rows: list[dict[str, str]] = []
     for item in _TA14_UPGRADE_DIFF:
         row = dict(item)
         lib = row["library"]
-        if lib in {"TradingView/ta", "TradingView/RelativeValue", "PineCoders/Time"}:
+        if lib in _lib_pins:
+            req_id, active_pin, short_ver, fallback_pin = _lib_pins[lib]
             if not umap_ok:
-                row["current_pin"] = "UNAVAILABLE"
-                row["target_upgrade"] = "UNAVAILABLE"
-                row["migration_gate"] = "GATED_PENDING_UPSTREAM_MAP_BUMP"
-                row["verification_required"] = "upstream-map.toml missing or unreadable"
-            elif lib == "TradingView/ta":
-                if "TradingView/ta/14" in admitted_libs:
-                    row["current_pin"] = "v14 (2026-08-04, 57 exports)"
-                    row["target_upgrade"] = "v14 (ADMITTED_ACTIVE)"
-                    row["migration_gate"] = "ADMITTED_ACTIVE_ON_MAIN"
-                else:
-                    row["current_pin"] = (
-                        "v10 (2025-04-24, 47 exports)"
-                        if "TradingView/ta/10" in admitted_libs
-                        else "NOT_ADMITTED"
-                    )
-                    row["target_upgrade"] = "v14 (GATED)"
-                    row["migration_gate"] = "GATED_PENDING_UPSTREAM_MAP_BUMP"
-            elif lib == "TradingView/RelativeValue":
-                if "TradingView/RelativeValue/3" in admitted_libs:
-                    row["current_pin"] = "v3 (2024-11-26, 3 exports)"
-                    row["target_upgrade"] = "v3 (ADMITTED_ACTIVE)"
-                    row["migration_gate"] = "ADMITTED_ACTIVE_ON_MAIN"
-                else:
-                    row["current_pin"] = "NOT_ADMITTED"
-                    row["target_upgrade"] = "v3 (GATED)"
-                    row["migration_gate"] = "GATED_PENDING_UPSTREAM_MAP_BUMP"
-            elif lib == "PineCoders/Time":
-                if "PineCoders/Time/5" in admitted_libs:
-                    row["current_pin"] = "v5 (ADMITTED_ACTIVE)"
-                    row["target_upgrade"] = "v5 (ADMITTED_ACTIVE)"
-                    row["migration_gate"] = "ADMITTED_ACTIVE_ON_MAIN"
-                else:
-                    row["current_pin"] = "NOT_ADMITTED"
-                    row["target_upgrade"] = "v5 (GATED)"
-                    row["migration_gate"] = "GATED_PENDING_UPSTREAM_MAP_BUMP"
+                row.update(
+                    current_pin="UNAVAILABLE",
+                    target_upgrade="UNAVAILABLE",
+                    migration_gate="GATED_PENDING_UPSTREAM_MAP_BUMP",
+                    verification_required="upstream-map.toml missing or unreadable",
+                )
+            elif req_id in admitted_libs:
+                row.update(
+                    current_pin=active_pin,
+                    target_upgrade=f"{short_ver} (ADMITTED_ACTIVE)",
+                    migration_gate="ADMITTED_ACTIVE_ON_MAIN",
+                    verification_required="Admitted in upstream-map.toml",
+                )
+            else:
+                cur = (
+                    "v10 (2025-04-24, 47 exports)"
+                    if lib == "TradingView/ta" and "TradingView/ta/10" in admitted_libs
+                    else fallback_pin
+                )
+                row.update(
+                    current_pin=cur,
+                    target_upgrade=f"{short_ver} (GATED)",
+                    migration_gate="GATED_PENDING_UPSTREAM_MAP_BUMP",
+                    verification_required="Pending upstream-map.toml admission",
+                )
         diff_rows.append(row)
 
     return pl.DataFrame(catalog_rows), pl.DataFrame(diff_rows)

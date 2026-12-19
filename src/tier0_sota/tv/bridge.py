@@ -330,11 +330,33 @@ class TvAlertV1(BaseModel):
     session_order_presets: dict[str, dict[str, Any]] | None = None
     momentum_trigger_reason: dict[str, Any] | None = None
 
+    @field_validator("staged_at_utc", mode="after")
+    @classmethod
+    def _require_tz_aware_staged_at(cls, value: datetime | None) -> datetime | None:
+        if value is not None and (value.tzinfo is None or value.utcoffset() is None):
+            raise ValueError("staged_at_utc must be timezone-aware")
+        return value
+
+    @model_validator(mode="after")
+    def _enforce_off_hours_stop_limit_contract(self) -> TvAlertV1:
+        if self.session != "RTH" and (
+            self.order_type != "STOP_LIMIT" or self.limit_collar_bps <= 0
+        ):
+            raise ValueError(f"{self.session} requires STOP_LIMIT and limit_collar_bps > 0")
+        return self
+
     @field_serializer("trigger_price", "stop_price", "natr_pct", when_used="json")
-    def _serialize_decimal_as_json_number(self, v: Decimal) -> float:
+    def _serialize_decimal_as_json_number(self, v: Decimal, info: Any) -> float:
         out = float(v)
         if not math.isfinite(out):
             raise ValueError("Decimal wire field must serialize to a finite JSON number")
+        if Decimal(str(out)) != v:
+            raise ValueError(f"Decimal wire field {info.field_name} cannot round-trip as float")
+        if info.field_name == "natr_pct":
+            if not (0.0 < out <= 1.0):
+                raise ValueError("natr_pct must stay within (0, 1] as a JSON number")
+        elif not (0.0 < out < 1e9):
+            raise ValueError(f"{info.field_name} must stay within (0, 1e9) as a JSON number")
         return out
 
     @field_validator("qty", mode="before")
@@ -504,25 +526,13 @@ def is_tv_display_alert_payload(payload: Any) -> bool:
 
 
 def _format_decimal_exact(d: Decimal) -> str:
-    """Format a finite Decimal to canonical fixed-point text without context rounding."""
-    sign, digits, exp = d.as_tuple()
-    if not isinstance(exp, int):
+    """Format a finite Decimal to canonical fixed-point text trimming fractional trailing zeros."""
+    if not d.is_finite():
         raise ValueError(f"Decimal must be finite, got {d!r}")
-    digs = "".join(str(x) for x in digits).lstrip("0") or "0"
-    if digs == "0":
-        return "0"
-    if exp >= 0:
-        out = digs + ("0" * exp)
-    else:
-        split = len(digs) + exp
-        if split > 0:
-            int_part = digs[:split]
-            frac_part = digs[split:].rstrip("0")
-        else:
-            int_part = "0"
-            frac_part = (("0" * (-split)) + digs).rstrip("0")
-        out = f"{int_part}.{frac_part}" if frac_part else int_part
-    return f"-{out}" if sign else out
+    text = format(d, "f")
+    if "." in text:
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in {"", "-0"} else text
 
 
 def _resolve_now_ms(now_utc: datetime | None) -> int:
@@ -1193,15 +1203,8 @@ def persist_staged_preset_record(
         merged_contracts[aid] = contract
 
         # Commit durable DuckDB audit + Parquet snapshot BEFORE publishing active JSON ticket.
-        persist_tv_preset_duckdb(
-            _resolve_tv_audit_duckdb_path(staged_path),
-            preset,
-            source=source,
-            status=status,
-            input_form=contract["input_form"],
-        )
-        _atomic_write_json(
-            staged_path,
+        # Validate strict finite JSON serialization before any write (P1-3).
+        serialized_payload = json.dumps(
             {
                 "schema_version": "tier0.staged-tv-presets.v1",
                 "updated_at_utc": datetime.now(UTC).isoformat(),
@@ -1211,7 +1214,18 @@ def persist_staged_preset_record(
                 "presets": list(merged_presets.values()),
                 "preset_contracts_by_alert_id": merged_contracts,
             },
+            indent=2,
+            allow_nan=False,
         )
+        json.dumps(contract, sort_keys=True, allow_nan=False)
+        persist_tv_preset_duckdb(
+            _resolve_tv_audit_duckdb_path(staged_path),
+            preset,
+            source=source,
+            status=status,
+            input_form=contract["input_form"],
+        )
+        _atomic_write_json(staged_path, json.loads(serialized_payload))
     return contract
 
 
@@ -2451,6 +2465,7 @@ def validate_tv_alert_payload(
         observed_data_source=observed_data_source,
         observed_data_ts_utc_ms=observed_data_ts_utc_ms,
         now_ms=_resolve_now_ms(now_utc),
+        explicit_clock=now_utc is not None,
     )
 
 
@@ -2464,6 +2479,7 @@ def _validate_tv_alert_payload_at(
     observed_data_source: str | None = None,
     observed_data_ts_utc_ms: int | None = None,
     now_ms: int,
+    explicit_clock: bool = False,
 ) -> dict[str, Any]:
     """Core validator using one caller-pinned ``now_ms`` (avoids rollover drift under lock)."""
     if not isinstance(payload, Mapping):
@@ -2523,9 +2539,11 @@ def _validate_tv_alert_payload_at(
             raise ValueError(f"SELL preset rejected by watchlist borrow gate for {m.symbol}")
     if live_intake:
         _check_live_intake(m, vu, now_ms, prof, wl_entry, expected_source)
+    elif explicit_clock and m.ts_utc_ms > now_ms:
+        raise ValueError(f"Alert bar timestamp {m.ts_utc_ms} is later than replay clock {now_ms}")
 
     resolved_vp = m.venue_profile or _resolve_default_paper_venue_profile(vu)
-    trig_norm = Decimal(str(float(m.trigger_price)))
+    trig_norm = _format_decimal_exact(m.trigger_price)
     digest_src = (
         f"{m.symbol}:{m.ts_utc_ms}:{m.side}:{m.session}:{trig_norm}:{q_stop}:{m.trailing_schedule}"
     )
@@ -2716,6 +2734,17 @@ def _validate_tv_alert_payload_at(
     return staged
 
 
+def _check_overnight_bar_guard(preset: Mapping[str, Any]) -> None:
+    if preset["session"] == "OVERNIGHT":
+        close_ms = preset["ts_utc_ms"]
+        if close_ms % 60_000 != 0:
+            raise ValueError("Expected a confirmed whole-minute bar close")
+        close_session = _eng.classify_us_equity_session_et(close_ms * 1_000_000)
+        if close_session == "CLOSED":
+            raise ValueError("Cannot stage an OVERNIGHT bar while XNYS was closed")
+        _check_bar_start(close_ms, close_session)
+
+
 def stage_tv_alert_preset(
     payload: Mapping[str, Any],
     *,
@@ -2731,40 +2760,41 @@ def stage_tv_alert_preset(
     """Validate, prune stale/executed on live intake, deduplicate, and atomically stage preset."""
     if live_intake and now_utc is not None:
         raise ValueError("live_intake=True refuses injected replay clock now_utc; use wall clock")
-    wl_data = _load_watchlist_manifest(watchlist_path)
-    pre_preset = _validate_tv_alert_payload_at(
-        payload,
-        watchlist_manifest=wl_data,
-        venue=venue,
-        live_intake=live_intake,
-        expected_source=expected_source,
-        observed_data_source=observed_data_source,
-        observed_data_ts_utc_ms=observed_data_ts_utc_ms,
-        now_ms=_resolve_now_ms(now_utc),
-    )
-    # Preview may replay a historical bar under an overnight profile, but cannot
-    # stage a sub-minute, closed-market, or cross-session bell bar (before creating lock dir).
-    if not live_intake and pre_preset["session"] == "OVERNIGHT":
-        close_ms = pre_preset["ts_utc_ms"]
-        if close_ms % 60_000 != 0:
-            raise ValueError("Expected a confirmed whole-minute bar close")
-        close_session = _eng.classify_us_equity_session_et(close_ms * 1_000_000)
-        if close_session == "CLOSED":
-            raise ValueError("Cannot stage an OVERNIGHT bar while XNYS was closed")
-        _check_bar_start(close_ms, close_session)
-    with _staged_file_lock(staged_path):
-        wl_data = _load_watchlist_manifest(watchlist_path)
-        lock_now_ms = _resolve_now_ms(now_utc)
-        preset = _validate_tv_alert_payload_at(
-            payload,
-            watchlist_manifest=wl_data,
+    if not isinstance(payload, Mapping):
+        raise ValueError("Alert payload must be a mapping")
+    # Snapshot mutable caller payload once before pre-lock & locked validation (P1-7).
+    payload_snap = copy.deepcopy(dict(payload))
+    explicit_clock = now_utc is not None
+
+    def _checked(wl: Mapping[str, Any] | None, now_ms_val: int) -> dict[str, Any]:
+        p = _validate_tv_alert_payload_at(
+            payload_snap,
+            watchlist_manifest=wl,
             venue=venue,
             live_intake=live_intake,
             expected_source=expected_source,
             observed_data_source=observed_data_source,
             observed_data_ts_utc_ms=observed_data_ts_utc_ms,
-            now_ms=lock_now_ms,
+            now_ms=now_ms_val,
+            explicit_clock=explicit_clock,
         )
+        if p["venue_profile"] not in _PAPER_VENUE_PROFILES:
+            raise ValueError(f"Refused persisting non-paper venue_profile {p['venue_profile']!r}")
+        if not live_intake:
+            _check_overnight_bar_guard(p)
+        return p
+
+    _checked(_load_watchlist_manifest(watchlist_path), _resolve_now_ms(now_utc))
+    with _staged_file_lock(staged_path):
+        lock_now_ms = _resolve_now_ms(now_utc)
+        preset = _checked(_load_watchlist_manifest(watchlist_path), lock_now_ms)
+        manifest_dir = (
+            staged_path.parent.parent
+            if staged_path.parent.name == "tv_sota_pack"
+            else staged_path.parent
+        )
+        if preset["alert_id"] in _collect_executed_tv_alert_ids(manifest_dir):
+            raise ValueError(f"Refused re-staging already executed alert_id {preset['alert_id']}")
         if live_intake and staged_path.is_file():
             prune_and_archive_staged_presets(
                 staged_path=staged_path,
@@ -3046,17 +3076,65 @@ def stage_symbol_from_live_quote(
         data_client=data_client,
         now_utc=now_utc,
     )
-    preset = stage_tv_alert_preset(
-        quote_res["payload"],
-        staged_path=staged_path,
-        watchlist_path=watchlist_path,
-        venue=venue,
-        live_intake=False,
-        expected_source=cast(_IntakeSource, quote_res["payload"]["data_source"]),
-        observed_data_source=quote_res["observed_data_source"],
-        observed_data_ts_utc_ms=quote_res["observed_data_ts_utc_ms"],
-        now_utc=now_utc,
-    )
+    if side.strip().upper() == "SELL":
+        wl_pre = _load_watchlist_manifest(watchlist_path)
+        wl_ent = _lookup_watchlist_entry(wl_pre, symbol.strip().upper())
+        if (
+            wl_ent is None
+            or wl_ent.get("shortable") is not True
+            or (wl_ent.get("easy_to_borrow") is not True)
+        ):
+            raise ValueError(
+                f"SELL quote staging requires affirmative watchlist borrow evidence for {symbol}"
+            )
+    eff_live_quote = now_utc is None
+    if eff_live_quote:
+        with _staged_file_lock(staged_path):
+            q_obs_ms = int(quote_res["observed_data_ts_utc_ms"])
+            now_ms_chk = _resolve_now_ms(None)
+            age_secs = (now_ms_chk - q_obs_ms) / 1000.0
+            if not -2.0 <= age_secs <= 60.0:
+                raise ValueError(f"Quote became stale before staging (age_secs={age_secs:.2f}s)")
+            live_sess = _eng.classify_us_equity_session_et(now_ms_chk * 1_000_000)
+            if live_sess != quote_res["session"]:
+                raise ValueError(
+                    f"Session rolled over from {quote_res['session']} to {live_sess} before staging"
+                )
+            if side.strip().upper() == "SELL":
+                wl_lk = _load_watchlist_manifest(watchlist_path)
+                wl_ent = _lookup_watchlist_entry(wl_lk, symbol.strip().upper())
+                if (
+                    wl_ent is None
+                    or wl_ent.get("shortable") is not True
+                    or wl_ent.get("easy_to_borrow") is not True
+                ):
+                    raise ValueError(
+                        f"SELL quote staging requires affirmative watchlist borrow evidence "
+                        f"for {symbol}"
+                    )
+            preset = stage_tv_alert_preset(
+                quote_res["payload"],
+                staged_path=staged_path,
+                watchlist_path=watchlist_path,
+                venue=venue,
+                live_intake=True,
+                expected_source=cast(_IntakeSource, quote_res["payload"]["data_source"]),
+                observed_data_source=quote_res["observed_data_source"],
+                observed_data_ts_utc_ms=quote_res["observed_data_ts_utc_ms"],
+                now_utc=None,
+            )
+    else:
+        preset = stage_tv_alert_preset(
+            quote_res["payload"],
+            staged_path=staged_path,
+            watchlist_path=watchlist_path,
+            venue=venue,
+            live_intake=False,
+            expected_source=cast(_IntakeSource, quote_res["payload"]["data_source"]),
+            observed_data_source=quote_res["observed_data_source"],
+            observed_data_ts_utc_ms=quote_res["observed_data_ts_utc_ms"],
+            now_utc=now_utc,
+        )
     return {
         "ok": True,
         "reused": False,
@@ -3246,7 +3324,9 @@ def stage_first_hint_top_candidates(
     )
     if live_intake and now_utc is not None:
         raise ValueError("live_intake=True refuses injected replay clock now_utc; use wall clock")
-    fallback_dt = datetime.fromtimestamp(_resolve_now_ms(now_utc) / 1000, tz=UTC)
+    if now_utc is not None and (now_utc.tzinfo is None or now_utc.utcoffset() is None):
+        raise ValueError("now_utc must be timezone-aware")
+    fallback_dt = now_utc.astimezone(UTC) if now_utc is not None else datetime.now(UTC)
     macro_doc = movers_doc.get("macro_regime")
     manifest_regime: int | None = None
     if isinstance(macro_doc, Mapping) and macro_doc.get("regime") in (-1, 0, 1):
@@ -3321,14 +3401,26 @@ def stage_first_hint_top_candidates(
         if not math.isfinite(trig_px) or trig_px <= 0.0:
             raise ValueError(f"First-Hint candidate {sym} has invalid price {raw_px!r}")
 
-        ts_raw = row.get("bar_close_utc") or movers_doc.get("generated_at_utc")
-        if isinstance(ts_raw, str) and ts_raw.strip():
+        ts_raw = (
+            row["bar_close_utc"]
+            if "bar_close_utc" in row and row["bar_close_utc"] is not None
+            else movers_doc.get("generated_at_utc")
+        )
+        if ts_raw is None:
+            if live_intake:
+                raise ValueError(f"First-Hint live intake missing bar_close_utc for {sym}")
+            bar_dt = fallback_dt
+        elif not isinstance(ts_raw, str) or not ts_raw.strip():
+            raise ValueError(f"First-Hint bar timestamp must be ISO-8601 string, got {ts_raw!r}")
+        else:
             bar_dt = datetime.fromisoformat(ts_raw.replace("Z", "+00:00"))
             if bar_dt.tzinfo is None or bar_dt.utcoffset() is None:
                 raise ValueError(f"First-Hint bar timestamp must be timezone-aware: {ts_raw!r}")
             bar_dt = bar_dt.astimezone(UTC)
-        else:
-            bar_dt = fallback_dt
+        if live_intake and (bar_dt.second != 0 or bar_dt.microsecond != 0):
+            raise ValueError(
+                f"First-Hint live intake requires whole-minute close, got {bar_dt.isoformat()}"
+            )
         if bar_dt > fallback_dt:
             raise ValueError(
                 f"First-Hint bar timestamp {bar_dt.isoformat()} is in the future vs "
@@ -3336,6 +3428,13 @@ def stage_first_hint_top_candidates(
             )
         bar_ms = (int(bar_dt.timestamp() * 1000) // 60_000) * 60_000
         session = _eng.classify_us_equity_session_et(bar_ms * 1_000_000)
+        if (
+            live_intake
+            and _eng.classify_us_equity_session_et((bar_ms - 60_000) * 1_000_000) != session
+        ):
+            raise ValueError(
+                f"First-Hint live bar crosses session boundary at {bar_dt.isoformat()}"
+            )
         if session == "CLOSED":
             raise ValueError(
                 f"Refused First-Hint staging for {sym} while XNYS 24/5 session is CLOSED"
@@ -7666,6 +7765,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             return
         print(json.dumps(res, indent=2))
         return
+    from tier0_sota.tv.publisher import _invalid_constant, _unique_object
+
     if a.validate_display_alert is not None:
         if a.live_intake:
             raise ValueError(
@@ -7678,7 +7779,12 @@ def main(argv: Sequence[str] | None = None) -> None:
             raw_disp_text = _read_regular_bytes_nofollow(Path(a.validate_display_alert)).decode(
                 "utf-8"
             )
-        raw_disp = json.loads(raw_disp_text, parse_float=Decimal)
+        raw_disp = json.loads(
+            raw_disp_text,
+            object_pairs_hook=_unique_object,
+            parse_constant=_invalid_constant,
+            parse_float=Decimal,
+        )
         disp_items = raw_disp if isinstance(raw_disp, list) else [raw_disp]
         print(json.dumps(_build_read_only_display_alert_receipt(disp_items), indent=2))
         return
@@ -7687,7 +7793,13 @@ def main(argv: Sequence[str] | None = None) -> None:
             raw_text = sys.stdin.read()
         else:
             raw_text = _read_regular_bytes_nofollow(a.ingest_file).decode("utf-8")
-        raw_dec = json.loads(raw_text, parse_float=Decimal)
+        # Decode ONCE with strict duplicate-key, NaN/Inf rejection & exact Decimal preservation.
+        raw_dec = json.loads(
+            raw_text,
+            object_pairs_hook=_unique_object,
+            parse_constant=_invalid_constant,
+            parse_float=Decimal,
+        )
         dec_items = raw_dec if isinstance(raw_dec, list) else [raw_dec]
         has_display = any(is_tv_display_alert_payload(item) for item in dec_items)
         if has_display:
@@ -7703,9 +7815,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 )
             print(json.dumps(_build_read_only_display_alert_receipt(dec_items), indent=2))
             return
-        raw = json.loads(raw_text)
-        items = raw if isinstance(raw, list) else [raw]
-        # Stage the exact already-parsed immutable batch (zero file-reopen TOCTOU).
+        # Stage the exact already-parsed Decimal-preserving immutable batch (zero second decode).
         staged = [
             stage_tv_alert_preset(
                 cast(Mapping[str, Any], item),
@@ -7714,7 +7824,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 venue=a.venue,
                 live_intake=a.live_intake,
             )
-            for item in items
+            for item in dec_items
         ]
     print(json.dumps({"ok": True, "staged_count": len(staged), "presets": staged}, indent=2))
 

@@ -7296,6 +7296,21 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
             wl_map.get("cloud_watchlist_id"),
             wl_map.get("watchlist_id"),
             wl_map.get("id"),
+            (
+                doc["watchlist_sync_payload"].get("watchlist_id")
+                if isinstance(doc.get("watchlist_sync_payload"), Mapping)
+                else None
+            ),
+            (
+                doc["watchlist_sync_payload"].get("cloud_watchlist_id")
+                if isinstance(doc.get("watchlist_sync_payload"), Mapping)
+                else None
+            ),
+            (
+                doc["watchlist"].get("watchlist_id")
+                if isinstance(doc.get("watchlist"), Mapping)
+                else None
+            ),
             doc.get("watchlist_id"),
             label="tv_mcp_sync_receipt.cloud_watchlist",
         ),
@@ -8178,6 +8193,10 @@ def build_tv_watchlist_sync_payload(
         nested_alert_wl_id,
         label="watchlists.alert_bound",
     )
+    if active_cloud_wl_id and alert_cloud_wl_id and active_cloud_wl_id == alert_cloud_wl_id:
+        raise ValueError(
+            f"Duplicate watchlist destination {active_cloud_wl_id!r} for active and alert_bound"
+        )
     return {
         "schema_version": "tier0.tv-watchlist-sync-payload.v1",
         "generated_at_et": doc.get("generated_at_et"),
@@ -9441,6 +9460,20 @@ def build_tv_layout_blueprints(
         if isinstance(order_presets, Mapping)
         else build_venue_order_handles(session=active_sess)
     )
+    _exec_pane_studies = [
+        "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+        "STD;VWAP",
+        "Session Volume Profile (SVP)",
+        "STD;Volume",
+        "STD;Volume%1Delta",
+    ]
+    _exec_pane_layout = {
+        "pane0_min_height_pct": 65,
+        "svp_max_width_pct": 20,
+        "volume_role": "pane0_overlay",
+        "lower_subpane": "STD;Volume%1Delta",
+    }
+    _overnight_preset_ok = vp in {"IBKR_PAPER_4002", "ALPACA_PAPER_1000"}
     return {
         "schema_version": "tier0.tv-layout-blueprints.v1",
         "generated_at_et": doc.get("generated_at_et"),
@@ -9476,13 +9509,8 @@ def build_tv_layout_blueprints(
                         "symbol": primary_sym,
                         "timeframe": "1m",
                         "extended_hours": True,
-                        "scripts": [
-                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
-                            "STD;VWAP",
-                            "Session Volume Profile (SVP right<=20%)",
-                            "STD;Volume (Pane 0 overlay)",
-                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
-                        ],
+                        "scripts": list(_exec_pane_studies),
+                        "pane_layout": dict(_exec_pane_layout),
                         "mode": "AUTO_BY_LIQUIDITY",
                         "sync_group": "Blue",
                     },
@@ -9503,13 +9531,8 @@ def build_tv_layout_blueprints(
                         "symbol": "AMEX:SOXS",
                         "timeframe": "1m",
                         "extended_hours": True,
-                        "scripts": [
-                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
-                            "STD;VWAP",
-                            "Session Volume Profile (SVP right<=20%)",
-                            "STD;Volume (Pane 0 overlay)",
-                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
-                        ],
+                        "scripts": list(_exec_pane_studies),
+                        "pane_layout": dict(_exec_pane_layout),
                         "mode": "CRASH_DEFENSIVE_INVERSE",
                         "sync_group": "Independent",
                     },
@@ -9541,39 +9564,24 @@ def build_tv_layout_blueprints(
                         "slot": "Pane 4",
                         "symbol": "AMEX:SOXS",
                         "timeframe": "1m",
-                        "scripts": [
-                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
-                            "STD;VWAP",
-                            "Session Volume Profile (SVP right<=20%)",
-                            "STD;Volume (Pane 0 overlay)",
-                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
-                        ],
+                        "scripts": list(_exec_pane_studies),
+                        "pane_layout": dict(_exec_pane_layout),
                         "mode": "CRASH_DEFENSIVE_INVERSE",
                     },
                     {
                         "slot": "Pane 5",
                         "symbol": "NASDAQ:SQQQ",
                         "timeframe": "1m",
-                        "scripts": [
-                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
-                            "STD;VWAP",
-                            "Session Volume Profile (SVP right<=20%)",
-                            "STD;Volume (Pane 0 overlay)",
-                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
-                        ],
+                        "scripts": list(_exec_pane_studies),
+                        "pane_layout": dict(_exec_pane_layout),
                         "mode": "CRASH_DEFENSIVE_INVERSE",
                     },
                     {
                         "slot": "Pane 6",
                         "symbol": primary_sym,
                         "timeframe": "1m",
-                        "scripts": [
-                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
-                            "STD;VWAP",
-                            "Session Volume Profile (SVP right<=20%)",
-                            "STD;Volume (Pane 0 overlay)",
-                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
-                        ],
+                        "scripts": list(_exec_pane_studies),
+                        "pane_layout": dict(_exec_pane_layout),
                         "mode": "PARABOLIC_SHORT_EXHAUSTION",
                     },
                 ],
@@ -9587,15 +9595,14 @@ def build_tv_layout_blueprints(
                         "symbol": primary_sym,
                         "timeframe": "1m",
                         "extended_hours": True,
-                        "scripts": [
-                            "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
-                            "STD;VWAP",
-                            "Session Volume Profile (SVP right<=20%)",
-                            "STD;Volume (Pane 0 overlay)",
-                            "STD;Volume%1Delta (Pane 1 sole lower sub-pane)",
-                        ],
+                        "scripts": list(_exec_pane_studies),
+                        "pane_layout": dict(_exec_pane_layout),
                         "mode": "OVERNIGHT_24X5_IBKR",
-                        "order_preset": "T0_OVERNIGHT_24X5_50BP",
+                        **(
+                            {"order_preset": "T0_OVERNIGHT_24X5_50BP"}
+                            if _overnight_preset_ok
+                            else {"order_preset_incompatible_for_venue": vp}
+                        ),
                     },
                     {
                         "slot": "Right (35%)",
@@ -10775,7 +10782,12 @@ def build_tv_alert_and_screener_blueprints(
                 )
             ),
             "watchlist_file": "tier0_sota_tv_movers_first_live.txt",
-            "active_cloud_watchlist_id": wl_active.get("watchlist_id"),
+            "active_cloud_watchlist_id": (
+                _resolve_authorized_watchlist_id(
+                    wl_active.get("watchlist_id"), label="screener.active_cloud_watchlist_id"
+                )
+                or "unknown"
+            ),
             "filters": {
                 "exchange": ["NASDAQ", "NYSE", "AMEX", "BATS"],
                 "last_price_min_usd": 10.0,
@@ -11070,8 +11082,20 @@ def build_tv_upstream_sota_convergence_manifest(
                     {
                         k: str(v)
                         for k, v in (
-                            ("active", wl_active.get("watchlist_id")),
-                            ("alert_bound", wl_alert.get("watchlist_id")),
+                            (
+                                "active",
+                                _resolve_authorized_watchlist_id(
+                                    wl_active.get("watchlist_id"),
+                                    label="convergence.verified_cloud_watchlists.active",
+                                ),
+                            ),
+                            (
+                                "alert_bound",
+                                _resolve_authorized_watchlist_id(
+                                    wl_alert.get("watchlist_id"),
+                                    label="convergence.verified_cloud_watchlists.alert_bound",
+                                ),
+                            ),
                         )
                         if v
                     }
@@ -11223,6 +11247,15 @@ def run_preset_setup_automation(
     if vp not in {"IBKR_PAPER_4002", "ALPACA_PAPER_200", "ALPACA_PAPER_1000"}:
         raise ValueError(f"Refused non-paper venue_profile {vp!r} in preset setup automation")
 
+    if now_utc is not None and (now_utc.tzinfo is None or now_utc.utcoffset() is None):
+        raise ValueError("now_utc must be timezone-aware")
+    if live_intake is True and now_utc is not None:
+        from tier0_sota.tv import bridge as _bridge
+
+        if abs(now_utc.timestamp() - (_bridge.time.time_ns() / 1_000_000_000)) > 1.0:
+            raise ValueError(
+                "live_intake=True refuses injected replay clock now_utc; use wall clock"
+            )
     eff_out_dir.mkdir(parents=True, exist_ok=True)
     ts_utc = (now_utc or datetime.now(UTC)).astimezone(UTC)
     active_sess = current_et_session(ts_utc.astimezone(NY_TZ))

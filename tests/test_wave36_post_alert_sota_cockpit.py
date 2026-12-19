@@ -952,6 +952,30 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
             passing_pine.model_copy(update={"plot_slots": 16})
         )
     }["Runtime Plot Slots"]["status"] == "MERGED_462"
+    # P1-15/16: string literal alert() does not false-fail; tampered message does; bad UTF-8 safe.
+    pine_orig = (REPO_ROOT / "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine").read_text(
+        encoding="utf-8"
+    )
+    p15_root = tmp_path / "p15_repo"
+    (p15_root / "pine" / "pure_upstream").mkdir(parents=True)
+    (p15_root / "upstream-map.toml").write_bytes((REPO_ROOT / "upstream-map.toml").read_bytes())
+    p15_pine = p15_root / "pine" / "pure_upstream" / "tier0_pure_upstream_sota_24x5.pine"
+    p15_pine.write_text(
+        pine_orig.replace("Pure Upstream Card", "alert() disabled"), encoding="utf-8"
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).raw_alert_calls == 0
+    p15_pine.write_text(
+        pine_orig.replace('\\"order_eligible\\":false', '\\"order_eligible\\":true'),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    bad_utf8_root = tmp_path / "bad_utf8_repo"
+    bad_utf8_root.mkdir()
+    (bad_utf8_root / "upstream-map.toml").write_bytes(b"\xff\xfe\x00")
+    _, bad_utf8_diff = cockpit.build_tv_upstream_catalog_dfs(bad_utf8_root)
+    assert {r["library"]: r["current_pin"] for r in bad_utf8_diff.to_dicts()}[
+        "TradingView/ta"
+    ] == "UNAVAILABLE"
 
 
 def test_tab5_midpoint_shadow_json_duckdb_and_corrupt_fail_closed(tmp_path: Path) -> None:
