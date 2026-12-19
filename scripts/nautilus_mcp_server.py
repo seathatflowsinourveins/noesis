@@ -2151,6 +2151,10 @@ def _stage_minimal_order_preset(
     watchlist_path: str | None = None,
     require_affirmative_borrow: bool = True,
 ) -> dict[str, Any]:
+    if staged_path is not None and not require_affirmative_borrow:
+        raise ValueError(
+            "Refusing require_affirmative_borrow=False when staged_path is set (preview-only)"
+        )
     refuse_live_endpoints(src)
     sym = str(src.get("symbol") or "").strip().upper()
     if not sym or len(sym) > 16 or not sym.replace(".", "").replace("-", "").isalnum():
@@ -2284,6 +2288,7 @@ def _stage_minimal_order_preset(
             alpaca_venue_profile=alp_vp,
             alpaca_max_rpm=alp_rpm,
             inverse_hedge_symbol=(str(src.get("pair_symbol") or "").strip().upper() or None),
+            venue=vu,
         ),
         venue=vu,
         ts_utc_ms=effective_ts_ms,

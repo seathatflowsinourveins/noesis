@@ -1510,6 +1510,7 @@ def test_tickets_order_presets_cards_finos_lwc_v5_exchange_watchlist_and_pine_sy
         staged_path=out_dir / "staged_tv_presets.json",
         watchlist_path=tmp_path / "unused.json",
         venue="IBKR",
+        now_utc=on_now,
     )
     (tmp_path / "paper_farm_execution_status.json").write_text(
         json.dumps({"status": "SUPERVISING", "managed_symbols": ["SNDK"]}),
@@ -2119,6 +2120,7 @@ def test_governed_top15_uses_iex_otc_prefixes_and_preserves_separate_manual_pres
             staged_path=out_dir / "staged_tv_presets.json",
             watchlist_path=tmp_path / "unused.json",
             venue="IBKR",
+            now_utc=on_now,
         )
 
     refresh_tickets_from_paths(
@@ -4154,6 +4156,99 @@ def test_prune_and_archive_staged_presets_and_24x5_preset_setup_automation(
     assert "preset-setup|tv-preset-setup" in tv_sh
     assert "function tv-preset-setup" in tv_ps and "function tv-prune-stale" in tv_ps
 
+    # R9 P1-01 & P1-09: prune-only blocks executed resurrection; SELL re-checks borrow/SSR
+    p101_dir = tmp_path / "r9_p101_09"
+    p101_m = p101_dir / "manifests"
+    p101_p = p101_m / "tv_sota_pack"
+    p101_p.mkdir(parents=True)
+    exec_nvda = _valid_alert(
+        symbol="NVDA",
+        ts_utc_ms=pre_bar_ms,
+        session="PRE_MARKET",
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        trigger_price=140.0,
+        stop_price=138.0,
+    )
+    from tier0_sota.tv import bridge as _r9_bridge
+
+    exec_nvda = _r9_bridge.validate_tv_alert_payload(
+        exec_nvda, venue="ALPACA", now_ms=int(pre_now.timestamp() * 1000)
+    )
+    kept_sell = _r9_bridge.validate_tv_alert_payload(
+        {
+            **_valid_alert(
+                symbol="CRSH",
+                ts_utc_ms=pre_bar_ms,
+                side="SELL",
+                session="PRE_MARKET",
+                venue="ALPACA",
+                venue_profile="ALPACA_PAPER_1000",
+                trigger_price=40.0,
+                stop_price=40.6,
+            ),
+            "shortable": True,
+            "easy_to_borrow": True,
+        },
+        watchlist_manifest={
+            "entries": [
+                {
+                    "symbol": "CRSH",
+                    "shortable": True,
+                    "easy_to_borrow": True,
+                    "borrow_source": "alpaca_paper_asset",
+                    "borrow_as_of_utc": pre_now.isoformat(),
+                }
+            ]
+        },
+        venue="ALPACA",
+        now_ms=int(pre_now.timestamp() * 1000),
+    )
+    (p101_m / "paper_farm_execution_status.json").write_text(
+        json.dumps(
+            {
+                "active_positions": [
+                    {"symbol": "NVDA", "client_order_id": f"noesis-tv-{exec_nvda['alert_id']}"}
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    (p101_p / "staged_tv_presets.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "semi_auto_confirmed": False,
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "presets": [exec_nvda, kept_sell],
+            }
+        ),
+        encoding="utf-8",
+    )
+    # Corrupt movers forces PRUNE-ONLY; SSR/non-shortable CRSH blocks 4-session SELL kept row
+    (p101_m / "live_whole_market_movers_manifest.json").write_text(
+        json.dumps(
+            {
+                "schema_version": "tier0.whole-market-movers.v2",
+                "generated_at_utc": "2020-01-01T00:00:00Z",
+                "entries": [{"symbol": "CRSH", "shortable": False, "ssr_active": True}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    p101_res = run_preset_setup_automation(
+        manifest_dir=p101_m,
+        out_dir=p101_p,
+        venue="ALPACA",
+        venue_profile="ALPACA_PAPER_1000",
+        now_utc=pre_now,
+    )
+    assert p101_res["ok"] is False and p101_res["active_staged_count"] == 0
+    assert (
+        json.loads((p101_p / "staged_tv_presets.json").read_text(encoding="utf-8"))["presets"] == []
+    )
+
 
 def test_session_order_presets_sell_card_preserves_canonical_overnight_short_route() -> None:
     """SELL/SHORT standby & ignition cards must never inherit BUY overnight short flags."""
@@ -4431,6 +4526,7 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
         staged_path=out_dir / "staged_tv_presets.json",
         watchlist_path=tmp_path / "unused.json",
         venue="ALPACA",
+        now_utc=now_ts,
     )
     stage_tv_alert_preset(
         _valid_alert(
@@ -4446,6 +4542,7 @@ def test_order_preset_cards_sweep_summary_early_stage_table_and_zero_bare_staged
         staged_path=out_dir / "staged_tv_presets.json",
         watchlist_path=tmp_path / "unused.json",
         venue="ALPACA",
+        now_utc=now_ts,
     )
     movers_path = tmp_path / "live_whole_market_movers_manifest.json"
     movers_path.write_text(
@@ -4918,9 +5015,6 @@ def test_sunday_reopen_only_stages_observed_overnight_bars(
         for sym, ts in (
             ("STALE", "2026-11-27T17:59:00Z"),
             ("BOUNDARY", "2026-11-30T01:00:00Z"),  # minute began while CLOSED
-            ("FUTURE", "2026-11-30T01:03:00Z"),
-            ("NAIVE", "2026-11-30T01:01:00"),
-            ("INVALID", "not a timestamp"),
             ("MISSING", None),
             ("PARTIAL", "2026-11-30T01:01:00.001Z"),
             ("SOXS", "2026-11-30T01:01:00Z"),
@@ -4945,6 +5039,27 @@ def test_sunday_reopen_only_stages_observed_overnight_bars(
     # Scanner intake must not relax provenance on the external Pine webhook.
     with pytest.raises(ValueError, match="requires tradingview_pine_v6"):
         validate_tv_alert_payload(row, venue="ALPACA", live_intake=True)
+    # R9 P1-16: Any single causal/naive/invalid row must fail the whole manifest alongside SOXS.
+    for bad_sym, bad_ts in (
+        ("FUTURE", "2026-11-30T01:03:00Z"),
+        ("NAIVE", "2026-11-30T01:01:00"),
+        ("INVALID", "not a timestamp"),
+    ):
+        bad_dir = tmp_path / f"causal_{bad_sym.lower()}"
+        bad_dir.mkdir()
+        (bad_dir / "live_whole_market_movers_manifest.json").write_text(
+            json.dumps(
+                {
+                    "schema_version": "tier0.whole-market-movers.v2",
+                    "generated_at_utc": now.isoformat(),
+                    "feed_sources": ["alpaca_boats"],
+                    "entries": [rows[-1], {**rows[-1], "symbol": bad_sym, "bar_close_utc": bad_ts}],
+                }
+            )
+        )
+        bad_sum = run_preset_setup_automation(manifest_dir=bad_dir, now_utc=now, live_intake=True)
+        assert bad_sum["ok"] is False and bad_sum["input_status"] == "CAUSAL_MOVER_BAR_VIOLATION"
+        assert bad_sum["newly_staged_symbols"] == []
     assert row["qty"] == 1 and row["semi_auto_confirmed"] is False
     profile = row["session_order_presets"]["OVERNIGHT"]
     assert profile["order_mode"] == "STOP_LIMIT" and profile["collar_bps"] == 50

@@ -3872,7 +3872,7 @@ def is_row_ssr_active(
             # Outer row carries a valid expired date: skip stale _source_row recursion,
             # while still checking external ssr_active_until_by_symbol for newer re-triggers.
         else:
-            if meta.get("ssr_active") is True:
+            if "ssr_active" in meta and meta.get("ssr_active") not in (None, False):
                 return True
             src_row = meta.get("_source_row")
             if (
@@ -4235,6 +4235,7 @@ def build_symbol_24x5_session_presets(
     alpaca_max_rpm: int | None = None,
     inverse_hedge_symbol: str | None = None,
     be_plus_fee_bps_by_session: Mapping[str, float | Decimal] | None = None,
+    venue: str | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Build deterministic 4-session 24/5 lossless trailing order presets for a symbol."""
     sym = symbol.strip().upper()
@@ -4269,11 +4270,14 @@ def build_symbol_24x5_session_presets(
     sign = _DEC_ONE if side == "LONG" else -_DEC_ONE
     be_mult = Decimal("1.0010") if side == "LONG" else Decimal("0.9990")
 
+    rth_entry_collar = (
+        _DEC_ZERO if str(venue or "").strip().upper() == "IBKR" else RTH_ENTRY_COLLAR_PCT
+    )
     out: dict[str, dict[str, Any]] = {}
     for sess in SESSIONS_24X5:
         prof = eng.get_session_protection_profile(sess, sp_map)
         is_ext = sess != "RTH"
-        entry_collar = prof.limit_collar_pct if is_ext else RTH_ENTRY_COLLAR_PCT
+        entry_collar = prof.limit_collar_pct if is_ext else rth_entry_collar
         entry_lim = eng.compute_collared_entry_limit_price(px_d, side, entry_collar)
         stop_d = rk.compute_capped_stop_price(
             entry_lim, side, max_loss_pct=prof.initial_max_loss_pct

@@ -1421,6 +1421,24 @@ def test_short_sell_qualified_entry_positive_and_wrong_side_calibration_abstain(
     assert r_ok["calibration_side"] == "SHORT"
     assert len(r_ok["actionable_presets"]) == 1
     assert r_ok["actionable_presets"][0]["side"] == "SELL"
+    # R9 P1-10: ENTRY SELL without nested payload STILL checks borrow/SSR vs held scan/cand
+    b_sell_noshort = _make_governed_entry_bundle(
+        side="SELL",
+        alert_type="MEGA_TREND_MTF_UNANIMOUS",
+        votes=(-1, -1, -1, -1, -1),
+        long_qualified=0,
+        short_qualified=1,
+    )
+    _mutate_held_candidate(
+        b_sell_noshort, lambda r: r.update({"shortable": False, "ssr_active": True})
+    )
+    r_noshort = _ingest_bundle(
+        b_sell_noshort, data_root=tmp_path / "sell_noshort", use_scan_docs=True
+    )
+    assert (
+        r_noshort["ok"] is False and "DECISION11_PRESET_ELIGIBILITY_FAILED" in r_noshort["reason"]
+    )
+    assert r_noshort["actionable_presets"] == []
 
 
 def test_strict_schema_symbol_identity_scan_binding_and_isolated_root_checks(
@@ -2701,8 +2719,6 @@ def test_r3_eight_publisher_preview_joins_reach_first_receipt_on_both_receiver_p
     alert_type: str,
     side: str,
 ) -> None:
-    gen_ns = int(datetime.fromisoformat(GENERATED_AT_UTC).timestamp() * 1_000_000_000)
-    monkeypatch.setattr(bridge.time, "time_ns", lambda: gen_ns + 5_000_000_000)
     """All 4 governed ENTRY types x BUY/SELL: real preview -> adapter -> first receipt, same ID."""
     b = _directional_bundle(alert_type, side)
     meta = tv_pub._meta_row(b["shared_gate"]["rows"][0], b["candidate"], None)
@@ -3179,8 +3195,6 @@ def test_r4_p1_2_real_scanner_previews_reach_identical_receipts_on_docs_and_boun
     alert_type: str,
     side: str,
 ) -> None:
-    gen_ns = int(datetime.fromisoformat(GENERATED_AT_UTC).timestamp() * 1_000_000_000)
-    monkeypatch.setattr(bridge.time, "time_ns", lambda: gen_ns + 5_000_000_000)
     """Real flat movers -> real ranking -> real preview: 8/8 held docs and 8/8 bound cache."""
     rb = _real_scanner_bundle(alert_type, side, tmp_path)
     ranked = rb["ranking"]["top_candidates"][0]

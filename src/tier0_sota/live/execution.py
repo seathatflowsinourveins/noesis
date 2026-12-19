@@ -27797,7 +27797,8 @@ def _collect_manifest_ssr_active_symbols(
 ) -> tuple[dict[str, str], bool]:
     """Collect active SSR map from persisted ledger + movers manifest, fail-closed on null/bad."""
     out: dict[str, str] = {s_u: until_d.isoformat() for s_u, until_d in persisted_ssr_map.items()}
-    corrupt = bool(doc.get("ssr_state_corrupt") is True)
+    raw_corrupt = doc.get("ssr_state_corrupt")
+    corrupt = "ssr_state_corrupt" in doc and raw_corrupt not in (None, False)
     if "ssr_active_symbols" in doc:
         raw_doc_ssr = doc["ssr_active_symbols"]
         if not isinstance(raw_doc_ssr, Mapping):
@@ -27845,7 +27846,10 @@ def _lookup_mover_ssr_active(
         )
         return True
     if isinstance(movers_doc, Mapping):
-        if movers_doc.get("ssr_state_corrupt") is True:
+        if "ssr_state_corrupt" in movers_doc and movers_doc.get("ssr_state_corrupt") not in (
+            None,
+            False,
+        ):
             return True
         if "ssr_active_symbols" in movers_doc:
             raw_ssr_map = movers_doc["ssr_active_symbols"]

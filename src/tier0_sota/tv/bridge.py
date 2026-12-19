@@ -1155,20 +1155,54 @@ def _check_manifest_ssr_not_active_or_corrupt(
     from tier0_sota.live.paper_farm import is_row_ssr_active
 
     ssr_map: dict[str, str] = {}
+    sym_u = str(symbol or "").strip().upper()
     if watchlist_manifest is not None:
+        raw_corrupt = watchlist_manifest.get("ssr_state_corrupt")
+        if "ssr_state_corrupt" in watchlist_manifest and raw_corrupt not in (None, False):
+            raise ValueError(f"SELL preset rejected due to corrupt SSR manifest for {symbol}")
         ssr_map, corrupt = _collect_manifest_ssr_active_symbols(
             watchlist_manifest, persisted_ssr_map={}
         )
         if corrupt:
             raise ValueError(f"SELL preset rejected due to corrupt SSR manifest for {symbol}")
     now_dt = datetime.fromtimestamp(now_ms / 1000.0, tz=UTC)
-    if is_row_ssr_active(
-        wl_entry,
-        symbol=symbol,
-        ssr_active_until_by_symbol=ssr_map or None,
-        now_utc=now_dt,
-    ):
-        raise ValueError(f"SELL preset rejected by SSR active guard for {symbol}")
+    check_rows: list[Mapping[str, Any]] = []
+    if isinstance(wl_entry, Mapping):
+        check_rows.append(wl_entry)
+    if watchlist_manifest is not None and sym_u:
+        for me in watchlist_manifest.get("entries") or ():
+            if isinstance(me, Mapping) and str(me.get("symbol", "")).strip().upper() == sym_u:
+                check_rows.append(me)
+    if not check_rows:
+        if is_row_ssr_active(
+            wl_entry,
+            symbol=symbol,
+            ssr_active_until_by_symbol=ssr_map or None,
+            now_utc=now_dt,
+        ):
+            raise ValueError(f"SELL preset rejected by SSR active guard for {symbol}")
+    else:
+        for chk_row in check_rows:
+            raw_row_ssr = chk_row.get("ssr_active")
+            if "ssr_active" in chk_row and raw_row_ssr not in (None, False):
+                raise ValueError(f"SELL preset rejected by SSR active guard for {symbol}")
+            if is_row_ssr_active(
+                chk_row,
+                symbol=symbol,
+                ssr_active_until_by_symbol=ssr_map or None,
+                now_utc=now_dt,
+            ):
+                raise ValueError(f"SELL preset rejected by SSR active guard for {symbol}")
+
+
+def _legacy_price_hash_variants(px: Decimal) -> set[str]:
+    """Return canonical + float + tick-quantized legacy string tokens without altering value."""
+    out = {_format_decimal_hash_token(px), str(float(px)), str(px)}
+    for tick in (Decimal("0.01"), Decimal("0.0001")):
+        q_px = px.quantize(tick)
+        if q_px == px:
+            out.add(str(q_px))
+    return out
 
 
 def _legacy_and_canonical_alert_ids_v1(
@@ -1189,8 +1223,8 @@ def _legacy_and_canonical_alert_ids_v1(
     canon_src = f"{symbol}:{ts_utc_ms}:{side}:{session}:{canon_t}:{canon_s}:{trailing_schedule}"
     canon_id = hashlib.sha256(canon_src.encode("utf-8")).hexdigest()[:16]
 
-    t_variants = {canon_t, str(float(trig_d)), str(trig_d)}
-    s_variants = {canon_s, str(float(stop_d)), str(stop_d)}
+    t_variants = _legacy_price_hash_variants(trig_d)
+    s_variants = _legacy_price_hash_variants(stop_d)
     legacy_ids: set[str] = {canon_id}
     for tv in t_variants:
         for sv in s_variants:
@@ -1231,12 +1265,8 @@ def _preset_alert_id_family(preset: Mapping[str, Any]) -> set[str]:
                 stop_d = _parse_strict_finite_decimal(sp, "stop_price")
                 col_f = float(collar)
                 for ts_cand in (ts_ms, 0):
-                    for tv in {_format_decimal_hash_token(trig_d), str(float(trig_d)), str(trig_d)}:
-                        for sv in {
-                            _format_decimal_hash_token(stop_d),
-                            str(float(stop_d)),
-                            str(stop_d),
-                        }:
+                    for tv in _legacy_price_hash_variants(trig_d):
+                        for sv in _legacy_price_hash_variants(stop_d):
                             for cv in {str(col_f), str(collar)}:
                                 ms = (
                                     f"minimal:{sym}:{ts_cand}:{side}:{sess}:{vp}:"
@@ -1249,10 +1279,16 @@ def _preset_alert_id_family(preset: Mapping[str, Any]) -> set[str]:
 
 
 def _is_same_session_instance(row_dt: datetime, now_dt: datetime, session: str) -> bool:
-    """Verify staged alert belongs to the active session instance (not prior day/week)."""
+    """Verify staged alert belongs to the active session instance (class + ET session day)."""
     row_et = row_dt.astimezone(_NY_TZ)
     now_et = now_dt.astimezone(_NY_TZ)
     sess = session.strip().upper()
+    if sess in _VALID_SESSIONS_24X5:
+        row_sess = _eng.classify_us_equity_session_et(
+            int(row_dt.astimezone(UTC).timestamp() * 1_000_000_000)
+        )
+        if row_sess != sess:
+            return False
     if sess == "OVERNIGHT":
         # Shift -20h so [20:00 day D, 04:00 day D+1) maps to day D.
         return (row_et - timedelta(hours=20)).date() == (now_et - timedelta(hours=20)).date()
@@ -1399,15 +1435,38 @@ def _load_watchlist_manifest(watchlist_path: Path) -> Mapping[str, Any] | None:
 def _lookup_watchlist_entry(
     watchlist_manifest: Mapping[str, Any] | None, symbol: str
 ) -> Mapping[str, Any] | None:
-    """Return the matching entry dict from a watchlist/movers manifest, if present."""
-    return next(
-        (
-            e
-            for e in (watchlist_manifest or {}).get("entries", [])
-            if isinstance(e, Mapping) and str(e.get("symbol", "")).strip().upper() == symbol
-        ),
-        None,
-    )
+    """Return the conservatively merged entry dict across all normalized symbol matches."""
+    sym_u = str(symbol or "").strip().upper()
+    if not sym_u:
+        return None
+    matches = [
+        e
+        for e in (watchlist_manifest or {}).get("entries", [])
+        if isinstance(e, Mapping) and str(e.get("symbol", "")).strip().upper() == sym_u
+    ]
+    if not matches:
+        return None
+    if len(matches) == 1:
+        return matches[0]
+    merged = dict(matches[0])
+    for alt in matches[1:]:
+        if alt.get("shortable") is not True:
+            merged["shortable"] = alt.get("shortable")
+        if alt.get("easy_to_borrow") is not True:
+            merged["easy_to_borrow"] = alt.get("easy_to_borrow")
+        if "ssr_active" in alt and alt.get("ssr_active") not in (None, False):
+            merged["ssr_active"] = alt.get("ssr_active")
+        if alt.get("ssr_active_until_date") is not None and (
+            "ssr_active_until_date" not in merged
+            or str(alt.get("ssr_active_until_date")) > str(merged.get("ssr_active_until_date"))
+        ):
+            merged["ssr_active_until_date"] = alt.get("ssr_active_until_date")
+        if alt.get("borrow_source") != merged.get("borrow_source") or not alt.get(
+            "borrow_as_of_utc"
+        ):
+            merged["borrow_source"] = alt.get("borrow_source")
+            merged["borrow_as_of_utc"] = alt.get("borrow_as_of_utc")
+    return merged
 
 
 def _opt_db_float(val: Any) -> float | None:
@@ -1521,8 +1580,31 @@ def extract_active_preset_contract(
 
 
 def _preset_pending_content_sha256(preset: Mapping[str, Any]) -> str:
-    """Hash canonical preset contents excluding transient staged_at_utc wall timestamps."""
-    return _canonical_json_sha256({k: v for k, v in preset.items() if k != "staged_at_utc"})
+    """Hash canonical preset contents excluding transient wall timestamps."""
+    ignored = {"staged_at_utc"}
+    if preset.get("schema_version") is None:
+        try:
+            sym = str(preset.get("symbol") or "").strip().upper()
+            side = str(preset.get("side") or "").strip().upper()
+            sess = str(preset.get("session") or "").strip().upper()
+            vp = str(preset.get("venue_profile") or "").strip().upper()
+            sched = str(preset.get("trailing_schedule") or "").strip()
+            tp = _parse_strict_finite_decimal(preset.get("trigger_price"), "tp")
+            sp = _parse_strict_finite_decimal(preset.get("stop_price"), "sp")
+            col = preset.get("limit_collar_bps")
+            col_f = float(col) if col is not None and not isinstance(col, bool) else None
+            aid = str(preset.get("alert_id") or "").strip().lower()
+            if col_f is not None:
+                for cv in {str(col_f), str(col)}:
+                    t_h = _format_decimal_hash_token(tp)
+                    s_h = _format_decimal_hash_token(sp)
+                    z_src = f"minimal:{sym}:0:{side}:{sess}:{vp}:{t_h}:{s_h}:{sched}:{cv}"
+                    if hashlib.sha256(z_src.encode("utf-8")).hexdigest()[:16].lower() == aid:
+                        ignored.add("ts_utc_ms")
+                        break
+        except (ValueError, InvalidOperation, TypeError):
+            pass
+    return _canonical_json_sha256({k: v for k, v in preset.items() if k not in ignored})
 
 
 def persist_tv_presets_duckdb(
@@ -1679,6 +1761,9 @@ def persist_tv_presets_duckdb(
                     raise ValueError(f"Refused reactivation of EXECUTED_ARCHIVED alert_id {r_aid}")
         with TemporaryDirectory(dir=duckdb_path.parent, prefix="tv_staged_presets.tmp.") as td:
             tmp_pq = Path(td) / "tv_staged_presets.parquet"
+            bak_pq = Path(td) / "tv_staged_presets.parquet.bak"
+            had_prior_pq = False
+            replaced_pq = False
             conn.execute("BEGIN TRANSACTION")
             try:
                 if pending_publication_alert_ids:
@@ -1706,12 +1791,21 @@ def persist_tv_presets_duckdb(
                         )
                     if stat.S_ISLNK(st_dest.st_mode):
                         raise OSError(f"Refusing symlink TV Parquet destination: {parquet_path}")
+                    bak_pq.write_bytes(_read_regular_bytes_nofollow(parquet_path))
+                    had_prior_pq = True
+                os.replace(tmp_pq, parquet_path)
+                replaced_pq = True
                 conn.execute("COMMIT")
             except Exception:
+                if replaced_pq:
+                    with suppress(Exception):
+                        if had_prior_pq and bak_pq.is_file():
+                            os.replace(bak_pq, parquet_path)
+                        else:
+                            parquet_path.unlink(missing_ok=True)
                 with suppress(Exception):
                     conn.execute("ROLLBACK")
                 raise
-            os.replace(tmp_pq, parquet_path)
 
 
 def persist_tv_preset_duckdb(
@@ -1990,6 +2084,11 @@ def _validate_staged_price_stop_contract(
         if not entry_limit_ok:
             raise ValueError(f"{label} stop distance exceeds {_risk.MAX_STOP_LOSS_PCT}")
     for lim_chk in lim_candidates:
+        if (side == "BUY" and q_stop >= lim_chk) or (side == "SELL" and q_stop <= lim_chk):
+            raise ValueError(
+                f"{label} stop_price {q_stop} violates causal {side} direction vs "
+                f"executable entry_limit_price {lim_chk}"
+            )
         if abs(Fraction(lim_chk) - Fraction(q_stop)) > Fraction(_risk.MAX_STOP_LOSS_PCT) * Fraction(
             lim_chk
         ):
@@ -2000,16 +2099,65 @@ def _validate_staged_price_stop_contract(
 
 
 def _validate_broker_entry_order_lock(order_obj: Any, *, label: str) -> None:
-    """Enforce qty==1 and fail-closed paper safety inside broker_entry_order metadata."""
+    """Enforce qty==1 and fail-closed paper safety inside broker order metadata."""
     if order_obj is None:
         return
     if not isinstance(order_obj, Mapping):
-        raise ValueError(f"{label} broker_entry_order must be a mapping")
+        raise ValueError(f"{label} broker order metadata must be a mapping")
     if "qty" in order_obj:
         oq = order_obj.get("qty")
         if type(oq) is not int or oq != 1:
-            raise ValueError(f"{label} broker_entry_order violates qty=1 lock: {oq!r}")
+            raise ValueError(f"{label} broker order violates qty=1 lock: {oq!r}")
+    if (
+        "live_execution_enabled" in order_obj
+        and order_obj.get("live_execution_enabled") is not False
+    ):
+        raise ValueError(f"{label} broker order violates live_execution_enabled=False lock")
+    if "paper_only" in order_obj and order_obj.get("paper_only") is not True:
+        raise ValueError(f"{label} broker order violates paper_only=True lock")
+    if "semi_auto_confirmed" in order_obj and order_obj.get("semi_auto_confirmed") is not False:
+        raise ValueError(f"{label} broker order violates semi_auto_confirmed=False lock")
+    if "order_eligible" in order_obj and order_obj.get("order_eligible") is not False:
+        raise ValueError(f"{label} broker order violates order_eligible=False lock")
     refuse_live_endpoints(order_obj)
+
+
+def _validate_nested_preset_safety_locks(item: Mapping[str, Any], *, label: str) -> None:
+    """Enforce paper/qty/confirm locks across top-level and ALL nested session/broker dicts."""
+    _validate_broker_entry_order_lock(
+        item.get("broker_entry_order"), label=f"{label}.broker_entry_order"
+    )
+    _validate_broker_entry_order_lock(
+        item.get("broker_protective_order"), label=f"{label}.broker_protective_order"
+    )
+    sop = item.get("session_order_presets")
+    if sop is not None:
+        if not isinstance(sop, Mapping):
+            raise ValueError(f"{label} session_order_presets must be a mapping")
+        for s_key, s_obj in sop.items():
+            if not isinstance(s_obj, Mapping):
+                raise ValueError(f"{label} session_order_presets[{s_key!r}] must be a mapping")
+            if "qty" in s_obj and (type(s_obj.get("qty")) is not int or s_obj.get("qty") != 1):
+                raise ValueError(f"{label} ({s_key}) violates qty=1 lock")
+            if "paper_only" in s_obj and s_obj.get("paper_only") is not True:
+                raise ValueError(f"{label} ({s_key}) violates paper_only=True lock")
+            if (
+                "live_execution_enabled" in s_obj
+                and s_obj.get("live_execution_enabled") is not False
+            ):
+                raise ValueError(f"{label} ({s_key}) violates live_execution_enabled=False lock")
+            if "semi_auto_confirmed" in s_obj and s_obj.get("semi_auto_confirmed") is not False:
+                raise ValueError(f"{label} ({s_key}) violates semi_auto_confirmed=False lock")
+            if "order_eligible" in s_obj and s_obj.get("order_eligible") is not False:
+                raise ValueError(f"{label} ({s_key}) violates order_eligible=False lock")
+            _validate_broker_entry_order_lock(
+                s_obj.get("broker_entry_order"), label=f"{label} ({s_key}).broker_entry_order"
+            )
+            _validate_broker_entry_order_lock(
+                s_obj.get("broker_protective_order"),
+                label=f"{label} ({s_key}).broker_protective_order",
+            )
+            refuse_live_endpoints(s_obj)
 
 
 def _validate_existing_staged_preset_row(
@@ -2044,9 +2192,7 @@ def _validate_existing_staged_preset_row(
             f"Pre-existing staged preset {aid} venue_profile {vp!r} "
             f"disagrees with venue {venue_u!r}"
         )
-    _validate_broker_entry_order_lock(
-        item.get("broker_entry_order"), label=f"Pre-existing staged preset {aid}"
-    )
+    _validate_nested_preset_safety_locks(item, label=f"Pre-existing staged preset {aid}")
     sop = item.get("session_order_presets")
     if isinstance(sop, Mapping):
         sess_u = str(item.get("session") or "").strip().upper()
@@ -2329,9 +2475,7 @@ def _persist_staged_preset_batch_locked(
             or not vp_chk.startswith(f"{v_chk}_")
         ):
             raise ValueError(f"Staged preset {aid} violates qty=1 / paper-only safety locks")
-        _validate_broker_entry_order_lock(
-            p_norm.get("broker_entry_order"), label=f"Staged preset {aid}"
-        )
+        _validate_nested_preset_safety_locks(p_norm, label=f"Staged preset {aid}")
         _validate_strict_json_value(
             p_norm,
             path=f"$.preset[{aid}]",
@@ -2363,38 +2507,54 @@ def _persist_staged_preset_batch_locked(
         ) = _load_audit_staged_state_full(audit_db)
         exec_evidence_ids = _collect_executed_tv_alert_ids(eff_manifest_dir)
         executed_all = executed_archived_ids | exec_evidence_ids
-        # Reconcile any archived/executed rows still surviving on JSON from an interrupted prune.
+        # Reconcile archived/executed rows (full legacy+canonical family) surviving on JSON.
+        archived_low = {a.lower() for a in archived_audit_ids}
         for stale_arch in list(merged_presets.keys()):
-            if stale_arch.lower() in executed_all or stale_arch.lower() in archived_audit_ids:
+            stale_fam = _preset_alert_id_family(merged_presets[stale_arch]) | {stale_arch.lower()}
+            if stale_fam & executed_all or stale_fam & archived_low:
                 merged_presets.pop(stale_arch, None)
                 merged_contracts.pop(stale_arch, None)
         stale_pending: list[str] = []
         unresolved_pending: dict[str, str] = {}
         for p_aid, p_digest in pending_digests.items():
-            if p_aid in archived_audit_ids or (
-                p_aid in merged_presets
-                and (
-                    not p_digest
-                    or _preset_pending_content_sha256(merged_presets[p_aid]) == p_digest
-                )
+            p_low = p_aid.lower()
+            matched_row = next(
+                (
+                    row
+                    for ek, row in merged_presets.items()
+                    if ek.lower() == p_low or p_low in _preset_alert_id_family(row)
+                ),
+                None,
+            )
+            if p_low in archived_low or (
+                matched_row is not None
+                and bool(p_digest)
+                and _preset_pending_content_sha256(matched_row) == p_digest
             ):
                 stale_pending.append(p_aid)
             else:
-                unresolved_pending[p_aid] = p_digest
+                unresolved_pending[p_low] = p_digest
         if stale_pending:
             _clear_staged_publications_pending(audit_db, sorted(stale_pending))
 
         batch_aids = [aid for aid, _, _ in prepared]
         for aid, p_copy, contract in prepared:
-            aid_fam = _preset_alert_id_family(p_copy)
+            aid_fam = _preset_alert_id_family(p_copy) | {aid.lower()}
             if aid_fam & executed_all:
                 raise ValueError(f"Refused reactivation of EXECUTED_ARCHIVED alert_id {aid}")
-            if aid in unresolved_pending:
-                exp_dig = unresolved_pending[aid]
+            pend_hit = next((pk for pk in aid_fam if pk in unresolved_pending), None)
+            if pend_hit is not None:
+                exp_dig = unresolved_pending[pend_hit]
                 if not exp_dig or _preset_pending_content_sha256(p_copy) != exp_dig:
                     raise ValueError(
                         f"Pending publication digest mismatch during recovery for alert_id {aid}"
                     )
+            for ek in list(merged_presets.keys()):
+                if ek != aid and (
+                    (_preset_alert_id_family(merged_presets[ek]) | {ek.lower()}) & aid_fam
+                ):
+                    merged_presets.pop(ek, None)
+                    merged_contracts.pop(ek, None)
             merged_presets[aid] = p_copy
             merged_contracts[aid] = contract
 
@@ -2747,16 +2907,20 @@ def validate_rth_oto_stop_feasibility(
     is_alp_rth = vu == "ALPACA" and sess_u == "RTH"
     if vu == "IBKR" and sess_u == "RTH":
         for s_px in stops_to_check:
+            if (route_side == "LONG" and s_px >= entry_limit_price) or (
+                route_side == "SHORT" and s_px <= entry_limit_price
+            ):
+                raise ValueError(
+                    f"{sess_u} stop {s_px} violates causal {route_side} direction from "
+                    f"entry_limit_price {entry_limit_price}"
+                )
             lim_exceeds = abs(Fraction(entry_limit_price) - Fraction(s_px)) > Fraction(
                 _risk.MAX_STOP_LOSS_PCT
             ) * Fraction(entry_limit_price)
-            trig_exceeds = abs(Fraction(ref_price) - Fraction(s_px)) > Fraction(
-                _risk.MAX_STOP_LOSS_PCT
-            ) * Fraction(ref_price)
-            if lim_exceeds and trig_exceeds:
+            if lim_exceeds:
                 raise ValueError(
                     f"{sess_u} stop {s_px} exceeds immutable risk cap {_risk.MAX_STOP_LOSS_PCT} "
-                    f"from entry_limit_price {entry_limit_price} and trigger_price {ref_price}"
+                    f"from executable entry_limit_price {entry_limit_price}"
                 )
         return
     bases_to_check: tuple[tuple[str, Decimal], ...] = (
@@ -3033,6 +3197,13 @@ def validate_session_preset_contract(
                 eff_entry_lim = _eng.compute_collared_entry_limit_price(
                     ref_price, route_side, eff_entry_collar
                 )
+                if (out_side == "BUY" and q_stop >= eff_entry_lim) or (
+                    out_side == "SELL" and q_stop <= eff_entry_lim
+                ):
+                    raise ValueError(
+                        f"{out_side} stop {q_stop} violates causal direction from "
+                        f"entry_limit_price {eff_entry_lim}"
+                    )
                 for _bl, _bp in (("ref_price", ref_price), ("entry_limit_price", eff_entry_lim)):
                     if abs(Fraction(_bp) - Fraction(q_stop)) > Fraction(
                         _risk.MAX_STOP_LOSS_PCT
@@ -3332,6 +3503,7 @@ def _build_staged_session_order_presets(
         alpaca_venue_profile=alp_vp,
         alpaca_max_rpm=alp_rpm,
         inverse_hedge_symbol=pair_symbol,
+        venue=venue,
     )
     return enrich_session_order_presets_with_broker_metadata(
         raw_presets,
@@ -3467,6 +3639,8 @@ def prune_and_archive_staged_presets(
     always_write: bool = False,
     _allow_kept_revalidation_defer: bool = False,
     _commit_staged_write: bool = True,
+    _commit_duckdb_archive: bool = True,
+    _kept_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Prune expired, legacy, and already-executed presets from staged_tv_presets.json.
 
@@ -3622,8 +3796,13 @@ def prune_and_archive_staged_presets(
             row_ts_ms = _opt_db_int(item.get("ts_utc_ms"))
             staged_dt = _parse_iso_utc(item.get("staged_at_utc"))
 
+            item_fam = (
+                (_preset_alert_id_family(item) | {aid_low})
+                if aid_low
+                else _preset_alert_id_family(item)
+            )
             archive_status: str | None = None
-            if aid_low and aid_low in exec_ids:
+            if aid_low and (item_fam & exec_ids):
                 archive_status = "EXECUTED_ARCHIVED"
             elif (
                 not vp
@@ -3643,8 +3822,10 @@ def prune_and_archive_staged_presets(
                 )
                 or (
                     staged_dt is not None
-                    and staged_dt <= ts_now
-                    and not _is_same_session_instance(staged_dt, ts_now, cur_sess)
+                    and (
+                        staged_dt > ts_now + timedelta(seconds=1)
+                        or not _is_same_session_instance(staged_dt, ts_now, cur_sess)
+                    )
                 )
                 or (
                     max_age_ms is not None
@@ -3832,7 +4013,13 @@ def prune_and_archive_staged_presets(
             }
             rendered_out = _render_strict_json_text(out_doc)
 
-        if safe_to_archive:
+        if _kept_out is not None:
+            _kept_out["presets"] = [dict(k) for k in kept]
+            _kept_out["contracts"] = dict(kept_contracts)
+            _kept_out["safe_to_archive"] = [dict(s) for s in safe_to_archive]
+            _kept_out["archive_meta"] = dict(archive_meta)
+
+        if safe_to_archive and _commit_duckdb_archive:
             persist_tv_presets_duckdb(
                 eff_duckdb,
                 safe_to_archive,
@@ -4280,8 +4467,19 @@ def stage_tv_alert_preset(
     expected_source: _IntakeSource = "tradingview_pine_v6",
     observed_data_source: str | None = None,
     observed_data_ts_utc_ms: int | None = None,
+    now_ms: int | None = None,
+    now_utc: datetime | None = None,
 ) -> dict[str, Any]:
     """Validate, prune stale/executed on live intake, deduplicate, and atomically stage preset."""
+    if not require_affirmative_borrow:
+        raise ValueError(
+            "Refusing require_affirmative_borrow=False on writable stage_tv_alert_preset"
+        )
+    eff_now_ms = (
+        now_ms
+        if now_ms is not None
+        else (int(now_utc.astimezone(UTC).timestamp() * 1000) if now_utc is not None else None)
+    )
     wl_data = _load_watchlist_manifest(watchlist_path)
     preset = validate_tv_alert_payload(
         payload,
@@ -4292,6 +4490,7 @@ def stage_tv_alert_preset(
         expected_source=expected_source,
         observed_data_source=observed_data_source,
         observed_data_ts_utc_ms=observed_data_ts_utc_ms,
+        now_ms=eff_now_ms,
     )
     # Preview may replay a historical bar under an overnight profile, but cannot
     # stage a sub-minute, closed-market, or cross-session bell bar.
@@ -4311,9 +4510,19 @@ def stage_tv_alert_preset(
         raise ValueError(f"Staged preset is not strictly JSON-serializable: {exc}") from exc
     with _staged_file_lock(staged_path):
         if live_intake and staged_path.is_file():
+            prune_now = (
+                now_utc.astimezone(UTC)
+                if now_utc is not None
+                else datetime.fromtimestamp(
+                    (eff_now_ms / 1000.0)
+                    if eff_now_ms is not None
+                    else (time.time_ns() / 1_000_000_000),
+                    tz=UTC,
+                )
+            )
             prune_and_archive_staged_presets(
                 staged_path=staged_path,
-                now_utc=datetime.fromtimestamp(time.time_ns() / 1_000_000_000, tz=UTC),
+                now_utc=prune_now,
             )
         persist_staged_preset_record(
             staged_path,
@@ -4335,6 +4544,10 @@ def _stage_tv_alert_batch(
     require_affirmative_borrow: bool = True,
 ) -> list[dict[str, Any]]:
     """Validate an entire alert batch fail-closed before committing atomically to all stores."""
+    if not require_affirmative_borrow:
+        raise ValueError(
+            "Refusing require_affirmative_borrow=False on writable _stage_tv_alert_batch"
+        )
     if not items:
         raise ValueError("Empty alert batch refused")
     if len(items) == 1:
@@ -4705,7 +4918,7 @@ def resolve_or_stage_symbol_alert(
         if isinstance(venue_profile, str) and venue_profile.strip()
         else None
     )
-    wl_manifest_reuse = _load_watchlist_manifest(watchlist_path)
+    wl_manifest_reuse: Mapping[str, Any] | None = None
 
     def _row_is_valid_reusable(
         row: Any,
@@ -4766,7 +4979,7 @@ def resolve_or_stage_symbol_alert(
             return False
         try:
             refuse_live_endpoints(row)
-            _validate_broker_entry_order_lock(row.get("broker_entry_order"), label="reused")
+            _validate_nested_preset_safety_locks(row, label="reused")
             _validate_strict_json_value(
                 row,
                 path="$.reused",
@@ -4840,6 +5053,9 @@ def resolve_or_stage_symbol_alert(
                 validate_local_stop_price=True,
             )
             if side_norm == "SELL":
+                nonlocal wl_manifest_reuse
+                if wl_manifest_reuse is None:
+                    wl_manifest_reuse = _load_watchlist_manifest(watchlist_path)
                 row_sym_chk = str(row.get("symbol") or "").strip().upper()
                 wl_entry_reuse = _lookup_watchlist_entry(wl_manifest_reuse, row_sym_chk)
                 _check_manifest_ssr_not_active_or_corrupt(
@@ -4873,10 +5089,9 @@ def resolve_or_stage_symbol_alert(
         if not _is_same_session_instance(row_dt, now, sess_norm):
             return False
         staged_dt = _parse_iso_utc(row.get("staged_at_utc"))
-        if (
-            staged_dt is not None
-            and staged_dt <= now
-            and not _is_same_session_instance(staged_dt, now, sess_norm)
+        if staged_dt is not None and (
+            staged_dt > now + timedelta(seconds=1)
+            or not _is_same_session_instance(staged_dt, now, sess_norm)
         ):
             return False
         return require_session is None or sess_norm == require_session
@@ -4889,11 +5104,8 @@ def resolve_or_stage_symbol_alert(
         )
         blocked = _collect_executed_tv_alert_ids(eff_manifest_dir)
         audit_db = _resolve_tv_audit_duckdb_path(staged_path)
-        try:
-            _, arch_ids, pend_dig, exec_ids = _load_audit_staged_state_full(audit_db)
-            blocked |= {a.lower() for a in arch_ids} | exec_ids | {p.lower() for p in pend_dig}
-        except (OSError, ValueError):
-            pass
+        _, arch_ids, pend_dig, exec_ids = _load_audit_staged_state_full(audit_db)
+        blocked |= {a.lower() for a in arch_ids} | exec_ids | {p.lower() for p in pend_dig}
         return blocked
 
     def _read_reusable_candidates(cand_path: Path) -> list[Any]:
@@ -8522,7 +8734,7 @@ def ingest_decision11_intake_event(
                         retained_acquisition_evidence=retained_acquisition_evidence,
                         now_utc=eff_now_utc,
                     )
-                    if actionable_preset_emitted and payload.get("payload") is not None:
+                    if actionable_preset_emitted:
                         eff_wl_d11 = (
                             movers_doc
                             if movers_doc is not None
@@ -8536,14 +8748,38 @@ def ingest_decision11_intake_event(
                                 )
                             )
                         )
-                        try:
-                            _validate_decision11_staged_preset(
-                                dict(payload), watchlist_manifest=eff_wl_d11
-                            )
-                        except ValueError as exc_p:
-                            actionable_preset_emitted = False
-                            outcome = DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED
-                            reason = f"DECISION11_PRESET_ELIGIBILITY_FAILED:{exc_p}"
+                        d11_now_ms = int(ts_now.timestamp() * 1000)
+                        if payload.get("payload") is not None:
+                            try:
+                                _validate_decision11_staged_preset(
+                                    dict(payload),
+                                    watchlist_manifest=eff_wl_d11,
+                                    now_ms=d11_now_ms,
+                                )
+                            except ValueError as exc_p:
+                                actionable_preset_emitted = False
+                                outcome = DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED
+                                reason = f"DECISION11_PRESET_ELIGIBILITY_FAILED:{exc_p}"
+                        elif envelope.event_disposition == "ENTRY" and envelope.side == "SELL":
+                            try:
+                                d11_venue = (
+                                    "IBKR"
+                                    if envelope.paper_route == "IBKR_PAPER_4002"
+                                    else "ALPACA"
+                                )
+                                d11_wl_entry = _lookup_watchlist_entry(eff_wl_d11, envelope.symbol)
+                                _check_non_live_short_borrow(
+                                    envelope.symbol,
+                                    venue=d11_venue,
+                                    wl_entry=d11_wl_entry,
+                                    now_ms=d11_now_ms,
+                                    require_affirmative_borrow=True,
+                                    watchlist_manifest=eff_wl_d11,
+                                )
+                            except ValueError as exc_p:
+                                actionable_preset_emitted = False
+                                outcome = DECISION11_OUTCOME_ENTRY_TRIGGER_NOT_SATISFIED
+                                reason = f"DECISION11_PRESET_ELIGIBILITY_FAILED:{exc_p}"
                     if actionable_preset_emitted:
                         preset_record: dict[str, Any] = {
                             "schema_version": DECISION11_INTAKE_SCHEMA_VERSION,
@@ -8808,6 +9044,7 @@ def _validate_decision11_staged_preset(
     envelope: Mapping[str, Any],
     *,
     watchlist_manifest: Mapping[str, Any] | None = None,
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
     """Validate a prospective Decision-11 ENTRY wire before committing acceptance or staging."""
     raw_wire = envelope.get("payload")
@@ -8832,6 +9069,7 @@ def _validate_decision11_staged_preset(
         venue=expected_venue,
         live_intake=False,
         require_affirmative_borrow=True,
+        now_ms=now_ms,
     )
     if (
         type(preset.get("qty")) is not int
@@ -9032,7 +9270,6 @@ def _stage_validated_decision11_batch(
     with _staged_file_lock(staged_path):
         merged_presets, merged_contracts = _load_and_validate_existing_staged_store(staged_path)
 
-        staged_json_ids: set[str] = {k.lower() for k in merged_presets}
         (
             active_audit_ids,
             archived_audit_ids,
@@ -9045,20 +9282,26 @@ def _stage_validated_decision11_batch(
         active_low = {a.lower() for a in active_audit_ids}
         pend_low = {k.lower(): v for k, v in pending_digests.items()}
         for stale_a in list(merged_presets):
-            if stale_a.lower() in executed_all or stale_a.lower() in archived_low:
+            stale_fam = _preset_alert_id_family(merged_presets[stale_a]) | {stale_a.lower()}
+            if stale_fam & executed_all or stale_fam & archived_low:
                 merged_presets.pop(stale_a, None)
                 merged_contracts.pop(stale_a, None)
-        staged_json_ids = {k.lower() for k in merged_presets}
 
         stale_pending: list[str] = []
         matched_pending: set[str] = set()
         for p_aid, p_digest in pend_low.items():
+            matched_row = next(
+                (
+                    row
+                    for ek, row in merged_presets.items()
+                    if ek.lower() == p_aid or p_aid in _preset_alert_id_family(row)
+                ),
+                None,
+            )
             if p_aid in archived_low or (
-                p_aid in merged_presets
-                and (
-                    not p_digest
-                    or _preset_pending_content_sha256(merged_presets[p_aid]) == p_digest
-                )
+                matched_row is not None
+                and bool(p_digest)
+                and _preset_pending_content_sha256(matched_row) == p_digest
             ):
                 stale_pending.append(p_aid)
                 matched_pending.add(p_aid)
@@ -9066,27 +9309,33 @@ def _stage_validated_decision11_batch(
             _clear_staged_publications_pending(audit_db, sorted(stale_pending))
 
         pending_pub_ids = set(pend_low.keys()) - matched_pending
-        staged_matching_json = {aid for aid in staged_json_ids if aid not in pending_pub_ids}
+        staged_matching_fams: set[str] = set()
+        for k_m, r_m in merged_presets.items():
+            if k_m.lower() not in pending_pub_ids:
+                staged_matching_fams |= _preset_alert_id_family(r_m) | {k_m.lower()}
         ever_staged: set[str] = (
-            staged_matching_json | archived_low | executed_all | (active_low - pending_pub_ids)
+            staged_matching_fams | archived_low | executed_all | (active_low - pending_pub_ids)
         )
 
         to_stage: list[tuple[dict[str, Any], str, dict[str, Any], dict[str, Any]]] = []
         for res, aid, p_dict, contract in prepared_items:
-            aid_fam = _preset_alert_id_family(p_dict)
+            aid_fam = _preset_alert_id_family(p_dict) | {aid.lower()}
             if aid in ever_staged:
                 continue
-            if aid in pending_pub_ids:
-                exp_dig = pend_low.get(aid, "")
+            if aid_fam & executed_all:
+                raise ValueError(f"Refused reactivation of EXECUTED_ARCHIVED alert_id {aid}")
+            if aid_fam & ever_staged:
+                continue
+            pend_hit = next((pk for pk in aid_fam if pk in pending_pub_ids), None)
+            if pend_hit is not None:
+                exp_dig = pend_low.get(pend_hit, "")
                 if not exp_dig or _preset_pending_content_sha256(p_dict) != exp_dig:
                     raise ValueError(
                         f"Pending Decision-11 recovery digest mismatch for alert_id {aid}"
                     )
-                pending_pub_ids.discard(aid)
-            if aid_fam & executed_all:
-                raise ValueError(f"Refused reactivation of EXECUTED_ARCHIVED alert_id {aid}")
+                pending_pub_ids.discard(pend_hit)
             to_stage.append((res, aid, p_dict, contract))
-            ever_staged.add(aid)
+            ever_staged.update(aid_fam)
 
         if not to_stage:
             return []
@@ -9468,8 +9717,17 @@ def ingest_decision11_publisher_manifest(
         )
         validated_preset: dict[str, Any] | None = None
         if envelope.get("event_disposition") == "ENTRY" and staged_path is not None:
+            pub_now_dt = (
+                eff_now_z
+                if eff_recv_clock_z is not None
+                else (
+                    (now_utc or _rc._parse_utc_instant(gen_at) or datetime.now(UTC)).astimezone(UTC)
+                )
+            )
             validated_preset = _validate_decision11_staged_preset(
-                envelope, watchlist_manifest=eff_movers
+                envelope,
+                watchlist_manifest=eff_movers,
+                now_ms=int(pub_now_dt.timestamp() * 1000),
             )
         prepared.append((envelope, cand, validated_preset))
 

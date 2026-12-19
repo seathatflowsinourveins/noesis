@@ -932,6 +932,7 @@ def _ensure_symbol_session_order_presets(
         alpaca_venue_profile=alp_vp,
         alpaca_max_rpm=alp_rpm,
         inverse_hedge_symbol=pair_symbol,
+        venue=("IBKR" if str(venue_profile).strip().upper().startswith("IBKR") else "ALPACA"),
     )
     mech, _, label = _execution_mechanism_details(
         "OVERNIGHT", ts_utc=ts_utc, venue_profile=venue_profile
@@ -4422,12 +4423,34 @@ def _build_symbol_order_card(
     cand_entry = _parse_strict_finite_decimal(raw_entry_px, "entry_price")
     if cand_entry < Decimal("0.0001"):
         raise ValueError(f"Order card {sym} price {cand_entry} below minimum 0.0001")
-    entry_px_dec = _risk.quantize_rule_612(cand_entry, side=r_side, is_stop=False)
-    if cand_entry != entry_px_dec:
-        raise ValueError(
-            f"Order card {sym} entry_price {cand_entry} violates Rule-612 grid "
-            f"(expected {entry_px_dec})"
+    q_entry_ref = _risk.quantize_rule_612(cand_entry, side=r_side, is_stop=False)
+    min_exec_entry: Decimal | None = None
+    if (
+        cand_entry != q_entry_ref
+        and row.get("live_price") is None
+        and row.get("schema_version") is None
+        and row.get("trigger_price") is not None
+    ):
+        sop_card = row.get("session_order_presets")
+        active_card_sp = sop_card.get(sess) if isinstance(sop_card, Mapping) else None
+        raw_el = row.get("entry_limit_price") or (
+            active_card_sp.get("entry_limit_price") if isinstance(active_card_sp, Mapping) else None
         )
+        if raw_el is not None:
+            cand_el = _parse_strict_finite_decimal(raw_el, "entry_limit_price")
+            if cand_el >= Decimal("0.0001") and cand_el == _risk.quantize_rule_612(
+                cand_el, side=r_side, is_stop=False
+            ):
+                min_exec_entry = cand_el
+    if min_exec_entry is not None:
+        entry_px_dec = min_exec_entry
+    else:
+        entry_px_dec = q_entry_ref
+        if cand_entry != entry_px_dec:
+            raise ValueError(
+                f"Order card {sym} entry_price {cand_entry} violates Rule-612 grid "
+                f"(expected {entry_px_dec})"
+            )
     entry_px_f = float(entry_px_dec)
     natr_f = _opt_float(row.get("natr_pct"), min_val=0.0001) or 0.015
     natr_dec = Decimal(str(round(natr_f, 6)))
@@ -4525,6 +4548,13 @@ def _build_symbol_order_card(
         else (ov_el_now if ov_el_now is not None else float(levels["entry_limit"]))
     )
     entry_limit_d = Decimal(str(entry_limit_f))
+    if (r_side == "LONG" and levels["stop_px"] >= entry_limit_d) or (
+        r_side == "SHORT" and levels["stop_px"] <= entry_limit_d
+    ):
+        raise ValueError(
+            f"Order card {sym} stop {levels['stop_px']} violates causal {r_side} "
+            f"ordering vs entry_limit_price {entry_limit_d}"
+        )
     if abs(entry_limit_d - levels["stop_px"]) > entry_limit_d * _risk.MAX_STOP_LOSS_PCT:
         raise ValueError(
             f"Order card {sym} entry_limit_price {entry_limit_d} "
@@ -4538,6 +4568,19 @@ def _build_symbol_order_card(
         if ov_sl_p is not None
         else (ov_sl_now if ov_sl_now is not None else float(levels["stop_limit"]))
     )
+    stop_limit_d = Decimal(str(stop_limit_f))
+    if (r_side == "LONG" and stop_limit_d > levels["stop_px"]) or (
+        r_side == "SHORT" and stop_limit_d < levels["stop_px"]
+    ):
+        raise ValueError(
+            f"Order card {sym} stop_limit_price {stop_limit_d} violates causal {r_side} "
+            f"ordering vs stop {levels['stop_px']}"
+        )
+    if abs(levels["stop_px"] - stop_limit_d) > levels["stop_px"] * _risk.MAX_STOP_LOSS_PCT:
+        raise ValueError(
+            f"Order card {sym} stop_limit_price {stop_limit_d} exceeds bounded collar "
+            f"from stop {levels['stop_px']}"
+        )
     stop_dist_pct_f = _opt_float(row.get("stop_now_pct"), min_val=0.0001) or float(
         levels["stop_dist_pct"]
     )
@@ -7405,7 +7448,7 @@ def _check_movers_bars_causal(movers: Mapping[str, Any], gen_dt: datetime) -> No
                     )
             if row_checked and not row_violated:
                 causal_valid += 1
-    if first_violation is not None and causal_valid == 0:
+    if first_violation is not None:
         raise ValueError(first_violation)
 
 
@@ -9143,294 +9186,326 @@ def refresh_tickets_from_paths(
     vp, vu = resolve_venue_profile(venue, venue_profile=venue_profile)
     manifest_dir = movers_path.parent
     audit_db_path = out_dir / "tv_half_auto_audit.duckdb"
-    prune_reports: list[dict[str, Any]] = []
-    for staged_cand in (
-        manifest_dir / "staged_tv_presets.json",
-        out_dir / "staged_tv_presets.json",
-    ):
-        if staged_cand.is_file():
-            prune_reports.append(
-                prune_and_archive_staged_presets(
-                    staged_path=staged_cand,
-                    manifest_dir=manifest_dir,
-                    duckdb_path=audit_db_path,
-                    now_utc=now_utc,
-                )
-            )
-    manual_staged = _load_manual_staged_presets(out_dir, manifest_dir)
-    paper_coord = _collect_paper_farm_coordination(manifest_dir, bundle, out_dir=out_dir)
-    # Item 1041 / 667: never fall back to quarantined Dec 4 calibration manifest.
-    early_mover_tuning = _read_json_optional(manifest_dir / "early_mover_tuning_manifest.json")
-    historical_audit = _read_json_optional(
-        manifest_dir / "historical_extreme_mover_calibration_manifest.json"
-    ) or _read_json_optional(manifest_dir / "historical_early_mover_audit_manifest.json")
-    tv_cloud_sync = (
-        _read_json_optional(out_dir / "tv_mcp_sync_receipt.json")
-        or _read_json_optional(out_dir / "tv_cloud_mcp_sync_manifest.json")
-        or _read_json_optional(manifest_dir / "tv_sota_pack" / "tv_mcp_sync_receipt.json")
-        or _read_json_optional(manifest_dir / "tv_sota_pack" / "tv_cloud_mcp_sync_manifest.json")
-    )
-    starred_frontier = _read_json_optional(
-        manifest_dir / "starred_frontier_landscape_manifest.json"
-    )
-    l15_formal_audit = _read_json_optional(manifest_dir / "l15_supply_chain_and_formal_audit.json")
-    doc = build_half_auto_tickets(
-        movers,
-        bundle=bundle,
-        venue=vu,
-        venue_profile=vp,
-        now_utc=now_utc,
-        paper_coordination=paper_coord,
-        tv_cloud_sync=tv_cloud_sync,
-    )
-    doc["offline_diagnostics"] = diagnostics
-    doc["paper_farm_coordination"] = paper_coord
-    if prune_reports:
-        # These CLI diagnostics contain absolute workstation paths; do not publish them.
-        doc["staged_prune_summary"] = {
-            k: v for k, v in prune_reports[-1].items() if k not in {"staged_path", "duckdb_path"}
-        }
-    if manual_staged:
-        doc["manual_staged_presets"] = manual_staged
-
-    staged_scan_doc: dict[str, Any] | None = None
-    extreme_presets: list[dict[str, Any]] = []
-    early_ignition_presets: list[dict[str, Any]] = []
-    meta_by_id: dict[str, dict[str, Any]] = {}
-    is_paper_staging_vp = vp not in _LIVE_VENUE_PROFILES and vp in _PAPER_VENUE_PROFILES
-    if movers.get("schema_version") == "tier0.whole-market-movers.v2" and is_paper_staging_vp:
-        # Replace only the scanner-owned snapshot; manual/Pine intake has its own history.
-        macro_regime_int = int((doc.get("macro_regime") or {}).get("regime", 0))
-        for t in doc["tickets"]:
-            if _row_is_held(t):
-                continue
-            if (
-                t["side"] == "SELL"
-                and macro_regime_int != -1
-                and t.get("peak_confirmed") is not True
-            ):
-                continue
-            allow_t = t["side"] != "SELL"
-            if t["side"] == "SELL" and (vu != "ALPACA" or t["active_session"] != "OVERNIGHT"):
-                wl_e = next(
-                    (
-                        me
-                        for me in movers.get("entries") or ()
-                        if isinstance(me, Mapping)
-                        and str(me.get("symbol") or "").strip().upper()
-                        == str(t.get("symbol") or "").strip().upper()
-                    ),
-                    None,
-                )
-                expected_bsrc = {"ALPACA": "alpaca_paper_asset", "IBKR": "ibkr_paper_4002"}[vu]
-                b_as_of = wl_e.get("borrow_as_of_utc") if isinstance(wl_e, Mapping) else None
-                ssr_blk = False
-                try:
-                    from tier0_sota.tv.bridge import (
-                        _check_manifest_ssr_not_active_or_corrupt,
-                        _parse_borrow_observation_utc,
-                    )
-
-                    _check_manifest_ssr_not_active_or_corrupt(
-                        str(t.get("symbol") or "").strip().upper(),
-                        movers,
-                        wl_e,
-                        now_ms=int(eff_wall_now.timestamp() * 1000),
-                    )
-                    _parse_borrow_observation_utc(
-                        b_as_of, now_ms=int(eff_wall_now.timestamp() * 1000)
-                    )
-                except ValueError:
-                    ssr_blk = True
-                allow_t = bool(
-                    not ssr_blk
-                    and isinstance(wl_e, Mapping)
-                    and wl_e.get("shortable") is True
-                    and wl_e.get("easy_to_borrow") is True
-                    and wl_e.get("borrow_source") == expected_bsrc
-                )
-            if allow_t:
-                t_vp = str(t.get("venue_profile") or vp).strip().upper()
-                if t_vp in _LIVE_VENUE_PROFILES or t_vp not in _PAPER_VENUE_PROFILES:
-                    continue
-                try:
-                    validated = validate_tv_alert_payload(
-                        t["tv_alert_preset"],
-                        watchlist_manifest=movers,
-                        venue=vu,
-                        require_affirmative_borrow=True,
-                        now_ms=int(eff_wall_now.timestamp() * 1000),
-                    )
-                except ValueError:
-                    continue
-                if t.get("preset_tier") == "SESSION_EARLY_IGNITION_PRESET":
-                    early_ignition_presets.append(validated)
-                else:
-                    extreme_presets.append(validated)
-                meta_by_id[str(validated["alert_id"])] = {
-                    "action_gate": t.get("action_gate"),
-                    "reverse_short_mode": t.get("reverse_short_mode"),
-                    "archetype": t.get("archetype"),
-                    "pair_symbol": t.get("pair_symbol"),
-                    "order_preset_id": t.get("order_preset_id"),
-                    "venue_profile": t_vp,
-                }
-        presets = [*extreme_presets, *early_ignition_presets]
-        doc["staged_count"] = len(presets)
-        staged_scan_doc = {
-            "schema_version": "tier0.staged-tv-presets.v1",
-            "scan_generated_at_utc": movers["generated_at_utc"],
-            "active_session": doc["active_session"],
-            "venue_profile": vp,
-            "paper_only": True,
-            "live_execution_enabled": False,
-            "semi_auto_confirmed": False,
-            "extreme_mover_confirmed_count": len(extreme_presets),
-            "session_early_ignition_count": len(early_ignition_presets),
-            "presets": presets,
-        }
-    elif movers.get("schema_version") == "tier0.whole-market-movers.v2":
-        doc["staged_count"] = 0
-
-    # Sync canonical Pine scripts to destination BEFORE building receipt/layout/convergence,
-    # keeping `synced_pine_shas` immutable so receipt write verifies on-disk parity against sync.
-    synced_pine_shas = sync_pine_scripts_to_pack(out_dir, write=True)
-    if not _is_native_pine_source_dir(out_dir):
-        raise ValueError(
-            f"Refusing to write TV SOTA pack after non-native destination check: {out_dir}"
-        )
-    pine_shas = dict(synced_pine_shas)
-    ex_map = _build_exchange_map_from_movers(movers, manifest_dir=manifest_dir)
-    grand_ranking = _resolve_grand_market_ranking(movers, manifest_dir=manifest_dir)
-    workflow_manifest = _read_json_optional(
-        manifest_dir / "1000rpm_lossless_workflow_manifest.json"
-    )
-
-    order_presets = build_tv_order_presets(
-        doc,
-        manual_staged_presets=manual_staged,
-        paper_coordination=paper_coord,
-        tv_cloud_sync=tv_cloud_sync,
-        movers_entries=movers.get("entries") or (),
-        exchange_map=ex_map,
-        full_market_sweep_summary=movers.get("full_market_sweep_summary"),
-        full_market_top_movers=movers.get("full_market_top_movers") or (),
-        early_stage_ignition_movers=movers.get("early_stage_ignition_movers") or (),
-    )
-    order_presets["offline_diagnostics"] = diagnostics
-    tickets_md = render_tickets_markdown(doc)
-    order_preset_cards_md = render_order_preset_cards_markdown(order_presets)
-    wl_movers_first_txt = render_tv_movers_first_watchlist(
-        doc["tickets"],
-        exchange_map=ex_map,
-        ranked_entries=movers.get("entries"),
-        staged_presets=manual_staged,
-        first_hint_movers=movers.get("first_hint_unusual_volume_movers"),
-        early_stage_movers=movers.get("early_stage_ignition_movers"),
-        full_market_movers=movers.get("full_market_top_movers"),
-        grand_ranking=grand_ranking or None,
-    )
-    wl_landscape_txt = render_tv_landscape_extreme_movers_watchlist(
-        doc["tickets"],
-        exchange_map=ex_map,
-        ranked_entries=movers.get("entries"),
-        first_hint_movers=movers.get("first_hint_unusual_volume_movers"),
-        early_stage_movers=movers.get("early_stage_ignition_movers"),
-        full_market_movers=movers.get("full_market_top_movers"),
-        grand_ranking=grand_ranking or None,
-    )
-    wl_high_liq_txt = render_tv_high_liq_mid_large_caps_watchlist(
-        doc["tickets"],
-        exchange_map=ex_map,
-        ranked_entries=movers.get("entries"),
-        grand_ranking=grand_ranking or None,
-    )
-    watchlist_payload = build_tv_watchlist_sync_payload(
-        doc,
-        movers=movers,
-        manual_staged_presets=manual_staged,
-        sync_receipt=tv_cloud_sync or None,
-        exchange_map=ex_map,
-        grand_ranking=grand_ranking or None,
-        workflow_manifest=workflow_manifest,
-    )
-    refreshed_receipt = refresh_tv_mcp_sync_receipt(
-        out_dir=out_dir,
-        manifest_dir=manifest_dir,
-        doc=doc,
-        order_presets=order_presets,
-        watchlist_payload=watchlist_payload,
-        pine_shas=pine_shas,
-        staged_manual_count=len(manual_staged),
-        now_utc=now_utc,
-        write=False,
-    )
-    if refreshed_receipt:
-        tv_cloud_sync = refreshed_receipt
-        watchlist_payload = build_tv_watchlist_sync_payload(
-            doc,
-            movers=movers,
-            manual_staged_presets=manual_staged,
-            sync_receipt=tv_cloud_sync,
-            exchange_map=ex_map,
-            grand_ranking=grand_ranking or None,
-            workflow_manifest=workflow_manifest,
-        )
-
-    layout_bp = build_tv_layout_blueprints(
-        doc,
-        order_presets=order_presets,
-        pine_shas=pine_shas,
-        early_mover_tuning=early_mover_tuning,
-        historical_audit=historical_audit,
-        tv_cloud_sync=tv_cloud_sync,
-        starred_frontier=starred_frontier,
-        l15_formal_audit=l15_formal_audit,
-        movers=movers,
-        exchange_map=ex_map,
-        grand_ranking=grand_ranking or None,
-    )
-    layout_quickstart_md = render_tv_layout_quickstart_markdown(layout_bp)
-    alert_screener_bp = build_tv_alert_and_screener_blueprints(
-        doc,
-        layout_bp=layout_bp,
-        movers=movers,
-        watchlist_payload=watchlist_payload,
-        exchange_map=ex_map,
-        now_utc=now_utc,
-        grand_ranking=grand_ranking or None,
-    )
-    grand_alerts_doc = build_tv_grand_rank_alerts_document(
-        alert_screener_bp, grand_ranking=grand_ranking or None
-    )
-    alerts_playbook_md = render_tv_alerts_and_screener_playbook_markdown(alert_screener_bp)
-    convergence_doc = build_tv_upstream_sota_convergence_manifest(
-        doc,
-        movers=movers,
-        order_presets=order_presets,
-        watchlist_payload=watchlist_payload,
-        layout_bp=layout_bp,
-        pine_shas=pine_shas,
-        tv_cloud_sync=tv_cloud_sync,
-        now_utc=now_utc,
-        grand_ranking=grand_ranking or None,
-        movers_first_watchlist_text=wl_movers_first_txt,
-    )
+    from contextlib import ExitStack
 
     from tier0_sota.tv.bridge import (
+        _check_non_live_short_borrow,
+        _clear_staged_publications_pending,
         _collect_executed_tv_alert_ids,
         _load_audit_staged_state_full,
+        _lookup_watchlist_entry,
         _preset_alert_id_family,
         _staged_file_lock,
     )
 
-    # All validations passed; hold one lock across audit DB, Parquet sync, & staged_scan JSON.
     staged_scan_path = out_dir / "staged_scan_presets.json"
-    with _staged_file_lock(staged_scan_path):
+    lock_targets = sorted(
+        {
+            manifest_dir / "staged_tv_presets.json",
+            out_dir / "staged_tv_presets.json",
+            staged_scan_path,
+        },
+        key=lambda lp: str(lp.resolve()),
+    )
+    prune_reports: list[dict[str, Any]] = []
+    with ExitStack() as refresh_lock_stack:
+        for lt in lock_targets:
+            refresh_lock_stack.enter_context(_staged_file_lock(lt))
+        for staged_cand in (
+            manifest_dir / "staged_tv_presets.json",
+            out_dir / "staged_tv_presets.json",
+        ):
+            if staged_cand.is_file():
+                prune_reports.append(
+                    prune_and_archive_staged_presets(
+                        staged_path=staged_cand,
+                        manifest_dir=manifest_dir,
+                        duckdb_path=audit_db_path,
+                        now_utc=now_utc,
+                    )
+                )
+        raw_manual_staged = _load_manual_staged_presets(out_dir, manifest_dir)
+        manual_staged: list[dict[str, Any]] = []
+        eff_wall_ms = int(eff_wall_now.timestamp() * 1000)
+        for m_item in raw_manual_staged:
+            if str(m_item.get("side") or "").strip().upper() == "SELL":
+                m_sym = str(m_item.get("symbol") or "").strip().upper()
+                m_vu = str(m_item.get("venue") or vu).strip().upper()
+                try:
+                    wl_m_e = _lookup_watchlist_entry(movers, m_sym)
+                    _check_non_live_short_borrow(
+                        m_sym,
+                        venue=m_vu,
+                        wl_entry=wl_m_e,
+                        now_ms=eff_wall_ms,
+                        require_affirmative_borrow=True,
+                        watchlist_manifest=movers,
+                    )
+                except ValueError:
+                    continue
+            manual_staged.append(m_item)
+        paper_coord = _collect_paper_farm_coordination(manifest_dir, bundle, out_dir=out_dir)
+        # Item 1041 / 667: never fall back to quarantined Dec 4 calibration manifest.
+        early_mover_tuning = _read_json_optional(manifest_dir / "early_mover_tuning_manifest.json")
+        historical_audit = _read_json_optional(
+            manifest_dir / "historical_extreme_mover_calibration_manifest.json"
+        ) or _read_json_optional(manifest_dir / "historical_early_mover_audit_manifest.json")
+        tv_cloud_sync = (
+            _read_json_optional(out_dir / "tv_mcp_sync_receipt.json")
+            or _read_json_optional(out_dir / "tv_cloud_mcp_sync_manifest.json")
+            or _read_json_optional(manifest_dir / "tv_sota_pack" / "tv_mcp_sync_receipt.json")
+            or _read_json_optional(
+                manifest_dir / "tv_sota_pack" / "tv_cloud_mcp_sync_manifest.json"
+            )
+        )
+        starred_frontier = _read_json_optional(
+            manifest_dir / "starred_frontier_landscape_manifest.json"
+        )
+        l15_formal_audit = _read_json_optional(
+            manifest_dir / "l15_supply_chain_and_formal_audit.json"
+        )
+        doc = build_half_auto_tickets(
+            movers,
+            bundle=bundle,
+            venue=vu,
+            venue_profile=vp,
+            now_utc=now_utc,
+            paper_coordination=paper_coord,
+            tv_cloud_sync=tv_cloud_sync,
+        )
+        doc["offline_diagnostics"] = diagnostics
+        doc["paper_farm_coordination"] = paper_coord
+        if prune_reports:
+            # These CLI diagnostics contain absolute workstation paths; do not publish them.
+            doc["staged_prune_summary"] = {
+                k: v
+                for k, v in prune_reports[-1].items()
+                if k not in {"staged_path", "duckdb_path"}
+            }
+        if manual_staged:
+            doc["manual_staged_presets"] = manual_staged
+
+        staged_scan_doc: dict[str, Any] | None = None
+        extreme_presets: list[dict[str, Any]] = []
+        early_ignition_presets: list[dict[str, Any]] = []
+        meta_by_id: dict[str, dict[str, Any]] = {}
+        is_paper_staging_vp = vp not in _LIVE_VENUE_PROFILES and vp in _PAPER_VENUE_PROFILES
+        if movers.get("schema_version") == "tier0.whole-market-movers.v2" and is_paper_staging_vp:
+            # Replace only the scanner-owned snapshot; manual/Pine intake has its own history.
+            macro_regime_int = int((doc.get("macro_regime") or {}).get("regime", 0))
+            for t in doc["tickets"]:
+                if _row_is_held(t):
+                    continue
+                if (
+                    t["side"] == "SELL"
+                    and macro_regime_int != -1
+                    and t.get("peak_confirmed") is not True
+                ):
+                    continue
+                allow_t = t["side"] != "SELL"
+                if t["side"] == "SELL" and (vu != "ALPACA" or t["active_session"] != "OVERNIGHT"):
+                    wl_e = _lookup_watchlist_entry(movers, str(t.get("symbol") or ""))
+                    expected_bsrc = {"ALPACA": "alpaca_paper_asset", "IBKR": "ibkr_paper_4002"}[vu]
+                    b_as_of = wl_e.get("borrow_as_of_utc") if isinstance(wl_e, Mapping) else None
+                    ssr_blk = False
+                    try:
+                        from tier0_sota.tv.bridge import (
+                            _check_manifest_ssr_not_active_or_corrupt,
+                            _parse_borrow_observation_utc,
+                        )
+
+                        _check_manifest_ssr_not_active_or_corrupt(
+                            str(t.get("symbol") or "").strip().upper(),
+                            movers,
+                            wl_e,
+                            now_ms=int(eff_wall_now.timestamp() * 1000),
+                        )
+                        _parse_borrow_observation_utc(
+                            b_as_of, now_ms=int(eff_wall_now.timestamp() * 1000)
+                        )
+                    except ValueError:
+                        ssr_blk = True
+                    allow_t = bool(
+                        not ssr_blk
+                        and isinstance(wl_e, Mapping)
+                        and wl_e.get("shortable") is True
+                        and wl_e.get("easy_to_borrow") is True
+                        and wl_e.get("borrow_source") == expected_bsrc
+                    )
+                if allow_t:
+                    t_vp = str(t.get("venue_profile") or vp).strip().upper()
+                    if t_vp in _LIVE_VENUE_PROFILES or t_vp not in _PAPER_VENUE_PROFILES:
+                        continue
+                    try:
+                        validated = validate_tv_alert_payload(
+                            t["tv_alert_preset"],
+                            watchlist_manifest=movers,
+                            venue=vu,
+                            require_affirmative_borrow=True,
+                            now_ms=int(eff_wall_now.timestamp() * 1000),
+                        )
+                    except ValueError:
+                        continue
+                    if t.get("preset_tier") == "SESSION_EARLY_IGNITION_PRESET":
+                        early_ignition_presets.append(validated)
+                    else:
+                        extreme_presets.append(validated)
+                    meta_by_id[str(validated["alert_id"])] = {
+                        "action_gate": t.get("action_gate"),
+                        "reverse_short_mode": t.get("reverse_short_mode"),
+                        "archetype": t.get("archetype"),
+                        "pair_symbol": t.get("pair_symbol"),
+                        "order_preset_id": t.get("order_preset_id"),
+                        "venue_profile": t_vp,
+                    }
+            presets = [*extreme_presets, *early_ignition_presets]
+            doc["staged_count"] = len(presets)
+            staged_scan_doc = {
+                "schema_version": "tier0.staged-tv-presets.v1",
+                "scan_generated_at_utc": movers["generated_at_utc"],
+                "active_session": doc["active_session"],
+                "venue_profile": vp,
+                "paper_only": True,
+                "live_execution_enabled": False,
+                "semi_auto_confirmed": False,
+                "extreme_mover_confirmed_count": len(extreme_presets),
+                "session_early_ignition_count": len(early_ignition_presets),
+                "presets": presets,
+            }
+        elif movers.get("schema_version") == "tier0.whole-market-movers.v2":
+            doc["staged_count"] = 0
+
+        # Sync canonical Pine scripts to destination BEFORE building receipt/layout/convergence,
+        # keeping `synced_pine_shas` immutable so receipt verifies on-disk parity.
+        synced_pine_shas = sync_pine_scripts_to_pack(out_dir, write=True)
+        if not _is_native_pine_source_dir(out_dir):
+            raise ValueError(
+                f"Refusing to write TV SOTA pack after non-native destination check: {out_dir}"
+            )
+        pine_shas = dict(synced_pine_shas)
+        ex_map = _build_exchange_map_from_movers(movers, manifest_dir=manifest_dir)
+        grand_ranking = _resolve_grand_market_ranking(movers, manifest_dir=manifest_dir)
+        workflow_manifest = _read_json_optional(
+            manifest_dir / "1000rpm_lossless_workflow_manifest.json"
+        )
+
+        order_presets = build_tv_order_presets(
+            doc,
+            manual_staged_presets=manual_staged,
+            paper_coordination=paper_coord,
+            tv_cloud_sync=tv_cloud_sync,
+            movers_entries=movers.get("entries") or (),
+            exchange_map=ex_map,
+            full_market_sweep_summary=movers.get("full_market_sweep_summary"),
+            full_market_top_movers=movers.get("full_market_top_movers") or (),
+            early_stage_ignition_movers=movers.get("early_stage_ignition_movers") or (),
+        )
+        order_presets["offline_diagnostics"] = diagnostics
+        tickets_md = render_tickets_markdown(doc)
+        order_preset_cards_md = render_order_preset_cards_markdown(order_presets)
+        wl_movers_first_txt = render_tv_movers_first_watchlist(
+            doc["tickets"],
+            exchange_map=ex_map,
+            ranked_entries=movers.get("entries"),
+            staged_presets=manual_staged,
+            first_hint_movers=movers.get("first_hint_unusual_volume_movers"),
+            early_stage_movers=movers.get("early_stage_ignition_movers"),
+            full_market_movers=movers.get("full_market_top_movers"),
+            grand_ranking=grand_ranking or None,
+        )
+        wl_landscape_txt = render_tv_landscape_extreme_movers_watchlist(
+            doc["tickets"],
+            exchange_map=ex_map,
+            ranked_entries=movers.get("entries"),
+            first_hint_movers=movers.get("first_hint_unusual_volume_movers"),
+            early_stage_movers=movers.get("early_stage_ignition_movers"),
+            full_market_movers=movers.get("full_market_top_movers"),
+            grand_ranking=grand_ranking or None,
+        )
+        wl_high_liq_txt = render_tv_high_liq_mid_large_caps_watchlist(
+            doc["tickets"],
+            exchange_map=ex_map,
+            ranked_entries=movers.get("entries"),
+            grand_ranking=grand_ranking or None,
+        )
+        watchlist_payload = build_tv_watchlist_sync_payload(
+            doc,
+            movers=movers,
+            manual_staged_presets=manual_staged,
+            sync_receipt=tv_cloud_sync or None,
+            exchange_map=ex_map,
+            grand_ranking=grand_ranking or None,
+            workflow_manifest=workflow_manifest,
+        )
+        refreshed_receipt = refresh_tv_mcp_sync_receipt(
+            out_dir=out_dir,
+            manifest_dir=manifest_dir,
+            doc=doc,
+            order_presets=order_presets,
+            watchlist_payload=watchlist_payload,
+            pine_shas=pine_shas,
+            staged_manual_count=len(manual_staged),
+            now_utc=now_utc,
+            write=False,
+        )
+        if refreshed_receipt:
+            tv_cloud_sync = refreshed_receipt
+            watchlist_payload = build_tv_watchlist_sync_payload(
+                doc,
+                movers=movers,
+                manual_staged_presets=manual_staged,
+                sync_receipt=tv_cloud_sync,
+                exchange_map=ex_map,
+                grand_ranking=grand_ranking or None,
+                workflow_manifest=workflow_manifest,
+            )
+
+        layout_bp = build_tv_layout_blueprints(
+            doc,
+            order_presets=order_presets,
+            pine_shas=pine_shas,
+            early_mover_tuning=early_mover_tuning,
+            historical_audit=historical_audit,
+            tv_cloud_sync=tv_cloud_sync,
+            starred_frontier=starred_frontier,
+            l15_formal_audit=l15_formal_audit,
+            movers=movers,
+            exchange_map=ex_map,
+            grand_ranking=grand_ranking or None,
+        )
+        layout_quickstart_md = render_tv_layout_quickstart_markdown(layout_bp)
+        alert_screener_bp = build_tv_alert_and_screener_blueprints(
+            doc,
+            layout_bp=layout_bp,
+            movers=movers,
+            watchlist_payload=watchlist_payload,
+            exchange_map=ex_map,
+            now_utc=now_utc,
+            grand_ranking=grand_ranking or None,
+        )
+        grand_alerts_doc = build_tv_grand_rank_alerts_document(
+            alert_screener_bp, grand_ranking=grand_ranking or None
+        )
+        alerts_playbook_md = render_tv_alerts_and_screener_playbook_markdown(alert_screener_bp)
+        convergence_doc = build_tv_upstream_sota_convergence_manifest(
+            doc,
+            movers=movers,
+            order_presets=order_presets,
+            watchlist_payload=watchlist_payload,
+            layout_bp=layout_bp,
+            pine_shas=pine_shas,
+            tv_cloud_sync=tv_cloud_sync,
+            now_utc=now_utc,
+            grand_ranking=grand_ranking or None,
+            movers_first_watchlist_text=wl_movers_first_txt,
+        )
+
+        # All validations passed; still holding refresh_lock_stack across audit DB, Parquet, & JSON.
         if not is_paper_staging_vp:
             staged_scan_path.unlink(missing_ok=True)
 
         persisted_audit = False
+        pending_scanner_aids: list[str] = []
         if staged_scan_doc is not None:
             _, _, _, exec_arch_ids = _load_audit_staged_state_full(audit_db_path)
             exec_all_ids = exec_arch_ids | _collect_executed_tv_alert_ids(manifest_dir)
@@ -9445,12 +9520,20 @@ def refresh_tickets_from_paths(
             staged_scan_doc["extreme_mover_confirmed_count"] = len(extreme_live)
             staged_scan_doc["session_early_ignition_count"] = len(early_live)
             doc["staged_count"] = len(kept_live)
+            pending_scanner_aids = [
+                str(p["alert_id"]).strip().lower() for p in kept_live if p.get("alert_id")
+            ]
             if extreme_live:
                 persist_tv_presets_duckdb(
                     audit_db_path,
                     extreme_live,
                     source="scanner_tickets",
                     meta_by_alert_id=meta_by_id,
+                    pending_publication_alert_ids=[
+                        str(p["alert_id"]).strip().lower()
+                        for p in extreme_live
+                        if p.get("alert_id")
+                    ],
                 )
                 persisted_audit = True
             if early_live:
@@ -9459,6 +9542,9 @@ def refresh_tickets_from_paths(
                     early_live,
                     source="scanner_early_ignition",
                     meta_by_alert_id=meta_by_id,
+                    pending_publication_alert_ids=[
+                        str(p["alert_id"]).strip().lower() for p in early_live if p.get("alert_id")
+                    ],
                 )
                 persisted_audit = True
 
@@ -9497,6 +9583,8 @@ def refresh_tickets_from_paths(
             )
         if staged_scan_doc is not None and is_paper_staging_vp:
             _atomic_write_text(staged_scan_path, json.dumps(staged_scan_doc, indent=2) + "\n")
+        if pending_scanner_aids:
+            _clear_staged_publications_pending(audit_db_path, sorted(pending_scanner_aids))
     pine_shas = read_destination_pine_shas(out_dir)
 
     artifacts_map = {
@@ -11587,7 +11675,14 @@ def run_preset_setup_automation(
     #      so malformed/forbidden rows (e.g. port 4001) are never published even temporarily.
     kept_presets: list[dict[str, Any]] = []
     revalidation_refused: list[dict[str, str]] = []
+    from tier0_sota.tv.bridge import (
+        _check_non_live_short_borrow,
+        _lookup_watchlist_entry,
+        persist_tv_presets_duckdb,
+    )
+
     with _staged_file_lock(staged_path):
+        kept_out: dict[str, Any] = {}
         prune_report = prune_and_archive_staged_presets(
             staged_path=staged_path,
             manifest_dir=manifest_dir,
@@ -11597,40 +11692,35 @@ def run_preset_setup_automation(
             always_write=True,
             _allow_kept_revalidation_defer=True,
             _commit_staged_write=False,
+            _commit_duckdb_archive=False,
+            _kept_out=kept_out,
         )
-        kept_doc: dict[str, Any] = {}
-        if staged_path.is_file():
-            loaded_kept = _loads_strict_json(
-                _read_regular_bytes_nofollow(staged_path).decode("utf-8"),
-                exact_staged_store=True,
-            )
-            if isinstance(loaded_kept, Mapping):
-                kept_doc = dict(loaded_kept)
-        existing_contracts = (
-            dict(kept_doc.get("preset_contracts_by_alert_id") or {})
-            if isinstance(kept_doc.get("preset_contracts_by_alert_id"), Mapping)
-            else {}
-        )
+        survivor_presets = kept_out.get("presets") or []
+        existing_contracts = kept_out.get("contracts") or {}
         kept_contracts: dict[str, Any] = {}
         store_changed = False
-        for raw_p in kept_doc.get("presets") or ():
+        now_ms_reval = int(ts_utc.timestamp() * 1000)
+        for raw_p in survivor_presets:
             if not isinstance(raw_p, Mapping) or not raw_p.get("symbol"):
                 store_changed = True
                 continue
             p_dict = dict(raw_p)
             aid_cur = str(p_dict.get("alert_id") or "").strip()
             existing_c = existing_contracts.get(aid_cur) if aid_cur else None
+            p_venue = str(p_dict.get("venue") or vu).strip().upper()
+            p_sym = str(p_dict.get("symbol") or "").strip().upper()
+            p_side = str(p_dict.get("side") or "").strip().upper()
             if (
                 not isinstance(p_dict.get("session_order_presets"), Mapping)
                 or len(p_dict["session_order_presets"]) < 4
             ):
-                p_venue = str(p_dict.get("venue") or vu).strip().upper()
                 try:
                     enriched = validate_tv_alert_payload(
                         p_dict,
                         watchlist_manifest=movers or None,
                         venue=p_venue,
                         live_intake=False,
+                        now_ms=now_ms_reval,
                     )
                     enriched["alert_id"] = str(p_dict.get("alert_id") or enriched["alert_id"])
                     if p_dict.get("staged_at_utc"):
@@ -11642,7 +11732,7 @@ def run_preset_setup_automation(
                     revalidation_refused.append(
                         {
                             "alert_id": aid_cur,
-                            "symbol": str(p_dict.get("symbol") or "").strip().upper(),
+                            "symbol": p_sym,
                             "reason": str(exc),
                         }
                     )
@@ -11653,6 +11743,20 @@ def run_preset_setup_automation(
                         p_dict,
                         contract=existing_c if isinstance(existing_c, Mapping) else None,
                     )
+                    if p_side == "SELL":
+                        if not movers:
+                            raise ValueError(
+                                f"SELL kept preset {aid_cur} missing fresh movers borrow manifest"
+                            )
+                        wl_k = _lookup_watchlist_entry(movers, p_sym)
+                        _check_non_live_short_borrow(
+                            p_sym,
+                            venue=p_venue,
+                            wl_entry=wl_k,
+                            now_ms=now_ms_reval,
+                            require_affirmative_borrow=True,
+                            watchlist_manifest=movers,
+                        )
                     kept_presets.append(validated_k)
                     if aid_cur:
                         kept_contracts[aid_cur] = (
@@ -11664,16 +11768,20 @@ def run_preset_setup_automation(
                     revalidation_refused.append(
                         {
                             "alert_id": aid_cur,
-                            "symbol": str(p_dict.get("symbol") or "").strip().upper(),
+                            "symbol": p_sym,
                             "reason": str(exc),
                         }
                     )
                     store_changed = True
-        if (
-            store_changed
-            or prune_report.get("archived_count", 0) > 0
-            or (staged_path.is_file() and kept_doc)
-        ):
+        deferred_archive = kept_out.get("safe_to_archive") or []
+        if deferred_archive:
+            persist_tv_presets_duckdb(
+                audit_db_path,
+                deferred_archive,
+                source="tv_bridge_prune",
+                meta_by_alert_id=kept_out.get("archive_meta"),
+            )
+        if store_changed or prune_report.get("archived_count", 0) > 0 or staged_path.is_file():
             _atomic_write_json(
                 staged_path,
                 {
@@ -11934,6 +12042,7 @@ def run_preset_setup_automation(
                     live_intake=eff_live_intake,
                     require_affirmative_borrow=True,
                     expected_source=source,
+                    now_utc=ts_utc,
                 )
             except ValueError:
                 continue

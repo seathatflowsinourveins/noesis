@@ -1403,11 +1403,17 @@ def test_wave1b_publisher_decision11_post_hook_stages_and_is_idempotent(
     monkeypatch.setattr(p, "_capture_publication_clock", lambda gates: _observer(1))
     monkeypatch.setattr(rc, "verify_release_code_digest", lambda release_dir=None: (digest, None))
     _orig_ingest_pub = tv_bridge.ingest_decision11_publisher_manifest
+    pub_live_now = datetime.fromisoformat(recv_clock["wall_utc"]) + timedelta(seconds=1)
     monkeypatch.setattr(
         tv_bridge,
         "ingest_decision11_publisher_manifest",
         lambda *a, **kw: _orig_ingest_pub(
-            *a, **{**kw, "historical_replay": kw.get("historical_replay", True)}
+            *a,
+            **{
+                **kw,
+                "historical_replay": kw.get("historical_replay", False),
+                "now_utc": kw.get("now_utc", pub_live_now),
+            },
         ),
     )
 
