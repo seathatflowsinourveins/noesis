@@ -1211,7 +1211,7 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         "STD;Volume%1Delta",
     ]
     assert layout_c["panes"][1]["scripts"] == ["STD;VWAP", "STD;Volume%1Delta"]
-    assert layout_c["panes"][0]["order_preset"] == "T0_OVERNIGHT_24X5_50BP"
+    assert "order_preset" not in layout_c["panes"][0]
     alp_empty_bp = build_tv_layout_blueprints(
         {"active_session": "OVERNIGHT", "venue": "ALPACA", "venue_profile": "ALPACA_PAPER_1000"}
     )
@@ -1224,7 +1224,12 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         )["panes"][0]
     )
     ibkr_bp = build_tv_layout_blueprints(
-        {"active_session": "OVERNIGHT", "venue": "IBKR", "venue_profile": "IBKR_PAPER_4002"}
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "IBKR",
+            "venue_profile": "IBKR_PAPER_4002",
+            "tickets": [{"symbol": "NVDA", "side": "BUY"}],
+        }
     )
     ibkr_c = next(
         lyt
@@ -1348,6 +1353,65 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
     )
     assert "order_preset" not in dis_mm_c["panes"][0]
+    # Phase-7 P1-2/3/4/5: empty focus suppresses presets/templates; qualified disarms;
+    # empty ticker component; mismatched row never mutates shared exchange map.
+    empty_ibkr = build_tv_layout_blueprints(
+        {"active_session": "OVERNIGHT", "venue": "IBKR", "venue_profile": "IBKR_PAPER_4002"}
+    )
+    assert empty_ibkr["primary_focus_symbol"] == ""
+    assert (
+        "order_preset"
+        not in next(
+            lyt
+            for lyt in empty_ibkr["tradingview_layouts"]
+            if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+        )["panes"][0]
+    )
+    empty_scr = build_tv_alert_and_screener_blueprints({"active_session": "RTH"})
+    assert empty_scr["tv_alert_v1_templates"] == []
+    dis_q_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "tickets": [
+                {"symbol": "AAPL", "tv_symbol": "NASDAQ:AAPL", "side": "BUY"},
+                {"symbol": "MSFT", "tv_symbol": "NASDAQ:MSFT", "side": "BUY"},
+            ],
+        },
+        grand_ranking={"disarmed_symbols": ["NASDAQ:AAPL"]},
+    )
+    assert dis_q_bp["primary_focus_symbol"] == "NASDAQ:MSFT"
+    empty_tok_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "tickets": [{"symbol": "AAPL", "tv_symbol": "NASDAQ:", "side": "BUY"}],
+        }
+    )
+    assert empty_tok_bp["primary_focus_symbol"] == ""
+    assert (
+        "order_preset"
+        not in next(
+            lyt
+            for lyt in empty_tok_bp["tradingview_layouts"]
+            if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+        )["panes"][0]
+    )
+    mm_ex_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "tickets": [
+                {"symbol": "AAPL", "tv_symbol": "NYSE:IBM", "side": "SELL"},
+                {"symbol": "AAPL", "side": "BUY"},
+            ],
+        },
+        exchange_map={"AAPL": "NASDAQ"},
+    )
+    assert mm_ex_bp["primary_focus_symbol"] == "NASDAQ:AAPL"
     scr_bp = build_tv_alert_and_screener_blueprints({"active_session": "RTH"})
     z_flag = next(
         f for f in scr_bp["pine_screener_plot_flags"] if f["plot_title"] == "T0_TA14_VWAP_Z_DIST"
@@ -1701,6 +1765,49 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         }
     )
     assert _nested_zero["cloud_watchlist_symbol_count"] == 0
+    # Phase-7 P1-1 & P2-6: preserve enclosing role through nested wrappers + deep flat metadata.
+    for _wrap_bad in (
+        {"cloud_watchlist": {"id": "357504680"}},
+        {"watchlist": {"id": "357504680"}},
+        {"watchlist_sync_payload": {"watchlist_id": "357504680"}},
+        {"tv_cloud_mcp_sync": {"cloud_watchlist_id": "357504680"}},
+        {"tv_cloud_sync": {"watchlist_id": "357504680"}},
+    ):
+        _dup_wrapped = {"watchlists": {"active": {"id": "357504680"}, "alert_bound": _wrap_bad}}
+        with pytest.raises(ValueError, match="Duplicate watchlist destination"):
+            build_tv_upstream_sota_convergence_manifest(
+                {"active_session": "RTH", "tickets": []},
+                watchlist_payload=_dup_wrapped,
+                tv_cloud_sync={"authenticated": True},
+            )
+        with pytest.raises(ValueError, match="Duplicate watchlist destination"):
+            build_tv_upstream_sota_convergence_manifest(
+                {"active_session": "RTH", "tickets": []},
+                tv_cloud_sync={"authenticated": True, "watchlist_sync_payload": _dup_wrapped},
+            )
+    _alert_only_scr = build_tv_alert_and_screener_blueprints(
+        {"active_session": "RTH"},
+        watchlist_payload={"watchlists": {"alert_bound": {"watchlist": {"id": "357553990"}}}},
+    )
+    assert _alert_only_scr["native_stock_screener_2_0"]["active_cloud_watchlist_id"] == "unknown"
+    for _wrap_key in ("tv_cloud_sync", "tv_cloud_mcp_sync"):
+        _deep_flat = _summarize_tv_cloud_mcp_sync(
+            {
+                "cloud_watchlist": {"id": "357504680"},
+                "watchlist_symbols": ["SPY"],
+                _wrap_key: {
+                    "watchlist_sync_payload": {
+                        "watchlist_id": "357504680",
+                        "name": "Desk",
+                        "symbols": [],
+                    }
+                },
+            }
+        )
+        assert (_deep_flat["cloud_watchlist_name"], _deep_flat["cloud_watchlist_symbol_count"]) == (
+            "Desk",
+            0,
+        )
     # P1-12: live_intake=True rejects injected clock before mkdir/pruning.
     import tempfile
 

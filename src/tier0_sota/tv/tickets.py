@@ -541,6 +541,8 @@ def _extract_exchange_entries(
             norm = _normalize_tv_exchange(ex_tok) or ex_tok.strip().upper()
             tok_sym = tv_sym_tok.strip().upper()
             if norm and tok_sym:
+                if sym and sym.split(":", 1)[-1].strip().upper() != tok_sym:
+                    continue
                 dest[tok_sym] = norm
                 if sym:
                     dest[sym] = norm
@@ -7260,11 +7262,26 @@ def _collect_watchlist_pair_candidates(
         active_out.append(doc.get("cloud_watchlist_id"))
         active_out.append(doc.get("watchlist_id"))
         alert_out.append(doc.get("alert_bound_watchlist_id"))
+        if (
+            active_records is not None
+            and doc
+            and any(doc.get(a) is not None for a in ("cloud_watchlist_id", "watchlist_id", "id"))
+            or (
+                active_records is not None
+                and doc
+                and any(
+                    k in doc
+                    for k in ("watchlist_name", "name", "symbols", "symbol_count", "symbols_count")
+                )
+            )
+        ):
+            active_records.append(doc)
     for k in ("cloud_watchlist", "watchlist"):
         sub = doc.get(k)
         if isinstance(sub, Mapping):
+            child_role = role if role is not None else "active"
             _collect_watchlist_pair_candidates(
-                sub, active_out, alert_out, seen, role="active", active_records=active_records
+                sub, active_out, alert_out, seen, role=child_role, active_records=active_records
             )
     wls = doc.get("watchlists")
     if isinstance(wls, Mapping):
@@ -7280,7 +7297,7 @@ def _collect_watchlist_pair_candidates(
             if nk == "watchlist_sync_payload":
                 (alert_out if role == "alert_bound" else active_out).append(sub.get("id"))
             _collect_watchlist_pair_candidates(
-                sub, active_out, alert_out, seen, role=None, active_records=active_records
+                sub, active_out, alert_out, seen, role=role, active_records=active_records
             )
 
 
@@ -7347,9 +7364,6 @@ def _summarize_tv_cloud_mcp_sync(doc: Mapping[str, Any] | None) -> dict[str, Any
     active_id, _ = _resolve_watchlist_pair_from_docs(
         doc, label_prefix="tv_mcp_sync_receipt.watchlists", active_records=wl_records
     )
-    raw_sync_payload = doc.get("watchlist_sync_payload")
-    if isinstance(raw_sync_payload, Mapping) and raw_sync_payload:
-        wl_records.append(raw_sync_payload)
     matching_wl_records = (
         [
             m
@@ -9393,28 +9407,27 @@ def _select_primary_focus_row(
     _extract_exchange_entries(tickets_list, merged_ex)
     _extract_exchange_entries(standby_list, merged_ex)
 
-    disarmed_syms = _extract_grand_disarmed_symbols(
-        movers,
-        grand,
-        extra_pools=(tickets_list, standby_list),
-    )
-
-    def _tv_sym(row: Mapping[str, Any]) -> str:
-        return _format_tv_row_symbol(row, exchange_map=merged_ex)
-
     def _base_ticker(val: Any) -> str:
         s = str(val or "").strip().upper()
         return s.split(":", 1)[-1].strip() if s else ""
 
+    raw_disarmed = _extract_grand_disarmed_symbols(
+        movers,
+        grand,
+        extra_pools=(tickets_list, standby_list),
+    )
+    disarmed_syms = {b for item in raw_disarmed if (b := _base_ticker(item))}
+
+    def _tv_sym(row: Mapping[str, Any]) -> str:
+        return _format_tv_row_symbol(row, exchange_map=merged_ex)
+
     def _safe_tv_sym(row: Mapping[str, Any]) -> str:
         tv = _tv_sym(row)
-        if not tv:
-            return ""
         disp_base = _base_ticker(tv)
         row_base = _base_ticker(row.get("symbol"))
-        if (disp_base and disp_base in disarmed_syms) or (
-            row_base and disp_base and row_base != disp_base
-        ):
+        if not disp_base:
+            return ""
+        if disp_base in disarmed_syms or (row_base and row_base != disp_base):
             return ""
         return tv
 
@@ -9516,11 +9529,7 @@ def _select_primary_focus_row(
                 tv := _safe_tv_sym(row)
             ):
                 return tv, _row_side(row)
-    primary_row = tickets_list[0] if tickets_list else (standby_list[0] if standby_list else {})
-    return (
-        _tv_sym(primary_row) or str(primary_row.get("tv_symbol") or "NASDAQ:TQQQ"),
-        "",
-    )
+    return ("", "")
 
 
 def _select_primary_focus_symbol(
@@ -9605,8 +9614,9 @@ def build_tv_layout_blueprints(
         "volume_max_height_pct": 20,
         "lower_subpane": "STD;Volume%1Delta",
     }
-    _overnight_preset_ok = vp == "IBKR_PAPER_4002" or (
-        vp == "ALPACA_PAPER_1000" and _primary_side in {"LONG", "BUY", "HEDGE"}
+    _overnight_preset_ok = bool(primary_sym) and (
+        vp == "IBKR_PAPER_4002"
+        or (vp == "ALPACA_PAPER_1000" and _primary_side in {"LONG", "BUY", "HEDGE"})
     )
     return {
         "schema_version": "tier0.tv-layout-blueprints.v1",
@@ -10609,126 +10619,136 @@ def build_tv_alert_and_screener_blueprints(
     standby_list = [s for s in doc.get("standby_presets", []) if isinstance(s, Mapping)]
     grand = _resolve_grand_market_ranking(movers, grand_ranking=grand_ranking)
     primary_tv_sym = str(
-        (layout_bp or {}).get("primary_focus_symbol") or ""
-    ) or _select_primary_focus_symbol(
-        tickets_list, standby_list, movers=movers, exchange_map=exchange_map, grand_ranking=grand
+        (layout_bp or {}).get("primary_focus_symbol")
+        if isinstance(layout_bp, Mapping) and "primary_focus_symbol" in layout_bp
+        else _select_primary_focus_symbol(
+            tickets_list,
+            standby_list,
+            movers=movers,
+            exchange_map=exchange_map,
+            grand_ranking=grand,
+        )
     )
-    focus_sym = primary_tv_sym.split(":", 1)[-1].strip().upper() or "NVDA"
-    focus_px = _compute_focus_px(primary_tv_sym, movers, tickets_list)
-    trigger_dec = Decimal(str(round(focus_px, 2)))
+    focus_sym = primary_tv_sym.split(":", 1)[-1].strip().upper() if primary_tv_sym else ""
     fh_sum = dict((movers or {}).get("first_hint_summary") or {})
-
-    templates = [
-        _build_validated_alert_template(
-            template_id="FIRST_HINT_UV_IGNITION",
-            title="First-Hint Pre-Parabolic Unusual Volume Ignition (LONG)",
-            symbol=focus_sym,
-            side="BUY",
-            session=active_sess,
-            venue=vu,
-            venue_profile=vp,
-            trigger_px=trigger_dec,
-            setup_archetype="HIDDEN_VOL_ACCUM",
-            script_kind="indicator",
-            order_preset_id="OMNI_FIRST_HINT_UV",
-            macro_regime=macro_int,
-            ts_utc=ts_utc,
-            extra_fields={
-                "rvol": 2.85,
-                "vol_buildup_ratio": 2.15,
-                "unusual_volume_buildup": True,
-                "momentum_trigger_reason": {
-                    "pine_screener_flag": "T0_PINE_SCREENER_FIRST_HINT",
-                    "ignition_window": "0.8%_to_8.0%_pre_parabolic",
+    focus_px = _compute_focus_px(primary_tv_sym, movers, tickets_list) if focus_sym else 0.0
+    if focus_sym:
+        trigger_dec = Decimal(str(round(focus_px, 2)))
+        templates = [
+            _build_validated_alert_template(
+                template_id="FIRST_HINT_UV_IGNITION",
+                title="First-Hint Pre-Parabolic Unusual Volume Ignition (LONG)",
+                symbol=focus_sym,
+                side="BUY",
+                session=active_sess,
+                venue=vu,
+                venue_profile=vp,
+                trigger_px=trigger_dec,
+                setup_archetype="HIDDEN_VOL_ACCUM",
+                script_kind="indicator",
+                order_preset_id="OMNI_FIRST_HINT_UV",
+                macro_regime=macro_int,
+                ts_utc=ts_utc,
+                extra_fields={
+                    "rvol": 2.85,
+                    "vol_buildup_ratio": 2.15,
+                    "unusual_volume_buildup": True,
+                    "momentum_trigger_reason": {
+                        "pine_screener_flag": "T0_PINE_SCREENER_FIRST_HINT",
+                        "ignition_window": "0.8%_to_8.0%_pre_parabolic",
+                    },
                 },
-            },
-        ),
-        _build_validated_alert_template(
-            template_id="DARKPOOL_BULL_BEAR_ABSORPTION",
-            title="Darkpool Bull / Bear Absorption (TRF >= 45% + Hidden Vol >= 1.8x)",
-            symbol=focus_sym,
-            side="BUY",
-            session=active_sess,
-            venue=vu,
-            venue_profile=vp,
-            trigger_px=trigger_dec,
-            setup_archetype="HIDDEN_VOL_ACCUM",
-            script_kind="indicator",
-            order_preset_id="DARKPOOL_UV_ABSORB",
-            macro_regime=macro_int,
-            ts_utc=ts_utc,
-            extra_fields={
-                "darkpool_trf_ratio": 0.58,
-                "hidden_volume_ratio": 2.1,
-                "unusual_volume_buildup": True,
-                "momentum_trigger_reason": {
-                    "pine_screener_flag": "T0_PINE_SCREENER_DP_ABSORB",
-                    "regime_filter": "TRF>=0.45_AND_RVOL>=2.0",
+            ),
+            _build_validated_alert_template(
+                template_id="DARKPOOL_BULL_BEAR_ABSORPTION",
+                title="Darkpool Bull / Bear Absorption (TRF >= 45% + Hidden Vol >= 1.8x)",
+                symbol=focus_sym,
+                side="BUY",
+                session=active_sess,
+                venue=vu,
+                venue_profile=vp,
+                trigger_px=trigger_dec,
+                setup_archetype="HIDDEN_VOL_ACCUM",
+                script_kind="indicator",
+                order_preset_id="DARKPOOL_UV_ABSORB",
+                macro_regime=macro_int,
+                ts_utc=ts_utc,
+                extra_fields={
+                    "darkpool_trf_ratio": 0.58,
+                    "hidden_volume_ratio": 2.1,
+                    "unusual_volume_buildup": True,
+                    "momentum_trigger_reason": {
+                        "pine_screener_flag": "T0_PINE_SCREENER_DP_ABSORB",
+                        "regime_filter": "TRF>=0.45_AND_RVOL>=2.0",
+                    },
                 },
-            },
-        ),
-        _build_validated_alert_template(
-            template_id="VCP_EP_BREAKOUT",
-            title="Minervini VCP / Stockbee EP Breakout (1m-1D Tight Base)",
-            symbol=focus_sym,
-            side="BUY",
-            session=active_sess,
-            venue=vu,
-            venue_profile=vp,
-            trigger_px=trigger_dec,
-            setup_archetype="VCP_BREAKOUT",
-            script_kind="strategy",
-            order_preset_id="MINERVINI_VCP_BREAKOUT",
-            macro_regime=macro_int,
-            ts_utc=ts_utc,
-            extra_fields={"technical_alignment_score": 82.0},
-        ),
-        _build_validated_alert_template(
-            template_id="MTF_1M_1D_ALIGNMENT",
-            title="Causal 1m/5m/15m/1h/1D Multi-Timeframe Alignment Continuation",
-            symbol=focus_sym,
-            side="BUY",
-            session=active_sess,
-            venue=vu,
-            venue_profile=vp,
-            trigger_px=trigger_dec,
-            setup_archetype="EARLY_EP_MOMENTUM_BURST",
-            script_kind="strategy",
-            order_preset_id="AUTO_REGIME_ADAPTIVE",
-            macro_regime=macro_int,
-            ts_utc=ts_utc,
-            extra_fields={
-                "technical_alignment_score": 86.0,
-                "momentum_trigger_reason": {
-                    "mtf_intervals": ["1m", "5m", "15m", "1h", "1D"],
-                    "barmerge": "gaps_off_lookahead_off",
+            ),
+            _build_validated_alert_template(
+                template_id="VCP_EP_BREAKOUT",
+                title="Minervini VCP / Stockbee EP Breakout (1m-1D Tight Base)",
+                symbol=focus_sym,
+                side="BUY",
+                session=active_sess,
+                venue=vu,
+                venue_profile=vp,
+                trigger_px=trigger_dec,
+                setup_archetype="VCP_BREAKOUT",
+                script_kind="strategy",
+                order_preset_id="MINERVINI_VCP_BREAKOUT",
+                macro_regime=macro_int,
+                ts_utc=ts_utc,
+                extra_fields={"technical_alignment_score": 82.0},
+            ),
+            _build_validated_alert_template(
+                template_id="MTF_1M_1D_ALIGNMENT",
+                title="Causal 1m/5m/15m/1h/1D Multi-Timeframe Alignment Continuation",
+                symbol=focus_sym,
+                side="BUY",
+                session=active_sess,
+                venue=vu,
+                venue_profile=vp,
+                trigger_px=trigger_dec,
+                setup_archetype="EARLY_EP_MOMENTUM_BURST",
+                script_kind="strategy",
+                order_preset_id="AUTO_REGIME_ADAPTIVE",
+                macro_regime=macro_int,
+                ts_utc=ts_utc,
+                extra_fields={
+                    "technical_alignment_score": 86.0,
+                    "momentum_trigger_reason": {
+                        "mtf_intervals": ["1m", "5m", "15m", "1h", "1D"],
+                        "barmerge": "gaps_off_lookahead_off",
+                    },
                 },
-            },
-        ),
-        _build_validated_alert_template(
-            template_id="PEAK_HIT_AUTO_REVERSE",
-            title="Parabolic Climax Peak-Hit Auto-Reverse (Flatten Long -> ETB Short / Inverse)",
-            symbol=focus_sym,
-            side="SELL",
-            session=active_sess,
-            venue=vu,
-            venue_profile=vp,
-            trigger_px=trigger_dec,
-            setup_archetype="PEAK_REVERSAL",
-            script_kind="strategy",
-            order_preset_id="PARABOLIC_EXHAUSTION_SHORT",
-            macro_regime=macro_int,
-            ts_utc=ts_utc,
-            extra_fields={
-                "peak_confirmed": True,
-                "auto_reverse_policy": "FLATTEN_FIRST_THEN_ETB_OR_INVERSE",
-                "momentum_trigger_reason": {
-                    "pine_screener_flag": "T0_PINE_SCREENER_PEAK_REV",
-                    "overnight_short_guard": "IBKR_OR_SOXS_SQQQ_IF_ALPACA_OVERNIGHT",
+            ),
+            _build_validated_alert_template(
+                template_id="PEAK_HIT_AUTO_REVERSE",
+                title=(
+                    "Parabolic Climax Peak-Hit Auto-Reverse (Flatten Long -> ETB Short / Inverse)"
+                ),
+                symbol=focus_sym,
+                side="SELL",
+                session=active_sess,
+                venue=vu,
+                venue_profile=vp,
+                trigger_px=trigger_dec,
+                setup_archetype="PEAK_REVERSAL",
+                script_kind="strategy",
+                order_preset_id="PARABOLIC_EXHAUSTION_SHORT",
+                macro_regime=macro_int,
+                ts_utc=ts_utc,
+                extra_fields={
+                    "peak_confirmed": True,
+                    "auto_reverse_policy": "FLATTEN_FIRST_THEN_ETB_OR_INVERSE",
+                    "momentum_trigger_reason": {
+                        "pine_screener_flag": "T0_PINE_SCREENER_PEAK_REV",
+                        "overnight_short_guard": "IBKR_OR_SOXS_SQQQ_IF_ALPACA_OVERNIGHT",
+                    },
                 },
-            },
-        ),
-    ]
+            ),
+        ]
+    else:
+        templates = []
 
     eff_layout = (
         dict(layout_bp)
