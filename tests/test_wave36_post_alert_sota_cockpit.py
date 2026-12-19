@@ -985,6 +985,26 @@ def test_tab5_midpoint_shadow_fail_closed_unavailable_and_w39e_scoreboard(
         encoding="utf-8",
     )
     assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    # R4 #2/#3/#4: suffix {{close}}e2, string concat, and single-quoted alert() bypass fail closed.
+    p15_pine.write_text(pine_orig.replace("{{close}}", "{{close}}e2", 1), encoding="utf-8")
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    p15_pine.write_text(
+        pine_orig.replace(
+            '\\"data_source\\":\\"tradingview_pine_v6\\"}")',
+            '\\"data_source\\":\\"tradingview_pine_v6\\"}" + " extra")',
+            1,
+        ),
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
+    p15_pine.write_text(
+        pine_orig
+        + "\nif early_ign_long\n"
+        + "    string p = 'price=\"'\n"
+        + "    alert(p + str.tostring(close) + '\"')\n",
+        encoding="utf-8",
+    )
+    assert cockpit.load_pine_companion_summary(p15_root).passes_v2_contract is False
     # P1-16: digest mismatch between file read and upstream audit fails closed.
     p15_pine.write_text(pine_orig, encoding="utf-8")
     from unittest.mock import patch

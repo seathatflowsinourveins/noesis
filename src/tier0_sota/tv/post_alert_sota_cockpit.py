@@ -282,26 +282,59 @@ _EXPECTED_DISPLAY_CONDITIONS: Final[dict[str, tuple[str, str]]] = {
 }
 
 
+def _strip_pine_strings(src: str) -> str:
+    """Replace single- and double-quoted Pine string literals (respecting escapes) with blanks."""
+    out: list[str] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        if ch in {"'", '"'}:
+            quote = ch
+            out.append(quote)
+            i += 1
+            while i < n:
+                c = src[i]
+                if c == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if c == quote:
+                    i += 1
+                    break
+                i += 1
+            out.append(quote)
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
 def _validate_pine_display_messages(stripped: str) -> bool:
-    """Validate all 3 alertcondition JSON messages strictly (dup keys, placeholders, binding)."""
+    """Validate all 3 alertcondition JSON messages strictly (sole literal, exact placeholders)."""
     from tier0_sota.tv import bridge as _bridge
     from tier0_sota.tv.publisher import _invalid_constant, _unique_object
 
-    pairs = re.findall(
-        r"(?m)^\s*alertcondition\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,[^\n]*?"
-        r'message\s*=\s*"((?:\\.|[^"\\])*)"',
-        stripped,
-    )
-    if len(pairs) != 3:
+    ac_lines = [ln for ln in stripped.splitlines() if re.match(r"^\s*alertcondition\s*\(", ln)]
+    if len(ac_lines) != 3:
         return False
+    line_re = re.compile(
+        r"^\s*alertcondition\s*\(\s*([A-Za-z_][A-Za-z0-9_]*)\s*,[^\n]*?"
+        r'\bmessage\s*=\s*"((?:\\.|[^"\\])*)"\s*\)\s*$'
+    )
     seen: set[str] = set()
-    for cond_name, raw_esc in pairs:
+    for ln in ac_lines:
+        m = line_re.match(ln)
+        if m is None:
+            return False
+        cond_name, raw_esc = m.group(1), m.group(2)
         expected = _EXPECTED_DISPLAY_CONDITIONS.get(cond_name)
         if expected is None or cond_name in seen:
             return False
         seen.add(cond_name)
         unesc = raw_esc.replace('\\"', '"')
-        if '"symbol":"{{ticker}}"' not in unesc or '"trigger_price":{{close}}' not in unesc:
+        if not re.search(r'"symbol"\s*:\s*"\{\{ticker\}\}"\s*[,}]', unesc):
+            return False
+        if not re.search(r'"trigger_price"\s*:\s*\{\{close\}\}\s*[,}]', unesc):
             return False
         rendered = unesc.replace("{{ticker}}", "SPY").replace("{{close}}", "100.0")
         try:
@@ -313,7 +346,11 @@ def _validate_pine_display_messages(stripped: str) -> bool:
             validated = _bridge.validate_tv_display_alert_payload(doc)
         except (ValueError, json.JSONDecodeError):
             return False
-        if (validated["signal"], validated["side"]) != expected:
+        if (
+            (validated["signal"], validated["side"]) != expected
+            or validated["symbol"] != "SPY"
+            or validated["trigger_price"] != 100.0
+        ):
             return False
     return seen == set(_EXPECTED_DISPLAY_CONDITIONS)
 
@@ -329,7 +366,7 @@ def load_pine_companion_summary(repo_root: Path | None = None) -> PineCompanionC
         raw_src = companion_path.read_text(encoding="utf-8")
         raw_sha = hashlib.sha256(raw_src.encode("utf-8")).hexdigest()
         stripped = _tv_layout._strip_pine_comments(raw_src)
-        code_no_strings = re.sub(r'"(?:\\.|[^"\\])*"', '""', stripped)
+        code_no_strings = _strip_pine_strings(stripped)
         raw_alert_calls = len(re.findall(r"(?m)(?<![\w.])alert\s*\(", code_no_strings))
         display_msgs_ok = _validate_pine_display_messages(stripped)
         audit = _tv_layout.audit_pure_upstream_pine_script(companion_path, resolved)

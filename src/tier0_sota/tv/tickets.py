@@ -8164,26 +8164,23 @@ def build_tv_watchlist_sync_payload(
     top10_membership_sha256 = hashlib.sha256(",".join(top10_syms).encode("utf-8")).hexdigest()
     tv_cloud_sync = _summarize_tv_cloud_mcp_sync(sync_receipt)
     raw_receipt_wls = sync_receipt.get("watchlists") if isinstance(sync_receipt, Mapping) else None
-    nested_active_wl_id = (
-        raw_receipt_wls["active"].get("watchlist_id")
-        if isinstance(raw_receipt_wls, Mapping)
-        and isinstance(raw_receipt_wls.get("active"), Mapping)
-        else None
-    )
+
+    def _nested_wl_ids(role: str) -> tuple[Any, ...]:
+        if not isinstance(raw_receipt_wls, Mapping):
+            return ()
+        entry = raw_receipt_wls.get(role)
+        if not isinstance(entry, Mapping):
+            return ()
+        return tuple(entry.get(k) for k in ("cloud_watchlist_id", "watchlist_id", "id"))
+
     active_cloud_wl_id = _resolve_authorized_watchlist_id(
         tv_cloud_sync.get("cloud_watchlist_id"),
-        nested_active_wl_id,
+        *_nested_wl_ids("active"),
         label="watchlists.active",
-    )
-    nested_alert_wl_id = (
-        raw_receipt_wls["alert_bound"].get("watchlist_id")
-        if isinstance(raw_receipt_wls, Mapping)
-        and isinstance(raw_receipt_wls.get("alert_bound"), Mapping)
-        else None
     )
     alert_cloud_wl_id = _resolve_authorized_watchlist_id(
         sync_receipt.get("alert_bound_watchlist_id") if isinstance(sync_receipt, Mapping) else None,
-        nested_alert_wl_id,
+        *_nested_wl_ids("alert_bound"),
         label="watchlists.alert_bound",
     )
     if active_cloud_wl_id and alert_cloud_wl_id and active_cloud_wl_id == alert_cloud_wl_id:
@@ -9467,16 +9464,29 @@ def build_tv_layout_blueprints(
         "lower_subpane": "STD;Volume%1Delta",
     }
     _primary_bare = primary_sym.split(":", 1)[-1].strip().upper()
+    _grand_pool = (
+        (grand_ranking or {}).get("top_candidates") if isinstance(grand_ranking, Mapping) else ()
+    )
+    _mov_pool = (
+        (
+            *((movers or {}).get("first_hint_unusual_volume_movers") or ()),
+            *((movers or {}).get("early_stage_ignition_movers") or ()),
+        )
+        if isinstance(movers, Mapping)
+        else ()
+    )
     _primary_side = next(
         (
             str(item.get("side") or "").strip().upper()
-            for item in (*tickets_list, *standby_list)
-            if str(item.get("symbol") or "").split(":", 1)[-1].strip().upper() == _primary_bare
+            for item in (*tickets_list, *standby_list, *(_grand_pool or ()), *_mov_pool)
+            if isinstance(item, Mapping)
+            and str(item.get("symbol") or "").split(":", 1)[-1].strip().upper() == _primary_bare
+            and str(item.get("side") or "").strip()
         ),
         "",
     )
     _overnight_preset_ok = vp == "IBKR_PAPER_4002" or (
-        vp == "ALPACA_PAPER_1000" and _primary_side != "SELL"
+        vp == "ALPACA_PAPER_1000" and _primary_side in {"LONG", "BUY", "HEDGE"}
     )
     return {
         "schema_version": "tier0.tv-layout-blueprints.v1",
@@ -11055,12 +11065,27 @@ def build_tv_upstream_sota_convergence_manifest(
             "+ ###02_EARLY_STAGE_IGNITION_TOP"
         )
 
+    _cloud_sync_sum = _summarize_tv_cloud_mcp_sync(cloud_doc) if cloud_doc else {}
+    _cloud_wls = (
+        cloud_doc.get("watchlists") if isinstance(cloud_doc.get("watchlists"), Mapping) else {}
+    )
+
+    def _cloud_role_ids(role: str) -> tuple[Any, ...]:
+        entry = _cloud_wls.get(role) if isinstance(_cloud_wls, Mapping) else None
+        if not isinstance(entry, Mapping):
+            return ()
+        return tuple(entry.get(k) for k in ("cloud_watchlist_id", "watchlist_id", "id"))
+
     _conv_active_wl = _resolve_authorized_watchlist_id(
         wl_active.get("watchlist_id"),
+        _cloud_sync_sum.get("cloud_watchlist_id"),
+        *_cloud_role_ids("active"),
         label="convergence.verified_cloud_watchlists.active",
     )
     _conv_alert_wl = _resolve_authorized_watchlist_id(
         wl_alert.get("watchlist_id"),
+        cloud_doc.get("alert_bound_watchlist_id"),
+        *_cloud_role_ids("alert_bound"),
         label="convergence.verified_cloud_watchlists.alert_bound",
     )
     if _conv_active_wl and _conv_alert_wl and _conv_active_wl == _conv_alert_wl:

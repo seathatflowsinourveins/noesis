@@ -1193,7 +1193,61 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
         for lyt in layout_bp["tradingview_layouts"]
         if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
     )
+    assert layout_c["panes"][0]["scripts"] == [
+        "pine/pure_upstream/tier0_pure_upstream_sota_24x5.pine",
+        "STD;VWAP",
+        "Session Volume Profile (SVP)",
+        "STD;Volume",
+        "STD;Volume%1Delta",
+    ]
+    assert layout_c["panes"][1]["scripts"] == ["STD;VWAP", "STD;Volume%1Delta"]
     assert layout_c["panes"][0]["order_preset"] == "T0_OVERNIGHT_24X5_50BP"
+    alp_empty_bp = build_tv_layout_blueprints(
+        {"active_session": "OVERNIGHT", "venue": "ALPACA", "venue_profile": "ALPACA_PAPER_1000"}
+    )
+    assert (
+        "order_preset"
+        not in next(
+            lyt
+            for lyt in alp_empty_bp["tradingview_layouts"]
+            if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+        )["panes"][0]
+    )
+    ibkr_bp = build_tv_layout_blueprints(
+        {"active_session": "OVERNIGHT", "venue": "IBKR", "venue_profile": "IBKR_PAPER_4002"}
+    )
+    ibkr_c = next(
+        lyt
+        for lyt in ibkr_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+    )
+    assert ibkr_c["panes"][0]["order_preset"] == "T0_OVERNIGHT_24X5_50BP"
+    gr_sell_bp = build_tv_layout_blueprints(
+        {
+            "active_session": "OVERNIGHT",
+            "venue": "ALPACA",
+            "venue_profile": "ALPACA_PAPER_1000",
+            "tickets": [],
+        },
+        grand_ranking={
+            "top_candidates": [
+                {
+                    "symbol": "NVDA",
+                    "side": "SELL",
+                    "tier": "DECISIVE_TIER_S",
+                    "last_price": 140.0,
+                    "spread_bps": 4.0,
+                }
+            ]
+        },
+    )
+    gr_sell_c = next(
+        lyt
+        for lyt in gr_sell_bp["tradingview_layouts"]
+        if lyt["layout_id"] == "LAYOUT_C_OVERNIGHT_24X5_IBKR_2PANE"
+    )
+    assert "order_preset" not in gr_sell_c["panes"][0]
+    assert gr_sell_c["panes"][0]["order_preset_incompatible_for_venue"] == "ALPACA_PAPER_1000:SELL"
     incompat_bp = build_tv_layout_blueprints(
         {"active_session": "OVERNIGHT", "venue": "ALPACA", "venue_profile": "ALPACA_PAPER_200"}
     )
@@ -1266,6 +1320,24 @@ def test_item400_f6_alertcondition_display_only_contract() -> None:
                 }
             },
             tv_cloud_sync={"authenticated": True},
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_watchlist_sync_payload(
+            {"active_session": "RTH", "tickets": [], "standby_presets": []},
+            sync_receipt={
+                "watchlists": {"active": {"watchlist_id": "357504680", "id": "357054653"}}
+            },
+        )
+    with pytest.raises(ValueError, match="Retired watchlist ID"):
+        build_tv_upstream_sota_convergence_manifest(
+            {"active_session": "RTH", "tickets": []},
+            watchlist_payload={
+                "watchlists": {
+                    "active": {"watchlist_id": "357504680"},
+                    "alert_bound": {"watchlist_id": "357553990"},
+                }
+            },
+            tv_cloud_sync={"authenticated": True, "cloud_watchlist": {"id": "357054653"}},
         )
     # P1-12: live_intake=True rejects injected clock before mkdir/pruning.
     import tempfile
