@@ -1574,10 +1574,10 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       fi
     done
     if [[ "${#tracked_units[@]}" -gt 0 ]] && command -v systemctl >/dev/null 2>&1; then
-      repo_real="$(realpath -m -- "$repo")"
+      repo_real="$(realpath -m -- "$repo" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$repo")"
       canonical_native_repo=""
       if [[ -n "${HOME:-}" && "${HOME}" != "/" ]]; then
-        canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"
+        canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "${HOME}/noesis")"
       fi
       origin_url="$(git -C "$repo" remote get-url origin 2>/dev/null || true)"
       if [[ -z "$canonical_native_repo" || "$repo_real" != "$canonical_native_repo" || ! "$origin_url" =~ ^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$ ]]; then
@@ -1635,7 +1635,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
     add_restart_service() {
       local svc="$1"
       local existing
-      for existing in "${services_to_restart[@]}"; do
+      for existing in ${services_to_restart[@]+"${services_to_restart[@]}"}; do
         [[ "$existing" == "$svc" ]] && return 0
       done
       services_to_restart+=("$svc")
@@ -1644,7 +1644,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       add_restart_service "tier0-paper-farm-execution.service"
       add_restart_service "tier0-openbb-backend.service"
     fi
-    for unit in "${changed_system_units[@]}"; do
+    for unit in ${changed_system_units[@]+"${changed_system_units[@]}"}; do
       case "$unit" in
         tier0-paper-farm-execution.service|tier0-duckdb-ui.service)
           add_restart_service "$unit"
@@ -1666,7 +1666,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       fi
     done
     openbb_restarted=0
-    for unit in "${services_to_restart[@]}"; do
+    for unit in ${services_to_restart[@]+"${services_to_restart[@]}"}; do
       if command -v systemctl >/dev/null 2>&1 && systemctl is-active --quiet "$unit" 2>/dev/null; then
         if [[ "$(id -u)" -eq 0 ]]; then
           if ! systemctl restart "$unit"; then
@@ -1693,7 +1693,7 @@ prod-sync repo=(env_var_or_default('TIER0_REPO_ROOT', home_directory() + '/noesi
       done
     fi
     # Enable & start newly installed or updated system timers AFTER daemon-reload.
-    for tmr in "${timers_to_enable[@]}"; do
+    for tmr in ${timers_to_enable[@]+"${timers_to_enable[@]}"}; do
       if command -v systemctl >/dev/null 2>&1; then
         if [[ "$(id -u)" -eq 0 ]]; then
           if ! systemctl enable --now "$tmr"; then
@@ -4369,7 +4369,7 @@ open-orca-wsl *args:
     done
     gui_profile="${ORCA_WSL_GUI_PROFILE:-$HOME/.config/orca-wsl-gui}"
     serve_profile="$HOME/.config/orca"
-    if [[ "$(realpath -m "$gui_profile")" == "$(realpath -m "$serve_profile")" ]]; then
+    if [[ "$(realpath -m "$gui_profile" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$gui_profile")" == "$(realpath -m "$serve_profile" 2>/dev/null || python3 -c 'import os,sys; print(os.path.realpath(sys.argv[1]))' "$serve_profile")" ]]; then
       echo "open-orca-wsl FAIL: refusing shared headless orca-serve profile '$gui_profile'; must stay isolated from $serve_profile" >&2
       exit 1
     fi

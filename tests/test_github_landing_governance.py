@@ -2801,7 +2801,11 @@ def test_docker_proof_and_prod_sync_recipes_are_fail_closed() -> None:
     assert "tier0-workstation-sota-guard.service" in prod_body
     assert "systemctl daemon-reload" in prod_body
     assert 'systemd_dir="/etc/systemd/system"' in prod_body
-    assert 'canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"' in prod_body
+    assert (
+        'canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || '
+        'python3 -c \'import os,sys; print(os.path.realpath(sys.argv[1]))\' "${HOME}/noesis")"'
+        in prod_body
+    )
     assert '[[ "$repo_real" != "/mnt/z/noesis"' not in prod_body
     assert "TIER0_SYSTEMD_UNIT_DIR" not in prod_body
     assert "sudo -n true" not in prod_body
@@ -3127,7 +3131,10 @@ def test_prod_sync_handles_lockfiles_rebuilds_daemons_and_retry(tmp_path: Path) 
     def render_systemd_fixture_script() -> Path:
         raw = render_script(prod_repo, "apply").read_text(encoding="utf-8")
         assert 'systemd_dir="/etc/systemd/system"' in raw
-        canon_line = 'canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"'
+        canon_line = (
+            'canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || '
+            'python3 -c \'import os,sys; print(os.path.realpath(sys.argv[1]))\' "${HOME}/noesis")"'
+        )
         assert canon_line in raw
         assert '[[ "$repo_real" != "/mnt/z/noesis"' not in raw
         origin_rx = (
@@ -3726,7 +3733,11 @@ def test_prod_sync_canonical_ext4_origin_and_mount_controls(tmp_path: Path) -> N
     just_text = (REPO_ROOT / "justfile").read_text(encoding="utf-8")
     prod_template = _extract_just_os_recipe(just_text, "prod-sync", "unix")
     assert 'systemd_dir="/etc/systemd/system"' in prod_template
-    assert 'canonical_native_repo="$(realpath -m -- "${HOME}/noesis")"' in prod_template
+    assert (
+        'canonical_native_repo="$(realpath -m -- "${HOME}/noesis" 2>/dev/null || '
+        'python3 -c \'import os,sys; print(os.path.realpath(sys.argv[1]))\' "${HOME}/noesis")"'
+        in prod_template
+    )
     assert (
         r"^(https://github\.com/|git@github\.com:)seathatflowsinourveins/noesis(\.git)?$"
         in prod_template
