@@ -102,23 +102,42 @@ def _(
         snapshot.ranker_df["chase_status"] == "POST_INCENTIVE_CHASE_REJECT"
     ).height
 
+    from datetime import UTC as _UTC
+    from datetime import datetime as _dt
+
+    _prot_exp_dt = None
+    if _safety.protection_expires_at_utc:
+        try:
+            _prot_exp_dt = _dt.fromisoformat(
+                _safety.protection_expires_at_utc.replace("Z", "+00:00")
+            ).astimezone(_UTC)
+        except ValueError:
+            _prot_exp_dt = None
+    _prot_is_expired = _prot_exp_dt is not None and _dt.now(_UTC) >= _prot_exp_dt
+    _prot_live_ok = (
+        _safety.protection_verified and _safety.all_shares_protected and not _prot_is_expired
+    )
     _prot_val = (
-        "100% PROTECTED"
-        if (_safety.protection_verified and _safety.all_shares_protected)
+        "EXPIRED (REFRESH REQUIRED)"
+        if _prot_is_expired
         else (
-            "ALERT: UNPROTECTED"
-            if (
-                _safety.protection_verified
-                and _safety.unprotected_shares_count is not None
-                and _safety.unprotected_shares_count > 0
-            )
+            "100% PROTECTED"
+            if _prot_live_ok
             else (
-                "ALERT: UNPROTECTED (UNVERIFIED)"
+                "ALERT: UNPROTECTED"
                 if (
-                    _safety.unprotected_shares_count is not None
+                    _safety.protection_verified
+                    and _safety.unprotected_shares_count is not None
                     and _safety.unprotected_shares_count > 0
                 )
-                else "UNVERIFIED (NO DATA)"
+                else (
+                    "ALERT: UNPROTECTED (UNVERIFIED)"
+                    if (
+                        _safety.unprotected_shares_count is not None
+                        and _safety.unprotected_shares_count > 0
+                    )
+                    else "UNVERIFIED (NO DATA)"
+                )
             )
         )
     )
@@ -131,15 +150,29 @@ def _(
             else "UNVERIFIED"
         )
     )
+    _staged_null_n = _safety.staged_semi_auto_confirmed_null or 0
+    _staged_true_n = _safety.staged_semi_auto_confirmed_true or 0
+    _staged_warn = (
+        " [WARN: OBSERVED DB TRUE!]"
+        if _staged_true_n > 0
+        else (" [WARN: NULL CONFIRMATIONS]" if _staged_null_n > 0 else "")
+    )
     _staged_txt = (
-        f"{_safety.staged_presets_total} (semi_auto_true={_safety.staged_semi_auto_confirmed_true})"
+        (
+            f"{_safety.staged_presets_total} "
+            f"(db_true={_staged_true_n}, db_null={_staged_null_n}){_staged_warn}"
+        )
         if _safety.tv_audit_db_present
         else "UNAVAILABLE"
     )
     _prot_exp_txt = (
-        f"Expires: {_safety.protection_expires_at_utc[:19]}Z"
-        if _safety.protection_expires_at_utc
-        else "Expires: UNVERIFIED"
+        f"EXPIRED ({_safety.protection_expires_at_utc[:19]}Z)"
+        if _prot_is_expired and _safety.protection_expires_at_utc
+        else (
+            f"Expires: {_safety.protection_expires_at_utc[:19]}Z"
+            if _safety.protection_expires_at_utc
+            else "Expires: UNVERIFIED"
+        )
     )
 
     kpi_grid = mo.vstack(
@@ -291,25 +324,34 @@ def _(
             "mature_30": f"{tp.mature_n}/{tp.mature_target} ({tp.mature_progress_pct}%)",
             "nyse_20": f"{tp.nyse_sessions_observed}/{tp.nyse_sessions_target}",
             "early_ok": tp.true_early_meta_trend,
+            "ext_win": tp.extended_entry_winner,
             "chase_trap": tp.post_incentive_chase_trap,
             "false_alm": tp.false_alarm_noise,
             "pending": tp.pending_outcome,
             "net_bps": tp.mean_net_bps if tp.mean_net_bps is not None else "N/A",
             "r_mult": tp.mean_r_multiple if tp.mean_r_multiple is not None else "N/A",
+            "dsr": f"{tp.dsr_value:.2f}" if tp.dsr_value is not None else "N/A",
+            "clearance": tp.promotion_clearance_status,
             "gate": tp.promotion_gate_status,
         }
         for tp in snapshot.track_progress
     ]
     _track_summary_df = pl.DataFrame(_track_rows)
 
+    _active_tp = str(track_picker.value) if track_picker is not None else "ALL"
+    _callout_scope = (
+        list(snapshot.track_progress)
+        if _active_tp == "ALL"
+        else [tp for tp in snapshot.track_progress if tp.track == _active_tp]
+    )
     _cleared_tracks = [
         tp.track
-        for tp in snapshot.track_progress
+        for tp in _callout_scope
         if tp.promotion_clearance_status == "PAPER_PROMOTION_ELIGIBLE"
     ]
     _ab_tracks = [
         tp.track
-        for tp in snapshot.track_progress
+        for tp in _callout_scope
         if tp.promotion_gate_status == "ELIGIBLE_FOR_AB_EVALUATION"
     ]
     if _cleared_tracks:
@@ -482,9 +524,13 @@ def _(
                 "authority": "100% native-stop coverage",
             },
             {
-                "invariant": "staged_presets (semi_auto)",
+                "invariant": "staged_presets_db (observed != local_ctrl)",
                 "value": (
-                    f"{_safety.staged_presets_total} ({_safety.staged_semi_auto_confirmed_true})"
+                    (
+                        f"total={_safety.staged_presets_total} | "
+                        f"true={_safety.staged_semi_auto_confirmed_true} | "
+                        f"null={_safety.staged_semi_auto_confirmed_null}"
+                    )
                     if _safety.tv_audit_db_present
                     else "UNAVAILABLE (DB absent)"
                 ),
@@ -562,7 +608,11 @@ def _(
     # ── View 4: Pure-Upstream TV Indicator Catalog & Admitted ta/14 Parity ────
     _pine = snapshot.pine_companion
     _pine_verified = (
-        _pine.passes_v2_contract and _pine.loc > 0 and _pine.admitted_ta_pin == "TradingView/ta/14"
+        _pine.passes_v2_contract
+        and _pine.loc > 0
+        and _pine.admitted_ta_pin == "TradingView/ta/14"
+        and _pine.cdp_token_count == 0
+        and _pine.custom_block_count == 0
     )
     _loc_red_pct = round((1.0 - (_pine.loc / 2771.0)) * 100.0, 1) if _pine_verified else None
     _view4_header = (
