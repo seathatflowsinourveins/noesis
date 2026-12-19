@@ -1424,7 +1424,14 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         )
         assert neg5.returncode != 0
 
-        # Positive wall-clock check (85.0s) + pinned 89.5s (< 90.0s) & 90.0s (>= 90.0s)
+        pinned_now = datetime.now(UTC)
+        pinned_iso = pinned_now.isoformat()
+        pinned_start_iso = (pinned_now - timedelta(seconds=30)).isoformat()
+        pinned_src = step5_validator_src.replace(
+            "now_utc = datetime.now(timezone.utc)",
+            f"now_utc = datetime.fromisoformat({pinned_iso!r})",
+        )
+        # Positive wall-clock check + pinned 85.0s/89.5s (< 90.0s) & 90.0s (>= 90.0s)
         _write_valid_snaps()
         ibkr_850 = json.loads((td / "ibkr_du_4002_live_automation_status.json").read_text())
         ibkr_850["worker_heartbeat_utc"] = (datetime.now(UTC) - timedelta(seconds=85.0)).isoformat()
@@ -1438,11 +1445,6 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
         )
         assert ok_850.returncode == 0, ok_850.stderr or ok_850.stdout
 
-        pinned_now = datetime.now(UTC)
-        pinned_src = step5_validator_src.replace(
-            "now_utc = datetime.now(timezone.utc)",
-            f"now_utc = datetime.fromisoformat({pinned_now.isoformat()!r})",
-        )
         _write_valid_snaps()
         ibkr_895 = json.loads((td / "ibkr_du_4002_live_automation_status.json").read_text())
         ibkr_895["worker_heartbeat_utc"] = (pinned_now - timedelta(seconds=89.5)).isoformat()
@@ -1467,152 +1469,262 @@ def test_preflight_resume_kit_scripts_and_playbook() -> None:
             text=True,
             check=False,
         )
-        assert neg_900.returncode != 0
+        assert neg_900.returncode != 0 and "ibkr.worker_heartbeat_utc" in (
+            neg_900.stderr + neg_900.stdout
+        )
 
-        # Negative 6..12: 90.1s stale, +30s future heartbeat, cid=97, non-ASCII/too-long account_id,
-        # stale unprotected_shares_count_at_utc, unverified managed coverage
-        for mut_fn in (
-            lambda d: d.__setitem__(
-                "worker_heartbeat_utc", (datetime.now(UTC) - timedelta(seconds=90.1)).isoformat()
+        # Negative 6..12 (pinned clock): 90.1s stale, +30s future, cid=97,
+        # non-ASCII/too-long account_id, stale count_at_utc, unverified managed cov
+        for mut_fn, expected_err in (
+            (
+                lambda d: d.__setitem__(
+                    "worker_heartbeat_utc", (pinned_now - timedelta(seconds=90.1)).isoformat()
+                ),
+                "ibkr.worker_heartbeat_utc",
             ),
-            lambda d: d.__setitem__(
-                "worker_heartbeat_utc", (datetime.now(UTC) + timedelta(seconds=30)).isoformat()
+            (
+                lambda d: d.__setitem__(
+                    "worker_heartbeat_utc", (pinned_now + timedelta(seconds=30)).isoformat()
+                ),
+                "ibkr.worker_heartbeat_utc",
             ),
-            lambda d: d.__setitem__("worker_client_id", 97),
-            lambda d: d.__setitem__("account_id", "DU\uff11\uff12\uff13\uff14"),
-            lambda d: d.__setitem__("account_id", "DU123456789012345"),
-            lambda d: d.__setitem__(
-                "unprotected_shares_count_at_utc",
-                (datetime.now(UTC) - timedelta(seconds=5000)).isoformat(),
+            (
+                lambda d: d.__setitem__("worker_client_id", 97),
+                "worker_client_id/account_id/coverage",
             ),
-            lambda d: d.__setitem__("enforceable_managed_covered_shares", 10),
+            (
+                lambda d: d.__setitem__("account_id", "DU\uff11\uff12\uff13\uff14"),
+                "ASCII string",
+            ),
+            (
+                lambda d: d.__setitem__("account_id", "DU123456789012345"),
+                "worker_client_id/account_id/coverage",
+            ),
+            (
+                lambda d: d.__setitem__(
+                    "unprotected_shares_count_at_utc",
+                    (pinned_now - timedelta(seconds=5000)).isoformat(),
+                ),
+                "ibkr.unprotected_shares_count_at_utc",
+            ),
+            (
+                lambda d: d.__setitem__("enforceable_managed_covered_shares", 10),
+                "worker_client_id/account_id/coverage",
+            ),
         ):
             _write_valid_snaps()
             ibkr_m = json.loads((td / "ibkr_du_4002_live_automation_status.json").read_text())
             mut_fn(ibkr_m)
             (td / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_m))
             neg_m = subprocess.run(
-                [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
-                input=step5_validator_src,
+                [sys.executable, "-I", "-S", "-", str(td), target_sha, pinned_start_iso],
+                input=pinned_src,
                 capture_output=True,
                 text=True,
                 check=False,
             )
-            assert neg_m.returncode != 0
+            assert neg_m.returncode != 0 and expected_err in (neg_m.stderr + neg_m.stdout)
 
-        # Negative 13..18: contradictory coverage records (complete=False, orders_readable=False,
-        # fractional="0.5", paper env="LIVE") + non-ASCII DU12ß/DU12ı4 -> ASCII upper trap
-        for cov_fname, cov_mut in (
-            ("live_lossless_coverage_manifest.json", lambda d: d.__setitem__("complete", False)),
+        # Negative 13..18: contradictory coverage records & non-ASCII DU12ß/DU12ı4 trap
+        for cov_fname, cov_mut, exp_err in (
+            (
+                "live_lossless_coverage_manifest.json",
+                lambda d: d.__setitem__("complete", False),
+                "custody/completeness/readability failed",
+            ),
             (
                 "live_lossless_coverage_manifest.json",
                 lambda d: d.__setitem__("orders_readable", False),
+                "orders_readable is not True",
             ),
             (
                 "live_lossless_coverage_manifest.json",
                 lambda d: d.__setitem__("fractional_unprotected_qty", "0.5"),
+                "non-zero fractional_unprotected_qty",
             ),
             (
                 "paper_lossless_coverage_manifest.json",
                 lambda d: d.__setitem__("environment", "LIVE"),
+                "environment != 'PAPER'",
             ),
         ):
             _write_valid_snaps()
             cov_d = json.loads((td / cov_fname).read_text())
             cov_mut(cov_d)
             (td / cov_fname).write_text(json.dumps(cov_d))
-            assert (
-                subprocess.run(
-                    [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
-                    input=step5_validator_src,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                ).returncode
-                != 0
+            neg_c = subprocess.run(
+                [sys.executable, "-I", "-S", "-", str(td), target_sha, pinned_start_iso],
+                input=pinned_src,
+                capture_output=True,
+                text=True,
+                check=False,
             )
+            assert neg_c.returncode != 0 and exp_err in (neg_c.stderr + neg_c.stdout)
         for bad_acct in ("DU12\u00df", "DU12\u01314"):
             _write_valid_snaps()
             ibkr_u = json.loads((td / "ibkr_du_4002_live_automation_status.json").read_text())
             ibkr_u["account_id"] = bad_acct
             (td / "ibkr_du_4002_live_automation_status.json").write_text(json.dumps(ibkr_u))
-            assert (
-                subprocess.run(
-                    [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
-                    input=step5_validator_src,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                ).returncode
-                != 0
+            neg_u = subprocess.run(
+                [sys.executable, "-I", "-S", "-", str(td), target_sha, pinned_start_iso],
+                input=pinned_src,
+                capture_output=True,
+                text=True,
+                check=False,
             )
+            assert neg_u.returncode != 0 and "ASCII string" in (neg_u.stderr + neg_u.stdout)
 
-        # Negative 19..23: R12 COVERAGE_MAX_AGE_SECS=5s (600s stale, +30s future),
-        # empty rate_budget, contradictory share_protection_table row
-        # (orders_readable=False / unprot=1)
-        pinned_cov = step5_validator_src.replace(
-            "now_utc = datetime.now(timezone.utc)",
-            f"now_utc = datetime.fromisoformat({pinned_now.isoformat()!r})",
-        )
-        for cov_mut in (
-            lambda d: d.__setitem__(
-                "generated_at_utc", (pinned_now - timedelta(seconds=600)).isoformat()
-            ),
-            lambda d: d.__setitem__(
-                "generated_at_utc", (pinned_now + timedelta(seconds=30)).isoformat()
-            ),
-            lambda d: d.__setitem__("rate_budget", {}),
-            lambda d: (
-                d.__setitem__("position_shares_total", 10),
-                d.__setitem__("synthetically_supervised_shares", 10),
-                d.__setitem__(
-                    "share_protection_table",
-                    [
-                        {
-                            "symbol": "SPY",
-                            "orders_readable": False,
-                            "whole_shares": 10,
-                            "natively_protected_shares": 0,
-                            "synthetically_supervised_shares": 10,
-                            "unprotected_shares_count": 0,
-                            "position_qty": "10",
-                        }
-                    ],
+        # Negative 19..27: R12/R13 coverage age=5s, rate_budget, orders_readable=1,
+        # row account check, position_qty vs whole_shares, row fractional_unprotected_qty
+        for cov_fname, cov_mut, exp_err in (
+            (
+                "paper_lossless_coverage_manifest.json",
+                lambda d: d.__setitem__(
+                    "generated_at_utc", (pinned_now - timedelta(seconds=600)).isoformat()
                 ),
+                "paper_cov.generated_at_utc",
             ),
-            lambda d: (
-                d.__setitem__("position_shares_total", 10),
-                d.__setitem__("synthetically_supervised_shares", 9),
-                d.__setitem__(
-                    "share_protection_table",
-                    [
-                        {
-                            "symbol": "SPY",
-                            "orders_readable": True,
-                            "whole_shares": 10,
-                            "natively_protected_shares": 0,
-                            "synthetically_supervised_shares": 9,
-                            "unprotected_shares_count": 1,
-                            "position_qty": "10",
-                        }
-                    ],
+            (
+                "paper_lossless_coverage_manifest.json",
+                lambda d: d.__setitem__(
+                    "generated_at_utc", (pinned_now + timedelta(seconds=30)).isoformat()
                 ),
+                "paper_cov.generated_at_utc",
+            ),
+            (
+                "paper_lossless_coverage_manifest.json",
+                lambda d: d.__setitem__("rate_budget", {}),
+                "rate_budget invalid",
+            ),
+            (
+                "paper_lossless_coverage_manifest.json",
+                lambda d: (
+                    d.__setitem__("position_shares_total", 10),
+                    d.__setitem__("synthetically_supervised_shares", 10),
+                    d.__setitem__(
+                        "share_protection_table",
+                        [
+                            {
+                                "account": "ALPACA_PA1",
+                                "symbol": "SPY",
+                                "orders_readable": 1,
+                                "whole_shares": 10,
+                                "natively_protected_shares": 0,
+                                "synthetically_supervised_shares": 10,
+                                "unprotected_shares_count": 0,
+                                "position_qty": "10",
+                            }
+                        ],
+                    ),
+                ),
+                "orders_readable failed",
+            ),
+            (
+                "paper_lossless_coverage_manifest.json",
+                lambda d: (
+                    d.__setitem__("position_shares_total", 10),
+                    d.__setitem__("synthetically_supervised_shares", 9),
+                    d.__setitem__(
+                        "share_protection_table",
+                        [
+                            {
+                                "account": "ALPACA_PA1",
+                                "symbol": "SPY",
+                                "orders_readable": True,
+                                "whole_shares": 10,
+                                "natively_protected_shares": 0,
+                                "synthetically_supervised_shares": 9,
+                                "unprotected_shares_count": 1,
+                                "position_qty": "10",
+                            }
+                        ],
+                    ),
+                ),
+                "unprotected_shares_count != 0",
+            ),
+            (
+                "paper_lossless_coverage_manifest.json",
+                lambda d: (
+                    d.__setitem__("position_shares_total", 10),
+                    d.__setitem__("synthetically_supervised_shares", 10),
+                    d.__setitem__(
+                        "share_protection_table",
+                        [
+                            {
+                                "account": "ALPACA_PA1",
+                                "symbol": "SPY",
+                                "orders_readable": True,
+                                "whole_shares": 10,
+                                "natively_protected_shares": 0,
+                                "synthetically_supervised_shares": 10,
+                                "unprotected_shares_count": 0,
+                                "position_qty": "11",
+                            }
+                        ],
+                    ),
+                ),
+                "disagrees with whole_shares=10",
+            ),
+            (
+                "paper_lossless_coverage_manifest.json",
+                lambda d: (
+                    d.__setitem__("position_shares_total", 10),
+                    d.__setitem__("synthetically_supervised_shares", 10),
+                    d.__setitem__(
+                        "share_protection_table",
+                        [
+                            {
+                                "account": "ALPACA_PA1",
+                                "symbol": "SPY",
+                                "orders_readable": True,
+                                "whole_shares": 10,
+                                "natively_protected_shares": 0,
+                                "synthetically_supervised_shares": 10,
+                                "unprotected_shares_count": 0,
+                                "fractional_unprotected_qty": "0.5",
+                                "position_qty": "10.5",
+                            }
+                        ],
+                    ),
+                ),
+                "fractional_unprotected_qty non-zero",
+            ),
+            (
+                "live_lossless_coverage_manifest.json",
+                lambda d: (
+                    d.__setitem__("position_shares_total", 10),
+                    d.__setitem__("synthetically_supervised_shares", 10),
+                    d.__setitem__(
+                        "share_protection_table",
+                        [
+                            {
+                                "account": "ALPACA_PA2",
+                                "symbol": "SPY",
+                                "orders_readable": True,
+                                "whole_shares": 10,
+                                "natively_protected_shares": 0,
+                                "synthetically_supervised_shares": 10,
+                                "unprotected_shares_count": 0,
+                                "position_qty": "10",
+                            }
+                        ],
+                    ),
+                ),
+                "not in ['ALPACA_LIVE1']",
             ),
         ):
             _write_valid_snaps()
-            c_bad = json.loads((td / "paper_lossless_coverage_manifest.json").read_text())
+            c_bad = json.loads((td / cov_fname).read_text())
             cov_mut(c_bad)
-            (td / "paper_lossless_coverage_manifest.json").write_text(json.dumps(c_bad))
-            assert (
-                subprocess.run(
-                    [sys.executable, "-I", "-S", "-", str(td), target_sha, start_iso],
-                    input=pinned_cov,
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                ).returncode
-                != 0
+            (td / cov_fname).write_text(json.dumps(c_bad))
+            neg_cov = subprocess.run(
+                [sys.executable, "-I", "-S", "-", str(td), target_sha, pinned_start_iso],
+                input=pinned_src,
+                capture_output=True,
+                text=True,
+                check=False,
             )
+            assert neg_cov.returncode != 0 and exp_err in (neg_cov.stderr + neg_cov.stdout)
 
     # Executable bash fixture check for verify_mac_marimo_pid from Step 1
     if (

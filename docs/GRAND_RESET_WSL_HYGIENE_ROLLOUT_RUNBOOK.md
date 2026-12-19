@@ -46,11 +46,15 @@ sup_cmdline_data="$(python3 -I -c '
 import sys
 pid = sys.argv[1]
 raw = open(f"/proc/{pid}/cmdline", "rb").read()
-args = [a.decode("utf-8", "surrogateescape") for a in raw.split(b"\0") if a]
-if not args or any("\n" in a or "\r" in a for a in args):
-    raise SystemExit("ABORT: empty or newline-containing /proc cmdline")
-print(args[0])
-print(" ".join(args))
+if not raw:
+    raise SystemExit("ABORT: empty /proc cmdline")
+if raw.endswith(b"\0"):
+    raw = raw[:-1]
+parts = [a.decode("utf-8", "surrogateescape") for a in raw.split(b"\0")]
+if not parts or any(not a or "\n" in a or "\r" in a for a in parts):
+    raise SystemExit("ABORT: empty/newline arg in /proc cmdline")
+print(parts[0])
+print(" ".join(parts))
 ' "$sup_pid")"
 {
   IFS= read -r sup_exe_tok
@@ -87,22 +91,54 @@ if [[ "$sup_exec" == *$'\n'* || "$sup_exec" == *$'\r'* ]]; then
   echo "ABORT: tier0-live-supervisor ExecStart contains unexpected newline/CR" >&2
   exit 1
 fi
-sup_mode="direct_venv"
+# shellcheck disable=SC2016
+sup_mode="$(printf '%s' "$sup_exec" | python3 -I -c '
+import re, shlex, sys
+raw_exec = sys.stdin.read().strip()
+if not raw_exec or "\n" in raw_exec or "\r" in raw_exec:
+    raise SystemExit("ABORT: ExecStart empty or multi-line")
+script_str = ""
+if raw_exec.startswith("{"):
+    m = re.fullmatch(r"\{\s*path=([^;\s]+)\s*;\s*argv\[\]=(.+?)\s*;\s*ignore_errors=.*\}", raw_exec)
+    if m and raw_exec.count("{") == 1 and m.group(1) == "/usr/bin/env":
+        argv_txt = m.group(2).strip()
+        if argv_txt.startswith("/usr/bin/env bash -lc "):
+            script_str = argv_txt[len("/usr/bin/env bash -lc "):].strip()
+else:
+    argv = shlex.split(raw_exec, posix=True)
+    if len(argv) == 4 and argv[:3] == ["/usr/bin/env", "bash", "-lc"]:
+        script_str = argv[3]
+
+if script_str:
+    try:
+        script_toks = shlex.split(script_str, posix=True)
+    except ValueError:
+        script_toks = []
+    cd_idx = next(
+        (
+            i
+            for i in range(len(script_toks) - 2)
+            if script_toks[i : i + 2] == ["cd", "-P"]
+            and script_toks[i + 2].rstrip(";") == "$HOME/tier0-live-releases/20261201T034403Z-d079b85d3ee8"
+        ),
+        -1,
+    )
+    fnox_idx = next((i for i in range(len(script_toks) - 5) if script_toks[i : i + 6] == ["exec", "fnox", "exec", "--profile", "live", "--no-defaults"]), -1)
+    tail_expected = ["$HOME/noesis/.venv/bin/python", "-P", "-B", "-m", "tier0_sota.live.runner", "--supervise-live"]
+    live_toks = [t for t in script_toks if t.split("=", 1)[0] == "LIVE_EXECUTION_ENABLED"]
+    if (
+        cd_idx != -1
+        and fnox_idx > cd_idx
+        and live_toks == ["LIVE_EXECUTION_ENABLED=false"]
+        and len(script_toks) >= len(tail_expected)
+        and script_toks[-len(tail_expected) :] == tail_expected
+    ):
+        print("fnox_wrapper")
+        raise SystemExit(0)
+print("direct_venv")
+')"
 env_target_pid="$sup_pid"
-fnox_rc=0
-grep -qE -- "^(\\{[[:space:]]*path=)?/usr/bin/env([[:space:];]|$)" <<<"$sup_exec" || fnox_rc=$?
-if [[ "$fnox_rc" -gt 1 ]]; then
-  echo "ABORT: ExecStart fnox probe grep failed (rc=$fnox_rc)" >&2
-  exit 1
-fi
-if [[ "$fnox_rc" -eq 0 ]] \
-   && { # shellcheck disable=SC2016
-     grep -qF -- 'cd -P "$HOME/tier0-live-releases/20261201T034403Z-d079b85d3ee8"' <<<"$sup_exec"; } \
-   && grep -qE -- '(^|[[:space:];'\''"])exec[[:space:]]+fnox[[:space:]]+exec[[:space:]]+--profile[[:space:]]+live[[:space:]]+--no-defaults([[:space:]]|$)' <<<"$sup_exec" \
-   && grep -qE -- '(^|[[:space:]])LIVE_EXECUTION_ENABLED=false([[:space:]]|$)' <<<"$sup_exec" \
-   && { # shellcheck disable=SC2016
-     grep -qE -- '(^|[[:space:];])"\$HOME/noesis/\.venv/bin/python"[[:space:]]+-P[[:space:]]+-B[[:space:]]+-m[[:space:]]+tier0_sota\.live\.runner[[:space:]]+--supervise-live([[:space:];'\''"]|$)' <<<"$sup_exec"; }; then
-  sup_mode="fnox_wrapper"
+if [[ "$sup_mode" == "fnox_wrapper" ]]; then
   sup_pid_cwd="$(readlink -f "/proc/${sup_pid}/cwd")"
   if [[ "$sup_pid_cwd" != "$expected_rel" ]]; then
     echo "ABORT: live supervisor PID $sup_pid cwd mismatch ($sup_pid_cwd != $expected_rel)" >&2
@@ -114,7 +150,7 @@ if [[ "$fnox_rc" -eq 0 ]] \
     echo "ABORT: pgrep failed or found no child process under $sup_pid (rc=$pgrep_rc)" >&2
     exit 1
   fi
-  # Inspect ALL children without early exit; abort on any unreadable /proc entry, rogue worker, or mismatched cwd
+  # Inspect ALL children without early exit; abort on any unreadable /proc entry, wrapped/rogue worker, empty arg, or mismatched cwd
   child_py_pid="$(printf '%s\n' "$pgrep_out" | python3 -I -c '
 import os, re, sys
 home_dir, exp_rel = sys.argv[1:3]
@@ -122,13 +158,13 @@ exe_re = re.compile(rf"^{re.escape(home_dir)}/noesis/\.venv/bin/python(?:[0-9]+(
 safe_flags = frozenset("bBdEIOiqPsSuvx")
 
 def is_worker_argv(argv: list[str]) -> bool:
-    if not argv or any("\n" in a or "\r" in a for a in argv) or not exe_re.fullmatch(argv[0]):
+    if not argv or any(not a or "\n" in a or "\r" in a for a in argv) or not exe_re.fullmatch(argv[0]):
         return False
     i = 1
     while i < len(argv) and argv[i] != "-m":
         t = argv[i]
         if t in ("-X", "-W"):
-            if i + 1 >= len(argv) or any("\n" in x or "\r" in x for x in (t, argv[i + 1])):
+            if i + 1 >= len(argv) or not argv[i + 1] or any("\n" in x or "\r" in x for x in (t, argv[i + 1])):
                 return False
             i += 2
         elif len(t) >= 2 and t[0] == "-" and all(ch in safe_flags for ch in t[1:]):
@@ -143,17 +179,21 @@ for line in sys.stdin:
     if not cpid:
         continue
     raw = open(f"/proc/{cpid}/cmdline", "rb").read()
-    argv = [a.decode("utf-8", "surrogateescape") for a in raw.split(b"\0") if a]
-    if not argv or any("\n" in a or "\r" in a for a in argv):
-        raise SystemExit(f"ABORT: invalid/newline /proc/{cpid}/cmdline")
-    mentions_worker = "tier0_sota.live.runner" in argv or "--supervise-live" in argv
+    if not raw:
+        raise SystemExit(f"ABORT: empty /proc/{cpid}/cmdline")
+    if raw.endswith(b"\0"):
+        raw = raw[:-1]
+    argv = [a.decode("utf-8", "surrogateescape") for a in raw.split(b"\0")]
+    if not argv or any(not a or "\n" in a or "\r" in a for a in argv):
+        raise SystemExit(f"ABORT: empty/newline arg in /proc/{cpid}/cmdline")
+    mentions_worker = any("tier0_sota.live.runner" in a or "--supervise-live" in a for a in argv)
     if is_worker_argv(argv):
         cwd_real = os.path.realpath(f"/proc/{cpid}/cwd")
         if cwd_real != exp_rel:
             raise SystemExit(f"ABORT: child python PID {cpid} cwd mismatch ({cwd_real} != {exp_rel})")
         matched.append(cpid)
     elif mentions_worker:
-        raise SystemExit(f"ABORT: child PID {cpid} runs rogue/unanchored worker invocation")
+        raise SystemExit(f"ABORT: child PID {cpid} runs wrapped/rogue worker invocation")
 
 if len(matched) != 1:
     raise SystemExit(f"ABORT: expected 1 canonical child python worker under supervisor (got {len(matched)})")
@@ -176,24 +216,24 @@ exe_re = re.compile(rf"^{re.escape(exp_rel)}/\.venv/bin/python(?:[0-9]+(?:\.[0-9
 safe_flags = frozenset("bBdEIOiqPsSuvx")
 
 def check_worker_tokens(toks: list[str], label: str) -> None:
-    if not toks or any("\n" in t or "\r" in t for t in toks) or not exe_re.fullmatch(toks[0]):
+    if not toks or any(not t or "\n" in t or "\r" in t for t in toks) or not exe_re.fullmatch(toks[0]):
         raise SystemExit(f"ABORT: {label} exe not anchored to canonical release venv")
     i = 1
     while i < len(toks) and toks[i] != "-m":
         t = toks[i]
         if t in ("-X", "-W"):
             if i + 1 >= len(toks):
-                raise SystemExit(f"ABORT: {label} missing option value for {t}")
+                raise SystemExit(f"ABORT: {label} missing option value at argv[{i}]")
             i += 2
         elif len(t) >= 2 and t[0] == "-" and all(ch in safe_flags for ch in t[1:]):
             i += 1
         else:
-            raise SystemExit(f"ABORT: {label} contains disallowed Python option/token before -m: {t!r}")
+            raise SystemExit(f"ABORT: {label} contains disallowed Python option/token before -m at argv[{i}]")
     if toks[i:] != ["-m", "tier0_sota.live.runner", "--supervise-live"]:
         raise SystemExit(f"ABORT: {label} must invoke exact -m tier0_sota.live.runner --supervise-live")
 
 if raw_exec.startswith("{"):
-    m = re.fullmatch(r"\{\s*path=([^;\s]+)\s*;\s*argv\[\]=([^;]+);.*\}", raw_exec)
+    m = re.fullmatch(r"\{\s*path=([^;\s]+)\s*;\s*argv\[\]=(.+?)\s*;\s*(?:ignore_errors=[^;]+;.*)?\}", raw_exec)
     if not m or raw_exec.count("{") != 1:
         raise SystemExit("ABORT: configured ExecStart systemd struct invalid")
     if not exe_re.fullmatch(m.group(1)):
@@ -203,7 +243,11 @@ else:
     check_worker_tokens(shlex.split(raw_exec, posix=True), "configured ExecStart")
 
 raw_cmd = open(f"/proc/{pid}/cmdline", "rb").read()
-proc_argv = [a.decode("utf-8", "surrogateescape") for a in raw_cmd.split(b"\0") if a]
+if not raw_cmd:
+    raise SystemExit(f"ABORT: empty /proc/{pid}/cmdline")
+if raw_cmd.endswith(b"\0"):
+    raw_cmd = raw_cmd[:-1]
+proc_argv = [a.decode("utf-8", "surrogateescape") for a in raw_cmd.split(b"\0")]
 check_worker_tokens(proc_argv, f"/proc/{pid}/cmdline")
 ' "$sup_pid" "$expected_rel"
 fi
@@ -1125,18 +1169,32 @@ allowed_keys = {
     "LimitNOFILE", "MemoryMax", "MemoryHigh", "MemoryLow", "MemoryMin", "CPUQuota", "CPUWeight",
     "OOMScoreAdjust", "ManagedOOMPreference", "NoNewPrivileges", "PrivateTmp", "WantedBy",
 }
-safe_env_keys = {
-    "PYTHONDONTWRITEBYTECODE", "PYTHONUNBUFFERED", "LIVE_EXECUTION_ENABLED",
-    "PYTHONPATH", "HOST", "PORT", "OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS",
-    "OPENBB_HOST", "OPENBB_PORT", "TIER0_REPO_ROOT", "TIER0_DATA_ROOT",
+safe_env_validators = {
+    "PYTHONDONTWRITEBYTECODE": lambda v: v in ("0", "1"),
+    "PYTHONUNBUFFERED": lambda v: v in ("0", "1"),
+    "LIVE_EXECUTION_ENABLED": lambda v: v == "false",
+    "OMP_NUM_THREADS": lambda v: v.isdigit() and 1 <= int(v) <= 64,
+    "OPENBLAS_NUM_THREADS": lambda v: v.isdigit() and 1 <= int(v) <= 64,
+    "HOST": lambda v: v in ("127.0.0.1", "localhost", "::1"),
+    "OPENBB_HOST": lambda v: v in ("127.0.0.1", "localhost", "::1"),
+    "PORT": lambda v: v.isdigit() and 1 <= int(v) <= 65535,
+    "OPENBB_PORT": lambda v: v.isdigit() and 1 <= int(v) <= 65535,
+    "PYTHONPATH": lambda v: bool(v) and "://" not in v and "@" not in v,
+    "TIER0_REPO_ROOT": lambda v: bool(v) and "://" not in v and "@" not in v,
+    "TIER0_DATA_ROOT": lambda v: bool(v) and "://" not in v and "@" not in v,
 }
-secret_re = re.compile(r"(secret|token|password|passwd|credential|api[_-]?key|age\.txt|\.env|fnox\b)", re.IGNORECASE)
+secret_re = re.compile(
+    r"(secret|token|password|passwd|credential|api[_-]?key|age\.txt|\.env|fnox\b|://[^/\s:@]+:[^/\s@]+@)",
+    re.IGNORECASE,
+)
 with open(path, encoding="utf-8") as fh:
     buf = ""
     start_ln = 1
     logical = []
     for lineno, raw in enumerate(fh, 1):
         stripped = raw.rstrip("\r\n")
+        if secret_re.search(stripped):
+            raise SystemExit(f"ABORT: potential secret/credential in {path}:{lineno}")
         if not buf:
             if not stripped.strip() or stripped.lstrip().startswith(("#", ";")):
                 continue
@@ -1161,17 +1219,21 @@ for lineno, line in logical:
     key, val = (p.strip() for p in line.split("=", 1))
     if key not in allowed_keys:
         raise SystemExit(f"ABORT: disallowed directive {key!r} (possible EnvironmentFile/secret) in {path}:{lineno}")
+    if secret_re.search(val) or re.search(r"\bLIVE_EXECUTION_ENABLED\s*=\s*(?!false(?:\b|[\s'\";]))", val):
+        raise SystemExit(f"ABORT: unsafe LIVE_EXECUTION_ENABLED or secret in {path}:{lineno}")
     if key == "Environment":
         for tok in shlex.split(val, posix=True):
             if "=" not in tok:
                 raise SystemExit(f"ABORT: invalid Environment token in {path}:{lineno}")
             ek, ev = tok.split("=", 1)
-            if ek not in safe_env_keys or secret_re.search(tok):
-                raise SystemExit(f"ABORT: unsafe/secret Environment key {ek!r} in {path}:{lineno}")
-            if ek == "LIVE_EXECUTION_ENABLED" and ev != "false":
-                raise SystemExit(f"ABORT: unsafe LIVE_EXECUTION_ENABLED in {path}:{lineno}")
-    elif secret_re.search(val):
-        raise SystemExit(f"ABORT: potential secret in {path}:{lineno}")
+            vfn = safe_env_validators.get(ek)
+            if vfn is None or not vfn(ev):
+                raise SystemExit(f"ABORT: unsafe/unexpected Environment key or value for {ek!r} in {path}:{lineno}")
+    elif key == "ExecStart":
+        if "/bin/false" in val or "/bin/true" in val or not (
+            "tier0_sota.openbb_backend.main:app" in val or "openbb" in val
+        ):
+            raise SystemExit(f"ABORT: unexpected ExecStart command in {path}:{lineno}")
 PY
 }
 
@@ -1351,13 +1413,33 @@ else
   exit 1
 fi
 
-sudo rm -rf /etc/systemd/system/tier0-openbb-backend.service.d
 if [[ "$DROPIN_DIR_EXISTED" == "1" ]]; then
   grep -qE '^[0-7]{3,4}$' <<<"$DROPIN_DIR_MODE"
+  test -f "$BACKUP_DIR/openbb_dropins_meta.tsv"
+  python3 -I - "$BACKUP_DIR/openbb_dropins_meta.tsv" "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d" <<'PY'
+import os, re, sys
+tsv_path, bak_dir = sys.argv[1:3]
+raw = open(tsv_path, "rb").read()
+if raw and not raw.endswith(b"\n"):
+    raise SystemExit("ABORT: openbb_dropins_meta.tsv truncated (missing trailing newline)")
+for lineno, line in enumerate(raw.decode("utf-8").splitlines(), 1):
+    parts = line.split("\t")
+    if len(parts) != 2 or not re.fullmatch(r"[0-7]{3,4}", parts[0]) or not re.fullmatch(r"[A-Za-z0-9._-]+\.conf", parts[1]):
+        raise SystemExit(f"ABORT: malformed openbb_dropins_meta.tsv line {lineno}")
+    if not os.path.isfile(os.path.join(bak_dir, parts[1])):
+        raise SystemExit(f"ABORT: missing drop-in backup {parts[1]}")
+PY
+fi
+if [[ "$UNIT_EXISTED" == "1" && "$UNIT_ETC_EXISTED" == "1" ]]; then
+  grep -qE '^[0-7]{3,4}$' <<<"$UNIT_ETC_MODE"
+  test -f "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service"
+fi
+
+sudo rm -rf /etc/systemd/system/tier0-openbb-backend.service.d
+if [[ "$DROPIN_DIR_EXISTED" == "1" ]]; then
   sudo install -d -m "$DROPIN_DIR_MODE" /etc/systemd/system/tier0-openbb-backend.service.d
   while IFS=$'\t' read -r dmode dbase; do
-    [[ -z "$dbase" ]] && continue
-    grep -qE '^[0-7]{3,4}$' <<<"$dmode"
+    [[ -n "$dbase" ]] || continue
     sudo install -m "$dmode" "$BACKUP_DIR/openbb-systemd/tier0-openbb-backend.service.d/${dbase}" "/etc/systemd/system/tier0-openbb-backend.service.d/${dbase}"
   done < "$BACKUP_DIR/openbb_dropins_meta.tsv"
 fi
@@ -1885,7 +1967,11 @@ def validate_lossless_cov(cov: dict[str, object], expected_env: str, expected_pa
         sym = row.get("symbol")
         if not isinstance(sym, str) or not sym.strip():
             raise SystemExit(f"{label}.share_protection_table[{ridx}] invalid symbol")
-        if row.get("orders_readable") not in (None, True):
+        row_acct = row.get("account")
+        if not isinstance(row_acct, str) or row_acct not in expected_accts:
+            raise SystemExit(f"{label}.share_protection_table[{ridx}] account {row_acct!r} not in {sorted(expected_accts)}")
+        ord_r = row.get("orders_readable")
+        if ord_r is not None and ord_r is not True:
             raise SystemExit(f"{label}.share_protection_table[{ridx}] orders_readable failed")
         w = require_nonneg_int(row.get("whole_shares"), f"{label}.row[{ridx}].whole_shares")
         rn = require_nonneg_int(row.get("natively_protected_shares"), f"{label}.row[{ridx}].natively_protected_shares")
@@ -1895,15 +1981,30 @@ def validate_lossless_cov(cov: dict[str, object], expected_env: str, expected_pa
             raise SystemExit(f"{label}.row[{ridx}].unprotected_shares_count != 0")
         if row.get("resting_stop_shares") is not None:
             require_nonneg_int(row.get("resting_stop_shares"), f"{label}.row[{ridx}].resting_stop_shares")
+        row_frac_raw = row.get("fractional_unprotected_qty")
+        if row_frac_raw is not None:
+            if not isinstance(row_frac_raw, str) or "_" in row_frac_raw or row_frac_raw != row_frac_raw.strip():
+                raise SystemExit(f"{label}.row[{ridx}].fractional_unprotected_qty invalid")
+            try:
+                rf_dec = Decimal(row_frac_raw)
+            except InvalidOperation as exc:
+                raise SystemExit(f"{label}.row[{ridx}].fractional_unprotected_qty unparseable") from exc
+            if not rf_dec.is_finite() or rf_dec != Decimal("0"):
+                raise SystemExit(f"{label}.row[{ridx}].fractional_unprotected_qty non-zero: {row_frac_raw!r}")
         pq_raw = row.get("position_qty")
         if not isinstance(pq_raw, (str, int)) or isinstance(pq_raw, bool):
             raise SystemExit(f"{label}.row[{ridx}].position_qty invalid")
+        if isinstance(pq_raw, str) and ("_" in pq_raw or pq_raw != pq_raw.strip()):
+            raise SystemExit(f"{label}.row[{ridx}].position_qty malformed string")
         try:
             pq_dec = Decimal(str(pq_raw))
         except InvalidOperation as exc:
             raise SystemExit(f"{label}.row[{ridx}].position_qty unparseable") from exc
         if not pq_dec.is_finite():
             raise SystemExit(f"{label}.row[{ridx}].position_qty non-finite")
+        abs_pq = abs(pq_dec)
+        if int(abs_pq) != w or (abs_pq - Decimal(w)) != Decimal("0"):
+            raise SystemExit(f"{label}.row[{ridx}].position_qty {pq_dec} disagrees with whole_shares={w} / frac=0")
         if session != "CLOSED" and (rn + rs + ru != w):
             raise SystemExit(f"{label}.row[{ridx}] share conservation failed ({rn}+{rs}+{ru} != {w})")
         row_whole_sum += w
