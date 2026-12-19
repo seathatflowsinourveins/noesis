@@ -2579,13 +2579,16 @@ def _validate_genai_dashboard(
         assert "per-key" in desc and "maxima" in desc and "zero resets" in desc
     assert "missing exported_instance" in by_id[102]["description"]
     assert "spend maxima" in by_id[102]["description"]
+    assert "ignores $model" in by_id[102]["description"]
     for pid in (103, 104, 106, 108, 110, 111):
         desc_low = by_id[pid]["description"].lower()
         assert "latest" in desc_low and "snapshot" in desc_low, pid
     assert "before observation deduplication" in by_id[104]["description"]
     assert "panel 7" in by_id[104]["description"]
+    assert "unattributed receipts" in by_id[104]["description"]
     assert "pre-deduplication" in by_id[111]["description"]
     assert "panel 7" in by_id[111]["description"]
+    assert "unattributed receipts" in by_id[111]["description"]
     for pid in (106, 110):
         assert "cache subsets" in by_id[pid]["description"]
     p108_desc = by_id[108]["description"]

@@ -220,7 +220,7 @@
       "id": 102,
       "type": "stat",
       "title": "Qualifying Token Series",
-      "description": "Count of qualifying gen_ai_client_token_usage_total series over the last 24h from tier0:gen_ai_eval_series_present_24h (>=2 stored samples, zero resets, finite non-negative). Coverage is broader than spend maxima: includes token series with missing exported_instance or non-eval otel_scope_name scopes that spend maxima exclude. Single timestamped exports and reset series are excluded; does not measure live activity or invocation counts.",
+      "description": "Count of qualifying gen_ai_client_token_usage_total series over the last 24h from tier0:gen_ai_eval_series_present_24h (>=2 stored samples, zero resets, finite non-negative). Coverage is broader than spend maxima: includes token series with missing exported_instance or non-eval otel_scope_name scopes that spend maxima exclude. Single timestamped exports and reset series are excluded; does not measure live activity or invocation counts. Global scope across all models and frameworks (ignores $model and $framework dashboard template filters because tier0:gen_ai_eval_series_present_24h aggregates across all labels).",
       "gridPos": {
         "h": 4,
         "w": 6,
@@ -404,7 +404,7 @@
       "id": 104,
       "type": "stat",
       "title": "Valid Receipt Checks Snap",
-      "description": "Sum of the latest stored cumulative tier0_genai_receipt_status_total{tier0_genai_receipt_status=\"valid\"} counter snapshot per series seen in the last 24h. Validation status increments before observation deduplication, so this reflects cumulative validation check snapshots rather than a 24h count of unique receipts or newly measured observations; a flat counter repeats its unchanged value even when only stale or invalid checks advance. Rendered in neutral blue rather than a healthy status color; inspect collapsed panel 7 for fresh five-minute validation changes.",
+      "description": "Sum of the latest stored cumulative tier0_genai_receipt_status_total{tier0_genai_receipt_status=\"valid\"} counter snapshot per series seen in the last 24h. Validation status increments before observation deduplication, so this reflects cumulative validation check snapshots rather than a 24h count of unique receipts or newly measured observations; a flat counter repeats its unchanged value even when only stale or invalid checks advance. Rendered in neutral blue rather than a healthy status color; inspect collapsed panel 7 for fresh five-minute validation changes. Global across all receipts (ignores $model and $framework filters) and blends unattributed receipts (missing provider, model, or framework labels) into the valid total alongside attributed receipts.",
       "gridPos": {
         "h": 4,
         "w": 6,
@@ -988,7 +988,7 @@
       "id": 111,
       "type": "bargauge",
       "title": "Receipt & Absent Snapshots",
-      "description": "Latest stored cumulative counter snapshots seen in the last 24h for tier0_genai_receipt_status_total (pre-deduplication validation check counters) and tier0_genai_observation_absent_total by meter and reason. Flat or repeated counter values provide no evidence of new checks in the last 24h (valid snapshots stay neutral blue; inspect collapsed panel 7 for fresh 5m validation changes); only verified_empty identifies a verified empty receipt.",
+      "description": "Latest stored cumulative counter snapshots seen in the last 24h for tier0_genai_receipt_status_total (pre-deduplication validation check counters) and tier0_genai_observation_absent_total by meter and reason. Flat or repeated counter values provide no evidence of new checks in the last 24h (valid snapshots stay neutral blue; inspect collapsed panel 7 for fresh 5m validation changes); only verified_empty identifies a verified empty receipt. Global across all meters and receipts (ignores $model and $framework filters); target A blends unattributed receipts (missing provider, model, or framework labels) into status totals alongside attributed receipts.",
       "gridPos": {
         "h": 8,
         "w": 12,
