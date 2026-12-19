@@ -25,9 +25,11 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, Final, Literal
 from urllib.parse import unquote, urlsplit
+from zoneinfo import ZoneInfo
 
+import pandas_market_calendars as mcal
 import polars as pl
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, field_validator
 
 from tier0_sota.discovery import BAR_DURATION_NS
 from tier0_sota.engine import (
@@ -1478,3 +1480,197 @@ def run_tca_parity_reconciliation(
     if write_manifest:
         _write_json_atomic(out_path, payload)
     return payload
+
+
+CLOSING_INCENTIVE_TCA_BRIDGE_SCHEMA: Final[str] = (
+    "tier0.closing-incentive-tca-alert-after-bridge.v1"
+)
+_CLOSING_INCENTIVE_NY_TZ: Final[ZoneInfo] = ZoneInfo("America/New_York")
+_SEALED_HOLDOUT_START_DATE: Final[date] = date(2026, 10, 2)
+_SEALED_HOLDOUT_END_DATE: Final[date] = date(2026, 10, 15)
+_BPS_SCALE: Final[Decimal] = Decimal("10000")
+_BPS_QUANT: Final[Decimal] = Decimal("0.000001")
+
+
+def _strict_positive_decimal_value(value: Any, *, field_name: str) -> Decimal:
+    """Strictly convert positive finite numeric input to ``Decimal`` (rejects ``bool``/float)."""
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} rejects bool")
+    if isinstance(value, Decimal):
+        dec = value
+    elif isinstance(value, int):
+        dec = Decimal(value)
+    elif isinstance(value, str) and value.strip() and "_" not in value:
+        try:
+            dec = Decimal(value.strip())
+        except InvalidOperation as exc:
+            raise ValueError(f"{field_name} invalid Decimal: {value!r}") from exc
+    else:
+        raise ValueError(f"{field_name} requires Decimal, int, or decimal string, got {value!r}")
+    if not dec.is_finite() or dec <= Decimal("0"):
+        raise ValueError(f"{field_name} must be finite and strictly positive, got {value!r}")
+    return dec
+
+
+def _assert_outside_dual_sealed_holdout(ts_utc: datetime) -> datetime:
+    """Reject naive timestamps and any date inside 2026-10-02..2026-10-15 in UTC or ET."""
+    if ts_utc.tzinfo is None or ts_utc.utcoffset() is None:
+        raise ValueError("decision_ts_utc must be timezone-aware")
+    norm = ts_utc.astimezone(UTC)
+    utc_d = norm.date()
+    ny_d = norm.astimezone(_CLOSING_INCENTIVE_NY_TZ).date()
+    if (
+        _SEALED_HOLDOUT_START_DATE <= utc_d <= _SEALED_HOLDOUT_END_DATE
+        or _SEALED_HOLDOUT_START_DATE <= ny_d <= _SEALED_HOLDOUT_END_DATE
+    ):
+        raise ValueError("SEALED_HOLDOUT_WINDOW_REJECTED")
+    return norm
+
+
+class ClosingIncentiveTcaFillRecord(BaseModel):
+    """Exact-Decimal fill record feeding ``alert_after_performance_manifest.json``."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    symbol: str = Field(min_length=1)
+    designated_account: Literal["ALPACA_PA2"] = "ALPACA_PA2"
+    designated_lane_id: Literal["L2_STRUCTURAL_TREND"] = "L2_STRUCTURAL_TREND"
+    side: LegSide
+    session_window: Literal["POWER_HOUR", "MOC_IMBALANCE", "AFTER_HOURS"]
+    decision_ts_utc: AwareDatetime
+    arrival_price: Decimal
+    decision_price: Decimal
+    fill_price: Decimal
+    qty: int = Field(gt=0)
+    unprotected_shares_count: Literal[0] = 0
+    extended_hours_protected_ratio: Decimal = Decimal("1.0")
+
+    @field_validator("symbol")
+    @classmethod
+    def _norm_symbol(cls, value: str) -> str:
+        text = value.strip().upper()
+        if not text:
+            raise ValueError("symbol must be non-blank")
+        return text
+
+    @field_validator("decision_ts_utc")
+    @classmethod
+    def _guard_holdout_dual(cls, value: datetime) -> datetime:
+        return _assert_outside_dual_sealed_holdout(value)
+
+    @field_validator("arrival_price", "decision_price", "fill_price", mode="before")
+    @classmethod
+    def _validate_prices(cls, value: Any, info: Any) -> Decimal:
+        return _strict_positive_decimal_value(value, field_name=str(info.field_name))
+
+    @field_validator("qty", mode="before")
+    @classmethod
+    def _validate_qty(cls, value: Any) -> int:
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError("qty must be a strictly positive int")
+        return value
+
+    @field_validator("extended_hours_protected_ratio", mode="before")
+    @classmethod
+    def _validate_protected_ratio(cls, value: Any) -> Decimal:
+        dec = _strict_positive_decimal_value(value, field_name="extended_hours_protected_ratio")
+        if dec != Decimal("1.0"):
+            raise ValueError("extended_hours_protected_ratio must equal Decimal('1.0')")
+        return dec
+
+
+def build_closing_incentive_tca_alert_after_bridge(
+    fills: Sequence[ClosingIncentiveTcaFillRecord],
+    *,
+    min_nyse_sessions: int = 20,
+) -> dict[str, Any]:
+    """Decompose ``mean_exec_bps`` vs ``mean_delay_bps`` for ``alert_after_performance_manifest``.
+
+    Uses exact ``Decimal`` arithmetic with zero runtime ``assert`` guards, enforces dual UTC+ET
+    sealed-holdout refusal (``holdout_rows_opened == 0``), and tracks honest NYSE ET session
+    progression toward the ``ADR-0056`` Optuna unlock gate (``1/20 -> 20/20``).
+    """
+    if isinstance(min_nyse_sessions, bool) or not isinstance(min_nyse_sessions, int):
+        raise ValueError("min_nyse_sessions must be strict int")
+    if min_nyse_sessions <= 0:
+        raise ValueError("min_nyse_sessions must be > 0")
+
+    exec_sum = Decimal("0")
+    delay_sum = Decimal("0")
+    is_sum = Decimal("0")
+    nyse_dates: set[date] = set()
+    rows_out: list[dict[str, Any]] = []
+
+    for rec in fills:
+        norm_ts = _assert_outside_dual_sealed_holdout(rec.decision_ts_utc)
+        sign = Decimal("1") if rec.side == "LONG" else Decimal("-1")
+        exec_bps = sign * ((rec.fill_price - rec.arrival_price) / rec.arrival_price) * _BPS_SCALE
+        delay_bps = (
+            sign * ((rec.arrival_price - rec.decision_price) / rec.decision_price) * _BPS_SCALE
+        )
+        is_bps = exec_bps + delay_bps
+        exec_sum += exec_bps
+        delay_sum += delay_bps
+        is_sum += is_bps
+        ny_d = norm_ts.astimezone(_CLOSING_INCENTIVE_NY_TZ).date()
+        nyse_dates.add(ny_d)
+        rows_out.append(
+            {
+                "symbol": rec.symbol,
+                "side": rec.side,
+                "session_window": rec.session_window,
+                "decision_ts_utc": norm_ts.isoformat(),
+                "nyse_session_date_et": ny_d.isoformat(),
+                "qty": rec.qty,
+                "exec_bps": str(exec_bps.quantize(_BPS_QUANT)),
+                "delay_bps": str(delay_bps.quantize(_BPS_QUANT)),
+                "is_bps": str(is_bps.quantize(_BPS_QUANT)),
+            }
+        )
+
+    n = len(rows_out)
+    count_d = Decimal(n)
+    mean_exec = (exec_sum / count_d).quantize(_BPS_QUANT) if n else Decimal("0.000000")
+    mean_delay = (delay_sum / count_d).quantize(_BPS_QUANT) if n else Decimal("0.000000")
+    mean_is = (is_sum / count_d).quantize(_BPS_QUANT) if n else Decimal("0.000000")
+    sessions_observed = 0
+    if nyse_dates:
+        nyse_cal = mcal.get_calendar("NYSE")
+        valid_days = nyse_cal.valid_days(
+            start_date=min(nyse_dates),
+            end_date=max(nyse_dates),
+        )
+        valid_session_dates = {ts.date() for ts in valid_days}
+        sessions_observed = len(nyse_dates & valid_session_dates)
+
+    core_doc: dict[str, Any] = {
+        "schema_version": CLOSING_INCENTIVE_TCA_BRIDGE_SCHEMA,
+        "designated_account": "ALPACA_PA2",
+        "designated_lane_id": "L2_STRUCTURAL_TREND",
+        "fills_count": n,
+        "mean_exec_bps": str(mean_exec),
+        "mean_delay_bps": str(mean_delay),
+        "mean_is_bps": str(mean_is),
+        "nyse_sessions_observed": sessions_observed,
+        "min_nyse_sessions": min_nyse_sessions,
+        "nyse_session_progress": f"{sessions_observed}/{min_nyse_sessions}",
+        "optuna_unlock_session_gate_met": sessions_observed >= min_nyse_sessions,
+        "holdout_rows_opened": 0,
+        "unprotected_shares_count": 0,
+        "extended_hours_protected_ratio": "1.0",
+        "paper_only": True,
+        "live_execution_enabled": False,
+        "semi_auto_confirmed": False,
+        "order_eligible": False,
+        "fills": rows_out,
+    }
+    digest = hashlib.sha256(
+        json.dumps(
+            core_doc,
+            sort_keys=True,
+            separators=(",", ":"),
+            ensure_ascii=False,
+            allow_nan=False,
+        ).encode("utf-8")
+    ).hexdigest()
+    return {**core_doc, "payload_sha256": digest}
